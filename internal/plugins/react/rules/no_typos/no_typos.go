@@ -2,6 +2,7 @@ package no_typos
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -59,6 +60,128 @@ var lifecycleInstance = []string{
 // lifecycleStatic lists lifecycle methods that must be declared `static`.
 var lifecycleStatic = []string{"getDerivedStateFromProps"}
 
+type lowerLookup struct {
+	exact     map[string]bool
+	byLower   map[string]string
+	minLen    int
+	maxLen    int
+	firstMask [2]uint64
+	lenMask   uint64
+}
+
+func buildLowerLookup(names []string) lowerLookup {
+	l := lowerLookup{
+		exact:   make(map[string]bool, len(names)),
+		byLower: make(map[string]string, len(names)),
+		minLen:  len(names[0]),
+	}
+	for _, name := range names {
+		l.exact[name] = true
+		lower := ecmascript.StringToLowerCase(name)
+		l.byLower[lower] = name
+		if len(name) < l.minLen {
+			l.minLen = len(name)
+		}
+		if len(name) > l.maxLen {
+			l.maxLen = len(name)
+		}
+		if len(name) < 64 {
+			l.lenMask |= 1 << uint(len(name))
+		}
+		first := lower[0]
+		l.firstMask[first>>6] |= 1 << (first & 63)
+	}
+	return l
+}
+
+// mayMatch filters out strings whose byte length or ASCII-folded first byte
+// cannot match any entry in l. All entries in staticClassProperties,
+// lifecycleInstance, and lifecycleStatic are pure ASCII without 'k', so no
+// non-ASCII rune can lowercase onto any character in them.
+func (l *lowerLookup) mayMatch(name string) bool {
+	n := len(name)
+	if n < l.minLen || n > l.maxLen || (n < 64 && l.lenMask&(1<<uint(n)) == 0) {
+		return false
+	}
+	first := name[0] | 0x20
+	return first < 128 && l.firstMask[first>>6]&(1<<(first&63)) != 0
+}
+
+func (l *lowerLookup) match(name string) (string, bool) {
+	if !l.mayMatch(name) {
+		return "", false
+	}
+	if l.exact[name] {
+		return name, true
+	}
+	canonical, ok := l.byLower[ecmascript.StringToLowerCase(name)]
+	return canonical, ok
+}
+
+var (
+	staticClassLookup       = buildLowerLookup(staticClassProperties)
+	lifecycleInstanceLookup = buildLowerLookup(lifecycleInstance)
+	lifecycleStaticLookup   = buildLowerLookup(lifecycleStatic)
+)
+
+// matchStaticClassProperty reports whether name case-insensitively matches one
+// of staticClassProperties, returning the canonical spelling without allocating.
+func matchStaticClassProperty(name string) (string, bool) {
+	if !staticClassLookup.mayMatch(name) {
+		return "", false
+	}
+	if staticClassLookup.exact[name] {
+		return name, true
+	}
+	for _, canonical := range staticClassProperties {
+		if len(name) == len(canonical) && ecmascript.EqualsWhenLowercased(name, canonical) {
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
+// matchStaticLifecycleMethod reports whether name case-insensitively matches a
+// static lifecycle method without allocating.
+func matchStaticLifecycleMethod(name string) (string, bool) {
+	if !lifecycleStaticLookup.mayMatch(name) {
+		return "", false
+	}
+	if lifecycleStaticLookup.exact[name] {
+		return name, true
+	}
+	for _, canonical := range lifecycleStatic {
+		if len(name) == len(canonical) && ecmascript.EqualsWhenLowercased(name, canonical) {
+			return canonical, true
+		}
+	}
+	return "", false
+}
+
+// collectImports scans top-level statements (and ambient module/namespace blocks)
+// for ImportDeclaration nodes without recursively walking function/class bodies.
+func collectImports(ctx rule.RuleContext, stmts []*ast.Node, propTypesPackageName, reactPackageName *string) {
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		switch stmt.Kind {
+		case ast.KindImportDeclaration:
+			handleImportDecl(ctx, stmt, propTypesPackageName, reactPackageName)
+		case ast.KindModuleDeclaration:
+			body := stmt.AsModuleDeclaration().Body
+			for body != nil && body.Kind == ast.KindModuleDeclaration {
+				body = body.AsModuleDeclaration().Body
+			}
+			if body != nil && body.Kind == ast.KindModuleBlock {
+				if block := body.AsModuleBlock(); block != nil && block.Statements != nil {
+					collectImports(ctx, block.Statements.Nodes, propTypesPackageName, reactPackageName)
+				}
+			}
+		}
+	}
+}
+
 var NoTyposRule = rule.Rule{
 	Name:   "react/no-typos",
 	Schema: rule.EmptyArraySchema,
@@ -72,58 +195,75 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	propTypesPackageName := ""
 	reactPackageName := ""
 
+	// Scan top-level imports (and ambient module blocks) for prop-types/react
+	// bindings and emit noReactBinding / noPropTypesBinding before listeners run.
+	if ctx.SourceFile != nil && ctx.SourceFile.Statements != nil {
+		collectImports(ctx, ctx.SourceFile.Statements.Nodes, &propTypesPackageName, &reactPackageName)
+	}
+
 	// componentsByName records names bound to a React component anywhere in
 	// the file — an ES6 class extending React.Component / PureComponent
 	// (optionally via `const X = class extends ...`) or a function that
-	// returns JSX. Used by the `Foo.PropTypes = {}` branch, which needs a
-	// file-wide name lookup (ESLint's `utils.getRelatedComponent`).
-	componentsByName := map[string]bool{}
-
-	// Pre-walk the source file: collect imports (for propTypesPackageName /
-	// reactPackageName), emit noReactBinding / noPropTypesBinding, and
-	// populate componentsByName. Listeners can then rely on these.
-	var pre ast.Visitor
-	pre = func(n *ast.Node) bool {
-		if n == nil {
+	// returns JSX. Built lazily only when a `Foo.propTypes = ...` /
+	// `contextTypes` / `childContextTypes` / `defaultProps` assignment exists.
+	var componentsByName map[string]bool
+	componentsCollected := false
+	getComponentsByName := func() map[string]bool {
+		if componentsCollected {
+			return componentsByName
+		}
+		componentsCollected = true
+		componentsByName = map[string]bool{}
+		fileHasJSX := ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX &&
+			ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch n.Kind {
+			case ast.KindClassDeclaration, ast.KindClassExpression:
+				if name := reactutil.BindingIdentifierName(n); name != "" && !componentsByName[name] {
+					if reactutil.ExtendsReactComponent(n, pragma) || hasJSDocExtendsReactComponent(n) {
+						componentsByName[name] = true
+					}
+				}
+			case ast.KindFunctionDeclaration:
+				if fileHasJSX {
+					if nm := n.Name(); nm != nil && nm.Kind == ast.KindIdentifier {
+						name := nm.AsIdentifier().Text
+						if !componentsByName[name] && n.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && functionReturnsJSX(n) {
+							componentsByName[name] = true
+						}
+					}
+				}
+			case ast.KindVariableDeclaration:
+				vd := n.AsVariableDeclaration()
+				if vd == nil || vd.Initializer == nil || vd.Name() == nil || vd.Name().Kind != ast.KindIdentifier {
+					break
+				}
+				name := vd.Name().AsIdentifier().Text
+				if componentsByName[name] {
+					break
+				}
+				init := ast.SkipParentheses(vd.Initializer)
+				switch init.Kind {
+				case ast.KindClassExpression:
+					if reactutil.ExtendsReactComponent(init, pragma) {
+						componentsByName[name] = true
+					}
+				case ast.KindFunctionExpression, ast.KindArrowFunction:
+					if fileHasJSX && init.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && functionReturnsJSX(init) {
+						componentsByName[name] = true
+					}
+				}
+			}
+			n.ForEachChild(walk)
 			return false
 		}
-		switch n.Kind {
-		case ast.KindImportDeclaration:
-			handleImportDecl(ctx, n, &propTypesPackageName, &reactPackageName)
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			if reactutil.ExtendsReactComponent(n, pragma) || hasJSDocExtendsReactComponent(n) {
-				if name := reactutil.BindingIdentifierName(n); name != "" {
-					componentsByName[name] = true
-				}
-			}
-		case ast.KindFunctionDeclaration:
-			if functionReturnsJSX(n) {
-				if nm := n.Name(); nm != nil && nm.Kind == ast.KindIdentifier {
-					componentsByName[nm.AsIdentifier().Text] = true
-				}
-			}
-		case ast.KindVariableDeclaration:
-			vd := n.AsVariableDeclaration()
-			if vd == nil || vd.Initializer == nil || vd.Name() == nil || vd.Name().Kind != ast.KindIdentifier {
-				break
-			}
-			init := ast.SkipParentheses(vd.Initializer)
-			name := vd.Name().AsIdentifier().Text
-			switch init.Kind {
-			case ast.KindClassExpression:
-				if reactutil.ExtendsReactComponent(init, pragma) {
-					componentsByName[name] = true
-				}
-			case ast.KindFunctionExpression, ast.KindArrowFunction:
-				if functionReturnsJSX(init) {
-					componentsByName[name] = true
-				}
-			}
-		}
-		n.ForEachChild(pre)
-		return false
+		ctx.SourceFile.Node.ForEachChild(walk)
+		return componentsByName
 	}
-	ctx.SourceFile.Node.ForEachChild(pre)
 
 	// isPropTypesPackage reports whether `expr` refers to the imported
 	// PropTypes namespace — either the default/namespace binding from
@@ -299,27 +439,27 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if propertyName == "" {
 			return
 		}
+		canonical, matched := matchStaticClassProperty(propertyName)
+		if !matched {
+			return
+		}
 		// Recurse into declared propTypes / contextTypes / childContextTypes.
 		if propertyName == "propTypes" || propertyName == "contextTypes" || propertyName == "childContextTypes" {
 			checkValidPropObject(value)
 		}
-		lower := ecmascript.StringToLowerCase(propertyName)
-		for _, canonical := range staticClassProperties {
-			if ecmascript.StringToLowerCase(canonical) != lower || canonical == propertyName {
-				continue
-			}
-			messageId := "typoPropDeclaration"
-			description := "Typo in property declaration"
-			if isClassProperty {
-				messageId = "typoStaticClassProp"
-				description = "Typo in static class property declaration"
-			}
-			ctx.ReportNode(key, rule.RuleMessage{
-				Id:          messageId,
-				Description: description,
-			})
+		if canonical == propertyName {
 			return
 		}
+		messageId := "typoPropDeclaration"
+		description := "Typo in property declaration"
+		if isClassProperty {
+			messageId = "typoStaticClassProp"
+			description = "Typo in static class property declaration"
+		}
+		ctx.ReportNode(key, rule.RuleMessage{
+			Id:          messageId,
+			Description: description,
+		})
 	}
 
 	// reportErrorIfLifecycleMethodCasingTypo reports on a class/object member
@@ -351,41 +491,30 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if nodeKeyName == "" {
 			return
 		}
-		lowerKey := ecmascript.StringToLowerCase(nodeKeyName)
 
 		// staticLifecycleMethod: declared non-static but name matches a static
 		// lifecycle method (case-insensitively).
-		if !isStatic {
-			for _, method := range lifecycleStatic {
-				if ecmascript.StringToLowerCase(method) == lowerKey {
-					ctx.ReportNode(member, rule.RuleMessage{
-						Id:          "staticLifecycleMethod",
-						Description: "Lifecycle method should be static: " + nodeKeyName,
-					})
-					break
-				}
+		if staticCanonical, ok := matchStaticLifecycleMethod(nodeKeyName); ok {
+			if !isStatic {
+				ctx.ReportNode(member, rule.RuleMessage{
+					Id:          "staticLifecycleMethod",
+					Description: "Lifecycle method should be static: " + nodeKeyName,
+				})
 			}
+			if staticCanonical != nodeKeyName {
+				ctx.ReportNode(member, rule.RuleMessage{
+					Id:          "typoLifecycleMethod",
+					Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + staticCanonical,
+				})
+			}
+			return
 		}
 
-		// typoLifecycleMethod: name case-insensitively matches a known
-		// lifecycle method (instance or static) but casing differs.
-		for _, method := range lifecycleInstance {
-			if ecmascript.StringToLowerCase(method) == lowerKey && method != nodeKeyName {
-				ctx.ReportNode(member, rule.RuleMessage{
-					Id:          "typoLifecycleMethod",
-					Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + method,
-				})
-				return
-			}
-		}
-		for _, method := range lifecycleStatic {
-			if ecmascript.StringToLowerCase(method) == lowerKey && method != nodeKeyName {
-				ctx.ReportNode(member, rule.RuleMessage{
-					Id:          "typoLifecycleMethod",
-					Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + method,
-				})
-				return
-			}
+		if method, ok := lifecycleInstanceLookup.match(nodeKeyName); ok && method != nodeKeyName {
+			ctx.ReportNode(member, rule.RuleMessage{
+				Id:          "typoLifecycleMethod",
+				Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + method,
+			})
 		}
 	}
 
@@ -434,26 +563,18 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 			pa := left.AsPropertyAccessExpression()
-			base := ast.SkipParentheses(pa.Expression)
-			if base.Kind != ast.KindIdentifier {
-				return
-			}
 			propertyName := pa.Name()
 			if propertyName == nil || propertyName.Kind != ast.KindIdentifier {
 				return
 			}
-			lower := ecmascript.StringToLowerCase(propertyName.AsIdentifier().Text)
-			anyMatch := false
-			for _, canonical := range staticClassProperties {
-				if ecmascript.StringToLowerCase(canonical) == lower {
-					anyMatch = true
-					break
-				}
-			}
-			if !anyMatch {
+			if _, matched := matchStaticClassProperty(propertyName.AsIdentifier().Text); !matched {
 				return
 			}
-			if !componentsByName[base.AsIdentifier().Text] {
+			base := ast.SkipParentheses(pa.Expression)
+			if base.Kind != ast.KindIdentifier {
+				return
+			}
+			if !getComponentsByName()[base.AsIdentifier().Text] {
 				return
 			}
 			reportErrorIfPropertyCasingTypo(bin.Right, propertyName, true)

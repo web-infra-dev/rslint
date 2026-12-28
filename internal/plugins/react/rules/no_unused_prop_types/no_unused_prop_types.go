@@ -17,10 +17,12 @@ import (
 var schemaJSON []byte
 
 type options struct {
-	ignore           []string
-	customValidators []string
+	ignore           map[string]bool
+	customValidators map[string]bool
 	skipShapeProps   bool
 }
+
+var defaultOptions = options{skipShapeProps: true}
 
 type prop struct {
 	name     string
@@ -33,7 +35,6 @@ type prop struct {
 
 type component struct {
 	node     *ast.Node
-	name     string
 	target   []string
 	binding  *ast.Symbol
 	declared []*prop
@@ -43,30 +44,34 @@ type component struct {
 	resolve  func(*ast.Node) *ast.Symbol
 }
 
-func parseOptions(raw []any) options {
-	o := options{skipShapeProps: true}
+func parseOptions(ctx rule.RuleContext, raw []any) options {
 	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		o := options{skipShapeProps: true}
+		m, _ := raw[0].(map[string]interface{})
+		if values, ok := m["ignore"].([]interface{}); ok && len(values) > 0 {
+			o.ignore = make(map[string]bool, len(values))
+			for _, value := range values {
+				if s, ok := value.(string); ok {
+					o.ignore[s] = true
+				}
+			}
+		}
+		if values, ok := m["customValidators"].([]interface{}); ok && len(values) > 0 {
+			o.customValidators = make(map[string]bool, len(values))
+			for _, value := range values {
+				if s, ok := value.(string); ok {
+					o.customValidators[s] = true
+				}
+			}
+		}
+		if value, ok := m["skipShapeProps"].(bool); ok {
+			o.skipShapeProps = value
+		}
 		return o
-	}
-	m, _ := raw[0].(map[string]interface{})
-	if values, ok := m["ignore"].([]interface{}); ok {
-		for _, value := range values {
-			if s, ok := value.(string); ok {
-				o.ignore = append(o.ignore, s)
-			}
-		}
-	}
-	if values, ok := m["customValidators"].([]interface{}); ok {
-		for _, value := range values {
-			if s, ok := value.(string); ok {
-				o.customValidators = append(o.customValidators, s)
-			}
-		}
-	}
-	if value, ok := m["skipShapeProps"].(bool); ok {
-		o.skipShapeProps = value
-	}
-	return o
+	})
 }
 
 func unwrap(node *ast.Node) *ast.Node {
@@ -106,7 +111,7 @@ func newProp(name, fullName string, node *ast.Node) *prop {
 	return &prop{name: name, fullName: fullName, node: node}
 }
 
-func propMap(node *ast.Node, customValidators []string, prefix string) []*prop {
+func propMap(node *ast.Node, customValidators map[string]bool, prefix string) []*prop {
 	node = unwrap(node)
 	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
 		return nil
@@ -159,7 +164,7 @@ func propMap(node *ast.Node, customValidators []string, prefix string) []*prop {
 			if callee != nil && callee.Kind == ast.KindPropertyAccessExpression {
 				pa := callee.AsPropertyAccessExpression()
 				method = propertyName(pa.Name())
-				if object := unwrap(pa.Expression); object != nil && object.Kind == ast.KindIdentifier && slices.Contains(customValidators, object.AsIdentifier().Text) {
+				if object := unwrap(pa.Expression); object != nil && object.Kind == ast.KindIdentifier && customValidators[object.AsIdentifier().Text] {
 					method = "custom"
 				}
 			}
@@ -195,7 +200,7 @@ func propMap(node *ast.Node, customValidators []string, prefix string) []*prop {
 	return result
 }
 
-func validatorChildren(node *ast.Node, customValidators []string, prefix string) []*prop {
+func validatorChildren(node *ast.Node, customValidators map[string]bool, prefix string) []*prop {
 	node = unwrap(node)
 	if node == nil {
 		return nil
@@ -212,7 +217,7 @@ func validatorChildren(node *ast.Node, customValidators []string, prefix string)
 		return nil
 	}
 	access := callee.AsPropertyAccessExpression()
-	if object := unwrap(access.Expression); object != nil && object.Kind == ast.KindIdentifier && slices.Contains(customValidators, object.Text()) {
+	if object := unwrap(access.Expression); object != nil && object.Kind == ast.KindIdentifier && customValidators[object.Text()] {
 		return nil
 	}
 	argument := unwrap(call.Arguments.Nodes[0])
@@ -250,13 +255,13 @@ func mergeProps(left, right []*prop) []*prop {
 	return left
 }
 
-func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
+func typeProps(node *ast.Node, getAliases func() map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
 	if node == nil {
 		return nil
 	}
 	switch node.Kind {
 	case ast.KindParenthesizedType:
-		return typeProps(node.AsParenthesizedTypeNode().Type, aliases, resolve, scopes, seen, prefix)
+		return typeProps(node.AsParenthesizedTypeNode().Type, getAliases, resolve, scopes, seen, prefix)
 	case ast.KindTypeLiteral:
 		var result []*prop
 		members := node.AsTypeLiteralNode().Members
@@ -305,9 +310,9 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 				}
 				for _, typ := range clause.AsHeritageClause().Types.Nodes {
 					if typ != nil && typ.Kind == ast.KindExpressionWithTypeArguments {
-						result = mergeProps(result, typeProps(typ.AsExpressionWithTypeArguments().Expression, aliases, resolve, scopes, seen, prefix))
+						result = mergeProps(result, typeProps(typ.AsExpressionWithTypeArguments().Expression, getAliases, resolve, scopes, seen, prefix))
 					} else if typ != nil && typ.Kind == ast.KindTypeReference {
-						result = mergeProps(result, typeProps(typ, aliases, resolve, scopes, seen, prefix))
+						result = mergeProps(result, typeProps(typ, getAliases, resolve, scopes, seen, prefix))
 					}
 				}
 			}
@@ -346,7 +351,7 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 		return result
 	case ast.KindTypeReference:
 		if argument := reactutil.ReactGenericArgument(node.AsTypeReferenceNode().TypeName, node.AsTypeReferenceNode().TypeArguments, resolve); argument != nil {
-			return typeProps(argument, aliases, resolve, scopes, seen, prefix)
+			return typeProps(argument, getAliases, resolve, scopes, seen, prefix)
 		}
 		// Unknown qualified types are opaque, not references to same-named local aliases.
 		if node.AsTypeReferenceNode().TypeName.Kind == ast.KindQualifiedName {
@@ -361,7 +366,7 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 			if args != nil && len(args.Nodes) > 0 {
 				argument := args.Nodes[0]
 				if argument.Kind == ast.KindFunctionType {
-					return typeProps(argument.AsFunctionTypeNode().Type, aliases, resolve, scopes, seen, prefix)
+					return typeProps(argument.AsFunctionTypeNode().Type, getAliases, resolve, scopes, seen, prefix)
 				}
 				if argument.Kind == ast.KindTypeQuery {
 					query := argument.AsTypeQueryNode()
@@ -369,7 +374,7 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 						if initializer := reactutil.ResolveIdentifierInitializer(query.ExprName.AsNode(), nil, scopes); initializer != nil {
 							initializer = unwrap(initializer)
 							if isFunctionLike(initializer) {
-								return typePropsFromFunctionBody(initializer.Body(), aliases, resolve, scopes, seen, prefix)
+								return typePropsFromFunctionBody(initializer.Body(), getAliases, resolve, scopes, seen, prefix)
 							}
 						}
 					}
@@ -378,15 +383,16 @@ func typeProps(node *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast
 			return nil
 		}
 		seen[name.AsIdentifier().Text] = true
+		aliases := getAliases()
 		var result []*prop
 		for _, declaration := range visibleTypeAliases(node, aliases[name.AsIdentifier().Text]) {
-			result = mergeProps(result, typeProps(declaration, aliases, resolve, scopes, seen, prefix))
+			result = mergeProps(result, typeProps(declaration, getAliases, resolve, scopes, seen, prefix))
 		}
 		return result
 	case ast.KindIntersectionType:
 		var result []*prop
 		for _, part := range node.AsIntersectionTypeNode().Types.Nodes {
-			result = mergeProps(result, typeProps(part, aliases, resolve, scopes, seen, prefix))
+			result = mergeProps(result, typeProps(part, getAliases, resolve, scopes, seen, prefix))
 		}
 		return result
 	}
@@ -429,7 +435,7 @@ func typeDeclarationScope(node *ast.Node) *ast.Node {
 	return nil
 }
 
-func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
+func typePropsFromFunctionBody(body *ast.Node, getAliases func() map[string][]*ast.Node, resolve func(*ast.Node) *ast.Symbol, scopes scopeAnalysis.Provider, seen map[string]bool, prefix string) []*prop {
 	body = unwrap(body)
 	if body == nil {
 		return nil
@@ -449,13 +455,13 @@ func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, r
 			return false
 		}
 		body.ForEachChild(visit)
-		return typePropsFromFunctionBody(returned, aliases, resolve, scopes, seen, prefix)
+		return typePropsFromFunctionBody(returned, getAliases, resolve, scopes, seen, prefix)
 	}
 	if body.Kind == ast.KindCallExpression {
 		var result []*prop
 		if arguments := body.AsCallExpression().TypeArguments; arguments != nil {
 			for _, argument := range arguments.Nodes {
-				result = mergeProps(result, typeProps(argument, aliases, resolve, scopes, seen, prefix))
+				result = mergeProps(result, typeProps(argument, getAliases, resolve, scopes, seen, prefix))
 			}
 		}
 		return result
@@ -464,7 +470,7 @@ func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, r
 		var result []*prop
 		for _, member := range body.AsObjectLiteralExpression().Properties.Nodes {
 			if member != nil && member.Kind == ast.KindSpreadAssignment {
-				result = mergeProps(result, typePropsFromFunctionBody(member.AsSpreadAssignment().Expression, aliases, resolve, scopes, seen, prefix))
+				result = mergeProps(result, typePropsFromFunctionBody(member.AsSpreadAssignment().Expression, getAliases, resolve, scopes, seen, prefix))
 				continue
 			}
 			if member == nil || (member.Kind != ast.KindPropertyAssignment && member.Kind != ast.KindShorthandPropertyAssignment && member.Kind != ast.KindMethodDeclaration) {
@@ -485,26 +491,25 @@ func typePropsFromFunctionBody(body *ast.Node, aliases map[string][]*ast.Node, r
 	return nil
 }
 
-func collectTypeAliases(root *ast.Node) map[string][]*ast.Node {
-	aliases := map[string][]*ast.Node{}
-	var walk ast.Visitor
-	walk = func(node *ast.Node) bool {
-		if node != nil && node.Kind == ast.KindTypeAliasDeclaration {
+func buildTypeAliasesMap(typeDecls []*ast.Node) map[string][]*ast.Node {
+	if len(typeDecls) == 0 {
+		return nil
+	}
+	aliases := make(map[string][]*ast.Node, len(typeDecls))
+	for _, node := range typeDecls {
+		switch node.Kind {
+		case ast.KindTypeAliasDeclaration:
 			decl := node.AsTypeAliasDeclaration()
 			if name := decl.Name(); name != nil && name.Kind == ast.KindIdentifier {
 				aliases[name.AsIdentifier().Text] = append(aliases[name.AsIdentifier().Text], decl.Type)
 			}
-		}
-		if node != nil && node.Kind == ast.KindInterfaceDeclaration {
+		case ast.KindInterfaceDeclaration:
 			decl := node.AsInterfaceDeclaration()
 			if name := decl.Name(); name != nil && name.Kind == ast.KindIdentifier {
 				aliases[name.AsIdentifier().Text] = append(aliases[name.AsIdentifier().Text], node)
 			}
 		}
-		node.ForEachChild(walk)
-		return false
 	}
-	root.ForEachChild(walk)
 	return aliases
 }
 
@@ -540,7 +545,7 @@ func findDeclared(props []*prop, fullName string) *prop {
 	return nil
 }
 
-func declaredProps(sourceFile *ast.SourceFile, node *ast.Node, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) []*prop {
+func declaredProps(sourceFile *ast.SourceFile, node *ast.Node, customValidators map[string]bool, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) []*prop {
 	seen := map[*ast.Node]bool{}
 	for node = unwrap(node); node != nil && !seen[node]; node = unwrap(node) {
 		seen[node] = true
@@ -606,50 +611,63 @@ func assignmentComponent(target []string, root *ast.Node, components []*componen
 	return nil
 }
 
-func addAssignmentDeclarations(sourceFile *ast.SourceFile, components []*component, customValidators []string, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) {
-	root := sourceFile.AsNode()
-	var walk ast.Visitor
-	walk = func(node *ast.Node) bool {
-		if node == nil {
-			return false
+func hasPropTypesSegment(node *ast.Node) bool {
+	node = unwrap(node)
+	if node == nil || node.Kind != ast.KindPropertyAccessExpression {
+		return false
+	}
+	for node != nil && node.Kind == ast.KindPropertyAccessExpression {
+		pa := node.AsPropertyAccessExpression()
+		if name := pa.Name(); name != nil {
+			if name.Kind == ast.KindIdentifier {
+				if name.AsIdentifier().Text == "propTypes" {
+					return true
+				}
+			} else if propertyName(name) == "propTypes" {
+				return true
+			}
 		}
-		if node.Kind == ast.KindBinaryExpression {
-			bin := node.AsBinaryExpression()
-			if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken {
-				parts := reactutil.PropertyAccessParts(bin.Left)
-				if len(parts) >= 2 && (parts[len(parts)-1] == "propTypes" || (len(parts) >= 3 && (parts[1] == "propTypes" || parts[len(parts)-2] == "propTypes"))) {
-					propTypesIndex := -1
-					for i, part := range parts {
-						if part == "propTypes" {
-							propTypesIndex = i
-							break
-						}
-					}
-					target := parts[:propTypesIndex]
-					if propTypesIndex == 2 && parts[1] == "prototype" {
-						target = parts[:1]
-					}
-					c := assignmentComponent(target, reactutil.PropertyAccessRoot(bin.Left), components, resolve)
-					if c != nil {
-						if propTypesIndex == len(parts)-1 {
-							appendDeclared(c, declaredProps(sourceFile, bin.Right, customValidators, wrappers, resolve))
-						} else {
-							path := parts[propTypesIndex+1:]
-							declared := newProp(path[len(path)-1], strings.Join(path, "."), node)
-							if len(path) == 1 {
-								appendDeclared(c, []*prop{declared})
-							} else if parent := findDeclared(c.declared, strings.Join(path[:len(path)-1], ".")); parent != nil {
-								parent.children = mergeProps(parent.children, []*prop{declared})
-							}
-						}
+		node = unwrap(pa.Expression)
+	}
+	return false
+}
+
+func addAssignmentDeclarations(sourceFile *ast.SourceFile, assignments []*ast.Node, components []*component, customValidators map[string]bool, wrappers []reactutil.PropWrapperEntry, resolve func(*ast.Node) *ast.Symbol) {
+	for _, c := range components {
+		c.target = reactutil.ComponentTarget(c.node)
+		c.binding = reactutil.ComponentBinding(c.node, resolve)
+	}
+	for _, node := range assignments {
+		bin := node.AsBinaryExpression()
+		parts := reactutil.PropertyAccessParts(bin.Left)
+		if len(parts) >= 2 && (parts[len(parts)-1] == "propTypes" || (len(parts) >= 3 && (parts[1] == "propTypes" || parts[len(parts)-2] == "propTypes"))) {
+			propTypesIndex := -1
+			for i, part := range parts {
+				if part == "propTypes" {
+					propTypesIndex = i
+					break
+				}
+			}
+			target := parts[:propTypesIndex]
+			if propTypesIndex == 2 && parts[1] == "prototype" {
+				target = parts[:1]
+			}
+			c := assignmentComponent(target, reactutil.PropertyAccessRoot(bin.Left), components, resolve)
+			if c != nil {
+				if propTypesIndex == len(parts)-1 {
+					appendDeclared(c, declaredProps(sourceFile, bin.Right, customValidators, wrappers, resolve))
+				} else {
+					path := parts[propTypesIndex+1:]
+					declared := newProp(path[len(path)-1], strings.Join(path, "."), node)
+					if len(path) == 1 {
+						appendDeclared(c, []*prop{declared})
+					} else if parent := findDeclared(c.declared, strings.Join(path[:len(path)-1], ".")); parent != nil {
+						parent.children = mergeProps(parent.children, []*prop{declared})
 					}
 				}
 			}
 		}
-		node.ForEachChild(walk)
-		return false
 	}
-	root.ForEachChild(walk)
 }
 
 func bindingPath(name *ast.Node, prefix []string, c *component) {
@@ -699,7 +717,11 @@ func bindingPath(name *ast.Node, prefix []string, c *component) {
 }
 
 func (c *component) mark(path []string) {
-	for i := 1; i <= len(path); i++ {
+	if len(path) == 0 {
+		return
+	}
+	c.used[path[0]] = true
+	for i := 2; i <= len(path); i++ {
 		c.used[strings.Join(path[:i], ".")] = true
 	}
 }
@@ -971,16 +993,24 @@ func (c *component) walkUsage(node *ast.Node, nested map[*ast.Node]bool, checkAs
 }
 
 func matches(pattern, used string) bool {
-	pp, up := strings.Split(pattern, "."), strings.Split(used, ".")
-	if len(pp) != len(up) {
-		return false
-	}
-	for i := range pp {
-		if pp[i] != "*" && pp[i] != up[i] {
+	for {
+		pi := strings.IndexByte(pattern, '.')
+		ui := strings.IndexByte(used, '.')
+		if pi < 0 {
+			if ui >= 0 {
+				return false
+			}
+			return pattern == "*" || pattern == used
+		}
+		if ui < 0 {
 			return false
 		}
+		pSeg, uSeg := pattern[:pi], used[:ui]
+		if pSeg != "*" && pSeg != uSeg {
+			return false
+		}
+		pattern, used = pattern[pi+1:], used[ui+1:]
 	}
-	return true
 }
 
 func (c *component) propUsed(p *prop) bool {
@@ -992,6 +1022,12 @@ func (c *component) propUsed(p *prop) bool {
 	}
 	if p.shape && len(c.used) > 0 {
 		return true
+	}
+	if c.used[p.fullName] {
+		return true
+	}
+	if !strings.Contains(p.fullName, "*") {
+		return false
 	}
 	for used := range c.used {
 		if matches(p.fullName, used) {
@@ -1015,7 +1051,7 @@ func (c *component) report(ctx rule.RuleContext, opts options, props []*prop) {
 		if p.shape && opts.skipShapeProps {
 			continue
 		}
-		if !slices.Contains(opts.ignore, p.fullName) && !c.propUsed(p) {
+		if !opts.ignore[p.fullName] && !c.propUsed(p) {
 			ctx.ReportNode(p.node, rule.RuleMessage{
 				Id:          "unusedPropType",
 				Description: fmt.Sprintf("'%s' PropType is defined but prop is never used", p.fullName),
@@ -1029,67 +1065,115 @@ func (c *component) report(ctx rule.RuleContext, opts options, props []*prop) {
 }
 
 func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleListeners {
-	opts := parseOptions(optionsRaw)
+	opts := parseOptions(ctx, optionsRaw)
 	pragma := reactutil.GetReactPragmaFromContext(ctx)
 	scopes := scopeAnalysis.For(ctx)
 	createClass := reactutil.GetReactCreateClass(ctx.Settings)
-	checkAsyncSafe := !reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0)
-	aliases := collectTypeAliases(ctx.SourceFile.AsNode())
 	componentWrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
-	propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+
 	var components []*component
-	nested := map[*ast.Node]bool{}
-	resolveSymbol := func(identifier *ast.Node) *ast.Symbol {
-		if identifier == nil || identifier.Kind != ast.KindIdentifier {
-			return nil
-		}
-		if ctx.Refs != nil {
-			return ctx.Refs.Resolve(identifier)
-		}
-		return utils.GetReferenceSymbol(identifier, ctx.TypeChecker)
-	}
-	newComponent := func(node *ast.Node) *component {
-		c := &component{
-			node: node, name: reactutil.ComponentName(node), target: reactutil.ComponentTarget(node), binding: reactutil.ComponentBinding(node, resolveSymbol),
-			used: map[string]bool{}, aliases: map[*ast.Symbol][]string{}, resolve: resolveSymbol,
-		}
+	var nested map[*ast.Node]bool
+	var propTypesAssignments []*ast.Node
+	var typeDecls []*ast.Node
+
+	newComponent := func(node *ast.Node) {
+		c := &component{node: node}
 		components = append(components, c)
+		if nested == nil {
+			nested = map[*ast.Node]bool{}
+		}
 		nested[node] = true
-		return c
 	}
 
-	var discover ast.Visitor
-	discover = func(node *ast.Node) bool {
-		if node == nil {
-			return false
-		}
+	onClass := func(node *ast.Node) {
 		if isReactClass(node, pragma) {
 			newComponent(node)
 		}
-		if node.Kind == ast.KindCallExpression && reactutil.IsCreateClassCall(node.AsCallExpression(), pragma, createClass) {
-			call := node.AsCallExpression()
-			if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
-				arg := unwrap(call.Arguments.Nodes[0])
-				if arg != nil && arg.Kind == ast.KindObjectLiteralExpression {
-					newComponent(arg)
-				}
-			}
-		}
-		if isFunctionLike(node) && reactutil.IsStatelessReactComponentWithWrappers(node, pragma, ctx.TypeChecker, componentWrappers, scopes) {
+	}
+
+	onFunction := func(node *ast.Node) {
+		if reactutil.IsStatelessReactComponentWithWrappers(node, pragma, ctx.TypeChecker, componentWrappers, scopes) {
 			newComponent(node)
 		}
-		node.ForEachChild(discover)
-		return false
 	}
-	ctx.SourceFile.AsNode().ForEachChild(discover)
+
+	onMethodOrAccessor := func(node *ast.Node) {
+		if node.Parent == nil || node.Parent.Kind != ast.KindObjectLiteralExpression {
+			return
+		}
+		if reactutil.IsStatelessReactComponentWithWrappers(node, pragma, ctx.TypeChecker, componentWrappers, scopes) {
+			newComponent(node)
+		}
+	}
+
+	onTypeDecl := func(node *ast.Node) {
+		typeDecls = append(typeDecls, node)
+	}
 
 	return rule.RuleListeners{
+		ast.KindClassDeclaration:     onClass,
+		ast.KindClassExpression:      onClass,
+		ast.KindFunctionDeclaration:  onFunction,
+		ast.KindFunctionExpression:   onFunction,
+		ast.KindArrowFunction:        onFunction,
+		ast.KindMethodDeclaration:    onMethodOrAccessor,
+		ast.KindGetAccessor:          onMethodOrAccessor,
+		ast.KindSetAccessor:          onMethodOrAccessor,
+		ast.KindTypeAliasDeclaration: onTypeDecl,
+		ast.KindInterfaceDeclaration: onTypeDecl,
+		ast.KindCallExpression: func(node *ast.Node) {
+			call := node.AsCallExpression()
+			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+				return
+			}
+			if !reactutil.IsCreateClassCall(call, pragma, createClass) {
+				return
+			}
+			arg := unwrap(call.Arguments.Nodes[0])
+			if arg != nil && arg.Kind == ast.KindObjectLiteralExpression {
+				newComponent(arg)
+			}
+		},
+		ast.KindBinaryExpression: func(node *ast.Node) {
+			bin := node.AsBinaryExpression()
+			if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
+				return
+			}
+			if hasPropTypesSegment(bin.Left) {
+				propTypesAssignments = append(propTypesAssignments, node)
+			}
+		},
 		ast.KindEndOfFile: func(*ast.Node) {
+			if len(components) == 0 {
+				return
+			}
+			checkAsyncSafe := !reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0)
+			propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+			resolveSymbol := func(identifier *ast.Node) *ast.Symbol {
+				if identifier == nil || identifier.Kind != ast.KindIdentifier {
+					return nil
+				}
+				if ctx.Refs != nil {
+					return ctx.Refs.Resolve(identifier)
+				}
+				return utils.GetReferenceSymbol(identifier, ctx.TypeChecker)
+			}
+
+			var aliases map[string][]*ast.Node
+			aliasesBuilt := false
+			getAliases := func() map[string][]*ast.Node {
+				if !aliasesBuilt {
+					aliasesBuilt = true
+					aliases = buildTypeAliasesMap(typeDecls)
+				}
+				return aliases
+			}
+
 			for _, c := range components {
 				switch c.node.Kind {
 				case ast.KindClassDeclaration, ast.KindClassExpression:
 					if typ := reactutil.ClassPropsType(c.node); typ != nil {
-						appendDeclared(c, typeProps(typ, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
+						appendDeclared(c, typeProps(typ, getAliases, resolveSymbol, scopes, map[string]bool{}, ""))
 					}
 					for _, member := range c.node.Members() {
 						if member.Kind == ast.KindPropertyDeclaration {
@@ -1099,7 +1183,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 								appendDeclared(c, declaredProps(ctx.SourceFile, pd.Initializer, opts.customValidators, propWrappers, resolveSymbol))
 							}
 							if name == "props" && pd.Type != nil {
-								appendDeclared(c, typeProps(pd.Type, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
+								appendDeclared(c, typeProps(pd.Type, getAliases, resolveSymbol, scopes, map[string]bool{}, ""))
 							}
 						} else if (member.Kind == ast.KindGetAccessor || member.Kind == ast.KindMethodDeclaration) && ast.IsStatic(member) && propertyName(member.Name()) == "propTypes" {
 							body := member.Body()
@@ -1119,30 +1203,45 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 							appendDeclared(c, declaredProps(ctx.SourceFile, member.AsPropertyAssignment().Initializer, opts.customValidators, propWrappers, resolveSymbol))
 						}
 					}
-				}
-				{
-					// Function parameters are the root aliases for SFCs.
+				default:
 					if isFunctionLike(c.node) {
 						componentType := reactutil.FunctionComponentType(c.node, resolveSymbol)
 						parameters := reactutil.FunctionParameters(c.node)
 						if len(parameters) > 0 && parameters[0].Kind == ast.KindParameter {
 							decl := parameters[0].AsParameterDeclaration()
-							if decl.Name().Kind != ast.KindIdentifier || decl.Name().AsIdentifier().Text == "props" {
-								bindingPath(decl.Name(), nil, c)
-							}
 							if decl.Type != nil && (componentType == nil || componentType.Parent == nil || componentType.Parent.Kind != ast.KindCallExpression) {
 								componentType = decl.Type
 							}
 						}
 						if componentType != nil {
-							appendDeclared(c, typeProps(componentType, aliases, resolveSymbol, scopes, map[string]bool{}, ""))
+							appendDeclared(c, typeProps(componentType, getAliases, resolveSymbol, scopes, map[string]bool{}, ""))
 						}
 					}
-					c.walkUsage(c.node, nested, checkAsyncSafe)
 				}
 			}
-			addAssignmentDeclarations(ctx.SourceFile, components, opts.customValidators, propWrappers, resolveSymbol)
+
+			if len(propTypesAssignments) > 0 {
+				addAssignmentDeclarations(ctx.SourceFile, propTypesAssignments, components, opts.customValidators, propWrappers, resolveSymbol)
+			}
+
 			for _, c := range components {
+				if len(c.declared) == 0 {
+					continue
+				}
+				c.used = map[string]bool{}
+				c.aliases = map[*ast.Symbol][]string{}
+				c.resolve = resolveSymbol
+				if isFunctionLike(c.node) {
+					// Function parameters are the root aliases for SFCs.
+					parameters := reactutil.FunctionParameters(c.node)
+					if len(parameters) > 0 && parameters[0].Kind == ast.KindParameter {
+						decl := parameters[0].AsParameterDeclaration()
+						if decl.Name().Kind != ast.KindIdentifier || decl.Name().AsIdentifier().Text == "props" {
+							bindingPath(decl.Name(), nil, c)
+						}
+					}
+				}
+				c.walkUsage(c.node, nested, checkAsyncSafe)
 				c.report(ctx, opts, c.declared)
 			}
 		},

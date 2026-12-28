@@ -3,8 +3,13 @@ package jsx_fragments
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestJsxFragmentsExtras locks in behavior not covered by the upstream suite:
@@ -422,5 +427,95 @@ func TestJsxFragmentsExtras(t *testing.T) {
 				{MessageId: "preferFragment", Line: 2, Column: 1},
 			},
 		},
+
+		// ---- Lowercase import alias and lowercase variable alias (including hoisted after JSX) ----
+		{
+			Code:   "import { Fragment as frag } from 'react';\n<frag><div /></frag>;",
+			Output: []string{"import { Fragment as frag } from 'react';\n<><div /></>;"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 2, Column: 1},
+			},
+		},
+		{
+			Code:   "const frag = React.Fragment;\n<frag><div /></frag>;",
+			Output: []string{"const frag = React.Fragment;\n<><div /></>;"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 2, Column: 1},
+			},
+		},
+		{
+			Code:   "<frag><div /></frag>;\nconst frag = React.Fragment;",
+			Output: []string{"<><div /></>;\nconst frag = React.Fragment;"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 1, Column: 1},
+			},
+		},
+
+		// ---- Source order preserved when mixing confirmed React.Fragment and variable alias ----
+		{
+			Code:   "const F = React.Fragment;\nconst a = [<F><div /></F>, <React.Fragment><span /></React.Fragment>, <F />];",
+			Output: []string{"const F = React.Fragment;\nconst a = [<><div /></>, <><span /></>, <></>];"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 2, Column: 12},
+				{MessageId: "preferFragment", Line: 2, Column: 28},
+				{MessageId: "preferFragment", Line: 2, Column: 71},
+			},
+		},
+		// ---- Unmatched JSX element before variable alias declaration still reports in source order ----
+		{
+			Code:   "const a = <div />;\nconst F = React.Fragment;\nconst b = [<F><span /></F>, <React.Fragment />];",
+			Output: []string{"const a = <div />;\nconst F = React.Fragment;\nconst b = [<><span /></>, <></>];"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 3, Column: 12},
+				{MessageId: "preferFragment", Line: 3, Column: 29},
+			},
+		},
+		// ---- Fragment import aliases inside declare module and dotted namespace blocks ----
+		{
+			Code:   "declare module 'virtual' {\n  import { Fragment as F } from 'react';\n}\n<F><div /></F>;",
+			Output: []string{"declare module 'virtual' {\n  import { Fragment as F } from 'react';\n}\n<><div /></>;"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 4, Column: 1},
+			},
+		},
+		{
+			Code:   "declare namespace A.B {\n  import { Fragment as G } from 'react';\n}\n<G><div /></G>;",
+			Output: []string{"declare namespace A.B {\n  import { Fragment as G } from 'react';\n}\n<><div /></>;"},
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferFragment", Line: 4, Column: 1},
+			},
+		},
 	})
+}
+
+func TestJsxFragmentsNonJsxFileReturnsNilListeners(t *testing.T) {
+	root := fixtures.GetRootDir()
+	fileName := tspath.ResolvePath(root.Dir, "plain.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{fileName: "export const x: number = 1;"})
+	program, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames: []string{fileName},
+		Host:          hostfs.CreateCompilerHost(root.Dir, fs),
+		CompilerOptions: &core.CompilerOptions{
+			Module: core.ModuleKindESNext,
+		},
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf := program.GetSourceFile(fileName)
+	if sf == nil {
+		t.Fatalf("missing source file %q", fileName)
+	}
+	ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, program)
+	if listeners := JsxFragmentsRule.Run(ctx, nil); listeners != nil {
+		t.Fatalf("expected nil listeners for non-JSX .ts file, got %d listeners", len(listeners))
+	}
 }
