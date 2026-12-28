@@ -124,9 +124,9 @@ func (c *compiledOptions) zonesForBasePath(basePath string, windows bool) *compi
 // pathValidator decides, for one `from` entry of a zone, whether an import is
 // restricted and whether the zone's `except` list applies to it.
 type pathValidator struct {
-	isPathRestricted   func(absoluteImportPath string) bool
+	isPathRestricted   func(globCache *import_utils.GlobMatcherCache, absoluteImportPath string) bool
 	hasValidExceptions bool
-	isPathException    func(absoluteImportPath string) bool
+	isPathException    func(globCache *import_utils.GlobMatcherCache, absoluteImportPath string) bool
 	invalidException   rule.RuleMessage
 }
 
@@ -161,6 +161,7 @@ var NoRestrictedPathsRule = rule.Rule{
 		}
 
 		var applicable []int
+		var globCache import_utils.GlobMatcherCache
 
 		return import_utils.VisitModules(func(source modules.Source) {
 			absoluteImportPath, _, ok := program.FromContext(&ctx).ResolveModule(ctx.SourceFile, source)
@@ -173,7 +174,7 @@ var NoRestrictedPathsRule = rule.Rule{
 
 				applicable = applicable[:0]
 				for j := range validators {
-					if validators[j].isPathRestricted(absoluteImportPath) {
+					if validators[j].isPathRestricted(&globCache, absoluteImportPath) {
 						applicable = append(applicable, j)
 					}
 				}
@@ -184,7 +185,7 @@ var NoRestrictedPathsRule = rule.Rule{
 					}
 				}
 				for _, j := range applicable {
-					if validators[j].hasValidExceptions && !validators[j].isPathException(absoluteImportPath) {
+					if validators[j].hasValidExceptions && !validators[j].isPathException(&globCache, absoluteImportPath) {
 						ctx.ReportNode(source.Specifier(), unexpectedPathMessage(source.Specifier().Text(), z.message))
 					}
 				}
@@ -274,7 +275,7 @@ func makePathValidators(fromPaths []string, except []string, basePath string, wi
 
 	if anyGlob && anyNonGlob {
 		return []pathValidator{{
-			isPathRestricted:   func(string) bool { return true },
+			isPathRestricted:   func(*import_utils.GlobMatcherCache, string) bool { return true },
 			hasValidExceptions: false,
 			invalidException: rule.RuleMessage{
 				Id:          "mixedGlobAndNonGlob",
@@ -302,8 +303,8 @@ func makePathValidators(fromPaths []string, except []string, basePath string, wi
 func computeGlobPatternPathValidator(absoluteFrom string, except []string, windows bool) pathValidator {
 	fromMatcher := import_utils.CompileGlob(absoluteFrom, minimatch3.Options{})
 	validator := pathValidator{
-		isPathRestricted: func(absoluteImportPath string) bool {
-			return fromMatcher.Match(absoluteImportPath)
+		isPathRestricted: func(globCache *import_utils.GlobMatcherCache, absoluteImportPath string) bool {
+			return globCache.Match(fromMatcher, absoluteImportPath)
 		},
 		hasValidExceptions: true,
 		invalidException: rule.RuleMessage{
@@ -331,9 +332,9 @@ func computeGlobPatternPathValidator(absoluteFrom string, except []string, windo
 		}
 		matchers = append(matchers, import_utils.CompileGlob(exception, minimatch3.Options{}))
 	}
-	validator.isPathException = func(absoluteImportPath string) bool {
+	validator.isPathException = func(globCache *import_utils.GlobMatcherCache, absoluteImportPath string) bool {
 		for i := range matchers {
-			if matchers[i].Match(absoluteImportPath) {
+			if globCache.Match(matchers[i], absoluteImportPath) {
 				return true
 			}
 		}
@@ -351,7 +352,7 @@ func computeAbsolutePathValidator(absoluteFrom string, except []string, windows 
 	fromComponents := pathComponents(absoluteFrom)
 	fromFirstSeg := firstPathSegment(absoluteFrom)
 	validator := pathValidator{
-		isPathRestricted: func(absoluteImportPath string) bool {
+		isPathRestricted: func(_ *import_utils.GlobMatcherCache, absoluteImportPath string) bool {
 			return containsPathPrecomputed(absoluteImportPath, fromComponents, fromFirstSeg, windows)
 		},
 		hasValidExceptions: true,
@@ -379,7 +380,7 @@ func computeAbsolutePathValidator(absoluteFrom string, except []string, windows 
 		})
 	}
 
-	validator.isPathException = func(absoluteImportPath string) bool {
+	validator.isPathException = func(_ *import_utils.GlobMatcherCache, absoluteImportPath string) bool {
 		for i := range absoluteExceptions {
 			if containsPathPrecomputed(absoluteImportPath, absoluteExceptions[i].components, absoluteExceptions[i].firstSeg, windows) {
 				return true

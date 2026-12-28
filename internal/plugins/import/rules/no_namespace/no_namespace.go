@@ -53,6 +53,7 @@ var NoNamespaceRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		ignored := getIgnoredPatterns(ctx, options)
+		var globCache import_utils.GlobMatcherCache
 		var generated map[string]bool
 		return rule.RuleListeners{
 			ast.KindNamespaceImport: func(node *ast.Node) {
@@ -67,7 +68,7 @@ var NoNamespaceRule = rule.Rule{
 				}
 				source := importDecl.ModuleSpecifier.Text()
 				for i := range ignored {
-					if ignored[i].glob.Match(source) {
+					if globCache.Match(ignored[i].glob, source) {
 						// Array.find stops at an empty pattern too, but its
 						// empty-string result is falsy in the upstream condition.
 						if ignored[i].nonEmpty {

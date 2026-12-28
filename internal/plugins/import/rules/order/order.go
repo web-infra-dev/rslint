@@ -774,7 +774,7 @@ func isExternalLookingName(name string) bool {
 	return isASCIIWord || import_utils.IsScopedModuleSpecifier(name)
 }
 
-func computeRank(entry *importEntry, opts options) float64 {
+func computeRank(entry *importEntry, opts options, globCache *import_utils.GlobMatcherCache) float64 {
 	r := opts.ranks
 	isTypeOnly := entry.importKind == "type"
 
@@ -794,7 +794,7 @@ func computeRank(entry *importEntry, opts options) float64 {
 
 	rank := math.NaN()
 	if !excluded && !excludedFromPathRank {
-		rank = computePathRank(r, entry.value)
+		rank = computePathRank(r, entry.value, globCache)
 	}
 
 	if math.IsNaN(rank) {
@@ -815,10 +815,10 @@ func computeRank(entry *importEntry, opts options) float64 {
 	return rank
 }
 
-func computePathRank(r ranks, path string) float64 {
+func computePathRank(r ranks, path string, globCache *import_utils.GlobMatcherCache) float64 {
 	for i := range r.pathGroups {
 		pg := &r.pathGroups[i]
-		if pg.matcher.Match(path) {
+		if globCache.Match(pg.matcher, path) {
 			return pg.rank
 		}
 	}
@@ -2525,11 +2525,12 @@ var OrderRule = rule.Rule{
 		}
 		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
 			var classifier *importClassifier
+			var globCache import_utils.GlobMatcherCache
 			for _, state := range collector.ordered {
 				if classifier == nil && len(state.imports) > 1 {
 					classifier = newImportClassifier(ctx)
 				}
-				finalizeBlock(reports, state, opts, source, classifier)
+				finalizeBlock(reports, state, opts, source, classifier, &globCache)
 			}
 			reports.flush(ctx)
 		}
@@ -2539,7 +2540,7 @@ var OrderRule = rule.Rule{
 
 // finalizeBlock runs newline, alphabetize, whole-item, and named checks for one
 // statement container in the rule's public diagnostic order.
-func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *sourceInfo, classifier *importClassifier) {
+func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *sourceInfo, classifier *importClassifier, globCache *import_utils.GlobMatcherCache) {
 	// A single module entry cannot participate in any whole-item diagnostic.
 	// Delay both resolution and rank construction until a block has a pair.
 	var imported []*importEntry
@@ -2549,7 +2550,7 @@ func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *s
 			if e.specifier != nil && (e.importKind != "type" || !opts.typeGroupInGroups || opts.isSortingTypesGroup) {
 				e.classifyType = classifier.classify(e.value, e.specifier)
 			}
-			r := computeRank(e, opts)
+			r := computeRank(e, opts, globCache)
 			if r == -1 {
 				continue
 			}

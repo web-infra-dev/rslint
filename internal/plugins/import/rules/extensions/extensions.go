@@ -97,6 +97,7 @@ var ExtensionsRule = rule.Rule{
 		opts := getOptions(ctx, raw)
 		settings := import_utils.SettingsFor(ctx)
 		var resolver *import_utils.ImportResolver
+		var globCache import_utils.GlobMatcherCache
 		reportedResolverError := false
 		resolve := func(source modules.Source, name string) (string, bool) {
 			if resolver == nil {
@@ -116,7 +117,7 @@ var ExtensionsRule = rule.Rule{
 			}
 			action := ""
 			for _, override := range opts.overrides {
-				if override.matcher.Match(written) {
+				if globCache.Match(override.matcher, written) {
 					action = override.action
 					break
 				}

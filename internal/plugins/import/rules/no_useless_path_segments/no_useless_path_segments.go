@@ -50,7 +50,7 @@ func indexMatcherForSettings(ctx rule.RuleContext) ([]string, *esregexp.RegExp) 
 		return defaultFileExtensions, defaultIndexPattern
 	}
 	extensions := import_utils.FileExtensions(ctx.Settings)
-	key := indexPatternKey(strings.Join(extensions, "\x00"))
+	key := indexPatternKey(import_utils.EncodeStringSliceKey(extensions))
 	pattern := program.CachedByProgram(ctx, key, func() *esregexp.RegExp {
 		// Match the upstream pattern, including settings-authored regex syntax.
 		re, _ := esregexp.Compile(indexPatternSource(extensions), "")

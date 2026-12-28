@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,26 @@ type CompiledGlob struct {
 	matcher *minimatch3.Matcher
 }
 
+var globCompileCounter atomic.Pointer[atomic.Int64]
+
+// WithGlobCompileCounterForTest attaches a counter for minimatch3.New
+// compilations performed through CompiledGlob and GlobMatcherCache and returns
+// a reader plus cleanup function. Intended for deterministic tests only.
+func WithGlobCompileCounterForTest() (compiles func() int64, cleanup func()) {
+	var counter atomic.Int64
+	prev := globCompileCounter.Swap(&counter)
+	return counter.Load, func() {
+		globCompileCounter.Store(prev)
+	}
+}
+
+func compileMinimatch(pattern string, options minimatch3.Options) *minimatch3.Matcher {
+	if counter := globCompileCounter.Load(); counter != nil {
+		counter.Add(1)
+	}
+	return minimatch3.New(pattern, options)
+}
+
 // CompileGlob compiles pattern into a CompiledGlob, retaining the compiled
 // matcher only when it stays within the admission limits.
 func CompileGlob(pattern string, options minimatch3.Options) CompiledGlob {
@@ -33,7 +54,7 @@ func CompileGlob(pattern string, options minimatch3.Options) CompiledGlob {
 	if len(pattern) > maxCachedGlobBytes {
 		return g
 	}
-	m := minimatch3.New(pattern, options)
+	m := compileMinimatch(pattern, options)
 	if m.ExpansionCount() > maxCachedGlobExpansions || m.CompiledPartCount() > maxCachedGlobParts {
 		return g
 	}
@@ -46,12 +67,70 @@ func (g CompiledGlob) Match(path string) bool {
 	if g.matcher != nil {
 		return g.matcher.Match(path)
 	}
-	return minimatch3.Match(g.pattern, path, g.options)
+	return compileMinimatch(g.pattern, g.options).Match(path)
 }
 
 // Cached reports whether g retained a pre-compiled matcher.
 func (g CompiledGlob) Cached() bool {
 	return g.matcher != nil
+}
+
+type globCacheKey struct {
+	pattern string
+	options minimatch3.Options
+}
+
+// GlobMatcherCache lazily compiles and reuses matchers for uncached
+// CompiledGlob values within a single file's rule execution. Because callers
+// own the cache in per-file state, oversized matchers are compiled at most
+// once per file and released once linting that file finishes.
+// The zero value is ready for use and allocates nothing when all globs hit
+// their pre-compiled matcher.
+type GlobMatcherCache struct {
+	matchers map[globCacheKey]*minimatch3.Matcher
+}
+
+// Match reports whether path matches g, lazily caching matchers for uncached
+// patterns in c for the lifetime of the cache.
+func (c *GlobMatcherCache) Match(g CompiledGlob, path string) bool {
+	if g.matcher != nil {
+		return g.matcher.Match(path)
+	}
+	if c == nil {
+		return g.Match(path)
+	}
+	key := globCacheKey{pattern: g.pattern, options: g.options}
+	m := c.matchers[key]
+	if m == nil {
+		m = compileMinimatch(g.pattern, g.options)
+		if c.matchers == nil {
+			c.matchers = make(map[globCacheKey]*minimatch3.Matcher, 4)
+		}
+		c.matchers[key] = m
+	}
+	return m.Match(path)
+}
+
+// EncodeStringSliceKey encodes values into an unambiguous length-prefixed
+// cache key (<len>:<value>...) so literal separators such as NUL bytes inside
+// values cannot collide with element boundaries.
+func EncodeStringSliceKey(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	total := 0
+	for _, v := range values {
+		total += len(v) + 8
+	}
+	var b strings.Builder
+	b.Grow(total)
+	var lenBuf [20]byte
+	for _, v := range values {
+		b.Write(strconv.AppendInt(lenBuf[:0], int64(len(v)), 10))
+		b.WriteByte(':')
+		b.WriteString(v)
+	}
+	return b.String()
 }
 
 // pathGroupOptions parses import/order and import/extensions' minimatch
@@ -79,7 +158,7 @@ func pathGroupOptions(raw any) minimatch3.Options {
 // NewPathGroupMatcher shares import/order and import/extensions' minimatch
 // options. An omitted options object disables comments; an explicit {} does not.
 func NewPathGroupMatcher(pattern string, raw any) *minimatch3.Matcher {
-	return minimatch3.New(pattern, pathGroupOptions(raw))
+	return compileMinimatch(pattern, pathGroupOptions(raw))
 }
 
 // CompilePathGroupGlob compiles a pathGroups/pathGroupOverrides glob respecting

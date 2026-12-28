@@ -143,6 +143,93 @@ func TestCompileGlobAdmissionCap(t *testing.T) {
 	}
 }
 
+func TestGlobMatcherCacheReusesUncachedPatterns(t *testing.T) {
+	compiles, cleanup := import_utils.WithGlobCompileCounterForTest()
+	defer cleanup()
+
+	normal := import_utils.CompileGlob("**/*.{test,spec}.ts", minimatch3.Options{})
+	if !normal.Cached() {
+		t.Fatal("expected normal glob to be cached")
+	}
+	oversized := import_utils.CompileGlob("@pkg/{01..80}", minimatch3.Options{})
+	if oversized.Cached() {
+		t.Fatal("expected @pkg/{01..80} to exceed shared cache admission cap")
+	}
+	longPattern := strings.Repeat("a/", 2100) + "*.ts"
+	oversizedBytes := import_utils.CompileGlob(longPattern, minimatch3.Options{})
+	if oversizedBytes.Cached() {
+		t.Fatal("expected >4KiB pattern to exceed shared cache admission cap")
+	}
+
+	// Cached globs must never compile through GlobMatcherCache.
+	var fileCache1 import_utils.GlobMatcherCache
+	before := compiles()
+	for i := range 20 {
+		if !fileCache1.Match(normal, fmt.Sprintf("src/f%d.test.ts", i)) {
+			t.Fatalf("normal glob missed src/f%d.test.ts", i)
+		}
+	}
+	if delta := compiles() - before; delta != 0 {
+		t.Fatalf("cached glob compiled %d times through GlobMatcherCache, want 0", delta)
+	}
+
+	// Uncached oversized glob compiles once across 100 matches in the same file cache.
+	before = compiles()
+	for i := 1; i <= 100; i++ {
+		got := fileCache1.Match(oversized, fmt.Sprintf("@pkg/%02d", i))
+		want := i <= 80
+		if got != want {
+			t.Fatalf("Match(@pkg/%02d) = %v, want %v", i, got, want)
+		}
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("oversized glob compiled %d times across 100 matches in one cache, want 1", delta)
+	}
+
+	// A second per-file cache compiles once on its own (oversized matcher is not pinned on CompiledGlob).
+	var fileCache2 import_utils.GlobMatcherCache
+	before = compiles()
+	if !fileCache2.Match(oversized, "@pkg/42") || fileCache2.Match(oversized, "@pkg/81") {
+		t.Fatal("second GlobMatcherCache returned wrong match result")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("second per-file cache compiled %d times, want 1", delta)
+	}
+
+	// Byte-oversized glob also compiles once per cache.
+	before = compiles()
+	longPrefix := strings.Repeat("a/", 2100)
+	if !fileCache2.Match(oversizedBytes, longPrefix+"one.ts") || !fileCache2.Match(oversizedBytes, longPrefix+"two.ts") {
+		t.Fatal("byte-oversized glob missed matching path")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("byte-oversized glob compiled %d times across 2 matches, want 1", delta)
+	}
+}
+
+func TestEncodeStringSliceKeyUnambiguous(t *testing.T) {
+	slices := [][]string{
+		nil,
+		{""},
+		{"", ""},
+		{".js", ".ts"},
+		{".js\x00.ts"},
+		{".js3:.ts"},
+		{"/project/shared", "/project/a", "/project/b"},
+		{"/project/shared", "/project/a\x00/project/b"},
+		{"a", "b:c"},
+		{"a3:b", "c"},
+	}
+	seen := make(map[string][]string, len(slices))
+	for _, s := range slices {
+		key := import_utils.EncodeStringSliceKey(s)
+		if prev, exists := seen[key]; exists {
+			t.Fatalf("EncodeStringSliceKey collision between %q and %q -> %q", prev, s, key)
+		}
+		seen[key] = s
+	}
+}
+
 func TestStringKeyCacheConcurrencyAndBound(t *testing.T) {
 	var cache import_utils.StringKeyCache[string]
 	var builds atomic.Int64

@@ -23,6 +23,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/order"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
@@ -2119,5 +2120,103 @@ func TestOrderPathGroupsOptionCacheAndOversizedGlob(t *testing.T) {
 		if diags := run("/order-cache/b.ts", optCache, opts); len(diags) != 1 {
 			t.Fatalf("b.ts diagnostics = %+v, want 1", diags)
 		}
+	}
+}
+
+func TestOrderOversizedGlobCompilesOncePerFile(t *testing.T) {
+	var validLines strings.Builder
+	validLines.WriteString("import pkg from '@pkg/42';\n")
+	validLines.WriteString("import React from 'react';\n")
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&validLines, "import m%03d from './m%03d';\n", i, i)
+	}
+
+	var invalidLines strings.Builder
+	invalidLines.WriteString("import React from 'react';\n")
+	invalidLines.WriteString("import pkg from '@pkg/42';\n")
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&invalidLines, "import m%03d from './m%03d';\n", i, i)
+	}
+
+	files := map[string]string{
+		"/order-glob/package.json": `{"name":"app","dependencies":{"react":"*"}}`,
+		"/order-glob/valid.ts":     validLines.String(),
+		"/order-glob/invalid.ts":   invalidLines.String(),
+		"/order-glob/single.ts":    "import pkg from '@pkg/42';\n",
+	}
+	fs := hostfs.NewOverlayVFS(osvfs.FS(), files)
+	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/order-glob", fs),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{"/order-glob/valid.ts", "/order-glob/invalid.ts", "/order-glob/single.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(file string, optCache *rule.OptionCache, opts []any) []rule.RuleDiagnostic {
+		sf := p.GetSourceFile(file)
+		var diags []rule.RuleDiagnostic
+		fc := rule.NewFileCacheWithEnvironment("/order-glob", &rule.RuleEnvironment{})
+		fc.Options = optCache
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p).
+			WithReporter(order.OrderRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			}).
+			WithFileCache(fc)
+		listeners := order.OrderRule.Run(ctx, opts)
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(visit)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		visit(sf.AsNode())
+		return diags
+	}
+
+	compiles, cleanup := import_utils.WithGlobCompileCounterForTest()
+	defer cleanup()
+
+	optCache := &rule.OptionCache{}
+	opts := []any{map[string]any{
+		"groups": []any{"external", "sibling"},
+		"pathGroups": []any{
+			map[string]any{"pattern": "@pkg/{01..80}", "group": "external", "position": "before"},
+		},
+		"pathGroupsExcludedImportTypes": []any{"builtin"},
+	}}
+
+	// First file (cold OptionCache): 1 admission check compile + 1 per-file compile across 102 imports.
+	before := compiles()
+	if diags := run("/order-glob/valid.ts", optCache, opts); len(diags) != 0 {
+		t.Fatalf("valid.ts unexpected diagnostics: %+v", diags)
+	}
+	if delta := compiles() - before; delta != 2 {
+		t.Fatalf("first file with 102 imports compiled %d times, want 2 (1 option admission check + 1 per-file reuse)", delta)
+	}
+
+	// Second file (warm OptionCache): 1 per-file compile across 102 imports, and matching stays accurate.
+	before = compiles()
+	if diags := run("/order-glob/invalid.ts", optCache, opts); len(diags) != 1 {
+		t.Fatalf("invalid.ts diagnostics = %+v, want 1", diags)
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("second file with 102 imports compiled %d times, want 1", delta)
+	}
+
+	// Single-import file does not evaluate ranks and must compile 0 times.
+	before = compiles()
+	if diags := run("/order-glob/single.ts", optCache, opts); len(diags) != 0 {
+		t.Fatalf("single.ts unexpected diagnostics: %+v", diags)
+	}
+	if delta := compiles() - before; delta != 0 {
+		t.Fatalf("single-import file compiled %d times, want 0", delta)
 	}
 }

@@ -362,7 +362,7 @@ func loadDependencies(p *program.Program, fileName string, compiled *compiledOpt
 	if len(resolved) == 1 {
 		return &readSingleManifest(p, resolved[0]).deps
 	}
-	key := multiManifestDepsKey(strings.Join(resolved, "\x00"))
+	key := multiManifestDepsKey(import_utils.EncodeStringSliceKey(resolved))
 	return program.CachedByUniverse(p, key, func() *dependencySet {
 		var merged dependencySet
 		for _, dir := range resolved {
@@ -440,8 +440,13 @@ func realPackageName(p *program.Program, resolved string) string {
 			if root == "" {
 				return ""
 			}
-			if pkg := packagejson.Read(p, root); pkg != nil {
+			pkg, decoded, text, ok := packagejson.ReadOrText(p, root)
+			if decoded && pkg != nil {
 				if name, ok := pkg.Field("name").(string); ok && name != "" {
+					return name
+				}
+			} else if ok {
+				if name := decodePackageName(text); name != "" {
 					return name
 				}
 			}
@@ -453,6 +458,28 @@ func realPackageName(p *program.Program, resolved string) string {
 		}
 		return ""
 	})
+}
+
+// decodePackageName reads only the exact "name" string field from a manifest
+// without decoding unrelated fields into float64 (so out-of-range numbers like
+// 1e400 elsewhere in package.json do not hide the package's name).
+func decodePackageName(text string) string {
+	if !strings.Contains(text, "name") && !strings.Contains(text, `\u`) {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(text), &fields) != nil {
+		return ""
+	}
+	rawName, ok := fields["name"]
+	if !ok {
+		return ""
+	}
+	var name string
+	if json.Unmarshal(rawName, &name) != nil {
+		return ""
+	}
+	return name
 }
 
 // npm accepts bundled declarations as either an array or an object. Since

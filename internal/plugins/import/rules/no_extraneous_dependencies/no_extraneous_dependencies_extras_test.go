@@ -17,6 +17,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
 func missing(name string, line, column, endLine, endColumn int) []rule_tester.InvalidTestCaseError {
@@ -355,6 +356,125 @@ func TestExplicitSinglePackageDirEmptyFileErrors(t *testing.T) {
 		if diags := lintWithRule(p, "/error-project/empty.ts", "/error-project", optCache, brokenOpts); len(diags) != 1 || !strings.HasPrefix(diags[0].Message.Description, "The package.json file could not be parsed: ") {
 			t.Fatalf("broken packageDir diagnostics = %+v", diags)
 		}
+	}
+}
+
+func TestMultiPackageDirKeyNoNulCollision(t *testing.T) {
+	type fileCase struct {
+		file       string
+		opts       []any
+		wantReport bool
+	}
+	caseA := fileCase{
+		file:       "/project/a.ts",
+		opts:       []any{map[string]any{"packageDir": []any{"/project/shared", "/project/a", "/project/b"}}},
+		wantReport: false,
+	}
+	caseB := fileCase{
+		file:       "/project/b.ts",
+		opts:       []any{map[string]any{"packageDir": []any{"/project/shared", "/project/a\x00/project/b"}}},
+		wantReport: true,
+	}
+
+	for _, order := range []struct {
+		name  string
+		cases []fileCase
+	}{
+		{"A_then_B", []fileCase{caseA, caseB}},
+		{"B_then_A", []fileCase{caseB, caseA}},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			files := map[string]string{
+				"/project/shared/package.json":           `{}`,
+				"/project/a/package.json":                `{"dependencies":{"foo":"1"}}`,
+				"/project/b/package.json":                `{}`,
+				"/project/node_modules/foo/package.json": `{"name":"foo","main":"index.js"}`,
+				"/project/node_modules/foo/index.js":     `module.exports = 1;`,
+				"/project/a.ts":                          `import "foo";`,
+				"/project/b.ts":                          `import "foo";`,
+			}
+			fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+			p, err := program.NewFromRoots(program.RootOptions{
+				Host:            hostfs.CreateCompilerHost("/project", fs),
+				CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+				RootFileNames:   []string{"/project/a.ts", "/project/b.ts"},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			optCache := &rule.OptionCache{}
+			for _, tc := range order.cases {
+				diags := lintWithRule(p, tc.file, "/project", optCache, tc.opts)
+				if tc.wantReport {
+					if len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'foo'") {
+						t.Fatalf("%s: diagnostics = %+v, want 1 error for 'foo'", tc.file, diags)
+					}
+				} else if len(diags) != 0 {
+					t.Fatalf("%s: unexpected diagnostics: %+v", tc.file, diags)
+				}
+			}
+		})
+	}
+}
+
+func TestRealPackageNameWithFloatOverflowMetadata(t *testing.T) {
+	files := map[string]string{
+		"/overflow/package.json":                             `{"name":"app","dependencies":{"real":"1"}}`,
+		"/overflow/node_modules/alias/package.json":          `{"name":"real","main":"index.js","metadata":1e400}`,
+		"/overflow/node_modules/alias/index.js":              `module.exports = 1;`,
+		"/overflow/node_modules/unlisted-alias/package.json": `{"name":"unlisted-real","main":"index.js","metadata":1e400}`,
+		"/overflow/node_modules/unlisted-alias/index.js":     `module.exports = 1;`,
+		"/overflow/node_modules/upper-alias/package.json":    `{"NAME":"real","main":"index.js","metadata":1e400}`,
+		"/overflow/node_modules/upper-alias/index.js":        `module.exports = 1;`,
+		"/overflow/index.ts":                                 `import "alias";`,
+		"/overflow/unlisted.ts":                              `import "unlisted-alias";`,
+		"/overflow/upper.ts":                                 `import "upper-alias";`,
+	}
+
+	for _, preDecode := range []bool{false, true} {
+		name := "raw_text"
+		if preDecode {
+			name = "after_failed_packagejson_read"
+		}
+		t.Run(name, func(t *testing.T) {
+			fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+			p, err := program.NewFromRoots(program.RootOptions{
+				Host:            hostfs.CreateCompilerHost("/overflow", fs),
+				CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+				RootFileNames:   []string{"/overflow/index.ts", "/overflow/unlisted.ts", "/overflow/upper.ts"},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if preDecode {
+				// Simulate an earlier caller triggering full map[string]any decode, which fails on 1e400.
+				if pkg := packagejson.Read(p, "/overflow/node_modules/alias"); pkg != nil {
+					t.Fatalf("expected packagejson.Read to fail on float64 overflow, got %#v", pkg)
+				}
+				if pkg := packagejson.Read(p, "/overflow/node_modules/unlisted-alias"); pkg != nil {
+					t.Fatalf("expected packagejson.Read to fail on float64 overflow, got %#v", pkg)
+				}
+				if pkg := packagejson.Read(p, "/overflow/node_modules/upper-alias"); pkg != nil {
+					t.Fatalf("expected packagejson.Read to fail on float64 overflow, got %#v", pkg)
+				}
+			}
+
+			optCache := &rule.OptionCache{}
+			// Resolved package is named "real", which is declared in root dependencies -> accepted.
+			if diags := lintWithRule(p, "/overflow/index.ts", "/overflow", optCache, nil); len(diags) != 0 {
+				t.Fatalf("index.ts unexpected diagnostics: %+v", diags)
+			}
+			// Unlisted alias preserves its real package name ("unlisted-real") instead of walking up to "app".
+			if diags := lintWithRule(p, "/overflow/unlisted.ts", "/overflow", optCache, nil); len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'unlisted-real'") {
+				t.Fatalf("unlisted.ts diagnostics = %+v, want error naming 'unlisted-real'", diags)
+			}
+			// Exact lowercase "name" key is required: "NAME" must not match and walks up to parent ("app").
+			if diags := lintWithRule(p, "/overflow/upper.ts", "/overflow", optCache, nil); len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'app'") {
+				t.Fatalf("upper.ts diagnostics = %+v, want error walking up to 'app'", diags)
+			}
+		})
 	}
 }
 

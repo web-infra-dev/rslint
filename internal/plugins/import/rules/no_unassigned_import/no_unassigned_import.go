@@ -69,6 +69,7 @@ var NoUnassignedImportRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		allowOpts := getAllowOptions(ctx, options)
+		var globCache import_utils.GlobMatcherCache
 		var cwdGlobs []import_utils.CompiledGlob
 		cwdLoaded := false
 		isAllowed := func(source string) bool {
@@ -86,7 +87,7 @@ var NoUnassignedImportRule = rule.Rule{
 			}
 			source = filepath.ToSlash(source)
 			for i := range allowOpts.rawGlobs {
-				if allowOpts.rawGlobs[i].Match(source) {
+				if globCache.Match(allowOpts.rawGlobs[i], source) {
 					return true
 				}
 			}
@@ -101,7 +102,7 @@ var NoUnassignedImportRule = rule.Rule{
 				cwdLoaded = true
 			}
 			for i := range cwdGlobs {
-				if cwdGlobs[i].Match(source) {
+				if globCache.Match(cwdGlobs[i], source) {
 					return true
 				}
 			}
