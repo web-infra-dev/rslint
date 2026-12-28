@@ -559,17 +559,25 @@ func (s *floatingPromisesState) isPromiseLikeWithApparent(node *ast.Node, t *che
 	return false
 }
 
+func firstTypeArgument(typeArgs []*checker.Type) *checker.Type {
+	if len(typeArgs) == 0 {
+		return nil
+	}
+	return typeArgs[0]
+}
+
 func (s *floatingPromisesState) isApparentPromiseArray(node *ast.Node, apparent *checker.Type) bool {
 	if apparent == nil || checker.Type_objectFlags(apparent)&checker.ObjectFlagsReference == 0 {
 		return false
 	}
 	if checker.Checker_isArrayType(s.ctx.TypeChecker, apparent) {
-		if typeArgs := checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent); len(typeArgs) > 0 {
-			if s.isPromiseLikeWithApparent(node, typeArgs[0], nil) {
-				return true
-			}
-		}
-	} else if checker.IsTupleType(apparent) {
+		return s.isPromiseLikeWithApparent(
+			node,
+			firstTypeArgument(checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent)),
+			nil,
+		)
+	}
+	if checker.IsTupleType(apparent) {
 		for _, tupleElementType := range checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent) {
 			if s.isPromiseLikeWithApparent(node, tupleElementType, nil) {
 				return true

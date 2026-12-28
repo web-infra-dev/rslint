@@ -109,9 +109,6 @@ type allowMemo struct {
 }
 
 func (m *allowMemo) lookup(t *checker.Type) (allowed bool, hitCycle bool, ok bool) {
-	if m == nil || m.entries == nil {
-		return false, false, false
-	}
 	state, exists := m.entries[t]
 	if !exists {
 		return false, false, false
@@ -135,9 +132,6 @@ func (m *allowMemo) lookup(t *checker.Type) (allowed bool, hitCycle bool, ok boo
 }
 
 func (m *allowMemo) begin(t *checker.Type) {
-	if m.entries == nil {
-		m.entries = make(map[*checker.Type]int, 8)
-	}
 	m.entries[t] = allowMemoVisiting
 }
 
@@ -172,55 +166,13 @@ func (c *templateExpressionTypeChecker) isAllowedByTail(innerType *checker.Type)
 	return c.options.AllowRegExp && utils.GetTypeName(c.typeChecker, innerType) == "RegExp"
 }
 
-func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, memo *allowMemo) (bool, bool) {
+func (c *templateExpressionTypeChecker) isAllowedLeaf(innerType *checker.Type) (allowed bool, composite bool) {
 	if innerType == nil {
 		return false, false
 	}
-	if utils.IsUnionType(innerType) {
-		if memo == nil {
-			memo = &allowMemo{}
-		}
-		if allowed, hitCycle, ok := memo.lookup(innerType); ok {
-			return allowed, hitCycle
-		}
-		memo.begin(innerType)
-		hitCycle := false
-		for _, part := range innerType.Types() {
-			partAllowed, partCycle := c.isAllowed(part, memo)
-			if partCycle {
-				hitCycle = true
-			}
-			if !partAllowed {
-				memo.finishDisallowed(innerType, hitCycle)
-				return false, hitCycle
-			}
-		}
-		memo.finishAllowed(innerType)
-		return true, false
+	if utils.IsUnionType(innerType) || utils.IsIntersectionType(innerType) {
+		return false, true
 	}
-	if utils.IsIntersectionType(innerType) {
-		if memo == nil {
-			memo = &allowMemo{}
-		}
-		if allowed, hitCycle, ok := memo.lookup(innerType); ok {
-			return allowed, hitCycle
-		}
-		memo.begin(innerType)
-		hitCycle := false
-		for _, part := range innerType.Types() {
-			partAllowed, partCycle := c.isAllowed(part, memo)
-			if partCycle {
-				hitCycle = true
-			}
-			if partAllowed {
-				memo.finishAllowed(innerType)
-				return true, false
-			}
-		}
-		memo.finishDisallowed(innerType, hitCycle)
-		return false, hitCycle
-	}
-
 	if utils.IsTypeFlagSet(innerType, checker.TypeFlagsStringLike) {
 		return true, false
 	}
@@ -232,20 +184,7 @@ func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, memo 
 	}
 	if c.options.AllowArray &&
 		(checker.Checker_isArrayType(c.typeChecker, innerType) || checker.IsTupleType(innerType)) {
-		if memo == nil {
-			memo = &allowMemo{}
-		}
-		if allowed, hitCycle, ok := memo.lookup(innerType); ok {
-			return allowed, hitCycle
-		}
-		memo.begin(innerType)
-		elemAllowed, elemCycle := c.isAllowed(utils.GetNumberIndexType(c.typeChecker, innerType), memo)
-		if elemAllowed || c.isAllowedByTail(innerType) {
-			memo.finishAllowed(innerType)
-			return true, false
-		}
-		memo.finishDisallowed(innerType, elemCycle)
-		return false, elemCycle
+		return false, true
 	}
 	if c.options.AllowBoolean && utils.IsTypeFlagSet(innerType, checker.TypeFlagsBooleanLike) {
 		return true, false
@@ -261,6 +200,117 @@ func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, memo 
 	}
 
 	return c.isAllowedByTail(innerType), false
+}
+
+// isAllowed checks whether innerType is allowed in a template literal
+// expression. Flat unions/intersections and non-composite arrays resolve
+// without allocating a cycle-detection memo; nested or recursive composite
+// types fall back to a stack-local memo map.
+func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type) bool {
+	if innerType == nil {
+		return false
+	}
+	if utils.IsUnionType(innerType) {
+		for _, part := range innerType.Types() {
+			allowed, composite := c.isAllowedLeaf(part)
+			if composite {
+				return c.isAllowedWithMemo(innerType)
+			}
+			if !allowed {
+				return false
+			}
+		}
+		return true
+	}
+	if utils.IsIntersectionType(innerType) {
+		for _, part := range innerType.Types() {
+			allowed, composite := c.isAllowedLeaf(part)
+			if composite {
+				return c.isAllowedWithMemo(innerType)
+			}
+			if allowed {
+				return true
+			}
+		}
+		return false
+	}
+
+	allowed, composite := c.isAllowedLeaf(innerType)
+	if !composite {
+		return allowed
+	}
+	elemType := utils.GetNumberIndexType(c.typeChecker, innerType)
+	elemAllowed, elemComposite := c.isAllowedLeaf(elemType)
+	if !elemComposite {
+		return elemAllowed || c.isAllowedByTail(innerType)
+	}
+	return c.isAllowedWithMemo(innerType)
+}
+
+func (c *templateExpressionTypeChecker) isAllowedWithMemo(innerType *checker.Type) bool {
+	memo := allowMemo{entries: make(map[*checker.Type]int, 8)}
+	allowed, _ := c.isAllowedComposite(innerType, &memo)
+	return allowed
+}
+
+func (c *templateExpressionTypeChecker) isAllowedComposite(innerType *checker.Type, memo *allowMemo) (bool, bool) {
+	if innerType == nil {
+		return false, false
+	}
+	if utils.IsUnionType(innerType) {
+		if allowed, hitCycle, ok := memo.lookup(innerType); ok {
+			return allowed, hitCycle
+		}
+		memo.begin(innerType)
+		hitCycle := false
+		for _, part := range innerType.Types() {
+			partAllowed, partCycle := c.isAllowedComposite(part, memo)
+			if partCycle {
+				hitCycle = true
+			}
+			if !partAllowed {
+				memo.finishDisallowed(innerType, hitCycle)
+				return false, hitCycle
+			}
+		}
+		memo.finishAllowed(innerType)
+		return true, false
+	}
+	if utils.IsIntersectionType(innerType) {
+		if allowed, hitCycle, ok := memo.lookup(innerType); ok {
+			return allowed, hitCycle
+		}
+		memo.begin(innerType)
+		hitCycle := false
+		for _, part := range innerType.Types() {
+			partAllowed, partCycle := c.isAllowedComposite(part, memo)
+			if partCycle {
+				hitCycle = true
+			}
+			if partAllowed {
+				memo.finishAllowed(innerType)
+				return true, false
+			}
+		}
+		memo.finishDisallowed(innerType, hitCycle)
+		return false, hitCycle
+	}
+
+	allowed, composite := c.isAllowedLeaf(innerType)
+	if !composite {
+		return allowed, false
+	}
+	if allowed, hitCycle, ok := memo.lookup(innerType); ok {
+		return allowed, hitCycle
+	}
+	memo.begin(innerType)
+	elemAllowed, elemCycle := c.isAllowedComposite(utils.GetNumberIndexType(c.typeChecker, innerType), memo)
+	if elemAllowed || c.isAllowedByTail(innerType) {
+		memo.finishAllowed(innerType)
+		return true, false
+	}
+	memo.finishDisallowed(innerType, elemCycle)
+	return false, elemCycle
 }
 
 var RestrictTemplateExpressionsRule = rule.CreateRule(rule.Rule{
@@ -297,7 +347,7 @@ var RestrictTemplateExpressionsRule = rule.CreateRule(rule.Rule{
 					if expressionType != nil && utils.IsTypeFlagSet(expressionType, checker.TypeFlagsStringLike) {
 						continue
 					}
-					if allowed, _ := typeChecker.isAllowed(expressionType, nil); !allowed {
+					if !typeChecker.isAllowed(expressionType) {
 						ctx.ReportNode(expression, buildInvalidTypeMessage(ctx.TypeChecker.TypeToString(expressionType)))
 					}
 				}
