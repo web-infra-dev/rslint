@@ -3,7 +3,11 @@ package no_restricted_properties
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -510,6 +514,71 @@ func TestNoRestrictedPropertiesExtras(t *testing.T) {
 					Line:      1, Column: 5, EndLine: 1, EndColumn: 19,
 				}},
 			},
+
+			// ---- Non-canonical RegExp flag order must not be skipped by identifier gating ----
+			{
+				Code:    `foo[/a/ig]`,
+				Options: []any{map[string]any{"property": "/a/gi"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "restrictedProperty",
+					Message:   "'/a/gi' is restricted from being used.",
+					Line:      1, Column: 1, EndLine: 1, EndColumn: 11,
+				}},
+			},
+			{
+				Code:    `foo[/a/ig]`,
+				Options: []any{map[string]any{"object": "foo", "property": "/a/gi"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "restrictedObjectProperty",
+					Message:   "'foo./a/gi' is restricted from being used.",
+					Line:      1, Column: 1, EndLine: 1, EndColumn: 11,
+				}},
+			},
+
+			// ---- Escaped computed string key must not be bypassed by identifier gating ----
+			{
+				Code:    `foo["\x62ar"]`,
+				Options: []any{map[string]any{"object": "foo", "property": "bar"}},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "restrictedObjectProperty",
+					Message:   "'foo.bar' is restricted from being used.",
+					Line:      1, Column: 1, EndLine: 1, EndColumn: 14,
+				}},
+			},
+
+			// ---- More than 8 restricted names disables gating and still matches ----
+			{
+				Code: `obj.p9`,
+				Options: []any{
+					map[string]any{"property": "p1"},
+					map[string]any{"property": "p2"},
+					map[string]any{"property": "p3"},
+					map[string]any{"property": "p4"},
+					map[string]any{"property": "p5"},
+					map[string]any{"property": "p6"},
+					map[string]any{"property": "p7"},
+					map[string]any{"property": "p8"},
+					map[string]any{"property": "p9"},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "restrictedProperty",
+					Message:   "'p9' is restricted from being used.",
+					Line:      1, Column: 1, EndLine: 1, EndColumn: 7,
+				}},
+			},
 		},
 	)
+}
+
+func TestNoRestrictedPropertiesOptionCacheAndGate(t *testing.T) {
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/unrelated.ts", PathKey: "/unrelated.ts"},
+		"const value = Object.keys({});",
+		core.ScriptKindTS,
+	)
+	opts := []any{map[string]any{"object": "Object", "property": "__defineGetter__"}}
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	if listeners := NoRestrictedPropertiesRule.Run(ctx, opts); listeners != nil {
+		t.Fatal("expected nil listeners when restricted pair property is absent even though object is present")
+	}
 }

@@ -56,6 +56,10 @@ var NoUselessCallRule = rule.Rule{
 	Name:   "no-useless-call",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "call", "apply") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee, methodName := isCallOrNonVariadicApply(node)
@@ -86,13 +90,13 @@ var NoUselessCallRule = rule.Rule{
 				if expectedThis == nil {
 					matches = utils.IsNullOrUndefined(thisArg)
 				} else {
-					matches = utils.HasSameTokens(ctx.SourceFile, expectedThis, thisArg)
+					matches = utils.HasSameTokens(ruleCtx.SourceFile, expectedThis, thisArg)
 				}
 				if !matches {
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "unnecessaryCall",
 					Description: "Unnecessary '." + methodName + "()'.",
 				})

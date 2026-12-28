@@ -266,9 +266,16 @@ var PreferDestructuringRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
+		checkDecls := opts.variableDeclarator.array || opts.variableDeclarator.object
+		checkAssigns := opts.assignmentExpression.array || opts.assignmentExpression.object
+		if !checkDecls && !checkAssigns {
+			return nil
+		}
 
-		return rule.RuleListeners{
-			ast.KindVariableDeclaration: func(node *ast.Node) {
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if checkDecls {
+			listeners[ast.KindVariableDeclaration] = func(node *ast.Node) {
 				declaration := node.AsVariableDeclaration()
 				if declaration == nil || declaration.Initializer == nil {
 					return
@@ -281,15 +288,17 @@ var PreferDestructuringRule = rule.Rule{
 				}
 
 				performCheck(
-					ctx,
+					ruleCtx,
 					opts,
 					declaration.Name(),
 					declaration.Initializer,
 					node,
 					true,
 				)
-			},
-			ast.KindBinaryExpression: func(node *ast.Node) {
+			}
+		}
+		if checkAssigns {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				assignment := node.AsBinaryExpression()
 				// Most binary expressions are not assignments. Keep the complete
 				// predicate for `=` so legal TypeScript targets and recovery nodes
@@ -298,8 +307,9 @@ var PreferDestructuringRule = rule.Rule{
 					!ast.IsAssignmentExpression(node, true) {
 					return
 				}
-				performCheck(ctx, opts, assignment.Left, assignment.Right, node, false)
-			},
+				performCheck(ruleCtx, opts, assignment.Left, assignment.Right, node, false)
+			}
 		}
+		return listeners
 	},
 }

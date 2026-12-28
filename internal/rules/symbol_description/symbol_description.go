@@ -12,6 +12,10 @@ var SymbolDescriptionRule = rule.Rule{
 	Name:   "symbol-description",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Symbol") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -25,10 +29,10 @@ var SymbolDescriptionRule = rule.Rule{
 				if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 					return
 				}
-				if isUserBoundSymbol(ctx, callee) {
+				if isUserBoundSymbol(ruleCtx, callee) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "expected",
 					Description: "Expected Symbol to have a description.",
 				})

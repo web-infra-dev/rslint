@@ -2,6 +2,7 @@ package no_octal_escape
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -13,11 +14,18 @@ var NoOctalEscapeRule = rule.Rule{
 	Name:   "no-octal-escape",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '\\') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {
-				raw := scanner.GetSourceTextOfNodeFromSourceFile(ctx.SourceFile, node, false)
+				raw := scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, node, false)
+				if strings.IndexByte(raw, '\\') < 0 {
+					return
+				}
 				if seq := findOctalEscape(raw); seq != "" {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "octalEscapeSequence",
 						Description: fmt.Sprintf("Don't use octal: '\\%s'. Use '\\u....' instead.", seq),
 					})
@@ -42,10 +50,11 @@ func findOctalEscape(raw string) string {
 	n := len(raw)
 	i := 0
 	for i < n {
-		if raw[i] != '\\' {
-			i++
-			continue
+		rel := strings.IndexByte(raw[i:], '\\')
+		if rel < 0 {
+			return ""
 		}
+		i += rel
 		if i+1 >= n {
 			break
 		}

@@ -11,6 +11,10 @@ var NoNewSymbolRule = rule.Rule{
 	Name:   "no-new-symbol",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Symbol") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				expr := node.Expression()
@@ -31,11 +35,11 @@ var NoNewSymbolRule = rule.Rule{
 				// entry un-declares the builtin, so `Symbol` no longer resolves to
 				// a known global — ESLint's `globalScope.set.get("Symbol")` would
 				// be undefined and the rule stays silent.
-				if !ctx.Globals.Access("Symbol").IsDeclared() {
+				if !ruleCtx.Globals.Access("Symbol").IsDeclared() {
 					return
 				}
 
-				ctx.ReportNode(expr, rule.RuleMessage{
+				ruleCtx.ReportNode(expr, rule.RuleMessage{
 					Id:          "noNewSymbol",
 					Description: "`Symbol` cannot be called as a constructor.",
 				})

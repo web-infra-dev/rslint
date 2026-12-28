@@ -3,11 +3,13 @@ package no_unsafe_negation
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_unsafe_negation.schema.json
@@ -19,6 +21,13 @@ var NoUnsafeNegationRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '!') < 0 {
+			return nil
+		}
+		if !opts.enforceForOrderingRelations && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "in", "instanceof") {
+			return nil
+		}
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
@@ -58,11 +67,11 @@ var NoUnsafeNegationRule = rule.Rule{
 				operatorText := scanner.TokenToString(op)
 
 				// Get the range of the `!` token to find where it ends
-				negTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, left.Pos())
+				negTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, left.Pos())
 				negTokenEnd := negTokenRange.End()
 
 				// Suggestion 1: Negate the whole expression. !a in b → !(a in b)
-				afterNegText := ctx.SourceFile.Text()[negTokenEnd:node.End()]
+				afterNegText := ruleCtx.SourceFile.Text()[negTokenEnd:node.End()]
 				suggestion1 := rule.RuleSuggestion{
 					Message: rule.RuleMessage{
 						Id:          "suggestNegatedExpression",
@@ -77,18 +86,18 @@ var NoUnsafeNegationRule = rule.Rule{
 				}
 
 				// Suggestion 2: Parenthesize the negation. !a in b → (!a) in b
-				leftText := scanner.GetSourceTextOfNodeFromSourceFile(ctx.SourceFile, left, false)
+				leftText := scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, left, false)
 				suggestion2 := rule.RuleSuggestion{
 					Message: rule.RuleMessage{
 						Id:          "suggestParenthesisedNegation",
 						Description: "Wrap negation in '()' to make the intention explicit. This preserves the current behavior.",
 					},
 					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplace(ctx.SourceFile, left, "("+leftText+")"),
+						rule.RuleFixReplace(ruleCtx.SourceFile, left, "("+leftText+")"),
 					},
 				}
 
-				ctx.ReportNodeWithSuggestions(left, rule.RuleMessage{
+				ruleCtx.ReportNodeWithSuggestions(left, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: fmt.Sprintf("Unexpected negating the left operand of '%s' operator.", operatorText),
 				}, suggestion1, suggestion2)

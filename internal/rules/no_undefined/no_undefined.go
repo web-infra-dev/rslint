@@ -24,6 +24,10 @@ var NoUndefinedRule = rule.Rule{
 	Name:   "no-undefined",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "undefined") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
 				if node.Text() != "undefined" {
@@ -32,7 +36,7 @@ var NoUndefinedRule = rule.Rule{
 				if isNonBindingUndefinedPosition(node) {
 					return
 				}
-				ctx.ReportRange(undefinedReportRange(ctx.SourceFile, node), rule.RuleMessage{
+				ruleCtx.ReportRange(undefinedReportRange(ruleCtx.SourceFile, node), rule.RuleMessage{
 					Id:          "unexpectedUndefined",
 					Description: "Unexpected use of undefined.",
 				})

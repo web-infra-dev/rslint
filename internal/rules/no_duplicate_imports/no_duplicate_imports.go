@@ -232,7 +232,14 @@ var NoDuplicateImportsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOpts []any) rule.RuleListeners {
 		opts := parseOptions(rawOpts)
-		modules := map[string][]*entry{}
+		hasImport := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "import")
+		hasExport := opts.includeExports && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "export")
+		if !hasImport && !hasExport {
+			return nil
+		}
+
+		ruleCtx := ctx
+		var modules map[string][]*entry
 
 		handle := func(declKind declarationKind) func(node *ast.Node) {
 			return func(node *ast.Node) {
@@ -271,18 +278,22 @@ var NoDuplicateImportsRule = rule.Rule{
 						}
 					}
 					for _, id := range messageIds {
-						reportMessage(&ctx, node, id, module)
+						reportMessage(&ruleCtx, node, id, module)
 					}
 				}
 
+				if modules == nil {
+					modules = make(map[string][]*entry)
+				}
 				modules[module] = append(modules[module], current)
 			}
 		}
 
-		listeners := rule.RuleListeners{
-			ast.KindImportDeclaration: handle(declImport),
+		listeners := make(rule.RuleListeners, 2)
+		if hasImport {
+			listeners[ast.KindImportDeclaration] = handle(declImport)
 		}
-		if opts.includeExports {
+		if hasExport {
 			// In tsgo, ExportDeclaration covers both ESLint's
 			// ExportNamedDeclaration (with source) and ExportAllDeclaration.
 			// `export const`, `export function`, `export default …` use

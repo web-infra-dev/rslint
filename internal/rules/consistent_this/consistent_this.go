@@ -86,7 +86,12 @@ var ConsistentThisRule = rule.Rule{
 	Name:   "consistent-this",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		aliases := parseOptions(options)
+		opts := getOptions(ctx, options)
+		if len(opts.gateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		aliases := opts.aliases
 		var diagnostics []diagnostic
 
 		reportRange := func(textRange core.TextRange, msg rule.RuleMessage) {
@@ -97,7 +102,7 @@ var ConsistentThisRule = rule.Rule{
 		}
 
 		report := func(node *ast.Node, msg rule.RuleMessage) {
-			reportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), msg)
+			reportRange(utils.TrimNodeTextRange(ruleCtx.SourceFile, node), msg)
 		}
 
 		// checkAssignment mirrors upstream's checkAssignment: node is the
@@ -106,7 +111,8 @@ var ConsistentThisRule = rule.Rule{
 		// (un-skipped) right-hand side, and hasNonEqualsOperator is true
 		// only for a compound assignment (e.g. `self += this`).
 		checkAssignment := func(node *ast.Node, name string, value *ast.Node, hasNonEqualsOperator bool) {
-			isThis := ast.SkipParentheses(value).Kind == ast.KindThisKeyword
+			unwrappedValue := skipParentheses(value)
+			isThis := unwrappedValue != nil && unwrappedValue.Kind == ast.KindThisKeyword
 			if slices.Contains(aliases, name) {
 				if !isThis || hasNonEqualsOperator {
 					report(node, aliasNotAssignedToThisMessage(name))
@@ -124,7 +130,7 @@ var ConsistentThisRule = rule.Rule{
 		// declaration belongs to — they are what the key is read off — and
 		// this index only recovers the declarations those tables drop, which
 		// findScopeVariable explains.
-		aliasDeclarations := map[scopeAlias][]*ast.Node{}
+		var aliasDeclarations map[scopeAlias][]*ast.Node
 		collectDeclaration := func(node *ast.Node) {
 			name := ast.GetNameOfDeclaration(node)
 			if name == nil || name.Kind != ast.KindIdentifier {
@@ -139,6 +145,9 @@ var ConsistentThisRule = rule.Rule{
 				return
 			}
 			key := scopeAlias{scopeNode: scopeNode, alias: text}
+			if aliasDeclarations == nil {
+				aliasDeclarations = make(map[scopeAlias][]*ast.Node)
+			}
 			aliasDeclarations[key] = append(aliasDeclarations[key], node)
 		}
 
@@ -214,9 +223,9 @@ var ConsistentThisRule = rule.Rule{
 				}
 			}
 
-			if ctx.Refs != nil {
+			if ruleCtx.Refs != nil {
 				for _, sym := range symbols {
-					for _, ref := range ctx.Refs.References(sym) {
+					for _, ref := range ruleCtx.Refs.References(sym) {
 						if referenceScopeNode(ref) != scopeNode {
 							continue
 						}
@@ -228,7 +237,7 @@ var ConsistentThisRule = rule.Rule{
 			}
 
 			for _, decl := range decls {
-				reportRange(declarationTextRange(ctx.SourceFile, decl), aliasNotAssignedToThisMessage(alias))
+				reportRange(declarationTextRange(ruleCtx.SourceFile, decl), aliasNotAssignedToThisMessage(alias))
 			}
 		}
 
@@ -239,12 +248,12 @@ var ConsistentThisRule = rule.Rule{
 		}
 
 		flush := func() {
-			ensureWasAssigned(ctx.SourceFile.AsNode())
+			ensureWasAssigned(ruleCtx.SourceFile.AsNode())
 			sort.SliceStable(diagnostics, func(i, j int) bool {
 				return diagnostics[i].textRange.Pos() < diagnostics[j].textRange.Pos()
 			})
 			for _, d := range diagnostics {
-				ctx.ReportRange(d.textRange, d.message)
+				ruleCtx.ReportRange(d.textRange, d.message)
 			}
 		}
 
@@ -255,14 +264,14 @@ var ConsistentThisRule = rule.Rule{
 					return
 				}
 				name := decl.Name()
-				if name.Kind != ast.KindIdentifier {
+				if name == nil || name.Kind != ast.KindIdentifier {
 					return
 				}
 				checkAssignment(node, name.Text(), decl.Initializer, false)
 			},
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
-				if !ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
+				if bin.OperatorToken == nil || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
 					return
 				}
 				// An assignment written inside a destructuring target is a
@@ -272,8 +281,8 @@ var ConsistentThisRule = rule.Rule{
 				if isDestructuringDefault(node) {
 					return
 				}
-				left := ast.SkipParentheses(bin.Left)
-				if left.Kind != ast.KindIdentifier {
+				left := skipParentheses(bin.Left)
+				if left == nil || left.Kind != ast.KindIdentifier {
 					return
 				}
 				checkAssignment(node, left.Text(), bin.Right, bin.OperatorToken.Kind != ast.KindEqualsToken)
@@ -509,10 +518,13 @@ func isThisWriteTarget(ref *ast.Node) bool {
 		assignment := assignments[i]
 		bin := assignment.AsBinaryExpression()
 		isPattern := isVisitedPatternTarget(bin.Left)
+		right := skipParentheses(bin.Right)
 		if (isPattern || enclosingIsPattern) &&
 			!isDestructuringDefault(assignment) &&
+			bin.OperatorToken != nil &&
 			bin.OperatorToken.Kind == ast.KindEqualsToken &&
-			ast.SkipParentheses(bin.Right).Kind == ast.KindThisKeyword {
+			right != nil &&
+			right.Kind == ast.KindThisKeyword {
 			return true
 		}
 		if isPattern {
@@ -561,8 +573,8 @@ walk:
 			}
 		case ast.KindBinaryExpression:
 			bin := parent.AsBinaryExpression()
-			if !ast.IsAssignmentOperator(bin.OperatorToken.Kind) ||
-				ast.SkipParentheses(bin.Left) != ast.SkipParentheses(node) {
+			if bin.OperatorToken == nil || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) ||
+				skipParentheses(bin.Left) != skipParentheses(node) {
 				break walk
 			}
 			assignments = append(assignments, parent)
@@ -581,15 +593,26 @@ walk:
 // parenthesis or wrapper around it (`([self]) = this`, `([self] as any) = this`)
 // leaves it an ordinary expression. A name is additionally unwrapped out of one
 // `!`, `as` or `<T>` — out of no second one, and out of no `satisfies`.
+func skipParentheses(node *ast.Node) *ast.Node {
+	for node != nil && node.Kind == ast.KindParenthesizedExpression {
+		node = node.AsParenthesizedExpression().Expression
+	}
+	return node
+}
+
 func isVisitedPatternTarget(left *ast.Node) bool {
-	unwrapped := ast.SkipParentheses(left)
+	unwrapped := skipParentheses(left)
+	if unwrapped == nil {
+		return false
+	}
 	switch unwrapped.Kind {
 	case ast.KindIdentifier:
 		return true
 	case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
 		return unwrapped == left
 	case ast.KindNonNullExpression, ast.KindAsExpression, ast.KindTypeAssertionExpression:
-		return ast.SkipParentheses(unwrapped.Expression()).Kind == ast.KindIdentifier
+		inner := skipParentheses(unwrapped.Expression())
+		return inner != nil && inner.Kind == ast.KindIdentifier
 	}
 	return false
 }
@@ -617,7 +640,7 @@ func isDestructuringDefault(node *ast.Node) bool {
 			}
 		case ast.KindBinaryExpression:
 			bin := parent.AsBinaryExpression()
-			return ast.IsAssignmentOperator(bin.OperatorToken.Kind) && bin.Left == cur
+			return bin.OperatorToken != nil && ast.IsAssignmentOperator(bin.OperatorToken.Kind) && bin.Left == cur
 		default:
 			// A shorthand property's initializer, everything a wrapper holds,
 			// and everything outside a pattern altogether all land here.
@@ -712,15 +735,44 @@ func declarationHasInitializer(decl *ast.Node) bool {
 	}
 }
 
-func parseOptions(options []any) []string {
+const maxGateAliases = 8
+
+type parsedOptions struct {
+	aliases   []string
+	gateNames []string
+}
+
+var defaultParsedOptions = parsedOptions{
+	aliases:   []string{"that"},
+	gateNames: []string{"this", "that"},
+}
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
 	if len(options) == 0 {
-		return []string{"that"}
+		return defaultParsedOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) parsedOptions {
 	aliases := make([]string, 0, len(options))
 	for _, opt := range options {
 		if s, ok := opt.(string); ok {
 			aliases = append(aliases, s)
 		}
 	}
-	return aliases
+	opts := parsedOptions{aliases: aliases}
+	if len(aliases) <= maxGateAliases {
+		gateNames := make([]string, 0, len(aliases)+1)
+		gateNames = append(gateNames, "this")
+		for _, alias := range aliases {
+			if !slices.Contains(gateNames, alias) {
+				gateNames = append(gateNames, alias)
+			}
+		}
+		opts.gateNames = gateNames
+	}
+	return opts
 }

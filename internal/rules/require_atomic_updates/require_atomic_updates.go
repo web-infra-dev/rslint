@@ -1147,6 +1147,10 @@ var RequireAtomicUpdatesRule = rule.Rule{
 	Name:   "require-atomic-updates",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "await", "yield") {
+			return nil
+		}
+		ruleCtx := ctx
 		allowProperties := parseOptions(options)
 
 		enterFunction := func(node *ast.Node) {
@@ -1154,7 +1158,7 @@ var RequireAtomicUpdatesRule = rule.Rule{
 			if flags&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) == 0 {
 				return
 			}
-			a := newAnalyzer(ctx, node, allowProperties)
+			a := newAnalyzer(ruleCtx, node, allowProperties)
 			a.run()
 		}
 

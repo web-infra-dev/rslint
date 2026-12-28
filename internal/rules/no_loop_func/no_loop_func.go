@@ -420,6 +420,9 @@ func (s *RunState) checkForLoopsCore(node *ast.Node) {
 			}
 		}
 		if !isFunctionReferenced {
+			if s.SkippedIIFEs == nil {
+				s.SkippedIIFEs = make(map[*ast.Node]bool)
+			}
 			s.SkippedIIFEs[node] = true
 			return
 		}
@@ -455,9 +458,11 @@ var NoLoopFuncRule = rule.Rule{
 	Name:   "no-loop-func",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+			return nil
+		}
 		s := &RunState{
-			Ctx:          ctx,
-			SkippedIIFEs: map[*ast.Node]bool{},
+			Ctx: ctx,
 		}
 		check := func(node *ast.Node) {
 			s.checkForLoopsCore(node)

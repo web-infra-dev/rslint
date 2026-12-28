@@ -13,6 +13,11 @@ var NoCallerRule = rule.Rule{
 	Name:   "no-caller",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "callee", "caller") {
+			return nil
+		}
+		ruleCtx := ctx
 		check := func(node *ast.Node) {
 			object, propName := utils.MemberExpressionParts(node)
 			if object == nil || propName == nil {
@@ -26,7 +31,7 @@ var NoCallerRule = rule.Rule{
 
 			name := propName.Text()
 			if name == "callee" || name == "caller" {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: fmt.Sprintf("Avoid arguments.%s.", name),
 				})

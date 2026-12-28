@@ -21,11 +21,13 @@ var NoDuplicateCaseRule = rule.Rule{
 				}
 
 				caseBlock := switchStmt.CaseBlock.AsCaseBlock()
-				if caseBlock == nil || caseBlock.Clauses == nil {
+				if caseBlock == nil || caseBlock.Clauses == nil || len(caseBlock.Clauses.Nodes) < 2 {
 					return
 				}
 
-				seen := make(map[string]bool)
+				var firstText string
+				hasFirst := false
+				var seen map[string]bool
 
 				for _, clause := range caseBlock.Clauses.Nodes {
 					if clause.Kind != ast.KindCaseClause {
@@ -39,6 +41,24 @@ var NoDuplicateCaseRule = rule.Rule{
 
 					testText := getExpressionTokenSignature(ctx.SourceFile, caseClause.Expression)
 
+					if !hasFirst {
+						firstText = testText
+						hasFirst = true
+						continue
+					}
+					if seen == nil {
+						if testText == firstText {
+							ctx.ReportNode(clause, rule.RuleMessage{
+								Id:          "unexpected",
+								Description: "Duplicate case label.",
+							})
+							continue
+						}
+						seen = make(map[string]bool, len(caseBlock.Clauses.Nodes))
+						seen[firstText] = true
+						seen[testText] = true
+						continue
+					}
 					if seen[testText] {
 						ctx.ReportNode(clause, rule.RuleMessage{
 							Id:          "unexpected",

@@ -1,8 +1,6 @@
 package no_const_assign
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -37,15 +35,12 @@ var NoConstAssignRule = rule.Rule{
 	Name:   "no-const-assign",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Every constant variable declaration contains one of these literal
-		// keywords. Avoid an identifier listener when the rule cannot report;
-		// false positives in comments or strings only retain the normal path.
-		if ctx.SourceFile != nil {
-			text := ctx.SourceFile.Text()
-			if !strings.Contains(text, "const") && !strings.Contains(text, "using") {
-				return nil
-			}
+		// Every constant variable declaration uses either the `const` or `using`
+		// keyword. Avoid registering an identifier listener when neither can occur.
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "const", "using") {
+			return nil
 		}
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			// Check every write reference in the file — including shorthand
@@ -56,11 +51,11 @@ var NoConstAssignRule = rule.Rule{
 				if !utils.IsWriteReference(node) {
 					return
 				}
-				symbol := ctx.Refs.Resolve(node)
-				if !isConstantBindingSymbol(symbol, ctx.SourceFile) {
+				symbol := ruleCtx.Refs.Resolve(node)
+				if !isConstantBindingSymbol(symbol, ruleCtx.SourceFile) {
 					return
 				}
-				ctx.ReportNode(node, buildConstMessage(node.Text()))
+				ruleCtx.ReportNode(node, buildConstMessage(node.Text()))
 			},
 		}
 	},

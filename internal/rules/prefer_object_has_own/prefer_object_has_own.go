@@ -110,6 +110,11 @@ var PreferObjectHasOwnRule = rule.Rule{
 	Name:   "prefer-object-has-own",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "hasOwnProperty") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "call") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				// ESTree drops parentheses, so a callee wrapped in them is the
@@ -141,15 +146,15 @@ var PreferObjectHasOwnRule = rule.Rule{
 				// scope wider than the runtime lookup.
 				if utils.IsShadowed(node, "Object") ||
 					utils.IsShadowedFromParameterInitializer(node, "Object") ||
-					!ctx.Globals.Access("Object").IsDeclared() {
+					!ruleCtx.Globals.Access("Object").IsDeclared() {
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(node, buildUseHasOwnMessage(), func() []rule.RuleFix {
-					calleeRange := utils.TrimNodeTextRange(ctx.SourceFile, callee)
+				ruleCtx.ReportNodeWithDeferredFixes(node, buildUseHasOwnMessage(), func() []rule.RuleFix {
+					calleeRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, callee)
 					// A comment anywhere inside the callee would be dropped by
 					// the replacement, so the diagnostic carries no fix.
-					if utils.HasCommentInSpan(ctx.Comments.All(), calleeRange.Pos(), calleeRange.End()) {
+					if utils.HasCommentInSpan(ruleCtx.Comments.All(), calleeRange.Pos(), calleeRange.End()) {
 						return nil
 					}
 					// The replacement opens with an identifier, so it needs a
@@ -160,7 +165,7 @@ var PreferObjectHasOwnRule = rule.Rule{
 					// identifier or a keyword, so that character decides it on
 					// its own.
 					replacement := hasOwnReplacement
-					if utils.NeedsLeadingSpaceBeforeNode(ctx.SourceFile, callee, replacement) {
+					if utils.NeedsLeadingSpaceBeforeNode(ruleCtx.SourceFile, callee, replacement) {
 						replacement = " " + replacement
 					}
 					return []rule.RuleFix{rule.RuleFixReplaceRange(calleeRange, replacement)}

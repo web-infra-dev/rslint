@@ -3,6 +3,7 @@ package no_plusplus
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -72,6 +73,13 @@ var NoPlusplusRule = rule.Rule{
 	Name:   "no-plusplus",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if ctx.SourceFile != nil {
+			text := ctx.SourceFile.Text()
+			if !strings.Contains(text, "++") && !strings.Contains(text, "--") {
+				return nil
+			}
+		}
+		ruleCtx := ctx
 		opts := parseOptions(rawOptions)
 
 		check := func(node *ast.Node, operatorKind ast.Kind) {
@@ -82,7 +90,7 @@ var NoPlusplusRule = rule.Rule{
 			if opts.allowForLoopAfterthoughts && isForLoopAfterthought(node) {
 				return
 			}
-			ctx.ReportNode(node, buildUnexpectedUnaryOpMessage(operator))
+			ruleCtx.ReportNode(node, buildUnexpectedUnaryOpMessage(operator))
 		}
 
 		return rule.RuleListeners{

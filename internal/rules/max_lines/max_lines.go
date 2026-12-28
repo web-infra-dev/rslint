@@ -23,7 +23,7 @@ var MaxLinesRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// The linter never fires a KindSourceFile listener, so run eagerly.
 		checkMaxLines(ctx, parseOptions(options))
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 
@@ -63,6 +63,12 @@ func checkMaxLines(ctx rule.RuleContext, opts maxLinesOptions) {
 	// line terminator. ESLint drops that entry before enforcing max-lines.
 	if realLineCount > 1 && int(lineStarts[realLineCount-1]) == len(text) {
 		realLineCount--
+	}
+	// Skipping comments or blank lines can only decrease keptCount from
+	// realLineCount, so files already within the limit need no comment scan or
+	// per-line pass.
+	if realLineCount <= opts.max {
+		return
 	}
 
 	var comments []*ast.CommentRange

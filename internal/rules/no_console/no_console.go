@@ -16,7 +16,11 @@ var NoConsoleRule = rule.Rule{
 	Name:   "no-console",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "console") {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := parseOptions(ruleCtx, options)
 
 		reportIfConsole := func(node *ast.Node, consoleIdent *ast.Node, propertyName string) {
 			// Check if this property is allowed
@@ -26,19 +30,19 @@ var NoConsoleRule = rule.Rule{
 
 			// Check if console is shadowed by a local declaration.
 			// TypeChecker is expected to always be available at runtime.
-			if ctx.TypeChecker != nil {
-				symbol := ctx.TypeChecker.GetSymbolAtLocation(consoleIdent)
+			if ruleCtx.TypeChecker != nil {
+				symbol := ruleCtx.TypeChecker.GetSymbolAtLocation(consoleIdent)
 				if symbol != nil {
 					for _, declaration := range symbol.Declarations() {
 						declarationSourceFile := ast.GetSourceFileOfNode(declaration)
-						if declarationSourceFile != nil && declarationSourceFile == ctx.SourceFile {
+						if declarationSourceFile != nil && declarationSourceFile == ruleCtx.SourceFile {
 							return
 						}
 					}
 				}
 			}
 
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "unexpected",
 				Description: "Unexpected console statement.",
 			})
@@ -96,27 +100,25 @@ type consoleOptions struct {
 	allow map[string]bool
 }
 
-func (o *consoleOptions) isAllowed(method string) bool {
+func (o consoleOptions) isAllowed(method string) bool {
 	return o.allow[method]
 }
 
-func parseOptions(options []any) consoleOptions {
-	result := consoleOptions{
-		allow: make(map[string]bool),
-	}
-
+func parseOptions(ctx rule.RuleContext, options []any) consoleOptions {
 	if len(options) == 0 {
-		return result
+		return consoleOptions{}
 	}
-
-	optsMap, _ := options[0].(map[string]any)
-	if allowArr, ok := optsMap["allow"].([]any); ok {
-		for _, item := range allowArr {
-			if str, ok := item.(string); ok {
-				result.allow[str] = true
+	return rule.CachedByOptions(ctx, options, func() consoleOptions {
+		var result consoleOptions
+		optsMap, _ := options[0].(map[string]any)
+		if allowArr, ok := optsMap["allow"].([]any); ok && len(allowArr) > 0 {
+			result.allow = make(map[string]bool, len(allowArr))
+			for _, item := range allowArr {
+				if str, ok := item.(string); ok {
+					result.allow[str] = true
+				}
 			}
 		}
-	}
-
-	return result
+		return result
+	})
 }

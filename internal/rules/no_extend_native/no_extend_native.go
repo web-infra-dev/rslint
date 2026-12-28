@@ -15,19 +15,24 @@ type options struct {
 	exceptions map[string]bool
 }
 
-func parseOptions(rawOptions []any) options {
-	opts := options{exceptions: make(map[string]bool)}
+func parseOptions(ctx rule.RuleContext, rawOptions []any) options {
 	if len(rawOptions) == 0 {
-		return opts
+		return options{}
 	}
-	m, _ := rawOptions[0].(map[string]any)
-	exceptions, _ := m["exceptions"].([]any)
-	for _, e := range exceptions {
-		if s, ok := e.(string); ok {
-			opts.exceptions[s] = true
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		var opts options
+		m, _ := rawOptions[0].(map[string]any)
+		exceptions, _ := m["exceptions"].([]any)
+		if len(exceptions) > 0 {
+			opts.exceptions = make(map[string]bool, len(exceptions))
+			for _, e := range exceptions {
+				if s, ok := e.(string); ok {
+					opts.exceptions[s] = true
+				}
+			}
 		}
-	}
-	return opts
+		return opts
+	})
 }
 
 // isAssignmentOperator reports whether the given binary operator is a
@@ -95,7 +100,11 @@ var NoExtendNativeRule = rule.Rule{
 	Name:   "no-extend-native",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		o := parseOptions(rawOptions)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "prototype") {
+			return nil
+		}
+		ruleCtx := ctx
+		o := parseOptions(ruleCtx, rawOptions)
 
 		return rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
@@ -105,7 +114,7 @@ var NoExtendNativeRule = rule.Rule{
 				// is edition-independent, while Access below decides whether the
 				// candidate exists in this file's effective global scope.
 				if name == "" || name[0] < 'A' || name[0] > 'Z' ||
-					!ctx.Globals.IsECMAScriptGlobalName(name) || o.exceptions[name] {
+					!ruleCtx.Globals.IsECMAScriptGlobalName(name) || o.exceptions[name] {
 					return
 				}
 
@@ -134,7 +143,7 @@ var NoExtendNativeRule = rule.Rule{
 
 				// ESLint looks the candidate up in the actual global scope. The
 				// selected edition and authored overrides therefore both apply.
-				if !ctx.Globals.Access(name).IsDeclared() {
+				if !ruleCtx.Globals.Access(name).IsDeclared() {
 					return
 				}
 
@@ -156,7 +165,7 @@ var NoExtendNativeRule = rule.Rule{
 						if bin.OperatorToken != nil &&
 							isAssignmentOperator(bin.OperatorToken.Kind) &&
 							bin.Left == memberAccess {
-							ctx.ReportNode(assign, rule.RuleMessage{
+							ruleCtx.ReportNode(assign, rule.RuleMessage{
 								Id:          "unexpected",
 								Description: name + " prototype is read only, properties should not be added.",
 							})
@@ -175,7 +184,7 @@ var NoExtendNativeRule = rule.Rule{
 					}
 					if utils.IsSpecificMemberAccess(call.Expression, "Object", "defineProperty") ||
 						utils.IsSpecificMemberAccess(call.Expression, "Object", "defineProperties") {
-						ctx.ReportNode(next, rule.RuleMessage{
+						ruleCtx.ReportNode(next, rule.RuleMessage{
 							Id:          "unexpected",
 							Description: name + " prototype is read only, properties should not be added.",
 						})

@@ -1,10 +1,12 @@
 package no_useless_concat
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // https://eslint.org/docs/latest/rules/no-useless-concat
@@ -13,7 +15,14 @@ var NoUselessConcatRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sourceFile := ctx.SourceFile
-		lineMap := sourceFile.ECMALineMap()
+		if sourceFile == nil {
+			return nil
+		}
+		text := sourceFile.Text()
+		if strings.IndexByte(text, '+') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
@@ -37,14 +46,13 @@ var NoUselessConcatRule = rule.Rule{
 				// ESLint checks `left.loc.end.line === right.loc.start.line`.
 				// `node.End()` already excludes trailing trivia, but `node.Pos()`
 				// includes leading trivia, so trim the right leaf to find its
-				// true starting line.
-				leftEndLine := scanner.ComputeLineOfPosition(lineMap, left.End())
-				rightStartLine := scanner.ComputeLineOfPosition(lineMap, utils.TrimNodeTextRange(sourceFile, right).Pos())
-				if leftEndLine != rightStartLine {
+				// true starting position and check for any line terminator in between.
+				rightStart := utils.TrimNodeTextRange(sourceFile, right).Pos()
+				if ecmascript.ContainsLineTerminator(text, left.End(), rightStart) {
 					return
 				}
 
-				ctx.ReportRange(
+				ruleCtx.ReportRange(
 					utils.TrimNodeTextRange(sourceFile, bin.OperatorToken),
 					rule.RuleMessage{
 						Id:          "unexpectedConcat",

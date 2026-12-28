@@ -56,6 +56,10 @@ var NoAlertRule = rule.Rule{
 	Name:   "no-alert",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "alert", "confirm", "prompt") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := ast.SkipOuterExpressions(node.Expression(), outerExpressionKinds)
@@ -83,7 +87,7 @@ var NoAlertRule = rule.Rule{
 					if !ok || !isProhibitedIdentifier(name) {
 						return
 					}
-					if !isGlobalThisOrWindow(utils.AccessExpressionObject(callee), ctx.Globals) {
+					if !isGlobalThisOrWindow(utils.AccessExpressionObject(callee), ruleCtx.Globals) {
 						return
 					}
 
@@ -91,7 +95,7 @@ var NoAlertRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: fmt.Sprintf("Unexpected %s.", name),
 				})

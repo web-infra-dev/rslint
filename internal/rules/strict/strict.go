@@ -3,6 +3,7 @@ package strict
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -343,6 +344,14 @@ func parseOptions(options []any, sourceType string) strictMode {
 	}
 }
 
+func sourceFileMayHaveUseStrictDirective(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil {
+		return true
+	}
+	text := sourceFile.Text()
+	return strings.Contains(text, "use strict") || strings.ContainsRune(text, '\\')
+}
+
 var StrictRule = rule.Rule{
 	Name:   "strict",
 	Schema: rule.NewSchema(schemaJSON),
@@ -354,10 +363,17 @@ var StrictRule = rule.Rule{
 			m = modeModule
 		}
 
+		if (m == modeModule || m == modeNever) && !sourceFileMayHaveUseStrictDirective(ctx.SourceFile) {
+			return nil
+		}
+
 		handleProgram(ctx, m)
 
 		if m == modeFunction {
 			return buildFunctionModeListeners(ctx)
+		}
+		if !sourceFileMayHaveUseStrictDirective(ctx.SourceFile) {
+			return nil
 		}
 		return buildSimpleListeners(ctx, m)
 	},

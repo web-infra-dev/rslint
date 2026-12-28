@@ -3,6 +3,7 @@ package no_constructor_return
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // Message builder
@@ -70,11 +71,16 @@ var NoConstructorReturnRule = rule.Rule{
 	Name:   "no-constructor-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "constructor") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			// Check return statements
 			ast.KindReturnStatement: func(node *ast.Node) {
 				if isReturnStatementInConstructor(node) {
-					ctx.ReportNode(node, buildUnexpectedMessage())
+					ruleCtx.ReportNode(node, buildUnexpectedMessage())
 				}
 			},
 		}

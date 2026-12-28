@@ -18,24 +18,28 @@ var schemaJSON []byte
 // carries an allow-list (the schema forbids combining `allowProperties` with
 // `property` and `allowObjects` with `object`).
 type pairRestriction struct {
-	message string
+	messageSuffix string
 }
 
 // objectRestriction is an `{ object, allowProperties? }` restriction: every
 // property on the named object is restricted except those in allowProperties.
 type objectRestriction struct {
-	allowProperties    []string
-	hasAllowProperties bool
-	message            string
+	allowProperties          map[string]struct{}
+	hasAllowProperties       bool
+	allowedPropertiesMessage string
+	messageSuffix            string
 }
 
 // propertyOnlyRestriction is a `{ property, allowObjects? }` restriction: the
 // named property is restricted on every object except those in allowObjects.
 type propertyOnlyRestriction struct {
-	allowObjects    []string
-	hasAllowObjects bool
-	message         string
+	allowObjects          map[string]struct{}
+	hasAllowObjects       bool
+	allowedObjectsMessage string
+	messageSuffix         string
 }
+
+const maxGateNames = 8
 
 type restrictions struct {
 	// pairs[objectName][propertyName] holds a specific object+property restriction.
@@ -44,14 +48,32 @@ type restrictions struct {
 	objects map[string]objectRestriction
 	// properties[propertyName] holds a whole-property restriction (no `object`).
 	properties map[string]propertyOnlyRestriction
+	empty      bool
+	// primaryGateNames holds all unique object names from objects/pairs plus
+	// property names from properties when small enough and safe for
+	// SourceFileMayHaveAnyIdentifier.
+	primaryGateNames []string
+	// propertyGateNames holds all unique property names from pairs/properties
+	// when there are no whole-object restrictions and all names are small/safe.
+	propertyGateNames []string
 }
 
-func parseOptions(options []any) restrictions {
-	r := restrictions{
-		pairs:      map[string]map[string]pairRestriction{},
-		objects:    map[string]objectRestriction{},
-		properties: map[string]propertyOnlyRestriction{},
+func canGatePropertyName(name string) bool {
+	// Property names starting with "/" can match a RegExpLiteral whose flags
+	// are canonicalized by RegExpLiteralStringValue (e.g. /a/ig -> "/a/gi"),
+	// so skip identifier gating for them.
+	return name != "" && !strings.HasPrefix(name, "/")
+}
+
+func formatMessageSuffix(message string) string {
+	if message == "" {
+		return ""
 	}
+	return " " + message
+}
+
+func parseOptions(options []any) *restrictions {
+	r := &restrictions{}
 
 	for _, raw := range options {
 		m, ok := raw.(map[string]any)
@@ -62,28 +84,133 @@ func parseOptions(options []any) restrictions {
 		objectName, hasObject := m["object"].(string)
 		propertyName, hasProperty := m["property"].(string)
 		message, _ := m["message"].(string)
+		messageSuffix := formatMessageSuffix(message)
 
 		switch {
 		case !hasObject:
-			allowObjects, hasAllowObjects := toStringSlice(m["allowObjects"])
+			allowObjects, allowList, hasAllowObjects := toStringSetAndList(m["allowObjects"])
+			allowedObjectsMessage := ""
+			if hasAllowObjects {
+				allowedObjectsMessage = fmt.Sprintf(" Property '%s' is only allowed on these objects: %s.", propertyName, strings.Join(allowList, ", "))
+			}
+			if r.properties == nil {
+				r.properties = map[string]propertyOnlyRestriction{}
+			}
 			r.properties[propertyName] = propertyOnlyRestriction{
-				allowObjects:    allowObjects,
-				hasAllowObjects: hasAllowObjects,
-				message:         message,
+				allowObjects:          allowObjects,
+				hasAllowObjects:       hasAllowObjects,
+				allowedObjectsMessage: allowedObjectsMessage,
+				messageSuffix:         messageSuffix,
 			}
 		case !hasProperty:
-			allowProperties, hasAllowProperties := toStringSlice(m["allowProperties"])
+			allowProperties, allowList, hasAllowProperties := toStringSetAndList(m["allowProperties"])
+			allowedPropertiesMessage := ""
+			if hasAllowProperties {
+				allowedPropertiesMessage = " Only these properties are allowed: " + strings.Join(allowList, ", ") + "."
+			}
+			if r.objects == nil {
+				r.objects = map[string]objectRestriction{}
+			}
 			r.objects[objectName] = objectRestriction{
-				allowProperties:    allowProperties,
-				hasAllowProperties: hasAllowProperties,
-				message:            message,
+				allowProperties:          allowProperties,
+				hasAllowProperties:       hasAllowProperties,
+				allowedPropertiesMessage: allowedPropertiesMessage,
+				messageSuffix:            messageSuffix,
 			}
 		default:
+			if r.pairs == nil {
+				r.pairs = map[string]map[string]pairRestriction{}
+			}
 			if r.pairs[objectName] == nil {
 				r.pairs[objectName] = map[string]pairRestriction{}
 			}
 			r.pairs[objectName][propertyName] = pairRestriction{
-				message: message,
+				messageSuffix: messageSuffix,
+			}
+		}
+	}
+
+	if len(r.pairs) == 0 && len(r.objects) == 0 && len(r.properties) == 0 {
+		r.empty = true
+		return r
+	}
+
+	// Build primary gate (objects ∪ pair objects ∪ property-only names).
+	primarySet := make(map[string]struct{}, len(r.objects)+len(r.pairs)+len(r.properties))
+	primarySafe := true
+	addPrimary := func(name string, checkProp bool) {
+		if !primarySafe {
+			return
+		}
+		if checkProp && !canGatePropertyName(name) {
+			primarySafe = false
+			return
+		}
+		if name == "" {
+			primarySafe = false
+			return
+		}
+		if _, exists := primarySet[name]; exists {
+			return
+		}
+		if len(primarySet) >= maxGateNames {
+			primarySafe = false
+			return
+		}
+		primarySet[name] = struct{}{}
+	}
+	for objName := range r.objects {
+		addPrimary(objName, false)
+	}
+	for objName := range r.pairs {
+		addPrimary(objName, false)
+	}
+	for propName := range r.properties {
+		addPrimary(propName, true)
+	}
+	if primarySafe && len(primarySet) > 0 {
+		r.primaryGateNames = make([]string, 0, len(primarySet))
+		for name := range primarySet {
+			r.primaryGateNames = append(r.primaryGateNames, name)
+		}
+	}
+
+	// When there are pair restrictions and no whole-object restrictions, every
+	// match also requires one of the restricted property names. Skip when
+	// r.pairs is empty because primaryGateNames already holds the exact same
+	// property-only names.
+	if len(r.objects) == 0 && len(r.pairs) > 0 {
+		propSet := make(map[string]struct{}, len(r.properties)+len(r.pairs))
+		propSafe := true
+		addProp := func(name string) {
+			if !propSafe {
+				return
+			}
+			if !canGatePropertyName(name) {
+				propSafe = false
+				return
+			}
+			if _, exists := propSet[name]; exists {
+				return
+			}
+			if len(propSet) >= maxGateNames {
+				propSafe = false
+				return
+			}
+			propSet[name] = struct{}{}
+		}
+		for propName := range r.properties {
+			addProp(propName)
+		}
+		for _, propMap := range r.pairs {
+			for propName := range propMap {
+				addProp(propName)
+			}
+		}
+		if propSafe && len(propSet) > 0 {
+			r.propertyGateNames = make([]string, 0, len(propSet))
+			for name := range propSet {
+				r.propertyGateNames = append(r.propertyGateNames, name)
 			}
 		}
 	}
@@ -91,27 +218,20 @@ func parseOptions(options []any) restrictions {
 	return r
 }
 
-func toStringSlice(v any) ([]string, bool) {
+func toStringSetAndList(v any) (map[string]struct{}, []string, bool) {
 	arr, ok := v.([]any)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	out := make([]string, 0, len(arr))
+	set := make(map[string]struct{}, len(arr))
 	for _, item := range arr {
 		if s, ok := item.(string); ok {
 			out = append(out, s)
+			set[s] = struct{}{}
 		}
 	}
-	return out, true
-}
-
-func isAllowedName(name string, allowedList []string) bool {
-	for _, allowed := range allowedList {
-		if allowed == name {
-			return true
-		}
-	}
-	return false
+	return set, out, true
 }
 
 func reportRange(ctx rule.RuleContext, node *ast.Node) core.TextRange {
@@ -139,17 +259,18 @@ func reportRange(ctx rule.RuleContext, node *ast.Node) core.TextRange {
 // propertyName) pair: either a specific pair restriction (no allow-list) or a
 // whole-object restriction (with an optional allowProperties list).
 type matchedProperty struct {
-	found        bool
-	allowList    []string
-	hasAllowList bool
-	message      string
+	found                    bool
+	allowSet                 map[string]struct{}
+	hasAllowList             bool
+	allowedPropertiesMessage string
+	messageSuffix            string
 }
 
 // checkPropertyAccess mirrors upstream's checkPropertyAccess(node, objectName,
 // propertyName): it reports at most one diagnostic on node, preferring a
 // specific object+property (or whole-object) match over a whole-property
 // match — even when the object-side match turns out to be allowed.
-func checkPropertyAccess(ctx rule.RuleContext, r restrictions, node *ast.Node, objectName string, hasObjectName bool, propertyName string, hasPropertyName bool) {
+func checkPropertyAccess(ctx rule.RuleContext, r *restrictions, node *ast.Node, objectName string, hasObjectName bool, propertyName string, hasPropertyName bool) {
 	if !hasPropertyName {
 		return
 	}
@@ -161,53 +282,43 @@ func checkPropertyAccess(ctx rule.RuleContext, r restrictions, node *ast.Node, o
 			// whole-object restriction: a mismatched property here does NOT
 			// fall back to the whole-object entry, even if one exists.
 			if pr, ok2 := propMap[propertyName]; ok2 {
-				matched = matchedProperty{found: true, message: pr.message}
+				matched = matchedProperty{found: true, messageSuffix: pr.messageSuffix}
 			}
 		} else if obj, ok2 := r.objects[objectName]; ok2 {
 			matched = matchedProperty{
-				found:        true,
-				allowList:    obj.allowProperties,
-				hasAllowList: obj.hasAllowProperties,
-				message:      obj.message,
+				found:                    true,
+				allowSet:                 obj.allowProperties,
+				hasAllowList:             obj.hasAllowProperties,
+				allowedPropertiesMessage: obj.allowedPropertiesMessage,
+				messageSuffix:            obj.messageSuffix,
 			}
 		}
 	}
 
-	if matched.found && (!matched.hasAllowList || !isAllowedName(propertyName, matched.allowList)) {
-		allowedPropertiesMessage := ""
-		if matched.hasAllowList {
-			allowedPropertiesMessage = " Only these properties are allowed: " + strings.Join(matched.allowList, ", ") + "."
+	if matched.found {
+		_, allowed := matched.allowSet[propertyName]
+		if !matched.hasAllowList || !allowed {
+			ctx.ReportRange(reportRange(ctx, node), rule.RuleMessage{
+				Id:          "restrictedObjectProperty",
+				Description: fmt.Sprintf("'%s.%s' is restricted from being used.%s%s", objectName, propertyName, matched.allowedPropertiesMessage, matched.messageSuffix),
+			})
+			return
 		}
-		messageSuffix := ""
-		if matched.message != "" {
-			messageSuffix = " " + matched.message
-		}
-		ctx.ReportRange(reportRange(ctx, node), rule.RuleMessage{
-			Id:          "restrictedObjectProperty",
-			Description: fmt.Sprintf("'%s.%s' is restricted from being used.%s%s", objectName, propertyName, allowedPropertiesMessage, messageSuffix),
-		})
-		return
 	}
 
 	globalProp, ok := r.properties[propertyName]
 	if !ok {
 		return
 	}
-	if hasObjectName && globalProp.hasAllowObjects && isAllowedName(objectName, globalProp.allowObjects) {
-		return
+	if hasObjectName && globalProp.hasAllowObjects {
+		if _, allowed := globalProp.allowObjects[objectName]; allowed {
+			return
+		}
 	}
 
-	allowedObjectsMessage := ""
-	if globalProp.hasAllowObjects {
-		allowedObjectsMessage = fmt.Sprintf(" Property '%s' is only allowed on these objects: %s.", propertyName, strings.Join(globalProp.allowObjects, ", "))
-	}
-	messageSuffix := ""
-	if globalProp.message != "" {
-		messageSuffix = " " + globalProp.message
-	}
 	ctx.ReportRange(reportRange(ctx, node), rule.RuleMessage{
 		Id:          "restrictedProperty",
-		Description: fmt.Sprintf("'%s' is restricted from being used.%s%s", propertyName, allowedObjectsMessage, messageSuffix),
+		Description: fmt.Sprintf("'%s' is restricted from being used.%s%s", propertyName, globalProp.allowedObjectsMessage, globalProp.messageSuffix),
 	})
 }
 
@@ -313,7 +424,7 @@ func patternObjectName(pattern *ast.Node) (string, bool) {
 // its immediate elements — nested patterns are visited independently when the
 // traversal reaches them as their own listener call, exactly as upstream's
 // ObjectPattern visitor fires once per ObjectPattern node in the tree.
-func checkPattern(ctx rule.RuleContext, r restrictions, pattern *ast.Node) {
+func checkPattern(ctx rule.RuleContext, r *restrictions, pattern *ast.Node) {
 	objectName, hasObjectName := patternObjectName(pattern)
 
 	var elements []*ast.Node
@@ -383,7 +494,19 @@ var NoRestrictedPropertiesRule = rule.Rule{
 		if len(options) == 0 {
 			return nil
 		}
-		r := parseOptions(options)
+		r := rule.CachedByOptions(ctx, options, func() *restrictions {
+			return parseOptions(options)
+		})
+		if r.empty {
+			return nil
+		}
+		if len(r.propertyGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, r.propertyGateNames...) {
+			return nil
+		}
+		if len(r.primaryGateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, r.primaryGateNames...) {
+			return nil
+		}
+		ruleCtx := ctx
 
 		checkMemberAccess := func(node *ast.Node) {
 			if utils.IsInJsxTagName(node) {
@@ -396,7 +519,7 @@ var NoRestrictedPropertiesRule = rule.Rule{
 			}
 			objectName, hasObjectName := staticObjectName(objectExpr)
 			propertyName, hasPropertyName := staticMemberPropertyName(node)
-			checkPropertyAccess(ctx, r, node, objectName, hasObjectName, propertyName, hasPropertyName)
+			checkPropertyAccess(ruleCtx, r, node, objectName, hasObjectName, propertyName, hasPropertyName)
 		}
 
 		return rule.RuleListeners{
@@ -404,13 +527,13 @@ var NoRestrictedPropertiesRule = rule.Rule{
 			ast.KindElementAccessExpression:  checkMemberAccess,
 			ast.KindQualifiedName:            checkMemberAccess,
 			ast.KindObjectBindingPattern: func(node *ast.Node) {
-				checkPattern(ctx, r, node)
+				checkPattern(ruleCtx, r, node)
 			},
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
 				if !isObjectLiteralDestructuringPattern(node) {
 					return
 				}
-				checkPattern(ctx, r, node)
+				checkPattern(ruleCtx, r, node)
 			},
 		}
 	},

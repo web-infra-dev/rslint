@@ -19,6 +19,10 @@ var NoNewWrappersRule = rule.Rule{
 	Name:   "no-new-wrappers",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "String", "Number", "Boolean") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				newExpr := node.AsNewExpression()
@@ -46,11 +50,11 @@ var NoNewWrappersRule = rule.Rule{
 				// entry un-declares the builtin, so it no longer resolves to a
 				// known global — ESLint's `getVariableByName` would return
 				// undefined and the rule stays silent.
-				if !ctx.Globals.Access(name).IsDeclared() {
+				if !ruleCtx.Globals.Access(name).IsDeclared() {
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "noConstructor",
 					Description: fmt.Sprintf("Do not use %s as a constructor.", name),
 				})

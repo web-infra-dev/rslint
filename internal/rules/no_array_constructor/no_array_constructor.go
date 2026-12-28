@@ -209,6 +209,10 @@ var NoArrayConstructorRule = rule.Rule{
 	Name:   "no-array-constructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Array") {
+			return nil
+		}
+		ruleCtx := ctx
 		var shadowCache utils.ScopeManagerShadowCache
 		check := func(node *ast.Node) {
 			callee, args, typeArgs := calleeArgsAndTypeArgs(node)
@@ -244,11 +248,11 @@ var NoArrayConstructorRule = rule.Rule{
 			// lookup resolves the declaration once without rescanning every
 			// enclosing body for each matching call. Keep the AST fallback for
 			// manually assembled rule contexts that do not provide a RefStore.
-			if ctx.Refs == nil {
+			if ruleCtx.Refs == nil {
 				if utils.IsShadowed(callee, "Array") {
 					return
 				}
-			} else if ctx.Refs.IsNameDefinedInFileWithMeaning(
+			} else if ruleCtx.Refs.IsNameDefinedInFileWithMeaning(
 				callee,
 				"Array",
 				ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias,
@@ -274,14 +278,14 @@ var NoArrayConstructorRule = rule.Rule{
 			// not currently project parserOptions.lib into native rule contexts;
 			// the documented divergence for an explicitly empty lib follows from
 			// preserving that existing API boundary.
-			if ast.IsInJSFile(callee) && !ctx.Globals.Access("Array").IsDeclared() {
+			if ast.IsInJSFile(callee) && !ruleCtx.Globals.Access("Array").IsDeclared() {
 				return
 			}
 
-			reportRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			plan := arrayConstructorEditPlan{
-				sourceFile:  ctx.SourceFile,
-				comments:    ctx.Comments,
+				sourceFile:  ruleCtx.SourceFile,
+				comments:    ruleCtx.Comments,
 				node:        node,
 				callee:      callee,
 				args:        args,
@@ -299,7 +303,7 @@ var NoArrayConstructorRule = rule.Rule{
 			// The same deferred plan classifies optional calls, risky spreads,
 			// comments, and parser-recovery boundaries. A malformed call keeps
 			// its diagnostic but never receives an edit that could drop source.
-			ctx.ReportRangeWithDeferredFixesAndSuggestions(
+			ruleCtx.ReportRangeWithDeferredFixesAndSuggestions(
 				reportRange,
 				preferLiteralMessage(),
 				plan.buildFixes,
