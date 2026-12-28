@@ -36,7 +36,9 @@ import {
 } from '../../languages/js/visitor-keys.js';
 import {
   buildLineStartOffsets,
+  createLineCursor,
   offsetToLineColumn,
+  type LineCursor,
   type LocPosition,
   type SourceLocation,
 } from '../../languages/js/positions.js';
@@ -313,6 +315,11 @@ export interface SourceCodeBuildInput {
   text: string;
   ast: ESTreeNode;
   scopeManagerFactory: () => unknown;
+  /**
+   * Optional precomputed line-start offsets (matching `buildLineStartOffsets(text)`).
+   * When provided, `SourceCode` reuses this table instead of rescanning `text`.
+   */
+  lineStarts?: readonly number[];
   /** Original-file BOM flag. Text has already had exactly one BOM removed. */
   hasBOM?: boolean;
   /**
@@ -423,9 +430,10 @@ function buildCommentsFromParsed(
     end: number;
   }>,
   text: string,
-  lso: number[],
+  lso: readonly number[],
 ): Comment[] {
   const out: Comment[] = [];
+  const cursor = createLineCursor(lso);
   // Go frames project shebang trivia directly (`type: 'Shebang'`). Keep the
   // leading `#!` fallback only when a standalone caller omits it.
   const hasProjectedShebang =
@@ -442,10 +450,7 @@ function buildCommentsFromParsed(
       type: isShebangEntry ? 'Shebang' : c.type,
       value: c.value,
       range: [c.start, c.end],
-      loc: {
-        start: offsetToLineColumn(c.start, lso),
-        end: offsetToLineColumn(c.end, lso),
-      },
+      loc: cursor.locFromRange(c.start, c.end),
     });
   }
   if (hasShebang && !(out.length > 0 && out[0].type === 'Shebang')) {
@@ -462,10 +467,7 @@ function buildCommentsFromParsed(
       type: 'Shebang',
       value: text.slice(2, end),
       range: [0, end],
-      loc: {
-        start: offsetToLineColumn(0, lso),
-        end: offsetToLineColumn(end, lso),
-      },
+      loc: cursor.locFromRange(0, end),
     });
   }
   return out;
@@ -486,7 +488,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   const hasBOM = input.hasBOM === true;
 
   // Lazy state — instantiated on first access of the relevant API family.
-  let _lso: number[] | null = null;
+  let _lso: readonly number[] | null = input.lineStarts ?? null;
   let _tokens: Token[] | null = null;
   let _tokenCache: Array<Token | undefined> | null = null;
   let _comments: Comment[] | null = null;
@@ -536,7 +538,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       text.charCodeAt(1) === 0x21; /* ! */
     const hasLeadingShebangEntry = hasShebang && parsedComments[0].start === 0;
     const commentIndexOffset = hasShebang && !hasLeadingShebangEntry ? 1 : 0;
-    let lso: number[] | null = null;
+    let cursor: LineCursor | null = null;
     const entries: Array<{
       readonly commentIndex: number;
       readonly parsed: ParsedInlineDirective;
@@ -553,15 +555,14 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       const c = parsedComments[i];
       const parsed = parseInlineDirective(c.type, c.value);
       if (parsed === null) continue;
-      lso ??= getLso();
-      const startLoc = offsetToLineColumn(c.start, lso);
-      const endLoc = offsetToLineColumn(c.end, lso);
+      cursor ??= createLineCursor(getLso());
+      const loc = cursor.locFromRange(c.start, c.end);
       entries.push({
         commentIndex: i + commentIndexOffset,
         parsed,
-        startLine: startLoc.line,
-        startColumn: startLoc.column,
-        endLine: endLoc.line,
+        startLine: loc.start.line,
+        startColumn: loc.start.column,
+        endLine: loc.end.line,
       });
     }
     _parsedInlineDirectives = entries;
@@ -580,7 +581,7 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // (`SourceCode#lines` is computed once in the constructor and shared).
   let _lines: string[] | null = null;
 
-  const getLso = (): number[] => {
+  const getLso = (): readonly number[] => {
     if (_lso == null) {
       _lso = buildLineStartOffsets(text);
     }
@@ -595,10 +596,19 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       const pt = input.parsedTokens;
       if (pt && _tokenCache) {
         const tokens = _tokenCache as Token[];
+        const lso = getLso();
+        const cursor = createLineCursor(lso);
         for (let i = 0; i < tokens.length; i++) {
           tokens[i] =
             tokens[i] ??
-            buildToken(pt.types[i], pt.starts[i], pt.ends[i], text, getLso());
+            buildToken(
+              pt.types[i],
+              pt.starts[i],
+              pt.ends[i],
+              text,
+              lso,
+              cursor,
+            );
         }
         _tokens = tokens;
         _tokenCache = null;

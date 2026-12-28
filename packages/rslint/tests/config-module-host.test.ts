@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'rstack/test';
+import { describe, expect, rs, test } from 'rstack/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -637,6 +637,149 @@ describe('ConfigModuleHost', () => {
       expect(host.deleteSession('tx-known')).toBe(true);
       expect(host.deleteSession('tx-known')).toBe(false);
     } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('skips redundant post-prepare verification when prepare is omitted and avoids re-parsing entries during activation unless accessed', async () => {
+    const root = createTempDir();
+    const cfg = candidate(root, 'perf-opt');
+    let readSourceCalls = 0;
+    const host = new ConfigModuleHost({
+      loadCached: async () => [
+        {
+          plugins: {
+            local: { rules: { ruleA: {}, ruleB: {} } },
+          },
+          rules: { 'local/ruleA': 'error' },
+        },
+      ],
+      readSource: async (configPath) => {
+        readSourceCalls++;
+        return fs.promises.readFile(configPath);
+      },
+    });
+
+    try {
+      await host.loadConfigs(request('tx-opt', [cfg]));
+      // #loadCandidate reads source twice (before + after module eval).
+      expect(readSourceCalls).toBe(2);
+
+      // 1. activateConfigs WITHOUT prepare: 1 fingerprint read, 0 JSON.parse calls.
+      readSourceCalls = 0;
+      const parseSpy = rs.spyOn(JSON, 'parse');
+      try {
+        const res = await host.activateConfigs({
+          protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+          transactionId: 'tx-opt',
+          effectiveConfigIds: ['perf-opt'],
+        });
+        expect(readSourceCalls).toBe(1);
+        expect(parseSpy).not.toHaveBeenCalled();
+        expect(res.eslintPluginEntries).toEqual([
+          { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+        ]);
+
+        // 2. activateConfigs WITH prepare that only reads pluginConfigs/eslintPluginEntries:
+        //    2 fingerprint reads (pre + post prepare), STILL 0 JSON.parse calls.
+        readSourceCalls = 0;
+        let seenPluginConfigs = 0;
+        await host.activateConfigs(
+          {
+            protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+            transactionId: 'tx-opt',
+            effectiveConfigIds: ['perf-opt'],
+          },
+          undefined,
+          async (plan) => {
+            seenPluginConfigs = plan.pluginConfigs.length;
+          },
+        );
+        expect(seenPluginConfigs).toBe(1);
+        expect(readSourceCalls).toBe(2);
+        expect(parseSpy).not.toHaveBeenCalled();
+
+        // 3. Reading plan.configs[0].entries lazily restores full entries with eslintPlugins
+        //    and isolates mutations across activations.
+        let capturedEntries: Record<string, unknown>[] | undefined;
+        await host.activateConfigs(
+          {
+            protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+            transactionId: 'tx-opt',
+            effectiveConfigIds: ['perf-opt'],
+          },
+          undefined,
+          async (plan) => {
+            capturedEntries = plan.configs[0].entries;
+            (
+              capturedEntries[0].eslintPlugins as Record<
+                string,
+                { ruleNames: string[] }
+              >
+            ).local.ruleNames.push('mutated');
+          },
+        );
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+        expect(capturedEntries?.[0]).toMatchObject({
+          eslintPlugins: {
+            local: { ruleNames: ['ruleA', 'ruleB', 'mutated'] },
+          },
+        });
+        const afterMutation = await host.activateConfigs({
+          protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+          transactionId: 'tx-opt',
+          effectiveConfigIds: ['perf-opt'],
+        });
+        expect(afterMutation.eslintPluginEntries).toEqual([
+          { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+        ]);
+
+        // 4. Lazy EffectiveConfigModule.entries preserves Object.keys, spread,
+        //    JSON.stringify, repeated-read identity, Object.freeze, and Object.seal.
+        const { plan: plainPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const plainCfg = plainPlan.configs[0];
+        expect(Object.keys(plainCfg)).toEqual([
+          'id',
+          'configPath',
+          'configDirectory',
+          'entries',
+          'sourceFingerprint',
+        ]);
+        const spreadCopy = { ...plainCfg };
+        expect(spreadCopy.entries).toBe(plainCfg.entries);
+        expect(JSON.parse(JSON.stringify(plainCfg))).toEqual(spreadCopy);
+
+        const { plan: frozenPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const frozenCfg = Object.freeze(frozenPlan.configs[0]);
+        const frozenEntries1 = frozenCfg.entries;
+        const frozenEntries2 = frozenCfg.entries;
+        expect(frozenEntries1).toBe(frozenEntries2);
+        expect(frozenEntries1[0]).toMatchObject({
+          eslintPlugins: { local: { ruleNames: ['ruleA', 'ruleB'] } },
+        });
+        expect(() => {
+          frozenCfg.entries = [];
+        }).toThrow(TypeError);
+
+        const { plan: sealedPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const sealedCfg = Object.seal(sealedPlan.configs[0]);
+        expect(sealedCfg.entries[0]).toMatchObject({
+          rules: { 'local/ruleA': 'error' },
+        });
+        const replacement = [{ rules: { 'no-console': 'off' } }];
+        sealedCfg.entries = replacement;
+        expect(sealedCfg.entries).toBe(replacement);
+      } finally {
+        parseSpy.mockRestore();
+      }
+    } finally {
+      host.deleteSession('tx-opt');
       await cleanupTempDir(root);
     }
   });

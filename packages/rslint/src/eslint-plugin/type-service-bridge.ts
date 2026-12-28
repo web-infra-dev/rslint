@@ -25,6 +25,68 @@ export interface BridgeTaskContext {
   readonly typeServices?: WorkerTypeTransport;
 }
 
+function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
+  return 'resizable' in buffer && buffer.resizable === true;
+}
+
+const ownedTransferBuffers = new WeakSet<ArrayBuffer>();
+
+/**
+ * Mark a freshly allocated, unshared `Uint8Array`'s backing `ArrayBuffer` as
+ * exclusively owned by the host reply so `HostTypeBridge` can transfer it
+ * zero-copy across the worker `MessagePort`.
+ *
+ * Only call this on buffers allocated by the host boundary itself (never on
+ * arbitrary `Uint8Array`s supplied by public transports or cached packets).
+ */
+export function markTransferableBuffer(buf: Uint8Array): Uint8Array {
+  if (
+    buf.byteOffset === 0 &&
+    buf.byteLength > 0 &&
+    buf.buffer instanceof ArrayBuffer &&
+    !isResizableArrayBuffer(buf.buffer) &&
+    buf.byteLength === buf.buffer.byteLength
+  ) {
+    ownedTransferBuffers.add(buf.buffer);
+  }
+  return buf;
+}
+
+function collectTransferList(
+  result: TypeServiceWorkerResponse | undefined,
+): ArrayBuffer[] | undefined {
+  if (!result) return undefined;
+  let transfer: ArrayBuffer[] | undefined;
+  const add = (buf: Uint8Array | undefined): void => {
+    // Only transfer standalone, non-resizable ArrayBuffers explicitly marked as
+    // freshly owned by the host boundary (never public caller Uint8Arrays,
+    // subarray views of a shared slab/Buffer pool, SharedArrayBuffers,
+    // WebAssembly.Memory buffers, or cached packets).
+    if (
+      buf === undefined ||
+      buf.byteOffset !== 0 ||
+      buf.byteLength === 0 ||
+      !(buf.buffer instanceof ArrayBuffer) ||
+      isResizableArrayBuffer(buf.buffer) ||
+      buf.byteLength !== buf.buffer.byteLength ||
+      !ownedTransferBuffers.has(buf.buffer)
+    ) {
+      return;
+    }
+    if (result.packets?.some((packet) => packet.buffer === buf.buffer)) {
+      return;
+    }
+    if (!transfer) {
+      transfer = [buf.buffer];
+    } else if (!transfer.includes(buf.buffer)) {
+      transfer.push(buf.buffer);
+    }
+  };
+  add(result.projection?.tree);
+  add(result.source?.tree);
+  return transfer;
+}
+
 /**
  * Main-thread half of one worker's persistent synchronous type-service channel
  * (paired with `WorkerTypeServices` in `type-service-worker.ts`).
@@ -107,8 +169,14 @@ export class HostTypeBridge {
         ) {
           return;
         }
+        const transfer = collectTransferList(reply.result);
         try {
-          msg.port.postMessage(reply);
+          if (transfer) {
+            for (const buf of transfer) ownedTransferBuffers.delete(buf);
+            msg.port.postMessage(reply, transfer);
+          } else {
+            msg.port.postMessage(reply);
+          }
           HostTypeBridge.wake(control);
         } catch (postError) {
           try {

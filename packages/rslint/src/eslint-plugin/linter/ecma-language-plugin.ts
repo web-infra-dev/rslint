@@ -428,6 +428,7 @@ function lintFileBody(
     text: sourceText,
     ast,
     scopeManagerFactory,
+    lineStarts: lso,
     // Go already removed exactly one BOM; thread the original-file flag so
     // `SourceCode.hasBOM` reflects whether the source on disk started
     // with a BOM (matches ESLint's API).

@@ -12,6 +12,7 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { createSourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
+import { buildLineStartOffsets } from '../../../src/languages/js/positions.js';
 import { makeScopeManagerFactory } from '../../../src/languages/js/scope-factory.js';
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
 
@@ -664,5 +665,98 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
 
     expect(runNegativeEndSuite(false)).toEqual(expected);
     expect(runNegativeEndSuite(true)).toEqual(expected);
+  });
+
+  test('reuses caller-provided lineStarts and LineCursor across comments, directives, and partial-cache token materialization', () => {
+    // Exercise LF, CRLF, CR, LS, PS terminators plus a leading shebang omitted
+    // from parsedComments and an inline disable directive.
+    const text =
+      '#!/usr/bin/env node\n// c1\r\nconst a = 1;\r/* eslint-disable-next-line no-console */\u2028let b = 2;\u2029// c2';
+    const precomputed = buildLineStartOffsets(text);
+    const idAStart = text.indexOf('a = 1');
+    const idBStart = text.indexOf('b = 2');
+    const c1Start = text.indexOf('// c1');
+    const dirStart = text.indexOf('/* eslint-disable');
+    const dirEnd = text.indexOf('*/', dirStart) + 2;
+    const c2Start = text.indexOf('// c2');
+
+    const parsedTokens = {
+      types: new Uint8Array([1, 0, 2, 4, 2, 1, 0, 2, 4, 2]),
+      starts: new Uint32Array([
+        text.indexOf('const'),
+        idAStart,
+        idAStart + 2,
+        idAStart + 4,
+        idAStart + 5,
+        text.indexOf('let'),
+        idBStart,
+        idBStart + 2,
+        idBStart + 4,
+        idBStart + 5,
+      ]),
+      ends: new Uint32Array([
+        text.indexOf('const') + 5,
+        idAStart + 1,
+        idAStart + 3,
+        idAStart + 5,
+        idAStart + 6,
+        text.indexOf('let') + 3,
+        idBStart + 1,
+        idBStart + 3,
+        idBStart + 5,
+        idBStart + 6,
+      ]),
+    };
+    const parsedComments = [
+      { type: 'Line' as const, value: ' c1', start: c1Start, end: c1Start + 5 },
+      {
+        type: 'Block' as const,
+        value: ' eslint-disable-next-line no-console ',
+        start: dirStart,
+        end: dirEnd,
+      },
+      { type: 'Line' as const, value: ' c2', start: c2Start, end: text.length },
+    ];
+
+    const make = (withLineStarts: boolean) => {
+      const ast = mkSpanNode('Program', 0, text.length, {
+        sourceType: 'module',
+        body: [],
+      });
+      return createSourceCode({
+        text,
+        ast,
+        scopeManagerFactory: () => ({}),
+        lineStarts: withLineStarts ? precomputed : undefined,
+        parsedTokens,
+        parsedComments,
+      });
+    };
+
+    const withReuse = make(true);
+    const withoutReuse = make(false);
+
+    // Populate _tokenCache sparsely first so ensureTokens takes the _tokenCache
+    // + LineCursor completion path, then materialize the full token array.
+    const firstTok = withReuse.getFirstToken(withReuse.ast);
+    const lastTok = withReuse.getLastToken(withReuse.ast);
+    expect(firstTok?.value).toBe('const');
+    expect(lastTok?.value).toBe(';');
+
+    const allWithReuse = withReuse.getTokens(withReuse.ast);
+    const allWithoutReuse = withoutReuse.getTokens(withoutReuse.ast);
+    expect(allWithReuse).toEqual(allWithoutReuse);
+    // Previously-cached sparse token instances are preserved by identity.
+    expect(allWithReuse[0]).toBe(firstTok);
+    expect(allWithReuse[allWithReuse.length - 1]).toBe(lastTok);
+
+    // Comments (including synthesized leading shebang) and directives match bit-for-bit.
+    expect(withReuse.getAllComments()).toEqual(withoutReuse.getAllComments());
+    expect(withReuse.getDisableDirectives()).toEqual(
+      withoutReuse.getDisableDirectives(),
+    );
+    expect(withReuse.getLocFromIndex(c2Start)).toEqual(
+      withoutReuse.getLocFromIndex(c2Start),
+    );
   });
 });

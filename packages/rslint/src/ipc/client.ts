@@ -126,6 +126,7 @@ export class IpcClient {
   // contiguous Buffer only when a full frame is parseable — see onChunk
   // for why a per-chunk `Buffer.concat` (the previous design) was O(N²).
   private readonly chunks: Buffer[] = [];
+  private headOffset = 0;
   private bufferedBytes = 0;
 
   // ── state ──
@@ -234,6 +235,7 @@ export class IpcClient {
     this.output.off('finish', this.onOutputClose);
 
     this.chunks.length = 0;
+    this.headOffset = 0;
     this.bufferedBytes = 0;
     this.inboundHandler = null;
     this.notificationHandlers.clear();
@@ -618,7 +620,7 @@ export class IpcClient {
    * arrived (`consumeFront`). Total copying is O(total bytes), linear.
    */
   private readonly onChunk = (chunk: Buffer): void => {
-    if (this.closed) return;
+    if (this.closed || chunk.length === 0) return;
     this.chunks.push(chunk);
     this.bufferedBytes += chunk.length;
 
@@ -635,10 +637,9 @@ export class IpcClient {
       }
       if (this.bufferedBytes < HEADER_BYTES + len) break;
 
-      // Whole frame is buffered: coalesce exactly its bytes into one
-      // contiguous Buffer (the single allocating copy per frame). The
-      // leftover bytes stay in the queue as their own (possibly sliced)
-      // chunks, so no residual slab is pinned.
+      // Whole frame is buffered: slice directly from the head chunk via
+      // `headOffset` (or coalesce once across chunks) without copying the
+      // remaining tail on every frame.
       const frame = this.consumeFront(HEADER_BYTES + len);
       const body = frame.subarray(HEADER_BYTES);
 
@@ -674,6 +675,15 @@ export class IpcClient {
 
       this.dispatch(msg);
     }
+
+    // Slab-pinning guard: detach any surviving mid-chunk tail once after the
+    // drain loop exits rather than re-copying the tail after every frame in a
+    // multi-frame chunk. Otherwise a 200 MiB chunk carrying complete frames
+    // plus a few trailing bytes would keep its whole slab alive via a view.
+    if (!this.closed && this.headOffset > 0 && this.chunks.length > 0) {
+      this.chunks[0] = Buffer.from(this.chunks[0].subarray(this.headOffset));
+      this.headOffset = 0;
+    }
   };
 
   /**
@@ -683,18 +693,21 @@ export class IpcClient {
    * across the leading chunks. Caller guarantees `bufferedBytes >= 4`.
    */
   private peekHeaderLen(): number {
-    // Fast path: the whole header lives in the first chunk (the common
-    // case — frames usually arrive aligned).
+    // Fast path: the whole header lives in the unread suffix of the first chunk
+    // (the common case — frames usually arrive aligned).
     const first = this.chunks[0];
-    if (first.length >= HEADER_BYTES) return first.readUInt32LE(0);
+    if (first.length - this.headOffset >= HEADER_BYTES) {
+      return first.readUInt32LE(this.headOffset);
+    }
     // Slow path: header split across chunks — assemble the 4 bytes.
     let len = 0;
     let seen = 0;
-    for (const c of this.chunks) {
-      for (let i = 0; i < c.length && seen < HEADER_BYTES; i++, seen++) {
+    for (let ci = 0; ci < this.chunks.length && seen < HEADER_BYTES; ci++) {
+      const c = this.chunks[ci];
+      const start = ci === 0 ? this.headOffset : 0;
+      for (let i = start; i < c.length && seen < HEADER_BYTES; i++, seen++) {
         len |= c[i] << (8 * seen);
       }
-      if (seen >= HEADER_BYTES) break;
     }
     // `>>> 0` reinterprets the (possibly sign-bit-set) result as u32 LE,
     // matching Buffer.readUInt32LE.
@@ -705,46 +718,54 @@ export class IpcClient {
    * Remove and return the first `n` bytes of the queue as a single
    * contiguous Buffer. Caller guarantees `bufferedBytes >= n`.
    *
-   * Slab-pinning guard (carried over from the previous design's
-   * `Buffer.from(this.buf.subarray(...))`): when a frame ends mid-chunk,
-   * the surviving tail is re-`Buffer.from`'d into its own small slab
-   * rather than left as a `subarray` view. Otherwise a 200 MiB chunk
-   * carrying one frame + a few trailing bytes would keep its whole slab
-   * alive via that tiny residual view.
+   * Advances `headOffset` in O(1) while draining frames from a single chunk;
+   * `onChunk` detaches any surviving residual tail once after its loop exits
+   * so no large source slab remains pinned across `'data'` events.
    */
   private consumeFront(n: number): Buffer {
     this.bufferedBytes -= n;
 
-    // Single-chunk fast path: the front chunk alone covers `n`.
+    // Single-chunk fast path: the unread suffix of the front chunk covers `n`.
     const first = this.chunks[0];
-    if (first.length === n) {
+    const avail = first.length - this.headOffset;
+    if (avail === n) {
+      const start = this.headOffset;
       this.chunks.shift();
-      return first;
+      this.headOffset = 0;
+      return start === 0 ? first : first.subarray(start);
     }
-    if (first.length > n) {
-      const frame = first.subarray(0, n);
-      // Detach the residual tail from the (possibly huge) source slab.
-      this.chunks[0] = Buffer.from(first.subarray(n));
-      return frame;
+    if (avail > n) {
+      const start = this.headOffset;
+      this.headOffset = start + n;
+      return first.subarray(start, start + n);
     }
 
     // Multi-chunk path: gather whole chunks until `n` bytes are covered,
-    // splitting the final chunk if it overshoots.
+    // advancing `headOffset` into the final chunk if it overshoots.
     const parts: Buffer[] = [];
     let need = n;
+    let consumed = 0;
+    let offset = this.headOffset;
     while (need > 0) {
-      const c = this.chunks[0];
-      if (c.length <= need) {
-        parts.push(c);
-        need -= c.length;
-        this.chunks.shift();
+      const c = this.chunks[consumed];
+      const chunkAvail = c.length - offset;
+      if (chunkAvail <= need) {
+        parts.push(offset === 0 ? c : c.subarray(offset));
+        need -= chunkAvail;
+        consumed++;
+        offset = 0;
       } else {
-        parts.push(c.subarray(0, need));
-        // Detach the residual tail from the source slab (see above).
-        this.chunks[0] = Buffer.from(c.subarray(need));
+        parts.push(c.subarray(offset, offset + need));
+        offset += need;
         need = 0;
       }
     }
+    if (consumed === this.chunks.length) {
+      this.chunks.length = 0;
+    } else if (consumed > 0) {
+      this.chunks.splice(0, consumed);
+    }
+    this.headOffset = offset;
     // `Buffer.concat` allocates a fresh contiguous buffer, so the result
     // does not pin any source chunk's slab.
     return Buffer.concat(parts, n);

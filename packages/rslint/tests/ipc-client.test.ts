@@ -1481,6 +1481,7 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
   // Single reader fed via notification frames (id=0, no reply needed) so
   // we can observe decoded frames in arrival order without a peer.
   function makeReader(): {
+    client: IpcClient;
     input: PassThrough;
     received: number[];
     waitForCount: (count: number) => Promise<void>;
@@ -1501,6 +1502,7 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
     });
     client.start();
     return {
+      client,
       input,
       received,
       waitForCount(count) {
@@ -1669,6 +1671,63 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
       input.write(frame.subarray(4));
       await delivered;
       expect(received).toEqual([77]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test('multi-frame single chunk drains via headOffset cursor and detaches residual tail from large slab once', async () => {
+    const { client, input, received, waitForCount, cleanup } = makeReader();
+    try {
+      const completeFrames = Array.from({ length: 50 }, (_, i) =>
+        logFrame(i + 1),
+      );
+      const trailingFrame = logFrame(999);
+      const splitAt = 6; // 4-byte header + 2 body bytes left as residual tail
+      // Allocate a dedicated >8 KiB slab (above Node's Buffer.poolSize) mirroring
+      // a pipe read chunk so detaching the residual tail is verifiable via buffer identity.
+      const completeBytes = Buffer.concat(completeFrames);
+      const largeSlab = Buffer.allocUnsafe(
+        Math.max(64 * 1024, completeBytes.length + splitAt + 64),
+      );
+      completeBytes.copy(largeSlab, 0);
+      trailingFrame.copy(largeSlab, completeBytes.length, 0, splitAt);
+      const chunk = largeSlab.subarray(0, completeBytes.length + splitAt);
+
+      const firstBatch = waitForCount(50);
+      await writeChunk(input, chunk);
+      await firstBatch;
+      expect(received).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
+
+      // After onChunk exits, the residual tail must be detached from largeSlab
+      // and headOffset reset to 0 so the large slab is not pinned.
+      const state = client as unknown as {
+        chunks: Buffer[];
+        headOffset: number;
+        bufferedBytes: number;
+      };
+      expect(state.headOffset).toBe(0);
+      expect(state.bufferedBytes).toBe(splitAt);
+      expect(state.chunks).toHaveLength(1);
+      expect(state.chunks[0].buffer).not.toBe(largeSlab.buffer);
+      expect(state.chunks[0].buffer.byteLength).toBeLessThan(
+        largeSlab.buffer.byteLength,
+      );
+      expect(state.chunks[0].length).toBe(splitAt);
+
+      // Zero-length chunks must be ignored without breaking cursor invariants.
+      await writeChunk(input, Buffer.alloc(0));
+      expect(state.headOffset).toBe(0);
+      expect(state.bufferedBytes).toBe(splitAt);
+
+      // Deliver remainder of trailing frame; queue should drain completely.
+      const done = waitForCount(51);
+      await writeChunk(input, trailingFrame.subarray(splitAt));
+      await done;
+      expect(received[50]).toBe(999);
+      expect(state.chunks).toEqual([]);
+      expect(state.headOffset).toBe(0);
+      expect(state.bufferedBytes).toBe(0);
     } finally {
       cleanup();
     }

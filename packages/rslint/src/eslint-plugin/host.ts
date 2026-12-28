@@ -171,9 +171,10 @@ async function createHost(
           dispatchedTaskIds.push(taskId);
           if (signal?.aborted) pool.cancelTask(taskId);
         };
+        const nativeOwnedTrees = source === 'native';
         const query: WorkerTypeTransport | undefined = transport
           ? async (request, taskSignal) =>
-              types.query(request, taskSignal, transport)
+              types.query(request, taskSignal, transport, nativeOwnedTrees)
           : undefined;
         const results = await (ruleContextId
           ? enqueueLintBatch(pool, tasks, ruleContextId, onDispatch, query)

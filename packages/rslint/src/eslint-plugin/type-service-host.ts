@@ -17,6 +17,7 @@ import type {
   TypeServiceWorkerRequest,
   TypeServiceWorkerResponse,
 } from './plugin/type-service-protocol.js';
+import { markTransferableBuffer } from './type-service-bridge.js';
 
 const MAX_SESSION_CACHE_BYTES = 8 << 20;
 const MAX_HOST_CACHE_BYTES = 32 << 20;
@@ -49,6 +50,30 @@ function detach(value: Uint8Array): Uint8Array {
 // MessagePort structured cloning and host caching never amplify small packets.
 const bytes = (value: string | Uint8Array): Uint8Array =>
   detach(typeof value === 'string' ? Buffer.from(value, 'base64') : value);
+
+// Convert projection/source tree bytes for one-shot worker delivery. Only mark
+// buffers as transferable when freshly allocated here (base64 decode or detach
+// copy) or when the caller explicitly owns the native IPC transport reply;
+// public transports may retain and reuse their own standalone Uint8Array slabs.
+function treeBytes(
+  value: string | Uint8Array,
+  assumeTransportOwned: boolean,
+): Uint8Array {
+  if (typeof value === 'string') {
+    return markTransferableBuffer(detach(Buffer.from(value, 'base64')));
+  }
+  if (
+    value.byteOffset === 0 &&
+    value.byteLength === value.buffer.byteLength &&
+    value.buffer instanceof ArrayBuffer &&
+    !('resizable' in value.buffer && value.buffer.resizable === true)
+  ) {
+    return assumeTransportOwned ? markTransferableBuffer(value) : value;
+  }
+  const copy = new Uint8Array(value.byteLength);
+  copy.set(value);
+  return markTransferableBuffer(copy);
+}
 
 function closedError(): Error {
   const error = new Error('type service session is stale or closed');
@@ -94,13 +119,17 @@ async function awaitWithSignal<T>(
 function extractProjection(
   requested: string | undefined,
   result: TypeServiceHostResponse | undefined,
+  assumeTransportOwned: boolean,
 ): TypeServiceWorkerResponse['projection'] {
   const projection = result?.projection;
   if (requested !== undefined && !projection) {
     throw new Error('missing type service projection');
   }
   return projection
-    ? { ...projection, tree: bytes(projection.tree) }
+    ? {
+        ...projection,
+        tree: treeBytes(projection.tree, assumeTransportOwned),
+      }
     : undefined;
 }
 
@@ -412,6 +441,7 @@ export class PluginTypeServices {
     { syntaxOnly, ...request }: TypeServiceWorkerRequest,
     signal: AbortSignal,
     transport: TypeServiceHostTransport,
+    assumeTransportOwnedTrees = false,
   ): Promise<TypeServiceWorkerResponse> {
     if (this.closed) throw closedError();
     if (signal.aborted) throw signalError(signal);
@@ -488,7 +518,11 @@ export class PluginTypeServices {
           this.assertActive(request.session, owner, false, signal);
           return {
             descriptor: active.descriptor,
-            projection: extractProjection(request.projection, projectionResult),
+            projection: extractProjection(
+              request.projection,
+              projectionResult,
+              assumeTransportOwnedTrees,
+            ),
           };
         } finally {
           if (onCallerAbort) {
@@ -519,7 +553,11 @@ export class PluginTypeServices {
             ? result.descriptor
             : owner.active?.descriptor
           : undefined,
-        projection: extractProjection(request.projection, result),
+        projection: extractProjection(
+          request.projection,
+          result,
+          assumeTransportOwnedTrees,
+        ),
       };
     }
 
@@ -538,7 +576,9 @@ export class PluginTypeServices {
               fileName: result.source.fileName,
               path: result.source.path,
               languageVersion: result.source.languageVersion,
-              tree: result.source.tree ? bytes(result.source.tree) : undefined,
+              tree: result.source.tree
+                ? treeBytes(result.source.tree, assumeTransportOwnedTrees)
+                : undefined,
             },
           }
         : {};

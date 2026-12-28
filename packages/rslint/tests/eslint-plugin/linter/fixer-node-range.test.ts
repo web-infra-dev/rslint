@@ -32,6 +32,11 @@ import {
 } from '../../../src/languages/js/positions.js';
 import { decodeFrame } from '../../../src/languages/js/frame.js';
 import {
+  FRAME_FALLBACK_CHILD_KEYS,
+  FRAME_SCHEMAS,
+} from '../../../src/languages/js/frame-schema.js';
+import { VISITOR_KEYS } from '../../../src/languages/js/visitor-keys.js';
+import {
   buildToken,
   buildTokens,
 } from '../../../src/languages/js/token-builder.js';
@@ -414,6 +419,306 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
         start: { line: 2, column: 0 },
         end: { line: 2, column: 1 },
       });
+    }
+  });
+
+  test('decodeFrame 2-pass parent linking matches canonical visitor order across aligned and unaligned buffers', () => {
+    const typeIdOf = (name: string): number => {
+      const idx = FRAME_SCHEMAS.findIndex(([type]) => type === name);
+      if (idx < 0) throw new Error(`missing schema ${name}`);
+      return idx;
+    };
+    const fieldCount = (typeId: number): number =>
+      FRAME_SCHEMAS[typeId][1].length;
+    const fieldIdx = (typeId: number, field: string): number => {
+      const idx = FRAME_SCHEMAS[typeId][1].indexOf(field);
+      if (idx < 0)
+        throw new Error(
+          `missing field ${field} on ${FRAME_SCHEMAS[typeId][0]}`,
+        );
+      return idx;
+    };
+
+    const TAG_NULL = 0 << 29;
+    const tagNode = (id: number) => (1 << 29) | id;
+    const tagList = (off: number) => (2 << 29) | off;
+    const tagStr = (id: number) => (3 << 29) | id;
+    const TAG_FALSE = 4 << 29;
+    const TAG_TRUE = 5 << 29;
+    const TAG_UNDEF = 7 << 29;
+
+    // Build a multi-shape AST frame covering direct children, lists with sparse
+    // null holes, regex Literal ($regexPattern/$regexFlags), invalid-regex Literal,
+    // TemplateLiteral/TemplateElement ($cooked/$raw), and fallback child key
+    // (TSJSDocNullableType -> typeAnnotation).
+    const source = '// lead\n[a, , /foo/gi, `hi`] /* tail */';
+    const srcBytes = Buffer.from(source, 'utf8');
+
+    const strings: string[] = [
+      'module', // 0
+      'a', // 1
+      'foo', // 2
+      'gi', // 3
+      '/foo/gi', // 4
+      'hi', // 5
+      '(((', // 6 (invalid regex pattern)
+      'g', // 7
+    ];
+    const stringBuffers = strings.map((s) => {
+      const byteLen = Math.ceil((4 + s.length * 2) / 4) * 4;
+      const buf = new Uint8Array(byteLen);
+      const dv = new DataView(buf.buffer);
+      dv.setInt32(0, s.length, true);
+      for (let i = 0; i < s.length; i++) {
+        dv.setUint16(4 + i * 2, s.charCodeAt(i), true);
+      }
+      return buf;
+    });
+    const stringBytesTotal = stringBuffers.reduce((a, b) => a + b.length, 0);
+
+    const nodesSpec: Array<{
+      type: string;
+      start: number;
+      end: number;
+      fields: Record<string, number>;
+    }> = [];
+    const listsWords: number[] = [];
+    const pushList = (ids: number[]): number => {
+      const off = listsWords.length;
+      listsWords.push(ids.length, ...ids);
+      return off;
+    };
+
+    // IDs (1-based):
+    // 1: Program (body: [2, 10])
+    // 2: ExpressionStatement (expression: 3)
+    // 3: ArrayExpression (elements: [4, 0 (null hole), 5, 6, 9])
+    // 4: Identifier ('a')
+    // 5: Literal (regex /foo/gi)
+    // 6: TemplateLiteral (expressions: [], quasis: [7])
+    // 7: TemplateElement (tail: true, $cooked: 'hi', $raw: 'hi')
+    // 8: TSStringKeyword (child of 10 via FRAME_FALLBACK_CHILD_KEYS)
+    // 9: Literal (invalid regex -> value: null)
+    // 10: TSJSDocNullableType (typeAnnotation: 8, postfix: false)
+    const progBodyList = pushList([2, 10]);
+    const arrayElementsList = pushList([4, 0, 5, 6, 9]);
+    const emptyExprsList = pushList([]);
+    const quasisList = pushList([7]);
+
+    nodesSpec.push(
+      {
+        type: 'Program',
+        start: 0,
+        end: source.length,
+        fields: { body: tagList(progBodyList), sourceType: tagStr(0) },
+      },
+      {
+        type: 'ExpressionStatement',
+        start: 8,
+        end: 29,
+        fields: { expression: tagNode(3) },
+      },
+      {
+        type: 'ArrayExpression',
+        start: 8,
+        end: 29,
+        fields: { elements: tagList(arrayElementsList) },
+      },
+      {
+        type: 'Identifier',
+        start: 9,
+        end: 10,
+        fields: { name: tagStr(1) },
+      },
+      {
+        type: 'Literal',
+        start: 14,
+        end: 21,
+        fields: {
+          value: TAG_NULL,
+          raw: tagStr(4),
+          $regexPattern: tagStr(2),
+          $regexFlags: tagStr(3),
+        },
+      },
+      {
+        type: 'TemplateLiteral',
+        start: 23,
+        end: 27,
+        fields: {
+          expressions: tagList(emptyExprsList),
+          quasis: tagList(quasisList),
+        },
+      },
+      {
+        type: 'TemplateElement',
+        start: 24,
+        end: 26,
+        fields: { tail: TAG_TRUE, $cooked: tagStr(5), $raw: tagStr(5) },
+      },
+      {
+        type: 'TSStringKeyword',
+        start: 0,
+        end: 0,
+        fields: {},
+      },
+      {
+        type: 'Literal',
+        start: 14,
+        end: 21,
+        fields: {
+          value: TAG_NULL,
+          raw: tagStr(6),
+          $regexPattern: tagStr(6),
+          $regexFlags: tagStr(7),
+        },
+      },
+      {
+        type: 'TSJSDocNullableType',
+        start: 0,
+        end: 0,
+        fields: { typeAnnotation: tagNode(8), postfix: TAG_FALSE },
+      },
+    );
+
+    const count = nodesSpec.length;
+    const typeIds = nodesSpec.map((n) => typeIdOf(n.type));
+    const valueStartsArr: number[] = [];
+    const valuesWords: number[] = [];
+    for (let i = 0; i < count; i++) {
+      valueStartsArr.push(valuesWords.length);
+      const tid = typeIds[i];
+      const fCount = fieldCount(tid);
+      const start = valuesWords.length;
+      for (let f = 0; f < fCount; f++) valuesWords.push(TAG_UNDEF);
+      for (const [fname, val] of Object.entries(nodesSpec[i].fields)) {
+        valuesWords[start + fieldIdx(tid, fname)] = val;
+      }
+    }
+
+    const blockStart = source.indexOf('/*');
+    const commentsSpec = [
+      { kind: 0, start: 0, end: 7 }, // Line: '// lead'
+      { kind: 1, start: blockStart, end: source.length }, // Block: '/* tail */'
+    ];
+    const align4 = (n: number) => Math.ceil(n / 4) * 4;
+    const typesOff = 40;
+    const startsOff = align4(typesOff + count * 2);
+    const endsOff = startsOff + count * 4;
+    const valueStartsOff = endsOff + count * 4;
+    const valuesOff = valueStartsOff + count * 4;
+    const listsOff = valuesOff + valuesWords.length * 4;
+    const stringsOff = listsOff + listsWords.length * 4;
+    const numbersOff = stringsOff + stringBytesTotal;
+    const tokenTypesOff = numbersOff;
+    const tokenStartsOff = align4(tokenTypesOff);
+    const tokenEndsOff = tokenStartsOff;
+    const commentsOff = tokenEndsOff;
+    const sourceOff = commentsOff + commentsSpec.length * 12;
+
+    const raw = new Uint8Array(sourceOff + srcBytes.length);
+    const dv = new DataView(raw.buffer);
+    dv.setUint32(4, 1, true); // root = 1
+    dv.setUint32(8, count, true);
+    dv.setUint32(12, valuesWords.length, true);
+    dv.setUint32(16, listsWords.length, true);
+    dv.setUint32(20, strings.length, true);
+    dv.setUint32(24, stringBytesTotal, true);
+    dv.setUint32(36, commentsSpec.length, true);
+
+    for (let i = 0; i < count; i++) {
+      dv.setUint16(typesOff + i * 2, typeIds[i], true);
+      dv.setUint32(startsOff + i * 4, nodesSpec[i].start, true);
+      dv.setUint32(endsOff + i * 4, nodesSpec[i].end, true);
+      dv.setUint32(valueStartsOff + i * 4, valueStartsArr[i], true);
+    }
+    for (let i = 0; i < valuesWords.length; i++) {
+      dv.setUint32(valuesOff + i * 4, valuesWords[i], true);
+    }
+    for (let i = 0; i < listsWords.length; i++) {
+      dv.setUint32(listsOff + i * 4, listsWords[i], true);
+    }
+    let sCursor = stringsOff;
+    for (const buf of stringBuffers) {
+      raw.set(buf, sCursor);
+      sCursor += buf.length;
+    }
+    for (let i = 0; i < commentsSpec.length; i++) {
+      dv.setUint32(commentsOff + i * 12, commentsSpec[i].kind, true);
+      dv.setUint32(commentsOff + i * 12 + 4, commentsSpec[i].start, true);
+      dv.setUint32(commentsOff + i * 12 + 8, commentsSpec[i].end, true);
+    }
+    raw.set(srcBytes, sourceOff);
+
+    let baselineAst: unknown;
+    for (const padOffset of [0, 1, 2, 3, 4]) {
+      const backing = new Uint8Array(padOffset + raw.length + 4);
+      backing.set(raw, padOffset);
+      const decoded = decodeFrame(
+        backing.subarray(padOffset, padOffset + raw.length),
+      );
+      const ast = decoded.ast as unknown as Record<string, unknown>;
+      expect(ast.parent).toBeNull();
+
+      // Independently walk every node in canonical visitor order and assert exact .parent identity.
+      let visitedCount = 0;
+      const checkTree = (
+        node: Record<string, unknown>,
+        expectedParent: Record<string, unknown> | null,
+      ) => {
+        visitedCount++;
+        expect(node.parent).toBe(expectedParent);
+        const keys =
+          VISITOR_KEYS[node.type as string] ??
+          FRAME_FALLBACK_CHILD_KEYS[node.type as string] ??
+          [];
+        for (const key of keys) {
+          const child = node[key];
+          if (Array.isArray(child)) {
+            for (const elem of child) {
+              if (elem && typeof elem === 'object') {
+                checkTree(elem as Record<string, unknown>, node);
+              }
+            }
+          } else if (child && typeof child === 'object') {
+            checkTree(child as Record<string, unknown>, node);
+          }
+        }
+      };
+      checkTree(ast, null);
+      expect(visitedCount).toBe(count);
+
+      // Verify Literal regex, invalid regex, TemplateElement, sparse null hole, and comments.
+      const body = ast.body as Array<Record<string, unknown>>;
+      const elements = (body[0].expression as Record<string, unknown>)
+        .elements as Array<Record<string, unknown> | null>;
+      expect(elements[1]).toBeNull();
+      expect(elements[2]?.regex).toEqual({ pattern: 'foo', flags: 'gi' });
+      expect(elements[2]?.value).toBeInstanceOf(RegExp);
+      expect((elements[2]?.value as RegExp).source).toBe('foo');
+      expect((elements[2]?.value as RegExp).flags).toBe('gi');
+      const tpl = elements[3] as Record<string, unknown>;
+      expect((tpl.quasis as Array<Record<string, unknown>>)[0].value).toEqual({
+        cooked: 'hi',
+        raw: 'hi',
+      });
+      expect(elements[4]?.regex).toEqual({ pattern: '(((', flags: 'g' });
+      expect(elements[4]?.value).toBeNull();
+      expect(decoded.comments).toEqual([
+        { type: 'Line', value: ' lead', start: 0, end: 7 },
+        {
+          type: 'Block',
+          value: ' tail ',
+          start: blockStart,
+          end: source.length,
+        },
+      ]);
+
+      if (padOffset === 0) {
+        baselineAst = ast;
+      } else {
+        expect(ast).toEqual(baselineAst);
+      }
     }
   });
 });

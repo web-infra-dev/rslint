@@ -327,7 +327,7 @@ export function collectPluginMeta(
     v: unknown,
   ): v is Record<string, { ruleNames: string[] }> =>
     v !== null && typeof v === 'object';
-  const byPrefix = new Map<string, string[]>();
+  const byPrefix = new Map<string, Set<string>>();
   const pluginConfigs: PluginConfigDescriptor[] = [];
   for (const c of configs) {
     let hasPlugins = false;
@@ -352,10 +352,10 @@ export function collectPluginMeta(
         const existing = byPrefix.get(prefix);
         if (existing) {
           for (const name of meta.ruleNames) {
-            if (!existing.includes(name)) existing.push(name);
+            existing.add(name);
           }
         } else {
-          byPrefix.set(prefix, [...meta.ruleNames]);
+          byPrefix.set(prefix, new Set(meta.ruleNames));
         }
       }
     }
@@ -370,7 +370,7 @@ export function collectPluginMeta(
     }
   }
   const eslintPluginEntries = [...byPrefix.entries()].map(
-    ([prefix, ruleNames]) => ({ prefix, ruleNames }),
+    ([prefix, ruleNames]) => ({ prefix, ruleNames: [...ruleNames] }),
   );
   return { eslintPluginEntries, pluginConfigs };
 }

@@ -401,7 +401,7 @@ export class WorkerTypeServices {
             source: file,
             metadataOnly,
           }).source,
-        { maxFactsBytes: 8 << 20 },
+        { maxFactsBytes: 8 << 20, ownedReplies: true },
       );
     }
     return reply;
