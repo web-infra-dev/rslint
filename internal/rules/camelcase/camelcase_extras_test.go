@@ -33,6 +33,12 @@ func TestCamelcaseExtras(t *testing.T) {
 			{Code: `source?.snake_case`},
 			// ---- Dimension 4: string, numeric, template, and computed-static keys are not Identifier keys ----
 			{Code: "const value = { \"snake_case\": 1, 0: 2, [\"other_case\"]: 3, [`template_case`]: 4 }"},
+			// ---- Fast-path lock-in: no-underscore, leading/trailing underscores, constants, and cached allow regex ----
+			{Code: `const simpleName = 1; const _leading = 2; const trailing_ = 3; const __both__ = 4; const MAX_RETRIES = 5;`},
+			{
+				Code:    `const UNSAFE_componentWillMount = 1; const api_v2 = 2; class C { #snake_priv = 1; }`,
+				Options: []any{map[string]any{"properties": "never", "allow": []any{"^UNSAFE_", "^(?=api_)api_v\\d+$"}}},
+			},
 			// ---- Dimension 4: element access is outside the dotted-property listener ----
 			{Code: `target["snake_case"] = 1`},
 			// ---- Dimension 4: TS signature-only declarations have no upstream runtime listener ----
@@ -330,6 +336,22 @@ func TestCamelcaseExtras(t *testing.T) {
 			{
 				Code:   `this.data.nested.variable_from_backend = "value"`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "notCamelCase", Line: 1, Column: 18, EndLine: 1, EndColumn: 39}},
+			},
+			// ---- Private identifier filtering when properties: "always" alongside clean identifiers ----
+			{
+				Code: `class C { goodField = 1; #bad_field = 2; #GOOD_CONST = 3; #_leading = 4; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "notCamelCasePrivate", Line: 1, Column: 26, EndLine: 1, EndColumn: 36},
+				},
+			},
+			// ---- Dense snake_case identifiers (>50% of identifierCount) exercise full scope-reference path ----
+			{
+				Code: `const first_name = 1; const second_name = first_name;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "notCamelCase", Line: 1, Column: 7, EndLine: 1, EndColumn: 17},
+					{MessageId: "notCamelCase", Line: 1, Column: 29, EndLine: 1, EndColumn: 40},
+					{MessageId: "notCamelCase", Line: 1, Column: 43, EndLine: 1, EndColumn: 53},
+				},
 			},
 		},
 	)

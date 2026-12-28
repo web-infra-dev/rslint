@@ -39,21 +39,26 @@ type options struct {
 	avoidExplicitReturnArrows bool
 }
 
-func parseOptions(opts []any) options {
-	o := options{apply: modeAlways}
+var defaultOptions = options{apply: modeAlways}
 
-	if len(opts) > 0 {
+func parseOptions(ctx rule.RuleContext, opts []any) options {
+	if len(opts) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, opts, func() options {
+		o := options{apply: modeAlways}
+
 		if s, ok := opts[0].(string); ok {
 			o.apply = s
 		}
-	}
-	if len(opts) > 1 {
-		if m, ok := opts[1].(map[string]interface{}); ok {
-			applyObjectOptions(&o, m)
+		if len(opts) > 1 {
+			if m, ok := opts[1].(map[string]interface{}); ok {
+				applyObjectOptions(&o, m)
+			}
 		}
-	}
 
-	return o
+		return o
+	})
 }
 
 func applyObjectOptions(o *options, m map[string]interface{}) {
@@ -247,7 +252,7 @@ func hasJSDocTypeAnnotationInside(sourceText string, node *ast.Node, strict bool
 }
 
 // shouldIgnoreMethodName applies the `methodsIgnorePattern` option.
-func shouldIgnoreMethodName(o *options, nameNode *ast.Node) bool {
+func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 	if o.methodsIgnorePattern == nil {
 		return false
 	}
@@ -256,6 +261,55 @@ func shouldIgnoreMethodName(o *options, nameNode *ast.Node) bool {
 		return false
 	}
 	return o.methodsIgnorePattern.TestOrTimeout(name)
+}
+
+// lexicalTracker tracks which arrow functions in the current non-arrow lexical
+// scope reference `this`, `super`, `new.target`, or `arguments`. It is
+// allocated only when avoidExplicitReturnArrows is enabled for method checks.
+type lexicalTracker struct {
+	scopeBase                    []int
+	activeArrows                 []*ast.Node
+	arrowsWithLexicalIdentifiers map[*ast.Node]bool
+}
+
+func (t *lexicalTracker) enterScope(*ast.Node) {
+	t.scopeBase = append(t.scopeBase, len(t.activeArrows))
+}
+
+func (t *lexicalTracker) exitScope(*ast.Node) {
+	if len(t.scopeBase) > 0 {
+		t.scopeBase = t.scopeBase[:len(t.scopeBase)-1]
+	}
+}
+
+func (t *lexicalTracker) enterArrow(n *ast.Node) {
+	t.activeArrows = append(t.activeArrows, n)
+}
+
+func (t *lexicalTracker) exitArrow(*ast.Node) {
+	if len(t.activeArrows) > 0 {
+		t.activeArrows = t.activeArrows[:len(t.activeArrows)-1]
+	}
+}
+
+func (t *lexicalTracker) markCurrentLexical(*ast.Node) {
+	if len(t.scopeBase) == 0 {
+		return
+	}
+	base := t.scopeBase[len(t.scopeBase)-1]
+	if base >= len(t.activeArrows) {
+		return
+	}
+	if t.arrowsWithLexicalIdentifiers == nil {
+		t.arrowsWithLexicalIdentifiers = make(map[*ast.Node]bool)
+	}
+	for _, arrow := range t.activeArrows[base:] {
+		t.arrowsWithLexicalIdentifiers[arrow] = true
+	}
+}
+
+func (t *lexicalTracker) hasLexicalIdentifiers(arrow *ast.Node) bool {
+	return t != nil && t.arrowsWithLexicalIdentifiers[arrow]
 }
 
 // isArgumentsIdentifier reports whether the node is an Identifier whose
@@ -359,7 +413,7 @@ var ObjectShorthandRule = rule.Rule{
 	Name:   "object-shorthand",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, ruleOptions []any) rule.RuleListeners {
-		opts := parseOptions(ruleOptions)
+		opts := parseOptions(ctx, ruleOptions)
 		sourceText := ctx.SourceFile.Text()
 
 		applyToMethods := opts.apply == modeMethods || opts.apply == modeAlways
@@ -367,29 +421,11 @@ var ObjectShorthandRule = rule.Rule{
 		applyNever := opts.apply == modeNever
 		applyConsistent := opts.apply == modeConsistent
 		applyConsistentAsNeeded := opts.apply == modeConsistentAsNeeded
+		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
 
-		// Lexical scope stack — each entry holds the set of arrow functions
-		// that live in the current (non-arrow) lexical scope. The program
-		// scope is seeded here because the linter does not fire a listener on
-		// the SourceFile node itself.
-		lexicalScopeStack := []map[*ast.Node]bool{{}}
-		arrowsWithLexicalIdentifiers := map[*ast.Node]bool{}
-
-		enterScope := func() {
-			lexicalScopeStack = append(lexicalScopeStack, map[*ast.Node]bool{})
-		}
-		exitScope := func() {
-			if len(lexicalScopeStack) > 0 {
-				lexicalScopeStack = lexicalScopeStack[:len(lexicalScopeStack)-1]
-			}
-		}
-		markCurrentLexical := func() {
-			if len(lexicalScopeStack) == 0 {
-				return
-			}
-			for arrow := range lexicalScopeStack[len(lexicalScopeStack)-1] {
-				arrowsWithLexicalIdentifiers[arrow] = true
-			}
+		var lexical *lexicalTracker
+		if trackLexical {
+			lexical = &lexicalTracker{scopeBase: make([]int, 1, 8)}
 		}
 
 		// Messages.
@@ -752,7 +788,7 @@ var ObjectShorthandRule = rule.Rule{
 						return
 					}
 				}
-				if shouldIgnoreMethodName(&opts, nameNode) {
+				if shouldIgnoreMethodName(opts, nameNode) {
 					return
 				}
 				if opts.avoidQuotes && isStringLiteralKey(nameNode) {
@@ -776,7 +812,7 @@ var ObjectShorthandRule = rule.Rule{
 				if !opts.avoidExplicitReturnArrows {
 					return
 				}
-				if arrowsWithLexicalIdentifiers[value] {
+				if lexical.hasLexicalIdentifiers(value) {
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(node, msgExpectedMethodShorthand, func() []rule.RuleFix {
@@ -839,92 +875,107 @@ var ObjectShorthandRule = rule.Rule{
 
 		// -------- Listeners --------
 
-		listeners := rule.RuleListeners{
-			ast.KindFunctionDeclaration:                      func(n *ast.Node) { enterScope() },
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): func(n *ast.Node) { exitScope() },
-			ast.KindFunctionExpression:                       func(n *ast.Node) { enterScope() },
-			rule.ListenerOnExit(ast.KindFunctionExpression):  func(n *ast.Node) { exitScope() },
-			ast.KindMethodDeclaration: func(n *ast.Node) {
-				enterScope()
-				// Also run the property-level check (only when inside an
-				// object literal) on enter: MethodDeclaration has no children
-				// whose traversal matters for this check.
-				handleProperty(n)
-			},
-			rule.ListenerOnExit(ast.KindMethodDeclaration): func(n *ast.Node) { exitScope() },
-			ast.KindGetAccessor:                            func(n *ast.Node) { enterScope() },
-			rule.ListenerOnExit(ast.KindGetAccessor):       func(n *ast.Node) { exitScope() },
-			ast.KindSetAccessor:                            func(n *ast.Node) { enterScope() },
-			rule.ListenerOnExit(ast.KindSetAccessor):       func(n *ast.Node) { exitScope() },
-			ast.KindConstructor:                            func(n *ast.Node) { enterScope() },
-			rule.ListenerOnExit(ast.KindConstructor):       func(n *ast.Node) { exitScope() },
+		listenerCap := 4
+		if trackLexical {
+			listenerCap = 22
+		}
+		listeners := make(rule.RuleListeners, listenerCap)
 
-			ast.KindArrowFunction: func(n *ast.Node) {
-				if len(lexicalScopeStack) > 0 {
-					lexicalScopeStack[len(lexicalScopeStack)-1][n] = true
-				}
-			},
-			rule.ListenerOnExit(ast.KindArrowFunction): func(n *ast.Node) {
-				if len(lexicalScopeStack) > 0 {
-					delete(lexicalScopeStack[len(lexicalScopeStack)-1], n)
-				}
-			},
+		if lexical != nil {
+			enterScope := lexical.enterScope
+			exitScope := lexical.exitScope
+			markCurrentLexical := lexical.markCurrentLexical
 
-			ast.KindThisKeyword:  func(n *ast.Node) { markCurrentLexical() },
-			ast.KindSuperKeyword: func(n *ast.Node) { markCurrentLexical() },
-			ast.KindMetaProperty: func(n *ast.Node) {
+			listeners[ast.KindFunctionDeclaration] = enterScope
+			listeners[rule.ListenerOnExit(ast.KindFunctionDeclaration)] = exitScope
+			listeners[ast.KindFunctionExpression] = enterScope
+			listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitScope
+			if applyNever || opts.avoidQuotes {
+				listeners[ast.KindMethodDeclaration] = func(n *ast.Node) {
+					lexical.enterScope(n)
+					// Also run the property-level check (only when inside an
+					// object literal) on enter: MethodDeclaration has no children
+					// whose traversal matters for this check.
+					handleProperty(n)
+				}
+			} else {
+				listeners[ast.KindMethodDeclaration] = enterScope
+			}
+			listeners[rule.ListenerOnExit(ast.KindMethodDeclaration)] = exitScope
+			listeners[ast.KindGetAccessor] = enterScope
+			listeners[rule.ListenerOnExit(ast.KindGetAccessor)] = exitScope
+			listeners[ast.KindSetAccessor] = enterScope
+			listeners[rule.ListenerOnExit(ast.KindSetAccessor)] = exitScope
+			listeners[ast.KindConstructor] = enterScope
+			listeners[rule.ListenerOnExit(ast.KindConstructor)] = exitScope
+
+			listeners[ast.KindArrowFunction] = lexical.enterArrow
+			listeners[rule.ListenerOnExit(ast.KindArrowFunction)] = lexical.exitArrow
+
+			listeners[ast.KindThisKeyword] = markCurrentLexical
+			listeners[ast.KindSuperKeyword] = markCurrentLexical
+			listeners[ast.KindMetaProperty] = func(n *ast.Node) {
 				// `new.target`
 				mp := n.AsMetaProperty()
 				if mp != nil && mp.KeywordToken == ast.KindNewKeyword {
-					markCurrentLexical()
+					lexical.markCurrentLexical(n)
 				}
-			},
-			ast.KindIdentifier: func(n *ast.Node) {
-				if !isArgumentsIdentifier(n) {
-					return
+			}
+			if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") {
+				listeners[ast.KindIdentifier] = func(n *ast.Node) {
+					if !isArgumentsIdentifier(n) {
+						return
+					}
+					// ESLint only collects `arguments` references seen inside a
+					// non-arrow function — the Program scope has no implicit
+					// `arguments` binding, so bare `arguments` at module / global
+					// level doesn't block arrow→method conversion. We approximate
+					// this with a depth check: scopeBase[0] is the seeded program
+					// scope, so depth > 1 means at least one enclosing function
+					// (FunctionDeclaration, FunctionExpression, MethodDeclaration,
+					// GetAccessor, SetAccessor, Constructor). Arrow functions do
+					// NOT push a new entry, so they are correctly transparent.
+					if len(lexical.scopeBase) <= 1 {
+						return
+					}
+					// A block-scoped `let`/`const`/`using arguments` between the
+					// reference and the enclosing function hides the function's
+					// implicit `arguments` — ESLint resolves the reference to
+					// that shadow, so it doesn't count as a lexical identifier.
+					if isArgumentsShadowedInBlockScope(n) {
+						return
+					}
+					lexical.markCurrentLexical(n)
 				}
-				// ESLint only collects `arguments` references seen inside a
-				// non-arrow function — the Program scope has no implicit
-				// `arguments` binding, so bare `arguments` at module / global
-				// level doesn't block arrow→method conversion. We approximate
-				// this with a depth check: stack[0] is the seeded program
-				// scope, so depth > 1 means at least one enclosing function
-				// (FunctionDeclaration, FunctionExpression, MethodDeclaration,
-				// GetAccessor, SetAccessor, Constructor). Arrow functions do
-				// NOT push a new entry, so they are correctly transparent.
-				if len(lexicalScopeStack) <= 1 {
-					return
-				}
-				// A block-scoped `let`/`const`/`using arguments` between the
-				// reference and the enclosing function hides the function's
-				// implicit `arguments` — ESLint resolves the reference to
-				// that shadow, so it doesn't count as a lexical identifier.
-				if isArgumentsShadowedInBlockScope(n) {
-					return
-				}
-				markCurrentLexical()
-			},
+			}
+		} else if applyNever || opts.avoidQuotes {
+			listeners[ast.KindMethodDeclaration] = handleProperty
+		}
 
+		if applyToMethods || applyToProps {
 			// Property-level checks on exit so that descendant-tracking for
 			// lexical identifiers inside arrow values is complete.
-			rule.ListenerOnExit(ast.KindPropertyAssignment): func(n *ast.Node) {
-				handleProperty(n)
-			},
-			ast.KindShorthandPropertyAssignment: func(n *ast.Node) {
+			listeners[rule.ListenerOnExit(ast.KindPropertyAssignment)] = handleProperty
+		}
+
+		if applyNever {
+			listeners[ast.KindShorthandPropertyAssignment] = func(n *ast.Node) {
 				// Skip destructuring binding: `let {a, b} = o`.
 				if n.Parent != nil && n.Parent.Kind != ast.KindObjectLiteralExpression {
 					return
 				}
 				handleProperty(n)
-			},
+			}
+		}
 
-			ast.KindObjectLiteralExpression: func(n *ast.Node) {
-				if applyConsistent {
-					checkConsistency(n, false)
-				} else if applyConsistentAsNeeded {
-					checkConsistency(n, true)
-				}
-			},
+		if applyConsistent {
+			listeners[ast.KindObjectLiteralExpression] = func(n *ast.Node) {
+				checkConsistency(n, false)
+			}
+		} else if applyConsistentAsNeeded {
+			listeners[ast.KindObjectLiteralExpression] = func(n *ast.Node) {
+				checkConsistency(n, true)
+			}
 		}
 
 		return listeners

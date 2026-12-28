@@ -50,40 +50,36 @@ type options struct {
 
 type ruleVariant struct {
 	defaults                            options
+	isTSESLint                          bool
 	includeDefaultTypeScriptTypeGlobals bool
 	typeImportUsesOwnSpecifier          bool
 	reportEnumShadow                    bool
 }
 
-func defaultOptions() options {
-	return options{
+// Distinct option cache types prevent OptionCache key collisions if a test or
+// config shares an options slice between core no-shadow and
+// @typescript-eslint/no-shadow.
+type coreCachedOptions options
+type tsCachedOptions options
+
+var (
+	coreDefaultOptions = options{
 		builtinGlobals:         false,
 		hoist:                  hoistFunctions,
-		allow:                  map[string]bool{},
 		ignoreOnInitialization: false,
 		ignoreTypeValueShadow:  true,
 		ignoreFunctionTypeParameterNameValueShadow: true,
 	}
-}
-
-// defaultOptionsTSESLint returns the typescript-eslint defaults: identical to
-// the ESLint core defaults except `hoist` is `functions-and-types`.
-func defaultOptionsTSESLint() options {
-	o := defaultOptions()
-	o.hoist = hoistFunctionsAndTypes
-	return o
-}
+	tsDefaultOptions = options{
+		builtinGlobals:         false,
+		hoist:                  hoistFunctionsAndTypes,
+		ignoreOnInitialization: false,
+		ignoreTypeValueShadow:  true,
+		ignoreFunctionTypeParameterNameValueShadow: true,
+	}
+)
 
 func parseOptionsWith(rawOptions []any, opts options) options {
-	// Always copy the allow map: the caller's `opts` may be a long-lived
-	// defaults instance shared across rule invocations (e.g. the closure
-	// captured by `runWithVariant`). Mutating in-place would leak state
-	// from one source file's lint run to the next.
-	src := opts.allow
-	opts.allow = make(map[string]bool, len(src)+4)
-	for k, v := range src {
-		opts.allow[k] = v
-	}
 	if len(rawOptions) == 0 {
 		return opts
 	}
@@ -114,7 +110,8 @@ func parseOptionsWith(rawOptions []any, opts options) options {
 	if v, ok := optsMap["ignoreFunctionTypeParameterNameValueShadow"].(bool); ok {
 		opts.ignoreFunctionTypeParameterNameValueShadow = v
 	}
-	if list, ok := optsMap["allow"].([]interface{}); ok {
+	if list, ok := optsMap["allow"].([]interface{}); ok && len(list) > 0 {
+		opts.allow = make(map[string]bool, len(list))
 		for _, item := range list {
 			if s, ok := item.(string); ok {
 				opts.allow[s] = true
@@ -122,6 +119,20 @@ func parseOptionsWith(rawOptions []any, opts options) options {
 		}
 	}
 	return opts
+}
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any, variant ruleVariant) options {
+	if len(rawOptions) == 0 {
+		return variant.defaults
+	}
+	if variant.isTSESLint {
+		return options(rule.CachedByOptions(ctx, rawOptions, func() tsCachedOptions {
+			return tsCachedOptions(parseOptionsWith(rawOptions, variant.defaults))
+		}))
+	}
+	return options(rule.CachedByOptions(ctx, rawOptions, func() coreCachedOptions {
+		return coreCachedOptions(parseOptionsWith(rawOptions, variant.defaults))
+	}))
 }
 
 // ---------------------------------------------------------------------------
@@ -132,16 +143,15 @@ var NoShadowRule = rule.Rule{
 	Name:   "no-shadow",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: runWithVariant(ruleVariant{
-		defaults: defaultOptions(),
+		defaults: coreDefaultOptions,
 	}),
 }
 
 // RunTSESLint exposes the rule body with typescript-eslint's defaults so the
-// `@typescript-eslint/no-shadow` wrapper can reuse the implementation. The
-// underlying closure is built once at package init — `parseOptionsWith`
-// copies the captured `allow` map per invocation, so this is safe.
+// `@typescript-eslint/no-shadow` wrapper can reuse the implementation.
 var runTSESLint = runWithVariant(ruleVariant{
-	defaults:                            defaultOptionsTSESLint(),
+	defaults:                            tsDefaultOptions,
+	isTSESLint:                          true,
 	includeDefaultTypeScriptTypeGlobals: true,
 	typeImportUsesOwnSpecifier:          true,
 	reportEnumShadow:                    true,
@@ -154,7 +164,6 @@ func RunTSESLint(ctx rule.RuleContext, options []any) rule.RuleListeners {
 // checker carries the per-run configuration that `checkVariable` needs.
 type checker struct {
 	sourceFile                          *ast.SourceFile
-	builtinGlobals                      map[string]bool
 	includeDefaultTypeScriptTypeGlobals bool
 	typeImportUsesOwnSpecifier          bool
 	reportEnumShadow                    bool
@@ -162,12 +171,12 @@ type checker struct {
 
 func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.RuleListeners {
 	return func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptionsWith(rawOptions, variant.defaults)
+		opts := resolveOptions(ctx, rawOptions, variant)
 		if ctx.SourceFile == nil {
 			return rule.RuleListeners{}
 		}
 
-		c := &checker{
+		c := checker{
 			sourceFile:                          ctx.SourceFile,
 			includeDefaultTypeScriptTypeGlobals: variant.includeDefaultTypeScriptTypeGlobals,
 			typeImportUsesOwnSpecifier:          variant.typeImportUsesOwnSpecifier,
@@ -182,16 +191,6 @@ func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.Rule
 			strings.HasSuffix(filename, ".d.cts") ||
 			strings.HasSuffix(filename, ".d.mts")
 
-		// Build the configured and language-default globals from ESLint's
-		// effective global scope. The TypeScript variant checks scope-manager's
-		// default type globals separately; host-library value symbols such as
-		// window/top/console are intentionally not inferred from a TypeChecker.
-		builtinGlobals := map[string]bool{}
-		if opts.builtinGlobals {
-			ctx.Globals.ApplyTo(builtinGlobals)
-		}
-		c.builtinGlobals = builtinGlobals
-
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				manager := scopeAnalysis.Declarations(ctx)
@@ -199,7 +198,7 @@ func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.Rule
 				// included so that `builtinGlobals: true` can flag a module-level
 				// declaration shadowing an ECMAScript global (ESLint's module scope
 				// sits between the file and the global scope; we collapse them and
-				// compensate by letting checkVariable consult the globals table).
+				// compensate by letting checkVariable consult ctx.Globals).
 				for _, s := range manager.Scopes {
 					if s.GlobalAugmentation {
 						continue
@@ -254,7 +253,7 @@ func (c *checker) checkVariable(ctx rule.RuleContext, s *scope.Scope, v *scope.V
 	shadowedDefaultTypeScriptGlobal := shadowed == nil && opts.builtinGlobals &&
 		c.includeDefaultTypeScriptTypeGlobals && typeglobals.IsDefaultTypeScriptTypeGlobal(v.Name)
 	shadowedGlobal := shadowed == nil && opts.builtinGlobals &&
-		(c.builtinGlobals[v.Name] || shadowedDefaultTypeScriptGlobal)
+		(shadowedDefaultTypeScriptGlobal || ctx.Globals.Access(v.Name).IsDeclared())
 	if shadowed == nil && !shadowedGlobal {
 		return
 	}

@@ -156,24 +156,13 @@ func (checker *globalReferenceChecker) mayShadow(name string) bool {
 	return checker.mayShadowNum
 }
 
+// sourceMayUseNaN reports whether sourceFile may contain a bare `NaN`
+// identifier or a `Number.NaN` / `Number["NaN"]` / template-literal property
+// access. Every match requires an Identifier, StringLiteral, or
+// NoSubstitutionTemplateLiteral whose normalized value is "NaN", which
+// SourceFileMayHaveIdentifier covers without walking the AST.
 func sourceMayUseNaN(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	if !utils.SourceFileMayHaveAnyIdentifier(sourceFile, "NaN", "Number") {
-		return false
-	}
-	// The pre-filter may also match comments or ordinary strings; keep those
-	// files out of the comparison listeners unless a matching identifier is
-	// actually present.
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && (node.Text() == "NaN" || node.Text() == "Number") {
-			return true
-		}
-		return node.ForEachChild(visit)
-	}
-	return visit(sourceFile.AsNode())
+	return utils.SourceFileMayHaveIdentifier(sourceFile, "NaN")
 }
 
 func isComparisonOperator(kind ast.Kind) bool {
@@ -216,6 +205,98 @@ func parseOptions(options []any) useIsNaNOptions {
 	return result
 }
 
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions(options)
+	checker := globalReferenceChecker{
+		refs:       ctx.Refs,
+		sourceFile: ctx.SourceFile,
+	}
+
+	listeners := rule.RuleListeners{
+		// Check binary expressions for NaN comparisons
+		ast.KindBinaryExpression: func(node *ast.Node) {
+			binary := node.AsBinaryExpression()
+			if binary == nil || binary.OperatorToken == nil {
+				return
+			}
+
+			if !isComparisonOperator(binary.OperatorToken.Kind) {
+				return
+			}
+
+			if isNaNIdentifier(&checker, binary.Left) || isNaNIdentifier(&checker, binary.Right) {
+				ctx.ReportNode(node, comparisonWithNaNMessage)
+			}
+		},
+	}
+
+	// Check switch statements for NaN in discriminant and case clauses
+	if opts.enforceForSwitchCase {
+		listeners[ast.KindSwitchStatement] = func(node *ast.Node) {
+			switchStmt := node.AsSwitchStatement()
+			if switchStmt == nil {
+				return
+			}
+
+			// Check if discriminant is NaN
+			if isNaNIdentifier(&checker, switchStmt.Expression) {
+				ctx.ReportNode(node, switchNaNMessage)
+			}
+
+			// Check case clauses for NaN
+			if switchStmt.CaseBlock == nil {
+				return
+			}
+			caseBlock := switchStmt.CaseBlock.AsCaseBlock()
+			if caseBlock == nil || caseBlock.Clauses == nil {
+				return
+			}
+
+			for _, clause := range caseBlock.Clauses.Nodes {
+				if clause.Kind != ast.KindCaseClause {
+					continue
+				}
+				caseClause := clause.AsCaseClause()
+				if caseClause == nil || caseClause.Expression == nil {
+					continue
+				}
+				if isNaNIdentifier(&checker, caseClause.Expression) {
+					ctx.ReportNode(clause, caseNaNMessage)
+				}
+			}
+		}
+	}
+
+	// Check indexOf/lastIndexOf calls with NaN argument
+	if opts.enforceForIndexOf {
+		listeners[ast.KindCallExpression] = func(node *ast.Node) {
+			// Get the callee expression, skipping parentheses for (foo?.indexOf)(NaN)
+			callee := ast.SkipParentheses(node.Expression())
+			if callee == nil {
+				return
+			}
+
+			// Extract the method name from dot and bracket notation.
+			message, ok := indexOfMethod(callee)
+			if !ok {
+				return
+			}
+
+			// Check if the first argument is NaN, with at most 2 arguments
+			args := node.Arguments()
+			if len(args) == 0 || len(args) > 2 {
+				return
+			}
+
+			if isNaNIdentifier(&checker, args[0]) {
+				ctx.ReportNode(node, message)
+			}
+		}
+	}
+
+	return listeners
+}
+
 // UseIsNaNRule requires calls to isNaN() when checking for NaN
 var UseIsNaNRule = rule.Rule{
 	Name:   "use-isnan",
@@ -224,96 +305,7 @@ var UseIsNaNRule = rule.Rule{
 		if !sourceMayUseNaN(ctx.SourceFile) {
 			return nil
 		}
-
-		opts := parseOptions(options)
-		checker := globalReferenceChecker{
-			refs:       ctx.Refs,
-			sourceFile: ctx.SourceFile,
-		}
-
-		listeners := rule.RuleListeners{
-			// Check binary expressions for NaN comparisons
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary == nil || binary.OperatorToken == nil {
-					return
-				}
-
-				if !isComparisonOperator(binary.OperatorToken.Kind) {
-					return
-				}
-
-				if isNaNIdentifier(&checker, binary.Left) || isNaNIdentifier(&checker, binary.Right) {
-					ctx.ReportNode(node, comparisonWithNaNMessage)
-				}
-			},
-		}
-
-		// Check switch statements for NaN in discriminant and case clauses
-		if opts.enforceForSwitchCase {
-			listeners[ast.KindSwitchStatement] = func(node *ast.Node) {
-				switchStmt := node.AsSwitchStatement()
-				if switchStmt == nil {
-					return
-				}
-
-				// Check if discriminant is NaN
-				if isNaNIdentifier(&checker, switchStmt.Expression) {
-					ctx.ReportNode(node, switchNaNMessage)
-				}
-
-				// Check case clauses for NaN
-				if switchStmt.CaseBlock == nil {
-					return
-				}
-				caseBlock := switchStmt.CaseBlock.AsCaseBlock()
-				if caseBlock == nil || caseBlock.Clauses == nil {
-					return
-				}
-
-				for _, clause := range caseBlock.Clauses.Nodes {
-					if clause.Kind != ast.KindCaseClause {
-						continue
-					}
-					caseClause := clause.AsCaseClause()
-					if caseClause == nil || caseClause.Expression == nil {
-						continue
-					}
-					if isNaNIdentifier(&checker, caseClause.Expression) {
-						ctx.ReportNode(clause, caseNaNMessage)
-					}
-				}
-			}
-		}
-
-		// Check indexOf/lastIndexOf calls with NaN argument
-		if opts.enforceForIndexOf {
-			listeners[ast.KindCallExpression] = func(node *ast.Node) {
-				// Get the callee expression, skipping parentheses for (foo?.indexOf)(NaN)
-				callee := ast.SkipParentheses(node.Expression())
-				if callee == nil {
-					return
-				}
-
-				// Extract the method name from dot and bracket notation.
-				message, ok := indexOfMethod(callee)
-				if !ok {
-					return
-				}
-
-				// Check if the first argument is NaN, with at most 2 arguments
-				args := node.Arguments()
-				if len(args) == 0 || len(args) > 2 {
-					return
-				}
-
-				if isNaNIdentifier(&checker, args[0]) {
-					ctx.ReportNode(node, message)
-				}
-			}
-		}
-
-		return listeners
+		return buildListeners(ctx, options)
 	},
 }
 

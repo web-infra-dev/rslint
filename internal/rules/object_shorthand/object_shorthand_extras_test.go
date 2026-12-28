@@ -1,0 +1,104 @@
+package object_shorthand
+
+import (
+	"testing"
+
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule_tester"
+)
+
+func TestObjectShorthandExtras(t *testing.T) {
+	avoidArrows := []any{"always", map[string]any{"avoidExplicitReturnArrows": true}}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&ObjectShorthandRule,
+		[]rule_tester.ValidTestCase{
+			// ---- Lexical tracking under avoidExplicitReturnArrows: true ----
+			// Nested arrow using `this` / `new.target` / `arguments` blocks enclosing arrow conversion.
+			{
+				Code:    `function outer() { return { foo: () => { const inner = () => this; return inner; } }; }`,
+				Options: avoidArrows,
+			},
+			{
+				Code:    `function outer() { return { foo: () => { const inner = () => new.target; return inner; } }; }`,
+				Options: avoidArrows,
+			},
+			{
+				Code:    `function outer() { return { foo: () => { const inner = () => arguments; return inner; } }; }`,
+				Options: avoidArrows,
+			},
+			// Unicode-escaped `arguments` inside non-arrow function must still be tracked.
+			{
+				Code:    `function outer() { return { foo: () => { return argument\u0073[0]; } }; }`,
+				Options: avoidArrows,
+			},
+			// Arrow using `super` inside a derived class method.
+			{
+				Code:    `class Derived extends Base { m() { return { foo: () => { return super.m(); } }; } }`,
+				Options: avoidArrows,
+			},
+			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
+			{
+				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
+			},
+			// Consistent modes accept uniform longform or uniform shorthand.
+			{
+				Code:    `const o = { a: 1, b: function() {} };`,
+				Options: []any{"consistent"},
+			},
+			{
+				Code:    `const o = { a: b, c: function named() {} };`,
+				Options: []any{"consistent-as-needed"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Inner non-arrow function binds its own `this` and `arguments`, so outer arrow is still convertible.
+			{
+				Code:    `function outer() { return { foo: () => { function inner() { return [this, arguments, new.target]; } return inner; } }; }`,
+				Options: avoidArrows,
+				Output:  []string{`function outer() { return { foo() { function inner() { return [this, arguments, new.target]; } return inner; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Block-scoped `let arguments` shadows implicit `arguments`, so arrow is convertible.
+			{
+				Code:    `function outer() { let arguments = 1; return { foo: () => { return arguments; } }; }`,
+				Options: avoidArrows,
+				Output:  []string{`function outer() { let arguments = 1; return { foo() { return arguments; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 48},
+				},
+			},
+			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.
+			{
+				Code:    `const o = { foo: () => { return arguments; } };`,
+				Options: avoidArrows,
+				Output:  []string{`const o = { foo() { return arguments; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 13},
+				},
+			},
+			// methodsIgnorePattern cached via OptionCache still filters matching names and flags others.
+			{
+				Code:    `const o = { onClick: () => { return 1; }, handleClick: () => { return 2; } };`,
+				Options: []any{"always", map[string]any{"avoidExplicitReturnArrows": true, "methodsIgnorePattern": "^on[A-Z]"}},
+				Output:  []string{`const o = { onClick: () => { return 1; }, handleClick() { return 2; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 43},
+				},
+			},
+			// consistent-as-needed reports when all longform properties are redundant.
+			{
+				Code:    `const o = { a: a, b: function() {} };`,
+				Options: []any{"consistent-as-needed"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedAllPropertiesShorthanded", Line: 1, Column: 11},
+				},
+			},
+		},
+	)
+}

@@ -76,13 +76,15 @@ var NoRedeclareRule = rule.Rule{
 	}),
 }
 
+var runTSESLint = runWithVariant(ruleVariant{
+	defaults:                    typescriptDefaults(),
+	allowIgnoreDeclarationMerge: true,
+	commentsBeforeSyntax:        true,
+	builtinMode:                 builtinGlobalsTypeScriptLibs,
+})
+
 func RunTSESLint(ctx rule.RuleContext, opts []any) rule.RuleListeners {
-	return runWithVariant(ruleVariant{
-		defaults:                    typescriptDefaults(),
-		allowIgnoreDeclarationMerge: true,
-		commentsBeforeSyntax:        true,
-		builtinMode:                 builtinGlobalsTypeScriptLibs,
-	})(ctx, opts)
+	return runTSESLint(ctx, opts)
 }
 
 func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.RuleListeners {
@@ -93,9 +95,75 @@ func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.Rule
 		}
 
 		collector := newDeclarationCollector(ctx.SourceFile.AsNode())
-		collector.collect(ctx.SourceFile.AsNode(), variant)
-		collector.report(ctx, o, variant)
-		return nil
+
+		onFunctionScope := func(node *ast.Node) {
+			if node.Body() != nil {
+				collector.addFunctionScope(node)
+			}
+		}
+		onForLoop := func(node *ast.Node) {
+			initializer := node.Initializer()
+			if initializer != nil && initializer.Kind == ast.KindVariableDeclarationList && !utils.IsVarKeyword(initializer) {
+				collector.registerScope(node)
+			}
+		}
+
+		listeners := make(rule.RuleListeners, 22)
+		listeners[ast.KindFunctionDeclaration] = func(node *ast.Node) {
+			// tsgo represents an overload signature as a bodyless declaration. ESLint
+			// core counts it, while the TypeScript extension filters it.
+			if node.Body() != nil || variant.includeBodylessFunctions {
+				collector.addNamedDeclaration(node)
+			}
+			if node.Body() != nil {
+				collector.addFunctionScope(node)
+			}
+		}
+		listeners[ast.KindFunctionExpression] = onFunctionScope
+		listeners[ast.KindArrowFunction] = onFunctionScope
+		listeners[ast.KindMethodDeclaration] = onFunctionScope
+		listeners[ast.KindConstructor] = onFunctionScope
+		listeners[ast.KindGetAccessor] = onFunctionScope
+		listeners[ast.KindSetAccessor] = onFunctionScope
+		listeners[ast.KindBlock] = func(node *ast.Node) {
+			if node.Parent != nil && !ast.IsFunctionLikeOrClassStaticBlockDeclaration(node.Parent) {
+				collector.registerScope(node)
+			}
+		}
+		listeners[ast.KindForStatement] = onForLoop
+		listeners[ast.KindForInStatement] = onForLoop
+		listeners[ast.KindForOfStatement] = onForLoop
+		listeners[ast.KindSwitchStatement] = func(node *ast.Node) {
+			switchStatement := node.AsSwitchStatement()
+			if switchStatement != nil && switchStatement.CaseBlock != nil {
+				// Register before walking the discriminant to retain listener preorder.
+				collector.registerScope(switchStatement.CaseBlock)
+			}
+		}
+		addNamed := collector.addNamedDeclaration
+		addImport := collector.addImportDeclarations
+		listeners[ast.KindVariableDeclarationList] = collector.addVariableDeclarations
+		listeners[ast.KindClassDeclaration] = addNamed
+		listeners[ast.KindInterfaceDeclaration] = addNamed
+		listeners[ast.KindTypeAliasDeclaration] = addNamed
+		listeners[ast.KindEnumDeclaration] = addNamed
+		listeners[ast.KindModuleDeclaration] = addNamed
+		listeners[ast.KindImportDeclaration] = addImport
+		listeners[ast.KindImportEqualsDeclaration] = addImport
+		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
+			collector.report(ctx, o, variant)
+		}
+
+		if variant.checkClassStaticBlocks {
+			listeners[ast.KindClassStaticBlockDeclaration] = func(node *ast.Node) {
+				declaration := node.AsClassStaticBlockDeclaration()
+				if declaration != nil && declaration.Body != nil && declaration.Body.Kind == ast.KindBlock {
+					collector.registerScope(node)
+				}
+			}
+		}
+
+		return listeners
 	}
 }
 
@@ -126,11 +194,9 @@ func (s *scopeDecls) addSyntax(name string, id *ast.Node, parentKind ast.Kind) {
 	s.add(name, declInfo{id: id, parentKind: parentKind})
 }
 
-// declarationCollector performs one source-order indexing pass and groups
-// declarations by tsgo's canonical lexical or variable-scope owner. The old
-// implementation walked the program, every function, and every block-like
-// scope separately, revisiting most declaration-heavy nodes two or three times.
-// Scope registration order matches the old listener preorder, so reporting is
+// declarationCollector indexes declarations during the shared linter AST
+// traversal and groups them by tsgo's canonical lexical or variable-scope
+// owner. Scope registration order matches listener preorder, so reporting is
 // unchanged even when scopes contain diagnostics at non-monotonic positions.
 type declarationCollector struct {
 	scopesByOwner map[*ast.Node]int
@@ -223,63 +289,6 @@ func (collector *declarationCollector) addImportDeclarations(node *ast.Node) {
 			s.addSyntax(id.AsIdentifier().Text, id, parentKind)
 		}
 	}
-}
-
-func (collector *declarationCollector) collect(node *ast.Node, variant ruleVariant) {
-	if node == nil {
-		return
-	}
-
-	switch node.Kind {
-	case ast.KindFunctionDeclaration:
-		// tsgo represents an overload signature as a bodyless declaration. ESLint
-		// core counts it, while the TypeScript extension filters it.
-		if node.Body() != nil || variant.includeBodylessFunctions {
-			collector.addNamedDeclaration(node)
-		}
-		if node.Body() != nil {
-			collector.addFunctionScope(node)
-		}
-	case ast.KindFunctionExpression, ast.KindArrowFunction,
-		ast.KindMethodDeclaration, ast.KindConstructor,
-		ast.KindGetAccessor, ast.KindSetAccessor:
-		if node.Body() != nil {
-			collector.addFunctionScope(node)
-		}
-	case ast.KindBlock:
-		if node.Parent != nil && !ast.IsFunctionLikeOrClassStaticBlockDeclaration(node.Parent) {
-			collector.registerScope(node)
-		}
-	case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement:
-		initializer := node.Initializer()
-		if initializer != nil && initializer.Kind == ast.KindVariableDeclarationList && !utils.IsVarKeyword(initializer) {
-			collector.registerScope(node)
-		}
-	case ast.KindSwitchStatement:
-		switchStatement := node.AsSwitchStatement()
-		if switchStatement != nil && switchStatement.CaseBlock != nil {
-			// Register before walking the discriminant to retain listener preorder.
-			collector.registerScope(switchStatement.CaseBlock)
-		}
-	case ast.KindClassStaticBlockDeclaration:
-		declaration := node.AsClassStaticBlockDeclaration()
-		if variant.checkClassStaticBlocks && declaration != nil && declaration.Body != nil && declaration.Body.Kind == ast.KindBlock {
-			collector.registerScope(node)
-		}
-	case ast.KindVariableDeclarationList:
-		collector.addVariableDeclarations(node)
-	case ast.KindClassDeclaration, ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration, ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration:
-		collector.addNamedDeclaration(node)
-	case ast.KindImportDeclaration, ast.KindImportEqualsDeclaration:
-		collector.addImportDeclarations(node)
-	}
-
-	node.ForEachChild(func(child *ast.Node) bool {
-		collector.collect(child, variant)
-		return false
-	})
 }
 
 func (collector *declarationCollector) report(ctx rule.RuleContext, o options, variant ruleVariant) {
@@ -461,6 +470,10 @@ func reportScope(ctx rule.RuleContext, s *scopeDecls, o options, isProgram bool,
 			decls := filterMergeDeclarations(s.decls[name], o.ignoreDeclarationMerge)
 			reportDeclarationSequence(ctx, nil, name, decls, nil, false, variant.commentsBeforeSyntax)
 		}
+		return
+	}
+
+	if len(s.order) == 0 && len(ctx.Globals.InlineDeclarations()) == 0 {
 		return
 	}
 

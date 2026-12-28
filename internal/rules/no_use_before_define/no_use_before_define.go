@@ -81,15 +81,11 @@ var NoUseBeforeDefineRule = rule.Rule{
 
 		manager := scopeAnalysis.Get(ctx, scope.Options{CollectReferences: true})
 
-		// ESLint walks the scope tree depth-first; ordering the flat reference
-		// list by source position gives the same sequence for every input the
-		// rule can report on, without depending on scope-creation order.
-		references := slices.Clone(manager.References)
-		slices.SortStableFunc(references, func(a, b *scope.Reference) int {
-			return cmp.Compare(a.Identifier.Pos(), b.Identifier.Pos())
-		})
-
-		for _, ref := range references {
+		// Collect only reportable references and sort by source position when
+		// more than one diagnostic is emitted, preserving deterministic
+		// source-order reporting without cloning or sorting all references.
+		var reported []*ast.Node
+		for _, ref := range manager.References {
 			if !shouldCheck(ref, opts) {
 				continue
 			}
@@ -99,11 +95,21 @@ var NoUseBeforeDefineRule = rule.Rule{
 			// site to measure the reference against.
 			if ref.Identifier.End() < declaration.ID.End() ||
 				(isEvaluatedDuringInitialization(ref) && !isTypeReference(ref.Identifier)) {
-				ctx.ReportNode(ref.Identifier, rule.RuleMessage{
-					Id:          "usedBeforeDefined",
-					Description: fmt.Sprintf("'%s' was used before it was defined.", ref.Identifier.Text()),
-				})
+				reported = append(reported, ref.Identifier)
 			}
+		}
+
+		if len(reported) > 1 {
+			slices.SortStableFunc(reported, func(a, b *ast.Node) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+		}
+
+		for _, id := range reported {
+			ctx.ReportNode(id, rule.RuleMessage{
+				Id:          "usedBeforeDefined",
+				Description: fmt.Sprintf("'%s' was used before it was defined.", id.Text()),
+			})
 		}
 
 		return rule.RuleListeners{}

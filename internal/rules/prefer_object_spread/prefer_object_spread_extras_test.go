@@ -33,6 +33,10 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			// ---- Dimension 4: numeric-literal key does not match "assign" ----
 			{Code: `Object[0]({}, foo)`},
+			// ---- Pre-filter / fast-path lock-in: ordinary calls passing object literals with unrelated globals ----
+			{Code: `const href = window.location; foo({ a: 1 }, b); obj.bar({ a: 1 }); Object.keys({ a: 1 });`},
+			{Code: `const fn = (x) => x; fn({ a: 1 });`},
+			{Code: `const Object = { assign: () => ({}) }; Object.assign({}, foo);`},
 
 			// ---- Branch lock-in: "Object" shadowed by a function parameter ----
 			{Code: `function f(Object) { return Object.assign({}, a); }`},
@@ -232,6 +236,31 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Code:   `const props = Object.assign({}, defaultProps, this.props);`,
 				Output: []string{`const props = { ...defaultProps, ...this.props};`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 15}},
+			},
+			// ---- Pre-filter soundness: unicode-escaped global identifiers must not be skipped ----
+			{
+				// cspell:disable-next-line
+				Code:   `\u004fbject.assign({}, foo);`,
+				Output: []string{`({ ...foo});`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				Code:   `global\u0054his.Object.assign({}, foo);`,
+				Output: []string{`({ ...foo});`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				// cspell:disable-next-line
+				Code:    `const w = win\u0064ow; w["Obje" + "ct"]["as" + "sign"]({}, foo);`,
+				Globals: map[string]any{"window": "readonly"},
+				Output:  []string{`const w = win\u0064ow; ({ ...foo});`},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 24}},
+			},
+			// ---- Lazy static evaluator resolves const-folded computed member keys ----
+			{
+				Code:   `const key = "assign"; Object[key]({}, foo);`,
+				Output: []string{`const key = "assign"; ({ ...foo});`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 23}},
 			},
 
 			// ---- Real-user: Object.assign nested as a call argument (legacy
