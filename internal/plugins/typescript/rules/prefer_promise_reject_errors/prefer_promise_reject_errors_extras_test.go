@@ -1,16 +1,10 @@
 package prefer_promise_reject_errors
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -418,44 +412,4 @@ new Promise((res1, reject) => {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 41}},
 		},
 	})
-}
-
-func BenchmarkPreferPromiseRejectErrorsHotCalls(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("declare function helper(x: number): number;\n")
-	sb.WriteString("declare const service: { run(x: number): number; check(x: number): boolean };\n")
-	sb.WriteString("function work() {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  helper(%d);\n  service.run(%d);\n  service.check(%d);\n", i, i, i)
-	}
-	sb.WriteString("  return new Promise((resolve, reject) => { helper(1); service.run(2); resolve(3); });\n")
-	sb.WriteString("}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     PreferPromiseRejectErrorsRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return PreferPromiseRejectErrorsRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

@@ -1,15 +1,9 @@
 package related_getter_setter_pairs
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -99,42 +93,4 @@ class Multi {
 			},
 		},
 	})
-}
-
-func BenchmarkRelatedGetterSetterPairsHot(b *testing.B) {
-	var sb strings.Builder
-	for i := range 100 {
-		fmt.Fprintf(&sb,
-			"interface I%d { a: string; b: number; c: boolean; }\ntype T%d = { x: number; y: string };\nclass C%d { x = %d; y = 's'; m() {} }\n",
-			i, i, i, i,
-		)
-	}
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     RelatedGetterSetterPairsRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return RelatedGetterSetterPairsRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

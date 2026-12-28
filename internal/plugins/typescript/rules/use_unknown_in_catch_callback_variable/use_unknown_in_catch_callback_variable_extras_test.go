@@ -1,14 +1,9 @@
 package use_unknown_in_catch_callback_variable
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -82,6 +77,64 @@ func TestUseUnknownInCatchCallbackVariableComputedKeys(t *testing.T) {
 				{MessageId: "addUnknownTypeAnnotationSuggestion", Output: "const method = 'catch'; Promise.resolve()[method!]((error: unknown) => {});"},
 			}},
 		}},
+		// Sloppy script/commonjs mode: a later `var` initializer unconditionally determines
+		// the computed key even when an earlier block function shares the same name.
+		{
+			Code: `function demo(flag: boolean) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch' as const;
+  return Promise.resolve()[method](err => console.log(err));
+}`,
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      6,
+				Column:    36,
+				EndLine:   6,
+				EndColumn: 39,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "addUnknownTypeAnnotationSuggestion",
+					Output: `function demo(flag: boolean) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch' as const;
+  return Promise.resolve()[method]((err: unknown) => console.log(err));
+}`,
+				}},
+			}},
+		},
+		{
+			Code: `function demo(flag) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch';
+  return Promise.resolve()[method](err => console.log(err));
+}`,
+			LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      6,
+				Column:    36,
+				EndLine:   6,
+				EndColumn: 39,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "addUnknownTypeAnnotationSuggestion",
+					Output: `function demo(flag) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch';
+  return Promise.resolve()[method]((err: unknown) => console.log(err));
+}`,
+				}},
+			}},
+		},
 	})
 }
 
@@ -330,47 +383,4 @@ func TestUseUnknownInCatchCallbackVariableCallbackShapes(t *testing.T) {
 			}},
 		},
 	})
-}
-
-func BenchmarkUseUnknownInCatchCallbackVariableHot(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("declare const p: Promise<number>;\n")
-	sb.WriteString("declare const handler: (e: unknown) => void;\n")
-	sb.WriteString("declare const table: Record<string, (x: number) => void>;\n")
-	sb.WriteString("function run(key: string) {\n")
-	for i := range 100 {
-		fmt.Fprintf(&sb,
-			"  p.then(v => v + %d).catch(handler).catch(() => {}).catch((err: unknown) => { void err; });\n  table[key](%d);\n  p.then();\n",
-			i, i,
-		)
-	}
-	sb.WriteString("}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     UseUnknownInCatchCallbackVariableRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return UseUnknownInCatchCallbackVariableRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

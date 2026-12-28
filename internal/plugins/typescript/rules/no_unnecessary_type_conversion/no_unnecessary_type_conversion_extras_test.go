@@ -13,9 +13,7 @@
 package no_unnecessary_type_conversion
 
 import (
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1359,44 +1357,4 @@ func TestNoUnnecessaryTypeConversionShadowAndSpreadExtras(t *testing.T) {
 			}},
 		},
 	})
-}
-
-func BenchmarkNoUnnecessaryTypeConversionHot(b *testing.B) {
-	var sb strings.Builder
-	for i := range 100 {
-		fmt.Fprintf(&sb, "const v%d = %d;\n", i, i)
-	}
-	sb.WriteString("function convert(n: number, s: string, o: object) {\n")
-	for i := range 100 {
-		fmt.Fprintf(&sb, "  const a%d = Boolean(o); const b%d = String(n); const c%d = Number(s); const d%d = BigInt(n);\n", i, i, i, i)
-	}
-	sb.WriteString("  return [a0, b0, c0, d0];\n}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     NoUnnecessaryTypeConversionRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return NoUnnecessaryTypeConversionRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

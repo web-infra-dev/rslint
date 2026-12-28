@@ -1,15 +1,9 @@
 package prefer_string_starts_ends_with
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -100,48 +94,4 @@ func TestPreferStringStartsEndsWithHotPathExtras(t *testing.T) {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferStartsWith"}},
 		},
 	})
-}
-
-func BenchmarkPreferStringStartsEndsWithHot(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("declare const arr: number[];\n")
-	sb.WriteString("declare const s: string;\n")
-	sb.WriteString("declare const obj: { get(n: number): number };\n")
-	sb.WriteString("export const nonAnchored = /abc[0-9]+/;\n")
-	sb.WriteString("function check(i: number, x: number, y: string) {\n")
-	for i := range 100 {
-		fmt.Fprintf(&sb,
-			"  if (arr[i] === %d && obj.get(%d) === x && s.slice(1, 3) === y && s.lastIndexOf('a') === -1 && /\\d+/.test(s) && nonAnchored.test(s)) { return %d; }\n",
-			i, i, i,
-		)
-	}
-	sb.WriteString("  return 0;\n}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     PreferStringStartsEndsWithRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return PreferStringStartsEndsWithRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

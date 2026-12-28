@@ -5,9 +5,7 @@
 package no_unnecessary_template_expression
 
 import (
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -344,41 +342,4 @@ func TestNoUnnecessaryTemplateExpressionMalformedTemplatesNoPanic(t *testing.T) 
 			t.Fatalf("interpolationFixes = (%v, %v), want (nil, false)", fixes, ok)
 		}
 	})
-}
-
-func BenchmarkNoUnnecessaryTemplateExpressionHot(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("function format(a: number, b: boolean, c: string) {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  const s%d = `prefix-${a}-${b}-${c}-%d`;\n", i, i)
-	}
-	sb.WriteString("  return s0;\n}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     NoUnnecessaryTemplateExpressionRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return NoUnnecessaryTemplateExpressionRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }

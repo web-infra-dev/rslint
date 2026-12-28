@@ -7,7 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func buildUseUnknownMessageBase(method string) string {
@@ -243,6 +243,7 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		var evaluator *staticeval.StaticStringEvaluator
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				expr := node.AsCallExpression()
@@ -270,7 +271,19 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 						(len(args) < 2 || ast.IsSpreadElement(args[1]) || !hasCandidateHandler(args[1])) {
 						return
 					}
-					propertyName, found = rulectx.ForWithCallEscapes(ctx).EvalAccessExpressionName(callee)
+					if evaluator == nil {
+						// Keep a rule-local call-escape evaluator without Annex B block-function
+						// rejection: rulectx.ForWithCallEscapes aborts lookup whenever a block
+						// function shares a name in sloppy script/commonjs mode even if a later
+						// `var` initializer unconditionally assigns `'catch'` / `'then'`.
+						var refs staticeval.StaticReferenceResolver
+						if ctx.Refs != nil {
+							refs = ctx.Refs
+						}
+						evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, refs)
+						evaluator.GlobalAccess = ctx.Globals.Access
+					}
+					propertyName, found = evaluator.EvalAccessExpressionName(callee)
 					if !found {
 						return
 					}

@@ -1,15 +1,9 @@
 package restrict_plus_operands
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -96,41 +90,4 @@ func TestRestrictPlusOperandsLiteralFastPathExtras(t *testing.T) {
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "mismatched"}},
 		},
 	})
-}
-
-func BenchmarkRestrictPlusOperandsHot(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("function compute() {\n")
-	for i := range 100 {
-		fmt.Fprintf(&sb, "  const n%d = %d + %d; const s%d = 'a' + 'b'; const t%d = `x` + 'y'; const bi%d = %dn + %dn;\n", i, i, i+1, i, i, i, i, i+1)
-	}
-	sb.WriteString("  return [n0, s0, t0, bi0];\n}\n")
-
-	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
-	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
-	if err != nil {
-		b.Fatal(err)
-	}
-	lintProg := lintprogram.NewFromCompiler(prog)
-	fileName := sourceFile.FileName().AsString()
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program:     lintProg,
-			File:        fileName,
-			HasTypeInfo: true,
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     RestrictPlusOperandsRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return RestrictPlusOperandsRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
-		})
-	}
 }
