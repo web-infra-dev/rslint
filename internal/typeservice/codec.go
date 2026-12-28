@@ -162,7 +162,7 @@ func EncodePacket(result Result) ([]byte, error) {
 	initialCap := headerBytes
 	switch fact := result.(type) {
 	case Text:
-		initialCap += 4 + len(fact)*2
+		initialCap += 4 + utf16CodeUnitCount(string(fact))*2
 	case Handles:
 		initialCap += 4 + len(fact)*4
 	case *EncodedTypeNode:
@@ -442,6 +442,15 @@ func (w *packetWriter) diagnostics(facts SuggestionDiagnostics) uint32 {
 
 func (w *packetWriter) put(at, value uint32) { binary.LittleEndian.PutUint32(w.data[at:], value) }
 
+func utf16CodeUnitCount(s string) int {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return i + ecmascript.StringCodeUnitCount(s[i:])
+		}
+	}
+	return len(s)
+}
+
 func (w *packetWriter) text(text string) uint32 {
 	if w.strings != nil {
 		if offset, ok := w.strings[text]; ok {
@@ -449,14 +458,14 @@ func (w *packetWriter) text(text string) uint32 {
 		}
 	}
 	offset := uint32(len(w.data))
-	ascii := true
+	firstNonASCII := -1
 	for i := range len(text) {
 		if text[i] >= utf8.RuneSelf {
-			ascii = false
+			firstNonASCII = i
 			break
 		}
 	}
-	if ascii {
+	if firstNonASCII < 0 {
 		n := len(text)
 		w.data = slices.Grow(w.data, 4+n*2)
 		start := len(w.data)
@@ -469,30 +478,38 @@ func (w *packetWriter) text(text string) uint32 {
 			out[i*2] = text[i]
 		}
 	} else {
-		// Each UTF-8/WTF-8 byte yields at most one UTF-16 code unit (2 bytes).
-		w.data = slices.Grow(w.data, 4+len(text)*2)
-		w.data = binary.LittleEndian.AppendUint32(w.data, 0)
-		var unitCount uint32
-		for i := 0; i < len(text); {
+		unitCount := firstNonASCII + ecmascript.StringCodeUnitCount(text[firstNonASCII:])
+		w.data = slices.Grow(w.data, 4+unitCount*2)
+		start := len(w.data)
+		w.data = w.data[:start+4+unitCount*2]
+		dst := w.data[start : start+4+unitCount*2]
+		binary.LittleEndian.PutUint32(dst, uint32(unitCount))
+		out := dst[4:]
+		for i := range firstNonASCII {
+			out[i*2+1] = 0
+			out[i*2] = text[i]
+		}
+		pos := firstNonASCII * 2
+		for i := firstNonASCII; i < len(text); {
 			if text[i] < utf8.RuneSelf {
-				w.data = append(w.data, text[i], 0)
-				unitCount++
+				out[pos+1] = 0
+				out[pos] = text[i]
+				pos += 2
 				i++
 				continue
 			}
 			r, size := ecmascript.DecodeStringRune(text[i:])
 			if r > 0xFFFF {
 				high, low := utf16.EncodeRune(r)
-				w.data = binary.LittleEndian.AppendUint16(w.data, uint16(high))
-				w.data = binary.LittleEndian.AppendUint16(w.data, uint16(low))
-				unitCount += 2
+				binary.LittleEndian.PutUint16(out[pos:], uint16(high))
+				binary.LittleEndian.PutUint16(out[pos+2:], uint16(low))
+				pos += 4
 			} else {
-				w.data = binary.LittleEndian.AppendUint16(w.data, uint16(r))
-				unitCount++
+				binary.LittleEndian.PutUint16(out[pos:], uint16(r))
+				pos += 2
 			}
 			i += size
 		}
-		binary.LittleEndian.PutUint32(w.data[offset:], unitCount)
 	}
 	if w.strings == nil {
 		w.strings = make(map[string]uint32, 4)

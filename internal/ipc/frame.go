@@ -16,6 +16,7 @@ package ipc
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -260,6 +261,13 @@ func encodeFramedMessage(msg *Message) (encodedFrame, error) {
 	}
 	bp := frameBufPool.Get().(*[]byte) //nolint:forcetypeassert // Private pool stores only *[]byte.
 	est := FrameHeaderSize + 32 + len(msg.Kind) + len(msg.Data) + len(msg.Attachments)*48
+	for _, a := range msg.Attachments {
+		if a.Text == nil && a.Bytes != nil && *a.Bytes != nil && a.Range == nil {
+			est += base64.StdEncoding.EncodedLen(len(*a.Bytes))
+		} else if a.Text != nil && a.Bytes == nil && a.Range == nil {
+			est += len(*a.Text)
+		}
+	}
 	b := slices.Grow((*bp)[:0], est)
 	b = append(b, 0, 0, 0, 0)
 	out, err := appendMessageJSON(b, msg)
@@ -323,6 +331,10 @@ func appendMessageJSON(dst []byte, msg *Message) ([]byte, error) {
 				dst = append(dst, `,"length":`...)
 				dst = strconv.AppendUint(dst, uint64(a.Range.Length), 10)
 				dst = append(dst, `}}`...)
+			} else if a.Text == nil && a.Bytes != nil && *a.Bytes != nil && a.Range == nil {
+				dst = append(dst, `{"bytes":"`...)
+				dst = base64.StdEncoding.AppendEncode(dst, *a.Bytes)
+				dst = append(dst, `"}`...)
 			} else {
 				encoded, err := marshalJSON(a)
 				if err != nil {

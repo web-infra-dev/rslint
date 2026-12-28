@@ -2051,3 +2051,128 @@ func TestChannelRequestOutputRollbackAndClose(t *testing.T) {
 		}
 	})
 }
+
+func TestEncodeFramedMessage_InlineBinaryAttachmentsParityAndAllocs(t *testing.T) {
+	emptyBytes := []byte{}
+	var nilBytes []byte
+	oneByte := []byte{0x00}
+	twoBytes := []byte{0x01, 0xff}
+	threeBytes := []byte{0x10, 0x20, 0x30}
+	fourBytes := []byte{'<', '>', '&', '"'}
+	fiveBytes := []byte{'\\', '\n', '\r', 0x00, 0xfe}
+	allByteValues := make([]byte, 256)
+	for i := range allByteValues {
+		allByteValues[i] = byte(i)
+	}
+	textVal := "inline text <&> 界"
+
+	cases := []struct {
+		name        string
+		attachments []AttachmentData
+	}{
+		{
+			name: "empty and nil byte slices",
+			attachments: []AttachmentData{
+				{Bytes: &emptyBytes},
+				{Bytes: &nilBytes},
+			},
+		},
+		{
+			name: "unaligned lengths and all byte values",
+			attachments: []AttachmentData{
+				{Bytes: &oneByte},
+				{Bytes: &twoBytes},
+				{Bytes: &threeBytes},
+				{Bytes: &fourBytes},
+				{Bytes: &fiveBytes},
+				{Bytes: &allByteValues},
+			},
+		},
+		{
+			name: "mixed inline text binary and range",
+			attachments: []AttachmentData{
+				{Text: &textVal},
+				{Bytes: &allByteValues},
+				{Range: &MemoryRange{Offset: 12, Length: 34}},
+				{Bytes: &emptyBytes},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := newCompactMessage("pluginLint", 42, map[string]any{"ok": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.Attachments = tc.attachments
+			wantBody, err := marshalJSON(msg)
+			if err != nil {
+				t.Fatalf("marshalJSON: %v", err)
+			}
+			framed, err := encodeFramedMessage(msg)
+			if err != nil {
+				t.Fatalf("encodeFramedMessage: %v", err)
+			}
+			defer framed.release()
+
+			gotLen := binary.LittleEndian.Uint32(framed.data[:FrameHeaderSize])
+			gotBody := framed.data[FrameHeaderSize:]
+			if int(gotLen) != len(gotBody) {
+				t.Fatalf("length prefix = %d, body len = %d", gotLen, len(gotBody))
+			}
+			if !bytes.Equal(gotBody, wantBody) {
+				t.Fatalf("encoded body mismatch:\ngot : %s\nwant: %s", gotBody, wantBody)
+			}
+		})
+	}
+
+	// Large inline binary window (32 x 64 KiB): verify exact byte-for-byte
+	// parity with marshalJSON, ReadFrame round-trip, and single-pass low allocs.
+	const count = 32
+	frames := make([]Attachment, count)
+	files := make([]map[string]any, count)
+	for i := range count {
+		frames[i] = Bytes(bytes.Repeat([]byte{byte(i), byte(i ^ 0x5a)}, 32<<10))
+		files[i] = map[string]any{"path": fmt.Sprintf("/src/file%02d.ts", i), "frameAttachment": i}
+	}
+	windowMsg, err := newCompactMessage("pluginLint", 99, map[string]any{"files": files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attach(windowMsg, nil, frames)) != 0 {
+		t.Fatal("expected inline attachments when memory pool is nil")
+	}
+
+	wantBody, err := marshalJSON(windowMsg)
+	if err != nil {
+		t.Fatalf("marshalJSON window: %v", err)
+	}
+	framed, err := encodeFramedMessage(windowMsg)
+	if err != nil {
+		t.Fatalf("encodeFramedMessage window: %v", err)
+	}
+	if !bytes.Equal(framed.data[FrameHeaderSize:], wantBody) {
+		framed.release()
+		t.Fatal("large inline binary window did not match marshalJSON byte-for-byte")
+	}
+	decoded, err := ReadFrame(bufio.NewReader(bytes.NewReader(framed.data)))
+	framed.release()
+	if err != nil {
+		t.Fatalf("ReadFrame large inline window: %v", err)
+	}
+	if len(decoded.Attachments) != count || decoded.Attachments[0].Bytes == nil || len(*decoded.Attachments[0].Bytes) != 64<<10 {
+		t.Fatalf("unexpected decoded attachments count=%d", len(decoded.Attachments))
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		f, encErr := encodeFramedMessage(windowMsg)
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		f.release()
+	})
+	if allocs > 10 {
+		t.Fatalf("encodeFramedMessage(32x64KiB inline binary) allocs = %v, want <= 10", allocs)
+	}
+}

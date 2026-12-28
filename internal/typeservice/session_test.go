@@ -3277,3 +3277,91 @@ func TestSourceFilePackageNamesFilteringAndImplicitOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionRecordCacheRespectsCapacityBudgetForLargeUnicodeLiterals(t *testing.T) {
+	const count = 128
+	var ts strings.Builder
+	ts.WriteString("export const messages = [")
+	for i := range count {
+		ts.WriteString("'" + strings.Repeat("界", 30000) + string(rune('一'+i)) + "',")
+	}
+	ts.WriteString("] as const;")
+
+	p, _, root := buildTestProgram(t, map[string]string{"input.ts": ts.String()}, []string{"input.ts"})
+	name := tspath.ResolvePath(root, "input.ts")
+	file := p.GetSourceFile(name)
+	session, err := New(t.Context(), p, []*ast.SourceFile{file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	binding, err := session.BindTarget(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries []Query
+	for idx, n := range encoder.GetNodeIndexTable(file).Nodes {
+		if n != nil && n.Kind == ast.KindStringLiteral {
+			queries = append(queries, Query{
+				Scope:   binding.Scope,
+				Request: &NodeRequest{Op: "type", Node: NodeRef{File: name, Index: uint32(idx)}},
+			})
+		}
+	}
+	if len(queries) != count {
+		t.Fatalf("string literal count = %d, want %d", len(queries), count)
+	}
+	if _, err := session.QueryBatch(t.Context(), queries); err != nil {
+		t.Fatal(err)
+	}
+
+	session.recordMu.RLock()
+	var activeLen, activeCap, prevCap int
+	for _, r := range session.recordCache {
+		activeLen += len(r.packet)
+		activeCap += cap(r.packet)
+	}
+	for _, r := range session.recordCachePrev {
+		prevCap += cap(r.packet)
+	}
+	charged := session.recordCacheBytes
+	session.recordMu.RUnlock()
+
+	if activeCap > charged {
+		t.Fatalf("active retained backing capacity %d exceeds cache charge %d (len=%d)", activeCap, charged, activeLen)
+	}
+	if charged > maxRecordCacheGenBytes {
+		t.Fatalf("active cache charge %d exceeds generation budget %d", charged, maxRecordCacheGenBytes)
+	}
+	if prevCap > maxRecordCacheGenBytes {
+		t.Fatalf("previous generation backing capacity %d exceeds generation budget %d", prevCap, maxRecordCacheGenBytes)
+	}
+	if totalCap := activeCap + prevCap; totalCap > 10<<20 {
+		t.Fatalf("total retained backing capacity %d is oversized (expected ~8 MiB, not 3x over-allocated)", totalCap)
+	}
+
+	// Verify putCachedRecord shrinks an artificially over-capacitated packet and
+	// charges backing capacity rather than length alone.
+	oversized := make([]byte, 4096, 20480)
+	copy(oversized, "RTS6")
+	session.recordMu.Lock()
+	session.recordCache = nil
+	session.recordCachePrev = nil
+	session.recordCacheBytes = 0
+	session.recordMu.Unlock()
+
+	session.putCachedRecord(recordTagType, 999999, oversized, nil)
+	stored, ok := session.getCachedRecord(recordTagType, 999999)
+	if !ok {
+		t.Fatal("expected oversized packet to be cached after shrinking")
+	}
+	if cap(stored.packet) >= cap(oversized) || cap(stored.packet) > len(oversized)+1024 {
+		t.Fatalf("cached packet was not shrunk: len=%d cap=%d (input cap=%d)", len(stored.packet), cap(stored.packet), cap(oversized))
+	}
+	session.recordMu.RLock()
+	gotCharge := session.recordCacheBytes
+	session.recordMu.RUnlock()
+	if gotCharge != cap(stored.packet)+64 {
+		t.Fatalf("recordCacheBytes = %d, want %d (cap + overhead)", gotCharge, cap(stored.packet)+64)
+	}
+}

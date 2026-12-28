@@ -329,3 +329,46 @@ func TestEncodeReplyPreEncodedAndLazyRecords(t *testing.T) {
 		t.Fatalf("record 1 payload mismatch")
 	}
 }
+
+func TestEncodePacketLargeUnicodeDoesNotOverAllocate(t *testing.T) {
+	samples := []struct {
+		name string
+		text string
+	}{
+		{"cjk", strings.Repeat("界", 30001)},
+		{"ascii_prefix_and_cjk", strings.Repeat("prefix_", 100) + strings.Repeat("界", 20000)},
+		{"mixed_cjk_and_astral", "head:" + strings.Repeat("界😀a", 10000) + ":tail"},
+	}
+	for _, tc := range samples {
+		t.Run(tc.name, func(t *testing.T) {
+			wantText := referenceEncodeText(tc.text)
+
+			typePkt, err := EncodePacket(&TypeFact{
+				Flags:   []string{"StringLiteral"},
+				Literal: Literal{Kind: 1, Text: tc.text},
+			})
+			if err != nil {
+				t.Fatalf("EncodePacket(TypeFact): %v", err)
+			}
+			litOff := readU32(typePkt, 28)
+			if !bytes.Equal(typePkt[litOff:litOff+uint32(len(wantText))], wantText) {
+				t.Fatalf("TypeFact literal text bytes diverged from reference encoding")
+			}
+			if cap(typePkt) > len(typePkt)+len(typePkt)/4 {
+				t.Fatalf("TypeFact packet over-allocated: len=%d cap=%d", len(typePkt), cap(typePkt))
+			}
+
+			textPkt, err := EncodePacket(Text(tc.text))
+			if err != nil {
+				t.Fatalf("EncodePacket(Text): %v", err)
+			}
+			textOff := readU32(textPkt, 8)
+			if !bytes.Equal(textPkt[textOff:textOff+uint32(len(wantText))], wantText) {
+				t.Fatalf("Text packet bytes diverged from reference encoding")
+			}
+			if cap(textPkt) > len(textPkt)+len(textPkt)/4 {
+				t.Fatalf("Text packet over-allocated: len=%d cap=%d", len(textPkt), cap(textPkt))
+			}
+		})
+	}
+}

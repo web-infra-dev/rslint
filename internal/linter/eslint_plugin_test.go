@@ -2564,10 +2564,10 @@ func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testi
 	for _, g := range groups {
 		wantKey := eslintPluginBatchKey(g.files[0])
 		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
-		if g.key != wantKey || g.ruleContextID != wantID {
-			t.Fatalf("group key/id mismatch: got (%q, %q), want (%q, %q)", g.key, g.ruleContextID, wantKey, wantID)
+		if g.key != wantKey {
+			t.Fatalf("group key mismatch: got %q, want %q", g.key, wantKey)
 		}
-		req := EslintPluginLintRequest{batchKey: g.key, ruleContextID: g.ruleContextID}
+		req := EslintPluginLintRequest{batchKey: g.key}
 		wire, _ := req.WithFrameAttachments()
 		if req.RuleContextID != "" || wire.RuleContextID != wantID {
 			t.Fatalf("WithFrameAttachments ruleContextID = %q, want %q", wire.RuleContextID, wantID)
@@ -2667,4 +2667,210 @@ func TestQueryEslintPluginTypes_ConcurrentPooledBuilderReuse(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
+	t.Run("single-file detached inline dispatch skips signature cache and digest", func(t *testing.T) {
+		src := "export const x = 1;"
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, src, core.ScriptKindTS)
+		rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
+		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{{file: sf, rules: rs}}}}}
+
+		// Single-file BuildEslintPluginFileInputs never allocates an unshared ruleSig.
+		files := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+			return EslintPluginFileConfig{ConfigKey: "/repo"}
+		})
+		if len(files) != 1 || files[0].ruleSig != nil {
+			t.Fatalf("single-file BuildEslintPluginFileInputs unexpectedly built ruleSig: %+v", files[0].ruleSig)
+		}
+		files[0].Text = &src
+		files[0].Cwd = "/repo"
+		if err := finishPluginInput(t.Context(), new(estree.Builder), &files[0], true); err != nil {
+			t.Fatal(err)
+		}
+		if files[0].FrameError != "" || files[0].Frame == nil || files[0].ruleSig != nil {
+			t.Fatalf("unexpected detached input state: err=%q frame=%v ruleSig=%v", files[0].FrameError, files[0].Frame != nil, files[0].ruleSig)
+		}
+
+		var calls int
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			calls++
+			if req.ruleContextID != nil {
+				t.Errorf("single-file inline request allocated lazy ruleContextID")
+			}
+			if req.RuleContextID != "" {
+				t.Errorf("inline request unexpectedly populated RuleContextID = %q", req.RuleContextID)
+			}
+			data, err := json.Marshal(req)
+			if err != nil {
+				return nil, err
+			}
+			if bytes.Contains(data, []byte("ruleContextId")) {
+				t.Errorf("serialized inline request unexpectedly contained ruleContextId: %s", data)
+			}
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: req.Files[0].Path}}}, nil
+		})
+		if err := DispatchEslintPluginRules(t.Context(), dispatch, files, true, SuggestionsModeEager, nil, func(rule.RuleDiagnostic) {}); err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 {
+			t.Fatalf("dispatch calls = %d, want 1", calls)
+		}
+	})
+
+	t.Run("multi-file detached inputs skip signature cache and inline dispatch avoids hashing", func(t *testing.T) {
+		srcA := "export const a = 1;"
+		srcB := "export const b = 2;"
+		sfA := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, srcA, core.ScriptKindTS)
+		sfB := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/b.ts", PathKey: "/repo/b.ts"}, srcB, core.ScriptKindTS)
+		rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", []any{"always"}, rule.SeverityError)}, true)
+		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
+			{file: sfA, rules: rs},
+			{file: sfB, rules: rs},
+		}}}}
+
+		// Detached preparation never builds ruleSig even across multiple files sharing a rule set.
+		detachedInputs := buildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+			return EslintPluginFileConfig{ConfigKey: "/repo"}
+		}, false)
+		for i, in := range detachedInputs {
+			if in.ruleSig != nil {
+				t.Fatalf("detached input %d unexpectedly allocated ruleSig", i)
+			}
+		}
+
+		// Joined preparation still shares one ruleSig across the 2 files.
+		joinedInputs := buildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+			return EslintPluginFileConfig{ConfigKey: "/repo"}
+		}, true)
+		if joinedInputs[0].ruleSig == nil || joinedInputs[0].ruleSig != joinedInputs[1].ruleSig {
+			t.Fatalf("joined multi-file inputs did not share ruleSig: %p vs %p", joinedInputs[0].ruleSig, joinedInputs[1].ruleSig)
+		}
+
+		// Materializing a detached plugin task also avoids computing the digest during inline dispatch.
+		gen := Generation{
+			Native: NativeGeneration{Cwd: "/repo", SingleThreaded: true},
+			Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
+			Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{ConfigKey: "/repo"} }},
+		}
+		task, err := materializePluginTask(t.Context(), plan, gen, SourceSnapshot{}, ObservationPolicy{}, true, false, make(pluginSourceReadSlots, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer task.closeTypes()
+
+		var captured []EslintPluginLintRequest
+		var mu sync.Mutex
+		outcome := task.run(t.Context(), EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			mu.Lock()
+			captured = append(captured, req)
+			mu.Unlock()
+			res := &EslintPluginLintResult{Results: make([]EslintPluginFileResult, len(req.Files))}
+			for i, f := range req.Files {
+				res.Results[i] = EslintPluginFileResult{FilePath: f.Path}
+			}
+			return res, nil
+		}))
+		if outcome.DispatchError != nil {
+			t.Fatal(outcome.DispatchError)
+		}
+		if len(captured) != 1 {
+			t.Fatalf("captured requests = %d, want 1", len(captured))
+		}
+		if captured[0].RuleContextID != "" {
+			t.Fatalf("inline dispatch populated RuleContextID = %q", captured[0].RuleContextID)
+		}
+		if captured[0].ruleContextID != nil && captured[0].ruleContextID.value != "" {
+			t.Fatalf("inline dispatch eagerly computed digest = %q", captured[0].ruleContextID.value)
+		}
+	})
+
+	t.Run("multi-window native attachment dispatch computes digest lazily and shares it across windows", func(t *testing.T) {
+		const totalFiles = pluginWindowFiles + 2
+		src := "export const v = 1;"
+		rules := []rule.ConfiguredRule{pluginRule("example/rule", []any{"opt"}, rule.SeverityError)}
+		files := make([]EslintPluginFileInput, totalFiles)
+		for i := range totalFiles {
+			files[i] = EslintPluginFileInput{
+				Path:      fmt.Sprintf("/repo/file_%02d.ts", i),
+				ConfigKey: "/repo",
+				Cwd:       "/repo",
+				Text:      &src,
+				Frame:     []byte{1, 2, 3},
+				Rules:     rules,
+			}
+		}
+		wantKey := eslintPluginBatchKey(files[0])
+		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+
+		// First dispatch inline (no WithFrameAttachments): shared lazy cell must stay uncomputed.
+		var (
+			mu   sync.Mutex
+			reqs []EslintPluginLintRequest
+		)
+		inlineDispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			res := &EslintPluginLintResult{Results: make([]EslintPluginFileResult, len(req.Files))}
+			for i, f := range req.Files {
+				res.Results[i] = EslintPluginFileResult{FilePath: f.Path}
+			}
+			return res, nil
+		})
+		if err := DispatchEslintPluginRules(t.Context(), inlineDispatch, files, false, SuggestionsModeOff, nil, func(rule.RuleDiagnostic) {}); err != nil {
+			t.Fatal(err)
+		}
+		if len(reqs) < 2 {
+			t.Fatalf("expected multi-window dispatch, got %d requests", len(reqs))
+		}
+		shared := reqs[0].ruleContextID
+		if shared == nil {
+			t.Fatal("expected multi-window group to attach shared lazyRuleContextID")
+		}
+		for i, r := range reqs {
+			if r.ruleContextID != shared {
+				t.Fatalf("window %d did not share lazyRuleContextID pointer", i)
+			}
+			if r.RuleContextID != "" {
+				t.Fatalf("window %d eagerly populated RuleContextID = %q", i, r.RuleContextID)
+			}
+		}
+		if shared.value != "" {
+			t.Fatalf("shared lazyRuleContextID was eagerly computed before WithFrameAttachments: %q", shared.value)
+		}
+
+		// Calling WithFrameAttachments on window 0 computes the digest once and
+		// shares it with window 1 (even if batchKey on a copy differs, proving
+		// window 1 reads the cached value instead of recomputing SHA-256).
+		wire0, frames0 := reqs[0].WithFrameAttachments()
+		if wire0.RuleContextID != wantID || len(frames0) == 0 {
+			t.Fatalf("window 0 WithFrameAttachments = (%q, %d frames), want %q", wire0.RuleContextID, len(frames0), wantID)
+		}
+		if shared.value != wantID {
+			t.Fatalf("shared lazyRuleContextID.value = %q, want %q", shared.value, wantID)
+		}
+		copy1 := reqs[1]
+		copy1.batchKey = "mutated-key-must-not-be-rehashed"
+		wire1, _ := copy1.WithFrameAttachments()
+		if wire1.RuleContextID != wantID {
+			t.Fatalf("window 1 did not reuse cached shared digest: got %q, want %q", wire1.RuleContextID, wantID)
+		}
+
+		// Also exercise concurrent WithFrameAttachments under -race.
+		nativeDispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			wire, _ := req.WithFrameAttachments()
+			if wire.RuleContextID != wantID {
+				return nil, fmt.Errorf("RuleContextID = %q, want %q", wire.RuleContextID, wantID)
+			}
+			res := &EslintPluginLintResult{Results: make([]EslintPluginFileResult, len(wire.Files))}
+			for i, f := range wire.Files {
+				res.Results[i] = EslintPluginFileResult{FilePath: f.Path}
+			}
+			return res, nil
+		})
+		if err := DispatchEslintPluginRules(t.Context(), nativeDispatch, files, false, SuggestionsModeOff, nil, func(rule.RuleDiagnostic) {}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

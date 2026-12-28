@@ -53,11 +53,27 @@ type EslintPluginLintFile struct {
 	Scope           *EslintPluginScope            `json:"scope,omitzero"`
 }
 
+type lazyRuleContextID struct {
+	batchKey string
+	once     sync.Once
+	value    string
+}
+
+func (l *lazyRuleContextID) get() string {
+	if l == nil || l.batchKey == "" {
+		return ""
+	}
+	l.once.Do(func() {
+		l.value = eslintPluginRuleContextID(l.batchKey)
+	})
+	return l.value
+}
+
 type EslintPluginLintRequest struct {
 	// The grouping key is private to the linter. Only the native attachment
 	// transport publishes its digest, leaving the editor protocol unchanged.
 	batchKey      string
-	ruleContextID string
+	ruleContextID *lazyRuleContextID
 	RuleContextID string `json:"ruleContextId,omitempty"`
 
 	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
@@ -79,8 +95,8 @@ func eslintPluginRuleContextID(batchKey string) string {
 // attachment channel. LSP serializes the same frames inline as base64 instead.
 // It preserves the request and does not own storage or transport lifetimes.
 func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
-	if req.ruleContextID != "" {
-		req.RuleContextID = req.ruleContextID
+	if req.ruleContextID != nil {
+		req.RuleContextID = req.ruleContextID.get()
 	} else if req.batchKey != "" {
 		req.RuleContextID = eslintPluginRuleContextID(req.batchKey)
 	}
@@ -271,11 +287,21 @@ func BuildEslintPluginFileInputs(
 	plan *LintPlan,
 	resolveConfig EslintPluginFileConfigResolver,
 ) []EslintPluginFileInput {
+	return buildEslintPluginFileInputs(plan, resolveConfig, true)
+}
+
+func buildEslintPluginFileInputs(
+	plan *LintPlan,
+	resolveConfig EslintPluginFileConfigResolver,
+	cacheRuleSigs bool,
+) []EslintPluginFileInput {
 	if plan == nil {
 		return nil
 	}
 	var inputs []EslintPluginFileInput
-	var ruleSigs map[*preparedRuleSet]*preparedPluginRuleSignature
+	var firstRules *preparedRuleSet
+	firstIdx := -1
+	var ruleFirstIdx map[*preparedRuleSet]int
 	for _, programPlan := range plan.programs {
 		for _, filePlan := range programPlan.files {
 			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
@@ -295,15 +321,38 @@ func BuildEslintPluginFileInputs(
 				nil,
 				filePlan.file,
 			)
-			if ruleSigs == nil {
-				ruleSigs = make(map[*preparedRuleSet]*preparedPluginRuleSignature)
+			if cacheRuleSigs {
+				// Only allocate a shared preparedPluginRuleSignature once at least
+				// two files share the same preparedRuleSet; single-file plans never
+				// hit the cache.
+				if ruleFirstIdx == nil {
+					if firstIdx < 0 {
+						firstRules = filePlan.rules
+						firstIdx = len(inputs)
+					} else if filePlan.rules == firstRules {
+						sig := inputs[firstIdx].ruleSig
+						if sig == nil {
+							sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+							inputs[firstIdx].ruleSig = sig
+						}
+						input.ruleSig = sig
+					} else {
+						ruleFirstIdx = map[*preparedRuleSet]int{
+							firstRules:     firstIdx,
+							filePlan.rules: len(inputs),
+						}
+					}
+				} else if idx, seen := ruleFirstIdx[filePlan.rules]; seen {
+					sig := inputs[idx].ruleSig
+					if sig == nil {
+						sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+						inputs[idx].ruleSig = sig
+					}
+					input.ruleSig = sig
+				} else {
+					ruleFirstIdx[filePlan.rules] = len(inputs)
+				}
 			}
-			sig, ok := ruleSigs[filePlan.rules]
-			if !ok {
-				sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
-				ruleSigs[filePlan.rules] = sig
-			}
-			input.ruleSig = sig
 			input.TypeServicesEnabled = fileConfig.TypeServices
 			var programOpts *core.CompilerOptions
 			if programPlan.program != nil {
@@ -518,7 +567,11 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	nextFileSlot := 0
 	parallelDispatch := cap(resources.slots) > 1
 	for _, g := range groupEslintPluginFiles(files) {
-		group, key, ruleContextID := g.files, g.key, g.ruleContextID
+		group, key := g.files, g.key
+		var ruleContextID *lazyRuleContextID
+		if len(group) > 1 && key != "" {
+			ruleContextID = &lazyRuleContextID{batchKey: key}
+		}
 		fileStart := nextFileSlot
 		fileEnd := fileStart + len(group)
 		nextFileSlot = fileEnd
@@ -813,7 +866,7 @@ func (b *pluginProjectionBuffers) allocate(size int) []byte {
 
 type scheduledPluginBatch struct {
 	key           string
-	ruleContextID string
+	ruleContextID *lazyRuleContextID
 	files         []EslintPluginFileInput
 	slots         []int
 	minSlot       int
@@ -1133,9 +1186,8 @@ func dispatchConcurrency() int {
 }
 
 type eslintPluginGroup struct {
-	key           string
-	ruleContextID string
-	files         []EslintPluginFileInput
+	key   string
+	files []EslintPluginFileInput
 }
 
 type pluginRuleEntryKey struct {
@@ -1149,15 +1201,10 @@ type pluginBatchCacheKey struct {
 	cwd       string
 }
 
-type pluginBatchIdentity struct {
-	key           string
-	ruleContextID string
-}
-
 // preparedPluginRuleSignature caches the sorted JSON rule-options signature
-// and (configKey, cwd) -> (batchKey, ruleContextID) map for files originating
-// from a shared preparedRuleSet. It retains no preparedRuleSet, RuleEnvironment,
-// Run closures, or SourceFile references.
+// and (configKey, cwd) -> batchKey map for files originating from a shared
+// preparedRuleSet. It retains no preparedRuleSet, RuleEnvironment, Run
+// closures, or SourceFile references.
 type preparedPluginRuleSignature struct {
 	entries []pluginRuleEntryKey
 
@@ -1165,7 +1212,7 @@ type preparedPluginRuleSignature struct {
 	rulesJSON []byte
 	sigFailed bool
 
-	batches sync.Map // pluginBatchCacheKey -> pluginBatchIdentity
+	batches sync.Map // pluginBatchCacheKey -> string
 }
 
 func newPreparedPluginRuleSignature(rules []rule.ConfiguredRule) *preparedPluginRuleSignature {
@@ -1194,10 +1241,10 @@ func (s *preparedPluginRuleSignature) matches(rules []rule.ConfiguredRule) bool 
 	return true
 }
 
-func (s *preparedPluginRuleSignature) batchIdentity(configKey, cwd string, rules []rule.ConfiguredRule) (pluginBatchIdentity, bool) {
+func (s *preparedPluginRuleSignature) batchKey(configKey, cwd string, rules []rule.ConfiguredRule) (string, bool) {
 	cacheKey := pluginBatchCacheKey{configKey: configKey, cwd: cwd}
 	if cached, ok := s.batches.Load(cacheKey); ok {
-		return cached.(pluginBatchIdentity), true //nolint:forcetypeassert // Private map stores only pluginBatchIdentity.
+		return cached.(string), true //nolint:forcetypeassert // Private map stores only string.
 	}
 	s.sigOnce.Do(func() {
 		b, err := marshalEslintPluginRuleSig(rules)
@@ -1208,18 +1255,14 @@ func (s *preparedPluginRuleSignature) batchIdentity(configKey, cwd string, rules
 		s.rulesJSON = b
 	})
 	if s.sigFailed {
-		return pluginBatchIdentity{}, false
+		return "", false
 	}
 	key, err := marshalEslintPluginBatchKey(configKey, cwd, s.rulesJSON)
 	if err != nil {
-		return pluginBatchIdentity{}, false
+		return "", false
 	}
-	id := pluginBatchIdentity{
-		key:           key,
-		ruleContextID: eslintPluginRuleContextID(key),
-	}
-	actual, _ := s.batches.LoadOrStore(cacheKey, id)
-	return actual.(pluginBatchIdentity), true //nolint:forcetypeassert // Private map stores only pluginBatchIdentity.
+	actual, _ := s.batches.LoadOrStore(cacheKey, key)
+	return actual.(string), true //nolint:forcetypeassert // Private map stores only string.
 }
 
 type pluginRuleSigItem struct {
@@ -1271,14 +1314,14 @@ func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
 		rulesLen   int
 	}
 	index := make(map[string]int)
-	var sliceCache map[sliceCacheKey]pluginBatchIdentity
+	var sliceCache map[sliceCacheKey]string
 	var groups []eslintPluginGroup
 	for _, f := range files {
-		var key, ruleContextID string
+		var key string
 		resolved := false
 		if f.ruleSig != nil && f.ruleSig.matches(f.Rules) {
-			if id, ok := f.ruleSig.batchIdentity(f.ConfigKey, f.Cwd, f.Rules); ok {
-				key, ruleContextID = id.key, id.ruleContextID
+			if cachedKey, ok := f.ruleSig.batchKey(f.ConfigKey, f.Cwd, f.Rules); ok {
+				key = cachedKey
 				resolved = true
 			} else {
 				key = f.Path
@@ -1293,31 +1336,23 @@ func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
 				rulesLen:   len(f.Rules),
 			}
 			if cached, ok := sliceCache[sk]; ok {
-				key, ruleContextID = cached.key, cached.ruleContextID
+				key = cached
 			} else {
 				var ok bool
 				key, ok = eslintPluginBatchKeyChecked(f)
 				if ok {
-					if existing, exists := index[key]; exists {
-						ruleContextID = groups[existing].ruleContextID
-					} else {
-						ruleContextID = eslintPluginRuleContextID(key)
-					}
 					if sliceCache == nil {
-						sliceCache = make(map[sliceCacheKey]pluginBatchIdentity)
+						sliceCache = make(map[sliceCacheKey]string)
 					}
-					sliceCache[sk] = pluginBatchIdentity{key: key, ruleContextID: ruleContextID}
+					sliceCache[sk] = key
 				}
 			}
 		}
 		i, ok := index[key]
 		if !ok {
-			if ruleContextID == "" && key != "" {
-				ruleContextID = eslintPluginRuleContextID(key)
-			}
 			i = len(groups)
 			index[key] = i
-			groups = append(groups, eslintPluginGroup{key: key, ruleContextID: ruleContextID})
+			groups = append(groups, eslintPluginGroup{key: key})
 		}
 		groups[i].files = append(groups[i].files, f)
 	}
