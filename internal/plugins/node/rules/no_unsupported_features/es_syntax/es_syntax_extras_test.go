@@ -1102,6 +1102,16 @@ n.at; b.at; bi.at; sym.at; v.at; u.at; nil.at; nv.at; obj.at;`,
 				Settings:        map[string]any{"es-x": map[string]any{"aggressive": true}},
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Global interface augmentation with a call signature takes precedence over StringLike flags, matching es-x.
+			{
+				Code: `export {};
+declare global { interface String { (): void } }
+declare const s: string;
+s.isWellFormed();`,
+				FileName:        "callable_string.ts",
+				Options:         []any{map[string]any{"version": "18.0.0"}},
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Unions mixing primitives with String/Array still report matching arms; Symbol.prototype.description still reports via Symbol interface.

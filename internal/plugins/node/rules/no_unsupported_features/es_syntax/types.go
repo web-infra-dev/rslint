@@ -52,6 +52,10 @@ func (c *syntaxChecker) typeMatches(t *checker.Type, class string, aggressive bo
 	if t == nil || (seen != nil && seen[t]) {
 		return false
 	}
+	symbol := checker.Type_symbol(t)
+	if symbol != nil && symbol.Flags()&(ast.SymbolFlagsFunction|ast.SymbolFlagsMethod) != 0 || len(utils.GetCallSignatures(c.ctx.TypeChecker, t)) > 0 {
+		return class == "Function"
+	}
 	typeFlags := checker.Type_flags(t)
 	if typeFlags&(checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
 		return aggressive
@@ -61,10 +65,6 @@ func (c *syntaxChecker) typeMatches(t *checker.Type, class string, aggressive bo
 	}
 	if typeFlags&nonMatchingPrimitiveFlags != 0 && typeFlags&checker.TypeFlagsEnumLike == 0 {
 		return false
-	}
-	symbol := checker.Type_symbol(t)
-	if symbol != nil && symbol.Flags()&(ast.SymbolFlagsFunction|ast.SymbolFlagsMethod) != 0 || len(utils.GetCallSignatures(c.ctx.TypeChecker, t)) > 0 {
-		return class == "Function"
 	}
 	isObject := typeFlags&checker.TypeFlagsObject != 0
 	flags := checker.Type_objectFlags(t)

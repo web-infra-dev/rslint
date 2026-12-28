@@ -10,7 +10,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/no-path-concat.js
@@ -84,10 +83,12 @@ var NoPathConcatRule = rule.Rule{
 				}
 			}
 			if evaluator == nil {
-				evaluator = rulectx.For(ruleCtx)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, ruleCtx.SourceFile, ruleCtx.Refs)
 			}
-			// Reuse the shared static evaluator; uncommon calls such as
-			// String.fromCodePoint remain unknown (see Differences from upstream).
+			// Reuse the per-file static evaluator without type-checker or
+			// global-access overrides to match upstream ESLint scope evaluation;
+			// uncommon calls such as String.fromCodePoint remain unknown
+			// (see Differences from upstream).
 			text, ok := evaluator.EvalToString(node)
 			return ok && isPathSeparator(text)
 		}

@@ -10,29 +10,48 @@ import (
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
-// GlobMatcher keeps literal names out of the regexp engine, matches common
+// GlobMatcher keeps literal names out of the regexp engine, matches
 // pure-ASCII wildcard patterns directly without allocations, and falls back
-// to pooled esregexp matching for complex or non-ASCII patterns.
+// to pooled esregexp matching for optional-slash or non-ASCII patterns.
 type GlobMatcher struct {
 	literal      string
 	literalASCII bool
 	nonASCII     bool
-	asciiTokens  []globToken
+	asciiRuns    [][]globSegment
 	expression   *esregexp.RegExp
 }
 
-type globTokenKind uint8
+// globSegment matches a single '/'-delimited segment composed of literals and
+// single-star wildcards ([^/]*) in linear time with zero allocations.
+type globSegment struct {
+	prefix  string
+	middles []string
+	suffix  string
+	hasStar bool
+}
 
-const (
-	globLiteral globTokenKind = iota
-	globOptSlash
-	globStar
-	globStarStar
-)
-
-type globToken struct {
-	kind globTokenKind
-	lit  string
+func (seg globSegment) match(s string) bool {
+	if !seg.hasStar {
+		return s == seg.prefix
+	}
+	if len(s) < len(seg.prefix)+len(seg.suffix) {
+		return false
+	}
+	if !strings.HasPrefix(s, seg.prefix) || !strings.HasSuffix(s, seg.suffix) {
+		return false
+	}
+	if len(seg.middles) == 0 {
+		return true
+	}
+	s = s[len(seg.prefix) : len(s)-len(seg.suffix)]
+	for _, mid := range seg.middles {
+		idx := strings.Index(s, mid)
+		if idx < 0 {
+			return false
+		}
+		s = s[idx+len(mid):]
+	}
+	return true
 }
 
 func isASCII(s string) bool {
@@ -99,15 +118,33 @@ func CompileGlob(pattern string) *GlobMatcher {
 }
 
 func compileASCIIGlob(pattern string) *GlobMatcher {
-	var tokens []globToken
+	var runs [][]globSegment
+	var curRun []globSegment
+	var curSeg globSegment
+	hasCurSeg := false
 	litStart := -1
-	branchCount := 0
+
 	flushLit := func(end int) {
-		if litStart >= 0 && end > litStart {
-			tokens = append(tokens, globToken{kind: globLiteral, lit: pattern[litStart:end]})
+		if litStart < 0 || end <= litStart {
+			litStart = -1
+			return
 		}
+		lit := pattern[litStart:end]
 		litStart = -1
+		if !curSeg.hasStar {
+			curSeg.prefix = lit
+		} else {
+			curSeg.suffix = lit
+		}
+		hasCurSeg = true
 	}
+
+	finishSeg := func() {
+		curRun = append(curRun, curSeg)
+		curSeg = globSegment{}
+		hasCurSeg = false
+	}
+
 	for i := 0; i < len(pattern); i++ {
 		switch pattern[i] {
 		case '*':
@@ -117,32 +154,30 @@ func compileASCIIGlob(pattern string) *GlobMatcher {
 				i++
 			}
 			if i > start && (start == 0 || pattern[start-1] == '/') && (i+1 == len(pattern) || pattern[i+1] == '/') {
-				if len(tokens) == 0 || tokens[len(tokens)-1].kind != globStarStar {
-					branchCount++
-					if branchCount > 2 {
-						return nil
-					}
-					tokens = append(tokens, globToken{kind: globStarStar})
+				// Globstar consumes its following '/' if any. Collapse adjacent
+				// globstar wildcards that have no intervening segment.
+				if len(runs) == 0 || len(curRun) > 0 {
+					runs = append(runs, curRun)
+					curRun = nil
 				}
+				hasCurSeg = false
 				i++ // A globstar includes its following separator.
-			} else if len(tokens) == 0 || tokens[len(tokens)-1].kind != globStar {
-				branchCount++
-				if branchCount > 2 {
-					return nil
+			} else {
+				if curSeg.hasStar && curSeg.suffix != "" {
+					curSeg.middles = append(curSeg.middles, curSeg.suffix)
+					curSeg.suffix = ""
 				}
-				tokens = append(tokens, globToken{kind: globStar})
+				curSeg.hasStar = true
+				hasCurSeg = true
 			}
 		case '/':
 			if i+1 < len(pattern) && pattern[i+1] == '/' {
-				flushLit(i)
-				branchCount++
-				if branchCount > 2 {
-					return nil
-				}
-				tokens = append(tokens, globToken{kind: globOptSlash})
-			} else if litStart < 0 {
-				litStart = i
+				// Optional slash (/?) from repeated separators: defer to esregexp.
+				return nil
 			}
+			flushLit(i)
+			finishSeg()
+			hasCurSeg = true
 		default:
 			if litStart < 0 {
 				litStart = i
@@ -150,117 +185,123 @@ func compileASCIIGlob(pattern string) *GlobMatcher {
 		}
 	}
 	flushLit(len(pattern))
-	return &GlobMatcher{asciiTokens: tokens}
+	if hasCurSeg {
+		finishSeg()
+	}
+	runs = append(runs, curRun)
+	return &GlobMatcher{asciiRuns: runs}
 }
 
-func matchGlobTokens(tokens []globToken, s string) bool {
-	for len(tokens) > 0 {
-		tok := tokens[0]
-		rest := tokens[1:]
-		switch tok.kind {
-		case globLiteral:
-			if !strings.HasPrefix(s, tok.lit) {
+func matchExactRun(run []globSegment, s string) bool {
+	for i, segPat := range run {
+		slash := strings.IndexByte(s, '/')
+		if i == len(run)-1 {
+			if slash >= 0 {
 				return false
 			}
-			s = s[len(tok.lit):]
-			tokens = rest
-		case globOptSlash:
-			if len(s) > 0 && s[0] == '/' && matchGlobTokens(rest, s[1:]) {
-				return true
-			}
-			tokens = rest
-		case globStar:
-			if len(rest) == 0 {
-				return strings.IndexByte(s, '/') < 0
-			}
-			if len(rest) == 1 && rest[0].kind == globLiteral {
-				lit := rest[0].lit
-				return len(s) >= len(lit) &&
-					strings.HasSuffix(s, lit) &&
-					strings.IndexByte(s[:len(s)-len(lit)], '/') < 0
-			}
-			segEnd := strings.IndexByte(s, '/')
-			if segEnd < 0 {
-				segEnd = len(s)
-			}
-			if rest[0].kind == globLiteral {
-				lit := rest[0].lit
-				if lit == "/" {
-					if segEnd == len(s) {
-						return false
-					}
-					s = s[segEnd+1:]
-					tokens = rest[1:]
-					continue
-				}
-				afterLit := rest[1:]
-				searchLimit := min(segEnd+len(lit), len(s))
-				for offset := 0; offset <= segEnd; {
-					rel := strings.Index(s[offset:searchLimit], lit)
-					if rel < 0 {
-						return false
-					}
-					pos := offset + rel
-					if pos > segEnd {
-						return false
-					}
-					if matchGlobTokens(afterLit, s[pos+len(lit):]) {
-						return true
-					}
-					offset = pos + 1
-				}
-				return false
-			}
-			for i := 0; i <= segEnd; i++ {
-				if matchGlobTokens(rest, s[i:]) {
-					return true
-				}
-			}
+			return segPat.match(s)
+		}
+		if slash < 0 || !segPat.match(s[:slash]) {
 			return false
-		case globStarStar:
-			if len(rest) == 0 {
-				return true
-			}
-			if rest[0].kind == globLiteral {
-				lit := rest[0].lit
-				afterLit := rest[1:]
-				for offset := 0; offset < len(s); {
-					rel := strings.Index(s[offset:], lit)
-					if rel < 0 {
+		}
+		s = s[slash+1:]
+	}
+	return false
+}
+
+func matchPrefixRun(run []globSegment, s string) (string, bool) {
+	for _, segPat := range run {
+		slash := strings.IndexByte(s, '/')
+		if slash < 0 || !segPat.match(s[:slash]) {
+			return "", false
+		}
+		s = s[slash+1:]
+	}
+	return s, true
+}
+
+func matchGlobRuns(runs [][]globSegment, s string) bool {
+	if len(runs) == 1 {
+		return matchExactRun(runs[0], s)
+	}
+
+	// Prefix run before the first globstar: every segment must end with '/'.
+	for _, segPat := range runs[0] {
+		slash := strings.IndexByte(s, '/')
+		if slash < 0 || !segPat.match(s[:slash]) {
+			return false
+		}
+		s = s[slash+1:]
+	}
+
+	// Suffix run after the last globstar: match segments from the right.
+	suffixRun := runs[len(runs)-1]
+	hasMiddle := len(runs) > 2
+	if len(suffixRun) > 0 {
+		for i := len(suffixRun) - 1; i >= 0; i-- {
+			slash := strings.LastIndexByte(s, '/')
+			if i > 0 {
+				if slash < 0 || !suffixRun[i].match(s[slash+1:]) {
+					return false
+				}
+				s = s[:slash]
+			} else {
+				if slash < 0 {
+					if !suffixRun[0].match(s) {
 						return false
 					}
-					pos := offset + rel
-					if (pos == 0 || s[pos-1] == '/') && matchGlobTokens(afterLit, s[pos+len(lit):]) {
-						return true
-					}
-					offset = pos + 1
+					return !hasMiddle
 				}
+				if !suffixRun[0].match(s[slash+1:]) {
+					return false
+				}
+				// Retain the terminating '/' so middle runs can require a '/'.
+				s = s[:slash+1]
+			}
+		}
+	}
+
+	// Middle runs between globstar wildcards: greedy earliest match is always optimal.
+	for _, midRun := range runs[1 : len(runs)-1] {
+		if len(midRun) == 1 {
+			pat := midRun[0]
+			for {
+				slash := strings.IndexByte(s, '/')
+				if slash < 0 {
+					return false
+				}
+				if pat.match(s[:slash]) {
+					s = s[slash+1:]
+					break
+				}
+				s = s[slash+1:]
+			}
+			continue
+		}
+		matched := false
+		for len(s) > 0 {
+			if rest, ok := matchPrefixRun(midRun, s); ok {
+				s = rest
+				matched = true
+				break
+			}
+			slash := strings.IndexByte(s, '/')
+			if slash < 0 {
 				return false
 			}
-			if matchGlobTokens(rest, s) {
-				return true
-			}
-			for i := 0; i < len(s); {
-				rel := strings.IndexByte(s[i:], '/')
-				if rel < 0 {
-					return matchGlobTokens(rest, "")
-				}
-				next := i + rel + 1
-				if matchGlobTokens(rest, s[next:]) {
-					return true
-				}
-				i = next
-			}
+			s = s[slash+1:]
+		}
+		if !matched {
 			return false
 		}
 	}
-	return s == ""
+	return true
 }
 
 // Match compares a module name or path without normalizing its separators.
 func (matcher *GlobMatcher) Match(name string) bool {
-	if matcher.asciiTokens != nil {
-		return matchGlobTokens(matcher.asciiTokens, name)
+	if matcher.asciiRuns != nil {
+		return matchGlobRuns(matcher.asciiRuns, name)
 	}
 	if matcher.expression == nil {
 		if matcher.literalASCII {

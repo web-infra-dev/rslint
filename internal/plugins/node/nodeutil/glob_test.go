@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -129,17 +130,24 @@ func TestCompileGlobEquivalenceWithESRegExp(t *testing.T) {
 	}
 
 	patterns := []string{
-		"*", "**", "***", "**/*", "**/**", "/**", "a/**", "a/**/", "a**/",
+		"*", "**", "***", "**/*", "**/**", "/**", "/**/", "a/**", "a/**/", "a**/",
 		"a//b", "a///b", "a///*b", "**//b", "a/*//*", "a*b*c", "a*b*c*d",
 		"src/**/internal/*.ts", "src/**/*", "*/a/*", "*a*b", "foo/bar",
 		"pkg/**/**/x", "a/*/b/*/c", "a//b//c//d",
+		"*a*", "*a*b*", "**/*a*", "*/*a*", "**/*a*b", "*a*/*b*",
+		"**/a/**/b", "**/a/b/**/c", "a/**/b/**", "a/**/b/**/c", "a/**/b/*",
+		"**/a/", "a/**/*/", "a/**//", "a/**//b", "a/**//**", "**//", "**//**",
+		"/**//*", "/*/", "ab*bc", "a*a*a", "**a*", "a**b", "a*b**c*",
 	}
 	inputs := []string{
-		"", "/", "//", "///", "a", "b", "a/b", "a//b", "a///b", "a////b",
-		"/b", "x/b", "a/x/b", "a/x//b", "a/x/y", "ab", "abc", "a-b-c", "a-b-c-d",
-		"a/b/c", "src/internal/foo.ts", "src/a/b/internal/foo.ts", "src/a/internal/b/foo.ts",
+		"", "/", "//", "///", "a", "b", "aa", "aaa", "ab", "abc", "abbc",
+		"a/b", "a//b", "a///b", "a////b", "/a", "a/", "/a/", "a//", "/a/b", "/a//b",
+		"/b", "x/b", "a/x/b", "a/x//b", "a/x/y", "a/x/", "a/x//", "a/x//y", "a/b/",
+		"a/b/c", "a/b/y", "a/x/b/y", "a/x/b/", "a/a/b/c", "x/a/b/y/c", "a/b/b/c",
+		"a-b-c", "a-b-c-d", "x-a-y", "x-a-y-b", "ba", "aa-bb", "aa/bb", "aa/bb/cc",
+		"src/internal/foo.ts", "src/a/b/internal/foo.ts", "src/a/internal/b/foo.ts",
 		"src/a/internal/foo.js", "a/foo/b/bar/c", "a/b/c/d", "a//b//c//d",
-		"pkg/x", "pkg/y/z/x", "pkg/💡", "a/\xed\xa0\xbd/b", "a/\n/b",
+		"pkg/x", "pkg/y/z/x", "pkg/💡", "a/\xed\xa0\xbd/b", "a/\n/b", "💡a💡",
 	}
 
 	for _, pattern := range patterns {
@@ -152,6 +160,44 @@ func TestCompileGlobEquivalenceWithESRegExp(t *testing.T) {
 				t.Errorf("CompileGlob(%q).Match(%q) = %v, want %v (ref)", pattern, input, got, want)
 			}
 		}
+	}
+}
+
+func TestCompileGlobLinearTimeMultiStar(t *testing.T) {
+	// Regression: multi-star patterns in a single segment or across globstar
+	// wildcards must not perform quadratic scanning on long inputs.
+	longA := strings.Repeat("a", 256*1024)
+	cases := []struct {
+		pattern string
+		input   string
+		want    bool
+	}{
+		{"*a*", longA + "/b", false},
+		{"*a*b", longA + "/b", false},
+		{"*a*", longA, true},
+		{"a*b*c", "a" + strings.Repeat("b", 256*1024) + "/c", false},
+		{"**/*a*", longA + "/b", false},
+		{"*/*a*", "x/" + longA + "/b", false},
+		{"**/a/**/b", strings.Repeat("a/", 64*1024) + "c", false},
+	}
+
+	start := time.Now()
+	for _, tc := range cases {
+		if got := CompileGlob(tc.pattern).Match(tc.input); got != tc.want {
+			t.Errorf("CompileGlob(%q).Match(<len %d>) = %v, want %v", tc.pattern, len(tc.input), got, tc.want)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("multi-star glob matching took %v, expected linear time", elapsed)
+	}
+
+	multiStar := CompileGlob("src/**/internal/*a*.ts")
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !multiStar.Match("src/x/y/internal/bab.ts") {
+			t.Fatal("expected glob match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("multi-star ASCII glob Match allocated %v times, want 0", allocs)
 	}
 }
 
