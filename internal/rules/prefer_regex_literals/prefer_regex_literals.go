@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -41,38 +40,49 @@ type ruleOptions struct {
 	disallowRedundantWrapping bool
 }
 
+type preferRegexLiteralsState struct {
+	ctx  rule.RuleContext
+	opts ruleOptions
+}
+
+func (s *preferRegexLiteralsState) check(node *ast.Node, callee *ast.Node, argsList *ast.NodeList) {
+	if !isBuiltinRegExpCallee(s.ctx, utils.SkipAssertionsAndParens(callee)) {
+		return
+	}
+
+	args := nodeListNodes(argsList)
+	if s.opts.disallowRedundantWrapping && isUnnecessarilyWrappedRegexLiteral(s.ctx, args) {
+		reportRedundantRegExp(s.ctx, node, args)
+		return
+	}
+
+	if hasOnlyStaticStringArguments(s.ctx, args) {
+		reportStaticStringRegExp(s.ctx, node, args)
+	}
+}
+
+func (s *preferRegexLiteralsState) checkCall(node *ast.Node) {
+	call := node.AsCallExpression()
+	s.check(node, call.Expression, call.Arguments)
+}
+
+func (s *preferRegexLiteralsState) checkNew(node *ast.Node) {
+	newExpr := node.AsNewExpression()
+	s.check(node, newExpr.Expression, newExpr.Arguments)
+}
+
 // https://eslint.org/docs/latest/rules/prefer-regex-literals
 var PreferRegexLiteralsRule = rule.Rule{
 	Name:   "prefer-regex-literals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		check := func(node *ast.Node, callee *ast.Node, argsList *ast.NodeList) {
-			if !isBuiltinRegExpCallee(ctx, utils.SkipAssertionsAndParens(callee)) {
-				return
-			}
-
-			args := nodeListNodes(argsList)
-			if opts.disallowRedundantWrapping && isUnnecessarilyWrappedRegexLiteral(ctx, args) {
-				reportRedundantRegExp(ctx, node, args)
-				return
-			}
-
-			if hasOnlyStaticStringArguments(ctx, args) {
-				reportStaticStringRegExp(ctx, node, args)
-			}
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
+			return nil
 		}
-
+		state := &preferRegexLiteralsState{ctx: ctx, opts: parseOptions(options)}
 		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				check(node, call.Expression, call.Arguments)
-			},
-			ast.KindNewExpression: func(node *ast.Node) {
-				newExpr := node.AsNewExpression()
-				check(node, newExpr.Expression, newExpr.Arguments)
-			},
+			ast.KindCallExpression: state.checkCall,
+			ast.KindNewExpression:  state.checkNew,
 		}
 	},
 }
@@ -206,7 +216,7 @@ func buildSuggestion(ctx rule.RuleContext, node *ast.Node, messageID string, des
 			Data:        data,
 		},
 		FixesArr: []rule.RuleFix{
-			rule.RuleFixReplaceRange(utils.TrimNodeTextRange(ctx.SourceFile, node), getSafeOutput(ctx.SourceFile, node, replacement)),
+			rule.RuleFixReplaceRange(utils.TrimNodeTextRange(ctx.SourceFile, node), utils.SafeReplacementText(ctx.SourceFile, node, replacement)),
 		},
 	}
 }
@@ -376,12 +386,11 @@ func isBuiltinRegExpCallee(ctx rule.RuleContext, callee *ast.Node) bool {
 }
 
 func canFixTo(ctx rule.RuleContext, node *ast.Node, literal string) bool {
-	nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 	if utils.HasCommentInsideNode(ctx.SourceFile, node) {
 		return false
 	}
-	if before, ok := tokenBefore(ctx.SourceFile, nodeRange.Pos()); ok {
-		if !validPrecedingTokens[before.text] {
+	if before, ok := utils.TokenBeforeNode(ctx.SourceFile, node); ok {
+		if !validPrecedingTokens[before.Text] {
 			return false
 		}
 	}
@@ -413,99 +422,4 @@ func mergeRegexFlags(flagsA string, flagsB string) string {
 		}
 	}
 	return out.String()
-}
-
-func getSafeOutput(sourceFile *ast.SourceFile, node *ast.Node, replacement string) string {
-	nodeRange := utils.TrimNodeTextRange(sourceFile, node)
-	output := replacement
-
-	if before, ok := tokenBefore(sourceFile, nodeRange.Pos()); ok &&
-		before.end == nodeRange.Pos() &&
-		!canTokensBeAdjacent(before.text, output) {
-		output = " " + output
-	}
-
-	if after, ok := tokenAfter(sourceFile, nodeRange.End()); ok &&
-		nodeRange.End() == after.start &&
-		!canTokensBeAdjacent(output, after.text) {
-		output += " "
-	}
-
-	return output
-}
-
-type tokenInfo struct {
-	kind  ast.Kind
-	text  string
-	start int
-	end   int
-}
-
-func tokenBefore(sourceFile *ast.SourceFile, pos int) (tokenInfo, bool) {
-	s := scanner.GetScannerForSourceFile(sourceFile, 0)
-	var last tokenInfo
-	found := false
-	for s.Token() != ast.KindEndOfFile && s.TokenStart() < pos {
-		if s.TokenEnd() <= pos {
-			last = tokenInfo{
-				kind:  s.Token(),
-				text:  tokenText(sourceFile, s.Token(), s.TokenStart(), s.TokenEnd()),
-				start: s.TokenStart(),
-				end:   s.TokenEnd(),
-			}
-			found = true
-		}
-		s.Scan()
-	}
-	return last, found
-}
-
-func tokenAfter(sourceFile *ast.SourceFile, pos int) (tokenInfo, bool) {
-	start := scanner.SkipTrivia(sourceFile.Text(), pos)
-	s := scanner.GetScannerForSourceFile(sourceFile, start)
-	if s.Token() == ast.KindEndOfFile {
-		return tokenInfo{}, false
-	}
-	return tokenInfo{
-		kind:  s.Token(),
-		text:  tokenText(sourceFile, s.Token(), s.TokenStart(), s.TokenEnd()),
-		start: s.TokenStart(),
-		end:   s.TokenEnd(),
-	}, true
-}
-
-func tokenText(sourceFile *ast.SourceFile, kind ast.Kind, start int, end int) string {
-	if start >= 0 && end <= len(sourceFile.Text()) && start < end {
-		return sourceFile.Text()[start:end]
-	}
-	if text := scanner.TokenToString(kind); text != "" {
-		return text
-	}
-	return kind.String()
-}
-
-func canTokensBeAdjacent(left string, right string) bool {
-	if left == "" || right == "" {
-		return true
-	}
-	if strings.HasSuffix(left, "/") && strings.HasPrefix(right, "/") {
-		return false
-	}
-	if strings.HasSuffix(left, "/") && startsIdentifierLike(right) {
-		return false
-	}
-	if endsIdentifierLike(left) && startsIdentifierLike(right) {
-		return false
-	}
-	return true
-}
-
-func startsIdentifierLike(text string) bool {
-	r, _ := utf8.DecodeRuneInString(text)
-	return r != utf8.RuneError && scanner.IsIdentifierStart(r)
-}
-
-func endsIdentifierLike(text string) bool {
-	r, _ := utf8.DecodeLastRuneInString(text)
-	return r != utf8.RuneError && scanner.IsIdentifierPart(r)
 }

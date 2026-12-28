@@ -29,6 +29,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed no_misleading_character_class.schema.json
@@ -52,10 +53,16 @@ var NoMisleadingCharacterClassRule = rule.Rule{
 		if len(regExpCalls) == 0 {
 			return listeners
 		}
-		eval := staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile)
+		var eval *staticeval.StaticStringEvaluator
+		getEval := func() *staticeval.StaticStringEvaluator {
+			if eval == nil {
+				eval = rulectx.For(ctx)
+			}
+			return eval
+		}
 		check := func(node *ast.Node) {
 			if count := regExpCalls[node]; count > 0 {
-				handleRegExpConstructor(ctx, node, count, opts, eval)
+				handleRegExpConstructor(ctx, node, count, opts, getEval)
 			}
 		}
 		listeners[ast.KindCallExpression] = check
@@ -143,7 +150,7 @@ func handleRegexLiteral(ctx rule.RuleContext, node *ast.Node, opts ruleOptions, 
 	}
 }
 
-func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int, opts ruleOptions, eval *staticeval.StaticStringEvaluator) {
+func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int, opts ruleOptions, getEval func() *staticeval.StaticStringEvaluator) {
 	args := callNode.ArgumentList()
 	if args == nil || len(args.Nodes) == 0 {
 		return
@@ -160,7 +167,7 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 	}
 
 	// Determine flags first — they affect how patterns are parsed (u/v collapse).
-	flags, hasFlags, flagsKnown := readFlagsArg(args, eval)
+	flags, hasFlags, flagsKnown := readFlagsArg(args, getEval)
 	if !flagsKnown {
 		return
 	}
@@ -190,7 +197,7 @@ func handleRegExpConstructor(ctx rule.RuleContext, callNode *ast.Node, count int
 		// re-analyzed under override flags). Positions are reported at the whole
 		// `patternNode` argument loc in `ctx.SourceFile` (matching ESLint's
 		// whole-node reporting for identifiers and non-literal expressions).
-		value, ok := eval.Eval(patternNode)
+		value, ok := getEval().Eval(patternNode)
 		if !ok {
 			return
 		}
@@ -276,7 +283,7 @@ func isRegexLiteralHandledByConstructor(node *ast.Node, regExpCalls map[*ast.Nod
 	return true
 }
 
-func readFlagsArg(args *ast.NodeList, eval *staticeval.StaticStringEvaluator) (flags string, hasFlags bool, known bool) {
+func readFlagsArg(args *ast.NodeList, getEval func() *staticeval.StaticStringEvaluator) (flags string, hasFlags bool, known bool) {
 	if len(args.Nodes) < 2 {
 		return "", false, true
 	}
@@ -286,7 +293,7 @@ func readFlagsArg(args *ast.NodeList, eval *staticeval.StaticStringEvaluator) (f
 	}
 	// Any expression that statically evaluates to a string — this covers
 	// `"u"`, `` `u` ``, `"u" + ""`, `String.raw\`u\``, and `const F = "u"; ...F`.
-	if value, ok := eval.Eval(node); ok {
+	if value, ok := getEval().Eval(node); ok {
 		return value, true, true
 	}
 	return "", true, false

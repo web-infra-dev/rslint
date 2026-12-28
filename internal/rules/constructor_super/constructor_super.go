@@ -1,10 +1,13 @@
 package constructor_super
 
 import (
+	"sort"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"sort"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 func buildMissingAll() rule.RuleMessage {
@@ -67,6 +70,13 @@ func isPossibleConstructor(node *ast.Node) bool {
 var ConstructorSuperRule = rule.Rule{
 	Name: "constructor-super", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		var truth *staticeval.StaticStringEvaluator
+		getTruth := func() *staticeval.StaticStringEvaluator {
+			if truth == nil {
+				truth = rulectx.WithoutScope(ctx)
+			}
+			return truth
+		}
 		return rule.RuleListeners{ast.KindConstructor: func(n *ast.Node) {
 			if n.Body() == nil || n.Parent == nil {
 				return
@@ -75,7 +85,12 @@ var ConstructorSuperRule = rule.Rule{
 			if base == nil && n.Body().SubtreeFacts()&ast.SubtreeContainsLexicalSuper == 0 {
 				return
 			}
-			a := analyzer{possible: isPossibleConstructor(base), instanceElements: hasInstanceElements(n.Parent)}
+			a := analyzer{
+				possible:         isPossibleConstructor(base),
+				instanceElements: hasInstanceElements(n.Parent),
+				truth:            truth,
+				getTruth:         getTruth,
+			}
 			state := uncalled
 			for _, param := range n.Parameters() {
 				state = a.bindingDefault(param.Name(), param.Initializer(), state, true)

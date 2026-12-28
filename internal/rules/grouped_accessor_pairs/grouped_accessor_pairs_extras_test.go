@@ -3,7 +3,11 @@ package grouped_accessor_pairs
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -265,4 +269,29 @@ func TestGroupedAccessorPairsExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestGroupedAccessorPairsListenerGate(t *testing.T) {
+	t.Parallel()
+
+	runListeners := func(code string) rule.RuleListeners {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/gate.ts",
+			PathKey:  "/gate.ts",
+		}, code, core.ScriptKindTS)
+		return GroupedAccessorPairsRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	}
+
+	if got := runListeners(`const o = { a: 1 };`); len(got) != 0 {
+		t.Fatalf("without get/set: expected 0 listeners, got %d", len(got))
+	}
+	if got := runListeners(`const o = { get a() { return 1; } };`); len(got) != 0 {
+		t.Fatalf("with only get: expected 0 listeners, got %d", len(got))
+	}
+	if got := runListeners(`const o = { set a(v) {} };`); len(got) != 0 {
+		t.Fatalf("with only set: expected 0 listeners, got %d", len(got))
+	}
+	if got := runListeners(`const o = { get a() { return 1; }, set a(v) {} };`); len(got) == 0 {
+		t.Fatal("with both get and set: expected listeners to be registered")
+	}
 }

@@ -233,6 +233,35 @@ func TestArrowBodyStyleExtras(t *testing.T) {
 				Options: asNeeded,
 				Errors:  []rule_tester.InvalidTestCaseError{{Line: 1, Column: 15, MessageId: "unexpectedSingleBlock"}},
 			},
+			// Comment before `return` triggers the comment arm via the first range.
+			{
+				Code:    "var f = () => { /* c */ return x; };",
+				Output:  []string{"var f = () =>  /* c */  x ;"},
+				Options: asNeeded,
+				Errors:  []rule_tester.InvalidTestCaseError{{Line: 1, Column: 15, MessageId: "unexpectedSingleBlock"}},
+			},
+			// Comment after value without semicolon triggers the comment arm via the second range.
+			{
+				Code:    "var f = () => { return x /* t */ };",
+				Output:  []string{"var f = () =>   x /* t */ ;"},
+				Options: asNeeded,
+				Errors:  []rule_tester.InvalidTestCaseError{{Line: 1, Column: 15, MessageId: "unexpectedSingleBlock"}},
+			},
+			// Comment inside the returned expression (outside both boundary gaps)
+			// takes the direct collapse path while keeping the comment intact.
+			{
+				Code:    "var f = () => { return a + /* mid */ b; };",
+				Output:  []string{"var f = () => a + /* mid */ b;"},
+				Options: asNeeded,
+				Errors:  []rule_tester.InvalidTestCaseError{{Line: 1, Column: 15, MessageId: "unexpectedSingleBlock"}},
+			},
+			// Comment-like text inside a returned string literal is not a comment.
+			{
+				Code:    `var f = () => { return "/* not a comment */"; };`,
+				Output:  []string{`var f = () => "/* not a comment */";`},
+				Options: asNeeded,
+				Errors:  []rule_tester.InvalidTestCaseError{{Line: 1, Column: 15, MessageId: "unexpectedSingleBlock"}},
+			},
 			// ---- tsgo↔ESTree: destructuring-assignment target ----
 			// `({b} = a)` — tsgo parses the LHS as an ObjectLiteralExpression, but
 			// ESTree models it as an ObjectPattern, so the forced parens must be
@@ -379,6 +408,57 @@ func TestArrowBodyStyleEditDemand(t *testing.T) {
 					t.Fatal("autofix-only rule materialized suggestions")
 				}
 			}
+		})
+	}
+}
+
+func TestArrowBodyStyleGateAndRecoveredParensNoPanic(t *testing.T) {
+	t.Parallel()
+
+	noArrowSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-arrow.ts",
+		PathKey:  "/no-arrow.ts",
+	}, "function f(x: number) { return x + 1; }", core.ScriptKindTS)
+	if listeners := ArrowBodyStyleRule.Run(rule.RuleContext{SourceFile: noArrowSF}, nil); len(listeners) != 0 {
+		t.Fatalf("without '=>': expected 0 listeners, got %d", len(listeners))
+	}
+
+	requireReturn := []any{"as-needed", map[string]any{"requireReturnForObjectLiteral": true}}
+	for _, tc := range []struct {
+		name string
+		code string
+		opts []any
+	}{
+		{name: "empty parens in return", code: "const f = () => { return (); };", opts: requireReturn},
+		{name: "empty parens expression body", code: "const f = () => ();", opts: []any{"always"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/recovered.ts",
+				PathKey:  "/recovered.ts",
+			}, tc.code, core.ScriptKindTS)
+			comments := ruleruntime.NewCommentStore(sf)
+			ctx := rule.RuleContext{
+				SourceFile:     sf,
+				Comments:       comments,
+				DisableManager: ruleruntime.NewDisableManager(sf, comments),
+			}.WithDiagnosticConsumer(ArrowBodyStyleRule.Name, rule.SeverityError, rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(rule.RuleDiagnostic) {},
+			})
+			listeners := ArrowBodyStyleRule.Run(ctx, tc.opts)
+			var walk func(*ast.Node)
+			walk = func(n *ast.Node) {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				n.ForEachChild(func(child *ast.Node) bool {
+					walk(child)
+					return false
+				})
+			}
+			walk(sf.AsNode())
 		})
 	}
 }

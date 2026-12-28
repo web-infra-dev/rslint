@@ -173,34 +173,6 @@ func reportPropertyDescriptor(ctx rule.RuleContext, node *ast.Node, missingKind 
 	})
 }
 
-// isPropertyDescriptor reports whether an ObjectLiteralExpression sits in a
-// position that makes it a property descriptor.
-//
-// Recognized shapes:
-//   - `Object.defineProperty(obj, key, <here>)`
-//   - `Reflect.defineProperty(obj, key, <here>)`
-//   - `Object.defineProperties(obj, { foo: <here> })`
-//   - `Object.create(proto,           { foo: <here> })`
-func isPropertyDescriptor(node *ast.Node) bool {
-	if utils.IsArgumentOfSpecificCall(node, 2, "Object", "defineProperty") ||
-		utils.IsArgumentOfSpecificCall(node, 2, "Reflect", "defineProperty") {
-		return true
-	}
-	// Inner `{get/set: ...}` of a descriptor map: walk up to the outer
-	// ObjectLiteralExpression and check if IT is the arg[1] of create /
-	// defineProperties.
-	parent := node.Parent
-	if parent == nil || parent.Kind != ast.KindPropertyAssignment {
-		return false
-	}
-	grandparent := parent.Parent
-	if grandparent == nil || grandparent.Kind != ast.KindObjectLiteralExpression {
-		return false
-	}
-	return utils.IsArgumentOfSpecificCall(grandparent, 1, "Object", "create") ||
-		utils.IsArgumentOfSpecificCall(grandparent, 1, "Object", "defineProperties")
-}
-
 // checkObjectLiteral collects accessor properties and checks pairs.
 func checkObjectLiteral(ctx rule.RuleContext, node *ast.Node, opts Options) {
 	obj := node.AsObjectLiteralExpression()
@@ -225,7 +197,7 @@ func checkDescriptorObject(ctx rule.RuleContext, node *ast.Node, opts Options) {
 	if obj == nil || obj.Properties == nil {
 		return
 	}
-	names := map[string]bool{}
+	var hasGet, hasSet bool
 	for _, p := range obj.Properties.Nodes {
 		switch p.Kind {
 		case ast.KindPropertyAssignment,
@@ -239,10 +211,16 @@ func checkDescriptorObject(ctx rule.RuleContext, node *ast.Node, opts Options) {
 		if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 			continue
 		}
-		names[nameNode.AsIdentifier().Text] = true
+		switch nameNode.AsIdentifier().Text {
+		case "get":
+			hasGet = true
+		case "set":
+			hasSet = true
+		}
+		if hasGet && hasSet {
+			return
+		}
 	}
-	hasGet := names["get"]
-	hasSet := names["set"]
 	if opts.SetWithoutGet && hasSet && !hasGet {
 		reportPropertyDescriptor(ctx, node, "Getter")
 	}
@@ -263,43 +241,61 @@ func checkTypeMembers(ctx rule.RuleContext, members []*ast.Node, opts Options) {
 	checkList(ctx, members, opts, containerType, false)
 }
 
+func buildAccessorPairsListeners(ctx rule.RuleContext, opts Options) rule.RuleListeners {
+	mayHaveDescriptor := accessor.MayHavePropertyDescriptorCall(ctx.SourceFile)
+
+	listeners := rule.RuleListeners{
+		ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			checkObjectLiteral(ctx, node, opts)
+			if mayHaveDescriptor && accessor.IsPropertyDescriptor(ctx, node, false) {
+				checkDescriptorObject(ctx, node, opts)
+			}
+		},
+	}
+
+	if opts.EnforceForClassMembers {
+		listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
+			checkClassBody(ctx, node, opts)
+		}
+		listeners[ast.KindClassExpression] = func(node *ast.Node) {
+			checkClassBody(ctx, node, opts)
+		}
+	}
+
+	if opts.EnforceForTSTypes {
+		listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
+			checkTypeMembers(ctx, node.Members(), opts)
+		}
+		listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
+			checkTypeMembers(ctx, node.Members(), opts)
+		}
+	}
+
+	return listeners
+}
+
 // https://eslint.org/docs/latest/rules/accessor-pairs
 var AccessorPairsRule = rule.Rule{
 	Name:   "accessor-pairs",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		if !opts.SetWithoutGet && !opts.GetWithoutSet {
-			return rule.RuleListeners{}
-		}
-
-		listeners := rule.RuleListeners{
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				checkObjectLiteral(ctx, node, opts)
-				if isPropertyDescriptor(node) {
-					checkDescriptorObject(ctx, node, opts)
-				}
-			},
-		}
-
-		if opts.EnforceForClassMembers {
-			listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
-				checkClassBody(ctx, node, opts)
+		switch {
+		case opts.SetWithoutGet && opts.GetWithoutSet:
+			if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "set", "get") {
+				return nil
 			}
-			listeners[ast.KindClassExpression] = func(node *ast.Node) {
-				checkClassBody(ctx, node, opts)
+		case opts.SetWithoutGet:
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "set") {
+				return nil
 			}
+		case opts.GetWithoutSet:
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") {
+				return nil
+			}
+		default:
+			return nil
 		}
-
-		if opts.EnforceForTSTypes {
-			listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
-				checkTypeMembers(ctx, node.Members(), opts)
-			}
-			listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
-				checkTypeMembers(ctx, node.Members(), opts)
-			}
-		}
-
-		return listeners
+		return buildAccessorPairsListeners(ctx, opts)
 	},
 }

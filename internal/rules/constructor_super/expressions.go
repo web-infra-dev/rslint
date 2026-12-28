@@ -3,7 +3,6 @@ package constructor_super
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 func (a *analyzer) expression(n *ast.Node, s paths) paths {
@@ -172,7 +171,7 @@ func (a *analyzer) staticInitialization(n *ast.Node, s paths) paths {
 	if n == nil {
 		return s
 	}
-	local := analyzer{possible: true}
+	local := analyzer{possible: true, truth: a.truth, getTruth: a.getTruth}
 	out, implicit := local.capture(n, uncalled)
 	if out.thrown|implicit != 0 {
 		a.mayThrow(s)
@@ -404,10 +403,7 @@ func (a *analyzer) truthy(n *ast.Node) (bool, bool) {
 	if n.Kind == ast.KindFalseKeyword || n.Kind == ast.KindNullKeyword || n.Kind == ast.KindVoidExpression {
 		return false, true
 	}
-	if a.truth == nil {
-		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
-	}
-	return a.truth.EvalControlFlowTruthiness(n)
+	return a.truthEvaluator().EvalControlFlowTruthiness(n)
 }
 func (a *analyzer) nullish(n *ast.Node) (bool, bool) {
 	fact := valueFact(n)
@@ -423,8 +419,5 @@ func (a *analyzer) nullish(n *ast.Node) (bool, bool) {
 	if n == nil {
 		return false, false
 	}
-	if a.truth == nil {
-		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
-	}
-	return a.truth.EvalControlFlowNullish(n)
+	return a.truthEvaluator().EvalControlFlowNullish(n)
 }

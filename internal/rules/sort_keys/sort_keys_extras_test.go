@@ -16,7 +16,11 @@ package sort_keys
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -381,4 +385,45 @@ func TestSortKeysExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestSortKeysRecoveredEmptyComputedKeyNoPanic(t *testing.T) {
+	t.Parallel()
+
+	runRecovered := func(code string) []rule.RuleDiagnostic {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/recovered.ts",
+			PathKey:  "/recovered.ts",
+		}, code, core.ScriptKindTS)
+		var diagnostics []rule.RuleDiagnostic
+		ctx := rule.RuleContext{SourceFile: sf}.WithReporter(SortKeysRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, d)
+		})
+		listeners := SortKeysRule.Run(ctx, nil)
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+		}
+		walk(sf.AsNode())
+		return diagnostics
+	}
+
+	if diags := runRecovered(`const obj = { []: 1 };`); len(diags) != 0 {
+		t.Fatalf("empty computed key diagnostics = %d, want 0", len(diags))
+	}
+	if diags := runRecovered(`const obj = { [()]: 1 };`); len(diags) != 0 {
+		t.Fatalf("empty parenthesized computed key diagnostics = %d, want 0", len(diags))
+	}
+	if diags := runRecovered(`const obj = { b: 1, []: 2, a: 3 };`); len(diags) != 1 || diags[0].Message.Id != "sortKeys" {
+		t.Fatalf("out-of-order around empty computed key diagnostics = %#v, want 1 sortKeys", diags)
+	}
 }

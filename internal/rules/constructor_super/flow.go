@@ -72,7 +72,19 @@ type analyzer struct {
 	reports                    map[*ast.Node]rule.RuleMessage
 	statementsCache            map[statementKey]statementResult
 	truth                      *staticeval.StaticStringEvaluator
+	getTruth                   func() *staticeval.StaticStringEvaluator
 	exceptions                 *paths
+}
+
+func (a *analyzer) truthEvaluator() *staticeval.StaticStringEvaluator {
+	if a.truth == nil {
+		if a.getTruth != nil {
+			a.truth = a.getTruth()
+		} else {
+			a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
+		}
+	}
+	return a.truth
 }
 
 func (a *analyzer) mayThrow(s paths) {

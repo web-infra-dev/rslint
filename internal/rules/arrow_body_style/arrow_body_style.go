@@ -2,6 +2,7 @@ package arrow_body_style
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -164,7 +165,7 @@ func positionsOnSameLine(sourceFile *ast.SourceFile, left int, right int) bool {
 }
 
 func buildBlockBodyFixes(
-	sourceFile *ast.SourceFile,
+	ctx rule.RuleContext,
 	text string,
 	arrowNode *ast.Node,
 	body *ast.Node,
@@ -181,6 +182,7 @@ func buildBlockBodyFixes(
 		return nil
 	}
 
+	sourceFile := ctx.SourceFile
 	argument := ast.SkipParentheses(returnExpression)
 	braceOpenStart := blockRange.Pos()
 	braceCloseEnd := blockRange.End()
@@ -198,19 +200,10 @@ func buildBlockBodyFixes(
 	}
 
 	// commentsExistBetween(openingBrace, firstValueToken) ||
-	// commentsExistBetween(lastValueToken, closingBrace). ForEachComment
-	// walks every token's trivia, so it catches a comment sitting after
-	// the `return` keyword too (which a position-anchored scan misses).
-	commentsExist := false
-	utils.ForEachComment(body, func(comment *ast.CommentRange) {
-		if commentsExist {
-			return
-		}
-		if (comment.Pos() >= braceOpenStart+1 && comment.End() <= firstValueStart) ||
-			(comment.Pos() >= lastValueEnd && comment.End() <= braceCloseStart) {
-			commentsExist = true
-		}
-	}, sourceFile)
+	// commentsExistBetween(lastValueToken, closingBrace).
+	comments := ctx.Comments.All()
+	commentsExist := utils.HasCommentInSpan(comments, braceOpenStart+1, firstValueStart) ||
+		utils.HasCommentInSpan(comments, lastValueEnd, braceCloseStart)
 
 	var fixes []rule.RuleFix
 	if commentsExist {
@@ -227,7 +220,8 @@ func buildBlockBodyFixes(
 		)
 	}
 
-	isSequence := argument.Kind == ast.KindBinaryExpression &&
+	isSequence := argument != nil &&
+		argument.Kind == ast.KindBinaryExpression &&
 		argument.AsBinaryExpression() != nil &&
 		argument.AsBinaryExpression().OperatorToken != nil &&
 		argument.AsBinaryExpression().OperatorToken.Kind == ast.KindCommaToken
@@ -247,142 +241,152 @@ func buildBlockBodyFixes(
 	return fixes
 }
 
+func buildArrowBodyStyleListeners(ctx rule.RuleContext, o options) rule.RuleListeners {
+	sf := ctx.SourceFile
+	text := sf.Text()
+	always := o.style == styleAlways
+	asNeeded := o.style == styleAsNeeded
+	never := o.style == styleNever
+
+	validate := func(node *ast.Node) {
+		arrow := node.AsArrowFunction()
+		if arrow == nil || arrow.Body == nil {
+			return
+		}
+		body := arrow.Body
+
+		if body.Kind == ast.KindBlock {
+			block := body.AsBlock()
+			var stmts []*ast.Node
+			if block != nil && block.Statements != nil {
+				stmts = block.Statements.Nodes
+			}
+			blockRange := utils.TrimNodeTextRange(sf, body)
+
+			if len(stmts) != 1 && !never {
+				return
+			}
+
+			var firstStmt *ast.Node
+			if len(stmts) >= 1 {
+				firstStmt = stmts[0]
+			}
+
+			// as-needed + requireReturnForObjectLiteral: a `return {obj}`
+			// keeps its braces, so do not report it.
+			if asNeeded && o.requireReturnForObjectLiteral && firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement {
+				if ret := firstStmt.AsReturnStatement(); ret.Expression != nil {
+					if expr := ast.SkipParentheses(ret.Expression); expr != nil && expr.Kind == ast.KindObjectLiteralExpression {
+						return
+					}
+				}
+			}
+
+			blockReportable := never || (asNeeded && firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement)
+			if !blockReportable {
+				return
+			}
+
+			var retExpr *ast.Node
+			if firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement {
+				retExpr = firstStmt.AsReturnStatement().Expression
+			}
+
+			// Determine the messageId, mirroring upstream's branch order.
+			var msg rule.RuleMessage
+			switch {
+			case len(stmts) == 0:
+				msg = msgUnexpectedEmptyBlock()
+			case len(stmts) > 1 || firstStmt.Kind != ast.KindReturnStatement:
+				msg = msgUnexpectedOtherBlock()
+			case retExpr == nil:
+				msg = msgUnexpectedSingleBlock()
+			default:
+				fvs := scanner.SkipTrivia(text, retExpr.Pos())
+				if fvs < len(text) && text[fvs] == '{' {
+					msg = msgUnexpectedObjectBlock()
+				} else {
+					msg = msgUnexpectedSingleBlock()
+				}
+			}
+
+			ctx.ReportRangeWithDeferredFixes(blockRange, msg, func() []rule.RuleFix {
+				return buildBlockBodyFixes(ctx, text, node, body, blockRange, len(stmts), firstStmt, retExpr)
+			})
+			return
+		}
+
+		// Expression body.
+		argument := ast.SkipParentheses(body)
+		if argument == nil {
+			return
+		}
+		exprReportable := always || (asNeeded && o.requireReturnForObjectLiteral && argument.Kind == ast.KindObjectLiteralExpression)
+		if !exprReportable {
+			return
+		}
+		reportRange := utils.TrimNodeTextRange(sf, argument)
+
+		arrowToken := arrow.EqualsGreaterThanToken
+		if arrowToken == nil {
+			ctx.ReportRange(reportRange, msgExpectedBlock())
+			return
+		}
+		ctx.ReportRangeWithDeferredFixes(reportRange, msgExpectedBlock(), func() []rule.RuleFix {
+			firstTokenStart := scanner.SkipTrivia(text, arrowToken.End())
+			nodeEnd := utils.TrimNodeTextRange(sf, node).End()
+			var fixes []rule.RuleFix
+			handled := false
+			if firstTokenStart < len(text) && text[firstTokenStart] == '(' {
+				braceStart := scanner.SkipTrivia(text, firstTokenStart+1)
+				if braceStart < len(text) && text[braceStart] == '{' {
+					objectNode := ast.GetNodeAtPosition(sf, braceStart, false)
+					// A `({a} = b)`-style destructuring target parses as an
+					// ObjectLiteralExpression in tsgo but is an ObjectPattern in
+					// ESTree, so exclude assignment targets to match ESLint (which
+					// keeps the forced parens via its else branch).
+					if objectNode != nil && objectNode.Kind == ast.KindObjectLiteralExpression && !ast.IsAssignmentTarget(objectNode) {
+						if closeParenStart, closeParenEnd, ok := findClosingParenRange(objectNode, sf); ok {
+							openParenStart := firstTokenStart
+							openParenEnd := firstTokenStart + 1
+							if positionsOnSameLine(sf, openParenStart, braceStart) {
+								fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(openParenStart, openParenEnd), "{return "))
+							} else {
+								// Different lines: keep the `return ` next to the
+								// object so ASI does not split the statement.
+								fixes = append(fixes,
+									rule.RuleFixReplaceRange(core.NewTextRange(openParenStart, openParenEnd), "{"),
+									insertFix(braceStart, "return "),
+								)
+							}
+							fixes = append(fixes, removeFix(closeParenStart, closeParenEnd), insertFix(nodeEnd, "}"))
+							handled = true
+						}
+					}
+				}
+			}
+			if !handled {
+				fixes = append(fixes,
+					insertFix(firstTokenStart, "{return "),
+					insertFix(nodeEnd, "}"),
+				)
+			}
+			return fixes
+		})
+	}
+
+	return rule.RuleListeners{
+		ast.KindArrowFunction: validate,
+	}
+}
+
 var ArrowBodyStyleRule = rule.Rule{
 	Name:   "arrow-body-style",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, opts []any) rule.RuleListeners {
-		o := parseOptions(opts)
-		always := o.style == styleAlways
-		asNeeded := o.style == styleAsNeeded
-		never := o.style == styleNever
-		sf := ctx.SourceFile
-		text := sf.Text()
-
-		validate := func(node *ast.Node) {
-			arrow := node.AsArrowFunction()
-			if arrow == nil || arrow.Body == nil {
-				return
-			}
-			body := arrow.Body
-
-			if body.Kind == ast.KindBlock {
-				block := body.AsBlock()
-				var stmts []*ast.Node
-				if block != nil && block.Statements != nil {
-					stmts = block.Statements.Nodes
-				}
-				blockRange := utils.TrimNodeTextRange(sf, body)
-
-				if len(stmts) != 1 && !never {
-					return
-				}
-
-				var firstStmt *ast.Node
-				if len(stmts) >= 1 {
-					firstStmt = stmts[0]
-				}
-
-				// as-needed + requireReturnForObjectLiteral: a `return {obj}`
-				// keeps its braces, so do not report it.
-				if asNeeded && o.requireReturnForObjectLiteral && firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement {
-					if ret := firstStmt.AsReturnStatement(); ret.Expression != nil &&
-						ast.SkipParentheses(ret.Expression).Kind == ast.KindObjectLiteralExpression {
-						return
-					}
-				}
-
-				blockReportable := never || (asNeeded && firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement)
-				if !blockReportable {
-					return
-				}
-
-				var retExpr *ast.Node
-				if firstStmt != nil && firstStmt.Kind == ast.KindReturnStatement {
-					retExpr = firstStmt.AsReturnStatement().Expression
-				}
-
-				// Determine the messageId, mirroring upstream's branch order.
-				var msg rule.RuleMessage
-				switch {
-				case len(stmts) == 0:
-					msg = msgUnexpectedEmptyBlock()
-				case len(stmts) > 1 || firstStmt.Kind != ast.KindReturnStatement:
-					msg = msgUnexpectedOtherBlock()
-				case retExpr == nil:
-					msg = msgUnexpectedSingleBlock()
-				default:
-					fvs := scanner.SkipTrivia(text, retExpr.Pos())
-					if fvs < len(text) && text[fvs] == '{' {
-						msg = msgUnexpectedObjectBlock()
-					} else {
-						msg = msgUnexpectedSingleBlock()
-					}
-				}
-
-				ctx.ReportRangeWithDeferredFixes(blockRange, msg, func() []rule.RuleFix {
-					return buildBlockBodyFixes(sf, text, node, body, blockRange, len(stmts), firstStmt, retExpr)
-				})
-				return
-			}
-
-			// Expression body.
-			argument := ast.SkipParentheses(body)
-			exprReportable := always || (asNeeded && o.requireReturnForObjectLiteral && argument.Kind == ast.KindObjectLiteralExpression)
-			if !exprReportable {
-				return
-			}
-			reportRange := utils.TrimNodeTextRange(sf, argument)
-
-			arrowToken := arrow.EqualsGreaterThanToken
-			if arrowToken == nil {
-				ctx.ReportRange(reportRange, msgExpectedBlock())
-				return
-			}
-			ctx.ReportRangeWithDeferredFixes(reportRange, msgExpectedBlock(), func() []rule.RuleFix {
-				firstTokenStart := scanner.SkipTrivia(text, arrowToken.End())
-				nodeEnd := utils.TrimNodeTextRange(sf, node).End()
-				var fixes []rule.RuleFix
-				handled := false
-				if firstTokenStart < len(text) && text[firstTokenStart] == '(' {
-					braceStart := scanner.SkipTrivia(text, firstTokenStart+1)
-					if braceStart < len(text) && text[braceStart] == '{' {
-						objectNode := ast.GetNodeAtPosition(sf, braceStart, false)
-						// A `({a} = b)`-style destructuring target parses as an
-						// ObjectLiteralExpression in tsgo but is an ObjectPattern in
-						// ESTree, so exclude assignment targets to match ESLint (which
-						// keeps the forced parens via its else branch).
-						if objectNode != nil && objectNode.Kind == ast.KindObjectLiteralExpression && !ast.IsAssignmentTarget(objectNode) {
-							if closeParenStart, closeParenEnd, ok := findClosingParenRange(objectNode, sf); ok {
-								openParenStart := firstTokenStart
-								openParenEnd := firstTokenStart + 1
-								if positionsOnSameLine(sf, openParenStart, braceStart) {
-									fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(openParenStart, openParenEnd), "{return "))
-								} else {
-									// Different lines: keep the `return ` next to the
-									// object so ASI does not split the statement.
-									fixes = append(fixes,
-										rule.RuleFixReplaceRange(core.NewTextRange(openParenStart, openParenEnd), "{"),
-										insertFix(braceStart, "return "),
-									)
-								}
-								fixes = append(fixes, removeFix(closeParenStart, closeParenEnd), insertFix(nodeEnd, "}"))
-								handled = true
-							}
-						}
-					}
-				}
-				if !handled {
-					fixes = append(fixes,
-						insertFix(firstTokenStart, "{return "),
-						insertFix(nodeEnd, "}"),
-					)
-				}
-				return fixes
-			})
+		if !strings.Contains(ctx.SourceFile.Text(), "=>") {
+			return nil
 		}
-
-		return rule.RuleListeners{
-			ast.KindArrowFunction: validate,
-		}
+		return buildArrowBodyStyleListeners(ctx, parseOptions(opts))
 	},
 }

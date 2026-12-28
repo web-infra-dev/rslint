@@ -1,8 +1,6 @@
 package no_dupe_else_if
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -82,7 +80,11 @@ var NoDupeElseIfRule = rule.Rule{
 					}
 
 					if anyEmpty {
-						ctx.ReportNode(ast.SkipParentheses(test), rule.RuleMessage{
+						reportNode := ast.SkipParentheses(test)
+						if reportNode == nil {
+							reportNode = test
+						}
+						ctx.ReportNode(reportNode, rule.RuleMessage{
 							Id:          "unexpected",
 							Description: "This branch can never execute. Its condition is a duplicate or covered by previous conditions in the if-else-if chain.",
 						})
@@ -121,7 +123,7 @@ func splitByLogicalOp(node *ast.Node, op ast.Kind) []*ast.Node {
 		return nil
 	}
 	inner := ast.SkipParentheses(node)
-	if inner.Kind == ast.KindBinaryExpression {
+	if inner != nil && inner.Kind == ast.KindBinaryExpression {
 		bin := inner.AsBinaryExpression()
 		if bin != nil && bin.OperatorToken != nil && bin.OperatorToken.Kind == op {
 			return append(splitByLogicalOp(bin.Left, op), splitByLogicalOp(bin.Right, op)...)
@@ -133,6 +135,9 @@ func splitByLogicalOp(node *ast.Node, op ast.Kind) []*ast.Node {
 // isLogicalOp reports whether `node` (ignoring outer parentheses) is a binary
 // expression with the given logical operator.
 func isLogicalOp(node *ast.Node, op ast.Kind) bool {
+	if node == nil {
+		return false
+	}
 	inner := ast.SkipParentheses(node)
 	if inner == nil || inner.Kind != ast.KindBinaryExpression {
 		return false
@@ -144,8 +149,14 @@ func isLogicalOp(node *ast.Node, op ast.Kind) bool {
 // nodesEqual mirrors ESLint's recursive `equal`: `||` and `&&` are treated as
 // commutative at any depth; everything else falls back to token equality.
 func nodesEqual(a, b *ast.Node, sf *ast.SourceFile) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
 	ua := ast.SkipParentheses(a)
 	ub := ast.SkipParentheses(b)
+	if ua == nil || ub == nil {
+		return ua == ub
+	}
 	if ua.Kind != ub.Kind {
 		return false
 	}
@@ -160,7 +171,7 @@ func nodesEqual(a, b *ast.Node, sf *ast.SourceFile) bool {
 				(nodesEqual(ba.Left, bb.Right, sf) && nodesEqual(ba.Right, bb.Left, sf))
 		}
 	}
-	return tokenSignature(sf, ua) == tokenSignature(sf, ub)
+	return utils.HasSameTokens(sf, ua, ub)
 }
 
 // andSetIsSubset reports whether every element of `sub` has a structurally
@@ -179,31 +190,4 @@ func andSetIsSubset(sub, super []*ast.Node, sf *ast.SourceFile) bool {
 		}
 	}
 	return true
-}
-
-// tokenSignature produces a canonical whitespace-delimited token string used
-// for structural equality of leaf expressions. Matches ESLint's equalTokens
-// approach of comparing token streams, ignoring trivia.
-func tokenSignature(sf *ast.SourceFile, expr *ast.Node) string {
-	src := sf.Text()
-	if ast.IsTokenKind(expr.Kind) {
-		r := utils.TrimNodeTextRange(sf, expr)
-		if r.Pos() < r.End() {
-			return src[r.Pos():r.End()]
-		}
-		return ""
-	}
-	var b strings.Builder
-	first := true
-	utils.ForEachToken(expr, func(token *ast.Node) {
-		r := utils.TrimNodeTextRange(sf, token)
-		if r.Pos() < r.End() {
-			if !first {
-				b.WriteByte(' ')
-			}
-			b.WriteString(src[r.Pos():r.End()])
-			first = false
-		}
-	}, sf)
-	return b.String()
 }
