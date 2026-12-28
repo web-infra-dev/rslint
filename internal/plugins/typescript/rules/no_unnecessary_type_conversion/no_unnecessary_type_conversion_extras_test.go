@@ -13,7 +13,9 @@
 package no_unnecessary_type_conversion
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1309,5 +1311,92 @@ func TestNoUnnecessaryTypeConversionEditDemand(t *testing.T) {
 			diagnostics[rule.EditDemandAutofix][index].Suggestions != nil {
 			t.Errorf("diagnostic %d attached suggestions without suggestion demand", index)
 		}
+	}
+}
+
+func TestNoUnnecessaryTypeConversionShadowAndSpreadExtras(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryTypeConversionRule, []rule_tester.ValidTestCase{
+		{Code: `const Boolean = (x: boolean) => x; Boolean(true); export {};`},
+		{Code: `const Number = (x: number) => x; Number(1); export {};`},
+		{Code: `const BigInt = (x: bigint) => x; BigInt(1n); export {};`},
+		{Code: `declare const bools: boolean[]; Boolean(...bools);`},
+		{Code: `declare const val: number; Boolean(val); String(val); BigInt(val);`},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code: `Boolean(true);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `true;`},
+					{MessageId: "suggestSatisfies", Output: `true satisfies boolean;`},
+				},
+			}},
+		},
+		{
+			Code: `Number(1);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `1;`},
+					{MessageId: "suggestSatisfies", Output: `1 satisfies number;`},
+				},
+			}},
+		},
+		{
+			Code: `BigInt(1n);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `1n;`},
+					{MessageId: "suggestSatisfies", Output: `1n satisfies bigint;`},
+				},
+			}},
+		},
+	})
+}
+
+func BenchmarkNoUnnecessaryTypeConversionHot(b *testing.B) {
+	var sb strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&sb, "const v%d = %d;\n", i, i)
+	}
+	sb.WriteString("function convert(n: number, s: string, o: object) {\n")
+	for i := range 100 {
+		fmt.Fprintf(&sb, "  const a%d = Boolean(o); const b%d = String(n); const c%d = Number(s); const d%d = BigInt(n);\n", i, i, i, i)
+	}
+	sb.WriteString("  return [a0, b0, c0, d0];\n}\n")
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	lintProg := lintprogram.NewFromCompiler(prog)
+	fileName := sourceFile.FileName().AsString()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintProg,
+			File:        fileName,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoUnnecessaryTypeConversionRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoUnnecessaryTypeConversionRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
+		})
 	}
 }

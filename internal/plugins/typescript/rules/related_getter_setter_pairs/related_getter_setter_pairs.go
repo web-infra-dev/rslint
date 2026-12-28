@@ -29,12 +29,12 @@ var RelatedGetterSetterPairsRule = rule.CreateRule(rule.Rule{
 		}
 		checkMembers := func(node *ast.Node) {
 			members := node.Members()
-			if members == nil {
+			if len(members) < 2 {
 				return
 			}
 
-			getAccessors := map[string]*ast.GetAccessorDeclaration{}
-			setAccessors := map[string]*ast.SetAccessorDeclaration{}
+			var getAccessors map[string]*ast.GetAccessorDeclaration
+			var setAccessors map[string]*ast.SetAccessorDeclaration
 
 			for _, member := range members {
 				if ast.IsGetAccessorDeclaration(member) {
@@ -46,17 +46,23 @@ var RelatedGetterSetterPairsRule = rule.CreateRule(rule.Rule{
 					if setAccessor, found := setAccessors[name]; found {
 						checkAccessorsPair(m, setAccessor)
 					} else {
+						if getAccessors == nil {
+							getAccessors = make(map[string]*ast.GetAccessorDeclaration, 2)
+						}
 						getAccessors[name] = m
 					}
 				} else if ast.IsSetAccessorDeclaration(member) {
 					m := member.AsSetAccessorDeclaration()
-					if len(m.Parameters.Nodes) != 1 {
+					if m.Parameters == nil || len(m.Parameters.Nodes) != 1 {
 						continue
 					}
 					name, _ := utils.GetNameFromMember(ctx.SourceFile, m.Name())
 					if getAccessor, found := getAccessors[name]; found {
 						checkAccessorsPair(getAccessor, m)
 					} else {
+						if setAccessors == nil {
+							setAccessors = make(map[string]*ast.SetAccessorDeclaration, 2)
+						}
 						setAccessors[name] = m
 					}
 				}

@@ -38,36 +38,52 @@ var noRequireImportsMessage = rule.RuleMessage{
 	Description: "A `require()` style import is forbidden.",
 }
 
-var NoRequireImportsRule = rule.CreateRule(rule.Rule{
-	Name:   "no-require-imports",
-	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var optsMap map[string]interface{}
-		if len(options) > 0 {
-			optsMap, _ = options[0].(map[string]interface{})
+type parsedOptions struct {
+	allowAsImport bool
+	allowPatterns []*esregexp.RegExp
+}
+
+func (o parsedOptions) isImportPathAllowed(importPath string) bool {
+	for _, pattern := range o.allowPatterns {
+		if pattern.TestOrTimeout(importPath) {
+			return true
 		}
-		allowAsImport, _ := optsMap["allowAsImport"].(bool)
-		var allowPatterns []*esregexp.RegExp
-		if allow, ok := optsMap["allow"].([]interface{}); ok {
+	}
+	return false
+}
+
+func getParsedOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		var opts parsedOptions
+		optsMap, _ := options[0].(map[string]any)
+		opts.allowAsImport, _ = optsMap["allowAsImport"].(bool)
+		if allow, ok := optsMap["allow"].([]any); ok {
 			for _, rawPattern := range allow {
 				pattern, ok := rawPattern.(string)
 				if !ok {
 					continue
 				}
 				if compiled, err := esregexp.Compile(pattern, "u"); err == nil {
-					allowPatterns = append(allowPatterns, compiled)
+					opts.allowPatterns = append(opts.allowPatterns, compiled)
 				}
 			}
+		}
+		return opts
+	})
+}
+
+var NoRequireImportsRule = rule.CreateRule(rule.Rule{
+	Name:   "no-require-imports",
+	Schema: rule.NewSchema(schemaJSON),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+			return nil
 		}
 
-		isImportPathAllowed := func(importPath string) bool {
-			for _, pattern := range allowPatterns {
-				if pattern.TestOrTimeout(importPath) {
-					return true
-				}
-			}
-			return false
-		}
+		opts := getParsedOptions(ctx, options)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -78,8 +94,8 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 				}
 
 				// Check if first argument matches allowed patterns
-				if len(callExpr.Arguments.Nodes) > 0 {
-					if argValue, ok := getStaticStringValue(callExpr.Arguments.Nodes[0]); ok && isImportPathAllowed(argValue) {
+				if len(opts.allowPatterns) > 0 && callExpr.Arguments != nil && len(callExpr.Arguments.Nodes) > 0 {
+					if argValue, ok := getStaticStringValue(callExpr.Arguments.Nodes[0]); ok && opts.isImportPathAllowed(argValue) {
 						return
 					}
 				}
@@ -95,17 +111,18 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 			},
 
 			ast.KindExternalModuleReference: func(node *ast.Node) {
-				extModRef := node.AsExternalModuleReference()
-
-				// Check if expression matches allowed patterns
-				if argValue, ok := getStaticStringValue(extModRef.Expression); ok && isImportPathAllowed(argValue) {
+				// Check if allowAsImport is true and parent is TSImportEqualsDeclaration
+				if opts.allowAsImport && node.Parent != nil &&
+					node.Parent.Kind == ast.KindImportEqualsDeclaration {
 					return
 				}
 
-				// Check if allowAsImport is true and parent is TSImportEqualsDeclaration
-				if allowAsImport && node.Parent != nil &&
-					node.Parent.Kind == ast.KindImportEqualsDeclaration {
-					return
+				// Check if expression matches allowed patterns
+				if len(opts.allowPatterns) > 0 {
+					extModRef := node.AsExternalModuleReference()
+					if argValue, ok := getStaticStringValue(extModRef.Expression); ok && opts.isImportPathAllowed(argValue) {
+						return
+					}
 				}
 
 				ctx.ReportNode(node, noRequireImportsMessage)

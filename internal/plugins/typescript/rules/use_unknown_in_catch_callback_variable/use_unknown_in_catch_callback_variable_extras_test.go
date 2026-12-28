@@ -1,9 +1,15 @@
 package use_unknown_in_catch_callback_variable
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -256,4 +262,115 @@ func TestUseUnknownInCatchCallbackVariableEmptyTupleRest(t *testing.T) {
 			}},
 		},
 	})
+}
+
+func TestUseUnknownInCatchCallbackVariableCallbackShapes(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UseUnknownInCatchCallbackVariableRule, []rule_tester.ValidTestCase{
+		// Conditional / logical / comma / parenthesized expressions with only valid or non-inline handlers.
+		{Code: `declare const cond: boolean; Promise.resolve().catch(cond ? () => {} : (e: unknown) => {});`},
+		{Code: `declare const cond: boolean; declare const h1: (e: any) => void; declare const h2: (e: any) => void; Promise.resolve().catch(cond ? h1 : h2);`},
+		{Code: `Promise.resolve().catch(((e: Error) => {}, (e: unknown) => {}));`},
+		{Code: `Promise.resolve().catch(((e: unknown) => {}));`},
+		{Code: `Promise.resolve().catch((e?: unknown) => {});`},
+		{Code: `Promise.resolve().catch((e: unknown = 1) => {});`},
+		{Code: `Promise.resolve().then(() => {}, function (this: void, e: unknown) {});`},
+		// Computed key with zero args or non-handler args.
+		{Code: `declare const obj: Record<string, (...a: any[]) => void>; declare const key: string; obj[key](); obj[key](1, 2);`},
+	}, []rule_tester.InvalidTestCase{
+		// Conditional with one valid unknown branch and one invalid Error branch.
+		{
+			Code: `declare const cond: boolean; Promise.resolve().catch(cond ? (e: unknown) => {} : (e: Error) => {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    83,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `declare const cond: boolean; Promise.resolve().catch(cond ? (e: unknown) => {} : (e: unknown) => {});`,
+				}},
+			}},
+		},
+		// Parenthesized inline arrow.
+		{
+			Code: `Promise.resolve().catch((((e: Error) => {})));`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    28,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((((e: unknown) => {})));`,
+				}},
+			}},
+		},
+		// Comma expression whose RHS is an inline handler.
+		{
+			Code: `Promise.resolve().catch((0, (e: Error) => {}));`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    30,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((0, (e: unknown) => {}));`,
+				}},
+			}},
+		},
+		// Rest parameter explicitly typed as `unknown` (not `[unknown]`) must still report.
+		{
+			Code: `Promise.resolve().catch((...args: unknown) => {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    26,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((...args: [unknown]) => {});`,
+				}},
+			}},
+		},
+	})
+}
+
+func BenchmarkUseUnknownInCatchCallbackVariableHot(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("declare const p: Promise<number>;\n")
+	sb.WriteString("declare const handler: (e: unknown) => void;\n")
+	sb.WriteString("declare const table: Record<string, (x: number) => void>;\n")
+	sb.WriteString("function run(key: string) {\n")
+	for i := range 100 {
+		fmt.Fprintf(&sb,
+			"  p.then(v => v + %d).catch(handler).catch(() => {}).catch((err: unknown) => { void err; });\n  table[key](%d);\n  p.then();\n",
+			i, i,
+		)
+	}
+	sb.WriteString("}\n")
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	lintProg := lintprogram.NewFromCompiler(prog)
+	fileName := sourceFile.FileName().AsString()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintProg,
+			File:        fileName,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     UseUnknownInCatchCallbackVariableRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return UseUnknownInCatchCallbackVariableRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
+		})
+	}
 }

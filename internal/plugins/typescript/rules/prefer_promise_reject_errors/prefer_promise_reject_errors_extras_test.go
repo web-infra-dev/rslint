@@ -1,10 +1,16 @@
 package prefer_promise_reject_errors
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -331,4 +337,125 @@ Promise.reject(err);
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 5, Column: 1}},
 		},
 	})
+}
+
+func TestPreferPromiseRejectErrorsNestedAndComputed(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferPromiseRejectErrorsRule, []rule_tester.ValidTestCase{
+		// Aliased reject parameter is not flagged (matches upstream).
+		{Code: `new Promise((resolve, reject) => { const alias = reject; alias(5); });`},
+		// Non-Promise nested constructor shadows outer reject parameter.
+		{Code: `
+class Custom {
+  constructor(fn: (a: unknown, b: (x: unknown) => void) => void) {}
+}
+new Promise((resolve, reject) => {
+  new Custom((a, reject) => {
+    reject(5);
+  });
+  resolve(1);
+});
+`},
+		// Non-reject computed and property accesses on Promise.
+		{Code: `Promise['resolve'](5);`},
+		{Code: `const key = 'resolve'; Promise[key](5);`},
+		{Code: `Promise.all([]);`},
+	}, []rule_tester.InvalidTestCase{
+		// Nested Promise executors calling both outer and inner reject functions.
+		{
+			Code: `
+new Promise((res1, rej1) => {
+  new Promise((res2, rej2) => {
+    rej1(5);
+    rej2(6);
+  });
+  rej1(7);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "rejectAnError", Line: 4, Column: 5},
+				{MessageId: "rejectAnError", Line: 5, Column: 5},
+				{MessageId: "rejectAnError", Line: 7, Column: 3},
+			},
+		},
+		// Nested Promise executors with identical reject parameter names.
+		{
+			Code: `
+new Promise((res1, reject) => {
+  new Promise((res2, reject) => {
+    reject(5);
+  });
+  reject(6);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "rejectAnError", Line: 4, Column: 5},
+				{MessageId: "rejectAnError", Line: 6, Column: 3},
+			},
+		},
+		// Parenthesized executor function.
+		{
+			Code:   `new Promise(((resolve, reject) => { reject(5); }));`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 37}},
+		},
+		// Reject called inside a later parameter default expression.
+		{
+			Code:   `new Promise(function(resolve, reject, extra = reject(5)) {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 47}},
+		},
+		// Computed element access on Promise.
+		{
+			Code:   `Promise['reject'](5);`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 1}},
+		},
+		{
+			Code:   `const key = 'reject'; Promise[key](5);`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 23}},
+		},
+		// Unicode-escaped reject parameter and call.
+		{
+			// cspell:ignore ject
+			Code:   `new Promise((resolve, r\u0065ject) => { \u0072eject(5); });`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 41}},
+		},
+	})
+}
+
+func BenchmarkPreferPromiseRejectErrorsHotCalls(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("declare function helper(x: number): number;\n")
+	sb.WriteString("declare const service: { run(x: number): number; check(x: number): boolean };\n")
+	sb.WriteString("function work() {\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  helper(%d);\n  service.run(%d);\n  service.check(%d);\n", i, i, i)
+	}
+	sb.WriteString("  return new Promise((resolve, reject) => { helper(1); service.run(2); resolve(3); });\n")
+	sb.WriteString("}\n")
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	prog, sourceFile, err := helper.CreateTestProgram(sb.String(), "bench.ts", "tsconfig.json")
+	if err != nil {
+		b.Fatal(err)
+	}
+	lintProg := lintprogram.NewFromCompiler(prog)
+	fileName := sourceFile.FileName().AsString()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintProg,
+			File:        fileName,
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     PreferPromiseRejectErrorsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return PreferPromiseRejectErrorsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{Demand: rule.EditDemandNone},
+		})
+	}
 }

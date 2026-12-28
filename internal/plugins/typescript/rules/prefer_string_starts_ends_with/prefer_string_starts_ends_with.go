@@ -219,8 +219,8 @@ func (h *ruleHelper) isLastIndexExpression(node *ast.Node, obj *ast.Node) bool {
 			return false
 		}
 		return binary.OperatorToken.Kind == ast.KindMinusToken &&
-			h.isLengthProperty(binary.Left, obj) &&
-			isNumber(binary.Right, 1)
+			isNumber(binary.Right, 1) &&
+			h.isLengthProperty(binary.Left, obj)
 	}
 	return false
 }
@@ -245,18 +245,23 @@ func (h *ruleHelper) isLengthAheadOfEnd(node *ast.Node, search *ast.Node, parent
 	return false
 }
 
-func getCallInfo(node *ast.Node) *callInfo {
+func getCallInfo(node *ast.Node) (callInfo, bool) {
 	if node == nil || node.Kind != ast.KindCallExpression {
-		return nil
+		return callInfo{}, false
 	}
 	callExpr := node.AsCallExpression()
 	if callExpr == nil {
-		return nil
+		return callInfo{}, false
 	}
 
 	expr := callExpr.Expression
-	if expr == nil {
-		return nil
+	if expr == nil || expr.Kind != ast.KindPropertyAccessExpression {
+		return callInfo{}, false
+	}
+
+	propAccess := expr.AsPropertyAccessExpression()
+	if propAccess == nil {
+		return callInfo{}, false
 	}
 
 	var args []*ast.Node
@@ -264,20 +269,12 @@ func getCallInfo(node *ast.Node) *callInfo {
 		args = callExpr.Arguments.Nodes
 	}
 
-	if expr.Kind == ast.KindPropertyAccessExpression {
-		propAccess := expr.AsPropertyAccessExpression()
-		if propAccess == nil {
-			return nil
-		}
-		return &callInfo{
-			object:     propAccess.Expression,
-			methodName: propAccess.Name().Text(),
-			args:       args,
-			isOptional: callExpr.QuestionDotToken != nil || propAccess.QuestionDotToken != nil,
-		}
-	}
-
-	return nil
+	return callInfo{
+		object:     propAccess.Expression,
+		methodName: propAccess.Name().Text(),
+		args:       args,
+		isOptional: callExpr.QuestionDotToken != nil || propAccess.QuestionDotToken != nil,
+	}, true
 }
 
 func parseRegExpPattern(pattern string, flags string) (string, bool, bool) {
@@ -497,8 +494,7 @@ func (h *ruleHelper) computeRegExpBindingEscapes(sym *ast.Symbol, visiting map[*
 
 		// Safe: `<string>.match(<re>)` argument.
 		if parent.Kind == ast.KindCallExpression {
-			ci := getCallInfo(parent)
-			if ci != nil && ci.methodName == "match" && len(ci.args) == 1 && ci.args[0] == outer && h.isStringType(ci.object) {
+			if ci, ok := getCallInfo(parent); ok && ci.methodName == "match" && len(ci.args) == 1 && ci.args[0] == outer && h.isStringType(ci.object) {
 				continue
 			}
 			h.cacheEscapeResult(sym, true)
@@ -1001,9 +997,13 @@ func (h *ruleHelper) classifyExprBindings(node *ast.Node, visited map[*ast.Symbo
 }
 
 func (h *ruleHelper) resolveRegExpFromNode(node *ast.Node) *regexpInfo {
-	safety := h.classifyRegExpBinding(node, nil)
-	if safety == regExpBindingInvalid {
-		return nil
+	if unwrapped := utils.SkipAssertionsAndParens(node); unwrapped != nil && unwrapped.Kind == ast.KindRegularExpressionLiteral {
+		pattern, flags := utils.ExtractRegexPatternAndFlags(unwrapped.Text())
+		text, isStart, ok := parseRegExpPattern(pattern, flags)
+		if !ok || !regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags)) {
+			return nil
+		}
+		return &regexpInfo{text: text, isStart: isStart, canFix: true}
 	}
 
 	pattern, flags, ok := rulectx.For(h.ctx).EvalRegExp(node)
@@ -1013,6 +1013,11 @@ func (h *ruleHelper) resolveRegExpFromNode(node *ast.Node) *regexpInfo {
 
 	text, isStart, ok := parseRegExpPattern(pattern, flags)
 	if !ok {
+		return nil
+	}
+
+	safety := h.classifyRegExpBinding(node, nil)
+	if safety == regExpBindingInvalid {
 		return nil
 	}
 
@@ -1320,11 +1325,31 @@ var PreferStringStartsEndsWithRule = rule.CreateRule(rule.Rule{
 				left := binary.Left
 				right := binary.Right
 
-				h.checkCharacterAccess(left, right, op)
-				h.checkIndexOf(left, right, op)
-				h.checkLastIndexOf(left, right, op)
-				h.checkMatch(left, right, op)
-				h.checkSliceSubstring(left, right, op)
+				switch left.Kind {
+				case ast.KindElementAccessExpression:
+					if !h.allowSingleElementEquality {
+						h.checkElementAccess(left, right, op)
+					}
+				case ast.KindCallExpression:
+					ci, ok := getCallInfo(left)
+					if !ok {
+						return
+					}
+					switch ci.methodName {
+					case "charAt":
+						if !h.allowSingleElementEquality {
+							h.checkCharAt(left, right, op, ci)
+						}
+					case "indexOf":
+						h.checkIndexOf(left, right, op, ci)
+					case "lastIndexOf":
+						h.checkLastIndexOf(left, right, op, ci)
+					case "match":
+						h.checkMatch(left, right, op, ci)
+					case "slice", "substring":
+						h.checkSliceSubstring(left, right, op, ci)
+					}
+				}
 			},
 
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -1334,75 +1359,71 @@ var PreferStringStartsEndsWithRule = rule.CreateRule(rule.Rule{
 	},
 })
 
-func (h *ruleHelper) checkCharacterAccess(left, right *ast.Node, op ast.Kind) {
-	if h.allowSingleElementEquality {
+func (h *ruleHelper) checkElementAccess(left, right *ast.Node, op ast.Kind) {
+	ea := left.AsElementAccessExpression()
+	if ea == nil || ea.Expression == nil || ea.ArgumentExpression == nil {
+		return
+	}
+	obj := ea.Expression
+	arg := ea.ArgumentExpression
+
+	isStart := isNumber(arg, 0)
+	if !isStart && !h.isLastIndexExpression(arg, obj) {
+		return
+	}
+	if !h.isStringType(obj) {
 		return
 	}
 
-	// Skip parentheses on the right side for fix text
 	innerRight := ast.SkipParentheses(right)
 	rightText := h.getNodeText(innerRight)
-	canFix := isCharacter(right)
-
-	if left.Kind == ast.KindElementAccessExpression {
-		ea := left.AsElementAccessExpression()
-		if ea != nil && ea.Expression != nil && ea.ArgumentExpression != nil {
-			obj := ea.Expression
-			arg := ea.ArgumentExpression
-			isOpt := ea.QuestionDotToken != nil
-
-			if h.isStringType(obj) {
-				objText := h.getNodeText(obj)
-				optChain := ""
-				if isOpt {
-					optChain = "?"
-				}
-
-				if isNumber(arg, 0) {
-					h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
-					return
-				}
-				if h.isLastIndexExpression(arg, obj) {
-					h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
-					return
-				}
-			}
-		}
+	canFix := isCharacter(innerRight)
+	objText := h.getNodeText(obj)
+	optChain := ""
+	if ea.QuestionDotToken != nil {
+		optChain = "?"
 	}
 
-	if left.Kind == ast.KindCallExpression {
-		ci := getCallInfo(left)
-		if ci != nil && ci.methodName == "charAt" && len(ci.args) == 1 {
-			obj := ci.object
-			arg := ci.args[0]
-
-			if h.isStringType(obj) {
-				objText := h.getNodeText(obj)
-				optChain := ""
-				if ci.isOptional {
-					optChain = "?"
-				}
-
-				if isNumber(arg, 0) {
-					h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
-					return
-				}
-				if h.isLastIndexExpression(arg, obj) {
-					h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
-					return
-				}
-			}
-		}
+	if isStart {
+		h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
+		return
 	}
+	h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
 }
 
-func (h *ruleHelper) checkIndexOf(left, right *ast.Node, op ast.Kind) {
-	ci := getCallInfo(left)
-	if ci == nil || ci.methodName != "indexOf" || len(ci.args) != 1 {
+func (h *ruleHelper) checkCharAt(left, right *ast.Node, op ast.Kind, ci callInfo) {
+	if len(ci.args) != 1 {
+		return
+	}
+	obj := ci.object
+	arg := ci.args[0]
+
+	isStart := isNumber(arg, 0)
+	if !isStart && !h.isLastIndexExpression(arg, obj) {
+		return
+	}
+	if !h.isStringType(obj) {
 		return
 	}
 
-	if !isNumber(right, 0) {
+	innerRight := ast.SkipParentheses(right)
+	rightText := h.getNodeText(innerRight)
+	canFix := isCharacter(innerRight)
+	objText := h.getNodeText(obj)
+	optChain := ""
+	if ci.isOptional {
+		optChain = "?"
+	}
+
+	if isStart {
+		h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
+		return
+	}
+	h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
+}
+
+func (h *ruleHelper) checkIndexOf(left, right *ast.Node, op ast.Kind, ci callInfo) {
+	if len(ci.args) != 1 || !isNumber(right, 0) {
 		return
 	}
 
@@ -1423,17 +1444,8 @@ func (h *ruleHelper) checkIndexOf(left, right *ast.Node, op ast.Kind) {
 		rule.RuleFixReplaceRange(nodeRange, fixText))
 }
 
-func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind) {
-	ci := getCallInfo(left)
-	if ci == nil || ci.methodName != "lastIndexOf" || len(ci.args) != 1 {
-		return
-	}
-
-	if !h.isStringType(ci.object) {
-		return
-	}
-
-	if right.Kind != ast.KindBinaryExpression {
+func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind, ci callInfo) {
+	if len(ci.args) != 1 || right.Kind != ast.KindBinaryExpression {
 		return
 	}
 	rightBinary := right.AsBinaryExpression()
@@ -1441,11 +1453,11 @@ func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind) {
 		return
 	}
 
-	if !h.isLengthProperty(rightBinary.Left, ci.object) {
+	if !h.isLengthProperty(rightBinary.Left, ci.object) || !h.isLengthExpression(rightBinary.Right, ci.args[0]) {
 		return
 	}
 
-	if !h.isLengthExpression(rightBinary.Right, ci.args[0]) {
+	if !h.isStringType(ci.object) {
 		return
 	}
 
@@ -1462,23 +1474,25 @@ func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind) {
 		rule.RuleFixReplaceRange(nodeRange, fixText))
 }
 
-func (h *ruleHelper) checkMatch(left, right *ast.Node, op ast.Kind) {
-	ci := getCallInfo(left)
-	if ci == nil || ci.methodName != "match" || len(ci.args) != 1 {
+func (h *ruleHelper) checkMatch(left, right *ast.Node, op ast.Kind, ci callInfo) {
+	if len(ci.args) != 1 || !utils.IsNullLiteral(right) {
 		return
 	}
 
-	if !utils.IsNullLiteral(right) {
-		return
-	}
-
-	if !h.isStringType(ci.object) {
-		return
-	}
-
-	info := h.resolveRegExpFromNode(ci.args[0])
-	if info == nil {
-		return
+	var info *regexpInfo
+	if unwrapped := utils.SkipAssertionsAndParens(ci.args[0]); unwrapped != nil && unwrapped.Kind == ast.KindRegularExpressionLiteral {
+		info = h.resolveRegExpFromNode(unwrapped)
+		if info == nil || !h.isStringType(ci.object) {
+			return
+		}
+	} else {
+		if !h.isStringType(ci.object) {
+			return
+		}
+		info = h.resolveRegExpFromNode(ci.args[0])
+		if info == nil {
+			return
+		}
 	}
 
 	var msg rule.RuleMessage
@@ -1519,19 +1533,66 @@ func (h *ruleHelper) checkMatch(left, right *ast.Node, op ast.Kind) {
 		rule.RuleFixReplaceRange(nodeRange, fixText))
 }
 
-func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind) {
-	ci := getCallInfo(left)
-	if ci == nil {
+func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind, ci callInfo) {
+	argCount := len(ci.args)
+	if argCount != 1 && argCount != 2 {
 		return
 	}
 
 	isSlice := ci.methodName == "slice"
-	isSubstring := ci.methodName == "substring"
-	if !isSlice && !isSubstring {
+
+	// startsWith: s.slice(0, N) === 'bar' or s.substring(0, N) === 'bar'
+	if argCount == 2 && isNumber(ci.args[0], 0) {
+		if !h.isLengthExpression(ci.args[1], right) || !h.isStringType(ci.object) {
+			return
+		}
+
+		isLooseEquality := op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken
+		if isLooseEquality && !isStringLiteral(right) {
+			h.ctx.ReportNode(left.Parent, buildPreferStartsWithMessage())
+			return
+		}
+
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+		rightText := h.getNodeText(right)
+		fixText := h.buildFixText(objText, optChain, "startsWith", rightText, op)
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		h.ctx.ReportNodeWithFixes(left.Parent, buildPreferStartsWithMessage(),
+			rule.RuleFixReplaceRange(nodeRange, fixText))
 		return
 	}
 
-	if !h.isStringType(ci.object) {
+	// endsWith patterns
+	if argCount == 1 {
+		if !h.isLengthAheadOfEnd(ci.args[0], right, ci.object) || !h.isStringType(ci.object) {
+			return
+		}
+		if !isSlice {
+			// s.substring(-3) === 'bar' (probable mistake, report but don't fix)
+			h.ctx.ReportNode(left.Parent, buildPreferEndsWithMessage())
+			return
+		}
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+		rightText := h.getNodeText(right)
+		fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
+			rule.RuleFixReplaceRange(nodeRange, fixText))
+		return
+	}
+
+	// argCount == 2: s.slice(s.length - 3, s.length) === 'bar' or s.substring(s.length - 3, s.length) === 'bar'
+	if !h.isLengthProperty(ci.args[1], ci.object) ||
+		!h.isLengthAheadOfEnd(ci.args[0], right, ci.object) ||
+		!h.isStringType(ci.object) {
 		return
 	}
 
@@ -1541,76 +1602,10 @@ func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind) {
 		optChain = "?"
 	}
 	rightText := h.getNodeText(right)
-
-	isLooseEquality := op == ast.KindEqualsEqualsToken || op == ast.KindExclamationEqualsToken
-
-	// startsWith: s.slice(0, N) === 'bar' or s.substring(0, N) === 'bar'
-	if len(ci.args) == 2 && isNumber(ci.args[0], 0) {
-		secondArg := ci.args[1]
-		if !h.isLengthExpression(secondArg, right) {
-			return
-		}
-
-		canFix := true
-		if isLooseEquality && !isStringLiteral(right) {
-			canFix = false
-		}
-
-		fixText := h.buildFixText(objText, optChain, "startsWith", rightText, op)
-
-		if canFix {
-			nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-			h.ctx.ReportNodeWithFixes(left.Parent, buildPreferStartsWithMessage(),
-				rule.RuleFixReplaceRange(nodeRange, fixText))
-		} else {
-			h.ctx.ReportNode(left.Parent, buildPreferStartsWithMessage())
-		}
-		return
-	}
-
-	// endsWith patterns
-	if len(ci.args) >= 1 {
-		firstArg := ci.args[0]
-
-		// s.slice(-3) === 'bar'
-		if isSlice && len(ci.args) == 1 && h.isLengthAheadOfEnd(firstArg, right, ci.object) {
-			fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-			nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-			h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-				rule.RuleFixReplaceRange(nodeRange, fixText))
-			return
-		}
-
-		// s.slice(s.length - 3, s.length) === 'bar'
-		if isSlice && len(ci.args) == 2 {
-			secondArg := ci.args[1]
-			if h.isLengthAheadOfEnd(firstArg, right, ci.object) && h.isLengthProperty(secondArg, ci.object) {
-				fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-				nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-				h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-					rule.RuleFixReplaceRange(nodeRange, fixText))
-				return
-			}
-		}
-
-		// s.substring(-3) === 'bar' (probable mistake, report but don't fix)
-		if isSubstring && len(ci.args) == 1 && h.isLengthAheadOfEnd(firstArg, right, ci.object) {
-			h.ctx.ReportNode(left.Parent, buildPreferEndsWithMessage())
-			return
-		}
-
-		// s.substring(s.length - 3, s.length) === 'bar'
-		if isSubstring && len(ci.args) == 2 {
-			secondArg := ci.args[1]
-			if h.isLengthAheadOfEnd(firstArg, right, ci.object) && h.isLengthProperty(secondArg, ci.object) {
-				fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-				nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-				h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-					rule.RuleFixReplaceRange(nodeRange, fixText))
-				return
-			}
-		}
-	}
+	fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
+	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+	h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
+		rule.RuleFixReplaceRange(nodeRange, fixText))
 }
 
 func (h *ruleHelper) checkRegExpTest(node *ast.Node) {

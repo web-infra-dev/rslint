@@ -195,13 +195,21 @@ func isLocallyShadowed(ctx rule.RuleContext, node *ast.Node, name string) bool {
 	return false
 }
 
-// callExprTypeFlags maps a built-in conversion function name to the TypeFlags
+// callExprTypeFlag maps a built-in conversion function name to the TypeFlags
 // its argument must already satisfy for the call to be a no-op.
-var callExprTypeFlags = map[string]checker.TypeFlags{
-	"BigInt":  checker.TypeFlagsBigIntLike,
-	"Boolean": checker.TypeFlagsBooleanLike,
-	"Number":  checker.TypeFlagsNumberLike,
-	"String":  checker.TypeFlagsStringLike,
+func callExprTypeFlag(name string) checker.TypeFlags {
+	switch name {
+	case "BigInt":
+		return checker.TypeFlagsBigIntLike
+	case "Boolean":
+		return checker.TypeFlagsBooleanLike
+	case "Number":
+		return checker.TypeFlagsNumberLike
+	case "String":
+		return checker.TypeFlagsStringLike
+	default:
+		return 0
+	}
 }
 
 // isEnumOrEnumMemberType mirrors upstream's `isEnumType || isEnumMemberType`
@@ -418,11 +426,8 @@ var NoUnnecessaryTypeConversionRule = rule.CreateRule(rule.Rule{
 			calleeExpr := ast.SkipParentheses(call.Expression)
 			if calleeExpr.Kind == ast.KindIdentifier {
 				name := calleeExpr.AsIdentifier().Text
-				if flag, ok := callExprTypeFlags[name]; ok {
+				if flag := callExprTypeFlag(name); flag != 0 {
 					if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
-						return
-					}
-					if isLocallyShadowed(ctx, node, name) {
 						return
 					}
 					arg0 := call.Arguments.Nodes[0]
@@ -438,6 +443,9 @@ var NoUnnecessaryTypeConversionRule = rule.CreateRule(rule.Rule{
 					}
 					argType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, arg0)
 					if !doesUnderlyingTypeMatchFlag(argType, flag) {
+						return
+					}
+					if isLocallyShadowed(ctx, node, name) {
 						return
 					}
 					inner := argumentSkippingParens(arg0)
