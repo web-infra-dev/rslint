@@ -17,9 +17,7 @@ var IframeHasTitleRule = rule.Rule{
 	Name:   "jsx-a11y/iframe-has-title",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			// Upstream: `if (type && type !== 'iframe') return;`. A truthy
@@ -27,7 +25,7 @@ var IframeHasTitleRule = rule.Rule{
 			// (empty string, e.g. unresolvable computed-tag name in tsgo)
 			// falls through and is treated as if the element could be
 			// `<iframe>`. We mirror the logical-AND semantics verbatim.
-			t := elementType(node)
+			t := elemSettings.ElementType(node)
 			if t != "" && t != "iframe" {
 				return
 			}

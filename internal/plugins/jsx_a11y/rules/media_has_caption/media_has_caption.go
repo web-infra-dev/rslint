@@ -57,6 +57,7 @@ var MediaHasCaptionRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		// Mirrors upstream's `isMediaType`:
 		//   MEDIA_TYPES.concat(flatMap(MEDIA_TYPES, m => options[m]))
@@ -83,7 +84,7 @@ var MediaHasCaptionRule = rule.Rule{
 		}
 
 		check := func(node *ast.Node) {
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elementType := elemSettings.ElementType(node)
 			if !isMediaType(elementType) {
 				return
 			}
@@ -132,7 +133,7 @@ var MediaHasCaptionRule = rule.Rule{
 				if trackOpening == nil {
 					continue
 				}
-				if isTrackType(jsxa11yutil.GetElementType(trackOpening, ctx.Settings)) {
+				if isTrackType(elemSettings.ElementType(trackOpening)) {
 					trackChildren = append(trackChildren, trackOpening)
 				}
 			}

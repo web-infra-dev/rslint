@@ -61,18 +61,19 @@ const errorMessage = "Non-interactive elements should not be assigned mouse or k
 
 // options captures the parsed configuration.
 //
-// Handlers carries the override for the default interactive-handler list
-// (`config.handlers || defaultInteractiveProps`). A non-nil slice — INCLUDING
-// the explicit empty slice — wins; nil signals "absent" so we fall back to
-// the default. Mirrors JS `[] || x` truthiness (empty array is truthy → no
-// fallback).
+// HandlerSet holds the precomputed case-insensitive set derived from
+// `config.handlers`; HandlersProvided distinguishes an explicit override
+// (including an explicit empty array `[]`, which matches nothing) from an
+// absent/non-array `handlers` option (which falls back to
+// `defaultInteractivePropsSet`, mirroring JS `[] || x` truthiness).
 //
 // Elements maps tag-name → handler-allow-list. Matches upstream's
 // `hasOwn(config, type)` lookup: a JsxAttribute whose name is in
 // `Elements[type]` is filtered out before the interactive-prop check.
 type options struct {
-	Handlers *[]string
-	Elements map[string][]string
+	HandlerSet       jsxa11yutil.PropNameSet
+	HandlersProvided bool
+	Elements         map[string][]string
 }
 
 // defaultInteractiveProps mirrors upstream's
@@ -95,6 +96,8 @@ var defaultInteractiveProps = func() []string {
 	return out
 }()
 
+var defaultInteractivePropsSet = jsxa11yutil.NewPropNameSet(defaultInteractiveProps)
+
 func parseOptions(raw []any) options {
 	opts := options{}
 	if len(raw) == 0 {
@@ -108,7 +111,8 @@ func parseOptions(raw []any) options {
 		// non-array values, in which case we fall through to the default
 		// (mirrors JS's null/undefined being falsy).
 		if parsed := jsxa11yutil.StringSliceOption(rawHandlers); parsed != nil {
-			opts.Handlers = &parsed
+			opts.HandlersProvided = true
+			opts.HandlerSet = jsxa11yutil.NewPropNameSet(parsed)
 		}
 	}
 	for key, v := range m {
@@ -141,14 +145,24 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getOptions(ctx, rawOptions)
-		interactiveProps := defaultInteractiveProps
-		if opts.Handlers != nil {
-			interactiveProps = *opts.Handlers
+		handlerSet := &defaultInteractivePropsSet
+		if opts.HandlersProvided {
+			handlerSet = &opts.HandlerSet
 		}
+		if handlerSet.Len() == 0 {
+			return rule.RuleListeners{}
+		}
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			rawAttrs := reactutil.GetJsxElementAttributes(node)
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			if len(rawAttrs) == 0 {
+				return
+			}
+			elementType := elemSettings.ElementType(node)
+			if !jsxa11yutil.IsDOMElement(elementType) {
+				return
+			}
 
 			// Per-element allow-list filter. Upstream:
 			//   attributes.filter(attr =>
@@ -167,6 +181,25 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 			// attrs-based variant added for exactly this case).
 			attrs := rawAttrs
 			if allow, ok := opts.Elements[elementType]; ok {
+				// Fast pre-check before allocating the filtered slice: since
+				// filtering only drops spreads and allow-listed JsxAttributes,
+				// `hasProp(filtered, h)` can only succeed if rawAttrs contains
+				// at least one non-allow-listed direct JsxAttribute matching
+				// handlerSet.
+				hasCandidate := false
+				for _, attr := range rawAttrs {
+					if attr.Kind != ast.KindJsxAttribute {
+						continue
+					}
+					name := reactutil.GetJsxPropName(attr)
+					if handlerSet.Has(name) && !slices.Contains(allow, name) {
+						hasCandidate = true
+						break
+					}
+				}
+				if !hasCandidate {
+					return
+				}
 				filtered := make([]*ast.Node, 0, len(rawAttrs))
 				for _, attr := range rawAttrs {
 					if attr.Kind != ast.KindJsxAttribute {
@@ -178,37 +211,25 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 					filtered = append(filtered, attr)
 				}
 				attrs = filtered
+				if jsxa11yutil.IsInteractiveElement(elementType, attrs) {
+					return
+				}
+				if !jsxa11yutil.HasNonNullInteractiveHandler(attrs, handlerSet, false) {
+					return
+				}
+			} else {
+				if jsxa11yutil.IsInteractiveElement(elementType, attrs) {
+					return
+				}
+				// Upstream `interactiveProps.some(prop => hasProp(attrs, prop)
+				// && getPropValue(getProp(attrs, prop)) != null)`. `hasProp`
+				// defaults to `spreadStrict: true`, whereas `getProp` walks
+				// literal object spreads.
+				if !jsxa11yutil.HasNonNullInteractiveHandler(attrs, handlerSet, true) {
+					return
+				}
 			}
 
-			// Upstream `interactiveProps.some(prop => hasProp(attrs, prop)
-			// && getPropValue(getProp(attrs, prop)) != null)`. `hasProp`
-			// defaults to `spreadStrict: true` (returns false for spreads,
-			// matching [HasAnyJsxPropStrict]), whereas `getProp` walks literal
-			// object spreads (matching [FindAttributeByName]). `!= null` covers
-			// null and undefined (and the empty `{}` JsxExpression that
-			// `getPropValue` resolves to null for).
-			hasInteractiveProps := false
-			for _, prop := range interactiveProps {
-				if !jsxa11yutil.HasAnyJsxPropStrict(attrs, prop) {
-					continue
-				}
-				attr := jsxa11yutil.FindAttributeByName(attrs, prop)
-				if attr == nil {
-					continue
-				}
-				if jsxa11yutil.PropValueIsNullish(attr) {
-					continue
-				}
-				hasInteractiveProps = true
-				break
-			}
-
-			if !jsxa11yutil.IsDOMElement(elementType) {
-				return
-			}
-			if !hasInteractiveProps {
-				return
-			}
 			if jsxa11yutil.IsContentEditable(attrs) {
 				return
 			}
@@ -219,15 +240,14 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 				return
 			}
 
-			// Upstream "no opinion" bail-out. Any ONE of these short-circuits
-			// the report:
-			//   - element is inherently interactive
+			// Upstream "no opinion" bail-out (inherently interactive elements
+			// were already filtered out above on both branches). Any ONE of
+			// these short-circuits the report:
 			//   - element has an interactive role
 			//   - element is NEITHER inherently nor explicitly non-interactive
 			//     (the "we don't know enough to call this non-interactive" arm)
 			//   - role is abstract
-			if jsxa11yutil.IsInteractiveElement(elementType, attrs) ||
-				jsxa11yutil.IsInteractiveRole(elementType, attrs) ||
+			if jsxa11yutil.IsInteractiveRole(elementType, attrs) ||
 				(!jsxa11yutil.IsNonInteractiveElement(elementType, attrs) &&
 					!jsxa11yutil.IsNonInteractiveRole(elementType, attrs)) ||
 				jsxa11yutil.IsAbstractRole(elementType, attrs) {

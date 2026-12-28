@@ -37,6 +37,7 @@ package aria_proptypes
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
@@ -218,6 +219,14 @@ var AriaProptypesRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				rawName := reactutil.GetJsxPropName(attr)
+				// Fast ASCII rejection before allocating a lowercased copy on
+				// every camelCase JSX prop (`className`, `onClick`, `tabIndex`,
+				// etc.): any string whose ECMAScript lowercase starts with
+				// `"aria-"` has at least 5 bytes and, if starting with ASCII,
+				// begins with 'a' or 'A'.
+				if len(rawName) < 5 || (rawName[0] < utf8.RuneSelf && rawName[0] != 'a' && rawName[0] != 'A') {
+					return
+				}
 				// Upstream normalizes to lowercase BEFORE the prefix check
 				// and the aria-query lookup. `ARIA-HIDDEN`, `Aria-Hidden`
 				// all resolve to `aria-hidden` for purposes of this rule.

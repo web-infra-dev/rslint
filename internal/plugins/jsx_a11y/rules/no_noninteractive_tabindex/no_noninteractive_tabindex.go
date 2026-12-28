@@ -89,6 +89,7 @@ var NoNoninteractiveTabindexRule = rule.Rule{
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).
 		sourceText := ctx.SourceFile.Text()
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -109,7 +110,7 @@ var NoNoninteractiveTabindexRule = rule.Rule{
 				return
 			}
 
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			elementType := elemSettings.ElementType(node)
 			if !jsxa11yutil.IsDOMElement(elementType) {
 				// Custom components — upstream skips so we don't second-guess
 				// what low-level DOM the component renders.

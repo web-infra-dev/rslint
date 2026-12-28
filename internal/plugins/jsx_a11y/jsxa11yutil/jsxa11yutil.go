@@ -11,6 +11,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jsxtx "github.com/microsoft/TypeScript/tsc/shim/transformers/jsxtransforms"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -208,6 +209,57 @@ func StringSliceOption(v interface{}) []string {
 //
 // Callers should branch on `.Kind` if they need to access the initializer; use
 // AttributeInitializer below to abstract that.
+// spreadObjectLiteral returns the ObjectLiteralExpression inside a
+// JsxSpreadAttribute after stripping parentheses only — mirroring jsx-ast-utils'
+// strict `attribute.argument.type === 'ObjectExpression'` check (TS wrappers
+// like `as`, `!`, `satisfies` stay opaque). Returns nil for non-literal spreads.
+func spreadObjectLiteral(attr *ast.Node) *ast.ObjectLiteralExpression {
+	spread := attr.AsJsxSpreadAttribute()
+	if spread.Expression == nil {
+		return nil
+	}
+	expr := ast.SkipOuterExpressions(spread.Expression, ast.OEKParentheses)
+	if expr.Kind != ast.KindObjectLiteralExpression {
+		return nil
+	}
+	return expr.AsObjectLiteralExpression()
+}
+
+// spreadObjectLiteralPropName returns the matchable identifier key name for a
+// property inside a literal spread ObjectLiteralExpression, mirroring
+// jsx-ast-utils' `getProp` property matching:
+//   - PropertyAssignment, ShorthandPropertyAssignment, MethodDeclaration,
+//     GetAccessor, SetAccessor participate (SpreadAssignment is skipped).
+//   - Computed keys whose inner expression (after stripping parentheses only)
+//     is a bare Identifier participate; all other key shapes are skipped.
+func spreadObjectLiteralPropName(prop *ast.Node) (string, bool) {
+	var keyNode *ast.Node
+	switch prop.Kind {
+	case ast.KindPropertyAssignment:
+		keyNode = prop.AsPropertyAssignment().Name()
+	case ast.KindShorthandPropertyAssignment:
+		keyNode = prop.AsShorthandPropertyAssignment().Name()
+	case ast.KindMethodDeclaration:
+		keyNode = prop.AsMethodDeclaration().Name()
+	case ast.KindGetAccessor:
+		keyNode = prop.AsGetAccessorDeclaration().Name()
+	case ast.KindSetAccessor:
+		keyNode = prop.AsSetAccessorDeclaration().Name()
+	default:
+		return "", false
+	}
+	if keyNode != nil && keyNode.Kind == ast.KindComputedPropertyName {
+		keyNode = keyNode.AsComputedPropertyName().Expression
+		if keyNode != nil {
+			keyNode = ast.SkipParentheses(keyNode)
+		}
+	}
+	if keyNode == nil || keyNode.Kind != ast.KindIdentifier {
+		return "", false
+	}
+	return keyNode.AsIdentifier().Text, true
+}
+
 func FindAttributeByName(attrs []*ast.Node, name string) *ast.Node {
 	for _, attr := range attrs {
 		switch attr.Kind {
@@ -219,71 +271,16 @@ func FindAttributeByName(attrs []*ast.Node, name string) *ast.Node {
 			if ecmascript.EqualsWhenUppercased(name, "key") {
 				continue
 			}
-			spread := attr.AsJsxSpreadAttribute()
-			if spread.Expression == nil {
-				continue
-			}
-			// jsx-ast-utils' getProp checks `attribute.argument.type ===
-			// 'ObjectExpression'` strictly — no TS-wrapper unwrap. ESTree
-			// folds parentheses at parse time so `({...})` shows up as a
-			// bare ObjectExpression, but tsgo preserves the
-			// ParenthesizedExpression node, so we must strip parens (and
-			// only parens) to recover the same shape. TS-wrapper kinds
-			// (`as`, `!`, `satisfies`) MUST stay opaque — upstream skips
-			// `{...({alt: "x"})!}` and we mirror.
-			expr := ast.SkipOuterExpressions(spread.Expression, ast.OEKParentheses)
-			if expr.Kind != ast.KindObjectLiteralExpression {
-				continue
-			}
-			obj := expr.AsObjectLiteralExpression()
-			if obj.Properties == nil {
+			obj := spreadObjectLiteral(attr)
+			if obj == nil || obj.Properties == nil {
 				continue
 			}
 			for _, prop := range obj.Properties.Nodes {
-				var keyNode *ast.Node
-				switch prop.Kind {
-				case ast.KindPropertyAssignment:
-					keyNode = prop.AsPropertyAssignment().Name()
-				case ast.KindShorthandPropertyAssignment:
-					keyNode = prop.AsShorthandPropertyAssignment().Name()
-				case ast.KindMethodDeclaration:
-					keyNode = prop.AsMethodDeclaration().Name()
-				case ast.KindGetAccessor:
-					keyNode = prop.AsGetAccessorDeclaration().Name()
-				case ast.KindSetAccessor:
-					keyNode = prop.AsSetAccessorDeclaration().Name()
-				default:
+				propName, ok := spreadObjectLiteralPropName(prop)
+				if !ok {
 					continue
 				}
-				// jsx-ast-utils' getProp checks `property.key.type === 'Identifier'`
-				// without inspecting ESTree's `computed` flag, so `{[title]: "x"}`
-				// (a computed key whose inner expression is the bare Identifier
-				// `title`) matches the same as the non-computed `{title: "x"}`
-				// form. tsgo wraps the computed key in a ComputedPropertyName
-				// node, so unwrap one layer here to mirror upstream's
-				// quirky-but-load-bearing behavior. Computed keys whose inner
-				// expression is anything other than Identifier (StringLiteral,
-				// NumericLiteral, TemplateExpression, MemberExpression, …) keep
-				// the `keyNode.Kind != ast.KindIdentifier` rejection below,
-				// matching upstream which only treats Identifier-typed keys as
-				// matchable.
-				//
-				// Parens inside computed brackets are flattened by ESTree's
-				// parser, so `{[(title)]: "x"}` exposes Identifier "title"
-				// directly upstream. tsgo preserves Parens; strip them here
-				// to match. TS wrappers (`as` / `!` / `satisfies`) are NOT
-				// stripped — upstream's strict `key.type === 'Identifier'`
-				// guard rejects them, and so do we.
-				if keyNode != nil && keyNode.Kind == ast.KindComputedPropertyName {
-					keyNode = keyNode.AsComputedPropertyName().Expression
-					if keyNode != nil {
-						keyNode = ast.SkipParentheses(keyNode)
-					}
-				}
-				if keyNode == nil || keyNode.Kind != ast.KindIdentifier {
-					continue
-				}
-				if ecmascript.EqualsWhenUppercased(keyNode.AsIdentifier().Text, name) {
+				if ecmascript.EqualsWhenUppercased(propName, name) {
 					return prop
 				}
 			}
@@ -915,6 +912,102 @@ func AriaLabelHasValue(attr *ast.Node) bool {
 	return true
 }
 
+// ElementTypeSettings holds the `settings["jsx-a11y"]` fields consulted by
+// [GetElementType]. The zero value represents no configured overrides, allowing
+// [ElementTypeSettings.ElementType] to return the raw JSX tag name directly.
+//
+// `components` borrows the immutable map directly from `ctx.Settings` instead
+// of copying it per file, so configured component maps incur zero per-file
+// allocation even on non-JSX files.
+type ElementTypeSettings struct {
+	polymorphicPropName  string
+	hasAllowList         bool
+	polymorphicAllowList map[string]struct{}
+	components           map[string]interface{}
+}
+
+type polymorphicAllowListKey struct {
+	env *rule.RuleEnvironment
+}
+
+func buildPolymorphicAllowList(allowList []interface{}) map[string]struct{} {
+	set := make(map[string]struct{}, len(allowList))
+	for _, v := range allowList {
+		if s, ok := v.(string); ok {
+			set[s] = struct{}{}
+		}
+	}
+	return set
+}
+
+// GetElementTypeSettings returns the `settings["jsx-a11y"]` element-type
+// configuration for ctx. `components` is referenced directly without copying,
+// so absent/component-only/no-allowList settings allocate 0 bytes and do not
+// touch [rule.FileCache]. Only a non-empty `polymorphicAllowList` (when
+// `polymorphicPropName` is set) is indexed into a lookup set and cached once
+// per file in [rule.FileCache] when a [rule.RuleEnvironment] is bound.
+func GetElementTypeSettings(ctx rule.RuleContext) ElementTypeSettings {
+	a11y := getJsxA11ySettings(ctx.Settings)
+	if len(a11y) == 0 {
+		return ElementTypeSettings{}
+	}
+	polymorphicPropName, _ := a11y["polymorphicPropName"].(string)
+	components, _ := a11y["components"].(map[string]interface{})
+	if polymorphicPropName == "" && len(components) == 0 {
+		return ElementTypeSettings{}
+	}
+	var hasAllowList bool
+	var polymorphicAllowList map[string]struct{}
+	if polymorphicPropName != "" {
+		if allowList, ok := a11y["polymorphicAllowList"].([]interface{}); ok {
+			hasAllowList = true
+			if len(allowList) > 0 {
+				if env := ctx.Environment(); env != nil {
+					polymorphicAllowList = rule.CachedByFile(ctx, polymorphicAllowListKey{env: env}, func() map[string]struct{} {
+						return buildPolymorphicAllowList(allowList)
+					})
+				} else {
+					polymorphicAllowList = buildPolymorphicAllowList(allowList)
+				}
+			}
+		}
+	}
+	return ElementTypeSettings{
+		polymorphicPropName:  polymorphicPropName,
+		hasAllowList:         hasAllowList,
+		polymorphicAllowList: polymorphicAllowList,
+		components:           components,
+	}
+}
+
+// ElementType resolves the effective HTML element name for a JSX opening
+// element using the pre-parsed settings, mirroring [GetElementType].
+func (s ElementTypeSettings) ElementType(node *ast.Node) string {
+	rawType := reactutil.GetJsxElementTypeString(node)
+	if s.polymorphicPropName == "" && len(s.components) == 0 {
+		return rawType
+	}
+	if s.polymorphicPropName != "" {
+		allowed := !s.hasAllowList
+		if s.hasAllowList {
+			_, allowed = s.polymorphicAllowList[rawType]
+		}
+		if allowed {
+			attrs := reactutil.GetJsxElementAttributes(node)
+			propAttr := FindAttributeByName(attrs, s.polymorphicPropName)
+			if polyValue, ok := polymorphicPropValue(propAttr); ok {
+				rawType = polyValue
+			}
+		}
+	}
+	if len(s.components) > 0 {
+		if mapped, ok := s.components[rawType].(string); ok {
+			rawType = mapped
+		}
+	}
+	return rawType
+}
+
 // GetElementType resolves the effective HTML element name for a JSX opening
 // element, mirroring eslint-plugin-jsx-a11y's `getElementType(context)(node)`.
 //
@@ -1212,8 +1305,7 @@ func IsHiddenFromScreenReader(child *ast.Node, getElementType func(*ast.Node) st
 // arguments by value, so passing the filtered list mirrors upstream
 // byte-for-byte.
 func IsHiddenFromScreenReaderFromTagAttrs(elementType string, attrs []*ast.Node) bool {
-	tag := ecmascript.StringToUpperCase(elementType)
-	if tag == "INPUT" {
+	if ecmascript.EqualsWhenUppercased(elementType, "input") {
 		if typeAttr := FindAttributeByName(attrs, "type"); typeAttr != nil {
 			v := evalAttributeLiteralValue(typeAttr)
 			if v.Kind == jvString && ecmascript.EqualsWhenUppercased(v.Str, "hidden") {

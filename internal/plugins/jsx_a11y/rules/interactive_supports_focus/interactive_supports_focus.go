@@ -97,18 +97,51 @@ var InteractiveSupportsFocusRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getOptions(ctx, rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		sourceText := ctx.SourceFile.Text()
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			if len(attrs) == 0 {
+				return
+			}
+			elementType := elemSettings.ElementType(node)
 
 			if !jsxa11yutil.IsDOMElement(elementType) {
 				return
 			}
 
-			hasInteractiveProps := jsxa11yutil.HasAnyJsxPropStrict(attrs, jsxa11yutil.InteractiveEventHandlerNames...)
-			if !hasInteractiveProps {
+			// Inherently interactive or inherently non-interactive DOM elements
+			// always bail out regardless of attributes; checking these O(1)
+			// schema lookups first avoids scanning attributes on buttons,
+			// inputs, links, list items, paragraphs, images, etc.
+			if jsxa11yutil.IsInteractiveElement(elementType, attrs) ||
+				jsxa11yutil.IsNonInteractiveElement(elementType, attrs) {
+				return
+			}
+
+			// The rule only reports elements carrying a literal interactive
+			// `role` attribute AND a direct interactive event handler.
+			roleAttr := jsxa11yutil.FindAttributeByName(attrs, "role")
+			if roleAttr == nil {
+				return
+			}
+
+			if !jsxa11yutil.HasAnyJsxPropStrictSet(attrs, &jsxa11yutil.InteractiveEventHandlerSet) {
+				return
+			}
+
+			// Extract the literal role once for presentation, interactive,
+			// non-interactive, and diagnostic-message checks. Mirrors upstream's
+			// `getLiteralPropValue(getProp(attributes, 'role'))`.
+			role, ok := jsxa11yutil.LiteralPropStringValue(roleAttr)
+			if !ok {
+				return
+			}
+			if role == "presentation" || role == "none" {
+				return
+			}
+			if !jsxa11yutil.RoleIsInteractive(role) || jsxa11yutil.RoleIsNonInteractive(role) {
 				return
 			}
 
@@ -116,42 +149,13 @@ var InteractiveSupportsFocusRule = rule.Rule{
 				return
 			}
 
-			getElementType := func(child *ast.Node) string {
-				return jsxa11yutil.GetElementType(child, ctx.Settings)
-			}
-			if jsxa11yutil.IsHiddenFromScreenReader(node, getElementType) {
+			if jsxa11yutil.IsHiddenFromScreenReaderFromTagAttrs(elementType, attrs) {
 				return
 			}
 
-			if jsxa11yutil.IsPresentationRole(attrs) {
-				return
-			}
-
-			if !jsxa11yutil.IsInteractiveRole(elementType, attrs) {
-				return
-			}
-			if jsxa11yutil.IsInteractiveElement(elementType, attrs) {
-				return
-			}
-			if jsxa11yutil.IsNonInteractiveElement(elementType, attrs) {
-				return
-			}
-			if jsxa11yutil.IsNonInteractiveRole(elementType, attrs) {
-				return
-			}
 			if jsxa11yutil.HasUpstreamTabIndexValue(attrs, sourceText) {
 				return
 			}
-
-			// Extract the role for the diagnostic message. Upstream's
-			// `getLiteralPropValue(getProp(attributes, 'role'))` returns the
-			// raw string for the LITERAL paths and synthesizes the magic
-			// `"null"` / template-placeholder strings for the few other
-			// shapes LITERAL_TYPES handles. For the shapes that survive the
-			// preceding `isInteractiveRole` filter — i.e. role is a static
-			// string whose first valid space-separated role is interactive —
-			// LiteralPropStringValue suffices.
-			role, _ := jsxa11yutil.LiteralPropStringValue(jsxa11yutil.FindAttributeByName(attrs, "role"))
 
 			tagName := reactutil.GetJsxTagName(node)
 			if tagName == nil {

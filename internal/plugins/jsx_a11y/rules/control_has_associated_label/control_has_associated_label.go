@@ -92,9 +92,7 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 		newIgnoreElements := append([]string{}, opts.ignoreElements...)
 		newIgnoreElements = append(newIgnoreElements, "link")
 
-		getElementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		getElementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
 		check := func(elementNode *ast.Node) {
 			opening, openingAttrs := jsxa11yutil.OpeningElementOf(elementNode)
@@ -127,7 +125,7 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 			// the plugin (e.g. click-events-have-key-events). Treats
 			// `<input type="hidden">` and `aria-hidden={true}` /
 			// `aria-hidden="true"` as hidden.
-			if jsxa11yutil.IsHiddenFromScreenReader(opening, getElementType) {
+			if jsxa11yutil.IsHiddenFromScreenReaderFromTagAttrs(tag, openingAttrs) {
 				return
 			}
 
@@ -138,13 +136,9 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 			// and does NOT use minimatch — the minimatch comparison only
 			// appears inside `mayHaveAccessibleLabel`'s React-component
 			// fallback. Preserve this asymmetry.
-			nodeIsInteractiveElement := jsxa11yutil.IsInteractiveElement(tag, openingAttrs)
-			nodeIsDOMElement := jsxa11yutil.IsDOMElement(tag)
-			nodeIsInteractiveRole := jsxa11yutil.IsInteractiveRole(tag, openingAttrs)
-			nodeIsControlComponent := slices.Contains(opts.controlComponents, tag)
-			shouldCheck := nodeIsInteractiveElement ||
-				(nodeIsDOMElement && nodeIsInteractiveRole) ||
-				nodeIsControlComponent
+			shouldCheck := jsxa11yutil.IsInteractiveElement(tag, openingAttrs) ||
+				(jsxa11yutil.IsDOMElement(tag) && jsxa11yutil.IsInteractiveRole(tag, openingAttrs)) ||
+				slices.Contains(opts.controlComponents, tag)
 			if !shouldCheck {
 				return
 			}

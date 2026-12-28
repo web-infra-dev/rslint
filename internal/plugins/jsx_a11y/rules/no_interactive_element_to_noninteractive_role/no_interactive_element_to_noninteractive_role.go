@@ -108,6 +108,7 @@ var NoInteractiveElementToNoninteractiveRoleRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getOptions(ctx, rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -130,7 +131,7 @@ var NoInteractiveElementToNoninteractiveRoleRule = rule.Rule{
 					return
 				}
 				attrs := reactutil.GetJsxElementAttributes(parent)
-				elementType := jsxa11yutil.GetElementType(parent, ctx.Settings)
+				elementType := elemSettings.ElementType(parent)
 
 				// Step 1: custom components / unknown tags — exempt.
 				// Upstream `!dom.has(type)`.

@@ -51,6 +51,8 @@
 package role_supports_aria_props
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
@@ -71,12 +73,30 @@ var RoleSupportsAriaPropsRule = rule.Rule{
 	Name:   "jsx-a11y/role-supports-aria-props",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
 		check := func(node *ast.Node) {
-			elementType := jsxa11yutil.GetElementType(node, ctx.Settings)
+			attrs := reactutil.GetJsxElementAttributes(node)
+			if len(attrs) == 0 {
+				return
+			}
+			// Every valid ARIA property in AriaPropertySet is lowercase and
+			// starts with "aria-". Skip role resolution entirely when no direct
+			// JSX attribute can possibly match an ARIA property.
+			hasAriaAttr := false
+			for _, attr := range attrs {
+				if attr.Kind == ast.KindJsxAttribute && strings.HasPrefix(reactutil.GetJsxPropName(attr), "aria-") {
+					hasAriaAttr = true
+					break
+				}
+			}
+			if !hasAriaAttr {
+				return
+			}
+
+			elementType := elemSettings.ElementType(node)
 			if elementType == "" {
 				return
 			}
-			attrs := reactutil.GetJsxElementAttributes(node)
 
 			// Step 2: explicit role lookup.
 			roleAttr := jsxa11yutil.FindAttributeByName(attrs, "role")
@@ -116,23 +136,24 @@ var RoleSupportsAriaPropsRule = rule.Rule{
 				if attr.Kind != ast.KindJsxAttribute {
 					continue
 				}
-				// Skip nullish values: `<div alt={null} />`,
-				// `<div alt={undefined} />`. Upstream uses
-				// `getPropValue(prop) != null` (loose equality, catches
-				// both null and undefined).
-				if jsxa11yutil.PropValueIsNullish(attr) {
-					continue
-				}
 				name := reactutil.GetJsxPropName(attr)
 				// Mirrors upstream's `invalidAriaPropsForRole.has(name)` —
-				// the invalid set is every ARIA prop name not in the
-				// role's supported set. Implemented as two lookups
-				// (`AriaPropertySet` membership + supported-set absence)
-				// to avoid materializing the inverted set per element.
+				// check ARIA membership and role support BEFORE evaluating the
+				// prop value so non-ARIA / supported props never run staticEval.
+				if !strings.HasPrefix(name, "aria-") {
+					continue
+				}
 				if _, isAria := jsxa11yutil.AriaPropertySet[name]; !isAria {
 					continue
 				}
 				if supportedProps.Supports(name) {
+					continue
+				}
+				// Skip nullish values: `<div aria-checked={null} />`,
+				// `<div aria-checked={undefined} />`. Upstream uses
+				// `getPropValue(prop) != null` (loose equality, catches
+				// both null and undefined).
+				if jsxa11yutil.PropValueIsNullish(attr) {
 					continue
 				}
 				ctx.ReportNode(node, rule.RuleMessage{

@@ -132,9 +132,7 @@ var AltTextRule = rule.Rule{
 
 		// elementType resolves the effective HTML name for a JSX node, applying
 		// jsx-a11y's polymorphicPropName / componentMap transformations.
-		elementType := func(node *ast.Node) string {
-			return jsxa11yutil.GetElementType(node, ctx.Settings)
-		}
+		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
 		check := func(node *ast.Node) {
 			nodeType := elementType(node)
