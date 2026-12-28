@@ -202,3 +202,62 @@ func TestNoParamReassignFallbackParityWithoutRefs(t *testing.T) {
 		t.Fatalf("fallback diagnostics = %#v, want 1 assignmentToFunctionParamProp for 'b'", got)
 	}
 }
+
+// TestNoParamReassignWideDestructuring verifies that parameter deduplication
+// promotes past the inline buffer and shares the symbol set across both plain
+// and destructured parameters with exact diagnostics and no duplicates.
+func TestNoParamReassignWideDestructuring(t *testing.T) {
+	t.Parallel()
+
+	const destructuredCount = 300
+	var names []string
+	for i := range destructuredCount {
+		names = append(names, fmt.Sprintf("p%d", i))
+	}
+
+	// Mix plain parameters before and after a wide destructured parameter list,
+	// including duplicate sloppy-mode names that span the inline->map promotion.
+	source := fmt.Sprintf(
+		"function wide(first, { %s }, last, first, p299) {\n  p299 = 1;\n  first = 2;\n  p0 = 3;\n  last.x = 4;\n}\n",
+		strings.Join(names, ", "),
+	)
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/wide.js", PathKey: "/wide.js"}, source, core.ScriptKindJS)
+	binder.BindSourceFile(file)
+
+	var got []rule.RuleDiagnostic
+	ctx := (rule.RuleContext{
+		SourceFile: file,
+		Refs:       ruleruntime.NewRefStore(file, nil, nil, ruleruntime.RefStoreInit{}),
+	}).WithReporter(NoParamReassignRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		got = append(got, d)
+	})
+
+	listeners := NoParamReassignRule.Run(ctx, []any{map[string]any{"props": true}})
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(file.AsNode())
+
+	want := []struct {
+		id   string
+		desc string
+	}{
+		{"assignmentToFunctionParam", "Assignment to function parameter 'p299'."},
+		{"assignmentToFunctionParam", "Assignment to function parameter 'first'."},
+		{"assignmentToFunctionParam", "Assignment to function parameter 'p0'."},
+		{"assignmentToFunctionParamProp", "Assignment to property of function parameter 'last'."},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("wide destructuring diagnostics = %d (%#v), want %d", len(got), got, len(want))
+	}
+	for i, w := range want {
+		if got[i].Message.Id != w.id || got[i].Message.Description != w.desc {
+			t.Errorf("diagnostic[%d] = (%s, %q), want (%s, %q)", i, got[i].Message.Id, got[i].Message.Description, w.id, w.desc)
+		}
+	}
+}

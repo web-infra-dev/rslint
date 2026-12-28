@@ -79,7 +79,7 @@ func TestComplexityExtras(t *testing.T) {
 				Options: 1,
 			},
 			{
-				Code:    `function outer() { class C { accessor x: { [a || b]: number } = c || d; } }`,
+				Code:    `function outer() { class C { x: { [a || b]: number } = c || d; } }`,
 				Options: 2,
 			},
 		},

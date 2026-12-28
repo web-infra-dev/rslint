@@ -5,11 +5,14 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestPreferObjectSpreadExtras locks in branches and edge shapes that the
@@ -59,6 +62,16 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			// ---- Member-name evaluation: a computed member name that cannot
 			// be statically folded must not match ----
 			{Code: `Object["as" + sign]({}, foo)`},
+			// ---- Upstream ReferenceTracker resolves computed keys without a
+			// variable scope ----
+			{Code: `const key = "assign"; Object[key]({}, foo);`},
+			{Code: `const opts = { method: "assign" }; function setMethod(o) { o.method = "is"; } setMethod(opts); const equal = Object[opts.method]({}, source);`},
+			{Code: `let calls = 0; const key = "assign"; const copy = Object[(calls++, key)]({}, source);`},
+			// ---- Pure literal-key evaluation also rejects side-effecting
+			// subexpressions in computed keys so autofixing the callee cannot
+			// drop side effects ----
+			{Code: `let calls = 0; const copy = Object[(calls++, "assign")]({}, source);`},
+			{Code: `let key; const copy = Object[key = "assign"]({}, source);`},
 
 			// ---- Alias tracking: a computed destructured property name that
 			// cannot be statically folded must not match ----
@@ -255,12 +268,6 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Globals: map[string]any{"window": "readonly"},
 				Output:  []string{`const w = win\u0064ow; ({ ...foo});`},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 24}},
-			},
-			// ---- Lazy static evaluator resolves const-folded computed member keys ----
-			{
-				Code:   `const key = "assign"; Object[key]({}, foo);`,
-				Output: []string{`const key = "assign"; ({ ...foo});`},
-				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 23}},
 			},
 
 			// ---- Real-user: Object.assign nested as a call argument (legacy
@@ -634,4 +641,133 @@ func TestPreferObjectSpreadEditDemand(t *testing.T) {
 			t.Fatal("autofix-only rule materialized suggestions")
 		}
 	}
+}
+
+func TestPreferObjectSpreadSourceOnlyComputedKeys(t *testing.T) {
+	t.Parallel()
+
+	lintSourceOnly := func(t *testing.T, fileName, code string) []rule.RuleDiagnostic {
+		t.Helper()
+
+		root := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(root.Dir, fileName)
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{filePath},
+			CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, Module: core.ModuleKindESNext},
+			Host:            host,
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots failed: %v", err)
+		}
+		if prog.CanProvideTypeChecker(prog.SourceFiles()[0]) {
+			t.Fatal("expected a source-only Program with no TypeChecker")
+		}
+
+		var sawRuleRun bool
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     prog,
+			File:        filePath,
+			HasTypeInfo: false,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     PreferObjectSpreadRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						sawRuleRun = true
+						if ctx.TypeChecker != nil {
+							t.Error("expected nil TypeChecker in source-only mode")
+						}
+						if ctx.Refs == nil {
+							t.Error("expected populated ctx.Refs in source-only mode")
+						}
+						return PreferObjectSpreadRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(diagnostic rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, diagnostic)
+				},
+			},
+		})
+		if !sawRuleRun {
+			t.Fatal("rule did not run")
+		}
+		return diagnostics
+	}
+
+	safeCases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "mutated-object-property",
+			code: `
+const source = { x: 1 };
+const opts = { method: 'assign' };
+function setMethod(o) { o.method = 'is'; }
+setMethod(opts);
+const equal = Object[opts.method]({}, source);
+`,
+		},
+		{
+			name: "sequence-with-local-key",
+			code: `
+const source = { x: 1 };
+let calls = 0;
+const key = 'assign';
+const copy = Object[(calls++, key)]({}, source);
+`,
+		},
+		{
+			name: "sequence-with-literal-rhs",
+			code: `
+const source = { x: 1 };
+let calls = 0;
+const copy = Object[(calls++, 'assign')]({}, source);
+`,
+		},
+		{
+			name: "local-const-key",
+			code: `
+const source = { x: 1 };
+const key = 'assign';
+const copy = Object[key]({}, source);
+`,
+		},
+		{
+			name: "assignment-key",
+			code: `
+const source = { x: 1 };
+let key;
+const copy = Object[key = 'assign']({}, source);
+`,
+		},
+	}
+
+	for _, tc := range safeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			diagnostics := lintSourceOnly(t, tc.name+".js", tc.code)
+			if len(diagnostics) != 0 {
+				t.Fatalf("expected 0 diagnostics and 0 autofixes, got %#v", diagnostics)
+			}
+		})
+	}
+
+	t.Run("pure-literal-computed-key", func(t *testing.T) {
+		t.Parallel()
+		diagnostics := lintSourceOnly(t, "pure-literal.js", `const copy = Object["as" + "sign"]({}, source);`)
+		if len(diagnostics) != 1 || diagnostics[0].Message.Id != "useSpreadMessage" {
+			t.Fatalf("diagnostics = %#v, want 1 useSpreadMessage", diagnostics)
+		}
+		if diagnostics[0].FixesPtr == nil || len(*diagnostics[0].FixesPtr) == 0 {
+			t.Fatal("expected autofix for pure literal computed key")
+		}
+	})
 }

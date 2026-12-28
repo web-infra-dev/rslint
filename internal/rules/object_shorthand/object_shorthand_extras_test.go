@@ -40,6 +40,12 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Code:    `class Derived extends Base { m() { return { foo: () => { return super.m(); } }; } }`,
 				Options: avoidArrows,
 			},
+			// Outer function-scope `let arguments` is not shadowed inside the arrow;
+			// converting the arrow to a method would bind the method's own `arguments`.
+			{
+				Code:    `function outer() { let arguments = 1; return { foo: () => { return arguments; } }; }`,
+				Options: avoidArrows,
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -64,13 +70,14 @@ func TestObjectShorthandExtras(t *testing.T) {
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
 				},
 			},
-			// Block-scoped `let arguments` shadows implicit `arguments`, so arrow is convertible.
+			// Block-scoped `let arguments` inside the arrow body shadows `arguments`
+			// before and after conversion, so the arrow is safely convertible.
 			{
-				Code:    `function outer() { let arguments = 1; return { foo: () => { return arguments; } }; }`,
+				Code:    `function outer() { return { foo: () => { let arguments = 1; return arguments; } }; }`,
 				Options: avoidArrows,
-				Output:  []string{`function outer() { let arguments = 1; return { foo() { return arguments; } }; }`},
+				Output:  []string{`function outer() { return { foo() { let arguments = 1; return arguments; } }; }`},
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "expectedMethodShorthand", Line: 1, Column: 48},
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
 				},
 			},
 			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.

@@ -89,6 +89,10 @@ function foo(bar) {
 }
 ```
 
+## Differences from upstream
+
+- With `props: true`, parameter references inside TypeScript `typeof` type queries (for example `(obj as typeof a).x = 1`) are not reported as property modifications because the write targets `obj` rather than parameter `a`. ESLint with `@typescript-eslint/parser` reports `assignmentToFunctionParamProp` on `a`.
+
 ## Original Documentation
 
 - [ESLint: no-param-reassign](https://eslint.org/docs/latest/rules/no-param-reassign)

@@ -283,21 +283,58 @@ func checkSymbolReferences(
 	return reports
 }
 
+const seenInlineCap = 16
+
+// paramSymbolSet deduplicates parameter symbols across plain and destructured
+// parameters. Up to seenInlineCap unique symbols stay in an inline stack buffer
+// with zero heap allocation; larger parameter lists promote to a hash set so
+// wide destructuring remains O(N).
+type paramSymbolSet struct {
+	inline [seenInlineCap]*ast.Symbol
+	count  int
+	set    map[*ast.Symbol]struct{}
+}
+
+func (s *paramSymbolSet) add(sym *ast.Symbol) bool {
+	if s.set != nil {
+		if _, exists := s.set[sym]; exists {
+			return false
+		}
+		s.set[sym] = struct{}{}
+		return true
+	}
+	for i := range s.count {
+		if s.inline[i] == sym {
+			return false
+		}
+	}
+	if s.count < len(s.inline) {
+		s.inline[s.count] = sym
+		s.count++
+		return true
+	}
+	s.set = make(map[*ast.Symbol]struct{}, len(s.inline)*2)
+	for _, existing := range s.inline {
+		s.set[existing] = struct{}{}
+	}
+	s.set[sym] = struct{}{}
+	return true
+}
+
 func checkDestructuredParam(
 	nameNode *ast.Node,
 	opts parsedOptions,
 	ctx rule.RuleContext,
-	seenSymbols []*ast.Symbol,
+	seen *paramSymbolSet,
 	reports []paramReport,
 	fallbackBindings []paramBinding,
-) ([]*ast.Symbol, []paramReport, []paramBinding) {
+) ([]paramReport, []paramBinding) {
 	utils.CollectBindingNames(nameNode, func(ident *ast.Node, name string) {
 		if ctx.Refs != nil {
 			if sym := utils.BindingNameSymbol(ident); sym != nil {
-				if slices.Contains(seenSymbols, sym) {
+				if !seen.add(sym) {
 					return
 				}
-				seenSymbols = append(seenSymbols, sym)
 				if refs := ctx.Refs.References(sym); len(refs) > 0 {
 					reports = checkSymbolReferences(refs, name, opts, reports)
 				}
@@ -311,7 +348,7 @@ func checkDestructuredParam(
 			ignorePropertyMutations: opts.props && isIgnoredPropertyAssignment(opts, name),
 		})
 	})
-	return seenSymbols, reports, fallbackBindings
+	return reports, fallbackBindings
 }
 
 // checkFunction reports reassignments or property modifications that target one
@@ -329,8 +366,7 @@ func checkFunction(fn *ast.Node, opts parsedOptions, ctx rule.RuleContext) {
 
 	var reports []paramReport
 	var fallbackBindings []paramBinding
-	var seenBuf [4]*ast.Symbol
-	seenSymbols := seenBuf[:0]
+	var seen paramSymbolSet
 	checkDuplicateSym := len(params) > 1
 
 	for _, param := range params {
@@ -347,11 +383,8 @@ func checkFunction(fn *ast.Node, opts parsedOptions, ctx rule.RuleContext) {
 			}
 			if ctx.Refs != nil {
 				if sym := utils.BindingNameSymbol(nameNode); sym != nil {
-					if checkDuplicateSym {
-						if slices.Contains(seenSymbols, sym) {
-							continue
-						}
-						seenSymbols = append(seenSymbols, sym)
+					if checkDuplicateSym && !seen.add(sym) {
+						continue
 					}
 					if refs := ctx.Refs.References(sym); len(refs) > 0 {
 						reports = checkSymbolReferences(refs, name, opts, reports)
@@ -367,9 +400,8 @@ func checkFunction(fn *ast.Node, opts parsedOptions, ctx rule.RuleContext) {
 			})
 			continue
 		}
-		checkDuplicateSym = true
-		seenSymbols, reports, fallbackBindings = checkDestructuredParam(
-			nameNode, opts, ctx, seenSymbols, reports, fallbackBindings,
+		reports, fallbackBindings = checkDestructuredParam(
+			nameNode, opts, ctx, &seen, reports, fallbackBindings,
 		)
 	}
 

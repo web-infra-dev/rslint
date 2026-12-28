@@ -8,7 +8,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 func buildUseSpreadMessage() rule.RuleMessage {
@@ -133,7 +132,10 @@ type objectTracker struct {
 
 func (t *objectTracker) staticEvaluator() *staticeval.StaticStringEvaluator {
 	if t.evaluator == nil {
-		t.evaluator = rulectx.For(t.ctx)
+		// Mirror upstream ESLint's ReferenceTracker (no variable scope) and
+		// require pure literal evaluation so autofixing the callee never trusts
+		// mutated object properties or deletes side-effecting key operands.
+		t.evaluator = staticeval.NewStaticStringEvaluatorForPureLiteralKeys()
 	}
 	return t.evaluator
 }
@@ -367,9 +369,10 @@ func memberOf(value trackedValue, name string) trackedValue {
 }
 
 // memberAccessName returns the statically-known member name of a dot or
-// computed member access. Computed names go through the full static string
-// evaluator, so folded forms like `Object["as" + "sign"]` resolve — mirroring
-// ESLint's ReferenceTracker, which resolves member names via getStaticValue.
+// computed member access. Computed names go through the pure literal-key
+// static evaluator (without variable scope and rejecting side-effecting
+// subexpressions), so pure folded forms like `Object["as" + "sign"]` resolve
+// while local bindings and side-effecting keys do not.
 func (t *objectTracker) memberAccessName(node *ast.Node) (string, bool) {
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:

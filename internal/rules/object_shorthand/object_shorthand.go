@@ -334,6 +334,19 @@ func isArgumentsIdentifier(node *ast.Node) bool {
 // `var arguments` is NOT considered a shadow: ESLint hoists it to the
 // function scope where it merges with the implicit `arguments` variable, so
 // references still count as lexical identifiers.
+func isNonArrowFunction(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
+		ast.KindMethodDeclaration, ast.KindGetAccessor,
+		ast.KindSetAccessor, ast.KindConstructor:
+		return true
+	}
+	return false
+}
+
 func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
 	for cur := identifier.Parent; cur != nil; cur = cur.Parent {
 		switch cur.Kind {
@@ -343,6 +356,14 @@ func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
 			return false
 
 		case ast.KindBlock:
+			// A non-arrow function's body block is the function scope itself,
+			// not a nested block scope: a top-level `let`/`const arguments`
+			// there shares the function scope's `arguments` binding in ESLint,
+			// and converting an inner arrow to a method would shadow it with
+			// the method's own `arguments`.
+			if isNonArrowFunction(cur.Parent) {
+				continue
+			}
 			block := cur.AsBlock()
 			if block == nil || block.Statements == nil {
 				continue
