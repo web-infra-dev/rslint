@@ -1660,9 +1660,14 @@ func TestRawTextAndStartParity(t *testing.T) {
 		PathKey:  "/raw-text.ts",
 	}, "const stringValue = /* comment */\n  \"\\#\";\n"+
 		"const templateValue = /* comment */ `head\\@${value}middle\\_${other}tail\\#`;\n"+
-		"const regexValue = /* comment */ /before\\;[é]after/u;\n", core.ScriptKindTS)
+		"const regexValue = /* comment */ /before\\;[é]after/u;\n"+
+		"const triviaOnlyBackslash = /* c:\\foo */ \"plain\";\n"+
+		"const triviaAndLiteralBackslash = /* c:\\foo */ \"\\#\";\n"+
+		"const noBackslash = \"plain\";\n", core.ScriptKindTS)
 
 	literalCount := 0
+	matchedCount := 0
+	skippedCount := 0
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		switch node.Kind {
@@ -1673,21 +1678,33 @@ func TestRawTextAndStartParity(t *testing.T) {
 			ast.KindTemplateTail,
 			ast.KindRegularExpressionLiteral:
 			literalCount++
-			gotText, gotStart := rawTextAndStart(sourceFile, node)
+			gotText, gotStart, gotOK := rawTextWithBackslashAndStart(sourceFile, node)
 			wantText := scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false)
 			wantStart := utils.TrimNodeTextRange(sourceFile, node).Pos()
-			if gotText != wantText || gotStart != wantStart {
+			wantOK := strings.IndexByte(wantText, '\\') >= 0
+			if gotOK != wantOK {
 				t.Errorf(
-					"kind %s: rawTextAndStart() = (%q, %d), want (%q, %d)",
-					node.Kind.String(), gotText, gotStart, wantText, wantStart,
+					"kind %s (%q): rawTextWithBackslashAndStart() ok = %v, want %v",
+					node.Kind.String(), wantText, gotOK, wantOK,
 				)
+			}
+			if wantOK {
+				matchedCount++
+				if gotText != wantText || gotStart != wantStart {
+					t.Errorf(
+						"kind %s: rawTextWithBackslashAndStart() = (%q, %d), want (%q, %d)",
+						node.Kind.String(), gotText, gotStart, wantText, wantStart,
+					)
+				}
+			} else {
+				skippedCount++
 			}
 		}
 		return node.ForEachChild(visit)
 	}
 	sourceFile.AsNode().ForEachChild(visit)
-	if literalCount != 5 {
-		t.Fatalf("literal nodes = %d, want 5", literalCount)
+	if literalCount != 8 || matchedCount != 6 || skippedCount != 2 {
+		t.Fatalf("literal counts = (total %d, matched %d, skipped %d), want (8, 6, 2)", literalCount, matchedCount, skippedCount)
 	}
 }
 

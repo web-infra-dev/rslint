@@ -638,6 +638,20 @@ func TestNoControlRegexRule(t *testing.T) {
 					{MessageId: "unexpected", Line: 1, Column: 17},
 				},
 			},
+			// ── Disabling global RegExp must still check regex literals ──
+			{
+				Code: `/* global RegExp: off */ /\x00/`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 26},
+				},
+			},
+			{
+				Code:    `/\x00/`,
+				Globals: map[string]any{"RegExp": "off"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 1},
+				},
+			},
 		},
 	)
 }

@@ -31,6 +31,7 @@ var NoControlRegexRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		listeners := make(rule.RuleListeners, 3)
 		if mayHaveRegexLiteral {
@@ -69,9 +70,6 @@ func checkRegExpConstructor(
 ) {
 	callee = ast.SkipParentheses(callee)
 	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "RegExp" {
-		return
-	}
-	if !ctx.Globals.Access("RegExp").IsDeclared() {
 		return
 	}
 	if ctx.Refs != nil {

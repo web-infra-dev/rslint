@@ -529,7 +529,6 @@ var NoConstantConditionRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
-		var yieldChecked, fileMayHaveYield bool
 		checkBranch := func(node *ast.Node) {
 			testExpr := getTestExpression(node)
 			if testExpr == nil {
@@ -548,6 +547,7 @@ var NoConstantConditionRule = rule.Rule{
 			}
 		}
 
+		var yieldChecked, fileMayHaveYield bool
 		checkLoop := func(node *ast.Node) {
 			testExpr := getTestExpression(node)
 			if testExpr == nil {

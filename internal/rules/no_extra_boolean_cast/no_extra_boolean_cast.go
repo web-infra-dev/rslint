@@ -362,6 +362,7 @@ var NoExtraBooleanCastRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		opts := parseOptions(ruleOptions)
 

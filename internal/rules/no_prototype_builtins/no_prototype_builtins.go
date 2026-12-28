@@ -74,6 +74,7 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

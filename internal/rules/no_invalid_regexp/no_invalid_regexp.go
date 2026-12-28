@@ -36,6 +36,7 @@ var NoInvalidRegexpRule = rule.Rule{
 			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		opts := parseOptions(ruleCtx, options)
 
@@ -52,9 +53,6 @@ var NoInvalidRegexpRule = rule.Rule{
 				return
 			}
 			if callee.AsIdentifier().Text != "RegExp" {
-				return
-			}
-			if !ruleCtx.Globals.Access("RegExp").IsDeclared() {
 				return
 			}
 			if ruleCtx.Refs != nil {

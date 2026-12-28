@@ -169,6 +169,17 @@ type ruleState struct {
 	memo map[*ast.Node]uint8
 }
 
+func (s *ruleState) setMemo(node *ast.Node, knownBit, valBit uint8, res bool) {
+	if s.memo == nil {
+		s.memo = make(map[*ast.Node]uint8)
+	}
+	entry := s.memo[node] | knownBit
+	if res {
+		entry |= valBit
+	}
+	s.memo[node] = entry
+}
+
 // isLogicalIdentity checks if a node is a logical identity element for the given operator.
 func (s *ruleState) isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 	if node == nil {
@@ -225,14 +236,7 @@ func (s *ruleState) isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 				// Evaluate Right first so left-associative chains like `a || b || true`
 				// hit a trailing identity without walking the entire left spine.
 				res := s.isLogicalIdentity(binary.Right, operator) || s.isLogicalIdentity(binary.Left, operator)
-				if s.memo == nil {
-					s.memo = make(map[*ast.Node]uint8)
-				}
-				entry := s.memo[node] | memoIdentKnown
-				if res {
-					entry |= memoIdentVal
-				}
-				s.memo[node] = entry
+				s.setMemo(node, memoIdentKnown, memoIdentVal, res)
 				return res
 			}
 			// Logical assignment operators
@@ -454,14 +458,7 @@ func (s *ruleState) isConstant(node *ast.Node, inBooleanPosition bool) bool {
 				// In boolean position, any logical identity for && / || is also constant.
 				res = inBooleanPosition && s.isLogicalIdentity(binary.Right, op)
 			}
-			if s.memo == nil {
-				s.memo = make(map[*ast.Node]uint8)
-			}
-			entry := s.memo[node] | knownBit
-			if res {
-				entry |= valBit
-			}
-			s.memo[node] = entry
+			s.setMemo(node, knownBit, valBit, res)
 			return res
 		}
 

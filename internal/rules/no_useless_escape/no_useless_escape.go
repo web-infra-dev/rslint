@@ -31,6 +31,7 @@ var NoUselessEscapeRule = rule.Rule{
 		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '\\') < 0 {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		allowed := parseAllowRegexCharacters(ruleCtx, options)
 
@@ -72,21 +73,25 @@ var NoUselessEscapeRule = rule.Rule{
 	},
 }
 
-func parseAllowRegexCharacters(ctx rule.RuleContext, options []any) map[string]bool {
+// allowRegexCharacters is a distinct named type for rule.CachedByOptions
+// type-isolation across rules sharing an OptionCache.
+type allowRegexCharacters map[string]bool
+
+func parseAllowRegexCharacters(ctx rule.RuleContext, options []any) allowRegexCharacters {
 	if len(options) == 0 {
 		return nil
 	}
-	return rule.CachedByOptions(ctx, options, func() map[string]bool {
+	return rule.CachedByOptions(ctx, options, func() allowRegexCharacters {
 		m, _ := options[0].(map[string]any)
 		arr, ok := m["allowRegexCharacters"].([]interface{})
 		if !ok {
 			return nil
 		}
-		var out map[string]bool
+		var out allowRegexCharacters
 		for _, v := range arr {
 			if s, ok := v.(string); ok {
 				if out == nil {
-					out = make(map[string]bool, len(arr))
+					out = make(allowRegexCharacters, len(arr))
 				}
 				out[s] = true
 			}
@@ -210,37 +215,39 @@ func isDirectiveBlockContainer(node *ast.Node) bool {
 	return false
 }
 
-// rawTextAndStart returns the raw source text of `node` (delimiters included)
-// and its source offset after leading trivia. Computing both together avoids
-// running SkipTrivia twice for every literal. Reparser-transformed literals
-// need the scanner helper's synthesized quotes, so keep its existing behavior
-// on that rare path.
-func rawTextAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int) {
-	if ast.NodeIsMissing(node) {
-		return "", node.Pos()
-	}
-	sourceText := sourceFile.Text()
-	rawStart := scanner.SkipTrivia(sourceText, node.Pos())
-	if node.Flags&ast.NodeFlagsReparserTransformedLiteral != 0 {
-		return scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false), rawStart
-	}
-	return sourceText[rawStart:node.End()], rawStart
-}
-
-// rawTextWithBackslashAndStart returns the raw literal text and start offset
-// only when the literal contains a '\' byte. It first scans node.Pos()..node.End()
-// via SIMD IndexByte to skip scanner.SkipTrivia on backslash-free literals.
+// rawTextWithBackslashAndStart returns the raw literal text (delimiters
+// included) and its source offset after leading trivia only when the literal
+// contains a '\' byte. Scanning node.Pos()..node.End() with strings.IndexByte
+// before scanner.SkipTrivia skips backslash-free literals, and saving the match
+// index avoids re-scanning when the backslash already lies past leading trivia.
+// Reparser-transformed literals need the scanner helper's synthesized quotes,
+// so keep its existing behavior on that rare path.
 func rawTextWithBackslashAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int, bool) {
 	if ast.NodeIsMissing(node) {
 		return "", node.Pos(), false
 	}
 	sourceText := sourceFile.Text()
 	pos, end := node.Pos(), node.End()
-	if pos < 0 || end > len(sourceText) || pos >= end || strings.IndexByte(sourceText[pos:end], '\\') < 0 {
+	if pos < 0 || end > len(sourceText) || pos >= end {
 		return "", pos, false
 	}
-	raw, rawStart := rawTextAndStart(sourceFile, node)
-	if strings.IndexByte(raw, '\\') < 0 {
+	rel := strings.IndexByte(sourceText[pos:end], '\\')
+	if rel < 0 {
+		return "", pos, false
+	}
+	rawStart := scanner.SkipTrivia(sourceText, pos)
+	if rawStart >= end {
+		return "", rawStart, false
+	}
+	if node.Flags&ast.NodeFlagsReparserTransformedLiteral != 0 {
+		raw := scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false)
+		if strings.IndexByte(raw, '\\') < 0 {
+			return "", rawStart, false
+		}
+		return raw, rawStart, true
+	}
+	raw := sourceText[rawStart:end]
+	if pos+rel < rawStart && strings.IndexByte(raw, '\\') < 0 {
 		return "", rawStart, false
 	}
 	return raw, rawStart, true
@@ -506,7 +513,7 @@ var (
 // answered from the byte-level position alone (immediate enclosing class,
 // negate flag, presence of `--`/`&&` in that class). The pre-scan in
 // preScanClass populates the frame metadata before we reach inner content.
-func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed map[string]bool) {
+func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed allowRegexCharacters) {
 	text, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
 	if !ok {
 		return
@@ -670,7 +677,7 @@ func handleRegexIdentityEscape(
 	escapedSize int,
 	stack []regexClassFrame,
 	flags regexputil.RegexFlags,
-	allowed map[string]bool,
+	allowed allowRegexCharacters,
 ) {
 	if escapedSize == 0 {
 		return

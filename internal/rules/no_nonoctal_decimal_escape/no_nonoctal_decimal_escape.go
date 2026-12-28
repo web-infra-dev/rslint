@@ -41,6 +41,7 @@ var NoNonoctalDecimalEscapeRule = rule.Rule{
 		if !mayHaveDecimalEscape(sourceText) {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {

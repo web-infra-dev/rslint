@@ -31,6 +31,7 @@ var NoRegexSpacesRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
 		listeners := make(rule.RuleListeners, 3)
 		if mayHaveRegexLiteral {
@@ -51,11 +52,11 @@ var NoRegexSpacesRule = rule.Rule{
 		if mayCallRegExp {
 			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
-				checkRegExpConstructor(ruleCtx, sf, call.Expression, call.Arguments, node)
+				checkRegExpConstructor(ruleCtx, call.Expression, call.Arguments, node)
 			}
 			listeners[ast.KindNewExpression] = func(node *ast.Node) {
 				newExpr := node.AsNewExpression()
-				checkRegExpConstructor(ruleCtx, sf, newExpr.Expression, newExpr.Arguments, node)
+				checkRegExpConstructor(ruleCtx, newExpr.Expression, newExpr.Arguments, node)
 			}
 		}
 		return listeners
@@ -105,7 +106,7 @@ func reportAndMaybeFix(ctx rule.RuleContext, reportNode *ast.Node, pattern, rawP
 	}
 }
 
-func checkRegExpConstructor(ctx rule.RuleContext, sf *ast.SourceFile, callee *ast.Node, args *ast.NodeList, reportNode *ast.Node) {
+func checkRegExpConstructor(ctx rule.RuleContext, callee *ast.Node, args *ast.NodeList, reportNode *ast.Node) {
 	callee = ast.SkipParentheses(callee)
 	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "RegExp" {
 		return
@@ -123,6 +124,7 @@ func checkRegExpConstructor(ctx rule.RuleContext, sf *ast.SourceFile, callee *as
 	}
 	pattern := patternNode.AsStringLiteral().Text
 
+	sf := ctx.SourceFile
 	patternRange := utils.TrimNodeTextRange(sf, patternNode)
 	rawFull := sf.Text()[patternRange.Pos():patternRange.End()]
 	if len(rawFull) < 2 {
