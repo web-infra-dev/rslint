@@ -313,6 +313,27 @@ export class ConfigModuleHost {
     });
   }
 
+  #requireSession(transactionId: string): ConfigModuleSession {
+    const session = this.#sessions.get(transactionId);
+    if (!session) {
+      throw protocolError(
+        `unknown transaction ${JSON.stringify(transactionId)}`,
+      );
+    }
+    return session;
+  }
+
+  #assertSessionActive(
+    transactionId: string,
+    session: ConfigModuleSession,
+  ): void {
+    if (this.#sessions.get(transactionId) !== session) {
+      throw protocolError(
+        `unknown transaction ${JSON.stringify(transactionId)}`,
+      );
+    }
+  }
+
   /**
    * Build plugin-host inputs for exactly the effective IDs selected by Go.
    * Sources are fingerprinted here before plugin-host preparation; the
@@ -320,18 +341,14 @@ export class ConfigModuleHost {
    */
   async #summarizeEffectiveConfigs(
     transactionId: string,
+    session: ConfigModuleSession,
     effectiveConfigIds: readonly string[],
     signal?: AbortSignal,
     includeConfigs = true,
   ): Promise<ConfigModuleActivationPlan> {
-    const session = this.#sessions.get(transactionId);
-    if (!session) {
-      throw protocolError(
-        `unknown transaction ${JSON.stringify(transactionId)}`,
-      );
-    }
     return this.#enqueue(session, async () => {
       assertNotAborted(signal);
+      this.#assertSessionActive(transactionId, session);
       const stored = this.#effectiveCandidates(session, effectiveConfigIds);
       await this.#verifyFingerprints(stored, 'load', signal);
 
@@ -432,8 +449,10 @@ export class ConfigModuleHost {
     prepare?: (plan: ConfigModuleActivationPlan) => Promise<void>,
   ): Promise<ActivateConfigsResponse> {
     this.#validateActivationRequest(request);
+    const session = this.#requireSession(request.transactionId);
     const plan = await this.#summarizeEffectiveConfigs(
       request.transactionId,
+      session,
       request.effectiveConfigIds,
       signal,
       prepare !== undefined,
@@ -443,10 +462,11 @@ export class ConfigModuleHost {
       eslintPluginEntries: clonePluginEntries(plan.eslintPluginEntries),
     };
     assertNotAborted(signal);
+    this.#assertSessionActive(request.transactionId, session);
     if (prepare !== undefined) {
       await prepare(plan);
       assertNotAborted(signal);
-      await this.#verifyEffectiveConfigs(request, signal);
+      await this.#verifyEffectiveConfigs(request, session, signal);
     }
     return response;
   }
@@ -458,23 +478,21 @@ export class ConfigModuleHost {
    */
   async #verifyEffectiveConfigs(
     request: ActivateConfigsRequest,
+    session: ConfigModuleSession,
     signal?: AbortSignal,
   ): Promise<void> {
     this.#validateActivationRequest(request);
-    const session = this.#sessions.get(request.transactionId);
-    if (!session) {
-      throw protocolError(
-        `unknown transaction ${JSON.stringify(request.transactionId)}`,
-      );
-    }
+    this.#assertSessionActive(request.transactionId, session);
     await this.#enqueue(session, async () => {
       assertNotAborted(signal);
+      this.#assertSessionActive(request.transactionId, session);
       const stored = this.#effectiveCandidates(
         session,
         request.effectiveConfigIds,
       );
       await this.#verifyFingerprints(stored, 'plugin-prepare', signal);
     });
+    this.#assertSessionActive(request.transactionId, session);
   }
 
   /** Drop all normalized module state for a committed or aborted transaction. */

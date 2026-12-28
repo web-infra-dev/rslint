@@ -10,11 +10,12 @@ import * as workerPoolMod from '../src/eslint-plugin/worker-pool.js';
 import { PluginTypeServices } from '../src/eslint-plugin/type-service-host.js';
 import {
   HostTypeBridge,
-  markTransferableBuffer,
+  recordReplyTransfers,
 } from '../src/eslint-plugin/type-service-bridge.js';
 import { WorkerTypeServices } from '../src/eslint-plugin/type-service-worker.js';
 import {
   BRIDGE_CONTROL_BYTES,
+  BRIDGE_WAKE_IDX,
   type TypeServiceBridgeReplyEnvelope,
   type TypeServiceWorkerResponse,
 } from '../src/eslint-plugin/plugin/type-service-protocol.js';
@@ -1695,6 +1696,7 @@ describe('HostTypeBridge buffer transfer', () => {
   test('transfers only explicitly marked host-owned projection/source ArrayBuffers without detaching public caller buffers, subarray views, SharedArrayBuffers, or cached packets', async () => {
     const { port1: workerPort, port2: hostPort } = new MessageChannel();
     const control = new SharedArrayBuffer(BRIDGE_CONTROL_BYTES);
+    const controlView = new Int32Array(control);
     let nextReply!: () => TypeServiceWorkerResponse;
     const activeTask = {
       taskId: 1,
@@ -1722,16 +1724,20 @@ describe('HostTypeBridge buffer transfer', () => {
     };
 
     try {
-      // 1. Explicitly marked host-owned projection.tree -> transferred (detached on host).
-      const ownedProj = markTransferableBuffer(new Uint8Array([1, 2, 3, 4]));
-      nextReply = () => ({
-        projection: {
-          origins: [],
-          reverse: {},
-          aliases: null,
-          tree: ownedProj,
-        },
-      });
+      // 1. Explicitly recorded host-owned projection.tree -> transferred (detached on host).
+      const ownedProj = new Uint8Array([1, 2, 3, 4]);
+      nextReply = () =>
+        recordReplyTransfers(
+          {
+            projection: {
+              origins: [],
+              reverse: {},
+              aliases: null,
+              tree: ownedProj,
+            },
+          },
+          [ownedProj],
+        );
       workerPort.postMessage({
         taskId: 1,
         reqId: 1,
@@ -1741,11 +1747,15 @@ describe('HostTypeBridge buffer transfer', () => {
       expect([...r1.result!.projection!.tree]).toEqual([1, 2, 3, 4]);
       expect(ownedProj.buffer.byteLength).toBe(0);
 
-      // 2. Explicitly marked host-owned source.tree -> transferred (detached on host).
-      const ownedSource = markTransferableBuffer(new Uint8Array([5, 6, 7]));
-      nextReply = () => ({
-        source: { fileName: '/b.ts', tree: ownedSource },
-      });
+      // 2. Explicitly recorded host-owned source.tree -> transferred (detached on host).
+      const ownedSource = new Uint8Array([5, 6, 7]);
+      nextReply = () =>
+        recordReplyTransfers(
+          {
+            source: { fileName: '/b.ts', tree: ownedSource },
+          },
+          [ownedSource],
+        );
       workerPort.postMessage({
         taskId: 1,
         reqId: 2,
@@ -1886,6 +1896,204 @@ describe('HostTypeBridge buffer transfer', () => {
       expect([...r7.result!.packets![0]]).toEqual([82, 84, 83, 54]);
       expect(cachedPacket.buffer.byteLength).toBe(4);
       expect([...cachedPacket]).toEqual([82, 84, 83, 54]);
+
+      // 8. Native PluginTypeServices host replies (assumeTransportOwnedTrees=true)
+      //    record transfer lists at construction time for both projection and source trees.
+      const nativeHost = new PluginTypeServices();
+      const nativeDescriptor = {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      };
+      const nativeProjTree = new Uint8Array([61, 62, 63]);
+      const nativeProjReply = await nativeHost.query(
+        {
+          session: 's-native',
+          generation: 1,
+          open: true,
+          projection: '/native-proj.ts',
+        },
+        new AbortController().signal,
+        async (req) =>
+          req.open
+            ? { descriptor: nativeDescriptor }
+            : {
+                projection: {
+                  origins: [],
+                  reverse: {},
+                  aliases: null,
+                  tree: nativeProjTree,
+                },
+              },
+        true,
+      );
+      nextReply = () => nativeProjReply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 8,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/native-proj.ts',
+        },
+      });
+      const r8 = await waitReply(8);
+      expect([...r8.result!.projection!.tree]).toEqual([61, 62, 63]);
+      expect(nativeProjTree.buffer.byteLength).toBe(0);
+
+      const nativeSourceTree = new Uint8Array([64, 65]);
+      const nativeSourceReply = await nativeHost.query(
+        {
+          session: 's-native',
+          generation: 1,
+          source: '/native-src.ts',
+        },
+        new AbortController().signal,
+        async () => ({
+          source: { fileName: '/native-src.ts', tree: nativeSourceTree },
+        }),
+        true,
+      );
+      nextReply = () => nativeSourceReply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 9,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          source: '/native-src.ts',
+        },
+      });
+      const r9 = await waitReply(9);
+      expect([...r9.result!.source!.tree!]).toEqual([64, 65]);
+      expect(nativeSourceTree.buffer.byteLength).toBe(0);
+      nativeHost.close();
+
+      // 9. Custom transport replies with single-shot getters (trees.shift()):
+      //    HostTypeBridge must not inspect custom replies before postMessage,
+      //    so each getter runs exactly once and the worker receives [10, 20].
+      const sourceTrees: Array<Uint8Array | undefined> = [
+        new Uint8Array([10, 20]),
+      ];
+      let sourceGetterCalls = 0;
+      const wakeBeforeSingleShot = Atomics.load(controlView, BRIDGE_WAKE_IDX);
+      nextReply = () => ({
+        source: {
+          fileName: '/getter-once.ts',
+          get tree() {
+            sourceGetterCalls++;
+            return sourceTrees.shift();
+          },
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 10,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          source: '/getter-once.ts',
+        },
+      });
+      const r10 = await waitReply(10);
+      expect(sourceGetterCalls).toBe(1);
+      expect(r10.error).toBeUndefined();
+      expect([...r10.result!.source!.tree!]).toEqual([10, 20]);
+      expect(Atomics.load(controlView, BRIDGE_WAKE_IDX)).toBeGreaterThan(
+        wakeBeforeSingleShot,
+      );
+
+      const projectionTrees: Array<Uint8Array | undefined> = [
+        new Uint8Array([10, 20]),
+      ];
+      let projectionGetterCalls = 0;
+      nextReply = () => ({
+        projection: {
+          origins: [],
+          reverse: {},
+          aliases: null,
+          get tree() {
+            projectionGetterCalls++;
+            return projectionTrees.shift() as Uint8Array;
+          },
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 11,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/getter-once-proj.ts',
+        },
+      });
+      const r11 = await waitReply(11);
+      expect(projectionGetterCalls).toBe(1);
+      expect(r11.error).toBeUndefined();
+      expect([...r11.result!.projection!.tree]).toEqual([10, 20]);
+
+      // 10. Custom transport reply whose getter throws Error('read failed'):
+      //     HostTypeBridge catches inside try, emits no unhandled rejection,
+      //     sends an error reply, wakes the worker cleanly, and stays usable.
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandledRejection);
+      try {
+        let throwingCalls = 0;
+        const wakeBeforeThrow = Atomics.load(controlView, BRIDGE_WAKE_IDX);
+        nextReply = () => ({
+          source: {
+            fileName: '/getter-throws.ts',
+            get tree(): Uint8Array {
+              throwingCalls++;
+              throw new Error('read failed');
+            },
+          },
+        });
+        workerPort.postMessage({
+          taskId: 1,
+          reqId: 12,
+          request: {
+            session: 's-transfer',
+            generation: 1,
+            source: '/getter-throws.ts',
+          },
+        });
+        const r12 = await waitReply(12);
+        // Wait a timer turn so any accidental unhandled rejection would surface.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(throwingCalls).toBe(1);
+        expect(unhandledRejections).toEqual([]);
+        expect(r12).toEqual({
+          reqId: 12,
+          error: { name: 'Error', message: 'read failed' },
+        });
+        expect(Atomics.load(controlView, BRIDGE_WAKE_IDX)).toBeGreaterThan(
+          wakeBeforeThrow,
+        );
+
+        // Subsequent request over the same bridge continues working normally.
+        nextReply = () => ({
+          source: { fileName: '/after-throw.ts', tree: new Uint8Array([99]) },
+        });
+        workerPort.postMessage({
+          taskId: 1,
+          reqId: 13,
+          request: {
+            session: 's-transfer',
+            generation: 1,
+            source: '/after-throw.ts',
+          },
+        });
+        const r13 = await waitReply(13);
+        expect(r13.error).toBeUndefined();
+        expect([...r13.result!.source!.tree!]).toEqual([99]);
+      } finally {
+        process.off('unhandledRejection', onUnhandledRejection);
+      }
     } finally {
       bridge?.close();
       workerPort.close();

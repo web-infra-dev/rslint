@@ -29,61 +29,59 @@ function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
   return 'resizable' in buffer && buffer.resizable === true;
 }
 
-const ownedTransferBuffers = new WeakSet<ArrayBuffer>();
+const replyTransferLists = new WeakMap<
+  TypeServiceWorkerResponse,
+  ArrayBuffer[]
+>();
 
 /**
- * Mark a freshly allocated, unshared `Uint8Array`'s backing `ArrayBuffer` as
- * exclusively owned by the host reply so `HostTypeBridge` can transfer it
- * zero-copy across the worker `MessagePort`.
+ * Record transfer metadata for a host-owned `TypeServiceWorkerResponse` at
+ * construction time so `HostTypeBridge` can transfer its exclusively owned
+ * backing `ArrayBuffer`s zero-copy without inspecting arbitrary caller-owned
+ * replies before `MessagePort.postMessage`.
  *
- * Only call this on buffers allocated by the host boundary itself (never on
- * arbitrary `Uint8Array`s supplied by public transports or cached packets).
+ * Only call this on host-owned replies with buffers allocated by the host
+ * boundary itself (or standalone buffers explicitly owned by the native IPC
+ * transport reply) — never on arbitrary `Uint8Array`s supplied by public
+ * transports or cached packets.
  */
-export function markTransferableBuffer(buf: Uint8Array): Uint8Array {
-  if (
-    buf.byteOffset === 0 &&
-    buf.byteLength > 0 &&
-    buf.buffer instanceof ArrayBuffer &&
-    !isResizableArrayBuffer(buf.buffer) &&
-    buf.byteLength === buf.buffer.byteLength
-  ) {
-    ownedTransferBuffers.add(buf.buffer);
-  }
-  return buf;
-}
-
-function collectTransferList(
-  result: TypeServiceWorkerResponse | undefined,
-): ArrayBuffer[] | undefined {
-  if (!result) return undefined;
+export function recordReplyTransfers(
+  reply: TypeServiceWorkerResponse,
+  buffers: readonly Uint8Array[],
+): TypeServiceWorkerResponse {
   let transfer: ArrayBuffer[] | undefined;
-  const add = (buf: Uint8Array | undefined): void => {
-    // Only transfer standalone, non-resizable ArrayBuffers explicitly marked as
-    // freshly owned by the host boundary (never public caller Uint8Arrays,
-    // subarray views of a shared slab/Buffer pool, SharedArrayBuffers,
-    // WebAssembly.Memory buffers, or cached packets).
+  for (const buf of buffers) {
+    // Only transfer standalone, non-resizable ArrayBuffers explicitly owned by
+    // the host boundary (never subarray views of a shared slab/Buffer pool,
+    // SharedArrayBuffers, WebAssembly.Memory buffers, or empty views).
     if (
-      buf === undefined ||
       buf.byteOffset !== 0 ||
       buf.byteLength === 0 ||
       !(buf.buffer instanceof ArrayBuffer) ||
       isResizableArrayBuffer(buf.buffer) ||
-      buf.byteLength !== buf.buffer.byteLength ||
-      !ownedTransferBuffers.has(buf.buffer)
+      buf.byteLength !== buf.buffer.byteLength
     ) {
-      return;
-    }
-    if (result.packets?.some((packet) => packet.buffer === buf.buffer)) {
-      return;
+      continue;
     }
     if (!transfer) {
       transfer = [buf.buffer];
     } else if (!transfer.includes(buf.buffer)) {
       transfer.push(buf.buffer);
     }
-  };
-  add(result.projection?.tree);
-  add(result.source?.tree);
+  }
+  if (transfer) {
+    replyTransferLists.set(reply, transfer);
+  }
+  return reply;
+}
+
+function takeTransferList(
+  result: TypeServiceWorkerResponse | undefined,
+): ArrayBuffer[] | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const transfer = replyTransferLists.get(result);
+  if (!transfer) return undefined;
+  replyTransferLists.delete(result);
   return transfer;
 }
 
@@ -169,10 +167,9 @@ export class HostTypeBridge {
         ) {
           return;
         }
-        const transfer = collectTransferList(reply.result);
         try {
+          const transfer = takeTransferList(reply.result);
           if (transfer) {
-            for (const buf of transfer) ownedTransferBuffers.delete(buf);
             msg.port.postMessage(reply, transfer);
           } else {
             msg.port.postMessage(reply);

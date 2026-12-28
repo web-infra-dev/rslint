@@ -783,4 +783,90 @@ describe('ConfigModuleHost', () => {
       await cleanupTempDir(root);
     }
   });
+
+  test('rejects pending activateConfigs without prepare when session is deleted or replaced mid-flight', async () => {
+    const root = createTempDir();
+    const cfg = candidate(root, 'a', 'rslint.config.mjs');
+    fs.writeFileSync(
+      cfg.configPath,
+      'export default [{ plugins: { demo: { rules: { example: {} } } } }];\n',
+    );
+
+    try {
+      // 1. Immediate deleteSession while activateConfigs (without prepare) is pending
+      //    using the default file loader.
+      const defaultHost = new ConfigModuleHost();
+      await defaultHost.loadConfigs(request('tx', [cfg]));
+      const pendingImmediate = defaultHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx',
+        effectiveConfigIds: ['a'],
+      });
+      expect(defaultHost.deleteSession('tx')).toBe(true);
+      await expect(pendingImmediate).rejects.toThrow(
+        'unknown transaction "tx"',
+      );
+
+      // 2. deleteSession while the single fingerprint read is actively in flight
+      //    still rejects after await and preserves the single fingerprint read.
+      let readStarted = deferred<void>();
+      let releaseRead = deferred<void>();
+      let pauseReads = false;
+      let readCount = 0;
+      const inflightHost = new ConfigModuleHost({
+        loadCached: async () => [
+          { plugins: { demo: { rules: { example: {} } } } },
+        ],
+        readSource: async (configPath) => {
+          readCount++;
+          if (pauseReads) {
+            readStarted.resolve();
+            await releaseRead.promise;
+          }
+          return fs.promises.readFile(configPath);
+        },
+      });
+      await inflightHost.loadConfigs(request('tx-inflight', [cfg]));
+      readCount = 0;
+      pauseReads = true;
+
+      const pendingInflight = inflightHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-inflight',
+        effectiveConfigIds: ['a'],
+      });
+      await readStarted.promise;
+      expect(inflightHost.deleteSession('tx-inflight')).toBe(true);
+      releaseRead.resolve();
+      await expect(pendingInflight).rejects.toThrow(
+        'unknown transaction "tx-inflight"',
+      );
+      expect(readCount).toBe(1);
+
+      // 3. Deleting and re-registering a new session with the same transactionId
+      //    while activation is in flight still rejects the superseded activation.
+      pauseReads = false;
+      await inflightHost.loadConfigs(request('tx-replaced', [cfg]));
+      readStarted = deferred<void>();
+      releaseRead = deferred<void>();
+      pauseReads = true;
+
+      const pendingReplaced = inflightHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-replaced',
+        effectiveConfigIds: ['a'],
+      });
+      await readStarted.promise;
+      expect(inflightHost.deleteSession('tx-replaced')).toBe(true);
+      pauseReads = false;
+      await inflightHost.loadConfigs(request('tx-replaced', [cfg]));
+      releaseRead.resolve();
+      await expect(pendingReplaced).rejects.toThrow(
+        'unknown transaction "tx-replaced"',
+      );
+      inflightHost.deleteSession('tx-replaced');
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
 });

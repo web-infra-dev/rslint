@@ -17,7 +17,7 @@ import type {
   TypeServiceWorkerRequest,
   TypeServiceWorkerResponse,
 } from './plugin/type-service-protocol.js';
-import { markTransferableBuffer } from './type-service-bridge.js';
+import { recordReplyTransfers } from './type-service-bridge.js';
 
 const MAX_SESSION_CACHE_BYTES = 8 << 20;
 const MAX_HOST_CACHE_BYTES = 32 << 20;
@@ -58,9 +58,12 @@ const bytes = (value: string | Uint8Array): Uint8Array =>
 function treeBytes(
   value: string | Uint8Array,
   assumeTransportOwned: boolean,
-): Uint8Array {
+): { bytes: Uint8Array; transferable: boolean } {
   if (typeof value === 'string') {
-    return markTransferableBuffer(detach(Buffer.from(value, 'base64')));
+    return {
+      bytes: detach(Buffer.from(value, 'base64')),
+      transferable: true,
+    };
   }
   if (
     value.byteOffset === 0 &&
@@ -68,11 +71,17 @@ function treeBytes(
     value.buffer instanceof ArrayBuffer &&
     !('resizable' in value.buffer && value.buffer.resizable === true)
   ) {
-    return assumeTransportOwned ? markTransferableBuffer(value) : value;
+    return {
+      bytes: value,
+      transferable: assumeTransportOwned,
+    };
   }
   const copy = new Uint8Array(value.byteLength);
   copy.set(value);
-  return markTransferableBuffer(copy);
+  return {
+    bytes: copy,
+    transferable: true,
+  };
 }
 
 function closedError(): Error {
@@ -120,17 +129,22 @@ function extractProjection(
   requested: string | undefined,
   result: TypeServiceHostResponse | undefined,
   assumeTransportOwned: boolean,
+  transfers: Uint8Array[],
 ): TypeServiceWorkerResponse['projection'] {
   const projection = result?.projection;
   if (requested !== undefined && !projection) {
     throw new Error('missing type service projection');
   }
-  return projection
-    ? {
-        ...projection,
-        tree: treeBytes(projection.tree, assumeTransportOwned),
-      }
-    : undefined;
+  if (!projection) return undefined;
+  const { tree: rawTree, ...rest } = projection;
+  const tree = treeBytes(rawTree, assumeTransportOwned);
+  if (tree.transferable) {
+    transfers.push(tree.bytes);
+  }
+  return {
+    ...rest,
+    tree: tree.bytes,
+  };
 }
 
 /**
@@ -516,14 +530,19 @@ export class PluginTypeServices {
             ? await projectionPromise
             : undefined;
           this.assertActive(request.session, owner, false, signal);
-          return {
+          const transfers: Uint8Array[] = [];
+          const reply: TypeServiceWorkerResponse = {
             descriptor: active.descriptor,
             projection: extractProjection(
               request.projection,
               projectionResult,
               assumeTransportOwnedTrees,
+              transfers,
             ),
           };
+          return transfers.length > 0
+            ? recordReplyTransfers(reply, transfers)
+            : reply;
         } finally {
           if (onCallerAbort) {
             signal.removeEventListener('abort', onCallerAbort);
@@ -547,7 +566,8 @@ export class PluginTypeServices {
       ) {
         throw new Error('missing or foreign type service descriptor');
       }
-      return {
+      const transfers: Uint8Array[] = [];
+      const reply: TypeServiceWorkerResponse = {
         descriptor: request.open
           ? syntaxOnly
             ? result.descriptor
@@ -557,8 +577,12 @@ export class PluginTypeServices {
           request.projection,
           result,
           assumeTransportOwnedTrees,
+          transfers,
         ),
       };
+      return transfers.length > 0
+        ? recordReplyTransfers(reply, transfers)
+        : reply;
     }
 
     if (request.source !== undefined) {
@@ -570,18 +594,23 @@ export class PluginTypeServices {
         transport,
         signal,
       );
-      return result.source
-        ? {
-            source: {
-              fileName: result.source.fileName,
-              path: result.source.path,
-              languageVersion: result.source.languageVersion,
-              tree: result.source.tree
-                ? treeBytes(result.source.tree, assumeTransportOwnedTrees)
-                : undefined,
-            },
-          }
-        : {};
+      const rawSource = result.source;
+      if (!rawSource) return {};
+      const rawTree = rawSource.tree;
+      const tree = rawTree
+        ? treeBytes(rawTree, assumeTransportOwnedTrees)
+        : undefined;
+      const reply: TypeServiceWorkerResponse = {
+        source: {
+          fileName: rawSource.fileName,
+          path: rawSource.path,
+          languageVersion: rawSource.languageVersion,
+          tree: tree?.bytes,
+        },
+      };
+      return tree?.transferable
+        ? recordReplyTransfers(reply, [tree.bytes])
+        : reply;
     }
 
     const queries = request.queries ?? [];
