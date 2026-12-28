@@ -39,28 +39,47 @@ var SwitchExhaustivenessCheckRule = rule.CreateRule(rule.Rule{
 // without the `i` flag, exactly like upstream's `new RegExp(pattern, "u")`.
 var defaultCommentPattern = esregexp.MustCompile(`^no default$`, "iu")
 
-func parseOptions(options []any) SwitchExhaustivenessCheckOptions {
-	opts := SwitchExhaustivenessCheckOptions{
-		AllowDefaultCaseForExhaustiveSwitch: true,
-	}
+type compiledOptions struct {
+	opts           SwitchExhaustivenessCheckOptions
+	commentPattern *esregexp.RegExp
+}
 
-	if len(options) == 0 {
-		return opts
-	}
-	optsMap, _ := options[0].(map[string]any)
-	if v, ok := optsMap["allowDefaultCaseForExhaustiveSwitch"].(bool); ok {
-		opts.AllowDefaultCaseForExhaustiveSwitch = v
-	}
-	if v, ok := optsMap["requireDefaultForNonUnion"].(bool); ok {
-		opts.RequireDefaultForNonUnion = v
-	}
-	if v, ok := optsMap["considerDefaultExhaustiveForUnions"].(bool); ok {
-		opts.ConsiderDefaultExhaustiveForUnions = v
-	}
-	if v, ok := optsMap["defaultCaseCommentPattern"].(string); ok {
-		opts.DefaultCaseCommentPattern = &v
-	}
-	return opts
+func parseOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+		opts := SwitchExhaustivenessCheckOptions{
+			AllowDefaultCaseForExhaustiveSwitch: true,
+		}
+
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]any)
+			if v, ok := optsMap["allowDefaultCaseForExhaustiveSwitch"].(bool); ok {
+				opts.AllowDefaultCaseForExhaustiveSwitch = v
+			}
+			if v, ok := optsMap["requireDefaultForNonUnion"].(bool); ok {
+				opts.RequireDefaultForNonUnion = v
+			}
+			if v, ok := optsMap["considerDefaultExhaustiveForUnions"].(bool); ok {
+				opts.ConsiderDefaultExhaustiveForUnions = v
+			}
+			if v, ok := optsMap["defaultCaseCommentPattern"].(string); ok {
+				opts.DefaultCaseCommentPattern = &v
+			}
+		}
+
+		commentPattern := defaultCommentPattern
+		if opts.DefaultCaseCommentPattern != nil {
+			// An invalid pattern is rejected by the schema's `format: "regex"`
+			// before linting starts, so this compile error is only defensive.
+			if compiled, err := esregexp.Compile(*opts.DefaultCaseCommentPattern, "u"); err == nil {
+				commentPattern = compiled
+			}
+		}
+
+		return compiledOptions{
+			opts:           opts,
+			commentPattern: commentPattern,
+		}
+	})
 }
 
 // defaultCaseRef tracks a switch's "effective default": either a real
@@ -108,23 +127,16 @@ type missingCase struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
-
-	commentPattern := defaultCommentPattern
-	if opts.DefaultCaseCommentPattern != nil {
-		// An invalid pattern is rejected by the schema's `format: "regex"`
-		// before linting starts, so this compile error is only defensive.
-		if compiled, err := esregexp.Compile(*opts.DefaultCaseCommentPattern, "u"); err == nil {
-			commentPattern = compiled
-		}
+	if ctx.TypeChecker == nil {
+		return rule.RuleListeners{}
 	}
+
+	parsed := parseOptions(ctx, options)
+	opts := parsed.opts
+	commentPattern := parsed.commentPattern
 
 	return rule.RuleListeners{
 		ast.KindSwitchStatement: func(node *ast.Node) {
-			if ctx.TypeChecker == nil {
-				return
-			}
-
 			switchStmt := node.AsSwitchStatement()
 			if switchStmt == nil || switchStmt.CaseBlock == nil {
 				return
@@ -134,7 +146,22 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			meta := getSwitchMetadata(ctx, node, switchStmt, caseBlock.Clauses.Nodes, commentPattern)
+			clauses := caseBlock.Clauses.Nodes
+			var defaultClause *ast.Node
+			for _, clause := range clauses {
+				if clause.Kind == ast.KindDefaultClause {
+					defaultClause = clause
+					break
+				}
+			}
+			// When default is allowed on exhaustive switches and counts as
+			// exhaustive for unions, a present `default:` clause satisfies all
+			// three checks without needing discriminant or case type lookups.
+			if defaultClause != nil && opts.ConsiderDefaultExhaustiveForUnions && opts.AllowDefaultCaseForExhaustiveSwitch {
+				return
+			}
+
+			meta := getSwitchMetadata(ctx, node, switchStmt, clauses, defaultClause, commentPattern, opts)
 
 			checkSwitchExhaustive(ctx, node, switchStmt, caseBlock, meta, opts)
 			checkSwitchUnnecessaryDefaultCase(ctx, meta, opts)
@@ -148,66 +175,81 @@ func getSwitchMetadata(
 	node *ast.Node,
 	switchStmt *ast.SwitchStatement,
 	clauses []*ast.Node,
+	defaultClause *ast.Node,
 	commentPattern *esregexp.RegExp,
+	opts SwitchExhaustivenessCheckOptions,
 ) switchMetadata {
-	var defaultClause *ast.Node
-	for _, clause := range clauses {
-		if clause.Kind == ast.KindDefaultClause {
-			defaultClause = clause
-			break
-		}
-	}
 
 	discriminant := ast.SkipParentheses(switchStmt.Expression)
 	discriminantType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, discriminant)
 
-	symbolName := ""
-	if sym := discriminantType.Symbol(); sym != nil {
-		symbolName = sym.Name()
-	}
-
-	containsNonLiteralType := doesTypeContainNonLiteralType(discriminantType)
-
-	caseTypes := map[*checker.Type]bool{}
-	for _, clause := range clauses {
-		if clause.Kind != ast.KindCaseClause {
-			// A `default:` clause has no test expression.
-			continue
-		}
-		clauseData := clause.AsCaseClause()
-		if clauseData == nil || clauseData.Expression == nil {
-			continue
-		}
-		caseTypes[utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, ast.SkipParentheses(clauseData.Expression))] = true
-	}
-
-	// "missing", "optional" and "undefined" types are different runtime
-	// objects, but all of them have TypeFlagsUndefined, so a case already
-	// covering any of them is treated as covering the constituent below.
-	hasUndefinedCase := false
-	for t := range caseTypes {
-		if utils.IsTypeFlagSet(t, checker.TypeFlagsUndefined) {
-			hasUndefinedCase = true
-			break
-		}
-	}
-
-	var missing []*checker.Type
-	for _, unionPart := range utils.UnionTypeParts(discriminantType) {
-		for _, part := range utils.IntersectionTypeParts(unionPart) {
-			if caseTypes[part] || !isTypeLiteralLikeType(part) {
-				continue
-			}
-			if hasUndefinedCase && utils.IsTypeFlagSet(part, checker.TypeFlagsUndefined) {
-				continue
-			}
-			missing = append(missing, part)
-		}
-	}
+	containsNonLiteralType, hasLiteralLikeConstituent := inspectDiscriminantType(discriminantType)
 
 	defaultCase := defaultCaseRef{clause: defaultClause}
-	if defaultClause == nil {
-		defaultCase.comment = getCommentDefaultCase(ctx, node, clauses, commentPattern)
+	commentChecked := defaultClause != nil
+	ensureDefaultComment := func() {
+		if !commentChecked {
+			commentChecked = true
+			defaultCase.comment = getCommentDefaultCase(ctx, node, clauses, commentPattern)
+		}
+	}
+
+	// Resolve a comment-based default before evaluating case clauses when
+	// considerDefaultExhaustiveForUnions can short-circuit case type lookups.
+	if opts.ConsiderDefaultExhaustiveForUnions && !commentChecked {
+		ensureDefaultComment()
+	}
+
+	needMissingForExhaustive := !opts.ConsiderDefaultExhaustiveForUnions || !defaultCase.exists()
+	needMissingForUnnecessaryDefault := !opts.AllowDefaultCaseForExhaustiveSwitch && !containsNonLiteralType
+
+	var missing []*checker.Type
+	if hasLiteralLikeConstituent && (needMissingForExhaustive || needMissingForUnnecessaryDefault) {
+		caseTypes := make(map[*checker.Type]bool, len(clauses))
+		hasUndefinedCase := false
+		for _, clause := range clauses {
+			if clause.Kind != ast.KindCaseClause {
+				// A `default:` clause has no test expression.
+				continue
+			}
+			clauseData := clause.AsCaseClause()
+			if clauseData == nil || clauseData.Expression == nil {
+				continue
+			}
+			caseType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, ast.SkipParentheses(clauseData.Expression))
+			caseTypes[caseType] = true
+			// "missing", "optional" and "undefined" types are different runtime
+			// objects, but all of them have TypeFlagsUndefined, so a case already
+			// covering any of them is treated as covering the constituent below.
+			if !hasUndefinedCase && utils.IsTypeFlagSet(caseType, checker.TypeFlagsUndefined) {
+				hasUndefinedCase = true
+			}
+		}
+
+		for _, unionPart := range utils.UnionTypeParts(discriminantType) {
+			for _, part := range utils.IntersectionTypeParts(unionPart) {
+				if caseTypes[part] || !isTypeLiteralLikeType(part) {
+					continue
+				}
+				if hasUndefinedCase && utils.IsTypeFlagSet(part, checker.TypeFlagsUndefined) {
+					continue
+				}
+				missing = append(missing, part)
+			}
+		}
+	}
+
+	if !commentChecked && (len(missing) > 0 ||
+		(!opts.AllowDefaultCaseForExhaustiveSwitch && !containsNonLiteralType) ||
+		(opts.RequireDefaultForNonUnion && containsNonLiteralType)) {
+		ensureDefaultComment()
+	}
+
+	symbolName := ""
+	if len(missing) > 0 {
+		if sym := discriminantType.Symbol(); sym != nil {
+			symbolName = sym.Name()
+		}
 	}
 
 	return switchMetadata{
@@ -263,24 +305,29 @@ func isTypeLiteralLikeType(t *checker.Type) bool {
 	)
 }
 
-// doesTypeContainNonLiteralType reports whether any union constituent of t
-// has no literal-like intersection part, e.g. `"foo" | number` (true) versus
-// `"foo" | "bar"` (false). Default cases are never superfluous in switches
-// with non-literal types.
-func doesTypeContainNonLiteralType(t *checker.Type) bool {
+// inspectDiscriminantType classifies a switch discriminant type in a single
+// pass, reporting whether any union constituent has no literal-like
+// intersection part (containsNonLiteralType) and whether any constituent has
+// at least one literal-like part to check against switch cases
+// (hasLiteralLikeConstituent).
+func inspectDiscriminantType(t *checker.Type) (containsNonLiteralType bool, hasLiteralLikeConstituent bool) {
 	for _, unionPart := range utils.UnionTypeParts(t) {
-		allNonLiteral := true
+		branchHasLiteral := false
 		for _, part := range utils.IntersectionTypeParts(unionPart) {
 			if isTypeLiteralLikeType(part) {
-				allNonLiteral = false
+				branchHasLiteral = true
+				hasLiteralLikeConstituent = true
 				break
 			}
 		}
-		if allNonLiteral {
-			return true
+		if !branchHasLiteral {
+			containsNonLiteralType = true
+		}
+		if containsNonLiteralType && hasLiteralLikeConstituent {
+			return true, true
 		}
 	}
-	return false
+	return containsNonLiteralType, hasLiteralLikeConstituent
 }
 
 func typeToString(typeChecker *checker.Checker, t *checker.Type) string {

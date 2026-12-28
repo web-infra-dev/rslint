@@ -6,10 +6,19 @@
 package no_unused_private_class_members
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnusedPrivateClassMembersExtras(t *testing.T) {
@@ -757,7 +766,56 @@ class C {
   }
 }
     `},
-
+		// ---- Locks in ctx.Refs alias tracking: shorthand object literal value
+		// `{ self }` is a READ, NOT a destructuring assignment, so `self` is
+		// not invalidated. ----
+		{Code: `
+class C {
+  private prop = 1;
+  method() {
+    let self = this;
+    const wrapped = { self };
+    void wrapped;
+    return self.prop;
+  }
+}
+    `},
+		// ---- Locks in ctx.Refs alias tracking for static methods ----
+		{Code: `
+class C {
+  private static prop = 1;
+  static method() {
+    const self = this;
+    return self.prop;
+  }
+}
+    `},
+		// ---- Locks in lazy per-class maps + privateClassStack across nested
+		// public-only inner class accessing outer class's private member. ----
+		{Code: `
+class Outer {
+  private prop = 1;
+  method() {
+    class PublicInner {
+      public x = 2;
+      read(o: Outer) {
+        return this.x + o.prop;
+      }
+    }
+    return PublicInner;
+  }
+}
+    `},
+		// ---- Locks in hash-only class (no `private` keyword) with unrelated
+		// property accesses. ----
+		{Code: `
+class HashOnly {
+  #secret = 1;
+  method(other: { a: number; b: number }) {
+    return other.a + other.b + this.#secret;
+  }
+}
+    `},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Locks in member-collection: overloaded method signatures —
 		// only the implementation body matters, all overloads share one
@@ -1440,5 +1498,197 @@ class C {
 				{MessageId: "unusedPrivateClassMember", Line: 4, Column: 11},
 			},
 		},
+
+		// ---- Locks ctx.Refs invalidation on shorthand object destructuring
+		// assignment `({ self } = ...)` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    ({ self } = { self: other });
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on renamed object destructuring
+		// assignment `({ a: self } = ...)` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    ({ a: self } = { a: other });
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on array destructuring with default
+		// `[self = other] = []` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    [self = other] = [];
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on direct `let self = this` followed
+		// by logical compound assignment `self ??= other` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    self ??= other;
+    return self.prop;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on static `let self = this`
+		// reassigned before/after access ----
+		{
+			Code: `
+class C {
+  private static prop = 1;
+  static method(other: typeof C) {
+    let self = this;
+    const v = self.prop;
+    self = other;
+    return v;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 18},
+			},
+		},
 	})
+}
+
+func BenchmarkNoUnusedPrivateClassMembersHotPath(b *testing.B) {
+	var source strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&source, `export function work%d(input: number[]) {
+  let acc = 0;
+  let step = 1;
+  for (let idx = 0; idx < input.length; idx++) {
+    acc += input[idx];
+    step++;
+    [acc, step] = [step, acc];
+  }
+  return acc + step;
+}
+export class PublicOnly%d {
+  public value = 1;
+  run(other: { value: number }) {
+    let local = other.value;
+    local += this.value;
+    this.value = local;
+    return other.value;
+  }
+}
+`, i, i)
+	}
+	for i := range 20 {
+		fmt.Fprintf(&source, `export class WithPrivate%d {
+  private used = 1;
+  private unused = 2;
+  compute(items: number[]) {
+    let total = this.used;
+    for (let j = 0; j < items.length; j++) {
+      total += items[j];
+    }
+    return total;
+  }
+}
+`, i)
+	}
+
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+	}
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		b.Fatal("failed to resolve main.ts")
+	}
+	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoUnusedPrivateClassMembersRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: NoUnusedPrivateClassMembersRule.RequiresTypeInfo,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnusedPrivateClassMembersRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatalf("PrepareLintPlan: %v", err)
+	}
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		count := 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { count++ }},
+		})
+		if err != nil {
+			b.Fatalf("RunLinter: %v", err)
+		}
+		if count != 20 {
+			b.Fatalf("expected 20 diagnostics, got %d", count)
+		}
+	}
 }

@@ -6,10 +6,19 @@
 package no_unnecessary_qualifier
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnnecessaryQualifierExtras(t *testing.T) {
@@ -213,6 +222,93 @@ class C {
     return o.#x;
   }
 }
+    `},
+		// ---- Cycle panic regression: self-referencing merged namespace/import alias ----
+		// `import X = X` merged with `namespace X` leaves SymbolFlagsAlias set
+		// alongside SymbolFlagsValueModule, so tsgo's resolveAlias returns X
+		// itself instead of unknownSymbol. Accessing X.a from another namespace
+		// must terminate cleanly without stack-overflowing symbolIsNamespaceInScope.
+		{Code: `
+import X = X;
+namespace X {
+  export const a = 1;
+}
+namespace Outer {
+  export const b = X.a;
+}
+    `},
+		// ---- Cycle panic regression: mutually cyclic merged namespace/import aliases ----
+		// Two-hop alias cycle X -> Y -> X merged with namespaces must not
+		// infinite-recurse in symbolIsNamespaceInScope.
+		{Code: `
+import X = Y;
+namespace X {
+  export const a = 1;
+}
+import Y = X;
+namespace Y {
+  export const b = 2;
+}
+namespace Outer {
+  export const c = X.a;
+  export type T = Y.NonExistent;
+}
+    `},
+		// ---- Cycle panic regression: 3-hop cyclic merged namespace/import aliases ----
+		{Code: `
+import A = B;
+namespace A {
+  export const v = 1;
+}
+import B = C;
+namespace B {
+  export const v = 2;
+}
+import C = A;
+namespace C {
+  export const v = 3;
+}
+namespace Outer {
+  export const out = A.v;
+}
+    `},
+		// ---- Cycle panic regression: self-importing merged namespace alias ----
+		{
+			FileName: "cyclic-alias.ts",
+			Code: `
+import { Foo } from './cyclic-alias';
+export namespace Foo {
+  export const a = 1;
+}
+namespace Outer {
+  export const b = Foo.a;
+}
+    `,
+		},
+		// ---- Cycle panic regression: cross-namespace merged alias cycle ----
+		{Code: `
+namespace A {
+  export namespace X {
+    export type T = 1;
+  }
+  export import X = B.Y;
+}
+namespace B {
+  export namespace Y {
+    export type T = 2;
+  }
+  export import Y = A.X;
+}
+namespace Outer {
+  export type c = A.X.T;
+}
+    `},
+		// ---- Fast-path verification: accesses outside any namespace/enum ----
+		{Code: `
+interface Box { value: { inner: number } }
+declare const box: Box;
+export const out = box.value.inner;
+export type T = typeof box.value.inner;
     `},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Locks in upstream visitNamespaceAccess() arm 1: currentFailedNamespaceExpression guard ----
@@ -764,4 +860,70 @@ namespace N {
       `},
 		},
 	})
+}
+
+func BenchmarkNoUnnecessaryQualifierNoNamespaces(b *testing.B) {
+	var source strings.Builder
+	source.WriteString("interface Leaf { x: number; y: number; }\ninterface Node { leaf: Leaf; next: Node; }\ndeclare const root: Node;\n")
+	for i := range 200 {
+		fmt.Fprintf(&source, "export const v%d = root.leaf.x + root.next.leaf.y;\nexport type T%d = typeof root.leaf.x;\n", i, i)
+	}
+
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+	}
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		b.Fatal("failed to resolve main.ts")
+	}
+	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             NoUnnecessaryQualifierRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: NoUnnecessaryQualifierRule.RequiresTypeInfo,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoUnnecessaryQualifierRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatalf("PrepareLintPlan: %v", err)
+	}
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		count := 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { count++ }},
+		})
+		if err != nil {
+			b.Fatalf("RunLinter: %v", err)
+		}
+		if count != 0 {
+			b.Fatalf("expected 0 diagnostics, got %d", count)
+		}
+	}
 }

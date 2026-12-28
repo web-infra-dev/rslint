@@ -53,23 +53,35 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return ctx.TypeChecker.GetAliasedSymbol(symbol)
 	}
 
-	var symbolIsNamespaceInScope func(symbol *ast.Symbol) bool
-	symbolIsNamespaceInScope = func(symbol *ast.Symbol) bool {
-		if symbol == nil {
-			return false
-		}
-		for _, decl := range symbol.Declarations() {
-			for _, ns := range namespacesInScope {
-				if decl == ns {
-					return true
+	symbolIsNamespaceInScope := func(symbol *ast.Symbol) bool {
+		var visited map[*ast.Symbol]struct{}
+		var prev *ast.Symbol
+		for symbol != nil {
+			for _, decl := range symbol.Declarations() {
+				for _, ns := range namespacesInScope {
+					if decl == ns {
+						return true
+					}
 				}
 			}
+			alias := tryGetAliasedSymbol(symbol)
+			if alias == nil || alias == symbol || alias == prev {
+				return false
+			}
+			if prev != nil {
+				if visited == nil {
+					visited = map[*ast.Symbol]struct{}{prev: {}, symbol: {}}
+				} else {
+					visited[symbol] = struct{}{}
+				}
+				if _, seen := visited[alias]; seen {
+					return false
+				}
+			}
+			prev = symbol
+			symbol = alias
 		}
-		alias := tryGetAliasedSymbol(symbol)
-		if alias == nil {
-			return false
-		}
-		return symbolIsNamespaceInScope(alias)
+		return false
 	}
 
 	getSymbolInScope := func(location *ast.Node, flags ast.SymbolFlags, name string) *ast.Symbol {
@@ -114,9 +126,6 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	visitNamespaceAccess := func(node *ast.Node, qualifier *ast.Node, name *ast.Node) {
-		if currentFailedNamespaceExpression != nil {
-			return
-		}
 		if !qualifierIsUnnecessary(qualifier, name) {
 			return
 		}
@@ -174,6 +183,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 		// Value-position chain: `A.B`, `A.B.C`, ...
 		ast.KindPropertyAccessExpression: func(node *ast.Node) {
+			if len(namespacesInScope) == 0 || currentFailedNamespaceExpression != nil {
+				return
+			}
 			pae := node.AsPropertyAccessExpression()
 			if pae.Expression == nil {
 				return
@@ -201,6 +213,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 		// Type-position chain: `A.B`, `A.B.C`, ...
 		ast.KindQualifiedName: func(node *ast.Node) {
+			if len(namespacesInScope) == 0 || currentFailedNamespaceExpression != nil {
+				return
+			}
 			qn := node.AsQualifiedName()
 			if qn.Left == nil || qn.Right == nil {
 				return

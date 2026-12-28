@@ -4,6 +4,7 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
@@ -29,33 +30,41 @@ func buildShouldBeReadonlyMessage() rule.RuleMessage {
 	}
 }
 
-func parseOptions(options []any) PreferReadonlyParameterTypesOptions {
-	opts := PreferReadonlyParameterTypesOptions{
-		CheckParameterProperties: true,
-		IgnoreInferredTypes:      false,
-		TreatMethodsAsReadonly:   false,
-	}
-	if len(options) == 0 {
+func parseOptions(ctx rule.RuleContext, options []any) PreferReadonlyParameterTypesOptions {
+	return rule.CachedByOptions(ctx, options, func() PreferReadonlyParameterTypesOptions {
+		opts := PreferReadonlyParameterTypesOptions{
+			CheckParameterProperties: true,
+			IgnoreInferredTypes:      false,
+			TreatMethodsAsReadonly:   false,
+		}
+		if len(options) == 0 {
+			return opts
+		}
+		optsMap, _ := options[0].(map[string]interface{})
+		if v, ok := optsMap["checkParameterProperties"].(bool); ok {
+			opts.CheckParameterProperties = v
+		}
+		if v, ok := optsMap["ignoreInferredTypes"].(bool); ok {
+			opts.IgnoreInferredTypes = v
+		}
+		if v, ok := optsMap["treatMethodsAsReadonly"].(bool); ok {
+			opts.TreatMethodsAsReadonly = v
+		}
+		if v, ok := optsMap["allow"]; ok {
+			opts.Allow = typeutil.ParseTypeOrValueSpecifiers(v)
+		}
 		return opts
-	}
-	optsMap, _ := options[0].(map[string]interface{})
-	if v, ok := optsMap["checkParameterProperties"].(bool); ok {
-		opts.CheckParameterProperties = v
-	}
-	if v, ok := optsMap["ignoreInferredTypes"].(bool); ok {
-		opts.IgnoreInferredTypes = v
-	}
-	if v, ok := optsMap["treatMethodsAsReadonly"].(bool); ok {
-		opts.TreatMethodsAsReadonly = v
-	}
-	if v, ok := optsMap["allow"]; ok {
-		opts.Allow = typeutil.ParseTypeOrValueSpecifiers(v)
-	}
-	return opts
+	})
 }
 
 // checkParameter validates a parameter node
-func checkParameter(ctx rule.RuleContext, param *ast.Node, opts PreferReadonlyParameterTypesOptions) {
+func checkParameter(
+	ctx rule.RuleContext,
+	param *ast.Node,
+	opts PreferReadonlyParameterTypesOptions,
+	readonlyOpts typescriptutil.ReadonlynessOptions,
+	sourceProgram *program.Program,
+) {
 	paramDecl := param.AsParameterDeclaration()
 	if paramDecl == nil {
 		return
@@ -70,18 +79,17 @@ func checkParameter(ctx rule.RuleContext, param *ast.Node, opts PreferReadonlyPa
 
 	// Reading an authored annotation through GetTypeFromTypeNode preserves its
 	// alias symbol, which is required for allowlist matching around unions.
-	paramType := ctx.TypeChecker.GetTypeAtLocation(param)
+	var paramType *checker.Type
 	if paramDecl.Type != nil {
 		paramType = ctx.TypeChecker.GetTypeFromTypeNode(paramDecl.Type)
+	} else {
+		paramType = ctx.TypeChecker.GetTypeAtLocation(param)
 	}
 	if paramType == nil {
 		return
 	}
 
-	readonly := typescriptutil.IsTypeReadonly(ctx.TypeChecker, paramType, typescriptutil.ReadonlynessOptions{
-		Allow:                  opts.Allow,
-		TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
-	}, program.FromContext(&ctx))
+	readonly := typescriptutil.IsTypeReadonly(ctx.TypeChecker, paramType, readonlyOpts, sourceProgram)
 	if !readonly && !typescriptutil.IsTypeBrandedLiteralLike(ctx.TypeChecker, paramType) {
 		// ESTree excludes parameter decorators and TSParameterProperty modifiers
 		// from the reported parameter node, but keeps a RestElement's `...`.
@@ -99,7 +107,16 @@ var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if ctx.TypeChecker == nil {
+			return rule.RuleListeners{}
+		}
+
+		opts := parseOptions(ctx, options)
+		readonlyOpts := typescriptutil.ReadonlynessOptions{
+			Allow:                  opts.Allow,
+			TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
+		}
+		sourceProgram := program.FromContext(&ctx)
 
 		checkParameters := func(node *ast.Node) {
 			params := node.Parameters()
@@ -111,7 +128,7 @@ var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 				if !opts.CheckParameterProperties && ast.IsParameterPropertyDeclaration(param, node) {
 					continue
 				}
-				checkParameter(ctx, param, opts)
+				checkParameter(ctx, param, opts, readonlyOpts, sourceProgram)
 			}
 		}
 

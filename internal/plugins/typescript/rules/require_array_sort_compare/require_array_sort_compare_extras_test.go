@@ -2,10 +2,18 @@ package require_array_sort_compare
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestRequireArraySortCompareExtras(t *testing.T) {
@@ -125,7 +133,105 @@ declare const values: readonly Key[]; values.toSorted();`},
 				})
 			}
 
+			// Computed ElementAccessExpression calls must still go through the full
+			// Checker_getAccessedPropertyName path (string literals, const keys, enums).
+			valid = append(valid,
+				rule_tester.ValidTestCase{Code: fmt.Sprintf(`declare const values: string[]; values['%s']();`, method)},
+				rule_tester.ValidTestCase{Code: fmt.Sprintf(`declare const values: number[]; values['%s']((a, b) => a - b);`, method)},
+				rule_tester.ValidTestCase{Code: `declare const values: number[]; values.pop(); values.reverse();`},
+				rule_tester.ValidTestCase{Code: `class C { #sort() {} run() { this.#sort(); } }`},
+			)
+			invalid = append(invalid,
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`declare const values: number[]; values['%s']();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`declare const values: number[]; values?.['%s']();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`const key = '%s'; declare const values: number[]; values[key]();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`enum Method { Name = '%s' } declare const values: number[]; values[Method.Name]();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:    fmt.Sprintf(`declare const values: string[]; values['%s']();`, method),
+					Options: map[string]any{"ignoreStringArrays": false},
+					Errors:  errors,
+				},
+			)
+
 			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &RequireArraySortCompareRule, valid, invalid)
 		})
+	}
+}
+
+func BenchmarkRequireArraySortCompareNonSortCalls(b *testing.B) {
+	var source strings.Builder
+	source.WriteString("interface Worker { clear(): void; flush(): void; reset(): void; stop(): void; }\ndeclare const w: Worker;\ndeclare const arr: number[];\n")
+	for i := range 200 {
+		fmt.Fprintf(&source, "export function run%d() {\n  w.clear();\n  w.flush();\n  w.reset();\n  w.stop();\n  arr.pop();\n  arr.shift();\n}\n", i)
+	}
+
+	rootDir := fixtures.GetRootDir()
+	virtualFiles := map[string]string{
+		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
+	}
+	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+	if err != nil {
+		b.Fatalf("failed to create program: %v", err)
+	}
+	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+	if sf == nil {
+		b.Fatal("failed to resolve main.ts")
+	}
+	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:             RequireArraySortCompareRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: RequireArraySortCompareRule.RequiresTypeInfo,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return RequireArraySortCompareRule.Run(ctx, nil)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		b.Fatalf("PrepareLintPlan: %v", err)
+	}
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
+	}); err != nil {
+		b.Fatalf("warmup RunLinter: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		count := 0
+		_, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { count++ }},
+		})
+		if err != nil {
+			b.Fatalf("RunLinter: %v", err)
+		}
+		if count != 0 {
+			b.Fatalf("expected 0 diagnostics, got %d", count)
+		}
 	}
 }

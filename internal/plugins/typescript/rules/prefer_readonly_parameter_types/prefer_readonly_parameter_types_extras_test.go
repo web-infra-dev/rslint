@@ -107,6 +107,10 @@ func TestPreferReadonlyParameterTypesExtras(t *testing.T) {
 		{Code: `interface A { readonly [key: string]: B } interface B { readonly [key: number]: A } function f(value: A) {}`},
 		// ---- Real-user: #11725 top-level alias allowlist around an inline union ----
 		{Code: `interface Item { value: string } type Input = Item | Item[] | null; function f(value: Input) {}`, Options: map[string]any{"allow": []any{map[string]any{"from": "file", "name": "Input"}}}},
+		// ---- Cycle safety: cyclic class and interface parameter types terminate cleanly ----
+		{Code: `class Self extends Self { readonly x: number = 1 } function f(value: Self) {}`},
+		{Code: `interface A extends B { readonly x: number } interface B extends A { readonly y: number } function f(value: A) {}`},
+		{Code: `interface Loop<T> extends Loop<Loop<T>> { readonly x: number } function f(value: Loop<number>) {}`},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Dimension 4: function expression reports its mutable parameter ----
 		{Code: `const f = function (value: string[]) {};`, Errors: []rule_tester.InvalidTestCaseError{extraReadonlyError(21, 36)}},
@@ -157,6 +161,10 @@ func TestPreferReadonlyParameterTypesExtras(t *testing.T) {
 		{Code: `interface Local { x: string } function f(value: Local) {}`, Options: map[string]any{"allow": []any{map[string]any{"from": "lib", "name": "Local"}}}, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "shouldBeReadonly", Message: "Parameter should be a read only type.", Line: 1, Column: 42, EndLine: 1, EndColumn: 54}}},
 		// ---- Real-user: #8013 mutable Set remains rejected beside ReadonlySet ----
 		{Code: `function f(value: Set<string>) {}`, Options: map[string]any{"treatMethodsAsReadonly": false}, Errors: []rule_tester.InvalidTestCaseError{extraReadonlyError(12, 30)}},
+		// ---- Cycle safety: mutable cyclic interface parameter still reports ----
+		{Code: `interface A extends B { x: number } interface B extends A { y: number } function f(value: A) {}`, Errors: []rule_tester.InvalidTestCaseError{extraReadonlyError(84, 92)}},
+		// ---- Mix of annotated and inferred mutable parameters ----
+		{Code: `function f(annotated: readonly string[], inferred = [1, 2]) {}`, Errors: []rule_tester.InvalidTestCaseError{extraReadonlyError(42, 59)}},
 	})
 }
 
