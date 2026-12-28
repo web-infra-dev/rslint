@@ -175,19 +175,24 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 
 	relation := cs.getTypeToClassRelation(modifierType)
 
-	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
-		if cs.memberVariableWithConstructorModifications == nil {
-			cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
-		}
-		cs.memberVariableWithConstructorModifications.Add(name)
-		return
-	}
-
 	if relation == relationInstance || relation == relationClassAndInstance {
-		if cs.memberVariableModifications == nil {
-			cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+		// Direct writes to an instance field on `this` inside the constructor
+		// remain valid constructor initializations even when a type guard
+		// narrows `this` to an intersection that also includes `typeof Class`.
+		isConstructorInit := cs.constructorScopeDepth == directlyInsideConstructor &&
+			(relation == relationInstance ||
+				(propAccess.Expression != nil && ast.SkipParentheses(propAccess.Expression).Kind == ast.KindThisKeyword))
+		if isConstructorInit {
+			if cs.memberVariableWithConstructorModifications == nil {
+				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableWithConstructorModifications.Add(name)
+		} else {
+			if cs.memberVariableModifications == nil {
+				cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableModifications.Add(name)
 		}
-		cs.memberVariableModifications.Add(name)
 	}
 	if relation == relationClass || relation == relationClassAndInstance {
 		if cs.staticVariableModifications == nil {

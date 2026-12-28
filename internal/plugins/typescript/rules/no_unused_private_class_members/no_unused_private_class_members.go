@@ -488,7 +488,12 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 				return
 			}
 			scope := current()
-			if scope.thisContext == nil || !scope.thisContext.hasPrivateKeyword {
+			// Record `this` aliases even when the innermost class has no
+			// `private` keyword members as long as an enclosing class tracks
+			// private members (checked via `privateClassStack` above). Skipping
+			// it would let receiver resolution fall back to a shadowed local
+			// type annotation that shares an outer class's name.
+			if scope.thisContext == nil {
 				return
 			}
 			// Symbol-keyed using raw binder symbols so shadowing and cross-scope

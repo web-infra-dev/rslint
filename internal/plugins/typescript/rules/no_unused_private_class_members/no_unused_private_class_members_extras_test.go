@@ -6,19 +6,10 @@
 package no_unused_private_class_members
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnusedPrivateClassMembersExtras(t *testing.T) {
@@ -1592,103 +1583,31 @@ class C {
 				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 18},
 			},
 		},
-	})
-}
 
-func BenchmarkNoUnusedPrivateClassMembersHotPath(b *testing.B) {
-	var source strings.Builder
-	for i := range 50 {
-		fmt.Fprintf(&source, `export function work%d(input: number[]) {
-  let acc = 0;
-  let step = 1;
-  for (let idx = 0; idx < input.length; idx++) {
-    acc += input[idx];
-    step++;
-    [acc, step] = [step, acc];
-  }
-  return acc + step;
-}
-export class PublicOnly%d {
-  public value = 1;
-  run(other: { value: number }) {
-    let local = other.value;
-    local += this.value;
-    this.value = local;
-    return other.value;
-  }
-}
-`, i, i)
-	}
-	for i := range 20 {
-		fmt.Fprintf(&source, `export class WithPrivate%d {
-  private used = 1;
-  private unused = 2;
-  compute(items: number[]) {
-    let total = this.used;
-    for (let j = 0; j < items.length; j++) {
-      total += items[j];
-    }
-    return total;
-  }
-}
-`, i)
-	}
+		// ---- Locks `this` alias tracking inside a public-only inner class
+		// when an enclosing class tracks private members: recording `self = this`
+		// prevents receiver resolution from falling back to a shadowed local
+		// type alias with the outer class's name. ----
+		{
+			Code: `
+class Outer {
+  private value = 1;
 
-	rootDir := fixtures.GetRootDir()
-	virtualFiles := map[string]string{
-		tspath.ResolvePath(rootDir.Dir, "main.ts"): source.String(),
-	}
-	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
-	if err != nil {
-		b.Fatalf("failed to create program: %v", err)
-	}
-	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
-	if sf == nil {
-		b.Fatal("failed to resolve main.ts")
-	}
-	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         programs,
-		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:             NoUnusedPrivateClassMembersRule.Name,
-				Severity:         rule.SeverityError,
-				RequiresTypeInfo: NoUnusedPrivateClassMembersRule.RequiresTypeInfo,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return NoUnusedPrivateClassMembersRule.Run(ctx, nil)
-				},
-			}}
+  make() {
+    type Outer = { value: number };
+    return class Inner {
+      value = 2;
+      read() {
+        const self: Outer = this;
+        return self.value;
+      }
+    };
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
 		},
 	})
-	if err != nil {
-		b.Fatalf("PrepareLintPlan: %v", err)
-	}
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
-	}); err != nil {
-		b.Fatalf("warmup RunLinter: %v", err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { count++ }},
-		})
-		if err != nil {
-			b.Fatalf("RunLinter: %v", err)
-		}
-		if count != 20 {
-			b.Fatalf("expected 20 diagnostics, got %d", count)
-		}
-	}
 }

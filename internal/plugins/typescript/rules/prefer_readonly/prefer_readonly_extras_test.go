@@ -1,19 +1,10 @@
 package prefer_readonly
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
-	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestPreferReadonlyCyclePanicRegressions(t *testing.T) {
@@ -67,6 +58,60 @@ class BothModified {
   m() {
     this.x = 10;
     BothModified.x = 20;
+  }
+}
+`},
+		// Narrowed `this` written inside a callback/closure within the constructor
+		// is NOT a direct constructor initialization and must remain mutable.
+		{Code: `
+class Box<T extends Box<T> & typeof Box> {
+  private value: number = 0;
+
+  constructor(isT: (value: unknown) => value is T, run: (fn: () => void) => void) {
+    run(() => {
+      if (isT(this)) this.value = 1;
+    });
+  }
+}
+`},
+		// Static field written via narrowed `this` inside the constructor must
+		// still be tracked as a static modification.
+		{Code: `
+class Box<T extends Box<T> & typeof Box> {
+  private static shared: number = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) this.shared = 1;
+  }
+}
+`},
+		// Non-`this` receiver typed as `typeof Class & this` written inside the
+		// constructor must not trigger the constructor initialization exception.
+		{Code: `
+class BothInCtor {
+  private prop1: number = 1;
+  private static prop2: number = 1;
+
+  constructor() {
+    const that = {} as typeof BothInCtor & this;
+    that.prop1 = 2;
+    that.prop2 = 2;
+  }
+}
+`},
+		// Mutually cyclic generic constraints intersecting `typeof` in a method
+		// with F-bounded self-constraint must terminate cleanly and record both
+		// instance and static modifications outside the constructor.
+		{Code: `
+class BoxMethod<T extends BoxMethod<T> & typeof BoxMethod> {
+  private value: number = 0;
+  private static shared: number = 0;
+
+  m(isT: (value: unknown) => value is T) {
+    if (isT(this)) {
+      this.value = 1;
+      this.shared = 1;
+    }
   }
 }
 `},
@@ -277,116 +322,113 @@ class C {
 }
 `},
 		},
-	})
-}
+		// Type guard narrowing `this` to `this & T` (where `T extends Box<T> & typeof Box`)
+		// directly inside the constructor preserves constructor initialization for instance fields.
+		{
+			Code: `
+class Box<T extends Box<T> & typeof Box> {
+  private value: number = 0;
 
-func benchmarkPreferReadonly(b *testing.B, source string, options []any, wantDiagnostics int) {
-	b.Helper()
-	rootDir := fixtures.GetRootDir()
-	virtualFiles := map[string]string{
-		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
-	}
-	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
-	if err != nil {
-		b.Fatalf("failed to create program: %v", err)
-	}
-	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
-	if sf == nil {
-		b.Fatal("failed to resolve main.ts")
-	}
-	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         programs,
-		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:             PreferReadonlyRule.Name,
-				Severity:         rule.SeverityError,
-				RequiresTypeInfo: PreferReadonlyRule.RequiresTypeInfo,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return PreferReadonlyRule.Run(ctx, options)
-				},
-			}}
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) this.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box<T extends Box<T> & typeof Box> {
+  private readonly value: number = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) this.value = 1;
+  }
+}
+`},
+		},
+		// Direct writes on narrowed `this` inside the constructor keep instance
+		// field initialization separate from static field modifications.
+		{
+			Code: `
+class Box<T extends Box<T> & typeof Box> {
+  private value: number = 0;
+  private static shared: number = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) {
+      this.value = 1;
+      this.shared = 1;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box<T extends Box<T> & typeof Box> {
+  private readonly value: number = 0;
+  private static shared: number = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) {
+      this.value = 1;
+      this.shared = 1;
+    }
+  }
+}
+`},
+		},
+		// Narrowed `this` constructor write without an explicit type annotation
+		// still records a constructor modification so autofix preserves `: number`.
+		{
+			Code: `
+class BoxInferred<T extends BoxInferred<T> & typeof BoxInferred> {
+  private value = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) this.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class BoxInferred<T extends BoxInferred<T> & typeof BoxInferred> {
+  private readonly value: number = 0;
+
+  constructor(isT: (value: unknown) => value is T) {
+    if (isT(this)) this.value = 1;
+  }
+}
+`},
+		},
+		// Mutually cyclic generic constraints intersecting `typeof` must
+		// terminate cleanly without stack overflow.
+		{
+			Code: `
+class CyclicBox<T extends U & typeof CyclicBox, U extends T> {
+  private static shared: number = 0;
+
+  m(x: T) {
+    x.shared = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class CyclicBox<T extends U & typeof CyclicBox, U extends T> {
+  private static readonly shared: number = 0;
+
+  m(x: T) {
+    x.shared = 1;
+  }
+}
+`},
 		},
 	})
-	if err != nil {
-		b.Fatalf("PrepareLintPlan: %v", err)
-	}
-
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
-	}); err != nil {
-		b.Fatalf("warmup RunLinter: %v", err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer: rule.DiagnosticConsumer{
-				Report: func(_ rule.RuleDiagnostic) {
-					count++
-				},
-			},
-		})
-		if err != nil {
-			b.Fatalf("RunLinter: %v", err)
-		}
-		if count != wantDiagnostics {
-			b.Fatalf("expected %d diagnostics, got %d", wantDiagnostics, count)
-		}
-	}
-}
-
-func BenchmarkPreferReadonlyNoPrivateMembers(b *testing.B) {
-	var source strings.Builder
-	source.WriteString("interface Bag { a: number; b: number; c: number; }\n")
-	for i := range 80 {
-		fmt.Fprintf(&source, `export class PublicClass%d {
-  public a = 1;
-  protected b = 2;
-  private readonly c = 3;
-  update(bag: Bag) {
-    this.a = bag.a + 1;
-    this.b += bag.b;
-    bag.a = this.c;
-    bag.b++;
-    ({ a: bag.c } = bag);
-  }
-}
-`, i)
-	}
-	benchmarkPreferReadonly(b, source.String(), nil, 0)
-}
-
-func BenchmarkPreferReadonlyUnrelatedWrites(b *testing.B) {
-	var source strings.Builder
-	source.WriteString("interface Bag { a: number; b: number; c: number; d: number; }\n")
-	for i := range 40 {
-		fmt.Fprintf(&source, `export class MixedClass%d {
-  private secret = 1;
-  public pub = 2;
-  update(bag: Bag) {
-    this.pub = bag.a + 1;
-    bag.a = 1;
-    bag.b = 2;
-    bag.c = 3;
-    bag.d = 4;
-    bag.a += bag.b;
-    bag.c++;
-    ({ a: bag.a, b: bag.b } = bag);
-    return this.secret + bag.d;
-  }
-}
-`, i)
-	}
-	benchmarkPreferReadonly(b, source.String(), nil, 40)
 }

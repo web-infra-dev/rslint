@@ -6,21 +6,16 @@
 package switch_exhaustiveness_check
 
 import (
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestSwitchExhaustivenessCheckExtras(t *testing.T) {
@@ -613,94 +608,4 @@ func testSwitchExhaustivenessCheckEditDemand(t *testing.T) {
 		diagnostics[rule.EditDemandAutofix][0].Suggestions != nil {
 		t.Errorf("suggestions attached without suggestion demand")
 	}
-}
-
-func benchmarkSwitchExhaustivenessCheck(b *testing.B, source string, options []any, wantDiagnostics int) {
-	b.Helper()
-	rootDir := fixtures.GetRootDir()
-	virtualFiles := map[string]string{
-		tspath.ResolvePath(rootDir.Dir, "main.ts"): source,
-	}
-	fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
-	host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
-	compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
-	if err != nil {
-		b.Fatalf("failed to create program: %v", err)
-	}
-	sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
-	if sf == nil {
-		b.Fatal("failed to resolve main.ts")
-	}
-	programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
-	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
-		Programs:         programs,
-		TargetsByProgram: [][]string{{sf.FileName().AsString()}},
-		SingleThreaded:   true,
-		GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
-			return []rule.ConfiguredRule{{
-				Name:             SwitchExhaustivenessCheckRule.Name,
-				Severity:         rule.SeverityError,
-				RequiresTypeInfo: SwitchExhaustivenessCheckRule.RequiresTypeInfo,
-				Run: func(ctx rule.RuleContext) rule.RuleListeners {
-					return SwitchExhaustivenessCheckRule.Run(ctx, options)
-				},
-			}}
-		},
-	})
-	if err != nil {
-		b.Fatalf("PrepareLintPlan: %v", err)
-	}
-	if _, err := linter.RunLinter(linter.RunLinterOptions{
-		SingleThreaded: true,
-		LintPlan:       lintPlan,
-		Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) {}},
-	}); err != nil {
-		b.Fatalf("warmup RunLinter: %v", err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		count := 0
-		_, err := linter.RunLinter(linter.RunLinterOptions{
-			SingleThreaded: true,
-			LintPlan:       lintPlan,
-			Consumer:       rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { count++ }},
-		})
-		if err != nil {
-			b.Fatalf("RunLinter: %v", err)
-		}
-		if count != wantDiagnostics {
-			b.Fatalf("expected %d diagnostics, got %d", wantDiagnostics, count)
-		}
-	}
-}
-
-func BenchmarkSwitchExhaustivenessCheckNonLiteralDiscriminant(b *testing.B) {
-	var source strings.Builder
-	for i := range 50 {
-		fmt.Fprintf(&source, "export function handle%d(v: string): number {\n  switch (v) {\n", i)
-		for j := range 15 {
-			fmt.Fprintf(&source, "    case 'k%d': return %d;\n", j, j)
-		}
-		source.WriteString("  }\n  return -1;\n}\n")
-	}
-	benchmarkSwitchExhaustivenessCheck(b, source.String(), nil, 0)
-}
-
-func BenchmarkSwitchExhaustivenessCheckUnionWithDefault(b *testing.B) {
-	var source strings.Builder
-	source.WriteString("type Kind = 'a' | 'b' | 'c' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j';\n")
-	for i := range 50 {
-		fmt.Fprintf(&source, "export function handle%d(v: Kind): number {\n  switch (v) {\n", i)
-		for _, k := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
-			fmt.Fprintf(&source, "    case '%s': return 1;\n", k)
-		}
-		source.WriteString("    default: return 0;\n  }\n}\n")
-	}
-	options := []any{map[string]any{
-		"considerDefaultExhaustiveForUnions": true,
-		"defaultCaseCommentPattern":          "^skip default$",
-	}}
-	benchmarkSwitchExhaustivenessCheck(b, source.String(), options, 0)
 }
