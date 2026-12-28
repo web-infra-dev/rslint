@@ -6,7 +6,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -24,6 +26,14 @@ func TestNoSetterReturnExtras(t *testing.T) {
 			{Code: `Object.defineProperty(o, 'x', ({ set(v) { return; } }));`},
 			// Parenthesized descriptor with shadowed Object is ignored.
 			{Code: `function f(Object: any) { Object.defineProperty(o, 'x', ({ set(v) { return 1; } })); }`},
+			// Line suppression on the inner expression suppresses the parenthesized arrow body.
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: (value => (
+    store.x = value // eslint-disable-line test
+  ))
+});`,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Parenthesized direct descriptor in Object.defineProperty.
@@ -78,8 +88,123 @@ func TestNoSetterReturnExtras(t *testing.T) {
 					{MessageId: "returnsValue"},
 				},
 			},
+			// Parenthesized arrow expression body reports the unwrapped ESTree body expression.
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: (value => (
+    store.x = value
+  ))
+});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "returnsValue", Line: 3, Column: 5, EndLine: 3, EndColumn: 20},
+				},
+			},
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: (value => (
+    store.x = value
+  ))
+});`,
+				FileName: "wrapped-arrow-body.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "returnsValue", Line: 3, Column: 5, EndLine: 3, EndColumn: 20},
+				},
+			},
+			// Parenthesized object-literal arrow body reports `{ x: value }`, not the outer parens.
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: (value => (
+    { x: value }
+  ))
+});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "returnsValue", Line: 3, Column: 5, EndLine: 3, EndColumn: 17},
+				},
+			},
+			// JS JSDoc @type cast around arrow expression body unwraps to the inner expression.
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: (value => /** @type {any} */ (
+    store.x = value
+  ))
+});`,
+				FileName: "jsdoc-arrow-body.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "returnsValue", Line: 3, Column: 5, EndLine: 3, EndColumn: 20},
+				},
+			},
+			// Authored TypeScript assertion inside parens strips parens while keeping `as`.
+			{
+				Code: `Object.defineProperty(obj, "x", {
+  set: ((value: any) => (
+    value as any
+  ))
+});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "returnsValue", Line: 3, Column: 5, EndLine: 3, EndColumn: 17},
+				},
+			},
 		},
 	)
+}
+
+func TestNoSetterReturnDisableLineOnWrappedArrowBody(t *testing.T) {
+	t.Parallel()
+
+	const code = `Object.defineProperty(obj, "x", {
+  set: (value => (
+    store.x = value // eslint-disable-line no-setter-return
+  ))
+});`
+
+	for _, tc := range []struct {
+		name     string
+		fileName string
+		tsConfig string
+	}{
+		{name: "ts", fileName: "wrapped-arrow-disable.ts", tsConfig: "tsconfig.json"},
+		{name: "js", fileName: "wrapped-arrow-disable.js", tsConfig: "tsconfig.allow-js.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+			program, sourceFile, err := helper.CreateTestProgram(code, tc.fileName, tc.tsConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program:     lintprogram.NewFromCompiler(program),
+				File:        sourceFile.FileName().AsString(),
+				HasTypeInfo: true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{
+						{
+							Name:     NoSetterReturnRule.Name,
+							Severity: rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								return NoSetterReturnRule.Run(ctx, nil)
+							},
+						},
+					}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(d rule.RuleDiagnostic) {
+						diagnostics = append(diagnostics, d)
+					},
+				},
+			})
+
+			if len(diagnostics) != 0 {
+				t.Fatalf("diagnostics = %d, want 0 (first: %+v)", len(diagnostics), diagnostics[0])
+			}
+		})
+	}
 }
 
 func TestNoSetterReturnListenerGates(t *testing.T) {

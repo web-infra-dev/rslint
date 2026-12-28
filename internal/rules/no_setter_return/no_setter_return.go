@@ -89,7 +89,11 @@ func buildNoSetterReturnListeners(ctx rule.RuleContext) rule.RuleListeners {
 				return
 			}
 			if isSetterFunction(node, ctx, true) {
-				ctx.ReportNode(body, buildSetterMessage())
+				reportNode := utils.ESTreeRuntimeExpression(body)
+				if reportNode == nil || ast.NodeIsMissing(reportNode) {
+					reportNode = body
+				}
+				ctx.ReportNode(reportNode, buildSetterMessage())
 			}
 		}
 	}
