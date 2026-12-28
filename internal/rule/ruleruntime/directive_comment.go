@@ -67,14 +67,11 @@ func (l *InlineDirectiveLoader) LoadInlineExported() (map[string]bool, []rule.In
 // These helpers scan inline directive comments. Each directive owns its value
 // syntax, while descriptions and whitespace follow the same ECMAScript rules.
 
-// mayContainDirective reports whether text could contain a block comment whose
-// content starts with one of keywords. It is a cheap source-text scan that lets
-// a parser skip asking the shared comment store for the files that cannot carry
-// the directive at all; a false positive only costs the real parse.
-func mayContainDirective(text string, keywords []string) bool {
-	return mayContainDirectiveFrom(text, 0, keywords)
-}
-
+// mayContainDirectiveFrom reports whether text[searchStart:] could contain a
+// block comment whose content starts with one of keywords. It is a cheap
+// source-text scan that lets a parser skip asking the shared comment store for
+// the files that cannot carry the directive at all; a false positive only costs
+// the real parse.
 func mayContainDirectiveFrom(text string, searchStart int, keywords []string) bool {
 	for searchStart < len(text) {
 		markerOffset := strings.Index(text[searchStart:], "/*")
