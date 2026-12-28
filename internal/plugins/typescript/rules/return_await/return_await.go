@@ -4,6 +4,7 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -74,7 +75,63 @@ func parseReturnAwaitOption(options []any) ReturnAwaitOption {
 
 type scopeInfo struct {
 	hasAsync   bool
+	hasUsing   bool
 	owningFunc *ast.Node
+}
+
+type primitiveKind uint8
+
+const (
+	primNumber primitiveKind = iota
+	primString
+	primBigInt
+	primBoolean
+)
+
+func primitiveCanBeThenable(tc *checker.Checker, kind primitiveKind, checked, thenable *uint8) bool {
+	bit := uint8(1) << kind
+	if *checked&bit != 0 {
+		return *thenable&bit != 0
+	}
+	*checked |= bit
+	if tc == nil {
+		*thenable |= bit
+		return true
+	}
+	var primType *checker.Type
+	switch kind {
+	case primNumber:
+		primType = tc.GetNumberType()
+	case primString:
+		primType = tc.GetStringType()
+	case primBigInt:
+		primType = tc.GetBigIntType()
+	case primBoolean:
+		primType = tc.GetBooleanType()
+	}
+	if apparent := checker.Checker_getApparentType(tc, primType); apparent != nil &&
+		checker.Checker_getPropertyOfType(tc, apparent, "then") != nil {
+		*thenable |= bit
+		return true
+	}
+	return false
+}
+
+func isNonThenableLiteral(tc *checker.Checker, node *ast.Node, checked, thenable *uint8) bool {
+	switch node.Kind {
+	case ast.KindNullKeyword:
+		return true
+	case ast.KindNumericLiteral:
+		return !primitiveCanBeThenable(tc, primNumber, checked, thenable)
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		return !primitiveCanBeThenable(tc, primString, checked, thenable)
+	case ast.KindBigIntLiteral:
+		return !primitiveCanBeThenable(tc, primBigInt, checked, thenable)
+	case ast.KindTrueKeyword, ast.KindFalseKeyword:
+		return !primitiveCanBeThenable(tc, primBoolean, checked, thenable)
+	default:
+		return false
+	}
 }
 
 type containingTryStatementBlock uint8
@@ -201,6 +258,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 		sourceFile := ctx.SourceFile
 
 		var scopes []scopeInfo
+		var primChecked, primThenable uint8
 
 		enterFunction := func(node *ast.Node) {
 			scopes = append(scopes, scopeInfo{
@@ -214,7 +272,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 
 		affectsExplicitResourceManagement := func(node *ast.Node) bool {
 			currentScope := scopes[len(scopes)-1]
-			if !ast.IsBlock(currentScope.owningFunc.Body()) {
+			if !currentScope.hasUsing || !ast.IsBlock(currentScope.owningFunc.Body()) {
 				return false
 			}
 
@@ -317,11 +375,13 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			affectsErrorHandlingKnown := false
 			if !isAwait {
 				// A non-awaited expression can only be reported when this
-				// context requires awaiting. Avoid asking the type checker when
-				// the current option/context already makes the return valid.
-				switch option {
-				case ReturnAwaitOptionNever:
+				// context requires awaiting and the expression is a thenable.
+				// Skip type checking for `never` mode, non-thenable primitive
+				// literals, and contexts that do not require awaiting.
+				if option == ReturnAwaitOptionNever || isNonThenableLiteral(ctx.TypeChecker, node, &primChecked, &primThenable) {
 					return
+				}
+				switch option {
 				case ReturnAwaitOptionErrorHandlingCorrectnessOnly, ReturnAwaitOptionInTryCatch:
 					affectsErrorHandling = affectsExplicitErrorHandling(node) || affectsExplicitResourceManagement(node)
 					affectsErrorHandlingKnown = true
@@ -430,6 +490,12 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			rule.ListenerOnExit(ast.KindConstructor):         exitFunction,
 			rule.ListenerOnExit(ast.KindGetAccessor):         exitFunction,
 			rule.ListenerOnExit(ast.KindSetAccessor):         exitFunction,
+
+			ast.KindVariableDeclarationList: func(node *ast.Node) {
+				if len(scopes) > 0 && node.Flags&ast.NodeFlagsUsing != 0 {
+					scopes[len(scopes)-1].hasUsing = true
+				}
+			},
 
 			ast.KindReturnStatement: func(node *ast.Node) {
 				expr := node.AsReturnStatement().Expression

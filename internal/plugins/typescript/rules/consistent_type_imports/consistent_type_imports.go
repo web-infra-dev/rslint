@@ -96,12 +96,14 @@ var ConsistentTypeImportsRule = rule.CreateRule(rule.Rule{
 	Run:    run,
 })
 
+var defaultConsistentTypeImportsOptions = consistentTypeImportsOptions{
+	prefer:                  "type-imports",
+	disallowTypeAnnotations: true,
+	fixStyle:                "separate-type-imports",
+}
+
 func parseOptions(options []any) consistentTypeImportsOptions {
-	opts := consistentTypeImportsOptions{
-		prefer:                  "type-imports",
-		disallowTypeAnnotations: true,
-		fixStyle:                "separate-type-imports",
-	}
+	opts := defaultConsistentTypeImportsOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -119,7 +121,14 @@ func parseOptions(options []any) consistentTypeImportsOptions {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
+	var opts consistentTypeImportsOptions
+	if len(options) == 0 {
+		opts = defaultConsistentTypeImportsOptions
+	} else {
+		opts = rule.CachedByOptions(ctx, options, func() consistentTypeImportsOptions {
+			return parseOptions(options)
+		})
+	}
 	listeners := rule.RuleListeners{}
 
 	if opts.disallowTypeAnnotations {
@@ -162,8 +171,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	bySource := map[string]*sourceImports{}
 	orderedSources := []*sourceImports{}
 	hasDecorator := false
-	jsxSites := []*ast.Node{}
-	jsxFragmentSites := []*ast.Node{}
+	var jsxSites []*ast.Node
+	var jsxFragmentSites []*ast.Node
+	hasJSX := false
+	hasJSXFragment := false
 	guardDecoratorMetadata := false
 	if program := lintprogram.FromContext(&ctx); program != nil && program.Options() != nil {
 		compilerOptions := program.Options()
@@ -172,11 +183,30 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if guardDecoratorMetadata {
 		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 	}
-	listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
-	listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
-	listeners[ast.KindJsxFragment] = func(node *ast.Node) {
-		jsxSites = append(jsxSites, node)
-		jsxFragmentSites = append(jsxFragmentSites, node)
+	if ctx.SourceFile != nil && ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0 {
+		jsx := scopeanalysis.JSXRuntimeFor(ctx)
+		if !jsx.Automatic {
+			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
+			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
+			listeners[ast.KindJsxFragment] = func(node *ast.Node) {
+				jsxSites = append(jsxSites, node)
+				jsxFragmentSites = append(jsxFragmentSites, node)
+			}
+		} else {
+			// Under an automatic JSX runtime (from tsconfig or file pragma),
+			// JSX never needs local factory bindings and never withholds fixes.
+			// Only syntax-only files relying on `settings.react.runtime:
+			// "automatic"` still track presence booleans to guard autofixes.
+			compilerJSX := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+			if !compilerJSX.Configured && !compilerJSX.Automatic {
+				listeners[ast.KindJsxElement] = func(*ast.Node) { hasJSX = true }
+				listeners[ast.KindJsxSelfClosingElement] = func(*ast.Node) { hasJSX = true }
+				listeners[ast.KindJsxFragment] = func(*ast.Node) {
+					hasJSX = true
+					hasJSXFragment = true
+				}
+			}
+		}
 	}
 
 	listeners[ast.KindImportDeclaration] = func(node *ast.Node) {
@@ -238,7 +268,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		usedJSXImports := resolveImplicitJSXImportIDs(ctx, orderedSources, jsxSites, jsxFragmentSites)
 		var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
 		guardUnconfiguredJSXFix := false
-		if len(jsxSites) > 0 {
+		if hasJSX || len(jsxSites) > 0 {
 			unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
 			guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
 		}
@@ -246,7 +276,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if !guardUnconfiguredJSXFix {
 				return false
 			}
-			hasFragment := len(jsxFragmentSites) > 0
+			hasFragment := hasJSXFragment || len(jsxFragmentSites) > 0
 			for _, specifier := range specifiers {
 				if unconfiguredCompilerJSX.MayRequireBinding(specifier.name.Text(), hasFragment) {
 					return true

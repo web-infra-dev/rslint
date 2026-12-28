@@ -51,7 +51,7 @@ type unnecessaryAssignment struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	var stack []*reportInfo
+	var stack []reportInfo
 	// fileBuffer accumulates unsuppressed unnecessary assignments across all
 	// classes visited so far. The linter doesn't sort diagnostics, and visit
 	// order (inner class exit before outer class exit) doesn't match the
@@ -61,26 +61,24 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	var fileBuffer []unnecessaryAssignment
 
 	push := func() {
-		stack = append(stack, &reportInfo{
-			assignedBeforeConstructor: map[string]bool{},
-			assignedBeforeUnnecessary: map[string]bool{},
-		})
+		stack = append(stack, reportInfo{})
 	}
 
-	pop := func() *reportInfo {
-		if len(stack) == 0 {
-			return nil
+	pop := func() (reportInfo, bool) {
+		n := len(stack)
+		if n == 0 {
+			return reportInfo{}, false
 		}
-		top := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		return top
+		top := stack[n-1]
+		stack = stack[:n-1]
+		return top, true
 	}
 
 	top := func() *reportInfo {
 		if len(stack) == 0 {
 			return nil
 		}
-		return stack[len(stack)-1]
+		return &stack[len(stack)-1]
 	}
 
 	msg := rule.RuleMessage{
@@ -90,8 +88,8 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 	enterClass := func(*ast.Node) { push() }
 	exitClass := func(*ast.Node) {
-		info := pop()
-		if info == nil {
+		info, ok := pop()
+		if !ok {
 			return
 		}
 		for _, ua := range info.unnecessaryAssignments {
@@ -198,6 +196,9 @@ func handlePropertyDef(info *reportInfo, funcNode, node *ast.Node, leftName stri
 			return
 		}
 	}
+	if info.assignedBeforeConstructor == nil {
+		info.assignedBeforeConstructor = map[string]bool{}
+	}
 	info.assignedBeforeConstructor[leftName] = true
 }
 
@@ -219,6 +220,9 @@ func handleConstructor(
 	}
 
 	if !isUnnecessaryOperator(op) {
+		if info.assignedBeforeUnnecessary == nil {
+			info.assignedBeforeUnnecessary = map[string]bool{}
+		}
 		info.assignedBeforeUnnecessary[leftName] = true
 		return
 	}
@@ -231,14 +235,13 @@ func handleConstructor(
 	if leftName != rightName {
 		return
 	}
-	if !isReferenceFromParameter(ctx, rightID) {
-		return
-	}
-
 	if !constructorHasParameterPropertyNamed(funcNode, rightName) {
 		return
 	}
 	if info.assignedBeforeUnnecessary[leftName] {
+		return
+	}
+	if !isReferenceFromParameter(ctx, rightID) {
 		return
 	}
 

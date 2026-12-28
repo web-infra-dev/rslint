@@ -381,3 +381,100 @@ func hostedJSDocBoundaryMissingReturnCase(code string, line, column int) rule_te
 		},
 	}
 }
+
+func TestExplicitModuleBoundaryTypesExportEntryPoints(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &ExplicitModuleBoundaryTypesRule, []rule_tester.ValidTestCase{
+		// Files with no exports at all (only internal functions/assignments) stay valid.
+		{Code: `
+function internal(x) {
+  let a = 1;
+  a = x;
+  return a;
+}
+const arrow = y => y;
+class InternalClass {
+  method(z) { return z; }
+}
+`},
+		// Type-only exports and re-exports from another module have no local boundary functions.
+		{Code: `
+export type MyType = number;
+export interface MyIface { x: string; }
+export { foo } from './other';
+function helper(x) { return x; }
+`},
+		// Typed `export =` and `export default` expressions stay valid.
+		{Code: `
+const fn = (x: number): number => x;
+export = fn;
+`},
+		{Code: `
+export = (x: number): number => x;
+`},
+		{Code: `
+export default (x: number): number => x;
+`},
+	}, []rule_tester.InvalidTestCase{
+		// `export =` with direct untyped arrow function.
+		{
+			Code: `export = (x) => x;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingArgType", Line: 1, Column: 11},
+				{MessageId: "missingReturnType", Line: 1, Column: 14},
+			},
+		},
+		// `export =` referencing a reassigned local variable.
+		{
+			Code: `
+let fn: ((x: number) => number) | undefined;
+fn = x => x;
+export = fn;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingArgType", Line: 3, Column: 6},
+				{MessageId: "missingReturnType", Line: 3, Column: 8},
+			},
+		},
+		// `export default` anonymous function declaration and arrow expression.
+		{
+			Code: `export default function (x) { return x; }`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingReturnType", Line: 1, Column: 16},
+				{MessageId: "missingArgType", Line: 1, Column: 26},
+			},
+		},
+		{
+			Code: `export default (x) => x;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingArgType", Line: 1, Column: 17},
+				{MessageId: "missingReturnType", Line: 1, Column: 20},
+			},
+		},
+		// Un-exported namespace containing an exported function still triggers.
+		{
+			Code: `
+namespace Inner {
+  export function f(x) { return x; }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingReturnType", Line: 3, Column: 10},
+				{MessageId: "missingArgType", Line: 3, Column: 21},
+			},
+		},
+		// Transitive reassignment chain through `export default`.
+		{
+			Code: `
+let a: unknown;
+let b: unknown;
+a = b;
+b = x => x;
+export default a;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingArgType", Line: 5, Column: 5},
+				{MessageId: "missingReturnType", Line: 5, Column: 7},
+			},
+		},
+	})
+}

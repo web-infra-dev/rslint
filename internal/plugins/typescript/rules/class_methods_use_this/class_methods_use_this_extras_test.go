@@ -1219,6 +1219,19 @@ function outer() {
 			// PropertyDeclaration's anonymous frame holds the field-value visit,
 			// which has no `this` of its own. Valid for foo, but B has no methods
 			// to report. So this is locked in as a *valid* — moved to valid.
+
+			// ---- Locks in: class expression nested inside a computed property key
+			// of an object literal outside any enclosing class (classDepth 0 -> 1 -> 0). ----
+			{
+				Code: `const obj = { [class Inner { m() {} }.name]() { return 1; } };`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "missingThis",
+						Message:   "Expected 'this' to be used by class method 'm'.",
+						Line:      1, Column: 30,
+					},
+				},
+			},
 		},
 	)
 }

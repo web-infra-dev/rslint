@@ -9,6 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
@@ -423,4 +424,41 @@ func IsArrayMethodCallWithPredicate(ctx rule.RuleContext, node *ast.CallExpressi
 		return false
 	}
 	return utils.IsArrayMethodCallWithPredicateName(ctx.TypeChecker, callee, propertyName)
+}
+
+// IsUndefinedLiteral reports whether node (after unwrapping parentheses) is an
+// unshadowed `undefined` identifier. When no TypeChecker or Program is
+// available, any `undefined` identifier is treated as the global literal; when
+// type information is present, every declaration of its symbol must come from
+// a declaration file (`.d.ts`) so local parameters or variables named
+// `undefined` return false.
+func IsUndefinedLiteral(ctx rule.RuleContext, node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	node = ast.SkipParentheses(node)
+	if node == nil || node.Kind != ast.KindIdentifier {
+		return false
+	}
+	id := node.AsIdentifier()
+	if id == nil || id.Text != "undefined" {
+		return false
+	}
+	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil {
+		return true
+	}
+	sym := ctx.TypeChecker.GetSymbolAtLocation(node)
+	if sym == nil || len(sym.Declarations()) == 0 {
+		return true
+	}
+	for _, decl := range sym.Declarations() {
+		if decl == nil {
+			return false
+		}
+		sourceFile := ast.GetSourceFileOfNode(decl)
+		if sourceFile == nil || !sourceFile.IsDeclarationFile {
+			return false
+		}
+	}
+	return true
 }

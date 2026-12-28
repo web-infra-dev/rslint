@@ -21,13 +21,16 @@ type OnlyThrowErrorOptions struct {
 	AllowThrowingUnknown bool
 }
 
+type cachedOptions OnlyThrowErrorOptions
+
+var defaultOnlyThrowErrorOptions = OnlyThrowErrorOptions{
+	AllowRethrowing:      true,
+	AllowThrowingAny:     true,
+	AllowThrowingUnknown: true,
+}
+
 func parseOptions(options []any) OnlyThrowErrorOptions {
-	opts := OnlyThrowErrorOptions{
-		Allow:                []typeutil.TypeOrValueSpecifier{},
-		AllowRethrowing:      true,
-		AllowThrowingAny:     true,
-		AllowThrowingUnknown: true,
-	}
+	opts := defaultOnlyThrowErrorOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -177,7 +180,14 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		var opts OnlyThrowErrorOptions
+		if len(options) == 0 {
+			opts = defaultOnlyThrowErrorOptions
+		} else {
+			opts = OnlyThrowErrorOptions(rule.CachedByOptions(ctx, options, func() cachedOptions {
+				return cachedOptions(parseOptions(options))
+			}))
+		}
 
 		return rule.RuleListeners{
 			ast.KindThrowStatement: func(node *ast.Node) {
@@ -189,7 +199,7 @@ var OnlyThrowErrorRule = rule.CreateRule(rule.Rule{
 
 				t := ctx.TypeChecker.GetTypeAtLocation(expr)
 
-				if typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) {
+				if len(opts.Allow) > 0 && typeutil.TypeMatchesSomeSpecifier(t, opts.Allow, nil, program.FromContext(&ctx)) {
 					return
 				}
 

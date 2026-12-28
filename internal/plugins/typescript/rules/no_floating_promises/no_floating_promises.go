@@ -23,10 +23,14 @@ type NoFloatingPromisesOptions struct {
 	IgnoreVoid                bool
 }
 
+type cachedOptions NoFloatingPromisesOptions
+
+var defaultNoFloatingPromisesOptions = NoFloatingPromisesOptions{
+	IgnoreVoid: true,
+}
+
 func parseOptions(options []any) NoFloatingPromisesOptions {
-	opts := NoFloatingPromisesOptions{
-		IgnoreVoid: true,
-	}
+	opts := defaultNoFloatingPromisesOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -560,9 +564,10 @@ func (s *floatingPromisesState) isApparentPromiseArray(node *ast.Node, apparent 
 		return false
 	}
 	if checker.Checker_isArrayType(s.ctx.TypeChecker, apparent) {
-		arrayType := checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent)[0]
-		if s.isPromiseLikeWithApparent(node, arrayType, nil) {
-			return true
+		if typeArgs := checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent); len(typeArgs) > 0 {
+			if s.isPromiseLikeWithApparent(node, typeArgs[0], nil) {
+				return true
+			}
 		}
 	} else if checker.IsTupleType(apparent) {
 		for _, tupleElementType := range checker.Checker_getTypeArguments(s.ctx.TypeChecker, apparent) {
@@ -876,9 +881,17 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		var opts NoFloatingPromisesOptions
+		if len(options) == 0 {
+			opts = defaultNoFloatingPromisesOptions
+		} else {
+			opts = NoFloatingPromisesOptions(rule.CachedByOptions(ctx, options, func() cachedOptions {
+				return cachedOptions(parseOptions(options))
+			}))
+		}
 		state := &floatingPromisesState{
 			ctx:  ctx,
-			opts: parseOptions(options),
+			opts: opts,
 		}
 		return rule.RuleListeners{
 			ast.KindExpressionStatement: state.checkExpressionStatement,

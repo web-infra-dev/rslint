@@ -21,11 +21,20 @@ type NoEmptyObjectTypeOptions struct {
 	AllowWithName    string
 }
 
-func parseOptions(options []any) NoEmptyObjectTypeOptions {
-	opts := NoEmptyObjectTypeOptions{
+type parsedOptions struct {
+	NoEmptyObjectTypeOptions
+	allowWithNameTester *esregexp.RegExp
+}
+
+var defaultParsedOptions = parsedOptions{
+	NoEmptyObjectTypeOptions: NoEmptyObjectTypeOptions{
 		AllowInterfaces:  "never",
 		AllowObjectTypes: "never",
-	}
+	},
+}
+
+func parseOptions(options []any) parsedOptions {
+	opts := defaultParsedOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -38,6 +47,9 @@ func parseOptions(options []any) NoEmptyObjectTypeOptions {
 	}
 	if v, ok := optsMap["allowWithName"].(string); ok {
 		opts.AllowWithName = v
+		if v != "" {
+			opts.allowWithNameTester, _ = esregexp.Compile(v, "u")
+		}
 	}
 	return opts
 }
@@ -188,138 +200,150 @@ func interfaceFixRange(ctx rule.RuleContext, interfaceDecl *ast.InterfaceDeclara
 	return core.NewTextRange(pos, node.End())
 }
 
-var NoEmptyObjectTypeRule = rule.CreateRule(rule.Rule{
-	Name:   "no-empty-object-type",
-	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+// Keep listener construction outside Run so ctx does not escape when both
+// interface and object-type checks are disabled by options.
+func buildListeners(ctx rule.RuleContext, opts parsedOptions) rule.RuleListeners {
+	allowWithNameTester := opts.allowWithNameTester
+	listeners := rule.RuleListeners{}
 
-		var allowWithNameTester *esregexp.RegExp
-		if opts.AllowWithName != "" {
-			allowWithNameTester, _ = esregexp.Compile(opts.AllowWithName, "u")
-		}
-
-		listeners := rule.RuleListeners{}
-
-		if opts.AllowInterfaces != "always" {
-			listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
-				interfaceDecl := node.AsInterfaceDeclaration()
-				if interfaceDecl == nil {
+	if opts.AllowInterfaces != "always" {
+		listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
+			interfaceDecl := node.AsInterfaceDeclaration()
+			if interfaceDecl == nil {
+				return
+			}
+			nameNode := interfaceDecl.Name()
+			if nameNode == nil {
+				return
+			}
+			if allowWithNameTester != nil {
+				if id := nameNode.AsIdentifier(); id != nil && allowWithNameTester.TestOrTimeout(id.Text) {
 					return
 				}
-				nameNode := interfaceDecl.Name()
-				if nameNode == nil {
-					return
-				}
-				if allowWithNameTester != nil {
-					if id := nameNode.AsIdentifier(); id != nil && allowWithNameTester.TestOrTimeout(id.Text) {
-						return
-					}
-				}
+			}
 
-				if interfaceDecl.Members != nil && len(interfaceDecl.Members.Nodes) > 0 {
-					return
-				}
+			if interfaceDecl.Members != nil && len(interfaceDecl.Members.Nodes) > 0 {
+				return
+			}
 
-				extendClause := getExtendsClause(interfaceDecl)
-				extendCount := 0
-				if extendClause != nil && extendClause.Types != nil {
-					extendCount = len(extendClause.Types.Nodes)
-				}
+			extendClause := getExtendsClause(interfaceDecl)
+			extendCount := 0
+			if extendClause != nil && extendClause.Types != nil {
+				extendCount = len(extendClause.Types.Nodes)
+			}
 
-				if extendCount == 1 && opts.AllowInterfaces == "with-single-extends" {
-					return
-				}
-				if extendCount > 1 {
-					return
-				}
+			if extendCount == 1 && opts.AllowInterfaces == "with-single-extends" {
+				return
+			}
+			if extendCount > 1 {
+				return
+			}
 
-				if extendCount == 0 {
-					ctx.ReportNodeWithDeferredSuggestions(nameNode, buildNoEmptyInterfaceMessage("allowInterfaces"), func() []rule.RuleSuggestion {
-						if !canSuggestInterfaceReplacement(ctx, node, nameNode) {
-							return nil
-						}
-						nameText := utils.TrimmedNodeText(ctx.SourceFile, nameNode)
-						typeParam := typeParametersText(ctx, interfaceDecl)
-						fixRange := interfaceFixRange(ctx, interfaceDecl, node)
-						suggestions := make([]rule.RuleSuggestion, 0, 2)
-						for _, replacement := range []string{"object", "unknown"} {
-							suggestions = append(suggestions, rule.RuleSuggestion{
-								Message: buildReplaceEmptyInterfaceMessage(replacement),
-								FixesArr: []rule.RuleFix{
-									rule.RuleFixReplaceRange(fixRange, fmt.Sprintf("type %s%s = %s", nameText, typeParam, replacement)),
-								},
-							})
-						}
-						return suggestions
-					})
-					return
-				}
-
-				// extendCount == 1 here.
-				ctx.ReportNodeWithDeferredSuggestions(nameNode, buildNoEmptyInterfaceWithSuperMessage(), func() []rule.RuleSuggestion {
+			if extendCount == 0 {
+				ctx.ReportNodeWithDeferredSuggestions(nameNode, buildNoEmptyInterfaceMessage("allowInterfaces"), func() []rule.RuleSuggestion {
 					if !canSuggestInterfaceReplacement(ctx, node, nameNode) {
 						return nil
 					}
 					nameText := utils.TrimmedNodeText(ctx.SourceFile, nameNode)
 					typeParam := typeParametersText(ctx, interfaceDecl)
 					fixRange := interfaceFixRange(ctx, interfaceDecl, node)
-					extendedTypeText := utils.TrimmedNodeText(ctx.SourceFile, extendClause.Types.Nodes[0])
-					return []rule.RuleSuggestion{{
-						Message: buildReplaceEmptyInterfaceWithSuperMessage(),
-						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplaceRange(fixRange, fmt.Sprintf("type %s%s = %s", nameText, typeParam, extendedTypeText)),
-						},
-					}}
-				})
-			}
-		}
-
-		if opts.AllowObjectTypes != "always" {
-			listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
-				typeLiteral := node.AsTypeLiteralNode()
-				if typeLiteral == nil {
-					return
-				}
-				if typeLiteral.Members != nil && len(typeLiteral.Members.Nodes) > 0 {
-					return
-				}
-				// TSESTree omits type parentheses, so unwrap ParenthesizedType before
-				// checking enclosing intersection or type-alias contexts.
-				parent := node.Parent
-				for parent != nil && parent.Kind == ast.KindParenthesizedType {
-					parent = parent.Parent
-				}
-				if parent != nil && parent.Kind == ast.KindIntersectionType {
-					return
-				}
-				if allowWithNameTester != nil && parent != nil && parent.Kind == ast.KindTypeAliasDeclaration {
-					typeAlias := parent.AsTypeAliasDeclaration()
-					if typeAlias != nil {
-						aliasName := typeAlias.Name()
-						if aliasName != nil {
-							if id := aliasName.AsIdentifier(); id != nil && allowWithNameTester.TestOrTimeout(id.Text) {
-								return
-							}
-						}
-					}
-				}
-
-				ctx.ReportNodeWithDeferredSuggestions(node, buildNoEmptyObjectMessage("allowObjectTypes"), func() []rule.RuleSuggestion {
 					suggestions := make([]rule.RuleSuggestion, 0, 2)
 					for _, replacement := range []string{"object", "unknown"} {
 						suggestions = append(suggestions, rule.RuleSuggestion{
-							Message: buildReplaceEmptyObjectTypeMessage(replacement),
+							Message: buildReplaceEmptyInterfaceMessage(replacement),
 							FixesArr: []rule.RuleFix{
-								rule.RuleFixReplace(ctx.SourceFile, node, replacement),
+								rule.RuleFixReplaceRange(fixRange, fmt.Sprintf("type %s%s = %s", nameText, typeParam, replacement)),
 							},
 						})
 					}
 					return suggestions
 				})
+				return
 			}
+
+			// extendCount == 1 here.
+			ctx.ReportNodeWithDeferredSuggestions(nameNode, buildNoEmptyInterfaceWithSuperMessage(), func() []rule.RuleSuggestion {
+				if !canSuggestInterfaceReplacement(ctx, node, nameNode) {
+					return nil
+				}
+				nameText := utils.TrimmedNodeText(ctx.SourceFile, nameNode)
+				typeParam := typeParametersText(ctx, interfaceDecl)
+				fixRange := interfaceFixRange(ctx, interfaceDecl, node)
+				extendedTypeText := utils.TrimmedNodeText(ctx.SourceFile, extendClause.Types.Nodes[0])
+				return []rule.RuleSuggestion{{
+					Message: buildReplaceEmptyInterfaceWithSuperMessage(),
+					FixesArr: []rule.RuleFix{
+						rule.RuleFixReplaceRange(fixRange, fmt.Sprintf("type %s%s = %s", nameText, typeParam, extendedTypeText)),
+					},
+				}}
+			})
+		}
+	}
+
+	if opts.AllowObjectTypes != "always" {
+		listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
+			typeLiteral := node.AsTypeLiteralNode()
+			if typeLiteral == nil {
+				return
+			}
+			if typeLiteral.Members != nil && len(typeLiteral.Members.Nodes) > 0 {
+				return
+			}
+			// TSESTree omits type parentheses, so unwrap ParenthesizedType before
+			// checking enclosing intersection or type-alias contexts.
+			parent := node.Parent
+			for parent != nil && parent.Kind == ast.KindParenthesizedType {
+				parent = parent.Parent
+			}
+			if parent != nil && parent.Kind == ast.KindIntersectionType {
+				return
+			}
+			if allowWithNameTester != nil && parent != nil && parent.Kind == ast.KindTypeAliasDeclaration {
+				typeAlias := parent.AsTypeAliasDeclaration()
+				if typeAlias != nil {
+					aliasName := typeAlias.Name()
+					if aliasName != nil {
+						if id := aliasName.AsIdentifier(); id != nil && allowWithNameTester.TestOrTimeout(id.Text) {
+							return
+						}
+					}
+				}
+			}
+
+			ctx.ReportNodeWithDeferredSuggestions(node, buildNoEmptyObjectMessage("allowObjectTypes"), func() []rule.RuleSuggestion {
+				suggestions := make([]rule.RuleSuggestion, 0, 2)
+				for _, replacement := range []string{"object", "unknown"} {
+					suggestions = append(suggestions, rule.RuleSuggestion{
+						Message: buildReplaceEmptyObjectTypeMessage(replacement),
+						FixesArr: []rule.RuleFix{
+							rule.RuleFixReplace(ctx.SourceFile, node, replacement),
+						},
+					})
+				}
+				return suggestions
+			})
+		}
+	}
+
+	return listeners
+}
+
+var NoEmptyObjectTypeRule = rule.CreateRule(rule.Rule{
+	Name:   "no-empty-object-type",
+	Schema: rule.NewSchema(schemaJSON),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		var opts parsedOptions
+		if len(options) == 0 {
+			opts = defaultParsedOptions
+		} else {
+			opts = rule.CachedByOptions(ctx, options, func() parsedOptions {
+				return parseOptions(options)
+			})
 		}
 
-		return listeners
+		if opts.AllowInterfaces == "always" && opts.AllowObjectTypes == "always" {
+			return nil
+		}
+		return buildListeners(ctx, opts)
 	},
 })

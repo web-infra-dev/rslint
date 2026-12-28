@@ -1322,3 +1322,22 @@ p.catch(...a);
 		},
 	)
 }
+
+func TestNoFloatingPromisesZeroArgArrayNoPanic(t *testing.T) {
+	root := fixtures.GetRootDir()
+	const noLibConfig = "tsconfig.no-lib-array.json"
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, noLibConfig): `{"compilerOptions":{"target":"esnext","module":"esnext","strict":true,"noLib":true}}`,
+	})
+	rule_tester.RunRuleTester(root, noLibConfig, t, &NoFloatingPromisesRule, []rule_tester.ValidTestCase{
+		// Custom zero-type-argument global `interface Array {}` must not panic
+		// when checking whether an apparent array type holds Promises.
+		{
+			Code: `
+interface Array {}
+declare const arr: Array;
+arr;
+`,
+		},
+	}, nil)
+}

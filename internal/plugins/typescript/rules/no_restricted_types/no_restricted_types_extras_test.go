@@ -1179,3 +1179,57 @@ func noRestrictedTypesConfiguredRules(options []any) func(*ast.SourceFile) []rul
 		}}
 	}
 }
+
+func TestNoRestrictedTypesGenericAndDisabledBans(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoRestrictedTypesRule, []rule_tester.ValidTestCase{
+		// Empty types map produces no diagnostics.
+		{
+			Code:    `let a: Foo; let b: Foo<string>; let c: {}; let d: [];`,
+			Options: optionsArr(map[string]interface{}{"types": map[string]interface{}{}}),
+		},
+		// Generic ban only matches exact normalized generic form, not other type arguments.
+		{
+			Code: `let a: Promise<string>; let b: Promise<number>; let c: {}; let d: [];`,
+			Options: optionsArr(map[string]interface{}{
+				"types": map[string]interface{}{
+					"Promise<any>": "Avoid Promise<any>.",
+				},
+			}),
+		},
+		// Unicode-escaped identifier compares against raw source text, not decoded identifier text.
+		{
+			Code: `export type A = \u004Fbject;`, // cspell:disable-line
+			Options: optionsArr(map[string]interface{}{
+				"types": map[string]interface{}{
+					"Object": true,
+				},
+			}),
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Generic ban matches both compact and whitespace-separated type arguments.
+		{
+			Code: "let a: Promise<any>; let b: Promise< any >;",
+			Options: optionsArr(map[string]interface{}{
+				"types": map[string]interface{}{
+					"Promise < any >": "Avoid Promise<any>.",
+				},
+			}),
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedTypeMessage", Message: "Don't use `Promise<any>` as a type. Avoid Promise<any>.", Line: 1, Column: 8},
+				{MessageId: "bannedTypeMessage", Message: "Don't use `Promise<any>` as a type. Avoid Promise<any>.", Line: 1, Column: 29},
+			},
+		},
+		// Raw escaped type name still matches an explicitly configured escaped key.
+		{
+			Code: `export type A = \u004Fbject;`, // cspell:disable-line
+			Options: optionsArr(map[string]interface{}{
+				"types": map[string]interface{}{
+					`\u004Fbject`: true, // cspell:disable-line
+				},
+			}),
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "bannedTypeMessage", Message: "Don't use `\\u004Fbject` as a type.", Line: 1, Column: 17}, // cspell:disable-line
+			},
+		},
+	})
+}

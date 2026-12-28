@@ -19,21 +19,23 @@ var schemaJSON []byte
 type options struct {
 	allowArgumentsExplicitlyTypedAsAny        bool
 	allowDirectConstAssertionInArrowFunctions bool
-	allowedNames                              []string
+	allowedNames                              map[string]struct{}
 	allowHigherOrderFunctions                 bool
 	allowOverloadFunctions                    bool
 	allowTypedFunctionExpressions             bool
 }
 
+var defaultOptions = options{
+	allowArgumentsExplicitlyTypedAsAny:        false,
+	allowDirectConstAssertionInArrowFunctions: true,
+	allowedNames:                  nil,
+	allowHigherOrderFunctions:     true,
+	allowOverloadFunctions:        false,
+	allowTypedFunctionExpressions: true,
+}
+
 func parseOptions(rawOpts []any) options {
-	opts := options{
-		allowArgumentsExplicitlyTypedAsAny:        false,
-		allowDirectConstAssertionInArrowFunctions: true,
-		allowedNames:                  nil,
-		allowHigherOrderFunctions:     true,
-		allowOverloadFunctions:        false,
-		allowTypedFunctionExpressions: true,
-	}
+	opts := defaultOptions
 	if len(rawOpts) == 0 {
 		return opts
 	}
@@ -44,11 +46,15 @@ func parseOptions(rawOpts []any) options {
 	if v, ok := optsMap["allowDirectConstAssertionInArrowFunctions"].(bool); ok {
 		opts.allowDirectConstAssertionInArrowFunctions = v
 	}
-	if v, ok := optsMap["allowedNames"].([]interface{}); ok {
+	if v, ok := optsMap["allowedNames"].([]interface{}); ok && len(v) > 0 {
+		allowed := make(map[string]struct{}, len(v))
 		for _, name := range v {
 			if s, ok := name.(string); ok {
-				opts.allowedNames = append(opts.allowedNames, s)
+				allowed[s] = struct{}{}
 			}
+		}
+		if len(allowed) > 0 {
+			opts.allowedNames = allowed
 		}
 	}
 	if v, ok := optsMap["allowHigherOrderFunctions"].(bool); ok {
@@ -61,6 +67,20 @@ func parseOptions(rawOpts []any) options {
 		opts.allowTypedFunctionExpressions = v
 	}
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, rawOpts []any) options {
+	if len(rawOpts) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOpts, func() options {
+		return parseOptions(rawOpts)
+	})
+}
+
+type assignmentCandidate struct {
+	lhs *ast.Node
+	rhs *ast.Node
 }
 
 var ExplicitModuleBoundaryTypesRule = rule.CreateRule(rule.Rule{
@@ -77,18 +97,22 @@ var ExplicitModuleBoundaryTypesRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-	opts := parseOptions(rawOptions)
+	if !hasExportEntryPoint(ctx.SourceFile) {
+		return nil
+	}
+	opts := getOptions(ctx, rawOptions)
 
 	// Per-file state. rslint constructs a new RuleListeners for each file, so
-	// these maps are isolated by source.
-	checkedFunctions := make(map[*ast.Node]bool)
-	alreadyVisited := make(map[*ast.Node]bool)
-	functionReturnsMap := make(map[*ast.Node][]*ast.Node)
-	// Reassignments-by-symbol, populated by the single pre-pass below and
-	// consumed by followReference (instead of re-walking the AST per export
-	// specifier). Mirrors ESLint scope manager's pre-computed
-	// `variable.references`.
-	assignmentsBySymbol := make(map[*ast.Symbol][]*ast.Node)
+	// these maps are isolated by source and allocated lazily on demand.
+	var (
+		checkedFunctions        map[*ast.Node]bool
+		alreadyVisited          map[*ast.Node]bool
+		functionReturnsMap      map[*ast.Node][]*ast.Node
+		rawAssignments          []assignmentCandidate
+		assignmentsByName       map[string][]assignmentCandidate
+		resolvedAssignmentNames map[string]bool
+		assignmentsBySymbol     map[*ast.Symbol][]*ast.Node
+	)
 
 	// pendingReports collects all diagnostics emitted during the pass so we
 	// can sort them by location before forwarding to ctx.Report*. ESLint's
@@ -100,7 +124,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		rng core.TextRange
 		msg rule.RuleMessage
 	}
-	pending := make([]pendingReport, 0, 8)
+	var pending []pendingReport
 
 	reportRange := func(rng core.TextRange, msg rule.RuleMessage) {
 		pending = append(pending, pendingReport{rng: rng, msg: msg})
@@ -235,13 +259,8 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			if id == nil || id.Kind != ast.KindIdentifier {
 				return false
 			}
-			name := id.AsIdentifier().Text
-			for _, n := range opts.allowedNames {
-				if n == name {
-					return true
-				}
-			}
-			return false
+			_, ok := opts.allowedNames[id.AsIdentifier().Text]
+			return ok
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor,
 			ast.KindPropertyDeclaration:
 			// Upstream's `isAllowedName` for class members goes through
@@ -250,7 +269,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			// keyword) and compares against `allowedNames`. AccessorProperty
 			// is a PropertyDeclaration with `accessor` modifier in tsgo;
 			// abstract methods are MethodDeclaration with `abstract`.
-			return matchesAllowedStaticMember(ctx, node, opts.allowedNames)
+			return matchesAllowedStaticMember(node, opts.allowedNames)
 		case ast.KindPropertyAssignment:
 			// `export const foo = { func2() { ... } }` — upstream treats the
 			// inner method as `Property` with `method: true`; in tsgo
@@ -258,7 +277,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			// object, not wrapped in PropertyAssignment. But when the value
 			// IS an ArrowFunction / FunctionExpression, the wrapper is a
 			// PropertyAssignment whose Name() is the key.
-			return matchesAllowedStaticMember(ctx, node, opts.allowedNames)
+			return matchesAllowedStaticMember(node, opts.allowedNames)
 		}
 		return false
 	}
@@ -331,21 +350,73 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			checkNode(decl)
 		}
 		// Walk reassignments — `name = expr` anywhere the same symbol is
-		// referenced as the assignment target. Upstream iterates
-		// `variable.references` and reports on each `writeExpr`. We mirror
-		// by scanning BinaryExpressions whose LHS resolves to the same
-		// symbol (TypeChecker handles shadowing — a same-named inner-block
-		// `let` produces a different symbol).
-		for _, write := range assignmentsBySymbol[sym] {
-			checkNode(write)
+		// referenced as the assignment target. Assignments are indexed by
+		// identifier text on first reference lookup and symbol-resolved only
+		// for names actually followed, avoiding TypeChecker symbol queries on
+		// unrelated assignments across the file.
+		if len(rawAssignments) > 0 {
+			if assignmentsByName == nil {
+				assignmentsByName = make(map[string][]assignmentCandidate, len(rawAssignments))
+				for _, cand := range rawAssignments {
+					name := cand.lhs.AsIdentifier().Text
+					assignmentsByName[name] = append(assignmentsByName[name], cand)
+				}
+			}
+			resolveAssignmentsForName := func(name string) {
+				if name == "" {
+					return
+				}
+				if resolvedAssignmentNames == nil {
+					resolvedAssignmentNames = make(map[string]bool)
+				}
+				if resolvedAssignmentNames[name] {
+					return
+				}
+				resolvedAssignmentNames[name] = true
+				candidates := assignmentsByName[name]
+				if len(candidates) == 0 {
+					return
+				}
+				if assignmentsBySymbol == nil {
+					assignmentsBySymbol = make(map[*ast.Symbol][]*ast.Node)
+				}
+				for _, cand := range candidates {
+					if lhsSym := ctx.TypeChecker.GetSymbolAtLocation(cand.lhs); lhsSym != nil {
+						assignmentsBySymbol[lhsSym] = append(assignmentsBySymbol[lhsSym], cand.rhs)
+					}
+				}
+			}
+			resolveAssignmentsForName(node.AsIdentifier().Text)
+			resolveAssignmentsForName(sym.Name())
+			for _, decl := range sym.Declarations() {
+				if decl == nil {
+					continue
+				}
+				if dname := decl.Name(); dname != nil && dname.Kind == ast.KindIdentifier {
+					resolveAssignmentsForName(dname.AsIdentifier().Text)
+				}
+			}
+			for _, write := range assignmentsBySymbol[sym] {
+				checkNode(write)
+			}
 		}
 	}
 
-	checkFunction = func(node *ast.Node) {
+	markCheckedFunction := func(node *ast.Node) bool {
 		if checkedFunctions[node] {
-			return
+			return false
+		}
+		if checkedFunctions == nil {
+			checkedFunctions = make(map[*ast.Node]bool)
 		}
 		checkedFunctions[node] = true
+		return true
+	}
+
+	checkFunction = func(node *ast.Node) {
+		if !markCheckedFunction(node) {
+			return
+		}
 
 		// Body-less function declarations (overload signatures, `declare
 		// function`) map to TSDeclareFunction in ESTree. Upstream's
@@ -370,10 +441,9 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 	}
 
 	checkFunctionExpression = func(node *ast.Node) {
-		if checkedFunctions[node] {
+		if !markCheckedFunction(node) {
 			return
 		}
-		checkedFunctions[node] = true
 
 		if isAllowedName(typescriptutil.GetEffectiveParent(node)) ||
 			typescriptutil.IsTypedFunctionExpression(node, opts.allowTypedFunctionExpressions) ||
@@ -432,7 +502,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			// In tsgo the method IS the function-like; upstream walks
 			// `MethodDefinition.value` which is the inner FunctionExpression.
 			// We dispatch through the same expression-style checks.
-			checkMethodLikeBody(node, functionReturnsMap, checkedFunctions, opts, ctx, reportMissingReturn, checkParameters, isAllowedName)
+			checkMethodLikeBody(node, functionReturnsMap, markCheckedFunction, opts, ctx, reportMissingReturn, checkParameters, isAllowedName)
 		case ast.KindPropertyDeclaration:
 			pd := node.AsPropertyDeclaration()
 			if pd.Initializer != nil {
@@ -444,6 +514,9 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 	checkNode = func(node *ast.Node) {
 		if node == nil || alreadyVisited[node] {
 			return
+		}
+		if alreadyVisited == nil {
+			alreadyVisited = make(map[*ast.Node]bool)
 		}
 		alreadyVisited[node] = true
 		if utils.IsJSDocSyntaxNode(node) {
@@ -555,33 +628,30 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		return false
 	}
 
-	// Single pre-pass over the AST: collect every function's returns AND every
-	// `name = expr` reassignment's symbol-keyed RHS. Both are needed by
-	// followReference / isExportedHigherOrderFunction, and doing them in one
-	// traversal avoids N-fold re-walks of the file when there are many
-	// `export { ... }` specifiers (each followReference would otherwise scan
-	// the entire AST). Mirrors how ESLint's scope manager pre-computes
-	// `variable.references` once and looks them up by symbol.
-	collectMetadata(ctx, ctx.SourceFile.AsNode(), functionReturnsMap, assignmentsBySymbol, nil)
+	// Single pre-pass over the AST: collect every function's returns and raw
+	// `name = expr` reassignment candidates (without touching the TypeChecker).
+	// Reassignments are resolved lazily only when followReference actually runs.
+	collectMetadata(ctx.SourceFile.AsNode(), &functionReturnsMap, &rawAssignments, nil)
 
 	// Drive checks via export-triggered entry points.
 	walkExports(ctx.SourceFile, checkNode, followReference)
 
 	// After all directly-exported functions are checked, scan every function
 	// in the map; if it's a higher-order child of a checked export, check it
-	// too. Mirrors upstream's `Program:exit` loop. We iterate in source-order
-	// (by node position) so the higher-order discovery is deterministic across
-	// runs — Go map iteration is randomised.
-	higherOrderCandidates := make([]*ast.Node, 0, len(functionReturnsMap))
-	for fn := range functionReturnsMap {
-		higherOrderCandidates = append(higherOrderCandidates, fn)
-	}
-	sort.Slice(higherOrderCandidates, func(i, j int) bool {
-		return higherOrderCandidates[i].Pos() < higherOrderCandidates[j].Pos()
-	})
-	for _, fn := range higherOrderCandidates {
-		if isExportedHigherOrderFunction(fn) {
-			checkNode(fn)
+	// too. Mirrors upstream's `Program:exit` loop. Skip entirely when no
+	// exported function was checked.
+	if len(checkedFunctions) > 0 && len(functionReturnsMap) > 0 {
+		higherOrderCandidates := make([]*ast.Node, 0, len(functionReturnsMap))
+		for fn := range functionReturnsMap {
+			higherOrderCandidates = append(higherOrderCandidates, fn)
+		}
+		sort.Slice(higherOrderCandidates, func(i, j int) bool {
+			return higherOrderCandidates[i].Pos() < higherOrderCandidates[j].Pos()
+		})
+		for _, fn := range higherOrderCandidates {
+			if isExportedHigherOrderFunction(fn) {
+				checkNode(fn)
+			}
 		}
 	}
 
@@ -590,19 +660,20 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 	// `loc.start.column`). The display range comes from `getFunctionHeadLoc`
 	// for missingReturnType and from the param node for missingArgType, so
 	// simple range-based sorting is enough.
-	sort.SliceStable(pending, func(i, j int) bool {
-		if pending[i].rng.Pos() != pending[j].rng.Pos() {
-			return pending[i].rng.Pos() < pending[j].rng.Pos()
-		}
-		return pending[i].rng.End() < pending[j].rng.End()
-	})
+	if len(pending) > 1 {
+		sort.SliceStable(pending, func(i, j int) bool {
+			if pending[i].rng.Pos() != pending[j].rng.Pos() {
+				return pending[i].rng.Pos() < pending[j].rng.Pos()
+			}
+			return pending[i].rng.End() < pending[j].rng.End()
+		})
+	}
 	for _, p := range pending {
 		ctx.ReportRange(p.rng, p.msg)
 	}
 
-	// No live listeners — all work happens eagerly above. Returning nil is
-	// not currently supported, so we return an empty map.
-	return rule.RuleListeners{}
+	// No live listeners — all work happens eagerly above.
+	return nil
 }
 
 // bodylessReportRange constructs the report range that upstream's
@@ -697,17 +768,16 @@ func isValidFunctionExpressionReturnTypeForRule(node *ast.Node, returns []*ast.N
 func checkMethodLikeBody(
 	node *ast.Node,
 	functionReturnsMap map[*ast.Node][]*ast.Node,
-	checkedFunctions map[*ast.Node]bool,
+	markCheckedFunction func(*ast.Node) bool,
 	opts options,
 	ctx rule.RuleContext,
 	reportMissingReturn func(*ast.Node),
 	checkParameters func(*ast.Node),
 	isAllowedName func(*ast.Node) bool,
 ) {
-	if checkedFunctions[node] {
+	if !markCheckedFunction(node) {
 		return
 	}
-	checkedFunctions[node] = true
 
 	// `isAllowedName(node)` against the method itself — matches upstream's
 	// AllowedName check for MethodDefinition.
@@ -748,57 +818,109 @@ func checkMethodLikeBody(
 	checkParameters(node)
 }
 
-// collectMetadata walks `node` recursively, populating two indexes used by
-// the rest of the rule:
+// collectMetadata walks `node` recursively, populating two lightweight indexes:
 //
 //   - returnsMap[fn] = []ReturnStatement — every return statement nested
 //     inside each function-like (drives `doesImmediatelyReturnFunctionExpression`).
-//   - assignmentsMap[sym] = []*ast.Node — the RHS expression of every
-//     `name = expr` BinaryExpression where the LHS resolves to that symbol
-//     (drives `followReference`'s walk of reassignments).
-//
-// Doing both in one pass keeps the traversal at O(file size) regardless of
-// how many `export { ... }` specifiers the file has.
+//   - rawAssignments — syntactic `(lhs, rhs)` pairs for `name = expr`
+//     assignments, kept unresolved until `followReference` actually needs a
+//     symbol's reassignments.
 func collectMetadata(
-	ctx rule.RuleContext,
 	node *ast.Node,
-	returnsMap map[*ast.Node][]*ast.Node,
-	assignmentsMap map[*ast.Symbol][]*ast.Node,
+	returnsMap *map[*ast.Node][]*ast.Node,
+	rawAssignments *[]assignmentCandidate,
 	currentFn *ast.Node,
 ) {
 	if node == nil || utils.IsJSDocSyntaxNode(node) {
 		return
 	}
 	if expression := utils.ESTreeRuntimeExpression(node); expression != node {
-		collectMetadata(ctx, expression, returnsMap, assignmentsMap, currentFn)
+		collectMetadata(expression, returnsMap, rawAssignments, currentFn)
 		return
 	}
 	switch node.Kind {
 	case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
 		ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
-		if _, ok := returnsMap[node]; !ok {
-			returnsMap[node] = nil
+		if *returnsMap == nil {
+			*returnsMap = make(map[*ast.Node][]*ast.Node)
+		}
+		if _, ok := (*returnsMap)[node]; !ok {
+			(*returnsMap)[node] = nil
 		}
 		currentFn = node
 	case ast.KindReturnStatement:
 		if currentFn != nil {
-			returnsMap[currentFn] = append(returnsMap[currentFn], node)
+			(*returnsMap)[currentFn] = append((*returnsMap)[currentFn], node)
 		}
 	case ast.KindBinaryExpression:
 		be := node.AsBinaryExpression()
 		if be.OperatorToken != nil && be.OperatorToken.Kind == ast.KindEqualsToken {
 			lhs := ast.SkipParentheses(be.Left)
 			if lhs != nil && lhs.Kind == ast.KindIdentifier {
-				if sym := ctx.TypeChecker.GetSymbolAtLocation(lhs); sym != nil {
-					assignmentsMap[sym] = append(assignmentsMap[sym], be.Right)
-				}
+				*rawAssignments = append(*rawAssignments, assignmentCandidate{lhs: lhs, rhs: be.Right})
 			}
 		}
 	}
 	node.ForEachChild(func(child *ast.Node) bool {
-		collectMetadata(ctx, child, returnsMap, assignmentsMap, currentFn)
+		collectMetadata(child, returnsMap, rawAssignments, currentFn)
 		return false
 	})
+}
+
+// hasExportEntryPoint reports whether sf contains any export construct that
+// walkExports would visit. Scanning only top-level statements (and nested
+// namespace blocks) avoids walking function/class bodies in files with no
+// module boundary exports.
+func hasExportEntryPoint(sf *ast.SourceFile) bool {
+	if sf == nil || sf.Statements == nil {
+		return false
+	}
+	return hasExportInStatements(sf.Statements.Nodes)
+}
+
+func hasExportInStatements(stmts []*ast.Node) bool {
+	for _, stmt := range stmts {
+		switch stmt.Kind {
+		case ast.KindFunctionDeclaration, ast.KindClassDeclaration, ast.KindVariableStatement:
+			if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
+				return true
+			}
+		case ast.KindModuleDeclaration:
+			md := stmt.AsModuleDeclaration()
+			if md.Body == nil {
+				continue
+			}
+			switch md.Body.Kind {
+			case ast.KindModuleBlock:
+				if bodyStmts := md.Body.AsModuleBlock().Statements; bodyStmts != nil && hasExportInStatements(bodyStmts.Nodes) {
+					return true
+				}
+			case ast.KindModuleDeclaration:
+				if hasExportInStatements([]*ast.Node{md.Body}) {
+					return true
+				}
+			}
+		case ast.KindExportAssignment:
+			if stmt.AsExportAssignment().Expression != nil {
+				return true
+			}
+		case ast.KindExportDeclaration:
+			ed := stmt.AsExportDeclaration()
+			if ed.ModuleSpecifier != nil || ed.ExportClause == nil || ed.ExportClause.Kind != ast.KindNamedExports {
+				continue
+			}
+			ne := ed.ExportClause.AsNamedExports()
+			if ne.Elements == nil {
+				continue
+			}
+			for _, spec := range ne.Elements.Nodes {
+				if spec.Kind == ast.KindExportSpecifier {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // walkExports drives `checkNode` from every export-shaped construct. We start
@@ -991,8 +1113,8 @@ func hasOverloadSignatures(ctx rule.RuleContext, node *ast.Node) bool {
 
 // matchesAllowedStaticMember mirrors typescript-eslint's
 // `isStaticMemberAccessOfValue` over a class member: identifier name match,
-// or computed key with literal value matching, against the allowedNames list.
-func matchesAllowedStaticMember(ctx rule.RuleContext, node *ast.Node, allowedNames []string) bool {
+// or computed key with literal value matching, against the allowedNames set.
+func matchesAllowedStaticMember(node *ast.Node, allowedNames map[string]struct{}) bool {
 	name := node.Name()
 	if name == nil {
 		return false
@@ -1001,12 +1123,8 @@ func matchesAllowedStaticMember(ctx rule.RuleContext, node *ast.Node, allowedNam
 	if resolved == "" {
 		return false
 	}
-	for _, n := range allowedNames {
-		if n == resolved {
-			return true
-		}
-	}
-	return false
+	_, ok := allowedNames[resolved]
+	return ok
 }
 
 // resolvePropertyKey returns the canonical string form of a property name

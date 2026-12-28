@@ -306,8 +306,8 @@ check(n);
 			wantTruthinessText: "n",
 		},
 		{
-			name: "typed assertion asserts x is T is not truthiness assertion",
-			code: `declare function assertStr(x: unknown): asserts x is string; declare const v: unknown; assertStr(v);`,
+			name:            "typed assertion asserts x is T is not truthiness assertion",
+			code:            `declare function assertStr(x: unknown): asserts x is string; declare const v: unknown; assertStr(v);`,
 			wantPredArgText: "v",
 			wantPredKind:    checker.TypePredicateKindAssertsIdentifier,
 			wantPredHasType: true,
@@ -317,22 +317,22 @@ check(n);
 			code: `interface Box { assertValid(x: unknown): asserts this; } declare const b: Box; b.assertValid(1);`,
 		},
 		{
-			name: "TS 5.5 inferred type predicate",
-			code: `const isNonNull = (x: string | null) => x !== null; declare const v: string | null; isNonNull(v);`,
+			name:            "TS 5.5 inferred type predicate",
+			code:            `const isNonNull = (x: string | null) => x !== null; declare const v: string | null; isNonNull(v);`,
 			wantPredArgText: "v",
 			wantPredKind:    checker.TypePredicateKindIdentifier,
 			wantPredHasType: true,
 		},
 		{
-			name: "generic type guard resolves instantiated type",
-			code: `declare function isDefined<T>(x: T | undefined): x is T; declare const v: number | undefined; isDefined(v);`,
+			name:            "generic type guard resolves instantiated type",
+			code:            `declare function isDefined<T>(x: T | undefined): x is T; declare const v: number | undefined; isDefined(v);`,
 			wantPredArgText: "v",
 			wantPredKind:    checker.TypePredicateKindIdentifier,
 			wantPredHasType: true,
 		},
 		{
-			name: "union of type guard and false-returning function",
-			code: `declare const guard: ((x: unknown) => x is string) | (() => false); declare const v: unknown; guard(v);`,
+			name:            "union of type guard and false-returning function",
+			code:            `declare const guard: ((x: unknown) => x is string) | (() => false); declare const v: unknown; guard(v);`,
 			wantPredArgText: "v",
 			wantPredKind:    checker.TypePredicateKindIdentifier,
 			wantPredHasType: true,
@@ -632,4 +632,73 @@ export function run(n: number, s: string, flag: boolean) {
 			}
 		}
 	})
+}
+
+func TestIsUndefinedLiteral(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "global undefined",
+			code: `declare function f(x: any): void; f(undefined);`,
+			want: true,
+		},
+		{
+			name: "parenthesized global undefined",
+			code: `declare function f(x: any): void; f(((undefined)));`,
+			want: true,
+		},
+		{
+			name: "shadowed parameter undefined",
+			code: `declare function f(x: any): void; function g(undefined: string) { f(undefined); }`,
+			want: false,
+		},
+		{
+			name: "shadowed local const undefined",
+			code: `declare function f(x: any): void; function g() { const undefined = "x"; f(undefined); }`,
+			want: false,
+		},
+		{
+			name: "other identifier",
+			code: `declare function f(x: any): void; const x = 1; f(x);`,
+			want: false,
+		},
+		{
+			name: "string literal undefined",
+			code: `declare function f(x: any): void; f("undefined");`,
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf, tcChecker, lintProgram, _, release := compileTSUtilProgram(
+				t,
+				map[string]string{"is_undef.ts": tc.code},
+				"is_undef.ts",
+				nil,
+			)
+			defer release()
+			calls := collectCallExpressions(sf)
+			if len(calls) != 1 || calls[0].Arguments == nil || len(calls[0].Arguments.Nodes) != 1 {
+				t.Fatalf("expected 1 call with 1 arg, got %d calls", len(calls))
+			}
+			arg := calls[0].Arguments.Nodes[0]
+			ctx := rule.RuleContext{
+				SourceFile:  sf,
+				TypeChecker: tcChecker,
+			}.WithProgramBinding(lintProgram)
+			if got := IsUndefinedLiteral(ctx, arg); got != tc.want {
+				t.Errorf("IsUndefinedLiteral(%q) = %v, want %v", tc.code, got, tc.want)
+			}
+			if IsUndefinedLiteral(ctx, nil) {
+				t.Error("IsUndefinedLiteral(nil) = true, want false")
+			}
+		})
+	}
 }
