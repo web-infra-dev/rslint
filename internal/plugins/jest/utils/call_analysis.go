@@ -73,6 +73,7 @@ func GetJestCallAnalysis(ctx rule.RuleContext) *JestCallAnalysis {
 				ctx:           analysisCtx,
 				fnCalls:       map[*ast.Node]jestCallParseResult{},
 				callbackInfos: map[*ast.Node]jestCallbackInfo{},
+				globalAliases: globalJestAliasIndexForContext(ctx).aliasToCanon,
 			}
 		},
 	)

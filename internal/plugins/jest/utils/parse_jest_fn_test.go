@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -340,6 +341,146 @@ func TestMayContainJestCallAndBlock(t *testing.T) {
 		// Repeat lookup with the same environment reuses the cached index.
 		if !MayContainJestCall(ctxContext) || !MayContainJestBlock(ctxContext) {
 			t.Fatal("expected cached envWithContext lookup to keep detecting `context` alias")
+		}
+	})
+}
+
+// GlobalJestAliasIndexMapPointerForTest returns the map pointer of the
+// alias-to-canonical map resolved for ctx.
+func GlobalJestAliasIndexMapPointerForTest(ctx rule.RuleContext) uintptr {
+	return reflect.ValueOf(globalJestAliasIndexForContext(ctx).aliasToCanon).Pointer()
+}
+
+// JestCallAnalysisFastRejectStateForTest returns analysis's globalAliases map
+// pointer and whether the lazy @jest/globals module check has run.
+func JestCallAnalysisFastRejectStateForTest(analysis *JestCallAnalysis) (globalAliasesPtr uintptr, fastRejectOK bool) {
+	return reflect.ValueOf(analysis.globalAliases).Pointer(), analysis.fastRejectOK
+}
+
+func TestJestCallAnalysisReusesCachedGlobalAliasIndex(t *testing.T) {
+	settings := map[string]interface{}{
+		"jest": map[string]interface{}{
+			"globalAliases": map[string]interface{}{
+				"describe": []interface{}{"context"},
+			},
+		},
+	}
+
+	t.Run("MayContainJestBlock then GetJestCallAnalysis and ParseFnCall share cached map", func(t *testing.T) {
+		sf, refs := buildBoundJestFixture(`export const n = 1; context("a", () => {});`)
+		env := &rule.RuleEnvironment{Settings: settings}
+		ctx := rule.RuleContext{
+			SourceFile: sf,
+			Settings:   env.Settings,
+			Refs:       refs,
+		}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+
+		if !MayContainJestBlock(ctx) {
+			t.Fatal("expected MayContainJestBlock to detect configured alias `context`")
+		}
+		cachedPtr := reflect.ValueOf(globalJestAliasIndexForContext(ctx).aliasToCanon).Pointer()
+		if cachedPtr == 0 {
+			t.Fatal("expected non-nil cached alias map")
+		}
+
+		analysis := GetJestCallAnalysis(ctx)
+		if analysis.fastRejectOK {
+			t.Fatal("expected @jest/globals fast-reject check to remain lazy after GetJestCallAnalysis")
+		}
+		if got := reflect.ValueOf(analysis.globalAliases).Pointer(); got != cachedPtr {
+			t.Fatalf("GetJestCallAnalysis alias map pointer = %#x, want cached %#x", got, cachedPtr)
+		}
+
+		call := jestAnalysisCallWithEntries(t, sf, "context")
+		parsed := analysis.ParseFnCall(call)
+		if parsed == nil || parsed.Kind != JestFnTypeDescribe || parsed.Name != "describe" {
+			t.Fatalf("ParseFnCall(context) = %#v, want describe", parsed)
+		}
+		if !analysis.fastRejectOK {
+			t.Fatal("expected fastRejectOK to be true after ParseFnCall")
+		}
+		if analysis.hasJestGlobals {
+			t.Fatal("expected hasJestGlobals to be false without @jest/globals")
+		}
+		if got := reflect.ValueOf(analysis.globalAliases).Pointer(); got != cachedPtr {
+			t.Fatalf("post-ParseFnCall alias map pointer = %#x, want cached %#x", got, cachedPtr)
+		}
+	})
+
+	t.Run("GetJestCallAnalysis populates cache reused by MayContainJestBlock", func(t *testing.T) {
+		sf, refs := buildBoundJestFixture(`export const n = 1; context("a", () => {});`)
+		env := &rule.RuleEnvironment{Settings: settings}
+		ctx := rule.RuleContext{
+			SourceFile: sf,
+			Settings:   env.Settings,
+			Refs:       refs,
+		}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+
+		analysis := GetJestCallAnalysis(ctx)
+		analysisPtr := reflect.ValueOf(analysis.globalAliases).Pointer()
+		if analysisPtr == 0 {
+			t.Fatal("expected non-nil globalAliases map on analysis")
+		}
+		if !MayContainJestBlock(ctx) {
+			t.Fatal("expected MayContainJestBlock to detect configured alias `context`")
+		}
+		if cachedPtr := reflect.ValueOf(globalJestAliasIndexForContext(ctx).aliasToCanon).Pointer(); cachedPtr != analysisPtr {
+			t.Fatalf("MayContainJestBlock alias map pointer = %#x, want analysis %#x", cachedPtr, analysisPtr)
+		}
+	})
+
+	t.Run("cold non-Jest calls with globalAliases do not rebuild alias index in ensureFastRejectState", func(t *testing.T) {
+		sf, refs := buildBoundJestFixture(`helper(1); console.log(obj.nested.method(2));`)
+		calls := jestAnalysisCalls(sf)
+		env := &rule.RuleEnvironment{Settings: settings}
+		var cold [2]*JestCallAnalysis
+		var cachedPtrs [2]uintptr
+		for i := range cold {
+			ctx := rule.RuleContext{
+				SourceFile: sf,
+				Settings:   env.Settings,
+				Refs:       refs,
+			}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+			if MayContainJestBlock(ctx) {
+				t.Fatal("expected MayContainJestBlock to be false for non-Jest file")
+			}
+			cachedPtrs[i] = reflect.ValueOf(globalJestAliasIndexForContext(ctx).aliasToCanon).Pointer()
+			if cachedPtrs[i] == 0 {
+				t.Fatal("expected non-nil cached alias map")
+			}
+			cold[i] = GetJestCallAnalysis(ctx)
+			if cold[i].fastRejectOK {
+				t.Fatal("expected fastRejectOK to be false before first parse")
+			}
+			if got := reflect.ValueOf(cold[i].globalAliases).Pointer(); got != cachedPtrs[i] {
+				t.Fatalf("GetJestCallAnalysis[%d] alias map pointer = %#x, want cached %#x", i, got, cachedPtrs[i])
+			}
+		}
+
+		// testing.AllocsPerRun(1, fn) runs one warmup iteration plus one measured
+		// iteration; using a fresh cold analysis per iteration ensures the
+		// measured run executes ensureFastRejectState on a cold analysis.
+		idx := 0
+		allocs := testing.AllocsPerRun(1, func() {
+			analysis := cold[idx]
+			idx++
+			for _, call := range calls {
+				res := analysis.parseJestFnCallWithReason(call)
+				if res.parsed != nil || res.reason != "" {
+					t.Fatal("unexpected Jest parse")
+				}
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("cold parseJestFnCallWithReason with configured globalAliases allocated %.0f times, want 0", allocs)
+		}
+		for i, analysis := range cold {
+			if !analysis.fastRejectOK {
+				t.Fatalf("cold[%d].fastRejectOK = false, want true", i)
+			}
+			if got := reflect.ValueOf(analysis.globalAliases).Pointer(); got != cachedPtrs[i] {
+				t.Fatalf("cold[%d] post-fast-reject alias map pointer = %#x, want cached %#x", i, got, cachedPtrs[i])
+			}
 		}
 	})
 }

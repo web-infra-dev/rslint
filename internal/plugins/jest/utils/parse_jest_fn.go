@@ -32,8 +32,6 @@ func (analysis *JestCallAnalysis) ensureFastRejectState() {
 		return
 	}
 	analysis.fastRejectOK = true
-	aliasIdx := buildGlobalJestAliasIndex(analysis.ctx.Settings)
-	analysis.globalAliases = aliasIdx.aliasToCanon
 	analysis.hasJestGlobals = internalUtils.SourceFileMayHaveIdentifier(analysis.ctx.SourceFile, JestGlobalsModule)
 }
 
