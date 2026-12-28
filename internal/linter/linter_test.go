@@ -8,7 +8,9 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 	"weak"
 
@@ -1306,21 +1308,45 @@ const b = (baz satisfies Bar);
 }
 
 func TestRunLinter_LazyGlobalsAndExportedInParallel(t *testing.T) {
-	files := make(map[string]string, 16)
-	for i := range 16 {
-		files[fmt.Sprintf("file-%02d.ts", i)] = fmt.Sprintf(
+	previousProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(previousProcs)
+
+	fileCount := minCheckerFreeFilesPerLintWorker * 2
+	files := make(map[string]string, fileCount)
+	names := make([]string, fileCount)
+	for i := range fileCount {
+		name := fmt.Sprintf("file-%03d.ts", i)
+		names[i] = name
+		files[name] = fmt.Sprintf(
 			"/* global g%d:writable */\n/* exported e%d */\nconst e%d = g%d;\n", i, i, i, i,
 		)
 	}
-	program, paths := createTestProgramWithFiles(t, files)
-	targets := make([]string, 0, len(paths))
-	for _, p := range paths {
-		targets = append(targets, p)
+	program, paths := createTestProgramWithFilesAndCompilerOptions(t, files, `{"noLib":true}`)
+	sourceFiles := make([]*ast.SourceFile, 0, fileCount)
+	for _, name := range names {
+		file := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths[name]))
+		if file == nil {
+			t.Fatalf("fixture Program did not contain %s", name)
+		}
+		sourceFiles = append(sourceFiles, file)
 	}
-	programs := wrapTestPrograms(program)
+	programs := testPrograms(mustSourceOnlyTestProgram(t, program, sourceFiles))
+	targets := make([]string, len(sourceFiles))
+	for i, file := range sourceFiles {
+		targets[i] = file.FileName().AsString()
+	}
+
+	release := make(chan struct{})
+	twoActive := make(chan struct{})
+	var active atomic.Int32
+	var signaled atomic.Bool
+
 	var mu sync.Mutex
-	observedGlobals := make(map[string]rule.GlobalAccess)
-	observedExported := make(map[string]bool)
+	observedGlobals := make(map[string]rule.GlobalAccess, fileCount)
+	observedForeignGlobals := make(map[string]rule.GlobalAccess, fileCount)
+	observedExported := make(map[string]bool, fileCount)
+	observedForeignExported := make(map[string]bool, fileCount)
+
 	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
 		Programs:         programs,
 		TargetsByProgram: [][]string{targets},
@@ -1337,18 +1363,34 @@ func TestRunLinter_LazyGlobalsAndExportedInParallel(t *testing.T) {
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
 						return rule.RuleListeners{
 							ast.KindIdentifier: func(node *ast.Node) {
+								if active.Add(1) >= 2 && signaled.CompareAndSwap(false, true) {
+									close(twoActive)
+								}
+								<-release
+								defer active.Add(-1)
+
 								name := node.Text()
 								if strings.HasPrefix(name, "g") {
-									access := ctx.Globals.Access(name)
-									mu.Lock()
-									observedGlobals[name] = access
-									mu.Unlock()
+									var idx int
+									if _, err := fmt.Sscanf(name, "g%d", &idx); err == nil {
+										access := ctx.Globals.Access(name)
+										foreign := ctx.Globals.Access(fmt.Sprintf("g%d", (idx+1)%fileCount))
+										mu.Lock()
+										observedGlobals[name] = access
+										observedForeignGlobals[name] = foreign
+										mu.Unlock()
+									}
 								}
 								if strings.HasPrefix(name, "e") {
-									exp := ctx.Exported.Has(name)
-									mu.Lock()
-									observedExported[name] = exp
-									mu.Unlock()
+									var idx int
+									if _, err := fmt.Sscanf(name, "e%d", &idx); err == nil {
+										exp := ctx.Exported.Has(name)
+										foreign := ctx.Exported.Has(fmt.Sprintf("e%d", (idx+1)%fileCount))
+										mu.Lock()
+										observedExported[name] = exp
+										observedForeignExported[name] = foreign
+										mu.Unlock()
+									}
 								}
 							},
 						}
@@ -1357,17 +1399,50 @@ func TestRunLinter_LazyGlobalsAndExportedInParallel(t *testing.T) {
 			}
 		},
 	})
-	if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
-		t.Fatalf("RunLinter: %v", err)
+
+	type outcome struct {
+		result *LintResult
+		err    error
 	}
-	for i := range 16 {
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := RunLinter(RunLinterOptions{LintPlan: plan})
+		done <- outcome{result: result, err: err}
+	}()
+
+	select {
+	case <-twoActive:
+		close(release)
+	case <-time.After(5 * time.Second):
+		close(release)
+		res := <-done
+		if res.err != nil {
+			t.Fatalf("RunLinter: %v", res.err)
+		}
+		t.Fatal("checker-free files did not overlap across workers")
+	}
+
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("RunLinter: %v", res.err)
+	}
+	if res.result.LintedFileCount != int32(fileCount) {
+		t.Fatalf("LintedFileCount = %d, want %d", res.result.LintedFileCount, fileCount)
+	}
+	for i := range fileCount {
 		gName := fmt.Sprintf("g%d", i)
 		eName := fmt.Sprintf("e%d", i)
 		if observedGlobals[gName] != rule.GlobalAccessWritable {
 			t.Errorf("observedGlobals[%q] = %v, want writable", gName, observedGlobals[gName])
 		}
+		if observedForeignGlobals[gName] != rule.GlobalAccessUnset {
+			t.Errorf("observedForeignGlobals[%q] = %v, want unset", gName, observedForeignGlobals[gName])
+		}
 		if !observedExported[eName] {
 			t.Errorf("observedExported[%q] = false, want true", eName)
+		}
+		if observedForeignExported[eName] {
+			t.Errorf("observedForeignExported[%q] = true, want false", eName)
 		}
 	}
 }

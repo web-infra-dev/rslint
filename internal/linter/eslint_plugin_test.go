@@ -635,6 +635,46 @@ func TestDiagnosticTextSource_ReusesSourceFileLineMap(t *testing.T) {
 	wg.Wait()
 }
 
+func TestDetachedTextSourceFile_LazyLineMapAndGC(t *testing.T) {
+	text := "const a = 1;\nconst b = 2;\r\nconst c = 3;\u2028const d = 4;\n"
+	want := core.ComputeECMALineStarts(text)
+
+	create := func() (ast.SourceFileLike, weak.Pointer[ast.SourceFile]) {
+		sf := pluginSyntax("/lazy.ts", text)
+		projected := diagnosticTextSource(sf)
+		if projected == sf {
+			t.Fatal("diagnosticTextSource did not detach *ast.SourceFile")
+		}
+		if field := reflect.ValueOf(sf).Elem().FieldByName("ecmaLineMap"); !field.IsValid() || field.Len() != 0 {
+			t.Fatalf("diagnosticTextSource eagerly populated SourceFile ecmaLineMap (valid=%v, len=%d)", field.IsValid(), field.Len())
+		}
+		tsf, ok := projected.(*textSourceFile)
+		if !ok {
+			t.Fatalf("projected type = %T, want *textSourceFile", projected)
+		}
+		if tsf.lineMap != nil {
+			t.Fatal("diagnosticTextSource eagerly populated textSourceFile.lineMap")
+		}
+		return projected, weak.Make(sf)
+	}
+
+	projected, weakSource := create()
+	deadline := time.Now().Add(5 * time.Second)
+	for weakSource.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("detached textSourceFile retained *ast.SourceFile across GC")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	got := projected.ECMALineMap()
+	if !slices.Equal(got, want) {
+		t.Fatalf("ECMALineMap() after SourceFile GC = %v, want %v", got, want)
+	}
+	runtime.KeepAlive(projected)
+}
+
 // TestEslintPluginSourceFile pins the rebuild-frame selection: CLI reuses the
 // caller-provided SourceFile verbatim (the ts-go frame the native pass loaded —
 // no re-read); LSP wraps the overlay Text, BOM-stripped to match the worker's
