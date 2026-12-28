@@ -1,6 +1,8 @@
 package no_typos
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
@@ -214,8 +216,12 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 		componentsCollected = true
 		componentsByName = map[string]bool{}
-		fileHasJSX := ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX &&
-			ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		isJSX := ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX
+		hasSubtreeJSX := isJSX && ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
+		// Ambient declarations (such as `declare class`) can leave the file-level
+		// SubtreeContainsJsx bit clear even when a decorator contains JSX. Only
+		// skip function checks when the file is non-JSX or contains no '<'.
+		fileMayHaveJSX := hasSubtreeJSX || (isJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0)
 		var walk ast.Visitor
 		walk = func(n *ast.Node) bool {
 			if n == nil {
@@ -229,10 +235,10 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					}
 				}
 			case ast.KindFunctionDeclaration:
-				if fileHasJSX {
+				if fileMayHaveJSX {
 					if nm := n.Name(); nm != nil && nm.Kind == ast.KindIdentifier {
 						name := nm.AsIdentifier().Text
-						if !componentsByName[name] && n.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && functionReturnsJSX(n) {
+						if !componentsByName[name] && (!hasSubtreeJSX || n.SubtreeFacts()&ast.SubtreeContainsJsx != 0) && functionReturnsJSX(n) {
 							componentsByName[name] = true
 						}
 					}
@@ -253,7 +259,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 						componentsByName[name] = true
 					}
 				case ast.KindFunctionExpression, ast.KindArrowFunction:
-					if fileHasJSX && init.SubtreeFacts()&ast.SubtreeContainsJsx != 0 && functionReturnsJSX(init) {
+					if fileMayHaveJSX && (!hasSubtreeJSX || init.SubtreeFacts()&ast.SubtreeContainsJsx != 0) && functionReturnsJSX(init) {
 						componentsByName[name] = true
 					}
 				}

@@ -37,7 +37,41 @@ func TestNoTyposExtras(t *testing.T) {
 				render() { return <div />; }
 			}
 		`, Tsx: true},
+		// Non-JSX function inside a `declare class` decorator containing '<' is not treated as a component.
+		{Code: `declare function preview(value: unknown): (...args: unknown[]) => void;
+@preview(() => {
+  const helper = (a: number, b: number) => a < b;
+  helper.PropTypes = {};
+  return helper;
+})
+declare class Button {}`, Tsx: true},
 	}, []rule_tester.InvalidTestCase{
+		// Arrow function component inside a `declare class` decorator where file-level SubtreeContainsJsx is clear.
+		{
+			Code: `declare function preview(value: unknown): (...args: unknown[]) => void;
+@preview(() => {
+  const Label = () => <>OK</>;
+  Label.PropTypes = {};
+  return Label;
+})
+declare class Button {}`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typoStaticClassProp", Line: 4, Column: 9}},
+		},
+		// Function declaration component inside a `declare class` decorator where file-level SubtreeContainsJsx is clear.
+		{
+			Code: `declare function preview(value: unknown): (...args: unknown[]) => void;
+@preview(() => {
+  function Label() {
+    return <>OK</>;
+  }
+  Label.PropTypes = {};
+  return Label;
+})
+declare class Button {}`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "typoStaticClassProp", Line: 6, Column: 9}},
+		},
 		// Lazy componentsByName detects function, arrow, and class components on static property assignments.
 		{
 			Code:   "function FnComp() { return <div />; }\nFnComp.PropTypes = {};",

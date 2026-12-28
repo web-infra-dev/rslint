@@ -16,6 +16,13 @@ import (
 
 func TestJsxFilenameExtensionExtras(t *testing.T) {
 	asNeededTsx := map[string]interface{}{"extensions": []interface{}{".tsx"}, "allow": "as-needed"}
+	declareClassDecoratorJSX := `declare function preview(value: unknown): (...args: unknown[]) => void;
+@preview(() => {
+  const Label = () => <>OK</>;
+  Label.PropTypes = {};
+  return Label;
+})
+declare class Button {}`
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &JsxFilenameExtensionRule, []rule_tester.ValidTestCase{
 		// `as-needed`: JSX fragment satisfies SubtreeContainsJsx.
@@ -36,14 +43,46 @@ func TestJsxFilenameExtensionExtras(t *testing.T) {
 			Tsx:     true,
 			Options: asNeededTsx,
 		},
+		// `as-needed`: JSX inside a `declare class` decorator leaves file-level SubtreeContainsJsx clear,
+		// so traversal fallback must detect it and avoid false extensionOnlyForJSX.
+		{
+			Code:    declareClassDecoratorJSX,
+			Tsx:     true,
+			Options: asNeededTsx,
+		},
+		// Default mode on JSX-free .tsx containing '<' (comparison / generic) is valid.
+		{
+			Code: `export function lt<T>(a: number, b: number, x: Array<T>) { return a < b ? x : []; }`,
+			Tsx:  true,
+		},
 		// Default mode on non-JSX .ts file is valid.
 		{
 			Code: `export const value: number = 42;`,
 		},
 	}, []rule_tester.InvalidTestCase{
+		// Default mode: JSX inside a `declare class` decorator still reports noJSXWithExtension.
+		{
+			Code:   declareClassDecoratorJSX,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noJSXWithExtension", Line: 3, Column: 23}},
+		},
 		// `as-needed`: .tsx file with no JSX reports extensionOnlyForJSX.
 		{
 			Code:    `export function util(x: number) { return x + 1; }`,
+			Tsx:     true,
+			Options: asNeededTsx,
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "extensionOnlyForJSX"}},
+		},
+		// `as-needed`: .tsx file containing '<' without JSX defers to file exit and still reports extensionOnlyForJSX.
+		{
+			Code:    `export function lt<T>(a: number, b: number, x: Array<T>) { return a < b ? x : []; }`,
+			Tsx:     true,
+			Options: asNeededTsx,
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "extensionOnlyForJSX"}},
+		},
+		// `as-needed`: comment-only .tsx containing '<' with ignoreFilesWithoutCode disabled still reports extensionOnlyForJSX.
+		{
+			Code:    `// <not jsx>`,
 			Tsx:     true,
 			Options: asNeededTsx,
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "extensionOnlyForJSX"}},

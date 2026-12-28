@@ -78,20 +78,31 @@ var JsxFilenameExtensionRule = rule.Rule{
 			if opts.ignoreFilesWithoutCode && (ctx.SourceFile.Statements == nil || len(ctx.SourceFile.Statements.Nodes) == 0) {
 				return nil
 			}
-			hasJSX := ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX &&
-				ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0
-			if !hasJSX {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
-					Id:          "extensionOnlyForJSX",
-					Description: fmt.Sprintf("Only files containing JSX may use the extension '%s'", ext),
-				})
+			if ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX {
+				if ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx != 0 {
+					return nil
+				}
+				// Ambient declarations (such as `declare class`) omit decorator
+				// subtrees from SubtreeFacts, leaving SubtreeContainsJsx clear
+				// even when a decorator holds JSX. Only an absence of '<' in
+				// source text rules out JSX; otherwise defer to traversal.
+				if strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0 {
+					return makeAsNeededListeners(ctx, ext)
+				}
 			}
+			ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
+				Id:          "extensionOnlyForJSX",
+				Description: fmt.Sprintf("Only files containing JSX may use the extension '%s'", ext),
+			})
 			return nil
 		}
 
 		if !opts.isExtensionAllowed(ext) {
-			if ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX ||
-				ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 {
+			if ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
+				return nil
+			}
+			if ctx.SourceFile.SubtreeFacts()&ast.SubtreeContainsJsx == 0 &&
+				strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 {
 				return nil
 			}
 			return makeNoJSXListeners(ctx, ext)
@@ -99,6 +110,35 @@ var JsxFilenameExtensionRule = rule.Rule{
 
 		return nil
 	},
+}
+
+type asNeededReporter struct {
+	ctx    rule.RuleContext
+	ext    string
+	hasJSX bool
+}
+
+func (r *asNeededReporter) markJSX(*ast.Node) {
+	r.hasJSX = true
+}
+
+func (r *asNeededReporter) onExit(*ast.Node) {
+	if !r.hasJSX {
+		r.ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
+			Id:          "extensionOnlyForJSX",
+			Description: fmt.Sprintf("Only files containing JSX may use the extension '%s'", r.ext),
+		})
+	}
+}
+
+func makeAsNeededListeners(ctx rule.RuleContext, ext string) rule.RuleListeners {
+	r := &asNeededReporter{ctx: ctx, ext: ext}
+	return rule.RuleListeners{
+		ast.KindJsxElement:                     r.markJSX,
+		ast.KindJsxSelfClosingElement:          r.markJSX,
+		ast.KindJsxFragment:                    r.markJSX,
+		rule.ListenerOnExit(ast.KindEndOfFile): r.onExit,
+	}
 }
 
 type noJSXReporter struct {
