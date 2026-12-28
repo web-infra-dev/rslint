@@ -3,6 +3,8 @@ package config
 import (
 	"math"
 	"slices"
+
+	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
 )
 
 const minimumIndexedLiterals = 8
@@ -37,7 +39,7 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	// justify an index, only potential globs need temporary storage.
 	ordinary := 0
 	for _, s := range raw {
-		if isLiteralPathText(s) {
+		if globmatch.IsLiteralPathText(s) {
 			ordinary++
 		}
 	}
@@ -48,7 +50,7 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 	}
 	// Use the same partition when merging the two sets in rule order.
 	deferLiteral := func(s string) bool {
-		return ordinary != 0 && (ordinary == len(raw) || isLiteralPathText(s))
+		return ordinary != 0 && (ordinary == len(raw) || globmatch.IsLiteralPathText(s))
 	}
 	candidates := make([]IgnorePattern, 0, len(raw)-ordinary)
 	literals := ordinary
@@ -60,7 +62,7 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 			p := ParseIgnorePattern(s)
 			p.prepare()
 			candidates = append(candidates, p)
-			if p.matchKind == compiledGlobLiteral {
+			if p.matchKind == globmatch.KindLiteral {
 				literals++
 			}
 		}
@@ -80,7 +82,7 @@ func newReusableFileIgnoreMatcher(raw []string) fileIgnoreMatcher {
 			p = ParseIgnorePattern(s)
 		} else {
 			p, remaining = remaining[0], remaining[1:]
-			if p.matchKind != compiledGlobLiteral {
+			if p.matchKind != globmatch.KindLiteral {
 				globs = append(globs, p)
 				continue
 			}

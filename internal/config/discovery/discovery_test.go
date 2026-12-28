@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4176,4 +4178,586 @@ func TestConfigDiscoveryTargetConfigFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+type discoverySyscallCountingFS struct {
+	vfs.FS
+	fileExists      atomic.Int64
+	directoryExists atomic.Int64
+	readFile        atomic.Int64
+	getEntries      atomic.Int64
+	stat            atomic.Int64
+	realpath        atomic.Int64
+}
+
+func (fs *discoverySyscallCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	fs.fileExists.Add(1)
+	return fs.FS.FileExists(path)
+}
+
+func (fs *discoverySyscallCountingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	fs.directoryExists.Add(1)
+	return fs.FS.DirectoryExists(path)
+}
+
+func (fs *discoverySyscallCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	fs.readFile.Add(1)
+	return fs.FS.ReadFile(path)
+}
+
+func (fs *discoverySyscallCountingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	fs.getEntries.Add(1)
+	return fs.FS.GetAccessibleEntries(path)
+}
+
+func (fs *discoverySyscallCountingFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	fs.stat.Add(1)
+	return fs.FS.Stat(path)
+}
+
+func (fs *discoverySyscallCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	fs.realpath.Add(1)
+	return fs.FS.Realpath(path)
+}
+
+type caseInsensitiveMockFS struct {
+	vfs.FS
+	files      map[string]string // normalized lowercase path -> content
+	dirs       map[string]bool   // normalized lowercase path -> true
+	rawEntries map[string]vfs.Entries
+}
+
+func (f *caseInsensitiveMockFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseInsensitive
+}
+
+func (f *caseInsensitiveMockFS) key(path string) string {
+	return strings.ToLower(tspath.NormalizePath(path))
+}
+
+func (f *caseInsensitiveMockFS) FileExists(path tspath.RootedFilePath) bool {
+	_, ok := f.files[f.key(path.AsString())]
+	return ok
+}
+
+func (f *caseInsensitiveMockFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return f.dirs[f.key(path.AsString())]
+}
+
+func (f *caseInsensitiveMockFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	content, ok := f.files[f.key(path.AsString())]
+	return content, ok
+}
+
+func (f *caseInsensitiveMockFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.rawEntries[f.key(path.AsString())]
+}
+
+func (f *caseInsensitiveMockFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	return path
+}
+
+func (f *caseInsensitiveMockFS) Stat(tspath.RootedPath) vfs.FileInfo {
+	return nil
+}
+
+type emptyEntriesDirFS struct {
+	vfs.FS
+	emptyDir        string
+	fileExistsCalls atomic.Int64
+	markerCalls     atomic.Int64
+	gitignoreReads  atomic.Int64
+}
+
+func (f *emptyEntriesDirFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(path.AsString()) == f.emptyDir {
+		return vfs.Entries{}
+	}
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *emptyEntriesDirFS) FileExists(path tspath.RootedFilePath) bool {
+	normalized := tspath.NormalizePath(path.AsString())
+	if tspath.GetDirectoryPath(normalized) == f.emptyDir {
+		if tspath.GetBaseFileName(normalized) == ".git" {
+			f.markerCalls.Add(1)
+		} else {
+			f.fileExistsCalls.Add(1)
+		}
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *emptyEntriesDirFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	normalized := tspath.NormalizePath(path.AsString())
+	if tspath.GetDirectoryPath(normalized) == f.emptyDir && tspath.GetBaseFileName(normalized) == ".git" {
+		f.markerCalls.Add(1)
+	}
+	return f.FS.DirectoryExists(path)
+}
+
+func (f *emptyEntriesDirFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	normalized := tspath.NormalizePath(path.AsString())
+	if tspath.GetDirectoryPath(normalized) == f.emptyDir && tspath.GetBaseFileName(normalized) == ".gitignore" {
+		f.gitignoreReads.Add(1)
+	}
+	return f.FS.ReadFile(path)
+}
+
+func TestConfigDiscoverySyscallReduction(t *testing.T) {
+	root := discoveryTempDir(t)
+	rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+	writeDiscoveryFixture(t, root, ".gitignore", "dist/\n*.log\n")
+	nestedConfig := writeConfigCandidate(t, root, "packages/pkg-0/rslint.config.js")
+	writeDiscoveryFixture(t, root, "packages/pkg-0/.gitignore", "generated/\n")
+	writeDiscoveryFixture(t, root, "packages/pkg-0/generated/a.ts", "export {};\n")
+	writeDiscoveryFixture(t, root, "packages/pkg-1/sub-repo/.git", "gitdir: /worktree\n")
+	writeDiscoveryFixture(t, root, "packages/pkg-1/sub-repo/.gitignore", "local.ts\n")
+	writeDiscoveryFixture(t, root, "packages/pkg-1/sub-repo/local.ts", "export {};\n")
+	writeDiscoveryFixture(t, root, "packages/pkg-1/sub-repo/keep.ts", "export {};\n")
+	writeDiscoveryFixture(t, root, "dist/ignored-dir/file.ts", "export {};\n")
+	for pkg := range 6 {
+		for sub := range 5 {
+			writeDiscoveryFixture(
+				t,
+				root,
+				"packages/pkg-"+strconv.Itoa(pkg)+"/feature-"+strconv.Itoa(sub)+"/index.ts",
+				"export {};\n",
+			)
+		}
+	}
+
+	// Count strict ancestors above root (for upward findCandidateChain).
+	ancestorCount := 0
+	for dir := tspath.NormalizePath(root); dir != ""; dir = configDiscoveryParent(dir) {
+		ancestorCount++
+	}
+
+	for _, singleThreaded := range []bool{true, false} {
+		name := "concurrent"
+		if singleThreaded {
+			name = "single-threaded"
+		}
+		t.Run(name, func(t *testing.T) {
+			counter := &discoverySyscallCountingFS{FS: hostfs.NewDiskFSWithBOM()}
+			fsys := hostfs.BundledFS(hostfs.CachedFS(counter))
+			loader := newFixtureConfigLoader()
+			loader.configs[rootConfig] = namedConfig("root")
+			loader.configs[nestedConfig] = namedConfig("pkg-0")
+
+			catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+				CWD:            root,
+				ImplicitCWD:    true,
+				SingleThreaded: singleThreaded,
+			})
+			if err != nil {
+				t.Fatalf("DiscoverAutomatic: %v", err)
+			}
+			wantConfigs := []string{tspath.NormalizePath(root), tspath.CombinePaths(root, "packages/pkg-0")}
+			if got := catalog.ConfigDirectories(); !reflect.DeepEqual(got, wantConfigs) {
+				t.Fatalf("configs = %v, want %v", got, wantConfigs)
+			}
+			if catalog.Stats.DirectoriesVisited < 35 {
+				t.Fatalf("expected >= 35 visited directories, got %d", catalog.Stats.DirectoriesVisited)
+			}
+
+			// DirectoryExists should only probe root's .git during Ancestors;
+			// every descended directory resolves .git from its entries listing.
+			if got := counter.directoryExists.Load(); got > 1 {
+				t.Fatalf("DirectoryExists calls = %d, want <= 1 (no per-child .git stat probes)", got)
+			}
+			// FileExists should only probe the upward ancestor chain above root
+			// (4 names per ancestor), never the 35+ descended directories.
+			maxUpwardFileExists := int64(ancestorCount * len(AutoJSConfigFileNames))
+			if got := counter.fileExists.Load(); got > maxUpwardFileExists {
+				t.Fatalf("FileExists calls = %d, want <= %d (upward ancestry only)", got, maxUpwardFileExists)
+			}
+			// ReadFile should only read the 3 actual .gitignore files that exist.
+			if got := counter.readFile.Load(); got != 3 {
+				t.Fatalf("ReadFile calls = %d, want exactly 3 (only existing .gitignore files)", got)
+			}
+			// GetAccessibleEntries should be called at most once per visited directory
+			// (reused across suspension when a nested config is loaded).
+			if got := counter.getEntries.Load(); got != int64(catalog.Stats.DirectoriesVisited) {
+				t.Fatalf("GetAccessibleEntries calls = %d, want %d (1 per visited directory)", got, catalog.Stats.DirectoriesVisited)
+			}
+
+			// Verify nested .git boundary and nested .gitignore decisions match.
+			rootMatcher := catalogTestConfig(t, catalog, tspath.NormalizePath(root))
+			if !rootMatcher.IsFileIgnored(tspath.CombinePaths(root, "packages/pkg-1/sub-repo/local.ts"), root) {
+				t.Fatal("nested .git worktree .gitignore was not applied")
+			}
+			if rootMatcher.IsFileIgnored(tspath.CombinePaths(root, "packages/pkg-1/sub-repo/keep.ts"), root) {
+				t.Fatal("nested .git worktree visible file was wrongly ignored")
+			}
+			pkg0Dir := tspath.CombinePaths(root, "packages/pkg-0")
+			pkg0Matcher := catalogTestConfig(t, catalog, pkg0Dir)
+			if !pkg0Matcher.IsFileIgnored(tspath.CombinePaths(pkg0Dir, "generated/a.ts"), pkg0Dir) {
+				t.Fatal("nested pkg-0 .gitignore was not applied")
+			}
+		})
+	}
+}
+
+func TestConfigDiscoveryEntriesOptimizationEdgeCases(t *testing.T) {
+	t.Run("symlinks to config gitignore and git markers", func(t *testing.T) {
+		root := discoveryTempDir(t)
+		external := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		writeDiscoveryFixture(t, root, ".gitignore", "outer-only.ts\n")
+
+		sharedConfig := writeDiscoveryFixture(t, external, "shared.config.js", "export default [];\n")
+		sharedGitignore := writeDiscoveryFixture(t, external, "shared.gitignore", "drop.ts\n")
+		externalDir := filepath.Join(filepath.FromSlash(external), "some-dir")
+		if err := os.MkdirAll(externalDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		externalGitDir := filepath.Join(filepath.FromSlash(external), "real-git-dir")
+		if err := os.MkdirAll(externalGitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		externalGitFile := writeDiscoveryFixture(t, external, "real-git-file", "gitdir: /elsewhere\n")
+
+		// Create directories with at least one regular file so entries are usable.
+		writeDiscoveryFixture(t, root, "pkg-cfg/index.ts", "export {};\n")
+		if err := os.Symlink(filepath.FromSlash(sharedConfig), filepath.Join(filepath.FromSlash(root), "pkg-cfg/rslint.config.js")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		// Broken config symlink falls through to lower-priority .mjs.
+		writeDiscoveryFixture(t, root, "pkg-broken/index.ts", "export {};\n")
+		brokenFallbackConfig := writeDiscoveryFixture(t, root, "pkg-broken/rslint.config.mjs", "export default [];\n")
+		if err := os.Symlink(filepath.Join(filepath.FromSlash(external), "does-not-exist.js"), filepath.Join(filepath.FromSlash(root), "pkg-broken/rslint.config.js")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Config symlink pointing to a directory is not a file; falls through to .ts.
+		writeDiscoveryFixture(t, root, "pkg-dir-link/index.ts", "export {};\n")
+		dirLinkFallbackConfig := writeDiscoveryFixture(t, root, "pkg-dir-link/rslint.config.ts", "export default [];\n")
+		if err := os.Symlink(externalDir, filepath.Join(filepath.FromSlash(root), "pkg-dir-link/rslint.config.js")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlinked .gitignore file.
+		dropFile := writeDiscoveryFixture(t, root, "pkg-gi/drop.ts", "export {};\n")
+		keepFile := writeDiscoveryFixture(t, root, "pkg-gi/keep.ts", "export {};\n")
+		if err := os.Symlink(filepath.FromSlash(sharedGitignore), filepath.Join(filepath.FromSlash(root), "pkg-gi/.gitignore")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Broken .gitignore symlink should be ignored cleanly.
+		brokenGIFile := writeDiscoveryFixture(t, root, "pkg-gi-broken/keep.ts", "export {};\n")
+		if err := os.Symlink(filepath.Join(filepath.FromSlash(external), "missing.gitignore"), filepath.Join(filepath.FromSlash(root), "pkg-gi-broken/.gitignore")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Symlinked .git directory and symlinked .git file both reset outer rules.
+		gitDirFile := writeDiscoveryFixture(t, root, "pkg-git-dir/outer-only.ts", "export {};\n")
+		if err := os.Symlink(externalGitDir, filepath.Join(filepath.FromSlash(root), "pkg-git-dir/.git")); err != nil {
+			t.Fatal(err)
+		}
+		gitFileTarget := writeDiscoveryFixture(t, root, "pkg-git-file/outer-only.ts", "export {};\n")
+		if err := os.Symlink(filepath.FromSlash(externalGitFile), filepath.Join(filepath.FromSlash(root), "pkg-git-file/.git")); err != nil {
+			t.Fatal(err)
+		}
+
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[tspath.CombinePaths(root, "pkg-cfg/rslint.config.js")] = namedConfig("symlinked-cfg")
+		loader.configs[brokenFallbackConfig] = namedConfig("broken-fallback-mjs")
+		loader.configs[dirLinkFallbackConfig] = namedConfig("dir-link-fallback-ts")
+
+		catalog := buildFixtureCatalog(t, root, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		wantDirs := []string{
+			tspath.NormalizePath(root),
+			tspath.CombinePaths(root, "pkg-broken"),
+			tspath.CombinePaths(root, "pkg-cfg"),
+			tspath.CombinePaths(root, "pkg-dir-link"),
+		}
+		if got := catalog.ConfigDirectories(); !reflect.DeepEqual(got, wantDirs) {
+			t.Fatalf("symlink config dirs = %v, want %v", got, wantDirs)
+		}
+		if got := namedConfigEntry(catalog.Configs[tspath.CombinePaths(root, "pkg-cfg")]).Name; got != "symlinked-cfg" {
+			t.Fatalf("pkg-cfg owner = %q", got)
+		}
+		if got := namedConfigEntry(catalog.Configs[tspath.CombinePaths(root, "pkg-broken")]).Name; got != "broken-fallback-mjs" {
+			t.Fatalf("pkg-broken owner = %q", got)
+		}
+		if got := namedConfigEntry(catalog.Configs[tspath.CombinePaths(root, "pkg-dir-link")]).Name; got != "dir-link-fallback-ts" {
+			t.Fatalf("pkg-dir-link owner = %q", got)
+		}
+
+		matcher := catalogTestConfig(t, catalog, tspath.NormalizePath(root))
+		if !matcher.IsFileIgnored(dropFile, root) || matcher.IsFileIgnored(keepFile, root) {
+			t.Fatal("symlinked .gitignore was not applied accurately")
+		}
+		if matcher.IsFileIgnored(brokenGIFile, root) {
+			t.Fatal("broken .gitignore symlink ignored a visible file")
+		}
+		if matcher.IsFileIgnored(gitDirFile, root) {
+			t.Fatal("symlinked .git directory did not establish a nested Git boundary")
+		}
+		if matcher.IsFileIgnored(gitFileTarget, root) {
+			t.Fatal("symlinked .git file did not establish a nested Git boundary")
+		}
+	})
+
+	t.Run("unreadable execute-only directory falls back to direct probes", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("execute-only directory permission test requires non-root Unix")
+		}
+		root := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		writeDiscoveryFixture(t, root, ".gitignore", "outer-ignored.ts\n")
+		execOnlyConfig := writeDiscoveryFixture(t, root, "exec-only/rslint.config.js", "export default [];\n")
+		writeDiscoveryFixture(t, root, "exec-only/.git", "gitdir: /worktree\n")
+		writeDiscoveryFixture(t, root, "exec-only/.gitignore", "secret.ts\n")
+		secretFile := writeDiscoveryFixture(t, root, "exec-only/secret.ts", "export {};\n")
+		outerIgnoredInExec := writeDiscoveryFixture(t, root, "exec-only/outer-ignored.ts", "export {};\n")
+
+		execOnlyDir := filepath.Join(filepath.FromSlash(root), "exec-only")
+		if err := os.Chmod(execOnlyDir, 0o111); err != nil {
+			t.Fatalf("chmod 0111: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(execOnlyDir, 0o755)
+		})
+		if _, err := os.ReadDir(execOnlyDir); err == nil {
+			t.Skip("filesystem does not enforce execute-only directory read restriction")
+		}
+
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[execOnlyConfig] = namedConfig("exec-only")
+
+		catalog := buildFixtureCatalog(t, root, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		execOnlyNormalized := tspath.CombinePaths(root, "exec-only")
+		if !slices.Contains(catalog.ConfigDirectories(), execOnlyNormalized) {
+			t.Fatalf("execute-only directory config was missed: %v", catalog.ConfigDirectories())
+		}
+		matcher := catalogTestConfig(t, catalog, execOnlyNormalized)
+		if !matcher.IsFileIgnored(secretFile, execOnlyNormalized) {
+			t.Fatal("execute-only directory .gitignore was not read via fallback")
+		}
+		if matcher.IsFileIgnored(outerIgnoredInExec, execOnlyNormalized) {
+			t.Fatal("execute-only directory .git marker was not detected via fallback")
+		}
+	})
+
+	t.Run("empty directory listing falls back to direct probes across all platforms", func(t *testing.T) {
+		root := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		writeDiscoveryFixture(t, root, ".gitignore", "outer-ignored.ts\n")
+		hiddenConfig := writeDiscoveryFixture(t, root, "unlisted/rslint.config.js", "export default [];\n")
+		writeDiscoveryFixture(t, root, "unlisted/.git", "gitdir: /worktree\n")
+		writeDiscoveryFixture(t, root, "unlisted/.gitignore", "secret.ts\n")
+		secretFile := writeDiscoveryFixture(t, root, "unlisted/secret.ts", "export {};\n")
+		outerIgnoredInUnlisted := writeDiscoveryFixture(t, root, "unlisted/outer-ignored.ts", "export {};\n")
+
+		unlistedDir := tspath.CombinePaths(root, "unlisted")
+		fsys := &emptyEntriesDirFS{
+			FS:       discoveryTestFS(),
+			emptyDir: unlistedDir,
+		}
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[hiddenConfig] = namedConfig("unlisted")
+
+		catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAutomatic: %v", err)
+		}
+		if !slices.Contains(catalog.ConfigDirectories(), unlistedDir) {
+			t.Fatalf("unlisted directory config was missed: %v", catalog.ConfigDirectories())
+		}
+		if fsys.fileExistsCalls.Load() == 0 {
+			t.Fatal("empty directory listing did not fall back to FileExists for config candidates")
+		}
+		if fsys.markerCalls.Load() == 0 {
+			t.Fatal("empty directory listing did not fall back to direct .git marker probes")
+		}
+		if fsys.gitignoreReads.Load() != 1 {
+			t.Fatalf("empty directory listing .gitignore fallback reads = %d, want 1", fsys.gitignoreReads.Load())
+		}
+		matcher := boundTestConfig(t, catalog.Configs[unlistedDir], unlistedDir, fsys, catalog.GitPolicy)
+		if !matcher.IsFileIgnored(secretFile, unlistedDir) {
+			t.Fatal("unlisted directory .gitignore was not read via fallback")
+		}
+		if matcher.IsFileIgnored(outerIgnoredInUnlisted, unlistedDir) {
+			t.Fatal("unlisted directory .git marker was not detected via fallback")
+		}
+	})
+
+	t.Run("blocked then reopened negated gitignore subtree with nested git file and directory", func(t *testing.T) {
+		root := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		writeDiscoveryFixture(t, root, ".gitignore", "blocked-*/\n!blocked-reopened/\nouter-drop.ts\n")
+		closedConfig := writeConfigCandidate(t, root, "blocked-closed/rslint.config.js")
+		reopenedConfig := writeConfigCandidate(t, root, "blocked-reopened/rslint.config.js")
+		writeDiscoveryFixture(t, root, "blocked-reopened/.gitignore", "local-drop.ts\n")
+		localDrop := writeDiscoveryFixture(t, root, "blocked-reopened/local-drop.ts", "export {};\n")
+		localKeep := writeDiscoveryFixture(t, root, "blocked-reopened/local-keep.ts", "export {};\n")
+
+		// Nested .git file (worktree/submodule) inside reopened subtree.
+		writeDiscoveryFixture(t, root, "blocked-reopened/sub-worktree/.git", "gitdir: /worktree\n")
+		writeDiscoveryFixture(t, root, "blocked-reopened/sub-worktree/.gitignore", "wt-drop.ts\n")
+		wtDrop := writeDiscoveryFixture(t, root, "blocked-reopened/sub-worktree/wt-drop.ts", "export {};\n")
+		wtOuter := writeDiscoveryFixture(t, root, "blocked-reopened/sub-worktree/outer-drop.ts", "export {};\n")
+
+		// Nested .git directory inside reopened subtree.
+		if err := os.MkdirAll(filepath.Join(filepath.FromSlash(root), "blocked-reopened/sub-repo/.git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeDiscoveryFixture(t, root, "blocked-reopened/sub-repo/.gitignore", "repo-drop.ts\n")
+		repoDrop := writeDiscoveryFixture(t, root, "blocked-reopened/sub-repo/repo-drop.ts", "export {};\n")
+		repoOuter := writeDiscoveryFixture(t, root, "blocked-reopened/sub-repo/outer-drop.ts", "export {};\n")
+
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[closedConfig] = namedConfig("must-not-load")
+		loader.configs[reopenedConfig] = namedConfig("reopened")
+
+		catalog := buildFixtureCatalog(t, root, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		reopenedDir := tspath.CombinePaths(root, "blocked-reopened")
+		wantDirs := []string{tspath.NormalizePath(root), reopenedDir}
+		if got := catalog.ConfigDirectories(); !reflect.DeepEqual(got, wantDirs) {
+			t.Fatalf("config dirs = %v, want %v", got, wantDirs)
+		}
+		matcher := catalogTestConfig(t, catalog, reopenedDir)
+		if !matcher.IsFileIgnored(localDrop, reopenedDir) || matcher.IsFileIgnored(localKeep, reopenedDir) {
+			t.Fatal("reopened subtree .gitignore rules were not applied")
+		}
+		if !matcher.IsFileIgnored(wtDrop, reopenedDir) || matcher.IsFileIgnored(wtOuter, reopenedDir) {
+			t.Fatal("nested .git file inside reopened subtree lost its boundary")
+		}
+		if !matcher.IsFileIgnored(repoDrop, reopenedDir) || matcher.IsFileIgnored(repoOuter, reopenedDir) {
+			t.Fatal("nested .git directory inside reopened subtree lost its boundary")
+		}
+	})
+
+	t.Run("case-insensitive matching for uppercase config gitignore and git markers", func(t *testing.T) {
+		mockFS := &caseInsensitiveMockFS{
+			files: map[string]string{
+				"/repo/rslint.config.js":              "export default [];\n",
+				"/repo/.gitignore":                    "DIST/\nouter.ts\n",
+				"/repo/packages/app/rslint.config.ts": "export default [];\n",
+				"/repo/packages/app/.git":             "gitdir: /worktree\n",
+				"/repo/packages/app/.gitignore":       "LOCAL.TS\n",
+				"/repo/packages/app/local.ts":         "export {};\n",
+				"/repo/packages/app/outer.ts":         "export {};\n",
+				"/repo/dist/rslint.config.js":         "export default [];\n",
+			},
+			dirs: map[string]bool{
+				"/repo":              true,
+				"/repo/.git":         true,
+				"/repo/packages":     true,
+				"/repo/packages/app": true,
+				"/repo/dist":         true,
+			},
+			rawEntries: map[string]vfs.Entries{
+				"/repo": {
+					Files:       []string{"RSLINT.CONFIG.JS", ".GITIGNORE"},
+					Directories: []string{".GIT", "Packages", "Dist"},
+					Symlinks:    map[string]struct{}{},
+				},
+				"/repo/packages": {
+					Directories: []string{"App"},
+					Symlinks:    map[string]struct{}{},
+				},
+				"/repo/packages/app": {
+					Files:    []string{"RSLINT.CONFIG.TS", ".GIT", ".GITIGNORE", "local.ts", "outer.ts"},
+					Symlinks: map[string]struct{}{},
+				},
+				"/repo/dist": {
+					Files:    []string{"RSLINT.CONFIG.JS"},
+					Symlinks: map[string]struct{}{},
+				},
+			},
+		}
+		loader := newFixtureConfigLoader()
+		loader.configs["/repo/rslint.config.js"] = namedConfig("root")
+		loader.configs["/repo/Packages/App/rslint.config.ts"] = namedConfig("app")
+		loader.configs["/repo/Dist/rslint.config.js"] = namedConfig("must-not-load")
+
+		catalog, err := discoverTestAutomatic(context.Background(), mockFS, loader, ConfigDiscoveryRequest{
+			CWD:         "/repo",
+			ImplicitCWD: true,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAutomatic: %v", err)
+		}
+		wantDirs := []string{"/repo", "/repo/Packages/App"}
+		if got := catalog.ConfigDirectories(); !reflect.DeepEqual(got, wantDirs) {
+			t.Fatalf("case-insensitive config dirs = %v, want %v", got, wantDirs)
+		}
+		appMatcher := boundTestConfig(t, catalog.Configs["/repo/Packages/App"], "/repo/Packages/App", mockFS, catalog.GitPolicy)
+		if !appMatcher.IsFileIgnored("/repo/Packages/App/local.ts", "/repo/Packages/App") {
+			t.Fatal("uppercase .GITIGNORE rule was not applied")
+		}
+		if appMatcher.IsFileIgnored("/repo/Packages/App/outer.ts", "/repo/Packages/App") {
+			t.Fatal("uppercase .GIT marker did not isolate nested repo from outer rules")
+		}
+	})
+
+	t.Run("windows drive paths with entries optimization", func(t *testing.T) {
+		virtualFiles := map[string]string{
+			"C:/Repo/.git":                           "gitdir: /root\n",
+			"C:/Repo/rslint.config.js":               "export default [];\n",
+			"C:/Repo/.gitignore":                     "Dist/\nouter.ts\n",
+			"C:/Repo/dist/rslint.config.js":          "export default [];\n",
+			"C:/Repo/packages/app/rslint.config.mjs": "export default [];\n",
+			"C:/Repo/packages/app/.git":              "gitdir: /nested\n",
+			"C:/Repo/packages/app/.gitignore":        "Generated.ts\n",
+			"C:/Repo/packages/app/generated.ts":      "export {};\n",
+			"C:/Repo/packages/app/outer.ts":          "export {};\n",
+		}
+		realPaths := map[string]string{
+			"C:/Repo":              "C:/Repo",
+			"C:/Repo/dist":         "C:/Repo/dist",
+			"C:/Repo/packages":     "C:/Repo/packages",
+			"C:/Repo/packages/app": "C:/Repo/packages/app",
+		}
+		fsys := &configDiscoveryRealpathFS{
+			FS: hostfs.NewOverlayVFS(&configDiscoveryCaseSensitivityFS{
+				FS:            discoveryTestFS(),
+				caseSensitive: false,
+			}, virtualFiles),
+			realPaths: realPaths,
+		}
+		loader := newFixtureConfigLoader()
+		loader.configs["C:/Repo/rslint.config.js"] = namedConfig("win-root")
+		loader.configs["C:/Repo/packages/app/rslint.config.mjs"] = namedConfig("win-app")
+		loader.configs["C:/Repo/dist/rslint.config.js"] = namedConfig("must-not-load")
+
+		catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+			CWD:         "C:/Repo",
+			ImplicitCWD: true,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAutomatic: %v", err)
+		}
+		wantDirs := []string{"C:/Repo", "C:/Repo/packages/app"}
+		if got := catalog.ConfigDirectories(); !reflect.DeepEqual(got, wantDirs) {
+			t.Fatalf("windows config dirs = %v, want %v", got, wantDirs)
+		}
+		appMatcher := boundTestConfig(t, catalog.Configs["C:/Repo/packages/app"], "C:/Repo/packages/app", fsys, catalog.GitPolicy)
+		if !appMatcher.IsFileIgnored("C:/Repo/packages/app/generated.ts", "C:/Repo/packages/app") {
+			t.Fatal("windows nested .gitignore was not applied")
+		}
+		if appMatcher.IsFileIgnored("C:/Repo/packages/app/outer.ts", "C:/Repo/packages/app") {
+			t.Fatal("windows nested .git boundary was not observed")
+		}
+	})
 }

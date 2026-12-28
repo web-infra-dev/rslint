@@ -26,6 +26,16 @@ type Snapshot struct {
 	UseCaseSensitive        bool
 }
 
+type loadedSource struct {
+	source Source
+	rule   gitignorePruneRule
+}
+
+type sourceEntry struct {
+	dir  string
+	load func() loadedSource // nil when proven absent from directory entries
+}
+
 // Reader observes Git metadata once per request. It never resolves paths:
 // callers pass the physical directory identities frozen at their boundary.
 // Same-directory observations share one initializer; unrelated directories may
@@ -35,7 +45,7 @@ type Reader struct {
 	useCaseSensitive bool
 	mu               sync.Mutex
 	markers          map[tspath.PathKey]func() bool
-	sources          map[tspath.PathKey]func() Source
+	sources          map[tspath.PathKey]sourceEntry
 	roots            map[tspath.PathKey]string
 	covered          map[tspath.PathKey]string
 	blockedEntries   map[tspath.PathKey]string
@@ -45,11 +55,37 @@ type Reader struct {
 func NewReader(fsys vfs.FS) *Reader {
 	return &Reader{
 		fs: fsys, useCaseSensitive: fsys == nil || fsys.CaseSensitivity().IsCaseSensitive(),
-		markers: make(map[tspath.PathKey]func() bool), sources: make(map[tspath.PathKey]func() Source),
+		markers: make(map[tspath.PathKey]func() bool), sources: make(map[tspath.PathKey]sourceEntry),
 		roots: make(map[tspath.PathKey]string), covered: make(map[tspath.PathKey]string),
 		blockedEntries: make(map[tspath.PathKey]string),
 		ancestors:      make(map[tspath.PathKey]Cursor),
 	}
+}
+
+func markerFalse() bool { return false }
+func markerTrue() bool  { return true }
+
+// HasUsableDirectoryEntries reports whether entries came from a readable,
+// non-empty directory listing. Empty listings can reflect an unreadable
+// directory (e.g. execute-only permissions) or a partial mock FS, so callers
+// must fall back to direct stat/read probes when this returns false.
+func HasUsableDirectoryEntries(entries vfs.Entries) bool {
+	return len(entries.Files) > 0 || len(entries.Directories) > 0
+}
+
+// FindEntryName searches names for target while respecting filesystem case
+// sensitivity. exact reports an exact byte match; found && !exact reports a
+// case-folded match on a case-insensitive filesystem.
+func FindEntryName(names []string, target string, useCaseSensitive bool) (found bool, exact bool) {
+	for _, name := range names {
+		if name == target {
+			return true, true
+		}
+		if !useCaseSensitive && strings.EqualFold(name, target) {
+			found = true
+		}
+	}
+	return found, false
 }
 
 func (reader *Reader) pathID(path string) tspath.PathKey {
@@ -69,6 +105,36 @@ func (reader *Reader) hasMarker(directory string) bool {
 	}
 	reader.mu.Unlock()
 	return load()
+}
+
+func (reader *Reader) hasMarkerWithEntries(directory string, entries vfs.Entries) bool {
+	if !HasUsableDirectoryEntries(entries) {
+		return reader.hasMarker(directory)
+	}
+	dirFound, dirExact := FindEntryName(entries.Directories, ".git", reader.useCaseSensitive)
+	fileFound, fileExact := false, false
+	if !dirExact {
+		fileFound, fileExact = FindEntryName(entries.Files, ".git", reader.useCaseSensitive)
+	}
+	if (dirFound || fileFound) && !dirExact && !fileExact {
+		// Case-folded match (e.g. ".GIT") on a case-insensitive FS: confirm via
+		// VFS so synthetic CaseSensitivity() wrappers stay faithful.
+		return reader.hasMarker(directory)
+	}
+	present := dirExact || fileExact
+	id := reader.pathID(directory)
+	reader.mu.Lock()
+	if load, ok := reader.markers[id]; ok {
+		reader.mu.Unlock()
+		return load()
+	}
+	if present {
+		reader.markers[id] = markerTrue
+	} else {
+		reader.markers[id] = markerFalse
+	}
+	reader.mu.Unlock()
+	return present
 }
 
 func (reader *Reader) newRoot(directory string) Cursor {
@@ -136,16 +202,50 @@ func (reader *Reader) RootDirectory(physicalDir string) string {
 // preserves the outer admission decision, which callers must honor before IO.
 func (reader *Reader) Enter(parent Cursor, physicalDir string) (Cursor, bool) {
 	physicalDir = normalizeGlobPath(physicalDir)
+	next, blocked := reader.enterWithoutMarker(parent, physicalDir)
+	if reader.hasMarker(physicalDir) {
+		return reader.newRoot(physicalDir), blocked
+	}
+	return next, blocked
+}
+
+// EnterWithoutMarker evaluates the outer repository's rules and records any
+// blocked directory entry without probing physicalDir/.git. Callers that admit
+// physicalDir must call ResolveMarker or ResolveMarkerWithEntries before
+// observing physicalDir's .gitignore or descending into its children.
+func (reader *Reader) EnterWithoutMarker(parent Cursor, physicalDir string) (Cursor, bool) {
+	return reader.enterWithoutMarker(parent, normalizeGlobPath(physicalDir))
+}
+
+func (reader *Reader) enterWithoutMarker(parent Cursor, physicalDir string) (Cursor, bool) {
 	next, blocked := parent.Enter(physicalDir)
 	if blocked {
 		reader.mu.Lock()
 		reader.blockedEntries[reader.pathID(physicalDir)] = physicalDir
 		reader.mu.Unlock()
 	}
-	if reader.hasMarker(physicalDir) {
-		return reader.newRoot(physicalDir), blocked
-	}
 	return next, blocked
+}
+
+// ResolveMarker promotes cursor to a fresh repository root when physicalDir
+// contains a .git directory or file marker.
+func (reader *Reader) ResolveMarker(cursor Cursor, physicalDir string) Cursor {
+	physicalDir = normalizeGlobPath(physicalDir)
+	if reader.hasMarker(physicalDir) {
+		return reader.newRoot(physicalDir)
+	}
+	return cursor
+}
+
+// ResolveMarkerWithEntries promotes cursor to a fresh repository root when
+// physicalDir contains a .git marker, reusing pre-fetched directory entries
+// to avoid stat calls when the directory listing is usable.
+func (reader *Reader) ResolveMarkerWithEntries(cursor Cursor, physicalDir string, entries vfs.Entries) Cursor {
+	physicalDir = normalizeGlobPath(physicalDir)
+	if reader.hasMarkerWithEntries(physicalDir, entries) {
+		return reader.newRoot(physicalDir)
+	}
+	return cursor
 }
 
 // Observe freezes local source availability, including a proven raw traversal
@@ -153,37 +253,74 @@ func (reader *Reader) Enter(parent Cursor, physicalDir string) (Cursor, bool) {
 // Cursors come from this reader's frozen boundary walk, so one physical source
 // always has the same repository-root coordinate, even on overlapping routes.
 func (reader *Reader) Observe(cursor Cursor, physicalDir string) Cursor {
+	return reader.observe(cursor, physicalDir, vfs.Entries{}, false)
+}
+
+// ObserveWithEntries behaves like Observe while reusing pre-fetched directory
+// entries to skip ReadFile on directories proven not to contain a .gitignore.
+func (reader *Reader) ObserveWithEntries(cursor Cursor, physicalDir string, entries vfs.Entries) Cursor {
+	return reader.observe(cursor, physicalDir, entries, HasUsableDirectoryEntries(entries))
+}
+
+func (reader *Reader) observe(cursor Cursor, physicalDir string, entries vfs.Entries, useEntries bool) Cursor {
 	physicalDir = normalizeGlobPath(physicalDir)
 	id := reader.pathID(physicalDir)
+
+	entriesHaveGitignore := true
+	if useEntries && cursor.SourceReachable() {
+		found, _ := FindEntryName(entries.Files, ".gitignore", reader.useCaseSensitive)
+		entriesHaveGitignore = found
+	}
+
 	reader.mu.Lock()
 	reader.covered[id] = physicalDir
 	if !cursor.SourceReachable() {
 		reader.mu.Unlock()
 		return cursor
 	}
-	load, ok := reader.sources[id]
+	entry, ok := reader.sources[id]
 	if !ok {
-		relative, within := relativeDir(cursor.rootDir, physicalDir, cursor.useCaseSensitive)
+		relative, within := cursor.relativeDir(physicalDir)
 		if !within {
 			reader.mu.Unlock()
 			cursor.sourceReachable = false
 			return cursor
 		}
-		load = sync.OnceValue(func() Source {
-			source := Source{Directory: physicalDir}
-			if reader.fs != nil {
-				if rooted, ok := tspath.TryRootedFilePathFromAbsolute(tspath.CombinePaths(physicalDir, ".gitignore")); ok {
-					if content, exists := reader.fs.ReadFile(rooted); exists {
-						source.Patterns = convertGitignoreToPatterns(content, relative)
+		if !entriesHaveGitignore {
+			entry = sourceEntry{dir: physicalDir}
+		} else {
+			useCaseSensitive := reader.useCaseSensitive
+			entry = sourceEntry{
+				dir: physicalDir,
+				load: sync.OnceValue(func() loadedSource {
+					source := Source{Directory: physicalDir}
+					var rule gitignorePruneRule
+					if reader.fs != nil {
+						if rooted, ok := tspath.TryRootedFilePathFromAbsolute(tspath.CombinePaths(physicalDir, ".gitignore")); ok {
+							if content, exists := reader.fs.ReadFile(rooted); exists {
+								source.Patterns = convertGitignoreToPatterns(content, relative)
+								rule = compileGitignorePruneRule(source.Patterns, useCaseSensitive)
+							}
+						}
 					}
-				}
+					return loadedSource{source: source, rule: rule}
+				}),
 			}
-			return source
-		})
-		reader.sources[id] = load
+		}
+		reader.sources[id] = entry
 	}
 	reader.mu.Unlock()
-	return cursor.appendPatterns(load().Patterns)
+	if entry.load == nil {
+		return cursor
+	}
+	loaded := entry.load()
+	if len(loaded.source.Patterns) == 0 {
+		return cursor
+	}
+	if cursor.useCaseSensitive == reader.useCaseSensitive {
+		return cursor.appendRule(loaded.rule)
+	}
+	return cursor.appendPatterns(loaded.source.Patterns)
 }
 
 // Snapshot returns detached, deterministically ordered data. Later reader
@@ -195,9 +332,9 @@ func (reader *Reader) Snapshot() Snapshot {
 	for _, root := range reader.roots {
 		snapshot.Roots = append(snapshot.Roots, root)
 	}
-	loads := make([]func() Source, 0, len(reader.sources))
-	for _, load := range reader.sources {
-		loads = append(loads, load)
+	entries := make([]sourceEntry, 0, len(reader.sources))
+	for _, entry := range reader.sources {
+		entries = append(entries, entry)
 	}
 	for _, directory := range reader.covered {
 		snapshot.CoveredDirectories = append(snapshot.CoveredDirectories, directory)
@@ -206,8 +343,12 @@ func (reader *Reader) Snapshot() Snapshot {
 		snapshot.BlockedDirectoryEntries = append(snapshot.BlockedDirectoryEntries, directory)
 	}
 	reader.mu.Unlock()
-	for _, load := range loads {
-		source := load()
+	for _, entry := range entries {
+		if entry.load == nil {
+			snapshot.Sources = append(snapshot.Sources, Source{Directory: entry.dir})
+			continue
+		}
+		source := entry.load().source
 		source.Patterns = append([]Pattern(nil), source.Patterns...)
 		snapshot.Sources = append(snapshot.Sources, source)
 	}

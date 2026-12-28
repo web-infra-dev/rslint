@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 
@@ -24,6 +25,9 @@ type discoveryWalkNode struct {
 	gitCursor          gitignore.Cursor
 	targets            *discoveryTargetTrie
 	recursive          bool
+	ignoreBlockChecked bool
+	pendingGitMarker   bool
+	prefetchedEntries  *vfs.Entries
 }
 type suspendedDiscoveryNode struct {
 	node      discoveryWalkNode
@@ -108,8 +112,10 @@ func (coordinator *discoveryCoordinator) walkDirectories(roots []discoveryWalkNo
 					item.node.ownerPath = state.candidate.path
 					item.node.ignoreMatcher = state.ignoreMatcher
 					item.node.configFailed = false
+					item.node.ignoreBlockChecked = false
 				} else if state != nil && state.failure != nil {
 					item.node.configFailed = true
+					item.node.ignoreBlockChecked = true
 				}
 				next = append(next, item.node)
 			}
@@ -172,20 +178,71 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 			result.configFailed = true
 		}
 	}
-	if node.ignoreMatcher.BlocksDirectory(node.directory, node.canonicalDirectory) {
+	if !node.ignoreBlockChecked && node.ignoreMatcher.BlocksDirectory(node.directory, node.canonicalDirectory) {
 		result.directoriesPruned = 1
 		recordPrunedFailure(node.targets)
 		return result
 	}
 
-	if discoverConfigs && node.configReachable {
-		if candidate, found := coordinator.findCandidateForOwner(
-			node.directory,
-			node.ownerPath,
-			node.canonicalDirectory,
-		); found && rslintconfig.ExactPathID(candidate.directory) != rslintconfig.ExactPathID(node.ownerDir) {
+	walkTargets := node.targets
+	needConfigCheck := discoverConfigs &&
+		node.configReachable &&
+		rslintconfig.ExactPathID(node.directory) != rslintconfig.ExactPathID(node.ownerDir)
+	willExpandChildren := walkTargets == nil || len(walkTargets.children) > 0 || node.recursive
+
+	// Read directory entries once per non-pruned directory so .git marker,
+	// rslint.config.*, .gitignore, and child-directory enumeration share one
+	// VFSGetAccessibleEntries call. Skip speculative reads for Git-blocked
+	// roots that cannot reopen descendants (they must not be expanded).
+	var entries vfs.Entries
+	hasEntries := false
+	if node.prefetchedEntries != nil {
+		entries = *node.prefetchedEntries
+		node.prefetchedEntries = nil
+		hasEntries = true
+	} else {
+		gitAlreadyPrunable := !node.pendingGitMarker &&
+			(node.gitEntryBlocked || !node.gitCursor.SourceReachable()) &&
+			!node.ignoreMatcher.MayReopenGitDescendants(node.directory, node.canonicalDirectory)
+		if !gitAlreadyPrunable && (willExpandChildren || needConfigCheck || node.pendingGitMarker) {
+			entries = hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
+			hasEntries = true
+		}
+	}
+
+	if node.pendingGitMarker {
+		if hasEntries {
+			node.gitCursor = coordinator.git.ResolveMarkerWithEntries(node.gitCursor, node.canonicalDirectory, entries)
+		} else {
+			node.gitCursor = coordinator.git.ResolveMarker(node.gitCursor, node.canonicalDirectory)
+		}
+		node.pendingGitMarker = false
+	}
+
+	if needConfigCheck {
+		var candidate configCandidate
+		var found bool
+		if hasEntries {
+			candidate, found = coordinator.findCandidateForOwnerWithEntries(
+				node.directory,
+				node.ownerPath,
+				node.canonicalDirectory,
+				entries,
+			)
+		} else {
+			candidate, found = coordinator.findCandidateForOwner(
+				node.directory,
+				node.ownerPath,
+				node.canonicalDirectory,
+			)
+		}
+		if found {
 			state := coordinator.modules.state(candidate.path)
 			if state == nil {
+				if hasEntries {
+					entriesCopy := entries
+					node.prefetchedEntries = &entriesCopy
+				}
 				result.pending = &suspendedDiscoveryNode{node: node, candidate: candidate}
 				return result
 			}
@@ -204,7 +261,11 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 		result.configFailed = true
 	}
 	result.directoriesVisited = 1
-	node.gitCursor = coordinator.git.Observe(node.gitCursor, node.canonicalDirectory)
+	if hasEntries {
+		node.gitCursor = coordinator.git.ObserveWithEntries(node.gitCursor, node.canonicalDirectory, entries)
+	} else {
+		node.gitCursor = coordinator.git.Observe(node.gitCursor, node.canonicalDirectory)
+	}
 	node.gitEntryBlocked = node.gitEntryBlocked || !node.gitCursor.SourceReachable()
 	// A supplied directory may select its own config while remaining a raw Git
 	// traversal boundary. That ownership exception does not authorize searching
@@ -214,7 +275,6 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 		recordPrunedFailure(node.targets)
 		return result
 	}
-	walkTargets := node.targets
 	if walkTargets != nil {
 		if node.configFailed && walkTargets.hasScannedFiles {
 			result.configFailed = true
@@ -225,27 +285,33 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 			}
 		}
 	}
-	if walkTargets != nil && len(walkTargets.children) == 0 && !node.recursive {
+	if !willExpandChildren {
 		return result
 	}
 
-	entries := hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
-	directories := append([]string(nil), entries.Directories...)
-	sort.Strings(directories)
+	if !hasEntries {
+		entries = hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
+	}
+	directories := entries.Directories
+	if len(directories) > 1 && !slices.IsSorted(directories) {
+		directories = append([]string(nil), directories...)
+		sort.Strings(directories)
+	}
 	parentRealPath := ""
 	if entries.Symlinks == nil && len(directories) > 0 {
 		parentRealPath = node.canonicalDirectory
 	}
+	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 	children := make([]discoveryWalkNode, 0, len(directories))
 	for _, name := range directories {
 		var childTargets *discoveryTargetTrie
 		if walkTargets != nil {
-			childTargets = walkTargets.child(name, hostfs.VFSCaseSensitive(coordinator.fs))
+			childTargets = walkTargets.child(name, useCaseSensitive)
 			if childTargets == nil && !node.recursive {
 				continue
 			}
 		}
-		if rslintconfig.IsDefaultExcludedPath(name, "", hostfs.VFSCaseSensitive(coordinator.fs)) {
+		if rslintconfig.IsDefaultExcludedPath(name, "", useCaseSensitive) {
 			continue
 		}
 		if child, ok := coordinator.resolveWalkChild(node, name, parentRealPath, entries, childTargets, &result); ok {
@@ -278,8 +344,8 @@ func (coordinator *discoveryCoordinator) resolveWalkChild(
 		result.directoriesPruned++
 		return discoveryWalkNode{}, false
 	}
-	nextCursor, entryBlocked := coordinator.git.Enter(node.gitCursor, canonicalChild)
-	gitBlocked := node.gitEntryBlocked || entryBlocked || !nextCursor.SourceReachable()
+	nextCursor, entryBlocked := coordinator.git.EnterWithoutMarker(node.gitCursor, canonicalChild)
+	gitBlocked := node.gitEntryBlocked || entryBlocked
 	childConfigReachable := !gitBlocked || node.ignoreMatcher.ReopensDirectoryNode(child, canonicalChild)
 	if gitBlocked && !node.ignoreMatcher.MayReopenGitDescendants(child, canonicalChild) {
 		result.directoriesPruned++
@@ -297,6 +363,8 @@ func (coordinator *discoveryCoordinator) resolveWalkChild(
 		gitCursor:          nextCursor,
 		targets:            childTargets,
 		recursive:          node.recursive,
+		ignoreBlockChecked: true,
+		pendingGitMarker:   true,
 	}, true
 }
 
