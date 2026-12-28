@@ -92,7 +92,7 @@ func (s *Session) discoverServiceProjects(
 		return s.context.parsePlanConfig(tspath.GetDirectoryPath(path), path, plan.configDeps)
 	})
 
-	if !singleThreaded && runtime.GOMAXPROCS(0) > 1 {
+	if !singleThreaded && len(serviceTargets) > 1 && runtime.GOMAXPROCS(0) > 1 {
 		preParsed = s.preParseServiceConfigs(discovery, plan.configDeps, serviceTargets, cs)
 	}
 
@@ -139,9 +139,11 @@ func (s *Session) discoverServiceProjects(
 //   - nestedRefs: predicted sub-references for pure nested solution configs
 //     discovered in directRefs, filtered to targets unresolved after directRefs.
 //
-// Speculative reference probes bypass dependency/input tracking, and
-// speculative reference parses isolate configDependencies and compilerInputs
-// until sequential Find actually consumes the pre-parsed entry.
+// Speculative directory and reference probes bypass dependency/input tracking
+// and authoritative discovery caches, and speculative parses isolate
+// configDependencies and compilerInputs until sequential Find actually consumes
+// the pre-parsed entry. Single-target reference lookups stay lazy so early
+// matches do not read unused references upfront.
 func (s *Session) preParseServiceConfigs(
 	discovery *hostfs.TypeScriptProjectDiscovery,
 	deps *configDependencies,
@@ -151,6 +153,8 @@ func (s *Session) preParseServiceConfigs(
 	preParsed := make(map[string]parsedServiceConfig)
 	isolateSpeculative := deps != nil || s.context.hasMetadataInputs()
 	probeFS := s.context.rawLookupFS()
+	prober := discovery.NewConfigProber(probeFS)
+	caseInsensitive := !cs.IsCaseSensitive()
 
 	parseOne := func(task serviceParseTask) parsedServiceConfig {
 		dir := tspath.GetDirectoryPath(task.path)
@@ -209,12 +213,19 @@ func (s *Session) preParseServiceConfigs(
 		if !ok {
 			idx = len(dirProbes)
 			dirIndex[dirKey] = idx
-			cursor := discovery.StartConfigProbe(entry.normPath, entry.root)
-			cfgPath := discovery.NextConfigPath(&cursor)
+			cursor := prober.Start(entry.normPath, entry.root)
+			cfgPath := prober.Next(&cursor)
 			if cfgPath != "" {
 				if _, seen := queuedNearest[cfgPath]; !seen {
 					queuedNearest[cfgPath] = struct{}{}
-					nearest = append(nearest, serviceParseTask{path: cfgPath})
+					// On case-insensitive filesystems an earlier target may load a
+					// case-variant virtual overlay config in a closer directory, so
+					// later targets' fallback ancestor configs must stay isolated
+					// until sequential Find actually consumes them.
+					nearest = append(nearest, serviceParseTask{
+						path:        cfgPath,
+						speculative: caseInsensitive && idx > 0,
+					})
 				}
 			}
 			dirProbes = append(dirProbes, serviceDirProbe{
@@ -281,8 +292,8 @@ func (s *Session) preParseServiceConfigs(
 			}
 		}
 		if needsNextAncestor {
-			if nextCfg := discovery.NextConfigPath(&dp.cursor); nextCfg != "" {
-				queueDirect(nextCfg, false)
+			if nextCfg := prober.Next(&dp.cursor); nextCfg != "" {
+				queueDirect(nextCfg, caseInsensitive)
 			}
 		}
 	}
@@ -299,6 +310,9 @@ func (s *Session) preParseServiceConfigs(
 			continue
 		}
 		needed := refTargetsByConfig[cfgPath]
+		if len(needed) <= 1 {
+			continue
+		}
 		maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, needed, cs, true)
 		if maxPos < 0 {
 			continue
@@ -362,24 +376,8 @@ func (s *Session) preParseServiceConfigs(
 		if len(nestedSolutions) == 0 {
 			continue
 		}
-		unresolved := group.targets
-		if len(directOwners) > 0 {
-			unresolved = make([]int, 0, len(group.targets))
-			for _, targetIdx := range group.targets {
-				key := serviceTargets[targetIdx].fileKey
-				owned := false
-				for _, owner := range directOwners {
-					if owner.FilePaths().Has(key) {
-						owned = true
-						break
-					}
-				}
-				if !owned {
-					unresolved = append(unresolved, targetIdx)
-				}
-			}
-		}
-		if len(unresolved) == 0 {
+		unresolved := filterUnresolvedTargets(group.targets, serviceTargets, directOwners)
+		if len(unresolved) <= 1 {
 			continue
 		}
 		for _, sol := range nestedSolutions {
@@ -407,6 +405,55 @@ func (s *Session) preParseServiceConfigs(
 	}
 	parseBatch(nestedBatch)
 	return preParsed
+}
+
+// filterUnresolvedTargets removes targets owned by any config in directOwners
+// while preserving original target order. For each owner it iterates whichever
+// of owner.FilePaths() or the remaining unresolved key set is smaller, avoiding
+// O(targets * directOwners) scans on wide solutions as well as scanning huge
+// owner file sets when few targets remain.
+func filterUnresolvedTargets(
+	groupTargets []int,
+	serviceTargets []serviceTargetEntry,
+	directOwners []*tsoptions.ParsedCommandLine,
+) []int {
+	if len(directOwners) == 0 || len(groupTargets) == 0 {
+		return groupTargets
+	}
+	unresolvedKeys := make(map[tspath.PathKey]struct{}, len(groupTargets))
+	for _, targetIdx := range groupTargets {
+		unresolvedKeys[serviceTargets[targetIdx].fileKey] = struct{}{}
+	}
+	for _, owner := range directOwners {
+		if len(unresolvedKeys) == 0 {
+			break
+		}
+		ownerFiles := owner.FilePaths()
+		if ownerFiles == nil || ownerFiles.Len() == 0 {
+			continue
+		}
+		if ownerFiles.Len() <= len(unresolvedKeys) {
+			for fileKey := range ownerFiles.Keys() {
+				delete(unresolvedKeys, fileKey)
+			}
+		} else {
+			for fileKey := range unresolvedKeys {
+				if ownerFiles.Has(fileKey) {
+					delete(unresolvedKeys, fileKey)
+				}
+			}
+		}
+	}
+	if len(unresolvedKeys) == 0 {
+		return nil
+	}
+	unresolved := make([]int, 0, len(unresolvedKeys))
+	for _, targetIdx := range groupTargets {
+		if _, ok := unresolvedKeys[serviceTargets[targetIdx].fileKey]; ok {
+			unresolved = append(unresolved, targetIdx)
+		}
+	}
+	return unresolved
 }
 
 // maxPredictedRefPosition estimates the furthest reference index in rawRefs

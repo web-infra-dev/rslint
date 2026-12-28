@@ -3457,21 +3457,25 @@ func TestDiscoverServiceProjectsParallelParity(t *testing.T) {
 		root := tspath.NormalizePath(t.TempDir())
 		writeProgramBuildFixture(t, root, map[string]string{
 			"tsconfig.json":                `{"files":[],"references":[{"path":"./good/tsconfig.app.json"},{"path":"./unreadable/tsconfig.app.json"},{"path":"./overlaid/tsconfig.app.json"},{"path":"./missing/tsconfig.app.json"}]}`,
-			"good/tsconfig.app.json":       `{"compilerOptions":{"noLib":true,"composite":true},"files":["../shared/target.ts"]}`,
+			"good/tsconfig.app.json":       `{"compilerOptions":{"noLib":true,"composite":true},"files":["../shared/target.ts","../shared/target2.ts"]}`,
 			"unreadable/tsconfig.app.json": `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`,
 			"overlaid/tsconfig.app.json":   `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`,
 			"shared/target.ts":             "export const target: number = 1;\n",
+			"shared/target2.ts":            "export const target2: number = 2;\n",
 		})
 		unreadableCfg := tspath.ResolvePath(root, "unreadable/tsconfig.app.json")
 		overlaidCfg := tspath.ResolvePath(root, "overlaid/tsconfig.app.json")
 		missingCfg := tspath.ResolvePath(root, "missing/tsconfig.app.json")
 		targetPath := tspath.ResolvePath(root, "shared/target.ts")
+		target2Path := tspath.ResolvePath(root, "shared/target2.ts")
 
 		rawDisk := bundled.WrapFS(osvfs.FS())
+		var unreadableAttempts atomic.Int32
 		baseFS := &parallelProgramTestFS{
 			FS: rawDisk,
 			readFile: func(path tspath.RootedFilePath) (string, bool) {
 				if path.AsString() == unreadableCfg {
+					unreadableAttempts.Add(1)
 					return "", false
 				}
 				return rawDisk.ReadFile(path)
@@ -3482,14 +3486,20 @@ func TestDiscoverServiceProjectsParallelParity(t *testing.T) {
 		initialOverlay := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
 			overlaidCfg: `{"compilerOptions":{"noLib":true,"composite":true,"strict":true},"files":[]}`,
 		})
+		// Use two targets outside all referenced directories so parallel mode
+		// exercises speculative fallback reference parsing while sequential Find
+		// still stops at good/tsconfig.app.json.
 		targetFile := testLintTarget(rawDisk, root, targetPath)
-		files := []target.File{targetFile}
+		target2File := testLintTarget(rawDisk, root, target2Path)
+		files := []target.File{targetFile, target2File}
 		policies := map[target.File]rslintconfig.ProjectPolicy{
-			targetFile: {ServiceRootDirectory: root},
+			targetFile:  {ServiceRootDirectory: root},
+			target2File: {ServiceRootDirectory: root},
 		}
 
 		runCase := func(t *testing.T, singleThreaded bool) (round1Key, round2Key lintprogram.ProjectKey, reusedPlan bool) {
 			t.Helper()
+			unreadableAttempts.Store(0)
 			req := ProjectBuildRequest{
 				Targets: target.Plan{Files: files}, Policies: policies,
 				Scope: ActiveOwners, SingleThreaded: singleThreaded,
@@ -3499,6 +3509,9 @@ func TestDiscoverServiceProjectsParallelParity(t *testing.T) {
 			set1, err := s.BuildProjects(req)
 			if err != nil || set1.Len() != 1 {
 				t.Fatalf("singleThreaded=%v round1 BuildProjects = (%d, %v), want (1, nil)", singleThreaded, set1.Len(), err)
+			}
+			if !singleThreaded && runtime.GOMAXPROCS(0) > 1 && unreadableAttempts.Load() == 0 {
+				t.Fatal("parallel multi-target case did not exercise speculative reference parsing")
 			}
 			if s.reuseState == nil || s.reuseState.projectPlan == nil {
 				t.Fatalf("singleThreaded=%v expected reusable projectPlan to be stored", singleThreaded)
@@ -3545,6 +3558,465 @@ func TestDiscoverServiceProjectsParallelParity(t *testing.T) {
 		}
 		if (seqKey1 == seqKey2) != (parKey1 == parKey2) || (parKey2 == (lintprogram.ProjectKey{})) != (seqKey2 == (lintprogram.ProjectKey{})) {
 			t.Fatalf("round2 ProjectKey reuse parity mismatch: parallel=(%v -> %v), sequential=(%v -> %v)", parKey1, parKey2, seqKey1, seqKey2)
+		}
+	})
+
+	t.Run("case-insensitive-virtual-overlay-tsconfig-parity", func(t *testing.T) {
+		const (
+			aConfigBody   = `{"files":[],"references":[{"path":"../PKG/tsconfig.json"}]}`
+			aSourceBody   = "export const x: number = 'wrong';\n"
+			bSourceBody   = "export const y = 1;\n"
+			pkgConfigBody = `{"compilerOptions":{"rootDir":"..","composite":true,"skipLibCheck":true,"strict":true},"files":["../a/a.ts","../pkg/b.ts"]}`
+		)
+
+		type observed struct {
+			projects    int
+			typedCount  int
+			ts2322Count int
+		}
+		runVariant := func(t *testing.T, baseFS vfs.FS, root string, extraOverlay map[string]string, reverseOrder bool, reuseASTs bool) {
+			t.Helper()
+			fileA := testLintTarget(baseFS, root, tspath.ResolvePath(root, "a/a.ts"))
+			fileB := testLintTarget(baseFS, root, tspath.ResolvePath(root, "pkg/b.ts"))
+			files := []target.File{fileA, fileB}
+			if reverseOrder {
+				files = []target.File{fileB, fileA}
+			}
+			targetPlan := target.Plan{Files: files}
+			policies := map[target.File]rslintconfig.ProjectPolicy{
+				fileA: {ServiceRootDirectory: root},
+				fileB: {ServiceRootDirectory: root},
+			}
+			frozenFS, err := WithFrozenIO(baseFS, targetPlan.PathSpaces(), targetPlan.Files)
+			if err != nil {
+				t.Fatalf("WithFrozenIO: %v", err)
+			}
+			virtualFiles := map[string]string{
+				tspath.ResolvePath(root, "PKG/tsconfig.json"): pkgConfigBody,
+			}
+			maps.Copy(virtualFiles, extraOverlay)
+			overlayFS := hostfs.NewTypedOverlayVFS(frozenFS, virtualFiles)
+
+			execute := func(singleThreaded bool) (projectPlan, observed, *Session) {
+				s := NewOverlaySession(overlayFS)
+				if reuseASTs {
+					s.EnableASTReuse()
+				}
+				req := ProjectBuildRequest{
+					Targets: targetPlan, Policies: policies,
+					Scope: ActiveOwners, SingleThreaded: singleThreaded,
+				}
+				plan, err := s.prepareProjectPlan(req)
+				if err != nil {
+					t.Fatalf("singleThreaded=%v prepareProjectPlan: %v", singleThreaded, err)
+				}
+				set, err := s.BuildProjects(req)
+				if err != nil {
+					t.Fatalf("singleThreaded=%v BuildProjects: %v", singleThreaded, err)
+				}
+				binding, err := s.LoadAPI(set, targetPlan, root, singleThreaded)
+				if err != nil {
+					t.Fatalf("singleThreaded=%v LoadAPI: %v", singleThreaded, err)
+				}
+				var obs observed
+				obs.projects = set.Len()
+				for i, prog := range binding.Programs {
+					for _, targetPath := range binding.TargetsByProgram[i] {
+						if sf := prog.GetSourceFile(targetPath); sf != nil && prog.CanProvideTypeChecker(sf) {
+							obs.typedCount++
+						}
+					}
+				}
+				for _, prog := range set.Programs() {
+					for _, d := range prog.NoEmitDiagnostics(t.Context()) {
+						if d.Code() == 2322 {
+							obs.ts2322Count++
+						}
+					}
+				}
+				return plan, obs, s
+			}
+
+			seqPlan, seqObs, seqSession := execute(true)
+			parPlan, parObs, parSession := execute(false)
+			assertPlanParity(t, seqPlan, parPlan, files)
+			if parObs != seqObs {
+				t.Fatalf("parallel vs sequential mismatch:\n parallel=%+v\n sequential=%+v", parObs, seqObs)
+			}
+			if !reverseOrder {
+				wantObs := observed{projects: 1, typedCount: 2, ts2322Count: 1}
+				if parObs != wantObs {
+					t.Fatalf("got %+v, want %+v", parObs, wantObs)
+				}
+				wantCfg := tspath.ResolvePath(root, "PKG/tsconfig.json")
+				if parPlan.specs[0].tsconfigPath != wantCfg {
+					t.Fatalf("selected tsconfig = %q, want %q", parPlan.specs[0].tsconfigPath, wantCfg)
+				}
+			} else if parObs.projects != 0 {
+				t.Fatalf("reversed order expected 0 selected projects, got %+v", parObs)
+			}
+			if reuseASTs && !reverseOrder && len(extraOverlay) > 0 {
+				seqView := seqSession.context.current.Load().metadata
+				parView := parSession.context.current.Load().metadata
+				if seqView == nil || parView == nil || seqView.inputs == nil || parView.inputs == nil {
+					t.Fatal("expected metadata inputs when AST reuse is enabled")
+				}
+				if parView.inputs.unstable.Load() != seqView.inputs.unstable.Load() {
+					t.Fatalf("metadata inputs.unstable mismatch: parallel=%v, sequential=%v",
+						parView.inputs.unstable.Load(), seqView.inputs.unstable.Load())
+				}
+				rootCfg := tspath.ResolvePath(root, "tsconfig.json")
+				pkgCfg := tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(root, "pkg/tsconfig.json"))
+				if parPlan.configDeps == nil || seqPlan.configDeps == nil {
+					t.Fatal("expected configDeps when AST reuse is enabled")
+				}
+				for _, p := range parPlan.configDeps.paths {
+					if p == rootCfg {
+						t.Fatalf("unreached root tsconfig %q polluted configDeps.paths", p)
+					}
+				}
+				if !slices.Equal(parPlan.configDeps.paths, seqPlan.configDeps.paths) {
+					t.Fatalf("configDeps.paths mismatch:\n parallel=%v\n sequential=%v",
+						parPlan.configDeps.paths, seqPlan.configDeps.paths)
+				}
+				if parPlan.configDeps.missingFiles.Has(pkgCfg) {
+					t.Fatalf("speculative probe for %q polluted configDeps.missingFiles", pkgCfg)
+				}
+				if parPlan.configDeps.readFailed.Load() != seqPlan.configDeps.readFailed.Load() {
+					t.Fatalf("configDeps.readFailed mismatch: parallel=%v, sequential=%v",
+						parPlan.configDeps.readFailed.Load(), seqPlan.configDeps.readFailed.Load())
+				}
+			}
+		}
+
+		t.Run("in-memory-case-insensitive", func(t *testing.T) {
+			const root = "/repo"
+			baseMap := fstest.MapFS{
+				"repo/a/tsconfig.json": &fstest.MapFile{Data: []byte(aConfigBody)},
+				"repo/a/a.ts":          &fstest.MapFile{Data: []byte(aSourceBody)},
+				"repo/pkg/b.ts":        &fstest.MapFile{Data: []byte(bSourceBody)},
+			}
+			baseFS := bundled.WrapFS(iovfs.From(baseMap, tspath.CaseInsensitive))
+			runVariant(t, baseFS, root, nil, false, false)
+			runVariant(t, baseFS, root, nil, true, false)
+			// Also verify an unreached overlaid root tsconfig does not pollute AST reuse inputs.
+			runVariant(t, baseFS, root, map[string]string{
+				root + "/tsconfig.json": `{"compilerOptions":{"strict":true},"files":[]}`,
+			}, false, true)
+		})
+
+		t.Run("disk-with-frozen-io-and-overlay", func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			writeProgramBuildFixture(t, root, map[string]string{
+				"a/tsconfig.json": aConfigBody,
+				"a/a.ts":          aSourceBody,
+				"pkg/b.ts":        bSourceBody,
+			})
+			baseFS := bundled.WrapFS(osvfs.FS())
+			if baseFS.CaseSensitivity().IsCaseSensitive() {
+				baseFS = &frozenCaseFlagFS{FS: baseFS, caseSensitive: false}
+			}
+			runVariant(t, baseFS, root, nil, false, false)
+			runVariant(t, baseFS, root, nil, true, false)
+			runVariant(t, baseFS, root, map[string]string{
+				tspath.ResolvePath(root, "tsconfig.json"): `{"compilerOptions":{"strict":true},"files":[]}`,
+			}, false, true)
+		})
+	})
+
+	t.Run("single-target-early-match-stays-lazy", func(t *testing.T) {
+		const numRefs = 120
+		countJSONReads := func(t *testing.T, rawFS vfs.FS, root string, files []target.File, singleThreaded bool) (projectPlan, int) {
+			t.Helper()
+			var jsonReads atomic.Int32
+			countingFS := &parallelProgramTestFS{
+				FS: rawFS,
+				readFile: func(path tspath.RootedFilePath) (string, bool) {
+					if strings.HasSuffix(path.AsString(), ".json") {
+						jsonReads.Add(1)
+					}
+					return rawFS.ReadFile(path)
+				},
+			}
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(files))
+			for _, f := range files {
+				policies[f] = rslintconfig.ProjectPolicy{ServiceRootDirectory: root}
+			}
+			plan, err := NewSession(countingFS).prepareProjectPlan(ProjectBuildRequest{
+				Targets: target.Plan{Files: files}, Policies: policies,
+				Scope: ActiveOwners, SingleThreaded: singleThreaded,
+			})
+			if err != nil {
+				t.Fatalf("singleThreaded=%v prepareProjectPlan: %v", singleThreaded, err)
+			}
+			return plan, int(jsonReads.Load())
+		}
+
+		t.Run("target-outside-referenced-dirs", func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			fixture := map[string]string{
+				"src/a.ts":            "export const a = 1;\n",
+				"other/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["x.ts"]}`,
+				"other/x.ts":          "export const x = 2;\n",
+			}
+			refs := make([]string, 0, numRefs)
+			for i := range numRefs {
+				dir := fmt.Sprintf("packages/p%03d", i)
+				cfgRel := dir + "/tsconfig.json"
+				refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+				if i == 0 {
+					fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["../../src/a.ts"]}`
+				} else {
+					fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`
+				}
+			}
+			fixture["tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(refs, ","))
+			writeProgramBuildFixture(t, root, fixture)
+
+			disk := bundled.WrapFS(osvfs.FS())
+			targetA := testLintTarget(disk, root, tspath.ResolvePath(root, "src/a.ts"))
+			singleFiles := []target.File{targetA}
+			seqPlan, seqReads := countJSONReads(t, disk, root, singleFiles, true)
+			parPlan, parReads := countJSONReads(t, disk, root, singleFiles, false)
+			assertPlanParity(t, seqPlan, parPlan, singleFiles)
+			if len(parPlan.specs) != 1 || parPlan.specs[0].tsconfigPath != tspath.ResolvePath(root, "packages/p000/tsconfig.json") {
+				t.Fatalf("unexpected selected specs: %+v", parPlan.specs)
+			}
+			if seqReads > 2 || parReads > 2 {
+				t.Fatalf("early single-target match read too many configs: parallel=%d, sequential=%d, want <= 2", parReads, seqReads)
+			}
+
+			// Multi-target request where only one target queries the 120-ref solution
+			// must also keep that solution's reference lookup lazy.
+			targetOther := testLintTarget(disk, root, tspath.ResolvePath(root, "other/x.ts"))
+			mixedFiles := []target.File{targetOther, targetA}
+			seqMixed, seqMixedReads := countJSONReads(t, disk, root, mixedFiles, true)
+			parMixed, parMixedReads := countJSONReads(t, disk, root, mixedFiles, false)
+			assertPlanParity(t, seqMixed, parMixed, mixedFiles)
+			if parMixedReads > 3 || parMixedReads != seqMixedReads {
+				t.Fatalf("single-target solution in multi-target request read too many configs: parallel=%d, sequential=%d, want <= 3", parMixedReads, seqMixedReads)
+			}
+		})
+
+		t.Run("all-configs-beside-solution", func(t *testing.T) {
+			root := tspath.NormalizePath(t.TempDir())
+			fixture := map[string]string{
+				"src/a.ts": "export const a = 1;\n",
+			}
+			refs := make([]string, 0, numRefs)
+			for i := range numRefs {
+				cfgRel := fmt.Sprintf("tsconfig.p%03d.json", i)
+				refs = append(refs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+				if i == 0 {
+					fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["src/a.ts"]}`
+				} else {
+					fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":[]}`
+				}
+			}
+			fixture["tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(refs, ","))
+			writeProgramBuildFixture(t, root, fixture)
+
+			disk := bundled.WrapFS(osvfs.FS())
+			targetA := testLintTarget(disk, root, tspath.ResolvePath(root, "src/a.ts"))
+			files := []target.File{targetA}
+			seqPlan, seqReads := countJSONReads(t, disk, root, files, true)
+			parPlan, parReads := countJSONReads(t, disk, root, files, false)
+			assertPlanParity(t, seqPlan, parPlan, files)
+			if len(parPlan.specs) != 1 || parPlan.specs[0].tsconfigPath != tspath.ResolvePath(root, "tsconfig.p000.json") {
+				t.Fatalf("unexpected selected specs: %+v", parPlan.specs)
+			}
+			if seqReads > 2 || parReads > 2 {
+				t.Fatalf("shared-dir early single-target match read too many configs: parallel=%d, sequential=%d, want <= 2", parReads, seqReads)
+			}
+		})
+	})
+
+	t.Run("mixed-solution-120-leaves-and-nested-solution", func(t *testing.T) {
+		const numLeaves = 120
+		const numNested = 12
+		root := tspath.NormalizePath(t.TempDir())
+		fixture := make(map[string]string, (numLeaves+numNested)*2+4)
+		rootRefs := make([]string, 0, numLeaves+1)
+		leafTargets := make([]string, 0, numLeaves)
+		for i := range numLeaves {
+			dir := fmt.Sprintf("leaves/l%03d", i)
+			cfgRel := dir + "/tsconfig.json"
+			fileRel := dir + "/index.ts"
+			rootRefs = append(rootRefs, fmt.Sprintf(`{"path":"./%s"}`, cfgRel))
+			fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["index.ts"]}`
+			fixture[fileRel] = fmt.Sprintf("export const leaf = %d;\n", i)
+			leafTargets = append(leafTargets, tspath.ResolvePath(root, fileRel))
+		}
+		nestedRefs := make([]string, 0, numNested)
+		nestedTargets := make([]string, 0, numNested)
+		for i := range numNested {
+			dir := fmt.Sprintf("nested/n%02d", i)
+			cfgRel := dir + "/tsconfig.json"
+			fileRel := dir + "/index.ts"
+			nestedRefs = append(nestedRefs, fmt.Sprintf(`{"path":"./n%02d/tsconfig.json"}`, i))
+			fixture[cfgRel] = `{"compilerOptions":{"noLib":true,"composite":true},"files":["index.ts"]}`
+			fixture[fileRel] = fmt.Sprintf("export const nested = %d;\n", i)
+			nestedTargets = append(nestedTargets, tspath.ResolvePath(root, fileRel))
+		}
+		fixture["nested/tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(nestedRefs, ","))
+		rootRefs = append(rootRefs, `{"path":"./nested/tsconfig.json"}`)
+		fixture["tsconfig.json"] = fmt.Sprintf(`{"files":[],"references":[%s]}`, strings.Join(rootRefs, ","))
+		writeProgramBuildFixture(t, root, fixture)
+
+		disk := bundled.WrapFS(osvfs.FS())
+		for _, tc := range []struct {
+			name        string
+			nestedCount int
+		}{
+			{name: "single-nested-target", nestedCount: 1},
+			{name: "multi-nested-targets", nestedCount: 4},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				targetPaths := append(slices.Clone(leafTargets), nestedTargets[:tc.nestedCount]...)
+				files := make([]target.File, len(targetPaths))
+				policies := make(map[target.File]rslintconfig.ProjectPolicy, len(targetPaths))
+				for i, p := range targetPaths {
+					files[i] = testLintTarget(disk, root, p)
+					policies[files[i]] = rslintconfig.ProjectPolicy{ServiceRootDirectory: root}
+				}
+				var seqReads, parReads atomic.Int32
+				makeFS := func(counter *atomic.Int32) vfs.FS {
+					return &parallelProgramTestFS{
+						FS: disk,
+						readFile: func(path tspath.RootedFilePath) (string, bool) {
+							if strings.HasSuffix(path.AsString(), ".json") {
+								counter.Add(1)
+							}
+							return disk.ReadFile(path)
+						},
+					}
+				}
+				seqPlan, err := NewSession(makeFS(&seqReads)).prepareProjectPlan(ProjectBuildRequest{
+					Targets: target.Plan{Files: files}, Policies: policies,
+					Scope: ActiveOwners, SingleThreaded: true,
+				})
+				if err != nil {
+					t.Fatalf("sequential prepareProjectPlan: %v", err)
+				}
+				parPlan, err := NewSession(makeFS(&parReads)).prepareProjectPlan(ProjectBuildRequest{
+					Targets: target.Plan{Files: files}, Policies: policies,
+					Scope: ActiveOwners, SingleThreaded: false,
+				})
+				if err != nil {
+					t.Fatalf("parallel prepareProjectPlan: %v", err)
+				}
+				assertPlanParity(t, seqPlan, parPlan, files)
+				wantProjects := numLeaves + tc.nestedCount
+				if len(parPlan.specs) != wantProjects {
+					t.Fatalf("discovered %d projects, want %d", len(parPlan.specs), wantProjects)
+				}
+				// Single nested target matching nested/n00 must stay lazy and not read nested/n01..n11.
+				if tc.nestedCount == 1 && parReads.Load() != seqReads.Load() {
+					t.Fatalf("single nested target read count mismatch: parallel=%d, sequential=%d", parReads.Load(), seqReads.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestFilterUnresolvedTargets(t *testing.T) {
+	const root = "/workspace"
+	baseMap := fstest.MapFS{
+		"workspace/tsconfig.json": &fstest.MapFile{Data: []byte(`{"compilerOptions":{"noLib":true},"files":[]}`)},
+	}
+	memFS := bundled.WrapFS(iovfs.From(baseMap, tspath.CaseSensitive))
+	baseParsed, _ := tsoptions.GetParsedCommandLineOfConfigFile(
+		tspath.RootedFilePathFromAbsolute(root+"/tsconfig.json"),
+		&core.CompilerOptions{},
+		nil,
+		tsoptions.NewDefaultParseConfigHost(memFS),
+		nil,
+	)
+	if baseParsed == nil {
+		t.Fatal("failed to parse base config")
+	}
+	makeOwner := func(paths ...string) *tsoptions.ParsedCommandLine {
+		rooted := make([]tspath.RootedFilePath, len(paths))
+		for i, p := range paths {
+			rooted[i] = tspath.RootedFilePathFromAbsolute(p)
+		}
+		cfg := baseParsed.WithFileNames(rooted)
+		_ = cfg.FilePaths()
+		return cfg
+	}
+	makeTarget := func(p string) serviceTargetEntry {
+		return serviceTargetEntry{
+			normPath: p,
+			fileKey:  hostfs.PathKey(p, "", tspath.CaseSensitive),
+		}
+	}
+
+	t.Run("many-small-owners-preserves-order-and-duplicates", func(t *testing.T) {
+		const numOwners = 120
+		owners := make([]*tsoptions.ParsedCommandLine, numOwners)
+		var serviceTargets []serviceTargetEntry
+		var groupTargets []int
+
+		// Interleave unresolved targets at start, middle, and end (including a duplicate).
+		unresolvedPaths := []string{
+			root + "/nested/first.ts",
+			root + "/nested/middle.ts",
+			root + "/nested/last.ts",
+			root + "/nested/middle.ts",
+		}
+		addTarget := func(p string) int {
+			idx := len(serviceTargets)
+			serviceTargets = append(serviceTargets, makeTarget(p))
+			groupTargets = append(groupTargets, idx)
+			return idx
+		}
+
+		u0 := addTarget(unresolvedPaths[0])
+		var u1, u2, u3 int
+		for i := range numOwners {
+			p := fmt.Sprintf("%s/leaf%03d/index.ts", root, i)
+			owners[i] = makeOwner(p)
+			addTarget(p)
+			if i == numOwners/2 {
+				u1 = addTarget(unresolvedPaths[1])
+			}
+		}
+		u2 = addTarget(unresolvedPaths[2])
+		u3 = addTarget(unresolvedPaths[3])
+
+		got := filterUnresolvedTargets(groupTargets, serviceTargets, owners)
+		want := []int{u0, u1, u2, u3}
+		if !slices.Equal(got, want) {
+			t.Fatalf("filterUnresolvedTargets = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("large-owner-small-unresolved-set", func(t *testing.T) {
+		bigFiles := make([]string, 2000)
+		for i := range bigFiles {
+			bigFiles[i] = fmt.Sprintf("%s/big/f%04d.ts", root, i)
+		}
+		bigOwner := makeOwner(bigFiles...)
+		serviceTargets := []serviceTargetEntry{
+			makeTarget(root + "/nested/a.ts"),
+			makeTarget(bigFiles[42]),
+			makeTarget(root + "/nested/b.ts"),
+			makeTarget(bigFiles[1999]),
+		}
+		got := filterUnresolvedTargets([]int{0, 1, 2, 3}, serviceTargets, []*tsoptions.ParsedCommandLine{bigOwner})
+		want := []int{0, 2}
+		if !slices.Equal(got, want) {
+			t.Fatalf("large-owner filterUnresolvedTargets = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("all-resolved-returns-nil", func(t *testing.T) {
+		p0 := root + "/a.ts"
+		p1 := root + "/b.ts"
+		serviceTargets := []serviceTargetEntry{makeTarget(p0), makeTarget(p1)}
+		owners := []*tsoptions.ParsedCommandLine{makeOwner(p0), makeOwner(p1)}
+		if got := filterUnresolvedTargets([]int{0, 1}, serviceTargets, owners); got != nil {
+			t.Fatalf("all-resolved filterUnresolvedTargets = %v, want nil", got)
 		}
 	})
 }

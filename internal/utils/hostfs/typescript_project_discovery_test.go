@@ -1939,30 +1939,63 @@ func TestTypeScriptProjectDiscoveryIndexedSolutionReferences(t *testing.T) {
 		counted := &countingDiscoveryFS{FS: bundled.WrapFS(osvfs.FS())}
 		host := newRecordingHost(counted)
 		d := hostfs.NewTypeScriptProjectDiscovery(counted, host.host().ParseConfig)
+		prober := d.NewConfigProber(nil)
 
-		cursor := d.StartConfigProbe(tspath.ResolvePath(root, "pkg/src/a.ts"), root)
-		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "pkg/tsconfig.json"); got != want {
-			t.Fatalf("first NextConfigPath = %q, want %q", got, want)
+		cursor := prober.Start(tspath.ResolvePath(root, "pkg/src/a.ts"), root)
+		if got, want := prober.Next(&cursor), tspath.ResolvePath(root, "pkg/tsconfig.json"); got != want {
+			t.Fatalf("first Next = %q, want %q", got, want)
 		}
 		// Shadowed jsconfig and root tsconfig must not have been parsed.
 		if len(host.parsed) != 0 {
-			t.Fatalf("NextConfigPath parsed configs: %v", host.parsed)
+			t.Fatalf("Next parsed configs: %v", host.parsed)
 		}
-		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "pkg/jsconfig.json"); got != want {
-			t.Fatalf("second NextConfigPath = %q, want %q", got, want)
+		if got, want := prober.Next(&cursor), tspath.ResolvePath(root, "pkg/jsconfig.json"); got != want {
+			t.Fatalf("second Next = %q, want %q", got, want)
 		}
-		if got, want := d.NextConfigPath(&cursor), tspath.ResolvePath(root, "tsconfig.json"); got != want {
-			t.Fatalf("third NextConfigPath = %q, want %q", got, want)
+		if got, want := prober.Next(&cursor), tspath.ResolvePath(root, "tsconfig.json"); got != want {
+			t.Fatalf("third Next = %q, want %q", got, want)
 		}
-		if got := d.NextConfigPath(&cursor); got != "" {
-			t.Fatalf("fourth NextConfigPath = %q, want empty", got)
+		if got := prober.Next(&cursor); got != "" {
+			t.Fatalf("fourth Next = %q, want empty", got)
 		}
 
 		// node_modules boundary stops before reaching outer tsconfig.json.
-		nmCursor := d.StartConfigProbe(tspath.ResolvePath(root, "node_modules/lib/src/dep.ts"), root)
-		if got := d.NextConfigPath(&nmCursor); got != "" {
-			t.Fatalf("node_modules NextConfigPath = %q, want empty", got)
+		nmCursor := prober.Start(tspath.ResolvePath(root, "node_modules/lib/src/dep.ts"), root)
+		if got := prober.Next(&nmCursor); got != "" {
+			t.Fatalf("node_modules Next = %q, want empty", got)
 		}
+	})
+
+	t.Run("config-prober-does-not-poison-authoritative-cache", func(t *testing.T) {
+		const root = "/repo"
+		baseMap := fstest.MapFS{
+			"repo/a/tsconfig.json": &fstest.MapFile{Data: []byte(`{"files":[],"references":[{"path":"../PKG/tsconfig.json"}]}`)},
+			"repo/a/a.ts":          &fstest.MapFile{Data: []byte("export const x: number = 'wrong';\n")},
+			"repo/pkg/b.ts":        &fstest.MapFile{Data: []byte("export const y = 1;\n")},
+		}
+		baseFS := bundled.WrapFS(iovfs.From(baseMap, tspath.CaseInsensitive))
+		overlayFS := hostfs.NewTypedOverlayVFS(baseFS, map[string]string{
+			root + "/PKG/tsconfig.json": `{"compilerOptions":{"noLib":true,"rootDir":"..","composite":true,"strict":true},"files":["../a/a.ts","../pkg/b.ts"]}`,
+		})
+		host := newRecordingHost(overlayFS)
+		d := hostfs.NewTypeScriptProjectDiscovery(overlayFS, host.host().ParseConfig)
+
+		// Speculatively probe pkg/b.ts first; pkg/tsconfig.json misses in the
+		// exact-key overlay while PKG/tsconfig.json exists. The probe must not
+		// cache a nil entry in d.configs or a missing slot on pkg/.
+		prober := d.NewConfigProber(overlayFS)
+		cursorB := prober.Start(root+"/pkg/b.ts", root)
+		if got := prober.Next(&cursorB); got != "" {
+			t.Fatalf("speculative probe for pkg/b.ts = %q, want empty", got)
+		}
+		if configsMap := mustStructField(t, reflect.ValueOf(d), "configs"); configsMap.Len() != 0 {
+			t.Fatalf("speculative probe polluted authoritative configs map with %d entries", configsMap.Len())
+		}
+
+		// Ordered Find(a/a.ts) -> Find(pkg/b.ts) must resolve both targets to PKG/tsconfig.json.
+		wantCfg := root + "/PKG/tsconfig.json"
+		assertSelectedConfig(t, d, root+"/a/a.ts", root, wantCfg)
+		assertSelectedConfig(t, d, root+"/pkg/b.ts", root, wantCfg)
 	})
 
 	t.Run("budget-exhaustion-fallback-parity", func(t *testing.T) {

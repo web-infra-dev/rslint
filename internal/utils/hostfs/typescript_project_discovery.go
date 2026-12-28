@@ -49,11 +49,6 @@ const (
 // directory slots once a path has been probed and found absent.
 var missingConfigEntry configEntry
 
-// existingUnparsedConfigEntry is a read-only sentinel stored in directory
-// slots once a path has been probed by NextConfigPath and found present,
-// before it has been parsed into d.configs.
-var existingUnparsedConfigEntry configEntry
-
 type projectRef struct {
 	path  tspath.PathKey
 	entry *configEntry
@@ -200,16 +195,14 @@ func (d *TypeScriptProjectDiscovery) path(name string) tspath.PathKey {
 	return PathKey(name, "", d.caseSensitivity)
 }
 
-func (d *TypeScriptProjectDiscovery) configByPath(name string, key tspath.PathKey, knownExists bool) (*configEntry, error) {
+func (d *TypeScriptProjectDiscovery) configByPath(name string, key tspath.PathKey) (*configEntry, error) {
 	if entry, known := d.configs[key]; known {
 		return entry, nil
 	}
-	if !knownExists {
-		rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
-		if !ok || !d.fs.FileExists(rooted) {
-			d.configs[key] = nil
-			return nil, nil //nolint:nilnil // No config at this location is a normal search miss.
-		}
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
+	if !ok || !d.fs.FileExists(rooted) {
+		d.configs[key] = nil
+		return nil, nil //nolint:nilnil // No config at this location is a normal search miss.
 	}
 	parsed, err := d.parseConfig(name)
 	if err != nil {
@@ -257,7 +250,7 @@ func (d *TypeScriptProjectDiscovery) loadRef(name string, ref *projectRef) (*con
 		}
 		return ref.entry, nil
 	}
-	entry, err := d.configByPath(name, ref.path, false)
+	entry, err := d.configByPath(name, ref.path)
 	if err != nil {
 		return nil, err
 	}
@@ -309,12 +302,10 @@ func (d *TypeScriptProjectDiscovery) dirSlotConfig(dir *dirEntry, index int) (*c
 		if slot == &missingConfigEntry {
 			return nil, nil //nolint:nilnil // Cached absent config slot.
 		}
-		if slot != &existingUnparsedConfigEntry {
-			return slot, nil
-		}
+		return slot, nil
 	}
 	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
-	entry, err := d.configByPath(name, d.path(name), slot == &existingUnparsedConfigEntry)
+	entry, err := d.configByPath(name, d.path(name))
 	if err != nil {
 		return nil, err
 	}
@@ -326,32 +317,13 @@ func (d *TypeScriptProjectDiscovery) dirSlotConfig(dir *dirEntry, index int) (*c
 	return entry, nil
 }
 
-func (d *TypeScriptProjectDiscovery) dirSlotExists(dir *dirEntry, index int) (string, bool) {
-	if slot := dir.slots[index]; slot != nil {
-		if slot == &missingConfigEntry {
-			return "", false
-		}
-		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
-	}
-	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
-	key := d.path(name)
-	if entry, known := d.configs[key]; known {
-		if entry == nil {
-			dir.slots[index] = &missingConfigEntry
-			return "", false
-		}
-		dir.slots[index] = entry
-		return name, true
-	}
-	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
-	if !ok || !d.fs.FileExists(rooted) {
-		d.configs[key] = nil
-		dir.slots[index] = &missingConfigEntry
-		return "", false
-	}
-	dir.slots[index] = &existingUnparsedConfigEntry
-	return name, true
-}
+type probeSlotState uint8
+
+const (
+	probeSlotUnknown probeSlotState = iota
+	probeSlotMissing
+	probeSlotExists
+)
 
 // ConfigProbeCursor tracks a position along one target's ancestor config walk
 // so a caller can discover the nearest existing config path and (only if that
@@ -364,29 +336,76 @@ type ConfigProbeCursor struct {
 	done            bool
 }
 
-// StartConfigProbe initializes a cursor at fileName's directory bounded by
-// rootDirectory, matching Find's exact ancestor and symlink boundary rules.
-func (d *TypeScriptProjectDiscovery) StartConfigProbe(fileName, rootDirectory string) ConfigProbeCursor {
-	fileName = tspath.NormalizePath(fileName)
-	directory := tspath.GetDirectoryPath(fileName)
-	return ConfigProbeCursor{
-		dir:             d.dirEntry(directory),
-		boundaryExactID: d.searchBoundary(directory, rootDirectory),
+// ConfigProber speculatively probes ancestor config existence without mutating
+// TypeScriptProjectDiscovery's authoritative directory slots or case-folded
+// config cache. Ordered Find calls remain the sole writers to authoritative
+// config hits and misses.
+type ConfigProber struct {
+	discovery *TypeScriptProjectDiscovery
+	fs        vfs.FS
+	slots     map[*dirEntry][2]probeSlotState
+}
+
+// NewConfigProber returns a speculative config prober sharing d's directory
+// and boundary tables while keeping existence probes isolated from d's
+// authoritative config caches. If probeFS is nil, d's filesystem is used.
+func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProber {
+	if probeFS == nil {
+		probeFS = d.fs
+	}
+	return &ConfigProber{
+		discovery: d,
+		fs:        probeFS,
+		slots:     make(map[*dirEntry][2]probeSlotState),
 	}
 }
 
-// NextConfigPath advances cursor to the next existing tsconfig.json or
-// jsconfig.json within its boundary without parsing any config. Returns ""
-// when no further configs exist along the walk.
-func (d *TypeScriptProjectDiscovery) NextConfigPath(cursor *ConfigProbeCursor) string {
-	if cursor == nil || cursor.done || cursor.dir == nil {
+// Start initializes a cursor at fileName's directory bounded by rootDirectory,
+// matching Find's exact ancestor and symlink boundary rules.
+func (p *ConfigProber) Start(fileName, rootDirectory string) ConfigProbeCursor {
+	if p == nil || p.discovery == nil {
+		return ConfigProbeCursor{done: true}
+	}
+	fileName = tspath.NormalizePath(fileName)
+	directory := tspath.GetDirectoryPath(fileName)
+	return ConfigProbeCursor{
+		dir:             p.discovery.dirEntry(directory),
+		boundaryExactID: p.discovery.searchBoundary(directory, rootDirectory),
+	}
+}
+
+func (p *ConfigProber) dirSlotExists(dir *dirEntry, index int) (string, bool) {
+	states := p.slots[dir]
+	switch states[index] {
+	case probeSlotMissing:
+		return "", false
+	case probeSlotExists:
+		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
+	}
+	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
+	if !ok || p.fs == nil || !p.fs.FileExists(rooted) {
+		states[index] = probeSlotMissing
+		p.slots[dir] = states
+		return "", false
+	}
+	states[index] = probeSlotExists
+	p.slots[dir] = states
+	return name, true
+}
+
+// Next advances cursor to the next existing tsconfig.json or jsconfig.json
+// within its boundary without parsing any config or updating authoritative
+// discovery caches. Returns "" when no further configs exist along the walk.
+func (p *ConfigProber) Next(cursor *ConfigProbeCursor) string {
+	if p == nil || p.discovery == nil || cursor == nil || cursor.done || cursor.dir == nil {
 		return ""
 	}
 	for {
 		for cursor.slot < len(typeScriptConfigFileNames) {
 			idx := cursor.slot
 			cursor.slot++
-			if name, ok := d.dirSlotExists(cursor.dir, idx); ok {
+			if name, ok := p.dirSlotExists(cursor.dir, idx); ok {
 				return name
 			}
 		}
@@ -395,7 +414,7 @@ func (d *TypeScriptProjectDiscovery) NextConfigPath(cursor *ConfigProbeCursor) s
 			cursor.dir = nil
 			return ""
 		}
-		cursor.dir = d.parentDir(cursor.dir)
+		cursor.dir = p.discovery.parentDir(cursor.dir)
 		cursor.slot = 0
 	}
 }
