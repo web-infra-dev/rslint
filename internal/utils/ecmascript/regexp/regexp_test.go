@@ -1130,66 +1130,263 @@ func BenchmarkValidateDistinctPatterns(b *testing.B) {
 	})
 }
 
-func BenchmarkRegExpAfterGC(b *testing.B) {
-	const count = 64
-	compiled := make([]*RegExp, count)
-	for i := range compiled {
-		compiled[i] = MustCompile(fmt.Sprintf(`^(?!legacy_%d_)[A-Za-z_$][A-Za-z0-9_$]*$`, i), "i")
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		runtime.GC()
-		runtime.GC()
-		for _, re := range compiled {
-			if !re.Test("identifier") {
-				b.Fatal("unexpected mismatch")
+func TestBackendPoolDiscardsLargeSubjects(t *testing.T) {
+	hasRetainedBackend := func(p *backendPool, target any) bool {
+		if p.slot0.Load() == target {
+			return true
+		}
+		if extra := p.extra.Load(); extra != nil {
+			for i := range extra.slots {
+				if extra.slots[i].re.Load() == target {
+					return true
+				}
 			}
 		}
+		return false
 	}
-}
 
-func BenchmarkCaseExtras(b *testing.B) {
+	boundaryStr := strings.Repeat("a", maxRetainedBackendSubjectLen)
+	largeStr := strings.Repeat("a", maxRetainedBackendSubjectLen+1)
+	boundaryRunes := []rune(boundaryStr)
+	largeRunes := []rune(largeStr)
+
 	for _, tc := range []struct {
-		name        string
-		body        string
-		unicodeMode bool
+		name string
+		run  func(t *testing.T, re *RegExp, large bool, boundary bool)
 	}{
-		{name: "ascii_lower_i", body: "a-z", unicodeMode: false},
-		{name: "ascii_full_word_i", body: "A-Za-z0-9_", unicodeMode: false},
-		{name: "ascii_lower_iu", body: "a-z", unicodeMode: true},
-		{name: "unicode_runes_i", body: "\u03a3\u00e9", unicodeMode: false},
-		{name: "unicode_range_iu", body: "\u00c0-\u024f", unicodeMode: true},
+		{
+			name: "TestOrError",
+			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
+				t.Helper()
+				s := "a"
+				if boundary {
+					s = boundaryStr
+				} else if large {
+					s = largeStr
+				}
+				matched, err := re.TestOrError(s)
+				if err != nil || !matched {
+					t.Fatalf("TestOrError(len=%d) = (%v, %v), want (true, nil)", len(s), matched, err)
+				}
+			},
+		},
+		{
+			name: "TestRunes",
+			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
+				t.Helper()
+				runes := []rune("a")
+				if boundary {
+					runes = boundaryRunes
+				} else if large {
+					runes = largeRunes
+				}
+				if !re.TestRunes(runes) {
+					t.Fatalf("TestRunes(len=%d) = false, want true", len(runes))
+				}
+			},
+		},
+		{
+			name: "ReplaceFirst",
+			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
+				t.Helper()
+				s := "a"
+				if boundary {
+					s = boundaryStr
+				} else if large {
+					s = largeStr
+				}
+				got, err := re.ReplaceFirst(s, "b")
+				if err != nil || got != "b" {
+					t.Fatalf("ReplaceFirst(len=%d) = (%d bytes, %v), want (\"b\", nil)", len(s), len(got), err)
+				}
+			},
+		},
 	} {
-		atoms, _, err := classAtoms(tc.body, rewriteOptions{ignoreCase: true, unicode: tc.unicodeMode}, escapeContext{unicode: tc.unicodeMode})
-		if err != nil {
-			b.Fatal(err)
-		}
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				_ = caseExtras(atoms, tc.unicodeMode)
+		t.Run(tc.name, func(t *testing.T) {
+			pattern, err := compilePattern(patternKey{source: `^[a-z]+$`, flags: ""})
+			if err != nil {
+				t.Fatal(err)
+			}
+			re := &RegExp{pattern: pattern}
+			initialBackend := pattern.backends.slot0.Load()
+			if initialBackend == nil {
+				t.Fatal("initial slot0 was empty")
+			}
+
+			// Normal small and exact-boundary subjects reuse the pooled backend.
+			tc.run(t, re, false, false)
+			tc.run(t, re, false, true)
+			if got := pattern.rebuildCount.Load(); got != 0 {
+				t.Fatalf("unexpected rebuild for <= maxRetainedBackendSubjectLen: %d", got)
+			}
+			if !hasRetainedBackend(&pattern.backends, initialBackend) {
+				t.Fatal("backend was not retained after exact-boundary subject")
+			}
+
+			// Subject exceeding maxRetainedBackendSubjectLen must discard the backend.
+			tc.run(t, re, true, false)
+			if hasRetainedBackend(&pattern.backends, initialBackend) {
+				t.Fatal("large-subject backend was retained in atomic pool slots")
+			}
+
+			// Subsequent small match rebuilds a fresh backend and retains it across GC.
+			tc.run(t, re, false, false)
+			if got := pattern.rebuildCount.Load(); got != 1 {
+				t.Fatalf("rebuildCount after large-then-small = %d, want 1", got)
+			}
+			if hasRetainedBackend(&pattern.backends, initialBackend) {
+				t.Fatal("discarded large-subject backend reappeared in pool")
+			}
+			runtime.GC()
+			runtime.GC()
+			tc.run(t, re, false, false)
+			if got := pattern.rebuildCount.Load(); got != 1 {
+				t.Fatalf("fresh small-subject backend was not retained across GC: rebuildCount = %d, want 1", got)
 			}
 		})
 	}
 }
 
-func BenchmarkCompileCaseInsensitive(b *testing.B) {
+func TestBackendPoolLargeThenSmallHeapRetention(t *testing.T) {
+	pattern, err := compilePattern(patternKey{source: `^([a-z])+$`, flags: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give the isolated initial backend headroom under -race so the large match
+	// succeeds cleanly (proving discard happens due to subject length, not timeout).
+	pattern.backends.slot0.Load().MatchTimeout = 10 * time.Second
+	re := &RegExp{pattern: pattern}
+	if !re.Test("a") {
+		t.Fatal("initial small match failed")
+	}
+
+	readLiveHeap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	before := readLiveHeap()
+
+	// Scope the large subject inside a helper so it is unreachable after return.
+	// 512 KiB of repeated single-char captures grows regexp2's runner buffers to
+	// ~44 MiB; discarding the backend after the match lets GC reclaim all of it.
+	runLarge := func() {
+		large := strings.Repeat("a", 512<<10)
+		matched, matchErr := re.TestOrError(large)
+		if matchErr != nil || !matched {
+			t.Fatalf("large match = (%v, %v), want (true, nil)", matched, matchErr)
+		}
+	}
+	runLarge()
+
+	if !re.Test("a") {
+		t.Fatal("post-large small match failed")
+	}
+	if got := pattern.rebuildCount.Load(); got != 1 {
+		t.Fatalf("rebuildCount after large-then-small = %d, want 1", got)
+	}
+
+	after := readLiveHeap()
+	const maxAllowedRetained = 16 << 20
+	if after > before+maxAllowedRetained {
+		t.Fatalf("live heap grew from %d to %d (+%d bytes) after large-then-small match; backend buffers appear retained",
+			before, after, after-before)
+	}
+}
+
+func TestBackendPoolDiscardsOnTimeout(t *testing.T) {
+	subject := strings.Repeat("a", 200) // small subject, triggers timeout
+
 	for _, tc := range []struct {
-		name   string
-		source string
-		flags  string
+		name      string
+		trigger   func(t *testing.T, re *RegExp)
+		checkGood func(t *testing.T, re *RegExp)
 	}{
-		{name: "ascii_class_i", source: `^[a-z0-9_]+$`, flags: "i"},
-		{name: "modifier_group", source: `^(?i-m:[a-z]+)$`, flags: "m"},
-		{name: "unicode_class_iu", source: `^[a-z\u00c0-\u00ff]+$`, flags: "iu"},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				if err := Validate(tc.source, tc.flags); err != nil {
-					b.Fatal(err)
+		{
+			name: "TestOrError",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				matched, err := re.TestOrError(subject)
+				if err == nil || matched {
+					t.Fatalf("TestOrError timeout = (%v, %v), want (false, non-nil err)", matched, err)
 				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				matched, err := re.TestOrError("ab")
+				if err != nil || !matched {
+					t.Fatalf("post-timeout TestOrError(\"ab\") = (%v, %v), want (true, nil)", matched, err)
+				}
+			},
+		},
+		{
+			name: "TestRunes",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				if re.TestRunes([]rune(subject)) {
+					t.Fatal("TestRunes timeout = true, want false")
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				if !re.TestRunes([]rune("ab")) {
+					t.Fatal("post-timeout TestRunes(\"ab\") = false, want true")
+				}
+			},
+		},
+		{
+			name: "ReplaceFirst",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.ReplaceFirst(subject, "x")
+				if err == nil || got != subject {
+					t.Fatalf("ReplaceFirst timeout = (%q, %v), want unchanged input and non-nil err", got, err)
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.ReplaceFirst("ab", "x")
+				if err != nil || got != "x" {
+					t.Fatalf("post-timeout ReplaceFirst(\"ab\") = (%q, %v), want (\"x\", nil)", got, err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pattern, err := compilePattern(patternKey{source: `^(a+)+b$`, flags: ""})
+			if err != nil {
+				t.Fatal(err)
+			}
+			timedOutBackend := pattern.backends.slot0.Load()
+			if timedOutBackend == nil {
+				t.Fatal("initial slot0 was empty")
+			}
+			timedOutBackend.MatchTimeout = time.Nanosecond
+
+			re := &RegExp{pattern: pattern}
+			tc.trigger(t, re)
+			if pattern.backends.slot0.Load() == timedOutBackend {
+				t.Fatal("timed-out backend was returned to slot0")
+			}
+			if extra := pattern.backends.extra.Load(); extra != nil {
+				for i := range extra.slots {
+					if extra.slots[i].re.Load() == timedOutBackend {
+						t.Fatalf("timed-out backend was returned to extra slot %d", i)
+					}
+				}
+			}
+
+			// Subsequent normal match rebuilds a fresh backend with default MatchTimeout
+			// and retains it for further small matches.
+			tc.checkGood(t, re)
+			if got := pattern.rebuildCount.Load(); got != 1 {
+				t.Fatalf("rebuildCount after timeout recovery = %d, want 1", got)
+			}
+			tc.checkGood(t, re)
+			if got := pattern.rebuildCount.Load(); got != 1 {
+				t.Fatalf("rebuilt backend was not retained after timeout recovery: rebuildCount = %d, want 1", got)
 			}
 		})
 	}

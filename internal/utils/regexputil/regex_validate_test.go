@@ -378,27 +378,3 @@ func TestIsValidRegexPatternLegacyPath(t *testing.T) {
 		}
 	}
 }
-
-func BenchmarkBuildRegexPatternLiteral(b *testing.B) {
-	u := RegexFlags{Unicode: true}
-	for _, tc := range []struct {
-		name    string
-		pattern string
-		track   bool
-	}{
-		{name: "ascii_short", pattern: `^[a-z0-9_]+$`, track: false},
-		{name: "ascii_medium", pattern: `^(?<proto>https?)://[a-z0-9.-]+/[a-z0-9._~:/?#\[\]@!$&'()*+,;=-]*$`, track: false},
-		{name: "utf8_astral", pattern: `^[a-z]+😀\p{Letter}+$`, track: false},
-		{name: "ascii_track_offsets", pattern: `^[a-z0-9_]+/[a-z]+$`, track: true},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for b.Loop() {
-				_, _, _, ok := buildRegexPatternLiteral(tc.pattern, u, tc.track)
-				if !ok {
-					b.Fatal("unexpected failure")
-				}
-			}
-		})
-	}
-}

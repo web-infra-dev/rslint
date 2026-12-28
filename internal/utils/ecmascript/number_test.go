@@ -334,36 +334,3 @@ func TestNumberParseIEEE754RoundingBoundaries(t *testing.T) {
 		}
 	}
 }
-
-func BenchmarkNumberParse(b *testing.B) {
-	b.Run("NumberParseInt_dec", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			_ = NumberParseInt("1234567890", 10)
-		}
-	})
-	b.Run("NumberParseInt_hex", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			_ = NumberParseInt("0xdeadbeef", 0)
-		}
-	})
-	b.Run("NumberParseInt_uint64_boundary", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			_ = NumberParseInt("18446744073709551615", 10)
-		}
-	})
-	b.Run("StringToNumber_hex", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			_, _ = StringToNumber("0xdeadbeef")
-		}
-	})
-	b.Run("StringToNumber_bin", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			_, _ = StringToNumber("0b1010101010101010")
-		}
-	})
-}

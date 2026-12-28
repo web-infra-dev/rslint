@@ -80,7 +80,15 @@ type RegExp struct {
 	unwrapped atomic.Pointer[regexp2.Regexp]
 }
 
-const maxRetainedBackends = 16
+const (
+	maxRetainedBackends = 16
+	// maxRetainedBackendSubjectLen bounds the subject size for which a
+	// borrowed regexp2 backend is returned to the pool. regexp2 retains grown
+	// backtracking and capture buffers on its internal runner for the lifetime
+	// of the backend, so discarding backends after large inputs or errors lets
+	// GC reclaim those buffers.
+	maxRetainedBackendSubjectLen = 64 * 1024
+)
 
 var (
 	slotHintSeq  atomic.Uint32
@@ -390,7 +398,7 @@ func (r *RegExp) TestRunes(runes []rune) bool {
 		return false
 	}
 	matched, err := re.MatchRunes(runes)
-	if pooled {
+	if r.shouldRetainBackend(pooled, len(runes), err) {
 		r.pattern.backends.put(re, hint)
 	}
 	return err == nil && matched
@@ -415,10 +423,14 @@ func (r *RegExp) TestOrError(s string) (bool, error) {
 		return false, nil
 	}
 	matched, err := re.MatchString(s)
-	if pooled {
+	if r.shouldRetainBackend(pooled, len(s), err) {
 		r.pattern.backends.put(re, hint)
 	}
 	return matched, err
+}
+
+func (r *RegExp) shouldRetainBackend(pooled bool, subjectLen int, err error) bool {
+	return pooled && err == nil && subjectLen <= maxRetainedBackendSubjectLen
 }
 
 func (r *RegExp) borrow() (*regexp2.Regexp, bool, int) {

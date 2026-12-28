@@ -30,6 +30,12 @@ type StringCodeUnit struct {
 	End int
 }
 
+// maxDirectCodeUnitCapacity is the literal length up to which parsers
+// preallocate len(source)-2 directly without an extra pass. Larger literals
+// with escapes, line continuations, non-ASCII UTF-8, or template CRLF/`${`
+// sequences are pre-counted so the returned slice matches the decoded count.
+const maxDirectCodeUnitCapacity = 4096
+
 // ParseJSStringLiteralSource parses a JS string literal source text (including
 // its surrounding quotes) and returns the per-code-unit source mapping.
 //
@@ -45,8 +51,22 @@ func ParseJSStringLiteralSource(source string) []StringCodeUnit {
 	if quote != '\'' && quote != '"' {
 		return nil
 	}
+	initialCap := len(source) - 2
+	if len(source) > maxDirectCodeUnitCapacity {
+		if isPlainASCIIStringBody(source, quote) {
+			return parsePlainASCIIBody(source)
+		}
+		count, ok := countJSStringLiteralUnits(source, quote)
+		if !ok {
+			return nil
+		}
+		if count == 0 {
+			return []StringCodeUnit{}
+		}
+		initialCap = count
+	}
 	reader := &jsSrcReader{src: source, pos: 1}
-	out := make([]StringCodeUnit, 0, len(source)-2)
+	out := make([]StringCodeUnit, 0, initialCap)
 	for reader.pos < len(source) {
 		ch := reader.src[reader.pos]
 		if ch == quote {
@@ -91,8 +111,22 @@ func ParseJSTemplateLiteralSource(source string) []StringCodeUnit {
 	if len(source) < 2 || source[0] != '`' {
 		return nil
 	}
+	initialCap := len(source) - 2
+	if len(source) > maxDirectCodeUnitCapacity {
+		if isPlainASCIITemplateBody(source) {
+			return parsePlainASCIIBody(source)
+		}
+		count, ok := countJSTemplateLiteralUnits(source)
+		if !ok {
+			return nil
+		}
+		if count == 0 {
+			return []StringCodeUnit{}
+		}
+		initialCap = count
+	}
 	reader := &jsSrcReader{src: source, pos: 1}
-	out := make([]StringCodeUnit, 0, len(source)-2)
+	out := make([]StringCodeUnit, 0, initialCap)
 	for reader.pos < len(source) {
 		ch := reader.src[reader.pos]
 		if ch == '`' {
@@ -143,6 +177,118 @@ func ParseJSTemplateLiteralSource(source string) []StringCodeUnit {
 	return nil
 }
 
+func isPlainASCIIStringBody(source string, quote byte) bool {
+	if source[len(source)-1] != quote {
+		return false
+	}
+	body := source[1 : len(source)-1]
+	for i := range len(body) {
+		b := body[i]
+		if b >= utf8.RuneSelf || b == '\\' || b == quote {
+			return false
+		}
+	}
+	return true
+}
+
+func isPlainASCIITemplateBody(source string) bool {
+	if source[len(source)-1] != '`' {
+		return false
+	}
+	body := source[1 : len(source)-1]
+	for i := range len(body) {
+		b := body[i]
+		if b >= utf8.RuneSelf || b == '\\' || b == '`' || b == '\r' || (b == '$' && i+1 < len(body) && body[i+1] == '{') {
+			return false
+		}
+	}
+	return true
+}
+
+func parsePlainASCIIBody(source string) []StringCodeUnit {
+	n := len(source) - 2
+	out := make([]StringCodeUnit, n)
+	for i := range n {
+		out[i] = StringCodeUnit{Value: uint32(source[1+i]), Start: 1 + i, End: 2 + i}
+	}
+	return out
+}
+
+func countJSStringLiteralUnits(source string, quote byte) (int, bool) {
+	reader := &jsSrcReader{src: source, pos: 1}
+	count := 0
+	for reader.pos < len(source) {
+		ch := reader.src[reader.pos]
+		if ch == quote {
+			return count, true
+		}
+		if ch == '\\' {
+			_, _, n := readEscape(reader)
+			count += n
+			continue
+		}
+		if ch < utf8.RuneSelf {
+			reader.pos++
+			count++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(source[reader.pos:])
+		if w == 0 {
+			return 0, false
+		}
+		reader.pos += w
+		if r > 0xFFFF {
+			count += 2
+		} else {
+			count++
+		}
+	}
+	return 0, false
+}
+
+func countJSTemplateLiteralUnits(source string) (int, bool) {
+	reader := &jsSrcReader{src: source, pos: 1}
+	count := 0
+	for reader.pos < len(source) {
+		ch := reader.src[reader.pos]
+		if ch == '`' {
+			return count, true
+		}
+		if ch == '$' && reader.pos+1 < len(source) && reader.src[reader.pos+1] == '{' {
+			return count, true
+		}
+		if ch == '\\' {
+			_, _, n := readEscape(reader)
+			count += n
+			continue
+		}
+		if ch == '\r' {
+			reader.pos++
+			if reader.pos < len(source) && reader.src[reader.pos] == '\n' {
+				reader.pos++
+			}
+			count++
+			continue
+		}
+		if ch < utf8.RuneSelf {
+			reader.pos++
+			count++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(source[reader.pos:])
+		if w == 0 {
+			return 0, false
+		}
+		reader.pos += w
+		if r > 0xFFFF {
+			count += 2
+		} else {
+			count++
+		}
+	}
+	return 0, false
+}
+
 // jsSrcReader tracks the current scan position within the literal source.
 type jsSrcReader struct {
 	src string
@@ -153,17 +299,32 @@ type jsSrcReader struct {
 // starting at `reader.pos` (which must point at `\`) and appends 0, 1 or 2
 // code units to `out`.
 func appendEscape(out []StringCodeUnit, reader *jsSrcReader) []StringCodeUnit {
+	u1, u2, n := readEscape(reader)
+	switch n {
+	case 1:
+		return append(out, u1)
+	case 2:
+		return append(out, u1, u2)
+	default:
+		return out
+	}
+}
+
+// readEscape reads one backslash escape sequence (or line continuation)
+// starting at `reader.pos` (which must point at `\`) and returns 0, 1 or 2
+// code units along with the count.
+func readEscape(reader *jsSrcReader) (StringCodeUnit, StringCodeUnit, int) {
 	start := reader.pos
 	reader.pos++ // consume `\`
 	if reader.pos >= len(reader.src) {
-		return out
+		return StringCodeUnit{}, StringCodeUnit{}, 0
 	}
 	next, w := utf8.DecodeRuneInString(reader.src[reader.pos:])
 	reader.pos += w
 
 	// Simple escapes.
 	if v, ok := simpleEscapeValue(next); ok {
-		return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
+		return StringCodeUnit{Value: v, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 	}
 
 	switch next {
@@ -174,62 +335,60 @@ func appendEscape(out []StringCodeUnit, reader *jsSrcReader) []StringCodeUnit {
 			v := parseHexByte(reader.src[reader.pos]) << 4
 			v |= parseHexByte(reader.src[reader.pos+1])
 			reader.pos += 2
-			return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
+			return StringCodeUnit{Value: v, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 		}
 		// Malformed — best effort: treat as identity `x`.
-		return append(out, StringCodeUnit{Value: 'x', Start: start, End: reader.pos})
+		return StringCodeUnit{Value: 'x', Start: start, End: reader.pos}, StringCodeUnit{}, 1
 	case 'u':
-		return appendUnicodeEscape(out, reader, start)
+		return readUnicodeEscape(reader, start)
 	case '\r':
 		// Line continuation `\<CR>` or `\<CR><LF>`.
 		if reader.pos < len(reader.src) && reader.src[reader.pos] == '\n' {
 			reader.pos++
 		}
-		return out
+		return StringCodeUnit{}, StringCodeUnit{}, 0
 	case '\n', '\u2028', '\u2029':
 		// Line continuation. (The LS/PS rune was already consumed by DecodeRuneInString.)
-		return out
+		return StringCodeUnit{}, StringCodeUnit{}, 0
 	case '0', '1', '2', '3':
-		return appendOctalEscape(out, reader, start, 3)
+		return readOctalEscape(reader, start, 3)
 	case '4', '5', '6', '7':
-		return appendOctalEscape(out, reader, start, 2)
+		return readOctalEscape(reader, start, 2)
 	default:
 		// Identity escape — the character itself becomes the code unit value.
 		v := uint32(next)
 		if v > 0xFFFF {
 			hi, lo := encodeSurrogatePair(v)
-			return append(out,
-				StringCodeUnit{Value: hi, Start: start, End: reader.pos},
+			return StringCodeUnit{Value: hi, Start: start, End: reader.pos},
 				StringCodeUnit{Value: lo, Start: start, End: reader.pos},
-			)
+				2
 		}
-		return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
+		return StringCodeUnit{Value: v, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 	}
 }
 
-// appendUnicodeEscape reads `\uHHHH` or `\u{H...}` (the `\u` was already
+// readUnicodeEscape reads `\uHHHH` or `\u{H...}` (the `\u` was already
 // consumed). `start` is the byte offset of the leading `\`.
-func appendUnicodeEscape(out []StringCodeUnit, reader *jsSrcReader, start int) []StringCodeUnit {
+func readUnicodeEscape(reader *jsSrcReader, start int) (StringCodeUnit, StringCodeUnit, int) {
 	// `\u{H...}` variant.
 	if reader.pos < len(reader.src) && reader.src[reader.pos] == '{' {
 		closeRel := strings.IndexByte(reader.src[reader.pos+1:], '}')
 		if closeRel < 0 {
-			return out // unterminated — give up on this escape
+			return StringCodeUnit{}, StringCodeUnit{}, 0 // unterminated — give up on this escape
 		}
 		hex := reader.src[reader.pos+1 : reader.pos+1+closeRel]
 		reader.pos = reader.pos + 1 + closeRel + 1 // past `}`
 		if hex == "" || !allHexStr(hex) {
-			return out
+			return StringCodeUnit{}, StringCodeUnit{}, 0
 		}
 		cp := parseHexStr(hex)
 		if cp > 0xFFFF {
 			hi, lo := encodeSurrogatePair(cp)
-			return append(out,
-				StringCodeUnit{Value: hi, Start: start, End: reader.pos},
+			return StringCodeUnit{Value: hi, Start: start, End: reader.pos},
 				StringCodeUnit{Value: lo, Start: start, End: reader.pos},
-			)
+				2
 		}
-		return append(out, StringCodeUnit{Value: cp, Start: start, End: reader.pos})
+		return StringCodeUnit{Value: cp, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 	}
 	// `\uHHHH` fixed-length variant.
 	if reader.pos+3 < len(reader.src) &&
@@ -237,16 +396,16 @@ func appendUnicodeEscape(out []StringCodeUnit, reader *jsSrcReader, start int) [
 		isHex(reader.src[reader.pos+2]) && isHex(reader.src[reader.pos+3]) {
 		v := parseHexStr(reader.src[reader.pos : reader.pos+4])
 		reader.pos += 4
-		return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
+		return StringCodeUnit{Value: v, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 	}
 	// Malformed — best effort: treat as identity `u`.
-	return append(out, StringCodeUnit{Value: 'u', Start: start, End: reader.pos})
+	return StringCodeUnit{Value: 'u', Start: start, End: reader.pos}, StringCodeUnit{}, 1
 }
 
-// appendOctalEscape reads up to `maxExtra` additional octal digits after a
+// readOctalEscape reads up to `maxLen - 1` additional octal digits after a
 // first octal digit that has already been consumed into reader.pos.
 // `start` is the byte offset of the leading `\`.
-func appendOctalEscape(out []StringCodeUnit, reader *jsSrcReader, start int, maxLen int) []StringCodeUnit {
+func readOctalEscape(reader *jsSrcReader, start int, maxLen int) (StringCodeUnit, StringCodeUnit, int) {
 	// reader.pos points to the char AFTER the first octal digit we consumed.
 	// Source-wise, the first digit is at start+1. Accumulate contiguous octal
 	// digits up to (maxLen - 1) more after the first.
@@ -260,7 +419,7 @@ func appendOctalEscape(out []StringCodeUnit, reader *jsSrcReader, start int, max
 		v = v*8 + uint32(c-'0')
 		reader.pos++
 	}
-	return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
+	return StringCodeUnit{Value: v, Start: start, End: reader.pos}, StringCodeUnit{}, 1
 }
 
 // simpleEscapeValue returns the value of one of the simple escapes ('b', 'f',
