@@ -1,11 +1,36 @@
 package no_nonoctal_decimal_escape
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
+
+// mayHaveDecimalEscape reports whether sourceText contains a literal `\8` or
+// `\9` byte pair. Every nonoctal decimal escape the rule can report requires
+// one of those two adjacent byte sequences in raw source text.
+func mayHaveDecimalEscape(sourceText string) bool {
+	for i := 0; i < len(sourceText); {
+		rel := strings.IndexByte(sourceText[i:], '\\')
+		if rel < 0 {
+			return false
+		}
+		nextIdx := i + rel + 1
+		if nextIdx >= len(sourceText) {
+			return false
+		}
+		if next := sourceText[nextIdx]; next == '8' || next == '9' {
+			return true
+		}
+		// Advance to nextIdx (not nextIdx+1) so an even backslash run followed
+		// by another backslash (e.g. `\\\8`) still inspects the final `\`.
+		i = nextIdx
+	}
+	return false
+}
 
 // https://eslint.org/docs/latest/rules/no-nonoctal-decimal-escape
 var NoNonoctalDecimalEscapeRule = rule.Rule{
@@ -13,6 +38,10 @@ var NoNonoctalDecimalEscapeRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sourceText := ctx.SourceFile.Text()
+		if !mayHaveDecimalEscape(sourceText) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {
 				// Ordinary string literals containing \8 or \9 carry this flag.
@@ -32,7 +61,7 @@ var NoNonoctalDecimalEscapeRule = rule.Rule{
 
 				decimalEscapes := newDecimalEscapeIterator(sourceText[rawStart:rawEnd])
 				for hit, ok := decimalEscapes.next(); ok; hit, ok = decimalEscapes.next() {
-					reportDecimalEscape(ctx, rawStart, hit)
+					reportDecimalEscape(ruleCtx, rawStart, hit)
 				}
 			},
 		}

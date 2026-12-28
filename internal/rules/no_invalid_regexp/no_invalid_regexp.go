@@ -32,10 +32,15 @@ var NoInvalidRegexpRule = rule.Rule{
 	Name:   "no-invalid-regexp",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !ctx.Globals.Access("RegExp").IsDeclared() ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := parseOptions(ruleCtx, options)
 
 		report := func(node *ast.Node, msg string) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "regexMessage",
 				Description: msg + ".",
 			})
@@ -49,11 +54,11 @@ var NoInvalidRegexpRule = rule.Rule{
 			if callee.AsIdentifier().Text != "RegExp" {
 				return
 			}
-			if !ctx.Globals.Access("RegExp").IsDeclared() {
+			if !ruleCtx.Globals.Access("RegExp").IsDeclared() {
 				return
 			}
-			if ctx.Refs != nil {
-				if !ctx.Refs.IsGlobalReference(callee) {
+			if ruleCtx.Refs != nil {
+				if !ruleCtx.Refs.IsGlobalReference(callee) {
 					return
 				}
 			} else if utils.IsShadowed(callee, "RegExp") {
@@ -248,24 +253,25 @@ type noInvalidRegexpOptions struct {
 	allowConstructorFlags map[byte]bool
 }
 
-func parseOptions(options []any) noInvalidRegexpOptions {
-	opts := noInvalidRegexpOptions{
-		allowConstructorFlags: make(map[byte]bool),
-	}
-
+func parseOptions(ctx rule.RuleContext, options []any) noInvalidRegexpOptions {
 	if len(options) == 0 {
-		return opts
+		return noInvalidRegexpOptions{}
 	}
-	m, _ := options[0].(map[string]any)
-	if allowArr, ok := m["allowConstructorFlags"].([]interface{}); ok {
-		for _, item := range allowArr {
-			if str, ok := item.(string); ok {
-				for i := range len(str) {
-					opts.allowConstructorFlags[str[i]] = true
+	return rule.CachedByOptions(ctx, options, func() noInvalidRegexpOptions {
+		var opts noInvalidRegexpOptions
+		m, _ := options[0].(map[string]any)
+		if allowArr, ok := m["allowConstructorFlags"].([]interface{}); ok {
+			for _, item := range allowArr {
+				if str, ok := item.(string); ok {
+					for i := range len(str) {
+						if opts.allowConstructorFlags == nil {
+							opts.allowConstructorFlags = make(map[byte]bool)
+						}
+						opts.allowConstructorFlags[str[i]] = true
+					}
 				}
 			}
 		}
-	}
-
-	return opts
+		return opts
+	})
 }

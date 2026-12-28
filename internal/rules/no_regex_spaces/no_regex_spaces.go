@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -12,10 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 )
 
-var (
-	doubleSpaceRe   = regexp.MustCompile(` {2}`)
-	spacesPatternRe = regexp.MustCompile(`( {2,})(?: [+*{?]|[^+*{?]|$)`)
-)
+var spacesPatternRe = regexp.MustCompile(`( {2,})(?: [+*{?]|[^+*{?]|$)`)
 
 // https://eslint.org/docs/latest/rules/no-regex-spaces
 var NoRegexSpacesRule = rule.Rule{
@@ -23,110 +21,127 @@ var NoRegexSpacesRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sf := ctx.SourceFile
-
-		reportAndMaybeFix := func(reportNode *ast.Node, pattern, rawPattern string, rawPatternStart int, flags regexputil.RegexFlags) {
-			// Fast path: skip if raw source has no consecutive spaces. This mirrors
-			// ESLint's early-out — avoids false positives like RegExp(' \ ') where
-			// the parsed pattern has two adjacent spaces but the source doesn't.
-			if !doubleSpaceRe.MatchString(rawPattern) {
-				return
-			}
-
-			// Match ESLint's `try { regExpParser.parsePattern(...) } catch { return }`:
-			// skip any pattern that fails to parse under its flags.
-			if !regexputil.IsValidRegexPattern(pattern, flags) {
-				return
-			}
-
-			classRanges := collectClassRanges(pattern, flags)
-
-			matches := spacesPatternRe.FindAllStringSubmatchIndex(pattern, -1)
-			for _, m := range matches {
-				index := m[2]
-				length := m[3] - m[2]
-
-				if indexInAnyRange(index, classRanges) {
-					continue
-				}
-
-				msg := rule.RuleMessage{
-					Id:          "multipleSpaces",
-					Description: fmt.Sprintf("Spaces are hard to count. Use {%d}.", length),
-				}
-				if pattern == rawPattern {
-					fix := rule.RuleFixReplaceRange(
-						core.NewTextRange(rawPatternStart+index, rawPatternStart+index+length),
-						fmt.Sprintf(" {%d}", length),
-					)
-					ctx.ReportNodeWithFixes(reportNode, msg, fix)
-				} else {
-					ctx.ReportNode(reportNode, msg)
-				}
-				// Report only the first occurrence of consecutive spaces.
-				return
-			}
+		// Every reportable regex literal or RegExp("...") raw source contains at least two consecutive spaces.
+		if sf != nil && !strings.Contains(sf.Text(), "  ") {
+			return nil
+		}
+		mayCallRegExp := utils.SourceFileMayHaveIdentifier(sf, "RegExp")
+		mayHaveRegexLiteral := sf == nil || strings.IndexByte(sf.Text(), '/') >= 0
+		if !mayCallRegExp && !mayHaveRegexLiteral {
+			return nil
 		}
 
-		checkRegExpConstructor := func(callee *ast.Node, args *ast.NodeList, reportNode *ast.Node) {
-			callee = ast.SkipParentheses(callee)
-			if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "RegExp" {
-				return
-			}
-			if utils.IsShadowed(callee, "RegExp") {
-				return
-			}
-			if args == nil || len(args.Nodes) == 0 {
-				return
-			}
-
-			patternNode := args.Nodes[0]
-			if patternNode.Kind != ast.KindStringLiteral {
-				return
-			}
-			pattern := patternNode.AsStringLiteral().Text
-
-			patternRange := utils.TrimNodeTextRange(sf, patternNode)
-			rawFull := sf.Text()[patternRange.Pos():patternRange.End()]
-			if len(rawFull) < 2 {
-				return
-			}
-			rawPattern := rawFull[1 : len(rawFull)-1]
-			rawPatternStart := patternRange.Pos() + 1
-
-			flagsStr := ""
-			if len(args.Nodes) >= 2 {
-				flagsNode := args.Nodes[1]
-				if flagsNode.Kind != ast.KindStringLiteral {
-					// Flags cannot be determined — ESLint skips in this case.
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 3)
+		if mayHaveRegexLiteral {
+			listeners[ast.KindRegularExpressionLiteral] = func(node *ast.Node) {
+				text := node.Text()
+				if !strings.Contains(text, "  ") {
 					return
 				}
-				flagsStr = flagsNode.AsStringLiteral().Text
-			}
-
-			reportAndMaybeFix(reportNode, pattern, rawPattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
-		}
-
-		return rule.RuleListeners{
-			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
-				text := node.Text()
 				pattern, flagsStr := utils.ExtractRegexPatternAndFlags(text)
 				if pattern == "" {
 					return
 				}
 				nodeRange := utils.TrimNodeTextRange(sf, node)
 				rawPatternStart := nodeRange.Pos() + 1
-				reportAndMaybeFix(node, pattern, pattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				checkRegExpConstructor(call.Expression, call.Arguments, node)
-			},
-			ast.KindNewExpression: func(node *ast.Node) {
-				newExpr := node.AsNewExpression()
-				checkRegExpConstructor(newExpr.Expression, newExpr.Arguments, node)
-			},
+				reportAndMaybeFix(ruleCtx, node, pattern, pattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
+			}
 		}
+		if mayCallRegExp {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+				call := node.AsCallExpression()
+				checkRegExpConstructor(ruleCtx, sf, call.Expression, call.Arguments, node)
+			}
+			listeners[ast.KindNewExpression] = func(node *ast.Node) {
+				newExpr := node.AsNewExpression()
+				checkRegExpConstructor(ruleCtx, sf, newExpr.Expression, newExpr.Arguments, node)
+			}
+		}
+		return listeners
 	},
+}
+
+func reportAndMaybeFix(ctx rule.RuleContext, reportNode *ast.Node, pattern, rawPattern string, rawPatternStart int, flags regexputil.RegexFlags) {
+	// Fast path: skip if raw source has no consecutive spaces. This mirrors
+	// ESLint's early-out — avoids false positives like RegExp(' \ ') where
+	// the parsed pattern has two adjacent spaces but the source doesn't.
+	if !strings.Contains(rawPattern, "  ") {
+		return
+	}
+
+	// Match ESLint's `try { regExpParser.parsePattern(...) } catch { return }`:
+	// skip any pattern that fails to parse under its flags.
+	if !regexputil.IsValidRegexPattern(pattern, flags) {
+		return
+	}
+
+	classRanges := collectClassRanges(pattern, flags)
+
+	matches := spacesPatternRe.FindAllStringSubmatchIndex(pattern, -1)
+	for _, m := range matches {
+		index := m[2]
+		length := m[3] - m[2]
+
+		if indexInAnyRange(index, classRanges) {
+			continue
+		}
+
+		msg := rule.RuleMessage{
+			Id:          "multipleSpaces",
+			Description: fmt.Sprintf("Spaces are hard to count. Use {%d}.", length),
+		}
+		if pattern == rawPattern {
+			fix := rule.RuleFixReplaceRange(
+				core.NewTextRange(rawPatternStart+index, rawPatternStart+index+length),
+				fmt.Sprintf(" {%d}", length),
+			)
+			ctx.ReportNodeWithFixes(reportNode, msg, fix)
+		} else {
+			ctx.ReportNode(reportNode, msg)
+		}
+		// Report only the first occurrence of consecutive spaces.
+		return
+	}
+}
+
+func checkRegExpConstructor(ctx rule.RuleContext, sf *ast.SourceFile, callee *ast.Node, args *ast.NodeList, reportNode *ast.Node) {
+	callee = ast.SkipParentheses(callee)
+	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "RegExp" {
+		return
+	}
+	if utils.IsShadowed(callee, "RegExp") {
+		return
+	}
+	if args == nil || len(args.Nodes) == 0 {
+		return
+	}
+
+	patternNode := args.Nodes[0]
+	if patternNode.Kind != ast.KindStringLiteral {
+		return
+	}
+	pattern := patternNode.AsStringLiteral().Text
+
+	patternRange := utils.TrimNodeTextRange(sf, patternNode)
+	rawFull := sf.Text()[patternRange.Pos():patternRange.End()]
+	if len(rawFull) < 2 {
+		return
+	}
+	rawPattern := rawFull[1 : len(rawFull)-1]
+	rawPatternStart := patternRange.Pos() + 1
+
+	flagsStr := ""
+	if len(args.Nodes) >= 2 {
+		flagsNode := args.Nodes[1]
+		if flagsNode.Kind != ast.KindStringLiteral {
+			// Flags cannot be determined — ESLint skips in this case.
+			return
+		}
+		flagsStr = flagsNode.AsStringLiteral().Text
+	}
+
+	reportAndMaybeFix(ctx, reportNode, pattern, rawPattern, rawPatternStart, regexputil.ParseRegexFlags(flagsStr))
 }
 
 // collectClassRanges returns byte ranges [start, end) for every character class

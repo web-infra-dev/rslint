@@ -1,10 +1,15 @@
+// cspell:ignore oolean
 package no_extra_boolean_cast
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -338,6 +343,28 @@ func TestNoExtraBooleanCastRule(t *testing.T) {
 					{MessageId: "unexpectedCall", Line: 1, Column: 10},
 				},
 			},
+			// Unicode-escaped Boolean call must not be bypassed by pre-filter
+			{
+				Code:   `if (\u0042oolean(foo)) {}`,
+				Output: []string{`if (foo) {}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Line: 1, Column: 5},
+				},
+			},
+			{
+				Code:   `if (Boole\u{61}n(foo)) {}`,
+				Output: []string{`if (foo) {}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedCall", Line: 1, Column: 5},
+				},
+			},
+			// Negation separated by comment without Boolean in file
+			{
+				Code: `if (!/* keep */!foo) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedNegation", Line: 1, Column: 5},
+				},
+			},
 		},
 	)
 }
@@ -427,5 +454,68 @@ func TestNoExtraBooleanCastEditDemand(t *testing.T) {
 				t.Fatalf("diagnostic %d: autofix-only rule materialized suggestions", index)
 			}
 		}
+	}
+}
+
+func TestNoExtraBooleanCastPreFilter(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const x = foo(1) + bar(2);", core.ScriptKindTS)
+	if listeners := NoExtraBooleanCastRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("file without ! or Boolean returned %d listeners, want nil", len(listeners))
+	}
+
+	bangOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bang-only.ts",
+		PathKey:  "/bang-only.ts",
+	}, "if (!x) { foo(); }", core.ScriptKindTS)
+	listeners := NoExtraBooleanCastRule.Run(rule.RuleContext{SourceFile: bangOnly}, nil)
+	if listeners[ast.KindPrefixUnaryExpression] == nil {
+		t.Fatal("expected PrefixUnaryExpression listener when ! is present")
+	}
+	if listeners[ast.KindCallExpression] != nil {
+		t.Fatal("unexpected CallExpression listener when Boolean is absent")
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `if (\u0042oolean(x)) {}`, core.ScriptKindTS)
+	escListeners := NoExtraBooleanCastRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
+	if escListeners[ast.KindCallExpression] == nil {
+		t.Fatal("expected CallExpression listener for unicode-escaped Boolean")
+	}
+}
+
+func BenchmarkNoExtraBooleanCastTypicalFile(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function run(items: string[], ok: boolean) {\n")
+	sb.WriteString("  if (!ok) return;\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  helper(items[%d], compute(%d));\n", i, i)
+	}
+	sb.WriteString("}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-boolean.ts",
+		PathKey:  "/no-boolean.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoExtraBooleanCastRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			continue
+		}
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
 	}
 }

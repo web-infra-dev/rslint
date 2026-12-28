@@ -52,31 +52,29 @@ func parseOptions(options []any) Options {
 
 // getBooleanValue evaluates only ESTree Literal equivalents. Template literals
 // and identifiers are not logical identities in the upstream helper.
-func getBooleanValue(node *ast.Node) *bool {
+func getBooleanValue(node *ast.Node) (bool, bool) {
 	if node == nil {
-		return nil
+		return false, false
 	}
-	var value bool
 	switch node.Kind {
 	case ast.KindTrueKeyword, ast.KindRegularExpressionLiteral:
-		value = true
+		return true, true
 	case ast.KindFalseKeyword, ast.KindNullKeyword:
-		value = false
+		return false, true
 	case ast.KindNumericLiteral:
 		number, ok := ecmascript.StringToNumber(node.Text())
 		if !ok {
-			return nil
+			return false, false
 		}
-		value = number != 0
+		return number != 0, true
 	case ast.KindBigIntLiteral:
-		value = utils.NormalizeBigIntLiteral(node.Text()) != "0"
+		return utils.NormalizeBigIntLiteral(node.Text()) != "0", true
 	case ast.KindStringLiteral:
 		// ts-go stores cooked text without the source quotes.
-		value = len(node.Text()) != 0
+		return len(node.Text()) != 0, true
 	default:
-		return nil
+		return false, false
 	}
-	return &value
 }
 
 // isLogicalIdentity checks if a node is a logical identity element
@@ -86,14 +84,14 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 	}
 
 	// Check literals
-	boolVal := getBooleanValue(node)
-	if boolVal != nil {
-		if operator == ast.KindBarBarToken && *boolVal {
+	if boolVal, ok := getBooleanValue(node); ok {
+		if operator == ast.KindBarBarToken && boolVal {
 			return true
 		}
-		if operator == ast.KindAmpersandAmpersandToken && !*boolVal {
+		if operator == ast.KindAmpersandAmpersandToken && !boolVal {
 			return true
 		}
+		return false
 	}
 
 	// void operator is identity for &&
@@ -107,9 +105,10 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 		if paren != nil && paren.Expression != nil {
 			return isLogicalIdentity(paren.Expression, operator)
 		}
+		return false
 	}
 
-	// Logical expressions with same operator
+	// Logical expressions with same operator and logical assignments
 	if node.Kind == ast.KindBinaryExpression {
 		binary := node.AsBinaryExpression()
 		if binary != nil && binary.OperatorToken != nil {
@@ -117,16 +116,7 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 			if nodeOp == operator && (nodeOp == ast.KindBarBarToken || nodeOp == ast.KindAmpersandAmpersandToken) {
 				return isLogicalIdentity(binary.Left, operator) || isLogicalIdentity(binary.Right, operator)
 			}
-		}
-	}
-
-	// Assignment expressions
-	if node.Kind == ast.KindBinaryExpression {
-		binary := node.AsBinaryExpression()
-		if binary != nil && binary.OperatorToken != nil {
-			nodeOp := binary.OperatorToken.Kind
 			if nodeOp == ast.KindBarBarEqualsToken || nodeOp == ast.KindAmpersandAmpersandEqualsToken {
-				// Extract the base operator (|| or &&)
 				var baseOp ast.Kind
 				if nodeOp == ast.KindBarBarEqualsToken {
 					baseOp = ast.KindBarBarToken
@@ -350,13 +340,15 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 
 		// Logical operators (&&, ||, ??)
 		switch operator {
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			isLeftConstant := isConstant(ctx, binary.Left, inBooleanPosition)
-			isRightConstant := isConstant(ctx, binary.Right, inBooleanPosition)
-			isLeftShortCircuit := isLeftConstant && isLogicalIdentity(binary.Left, operator)
-			isRightShortCircuit := inBooleanPosition && isRightConstant && isLogicalIdentity(binary.Right, operator)
-
-			return (isLeftConstant && isRightConstant) || isLeftShortCircuit || isRightShortCircuit
+		case ast.KindQuestionQuestionToken:
+			// isLogicalIdentity is always false for ??, so both operands must be constant.
+			return isConstant(ctx, binary.Left, inBooleanPosition) && isConstant(ctx, binary.Right, inBooleanPosition)
+		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+			if isConstant(ctx, binary.Left, inBooleanPosition) {
+				return isLogicalIdentity(binary.Left, operator) || isConstant(ctx, binary.Right, inBooleanPosition)
+			}
+			// In boolean position, any logical identity for && / || is also constant.
+			return inBooleanPosition && isLogicalIdentity(binary.Right, operator)
 		}
 
 		// Comparison operators - both sides must be constant
@@ -435,35 +427,6 @@ func isReferenceToGlobal(ctx *rule.RuleContext, node *ast.Node) bool {
 	return !utils.IsShadowed(node, node.Text())
 }
 
-// isWhileTrueLoop checks if a loop is a `while (true)` loop
-func isWhileTrueLoop(node *ast.Node) bool {
-	if node == nil || node.Kind != ast.KindWhileStatement {
-		return false
-	}
-
-	whileStmt := node.AsWhileStatement()
-	if whileStmt == nil || whileStmt.Expression == nil {
-		return false
-	}
-
-	// Check if the condition is literally `true`
-	if whileStmt.Expression.Kind == ast.KindTrueKeyword {
-		return true
-	}
-
-	// Check for parenthesized true: (true), ((true)), etc.
-	expr := whileStmt.Expression
-	for expr.Kind == ast.KindParenthesizedExpression {
-		paren := expr.AsParenthesizedExpression()
-		if paren == nil || paren.Expression == nil {
-			return false
-		}
-		expr = paren.Expression
-	}
-
-	return expr.Kind == ast.KindTrueKeyword
-}
-
 // containsYield checks if a node contains a yield expression (not inside nested functions)
 func containsYield(node *ast.Node) bool {
 	if node == nil {
@@ -501,22 +464,10 @@ func containsYield(node *ast.Node) bool {
 	return found
 }
 
-// shouldCheckLoop determines if a loop should be checked based on options
-func shouldCheckLoop(node *ast.Node, opts Options) bool {
-	if opts.CheckLoops == "none" {
-		return false
-	}
-
-	if opts.CheckLoops == "allExceptWhileTrue" {
-		// Allow while (true) loops
-		if isWhileTrueLoop(node) {
-			return false
-		}
-	}
-
-	// Yields encountered after a loop is tracked clear it upstream. A for
-	// initializer runs before its test is re-tracked and must be excluded.
-	// Checking the entire loop body also catches yields in nested loop headers.
+// loopContainsYield reports whether a loop's condition, incrementor, or body
+// contains a yield expression belonging to the enclosing generator. A for
+// initializer runs before its test is re-tracked and must be excluded.
+func loopContainsYield(node *ast.Node) bool {
 	var body, condition, incrementor *ast.Node
 	switch node.Kind {
 	case ast.KindWhileStatement:
@@ -528,12 +479,10 @@ func shouldCheckLoop(node *ast.Node, opts Options) bool {
 	case ast.KindForStatement:
 		stmt := node.AsForStatement()
 		body, condition, incrementor = stmt.Statement, stmt.Condition, stmt.Incrementor
-	}
-	if containsYield(body) || containsYield(condition) || containsYield(incrementor) {
+	default:
 		return false
 	}
-
-	return true
+	return containsYield(condition) || containsYield(incrementor) || containsYield(body)
 }
 
 // getTestExpression returns the condition/test expression for a statement
@@ -573,28 +522,6 @@ func getTestExpression(node *ast.Node) *ast.Node {
 	return nil
 }
 
-// checkCondition reports if a condition is constant
-func checkCondition(ctx *rule.RuleContext, node *ast.Node, opts Options) {
-	testExpr := getTestExpression(node)
-	if testExpr == nil {
-		return
-	}
-	testExpr = ast.SkipParentheses(testExpr)
-
-	// For loops, check if we should skip based on options
-	switch node.Kind {
-	case ast.KindWhileStatement, ast.KindDoStatement, ast.KindForStatement:
-		if !shouldCheckLoop(node, opts) {
-			return
-		}
-	}
-
-	// Check if the test expression is constant
-	if isConstant(ctx, testExpr, true) {
-		ctx.ReportNode(testExpr, buildUnexpectedMessage())
-	}
-}
-
 // NoConstantConditionRule disallows constant expressions in conditions
 var NoConstantConditionRule = rule.Rule{
 	Name:   "no-constant-condition",
@@ -602,31 +529,63 @@ var NoConstantConditionRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
+		var yieldChecked, fileMayHaveYield bool
+		checkBranch := func(node *ast.Node) {
+			testExpr := getTestExpression(node)
+			if testExpr == nil {
+				return
+			}
+			testExpr = ast.SkipParentheses(testExpr)
+			if isConstant(&ctx, testExpr, true) {
+				ctx.ReportNode(testExpr, buildUnexpectedMessage())
+			}
+		}
+
+		if opts.CheckLoops == "none" {
+			return rule.RuleListeners{
+				ast.KindIfStatement:           checkBranch,
+				ast.KindConditionalExpression: checkBranch,
+			}
+		}
+
+		checkLoop := func(node *ast.Node) {
+			testExpr := getTestExpression(node)
+			if testExpr == nil {
+				return
+			}
+			testExpr = ast.SkipParentheses(testExpr)
+
+			// Skip `while (true)` under the default `allExceptWhileTrue` option
+			// before evaluating isConstant or walking the loop body.
+			if opts.CheckLoops == "allExceptWhileTrue" &&
+				node.Kind == ast.KindWhileStatement &&
+				testExpr.Kind == ast.KindTrueKeyword {
+				return
+			}
+
+			// Evaluate the condition BEFORE scanning the loop body for yield:
+			// non-constant loop tests never report, avoiding O(D * body_size) walks.
+			if !isConstant(&ctx, testExpr, true) {
+				return
+			}
+
+			if !yieldChecked {
+				fileMayHaveYield = utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "yield")
+				yieldChecked = true
+			}
+			if fileMayHaveYield && loopContainsYield(node) {
+				return
+			}
+
+			ctx.ReportNode(testExpr, buildUnexpectedMessage())
+		}
+
 		return rule.RuleListeners{
-			// Check if statements
-			ast.KindIfStatement: func(node *ast.Node) {
-				checkCondition(&ctx, node, opts)
-			},
-
-			// Check conditional expressions (ternary)
-			ast.KindConditionalExpression: func(node *ast.Node) {
-				checkCondition(&ctx, node, opts)
-			},
-
-			// Check while loops
-			ast.KindWhileStatement: func(node *ast.Node) {
-				checkCondition(&ctx, node, opts)
-			},
-
-			// Check do-while loops
-			ast.KindDoStatement: func(node *ast.Node) {
-				checkCondition(&ctx, node, opts)
-			},
-
-			// Check for loops
-			ast.KindForStatement: func(node *ast.Node) {
-				checkCondition(&ctx, node, opts)
-			},
+			ast.KindIfStatement:           checkBranch,
+			ast.KindConditionalExpression: checkBranch,
+			ast.KindWhileStatement:        checkLoop,
+			ast.KindDoStatement:           checkLoop,
+			ast.KindForStatement:          checkLoop,
 		}
 	},
 }

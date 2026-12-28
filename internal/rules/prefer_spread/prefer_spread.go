@@ -11,20 +11,27 @@ var PreferSpreadRule = rule.Rule{
 	Name:   "prefer-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		// IsSpecificMemberAccess(..., "", "apply") matches identifiers, string
+		// literals, and no-substitution template literals; SourceFileMayHaveIdentifier
+		// soundly covers verbatim and escaped forms.
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "apply") {
+			return nil
+		}
+
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-
-				callee := ast.SkipParentheses(call.Expression)
-				if !utils.IsSpecificMemberAccess(callee, "", "apply") {
-					return
-				}
-
 				if call.Arguments == nil {
 					return
 				}
 				args := call.Arguments.Nodes
 				if len(args) != 2 {
+					return
+				}
+
+				callee := ast.SkipParentheses(call.Expression)
+				if !utils.IsSpecificMemberAccess(callee, "", "apply") {
 					return
 				}
 				// Match ESLint: ESTree has no ParenthesizedExpression node, so
@@ -57,11 +64,11 @@ var PreferSpreadRule = rule.Rule{
 				}
 
 				thisArg := args[0]
-				if !isValidThisArg(ctx.SourceFile, expectedThis, thisArg) {
+				if !isValidThisArg(ruleCtx.SourceFile, expectedThis, thisArg) {
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "preferSpread",
 					Description: "Use the spread operator instead of '.apply()'.",
 				})

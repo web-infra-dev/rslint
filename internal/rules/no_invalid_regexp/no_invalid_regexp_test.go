@@ -2,10 +2,17 @@
 package no_invalid_regexp
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -597,6 +604,19 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 					{MessageId: "regexMessage", Line: 1, Column: 31},
 				},
 			},
+			// Unicode-escaped RegExp identifier must not be bypassed by pre-filter
+			{
+				Code: `\u0052egExp('[');`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "regexMessage", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `new Reg\u{45}xp('[');`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "regexMessage", Line: 1, Column: 1},
+				},
+			},
 		},
 	)
 }
@@ -655,5 +675,59 @@ func TestValidatePatternUnknownFlagsShortCircuitAndDedup(t *testing.T) {
 				t.Fatalf("unexpected error: %q", got)
 			}
 		})
+	}
+}
+
+func TestNoInvalidRegexpPreFilter(t *testing.T) {
+	noRegExp := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const x = foo(1, 2); const m = new Map();", core.ScriptKindTS)
+	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{SourceFile: noRegExp}, nil); listeners != nil {
+		t.Fatalf("file without RegExp returned %d listeners, want nil", len(listeners))
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `\u0052egExp('[');`, core.ScriptKindTS)
+	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) != 2 {
+		t.Fatalf("file with escaped RegExp returned %d listeners, want 2", len(listeners))
+	}
+}
+
+func BenchmarkNoInvalidRegexpTypicalFile(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function run(items: string[]) {\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
+	}
+	sb.WriteString("}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regexp.ts",
+		PathKey:  "/no-regexp.ts",
+	}, sb.String(), core.ScriptKindTS)
+	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
+		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoInvalidRegexpRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			continue
+		}
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
 	}
 }

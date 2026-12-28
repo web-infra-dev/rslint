@@ -130,56 +130,59 @@ func isGlobalBuiltin(ctx *rule.RuleContext, node *ast.Node) bool {
 	return !utils.IsShadowed(node, name)
 }
 
-// getBooleanValue returns the boolean value of a literal, or nil if unknown
-func getBooleanValue(node *ast.Node) *bool {
+// getBooleanValue returns the boolean value of a literal, or (_, false) if unknown.
+func getBooleanValue(node *ast.Node) (bool, bool) {
 	if node == nil {
-		return nil
+		return false, false
 	}
 	switch node.Kind {
 	case ast.KindTrueKeyword:
-		t := true
-		return &t
-	case ast.KindFalseKeyword:
-		f := false
-		return &f
-	case ast.KindNullKeyword:
-		f := false
-		return &f
+		return true, true
+	case ast.KindFalseKeyword, ast.KindNullKeyword:
+		return false, true
 	case ast.KindNumericLiteral:
 		text := node.Text()
 		if text == "0" || text == "0.0" || text == "-0" {
-			f := false
-			return &f
+			return false, true
 		}
-		t := true
-		return &t
+		return true, true
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		// node.Text() returns the parsed value without quotes/backticks
-		text := node.Text()
-		if len(text) == 0 {
-			f := false
-			return &f
-		}
-		t := true
-		return &t
+		return len(node.Text()) != 0, true
 	}
-	return nil
+	return false, false
 }
 
-// isLogicalIdentity checks if a node is a logical identity element for the given operator
-func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
+const (
+	memoConstBoolKnown uint8 = 1 << iota
+	memoConstBoolVal
+	memoConstNonBoolKnown
+	memoConstNonBoolVal
+	memoIdentKnown
+	memoIdentVal
+)
+
+// ruleState holds per-file memoization for logical BinaryExpression nodes so
+// long && / || / ?? chains evaluate in O(N) instead of O(N^2).
+type ruleState struct {
+	ctx  *rule.RuleContext
+	memo map[*ast.Node]uint8
+}
+
+// isLogicalIdentity checks if a node is a logical identity element for the given operator.
+func (s *ruleState) isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 	if node == nil {
 		return false
 	}
 
-	boolVal := getBooleanValue(node)
-	if boolVal != nil {
-		if operator == ast.KindBarBarToken && *boolVal {
+	if boolVal, ok := getBooleanValue(node); ok {
+		if operator == ast.KindBarBarToken && boolVal {
 			return true
 		}
-		if operator == ast.KindAmpersandAmpersandToken && !*boolVal {
+		if operator == ast.KindAmpersandAmpersandToken && !boolVal {
 			return true
 		}
+		return false
 	}
 
 	// For ||, always-truthy values are identity
@@ -203,8 +206,9 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 	if node.Kind == ast.KindParenthesizedExpression {
 		paren := node.AsParenthesizedExpression()
 		if paren != nil && paren.Expression != nil {
-			return isLogicalIdentity(paren.Expression, operator)
+			return s.isLogicalIdentity(paren.Expression, operator)
 		}
+		return false
 	}
 
 	if node.Kind == ast.KindBinaryExpression {
@@ -213,7 +217,23 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 			nodeOp := binary.OperatorToken.Kind
 			// Logical expressions with same operator
 			if nodeOp == operator && (nodeOp == ast.KindBarBarToken || nodeOp == ast.KindAmpersandAmpersandToken) {
-				return isLogicalIdentity(binary.Left, operator) || isLogicalIdentity(binary.Right, operator)
+				if s.memo != nil {
+					if entry := s.memo[node]; entry&memoIdentKnown != 0 {
+						return entry&memoIdentVal != 0
+					}
+				}
+				// Evaluate Right first so left-associative chains like `a || b || true`
+				// hit a trailing identity without walking the entire left spine.
+				res := s.isLogicalIdentity(binary.Right, operator) || s.isLogicalIdentity(binary.Left, operator)
+				if s.memo == nil {
+					s.memo = make(map[*ast.Node]uint8)
+				}
+				entry := s.memo[node] | memoIdentKnown
+				if res {
+					entry |= memoIdentVal
+				}
+				s.memo[node] = entry
+				return res
 			}
 			// Logical assignment operators
 			if nodeOp == ast.KindBarBarEqualsToken || nodeOp == ast.KindAmpersandAmpersandEqualsToken {
@@ -223,7 +243,7 @@ func isLogicalIdentity(node *ast.Node, operator ast.Kind) bool {
 				} else {
 					baseOp = ast.KindAmpersandAmpersandToken
 				}
-				return operator == baseOp && isLogicalIdentity(binary.Right, operator)
+				return operator == baseOp && s.isLogicalIdentity(binary.Right, operator)
 			}
 		}
 	}
@@ -254,7 +274,7 @@ func nonOptionalIdentifierCallee(node *ast.Node) (*ast.CallExpression, *ast.Node
 
 // isConstant checks if a node represents a constant value.
 // inBooleanPosition indicates whether the value is used in a boolean context (e.g., left side of && or ||).
-func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) bool {
+func (s *ruleState) isConstant(node *ast.Node, inBooleanPosition bool) bool {
 	if node == nil {
 		return false
 	}
@@ -266,7 +286,7 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 		return true
 
 	case ast.KindIdentifier:
-		return node.Text() == "undefined" && isGlobalBuiltin(ctx, node)
+		return node.Text() == "undefined" && isGlobalBuiltin(s.ctx, node)
 
 	case ast.KindArrowFunction, ast.KindFunctionExpression,
 		ast.KindClassExpression, ast.KindObjectLiteralExpression:
@@ -285,13 +305,13 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 				if elem.Kind == ast.KindSpreadElement {
 					spread := elem.AsSpreadElement()
 					if spread != nil && spread.Expression != nil {
-						if !isConstant(ctx, spread.Expression, false) {
+						if !s.isConstant(spread.Expression, false) {
 							return false
 						}
 					}
 					continue
 				}
-				if !isConstant(ctx, elem, false) {
+				if !s.isConstant(elem, false) {
 					return false
 				}
 			}
@@ -325,7 +345,7 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 				if span.Kind == ast.KindTemplateSpan {
 					templateSpan := span.AsTemplateSpan()
 					if templateSpan != nil && templateSpan.Expression != nil {
-						if !isConstant(ctx, templateSpan.Expression, false) {
+						if !s.isConstant(templateSpan.Expression, false) {
 							return false
 						}
 					}
@@ -343,14 +363,14 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 		}
 		typeofExpr := node.AsTypeOfExpression()
 		if typeofExpr != nil && typeofExpr.Expression != nil {
-			return isConstant(ctx, typeofExpr.Expression, false)
+			return s.isConstant(typeofExpr.Expression, false)
 		}
 		return false
 
 	case ast.KindDeleteExpression:
 		deleteExpr := node.AsDeleteExpression()
 		if deleteExpr != nil && deleteExpr.Expression != nil {
-			return isConstant(ctx, deleteExpr.Expression, false)
+			return s.isConstant(deleteExpr.Expression, false)
 		}
 		return false
 
@@ -361,9 +381,9 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 		}
 		switch prefix.Operator {
 		case ast.KindExclamationToken:
-			return isConstant(ctx, prefix.Operand, true)
+			return s.isConstant(prefix.Operand, true)
 		case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken:
-			return isConstant(ctx, prefix.Operand, false)
+			return s.isConstant(prefix.Operand, false)
 		case ast.KindPlusPlusToken, ast.KindMinusMinusToken:
 			// Prefix ++ / -- modify a variable, not constant
 			return false
@@ -378,7 +398,7 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 	case ast.KindParenthesizedExpression:
 		paren := node.AsParenthesizedExpression()
 		if paren != nil && paren.Expression != nil {
-			return isConstant(ctx, paren.Expression, inBooleanPosition)
+			return s.isConstant(paren.Expression, inBooleanPosition)
 		}
 
 	case ast.KindBinaryExpression:
@@ -388,14 +408,9 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 		}
 		op := binary.OperatorToken.Kind
 
-		// Comma operator (sequence expression): constant if last (right) is constant
-		if op == ast.KindCommaToken {
-			return isConstant(ctx, binary.Right, inBooleanPosition)
-		}
-
-		// Simple assignment: constant if right side is constant
-		if op == ast.KindEqualsToken {
-			return isConstant(ctx, binary.Right, inBooleanPosition)
+		// Comma operator / simple assignment: constant if right side is constant
+		if op == ast.KindCommaToken || op == ast.KindEqualsToken {
+			return s.isConstant(binary.Right, inBooleanPosition)
 		}
 
 		// Logical assignment (||=, &&=)
@@ -409,7 +424,7 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 			} else {
 				baseOp = ast.KindAmpersandAmpersandToken
 			}
-			return isLogicalIdentity(binary.Right, baseOp)
+			return s.isLogicalIdentity(binary.Right, baseOp)
 		}
 
 		// Other compound/logical assignments
@@ -417,19 +432,42 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 			return false
 		}
 
-		// Logical operators (&&, ||, ??)
+		// Logical operators (&&, ||, ??): memoize per node to prevent O(N^2) on chains.
 		switch op {
 		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			isLeftConstant := isConstant(ctx, binary.Left, inBooleanPosition)
-			isRightConstant := isConstant(ctx, binary.Right, inBooleanPosition)
-			isLeftShortCircuit := isLeftConstant && isLogicalIdentity(binary.Left, op)
-			isRightShortCircuit := inBooleanPosition && isRightConstant && isLogicalIdentity(binary.Right, op)
-			return (isLeftConstant && isRightConstant) || isLeftShortCircuit || isRightShortCircuit
+			knownBit, valBit := memoConstNonBoolKnown, memoConstNonBoolVal
+			if inBooleanPosition {
+				knownBit, valBit = memoConstBoolKnown, memoConstBoolVal
+			}
+			if s.memo != nil {
+				if entry := s.memo[node]; entry&knownBit != 0 {
+					return entry&valBit != 0
+				}
+			}
+			var res bool
+			if op == ast.KindQuestionQuestionToken {
+				// isLogicalIdentity is always false for ??.
+				res = s.isConstant(binary.Left, inBooleanPosition) && s.isConstant(binary.Right, inBooleanPosition)
+			} else if s.isConstant(binary.Left, inBooleanPosition) {
+				res = s.isLogicalIdentity(binary.Left, op) || s.isConstant(binary.Right, inBooleanPosition)
+			} else {
+				// In boolean position, any logical identity for && / || is also constant.
+				res = inBooleanPosition && s.isLogicalIdentity(binary.Right, op)
+			}
+			if s.memo == nil {
+				s.memo = make(map[*ast.Node]uint8)
+			}
+			entry := s.memo[node] | knownBit
+			if res {
+				entry |= valBit
+			}
+			s.memo[node] = entry
+			return res
 		}
 
 		// Arithmetic / comparison / bitwise operators (both sides must be constant)
 		if isNumericOrStringBinaryOperator(op) {
-			return isConstant(ctx, binary.Left, false) && isConstant(ctx, binary.Right, false)
+			return s.isConstant(binary.Left, false) && s.isConstant(binary.Right, false)
 		}
 
 		// Comparison operators
@@ -439,7 +477,7 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 			ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
 			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
 			ast.KindInstanceOfKeyword:
-			return isConstant(ctx, binary.Left, false) && isConstant(ctx, binary.Right, false)
+			return s.isConstant(binary.Left, false) && s.isConstant(binary.Right, false)
 		case ast.KindInKeyword:
 			return false
 		}
@@ -447,25 +485,25 @@ func isConstant(ctx *rule.RuleContext, node *ast.Node, inBooleanPosition bool) b
 	case ast.KindSpreadElement:
 		spread := node.AsSpreadElement()
 		if spread != nil && spread.Expression != nil {
-			return isConstant(ctx, spread.Expression, inBooleanPosition)
+			return s.isConstant(spread.Expression, inBooleanPosition)
 		}
 
 	case ast.KindCallExpression:
 		callExpr, callee, ok := nonOptionalIdentifierCallee(node)
-		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(s.ctx, callee) {
 			return false
 		}
 		if callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
 			return true
 		}
-		return isConstant(ctx, callExpr.Arguments.Nodes[0], true)
+		return s.isConstant(callExpr.Arguments.Nodes[0], true)
 	}
 
 	return false
 }
 
 // isStaticBoolean checks if a node is a static (unchanging) boolean value
-func isStaticBoolean(ctx *rule.RuleContext, node *ast.Node) bool {
+func (s *ruleState) isStaticBoolean(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -475,21 +513,21 @@ func isStaticBoolean(ctx *rule.RuleContext, node *ast.Node) bool {
 		return true
 	case ast.KindParenthesizedExpression:
 		paren := node.AsParenthesizedExpression()
-		return paren != nil && isStaticBoolean(ctx, paren.Expression)
+		return paren != nil && s.isStaticBoolean(paren.Expression)
 	case ast.KindPrefixUnaryExpression:
 		prefix := node.AsPrefixUnaryExpression()
 		if prefix != nil && prefix.Operator == ast.KindExclamationToken {
-			return isConstant(ctx, prefix.Operand, true)
+			return s.isConstant(prefix.Operand, true)
 		}
 	case ast.KindCallExpression:
 		call, callee, ok := nonOptionalIdentifierCallee(node)
-		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(s.ctx, callee) {
 			return false
 		}
 		if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 			return true
 		}
-		return isConstant(ctx, call.Arguments.Nodes[0], true)
+		return s.isConstant(call.Arguments.Nodes[0], true)
 	}
 	return false
 }
@@ -661,7 +699,7 @@ func hasConstantNullishness(ctx *rule.RuleContext, node *ast.Node, nonNullish bo
 
 // hasConstantLooseBooleanComparison checks if a value always gives the same result
 // when compared loosely (==) to a boolean value.
-func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bool {
+func (s *ruleState) hasConstantLooseBooleanComparison(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -704,7 +742,7 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 			return false
 		}
 		if prefix.Operator == ast.KindExclamationToken {
-			return isConstant(ctx, prefix.Operand, true)
+			return s.isConstant(prefix.Operand, true)
 		}
 		// +, -, ~, ++, -- : we won't try to reason about these
 		return false
@@ -718,11 +756,11 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 		return true
 
 	case ast.KindIdentifier:
-		return node.Text() == "undefined" && isGlobalBuiltin(ctx, node)
+		return node.Text() == "undefined" && isGlobalBuiltin(s.ctx, node)
 
 	case ast.KindParenthesizedExpression:
 		paren := node.AsParenthesizedExpression()
-		return paren != nil && hasConstantLooseBooleanComparison(ctx, paren.Expression)
+		return paren != nil && s.hasConstantLooseBooleanComparison(paren.Expression)
 
 	case ast.KindTemplateExpression:
 		// Template with expressions: result varies depending on expressions
@@ -730,13 +768,13 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 
 	case ast.KindCallExpression:
 		call, callee, ok := nonOptionalIdentifierCallee(node)
-		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(ctx, callee) {
+		if !ok || callee.Text() != "Boolean" || !isGlobalBuiltin(s.ctx, callee) {
 			return false
 		}
 		if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 			return true
 		}
-		return isConstant(ctx, call.Arguments.Nodes[0], true)
+		return s.isConstant(call.Arguments.Nodes[0], true)
 
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
@@ -745,10 +783,10 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 		}
 		op := binary.OperatorToken.Kind
 		if op == ast.KindCommaToken {
-			return hasConstantLooseBooleanComparison(ctx, binary.Right)
+			return s.hasConstantLooseBooleanComparison(binary.Right)
 		}
 		if op == ast.KindEqualsToken {
-			return hasConstantLooseBooleanComparison(ctx, binary.Right)
+			return s.hasConstantLooseBooleanComparison(binary.Right)
 		}
 	}
 
@@ -757,7 +795,7 @@ func hasConstantLooseBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bo
 
 // hasConstantStrictBooleanComparison checks if a value always gives the same result
 // when strictly compared (===) to a boolean value.
-func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) bool {
+func (s *ruleState) hasConstantStrictBooleanComparison(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -781,7 +819,7 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 		return true // strings are not booleans
 
 	case ast.KindIdentifier:
-		return node.Text() == "undefined" && isGlobalBuiltin(ctx, node)
+		return node.Text() == "undefined" && isGlobalBuiltin(s.ctx, node)
 
 	case ast.KindVoidExpression:
 		return true // undefined is not boolean
@@ -798,7 +836,7 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 			return false
 		}
 		if prefix.Operator == ast.KindExclamationToken {
-			return isConstant(ctx, prefix.Operand, true)
+			return s.isConstant(prefix.Operand, true)
 		}
 		// +, -, ~: return numbers (not booleans)
 		// ++, --: return numbers (not booleans)
@@ -809,7 +847,7 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 
 	case ast.KindParenthesizedExpression:
 		paren := node.AsParenthesizedExpression()
-		return paren != nil && hasConstantStrictBooleanComparison(ctx, paren.Expression)
+		return paren != nil && s.hasConstantStrictBooleanComparison(paren.Expression)
 
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
@@ -825,12 +863,12 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 
 		// Comma: check last
 		if op == ast.KindCommaToken {
-			return hasConstantStrictBooleanComparison(ctx, binary.Right)
+			return s.hasConstantStrictBooleanComparison(binary.Right)
 		}
 
 		// Assignment =: check right
 		if op == ast.KindEqualsToken {
-			return hasConstantStrictBooleanComparison(ctx, binary.Right)
+			return s.hasConstantStrictBooleanComparison(binary.Right)
 		}
 
 		// Logical assignment: can't determine
@@ -851,16 +889,16 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 		switch callee.Text() {
 		case "String", "Number", "Symbol", "BigInt":
 			// Always return non-boolean types
-			return isGlobalBuiltin(ctx, callee)
+			return isGlobalBuiltin(s.ctx, callee)
 		case "Boolean":
 			// Boolean() returns a boolean — constant only if argument is constant
-			if !isGlobalBuiltin(ctx, callee) {
+			if !isGlobalBuiltin(s.ctx, callee) {
 				return false
 			}
 			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 				return true
 			}
-			return isConstant(ctx, call.Arguments.Nodes[0], true)
+			return s.isConstant(call.Arguments.Nodes[0], true)
 		}
 	}
 
@@ -869,16 +907,16 @@ func hasConstantStrictBooleanComparison(ctx *rule.RuleContext, node *ast.Node) b
 
 // findBinaryExpressionConstantOperand checks if operand `a` being a specific type (null/boolean)
 // makes the comparison with operand `b` always constant. Returns `b` if constant, nil otherwise.
-func findBinaryExpressionConstantOperand(ctx *rule.RuleContext, a, b *ast.Node, operator ast.Kind) *ast.Node {
+func (s *ruleState) findBinaryExpressionConstantOperand(a, b *ast.Node, operator ast.Kind) *ast.Node {
 	switch operator {
 	case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken:
-		if (isNullOrUndefined(ctx, a) && hasConstantNullishness(ctx, b, false)) ||
-			(isStaticBoolean(ctx, a) && hasConstantLooseBooleanComparison(ctx, b)) {
+		if (isNullOrUndefined(s.ctx, a) && hasConstantNullishness(s.ctx, b, false)) ||
+			(s.isStaticBoolean(a) && s.hasConstantLooseBooleanComparison(b)) {
 			return b
 		}
 	case ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-		if (isNullOrUndefined(ctx, a) && hasConstantNullishness(ctx, b, false)) ||
-			(isStaticBoolean(ctx, a) && hasConstantStrictBooleanComparison(ctx, b)) {
+		if (isNullOrUndefined(s.ctx, a) && hasConstantNullishness(s.ctx, b, false)) ||
+			(s.isStaticBoolean(a) && s.hasConstantStrictBooleanComparison(b)) {
 			return b
 		}
 	}
@@ -910,15 +948,6 @@ func isStaticLiteral(ctx *rule.RuleContext, node *ast.Node) bool {
 	return utils.IsESTreeLiteralKind(node.Kind)
 }
 
-func isRelationalOperator(op ast.Kind) bool {
-	switch op {
-	case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken:
-		return true
-	}
-	return false
-}
-
 // NoConstantBinaryExpressionRule detects constant binary expressions
 var NoConstantBinaryExpressionRule = rule.Rule{
 	Name:   "no-constant-binary-expression",
@@ -931,6 +960,8 @@ var NoConstantBinaryExpressionRule = rule.Rule{
 			}
 		}
 
+		state := ruleState{ctx: &ctx}
+
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				binary := node.AsBinaryExpression()
@@ -939,60 +970,56 @@ var NoConstantBinaryExpressionRule = rule.Rule{
 				}
 
 				operator := binary.OperatorToken.Kind
-				operatorText := scanner.TokenToString(operator)
-				// Like ESLint, report the operand that makes the expression
-				// constant. ESTree has no parentheses, so skip them.
-				left := ast.SkipParentheses(binary.Left)
-				right := ast.SkipParentheses(binary.Right)
-
-				// 1. Logical operators: && and ||
-				if operator == ast.KindAmpersandAmpersandToken || operator == ast.KindBarBarToken {
-					if isConstant(&ctx, binary.Left, true) {
-						ctx.ReportNode(left, buildConstantShortCircuitMessage("truthiness", operatorText))
-					}
-					return
-				}
-
-				// 2. Nullish coalescing: ??
-				if operator == ast.KindQuestionQuestionToken {
-					if hasConstantNullishness(&ctx, binary.Left, false) {
-						ctx.ReportNode(left, buildConstantShortCircuitMessage("nullishness", operatorText))
-					}
-					return
-				}
-
-				// 3. Relational operators, only with checkRelationalComparisons
-				if isRelationalOperator(operator) {
-					if checkRelationalComparisons && isStaticLiteral(&ctx, binary.Left) && isStaticLiteral(&ctx, binary.Right) {
-						ctx.ReportNode(node, buildConstantRelationalComparisonMessage(operatorText))
-					}
-					return
-				}
-
-				// 4. Equality operators
 				switch operator {
+				case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+					// 1. Logical operators: && and ||
+					if state.isConstant(binary.Left, true) {
+						ctx.ReportNode(
+							ast.SkipParentheses(binary.Left),
+							buildConstantShortCircuitMessage("truthiness", scanner.TokenToString(operator)),
+						)
+					}
+
+				case ast.KindQuestionQuestionToken:
+					// 2. Nullish coalescing: ??
+					if hasConstantNullishness(&ctx, binary.Left, false) {
+						ctx.ReportNode(
+							ast.SkipParentheses(binary.Left),
+							buildConstantShortCircuitMessage("nullishness", scanner.TokenToString(operator)),
+						)
+					}
+
+				case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+					ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken:
+					// 3. Relational operators, only with checkRelationalComparisons
+					if checkRelationalComparisons && isStaticLiteral(&ctx, binary.Left) && isStaticLiteral(&ctx, binary.Right) {
+						ctx.ReportNode(node, buildConstantRelationalComparisonMessage(scanner.TokenToString(operator)))
+					}
+
 				case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
 					ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-
-					// Check constantBinaryOperand FIRST (in both directions)
-					rightConstant := findBinaryExpressionConstantOperand(&ctx, binary.Left, binary.Right, operator)
-					leftConstant := findBinaryExpressionConstantOperand(&ctx, binary.Right, binary.Left, operator)
-
-					if rightConstant != nil {
-						ctx.ReportNode(ast.SkipParentheses(rightConstant), buildConstantBinaryOperandMessage("left", operatorText))
-					} else if leftConstant != nil {
-						ctx.ReportNode(ast.SkipParentheses(leftConstant), buildConstantBinaryOperandMessage("right", operatorText))
+					// 4. Equality operators: check constantBinaryOperand first (left then right)
+					if rightConstant := state.findBinaryExpressionConstantOperand(binary.Left, binary.Right, operator); rightConstant != nil {
+						ctx.ReportNode(
+							ast.SkipParentheses(rightConstant),
+							buildConstantBinaryOperandMessage("left", scanner.TokenToString(operator)),
+						)
+					} else if leftConstant := state.findBinaryExpressionConstantOperand(binary.Right, binary.Left, operator); leftConstant != nil {
+						ctx.ReportNode(
+							ast.SkipParentheses(leftConstant),
+							buildConstantBinaryOperandMessage("right", scanner.TokenToString(operator)),
+						)
 					} else if operator == ast.KindEqualsEqualsEqualsToken || operator == ast.KindExclamationEqualsEqualsToken {
 						// For === / !==: single-side isAlwaysNew is enough
 						if isAlwaysNew(&ctx, binary.Left) {
-							ctx.ReportNode(left, buildAlwaysNewMessage())
+							ctx.ReportNode(ast.SkipParentheses(binary.Left), buildAlwaysNewMessage())
 						} else if isAlwaysNew(&ctx, binary.Right) {
-							ctx.ReportNode(right, buildAlwaysNewMessage())
+							ctx.ReportNode(ast.SkipParentheses(binary.Right), buildAlwaysNewMessage())
 						}
 					} else {
 						// For == / !=: BOTH sides must be isAlwaysNew
 						if isAlwaysNew(&ctx, binary.Left) && isAlwaysNew(&ctx, binary.Right) {
-							ctx.ReportNode(left, buildBothAlwaysNewMessage())
+							ctx.ReportNode(ast.SkipParentheses(binary.Left), buildBothAlwaysNewMessage())
 						}
 					}
 				}

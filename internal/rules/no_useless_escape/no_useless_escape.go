@@ -27,65 +27,72 @@ var NoUselessEscapeRule = rule.Rule{
 	Name:   "no-useless-escape",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		allowed := parseAllowRegexCharacters(options)
+		// Every escape sequence begins with a literal '\' byte in source text.
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '\\') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		allowed := parseAllowRegexCharacters(ruleCtx, options)
 
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {
 				if isInJsxLiteralContext(node) {
 					return
 				}
-				checkStringLiteral(ctx, node)
+				checkStringLiteral(ruleCtx, node)
 			},
 			ast.KindNoSubstitutionTemplateLiteral: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateHead: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateMiddle: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateTail: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
-				validateRegExp(ctx, node, allowed)
+				validateRegExp(ruleCtx, node, allowed)
 			},
 		}
 	},
 }
 
-func parseAllowRegexCharacters(options []any) map[string]bool {
+func parseAllowRegexCharacters(ctx rule.RuleContext, options []any) map[string]bool {
 	if len(options) == 0 {
 		return nil
 	}
-	m, _ := options[0].(map[string]any)
-	arr, ok := m["allowRegexCharacters"].([]interface{})
-	if !ok {
-		return nil
-	}
-	var out map[string]bool
-	for _, v := range arr {
-		if s, ok := v.(string); ok {
-			if out == nil {
-				out = make(map[string]bool, len(arr))
-			}
-			out[s] = true
+	return rule.CachedByOptions(ctx, options, func() map[string]bool {
+		m, _ := options[0].(map[string]any)
+		arr, ok := m["allowRegexCharacters"].([]interface{})
+		if !ok {
+			return nil
 		}
-	}
-	return out
+		var out map[string]bool
+		for _, v := range arr {
+			if s, ok := v.(string); ok {
+				if out == nil {
+					out = make(map[string]bool, len(arr))
+				}
+				out[s] = true
+			}
+		}
+		return out
+	})
 }
 
 // isLineContinuation reports whether the rune begins a LineTerminatorSequence
@@ -220,10 +227,29 @@ func rawTextAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int) {
 	return sourceText[rawStart:node.End()], rawStart
 }
 
+// rawTextWithBackslashAndStart returns the raw literal text and start offset
+// only when the literal contains a '\' byte. It first scans node.Pos()..node.End()
+// via SIMD IndexByte to skip scanner.SkipTrivia on backslash-free literals.
+func rawTextWithBackslashAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int, bool) {
+	if ast.NodeIsMissing(node) {
+		return "", node.Pos(), false
+	}
+	sourceText := sourceFile.Text()
+	pos, end := node.Pos(), node.End()
+	if pos < 0 || end > len(sourceText) || pos >= end || strings.IndexByte(sourceText[pos:end], '\\') < 0 {
+		return "", pos, false
+	}
+	raw, rawStart := rawTextAndStart(sourceFile, node)
+	if strings.IndexByte(raw, '\\') < 0 {
+		return "", rawStart, false
+	}
+	return raw, rawStart, true
+}
+
 // checkStringLiteral scans a `'…'` / `"…"` literal for useless escapes.
 func checkStringLiteral(ctx rule.RuleContext, node *ast.Node) {
-	raw, rawStart := rawTextAndStart(ctx.SourceFile, node)
-	if len(raw) < 2 {
+	raw, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok || len(raw) < 2 {
 		return
 	}
 	quote := raw[0]
@@ -256,7 +282,10 @@ func checkStringLiteral(ctx rule.RuleContext, node *ast.Node) {
 // Template literals are never directives, so the suggestion message is always
 // the standard `removeEscape`.
 func checkTemplateElement(ctx rule.RuleContext, node *ast.Node) {
-	raw, rawStart := rawTextAndStart(ctx.SourceFile, node)
+	raw, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok {
+		return
+	}
 	scanLiteralEscapes(raw, func(escapeIdx int, escapedRune rune, escapedRuneSize int) {
 		// `\`` is the template quote escape — always valid.
 		if escapedRune == '`' {
@@ -310,10 +339,11 @@ func isValidStringEscapeRune(r rune) bool {
 func scanLiteralEscapes(raw string, cb func(escapeIdx int, escapedRune rune, escapedRuneSize int)) {
 	i := 0
 	for i < len(raw) {
-		if raw[i] != '\\' {
-			i++
-			continue
+		rel := strings.IndexByte(raw[i:], '\\')
+		if rel < 0 {
+			return
 		}
+		i += rel
 		if i+1 >= len(raw) {
 			return
 		}
@@ -477,9 +507,12 @@ var (
 // negate flag, presence of `--`/`&&` in that class). The pre-scan in
 // preScanClass populates the frame metadata before we reach inner content.
 func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed map[string]bool) {
-	text, rawStart := rawTextAndStart(ctx.SourceFile, node)
+	text, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok {
+		return
+	}
 	pattern, flagsStr := utils.ExtractRegexPatternAndFlags(text)
-	if pattern == "" {
+	if pattern == "" || strings.IndexByte(pattern, '\\') < 0 {
 		return
 	}
 	flags := regexputil.ParseRegexFlags(flagsStr)

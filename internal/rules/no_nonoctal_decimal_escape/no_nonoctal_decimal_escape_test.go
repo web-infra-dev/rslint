@@ -1,6 +1,7 @@
 package no_nonoctal_decimal_escape
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1356,4 +1357,61 @@ func summarizeDiagnostics(diags []rule.RuleDiagnostic) string {
 		parts[i] = d.Message.Id + ":" + d.Message.Description
 	}
 	return strings.Join(parts, " | ")
+}
+
+func TestNoNonoctalDecimalEscapeFilePreFilter(t *testing.T) {
+	noMatchCases := []string{
+		`const s = "hello world";`,
+		`const s = "escaped \\n \\t \\r \\\\";`,
+		`const s = "line1\nline2\t\u0038\x39\0";`,
+		`const s = "trailing\\";`,
+	}
+	for _, code := range noMatchCases {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/pre-filter.ts",
+			PathKey:  "/pre-filter.ts",
+		}, code, core.ScriptKindTS)
+		if listeners := NoNonoctalDecimalEscapeRule.Run(rule.RuleContext{SourceFile: sf}, nil); listeners != nil {
+			t.Fatalf("code %q returned %d listeners, want nil", code, len(listeners))
+		}
+	}
+
+	for _, code := range []string{`const s = '\8';`, `const s = '\\\9';`, `const el = <div a="\8" />;`} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/pre-filter.tsx",
+			PathKey:  "/pre-filter.tsx",
+		}, code, core.ScriptKindTSX)
+		if listeners := NoNonoctalDecimalEscapeRule.Run(rule.RuleContext{SourceFile: sf}, nil); len(listeners) == 0 {
+			t.Fatalf("code %q unexpectedly returned nil listeners", code)
+		}
+	}
+}
+
+func BenchmarkNoNonoctalDecimalEscapeTypicalFile(b *testing.B) {
+	var sb strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&sb, "export const s%d = 'ordinary value %d\\nline two';\n", i, i)
+	}
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/typical.ts",
+		PathKey:  "/typical.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoNonoctalDecimalEscapeRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			continue
+		}
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+	}
 }

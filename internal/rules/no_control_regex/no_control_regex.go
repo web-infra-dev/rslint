@@ -24,37 +24,48 @@ var NoControlRegexRule = rule.Rule{
 	Name:   "no-control-regex",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		report := func(node *ast.Node, controlChars []string) {
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id:          "unexpected",
-				Description: fmt.Sprintf("Unexpected control character(s) in regular expression: %s.", strings.Join(controlChars, ", ")),
-			})
+		mayCallRegExp := ctx.Globals.Access("RegExp").IsDeclared() &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp")
+		mayHaveRegexLiteral := ctx.SourceFile == nil || strings.IndexByte(ctx.SourceFile.Text(), '/') >= 0
+		if !mayCallRegExp && !mayHaveRegexLiteral {
+			return nil
 		}
 
-		return rule.RuleListeners{
-			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 3)
+		if mayHaveRegexLiteral {
+			listeners[ast.KindRegularExpressionLiteral] = func(node *ast.Node) {
 				pattern, flags := utils.ExtractRegexPatternAndFlags(node.Text())
 				if chars := collectControlChars(pattern, flags); len(chars) > 0 {
-					report(node, chars)
+					reportControlChars(ruleCtx, node, chars)
 				}
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
-				callExpr := node.AsCallExpression()
-				checkRegExpConstructor(ctx, callExpr.Expression, callExpr.Arguments, report)
-			},
-			ast.KindNewExpression: func(node *ast.Node) {
-				newExpr := node.AsNewExpression()
-				checkRegExpConstructor(ctx, newExpr.Expression, newExpr.Arguments, report)
-			},
+			}
 		}
+		if mayCallRegExp {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+				callExpr := node.AsCallExpression()
+				checkRegExpConstructor(ruleCtx, callExpr.Expression, callExpr.Arguments)
+			}
+			listeners[ast.KindNewExpression] = func(node *ast.Node) {
+				newExpr := node.AsNewExpression()
+				checkRegExpConstructor(ruleCtx, newExpr.Expression, newExpr.Arguments)
+			}
+		}
+		return listeners
 	},
+}
+
+func reportControlChars(ctx rule.RuleContext, node *ast.Node, controlChars []string) {
+	ctx.ReportNode(node, rule.RuleMessage{
+		Id:          "unexpected",
+		Description: fmt.Sprintf("Unexpected control character(s) in regular expression: %s.", strings.Join(controlChars, ", ")),
+	})
 }
 
 func checkRegExpConstructor(
 	ctx rule.RuleContext,
 	callee *ast.Node,
 	args *ast.NodeList,
-	report func(*ast.Node, []string),
 ) {
 	callee = ast.SkipParentheses(callee)
 	if callee == nil || callee.Kind != ast.KindIdentifier || callee.AsIdentifier().Text != "RegExp" {
@@ -96,7 +107,7 @@ func checkRegExpConstructor(
 	}
 
 	if chars := collectControlChars(pattern, flags); len(chars) > 0 {
-		report(patternNode, chars)
+		reportControlChars(ctx, patternNode, chars)
 	}
 }
 

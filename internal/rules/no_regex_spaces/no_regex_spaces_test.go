@@ -1,9 +1,15 @@
 package no_regex_spaces
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -333,6 +339,83 @@ func TestNoRegexSpacesRule(t *testing.T) {
 					{MessageId: "multipleSpaces", Line: 1, Column: 11},
 				},
 			},
+			// ---- Unicode-escaped RegExp identifier ----
+			{
+				Code:   `var foo = \u0052egExp('bar  baz');`,
+				Output: []string{`var foo = \u0052egExp('bar {2}baz');`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "multipleSpaces", Line: 1, Column: 11},
+				},
+			},
+			{
+				Code:   `var foo = new Reg\u{45}xp('bar   baz');`,
+				Output: []string{`var foo = new Reg\u{45}xp('bar {3}baz');`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "multipleSpaces", Line: 1, Column: 11},
+				},
+			},
 		},
 	)
+}
+
+func TestNoRegexSpacesPreFilter(t *testing.T) {
+	noDoubleSpace := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/compact.ts",
+		PathKey:  "/compact.ts",
+	}, "const re = /foo bar/; const r = RegExp('a b');", core.ScriptKindTS)
+	if listeners := NoRegexSpacesRule.Run(rule.RuleContext{SourceFile: noDoubleSpace}, nil); listeners != nil {
+		t.Fatalf("file without double spaces returned %d listeners, want nil", len(listeners))
+	}
+
+	slashOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/slash-only.ts",
+		PathKey:  "/slash-only.ts",
+	}, "  const re = /foo  bar/;\n  foo(1);", core.ScriptKindTS)
+	listeners := NoRegexSpacesRule.Run(rule.RuleContext{SourceFile: slashOnly}, nil)
+	if listeners[ast.KindRegularExpressionLiteral] == nil {
+		t.Fatal("expected RegularExpressionLiteral listener when slash and double space are present")
+	}
+	if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners when RegExp is absent")
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `\u0052egExp('a  b');`, core.ScriptKindTS)
+	escListeners := NoRegexSpacesRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
+	if escListeners[ast.KindCallExpression] == nil || escListeners[ast.KindNewExpression] == nil {
+		t.Fatal("expected call/new listeners for unicode-escaped RegExp")
+	}
+}
+
+func BenchmarkNoRegexSpacesTypicalFile(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function run(items: string[]) {\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
+	}
+	sb.WriteString("  const re = /^[a-z0-9]+$/i;\n  return re;\n}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regex-spaces.ts",
+		PathKey:  "/no-regex-spaces.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoRegexSpacesRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			continue
+		}
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+	}
 }

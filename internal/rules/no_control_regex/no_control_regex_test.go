@@ -4,9 +4,15 @@ package no_control_regex
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -619,6 +625,86 @@ func TestNoControlRegexRule(t *testing.T) {
 					{MessageId: "unexpected", Line: 1, Column: 1},
 				},
 			},
+			// ── Unicode-escaped RegExp identifier must not be bypassed by pre-filter ──
+			{
+				Code: `\u0052egExp('\x1f')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 13},
+				},
+			},
+			{
+				Code: `new Reg\u{45}xp("\\x1f")`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpected", Line: 1, Column: 17},
+				},
+			},
 		},
 	)
+}
+
+func TestNoControlRegexPreFilter(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const x = foo(1) + bar(2);", core.ScriptKindTS)
+	if listeners := NoControlRegexRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("file without slash or RegExp returned %d listeners, want nil", len(listeners))
+	}
+
+	slashOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/slash-only.ts",
+		PathKey:  "/slash-only.ts",
+	}, "const re = /abc/; foo(1);", core.ScriptKindTS)
+	listeners := NoControlRegexRule.Run(rule.RuleContext{SourceFile: slashOnly}, nil)
+	if listeners[ast.KindRegularExpressionLiteral] == nil {
+		t.Fatal("expected RegularExpressionLiteral listener when slash is present")
+	}
+	if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners when RegExp is absent")
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `\u0052egExp('\\x1f');`, core.ScriptKindTS)
+	escListeners := NoControlRegexRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
+	if escListeners[ast.KindCallExpression] == nil || escListeners[ast.KindNewExpression] == nil {
+		t.Fatal("expected call/new listeners for unicode-escaped RegExp")
+	}
+}
+
+func BenchmarkNoControlRegexTypicalFile(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function run(items: string[]) {\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
+	}
+	sb.WriteString("  // divider comment so slash is present\n}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regexp-control.ts",
+		PathKey:  "/no-regexp-control.ts",
+	}, sb.String(), core.ScriptKindTS)
+	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
+		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoControlRegexRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			continue
+		}
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+	}
 }

@@ -1,9 +1,16 @@
+// cspell:ignore appl npply pply
 package prefer_spread
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -71,6 +78,9 @@ func TestPreferSpreadRule(t *testing.T) {
 			{Code: `foo.apply(null, ([1, 2]));`},
 			// Nested parens + internal trivia — still an ArrayLiteral
 			{Code: "foo.apply(null, (([\n/* x */\n])));"},
+			// Arity other than 2 must not report
+			{Code: `foo.apply(null);`},
+			{Code: `foo.apply(null, args, extra);`},
 		},
 		// Invalid cases - ported from ESLint
 		[]rule_tester.InvalidTestCase{
@@ -336,6 +346,131 @@ func TestPreferSpreadRule(t *testing.T) {
 					{MessageId: "preferSpread", Line: 1, Column: 1},
 				},
 			},
+			// Unicode/hex/identity/line-continuation escapes for "apply"
+			{
+				Code: `foo.\u0061pply(undefined, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\x61pply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["appl\x79"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\u0061pply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\apply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: "foo[\"a\\\npply\"](null, args);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: "foo[`\\x61pply`](null, args);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
 		},
 	)
+}
+
+func TestPreferSpreadPreFilter(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "foo.call(null, 1, 2); bar(3, 4);", core.ScriptKindTS)
+	if listeners := PreferSpreadRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("file without apply returned %d listeners, want nil", len(listeners))
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `foo["\x61pply"](null, args);`, core.ScriptKindTS)
+	if listeners := PreferSpreadRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) == 0 {
+		t.Fatal("expected listener for hex-escaped apply")
+	}
+}
+
+func BenchmarkPreferSpreadTypicalFile(b *testing.B) {
+	b.Run("without_apply", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("export function run(obj: any) {\n")
+		for i := range 200 {
+			fmt.Fprintf(&sb, "  obj.call(%d); obj.run(%d, %d, %d);\n", i, i, i+1, i+2)
+		}
+		sb.WriteString("}\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/no-apply.ts",
+			PathKey:  "/no-apply.ts",
+		}, sb.String(), core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			listeners := PreferSpreadRule.Run(ctx, nil)
+			if len(listeners) == 0 {
+				continue
+			}
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if fn := listeners[node.Kind]; fn != nil {
+					fn(node)
+				}
+				return node.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+		}
+	})
+
+	b.Run("with_apply_arity_mismatch", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("export function run(obj: any) {\n  const apply = 1;\n")
+		for i := range 200 {
+			fmt.Fprintf(&sb, "  obj.run(%d); obj.compute(%d, %d, %d);\n", i, i, i+1, i+2)
+		}
+		sb.WriteString("}\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/with-apply.ts",
+			PathKey:  "/with-apply.ts",
+		}, sb.String(), core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			listeners := PreferSpreadRule.Run(ctx, nil)
+			if len(listeners) == 0 {
+				continue
+			}
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if fn := listeners[node.Kind]; fn != nil {
+					fn(node)
+				}
+				return node.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+		}
+	})
 }

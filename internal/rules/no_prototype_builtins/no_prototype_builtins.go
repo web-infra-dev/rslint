@@ -10,12 +10,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-var disallowedProps = map[string]struct{}{
-	"hasOwnProperty":       {},
-	"isPrototypeOf":        {},
-	"propertyIsEnumerable": {},
-}
-
 // isGlobalOff reports whether ctx.Globals explicitly un-declares name via an
 // `off` setting (e.g. `/* global Object: off */`). A name absent from
 // ctx.Globals is not considered off.
@@ -68,6 +62,19 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 	Name:   "no-prototype-builtins",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		// AccessExpressionStaticName resolves only identifiers, string literals,
+		// and no-substitution template literals for these three names;
+		// SourceFileMayHaveAnyIdentifier soundly covers verbatim and escaped forms.
+		if !utils.SourceFileMayHaveAnyIdentifier(
+			ctx.SourceFile,
+			"hasOwnProperty",
+			"isPrototypeOf",
+			"propertyIsEnumerable",
+		) {
+			return nil
+		}
+
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
@@ -97,7 +104,9 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 				if !ok {
 					return
 				}
-				if _, forbidden := disallowedProps[propName]; !forbidden {
+				switch propName {
+				case "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable":
+				default:
 					return
 				}
 
@@ -112,14 +121,14 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 				// `languageOptions.globals` entry un-declares it — ESLint's
 				// `getVariableByName` would find no such variable and skip
 				// its suggestion the same way.
-				if isAfterOptional(node) || utils.IsShadowed(node, "Object") || isGlobalOff(ctx, "Object") {
-					ctx.ReportNode(reportNode, msg)
+				if isAfterOptional(node) || utils.IsShadowed(node, "Object") || isGlobalOff(ruleCtx, "Object") {
+					ruleCtx.ReportNode(reportNode, msg)
 					return
 				}
 
 				obj := utils.AccessExpressionObject(callee)
 				if obj == nil {
-					ctx.ReportNode(reportNode, msg)
+					ruleCtx.ReportNode(reportNode, msg)
 					return
 				}
 
@@ -127,19 +136,19 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 				// `super` is not a standalone expression and cannot be passed
 				// as an argument to `.call(...)`.
 				if unwrappedObj == nil || unwrappedObj.Kind == ast.KindSuperKeyword {
-					ctx.ReportNode(reportNode, msg)
+					ruleCtx.ReportNode(reportNode, msg)
 					return
 				}
 
-				objText := utils.TrimmedNodeText(ctx.SourceFile, unwrappedObj)
+				objText := utils.TrimmedNodeText(ruleCtx.SourceFile, unwrappedObj)
 				if isCommaBinaryExpression(unwrappedObj) {
 					objText = "(" + objText + ")"
 				}
 
-				text := ctx.SourceFile.Text()
+				text := ruleCtx.SourceFile.Text()
 				openParenPos := scanner.SkipTrivia(text, callExpr.Expression.End())
 				if openParenPos >= len(text) || text[openParenPos] != '(' {
-					ctx.ReportNode(reportNode, msg)
+					ruleCtx.ReportNode(reportNode, msg)
 					return
 				}
 
@@ -154,7 +163,7 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 						Description: fmt.Sprintf("Call Object.prototype.%s explicitly.", propName),
 					},
 					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplace(ctx.SourceFile, callee, "Object.prototype."+propName+".call"),
+						rule.RuleFixReplace(ruleCtx.SourceFile, callee, "Object.prototype."+propName+".call"),
 						rule.RuleFixReplaceRange(
 							core.NewTextRange(openParenPos+1, openParenPos+1),
 							objText+delim,
@@ -162,7 +171,7 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 					},
 				}
 
-				ctx.ReportNodeWithSuggestions(reportNode, msg, suggestion)
+				ruleCtx.ReportNodeWithSuggestions(reportNode, msg, suggestion)
 			},
 		}
 	},

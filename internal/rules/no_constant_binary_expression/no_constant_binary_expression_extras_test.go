@@ -1,9 +1,16 @@
 package no_constant_binary_expression
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -267,4 +274,151 @@ func TestNoConstantBinaryExpressionExtrasCallsAndBuiltins(t *testing.T) {
 			},
 		},
 	)
+}
+
+func buildLogicalChainCode(op string, terms int) string {
+	var sb strings.Builder
+	sb.WriteString("const r = ")
+	for i := range terms {
+		if i > 0 {
+			sb.WriteString(" ")
+			sb.WriteString(op)
+			sb.WriteString(" ")
+		}
+		fmt.Fprintf(&sb, "a%d", i)
+	}
+	sb.WriteString(";")
+	return sb.String()
+}
+
+func TestNoConstantBinaryExpressionExtrasLogicalChains(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoConstantBinaryExpressionRule,
+		[]rule_tester.ValidTestCase{
+			{Code: buildLogicalChainCode("||", 500)},
+			{Code: buildLogicalChainCode("&&", 500)},
+			{Code: buildLogicalChainCode("??", 200)},
+			{Code: `(a && false) === true;`},
+			{Code: `(a || true) === true;`},
+			{Code: `a && true && b;`},
+			{Code: `a || false || b;`},
+			{Code: `a = b + c * d - e / f;`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `true || a || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
+				},
+			},
+			{
+				Code: `a || true || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+				},
+			},
+			{
+				Code: `false && a && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 6},
+				},
+			},
+			{
+				Code: `a && false && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+				},
+			},
+			{
+				Code: `a && 0.0 && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 9},
+				},
+			},
+			{
+				Code: `a || "nonempty" || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 16},
+				},
+			},
+			{
+				Code: `(false && a) === true;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 2, EndLine: 1, EndColumn: 7},
+				},
+			},
+			{
+				Code: `a && (b && false) && c;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 18},
+				},
+			},
+		},
+	)
+}
+
+func dispatchListenersBench(sf *ast.SourceFile, listeners rule.RuleListeners) {
+	if len(listeners) == 0 {
+		return
+	}
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if fn := listeners[node.Kind]; fn != nil {
+			fn(node)
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+}
+
+func BenchmarkNoConstantBinaryExpressionLongOrChain(b *testing.B) {
+	code := buildLogicalChainCode("||", 500)
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/long-or-chain.ts",
+		PathKey:  "/long-or-chain.ts",
+	}, code, core.ScriptKindTS)
+	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
+		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoConstantBinaryExpressionRule.Run(ctx, nil)
+		dispatchListenersBench(sf, listeners)
+	}
+}
+
+func BenchmarkNoConstantBinaryExpressionArithmeticHeavy(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export function compute(x: number, y: number, z: number) {\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "  x = (x + y * %d - z) / 2 + (y - z);\n", i+1)
+	}
+	sb.WriteString("  return x;\n}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/arith.ts",
+		PathKey:  "/arith.ts",
+	}, sb.String(), core.ScriptKindTS)
+	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
+		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoConstantBinaryExpressionRule.Run(ctx, nil)
+		dispatchListenersBench(sf, listeners)
+	}
 }

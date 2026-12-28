@@ -1,6 +1,7 @@
 package no_useless_escape
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -28,6 +29,10 @@ func TestNoUselessEscapeRule(t *testing.T) {
 			{Code: `var foo = /\./`},
 			{Code: `var foo = /\//g`},
 			{Code: `var foo = /""/`},
+			// Backslash-free strings, templates, regexes, and trivia-only backslash
+			{Code: "const a = 'hello'; const b = `world ${a}`; const r = /abc/g;"},
+			{Code: "// path c:\\foo\\bar\nconst a = 'hello'; const b = `world`; const r = /abc/g;"},
+			{Code: `const el = <div title="\a" data-x="plain" />;`, Tsx: true},
 			{Code: `var foo = /''/`},
 			{Code: `var foo = /([A-Z])\t+/g`},
 			{Code: `var foo = /([A-Z])\n+/g`},
@@ -1839,4 +1844,79 @@ func TestPreScanClass(t *testing.T) {
 
 func parseFlagsFromStr(s string) regexputil.RegexFlags {
 	return regexputil.ParseRegexFlags(s)
+}
+
+func TestNoUselessEscapeBackslashFreeEarlyExit(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const a = 'hello'; const b = `world`; const r = /abc/g;", core.ScriptKindTS)
+	if listeners := NoUselessEscapeRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("backslash-free file returned %d listeners, want nil", len(listeners))
+	}
+
+	withEscape := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `const a = '\a';`, core.ScriptKindTS)
+	if listeners := NoUselessEscapeRule.Run(rule.RuleContext{SourceFile: withEscape}, nil); len(listeners) == 0 {
+		t.Fatal("file with backslash returned no listeners")
+	}
+}
+
+func dispatchListenersBench(sf *ast.SourceFile, listeners rule.RuleListeners) {
+	if len(listeners) == 0 {
+		return
+	}
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if fn := listeners[node.Kind]; fn != nil {
+			fn(node)
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+}
+
+func BenchmarkNoUselessEscapeBackslashFreeFile(b *testing.B) {
+	var sb strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&sb, "export const s%d = 'ordinary string value %d';\n", i, i)
+		fmt.Fprintf(&sb, "export const t%d = `template value ${s%d} suffix`;\n", i, i)
+	}
+	sb.WriteString("export const re = /^[a-z0-9_-]+$/i;\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-backslash.ts",
+		PathKey:  "/no-backslash.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoUselessEscapeRule.Run(ctx, nil)
+		dispatchListenersBench(sf, listeners)
+	}
+}
+
+func BenchmarkNoUselessEscapeMixedFile(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("export const escaped = 'line1\\nline2';\n")
+	for i := range 200 {
+		fmt.Fprintf(&sb, "export const s%d = 'ordinary string value %d';\n", i, i)
+		fmt.Fprintf(&sb, "export const t%d = `template value ${s%d} suffix`;\n", i, i)
+	}
+	sb.WriteString("export const re = /^[a-z0-9_-]+$/i;\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/mixed-backslash.ts",
+		PathKey:  "/mixed-backslash.ts",
+	}, sb.String(), core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		listeners := NoUselessEscapeRule.Run(ctx, nil)
+		dispatchListenersBench(sf, listeners)
+	}
 }
