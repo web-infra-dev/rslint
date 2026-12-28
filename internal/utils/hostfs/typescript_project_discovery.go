@@ -160,18 +160,18 @@ func (e *configEntry) refAt(d *TypeScriptProjectDiscovery, index int) *projectRe
 // owns config parsing and constructs the selected project through its existing
 // Program loader. Calls are sequential.
 type TypeScriptProjectDiscovery struct {
-	fs              vfs.FS
-	caseSensitivity tspath.CaseSensitivity
-	parseConfig     func(string) (*tsoptions.ParsedCommandLine, error)
-	configs         map[tspath.PathKey]*configEntry
-	lastDir         *dirEntry
-	dirs            map[string]*dirEntry
-	hasLastBoundary bool
-	lastBoundaryKey searchBoundaryKey
-	lastBoundary    string
-	boundaries      map[searchBoundaryKey]string
-	seenGen         map[tspath.PathKey]uint32
-	searchGen       uint32
+	fs                  vfs.FS
+	caseSensitivity     tspath.CaseSensitivity
+	parseConfig         func(string) (*tsoptions.ParsedCommandLine, error)
+	configs             map[tspath.PathKey]*configEntry
+	lastDir             *dirEntry
+	dirs                map[string]*dirEntry
+	hasLastBoundary     bool
+	lastBoundaryKey     searchBoundaryKey
+	lastBoundary        string
+	boundaries          map[searchBoundaryKey]string
+	seenGen             map[tspath.PathKey]uint32
+	searchGen           uint32
 	redirectSeenGen     map[tspath.PathKey]uint32
 	redirectGen         uint32
 	redirectStack       []redirectFrame
@@ -198,10 +198,6 @@ func NewTypeScriptProjectDiscovery(
 
 func (d *TypeScriptProjectDiscovery) path(name string) tspath.PathKey {
 	return PathKey(name, "", d.caseSensitivity)
-}
-
-func (d *TypeScriptProjectDiscovery) config(name string) (*configEntry, error) {
-	return d.configByPath(name, d.path(name), false)
 }
 
 func (d *TypeScriptProjectDiscovery) configByPath(name string, key tspath.PathKey, knownExists bool) (*configEntry, error) {
