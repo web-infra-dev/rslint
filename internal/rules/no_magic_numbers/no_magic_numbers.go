@@ -18,10 +18,13 @@ var schemaJSON []byte
 // Maximum array length by the ECMAScript Specification.
 const maxArrayLength = 1<<32 - 1
 
+var maxArrayLengthBigInt = new(big.Int).SetUint64(maxArrayLength)
+
 type options struct {
 	detectObjects                 bool
 	enforceConst                  bool
-	ignore                        map[string]bool // normalized values as strings
+	ignoreFloat                   map[float64]struct{}
+	ignoreBigInt                  map[string]struct{}
 	ignoreArrayIndexes            bool
 	ignoreDefaultValues           bool
 	ignoreClassFieldInitialValues bool
@@ -29,6 +32,18 @@ type options struct {
 	ignoreNumericLiteralTypes     bool
 	ignoreReadonlyClassProperties bool
 	ignoreTypeIndexes             bool
+}
+
+var defaultOptions options
+
+func getOptions(ctx rule.RuleContext, rawOpts []any) *options {
+	if len(rawOpts) == 0 {
+		return &defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOpts, func() *options {
+		opts := parseOptions(rawOpts)
+		return &opts
+	})
 }
 
 func parseOptions(rawOpts []any) options {
@@ -65,32 +80,37 @@ func parseOptions(rawOpts []any) options {
 		opts.ignoreTypeIndexes = v
 	}
 	if arr, ok := optsMap["ignore"].([]interface{}); ok {
-		opts.ignore = make(map[string]bool, len(arr))
 		for _, item := range arr {
 			switch v := item.(type) {
 			case float64:
-				opts.ignore[normalizeFloatKey(v)] = true
+				if opts.ignoreFloat == nil {
+					opts.ignoreFloat = make(map[float64]struct{}, len(arr))
+				}
+				opts.ignoreFloat[normalizeIgnoreFloat(v)] = struct{}{}
 			case string:
 				// BigInt string like "100n" or "-100n"
-				opts.ignore[normalizeIgnoreBigIntString(v)] = true
+				if opts.ignoreBigInt == nil {
+					opts.ignoreBigInt = make(map[string]struct{})
+				}
+				opts.ignoreBigInt[normalizeIgnoreBigIntString(v)] = struct{}{}
 			}
 		}
 	}
 	return opts
 }
 
-// normalizeFloatKey converts a float64 to a canonical lookup key. Upstream
-// looks values up in a JavaScript Set, whose SameValueZero comparison treats
-// -0 and 0 as the same value, so signed zero collapses to "0".
-func normalizeFloatKey(v float64) string {
+// normalizeIgnoreFloat canonicalizes signed zero to +0.0. Upstream looks
+// numeric values up in a JavaScript Set, whose SameValueZero comparison treats
+// -0 and 0 as equal.
+func normalizeIgnoreFloat(v float64) float64 {
 	if v == 0 {
-		return "0"
+		return 0
 	}
-	return strconv.FormatFloat(v, 'f', -1, 64)
+	return v
 }
 
 // normalizeIgnoreBigIntString converts a bigint ignore string like "100n" or "-100n"
-// to a canonical key: "bigint:100" or "bigint:-100".
+// to its canonical decimal representation ("100", "-100", "0").
 func normalizeIgnoreBigIntString(s string) string {
 	negative := false
 	text := s
@@ -103,12 +123,12 @@ func normalizeIgnoreBigIntString(s string) string {
 	text = strings.TrimSuffix(text, "n")
 	n, ok := new(big.Int).SetString(text, 10)
 	if !ok {
-		return "bigint:" + s
+		return s
 	}
 	if negative {
 		n.Neg(n)
 	}
-	return "bigint:" + n.String()
+	return n.String()
 }
 
 // parseRawNumericValue parses a raw numeric literal string (which may be hex, octal, binary)
@@ -197,8 +217,9 @@ func RunTSESLint(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 }
 
 func run(ctx rule.RuleContext, rawOptions []any, tsExtension bool) rule.RuleListeners {
-	opts := parseOptions(rawOptions)
-	hasIgnoredValues := len(opts.ignore) != 0
+	opts := getOptions(ctx, rawOptions)
+	hasIgnoredFloats := len(opts.ignoreFloat) != 0
+	hasIgnoredBigInts := len(opts.ignoreBigInt) != 0
 
 	handleNumericNode := func(node *ast.Node, isBigInt bool) {
 		nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
@@ -234,8 +255,8 @@ func run(ctx rule.RuleContext, rawOptions []any, tsExtension bool) rule.RuleList
 
 		var numericValue float64
 		var bigintValue *big.Int
-		if hasIgnoredValues || opts.ignoreArrayIndexes {
-			if isBigInt {
+		if isBigInt {
+			if hasIgnoredBigInts || opts.ignoreArrayIndexes {
 				text := strings.TrimSuffix(ownRaw, "n")
 				bigintValue, _ = new(big.Int).SetString(text, 0)
 				if bigintValue == nil {
@@ -244,23 +265,21 @@ func run(ctx rule.RuleContext, rawOptions []any, tsExtension bool) rule.RuleList
 				if isNegative {
 					bigintValue.Neg(bigintValue)
 				}
-			} else {
-				numericValue, _ = parseRawNumericValue(ownRaw)
-				if isNegative {
-					numericValue = -numericValue
+				if hasIgnoredBigInts {
+					if _, ok := opts.ignoreBigInt[bigintValue.String()]; ok {
+						return
+					}
 				}
 			}
-		}
-
-		if hasIgnoredValues {
-			var valueKey string
-			if isBigInt {
-				valueKey = "bigint:" + bigintValue.String()
-			} else {
-				valueKey = normalizeFloatKey(numericValue)
+		} else if hasIgnoredFloats || opts.ignoreArrayIndexes {
+			numericValue, _ = parseRawNumericValue(ownRaw)
+			if isNegative {
+				numericValue = -numericValue
 			}
-			if opts.ignore[valueKey] {
-				return
+			if hasIgnoredFloats {
+				if _, ok := opts.ignoreFloat[normalizeIgnoreFloat(numericValue)]; ok {
+					return
+				}
 			}
 		}
 
@@ -593,6 +612,9 @@ func isParseIntRadix(fullNumberNode *ast.Node, parent *ast.Node) bool {
 		return false
 	}
 	call := parent.AsCallExpression()
+	if call == nil || call.Arguments == nil {
+		return false
+	}
 	args := call.Arguments.Nodes
 	if len(args) < 2 || ast.SkipParentheses(args[1]) != fullNumberNode {
 		return false
@@ -639,8 +661,7 @@ func isArrayIndex(fullNumberNode *ast.Node, parent *ast.Node, numericValue float
 		if bigintValue.Sign() < 0 {
 			return false
 		}
-		maxIdx := new(big.Int).SetUint64(maxArrayLength)
-		return bigintValue.Cmp(maxIdx) < 0
+		return bigintValue.Cmp(maxArrayLengthBigInt) < 0
 	}
 
 	if !isIntegerValue(numericValue) {

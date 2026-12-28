@@ -20,7 +20,7 @@ var DefaultCaseRule = rule.Rule{
 	Name:   "default-case",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
 
 		return rule.RuleListeners{
 			ast.KindSwitchStatement: func(node *ast.Node) {
@@ -94,6 +94,17 @@ type options struct {
 // (/^no default$/iu). A configured commentPattern is compiled without the
 // `i` flag, exactly like upstream's `new RegExp(commentPattern, "u")`.
 var defaultCommentPattern = esregexp.MustCompile(`^no default$`, "iu")
+
+var defaultOptions = options{commentPattern: defaultCommentPattern}
+
+func getOptions(ctx rule.RuleContext, opts []any) options {
+	if len(opts) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, opts, func() options {
+		return parseOptions(opts)
+	})
+}
 
 func parseOptions(opts []any) options {
 	result := options{commentPattern: defaultCommentPattern}

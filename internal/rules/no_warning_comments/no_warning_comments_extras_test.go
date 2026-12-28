@@ -346,3 +346,45 @@ func TestNoWarningCommentsUnterminatedBlockComment(t *testing.T) {
 		}
 	}
 }
+
+func TestNoWarningCommentsOptionsCacheAndEmptyComments(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	opts := []any{map[string]any{
+		"terms":      []any{"todo", "fixme"},
+		"location":   "anywhere",
+		"decoration": []any{"*"},
+	}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if len(first.warningRegExps) != 2 || len(second.warningRegExps) != 2 {
+		t.Fatalf("compiled regex count = %d/%d, want 2", len(first.warningRegExps), len(second.warningRegExps))
+	}
+	if first.warningRegExps[0] != second.warningRegExps[0] || first.warningRegExps[1] != second.warningRegExps[1] {
+		t.Fatal("expected CachedByOptions to reuse compiled warning regexes across files")
+	}
+
+	def1 := getOptions(rule.RuleContext{}.WithFileCache(fc1), nil)
+	def2 := getOptions(rule.RuleContext{}.WithFileCache(fc2), nil)
+	if def1.warningRegExps[0] != def2.warningRegExps[0] {
+		t.Fatal("expected default compiled warning regexes to be reused across calls")
+	}
+
+	noCommentFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-comments.ts",
+		PathKey:  "/no-comments.ts",
+	}, "const x = 1;\n", core.ScriptKindTS)
+	ctx := rule.RuleContext{
+		SourceFile: noCommentFile,
+		Comments:   ruleruntime.NewCommentStore(noCommentFile),
+	}.WithFileCache(fc1)
+	if listeners := NoWarningCommentsRule.Run(ctx, opts); len(listeners) != 0 {
+		t.Fatalf("expected no listeners for comment-free file, got %d", len(listeners))
+	}
+}

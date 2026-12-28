@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -62,6 +63,9 @@ func TestNewCapExtras(t *testing.T) {
 		// Locks in isCapAllowed() pattern arm: the regexp sees the full callee,
 		// not only the final property name (ESLint issue #12874).
 		{Code: "api.deep.Factory();", Options: map[string]any{"capIsNewExceptionPattern": `^api\.deep\.`}},
+		// UTC on a non-Date receiver is not exempted by properties:false,
+		// but still honors capIsNewExceptionPattern.
+		{Code: "service.UTC();", Options: map[string]any{"properties": false, "capIsNewExceptionPattern": `^service\.`}},
 
 		// Locks in isCapAllowed() skipProperties arm for each listener.
 		{Code: "service.Factory();", Options: map[string]any{"properties": false}},
@@ -193,5 +197,74 @@ func TestNewCapPatternSchema(t *testing.T) {
 		if err := ruleschema.Validate(NewCapRule.Schema, valid); err != nil {
 			t.Errorf("expected ECMAScript lookbehind in %s to validate: %v", key, err)
 		}
+	}
+}
+
+func TestGetCapClassificationAndZeroAllocASCII(t *testing.T) {
+	cases := []struct {
+		name string
+		want capitalization
+	}{
+		{"", capitalizationNonAlpha},
+		{"foo", capitalizationLower},
+		{"z", capitalizationLower},
+		{"Foo", capitalizationUpper},
+		{"Z", capitalizationUpper},
+		{"_foo", capitalizationNonAlpha},
+		{"$Foo", capitalizationNonAlpha},
+		{"0foo", capitalizationNonAlpha},
+		{"élan", capitalizationLower},
+		{"Élan", capitalizationUpper},
+		{"ß", capitalizationLower},
+		{"Ω", capitalizationUpper},
+		{"ω", capitalizationLower},
+		{"中文", capitalizationNonAlpha},
+		{"𝐀", capitalizationNonAlpha},
+		{"𝐚", capitalizationNonAlpha},
+	}
+	for _, tc := range cases {
+		if got := getCap(tc.name); got != tc.want {
+			t.Errorf("getCap(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		getCapBenchmarkResult = getCap("FactoryName")
+		getCapBenchmarkResult = getCap("helperName")
+		getCapBenchmarkResult = getCap("_internal")
+	}); allocs != 0 {
+		t.Fatalf("getCap ASCII fast path allocated %.1f times/run, want 0", allocs)
+	}
+}
+
+func TestNewCapOptionsCacheAndDisabledListeners(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	if got := getOptions(rule.RuleContext{}.WithFileCache(fc1), nil); got != &defaultOptions {
+		t.Fatal("expected empty options to reuse defaultOptions")
+	}
+
+	opts := []any{map[string]any{
+		"capIsNewExceptions":       []any{"Record"},
+		"capIsNewExceptionPattern": `^api\.`,
+	}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if first != second {
+		t.Fatal("expected CachedByOptions to reuse parsed new-cap options across files")
+	}
+	if first.capIsNewExceptionPattern == nil {
+		t.Fatal("expected capIsNewExceptionPattern to compile")
+	}
+
+	disabled := []any{map[string]any{"newIsCap": false, "capIsNew": false}}
+	if listeners := NewCapRule.Run(rule.RuleContext{}.WithFileCache(fc1), disabled); len(listeners) != 0 {
+		t.Fatalf("expected no listeners when both newIsCap and capIsNew are false, got %d", len(listeners))
 	}
 }

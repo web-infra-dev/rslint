@@ -15,7 +15,7 @@ import (
 var schemaJSON []byte
 
 type noUnderscoreDangleOptions struct {
-	allow                      []string
+	allow                      map[string]struct{}
 	allowAfterSuper            bool
 	allowAfterThis             bool
 	allowAfterThisConstructor  bool
@@ -26,12 +26,23 @@ type noUnderscoreDangleOptions struct {
 	enforceInMethodNames       bool
 }
 
-func parseOptions(options []any) noUnderscoreDangleOptions {
-	opts := noUnderscoreDangleOptions{
-		allowFunctionParams:        true,
-		allowInArrayDestructuring:  true,
-		allowInObjectDestructuring: true,
+var defaultOptions = noUnderscoreDangleOptions{
+	allowFunctionParams:        true,
+	allowInArrayDestructuring:  true,
+	allowInObjectDestructuring: true,
+}
+
+func getOptions(ctx rule.RuleContext, options []any) noUnderscoreDangleOptions {
+	if len(options) == 0 {
+		return defaultOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() noUnderscoreDangleOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) noUnderscoreDangleOptions {
+	opts := defaultOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -40,7 +51,10 @@ func parseOptions(options []any) noUnderscoreDangleOptions {
 	if allow, ok := optsMap["allow"].([]any); ok {
 		for _, entry := range allow {
 			if name, ok := entry.(string); ok {
-				opts.allow = append(opts.allow, name)
+				if opts.allow == nil {
+					opts.allow = make(map[string]struct{}, len(allow))
+				}
+				opts.allow[name] = struct{}{}
 			}
 		}
 	}
@@ -77,34 +91,14 @@ var NoUnderscoreDangleRule = rule.Rule{
 	Name:   "no-underscore-dangle",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
 
-		checkFunctionParameters := func(node *ast.Node) {
-			checkParameters(ctx, node, opts)
-		}
-
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			ast.KindFunctionDeclaration: func(node *ast.Node) {
 				checkFunctionDeclarationName(ctx, node, opts)
-				checkParameters(ctx, node, opts)
-			},
-			ast.KindFunctionExpression: checkFunctionParameters,
-			ast.KindArrowFunction:      checkFunctionParameters,
-			ast.KindConstructor:        checkFunctionParameters,
-			ast.KindMethodDeclaration: func(node *ast.Node) {
-				checkMemberName(ctx, node, opts.enforceInMethodNames, opts)
-				checkParameters(ctx, node, opts)
-			},
-			ast.KindGetAccessor: func(node *ast.Node) {
-				checkAccessorName(ctx, node, opts)
-				checkParameters(ctx, node, opts)
-			},
-			ast.KindSetAccessor: func(node *ast.Node) {
-				checkAccessorName(ctx, node, opts)
-				checkParameters(ctx, node, opts)
-			},
-			ast.KindPropertyDeclaration: func(node *ast.Node) {
-				checkClassField(ctx, node, opts)
+				if !opts.allowFunctionParams {
+					checkParameters(ctx, node, opts)
+				}
 			},
 			ast.KindVariableDeclaration: func(node *ast.Node) {
 				checkVariableDeclaration(ctx, node, opts)
@@ -121,6 +115,50 @@ var NoUnderscoreDangleRule = rule.Rule{
 				}
 			},
 		}
+
+		if !opts.allowFunctionParams {
+			checkFunctionParameters := func(node *ast.Node) {
+				checkParameters(ctx, node, opts)
+			}
+			listeners[ast.KindFunctionExpression] = checkFunctionParameters
+			listeners[ast.KindArrowFunction] = checkFunctionParameters
+			listeners[ast.KindConstructor] = checkFunctionParameters
+		}
+
+		if opts.enforceInMethodNames || !opts.allowFunctionParams {
+			listeners[ast.KindMethodDeclaration] = func(node *ast.Node) {
+				if opts.enforceInMethodNames {
+					checkMemberName(ctx, node, true, opts)
+				}
+				if !opts.allowFunctionParams {
+					checkParameters(ctx, node, opts)
+				}
+			}
+			listeners[ast.KindGetAccessor] = func(node *ast.Node) {
+				if opts.enforceInMethodNames {
+					checkAccessorName(ctx, node, opts)
+				}
+				if !opts.allowFunctionParams {
+					checkParameters(ctx, node, opts)
+				}
+			}
+			listeners[ast.KindSetAccessor] = func(node *ast.Node) {
+				if opts.enforceInMethodNames {
+					checkAccessorName(ctx, node, opts)
+				}
+				if !opts.allowFunctionParams {
+					checkParameters(ctx, node, opts)
+				}
+			}
+		}
+
+		if opts.enforceInClassFields {
+			listeners[ast.KindPropertyDeclaration] = func(node *ast.Node) {
+				checkClassField(ctx, node, opts)
+			}
+		}
+
+		return listeners
 	},
 }
 
@@ -133,12 +171,11 @@ func hasDanglingUnderscore(identifier string) bool {
 }
 
 func (opts noUnderscoreDangleOptions) isAllowed(identifier string) bool {
-	for _, allowed := range opts.allow {
-		if allowed == identifier {
-			return true
-		}
+	if len(opts.allow) == 0 {
+		return false
 	}
-	return false
+	_, ok := opts.allow[identifier]
+	return ok
 }
 
 // reports the diagnostic when `identifier` dangles and is not allow-listed.
@@ -278,12 +315,26 @@ func checkVariableDeclaration(ctx rule.RuleContext, node *ast.Node, opts noUnder
 		return
 	}
 
+	name := node.Name()
+	if name != nil && name.Kind == ast.KindIdentifier {
+		identifier := name.AsIdentifier().Text
+		if !hasDanglingUnderscore(identifier) || opts.isAllowed(identifier) {
+			return
+		}
+		ctx.ReportRange(utils.TrimNodeTextRange(ctx.SourceFile, node), rule.RuleMessage{
+			Id:          "unexpectedUnderscore",
+			Description: "Unexpected dangling '_' in '" + identifier + "'.",
+			Data:        map[string]string{"identifier": identifier},
+		})
+		return
+	}
+
 	reportRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 	// Upstream iterates the declarator's *variables*, so a name bound more than
 	// once by one declarator (`var {a: _x, b: _x} = o`) is checked once, using
 	// the first binding.
 	seen := make(map[string]struct{})
-	utils.CollectBindingNames(node.Name(), func(ident *ast.Node, identifier string) {
+	utils.CollectBindingNames(name, func(ident *ast.Node, identifier string) {
 		if _, duplicate := seen[identifier]; duplicate {
 			return
 		}

@@ -30,7 +30,12 @@ package no_inline_comments
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -154,4 +159,33 @@ func TestNoInlineCommentsExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoInlineCommentsOptionsCacheAndNoCommentsEarlyExit(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	opts := []any{map[string]any{"ignorePattern": "webpackChunkName"}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if first.ignorePattern == nil || first.ignorePattern != second.ignorePattern {
+		t.Fatal("expected CachedByOptions to reuse compiled ignorePattern across files")
+	}
+
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-comments.ts",
+		PathKey:  "/no-comments.ts",
+	}, "const x = 1;\n", core.ScriptKindTS)
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Comments:   ruleruntime.NewCommentStore(sourceFile),
+	}.WithFileCache(fc1)
+	if listeners := NoInlineCommentsRule.Run(ctx, opts); len(listeners) != 0 {
+		t.Fatalf("expected no listeners for comment-free file, got %d", len(listeners))
+	}
 }

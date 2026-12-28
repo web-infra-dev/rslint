@@ -118,6 +118,20 @@ func TestCapitalizedCommentsExtras(t *testing.T) {
 				Code:    "var re = /a\\/\\/b/; /* This Comment Is Fine. */ /* lowercase */",
 				Options: []any{"always", map[string]any{"ignoreConsecutiveComments": true}},
 			},
+
+			// ---- Non-ASCII whitespace/letters and asterisk stripping ----
+			// U+0085 NEL is NOT ECMAScript `\s`, so it stops the scan before the lowercase letter.
+			{Code: "// \u0085lowercase", Options: []any{"always"}},
+			{Code: "// \u0085Uppercase", Options: []any{"never"}},
+			// Non-ASCII letters after ECMAScript whitespace.
+			{Code: "// \u00A0Élan", Options: []any{"always"}},
+			{Code: "// \u00A0élan", Options: []any{"never"}},
+			{Code: "// ß foo", Options: []any{"never"}},
+			// Asterisks stripped leaving only whitespace or uppercase.
+			{Code: "/* *** */", Options: []any{"always"}},
+			{Code: "/* *** */", Options: []any{"never"}},
+			{Code: "// *Uppercase", Options: []any{"always"}},
+			{Code: "// *lowercase", Options: []any{"never"}},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: graceful degradation — a comment alone in
@@ -235,6 +249,68 @@ func TestCapitalizedCommentsExtras(t *testing.T) {
 				Output:  []string{"/*\nLowercase\n*/"},
 				Options: []any{"always"},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1, EndLine: 3, EndColumn: 3}},
+			},
+
+			// ---- Non-ASCII whitespace/letters and asterisk stripping ----
+			{
+				Code:    "// \u00A0lowercase",
+				Output:  []string{"// \u00A0Lowercase"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// \uFEFFlowercase",
+				Output:  []string{"// \uFEFFLowercase"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// \u00A0élan",
+				Output:  []string{"// \u00A0Élan"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// \u00A0Élan",
+				Output:  []string{"// \u00A0élan"},
+				Options: []any{"never"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUppercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// ß foo",
+				Output:  []string{"// SS foo"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// ǅ",
+				Output:  []string{"// Ǆ"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// ǅ",
+				Output:  []string{"// ǆ"},
+				Options: []any{"never"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUppercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "/* *** lowercase */",
+				Output:  []string{"/* *** Lowercase */"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// *lowercase",
+				Output:  []string{"// *Lowercase"},
+				Options: []any{"always"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedLowercaseComment", Line: 1, Column: 1}},
+			},
+			{
+				Code:    "// *Uppercase",
+				Output:  []string{"// *uppercase"},
+				Options: []any{"never"},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUppercaseComment", Line: 1, Column: 1}},
 			},
 		},
 	)
@@ -360,5 +436,37 @@ func TestCapitalizedCommentsEditDemand(t *testing.T) {
 		if fixes := *allEdits[index].FixesPtr; len(fixes) == 0 {
 			t.Fatalf("diagnostic %d: all-edits demand produced no fixes", index)
 		}
+	}
+}
+
+func TestCapitalizedCommentsOptionsCacheAndFlatSharing(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	flatOpts := []any{"always", map[string]any{"ignorePattern": "pragma|ignored"}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), flatOpts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), flatOpts)
+	if first.Line.IgnorePattern == nil {
+		t.Fatal("expected flat ignorePattern to compile")
+	}
+	if first.Line.IgnorePattern != first.Block.IgnorePattern {
+		t.Fatal("expected flat options to share one compiled ignorePattern between line and block comments")
+	}
+	if first.Line.IgnorePattern != second.Line.IgnorePattern {
+		t.Fatal("expected CachedByOptions to reuse compiled ignorePattern across files")
+	}
+
+	splitOpts := []any{"always", map[string]any{
+		"line":  map[string]any{"ignorePattern": "foo"},
+		"block": map[string]any{"ignorePattern": "bar"},
+	}}
+	split := getOptions(rule.RuleContext{}.WithFileCache(fc1), splitOpts)
+	if split.Line.IgnorePattern == nil || split.Block.IgnorePattern == nil || split.Line.IgnorePattern == split.Block.IgnorePattern {
+		t.Fatal("expected separate line and block ignorePatterns to compile distinct matchers")
 	}
 }

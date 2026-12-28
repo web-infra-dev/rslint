@@ -10,7 +10,11 @@ package no_restricted_exports
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -561,4 +565,40 @@ export var a = 2;`,
 			},
 		},
 	)
+}
+
+func TestNoRestrictedExportsOptionsCacheAndEarlyExit(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	opts := []any{map[string]any{
+		"restrictedNamedExports":        []any{"foo", "bar"},
+		"restrictedNamedExportsPattern": "^internal",
+	}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if first.restrictedNamesPattern == nil || first.restrictedNamesPattern != second.restrictedNamesPattern {
+		t.Fatal("expected CachedByOptions to reuse compiled restrictedNamesPattern across files")
+	}
+
+	noExportFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-export.ts",
+		PathKey:  "/no-export.ts",
+	}, "const foo = 1;\nfunction internalFn() { return foo; }\n", core.ScriptKindTS)
+	if listeners := NoRestrictedExportsRule.Run(rule.RuleContext{SourceFile: noExportFile}.WithFileCache(fc1), opts); len(listeners) != 0 {
+		t.Fatalf("expected early exit with no listeners when file has no export keyword, got %d", len(listeners))
+	}
+
+	withExportFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-export.ts",
+		PathKey:  "/with-export.ts",
+	}, "export const foo = 1;\n", core.ScriptKindTS)
+	if listeners := NoRestrictedExportsRule.Run(rule.RuleContext{SourceFile: withExportFile}.WithFileCache(fc1), opts); len(listeners) == 0 {
+		t.Fatal("expected listeners when file contains export keyword")
+	}
 }

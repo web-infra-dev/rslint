@@ -5,7 +5,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -109,28 +113,73 @@ func hostedJSDocNoEmptyPayloadCase(code, name string, options any) rule_tester.I
 	return testCase
 }
 
-func TestNormalizeConstructorOptions(t *testing.T) {
+func TestNoEmptyFunctionLegacyConstructorOptionsReuseOptionCache(t *testing.T) {
 	options := []any{map[string]any{
 		"allow": []any{"functions", "private-constructors", "protected-constructors"},
 	}}
 	wantOriginal := []any{map[string]any{
 		"allow": []any{"functions", "private-constructors", "protected-constructors"},
 	}}
-	normalized := normalizeConstructorOptions(options)
 
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/cache.ts",
+		PathKey:  "/cache.ts",
+	}, "class C { private constructor() {} }\n", core.ScriptKindTS)
+
+	optionCache := &rule.OptionCache{}
+	runOnce := func(opts []any) int {
+		fc := rule.NewFileCache()
+		fc.Options = optionCache
+		var reports int
+		ctx := rule.RuleContext{SourceFile: sourceFile}.WithFileCache(fc).WithDiagnosticConsumer(
+			NoEmptyFunctionRule.Name,
+			rule.SeverityError,
+			rule.DiagnosticConsumer{Report: func(rule.RuleDiagnostic) { reports++ }},
+		)
+		listeners := NoEmptyFunctionRule.Run(ctx, opts)
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		visit(sourceFile.AsNode())
+		return reports
+	}
+
+	if reports := runOnce(options); reports != 0 {
+		t.Fatalf("private constructor reported %d diagnostics with private-constructors allowed", reports)
+	}
 	if !reflect.DeepEqual(options, wantOriginal) {
-		t.Fatalf("normalizeConstructorOptions mutated its input: %#v", options)
-	}
-	wantNormalized := []any{map[string]any{
-		"allow": []any{"functions", "privateConstructors", "protectedConstructors"},
-	}}
-	if !reflect.DeepEqual(normalized, wantNormalized) {
-		t.Fatalf("normalizeConstructorOptions() = %#v, want %#v", normalized, wantNormalized)
+		t.Fatalf("NoEmptyFunctionRule.Run mutated caller options: %#v", options)
 	}
 
-	unchanged := []any{map[string]any{"allow": []any{"functions"}}}
-	if got := normalizeConstructorOptions(unchanged); &got[0] != &unchanged[0] {
-		t.Fatal("normalization copied options that needed no translation")
+	// Warm up a baseline non-legacy option on a separate OptionCache and assert
+	// repeated runs with legacy "private-constructors" across distinct FileCaches
+	// allocate no more per run than repeated runs with a plain option — proving
+	// no fresh normalized options slice or OptionCache entry is created per file.
+	plainOptions := []any{map[string]any{"allow": []any{"functions"}}}
+	plainCache := &rule.OptionCache{}
+	legacyCache := &rule.OptionCache{}
+
+	runListenerOnly := func(cache *rule.OptionCache, opts []any) {
+		fc := rule.NewFileCache()
+		fc.Options = cache
+		_ = NoEmptyFunctionRule.Run(rule.RuleContext{SourceFile: sourceFile}.WithFileCache(fc), opts)
+	}
+	runListenerOnly(plainCache, plainOptions)
+	runListenerOnly(legacyCache, options)
+
+	plainAllocs := testing.AllocsPerRun(50, func() {
+		runListenerOnly(plainCache, plainOptions)
+	})
+	legacyAllocs := testing.AllocsPerRun(50, func() {
+		runListenerOnly(legacyCache, options)
+	})
+	if legacyAllocs > plainAllocs {
+		t.Fatalf("legacy constructor options allocated %.1f allocs/run vs %.1f for plain options; OptionCache was not reused", legacyAllocs, plainAllocs)
 	}
 }
 

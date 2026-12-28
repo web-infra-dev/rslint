@@ -1,3 +1,5 @@
+// cspell:ignore noinline
+
 package no_bitwise
 
 import (
@@ -11,36 +13,117 @@ import (
 //go:embed no_bitwise.schema.json
 var schemaJSON []byte
 
-// bitwiseOperatorKinds is the set of AST token kinds that represent bitwise
-// operators (both binary forms like `|`, `<<` and their assignment variants,
-// plus the unary `~`). Membership is all the rule needs — the string form
-// of the operator is produced on demand via scanner.TokenToString.
-var bitwiseOperatorKinds = map[ast.Kind]bool{
-	ast.KindBarToken:                                     true, // |
-	ast.KindAmpersandToken:                               true, // &
-	ast.KindCaretToken:                                   true, // ^
-	ast.KindLessThanLessThanToken:                        true, // <<
-	ast.KindGreaterThanGreaterThanToken:                  true, // >>
-	ast.KindGreaterThanGreaterThanGreaterThanToken:       true, // >>>
-	ast.KindBarEqualsToken:                               true, // |=
-	ast.KindAmpersandEqualsToken:                         true, // &=
-	ast.KindCaretEqualsToken:                             true, // ^=
-	ast.KindLessThanLessThanEqualsToken:                  true, // <<=
-	ast.KindGreaterThanGreaterThanEqualsToken:            true, // >>=
-	ast.KindGreaterThanGreaterThanGreaterThanEqualsToken: true, // >>>=
-	ast.KindTildeToken:                                   true, // ~
+const (
+	bitwiseBitBar uint16 = 1 << iota
+	bitwiseBitAmpersand
+	bitwiseBitCaret
+	bitwiseBitShl
+	bitwiseBitShr
+	bitwiseBitUnsignedShr
+	bitwiseBitBarEquals
+	bitwiseBitAmpersandEquals
+	bitwiseBitCaretEquals
+	bitwiseBitShlEquals
+	bitwiseBitShrEquals
+	bitwiseBitUnsignedShrEquals
+	bitwiseBitTilde
+
+	bitwiseAllBinaryMask = bitwiseBitBar |
+		bitwiseBitAmpersand |
+		bitwiseBitCaret |
+		bitwiseBitShl |
+		bitwiseBitShr |
+		bitwiseBitUnsignedShr |
+		bitwiseBitBarEquals |
+		bitwiseBitAmpersandEquals |
+		bitwiseBitCaretEquals |
+		bitwiseBitShlEquals |
+		bitwiseBitShrEquals |
+		bitwiseBitUnsignedShrEquals
+)
+
+// bitwiseBinaryOperatorBit maps binary bitwise operator AST kinds to their
+// allowMask bit, or 0 for non-bitwise operators.
+func bitwiseBinaryOperatorBit(kind ast.Kind) uint16 {
+	switch kind {
+	case ast.KindBarToken:
+		return bitwiseBitBar
+	case ast.KindAmpersandToken:
+		return bitwiseBitAmpersand
+	case ast.KindCaretToken:
+		return bitwiseBitCaret
+	case ast.KindLessThanLessThanToken:
+		return bitwiseBitShl
+	case ast.KindGreaterThanGreaterThanToken:
+		return bitwiseBitShr
+	case ast.KindGreaterThanGreaterThanGreaterThanToken:
+		return bitwiseBitUnsignedShr
+	case ast.KindBarEqualsToken:
+		return bitwiseBitBarEquals
+	case ast.KindAmpersandEqualsToken:
+		return bitwiseBitAmpersandEquals
+	case ast.KindCaretEqualsToken:
+		return bitwiseBitCaretEquals
+	case ast.KindLessThanLessThanEqualsToken:
+		return bitwiseBitShlEquals
+	case ast.KindGreaterThanGreaterThanEqualsToken:
+		return bitwiseBitShrEquals
+	case ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
+		return bitwiseBitUnsignedShrEquals
+	default:
+		return 0
+	}
+}
+
+func bitwiseOperatorNameBit(op string) uint16 {
+	switch op {
+	case "|":
+		return bitwiseBitBar
+	case "&":
+		return bitwiseBitAmpersand
+	case "^":
+		return bitwiseBitCaret
+	case "<<":
+		return bitwiseBitShl
+	case ">>":
+		return bitwiseBitShr
+	case ">>>":
+		return bitwiseBitUnsignedShr
+	case "|=":
+		return bitwiseBitBarEquals
+	case "&=":
+		return bitwiseBitAmpersandEquals
+	case "^=":
+		return bitwiseBitCaretEquals
+	case "<<=":
+		return bitwiseBitShlEquals
+	case ">>=":
+		return bitwiseBitShrEquals
+	case ">>>=":
+		return bitwiseBitUnsignedShrEquals
+	case "~":
+		return bitwiseBitTilde
+	default:
+		return 0
+	}
 }
 
 type noBitwiseOptions struct {
-	allow     map[string]bool
+	allowMask uint16
 	int32Hint bool
 }
 
-func parseOptions(options []any) noBitwiseOptions {
-	result := noBitwiseOptions{
-		allow:     map[string]bool{},
-		int32Hint: false,
+func getOptions(ctx rule.RuleContext, options []any) noBitwiseOptions {
+	if len(options) == 0 {
+		return noBitwiseOptions{}
 	}
+	return rule.CachedByOptions(ctx, options, func() noBitwiseOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) noBitwiseOptions {
+	var result noBitwiseOptions
 	if len(options) == 0 {
 		return result
 	}
@@ -50,7 +133,7 @@ func parseOptions(options []any) noBitwiseOptions {
 	if raw, ok := optsMap["allow"].([]any); ok {
 		for _, v := range raw {
 			if s, ok := v.(string); ok {
-				result.allow[s] = true
+				result.allowMask |= bitwiseOperatorNameBit(s)
 			}
 		}
 	}
@@ -91,46 +174,56 @@ func buildUnexpectedMessage(operator string) rule.RuleMessage {
 	}
 }
 
+var unexpectedTildeMessage = buildUnexpectedMessage("~")
+
 // NoBitwiseRule disallows bitwise operators.
 // https://eslint.org/docs/latest/rules/no-bitwise
 var NoBitwiseRule = rule.Rule{
 	Name:   "no-bitwise",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
+		needBinary := opts.allowMask&bitwiseAllBinaryMask != bitwiseAllBinaryMask
+		needUnary := opts.allowMask&bitwiseBitTilde == 0
+		if !needBinary && !needUnary {
+			return nil
+		}
+		return buildListeners(ctx, opts, needBinary, needUnary)
+	},
+}
 
-		// report emits the diagnostic after shared allow / int32Hint filtering.
-		report := func(node *ast.Node, opKind ast.Kind, rightOperand *ast.Node) {
-			if !bitwiseOperatorKinds[opKind] {
+// Keep listener construction out of Run so the early-return path does not heap-allocate ctx.
+//
+//go:noinline
+func buildListeners(ctx rule.RuleContext, opts noBitwiseOptions, needBinary, needUnary bool) rule.RuleListeners {
+	listeners := make(rule.RuleListeners, 2)
+	if needBinary {
+		listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
+			binary := node.AsBinaryExpression()
+			if binary == nil || binary.OperatorToken == nil {
 				return
 			}
-			op := scanner.TokenToString(opKind)
-			if opts.allow[op] {
+			opKind := binary.OperatorToken.Kind
+			bit := bitwiseBinaryOperatorBit(opKind)
+			if bit == 0 || opts.allowMask&bit != 0 {
 				return
 			}
 			// int32Hint: allow the `x | 0` integer-cast idiom when enabled.
-			if opts.int32Hint && opKind == ast.KindBarToken && isZeroNumericLiteral(rightOperand) {
+			if opts.int32Hint && opKind == ast.KindBarToken && isZeroNumericLiteral(binary.Right) {
 				return
 			}
-			ctx.ReportNode(node, buildUnexpectedMessage(op))
+			ctx.ReportNode(node, buildUnexpectedMessage(scanner.TokenToString(opKind)))
 		}
+	}
+	if needUnary {
+		listeners[ast.KindPrefixUnaryExpression] = func(node *ast.Node) {
+			prefix := node.AsPrefixUnaryExpression()
+			if prefix == nil || prefix.Operator != ast.KindTildeToken {
+				return
+			}
+			ctx.ReportNode(node, unexpectedTildeMessage)
+		}
+	}
 
-		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary == nil || binary.OperatorToken == nil {
-					return
-				}
-				report(node, binary.OperatorToken.Kind, binary.Right)
-			},
-			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
-				prefix := node.AsPrefixUnaryExpression()
-				if prefix == nil {
-					return
-				}
-				// Unary bitwise (`~`) has no right operand for the int32Hint check.
-				report(node, prefix.Operator, nil)
-			},
-		}
-	},
+	return listeners
 }
