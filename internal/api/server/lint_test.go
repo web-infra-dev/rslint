@@ -28,6 +28,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -3909,4 +3910,113 @@ func (f apiRequesterFunc) NewRequestOutput(ctx context.Context) (*ipc.RequestOut
 }
 func (f apiAttachmentRequesterFunc) NewRequestOutput(ctx context.Context) (*ipc.RequestOutput, error) {
 	return ipc.NewRequestOutput(ctx), nil
+}
+
+func TestSingleFileAPINonFixUsesOneShotSingleCheckerPool(t *testing.T) {
+	root := tspath.NormalizePath(t.TempDir())
+	var fileList strings.Builder
+	for i := range 64 {
+		name := fmt.Sprintf("mod_%02d.ts", i)
+		if i > 0 {
+			fileList.WriteByte(',')
+		}
+		fmt.Fprintf(&fileList, "%q", name)
+		content := fmt.Sprintf("export function fn%d(x: number): Promise<number> { return Promise.resolve(x + %d); }\n", i, i)
+		if i == 0 {
+			content += "fn0(1);\n"
+		}
+		if err := os.WriteFile(filepath.Join(filepath.FromSlash(root), name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tsconfig := fmt.Sprintf(`{"compilerOptions":{"strict":true,"target":"esnext","module":"esnext","lib":["es2022"]},"files":[%s]}`, fileList.String())
+	if err := os.WriteFile(filepath.Join(filepath.FromSlash(root), "tsconfig.json"), []byte(tsconfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := tspath.ResolvePath(root, "mod_00.ts")
+	cfgJSON := json.RawMessage(`[{"files":["**/*.ts"],"plugins":["@typescript-eslint"],"languageOptions":{"parserOptions":{"project":["./tsconfig.json"]}},"rules":{"@typescript-eslint/no-floating-promises":"error"}}]`)
+
+	t.Run("non-fix lintFiles uses 1-checker reclaimable pool", func(t *testing.T) {
+		var observed []*lintprogram.Program
+		h := &Handler{
+			onGenerationPrograms: func(programs []*lintprogram.Program) {
+				observed = append(observed, programs...)
+			},
+		}
+		resp, err := h.HandleLint(api.LintRequest{
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Files:            []string{targetFile},
+			Config:           cfgJSON,
+		})
+		if err != nil {
+			t.Fatalf("HandleLint: %v", err)
+		}
+		if resp.FileCount != 1 || len(resp.Diagnostics) != 1 {
+			t.Fatalf("unexpected lintFiles response: FileCount=%d Diagnostics=%d", resp.FileCount, len(resp.Diagnostics))
+		}
+		if len(observed) != 1 {
+			t.Fatalf("expected 1 program, got %d", len(observed))
+		}
+		if !observed[0].HasReclaimableCheckerPool() {
+			t.Fatal("expected non-fix API lintFiles to use reclaimableCheckerPool")
+		}
+		if got := observed[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("non-fix single-file ConfiguredCheckerCount = %d, want 1", got)
+		}
+	})
+
+	t.Run("non-fix lintText via FileContents uses 1-checker reclaimable pool", func(t *testing.T) {
+		var observed []*lintprogram.Program
+		h := &Handler{
+			onGenerationPrograms: func(programs []*lintprogram.Program) {
+				observed = append(observed, programs...)
+			},
+		}
+		resp, err := h.HandleLint(api.LintRequest{
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Files:            []string{targetFile},
+			FileContents: map[string]string{
+				targetFile: "export function fn0(x: number): Promise<number> { return Promise.resolve(x); }\nfn0(2);\n",
+			},
+			Config: cfgJSON,
+		})
+		if err != nil {
+			t.Fatalf("HandleLint: %v", err)
+		}
+		if resp.FileCount != 1 || len(resp.Diagnostics) != 1 {
+			t.Fatalf("unexpected lintText response: FileCount=%d Diagnostics=%d", resp.FileCount, len(resp.Diagnostics))
+		}
+		if len(observed) != 1 || !observed[0].HasReclaimableCheckerPool() || observed[0].ConfiguredCheckerCount() != 1 {
+			t.Fatalf("expected 1-checker reclaimable pool for non-fix lintText, got len=%d", len(observed))
+		}
+	})
+
+	t.Run("fix request keeps reusable non-one-shot pool", func(t *testing.T) {
+		var observed []*lintprogram.Program
+		h := &Handler{
+			onGenerationPrograms: func(programs []*lintprogram.Program) {
+				observed = append(observed, programs...)
+			},
+		}
+		_, err := h.HandleLint(api.LintRequest{
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Files:            []string{targetFile},
+			Fix:              true,
+			Config:           cfgJSON,
+		})
+		if err != nil {
+			t.Fatalf("HandleLint(Fix=true): %v", err)
+		}
+		if len(observed) == 0 {
+			t.Fatal("expected at least 1 program for Fix=true")
+		}
+		for i, prog := range observed {
+			if prog.HasReclaimableCheckerPool() {
+				t.Fatalf("program[%d] unexpectedly used one-shot reclaimable pool when Fix=true", i)
+			}
+		}
+	})
 }

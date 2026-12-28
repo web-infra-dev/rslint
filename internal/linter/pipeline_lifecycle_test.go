@@ -4050,7 +4050,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 		}
 	})
 
-	t.Run("syntax projection queries charge 128 units both during native lint and alongside encoded SourceFiles output", func(t *testing.T) {
+	t.Run("syntax projection queries reuse live weak ASTs and charge 128 units only after detached fallback parse", func(t *testing.T) {
 		previous := runtime.GOMAXPROCS(12)
 		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
@@ -4086,10 +4086,10 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 		}
 
 		// Part 1: While native lint is STILL running on the 256-file checker-free unit
-		// (128 units), 256 AST projection queries allocate 256 separate trees (+128 units)
-		// immediately. When a peer finishes leaving 1,220 + 128 = 1,348 base units:
-		// - With 0 queries: 1,348 + 275 = 1,623 <= 1,650 (control starts!).
-		// - With 256 projection queries: 1,348 + 128 + 275 = 1,751 > 1,650 (stays queued!).
+		// (128 units), 256 AST projection queries reuse the live weak SourceFile ASTs
+		// with zero detached parses (+0 units). When Peer 0 finishes leaving 1,250 + 128 = 1,378
+		// base units, the 190-unit waiting project admits immediately (1,378 + 190 = 1,568 <= 1,650)
+		// whether or not projection queries ran.
 		for _, issueQueries := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
 				peer0Entered := make(chan struct{})
@@ -4287,35 +4287,16 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 
 				unblockPeer0()
 				synctest.Wait()
-				if issueQueries {
-					// 1,250 + 128 (native) + 128 (query cache) = 1,506; 1,506 + 190 = 1,696 > 1,650!
-					select {
-					case <-waitingAcquired:
-						t.Fatal("190-unit waiting project started while native lint + 256 cached query ASTs held 1,506 units")
-					default:
-					}
-					// Release the plugin FIRST while native lint remains paused: closing the
-					// syntax session must drop the 128-unit query cache immediately so the
-					// 190-unit waiting project admits at 1,250 + 128 = 1,378 (+ 190 = 1,568 <= 1,650)
-					// before native lint resumes.
-					unblockLastPluginReply()
-					synctest.Wait()
-					select {
-					case <-waitingAcquired:
-					default:
-						t.Fatal("190-unit waiting project remained queued after plugin closed its query session while native lint stayed paused")
-					}
-					unblockPluginNative()
-				} else {
-					// Control: 1,250 + 128 + 0 = 1,378; 1,378 + 190 = 1,568 <= 1,650!
-					select {
-					case <-waitingAcquired:
-					default:
-						t.Fatal("zero-query control failed to admit 190-unit waiting project at 1,378 units")
-					}
-					unblockPluginNative()
-					unblockLastPluginReply()
+				// Weak AST reuse avoids parsing detached copies while native lint
+				// retains the Program, so 1,250 + 128 + 190 = 1,568 <= 1,650 admits
+				// immediately for both issueQueries=false and issueQueries=true.
+				select {
+				case <-waitingAcquired:
+				default:
+					t.Fatalf("issueQueries=%v: 190-unit waiting project did not admit at 1,378 units", issueQueries)
 				}
+				unblockPluginNative()
+				unblockLastPluginReply()
 
 				unblockPeer1()
 				if runErr := <-done; runErr != nil {
@@ -4325,11 +4306,9 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 		}
 
 		// Part 2: After native lint finishes on a 256-file checker-free unit with
-		// Demand.SourceFiles=true, the 256 original response ASTs (128 units) AND
-		// the 256 separate query-session ASTs (128 units) are distinct allocations
-		// totaling 256 units (NOT clipped to 128 by the pre-downgrade allowance).
-		// With a 1,150-unit peer (1,150 + 256 = 1,406), a 275-unit waiting project
-		// (1,406 + 275 = 1,681 > 1,650) MUST wait until the plugin replies!
+		// Demand.SourceFiles=true, the 256 original response ASTs remain live
+		// (128 units) and syntax projection queries reuse them via weak pointers
+		// without allocating 256 detached duplicates, so 1,150 + 128 + 246 = 1,524 <= 1,650 admits.
 		synctest.Test(t, func(t *testing.T) {
 			peerEntered := make(chan struct{})
 			markPeer := sync.OnceFunc(func() { close(peerEntered) })
@@ -4526,7 +4505,292 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			}
 			select {
 			case <-waitingAcquired:
-				t.Fatal("246-unit waiting project started while 128 response units + 128 query-cache units were both live")
+			default:
+				t.Fatal("246-unit waiting project did not admit when syntax projection reused retained response ASTs")
+			}
+
+			unblockLastPluginReply()
+			unblockPeer()
+			if runErr := <-done; runErr != nil {
+				t.Fatalf("RunPipeline: %v", runErr)
+			}
+		})
+
+		// Part 3: When native lint completes with Demand.SourceFiles=false and the
+		// original Program ASTs are GC-reclaimed before projection queries run, the
+		// weak pointers expire, detached fallback parsing runs, and recordSyntaxSessionParse
+		// charges +128 units until the syntax session closes.
+		synctest.Test(t, func(t *testing.T) {
+			peerEntered := make(chan struct{})
+			markPeer := sync.OnceFunc(func() { close(peerEntered) })
+			peer0Entered := make(chan struct{})
+			markPeer0 := sync.OnceFunc(func() { close(peer0Entered) })
+			pluginEntered := make(chan struct{})
+			markPlugin := sync.OnceFunc(func() { close(pluginEntered) })
+			pluginDispatchEntered := make(chan struct{})
+			markPluginDispatch := sync.OnceFunc(func() { close(pluginDispatchEntered) })
+			queriesDone := make(chan struct{})
+			markQueriesDone := sync.OnceFunc(func() { close(queriesDone) })
+
+			releasePeer := make(chan struct{})
+			unblockPeer := sync.OnceFunc(func() { close(releasePeer) })
+			defer unblockPeer()
+			releasePeer0 := make(chan struct{})
+			unblockPeer0 := sync.OnceFunc(func() { close(releasePeer0) })
+			defer unblockPeer0()
+			releasePluginNative := make(chan struct{})
+			unblockPluginNative := sync.OnceFunc(func() { close(releasePluginNative) })
+			defer unblockPluginNative()
+			allowPluginQueries := make(chan struct{})
+			unblockPluginQueries := sync.OnceFunc(func() { close(allowPluginQueries) })
+			defer unblockPluginQueries()
+			releaseLastPluginReply := make(chan struct{})
+			unblockLastPluginReply := sync.OnceFunc(func() { close(releaseLastPluginReply) })
+			defer unblockLastPluginReply()
+
+			const gcQueryFiles = 520
+			gcPluginDir := tspath.NormalizePath(t.TempDir())
+			gcPluginFiles := make(map[string]string, gcQueryFiles)
+			gcTargets := make([]string, 0, gcQueryFiles)
+			for i := range gcQueryFiles {
+				name := fmt.Sprintf("g_%03d.ts", i)
+				gcPluginFiles[name] = fmt.Sprintf("export const g_%d = %d;\n", i, i)
+				gcTargets = append(gcTargets, tspath.ResolvePath(gcPluginDir, name))
+			}
+			holdTarget := gcTargets[0]
+			var nativeDone atomic.Int32
+			var dispatchedFiles atomic.Int32
+			var weakProgram atomic.Pointer[weak.Pointer[compiler.Program]]
+			var weakSources atomic.Pointer[[]weak.Pointer[ast.SourceFile]]
+			var collectedMu sync.Mutex
+			collectedTS := make([]*EslintPluginFileTypeServices, 0, gcQueryFiles)
+			waitingAcquired := make(chan struct{}, 1)
+
+			loads := []GenerationLoad{
+				{
+					// Peer 1 weight = 150 + 836 + 240 = 1,226.
+					TargetCount:   836,
+					RootFileCount: 836,
+					CheckerCount:  4,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpPeer),
+								TargetsByProgram: [][]string{{peerPaths["peer.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{
+										Name: "native/peer_gc",
+										Run: func(rule.RuleContext) rule.RuleListeners {
+											markPeer()
+											<-releasePeer
+											return nil
+										},
+									}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Peer 0 weight = 150 + 62 = 212 (1,226 + 212 + 210 = 1,648 <= 1,650),
+					// keeping Waiting (205) queued until detached fallback parses run.
+					TargetCount:   62,
+					RootFileCount: 62,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpPeer0),
+								TargetsByProgram: [][]string{{peer0Paths["peer0.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{
+										Name: "native/peer0_gc",
+										Run: func(rule.RuleContext) rule.RuleListeners {
+											markPeer0()
+											<-releasePeer0
+											return nil
+										},
+									}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Ephemeral 520-file checker-free unit (pre-load 420/2 = 210 < 212, > 205)
+					// built inside Acquire with no outer strong reference so its ASTs become
+					// GC-eligible once native lint finishes; detached fallback parses 520 files (+260 units).
+					TargetCount:   1,
+					RootFileCount: 420,
+					CheckerCount:  0,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						freshCP, _, freshErr := createInMemoryCompilerProgramAt(gcPluginDir, gcPluginFiles, nil)
+						if freshErr != nil {
+							return Generation{}, nil, freshErr
+						}
+						wp := weak.Make(freshCP)
+						weakProgram.Store(&wp)
+						sfs := freshCP.SourceFiles()
+						ws := make([]weak.Pointer[ast.SourceFile], 0, len(sfs))
+						for _, sf := range sfs {
+							ws = append(ws, weak.Make(sf))
+						}
+						weakSources.Store(&ws)
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(freshCP),
+								TargetsByProgram: [][]string{gcTargets},
+								RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{
+										{
+											Name: "native/plugin_gc",
+											Run: func(rule.RuleContext) rule.RuleListeners {
+												if sf.FileName().AsString() == holdTarget {
+													markPlugin()
+													<-releasePluginNative
+												}
+												nativeDone.Add(1)
+												return nil
+											},
+										},
+										{Name: "plugin/syntax_query_gc", IsEslintPluginRule: true, Severity: rule.SeverityError},
+									}
+								},
+							},
+							Plugin: &PluginGeneration{},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+				{
+					// Waiting weight = 150 + 55 = 205 (< 210 in LPT order):
+					// - With 260 detached query-cache units: 1,226 + 260 + 205 = 1,691 > 1,650 (waits!).
+					// - After syntax session closes: 1,226 + 205 = 1,431 <= 1,650 (admits!).
+					TargetCount:   1,
+					RootFileCount: 55,
+					CheckerCount:  1,
+					Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+						waitingAcquired <- struct{}{}
+						return Generation{
+							Native: NativeGeneration{
+								Programs:         wrapTestPrograms(cpThird),
+								TargetsByProgram: [][]string{{thirdPaths["w.ts"]}},
+								RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+									return []rule.ConfiguredRule{{Name: "native/w_gc", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+								},
+							},
+							Target: TargetProjection{
+								ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+							},
+						}, nil, nil
+					},
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, runErr := RunPipeline(
+					context.Background(),
+					NewLintRequest(
+						pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+						ObservationPolicy{
+							ProgramExecution: ProgramComplete,
+							Demand:           ArtifactDemand{SourceFiles: false},
+						},
+						EslintPluginDispatchFunc(func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+							collectedMu.Lock()
+							for i := range req.Files {
+								if req.Files[i].TypeServices == nil {
+									collectedMu.Unlock()
+									return nil, errors.New("missing syntax-only TypeServices")
+								}
+								collectedTS = append(collectedTS, req.Files[i].TypeServices)
+							}
+							collectedMu.Unlock()
+							if dispatchedFiles.Add(int32(len(req.Files))) >= gcQueryFiles {
+								markPluginDispatch()
+								<-allowPluginQueries
+								collectedMu.Lock()
+								allTS := slices.Clone(collectedTS)
+								collectedMu.Unlock()
+								for _, ts := range allTS {
+									src := ts.Binding.SourceFileName
+									if _, qErr := QueryEslintPluginTypes(ctx, EslintPluginTypeRequest{
+										Session:    ts.Session,
+										Generation: ts.Binding.Generation,
+										Projection: &src,
+									}); qErr != nil {
+										return nil, qErr
+									}
+								}
+								markQueriesDone()
+								<-releaseLastPluginReply
+							}
+							res := make([]EslintPluginFileResult, len(req.Files))
+							for i := range req.Files {
+								res[i] = EslintPluginFileResult{FilePath: req.Files[i].Path}
+							}
+							return &EslintPluginLintResult{Results: res}, nil
+						}),
+					),
+				)
+				done <- runErr
+			}()
+
+			<-peerEntered
+			<-peer0Entered
+			<-pluginEntered
+			<-pluginDispatchEntered
+			// Finish native lint once all plugin input ASTs have been projected
+			// and released so the ephemeral Program and all 520 original SourceFiles
+			// are GC-reclaimed before any syntax projection query runs.
+			unblockPluginNative()
+			synctest.Wait()
+			if got := nativeDone.Load(); got != gcQueryFiles {
+				t.Fatalf("nativeDone = %d, want %d", got, gcQueryFiles)
+			}
+			wp := weakProgram.Load()
+			ws := weakSources.Load()
+			if wp == nil || ws == nil {
+				t.Fatal("missing weakProgram/weakSources pointers")
+			}
+			allCollected := func() bool {
+				if wp.Value() != nil {
+					return false
+				}
+				for _, wsf := range *ws {
+					if wsf.Value() != nil {
+						return false
+					}
+				}
+				return true
+			}
+			for range 64 {
+				if allCollected() {
+					break
+				}
+				runtime.GC()
+				runtime.Gosched()
+			}
+			if !allCollected() {
+				t.Fatal("ephemeral syntax-only Program or SourceFiles remained reachable after native lint completed")
+			}
+
+			unblockPluginQueries()
+			<-queriesDone
+			unblockPeer0()
+			synctest.Wait()
+			select {
+			case <-waitingAcquired:
+				t.Fatal("205-unit waiting project started while 260 detached query-cache units held 1,486 units")
 			default:
 			}
 
@@ -4535,7 +4799,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 			select {
 			case <-waitingAcquired:
 			default:
-				t.Fatal("246-unit waiting project did not start after query cache and response finished")
+				t.Fatal("205-unit waiting project did not admit after detached syntax session closed")
 			}
 
 			unblockPeer()
@@ -4545,7 +4809,7 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 		})
 	})
 
-	t.Run("mixed typed and syntax-only generation accounts syntax query cache in post-native branch", func(t *testing.T) {
+	t.Run("mixed typed and syntax-only generation reuses live Program ASTs without adding query cache weight", func(t *testing.T) {
 		previous := runtime.GOMAXPROCS(12)
 		t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
@@ -4800,27 +5064,15 @@ func TestActiveSyntaxPluginRetainsRequestAndSyntaxSessionWeight(t *testing.T) {
 
 						unblockPeer0()
 						synctest.Wait()
-						if issueQueries {
-							select {
-							case <-waitingAcquired:
-								t.Fatalf("reclaimable=%v borrowed=%v: 190-unit waiting project started despite 1,030 + 407 + 128 = 1,565 active units in mixed generation", reclaimable, borrowed)
-							default:
-							}
-							unblockMixedPlugin()
-							synctest.Wait()
-							select {
-							case <-waitingAcquired:
-							default:
-								t.Fatalf("reclaimable=%v borrowed=%v: 190-unit waiting project did not start after mixed plugin finished", reclaimable, borrowed)
-							}
-						} else {
-							select {
-							case <-waitingAcquired:
-							default:
-								t.Fatalf("reclaimable=%v borrowed=%v: zero-query control failed to admit 190-unit waiting project at 1,437 active units", reclaimable, borrowed)
-							}
-							unblockMixedPlugin()
+						// Because the mixed typed Program keeps all 256 syntax-only ASTs alive,
+						// weak AST reuse avoids detached parses so 1,030 + 407 + 190 = 1,627 <= 1,650
+						// admits immediately for both issueQueries=false and issueQueries=true.
+						select {
+						case <-waitingAcquired:
+						default:
+							t.Fatalf("reclaimable=%v borrowed=%v issueQueries=%v: 190-unit waiting project did not admit at 1,437 units", reclaimable, borrowed, issueQueries)
 						}
+						unblockMixedPlugin()
 
 						unblockPeer1()
 						if runErr := <-done; runErr != nil {

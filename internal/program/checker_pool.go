@@ -67,6 +67,39 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 	}
 }
 
+// NewFullProgramReclaimableCheckerPoolFactory returns a CreateCheckerPool
+// callback for one-shot full-program checking (--type-check / --type-check-only).
+// Demand is floored at max(minDemand, directRoots, checkedImplementationFiles)
+// so checker count scales accurately for both tiny subprojects and thin-root
+// projects with many transitive .ts/.tsx files, while leaving targetPaths empty
+// so non-declaration files partition evenly across all checker slots.
+func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
+	return func(raw *compiler.Program) compiler.CheckerPool {
+		demand := max(0, minDemand)
+		if cmd := raw.CommandLine(); cmd != nil {
+			demand = max(demand, len(cmd.FileNames()))
+		}
+		files := raw.SourceFiles()
+		checkedFiles := 0
+		for _, sf := range files {
+			if sf != nil && !sf.IsDeclarationFile && !raw.IsSourceFileFromExternalLibrary(sf) && !raw.SkipTypeChecking(sf, false) {
+				checkedFiles++
+			}
+		}
+		demand = max(demand, checkedFiles)
+		count := PlannedCheckerCount(
+			raw.SingleThreaded(),
+			demand,
+			len(files),
+			raw.Options(),
+		)
+		pool := newReclaimableCheckerPool(raw, count, nil)
+		pool.fullProgram = true
+		pool.minDemand = demand
+		return pool
+	}
+}
+
 type checkerSlot struct {
 	checker *checker.Checker
 	mu      sync.Mutex
@@ -87,6 +120,8 @@ type reclaimableCheckerPool struct {
 	program         *compiler.Program
 	initMu          sync.Mutex
 	configuredCount int
+	fullProgram     bool
+	minDemand       int
 	targetPaths     []string
 	view            atomic.Pointer[checkerPoolView]
 }
@@ -107,13 +142,19 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 	if p.view.Load() != nil {
 		return
 	}
+	demand := targetCount
+	paths := targetPaths
+	if p.fullProgram {
+		demand = max(demand, p.minDemand)
+		paths = nil
+	}
 	p.configuredCount = max(1, PlannedCheckerCount(
 		p.program.SingleThreaded(),
-		targetCount,
+		demand,
 		len(p.program.SourceFiles()),
 		p.program.Options(),
 	))
-	p.targetPaths = slices.Clone(targetPaths)
+	p.targetPaths = slices.Clone(paths)
 }
 
 func (p *reclaimableCheckerPool) CheckerCount() int {

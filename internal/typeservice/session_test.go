@@ -1,17 +1,21 @@
 package typeservice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -3363,5 +3367,395 @@ func TestSessionRecordCacheRespectsCapacityBudgetForLargeUnicodeLiterals(t *test
 	session.recordMu.RUnlock()
 	if gotCharge != cap(stored.packet)+64 {
 		t.Fatalf("recordCacheBytes = %d, want %d (cap + overhead)", gotCharge, cap(stored.packet)+64)
+	}
+}
+
+func TestDescriptorSharedPackageNamesParityAndConcurrency(t *testing.T) {
+	const root = "/typeservice-descriptor-pkg-parity"
+	opts := &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+		Types:            []string{"ambient"},
+	}
+	overlay := map[string]string{
+		tspath.ResolvePath(root, "node_modules/@types/ambient/package.json"): `{"name":"@types/ambient","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/@types/ambient/index.d.ts"):   "declare const AMBIENT: number;\n",
+		tspath.ResolvePath(root, "node_modules/pkg-a/package.json"):          `{"name":"pkg-a","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "node_modules/pkg-a/index.d.ts"):            "export declare const a: number;\n",
+		tspath.ResolvePath(root, "local-pkg/package.json"):                   `{"name":"local-pkg","version":"1.0.0","types":"index.d.ts"}`,
+		tspath.ResolvePath(root, "local-pkg/index.d.ts"):                     "export declare const localVal: string;\n",
+		tspath.ResolvePath(root, "main.ts"):                                  "import { a } from 'pkg-a';\nimport { localVal } from './local-pkg';\nexport const out = [a, localVal, AMBIENT];\n",
+	}
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+	entry := tspath.ResolvePath(root, "main.ts")
+	raw, err := hostfs.CreateProgramFromOptions(false, opts, []string{entry}, hostfs.CreateCompilerHost(root, fs))
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+
+	// Build two fresh facades over the same compiler.Program: one calls Descriptor()
+	// cold (shared PackageNames path), the other calls PackageNamesForSourceFile +
+	// SourceFilePackageNames individually.
+	coldProg := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+	refProg := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+
+	sf := coldProg.GetSourceFile(entry)
+	session, err := New(t.Context(), coldProg, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer session.Close()
+
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatalf("Descriptor: %v", err)
+	}
+	wantOrdered := refProg.SourceFilePackageNames()
+	if len(desc.PackageNames) != len(wantOrdered) || len(wantOrdered) != 3 {
+		t.Fatalf("Descriptor.PackageNames = %+v, want %+v (len 3)", desc.PackageNames, wantOrdered)
+	}
+	for i, w := range wantOrdered {
+		if desc.PackageNames[i].Path != string(w.Path) || desc.PackageNames[i].Name != w.Name {
+			t.Fatalf("PackageNames[%d] = %+v, want %+v", i, desc.PackageNames[i], w)
+		}
+	}
+	for _, src := range desc.Sources {
+		refSF := refProg.GetSourceFile(src.FileName)
+		if refSF == nil {
+			t.Fatalf("missing ref source %q", src.FileName)
+		}
+		wantPackages := refProg.PackageNamesForSourceFile(refSF)
+		if !slices.Equal(src.Packages, wantPackages) {
+			t.Fatalf("source %q Packages = %v, want %v", src.FileName, src.Packages, wantPackages)
+		}
+	}
+
+	// Concurrent cold Descriptor + PackageNamesForSourceFile + SourceFilePackageNames under -race.
+	raceProg := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+	raceSession, err := New(t.Context(), raceProg, []*ast.SourceFile{raceProg.GetSourceFile(entry)})
+	if err != nil {
+		t.Fatalf("race New: %v", err)
+	}
+	defer raceSession.Close()
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			d, descErr := raceSession.Descriptor()
+			if descErr != nil || len(d.PackageNames) != len(wantOrdered) {
+				t.Errorf("concurrent Descriptor: len=%d err=%v", len(d.PackageNames), descErr)
+			}
+		})
+		wg.Go(func() {
+			if got := raceProg.SourceFilePackageNames(); len(got) != len(wantOrdered) {
+				t.Errorf("concurrent SourceFilePackageNames: len=%d", len(got))
+			}
+		})
+		wg.Go(func() {
+			for _, f := range raceProg.SourceFiles() {
+				_ = raceProg.PackageNamesForSourceFile(f)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestNewSyntaxOnlyWeakASTReuseAndGCReclamation(t *testing.T) {
+	const root = "/typeservice-syntax-weak-gc"
+	entry := tspath.ResolvePath(root, "input.ts")
+	src := "export const greeting: string = 'hello';\nexport function twice(n: number) { return n * 2; }\n"
+
+	var (
+		session   *Session
+		weakRaw   weak.Pointer[compiler.Program]
+		weakFile  weak.Pointer[ast.SourceFile]
+		parseHits atomic.Int32
+	)
+	func() {
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{entry: src})
+		raw, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{NoLib: core.TSTrue}, []string{entry}, hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		prog := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+		file := prog.GetSourceFile(entry)
+		if file == nil {
+			t.Fatal("missing fixture source file")
+		}
+		weakRaw = weak.Make(raw)
+		weakFile = weak.Make(file)
+
+		session, err = NewSyntaxOnly(t.Context(), prog, []*ast.SourceFile{file})
+		if err != nil {
+			t.Fatalf("NewSyntaxOnly: %v", err)
+		}
+		session.SetOnSyntaxParse(func() { parseHits.Add(1) })
+
+		desc, err := session.Descriptor()
+		if err != nil {
+			t.Fatalf("Descriptor: %v", err)
+		}
+
+		// While the original Program AST is alive, Source() reuses it directly
+		// without invoking parser.ParseSourceFile or onParse.
+		got, err := session.Source(desc.Generation, entry)
+		if err != nil {
+			t.Fatalf("Source while live: %v", err)
+		}
+		if got != file {
+			t.Fatal("expected Source() to reuse live Program *ast.SourceFile via weak pointer")
+		}
+		if hits := parseHits.Load(); hits != 0 {
+			t.Fatalf("onParse fired %d times while original AST was alive, want 0", hits)
+		}
+		if _, err := session.Query(t.Context(), Query{
+			Scope:   Scope{Generation: desc.Generation},
+			Request: &NodeRequest{Op: "nodeRecord", Node: NodeRef{File: entry, Index: 1}},
+		}); err != nil {
+			t.Fatalf("nodeRecord while live: %v", err)
+		}
+		if hits := parseHits.Load(); hits != 0 {
+			t.Fatalf("onParse fired %d times after nodeRecord while original AST was alive, want 0", hits)
+		}
+	}()
+	defer session.Close()
+
+	// Dropping Program and SourceFile references must allow full GC reclamation
+	// even while the syntax-only Session remains open.
+	deadline := time.Now().Add(5 * time.Second)
+	for weakRaw.Value() != nil || weakFile.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("Program/SourceFile remained reachable while syntax-only session was open (raw=%v file=%v)",
+				weakRaw.Value() != nil, weakFile.Value() != nil)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatalf("Descriptor after GC: %v", err)
+	}
+
+	// Concurrent post-GC queries must transparently fall back to parsing and
+	// caching one detached AST and invoke onParse exactly once.
+	var wg sync.WaitGroup
+	var parsedPtr atomic.Pointer[ast.SourceFile]
+	for range 8 {
+		wg.Go(func() {
+			sf, srcErr := session.Source(desc.Generation, entry)
+			if srcErr != nil || sf == nil {
+				t.Errorf("post-GC Source: sf=%v err=%v", sf, srcErr)
+				return
+			}
+			if prev := parsedPtr.Swap(sf); prev != nil && prev != sf {
+				t.Errorf("post-GC Source returned distinct detached *ast.SourceFile instances")
+			}
+			if _, queryErr := session.Query(t.Context(), Query{
+				Scope:   Scope{Generation: desc.Generation},
+				Request: &NodeRequest{Op: "nodeRecord", Node: NodeRef{File: entry, Index: 1}},
+			}); queryErr != nil {
+				t.Errorf("post-GC nodeRecord: %v", queryErr)
+			}
+		})
+	}
+	wg.Wait()
+
+	if hits := parseHits.Load(); hits != 1 {
+		t.Fatalf("post-GC onParse fired %d times, want 1", hits)
+	}
+}
+
+func TestNewSyntaxOnlyWeakASTAndPostGCByteParity(t *testing.T) {
+	const root = "/typeservice-syntax-gc-parity"
+	tsPath := tspath.ResolvePath(root, "rich.ts")
+	dtsPath := tspath.ResolvePath(root, "ambient.d.ts")
+	tsSource := `export function compute(flag: boolean): number {
+  const self = this;
+  if (flag) {
+    return 1;
+    const dead = 2;
+  }
+  return self ? 3 : 4;
+}
+export class Box {
+  value() {
+    return this;
+  }
+}
+`
+	dtsSource := `declare namespace Ambient {
+  export const version: number;
+  export function ping(): void;
+}
+export declare const token: string;
+`
+
+	var (
+		session       *Session
+		weakRaw       weak.Pointer[compiler.Program]
+		weakTS        weak.Pointer[ast.SourceFile]
+		weakDTS       weak.Pointer[ast.SourceFile]
+		parseHits     atomic.Int32
+		beforeTrees   map[string][]byte
+		beforeRecords map[string][][]byte
+		nodeIndices   map[string][]uint32
+	)
+	func() {
+		fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+			tsPath:  tsSource,
+			dtsPath: dtsSource,
+		})
+		raw, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{NoLib: core.TSTrue}, []string{tsPath, dtsPath}, hostfs.CreateCompilerHost(root, fs))
+		if err != nil {
+			t.Fatalf("CreateProgramFromOptions: %v", err)
+		}
+		prog := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+		tsFile := prog.GetSourceFile(tsPath)
+		dtsFile := prog.GetSourceFile(dtsPath)
+		if tsFile == nil || dtsFile == nil {
+			t.Fatal("missing fixture source files")
+		}
+		weakRaw = weak.Make(raw)
+		weakTS = weak.Make(tsFile)
+		weakDTS = weak.Make(dtsFile)
+
+		session, err = NewSyntaxOnly(t.Context(), prog, []*ast.SourceFile{tsFile, dtsFile})
+		if err != nil {
+			t.Fatalf("NewSyntaxOnly: %v", err)
+		}
+		session.SetOnSyntaxParse(func() { parseHits.Add(1) })
+
+		desc, err := session.Descriptor()
+		if err != nil {
+			t.Fatalf("Descriptor: %v", err)
+		}
+
+		beforeTrees = make(map[string][]byte, 2)
+		beforeRecords = make(map[string][][]byte, 2)
+		nodeIndices = make(map[string][]uint32, 2)
+		for _, path := range []string{tsPath, dtsPath} {
+			sf, srcErr := session.Source(desc.Generation, path)
+			if srcErr != nil || sf == nil {
+				t.Fatalf("pre-GC Source(%q): sf=%v err=%v", path, sf, srcErr)
+			}
+			tree, table, encErr := encoder.EncodeSourceFile(sf)
+			if encErr != nil {
+				t.Fatalf("pre-GC EncodeSourceFile(%q): %v", path, encErr)
+			}
+			beforeTrees[path] = bytes.Clone(tree)
+
+			var queries []Query
+			for idx := uint32(1); idx < uint32(len(table.Nodes)); idx++ {
+				if table.Nodes[idx] == nil {
+					continue
+				}
+				nodeIndices[path] = append(nodeIndices[path], idx)
+				queries = append(queries, Query{
+					Scope:   Scope{Generation: desc.Generation},
+					Request: &NodeRequest{Op: "nodeRecord", Node: NodeRef{File: path, Index: idx}},
+				})
+			}
+			packets, queryErr := session.QueryBatch(t.Context(), queries)
+			if queryErr != nil {
+				t.Fatalf("pre-GC QueryBatch(%q): %v", path, queryErr)
+			}
+			beforeRecords[path] = packets
+		}
+		if hits := parseHits.Load(); hits != 0 {
+			t.Fatalf("pre-GC onParse fired %d times, want 0", hits)
+		}
+	}()
+	defer session.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for weakRaw.Value() != nil || weakTS.Value() != nil || weakDTS.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("Program/SourceFiles remained live before post-GC parity check (raw=%v ts=%v dts=%v)",
+				weakRaw.Value() != nil, weakTS.Value() != nil, weakDTS.Value() != nil)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatalf("post-GC Descriptor: %v", err)
+	}
+	for _, path := range []string{tsPath, dtsPath} {
+		sf, srcErr := session.Source(desc.Generation, path)
+		if srcErr != nil || sf == nil {
+			t.Fatalf("post-GC Source(%q): sf=%v err=%v", path, sf, srcErr)
+		}
+		afterTree, _, encErr := encoder.EncodeSourceFile(sf)
+		if encErr != nil {
+			t.Fatalf("post-GC EncodeSourceFile(%q): %v", path, encErr)
+		}
+		if !bytes.Equal(afterTree, beforeTrees[path]) {
+			t.Fatalf("EncodeSourceFile(%q) diverged after GC reclamation (before len=%d, after len=%d)",
+				path, len(beforeTrees[path]), len(afterTree))
+		}
+		var queries []Query
+		for _, idx := range nodeIndices[path] {
+			queries = append(queries, Query{
+				Scope:   Scope{Generation: desc.Generation},
+				Request: &NodeRequest{Op: "nodeRecord", Node: NodeRef{File: path, Index: idx}},
+			})
+		}
+		afterRecords, queryErr := session.QueryBatch(t.Context(), queries)
+		if queryErr != nil {
+			t.Fatalf("post-GC QueryBatch(%q): %v", path, queryErr)
+		}
+		if len(afterRecords) != len(beforeRecords[path]) {
+			t.Fatalf("nodeRecord batch len(%q) = %d, want %d", path, len(afterRecords), len(beforeRecords[path]))
+		}
+		for i := range afterRecords {
+			if !bytes.Equal(afterRecords[i], beforeRecords[path][i]) {
+				t.Fatalf("nodeRecord(%q, index=%d) diverged after GC reclamation", path, nodeIndices[path][i])
+			}
+		}
+	}
+	if hits := parseHits.Load(); hits != 2 {
+		t.Fatalf("post-GC onParse fired %d times, want 2", hits)
+	}
+
+	// Verify content-mapped SourceFiles bypass weakSource reuse.
+	mappedFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		tsPath: "export const mapped = 1;\n",
+	})
+	mappedRaw, err := hostfs.CreateProgramFromOptions(false, &core.CompilerOptions{NoLib: core.TSTrue}, []string{tsPath}, hostfs.CreateCompilerHost(root, mappedFS))
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions(mapped): %v", err)
+	}
+	mappedProg := program.NewOwnedFromCompilers([]*compiler.Program{mappedRaw})[0]
+	mappedFile := mappedProg.GetSourceFile(tsPath)
+	mappedFile.SetContentMapperInfo(ast.ContentMapperSourceFileInfo{
+		ContentMapper: "test-mapper",
+		OriginalText:  "raw content",
+	})
+	if canReuseSyntaxSource(mappedFile) {
+		t.Fatal("canReuseSyntaxSource(mappedFile) = true, want false for content-mapped SourceFile")
+	}
+	mappedSession, err := NewSyntaxOnly(t.Context(), mappedProg, []*ast.SourceFile{mappedFile})
+	if err != nil {
+		t.Fatalf("NewSyntaxOnly(mapped): %v", err)
+	}
+	defer mappedSession.Close()
+	var mappedParses atomic.Int32
+	mappedSession.SetOnSyntaxParse(func() { mappedParses.Add(1) })
+	mappedDesc, err := mappedSession.Descriptor()
+	if err != nil {
+		t.Fatalf("Descriptor(mapped): %v", err)
+	}
+	detached, err := mappedSession.Source(mappedDesc.Generation, tsPath)
+	if err != nil || detached == nil {
+		t.Fatalf("Source(mapped): sf=%v err=%v", detached, err)
+	}
+	if detached == mappedFile {
+		t.Fatal("expected content-mapped SourceFile to bypass weakSource reuse")
+	}
+	if mappedParses.Load() != 1 {
+		t.Fatalf("content-mapped onParse count = %d, want 1", mappedParses.Load())
 	}
 }

@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -19,6 +21,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/zeebo/xxh3"
 )
 
 var nextGeneration atomic.Uint32
@@ -78,7 +81,7 @@ type Session struct {
 	// tracked entries well below each worker's 8 MiB fact LRU.
 	sentMask     map[recordCacheKey]uint64
 	sentMaskPrev map[recordCacheKey]uint64
-	slotEpoch    [maxSentMaskSlots]uint32
+	slotEpoch    [maxSentMaskSlots]atomic.Uint32
 }
 
 const (
@@ -210,9 +213,11 @@ func directRecordCacheKey(req Request) (uint8, uint32, bool) {
 	}
 }
 
-// syntaxSessionData stores only detached value metadata and source text so
-// syntax-only sessions never retain a Program or compiler SourceFile, while
-// lazily caching each parsed AST across queries until Session.Close.
+// syntaxSessionData stores detached value metadata, source text, and a weak
+// reference to each admitted SourceFile AST so syntax-only sessions never
+// retain a Program or compiler SourceFile, reusing the live AST while the
+// Program remains reachable and lazily caching a freshly parsed detached AST
+// once it has been reclaimed.
 type syntaxSessionData struct {
 	currentDirectory string
 	compilerOptions  json.RawMessage
@@ -228,17 +233,43 @@ type syntaxSourceEntry struct {
 	fileName     string
 	path         tspath.PathKey
 	text         string
+	hash         xxh3.Uint128
 	parseOptions ast.SourceFileParseOptions
 	scriptKind   core.ScriptKind
 	desc         Source
 
-	parseOnce sync.Once
-	parsed    *ast.SourceFile
+	weakSource weak.Pointer[ast.SourceFile]
+	parseOnce  sync.Once
+	parsed     *ast.SourceFile
+}
+
+// canReuseSyntaxSource reports whether f is a bound, untransformed AST that
+// matches parser.ParseSourceFile + binder.BindSourceFile + Hash restoration
+// identically so weak reuse and post-GC detached parsing never diverge.
+func canReuseSyntaxSource(f *ast.SourceFile) bool {
+	if f == nil || !f.IsBound() {
+		return false
+	}
+	return f.ContentMapper() == "" &&
+		f.SpanMap() == nil &&
+		f.OriginalText() == f.Text() &&
+		f.VirtualFileName() == "" &&
+		len(f.DiagnosticDirectives()) == 0 &&
+		len(f.SupplementalSourceFiles()) == 0 &&
+		f.CanonicalSourceFile() == nil
 }
 
 func (e *syntaxSourceEntry) sourceFile(onParse *atomic.Pointer[func()]) *ast.SourceFile {
+	if sf := e.weakSource.Value(); sf != nil {
+		return sf
+	}
 	e.parseOnce.Do(func() {
-		e.parsed = parser.ParseSourceFile(e.parseOptions, e.text, e.scriptKind)
+		parsed := parser.ParseSourceFile(e.parseOptions, e.text, e.scriptKind)
+		if parsed != nil {
+			parsed.Hash = e.hash
+			binder.BindSourceFile(parsed)
+		}
+		e.parsed = parsed
 		if e.parsed != nil && onParse != nil {
 			if fn := onParse.Load(); fn != nil && *fn != nil {
 				(*fn)()
@@ -356,13 +387,19 @@ func newSession(ctx context.Context, p *program.Program, eligible []*ast.SourceF
 			if _, exists := data.files[fileName]; exists {
 				continue
 			}
+			var weakSource weak.Pointer[ast.SourceFile]
+			if canReuseSyntaxSource(f) {
+				weakSource = weak.Make(f)
+			}
 			entry := &syntaxSourceEntry{
 				fileName:     fileName,
 				path:         f.PathKey(),
 				text:         f.Text(),
+				hash:         f.Hash,
 				parseOptions: f.ParseOptions(),
 				scriptKind:   f.ScriptKind,
 				desc:         syntaxSource(f),
+				weakSource:   weakSource,
 			}
 			data.order = append(data.order, fileName)
 			data.files[fileName] = entry
@@ -527,7 +564,9 @@ func (s *Session) Close() {
 	s.sentMu.Lock()
 	s.sentMask = nil
 	s.sentMaskPrev = nil
-	s.slotEpoch = [maxSentMaskSlots]uint32{}
+	for i := range s.slotEpoch {
+		s.slotEpoch[i].Store(0)
+	}
 	s.sentMu.Unlock()
 	s.recordMu.Lock()
 	s.recordCache = nil
@@ -694,10 +733,12 @@ func (s *Session) Descriptor() (Descriptor, error) {
 		Sources:           make([]Source, 0, len(s.sourceFiles)),
 		DiagnosticSources: s.diagnosticSources(),
 	}
+	pkgBySource, pkgEntries := s.program.PackageNames()
+	resolution := opts.GetModuleResolutionKind()
+	isNodeResolution := core.ModuleResolutionKindNode16 <= resolution && resolution <= core.ModuleResolutionKindNodeNext
 	for _, f := range s.sourceFiles {
-		d.Sources = append(d.Sources, s.source(f))
+		d.Sources = append(d.Sources, s.source(f, pkgBySource[f.PathKey()], isNodeResolution))
 	}
-	pkgEntries := s.program.SourceFilePackageNames()
 	d.PackageNames = make([]PackageNameEntry, len(pkgEntries))
 	for i, entry := range pkgEntries {
 		d.PackageNames[i] = PackageNameEntry{
@@ -789,16 +830,12 @@ var formatExtensions = []string{
 	tspath.ExtensionDcts,
 }
 
-func (s *Session) source(f *ast.SourceFile) Source {
+func (s *Session) source(f *ast.SourceFile, packages []string, isNodeResolution bool) Source {
 	source := syntaxSource(f)
-	source.Packages = s.program.PackageNamesForSourceFile(f)
+	source.Packages = packages
 	source.External = s.program.IsSourceFileFromExternalLibrary(f)
 	source.DefaultLibrary = s.program.IsSourceFileDefaultLibrary(f)
-	resolution := core.ModuleResolutionKindUnknown
-	if opts := s.program.Options(); opts != nil {
-		resolution = opts.GetModuleResolutionKind()
-	}
-	if core.ModuleResolutionKindNode16 <= resolution && resolution <= core.ModuleResolutionKindNodeNext ||
+	if isNodeResolution ||
 		strings.Contains(source.FileName, "/node_modules/") || tspath.FileExtensionIsOneOf(source.FileName, formatExtensions) {
 		source.ImpliedNodeFormat = s.program.SourceFileMetadata(f).ImpliedNodeFormat
 	}
@@ -884,6 +921,7 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 		}
 	}
 	natives := make([]*ast.Node, len(queries))
+	resolvedFiles := make([]*ast.SourceFile, len(queries))
 	for i, q := range queries {
 		if ref := requestNode(q.Request); ref != nil {
 			f := s.sourceFile(ref.File)
@@ -898,6 +936,7 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 			if !s.syntaxOnly && !isNodeRec && !isProgram && f != nil && p != nil && !p.OwnsSourceFile(f) {
 				return nil, errors.New("semantic queries require a source file in Program")
 			}
+			resolvedFiles[i] = f
 			natives[i], err = resolveNode(f, *ref)
 			if err != nil {
 				return nil, err
@@ -912,8 +951,8 @@ func (s *Session) QueryBatch(ctx context.Context, queries []Query) (packets [][]
 	// single pass so interleaved hits never fracture checkBatch into multiple
 	// exclusive checker leases.
 	for i, q := range queries {
-		if r, ok := isNodeRecordRequest(q.Request); ok {
-			results[i] = nodeFacts(s.sourceFile(r.Node.File), natives[i])
+		if _, ok := isNodeRecordRequest(q.Request); ok {
+			results[i] = nodeFacts(resolvedFiles[i], natives[i])
 			continue
 		}
 		if tag, id, isRec := directRecordCacheKey(q.Request); isRec {

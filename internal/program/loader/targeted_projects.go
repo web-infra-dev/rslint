@@ -134,21 +134,6 @@ func newTargetedProjectExecution(
 	}
 }
 
-func (c *buildContext) createProjectProgramFromParsedConfig(
-	singleThreaded bool,
-	cwd string,
-	config *tsoptions.ParsedCommandLine,
-	sourceReferences bool,
-) (*compiler.Program, error) {
-	return c.createProjectProgramFromParsedConfigWithPool(
-		singleThreaded,
-		cwd,
-		config,
-		sourceReferences,
-		nil,
-	)
-}
-
 func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
 	singleThreaded bool,
 	cwd string,
@@ -458,7 +443,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 
-	oneShot := request.OneShot && request.Scope != AllDeclared
+	oneShot := request.OneShot
 	execution.oneShot = oneShot
 	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {

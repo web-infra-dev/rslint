@@ -3889,3 +3889,332 @@ func TestContentMapperResolutionForScopedAndProjectReferences(t *testing.T) {
 		t.Fatalf("NewFromBoundSources redirected ContentMapperResolutionFor invalid: %+v", boundLibRes)
 	}
 }
+
+func TestNearestPackageJSONDirectoryParityAndConcurrency(t *testing.T) {
+	const root = "/nearest-pkg-parity"
+	files := map[string]string{
+		tspath.ResolvePath(root, "package.json"):                 `{"name":"root-pkg","version":"1.0.0"}`,
+		tspath.ResolvePath(root, "packages/a/package.json"):      `{"name":"pkg-a","version":"1.0.0"}`,
+		tspath.ResolvePath(root, "packages/a/src/deep/index.ts"): "export const a = 1;\n",
+		tspath.ResolvePath(root, "packages/b/src/index.ts"):      "export const b = 2;\n",
+		tspath.ResolvePath(root, "tsconfig.json"):                `{"compilerOptions":{"noLib":true},"files":["packages/a/src/deep/index.ts","packages/b/src/index.ts"]}`,
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	raw, err := hostfs.CreateProgram(false, fsys, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fsys))
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+
+	cases := []struct {
+		dir  string
+		want string
+	}{
+		{tspath.ResolvePath(root, "packages/a/src/deep"), tspath.ResolvePath(root, "packages/a")},
+		{tspath.ResolvePath(root, "packages/a"), tspath.ResolvePath(root, "packages/a")},
+		{tspath.ResolvePath(root, "packages/b/src"), root},
+		{root, root},
+		{"/outside-no-package/sub/dir", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		got := prog.NearestPackageJSONDirectory(tc.dir)
+		if got != tc.want {
+			t.Errorf("NearestPackageJSONDirectory(%q) = %q, want %q", tc.dir, got, tc.want)
+		}
+		if tc.dir != "" {
+			if rooted, ok := tspath.TryRootedPathFromAbsolute(tc.dir); ok {
+				rawWant := raw.GetNearestAncestorDirectoryWithPackageJson(tspath.RootedDirectoryPathFromPath(rooted)).AsString()
+				if got != rawWant {
+					t.Errorf("NearestPackageJSONDirectory(%q) = %q, raw = %q", tc.dir, got, rawWant)
+				}
+			}
+		}
+	}
+
+	// Verify concurrent reads + cold package.json discovery under -race.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for iter := range 50 {
+				tc := cases[(g+iter)%len(cases)]
+				if got := prog.NearestPackageJSONDirectory(tc.dir); got != tc.want {
+					t.Errorf("concurrent NearestPackageJSONDirectory(%q) = %q, want %q", tc.dir, got, tc.want)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestFirstPartySourceFilesRightSizedCapacityAndNodeModulesParity(t *testing.T) {
+	const root = "/first-party-cap-test"
+	files := map[string]string{
+		tspath.ResolvePath(root, "root.d.ts"):     "export declare const rootDecl: number;\n",
+		tspath.ResolvePath(root, "imported.d.ts"): "export declare const importedDecl: number;\n",
+	}
+	var imports strings.Builder
+	imports.WriteString("import './imported.js';\n")
+	for i := range 120 {
+		pkg := fmt.Sprintf("dep-%03d", i)
+		files[tspath.ResolvePath(root, "node_modules/"+pkg+"/package.json")] = fmt.Sprintf(`{"name":%q,"version":"1.0.0","types":"index.d.ts"}`, pkg)
+		files[tspath.ResolvePath(root, "node_modules/"+pkg+"/index.d.ts")] = fmt.Sprintf("export declare const ext%d: number;\n", i)
+		fmt.Fprintf(&imports, "import %q;\n", pkg)
+	}
+	files[tspath.ResolvePath(root, "index.ts")] = imports.String() + "export const main = 1;\n"
+	files[tspath.ResolvePath(root, "tsconfig.json")] = `{"compilerOptions":{"module":"esnext","moduleResolution":"bundler","lib":["es2022"]},"files":["index.ts","root.d.ts"]}`
+
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	raw, err := hostfs.CreateProgram(false, fsys, root, "tsconfig.json", hostfs.CreateCompilerHost(root, fsys))
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	if len(prog.SourceFiles()) < 120 {
+		t.Fatalf("expected >= 120 total source files, got %d", len(prog.SourceFiles()))
+	}
+	got := prog.FirstPartySourceFiles()
+	if len(got) != 2 {
+		t.Fatalf("len(FirstPartySourceFiles) = %d, want 2 (index.ts + root.d.ts)", len(got))
+	}
+	if cap(got) > 4 {
+		t.Fatalf("cap(FirstPartySourceFiles) = %d (total=%d), want right-sized backing slice (<= 4)", cap(got), len(prog.SourceFiles()))
+	}
+
+	// Verify duplicate-package redirected .d.ts roots are still included when
+	// the canonical target is first-party (not marked as an external library).
+	t.Run("includes duplicate-package redirected root declaration file", func(t *testing.T) {
+		const dupRoot = "/first-party-redirect-root"
+		canonicalDts := tspath.ResolvePath(dupRoot, "node_modules/dup-pkg/index.d.ts")
+		redirectedRootDts := tspath.ResolvePath(dupRoot, "sub/node_modules/dup-pkg/index.d.ts")
+		dupFiles := map[string]string{
+			tspath.ResolvePath(dupRoot, "node_modules/dup-pkg/package.json"): `{"name":"dup-pkg","version":"1.0.0","types":"index.d.ts"}`,
+			canonicalDts: "export declare const dup: number;\n",
+			tspath.ResolvePath(dupRoot, "sub/node_modules/dup-pkg/package.json"): `{"name":"dup-pkg","version":"1.0.0","types":"index.d.ts"}`,
+			redirectedRootDts:                            "export declare const dup: number;\n",
+			tspath.ResolvePath(dupRoot, "sub/use.ts"):    "import { dup } from 'dup-pkg';\nexport const subVal = dup;\n",
+			tspath.ResolvePath(dupRoot, "entry.ts"):      "/// <reference path=\"./node_modules/dup-pkg/index.d.ts\" />\nimport { dup } from 'dup-pkg';\nimport { subVal } from './sub/use';\nexport const total = dup + subVal;\n",
+			tspath.ResolvePath(dupRoot, "tsconfig.json"): `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["entry.ts","sub/node_modules/dup-pkg/index.d.ts"]}`,
+		}
+		dupFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), dupFiles)
+		dupRaw, err := hostfs.CreateProgram(false, dupFS, dupRoot, "tsconfig.json", hostfs.CreateCompilerHost(dupRoot, dupFS))
+		if err != nil {
+			t.Fatalf("CreateProgram(dup): %v", err)
+		}
+		dupProg := lintprogram.NewFromCompiler(dupRaw)
+		canonicalSF := dupProg.GetSourceFile(canonicalDts)
+		if canonicalSF == nil {
+			t.Fatal("missing canonical dup-pkg/index.d.ts source file")
+		}
+		if dupProg.IsSourceFileFromExternalLibrary(canonicalSF) {
+			t.Fatal("fixture expected canonical dup-pkg/index.d.ts to have depth 0 (non-external)")
+		}
+		if dupRaw.CommandLine().FilePaths().Has(canonicalSF.PathKey()) {
+			t.Fatal("fixture expected canonical dup-pkg/index.d.ts not to be directly in FilePaths")
+		}
+		if targets := dupRaw.GetRedirectTargets(canonicalSF.PathKey()); len(targets) == 0 {
+			t.Fatal("fixture did not populate redirectTargetsMap for duplicate package root")
+		}
+		firstParty := dupProg.FirstPartySourceFiles()
+		if !slices.Contains(firstParty, canonicalSF) {
+			t.Fatalf("FirstPartySourceFiles() dropped redirected root %q (got %d files)", canonicalDts, len(firstParty))
+		}
+	})
+}
+
+func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *testing.T) {
+	const root = "/reclaimable-decl-global-parity"
+	files := make(map[string]string, 66)
+	names := make([]string, 0, 66)
+	declOnly := tspath.ResolvePath(root, "ambient.d.ts")
+	names = append(names, declOnly)
+	files[declOnly] = "export declare const ambient: number;\n"
+	for i := range 64 {
+		name := tspath.ResolvePath(root, fmt.Sprintf("m_%02d.ts", i))
+		names = append(names, name)
+		if i%16 == 0 {
+			// Emit a declaration error (TS4094: private property on exported anonymous class type).
+			files[name] = fmt.Sprintf("export const leak%d = (() => { class Hidden%d { private secret = %d; } return new Hidden%d(); })();\n", i, i, i, i)
+		} else {
+			files[name] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		}
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := &core.CompilerOptions{
+		Module:      core.ModuleKindESNext,
+		Declaration: core.TSTrue,
+		NoLib:       core.TSTrue,
+	}
+
+	baseCfg := testParsedCommandLine(opts, names, host)
+	baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+	if err != nil {
+		t.Fatalf("baseline CreateProgram: %v", err)
+	}
+	baseProg := lintprogram.NewFromCompiler(baseRaw)
+
+	recCfg := testParsedCommandLine(opts, names, host)
+	recRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		recCfg,
+		host,
+		false,
+		lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(names)),
+	)
+	if err != nil {
+		t.Fatalf("reclaimable CreateProgram: %v", err)
+	}
+	recProg := lintprogram.NewFromCompiler(recRaw)
+	if got := recProg.ConfiguredCheckerCount(); got != 4 {
+		t.Fatalf("full-program reclaimable ConfiguredCheckerCount = %d, want 4", got)
+	}
+	// Verify ConfigureReclaimableTargets on a full-program pool respects its
+	// minDemand floor (never downgrades below root count) and can still upgrade
+	// when bound targets exceed initial roots.
+	recProg.ConfigureReclaimableTargets(1, names[1:2])
+	if got := recProg.ConfiguredCheckerCount(); got != 4 {
+		t.Fatalf("full-program pool downgraded ConfiguredCheckerCount to %d on 1 bound target, want 4", got)
+	}
+	thinCfg := testParsedCommandLine(opts, names[:2], host)
+	thinRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		thinCfg,
+		host,
+		false,
+		lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
+	)
+	if err != nil {
+		t.Fatalf("thin full-program CreateProgram: %v", err)
+	}
+	thinProg := lintprogram.NewFromCompiler(thinRaw)
+	if got := thinProg.ConfiguredCheckerCount(); got != 1 {
+		t.Fatalf("thin full-program initial ConfiguredCheckerCount = %d, want 1", got)
+	}
+	thinProg.ConfigureReclaimableTargets(65, names)
+	if got := thinProg.ConfiguredCheckerCount(); got != 2 {
+		// 2 total files in thinRaw caps PlannedCheckerCount at len(files) = 2.
+		t.Fatalf("thin full-program upgraded ConfiguredCheckerCount = %d, want 2", got)
+	}
+
+	diagSigs := func(diags []*ast.Diagnostic) []string {
+		out := make([]string, len(diags))
+		for i, d := range diags {
+			file := ""
+			if d.File() != nil {
+				file = d.File().FileName().AsString()
+			}
+			out[i] = fmt.Sprintf("%s:%d:%d", file, d.Code(), d.Pos())
+		}
+		return out
+	}
+
+	ctx := t.Context()
+	wantDecl := diagSigs(baseProg.CompilerQueries().Diagnostics(ctx, lintprogram.DeclarationDiagnostics, nil))
+	gotDecl := diagSigs(recProg.CompilerQueries().Diagnostics(ctx, lintprogram.DeclarationDiagnostics, nil))
+	if len(wantDecl) != 4 {
+		t.Fatalf("expected 4 declaration diagnostics, got %v", wantDecl)
+	}
+	if !slices.Equal(gotDecl, wantDecl) {
+		t.Fatalf("DeclarationDiagnostics mismatch:\ngot:  %v\nwant: %v", gotDecl, wantDecl)
+	}
+
+	wantGlob := diagSigs(baseProg.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil))
+	gotGlob := diagSigs(recProg.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil))
+	if !slices.Equal(gotGlob, wantGlob) {
+		t.Fatalf("GlobalDiagnostics mismatch:\ngot:  %v\nwant: %v", gotGlob, wantGlob)
+	}
+
+	// Verify 1-checker reclaimable pool bounds DeclarationDiagnostics(nil) goroutines to caller.
+	singleCfg := testParsedCommandLine(opts, names, host)
+	singleRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false,
+		singleCfg,
+		host,
+		false,
+		lintprogram.NewReclaimableCheckerPoolFactory(1, names[1:2]),
+	)
+	if err != nil {
+		t.Fatalf("single-checker CreateProgram: %v", err)
+	}
+	singleProg := lintprogram.NewFromCompiler(singleRaw)
+	_, releaseHeld := singleProg.TypeCheckerForFileExclusive(ctx, singleProg.GetSourceFile(names[1]))
+	releaseOnce := sync.OnceFunc(releaseHeld)
+	defer releaseOnce()
+
+	baseGoroutines := runtime.NumGoroutine()
+	started := make(chan struct{})
+	declCh := make(chan []*ast.Diagnostic, 1)
+	go func() {
+		close(started)
+		declCh <- singleProg.CompilerQueries().Diagnostics(ctx, lintprogram.DeclarationDiagnostics, nil)
+	}()
+	<-started
+	time.Sleep(25 * time.Millisecond)
+	if extra := runtime.NumGoroutine() - baseGoroutines; extra > 8 {
+		t.Fatalf("DeclarationDiagnostics(nil) spawned %d extra goroutines while sole checker was held, want <= 8", extra)
+	}
+	releaseOnce()
+	if gotSingle := diagSigs(<-declCh); !slices.Equal(gotSingle, wantDecl) {
+		t.Fatalf("1-checker DeclarationDiagnostics mismatch:\ngot:  %v\nwant: %v", gotSingle, wantDecl)
+	}
+
+	// Verify GlobalDiagnostics on an external pool (mirroring project.CheckerPool)
+	// still merges both collector.GetGlobalDiagnostics() and the CheckerLifetimeAPI checker.
+	var extGetCheckerCalls atomic.Int32
+	extRaw, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+		ProgramConfig: compiler.ProgramConfig{Config: baseCfg},
+		ProgramHosts:  compiler.ProgramHosts{Host: host},
+		ProgramFactories: compiler.ProgramFactories{
+			CreateCheckerPool: func(prog *compiler.Program) compiler.CheckerPool {
+				return &countingExternalGlobalPool{
+					program: prog,
+					calls:   &extGetCheckerCalls,
+					extra: []*ast.Diagnostic{
+						ast.NewDiagnostic(nil, core.NewTextRange(0, 0), diagnostics.Cannot_find_global_type_0, "ExternalPoolGlobal"),
+					},
+				}
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compiler.NewProgram(external): %v", err)
+	}
+	extProg := lintprogram.NewFromCompiler(extRaw)
+	extGlobs := extProg.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+	if extGetCheckerCalls.Load() != 1 {
+		t.Fatalf("external pool GlobalDiagnostics called GetChecker %d times, want 1", extGetCheckerCalls.Load())
+	}
+	foundExtra := false
+	for _, d := range extGlobs {
+		if d.Code() == diagnostics.Cannot_find_global_type_0.Code() {
+			foundExtra = true
+			break
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("external pool GlobalDiagnostics lost collector global diagnostic: %+v", extGlobs)
+	}
+}
+
+type countingExternalGlobalPool struct {
+	program *compiler.Program
+	once    sync.Once
+	checker *checker.Checker
+	mu      sync.Mutex
+	calls   *atomic.Int32
+	extra   []*ast.Diagnostic
+}
+
+func (p *countingExternalGlobalPool) GetChecker(_ context.Context, _ *ast.SourceFile) (*checker.Checker, func()) {
+	p.calls.Add(1)
+	p.once.Do(func() {
+		p.checker, _ = checker.NewChecker(p.program, nil)
+	})
+	p.mu.Lock()
+	return p.checker, sync.OnceFunc(func() { p.mu.Unlock() })
+}
+
+func (p *countingExternalGlobalPool) GetGlobalDiagnostics() []*ast.Diagnostic {
+	return slices.Clone(p.extra)
+}

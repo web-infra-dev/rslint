@@ -2,12 +2,23 @@ package program
 
 import (
 	"context"
+	"reflect"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 )
+
+var compilerPackagePath = reflect.TypeFor[compiler.Program]().PkgPath()
+
+func isDefaultCompilerCheckerPool(pool compiler.CheckerPool) bool {
+	t := reflect.TypeOf(pool)
+	return t != nil &&
+		t.Kind() == reflect.Pointer &&
+		t.Elem().Name() == "checkerPool" &&
+		t.Elem().PkgPath() == compilerPackagePath
+}
 
 // CompilerQueries provides read-only program-wide queries. Diagnostics may
 // acquire multiple checker shards and must run outside a file checker lease.
@@ -53,10 +64,22 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		if len(b.raw.SourceFiles()) == 0 {
 			return nil
 		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		if unlock := b.isolatedDeclReadLock(); unlock != nil {
 			defer unlock()
 		}
 		pool := b.raw.GetCheckerPool()
+		if reclaimable, ok := pool.(*reclaimableCheckerPool); ok {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return reclaimable.GetGlobalDiagnostics()
+		}
+		if isDefaultCompilerCheckerPool(pool) {
+			return b.raw.GetGlobalDiagnostics(ctx)
+		}
 		var globals []*ast.Diagnostic
 		if collector, ok := pool.(interface{ GetGlobalDiagnostics() []*ast.Diagnostic }); ok {
 			globals = collector.GetGlobalDiagnostics()
@@ -123,6 +146,14 @@ func (b *compilerBackend) Diagnostics(ctx context.Context, kind DiagnosticKind, 
 		}
 		if file == nil {
 			ctx = core.WithRequestID(ctx, "")
+			if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+				return pool.collectGroupedFileDiagnostics(
+					ctx,
+					b.raw.SourceFiles(),
+					func(sf *ast.SourceFile) bool { return sf == nil || sf.IsDeclarationFile },
+					b.raw.GetDeclarationDiagnostics,
+				)
+			}
 		}
 		return b.raw.GetDeclarationDiagnostics(ctx, file)
 	default:

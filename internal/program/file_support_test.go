@@ -3,8 +3,12 @@ package program
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestCompilerOptionsSupportFileName(t *testing.T) {
@@ -48,4 +52,31 @@ func HasCachedResolvedModuleFileForTest(p *Program, fileName string) bool {
 	}
 	_, ok := p.cache.resolvedModuleFiles.Load(fileName)
 	return ok
+}
+
+func TestIsDefaultCompilerCheckerPool(t *testing.T) {
+	const root = "/default-checker-pool-fixture"
+	entry := tspath.ResolvePath(root, "index.ts")
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		entry: "export const value: number = 1;\n",
+	})
+	defaultProgram, err := hostfs.CreateProgramFromOptions(
+		false,
+		&core.CompilerOptions{NoLib: core.TSTrue},
+		[]string{entry},
+		hostfs.CreateCompilerHost(root, fsys),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptions: %v", err)
+	}
+	if !isDefaultCompilerCheckerPool(defaultProgram.GetCheckerPool()) {
+		t.Fatalf("isDefaultCompilerCheckerPool(defaultProgram.GetCheckerPool()) = false (type %T), want true", defaultProgram.GetCheckerPool())
+	}
+	reclaimable := newReclaimableCheckerPool(defaultProgram, 1, nil)
+	if isDefaultCompilerCheckerPool(reclaimable) {
+		t.Fatal("isDefaultCompilerCheckerPool(reclaimableCheckerPool) = true, want false")
+	}
+	if isDefaultCompilerCheckerPool(nil) {
+		t.Fatal("isDefaultCompilerCheckerPool(nil) = true, want false")
+	}
 }

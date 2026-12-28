@@ -353,14 +353,22 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		var plannedCheckers int
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
-		if request.OneShot && request.Scope != AllDeclared {
+		if request.OneShot {
+			demand := len(files)
+			if request.Scope == AllDeclared {
+				// Full-program --type-check / --type-check-only checks the whole
+				// project graph, not only the selected lint targets.
+				demand = max(demand, rootFileCount)
+				poolFactory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(demand)
+			} else {
+				poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(demand, reclaimableTargetPaths(files))
+			}
 			plannedCheckers = lintprogram.PlannedCheckerCount(
 				request.SingleThreaded,
-				len(files),
+				demand,
 				rootFileCount,
 				parsed.CompilerOptions(),
 			)
-			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(len(files), reclaimableTargetPaths(files))
 		}
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{

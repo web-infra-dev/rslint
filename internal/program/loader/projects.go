@@ -42,17 +42,19 @@ type ProjectBuildRequest struct {
 	// IncludeProgramRootIdentities freezes physical roots of diagnostic-capable
 	// Programs into the returned metadata without retaining their ASTs.
 	IncludeProgramRootIdentities bool
-	// OneShot opts into ephemeral per-batch source handling when PlanLoads
-	// streams a purely source-only plan (zero configured projects) and the
-	// Session will not be reused for later builds. Without RequiresCrossFileAST
-	// rules, completed batches release both ASTs and raw source text between
-	// batches; with RequiresCrossFileAST rules, completed batches release
-	// parsed+bound ASTs between batches while sharing a RootUniverse raw-text
-	// snapshot that is released once the final batch completes. Leave false
-	// (the default) for reusable Sessions so every file count populates the
-	// Session's source-snapshot generation until InvalidateSourceSnapshots.
-	// Mixed plans with configured projects still share Session source snapshots
-	// within the run.
+	// OneShot opts into ephemeral per-batch source handling and reclaimable
+	// checker pools when the Session will not be reused for later builds.
+	// On purely source-only streamed plans (zero configured projects), without
+	// RequiresCrossFileAST rules completed batches release both ASTs and raw
+	// source text between batches; with RequiresCrossFileAST rules completed
+	// batches release parsed+bound ASTs between batches while sharing a
+	// RootUniverse raw-text snapshot that is released once the final batch
+	// completes. Configured projects use reclaimable checker pools sized to
+	// target/program demand and shrinkable to one anchor checker before plugins.
+	// Leave false (the default) for reusable Sessions so every file count
+	// populates the Session's source-snapshot generation until
+	// InvalidateSourceSnapshots. Mixed plans with configured projects still
+	// share Session source snapshots within the run.
 	OneShot bool
 }
 
@@ -267,10 +269,10 @@ func buildDeclaredProjectPlan(request ProjectBuildRequest, fsys vfs.FS) projectP
 }
 
 func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (ProjectSet, error) {
-	return s.executeProjectPlanWithCache(&plan, singleThreaded, false)
+	return s.executeProjectPlanWithCache(&plan, singleThreaded, false, false)
 }
 
-func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, recordParsed bool) (ProjectSet, error) {
+func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, oneShot bool, recordParsed bool) (ProjectSet, error) {
 	if err := s.validate(); err != nil {
 		return ProjectSet{}, err
 	}
@@ -291,26 +293,38 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	if parallel {
 		s.context.enableConcurrentProgramQueries()
 	}
+	poolFactoryForConfig := func(parsed *tsoptions.ParsedCommandLine) func(*compiler.Program) compiler.CheckerPool {
+		if !oneShot {
+			return nil
+		}
+		rootCount := 0
+		if parsed != nil {
+			rootCount = len(parsed.FileNames())
+		}
+		return lintprogram.NewFullProgramReclaimableCheckerPoolFactory(rootCount)
+	}
 	build := func(index int) {
 		spec := plan.specs[index]
 		if spec.parsed != nil {
 			if parsedConfigs != nil {
 				parsedConfigs[index] = spec.parsed
 			}
-			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
-				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences,
+			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfigWithPool(
+				singleThreaded, spec.programCwd, spec.parsed, spec.sourceReferences, poolFactoryForConfig(spec.parsed),
 			)
 			return
 		}
-		if parsedConfigs != nil {
+		if parsedConfigs != nil || oneShot {
 			parsed, err := s.context.parsePlanConfig(spec.programCwd, spec.tsconfigPath, plan.configDeps)
 			if err != nil {
 				errs[index] = err
 				return
 			}
-			parsedConfigs[index] = parsed
-			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfig(
-				singleThreaded, spec.programCwd, parsed, spec.sourceReferences,
+			if parsedConfigs != nil {
+				parsedConfigs[index] = parsed
+			}
+			compilerPrograms[index], errs[index] = s.context.createProjectProgramFromParsedConfigWithPool(
+				singleThreaded, spec.programCwd, parsed, spec.sourceReferences, poolFactoryForConfig(parsed),
 			)
 			return
 		}
@@ -408,7 +422,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
-		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, canRecordReusable)
+		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, request.OneShot, canRecordReusable)
 		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
 			set.targetBinding = &projectTargetBinding{
 				targets: append([]target.File(nil), request.Targets.Files...),

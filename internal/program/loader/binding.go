@@ -173,9 +173,55 @@ type programSourceMembership struct {
 	sourceFile   *ast.SourceFile
 }
 
+const linearRegularFileScanLimit = 8
+
 type programDirectoryIdentity struct {
 	canonicalPath string
 	entries       vfs.Entries
+	regularFiles  map[string]string
+}
+
+func newProgramDirectoryIdentity(canonicalPath string, entries vfs.Entries, cs tspath.CaseSensitivity) programDirectoryIdentity {
+	if entries.Symlinks != nil && len(entries.Files) > linearRegularFileScanLimit {
+		return programDirectoryIdentity{
+			canonicalPath: canonicalPath,
+			regularFiles:  buildRegularFilesIndex(entries, cs),
+		}
+	}
+	return programDirectoryIdentity{
+		canonicalPath: canonicalPath,
+		entries:       entries,
+	}
+}
+
+func buildRegularFilesIndex(entries vfs.Entries, cs tspath.CaseSensitivity) map[string]string {
+	regular := make(map[string]string, len(entries.Files))
+	for _, entryName := range entries.Files {
+		if entryName == "" {
+			continue
+		}
+		key := cs.Canonicalize(entryName)
+		if existing, exists := regular[key]; exists {
+			if existing != entryName {
+				regular[key] = ""
+			}
+			continue
+		}
+		if _, isSymlink := entries.Symlinks[entryName]; isSymlink {
+			regular[key] = ""
+			continue
+		}
+		regular[key] = entryName
+	}
+	return regular
+}
+
+func (d programDirectoryIdentity) regularFileName(fileName string, cs tspath.CaseSensitivity) (string, bool) {
+	if d.regularFiles != nil {
+		match := d.regularFiles[cs.Canonicalize(fileName)]
+		return match, match != ""
+	}
+	return regularFileNameFromEntries(d.entries, fileName, cs)
 }
 
 func regularFileNameFromEntries(entries vfs.Entries, fileName string, cs tspath.CaseSensitivity) (string, bool) {
@@ -235,8 +281,7 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 	queueSource := func(sourceIndex int, directory programDirectoryIdentity) {
 		work.Queue(func() {
 			sourcePath := sourcePaths[sourceIndex]
-			fileName, regular := regularFileNameFromEntries(
-				directory.entries,
+			fileName, regular := directory.regularFileName(
 				tspath.GetBaseFileName(sourcePath),
 				cs,
 			)
@@ -270,10 +315,11 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 				if rootedDir, ok := tspath.TryRootedPathFromAbsolute(directoryPath); ok {
 					entries = index.fsys.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
 				}
-				directory = programDirectoryIdentity{
-					canonicalPath: authoritativePath(directoryPath, index.fsys),
-					entries:       entries,
-				}
+				directory = newProgramDirectoryIdentity(
+					authoritativePath(directoryPath, index.fsys),
+					entries,
+					cs,
+				)
 				pendingIdentities[directoryIndex] = directory
 				hasPendingIdentity[directoryIndex] = true
 				// Queue per-file work before the directory task returns. A

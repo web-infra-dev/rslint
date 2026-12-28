@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
@@ -656,5 +657,132 @@ func TestSourceTargetMappingWindowsDrive(t *testing.T) {
 		if got := resolver.EnabledRulesForSourcePath(path); len(got) != 1 || got[0].Name != "no-debugger" {
 			t.Errorf("source mapping %q lost the target's configured rule: %v", path, configuredRuleNameSet(got))
 		}
+	}
+}
+
+func TestProgramDirectoryIdentityLargeDirectoryParityAndConcurrency(t *testing.T) {
+	const (
+		fileCount       = 500
+		sourceDirectory = "/aliases/large"
+		targetDirectory = "/physical/large"
+	)
+	baseNames := make([]string, 0, fileCount+6)
+	for i := range fileCount {
+		baseNames = append(baseNames, fmt.Sprintf("File_%03d.ts", i))
+	}
+	// Include tricky edge entries: symlink, duplicate identical name, case
+	// collision (2 and 3 variants), symlink colliding by case, and empty entry.
+	baseNames = append(baseNames,
+		"Linked.ts",
+		"File_000.ts",
+		"Collided.ts",
+		"collided.ts",
+		"Tri.ts",
+		"tri.ts",
+		"TRI.ts",
+		"Sym_Case.ts",
+		"sym_case.ts",
+		"",
+	)
+	symlinks := map[string]struct{}{
+		"Linked.ts":   {},
+		"sym_case.ts": {},
+	}
+	entries := vfs.Entries{Files: baseNames, Symlinks: symlinks}
+
+	queries := []string{
+		"File_000.ts",
+		"file_000.ts",
+		"File_249.ts",
+		"FILE_249.TS",
+		"File_499.ts",
+		"Linked.ts",
+		"linked.ts",
+		"Collided.ts",
+		"collided.ts",
+		"Tri.ts",
+		"TRI.ts",
+		"Sym_Case.ts",
+		"sym_case.ts",
+		"missing.ts",
+		"",
+	}
+
+	for _, cs := range []tspath.CaseSensitivity{tspath.CaseSensitive, tspath.CaseInsensitive} {
+		label := "case-sensitive"
+		if cs == tspath.CaseInsensitive {
+			label = "case-insensitive"
+		}
+		t.Run(label, func(t *testing.T) {
+			identity := newProgramDirectoryIdentity(targetDirectory, entries, cs)
+			if identity.regularFiles == nil {
+				t.Fatal("expected large directory to build per-directory lookup index")
+			}
+			for _, q := range queries {
+				gotName, gotOK := identity.regularFileName(q, cs)
+				wantName, wantOK := regularFileNameFromEntries(entries, q, cs)
+				if gotName != wantName || gotOK != wantOK {
+					t.Errorf("regularFileName(%q) = (%q, %v), want (%q, %v)", q, gotName, gotOK, wantName, wantOK)
+				}
+			}
+
+			// Metadata unavailable (Symlinks == nil) must decline fast-path even on >8 files.
+			noMeta := newProgramDirectoryIdentity(targetDirectory, vfs.Entries{Files: baseNames}, cs)
+			if noMeta.regularFiles != nil {
+				t.Fatal("expected nil regularFiles index when Symlinks metadata is unavailable")
+			}
+			if name, ok := noMeta.regularFileName("File_000.ts", cs); ok || name != "" {
+				t.Fatalf("noMeta regularFileName = (%q, %v), want (\"\", false)", name, ok)
+			}
+
+			// Concurrent canonicalSourcePathIDs over 500 regular + edge files under -race.
+			sourcePaths := make([]string, 0, fileCount+3)
+			realPaths := map[string]string{
+				sourceDirectory:                  targetDirectory,
+				sourceDirectory + "/Linked.ts":   "/real-link/Linked.ts",
+				sourceDirectory + "/Collided.ts": targetDirectory + "/Collided.ts",
+				sourceDirectory + "/missing.ts":  targetDirectory + "/missing.ts",
+			}
+			for i := range fileCount {
+				name := fmt.Sprintf("File_%03d.ts", i)
+				if cs == tspath.CaseInsensitive && i%2 == 1 {
+					name = fmt.Sprintf("file_%03d.ts", i)
+				}
+				sourcePaths = append(sourcePaths, sourceDirectory+"/"+name)
+			}
+			sourcePaths = append(sourcePaths,
+				sourceDirectory+"/Linked.ts",
+				sourceDirectory+"/Collided.ts",
+				sourceDirectory+"/missing.ts",
+			)
+			fsys := newBindingIndexTestFS(sourcePaths, realPaths)
+			fsys.caseSensitive = cs == tspath.CaseSensitive
+			fsys.entries[sourceDirectory] = entries
+			fsys.resetCalls()
+
+			index := newProgramFileIndex(nil, nil, fsys, false)
+			gotIDs := index.canonicalSourcePathIDs(sourcePaths)
+			if len(gotIDs) != len(sourcePaths) {
+				t.Fatalf("len(canonicalSourcePathIDs) = %d, want %d", len(gotIDs), len(sourcePaths))
+			}
+			for i := range fileCount {
+				want := exactPathID(fmt.Sprintf("%s/File_%03d.ts", targetDirectory, i))
+				if gotIDs[i] != want {
+					t.Fatalf("gotIDs[%d] = %q, want %q", i, gotIDs[i], want)
+				}
+			}
+			if gotIDs[fileCount] != exactPathID("/real-link/Linked.ts") {
+				t.Fatalf("symlink canonical ID = %q, want /real-link/Linked.ts", gotIDs[fileCount])
+			}
+			if calls := fsys.callCount(sourceDirectory); calls != 1 {
+				t.Fatalf("directory Realpath calls = %d, want 1", calls)
+			}
+			if calls := fsys.callCount(sourcePaths[0]); calls != 0 {
+				t.Fatalf("regular file Realpath calls = %d, want 0", calls)
+			}
+			if calls := fsys.callCount(sourceDirectory + "/Linked.ts"); calls != 1 {
+				t.Fatalf("symlink file Realpath calls = %d, want 1", calls)
+			}
+		})
 	}
 }

@@ -83,6 +83,7 @@ func (p *Program) ProjectKey() ProjectKey {
 type sourceBackend interface {
 	sourceFiles() []*ast.SourceFile
 	rootFileNames() []string
+	firstPartySourceFiles(p *Program) []*ast.SourceFile
 	ownsSourceFile(file *ast.SourceFile) bool
 	compilerOptions() *core.CompilerOptions
 	fileSystem() vfs.FS
@@ -107,6 +108,7 @@ type sourceBackend interface {
 	contentMapperResolution(redirect module.ResolvedProjectReference) *module.ContentMapperResolution
 	packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string
 	sourceFilePackageNames() []PackageNameEntry
+	packageNames(getSourceFile func(string) *ast.SourceFile) (map[tspath.PathKey][]string, []PackageNameEntry)
 	universeFiles() []ModuleFileIdentity
 	hasUniverseFile(path tspath.PathKey) bool
 	universeFileView(p *Program, path tspath.PathKey, ownedFile *ast.SourceFile) (UniverseFileView, bool)
@@ -582,6 +584,13 @@ func (p *Program) IsSourceFileDefaultLibrary(file *ast.SourceFile) bool {
 	if !p.OwnsSourceFile(file) || !file.IsDeclarationFile {
 		return false
 	}
+	return p.isOwnedSourceFileDefaultLibrary(file)
+}
+
+func (p *Program) isOwnedSourceFileDefaultLibrary(file *ast.SourceFile) bool {
+	if !file.IsDeclarationFile {
+		return false
+	}
 	if p.source.isSourceFileDefaultLibrary(file) {
 		return true
 	}
@@ -632,7 +641,7 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 	}
 	count := 0
 	for _, sf := range p.source.sourceFiles() {
-		if !p.IsSourceFileDefaultLibrary(sf) {
+		if sf == nil || !p.isOwnedSourceFileDefaultLibrary(sf) {
 			count++
 		}
 	}
@@ -648,31 +657,7 @@ func (p *Program) FirstPartySourceFiles() []*ast.SourceFile {
 	if !p.IsValid() {
 		return nil
 	}
-	all := p.SourceFiles()
-	var rootFiles map[*ast.SourceFile]struct{}
-	out := make([]*ast.SourceFile, 0, len(all))
-	for _, sf := range all {
-		if sf == nil || p.IsSourceFileDefaultLibrary(sf) || p.IsSourceFileFromExternalLibrary(sf) {
-			continue
-		}
-		if sf.IsDeclarationFile {
-			if rootFiles == nil {
-				roots := p.source.rootFileNames()
-				extraExtensions := p.source.contentMapperExtensions()
-				rootFiles = make(map[*ast.SourceFile]struct{}, len(roots))
-				for _, r := range roots {
-					if resolved := p.resolveRootSourceFile(r, extraExtensions); resolved != nil {
-						rootFiles[resolved] = struct{}{}
-					}
-				}
-			}
-			if _, isRoot := rootFiles[sf]; !isRoot {
-				continue
-			}
-		}
-		out = append(out, sf)
-	}
-	return out
+	return p.source.firstPartySourceFiles(p)
 }
 
 func (p *Program) lookupRootSourceFile(fileName string) *ast.SourceFile {
@@ -711,9 +696,6 @@ func (p *Program) IsSourceFileFromExternalLibrary(file *ast.SourceFile) bool {
 	return p.OwnsSourceFile(file) && p.source.isSourceFileFromExternalLibrary(file)
 }
 
-type packageNamesCacheKey struct{}
-type orderedPackageNamesCacheKey struct{}
-
 // PackageNameEntry maps a canonical source file path (including redirected
 // duplicate package installs) to its npm package name in discovery order.
 type PackageNameEntry struct {
@@ -728,9 +710,16 @@ func (p *Program) PackageNamesForSourceFile(file *ast.SourceFile) []string {
 		return nil
 	}
 	p.noteExternalFSRead()
-	names := Cached(p, packageNamesCacheKey{}, func() map[tspath.PathKey][]string {
-		return p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
-	})
+	if p.cache.pkgNamesByFileDone.Load() {
+		return p.cache.pkgNamesByFile[file.PathKey()]
+	}
+	p.cache.pkgNamesMu.Lock()
+	if !p.cache.pkgNamesByFileDone.Load() {
+		p.cache.pkgNamesByFile = p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
+		p.cache.pkgNamesByFileDone.Store(true)
+	}
+	names := p.cache.pkgNamesByFile
+	p.cache.pkgNamesMu.Unlock()
 	return names[file.PathKey()]
 }
 
@@ -742,9 +731,52 @@ func (p *Program) SourceFilePackageNames() []PackageNameEntry {
 		return nil
 	}
 	p.noteExternalFSRead()
-	return Cached(p, orderedPackageNamesCacheKey{}, func() []PackageNameEntry {
-		return p.source.sourceFilePackageNames()
-	})
+	if p.cache.pkgNamesOrderDone.Load() {
+		return p.cache.pkgNamesOrder
+	}
+	p.cache.pkgNamesMu.Lock()
+	if !p.cache.pkgNamesOrderDone.Load() {
+		p.cache.pkgNamesOrder = p.source.sourceFilePackageNames()
+		p.cache.pkgNamesOrderDone.Store(true)
+	}
+	entries := p.cache.pkgNamesOrder
+	p.cache.pkgNamesMu.Unlock()
+	return entries
+}
+
+// PackageNames returns both per-source-file package identities and ordered
+// canonical-path package entries, sharing a single package.json cache lookup
+// when neither projection has been materialized yet.
+// The returned map and slices are shared read-only cached views owned by this
+// Program generation and must not be mutated by callers.
+func (p *Program) PackageNames() (map[tspath.PathKey][]string, []PackageNameEntry) {
+	if !p.IsValid() {
+		return nil, nil
+	}
+	p.noteExternalFSRead()
+	if p.cache.pkgNamesByFileDone.Load() && p.cache.pkgNamesOrderDone.Load() {
+		return p.cache.pkgNamesByFile, p.cache.pkgNamesOrder
+	}
+	p.cache.pkgNamesMu.Lock()
+	byFileDone := p.cache.pkgNamesByFileDone.Load()
+	orderDone := p.cache.pkgNamesOrderDone.Load()
+	switch {
+	case !byFileDone && !orderDone:
+		byFile, ordered := p.source.packageNames(p.GetSourceFileForResolvedModule)
+		p.cache.pkgNamesByFile = byFile
+		p.cache.pkgNamesOrder = ordered
+		p.cache.pkgNamesByFileDone.Store(true)
+		p.cache.pkgNamesOrderDone.Store(true)
+	case !byFileDone:
+		p.cache.pkgNamesByFile = p.source.packageNamesBySourceFile(p.GetSourceFileForResolvedModule)
+		p.cache.pkgNamesByFileDone.Store(true)
+	case !orderDone:
+		p.cache.pkgNamesOrder = p.source.sourceFilePackageNames()
+		p.cache.pkgNamesOrderDone.Store(true)
+	}
+	byFile, ordered := p.cache.pkgNamesByFile, p.cache.pkgNamesOrder
+	p.cache.pkgNamesMu.Unlock()
+	return byFile, ordered
 }
 
 func (b *compilerBackend) getResolver() *module.DefaultResolver {
@@ -763,6 +795,81 @@ func (b *compilerBackend) rootFileNames() []string {
 	}
 	return names
 }
+func (b *compilerBackend) firstPartySourceFiles(p *Program) []*ast.SourceFile {
+	all := b.raw.SourceFiles()
+	cmd := b.raw.CommandLine()
+	capHint := 0
+	if cmd != nil {
+		capHint = min(len(all), len(cmd.FileNames()))
+	}
+	out := make([]*ast.SourceFile, 0, capHint)
+	var (
+		filePaths      *collections.Set[tspath.PathKey]
+		filePathsInit  bool
+		hasProjectRefs bool
+		fallbackBuilt  bool
+		fallbackRoots  map[*ast.SourceFile]struct{}
+	)
+	for _, sf := range all {
+		if sf == nil || p.isOwnedSourceFileDefaultLibrary(sf) || b.raw.IsSourceFileFromExternalLibrary(sf) {
+			continue
+		}
+		if sf.IsDeclarationFile {
+			if cmd == nil {
+				continue
+			}
+			if !filePathsInit {
+				filePathsInit = true
+				filePaths = cmd.FilePaths()
+				hasProjectRefs = len(cmd.ProjectReferences()) > 0
+			}
+			isRoot := filePaths != nil && filePaths.Has(sf.PathKey())
+			if !isRoot && filePaths != nil {
+				for _, target := range b.raw.GetRedirectTargets(sf.PathKey()) {
+					if filePaths.Has(b.raw.PathKeyForFileName(target)) {
+						isRoot = true
+						break
+					}
+				}
+			}
+			if !isRoot && hasProjectRefs && filePaths != nil {
+				if src := b.raw.GetSourceOfProjectReferenceIfOutputIncluded(sf); src != "" && src != sf.FileName() {
+					isRoot = filePaths.Has(b.raw.PathKeyForFileName(src))
+				}
+			}
+			if !isRoot {
+				if !fallbackBuilt {
+					fallbackBuilt = true
+					rawNames := cmd.FileNames()
+					var extraExtensions []string
+					var extraLoaded bool
+					for _, r := range rawNames {
+						rawStr := r.AsString()
+						if tspath.HasExtension(rawStr) && (!hasProjectRefs || b.raw.GetProjectReferenceFromSource(b.raw.PathKeyForFileName(r)) == nil) {
+							continue
+						}
+						if !extraLoaded {
+							extraExtensions = b.contentMapperExtensions()
+							extraLoaded = true
+						}
+						if resolved := p.resolveRootSourceFile(rawStr, extraExtensions); resolved != nil {
+							if fallbackRoots == nil {
+								fallbackRoots = make(map[*ast.SourceFile]struct{})
+							}
+							fallbackRoots[resolved] = struct{}{}
+						}
+					}
+				}
+				_, isRoot = fallbackRoots[sf]
+			}
+			if !isRoot {
+				continue
+			}
+		}
+		out = append(out, sf)
+	}
+	return out
+}
 func (b *compilerBackend) ownsSourceFile(file *ast.SourceFile) bool {
 	return b.raw.GetSourceFileByPath(file.PathKey()) == file
 }
@@ -777,7 +884,11 @@ func (b *compilerBackend) nearestPackageJSONDirectory(directory string) string {
 	if !ok {
 		return ""
 	}
-	return b.raw.GetNearestAncestorDirectoryWithPackageJson(dir).AsString()
+	scope := b.getResolver().GetPackageScopeForPath(dir)
+	if scope != nil && scope.Exists() {
+		return scope.PackageDirectory.AsDirectoryPath().AsString()
+	}
+	return ""
 }
 func (b *compilerBackend) fileExists(path string) bool {
 	file, ok := tryToRootedFilePath(path, b.raw.GetCurrentDirectory())
@@ -1039,6 +1150,16 @@ func (s *parsedBackend) rootFileNames() []string {
 	}
 	return roots
 }
+func (s *parsedBackend) firstPartySourceFiles(p *Program) []*ast.SourceFile {
+	out := make([]*ast.SourceFile, 0, len(s.files))
+	for _, sf := range s.files {
+		if sf == nil || p.isOwnedSourceFileDefaultLibrary(sf) {
+			continue
+		}
+		out = append(out, sf)
+	}
+	return out
+}
 func (s *parsedBackend) ownsSourceFile(file *ast.SourceFile) bool {
 	return s.sourcesByPath[file.PathKey()] == file
 }
@@ -1232,6 +1353,9 @@ func (s *parsedBackend) contentMapperResolution(redirect module.ResolvedProjectR
 }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
 	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
+}
+func (s *parsedBackend) packageNames(getSourceFile func(string) *ast.SourceFile) (map[tspath.PathKey][]string, []PackageNameEntry) {
+	return s.packageNamesBySourceFile(getSourceFile), s.sourceFilePackageNames()
 }
 func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 	if len(s.resolvedModules) == 0 {
