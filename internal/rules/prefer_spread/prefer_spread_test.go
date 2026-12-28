@@ -2,8 +2,6 @@
 package prefer_spread
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -409,68 +407,4 @@ func TestPreferSpreadPreFilter(t *testing.T) {
 	if listeners := PreferSpreadRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) == 0 {
 		t.Fatal("expected listener for hex-escaped apply")
 	}
-}
-
-func BenchmarkPreferSpreadTypicalFile(b *testing.B) {
-	b.Run("without_apply", func(b *testing.B) {
-		var sb strings.Builder
-		sb.WriteString("export function run(obj: any) {\n")
-		for i := range 200 {
-			fmt.Fprintf(&sb, "  obj.call(%d); obj.run(%d, %d, %d);\n", i, i, i+1, i+2)
-		}
-		sb.WriteString("}\n")
-		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: "/no-apply.ts",
-			PathKey:  "/no-apply.ts",
-		}, sb.String(), core.ScriptKindTS)
-		ctx := rule.RuleContext{SourceFile: sf}
-
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			listeners := PreferSpreadRule.Run(ctx, nil)
-			if len(listeners) == 0 {
-				continue
-			}
-			var visit func(*ast.Node) bool
-			visit = func(node *ast.Node) bool {
-				if fn := listeners[node.Kind]; fn != nil {
-					fn(node)
-				}
-				return node.ForEachChild(visit)
-			}
-			sf.AsNode().ForEachChild(visit)
-		}
-	})
-
-	b.Run("with_apply_arity_mismatch", func(b *testing.B) {
-		var sb strings.Builder
-		sb.WriteString("export function run(obj: any) {\n  const apply = 1;\n")
-		for i := range 200 {
-			fmt.Fprintf(&sb, "  obj.run(%d); obj.compute(%d, %d, %d);\n", i, i, i+1, i+2)
-		}
-		sb.WriteString("}\n")
-		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: "/with-apply.ts",
-			PathKey:  "/with-apply.ts",
-		}, sb.String(), core.ScriptKindTS)
-		ctx := rule.RuleContext{SourceFile: sf}
-
-		b.ReportAllocs()
-		b.ResetTimer()
-		for b.Loop() {
-			listeners := PreferSpreadRule.Run(ctx, nil)
-			if len(listeners) == 0 {
-				continue
-			}
-			var visit func(*ast.Node) bool
-			visit = func(node *ast.Node) bool {
-				if fn := listeners[node.Kind]; fn != nil {
-					fn(node)
-				}
-				return node.ForEachChild(visit)
-			}
-			sf.AsNode().ForEachChild(visit)
-		}
-	})
 }

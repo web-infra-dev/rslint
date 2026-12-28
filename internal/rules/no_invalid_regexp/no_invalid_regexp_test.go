@@ -2,9 +2,7 @@
 package no_invalid_regexp
 
 import (
-	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -12,7 +10,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -44,29 +41,29 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 			// closes stands for itself.
 			{Code: `RegExp('(?=a)*')`},
 			{Code: `RegExp('^{')`},
-			{Code: `new RegExp('.', 'v')`},     // v flag alone is valid
-			{Code: `new RegExp('.', 'u')`},     // u flag alone is valid
+			{Code: `new RegExp('.', 'v')`}, // v flag alone is valid
+			{Code: `new RegExp('.', 'u')`}, // u flag alone is valid
 			// No arguments
 			{Code: `RegExp()`},
 			{Code: `new RegExp`},
 			// Non-string pattern types — skip pattern validation
-			{Code: "RegExp(`pattern`)"},             // template literal
-			{Code: `RegExp(pattern)`},               // variable
-			{Code: `RegExp('[' + '')`},              // binary expression
-			{Code: `RegExp(cond ? '[' : '.')`},      // conditional
-			{Code: `RegExp(123)`},                   // number
-			{Code: `RegExp(null)`},                  // null
-			{Code: `RegExp(undefined)`},             // undefined
-			{Code: `RegExp(/abc/)`},                 // regex literal
+			{Code: "RegExp(`pattern`)"},        // template literal
+			{Code: `RegExp(pattern)`},          // variable
+			{Code: `RegExp('[' + '')`},         // binary expression
+			{Code: `RegExp(cond ? '[' : '.')`}, // conditional
+			{Code: `RegExp(123)`},              // number
+			{Code: `RegExp(null)`},             // null
+			{Code: `RegExp(undefined)`},        // undefined
+			{Code: `RegExp(/abc/)`},            // regex literal
 			// Non-RegExp callee — should not match
-			{Code: `global.RegExp('.', 'z')`},       // member expression
-			{Code: `window.RegExp('.', 'z')`},       // member expression
-			{Code: `this.RegExp('.', 'z')`},         // member expression
-			{Code: `foo.RegExp('.', 'z')`},          // member expression
-			{Code: `regexp('.', 'z')`},              // case sensitivity
+			{Code: `global.RegExp('.', 'z')`}, // member expression
+			{Code: `window.RegExp('.', 'z')`}, // member expression
+			{Code: `this.RegExp('.', 'z')`},   // member expression
+			{Code: `foo.RegExp('.', 'z')`},    // member expression
+			{Code: `regexp('.', 'z')`},        // case sensitivity
 			// Non-literal flags — skip flag validation
-			{Code: "new RegExp('.', `g`)"},           // template literal flags
-			{Code: `new RegExp('.', 'g' + 'i')`},    // binary expression flags
+			{Code: "new RegExp('.', `g`)"},       // template literal flags
+			{Code: `new RegExp('.', 'g' + 'i')`}, // binary expression flags
 			// Non-literal pattern + non-literal flags — skip both
 			{Code: `new RegExp(pattern, flags)`},
 			// Non-literal pattern + valid flags
@@ -115,11 +112,11 @@ func TestNoInvalidRegexpRule(t *testing.T) {
 			},
 			// Dynamic flags: valid in at least one flag mode
 			{Code: `new RegExp('abc', flags)`},
-			{Code: `new RegExp('\\a', flags)`},               // valid in non-u mode only
-			{Code: `new RegExp('(?=a)*', flags)`},            // Annex B valid in non-u mode only
-			{Code: `new RegExp('[\\q{a}]', flags)`},          // valid in non-u/v mode
-			{Code: `new RegExp('[\\u{0}-\\u{1}]', flags)`},   // valid in u/v mode only
-			{Code: `new RegExp('[\\u{0}-\\u{1}]', 'u')`},     // confirm u-mode validity
+			{Code: `new RegExp('\\a', flags)`},             // valid in non-u mode only
+			{Code: `new RegExp('(?=a)*', flags)`},          // Annex B valid in non-u mode only
+			{Code: `new RegExp('[\\q{a}]', flags)`},        // valid in non-u/v mode
+			{Code: `new RegExp('[\\u{0}-\\u{1}]', flags)`}, // valid in u/v mode only
+			{Code: `new RegExp('[\\u{0}-\\u{1}]', 'u')`},   // confirm u-mode validity
 			// Locally shadowed RegExp or disabled global must not be reported
 			{Code: `function f(RegExp) { return RegExp("["); }`},
 			{Code: `const RegExp = myRegExp; new RegExp("[");`},
@@ -693,41 +690,5 @@ func TestNoInvalidRegexpPreFilter(t *testing.T) {
 	}, `\u0052egExp('[');`, core.ScriptKindTS)
 	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) != 2 {
 		t.Fatalf("file with escaped RegExp returned %d listeners, want 2", len(listeners))
-	}
-}
-
-func BenchmarkNoInvalidRegexpTypicalFile(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function run(items: string[]) {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
-	}
-	sb.WriteString("}\n")
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no-regexp.ts",
-		PathKey:  "/no-regexp.ts",
-	}, sb.String(), core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoInvalidRegexpRule.Run(ctx, nil)
-		if len(listeners) == 0 {
-			continue
-		}
-		var visit func(*ast.Node) bool
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			return node.ForEachChild(visit)
-		}
-		sf.AsNode().ForEachChild(visit)
 	}
 }

@@ -5,12 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
-	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -360,65 +355,4 @@ func TestNoConstantBinaryExpressionExtrasLogicalChains(t *testing.T) {
 			},
 		},
 	)
-}
-
-func dispatchListenersBench(sf *ast.SourceFile, listeners rule.RuleListeners) {
-	if len(listeners) == 0 {
-		return
-	}
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if fn := listeners[node.Kind]; fn != nil {
-			fn(node)
-		}
-		return node.ForEachChild(visit)
-	}
-	sf.AsNode().ForEachChild(visit)
-}
-
-func BenchmarkNoConstantBinaryExpressionLongOrChain(b *testing.B) {
-	code := buildLogicalChainCode("||", 500)
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/long-or-chain.ts",
-		PathKey:  "/long-or-chain.ts",
-	}, code, core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoConstantBinaryExpressionRule.Run(ctx, nil)
-		dispatchListenersBench(sf, listeners)
-	}
-}
-
-func BenchmarkNoConstantBinaryExpressionArithmeticHeavy(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function compute(x: number, y: number, z: number) {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  x = (x + y * %d - z) / 2 + (y - z);\n", i+1)
-	}
-	sb.WriteString("  return x;\n}\n")
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/arith.ts",
-		PathKey:  "/arith.ts",
-	}, sb.String(), core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoConstantBinaryExpressionRule.Run(ctx, nil)
-		dispatchListenersBench(sf, listeners)
-	}
 }

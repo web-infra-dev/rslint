@@ -1,7 +1,6 @@
 package no_nonoctal_decimal_escape
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1384,34 +1383,5 @@ func TestNoNonoctalDecimalEscapeFilePreFilter(t *testing.T) {
 		if listeners := NoNonoctalDecimalEscapeRule.Run(rule.RuleContext{SourceFile: sf}, nil); len(listeners) == 0 {
 			t.Fatalf("code %q unexpectedly returned nil listeners", code)
 		}
-	}
-}
-
-func BenchmarkNoNonoctalDecimalEscapeTypicalFile(b *testing.B) {
-	var sb strings.Builder
-	for i := range 200 {
-		fmt.Fprintf(&sb, "export const s%d = 'ordinary value %d\\nline two';\n", i, i)
-	}
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/typical.ts",
-		PathKey:  "/typical.ts",
-	}, sb.String(), core.ScriptKindTS)
-	ctx := rule.RuleContext{SourceFile: sf}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoNonoctalDecimalEscapeRule.Run(ctx, nil)
-		if len(listeners) == 0 {
-			continue
-		}
-		var visit func(*ast.Node) bool
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			return node.ForEachChild(visit)
-		}
-		sf.AsNode().ForEachChild(visit)
 	}
 }

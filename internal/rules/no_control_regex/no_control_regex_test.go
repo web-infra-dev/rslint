@@ -4,7 +4,6 @@ package no_control_regex
 import (
 	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -12,7 +11,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -684,41 +682,5 @@ func TestNoControlRegexPreFilter(t *testing.T) {
 	escListeners := NoControlRegexRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
 	if escListeners[ast.KindCallExpression] == nil || escListeners[ast.KindNewExpression] == nil {
 		t.Fatal("expected call/new listeners for unicode-escaped RegExp")
-	}
-}
-
-func BenchmarkNoControlRegexTypicalFile(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function run(items: string[]) {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
-	}
-	sb.WriteString("  // divider comment so slash is present\n}\n")
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no-regexp-control.ts",
-		PathKey:  "/no-regexp-control.ts",
-	}, sb.String(), core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoControlRegexRule.Run(ctx, nil)
-		if len(listeners) == 0 {
-			continue
-		}
-		var visit func(*ast.Node) bool
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			return node.ForEachChild(visit)
-		}
-		sf.AsNode().ForEachChild(visit)
 	}
 }

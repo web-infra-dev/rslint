@@ -2,17 +2,13 @@
 package no_fallthrough
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -510,69 +506,5 @@ func TestNoFallthroughCommentPatternCaching(t *testing.T) {
 	}
 	if firstA.commentPattern == firstB.commentPattern || !firstB.reportUnusedFallthroughComment {
 		t.Fatal("expected distinct option slices to resolve independently")
-	}
-}
-
-func dispatchListenersBench(sf *ast.SourceFile, listeners rule.RuleListeners) {
-	if len(listeners) == 0 {
-		return
-	}
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if fn := listeners[node.Kind]; fn != nil {
-			fn(node)
-		}
-		return node.ForEachChild(visit)
-	}
-	sf.AsNode().ForEachChild(visit)
-}
-
-func BenchmarkNoFallthroughSwitch50Cases(b *testing.B) {
-	var sb strings.Builder
-	for i := range 30 {
-		fmt.Fprintf(&sb, "// file header comment line %d\n", i)
-	}
-	sb.WriteString("export function dispatch(kind: number) {\n  switch (kind) {\n")
-	for i := range 50 {
-		fmt.Fprintf(&sb, "    case %d:\n      // handle case %d\n      work(%d);\n      break;\n", i, i, i)
-	}
-	sb.WriteString("    default:\n      return -1;\n  }\n}\n")
-
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/switch50.ts",
-		PathKey:  "/switch50.ts",
-	}, sb.String(), core.ScriptKindTS)
-	binder.BindSourceFile(sf)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		ctx := rule.RuleContext{
-			SourceFile: sf,
-			Comments:   ruleruntime.NewCommentStore(sf),
-		}
-		listeners := NoFallthroughRule.Run(ctx, nil)
-		dispatchListenersBench(sf, listeners)
-	}
-}
-
-func BenchmarkNoFallthroughCustomCommentPattern(b *testing.B) {
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/custom-pattern.ts",
-		PathKey:  "/custom-pattern.ts",
-	}, "export function f(x: number) { switch (x) { case 1: a(); break; case 2: b(); break; } }\n", core.ScriptKindTS)
-	binder.BindSourceFile(sf)
-	opts := []any{map[string]any{"commentPattern": `break[\s\w]*omitted`}}
-	fileCache := &rule.FileCache{Options: new(rule.OptionCache)}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		ctx := (rule.RuleContext{
-			SourceFile: sf,
-			Comments:   ruleruntime.NewCommentStore(sf),
-		}).WithFileCache(fileCache)
-		listeners := NoFallthroughRule.Run(ctx, opts)
-		dispatchListenersBench(sf, listeners)
 	}
 }

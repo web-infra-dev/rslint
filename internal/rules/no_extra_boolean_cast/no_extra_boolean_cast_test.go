@@ -2,9 +2,7 @@
 package no_extra_boolean_cast
 
 import (
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -485,37 +483,5 @@ func TestNoExtraBooleanCastPreFilter(t *testing.T) {
 	escListeners := NoExtraBooleanCastRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
 	if escListeners[ast.KindCallExpression] == nil {
 		t.Fatal("expected CallExpression listener for unicode-escaped Boolean")
-	}
-}
-
-func BenchmarkNoExtraBooleanCastTypicalFile(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function run(items: string[], ok: boolean) {\n")
-	sb.WriteString("  if (!ok) return;\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  helper(items[%d], compute(%d));\n", i, i)
-	}
-	sb.WriteString("}\n")
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no-boolean.ts",
-		PathKey:  "/no-boolean.ts",
-	}, sb.String(), core.ScriptKindTS)
-	ctx := rule.RuleContext{SourceFile: sf}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoExtraBooleanCastRule.Run(ctx, nil)
-		if len(listeners) == 0 {
-			continue
-		}
-		var visit func(*ast.Node) bool
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			return node.ForEachChild(visit)
-		}
-		sf.AsNode().ForEachChild(visit)
 	}
 }

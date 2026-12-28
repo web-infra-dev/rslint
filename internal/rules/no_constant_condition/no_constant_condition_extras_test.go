@@ -1,8 +1,6 @@
 package no_constant_condition
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -144,87 +142,5 @@ func TestNoConstantConditionCheckLoopsNoneOmitsLoopListeners(t *testing.T) {
 		if listeners[kind] != nil {
 			t.Fatalf("checkLoops=none unexpectedly registered listener for %s", kind.String())
 		}
-	}
-}
-
-func dispatchListenersBench(sf *ast.SourceFile, listeners rule.RuleListeners) {
-	if len(listeners) == 0 {
-		return
-	}
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if fn := listeners[node.Kind]; fn != nil {
-			fn(node)
-		}
-		return node.ForEachChild(visit)
-	}
-	sf.AsNode().ForEachChild(visit)
-}
-
-func BenchmarkNoConstantConditionNestedLoops(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function process(grid: number[][][][]) {\n")
-	sb.WriteString("  let total = 0;\n")
-	sb.WriteString("  for (let a = 0; a < grid.length; a++) {\n")
-	sb.WriteString("    for (let b = 0; b < grid[a].length; b++) {\n")
-	sb.WriteString("      for (let c = 0; c < grid[a][b].length; c++) {\n")
-	sb.WriteString("        for (let d = 0; d < grid[a][b][c].length; d++) {\n")
-	sb.WriteString("          while (total < 1000) {\n")
-	for i := range 80 {
-		fmt.Fprintf(&sb, "            total += grid[a][b][c][d] + %d;\n", i)
-	}
-	sb.WriteString("            if (total > 500) break;\n")
-	sb.WriteString("          }\n")
-	sb.WriteString("        }\n")
-	sb.WriteString("      }\n")
-	sb.WriteString("    }\n")
-	sb.WriteString("  }\n")
-	sb.WriteString("  return total;\n")
-	sb.WriteString("}\n")
-
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/nested-loops.ts",
-		PathKey:  "/nested-loops.ts",
-	}, sb.String(), core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoConstantConditionRule.Run(ctx, nil)
-		dispatchListenersBench(sf, listeners)
-	}
-}
-
-func BenchmarkNoConstantConditionLogicalChains(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function check(a: any, b: any, c: any, d: any) {\n")
-	for i := range 50 {
-		fmt.Fprintf(&sb, "  if ((a && b && c && d) || (a ?? b ?? c ?? d)) { total += %d; }\n", i)
-		fmt.Fprintf(&sb, "  if ((a && 1) || (b && \"x\") || (c && true)) { total += %d; }\n", i)
-	}
-	sb.WriteString("}\n")
-
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/logical-chains.ts",
-		PathKey:  "/logical-chains.ts",
-	}, sb.String(), core.ScriptKindTS)
-	globalsInit, refs, lang := ruleruntime.ResolveLanguageDefaults(sf.FileName().AsString(), rule.LanguageOptions{})
-	ctx := rule.RuleContext{
-		SourceFile: sf,
-		Globals:    rule.NewGlobals(lang, globalsInit, nil, nil, nil),
-		Refs:       ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, refs),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoConstantConditionRule.Run(ctx, nil)
-		dispatchListenersBench(sf, listeners)
 	}
 }

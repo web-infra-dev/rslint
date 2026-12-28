@@ -1,8 +1,6 @@
 package no_regex_spaces
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -386,36 +384,5 @@ func TestNoRegexSpacesPreFilter(t *testing.T) {
 	escListeners := NoRegexSpacesRule.Run(rule.RuleContext{SourceFile: escaped}, nil)
 	if escListeners[ast.KindCallExpression] == nil || escListeners[ast.KindNewExpression] == nil {
 		t.Fatal("expected call/new listeners for unicode-escaped RegExp")
-	}
-}
-
-func BenchmarkNoRegexSpacesTypicalFile(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("export function run(items: string[]) {\n")
-	for i := range 200 {
-		fmt.Fprintf(&sb, "  const v%d = helper(items[%d], new Map());\n", i, i)
-	}
-	sb.WriteString("  const re = /^[a-z0-9]+$/i;\n  return re;\n}\n")
-	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no-regex-spaces.ts",
-		PathKey:  "/no-regex-spaces.ts",
-	}, sb.String(), core.ScriptKindTS)
-	ctx := rule.RuleContext{SourceFile: sf}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		listeners := NoRegexSpacesRule.Run(ctx, nil)
-		if len(listeners) == 0 {
-			continue
-		}
-		var visit func(*ast.Node) bool
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			return node.ForEachChild(visit)
-		}
-		sf.AsNode().ForEachChild(visit)
 	}
 }
