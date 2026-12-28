@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
@@ -381,9 +383,75 @@ func TestOverlayVFSSnapshotParityWithLive(t *testing.T) {
 		}
 	})
 
+	t.Run("encoded dynamic URI paths and config globbing", func(t *testing.T) {
+		t.Parallel()
+		const (
+			file   = "^/~ts-uri~/custom/ts-nul-authority/src/app.ts"
+			config = "^/tsconfig.json"
+		)
+		virtualFiles := map[string]string{
+			file:   "export const value = 1;",
+			config: `{"include":["**/*.ts"]}`,
+		}
+		base := &stubOverlayBaseFS{sensitivity: tspath.CaseSensitive}
+		live := NewTypedOverlayVFS(base, maps.Clone(virtualFiles))
+		snapshot := NewTypedOverlayVFS(base, virtualFiles).Snapshot()
+
+		queries := []tspath.RootedDirectoryPath{
+			tspath.RootedDirectoryPathFromAbsolute("^/"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/ts-nul-authority"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/ts-nul-authority/"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/ts-nul-authority/src"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/ts-nul-authority/src/"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/other"),
+			tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/other"),
+		}
+		assertOverlayParity(t, live, snapshot, queries)
+
+		customDir := tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom")
+		customDirSlash := tspath.RootedDirectoryPathFromAbsolute("^/~ts-uri~/custom/")
+		if gotKey, wantKey := overlayQueryDirKey(customDir), overlayQueryDirKey(customDirSlash); gotKey != wantKey {
+			t.Errorf("overlayQueryDirKey(%q) = %q, want %q", customDir, gotKey, wantKey)
+		}
+		if !snapshot.DirectoryExists(customDir) {
+			t.Errorf("snapshot.DirectoryExists(%q) = false, want true", customDir)
+		}
+		if gotDirs := snapshot.GetAccessibleEntries(customDir).Directories; !slices.Equal(gotDirs, []string{"ts-nul-authority"}) {
+			t.Errorf("snapshot.GetAccessibleEntries(%q).Directories = %v, want [ts-nul-authority]", customDir, gotDirs)
+		}
+
+		parseConfigFiles := func(fs vfs.FS) []tspath.RootedFilePath {
+			t.Helper()
+			cfg, diagnostics := tsoptions.GetParsedCommandLineOfConfigFile(
+				tspath.RootedFilePathFromAbsolute(config),
+				&core.CompilerOptions{},
+				nil,
+				tsoptions.NewDefaultParseConfigHost(fs),
+				nil,
+			)
+			if cfg == nil {
+				t.Fatalf("failed to parse %s: %v", config, diagnostics)
+			}
+			return cfg.FileNames()
+		}
+		wantFiles := []tspath.RootedFilePath{tspath.RootedFilePathFromAbsolute(file)}
+		liveFiles := parseConfigFiles(live)
+		snapshotFiles := parseConfigFiles(snapshot)
+		if !slices.Equal(liveFiles, wantFiles) {
+			t.Errorf("live config files = %q, want %q", liveFiles, wantFiles)
+		}
+		if !slices.Equal(snapshotFiles, liveFiles) {
+			t.Errorf("snapshot config files = %q, want %q", snapshotFiles, liveFiles)
+		}
+	})
+
 	t.Run("concurrent snapshot queries", func(t *testing.T) {
 		t.Parallel()
-		snapshot := benchmarkOverlaySnapshot(200)
+		snapshot := newTestOverlaySnapshot(200)
 		var wg sync.WaitGroup
 		for g := range 8 {
 			wg.Add(1)
@@ -408,7 +476,7 @@ func TestOverlayVFSSnapshotParityWithLive(t *testing.T) {
 	})
 }
 
-func benchmarkOverlaySnapshot(fileCount int) *OverlayVFS {
+func newTestOverlaySnapshot(fileCount int) *OverlayVFS {
 	virtualFiles := make(map[string]string, fileCount)
 	for i := range fileCount {
 		pkg := i / 20
@@ -427,56 +495,4 @@ func benchmarkOverlaySnapshot(fileCount int) *OverlayVFS {
 		},
 	}
 	return NewTypedOverlayVFS(base, virtualFiles).Snapshot()
-}
-
-func BenchmarkOverlayVFSSnapshotDirectoryExists(b *testing.B) {
-	const fileCount = 2000
-	snapshot := benchmarkOverlaySnapshot(fileCount)
-	hitDir := tspath.RootedDirectoryPath("/repo/packages/pkg-050/src")
-	missDir := tspath.RootedDirectoryPath("/repo/node_modules/react")
-
-	b.Run("hit", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if !snapshot.DirectoryExists(hitDir) {
-				b.Fatal("expected hit directory to exist")
-			}
-		}
-	})
-
-	b.Run("miss", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if !snapshot.DirectoryExists(missDir) {
-				b.Fatal("expected base directory to exist")
-			}
-		}
-	})
-}
-
-func BenchmarkOverlayVFSSnapshotGetAccessibleEntries(b *testing.B) {
-	const fileCount = 2000
-	snapshot := benchmarkOverlaySnapshot(fileCount)
-	hitDir := tspath.RootedDirectoryPath("/repo/packages/pkg-050/src")
-	missDir := tspath.RootedDirectoryPath("/repo/node_modules/react")
-
-	b.Run("hit", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			entries := snapshot.GetAccessibleEntries(hitDir)
-			if len(entries.Files) == 0 {
-				b.Fatal("expected entries")
-			}
-		}
-	})
-
-	b.Run("miss", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			entries := snapshot.GetAccessibleEntries(missDir)
-			if len(entries.Files) == 0 {
-				b.Fatal("expected base entries")
-			}
-		}
-	})
 }

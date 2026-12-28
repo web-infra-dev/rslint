@@ -148,11 +148,9 @@ func (g *bomGeneration) store(key string, hasBOM bool) {
 	if shard.hasBOMByPath == nil {
 		shard.hasBOMByPath = make(map[string]bool)
 	}
-	if existing, ok := shard.hasBOMByPath[key]; ok {
-		if existing != hasBOM {
-			shard.hasBOMByPath[key] = hasBOM
-		}
-	} else {
+	if existing, ok := shard.hasBOMByPath[key]; !ok || existing != hasBOM {
+		// Clone on both insert and flag update: Go map assignment may replace
+		// the stored key header with the caller's slice and pin its backing buffer.
 		shard.hasBOMByPath[strings.Clone(key)] = hasBOM
 	}
 	shard.mu.Unlock()

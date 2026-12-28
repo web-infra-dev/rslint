@@ -243,6 +243,12 @@ func overlayQueryDirKey(path tspath.RootedDirectoryPath) string {
 	if normalizedPath == "" {
 		return "/"
 	}
+	if tspath.IsEncodedDynamicFileName(normalizedPath) {
+		// GetRootLength treats "^/~ts-uri~/<scheme>/" as a root but
+		// "^/~ts-uri~/<scheme>" as a child of "^/", so restore the
+		// slash-terminated form used when indexing virtual files.
+		normalizedPath = tspath.EnsureTrailingDirectorySeparator(normalizedPath)
+	}
 	return trimOverlayDirKey(NormalizeAbsoluteDrive(normalizedPath))
 }
 

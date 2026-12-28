@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unsafe"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -1253,52 +1256,62 @@ func TestBOMTrackingDiskFSConcurrentShardedReadsAndInvalidation(t *testing.T) {
 	wg.Wait()
 }
 
-func BenchmarkBOMTrackingDiskFSReadFileParallel(b *testing.B) {
-	const fileCount = 2048
-	paths := make([]tspath.RootedFilePath, fileCount)
-	for i := range fileCount {
-		paths[i] = tspath.RootedFilePathFromAbsolute(
-			fmt.Sprintf("/repo/node_modules/pkg-%03d/dist/file-%04d.d.ts", i/16, i),
-		)
-	}
-	payload := []byte("export declare const value: number;\n")
-	readRaw := func(string, string) ([]byte, error) {
-		return payload, nil
-	}
-
-	b.Run("cold_batch_2048", func(b *testing.B) {
-		workers := max(1, runtime.GOMAXPROCS(0))
-		b.ReportAllocs()
-		for b.Loop() {
-			tracker := newBOMTrackingDiskFS(osvfs.FS(), readRaw)
-			var wg sync.WaitGroup
-			wg.Add(workers)
-			for w := range workers {
-				go func(worker int) {
-					defer wg.Done()
-					for i := worker; i < fileCount; i += workers {
-						if _, ok := tracker.ReadFile(paths[i]); !ok {
-							b.Error("ReadFile failed")
-							return
-						}
-					}
-				}(w)
-			}
-			wg.Wait()
+func TestBOMTrackingDiskFSChangedBOMDoesNotRetainCallerBuffer(t *testing.T) {
+	path := writeTestFile(t, t.TempDir(), "app.ts", []byte("export {};"))
+	fs := NewDiskFSWithBOM()
+	readFromLargeBuffer := func() weak.Pointer[byte] {
+		backing := path + strings.Repeat(" ", (1<<20)-len(path))
+		if text, ok := fs.ReadFile(tspath.RootedFilePathFromAbsolute(backing[:len(path)])); !ok || text != "export {};" {
+			t.Fatalf("ReadFile(%q) = (%q, %v), want (%q, true)", path, text, ok, "export {};")
 		}
-	})
-
-	b.Run("steady_parallel", func(b *testing.B) {
-		tracker := newBOMTrackingDiskFS(osvfs.FS(), readRaw)
-		var counter atomic.Uint64
-		b.ReportAllocs()
-		b.RunParallel(func(pb *testing.PB) {
-			for pb.Next() {
-				idx := counter.Add(1) % fileCount
-				if _, ok := tracker.ReadFile(paths[idx]); !ok {
-					b.Fatal("ReadFile failed")
-				}
+		return weak.Make(unsafe.StringData(backing))
+	}
+	waitCollected := func(label string, ptr weak.Pointer[byte]) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for ptr.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s retained caller 1 MiB backing buffer while tracker is live", label)
 			}
-		})
-	})
+			runtime.GC()
+			runtime.Gosched()
+		}
+	}
+
+	cold := readFromLargeBuffer()
+	waitCollected("cold read", cold)
+
+	unchanged := readFromLargeBuffer()
+	waitCollected("unchanged read", unchanged)
+
+	// External write adds a BOM within the same tracker generation.
+	if err := os.WriteFile(path, []byte(utils.BOM+"export {};"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changedToBOM := readFromLargeBuffer()
+	waitCollected("changed read (clean -> BOM)", changedToBOM)
+	if hasBOM, err := utils.ReadSourceBOM(fs, path); err != nil || !hasBOM {
+		t.Fatalf("ReadSourceBOM after adding BOM = (%v, %v), want (true, nil)", hasBOM, err)
+	}
+
+	// External write removes the BOM within the same tracker generation.
+	if err := os.WriteFile(path, []byte("export {};"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changedToClean := readFromLargeBuffer()
+	waitCollected("changed read (BOM -> clean)", changedToClean)
+	if hasBOM, err := utils.ReadSourceBOM(fs, path); err != nil || hasBOM {
+		t.Fatalf("ReadSourceBOM after removing BOM = (%v, %v), want (false, nil)", hasBOM, err)
+	}
+
+	runtime.KeepAlive(fs)
+
+	// Unchanged-value fast path must stay zero-alloc.
+	var gen bomGeneration
+	gen.store(path, true)
+	if allocs := testing.AllocsPerRun(100, func() {
+		gen.store(path, true)
+	}); allocs != 0 {
+		t.Fatalf("unchanged bomGeneration.store allocated %v times per run, want 0", allocs)
+	}
 }
