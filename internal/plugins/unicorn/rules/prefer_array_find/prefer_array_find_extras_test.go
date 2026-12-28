@@ -104,12 +104,13 @@ func TestPreferArrayFindExtras(t *testing.T) {
 		// Cyclic and nested union type-parameter constraints must terminate in isReplacementPartIncompatible.
 		autofixCase("case.ts", `function first<T extends U | number[], U extends T | number[]>(x: T) { return x.filter((n: number) => n > 0)[0]; }`, errZeroIndex, `function first<T extends U | number[], U extends T | number[]>(x: T) { return x.find((n: number) => n > 0); }`),
 		autofixCase("case.ts", `function first<T extends T | number[]>(x: T) { return x.filter((n: number) => n > 0)[0]; }`, errZeroIndex, `function first<T extends T | number[]>(x: T) { return x.find((n: number) => n > 0); }`),
+		autofixCase("case.ts", `function first<T extends number[] | string[]>(x: T) { return x.filter((v: number | string) => v !== 0)[0]; }`, errZeroIndex, `function first<T extends number[] | string[]>(x: T) { return x.find((v: number | string) => v !== 0); }`),
 		suggestCase(
 			"case.ts",
-			`function first<T extends U | { filter(fn: (n: number) => boolean): number[] }, U extends number[]>(x: T) { return x.filter((n: number) => n > 0)[0]; }`,
+			`interface Rows { tag: string; filter(fn: (n: number) => boolean): number[] } function first<T extends U | Rows, U extends number[]>(x: T) { return x.filter((n: number) => n > 0)[0]; }`,
 			errZeroIndex,
 			"find",
-			`function first<T extends U | { filter(fn: (n: number) => boolean): number[] }, U extends number[]>(x: T) { return x.find((n: number) => n > 0); }`,
+			`interface Rows { tag: string; filter(fn: (n: number) => boolean): number[] } function first<T extends U | Rows, U extends number[]>(x: T) { return x.find((n: number) => n > 0); }`,
 		),
 		// Explicit TypeScript return type on an arrow initializer takes precedence over JSDoc on the variable.
 		autofixCase("case.ts", `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().filter(x => x > 0)[0];`, errZeroIndex, `/** @returns {{ length: number }} */ const get = (): number[] => [1, 2]; const first = get().find(x => x > 0);`),

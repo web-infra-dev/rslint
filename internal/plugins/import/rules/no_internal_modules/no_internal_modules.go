@@ -22,13 +22,13 @@ type compiledOptions struct {
 	patterns []*minimatch3.RegexpMatcher
 }
 
-var defaultOptions compiledOptions
+var defaultOptions = &compiledOptions{}
 
-func getCompiledOptions(ctx rule.RuleContext, options []any) compiledOptions {
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
 	if len(options) == 0 {
 		return defaultOptions
 	}
-	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
 		opts, _ := options[0].(map[string]any)
 		_, forbid := opts["forbid"]
 		key := "allow"
@@ -43,7 +43,7 @@ func getCompiledOptions(ctx rule.RuleContext, options []any) compiledOptions {
 				patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}).MakeRe())
 			}
 		}
-		return compiledOptions{
+		return &compiledOptions{
 			forbid:   forbid,
 			patterns: patterns,
 		}

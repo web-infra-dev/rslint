@@ -40,8 +40,8 @@ var NoMutableExportsRule = rule.Rule{
 			}
 			// Iterate all declarations to handle declaration merging
 			// (e.g., var Foo + namespace Foo — Declarations[0] may not be the var).
-			// Only inspect bindings declared in the current file; SkipAlias may follow
-			// imports or globals (e.g. `export default Object;` -> lib.es5.d.ts) into
+			// Only inspect bindings declared in the current file; global or script
+			// symbols (e.g. `export default Object;` -> lib.es5.d.ts) live in
 			// foreign source files, which upstream never reports.
 			for _, decl := range sym.Declarations() {
 				if ast.GetSourceFileOfNode(decl) != ctx.SourceFile {
@@ -54,40 +54,24 @@ var NoMutableExportsRule = rule.Rule{
 			return nil
 		}
 
-		// resolveVarDeclListBySymbol uses TypeChecker to resolve an identifier to
-		// its VariableDeclarationList. Inspect sym and its immediate alias target
-		// before SkipAlias so a local let/var merged with a type import or
-		// `import Foo = NS.Foo` (carrying SymbolFlagsAlias + variable flags) is
-		// not lost when SkipAlias jumps to the aliased type target.
+		// resolveVarDeclListBySymbol uses TypeChecker to resolve a local export
+		// reference to its local VariableDeclarationList without following import
+		// aliases across modules (which could re-enter this file through a
+		// re-export cycle). GetReferenceSymbol resolves export specifiers directly
+		// to the local binding (handling local let/var merged with a type import
+		// or `import Foo = NS.Foo`) and stops at import-only bindings.
 		// The second return value reports whether TypeChecker resolved the symbol
-		// to concrete declarations (including non-variable or foreign ones), so the
-		// caller can skip the linear fallback walk.
+		// to concrete declarations (including non-variable, import-only, or foreign
+		// ones), so the caller can skip the linear fallback walk.
 		resolveVarDeclListBySymbol := func(identNode *ast.Node) (*ast.Node, bool) {
 			if ctx.TypeChecker == nil {
 				return nil, false
 			}
-			sym := ctx.TypeChecker.GetSymbolAtLocation(identNode)
-			if sym == nil {
+			sym := utils.GetReferenceSymbol(identNode, ctx.TypeChecker)
+			if sym == nil || len(sym.Declarations()) == 0 {
 				return nil, false
 			}
-			if declList := findLocalVarDeclList(sym); declList != nil {
-				return declList, true
-			}
-			if sym.Flags()&ast.SymbolFlagsAlias != 0 {
-				if immediate := ctx.TypeChecker.GetImmediateAliasedSymbol(sym); immediate != nil {
-					if declList := findLocalVarDeclList(immediate); declList != nil {
-						return declList, true
-					}
-				}
-			}
-			resolved := ctx.TypeChecker.SkipAlias(sym)
-			if resolved == nil || len(resolved.Declarations()) == 0 {
-				return nil, false
-			}
-			if declList := findLocalVarDeclList(resolved); declList != nil {
-				return declList, true
-			}
-			return nil, true
+			return findLocalVarDeclList(sym), true
 		}
 
 		// findVarDeclListByWalk is the fallback when TypeChecker is unavailable.

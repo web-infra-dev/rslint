@@ -622,6 +622,62 @@ export { scriptGlobal };
 	}
 }
 
+func TestNoMutableExportsReExportCycle(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	throughPath := tspath.ResolvePath(rootDir.Dir, "through.ts")
+	barrelPath := tspath.ResolvePath(rootDir.Dir, "barrel.ts")
+	selfCyclePath := tspath.ResolvePath(rootDir.Dir, "self_cycle.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		throughPath: `import {counter as current} from './barrel';
+export let {counter} = {counter: 0};
+export {current};
+`,
+		barrelPath: `export {counter} from './through';
+`,
+		selfCyclePath: `import {counter as current} from './self_cycle';
+export let {counter} = {counter: 0};
+export {current, current as aliased};
+export default current;
+`,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+
+	lintFile := func(filePath string) []rule.RuleDiagnostic {
+		var diags []rule.RuleDiagnostic
+		testutil.LintProgram(t, testutil.LintProgramOptions{
+			Program: typed,
+			Files:   []string{filePath},
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     no_mutable_exports.NoMutableExportsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return no_mutable_exports.NoMutableExportsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			OnDiagnostic: func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			},
+		})
+		return diags
+	}
+
+	if got := lintFile(throughPath); len(got) != 1 {
+		t.Fatalf("through.ts reported %d diagnostics, want 1: %+v", len(got), got)
+	}
+	if got := lintFile(barrelPath); len(got) != 0 {
+		t.Fatalf("barrel.ts reported %d diagnostics, want 0: %+v", len(got), got)
+	}
+	if got := lintFile(selfCyclePath); len(got) != 1 {
+		t.Fatalf("self_cycle.ts reported %d diagnostics, want 1: %+v", len(got), got)
+	}
+}
+
 func TestNoMutableExportsMergedTypeImportWithLocalVar(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	typesPath := tspath.ResolvePath(rootDir.Dir, "merged_types.ts")
