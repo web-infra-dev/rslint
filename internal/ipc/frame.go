@@ -22,6 +22,10 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
+	"strconv"
+	"sync"
+	"unsafe"
 )
 
 // MessageKind identifies a frame's purpose. The transport only owns the
@@ -58,6 +62,12 @@ type Message struct {
 	Data        json.RawMessage    `json:"data,omitempty"`
 	Attachments []AttachmentData   `json:"attachments,omitempty"`
 	Transport   *TransportMetadata `json:"transport,omitempty"`
+
+	// compactData aliases Data only on Channel-internal messages created by
+	// newCompactMessage / sendErrorFrame (never exposed to external callers),
+	// allowing frame serialization to embed pre-compacted JSON directly without
+	// re-parsing it through encoding/json.
+	compactData []byte
 }
 
 // Keep explicit null containers invalid rather than silently treating them as
@@ -128,6 +138,18 @@ func NewMessage(kind MessageKind, id int, payload any) (*Message, error) {
 	return &Message{Kind: kind, ID: id, Data: raw}, nil
 }
 
+// newCompactMessage is used only inside Channel where the returned *Message
+// never escapes to external callers, so compactData cannot be invalidated by
+// in-place mutation of Message.Data.
+func newCompactMessage(kind MessageKind, id int, payload any) (*Message, error) {
+	msg, err := NewMessage(kind, id, payload)
+	if err != nil {
+		return nil, err
+	}
+	msg.compactData = msg.Data
+	return msg, nil
+}
+
 // isNilPayload reports whether payload should omit the data field: an untyped
 // nil, or a typed-nil pointer/interface/map/slice/chan/func (e.g. a handler
 // returning `(*LintResponse)(nil)` or a nil `map[string]any`). Without this a
@@ -190,36 +212,215 @@ func ReadFrame(r *bufio.Reader) (*Message, error) {
 	return &msg, nil
 }
 
+const maxPooledFrameCap = 256 * 1024
+
+var frameBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+type encodedFrame struct {
+	buf  *[]byte
+	data []byte
+}
+
+func (f *encodedFrame) release() {
+	if f.buf == nil {
+		return
+	}
+	b := f.buf
+	f.buf = nil
+	f.data = nil
+	if cap(*b) <= maxPooledFrameCap {
+		*b = (*b)[:0]
+		frameBufPool.Put(b)
+	}
+}
+
 // WriteFrame encodes msg into the wire format and writes it to w. Callers
 // that share a writer across goroutines must serialize WriteFrame calls
 // (Channel does this via its write mutex).
 func WriteFrame(w io.Writer, msg *Message) error {
-	body, err := encodeFrame(msg)
+	framed, err := encodeFramedMessage(msg)
 	if err != nil {
 		return err
 	}
-	return writeEncodedFrame(w, body)
+	defer framed.release()
+	if err := writeExact(w, framed.data); err != nil {
+		return fmt.Errorf("ipc: write frame: %w", err)
+	}
+	return nil
 }
 
-func encodeFrame(msg *Message) ([]byte, error) {
-	body, err := marshalJSON(msg)
+func encodeFramedMessage(msg *Message) (encodedFrame, error) {
+	if msg == nil {
+		return encodedFrame{}, errors.New("ipc: encode frame: nil message")
+	}
+	bp := frameBufPool.Get().(*[]byte) //nolint:forcetypeassert // Private pool stores only *[]byte.
+	est := FrameHeaderSize + 32 + len(msg.Kind) + len(msg.Data) + len(msg.Attachments)*48
+	b := slices.Grow((*bp)[:0], est)
+	b = append(b, 0, 0, 0, 0)
+	out, err := appendMessageJSON(b, msg)
 	if err != nil {
-		return nil, fmt.Errorf("ipc: encode frame (kind=%s): %w", msg.Kind, err)
+		if cap(b) <= maxPooledFrameCap {
+			*bp = b[:0]
+			frameBufPool.Put(bp)
+		}
+		return encodedFrame{}, fmt.Errorf("ipc: encode frame (kind=%s): %w", msg.Kind, err)
 	}
-	if len(body) > MaxFrameSize {
-		return nil, fmt.Errorf("ipc: frame body %d does not fit uint32 length", len(body))
+	b = out
+	bodyLen := len(b) - FrameHeaderSize
+	if bodyLen > MaxFrameSize {
+		if cap(b) <= maxPooledFrameCap {
+			*bp = b[:0]
+			frameBufPool.Put(bp)
+		}
+		return encodedFrame{}, fmt.Errorf("ipc: frame body %d does not fit uint32 length", bodyLen)
 	}
-	return body, nil
+	binary.LittleEndian.PutUint32(b[:FrameHeaderSize], uint32(bodyLen))
+	*bp = b
+	return encodedFrame{buf: bp, data: b}, nil
+}
+
+// appendMessageJSON writes the Message JSON envelope directly around msg.Data
+// without re-parsing Channel-internal pre-compacted Data through encoding/json.
+// Output matches marshalJSON(msg) byte-for-byte for Channel-produced messages
+// (no HTML escaping, exact struct field order). For hand-constructed
+// json.RawMessage payloads, json.Compact validates and compacts the JSON while
+// preserving raw U+2028/U+2029 bytes (valid in ES2019/Node JSON.parse).
+func appendMessageJSON(dst []byte, msg *Message) ([]byte, error) {
+	dst = append(dst, `{"kind":`...)
+	var err error
+	dst, err = appendJSONString(dst, string(msg.Kind))
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, `,"id":`...)
+	dst = strconv.AppendInt(dst, int64(msg.ID), 10)
+	if len(msg.Data) > 0 {
+		dst = append(dst, `,"data":`...)
+		if len(msg.Data) == len(msg.compactData) && unsafe.SliceData(msg.Data) == unsafe.SliceData(msg.compactData) {
+			dst = append(dst, msg.Data...)
+		} else {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, msg.Data); err != nil {
+				return nil, err
+			}
+			dst = append(dst, compact.Bytes()...)
+		}
+	}
+	if len(msg.Attachments) > 0 {
+		dst = append(dst, `,"attachments":[`...)
+		for i, a := range msg.Attachments {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			if a.Text == nil && a.Bytes == nil && a.Range != nil {
+				dst = append(dst, `{"range":{"offset":`...)
+				dst = strconv.AppendUint(dst, uint64(a.Range.Offset), 10)
+				dst = append(dst, `,"length":`...)
+				dst = strconv.AppendUint(dst, uint64(a.Range.Length), 10)
+				dst = append(dst, `}}`...)
+			} else {
+				encoded, err := marshalJSON(a)
+				if err != nil {
+					return nil, err
+				}
+				dst = append(dst, encoded...)
+			}
+		}
+		dst = append(dst, ']')
+	}
+	if msg.Transport != nil {
+		dst = append(dst, `,"transport":`...)
+		t := msg.Transport
+		if t.Mapping == nil {
+			dst = append(dst, '{')
+			first := true
+			if len(t.Batches) > 0 {
+				dst = append(dst, `"batches":`...)
+				dst = appendMemoryBatchesJSON(dst, t.Batches)
+				first = false
+			}
+			if len(t.Released) > 0 {
+				if !first {
+					dst = append(dst, ',')
+				}
+				dst = append(dst, `"released":`...)
+				dst = appendMemoryBatchesJSON(dst, t.Released)
+				first = false
+			}
+			if t.Response {
+				if !first {
+					dst = append(dst, ',')
+				}
+				dst = append(dst, `"response":true`...)
+			}
+			dst = append(dst, '}')
+		} else {
+			encoded, err := marshalJSON(t)
+			if err != nil {
+				return nil, err
+			}
+			dst = append(dst, encoded...)
+		}
+	}
+	dst = append(dst, '}')
+	return dst, nil
+}
+
+func appendJSONString(dst []byte, s string) ([]byte, error) {
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
+			encoded, err := marshalJSON(s)
+			if err != nil {
+				return nil, err
+			}
+			return append(dst, encoded...), nil
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	dst = append(dst, '"')
+	return dst, nil
+}
+
+func appendMemoryBatchesJSON(dst []byte, batches []MemoryBatch) []byte {
+	dst = append(dst, '[')
+	for i, batch := range batches {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, `{"slot":`...)
+		dst = strconv.AppendUint(dst, uint64(batch.Slot), 10)
+		dst = append(dst, `,"generation":`...)
+		dst = strconv.AppendUint(dst, uint64(batch.Generation), 10)
+		dst = append(dst, `,"length":`...)
+		dst = strconv.AppendUint(dst, uint64(batch.Length), 10)
+		dst = append(dst, '}')
+	}
+	dst = append(dst, ']')
+	return dst
 }
 
 func writeEncodedFrame(w io.Writer, body []byte) error {
-	var header [FrameHeaderSize]byte
-	binary.LittleEndian.PutUint32(header[:], uint32(len(body)))
-	if err := writeExact(w, header[:]); err != nil {
-		return fmt.Errorf("ipc: write frame length: %w", err)
+	if len(body) > MaxFrameSize {
+		return fmt.Errorf("ipc: frame body %d does not fit uint32 length", len(body))
 	}
-	if err := writeExact(w, body); err != nil {
-		return fmt.Errorf("ipc: write frame body: %w", err)
+	bp := frameBufPool.Get().(*[]byte) //nolint:forcetypeassert // Private pool stores only *[]byte.
+	b := slices.Grow((*bp)[:0], FrameHeaderSize+len(body))
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(body)))
+	b = append(b, body...)
+	err := writeExact(w, b)
+	if cap(b) <= maxPooledFrameCap {
+		*bp = b[:0]
+		frameBufPool.Put(bp)
+	}
+	if err != nil {
+		return fmt.Errorf("ipc: write frame: %w", err)
 	}
 	return nil
 }

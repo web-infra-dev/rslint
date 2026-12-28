@@ -106,6 +106,15 @@ var pluginTypeSessions = struct {
 	byID map[string]*pluginTypeSession
 }{byID: make(map[string]*pluginTypeSession)}
 
+// pluginTypeOriginBuilderPool reuses estree.Builder scratch across on-demand
+// origin projections. Reset clears all source references and caps retained
+// columns at 4 MiB before returning each Builder to the pool.
+var pluginTypeOriginBuilderPool = sync.Pool{
+	New: func() any {
+		return new(estree.Builder)
+	},
+}
+
 // pluginTypeLease contains opaque registry identities, never detached compiler
 // pointers. Closing it cancels pending reads before releasing the producer.
 type pluginTypeLease struct {
@@ -410,11 +419,17 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 			if encErr != nil {
 				return nil, encErr
 			}
-			var builder estree.Builder
-			origins, projErr := builder.ProjectOrigins(queryCtx, sf, estree.Options{
-				SourceType: target.sourceType,
-				TSESTree:   !entry.syntaxOnly,
-			}, table)
+			builder := pluginTypeOriginBuilderPool.Get().(*estree.Builder) //nolint:forcetypeassert // Private pool stores only *estree.Builder.
+			origins, projErr := func() (estree.OriginTables, error) {
+				defer func() {
+					builder.Reset()
+					pluginTypeOriginBuilderPool.Put(builder)
+				}()
+				return builder.ProjectOrigins(queryCtx, sf, estree.Options{
+					SourceType: target.sourceType,
+					TSESTree:   !entry.syntaxOnly,
+				}, table)
+			}()
 			if projErr != nil {
 				return nil, projErr
 			}

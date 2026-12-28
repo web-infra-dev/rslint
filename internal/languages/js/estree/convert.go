@@ -46,7 +46,7 @@ func (p *estreeProjector) convertNode(node *ast.Node, pattern bool) uint32 {
 	if node == nil {
 		return 0
 	}
-	p.check()
+	p.maybeCheck()
 	if expression := utils.JSDocTypeCastExpression(node); expression != nil {
 		// A JavaScript cast wrapper is dropped with its type. Comment-derived
 		// types carry JSDoc flags and are skipped; a source-authored JSDoc type
@@ -746,7 +746,7 @@ func (p *estreeProjector) convertStatements(list *ast.NodeList, prologue bool) u
 }
 
 func (p *estreeProjector) convertExpressionStatement(node *ast.Node, prologue bool) uint32 {
-	p.check()
+	p.maybeCheck()
 	expression := node.AsExpressionStatement().Expression
 	directive := undefinedValue()
 	if prologue && expression != nil {
@@ -1064,7 +1064,7 @@ func (p *estreeProjector) convertBinary(node *ast.Node, pattern bool) uint32 {
 		for left != nil && left.Kind == ast.KindBinaryExpression &&
 			left.AsBinaryExpression().OperatorToken != nil &&
 			left.AsBinaryExpression().OperatorToken.Kind == ast.KindCommaToken {
-			p.check()
+			p.maybeCheck()
 			nested := left.AsBinaryExpression()
 			if p.mapping != nil {
 				prefixes = append(prefixes, left)
@@ -2018,14 +2018,14 @@ func (p *estreeProjector) convertTypeQueryNameNode(node *ast.Node) uint32 {
 		return 0
 	}
 	if node.Kind == ast.KindIdentifier && node.Text() == "this" {
-		p.check()
+		p.maybeCheck()
 		// Type queries encode this as an identifier in tsgo, including its
 		// token classification, but ESTree uses an expression in this role.
 		p.recordTokenCover(node, false)
 		return p.addNode(typeThisExpression, node)
 	}
 	if node.Kind == ast.KindQualifiedName {
-		p.check()
+		p.maybeCheck()
 		data := node.AsQualifiedName()
 		return p.addNode(typeTSQualifiedName, node,
 			nodeValue(p.convertTypeQueryName(data.Left)), nodeValue(p.convert(data.Right, false)))

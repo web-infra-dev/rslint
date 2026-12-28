@@ -3,6 +3,7 @@ package linter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2363,4 +2364,307 @@ func TestBindPluginTypeServicesProjectsScope(t *testing.T) {
 			t.Fatalf("post-bind Scope = %+v, want TypeScript=true, JSXPragma=React, JSXFragment=nil, Lib=[]", got)
 		}
 	})
+}
+
+func TestRebuildEslintPluginFix_ValidatesMalformedSourceRangesWithoutPanic(t *testing.T) {
+	source := "const x = 1;"
+	r := func(a, b int) *[2]int { return &[2]int{a, b} }
+	cases := []struct {
+		name  string
+		src   string
+		parts []EslintPluginFixPart
+	}{
+		{"negative start", source, []EslintPluginFixPart{{SourceRange: r(-5, 5)}}},
+		{"end past source", source, []EslintPluginFixPart{{SourceRange: r(6, 999)}}},
+		{"both past source", source, []EslintPluginFixPart{{SourceRange: r(999, 1050)}}},
+		{"both negative", source, []EslintPluginFixPart{{SourceRange: r(-10, -2)}}},
+		{"inverted range", source, []EslintPluginFixPart{{SourceRange: r(8, 2)}}},
+		{"empty source out of bounds", "", []EslintPluginFixPart{{Text: "A"}, {SourceRange: r(-1, 5)}, {Text: "B"}}},
+		{"mixed valid and malformed parts", source, []EslintPluginFixPart{
+			{Text: "let "},
+			{SourceRange: r(6, 7)},
+			{SourceRange: r(50, 10)},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			customClamp := func(p int) int {
+				if p < 0 {
+					return 0
+				}
+				if p > len(tc.src) {
+					return len(tc.src)
+				}
+				return p
+			}
+			_, err := rebuildEslintPluginFix(EslintPluginFix{Range: [2]int{0, len(tc.src)}, Parts: tc.parts}, tc.src, customClamp)
+			if err == nil {
+				t.Fatalf("expected error for malformed sourceRange in %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Valid edge ranges [0, 0], [len, len], and full [0, len] succeed without error.
+	clamp := func(p int) int { return min(max(p, 0), len(source)) }
+	valid, err := rebuildEslintPluginFix(EslintPluginFix{
+		Range: [2]int{0, len(source)},
+		Parts: []EslintPluginFixPart{
+			{SourceRange: r(0, 0)},
+			{SourceRange: r(0, len(source))},
+			{SourceRange: r(len(source), len(source))},
+		},
+	}, source, clamp)
+	if err != nil || valid.Text != source {
+		t.Fatalf("valid boundary parts = (%q, %v), want (%q, nil)", valid.Text, err, source)
+	}
+
+	// End-to-end through dispatch: malformed suggestion sourceRange also returns an error cleanly (no panic).
+	text := "ab"
+	input := []EslintPluginFileInput{{
+		Path: "/malformed-suggestion.ts", ConfigKey: "/cfg", Text: &text,
+		Rules: []rule.ConfiguredRule{pluginRule("uc/x", nil, rule.SeverityError)},
+	}}
+	dispatch := EslintPluginDispatchFunc(func(context.Context, EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		return &EslintPluginLintResult{Results: []EslintPluginFileResult{{
+			FilePath: "/malformed-suggestion.ts",
+			Diagnostics: []EslintPluginDiagnostic{{
+				RuleName: "uc/x",
+				Message:  "bad suggestion range",
+				StartPos: 0,
+				EndPos:   2,
+				Suggestions: []EslintPluginSuggestion{{
+					Desc: "suggest",
+					Fixes: []EslintPluginFix{{
+						Range: [2]int{0, 2},
+						Parts: []EslintPluginFixPart{{SourceRange: r(2, 1)}, {Text: "Y"}},
+					}},
+				}},
+			}},
+		}}}, nil
+	})
+	if err := testDispatchEslintPluginRules(context.Background(), dispatch, input, true, SuggestionsModeEager, nil, func(rule.RuleDiagnostic) {}); err == nil {
+		t.Fatal("expected dispatch error for malformed suggestion sourceRange")
+	} else if strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("malformed suggestion sourceRange panicked instead of returning validation error: %v", err)
+	}
+
+	// Multi-file regression: when a malformed SourceRange occurs mid-window in
+	// a multi-window batch, both subsequent files in the same window AND all
+	// files in later windows must be marked FileIncomplete: true.
+	const totalFiles = pluginWindowFiles + 2
+	multiText := "xy"
+	multiRules := []rule.ConfiguredRule{pluginRule("uc/x", nil, rule.SeverityError)}
+	multiBatch := make([]EslintPluginFileInput, totalFiles)
+	for i := range totalFiles {
+		multiBatch[i] = EslintPluginFileInput{
+			Path:      fmt.Sprintf("/multi/file_%02d.ts", i),
+			ConfigKey: "/cfg",
+			Text:      &multiText,
+			Frame:     []byte{1},
+			Rules:     multiRules,
+		}
+	}
+	var (
+		failMu       sync.Mutex
+		multiFailure pluginFileFailures
+	)
+	multiDispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		results := make([]EslintPluginFileResult, len(req.Files))
+		for i, f := range req.Files {
+			fr := EslintPluginFileResult{FilePath: f.Path}
+			if f.Path == "/multi/file_01.ts" {
+				fr.Diagnostics = []EslintPluginDiagnostic{{
+					RuleName: "uc/x",
+					Message:  "bad range",
+					Fixes:    []EslintPluginFix{{Range: [2]int{0, 2}, Parts: []EslintPluginFixPart{{SourceRange: r(0, 99)}}}},
+				}}
+			}
+			results[i] = fr
+		}
+		return &EslintPluginLintResult{Results: results}, nil
+	})
+	multiErr := dispatchOneBatch(
+		context.Background(),
+		multiDispatch,
+		multiBatch,
+		make(chan *pluginProjectionBuffers, 1),
+		true,
+		SuggestionsModeOff,
+		nil,
+		func(rule.RuleDiagnostic) {},
+		nil,
+		func(path string, failure PluginFileFailure) {
+			failMu.Lock()
+			multiFailure.add(path, failure)
+			failMu.Unlock()
+		},
+		nil,
+	)
+	if multiErr == nil || strings.Contains(multiErr.Error(), "panicked") {
+		t.Fatalf("multi-file malformed SourceRange error = %v, want non-panic validation error", multiErr)
+	}
+	if _, ok := multiFailure["/multi/file_00.ts"]; ok {
+		t.Fatalf("completed earlier file /multi/file_00.ts was falsely marked incomplete: %+v", multiFailure)
+	}
+	for i := 1; i < totalFiles; i++ {
+		path := fmt.Sprintf("/multi/file_%02d.ts", i)
+		if !multiFailure[path].FileIncomplete {
+			t.Fatalf("file %s (window=%d) missing FileIncomplete: %+v", path, i/pluginWindowFiles, multiFailure[path])
+		}
+	}
+}
+
+func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testing.T) {
+	optsA := []any{"optA"}
+	optsB := []any{"optB"}
+	sf0 := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, "export const a = 1;", core.ScriptKindTS)
+	sf1 := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/b.ts", PathKey: "/repo/b.ts"}, "export const b = 2;", core.ScriptKindTS)
+	sf2 := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/c.ts", PathKey: "/repo/c.ts"}, "export const c = 3;", core.ScriptKindTS)
+
+	inputs, weakEnv := func() ([]EslintPluginFileInput, weak.Pointer[rule.RuleEnvironment]) {
+		env := &rule.RuleEnvironment{Settings: map[string]any{"marker": true}}
+		rulesA := []rule.ConfiguredRule{
+			{Name: "p/z", Options: optsA, Severity: rule.SeverityError, IsEslintPluginRule: true, Environment: env},
+			{Name: "p/a", Options: optsA, Severity: rule.SeverityWarning, IsEslintPluginRule: true, Environment: env},
+		}
+		rsA := prepareRuleSet(rulesA, true)
+		plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
+			{file: sf0, rules: rsA},
+			{file: sf1, rules: rsA},
+			{file: sf2, rules: rsA},
+		}}}}
+		built := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+			return EslintPluginFileConfig{ConfigKey: "/repo"}
+		})
+		for i := range built {
+			built[i].Cwd = "/repo"
+			// Simulate finishPluginInput stripping Environment/Run into per-file slices.
+			stripped := make([]rule.ConfiguredRule, len(built[i].Rules))
+			for j, r := range built[i].Rules {
+				stripped[j] = rule.ConfiguredRule{
+					Name:               r.Name,
+					Severity:           r.Severity,
+					IsEslintPluginRule: true,
+					Options:            r.Options,
+				}
+			}
+			built[i].Rules = stripped
+		}
+		return built, weak.Make(env)
+	}()
+	// Severity-only mutation still shares the same batch.
+	inputs[1].Rules[0].Severity = rule.SeverityWarning
+	// Mutating Options invalidates the cached signature and splits into its own group.
+	inputs[2].Rules[0].Options = optsB
+
+	groups := groupEslintPluginFiles(inputs)
+	if len(groups) != 2 || len(groups[0].files) != 2 || len(groups[1].files) != 1 {
+		t.Fatalf("unexpected groups: len=%d sizes=[%d,%d]", len(groups), len(groups[0].files), len(groups[1].files))
+	}
+	for _, g := range groups {
+		wantKey := eslintPluginBatchKey(g.files[0])
+		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+		if g.key != wantKey || g.ruleContextID != wantID {
+			t.Fatalf("group key/id mismatch: got (%q, %q), want (%q, %q)", g.key, g.ruleContextID, wantKey, wantID)
+		}
+		req := EslintPluginLintRequest{batchKey: g.key, ruleContextID: g.ruleContextID}
+		wire, _ := req.WithFrameAttachments()
+		if req.RuleContextID != "" || wire.RuleContextID != wantID {
+			t.Fatalf("WithFrameAttachments ruleContextID = %q, want %q", wire.RuleContextID, wantID)
+		}
+	}
+
+	// Non-serializable option falls back per-file even with shared ruleSig.
+	unserializable := prepareRuleSet([]rule.ConfiguredRule{pluginRule("p/bad", []any{func() {}}, rule.SeverityError)}, true)
+	badPlan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
+		{file: sf0, rules: unserializable},
+		{file: sf1, rules: unserializable},
+	}}}}
+	badInputs := BuildEslintPluginFileInputs(badPlan, func(string) EslintPluginFileConfig {
+		return EslintPluginFileConfig{ConfigKey: "/repo"}
+	})
+	badGroups := groupEslintPluginFiles(badInputs)
+	if len(badGroups) != 2 || badGroups[0].key != "/repo/a.ts" || badGroups[1].key != "/repo/b.ts" {
+		t.Fatalf("non-serializable options did not fall back per-file: %+v", badGroups)
+	}
+
+	// Confirm preparedPluginRuleSignature retains no RuleEnvironment after releasing plan/rsA.
+	for range 5 {
+		runtime.GC()
+		if weakEnv.Value() == nil {
+			break
+		}
+	}
+	if weakEnv.Value() != nil {
+		t.Fatal("preparedPluginRuleSignature retained RuleEnvironment after stripping rules")
+	}
+	runtime.KeepAlive(inputs)
+}
+
+func TestQueryEslintPluginTypes_ConcurrentPooledBuilderReuse(t *testing.T) {
+	compilerProgram, paths := createTestProgramWithFiles(t, map[string]string{
+		"a.ts": "export function alpha(x: number) { return x?.toString(); }\n",
+		"b.ts": "export const beta = (1, 2, import.meta.url);\n",
+	})
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+	plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{prog},
+		TargetsByProgram: [][]string{{paths["a.ts"], paths["b.ts"]}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	inputs := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+		return EslintPluginFileConfig{TypeServices: true}
+	})
+	lease, err := bindPluginTypeServices(t.Context(), plan, inputs)
+	if err != nil {
+		t.Fatalf("bindPluginTypeServices: %v", err)
+	}
+	defer lease.close()
+
+	baseline := make([]*EslintPluginTypeProjection, len(inputs))
+	for i, in := range inputs {
+		sfName := in.TypeServices.Binding.SourceFileName
+		res, err := QueryEslintPluginTypes(t.Context(), EslintPluginTypeRequest{
+			Session:    in.TypeServices.Session,
+			Generation: in.TypeServices.Binding.Generation,
+			Projection: &sfName,
+		})
+		if err != nil {
+			t.Fatalf("baseline QueryEslintPluginTypes(%s): %v", sfName, err)
+		}
+		baseline[i] = res.Projection
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := range 16 {
+				idx := (worker + iter) % len(inputs)
+				in := inputs[idx]
+				sfName := in.TypeServices.Binding.SourceFileName
+				res, err := QueryEslintPluginTypes(t.Context(), EslintPluginTypeRequest{
+					Session:    in.TypeServices.Session,
+					Generation: in.TypeServices.Binding.Generation,
+					Projection: &sfName,
+				})
+				if err != nil {
+					t.Errorf("concurrent QueryEslintPluginTypes(%s): %v", sfName, err)
+					return
+				}
+				if !reflect.DeepEqual(res.Projection.OriginTables, baseline[idx].OriginTables) {
+					t.Errorf("pooled builder produced divergent OriginTables for %s", sfName)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }
