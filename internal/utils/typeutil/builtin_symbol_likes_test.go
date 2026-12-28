@@ -567,6 +567,149 @@ interface IArguments {}
 	assert.Assert(t, visited["Base"], "expected Base to be visited through cloned TypeReference")
 }
 
+func TestBuiltinSymbolLikeCyclicTypes(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface PlainBase { a: number; }
+interface SelfCycle<T extends SelfCycle<T>> extends T {}
+interface MultiBranchCycle<T extends MultiBranchCycle<T>> extends PlainBase, T {}
+interface CycleWithPromise<T extends CycleWithPromise<T>> extends T, Promise<void> {}
+interface UnionCycle<T extends UnionCycle<T> | Promise<void>> extends T {}
+interface InterCycle<T extends InterCycle<T> & Error> extends T {}
+interface MutualA<T extends MutualB<T>> extends T {}
+interface MutualB<U extends MutualA<U>> extends U {}
+
+declare const selfCycle: SelfCycle<any>;
+declare const multiCycle: MultiBranchCycle<any>;
+declare const cyclePromise: CycleWithPromise<any>;
+declare const unionCycle: UnionCycle<any>;
+declare const interCycle: InterCycle<any>;
+declare const mutualCycle: MutualA<any>;
+
+function selfReadonly<T extends Readonly<T>>(x: T) {
+  return Promise.reject(x);
+}
+function mutualReadonly<T extends Readonly<U>, U extends Readonly<T>>(y: T) {
+  return y;
+}
+function cyclicReadonlyIntersection<T extends Readonly<T>>(z: T & Readonly<Error>) {
+  return z;
+}
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "cyclic_builtin.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, sourceFile != nil)
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if (ast.IsVariableDeclaration(node) || ast.IsParameterDeclaration(node)) &&
+			node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	for _, name := range []string{"selfCycle", "multiCycle", "unionCycle", "mutualCycle"} {
+		typ := typesByName[name]
+		assert.Assert(t, typ != nil, "missing %s", name)
+		assert.Equal(t, IsPromiseLike(lp, c, typ), false, "IsPromiseLike(%s)", name)
+		assert.Equal(t, IsPromiseConstructorLike(lp, c, typ), false, "IsPromiseConstructorLike(%s)", name)
+		assert.Equal(t, IsErrorLike(lp, c, typ), false, "IsErrorLike(%s)", name)
+		assert.Equal(t, IsBuiltinSymbolLike(lp, c, typ, "Error", "Promise"), false, "IsBuiltinSymbolLike(%s)", name)
+		assert.Equal(t, IsAnyBuiltinSymbolLike(lp, c, typ), false, "IsAnyBuiltinSymbolLike(%s)", name)
+		assert.Equal(t, matchesBuiltinType(c, typ, func(*checker.Type) builtinPredicateMatches {
+			return builtinPredicateMatches_Unknown
+		}), false, "matchesBuiltinType(%s)", name)
+	}
+
+	assert.Equal(t, IsPromiseLike(lp, c, typesByName["cyclePromise"]), true)
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["cyclePromise"]), false)
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["interCycle"]), true)
+	assert.Equal(t, IsPromiseLike(lp, c, typesByName["interCycle"]), false)
+
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["x"]), false)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["y"]), false)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["z"]), true)
+}
+
+func TestBuiltinSymbolLikeSCCMemoInvalidation(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	code := `
+interface ErrSccA<T extends ErrSccB<any>> extends T, Error {}
+interface ErrSccB<U extends ErrSccA<any>> extends U {}
+declare const errSccUnion: ErrSccA<any> | ErrSccB<any>;
+function errSccWrap<X extends ErrSccA<any> | ErrSccB<any>>(errWrapped: X) {
+  return errWrapped;
+}
+
+interface PromSccA<T extends PromSccB<any>> extends T, Promise<void> {}
+interface PromSccB<U extends PromSccA<any>> extends U {}
+declare const promSccUnion: PromSccA<any> | PromSccB<any>;
+function promSccWrap<X extends PromSccA<any> | PromSccB<any>>(promWrapped: X) {
+  return promWrapped;
+}
+
+function readonlyScc<
+  A extends Readonly<B> & Readonly<Error>,
+  B extends Readonly<A>,
+>(roWrappedUnion: Readonly<A> | Readonly<B>, roDirectUnion: A | B) {
+  return [roWrappedUnion, roDirectUnion];
+}
+`
+	filePath := tspath.ResolvePath(rootDir.Dir, "scc_builtin.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, sourceFile != nil)
+	c, done := program.GetTypeChecker(t.Context())
+	defer done()
+	lp := lintprogram.NewFromCompiler(program)
+
+	typesByName := map[string]*checker.Type{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if (ast.IsVariableDeclaration(node) || ast.IsParameterDeclaration(node)) &&
+			node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			typesByName[node.Name().Text()] = c.GetTypeAtLocation(node.Name())
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["errSccUnion"]), true)
+	assert.Equal(t, IsErrorLike(lp, c, typesByName["errWrapped"]), true)
+
+	assert.Equal(t, IsPromiseLike(lp, c, typesByName["promSccUnion"]), true)
+	assert.Equal(t, IsPromiseLike(lp, c, typesByName["promWrapped"]), true)
+	promisePred := func(sub *checker.Type) builtinPredicateMatches {
+		sym := checker.Type_symbol(sub)
+		if sym != nil && sym.Name() == "Promise" && IsSymbolFromDefaultLibrary(lp, sym) {
+			return builtinPredicateMatches_True
+		}
+		return builtinPredicateMatches_Unknown
+	}
+	assert.Equal(t, matchesBuiltinType(c, typesByName["promSccUnion"], promisePred), true)
+	assert.Equal(t, matchesBuiltinType(c, typesByName["promWrapped"], promisePred), true)
+
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["roWrappedUnion"]), true)
+	assert.Equal(t, IsReadonlyErrorLike(lp, c, typesByName["roDirectUnion"]), true)
+}
+
 func BenchmarkIsPromiseLike(b *testing.B) {
 	rootDir := fixtures.GetRootDir()
 	code := `

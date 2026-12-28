@@ -6,6 +6,18 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
+// maxInspectDepth matches BuildFlowInfo's bounded traversal depth so cyclic or
+// infinitely expanding generic types cannot overflow the stack.
+const maxInspectDepth = 4
+
+// inspectState tracks active-path nodes during BuildTypeInfo, BuildSignatureInfo,
+// and BuildSymbolInfo traversal so back-edges degrade to shallow stubs.
+type inspectState struct {
+	types      map[*checker.Type]struct{}
+	signatures map[*checker.Signature]struct{}
+	symbols    map[*ast.Symbol]struct{}
+}
+
 // Builder builds AST info responses from TypeScript AST nodes
 type Builder struct {
 	checker    *checker.Checker

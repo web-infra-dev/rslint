@@ -909,3 +909,69 @@ func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name stri
 	}
 	return found
 }
+
+func TestClosureJSDocCommentCloserDoesNotPanic(t *testing.T) {
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "jsdoc-closure-comment-closer.js")
+	code := `
+/** @param {function(*=/): void} x */
+function f(x) {
+	return x;
+}
+
+/** @type {function(*=/): void} */
+const g = () => {};
+void g;
+
+/** @param {function(number=): void} h */
+function validOptional(h) {
+	return h;
+}
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, sf != nil)
+	ctx := rule.RuleContext{
+		SourceFile: sf,
+		Refs:       ruleruntime.NewRefStore(sf, program.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+
+	isNonDOM := NewNonDOMNodeCheck(ctx)
+	// Must not panic when dropping `=` from `*=/` would fuse a premature `*/`.
+	_ = isNonDOM(findReferenceIdentifier(t, sf, "x"))
+	_ = isNonDOM(findReferenceIdentifier(t, sf, "g"))
+	// Normal optional Closure function parameters must still classify as non-DOM.
+	assert.Equal(t, isNonDOM(findReferenceIdentifier(t, sf, "h")), true)
+
+	// Exercise value_annotation.go's adaptClosureCallableTag and parseCallableJSDoc too.
+	params := map[string]*ast.Node{}
+	var declG *ast.Node
+	var collect func(*ast.Node) bool
+	collect = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if ast.IsParameterDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			params[node.Name().Text()] = node
+		}
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) && node.Name().Text() == "g" {
+			declG = node
+		}
+		return node.ForEachChild(collect)
+	}
+	collect(sf.AsNode())
+
+	assert.Assert(t, params["x"] != nil)
+	assert.Assert(t, declG != nil)
+	_, _ = valueTypeAnnotation(ctx, params["x"], true)
+	_, _ = valueTypeAnnotation(ctx, declG, true)
+
+	validAnn, _ := valueTypeAnnotation(ctx, params["h"], true)
+	assert.Assert(t, validAnn != nil, "expected valid Closure function annotation to remain recoverable")
+
+	// Malformed synthetic comments must not panic when parsing yields no statements.
+	_ = parseCallableJSDoc("/** */", nil)
+	_ = parseCallableJSDoc("/** unclosed", nil)
+}

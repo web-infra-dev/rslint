@@ -7,6 +7,7 @@ package no_useless_default_assignment
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -2191,4 +2192,173 @@ for ([a] of arr) {}
 			},
 		},
 	)
+}
+
+func buildDiamondMappedTupleCode(layers int, baseConstraint string, withDefault bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "function diamond<\n  T0 extends %s,\n", baseConstraint)
+	b.WriteString("  A1 extends Readonly<T0>,\n  B1 extends Readonly<T0>,\n")
+	for k := 2; k <= layers; k++ {
+		fmt.Fprintf(&b, "  A%d extends Readonly<A%d | B%d>,\n", k, k-1, k-1)
+		fmt.Fprintf(&b, "  B%d extends Readonly<A%d | B%d>,\n", k, k-1, k-1)
+	}
+	fmt.Fprintf(&b, ">(xs: [Readonly<A%d | B%d>]) {\n", layers, layers)
+	if withDefault {
+		b.WriteString("  const [x = {}] = xs;\n")
+	} else {
+		b.WriteString("  const [x] = xs;\n")
+	}
+	b.WriteString("  return x;\n}\n")
+	return b.String()
+}
+
+func TestNoUselessDefaultAssignmentDiamondTypeMemoization(t *testing.T) {
+	const layers = 20
+	nonUndefinedCode := buildDiamondMappedTupleCode(layers, "object", true)
+	nonUndefinedFixed := buildDiamondMappedTupleCode(layers, "object", false)
+	maybeUndefinedCode := buildDiamondMappedTupleCode(layers, "object | undefined", true)
+	defaultLine := 2 + 2*layers + 2
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			{Code: maybeUndefinedCode},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: nonUndefinedCode,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      defaultLine,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{nonUndefinedFixed},
+			},
+		},
+	)
+}
+
+func TestNoUselessDefaultAssignmentSCCAndExpandingTypes(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			// Expanding conditional/mapped deferred type must hit the depth cap cleanly instead of hanging.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+function f<T>(xs: [GrowDeferred<T>]) {
+  const [x = 1] = xs;
+  return x;
+}
+`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Mutual SCC whose anchor resolves non-undefined via intersection must invalidate tentative true entries.
+			{
+				Code: `
+function f<A extends Readonly<B> & { tag: 1 }, B extends Readonly<A>>(both: { p: A | B }) {
+  const { p = { tag: 1 } as any } = both;
+  return p;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    15,
+						EndColumn: 32,
+					},
+				},
+				Output: []string{`
+function f<A extends Readonly<B> & { tag: 1 }, B extends Readonly<A>>(both: { p: A | B }) {
+  const { p } = both;
+  return p;
+}
+`},
+			},
+			// Self-referential cycle resolving non-undefined via intersection must not poison sibling U extends Readonly<T>.
+			{
+				Code: `
+function f<T extends Readonly<T> & { ok: true }, U extends Readonly<T>>(xs: [T | U]) {
+  const [x = { ok: true } as any] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 33,
+					},
+				},
+				Output: []string{`
+function f<T extends Readonly<T> & { ok: true }, U extends Readonly<T>>(xs: [T | U]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Depth-capped cycle anchor in a deep branch must roll back tentative true entries
+			// so a shallower query of cycle member B still proves non-undefined in both intersection and union forms.
+			{
+				Code: buildDepthCappedCycleAnchorCode("D0 & B", true),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      38,
+						Column:    14,
+						EndColumn: 31,
+					},
+				},
+				Output: []string{buildDepthCappedCycleAnchorCode("D0 & B", false)},
+			},
+			{
+				Code: buildDepthCappedCycleAnchorCode("(D0 & { ok: true }) | B", true),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      38,
+						Column:    14,
+						EndColumn: 31,
+					},
+				},
+				Output: []string{buildDepthCappedCycleAnchorCode("(D0 & { ok: true }) | B", false)},
+			},
+		},
+	)
+}
+
+func buildDepthCappedCycleAnchorCode(paramType string, withDefault bool) string {
+	var b strings.Builder
+	b.WriteString("function depthCappedCycle<\n")
+	for i := range 28 {
+		fmt.Fprintf(&b, "  D%d extends Readonly<D%d>,\n", i, i+1)
+	}
+	b.WriteString("  D28 extends A,\n")
+	b.WriteString("  A extends Readonly<B> & C0,\n")
+	b.WriteString("  B extends Readonly<A>,\n")
+	b.WriteString("  C0 extends Readonly<C1>,\n")
+	b.WriteString("  C1 extends Readonly<C2>,\n")
+	b.WriteString("  C2 extends Readonly<C3>,\n")
+	b.WriteString("  C3 extends { tag: 1 },\n")
+	fmt.Fprintf(&b, ">(xs: [%s]) {\n", paramType)
+	if withDefault {
+		b.WriteString("  const [x = { tag: 1 } as any] = xs;\n")
+	} else {
+		b.WriteString("  const [x] = xs;\n")
+	}
+	b.WriteString("  return x;\n}\n")
+	return b.String()
 }

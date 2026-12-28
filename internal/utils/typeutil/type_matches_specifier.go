@@ -218,8 +218,8 @@ func typeMatchesInlineSpecifierWithCalleeNames(
 type fileMatchProgramInfo struct {
 	caseSensitivity tspath.CaseSensitivity
 	rootedCwd       tspath.RootedDirectoryPath
-	canonicalCwd    string // caseSensitivity.Canonicalize(cwd)
-	normalizedCwd   string // caseSensitivity.Canonicalize(tspath.NormalizePath(cwd))
+	canonicalCwd    string   // caseSensitivity.Canonicalize(cwd)
+	normalizedCwd   string   // caseSensitivity.Canonicalize(tspath.NormalizePath(cwd))
 	resolvedPaths   sync.Map // relativePath string -> canonical absPath string
 
 	typeRootsOnce      sync.Once
@@ -432,22 +432,15 @@ func typeDeclaredInDeclareModule(
 	return false
 }
 
-// packageMatchers caches the compiled matcher per package pattern and flags.
-var packageMatchers sync.Map // [2]string -> *esregexp.RegExp, nil when invalid
-
 // packageMatcher builds `new RegExp(`${packageName}|${typesPackageName}`)`. The
 // pattern carries no anchors, so "demo" matches "demo-pkg" as well.
+// Compiled regexes reuse esregexp's bounded global pattern cache so long-lived
+// API and LSP hosts cannot retain unbounded compiled matchers.
 func packageMatcher(packageName, flags string) *esregexp.RegExp {
-	key := [2]string{packageName, flags}
-	if cached, ok := packageMatchers.Load(key); ok {
-		matcher, _ := cached.(*esregexp.RegExp)
-		return matcher
-	}
 	matcher, err := esregexp.Compile(packageName+"|"+module.MangleScopedPackageName(packageName), flags)
 	if err != nil {
-		matcher = nil
+		return nil
 	}
-	packageMatchers.Store(key, matcher)
 	return matcher
 }
 

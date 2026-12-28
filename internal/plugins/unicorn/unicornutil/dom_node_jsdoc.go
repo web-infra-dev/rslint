@@ -3,6 +3,7 @@ package unicornutil
 
 import (
 	"iter"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -128,7 +129,7 @@ func (c *domNodeTypeClassifier) recoverClosureFunction(tag, declaration *ast.Nod
 		return nil, nil
 	}
 	normalized, changed := normalizeClosureFunctionTypes(raw[1 : end-1])
-	if !changed {
+	if !changed || strings.Contains(normalized, "*/") {
 		return nil, nil
 	}
 	// A synthetic @param lets tsgo read the complete type, parameter name and
@@ -137,9 +138,23 @@ func (c *domNodeTypeClassifier) recoverClosureFunction(tag, declaration *ast.Nod
 	if ast.IsJSDocParameterTag(tag) && tag.Name() != nil && ast.IsIdentifier(tag.Name()) && tag.Name().Text() == "" {
 		name = raw[end:]
 	}
+	if strings.Contains(name, "*/") {
+		return nil, nil
+	}
 	text := "/** @param {" + normalized + "}" + name + " */ function annotated(value) {}"
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", PathKey: "/annotation.js"}, text, core.ScriptKindJS)
-	parsed := file.Statements.Nodes[0].JSDoc(file)[0].AsJSDoc().Tags.Nodes[0]
+	if file == nil || file.Statements == nil || len(file.Statements.Nodes) == 0 {
+		return nil, nil
+	}
+	docs := file.Statements.Nodes[0].JSDoc(file)
+	if len(docs) == 0 {
+		return nil, nil
+	}
+	tags := docs[0].AsJSDoc().Tags
+	if tags == nil || len(tags.Nodes) == 0 {
+		return nil, nil
+	}
+	parsed := tags.Nodes[0]
 	expression = parsed.TypeExpression()
 	if expression == nil {
 		return nil, nil

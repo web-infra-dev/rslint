@@ -473,3 +473,276 @@ func TestDispatchLoopFixAllDoesNotCancelInitialDiagnostics(t *testing.T) {
 	}
 	stop()
 }
+
+type channelReader struct {
+	ch chan *lsproto.Message
+}
+
+func (r *channelReader) Read() (*lsproto.Message, error) {
+	msg, ok := <-r.ch
+	if !ok {
+		return nil, context.Canceled
+	}
+	return msg, nil
+}
+
+// nonComparableContext is a custom context.Context whose dynamic type contains a
+// slice field so interface equality (`bg != ctx`) would panic at runtime.
+type nonComparableContext struct {
+	context.Context
+	extra []int
+}
+
+type blockingReader struct {
+	ready chan struct{}
+	msg   *lsproto.Message
+}
+
+func (r *blockingReader) Read() (*lsproto.Message, error) {
+	<-r.ready
+	return r.msg, nil
+}
+
+func TestShutdownCancellationUnblocksFullQueues(t *testing.T) {
+	t.Run("PublishDiagnostics accepts non-comparable custom contexts without panicking", func(t *testing.T) {
+		queue := make(chan *lsproto.Message, 2)
+		ctx := nonComparableContext{Context: context.Background(), extra: []int{1}}
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		defer bgCancel()
+		bg := nonComparableContext{Context: bgCtx, extra: []int{2}}
+
+		s := &Server{
+			outgoingQueue: queue,
+			backgroundCtx: bg,
+		}
+		if err := s.PublishDiagnostics(ctx, &lsproto.PublishDiagnosticsParams{
+			Uri:         "file:///custom-ctx.ts",
+			Diagnostics: []*lsproto.Diagnostic{},
+		}); err != nil {
+			t.Fatalf("PublishDiagnostics with non-comparable context failed: %v", err)
+		}
+		if len(queue) != 1 {
+			t.Fatalf("outgoingQueue len = %d, want 1", len(queue))
+		}
+
+		// When backgroundCtx cancels while outgoingQueue is full, PublishDiagnostics
+		// still returns backgroundCtx.Err() cleanly without comparing ctx values.
+		queue <- <-queue
+		queue <- lsproto.TextDocumentPublishDiagnosticsInfo.NewNotificationMessage(&lsproto.PublishDiagnosticsParams{
+			Uri:         "file:///fill.ts",
+			Diagnostics: []*lsproto.Diagnostic{},
+		}).Message()
+		done := make(chan error, 1)
+		go func() {
+			done <- s.PublishDiagnostics(ctx, &lsproto.PublishDiagnosticsParams{
+				Uri:         "file:///blocked-custom.ts",
+				Diagnostics: []*lsproto.Diagnostic{},
+			})
+		}()
+		bgCancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("PublishDiagnostics(non-comparable) error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("PublishDiagnostics deadlocked on full outgoingQueue with non-comparable context")
+		}
+	})
+
+	t.Run("PublishDiagnostics honors canceled ctx and backgroundCtx on full outgoingQueue", func(t *testing.T) {
+		sentinel := lsproto.TextDocumentPublishDiagnosticsInfo.NewNotificationMessage(&lsproto.PublishDiagnosticsParams{
+			Uri:         "file:///sentinel.ts",
+			Diagnostics: []*lsproto.Diagnostic{},
+		}).Message()
+		queue := make(chan *lsproto.Message, 1)
+		queue <- sentinel
+
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Server{
+			outgoingQueue: queue,
+			backgroundCtx: context.Background(),
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- s.PublishDiagnostics(ctx, &lsproto.PublishDiagnosticsParams{
+				Uri:         "file:///blocked.ts",
+				Diagnostics: []*lsproto.Diagnostic{},
+			})
+		}()
+
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("PublishDiagnostics error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("PublishDiagnostics deadlocked on full outgoingQueue after ctx cancellation")
+		}
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		s.backgroundCtx = bgCtx
+		bgDone := make(chan error, 1)
+		go func() {
+			bgDone <- s.PublishDiagnostics(context.Background(), &lsproto.PublishDiagnosticsParams{
+				Uri:         "file:///blocked-bg.ts",
+				Diagnostics: []*lsproto.Diagnostic{},
+			})
+		}()
+
+		bgCancel()
+		select {
+		case err := <-bgDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("PublishDiagnostics(bg) error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("PublishDiagnostics deadlocked on full outgoingQueue after backgroundCtx cancellation")
+		}
+
+		if got := <-queue; got != sentinel {
+			t.Fatal("full outgoingQueue was modified while dropping canceled diagnostics")
+		}
+	})
+
+	t.Run("sendResponse unblocks on full outgoingQueue when backgroundCtx is canceled", func(t *testing.T) {
+		sentinel := (&lsproto.ResponseMessage{ID: jsonrpc.NewIDString("sentinel")}).Message()
+		queue := make(chan *lsproto.Message, 1)
+		queue <- sentinel
+
+		bgCtx, bgCancel := context.WithCancel(context.Background())
+		s := &Server{
+			outgoingQueue: queue,
+			backgroundCtx: bgCtx,
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.sendResult(jsonrpc.NewIDString("blocked-resp"), struct{}{})
+			close(done)
+		}()
+
+		bgCancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("sendResponse deadlocked on full outgoingQueue after backgroundCtx cancellation")
+		}
+
+		if got := <-queue; got != sentinel {
+			t.Fatal("full outgoingQueue was modified while dropping canceled response")
+		}
+	})
+
+	t.Run("readLoop unblocks on full requestQueue when ctx is canceled and cleans pending request", func(t *testing.T) {
+		reqQueue := make(chan *lsproto.RequestMessage, 1)
+		reqQueue <- &lsproto.RequestMessage{Method: lsproto.MethodSetTrace}
+
+		readerCh := make(chan *lsproto.Message, 1)
+		id := jsonrpc.NewIDString("blocked-client-req")
+		readerCh <- (&lsproto.RequestMessage{
+			ID:     id,
+			Method: lsproto.MethodTextDocumentCodeAction,
+		}).Message()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		s := &Server{
+			r:                     &channelReader{ch: readerCh},
+			requestQueue:          reqQueue,
+			outgoingQueue:         make(chan *lsproto.Message, 1),
+			backgroundCtx:         ctx,
+			initializeParams:      &lsproto.InitializeParams{},
+			pendingClientRequests: make(map[jsonrpc.ID]pendingClientRequest),
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- s.readLoop(ctx)
+		}()
+
+		// Wait until readLoop has registered the client request before blocking on requestQueue.
+		deadline := time.Now().Add(time.Second)
+		for {
+			s.pendingClientRequestsMu.Lock()
+			_, registered := s.pendingClientRequests[*id]
+			s.pendingClientRequestsMu.Unlock()
+			if registered {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("readLoop did not read and register the request before blocking")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("readLoop error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("readLoop deadlocked on full requestQueue after ctx cancellation")
+		}
+
+		s.pendingClientRequestsMu.Lock()
+		pendingCount := len(s.pendingClientRequests)
+		s.pendingClientRequestsMu.Unlock()
+		if pendingCount != 0 {
+			t.Fatalf("canceled queued request leaked %d pending client entries", pendingCount)
+		}
+	})
+
+	t.Run("readLoop exits immediately when ctx is canceled before read returns", func(t *testing.T) {
+		ready := make(chan struct{})
+		id := jsonrpc.NewIDString("post-cancel-req")
+		reader := &blockingReader{
+			ready: ready,
+			msg: (&lsproto.RequestMessage{
+				ID:     id,
+				Method: lsproto.MethodTextDocumentCodeAction,
+			}).Message(),
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		reqQueue := make(chan *lsproto.RequestMessage, 4)
+		s := &Server{
+			r:                     reader,
+			requestQueue:          reqQueue,
+			outgoingQueue:         make(chan *lsproto.Message, 4),
+			backgroundCtx:         ctx,
+			initializeParams:      &lsproto.InitializeParams{},
+			pendingClientRequests: make(map[jsonrpc.ID]pendingClientRequest),
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- s.readLoop(ctx)
+		}()
+
+		// Cancel ctx while readLoop is blocked inside s.read(), then unblock s.read().
+		cancel()
+		close(ready)
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("readLoop error = %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("readLoop did not exit after cancellation")
+		}
+
+		if len(reqQueue) != 0 {
+			t.Fatalf("canceled readLoop enqueued %d requests", len(reqQueue))
+		}
+		s.pendingClientRequestsMu.Lock()
+		pendingCount := len(s.pendingClientRequests)
+		s.pendingClientRequestsMu.Unlock()
+		if pendingCount != 0 {
+			t.Fatalf("canceled readLoop leaked %d pending client entries", pendingCount)
+		}
+	})
+}

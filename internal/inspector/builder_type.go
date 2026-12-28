@@ -42,9 +42,24 @@ func (b *Builder) BuildShallowTypeInfo(t *checker.Type) *TypeInfo {
 
 // BuildTypeInfo builds TypeInfo from a Type
 func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
+	return b.buildTypeInfo(t, &inspectState{}, maxInspectDepth)
+}
+
+func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int) *TypeInfo {
 	if t == nil {
 		return nil
 	}
+	if depth <= 0 {
+		return b.BuildShallowTypeInfo(t)
+	}
+	if _, seen := state.types[t]; seen {
+		return b.BuildShallowTypeInfo(t)
+	}
+	if state.types == nil {
+		state.types = make(map[*checker.Type]struct{})
+	}
+	state.types[t] = struct{}{}
+	defer delete(state.types, t)
 
 	info := &TypeInfo{
 		Id:         uint32(t.Id()),
@@ -107,13 +122,13 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 
 	// Symbol (full for detailed info)
 	if symbol := t.Symbol(); symbol != nil {
-		info.Symbol = b.BuildSymbolInfo(symbol)
+		info.Symbol = b.buildSymbolInfo(symbol, state, depth-1)
 	}
 
 	// Alias symbol (full for detailed info)
 	if alias := checker.Type_alias(t); alias != nil {
 		if aliasSymbol := alias.Symbol(); aliasSymbol != nil {
-			info.AliasSymbol = b.BuildSymbolInfo(aliasSymbol)
+			info.AliasSymbol = b.buildSymbolInfo(aliasSymbol, state, depth-1)
 		}
 	}
 
@@ -123,7 +138,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 		if len(typeArgs) > 0 {
 			info.TypeArguments = make([]*TypeInfo, 0, len(typeArgs))
 			for _, arg := range typeArgs {
-				info.TypeArguments = append(info.TypeArguments, b.BuildTypeInfo(arg))
+				info.TypeArguments = append(info.TypeArguments, b.buildTypeInfo(arg, state, depth-1))
 			}
 		}
 	}
@@ -136,7 +151,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 			if len(baseTypes) > 0 {
 				info.BaseTypes = make([]*TypeInfo, 0, len(baseTypes))
 				for _, base := range baseTypes {
-					info.BaseTypes = append(info.BaseTypes, b.BuildTypeInfo(base))
+					info.BaseTypes = append(info.BaseTypes, b.buildTypeInfo(base, state, depth-1))
 				}
 			}
 		}
@@ -159,7 +174,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 			info.Types = make([]*TypeInfo, 0, len(types))
 			for _, member := range types {
 				// Use full type info to avoid fetch issues with intrinsic types
-				info.Types = append(info.Types, b.BuildTypeInfo(member))
+				info.Types = append(info.Types, b.buildTypeInfo(member, state, depth-1))
 			}
 		}
 	}
@@ -170,7 +185,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 		if len(props) > 0 {
 			info.Properties = make([]*SymbolInfo, 0, len(props))
 			for _, prop := range props {
-				info.Properties = append(info.Properties, b.BuildSymbolInfo(prop))
+				info.Properties = append(info.Properties, b.buildSymbolInfo(prop, state, depth-1))
 			}
 		}
 	}
@@ -180,7 +195,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 	if len(callSigs) > 0 {
 		info.CallSignatures = make([]*SignatureInfo, 0, len(callSigs))
 		for _, sig := range callSigs {
-			info.CallSignatures = append(info.CallSignatures, b.BuildSignatureInfo(sig))
+			info.CallSignatures = append(info.CallSignatures, b.buildSignatureInfo(sig, state, depth-1))
 		}
 	}
 
@@ -189,7 +204,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 	if len(constructSigs) > 0 {
 		info.ConstructSignatures = make([]*SignatureInfo, 0, len(constructSigs))
 		for _, sig := range constructSigs {
-			info.ConstructSignatures = append(info.ConstructSignatures, b.BuildSignatureInfo(sig))
+			info.ConstructSignatures = append(info.ConstructSignatures, b.buildSignatureInfo(sig, state, depth-1))
 		}
 	}
 
@@ -203,10 +218,10 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 					IsReadonly: ii.IsReadonly(),
 				}
 				if keyType := ii.KeyType(); keyType != nil {
-					indexInfo.KeyType = b.BuildTypeInfo(keyType)
+					indexInfo.KeyType = b.buildTypeInfo(keyType, state, depth-1)
 				}
 				if valueType := ii.ValueType(); valueType != nil {
-					indexInfo.ValueType = b.BuildTypeInfo(valueType)
+					indexInfo.ValueType = b.buildTypeInfo(valueType, state, depth-1)
 				}
 				info.IndexInfos = append(info.IndexInfos, indexInfo)
 			}
@@ -217,7 +232,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
 		constraint := b.checker.GetConstraintOfTypeParameter(t)
 		if constraint != nil {
-			info.Constraint = b.BuildTypeInfo(constraint)
+			info.Constraint = b.buildTypeInfo(constraint, state, depth-1)
 		}
 	}
 
@@ -225,7 +240,7 @@ func (b *Builder) BuildTypeInfo(t *checker.Type) *TypeInfo {
 	// Target() returns the underlying type for generic references like Array<string> -> Array<T>
 	target := b.SafeGetTarget(t)
 	if target != nil && target != t {
-		info.Target = b.BuildTypeInfo(target)
+		info.Target = b.buildTypeInfo(target, state, depth-1)
 	}
 
 	return info

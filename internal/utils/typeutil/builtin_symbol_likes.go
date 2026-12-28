@@ -171,10 +171,97 @@ type builtinSymbolQuery struct {
 	kind    builtinSymbolMatchKind
 }
 
+type builtinVisitState uint8
+
+const (
+	builtinVisitUnseen builtinVisitState = iota
+	builtinVisitVisiting
+	builtinVisitVisitingCycle
+	builtinVisitFalse
+	builtinVisitTrue
+)
+
+// builtinSingleBranchMemoThreshold allows shallow single-branch chains (e.g.
+// single inheritance or a constrained type parameter) to complete without
+// allocating a memo table, while ensuring deep or cyclic single-branch chains
+// switch to cycle-tracked traversal well before risking stack overflow.
+const builtinSingleBranchMemoThreshold = 16
+
+// builtinMemo tracks visiting/resolved states during type-graph traversal and
+// invalidates tentative false entries created inside an active cycle if the
+// cycle anchor later resolves to true through another branch.
+type builtinMemo struct {
+	states       map[*checker.Type]builtinVisitState
+	tentative    []*checker.Type
+	activeCycles int
+}
+
+func newBuiltinMemo(root *checker.Type) *builtinMemo {
+	return &builtinMemo{
+		states: map[*checker.Type]builtinVisitState{
+			root: builtinVisitVisiting,
+		},
+	}
+}
+
+func (m *builtinMemo) visit(t *checker.Type, fn func() bool) bool {
+	switch m.states[t] {
+	case builtinVisitTrue:
+		return true
+	case builtinVisitFalse:
+		return false
+	case builtinVisitVisiting:
+		m.states[t] = builtinVisitVisitingCycle
+		m.activeCycles++
+		return false
+	case builtinVisitVisitingCycle:
+		return false
+	}
+
+	mark := len(m.tentative)
+	m.states[t] = builtinVisitVisiting
+	matched := fn()
+	wasCycleTarget := m.states[t] == builtinVisitVisitingCycle
+	if wasCycleTarget {
+		m.activeCycles--
+	}
+	if matched {
+		if wasCycleTarget {
+			for _, x := range m.tentative[mark:] {
+				if m.states[x] == builtinVisitFalse {
+					delete(m.states, x)
+				}
+			}
+			m.tentative = m.tentative[:mark]
+		}
+		m.states[t] = builtinVisitTrue
+	} else {
+		m.states[t] = builtinVisitFalse
+		if m.activeCycles > 0 {
+			m.tentative = append(m.tentative, t)
+		} else {
+			m.tentative = m.tentative[:0]
+		}
+	}
+	return matched
+}
+
+func (q *builtinSymbolQuery) visitMemo(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	memo *builtinMemo,
+	depth int,
+) bool {
+	return memo.visit(t, func() bool {
+		return q.matches(typeChecker, t, memo, depth)
+	})
+}
+
 func (q *builtinSymbolQuery) matches(
 	typeChecker *checker.Checker,
 	t *checker.Type,
-	memo map[*checker.Type]bool,
+	memo *builtinMemo,
+	depth int,
 ) bool {
 	if t == nil {
 		return false
@@ -188,8 +275,20 @@ func (q *builtinSymbolQuery) matches(
 	var candidates []*checker.Type
 	switch {
 	case flags&checker.TypeFlagsUnion != 0:
-		for _, part := range t.Types() {
-			if !q.matches(typeChecker, part, memo) {
+		parts := t.Types()
+		if memo == nil && (len(parts) == 1 || depth == 0) && depth < builtinSingleBranchMemoThreshold {
+			for _, part := range parts {
+				if !q.matches(typeChecker, part, nil, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		if memo == nil {
+			memo = newBuiltinMemo(t)
+		}
+		for _, part := range parts {
+			if !q.visitMemo(typeChecker, part, memo, depth+1) {
 				return false
 			}
 		}
@@ -197,18 +296,28 @@ func (q *builtinSymbolQuery) matches(
 	case flags&checker.TypeFlagsIntersection != 0:
 		candidates = t.Types()
 	case flags&checker.TypeFlagsTypeParameter != 0:
-		return q.matches(typeChecker, checker.Checker_getBaseConstraintOfType(typeChecker, t), memo)
+		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
+		if constraint == nil {
+			return false
+		}
+		if memo == nil && depth < builtinSingleBranchMemoThreshold {
+			return q.matches(typeChecker, constraint, nil, depth+1)
+		}
+		if memo == nil {
+			memo = newBuiltinMemo(t)
+		}
+		return q.visitMemo(typeChecker, constraint, memo, depth+1)
 	default:
 		if q.kind == matchPromiseConstructor {
 			qCtor := builtinSymbolQuery{program: q.program, name: "PromiseConstructor", kind: matchSymbolSingle}
-			if qCtor.matches(typeChecker, t, nil) {
+			if qCtor.matches(typeChecker, t, nil, 0) {
 				return true
 			}
 			if !isClassConstructorType(t) {
 				return false
 			}
 			qPromise := builtinSymbolQuery{program: q.program, name: "Promise", kind: matchSymbolSingle}
-			return qPromise.matches(typeChecker, t, nil)
+			return qPromise.matches(typeChecker, t, nil, 0)
 		}
 		if q.kind == matchPromiseInstance {
 			if isClassConstructorType(t) {
@@ -246,21 +355,17 @@ func (q *builtinSymbolQuery) matches(
 	if len(candidates) == 0 {
 		return false
 	}
-	// Single inheritance needs no map. Once paths branch, reuse each
-	// result so shared bases are visited once even in nested diamonds.
+	// Shallow single-branch inheritance needs no map. Once paths branch or
+	// exceed the depth threshold, track visiting/resolved states so diamonds
+	// visit shared bases once and cycles terminate safely.
 	if memo == nil {
-		if len(candidates) == 1 {
-			return nextQuery.matches(typeChecker, candidates[0], nil)
+		if len(candidates) == 1 && depth < builtinSingleBranchMemoThreshold {
+			return nextQuery.matches(typeChecker, candidates[0], nil, depth+1)
 		}
-		memo = make(map[*checker.Type]bool)
+		memo = newBuiltinMemo(t)
 	}
 	for _, part := range candidates {
-		matched, ok := memo[part]
-		if !ok {
-			matched = nextQuery.matches(typeChecker, part, memo)
-			memo[part] = matched
-		}
-		if matched {
+		if nextQuery.visitMemo(typeChecker, part, memo, depth+1) {
 			return true
 		}
 	}
@@ -273,7 +378,7 @@ func IsPromiseLike(
 	typeChecker *checker.Checker,
 	t *checker.Type) bool {
 	q := builtinSymbolQuery{program: program, name: "Promise", kind: matchPromiseInstance}
-	return q.matches(typeChecker, t, nil)
+	return q.matches(typeChecker, t, nil, 0)
 }
 
 /**
@@ -290,7 +395,7 @@ func IsPromiseConstructorLike(
 	t *checker.Type,
 ) bool {
 	q := builtinSymbolQuery{program: program, kind: matchPromiseConstructor}
-	return q.matches(typeChecker, t, nil)
+	return q.matches(typeChecker, t, nil, 0)
 }
 
 func isClassConstructorType(t *checker.Type) bool {
@@ -313,7 +418,7 @@ func IsErrorLike(
 	typeChecker *checker.Checker,
 	t *checker.Type) bool {
 	q := builtinSymbolQuery{program: program, name: "Error", kind: matchSymbolSingle}
-	return q.matches(typeChecker, t, nil)
+	return q.matches(typeChecker, t, nil, 0)
 }
 
 /**
@@ -328,10 +433,37 @@ func IsReadonlyErrorLike(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
-	return IsReadonlyTypeLike(program, typeChecker, t, func(subtype *checker.Type) bool {
-		typeArgument := checker.Type_alias(subtype).TypeArguments()[0]
-		return IsErrorLike(program, typeChecker, typeArgument) || IsReadonlyErrorLike(program, typeChecker, typeArgument)
-	})
+	return isReadonlyErrorLike(program, typeChecker, t, nil)
+}
+
+func isReadonlyErrorLike(
+	program *program.Program,
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	memo *builtinMemo,
+) bool {
+	if t == nil {
+		return false
+	}
+	eval := func() bool {
+		return IsReadonlyTypeLike(program, typeChecker, t, func(subtype *checker.Type) bool {
+			typeArgument := checker.Type_alias(subtype).TypeArguments()[0]
+			if IsErrorLike(program, typeChecker, typeArgument) {
+				return true
+			}
+			if typeArgument == t {
+				return false
+			}
+			if memo == nil {
+				memo = newBuiltinMemo(t)
+			}
+			return isReadonlyErrorLike(program, typeChecker, typeArgument, memo)
+		})
+	}
+	if memo == nil {
+		return eval()
+	}
+	return memo.visit(t, eval)
 }
 
 /**
@@ -391,10 +523,10 @@ func IsBuiltinSymbolLike(
 		return false
 	case 1:
 		q := builtinSymbolQuery{program: program, name: symbolNames[0], kind: matchSymbolSingle}
-		return q.matches(typeChecker, t, nil)
+		return q.matches(typeChecker, t, nil, 0)
 	default:
 		q := builtinSymbolQuery{program: program, names: symbolNames, kind: matchSymbolNames}
-		return q.matches(typeChecker, t, nil)
+		return q.matches(typeChecker, t, nil, 0)
 	}
 }
 
@@ -404,7 +536,7 @@ func IsAnyBuiltinSymbolLike(
 	t *checker.Type,
 ) bool {
 	q := builtinSymbolQuery{program: program, kind: matchSymbolAny}
-	return q.matches(typeChecker, t, nil)
+	return q.matches(typeChecker, t, nil, 0)
 }
 
 func matchesBuiltinType(
@@ -412,14 +544,27 @@ func matchesBuiltinType(
 	t *checker.Type,
 	predicate func(subType *checker.Type) builtinPredicateMatches,
 ) bool {
-	return matchesBuiltinTypeVisit(typeChecker, t, predicate, nil)
+	return matchesBuiltinTypeVisit(typeChecker, t, predicate, nil, 0)
+}
+
+func matchesBuiltinTypeVisitMemo(
+	typeChecker *checker.Checker,
+	t *checker.Type,
+	predicate func(subType *checker.Type) builtinPredicateMatches,
+	memo *builtinMemo,
+	depth int,
+) bool {
+	return memo.visit(t, func() bool {
+		return matchesBuiltinTypeVisit(typeChecker, t, predicate, memo, depth)
+	})
 }
 
 func matchesBuiltinTypeVisit(
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	predicate func(subType *checker.Type) builtinPredicateMatches,
-	memo map[*checker.Type]bool,
+	memo *builtinMemo,
+	depth int,
 ) bool {
 	if t == nil {
 		return false
@@ -429,8 +574,20 @@ func matchesBuiltinTypeVisit(
 	flags := checker.Type_flags(t)
 	switch {
 	case flags&checker.TypeFlagsUnion != 0:
-		for _, part := range t.Types() {
-			if !matchesBuiltinTypeVisit(typeChecker, part, predicate, memo) {
+		parts := t.Types()
+		if memo == nil && (len(parts) == 1 || depth == 0) && depth < builtinSingleBranchMemoThreshold {
+			for _, part := range parts {
+				if !matchesBuiltinTypeVisit(typeChecker, part, predicate, nil, depth+1) {
+					return false
+				}
+			}
+			return true
+		}
+		if memo == nil {
+			memo = newBuiltinMemo(t)
+		}
+		for _, part := range parts {
+			if !matchesBuiltinTypeVisitMemo(typeChecker, part, predicate, memo, depth+1) {
 				return false
 			}
 		}
@@ -438,7 +595,17 @@ func matchesBuiltinTypeVisit(
 	case flags&checker.TypeFlagsIntersection != 0:
 		candidates = t.Types()
 	case flags&checker.TypeFlagsTypeParameter != 0:
-		return matchesBuiltinTypeVisit(typeChecker, checker.Checker_getBaseConstraintOfType(typeChecker, t), predicate, memo)
+		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
+		if constraint == nil {
+			return false
+		}
+		if memo == nil && depth < builtinSingleBranchMemoThreshold {
+			return matchesBuiltinTypeVisit(typeChecker, constraint, predicate, nil, depth+1)
+		}
+		if memo == nil {
+			memo = newBuiltinMemo(t)
+		}
+		return matchesBuiltinTypeVisitMemo(typeChecker, constraint, predicate, memo, depth+1)
 	default:
 		switch predicate(t) {
 		case builtinPredicateMatches_True:
@@ -457,21 +624,17 @@ func matchesBuiltinTypeVisit(
 	if len(candidates) == 0 {
 		return false
 	}
-	// Single inheritance needs no map. Once paths branch, reuse each
-	// result so shared bases are visited once even in nested diamonds.
+	// Shallow single-branch inheritance needs no map. Once paths branch or
+	// exceed the depth threshold, track visiting/resolved states so diamonds
+	// visit shared bases once and cycles terminate safely.
 	if memo == nil {
-		if len(candidates) == 1 {
-			return matchesBuiltinTypeVisit(typeChecker, candidates[0], predicate, nil)
+		if len(candidates) == 1 && depth < builtinSingleBranchMemoThreshold {
+			return matchesBuiltinTypeVisit(typeChecker, candidates[0], predicate, nil, depth+1)
 		}
-		memo = make(map[*checker.Type]bool)
+		memo = newBuiltinMemo(t)
 	}
 	for _, part := range candidates {
-		matched, ok := memo[part]
-		if !ok {
-			matched = matchesBuiltinTypeVisit(typeChecker, part, predicate, memo)
-			memo[part] = matched
-		}
-		if matched {
+		if matchesBuiltinTypeVisitMemo(typeChecker, part, predicate, memo, depth+1) {
 			return true
 		}
 	}

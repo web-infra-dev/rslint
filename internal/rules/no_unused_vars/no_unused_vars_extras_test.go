@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
@@ -101,6 +104,15 @@ func TestNoUnusedVarsExtras(t *testing.T) {
 			{Code: `const T = 1; export function bar<T>(x: T) { return [T, x]; }`},
 			{Code: `export function foo<T>(T: number) { return T; }`},
 			{Code: `type T = number; export function f() { const T = 1; const x: T = 1; return [T, x]; }`},
+
+			// Computed enum member names must not panic when resolving outer references,
+			// and parenthesized computed keys remain dynamic (__computed) just like TypeScript's binder.
+			{Code: `const x = 1; export enum E { ["a"] = x }`},
+			{Code: `const k = "a"; const v = 1; export enum E { [k] = v }`},
+			{Code: "const part = 'a'; const v = 1; export enum E { [`${part}`] = v }"},
+			{Code: `const a = 1; export enum E { [("a")] = a }`},
+			{Code: `const a = 1; export enum E { [("a")] = 1, "b" = a }`},
+			{Code: `const a = 1; export enum E { [a] = 1 }`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// A dot-property name is not a reference to the local binding.
@@ -492,6 +504,35 @@ func TestNoUnusedVarsTypeOnlyLocalExports(t *testing.T) {
 					extraUnusedError("assigned", true, 3, 1, 9, ""),
 				},
 			},
+			// Computed enum member name referencing an outer binding keeps that binding used
+			// and reports only genuinely unused declarations without panicking.
+			{
+				Code: `const x = 1; enum E { ["a"] = x }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("E", false, 1, 19, 20, ""),
+				},
+			},
+			{
+				Code: `const unused = 1; export enum E { ["a"] = 2 }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("unused", true, 1, 7, 13, ` export enum E { ["a"] = 2 }`),
+				},
+			},
+			// Parenthesized computed key `[("a")]` is dynamic (`__computed`), so `b = a` consumes outer `a`
+			// and only the unreferenced enum member `b` is reported.
+			{
+				Code: `const a = 1; export enum E { [("a")] = 1, b = a }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedError("b", false, 1, 43, 44, ""),
+				},
+			},
+			// Unparenthesized static computed key `["a"]` binds enum member `"a"`, shadowing outer `a`.
+			{
+				Code: `const a = 1; export enum E { ["a"] = 1, "b" = a }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					extraUnusedErrorWithSuggestion("a", true, 1, 7, 8, ` export enum E { ["a"] = 1, "b" = a }`),
+				},
+			},
 		},
 	)
 }
@@ -764,5 +805,40 @@ func TestNoUnusedVarsOptionsCachedByRuleSet(t *testing.T) {
 	}
 	if parseOptionsForContext(otherCtx, large).varsIgnoreRe == re {
 		t.Fatal("an oversized pattern escaped its rule set")
+	}
+}
+
+func TestEnumMemberNameMatchesTSBinder(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		code   string
+		want   string
+		wantOK bool
+	}{
+		{code: `enum E { A = 1 }`, want: "A", wantOK: true},
+		{code: `enum E { "a" = 1 }`, want: "a", wantOK: true},
+		{code: `enum E { ["a"] = 1 }`, want: "a", wantOK: true},
+		{code: "enum E { [`a`] = 1 }", want: "a", wantOK: true},
+		{code: `enum E { [1] = 1 }`, want: "1", wantOK: true},
+		{code: `enum E { [("a")] = 1 }`, want: "", wantOK: false},
+		{code: `enum E { [computed] = 1 }`, want: "", wantOK: false},
+		{code: `enum E { [] = 1 }`, want: "", wantOK: false},
+		{code: `enum E { [()] = 1 }`, want: "", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/enum.ts", PathKey: "/enum.ts"}, tc.code, core.ScriptKindTS)
+		if sf == nil || sf.Statements == nil || len(sf.Statements.Nodes) == 0 {
+			t.Fatalf("failed to parse %q", tc.code)
+		}
+		enumDecl := sf.Statements.Nodes[0]
+		members := enumDecl.MemberList()
+		if members == nil || len(members.Nodes) == 0 {
+			t.Fatalf("expected enum member in %q", tc.code)
+		}
+		got, ok := enumMemberName(members.Nodes[0].Name())
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("enumMemberName(%q) = (%q, %v), want (%q, %v)", tc.code, got, ok, tc.want, tc.wantOK)
+		}
 	}
 }

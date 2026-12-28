@@ -825,3 +825,34 @@ func TestFileGlobCacheHitsAndBoundedCapacity(t *testing.T) {
 	assert.Equal(t, size, fileGlobCacheCapacity)
 	assert.Assert(t, !oldestStillPresent, "expected oldest pattern to be evicted once cache wraps")
 }
+
+func TestPackageMatcher(t *testing.T) {
+	demo := packageMatcher("demo", "")
+	assert.Assert(t, demo != nil)
+	assert.Equal(t, demo.TestOrTimeout("demo"), true)
+	assert.Equal(t, demo.TestOrTimeout("demo-pkg"), true)
+	assert.Equal(t, demo.TestOrTimeout("other"), false)
+
+	scoped := packageMatcher("@scope/pkg", "u")
+	assert.Assert(t, scoped != nil)
+	assert.Equal(t, scoped.TestOrTimeout("@scope/pkg"), true)
+	assert.Equal(t, scoped.TestOrTimeout("scope__pkg"), true)
+	assert.Equal(t, scoped.TestOrTimeout("other"), false)
+
+	assert.Assert(t, packageMatcher("(", "") == nil, "invalid regex must return nil")
+
+	// Oversized and high-cardinality package names compile and match through
+	// esregexp's bounded global cache without failing.
+	oversized := strings.Repeat("a", 5000)
+	oversizedMatcher := packageMatcher(oversized, "")
+	assert.Assert(t, oversizedMatcher != nil)
+	assert.Equal(t, oversizedMatcher.TestOrTimeout(oversized), true)
+	assert.Equal(t, oversizedMatcher.TestOrTimeout("short"), false)
+
+	for i := range 320 {
+		name := fmt.Sprintf("ephemeral-pkg-%d", i)
+		m := packageMatcher(name, "")
+		assert.Assert(t, m != nil)
+		assert.Equal(t, m.TestOrTimeout(name), true)
+	}
+}
