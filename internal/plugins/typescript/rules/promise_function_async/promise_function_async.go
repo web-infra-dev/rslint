@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
 //go:embed promise_function_async.schema.json
@@ -64,6 +65,151 @@ func parseOptions(options []any) PromiseFunctionAsyncOptions {
 	return opts
 }
 
+type visitState uint8
+
+const (
+	visitActive visitState = iota + 1
+	visitFalse
+	visitTrue
+)
+
+// isSyntacticNonPromiseReturnType reports whether typeNode is guaranteed by
+// TypeScript syntax alone to resolve to a non-any, non-unknown, non-object
+// primitive/void/never/undefined/null type (never matching any allowed Promise
+// name and never triggering allowAny: false).
+func isSyntacticNonPromiseReturnType(typeNode *ast.Node) bool {
+	for typeNode != nil && typeNode.Kind == ast.KindParenthesizedType {
+		typeNode = typeNode.AsParenthesizedTypeNode().Type
+	}
+	if typeNode == nil {
+		return false
+	}
+	switch typeNode.Kind {
+	case ast.KindStringKeyword,
+		ast.KindNumberKeyword,
+		ast.KindBooleanKeyword,
+		ast.KindBigIntKeyword,
+		ast.KindSymbolKeyword,
+		ast.KindVoidKeyword,
+		ast.KindNeverKeyword,
+		ast.KindUndefinedKeyword,
+		ast.KindNullKeyword,
+		ast.KindTypePredicate:
+		return true
+	case ast.KindLiteralType:
+		lit := typeNode.AsLiteralTypeNode().Literal
+		if lit == nil {
+			return false
+		}
+		switch lit.Kind {
+		case ast.KindNullKeyword,
+			ast.KindTrueKeyword,
+			ast.KindFalseKeyword,
+			ast.KindStringLiteral,
+			ast.KindNoSubstitutionTemplateLiteral,
+			ast.KindNumericLiteral,
+			ast.KindBigIntLiteral:
+			return true
+		}
+	case ast.KindUnionType:
+		types := typeNode.AsUnionTypeNode().Types
+		if types == nil || len(types.Nodes) == 0 {
+			return false
+		}
+		for _, member := range types.Nodes {
+			if !isSyntacticNonPromiseReturnType(member) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+type classComputedMemberCache struct {
+	singleNode *ast.Node
+	singleHas  bool
+	many       map[*ast.Node]bool
+}
+
+func (c *classComputedMemberCache) hasComputedMember(classNode *ast.Node) bool {
+	return c.lookupOrScan(classNode, scanClassHasComputedMember)
+}
+
+func (c *classComputedMemberCache) lookupOrScan(classNode *ast.Node, scan func(*ast.Node) bool) bool {
+	if c.many != nil {
+		if has, ok := c.many[classNode]; ok {
+			return has
+		}
+		has := scan(classNode)
+		c.many[classNode] = has
+		return has
+	}
+	if c.singleNode == classNode {
+		return c.singleHas
+	}
+	has := scan(classNode)
+	if c.singleNode == nil {
+		c.singleNode = classNode
+		c.singleHas = has
+		return has
+	}
+	c.many = make(map[*ast.Node]bool, 4)
+	c.many[c.singleNode] = c.singleHas
+	c.many[classNode] = has
+	return has
+}
+
+func scanClassHasComputedMember(classNode *ast.Node) bool {
+	for _, member := range classNode.Members() {
+		if memberName := member.Name(); memberName != nil && ast.IsComputedPropertyName(memberName) {
+			return true
+		}
+	}
+	return false
+}
+
+// canSkipNonPromiseReturnType reports whether node's resolved call signatures
+// are guaranteed to consist solely of node's own explicit non-Promise primitive
+// return type annotation, allowing validateNode to skip GetTypeAtLocation.
+func canSkipNonPromiseReturnType(
+	tc *checker.Checker,
+	node *ast.Node,
+	computedCache *classComputedMemberCache,
+) bool {
+	if ast.IsInJSFile(node) || !isSyntacticNonPromiseReturnType(node.Type()) {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		return true
+	case ast.KindFunctionDeclaration:
+		sym := checker.Checker_getSymbolOfDeclaration(tc, node)
+		return sym != nil && len(sym.Declarations()) == 1 && sym.Declarations()[0] == node
+	case ast.KindMethodDeclaration:
+		name := node.Name()
+		if name == nil || ast.IsComputedPropertyName(name) {
+			return false
+		}
+		parent := node.Parent
+		if parent == nil {
+			return false
+		}
+		switch parent.Kind {
+		case ast.KindObjectLiteralExpression:
+			sym := checker.Checker_getSymbolOfDeclaration(tc, node)
+			return sym != nil && len(sym.Declarations()) == 1 && sym.Declarations()[0] == node
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			if name.Kind != ast.KindPrivateIdentifier && computedCache.hasComputedMember(parent) {
+				return false
+			}
+			sym := checker.Checker_getSymbolOfDeclaration(tc, node)
+			return sym != nil && len(sym.Declarations()) == 1 && sym.Declarations()[0] == node
+		}
+	}
+	return false
+}
+
 var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 	Name:             "promise-function-async",
 	Schema:           rule.NewSchema(schemaJSON),
@@ -77,10 +223,10 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 			allAllowedPromiseNames.Add(name)
 		}
 
-		var containsAllTypesByName func(t *checker.Type, matchAnyInstead bool) bool
-		containsAllTypesByName = func(t *checker.Type, matchAnyInstead bool) bool {
+		var containsAllTypesByNameRec func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool)
+		containsAllTypesByNameRec = func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool) {
 			if utils.IsTypeFlagSet(t, checker.TypeFlagsAnyOrUnknown) {
-				return false
+				return false, false
 			}
 
 			if utils.IsTypeFlagSet(t, checker.TypeFlagsObject) && checker.Type_objectFlags(t)&checker.ObjectFlagsReference != 0 {
@@ -89,35 +235,117 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 
 			symbol := checker.Type_symbol(t)
 			if symbol != nil && allAllowedPromiseNames.Has(symbol.Name()) {
-				return true
+				return true, false
 			}
 
-			predicate := func(t *checker.Type) bool {
-				return containsAllTypesByName(t, matchAnyInstead)
-			}
-
-			if utils.IsUnionType(t) || utils.IsIntersectionType(t) {
-				if matchAnyInstead {
-					return utils.Every(t.Types(), predicate)
+			if *states != nil {
+				switch (*states)[t] {
+				case visitActive:
+					return false, true
+				case visitTrue:
+					return true, false
+				case visitFalse:
+					return false, false
 				}
-				return utils.Some(t.Types(), predicate)
+			} else if root == t {
+				return false, true
 			}
 
-			if checker.Type_objectFlags(t)&checker.ObjectFlagsClassOrInterface == 0 {
-				return false
+			var children []*checker.Type
+			var requireAll bool
+			if utils.IsUnionType(t) || utils.IsIntersectionType(t) {
+				children = t.Types()
+				requireAll = matchAnyInstead
+			} else {
+				if checker.Type_objectFlags(t)&checker.ObjectFlagsClassOrInterface == 0 {
+					return false, false
+				}
+				if !typeutil.SymbolMayHaveBaseTypes(symbol) {
+					return false, false
+				}
+				children = checker.Checker_getBaseTypes(ctx.TypeChecker, t)
+				if len(children) == 0 {
+					return false, false
+				}
+				requireAll = !matchAnyInstead
 			}
 
-			bases := checker.Checker_getBaseTypes(ctx.TypeChecker, t)
-			if matchAnyInstead {
-				return utils.Some(bases, predicate)
+			if *states != nil {
+				(*states)[t] = visitActive
+			} else if root != nil {
+				m := make(map[*checker.Type]visitState, 4)
+				m[root] = visitActive
+				m[t] = visitActive
+				*states = m
 			}
-			return len(bases) > 0 && utils.Every(bases, predicate)
+
+			nextRoot := root
+			if nextRoot == nil {
+				nextRoot = t
+			}
+
+			var matched, hitCycle bool
+			if requireAll {
+				matched = true
+				for _, child := range children {
+					ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
+					if childCycle {
+						hitCycle = true
+					}
+					if !ok {
+						matched = false
+						break
+					}
+				}
+			} else {
+				for _, child := range children {
+					ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
+					if ok {
+						matched = true
+						break
+					}
+					if childCycle {
+						hitCycle = true
+					}
+				}
+			}
+
+			if *states != nil {
+				switch {
+				case matched:
+					(*states)[t] = visitTrue
+					return true, false
+				case hitCycle:
+					delete(*states, t)
+					return false, true
+				default:
+					(*states)[t] = visitFalse
+					return false, false
+				}
+			}
+
+			if matched {
+				return true, false
+			}
+			return false, hitCycle
+		}
+
+		containsAllTypesByName := func(t *checker.Type, matchAnyInstead bool) bool {
+			var states map[*checker.Type]visitState
+			matched, _ := containsAllTypesByNameRec(t, matchAnyInstead, nil, &states)
+			return matched
 		}
 
 		listeners := make(rule.RuleListeners, 3)
 
+		var computedCache classComputedMemberCache
+
 		validateNode := func(node *ast.Node) {
 			if utils.IncludesModifier(node, ast.KindAsyncKeyword) || node.Body() == nil {
+				return
+			}
+
+			if canSkipNonPromiseReturnType(ctx.TypeChecker, node, &computedCache) {
 				return
 			}
 
@@ -136,12 +364,17 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				// require all potential return types to be promise/any/unknown
-				everySignatureReturnsPromise = everySignatureReturnsPromise && containsAllTypesByName(
-					returnType,
-					// If no return type is explicitly set, we check if any parts of the return type match a Promise (instead of requiring all to match).
-					node.Type() != nil,
-				)
+				if everySignatureReturnsPromise {
+					// require all potential return types to be promise/any/unknown
+					everySignatureReturnsPromise = containsAllTypesByName(
+						returnType,
+						// If no return type is explicitly set, we check if any parts of the return type match a Promise (instead of requiring all to match).
+						node.Type() != nil,
+					)
+					if !everySignatureReturnsPromise && opts.AllowAny {
+						return
+					}
+				}
 			}
 
 			if !everySignatureReturnsPromise {

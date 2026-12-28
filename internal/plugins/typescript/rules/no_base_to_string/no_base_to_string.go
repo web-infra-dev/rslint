@@ -313,7 +313,10 @@ func (c *baseToStringChecker) collectTupleCertainty(t *checker.Type, visited []*
 func (c *baseToStringChecker) collectArrayCertainty(t *checker.Type, visited []*checker.Type) usefulness {
 	elemType := utils.GetNumberIndexType(c.ctx.TypeChecker, t)
 	if elemType == nil {
-		panic("array should have number index type")
+		// Under `noLib: true` or a custom `interface Array<T> {}` lacking a
+		// numeric index signature, TypeScript returns nil here. Degrade safely
+		// instead of panicking.
+		return usefulnessAlways
 	}
 	return c.collectToStringCertainty(elemType, visited)
 }

@@ -42,9 +42,13 @@ compatible position.
 
 ## Differences from ESLint
 
-The upstream documentation describes automatic fixing through the separate
-`react-codemod` `sort-comp` transform. rslint reports the same ordering
-diagnostics but does not invoke that external codemod.
+- The upstream documentation describes automatic fixing through the separate
+  `react-codemod` `sort-comp` transform. rslint reports the same ordering
+  diagnostics but does not invoke that external codemod.
+- When an `order` entry (or referenced `groups` entry) contains a malformed
+  regular expression such as `"/[unclosed/"`, upstream throws a `SyntaxError`
+  from `new RegExp(...)`. rslint degrades cleanly to a no-op for that rule
+  configuration instead of panicking.
 
 ## Original Documentation
 

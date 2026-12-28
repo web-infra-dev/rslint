@@ -1292,6 +1292,17 @@ func GetDeclaration(
 	return nil
 }
 
+func isArrayTypeWithElementFlag(
+	isArray bool,
+	typeArgs []*checker.Type,
+	flag checker.TypeFlags,
+) bool {
+	if !isArray || len(typeArgs) == 0 {
+		return false
+	}
+	return IsTypeFlagSet(typeArgs[0], flag)
+}
+
 /**
  * @returns true if the type is `any[]`
  */
@@ -1299,8 +1310,10 @@ func IsTypeAnyArrayType(
 	t *checker.Type,
 	typeChecker *checker.Checker,
 ) bool {
-	return checker.Checker_isArrayType(typeChecker, t) &&
-		IsTypeAnyType(checker.Checker_getTypeArguments(typeChecker, t)[0])
+	if !checker.Checker_isArrayType(typeChecker, t) {
+		return false
+	}
+	return isArrayTypeWithElementFlag(true, checker.Checker_getTypeArguments(typeChecker, t), checker.TypeFlagsAny)
 }
 
 /**
@@ -1310,8 +1323,10 @@ func IsTypeUnknownArrayType(
 	t *checker.Type,
 	typeChecker *checker.Checker,
 ) bool {
-	return checker.Checker_isArrayType(typeChecker, t) &&
-		IsTypeUnknownType(checker.Checker_getTypeArguments(typeChecker, t)[0])
+	if !checker.Checker_isArrayType(typeChecker, t) {
+		return false
+	}
+	return isArrayTypeWithElementFlag(true, checker.Checker_getTypeArguments(typeChecker, t), checker.TypeFlagsUnknown)
 }
 
 type unsafeAssignmentPair struct {
