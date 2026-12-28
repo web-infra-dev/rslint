@@ -678,10 +678,15 @@ export class IpcClient {
 
     // Slab-pinning guard: detach any surviving mid-chunk tail once after the
     // drain loop exits rather than re-copying the tail after every frame in a
-    // multi-frame chunk. Otherwise a 200 MiB chunk carrying complete frames
-    // plus a few trailing bytes would keep its whole slab alive via a view.
+    // multi-frame chunk. Use a non-pooled Buffer so the residual tail neither
+    // keeps a large source chunk alive nor pins a shared Buffer.poolSize slab
+    // (64 KiB on Node 24.18+) while waiting for the next 'data' event.
     if (!this.closed && this.headOffset > 0 && this.chunks.length > 0) {
-      this.chunks[0] = Buffer.from(this.chunks[0].subarray(this.headOffset));
+      const head = this.chunks[0];
+      const remaining = head.length - this.headOffset;
+      const tail = Buffer.allocUnsafeSlow(remaining);
+      head.copy(tail, 0, this.headOffset);
+      this.chunks[0] = tail;
       this.headOffset = 0;
     }
   };

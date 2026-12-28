@@ -1684,10 +1684,10 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
       );
       const trailingFrame = logFrame(999);
       const splitAt = 6; // 4-byte header + 2 body bytes left as residual tail
-      // Allocate a dedicated >8 KiB slab (above Node's Buffer.poolSize) mirroring
-      // a pipe read chunk so detaching the residual tail is verifiable via buffer identity.
+      // Allocate a dedicated non-pooled slab mirroring a pipe read chunk so
+      // detaching the residual tail is verifiable regardless of Node's Buffer.poolSize.
       const completeBytes = Buffer.concat(completeFrames);
-      const largeSlab = Buffer.allocUnsafe(
+      const largeSlab = Buffer.allocUnsafeSlow(
         Math.max(64 * 1024, completeBytes.length + splitAt + 64),
       );
       completeBytes.copy(largeSlab, 0);
@@ -1699,8 +1699,9 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
       await firstBatch;
       expect(received).toEqual(Array.from({ length: 50 }, (_, i) => i + 1));
 
-      // After onChunk exits, the residual tail must be detached from largeSlab
-      // and headOffset reset to 0 so the large slab is not pinned.
+      // After onChunk exits, the residual tail must be detached into an exact-sized
+      // non-pooled Buffer and headOffset reset to 0 so neither largeSlab nor a shared
+      // Buffer.poolSize slab (64 KiB on Node 24.18+) is pinned across 'data' events.
       const state = client as unknown as {
         chunks: Buffer[];
         headOffset: number;
@@ -1709,10 +1710,10 @@ describe('IpcClient streaming reassembly across chunk boundaries', () => {
       expect(state.headOffset).toBe(0);
       expect(state.bufferedBytes).toBe(splitAt);
       expect(state.chunks).toHaveLength(1);
+      expect(Buffer.isBuffer(state.chunks[0])).toBe(true);
       expect(state.chunks[0].buffer).not.toBe(largeSlab.buffer);
-      expect(state.chunks[0].buffer.byteLength).toBeLessThan(
-        largeSlab.buffer.byteLength,
-      );
+      expect(state.chunks[0].buffer.byteLength).toBe(splitAt);
+      expect(state.chunks[0].byteOffset).toBe(0);
       expect(state.chunks[0].length).toBe(splitAt);
 
       // Zero-length chunks must be ignored without breaking cursor invariants.
