@@ -2,6 +2,7 @@ package prefer_arrow_callback
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -308,7 +309,8 @@ func callHasSingleThisArg(call *ast.Node) bool {
 	if args == nil || len(args.Nodes) != 1 {
 		return false
 	}
-	return ast.SkipParentheses(args.Nodes[0]).Kind == ast.KindThisKeyword
+	arg := utils.SkipParenthesesSafe(args.Nodes[0])
+	return arg != nil && arg.Kind == ast.KindThisKeyword
 }
 
 func getCallbackInfo(node *ast.Node) callbackInfo {
@@ -403,7 +405,7 @@ func bindMemberDirectlyWrapsNode(member, node *ast.Node) bool {
 	if member == nil || member.Kind != ast.KindPropertyAccessExpression {
 		return false
 	}
-	return ast.SkipParentheses(member.AsPropertyAccessExpression().Expression) == node
+	return utils.SkipParenthesesSafe(member.AsPropertyAccessExpression().Expression) == node
 }
 
 func buildFixes(ctx rule.RuleContext, node *ast.Node, scope scopeInfo, info callbackInfo) []rule.RuleFix {
@@ -531,35 +533,42 @@ var PreferArrowCallbackRule = rule.Rule{
 	Name:   "prefer-arrow-callback",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
-		opts := parseOptions(raw)
-		return rule.RuleListeners{
-			ast.KindFunctionExpression: func(node *ast.Node) {
-				if opts.allowNamedFunctions {
-					if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier && name.Text() != "" {
-						return
-					}
-				}
-				if ast.GetFunctionFlags(node)&ast.FunctionFlagsGenerator != 0 {
-					return
-				}
-				if functionNameReferenced(ctx, node) || hasArgumentsReference(ctx, node) {
-					return
-				}
-
-				scope := getFunctionScopeInfo(node)
-				info := getCallbackInfo(node)
-				if !info.isCallback {
-					return
-				}
-				if (opts.allowUnboundThis && scope.this && !info.isLexicalThis) || scope.super || scope.meta {
-					return
-				}
-
-				msg := preferArrowCallbackMessage()
-				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
-					return buildFixes(ctx, node, scope, info)
-				})
-			},
+		if ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "function") {
+			return nil
 		}
+		return buildListeners(ctx, raw)
 	},
+}
+
+func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
+	opts := parseOptions(raw)
+	return rule.RuleListeners{
+		ast.KindFunctionExpression: func(node *ast.Node) {
+			if opts.allowNamedFunctions {
+				if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier && name.Text() != "" {
+					return
+				}
+			}
+			if ast.GetFunctionFlags(node)&ast.FunctionFlagsGenerator != 0 {
+				return
+			}
+			if functionNameReferenced(ctx, node) || hasArgumentsReference(ctx, node) {
+				return
+			}
+
+			scope := getFunctionScopeInfo(node)
+			info := getCallbackInfo(node)
+			if !info.isCallback {
+				return
+			}
+			if (opts.allowUnboundThis && scope.this && !info.isLexicalThis) || scope.super || scope.meta {
+				return
+			}
+
+			msg := preferArrowCallbackMessage()
+			ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+				return buildFixes(ctx, node, scope, info)
+			})
+		},
+	}
 }

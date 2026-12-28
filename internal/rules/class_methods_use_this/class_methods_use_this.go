@@ -3,6 +3,7 @@ package class_methods_use_this
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -35,6 +36,17 @@ type ruleOptions struct {
 	exceptMethods         map[string]struct{}
 	ignoreClasses         ignoreClassesMode
 	ignoreOverrideMethods bool
+}
+
+var defaultRuleOptions = ruleOptions{enforceForClassFields: true}
+
+func getOptions(ctx rule.RuleContext, raw []any) ruleOptions {
+	if len(raw) == 0 {
+		return defaultRuleOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() ruleOptions {
+		return parseOptions(raw)
+	})
 }
 
 // parseOptions extracts the rule options. Defaults match the upstream
@@ -85,7 +97,13 @@ type stackEntry struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
+	if ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "class") {
+		return nil
+	}
+	return buildListeners(ctx, getOptions(ctx, options))
+}
+
+func buildListeners(ctx rule.RuleContext, opts ruleOptions) rule.RuleListeners {
 	var stack *stackEntry
 	headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
 
@@ -383,32 +401,6 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 
-	markTypeQueryThis := func(node *ast.Node) {
-		if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text != "this" {
-			return
-		}
-
-		for node.Parent != nil {
-			parent := node.Parent
-			switch parent.Kind {
-			case ast.KindTypeQuery:
-				markUsesThis(node)
-				return
-			case ast.KindQualifiedName:
-				if parent.AsQualifiedName().Left != node {
-					return
-				}
-			case ast.KindPropertyAccessExpression:
-				if parent.AsPropertyAccessExpression().Expression != node {
-					return
-				}
-			default:
-				return
-			}
-			node = parent
-		}
-	}
-
 	return rule.RuleListeners{
 		// Function declarations with bodies carry their own `this` context but
 		// are never reportable members. Bodyless TypeScript declarations map to
@@ -499,7 +491,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 		ast.KindThisKeyword:  markUsesThis,
 		ast.KindSuperKeyword: markUsesThis,
-		ast.KindThisType:     markTypeQueryThis,
-		ast.KindIdentifier:   markTypeQueryThis,
+		ast.KindTypeQuery: func(node *ast.Node) {
+			if utils.TypeQueryThisRoot(node) != nil {
+				markUsesThis(node)
+			}
+		},
 	}
 }

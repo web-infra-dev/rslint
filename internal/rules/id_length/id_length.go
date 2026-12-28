@@ -7,8 +7,6 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
@@ -101,45 +99,57 @@ var IdLengthRule = rule.Rule{
 	Name:   "id-length",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
+		if opts.min <= 0 && !opts.hasMax {
+			return nil
+		}
+		return buildListeners(ctx, opts)
+	},
+}
 
-		// messageFor applies the length thresholds and the exception list to a
-		// name, returning the diagnostic it earns (if any). It is shared by the
-		// identifier listeners and by the constructor listener, which has no
-		// identifier node to work from.
-		messageFor := func(name string, isPrivate bool) (rule.RuleMessage, bool) {
-			nameLength := utils.GraphemeCount(name)
+func buildListeners(ctx rule.RuleContext, opts idLengthOptions) rule.RuleListeners {
+	// messageFor applies the length thresholds and the exception list to a
+	// name, returning the diagnostic it earns (if any). It is shared by the
+	// identifier listeners and by the constructor listener, which has no
+	// identifier node to work from.
+	messageFor := func(name string, isPrivate bool) (rule.RuleMessage, bool) {
+		nameLength := utils.GraphemeCount(name)
 
-			isShort := nameLength < opts.min
-			isLong := opts.hasMax && nameLength > opts.max
-			if !isShort && !isLong {
-				return rule.RuleMessage{}, false
-			}
-			if opts.matchesException(name) {
-				return rule.RuleMessage{}, false
-			}
-
-			if isShort {
-				return messageTooShort(name, opts.min, isPrivate), true
-			}
-			return messageTooLong(name, opts.max, isPrivate), true
+		isShort := nameLength < opts.min
+		isLong := opts.hasMax && nameLength > opts.max
+		if !isShort && !isLong {
+			return rule.RuleMessage{}, false
+		}
+		if opts.matchesException(name) {
+			return rule.RuleMessage{}, false
 		}
 
-		check := func(node *ast.Node) {
-			name, isPrivate := identifierName(node)
-			msg, ok := messageFor(name, isPrivate)
-			if !ok {
-				return
-			}
+		if isShort {
+			return messageTooShort(name, opts.min, isPrivate), true
+		}
+		return messageTooLong(name, opts.max, isPrivate), true
+	}
 
-			if !isValidPosition(opts, node) {
-				return
-			}
-
-			ctx.ReportRange(declarationNameRange(ctx.SourceFile, node), msg)
+	check := func(node *ast.Node) {
+		name, isPrivate := identifierName(node)
+		msg, ok := messageFor(name, isPrivate)
+		if !ok {
+			return
 		}
 
-		checkConstructor := func(node *ast.Node) {
+		if !isValidPosition(opts, node) {
+			return
+		}
+
+		ctx.ReportRange(utils.GetESTreeBindingIdentifierRange(ctx.SourceFile, node), msg)
+	}
+
+	listeners := rule.RuleListeners{
+		ast.KindIdentifier:        check,
+		ast.KindPrivateIdentifier: check,
+	}
+	if opts.constructorInvalid {
+		listeners[ast.KindConstructor] = func(node *ast.Node) {
 			// ESTree models a class constructor as a MethodDefinition whose key
 			// is an ordinary Identifier named `constructor`, so upstream's
 			// unconditional MethodDefinition entry measures it like any other
@@ -150,17 +160,13 @@ var IdLengthRule = rule.Rule{
 			if !ok {
 				return
 			}
-			if textRange, found := constructorKeywordRange(node, ctx.SourceFile); found {
+			if textRange, found := utils.ConstructorKeywordRange(ctx.SourceFile, node); found {
 				ctx.ReportRange(textRange, msg)
 			}
 		}
+	}
 
-		return rule.RuleListeners{
-			ast.KindIdentifier:        check,
-			ast.KindPrivateIdentifier: check,
-			ast.KindConstructor:       checkConstructor,
-		}
-	},
+	return listeners
 }
 
 func identifierName(node *ast.Node) (name string, isPrivate bool) {
@@ -210,15 +216,27 @@ func messageTooLong(name string, maxLength int, private bool) rule.RuleMessage {
 }
 
 type idLengthOptions struct {
-	min               int
-	max               int
-	hasMax            bool
-	properties        bool
-	exceptions        map[string]bool
-	exceptionPatterns []*esregexp.RegExp
+	min                int
+	max                int
+	hasMax             bool
+	properties         bool
+	exceptions         map[string]bool
+	exceptionPatterns  []*esregexp.RegExp
+	constructorInvalid bool
 }
 
 const defaultMin = 2
+
+var defaultIdLengthOptions = idLengthOptions{min: defaultMin, properties: true}
+
+func getOptions(ctx rule.RuleContext, options []any) idLengthOptions {
+	if len(options) == 0 {
+		return defaultIdLengthOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() idLengthOptions {
+		return parseOptions(options)
+	})
+}
 
 func parseOptions(options []any) idLengthOptions {
 	opts := idLengthOptions{min: defaultMin, properties: true}
@@ -262,6 +280,11 @@ func parseOptions(options []any) idLengthOptions {
 				opts.exceptionPatterns = append(opts.exceptionPatterns, re)
 			}
 		}
+	}
+	const constructorLength = len("constructor")
+	if (constructorLength < opts.min || (opts.hasMax && constructorLength > opts.max)) &&
+		!opts.matchesException("constructor") {
+		opts.constructorInvalid = true
 	}
 	return opts
 }
@@ -795,63 +818,4 @@ func isCheckedParameterOwner(owner *ast.Node) bool {
 		return owner.Body() != nil
 	}
 	return false
-}
-
-// declarationNameRange returns the span upstream reports for an identifier.
-// typescript-eslint hangs a variable declarator's or a parameter's type
-// annotation — and a parameter's `?` — off the name Identifier itself and
-// widens that node to cover it (converter.ts's fixParentLocation), so
-// `function fn(x: number) {}` is reported over `x: number` rather than over
-// `x` alone. A rest parameter carries the annotation on its RestElement
-// wrapper and a destructured one on the pattern, so neither widens an
-// identifier; the same goes for a class field, whose annotation stays on the
-// PropertyDefinition.
-func declarationNameRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
-	textRange := utils.TrimNodeTextRange(sourceFile, node)
-	parent := node.Parent
-	if parent == nil || parent.Name() != node {
-		return textRange
-	}
-
-	var last *ast.Node
-	switch parent.Kind {
-	case ast.KindVariableDeclaration:
-		// A definite-assignment `!` only ever appears alongside a type
-		// annotation (`let x!: number`), which already covers it.
-		last = parent.AsVariableDeclaration().Type
-	case ast.KindParameter:
-		param := parent.AsParameterDeclaration()
-		if param.DotDotDotToken != nil {
-			return textRange
-		}
-		last = param.Type
-		if last == nil {
-			last = param.QuestionToken
-		}
-	}
-	if last == nil {
-		return textRange
-	}
-	return textRange.WithEnd(utils.TrimNodeTextRange(sourceFile, last).End())
-}
-
-// constructorKeywordRange returns the range of the `constructor` token of a
-// ConstructorDeclaration — the span ESLint reports, since its ESTree
-// MethodDefinition carries an Identifier key there. Scanning forward from the
-// declaration skips any modifiers (`public constructor() {}`) without having
-// to reason about their order.
-func constructorKeywordRange(node *ast.Node, sourceFile *ast.SourceFile) (core.TextRange, bool) {
-	s := scanner.GetScannerForSourceFile(sourceFile, node.Pos())
-	for {
-		switch s.Token() {
-		// A unicode-escaped spelling of the keyword still declares the
-		// constructor, so accept whatever name token precedes the parameter
-		// list rather than the keyword alone.
-		case ast.KindConstructorKeyword, ast.KindIdentifier:
-			return core.NewTextRange(s.TokenStart(), s.TokenEnd()), true
-		case ast.KindOpenParenToken, ast.KindLessThanToken, ast.KindEndOfFile:
-			return core.TextRange{}, false
-		}
-		s.Scan()
-	}
 }

@@ -8,6 +8,9 @@ package no_invalid_this
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -777,4 +780,56 @@ func BenchmarkNoInvalidThisStrictDetection(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestNoInvalidThisTypeQueryAndGating(t *testing.T) {
+	noThisSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_this.ts",
+		PathKey:  "/no_this.ts",
+	}, `export function add(a: number, b: number) { return a + b; }`, core.ScriptKindTS)
+	noThisCtx := (rule.RuleContext{SourceFile: noThisSF}).WithReporter("no-invalid-this", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	if listeners := NoInvalidThisRule.Run(noThisCtx, nil); len(listeners) != 0 {
+		t.Fatalf("file without this registered %d listeners, want 0", len(listeners))
+	}
+
+	withThisSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_this.ts",
+		PathKey:  "/with_this.ts",
+	}, `export type T = typeof this.foo.bar;`, core.ScriptKindTS)
+	withThisCtx := (rule.RuleContext{SourceFile: withThisSF}).WithReporter("no-invalid-this", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	listeners := NoInvalidThisRule.Run(withThisCtx, nil)
+	if _, hasIdent := listeners[ast.KindIdentifier]; hasIdent {
+		t.Fatal("unexpectedly registered KindIdentifier listener")
+	}
+	if _, hasThisType := listeners[ast.KindThisType]; hasThisType {
+		t.Fatal("unexpectedly registered KindThisType listener")
+	}
+	if _, hasTypeQuery := listeners[ast.KindTypeQuery]; !hasTypeQuery {
+		t.Fatal("did not register KindTypeQuery listener")
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoInvalidThisRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `class C { foo = { bar: 1 }; m(x: typeof this.foo.bar) { return x; } }`},
+			{Code: `export const obj = { this: { bar: 1 } }; export type T = typeof obj.this.bar;`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `export type T = typeof this.foo.bar;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedThis", Line: 1, Column: 24, EndLine: 1, EndColumn: 28},
+				},
+			},
+			{
+				Code: `export function f(x: typeof this.foo.bar) { return x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedThis", Line: 1, Column: 29, EndLine: 1, EndColumn: 33},
+				},
+			},
+		},
+	)
 }

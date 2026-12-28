@@ -4,10 +4,9 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/typeglobals"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -27,21 +26,26 @@ var IdMatchRule = rule.Rule{
 	Name:   "id-match",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		pattern, err := esregexp.Compile(opts.pattern, "u")
-		if err != nil {
+		compiled := getCompiledOptions(ctx, options)
+		if compiled.pattern == nil {
 			// The configured pattern is not a regexp; nothing can be checked
 			// against it.
-			return rule.RuleListeners{}
+			return nil
 		}
-
-		r := &idMatch{ctx: ctx, opts: opts, pattern: pattern}
-		return rule.RuleListeners{
-			ast.KindIdentifier:        r.checkIdentifier,
-			ast.KindPrivateIdentifier: r.checkPrivateIdentifier,
-			ast.KindConstructor:       r.checkConstructor,
-		}
+		return buildListeners(ctx, compiled)
 	},
+}
+
+func buildListeners(ctx rule.RuleContext, compiled compiledIdMatchOptions) rule.RuleListeners {
+	r := &idMatch{ctx: ctx, opts: compiled.opts, pattern: compiled.pattern}
+	listeners := rule.RuleListeners{
+		ast.KindIdentifier:        r.checkIdentifier,
+		ast.KindPrivateIdentifier: r.checkPrivateIdentifier,
+	}
+	if compiled.constructorInvalid {
+		listeners[ast.KindConstructor] = r.checkConstructor
+	}
+	return listeners
 }
 
 type idMatchOptions struct {
@@ -50,6 +54,37 @@ type idMatchOptions struct {
 	ignoreDestructuring bool
 	onlyDeclarations    bool
 	properties          bool
+}
+
+type compiledIdMatchOptions struct {
+	opts               idMatchOptions
+	pattern            *esregexp.RegExp
+	constructorInvalid bool
+}
+
+var getDefaultIdMatchOptions = sync.OnceValue(func() compiledIdMatchOptions {
+	return compileOptions(idMatchOptions{pattern: "^.+$"})
+})
+
+func compileOptions(opts idMatchOptions) compiledIdMatchOptions {
+	pattern, err := esregexp.Compile(opts.pattern, "u")
+	if err != nil {
+		return compiledIdMatchOptions{opts: opts}
+	}
+	return compiledIdMatchOptions{
+		opts:               opts,
+		pattern:            pattern,
+		constructorInvalid: !opts.onlyDeclarations && !pattern.TestOrTimeout(constructorKeyword),
+	}
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) compiledIdMatchOptions {
+	if len(options) == 0 {
+		return getDefaultIdMatchOptions()
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledIdMatchOptions {
+		return compileOptions(parseOptions(options))
+	})
 }
 
 func parseOptions(options []any) idMatchOptions {
@@ -80,9 +115,10 @@ func parseOptions(options []any) idMatchOptions {
 }
 
 type idMatch struct {
-	ctx     rule.RuleContext
-	opts    idMatchOptions
-	pattern *esregexp.RegExp
+	ctx          rule.RuleContext
+	opts         idMatchOptions
+	pattern      *esregexp.RegExp
+	invalidCache map[string]bool
 }
 
 func messageNotMatch(name, pattern string) rule.RuleMessage {
@@ -100,7 +136,15 @@ func messageNotMatchPrivate(name, pattern string) rule.RuleMessage {
 }
 
 func (r *idMatch) isInvalid(name string) bool {
-	return !r.pattern.TestOrTimeout(name)
+	if invalid, ok := r.invalidCache[name]; ok {
+		return invalid
+	}
+	invalid := !r.pattern.TestOrTimeout(name)
+	if r.invalidCache == nil {
+		r.invalidCache = make(map[string]bool)
+	}
+	r.invalidCache[name] = invalid
+	return invalid
 }
 
 // report emits the diagnostic unless the name belongs to something the author
@@ -118,13 +162,11 @@ func (r *idMatch) report(node *ast.Node, name string) {
 	)
 }
 
-func (r *idMatch) reportIfInvalid(node *ast.Node, name string) {
-	if r.isInvalid(name) {
-		r.report(node, name)
-	}
-}
-
 func (r *idMatch) checkPrivateIdentifier(node *ast.Node) {
+	name := strings.TrimPrefix(node.Text(), "#")
+	if !r.isInvalid(name) {
+		return
+	}
 	parent := node.Parent
 	// An auto-accessor (`accessor #x = 1`) is not a class field; it is always
 	// checked, as ESLint checks its `AccessorProperty`.
@@ -133,18 +175,20 @@ func (r *idMatch) checkPrivateIdentifier(node *ast.Node) {
 	if isClassField && !r.opts.classFields {
 		return
 	}
-	name := strings.TrimPrefix(node.Text(), "#")
-	if r.isInvalid(name) {
-		r.ctx.ReportNode(node, messageNotMatchPrivate(name, r.opts.pattern))
-	}
+	r.ctx.ReportNode(node, messageNotMatchPrivate(name, r.opts.pattern))
 }
 
 func (r *idMatch) checkIdentifier(node *ast.Node) {
+	name := node.Text()
+	// Short-circuit valid identifier names before any parent-chain or JSDoc
+	// analysis: no branch below can report a name that matches the pattern.
+	if !r.isInvalid(name) {
+		return
+	}
 	parent := estreeParent(node)
 	if parent == nil {
 		return
 	}
-	name := node.Text()
 
 	// JSX names are `JSXIdentifier` in ESLint's AST and never reach its
 	// `Identifier` listener, so a tag or attribute name is never checked.
@@ -174,14 +218,14 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 			// A non-computed key of an object literal has its own branch
 			// upstream, gated only on `properties`.
 			if ro.kind == roleProperty && !ro.grandIsPattern && ro.isKey && !ro.computed {
-				if r.opts.properties && r.isInvalid(name) {
+				if r.opts.properties {
 					r.report(node, name)
 				}
 				return
 			}
 		}
 		for _, ro := range roles {
-			if r.checkPropertyRole(node, name, ro) {
+			if r.checkPropertyRole(node, ro) {
 				r.report(node, name)
 				return
 			}
@@ -196,15 +240,15 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 		// two by name, so `import { a as a }` reports both halves.
 		if local := parent.Name(); local != nil && local.Kind == ast.KindIdentifier &&
 			local.Text() == name {
-			r.reportIfInvalid(node, name)
+			r.report(node, name)
 		}
 	case parent.Kind == ast.KindPropertyDeclaration && !ast.HasAccessorModifier(parent) &&
 		!ast.HasAbstractModifier(parent):
-		if r.opts.classFields && r.isInvalid(name) {
+		if r.opts.classFields {
 			r.report(node, name)
 		}
 	default:
-		if r.shouldReport(node, parent, name) {
+		if r.shouldReport(node, parent) {
 			r.report(node, name)
 		}
 	}
@@ -213,14 +257,15 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 // checkMemberAccess mirrors upstream's `parent.type === "MemberExpression"`
 // branch: the object of a member access is always checked, and its property is
 // checked only when the access is the assigned-to side of an assignment.
+// Caller guarantees r.isInvalid(name) is true.
 func (r *idMatch) checkMemberAccess(node *ast.Node, name string, member *ast.Node) {
 	if !r.opts.properties {
 		return
 	}
 	object, _ := utils.MemberExpressionParts(member)
-	if object = ast.SkipParentheses(object); object.Kind == ast.KindIdentifier &&
+	if object = utils.SkipParenthesesSafe(object); object != nil && object.Kind == ast.KindIdentifier &&
 		object.Text() == name {
-		r.reportIfInvalid(node, name)
+		r.report(node, name)
 		return
 	}
 	// ESTree wraps the complete optional chain in ChainExpression. Its member
@@ -237,25 +282,24 @@ func (r *idMatch) checkMemberAccess(node *ast.Node, name string, member *ast.Nod
 	}
 	assignment := effective.AsBinaryExpression()
 
-	if left := ast.SkipParentheses(assignment.Left); ast.IsAccessExpression(left) {
+	if left := utils.SkipParenthesesSafe(assignment.Left); left != nil && ast.IsAccessExpression(left) {
 		if property, ok := memberPropertyName(left); ok && property == name {
-			r.reportIfInvalid(node, name)
+			r.report(node, name)
 			return
 		}
 	}
-	if !ast.IsAccessExpression(ast.SkipParentheses(assignment.Right)) {
-		r.reportIfInvalid(node, name)
+	if right := utils.SkipParenthesesSafe(assignment.Right); right != nil && !ast.IsAccessExpression(right) {
+		r.report(node, name)
 	}
 }
 
 // checkPropertyRole mirrors upstream's `parent.type === "Property" ||
 // parent.type === "AssignmentPattern"` branch for one of the ESTree positions
 // the identifier occupies, and reports whether that position produces a
-// diagnostic.
-func (r *idMatch) checkPropertyRole(node *ast.Node, name string, ro role) bool {
+// diagnostic. Caller guarantees r.isInvalid(name) is true.
+func (r *idMatch) checkPropertyRole(node *ast.Node, ro role) bool {
 	if ro.kind == roleProperty && ro.grandIsPattern {
-		if !r.opts.ignoreDestructuring && ro.shorthand && ro.valueIsAssignPattern &&
-			r.isInvalid(name) {
+		if !r.opts.ignoreDestructuring && ro.shorthand && ro.valueIsAssignPattern {
 			return true
 		}
 		keyEqualsValue := ro.keyName != "" && ro.keyName == ro.valueName
@@ -266,8 +310,7 @@ func (r *idMatch) checkPropertyRole(node *ast.Node, name string, ro role) bool {
 		}
 		// A binding that merely repeats a property name is what
 		// ignoreDestructuring lets through; a renamed one is not.
-		if ro.valueName != "" && r.isInvalid(name) &&
-			(!keyEqualsValue || !r.opts.ignoreDestructuring) {
+		if ro.valueName != "" && (!keyEqualsValue || !r.opts.ignoreDestructuring) {
 			return true
 		}
 	}
@@ -283,20 +326,18 @@ func (r *idMatch) checkPropertyRole(node *ast.Node, name string, ro role) bool {
 	}
 	// A `Property` / `AssignmentPattern` is neither a declaration nor a call,
 	// so only `onlyDeclarations` can suppress the report here.
-	return !r.opts.onlyDeclarations && r.isInvalid(name)
+	return !r.opts.onlyDeclarations
 }
 
-func (r *idMatch) shouldReport(node *ast.Node, effectiveParent *ast.Node, name string) bool {
+func (r *idMatch) shouldReport(node *ast.Node, effectiveParent *ast.Node) bool {
 	switch classifyParent(node, effectiveParent) {
 	case parentCall, parentNew:
 		return false
 	case parentFunctionDeclaration, parentVariableDeclarator:
+		return true
 	default:
-		if r.opts.onlyDeclarations {
-			return false
-		}
+		return !r.opts.onlyDeclarations
 	}
-	return r.isInvalid(name)
 }
 
 // isReferenceToGlobalVariable reports whether node reads a global that the
@@ -431,26 +472,11 @@ func isTypeGlobalReference(node *ast.Node) bool {
 // checkConstructor reports a class constructor. tsgo spells its name with a
 // keyword and gives it no name node, where ESLint's AST holds an `Identifier`
 // named `constructor` that its `Identifier` listener visits like any other.
+// Registered only when `!opts.onlyDeclarations && isInvalid("constructor")`.
 func (r *idMatch) checkConstructor(node *ast.Node) {
-	if r.opts.onlyDeclarations || !r.isInvalid(constructorKeyword) {
-		return
+	if textRange, ok := utils.ConstructorKeywordRange(r.ctx.SourceFile, node); ok {
+		r.ctx.ReportRange(textRange, messageNotMatch(constructorKeyword, r.opts.pattern))
 	}
-	start := node.Pos()
-	if modifiers := node.ModifierNodes(); len(modifiers) > 0 {
-		start = modifiers[len(modifiers)-1].End()
-	}
-	text := r.ctx.SourceFile.Text()
-	start = scanner.SkipTrivia(text, start)
-	end := start + len(constructorKeyword)
-	// `class A { 'constructor'() {} }` is a constructor too, but its name is a
-	// string literal, which ESLint's AST holds as a `Literal` and never visits.
-	if end > len(text) || text[start:end] != constructorKeyword {
-		return
-	}
-	r.ctx.ReportRange(
-		core.NewTextRange(start, end),
-		messageNotMatch(constructorKeyword, r.opts.pattern),
-	)
 }
 
 // ---------------------------------------------------------------------------
@@ -490,7 +516,10 @@ func memberPropertyName(member *ast.Node) (string, bool) {
 	if member.Kind == ast.KindPropertyAccessExpression {
 		property = member.AsPropertyAccessExpression().Name()
 	} else {
-		property = ast.SkipParentheses(member.AsElementAccessExpression().ArgumentExpression)
+		property = utils.SkipParenthesesSafe(member.AsElementAccessExpression().ArgumentExpression)
+	}
+	if property == nil {
+		return "", false
 	}
 	switch property.Kind {
 	case ast.KindIdentifier:
@@ -624,10 +653,10 @@ func isImportAttributeKey(node *ast.Node) bool {
 				len(call.Arguments.Nodes) < 2 {
 				return false
 			}
-			return ast.SkipParentheses(call.Arguments.Nodes[1]) == object
+			return utils.SkipParenthesesSafe(call.Arguments.Nodes[1]) == object
 		}
 		if outer.Kind == ast.KindPropertyAssignment &&
-			ast.SkipParentheses(outer.AsPropertyAssignment().Initializer) == object {
+			utils.SkipParenthesesSafe(outer.AsPropertyAssignment().Initializer) == object {
 			key = outer.Name()
 			if key == nil {
 				return false
@@ -735,15 +764,15 @@ func objectLiteralRoles(node *ast.Node, member *ast.Node) ([]role, bool) {
 		property.isKey = true
 		return []role{property}, true
 	}
-	if member.Kind == ast.KindPropertyAssignment &&
-		ast.SkipParentheses(member.AsPropertyAssignment().Initializer) == node {
-		return []role{property}, true
+	if member.Kind == ast.KindPropertyAssignment {
+		if utils.SkipParenthesesSafe(member.AsPropertyAssignment().Initializer) == node {
+			return []role{property}, true
+		}
 	}
 	// `({ a = b } = o)` — `b` is the right-hand side of ESTree's
 	// AssignmentPattern, which the rule checks where it is declared instead.
 	if member.Kind == ast.KindShorthandPropertyAssignment {
-		if def := member.AsShorthandPropertyAssignment().ObjectAssignmentInitializer; def != nil &&
-			ast.SkipParentheses(def) == node {
+		if utils.SkipParenthesesSafe(member.AsShorthandPropertyAssignment().ObjectAssignmentInitializer) == node {
 			return []role{{kind: roleAssignPattern, isDefaultValue: true}}, true
 		}
 	}
@@ -755,7 +784,10 @@ func objectLiteralRoles(node *ast.Node, member *ast.Node) ([]role, bool) {
 func objectLiteralValue(member *ast.Node) (string, bool) {
 	switch member.Kind {
 	case ast.KindPropertyAssignment:
-		value := ast.SkipParentheses(member.AsPropertyAssignment().Initializer)
+		value := utils.SkipParenthesesSafe(member.AsPropertyAssignment().Initializer)
+		if value == nil {
+			return "", false
+		}
 		if isAssignmentPattern(value) {
 			return "", true
 		}
@@ -792,7 +824,7 @@ func bindingElementRoles(node *ast.Node, element *ast.Node) ([]role, bool) {
 		if name == node {
 			return []role{{kind: roleAssignPattern}}, true
 		}
-		if ast.SkipParentheses(data.Initializer) == node {
+		if utils.SkipParenthesesSafe(data.Initializer) == node {
 			return []role{{kind: roleAssignPattern, isDefaultValue: true}}, true
 		}
 		return nil, false
@@ -832,7 +864,7 @@ func bindingElementRoles(node *ast.Node, element *ast.Node) ([]role, bool) {
 		}
 		return roles, len(roles) > 0
 	}
-	if hasDefault && ast.SkipParentheses(data.Initializer) == node {
+	if hasDefault && utils.SkipParenthesesSafe(data.Initializer) == node {
 		return []role{{kind: roleAssignPattern, isDefaultValue: true}}, true
 	}
 	return nil, false
@@ -846,7 +878,7 @@ func parameterRoles(node *ast.Node, parameter *ast.Node) ([]role, bool) {
 	if parameter.Name() == node {
 		return []role{{kind: roleAssignPattern}}, true
 	}
-	if ast.SkipParentheses(data.Initializer) == node {
+	if utils.SkipParenthesesSafe(data.Initializer) == node {
 		return []role{{kind: roleAssignPattern, isDefaultValue: true}}, true
 	}
 	return nil, false
@@ -857,10 +889,10 @@ func assignmentPatternRoles(node *ast.Node, expression *ast.Node) ([]role, bool)
 		return nil, false
 	}
 	data := expression.AsBinaryExpression()
-	if ast.SkipParentheses(data.Left) == node {
+	if utils.SkipParenthesesSafe(data.Left) == node {
 		return []role{{kind: roleAssignPattern}}, true
 	}
-	if ast.SkipParentheses(data.Right) == node {
+	if utils.SkipParenthesesSafe(data.Right) == node {
 		return []role{{kind: roleAssignPattern, isDefaultValue: true}}, true
 	}
 	return nil, false
@@ -873,9 +905,9 @@ func propertyKeyName(name *ast.Node) string {
 		return ""
 	}
 	if name.Kind == ast.KindComputedPropertyName {
-		name = ast.SkipParentheses(name.AsComputedPropertyName().Expression)
+		name = utils.SkipParenthesesSafe(name.AsComputedPropertyName().Expression)
 	}
-	if name.Kind == ast.KindIdentifier {
+	if name != nil && name.Kind == ast.KindIdentifier {
 		return name.Text()
 	}
 	return ""

@@ -23,6 +23,9 @@ package func_name_matching
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -483,4 +486,65 @@ func TestFuncNameMatchingExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestFuncNameMatchingGatingAndNilGuards(t *testing.T) {
+	noFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_fn.ts",
+		PathKey:  "/no_fn.ts",
+	}, `const foo = () => 1; class C { bar() {} }`, core.ScriptKindTS)
+	noFnCtx := (rule.RuleContext{SourceFile: noFnSF}).WithReporter("func-name-matching", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	if listeners := FuncNameMatchingRule.Run(noFnCtx, nil); len(listeners) != 0 {
+		t.Fatalf("file without function registered %d listeners, want 0", len(listeners))
+	}
+
+	withFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_fn.ts",
+		PathKey:  "/with_fn.ts",
+	}, `const foo = function bar() {};`, core.ScriptKindTS)
+	var reported int
+	withFnCtx := (rule.RuleContext{SourceFile: withFnSF}).WithReporter("func-name-matching", rule.SeverityError, func(rule.RuleDiagnostic) {
+		reported++
+	})
+	listeners := FuncNameMatchingRule.Run(withFnCtx, nil)
+	if len(listeners) == 0 {
+		t.Fatal("file with function registered 0 listeners")
+	}
+
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	fnExpr := factory.NewFunctionExpression(nil, nil, factory.NewIdentifier("bar"), nil, nil, nil, nil, nil)
+
+	// Nil VariableDeclaration.Name() must not panic.
+	nilVarDecl := factory.NewVariableDeclaration(nil, nil, nil, fnExpr)
+	listeners[ast.KindVariableDeclaration](nilVarDecl)
+
+	// Nil PropertyAssignment.Name() and PropertyDeclaration.Name() must not panic.
+	nilPropAssign := factory.NewPropertyAssignment(nil, nil, nil, nil, fnExpr)
+	listeners[ast.KindPropertyAssignment](nilPropAssign)
+	nilPropDecl := factory.NewPropertyDeclaration(nil, nil, nil, nil, fnExpr)
+	listeners[ast.KindPropertyDeclaration](nilPropDecl)
+
+	// Assignment with nil OperatorToken, nil Left/Right, or empty ParenthesizedExpression must not panic.
+	emptyParen := factory.NewParenthesizedExpression(nil)
+	nilOpAssign := factory.NewBinaryExpression(nil, factory.NewIdentifier("foo"), nil, nil, fnExpr)
+	listeners[ast.KindBinaryExpression](nilOpAssign)
+	nilAssign := factory.NewBinaryExpression(nil, nil, nil, factory.NewToken(ast.KindEqualsToken), fnExpr)
+	listeners[ast.KindBinaryExpression](nilAssign)
+	emptyParenVarDecl := factory.NewVariableDeclaration(factory.NewIdentifier("foo"), nil, nil, emptyParen)
+	listeners[ast.KindVariableDeclaration](emptyParenVarDecl)
+	emptyParenAssignRight := factory.NewBinaryExpression(nil, factory.NewIdentifier("foo"), nil, factory.NewToken(ast.KindEqualsToken), emptyParen)
+	listeners[ast.KindBinaryExpression](emptyParenAssignRight)
+	emptyParenAssignLeft := factory.NewBinaryExpression(nil, emptyParen, nil, factory.NewToken(ast.KindEqualsToken), fnExpr)
+	listeners[ast.KindBinaryExpression](emptyParenAssignLeft)
+	emptyParenElemAccess := factory.NewElementAccessExpression(factory.NewIdentifier("obj"), nil, emptyParen, ast.NodeFlagsNone)
+	emptyParenElemAssign := factory.NewBinaryExpression(nil, emptyParenElemAccess, nil, factory.NewToken(ast.KindEqualsToken), fnExpr)
+	listeners[ast.KindBinaryExpression](emptyParenElemAssign)
+	emptyParenPropInit := factory.NewPropertyAssignment(nil, factory.NewIdentifier("foo"), nil, nil, emptyParen)
+	listeners[ast.KindPropertyAssignment](emptyParenPropInit)
+	emptyParenComputedProp := factory.NewPropertyAssignment(nil, factory.NewComputedPropertyName(emptyParen), nil, nil, fnExpr)
+	listeners[ast.KindPropertyAssignment](emptyParenComputedProp)
+
+	if reported != 0 {
+		t.Fatalf("reported = %d on malformed synthetic nodes, want 0", reported)
+	}
 }

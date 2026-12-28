@@ -15,7 +15,11 @@ package func_style
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -441,6 +445,118 @@ export default function test(a: unknown) { return a; }
 				Code:    "export default function alpha(value: string): string;\nfunction alpha(value: unknown) { return value; }",
 				Options: []any{"expression"},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expression"}},
+			},
+		},
+	)
+}
+
+func TestFuncStyleTypeQueryAndListenerGating(t *testing.T) {
+	noFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/func_style_no_fn.ts",
+		PathKey:  "/func_style_no_fn.ts",
+	}, `export const f = (x: typeof this.foo.bar) => x;`, core.ScriptKindTS)
+	noFnCtx := (rule.RuleContext{SourceFile: noFnSF}).WithReporter("func-style", rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+	withFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/func_style_with_fn.ts",
+		PathKey:  "/func_style_with_fn.ts",
+	}, `export function g() {} export const f = (x: typeof this.foo.bar) => x;`, core.ScriptKindTS)
+	withFnCtx := (rule.RuleContext{SourceFile: withFnSF}).WithReporter("func-style", rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+	omittedKinds := []ast.Kind{
+		ast.KindThisKeyword,
+		ast.KindSuperKeyword,
+		ast.KindTypeQuery,
+		ast.KindIdentifier,
+		ast.KindArrowFunction,
+		rule.ListenerOnExit(ast.KindArrowFunction),
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindConstructor,
+		ast.KindDecorator,
+		ast.KindComputedPropertyName,
+	}
+
+	gatingCases := []struct {
+		name     string
+		opts     []any
+		wantSize int
+		wantDecl bool
+		wantExpr bool
+	}{
+		{name: "expression_default", opts: nil, wantSize: 1, wantExpr: true},
+		{name: "expression_named_exports_ignore", opts: []any{"expression", map[string]any{"overrides": map[string]any{"namedExports": "ignore"}}}, wantSize: 1, wantExpr: true},
+		{name: "declaration_allow_arrows", opts: []any{"declaration", map[string]any{"allowArrowFunctions": true}}, wantSize: 1, wantDecl: true},
+		{name: "declaration_allow_arrows_named_expr", opts: []any{"declaration", map[string]any{"allowArrowFunctions": true, "overrides": map[string]any{"namedExports": "expression"}}}, wantSize: 2, wantDecl: true, wantExpr: true},
+	}
+
+	for _, tc := range gatingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Files without the `function` keyword skip all listeners in non-arrow modes.
+			if listeners := FuncStyleRule.Run(noFnCtx, tc.opts); len(listeners) != 0 {
+				t.Fatalf("no-function file registered %d listeners, want 0", len(listeners))
+			}
+
+			listeners := FuncStyleRule.Run(withFnCtx, tc.opts)
+			if len(listeners) != tc.wantSize {
+				t.Fatalf("len(listeners) = %d, want %d", len(listeners), tc.wantSize)
+			}
+			for _, kind := range omittedKinds {
+				if _, ok := listeners[kind]; ok {
+					t.Fatalf("unexpectedly registered listener for %v", kind)
+				}
+			}
+			if _, ok := listeners[ast.KindFunctionDeclaration]; ok != tc.wantExpr {
+				t.Fatalf("KindFunctionDeclaration = %t, want %t", ok, tc.wantExpr)
+			}
+			if _, ok := listeners[ast.KindFunctionExpression]; ok != tc.wantDecl {
+				t.Fatalf("KindFunctionExpression = %t, want %t", ok, tc.wantDecl)
+			}
+		})
+	}
+
+	// Modes checking arrows must register KindTypeQuery and omit KindIdentifier,
+	// even on files with no `function` keyword.
+	for _, opts := range [][]any{
+		{"declaration"},
+		{"expression", map[string]any{"overrides": map[string]any{"namedExports": "declaration"}}},
+	} {
+		listeners := FuncStyleRule.Run(noFnCtx, opts)
+		if _, hasIdent := listeners[ast.KindIdentifier]; hasIdent {
+			t.Fatalf("opts %v unexpectedly registered KindIdentifier", opts)
+		}
+		if _, hasTypeQuery := listeners[ast.KindTypeQuery]; !hasTypeQuery {
+			t.Fatalf("opts %v did not register KindTypeQuery", opts)
+		}
+		if _, hasArrow := listeners[ast.KindArrowFunction]; !hasArrow {
+			t.Fatalf("opts %v did not register KindArrowFunction", opts)
+		}
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&FuncStyleRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `const f = (x: typeof this.foo.bar) => x;`, Options: []any{"declaration"}},
+			{Code: `export const f = (x: typeof this.foo.bar) => x;`, Options: []any{"expression", map[string]any{"overrides": map[string]any{"namedExports": "declaration"}}}},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    `const obj = { this: { bar: 1 } }; const f = (x: typeof obj.this.bar) => x;`,
+				Options: []any{"declaration"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "declaration", Line: 1, Column: 41, EndLine: 1, EndColumn: 74},
+				},
+			},
+			{
+				Code:    `export const f = () => 1;`,
+				Options: []any{"expression", map[string]any{"overrides": map[string]any{"namedExports": "declaration"}}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "declaration", Line: 1, Column: 14, EndLine: 1, EndColumn: 25},
+				},
 			},
 		},
 	)

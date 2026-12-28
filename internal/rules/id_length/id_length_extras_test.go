@@ -20,7 +20,11 @@ package id_length
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1100,4 +1104,108 @@ function q(xx: any) { return xx; }`,
 			},
 		},
 	)
+}
+
+func TestIdLengthConstructorGatingAndOptionCache(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/gating.ts",
+		PathKey:  "/gating.ts",
+	}, `class Foo { constructor() {} }`, core.ScriptKindTS)
+	optCache := new(rule.OptionCache)
+	ctx := (rule.RuleContext{SourceFile: sf}).
+		WithFileCache(&rule.FileCache{Options: optCache}).
+		WithReporter("id-length", rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+	cases := []struct {
+		name            string
+		opts            []any
+		wantEmpty       bool
+		wantConstructor bool
+	}{
+		{name: "default_omits_constructor", opts: nil, wantConstructor: false},
+		{name: "min2_max20_omits_constructor", opts: []any{map[string]any{"min": 2, "max": 20}}, wantConstructor: false},
+		{name: "max5_except_constructor", opts: []any{map[string]any{"max": 5, "exceptions": []any{"constructor"}}}, wantConstructor: false},
+		{name: "max5_pattern_except_constructor", opts: []any{map[string]any{"max": 5, "exceptionPatterns": []any{"^constr"}}}, wantConstructor: false},
+		{name: "max5_includes_constructor", opts: []any{map[string]any{"max": 5}}, wantConstructor: true},
+		{name: "min12_includes_constructor", opts: []any{map[string]any{"min": 12}}, wantConstructor: true},
+		{name: "min0_no_max_empty", opts: []any{map[string]any{"min": 0}}, wantEmpty: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			listeners := IdLengthRule.Run(ctx, tc.opts)
+			if tc.wantEmpty {
+				if len(listeners) != 0 {
+					t.Fatalf("len(listeners) = %d, want 0", len(listeners))
+				}
+				return
+			}
+			_, hasCtor := listeners[ast.KindConstructor]
+			if hasCtor != tc.wantConstructor {
+				t.Fatalf("has KindConstructor = %t, want %t", hasCtor, tc.wantConstructor)
+			}
+		})
+	}
+
+	// Verify cached options remain consistent across repeated Run invocations.
+	sharedOpts := []any{map[string]any{
+		"min":               2,
+		"max":               5,
+		"exceptions":        []any{"constructor"},
+		"exceptionPatterns": []any{"^allowed"},
+	}}
+	first := getOptions(ctx, sharedOpts)
+	second := getOptions(ctx, sharedOpts)
+	if !first.matchesException("constructor") || !second.matchesException("allowedName") ||
+		first.constructorInvalid || second.constructorInvalid {
+		t.Fatalf("cached options mismatch: first=%+v second=%+v", first, second)
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&IdLengthRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `class Foo { constructor() {} }`, Options: map[string]any{"max": 5, "exceptions": []any{"constructor"}}},
+			{Code: `class Foo { "constructor"() {} }`, Options: map[string]any{"min": 0, "max": 5}},
+			{Code: `class Foo { ["constructor"]() {} }`, Options: map[string]any{"min": 0, "max": 5}},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    `class LongClassName { constructor() {} }`,
+				Options: map[string]any{"min": 12},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "tooShort", Message: "Identifier name 'constructor' is too short (< 12).", Line: 1, Column: 23, EndColumn: 34},
+				},
+			},
+		},
+	)
+
+	// Verify escaped constructor token (which triggers TS1260 under RuleTester)
+	// still reports via utils.ConstructorKeywordRange when parsed directly.
+	const escapedSrc = `class Foo { constr\u0075ctor() {} }`
+	escapedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped_ctor.ts",
+		PathKey:  "/escaped_ctor.ts",
+	}, escapedSrc, core.ScriptKindTS)
+	var diags []rule.RuleDiagnostic
+	escapedCtx := (rule.RuleContext{SourceFile: escapedSF}).WithReporter("id-length", rule.SeverityError, func(d rule.RuleDiagnostic) {
+		diags = append(diags, d)
+	})
+	listeners := IdLengthRule.Run(escapedCtx, []any{map[string]any{"min": 0, "max": 5}})
+	var visit func(*ast.Node)
+	visit = func(n *ast.Node) {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			visit(child)
+			return false
+		})
+	}
+	visit(escapedSF.AsNode())
+	if len(diags) != 1 || escapedSrc[diags[0].Range.Pos():diags[0].Range.End()] != `constr\u0075ctor` {
+		t.Fatalf("escaped constructor diagnostics = %+v, want 1 diagnostic on constr\\u0075ctor", diags)
+	}
 }

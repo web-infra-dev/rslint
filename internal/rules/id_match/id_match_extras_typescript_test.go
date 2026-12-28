@@ -10,7 +10,11 @@ package id_match
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -504,4 +508,184 @@ let w_x;`,
 			},
 		},
 	)
+}
+
+func TestIdMatchUniqueNameCacheParityAndGating(t *testing.T) {
+	// Verify per-file unique-name regex caching preserves exact reporting when
+	// the same valid or invalid identifier recurs across reportable and
+	// non-reportable positions (calls, destructuring keys, globals, properties,
+	// private identifiers, and constructors).
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&IdMatchRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code: `
+fooBar();
+const validOne = validTwo + validOne + validTwo;
+class validClass {
+	constructor() {}
+	#validField = 1;
+	validMethod(validOne: number) { return validOne + this.#validField; }
+}
+`,
+				Options: []any{`^[a-z]+([A-Z][a-z0-9]*)*$`},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				// `bad_name` appears first in a call (ignored), then in a declaration
+				// (reported), then in a call again (ignored), then in a read (reported).
+				// `other_bad` appears first in a declaration (reported), then as a
+				// destructuring source key (ignored), then as a renamed binding (reported).
+				Code: `
+bad_name();
+const bad_name = 1;
+bad_name(other_bad);
+const { other_bad: bad_alias } = obj;
+const repeated = bad_name + bad_alias;
+`,
+				Options: []any{`^[a-z]+([A-Z][a-z0-9]*)*$`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "notMatch", Line: 3, Column: 7},
+					{MessageId: "notMatch", Line: 5, Column: 20},
+					{MessageId: "notMatch", Line: 6, Column: 18},
+					{MessageId: "notMatch", Line: 6, Column: 29},
+				},
+			},
+		},
+	)
+
+	// Verify escaped constructor keyword (which triggers TS1260 under RuleTester)
+	// still reports via utils.ConstructorKeywordRange when parsed directly.
+	const escapedSrc = `class foo { constr\u0075ctor() {} }`
+	escapedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped_ctor_id_match.ts",
+		PathKey:  "/escaped_ctor_id_match.ts",
+	}, escapedSrc, core.ScriptKindTS)
+	var ctorDiags []rule.RuleDiagnostic
+	escapedCtx := (rule.RuleContext{SourceFile: escapedSF}).WithReporter("id-match", rule.SeverityError, func(d rule.RuleDiagnostic) {
+		ctorDiags = append(ctorDiags, d)
+	})
+	escapedListeners := IdMatchRule.Run(escapedCtx, []any{`^foo$`})
+	var visitEscaped func(*ast.Node)
+	visitEscaped = func(n *ast.Node) {
+		if fn := escapedListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			visitEscaped(child)
+			return false
+		})
+	}
+	visitEscaped(escapedSF.AsNode())
+	if len(ctorDiags) != 1 || escapedSrc[ctorDiags[0].Range.Pos():ctorDiags[0].Range.End()] != `constr\u0075ctor` {
+		t.Fatalf("escaped constructor diagnostics = %+v, want 1 diagnostic on constr\\u0075ctor", ctorDiags)
+	}
+
+	// Verify constructor listener omission and option caching.
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/ctor_gating.ts",
+		PathKey:  "/ctor_gating.ts",
+	}, `class foo { constructor() {} }`, core.ScriptKindTS)
+	optCache := new(rule.OptionCache)
+	ctx := (rule.RuleContext{SourceFile: sf}).
+		WithFileCache(&rule.FileCache{Options: optCache}).
+		WithReporter("id-match", rule.SeverityError, func(rule.RuleDiagnostic) {})
+
+	gatingCases := []struct {
+		name            string
+		opts            []any
+		wantConstructor bool
+	}{
+		{name: "default_omits_constructor", opts: nil, wantConstructor: false},
+		{name: "matching_pattern_omits_constructor", opts: []any{`^constructor$`}, wantConstructor: false},
+		{name: "only_declarations_omits_constructor", opts: []any{`^foo$`, map[string]any{"onlyDeclarations": true}}, wantConstructor: false},
+		{name: "mismatching_pattern_registers_constructor", opts: []any{`^foo$`}, wantConstructor: true},
+	}
+	for _, tc := range gatingCases {
+		t.Run(tc.name, func(t *testing.T) {
+			listeners := IdMatchRule.Run(ctx, tc.opts)
+			_, hasCtor := listeners[ast.KindConstructor]
+			if hasCtor != tc.wantConstructor {
+				t.Fatalf("has KindConstructor = %t, want %t", hasCtor, tc.wantConstructor)
+			}
+		})
+	}
+}
+
+func TestIdMatchNilDerefGuards(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/nil_guards.ts",
+		PathKey:  "/nil_guards.ts",
+	}, `bad_prop`, core.ScriptKindTS)
+	compiled := compileOptions(idMatchOptions{pattern: `^[a-z]+$`, properties: true})
+	var reported int
+	r := &idMatch{
+		ctx: (rule.RuleContext{SourceFile: sf}).WithReporter("id-match", rule.SeverityError, func(rule.RuleDiagnostic) {
+			reported++
+		}),
+		opts:    compiled.opts,
+		pattern: compiled.pattern,
+	}
+
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	propIdent := factory.NewIdentifier("bad_prop")
+
+	// PropertyAccessExpression with nil Expression -> MemberExpressionParts returns nil object.
+	nilObjPAE := factory.NewPropertyAccessExpression(nil, nil, propIdent, ast.NodeFlagsNone)
+	r.checkMemberAccess(propIdent, "bad_prop", nilObjPAE)
+
+	// ElementAccessExpression with nil Expression and nil ArgumentExpression.
+	nilObjEAE := factory.NewElementAccessExpression(nil, nil, nil, ast.NodeFlagsNone)
+	r.checkMemberAccess(propIdent, "bad_prop", nilObjEAE)
+	if name, ok := memberPropertyName(nilObjEAE); ok || name != "" {
+		t.Fatalf("memberPropertyName(nil arg) = (%q, %t), want (\"\", false)", name, ok)
+	}
+
+	// Assignment with nil Left/Right wrapped around a member access.
+	assignNilSides := factory.NewBinaryExpression(nil, nil, nil, factory.NewToken(ast.KindEqualsToken), nil)
+	nilObjPAE.Parent = assignNilSides
+	r.checkMemberAccess(propIdent, "bad_prop", nilObjPAE)
+
+	// ParenthesizedExpression with nil inner Expression must not panic across
+	// member-access, role-description, property-value, and computed-key helpers.
+	emptyParen := factory.NewParenthesizedExpression(nil)
+	nilParenPAE := factory.NewPropertyAccessExpression(emptyParen, nil, propIdent, ast.NodeFlagsNone)
+	r.checkMemberAccess(propIdent, "bad_prop", nilParenPAE)
+
+	nilParenProp := factory.NewPropertyAssignment(nil, propIdent, nil, nil, emptyParen)
+	nilParenProp.Parent = factory.NewObjectLiteralExpression(factory.NewNodeList([]*ast.Node{nilParenProp}), false)
+	if val, isAP := objectLiteralValue(nilParenProp); val != "" || isAP {
+		t.Fatalf("objectLiteralValue(emptyParen init) = (%q, %t), want (\"\", false)", val, isAP)
+	}
+	if _, ok := objectLiteralRoles(propIdent, nilParenProp); !ok {
+		t.Fatal("objectLiteralRoles(emptyParen init) should still classify key role without panicking")
+	}
+	if _, ok := objectLiteralRoles(factory.NewIdentifier("other"), nilParenProp); ok {
+		t.Fatal("objectLiteralRoles(emptyParen init, non-matching node) = true, want false")
+	}
+
+	nilParenShorthand := factory.NewShorthandPropertyAssignment(nil, propIdent, nil, nil, factory.NewToken(ast.KindEqualsToken), emptyParen)
+	nilParenShorthand.Parent = factory.NewObjectLiteralExpression(factory.NewNodeList([]*ast.Node{nilParenShorthand}), false)
+	if _, ok := objectLiteralRoles(factory.NewIdentifier("other"), nilParenShorthand); ok {
+		t.Fatal("objectLiteralRoles(shorthand emptyParen default) = true, want false")
+	}
+
+	nilParenComputedKey := factory.NewComputedPropertyName(emptyParen)
+	if got := propertyKeyName(nilParenComputedKey); got != "" {
+		t.Fatalf("propertyKeyName(emptyParen) = %q, want \"\"", got)
+	}
+
+	// PropertyAssignment with nil Initializer.
+	nilInitProp := factory.NewPropertyAssignment(nil, propIdent, nil, nil, nil)
+	if val, isAP := objectLiteralValue(nilInitProp); val != "" || isAP {
+		t.Fatalf("objectLiteralValue(nil init) = (%q, %t), want (\"\", false)", val, isAP)
+	}
+
+	if reported != 0 {
+		t.Fatalf("reported = %d on detached synthetic nodes, want 0", reported)
+	}
 }

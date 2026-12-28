@@ -1720,3 +1720,305 @@ declare const vNonCallableUnion: number | string;
 		}
 	}
 }
+
+func TestConstructorKeywordRange(t *testing.T) {
+	t.Parallel()
+
+	findConstructors := func(source string) (*ast.SourceFile, []*ast.Node) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/ctor.ts",
+			PathKey:  tspath.PathKey("/ctor.ts"),
+		}, source, core.ScriptKindTS)
+		var ctors []*ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindConstructor {
+				ctors = append(ctors, node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		return sf, ctors
+	}
+
+	t.Run("nil_and_non_constructor", func(t *testing.T) {
+		t.Parallel()
+		sf, _ := findConstructors(`class C { m() {} }`)
+		if _, ok := ConstructorKeywordRange(nil, nil); ok {
+			t.Fatal("ConstructorKeywordRange(nil, nil) = ok, want false")
+		}
+		if _, ok := ConstructorKeywordRange(sf, nil); ok {
+			t.Fatal("ConstructorKeywordRange(sf, nil) = ok, want false")
+		}
+		if _, ok := ConstructorKeywordRange(sf, sf.AsNode()); ok {
+			t.Fatal("ConstructorKeywordRange(sf, SourceFile) = ok, want false")
+		}
+	})
+
+	cases := []struct {
+		name      string
+		source    string
+		wantTexts []string
+	}{
+		{name: "plain", source: `class C { constructor() {} }`, wantTexts: []string{"constructor"}},
+		{name: "public_modifier", source: `class C { public constructor() {} }`, wantTexts: []string{"constructor"}},
+		{name: "private_modifier_with_comment", source: `class C { private /* constructor */ constructor(x: number) {} }`, wantTexts: []string{"constructor"}},
+		{name: "comment_only", source: `class C { /* constructor */ constructor() {} }`, wantTexts: []string{"constructor"}},
+		{name: "overloads", source: `class C { constructor(); constructor(x?: number) {} }`, wantTexts: []string{"constructor", "constructor"}},
+		{name: "unicode_escaped", source: `class C { constr\u0075ctor() {} }`, wantTexts: []string{`constr\u0075ctor`}},
+		{name: "double_quoted_string_key", source: `class C { "constructor"() {} }`, wantTexts: nil},
+		{name: "single_quoted_string_key", source: `class C { 'constructor'() {} }`, wantTexts: nil},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf, ctors := findConstructors(tc.source)
+			if len(ctors) == 0 {
+				t.Fatalf("source %q produced no ConstructorDeclaration nodes", tc.source)
+			}
+			var got []string
+			for _, ctor := range ctors {
+				if r, ok := ConstructorKeywordRange(sf, ctor); ok {
+					got = append(got, tc.source[r.Pos():r.End()])
+				}
+			}
+			if len(got) != len(tc.wantTexts) {
+				t.Fatalf("ConstructorKeywordRange(%q) matched %v, want %v", tc.source, got, tc.wantTexts)
+			}
+			for i := range got {
+				if got[i] != tc.wantTexts[i] {
+					t.Fatalf("match[%d] = %q, want %q", i, got[i], tc.wantTexts[i])
+				}
+			}
+		})
+	}
+
+	t.Run("computed_constructor_method_is_not_constructor_keyword", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/computed_ctor.ts",
+			PathKey:  tspath.PathKey("/computed_ctor.ts"),
+		}, `class C { ["constructor"]() {} }`, core.ScriptKindTS)
+		var foundMethod bool
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindMethodDeclaration || node.Kind == ast.KindConstructor {
+				foundMethod = true
+				if _, ok := ConstructorKeywordRange(sf, node); ok {
+					t.Fatalf("ConstructorKeywordRange(%v) = ok, want false", node.Kind)
+				}
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if !foundMethod {
+			t.Fatal("expected method or constructor member in computed constructor class")
+		}
+	})
+
+	t.Run("js_jsdoc_private_modifier_skipped", func(t *testing.T) {
+		t.Parallel()
+		const source = `class C { /** @private */ constructor() {} }`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jsdoc_ctor.js",
+			PathKey:  tspath.PathKey("/jsdoc_ctor.js"),
+		}, source, core.ScriptKindJS)
+		var ctor *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindConstructor {
+				ctor = node
+				return true
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if ctor == nil {
+			t.Fatal("expected ConstructorDeclaration in JS source")
+		}
+		r, ok := ConstructorKeywordRange(sf, ctor)
+		if !ok {
+			t.Fatal("ConstructorKeywordRange returned false for JS constructor with JSDoc @private")
+		}
+		if got := source[r.Pos():r.End()]; got != "constructor" {
+			t.Fatalf("ConstructorKeywordRange text = %q, want %q", got, "constructor")
+		}
+	})
+}
+
+func TestGetESTreeBindingIdentifierRange(t *testing.T) {
+	t.Parallel()
+
+	findBindingIdent := func(t *testing.T, source string, scriptKind core.ScriptKind, name string) (*ast.SourceFile, *ast.Node) {
+		t.Helper()
+		fileName := "/binding.ts"
+		if scriptKind == core.ScriptKindJS {
+			fileName = "/binding.js"
+		}
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePath(fileName),
+			PathKey:  tspath.PathKey(fileName),
+		}, source, scriptKind)
+		var found *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && !IsJSDocCommentSyntax(node) && node.Text() == name &&
+				node.Parent != nil && node.Parent.Name() == node &&
+				(node.Parent.Kind == ast.KindVariableDeclaration || node.Parent.Kind == ast.KindParameter) {
+				found = node
+				return true
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if found == nil {
+			t.Fatalf("binding identifier %q not found in %q", name, source)
+		}
+		return sf, found
+	}
+
+	cases := []struct {
+		name       string
+		source     string
+		scriptKind core.ScriptKind
+		ident      string
+		want       string
+	}{
+		{
+			name:       "ts_variable_type",
+			source:     `let value: number = 1;`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "value",
+			want:       "value: number",
+		},
+		{
+			name:       "ts_variable_definite_assignment",
+			source:     `let value!: string;`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "value",
+			want:       "value!: string",
+		},
+		{
+			name:       "ts_optional_param_with_type",
+			source:     `function f(param?: number) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param?: number",
+		},
+		{
+			name:       "ts_optional_param_without_type",
+			source:     `function f(param?) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param?",
+		},
+		{
+			name:       "ts_rest_param_keeps_identifier_only",
+			source:     `function f(...param: number[]) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param",
+		},
+		{
+			name:       "ts_authored_jsdoc_nullable_var",
+			source:     `let value: ?string;`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "value",
+			want:       "value: ?string",
+		},
+		{
+			name:       "ts_authored_jsdoc_non_nullable_var",
+			source:     `let value: !string;`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "value",
+			want:       "value: !string",
+		},
+		{
+			name:       "ts_authored_jsdoc_all_var",
+			source:     `let value: *;`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "value",
+			want:       "value: *",
+		},
+		{
+			name:       "ts_authored_jsdoc_nullable_param",
+			source:     `function f(param: ?number) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param: ?number",
+		},
+		{
+			name:       "ts_authored_jsdoc_non_nullable_param",
+			source:     `function f(param: !string) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param: !string",
+		},
+		{
+			name:       "ts_authored_jsdoc_all_param",
+			source:     `function f(param: *) {}`,
+			scriptKind: core.ScriptKindTS,
+			ident:      "param",
+			want:       "param: *",
+		},
+		{
+			name:       "js_reparsed_jsdoc_type_ignored",
+			source:     `/** @type {number} */ let value = 1;`,
+			scriptKind: core.ScriptKindJS,
+			ident:      "value",
+			want:       "value",
+		},
+		{
+			name:       "js_reparsed_jsdoc_param_type_ignored",
+			source:     `/** @param {number} param */ function f(param) {}`,
+			scriptKind: core.ScriptKindJS,
+			ident:      "param",
+			want:       "param",
+		},
+		{
+			name:       "js_reparsed_jsdoc_optional_param_ignored",
+			source:     `/** @param {number} [param] */ function f(param) {}`,
+			scriptKind: core.ScriptKindJS,
+			ident:      "param",
+			want:       "param",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf, ident := findBindingIdent(t, tc.source, tc.scriptKind, tc.ident)
+			gotRange := GetESTreeBindingIdentifierRange(sf, ident)
+			if got := tc.source[gotRange.Pos():gotRange.End()]; got != tc.want {
+				t.Fatalf("GetESTreeBindingIdentifierRange(%q) = %q, want %q", tc.source, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSkipParenthesesSafe(t *testing.T) {
+	t.Parallel()
+
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	ident := factory.NewIdentifier("x")
+	nested := factory.NewParenthesizedExpression(factory.NewParenthesizedExpression(ident))
+	emptyParen := factory.NewParenthesizedExpression(nil)
+	nestedEmptyParen := factory.NewParenthesizedExpression(emptyParen)
+
+	if got := SkipParenthesesSafe(nil); got != nil {
+		t.Fatalf("SkipParenthesesSafe(nil) = %v, want nil", got)
+	}
+	if got := SkipParenthesesSafe(ident); got != ident {
+		t.Fatalf("SkipParenthesesSafe(ident) = %v, want ident", got)
+	}
+	if got := SkipParenthesesSafe(nested); got != ident {
+		t.Fatalf("SkipParenthesesSafe(nested) = %v, want ident", got)
+	}
+	if got := SkipParenthesesSafe(emptyParen); got != nil {
+		t.Fatalf("SkipParenthesesSafe(emptyParen) = %v, want nil", got)
+	}
+	if got := SkipParenthesesSafe(nestedEmptyParen); got != nil {
+		t.Fatalf("SkipParenthesesSafe(nestedEmptyParen) = %v, want nil", got)
+	}
+}

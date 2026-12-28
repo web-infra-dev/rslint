@@ -3,6 +3,7 @@ package func_name_matching
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -18,215 +19,222 @@ var FuncNameMatchingRule = rule.Rule{
 	Name:   "func-name-matching",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		ecmaVersion := ctx.LanguageOptions.EffectiveECMAVersion()
+		if ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "function") {
+			return nil
+		}
+		return buildListeners(ctx, options)
+	},
+}
 
-		handleVariableDeclarator := func(node *ast.Node) {
-			vd := node.AsVariableDeclaration()
-			if node.Name().Kind != ast.KindIdentifier || vd.Initializer == nil {
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions(options)
+	ecmaVersion := ctx.LanguageOptions.EffectiveECMAVersion()
+
+	handleVariableDeclarator := func(node *ast.Node) {
+		vd := node.AsVariableDeclaration()
+		nameNode := node.Name()
+		if nameNode == nil || nameNode.Kind != ast.KindIdentifier || vd.Initializer == nil {
+			return
+		}
+		init := utils.SkipParenthesesSafe(vd.Initializer)
+		if init == nil || init.Kind != ast.KindFunctionExpression {
+			return
+		}
+		fnNameNode := init.Name()
+		if fnNameNode == nil || fnNameNode.Kind != ast.KindIdentifier {
+			return
+		}
+		varName := nameNode.AsIdentifier().Text
+		funcName := fnNameNode.AsIdentifier().Text
+		if shouldWarn(opts, varName, funcName) {
+			reportMismatch(ctx, opts, node, varName, funcName, false)
+		}
+	}
+
+	handleAssignment := func(node *ast.Node) {
+		be := node.AsBinaryExpression()
+		if be.OperatorToken == nil || !ast.IsAssignmentOperator(be.OperatorToken.Kind) {
+			return
+		}
+
+		// NOTE: ESTree has no parenthesized-expression node, so
+		// `foo = (function bar() {})` already sees a bare
+		// FunctionExpression on the right upstream; tsgo keeps the
+		// wrapper explicit and needs the unwrap.
+		right := utils.SkipParenthesesSafe(be.Right)
+		if right == nil || right.Kind != ast.KindFunctionExpression {
+			return
+		}
+
+		left := utils.SkipParenthesesSafe(be.Left)
+		if left == nil {
+			return
+		}
+
+		if left.Kind == ast.KindElementAccessExpression {
+			arg := utils.SkipParenthesesSafe(left.AsElementAccessExpression().ArgumentExpression)
+			if arg == nil || !isEstreeLiteralKind(arg.Kind) {
 				return
-			}
-			init := ast.SkipParentheses(vd.Initializer)
-			if init.Kind != ast.KindFunctionExpression {
-				return
-			}
-			fnNameNode := init.Name()
-			if fnNameNode == nil {
-				return
-			}
-			varName := node.Name().AsIdentifier().Text
-			funcName := fnNameNode.AsIdentifier().Text
-			if shouldWarn(opts, varName, funcName) {
-				reportMismatch(ctx, opts, node, varName, funcName, false)
 			}
 		}
 
-		handleAssignment := func(node *ast.Node) {
-			be := node.AsBinaryExpression()
-			if !ast.IsAssignmentOperator(be.OperatorToken.Kind) {
-				return
-			}
-
-			// NOTE: ESTree has no parenthesized-expression node, so
-			// `foo = (function bar() {})` already sees a bare
-			// FunctionExpression on the right upstream; tsgo keeps the
-			// wrapper explicit and needs the unwrap.
-			right := ast.SkipParentheses(be.Right)
-			if right.Kind != ast.KindFunctionExpression {
-				return
-			}
-
-			left := ast.SkipParentheses(be.Left)
-			if left == nil {
-				return
-			}
-
-			if left.Kind == ast.KindElementAccessExpression {
-				arg := ast.SkipParentheses(left.AsElementAccessExpression().ArgumentExpression)
-				if arg == nil || !isEstreeLiteralKind(arg.Kind) {
-					return
-				}
-			}
-
-			if !opts.includeCommonJSModuleExports && utils.IsSpecificMemberAccess(left, "module", "exports") {
-				return
-			}
-
-			if left.Kind != ast.KindIdentifier &&
-				left.Kind != ast.KindPropertyAccessExpression &&
-				left.Kind != ast.KindElementAccessExpression {
-				return
-			}
-
-			isProp := left.Kind == ast.KindPropertyAccessExpression || left.Kind == ast.KindElementAccessExpression
-
-			var name string
-			switch left.Kind {
-			case ast.KindPropertyAccessExpression:
-				name, _ = utils.GetStaticPropertyName(left.AsPropertyAccessExpression().Name())
-			case ast.KindElementAccessExpression:
-				arg := ast.SkipParentheses(left.AsElementAccessExpression().ArgumentExpression)
-				name = staticLiteralText(arg)
-			default: // ast.KindIdentifier
-				name = left.AsIdentifier().Text
-			}
-			if name == "" {
-				return
-			}
-
-			fnNameNode := right.Name()
-			if fnNameNode == nil {
-				return
-			}
-			funcName := fnNameNode.AsIdentifier().Text
-
-			// NOTE: unlike the Property/PropertyDefinition listener below,
-			// upstream calls its identifier-shape check here without an
-			// ecmaVersion argument, which its helper treats as ES5
-			// regardless of the file's configured language version.
-			if !isIdentifierName(name, 5) {
-				return
-			}
-			if shouldWarn(opts, name, funcName) {
-				reportMismatch(ctx, opts, node, name, funcName, isProp)
-			}
+		if !opts.includeCommonJSModuleExports && utils.IsSpecificMemberAccess(left, "module", "exports") {
+			return
 		}
 
-		handlePropertyLike := func(node *ast.Node) {
-			var rawInit *ast.Node
-			switch node.Kind {
-			case ast.KindPropertyAssignment:
-				rawInit = node.AsPropertyAssignment().Initializer
-			case ast.KindPropertyDeclaration:
-				// NOTE: an auto-accessor field is an AccessorProperty in
-				// ESTree, which upstream's `Property, PropertyDefinition[value]`
-				// selector never visits; tsgo models it as a property
-				// declaration carrying an `accessor` modifier.
-				if ast.HasSyntacticModifier(node, ast.ModifierFlagsAccessor) {
-					return
-				}
-				rawInit = node.AsPropertyDeclaration().Initializer
-			default:
-				return
-			}
-			if rawInit == nil {
-				return
-			}
-			init := ast.SkipParentheses(rawInit)
-			if init.Kind != ast.KindFunctionExpression {
-				return
-			}
-			fnNameNode := init.Name()
-			if fnNameNode == nil {
-				return
-			}
-			functionName := fnNameNode.AsIdentifier().Text
+		if left.Kind != ast.KindIdentifier &&
+			left.Kind != ast.KindPropertyAccessExpression &&
+			left.Kind != ast.KindElementAccessExpression {
+			return
+		}
 
-			keyNode := node.Name()
+		isProp := left.Kind == ast.KindPropertyAccessExpression || left.Kind == ast.KindElementAccessExpression
 
-			if keyNode.Kind == ast.KindIdentifier {
-				propertyName := keyNode.AsIdentifier().Text
+		var name string
+		switch left.Kind {
+		case ast.KindPropertyAccessExpression:
+			name, _ = utils.GetStaticPropertyName(left.AsPropertyAccessExpression().Name())
+		case ast.KindElementAccessExpression:
+			arg := utils.SkipParenthesesSafe(left.AsElementAccessExpression().ArgumentExpression)
+			name = staticLiteralText(arg)
+		default: // ast.KindIdentifier
+			name = left.AsIdentifier().Text
+		}
+		if name == "" {
+			return
+		}
 
-				if opts.considerPropertyDescriptor && propertyName == "value" &&
-					node.Parent != nil && node.Parent.Kind == ast.KindObjectLiteralExpression {
-					switch {
-					case isPropertyCall(nthEstreeAncestor(node, 2), "Object", "defineProperty"),
-						isPropertyCall(nthEstreeAncestor(node, 2), "Reflect", "defineProperty"):
-						call := nthEstreeAncestor(node, 2).AsCallExpression()
-						if call.Arguments != nil && len(call.Arguments.Nodes) > 1 {
-							propArg := ast.SkipParentheses(call.Arguments.Nodes[1])
-							if propArg != nil && propArg.Kind == ast.KindStringLiteral {
-								propValue := propArg.AsStringLiteral().Text
-								if shouldWarn(opts, propValue, functionName) {
-									reportMismatch(ctx, opts, node, propValue, functionName, true)
-								}
+		fnNameNode := right.Name()
+		if fnNameNode == nil || fnNameNode.Kind != ast.KindIdentifier {
+			return
+		}
+		funcName := fnNameNode.AsIdentifier().Text
+
+		// NOTE: unlike the Property/PropertyDefinition listener below,
+		// upstream calls its identifier-shape check here without an
+		// ecmaVersion argument, which its helper treats as ES5
+		// regardless of the file's configured language version.
+		if !isIdentifierName(name, 5) {
+			return
+		}
+		if shouldWarn(opts, name, funcName) {
+			reportMismatch(ctx, opts, node, name, funcName, isProp)
+		}
+	}
+
+	handlePropertyLike := func(node *ast.Node) {
+		var rawInit *ast.Node
+		switch node.Kind {
+		case ast.KindPropertyAssignment:
+			rawInit = node.AsPropertyAssignment().Initializer
+		case ast.KindPropertyDeclaration:
+			// NOTE: an auto-accessor field is an AccessorProperty in
+			// ESTree, which upstream's `Property, PropertyDefinition[value]`
+			// selector never visits; tsgo models it as a property
+			// declaration carrying an `accessor` modifier.
+			if ast.HasSyntacticModifier(node, ast.ModifierFlagsAccessor) {
+				return
+			}
+			rawInit = node.AsPropertyDeclaration().Initializer
+		default:
+			return
+		}
+		init := utils.SkipParenthesesSafe(rawInit)
+		if init == nil || init.Kind != ast.KindFunctionExpression {
+			return
+		}
+		fnNameNode := init.Name()
+		if fnNameNode == nil || fnNameNode.Kind != ast.KindIdentifier {
+			return
+		}
+		functionName := fnNameNode.AsIdentifier().Text
+
+		keyNode := node.Name()
+		if keyNode == nil {
+			return
+		}
+
+		if keyNode.Kind == ast.KindIdentifier {
+			propertyName := keyNode.AsIdentifier().Text
+
+			if opts.considerPropertyDescriptor && propertyName == "value" &&
+				node.Parent != nil && node.Parent.Kind == ast.KindObjectLiteralExpression {
+				switch {
+				case isPropertyCall(nthEstreeAncestor(node, 2), "Object", "defineProperty"),
+					isPropertyCall(nthEstreeAncestor(node, 2), "Reflect", "defineProperty"):
+					call := nthEstreeAncestor(node, 2).AsCallExpression()
+					if call.Arguments != nil && len(call.Arguments.Nodes) > 1 {
+						propArg := utils.SkipParenthesesSafe(call.Arguments.Nodes[1])
+						if propArg != nil && propArg.Kind == ast.KindStringLiteral {
+							propValue := propArg.AsStringLiteral().Text
+							if shouldWarn(opts, propValue, functionName) {
+								reportMismatch(ctx, opts, node, propValue, functionName, true)
 							}
-						}
-					case isPropertyCall(nthEstreeAncestor(node, 4), "Object", "defineProperties"),
-						isPropertyCall(nthEstreeAncestor(node, 4), "Object", "create"):
-						// The key this branch compares belongs to the
-						// descriptor map's own entry, so it only exists when
-						// the descriptor object sits in a property assignment.
-						// Other shapes — an array literal, a class field —
-						// reach the call at the same depth and are compared on
-						// their own key like any other property.
-						//
-						// Divergence: upstream reads that key's `name` even
-						// when it is a string or numeric literal, yielding
-						// `undefined` and a report naming it; the port compares
-						// identifier keys only and stays silent on the rest.
-						// Computed keys are skipped by both.
-						outerProp := nthEstreeAncestor(node, 2)
-						if outerProp != nil && outerProp.Kind == ast.KindPropertyAssignment {
-							if outerKey := outerProp.Name(); outerKey != nil && outerKey.Kind == ast.KindIdentifier {
-								outerName := outerKey.AsIdentifier().Text
-								if shouldWarn(opts, outerName, functionName) {
-									reportMismatch(ctx, opts, node, outerName, functionName, true)
-								}
-							}
-						} else if shouldWarn(opts, propertyName, functionName) {
-							reportMismatch(ctx, opts, node, propertyName, functionName, true)
-						}
-					default:
-						if shouldWarn(opts, propertyName, functionName) {
-							reportMismatch(ctx, opts, node, propertyName, functionName, true)
 						}
 					}
-					return
-				}
-
-				if shouldWarn(opts, propertyName, functionName) {
-					reportMismatch(ctx, opts, node, propertyName, functionName, true)
+				case isPropertyCall(nthEstreeAncestor(node, 4), "Object", "defineProperties"),
+					isPropertyCall(nthEstreeAncestor(node, 4), "Object", "create"):
+					// The key this branch compares belongs to the
+					// descriptor map's own entry, so it only exists when
+					// the descriptor object sits in a property assignment.
+					// Other shapes — an array literal, a class field —
+					// reach the call at the same depth and are compared on
+					// their own key like any other property.
+					//
+					// Divergence: upstream reads that key's `name` even
+					// when it is a string or numeric literal, yielding
+					// `undefined` and a report naming it; the port compares
+					// identifier keys only and stays silent on the rest.
+					// Computed keys are skipped by both.
+					outerProp := nthEstreeAncestor(node, 2)
+					if outerProp != nil && outerProp.Kind == ast.KindPropertyAssignment {
+						if outerKey := outerProp.Name(); outerKey != nil && outerKey.Kind == ast.KindIdentifier {
+							outerName := outerKey.AsIdentifier().Text
+							if shouldWarn(opts, outerName, functionName) {
+								reportMismatch(ctx, opts, node, outerName, functionName, true)
+							}
+						}
+					} else if shouldWarn(opts, propertyName, functionName) {
+						reportMismatch(ctx, opts, node, propertyName, functionName, true)
+					}
+				default:
+					if shouldWarn(opts, propertyName, functionName) {
+						reportMismatch(ctx, opts, node, propertyName, functionName, true)
+					}
 				}
 				return
 			}
 
-			if keyNode.Kind == ast.KindStringLiteral {
-				keyValue := keyNode.AsStringLiteral().Text
+			if shouldWarn(opts, propertyName, functionName) {
+				reportMismatch(ctx, opts, node, propertyName, functionName, true)
+			}
+			return
+		}
+
+		if keyNode.Kind == ast.KindStringLiteral {
+			keyValue := keyNode.AsStringLiteral().Text
+			if isIdentifierName(keyValue, ecmaVersion) && shouldWarn(opts, keyValue, functionName) {
+				reportMismatch(ctx, opts, node, keyValue, functionName, true)
+			}
+			return
+		}
+
+		if keyNode.Kind == ast.KindComputedPropertyName {
+			if inner := utils.SkipParenthesesSafe(keyNode.AsComputedPropertyName().Expression); inner != nil && inner.Kind == ast.KindStringLiteral {
+				keyValue := inner.AsStringLiteral().Text
 				if isIdentifierName(keyValue, ecmaVersion) && shouldWarn(opts, keyValue, functionName) {
 					reportMismatch(ctx, opts, node, keyValue, functionName, true)
 				}
-				return
-			}
-
-			if keyNode.Kind == ast.KindComputedPropertyName {
-				inner := ast.SkipParentheses(keyNode.AsComputedPropertyName().Expression)
-				if inner != nil && inner.Kind == ast.KindStringLiteral {
-					keyValue := inner.AsStringLiteral().Text
-					if isIdentifierName(keyValue, ecmaVersion) && shouldWarn(opts, keyValue, functionName) {
-						reportMismatch(ctx, opts, node, keyValue, functionName, true)
-					}
-				}
 			}
 		}
+	}
 
-		return rule.RuleListeners{
-			ast.KindVariableDeclaration: handleVariableDeclarator,
-			ast.KindBinaryExpression:    handleAssignment,
-			ast.KindPropertyAssignment:  handlePropertyLike,
-			ast.KindPropertyDeclaration: handlePropertyLike,
-		}
-	},
+	return rule.RuleListeners{
+		ast.KindVariableDeclaration: handleVariableDeclarator,
+		ast.KindBinaryExpression:    handleAssignment,
+		ast.KindPropertyAssignment:  handlePropertyLike,
+		ast.KindPropertyDeclaration: handlePropertyLike,
+	}
 }
 
 type funcNameMatchingOptions struct {

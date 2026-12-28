@@ -2562,7 +2562,7 @@ func GetESTreeBindingIdentifierRange(sourceFile *ast.SourceFile, identifier *ast
 		if declaration.ExclamationToken != nil && declaration.ExclamationToken.End() > end {
 			end = declaration.ExclamationToken.End()
 		}
-		if declaration.Type != nil && declaration.Type.End() > end {
+		if declaration.Type != nil && !IsJSDocCommentSyntax(declaration.Type) && declaration.Type.End() > end {
 			end = declaration.Type.End()
 		}
 
@@ -2571,15 +2571,40 @@ func GetESTreeBindingIdentifierRange(sourceFile *ast.SourceFile, identifier *ast
 		if parameter == nil || parameter.Name() != identifier || parameter.DotDotDotToken != nil {
 			return textRange
 		}
-		if parameter.QuestionToken != nil && parameter.QuestionToken.End() > end {
+		if parameter.QuestionToken != nil && !IsJSDocCommentSyntax(parameter.QuestionToken) && parameter.QuestionToken.End() > end {
 			end = parameter.QuestionToken.End()
 		}
-		if parameter.Type != nil && parameter.Type.End() > end {
+		if parameter.Type != nil && !IsJSDocCommentSyntax(parameter.Type) && parameter.Type.End() > end {
 			end = parameter.Type.End()
 		}
 	}
 
 	return core.NewTextRange(textRange.Pos(), end)
+}
+
+// ConstructorKeywordRange returns the source range of the `constructor` keyword
+// token in a ConstructorDeclaration (skipping any leading modifiers, decorators,
+// and trivia). It returns false for non-keyword constructor names such as
+// string-literal (`"constructor"() {}`) or computed (`["constructor"]() {}`)
+// declarations, which ESTree does not represent as an Identifier key.
+func ConstructorKeywordRange(sourceFile *ast.SourceFile, node *ast.Node) (core.TextRange, bool) {
+	if sourceFile == nil || node == nil || node.Kind != ast.KindConstructor {
+		return core.TextRange{}, false
+	}
+	start := node.Pos()
+	for _, modifier := range node.ModifierNodes() {
+		if !IsJSDocCommentSyntax(modifier) && modifier.End() > start {
+			start = modifier.End()
+		}
+	}
+	if start < 0 || start >= node.End() || node.End() > len(sourceFile.Text()) {
+		return core.TextRange{}, false
+	}
+	s := scanner.GetScannerForSourceFile(sourceFile, start)
+	if s.Token() != ast.KindConstructorKeyword || s.TokenEnd() > node.End() {
+		return core.TextRange{}, false
+	}
+	return core.NewTextRange(s.TokenStart(), s.TokenEnd()), true
 }
 
 // ForEachVariableDeclarationBinding visits every identifier bound by a

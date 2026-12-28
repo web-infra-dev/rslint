@@ -19,82 +19,125 @@ var schemaJSON []byte
 
 // https://eslint.org/docs/latest/rules/id-denylist
 
-func parseOptions(options []any) map[string]struct{} {
+const maxPreFilterNames = 8
+
+type parsedOptions struct {
+	denyList          map[string]struct{}
+	names             []string
+	hasConstructor    bool
+	hasImportTypeAttr bool
+}
+
+func parseOptions(options []any) parsedOptions {
 	denyList := make(map[string]struct{}, len(options))
 	for _, option := range options {
 		if name, ok := option.(string); ok {
 			denyList[name] = struct{}{}
 		}
 	}
-	return denyList
+	var names []string
+	if len(denyList) > 0 && len(denyList) <= maxPreFilterNames {
+		names = make([]string, 0, len(denyList))
+		for name := range denyList {
+			names = append(names, name)
+		}
+	}
+	_, hasConstructor := denyList["constructor"]
+	_, hasWith := denyList["with"]
+	_, hasAssert := denyList["assert"]
+	return parsedOptions{
+		denyList:          denyList,
+		names:             names,
+		hasConstructor:    hasConstructor,
+		hasImportTypeAttr: hasWith || hasAssert,
+	}
+}
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
 }
 
 var IdDenylistRule = rule.Rule{
 	Name:   "id-denylist",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		denyList := parseOptions(options)
-		if len(denyList) == 0 {
-			return rule.RuleListeners{}
+		opts := getOptions(ctx, options)
+		if len(opts.denyList) == 0 {
+			return nil
 		}
-		check := func(node *ast.Node) {
-			name := node.Text()
-			isPrivate := node.Kind == ast.KindPrivateIdentifier
-			if isPrivate {
-				// A tsgo PrivateIdentifier carries the `#` in its text, while
-				// the denied name is written without it.
-				name = strings.TrimPrefix(name, "#")
+		if len(opts.names) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.names...) {
+			return nil
+		}
+		return buildListeners(ctx, opts)
+	},
+}
+
+func buildListeners(ctx rule.RuleContext, opts parsedOptions) rule.RuleListeners {
+	denyList := opts.denyList
+	check := func(node *ast.Node) {
+		name := node.Text()
+		isPrivate := node.Kind == ast.KindPrivateIdentifier
+		if isPrivate {
+			// A tsgo PrivateIdentifier carries the `#` in its text, while
+			// the denied name is written without it.
+			name = strings.TrimPrefix(name, "#")
+		}
+		if _, restricted := denyList[name]; !restricted {
+			return
+		}
+		if !shouldCheck(ctx, node) {
+			return
+		}
+		if isPrivate {
+			ctx.ReportNode(node, rule.RuleMessage{
+				Id:          "restrictedPrivate",
+				Description: fmt.Sprintf("Identifier '#%s' is restricted.", name),
+			})
+			return
+		}
+		ctx.ReportRange(utils.GetESTreeBindingIdentifierRange(ctx.SourceFile, node), rule.RuleMessage{
+			Id:          "restricted",
+			Description: fmt.Sprintf("Identifier '%s' is restricted.", name),
+		})
+	}
+
+	listeners := rule.RuleListeners{
+		ast.KindIdentifier:        check,
+		ast.KindPrivateIdentifier: check,
+	}
+	if opts.hasImportTypeAttr {
+		listeners[ast.KindImportType] = func(node *ast.Node) {
+			name, nameRange, ok := importTypeAttributeKeywordRange(ctx.SourceFile, node)
+			if !ok {
+				return
 			}
 			if _, restricted := denyList[name]; !restricted {
 				return
 			}
-			if !shouldCheck(ctx, node) {
-				return
-			}
-			if isPrivate {
-				ctx.ReportNode(node, rule.RuleMessage{
-					Id:          "restrictedPrivate",
-					Description: fmt.Sprintf("Identifier '#%s' is restricted.", name),
-				})
-				return
-			}
-			ctx.ReportRange(identifierReportRange(ctx.SourceFile, node), rule.RuleMessage{
+			ctx.ReportRange(nameRange, rule.RuleMessage{
 				Id:          "restricted",
 				Description: fmt.Sprintf("Identifier '%s' is restricted.", name),
 			})
 		}
-
-		return rule.RuleListeners{
-			ast.KindIdentifier:        check,
-			ast.KindPrivateIdentifier: check,
-			ast.KindImportType: func(node *ast.Node) {
-				name, nameRange, ok := importTypeAttributeKeywordRange(ctx.SourceFile, node)
-				if !ok {
-					return
-				}
-				if _, restricted := denyList[name]; !restricted {
-					return
-				}
-				ctx.ReportRange(nameRange, rule.RuleMessage{
-					Id:          "restricted",
-					Description: fmt.Sprintf("Identifier '%s' is restricted.", name),
-				})
-			},
-			ast.KindConstructor: func(node *ast.Node) {
-				if _, restricted := denyList["constructor"]; !restricted {
-					return
-				}
-				nameRange, ok := constructorNameRange(ctx.SourceFile, node)
-				if !ok {
-					return
-				}
-				ctx.ReportRange(nameRange, rule.RuleMessage{
-					Id:          "restricted",
-					Description: "Identifier 'constructor' is restricted.",
-				})
-			},
+	}
+	if opts.hasConstructor {
+		listeners[ast.KindConstructor] = func(node *ast.Node) {
+			nameRange, ok := utils.ConstructorKeywordRange(ctx.SourceFile, node)
+			if !ok {
+				return
+			}
+			ctx.ReportRange(nameRange, rule.RuleMessage{
+				Id:          "restricted",
+				Description: "Identifier 'constructor' is restricted.",
+			})
 		}
-	},
+	}
+	return listeners
 }
 
 // importTypeAttributeKeywordRange restores the outer `with`/`assert` key of
@@ -139,56 +182,6 @@ func importTypeAttributeKeywordRange(
 		s.Scan()
 	}
 	return "", core.TextRange{}, false
-}
-
-// identifierReportRange matches the Identifier range typescript-eslint gives
-// core rules. A simple variable or non-rest parameter name owns its optional
-// marker and direct type annotation in ESTree; binding-pattern children and
-// rest identifiers do not. Initializers remain outside the reported range.
-func identifierReportRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
-	textRange := utils.TrimNodeTextRange(sourceFile, node)
-	parent := node.Parent
-	if parent == nil || parent.Name() != node {
-		return textRange
-	}
-
-	var last *ast.Node
-	switch parent.Kind {
-	case ast.KindVariableDeclaration:
-		last = parent.AsVariableDeclaration().Type
-	case ast.KindParameter:
-		parameter := parent.AsParameterDeclaration()
-		if parameter.DotDotDotToken == nil {
-			last = parameter.Type
-			if last == nil {
-				last = parameter.QuestionToken
-			}
-		}
-	}
-	if last != nil && !utils.IsInJSDocSyntax(last) && last.End() > textRange.End() {
-		return textRange.WithEnd(last.End())
-	}
-	return textRange
-}
-
-// constructorNameRange narrows a constructor declaration's modifier-inclusive
-// function head to its keyword, which is the identifier range ESLint reports.
-func constructorNameRange(sourceFile *ast.SourceFile, node *ast.Node) (core.TextRange, bool) {
-	if sourceFile == nil || node == nil {
-		return core.TextRange{}, false
-	}
-	start := node.Pos()
-	if modifiers := node.Modifiers(); modifiers != nil && len(modifiers.Nodes) > 0 {
-		start = modifiers.Nodes[len(modifiers.Nodes)-1].End()
-	}
-	if start < 0 || start >= node.End() || node.End() > len(sourceFile.Text()) {
-		return core.TextRange{}, false
-	}
-	s := scanner.GetScannerForSourceFile(sourceFile, start)
-	if s.Token() != ast.KindConstructorKeyword || s.TokenEnd() > node.End() {
-		return core.TextRange{}, false
-	}
-	return core.NewTextRange(s.TokenStart(), s.TokenEnd()), true
 }
 
 // shouldCheck determines whether a restricted name in this position is
