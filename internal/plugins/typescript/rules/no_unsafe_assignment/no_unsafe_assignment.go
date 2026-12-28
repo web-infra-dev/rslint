@@ -1100,20 +1100,19 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 			},
 
-			rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression): func(node *ast.Node) {
-				for _, node := range node.AsArrayLiteralExpression().Elements.Nodes {
-					if !ast.IsSpreadElement(node) {
-						continue
-					}
+			rule.ListenerOnNotAllowPattern(ast.KindSpreadElement): func(node *ast.Node) {
+				parent := node.Parent
+				if parent == nil || parent.Kind != ast.KindArrayLiteralExpression {
+					return
+				}
 
-					expr := node.Expression()
-					if isSafeNonDestructuringSender(expr) {
-						continue
-					}
-					restType := typeResolver.typeAtLocation(expr)
-					if utils.IsTypeAnyType(restType) || utils.IsTypeAnyArrayType(restType, ctx.TypeChecker) {
-						ctx.ReportNode(node, buildUnsafeArraySpreadMessage(restType))
-					}
+				expr := node.Expression()
+				if isSafeNonDestructuringSender(expr) {
+					return
+				}
+				restType := typeResolver.typeAtLocation(expr)
+				if utils.IsTypeAnyType(restType) || utils.IsTypeAnyArrayType(restType, ctx.TypeChecker) {
+					ctx.ReportNode(node, buildUnsafeArraySpreadMessage(restType))
 				}
 			},
 

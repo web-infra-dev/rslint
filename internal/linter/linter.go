@@ -499,7 +499,8 @@ func runLintRulesInProgramWithAutofix(
 			registeredListeners.run(node.Kind, node)
 
 			switch node.Kind {
-			case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
+			case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
+				ast.KindSpreadElement, ast.KindSpreadAssignment:
 				kind := rule.ListenerOnNotAllowPattern(node.Kind)
 				registeredListeners.run(kind, node)
 				node.ForEachChild(childVisitor)

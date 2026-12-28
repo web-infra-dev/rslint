@@ -61,10 +61,17 @@ type NoUnnecessaryTypeAssertionOptions struct {
 	CheckLiteralConstAssertions bool
 }
 
-func parseOptions(options []any) NoUnnecessaryTypeAssertionOptions {
-	opts := NoUnnecessaryTypeAssertionOptions{
-		TypesToIgnore: []string{},
+func resolveOptions(ctx rule.RuleContext, options []any) NoUnnecessaryTypeAssertionOptions {
+	if len(options) == 0 {
+		return NoUnnecessaryTypeAssertionOptions{}
 	}
+	return rule.CachedByOptions(ctx, options, func() NoUnnecessaryTypeAssertionOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) NoUnnecessaryTypeAssertionOptions {
+	opts := NoUnnecessaryTypeAssertionOptions{}
 	if len(options) == 0 {
 		return opts
 	}
@@ -396,7 +403,7 @@ func assertionShouldSuggestExplicitTypeArguments(ctx rule.RuleContext, expressio
 	return assertionSignatureCouldInferTypeArguments(ctx.TypeChecker, target)
 }
 
-func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) bool {
+func assertionIsGlobalSymbolCall(ctx rule.RuleContext, prog *program.Program, expression *ast.Node) bool {
 	expression = ast.SkipParentheses(expression)
 	if !ast.IsCallExpression(expression) {
 		return false
@@ -411,7 +418,7 @@ func assertionIsGlobalSymbolCall(ctx rule.RuleContext, expression *ast.Node) boo
 		return false
 	}
 	symbol := ctx.TypeChecker.GetSymbolAtLocation(callee)
-	return symbol != nil && typeutil.IsSymbolFromDefaultLibrary(program.FromContext(&ctx), symbol)
+	return symbol != nil && typeutil.IsSymbolFromDefaultLibrary(prog, symbol)
 }
 
 func assertionIsValidUniqueSymbolDeclaration(node *ast.Node) bool {
@@ -1102,14 +1109,14 @@ func assertionHasFixedDeclarationContext(ctx rule.RuleContext, node, value, decl
 // Contextual assignability is only a removal proof at a type boundary. In
 // particular, a contextual callback return type can still participate in the
 // inference of its caller, including through a block-bodied return statement.
-func assertionHasStableContext(ctx rule.RuleContext, node *ast.Node, castIsAny bool) bool {
+func assertionHasStableContext(ctx rule.RuleContext, node *ast.Node, castType *checker.Type, castIsAny bool) bool {
 	original := assertionOriginalExpression(node)
 	if ast.IsTemplateExpression(original) {
 		// A template keeps its type when the receiving context supplies the
 		// same type. The boundary checks below establish its independence.
 		contextual := assertionContextualType(ctx, node)
 		if contextual == nil ||
-			!checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, contextual, ctx.TypeChecker.GetTypeAtLocation(node)) {
+			!checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, contextual, castType) {
 			return false
 		}
 	}
@@ -1216,7 +1223,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
+		prog := program.FromContext(&ctx)
 
 		sourceText := ctx.SourceFile.Text()
 		// Match TrimNodeTextRange's scanner setup while sharing the scanner
@@ -1322,7 +1330,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			return fixes
 		}
 
-		compilerOptions := program.FromContext(&ctx).Options()
+		compilerOptions := prog.Options()
 		isStrictNullChecks := utils.IsStrictCompilerOptionEnabled(
 			compilerOptions,
 			compilerOptions.StrictNullChecks,
@@ -1499,11 +1507,47 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			// the assertion is removed.
 			if utils.IsTypeFlagSet(uncast, checker.TypeFlagsESSymbol) &&
 				assertionIsValidUniqueSymbolDeclaration(node) &&
-				assertionIsGlobalSymbolCall(ctx, expression) {
+				assertionIsGlobalSymbolCall(ctx, prog, expression) {
 				return false
 			}
 			if uncast == cast {
 				return true
+			}
+
+			// Fast-reject clearly distinct types before expensive type-graph
+			// walks (`assertionTypeContainsAny`, `assertionTypeContainsTypeVariable`).
+			if cast.IsIntersection() && !uncast.IsIntersection() {
+				castParts := cast.Types()
+				if !utils.IsTypeParameter(uncast) || len(castParts) != 2 {
+					return false
+				}
+				var otherPart *checker.Type
+				if castParts[0] == uncast {
+					otherPart = castParts[1]
+				} else if castParts[1] == uncast {
+					otherPart = castParts[0]
+				}
+				if otherPart == nil || !assertionIsEmptyObjectType(ctx.TypeChecker, otherPart) ||
+					assertionTypeContainsTypeVariable(ctx.TypeChecker, otherPart) {
+					return false
+				}
+				constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, uncast)
+				if constraint == nil || utils.IsNullableType(constraint) {
+					return false
+				}
+			} else {
+				if !assertionHasSameTypeArguments(ctx.TypeChecker, uncast, cast) {
+					return false
+				}
+				if compilerOptions.ExactOptionalPropertyTypes.IsTrue() &&
+					getUnionTypeFlags(uncast)&checker.TypeFlagsUndefined != 0 &&
+					getUnionTypeFlags(cast)&checker.TypeFlagsUndefined != 0 {
+					if !areUnionPartsEquivalentIgnoringUndefined(uncast, cast) {
+						return false
+					}
+				} else if !checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, uncast, cast) {
+					return false
+				}
 			}
 
 			if ast.SkipTypeParentheses(node.Type()).Kind == ast.KindIntersectionType && assertionTypeContainsTypeVariable(ctx.TypeChecker, cast) {
@@ -1534,36 +1578,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			if cast.IsIntersection() && !uncast.IsIntersection() {
-				castParts := cast.Types()
-				if utils.IsTypeParameter(uncast) && len(castParts) == 2 {
-					var otherPart *checker.Type
-					if castParts[0] == uncast {
-						otherPart = castParts[1]
-					} else if castParts[1] == uncast {
-						otherPart = castParts[0]
-					}
-					if otherPart != nil && assertionIsEmptyObjectType(ctx.TypeChecker, otherPart) &&
-						!assertionTypeContainsTypeVariable(ctx.TypeChecker, otherPart) {
-						constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, uncast)
-						if constraint != nil && !utils.IsNullableType(constraint) {
-							return true
-						}
-					}
-				}
-				return false
-			}
-
-			if !assertionHasSameTypeArguments(ctx.TypeChecker, uncast, cast) {
-				return false
-			}
-			if getUnionTypeFlags(uncast)&checker.TypeFlagsUndefined != 0 &&
-				getUnionTypeFlags(cast)&checker.TypeFlagsUndefined != 0 &&
-				compilerOptions.ExactOptionalPropertyTypes.IsTrue() {
-				return areUnionPartsEquivalentIgnoringUndefined(uncast, cast)
-			}
-
-			return checker.Checker_isTypeIdenticalTo(ctx.TypeChecker, uncast, cast)
+			return true
 		}
 
 		getUncastType := func(node *ast.Node) *checker.Type {
@@ -1640,12 +1655,12 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				if isTypeUnchanged(node, retainedExpression, retainedType, castType) && !utils.IsTypeAnyType(castType) &&
 					canRemove(retainedExpression, retainedType, true) {
 					msg = buildUnnecessaryAssertionMessage()
-				} else if contextualType != nil && !assertionTypeContainsAny(ctx.TypeChecker, retainedType) &&
-					!assertionTypeContainsAny(ctx.TypeChecker, contextualType) {
-					if checker.Checker_isTypeAssignableTo(ctx.TypeChecker, retainedType, contextualType) &&
-						canRemove(retainedExpression, retainedType, false) {
-						msg = buildContextuallyUnnecessaryMessage()
-					}
+				} else if contextualType != nil &&
+					checker.Checker_isTypeAssignableTo(ctx.TypeChecker, retainedType, contextualType) &&
+					!assertionTypeContainsAny(ctx.TypeChecker, retainedType) &&
+					!assertionTypeContainsAny(ctx.TypeChecker, contextualType) &&
+					canRemove(retainedExpression, retainedType, false) {
+					msg = buildContextuallyUnnecessaryMessage()
 				}
 				if msg.Id == "" {
 					return
@@ -1675,29 +1690,31 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			parent := semanticNode.Parent
 			castIsAny := utils.IsTypeFlagSet(castType, checker.TypeFlagsAny)
 			var contextualType *checker.Type
-			if assertionHasStableContext(ctx, node, castIsAny) {
+			if assertionHasStableContext(ctx, node, castType, castIsAny) {
 				contextualType = assertionContextualType(ctx, node)
 			}
-			if contextualType != nil {
-				contextualTypeIsAny := utils.IsTypeAnyType(contextualType)
-				_, isCallArgument := assertionArgumentIndex(parent, node)
-				anyInvolvedInContextualCheck := !assertionTypeContainsAny(ctx.TypeChecker, contextualType)
-				if contextualTypeIsAny {
-					anyInvolvedInContextualCheck = isCallArgument && !assertionTypeContainsAny(ctx.TypeChecker, castType)
-				}
-
+			if contextualType != nil && !typeAnnotationIsConstAssertion {
 				originalExpression := ast.SkipParentheses(expression)
 				isNullishLiteralToUnion := castType.IsUnion() && (originalExpression.Kind == ast.KindNullKeyword ||
 					(ast.IsIdentifier(originalExpression) && originalExpression.Text() == "undefined"))
-				if !typeAnnotationIsConstAssertion &&
-					!assertionTypeContainsAny(ctx.TypeChecker, uncastType) &&
-					anyInvolvedInContextualCheck &&
-					!assertionHasPhantomTypeArgumentMismatch(ctx, node, uncastType, contextualType) &&
-					(castIsAny || !assertionGenericsMismatch(ctx, uncastType, contextualType)) &&
-					(contextualTypeIsAny || checker.Checker_isTypeAssignableTo(ctx.TypeChecker, uncastType, contextualType)) &&
-					!isNullishLiteralToUnion && canRemove(expression, uncastType, false) {
-					reportAssertion(buildContextuallyUnnecessaryMessage())
-					return
+				contextualTypeIsAny := utils.IsTypeAnyType(contextualType)
+				if !isNullishLiteralToUnion &&
+					(contextualTypeIsAny || checker.Checker_isTypeAssignableTo(ctx.TypeChecker, uncastType, contextualType)) {
+					anyInvolvedInContextualCheck := false
+					if contextualTypeIsAny {
+						_, isCallArgument := assertionArgumentIndex(parent, node)
+						anyInvolvedInContextualCheck = isCallArgument && !assertionTypeContainsAny(ctx.TypeChecker, castType)
+					} else {
+						anyInvolvedInContextualCheck = !assertionTypeContainsAny(ctx.TypeChecker, contextualType)
+					}
+					if anyInvolvedInContextualCheck &&
+						!assertionTypeContainsAny(ctx.TypeChecker, uncastType) &&
+						!assertionHasPhantomTypeArgumentMismatch(ctx, node, uncastType, contextualType) &&
+						(castIsAny || !assertionGenericsMismatch(ctx, uncastType, contextualType)) &&
+						canRemove(expression, uncastType, false) {
+						reportAssertion(buildContextuallyUnnecessaryMessage())
+						return
+					}
 				}
 			}
 			reportDoubleAssertionIfUnnecessary(contextualType)
@@ -1747,10 +1764,16 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				constrainedType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, expression)
 				actualType := ctx.TypeChecker.GetTypeAtLocation(expression)
-				constrainedTypeIsNullable := utils.IsNullableType(constrainedType)
+				constrainedType := actualType
+				if constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, actualType); constraint != nil {
+					constrainedType = constraint
+				}
 				actualTypeIsNullable := utils.IsNullableType(actualType)
+				constrainedTypeIsNullable := actualTypeIsNullable
+				if constrainedType != actualType {
+					constrainedTypeIsNullable = utils.IsNullableType(constrainedType)
+				}
 
 				if !constrainedTypeIsNullable && !actualTypeIsNullable {
 					if ast.IsIdentifier(expression) {
