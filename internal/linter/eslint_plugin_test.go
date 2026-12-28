@@ -577,21 +577,62 @@ func TestDispatchEslintPlugin_MissingResultNoPanic(t *testing.T) {
 }
 
 func TestTextSourceFile_LineMap(t *testing.T) {
-	text := "a\nbb\nccc"
+	text := "a\nbb\r\nccc\u2028dddd\u2029eeee"
 	tsf := newTextSourceFile(text)
 	if tsf.Text() != text {
 		t.Errorf("Text() mismatch")
 	}
-	got := tsf.ECMALineMap()
 	want := core.ComputeECMALineStarts(text)
-	if len(got) != len(want) {
-		t.Fatalf("line map length: got %d want %d", len(got), len(want))
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := tsf.ECMALineMap()
+			if !slices.Equal(got, want) {
+				t.Errorf("line map = %v, want %v", got, want)
+			}
+		}()
 	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("line map[%d]: got %d want %d", i, got[i], want[i])
-		}
+	wg.Wait()
+}
+
+func TestDiagnosticTextSource_ReusesSourceFileLineMap(t *testing.T) {
+	text := "const a = 1;\nconst b = 2;\r\nconst c = 3;\n"
+	sf := pluginSyntax("/reuse.ts", text)
+	want := sf.ECMALineMap()
+
+	projected := diagnosticTextSource(sf)
+	if projected == sf {
+		t.Fatal("diagnosticTextSource did not detach *ast.SourceFile")
 	}
+	if projected.Text() != text {
+		t.Fatalf("projected.Text() = %q, want %q", projected.Text(), text)
+	}
+	got := projected.ECMALineMap()
+	if !slices.Equal(got, want) {
+		t.Fatalf("projected.ECMALineMap() = %v, want %v", got, want)
+	}
+	if len(want) > 0 && &got[0] != &want[0] {
+		t.Fatal("diagnosticTextSource recomputed line map instead of reusing *ast.SourceFile backing slice")
+	}
+
+	// Concurrent calls must stay race-free and share the same projection.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			again := diagnosticTextSource(sf)
+			if again != projected {
+				t.Errorf("concurrent diagnosticTextSource returned distinct projection")
+			}
+			if !slices.Equal(again.ECMALineMap(), want) {
+				t.Errorf("concurrent ECMALineMap mismatch")
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 // TestEslintPluginSourceFile pins the rebuild-frame selection: CLI reuses the

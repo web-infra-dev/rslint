@@ -12,13 +12,22 @@ import (
 // native observations use it to retain source frames independently of Program
 // generations. Position conversion needs only Text() + ECMALineMap().
 type textSourceFile struct {
-	text     string
-	lineOnce sync.Once
-	lineMap  []core.TextPos
+	text       string
+	hasLineMap bool
+	lineOnce   sync.Once
+	lineMap    []core.TextPos
 }
 
 func newTextSourceFile(text string) *textSourceFile {
 	return &textSourceFile{text: text}
+}
+
+func newTextSourceFileWithLineMap(text string, lineMap []core.TextPos) *textSourceFile {
+	return &textSourceFile{
+		text:       text,
+		hasLineMap: lineMap != nil,
+		lineMap:    lineMap,
+	}
 }
 
 // A source owns its text projection, with no reference back to the AST. This
@@ -32,13 +41,19 @@ func diagnosticTextSource(source ast.SourceFileLike) ast.SourceFileLike {
 		return source
 	}
 	return file.GetOrComputeData(diagnosticTextKey, func(file *ast.SourceFile) *textSourceFile {
-		return newTextSourceFile(file.Text())
+		// Reuse the SourceFile's []core.TextPos line map (scalar slice with no
+		// references back to the AST) so position formatting avoids recomputing
+		// ECMALineStarts across detached diagnostic sources.
+		return newTextSourceFileWithLineMap(file.Text(), file.ECMALineMap())
 	})
 }
 
 func (f *textSourceFile) Text() string { return f.text }
 
 func (f *textSourceFile) ECMALineMap() []core.TextPos {
+	if f.hasLineMap {
+		return f.lineMap
+	}
 	f.lineOnce.Do(func() {
 		f.lineMap = core.ComputeECMALineStarts(f.text)
 	})

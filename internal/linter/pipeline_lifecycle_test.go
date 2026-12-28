@@ -327,13 +327,14 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 	var resumeOnce sync.Once
 	unblock := func() { resumeOnce.Do(func() { close(resume) }) }
 	const marker = "native shard failed"
+	secondShardSuffix := fmt.Sprintf("/file-%03d.ts", minCheckerFreeFilesPerLintWorker)
 	run := func(ctx rule.RuleContext) rule.RuleListeners {
 		switch {
 		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-000.ts"):
 			<-waitStarted
 			close(panicTriggered)
 			panic(marker)
-		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-128.ts"):
+		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), secondShardSuffix):
 			close(waitStarted)
 			<-resume
 			if !program.FromContext(&ctx).IsValid() || ctx.SourceFile.Text() != "const value = 1;" {

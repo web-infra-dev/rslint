@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"sync"
@@ -588,5 +589,120 @@ func TestValidateRuleOptionsAcceptsSeverityOnlyAndEmptyOptions(t *testing.T) {
 	})
 	if _, errs := ValidateRuleOptions(config, catalog); len(errs) != 0 {
 		t.Errorf("expected no errors, got: %v", errs)
+	}
+}
+
+func TestValidateRuleOptionsSkipsCompilationWhenAllowsEmptyOptions(t *testing.T) {
+	// Use intentionally uncompilable JSON marked AllowsEmptyOptions to prove
+	// severity-only entries never compile the schema, while options-bearing
+	// entries still compile and validate.
+	noopRun := func(rule.RuleContext, []any) rule.RuleListeners { return nil }
+	deferredSchema := rule.NewSchemaAllowingEmptyOptions([]byte(`not json`))
+	catalog := ruleruntime.NewCatalog(rule.Rule{
+		Name:   "deferred-schema",
+		Schema: deferredSchema,
+		Run:    noopRun,
+	})
+
+	severityOnly := RslintConfig{
+		{Rules: Rules{"deferred-schema": "error"}},
+		{Rules: Rules{"deferred-schema": []any{"warn"}}},
+	}
+	normalized, errs := ValidateRuleOptions(severityOnly, catalog)
+	if len(errs) != 0 {
+		t.Fatalf("severity-only entry with AllowsEmptyOptions compiled schema unexpectedly: %v", errs)
+	}
+	if normalized[0].Rules["deferred-schema"] != "error" {
+		t.Fatalf("entry 0 = %#v, want \"error\"", normalized[0].Rules["deferred-schema"])
+	}
+	if !reflect.DeepEqual(normalized[1].Rules["deferred-schema"], []any{"warn"}) {
+		t.Fatalf("entry 1 = %#v, want [\"warn\"]", normalized[1].Rules["deferred-schema"])
+	}
+
+	// Passing an option must still trigger schema compilation and validation.
+	withOptions := configWithRules(Rules{
+		"deferred-schema": []any{"error", map[string]any{"flag": true}},
+	})
+	if _, errs := ValidateRuleOptions(withOptions, catalog); len(errs) != 1 {
+		t.Fatalf("options-bearing entry did not compile schema: errs=%v", errs)
+	}
+}
+
+func TestValidateResolvedRuleOptionsDeduplicatesAcrossOwnersWithoutAliasing(t *testing.T) {
+	catalog := newDefaultsOptionsTestCatalog()
+	sharedNested := map[string]any{}
+	configsByOwner := map[string]RslintConfig{
+		"/repo/pkg-a": configWithRules(Rules{
+			"with-nested-defaults": []any{"error", map[string]any{"nested": sharedNested}},
+			"with-defaults":        []any{"error", map[string]any{"strict": "invalid"}},
+		}),
+		"/repo/pkg-b": configWithRules(Rules{
+			// Same options, different severity ("warn" vs "error").
+			"with-nested-defaults": []any{"warn", map[string]any{"nested": map[string]any{}}},
+			"with-defaults":        []any{"warn", map[string]any{"strict": "invalid"}},
+		}),
+		"/repo/pkg-c": configWithRules(Rules{
+			// Same options, numeric severity.
+			"with-nested-defaults": []any{2, map[string]any{"nested": map[string]any{}}},
+		}),
+	}
+
+	normalizedByOwner, _, errs := ValidateResolvedRuleOptions(configsByOwner, nil, catalog)
+	if len(errs) != 2 {
+		t.Fatalf("errors = %d, want 2 (one per failing owner): %v", len(errs), errs)
+	}
+	if errs[0].ConfigDirectory != "/repo/pkg-a" || errs[1].ConfigDirectory != "/repo/pkg-b" {
+		t.Fatalf("error owners = (%q, %q), want (/repo/pkg-a, /repo/pkg-b)", errs[0].ConfigDirectory, errs[1].ConfigDirectory)
+	}
+	if len(sharedNested) != 0 {
+		t.Fatalf("input sharedNested was mutated: %#v", sharedNested)
+	}
+
+	// Verify per-owner severity preservation and full alias isolation.
+	aVal := normalizedByOwner["/repo/pkg-a"][0].Rules["with-nested-defaults"].([]any)
+	bVal := normalizedByOwner["/repo/pkg-b"][0].Rules["with-nested-defaults"].([]any)
+	cVal := normalizedByOwner["/repo/pkg-c"][0].Rules["with-nested-defaults"].([]any)
+	if aVal[0] != "error" || bVal[0] != "warn" || cVal[0] != 2 {
+		t.Fatalf("severities = (%#v, %#v, %#v), want (\"error\", \"warn\", 2)", aVal[0], bVal[0], cVal[0])
+	}
+	aNested := aVal[1].(map[string]any)["nested"].(map[string]any)
+	bNested := bVal[1].(map[string]any)["nested"].(map[string]any)
+	cNested := cVal[1].(map[string]any)["nested"].(map[string]any)
+	if aNested["enabled"] != true || bNested["enabled"] != true || cNested["enabled"] != true {
+		t.Fatalf("defaults not filled across owners: a=%#v b=%#v c=%#v", aNested, bNested, cNested)
+	}
+	aNested["enabled"] = false
+	if bNested["enabled"] != true || cNested["enabled"] != true {
+		t.Fatalf("owners aliased cached nested options: b=%#v c=%#v", bNested, cNested)
+	}
+}
+
+func TestCanonicalConfigKeyPreservesTypesAndFallback(t *testing.T) {
+	encode := func(v any) (string, bool) {
+		b, ok := appendCanonicalConfigKey(nil, v)
+		return string(b), ok
+	}
+	intKey, ok1 := encode([]any{1})
+	floatKey, ok2 := encode([]any{float64(1)})
+	numKey, ok3 := encode([]any{json.Number("1")})
+	strKey, ok4 := encode([]any{"1"})
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatal("standard JSON values failed canonical key encoding")
+	}
+	if intKey == floatKey || intKey == numKey || floatKey == numKey || intKey == strKey {
+		t.Fatal("distinct Go value types collided in canonical config key")
+	}
+
+	// Map key ordering must be canonical regardless of insertion order.
+	m1, ok1 := encode(map[string]any{"b": 2, "a": 1})
+	m2, ok2 := encode(map[string]any{"a": 1, "b": 2})
+	if !ok1 || !ok2 || m1 != m2 {
+		t.Fatal("equal maps with different key orders produced different canonical keys")
+	}
+
+	// Non-standard Go types must decline caching gracefully.
+	type custom struct{ x int }
+	if _, ok := encode([]any{custom{x: 1}}); ok {
+		t.Fatal("non-standard Go value unexpectedly marked cacheable")
 	}
 }

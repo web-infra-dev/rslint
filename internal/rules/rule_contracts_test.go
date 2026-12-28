@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rules"
 )
 
@@ -1123,5 +1125,50 @@ func TestVFSAndTsgoPathsNormalized(t *testing.T) {
 	if len(violations) > 0 {
 		sort.Strings(violations)
 		t.Fatalf("unnormalized tsgo/VFS paths (breaks Windows):\n  %s", strings.Join(violations, "\n  "))
+	}
+}
+
+// TestAllRules_SchemaEmptyOptionsContract verifies that every built-in Go rule
+// declares a compilable options schema and that Schema.AllowsEmptyOptions()
+// matches ruleschema.Validate(schema, nil) == nil in both directions.
+func TestAllRules_SchemaEmptyOptionsContract(t *testing.T) {
+	t.Parallel()
+	if !rule.EmptyArraySchema.AllowsEmptyOptions() {
+		t.Fatal("rule.EmptyArraySchema.AllowsEmptyOptions() = false, want true")
+	}
+
+	catalog := rules.All().AllRules()
+	names := make([]string, 0, len(catalog))
+	for name := range catalog {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var violations []string
+	for _, name := range names {
+		impl := catalog[name]
+		if impl.IsEslintPluginRule {
+			continue
+		}
+		if impl.Schema == nil {
+			violations = append(violations, name+": missing options schema")
+			continue
+		}
+		if _, err := ruleschema.Compile(impl.Schema); err != nil {
+			violations = append(violations, fmt.Sprintf("%s: options schema failed to compile: %v", name, err))
+			continue
+		}
+		emptyErr := ruleschema.Validate(impl.Schema, nil)
+		wantAllows := emptyErr == nil
+		gotAllows := impl.Schema.AllowsEmptyOptions()
+		if gotAllows != wantAllows {
+			violations = append(violations, fmt.Sprintf(
+				"%s: AllowsEmptyOptions()=%v, want %v (empty-options validation err=%v); update builtInRulesRequiringOptions in internal/rules/all.go",
+				name, gotAllows, wantAllows, emptyErr,
+			))
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("rule schema empty-options contract violations:\n  %s", strings.Join(violations, "\n  "))
 	}
 }

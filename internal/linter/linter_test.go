@@ -1,11 +1,13 @@
 package linter
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 	"weak"
@@ -1126,5 +1128,246 @@ func BenchmarkRunPipelineSingleDocument(b *testing.B) {
 	}
 	if len(presentation.baseline) != 1 || presentation.baseline[0].RuleName != "no-debugger" {
 		b.Fatalf("wrong native diagnostics: %v", presentation.baseline)
+	}
+}
+
+func TestListenerRegistryPhaseFlagsAndReset(t *testing.T) {
+	noop := func(*ast.Node) {}
+	cases := []struct {
+		name        string
+		kind        ast.Kind
+		wantPattern bool
+		wantExit    bool
+	}{
+		{name: "enter", kind: ast.KindIdentifier, wantPattern: false, wantExit: false},
+		{name: "exit", kind: rule.ListenerOnExit(ast.KindIdentifier), wantPattern: false, wantExit: true},
+		{name: "allowPattern", kind: rule.ListenerOnAllowPattern(ast.KindIdentifier), wantPattern: true, wantExit: false},
+		{name: "allowPatternExit", kind: rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)), wantPattern: true, wantExit: true},
+		{name: "notAllowPattern", kind: rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression), wantPattern: true, wantExit: false},
+		{name: "notAllowPatternExit", kind: rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)), wantPattern: true, wantExit: true},
+		{name: "overflow", kind: ast.Kind(rule.ListenerSlotCount + 7), wantPattern: true, wantExit: true},
+	}
+
+	registry := newListenerRegistry()
+	if !registry.isEmpty() {
+		t.Fatal("fresh listenerRegistry must report isEmpty=true")
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			registry.add(tc.kind, noop)
+			if registry.isEmpty() {
+				t.Fatal("populated listenerRegistry must report isEmpty=false")
+			}
+			if registry.hasPatternListeners != tc.wantPattern || registry.hasExitListeners != tc.wantExit {
+				t.Fatalf("flags = (pattern=%v, exit=%v), want (%v, %v)",
+					registry.hasPatternListeners, registry.hasExitListeners, tc.wantPattern, tc.wantExit)
+			}
+			registry.reset()
+			if !registry.isEmpty() || registry.hasPatternListeners || registry.hasExitListeners {
+				t.Fatalf("after reset: isEmpty=%v pattern=%v exit=%v, want (true, false, false)",
+					registry.isEmpty(), registry.hasPatternListeners, registry.hasExitListeners)
+			}
+		})
+	}
+}
+
+func TestRunLinter_JSDocTypeCastsAcrossTraversalModes(t *testing.T) {
+	const jsSource = `
+const a = /** @type {Foo} */ (bar);
+const b = /** @satisfies {Bar} */ (baz);
+const c = /** @type {Outer} */ (/** @type {Inner} */ (qux));
+({ x: /** @type {PatType} */ (target) } = src);
+`
+	const tsSource = `
+const a = (bar as Foo);
+const b = (baz satisfies Bar);
+`
+
+	modes := []struct {
+		name           string
+		addExit        bool
+		addPatternOnly bool
+		addPatternExit bool
+	}{
+		{name: "enter-only"},
+		{name: "enter-and-exit", addExit: true},
+		{name: "pattern-enter-only", addPatternOnly: true},
+		{name: "pattern-and-exit", addPatternOnly: true, addPatternExit: true, addExit: true},
+	}
+
+	for _, fileName := range []string{"input.js", "input.jsx", "input.mjs"} {
+		for _, mode := range modes {
+			t.Run(fileName+"/"+mode.name, func(t *testing.T) {
+				program, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
+					fileName: jsSource,
+				}, `{"allowJs":true,"jsx":"preserve"}`)
+				var asCount, satCount, identEnter, identExit, patternEnter, patternExit int
+				seenNames := make(map[string]int)
+				programs := wrapTestPrograms(program)
+				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+					Programs:         programs,
+					TargetsByProgram: [][]string{{paths[fileName]}},
+					SingleThreaded:   true,
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:     "jsdoc-mode-check",
+							Severity: rule.SeverityError,
+							Run: func(rule.RuleContext) rule.RuleListeners {
+								listeners := rule.RuleListeners{
+									ast.KindAsExpression:        func(*ast.Node) { asCount++ },
+									ast.KindSatisfiesExpression: func(*ast.Node) { satCount++ },
+									ast.KindIdentifier: func(n *ast.Node) {
+										identEnter++
+										seenNames[n.Text()]++
+									},
+								}
+								if mode.addExit {
+									listeners[rule.ListenerOnExit(ast.KindIdentifier)] = func(*ast.Node) { identExit++ }
+								}
+								if mode.addPatternOnly {
+									listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(*ast.Node) { patternEnter++ }
+								}
+								if mode.addPatternExit {
+									listeners[rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier))] = func(*ast.Node) { patternExit++ }
+								}
+								return listeners
+							},
+						}}
+					},
+				})
+				if _, err := RunLinter(RunLinterOptions{SingleThreaded: true, LintPlan: plan}); err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				if asCount != 0 || satCount != 0 {
+					t.Fatalf("JSDoc cast wrappers leaked: as=%d satisfies=%d", asCount, satCount)
+				}
+				for _, synthetic := range []string{"Foo", "Bar", "Outer", "Inner", "PatType"} {
+					if seenNames[synthetic] != 0 {
+						t.Errorf("synthetic JSDoc type identifier %q visited %d times, want 0", synthetic, seenNames[synthetic])
+					}
+				}
+				for _, runtimeIdent := range []string{"bar", "baz", "qux", "target", "src"} {
+					if seenNames[runtimeIdent] != 1 {
+						t.Errorf("runtime identifier %q visited %d times, want 1", runtimeIdent, seenNames[runtimeIdent])
+					}
+				}
+				if mode.addExit && identExit != identEnter {
+					t.Errorf("identExit=%d != identEnter=%d", identExit, identEnter)
+				}
+				if mode.addPatternOnly && patternEnter != 1 {
+					t.Errorf("patternEnter=%d, want 1 (target)", patternEnter)
+				}
+				if mode.addPatternExit && patternExit != 1 {
+					t.Errorf("patternExit=%d, want 1 (target)", patternExit)
+				}
+			})
+		}
+	}
+
+	// Verify TypeScript files retain authored `as` and `satisfies` expressions.
+	for _, mode := range modes {
+		t.Run("input.ts/"+mode.name, func(t *testing.T) {
+			program, paths := createTestProgramWithFiles(t, map[string]string{"input.ts": tsSource})
+			var asCount, satCount, parenCount int
+			programs := wrapTestPrograms(program)
+			plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+				Programs:         programs,
+				TargetsByProgram: [][]string{{paths["input.ts"]}},
+				SingleThreaded:   true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     "ts-assert-check",
+						Severity: rule.SeverityError,
+						Run: func(rule.RuleContext) rule.RuleListeners {
+							listeners := rule.RuleListeners{
+								ast.KindAsExpression:            func(*ast.Node) { asCount++ },
+								ast.KindSatisfiesExpression:     func(*ast.Node) { satCount++ },
+								ast.KindParenthesizedExpression: func(*ast.Node) { parenCount++ },
+							}
+							if mode.addExit {
+								listeners[rule.ListenerOnExit(ast.KindAsExpression)] = func(*ast.Node) {}
+							}
+							if mode.addPatternOnly {
+								listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(*ast.Node) {}
+							}
+							return listeners
+						},
+					}}
+				},
+			})
+			if _, err := RunLinter(RunLinterOptions{SingleThreaded: true, LintPlan: plan}); err != nil {
+				t.Fatalf("RunLinter: %v", err)
+			}
+			if asCount != 1 || satCount != 1 || parenCount != 2 {
+				t.Fatalf("TS expression visits = (as=%d, satisfies=%d, paren=%d), want (1, 1, 2)", asCount, satCount, parenCount)
+			}
+		})
+	}
+}
+
+func TestRunLinter_LazyGlobalsAndExportedInParallel(t *testing.T) {
+	files := make(map[string]string, 16)
+	for i := range 16 {
+		files[fmt.Sprintf("file-%02d.ts", i)] = fmt.Sprintf(
+			"/* global g%d:writable */\n/* exported e%d */\nconst e%d = g%d;\n", i, i, i, i,
+		)
+	}
+	program, paths := createTestProgramWithFiles(t, files)
+	targets := make([]string, 0, len(paths))
+	for _, p := range paths {
+		targets = append(targets, p)
+	}
+	programs := wrapTestPrograms(program)
+	var mu sync.Mutex
+	observedGlobals := make(map[string]rule.GlobalAccess)
+	observedExported := make(map[string]bool)
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         programs,
+		TargetsByProgram: [][]string{targets},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{
+				{
+					Name:     "no-inline-access",
+					Severity: rule.SeverityWarning,
+					Run:      func(rule.RuleContext) rule.RuleListeners { return nil },
+				},
+				{
+					Name:     "read-inline-directives",
+					Severity: rule.SeverityWarning,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return rule.RuleListeners{
+							ast.KindIdentifier: func(node *ast.Node) {
+								name := node.Text()
+								if strings.HasPrefix(name, "g") {
+									access := ctx.Globals.Access(name)
+									mu.Lock()
+									observedGlobals[name] = access
+									mu.Unlock()
+								}
+								if strings.HasPrefix(name, "e") {
+									exp := ctx.Exported.Has(name)
+									mu.Lock()
+									observedExported[name] = exp
+									mu.Unlock()
+								}
+							},
+						}
+					},
+				},
+			}
+		},
+	})
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
+		t.Fatalf("RunLinter: %v", err)
+	}
+	for i := range 16 {
+		gName := fmt.Sprintf("g%d", i)
+		eName := fmt.Sprintf("e%d", i)
+		if observedGlobals[gName] != rule.GlobalAccessWritable {
+			t.Errorf("observedGlobals[%q] = %v, want writable", gName, observedGlobals[gName])
+		}
+		if !observedExported[eName] {
+			t.Errorf("observedExported[%q] = false, want true", eName)
+		}
 	}
 }

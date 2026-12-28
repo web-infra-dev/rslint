@@ -3,6 +3,8 @@ package rule
 import (
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -360,4 +362,102 @@ func accessMap(name string, access GlobalAccess) map[string]GlobalAccess {
 		return nil
 	}
 	return map[string]GlobalAccess{name: access}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls        atomic.Int32
+	overrides    map[string]GlobalAccess
+	declarations []InlineGlobal
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]GlobalAccess, []InlineGlobal) {
+	l.calls.Add(1)
+	return l.overrides, l.declarations
+}
+
+func TestNewLazyGlobalsDefersAndLoadsOnceConcurrently(t *testing.T) {
+	t.Parallel()
+
+	declarations := []InlineGlobal{{
+		Name:       "custom",
+		Access:     GlobalAccessWritable,
+		NameRanges: []core.TextRange{core.NewTextRange(10, 16)},
+	}}
+	loader := &countingInlineGlobalsLoader{
+		overrides:    map[string]GlobalAccess{"custom": GlobalAccessWritable, "JSON": GlobalAccessOff},
+		declarations: declarations,
+	}
+	globals := NewLazyGlobals(
+		LanguageOptions{ECMAVersion: 2020},
+		CommonJSGlobalsInit(),
+		map[string]GlobalAccess{"fromConfig": GlobalAccessReadonly},
+		loader,
+	)
+
+	// Non-inline queries must not invoke the inline loader.
+	if got := globals.EffectiveECMAVersion(); got != 2020 {
+		t.Fatalf("EffectiveECMAVersion() = %d, want 2020", got)
+	}
+	if got := globals.LanguageAccess("require"); got != GlobalAccessReadonly {
+		t.Fatalf("LanguageAccess(require) = %s, want readonly", got)
+	}
+	if !globals.IsECMAScriptGlobalName("Promise") {
+		t.Fatal("IsECMAScriptGlobalName(Promise) = false, want true")
+	}
+	if got := globals.ConfigOverride("fromConfig"); got != GlobalAccessReadonly {
+		t.Fatalf("ConfigOverride(fromConfig) = %s, want readonly", got)
+	}
+	if got := globals.ConfiguredAccess("JSON"); got != GlobalAccessReadonly {
+		t.Fatalf("ConfiguredAccess(JSON) = %s, want readonly", got)
+	}
+	if calls := loader.calls.Load(); calls != 0 {
+		t.Fatalf("non-inline queries triggered %d loader calls, want 0", calls)
+	}
+
+	// Globals remains comparable as a map key across copies.
+	copied := globals
+	keyed := map[Globals]int{globals: 1}
+	if keyed[copied] != 1 {
+		t.Fatal("copied lazy Globals did not match original map key")
+	}
+
+	// Concurrent inline-sensitive queries trigger the loader exactly once.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := copied.Access("custom"); got != GlobalAccessWritable {
+				t.Errorf("Access(custom) = %s, want writable", got)
+			}
+			if got := copied.Access("JSON"); got != GlobalAccessOff {
+				t.Errorf("Access(JSON) = %s, want off", got)
+			}
+			if got := copied.Override("custom"); got != GlobalAccessWritable {
+				t.Errorf("Override(custom) = %s, want writable", got)
+			}
+			if got := copied.InlineDeclarations(); !reflect.DeepEqual(got, declarations) {
+				t.Errorf("InlineDeclarations() = %#v, want %#v", got, declarations)
+			}
+			dst := map[string]bool{"JSON": true}
+			copied.ApplyTo(dst)
+			if dst["JSON"] || !dst["custom"] || !dst["fromConfig"] {
+				t.Errorf("ApplyTo() = %#v, want JSON=false, custom=true, fromConfig=true", dst)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if calls := loader.calls.Load(); calls != 1 {
+		t.Fatalf("inline loader called %d times, want 1", calls)
+	}
+	if globals.data.inlineLoader != nil {
+		t.Fatal("inlineLoader was not released after loading")
+	}
+
+	// Nil loader behaves identically to empty inline globals without panicking.
+	nilLoader := NewLazyGlobals(LanguageOptions{ECMAVersion: 5}, GlobalsInit{}, nil, nil)
+	if nilLoader.Access("Promise").IsDeclared() || !nilLoader.Access("JSON").IsDeclared() {
+		t.Fatal("nil-loader lazy Globals returned unexpected edition defaults")
+	}
 }

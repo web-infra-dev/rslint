@@ -2,6 +2,7 @@ package rule
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -38,10 +39,32 @@ type Exported struct {
 	data *exportedData
 }
 
+// InlineExportedLoader lazily parses inline `/* exported */` comments for one
+// file. It is invoked at most once per [Exported] view when a caller queries
+// Has or Declarations.
+type InlineExportedLoader interface {
+	LoadInlineExported() (map[string]bool, []InlineExported)
+}
+
 // exportedData is initialized once per file and shared by its rule contexts.
 type exportedData struct {
-	names        map[string]bool
-	declarations []InlineExported
+	names           map[string]bool
+	declarations    []InlineExported
+	hasInlineLoader bool
+	inlineOnce      sync.Once
+	inlineLoader    InlineExportedLoader
+}
+
+func (d *exportedData) ensureInline() {
+	if !d.hasInlineLoader {
+		return
+	}
+	d.inlineOnce.Do(func() {
+		if d.inlineLoader != nil {
+			d.names, d.declarations = d.inlineLoader.LoadInlineExported()
+			d.inlineLoader = nil
+		}
+	})
 }
 
 // NewExported constructs the per-file exported view. The map and slice are
@@ -54,9 +77,26 @@ func NewExported(names map[string]bool, declarations []InlineExported) Exported 
 	return Exported{data: &exportedData{names: names, declarations: declarations}}
 }
 
+// NewLazyExported constructs a per-file exported view whose inline
+// `/* exported */` comments are parsed lazily on the first Has or Declarations
+// query. A nil loader returns the empty zero-value Exported view.
+func NewLazyExported(inlineLoader InlineExportedLoader) Exported {
+	if inlineLoader == nil {
+		return Exported{}
+	}
+	return Exported{data: &exportedData{
+		hasInlineLoader: true,
+		inlineLoader:    inlineLoader,
+	}}
+}
+
 // Has reports whether an `/* exported */` comment in this file lists name.
 func (e Exported) Has(name string) bool {
-	return e.data != nil && e.data.names[name]
+	if e.data == nil {
+		return false
+	}
+	e.data.ensureInline()
+	return e.data.names[name]
 }
 
 // Declarations returns every parsed inline exported declaration in source
@@ -66,6 +106,7 @@ func (e Exported) Declarations() []InlineExported {
 	if e.data == nil {
 		return nil
 	}
+	e.data.ensureInline()
 	return e.data.declarations
 }
 
