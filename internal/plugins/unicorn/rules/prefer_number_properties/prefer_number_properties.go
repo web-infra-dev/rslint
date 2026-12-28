@@ -32,12 +32,36 @@ type globalReference struct {
 	property    string
 }
 
+var (
+	trackedNamesBase        = []string{"parseInt", "parseFloat", "isNaN", "isFinite"}
+	trackedNamesNaN         = []string{"parseInt", "parseFloat", "isNaN", "isFinite", "NaN"}
+	trackedNamesInfinity    = []string{"parseInt", "parseFloat", "isNaN", "isFinite", "Infinity"}
+	trackedNamesNaNInfinity = []string{"parseInt", "parseFloat", "isNaN", "isFinite", "NaN", "Infinity"}
+	globalObjectNames       = []string{"globalThis", "window", "self", "global"}
+)
+
+func trackedNamesForOptions(opts preferNumberPropertiesOptions) []string {
+	switch {
+	case opts.checkNaN && opts.checkInfinity:
+		return trackedNamesNaNInfinity
+	case opts.checkNaN:
+		return trackedNamesNaN
+	case opts.checkInfinity:
+		return trackedNamesInfinity
+	default:
+		return trackedNamesBase
+	}
+}
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/prefer-number-properties.md
 var PreferNumberPropertiesRule = rule.Rule{
 	Name:   "unicorn/prefer-number-properties",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, trackedNamesForOptions(opts)...) {
+			return nil
+		}
 
 		report := func(ref globalReference) {
 			if isLeftHandSide(ref.node) {
@@ -61,7 +85,7 @@ var PreferNumberPropertiesRule = rule.Rule{
 			})
 		}
 
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
 				name := node.AsIdentifier().Text
 				if !isTrackedGlobalName(name) || !enabled(name, opts) ||
@@ -71,22 +95,18 @@ var PreferNumberPropertiesRule = rule.Rule{
 				}
 				report(referenceFromNode(node, name))
 			},
-			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
-					report(ref)
-				}
-			},
-			ast.KindElementAccessExpression: func(node *ast.Node) {
-				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
-					report(ref)
-				}
-			},
-			ast.KindQualifiedName: func(node *ast.Node) {
-				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
-					report(ref)
-				}
-			},
 		}
+		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, globalObjectNames...) {
+			checkMember := func(node *ast.Node) {
+				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
+					report(ref)
+				}
+			}
+			listeners[ast.KindPropertyAccessExpression] = checkMember
+			listeners[ast.KindElementAccessExpression] = checkMember
+			listeners[ast.KindQualifiedName] = checkMember
+		}
+		return listeners
 	},
 }
 

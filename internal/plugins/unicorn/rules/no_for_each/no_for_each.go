@@ -41,6 +41,9 @@ var NoForEachRule = rule.Rule{
 	Name:   "unicorn/no-for-each",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "forEach") {
+			return nil
+		}
 		var calls []unicornutil.DotMethodCall
 
 		reportCall := func(call unicornutil.DotMethodCall) {

@@ -1,8 +1,10 @@
 package catch_error_name
 
 import (
+	"cmp"
 	_ "embed"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -37,18 +39,34 @@ var reservedWords = map[string]bool{
 var schemaJSON []byte
 
 type options struct {
-	name   string
-	ignore []*esregexp.RegExp
+	name      string
+	upperName string
+	ignore    []*esregexp.RegExp
+}
+
+var defaultOptions = options{
+	name:      "error",
+	upperName: "Error",
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
 }
 
 func parseOptions(raw []any) options {
-	result := options{name: "error"}
+	result := defaultOptions
 	if len(raw) == 0 {
 		return result
 	}
 	values, _ := raw[0].(map[string]any)
 	if name, ok := values["name"].(string); ok {
 		result.name = name
+		result.upperName = upperFirst(name)
 	}
 	if patterns, ok := values["ignore"].([]any); ok {
 		for _, value := range patterns {
@@ -79,7 +97,7 @@ func upperFirst(value string) string {
 }
 
 func (o options) allows(name string) bool {
-	if name == o.name || strings.HasSuffix(name, o.name) || strings.HasSuffix(name, upperFirst(o.name)) {
+	if name == o.name || strings.HasSuffix(name, o.name) || strings.HasSuffix(name, o.upperName) {
 		return true
 	}
 	for _, re := range o.ignore {
@@ -111,44 +129,44 @@ func isCatchParameter(identifier *ast.Node) bool {
 	return clause != nil && clause.VariableDeclaration == declaration
 }
 
-func isPromiseCatchParameter(identifier *ast.Node) bool {
-	declaration := bindingDeclaration(identifier)
-	if declaration == nil || declaration.Kind != ast.KindParameter || declaration.Parent == nil {
-		return false
+func promiseCatchParameter(node *ast.Node) *ast.Node {
+	args := node.Arguments()
+	var callbackArg *ast.Node
+	switch len(args) {
+	case 1:
+		one := 1
+		if _, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
+			Method:              "catch",
+			ArgumentsLength:     &one,
+			RejectSpreadElement: true,
+			AllowOptionalMember: true,
+		}); !ok {
+			return nil
+		}
+		callbackArg = args[0]
+	case 2:
+		two := 2
+		if _, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
+			Method:              "then",
+			ArgumentsLength:     &two,
+			RejectSpreadElement: true,
+			AllowOptionalMember: true,
+		}); !ok {
+			return nil
+		}
+		callbackArg = args[1]
+	default:
+		return nil
 	}
-	function := declaration.Parent
-	if function.Kind != ast.KindArrowFunction && function.Kind != ast.KindFunctionExpression {
-		return false
+	function := ast.SkipParentheses(callbackArg)
+	if function == nil || (function.Kind != ast.KindArrowFunction && function.Kind != ast.KindFunctionExpression) {
+		return nil
 	}
 	parameters := function.Parameters()
-	if len(parameters) == 0 || unicornutil.PlainParameterIdentifier(parameters[0]) != identifier || function.Parent == nil {
-		return false
+	if len(parameters) == 0 {
+		return nil
 	}
-	callback := utils.OutermostParenthesizedExpression(function)
-	if callback.Parent == nil {
-		return false
-	}
-
-	argumentsLength := 1
-	method := "catch"
-	if match, ok := unicornutil.MatchDotMethodCall(callback.Parent, unicornutil.DotMethodCallOptions{
-		Method:              method,
-		ArgumentsLength:     &argumentsLength,
-		RejectSpreadElement: true,
-		AllowOptionalMember: true,
-	}); ok && match.Call.Arguments()[0] == callback {
-		return true
-	}
-
-	argumentsLength = 2
-	method = "then"
-	match, ok := unicornutil.MatchDotMethodCall(callback.Parent, unicornutil.DotMethodCallOptions{
-		Method:              method,
-		ArgumentsLength:     &argumentsLength,
-		RejectSpreadElement: true,
-		AllowOptionalMember: true,
-	})
-	return ok && match.Call.Arguments()[1] == callback
+	return unicornutil.PlainParameterIdentifier(parameters[0])
 }
 
 func isValidVariableName(name string) bool {
@@ -364,45 +382,80 @@ func renameFixes(ctx rule.RuleContext, identifier *ast.Node, references []*ast.N
 	return fixes
 }
 
+func reportIdentifier(ctx rule.RuleContext, opts options, identifier *ast.Node) {
+	originalName := identifier.AsIdentifier().Text
+	declaration := bindingDeclaration(identifier)
+	if declaration == nil || ctx.Refs == nil || declaration.Symbol() == nil {
+		return
+	}
+	references := ctx.Refs.References(declaration.Symbol())
+	if originalName == "_" && len(references) == 0 {
+		return
+	}
+	fixedName := availableName(ctx, identifier, references, opts.name)
+	messageName := fixedName
+	if messageName == "" {
+		messageName = opts.name
+	}
+	message := rule.RuleMessage{
+		Id:          messageID,
+		Description: fmt.Sprintf("The catch parameter `%s` should be named `%s`.", originalName, messageName),
+		Data:        map[string]string{"originalName": originalName, "fixedName": messageName},
+	}
+	ctx.ReportNodeWithDeferredFixes(identifier, message, func() []rule.RuleFix {
+		if fixedName == "" {
+			return nil
+		}
+		return renameFixes(ctx, identifier, references, fixedName)
+	})
+}
+
 var CatchErrorNameRule = rule.Rule{
 	Name:   "unicorn/catch-error-name",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "catch", "then") {
+			return nil
+		}
+		opts := getOptions(ctx, rawOptions)
+		var pending []*ast.Node
+		collect := func(identifier *ast.Node) {
+			if identifier == nil || !ast.IsIdentifier(identifier) {
+				return
+			}
+			originalName := identifier.AsIdentifier().Text
+			trimmedName := strings.TrimRight(originalName, "_")
+			if opts.allows(originalName) || opts.allows(trimmedName) {
+				return
+			}
+			pending = append(pending, identifier)
+		}
+
 		return rule.RuleListeners{
-			ast.KindIdentifier: func(identifier *ast.Node) {
-				if !isCatchParameter(identifier) && !isPromiseCatchParameter(identifier) {
+			ast.KindCatchClause: func(node *ast.Node) {
+				clause := node.AsCatchClause()
+				if clause == nil || clause.VariableDeclaration == nil {
 					return
 				}
-				originalName := identifier.AsIdentifier().Text
-				trimmedName := strings.TrimRight(originalName, "_")
-				if opts.allows(originalName) || opts.allows(trimmedName) {
+				collect(clause.VariableDeclaration.Name())
+			},
+			ast.KindCallExpression: func(node *ast.Node) {
+				if identifier := promiseCatchParameter(node); identifier != nil {
+					collect(identifier)
+				}
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
 					return
 				}
-				declaration := bindingDeclaration(identifier)
-				if declaration == nil || ctx.Refs == nil || declaration.Symbol() == nil {
-					return
+				if len(pending) > 1 {
+					slices.SortFunc(pending, func(a, b *ast.Node) int {
+						return cmp.Compare(a.Pos(), b.Pos())
+					})
 				}
-				references := ctx.Refs.References(declaration.Symbol())
-				if originalName == "_" && len(references) == 0 {
-					return
+				for _, identifier := range pending {
+					reportIdentifier(ctx, opts, identifier)
 				}
-				fixedName := availableName(ctx, identifier, references, opts.name)
-				messageName := fixedName
-				if messageName == "" {
-					messageName = opts.name
-				}
-				message := rule.RuleMessage{
-					Id:          messageID,
-					Description: fmt.Sprintf("The catch parameter `%s` should be named `%s`.", originalName, messageName),
-					Data:        map[string]string{"originalName": originalName, "fixedName": messageName},
-				}
-				ctx.ReportNodeWithDeferredFixes(identifier, message, func() []rule.RuleFix {
-					if fixedName == "" {
-						return nil
-					}
-					return renameFixes(ctx, identifier, references, fixedName)
-				})
 			},
 		}
 	},

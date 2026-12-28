@@ -24,7 +24,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -77,167 +76,11 @@ type Config struct {
 	Prepare func(ctx rule.RuleContext) Runtime
 }
 
-type assertPattern struct {
-	re           *esregexp.RegExp
-	asciiLiteral string
-	asciiRoot    string
-}
-
-type assertMatcher struct {
-	patterns    []assertPattern
-	hasFallback bool
-}
-
 func buildErrorNoAssertionsMessage() rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "noAssertions",
 		Description: "Test has no assertions",
 	}
-}
-
-func compileAssertPatterns(patterns []string) assertMatcher {
-	matcher := assertMatcher{patterns: make([]assertPattern, 0, len(patterns))}
-	for _, p := range patterns {
-		compiled := assertPattern{re: compileAssertPattern(p)}
-		if isASCIILiteralAssertPattern(p) {
-			compiled.asciiLiteral = p
-			compiled.asciiRoot = p
-			if dot := strings.IndexByte(p, '.'); dot >= 0 {
-				compiled.asciiRoot = p[:dot]
-			}
-		} else {
-			matcher.hasFallback = true
-		}
-		matcher.patterns = append(matcher.patterns, compiled)
-	}
-	return matcher
-}
-
-// isASCIILiteralAssertPattern recognizes the overwhelmingly common option
-// shape (`expect`, `assert`, `expectSaga`, or a dotted identifier chain). Its
-// regexp is an anchored, case-insensitive literal prefix followed by a dot or
-// the end of the callee name, so ASCII callees can be answered without entering
-// the backtracking regexp engine. Patterns with wildcards, regexp syntax, `$`,
-// or non-ASCII text keep the JavaScript regexp path unchanged.
-func isASCIILiteralAssertPattern(pattern string) bool {
-	if pattern == "" {
-		return false
-	}
-	segmentLength := 0
-	for i := range len(pattern) {
-		c := pattern[i]
-		switch {
-		case c >= 'a' && c <= 'z',
-			c >= 'A' && c <= 'Z',
-			c >= '0' && c <= '9',
-			c == '_':
-			segmentLength++
-		case c == '.' && segmentLength > 0:
-			segmentLength = 0
-		default:
-			return false
-		}
-	}
-	return segmentLength > 0
-}
-
-func compileAssertPattern(pattern string) *esregexp.RegExp {
-	segs := strings.Split(pattern, ".")
-	parts := make([]string, 0, len(segs))
-	for _, s := range segs {
-		if s == "**" {
-			parts = append(parts, `[a-zA-Z0-9.]*`)
-		} else {
-			parts = append(parts, strings.ReplaceAll(s, "*", `[a-zA-Z0-9]*`))
-		}
-	}
-	joined := strings.Join(parts, `\.`)
-	// Segments follow eslint-plugin-jest: only `*` is expanded; other characters
-	// (e.g. `\$`) are copied into the Regexp source like JavaScript's RegExp
-	// constructor. A malformed pattern compiles to nil and never matches.
-	re, err := esregexp.Compile(`^(?:`+joined+`)(?:\.|$)`, "iu")
-	if err != nil {
-		return nil
-	}
-	return re
-}
-
-func (matcher assertMatcher) matches(name string) bool {
-	if name == "" {
-		return false
-	}
-	ascii := isASCII(name)
-	for _, pattern := range matcher.patterns {
-		if ascii && pattern.asciiLiteral != "" {
-			if hasASCIIFoldedPrefix(name, pattern.asciiLiteral) {
-				return true
-			}
-			continue
-		}
-		if pattern.re != nil && pattern.re.TestOrTimeout(name) {
-			return true
-		}
-	}
-	return false
-}
-
-// mayMatchCallee rejects an ordinary call from the configured-pattern path by
-// looking only at its first identifier. It is deliberately conservative: a
-// dynamic root, non-ASCII root, or any non-literal pattern falls back to the
-// full callee-name construction and regexp match.
-func (matcher assertMatcher) mayMatchCallee(expr *ast.Node) bool {
-	if matcher.hasFallback {
-		return true
-	}
-	root := testFramework.ResolveFirstIdentifier(expr)
-	if root == nil || root.Kind != ast.KindIdentifier {
-		return true
-	}
-	name := root.AsIdentifier().Text
-	if !isASCII(name) {
-		return true
-	}
-	for _, pattern := range matcher.patterns {
-		if asciiEqualFold(name, pattern.asciiRoot) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasASCIIFoldedPrefix(name string, prefix string) bool {
-	if len(name) < len(prefix) || !asciiEqualFold(name[:len(prefix)], prefix) {
-		return false
-	}
-	return len(name) == len(prefix) || name[len(prefix)] == '.'
-}
-
-func asciiEqualFold(left string, right string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range len(left) {
-		a, b := left[i], right[i]
-		if a >= 'A' && a <= 'Z' {
-			a += 'a' - 'A'
-		}
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if a != b {
-			return false
-		}
-	}
-	return true
-}
-
-func isASCII(value string) bool {
-	for i := range len(value) {
-		if value[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
 }
 
 func indexUnchecked(unchecked []*ast.Node, call *ast.Node) int {
@@ -352,21 +195,15 @@ func checkCallExpressionUsed(
 }
 
 func NewRule(config Config) rule.Rule {
-	defaultMatcher := compileAssertPatterns(config.DefaultAssertFunctionNames)
+	defaultMatcher := testFramework.CompileAssertMatcher(config.DefaultAssertFunctionNames)
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			runtime := config.Prepare(ctx)
-			parsedOptions := testFramework.ParseAssertionFunctionOptions(options, config.DefaultAssertFunctionNames)
-			matcher := defaultMatcher
-			if !slices.Equal(parsedOptions.AssertFunctionNames, config.DefaultAssertFunctionNames) {
-				matcher = compileAssertPatterns(parsedOptions.AssertFunctionNames)
-			}
-			additionalTestBlockSet := make(map[string]struct{}, len(parsedOptions.AdditionalTestBlockFunctions))
-			for _, name := range parsedOptions.AdditionalTestBlockFunctions {
-				additionalTestBlockSet[name] = struct{}{}
-			}
+			resolved := testFramework.ResolveAssertionFunctionOptions(ctx, options, defaultMatcher)
+			matcher := resolved.Matcher
+			additionalTestBlockSet := resolved.AdditionalTestBlockSet
 			var unchecked []*ast.Node
 			uncheckedByDecl := map[*ast.Node][]*ast.Node{}
 			uncheckedByName := map[string][]*ast.Node{}
@@ -425,10 +262,10 @@ func NewRule(config Config) rule.Rule {
 					// whatever the framework can resolve; patterns run first because
 					// they answer the overwhelmingly common bare `expect(...)`
 					// without touching the framework analysis.
-					if calleeName == "" && matcher.mayMatchCallee(callExpr.Expression) {
+					if calleeName == "" && matcher.MayMatchCallee(callExpr.Expression) {
 						calleeName = testFramework.CalleeChainName(callExpr.Expression)
 					}
-					if !matcher.matches(calleeName) &&
+					if !matcher.Matches(calleeName) &&
 						(runtime.IsAssertion == nil || !runtime.IsAssertion(node)) {
 						return
 					}

@@ -49,21 +49,38 @@ var PreferArraySomeRule = rule.Rule{
 	Name:   "unicorn/prefer-array-some",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "find", "findLast", "findIndex", "findLastIndex", "filter") {
+			return nil
+		}
+		hasFind := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "find", "findLast")
+		hasFindIndex := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "findIndex", "findLastIndex")
+		hasFilterLength := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "filter") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length")
+		if !hasFind && !hasFindIndex && !hasFilterLength {
+			return nil
+		}
+
+		listeners := rule.RuleListeners{}
+		if hasFind {
 			// `.find(…)` / `.findLast(…)` used in a boolean position.
-			ast.KindCallExpression: func(node *ast.Node) {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				checkFindCall(ctx, node)
-			},
+			}
+		}
+		if hasFindIndex || hasFilterLength {
 			// `.{findIndex,findLastIndex}(…)` compared against -1 / 0, and
 			// `.filter(…).length` compared against 0. Both collapse onto
 			// tsgo's single BinaryExpression kind.
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				if checkFindIndexComparison(ctx, node) {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
+				if hasFindIndex && checkFindIndexComparison(ctx, node) {
 					return
 				}
-				checkFilterLength(ctx, node)
-			},
+				if hasFilterLength {
+					checkFilterLength(ctx, node)
+				}
+			}
 		}
+		return listeners
 	},
 }
 

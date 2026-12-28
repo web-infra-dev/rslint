@@ -13,6 +13,9 @@ var NoNewArrayRule = rule.Rule{
 	Name:   "unicorn/no-new-array",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Array") {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				construction := node.AsNewExpression()

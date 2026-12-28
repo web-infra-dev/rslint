@@ -20,8 +20,40 @@ var NoUselessLengthCheckRule = rule.Rule{
 	Name:   "unicorn/no-useless-length-check",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+			return nil
+		}
+		listeners := rule.RuleListeners{
+			ast.KindIfStatement: func(node *ast.Node) {
+				statement := node.AsIfStatement()
+				if statement.ElseStatement != nil {
+					return
+				}
+				loop := statement.ThenStatement
+				if ast.IsBlock(loop) {
+					statements := loop.AsBlock().Statements.Nodes
+					if len(statements) != 1 {
+						return
+					}
+					loop = statements[0]
+				}
+				check := utils.ESTreeRuntimeExpression(statement.Expression)
+				member := lengthCheck(ctx.SourceFile, check)
+				if !ast.IsForOfStatement(loop) || member == nil || !isNonZeroOperator(check.AsBinaryExpression().OperatorToken.Kind) {
+					return
+				}
+				forOf := loop.AsForInOrOfStatement()
+				if forOf.AwaitModifier != nil || !unicornutil.IsSameReferenceWithContext(ctx, member.Expression(), forOf.Expression) ||
+					hasLoopBindingReferenceInRight(ctx, loop) || unicornutil.IsKnownNonIndexedCollection(ctx, forOf.Expression) {
+					return
+				}
+				ctx.ReportRangeWithDeferredFixes(checkRange(ctx.SourceFile, check, member), checkMessage("for-of"), func() []rule.RuleFix {
+					return unwrapLoop(ctx, node, loop)
+				})
+			},
+		}
+		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "some", "every") {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				if !unicornutil.IsLogicalExpression(node) {
 					return
 				}
@@ -102,35 +134,9 @@ var NoUselessLengthCheckRule = rule.Rule{
 							return []rule.RuleSuggestion{{Message: rule.RuleMessage{Id: "remove-length-check", Description: "Remove the length check."}, FixesArr: fixes}}
 						})
 				}
-			},
-			ast.KindIfStatement: func(node *ast.Node) {
-				statement := node.AsIfStatement()
-				if statement.ElseStatement != nil {
-					return
-				}
-				loop := statement.ThenStatement
-				if ast.IsBlock(loop) {
-					statements := loop.AsBlock().Statements.Nodes
-					if len(statements) != 1 {
-						return
-					}
-					loop = statements[0]
-				}
-				check := utils.ESTreeRuntimeExpression(statement.Expression)
-				member := lengthCheck(ctx.SourceFile, check)
-				if !ast.IsForOfStatement(loop) || member == nil || !isNonZeroOperator(check.AsBinaryExpression().OperatorToken.Kind) {
-					return
-				}
-				forOf := loop.AsForInOrOfStatement()
-				if forOf.AwaitModifier != nil || !unicornutil.IsSameReference(member.Expression(), forOf.Expression) ||
-					hasLoopBindingReferenceInRight(ctx, loop) || unicornutil.IsKnownNonIndexedCollection(ctx, forOf.Expression) {
-					return
-				}
-				ctx.ReportRangeWithDeferredFixes(checkRange(ctx.SourceFile, check, member), checkMessage("for-of"), func() []rule.RuleFix {
-					return unwrapLoop(ctx, node, loop)
-				})
-			},
+			}
 		}
+		return listeners
 	},
 }
 
@@ -169,7 +175,7 @@ func isMatchingCall(ctx rule.RuleContext, node *ast.Node, method string, receive
 		return false
 	}
 	call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{Method: method})
-	return ok && unicornutil.IsSameReference(receiver, call.Object) && !unicornutil.IsKnownNonIndexedCollection(ctx, call.Object)
+	return ok && unicornutil.IsSameReferenceWithContext(ctx, receiver, call.Object) && !unicornutil.IsKnownNonIndexedCollection(ctx, call.Object)
 }
 
 func checkRange(sourceFile *ast.SourceFile, check, member *ast.Node) core.TextRange {

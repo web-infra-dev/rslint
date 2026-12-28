@@ -25,6 +25,9 @@ var PreferStringSliceRule = rule.Rule{
 	Name:   "unicorn/prefer-string-slice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "substr", "substring") {
+			return nil
+		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
 				Methods: []string{"substr", "substring"}, AllowOptionalCall: true, AllowOptionalMember: true,
@@ -346,7 +349,7 @@ func negativeIndex(ctx rule.RuleContext, arg, receiver *ast.Node) string {
 		return ""
 	}
 	_, staticString := utils.GetStaticStringLiteralValue(receiver)
-	if (!ast.IsIdentifier(receiver) && !staticString) || !unicornutil.IsSameComparisonOperand(utils.ESTreeRuntimeExpression(binary.Left).Expression(), receiver) {
+	if (!ast.IsIdentifier(receiver) && !staticString) || !unicornutil.IsSameComparisonOperandWithContext(ctx, utils.ESTreeRuntimeExpression(binary.Left).Expression(), receiver) {
 		return ""
 	}
 	// arg.Pos starts after the previous token, before its leading comments.

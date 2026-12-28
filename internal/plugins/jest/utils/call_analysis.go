@@ -261,10 +261,10 @@ func (analysis *JestCallAnalysis) indexSourceFile() {
 		return
 	}
 
-	var visit func(*ast.Node)
-	visit = func(node *ast.Node) {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
 		if node == nil {
-			return
+			return false
 		}
 		switch node.Kind {
 		case ast.KindCallExpression:
@@ -284,10 +284,8 @@ func (analysis *JestCallAnalysis) indexSourceFile() {
 				}
 			}
 		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
-			return false
-		})
+		node.ForEachChild(visit)
+		return false
 	}
 	visit(analysis.ctx.SourceFile.AsNode())
 }

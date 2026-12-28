@@ -530,3 +530,43 @@ func TestPreferRegexpTestRegExpMutations(t *testing.T) {
 		}},
 	})
 }
+
+func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_regexp_test.PreferRegexpTestRule, []rule_tester.ValidTestCase{
+		// Cyclic heritage must terminate cleanly without stack overflow and classify as non-RegExp.
+		{Code: "interface A extends B {} interface B extends A {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "interface A extends B {} interface B extends A, RegExp {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "class A extends B {} class B extends A {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "interface GA<T> extends GB<T[]> {} interface GB<T> extends GA<T[]> {} function f(pattern: GA<number>) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		// Aliased / inferred mixed unions must preserve exact checkerType parity.
+		{Code: "type P = string | RegExp; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "type P = string | RegExp | number; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "type Q = RegExp | number; function f(text: Q) { if (text.match(/x/)) {} }", FileName: "file.ts"},
+	}, []rule_tester.InvalidTestCase{
+		// Mutually recursive type parameters must terminate cleanly as unknown.
+		{Code: "function f<T extends U, U extends T>(pattern: T) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 56, EndLine: 1, EndColumn: 75, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "function f<T extends U, U extends T>(pattern: T) { if (pattern.test(text)) {} }"}}},
+		}},
+		// Interface extending both a cyclic hierarchy and RegExp resolves to RegExp without stack overflow.
+		{Code: "interface A extends B {} interface B extends A {} interface C extends A, RegExp {} function f(pattern: C) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 113, EndLine: 1, EndColumn: 132, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "interface A extends B {} interface B extends A {} interface C extends A, RegExp {} function f(pattern: C) { if (pattern.test(text)) {} }"}}},
+		}},
+		// Aliased RegExp | number pattern still receives a suggestion.
+		{Code: "type Q = RegExp | number; function f(pattern: Q) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 56, EndLine: 1, EndColumn: 75, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Q = RegExp | number; function f(pattern: Q) { if (pattern.test(text)) {} }"}}},
+		}},
+		// Unconstrained type parameter in union or intersection remains unknown.
+		{Code: "function f<T>(pattern: string | T) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 42, EndLine: 1, EndColumn: 61, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "function f<T>(pattern: string | T) { if (pattern.test(text)) {} }"}}},
+		}},
+		{Code: "function f<T>(pattern: T & number) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 42, EndLine: 1, EndColumn: 61, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "function f<T>(pattern: T & number) { if (pattern.test(text)) {} }"}}},
+		}},
+		{Code: "type Mix<T> = string | (number & T); function f<T>(pattern: Mix<T>) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 75, EndLine: 1, EndColumn: 94, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Mix<T> = string | (number & T); function f<T>(pattern: Mix<T>) { if (pattern.test(text)) {} }"}}},
+		}},
+		{Code: "type StrInter<T> = string & T; function f<T>(pattern: StrInter<T>) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 74, EndLine: 1, EndColumn: 93, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type StrInter<T> = string & T; function f<T>(pattern: StrInter<T>) { if (pattern.test(text)) {} }"}}},
+		}},
+	})
+}

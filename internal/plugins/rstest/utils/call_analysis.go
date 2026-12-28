@@ -330,13 +330,13 @@ func (analysis *RstestCallAnalysis) collectExpectCustomization() {
 	}
 	analysis.callbacksRef()
 
-	var visit func(*ast.Node)
-	visit = func(node *ast.Node) {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
 		if node == nil || ast.IsTypeNode(node) {
-			return
+			return false
 		}
 		if analysis.allExpectMatchersOverridden && analysis.hasCustomEqualityTesters {
-			return
+			return true
 		}
 		switch node.Kind {
 		case ast.KindCallExpression:
@@ -417,10 +417,10 @@ func (analysis *RstestCallAnalysis) collectExpectCustomization() {
 				}
 			}
 		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
-			return analysis.allExpectMatchersOverridden && analysis.hasCustomEqualityTesters
-		})
+		if analysis.allExpectMatchersOverridden && analysis.hasCustomEqualityTesters {
+			return true
+		}
+		return node.ForEachChild(visit)
 	}
 	visit(analysis.ctx.SourceFile.AsNode())
 
@@ -1960,26 +1960,28 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 		return
 	}
 	aliases := make([]rstestAliasCandidate, 0)
-	var visit func(*ast.Node)
-	visit = func(node *ast.Node) {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
 		if node == nil {
-			return
+			return false
 		}
-		if node.Kind == ast.KindIdentifier && internalUtils.IsWriteReference(node) {
-			if name := node.AsIdentifier().Text; name == "expect" || name == rstestAssertAPIName {
-				written := &analysis.globalExpectWritten
-				if name == rstestAssertAPIName {
-					written = &analysis.globalAssertWritten
-				}
-				if !*written {
-					if analysis.ctx.Refs != nil {
-						*written = analysis.ctx.Refs.IsGlobalReference(node)
-					} else {
-						// Preserve standalone parser-test behavior for manually
-						// assembled contexts. Normal lint runs always provide
-						// RefStore.
-						*written = !internalUtils.IsShadowed(node, name)
-					}
+		if node.Kind == ast.KindIdentifier {
+			name := node.AsIdentifier().Text
+			var written *bool
+			switch name {
+			case "expect":
+				written = &analysis.globalExpectWritten
+			case rstestAssertAPIName:
+				written = &analysis.globalAssertWritten
+			}
+			if written != nil && !*written && internalUtils.IsWriteReference(node) {
+				if analysis.ctx.Refs != nil {
+					*written = analysis.ctx.Refs.IsGlobalReference(node)
+				} else {
+					// Preserve standalone parser-test behavior for manually
+					// assembled contexts. Normal lint runs always provide
+					// RefStore.
+					*written = !internalUtils.IsShadowed(node, name)
 				}
 			}
 		}
@@ -2016,10 +2018,8 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 				}
 			}
 		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
-			return false
-		})
+		node.ForEachChild(visit)
+		return false
 	}
 	visit(analysis.ctx.SourceFile.AsNode())
 

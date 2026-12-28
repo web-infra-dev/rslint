@@ -22,6 +22,9 @@ var PreferSetSizeRule = rule.Rule{
 	Name:   "unicorn/prefer-set-size",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindPropertyAccessExpression: func(node *ast.Node) {
 				checkMemberExpression(ctx, node)

@@ -125,6 +125,12 @@ func TestPerFileEvaluatorKeysIsolateTypeCheckerAndRefs(t *testing.T) {
 	if For(untypedCtx) == For(noRefsCtx) {
 		t.Fatal("For() shared cached evaluator across Refs != nil and Refs == nil")
 	}
+	if ForWithoutGlobals(typedCtx) == ForWithoutGlobals(untypedCtx) {
+		t.Fatal("ForWithoutGlobals() shared cached evaluator across TypeChecker != nil and TypeChecker == nil")
+	}
+	if ForWithoutGlobals(untypedCtx) == ForWithoutGlobals(noRefsCtx) {
+		t.Fatal("ForWithoutGlobals() shared cached evaluator across Refs != nil and Refs == nil")
+	}
 	if ForPrimitiveConstants(typedCtx) == ForPrimitiveConstants(untypedCtx) {
 		t.Fatal("ForPrimitiveConstants() shared cached evaluator across TypeChecker != nil and TypeChecker == nil")
 	}
@@ -141,6 +147,9 @@ func TestPerFileEvaluatorKeysIsolateTypeCheckerAndRefs(t *testing.T) {
 	// Ensure repeated calls with matching flags reuse their slot.
 	if first, second := For(untypedCtx), For(untypedCtx); first != second {
 		t.Fatal("For() did not reuse matching untyped cache slot")
+	}
+	if first, second := ForWithoutGlobals(untypedCtx), ForWithoutGlobals(untypedCtx); first != second {
+		t.Fatal("ForWithoutGlobals() did not reuse matching untyped cache slot")
 	}
 	if first, second := ForPrimitiveConstants(untypedCtx), ForPrimitiveConstants(untypedCtx); first != second {
 		t.Fatal("ForPrimitiveConstants() did not reuse matching untyped cache slot")
@@ -202,4 +211,38 @@ func TestWithoutScopePerFileCachingAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestForWithoutGlobalsIsolatesFromFor(t *testing.T) {
+	sf, refs := newBoundRefStore(t, "/no-globals.ts", core.ScriptKindTS, `const v = !NaN;`)
+	cache := rule.NewFileCache()
+	disabledCtx := rule.RuleContext{
+		SourceFile: sf,
+		Refs:       refs,
+		Globals: rule.NewGlobals(
+			rule.LanguageOptions{},
+			rule.GlobalsInit{},
+			map[string]rule.GlobalAccess{"NaN": rule.GlobalAccessOff},
+			nil,
+			nil,
+		),
+	}.WithFileCache(cache)
+
+	if For(disabledCtx) == ForWithoutGlobals(disabledCtx) {
+		t.Fatal("ForWithoutGlobals() must not share cache slot with For()")
+	}
+	if ForWithoutGlobals(disabledCtx) == WithoutScope(disabledCtx) {
+		t.Fatal("ForWithoutGlobals() must not share cache slot with WithoutScope()")
+	}
+	if first, second := ForWithoutGlobals(disabledCtx), ForWithoutGlobals(disabledCtx); first != second {
+		t.Fatal("ForWithoutGlobals() did not reuse its per-file cache slot")
+	}
+
+	expr := sf.Statements.Nodes[0].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+	if _, known := For(disabledCtx).EvalValueIfNoSideEffects(expr); known {
+		t.Fatal("For() unexpectedly folded NaN when NaN=off")
+	}
+	if val, known := ForWithoutGlobals(disabledCtx).EvalValueIfNoSideEffects(expr); !known || val != true {
+		t.Fatalf("ForWithoutGlobals() = (%v, %v), want (true, true)", val, known)
+	}
 }

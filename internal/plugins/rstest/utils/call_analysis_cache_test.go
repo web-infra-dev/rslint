@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -187,5 +188,35 @@ func TestGetRstestCallAnalysisSharesFileScopedStaticEvaluator(t *testing.T) {
 	}
 	if analysis.ctx.Globals.Access("String").IsDeclared() {
 		t.Fatal("analysis dropped configured Globals")
+	}
+}
+
+func BenchmarkRstestCallAnalysisIndexSourceFile(b *testing.B) {
+	var sb strings.Builder
+	for i := range 200 {
+		sb.WriteString("const alpha_")
+		sb.WriteByte(byte('a' + i%26))
+		sb.WriteString(" = compute(value1, value2, value3) + other(foo, bar, baz);\n")
+	}
+	sb.WriteString("test('case', () => { expect(1).toBe(1); });\n")
+	sourceFile := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{
+			FileName: "/bench-analysis.test.ts",
+			PathKey:  "/bench-analysis.test.ts",
+		},
+		sb.String(),
+		core.ScriptKindTS,
+	)
+	binder.BindSourceFile(sourceFile)
+	refs := ruleruntime.NewRefStore(sourceFile, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{})
+	ctx := rule.RuleContext{SourceFile: sourceFile, Refs: refs}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		analysis := newRstestCallAnalysis(ctx)
+		if !analysis.hasTests {
+			b.Fatal("expected hasTests")
+		}
 	}
 }

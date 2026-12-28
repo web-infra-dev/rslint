@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -356,5 +357,24 @@ func TestParseExpectCallWithReasonIgnoresNonIdentifierReceivers(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkJestCallAnalysisIndexSourceFile(b *testing.B) {
+	var sb strings.Builder
+	for range 200 {
+		sb.WriteString("const alpha = compute(value1, value2, value3) + other(foo, bar, baz);\n")
+	}
+	sb.WriteString("test('case', callback); function callback() { expect(1).toBe(1); }\n")
+	sourceFile := parseJestAnalysisFixture(sb.String())
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		analysis := &JestCallAnalysis{ctx: rule.RuleContext{SourceFile: sourceFile}}
+		analysis.indexSourceFile()
+		if len(analysis.calls) == 0 {
+			b.Fatal("expected calls")
+		}
 	}
 }

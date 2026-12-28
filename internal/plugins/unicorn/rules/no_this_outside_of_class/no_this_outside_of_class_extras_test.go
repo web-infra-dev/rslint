@@ -3,10 +3,15 @@
 package no_this_outside_of_class_test
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_this_outside_of_class"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -155,6 +160,10 @@ class Foo {
 			{
 				Code: "class C { method() { function foo(x: typeof this.bar): void; function foo(x: any) {} } }",
 			},
+			// `this` on the right side of a QualifiedName in a TypeQuery is a property name, not the `this` root.
+			{
+				Code: "declare const foo: { this: number }; type T = typeof foo.this;",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 1: Async and generator functions outside class ----
@@ -250,6 +259,70 @@ function validator(this: TrackedModel) {
 			invalidCase("declare class C { method(this: C): typeof this.foo; }", 2),
 			invalidCase("interface I { method(this: C): typeof this.foo; }", 2),
 			invalidCase("type T = { method(this: C): typeof this.foo; };", 2),
+			// Deeply nested QualifiedName and nested TypeQuery arguments preserve exact node reporting and order.
+			invalidCase("type T = typeof this.a.b.c;"),
+			invalidCase("type T = typeof this<typeof this>;", 1, 2),
+			{
+				Code: `type T = typeof \u0074his;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "no-this-outside-of-class",
+						Message:   "Do not use `this` outside of classes.",
+						Line:      1,
+						Column:    17,
+						EndLine:   1,
+						EndColumn: 26,
+					},
+				},
+			},
 		},
 	)
+}
+
+func BenchmarkNoThisOutsideOfClass(b *testing.B) {
+	var coldSrc strings.Builder
+	for range 200 {
+		coldSrc.WriteString("export function compute(a: number, b: number) { const sum = a + b; return sum * 2; }\n")
+	}
+	warmSrc := coldSrc.String() + "class Box { value = 1; read() { return this.value; } }\n"
+	parse := func(code string) *ast.SourceFile {
+		return parser.ParseSourceFile(
+			ast.SourceFileParseOptions{FileName: "/bench.ts", PathKey: "/bench.ts"},
+			code,
+			core.ScriptKindTS,
+		)
+	}
+	coldSF := parse(coldSrc.String())
+	warmSF := parse(warmSrc)
+	dispatch := func(sf *ast.SourceFile, listeners rule.RuleListeners) {
+		if len(listeners) == 0 {
+			return
+		}
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		sf.AsNode().ForEachChild(visit)
+	}
+
+	b.Run("cold_file", func(b *testing.B) {
+		ctx := rule.RuleContext{SourceFile: coldSF}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dispatch(coldSF, no_this_outside_of_class.NoThisOutsideOfClassRule.Run(ctx, nil))
+		}
+	})
+	b.Run("warm_file_with_class_this", func(b *testing.B) {
+		ctx := rule.RuleContext{SourceFile: warmSF}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			dispatch(warmSF, no_this_outside_of_class.NoThisOutsideOfClassRule.Run(ctx, nil))
+		}
+	})
 }

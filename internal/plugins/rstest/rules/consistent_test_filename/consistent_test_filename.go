@@ -26,6 +26,27 @@ type options struct {
 	allTestPattern *esregexp.RegExp
 }
 
+type parsedOptions struct {
+	options options
+	ok      bool
+}
+
+var defaultOptions = func() parsedOptions {
+	opts, ok := parseOptions(nil)
+	return parsedOptions{options: opts, ok: ok}
+}()
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) (options, bool) {
+	if len(rawOptions) == 0 {
+		return defaultOptions.options, defaultOptions.ok
+	}
+	cached := rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		opts, ok := parseOptions(rawOptions)
+		return parsedOptions{options: opts, ok: ok}
+	})
+	return cached.options, cached.ok
+}
+
 // parseOptions reports ok=false when either pattern fails to compile. The
 // schema already rejects an option that is not a valid regular expression, so
 // this only guards against the two engines disagreeing; the rule then stays
@@ -84,7 +105,7 @@ var ConsistentTestFilenameRule = rule.Rule{
 			return nil
 		}
 
-		opts, ok := parseOptions(options)
+		opts, ok := getOptions(ctx, options)
 		if !ok {
 			return nil
 		}

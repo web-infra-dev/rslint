@@ -8,6 +8,7 @@ import (
 
 type (
 	evaluatorFileKey            struct{ hasTypeChecker, hasRefs bool }
+	evaluatorNoGlobalsFileKey   struct{ hasTypeChecker, hasRefs bool }
 	evaluatorCallEscapesFileKey struct{ hasTypeChecker, hasRefs bool }
 	primitiveConstantsFileKey   struct{ hasTypeChecker, hasRefs bool }
 	withoutScopeFileKey         struct{}
@@ -33,6 +34,22 @@ func For(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
 		)
 		evaluator.GlobalAccess = ctx.Globals.Access
 		return evaluator
+	})
+}
+
+// ForWithoutGlobals returns the per-file static expression evaluator wired with
+// TypeChecker, SourceFile, and Refs, leaving GlobalAccess nil so disabled lint
+// globals (e.g. `/* global NaN:off */`) do not suppress folding. Use it only
+// for conservative safety checks (such as autofix vetoes) that must still see
+// standard language constants.
+func ForWithoutGlobals(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
+	key := evaluatorNoGlobalsFileKey{hasTypeChecker: ctx.TypeChecker != nil, hasRefs: ctx.Refs != nil}
+	return rule.CachedByFile(ctx, key, func() *staticeval.StaticStringEvaluator {
+		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(
+			ctx.TypeChecker,
+			ctx.SourceFile,
+			referenceResolver(ctx),
+		)
 	})
 }
 

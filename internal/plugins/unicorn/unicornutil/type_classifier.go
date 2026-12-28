@@ -65,8 +65,17 @@ type TypeClassifierOptions struct {
 // ClassifyType mirrors eslint-plugin-unicorn's getTypeScriptType plus the
 // normalizeType step used by createTypeCheckers.
 func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierOptions) TypeClass {
+	return classifyType(ctx, t, options, nil)
+}
+
+func classifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierOptions, visited map[*checker.Type]struct{}) TypeClass {
 	if t == nil {
 		return TypeUnknown
+	}
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return TypeUnknown
+		}
 	}
 	if utils.IsTypeAnyType(t) || utils.IsTypeUnknownType(t) || utils.IsIntrinsicErrorType(t) {
 		return TypeUnknown
@@ -83,17 +92,22 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 
 	if utils.IsTypeParameter(t) {
 		constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
-		if constraint == nil {
+		if constraint == nil || constraint == t {
 			return TypeUnknown
 		}
-		return ClassifyType(ctx, constraint, options)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[t] = struct{}{}
+		defer delete(visited, t)
+		return classifyType(ctx, constraint, options, visited)
 	}
 
 	if utils.IsUnionType(t) {
-		return classifyUnion(ctx, utils.UnionTypeParts(t), options)
+		return classifyUnion(ctx, utils.UnionTypeParts(t), options, visited)
 	}
 	if utils.IsIntersectionType(t) {
-		return classifyIntersection(ctx, utils.IntersectionTypeParts(t), options)
+		return classifyIntersection(ctx, utils.IntersectionTypeParts(t), options, visited)
 	}
 
 	if options.IsTargetType != nil && options.IsTargetType(t) {
@@ -102,7 +116,12 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 
 	constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
 	if constraint != nil && constraint != t {
-		return ClassifyType(ctx, constraint, options)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[t] = struct{}{}
+		defer delete(visited, t)
+		return classifyType(ctx, constraint, options, visited)
 	}
 
 	name, ok := TypeSymbolName(t)
@@ -124,7 +143,7 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 		return TypeTarget
 	}
 	if options.HeritageSymbolFlags != 0 &&
-		classifyHeritage(ctx, t, options) == TypeTarget {
+		classifyHeritage(ctx, t, options, visited) == TypeTarget {
 		return TypeTarget
 	}
 	if options.NonTargetTypeNames != nil && options.NonTargetTypeNames.Has(name) {
@@ -133,7 +152,7 @@ func ClassifyType(ctx rule.RuleContext, t *checker.Type, options TypeClassifierO
 	return TypeNonTarget
 }
 
-func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClassifierOptions) TypeClass {
+func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClassifierOptions, visited map[*checker.Type]struct{}) TypeClass {
 	classes := make([]TypeClass, 0, len(parts))
 	hadNullish := false
 	hadFalsy := false
@@ -147,7 +166,7 @@ func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClas
 			hadFalsy = true
 			continue
 		}
-		class := ClassifyType(ctx, part, options)
+		class := classifyType(ctx, part, options, visited)
 		if options.AllowNullishInMixedUnion && class == TypeNullish {
 			hadNullish = true
 			continue
@@ -190,10 +209,10 @@ func classifyUnion(ctx rule.RuleContext, parts []*checker.Type, options TypeClas
 	return TypeUnknown
 }
 
-func classifyIntersection(ctx rule.RuleContext, parts []*checker.Type, options TypeClassifierOptions) TypeClass {
+func classifyIntersection(ctx rule.RuleContext, parts []*checker.Type, options TypeClassifierOptions, visited map[*checker.Type]struct{}) TypeClass {
 	allNonTarget := true
 	for _, part := range parts {
-		class := ClassifyType(ctx, part, options)
+		class := classifyType(ctx, part, options, visited)
 		if class == TypeTarget {
 			return TypeTarget
 		}
@@ -205,7 +224,7 @@ func classifyIntersection(ctx rule.RuleContext, parts []*checker.Type, options T
 	return TypeUnknown
 }
 
-func classifyHeritage(ctx rule.RuleContext, t *checker.Type, options TypeClassifierOptions) TypeClass {
+func classifyHeritage(ctx rule.RuleContext, t *checker.Type, options TypeClassifierOptions, visited map[*checker.Type]struct{}) TypeClass {
 	symbol := checker.Type_symbol(t)
 	if symbol == nil || symbol.Flags()&options.HeritageSymbolFlags == 0 {
 		return TypeUnknown
@@ -224,8 +243,22 @@ func classifyHeritage(ctx rule.RuleContext, t *checker.Type, options TypeClassif
 	if declared == nil {
 		return TypeUnknown
 	}
-	for _, base := range ctx.TypeChecker.GetBaseTypes(declared) {
-		if ClassifyType(ctx, base, options) == TypeTarget {
+	if visited != nil {
+		if _, seen := visited[declared]; seen {
+			return TypeUnknown
+		}
+	}
+	bases := ctx.TypeChecker.GetBaseTypes(declared)
+	if len(bases) == 0 {
+		return TypeUnknown
+	}
+	if visited == nil {
+		visited = make(map[*checker.Type]struct{}, 4)
+	}
+	visited[declared] = struct{}{}
+	defer delete(visited, declared)
+	for _, base := range bases {
+		if classifyType(ctx, base, options, visited) == TypeTarget {
 			return TypeTarget
 		}
 	}

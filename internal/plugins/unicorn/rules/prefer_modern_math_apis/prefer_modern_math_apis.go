@@ -20,10 +20,23 @@ var PreferModernMathApisRule = rule.Rule{
 	Name:   "unicorn/prefer-modern-math-apis",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) { checkLog(ctx, node) },
-			ast.KindCallExpression:   func(node *ast.Node) { checkSqrt(ctx, node) },
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Math") {
+			return nil
 		}
+		hasLog := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "log") &&
+			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "LOG10E", "LOG2E", "LN10", "LN2")
+		hasSqrt := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "sqrt")
+		if !hasLog && !hasSqrt {
+			return nil
+		}
+		listeners := rule.RuleListeners{}
+		if hasLog {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) { checkLog(ctx, node) }
+		}
+		if hasSqrt {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) { checkSqrt(&ctx, node) }
+		}
+		return listeners
 	},
 }
 
@@ -115,12 +128,12 @@ func checkLog(ctx rule.RuleContext, node *ast.Node) {
 	})
 }
 
-func checkSqrt(ctx rule.RuleContext, node *ast.Node) {
+func checkSqrt(ctx *rule.RuleContext, node *ast.Node) {
 	call, ok := mathCall(node, "sqrt")
 	if !ok {
 		return
 	}
-	var keys unicornutil.ComputedKeyEvaluator
+	keys := unicornutil.NewComputedKeyEvaluator(ctx)
 	var additions, squares []*ast.Node
 	var collect func(*ast.Node) bool
 	collect = func(expression *ast.Node) bool {
@@ -157,9 +170,9 @@ func checkSqrt(ctx rule.RuleContext, node *ast.Node) {
 	if len(squares) > 1 {
 		method = "hypot"
 	}
-	autofix := canAutoFixSquares(ctx, node, squares) && ctx.Globals.Access("Math").IsDeclared() &&
-		unicornutil.IsGlobalReference(ctx, utils.ESTreeRuntimeExpression(call.Object))
-	report(ctx, call.Property, method, "Math.sqrt(…)", autofix, func() []rule.RuleFix {
+	autofix := canAutoFixSquares(*ctx, node, squares) && ctx.Globals.Access("Math").IsDeclared() &&
+		unicornutil.IsGlobalReference(*ctx, utils.ESTreeRuntimeExpression(call.Object))
+	report(*ctx, call.Property, method, "Math.sqrt(…)", autofix, func() []rule.RuleFix {
 		fixes := []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, call.Property, method)}
 		for _, addition := range additions {
 			plus := utils.TrimNodeTextRange(ctx.SourceFile, addition.AsBinaryExpression().OperatorToken)

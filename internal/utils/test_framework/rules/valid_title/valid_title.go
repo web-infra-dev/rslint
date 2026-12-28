@@ -195,7 +195,7 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			co := parseCompiledOptions(options)
+			co := getCompiledOptions(ctx, options)
 			if len(co.invalidPatterns) > 0 {
 				for _, bad := range co.invalidPatterns {
 					ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{

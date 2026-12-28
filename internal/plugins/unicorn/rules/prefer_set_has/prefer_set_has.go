@@ -98,11 +98,18 @@ var PreferSetHasRule = rule.Rule{
 	Name:   "unicorn/prefer-set-has",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if ctx.Refs == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "includes") {
+			return nil
+		}
 		opts := parseOptions(rawOptions)
 
 		return rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				checkIdentifier(ctx, opts, node)
+			ast.KindVariableDeclaration: func(node *ast.Node) {
+				name := node.Name()
+				if name == nil || !ast.IsIdentifier(name) {
+					return
+				}
+				checkIdentifier(ctx, opts, name)
 			},
 		}
 	},

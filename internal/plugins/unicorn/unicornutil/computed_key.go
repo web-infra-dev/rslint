@@ -8,15 +8,25 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"golang.org/x/text/unicode/norm"
 )
 
 // ComputedKeyEvaluator folds computed keys without resolving bindings. The zero
-// value is ready to use. Keep one evaluator per file or comparison.
+// value is ready to use; NewComputedKeyEvaluator shares the per-file
+// rulectx.WithoutScope evaluator when available.
 type ComputedKeyEvaluator struct {
+	ctx       *rule.RuleContext
 	evaluator *staticeval.StaticStringEvaluator
+}
+
+// NewComputedKeyEvaluator returns a ComputedKeyEvaluator backed lazily by the
+// shared per-file rulectx.WithoutScope evaluator.
+func NewComputedKeyEvaluator(ctx *rule.RuleContext) ComputedKeyEvaluator {
+	return ComputedKeyEvaluator{ctx: ctx}
 }
 
 // Eval keeps ordinary keys on the shared evaluator. It lowers supported pure
@@ -26,7 +36,11 @@ func (keys *ComputedKeyEvaluator) Eval(node *ast.Node) (string, bool) {
 		return "", false
 	}
 	if keys.evaluator == nil {
-		keys.evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		if keys.ctx != nil {
+			keys.evaluator = rulectx.WithoutScope(*keys.ctx)
+		} else {
+			keys.evaluator = staticeval.NewStaticStringEvaluatorWithoutScope()
+		}
 	}
 	evaluator := keys.evaluator
 	if text, ok := evaluator.EvalToString(node); ok {

@@ -46,6 +46,11 @@ func TestUnboundMethodExtras(t *testing.T) {
 		`const values = new Set<number>(); const alias = values; alias.add(1); expect(service.method).toBeOneOf(values);`,
 		`const values: any[] = []; const alias = values; expect(service.method).toBeOneOf(values);`,
 		`const values: Array<{ asymmetricMatch(received: () => void): boolean }> = []; const alias = values; expect(service.method).toBeOneOf(values);`,
+		// Cyclic local aliases inside toBeOneOf must terminate cleanly without stack overflow.
+		`const a: unknown = b; const b: unknown = a; expect(service.method).toBeOneOf([a]);`,
+		`const a: any = b; const b: any = a; expect(service.method).toBeOneOf([a]);`,
+		`const a: unknown = a; expect(service.method).toBeOneOf([a]);`,
+		`const a: unknown = condition ? b : 1; const b: unknown = a; expect(service.method).toBeOneOf([a]);`,
 		`expect(service.method).to.be.ok;`,
 		`expect(service.method)['toBeDefined']();`,
 		`import { expect as check } from '@rstest/core'; check(service.method).toBeDefined();`,

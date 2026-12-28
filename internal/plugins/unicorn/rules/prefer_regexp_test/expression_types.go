@@ -182,15 +182,29 @@ func combineTypes(types []expressionType, intersection bool) expressionType {
 }
 
 func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
+	return classifyCheckerType(ctx, t, nil)
+}
+
+func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) expressionType {
 	if t == nil || utils.IsTypeAnyType(t) || utils.IsTypeUnknownType(t) || utils.IsIntrinsicErrorType(t) {
 		return typeUnknown
+	}
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return typeUnknown
+		}
 	}
 	if utils.IsTypeParameter(t) {
 		constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
 		if constraint == nil || constraint == t {
 			return typeUnknown
 		}
-		return checkerType(ctx, constraint)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[t] = struct{}{}
+		defer delete(visited, t)
+		return classifyCheckerType(ctx, constraint, visited)
 	}
 	if utils.IsUnionType(t) || utils.IsIntersectionType(t) {
 		parts := utils.UnionTypeParts(t)
@@ -200,7 +214,7 @@ func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
 		}
 		classes := make([]expressionType, 0, len(parts))
 		for _, part := range parts {
-			classes = append(classes, checkerType(ctx, part))
+			classes = append(classes, classifyCheckerType(ctx, part, visited))
 		}
 		return combineTypes(classes, intersection)
 	}
@@ -211,9 +225,25 @@ func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
 		return typeRegExp
 	}
 	if symbol := checker.Type_symbol(t); symbol != nil && symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 && checker.Type_objectFlags(t)&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsReference) != 0 {
-		for _, base := range ctx.TypeChecker.GetBaseTypes(checker.Checker_getDeclaredTypeOfSymbol(ctx.TypeChecker, symbol)) {
-			if checkerType(ctx, base) == typeRegExp {
-				return typeRegExp
+		declared := checker.Checker_getDeclaredTypeOfSymbol(ctx.TypeChecker, symbol)
+		if declared != nil {
+			if visited != nil {
+				if _, seen := visited[declared]; seen {
+					return typeOther
+				}
+			}
+			bases := ctx.TypeChecker.GetBaseTypes(declared)
+			if len(bases) > 0 {
+				if visited == nil {
+					visited = make(map[*checker.Type]struct{}, 4)
+				}
+				visited[declared] = struct{}{}
+				defer delete(visited, declared)
+				for _, base := range bases {
+					if classifyCheckerType(ctx, base, visited) == typeRegExp {
+						return typeRegExp
+					}
+				}
 			}
 		}
 	}

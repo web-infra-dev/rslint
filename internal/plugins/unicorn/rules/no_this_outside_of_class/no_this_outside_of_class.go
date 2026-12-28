@@ -23,6 +23,9 @@ var NoThisOutsideOfClassRule = rule.Rule{
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		return nil
+	}
 	checkThis := func(node *ast.Node) {
 		if utils.IsInJsxTagName(node) {
 			return
@@ -37,14 +40,14 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 	return rule.RuleListeners{
 		ast.KindThisKeyword: checkThis,
-		ast.KindThisType: func(node *ast.Node) {
-			if isTypeQueryRoot(node) {
-				checkThis(node)
+		ast.KindTypeQuery: func(node *ast.Node) {
+			root := typeQueryRoot(node)
+			if root == nil {
+				return
 			}
-		},
-		ast.KindIdentifier: func(node *ast.Node) {
-			if node.AsIdentifier().Text == "this" && isTypeQueryRoot(node) {
-				checkThis(node)
+			if root.Kind == ast.KindThisType ||
+				(root.Kind == ast.KindIdentifier && root.AsIdentifier().Text == "this") {
+				checkThis(root)
 			}
 		},
 	}
@@ -140,14 +143,18 @@ func hasThisParameter(node *ast.Node) bool {
 	return false
 }
 
-func isTypeQueryRoot(node *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil && current.Parent.Kind == ast.KindQualifiedName {
-		qualified := current.Parent.AsQualifiedName()
-		if qualified == nil || qualified.Left != current {
-			return false
-		}
-		current = current.Parent
+func typeQueryRoot(node *ast.Node) *ast.Node {
+	typeQuery := node.AsTypeQueryNode()
+	if typeQuery == nil {
+		return nil
 	}
-	return current != nil && current.Parent != nil && current.Parent.Kind == ast.KindTypeQuery
+	current := typeQuery.ExprName
+	for current != nil && current.Kind == ast.KindQualifiedName {
+		qualified := current.AsQualifiedName()
+		if qualified == nil {
+			return nil
+		}
+		current = qualified.Left
+	}
+	return current
 }

@@ -25,6 +25,9 @@ var PreferDateNowRule = rule.Rule{
 	Name:   "unicorn/prefer-date-now",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Date") {
+			return nil
+		}
 		report := func(node, replacement *ast.Node, message rule.RuleMessage) {
 			ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 				fixes := []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, replacement, "Date.now()")}

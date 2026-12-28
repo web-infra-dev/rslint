@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const (
@@ -378,7 +379,7 @@ func (state *ruleState) rememberStaticIdentifier(identifier *ast.Node, value str
 
 func (state *ruleState) staticStringEvaluator() *staticeval.StaticStringEvaluator {
 	if state.staticStrings == nil {
-		state.staticStrings = staticeval.NewStaticStringEvaluatorWithSourceFile(state.ctx.TypeChecker, state.ctx.SourceFile)
+		state.staticStrings = rulectx.For(state.ctx)
 	}
 	return state.staticStrings
 }

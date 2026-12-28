@@ -3,6 +3,7 @@ package valid_title
 import (
 	"strings"
 
+	"github.com/web-infra-dev/rslint/internal/rule"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -174,6 +175,15 @@ func fillMatcherField(ms *matchersByFn, key string, raw interface{}, optionPath 
 	}
 
 	return invalids
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	if len(options) == 0 {
+		return compiledOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+		return parseCompiledOptions(options)
+	})
 }
 
 func parseCompiledOptions(options []any) compiledOptions {
