@@ -372,7 +372,7 @@ var StrictRule = rule.Rule{
 		if m == modeFunction {
 			return buildFunctionModeListeners(ctx)
 		}
-		if !sourceFileMayHaveUseStrictDirective(ctx.SourceFile) {
+		if m == modeGlobal && !sourceFileMayHaveUseStrictDirective(ctx.SourceFile) {
 			return nil
 		}
 		return buildSimpleListeners(ctx, m)

@@ -21,10 +21,11 @@ var NoOctalEscapeRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {
 				raw := scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, node, false)
-				if strings.IndexByte(raw, '\\') < 0 {
+				first := strings.IndexByte(raw, '\\')
+				if first < 0 {
 					return
 				}
-				if seq := findOctalEscape(raw); seq != "" {
+				if seq := findOctalEscapeFrom(raw, first); seq != "" {
 					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "octalEscapeSequence",
 						Description: fmt.Sprintf("Don't use octal: '\\%s'. Use '\\u....' instead.", seq),
@@ -47,17 +48,16 @@ var NoOctalEscapeRule = rule.Rule{
 //   - \\ (escaped backslash) — skipped as a pair
 //   - Only the first octal escape per string is reported
 func findOctalEscape(raw string) string {
+	first := strings.IndexByte(raw, '\\')
+	if first < 0 {
+		return ""
+	}
+	return findOctalEscapeFrom(raw, first)
+}
+
+func findOctalEscapeFrom(raw string, i int) string {
 	n := len(raw)
-	i := 0
-	for i < n {
-		rel := strings.IndexByte(raw[i:], '\\')
-		if rel < 0 {
-			return ""
-		}
-		i += rel
-		if i+1 >= n {
-			break
-		}
+	for i+1 < n {
 		next := raw[i+1]
 
 		switch {
@@ -72,6 +72,15 @@ func findOctalEscape(raw string) string {
 		default:
 			i += 2 // other escape (\n, \t, \x, \u, \0 alone, etc.)
 		}
+
+		if i+1 >= n {
+			break
+		}
+		rel := strings.IndexByte(raw[i:], '\\')
+		if rel < 0 {
+			return ""
+		}
+		i += rel
 	}
 	return ""
 }
