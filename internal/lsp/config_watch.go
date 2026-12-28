@@ -209,10 +209,14 @@ func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, params *lsprot
 	if params == nil {
 		return nil
 	}
-	if s.lintPrograms != nil &&
-		s.lintPrograms.DidChangeWatchedFiles(params.Changes) {
-		s.invalidateOpenDocumentDiagnostics()
-		_ = s.RefreshDiagnostics(ctx)
+	if s.lintPrograms != nil {
+		update := s.lintPrograms.didChangeWatchedFiles(params.Changes)
+		if update.fullRefresh {
+			s.invalidateOpenDocumentDiagnostics()
+			_ = s.RefreshDiagnostics(ctx)
+		} else {
+			s.refreshWatchedDiagnostics(update)
+		}
 	}
 
 	needsTypeInfoRebuild := false

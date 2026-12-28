@@ -15,6 +15,44 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+func isURIScheme(scheme string) bool {
+	if len(scheme) == 0 {
+		return false
+	}
+	if !tspath.IsVolumeCharacter(scheme[0]) {
+		return false
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		if tspath.IsVolumeCharacter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isDiskDocumentURI reports whether uri refers to a disk-backed document
+// (file:// URI or raw filesystem path) rather than a virtual/non-disk URI
+// scheme such as untitled: or vscode-notebook-cell:.
+func isDiskDocumentURI(uri lsproto.DocumentUri) bool {
+	s := string(uri)
+	if s == "" {
+		return false
+	}
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return true
+	}
+	if colon == 1 && tspath.IsVolumeCharacter(s[0]) {
+		return true
+	}
+	if colon > 0 && isURIScheme(s[:colon]) {
+		return strings.EqualFold(s[:colon], "file")
+	}
+	return true
+}
+
 func (s *Server) currentEditorOverlayFSForTarget(
 	uri lsproto.DocumentUri,
 	target target.File,
@@ -45,7 +83,7 @@ func (s *Server) currentEditorOverlayFilesForFrozenTarget(
 		contentByPhysicalPath[physicalPath] = content
 	}
 	for documentURI, documentContent := range s.documents {
-		if documentURI == uri {
+		if documentURI == uri || !isDiskDocumentURI(documentURI) {
 			continue
 		}
 		add(uriToPath(documentURI), documentContent)

@@ -144,7 +144,7 @@ func (p *documentGenerationProvider) AcquireGeneration(
 	}()
 	if p.requestPrograms != nil {
 		loaders, release = p.requestPrograms(ctx, p.uri, snapshot.target)
-	} else if server.lintPrograms.Usable() {
+	} else if server.lintPrograms.Usable() && isDiskDocumentURI(p.uri) {
 		resident := server.lintPrograms.request(ctx, p.uri, snapshot.target)
 		loaders = lintProjectLoaders{program: resident.load, metadata: resident.loadMetadata}
 		release = resident.finalize

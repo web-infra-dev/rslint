@@ -20,7 +20,7 @@ func (s *Server) handleDidOpen(ctx context.Context, params *lsproto.DidOpenTextD
 	var affected []lsproto.DocumentUri
 	if s.lintPrograms != nil {
 		existedOnDisk := false
-		if s.fs != nil {
+		if s.fs != nil && isDiskDocumentURI(uri) {
 			if rooted, ok := tspath.TryRootedFilePathFromAbsolute(uriToPath(uri)); ok {
 				existedOnDisk = s.fs.FileExists(rooted)
 			}
@@ -86,18 +86,29 @@ func (s *Server) handleDidSave(ctx context.Context, params *lsproto.DidSaveTextD
 	// would schedule redundant diagnostics.
 	delete(s.lintSchedule.pending, uri)
 
+	var update programStoreUpdate
 	if s.lintPrograms != nil && forwardSave {
-		s.lintPrograms.DidSave(uri, open)
+		update = s.lintPrograms.DidSave(uri, open)
+	} else if forwardSave && isDiskDocumentURI(uri) && (!open || !isLintableScriptFile(uri)) {
+		update.fullRefresh = true
 	}
 
 	s.refreshUncoveredDocument(ctx, uri)
 
 	if s.initialized {
 		if forwardSave {
-			// Saving a dependency can change other open documents' diagnostics
-			// without invalidating their resident Programs.
-			s.invalidateOpenDocumentDiagnostics()
-			_ = s.RefreshDiagnostics(ctx)
+			if update.fullRefresh {
+				s.invalidateOpenDocumentDiagnostics()
+				_ = s.RefreshDiagnostics(ctx)
+			} else {
+				// Saving a dependency can change open documents that share a
+				// project or observed lookup without invalidating unrelated
+				// projects.
+				s.invalidateDocumentInputsImmediate(uri, update.affectedOwners)
+				if open && isLintableScriptFile(uri) {
+					s.queueDiagnostics(uri)
+				}
+			}
 		} else {
 			s.queueDiagnostics(uri)
 		}
@@ -110,7 +121,7 @@ func (s *Server) handleDidSave(ctx context.Context, params *lsproto.DidSaveTextD
 // refresh once per uncovered physical directory. Config/watch refreshes can
 // retry failures; content-only edits retain the last-good generation.
 func (s *Server) refreshUncoveredDocument(ctx context.Context, uri lsproto.DocumentUri) {
-	if !s.configDiscoveryActive || !isLintableScriptFile(uri) {
+	if !s.configDiscoveryActive || !isDiskDocumentURI(uri) || !isLintableScriptFile(uri) {
 		return
 	}
 	identity := config.FreezeFileIdentity(uriToPath(uri), s.fs)

@@ -1,9 +1,12 @@
 package lsp
 
 import (
+	"cmp"
 	"context"
 	"maps"
+	"runtime"
 	"slices"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -18,35 +21,113 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+// defaultMaxResidentPrograms caps the number of full configured TypeScript
+// Programs kept resident simultaneously for background open tabs. Active
+// borrowed Programs are never evicted early; least-recently-used idle
+// background Programs drop their heavy compiler state while retaining a tiny
+// path-only summary so unrelated edits do not thrash them and evicted tabs
+// rebuild transparently on demand.
+const defaultMaxResidentPrograms = 6
+
+var programEvictionGCRunning atomic.Bool
+
+func triggerProgramEvictionGC() {
+	if !programEvictionGCRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer programEvictionGCRunning.Store(false)
+		runtime.GC()
+	}()
+}
+
 // lintProgramStore owns the configured Programs selected by open documents.
 // Explicit and discovered projects share the same editor construction semantics.
 type lintProgramStore struct {
 	server              *Server
 	generation          uint64
+	accessSeq           uint64
+	maxPrograms         int
 	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
 	parseCache          *hostfs.ParseCache
 	coverage            *lintProgramCoverage
 	programs            map[lintProgramKey]*lintProgramState
+	evictedPrograms     map[lintProgramKey]*evictedProgramDeps
 	projectMetadata     map[string]*lintProjectMetadata
 	observedRootConfigs map[string]struct{}
 }
 
 type lintProgramKey = tspath.PathKey
 
+type programStoreUpdate struct {
+	fullRefresh    bool
+	affectedOwners []lsproto.DocumentUri
+}
+
+type watchedFilesUpdate struct {
+	fullRefresh    bool
+	affectedOwners []lsproto.DocumentUri
+	changedPaths   []lsproto.DocumentUri
+}
+
+func (u watchedFilesUpdate) needsRefresh() bool {
+	return u.fullRefresh || len(u.affectedOwners) > 0 || len(u.changedPaths) > 0
+}
+
+// projectRootIdentity freezes one project directory's lexical and physical
+// identities at build time so canonical-path events under a symlinked
+// workspace root (such as macOS /var -> /private/var) project cleanly back
+// into the project's lexical path space without raw byte slicing.
+type projectRootIdentity struct {
+	lexical         string
+	canonical       string
+	lexicalKey      tspath.PathKey
+	canonicalKey    tspath.PathKey
+	caseSensitivity tspath.CaseSensitivity
+}
+
+type projectCommandLine struct {
+	commandLine *tsoptions.ParsedCommandLine
+	root        projectRootIdentity
+}
+
 type lintProgramState struct {
-	program    *compiler.Program
-	tracker    *lintTrackingFS
-	sources    *hostfs.ProgramSourceLookup
-	overlayFS  *frozenLintTargetOverlayFS
-	dirtyFiles map[tspath.PathKey]struct{}
+	program      *compiler.Program
+	tracker      *lintTrackingFS
+	sources      *hostfs.ProgramSourceLookup
+	overlayFS    *frozenLintTargetOverlayFS
+	dirtyFiles   map[tspath.PathKey]struct{}
 	// A detached typed request keeps the compiler host's filesystem immutable
 	// until its finalizer returns to the dispatch loop.
-	borrowers int
+	borrowers    int
+	lastUsed     uint64
+	root         projectRootIdentity
+	commandLines []projectCommandLine
+	// Sources that were symlink-aliased (or outside root) at build time map
+	// their lexical/source PathKeys to their build-time canonical PathKey so
+	// eviction needs zero disk I/O and replacement invalidates cleanly.
+	aliasedSourceKeys map[tspath.PathKey]tspath.PathKey
+	// Physical PathKeys belonging to any symlink-aliased source or shared by
+	// multiple SourceFiles in this Program. Content changes matching one of
+	// these keys rebuild rather than incrementally updating only one path.
+	aliasedPhysicalKeys map[tspath.PathKey]struct{}
 	// Failed lookups close the gap between a file appearing and the client's
-	// corresponding watcher notification.
+	// corresponding watcher notification; seenFiles tracks exact observed files
+	// for redirected symlinked dependencies.
 	failedLookups            map[tspath.PathKey]struct{}
+	seenFiles                map[tspath.PathKey]struct{}
 	selectedSourceIdentities map[tspath.PathKey]tspath.PathKey
 	metadata                 *lintProjectMetadata
+}
+
+// evictedProgramDeps retains lightweight config/path dependency metadata for
+// open tabs whose resident Program was evicted by the residency cap. It holds
+// no *compiler.Program, checker, overlay, source AST, or VFS refs.
+type evictedProgramDeps struct {
+	root          projectRootIdentity
+	commandLines  []projectCommandLine
+	sourcePaths   map[tspath.PathKey]struct{}
+	failedLookups map[tspath.PathKey]struct{}
 }
 
 type lintProgramRequest struct {
@@ -71,10 +152,12 @@ type lintProgramRequest struct {
 func newLintProgramStore(server *Server) *lintProgramStore {
 	return &lintProgramStore{
 		server:              server,
+		maxPrograms:         defaultMaxResidentPrograms,
 		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
 		parseCache:          hostfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
 		programs:            make(map[lintProgramKey]*lintProgramState),
+		evictedPrograms:     make(map[lintProgramKey]*evictedProgramDeps),
 		projectMetadata:     make(map[string]*lintProjectMetadata),
 		observedRootConfigs: make(map[string]struct{}),
 	}
@@ -306,6 +389,7 @@ func (r *lintProgramRequest) load(
 		if !graphReused {
 			allGraphsReused = false
 			clear(state.failedLookups)
+			clear(state.seenFiles)
 			clear(state.selectedSourceIdentities)
 			break
 		}
@@ -317,6 +401,8 @@ func (r *lintProgramRequest) load(
 		state.sources.UpdateProgramForReusedGraph(program, r.overlayFS)
 	} else {
 		state.sources = hostfs.NewProgramSourceLookup(program, r.overlayFS)
+		state.recordAliasedSources(state.tracker.Inner, r.store.server.fs)
+		state.recordProjectReferences(state.tracker.Inner, r.store.server.fs)
 	}
 	clear(state.dirtyFiles)
 	added, safe := r.cover(state)
@@ -407,7 +493,9 @@ func (r *lintProgramRequest) rebuild(
 			sources:                  hostfs.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
 			dirtyFiles:               make(map[tspath.PathKey]struct{}),
+			root:                     newProjectRootIdentity(program.GetCurrentDirectory().AsString(), tracker.Inner, r.store.server.fs),
 			failedLookups:            make(map[tspath.PathKey]struct{}),
+			seenFiles:                make(map[tspath.PathKey]struct{}),
 			selectedSourceIdentities: make(map[tspath.PathKey]tspath.PathKey),
 			metadata:                 metadata,
 		}
@@ -433,8 +521,12 @@ func (r *lintProgramRequest) rebuild(
 			// once, but do not retain it across the uncovered interval.
 			return program, sourceFile, nil
 		}
-		delete(r.store.projectMetadata, configFileName)
-		r.store.programs[r.key(configFileName)] = state
+		state.recordAliasedSources(tracker.Inner, r.store.server.fs)
+		state.recordProjectReferences(tracker.Inner, r.store.server.fs)
+		r.store.deleteProjectMetadata(configFileName)
+		key := r.key(configFileName)
+		delete(r.store.evictedPrograms, key)
+		r.store.programs[key] = state
 		return r.result(configFileName, state)
 	}
 	panic("unreachable")
@@ -457,6 +549,8 @@ func (r *lintProgramRequest) result(
 			r.borrowedState = state
 		}
 		state.rememberSelectedTarget(r.target, r.store.server.fs)
+		r.store.accessSeq++
+		state.lastUsed = r.store.accessSeq
 		r.usedKey = r.key(configFileName)
 		r.usedState = state
 	}
@@ -483,7 +577,7 @@ func (r *lintProgramRequest) cover(state *lintProgramState) (added bool, safe bo
 
 func (r *lintProgramRequest) coverWithContext(ctx context.Context, state *lintProgramState) (added bool, safe bool) {
 	lookups := state.tracker.drain()
-	state.recordFailedLookups(lookups, r.store.server.fs)
+	state.recordLookups(lookups, state.tracker.Inner, r.store.server.fs)
 	return r.store.ensureCoverage(ctx, lookups.seenFiles, state.program.GetCurrentDirectory().AsString())
 }
 
@@ -545,16 +639,7 @@ func (r *lintProgramRequest) finalize() {
 	// Covering drains and resets the shared filesystem tracker. The last
 	// borrower can cover all reads from this frozen Program.
 	if r.usedState.borrowers == 0 {
-		needsCoverage := updateOwner
-		if !needsCoverage {
-			for _, key := range r.store.documentPrograms {
-				if key == r.usedKey {
-					needsCoverage = true
-					break
-				}
-			}
-		}
-		if !needsCoverage {
+		if !updateOwner && !r.store.hasProgramOwner(r.usedKey) {
 			return
 		}
 		added, safe := r.coverWithContext(ctx, r.usedState)
@@ -575,25 +660,71 @@ func (s *Server) releaseDocumentProgram(uri lsproto.DocumentUri) {
 	}
 }
 
-// prune bounds Program and parsed-source residency to document ownership and
-// requests still establishing ownership of a borrowed state.
+// prune bounds Program and parsed-source residency to document ownership,
+// requests still establishing ownership of a borrowed state, and the
+// least-recently-used background residency cap.
 func (s *lintProgramStore) prune() {
 	live := make(map[lintProgramKey]bool, len(s.documentPrograms))
 	for _, key := range s.documentPrograms {
 		live[key] = true
 	}
-	programs := make([]*compiler.Program, 0, len(s.programs))
+	for key := range s.evictedPrograms {
+		if !live[key] {
+			delete(s.evictedPrograms, key)
+		}
+	}
+	evicted := false
 	for key, state := range s.programs {
 		if !live[key] && state.borrowers == 0 {
 			delete(s.programs, key)
-		} else {
-			programs = append(programs, state.program)
+			delete(s.evictedPrograms, key)
+			if state.metadata != nil {
+				s.deleteProjectMetadata(state.metadata.configPath)
+			}
+			evicted = true
 		}
+	}
+	if s.maxPrograms > 0 && len(s.programs) > s.maxPrograms {
+		// Retain the maxPrograms most-recently-used Programs as the active
+		// working set; evict any idle Programs outside that set. Borrowed
+		// Programs outside the set are evicted when their final borrower ends.
+		ordered := make([]lintProgramKey, 0, len(s.programs))
+		for key := range s.programs {
+			ordered = append(ordered, key)
+		}
+		slices.SortFunc(ordered, func(a, b lintProgramKey) int {
+			if c := cmp.Compare(s.programs[b].lastUsed, s.programs[a].lastUsed); c != 0 {
+				return c
+			}
+			return cmp.Compare(b, a)
+		})
+		for _, key := range ordered[s.maxPrograms:] {
+			state := s.programs[key]
+			if state.borrowers != 0 {
+				continue
+			}
+			delete(s.programs, key)
+			if state.metadata != nil {
+				s.deleteProjectMetadata(state.metadata.configPath)
+			}
+			evicted = true
+			if live[key] {
+				s.evictedPrograms[key] = newEvictedProgramDeps(state, s.server.fs)
+			}
+		}
+	}
+	programs := make([]*compiler.Program, 0, len(s.programs))
+	for _, state := range s.programs {
+		programs = append(programs, state.program)
 	}
 	s.parseCache.RetainOnly(programs)
 	if len(s.documentPrograms) == 0 && len(programs) == 0 {
 		clear(s.projectMetadata)
 		clear(s.observedRootConfigs)
+		clear(s.evictedPrograms)
+	}
+	if evicted {
+		triggerProgramEvictionGC()
 	}
 }
 
@@ -602,31 +733,57 @@ func (s *lintProgramStore) DidOpen(
 	content string,
 	existedOnDisk bool,
 ) []lsproto.DocumentUri {
+	if !isDiskDocumentURI(uri) {
+		return nil
+	}
+	filePath := uriToPath(uri)
+	if _, ok := lspTryRootedFilePath(filePath); !ok {
+		// Non-disk buffers cannot enter configured disk projects.
+		return nil
+	}
 	if !existedOnDisk {
 		s.Invalidate()
 		return nil
 	}
-	return s.markContent(uriToPath(uri), content, true)
+	return s.markContent(filePath, content, true)
 }
 
 func (s *lintProgramStore) DidChange(uri lsproto.DocumentUri, content string) []lsproto.DocumentUri {
-	return s.markContent(uriToPath(uri), content, false)
+	if !isDiskDocumentURI(uri) {
+		return nil
+	}
+	filePath := uriToPath(uri)
+	if _, ok := lspTryRootedFilePath(filePath); !ok {
+		return nil
+	}
+	return s.markContent(filePath, content, false)
 }
 
-func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) {
-	if !open {
-		s.Invalidate()
-		return
+func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programStoreUpdate {
+	if !isDiskDocumentURI(uri) {
+		return programStoreUpdate{}
 	}
-	s.markContent(uriToPath(uri), s.server.documents[uri], false)
+	filePath := tspath.NormalizePath(uriToPath(uri))
+	if !open || !isLintableScriptFile(uri) || s.isObservedRootConfig(filePath) {
+		s.Invalidate()
+		return programStoreUpdate{fullRefresh: true}
+	}
+	owners := s.markSavedContent(filePath, uri, s.server.documents[uri], s.server.fs)
+	return programStoreUpdate{affectedOwners: owners}
 }
 
 func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentUri {
 	delete(s.documentPrograms, uri)
 	defer s.prune()
+	if !isDiskDocumentURI(uri) {
+		return nil
+	}
 	filePath := uriToPath(uri)
 	rooted, ok := lspTryRootedFilePath(filePath)
 	if !ok {
+		return nil
+	}
+	if s.server.fs == nil {
 		s.Invalidate()
 		return nil
 	}
@@ -644,24 +801,50 @@ func (s *lintProgramStore) DidClose(uri lsproto.DocumentUri) []lsproto.DocumentU
 func (s *lintProgramStore) DidChangeWatchedFiles(
 	changes []*lsproto.FileEvent,
 ) bool {
-	needsRefresh := false
+	return s.didChangeWatchedFiles(changes).needsRefresh()
+}
+
+func (s *lintProgramStore) didChangeWatchedFiles(
+	changes []*lsproto.FileEvent,
+) watchedFilesUpdate {
+	var update watchedFilesUpdate
+	affectedSet := make(map[lsproto.DocumentUri]struct{})
+	var batchFS vfs.FS
+	getBatchFS := func() vfs.FS {
+		if batchFS == nil && s.server.fs != nil {
+			batchFS = cachedvfs.From(s.server.fs)
+		}
+		return batchFS
+	}
 	for _, change := range changes {
+		if change == nil {
+			continue
+		}
 		if s.isOpenSourceOverlayWatchChange(change) {
 			uri := change.Uri
-			s.markContent(
+			owners := s.markSavedContent(
 				uriToPath(uri),
+				uri,
 				s.server.documents[uri],
-				false,
+				getBatchFS(),
 			)
-			// A dependent document can still display older diagnostics even
-			// when its Program has already incorporated the saved buffer.
-			needsRefresh = true
+			for _, owner := range owners {
+				if _, seen := affectedSet[owner]; !seen {
+					affectedSet[owner] = struct{}{}
+					update.affectedOwners = append(update.affectedOwners, owner)
+				}
+			}
+			update.changedPaths = append(update.changedPaths, uri)
 			continue
 		}
 		invalidated := s.Invalidate()
-		return invalidated || needsRefresh || len(s.server.documents) > 0
+		update.fullRefresh = invalidated ||
+			len(update.affectedOwners) > 0 ||
+			len(update.changedPaths) > 0 ||
+			len(s.server.documents) > 0
+		return update
 	}
-	return needsRefresh
+	return update
 }
 
 func (s *lintProgramStore) isOpenSourceOverlayWatchChange(
@@ -672,20 +855,211 @@ func (s *lintProgramStore) isOpenSourceOverlayWatchChange(
 	}
 	uri := change.Uri
 	_, open := s.server.documents[uri]
-	return open && isLintableScriptFile(uri)
+	return open && isDiskDocumentURI(uri) && isLintableScriptFile(uri)
 }
 
 func (s *lintProgramStore) Invalidate() bool {
 	s.generation++
-	hadState := len(s.programs) != 0 ||
+	hadPrograms := len(s.programs) != 0
+	hadState := hadPrograms ||
+		len(s.evictedPrograms) != 0 ||
 		len(s.projectMetadata) != 0 ||
 		len(s.observedRootConfigs) != 0
 	clear(s.programs)
+	clear(s.evictedPrograms)
 	clear(s.documentPrograms)
 	s.parseCache.RetainOnly(nil)
 	clear(s.projectMetadata)
 	clear(s.observedRootConfigs)
+	if hadPrograms {
+		triggerProgramEvictionGC()
+	}
 	return hadState
+}
+
+func (s *lintProgramStore) deleteProjectMetadata(configPath string) {
+	if configPath == "" || len(s.projectMetadata) == 0 {
+		return
+	}
+	delete(s.projectMetadata, configPath)
+	targetKey := lintProgramLexicalPathID(configPath, s.server.fs)
+	for key := range s.projectMetadata {
+		if lintProgramLexicalPathID(key, s.server.fs) == targetKey {
+			delete(s.projectMetadata, key)
+		}
+	}
+}
+
+func (s *lintProgramStore) isObservedRootConfig(filePath string) bool {
+	if len(s.observedRootConfigs) == 0 || filePath == "" {
+		return false
+	}
+	targetID := lintProgramLexicalPathID(filePath, s.server.fs)
+	for configPath := range s.observedRootConfigs {
+		if lintProgramLexicalPathID(configPath, s.server.fs) == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *lintProgramStore) hasProgramOwner(target lintProgramKey) bool {
+	for _, key := range s.documentPrograms {
+		if key == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *lintProgramStore) hasTrackedProgram(uri lsproto.DocumentUri) bool {
+	key, owned := s.documentPrograms[uri]
+	if !owned {
+		return false
+	}
+	if _, resident := s.programs[key]; resident {
+		return true
+	}
+	_, evicted := s.evictedPrograms[key]
+	return evicted
+}
+
+func (s *lintProgramStore) ownersForKeys(keys map[lintProgramKey]struct{}) []lsproto.DocumentUri {
+	if len(keys) == 0 {
+		return nil
+	}
+	var documents []lsproto.DocumentUri
+	for uri, key := range s.documentPrograms {
+		if _, affected := keys[key]; affected {
+			documents = append(documents, uri)
+		}
+	}
+	return documents
+}
+
+type eventPathIdentity struct {
+	fs                vfs.FS
+	fileName          string
+	lexicalID         tspath.PathKey
+	canonicalResolved bool
+	canonicalPath     string
+	physicalID        tspath.PathKey
+}
+
+func newEventPathIdentity(fileName string, fs vfs.FS) *eventPathIdentity {
+	fileName = tspath.NormalizePath(fileName)
+	return &eventPathIdentity{
+		fs:        fs,
+		fileName:  fileName,
+		lexicalID: lintProgramLexicalPathID(fileName, fs),
+	}
+}
+
+func (id *eventPathIdentity) resolveCanonical() {
+	if id.canonicalResolved {
+		return
+	}
+	id.canonicalResolved = true
+	id.canonicalPath = id.fileName
+	if id.fs != nil {
+		// An unsaved dependency can live beneath a directory alias even when
+		// its missing suffix cannot be resolved by disk Realpath.
+		id.canonicalPath = tspath.NormalizePath(config.FreezeFileIdentity(id.fileName, id.fs).CanonicalPath)
+	}
+	id.physicalID = lintProgramLexicalPathID(id.canonicalPath, id.fs)
+}
+
+func (id *eventPathIdentity) canonical() string {
+	id.resolveCanonical()
+	return id.canonicalPath
+}
+
+func (id *eventPathIdentity) physical() tspath.PathKey {
+	id.resolveCanonical()
+	return id.physicalID
+}
+
+func newProjectRootIdentity(cwd string, lookupFS vfs.FS, baseFS vfs.FS) projectRootIdentity {
+	if lookupFS == nil {
+		lookupFS = baseFS
+	}
+	cwdIdentity := config.FreezeFileIdentity(cwd, lookupFS)
+	return projectRootIdentity{
+		lexical:         cwdIdentity.Path,
+		canonical:       cwdIdentity.CanonicalPath,
+		lexicalKey:      lintProgramLexicalPathID(cwdIdentity.Path, baseFS),
+		canonicalKey:    lintProgramLexicalPathID(cwdIdentity.CanonicalPath, baseFS),
+		caseSensitivity: hostfs.VFSCaseSensitivity(baseFS),
+	}
+}
+
+func (r projectRootIdentity) projectPath(path string) (string, tspath.PathKey, bool) {
+	if path == "" || r.lexical == "" || r.canonical == "" || r.lexicalKey == r.canonicalKey {
+		return "", "", false
+	}
+	rel, within := config.RelativePathWithinConfigRoot(path, r.canonical, r.caseSensitivity.IsCaseSensitive())
+	if !within {
+		return "", "", false
+	}
+	projected := r.lexical
+	if rel != "" {
+		projected = tspath.NormalizePath(tspath.CombinePaths(r.lexical, rel))
+	}
+	return projected, hostfs.PathKey(projected, "", r.caseSensitivity), true
+}
+
+func (r projectRootIdentity) matchesProjectedKey(id *eventPathIdentity, match func(tspath.PathKey) bool) bool {
+	if _, key, ok := r.projectPath(id.fileName); ok && key != id.lexicalID && match(key) {
+		return true
+	}
+	if canonical := id.canonical(); canonical != id.fileName {
+		if _, key, ok := r.projectPath(canonical); ok && key != id.lexicalID && match(key) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesProjectRoots(
+	root projectRootIdentity,
+	commandLines []projectCommandLine,
+	id *eventPathIdentity,
+	match func(tspath.PathKey) bool,
+) bool {
+	if match(id.lexicalID) {
+		return true
+	}
+	if _, key, ok := root.projectPath(id.fileName); ok && key != id.lexicalID && match(key) {
+		return true
+	}
+	if physical := id.physical(); physical != id.lexicalID && match(physical) {
+		return true
+	}
+	if canonical := id.canonical(); canonical != id.fileName {
+		if _, key, ok := root.projectPath(canonical); ok && key != id.lexicalID && match(key) {
+			return true
+		}
+	}
+	for i := 1; i < len(commandLines); i++ {
+		if commandLines[i].root.matchesProjectedKey(id, match) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r projectRootIdentity) isUnaliasedPath(lexical string, canonical string, fs vfs.FS) bool {
+	if lintProgramLexicalPathID(lexical, fs) == lintProgramLexicalPathID(canonical, fs) {
+		return true
+	}
+	if r.lexical == "" || r.canonical == "" || r.lexicalKey == r.canonicalKey {
+		return false
+	}
+	cs := hostfs.VFSCaseSensitivity(fs)
+	caseSensitive := cs.IsCaseSensitive()
+	lexRel, lexWithin := config.RelativePathWithinConfigRoot(lexical, r.lexical, caseSensitive)
+	physRel, physWithin := config.RelativePathWithinConfigRoot(canonical, r.canonical, caseSensitive)
+	return lexWithin && physWithin && tspath.ComparePaths(lexRel, physRel, cs) == 0
 }
 
 func commandLinePossiblyMatchesFileName(
@@ -706,84 +1080,215 @@ func commandLinePossiblyMatchesFileName(
 	return false
 }
 
-func (s *lintProgramStore) markContent(
+func commandLineMatchesEventPath(
+	commandLine *tsoptions.ParsedCommandLine,
+	root projectRootIdentity,
+	id *eventPathIdentity,
+) bool {
+	if commandLine == nil {
+		return false
+	}
+	if commandLinePossiblyMatchesFileName(commandLine, id.fileName) {
+		return true
+	}
+	if projected, _, ok := root.projectPath(id.fileName); ok && projected != id.fileName && commandLinePossiblyMatchesFileName(commandLine, projected) {
+		return true
+	}
+	if canonical := id.canonical(); canonical != id.fileName {
+		if commandLinePossiblyMatchesFileName(commandLine, canonical) {
+			return true
+		}
+		if projected, _, ok := root.projectPath(canonical); ok && projected != id.fileName && projected != canonical && commandLinePossiblyMatchesFileName(commandLine, projected) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesCommandLines(commandLines []projectCommandLine, id *eventPathIdentity) bool {
+	for _, entry := range commandLines {
+		if commandLineMatchesEventPath(entry.commandLine, entry.root, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.FS) {
+	if s.program == nil {
+		s.commandLines = nil
+		return
+	}
+	commandLines := make([]projectCommandLine, 0, 1)
+	if cl := s.program.CommandLine(); cl != nil {
+		commandLines = append(commandLines, projectCommandLine{commandLine: cl, root: s.root})
+	}
+	s.program.RangeResolvedProjectReference(func(_ tspath.PathKey, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		if parsed == nil {
+			return true
+		}
+		refDir := parsed.BaseDirectory().AsString()
+		if refDir == "" {
+			if cfg := parsed.ConfigFileName().AsString(); cfg != "" {
+				refDir = tspath.GetDirectoryPath(cfg)
+			}
+		}
+		var refRoot projectRootIdentity
+		if refDir != "" {
+			refRoot = newProjectRootIdentity(refDir, lookupFS, baseFS)
+		}
+		commandLines = append(commandLines, projectCommandLine{commandLine: parsed, root: refRoot})
+		return true
+	})
+	s.commandLines = commandLines
+}
+
+type contentUpdateOptions struct {
+	fastOpenLookup              bool
+	invalidatePossibleNewSource bool
+	includeUnchangedOwners      bool
+	preserveContainedMetadata   bool
+	ownerURI                    lsproto.DocumentUri
+	fs                          vfs.FS
+}
+
+func (s *lintProgramStore) applyContentUpdate(
 	fileName string,
 	content string,
-	invalidatePossibleNewSource bool,
+	opts contentUpdateOptions,
 ) []lsproto.DocumentUri {
-	if tspath.HasJSONFileExtension(fileName) {
-		s.Invalidate()
-		return nil
+	fileName = tspath.NormalizePath(fileName)
+	fsys := opts.fs
+	if fsys == nil {
+		fsys = s.server.fs
 	}
-	if invalidatePossibleNewSource {
+	id := newEventPathIdentity(fileName, fsys)
+	// Allocate only while building a cold source index or resolving config
+	// directories. Warm lookups keep the Program's normal filesystem; cold
+	// lookups share disk queries for this event.
+	var disk vfs.FS
+	if opts.fs != nil {
+		disk = opts.fs
+	}
+	getDisk := func() vfs.FS {
+		if disk == nil && s.server.fs != nil {
+			disk = cachedvfs.From(s.server.fs)
+		}
+		return disk
+	}
+	if opts.invalidatePossibleNewSource {
 		for configFileName, metadata := range s.projectMetadata {
-			if metadata != nil && commandLinePossiblyMatchesFileName(metadata.commandLine, fileName) {
+			if metadata == nil {
+				continue
+			}
+			if opts.preserveContainedMetadata && metadata.Contains(id.fileName, id.canonical()) {
+				continue
+			}
+			if commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
+				delete(s.projectMetadata, configFileName)
+				continue
+			}
+			root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), getDisk(), s.server.fs)
+			if commandLineMatchesEventPath(metadata.commandLine, root, id) {
 				delete(s.projectMetadata, configFileName)
 			}
 		}
 	}
-	lexicalID := lintProgramLexicalPathID(fileName, s.server.fs)
-	var physicalID tspath.PathKey
-	physicalPathID := func() tspath.PathKey {
-		if physicalID == "" {
-			// An unsaved dependency can live beneath a directory alias even
-			// when its missing suffix cannot be resolved by disk Realpath.
-			identity := config.FreezeFileIdentity(fileName, s.server.fs)
-			physicalID = lintProgramLexicalPathID(identity.CanonicalPath, s.server.fs)
-		}
-		return physicalID
-	}
 	changed := make(map[lintProgramKey]struct{})
-	// Allocate only while building a cold source index. Warm lookups keep the
-	// Program's normal filesystem; cold builds share disk queries for this event.
-	var disk *cachedvfs.FS
+	if opts.ownerURI != "" {
+		if ownerKey, owned := s.documentPrograms[opts.ownerURI]; owned {
+			changed[ownerKey] = struct{}{}
+		}
+	}
 	for configFileName, state := range s.programs {
-		previousIdentity, identityKnown :=
-			state.selectedSourceIdentities[lexicalID]
-		if identityKnown && previousIdentity != physicalPathID() {
+		evictProgram := func(retainEvicted bool) {
 			delete(s.programs, configFileName)
+			if state.metadata != nil {
+				s.deleteProjectMetadata(state.metadata.configPath)
+			}
+			if retainEvicted && s.hasProgramOwner(configFileName) {
+				s.evictedPrograms[configFileName] = newEvictedProgramDeps(state, s.server.fs)
+			}
 			changed[configFileName] = struct{}{}
+		}
+		previousIdentity, identityKnown :=
+			state.selectedSourceIdentities[id.lexicalID]
+		if identityKnown && previousIdentity != id.physical() {
+			evictProgram(false)
 			continue
 		}
+		if len(state.aliasedPhysicalKeys) > 0 {
+			if _, aliasedPhysical := state.aliasedPhysicalKeys[id.physical()]; aliasedPhysical {
+				evictProgram(true)
+				continue
+			}
+		}
 		var sourceFile *ast.SourceFile
-		if invalidatePossibleNewSource {
-			sourceFile = s.sourceFileForOpen(state, fileName)
+		if opts.fastOpenLookup {
+			sourceFile = s.sourceFileForOpen(state, id)
 		} else {
-			sourceFile = state.sources.SourceFileForPath(fileName, func() vfs.FS {
-				if disk == nil {
-					disk = cachedvfs.From(s.server.fs)
-				}
-				return state.overlayFS.withBaseFS(disk)
+			sourceFile = state.sources.SourceFileForPath(id.fileName, func() vfs.FS {
+				return state.overlayFS.withBaseFS(getDisk())
 			})
 		}
 		if sourceFile != nil {
-			if !identityKnown && lexicalID != physicalPathID() {
-				delete(s.programs, configFileName)
-				changed[configFileName] = struct{}{}
+			if !identityKnown && !state.sourceIdentityMatchesUnaliased(sourceFile, id, fsys) {
+				evictProgram(!opts.invalidatePossibleNewSource)
 				continue
 			}
-			if s.markStateSourceContent(state, sourceFile, content) {
+			if s.markStateSourceContent(state, sourceFile, content) || opts.includeUnchangedOwners {
 				changed[configFileName] = struct{}{}
 			}
 			continue
 		}
-		if invalidatePossibleNewSource &&
-			(commandLinePossiblyMatchesFileName(state.program.CommandLine(), fileName) ||
-				state.failedLookupMatches(fileName, s.server.fs)) {
-			delete(s.programs, configFileName)
-			changed[configFileName] = struct{}{}
+		if state.seenFileMatches(id) ||
+			(opts.invalidatePossibleNewSource &&
+				(matchesCommandLines(state.commandLines, id) ||
+					state.failedLookupMatches(id))) {
+			evictProgram(false)
+		}
+	}
+	for configKey, deps := range s.evictedPrograms {
+		if deps.matchesSourcePath(id) ||
+			(opts.invalidatePossibleNewSource &&
+				(matchesCommandLines(deps.commandLines, id) || deps.matchesFailedLookup(id))) {
+			changed[configKey] = struct{}{}
 		}
 	}
 	// Report ownership affected by this update without making the Program store
 	// responsible for diagnostic scheduling or publication. Unowned documents
 	// have no resident graph with which to establish dependency membership.
-	var documents []lsproto.DocumentUri
-	for uri, key := range s.documentPrograms {
-		if _, affected := changed[key]; affected {
-			documents = append(documents, uri)
-		}
+	return s.ownersForKeys(changed)
+}
+
+func (s *lintProgramStore) markContent(
+	fileName string,
+	content string,
+	invalidatePossibleNewSource bool,
+) []lsproto.DocumentUri {
+	fileName = tspath.NormalizePath(fileName)
+	if !config.IsSupportedLintFile(fileName) || s.isObservedRootConfig(fileName) {
+		s.Invalidate()
+		return nil
 	}
-	return documents
+	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
+		fastOpenLookup:              invalidatePossibleNewSource,
+		invalidatePossibleNewSource: invalidatePossibleNewSource,
+		preserveContainedMetadata:   invalidatePossibleNewSource,
+	})
+}
+
+func (s *lintProgramStore) markSavedContent(
+	fileName string,
+	uri lsproto.DocumentUri,
+	content string,
+	fsys vfs.FS,
+) []lsproto.DocumentUri {
+	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
+		includeUnchangedOwners: true,
+		ownerURI:               uri,
+		fs:                     fsys,
+	})
 }
 
 // sourceFileForOpen avoids a canonical source scan for every unrelated
@@ -791,21 +1296,13 @@ func (s *lintProgramStore) markContent(
 // complete shared lookup because they normally address an existing source.
 func (s *lintProgramStore) sourceFileForOpen(
 	state *lintProgramState,
-	fileName string,
+	id *eventPathIdentity,
 ) *ast.SourceFile {
-	fileName = tspath.NormalizePath(fileName)
-	if sourceFile := state.sources.SourceFileForCandidate(fileName, ""); sourceFile != nil {
+	if sourceFile := state.sources.SourceFileForCandidate(id.fileName, ""); sourceFile != nil {
 		return sourceFile
 	}
-	if s.server.fs != nil {
-		if rooted, ok := tspath.TryRootedPathFromAbsolute(fileName); ok {
-			if realPath := s.server.fs.Realpath(rooted); realPath != "" {
-				realPathStr := tspath.NormalizePath(realPath.AsString())
-				if realPathStr != fileName {
-					return state.sources.SourceFileForCandidate(realPathStr, realPathStr)
-				}
-			}
-		}
+	if canonical := id.canonical(); canonical != id.fileName {
+		return state.sources.SourceFileForCandidate(canonical, canonical)
 	}
 	return nil
 }
@@ -828,57 +1325,46 @@ func (s *lintProgramStore) markStateSourceContent(
 	}
 }
 
-func (s *lintProgramState) recordFailedLookups(
+func (s *lintProgramState) recordLookups(
 	lookups lintProgramLookups,
-	fs vfs.FS,
+	lookupFS vfs.FS,
+	baseFS vfs.FS,
 ) {
-	cs := hostfs.VFSCaseSensitivity(fs)
+	if lookupFS == nil {
+		lookupFS = baseFS
+	}
+	cs := hostfs.VFSCaseSensitivity(baseFS)
 	currentDirectory := s.program.GetCurrentDirectory().AsString()
 	for _, fileName := range lookups.failedLookups {
-		if fileName != "" {
-			s.failedLookups[hostfs.PathKey(
-				fileName,
-				currentDirectory,
-				cs,
-			)] = struct{}{}
+		if fileName == "" {
+			continue
+		}
+		s.failedLookups[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
+		resolved := tspath.NormalizePath(fileName)
+		if currentDirectory != "" && !tspath.IsRootedDiskPath(resolved) && !tspath.IsDynamicFileName(resolved) {
+			resolved = tspath.ResolvePath(currentDirectory, resolved)
+		}
+		if tspath.IsRootedDiskPath(resolved) {
+			canonical := tspath.NormalizePath(config.FreezeFileIdentity(resolved, lookupFS).CanonicalPath)
+			if canonical != "" && canonical != resolved {
+				s.failedLookups[hostfs.PathKey(canonical, currentDirectory, cs)] = struct{}{}
+			}
 		}
 	}
+	for _, fileName := range lookups.seenFiles {
+		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+			continue
+		}
+		s.seenFiles[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
+	}
 }
 
-func (s *lintProgramState) failedLookupMatches(fileName string, fs vfs.FS) bool {
-	cs := hostfs.VFSCaseSensitivity(fs)
-	currentDirectory := s.program.GetCurrentDirectory().AsString()
-	if s.failedLookupPathMatches(hostfs.PathKey(
-		fileName,
-		currentDirectory,
-		cs,
-	)) {
-		return true
-	}
-	if fs == nil {
-		return false
-	}
-	rooted, ok := tspath.TryRootedPathFromAbsolute(fileName)
-	if !ok {
-		return false
-	}
-	realPath := fs.Realpath(rooted)
-	if realPath == "" {
-		return false
-	}
-	return s.failedLookupPathMatches(hostfs.PathKey(
-		realPath.AsString(),
-		currentDirectory,
-		cs,
-	))
-}
-
-func (s *lintProgramState) failedLookupPathMatches(path tspath.PathKey) bool {
-	if _, ok := s.failedLookups[path]; ok {
+func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path tspath.PathKey) bool {
+	if _, ok := failedLookups[path]; ok {
 		return true
 	}
 	for directory := path.Parent(); directory != ""; {
-		if _, ok := s.failedLookups[directory]; ok {
+		if _, ok := failedLookups[directory]; ok {
 			return true
 		}
 		parent := directory.Parent()
@@ -888,6 +1374,142 @@ func (s *lintProgramState) failedLookupPathMatches(path tspath.PathKey) bool {
 		directory = parent
 	}
 	return false
+}
+
+func (s *lintProgramState) failedLookupMatches(id *eventPathIdentity) bool {
+	if len(s.failedLookups) == 0 {
+		return false
+	}
+	return matchesProjectRoots(s.root, s.commandLines, id, func(path tspath.PathKey) bool {
+		return failedLookupPathSetMatches(s.failedLookups, path)
+	})
+}
+
+func (s *lintProgramState) seenFileMatches(id *eventPathIdentity) bool {
+	if len(s.seenFiles) == 0 {
+		return false
+	}
+	return matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
+		_, ok := s.seenFiles[key]
+		return ok
+	})
+}
+
+func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) {
+	if s.program == nil {
+		return
+	}
+	if lookupFS == nil {
+		lookupFS = baseFS
+	}
+	sourceFiles := s.program.GetSourceFiles()
+	seenPhysical := make(map[tspath.PathKey]struct{}, len(sourceFiles))
+	var aliased map[tspath.PathKey]tspath.PathKey
+	var aliasedPhysical map[tspath.PathKey]struct{}
+	addAliasedPhysical := func(key tspath.PathKey) {
+		if aliasedPhysical == nil {
+			aliasedPhysical = make(map[tspath.PathKey]struct{})
+		}
+		aliasedPhysical[key] = struct{}{}
+	}
+	for _, sf := range sourceFiles {
+		lexical := tspath.NormalizePath(sf.FileName().AsString())
+		if !tspath.IsRootedDiskPath(lexical) {
+			continue
+		}
+		canonical := tspath.NormalizePath(config.FreezeFileIdentity(lexical, lookupFS).CanonicalPath)
+		canonicalKey := lintProgramLexicalPathID(canonical, baseFS)
+		if _, duplicate := seenPhysical[canonicalKey]; duplicate {
+			addAliasedPhysical(canonicalKey)
+		} else {
+			seenPhysical[canonicalKey] = struct{}{}
+		}
+		if !s.root.isUnaliasedPath(lexical, canonical, baseFS) {
+			if aliased == nil {
+				aliased = make(map[tspath.PathKey]tspath.PathKey)
+			}
+			aliased[sf.PathKey()] = canonicalKey
+			aliased[lintProgramLexicalPathID(lexical, baseFS)] = canonicalKey
+			addAliasedPhysical(canonicalKey)
+		}
+	}
+	s.aliasedSourceKeys = aliased
+	s.aliasedPhysicalKeys = aliasedPhysical
+}
+
+func (s *lintProgramState) sourceIdentityMatchesUnaliased(
+	sourceFile *ast.SourceFile,
+	id *eventPathIdentity,
+	fs vfs.FS,
+) bool {
+	if _, aliasedPhys := s.aliasedPhysicalKeys[id.physical()]; aliasedPhys {
+		return false
+	}
+	if _, wasAliased := s.aliasedSourceKeys[sourceFile.PathKey()]; wasAliased {
+		return false
+	}
+	sourceLexical := lintProgramLexicalPathID(sourceFile.FileName().AsString(), fs)
+	if sourceLexical != id.lexicalID {
+		return false
+	}
+	if _, wasAliased := s.aliasedSourceKeys[sourceLexical]; wasAliased {
+		return false
+	}
+	return s.root.isUnaliasedPath(id.fileName, id.canonical(), fs)
+}
+
+func newEvictedProgramDeps(state *lintProgramState, fs vfs.FS) *evictedProgramDeps {
+	deps := &evictedProgramDeps{
+		root:          state.root,
+		commandLines:  state.commandLines,
+		sourcePaths:   make(map[tspath.PathKey]struct{}),
+		failedLookups: maps.Clone(state.failedLookups),
+	}
+	addKey := func(key tspath.PathKey) {
+		if key != "" {
+			deps.sourcePaths[key] = struct{}{}
+		}
+	}
+	for lexKey, physKey := range state.selectedSourceIdentities {
+		addKey(lexKey)
+		addKey(physKey)
+	}
+	for lexKey, physKey := range state.aliasedSourceKeys {
+		addKey(lexKey)
+		addKey(physKey)
+	}
+	for physKey := range state.aliasedPhysicalKeys {
+		addKey(physKey)
+	}
+	for seenKey := range state.seenFiles {
+		addKey(seenKey)
+	}
+	if state.program != nil {
+		for _, sf := range state.program.GetSourceFiles() {
+			addKey(sf.PathKey())
+			addKey(lintProgramLexicalPathID(sf.FileName().AsString(), fs))
+		}
+	}
+	return deps
+}
+
+func (d *evictedProgramDeps) matchesSourcePath(id *eventPathIdentity) bool {
+	if d == nil || len(d.sourcePaths) == 0 {
+		return false
+	}
+	return matchesProjectRoots(d.root, d.commandLines, id, func(key tspath.PathKey) bool {
+		_, ok := d.sourcePaths[key]
+		return ok
+	})
+}
+
+func (d *evictedProgramDeps) matchesFailedLookup(id *eventPathIdentity) bool {
+	if d == nil || len(d.failedLookups) == 0 {
+		return false
+	}
+	return matchesProjectRoots(d.root, d.commandLines, id, func(path tspath.PathKey) bool {
+		return failedLookupPathSetMatches(d.failedLookups, path)
+	})
 }
 
 func (s *lintProgramState) rememberSelectedTarget(
