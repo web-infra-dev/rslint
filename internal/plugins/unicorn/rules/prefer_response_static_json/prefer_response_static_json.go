@@ -11,11 +11,24 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
+var (
+	stringifyArgCount    = 1
+	stringifyCallOptions = unicornutil.DotMethodCallOptions{
+		Method: "stringify", ArgumentsLength: &stringifyArgCount, RejectSpreadElement: true,
+	}
+)
+
 var PreferResponseStaticJSONRule = rule.Rule{
 	Name:   "unicorn/prefer-response-static-json",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		one := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "stringify") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Response") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				args := node.Arguments()
@@ -26,9 +39,7 @@ var PreferResponseStaticJSONRule = rule.Rule{
 				if !ast.IsIdentifier(ctor) || ctor.Text() != "Response" {
 					return
 				}
-				call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(args[0]), unicornutil.DotMethodCallOptions{
-					Method: "stringify", ArgumentsLength: &one, RejectSpreadElement: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(args[0]), stringifyCallOptions)
 				if !ok {
 					return
 				}
@@ -36,14 +47,14 @@ var PreferResponseStaticJSONRule = rule.Rule{
 				if !ast.IsIdentifier(receiver) || receiver.Text() != "JSON" {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(call.Callee, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(call.Callee, rule.RuleMessage{
 					Id:          "prefer-response-static-json",
 					Description: "Prefer using `Response.json(…)` over `JSON.stringify()`.",
 				}, func() []rule.RuleFix {
-					if !unicornutil.IsGlobalReference(ctx, ctor) || !unicornutil.IsGlobalReference(ctx, receiver) {
+					if !unicornutil.IsGlobalReference(ruleCtx, ctor) || !unicornutil.IsGlobalReference(ruleCtx, receiver) {
 						return nil
 					}
-					return responseFixes(ctx, node, ctor, args[0], call.Call.Arguments()[0])
+					return responseFixes(ruleCtx, node, ctor, args[0], call.Call.Arguments()[0])
 				})
 			},
 		}

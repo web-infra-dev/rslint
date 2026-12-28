@@ -21,28 +21,35 @@ var messages = map[string]string{
 	"empty":   "Prefer setting `.length = 0` over `.splice()` to empty an array.",
 }
 
+var spliceCallOptions = unicornutil.DotMethodCallOptions{Method: "splice"}
+
 var NoUnnecessarySpliceRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-splice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "splice") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
-			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{Method: "splice"})
+			call, ok := unicornutil.MatchDotMethodCall(node, spliceCallOptions)
 			if !ok || unicornutil.HasOptionalChainElementThroughInstantiation(call.Object) || hasOptionalComputedKey(call.Object) {
 				return
 			}
 			replacement := spliceReplacement(call.Object, node.Arguments())
-			if replacement == "" || shouldSkipReceiver(ctx, call.Object) {
+			if replacement == "" || shouldSkipReceiver(ruleCtx, call.Object) {
 				return
 			}
 			if replacement == "empty" && !isSpliceValueDiscarded(node) {
 				return
 			}
 			message := rule.RuleMessage{Id: replacement, Description: messages[replacement]}
-			ctx.ReportNodeWithDeferredFixes(call.Property, message, func() []rule.RuleFix {
+			ruleCtx.ReportNodeWithDeferredFixes(call.Property, message, func() []rule.RuleFix {
 				if replacement != "empty" && !isSpliceValueDiscarded(node) {
 					return nil
 				}
-				return spliceFixes(ctx, call, replacement, rulectx.For(ctx))
+				return spliceFixes(ruleCtx, call, replacement, rulectx.For(ruleCtx))
 			})
 		}}
 	},

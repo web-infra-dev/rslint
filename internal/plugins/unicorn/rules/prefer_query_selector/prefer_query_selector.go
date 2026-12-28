@@ -20,22 +20,30 @@ var schemaJSON []byte
 // /^-?[A-Z_a-z][\w-]*$/u, without interpreting user-supplied patterns.
 var simpleCSSIdentifier = regexp.MustCompile(`^-?[A-Z_a-z][A-Za-z0-9_-]*$`)
 
-var methods = []string{"getElementById", "getElementsByClassName", "getElementsByTagName", "getElementsByName"}
+var (
+	methods                  = []string{"getElementById", "getElementsByClassName", "getElementsByTagName", "getElementsByName"}
+	oneArgument              = 1
+	querySelectorCallOptions = unicornutil.DotMethodCallOptions{
+		Methods: methods, ArgumentsLength: &oneArgument, RejectSpreadElement: true,
+	}
+)
 
 var PreferQuerySelectorRule = rule.Rule{
 	Name:   "unicorn/prefer-query-selector",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, methods...) {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		allowWithVariables := false
 		if len(options) > 0 {
 			settings, _ := options[0].(map[string]any)
 			allowWithVariables, _ = settings["allowWithVariables"].(bool)
 		}
-		oneArgument := 1
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
-			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-				Methods: methods, ArgumentsLength: &oneArgument, RejectSpreadElement: true,
-			})
+			call, ok := unicornutil.MatchDotMethodCall(node, querySelectorCallOptions)
 			if !ok || unicornutil.IsNonDOMNodeExpression(utils.ESTreeRuntimeExpression(call.Object)) {
 				return
 			}
@@ -50,16 +58,16 @@ var PreferQuerySelectorRule = rule.Rule{
 			if method == "getElementById" {
 				replacement = "querySelector"
 			} else {
-				firstElement = getFirstElementAccess(ctx, node)
+				firstElement = getFirstElementAccess(ruleCtx, node)
 				if firstElement != nil {
 					replacement = "querySelector"
 				}
 			}
-			ctx.ReportNodeWithDeferredFixes(call.Property, rule.RuleMessage{
+			ruleCtx.ReportNodeWithDeferredFixes(call.Property, rule.RuleMessage{
 				Id: "prefer-query-selector", Description: "Prefer `." + replacement + "()` over `." + method + "()`.",
 				Data: map[string]string{"replacement": replacement, "method": method},
 			}, func() []rule.RuleFix {
-				return selectorFixes(ctx, call, argument, method, replacement, firstElement)
+				return selectorFixes(ruleCtx, call, argument, method, replacement, firstElement)
 			})
 		}}
 	},

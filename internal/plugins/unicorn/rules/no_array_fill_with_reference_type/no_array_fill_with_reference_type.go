@@ -9,10 +9,19 @@ import (
 
 const messageID = "no-array-fill-with-reference-type"
 
-var referenceFillValueMessage = rule.RuleMessage{
-	Id:          messageID,
-	Description: "Do not use a reference value as the fill value.",
-}
+var (
+	referenceFillValueMessage = rule.RuleMessage{
+		Id:          messageID,
+		Description: "Do not use a reference value as the fill value.",
+	}
+	fillMinArgs     = 1
+	fillCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "fill",
+		MinimumArguments:    &fillMinArgs,
+		AllowOptionalCall:   false,
+		AllowOptionalMember: false,
+	}
+)
 
 // NoArrayFillWithReferenceTypeRule mirrors eslint-plugin-unicorn's
 // no-array-fill-with-reference-type rule. It is syntactic-first: reporting is
@@ -28,28 +37,27 @@ var NoArrayFillWithReferenceTypeRule = rule.Rule{
 	Name:   "unicorn/no-array-fill-with-reference-type",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		oneArgument := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fill") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "fill",
-					MinimumArguments:    &oneArgument,
-					AllowOptionalCall:   false,
-					AllowOptionalMember: false,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, fillCallOptions)
 				if !ok {
 					return
 				}
 
 				fillValue := node.Arguments()[0]
-				if !isReferenceFillValue(ctx, fillValue) ||
-					unicornutil.IsKnownNonArray(ctx, call.Object) {
+				if !isReferenceFillValue(ruleCtx, fillValue) ||
+					unicornutil.IsKnownNonArray(ruleCtx, call.Object) {
 					return
 				}
 
 				// ESTree does not preserve parentheses, so report the inner
 				// expression while retaining TypeScript assertion wrappers.
-				ctx.ReportNode(ast.SkipParentheses(fillValue), referenceFillValueMessage)
+				ruleCtx.ReportNode(ast.SkipParentheses(fillValue), referenceFillValueMessage)
 			},
 		}
 	},

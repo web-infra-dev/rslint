@@ -9,19 +9,29 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
+var (
+	promiseMethodArgCount    = 1
+	promiseMethodCallOptions = unicornutil.DotMethodCallOptions{
+		Methods:             []string{"all", "any", "race"},
+		ArgumentsLength:     &promiseMethodArgCount,
+		RejectSpreadElement: true,
+	}
+)
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v77.0.0/rules/no-single-promise-in-promise-methods.js
 var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 	Name:   "unicorn/no-single-promise-in-promise-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		oneArgument := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "all", "any", "race") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Methods:             []string{"all", "any", "race"},
-					ArgumentsLength:     &oneArgument,
-					RejectSpreadElement: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, promiseMethodCallOptions)
 				if !ok {
 					return
 				}
@@ -47,28 +57,28 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 				// Unwrapping Promise.any changes rejection from AggregateError to
 				// the input's rejection reason, even with only one input.
 				if method == "any" {
-					ctx.ReportNode(array, message)
+					ruleCtx.ReportNode(array, message)
 					return
 				}
 				if method == "all" {
-					ctx.ReportNodeWithDeferredFixes(array, message, func() []rule.RuleFix {
-						return fixPromiseAll(ctx, node, element)
+					ruleCtx.ReportNodeWithDeferredFixes(array, message, func() []rule.RuleFix {
+						return fixPromiseAll(ruleCtx, node, element)
 					})
 					return
 				}
 				if utils.ESTreeParent(node).Kind == ast.KindAwaitExpression {
-					ctx.ReportNodeWithDeferredFixes(array, message, func() []rule.RuleFix {
-						if hasCommentsInside(ctx, node) {
+					ruleCtx.ReportNodeWithDeferredFixes(array, message, func() []rule.RuleFix {
+						if hasCommentsInside(ruleCtx, node) {
 							return nil
 						}
-						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, awaitedPromiseText(ctx.SourceFile, element))}
+						return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, awaitedPromiseText(ruleCtx.SourceFile, element))}
 					})
 					return
 				}
-				ctx.ReportNodeWithDeferredSuggestions(array, message, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(array, message, func() []rule.RuleSuggestion {
 					var suggestions []rule.RuleSuggestion
-					if !hasCommentsInside(ctx, node) {
-						text := utils.TrimmedNodeText(ctx.SourceFile, element)
+					if !hasCommentsInside(ruleCtx, node) {
+						text := utils.TrimmedNodeText(ruleCtx.SourceFile, element)
 						expression := utils.ESTreeRuntimeExpression(element)
 						canSkipParens := ast.IsIdentifier(expression) ||
 							(ast.IsAccessExpression(expression) && !ast.IsOptionalChain(expression))
@@ -79,7 +89,7 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 						if element == expression && !canSkipParens {
 							text = "(" + text + ")"
 						}
-						if unicornutil.NeedsSemicolonBefore(ctx.SourceFile, node, text) {
+						if unicornutil.NeedsSemicolonBefore(ruleCtx.SourceFile, node, text) {
 							text = ";" + text
 						}
 						suggestions = append(suggestions, rule.RuleSuggestion{
@@ -87,7 +97,7 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 								Id:          "no-single-promise-in-promise-methods/unwrap",
 								Description: "Use the value directly.",
 							},
-							FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, text)},
+							FixesArr: []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, text)},
 						})
 					}
 					return append(suggestions, rule.RuleSuggestion{
@@ -95,7 +105,7 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 							Id:          "no-single-promise-in-promise-methods/use-promise-resolve",
 							Description: "Switch to `Promise.resolve(…)`.",
 						},
-						FixesArr: switchToPromiseResolve(ctx.SourceFile, call.Property, array),
+						FixesArr: switchToPromiseResolve(ruleCtx.SourceFile, call.Property, array),
 					})
 				})
 			},

@@ -25,6 +25,9 @@ var PreferBigIntLiteralsRule = rule.Rule{
 	Name:   "unicorn/prefer-bigint-literals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "BigInt") {
+			return nil
+		}
 		if ctx.LanguageOptions.EffectiveECMAVersion() < 2020 || !ctx.Globals.Access("BigInt").IsDeclared() {
 			return nil
 		}
@@ -33,9 +36,11 @@ var PreferBigIntLiteralsRule = rule.Rule{
 				return nil
 			}
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				checkCall(&ctx, node)
+				checkCall(&ruleCtx, node)
 			},
 		}
 	},

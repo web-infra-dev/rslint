@@ -3,6 +3,8 @@ package prefer_structured_clone
 
 import (
 	_ "embed"
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -32,50 +34,103 @@ func errorMessage(description string) rule.RuleMessage {
 	}
 }
 
+type structuredCloneOptions struct {
+	functions []string
+	gateNames []string
+	canGate   bool
+}
+
+var (
+	oneArgument             = 1
+	parseCallOptions        = unicornutil.DotMethodCallOptions{Method: "parse", ArgumentsLength: &oneArgument, RejectSpreadElement: true}
+	stringifyCallOptions    = unicornutil.DotMethodCallOptions{Method: "stringify", ArgumentsLength: &oneArgument, RejectSpreadElement: true}
+	defaultStructuredConfig = structuredCloneOptions{
+		functions: []string{"_.cloneDeep", "lodash.cloneDeep"},
+		gateNames: []string{"cloneDeep"},
+		canGate:   true,
+	}
+)
+
 var PreferStructuredCloneRule = rule.Rule{
 	Name:   "unicorn/prefer-structured-clone",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		functions := configuredFunctions(rawOptions)
+		opts := getStructuredCloneOptions(ctx, rawOptions)
+		hasJSONClone := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "stringify") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parse") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON")
+		if !hasJSONClone && opts.canGate && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		functions := opts.functions
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				if outer, inner, ok := matchJSONClone(node); ok {
-					reportJSONClone(ctx, node, outer, inner)
-					return
+				if hasJSONClone {
+					if outer, inner, ok := matchJSONClone(node); ok {
+						reportJSONClone(ruleCtx, node, outer, inner)
+						return
+					}
 				}
-				reportConfiguredClone(ctx, node, functions)
+				reportConfiguredClone(ruleCtx, node, functions)
 			},
 		}
 	},
 }
 
-func configuredFunctions(rawOptions []any) []string {
-	functions := []string{"_.cloneDeep", "lodash.cloneDeep"}
+func getStructuredCloneOptions(ctx rule.RuleContext, rawOptions []any) structuredCloneOptions {
 	if len(rawOptions) == 0 {
-		return functions
+		return defaultStructuredConfig
 	}
-	options, _ := rawOptions[0].(map[string]any)
-	return append(utils.ToStringSlice(options["functions"]), functions...)
+	return rule.CachedByOptions(ctx, rawOptions, func() structuredCloneOptions {
+		options, _ := rawOptions[0].(map[string]any)
+		custom := utils.ToStringSlice(options["functions"])
+		if len(custom) == 0 {
+			return defaultStructuredConfig
+		}
+		functions := make([]string, 0, len(custom)+2)
+		functions = append(functions, custom...)
+		functions = append(functions, "_.cloneDeep", "lodash.cloneDeep")
+
+		seen := map[string]struct{}{"cloneDeep": {}}
+		gateNames := []string{"cloneDeep"}
+		canGate := true
+		for _, fn := range custom {
+			trimmed := ecmascript.StringTrim(fn)
+			if trimmed == "" {
+				continue
+			}
+			segment := trimmed
+			if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
+				segment = trimmed[dot+1:]
+			}
+			if segment == "" {
+				canGate = false
+				break
+			}
+			if _, ok := seen[segment]; !ok {
+				seen[segment] = struct{}{}
+				gateNames = append(gateNames, segment)
+			}
+		}
+		return structuredCloneOptions{
+			functions: functions,
+			gateNames: gateNames,
+			canGate:   canGate,
+		}
+	})
 }
 
 func matchJSONClone(node *ast.Node) (unicornutil.DotMethodCall, unicornutil.DotMethodCall, bool) {
-	oneArgument := 1
-	outer, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Method:              "parse",
-		ArgumentsLength:     &oneArgument,
-		RejectSpreadElement: true,
-	})
+	outer, ok := unicornutil.MatchDotMethodCall(node, parseCallOptions)
 	if !ok || !unicornutil.NodeMatchesPath(outer.Object, "JSON") {
 		return unicornutil.DotMethodCall{}, unicornutil.DotMethodCall{}, false
 	}
 
 	// The outer matcher already guarantees exactly one non-spread argument.
 	innerNode := utils.ESTreeRuntimeExpression(node.Arguments()[0])
-	inner, ok := unicornutil.MatchDotMethodCall(innerNode, unicornutil.DotMethodCallOptions{
-		Method:              "stringify",
-		ArgumentsLength:     &oneArgument,
-		RejectSpreadElement: true,
-	})
+	inner, ok := unicornutil.MatchDotMethodCall(innerNode, stringifyCallOptions)
 	if !ok || !unicornutil.NodeMatchesPath(inner.Object, "JSON") {
 		return unicornutil.DotMethodCall{}, unicornutil.DotMethodCall{}, false
 	}

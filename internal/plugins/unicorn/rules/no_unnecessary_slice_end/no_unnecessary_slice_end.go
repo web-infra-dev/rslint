@@ -13,37 +13,81 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
 
+var (
+	sliceArgCount = 2
+	sliceCallOpts = unicornutil.DotMethodCallOptions{
+		Method:              "slice",
+		ArgumentsLength:     &sliceArgCount,
+		RejectSpreadElement: true,
+		AllowOptionalMember: true,
+	}
+	sliceStringReceiverOpts = unicornutil.StringReceiverOptions{
+		CheckClassSyntax:  true,
+		CheckObjectSyntax: true,
+	}
+	sliceArrayReceiverOpts = unicornutil.ArrayReceiverOptions{
+		CheckClassHeritage: true,
+		CheckClassSyntax:   true,
+		UseTypeInformation: true,
+	}
+)
+
 var NoUnnecessarySliceEndRule = rule.Rule{
 	Name: "unicorn/no-unnecessary-slice-end", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		argumentCount := 2
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "slice") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
-			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{Methods: []string{"slice"}, ArgumentsLength: &argumentCount, RejectSpreadElement: true, AllowOptionalMember: true})
-			if !ok {
+			call, ok := unicornutil.MatchDotMethodCall(node, sliceCallOpts)
+			if !ok || !hasCandidateUnnecessaryEndArgument(call.Call.Arguments()[1]) {
 				return
 			}
-			if hasUserDefinedSliceMethod(ctx, call) {
+			if hasUserDefinedSliceMethod(ruleCtx, call) {
 				return
 			}
-			nonString := unicornutil.IsKnownNonStringWithOptions(ctx, call.Object, unicornutil.StringReceiverOptions{
-				CheckClassSyntax:  true,
-				CheckObjectSyntax: true,
-			})
-			if !nonString && ctx.TypeChecker != nil {
-				nonString = unicornutil.IsKnownNonStringType(ctx, call.Object)
+			nonString := unicornutil.IsKnownNonStringWithOptions(ruleCtx, call.Object, sliceStringReceiverOpts)
+			if !nonString && ruleCtx.TypeChecker != nil {
+				nonString = unicornutil.IsKnownNonStringType(ruleCtx, call.Object)
 			}
 			if nonString &&
-				unicornutil.IsKnownNonIndexedCollectionWithOptions(ctx, call.Object, unicornutil.ArrayReceiverOptions{
-					CheckClassHeritage: true,
-					CheckClassSyntax:   true,
-					UseTypeInformation: true,
-				}) {
+				unicornutil.IsKnownNonIndexedCollectionWithOptions(ruleCtx, call.Object, sliceArrayReceiverOpts) {
 				return
 			}
-			argumentName := "end"
-			unicornutil.ReportUnnecessaryLengthArgument(ctx, call, "no-unnecessary-slice-end", argumentName)
+			unicornutil.ReportUnnecessaryLengthArgument(ruleCtx, call, "no-unnecessary-slice-end", "end")
 		}}
 	},
+}
+
+func hasCandidateUnnecessaryEndArgument(raw *ast.Node) bool {
+	arg := utils.ESTreeRuntimeExpression(raw)
+	if arg == nil {
+		return false
+	}
+	if ast.IsIdentifier(arg) {
+		return arg.Text() == "Infinity"
+	}
+	if !ast.IsPropertyAccessExpression(arg) {
+		return false
+	}
+	member := arg.AsPropertyAccessExpression()
+	if member == nil || member.Name() == nil || !ast.IsIdentifier(member.Name()) {
+		return false
+	}
+	switch member.Name().Text() {
+	case "length":
+		return true
+	case "POSITIVE_INFINITY":
+		if ast.IsOptionalChain(arg) {
+			return false
+		}
+		receiver := utils.ESTreeRuntimeExpression(member.Expression)
+		return ast.IsIdentifier(receiver) && receiver.Text() == "Number"
+	default:
+		return false
+	}
 }
 
 func hasUserDefinedSliceMethod(ctx rule.RuleContext, call unicornutil.DotMethodCall) bool {

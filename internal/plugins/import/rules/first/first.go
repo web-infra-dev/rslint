@@ -73,8 +73,10 @@ func hasReferenceBeforeImport(ctx rule.RuleContext, body []*ast.Node, importBody
 // hasReferenceBeforeImportSymbol uses TypeChecker.GetSymbolAtLocation for
 // precise symbol matching — only true value/expression references count.
 func hasReferenceBeforeImportSymbol(ctx rule.RuleContext, body []*ast.Node, importBodyIndex int, importEnd int, bindingNodes []*ast.Node) bool {
-	// Resolve symbols for all import bindings.
+	// Resolve symbols for all import bindings and collect their local names so
+	// unrelated identifiers skip TypeChecker.GetSymbolAtLocation.
 	symbolSet := make(map[*ast.Symbol]bool, len(bindingNodes))
+	nameSet := make(map[string]bool, len(bindingNodes))
 	for _, bn := range bindingNodes {
 		sym := ctx.TypeChecker.GetSymbolAtLocation(bn)
 		if sym != nil {
@@ -82,6 +84,7 @@ func hasReferenceBeforeImportSymbol(ctx rule.RuleContext, body []*ast.Node, impo
 			if resolved := ctx.TypeChecker.SkipAlias(sym); resolved != nil && resolved != sym {
 				symbolSet[resolved] = true
 			}
+			nameSet[bn.Text()] = true
 		}
 	}
 	if len(symbolSet) == 0 {
@@ -94,8 +97,8 @@ func hasReferenceBeforeImportSymbol(ctx rule.RuleContext, body []*ast.Node, impo
 		if node == nil || found {
 			return
 		}
-		// Only check non-declaration identifier references.
-		if ast.IsIdentifier(node) && !utils.IsDeclarationIdentifier(node) {
+		// Only check non-declaration identifier references matching an imported binding name.
+		if ast.IsIdentifier(node) && nameSet[node.AsIdentifier().Text] && !utils.IsDeclarationIdentifier(node) {
 			sym := ctx.TypeChecker.GetSymbolAtLocation(node)
 			if sym != nil && symbolSet[sym] {
 				// Position check: reference must appear before the import's end,

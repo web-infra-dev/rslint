@@ -17,6 +17,17 @@ func unsafeReplacementMessage(method string) rule.RuleMessage {
 	}
 }
 
+var (
+	replaceArgCount    = 2
+	replaceCallOptions = unicornutil.DotMethodCallOptions{
+		Methods:             []string{"replace", "replaceAll"},
+		ArgumentsLength:     &replaceArgCount,
+		RejectSpreadElement: true,
+		AllowOptionalCall:   true,
+		AllowOptionalMember: true,
+	}
+)
+
 // NoUnsafeStringReplacementRule mirrors eslint-plugin-unicorn's
 // no-unsafe-string-replacement. Upstream classifies the receiver syntactically
 // before consulting type information; this rule always uses type information
@@ -28,23 +39,21 @@ var NoUnsafeStringReplacementRule = rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "replace", "replaceAll") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				checkCall(ctx, node)
+				checkCall(ruleCtx, node)
 			},
 		}
 	},
 }
 
 func checkCall(ctx rule.RuleContext, node *ast.Node) {
-	argumentsLength := 2
-	call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Methods:             []string{"replace", "replaceAll"},
-		ArgumentsLength:     &argumentsLength,
-		RejectSpreadElement: true,
-		AllowOptionalCall:   true,
-		AllowOptionalMember: true,
-	})
+	call, ok := unicornutil.MatchDotMethodCall(node, replaceCallOptions)
 	if !ok {
 		return
 	}

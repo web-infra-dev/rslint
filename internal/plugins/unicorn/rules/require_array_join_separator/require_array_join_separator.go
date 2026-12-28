@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const messageID = "require-array-join-separator"
@@ -79,26 +80,36 @@ func appendSeparatorFix(closing core.TextRange, penultimateKind ast.Kind, isProt
 	return rule.RuleFixReplaceRange(core.NewTextRange(closing.Pos(), closing.Pos()), separator)
 }
 
+var (
+	zeroArguments   = 0
+	oneArgument     = 1
+	joinCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "join",
+		ArgumentsLength:     &zeroArguments,
+		AllowOptionalMember: true,
+	}
+	prototypeCallOptions = unicornutil.DotMethodCallOptions{
+		Method:          "call",
+		ArgumentsLength: &oneArgument,
+	}
+)
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/require-array-join-separator.md
 var RequireArrayJoinSeparatorRule = rule.Rule{
 	Name:   "unicorn/require-array-join-separator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		zeroArguments := 0
-		oneArgument := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "join") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				var prototypeArgument *ast.Node
-				call, directMethod := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "join",
-					ArgumentsLength:     &zeroArguments,
-					AllowOptionalMember: true,
-				})
+				call, directMethod := unicornutil.MatchDotMethodCall(node, joinCallOptions)
 				if !directMethod {
-					call, directMethod = unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-						Method:          "call",
-						ArgumentsLength: &oneArgument,
-					})
+					call, directMethod = unicornutil.MatchDotMethodCall(node, prototypeCallOptions)
 					arguments := node.Arguments()
 					if !directMethod || ast.IsSpreadElement(arguments[0]) ||
 						!unicornutil.IsArrayPrototypeProperty(call.Object, "join") {
@@ -113,12 +124,12 @@ var RequireArrayJoinSeparatorRule = rule.Rule{
 				penultimateKind := ast.KindUnknown
 				if isPrototypeMethod {
 					var ok bool
-					closing, start, penultimateKind, ok = prototypeCallSuffix(ctx.SourceFile, node, prototypeArgument)
+					closing, start, penultimateKind, ok = prototypeCallSuffix(ruleCtx.SourceFile, node, prototypeArgument)
 					if !ok {
 						return
 					}
 				} else {
-					opening, directClosing, ok := directCallParenthesesRange(ctx.SourceFile, node)
+					opening, directClosing, ok := directCallParenthesesRange(ruleCtx.SourceFile, node)
 					if !ok {
 						return
 					}
@@ -126,7 +137,7 @@ var RequireArrayJoinSeparatorRule = rule.Rule{
 					start = opening.Pos()
 				}
 				reportRange := core.NewTextRange(start, closing.End())
-				ctx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithFixes(
 					reportRange,
 					missingSeparatorMessage,
 					appendSeparatorFix(closing, penultimateKind, isPrototypeMethod),

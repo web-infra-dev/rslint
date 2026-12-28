@@ -15,6 +15,12 @@ import (
 const messageID = "no-unnecessary-string-trim"
 
 var (
+	zeroArgs      = 0
+	oneArg        = 1
+	searchOptions = unicornutil.DotMethodCallOptions{
+		Methods: []string{"startsWith", "endsWith"}, MaximumArguments: &oneArg, RejectSpreadElement: true,
+	}
+	trimOptions      = unicornutil.DotMethodCallOptions{Method: "trim", ArgumentsLength: &zeroArgs}
 	trimStartMessage = rule.RuleMessage{
 		Id:          messageID,
 		Description: "Prefer `String#trimStart()` before `String#startsWith()`.",
@@ -34,11 +40,12 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 	Name:   "unicorn/" + messageID,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		zero, one := 0, 1
-		searchOptions := unicornutil.DotMethodCallOptions{
-			Methods: []string{"startsWith", "endsWith"}, MaximumArguments: &one, RejectSpreadElement: true,
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "trim") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "startsWith", "endsWith") {
+			return nil
 		}
-		trimOptions := unicornutil.DotMethodCallOptions{Method: "trim", ArgumentsLength: &zero}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				search, ok := unicornutil.MatchDotMethodCall(node, searchOptions)
@@ -50,7 +57,7 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 					return
 				}
 				receiver := ast.SkipOuterExpressions(trim.Object, ast.OEKAll)
-				if isZodStringCall(ctx, receiver) {
+				if isZodStringCall(ruleCtx, receiver) {
 					return
 				}
 
@@ -62,22 +69,22 @@ var NoUnnecessaryStringTrimRule = rule.Rule{
 					argument := ast.SkipOuterExpressions(args[0], ast.OEKAll)
 					text, known := utils.GetStaticStringLiteralValue(argument)
 					if !known {
-						text, known = staticSearchString(rulectx.For(ctx), argument)
+						text, known = staticSearchString(rulectx.For(ruleCtx), argument)
 					}
 					if !known || text != trimOpposite(text, ecmascript.IsWhiteSpaceOrLineTerminator) {
 						return
 					}
 				}
-				if unicornutil.IsKnownNonStringWithAnnotations(ctx, trim.Object) {
+				if unicornutil.IsKnownNonStringWithAnnotations(ruleCtx, trim.Object) {
 					return
 				}
-				evaluator := rulectx.For(ctx)
-				if isStaticNonString(ctx.SourceFile, evaluator, receiver) ||
-					hasNonStringReceiver(ctx, evaluator, receiver) {
+				evaluator := rulectx.For(ruleCtx)
+				if isStaticNonString(ruleCtx.SourceFile, evaluator, receiver) ||
+					hasNonStringReceiver(ruleCtx, evaluator, receiver) {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(trim.Property, message, func() []rule.RuleFix {
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, trim.Property, replacement)}
+				ruleCtx.ReportNodeWithDeferredFixes(trim.Property, message, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, trim.Property, replacement)}
 				})
 			},
 		}

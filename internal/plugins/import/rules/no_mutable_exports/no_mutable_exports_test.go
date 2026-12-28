@@ -498,6 +498,28 @@ func TestNoMutableExportsRule(t *testing.T) {
 				Code:   "switch (1) { default: var x = 1 }\nexport default x",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
 			},
+			// Hoisted destructured var resolved via symbol BindingElement
+			{
+				Code:   "if (true) { var { x } = obj }\nexport { x }",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports"}},
+			},
+			// Single-file import-equals alias merged with local let/var
+			{
+				Code:   "namespace NS { export interface Foo {} }\nimport Foo = NS.Foo;\nlet Foo = 1;\nexport default Foo;",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports", Line: 3, Column: 1}},
+			},
+			{
+				Code:   "namespace NS { export interface Foo {} }\nimport Foo = NS.Foo;\nlet Foo = 1;\nexport { Foo };",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports", Line: 3, Column: 1}},
+			},
+			{
+				Code:   "namespace NS { export interface Foo {} }\nimport Foo = NS.Foo;\nlet Foo = 1;\nexport { Foo as Bar };",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports", Line: 3, Column: 1}},
+			},
+			{
+				Code:   "namespace NS { export interface Foo {} }\nimport Foo = NS.Foo;\nlet Foo = 1;\nexport { Foo as default };",
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noMutableExports", Line: 3, Column: 1}},
+			},
 
 			// === Declaration merging: mutable binding ===
 			{
@@ -597,5 +619,146 @@ export { scriptGlobal };
 	}
 	if got := lintFile(exporterPath); len(got) != 2 {
 		t.Fatalf("exporter reported %d diagnostics, want 2: %+v", len(got), got)
+	}
+}
+
+func TestNoMutableExportsMergedTypeImportWithLocalVar(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	typesPath := tspath.ResolvePath(rootDir.Dir, "merged_types.ts")
+	cases := []struct {
+		name     string
+		fileName string
+		code     string
+		want     int
+	}{
+		{
+			name:     "import type merged with let export default",
+			fileName: "merged_default.ts",
+			code:     "import type { Foo } from './merged_types';\nlet Foo = 1;\nexport default Foo;\n",
+			want:     1,
+		},
+		{
+			name:     "import type merged with let export named alias",
+			fileName: "merged_alias.ts",
+			code:     "import type { Foo } from './merged_types';\nlet Foo = 1;\nexport { Foo as Bar };\n",
+			want:     1,
+		},
+		{
+			name:     "import type merged with let export as default",
+			fileName: "merged_as_default.ts",
+			code:     "import type { Foo } from './merged_types';\nlet Foo = 1;\nexport { Foo as default };\n",
+			want:     1,
+		},
+		{
+			name:     "import type merged with let export shorthand",
+			fileName: "merged_shorthand.ts",
+			code:     "import type { Foo } from './merged_types';\nlet Foo = 1;\nexport { Foo };\n",
+			want:     1,
+		},
+		{
+			name:     "inline type specifier merged with destructured let",
+			fileName: "merged_destructured.ts",
+			code:     "import { type Foo } from './merged_types';\ndeclare const obj: { Foo: number };\nlet { Foo } = obj;\nexport { Foo };\nexport default Foo;\n",
+			want:     2,
+		},
+		{
+			name:     "value-syntax type-only target merged with block-hoisted var",
+			fileName: "merged_hoisted_var.ts",
+			code:     "import { Foo } from './merged_types';\nif (true) { var Foo = 1; }\nexport { Foo as Bar };\nexport default Foo;\n",
+			want:     2,
+		},
+		{
+			name:     "pure type import without local let stays valid",
+			fileName: "merged_pure_type.ts",
+			code:     "import type { Foo } from './merged_types';\nexport { Foo };\n",
+			want:     0,
+		},
+	}
+
+	files := map[string]string{
+		typesPath: "export interface Foo { value: number; }\n",
+	}
+	filePaths := make([]string, len(cases))
+	for i, tc := range cases {
+		p := tspath.ResolvePath(rootDir.Dir, tc.fileName)
+		filePaths[i] = p
+		files[p] = tc.code
+	}
+
+	fs := hostfs.NewOverlayVFS(rootDir.FS, files)
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var diags []rule.RuleDiagnostic
+			testutil.LintProgram(t, testutil.LintProgramOptions{
+				Program: typed,
+				Files:   []string{filePaths[i]},
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     no_mutable_exports.NoMutableExportsRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return no_mutable_exports.NoMutableExportsRule.Run(ctx, nil)
+						},
+					}}
+				},
+				OnDiagnostic: func(d rule.RuleDiagnostic) {
+					diags = append(diags, d)
+				},
+			})
+			if len(diags) != tc.want {
+				t.Fatalf("reported %d diagnostics, want %d: %+v", len(diags), tc.want, diags)
+			}
+		})
+	}
+}
+
+func TestNoMutableExportsSourceOnlyFallback(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "source_only_mutable.ts")
+	code := `function fn() {}
+class Cls {}
+enum Kind { A }
+interface Shape { x: number }
+const immutable = 1;
+let mutableA = 1;
+var mutableB = 2;
+export { fn, Cls, Kind, Shape, immutable, mutableA };
+export default mutableB;
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceOnly := lintprogram.NewSourceOnlyFromCompiler(program)
+
+	var diags []rule.RuleDiagnostic
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: sourceOnly,
+		Files:   []string{filePath},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     no_mutable_exports.NoMutableExportsRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if ctx.TypeChecker != nil {
+						t.Fatal("expected nil TypeChecker in source-only mode")
+					}
+					return no_mutable_exports.NoMutableExportsRule.Run(ctx, nil)
+				},
+			}}
+		},
+		OnDiagnostic: func(d rule.RuleDiagnostic) {
+			diags = append(diags, d)
+		},
+	})
+	if len(diags) != 2 {
+		t.Fatalf("source-only fallback reported %d diagnostics, want 2: %+v", len(diags), diags)
 	}
 }

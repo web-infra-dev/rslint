@@ -130,6 +130,18 @@ func TestPreferThenCatchExtras(t *testing.T) {
 				`promise.then(onFulfilled, (/* keep */ onRejected));`,
 				`promise.then(onFulfilled).catch((/* keep */ onRejected));`,
 			),
+			// ---- Escaped `then` identifier must not be bypassed by file gate ----
+			{
+				Code:     `promise.\u0074hen(onFulfilled, onRejected);`,
+				FileName: "file.mjs",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-then-catch",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "prefer-then-catch/suggestion",
+						Output:    `promise.\u0074hen(onFulfilled).catch(onRejected);`,
+					}},
+				}},
+			},
 		},
 	)
 }

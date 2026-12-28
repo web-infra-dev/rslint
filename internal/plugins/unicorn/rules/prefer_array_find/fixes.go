@@ -561,7 +561,7 @@ func isReplacementPredicateIncompatible(
 	argCount := len(args)
 	typeArgCount := len(filterCall.Call.TypeArguments())
 	for _, part := range utils.UnionTypeParts(receiverType) {
-		if isReplacementPartIncompatible(chk, filterCall.Call, part, cbType, secondArgType, replacementMethod, argCount, typeArgCount) {
+		if isReplacementPartIncompatible(chk, filterCall.Call, part, cbType, secondArgType, replacementMethod, argCount, typeArgCount, nil) {
 			return true
 		}
 	}
@@ -577,16 +577,24 @@ func isReplacementPartIncompatible(
 	replacementMethod string,
 	argCount int,
 	typeArgCount int,
+	visited map[*checker.Type]bool,
 ) bool {
 	if part == nil || utils.IsTypeFlagSet(part, checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsNever) ||
 		utils.IsTypeAnyType(part) || utils.IsTypeUnknownType(part) || utils.IsIntrinsicErrorType(part) {
 		return false
 	}
 	if utils.IsTypeParameter(part) {
+		if visited[part] {
+			return false
+		}
 		constraint := checker.Checker_getBaseConstraintOfType(chk, part)
 		if constraint != nil && utils.IsUnionType(constraint) {
+			if visited == nil {
+				visited = make(map[*checker.Type]bool)
+			}
+			visited[part] = true
 			for _, sub := range utils.UnionTypeParts(constraint) {
-				if isReplacementPartIncompatible(chk, callNode, sub, cbType, secondArgType, replacementMethod, argCount, typeArgCount) {
+				if isReplacementPartIncompatible(chk, callNode, sub, cbType, secondArgType, replacementMethod, argCount, typeArgCount, visited) {
 					return true
 				}
 			}

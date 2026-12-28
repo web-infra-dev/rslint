@@ -9,10 +9,23 @@ import (
 
 const messageID = "no-array-from-fill"
 
-var noArrayFromFillMessage = rule.RuleMessage{
-	Id:          messageID,
-	Description: "Use the `Array.from(…, mapFunction)` argument instead of chaining `.fill()`.",
-}
+var (
+	noArrayFromFillMessage = rule.RuleMessage{
+		Id:          messageID,
+		Description: "Use the `Array.from(…, mapFunction)` argument instead of chaining `.fill()`.",
+	}
+	oneArgument     = 1
+	fillCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "fill",
+		MaximumArguments:    &oneArgument,
+		RejectSpreadElement: true,
+	}
+	fromCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "from",
+		ArgumentsLength:     &oneArgument,
+		RejectSpreadElement: true,
+	}
+)
 
 // NoArrayFromFillRule disallows calling .fill() directly on an array created
 // by Array.from({length: ...}).
@@ -22,31 +35,28 @@ var NoArrayFromFillRule = rule.Rule{
 	Name:   "unicorn/no-array-from-fill",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		oneArgument := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fill") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "from") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				fillCall, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "fill",
-					MaximumArguments:    &oneArgument,
-					RejectSpreadElement: true,
-				})
-				if !ok || !isArrayFromLengthCall(ctx, fillCall.Object, &oneArgument) {
+				fillCall, ok := unicornutil.MatchDotMethodCall(node, fillCallOptions)
+				if !ok || !isArrayFromLengthCall(ruleCtx, fillCall.Object) {
 					return
 				}
 
-				ctx.ReportNode(fillCall.Property, noArrayFromFillMessage)
+				ruleCtx.ReportNode(fillCall.Property, noArrayFromFillMessage)
 			},
 		}
 	},
 }
 
-func isArrayFromLengthCall(ctx rule.RuleContext, node *ast.Node, oneArgument *int) bool {
+func isArrayFromLengthCall(ctx rule.RuleContext, node *ast.Node) bool {
 	node = utils.ESTreeRuntimeExpression(node)
-	fromCall, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Method:              "from",
-		ArgumentsLength:     oneArgument,
-		RejectSpreadElement: true,
-	})
+	fromCall, ok := unicornutil.MatchDotMethodCall(node, fromCallOptions)
 	if !ok {
 		return false
 	}

@@ -23,6 +23,12 @@ const (
 )
 
 var (
+	twoArgs         = 2
+	thenCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "then",
+		ArgumentsLength:     &twoArgs,
+		RejectSpreadElement: true,
+	}
 	message = rule.RuleMessage{
 		Id:          messageID,
 		Description: "Prefer `.then(…).catch(…)` over passing a rejection handler to `.then()`.",
@@ -38,14 +44,14 @@ var PreferThenCatchRule = rule.Rule{
 	Name:   "unicorn/prefer-then-catch",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		twoArgs := 2
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "then") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "then",
-					ArgumentsLength:     &twoArgs,
-					RejectSpreadElement: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, thenCallOptions)
 				if !ok {
 					return
 				}
@@ -56,19 +62,19 @@ var PreferThenCatchRule = rule.Rule{
 				}
 				fulfillmentHandler := args[0]
 				rejectionHandler := args[1]
-				if isNullish(fulfillmentHandler, ctx) || isNullish(rejectionHandler, ctx) {
+				if isNullish(fulfillmentHandler, ruleCtx) || isNullish(rejectionHandler, ruleCtx) {
 					return
 				}
 
-				if !canThenResultCatch(call, node, ctx) {
+				if !canThenResultCatch(call, node, ruleCtx) {
 					return
 				}
 
-				ctx.ReportNodeWithDeferredSuggestions(
+				ruleCtx.ReportNodeWithDeferredSuggestions(
 					call.Property,
 					message,
 					func() []rule.RuleSuggestion {
-						return buildSuggestion(ctx, node, rejectionHandler)
+						return buildSuggestion(ruleCtx, node, rejectionHandler)
 					},
 				)
 			},
@@ -108,7 +114,7 @@ func isGlobalUndefined(ctx rule.RuleContext, node *ast.Node) bool {
 // canThenResultCatch mirrors upstream's canThenResultCatch. Without a
 // type-aware program the rule reports by default; with a type checker it only
 // reports when the receiver's `.catch` is callable.
-func canThenResultCatch(call unicornutil.DotMethodCall, node *ast.Node, ctx rule.RuleContext) bool {
+func canThenResultCatch(call unicornutil.DotMethodCall, node *ast.Node, ctx rule.RuleContext) (result bool) {
 	if ctx.TypeChecker == nil {
 		return true
 	}
@@ -116,7 +122,9 @@ func canThenResultCatch(call unicornutil.DotMethodCall, node *ast.Node, ctx rule
 	defer func() {
 		// TypeScript can throw while resolving incomplete projects; mirror
 		// upstream's try/catch by reporting on failure.
-		_ = recover()
+		if recover() != nil {
+			result = true
+		}
 	}()
 
 	tc := ctx.TypeChecker

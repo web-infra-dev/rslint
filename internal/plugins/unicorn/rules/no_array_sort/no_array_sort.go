@@ -12,27 +12,36 @@ import (
 //go:embed no_array_sort.schema.json
 var schemaJSON []byte
 
+var (
+	sortMaxArgs     = 1
+	sortCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "sort",
+		MaximumArguments:    &sortMaxArgs,
+		RejectSpreadElement: true,
+		AllowOptionalMember: true,
+	}
+)
+
 var NoArraySortRule = rule.Rule{
 	Name:   "unicorn/no-array-sort",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "sort") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		allowStatement := unicornutil.AllowArrayMutationStatement(options)
-		maximumArguments := 1
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "sort",
-					MaximumArguments:    &maximumArguments,
-					RejectSpreadElement: true,
-					AllowOptionalMember: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, sortCallOptions)
 				if !ok {
 					return
 				}
 				if args := node.Arguments(); len(args) > 0 && unicornutil.IsNodeValueNotFunction(utils.ESTreeRuntimeExpression(args[0])) {
 					return
 				}
-				unicornutil.ReportArrayMutation(ctx, call, "toSorted", allowStatement)
+				unicornutil.ReportArrayMutation(ruleCtx, call, "toSorted", allowStatement)
 			},
 		}
 	},

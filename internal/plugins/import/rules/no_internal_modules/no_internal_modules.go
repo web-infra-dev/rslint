@@ -17,24 +17,47 @@ import (
 //go:embed no_internal_modules.schema.json
 var schemaJSON []byte
 
-// https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-internal-modules.js
-var NoInternalModulesRule = rule.Rule{
-	Name:   "import/no-internal-modules",
-	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
+type compiledOptions struct {
+	forbid   bool
+	patterns []*minimatch3.RegexpMatcher
+}
+
+var defaultOptions compiledOptions
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+		opts, _ := options[0].(map[string]any)
 		_, forbid := opts["forbid"]
 		key := "allow"
 		if forbid {
 			key = "forbid"
 		}
+		rawPatterns := utils.ToStringSlice(opts[key])
 		var patterns []*minimatch3.RegexpMatcher
-		for _, pattern := range utils.ToStringSlice(opts[key]) {
-			patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}).MakeRe())
+		if len(rawPatterns) > 0 {
+			patterns = make([]*minimatch3.RegexpMatcher, 0, len(rawPatterns))
+			for _, pattern := range rawPatterns {
+				patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}).MakeRe())
+			}
 		}
+		return compiledOptions{
+			forbid:   forbid,
+			patterns: patterns,
+		}
+	})
+}
+
+// https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-internal-modules.js
+var NoInternalModulesRule = rule.Rule{
+	Name:   "import/no-internal-modules",
+	Schema: rule.NewSchema(schemaJSON),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		compiled := getCompiledOptions(ctx, options)
+		forbid := compiled.forbid
+		patterns := compiled.patterns
 		matches := func(path string) bool {
 			for _, pattern := range patterns {
 				if pattern.Test(path) {

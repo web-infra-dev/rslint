@@ -31,19 +31,11 @@ var NoMutableExportsRule = rule.Rule{
 			})
 		}
 
-		// resolveVarDeclListBySymbol uses TypeChecker to resolve an identifier to
-		// its VariableDeclarationList. SkipAlias is needed because export specifier
-		// names resolve to alias symbols pointing at the specifier itself.
-		resolveVarDeclListBySymbol := func(identNode *ast.Node) *ast.Node {
-			if ctx.TypeChecker == nil {
-				return nil
-			}
-			sym := ctx.TypeChecker.GetSymbolAtLocation(identNode)
+		// findLocalVarDeclList returns the VariableDeclarationList for any local
+		// variable declaration (including destructured BindingElements) belonging
+		// to sym in ctx.SourceFile.
+		findLocalVarDeclList := func(sym *ast.Symbol) *ast.Node {
 			if sym == nil {
-				return nil
-			}
-			resolved := ctx.TypeChecker.SkipAlias(sym)
-			if resolved == nil || len(resolved.Declarations()) == 0 {
 				return nil
 			}
 			// Iterate all declarations to handle declaration merging
@@ -51,15 +43,51 @@ var NoMutableExportsRule = rule.Rule{
 			// Only inspect bindings declared in the current file; SkipAlias may follow
 			// imports or globals (e.g. `export default Object;` -> lib.es5.d.ts) into
 			// foreign source files, which upstream never reports.
-			for _, decl := range resolved.Declarations() {
-				if ast.IsVariableDeclaration(decl) && ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
-					declList := decl.Parent
-					if declList != nil && ast.IsVariableDeclarationList(declList) {
-						return declList
-					}
+			for _, decl := range sym.Declarations() {
+				if ast.GetSourceFileOfNode(decl) != ctx.SourceFile {
+					continue
+				}
+				if declList := utils.GetDeclListForSymbolDecl(decl); declList != nil {
+					return declList
 				}
 			}
 			return nil
+		}
+
+		// resolveVarDeclListBySymbol uses TypeChecker to resolve an identifier to
+		// its VariableDeclarationList. Inspect sym and its immediate alias target
+		// before SkipAlias so a local let/var merged with a type import or
+		// `import Foo = NS.Foo` (carrying SymbolFlagsAlias + variable flags) is
+		// not lost when SkipAlias jumps to the aliased type target.
+		// The second return value reports whether TypeChecker resolved the symbol
+		// to concrete declarations (including non-variable or foreign ones), so the
+		// caller can skip the linear fallback walk.
+		resolveVarDeclListBySymbol := func(identNode *ast.Node) (*ast.Node, bool) {
+			if ctx.TypeChecker == nil {
+				return nil, false
+			}
+			sym := ctx.TypeChecker.GetSymbolAtLocation(identNode)
+			if sym == nil {
+				return nil, false
+			}
+			if declList := findLocalVarDeclList(sym); declList != nil {
+				return declList, true
+			}
+			if sym.Flags()&ast.SymbolFlagsAlias != 0 {
+				if immediate := ctx.TypeChecker.GetImmediateAliasedSymbol(sym); immediate != nil {
+					if declList := findLocalVarDeclList(immediate); declList != nil {
+						return declList, true
+					}
+				}
+			}
+			resolved := ctx.TypeChecker.SkipAlias(sym)
+			if resolved == nil || len(resolved.Declarations()) == 0 {
+				return nil, false
+			}
+			if declList := findLocalVarDeclList(resolved); declList != nil {
+				return declList, true
+			}
+			return nil, true
 		}
 
 		// findVarDeclListByWalk is the fallback when TypeChecker is unavailable.
@@ -101,7 +129,7 @@ var NoMutableExportsRule = rule.Rule{
 		// findVarDeclarationList resolves an identifier to its VariableDeclarationList.
 		// TypeChecker when available, otherwise top-level AST walk as fallback.
 		findVarDeclarationList := func(identNode *ast.Node) *ast.Node {
-			if declList := resolveVarDeclListBySymbol(identNode); declList != nil {
+			if declList, resolved := resolveVarDeclListBySymbol(identNode); resolved {
 				return declList
 			}
 			if identNode.Kind == ast.KindIdentifier {

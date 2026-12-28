@@ -19,6 +19,8 @@ var schemaJSON []byte
 const name = "consistent-json-file-read"
 
 var (
+	oneArg        = 1
+	parseOptions  = unicornutil.DotMethodCallOptions{Method: "parse", ArgumentsLength: &oneArg, RejectSpreadElement: true}
 	stringMessage = rule.RuleMessage{
 		Id:          name + "/string",
 		Description: "Prefer reading the JSON file as a string.",
@@ -35,11 +37,15 @@ var ConsistentJSONFileReadRule = rule.Rule{
 	Name:   "unicorn/" + name,
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parse") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		preferBuffer := len(options) != 0 && options[0] == "buffer"
-		one := 1
-		parseOptions := unicornutil.DotMethodCallOptions{Method: "parse", ArgumentsLength: &one, RejectSpreadElement: true}
 		getEvaluator := func() *staticeval.StaticStringEvaluator {
-			return rulectx.For(ctx)
+			return rulectx.For(ruleCtx)
 		}
 
 		return rule.RuleListeners{
@@ -50,10 +56,10 @@ var ConsistentJSONFileReadRule = rule.Rule{
 				}
 				object := utils.ESTreeRuntimeExpression(parse.Object)
 				if !ast.IsIdentifier(object) || object.Text() != "JSON" ||
-					!ctx.Globals.Access("JSON").IsDeclared() || ctx.Refs.IsDefinedInFile(object) {
+					!ruleCtx.Globals.Access("JSON").IsDeclared() || ruleCtx.Refs.IsDefinedInFile(object) {
 					return
 				}
-				read := readExpression(&ctx, node.Arguments()[0])
+				read := readExpression(&ruleCtx, node.Arguments()[0])
 				if read == nil || !ast.IsCallExpression(read) || ast.IsOptionalChain(read) {
 					return
 				}
@@ -63,34 +69,34 @@ var ConsistentJSONFileReadRule = rule.Rule{
 					return
 				}
 				callee := utils.ESTreeCallCallee(read.Expression())
-				if callee == nil || !isReadFileCallee(&ctx, callee, getEvaluator) {
+				if callee == nil || !isReadFileCallee(&ruleCtx, callee, getEvaluator) {
 					return
 				}
 				if len(args) == 1 {
-					ctx.ReportNodeWithDeferredFixes(read, stringMessage, func() []rule.RuleFix {
-						return insertEncoding(ctx.SourceFile, read)
+					ruleCtx.ReportNodeWithDeferredFixes(read, stringMessage, func() []rule.RuleFix {
+						return insertEncoding(ruleCtx.SourceFile, read)
 					})
 					return
 				}
 
 				encoding := utils.ESTreeRuntimeExpression(args[1])
-				if !usesOppositeEncoding(&ctx, encoding, preferBuffer, getEvaluator) {
+				if !usesOppositeEncoding(&ruleCtx, encoding, preferBuffer, getEvaluator) {
 					return
 				}
 				message := stringMessage
 				if preferBuffer {
 					message = bufferMessage
 				}
-				ctx.ReportNodeWithDeferredFixes(encoding, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(encoding, message, func() []rule.RuleFix {
 					// Folding can treat Object.freeze and similar calls as pass-through.
 					// Their effects still matter when the argument itself is removed.
 					if getEvaluator().HasSideEffect(encoding, false) {
 						return nil
 					}
 					if preferBuffer {
-						return removeEncoding(&ctx, args)
+						return removeEncoding(&ruleCtx, args)
 					}
-					return replaceEncoding(&ctx, encoding)
+					return replaceEncoding(&ruleCtx, encoding)
 				})
 			},
 		}

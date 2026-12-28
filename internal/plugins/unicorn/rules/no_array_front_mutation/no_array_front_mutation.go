@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const messageID = "no-array-front-mutation"
@@ -27,6 +28,11 @@ func mutationMessage(method string) rule.RuleMessage {
 	}
 }
 
+var frontMutationCallOptions = unicornutil.DotMethodCallOptions{
+	Methods:             []string{"shift", "unshift"},
+	AllowOptionalMember: true,
+}
+
 // NoArrayFrontMutationRule disallows Array#shift() and Array#unshift(), whose
 // front-of-array mutation can be unexpectedly expensive for large arrays.
 //
@@ -35,12 +41,14 @@ var NoArrayFrontMutationRule = rule.Rule{
 	Name:   "unicorn/no-array-front-mutation",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "shift", "unshift") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Methods:             []string{"shift", "unshift"},
-					AllowOptionalMember: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, frontMutationCallOptions)
 				if !ok {
 					return
 				}
@@ -49,11 +57,11 @@ var NoArrayFrontMutationRule = rule.Rule{
 				if method == "unshift" && isIgnoredUnshiftCallee(call.Callee) {
 					return
 				}
-				if unicornutil.ShouldSkipKnownNonArrayReceiver(ctx, call.Object) {
+				if unicornutil.ShouldSkipKnownNonArrayReceiver(ruleCtx, call.Object) {
 					return
 				}
 
-				ctx.ReportNode(call.Property, mutationMessage(method))
+				ruleCtx.ReportNode(call.Property, mutationMessage(method))
 			},
 		}
 	},

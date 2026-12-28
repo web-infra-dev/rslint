@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_internal_modules"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -106,4 +107,19 @@ func TestNoInternalModulesResolverAndInvalidPatterns(t *testing.T) {
 		{Code: `import "./plugin2/internal";`, Options: map[string]any{"allow": []any{"", "#comment"}}, Errors: []rule_tester.InvalidTestCaseError{{Message: `Reaching to "./plugin2/internal" is not allowed.`, Line: 1, Column: 8, EndLine: 1, EndColumn: 28}}},
 		{Code: "import './plugin2/internal';\nimport './plugin2/app/index';", Settings: map[string]any{"import/resolver": "missing-resolver"}, Errors: []rule_tester.InvalidTestCaseError{{Message: `Resolve error: unable to load resolver "missing-resolver".`, Line: 1, Column: 1, EndLine: 1, EndColumn: 1}}},
 	})
+}
+
+func TestNoInternalModulesOptionCacheReuse(t *testing.T) {
+	sharedCache := &rule.FileCache{Options: &rule.OptionCache{}}
+	ctx := (rule.RuleContext{}).WithFileCache(sharedCache)
+	opts := []any{map[string]any{"forbid": []any{"**/internal/*", "plugin{1,2}/**"}}}
+	if len(no_internal_modules.NoInternalModulesRule.Run(ctx, opts)) == 0 {
+		t.Fatal("expected listeners on first cached run")
+	}
+	if len(no_internal_modules.NoInternalModulesRule.Run(ctx, opts)) == 0 {
+		t.Fatal("expected listeners on second cached run")
+	}
+	if len(no_internal_modules.NoInternalModulesRule.Run(ctx, nil)) == 0 {
+		t.Fatal("expected listeners on default options")
+	}
 }
