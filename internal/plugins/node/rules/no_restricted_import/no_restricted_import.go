@@ -18,7 +18,7 @@ var NoRestrictedImportRule = rule.Rule{
 	Name:   "node/no-restricted-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		restrictions := nodeutil.ParseRestrictions(options)
+		restrictions := nodeutil.ParseRestrictions(ctx, options)
 		if len(restrictions) == 0 {
 			return nil
 		}

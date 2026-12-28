@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -328,4 +329,79 @@ func TestPublicationCrossPlatformPaths(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestConvertPathForContextCaching(t *testing.T) {
+	base := packageRoot(t)
+	raw, _, err := rule_tester.NewProgramHelper(base).CreateTestProgram("export const x = 1;", "pkg/src/cli.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+
+	optRule := []any{map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "opt-out/"}}}}
+	optNilConvert := []any{map[string]any{"convertPath": nil}}
+	nSettings := map[string]any{
+		"n":    map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "n-out/"}}},
+		"node": map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "node-out/"}}},
+	}
+	nodeOnlySettings := map[string]any{
+		"node": map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "node-out/"}}},
+	}
+
+	envN := &rule.RuleEnvironment{Settings: nSettings}
+	fcN := rule.NewFileCacheWithEnvironment(base.Dir, envN)
+	fcN.Options = new(rule.OptionCache)
+	ctxN := lintprogram.BindContext(rule.RuleContext{Settings: nSettings}, p).WithFileCache(fcN)
+
+	// Rule options override shared settings and share their compiled converter via OptionCache.
+	if got, ok := ConvertPathForContext(ctxN, "src/a.ts", optRule); !ok || got != "opt-out/a.ts" {
+		t.Fatalf("rule options override = %q, %v; want opt-out/a.ts", got, ok)
+	}
+	// Nil options inherit settings.n over settings.node and share via environment cache.
+	if got, ok := ConvertPathForContext(ctxN, "src/a.ts", nil); !ok || got != "n-out/a.ts" {
+		t.Fatalf("settings.n conversion = %q, %v; want n-out/a.ts", got, ok)
+	}
+	// Explicit nil convertPath in rule options falls through to shared settings.
+	if got, ok := ConvertPathForContext(ctxN, "src/a.ts", optNilConvert); !ok || got != "n-out/a.ts" {
+		t.Fatalf("nil convertPath fallthrough = %q, %v; want n-out/a.ts", got, ok)
+	}
+
+	// Separate environment with only settings.node does not collide with settings.n cache.
+	envNode := &rule.RuleEnvironment{Settings: nodeOnlySettings}
+	fcNode := rule.NewFileCacheWithEnvironment(base.Dir, envNode)
+	fcNode.Options = new(rule.OptionCache)
+	ctxNode := lintprogram.BindContext(rule.RuleContext{Settings: nodeOnlySettings}, p).WithFileCache(fcNode)
+	if got, ok := ConvertPathForContext(ctxNode, "src/a.ts", nil); !ok || got != "node-out/a.ts" {
+		t.Fatalf("settings.node conversion = %q, %v; want node-out/a.ts", got, ok)
+	}
+
+	// Unconfigured options and settings return the original path without allocating.
+	ctxEmpty := lintprogram.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCache())
+	if allocs := testing.AllocsPerRun(50, func() {
+		if got, ok := ConvertPathForContext(ctxEmpty, "src/a.ts", nil); !ok || got != "src/a.ts" {
+			t.Fatalf("empty conversion = %q, %v", got, ok)
+		}
+	}); allocs != 0 {
+		t.Fatalf("empty ConvertPathForContext allocated %v times, want 0", allocs)
+	}
+
+	// Verify concurrent cached option & environment conversions are race-free.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 50 {
+				if got, ok := ConvertPathForContext(ctxN, "src/a.ts", optRule); !ok || got != "opt-out/a.ts" {
+					t.Errorf("concurrent option conversion = %q, %v", got, ok)
+				}
+				if got, ok := ConvertPathForContext(ctxN, "src/a.ts", nil); !ok || got != "n-out/a.ts" {
+					t.Errorf("concurrent settings.n conversion = %q, %v", got, ok)
+				}
+				if got, ok := ConvertPathForContext(ctxNode, "src/a.ts", nil); !ok || got != "node-out/a.ts" {
+					t.Errorf("concurrent settings.node conversion = %q, %v", got, ok)
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

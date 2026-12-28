@@ -22,10 +22,14 @@ type PublicationCheck struct {
 
 // NewPublicationCheck returns nil when the source is unpublished, belongs to an
 // ignored private package, or has no usable package metadata.
-func NewPublicationCheck(ctx rule.RuleContext, options map[string]any) *PublicationCheck {
+func NewPublicationCheck(ctx rule.RuleContext, rawOptions []any) *PublicationCheck {
 	p, fileName := program.FromContext(&ctx), ctx.SourceFile.FileName().AsString()
 	if p == nil || fileName == "<input>" {
 		return nil
+	}
+	var options map[string]any
+	if len(rawOptions) > 0 {
+		options, _ = rawOptions[0].(map[string]any)
 	}
 	pkg := packagejson.FindNearestValid(p, fileName)
 	if pkg == nil || options["ignorePrivate"] != false && pkg.Field("private") == true {
@@ -35,7 +39,7 @@ func NewPublicationCheck(ctx rule.RuleContext, options map[string]any) *Publicat
 	if cwd == "" {
 		cwd = p.CurrentDirectory()
 	}
-	check := &PublicationCheck{program: p, pkg: pkg, converter: compilePathConverter(options, ctx.Settings), cwd: cwd}
+	check := &PublicationCheck{program: p, pkg: pkg, converter: resolvePathConverter(ctx, rawOptions, options), cwd: cwd}
 	converted, ok := check.relativePath(fileName)
 	if !ok || IsUnpublished(p, pkg, tspath.ResolvePath(pkg.Directory(), converted)) {
 		return nil

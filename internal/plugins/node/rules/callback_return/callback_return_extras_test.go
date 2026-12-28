@@ -30,6 +30,9 @@ func TestCallbackReturnExtras(t *testing.T) {
 			{Code: `function f() { (cb()); } function g() { ready && (cb()); }`},
 			// Matching uses authored text, including comments, whitespace and escapes.
 			{Code: `function f() { if (err) { obj . done(); obj./* gap */done(); c\u0062(); } }`, Options: []any{[]any{"obj.done", "cb"}}},
+			// Plain-identifier fast path rejects member expressions and Unicode-escaped identifiers.
+			{Code: `function f() { if (err) { obj.cb(); a.b.next(); c\u0062(); } }`},
+			{Code: `function f() { if (err) { obj.cb(); c\u0062(); } }`, Options: []any{[]any{"cb"}}},
 			// Calls, this, super and constructors do not have identifier receivers.
 			{Code: `class C extends B { f() { if (err) { this.done(); super.done(); obj().done(); new cb(); } } }`, Options: []any{[]any{"this.done", "super.done", "obj().done", "cb"}}},
 			// Parentheses terminating an optional chain prevent the receiver match.
@@ -90,6 +93,11 @@ func TestCallbackReturnExtras(t *testing.T) {
 			{Code: `function f() { if (err) { callback(); cb(); next(); } }`, Options: []any{[]any{"callback", "cb", "next"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 37), missingReturnAt(1, 39, 1, 43), missingReturnAt(1, 45, 1, 51)}},
 			{Code: `function f() { if (err) { ((cb))(err); } }`, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 38)}},
 			{Code: `function f() { if (err) { obj . done(); obj./* gap */done(); c\u0062(); } }`, Options: []any{[]any{"obj . done", "obj./* gap */done", "c\\u0062"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 39), missingReturnAt(1, 41, 1, 60), missingReturnAt(1, 62, 1, 71)}},
+			// Member expression callback options bypass the plain-identifier gate and match nested receivers.
+			{Code: `function f() { if (err) { obj.cb(); a.b.done(); } }`, Options: []any{[]any{"obj.cb", "a.b.done"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 35), missingReturnAt(1, 37, 1, 47)}},
+			{Code: `function f() { if (err) { cb(); obj.cb(); } }`, Options: []any{[]any{"cb", "obj.cb"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 31), missingReturnAt(1, 33, 1, 41)}},
+			// Non-ASCII identifier callback names remain supported.
+			{Code: `function f() { if (err) { 回调(); } }`, Options: []any{[]any{"回调"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 31)}},
 			{Code: `function f() { if (err) { (obj).done(); (obj.part).done(); } }`, Options: []any{[]any{"(obj).done", "(obj.part).done"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 39), missingReturnAt(1, 41, 1, 58)}},
 			// Only the receiver chain is restricted; computed properties may be arbitrary expressions.
 			{Code: `function f() { if (err) { obj["done"](); obj[key()](); obj["part"].done(); } }`, Options: []any{[]any{"obj[\"done\"]", "obj[key()]", "obj[\"part\"].done"}}, Errors: []rule_tester.InvalidTestCaseError{missingReturnAt(1, 27, 1, 40), missingReturnAt(1, 42, 1, 54), missingReturnAt(1, 56, 1, 74)}},

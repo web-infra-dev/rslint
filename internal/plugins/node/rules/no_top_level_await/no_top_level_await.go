@@ -39,7 +39,7 @@ var NoTopLevelAwaitRule = rule.Rule{
 			return nil
 		}
 		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, tspath.CaseSensitive)
-		converted, ok := nodeutil.ConvertPath(relative, opts, ctx.Settings)
+		converted, ok := nodeutil.ConvertPathForContext(ctx, relative, options)
 		if !ok {
 			return nil
 		}

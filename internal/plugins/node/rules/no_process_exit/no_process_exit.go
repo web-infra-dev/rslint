@@ -15,6 +15,11 @@ var NoProcessExitRule = rule.Rule{
 	Name:   "node/no-process-exit",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "process") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -31,7 +36,7 @@ var NoProcessExitRule = rule.Rule{
 				// Upstream matches property.name without excluding computed or private names.
 				if name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "exit" ||
 					name.Kind == ast.KindPrivateIdentifier && name.AsPrivateIdentifier().Text == "#exit" {
-					ctx.ReportNode(node, message)
+					ruleCtx.ReportNode(node, message)
 				}
 			},
 		}

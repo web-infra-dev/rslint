@@ -17,64 +17,109 @@ import (
 //go:embed no_sync.schema.json
 var schemaJSON []byte
 
+type parsedIgnore struct {
+	specifier typeutil.TypeOrValueSpecifier
+	hasName   bool
+}
+
+type parsedOptions struct {
+	allowAtRootLevel bool
+	stringIgnores    map[string]struct{}
+	objectIgnores    []parsedIgnore
+	hasNonString     bool
+}
+
+func parseOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		option, ok := options[0].(map[string]any)
+		if !ok {
+			return parsedOptions{}
+		}
+		var parsed parsedOptions
+		parsed.allowAtRootLevel, _ = option["allowAtRootLevel"].(bool)
+		ignores, _ := option["ignores"].([]any)
+		for _, ignore := range ignores {
+			if text, ok := ignore.(string); ok {
+				if parsed.stringIgnores == nil {
+					parsed.stringIgnores = make(map[string]struct{})
+				}
+				parsed.stringIgnores[text] = struct{}{}
+				continue
+			}
+			parsed.hasNonString = true
+			specifier, ok := typeutil.ParseTypeOrValueSpecifier(ignore)
+			fields, _ := ignore.(map[string]any)
+			if !ok || fields["from"] == nil {
+				continue
+			}
+			parsed.objectIgnores = append(parsed.objectIgnores, parsedIgnore{
+				specifier: specifier,
+				hasName:   fields["name"] != nil,
+			})
+		}
+		return parsed
+	})
+}
+
+func mayHaveSyncIdentifier(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || len(sourceFile.Diagnostics()) != 0 {
+		return true
+	}
+	text := sourceFile.Text()
+	return strings.Contains(text, "Sync") ||
+		utils.SourceTextMayContainEscapedIdentifier(text, "Sync")
+}
+
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/no-sync.js
 var NoSyncRule = rule.Rule{
 	Name:   "node/no-sync",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		allowAtRootLevel := false
-		var ignores []any
-		if len(options) > 0 {
-			if option, ok := options[0].(map[string]any); ok {
-				allowAtRootLevel, _ = option["allowAtRootLevel"].(bool)
-				ignores, _ = option["ignores"].([]any)
-			}
+		if !mayHaveSyncIdentifier(ctx.SourceFile) {
+			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		parsed := parseOptions(ruleCtx, options)
 		// Declaration origins are stable for a type throughout this file's run.
 		// Keep name matching outside the cache: intrinsic types may be shared by
 		// identifiers with different names.
 		var declarationMatches []map[*checker.Type]bool
 		return rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
-				if !strings.HasSuffix(node.Text(), "Sync") || !matchesCall(node, allowAtRootLevel) {
+				if !strings.HasSuffix(node.Text(), "Sync") || !matchesCall(node, parsed.allowAtRootLevel) {
 					return
 				}
 				name := node.Text()
-				var typ *checker.Type
-				for index, ignore := range ignores {
-					if text, ok := ignore.(string); ok {
-						if text == node.Text() {
+				if _, ignored := parsed.stringIgnores[name]; ignored {
+					return
+				}
+				if parsed.hasNonString && ruleCtx.TypeChecker != nil {
+					typ := utils.GetConstrainedTypeAtLocation(ruleCtx.TypeChecker, node)
+					if fullName := fullTypeName(typ); fullName != "" {
+						name = fullName
+					}
+					for index, ignore := range parsed.objectIgnores {
+						if ignore.hasName && !slices.Contains(ignore.specifier.Name, name) {
+							continue
+						}
+						if declarationMatches == nil {
+							declarationMatches = make([]map[*checker.Type]bool, len(parsed.objectIgnores))
+						}
+						matches, cached := declarationMatches[index][typ]
+						if !cached {
+							matches = typeutil.TypeMatchesDeclarationSpecifier(typ, ignore.specifier, program.FromContext(&ruleCtx))
+							if declarationMatches[index] == nil {
+								declarationMatches[index] = make(map[*checker.Type]bool)
+							}
+							declarationMatches[index][typ] = matches
+						}
+						if matches {
 							return
 						}
-						continue
-					}
-					if ctx.TypeChecker == nil {
-						continue
-					}
-					if typ == nil {
-						typ = utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
-						if fullName := fullTypeName(typ); fullName != "" {
-							name = fullName
-						}
-					}
-					specifier, ok := typeutil.ParseTypeOrValueSpecifier(ignore)
-					fields, _ := ignore.(map[string]any)
-					if !ok || fields["from"] == nil || fields["name"] != nil && !slices.Contains(specifier.Name, name) {
-						continue
-					}
-					if declarationMatches == nil {
-						declarationMatches = make([]map[*checker.Type]bool, len(ignores))
-					}
-					matches, cached := declarationMatches[index][typ]
-					if !cached {
-						matches = typeutil.TypeMatchesDeclarationSpecifier(typ, specifier, program.FromContext(&ctx))
-						if declarationMatches[index] == nil {
-							declarationMatches[index] = make(map[*checker.Type]bool)
-						}
-						declarationMatches[index][typ] = matches
-					}
-					if matches {
-						return
 					}
 				}
 				parent := utils.ESTreeParent(node)
@@ -82,12 +127,12 @@ var NoSyncRule = rule.Rule{
 					Id:          "noSync",
 					Description: "Unexpected sync method: '" + name + "'.",
 				}
-				ctx.ReportRange(parentRange(ctx.SourceFile, node), message)
+				ruleCtx.ReportRange(parentRange(ruleCtx.SourceFile, node), message)
 				// ESTree visits a shorthand property's key and value separately.
 				if parent.Name() == node && (parent.Kind == ast.KindShorthandPropertyAssignment ||
 					parent.Kind == ast.KindBindingElement && parent.Parent.Kind == ast.KindObjectBindingPattern &&
 						parent.AsBindingElement().PropertyName == nil && parent.AsBindingElement().DotDotDotToken == nil) {
-					ctx.ReportNode(parent, message)
+					ruleCtx.ReportNode(parent, message)
 				}
 			},
 		}

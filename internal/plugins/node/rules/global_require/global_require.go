@@ -12,15 +12,20 @@ var GlobalRequireRule = rule.Rule{
 	Name:   "node/global-require",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := utils.ESTreeCallCallee(node.AsCallExpression().Expression)
 				if callee == nil || callee.Kind != ast.KindIdentifier || callee.Text() != "require" ||
 					hasAcceptableParents(node) ||
-					ctx.Refs.ResolveInFileWithMeaning(callee, scope.ReferenceValue.DeclarationMeaning()) != nil {
+					ruleCtx.Refs.ResolveInFileWithMeaning(callee, scope.ReferenceValue.DeclarationMeaning()) != nil {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: "Unexpected require().",
 				})

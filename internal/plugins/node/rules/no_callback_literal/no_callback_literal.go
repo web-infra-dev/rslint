@@ -11,6 +11,11 @@ var NoCallbackLiteralRule = rule.Rule{
 	Name:   "node/no-callback-literal",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "cb", "callback") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -20,7 +25,7 @@ var NoCallbackLiteralRule = rule.Rule{
 					len(call.Arguments.Nodes) == 0 || couldBeError(call.Arguments.Nodes[0]) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "unexpectedLiteral",
 					Description: "Unexpected literal in error position of callback.",
 				})

@@ -2,7 +2,6 @@ package callback_return
 
 import (
 	_ "embed"
-	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -18,25 +17,106 @@ var missingReturn = rule.RuleMessage{
 	Description: "Expected return with your callback function.",
 }
 
+type parsedOptions struct {
+	names               map[string]struct{}
+	plainNames          []string
+	allPlainIdentifiers bool
+}
+
+var defaultOptions = parsedOptions{
+	names: map[string]struct{}{
+		"callback": {},
+		"cb":       {},
+		"next":     {},
+	},
+	plainNames:          []string{"callback", "cb", "next"},
+	allPlainIdentifiers: true,
+}
+
+func isPlainASCIIIdentifier(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isStart := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		if !isStart && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		raw, ok := options[0].([]any)
+		if !ok {
+			return defaultOptions
+		}
+		if len(raw) == 0 {
+			return parsedOptions{}
+		}
+		names := make(map[string]struct{}, len(raw))
+		plainNames := make([]string, 0, len(raw))
+		allPlain := true
+		for _, item := range raw {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			if _, dup := names[s]; dup {
+				continue
+			}
+			names[s] = struct{}{}
+			if allPlain {
+				if isPlainASCIIIdentifier(s) {
+					plainNames = append(plainNames, s)
+				} else {
+					allPlain = false
+					plainNames = nil
+				}
+			}
+		}
+		return parsedOptions{
+			names:               names,
+			plainNames:          plainNames,
+			allPlainIdentifiers: allPlain && len(plainNames) > 0,
+		}
+	})
+}
+
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/callback-return.js
 var CallbackReturnRule = rule.Rule{
 	Name:   "node/callback-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		callbacks := []any{"callback", "cb", "next"}
-		if len(options) > 0 {
-			if names, ok := options[0].([]any); ok {
-				callbacks = names
-			}
-		}
-		if len(callbacks) == 0 {
+		opts := parseOptions(ctx, options)
+		if len(opts.names) == 0 {
 			return nil
 		}
+		if opts.allPlainIdentifiers && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.plainNames...) {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := utils.ESTreeCallCallee(node.AsCallExpression().Expression)
-				if !hasIdentifierReceiver(callee) || !slices.Contains(callbacks, any(scanner.GetSourceTextOfNodeFromSourceFile(ctx.SourceFile, callee, false))) {
+				if opts.allPlainIdentifiers {
+					if callee == nil || callee.Kind != ast.KindIdentifier {
+						return
+					}
+					name := callee.Text()
+					if _, ok := opts.names[name]; !ok || scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, callee, false) != name {
+						return
+					}
+				} else if !hasIdentifierReceiver(callee) {
+					return
+				} else if _, ok := opts.names[scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, callee, false)]; !ok {
 					return
 				}
 
@@ -70,7 +150,7 @@ var CallbackReturnRule = rule.Rule{
 					// ESTree places method keys and decorators outside the function value.
 					if utils.IsFunctionLikeContainer(parent) && parent.Body() != nil &&
 						parent.Name() != child && child.Kind != ast.KindDecorator {
-						ctx.ReportNode(node, missingReturn)
+						ruleCtx.ReportNode(node, missingReturn)
 						return
 					}
 				}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/gitignore"
@@ -70,6 +71,18 @@ func ConvertPath(fileName string, options, settings map[string]any) (string, boo
 	return compilePathConverter(options, settings).convert(fileName)
 }
 
+// ConvertPathForContext applies the configured source-to-published path
+// mapping, caching compiled globs and regular expressions via rule options
+// when configured on the rule, or via program.CachedByEnvironment when
+// inherited from settings.n / settings.node (which observes Program).
+func ConvertPathForContext(ctx rule.RuleContext, fileName string, rawOptions []any) (string, bool) {
+	var opts map[string]any
+	if len(rawOptions) > 0 {
+		opts, _ = rawOptions[0].(map[string]any)
+	}
+	return resolvePathConverter(ctx, rawOptions, opts).convert(fileName)
+}
+
 type pathConversion struct {
 	include, exclude []*GlobMatcher
 	expression       *esregexp.RegExp
@@ -78,15 +91,56 @@ type pathConversion struct {
 
 type pathConverter []pathConversion
 
+type settingsPathConverterKey struct{}
+
+func lookupConvertPathSetting(settings map[string]any) any {
+	if settings == nil {
+		return nil
+	}
+	if shared, ok := settings["n"].(map[string]any); ok {
+		if value := shared["convertPath"]; value != nil {
+			return value
+		}
+	}
+	if shared, ok := settings["node"].(map[string]any); ok {
+		if value := shared["convertPath"]; value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+func resolvePathConverter(ctx rule.RuleContext, rawOptions []any, opts map[string]any) pathConverter {
+	if opts != nil && opts["convertPath"] != nil {
+		return rule.CachedByOptions(ctx, rawOptions, func() pathConverter {
+			return compilePathConversion(opts["convertPath"])
+		})
+	}
+	conversion := lookupConvertPathSetting(ctx.Settings)
+	if conversion == nil {
+		return nil
+	}
+	return program.CachedByEnvironment(ctx, settingsPathConverterKey{}, func() pathConverter {
+		return compilePathConversion(conversion)
+	})
+}
+
 // Compile once when a publication check converts several targets. Matching and
 // replacement still use the existing JavaScript-compatible helpers.
 func compilePathConverter(options, settings map[string]any) pathConverter {
 	var conversion any
-	for _, value := range settingValues("convertPath", options, settings) {
-		if value != nil {
-			conversion = value
-			break
-		}
+	if options != nil {
+		conversion = options["convertPath"]
+	}
+	if conversion == nil {
+		conversion = lookupConvertPathSetting(settings)
+	}
+	return compilePathConversion(conversion)
+}
+
+func compilePathConversion(conversion any) pathConverter {
+	if conversion == nil {
+		return nil
 	}
 	var entries []any
 	switch value := conversion.(type) {
