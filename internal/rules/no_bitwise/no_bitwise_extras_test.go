@@ -51,12 +51,15 @@ func TestNoBitwiseOptionsCacheAndListenerOmission(t *testing.T) {
 	t.Parallel()
 
 	optionCache := &rule.OptionCache{}
-	fc := rule.NewFileCache()
-	fc.Options = optionCache
-	ctx := rule.RuleContext{}.WithFileCache(fc)
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	ctx1 := rule.RuleContext{}.WithFileCache(fc1)
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+	ctx2 := rule.RuleContext{}.WithFileCache(fc2)
 
 	allowTilde := []any{map[string]any{"allow": []any{"~"}}}
-	listeners := NoBitwiseRule.Run(ctx, allowTilde)
+	listeners := NoBitwiseRule.Run(ctx1, allowTilde)
 	if listeners[ast.KindPrefixUnaryExpression] != nil {
 		t.Fatal("expected KindPrefixUnaryExpression listener to be omitted when '~' is allowed")
 	}
@@ -64,8 +67,25 @@ func TestNoBitwiseOptionsCacheAndListenerOmission(t *testing.T) {
 		t.Fatal("expected KindBinaryExpression listener to remain registered")
 	}
 
+	// A second file sharing the same OptionCache and options slice must hit the
+	// cached entry without running the CachedByOptions builder again.
+	builderRan := false
+	cached := rule.CachedByOptions(ctx2, allowTilde, func() noBitwiseOptions {
+		builderRan = true
+		return noBitwiseOptions{}
+	})
+	if builderRan {
+		t.Fatal("expected CachedByOptions to reuse options cached by first file")
+	}
+	if cached.allowMask != bitwiseBitTilde || cached.int32Hint {
+		t.Fatalf("unexpected cached options = %+v", cached)
+	}
+	if secondListeners := NoBitwiseRule.Run(ctx2, allowTilde); secondListeners[ast.KindPrefixUnaryExpression] != nil || secondListeners[ast.KindBinaryExpression] == nil {
+		t.Fatal("expected second file with shared OptionCache to produce matching listeners")
+	}
+
 	allBinary := []any{map[string]any{"allow": []any{"|", "&", "^", "<<", ">>", ">>>", "|=", "&=", "^=", "<<=", ">>=", ">>>="}}}
-	listeners = NoBitwiseRule.Run(ctx, allBinary)
+	listeners = NoBitwiseRule.Run(ctx1, allBinary)
 	if listeners[ast.KindBinaryExpression] != nil {
 		t.Fatal("expected KindBinaryExpression listener to be omitted when all binary bitwise operators are allowed")
 	}
@@ -74,7 +94,7 @@ func TestNoBitwiseOptionsCacheAndListenerOmission(t *testing.T) {
 	}
 
 	allOps := []any{map[string]any{"allow": []any{"|", "&", "^", "<<", ">>", ">>>", "|=", "&=", "^=", "<<=", ">>=", ">>>=", "~"}}}
-	if listeners := NoBitwiseRule.Run(ctx, allOps); len(listeners) != 0 {
+	if listeners := NoBitwiseRule.Run(ctx1, allOps); len(listeners) != 0 {
 		t.Fatalf("expected no listeners when all bitwise operators are allowed, got %d", len(listeners))
 	}
 }

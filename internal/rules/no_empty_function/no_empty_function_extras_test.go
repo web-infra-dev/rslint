@@ -18,8 +18,12 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -169,6 +173,16 @@ func TestNoEmptyFunctionExtras(t *testing.T) {
 	)
 }
 
+type countingCommentStore struct {
+	backend *rule.CommentStore
+	reads   int
+}
+
+func (s *countingCommentStore) All() []*ast.CommentRange {
+	s.reads++
+	return s.backend.All()
+}
+
 func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
 	t.Parallel()
 
@@ -188,13 +202,67 @@ func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
 	if !first.allow["arrowFunctions"] || !second.allow["methods"] {
 		t.Fatalf("expected cached allow options, got %+v", second.allow)
 	}
+	if reflect.ValueOf(first.allow).Pointer() != reflect.ValueOf(second.allow).Pointer() {
+		t.Fatal("expected getOptions to reuse the same cached allow map across distinct FileCaches")
+	}
 
-	listeners := NoEmptyFunctionRule.Run(rule.RuleContext{}.WithFileCache(fc1), opts)
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/empty-function.ts",
+		PathKey:  "/empty-function.ts",
+	}, "class C { method() {} }\nfunction disallowed() {}\n", core.ScriptKindTS)
+	binder.BindSourceFile(sourceFile)
+
+	commentSpy := &countingCommentStore{backend: ruleruntime.NewCommentStore(sourceFile)}
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Comments:   rule.WrapCommentStore(commentSpy),
+	}.WithFileCache(fc1).WithReporter(NoEmptyFunctionRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		diagnostics = append(diagnostics, d)
+	})
+
+	listeners := NoEmptyFunctionRule.Run(ctx, opts)
 	if listeners[ast.KindArrowFunction] != nil {
 		t.Fatal("expected KindArrowFunction listener to be omitted when arrowFunctions is allowed")
 	}
+	if listeners[ast.KindMethodDeclaration] == nil {
+		t.Fatal("expected KindMethodDeclaration listener to remain registered")
+	}
 	if listeners[ast.KindFunctionDeclaration] == nil {
 		t.Fatal("expected KindFunctionDeclaration listener to remain registered")
+	}
+
+	var methodNode, funcNode *ast.Node
+	var findNodes func(*ast.Node) bool
+	findNodes = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindMethodDeclaration:
+			methodNode = node
+		case ast.KindFunctionDeclaration:
+			funcNode = node
+		}
+		node.ForEachChild(findNodes)
+		return false
+	}
+	findNodes(sourceFile.AsNode())
+	if methodNode == nil || funcNode == nil {
+		t.Fatalf("failed to locate test nodes: method=%v func=%v", methodNode != nil, funcNode != nil)
+	}
+
+	listeners[ast.KindMethodDeclaration](methodNode)
+	if commentSpy.reads != 0 {
+		t.Fatalf("allowed empty method triggered %d comment reads, want 0", commentSpy.reads)
+	}
+	if len(diagnostics) != 0 {
+		t.Fatalf("allowed empty method reported %d diagnostics, want 0", len(diagnostics))
+	}
+
+	listeners[ast.KindFunctionDeclaration](funcNode)
+	if commentSpy.reads != 1 {
+		t.Fatalf("disallowed empty function triggered %d comment reads, want 1", commentSpy.reads)
+	}
+	if len(diagnostics) != 1 {
+		t.Fatalf("disallowed empty function reported %d diagnostics, want 1", len(diagnostics))
 	}
 }
 

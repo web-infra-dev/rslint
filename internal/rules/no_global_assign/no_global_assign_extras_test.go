@@ -2,6 +2,7 @@ package no_global_assign
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -202,8 +203,10 @@ func TestNoGlobalAssignOptionsCacheAndEmptyMapSkip(t *testing.T) {
 	if !first.exceptions["Object"] || !second.exceptions["window"] {
 		t.Fatalf("expected cached exceptions to contain configured entries: %+v", second.exceptions)
 	}
-	// Verify both calls return the same cached map by checking length and membership parity.
 	if len(first.exceptions) != 2 || len(second.exceptions) != 2 {
 		t.Fatalf("unexpected cached exceptions map lengths: %d, %d", len(first.exceptions), len(second.exceptions))
+	}
+	if reflect.ValueOf(first.exceptions).Pointer() != reflect.ValueOf(second.exceptions).Pointer() {
+		t.Fatal("expected getOptions to reuse the same cached exceptions map across distinct FileCaches")
 	}
 }

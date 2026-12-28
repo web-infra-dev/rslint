@@ -376,6 +376,9 @@ func TestNoWarningCommentsOptionsCacheAndEmptyComments(t *testing.T) {
 		t.Fatal("expected default compiled warning regexes to be reused across calls")
 	}
 
+	// A comment-free file must exit before compiling options into a fresh OptionCache.
+	noCommentFC := rule.NewFileCache()
+	noCommentFC.Options = &rule.OptionCache{}
 	noCommentFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/no-comments.ts",
 		PathKey:  "/no-comments.ts",
@@ -383,8 +386,43 @@ func TestNoWarningCommentsOptionsCacheAndEmptyComments(t *testing.T) {
 	ctx := rule.RuleContext{
 		SourceFile: noCommentFile,
 		Comments:   ruleruntime.NewCommentStore(noCommentFile),
-	}.WithFileCache(fc1)
+	}.WithFileCache(noCommentFC).WithReporter(NoWarningCommentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		t.Fatalf("unexpected diagnostic on comment-free file: %+v", d)
+	})
 	if listeners := NoWarningCommentsRule.Run(ctx, opts); len(listeners) != 0 {
 		t.Fatalf("expected no listeners for comment-free file, got %d", len(listeners))
+	}
+	builderRan := false
+	rule.CachedByOptions(ctx, opts, func() compiledOptions {
+		builderRan = true
+		return compiledOptions{}
+	})
+	if !builderRan {
+		t.Fatal("expected comment-free file to leave OptionCache empty")
+	}
+
+	// Positive control: a file containing a comment populates the fresh OptionCache.
+	withCommentFC := rule.NewFileCache()
+	withCommentFC.Options = &rule.OptionCache{}
+	commentFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-comment.ts",
+		PathKey:  "/with-comment.ts",
+	}, "// benign comment\nconst x = 1;\n", core.ScriptKindTS)
+	commentCtx := rule.RuleContext{
+		SourceFile: commentFile,
+		Comments:   ruleruntime.NewCommentStore(commentFile),
+	}.WithFileCache(withCommentFC).WithReporter(NoWarningCommentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		t.Fatalf("unexpected diagnostic on benign comment: %+v", d)
+	})
+	if listeners := NoWarningCommentsRule.Run(commentCtx, opts); len(listeners) != 0 {
+		t.Fatalf("expected no listeners for file with comments, got %d", len(listeners))
+	}
+	builderRan = false
+	cached := rule.CachedByOptions(commentCtx, opts, func() compiledOptions {
+		builderRan = true
+		return compiledOptions{}
+	})
+	if builderRan || len(cached.warningRegExps) != 2 {
+		t.Fatalf("expected file with comments to populate OptionCache, builderRan=%v regexCount=%d", builderRan, len(cached.warningRegExps))
 	}
 }

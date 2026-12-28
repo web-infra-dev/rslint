@@ -1,6 +1,7 @@
 package no_underscore_dangle
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -25,6 +26,9 @@ func TestNoUnderscoreDangleOptionsCacheAndListenerOmission(t *testing.T) {
 	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
 	if !first.isAllowed("_id") || !second.isAllowed("__typename") || second.isAllowed("_other") {
 		t.Fatalf("unexpected cached allow lookup: %+v", second.allow)
+	}
+	if reflect.ValueOf(first.allow).Pointer() != reflect.ValueOf(second.allow).Pointer() {
+		t.Fatal("expected getOptions to reuse the same cached allow map across distinct FileCaches")
 	}
 
 	// Default allowFunctionParams: true omits FunctionExpression, ArrowFunction, and Constructor listeners.
