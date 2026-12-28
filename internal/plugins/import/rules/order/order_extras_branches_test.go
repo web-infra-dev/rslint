@@ -2058,3 +2058,66 @@ func (c *countingVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.
 	c.calls.Add(1)
 	return c.FS.GetAccessibleEntries(path)
 }
+
+func TestOrderPathGroupsOptionCacheAndOversizedGlob(t *testing.T) {
+	files := map[string]string{
+		"/order-cache/package.json": `{"name":"app","dependencies":{"react":"*"}}`,
+		"/order-cache/a.ts":         "import local from './local';\nimport React from 'react';\n",
+		"/order-cache/b.ts":         "import local from './local';\nimport pkg from '@pkg/42';\n",
+	}
+	fs := hostfs.NewOverlayVFS(osvfs.FS(), files)
+	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/order-cache", fs),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		RootFileNames:   []string{"/order-cache/a.ts", "/order-cache/b.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(file string, optCache *rule.OptionCache, opts []any) []rule.RuleDiagnostic {
+		sf := p.GetSourceFile(file)
+		var diags []rule.RuleDiagnostic
+		fc := rule.NewFileCacheWithEnvironment("/order-cache", &rule.RuleEnvironment{})
+		fc.Options = optCache
+		ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p).
+			WithReporter(order.OrderRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			}).
+			WithFileCache(fc)
+		listeners := order.OrderRule.Run(ctx, opts)
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(visit)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		visit(sf.AsNode())
+		return diags
+	}
+
+	optCache := &rule.OptionCache{}
+	opts := []any{map[string]any{
+		"groups": []any{"external", "sibling"},
+		"pathGroups": []any{
+			map[string]any{"pattern": "react", "group": "external", "position": "before"},
+			// Oversized brace expansion (>64 expansions) exercises CompiledGlob fallback.
+			map[string]any{"pattern": "@pkg/{01..80}", "group": "external", "position": "before"},
+		},
+		"pathGroupsExcludedImportTypes": []any{"builtin"},
+	}}
+	// Run twice across the same OptionCache to verify cached ranks and pathGroups stay exact.
+	for range 2 {
+		if diags := run("/order-cache/a.ts", optCache, opts); len(diags) != 1 {
+			t.Fatalf("a.ts diagnostics = %+v, want 1", diags)
+		}
+		if diags := run("/order-cache/b.ts", optCache, opts); len(diags) != 1 {
+			t.Fatalf("b.ts diagnostics = %+v, want 1", diags)
+		}
+	}
+}

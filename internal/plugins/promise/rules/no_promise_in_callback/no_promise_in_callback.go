@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_promise_in_callback.schema.json
@@ -112,6 +113,11 @@ var NoPromiseInCallbackRule = rule.Rule{
 	Name:   "promise/no-promise-in-callback",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHavePromiseLikeCall(ctx) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "err", "error") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -125,7 +131,7 @@ var NoPromiseInCallbackRule = rule.Rule{
 				if callee == nil {
 					callee = node
 				}
-				ctx.ReportNode(callee, messageAvoidPromiseInCallback())
+				ruleCtx.ReportNode(callee, messageAvoidPromiseInCallback())
 			},
 		}
 	},

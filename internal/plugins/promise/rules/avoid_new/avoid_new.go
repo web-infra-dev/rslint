@@ -2,6 +2,7 @@ package avoid_new
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -16,6 +17,10 @@ var AvoidNewRule = rule.Rule{
 	Name:   "promise/avoid-new",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHavePromise(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				callee := ast.SkipOuterExpressions(node.AsNewExpression().Expression, skipTransparent)
@@ -23,7 +28,7 @@ var AvoidNewRule = rule.Rule{
 					return
 				}
 				if callee.AsIdentifier().Text == "Promise" {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "avoidNew",
 						Description: "Avoid creating new promises.",
 					})

@@ -154,6 +154,9 @@ var importUtilsCrossFileFuncs = map[string]struct{}{
 
 var importUtilsSingleFileFuncs = map[string]struct{}{
 	"CommonJSRequireSource":       {},
+	"CompileGlob":                 {},
+	"CompileModuleIgnorePatterns": {},
+	"CompilePathGroupGlob":        {},
 	"FileExtensions":              {},
 	"HasAuthoredModuleAttributes": {},
 	"HasAuthoredModuleView":       {},

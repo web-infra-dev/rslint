@@ -15,6 +15,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
 //go:embed no_extraneous_dependencies.schema.json
@@ -24,37 +25,200 @@ var dependencyFields = [...]string{"dependencies", "devDependencies", "optionalD
 
 type dependencySet [5]map[string]bool
 
+var emptyDependencySet dependencySet
+
+type allowRule struct {
+	isStatic  bool
+	staticVal bool
+	patterns  []string
+	rawGlobs  []import_utils.CompiledGlob
+}
+
+type cwdAllowGlobs struct {
+	globs [5][]import_utils.CompiledGlob
+}
+
+type compiledOptions struct {
+	packageDirs     []string
+	hasPackageDirs  bool
+	includeTypes    bool
+	includeInternal bool
+	allow           [5]allowRule
+	cwdCache        import_utils.StringKeyCache[*cwdAllowGlobs]
+}
+
+var defaultCompiledOptions = &compiledOptions{
+	allow: [5]allowRule{
+		{isStatic: true, staticVal: true},
+		{isStatic: true, staticVal: true},
+		{isStatic: true, staticVal: true},
+		{isStatic: true, staticVal: true},
+		{isStatic: true, staticVal: true},
+	},
+}
+
+func parseCompiledOptions(raw []any) *compiledOptions {
+	if len(raw) == 0 {
+		return defaultCompiledOptions
+	}
+	opts, _ := raw[0].(map[string]any)
+	if len(opts) == 0 {
+		return defaultCompiledOptions
+	}
+	compiled := &compiledOptions{
+		includeTypes:    opts["includeTypes"] == true,
+		includeInternal: opts["includeInternal"] == true,
+	}
+	dirs := stringList(opts["packageDir"])
+	if opts["packageDir"] == "" {
+		dirs = nil
+	}
+	compiled.packageDirs = dirs
+	compiled.hasPackageDirs = len(dirs) > 0
+
+	compiled.allow[0] = allowRule{isStatic: true, staticVal: true}
+	for i := 1; i < 5; i++ {
+		value := opts[dependencyFields[i]]
+		switch typed := value.(type) {
+		case nil:
+			compiled.allow[i] = allowRule{isStatic: true, staticVal: true}
+		case bool:
+			compiled.allow[i] = allowRule{isStatic: true, staticVal: typed}
+		default:
+			patterns := stringList(value)
+			if len(patterns) == 0 {
+				compiled.allow[i] = allowRule{isStatic: true, staticVal: false}
+				continue
+			}
+			rawGlobs := make([]import_utils.CompiledGlob, len(patterns))
+			for j, pattern := range patterns {
+				rawGlobs[j] = import_utils.CompileGlob(pattern, minimatch3.Options{})
+			}
+			compiled.allow[i] = allowRule{
+				patterns: patterns,
+				rawGlobs: rawGlobs,
+			}
+		}
+	}
+	return compiled
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
+		return parseCompiledOptions(options)
+	})
+}
+
+func (c *compiledOptions) cwdGlobs(cwd string) *cwdAllowGlobs {
+	return c.cwdCache.GetOrBuild(cwd, func() *cwdAllowGlobs {
+		entry := &cwdAllowGlobs{}
+		for i := 1; i < 5; i++ {
+			if c.allow[i].isStatic || len(c.allow[i].patterns) == 0 {
+				continue
+			}
+			globs := make([]import_utils.CompiledGlob, len(c.allow[i].patterns))
+			for j, pattern := range c.allow[i].patterns {
+				globs[j] = import_utils.CompileGlob(tspath.NormalizePath(filepath.Join(cwd, pattern)), minimatch3.Options{})
+			}
+			entry.globs[i] = globs
+		}
+		return entry
+	})
+}
+
+func (c *compiledOptions) computeAllowed(filename, cwd string) [5]bool {
+	var allowed [5]bool
+	allowed[0] = true
+	var cwdEntry *cwdAllowGlobs
+	for i := 1; i < 5; i++ {
+		ar := &c.allow[i]
+		if ar.isStatic {
+			allowed[i] = ar.staticVal
+			continue
+		}
+		matched := false
+		for _, g := range ar.rawGlobs {
+			if g.Match(filename) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			if cwdEntry == nil {
+				cwdEntry = c.cwdGlobs(cwd)
+			}
+			for _, g := range cwdEntry.globs[i] {
+				if g.Match(filename) {
+					matched = true
+					break
+				}
+			}
+		}
+		allowed[i] = matched
+	}
+	return allowed
+}
+
+type manifestDepsKey string
+type multiManifestDepsKey string
+type realPackageNameKey string
+
+type manifestDeps struct {
+	deps     dependencySet
+	found    bool
+	parseErr string
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-extraneous-dependencies.js
 // Upstream uses literal messages, without message IDs or edits. Read manifests
-// from this invocation's Program so edits and separate VFSs stay visible.
+// through the invocation's Program universe so edits and separate VFSs stay isolated.
 var NoExtraneousDependenciesRule = rule.Rule{
 	Name:   "import/no-extraneous-dependencies",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !program.FromContext(&ctx).IsValid() {
+		p := program.FromContext(&ctx)
+		if !p.IsValid() {
 			return nil
 		}
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
+		compiled := getCompiledOptions(ctx, options)
 		cwd := ctx.ProcessCurrentDirectory()
 		if cwd == "" {
-			cwd = program.FromContext(&ctx).CurrentDirectory()
+			cwd = p.CurrentDirectory()
 		}
-		deps := readDependencies(ctx, opts["packageDir"], cwd)
+
+		// An explicit single packageDir reports missing or malformed manifests
+		// even when the source file has no imports.
+		var deps *dependencySet
+		if compiled.hasPackageDirs && len(compiled.packageDirs) == 1 {
+			if dir := compiled.packageDirs[0]; dir != "" {
+				entry := readSingleManifest(p, tspath.ResolvePath(cwd, dir))
+				if !entry.found {
+					ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "The package.json file could not be found."})
+				} else if entry.parseErr != "" {
+					ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "The package.json file could not be parsed: " + entry.parseErr})
+				}
+				deps = &entry.deps
+			} else {
+				deps = &emptyDependencySet
+			}
+		}
+
 		var allowed [5]bool
-		allowed[0] = true
-		for i := 1; i < 5; i++ {
-			allowed[i] = allowDependency(opts[dependencyFields[i]], ctx.SourceFile.FileName().AsString(), cwd)
-		}
-		settings := import_utils.SettingsFor(ctx)
-		resolver := import_utils.NewImportResolver(ctx)
+		allowedComputed := false
+		var settings *import_utils.ModuleSettings
+		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
 		return import_utils.VisitModules(func(source modules.Source) {
 			typeOnly := source.TypeOnly() || source.Declaration().Kind == ast.KindExportDeclaration && source.Declaration().IsTypeOnly()
-			if opts["includeTypes"] != true && typeOnly {
+			if !compiled.includeTypes && typeOnly {
 				return
+			}
+			if resolver == nil {
+				settings = import_utils.SettingsFor(ctx)
+				resolver = import_utils.NewImportResolver(ctx)
 			}
 			name := source.Specifier().Text()
 			resolved, found, resolveError := resolver.Resolve(source)
@@ -71,15 +235,22 @@ var NoExtraneousDependenciesRule = rule.Rule{
 			// importType calls a bare, resolved alias internal after excluding builtin,
 			// absolute and relative spellings. includeInternal does not include siblings.
 			internal := settings.IsInternalSpecifier(name) || !tspath.IsExternalModuleNameRelative(name) && !tspath.IsRootedDiskPath(name) && !external
-			if !external && (opts["includeInternal"] != true || !internal) {
+			if !external && (!compiled.includeInternal || !internal) {
 				return
+			}
+			if deps == nil {
+				deps = loadDependencies(p, ctx.SourceFile.FileName().AsString(), compiled, cwd)
+			}
+			if !allowedComputed {
+				allowed = compiled.computeAllowed(ctx.SourceFile.FileName().AsString(), cwd)
+				allowedComputed = true
 			}
 			original := packageName(name)
 			status := declared(deps, original)
 			if permitted(status, allowed) {
 				return
 			}
-			realName := realPackageName(ctx, resolved)
+			realName := realPackageName(p, resolved)
 			if realName != "" && realName != original {
 				extra := declared(deps, realName)
 				for i := range status {
@@ -103,20 +274,6 @@ var NoExtraneousDependenciesRule = rule.Rule{
 	},
 }
 
-func allowDependency(value any, filename, cwd string) bool {
-	if value == nil {
-		return true
-	}
-	if b, ok := value.(bool); ok {
-		return b
-	}
-	for _, pattern := range stringList(value) {
-		if minimatch3.Match(pattern, filename, minimatch3.Options{}) || minimatch3.Match(tspath.NormalizePath(filepath.Join(cwd, pattern)), filename, minimatch3.Options{}) {
-			return true
-		}
-	}
-	return false
-}
 func stringList(value any) []string {
 	if s, ok := value.(string); ok {
 		return []string{s}
@@ -131,14 +288,37 @@ func stringList(value any) []string {
 	}
 	return result
 }
+
 func packageName(name string) string {
-	parts := strings.Split(name, "/")
-	if strings.HasPrefix(name, "@") && len(parts) > 1 {
-		return strings.Join(parts[:2], "/")
+	firstSlash := strings.IndexByte(name, '/')
+	if firstSlash < 0 {
+		return name
 	}
-	return parts[0]
+	if name[0] == '@' {
+		if secondSlash := strings.IndexByte(name[firstSlash+1:], '/'); secondSlash >= 0 {
+			return name[:firstSlash+1+secondSlash]
+		}
+		return name
+	}
+	return name[:firstSlash]
 }
-func declared(deps dependencySet, name string) (status [5]bool) {
+
+func declared(deps *dependencySet, name string) (status [5]bool) {
+	if firstSlash := strings.IndexByte(name, '/'); firstSlash < 0 {
+		if !strings.HasPrefix(name, "@") {
+			for field := range status {
+				status[field] = deps[field][name]
+			}
+		}
+		return
+	} else if name[0] == '@' && strings.IndexByte(name[firstSlash+1:], '/') < 0 {
+		if !strings.HasPrefix(name[firstSlash+1:], "@") {
+			for field := range status {
+				status[field] = deps[field][name]
+			}
+		}
+		return
+	}
 	parts := strings.Split(name, "/")
 	for i, part := range parts {
 		if strings.HasPrefix(part, "@") {
@@ -151,6 +331,7 @@ func declared(deps dependencySet, name string) (status [5]bool) {
 	}
 	return
 }
+
 func permitted(status, allowed [5]bool) bool {
 	for i := range status {
 		if status[i] && allowed[i] {
@@ -159,107 +340,148 @@ func permitted(status, allowed [5]bool) bool {
 	}
 	return false
 }
-func readDependencies(ctx rule.RuleContext, configured any, cwd string) dependencySet {
-	var result dependencySet
-	for i := range result {
-		result[i] = map[string]bool{}
+
+func loadDependencies(p *program.Program, fileName string, compiled *compiledOptions, cwd string) *dependencySet {
+	if !compiled.hasPackageDirs {
+		dir := p.NearestPackageJSONDirectory(tspath.GetDirectoryPath(fileName))
+		if dir == "" {
+			return &emptyDependencySet
+		}
+		return &readSingleManifest(p, tspath.ResolvePath(cwd, dir)).deps
 	}
-	dirs := stringList(configured)
-	if configured == "" {
-		dirs = nil
-	}
-	explicit := len(dirs) > 0
-	if !explicit {
-		dirs = []string{program.FromContext(&ctx).NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName().AsString()))}
-	}
-	for _, dir := range dirs {
+	resolved := make([]string, 0, len(compiled.packageDirs))
+	for _, dir := range compiled.packageDirs {
 		if dir == "" {
 			continue
 		}
-		file := tspath.ResolvePath(tspath.ResolvePath(cwd, dir), "package.json")
-		rootedFile, ok := tspath.TryRootedFilePathFromAbsolute(file)
-		var text string
-		if ok {
-			text, ok = program.FromContext(&ctx).FS().ReadFile(rootedFile)
-		}
-		if !ok {
-			if explicit && len(dirs) == 1 {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "The package.json file could not be found."})
+		resolved = append(resolved, tspath.ResolvePath(cwd, dir))
+	}
+	if len(resolved) == 0 {
+		return &emptyDependencySet
+	}
+	if len(resolved) == 1 {
+		return &readSingleManifest(p, resolved[0]).deps
+	}
+	key := multiManifestDepsKey(strings.Join(resolved, "\x00"))
+	return program.CachedByUniverse(p, key, func() *dependencySet {
+		var merged dependencySet
+		for _, dir := range resolved {
+			entry := readSingleManifest(p, dir)
+			for i := range merged {
+				if len(entry.deps[i]) == 0 {
+					continue
+				}
+				if merged[i] == nil {
+					merged[i] = make(map[string]bool, len(entry.deps[i]))
+				}
+				for name := range entry.deps[i] {
+					merged[i][name] = true
+				}
 			}
-			continue
 		}
-		var pkg map[string]any
-		if err := json.Unmarshal([]byte(text), &pkg); err != nil {
-			// readJSON suppresses malformed manifests for automatic discovery and
-			// multiple directories. An explicit single directory reports the error.
-			if explicit && len(dirs) == 1 {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{Description: "The package.json file could not be parsed: " + err.Error()})
+		return &merged
+	})
+}
+
+func readSingleManifest(p *program.Program, dir string) *manifestDeps {
+	if _, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(dir, "package.json")); !ok {
+		return &manifestDeps{}
+	}
+	return program.CachedByUniverse(p, manifestDepsKey(dir), func() *manifestDeps {
+		pkg := packagejson.Read(p, dir)
+		if pkg == nil {
+			text, ok := packagejson.ReadText(p, dir)
+			if !ok {
+				return &manifestDeps{}
 			}
-			continue
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(text), &raw); err != nil {
+				return &manifestDeps{found: true, parseErr: err.Error()}
+			}
+			return &manifestDeps{found: true}
 		}
-		var raw map[string]json.RawMessage
-		_ = json.Unmarshal([]byte(text), &raw)
+		var deps dependencySet
 		for i, field := range dependencyFields {
 			if i == 4 {
-				value := raw["bundleDependencies"]
-				if !truthy(pkg["bundleDependencies"]) {
-					value = raw["bundledDependencies"]
+				value := pkg.Field("bundleDependencies")
+				if !truthy(value) {
+					value = pkg.Field("bundledDependencies")
 				}
 				// Combine package names across manifests; upstream assigns array
 				// indices and can overwrite an earlier bundled declaration.
-				for _, name := range bundleNames(value) {
-					result[i][name] = true
+				if names := bundleNamesFromValue(value); len(names) > 0 {
+					m := make(map[string]bool, len(names))
+					for _, name := range names {
+						m[name] = true
+					}
+					deps[i] = m
 				}
-			} else if obj, ok := pkg[field].(map[string]any); ok {
+			} else if obj, ok := pkg.Field(field).(map[string]any); ok && len(obj) > 0 {
+				m := make(map[string]bool, len(obj))
 				for name := range obj {
-					result[i][name] = true
+					m[name] = true
 				}
+				deps[i] = m
 			}
 		}
-	}
-	return result
+		return &manifestDeps{deps: deps, found: true}
+	})
 }
-func realPackageName(ctx rule.RuleContext, resolved string) string {
+
+func realPackageName(p *program.Program, resolved string) string {
 	dir := tspath.GetDirectoryPath(resolved)
-	for dir != "" {
-		root := program.FromContext(&ctx).NearestPackageJSONDirectory(dir)
-		if root == "" {
-			return ""
-		}
-		if rootedPkg, ok := tspath.TryRootedFilePathFromAbsolute(tspath.ResolvePath(root, "package.json")); ok {
-			if text, ok := program.FromContext(&ctx).FS().ReadFile(rootedPkg); ok {
-				var pkg struct {
-					Name string `json:"name"`
-				}
-				if json.Unmarshal([]byte(text), &pkg) == nil && pkg.Name != "" {
-					return pkg.Name
+	if dir == "" {
+		return ""
+	}
+	return program.CachedByUniverse(p, realPackageNameKey(dir), func() string {
+		cur := dir
+		for cur != "" {
+			root := p.NearestPackageJSONDirectory(cur)
+			if root == "" {
+				return ""
+			}
+			if pkg := packagejson.Read(p, root); pkg != nil {
+				if name, ok := pkg.Field("name").(string); ok && name != "" {
+					return name
 				}
 			}
+			parent := tspath.GetDirectoryPath(root)
+			if parent == root {
+				return ""
+			}
+			cur = parent
 		}
-		parent := tspath.GetDirectoryPath(root)
-		if parent == root {
-			return ""
-		}
-		dir = parent
-	}
-	return ""
+		return ""
+	})
 }
 
 // npm accepts bundled declarations as either an array or an object. Since
 // manifests are combined by package name, object key order is irrelevant.
-func bundleNames(raw json.RawMessage) []string {
-	var values []string
-	if json.Unmarshal(raw, &values) == nil {
+func bundleNamesFromValue(value any) []string {
+	switch typed := value.(type) {
+	case []any:
+		values := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if item == nil {
+				values = append(values, "")
+				continue
+			}
+			s, ok := item.(string)
+			if !ok {
+				return nil
+			}
+			values = append(values, s)
+		}
 		return values
-	}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(raw, &object) != nil {
+	case map[string]any:
+		values := make([]string, 0, len(typed))
+		for name := range typed {
+			values = append(values, name)
+		}
+		return values
+	default:
 		return nil
 	}
-	for name := range object {
-		values = append(values, name)
-	}
-	return values
 }
 
 func truthy(value any) bool {

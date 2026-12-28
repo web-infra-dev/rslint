@@ -102,7 +102,11 @@ var ValidParamsRule = rule.Rule{
 	Name:   "promise/valid-params",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := getOptions(ctx, options)
+		if !promiseutil.MayHavePromiseLikeCall(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if !promiseutil.IsPromiseLikeCall(node) {
@@ -118,15 +122,15 @@ var ValidParamsRule = rule.Rule{
 				switch name {
 				case "resolve", "reject":
 					if numArgs > 1 {
-						ctx.ReportNode(node, buildRequireOneOptionalArgumentMessage(name, numArgs))
+						ruleCtx.ReportNode(node, buildRequireOneOptionalArgumentMessage(name, numArgs))
 					}
 				case "then":
 					if numArgs < 1 || numArgs > 2 {
-						ctx.ReportNode(node, buildRequireTwoOptionalArgumentsMessage(name, numArgs))
+						ruleCtx.ReportNode(node, buildRequireTwoOptionalArgumentsMessage(name, numArgs))
 					}
 				case "race", "all", "allSettled", "any", "catch", "finally":
 					if numArgs != 1 {
-						ctx.ReportNode(node, buildRequireOneArgumentMessage(name, numArgs))
+						ruleCtx.ReportNode(node, buildRequireOneArgumentMessage(name, numArgs))
 					}
 				}
 			},

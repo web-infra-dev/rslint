@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -21,6 +22,10 @@ var PreferCatchRule = rule.Rule{
 	Name:   "promise/prefer-catch",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHaveThen(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
@@ -39,7 +44,7 @@ var PreferCatchRule = rule.Rule{
 					return
 				}
 
-				sf := ctx.SourceFile
+				sf := ruleCtx.SourceFile
 				msg := buildPreferCatchToThenMessage()
 
 				firstArg := ast.SkipOuterExpressions(args[0], skipTransparent)
@@ -51,7 +56,7 @@ var PreferCatchRule = rule.Rule{
 					// Remove from start of arg0 to start of arg1 (removes "null, " with trailing whitespace)
 					removeStart := utils.TrimNodeTextRange(sf, args[0]).Pos()
 					removeEnd := utils.TrimNodeTextRange(sf, args[1]).Pos()
-					ctx.ReportNodeWithFixes(thenName, msg,
+					ruleCtx.ReportNodeWithFixes(thenName, msg,
 						rule.RuleFixRemoveRange(core.NewTextRange(removeStart, removeEnd)),
 						rule.RuleFixReplace(sf, thenName, "catch"),
 					)
@@ -64,7 +69,7 @@ var PreferCatchRule = rule.Rule{
 					// between arg0 and the comma (e.g. a trailing comment) is kept.
 					commaStart := scanner.GetRangeOfTokenAtPosition(sf, args[0].End()).Pos()
 					removeRange := core.NewTextRange(commaStart, args[1].End())
-					ctx.ReportNodeWithFixes(thenName, msg,
+					ruleCtx.ReportNodeWithFixes(thenName, msg,
 						rule.RuleFixRemoveRange(removeRange),
 						rule.RuleFixInsertBefore(sf, thenName, "catch("+catcherText+")."),
 					)

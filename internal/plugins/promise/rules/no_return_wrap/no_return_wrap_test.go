@@ -1,5 +1,7 @@
 package no_return_wrap_test
 
+// cspell:ignore romise esolve eject
+
 import (
 	"testing"
 
@@ -201,6 +203,17 @@ func TestNoReturnWrap(t *testing.T) {
         return helper();
       });
       `, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "resolve", Message: resolveMessage, Line: 4}}},
+			// Unicode escapes must not be bypassed by file-level gates.
+			{Code: `p.then(() => \u0050romise.resolve(1))`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "resolve", Message: resolveMessage}}},
+			{Code: `p.then(() => Promise.\u0072esolve(1))`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "resolve", Message: resolveMessage}}},
+			{Code: `p.then(() => { return Promise.\u0072eject(1); })`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "reject", Message: rejectMessage}}},
+			{
+				Code:    `p.then(() => Promise.\u0072esolve(1))`,
+				Options: map[string]interface{}{"allowReject": true},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "resolve", Message: resolveMessage}},
+			},
+			// Enclosing private #then still triggers IsPromiseLikeCall.
+			{Code: `class C { #then(fn) {} run() { this.#then(() => { return Promise.resolve(1); }); } }`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "resolve", Message: resolveMessage}}},
 		},
 	)
 }

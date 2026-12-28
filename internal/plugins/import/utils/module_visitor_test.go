@@ -1,13 +1,19 @@
 package utils_test
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -82,5 +88,110 @@ import "ok";
 	visit(file.AsNode())
 	if want := []string{"ok"}; !reflect.DeepEqual(sources, want) {
 		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+}
+
+func TestVisitModulesCompiledIgnore(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/visitor.ts", PathKey: "/visitor.ts"}, `
+import "skip-a";
+import "skip-b";
+import "keep";
+`, core.ScriptKindTS)
+	compiled := import_utils.CompileModuleIgnorePatterns([]string{"^skip-a$"})
+	var sources []string
+	listeners := import_utils.VisitModules(func(source modules.Source) {
+		sources = append(sources, source.Specifier().Text())
+	}, import_utils.VisitModulesOptions{
+		ESModule:       true,
+		CompiledIgnore: compiled,
+		Ignore:         []string{"^skip-b$"},
+	})
+	for _, statement := range file.Statements.Nodes {
+		listeners[statement.Kind](statement)
+	}
+	if want := []string{"keep"}; !reflect.DeepEqual(sources, want) {
+		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+}
+
+func TestCompileGlobAdmissionCap(t *testing.T) {
+	normal := import_utils.CompileGlob("**/*.{test,spec}.ts", minimatch3.Options{})
+	if !normal.Cached() {
+		t.Fatal("expected normal glob to retain compiled matcher")
+	}
+	if !normal.Match("src/a.test.ts") || normal.Match("src/a.ts") {
+		t.Fatal("normal CompiledGlob returned wrong match result")
+	}
+
+	// Exceeds maxCachedGlobExpansions (64): must not pin matcher yet still match accurately.
+	oversizedExpansions := import_utils.CompileGlob("{01..80}.test.ts", minimatch3.Options{})
+	if oversizedExpansions.Cached() {
+		t.Fatal("expected oversized brace-expansion glob not to pin compiled matcher")
+	}
+	if !oversizedExpansions.Match("42.test.ts") || oversizedExpansions.Match("99.test.ts") {
+		t.Fatal("oversized CompiledGlob fallback returned wrong match result")
+	}
+
+	// Exceeds maxCachedGlobBytes (4 KiB): must not pin matcher yet still match accurately.
+	longPattern := strings.Repeat("a/", 2100) + "*.ts"
+	oversizedBytes := import_utils.CompileGlob(longPattern, minimatch3.Options{})
+	if oversizedBytes.Cached() {
+		t.Fatal("expected oversized byte-length glob not to pin compiled matcher")
+	}
+	if !oversizedBytes.Match(strings.Repeat("a/", 2100) + "file.ts") {
+		t.Fatal("oversized byte-length CompiledGlob fallback missed matching path")
+	}
+}
+
+func TestStringKeyCacheConcurrencyAndBound(t *testing.T) {
+	var cache import_utils.StringKeyCache[string]
+	var builds atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 32 {
+				key := fmt.Sprintf("/root-%d", i)
+				got := cache.GetOrBuild(key, func() string {
+					builds.Add(1)
+					return "val:" + key
+				})
+				if got != "val:"+key {
+					t.Errorf("GetOrBuild(%q) = %q, want %q", key, got, "val:"+key)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// Repeated access to one hot key hits the atomic single-slot cache without rebuilding.
+	before := builds.Load()
+	for range 100 {
+		if got := cache.GetOrBuild("/hot", func() string {
+			builds.Add(1)
+			return "val:/hot"
+		}); got != "val:/hot" {
+			t.Fatalf("GetOrBuild(/hot) = %q", got)
+		}
+	}
+	if builds.Load()-before != 1 {
+		t.Fatalf("expected /hot to build once, built %d times", builds.Load()-before)
+	}
+}
+
+func TestMemberReceiverNames(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/receivers.js", PathKey: "/receivers.js"}, `
+plain.prop;
+(paren).prop;
+elem["key"];
+const copy = initIdent;
+const wrapped = (/** @type {any} */ (jsdocIdent));
+(/** @type {any} */ (castMember)).method();
+`, core.ScriptKindJS)
+	ctx := (rule.RuleContext{SourceFile: file}).WithFileCache(rule.NewFileCache())
+	names := import_utils.MemberReceiverNames(ctx)
+	for _, want := range []string{"plain", "paren", "elem", "initIdent", "jsdocIdent", "castMember"} {
+		if !names[want] {
+			t.Errorf("MemberReceiverNames missing %q (got %v)", want, names)
+		}
 	}
 }

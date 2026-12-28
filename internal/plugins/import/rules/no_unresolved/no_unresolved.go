@@ -18,47 +18,79 @@ import (
 //go:embed no_unresolved.schema.json
 var schemaJSON []byte
 
+type parsedOptions struct {
+	kinds         modules.ReferenceKinds
+	ignored       []*esregexp.RegExp
+	strict        bool
+	caseSensitive bool
+}
+
+var defaultParsedOptions = parsedOptions{
+	kinds:         modules.ESModuleReferences,
+	caseSensitive: true,
+}
+
+func parseOptions(options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultParsedOptions
+	}
+	opts, _ := options[0].(map[string]any)
+	if len(opts) == 0 {
+		return defaultParsedOptions
+	}
+	parsed := parsedOptions{
+		kinds:         modules.ESModuleReferences,
+		strict:        opts["caseSensitiveStrict"] == true,
+		caseSensitive: opts["caseSensitive"] != false,
+	}
+	if opts["esmodule"] == false {
+		parsed.kinds = 0
+	}
+	if opts["commonjs"] == true {
+		parsed.kinds |= modules.CommonJSReferences
+	}
+	if opts["amd"] == true {
+		parsed.kinds |= modules.AMDReferences
+	}
+	if patterns, ok := opts["ignore"].([]any); ok && len(patterns) > 0 {
+		parsed.ignored = make([]*esregexp.RegExp, 0, len(patterns))
+		for _, pattern := range patterns {
+			text, _ := pattern.(string)
+			if expression, err := esregexp.Compile(text, ""); err == nil {
+				parsed.ignored = append(parsed.ignored, expression)
+			}
+		}
+	}
+	return parsed
+}
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-unresolved.js
 // Upstream reports literal messages, without message IDs, fixes or suggestions.
 var NoUnresolvedRule = rule.Rule{
 	Name:   "import/no-unresolved",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
-		kinds := modules.ESModuleReferences
-		if opts["esmodule"] == false {
-			kinds = 0
-		}
-		if opts["commonjs"] == true {
-			kinds |= modules.CommonJSReferences
-		}
-		if opts["amd"] == true {
-			kinds |= modules.AMDReferences
-		}
-		var ignored []*esregexp.RegExp
-		if patterns, ok := opts["ignore"].([]any); ok {
-			for _, pattern := range patterns {
-				text, _ := pattern.(string)
-				if expression, err := esregexp.Compile(text, ""); err == nil {
-					ignored = append(ignored, expression)
-				}
-			}
-		}
+		opts := getOptions(ctx, options)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
-		strict := opts["caseSensitiveStrict"] == true
 		var checkCase bool
-		for _, ref := range modules.Collect(ctx.SourceFile, kinds) {
+		for _, ref := range modules.Collect(ctx.SourceFile, opts.kinds) {
 			source := unresolvedSource(ref)
-			if source == nil || slices.ContainsFunc(ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
+			if source == nil || slices.ContainsFunc(opts.ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
 				continue
 			}
 			if resolver == nil {
 				resolver = import_utils.NewImportResolver(ctx)
-				checkCase = (strict || opts["caseSensitive"] != false) && !program.FromContext(&ctx).FS().CaseSensitivity().IsCaseSensitive()
+				checkCase = (opts.strict || opts.caseSensitive) && !program.FromContext(&ctx).FS().CaseSensitivity().IsCaseSensitive()
 			}
 			path, found, resolveError := resolver.Resolve(ref.WithSpecifier(source))
 			if resolveError != "" && !reportedResolverError {
@@ -67,7 +99,7 @@ var NoUnresolvedRule = rule.Rule{
 			}
 			if !found {
 				ctx.ReportNode(source, rule.RuleMessage{Description: "Unable to resolve path to module '" + source.Text() + "'."})
-			} else if checkCase && !pathHasExactCase(ctx, path, strict) {
+			} else if checkCase && !pathHasExactCase(ctx, path, opts.strict) {
 				ctx.ReportNode(source, rule.RuleMessage{Description: "Casing of " + source.Text() + " does not match the underlying filesystem."})
 			}
 		}

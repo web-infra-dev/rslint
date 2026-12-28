@@ -64,6 +64,10 @@ var PreferAwaitToCallbacksRule = rule.Rule{
 	Name:   "promise/prefer-await-to-callbacks",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "cb", "callback", "err", "error") {
+			return nil
+		}
+		ruleCtx := ctx
 		checkLastParameter := func(node *ast.Node) {
 			// Body-absent TypeScript declarations are TSDeclareFunction or
 			// TSEmptyBodyFunctionExpression nodes, outside upstream's listeners.
@@ -77,7 +81,7 @@ var PreferAwaitToCallbacksRule = rule.Rule{
 					continue
 				}
 				if isCallbackName(parameterName(last)) {
-					ctx.ReportRange(utils.GetESTreeBindingIdentifierRange(ctx.SourceFile, last.Name()), callbackMessage)
+					ruleCtx.ReportRange(utils.GetESTreeBindingIdentifierRange(ruleCtx.SourceFile, last.Name()), callbackMessage)
 				}
 				break
 			}
@@ -93,7 +97,7 @@ var PreferAwaitToCallbacksRule = rule.Rule{
 				}
 				callee := utils.ESTreeCallCallee(call.Expression)
 				if isCallbackName(propertyName(callee)) {
-					ctx.ReportNode(node, callbackMessage)
+					ruleCtx.ReportNode(node, callbackMessage)
 					return
 				}
 				args := call.Arguments.Nodes
@@ -121,7 +125,7 @@ var PreferAwaitToCallbacksRule = rule.Rule{
 					}
 					firstName := parameterName(first)
 					if (firstName == "err" || firstName == "error") && !isInsideYieldOrAwait(node) {
-						ctx.ReportNode(arg, callbackMessage)
+						ruleCtx.ReportNode(arg, callbackMessage)
 					}
 					break
 				}

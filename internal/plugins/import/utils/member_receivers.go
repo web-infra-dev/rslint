@@ -24,10 +24,12 @@ func MemberReceiverNames(ctx rule.RuleContext) map[string]bool {
 				object = node.AsVariableDeclaration().Initializer
 			}
 			if object != nil {
-				for _, candidate := range []*ast.Node{ast.SkipParentheses(object), rslint_utils.ESTreeRuntimeExpression(object)} {
-					if candidate != nil && candidate.Kind == ast.KindIdentifier {
-						names[candidate.Text()] = true
-					}
+				candidate := object
+				if candidate.Kind != ast.KindIdentifier {
+					candidate = rslint_utils.ESTreeRuntimeExpression(object)
+				}
+				if candidate != nil && candidate.Kind == ast.KindIdentifier {
+					names[candidate.Text()] = true
 				}
 			}
 			node.ForEachChild(visit)

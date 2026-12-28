@@ -11,7 +11,6 @@ import (
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
-	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -21,7 +20,7 @@ var schemaJSON []byte
 var querySuffix = esregexp.MustCompile(`\?(.*)$`, "")
 
 type pathOverride struct {
-	matcher *minimatch3.Matcher
+	matcher import_utils.CompiledGlob
 	action  string
 }
 
@@ -59,7 +58,7 @@ func parseOptions(raw []any) options {
 					glob, _ := group["pattern"].(string)
 					action, _ := group["action"].(string)
 					opts.overrides = append(opts.overrides, pathOverride{
-						matcher: import_utils.NewPathGroupMatcher(glob, group["patternOptions"]), action: action,
+						matcher: import_utils.CompilePathGroupGlob(glob, group["patternOptions"]), action: action,
 					})
 				}
 			}
@@ -78,13 +77,24 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+var defaultOptions = options{defaultMode: "never"}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/extensions.js
 // Upstream uses literal messages and provides no fixes or suggestions.
 var ExtensionsRule = rule.Rule{
 	Name:   "import/extensions",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
-		opts := parseOptions(raw)
+		opts := getOptions(ctx, raw)
 		settings := import_utils.SettingsFor(ctx)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false

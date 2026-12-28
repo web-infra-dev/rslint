@@ -225,6 +225,16 @@ func TestNoCallbackInPromiseExtras(t *testing.T) {
 			// Real-user: passing cb as arg to inner .then while outer .then has no callback.
 			{Code: `outer.then(() => inner.then(cb))`,
 				Errors: []rule_tester.InvalidTestCaseError{e()}},
+
+			// File-level gate soundness: timeoutsErr=true reports calls with any identifier
+			// first argument even when no cb/callback/next/done identifier appears in the file.
+			{Code: `a.then(() => { setTimeout(handler, 10) })`,
+				Options: map[string]interface{}{"timeoutsErr": true},
+				Errors:  []rule_tester.InvalidTestCaseError{e()}},
+
+			// File-level gate soundness: Unicode escapes in then/cb must not bypass the gate.
+			{Code: `a.\u0074hen(\u0063b)`,
+				Errors: []rule_tester.InvalidTestCaseError{e()}},
 		},
 	)
 }

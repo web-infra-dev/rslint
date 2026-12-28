@@ -2,10 +2,19 @@ package no_extraneous_dependencies_test
 
 import (
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	. "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_extraneous_dependencies"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -149,4 +158,220 @@ func TestBundledPackageDirUnion(t *testing.T) {
 			rule_tester.RunRuleTester(root, "tsconfig.json", t, &NoExtraneousDependenciesRule, valid, invalid)
 		})
 	}
+}
+
+type manifestCountingFS struct {
+	vfs.FS
+	pkgReads atomic.Int64
+}
+
+func (f *manifestCountingFS) ReadFile(p tspath.RootedFilePath) (string, bool) {
+	if strings.HasSuffix(p.AsString(), "/package.json") {
+		f.pkgReads.Add(1)
+	}
+	return f.FS.ReadFile(p)
+}
+
+func lintWithRule(p *program.Program, file, cwd string, optCache *rule.OptionCache, options []any) []rule.RuleDiagnostic {
+	sf := p.GetSourceFile(file)
+	var diags []rule.RuleDiagnostic
+	fc := rule.NewFileCacheWithEnvironment(cwd, &rule.RuleEnvironment{})
+	fc.Options = optCache
+	ctx := program.BindContext(rule.RuleContext{SourceFile: sf}, p).
+		WithReporter(NoExtraneousDependenciesRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+			diags = append(diags, d)
+		}).
+		WithFileCache(fc)
+	walkListeners(sf, NoExtraneousDependenciesRule.Run(ctx, options))
+	return diags
+}
+
+func TestMonorepoCachingAndProgramIsolation(t *testing.T) {
+	buildProgram := func(pkgA, pkgB, aliasPkg string) (*program.Program, *manifestCountingFS) {
+		files := map[string]string{
+			"/mono/packages/a/package.json":             pkgA,
+			"/mono/packages/a/src/f1.ts":                `import "alpha"; import "alias-pkg";`,
+			"/mono/packages/a/src/f2.ts":                `import "alpha"; import "beta";`,
+			"/mono/packages/b/package.json":             pkgB,
+			"/mono/packages/b/src/f1.ts":                `import "beta";`,
+			"/mono/packages/b/src/f2.ts":                `import "alpha";`,
+			"/mono/node_modules/alpha/package.json":     `{"name":"alpha","main":"index.js"}`,
+			"/mono/node_modules/alpha/index.js":         `module.exports = 1;`,
+			"/mono/node_modules/beta/package.json":      `{"name":"beta","main":"index.js"}`,
+			"/mono/node_modules/beta/index.js":          `module.exports = 2;`,
+			"/mono/node_modules/alias-pkg/package.json": aliasPkg,
+			"/mono/node_modules/alias-pkg/index.js":     `module.exports = 3;`,
+		}
+		overlay := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+		counting := &manifestCountingFS{FS: overlay}
+		p, err := program.NewFromRoots(program.RootOptions{
+			Host:            hostfs.CreateCompilerHost("/mono", counting),
+			CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+			RootFileNames: []string{
+				"/mono/packages/a/src/f1.ts",
+				"/mono/packages/a/src/f2.ts",
+				"/mono/packages/b/src/f1.ts",
+				"/mono/packages/b/src/f2.ts",
+			},
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, counting
+	}
+
+	optCache := &rule.OptionCache{}
+	p1, counting1 := buildProgram(
+		`{"name":"pkg-a","dependencies":{"alpha":"*"}}`,
+		`{"name":"pkg-b","dependencies":{"beta":"*"}}`,
+		`{"name":"alpha","main":"index.js"}`,
+	)
+	counting1.pkgReads.Store(0)
+
+	// f1 in pkg-a imports alpha and alias-pkg (whose real package name is alpha): 0 errors.
+	if diags := lintWithRule(p1, "/mono/packages/a/src/f1.ts", "/mono", optCache, nil); len(diags) != 0 {
+		t.Fatalf("pkg-a f1 unexpected diagnostics: %+v", diags)
+	}
+	// f2 in pkg-a imports beta (not in pkg-a): 1 error.
+	if diags := lintWithRule(p1, "/mono/packages/a/src/f2.ts", "/mono", optCache, nil); len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'beta'") {
+		t.Fatalf("pkg-a f2 diagnostics = %+v, want missing beta", diags)
+	}
+	// f1 in pkg-b imports beta: 0 errors; f2 imports alpha: 1 error.
+	if diags := lintWithRule(p1, "/mono/packages/b/src/f1.ts", "/mono", optCache, nil); len(diags) != 0 {
+		t.Fatalf("pkg-b f1 unexpected diagnostics: %+v", diags)
+	}
+	if diags := lintWithRule(p1, "/mono/packages/b/src/f2.ts", "/mono", optCache, nil); len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'alpha'") {
+		t.Fatalf("pkg-b f2 diagnostics = %+v, want missing alpha", diags)
+	}
+
+	// Re-linting the exact same files in p1 must perform zero additional package.json reads.
+	readsAfterWarm := counting1.pkgReads.Load()
+	for _, f := range []string{"/mono/packages/a/src/f1.ts", "/mono/packages/a/src/f2.ts", "/mono/packages/b/src/f1.ts", "/mono/packages/b/src/f2.ts"} {
+		lintWithRule(p1, f, "/mono", optCache, nil)
+	}
+	if extra := counting1.pkgReads.Load() - readsAfterWarm; extra != 0 {
+		t.Fatalf("expected 0 extra package.json reads after warm pass, got %d", extra)
+	}
+
+	// A new Program generation with edited manifests (sharing the exact same OptionCache)
+	// must observe every package.json edit with zero stale caching.
+	p2, _ := buildProgram(
+		`{"name":"pkg-a","dependencies":{"alpha":"*","beta":"*"}}`,
+		`{"name":"pkg-b","dependencies":{"alpha":"*","beta":"*"}}`,
+		`{"name":"gamma","main":"index.js"}`,
+	)
+	// Now alias-pkg resolves to real package name "gamma" (unlisted in pkg-a) -> 1 error for gamma.
+	if diags := lintWithRule(p2, "/mono/packages/a/src/f1.ts", "/mono", optCache, nil); len(diags) != 1 || !strings.Contains(diags[0].Message.Description, "'gamma'") {
+		t.Fatalf("p2 pkg-a f1 diagnostics = %+v, want missing gamma after alias edit", diags)
+	}
+	// beta was added to pkg-a, alpha was added to pkg-b -> 0 errors.
+	if diags := lintWithRule(p2, "/mono/packages/a/src/f2.ts", "/mono", optCache, nil); len(diags) != 0 {
+		t.Fatalf("p2 pkg-a f2 unexpected diagnostics after edit: %+v", diags)
+	}
+	if diags := lintWithRule(p2, "/mono/packages/b/src/f2.ts", "/mono", optCache, nil); len(diags) != 0 {
+		t.Fatalf("p2 pkg-b f2 unexpected diagnostics after edit: %+v", diags)
+	}
+}
+
+func TestAllowDependencyOptionCacheCwdIsolationAndOversizedGlob(t *testing.T) {
+	files := map[string]string{
+		"/ws1/package.json":                     `{"name":"ws1","devDependencies":{"vitest":"*"}}`,
+		"/ws1/node_modules/vitest/package.json": `{"name":"vitest","main":"index.js"}`,
+		"/ws1/node_modules/vitest/index.js":     `module.exports = 1;`,
+		"/ws1/scripts/run.ts":                   `import "vitest";`,
+		"/ws1/42.test.ts":                       `import "vitest";`,
+		"/ws1/99.test.ts":                       `import "vitest";`,
+		"/ws2/package.json":                     `{"name":"ws2","devDependencies":{"vitest":"*"}}`,
+		"/ws2/node_modules/vitest/package.json": `{"name":"vitest","main":"index.js"}`,
+		"/ws2/node_modules/vitest/index.js":     `module.exports = 1;`,
+		"/ws2/scripts/run.ts":                   `import "vitest";`,
+	}
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/ws1", fs),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		RootFileNames:   []string{"/ws1/scripts/run.ts", "/ws1/42.test.ts", "/ws1/99.test.ts", "/ws2/scripts/run.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	optCache := &rule.OptionCache{}
+	opts := []any{map[string]any{
+		"devDependencies": []any{"scripts/*.ts"},
+	}}
+	// Under cwd=/ws1, /ws1/scripts/run.ts matches cwd-joined pattern; /ws2/scripts/run.ts does not.
+	if diags := lintWithRule(p, "/ws1/scripts/run.ts", "/ws1", optCache, opts); len(diags) != 0 {
+		t.Fatalf("ws1 under cwd=/ws1 unexpected diagnostics: %+v", diags)
+	}
+	if diags := lintWithRule(p, "/ws2/scripts/run.ts", "/ws1", optCache, opts); len(diags) != 1 {
+		t.Fatalf("ws2 under cwd=/ws1 diagnostics = %+v, want 1", diags)
+	}
+	// Switching cwd to /ws2 while reusing the exact same OptionCache and options slice must allow /ws2 and reject /ws1.
+	if diags := lintWithRule(p, "/ws2/scripts/run.ts", "/ws2", optCache, opts); len(diags) != 0 {
+		t.Fatalf("ws2 under cwd=/ws2 unexpected diagnostics: %+v", diags)
+	}
+	if diags := lintWithRule(p, "/ws1/scripts/run.ts", "/ws2", optCache, opts); len(diags) != 1 {
+		t.Fatalf("ws1 under cwd=/ws2 diagnostics = %+v, want 1", diags)
+	}
+
+	// Oversized brace expansion (>64 expansions) bypasses glob cache admission yet still evaluates accurately.
+	oversizedOpts := []any{map[string]any{
+		"devDependencies": []any{"{01..80}.test.ts"},
+	}}
+	if diags := lintWithRule(p, "/ws1/42.test.ts", "/ws1", optCache, oversizedOpts); len(diags) != 0 {
+		t.Fatalf("42.test.ts oversized glob unexpected diagnostics: %+v", diags)
+	}
+	if diags := lintWithRule(p, "/ws1/99.test.ts", "/ws1", optCache, oversizedOpts); len(diags) != 1 {
+		t.Fatalf("99.test.ts oversized glob diagnostics = %+v, want 1", diags)
+	}
+}
+
+func TestExplicitSinglePackageDirEmptyFileErrors(t *testing.T) {
+	files := map[string]string{
+		"/error-project/broken/package.json": `{{`,
+		"/error-project/empty.ts":            `export const x = 1;`,
+	}
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/error-project", fs),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		RootFileNames:   []string{"/error-project/empty.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	optCache := &rule.OptionCache{}
+	missingOpts := []any{map[string]any{"packageDir": "missing"}}
+	brokenOpts := []any{map[string]any{"packageDir": "broken"}}
+	// Run twice to verify cached manifest errors still report on empty files.
+	for range 2 {
+		if diags := lintWithRule(p, "/error-project/empty.ts", "/error-project", optCache, missingOpts); len(diags) != 1 || diags[0].Message.Description != "The package.json file could not be found." {
+			t.Fatalf("missing packageDir diagnostics = %+v", diags)
+		}
+		if diags := lintWithRule(p, "/error-project/empty.ts", "/error-project", optCache, brokenOpts); len(diags) != 1 || !strings.HasPrefix(diags[0].Message.Description, "The package.json file could not be parsed: ") {
+			t.Fatalf("broken packageDir diagnostics = %+v", diags)
+		}
+	}
+}
+
+func walkListeners(sf *ast.SourceFile, listeners rule.RuleListeners) {
+	if len(listeners) == 0 {
+		return
+	}
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+			fn(n)
+		}
+		return false
+	}
+	walk(sf.AsNode())
 }

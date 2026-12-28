@@ -5,8 +5,8 @@ import (
 	"fmt"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
 
@@ -133,13 +133,14 @@ var ParamNamesRule = rule.Rule{
 	Name:   "promise/param-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") {
+		if !promiseutil.MayHavePromise(ctx) {
 			return nil
 		}
 		compiled := getCompiledOptions(ctx, options)
 		if !compiled.valid {
 			return rule.RuleListeners{}
 		}
+		ruleCtx := ctx
 		opts := compiled.Options
 		resolveRe := compiled.resolveRe
 		rejectRe := compiled.rejectRe
@@ -172,11 +173,11 @@ var ParamNamesRule = rule.Rule{
 				}
 
 				if resolveName := paramName(params[0]); resolveName != "" && !resolveRe.TestOrTimeout(resolveName) {
-					ctx.ReportNode(params[0], buildResolveParamNamesMessage(opts.ResolvePattern))
+					ruleCtx.ReportNode(params[0], buildResolveParamNamesMessage(opts.ResolvePattern))
 				}
 				if len(params) >= 2 {
 					if rejectName := paramName(params[1]); rejectName != "" && !rejectRe.TestOrTimeout(rejectName) {
-						ctx.ReportNode(params[1], buildRejectParamNamesMessage(opts.RejectPattern))
+						ruleCtx.ReportNode(params[1], buildRejectParamNamesMessage(opts.RejectPattern))
 					}
 				}
 			},

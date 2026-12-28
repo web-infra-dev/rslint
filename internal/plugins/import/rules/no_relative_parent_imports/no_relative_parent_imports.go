@@ -18,6 +18,50 @@ import (
 //go:embed no_relative_parent_imports.schema.json
 var schemaJSON []byte
 
+type parsedOptions struct {
+	kinds   modules.ReferenceKinds
+	ignored []*esregexp.RegExp
+}
+
+var defaultParsedOptions = parsedOptions{
+	kinds: modules.ESModuleReferences,
+}
+
+func parseOptions(options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultParsedOptions
+	}
+	opts, _ := options[0].(map[string]any)
+	if len(opts) == 0 {
+		return defaultParsedOptions
+	}
+	parsed := parsedOptions{kinds: modules.ESModuleReferences}
+	if opts["esmodule"] == false {
+		parsed.kinds = 0
+	}
+	if opts["commonjs"] == true {
+		parsed.kinds |= modules.CommonJSReferences
+	}
+	if opts["amd"] == true {
+		parsed.kinds |= modules.AMDReferences
+	}
+	for _, pattern := range utils.ToStringSlice(opts["ignore"]) {
+		if expression, err := esregexp.Compile(pattern, ""); err == nil {
+			parsed.ignored = append(parsed.ignored, expression)
+		}
+	}
+	return parsed
+}
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-relative-parent-imports.js
 // Upstream reports a literal message without a message ID, fixes or suggestions.
 var NoRelativeParentImportsRule = rule.Rule{
@@ -27,32 +71,13 @@ var NoRelativeParentImportsRule = rule.Rule{
 		// Native SourceFiles always have an absolute filename, unlike ESLint's
 		// special <text> input.
 		fileName := ctx.SourceFile.FileName()
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
-		kinds := modules.ESModuleReferences
-		if opts["esmodule"] == false {
-			kinds = 0
-		}
-		if opts["commonjs"] == true {
-			kinds |= modules.CommonJSReferences
-		}
-		if opts["amd"] == true {
-			kinds |= modules.AMDReferences
-		}
-		var ignored []*esregexp.RegExp
-		for _, pattern := range utils.ToStringSlice(opts["ignore"]) {
-			if expression, err := esregexp.Compile(pattern, ""); err == nil {
-				ignored = append(ignored, expression)
-			}
-		}
+		opts := getOptions(ctx, options)
 		var settings *import_utils.ModuleSettings
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
-		for _, ref := range modules.Collect(ctx.SourceFile, kinds) {
+		for _, ref := range modules.Collect(ctx.SourceFile, opts.kinds) {
 			source := import_utils.LiteralModuleSource(ref)
-			if source == nil || slices.ContainsFunc(ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
+			if source == nil || slices.ContainsFunc(opts.ignored, func(re *esregexp.RegExp) bool { return re.TestOrTimeout(source.Text()) }) {
 				continue
 			}
 			if resolver == nil {

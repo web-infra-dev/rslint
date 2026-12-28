@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
@@ -31,6 +32,95 @@ type ruleOptions struct {
 	basePath string
 }
 
+type compiledTarget struct {
+	isGlob     bool
+	glob       import_utils.CompiledGlob
+	components []string
+	firstSeg   string
+}
+
+func (t *compiledTarget) matches(fileName string, windows bool) bool {
+	if t.isGlob {
+		return t.glob.Match(fileName)
+	}
+	return containsPathPrecomputed(fileName, t.components, t.firstSeg, windows)
+}
+
+type compiledZone struct {
+	zone
+	targets        []compiledTarget
+	validatorsOnce sync.Once
+	validators     []pathValidator
+}
+
+func (z *compiledZone) matchesFile(fileName string, windows bool) bool {
+	for i := range z.targets {
+		if z.targets[i].matches(fileName, windows) {
+			return true
+		}
+	}
+	return false
+}
+
+func (z *compiledZone) getValidators(basePath string, windows bool) []pathValidator {
+	z.validatorsOnce.Do(func() {
+		z.validators = makePathValidators(z.fromPaths, z.except, basePath, windows)
+	})
+	return z.validators
+}
+
+type compiledBaseZones struct {
+	zones []compiledZone
+}
+
+type compiledOptions struct {
+	opts      ruleOptions
+	baseCache import_utils.StringKeyCache[*compiledBaseZones]
+}
+
+var emptyCompiledOptions = &compiledOptions{}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
+	if len(options) == 0 {
+		return emptyCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
+		opts := parseOptions(options)
+		if len(opts.zones) == 0 {
+			return emptyCompiledOptions
+		}
+		return &compiledOptions{opts: opts}
+	})
+}
+
+func (c *compiledOptions) zonesForBasePath(basePath string, windows bool) *compiledBaseZones {
+	return c.baseCache.GetOrBuild(basePath, func() *compiledBaseZones {
+		zones := make([]compiledZone, len(c.opts.zones))
+		for i, z := range c.opts.zones {
+			targets := make([]compiledTarget, len(z.targets))
+			for j, target := range z.targets {
+				targetPath := tspath.ResolvePath(basePath, target)
+				if isglob.Is(targetPath) {
+					targets[j] = compiledTarget{
+						isGlob: true,
+						glob:   import_utils.CompileGlob(targetPath, minimatch3.Options{}),
+					}
+				} else {
+					targets[j] = compiledTarget{
+						components: pathComponents(targetPath),
+						firstSeg:   firstPathSegment(targetPath),
+					}
+				}
+			}
+			zones[i] = compiledZone{
+				zone:    z,
+				targets: targets,
+			}
+		}
+		return &compiledBaseZones{zones: zones}
+	})
+}
+
 // pathValidator decides, for one `from` entry of a zone, whether an import is
 // restricted and whether the zone's `except` list applies to it.
 type pathValidator struct {
@@ -47,31 +137,30 @@ var NoRestrictedPathsRule = rule.Rule{
 	Name:   "import/no-restricted-paths",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		if len(opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {
+		compiled := getCompiledOptions(ctx, options)
+		if len(compiled.opts.zones) == 0 || !program.FromContext(&ctx).IsValid() {
 			return rule.RuleListeners{}
 		}
 
-		basePath := resolveBasePath(ctx, opts.basePath)
+		basePath := resolveBasePath(ctx, compiled.opts.basePath)
 		// `path.relative` and Minimatch both pick their win32 flavor from the
 		// platform rather than the host file system, so a case-insensitive
 		// volume on macOS still gets a case-sensitive compare.
 		windows := runtime.GOOS == "windows"
 
+		baseZones := compiled.zonesForBasePath(basePath, windows)
 		currentFilename := ctx.SourceFile.FileName().AsString()
-		matchingZones := make([]zone, 0, len(opts.zones))
-		for _, z := range opts.zones {
-			if isMatchingZone(z, basePath, currentFilename, windows) {
-				matchingZones = append(matchingZones, z)
+		var matchingZones []*compiledZone
+		for i := range baseZones.zones {
+			if baseZones.zones[i].matchesFile(currentFilename, windows) {
+				matchingZones = append(matchingZones, &baseZones.zones[i])
 			}
 		}
 		if len(matchingZones) == 0 {
 			return rule.RuleListeners{}
 		}
 
-		validators := make([][]pathValidator, len(matchingZones))
-		built := make([]bool, len(matchingZones))
-		applicable := make([]int, 0, 4)
+		var applicable []int
 
 		return import_utils.VisitModules(func(source modules.Source) {
 			absoluteImportPath, _, ok := program.FromContext(&ctx).ResolveModule(ctx.SourceFile, source)
@@ -79,27 +168,24 @@ var NoRestrictedPathsRule = rule.Rule{
 				return
 			}
 
-			for i := range matchingZones {
-				if !built[i] {
-					validators[i] = makePathValidators(matchingZones[i].fromPaths, matchingZones[i].except, basePath, windows)
-					built[i] = true
-				}
+			for _, z := range matchingZones {
+				validators := z.getValidators(basePath, windows)
 
 				applicable = applicable[:0]
-				for j := range validators[i] {
-					if validators[i][j].isPathRestricted(absoluteImportPath) {
+				for j := range validators {
+					if validators[j].isPathRestricted(absoluteImportPath) {
 						applicable = append(applicable, j)
 					}
 				}
 
 				for _, j := range applicable {
-					if !validators[i][j].hasValidExceptions {
-						ctx.ReportNode(source.Specifier(), validators[i][j].invalidException)
+					if !validators[j].hasValidExceptions {
+						ctx.ReportNode(source.Specifier(), validators[j].invalidException)
 					}
 				}
 				for _, j := range applicable {
-					if validators[i][j].hasValidExceptions && !validators[i][j].isPathException(absoluteImportPath) {
-						ctx.ReportNode(source.Specifier(), unexpectedPathMessage(source.Specifier().Text(), matchingZones[i].message))
+					if validators[j].hasValidExceptions && !validators[j].isPathException(absoluteImportPath) {
+						ctx.ReportNode(source.Specifier(), unexpectedPathMessage(source.Specifier().Text(), z.message))
 					}
 				}
 			}
@@ -175,22 +261,6 @@ func toStringSlice(raw any) []string {
 	return nil
 }
 
-func isMatchingZone(z zone, basePath string, currentFilename string, windows bool) bool {
-	for _, target := range z.targets {
-		if isMatchingTargetPath(currentFilename, tspath.ResolvePath(basePath, target), windows) {
-			return true
-		}
-	}
-	return false
-}
-
-func isMatchingTargetPath(fileName string, targetPath string, windows bool) bool {
-	if isglob.Is(targetPath) {
-		return minimatch3.Match(targetPath, fileName, minimatch3.Options{})
-	}
-	return containsPath(fileName, targetPath, windows)
-}
-
 func makePathValidators(fromPaths []string, except []string, basePath string, windows bool) []pathValidator {
 	anyGlob := false
 	anyNonGlob := false
@@ -230,7 +300,7 @@ func makePathValidators(fromPaths []string, except []string, basePath string, wi
 // resolving them against `basePath` first, so only absolute exception patterns
 // can ever match a resolved import path.
 func computeGlobPatternPathValidator(absoluteFrom string, except []string, windows bool) pathValidator {
-	fromMatcher := minimatch3.New(absoluteFrom, minimatch3.Options{})
+	fromMatcher := import_utils.CompileGlob(absoluteFrom, minimatch3.Options{})
 	validator := pathValidator{
 		isPathRestricted: func(absoluteImportPath string) bool {
 			return fromMatcher.Match(absoluteImportPath)
@@ -254,16 +324,16 @@ func computeGlobPatternPathValidator(absoluteFrom string, except []string, windo
 	// Minimatch constructor rewrites the platform separator to `/` before it
 	// compiles a pattern; without the same rewrite the backslashes would be
 	// read as escapes and could never match an import path normalized to `/`.
-	matchers := make([]*minimatch3.Matcher, 0, len(except))
+	matchers := make([]import_utils.CompiledGlob, 0, len(except))
 	for _, exception := range except {
 		if windows {
 			exception = strings.ReplaceAll(exception, `\`, "/")
 		}
-		matchers = append(matchers, minimatch3.New(exception, minimatch3.Options{}))
+		matchers = append(matchers, import_utils.CompileGlob(exception, minimatch3.Options{}))
 	}
 	validator.isPathException = func(absoluteImportPath string) bool {
-		for _, matcher := range matchers {
-			if matcher.Match(absoluteImportPath) {
+		for i := range matchers {
+			if matchers[i].Match(absoluteImportPath) {
 				return true
 			}
 		}
@@ -272,10 +342,17 @@ func computeGlobPatternPathValidator(absoluteFrom string, except []string, windo
 	return validator
 }
 
+type precomputedPath struct {
+	components []string
+	firstSeg   string
+}
+
 func computeAbsolutePathValidator(absoluteFrom string, except []string, windows bool) pathValidator {
+	fromComponents := pathComponents(absoluteFrom)
+	fromFirstSeg := firstPathSegment(absoluteFrom)
 	validator := pathValidator{
 		isPathRestricted: func(absoluteImportPath string) bool {
-			return containsPath(absoluteImportPath, absoluteFrom, windows)
+			return containsPathPrecomputed(absoluteImportPath, fromComponents, fromFirstSeg, windows)
 		},
 		hasValidExceptions: true,
 		invalidException: rule.RuleMessage{
@@ -284,7 +361,7 @@ func computeAbsolutePathValidator(absoluteFrom string, except []string, windows 
 		},
 	}
 
-	absoluteExceptions := make([]string, 0, len(except))
+	absoluteExceptions := make([]precomputedPath, 0, len(except))
 	for _, exception := range except {
 		absoluteException := tspath.ResolvePath(absoluteFrom, exception)
 		// Upstream classifies the `from`-relative exception path with
@@ -296,12 +373,15 @@ func computeAbsolutePathValidator(absoluteFrom string, except []string, windows 
 			validator.hasValidExceptions = false
 			return validator
 		}
-		absoluteExceptions = append(absoluteExceptions, absoluteException)
+		absoluteExceptions = append(absoluteExceptions, precomputedPath{
+			components: pathComponents(absoluteException),
+			firstSeg:   firstPathSegment(absoluteException),
+		})
 	}
 
 	validator.isPathException = func(absoluteImportPath string) bool {
-		for _, absoluteException := range absoluteExceptions {
-			if containsPath(absoluteImportPath, absoluteException, windows) {
+		for i := range absoluteExceptions {
+			if containsPathPrecomputed(absoluteImportPath, absoluteExceptions[i].components, absoluteExceptions[i].firstSeg, windows) {
 				return true
 			}
 		}
@@ -314,18 +394,26 @@ func computeAbsolutePathValidator(absoluteFrom string, except []string, windows 
 // descendants, mirroring upstream's `relative === ” || !relative.startsWith('..')`
 // check on `path.relative(target, filePath)`.
 func containsPath(filePath string, target string, windows bool) bool {
-	if !isPathWithin(filePath, target, windows) {
+	return containsPathPrecomputed(filePath, pathComponents(target), firstPathSegment(target), windows)
+}
+
+func containsPathPrecomputed(filePath string, targetComponents []string, targetFirstSeg string, windows bool) bool {
+	if windows && !ecmascript.EqualsWhenLowercased(firstPathSegment(filePath), targetFirstSeg) {
+		return true
+	}
+	fileComponents := pathComponents(filePath)
+	if len(targetComponents) > len(fileComponents) {
 		return false
 	}
-	if rootsDiverge(filePath, target, windows) {
-		return true
+	for i, component := range targetComponents {
+		if !equalPathComponent(component, fileComponents[i], windows) {
+			return false
+		}
 	}
 	// `path.relative` joins the components left over, and upstream's prefix test
 	// reads a leading `..` in that relative path as "outside target". A first
 	// leftover component such as `..secret.js` therefore keeps the file out of
 	// target even though it names a real child of it.
-	fileComponents := pathComponents(filePath)
-	targetComponents := pathComponents(target)
 	return len(fileComponents) == len(targetComponents) ||
 		!strings.HasPrefix(fileComponents[len(targetComponents)], "..")
 }

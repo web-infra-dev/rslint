@@ -126,6 +126,10 @@ var NoNestingRule = rule.Rule{
 	Name:   "promise/no-nesting",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHaveThenOrCatch(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		// Stack of promise-callback function nodes, closest last.
 		callbackStack := []*ast.Node{}
 
@@ -160,7 +164,7 @@ var NoNestingRule = rule.Rule{
 				}
 				nameNode := callee.AsPropertyAccessExpression().Name()
 				if nameNode != nil {
-					ctx.ReportNode(nameNode, buildAvoidNestingMessage())
+					ruleCtx.ReportNode(nameNode, buildAvoidNestingMessage())
 				}
 			},
 		}
