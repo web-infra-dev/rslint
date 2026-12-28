@@ -3,6 +3,7 @@ package utils
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -613,4 +614,71 @@ func TestParseJSStringLiteralSource_SourceCoverage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseJSStringLiteralSource_OctalExhaustiveAndSingleAlloc(t *testing.T) {
+	// Verify every valid 1..3-digit octal value 0..255 decodes identically.
+	for v := range 256 {
+		var lit string
+		if v < 8 {
+			lit = fmt.Sprintf(`"\%o"`, v)
+		} else if v < 64 {
+			lit = fmt.Sprintf(`"\%02o"`, v)
+		} else {
+			lit = fmt.Sprintf(`"\%03o"`, v)
+		}
+		got := ParseJSStringLiteralSource(lit)
+		if len(got) != 1 || got[0].Value != uint32(v) || got[0].Start != 1 || got[0].End != len(lit)-1 {
+			t.Fatalf("ParseJSStringLiteralSource(%s) = %+v, want value %d span [1,%d)", lit, got, v, len(lit)-1)
+		}
+	}
+
+	// Verify single-allocation pre-sizing for strings, templates, and octal escapes.
+	longStr := `"` + strings.Repeat("abcdef0123456789", 16) + `"`
+	longTpl := "`" + strings.Repeat("abcdef0123456789", 16) + "`"
+	octalStr := `"\0\012\377\45\77\123"`
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{name: "string", fn: func() { _ = ParseJSStringLiteralSource(longStr) }},
+		{name: "template", fn: func() { _ = ParseJSTemplateLiteralSource(longTpl) }},
+		{name: "octal", fn: func() { _ = ParseJSStringLiteralSource(octalStr) }},
+	} {
+		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 1 {
+			t.Errorf("Parse %s allocs = %v, want 1", tc.name, allocs)
+		}
+	}
+}
+
+func BenchmarkParseJSStringLiteralSource(b *testing.B) {
+	asciiShort := `"hello world"`
+	asciiLong := `"` + fmt.Sprintf("%0256d", 0) + `"`
+	octalStr := `"\0\012\377\45\0\012\377\45"`
+	tplLong := "`" + fmt.Sprintf("%0256d", 0) + "`"
+
+	b.Run("string_short", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ParseJSStringLiteralSource(asciiShort)
+		}
+	})
+	b.Run("string_long_256", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ParseJSStringLiteralSource(asciiLong)
+		}
+	})
+	b.Run("string_octal", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ParseJSStringLiteralSource(octalStr)
+		}
+	})
+	b.Run("template_long_256", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = ParseJSTemplateLiteralSource(tplLong)
+		}
+	})
 }

@@ -46,7 +46,7 @@ func ParseJSStringLiteralSource(source string) []StringCodeUnit {
 		return nil
 	}
 	reader := &jsSrcReader{src: source, pos: 1}
-	out := []StringCodeUnit{}
+	out := make([]StringCodeUnit, 0, len(source)-2)
 	for reader.pos < len(source) {
 		ch := reader.src[reader.pos]
 		if ch == quote {
@@ -54,6 +54,12 @@ func ParseJSStringLiteralSource(source string) []StringCodeUnit {
 		}
 		if ch == '\\' {
 			out = appendEscape(out, reader)
+			continue
+		}
+		if ch < utf8.RuneSelf {
+			start := reader.pos
+			reader.pos++
+			out = append(out, StringCodeUnit{Value: uint32(ch), Start: start, End: reader.pos})
 			continue
 		}
 		// Raw character — UTF-8 aware.
@@ -86,7 +92,7 @@ func ParseJSTemplateLiteralSource(source string) []StringCodeUnit {
 		return nil
 	}
 	reader := &jsSrcReader{src: source, pos: 1}
-	out := []StringCodeUnit{}
+	out := make([]StringCodeUnit, 0, len(source)-2)
 	for reader.pos < len(source) {
 		ch := reader.src[reader.pos]
 		if ch == '`' {
@@ -108,6 +114,12 @@ func ParseJSTemplateLiteralSource(source string) []StringCodeUnit {
 				reader.pos++
 			}
 			out = append(out, StringCodeUnit{Value: '\n', Start: start, End: reader.pos})
+			continue
+		}
+		if ch < utf8.RuneSelf {
+			start := reader.pos
+			reader.pos++
+			out = append(out, StringCodeUnit{Value: uint32(ch), Start: start, End: reader.pos})
 			continue
 		}
 		// Other raw character — UTF-8 aware.
@@ -236,22 +248,17 @@ func appendUnicodeEscape(out []StringCodeUnit, reader *jsSrcReader, start int) [
 // `start` is the byte offset of the leading `\`.
 func appendOctalEscape(out []StringCodeUnit, reader *jsSrcReader, start int, maxLen int) []StringCodeUnit {
 	// reader.pos points to the char AFTER the first octal digit we consumed.
-	// Source-wise, the first digit is at start+1. Collect contiguous octal
+	// Source-wise, the first digit is at start+1. Accumulate contiguous octal
 	// digits up to (maxLen - 1) more after the first.
-	firstDigit := reader.src[start+1]
-	digits := []byte{firstDigit}
+	v := uint32(reader.src[start+1] - '0')
 	extra := maxLen - 1
 	for i := 0; i < extra && reader.pos < len(reader.src); i++ {
 		c := reader.src[reader.pos]
 		if c < '0' || c > '7' {
 			break
 		}
-		digits = append(digits, c)
+		v = v*8 + uint32(c-'0')
 		reader.pos++
-	}
-	v := uint32(0)
-	for _, d := range digits {
-		v = v*8 + uint32(d-'0')
 	}
 	return append(out, StringCodeUnit{Value: v, Start: start, End: reader.pos})
 }

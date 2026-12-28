@@ -38,7 +38,6 @@
 package minimatch3
 
 import (
-	"fmt"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -117,17 +116,14 @@ const (
 // found nothing and is not about to.
 const matchTimeout = time.Second
 
-// braceShortcut detects the brace set that makes expansion worth running. The
-// lookahead rules out a nested `{`, which is what keeps the scan linear.
-var braceShortcut = boundMatching(regexp2.MustCompile(`\{(?:(?!\{)`+nonTerminator+`)*\}`, regexp2.None))
-
 // neverMatches stands in for a pattern part that failed to compile, looking for
 // a character past the end of the string.
 var neverMatches = boundMatching(regexp2.MustCompile(`\z.`, regexp2.None))
 
 // affixStarPlaceholder marks a wildcard patternPart handled by affixStar so
-// Literal() and MakeRe() treat it as a non-literal part with part.source
-// without compiling a per-segment regexp2 state machine.
+// Literal() treats it as a non-literal part without compiling a per-segment
+// regexp2 state machine; MakeRe() synthesizes the regex source lazily from
+// part.affix.
 var affixStarPlaceholder = boundMatching(&regexp2.Regexp{})
 
 // boundMatching holds a compiled pattern to matchTimeout.
@@ -218,7 +214,7 @@ func CompilePart(segment string, options PartOptions) (Part, bool) {
 			NoComment:  true,
 		},
 	}
-	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty, options.RejectMalformedClass, false)
+	part, ok := m.parsePartWithOptions(segment, options.AllowDots, options.AllowEmpty, options.RejectMalformedClass)
 	if !ok {
 		return Part{}, false
 	}
@@ -440,11 +436,39 @@ func (m *Matcher) Literal() (string, bool) {
 	return literal, true
 }
 
+// hasBraceSet reports whether s contains a brace span matching
+// `\{(?:(?!\{)[^\n\r\u2028\u2029])*\}` without invoking regexp2.
+func hasBraceSet(s string) bool {
+	i := strings.IndexByte(s, '{')
+	if i < 0 {
+		return false
+	}
+	open := true
+	for i++; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			open = true
+		case '}':
+			if open {
+				return true
+			}
+		case '\n', '\r':
+			open = false
+		case 0xE2:
+			if i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9) {
+				open = false
+				i += 2
+			}
+		}
+	}
+	return false
+}
+
 func (m *Matcher) braceExpand() []string {
 	if m.options.NoBrace {
 		return []string{m.pattern}
 	}
-	if hasBraces, err := braceShortcut.MatchString(m.pattern); err != nil || !hasBraces {
+	if !hasBraceSet(m.pattern) {
 		// shortcut. no need to expand.
 		return []string{m.pattern}
 	}
@@ -461,10 +485,10 @@ func (m *Matcher) parsePart(pattern string) (patternPart, bool) {
 		}
 		pattern = "*"
 	}
-	return m.parsePartWithOptions(pattern, false, false, false, true)
+	return m.parsePartWithOptions(pattern, false, false, false)
 }
 
-func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool, needSource bool) (patternPart, bool) {
+func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpty bool, rejectMalformedClass bool) (patternPart, bool) {
 	if overMaxPatternLength(pattern) {
 		return patternPart{}, false
 	}
@@ -484,7 +508,7 @@ func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpt
 		}
 	}
 
-	if part, ok, eligible := m.tryCompileAffixStar(pattern, allowDots, allowEmpty, rejectMalformedClass, needSource); eligible {
+	if part, ok, eligible := m.tryCompileAffixStar(pattern, allowDots, allowEmpty); eligible {
 		return part, ok
 	}
 
@@ -568,7 +592,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		return "", m.options.NoCase, true
 	}
 
-	re := ""
+	re := make([]byte, 0, len(pattern)+16)
 	hasMagic := m.options.NoCase
 	escaping := false
 	patternListStack := []patternListItem{}
@@ -607,13 +631,13 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		}
 		switch stateChar {
 		case '*':
-			re += star
+			re = append(re, star...)
 			hasMagic = true
 		case '?':
-			re += qmark
+			re = append(re, qmark...)
 			hasMagic = true
 		default:
-			re += `\` + string(stateChar)
+			re = append(re, '\\', stateChar)
 		}
 		stateChar = 0
 	}
@@ -629,9 +653,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			if inClass && rejectMalformedClass && c == '-' {
 				// Use \x2d rather than \- because regexp2 treats \- inside [...]
 				// as unable to start or end a range (e.g. [\--0], [a!-\-]).
-				re += `\x2d`
+				re = append(re, `\x2d`...)
 			} else {
-				re += `\` + string(c)
+				re = append(re, '\\', byte(c))
 			}
 			escaping = false
 			if inClass {
@@ -662,13 +686,13 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 				} else if rejectMalformedClass {
 					advanceClassChar()
 				}
-				re += string(c)
+				re = append(re, byte(c))
 				continue
 			}
 			if escaping && rejectMalformedClass {
 				escaping = false
 				clearStateChar()
-				re += string(c)
+				re = append(re, byte(c))
 				continue
 			}
 			// coalesce consecutive non-globstar `*` characters
@@ -687,12 +711,12 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 
 		case '(':
 			if inClass {
-				re += "("
+				re = append(re, '(')
 				advanceClassChar()
 				continue
 			}
 			if stateChar == 0 {
-				re += `\(`
+				re = append(re, `\(`...)
 				continue
 			}
 			plType := plTypes[stateChar]
@@ -702,12 +726,12 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 				open:    plType.open,
 				close:   plType.close,
 			})
-			re += plType.open
+			re = append(re, plType.open...)
 			stateChar = 0
 
 		case ')':
 			if inClass || len(patternListStack) == 0 {
-				re += `\)`
+				re = append(re, `\)`...)
 				if inClass {
 					advanceClassChar()
 				}
@@ -717,7 +741,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			hasMagic = true
 			pl := patternListStack[len(patternListStack)-1]
 			patternListStack = patternListStack[:len(patternListStack)-1]
-			re += pl.close
+			re = append(re, pl.close...)
 			pl.reEnd = len(re)
 			if pl.kind == '!' {
 				negativeLists = append(negativeLists, pl)
@@ -725,7 +749,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 
 		case '|':
 			if inClass || len(patternListStack) == 0 || escaping {
-				re += `\|`
+				re = append(re, `\|`...)
 				escaping = false
 				if inClass {
 					advanceClassChar()
@@ -733,7 +757,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 				continue
 			}
 			clearStateChar()
-			re += "|"
+			re = append(re, '|')
 
 		case '[':
 			// swallow any state-tracking char before the `[`
@@ -748,13 +772,13 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 						if !ok {
 							return "", false, false
 						}
-						re += posixBody
+						re = append(re, posixBody...)
 						classState = classStartState
 						size = 2 + end + 1
 						continue
 					}
 				}
-				re += `\` + string(c)
+				re = append(re, `\[`...)
 				advanceClassChar()
 				continue
 			}
@@ -762,14 +786,14 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			classStart = i
 			reClassStart = len(re)
 			classState = classStartState
-			re += string(c)
+			re = append(re, '[')
 
 		case ']':
 			// A right bracket loses its special meaning and represents itself
 			// when it occurs first in a bracket expression (or first after
 			// negation under POSIX/Git rules). -- POSIX.2 2.8.3.2
-			if i == classStart+1 || !inClass || (rejectMalformedClass && re[reClassStart:] == "[^") {
-				re += `\` + string(c)
+			if i == classStart+1 || !inClass || (rejectMalformedClass && string(re[reClassStart:]) == "[^") {
+				re = append(re, `\]`...)
 				escaping = false
 				if inClass {
 					advanceClassChar()
@@ -780,8 +804,8 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// alone reads, and it matches any one character. Spell that out:
 			// a regexp character class cannot be empty, so the fallback below
 			// would otherwise read the whole thing as a literal.
-			if re[reClassStart:] == "[^" {
-				re = re[:reClassStart] + anyChar
+			if string(re[reClassStart:]) == "[^" {
+				re = append(re[:reClassStart], anyChar...)
 				hasMagic = true
 				inClass = false
 				continue
@@ -798,7 +822,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			// `[!- ]` is checked as `[^- ]` rather than a descending `!- ` range.
 			classToValidate := pattern[classStart : i+1]
 			if rejectMalformedClass {
-				classToValidate = re[reClassStart:] + "]"
+				classToValidate = string(re[reClassStart:]) + "]"
 			}
 			if !isValidJSClass(classToValidate) {
 				if rejectMalformedClass {
@@ -806,7 +830,9 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 				}
 				class := pattern[classStart+1 : i]
 				source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty, false)
-				re = re[:reClassStart] + `\[` + source + `\]`
+				re = append(re[:reClassStart], `\[`...)
+				re = append(re, source...)
+				re = append(re, `\]`...)
 				hasMagic = hasMagic || sourceMagic
 				inClass = false
 				continue
@@ -815,9 +841,10 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			hasMagic = true
 			inClass = false
 			if m.options.NoCase {
-				re = re[:reClassStart+1] + esregexp.CaseCloseClass(re[reClassStart+1:], false)
+				closed := esregexp.CaseCloseClass(string(re[reClassStart+1:]), false)
+				re = append(re[:reClassStart+1], closed...)
 			}
-			re += string(c)
+			re = append(re, ']')
 
 		default:
 			// swallow any state character that wasn't consumed
@@ -826,19 +853,19 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 			if escaping {
 				escaping = false
 			} else if strings.ContainsRune(reSpecials, c) && (c != '^' || !inClass) {
-				re += `\`
+				re = append(re, '\\')
 			}
 			if inClass && rejectMalformedClass {
 				if c == '-' && !wasEscaping {
 					switch classState {
 					case classAfterChar:
-						re += "-"
+						re = append(re, '-')
 						classState = classAfterDash
 					case classAfterDash:
-						re += `\x2d`
+						re = append(re, `\x2d`...)
 						classState = classStartState
 					default:
-						re += `\x2d`
+						re = append(re, `\x2d`...)
 						classState = classAfterChar
 					}
 					continue
@@ -856,20 +883,21 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 				// are two separate units, and neither participates in case
 				// folding. Emit escapes before closing or widening the class.
 				high, low := utf16.EncodeRune(c)
-				re += codeUnitEscape(high) + codeUnitEscape(low)
+				re = appendCodeUnitEscape(re, high)
+				re = appendCodeUnitEscape(re, low)
 				continue
 			}
 			if c >= 0xD800 && c <= 0xDFFF {
-				re += codeUnitEscape(c)
+				re = appendCodeUnitEscape(re, c)
 				continue
 			}
 			if m.options.NoCase && !inClass {
 				if class, widened := esregexp.CaseClass(c, false); widened {
-					re += class
+					re = append(re, class...)
 					continue
 				}
 			}
-			re += string(c)
+			re = utf8.AppendRune(re, c)
 		}
 	}
 
@@ -881,7 +909,8 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		}
 		class := pattern[classStart+1:]
 		source, sourceMagic, _ := m.parseSource(class, true, allowDots, allowEmpty, false)
-		re = re[:reClassStart] + `\[` + source
+		re = append(re[:reClassStart], `\[`...)
+		re = append(re, source...)
 		hasMagic = hasMagic || sourceMagic
 	}
 
@@ -891,7 +920,7 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		pl := patternListStack[len(patternListStack)-1]
 		patternListStack = patternListStack[:len(patternListStack)-1]
 
-		tail := escapeTailPipes(re[pl.reStart+len(pl.open):])
+		tail := escapeTailPipes(string(re[pl.reStart+len(pl.open):]))
 		var opener string
 		switch pl.kind {
 		case '*':
@@ -903,25 +932,29 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		}
 
 		hasMagic = true
-		re = re[:pl.reStart] + opener + `\(` + tail
+		re = append(re[:pl.reStart], opener...)
+		re = append(re, `\(`...)
+		re = append(re, tail...)
 	}
 
 	// handle trailing things that only matter at the very end.
 	clearStateChar()
 	if escaping {
 		// trailing backslash
-		re += `\\`
+		re = append(re, `\\`...)
 	}
 
 	// Only apply the no-dot start if the source starts with something that
 	// could conceivably capture a period.
 	addPatternStart := false
-	if re != "" {
+	if len(re) > 0 {
 		switch re[0] {
 		case '.', '[', '(':
 			addPatternStart = true
 		}
 	}
+
+	res := string(re)
 
 	// Work around the lack of negative lookbehind: a pattern like
 	// `*.!(x).!(y|z)` has to keep a name like `a.xyz.yz` from matching, so the
@@ -929,10 +962,10 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 	for n := len(negativeLists) - 1; n >= 0; n-- {
 		nl := negativeLists[n]
 
-		before := jsSlice(re, 0, nl.reStart)
-		first := jsSlice(re, nl.reStart, nl.reEnd-8)
-		last := jsSlice(re, nl.reEnd-8, nl.reEnd)
-		after := jsSlice(re, nl.reEnd, len(re))
+		before := jsSlice(res, 0, nl.reStart)
+		first := jsSlice(res, nl.reStart, nl.reEnd-8)
+		last := jsSlice(res, nl.reEnd-8, nl.reEnd)
+		after := jsSlice(res, nl.reEnd, len(res))
 
 		last += after
 
@@ -947,20 +980,20 @@ func (m *Matcher) parseSource(pattern string, isSub bool, allowDots bool, allowE
 		if after == "" && !isSub {
 			dollar = "$"
 		}
-		re = before + first + after + dollar + last
+		res = before + first + after + dollar + last
 	}
 
 	// A non-empty source has to be kept from matching an empty path part, so
 	// that `a/*` does not match `a/`.
-	if !allowEmpty && re != "" && hasMagic {
-		re = "(?=" + nonTerminator + ")" + re
+	if !allowEmpty && res != "" && hasMagic {
+		res = "(?=" + nonTerminator + ")" + res
 	}
 
 	if addPatternStart && patternStart != "" {
-		re = patternStart + re
+		res = patternStart + res
 	}
 
-	return re, hasMagic, true
+	return res, hasMagic, true
 }
 
 type classParseState uint8
@@ -1012,8 +1045,20 @@ func posixCharClass(name string) (string, bool) {
 	}
 }
 
+func appendCodeUnitEscape(dst []byte, unit rune) []byte {
+	const hex = "0123456789abcdef"
+	return append(dst,
+		'\\', 'u',
+		hex[(unit>>12)&0xF],
+		hex[(unit>>8)&0xF],
+		hex[(unit>>4)&0xF],
+		hex[unit&0xF],
+	)
+}
+
 func codeUnitEscape(unit rune) string {
-	return fmt.Sprintf(`\u%04x`, unit)
+	var buf [6]byte
+	return string(appendCodeUnitEscape(buf[:0], unit))
 }
 
 // isValidJSClass asks the ECMAScript scanner whether class is a complete
@@ -1341,8 +1386,6 @@ func (m *Matcher) tryCompileAffixStar(
 	pattern string,
 	allowDots bool,
 	allowEmpty bool,
-	rejectMalformedClass bool,
-	needSource bool,
 ) (patternPart, bool, bool) {
 	firstStar := strings.IndexByte(pattern, '*')
 	if firstStar < 0 {
@@ -1361,15 +1404,6 @@ func (m *Matcher) tryCompileAffixStar(
 	}
 	if !pureASCII && (!utf8.ValidString(pattern) || strings.ContainsRune(pattern, utf8.RuneError)) {
 		return patternPart{}, false, false
-	}
-
-	var source string
-	if needSource {
-		var ok bool
-		source, _, ok = m.parseSource(pattern, false, allowDots, allowEmpty, rejectMalformedClass)
-		if !ok {
-			return patternPart{}, false, true
-		}
 	}
 
 	affix := &affixStar{
@@ -1418,10 +1452,59 @@ func (m *Matcher) tryCompileAffixStar(
 		}
 	}
 	return patternPart{
-		re:     affixStarPlaceholder,
-		affix:  affix,
-		source: source,
+		re:    affixStarPlaceholder,
+		affix: affix,
 	}, true, true
+}
+
+// regexSource lazily synthesizes the unanchored regexp source equivalent to
+// parseSource for this affixStar part, used only by MakeRe. Under NoExt: true,
+// consecutive `*` runs are coalesced into a single equivalent `[^/]*?`.
+func (a *affixStar) regexSource() string {
+	buf := make([]byte, 0, a.minLen+(len(a.middles)+1)*len(star)+32)
+	writeLit := func(s string) {
+		for _, c := range s {
+			if c > 0xFFFF {
+				high, low := utf16.EncodeRune(c)
+				buf = appendCodeUnitEscape(buf, high)
+				buf = appendCodeUnitEscape(buf, low)
+				continue
+			}
+			if c < utf8.RuneSelf && (c == '|' || strings.IndexByte(reSpecials, byte(c)) >= 0) {
+				buf = append(buf, '\\', byte(c))
+				continue
+			}
+			if a.asciiNoCase {
+				if class, widened := esregexp.CaseClass(c, false); widened {
+					buf = append(buf, class...)
+					continue
+				}
+			}
+			buf = utf8.AppendRune(buf, c)
+		}
+	}
+
+	writeLit(a.prefix)
+	buf = append(buf, star...)
+	for _, mid := range a.middles {
+		writeLit(mid)
+		buf = append(buf, star...)
+	}
+	writeLit(a.suffix)
+
+	addPatternStart := len(buf) > 0 && (buf[0] == '.' || buf[0] == '[' || buf[0] == '(')
+	res := string(buf)
+	if !a.allowEmpty && res != "" {
+		res = "(?=" + nonTerminator + ")" + res
+	}
+	if addPatternStart {
+		if a.noDotPrefix {
+			res = `(?!\.)` + res
+		} else if a.noDotDirs {
+			res = `(?!(?:^|/)\.{1,2}(?:$|/))` + res
+		}
+	}
+	return res
 }
 
 func (a *affixStar) match(name string) bool {
@@ -1584,7 +1667,7 @@ func (p patternPart) match(name string) bool {
 			return false
 		}
 		for i := range len(name) {
-			if name[i] >= 0x80 || esregexp.Canonicalize(rune(name[i]), false) != esregexp.Canonicalize(rune(p.literal[i]), false) {
+			if asciiUpperByte(name[i]) != asciiUpperByte(p.literal[i]) {
 				return false
 			}
 		}

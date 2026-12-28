@@ -1,6 +1,7 @@
 package regexp
 
 import (
+	"cmp"
 	"slices"
 	"sync"
 	"unicode"
@@ -76,6 +77,17 @@ func expandsOnUppercase(r rune) bool {
 		r == 0x1FB3 || r == 0x1FC3 || r == 0x1FF3
 }
 
+type caseMemberEntry struct {
+	r        rune
+	groupIdx uint32
+}
+
+type caseTable struct {
+	byMember      map[rune]uint32
+	groups        [][]rune
+	sortedMembers []caseMemberEntry
+}
+
 // CaseEquivalents returns every character that Canonicalize maps onto the same
 // character as r, r included, or nil when r stands alone. The result is shared
 // and must not be modified.
@@ -85,8 +97,12 @@ func expandsOnUppercase(r rune) bool {
 // character class, say — to cover everything a case-insensitive comparison
 // would accept.
 func CaseEquivalents(r rune, unicodeMode bool) []rune {
-	byMember, _ := caseTables(unicodeMode)
-	return byMember[r]
+	table := caseTableFor(unicodeMode)
+	idx, ok := table.byMember[r]
+	if !ok {
+		return nil
+	}
+	return table.groups[idx]
 }
 
 // CaseEquivalenceGroups returns every group of two or more characters that
@@ -95,30 +111,29 @@ func CaseEquivalents(r rune, unicodeMode bool) []rune {
 // Widening a range rather than a single character means asking which groups
 // reach into it, which needs the groups enumerated rather than looked up.
 func CaseEquivalenceGroups(unicodeMode bool) [][]rune {
-	_, groups := caseTables(unicodeMode)
-	return groups
+	return caseTableFor(unicodeMode).groups
 }
 
-// caseTables groups the characters that canonicalize alike, under whichever
+// caseTableFor groups the characters that canonicalize alike, under whichever
 // reading the caller's flags select. Each table is built on first use, so a
 // caller that never compares without regard to case pays for neither, and one
 // that only ever sees a `u` pattern pays for one.
-func caseTables(unicodeMode bool) (map[rune][]rune, [][]rune) {
+func caseTableFor(unicodeMode bool) *caseTable {
 	if unicodeMode {
-		return foldTables()
+		return foldTable()
 	}
-	return uppercaseTables()
+	return uppercaseTable()
 }
 
 var (
-	uppercaseTables = sync.OnceValues(func() (map[rune][]rune, [][]rune) { return buildCaseTables(false) })
-	foldTables      = sync.OnceValues(func() (map[rune][]rune, [][]rune) { return buildCaseTables(true) })
+	uppercaseTable = sync.OnceValue(func() *caseTable { return buildCaseTable(false) })
+	foldTable      = sync.OnceValue(func() *caseTable { return buildCaseTable(true) })
 )
 
-// buildCaseTables collects the characters that canonicalize alike. A group of
+// buildCaseTable collects the characters that canonicalize alike. A group of
 // one has nothing to widen, so only the rest are kept: as a lookup by member,
-// and as a list to walk.
-func buildCaseTables(unicodeMode bool) (map[rune][]rune, [][]rune) {
+// as a sorted list of groups, and as a rune-sorted index for range queries.
+func buildCaseTable(unicodeMode bool) *caseTable {
 	grouped := map[rune][]rune{}
 	record := func(r rune) {
 		canonical := Canonicalize(r, unicodeMode)
@@ -142,17 +157,35 @@ func buildCaseTables(unicodeMode bool) (map[rune][]rune, [][]rune) {
 			}
 		}
 	}
-	byMember := map[rune][]rune{}
-	groups := [][]rune{}
+	groups := make([][]rune, 0, len(grouped))
+	memberCount := 0
 	for _, members := range grouped {
 		if len(members) < 2 {
 			continue
 		}
 		slices.Sort(members)
 		groups = append(groups, members)
+		memberCount += len(members)
+	}
+	slices.SortFunc(groups, func(a, b []rune) int {
+		return cmp.Compare(a[0], b[0])
+	})
+
+	byMember := make(map[rune]uint32, memberCount)
+	sortedMembers := make([]caseMemberEntry, 0, memberCount)
+	for i, members := range groups {
+		idx := uint32(i)
 		for _, member := range members {
-			byMember[member] = members
+			byMember[member] = idx
+			sortedMembers = append(sortedMembers, caseMemberEntry{r: member, groupIdx: idx})
 		}
 	}
-	return byMember, groups
+	slices.SortFunc(sortedMembers, func(a, b caseMemberEntry) int {
+		return cmp.Compare(a.r, b.r)
+	})
+	return &caseTable{
+		byMember:      byMember,
+		groups:        groups,
+		sortedMembers: sortedMembers,
+	}
 }

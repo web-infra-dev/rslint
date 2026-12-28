@@ -434,8 +434,13 @@ func modifierGroup(source string, current rewriteOptions) (rewriteOptions, int, 
 		return current, 0, false
 	}
 
+	const (
+		modIgnoreCase uint8 = 1 << iota
+		modMultiline
+		modDotAll
+	)
 	inside := current
-	named := map[byte]bool{}
+	var named uint8
 	enable := true
 	for i := range end {
 		flag := rest[i]
@@ -446,22 +451,26 @@ func modifierGroup(source string, current rewriteOptions) (rewriteOptions, int, 
 			enable = false
 			continue
 		}
-		if named[flag] {
-			return current, 0, false
-		}
-		named[flag] = true
+		var bit uint8
 		switch flag {
 		case 'i':
+			bit = modIgnoreCase
 			inside.ignoreCase = enable
 		case 'm':
+			bit = modMultiline
 			inside.multiline = enable
 		case 's':
+			bit = modDotAll
 			inside.dotAll = enable
 		default:
 			return current, 0, false
 		}
+		if named&bit != 0 {
+			return current, 0, false
+		}
+		named |= bit
 	}
-	if len(named) == 0 {
+	if named == 0 {
 		return current, 0, false
 	}
 	return inside, len("(?") + end + 1, true

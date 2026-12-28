@@ -62,6 +62,18 @@ func TestMakeRe(t *testing.T) {
 		{"!x", "x", minimatch3.Options{FlipNegate: true}, false},
 		{"a/?(b)", "a/(b)", minimatch3.Options{NoExt: true}, false},
 		{"{plugin2/*,@(api|lib)!(test).@(js|ts)}", "plugin2/internal", minimatch3.Options{}, true},
+		{"*.ts", "app.ts", minimatch3.Options{}, true},
+		{"*.ts", ".hidden.ts", minimatch3.Options{}, false},
+		{"*.ts", ".hidden.ts", minimatch3.Options{Dot: true}, true},
+		{"*.ts", "APP.TS", minimatch3.Options{NoCase: true}, true},
+		{"a*.ts", "A_file.TS", minimatch3.Options{NoCase: true}, true},
+		{"a*.ts", ".a.ts", minimatch3.Options{NoCase: true}, false},
+		{".a*.ts", ".a_file.ts", minimatch3.Options{}, true},
+		{"^a*.ts$", "^a_mid.ts$", minimatch3.Options{}, true},
+		{"^a*.ts$", "a_mid.ts", minimatch3.Options{}, false},
+		{"a{1}*.ts", "a{1}foo.ts", minimatch3.Options{NoBrace: true}, true},
+		{"组件*.ts", "组件_app.ts", minimatch3.Options{}, true},
+		{"😀*.ts", "😀_app.ts", minimatch3.Options{}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.pattern+"/"+tt.path, func(t *testing.T) {

@@ -1,7 +1,9 @@
 package regexp
 
 import (
+	"cmp"
 	"fmt"
+	"math/bits"
 	"slices"
 	"strings"
 	"unicode"
@@ -244,20 +246,141 @@ func writeClass(atoms []classAtom, negated bool, options rewriteOptions) string 
 // JavaScript reads one too: `[^a]` asks whether any member compares equal to
 // the character at hand, and answers no to `A`.
 func caseExtras(atoms []classAtom, unicodeMode bool) string {
-	covers := func(r rune) bool {
-		return slices.ContainsFunc(atoms, func(atom classAtom) bool { return atom.covers(r) })
+	if len(atoms) == 0 {
+		return ""
+	}
+	asciiOnly := !unicodeMode
+	hasRange := false
+	hasChar := false
+	for _, atom := range atoms {
+		switch atom.kind {
+		case classRune, classDash:
+			hasChar = true
+			if atom.lo >= utf8.RuneSelf {
+				asciiOnly = false
+			}
+		case classRange:
+			hasChar = true
+			hasRange = true
+			if atom.hi >= utf8.RuneSelf {
+				asciiOnly = false
+			}
+		}
+	}
+	if !hasChar {
+		return ""
+	}
+	if asciiOnly {
+		return asciiCaseExtras(atoms)
 	}
 
-	var extras strings.Builder
-	for _, members := range CaseEquivalenceGroups(unicodeMode) {
-		if !slices.ContainsFunc(members, covers) {
-			continue
+	table := caseTableFor(unicodeMode)
+	if !hasRange && len(atoms) == 1 {
+		idx, ok := table.byMember[atoms[0].lo]
+		if !ok {
+			return ""
 		}
-		for _, member := range members {
+		var extras strings.Builder
+		for _, member := range table.groups[idx] {
+			if member != atoms[0].lo {
+				extras.WriteString(literalRune(member))
+			}
+		}
+		return extras.String()
+	}
+
+	covers := func(r rune) bool {
+		for _, atom := range atoms {
+			if atom.covers(r) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var seenBuf [32]uint64
+	seen := seenBuf[:]
+	if words := (len(table.groups) + 63) / 64; words > len(seen) {
+		seen = make([]uint64, words)
+	}
+	var extras strings.Builder
+	emitGroup := func(groupIdx uint32) {
+		word, bit := groupIdx>>6, uint64(1)<<(groupIdx&63)
+		if seen[word]&bit != 0 {
+			return
+		}
+		seen[word] |= bit
+		for _, member := range table.groups[groupIdx] {
 			if !covers(member) {
 				extras.WriteString(literalRune(member))
 			}
 		}
 	}
+
+	for _, atom := range atoms {
+		switch atom.kind {
+		case classRune, classDash:
+			if groupIdx, ok := table.byMember[atom.lo]; ok {
+				emitGroup(groupIdx)
+			}
+		case classRange:
+			entries := table.sortedMembers
+			idx, _ := slices.BinarySearchFunc(entries, atom.lo, func(entry caseMemberEntry, target rune) int {
+				return cmp.Compare(entry.r, target)
+			})
+			for ; idx < len(entries) && entries[idx].r <= atom.hi; idx++ {
+				emitGroup(entries[idx].groupIdx)
+			}
+		}
+	}
 	return extras.String()
+}
+
+// asciiCaseExtras handles pure-ASCII character classes under non-Unicode `/i`,
+// where ECMAScript canonicalization pairs only 'A'..'Z' with 'a'..'z' and never
+// crosses into or out of ASCII.
+func asciiCaseExtras(atoms []classAtom) string {
+	var upperMask, lowerMask uint32
+	for _, atom := range atoms {
+		switch atom.kind {
+		case classRune, classDash:
+			r := atom.lo
+			if r >= 'A' && r <= 'Z' {
+				upperMask |= 1 << (r - 'A')
+			} else if r >= 'a' && r <= 'z' {
+				lowerMask |= 1 << (r - 'a')
+			}
+		case classRange:
+			if atom.lo <= 'Z' && atom.hi >= 'A' {
+				lo := max(atom.lo, 'A') - 'A'
+				hi := min(atom.hi, 'Z') - 'A'
+				upperMask |= ((uint32(1) << (hi - lo + 1)) - 1) << lo
+			}
+			if atom.lo <= 'z' && atom.hi >= 'a' {
+				lo := max(atom.lo, 'a') - 'a'
+				hi := min(atom.hi, 'z') - 'a'
+				lowerMask |= ((uint32(1) << (hi - lo + 1)) - 1) << lo
+			}
+		}
+	}
+	missingUpper := lowerMask &^ upperMask
+	missingLower := upperMask &^ lowerMask
+	if missingUpper == 0 && missingLower == 0 {
+		return ""
+	}
+	var buf [52]byte
+	n := 0
+	for missingUpper != 0 {
+		bit := bits.TrailingZeros32(missingUpper)
+		buf[n] = byte('A' + bit)
+		n++
+		missingUpper &= missingUpper - 1
+	}
+	for missingLower != 0 {
+		bit := bits.TrailingZeros32(missingLower)
+		buf[n] = byte('a' + bit)
+		n++
+		missingLower &= missingLower - 1
+	}
+	return string(buf[:n])
 }

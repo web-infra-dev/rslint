@@ -1079,6 +1079,38 @@ func BenchmarkMatch(b *testing.B) {
 	}
 }
 
+func BenchmarkNew(b *testing.B) {
+	for _, test := range []struct {
+		name    string
+		pattern string
+		opts    minimatch3.Options
+	}{
+		{"star_ext", "**/*.ts", minimatch3.Options{}},
+		{"affix_star", "src/prefix-*.test.tsx", minimatch3.Options{}},
+		{"affix_star_nocase", "src/*.ts", minimatch3.Options{NoCase: true}},
+		{"literal_path", "src/components/Button.tsx", minimatch3.Options{}},
+		{"braces", "src/**/*.{ts,tsx,js,jsx}", minimatch3.Options{}},
+		{"long_parse_source", "src/" + strings.Repeat("a?", 200), minimatch3.Options{}},
+	} {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = minimatch3.New(test.pattern, test.opts)
+			}
+		})
+	}
+}
+
+func BenchmarkMatchNoCaseLiteral(b *testing.B) {
+	matcher := minimatch3.New("src/components/ButtonComponent.tsx", minimatch3.Options{NoCase: true})
+	b.ReportAllocs()
+	for b.Loop() {
+		if !matcher.Match("SRC/COMPONENTS/buttoncomponent.TSX") {
+			b.Fatal("unexpected mismatch")
+		}
+	}
+}
+
 func TestMatcherExpansionAndPartCounts(t *testing.T) {
 	var nilMatcher *minimatch3.Matcher
 	if got := nilMatcher.ExpansionCount(); got != 0 {

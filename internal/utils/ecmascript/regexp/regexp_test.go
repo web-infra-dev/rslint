@@ -907,6 +907,208 @@ func TestValidateMatchesCompileAndDoesNotEvictCache(t *testing.T) {
 	}
 }
 
+func TestCompileCaseInsensitiveBitmasks(t *testing.T) {
+	// Verify parseFlags accepts every valid flag combination and rejects duplicates
+	// and unsupported flags with identical error kinds.
+	validFlags := []string{"", "i", "m", "s", "u", "y", "g", "d", "imsuygd", "dgyusmi"} // cspell:ignore imsuygd dgyusmi
+	for _, flags := range validFlags {
+		if _, err := parseFlags(flags); err != nil {
+			t.Errorf("parseFlags(%q) unexpected error: %v", flags, err)
+		}
+	}
+	for _, flags := range []string{"ii", "mm", "ss", "uu", "yy", "gg", "dd", "igi", "dgd", "v", "vv", "z", "zz", "iz", "😀"} {
+		if _, err := parseFlags(flags); !errors.Is(err, ErrUnsupportedFlag) {
+			t.Errorf("parseFlags(%q) error = %v, want ErrUnsupportedFlag", flags, err)
+		}
+	}
+
+	// Verify modifierGroup bitmask handling across enable/disable combinations.
+	for _, tc := range []struct {
+		source  string
+		wantOK  bool
+		wantI   bool
+		wantM   bool
+		wantS   bool
+		wantLen int
+	}{
+		{source: "(?i:a)", wantOK: true, wantI: true, wantLen: 4},
+		{source: "(?ims:a)", wantOK: true, wantI: true, wantM: true, wantS: true, wantLen: 6},
+		{source: "(?i-ms:a)", wantOK: true, wantI: true, wantM: false, wantS: false, wantLen: 7},
+		{source: "(?-i:a)", wantOK: true, wantI: false, wantLen: 5},
+		{source: "(?ii:a)", wantOK: false},
+		{source: "(?mm:a)", wantOK: false},
+		{source: "(?ss:a)", wantOK: false},
+		{source: "(?i-i:a)", wantOK: false},
+		{source: "(?m-m:a)", wantOK: false},
+		{source: "(?s-s:a)", wantOK: false},
+		{source: "(?--i:a)", wantOK: false},
+		{source: "(?-:a)", wantOK: false},
+		{source: "(?u:a)", wantOK: false},
+		{source: "(?:a)", wantOK: false},
+	} {
+		got, width, ok := modifierGroup(tc.source, rewriteOptions{})
+		if ok != tc.wantOK {
+			t.Errorf("modifierGroup(%q) ok = %v, want %v", tc.source, ok, tc.wantOK)
+			continue
+		}
+		if ok && (width != tc.wantLen || got.ignoreCase != tc.wantI || got.multiline != tc.wantM || got.dotAll != tc.wantS) {
+			t.Errorf("modifierGroup(%q) = (%+v, %d), want (i=%v m=%v s=%v, %d)",
+				tc.source, got, width, tc.wantI, tc.wantM, tc.wantS, tc.wantLen)
+		}
+	}
+}
+
+func TestBackendPoolSurvivesGCWithoutRecompile(t *testing.T) {
+	var cache patternCache
+	pattern, err := cache.compile(patternKey{source: `^(?<word>[a-z]+)-(\d+)$`, flags: "i"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := &RegExp{pattern: pattern}
+	if !re.Test("Hello-42") || !re.TestRunes([]rune("World-7")) {
+		t.Fatal("initial match failed")
+	}
+	if got, err := re.ReplaceFirst("Hello-42", "$2:$<word>"); err != nil || got != "42:Hello" {
+		t.Fatalf("initial ReplaceFirst = %q, %v", got, err)
+	}
+	if got := pattern.rebuildCount.Load(); got != 0 {
+		t.Fatalf("unexpected backend rebuilds before GC: %d", got)
+	}
+
+	for range 4 {
+		runtime.GC()
+		runtime.GC()
+		if !re.Test("Hello-42") || !re.TestRunes([]rune("World-7")) {
+			t.Fatal("post-GC match failed")
+		}
+		if got, err := re.ReplaceFirst("Hello-42", "$2:$<word>"); err != nil || got != "42:Hello" {
+			t.Fatalf("post-GC ReplaceFirst = %q, %v", got, err)
+		}
+	}
+	if got := pattern.rebuildCount.Load(); got != 0 {
+		t.Fatalf("backend pool rebuilt %d times after GC, want 0", got)
+	}
+
+	// Unwrap pins a private backend for handle 1; handle 2 lazily populates a
+	// replacement backend and retains it across subsequent GC cycles.
+	handle1 := &RegExp{pattern: pattern}
+	handle2 := &RegExp{pattern: pattern}
+	_ = handle1.Unwrap()
+	if !handle2.Test("Again-9") {
+		t.Fatal("handle2 match after handle1.Unwrap failed")
+	}
+	afterRefill := pattern.rebuildCount.Load()
+	for range 3 {
+		runtime.GC()
+		runtime.GC()
+		if !handle2.Test("Again-9") {
+			t.Fatal("handle2 post-GC match failed")
+		}
+	}
+	if got := pattern.rebuildCount.Load(); got != afterRefill {
+		t.Fatalf("handle2 rebuilt backend after GC: %d -> %d", afterRefill, got)
+	}
+}
+
+func TestBackendPoolConcurrentAndOverflowRace(t *testing.T) {
+	// Exercise both normal GOMAXPROCS-bounded slots and a 1-slot pool that
+	// forces overflow to sync.Pool under high concurrency with interleaved GC.
+	for _, limit := range []int{1, 4, maxRetainedBackends} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			pattern, err := compilePattern(patternKey{source: `^(?<prefix>item)-(\d+)$`, flags: "i"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			pattern.backends.limit = limit
+			shared := &RegExp{pattern: pattern}
+
+			var wg sync.WaitGroup
+			for worker := range 24 {
+				wg.Go(func() {
+					input := fmt.Sprintf("ITEM-%d", worker)
+					want := fmt.Sprintf("%d:ITEM", worker)
+					for i := range 80 {
+						if !shared.Test(input) || shared.Test("other") {
+							t.Errorf("worker %d iter %d Test failed", worker, i)
+						}
+						if !shared.TestRunes([]rune(input)) {
+							t.Errorf("worker %d iter %d TestRunes failed", worker, i)
+						}
+						if got, err := shared.ReplaceFirst(input, "$2:$<prefix>"); err != nil || got != want {
+							t.Errorf("worker %d iter %d ReplaceFirst = %q, %v; want %q", worker, i, got, err, want)
+						}
+						if worker == 0 && i%20 == 0 {
+							runtime.GC()
+						}
+					}
+				})
+			}
+			wg.Wait()
+
+			// After concurrent burst + GC, at least one backend stays retained.
+			runtime.GC()
+			runtime.GC()
+			before := pattern.rebuildCount.Load()
+			if !shared.Test("item-1") {
+				t.Fatal("post-burst match failed")
+			}
+			if got := pattern.rebuildCount.Load(); got != before {
+				t.Fatalf("rebuilt backend after concurrent burst + GC: %d -> %d", before, got)
+			}
+		})
+	}
+}
+
+func TestBackendPoolStealMigratesToHintSlot(t *testing.T) {
+	pattern, err := compilePattern(patternKey{source: `^migrate$`, flags: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := pattern.backends.slot0.Swap(nil)
+	if backend == nil {
+		t.Fatal("initial slot0 was empty")
+	}
+
+	pool := backendPool{limit: 4}
+	extra := &extraBackendSlots{}
+	pool.extra.Store(extra)
+
+	// Pin to one OS thread so perPSlotHint stays on the same P between placing
+	// the backend in another slot and stealing it in get(). Under -race,
+	// sync.Pool.Put drops ~25% of puts, in which case the next perPSlotHint()
+	// falls back to slotHintSeq.Load(); pick a slot distinct from both so get()
+	// deterministically steals instead of hitting directly.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	targetHint := perPSlotHint() % pool.limit
+	fallbackHint := int(slotHintSeq.Load()%maxRetainedBackends) % pool.limit
+	otherSlot := 0
+	for otherSlot == targetHint || otherSlot == fallbackHint {
+		otherSlot++
+	}
+	extra.slots[otherSlot].re.Store(backend)
+
+	got, returnedHint := pool.get()
+	if got != backend {
+		t.Fatalf("get() returned %p, want %p", got, backend)
+	}
+	if returnedHint == otherSlot || (returnedHint != targetHint && returnedHint != fallbackHint) {
+		t.Fatalf("get() returned hint %d, want %d or %d (stolen from %d)", returnedHint, targetHint, fallbackHint, otherSlot)
+	}
+	if extra.slots[otherSlot].re.Load() != nil {
+		t.Fatalf("stolen slot %d was not cleared", otherSlot)
+	}
+
+	pool.put(got, returnedHint)
+	if extra.slots[otherSlot].re.Load() != nil {
+		t.Fatalf("put() parked backend back in stolen slot %d instead of migrating", otherSlot)
+	}
+	if extra.slots[returnedHint].re.Load() != backend {
+		t.Fatalf("put() did not migrate backend to caller hint slot %d", returnedHint)
+	}
+}
+
 func BenchmarkValidateDistinctPatterns(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		b.ReportAllocs()
@@ -926,4 +1128,69 @@ func BenchmarkValidateDistinctPatterns(b *testing.B) {
 			}
 		})
 	})
+}
+
+func BenchmarkRegExpAfterGC(b *testing.B) {
+	const count = 64
+	compiled := make([]*RegExp, count)
+	for i := range compiled {
+		compiled[i] = MustCompile(fmt.Sprintf(`^(?!legacy_%d_)[A-Za-z_$][A-Za-z0-9_$]*$`, i), "i")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		runtime.GC()
+		runtime.GC()
+		for _, re := range compiled {
+			if !re.Test("identifier") {
+				b.Fatal("unexpected mismatch")
+			}
+		}
+	}
+}
+
+func BenchmarkCaseExtras(b *testing.B) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		unicodeMode bool
+	}{
+		{name: "ascii_lower_i", body: "a-z", unicodeMode: false},
+		{name: "ascii_full_word_i", body: "A-Za-z0-9_", unicodeMode: false},
+		{name: "ascii_lower_iu", body: "a-z", unicodeMode: true},
+		{name: "unicode_runes_i", body: "\u03a3\u00e9", unicodeMode: false},
+		{name: "unicode_range_iu", body: "\u00c0-\u024f", unicodeMode: true},
+	} {
+		atoms, _, err := classAtoms(tc.body, rewriteOptions{ignoreCase: true, unicode: tc.unicodeMode}, escapeContext{unicode: tc.unicodeMode})
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = caseExtras(atoms, tc.unicodeMode)
+			}
+		})
+	}
+}
+
+func BenchmarkCompileCaseInsensitive(b *testing.B) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		flags  string
+	}{
+		{name: "ascii_class_i", source: `^[a-z0-9_]+$`, flags: "i"},
+		{name: "modifier_group", source: `^(?i-m:[a-z]+)$`, flags: "m"},
+		{name: "unicode_class_iu", source: `^[a-z\u00c0-\u00ff]+$`, flags: "iu"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := Validate(tc.source, tc.flags); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

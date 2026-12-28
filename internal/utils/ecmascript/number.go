@@ -70,6 +70,11 @@ func StringToNumber(value string) (float64, bool) {
 			if digits[0] == '+' || digits[0] == '-' {
 				return 0, false
 			}
+			if u, err := strconv.ParseUint(digits, base, 64); err == nil {
+				return float64(u), true
+			} else if !errors.Is(err, strconv.ErrRange) {
+				return 0, false
+			}
 			integer, ok := new(big.Int).SetString(digits, base)
 			if !ok {
 				return 0, false
@@ -141,6 +146,9 @@ func NumberParseInt(text string, radix int32) float64 {
 	}
 	if end == 0 {
 		return math.NaN()
+	}
+	if u, err := strconv.ParseUint(text[:end], int(radix), 64); err == nil {
+		return math.Copysign(float64(u), sign)
 	}
 	integer, ok := new(big.Int).SetString(text[:end], int(radix))
 	if !ok {
