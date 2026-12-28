@@ -8,6 +8,7 @@ package id_match
 // id_match_extras_realuser_test.go.
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -688,4 +689,208 @@ func TestIdMatchNilDerefGuards(t *testing.T) {
 	if reported != 0 {
 		t.Fatalf("reported = %d on detached synthetic nodes, want 0", reported)
 	}
+}
+
+func TestIdMatchDefersRegexForIgnoredPositions(t *testing.T) {
+	walk := func(r *idMatch, root *ast.Node) {
+		var visit func(*ast.Node)
+		visit = func(n *ast.Node) {
+			switch n.Kind {
+			case ast.KindIdentifier:
+				r.checkIdentifier(n)
+			case ast.KindPrivateIdentifier:
+				r.checkPrivateIdentifier(n)
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				visit(child)
+				return false
+			})
+		}
+		visit(root)
+	}
+
+	newInstance := func(src string, opts idMatchOptions) (*ast.SourceFile, *idMatch, *[]rule.RuleDiagnostic) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/deferred_id_match.ts",
+			PathKey:  "/deferred_id_match.ts",
+		}, src, core.ScriptKindTS)
+		compiled := compileOptions(opts)
+		if compiled.pattern == nil {
+			t.Fatalf("failed to compile pattern %q", opts.pattern)
+		}
+		var diags []rule.RuleDiagnostic
+		r := &idMatch{
+			ctx: (rule.RuleContext{SourceFile: sf}).WithReporter("id-match", rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			}),
+			opts:    compiled.opts,
+			pattern: compiled.pattern,
+		}
+		return sf, r, &diags
+	}
+
+	t.Run("ignored_member_access_and_calls_leave_cache_empty_then_declaration_reports", func(t *testing.T) {
+		src := `api.getUser();
+api.listBooks();
+logger.info(value);
+const getUser = 1;
+const value = 2;`
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern: `^[a-z][a-z0-9_]*$`,
+		})
+		stmts := sf.Statements.Nodes
+		if len(stmts) != 5 {
+			t.Fatalf("len(statements) = %d, want 5", len(stmts))
+		}
+
+		// Ignored member accesses and call arguments must not run the regex or
+		// populate the per-file cache.
+		for _, stmt := range stmts[:3] {
+			walk(r, stmt)
+		}
+		if len(*diags) != 0 {
+			t.Fatalf("diagnostics after ignored statements = %+v, want 0", *diags)
+		}
+		if len(r.invalidCache) != 0 {
+			t.Fatalf("invalidCache after ignored statements = %v, want empty", r.invalidCache)
+		}
+
+		// Subsequent eligible declarations of the same names must evaluate the
+		// regex and report cleanly.
+		for _, stmt := range stmts[3:] {
+			walk(r, stmt)
+		}
+		if len(*diags) != 1 {
+			t.Fatalf("diagnostics after declarations = %+v, want 1 (getUser)", *diags)
+		}
+		if got := src[(*diags)[0].Range.Pos():(*diags)[0].Range.End()]; got != "getUser" {
+			t.Fatalf("reported identifier = %q, want %q", got, "getUser")
+		}
+		if len(r.invalidCache) != 2 || !r.invalidCache["getUser"] || r.invalidCache["value"] {
+			t.Fatalf("invalidCache after declarations = %v, want map[getUser:true value:false]", r.invalidCache)
+		}
+		for _, ignored := range []string{"api", "listBooks", "logger", "info"} {
+			if _, ok := r.invalidCache[ignored]; ok {
+				t.Fatalf("ignored name %q unexpectedly present in invalidCache: %v", ignored, r.invalidCache)
+			}
+		}
+	})
+
+	t.Run("ignored_private_class_field_not_cached_then_declaration_reports", func(t *testing.T) {
+		src := `class valid { #ignored_field1; }
+const ignored_field1 = 1;`
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern: `^[a-z]+$`,
+		})
+		stmts := sf.Statements.Nodes
+		if len(stmts) != 2 {
+			t.Fatalf("len(statements) = %d, want 2", len(stmts))
+		}
+
+		// Class name `valid` is eligible, while `#ignored_field1` is skipped
+		// because classFields defaults to false.
+		walk(r, stmts[0])
+		if len(*diags) != 0 {
+			t.Fatalf("diagnostics after class = %+v, want 0", *diags)
+		}
+		if len(r.invalidCache) != 1 {
+			t.Fatalf("invalidCache after class = %v, want only \"valid\"", r.invalidCache)
+		}
+		if invalid, ok := r.invalidCache["valid"]; !ok || invalid {
+			t.Fatalf("invalidCache[\"valid\"] = (%t, %t), want (false, true)", invalid, ok)
+		}
+		if _, ok := r.invalidCache["ignored_field1"]; ok {
+			t.Fatalf("ignored private field unexpectedly cached: %v", r.invalidCache)
+		}
+
+		// Later eligible declaration of the same name must run isInvalid and report.
+		walk(r, stmts[1])
+		if len(*diags) != 1 {
+			t.Fatalf("diagnostics after declaration = %+v, want 1", *diags)
+		}
+		if got := src[(*diags)[0].Range.Pos():(*diags)[0].Range.End()]; got != "ignored_field1" {
+			t.Fatalf("reported identifier = %q, want %q", got, "ignored_field1")
+		}
+		if !r.invalidCache["ignored_field1"] {
+			t.Fatalf("invalidCache[\"ignored_field1\"] = false, want true")
+		}
+	})
+
+	t.Run("ignored_property_with_backtracking_regex_skips_matching", func(t *testing.T) {
+		src := "response." + strings.Repeat("a", 36) + "1;"
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern: `^([a-z]+_?)+$`,
+		})
+		walk(r, sf.AsNode())
+		if len(*diags) != 0 {
+			t.Fatalf("diagnostics = %+v, want 0", *diags)
+		}
+		if len(r.invalidCache) != 0 {
+			t.Fatalf("invalidCache = %v, want empty", r.invalidCache)
+		}
+	})
+
+	t.Run("ignored_options_positions_leave_names_uncached", func(t *testing.T) {
+		src := `import { IgnoredExport as validLocal } from './m';
+class validClass {
+	ignoredPublicField = 1;
+}
+const validObj = { ignoredPropKey: 1 };
+const { ignoredSourceKey: validAlias } = validObj;`
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern: `^[a-z][a-zA-Z0-9]*$`,
+		})
+		walk(r, sf.AsNode())
+		if len(*diags) != 0 {
+			t.Fatalf("diagnostics = %+v, want 0", *diags)
+		}
+		for _, ignored := range []string{"IgnoredExport", "ignoredPublicField", "ignoredPropKey", "ignoredSourceKey"} {
+			if _, ok := r.invalidCache[ignored]; ok {
+				t.Fatalf("ignored name %q unexpectedly present in invalidCache: %v", ignored, r.invalidCache)
+			}
+		}
+		for _, eligible := range []string{"validLocal", "validClass", "validObj", "validAlias"} {
+			if invalid, ok := r.invalidCache[eligible]; !ok || invalid {
+				t.Fatalf("eligible name %q in invalidCache = (%t, %t), want (false, true)", eligible, invalid, ok)
+			}
+		}
+	})
+
+	t.Run("onlyDeclarations_defers_non_declarations_then_reports_declaration", func(t *testing.T) {
+		src := `BadRef + other_bad;
+const BadRef = 1;`
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern:          `^[a-z]+$`,
+			onlyDeclarations: true,
+		})
+		stmts := sf.Statements.Nodes
+		walk(r, stmts[0])
+		if len(*diags) != 0 || len(r.invalidCache) != 0 {
+			t.Fatalf("after non-declaration: diags=%d cache=%v, want 0 and empty", len(*diags), r.invalidCache)
+		}
+		walk(r, stmts[1])
+		if len(*diags) != 1 || !r.invalidCache["BadRef"] {
+			t.Fatalf("after declaration: diags=%d cache=%v, want 1 and BadRef:true", len(*diags), r.invalidCache)
+		}
+		if _, ok := r.invalidCache["other_bad"]; ok {
+			t.Fatalf("other_bad unexpectedly cached: %v", r.invalidCache)
+		}
+	})
+
+	t.Run("cached_invalid_name_still_skips_ignored_positions", func(t *testing.T) {
+		src := `const BadName = 1;
+api.BadName;
+BadName();
+const valid = BadName;`
+		sf, r, diags := newInstance(src, idMatchOptions{
+			pattern: `^[a-z]+$`,
+		})
+		walk(r, sf.AsNode())
+		if len(*diags) != 2 {
+			t.Fatalf("diagnostics = %+v, want 2 (declaration and eligible read only)", *diags)
+		}
+		if _, ok := r.invalidCache["api"]; ok {
+			t.Fatalf("ignored member object \"api\" unexpectedly cached: %v", r.invalidCache)
+		}
+	})
 }

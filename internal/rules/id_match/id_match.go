@@ -162,11 +162,13 @@ func (r *idMatch) report(node *ast.Node, name string) {
 	)
 }
 
-func (r *idMatch) checkPrivateIdentifier(node *ast.Node) {
-	name := strings.TrimPrefix(node.Text(), "#")
-	if !r.isInvalid(name) {
-		return
+func (r *idMatch) reportIfInvalid(node *ast.Node, name string) {
+	if r.isInvalid(name) {
+		r.report(node, name)
 	}
+}
+
+func (r *idMatch) checkPrivateIdentifier(node *ast.Node) {
 	parent := node.Parent
 	// An auto-accessor (`accessor #x = 1`) is not a class field; it is always
 	// checked, as ESLint checks its `AccessorProperty`.
@@ -175,19 +177,26 @@ func (r *idMatch) checkPrivateIdentifier(node *ast.Node) {
 	if isClassField && !r.opts.classFields {
 		return
 	}
-	r.ctx.ReportNode(node, messageNotMatchPrivate(name, r.opts.pattern))
+	name := strings.TrimPrefix(node.Text(), "#")
+	if r.isInvalid(name) {
+		r.ctx.ReportNode(node, messageNotMatchPrivate(name, r.opts.pattern))
+	}
 }
 
 func (r *idMatch) checkIdentifier(node *ast.Node) {
-	name := node.Text()
-	// Short-circuit valid identifier names before any parent-chain or JSDoc
-	// analysis: no branch below can report a name that matches the pattern.
-	if !r.isInvalid(name) {
-		return
-	}
 	parent := estreeParent(node)
 	if parent == nil {
 		return
+	}
+	name := node.Text()
+	// Short-circuit names already verified valid in an eligible position before
+	// walking parents or checking JSDoc ancestry. Cache misses stay deferred
+	// until position and option checks pass so ignored names never run the
+	// configured regex or populate the cache.
+	if r.invalidCache != nil {
+		if invalid, ok := r.invalidCache[name]; ok && !invalid {
+			return
+		}
 	}
 
 	// JSX names are `JSXIdentifier` in ESLint's AST and never reach its
@@ -219,14 +228,14 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 			// upstream, gated only on `properties`.
 			if ro.kind == roleProperty && !ro.grandIsPattern && ro.isKey && !ro.computed {
 				if r.opts.properties {
-					r.report(node, name)
+					r.reportIfInvalid(node, name)
 				}
 				return
 			}
 		}
 		for _, ro := range roles {
 			if r.checkPropertyRole(node, ro) {
-				r.report(node, name)
+				r.reportIfInvalid(node, name)
 				return
 			}
 		}
@@ -240,16 +249,16 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 		// two by name, so `import { a as a }` reports both halves.
 		if local := parent.Name(); local != nil && local.Kind == ast.KindIdentifier &&
 			local.Text() == name {
-			r.report(node, name)
+			r.reportIfInvalid(node, name)
 		}
 	case parent.Kind == ast.KindPropertyDeclaration && !ast.HasAccessorModifier(parent) &&
 		!ast.HasAbstractModifier(parent):
 		if r.opts.classFields {
-			r.report(node, name)
+			r.reportIfInvalid(node, name)
 		}
 	default:
 		if r.shouldReport(node, parent) {
-			r.report(node, name)
+			r.reportIfInvalid(node, name)
 		}
 	}
 }
@@ -257,7 +266,6 @@ func (r *idMatch) checkIdentifier(node *ast.Node) {
 // checkMemberAccess mirrors upstream's `parent.type === "MemberExpression"`
 // branch: the object of a member access is always checked, and its property is
 // checked only when the access is the assigned-to side of an assignment.
-// Caller guarantees r.isInvalid(name) is true.
 func (r *idMatch) checkMemberAccess(node *ast.Node, name string, member *ast.Node) {
 	if !r.opts.properties {
 		return
@@ -265,7 +273,7 @@ func (r *idMatch) checkMemberAccess(node *ast.Node, name string, member *ast.Nod
 	object, _ := utils.MemberExpressionParts(member)
 	if object = utils.SkipParenthesesSafe(object); object != nil && object.Kind == ast.KindIdentifier &&
 		object.Text() == name {
-		r.report(node, name)
+		r.reportIfInvalid(node, name)
 		return
 	}
 	// ESTree wraps the complete optional chain in ChainExpression. Its member
@@ -284,19 +292,19 @@ func (r *idMatch) checkMemberAccess(node *ast.Node, name string, member *ast.Nod
 
 	if left := utils.SkipParenthesesSafe(assignment.Left); left != nil && ast.IsAccessExpression(left) {
 		if property, ok := memberPropertyName(left); ok && property == name {
-			r.report(node, name)
+			r.reportIfInvalid(node, name)
 			return
 		}
 	}
 	if right := utils.SkipParenthesesSafe(assignment.Right); right != nil && !ast.IsAccessExpression(right) {
-		r.report(node, name)
+		r.reportIfInvalid(node, name)
 	}
 }
 
 // checkPropertyRole mirrors upstream's `parent.type === "Property" ||
 // parent.type === "AssignmentPattern"` branch for one of the ESTree positions
-// the identifier occupies, and reports whether that position produces a
-// diagnostic. Caller guarantees r.isInvalid(name) is true.
+// the identifier occupies, and reports whether that position is eligible for
+// pattern matching.
 func (r *idMatch) checkPropertyRole(node *ast.Node, ro role) bool {
 	if ro.kind == roleProperty && ro.grandIsPattern {
 		if !r.opts.ignoreDestructuring && ro.shorthand && ro.valueIsAssignPattern {
