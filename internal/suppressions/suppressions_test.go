@@ -865,85 +865,112 @@ func TestApplyLazyAndSharedSkippedRuleSets(t *testing.T) {
 	assert.Equal(t, recorder.entries["a.ts"][shared[49]].Count, 2)
 	assert.Equal(t, recorder.entries["c.ts"]["plugin/failed-only-on-c"].Count, 1)
 
-	// 3. Allocation regression checks:
-	// (a) Clean files with 50 shared skipped rules and an empty baseline perform
-	//     zero extra allocations in Record and Prune modes compared to 0 skipped rules.
-	// (b) Check mode across many files sharing 50 skipped rules builds the lookup
-	//     map at most once instead of once per file.
-	if !raceDetectorEnabled() {
-		const cleanCount = 500
-		emptyDir := tempWorkingDirectory(t)
-		assert.NilError(t, os.WriteFile(filepath.Join(emptyDir, DefaultFilename), []byte("{}\n"), 0o644))
-		noSkipResults := make([]FileResult, cleanCount)
-		sharedSkipResults := make([]FileResult, cleanCount)
-		for i := range cleanCount {
-			path := filepath.ToSlash(filepath.Join(emptyDir, fmt.Sprintf("file-%04d.ts", i)))
-			noSkipResults[i] = FileResult{Path: path}
-			sharedSkipResults[i] = FileResult{Path: path, SkippedRules: shared}
-		}
-		for _, mode := range []Mode{Record, Prune} {
-			f, err := Open(emptyDir, Options{Mode: mode})
-			assert.NilError(t, err)
-			// Warm up once before measuring.
+	// 3. Lazy-construction and sharing regression checks:
+	// (a) Clean files with 50 shared skipped rules and an empty baseline build
+	//     zero skipped-rule sets (checked deterministically even under -race)
+	//     and perform no per-file rule-set allocations in Record and Prune modes.
+	// (b) Check mode across many files sharing 50 skipped rules builds the
+	//     lookup map exactly once instead of once per file.
+	const cleanCount = 500
+	emptyDir := tempWorkingDirectory(t)
+	assert.NilError(t, os.WriteFile(filepath.Join(emptyDir, DefaultFilename), []byte("{}\n"), 0o644))
+	noSkipResults := make([]FileResult, cleanCount)
+	sharedSkipResults := make([]FileResult, cleanCount)
+	for i := range cleanCount {
+		path := filepath.ToSlash(filepath.Join(emptyDir, fmt.Sprintf("file-%04d.ts", i)))
+		noSkipResults[i] = FileResult{Path: path}
+		sharedSkipResults[i] = FileResult{Path: path, SkippedRules: shared}
+	}
+	for _, mode := range []Mode{Record, Prune} {
+		f, err := Open(emptyDir, Options{Mode: mode})
+		assert.NilError(t, err)
+		cleanVisible, cleanUnused, cleanBuiltSets, err := f.apply(t.Context(), sharedSkipResults, nil)
+		assert.NilError(t, err)
+		assert.Equal(t, len(cleanVisible), 0)
+		assert.Assert(t, !cleanUnused)
+		assert.Equal(t, len(f.entries), 0)
+		assert.Equal(t, cleanBuiltSets, 0)
+
+		if !raceDetectorEnabled() {
+			// Warm up the no-skip path as well before measuring.
 			_, _, err = f.Apply(t.Context(), noSkipResults, nil)
 			assert.NilError(t, err)
-			allocsNoSkip := testing.AllocsPerRun(5, func() {
-				visible, unused, applyErr := f.Apply(t.Context(), noSkipResults, nil)
-				if applyErr != nil || unused || len(visible) != 0 || len(f.entries) != 0 {
-					t.Fatalf("mode %v no-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(visible), len(f.entries), unused, applyErr)
+			allocsNoSkip := testing.AllocsPerRun(20, func() {
+				v, u, applyErr := f.Apply(t.Context(), noSkipResults, nil)
+				if applyErr != nil || u || len(v) != 0 || len(f.entries) != 0 {
+					t.Fatalf("mode %v no-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(v), len(f.entries), u, applyErr)
 				}
 			})
-			allocsSharedSkip := testing.AllocsPerRun(5, func() {
-				visible, unused, applyErr := f.Apply(t.Context(), sharedSkipResults, nil)
-				if applyErr != nil || unused || len(visible) != 0 || len(f.entries) != 0 {
-					t.Fatalf("mode %v shared-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(visible), len(f.entries), unused, applyErr)
+			allocsSharedSkip := testing.AllocsPerRun(20, func() {
+				v, u, applyErr := f.Apply(t.Context(), sharedSkipResults, nil)
+				if applyErr != nil || u || len(v) != 0 || len(f.entries) != 0 {
+					t.Fatalf("mode %v shared-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(v), len(f.entries), u, applyErr)
 				}
 			})
-			if allocsSharedSkip != allocsNoSkip {
-				t.Fatalf("mode %v clean files allocated %.1f allocs with 50 shared skipped rules vs %.1f with 0 skipped rules; expected no extra rule-set allocations",
-					mode, allocsSharedSkip, allocsNoSkip)
+			// Without lazy skipped-rule sets, 500 files × 50 rules adds ~1500+
+			// allocations. Allow a small constant margin for disk I/O and
+			// json.Unmarshal sync.Pool jitter across runs.
+			if extra := allocsSharedSkip - allocsNoSkip; extra > 5 {
+				t.Fatalf("mode %v clean files allocated %.1f allocs with 50 shared skipped rules vs %.1f with 0 skipped rules (extra %.1f > 5); expected no per-file rule-set allocations",
+					mode, allocsSharedSkip, allocsNoSkip, extra)
 			}
 		}
+	}
 
-		// In Check mode with lookups across 200 files sharing the same 50-rule slice,
-		// sharing the cached set should add only a constant number of allocations
-		// (for 1 rule set + 1 cache map), not O(fileCount) map allocations.
-		const checkCount = 200
-		checkBase := make(entries, checkCount)
-		checkNoSkip := make([]FileResult, checkCount)
-		checkSharedSkip := make([]FileResult, checkCount)
-		checkDiags := make([]rule.RuleDiagnostic, checkCount)
-		for i := range checkCount {
-			rel := fmt.Sprintf("src/file-%04d.ts", i)
-			abs := "/repo/" + rel
-			checkNoSkip[i] = FileResult{Path: abs}
-			checkSharedSkip[i] = FileResult{Path: abs, SkippedRules: shared}
-			checkBase[rel] = map[string]entry{"active": {Count: 1}}
-			checkDiags[i] = rule.RuleDiagnostic{
-				FilePath: abs,
-				RuleName: "active",
-				Severity: rule.SeverityError,
-				Origin:   rule.DiagnosticOriginLint,
-			}
+	// In Check mode with lookups across 200 files sharing the same 50-rule slice,
+	// sharing the cached set builds exactly one lookup map and adds only a
+	// constant number of allocations (1 rule set + 1 cache map), not O(fileCount).
+	const checkCount = 200
+	checkBase := make(entries, checkCount)
+	checkNoSkip := make([]FileResult, checkCount)
+	checkSharedSkip := make([]FileResult, checkCount)
+	checkDiags := make([]rule.RuleDiagnostic, checkCount)
+	for i := range checkCount {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		abs := "/repo/" + rel
+		checkNoSkip[i] = FileResult{Path: abs}
+		checkSharedSkip[i] = FileResult{Path: abs, SkippedRules: shared}
+		checkBase[rel] = map[string]entry{"active": {Count: 1}}
+		checkDiags[i] = rule.RuleDiagnostic{
+			FilePath: abs,
+			RuleName: "active",
+			Severity: rule.SeverityError,
+			Origin:   rule.DiagnosticOriginLint,
 		}
-		checkFile := &File{
-			cwd:     "/repo",
-			options: Options{Mode: Check},
-			entries: checkBase,
-		}
-		scratch := make([]rule.RuleDiagnostic, len(checkDiags))
+	}
+	checkFile := &File{
+		cwd:     "/repo",
+		options: Options{Mode: Check},
+		entries: checkBase,
+	}
+	scratch := make([]rule.RuleDiagnostic, len(checkDiags))
+	copy(scratch, checkDiags)
+	visible, unused, builtSets, err := checkFile.apply(t.Context(), checkNoSkip, scratch)
+	assert.NilError(t, err)
+	assert.Equal(t, len(visible), 0)
+	assert.Assert(t, !unused)
+	assert.Equal(t, builtSets, 0)
+
+	copy(scratch, checkDiags)
+	visible, unused, builtSets, err = checkFile.apply(t.Context(), checkSharedSkip, scratch)
+	assert.NilError(t, err)
+	assert.Equal(t, len(visible), 0)
+	assert.Assert(t, !unused)
+	assert.Equal(t, builtSets, 1)
+
+	if !raceDetectorEnabled() {
 		allocsCheckNoSkip := testing.AllocsPerRun(20, func() {
 			copy(scratch, checkDiags)
-			visible, unused, applyErr := checkFile.Apply(t.Context(), checkNoSkip, scratch)
-			if applyErr != nil || unused || len(visible) != 0 {
-				t.Fatalf("check no-skip Apply failed: visible=%d unused=%v err=%v", len(visible), unused, applyErr)
+			v, u, applyErr := checkFile.Apply(t.Context(), checkNoSkip, scratch)
+			if applyErr != nil || u || len(v) != 0 {
+				t.Fatalf("check no-skip Apply failed: visible=%d unused=%v err=%v", len(v), u, applyErr)
 			}
 		})
 		allocsCheckShared := testing.AllocsPerRun(20, func() {
 			copy(scratch, checkDiags)
-			visible, unused, applyErr := checkFile.Apply(t.Context(), checkSharedSkip, scratch)
-			if applyErr != nil || unused || len(visible) != 0 {
-				t.Fatalf("check shared-skip Apply failed: visible=%d unused=%v err=%v", len(visible), unused, applyErr)
+			v, u, applyErr := checkFile.Apply(t.Context(), checkSharedSkip, scratch)
+			if applyErr != nil || u || len(v) != 0 {
+				t.Fatalf("check shared-skip Apply failed: visible=%d unused=%v err=%v", len(v), u, applyErr)
 			}
 		})
 		// Without sharing, 200 files × 50 rules adds ~800 allocations; sharing builds 1 set + 1 cache map (< 15 allocs).

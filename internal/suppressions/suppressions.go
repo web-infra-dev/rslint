@@ -116,8 +116,13 @@ func (f *checkedFile) isSkipped(ruleName string, cache *ruleSetCache) bool {
 // record or prune mode. Results include all observed targets, including clean
 // files and files whose syntax or config prevented checking their rules.
 func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []rule.RuleDiagnostic) ([]rule.RuleDiagnostic, bool, error) {
+	visible, unused, _, err := f.apply(ctx, results, diagnostics)
+	return visible, unused, err
+}
+
+func (f *File) apply(ctx context.Context, results []FileResult, diagnostics []rule.RuleDiagnostic) ([]rule.RuleDiagnostic, bool, int, error) {
 	if f.options.Mode == Check && len(f.entries) == 0 {
-		return diagnostics, false, nil
+		return diagnostics, false, 0, nil
 	}
 	filesCap := len(results)
 	if f.options.Mode == Check && len(f.entries) < filesCap {
@@ -171,7 +176,7 @@ func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []ru
 			return f.prune(latest, files, uncheckedKeys, &skippedSets)
 		})
 		if err != nil {
-			return diagnostics, false, err
+			return diagnostics, false, len(skippedSets.sets), err
 		}
 	}
 
@@ -195,7 +200,7 @@ func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []ru
 		count := file.counts[diagnostic.RuleName]
 		return count != 0 && count <= f.entries[file.key][diagnostic.RuleName].Count
 	})
-	return visible, unused, nil
+	return visible, unused, len(skippedSets.sets), nil
 }
 
 func eligible(d rule.RuleDiagnostic) bool {
