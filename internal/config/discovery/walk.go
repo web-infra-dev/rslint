@@ -27,7 +27,7 @@ type discoveryWalkNode struct {
 	recursive          bool
 	ignoreBlockChecked bool
 	pendingGitMarker   bool
-	prefetchedEntries  *vfs.Entries
+	prefetchedEntries  *hostfs.AccessibleDirectoryEntries
 }
 type suspendedDiscoveryNode struct {
 	node      discoveryWalkNode
@@ -194,7 +194,7 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 	// rslint.config.*, .gitignore, and child-directory enumeration share one
 	// VFSGetAccessibleEntries call. Skip speculative reads for Git-blocked
 	// roots that cannot reopen descendants (they must not be expanded).
-	var entries vfs.Entries
+	var entries hostfs.AccessibleDirectoryEntries
 	hasEntries := false
 	if node.prefetchedEntries != nil {
 		entries = *node.prefetchedEntries
@@ -205,7 +205,7 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 			(node.gitEntryBlocked || !node.gitCursor.SourceReachable()) &&
 			!node.ignoreMatcher.MayReopenGitDescendants(node.directory, node.canonicalDirectory)
 		if !gitAlreadyPrunable && (willExpandChildren || needConfigCheck || node.pendingGitMarker) {
-			entries = hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
+			entries = hostfs.VFSGetAccessibleEntriesWithCompleteness(coordinator.fs, node.canonicalDirectory)
 			hasEntries = true
 		}
 	}
@@ -290,7 +290,7 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 	}
 
 	if !hasEntries {
-		entries = hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
+		entries.Entries = hostfs.VFSGetAccessibleEntries(coordinator.fs, node.canonicalDirectory)
 	}
 	directories := entries.Directories
 	if len(directories) > 1 && !slices.IsSorted(directories) {
@@ -314,7 +314,7 @@ func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode,
 		if rslintconfig.IsDefaultExcludedPath(name, "", useCaseSensitive) {
 			continue
 		}
-		if child, ok := coordinator.resolveWalkChild(node, name, parentRealPath, entries, childTargets, &result); ok {
+		if child, ok := coordinator.resolveWalkChild(node, name, parentRealPath, entries.Entries, childTargets, &result); ok {
 			children = append(children, child)
 		} else {
 			recordPrunedFailure(childTargets)

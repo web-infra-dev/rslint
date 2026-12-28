@@ -65,12 +65,13 @@ func NewReader(fsys vfs.FS) *Reader {
 func markerFalse() bool { return false }
 func markerTrue() bool  { return true }
 
-// HasUsableDirectoryEntries reports whether entries came from a readable,
-// non-empty directory listing. Empty listings can reflect an unreadable
-// directory (e.g. execute-only permissions) or a partial mock FS, so callers
-// must fall back to direct stat/read probes when this returns false.
-func HasUsableDirectoryEntries(entries vfs.Entries) bool {
-	return len(entries.Files) > 0 || len(entries.Directories) > 0
+// HasUsableDirectoryEntries reports whether entries came from a complete,
+// readable, non-empty directory listing. Empty listings (for example, from an
+// execute-only directory or a partial mock FS) and partial overlay listings
+// merged over an existing base directory return false so callers fall back to
+// direct stat/read probes.
+func HasUsableDirectoryEntries(entries hostfs.AccessibleDirectoryEntries) bool {
+	return entries.IsComplete()
 }
 
 // FindEntryName searches names for target while respecting filesystem case
@@ -107,7 +108,7 @@ func (reader *Reader) hasMarker(directory string) bool {
 	return load()
 }
 
-func (reader *Reader) hasMarkerWithEntries(directory string, entries vfs.Entries) bool {
+func (reader *Reader) hasMarkerWithEntries(directory string, entries hostfs.AccessibleDirectoryEntries) bool {
 	if !HasUsableDirectoryEntries(entries) {
 		return reader.hasMarker(directory)
 	}
@@ -239,8 +240,8 @@ func (reader *Reader) ResolveMarker(cursor Cursor, physicalDir string) Cursor {
 
 // ResolveMarkerWithEntries promotes cursor to a fresh repository root when
 // physicalDir contains a .git marker, reusing pre-fetched directory entries
-// to avoid stat calls when the directory listing is usable.
-func (reader *Reader) ResolveMarkerWithEntries(cursor Cursor, physicalDir string, entries vfs.Entries) Cursor {
+// to avoid stat calls when the directory listing is complete.
+func (reader *Reader) ResolveMarkerWithEntries(cursor Cursor, physicalDir string, entries hostfs.AccessibleDirectoryEntries) Cursor {
 	physicalDir = normalizeGlobPath(physicalDir)
 	if reader.hasMarkerWithEntries(physicalDir, entries) {
 		return reader.newRoot(physicalDir)
@@ -258,8 +259,8 @@ func (reader *Reader) Observe(cursor Cursor, physicalDir string) Cursor {
 
 // ObserveWithEntries behaves like Observe while reusing pre-fetched directory
 // entries to skip ReadFile on directories proven not to contain a .gitignore.
-func (reader *Reader) ObserveWithEntries(cursor Cursor, physicalDir string, entries vfs.Entries) Cursor {
-	return reader.observe(cursor, physicalDir, entries, HasUsableDirectoryEntries(entries))
+func (reader *Reader) ObserveWithEntries(cursor Cursor, physicalDir string, entries hostfs.AccessibleDirectoryEntries) Cursor {
+	return reader.observe(cursor, physicalDir, entries.Entries, HasUsableDirectoryEntries(entries))
 }
 
 func (reader *Reader) observe(cursor Cursor, physicalDir string, entries vfs.Entries, useEntries bool) Cursor {

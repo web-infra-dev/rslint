@@ -4367,10 +4367,11 @@ func TestConfigDiscoverySyscallReduction(t *testing.T) {
 				t.Fatalf("DirectoryExists calls = %d, want <= 1 (no per-child .git stat probes)", got)
 			}
 			// FileExists should only probe the upward ancestor chain above root
-			// (4 names per ancestor), never the 35+ descended directories.
-			maxUpwardFileExists := int64(ancestorCount * len(AutoJSConfigFileNames))
-			if got := counter.fileExists.Load(); got > maxUpwardFileExists {
-				t.Fatalf("FileExists calls = %d, want <= %d (upward ancestry only)", got, maxUpwardFileExists)
+			// plus one existence confirmation per discovered nested config
+			// candidate, never the 35+ config-free descended directories.
+			maxExpectedFileExists := int64(ancestorCount*len(AutoJSConfigFileNames) + 1)
+			if got := counter.fileExists.Load(); got > maxExpectedFileExists {
+				t.Fatalf("FileExists calls = %d, want <= %d (upward ancestry + nested config confirmation)", got, maxExpectedFileExists)
 			}
 			// ReadFile should only read the 3 actual .gitignore files that exist.
 			if got := counter.readFile.Load(); got != 3 {
@@ -4760,4 +4761,127 @@ func TestConfigDiscoveryEntriesOptimizationEdgeCases(t *testing.T) {
 			t.Fatal("windows nested .git boundary was not observed")
 		}
 	})
+
+	t.Run("partial overlay over execute-only directory falls back to direct probes", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("execute-only directory permission test requires non-root Unix")
+		}
+		root := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		writeDiscoveryFixture(t, root, ".gitignore", "outer.ts\n")
+		cfg := writeConfigCandidate(t, root, "pkg/rslint.config.js")
+		dir := tspath.GetDirectoryPath(cfg)
+		writeDiscoveryFixture(t, root, "pkg/.git", "gitdir: /inner\n")
+		writeDiscoveryFixture(t, root, "pkg/.gitignore", "virtual.ts\n")
+		outer := writeDiscoveryFixture(t, root, "pkg/outer.ts", "export {};\n")
+		virtual := tspath.CombinePaths(dir, "virtual.ts")
+
+		nativeDir := filepath.FromSlash(dir)
+		if err := os.Chmod(nativeDir, 0o111); err != nil {
+			t.Fatalf("chmod 0111: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(nativeDir, 0o755)
+		})
+		if _, err := os.ReadDir(nativeDir); !os.IsPermission(err) {
+			t.Skip("filesystem does not enforce execute-only directories")
+		}
+
+		fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{
+			virtual: "export {};",
+		})
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[cfg] = namedConfig("child")
+
+		catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAutomatic: %v", err)
+		}
+		if !slices.Contains(requestedConfigPaths(loader), cfg) {
+			t.Fatalf("missed child config %q; requested=%v", cfg, requestedConfigPaths(loader))
+		}
+		if !catalog.GitPolicy.IgnoresFile(rslintconfig.FreezeFileIdentity(virtual, fsys)) {
+			t.Fatal("child .gitignore should exclude overlaid pkg/virtual.ts")
+		}
+		if catalog.GitPolicy.IgnoresFile(rslintconfig.FreezeFileIdentity(outer, fsys)) {
+			t.Fatal("outer .gitignore crossed child .git repository boundary")
+		}
+		plan, err := target.Resolve(target.Request{
+			ConfigMap:   catalog.Configs,
+			OwnerScopes: catalog.Scopes,
+			PathSpaces:  catalog.PathSpaces,
+			FS:          fsys,
+			Directories: catalog.TargetDirectories,
+			GitPolicy:   catalog.GitPolicy,
+		})
+		if err != nil {
+			t.Fatalf("target.Resolve: %v", err)
+		}
+		for _, file := range plan.Files {
+			if file.Path == virtual {
+				t.Fatalf("target.Resolve selected ignored overlay file %q", virtual)
+			}
+		}
+	})
+
+	t.Run("list-only directory skips inaccessible config without load failure", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("list-only directory permission test requires non-root Unix")
+		}
+		root := discoveryTempDir(t)
+		rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+		cfg := writeConfigCandidate(t, root, "locked/rslint.config.js")
+		dir := tspath.GetDirectoryPath(cfg)
+
+		nativeDir := filepath.FromSlash(dir)
+		if err := os.Chmod(nativeDir, 0o444); err != nil {
+			t.Fatalf("chmod 0444: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(nativeDir, 0o755)
+		})
+		fsys := discoveryTestFS()
+		entries := hostfs.VFSGetAccessibleEntries(fsys, dir)
+		_, statErr := os.Stat(filepath.FromSlash(cfg))
+		if !slices.Contains(entries.Files, "rslint.config.js") || !os.IsPermission(statErr) {
+			t.Skip("filesystem does not allow directory listing without search permission")
+		}
+		if hostfs.VFSFileExists(fsys, cfg) {
+			t.Fatal("expected VFSFileExists to reject inaccessible config in list-only directory")
+		}
+
+		baseLoader := newFixtureConfigLoader()
+		baseLoader.configs[rootConfig] = namedConfig("root")
+		loader := diskCheckedConfigLoader{fakeConfigModuleLoader: baseLoader}
+		catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+			CWD:         root,
+			ImplicitCWD: true,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverAutomatic: %v", err)
+		}
+		if slices.Contains(requestedConfigPaths(baseLoader), cfg) {
+			t.Fatalf("inaccessible config %q should not be requested; requested=%v", cfg, requestedConfigPaths(baseLoader))
+		}
+		if catalog.TargetConfigFailure || len(catalog.Failures) > 0 {
+			t.Fatalf("inaccessible config triggered failure: TargetConfigFailure=%v failures=%+v", catalog.TargetConfigFailure, catalog.Failures)
+		}
+	})
+}
+
+type diskCheckedConfigLoader struct {
+	*fakeConfigModuleLoader
+}
+
+func (l diskCheckedConfigLoader) LoadConfigs(ctx context.Context, request ConfigLoadBatchRequest) (ConfigLoadBatchResponse, error) {
+	for _, candidate := range request.Candidates {
+		if _, err := os.ReadFile(filepath.FromSlash(candidate.ConfigPath)); err != nil {
+			l.failures[candidate.ConfigPath] = ConfigModuleError{Message: err.Error()}
+		}
+	}
+	return l.fakeConfigModuleLoader.LoadConfigs(ctx, request)
 }

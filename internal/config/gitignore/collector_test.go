@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"gotest.tools/v3/assert"
 )
 
@@ -1075,19 +1076,24 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 		})
 		reader := NewReader(fsys)
 		root := reader.Ancestors("/repo")
-		root = reader.ObserveWithEntries(root, "/repo", vfs.Entries{
-			Files:       []string{".git", "index.ts"},
-			Directories: []string{"src"},
+		root = reader.ObserveWithEntries(root, "/repo", hostfs.AccessibleDirectoryEntries{
+			Entries: vfs.Entries{
+				Files:       []string{".git", "index.ts"},
+				Directories: []string{"src"},
+			},
+			Complete: true,
 		})
 		assert.Equal(t, fsys.readCalls["/repo/.gitignore"], 0)
 
 		child, blocked := reader.EnterWithoutMarker(root, "/repo/src")
 		assert.Assert(t, !blocked)
-		child = reader.ResolveMarkerWithEntries(child, "/repo/src", vfs.Entries{
-			Files: []string{"app.ts"},
+		child = reader.ResolveMarkerWithEntries(child, "/repo/src", hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"app.ts"}},
+			Complete: true,
 		})
-		child = reader.ObserveWithEntries(child, "/repo/src", vfs.Entries{
-			Files: []string{"app.ts"},
+		child = reader.ObserveWithEntries(child, "/repo/src", hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"app.ts"}},
+			Complete: true,
 		})
 		assert.Equal(t, child.RootDirectory(), "/repo")
 		assert.Equal(t, fsys.markerCalls["/repo/src/.git"], 0)
@@ -1103,7 +1109,10 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 			})
 			reader := NewReader(fsys)
 			root := reader.Ancestors("/repo")
-			entries := vfs.Entries{Files: []string{".gitignore", "index.ts"}}
+			entries := hostfs.AccessibleDirectoryEntries{
+				Entries:  vfs.Entries{Files: []string{".gitignore", "index.ts"}},
+				Complete: true,
+			}
 			if asDirectory {
 				entries.Directories = []string{".git"}
 			} else {
@@ -1131,13 +1140,36 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 		root := reader.Ancestors("/repo")
 		child, blocked := reader.EnterWithoutMarker(root, "/repo/hidden")
 		assert.Assert(t, !blocked)
-		child = reader.ResolveMarkerWithEntries(child, "/repo/hidden", vfs.Entries{})
-		child = reader.ObserveWithEntries(child, "/repo/hidden", vfs.Entries{})
+		child = reader.ResolveMarkerWithEntries(child, "/repo/hidden", hostfs.AccessibleDirectoryEntries{})
+		child = reader.ObserveWithEntries(child, "/repo/hidden", hostfs.AccessibleDirectoryEntries{})
 		assert.Equal(t, child.RootDirectory(), "/repo/hidden")
 		assert.Assert(t, fsys.markerCalls["/repo/hidden/.git"] > 0)
 		assert.Equal(t, fsys.readCalls["/repo/hidden/.gitignore"], 1)
 		_, secretBlocked := child.Enter("/repo/hidden/secret")
 		assert.Assert(t, secretBlocked)
+	})
+
+	t.Run("non-empty incomplete entries fall back to direct stat and read", func(t *testing.T) {
+		fsys := newReaderTestFS(map[string]string{
+			"/repo/.git":              "",
+			"/repo/hidden/.git":       "gitdir: /elsewhere",
+			"/repo/hidden/.gitignore": "virtual.ts\n",
+		})
+		reader := NewReader(fsys)
+		root := reader.Ancestors("/repo")
+		partial := hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"virtual.ts"}},
+			Complete: false,
+		}
+		child, blocked := reader.EnterWithoutMarker(root, "/repo/hidden")
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, "/repo/hidden", partial)
+		child = reader.ObserveWithEntries(child, "/repo/hidden", partial)
+		assert.Equal(t, child.RootDirectory(), "/repo/hidden")
+		assert.Assert(t, fsys.markerCalls["/repo/hidden/.git"] > 0)
+		assert.Equal(t, fsys.readCalls["/repo/hidden/.gitignore"], 1)
+		snapshot := reader.Snapshot()
+		assert.Assert(t, slices.Contains(snapshot.Roots, "/repo/hidden"))
 	})
 
 	t.Run("case-insensitive entries confirm case-folded marker and gitignore", func(t *testing.T) {
@@ -1149,8 +1181,11 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 		fsys.caseSensitive = false
 		reader := NewReader(fsys)
 		root := reader.Ancestors("/repo")
-		entries := vfs.Entries{
-			Files: []string{".GIT", ".GITIGNORE", "index.ts"},
+		entries := hostfs.AccessibleDirectoryEntries{
+			Entries: vfs.Entries{
+				Files: []string{".GIT", ".GITIGNORE", "index.ts"},
+			},
+			Complete: true,
 		}
 		child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
 		assert.Assert(t, !blocked)

@@ -16,6 +16,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type gitignoreReadSpyFS struct {
@@ -650,6 +651,43 @@ func TestGitPolicyDirectoryPlanMatchesUncachedEvaluation(t *testing.T) {
 			}
 			wg.Wait()
 		})
+	}
+}
+
+func TestCollectGitPolicyPartialOverlayOverExecuteOnlyDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("execute-only directory test requires non-root Unix")
+	}
+	root := gitPolicyFixture(t, map[string]string{
+		".gitignore":     "outer.ts\n",
+		"pkg/.git":       "gitdir: /inner\n", // cspell:ignore gitdir
+		"pkg/.gitignore": "virtual.ts\n",
+		"pkg/outer.ts":   "export {};\n",
+	})
+	pkgDir := filepath.Join(root, "pkg")
+	if err := os.Chmod(pkgDir, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(pkgDir, 0o755) })
+	if _, err := os.ReadDir(pkgDir); !os.IsPermission(err) {
+		t.Skip("requires execute-only directories")
+	}
+
+	normRoot := tspath.NormalizePath(root)
+	normPkg := tspath.NormalizePath(pkgDir)
+	virtual := tspath.CombinePaths(normPkg, "virtual.ts")
+	outer := tspath.CombinePaths(normPkg, "outer.ts")
+	fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{
+		virtual: "export {};",
+	})
+	dirs := ResolveDirectoryIdentities([]string{normRoot}, fsys)
+	policy := CollectGitPolicy(RslintConfig{{Files: []string{"**/*.ts"}}}, normRoot, fsys, nil, dirs)
+
+	if !policy.IgnoresFile(FreezeFileIdentity(virtual, fsys)) {
+		t.Fatal("child .gitignore should exclude overlaid pkg/virtual.ts")
+	}
+	if policy.IgnoresFile(FreezeFileIdentity(outer, fsys)) {
+		t.Fatal("outer .gitignore crossed child .git boundary in execute-only dir")
 	}
 }
 

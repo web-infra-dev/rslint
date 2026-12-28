@@ -496,7 +496,7 @@ func CollectGitPolicy(
 			reader.Observe(cursor, physical)
 			return
 		}
-		entries := hostfs.VFSGetAccessibleEntries(fsys, physical)
+		entries := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, physical)
 		if pendingMarker {
 			cursor = reader.ResolveMarkerWithEntries(cursor, physical, entries)
 		}

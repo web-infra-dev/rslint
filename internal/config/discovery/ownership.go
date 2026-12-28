@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -336,7 +335,7 @@ func (coordinator *discoveryCoordinator) findCandidateForOwnerWithEntries(
 	directory string,
 	ownerPath string,
 	canonicalDirectory string,
-	entries vfs.Entries,
+	entries hostfs.AccessibleDirectoryEntries,
 ) (configCandidate, bool) {
 	if !gitignore.HasUsableDirectoryEntries(entries) {
 		return coordinator.findCandidateForOwner(directory, ownerPath, canonicalDirectory)
@@ -349,16 +348,14 @@ func (coordinator *discoveryCoordinator) findCandidateForOwnerWithEntries(
 	}
 	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 	for _, name := range AutoJSConfigFileNames {
-		found, exact := gitignore.FindEntryName(entries.Files, name, useCaseSensitive)
+		found, _ := gitignore.FindEntryName(entries.Files, name, useCaseSensitive)
 		if !found {
 			continue
 		}
 		candidatePath := tspath.CombinePaths(directory, name)
 		canonicalCandidate := tspath.CombinePaths(canonicalDirectory, name)
-		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, useCaseSensitive) {
-			continue
-		}
-		if !exact && !hostfs.VFSFileExists(coordinator.fs, canonicalCandidate) {
+		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, useCaseSensitive) ||
+			!hostfs.VFSFileExists(coordinator.fs, canonicalCandidate) {
 			continue
 		}
 		if coordinator.isGloballyIgnoredCandidate(ownerPath, rslintconfig.PathIdentity{
