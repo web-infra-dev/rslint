@@ -7,12 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/catch_error_name"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -216,62 +212,4 @@ func TestCatchErrorNameRejectsInvalidIgnorePattern(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ignore") {
 		t.Fatalf("expected invalid ignore regexp to be rejected, got %v", err)
 	}
-}
-
-func BenchmarkCatchErrorName(b *testing.B) {
-	var coldSrc strings.Builder
-	for range 200 {
-		coldSrc.WriteString("export function compute(a: number, b: number) { const sum = a + b; return sum * 2; }\n")
-	}
-	warmSrc := coldSrc.String() + "try { run(); } catch (error) { log(error); }\n"
-	parse := func(code string) *ast.SourceFile {
-		return parser.ParseSourceFile(
-			ast.SourceFileParseOptions{FileName: "/bench.ts", PathKey: "/bench.ts"},
-			code,
-			core.ScriptKindTS,
-		)
-	}
-	coldSF := parse(coldSrc.String())
-	warmSF := parse(warmSrc)
-	cache := rule.NewFileCache()
-	cache.Options = &rule.OptionCache{}
-	opts := []any{map[string]any{"ignore": []any{"^ignore", "^err[0-9]+$"}}}
-
-	dispatch := func(sf *ast.SourceFile, listeners rule.RuleListeners) {
-		if len(listeners) == 0 {
-			return
-		}
-		var visit ast.Visitor
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			node.ForEachChild(visit)
-			if fn := listeners[rule.ListenerOnExit(node.Kind)]; fn != nil {
-				fn(node)
-			}
-			return false
-		}
-		sf.AsNode().ForEachChild(visit)
-		if fn := listeners[rule.ListenerOnExit(ast.KindEndOfFile)]; fn != nil {
-			fn(sf.AsNode())
-		}
-	}
-
-	b.Run("cold_file", func(b *testing.B) {
-		ctx := rule.RuleContext{SourceFile: coldSF}.WithFileCache(cache)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			dispatch(coldSF, catch_error_name.CatchErrorNameRule.Run(ctx, opts))
-		}
-	})
-	b.Run("warm_file_with_catch", func(b *testing.B) {
-		ctx := rule.RuleContext{SourceFile: warmSF}.WithFileCache(cache)
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			dispatch(warmSF, catch_error_name.CatchErrorNameRule.Run(ctx, opts))
-		}
-	})
 }

@@ -27,7 +27,7 @@ type RstestCallAnalysis struct {
 	// results, so repeated calls through a namespace or API binding do not
 	// repeatedly scan RefStore.References per call site.
 	reboundSymbols map[*ast.Symbol]bool
-	calls       []*ast.Node
+	calls          []*ast.Node
 	// globalExpectWritten records whether the file assigns to the unresolved
 	// global expect binding. Source-only programs cannot resolve that binding
 	// to a symbol, so the symbol-keyed write check in classifyRstestExpectRoot

@@ -3,8 +3,6 @@ package valid_title
 import (
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -99,33 +97,4 @@ func TestMatcherForHasNoFallbackGroup(t *testing.T) {
 	if matcherFor("bench", ms).re != nil {
 		t.Error("an unknown API must not inherit the it group")
 	}
-}
-
-func BenchmarkValidTitleRun(b *testing.B) {
-	r := NewRule(Config{
-		Name:                "test/valid-title",
-		FunctionNameDataKey: "fn",
-		Prepare:             func(rule.RuleContext) Runtime { return Runtime{Parse: func(*ast.Node) *testFramework.ParsedCall { return nil }} },
-	})
-	cache := rule.NewFileCache()
-	cache.Options = &rule.OptionCache{}
-	ctx := rule.RuleContext{}.WithFileCache(cache)
-	customOpts := []any{map[string]any{
-		"disallowedWords": []any{"should", "must"},
-		"mustMatch":       map[string]any{"describe": "^[A-Z]", "test": "^returns"},
-		"mustNotMatch":    `^\s+$`,
-	}}
-
-	b.Run("default", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			_ = r.Run(ctx, nil)
-		}
-	})
-	b.Run("custom", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			_ = r.Run(ctx, customOpts)
-		}
-	})
 }

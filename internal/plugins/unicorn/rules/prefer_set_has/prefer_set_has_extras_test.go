@@ -7,21 +7,16 @@ package prefer_set_has_test
 
 import (
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_set_has"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -606,53 +601,4 @@ func applyFixes(code string, fixes []rule.RuleFix) string {
 		result = result[:fix.Range.Pos()] + fix.Text + result[fix.Range.End():]
 	}
 	return result
-}
-
-func BenchmarkPreferSetHas(b *testing.B) {
-	var coldSrc strings.Builder
-	for range 200 {
-		coldSrc.WriteString("export function compute(a: number, b: number) { const sum = a + b; return sum * 2; }\n")
-	}
-	warmSrc := coldSrc.String() + "const items = ['a', 'b']; const ok = items.includes('a');\n"
-	setup := func(code string) rule.RuleContext {
-		sf := parser.ParseSourceFile(
-			ast.SourceFileParseOptions{FileName: "/bench.ts", PathKey: "/bench.ts"},
-			code,
-			core.ScriptKindTS,
-		)
-		binder.BindSourceFile(sf)
-		refs := ruleruntime.NewRefStore(sf, &core.CompilerOptions{}, nil, ruleruntime.RefStoreInit{})
-		return rule.RuleContext{SourceFile: sf, Refs: refs}
-	}
-	coldCtx := setup(coldSrc.String())
-	warmCtx := setup(warmSrc)
-	dispatch := func(sf *ast.SourceFile, listeners rule.RuleListeners) {
-		if len(listeners) == 0 {
-			return
-		}
-		var visit ast.Visitor
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			node.ForEachChild(visit)
-			return false
-		}
-		sf.AsNode().ForEachChild(visit)
-	}
-
-	b.Run("cold_file", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			dispatch(coldCtx.SourceFile, prefer_set_has.PreferSetHasRule.Run(coldCtx, nil))
-		}
-	})
-	b.Run("warm_file_with_includes", func(b *testing.B) {
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			dispatch(warmCtx.SourceFile, prefer_set_has.PreferSetHasRule.Run(warmCtx, nil))
-		}
-	})
 }

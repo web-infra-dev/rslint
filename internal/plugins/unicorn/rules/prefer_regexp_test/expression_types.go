@@ -182,22 +182,23 @@ func combineTypes(types []expressionType, intersection bool) expressionType {
 }
 
 func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
-	return classifyCheckerType(ctx, t, nil)
+	kind, _ := classifyCheckerType(ctx, t, nil)
+	return kind
 }
 
-func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) expressionType {
+func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) (expressionType, bool) {
 	if t == nil || utils.IsTypeAnyType(t) || utils.IsTypeUnknownType(t) || utils.IsIntrinsicErrorType(t) {
-		return typeUnknown
+		return typeUnknown, false
 	}
 	if visited != nil {
 		if _, seen := visited[t]; seen {
-			return typeUnknown
+			return typeUnknown, true
 		}
 	}
 	if utils.IsTypeParameter(t) {
 		constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
 		if constraint == nil || constraint == t {
-			return typeUnknown
+			return typeUnknown, false
 		}
 		if visited == nil {
 			visited = make(map[*checker.Type]struct{}, 4)
@@ -213,23 +214,26 @@ func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*che
 			parts = utils.IntersectionTypeParts(t)
 		}
 		classes := make([]expressionType, 0, len(parts))
+		sawCycle := false
 		for _, part := range parts {
-			classes = append(classes, classifyCheckerType(ctx, part, visited))
+			class, cyclic := classifyCheckerType(ctx, part, visited)
+			classes = append(classes, class)
+			sawCycle = sawCycle || cyclic
 		}
-		return combineTypes(classes, intersection)
+		return combineTypes(classes, intersection), sawCycle
 	}
 	if utils.IsTypeFlagSet(t, checker.TypeFlagsString|checker.TypeFlagsStringLiteral) {
-		return typeString
+		return typeString, false
 	}
 	if name, ok := unicornutil.TypeSymbolName(t); ok && name == "RegExp" {
-		return typeRegExp
+		return typeRegExp, false
 	}
 	if symbol := checker.Type_symbol(t); symbol != nil && symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 && checker.Type_objectFlags(t)&(checker.ObjectFlagsClassOrInterface|checker.ObjectFlagsReference) != 0 {
 		declared := checker.Checker_getDeclaredTypeOfSymbol(ctx.TypeChecker, symbol)
 		if declared != nil {
 			if visited != nil {
 				if _, seen := visited[declared]; seen {
-					return typeOther
+					return typeUnknown, true
 				}
 			}
 			bases := ctx.TypeChecker.GetBaseTypes(declared)
@@ -239,13 +243,19 @@ func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*che
 				}
 				visited[declared] = struct{}{}
 				defer delete(visited, declared)
+				sawCycle := false
 				for _, base := range bases {
-					if classifyCheckerType(ctx, base, visited) == typeRegExp {
-						return typeRegExp
+					baseType, cyclic := classifyCheckerType(ctx, base, visited)
+					if baseType == typeRegExp {
+						return typeRegExp, false
 					}
+					sawCycle = sawCycle || cyclic
+				}
+				if sawCycle {
+					return typeUnknown, true
 				}
 			}
 		}
 	}
-	return typeOther
+	return typeOther, false
 }

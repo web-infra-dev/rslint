@@ -11,11 +11,7 @@ package consistent_test_filename
 import (
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -125,32 +121,4 @@ func TestConsistentTestFilenameExtras(t *testing.T) {
 			},
 		},
 	)
-}
-
-func BenchmarkConsistentTestFilenameRun(b *testing.B) {
-	sf := parser.ParseSourceFile(
-		ast.SourceFileParseOptions{
-			FileName: "/src/user-service.ts",
-			PathKey:  "/src/user-service.ts",
-		},
-		`export const x = 1;`,
-		core.ScriptKindTS,
-	)
-	cache := rule.NewFileCache()
-	cache.Options = &rule.OptionCache{}
-	ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(cache)
-	customOpts := []any{map[string]any{"pattern": `.*\.spec\.ts$`, "allTestPattern": `.*\.(test|spec)\.ts$`}}
-
-	b.Run("default", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			_ = ConsistentTestFilenameRule.Run(ctx, nil)
-		}
-	})
-	b.Run("custom", func(b *testing.B) {
-		b.ReportAllocs()
-		for range b.N {
-			_ = ConsistentTestFilenameRule.Run(ctx, customOpts)
-		}
-	})
 }

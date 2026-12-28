@@ -533,16 +533,69 @@ func TestPreferRegexpTestRegExpMutations(t *testing.T) {
 
 func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &prefer_regexp_test.PreferRegexpTestRule, []rule_tester.ValidTestCase{
-		// Cyclic heritage must terminate cleanly without stack overflow and classify as non-RegExp.
+		// Cyclic heritage pruned by tsgo's base-type resolution (TS2310/TS2506) terminates cleanly and classifies as non-RegExp.
+		// Note: for generic GA/GB, tsgo normalizes base resolution to the declared interface (matching non-generic A/B) rather than
+		// tsc's getBaseTypes(TypeReference) cycle overflow.
 		{Code: "interface A extends B {} interface B extends A {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "interface A extends B {} interface B extends A, RegExp {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "class A extends B {} class B extends A {} function f(pattern: A) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "interface GA<T> extends GB<T[]> {} interface GB<T> extends GA<T[]> {} function f(pattern: GA<number>) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		// Non-recursive non-RegExp base stays silent.
+		{Code: "interface CustomBase {\n  test(text: string): boolean;\n}\ninterface CustomPattern extends CustomBase {\n  [Symbol.match](text: string): RegExpMatchArray | null;\n}\nexport function check(text: string, pattern: CustomPattern) {\n  if (text.match(pattern)) {}\n}", FileName: "file.ts"},
+		// Non-cyclic unknown type-parameter base still resolves to non-RegExp (matching upstream Unicorn).
+		{Code: "type Id<T> = T;\ninterface AnyBase<T extends any> extends Id<T> {}\nexport function check(text: string, pattern: AnyBase<any>) {\n  if (text.match(pattern)) {}\n}", FileName: "file.ts"},
+		// Cyclic base with a positive RegExp sibling classifies as RegExp (not unknown), so receiver position stays silent.
+		{Code: "type Id<T> = T;\ninterface CyclicRegExp<T extends CyclicRegExp<any>> extends Id<T>, RegExp {}\nexport function check(pattern: CyclicRegExp<any>) {\n  if (pattern.match(/x/)) {}\n}", FileName: "file.ts"},
 		// Aliased / inferred mixed unions must preserve exact checkerType parity.
 		{Code: "type P = string | RegExp; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type P = string | RegExp | number; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type Q = RegExp | number; function f(text: Q) { if (text.match(/x/)) {} }", FileName: "file.ts"},
 	}, []rule_tester.InvalidTestCase{
+		// Unresolved recursive base via type-parameter alias falls back to unknown and preserves the suggestion (hits declared cycle guard).
+		{
+			Code:     "type Id<T> = T;\ninterface Pattern<T extends Pattern<any>> extends Id<T> {\n  test(text: string): boolean;\n  [Symbol.match](text: string): RegExpMatchArray | null;\n}\nexport function check(text: string, pattern: Pattern<any>) {\n  if (text.match(pattern)) {}\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 7, Column: 7, EndLine: 7, EndColumn: 26, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Pattern<T extends Pattern<any>> extends Id<T> {\n  test(text: string): boolean;\n  [Symbol.match](text: string): RegExpMatchArray | null;\n}\nexport function check(text: string, pattern: Pattern<any>) {\n  if (pattern.test(text)) {}\n}"}}},
+			},
+		},
+		// Self-instantiated recursive base hits the direct visited[t] guard and propagates the unresolved cycle as unknown.
+		{
+			Code:     "type Id<T> = T;\ninterface Pattern<T extends Pattern<T>> extends Id<T> {}\nexport function check<U extends Pattern<U>>(text: string, pattern: Pattern<U>) {\n  if (text.match(pattern)) {}\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 4, Column: 7, EndLine: 4, EndColumn: 26, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Pattern<T extends Pattern<T>> extends Id<T> {}\nexport function check<U extends Pattern<U>>(text: string, pattern: Pattern<U>) {\n  if (pattern.test(text)) {}\n}"}}},
+			},
+		},
+		// Recursive base through an intersection constraint still propagates the unresolved cycle as unknown.
+		{
+			Code:     "type Id<T> = T;\ninterface Pattern<T extends Pattern<any> & { tag: number }> extends Id<T> {}\nexport function check(text: string, pattern: Pattern<any>) {\n  if (text.match(pattern)) {}\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 4, Column: 7, EndLine: 4, EndColumn: 26, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Pattern<T extends Pattern<any> & { tag: number }> extends Id<T> {}\nexport function check(text: string, pattern: Pattern<any>) {\n  if (pattern.test(text)) {}\n}"}}},
+			},
+		},
+		// Explicit RegExp base control reports string-match.
+		{
+			Code:     "interface SubPattern extends RegExp {}\nexport function check(text: string, pattern: SubPattern) {\n  if (text.match(pattern)) {}\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 3, Column: 7, EndLine: 3, EndColumn: 26, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "interface SubPattern extends RegExp {}\nexport function check(text: string, pattern: SubPattern) {\n  if (pattern.test(text)) {}\n}"}}},
+			},
+		},
+		// Cyclic base with a positive RegExp sibling still reports string-match.
+		{
+			Code:     "type Id<T> = T;\ninterface CyclicRegExp<T extends CyclicRegExp<any>> extends Id<T>, RegExp {}\nexport function check(text: string, pattern: CyclicRegExp<any>) {\n  if (text.match(pattern)) {}\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 4, Column: 7, EndLine: 4, EndColumn: 26, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface CyclicRegExp<T extends CyclicRegExp<any>> extends Id<T>, RegExp {}\nexport function check(text: string, pattern: CyclicRegExp<any>) {\n  if (pattern.test(text)) {}\n}"}}},
+			},
+		},
 		// Mutually recursive type parameters must terminate cleanly as unknown.
 		{Code: "function f<T extends U, U extends T>(pattern: T) { if (text.match(pattern)) {} }", FileName: "file.ts", Output: []string{}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 56, EndLine: 1, EndColumn: 75, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "function f<T extends U, U extends T>(pattern: T) { if (pattern.test(text)) {} }"}}},

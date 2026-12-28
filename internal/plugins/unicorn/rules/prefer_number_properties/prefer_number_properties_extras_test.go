@@ -1,15 +1,10 @@
 package prefer_number_properties_test
 
 import (
-	"strings"
 	"testing"
 
-	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_number_properties"
-	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -216,37 +211,4 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 			fixedWithOptions(`globalThis[1e400];`, `Number.POSITIVE_INFINITY;`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 1, 1, 18),
 		},
 	)
-}
-
-func BenchmarkPreferNumberPropertiesColdFile(b *testing.B) {
-	var coldSrc strings.Builder
-	for range 200 {
-		coldSrc.WriteString("export function compute(a: number, b: number) { const sum = a + b; return sum * 2; }\n")
-	}
-	sf := parser.ParseSourceFile(
-		ast.SourceFileParseOptions{FileName: "/bench.ts", PathKey: "/bench.ts"},
-		coldSrc.String(),
-		core.ScriptKindTS,
-	)
-	ctx := rule.RuleContext{SourceFile: sf}
-	dispatch := func(listeners rule.RuleListeners) {
-		if len(listeners) == 0 {
-			return
-		}
-		var visit ast.Visitor
-		visit = func(node *ast.Node) bool {
-			if fn := listeners[node.Kind]; fn != nil {
-				fn(node)
-			}
-			node.ForEachChild(visit)
-			return false
-		}
-		sf.AsNode().ForEachChild(visit)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		dispatch(prefer_number_properties.PreferNumberPropertiesRule.Run(ctx, nil))
-	}
 }
