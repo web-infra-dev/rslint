@@ -34,24 +34,44 @@ func runListenersOnFile(sf *ast.SourceFile, listeners rule.RuleListeners) {
 func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 	// Verify Refs resolution handles Unicode component tags, hoisted var,
 	// parameter-default barriers, named function expressions, block scopes,
-	// type-only imports, merged type+value bindings, instantiated vs
-	// non-instantiated namespaces, CommonJS synthetic exports/module, JSDoc
-	// tags, and implicit arguments parity with origin/main.
+	// type-only imports and namespaces (name-based upstream parity), merged
+	// namespace/enum block isolation and outer fallback, decorator visibility,
+	// CommonJS synthetic exports/module, JSDoc tags, and implicit arguments
+	// parity with origin/main.
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &JsxNoUndefRule, []rule_tester.ValidTestCase{
 		{Code: `const é = () => null; const x = <é />;`, Tsx: true},
 		{Code: `function render(cond: boolean) { if (cond) { var App = () => null; } return <App />; }`, Tsx: true},
 		{Code: `const fn = function MyComp() { return <MyComp />; };`, Tsx: true},
 		{Code: `const App = () => null; function f(x = <App />) { const App = () => null; return x; }`, Tsx: true},
+		// All 5 `import type` forms preserve upstream name-based matching.
+		{Code: `import type Default from './mod'; const x = <Default />;`, Tsx: true},
+		{Code: `import type { Card } from './ui'; const view = <Card />;`, Tsx: true},
+		{Code: `import { type Inline } from './mod'; const x = <Inline />;`, Tsx: true},
+		{Code: `import type * as NS from './mod'; const x = <NS.Comp />;`, Tsx: true},
+		{Code: `import type Eq = require('./mod'); const x = <Eq />;`, Tsx: true},
 		// Merged type-only import + runtime binding.
 		{Code: `import type { Foo } from './types'; const Foo = () => null; const x = <Foo />;`, Tsx: true},
 		{Code: `import type { Foo } from './types'; export const Foo = () => null; const x = <Foo />;`, Tsx: true},
 		{Code: `import { type Foo } from './types'; function Foo() { return null; } const x = <Foo />;`, Tsx: true},
 		{Code: `export default function Foo() { return <Foo />; } const x = <Foo />;`, Tsx: true},
 		{Code: `export default class Foo {} const x = <Foo />;`, Tsx: true},
-		// Instantiated namespace vs merged namespace with runtime member.
+		// Instantiated, merged, and type-only namespaces preserve upstream name-based matching.
 		{Code: `namespace RealNS { export const C = () => null; } const x = <RealNS.C />;`, Tsx: true},
+		{Code: `namespace UI { export type T = number; } const view = <UI.Card />;`, Tsx: true},
+		{Code: `namespace TypeOnlyNS { export type T = number; } const x = <TypeOnlyNS />;`, Tsx: true},
 		{Code: `namespace MergedNS { export type T = number; } namespace MergedNS { export const C = () => null; } const x = <MergedNS.C />;`, Tsx: true},
 		{Code: `import Eq = require('./mod'); const x = <Eq />;`, Tsx: true},
+		// Merged namespace/enum blocks still resolve an enclosing outer binding,
+		// and enum members declared in the same enum block remain visible.
+		{Code: `const Card = () => null; namespace UI { export const view = <Card />; } namespace UI { export const Card = () => null; }`, Tsx: true},
+		{Code: `const Card = () => null; enum E { X = compute(() => <Card />) } enum E { Card = 1 }`, Tsx: true},
+		{Code: `namespace Outer { export const Card = () => null; namespace UI { export const view = <Card />; } namespace UI { export const Card = () => null; } }`, Tsx: true},
+		{Code: `enum E { Card = 1, X = compute(() => <Card />) }`, Tsx: true},
+		{Code: `const arguments = { Foo: () => null }; function outer() { enum E { X = compute(() => <arguments.Foo />) } enum E { arguments = 1 } }`, Tsx: true},
+		// Direct JSX inside parameter and class-expression decorators sees
+		// the enclosing parameter / class expression name (matching upstream).
+		{Code: `class View { method(@D(<Button/>) Button: any) {} }`, Tsx: true},
+		{Code: `const C = @D(<App/>) class App {};`, Tsx: true},
 		// CommonJS .jsx when Node globals are explicitly declared.
 		{
 			Code:     `exports.ExportedComp = () => null; module.exports = () => null; const a = <exports.ExportedComp />; const b = <module.exports />;`,
@@ -84,43 +104,46 @@ func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 				{MessageId: "undefined", Message: "'App' is not defined."},
 			},
 		},
-		// All 5 `import type` forms do not bind runtime values.
+		// Merged namespace and enum blocks must not leak exports from a
+		// sibling declaration block.
 		{
-			Code: `import type Default from './mod'; const x = <Default />;`,
+			Code: "namespace UI { export const view = <Card />; }\nnamespace UI { export const Card = () => null; }",
 			Tsx:  true,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'Default' is not defined."},
+				{MessageId: "undefined", Message: "'Card' is not defined."},
 			},
 		},
 		{
-			Code: `import type { Named } from './mod'; const x = <Named />;`,
+			Code: "enum E { X = compute(() => <Card />) }\nenum E { Card = 1 }",
 			Tsx:  true,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'Named' is not defined."},
+				{MessageId: "undefined", Message: "'Card' is not defined."},
 			},
 		},
 		{
-			Code: `import { type Inline } from './mod'; const x = <Inline />;`,
+			Code: "namespace Outer { export const view = <UI.Card />; }\nnamespace Outer { export namespace UI { export type T = number; } }",
 			Tsx:  true,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'Inline' is not defined."},
+				{MessageId: "undefined", Message: "'UI' is not defined."},
+			},
+		},
+		// Nested function inside a parameter or class-expression decorator
+		// does not inherit the decorated parameter / class expression name.
+		{
+			Code: `class View { method(@D(() => <Button/>) Button: any) {} }`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "undefined", Message: "'Button' is not defined."},
 			},
 		},
 		{
-			Code: `import type * as NS from './mod'; const x = <NS.Comp />;`,
+			Code: `const C = @D(() => <App/>) class App {};`,
 			Tsx:  true,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'NS' is not defined."},
+				{MessageId: "undefined", Message: "'App' is not defined."},
 			},
 		},
-		{
-			Code: `import type Eq = require('./mod'); const x = <Eq />;`,
-			Tsx:  true,
-			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'Eq' is not defined."},
-			},
-		},
-		// Type-only declarations and non-instantiated namespaces.
+		// Type aliases and interfaces do not declare JSX bindings (matching origin/main).
 		{
 			Code: `type Foo = () => null; const x = <Foo />;`,
 			Tsx:  true,
@@ -133,13 +156,6 @@ func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 			Tsx:  true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "undefined", Message: "'Foo' is not defined."},
-			},
-		},
-		{
-			Code: `namespace TypeOnlyNS { export type T = number; } const x = <TypeOnlyNS />;`,
-			Tsx:  true,
-			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "undefined", Message: "'TypeOnlyNS' is not defined."},
 			},
 		},
 		// CommonJS `.jsx`: binder-synthesized `exports`/`module` must not
@@ -175,8 +191,9 @@ func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 
 	// Verify ctx.Refs != nil and nil ctx.Refs fallback agree across every
 	// declaration shape (all 5 import-type forms, merged import type + const,
-	// type/interface, instantiated vs non-instantiated namespaces, CommonJS
-	// exports/module, and implicit arguments).
+	// type/interface, instantiated and type-only namespaces, merged namespace
+	// and enum blocks with and without outer bindings, direct vs nested-arrow
+	// decorators, CommonJS exports/module, and implicit arguments).
 	parityCases := []struct {
 		name       string
 		fileName   tspath.RootedFilePath
@@ -197,23 +214,17 @@ func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 			scriptKind: core.ScriptKindTSX,
 			code: strings.Join([]string{
 				`import type Default from './m';`,
-				`import type { Named } from './m';`,
+				`import type { Card } from './ui';`,
 				`import { type Inline } from './m';`,
 				`import type * as NS from './m';`,
 				`import type Eq = require('./m');`,
 				`const a = <Default />;`,
-				`const b = <Named />;`,
+				`const b = <Card />;`,
 				`const c = <Inline />;`,
 				`const d = <NS.Comp />;`,
 				`const e = <Eq />;`,
 			}, "\n"),
-			want: []string{
-				"'Default' is not defined.",
-				"'Named' is not defined.",
-				"'Inline' is not defined.",
-				"'NS' is not defined.",
-				"'Eq' is not defined.",
-			},
+			want: nil,
 		},
 		{
 			name:       "merged-import-type-and-const",
@@ -229,17 +240,75 @@ func TestJsxNoUndefRefsAndShadowCacheParity(t *testing.T) {
 			code: strings.Join([]string{
 				`type TypeAlias = () => null;`,
 				`interface Iface {}`,
+				`namespace UI { export type T = number; }`,
 				`namespace TypeOnlyNS { export type T = number; }`,
 				`namespace RealNS { export const C = () => null; }`,
 				`const a = <TypeAlias />;`,
 				`const b = <Iface />;`,
-				`const c = <TypeOnlyNS />;`,
-				`const d = <RealNS.C />;`,
+				`const c = <UI.Card />;`,
+				`const d = <TypeOnlyNS />;`,
+				`const e = <RealNS.C />;`,
 			}, "\n"),
 			want: []string{
 				"'TypeAlias' is not defined.",
 				"'Iface' is not defined.",
-				"'TypeOnlyNS' is not defined.",
+			},
+		},
+		{
+			name:       "merged-namespace-sibling-block",
+			fileName:   "/merged-ns.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code: strings.Join([]string{
+				`namespace UI { export const view = <Card />; }`,
+				`namespace UI { export const Card = () => null; }`,
+			}, "\n"),
+			want: []string{"'Card' is not defined."},
+		},
+		{
+			name:       "merged-namespace-outer-fallback",
+			fileName:   "/merged-ns-outer.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code: strings.Join([]string{
+				`const Card = () => null;`,
+				`namespace UI { export const view = <Card />; }`,
+				`namespace UI { export const Card = () => null; }`,
+			}, "\n"),
+			want: nil,
+		},
+		{
+			name:       "merged-enum-sibling-block",
+			fileName:   "/merged-enum.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code: strings.Join([]string{
+				`enum E { X = compute(() => <Card />) }`,
+				`enum E { Card = 1 }`,
+			}, "\n"),
+			want: []string{"'Card' is not defined."},
+		},
+		{
+			name:       "merged-enum-outer-fallback",
+			fileName:   "/merged-enum-outer.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code: strings.Join([]string{
+				`const Card = () => null;`,
+				`enum E { X = compute(() => <Card />) }`,
+				`enum E { Card = 1 }`,
+			}, "\n"),
+			want: nil,
+		},
+		{
+			name:       "decorators-direct-and-nested",
+			fileName:   "/decorators.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code: strings.Join([]string{
+				`class View1 { method(@D(<Button/>) Button: any) {} }`,
+				`const C1 = @D(<App/>) class App {};`,
+				`class View2 { method(@D(() => <Button/>) Button: any) {} }`,
+				`const C2 = @D(() => <App/>) class App {};`,
+			}, "\n"),
+			want: []string{
+				"'Button' is not defined.",
+				"'App' is not defined.",
 			},
 		},
 		{

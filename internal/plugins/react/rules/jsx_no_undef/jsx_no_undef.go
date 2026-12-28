@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	jsxValueMeaning         = ast.SymbolFlagsValue | ast.SymbolFlagsExportValue | ast.SymbolFlagsAlias
-	jsxValueNonAliasMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsExportValue
+	jsxBindingMeaning         = ast.SymbolFlagsValue | ast.SymbolFlagsExportValue | ast.SymbolFlagsNamespace | ast.SymbolFlagsAlias
+	jsxBindingNonAliasMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsExportValue | ast.SymbolFlagsNamespace
 )
 
 //go:embed jsx_no_undef.schema.json
@@ -37,6 +37,7 @@ var JsxNoUndefRule = rule.Rule{
 		// true global scope, so declared globals are invisible to it.
 		checkGlobals := allowGlobals || !ast.IsExternalModule(ctx.SourceFile)
 		var scopes *scope.Manager
+		var shadowCache utils.ScopeManagerShadowCache
 
 		check := func(element *ast.Node) {
 			tagName := reactutil.GetJsxTagName(element)
@@ -69,7 +70,7 @@ var JsxNoUndefRule = rule.Rule{
 			if name == "this" {
 				return
 			}
-			if isDeclaredInFile(&ctx, identNode, name, &scopes) {
+			if isDeclaredInFile(&ctx, identNode, name, &scopes, &shadowCache) {
 				return
 			}
 			if checkGlobals && ctx.Globals.Access(name).IsDeclared() {
@@ -93,33 +94,51 @@ var JsxNoUndefRule = rule.Rule{
 	},
 }
 
-func isDeclaredInFile(ctx *rule.RuleContext, identNode *ast.Node, name string, scopes **scope.Manager) bool {
+func isDeclaredInFile(
+	ctx *rule.RuleContext,
+	identNode *ast.Node,
+	name string,
+	scopes **scope.Manager,
+	shadowCache *utils.ScopeManagerShadowCache,
+) bool {
 	if ctx.Refs != nil {
-		return isRuntimeDeclaredInRefs(ctx, identNode, name)
+		if isDeclaredInRefs(ctx, identNode, name) {
+			return true
+		}
+	} else {
+		if *scopes == nil {
+			*scopes = scopeanalysis.Declarations(*ctx)
+		}
+		if isDeclaredInScopes(*scopes, identNode, name) {
+			return true
+		}
 	}
-	if *scopes == nil {
-		*scopes = scopeanalysis.Declarations(*ctx)
-	}
-	return isRuntimeDeclaredInScopes(*scopes, identNode, name)
+	// Match ESLint scope-manager visibility for JSX directly inside a
+	// parameter decorator or a class expression's own decorator, while
+	// preserving the distinction when a nested function/class introduces a new
+	// scope inside the decorator.
+	return shadowCache.HasEnclosingParameter(identNode, name) ||
+		utils.HasEnclosingClassExpressionName(identNode, name)
 }
 
-func isRuntimeDeclaredInRefs(ctx *rule.RuleContext, identNode *ast.Node, name string) bool {
+func isDeclaredInRefs(ctx *rule.RuleContext, identNode *ast.Node, name string) bool {
 	loc := identNode
 	for loc != nil {
-		sym := ctx.Refs.ResolveNameInFileWithMeaning(loc, name, jsxValueMeaning)
+		sym := ctx.Refs.ResolveNameInFileWithMeaning(loc, name, jsxBindingMeaning)
 		if sym == nil {
 			return false
 		}
-		if hasAuthoredRuntimeDeclaration(sym, identNode, ctx.SourceFile) {
+		if hasAuthoredBindingDeclaration(sym, identNode, ctx.SourceFile) {
 			return true
 		}
 		if sym.Flags()&ast.SymbolFlagsAlias != 0 {
-			// A type-only import or export-merged alias does not declare a
-			// runtime binding; check whether a non-alias runtime binding exists
-			// in this or an outer scope.
-			if outer := ctx.Refs.ResolveNameInFileWithMeaning(loc, name, jsxValueNonAliasMeaning); outer != nil &&
+			// When an alias (such as a sibling-namespace export alias or
+			// non-authored alias) was rejected above, check whether a
+			// non-alias binding exists at the same location before stepping
+			// outward.
+			if outer := ctx.Refs.ResolveNameInFileWithMeaning(loc, name, jsxBindingNonAliasMeaning); outer != nil &&
 				outer != sym &&
-				hasAuthoredRuntimeDeclaration(outer, identNode, ctx.SourceFile) {
+				hasAuthoredBindingDeclaration(outer, identNode, ctx.SourceFile) {
 				return true
 			}
 		}
@@ -134,58 +153,43 @@ func isRuntimeDeclaredInRefs(ctx *rule.RuleContext, identNode *ast.Node, name st
 			loc = fn.Parent
 			continue
 		}
-		break
-	}
-	// Module declarations (`namespace`, `declare global`, `declare module "..."`)
-	// share merged binder exports across sibling blocks. When a sibling block's
-	// declaration was rejected above, resume lookup outward one module
-	// declaration at a time so an intermediate or outer runtime binding is not
-	// hidden.
-	for container := enclosingModuleDeclaration(identNode); container != nil; container = enclosingModuleDeclaration(container.Parent) {
-		if container.Parent == nil {
-			break
+		// Module (`namespace`, `declare global`, `declare module "..."`) and
+		// enum declarations share merged binder exports across sibling blocks.
+		// When a merged symbol only had declarations in sibling blocks, resume
+		// lookup outward past the enclosing module or enum declaration so an
+		// intermediate or outer binding is not hidden.
+		container := enclosingModuleOrEnumDeclaration(loc)
+		if container == nil {
+			return false
 		}
-		outer := ctx.Refs.ResolveNameInFileWithMeaning(container.Parent, name, jsxValueMeaning)
-		if outer == nil {
-			break
-		}
-		if hasAuthoredRuntimeDeclaration(outer, identNode, ctx.SourceFile) {
-			return true
-		}
-		if outer.Flags()&ast.SymbolFlagsAlias != 0 {
-			if nonAlias := ctx.Refs.ResolveNameInFileWithMeaning(container.Parent, name, jsxValueNonAliasMeaning); nonAlias != nil &&
-				nonAlias != outer &&
-				hasAuthoredRuntimeDeclaration(nonAlias, identNode, ctx.SourceFile) {
-				return true
-			}
-		}
+		loc = container.Parent
 	}
 	return false
 }
 
-// hasAuthoredRuntimeDeclaration reports whether sym has at least one authored
-// lexical runtime declaration in sf visible at identNode. Using a strict
-// allowlist excludes type-only declarations/imports, non-instantiated
-// namespaces, export specifiers, JSDoc-synthesized nodes, out-of-scope ambient
-// augmentations, and CommonJS binder-synthesized SourceFile / property
-// assignment entries.
-func hasAuthoredRuntimeDeclaration(sym *ast.Symbol, identNode *ast.Node, sf *ast.SourceFile) bool {
+// hasAuthoredBindingDeclaration reports whether sym has at least one authored
+// lexical declaration in sf visible at identNode. Using an explicit allowlist
+// preserves upstream name-based matching for type-only imports and type-only
+// namespaces while excluding type aliases, interfaces, type parameters, export
+// specifiers, JSDoc-synthesized nodes, sibling merged module/enum blocks, and
+// CommonJS binder-synthesized SourceFile / property assignment entries.
+func hasAuthoredBindingDeclaration(sym *ast.Symbol, identNode *ast.Node, sf *ast.SourceFile) bool {
 	if sym == nil || sf == nil {
 		return false
 	}
 	sourceFileNode := sf.AsNode()
 	for _, decl := range sym.Declarations() {
-		if !isRuntimeDeclarationKind(decl) {
+		if !isBindingDeclarationKind(decl) {
 			continue
 		}
-		if isAuthoredRuntimeDeclInScope(decl, identNode, sourceFileNode) {
+		if isAuthoredDeclInScope(decl, identNode, sourceFileNode) {
 			return true
 		}
 	}
 	return false
 }
 
-func isRuntimeDeclarationKind(decl *ast.Node) bool {
+func isBindingDeclarationKind(decl *ast.Node) bool {
 	if decl == nil || utils.IsJSDocSyntaxNode(decl) {
 		return false
 	}
@@ -198,55 +202,50 @@ func isRuntimeDeclarationKind(decl *ast.Node) bool {
 		ast.KindClassDeclaration,
 		ast.KindClassExpression,
 		ast.KindEnumDeclaration,
-		ast.KindEnumMember:
-		return true
-	case ast.KindModuleDeclaration:
-		if isAmbientAugmentation(decl) || utils.IsQualifiedNamespaceSegment(decl) {
-			return false
-		}
-		return isInstantiatedModuleDecl(decl)
-	case ast.KindImportClause,
+		ast.KindEnumMember,
+		ast.KindImportClause,
 		ast.KindImportSpecifier,
 		ast.KindNamespaceImport,
 		ast.KindImportEqualsDeclaration:
-		return !ast.IsTypeOnlyImportDeclaration(decl)
+		return true
+	case ast.KindModuleDeclaration:
+		if ast.IsGlobalScopeAugmentation(decl) || utils.IsQualifiedNamespaceSegment(decl) {
+			return false
+		}
+		name := decl.Name()
+		return name != nil && name.Kind == ast.KindIdentifier
 	default:
 		return false
 	}
 }
 
-func isInstantiatedModuleDecl(decl *ast.Node) bool {
-	if sym := decl.Symbol(); sym != nil {
-		switch sym.Flags() & ast.SymbolFlagsModule {
-		case ast.SymbolFlagsNamespaceModule:
-			return false
-		case ast.SymbolFlagsValueModule:
-			return true
-		}
-	}
-	return ast.IsInstantiatedModule(decl, true)
-}
-
-func isAmbientAugmentation(node *ast.Node) bool {
-	return node != nil && node.Kind == ast.KindModuleDeclaration &&
-		(ast.IsGlobalScopeAugmentation(node) || ast.IsExternalModuleAugmentation(node))
-}
-
-func enclosingModuleDeclaration(node *ast.Node) *ast.Node {
+func enclosingModuleOrEnumDeclaration(node *ast.Node) *ast.Node {
 	for current := node; current != nil; current = current.Parent {
-		if current.Kind == ast.KindModuleDeclaration {
+		if current.Kind == ast.KindModuleDeclaration || current.Kind == ast.KindEnumDeclaration {
 			return current
 		}
 	}
 	return nil
 }
 
-func isAuthoredRuntimeDeclInScope(decl, identNode, sourceFileNode *ast.Node) bool {
-	for current := decl; current != nil; current = current.Parent {
+func isAuthoredDeclInScope(decl, identNode, sourceFileNode *ast.Node) bool {
+	if decl.Flags&ast.NodeFlagsReparsed != 0 {
+		return false
+	}
+	if decl.Kind == ast.KindModuleDeclaration {
+		if block := utils.LexicalBlockOfNamespace(decl); block != nil && !ast.IsNodeDescendantOf(identNode, block) {
+			return false
+		}
+	}
+	for current := decl.Parent; current != nil; current = current.Parent {
 		if current.Flags&ast.NodeFlagsReparsed != 0 {
 			return false
 		}
-		if isAmbientAugmentation(current) && !ast.IsNodeDescendantOf(identNode, current) {
+		// Declarations inside a module/namespace/augmentation or enum block
+		// are only visible inside that same declaring block, not in sibling
+		// merged blocks.
+		if (current.Kind == ast.KindModuleDeclaration || current.Kind == ast.KindEnumDeclaration) &&
+			!ast.IsNodeDescendantOf(identNode, current) {
 			return false
 		}
 		if current == sourceFileNode {
@@ -285,7 +284,7 @@ func enclosingNonArrowFunction(node *ast.Node) *ast.Node {
 	return nil
 }
 
-func isRuntimeDeclaredInScopes(scopes *scope.Manager, identNode *ast.Node, name string) bool {
+func isDeclaredInScopes(scopes *scope.Manager, identNode *ast.Node, name string) bool {
 	if scopes == nil || identNode == nil {
 		return false
 	}
@@ -308,27 +307,10 @@ func isRuntimeDeclaredInScopes(scopes *scope.Manager, identNode *ast.Node, name 
 			if bodyPos >= 0 && (decl.ID == nil || decl.ID.Pos() >= bodyPos) {
 				continue
 			}
-			if isRuntimeScopeVar(decl) {
+			if decl.Kind.DeclaresValue() {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func isRuntimeScopeVar(decl *scope.Variable) bool {
-	if !decl.Kind.DeclaresValue() {
-		return false
-	}
-	switch decl.Kind {
-	case scope.DefImport:
-		if decl.IsTypeOnlyImport {
-			return false
-		}
-		return decl.DefNode == nil || !ast.IsTypeOnlyImportDeclaration(decl.DefNode)
-	case scope.DefNamespaceName:
-		return decl.DefNode != nil && decl.DefNode.Kind == ast.KindModuleDeclaration && isInstantiatedModuleDecl(decl.DefNode)
-	default:
-		return true
-	}
 }
