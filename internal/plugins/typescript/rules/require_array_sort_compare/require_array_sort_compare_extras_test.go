@@ -125,6 +125,38 @@ declare const values: readonly Key[]; values.toSorted();`},
 				})
 			}
 
+			// Computed ElementAccessExpression calls must still go through the full
+			// Checker_getAccessedPropertyName path (string literals, const keys, enums).
+			valid = append(valid,
+				rule_tester.ValidTestCase{Code: fmt.Sprintf(`declare const values: string[]; values['%s']();`, method)},
+				rule_tester.ValidTestCase{Code: fmt.Sprintf(`declare const values: number[]; values['%s']((a, b) => a - b);`, method)},
+				rule_tester.ValidTestCase{Code: `declare const values: number[]; values.pop(); values.reverse();`},
+				rule_tester.ValidTestCase{Code: `class C { #sort() {} run() { this.#sort(); } }`},
+			)
+			invalid = append(invalid,
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`declare const values: number[]; values['%s']();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`declare const values: number[]; values?.['%s']();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`const key = '%s'; declare const values: number[]; values[key]();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:   fmt.Sprintf(`enum Method { Name = '%s' } declare const values: number[]; values[Method.Name]();`, method),
+					Errors: errors,
+				},
+				rule_tester.InvalidTestCase{
+					Code:    fmt.Sprintf(`declare const values: string[]; values['%s']();`, method),
+					Options: map[string]any{"ignoreStringArrays": false},
+					Errors:  errors,
+				},
+			)
+
 			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &RequireArraySortCompareRule, valid, invalid)
 		})
 	}

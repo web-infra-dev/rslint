@@ -214,6 +214,93 @@ class C {
   }
 }
     `},
+		// ---- Cycle panic regression: self-referencing merged namespace/import alias ----
+		// `import X = X` merged with `namespace X` leaves SymbolFlagsAlias set
+		// alongside SymbolFlagsValueModule, so tsgo's resolveAlias returns X
+		// itself instead of unknownSymbol. Accessing X.a from another namespace
+		// must terminate cleanly without stack-overflowing symbolIsNamespaceInScope.
+		{Code: `
+import X = X;
+namespace X {
+  export const a = 1;
+}
+namespace Outer {
+  export const b = X.a;
+}
+    `},
+		// ---- Cycle panic regression: mutually cyclic merged namespace/import aliases ----
+		// Two-hop alias cycle X -> Y -> X merged with namespaces must not
+		// infinite-recurse in symbolIsNamespaceInScope.
+		{Code: `
+import X = Y;
+namespace X {
+  export const a = 1;
+}
+import Y = X;
+namespace Y {
+  export const b = 2;
+}
+namespace Outer {
+  export const c = X.a;
+  export type T = Y.NonExistent;
+}
+    `},
+		// ---- Cycle panic regression: 3-hop cyclic merged namespace/import aliases ----
+		{Code: `
+import A = B;
+namespace A {
+  export const v = 1;
+}
+import B = C;
+namespace B {
+  export const v = 2;
+}
+import C = A;
+namespace C {
+  export const v = 3;
+}
+namespace Outer {
+  export const out = A.v;
+}
+    `},
+		// ---- Cycle panic regression: self-importing merged namespace alias ----
+		{
+			FileName: "cyclic-alias.ts",
+			Code: `
+import { Foo } from './cyclic-alias';
+export namespace Foo {
+  export const a = 1;
+}
+namespace Outer {
+  export const b = Foo.a;
+}
+    `,
+		},
+		// ---- Cycle panic regression: cross-namespace merged alias cycle ----
+		{Code: `
+namespace A {
+  export namespace X {
+    export type T = 1;
+  }
+  export import X = B.Y;
+}
+namespace B {
+  export namespace Y {
+    export type T = 2;
+  }
+  export import Y = A.X;
+}
+namespace Outer {
+  export type c = A.X.T;
+}
+    `},
+		// ---- Fast-path verification: accesses outside any namespace/enum ----
+		{Code: `
+interface Box { value: { inner: number } }
+declare const box: Box;
+export const out = box.value.inner;
+export type T = typeof box.value.inner;
+    `},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Locks in upstream visitNamespaceAccess() arm 1: currentFailedNamespaceExpression guard ----
 		// Triple-nested QualifiedName chain `A.B.C.D` inside the C namespace

@@ -39,10 +39,12 @@ func (m *member) isUsed() bool {
 
 // classScope is the per-class collection of tracked members.
 type classScope struct {
-	node      *ast.Node
-	className string // "" for anonymous class expressions
-	instance  map[memberKey]*member
-	static    map[memberKey]*member
+	node              *ast.Node
+	className         string // "" for anonymous class expressions
+	hasPrivate        bool   // true when the class declares at least one private or `#` member
+	hasPrivateKeyword bool   // true when the class declares at least one `private` keyword member
+	instance          map[memberKey]*member
+	static            map[memberKey]*member
 }
 
 // thisScope tracks how `this` resolves at each level of the AST walk.
@@ -78,28 +80,24 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		root := &thisScope{}
 		stack := []*thisScope{root}
 		var classes []*classScope
+		// privateClassStack tracks enclosing classes currently on `stack` that
+		// declare at least one private or `#`-private member, letting member
+		// access listeners bail immediately when no enclosing class can match.
+		var privateClassStack []*classScope
 
 		// aliasBySymbol keys `const X = this` style aliases by the variable's
-		// symbol identity. Symbol equality intrinsically handles shadowing
-		// and cross-scope visibility — no per-scope frames or name pushes
-		// needed. Populated by recordAlias when an init `= this` is seen
-		// during the walk.
-		aliasBySymbol := map[*ast.Symbol]*thisAlias{}
-
-		// writtenSymbols holds every variable symbol that appears in a
-		// non-initializer write position anywhere in the file (collected
-		// during the walk via utils.IsWriteReference). At EndOfFile we use
-		// this to retroactively invalidate alias-mediated accesses whose
-		// variable was reassigned — covers BOTH write-before-read and
-		// read-before-write orderings, mirroring upstream's
-		// `variable.references.some(ref => ref.isWrite() && !ref.init)`.
-		writtenSymbols := map[*ast.Symbol]bool{}
+		// raw binder symbol identity (matching ctx.Refs). Symbol equality
+		// intrinsically handles shadowing and cross-scope visibility — no
+		// per-scope frames or name pushes needed. Populated lazily by
+		// recordAlias when an init `= this` is seen during the walk.
+		var aliasBySymbol map[*ast.Symbol]*thisAlias
 
 		// pendingAliasAccess records each `member.readCount++` /
 		// `writeCount++` that was attributed via an alias, so we can roll
-		// it back at EndOfFile if the alias turns out to have been
-		// reassigned. Direct (`this.X` / `Foo.X`) and typed-binding
-		// (`thing: Foo`) accesses count immediately and are never deferred.
+		// it back at EndOfFile if ctx.Refs.References shows the alias variable
+		// was reassigned anywhere in the file. Direct (`this.X` / `Foo.X`)
+		// and typed-binding (`thing: Foo`) accesses count immediately and are
+		// never deferred.
 		type pendingAliasAccess struct {
 			m       *member
 			aliasOf *ast.Symbol
@@ -111,13 +109,12 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 
 		// lookupAliasFor returns the alias info for `node` (a receiver
 		// Identifier), plus the alias variable's symbol so the caller can
-		// register the access for deferred validation. Symbol-keyed
-		// resolution requires TypeChecker; if absent, no aliases resolve.
+		// register the access for deferred validation.
 		lookupAliasFor := func(node *ast.Node) (*thisAlias, *ast.Symbol) {
-			if ctx.TypeChecker == nil {
+			if len(aliasBySymbol) == 0 || ctx.Refs == nil {
 				return nil, nil
 			}
-			sym := utils.GetReferenceSymbol(node, ctx.TypeChecker)
+			sym := ctx.Refs.ResolveInFile(node)
 			if sym == nil {
 				return nil, nil
 			}
@@ -125,6 +122,27 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 				return a, sym
 			}
 			return nil, nil
+		}
+
+		// hasTrackedPrivateKeywordMember reports whether any enclosing class
+		// with private members currently has a `private`-keyword member named
+		// `name`, allowing PropertyAccessExpression / ElementAccessExpression
+		// listeners to skip resolveAccessOwner (and TypeChecker lookups) for
+		// unrelated property accesses like `console.log` or `arr.length`.
+		hasTrackedPrivateKeywordMember := func(name string) bool {
+			k := publicKey(name)
+			for _, cs := range privateClassStack {
+				if !cs.hasPrivateKeyword {
+					continue
+				}
+				if m := cs.instance[k]; m != nil && m.isPrivate {
+					return true
+				}
+				if m := cs.static[k]; m != nil && m.isPrivate {
+					return true
+				}
+			}
+			return false
 		}
 
 		// ---------- member collection ----------
@@ -173,6 +191,10 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		}
 
 		collectMembers := func(cs *classScope, classNode *ast.Node) {
+			if !classHasPrivateMembers(classNode) {
+				return
+			}
+			cs.hasPrivate = true
 			for _, m := range classNode.Members() {
 				switch m.Kind {
 				case ast.KindConstructor:
@@ -193,6 +215,12 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 						}
 						flags := ast.GetCombinedModifierFlags(param)
 						mem.isPrivate = flags&ast.ModifierFlagsPrivate != 0
+						if mem.isPrivate {
+							cs.hasPrivateKeyword = true
+						}
+						if cs.instance == nil {
+							cs.instance = map[memberKey]*member{}
+						}
 						cs.instance[mem.key] = mem
 					}
 				case ast.KindPropertyDeclaration,
@@ -206,6 +234,9 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 					flags := ast.GetCombinedModifierFlags(m)
 					mem.isPrivate = flags&ast.ModifierFlagsPrivate != 0
 					mem.isStatic = flags&ast.ModifierFlagsStatic != 0
+					if mem.isPrivate {
+						cs.hasPrivateKeyword = true
+					}
 					switch m.Kind {
 					case ast.KindGetAccessor, ast.KindSetAccessor:
 						mem.isAccessor = true
@@ -215,8 +246,14 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 						}
 					}
 					if mem.isStatic {
+						if cs.static == nil {
+							cs.static = map[memberKey]*member{}
+						}
 						cs.static[mem.key] = mem
 					} else {
+						if cs.instance == nil {
+							cs.instance = map[memberKey]*member{}
+						}
 						cs.instance[mem.key] = mem
 					}
 				}
@@ -345,13 +382,19 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		// context. Used for `const {a} = this`, `({a} = this)`, and
 		// `((({a} = this)) => …)` shapes.
 		handleThisDestructuring := func(pattern *ast.Node) {
+			if len(privateClassStack) == 0 {
+				return
+			}
 			scope := current()
-			if scope.thisContext == nil {
+			if scope.thisContext == nil || !scope.thisContext.hasPrivateKeyword {
 				return
 			}
 			members := scope.thisContext.instance
 			if scope.isStatic {
 				members = scope.thisContext.static
+			}
+			if len(members) == 0 {
+				return
 			}
 			eachDestructuredKey(pattern, func(name string) {
 				if m, ok := members[publicKey(name)]; ok {
@@ -364,9 +407,7 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 
 		pushClassScope := func(node *ast.Node) {
 			cs := &classScope{
-				node:     node,
-				instance: map[memberKey]*member{},
-				static:   map[memberKey]*member{},
+				node: node,
 			}
 			if name := node.Name(); name != nil && name.Kind == ast.KindIdentifier {
 				cs.className = name.AsIdentifier().Text
@@ -379,7 +420,18 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 				isStatic:    false,
 			}
 			stack = append(stack, ts)
-			classes = append(classes, cs)
+			if cs.hasPrivate {
+				classes = append(classes, cs)
+				privateClassStack = append(privateClassStack, cs)
+			}
+		}
+
+		popClassScope := func(_ *ast.Node) {
+			top := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if top.owningClass != nil && top.owningClass.hasPrivate {
+				privateClassStack = privateClassStack[:len(privateClassStack)-1]
+			}
 		}
 
 		pushMemberScope := func(_ *ast.Node, isStatic bool) {
@@ -426,6 +478,9 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		// ---------- alias tracking ----------
 
 		recordAlias := func(name *ast.Node, init *ast.Node) {
+			if len(privateClassStack) == 0 || ctx.Refs == nil {
+				return
+			}
 			if name == nil || init == nil || name.Kind != ast.KindIdentifier {
 				return
 			}
@@ -433,20 +488,23 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 				return
 			}
 			scope := current()
+			// Record `this` aliases even when the innermost class has no
+			// `private` keyword members as long as an enclosing class tracks
+			// private members (checked via `privateClassStack` above). Skipping
+			// it would let receiver resolution fall back to a shadowed local
+			// type annotation that shares an outer class's name.
 			if scope.thisContext == nil {
 				return
 			}
-			// Symbol-keyed so shadowing and cross-scope distinctions fall
-			// out for free. Requires TypeChecker; without it we can't
-			// register the alias (the rule's `private` / parameter-property
-			// surfaces are TS-only, so a TypeChecker is virtually always
-			// present in real use).
-			if ctx.TypeChecker == nil {
-				return
-			}
-			sym := utils.GetReferenceSymbol(name, ctx.TypeChecker)
+			// Symbol-keyed using raw binder symbols so shadowing and cross-scope
+			// distinctions fall out for free and ctx.Refs.References can check
+			// reassignments lazily at EndOfFile without a global Identifier listener.
+			sym := utils.BindingNameSymbol(name)
 			if sym == nil {
 				return
+			}
+			if aliasBySymbol == nil {
+				aliasBySymbol = map[*ast.Symbol]*thisAlias{}
 			}
 			aliasBySymbol[sym] = &thisAlias{
 				class:    scope.thisContext,
@@ -460,6 +518,9 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		var handlePropAccess func(node *ast.Node)
 		var handleElemAccess func(node *ast.Node)
 		handlePropAccess = func(node *ast.Node) {
+			if len(privateClassStack) == 0 {
+				return
+			}
 			pa := node.AsPropertyAccessExpression()
 			if pa == nil {
 				return
@@ -475,6 +536,10 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 			if keyNode.Kind != ast.KindIdentifier {
 				return
 			}
+			propName := keyNode.AsIdentifier().Text
+			if !hasTrackedPrivateKeywordMember(propName) {
+				return
+			}
 			cls, isStatic, aliasSym := resolveAccessOwner(pa.Expression)
 			if cls == nil {
 				return
@@ -483,17 +548,23 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 			if isStatic {
 				members = cls.static
 			}
-			if m, ok := members[publicKey(keyNode.AsIdentifier().Text)]; ok {
+			if m, ok := members[publicKey(propName)]; ok {
 				count(node, m, aliasSym)
 			}
 		}
 		handleElemAccess = func(node *ast.Node) {
+			if len(privateClassStack) == 0 {
+				return
+			}
 			ea := node.AsElementAccessExpression()
 			if ea == nil || ea.ArgumentExpression == nil {
 				return
 			}
 			name, ok := utils.GetStaticExpressionValue(ast.SkipParentheses(ea.ArgumentExpression))
 			if !ok {
+				return
+			}
+			if !hasTrackedPrivateKeywordMember(name) {
 				return
 			}
 			cls, isStatic, aliasSym := resolveAccessOwner(ea.Expression)
@@ -512,9 +583,9 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 		return rule.RuleListeners{
 			// Class scopes.
 			ast.KindClassDeclaration:                      pushClassScope,
-			rule.ListenerOnExit(ast.KindClassDeclaration): popScope,
+			rule.ListenerOnExit(ast.KindClassDeclaration): popClassScope,
 			ast.KindClassExpression:                       pushClassScope,
-			rule.ListenerOnExit(ast.KindClassExpression):  popScope,
+			rule.ListenerOnExit(ast.KindClassExpression):  popClassScope,
 
 			// Class-member function-likes inherit `this` from the class.
 			ast.KindMethodDeclaration: func(node *ast.Node) {
@@ -584,26 +655,10 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 				}
 			},
 
-			// Universal write tracker. utils.IsWriteReference covers every
-			// assignment / compound-op / update / destructuring shape, so a
-			// single Identifier listener captures all non-init writes to a
-			// variable — exactly what upstream's
-			// `variable.references.some(ref => ref.isWrite() && !ref.init)`
-			// gives via the scope manager. The symbol is the one shared
-			// across all references; symbol identity disambiguates shadows.
-			ast.KindIdentifier: func(node *ast.Node) {
-				if ctx.TypeChecker == nil {
-					return
-				}
-				if !utils.IsWriteReference(node) {
-					return
-				}
-				if sym := utils.GetReferenceSymbol(node, ctx.TypeChecker); sym != nil {
-					writtenSymbols[sym] = true
-				}
-			},
-
 			ast.KindBinaryExpression: func(node *ast.Node) {
+				if len(privateClassStack) == 0 {
+					return
+				}
 				be := node.AsBinaryExpression()
 				if be == nil || be.OperatorToken == nil {
 					return
@@ -625,21 +680,34 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 			// counted before we report.
 			ast.KindEndOfFile: func(_ *ast.Node) {
 				// Roll back every alias-mediated count whose underlying
-				// variable was reassigned anywhere in the file. This is the
-				// single-pass equivalent of upstream's eager
-				// `variable.references.some(ref => ref.isWrite() && !ref.init)`
-				// bailout: by the time we hit EndOfFile both the deferred
-				// accesses and the writtenSymbols set are complete, so the
-				// reconciliation is order-independent — read-before-write
-				// and write-before-read collapse to the same outcome.
-				for _, p := range pendingAliasAccesses {
-					if !writtenSymbols[p.aliasOf] {
-						continue
-					}
-					if p.isWrite {
-						p.m.writeCount--
-					} else {
-						p.m.readCount--
+				// variable was reassigned anywhere in the file. Instead of
+				// tracking every write identifier globally across the AST,
+				// query ctx.Refs.References lazily only for alias symbols
+				// that actually mediated a member access.
+				if len(pendingAliasAccesses) > 0 && ctx.Refs != nil {
+					var reassigned map[*ast.Symbol]bool
+					for _, p := range pendingAliasAccesses {
+						isWritten, checked := reassigned[p.aliasOf]
+						if !checked {
+							for _, ref := range ctx.Refs.References(p.aliasOf) {
+								if utils.IsWriteReference(ref) {
+									isWritten = true
+									break
+								}
+							}
+							if reassigned == nil {
+								reassigned = make(map[*ast.Symbol]bool, 4)
+							}
+							reassigned[p.aliasOf] = isWritten
+						}
+						if !isWritten {
+							continue
+						}
+						if p.isWrite {
+							p.m.writeCount--
+						} else {
+							p.m.readCount--
+						}
 					}
 				}
 				for _, cs := range classes {
@@ -677,7 +745,45 @@ func handlePrivateRef(node *ast.Node, key *ast.Node, scope *thisScope, count fun
 	}
 }
 
+// classHasPrivateMembers performs an allocation-free scan of a class's direct
+// members and constructor parameter properties to decide whether per-class
+// member maps need to be allocated.
+func classHasPrivateMembers(classNode *ast.Node) bool {
+	for _, m := range classNode.Members() {
+		switch m.Kind {
+		case ast.KindConstructor:
+			ctor := m.AsConstructorDeclaration()
+			if ctor == nil || ctor.Parameters == nil {
+				continue
+			}
+			for _, param := range ctor.Parameters.Nodes {
+				if param.Kind != ast.KindParameter || !ast.IsParameterPropertyDeclaration(param, m) {
+					continue
+				}
+				if ast.GetCombinedModifierFlags(param)&ast.ModifierFlagsPrivate != 0 {
+					return true
+				}
+			}
+		case ast.KindPropertyDeclaration,
+			ast.KindMethodDeclaration,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor:
+			name := m.Name()
+			if name != nil && name.Kind == ast.KindPrivateIdentifier {
+				return true
+			}
+			if ast.GetCombinedModifierFlags(m)&ast.ModifierFlagsPrivate != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func reportUnused(ctx rule.RuleContext, members map[memberKey]*member) {
+	if len(members) == 0 {
+		return
+	}
 	// Collect and sort by source position so diagnostics emerge in a
 	// stable, top-to-bottom order. Go's map iteration is randomized, which
 	// would otherwise flip the reported line ordering between runs.

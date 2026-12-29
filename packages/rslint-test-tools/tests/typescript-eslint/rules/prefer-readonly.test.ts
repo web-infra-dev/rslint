@@ -988,7 +988,7 @@ class Foo {
       ],
       output: `
         class TestIncorrectlyModifiableDelayed {
-          readonly #incorrectlyModifiableDelayed = 7;
+          readonly #incorrectlyModifiableDelayed: number = 7;
 
           public constructor() {
             this.#incorrectlyModifiableDelayed = 7;
@@ -2880,7 +2880,7 @@ function ClassWithName<TBase extends new (...args: any[]) => {}>(Base: TBase) {
           const Foo = 10;
 
           class Test {
-            private readonly prop = bar;
+            private readonly prop: Foo = bar;
 
             constructor() {
               this.prop = bar;
@@ -2922,26 +2922,7 @@ function ClassWithName<TBase extends new (...args: any[]) => {}>(Base: TBase) {
           messageId: 'preferReadonly',
         },
       ],
-      output: `
-        enum Foo {
-          Bar,
-          Bazz,
-        }
-
-        const bar = Foo.Bar;
-
-        function wrapper() {
-          type Foo = 10;
-
-          class Test {
-            private readonly prop = bar;
-
-            constructor() {
-              this.prop = bar;
-            }
-          }
-        }
-      `,
+      output: null,
     },
     {
       code: `
@@ -2976,26 +2957,7 @@ function ClassWithName<TBase extends new (...args: any[]) => {}>(Base: TBase) {
           messageId: 'preferReadonly',
         },
       ],
-      output: `
-        const Bar = (function () {
-          enum Foo {
-            Bar,
-            Bazz,
-          }
-
-          return Foo;
-        })();
-
-        const bar = Bar.Bar;
-
-        class Test {
-          private readonly prop = bar;
-
-          constructor() {
-            this.prop = bar;
-          }
-        }
-      `,
+      output: null,
     },
     {
       code: `

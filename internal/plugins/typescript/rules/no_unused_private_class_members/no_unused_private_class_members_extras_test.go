@@ -757,7 +757,56 @@ class C {
   }
 }
     `},
-
+		// ---- Locks in ctx.Refs alias tracking: shorthand object literal value
+		// `{ self }` is a READ, NOT a destructuring assignment, so `self` is
+		// not invalidated. ----
+		{Code: `
+class C {
+  private prop = 1;
+  method() {
+    let self = this;
+    const wrapped = { self };
+    void wrapped;
+    return self.prop;
+  }
+}
+    `},
+		// ---- Locks in ctx.Refs alias tracking for static methods ----
+		{Code: `
+class C {
+  private static prop = 1;
+  static method() {
+    const self = this;
+    return self.prop;
+  }
+}
+    `},
+		// ---- Locks in lazy per-class maps + privateClassStack across nested
+		// public-only inner class accessing outer class's private member. ----
+		{Code: `
+class Outer {
+  private prop = 1;
+  method() {
+    class PublicInner {
+      public x = 2;
+      read(o: Outer) {
+        return this.x + o.prop;
+      }
+    }
+    return PublicInner;
+  }
+}
+    `},
+		// ---- Locks in hash-only class (no `private` keyword) with unrelated
+		// property accesses. ----
+		{Code: `
+class HashOnly {
+  #secret = 1;
+  method(other: { a: number; b: number }) {
+    return other.a + other.b + this.#secret;
+  }
+}
+    `},
 	}, []rule_tester.InvalidTestCase{
 		// ---- Locks in member-collection: overloaded method signatures —
 		// only the implementation body matters, all overloads share one
@@ -1438,6 +1487,126 @@ class C {
 				// access on `prop` survives the symbol-shadowing test, but
 				// `inner` was never accessed.
 				{MessageId: "unusedPrivateClassMember", Line: 4, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on shorthand object destructuring
+		// assignment `({ self } = ...)` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    ({ self } = { self: other });
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on renamed object destructuring
+		// assignment `({ a: self } = ...)` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    ({ a: self } = { a: other });
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on array destructuring with default
+		// `[self = other] = []` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    const r = self.prop;
+    [self = other] = [];
+    return r;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on direct `let self = this` followed
+		// by logical compound assignment `self ??= other` ----
+		{
+			Code: `
+class C {
+  private prop = 1;
+  method(other: C) {
+    let self = this;
+    self ??= other;
+    return self.prop;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
+			},
+		},
+
+		// ---- Locks ctx.Refs invalidation on static `let self = this`
+		// reassigned before/after access ----
+		{
+			Code: `
+class C {
+  private static prop = 1;
+  static method(other: typeof C) {
+    let self = this;
+    const v = self.prop;
+    self = other;
+    return v;
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 18},
+			},
+		},
+
+		// ---- Locks `this` alias tracking inside a public-only inner class
+		// when an enclosing class tracks private members: recording `self = this`
+		// prevents receiver resolution from falling back to a shadowed local
+		// type alias with the outer class's name. ----
+		{
+			Code: `
+class Outer {
+  private value = 1;
+
+  make() {
+    type Outer = { value: number };
+    return class Inner {
+      value = 2;
+      read() {
+        const self: Outer = this;
+        return self.value;
+      }
+    };
+  }
+}
+      `,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unusedPrivateClassMember", Line: 3, Column: 11},
 			},
 		},
 	})

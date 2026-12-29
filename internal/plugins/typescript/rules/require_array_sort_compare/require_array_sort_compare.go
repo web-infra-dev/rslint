@@ -42,21 +42,38 @@ var RequireArraySortCompareRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if ctx.TypeChecker == nil {
+			return rule.RuleListeners{}
+		}
 		opts := parseOptions(options)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				expr := node.AsCallExpression()
-				if len(expr.Arguments.Nodes) != 0 {
+				if expr == nil || (expr.Arguments != nil && len(expr.Arguments.Nodes) != 0) {
 					return
 				}
 				callee := expr.Expression
-
-				if !ast.IsAccessExpression(callee) {
+				if callee == nil {
 					return
 				}
 
-				if propertyName, found := checker.Checker_getAccessedPropertyName(ctx.TypeChecker, callee); !found || (propertyName != "sort" && propertyName != "toSorted") {
+				switch callee.Kind {
+				case ast.KindPropertyAccessExpression:
+					name := callee.AsPropertyAccessExpression().Name()
+					if name == nil || name.Kind != ast.KindIdentifier {
+						return
+					}
+					propertyName := name.AsIdentifier().Text
+					if propertyName != "sort" && propertyName != "toSorted" {
+						return
+					}
+				case ast.KindElementAccessExpression:
+					propertyName, found := checker.Checker_getAccessedPropertyName(ctx.TypeChecker, callee)
+					if !found || (propertyName != "sort" && propertyName != "toSorted") {
+						return
+					}
+				default:
 					return
 				}
 

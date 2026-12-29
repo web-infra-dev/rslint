@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -56,7 +57,9 @@ const (
 
 type classScope struct {
 	checker                                    *checker.Checker
+	classNode                                  *ast.Node
 	classType                                  *checker.Type
+	classTypeResolved                          bool
 	onlyInlineLambdas                          bool
 	constructorScopeDepth                      int
 	memberVariableModifications                *utils.Set[string]
@@ -66,36 +69,53 @@ type classScope struct {
 	privateModifiableStatics                   map[string]*ast.Node
 }
 
-func newClassScope(ch *checker.Checker, classNode *ast.Node, onlyInlineLambdas bool) *classScope {
-	classType := ch.GetTypeAtLocation(classNode)
-	if classType != nil && utils.IsIntersectionType(classType) {
-		parts := utils.IntersectionTypeParts(classType)
-		if len(parts) > 0 {
-			classType = parts[0]
-		}
-	}
-
-	cs := &classScope{
-		checker:                     ch,
-		classType:                   classType,
-		onlyInlineLambdas:           onlyInlineLambdas,
-		constructorScopeDepth:       outsideConstructor,
-		memberVariableModifications: utils.NewSetWithSizeHint[string](4),
-		memberVariableWithConstructorModifications: utils.NewSetWithSizeHint[string](4),
-		staticVariableModifications:                utils.NewSetWithSizeHint[string](4),
-		privateModifiableMembers:                   make(map[string]*ast.Node),
-		privateModifiableStatics:                   make(map[string]*ast.Node),
-	}
-
-	// Scan class members for property declarations
-	members := classNode.Members()
-	for _, member := range members {
+func (cs *classScope) scanClassMembers(classNode *ast.Node) {
+	// Scan class members for property declarations and constructor parameter
+	// properties upfront so member-name gating sees parameter properties even
+	// when a method precedes the constructor in source order, and classes with
+	// zero modifiable private members allocate no maps or type lookups.
+	for _, member := range classNode.Members() {
 		if ast.IsPropertyDeclaration(member) {
 			cs.addDeclaredVariable(member)
+		} else if ast.IsConstructorDeclaration(member) {
+			funcData := member.FunctionLikeData()
+			if funcData != nil && funcData.Parameters != nil {
+				for _, param := range funcData.Parameters.Nodes {
+					if ast.GetCombinedModifierFlags(param)&ast.ModifierFlagsPrivate != 0 {
+						cs.addDeclaredVariable(param)
+					}
+				}
+			}
 		}
 	}
+}
 
-	return cs
+func (cs *classScope) hasModifiableMembers() bool {
+	return len(cs.privateModifiableMembers) > 0 || len(cs.privateModifiableStatics) > 0
+}
+
+func (cs *classScope) needsModificationCheck(name string) bool {
+	if cs.privateModifiableMembers[name] != nil &&
+		(cs.memberVariableModifications == nil || !cs.memberVariableModifications.Has(name)) {
+		return true
+	}
+	return cs.privateModifiableStatics[name] != nil &&
+		(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name))
+}
+
+func (cs *classScope) getClassType() *checker.Type {
+	if !cs.classTypeResolved {
+		cs.classTypeResolved = true
+		classType := cs.checker.GetTypeAtLocation(cs.classNode)
+		if classType != nil && utils.IsIntersectionType(classType) {
+			parts := utils.IntersectionTypeParts(classType)
+			if len(parts) > 0 {
+				classType = parts[0]
+			}
+		}
+		cs.classType = classType
+	}
+	return cs.classType
 }
 
 func (cs *classScope) addDeclaredVariable(node *ast.Node) {
@@ -139,47 +159,161 @@ func (cs *classScope) addDeclaredVariable(node *ast.Node) {
 	}
 
 	if flags&ast.ModifierFlagsStatic != 0 {
+		if cs.privateModifiableStatics == nil {
+			cs.privateModifiableStatics = make(map[string]*ast.Node)
+		}
 		cs.privateModifiableStatics[name] = node
 	} else {
+		if cs.privateModifiableMembers == nil {
+			cs.privateModifiableMembers = make(map[string]*ast.Node)
+		}
 		cs.privateModifiableMembers[name] = node
 	}
 }
 
-func (cs *classScope) addVariableModification(node *ast.Node) {
-	// node is a PropertyAccessExpression
-	propAccess := node.AsPropertyAccessExpression()
+func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpression, name string) {
 	modifierType := cs.checker.GetTypeAtLocation(propAccess.Expression)
 
 	relation := cs.getTypeToClassRelation(modifierType)
 
-	name := propAccess.Name().Text()
-
 	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
-		cs.memberVariableWithConstructorModifications.Add(name)
-		return
+		isDirectThis := propAccess.Expression != nil && propAccess.Expression.Kind == ast.KindThisKeyword
+		isDelete := propAccess.AsNode().Parent != nil && propAccess.AsNode().Parent.Kind == ast.KindDeleteExpression
+		if !isDelete && (isDirectThis || !typeContainsNonThisTypeParameter(modifierType)) {
+			if cs.memberVariableWithConstructorModifications == nil {
+				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableWithConstructorModifications.Add(name)
+			if !isDirectThis &&
+				cs.privateModifiableStatics[name] != nil &&
+				(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name)) {
+				cs.addVariableModificationByPropertySymbol(propAccess, name, false, true)
+			}
+			return
+		}
 	}
 
 	if relation == relationInstance || relation == relationClassAndInstance {
+		if cs.memberVariableModifications == nil {
+			cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+		}
 		cs.memberVariableModifications.Add(name)
 	}
 	if relation == relationClass || relation == relationClassAndInstance {
+		if cs.staticVariableModifications == nil {
+			cs.staticVariableModifications = utils.NewSetWithSizeHint[string](4)
+		}
+		cs.staticVariableModifications.Add(name)
+	}
+
+	needsInstance := relation != relationInstance &&
+		relation != relationClassAndInstance &&
+		cs.privateModifiableMembers[name] != nil &&
+		(cs.memberVariableModifications == nil || !cs.memberVariableModifications.Has(name))
+	needsStatic := relation != relationClass &&
+		relation != relationClassAndInstance &&
+		cs.privateModifiableStatics[name] != nil &&
+		(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name))
+	if needsInstance || needsStatic {
+		cs.addVariableModificationByPropertySymbol(propAccess, name, needsInstance, needsStatic)
+	}
+}
+
+func (cs *classScope) addVariableModificationByPropertySymbol(
+	propAccess *ast.PropertyAccessExpression,
+	name string,
+	checkInstance bool,
+	checkStatic bool,
+) {
+	propSym := cs.checker.GetSymbolAtLocation(propAccess.AsNode())
+	if propSym == nil {
+		return
+	}
+	if checkInstance && symbolHasDeclaration(propSym, cs.privateModifiableMembers[name]) {
+		isDelete := propAccess.AsNode().Parent != nil && propAccess.AsNode().Parent.Kind == ast.KindDeleteExpression
+		if !isDelete &&
+			cs.constructorScopeDepth == directlyInsideConstructor &&
+			propAccess.Expression != nil &&
+			propAccess.Expression.Kind == ast.KindThisKeyword {
+			if cs.memberVariableWithConstructorModifications == nil {
+				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableWithConstructorModifications.Add(name)
+		} else {
+			if cs.memberVariableModifications == nil {
+				cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableModifications.Add(name)
+		}
+	}
+	if checkStatic && symbolHasDeclaration(propSym, cs.privateModifiableStatics[name]) {
+		if cs.staticVariableModifications == nil {
+			cs.staticVariableModifications = utils.NewSetWithSizeHint[string](4)
+		}
 		cs.staticVariableModifications.Add(name)
 	}
 }
 
-func (cs *classScope) enterConstructor(node *ast.Node) {
-	cs.constructorScopeDepth = directlyInsideConstructor
+func typeContainsNonThisTypeParameter(t *checker.Type) bool {
+	return typeContainsNonThisTypeParameterVisited(t, nil, nil)
+}
 
-	// Add parameter properties
-	funcData := node.FunctionLikeData()
-	if funcData != nil && funcData.Parameters != nil {
-		for _, param := range funcData.Parameters.Nodes {
-			flags := ast.GetCombinedModifierFlags(param)
-			if flags&ast.ModifierFlagsPrivate != 0 {
-				cs.addDeclaredVariable(param)
-			}
+func typeContainsNonThisTypeParameterVisited(t, prev *checker.Type, visited map[*checker.Type]struct{}) bool {
+	if t == nil || t == prev {
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return false
 		}
 	}
+	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
+		return !t.AsTypeParameter().IsThisType()
+	}
+	if utils.IsIntersectionType(t) {
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		for _, subType := range utils.IntersectionTypeParts(t) {
+			if typeContainsNonThisTypeParameterVisited(subType, t, nextVisited) {
+				return true
+			}
+		}
+		return false
+	}
+	if utils.IsUnionType(t) {
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		for _, subType := range utils.UnionTypeParts(t) {
+			if typeContainsNonThisTypeParameterVisited(subType, t, nextVisited) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func symbolHasDeclaration(sym *ast.Symbol, decl *ast.Node) bool {
+	if sym == nil || decl == nil {
+		return false
+	}
+	if sym.ValueDeclaration() == decl {
+		return true
+	}
+	for _, d := range sym.Declarations() {
+		if d == decl {
+			return true
+		}
+	}
+	return false
+}
+
+func (cs *classScope) enterConstructor() {
+	cs.constructorScopeDepth = directlyInsideConstructor
 }
 
 func (cs *classScope) enterNonConstructor() {
@@ -199,14 +333,25 @@ func (cs *classScope) exitNonConstructor() {
 }
 
 func (cs *classScope) finalizeUnmodifiedPrivateNonReadonlys() []*ast.Node {
-	for name := range cs.memberVariableModifications.Keys() {
-		delete(cs.privateModifiableMembers, name)
+	if !cs.hasModifiableMembers() {
+		return nil
 	}
-	for name := range cs.staticVariableModifications.Keys() {
-		delete(cs.privateModifiableStatics, name)
+	if cs.memberVariableModifications != nil {
+		for name := range cs.memberVariableModifications.Keys() {
+			delete(cs.privateModifiableMembers, name)
+		}
+	}
+	if cs.staticVariableModifications != nil {
+		for name := range cs.staticVariableModifications.Keys() {
+			delete(cs.privateModifiableStatics, name)
+		}
 	}
 
-	result := make([]*ast.Node, 0, len(cs.privateModifiableMembers)+len(cs.privateModifiableStatics))
+	total := len(cs.privateModifiableMembers) + len(cs.privateModifiableStatics)
+	if total == 0 {
+		return nil
+	}
+	result := make([]*ast.Node, 0, total)
 	for _, node := range cs.privateModifiableMembers {
 		result = append(result, node)
 	}
@@ -218,27 +363,46 @@ func (cs *classScope) finalizeUnmodifiedPrivateNonReadonlys() []*ast.Node {
 }
 
 func (cs *classScope) memberHasConstructorModifications(name string) bool {
-	return cs.memberVariableWithConstructorModifications.Has(name)
+	return cs.memberVariableWithConstructorModifications != nil &&
+		cs.memberVariableWithConstructorModifications.Has(name)
 }
 
 func (cs *classScope) getTypeToClassRelation(t *checker.Type) typeToClassRelation {
-	if t == nil {
+	return cs.getTypeToClassRelationVisited(t, nil, nil)
+}
+
+func markVisitedType(t, prev *checker.Type, visited map[*checker.Type]struct{}) map[*checker.Type]struct{} {
+	if visited != nil {
+		visited[t] = struct{}{}
+		return visited
+	}
+	if prev == nil {
+		return nil
+	}
+	v := make(map[*checker.Type]struct{}, 4)
+	v[prev] = struct{}{}
+	v[t] = struct{}{}
+	return v
+}
+
+func (cs *classScope) getTypeToClassRelationVisited(t, prev *checker.Type, visited map[*checker.Type]struct{}) typeToClassRelation {
+	if t == nil || t == prev {
 		return relationNone
 	}
-
-	// Handle TypeParameter (e.g., 'this' type in class methods)
-	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
-		constraint := checker.Checker_getBaseConstraintOfType(cs.checker, t)
-		if constraint != nil {
-			return cs.getTypeToClassRelation(constraint)
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return relationNone
 		}
-		return relationNone
 	}
 
 	if utils.IsIntersectionType(t) {
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
 		result := relationNone
 		for _, subType := range utils.IntersectionTypeParts(t) {
-			subResult := cs.getTypeToClassRelation(subType)
+			subResult := cs.getTypeToClassRelationVisited(subType, t, nextVisited)
 			switch subResult {
 			case relationClass:
 				if result == relationInstance {
@@ -257,25 +421,45 @@ func (cs *classScope) getTypeToClassRelation(t *checker.Type) typeToClassRelatio
 
 	if utils.IsUnionType(t) {
 		parts := utils.UnionTypeParts(t)
-		if len(parts) > 0 {
-			return cs.getTypeToClassRelation(parts[0])
+		if len(parts) == 0 {
+			return relationNone
 		}
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		return cs.getTypeToClassRelationVisited(parts[0], t, nextVisited)
+	}
+
+	if t.Symbol() == nil || !typeIsOrHasBaseType(cs.checker, t, cs.getClassType()) {
 		return relationNone
 	}
 
-	if t.Symbol() == nil || !typeIsOrHasBaseType(cs.checker, t, cs.classType) {
-		return relationNone
+	if utils.IsObjectType(t) && isObjectFlagAnonymous(t) {
+		return relationClass
 	}
 
-	if utils.IsObjectType(t) && t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 && !isObjectFlagAnonymous(t) {
-		return relationInstance
-	}
-
-	return relationClass
+	return relationInstance
 }
 
 func typeIsOrHasBaseType(ch *checker.Checker, t *checker.Type, baseType *checker.Type) bool {
 	if t == nil || baseType == nil {
+		return false
+	}
+	return typeIsOrHasBaseTypeVisited(ch, t, baseType, baseType.Symbol(), nil, nil, nil, nil)
+}
+
+func typeIsOrHasBaseTypeVisited(
+	ch *checker.Checker,
+	t *checker.Type,
+	baseType *checker.Type,
+	baseSym *ast.Symbol,
+	prevSym *ast.Symbol,
+	prevType *checker.Type,
+	visitedSymbols map[*ast.Symbol]struct{},
+	visitedTypes map[*checker.Type]struct{},
+) bool {
+	if t == nil {
 		return false
 	}
 	if t == baseType {
@@ -284,7 +468,6 @@ func typeIsOrHasBaseType(ch *checker.Checker, t *checker.Type, baseType *checker
 	// Compare by symbol identity - handles cases where 'this' type
 	// and class type are different objects representing the same class
 	tSym := t.Symbol()
-	baseSym := baseType.Symbol()
 	if tSym != nil && baseSym != nil && tSym == baseSym {
 		return true
 	}
@@ -292,9 +475,55 @@ func typeIsOrHasBaseType(ch *checker.Checker, t *checker.Type, baseType *checker
 	if !utils.IsObjectType(t) || t.ObjectFlags()&checker.ObjectFlagsClassOrInterface == 0 {
 		return false
 	}
+	if tSym != nil {
+		if tSym == prevSym {
+			return false
+		}
+		if visitedSymbols != nil {
+			if _, seen := visitedSymbols[tSym]; seen {
+				return false
+			}
+		}
+	} else {
+		if t == prevType {
+			return false
+		}
+		if visitedTypes != nil {
+			if _, seen := visitedTypes[t]; seen {
+				return false
+			}
+		}
+	}
+
 	baseTypes := ch.GetBaseTypes(t)
+	if len(baseTypes) == 0 {
+		return false
+	}
+
+	nextPrevSym := prevSym
+	nextPrevType := prevType
+	if tSym != nil {
+		if visitedSymbols != nil {
+			visitedSymbols[tSym] = struct{}{}
+		} else if prevSym != nil {
+			visitedSymbols = make(map[*ast.Symbol]struct{}, 4)
+			visitedSymbols[prevSym] = struct{}{}
+			visitedSymbols[tSym] = struct{}{}
+		}
+		nextPrevSym = tSym
+	} else {
+		if visitedTypes != nil {
+			visitedTypes[t] = struct{}{}
+		} else if prevType != nil {
+			visitedTypes = make(map[*checker.Type]struct{}, 4)
+			visitedTypes[prevType] = struct{}{}
+			visitedTypes[t] = struct{}{}
+		}
+		nextPrevType = t
+	}
+
 	for _, bt := range baseTypes {
-		if typeIsOrHasBaseType(ch, bt, baseType) {
+		if typeIsOrHasBaseTypeVisited(ch, bt, baseType, baseSym, nextPrevSym, nextPrevType, visitedSymbols, visitedTypes) {
 			return true
 		}
 	}
@@ -358,20 +587,6 @@ func getNameDisplayText(ctx rule.RuleContext, nameNode *ast.Node) string {
 	return text
 }
 
-func isConstructor(node *ast.Node) bool {
-	return ast.IsConstructorDeclaration(node)
-}
-
-func isFunctionScopeBoundary(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindArrowFunction, ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression, ast.KindMethodDeclaration,
-		ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
-		return true
-	}
-	return false
-}
-
 func isDestructuringAssignment(node *ast.Node) bool {
 	current := node.Parent
 	for current != nil {
@@ -405,19 +620,28 @@ var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 		}
 
 		opts := parseOptions(rawOpts)
-		var classScopeStack []*classScope
+		var classScopeStack []classScope
 
-		handlePropertyAccessExpression := func(node *ast.Node, parent *ast.Node, cs *classScope) {
+		handlePropertyAccessExpression := func(node *ast.Node, propAccess *ast.PropertyAccessExpression, parent *ast.Node, cs *classScope) {
+			nameNode := propAccess.Name()
+			if nameNode == nil {
+				return
+			}
+			name := nameNode.Text()
+			if !cs.needsModificationCheck(name) {
+				return
+			}
+
 			if ast.IsBinaryExpression(parent) {
 				bin := parent.AsBinaryExpression()
 				if bin.Left == node && ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
-					cs.addVariableModification(node)
+					cs.addVariableModification(propAccess, name)
 				}
 				return
 			}
 
 			if parent.Kind == ast.KindDeleteExpression || isDestructuringAssignment(node) {
-				cs.addVariableModification(node)
+				cs.addVariableModification(propAccess, name)
 				return
 			}
 
@@ -425,133 +649,92 @@ var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 			case ast.KindPostfixUnaryExpression:
 				unary := parent.AsPostfixUnaryExpression()
 				if unary != nil && (unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken) {
-					cs.addVariableModification(node)
+					cs.addVariableModification(propAccess, name)
 				}
 			case ast.KindPrefixUnaryExpression:
 				unary := parent.AsPrefixUnaryExpression()
 				if unary != nil && (unary.Operator == ast.KindPlusPlusToken || unary.Operator == ast.KindMinusMinusToken) {
-					cs.addVariableModification(node)
+					cs.addVariableModification(propAccess, name)
 				}
 			}
 		}
 
-		isFunctionScopeBoundaryInStack := func(node *ast.Node) bool {
+		enterNonConstructor := func(_ *ast.Node) {
+			if len(classScopeStack) > 0 {
+				classScopeStack[len(classScopeStack)-1].enterNonConstructor()
+			}
+		}
+		exitNonConstructor := func(_ *ast.Node) {
+			if len(classScopeStack) > 0 {
+				classScopeStack[len(classScopeStack)-1].exitNonConstructor()
+			}
+		}
+
+		enterClass := func(node *ast.Node) {
+			classScopeStack = append(classScopeStack, classScope{
+				checker:               ctx.TypeChecker,
+				classNode:             node,
+				onlyInlineLambdas:     opts.onlyInlineLambdas,
+				constructorScopeDepth: outsideConstructor,
+			})
+			classScopeStack[len(classScopeStack)-1].scanClassMembers(node)
+		}
+		exitClass := func(_ *ast.Node) {
 			if len(classScopeStack) == 0 {
-				return false
+				return
 			}
-			if isConstructor(node) {
-				return false
+			cs := classScopeStack[len(classScopeStack)-1]
+			classScopeStack = classScopeStack[:len(classScopeStack)-1]
+			if cs.hasModifiableMembers() {
+				reportViolations(ctx, &cs)
 			}
-			return isFunctionScopeBoundary(node)
 		}
 
 		listeners := rule.RuleListeners{
-			ast.KindClassDeclaration: func(node *ast.Node) {
-				classScopeStack = append(classScopeStack, newClassScope(ctx.TypeChecker, node, opts.onlyInlineLambdas))
-			},
-			ast.KindClassExpression: func(node *ast.Node) {
-				classScopeStack = append(classScopeStack, newClassScope(ctx.TypeChecker, node, opts.onlyInlineLambdas))
-			},
-			rule.ListenerOnExit(ast.KindClassDeclaration): func(node *ast.Node) {
-				if len(classScopeStack) == 0 {
-					return
-				}
-				cs := classScopeStack[len(classScopeStack)-1]
-				classScopeStack = classScopeStack[:len(classScopeStack)-1]
-				reportViolations(ctx, cs, node)
-			},
-			rule.ListenerOnExit(ast.KindClassExpression): func(node *ast.Node) {
-				if len(classScopeStack) == 0 {
-					return
-				}
-				cs := classScopeStack[len(classScopeStack)-1]
-				classScopeStack = classScopeStack[:len(classScopeStack)-1]
-				reportViolations(ctx, cs, node)
-			},
+			ast.KindClassDeclaration:                      enterClass,
+			ast.KindClassExpression:                       enterClass,
+			rule.ListenerOnExit(ast.KindClassDeclaration): exitClass,
+			rule.ListenerOnExit(ast.KindClassExpression):  exitClass,
 
 			// Enter/exit constructors and functions
-			ast.KindConstructor: func(node *ast.Node) {
+			ast.KindConstructor: func(_ *ast.Node) {
 				if len(classScopeStack) > 0 {
-					classScopeStack[len(classScopeStack)-1].enterConstructor(node)
+					classScopeStack[len(classScopeStack)-1].enterConstructor()
 				}
 			},
-			rule.ListenerOnExit(ast.KindConstructor): func(node *ast.Node) {
+			rule.ListenerOnExit(ast.KindConstructor): func(_ *ast.Node) {
 				if len(classScopeStack) > 0 {
 					classScopeStack[len(classScopeStack)-1].exitConstructor()
 				}
 			},
 
-			ast.KindArrowFunction: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindArrowFunction): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
-			ast.KindFunctionDeclaration: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
-			ast.KindFunctionExpression: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindFunctionExpression): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
-			ast.KindMethodDeclaration: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindMethodDeclaration): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
-			ast.KindGetAccessor: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindGetAccessor): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
-			ast.KindSetAccessor: func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].enterNonConstructor()
-				}
-			},
-			rule.ListenerOnExit(ast.KindSetAccessor): func(node *ast.Node) {
-				if isFunctionScopeBoundaryInStack(node) {
-					classScopeStack[len(classScopeStack)-1].exitNonConstructor()
-				}
-			},
+			ast.KindArrowFunction:                            enterNonConstructor,
+			rule.ListenerOnExit(ast.KindArrowFunction):       exitNonConstructor,
+			ast.KindFunctionDeclaration:                      enterNonConstructor,
+			rule.ListenerOnExit(ast.KindFunctionDeclaration): exitNonConstructor,
+			ast.KindFunctionExpression:                       enterNonConstructor,
+			rule.ListenerOnExit(ast.KindFunctionExpression):  exitNonConstructor,
+			ast.KindMethodDeclaration:                        enterNonConstructor,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):   exitNonConstructor,
+			ast.KindGetAccessor:                              enterNonConstructor,
+			rule.ListenerOnExit(ast.KindGetAccessor):         exitNonConstructor,
+			ast.KindSetAccessor:                              enterNonConstructor,
+			rule.ListenerOnExit(ast.KindSetAccessor):         exitNonConstructor,
 
 			// Track member access expressions
 			ast.KindPropertyAccessExpression: func(node *ast.Node) {
 				if len(classScopeStack) == 0 {
 					return
 				}
-				propAccess := node.AsPropertyAccessExpression()
-				if propAccess == nil {
+				cs := &classScopeStack[len(classScopeStack)-1]
+				if !cs.hasModifiableMembers() {
 					return
 				}
-				handlePropertyAccessExpression(node, node.Parent, classScopeStack[len(classScopeStack)-1])
+				propAccess := node.AsPropertyAccessExpression()
+				if propAccess == nil || node.Parent == nil {
+					return
+				}
+				handlePropertyAccessExpression(node, propAccess, node.Parent, cs)
 			},
 		}
 
@@ -559,7 +742,7 @@ var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 	},
 })
 
-func reportViolations(ctx rule.RuleContext, cs *classScope, classNode *ast.Node) {
+func reportViolations(ctx rule.RuleContext, cs *classScope) {
 	violations := cs.finalizeUnmodifiedPrivateNonReadonlys()
 
 	for _, violatingNode := range violations {
@@ -587,44 +770,98 @@ func getMemberHeadRange(ctx rule.RuleContext, node *ast.Node, nameNode *ast.Node
 }
 
 func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *ast.Node) []rule.RuleFix {
-	var fixes []rule.RuleFix
-
-	// Insert 'readonly ' before the name
-	fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, nameNode, "readonly "))
+	var annotation string
 
 	// For property declarations without type annotation but with an initializer
 	// that has constructor modifications, we may need to add a type annotation
+	// so adding `readonly` does not narrow a literal initializer type.
 	if ast.IsPropertyDeclaration(node) {
 		typeAnno := getTypeAnnotation(node)
 		initializer := getInitializer(node)
 
-		if typeAnno == nil && initializer != nil && nameNode.Kind == ast.KindIdentifier {
-			identName := nameNode.AsIdentifier().Text
+		if typeAnno == nil && initializer != nil &&
+			(nameNode.Kind == ast.KindIdentifier || nameNode.Kind == ast.KindPrivateIdentifier) {
+			identName := nameNode.Text()
 			if cs.memberHasConstructorModifications(identName) {
-				violatingType := ctx.TypeChecker.GetTypeAtLocation(node)
+				var violatingType *checker.Type
+				if postfix := node.PostfixToken(); postfix != nil && postfix.Kind == ast.KindQuestionToken {
+					// Match TypeScript's declaration emitter: exclude the implicit
+					// missing type on optional properties so exactOptionalPropertyTypes
+					// emits `: T` rather than an explicit `: T | undefined`.
+					if sym := ctx.TypeChecker.GetSymbolAtLocation(nameNode); sym != nil {
+						violatingType = ctx.TypeChecker.GetNonMissingTypeOfSymbol(sym)
+					}
+				}
+				if violatingType == nil {
+					violatingType = ctx.TypeChecker.GetTypeAtLocation(node)
+				}
 				initializerType := ctx.TypeChecker.GetTypeAtLocation(initializer)
 
 				if violatingType != nil && initializerType != nil &&
-					isLiteralType(initializerType) && !isLiteralType(violatingType) {
-					annotation := ctx.TypeChecker.TypeToString(violatingType)
-					if annotation != "" {
-						fixes = append(fixes, rule.RuleFixInsertAfter(nameNode, ": "+annotation))
+					isLiteralType(initializerType) &&
+					!isLiteralType(violatingType) &&
+					!isLiteralType(ctx.TypeChecker.GetNonNullableType(violatingType)) {
+					var ok bool
+					annotation, ok = getWidenedTypeAnnotation(ctx.TypeChecker, node, violatingType, initializerType)
+					if !ok {
+						return nil
 					}
 				}
 			}
 		}
 	}
 
+	fixes := []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, nameNode, "readonly ")}
+	if annotation != "" {
+		insertAfter := nameNode
+		if postfix := node.PostfixToken(); postfix != nil {
+			insertAfter = postfix
+		}
+		fixes = append(fixes, rule.RuleFixInsertAfter(insertAfter, ": "+annotation))
+	}
 	return fixes
 }
 
-func isLiteralType(t *checker.Type) bool {
-	if t == nil {
-		return false
+func getWidenedTypeAnnotation(
+	tc *checker.Checker,
+	node *ast.Node,
+	violatingType *checker.Type,
+	initializerType *checker.Type,
+) (string, bool) {
+	if violatingType.Flags()&checker.TypeFlagsEnumLike != 0 ||
+		initializerType.Flags()&checker.TypeFlagsEnumLike != 0 {
+		enumSym := violatingType.Symbol()
+		if enumSym == nil {
+			if nonNullable := tc.GetNonNullableType(violatingType); nonNullable != nil {
+				enumSym = nonNullable.Symbol()
+			}
+		}
+		if enumSym == nil || !tc.IsTypeSymbolAccessible(enumSym, node) {
+			return "", false
+		}
+		annotation := tc.TypeToStringEx(violatingType, node, checker.TypeFormatFlagsNoTruncation, nil)
+		if annotation == "" || annotation == "?" ||
+			strings.Contains(annotation, "import(") ||
+			strings.Contains(annotation, "globalThis.") {
+			return "", false
+		}
+		return annotation, true
 	}
-	flags := t.Flags()
-	return flags&checker.TypeFlagsStringLiteral != 0 ||
-		flags&checker.TypeFlagsNumberLiteral != 0 ||
-		flags&checker.TypeFlagsBooleanLiteral != 0 ||
-		flags&checker.TypeFlagsEnumLiteral != 0
+
+	annotation := tc.TypeToString(violatingType)
+	if annotation == "" || annotation == "?" {
+		return "", false
+	}
+	return annotation, true
+}
+
+// isLiteralType reports whether t is a literal unit type that widens when
+// assigned to a non-readonly property and narrows when `readonly` is added:
+// string, number, bigint, or boolean literals (including literal enum members,
+// which combine TypeFlagsEnumLiteral with StringLiteral/NumberLiteral) and
+// computed numeric enum members (TypeFlagsEnum). Enum unions carry
+// TypeFlagsUnion | TypeFlagsEnumLiteral without TypeFlagsLiteral or
+// TypeFlagsEnum, so they are not treated as literal types.
+func isLiteralType(t *checker.Type) bool {
+	return t != nil && t.Flags()&(checker.TypeFlagsLiteral|checker.TypeFlagsEnum) != 0
 }

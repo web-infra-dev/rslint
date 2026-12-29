@@ -339,7 +339,7 @@ exports[`prefer-readonly > invalid 8`] = `
   "fileCount": 1,
   "output": "
         class TestIncorrectlyModifiableDelayed {
-          readonly #incorrectlyModifiableDelayed = 7;
+          readonly #incorrectlyModifiableDelayed: number = 7;
 
           public constructor() {
             this.#incorrectlyModifiableDelayed = 7;
@@ -2841,7 +2841,7 @@ exports[`prefer-readonly > invalid 65`] = `
           const Foo = 10;
 
           class Test {
-            private readonly prop = bar;
+            private readonly prop: Foo = bar;
 
             constructor() {
               this.prop = bar;
@@ -2894,26 +2894,7 @@ exports[`prefer-readonly > invalid 66`] = `
   ],
   "errorCount": 1,
   "fileCount": 1,
-  "output": "
-        enum Foo {
-          Bar,
-          Bazz,
-        }
-
-        const bar = Foo.Bar;
-
-        function wrapper() {
-          type Foo = 10;
-
-          class Test {
-            private readonly prop = bar;
-
-            constructor() {
-              this.prop = bar;
-            }
-          }
-        }
-      ",
+  "output": null,
   "ruleCount": 1,
 }
 `;
@@ -2959,26 +2940,7 @@ exports[`prefer-readonly > invalid 67`] = `
   ],
   "errorCount": 1,
   "fileCount": 1,
-  "output": "
-        const Bar = (function () {
-          enum Foo {
-            Bar,
-            Bazz,
-          }
-
-          return Foo;
-        })();
-
-        const bar = Bar.Bar;
-
-        class Test {
-          private readonly prop = bar;
-
-          constructor() {
-            this.prop = bar;
-          }
-        }
-      ",
+  "output": null,
   "ruleCount": 1,
 }
 `;
