@@ -887,7 +887,8 @@ class TestIncorrectlyModifiableDelayed {
 }
 			`},
 		},
-		// Constructor assignment - private field
+		// Constructor assignment with literal type widening - private field
+		// (rslint widens `#private` fields just like `private` fields; see prefer_readonly.md)
 		{
 			Code: `
 class TestIncorrectlyModifiableDelayed {
@@ -903,7 +904,7 @@ class TestIncorrectlyModifiableDelayed {
 			},
 			Output: []string{`
 class TestIncorrectlyModifiableDelayed {
-  readonly #incorrectlyModifiableDelayed = 7;
+  readonly #incorrectlyModifiableDelayed: number = 7;
 
   public constructor() {
     this.#incorrectlyModifiableDelayed = 7;

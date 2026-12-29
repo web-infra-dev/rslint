@@ -339,7 +339,7 @@ exports[`prefer-readonly > invalid 8`] = `
   "fileCount": 1,
   "output": "
         class TestIncorrectlyModifiableDelayed {
-          readonly #incorrectlyModifiableDelayed = 7;
+          readonly #incorrectlyModifiableDelayed: number = 7;
 
           public constructor() {
             this.#incorrectlyModifiableDelayed = 7;

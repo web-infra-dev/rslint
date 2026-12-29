@@ -988,7 +988,7 @@ class Foo {
       ],
       output: `
         class TestIncorrectlyModifiableDelayed {
-          readonly #incorrectlyModifiableDelayed = 7;
+          readonly #incorrectlyModifiableDelayed: number = 7;
 
           public constructor() {
             this.#incorrectlyModifiableDelayed = 7;

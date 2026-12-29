@@ -780,8 +780,9 @@ func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *
 		typeAnno := getTypeAnnotation(node)
 		initializer := getInitializer(node)
 
-		if typeAnno == nil && initializer != nil && nameNode.Kind == ast.KindIdentifier {
-			identName := nameNode.AsIdentifier().Text
+		if typeAnno == nil && initializer != nil &&
+			(nameNode.Kind == ast.KindIdentifier || nameNode.Kind == ast.KindPrivateIdentifier) {
+			identName := nameNode.Text()
 			if cs.memberHasConstructorModifications(identName) {
 				violatingType := ctx.TypeChecker.GetTypeAtLocation(node)
 				initializerType := ctx.TypeChecker.GetTypeAtLocation(initializer)
@@ -808,5 +809,6 @@ func isLiteralType(t *checker.Type) bool {
 	return flags&checker.TypeFlagsStringLiteral != 0 ||
 		flags&checker.TypeFlagsNumberLiteral != 0 ||
 		flags&checker.TypeFlagsBooleanLiteral != 0 ||
+		flags&checker.TypeFlagsBigIntLiteral != 0 ||
 		flags&checker.TypeFlagsEnumLiteral != 0
 }

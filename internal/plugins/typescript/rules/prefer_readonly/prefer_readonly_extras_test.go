@@ -720,17 +720,17 @@ class Box<T extends typeof Box> {
 }
 `},
 		},
-		// Control case: `this.value = 1` and `(this).value = 1` in a plain constructor
-		// still permit/suggest `readonly`.
+		// Control case: `this.a = 1` and `this.#b = 1` in a plain constructor
+		// still permit `readonly`.
 		{
 			Code: `
 class Box {
   private a: number = 0;
-  private b: number = 0;
+  #b: number = 0;
 
   constructor() {
     this.a = 1;
-    (this).b = 1;
+    this.#b = 1;
   }
 }
 `,
@@ -741,11 +741,84 @@ class Box {
 			Output: []string{`
 class Box {
   private readonly a: number = 0;
-  private readonly b: number = 0;
+  readonly #b: number = 0;
 
   constructor() {
     this.a = 1;
-    (this).b = 1;
+    this.#b = 1;
+  }
+}
+`},
+		},
+		// Preserve widened types when adding `readonly` to `#private` fields and
+		// `bigint` literal initializers reassigned in a constructor (including on
+		// `this` narrowed to `this & T`), avoiding TS2322 on the constructor writes.
+		{
+			Code: `
+class Box<T extends typeof Box> {
+  #count = 0;
+  private total = 0n;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#count = 1;
+      this.total = 1n;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box<T extends typeof Box> {
+  readonly #count: number = 0;
+  private readonly total: bigint = 0n;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#count = 1;
+      this.total = 1n;
+    }
+  }
+}
+`},
+		},
+		// Preserve widened literal types on `#private` fields (string, boolean, bigint)
+		// modified in a plain constructor, while leaving unmodified `bigint` fields unannotated.
+		{
+			Code: `
+class LiteralFields {
+  #str = 'a';
+  #bool = true;
+  #big = 0n;
+  private unchangedBig = 0n;
+
+  constructor() {
+    this.#str = 'b';
+    this.#bool = false;
+    this.#big = 1n;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+				{MessageId: "preferReadonly", Line: 5, Column: 3},
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+			},
+			Output: []string{`
+class LiteralFields {
+  readonly #str: string = 'a';
+  readonly #bool: boolean = true;
+  readonly #big: bigint = 0n;
+  private readonly unchangedBig = 0n;
+
+  constructor() {
+    this.#str = 'b';
+    this.#bool = false;
+    this.#big = 1n;
   }
 }
 `},
