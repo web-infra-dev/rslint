@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/dlclark/regexp2"
 )
@@ -725,6 +727,46 @@ func TestPatternCacheEvictionAndCollection(t *testing.T) {
 	}
 	if got, err := re.ReplaceFirst("RETAINED", "$2:$<name>:$1"); err != nil || got != "ED:RETAIN:RETAIN" {
 		t.Fatalf("replacement after eviction/GC = %q, %v", got, err)
+	}
+}
+
+func TestPatternCachePromotionDoesNotRetainLookupBuffer(t *testing.T) {
+	var cache patternCache
+	const targetSource = `^promotion_sentinel_regex$`
+	const targetFlags = "i"
+	orig, err := cache.compile(patternKey{source: targetSource, flags: targetFlags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate target into previous generation.
+	for i := range patternCacheMaxPerGen {
+		if _, err := cache.compile(patternKey{source: fmt.Sprintf(`^rot_%d$`, i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Promote target using source/flags sliced from a 1 MiB buffer.
+	weakBuf := func() weak.Pointer[byte] {
+		bigBuf := make([]byte, 1<<20)
+		copy(bigBuf, targetSource)
+		copy(bigBuf[len(targetSource):], targetFlags)
+		lookupSource := unsafe.String(&bigBuf[0], len(targetSource))
+		lookupFlags := unsafe.String(&bigBuf[len(targetSource)], len(targetFlags))
+		got, err := cache.compile(patternKey{source: lookupSource, flags: lookupFlags})
+		if err != nil || got != orig {
+			t.Fatalf("promoted pattern mismatch: got=%p orig=%p err=%v", got, orig, err)
+		}
+		return weak.Make(&bigBuf[0])
+	}()
+
+	for range 20 {
+		runtime.GC()
+		if weakBuf.Value() == nil {
+			break
+		}
+	}
+	if weakBuf.Value() != nil {
+		t.Fatal("promoting regexp cache entry retained caller's 1 MiB lookup buffer")
 	}
 }
 

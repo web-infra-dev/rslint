@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -175,9 +177,15 @@ type lintProgramState struct {
 	aliasedPhysicalKeys map[tspath.PathKey]struct{}
 	// Failed lookups close the gap between a file appearing and the client's
 	// corresponding watcher notification; seenFiles tracks exact observed files
-	// for redirected symlinked dependencies.
+	// for redirected symlinked dependencies; seenDirs tracks directories whose
+	// entries were enumerated (e.g. sibling-extension rules and glob walks);
+	// extendedConfigs tracks inherited `extends` config paths; unresolvedSymlinks
+	// tracks broken symlink paths observed during failed lookups/dir walks.
 	failedLookups            map[tspath.PathKey]struct{}
 	seenFiles                map[tspath.PathKey]struct{}
+	seenDirs                 map[tspath.PathKey]struct{}
+	extendedConfigs          map[tspath.PathKey]struct{}
+	unresolvedSymlinks       map[tspath.PathKey]string
 	selectedSourceIdentities map[tspath.PathKey]tspath.PathKey
 	metadata                 *lintProjectMetadata
 }
@@ -186,10 +194,13 @@ type lintProgramState struct {
 // open tabs whose resident Program was evicted by the residency cap. It holds
 // no *compiler.Program, checker, overlay, source AST, or VFS refs.
 type evictedProgramDeps struct {
-	root          projectRootIdentity
-	commandLines  []projectCommandLine
-	sourcePaths   map[tspath.PathKey]struct{}
-	failedLookups map[tspath.PathKey]struct{}
+	root               projectRootIdentity
+	commandLines       []projectCommandLine
+	sourcePaths        map[tspath.PathKey]struct{}
+	failedLookups      map[tspath.PathKey]struct{}
+	seenDirs           map[tspath.PathKey]struct{}
+	extendedConfigs    map[tspath.PathKey]struct{}
+	unresolvedSymlinks map[tspath.PathKey]string
 }
 
 type lintProgramRequest struct {
@@ -361,6 +372,7 @@ func (r *lintProgramRequest) parseProjectMetadata(
 			return nil, false, err
 		}
 		lookups := tracker.drain()
+		metadata.recordParseLookups(lookups, tracker.Inner, r.store.server.fs, tspath.GetDirectoryPath(configFileName))
 		added, safe := r.store.ensureCoverage(
 			r.ctx,
 			lookups.seenFiles,
@@ -453,7 +465,10 @@ func (r *lintProgramRequest) load(
 			allGraphsReused = false
 			clear(state.failedLookups)
 			clear(state.seenFiles)
+			clear(state.seenDirs)
+			clear(state.unresolvedSymlinks)
 			clear(state.selectedSourceIdentities)
+			state.seedMetadataDeps(state.metadata)
 			break
 		}
 	}
@@ -561,9 +576,13 @@ func (r *lintProgramRequest) rebuild(
 			root:                     newProjectRootIdentity(program.GetCurrentDirectory().AsString(), tracker.Inner, r.store.server.fs),
 			failedLookups:            make(map[tspath.PathKey]struct{}),
 			seenFiles:                make(map[tspath.PathKey]struct{}),
+			seenDirs:                 make(map[tspath.PathKey]struct{}),
+			extendedConfigs:          make(map[tspath.PathKey]struct{}),
+			unresolvedSymlinks:       make(map[tspath.PathKey]string),
 			selectedSourceIdentities: make(map[tspath.PathKey]tspath.PathKey),
 			metadata:                 metadata,
 		}
+		state.seedMetadataDeps(metadata)
 		sourceFile := state.sources.SourceFileForTarget(
 			r.target.Path,
 			r.target.CanonicalPath,
@@ -975,8 +994,11 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 			if isScript || (fsys != nil && fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedPath.AsPath()))) {
 				return fullInvalidate()
 			}
-			if s.anyProgramOrMetadataMatches(id, fsys) {
-				return fullInvalidate()
+			parentID := newEventPathIdentity(tspath.GetDirectoryPath(filePath), fsys)
+			evicted, weight := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, true, affectedProgramKeys)
+			if evicted {
+				evictedAny = true
+				evictedWeight += weight
 			}
 			if hasUntrackedOpenDocs {
 				update.changedPaths = append(update.changedPaths, change.Uri)
@@ -989,13 +1011,14 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 			if strings.LastIndexByte(baseName, '.') <= 0 || s.matchesTrackedDirectoryPrefix(id) {
 				return fullInvalidate()
 			}
+			parentID := newEventPathIdentity(tspath.GetDirectoryPath(filePath), fsys)
 			if isScript {
 				// Deleting a sibling script (e.g. index.ts next to index.js)
 				// can switch project ownership under higher-priority tsconfigs.
 				if s.matchesCachedProjectMetadata(id, fsys) || s.hasOpenSiblingScriptWithSameStem(filePath, fsys) {
 					return fullInvalidate()
 				}
-				evicted, weight := s.invalidateAffectedProgramsForWatchedScript(id, fsys, affectedProgramKeys)
+				evicted, weight := s.invalidateAffectedProgramsForWatchedScript(id, parentID, fsys, affectedProgramKeys)
 				if evicted {
 					evictedAny = true
 					evictedWeight += weight
@@ -1005,8 +1028,10 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 				}
 				continue
 			}
-			if s.anyProgramOrMetadataMatches(id, fsys) {
-				return fullInvalidate()
+			evicted, weight := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, false, affectedProgramKeys)
+			if evicted {
+				evictedAny = true
+				evictedWeight += weight
 			}
 			if hasUntrackedOpenDocs {
 				update.changedPaths = append(update.changedPaths, change.Uri)
@@ -1018,7 +1043,7 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 			}
 			if isScript {
 				s.invalidateMatchingProjectMetadata(id, fsys)
-				evicted, weight := s.invalidateAffectedProgramsForWatchedScript(id, fsys, affectedProgramKeys)
+				evicted, weight := s.invalidateAffectedProgramsForWatchedScript(id, nil, fsys, affectedProgramKeys)
 				if evicted {
 					evictedAny = true
 					evictedWeight += weight
@@ -1027,6 +1052,19 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 					update.changedPaths = append(update.changedPaths, change.Uri)
 				}
 				continue
+			}
+			// Inherited `extends` configs (which may lack a .json extension,
+			// such as `./tsconfig.base`) invalidate their owning projects.
+			if evicted, weight, matched := s.invalidateAffectedForWatchedExtendedConfig(id, fsys, affectedProgramKeys); matched {
+				if evicted {
+					evictedAny = true
+					evictedWeight += weight
+				}
+				if hasUntrackedOpenDocs {
+					update.changedPaths = append(update.changedPaths, change.Uri)
+				}
+				// Any remaining non-extending Program referencing the same path
+				// (e.g. via seenFiles or aliasedPhysicalKeys) falls through below.
 			}
 			// Non-script file (e.g. README.md, CSS, source maps, or a symlinked
 			// generated declaration target / content-mapper input): invalidate
@@ -1158,7 +1196,126 @@ func (s *lintProgramStore) stateMatchesWatchedPath(state *lintProgramState, id *
 	}
 	return state.seenFileMatches(id) ||
 		state.failedLookupMatches(id) ||
+		state.extendedConfigMatches(id) ||
 		matchesCommandLines(state.commandLines, id)
+}
+
+func (s *lintProgramStore) metadataMatchesExtendedConfig(metadata *lintProjectMetadata, id *eventPathIdentity, fsys vfs.FS) bool {
+	if metadata == nil || len(metadata.extendedConfigs) == 0 {
+		return false
+	}
+	root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), fsys, s.server.fs)
+	return matchesProjectRoots(root, nil, id, func(key tspath.PathKey) bool {
+		_, ok := metadata.extendedConfigs[key]
+		return ok
+	})
+}
+
+func (s *lintProgramStore) metadataMatchesSeenDir(metadata *lintProjectMetadata, parentID *eventPathIdentity, fsys vfs.FS) bool {
+	if metadata == nil || parentID == nil || len(metadata.seenDirs) == 0 {
+		return false
+	}
+	root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), fsys, s.server.fs)
+	return matchesProjectRoots(root, nil, parentID, func(key tspath.PathKey) bool {
+		_, ok := metadata.seenDirs[key]
+		return ok
+	})
+}
+
+func (s *lintProgramStore) metadataMatchesFailedLookup(metadata *lintProjectMetadata, id *eventPathIdentity, fsys vfs.FS) bool {
+	if metadata == nil || len(metadata.failedLookups) == 0 {
+		return false
+	}
+	root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), fsys, s.server.fs)
+	return matchesProjectRoots(root, nil, id, func(path tspath.PathKey) bool {
+		return failedLookupPathSetMatches(metadata.failedLookups, path)
+	})
+}
+
+func (s *lintProgramStore) invalidateAffectedForWatchedExtendedConfig(
+	id *eventPathIdentity,
+	fsys vfs.FS,
+	affectedKeys map[lintProgramKey]struct{},
+) (evictedAny bool, evictedWeight int, matched bool) {
+	for configFileName, metadata := range s.projectMetadata {
+		if s.metadataMatchesExtendedConfig(metadata, id, fsys) {
+			delete(s.projectMetadata, configFileName)
+			matched = true
+		}
+	}
+	for configKey, state := range s.programs {
+		if !state.extendedConfigMatches(id) {
+			continue
+		}
+		matched = true
+		evictedAny = true
+		evictedWeight += state.programMemoryWeight()
+		delete(s.programs, configKey)
+		if state.metadata != nil {
+			s.deleteProjectMetadata(state.metadata.configPath)
+		}
+		affectedKeys[configKey] = struct{}{}
+	}
+	for configKey, deps := range s.evictedPrograms {
+		if !deps.matchesExtendedConfig(id) {
+			continue
+		}
+		matched = true
+		delete(s.evictedPrograms, configKey)
+		affectedKeys[configKey] = struct{}{}
+	}
+	return evictedAny, evictedWeight, matched
+}
+
+func (s *lintProgramStore) invalidateAffectedForWatchedNonScriptEvent(
+	id *eventPathIdentity,
+	parentID *eventPathIdentity,
+	fsys vfs.FS,
+	isCreate bool,
+	affectedKeys map[lintProgramKey]struct{},
+) (evictedAny bool, evictedWeight int) {
+	for configFileName, metadata := range s.projectMetadata {
+		if metadata == nil {
+			continue
+		}
+		if s.metadataMatchesExtendedConfig(metadata, id, fsys) ||
+			s.metadataMatchesSeenDir(metadata, parentID, fsys) ||
+			s.metadataMatchesFailedLookup(metadata, id, fsys) ||
+			(isCreate && hasResolvedUnresolvedSymlink(metadata.unresolvedSymlinks, fsys)) ||
+			metadata.Contains(id.fileName, id.canonical()) ||
+			commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
+			delete(s.projectMetadata, configFileName)
+		}
+	}
+	for configKey, state := range s.programs {
+		matched := s.stateMatchesWatchedPath(state, id) ||
+			state.seenDirMatches(parentID) ||
+			(isCreate && hasResolvedUnresolvedSymlink(state.unresolvedSymlinks, fsys))
+		if !matched {
+			continue
+		}
+		evictedAny = true
+		evictedWeight += state.programMemoryWeight()
+		delete(s.programs, configKey)
+		if state.metadata != nil {
+			s.deleteProjectMetadata(state.metadata.configPath)
+		}
+		affectedKeys[configKey] = struct{}{}
+	}
+	for configKey, deps := range s.evictedPrograms {
+		matched := deps.matchesSourcePath(id) ||
+			deps.matchesFailedLookup(id) ||
+			deps.matchesExtendedConfig(id) ||
+			deps.matchesSeenDir(parentID) ||
+			matchesCommandLines(deps.commandLines, id) ||
+			(isCreate && hasResolvedUnresolvedSymlink(deps.unresolvedSymlinks, fsys))
+		if !matched {
+			continue
+		}
+		delete(s.evictedPrograms, configKey)
+		affectedKeys[configKey] = struct{}{}
+	}
+	return evictedAny, evictedWeight
 }
 
 func (s *lintProgramStore) matchesCachedProjectMetadata(id *eventPathIdentity, fsys vfs.FS) bool {
@@ -1166,7 +1323,10 @@ func (s *lintProgramStore) matchesCachedProjectMetadata(id *eventPathIdentity, f
 		if metadata == nil {
 			continue
 		}
-		if metadata.Contains(id.fileName, id.canonical()) || commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
+		if s.metadataMatchesExtendedConfig(metadata, id, fsys) ||
+			s.metadataMatchesFailedLookup(metadata, id, fsys) ||
+			metadata.Contains(id.fileName, id.canonical()) ||
+			commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
 			return true
 		}
 		root := newProjectRootIdentity(tspath.GetDirectoryPath(metadata.configPath), fsys, s.server.fs)
@@ -1182,7 +1342,10 @@ func (s *lintProgramStore) invalidateMatchingProjectMetadata(id *eventPathIdenti
 		if metadata == nil {
 			continue
 		}
-		if metadata.Contains(id.fileName, id.canonical()) || commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
+		if s.metadataMatchesExtendedConfig(metadata, id, fsys) ||
+			s.metadataMatchesFailedLookup(metadata, id, fsys) ||
+			metadata.Contains(id.fileName, id.canonical()) ||
+			commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
 			delete(s.projectMetadata, configFileName)
 			continue
 		}
@@ -1203,7 +1366,10 @@ func (s *lintProgramStore) anyProgramOrMetadataMatches(id *eventPathIdentity, fs
 		}
 	}
 	for _, deps := range s.evictedPrograms {
-		if deps.matchesSourcePath(id) || deps.matchesFailedLookup(id) || matchesCommandLines(deps.commandLines, id) {
+		if deps.matchesSourcePath(id) ||
+			deps.matchesFailedLookup(id) ||
+			deps.matchesExtendedConfig(id) ||
+			matchesCommandLines(deps.commandLines, id) {
 			return true
 		}
 	}
@@ -1212,11 +1378,12 @@ func (s *lintProgramStore) anyProgramOrMetadataMatches(id *eventPathIdentity, fs
 
 func (s *lintProgramStore) invalidateAffectedProgramsForWatchedScript(
 	id *eventPathIdentity,
+	parentID *eventPathIdentity,
 	_ vfs.FS,
 	affectedKeys map[lintProgramKey]struct{},
 ) (evictedAny bool, evictedWeight int) {
 	for configKey, state := range s.programs {
-		if !s.stateMatchesWatchedPath(state, id) {
+		if !s.stateMatchesWatchedPath(state, id) && !state.seenDirMatches(parentID) {
 			continue
 		}
 		evictedAny = true
@@ -1228,7 +1395,11 @@ func (s *lintProgramStore) invalidateAffectedProgramsForWatchedScript(
 		affectedKeys[configKey] = struct{}{}
 	}
 	for configKey, deps := range s.evictedPrograms {
-		if deps.matchesSourcePath(id) || deps.matchesFailedLookup(id) || matchesCommandLines(deps.commandLines, id) {
+		if deps.matchesSourcePath(id) ||
+			deps.matchesFailedLookup(id) ||
+			deps.matchesExtendedConfig(id) ||
+			deps.matchesSeenDir(parentID) ||
+			matchesCommandLines(deps.commandLines, id) {
 			delete(s.evictedPrograms, configKey)
 			affectedKeys[configKey] = struct{}{}
 		}
@@ -1570,6 +1741,7 @@ func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.F
 	commandLines := make([]projectCommandLine, 0, 1)
 	if cl := s.program.CommandLine(); cl != nil {
 		commandLines = append(commandLines, projectCommandLine{commandLine: cl, root: s.root})
+		s.extendedConfigs = collectExtendedConfigKeys(cl, lookupFS, baseFS, s.extendedConfigs)
 	}
 	s.program.RangeResolvedProjectReference(func(_ tspath.PathKey, parsed, _ *tsoptions.ParsedCommandLine, _ int) bool {
 		if parsed == nil {
@@ -1586,6 +1758,7 @@ func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.F
 			refRoot = newProjectRootIdentity(refDir, lookupFS, baseFS)
 		}
 		commandLines = append(commandLines, projectCommandLine{commandLine: parsed, root: refRoot})
+		s.extendedConfigs = collectExtendedConfigKeys(parsed, lookupFS, baseFS, s.extendedConfigs)
 		return true
 	})
 	s.commandLines = commandLines
@@ -1773,38 +1946,266 @@ func (s *lintProgramStore) markStateSourceContent(
 	}
 }
 
+func (m *lintProjectMetadata) recordParseLookups(
+	lookups lintProgramLookups,
+	lookupFS vfs.FS,
+	baseFS vfs.FS,
+	currentDirectory string,
+) {
+	if m == nil {
+		return
+	}
+	if m.seenDirs == nil {
+		m.seenDirs = make(map[tspath.PathKey]struct{})
+	}
+	if m.failedLookups == nil {
+		m.failedLookups = make(map[tspath.PathKey]struct{})
+	}
+	if m.unresolvedSymlinks == nil {
+		m.unresolvedSymlinks = make(map[tspath.PathKey]string)
+	}
+	recordLookupDependencies(
+		lookups,
+		lookupFS,
+		baseFS,
+		currentDirectory,
+		m.failedLookups,
+		nil,
+		m.seenDirs,
+		m.unresolvedSymlinks,
+	)
+}
+
+func (s *lintProgramState) seedMetadataDeps(metadata *lintProjectMetadata) {
+	if metadata == nil {
+		return
+	}
+	for k := range metadata.extendedConfigs {
+		s.extendedConfigs[k] = struct{}{}
+	}
+	for k := range metadata.seenDirs {
+		s.seenDirs[k] = struct{}{}
+	}
+	for k := range metadata.failedLookups {
+		s.failedLookups[k] = struct{}{}
+	}
+	for k, v := range metadata.unresolvedSymlinks {
+		s.unresolvedSymlinks[k] = v
+	}
+}
+
 func (s *lintProgramState) recordLookups(
 	lookups lintProgramLookups,
 	lookupFS vfs.FS,
 	baseFS vfs.FS,
 ) {
+	recordLookupDependencies(
+		lookups,
+		lookupFS,
+		baseFS,
+		s.program.GetCurrentDirectory().AsString(),
+		s.failedLookups,
+		s.seenFiles,
+		s.seenDirs,
+		s.unresolvedSymlinks,
+	)
+}
+
+func recordLookupDependencies(
+	lookups lintProgramLookups,
+	lookupFS vfs.FS,
+	baseFS vfs.FS,
+	currentDirectory string,
+	destFailed map[tspath.PathKey]struct{},
+	destSeenFiles map[tspath.PathKey]struct{},
+	destSeenDirs map[tspath.PathKey]struct{},
+	destUnresolvedSymlinks map[tspath.PathKey]string,
+) {
 	if lookupFS == nil {
 		lookupFS = baseFS
 	}
 	cs := hostfs.VFSCaseSensitivity(baseFS)
-	currentDirectory := s.program.GetCurrentDirectory().AsString()
+	var failedDiskPaths []string
+	var seenDirDiskPaths []string
+
 	for _, fileName := range lookups.failedLookups {
 		if fileName == "" {
 			continue
 		}
-		s.failedLookups[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
+		destFailed[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
 		resolved := tspath.NormalizePath(fileName)
 		if currentDirectory != "" && !tspath.IsRootedDiskPath(resolved) && !tspath.IsDynamicFileName(resolved) {
 			resolved = tspath.ResolvePath(currentDirectory, resolved)
 		}
 		if tspath.IsRootedDiskPath(resolved) {
+			failedDiskPaths = append(failedDiskPaths, resolved)
 			canonical := tspath.NormalizePath(config.FreezeFileIdentity(resolved, lookupFS).CanonicalPath)
 			if canonical != "" && canonical != resolved {
-				s.failedLookups[hostfs.PathKey(canonical, currentDirectory, cs)] = struct{}{}
+				destFailed[hostfs.PathKey(canonical, currentDirectory, cs)] = struct{}{}
 			}
 		}
 	}
 	for _, fileName := range lookups.seenFiles {
-		if fileName == "" || tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+		if fileName == "" {
 			continue
 		}
-		s.seenFiles[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
+		if tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+			if destSeenDirs == nil {
+				continue
+			}
+			dir := tspath.GetDirectoryPath(tspath.NormalizePath(fileName))
+			if dir == "" {
+				continue
+			}
+			if currentDirectory != "" && !tspath.IsRootedDiskPath(dir) && !tspath.IsDynamicFileName(dir) {
+				dir = tspath.ResolvePath(currentDirectory, dir)
+			}
+			destSeenDirs[hostfs.PathKey(dir, currentDirectory, cs)] = struct{}{}
+			if tspath.IsRootedDiskPath(dir) {
+				seenDirDiskPaths = append(seenDirDiskPaths, dir)
+				canonical := canonicalDirectoryForAliasScan(dir, lookupFS)
+				if canonical != "" && canonical != dir {
+					destSeenDirs[hostfs.PathKey(canonical, currentDirectory, cs)] = struct{}{}
+					seenDirDiskPaths = append(seenDirDiskPaths, canonical)
+				}
+			}
+			continue
+		}
+		if destSeenFiles != nil {
+			destSeenFiles[hostfs.PathKey(fileName, currentDirectory, cs)] = struct{}{}
+		}
 	}
+	if destUnresolvedSymlinks != nil && (len(failedDiskPaths) > 0 || len(seenDirDiskPaths) > 0) {
+		collectUnresolvedSymlinks(
+			failedDiskPaths,
+			seenDirDiskPaths,
+			lookupFS,
+			cs,
+			destFailed,
+			destUnresolvedSymlinks,
+		)
+	}
+}
+
+// collectUnresolvedSymlinks records broken symlinks encountered during failed
+// file lookups or listed directories, plus their resolved os.Readlink targets
+// (handling relative and chained symlinks), so creating a non-script target
+// later invalidates affected Programs cleanly.
+func collectUnresolvedSymlinks(
+	failedPaths []string,
+	seenDirPaths []string,
+	lookupFS vfs.FS,
+	cs tspath.CaseSensitivity,
+	destFailed map[tspath.PathKey]struct{},
+	destLinks map[tspath.PathKey]string,
+) {
+	recordBrokenSymlink := func(linkPath string) {
+		linkKey := hostfs.PathKey(linkPath, "", cs)
+		if _, already := destLinks[linkKey]; already {
+			return
+		}
+		destLinks[linkKey] = linkPath
+		// Follow relative and chained symlink targets (cycle-guarded).
+		cur := linkPath
+		visited := map[string]struct{}{cur: {}}
+		for range 40 {
+			target, err := os.Readlink(filepath.FromSlash(cur))
+			if err != nil || target == "" {
+				break
+			}
+			next := target
+			if !filepath.IsAbs(next) {
+				next = filepath.Join(filepath.FromSlash(tspath.GetDirectoryPath(cur)), next)
+			}
+			next = tspath.NormalizePath(filepath.Clean(next))
+			if !tspath.IsRootedDiskPath(next) {
+				break
+			}
+			destFailed[hostfs.PathKey(next, "", cs)] = struct{}{}
+			if canonical := tspath.NormalizePath(config.FreezeFileIdentity(next, lookupFS).CanonicalPath); canonical != "" && canonical != next {
+				destFailed[hostfs.PathKey(canonical, "", cs)] = struct{}{}
+			}
+			if _, seen := visited[next]; seen {
+				break
+			}
+			visited[next] = struct{}{}
+			cur = next
+		}
+	}
+
+	checkedPaths := make(map[string]struct{})
+	for _, p := range failedPaths {
+		for cur := p; cur != "" && tspath.IsRootedDiskPath(cur); {
+			if _, seen := checkedPaths[cur]; seen {
+				break
+			}
+			checkedPaths[cur] = struct{}{}
+			info, err := os.Lstat(filepath.FromSlash(cur))
+			if err != nil {
+				if os.IsNotExist(err) {
+					parent := tspath.GetDirectoryPath(cur)
+					if parent == cur {
+						break
+					}
+					cur = parent
+					continue
+				}
+				break
+			}
+			if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				if _, statErr := os.Stat(filepath.FromSlash(cur)); statErr != nil {
+					recordBrokenSymlink(cur)
+				}
+			}
+			break
+		}
+	}
+
+	checkedDirs := make(map[string]struct{}, len(seenDirPaths))
+	for _, dir := range seenDirPaths {
+		if _, seen := checkedDirs[dir]; seen {
+			continue
+		}
+		checkedDirs[dir] = struct{}{}
+		entries, err := os.ReadDir(filepath.FromSlash(dir))
+		if err != nil {
+			continue
+		}
+		var workingSymlinks map[string]struct{}
+		workingChecked := false
+		for _, entry := range entries {
+			if entry.Type()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+				continue
+			}
+			if !workingChecked {
+				workingChecked = true
+				if lookupFS != nil {
+					if rootedDir, ok := tspath.TryRootedPathFromAbsolute(dir); ok {
+						workingSymlinks = lookupFS.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir)).Symlinks
+					}
+				}
+			}
+			if _, working := workingSymlinks[entry.Name()]; working {
+				continue
+			}
+			fullPath := tspath.CombinePaths(dir, entry.Name())
+			if _, statErr := os.Stat(filepath.FromSlash(fullPath)); statErr != nil {
+				recordBrokenSymlink(fullPath)
+			}
+		}
+	}
+}
+
+func hasResolvedUnresolvedSymlink(links map[tspath.PathKey]string, fsys vfs.FS) bool {
+	if len(links) == 0 || fsys == nil {
+		return false
+	}
+	for _, symPath := range links {
+		if hostfs.VFSStat(fsys, symPath) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func failedLookupPathSetMatches(failedLookups map[tspath.PathKey]struct{}, path tspath.PathKey) bool {
@@ -1839,6 +2240,26 @@ func (s *lintProgramState) seenFileMatches(id *eventPathIdentity) bool {
 	}
 	return matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
 		_, ok := s.seenFiles[key]
+		return ok
+	})
+}
+
+func (s *lintProgramState) seenDirMatches(parentID *eventPathIdentity) bool {
+	if parentID == nil || len(s.seenDirs) == 0 {
+		return false
+	}
+	return matchesProjectRoots(s.root, s.commandLines, parentID, func(key tspath.PathKey) bool {
+		_, ok := s.seenDirs[key]
+		return ok
+	})
+}
+
+func (s *lintProgramState) extendedConfigMatches(id *eventPathIdentity) bool {
+	if len(s.extendedConfigs) == 0 {
+		return false
+	}
+	return matchesProjectRoots(s.root, s.commandLines, id, func(key tspath.PathKey) bool {
+		_, ok := s.extendedConfigs[key]
 		return ok
 	})
 }
@@ -2001,10 +2422,13 @@ func (s *lintProgramState) sourceIdentityMatchesUnaliased(
 
 func newEvictedProgramDeps(state *lintProgramState, fs vfs.FS) *evictedProgramDeps {
 	deps := &evictedProgramDeps{
-		root:          state.root,
-		commandLines:  state.commandLines,
-		sourcePaths:   make(map[tspath.PathKey]struct{}),
-		failedLookups: maps.Clone(state.failedLookups),
+		root:               state.root,
+		commandLines:       state.commandLines,
+		sourcePaths:        make(map[tspath.PathKey]struct{}),
+		failedLookups:      maps.Clone(state.failedLookups),
+		seenDirs:           maps.Clone(state.seenDirs),
+		extendedConfigs:    maps.Clone(state.extendedConfigs),
+		unresolvedSymlinks: maps.Clone(state.unresolvedSymlinks),
 	}
 	addKey := func(key tspath.PathKey) {
 		if key != "" {
@@ -2050,6 +2474,26 @@ func (d *evictedProgramDeps) matchesFailedLookup(id *eventPathIdentity) bool {
 	}
 	return matchesProjectRoots(d.root, d.commandLines, id, func(path tspath.PathKey) bool {
 		return failedLookupPathSetMatches(d.failedLookups, path)
+	})
+}
+
+func (d *evictedProgramDeps) matchesSeenDir(parentID *eventPathIdentity) bool {
+	if d == nil || parentID == nil || len(d.seenDirs) == 0 {
+		return false
+	}
+	return matchesProjectRoots(d.root, d.commandLines, parentID, func(key tspath.PathKey) bool {
+		_, ok := d.seenDirs[key]
+		return ok
+	})
+}
+
+func (d *evictedProgramDeps) matchesExtendedConfig(id *eventPathIdentity) bool {
+	if d == nil || len(d.extendedConfigs) == 0 {
+		return false
+	}
+	return matchesProjectRoots(d.root, d.commandLines, id, func(key tspath.PathKey) bool {
+		_, ok := d.extendedConfigs[key]
+		return ok
 	})
 }
 

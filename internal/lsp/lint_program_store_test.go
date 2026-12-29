@@ -3568,3 +3568,315 @@ func TestLintProgramStoreDirectoryGroupedAliasedSources(t *testing.T) {
 		t.Fatalf("regular file %q was unexpectedly marked aliased", reg0Key)
 	}
 }
+
+func TestLintProgramStoreWatchedSiblingNonScriptFileInListedDirInvalidates(t *testing.T) {
+	// Mirrors node/file-extension-in-import: helper.js exists and linting
+	// enumerates its directory; creating or deleting sibling helper.css must
+	// invalidate the affected project (both resident and evicted) without
+	// disrupting unrelated projects.
+	for _, evicted := range []bool{false, true} {
+		name := "resident"
+		if evicted {
+			name = "evicted"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+			if evicted {
+				f.store.maxPrograms = 1
+			}
+
+			const indexText = "import './helper.js';\n"
+			cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true,"allowJs":true,"module":"esnext","moduleResolution":"bundler"},"files":["src/index.js","src/helper.js"]}`)
+			f.writeFile(t, "pkg-a/src/helper.js", "export const x = 1;\n")
+			indexA := f.writeFile(t, "pkg-a/src/index.js", indexText)
+
+			cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b = 1;\n")
+
+			uriA := documentURIFromPath(indexA)
+			uriB := documentURIFromPath(indexB)
+			s.documents[uriA] = indexText
+			s.documents[uriB] = "export const b = 1;\n"
+
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"pkg-a/**/*.js"},
+						Plugins:         []string{"node"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-a/tsconfig.json"}}},
+						Rules:           config.Rules{"node/file-extension-in-import": []any{"error", "never"}},
+					},
+					{
+						Files:           []string{"pkg-b/**/*.ts"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-b/tsconfig.json"}}},
+						Rules:           config.Rules{"no-debugger": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			// Initial lint: only helper.js exists -> node/file-extension-in-import
+			// flags ".js" as unnecessary and lists pkg-a/src via GetAccessibleEntries.
+			// Because tsconfig uses explicit "files", the first lint registers the
+			// lazy directory watcher for pkg-a/src (dropping the uncovered Program);
+			// the second lint observes full coverage and retains pkg-a with
+			// pkg-a/src recorded in seenDirs.
+			if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+				t.Fatalf("initial pushDiagnostics(pkg-a): %v", err)
+			}
+			if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+				t.Fatalf("second pushDiagnostics(pkg-a): %v", err)
+			}
+			if len(s.diagnostics[uriA]) != 1 || s.diagnostics[uriA][0].RuleName != "node/file-extension-in-import" {
+				t.Fatalf("initial pkg-a diagnostics = %+v, want 1 node/file-extension-in-import", s.diagnostics[uriA])
+			}
+			if len(s.diagnostics[uriA][0].Fixes()) != 1 {
+				t.Fatalf("initial pkg-a fixes = %+v, want 1 fix removing .js when helper.js is unique", s.diagnostics[uriA][0].Fixes())
+			}
+			if err := s.pushDiagnostics(context.Background(), uriB); err != nil {
+				t.Fatalf("initial pushDiagnostics(pkg-b): %v", err)
+			}
+
+			keyA := lintProgramLexicalPathID(cfgA, s.fs)
+			keyB := lintProgramLexicalPathID(cfgB, s.fs)
+			progB1 := f.store.programs[keyB].program
+			if evicted {
+				if f.store.programs[keyA] != nil || f.store.evictedPrograms[keyA] == nil {
+					t.Fatal("expected pkg-a evicted into evictedPrograms")
+				}
+			} else if f.store.programs[keyA] == nil {
+				t.Fatal("expected pkg-a resident")
+			}
+
+			// Creating sibling non-script helper.css makes the stem ambiguous so
+			// node/file-extension-in-import suppresses its autofix; watched Created
+			// must invalidate pkg-a while keeping unrelated pkg-b resident.
+			cssPath := f.writeFile(t, "pkg-a/src/helper.css", "body {}\n")
+			genA := s.docGeneration[uriA]
+			genB := s.docGeneration[uriB]
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(cssPath),
+					Type: lsproto.FileChangeTypeCreated,
+				}},
+			}); err != nil {
+				t.Fatalf("handleDidChangeWatchedFiles(Created helper.css): %v", err)
+			}
+			if s.docGeneration[uriA] == genA {
+				t.Fatal("creating sibling helper.css did not invalidate pkg-a/src/index.js")
+			}
+			if f.store.programs[keyA] != nil {
+				t.Fatal("creating sibling helper.css did not evict resident pkg-a")
+			}
+			if s.docGeneration[uriB] != genB || f.store.programs[keyB] == nil || f.store.programs[keyB].program != progB1 {
+				t.Fatal("creating pkg-a/src/helper.css disrupted unrelated pkg-b")
+			}
+
+			if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+				t.Fatalf("refreshed pushDiagnostics(pkg-a): %v", err)
+			}
+			if len(s.diagnostics[uriA]) != 1 || len(s.diagnostics[uriA][0].Fixes()) != 0 {
+				t.Fatalf("expected autofix suppressed after helper.css appeared, got diagnostics=%+v fixes=%+v", s.diagnostics[uriA], s.diagnostics[uriA][0].Fixes())
+			}
+
+			// Deleting sibling helper.css restores the autofix.
+			if evicted {
+				if err := s.pushDiagnostics(context.Background(), uriB); err != nil {
+					t.Fatal(err)
+				}
+				progB1 = f.store.programs[keyB].program
+			}
+			if err := os.Remove(cssPath); err != nil {
+				t.Fatal(err)
+			}
+			genA = s.docGeneration[uriA]
+			genB = s.docGeneration[uriB]
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(cssPath),
+					Type: lsproto.FileChangeTypeDeleted,
+				}},
+			}); err != nil {
+				t.Fatalf("handleDidChangeWatchedFiles(Deleted helper.css): %v", err)
+			}
+			if s.docGeneration[uriA] == genA {
+				t.Fatal("deleting sibling helper.css did not invalidate pkg-a/src/index.js")
+			}
+			if s.docGeneration[uriB] != genB || f.store.programs[keyB] == nil || f.store.programs[keyB].program != progB1 {
+				t.Fatal("deleting pkg-a/src/helper.css disrupted unrelated pkg-b")
+			}
+			if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+				t.Fatalf("post-delete pushDiagnostics(pkg-a): %v", err)
+			}
+			if len(s.diagnostics[uriA]) != 1 || s.diagnostics[uriA][0].RuleName != "node/file-extension-in-import" || len(s.diagnostics[uriA][0].Fixes()) != 1 {
+				t.Fatalf("expected autofix restored after helper.css deleted, got diagnostics=%+v", s.diagnostics[uriA])
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreWatchedExtensionlessExtendedTsconfigInvalidates(t *testing.T) {
+	for _, evicted := range []bool{false, true} {
+		name := "resident"
+		if evicted {
+			name = "evicted"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			if evicted {
+				f.store.maxPrograms = 1
+			}
+			basePath := f.writeFile(t, "pkg-a/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":false}}`)
+			cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"extends":"./tsconfig.base","include":["src/**/*.ts"]}`)
+			const indexText = "export const x: string = null;\n"
+			indexA := f.writeFile(t, "pkg-a/src/index.ts", indexText)
+
+			cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b = 1;\n")
+
+			uriA := documentURIFromPath(indexA)
+			uriB := documentURIFromPath(indexB)
+			f.server.documents[uriA] = indexText
+			f.server.documents[uriB] = "export const b = 1;\n"
+
+			progA1 := f.load(t, cfgA, indexA)
+			rootedIndexA := tspath.RootedFilePathFromAbsolute(indexA)
+			if diags := progA1.GetSemanticDiagnostics(context.Background(), progA1.GetSourceFile(rootedIndexA)); len(diags) != 0 {
+				t.Fatalf("initial diagnostics = %v, want 0", diags)
+			}
+			progB1 := f.load(t, cfgB, indexB)
+
+			keyA := lintProgramLexicalPathID(cfgA, f.server.fs)
+			keyB := lintProgramLexicalPathID(cfgB, f.server.fs)
+			if evicted {
+				if f.store.programs[keyA] != nil || f.store.evictedPrograms[keyA] == nil {
+					t.Fatal("expected pkg-a evicted into evictedPrograms")
+				}
+			} else if f.store.programs[keyA] == nil {
+				t.Fatal("expected pkg-a resident")
+			}
+
+			// Modify extensionless ./tsconfig.base and send Changed at canonical path.
+			f.writeFile(t, "pkg-a/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":true}}`)
+			canonicalBase := tspath.NormalizePath(f.server.fs.Realpath(tspath.RootedPathFromAbsolute(basePath)).AsString())
+			if canonicalBase == "" {
+				canonicalBase = basePath
+			}
+			update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(canonicalBase),
+				Type: lsproto.FileChangeTypeChanged,
+			}})
+			if !slices.Contains(update.affectedOwners, uriA) {
+				t.Fatalf("modifying extensionless tsconfig.base affected %v, want %s", update.affectedOwners, uriA)
+			}
+			if slices.Contains(update.affectedOwners, uriB) {
+				t.Fatalf("modifying pkg-a/tsconfig.base spuriously affected unrelated %s", uriB)
+			}
+			if f.store.programs[keyA] != nil {
+				t.Fatal("modifying extensionless tsconfig.base retained stale pkg-a Program")
+			}
+			if f.store.programs[keyB] == nil || f.store.programs[keyB].program != progB1 {
+				t.Fatal("modifying pkg-a/tsconfig.base evicted unrelated pkg-b")
+			}
+
+			progA2 := f.load(t, cfgA, indexA)
+			foundNullError := false
+			for _, d := range progA2.GetSemanticDiagnostics(context.Background(), progA2.GetSourceFile(rootedIndexA)) {
+				if d.Code() == 2322 {
+					foundNullError = true
+				}
+			}
+			if !foundNullError {
+				t.Fatal("reloaded pkg-a did not pick up strictNullChecks from updated extensionless tsconfig.base")
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreWatchedBrokenDeclarationSymlinkNonScriptTargetCreated(t *testing.T) {
+	for _, evicted := range []bool{false, true} {
+		name := "resident"
+		if evicted {
+			name = "evicted"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			if evicted {
+				f.store.maxPrograms = 1
+			}
+
+			sharedDir := tspath.ResolvePath(f.root, "shared")
+			if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			genDir := tspath.ResolvePath(f.root, "app/generated")
+			if err := os.MkdirAll(genDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Broken declaration symlink targeting a non-script `.generated` path via relative target.
+			if err := os.Symlink("../../shared/dep.generated", tspath.ResolvePath(genDir, "dep.d.ts")); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+
+			const indexText = "import { value } from './generated/dep';\nexport const out: string = value;\n"
+			cfgA := f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+			indexA := f.writeFile(t, "app/index.ts", indexText)
+
+			cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b = 1;\n")
+
+			uriA := documentURIFromPath(indexA)
+			uriB := documentURIFromPath(indexB)
+			f.server.documents[uriA] = indexText
+			f.server.documents[uriB] = "export const b = 1;\n"
+
+			progA1 := f.load(t, cfgA, indexA)
+			rootedIndexA := tspath.RootedFilePathFromAbsolute(indexA)
+			if diags := progA1.GetSemanticDiagnostics(context.Background(), progA1.GetSourceFile(rootedIndexA)); len(diags) == 0 {
+				t.Fatal("expected initial unresolved module diagnostic while dep.d.ts symlink is broken")
+			}
+			progB1 := f.load(t, cfgB, indexB)
+
+			keyA := lintProgramLexicalPathID(cfgA, f.server.fs)
+			keyB := lintProgramLexicalPathID(cfgB, f.server.fs)
+			if evicted {
+				if f.store.programs[keyA] != nil || f.store.evictedPrograms[keyA] == nil {
+					t.Fatal("expected app evicted into evictedPrograms")
+				}
+			} else if f.store.programs[keyA] == nil {
+				t.Fatal("expected app resident")
+			}
+
+			// Create the non-script physical target and send Created for shared/dep.generated.
+			targetPath := f.writeFile(t, "shared/dep.generated", "export declare const value: string;\n")
+			update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(targetPath),
+				Type: lsproto.FileChangeTypeCreated,
+			}})
+			if !slices.Contains(update.affectedOwners, uriA) && !update.fullRefresh {
+				t.Fatalf("creating non-script symlink target shared/dep.generated did not invalidate app: %+v", update)
+			}
+			if slices.Contains(update.affectedOwners, uriB) {
+				t.Fatalf("creating shared/dep.generated spuriously affected unrelated %s", uriB)
+			}
+			if f.store.programs[keyA] != nil {
+				t.Fatal("creating shared/dep.generated retained stale app Program")
+			}
+			if f.store.programs[keyB] == nil || f.store.programs[keyB].program != progB1 {
+				t.Fatal("creating shared/dep.generated disrupted unrelated pkg-b")
+			}
+
+			progA2 := f.load(t, cfgA, indexA)
+			if diags := progA2.GetSemanticDiagnostics(context.Background(), progA2.GetSourceFile(rootedIndexA)); len(diags) != 0 {
+				t.Fatalf("expected 0 semantic diagnostics after shared/dep.generated appeared, got %v", diags)
+			}
+		})
+	}
+}

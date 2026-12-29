@@ -2,8 +2,10 @@ package utils
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 func TestRotatingCacheRotationPromotionAndEviction(t *testing.T) {
@@ -197,4 +199,74 @@ func TestRotatingCacheConcurrentRaceSafety(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestRotatingCachePromotionRetainsOriginalKeyBacking(t *testing.T) {
+	t.Run("Get promotion", func(t *testing.T) {
+		cache := NewRotatingCache[string, int](2)
+		origKey := strings.Clone("hot-pattern")
+		origPtr := unsafe.StringData(origKey)
+
+		cache.Put(origKey, 1)
+		cache.Put("b", 2)
+		cache.Put("c", 3) // rotates {origKey, b} -> previous
+
+		bigBuf := make([]byte, 1<<20)
+		copy(bigBuf, "hot-pattern")
+		lookupKey := unsafe.String(&bigBuf[0], len("hot-pattern"))
+		lookupPtr := unsafe.StringData(lookupKey)
+		if lookupPtr == origPtr {
+			t.Fatal("test setup failed: lookup and original keys share backing array")
+		}
+
+		got, ok := cache.Get(lookupKey)
+		if !ok || got != 1 {
+			t.Fatalf("Get(lookupKey) = (%d, %v), want (1, true)", got, ok)
+		}
+		var storedMapKey string
+		for k := range cache.current {
+			if k == "hot-pattern" {
+				storedMapKey = k
+				break
+			}
+		}
+		if unsafe.StringData(storedMapKey) != origPtr {
+			t.Fatal("Get promotion replaced original stored map key with caller lookup key")
+		}
+		if unsafe.StringData(cache.current[lookupKey].key) != origPtr {
+			t.Fatal("Get promotion replaced stored entry key with caller lookup key")
+		}
+		if unsafe.StringData(storedMapKey) == lookupPtr {
+			t.Fatal("Get promotion retained 1 MiB lookup buffer")
+		}
+	})
+
+	t.Run("LoadOrStore promotion", func(t *testing.T) {
+		cache := NewRotatingCache[string, int](2)
+		origKey := strings.Clone("hot-pattern")
+		origPtr := unsafe.StringData(origKey)
+
+		cache.Put(origKey, 7)
+		cache.Put("b", 2)
+		cache.Put("c", 3) // rotates {origKey, b} -> previous
+
+		bigBuf := make([]byte, 1<<20)
+		copy(bigBuf, "hot-pattern")
+		lookupKey := unsafe.String(&bigBuf[0], len("hot-pattern"))
+
+		actual, loaded := cache.LoadOrStore(lookupKey, 99)
+		if !loaded || actual != 7 {
+			t.Fatalf("LoadOrStore(lookupKey) = (%d, %v), want (7, true)", actual, loaded)
+		}
+		var storedMapKey string
+		for k := range cache.current {
+			if k == "hot-pattern" {
+				storedMapKey = k
+				break
+			}
+		}
+		if unsafe.StringData(storedMapKey) != origPtr {
+			t.Fatal("LoadOrStore promotion replaced original stored map key with caller lookup key")
+		}
+	})
 }
