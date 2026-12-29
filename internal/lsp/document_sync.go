@@ -29,6 +29,7 @@ func (s *Server) handleDidOpen(ctx context.Context, params *lsproto.DidOpenTextD
 	}
 	s.invalidateDocumentInputs(uri, affected)
 
+	delete(s.coveredOpenURIs, uri)
 	s.refreshUncoveredDocument(ctx, uri)
 	if s.initialized {
 		s.queueDiagnostics(uri)
@@ -93,6 +94,8 @@ func (s *Server) handleDidSave(ctx context.Context, params *lsproto.DidSaveTextD
 		update.fullRefresh = true
 	}
 
+	delete(s.coveredOpenURIs, uri)
+	delete(s.codeActionSuppressed, uri)
 	s.refreshUncoveredDocument(ctx, uri)
 
 	if s.initialized {
@@ -124,12 +127,17 @@ func (s *Server) refreshUncoveredDocument(ctx context.Context, uri lsproto.Docum
 	if !s.configDiscoveryActive || !isDiskDocumentURI(uri) || !isLintableScriptFile(uri) {
 		return
 	}
+	if s.isDocumentGitPolicyChecked(uri) {
+		return
+	}
 	identity := config.FreezeFileIdentity(uriToPath(uri), s.fs)
 	directory := lspGitDirectory(identity)
 	if s.gitPolicy.CoversDirectory(directory) {
+		s.markDocumentGitPolicyChecked(uri)
 		return
 	}
 	if _, failed := s.failedGitPolicyDirectories[directory]; failed {
+		s.markDocumentGitPolicyChecked(uri)
 		return
 	}
 	if _, err := s.refreshConfig(ctx); err != nil {
@@ -137,8 +145,34 @@ func (s *Server) refreshUncoveredDocument(ctx context.Context, uri lsproto.Docum
 			s.failedGitPolicyDirectories = make(map[string]struct{})
 		}
 		s.failedGitPolicyDirectories[directory] = struct{}{}
+		s.markDocumentGitPolicyChecked(uri)
 		log.Printf("[rslint] Failed to collect Git policy for %s: %v", uri, err)
+		return
 	}
+	if s.gitPolicy.CoversDirectory(directory) {
+		s.markDocumentGitPolicyChecked(uri)
+	}
+}
+
+func (s *Server) isDocumentGitPolicyChecked(uri lsproto.DocumentUri) bool {
+	if s.coveredOpenURIsPolicy != s.gitPolicy {
+		clear(s.coveredOpenURIs)
+		s.coveredOpenURIsPolicy = s.gitPolicy
+		return false
+	}
+	_, checked := s.coveredOpenURIs[uri]
+	return checked
+}
+
+func (s *Server) markDocumentGitPolicyChecked(uri lsproto.DocumentUri) {
+	if s.coveredOpenURIsPolicy != s.gitPolicy {
+		clear(s.coveredOpenURIs)
+		s.coveredOpenURIsPolicy = s.gitPolicy
+	}
+	if s.coveredOpenURIs == nil {
+		s.coveredOpenURIs = make(map[lsproto.DocumentUri]struct{})
+	}
+	s.coveredOpenURIs[uri] = struct{}{}
 }
 
 // shouldForwardDidSave suppresses only saves that are known to describe an
@@ -152,6 +186,8 @@ func (s *Server) handleDidClose(ctx context.Context, params *lsproto.DidCloseTex
 	log.Printf("Handling didClose: %s", params.TextDocument.Uri)
 	uri := params.TextDocument.Uri
 	delete(s.documents, uri)
+	delete(s.coveredOpenURIs, uri)
+	delete(s.codeActionSuppressed, uri)
 	delete(s.lintSchedule.pending, uri)
 	// Bump (do NOT delete) the generation on close so any in-flight plugin
 	// result for this URI is stale. Keeping the counter monotonic — rather

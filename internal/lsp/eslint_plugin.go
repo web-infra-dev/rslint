@@ -285,11 +285,8 @@ func (s *Server) mergePluginDiagnostics(r pluginLintResult) {
 	merged := append(s.diagnostics[r.uri], r.diags...)
 	s.diagnostics[r.uri] = merged
 
-	lspDiags := make([]*lsproto.Diagnostic, 0, len(merged))
 	editorHasBOM := strings.HasPrefix(s.documents[r.uri], utils.BOM)
-	for _, d := range merged {
-		lspDiags = append(lspDiags, convertRuleDiagnosticToLSP(d, editorHasBOM))
-	}
+	lspDiags := convertRuleDiagnosticsToLSP(merged, editorHasBOM)
 	if err := s.PublishDiagnostics(s.backgroundCtx, &lsproto.PublishDiagnosticsParams{
 		Uri:         r.uri,
 		Diagnostics: lspDiags,

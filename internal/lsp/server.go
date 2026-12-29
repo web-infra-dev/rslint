@@ -194,6 +194,14 @@ type Server struct {
 	gitPolicy *config.GitPolicy
 	// Failed uncovered-directory refreshes belong to the committed generation.
 	failedGitPolicyDirectories   map[string]struct{}
+	// coveredOpenURIs caches open document URIs already verified against the
+	// current committed gitPolicy (or recorded in failedGitPolicyDirectories)
+	// so per-keystroke didChange skips disk Realpath/Stat in refreshUncoveredDocument.
+	coveredOpenURIs              map[lsproto.DocumentUri]struct{}
+	coveredOpenURIsPolicy        *config.GitPolicy
+	configGeneration             uint64
+	codeActionSuppressed         map[lsproto.DocumentUri]bool
+	codeActionSuppressedKey      codeActionSuppressionKey
 	gitPolicyWatcherID           project.WatcherID
 	gitPolicyWatcherGeneration   uint64
 	gitPolicyWatcherKey          string
@@ -885,6 +893,8 @@ func decodeParams[Req any](req *lsproto.RequestMessage) (Req, error) {
 func (s *Server) handleShutdown(ctx context.Context, params lsproto.NoParams) (lsproto.ShutdownResponse, error) {
 	s.shuttingDown.Store(true)
 	s.initialized = false
+	clear(s.coveredOpenURIs)
+	clear(s.codeActionSuppressed)
 	s.invalidateOpenDocumentDiagnostics()
 	s.finishGenerationReleases()
 	s.invalidateLintProjectCaches()

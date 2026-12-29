@@ -23,6 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
@@ -1967,19 +1968,23 @@ func TestLintProgramStoreUnrelatedEventsBoundSourceQueries(t *testing.T) {
 	secondURI := documentURIFromPath(tspath.ResolvePath(tspath.GetDirectoryPath(fixture.sourcePath), "file-0.ts"))
 	fixture.server.documents[secondURI] = content
 	load, _, finalize := fixture.request(secondURI)
-	second, source, err := load(secondConfig)
+	_, source, err := load(secondConfig)
 	finalize()
 	if err != nil || source == nil || len(fixture.store.programs) != 2 {
 		t.Fatalf("expected two resident Programs: source=%v error=%v", source, err)
 	}
 	countingFS.calls.Store(0)
 	fixture.store.DidChange(unrelatedURI, content+"// edit\n")
-	// Allow the event target and directory identities as well as each unique
-	// source. Repeated full source scans would exceed this bound.
-	if calls, limit := countingFS.calls.Load(), int64(len(second.GetSourceFiles())+20); calls > limit {
-		t.Fatalf("cold edit performed %d realpath calls; want at most %d", calls, limit)
+	// Unrelated edits must stay O(1) without falling back to full-Program
+	// canonical source scans across unrelated resident Programs.
+	if calls := countingFS.calls.Load(); calls > 3 {
+		t.Fatalf("unrelated edit performed %d realpath calls; want O(1)", calls)
 	}
+	// Direct SourceFileForPath still caches its canonical index once explicitly warmed.
 	for _, state := range fixture.store.programs {
+		if source := state.sources.SourceFileForPath(unrelatedPath, nil); source != nil {
+			t.Fatal("unrelated file resolved to a Program source")
+		}
 		source := state.sources.SourceFileForPath(unrelatedPath, func() vfs.FS {
 			t.Fatal("warm lookup requested a cold-index filesystem")
 			return nil
@@ -3690,4 +3695,184 @@ func TestLintProgramStoreWatchedSoundnessRegressions(t *testing.T) {
 			t.Fatalf("expected 0 diagnostics after shared/dep.generated appeared, got %v", diags)
 		}
 	})
+}
+
+func TestHandleDidChangeCoveredURISkipsRealpathAndPreservesAliasInvalidation(t *testing.T) {
+	t.Run("didChange skips disk Realpath/Stat for covered open URI and invalidates on close/watch/save", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		filePath := tspath.ResolvePath(root, "src/index.ts")
+		if err := os.MkdirAll(tspath.GetDirectoryPath(filePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		const content = "export const x = 1;\n"
+		if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		countingFS := &statAndRealpathCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+		s := newTestServer()
+		s.outgoingQueue = make(chan *lsproto.Message, 16)
+		s.cwd = root
+		s.fs = countingFS
+		s.initialized = true
+		s.configDiscoveryActive = true
+		s.gitPolicy = config.CollectGitPolicy(nil, root, countingFS, nil, config.ResolveDirectoryIdentities([]string{root}, countingFS))
+		installJSConfigsForTest(s, map[string]config.RslintConfig{root: {{Rules: config.Rules{"no-var": "error"}}}})
+
+		uri := documentURIFromPath(filePath)
+		if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+			TextDocument: &lsproto.TextDocumentItem{
+				Uri:        uri,
+				LanguageId: "typescript",
+				Version:    1,
+				Text:       content,
+			},
+		}); err != nil {
+			t.Fatalf("handleDidOpen: %v", err)
+		}
+		if _, covered := s.coveredOpenURIs[uri]; !covered {
+			t.Fatal("expected didOpen to cache covered URI")
+		}
+
+		// Per-keystroke didChange on a covered URI must perform zero disk
+		// Realpath/Stat calls in refreshUncoveredDocument.
+		countingFS.realpathCalls.Store(0)
+		countingFS.statCalls.Store(0)
+		for version := int32(2); version <= 5; version++ {
+			if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, version, content+"// edit\n")); err != nil {
+				t.Fatalf("handleDidChange(%d): %v", version, err)
+			}
+		}
+		if got := countingFS.realpathCalls.Load(); got != 0 {
+			t.Fatalf("didChange on covered URI called Realpath %d times, want 0", got)
+		}
+		if got := countingFS.statCalls.Load(); got != 0 {
+			t.Fatalf("didChange on covered URI called Stat %d times, want 0", got)
+		}
+
+		// Watched-file notification clears coveredOpenURIs so the next edit rechecks.
+		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{}); err != nil {
+			t.Fatalf("handleDidChangeWatchedFiles: %v", err)
+		}
+		if len(s.coveredOpenURIs) != 0 {
+			t.Fatalf("watched-file change did not clear coveredOpenURIs: %v", s.coveredOpenURIs)
+		}
+		countingFS.realpathCalls.Store(0)
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 6, content+"// after watch\n")); err != nil {
+			t.Fatalf("handleDidChange after watch: %v", err)
+		}
+		if countingFS.realpathCalls.Load() == 0 {
+			t.Fatal("expected first didChange after watched-file change to re-verify coverage")
+		}
+		if _, covered := s.coveredOpenURIs[uri]; !covered {
+			t.Fatal("expected URI to be re-cached after watch re-verification")
+		}
+
+		// didSave rechecks and re-caches coverage; didClose removes the URI.
+		countingFS.realpathCalls.Store(0)
+		saved := content + "// after watch\n"
+		if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+			Text:         &saved,
+		}); err != nil {
+			t.Fatalf("handleDidSave: %v", err)
+		}
+		if countingFS.realpathCalls.Load() == 0 {
+			t.Fatal("expected didSave to re-verify coverage")
+		}
+		if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
+			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		}); err != nil {
+			t.Fatalf("handleDidClose: %v", err)
+		}
+		if _, covered := s.coveredOpenURIs[uri]; covered {
+			t.Fatal("didClose left URI in coveredOpenURIs")
+		}
+	})
+
+	t.Run("didChange skips unrelated-Program scans while preserving aliasedPhysicalKeys invalidation", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		const content = "export const value = 1;\n"
+		// Project A: 50 files, unrelated to the alias edit.
+		for i := range 50 {
+			f.writeFile(t, "pkg-a/src/f-"+strconv.Itoa(i)+".ts", content)
+		}
+		cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		entryA := tspath.ResolvePath(f.root, "pkg-a/src/f-0.ts")
+		uriA := documentURIFromPath(entryA)
+		f.server.documents[uriA] = content
+
+		// Project B: loads a symlinked file pointing to shared/real.ts.
+		realShared := f.writeFile(t, "shared/real.ts", content)
+		if err := os.MkdirAll(tspath.ResolvePath(f.root, "pkg-b/src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkInB := tspath.ResolvePath(f.root, "pkg-b/src/link.ts")
+		if err := os.Symlink(realShared, linkInB); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"files":["src/link.ts"]}`)
+		uriB := documentURIFromPath(linkInB)
+		f.server.documents[uriB] = content
+
+		countingFS := &realpathCountingFS{FS: f.server.fs}
+		f.server.fs = countingFS
+		f.load(t, cfgA, entryA)
+		f.load(t, cfgB, linkInB)
+
+		keyA := lintProgramLexicalPathID(cfgA, f.server.fs)
+		keyB := lintProgramLexicalPathID(cfgB, f.server.fs)
+		if len(f.store.programs) != 2 {
+			t.Fatalf("expected 2 resident Programs, got %d", len(f.store.programs))
+		}
+
+		// Edit shared/real.ts via its physical path: must invalidate Project B via
+		// aliasedPhysicalKeys without scanning Project A's 50 files!
+		realURI := documentURIFromPath(realShared)
+		f.server.documents[realURI] = "export const value = 2;\n"
+		countingFS.calls.Store(0)
+		affected := f.store.DidChange(realURI, "export const value = 2;\n")
+		if calls := countingFS.calls.Load(); calls > 5 {
+			t.Fatalf("alias DidChange performed %d Realpath calls; expected O(1) without scanning unrelated 50-file Program", calls)
+		}
+		if _, stillResidentB := f.store.programs[keyB]; stillResidentB {
+			t.Fatal("Project B was not evicted when its aliasedPhysicalKeys target changed")
+		}
+		if _, stillResidentA := f.store.programs[keyA]; !stillResidentA {
+			t.Fatal("unrelated Project A was unexpectedly evicted")
+		}
+		if !slices.Contains(affected, uriB) || slices.Contains(affected, uriA) {
+			t.Fatalf("affected owners = %v, want [%s] only", affected, uriB)
+		}
+	})
+}
+
+func TestLSPProgramMemoryWeightMatchesNonDefaultLibraryCount(t *testing.T) {
+	if got := lspProgramMemoryWeight(nil); got != lspProgramBaseWeight {
+		t.Fatalf("lspProgramMemoryWeight(nil) = %d, want %d", got, lspProgramBaseWeight)
+	}
+	dir := tspath.NormalizePath(t.TempDir())
+	if err := os.WriteFile(filepath.Join(dir, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"es5","lib":["es5"],"types":[]},"files":["a.ts","b.d.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.d.ts"), []byte("export declare const b: number;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fsys := bundled.WrapFS(osvfs.FS())
+	host := hostfs.CreateCompilerHost(dir, fsys)
+	prog, err := hostfs.CreateProgram(true, fsys, dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	want := lspProgramBaseWeight + lintprogram.NewFromCompiler(prog).NonDefaultLibrarySourceFileCount()
+	got := lspProgramMemoryWeight(prog)
+	if got != want {
+		t.Fatalf("lspProgramMemoryWeight = %d, want %d (total source files = %d)", got, want, len(prog.GetSourceFiles()))
+	}
+	if len(prog.GetSourceFiles()) <= 2 {
+		t.Fatalf("expected default library files in Program, got %d total source files", len(prog.GetSourceFiles()))
+	}
 }

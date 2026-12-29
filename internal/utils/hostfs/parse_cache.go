@@ -482,6 +482,53 @@ func WithASTCache(host compiler.CompilerHost, cache *ParseCache) compiler.Compil
 	return WithCompilerCaches(host, cache, nil)
 }
 
+// WithReadThroughASTCache wraps host so GetSourceFile checks shared (read-only)
+// before falling back to local (optional, read-write) or parsing directly.
+// shared is never mutated, so speculative or transient edits cannot leak into a
+// long-lived resident cache.
+func WithReadThroughASTCache(host compiler.CompilerHost, shared, local *ParseCache) compiler.CompilerHost {
+	if shared == nil && local == nil {
+		return host
+	}
+	if shared == nil {
+		return WithASTCache(host, local)
+	}
+	return &readThroughASTCompilerHost{
+		CompilerHost: host,
+		shared:       shared,
+		local:        local,
+	}
+}
+
+type readThroughASTCompilerHost struct {
+	compiler.CompilerHost
+	shared *ParseCache
+	local  *ParseCache
+}
+
+func (h *readThroughASTCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
+	return HostCurrentDirectory(h.CompilerHost)
+}
+
+func (h *readThroughASTCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	text, ok := h.FS().ReadFile(opts.FileName)
+	if !ok {
+		return nil
+	}
+	scriptKind := core.EnsureScriptKindFromFileName(opts.FileName)
+	hash := xxh3.HashString128(text)
+	key := project.NewParseCacheKey(opts, hash, scriptKind)
+	if value, ok := h.shared.m.Load(key); ok {
+		if sourceFile := cachedSourceFile(value); sourceFile != nil {
+			return sourceFile
+		}
+	}
+	if h.local != nil {
+		return h.local.acquireSnapshot(opts, sourceSnapshot{text: text, hash: hash})
+	}
+	return parser.ParseSourceFile(opts, text, scriptKind)
+}
+
 // WithSourceSnapshots reuses the invocation's immutable source bytes without
 // retaining parsed standalone ASTs in the Program-owned cache.
 func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {

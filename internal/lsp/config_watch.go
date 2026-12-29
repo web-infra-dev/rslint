@@ -209,6 +209,9 @@ func (s *Server) handleDidChangeWatchedFiles(ctx context.Context, params *lsprot
 	if params == nil {
 		return nil
 	}
+	clear(s.coveredOpenURIs)
+	s.configGeneration++
+	clear(s.codeActionSuppressed)
 	if s.lintPrograms != nil {
 		update := s.lintPrograms.didChangeWatchedFiles(params.Changes)
 		if update.fullRefresh {

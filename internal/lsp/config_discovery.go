@@ -846,6 +846,10 @@ func (s *Server) commitDiscoveredConfigSnapshot(ctx context.Context, snapshot *l
 	s.configDiscoveryHasLastGood = snapshot.usableLastGood
 	s.gitPolicy = snapshot.gitPolicy
 	s.failedGitPolicyDirectories = nil
+	clear(s.coveredOpenURIs)
+	s.coveredOpenURIsPolicy = snapshot.gitPolicy
+	s.configGeneration++
+	clear(s.codeActionSuppressed)
 	s.committedGitWatchDirectories = snapshot.gitWatchDirectories
 	for _, ruleName := range snapshot.shadowedPluginRules {
 		fmt.Fprintf(

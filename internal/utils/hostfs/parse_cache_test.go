@@ -1622,3 +1622,76 @@ func TestParseCacheRetainOnlyKeepingBundled(t *testing.T) {
 		t.Fatal("RetainOnly(nil) unexpectedly kept bundled lib AST")
 	}
 }
+
+func TestWithReadThroughASTCacheReadsSharedWithoutMutating(t *testing.T) {
+	const (
+		sharedPath = "/virtual/shared.ts"
+		specPath   = "/virtual/speculative.ts"
+		sharedText = "export const shared = 1;\n"
+		specTextV1 = "export const spec = 1;\n"
+		specTextV2 = "export const spec = 2;\n"
+	)
+	sharedFS := newMemoryReadFS(map[string]string{
+		sharedPath: sharedText,
+		specPath:   specTextV1,
+	})
+	shared := NewParseCache()
+	residentHost := WithASTCache(CreateCompilerHost("/", sharedFS), shared)
+
+	sharedOpts := testParseOpts(sharedPath, ast.ExternalModuleIndicatorOptions{})
+	specOpts := testParseOpts(specPath, ast.ExternalModuleIndicatorOptions{})
+	residentSharedSF := residentHost.GetSourceFile(sharedOpts)
+	if residentSharedSF == nil {
+		t.Fatal("expected resident shared SourceFile")
+	}
+
+	countEntries := func(c *ParseCache) int {
+		n := 0
+		c.m.Range(func(_, _ any) bool {
+			n++
+			return true
+		})
+		return n
+	}
+	if got := countEntries(shared); got != 1 {
+		t.Fatalf("shared cache entries before read-through = %d, want 1", got)
+	}
+
+	// Read-through with a request-local cache: hits shared for unmodified files,
+	// caches misses only in local, and never writes into shared.
+	local := NewParseCache()
+	specFS := newMemoryReadFS(map[string]string{
+		sharedPath: sharedText,
+		specPath:   specTextV2,
+	})
+	rtHost := WithReadThroughASTCache(CreateCompilerHost("/", specFS), shared, local)
+	if got := rtHost.GetSourceFile(sharedOpts); got != residentSharedSF {
+		t.Fatal("read-through host did not reuse AST from shared ParseCache")
+	}
+	specSF1 := rtHost.GetSourceFile(specOpts)
+	specSF2 := rtHost.GetSourceFile(specOpts)
+	if specSF1 == nil || specSF1 != specSF2 {
+		t.Fatal("read-through host with local cache did not reuse local miss")
+	}
+	if got := countEntries(shared); got != 1 {
+		t.Fatalf("shared cache was mutated by read-through host: entries = %d, want 1", got)
+	}
+	if got := countEntries(local); got != 1 {
+		t.Fatalf("local cache entries = %d, want 1", got)
+	}
+
+	// Read-through without a local cache: still hits shared, parses misses fresh,
+	// and leaves shared untouched.
+	noLocalHost := WithReadThroughASTCache(CreateCompilerHost("/", specFS), shared, nil)
+	if got := noLocalHost.GetSourceFile(sharedOpts); got != residentSharedSF {
+		t.Fatal("read-through host (no local) did not reuse AST from shared ParseCache")
+	}
+	miss1 := noLocalHost.GetSourceFile(specOpts)
+	miss2 := noLocalHost.GetSourceFile(specOpts)
+	if miss1 == nil || miss2 == nil || miss1 == miss2 {
+		t.Fatal("read-through host (no local) unexpectedly cached miss")
+	}
+	if got := countEntries(shared); got != 1 {
+		t.Fatalf("shared cache was mutated without local cache: entries = %d, want 1", got)
+	}
+}

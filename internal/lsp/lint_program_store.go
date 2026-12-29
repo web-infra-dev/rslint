@@ -19,7 +19,6 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -86,7 +85,13 @@ func lspProgramMemoryWeight(p *compiler.Program) int {
 	if p == nil {
 		return lspProgramBaseWeight
 	}
-	return lspProgramBaseWeight + lintprogram.NewFromCompiler(p).NonDefaultLibrarySourceFileCount()
+	nonDefaultLibCount := 0
+	for _, sf := range p.GetSourceFiles() {
+		if sf == nil || !p.IsSourceFileDefaultLibrary(sf.PathKey()) {
+			nonDefaultLibCount++
+		}
+	}
+	return lspProgramBaseWeight + nonDefaultLibCount
 }
 
 func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
@@ -1234,7 +1239,6 @@ func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.F
 }
 
 type contentUpdateOptions struct {
-	fastOpenLookup              bool
 	invalidatePossibleNewSource bool
 	includeUnchangedOwners      bool
 	preserveContainedMetadata   bool
@@ -1313,14 +1317,7 @@ func (s *lintProgramStore) applyContentUpdate(
 				continue
 			}
 		}
-		var sourceFile *ast.SourceFile
-		if opts.fastOpenLookup {
-			sourceFile = s.sourceFileForOpen(state, id)
-		} else {
-			sourceFile = state.sources.SourceFileForPath(id.fileName, func() vfs.FS {
-				return state.overlayFS.withBaseFS(getDisk())
-			})
-		}
+		sourceFile := s.sourceFileForContentUpdate(state, id)
 		if sourceFile != nil {
 			if !identityKnown && !state.sourceIdentityMatchesUnaliased(sourceFile, id, fsys) {
 				evictProgram(!opts.invalidatePossibleNewSource)
@@ -1362,7 +1359,6 @@ func (s *lintProgramStore) markContent(
 		return nil
 	}
 	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
-		fastOpenLookup:              invalidatePossibleNewSource,
 		invalidatePossibleNewSource: invalidatePossibleNewSource,
 		preserveContainedMetadata:   invalidatePossibleNewSource,
 	})
@@ -1381,18 +1377,43 @@ func (s *lintProgramStore) markSavedContent(
 	})
 }
 
-// sourceFileForOpen avoids a canonical source scan for every unrelated
-// Program when the editor opens a new target. Change and close events use the
-// complete shared lookup because they normally address an existing source.
-func (s *lintProgramStore) sourceFileForOpen(
+// sourceFileForContentUpdate resolves a document content event against one
+// resident Program in O(1) without falling back to a full-Program canonical
+// source scan across unrelated Programs. Any symlink-aliased or duplicate-
+// physical source in state is already recorded in state.aliasedPhysicalKeys
+// (checked before this helper), so unaliased sources are reachable via their
+// exact lexical, case-folded, root-projected, or canonical candidate paths.
+func (s *lintProgramStore) sourceFileForContentUpdate(
 	state *lintProgramState,
 	id *eventPathIdentity,
 ) *ast.SourceFile {
 	if sourceFile := state.sources.SourceFileForCandidate(id.fileName, ""); sourceFile != nil {
 		return sourceFile
 	}
+	if rooted, ok := tspath.TryRootedFilePathFromAbsolute(id.fileName); ok && state.program.GetSourceFile(rooted) != nil {
+		if sourceFile := state.sources.SourceFileForCandidate(id.fileName, id.canonical()); sourceFile != nil {
+			return sourceFile
+		}
+	}
+	if projected, _, ok := state.root.projectPath(id.fileName); ok && projected != id.fileName {
+		if sourceFile := state.sources.SourceFileForCandidate(projected, ""); sourceFile != nil {
+			return sourceFile
+		}
+		if rooted, ok := tspath.TryRootedFilePathFromAbsolute(projected); ok && state.program.GetSourceFile(rooted) != nil {
+			if sourceFile := state.sources.SourceFileForCandidate(projected, id.canonical()); sourceFile != nil {
+				return sourceFile
+			}
+		}
+	}
 	if canonical := id.canonical(); canonical != id.fileName {
-		return state.sources.SourceFileForCandidate(canonical, canonical)
+		if sourceFile := state.sources.SourceFileForCandidate(canonical, canonical); sourceFile != nil {
+			return sourceFile
+		}
+		if projected, _, ok := state.root.projectPath(canonical); ok && projected != id.fileName && projected != canonical {
+			if sourceFile := state.sources.SourceFileForCandidate(projected, canonical); sourceFile != nil {
+				return sourceFile
+			}
+		}
 	}
 	return nil
 }
