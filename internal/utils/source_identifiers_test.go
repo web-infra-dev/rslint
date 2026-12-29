@@ -249,6 +249,15 @@ func TestSourceFileMayHaveIdentifier_Soundness(t *testing.T) {
 			sf := parseTestSourceFile(tc.code, fileName, scriptKind)
 			gotSingle := SourceFileMayHaveIdentifier(sf, tc.target)
 			gotAny := SourceFileMayHaveAnyIdentifier(sf, "nonexistent_sentinel_name", tc.target)
+			matchCalls := map[string]int{}
+			gotMatching := SourceFileMayHaveMatchingIdentifier(
+				sf,
+				[]string{"nonexistent_sentinel_name", tc.target},
+				func(name string) bool {
+					matchCalls[name]++
+					return name == tc.target
+				},
+			)
 			exact := sf.HasIdentifier(tc.target)
 
 			if exact != tc.wantExact {
@@ -259,6 +268,14 @@ func TestSourceFileMayHaveIdentifier_Soundness(t *testing.T) {
 			}
 			if exact && !gotAny {
 				t.Fatalf("FALSE NEGATIVE: SourceFileMayHaveAnyIdentifier(%q) = false, but sf.HasIdentifier = true (code: %q)", tc.target, tc.code)
+			}
+			if exact && !gotMatching {
+				t.Fatalf("FALSE NEGATIVE: SourceFileMayHaveMatchingIdentifier(%q) = false, but sf.HasIdentifier = true (code: %q)", tc.target, tc.code)
+			}
+			for name, count := range matchCalls {
+				if count > 1 {
+					t.Fatalf("match(%q) invoked %d times, want at most 1 (code: %q)", name, count, tc.code)
+				}
 			}
 		})
 	}
@@ -495,6 +512,226 @@ export function formatPath(lineNumber: number, globalThisRef: unknown) {
 		if !SourceFileMayHaveMatchingIdentifier(nil, []string{"Math"}, func(name string) bool { return name == "Math" }) {
 			t.Fatal("nil sourceFile with matching predicate returned false")
 		}
+	})
+
+	t.Run("single-pass escape scan on review fixture with zero allocs", func(t *testing.T) {
+		code := `const data = "` + strings.Repeat(`\n`, 16384) + `";` + "\nexport const clock = /^\\d\\d:\\d\\d$/;"
+		noObjCallsNames := []string{
+			"Math", "JSON", "window", "globalThis", "self",
+			"global", "Reflect", "Intl", "Atomics", "Temporal",
+		}
+		documentNames := []string{"document", "globalThis", "window", "self", "global"}
+
+		t.Run("no_obj_calls undeclared window", func(t *testing.T) {
+			cold := [2]*ast.SourceFile{
+				parseTestSourceFile(code, "/cold0.js", core.ScriptKindJS),
+				parseTestSourceFile(code, "/cold1.js", core.ScriptKindJS),
+			}
+			idx := 0
+			var checked [4]string
+			checkedLen := 0
+			var got bool
+			allocs := testing.AllocsPerRun(1, func() {
+				checkedLen = 0
+				got = SourceFileMayHaveMatchingIdentifier(cold[idx], noObjCallsNames, func(name string) bool {
+					if checkedLen < len(checked) {
+						checked[checkedLen] = name
+					}
+					checkedLen++
+					return false
+				})
+				idx++
+			})
+			if got {
+				t.Fatal("expected false when no escape-matching candidate is declared")
+			}
+			if want := []string{"window"}; checkedLen != len(want) || !slices.Equal(checked[:checkedLen], want) {
+				t.Fatalf("match checked %v (count=%d), want %v", checked[:min(checkedLen, len(checked))], checkedLen, want)
+			}
+			if allocs != 0 {
+				t.Fatalf("SourceFileMayHaveMatchingIdentifier allocated %.0f times, want 0", allocs)
+			}
+		})
+
+		t.Run("no_obj_calls declared window", func(t *testing.T) {
+			sf := parseTestSourceFile(code, "/clock.js", core.ScriptKindJS)
+			var checked []string
+			got := SourceFileMayHaveMatchingIdentifier(sf, noObjCallsNames, func(name string) bool {
+				checked = append(checked, name)
+				return name == "window"
+			})
+			if !got {
+				t.Fatal("expected true when escape-matching candidate window is declared")
+			}
+			if want := []string{"window"}; !slices.Equal(checked, want) {
+				t.Fatalf("match checked %v, want %v", checked, want)
+			}
+		})
+
+		t.Run("no_document_cookie undeclared document and window", func(t *testing.T) {
+			cold := [2]*ast.SourceFile{
+				parseTestSourceFile(code, "/cold0.js", core.ScriptKindJS),
+				parseTestSourceFile(code, "/cold1.js", core.ScriptKindJS),
+			}
+			idx := 0
+			var checked [4]string
+			checkedLen := 0
+			var got bool
+			allocs := testing.AllocsPerRun(1, func() {
+				checkedLen = 0
+				got = SourceFileMayHaveMatchingIdentifier(cold[idx], documentNames, func(name string) bool {
+					if checkedLen < len(checked) {
+						checked[checkedLen] = name
+					}
+					checkedLen++
+					return false
+				})
+				idx++
+			})
+			if got {
+				t.Fatal("expected false when neither document nor window is declared")
+			}
+			if want := []string{"document", "window"}; checkedLen != len(want) || !slices.Equal(checked[:checkedLen], want) {
+				t.Fatalf("match checked %v (count=%d), want %v", checked[:min(checkedLen, len(checked))], checkedLen, want)
+			}
+			if allocs != 0 {
+				t.Fatalf("SourceFileMayHaveMatchingIdentifier allocated %.0f times, want 0", allocs)
+			}
+		})
+	})
+
+	t.Run("single-pass escape scan continues after rejection and stops on exhaustion", func(t *testing.T) {
+		t.Run("rejects earlier escape candidate then matches later escape", func(t *testing.T) {
+			code := "const re = /^\\d\\d:\\d\\d$/;\nconst x = M\\u0061th;\n"
+			sf := parseTestSourceFile(code, "/multi.ts", core.ScriptKindTS)
+			var checked []string
+			got := SourceFileMayHaveMatchingIdentifier(sf, []string{"window", "JSON", "Math", "Reflect"}, func(name string) bool {
+				checked = append(checked, name)
+				return name == "Math"
+			})
+			if !got {
+				t.Fatal("expected true for unicode-escaped Math after window rejection")
+			}
+			if want := []string{"window", "Math"}; !slices.Equal(checked, want) {
+				t.Fatalf("match checked %v, want %v", checked, want)
+			}
+		})
+
+		t.Run("stops scanning once all candidates are rejected", func(t *testing.T) {
+			code := "const a = /^\\d\\d$/;\nconst b = /^\\s\\s$/;\nconst tail = \"" + strings.Repeat(`\n`, 16384) + "\";\nconst c = /^\\d\\d$/;\n"
+			sf := parseTestSourceFile(code, "/exhausted.ts", core.ScriptKindTS)
+			var checked []string
+			got := SourceFileMayHaveMatchingIdentifier(sf, []string{"window", "self"}, func(name string) bool {
+				checked = append(checked, name)
+				return false
+			})
+			if got {
+				t.Fatal("expected false when all candidates are rejected")
+			}
+			if want := []string{"window", "self"}; !slices.Equal(checked, want) {
+				t.Fatalf("match checked %v, want %v", checked, want)
+			}
+		})
+
+		t.Run("line continuation checks each remaining candidate at most once", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				code string
+			}{
+				{name: "LF", code: "const a = \"x\\\ny\";\nconst b = \"p\\\nq\";\n"},
+				{name: "LS", code: "const a = \"x\\\u2028y\";\nconst b = \"p\\\u2029q\";\n"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					sf := parseTestSourceFile(tc.code, "/line-continuation.ts", core.ScriptKindTS)
+					var checked []string
+					got := SourceFileMayHaveMatchingIdentifier(sf, []string{"Math", "JSON", "window"}, func(name string) bool {
+						checked = append(checked, name)
+						return false
+					})
+					if got {
+						t.Fatal("expected false when match rejects all candidates")
+					}
+					if want := []string{"Math", "JSON", "window"}; !slices.Equal(checked, want) {
+						t.Fatalf("match checked %v, want %v", checked, want)
+					}
+				})
+			}
+		})
+
+		t.Run("backslash, control, surrogate, non-ASCII, and EOF escapes only test matching candidates", func(t *testing.T) {
+			// Backslash run + control escape
+			sfSlash := parseTestSourceFile("const a = \"x\\\\y\";\nconst b = \"p\\\\q\";\nconst c = \"m\\tn\\to\";\n", "/slash.ts", core.ScriptKindTS)
+			var checkedSlash []string
+			if SourceFileMayHaveMatchingIdentifier(sfSlash, []string{`a\b`, "a\tb", "Math"}, func(name string) bool {
+				checkedSlash = append(checkedSlash, name)
+				return false
+			}) {
+				t.Fatal("expected false")
+			}
+			if want := []string{`a\b`, "a\tb"}; !slices.Equal(checkedSlash, want) {
+				t.Fatalf("match checked %v, want %v", checkedSlash, want)
+			}
+
+			// Surrogate escape skips ASCII-only candidates
+			sfSurrogate := parseTestSourceFile(`const s = "\uD83D\uDE00";`, "/surrogate.ts", core.ScriptKindTS)
+			var checkedSurrogate []string
+			if !SourceFileMayHaveMatchingIdentifier(sfSurrogate, []string{"Math", "😀", "café"}, func(name string) bool {
+				checkedSurrogate = append(checkedSurrogate, name)
+				return name == "café"
+			}) {
+				t.Fatal("expected true for non-ASCII candidate on surrogate escape")
+			}
+			if want := []string{"😀", "café"}; !slices.Equal(checkedSurrogate, want) {
+				t.Fatalf("match checked %v, want %v", checkedSurrogate, want)
+			}
+
+			// Non-ASCII identity escape only tests candidates containing that rune
+			sfNonASCII := parseTestSourceFile("const s = \"caf\\\u00e9\";", "/non-ascii.ts", core.ScriptKindTS)
+			var checkedNonASCII []string
+			if !SourceFileMayHaveMatchingIdentifier(sfNonASCII, []string{"Math", "😀", "café"}, func(name string) bool {
+				checkedNonASCII = append(checkedNonASCII, name)
+				return name == "café"
+			}) {
+				t.Fatal("expected true for non-ASCII identity escape")
+			}
+			if want := []string{"café"}; !slices.Equal(checkedNonASCII, want) {
+				t.Fatalf("match checked %v, want %v", checkedNonASCII, want)
+			}
+
+			// Unicode escape at EOF only tests candidates ending with the decoded byte
+			sfEOF := parseTestSourceFile(`const x = Mat\u0068`, "/eof.ts", core.ScriptKindTS)
+			var checkedEOF []string
+			if !SourceFileMayHaveMatchingIdentifier(sfEOF, []string{"JSON", "Math", "Reflect"}, func(name string) bool {
+				checkedEOF = append(checkedEOF, name)
+				return name == "Math"
+			}) {
+				t.Fatal("expected true for EOF unicode escape")
+			}
+			if want := []string{"Math"}; !slices.Equal(checkedEOF, want) {
+				t.Fatalf("match checked %v, want %v", checkedEOF, want)
+			}
+		})
+
+		t.Run("more than 64 candidates tracks rejections beyond bitmask", func(t *testing.T) {
+			names := make([]string, 70)
+			for i := range names {
+				names[i] = fmt.Sprintf("item%02d", i)
+			}
+			names[66] = "window"
+			names[68] = "Math"
+			sf := parseTestSourceFile("const a = /^\\d\\d$/;\nconst b = /^\\d\\d$/;\nconst c = M\\u0061th;\n", "/many.ts", core.ScriptKindTS)
+			var checked []string
+			got := SourceFileMayHaveMatchingIdentifier(sf, names, func(name string) bool {
+				checked = append(checked, name)
+				return name == "Math"
+			})
+			if !got {
+				t.Fatal("expected true for candidate at index 68")
+			}
+			if want := []string{"window", "Math"}; !slices.Equal(checked, want) {
+				t.Fatalf("match checked %v, want %v", checked, want)
+			}
+		})
 	})
 }
 

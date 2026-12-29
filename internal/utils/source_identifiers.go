@@ -76,9 +76,7 @@ func SourceFileMayHaveAnyIdentifier(sourceFile *ast.SourceFile, names ...string)
 		}
 	}
 
-	var asciiMask [2]uint64
-	var lastCharMask [2]uint64
-	hasNonASCII := false
+	var state escapeMaskState
 	hasCR := false
 	crChecked := false
 	hasJSDocSig := false
@@ -105,22 +103,24 @@ func SourceFileMayHaveAnyIdentifier(sourceFile *ast.SourceFile, names ...string)
 				return true
 			}
 		}
-		addNameToMasks(name, &asciiMask, &lastCharMask, &hasNonASCII)
+		addNameToMasks(name, &state.asciiMask, &state.lastCharMask, &state.hasNonASCII)
 	}
 
 	if strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	return mayContainEscaped(text, "", names, asciiMask, lastCharMask, hasNonASCII)
+	return mayContainEscaped(text, "", names, nil, &state)
 }
 
 // SourceFileMayHaveMatchingIdentifier reports whether any name in names could
 // appear as an identifier in sourceFile AND satisfies match(name).
 //
 // Each name is scanned against sourceFile.Text() at most once on the verbatim
-// fast path, and match is invoked lazily only for names that may actually
-// appear in sourceFile (so callers such as lazy ctx.Globals checks never wake
-// inline directive parsing on non-matching files and never repeat text scans).
+// fast path, escape fallbacks scan sourceFile.Text() in a single pass, and
+// match is invoked lazily at most once per candidate only when that candidate
+// may actually appear in sourceFile (so callers such as lazy ctx.Globals checks
+// never wake inline directive parsing on non-matching files and never repeat
+// text scans).
 func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []string, match func(string) bool) bool {
 	if len(names) == 0 || match == nil {
 		return false
@@ -138,51 +138,33 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 	}
 
 	text := sourceFile.Text()
-	var rejectedMask uint64
-	var rejectedExtra []bool
-	markRejected := func(i int) {
-		if i < 64 {
-			rejectedMask |= 1 << uint(i)
-			return
-		}
-		if rejectedExtra == nil {
-			rejectedExtra = make([]bool, len(names)-64)
-		}
-		rejectedExtra[i-64] = true
-	}
-	isRejected := func(i int) bool {
-		if i < 64 {
-			return rejectedMask&(1<<uint(i)) != 0
-		}
-		return rejectedExtra != nil && rejectedExtra[i-64]
-	}
+	state := escapeMaskState{remaining: len(names)}
 
 	for i, name := range names {
 		if hasValidVerbatimOccurrence(text, name) {
 			if match(name) {
 				return true
 			}
-			markRejected(i)
+			state.reject(i, len(names))
 		}
 	}
+	if state.remaining == 0 {
+		return false
+	}
 
-	var asciiMask [2]uint64
-	var lastCharMask [2]uint64
-	hasNonASCII := false
 	hasCR := false
 	crChecked := false
 	hasJSDocSig := false
 	jsdocChecked := false
-	remaining := 0
 	for i, name := range names {
-		if isRejected(i) {
+		if state.isRejected(i) {
 			continue
 		}
 		if couldBeNormalizedNumericLiteral(text, name) {
 			if match(name) {
 				return true
 			}
-			markRejected(i)
+			state.reject(i, len(names))
 			continue
 		}
 		if strings.IndexByte(name, '\n') >= 0 {
@@ -194,7 +176,7 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 				if match(name) {
 					return true
 				}
-				markRejected(i)
+				state.reject(i, len(names))
 				continue
 			}
 		}
@@ -207,33 +189,17 @@ func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []str
 				if match(name) {
 					return true
 				}
-				markRejected(i)
+				state.reject(i, len(names))
 				continue
 			}
 		}
-		addNameToMasks(name, &asciiMask, &lastCharMask, &hasNonASCII)
-		remaining++
+		addNameToMasks(name, &state.asciiMask, &state.lastCharMask, &state.hasNonASCII)
 	}
 
-	if remaining == 0 || strings.IndexByte(text, '\\') < 0 {
+	if state.remaining == 0 || strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	if !mayContainEscaped(text, "", names, asciiMask, lastCharMask, hasNonASCII) {
-		return false
-	}
-	for i, name := range names {
-		if isRejected(i) {
-			continue
-		}
-		var singleASCII [2]uint64
-		var singleLast [2]uint64
-		singleNonASCII := false
-		addNameToMasks(name, &singleASCII, &singleLast, &singleNonASCII)
-		if mayContainEscaped(text, name, nil, singleASCII, singleLast, singleNonASCII) && match(name) {
-			return true
-		}
-	}
-	return false
+	return mayContainEscaped(text, "", names, match, &state)
 }
 
 // SourceTextMayContainEscapedIdentifier reports whether text (assumed to come
@@ -245,16 +211,14 @@ func SourceTextMayContainEscapedIdentifier(text string, names ...string) bool {
 	if len(names) == 0 || strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	var asciiMask [2]uint64
-	var lastCharMask [2]uint64
-	hasNonASCII := false
+	var state escapeMaskState
 	for _, name := range names {
-		addNameToMasks(name, &asciiMask, &lastCharMask, &hasNonASCII)
+		addNameToMasks(name, &state.asciiMask, &state.lastCharMask, &state.hasNonASCII)
 	}
 	if len(names) == 1 {
-		return mayContainEscaped(text, names[0], nil, asciiMask, lastCharMask, hasNonASCII)
+		return mayContainEscaped(text, names[0], nil, nil, &state)
 	}
-	return mayContainEscaped(text, "", names, asciiMask, lastCharMask, hasNonASCII)
+	return mayContainEscaped(text, "", names, nil, &state)
 }
 
 func addNameToMasks(name string, asciiMask *[2]uint64, lastCharMask *[2]uint64, hasNonASCII *bool) {
@@ -383,29 +347,201 @@ func mayHaveNonVerbatimSingle(sourceFile *ast.SourceFile, text string, name stri
 	if strings.IndexByte(text, '\\') < 0 {
 		return false
 	}
-	var asciiMask [2]uint64
-	var lastCharMask [2]uint64
-	hasNonASCII := false
-	addNameToMasks(name, &asciiMask, &lastCharMask, &hasNonASCII)
-	return mayContainEscaped(text, name, nil, asciiMask, lastCharMask, hasNonASCII)
+	var state escapeMaskState
+	addNameToMasks(name, &state.asciiMask, &state.lastCharMask, &state.hasNonASCII)
+	return mayContainEscaped(text, name, nil, nil, &state)
 }
 
 func hasASCIIMask(mask [2]uint64, b byte) bool {
 	return mask[b>>6]&(1<<(b&63)) != 0
 }
 
-// mayContainEscaped scans backslash runs in diagnostic-free text and reports
-// whether any escape sequence or line continuation could produce a character of
-// singleName or any element of names.
+func hasNonASCIIByte(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
+}
+
+type escapeMatchResult uint8
+
+const (
+	escapeMatchNone escapeMatchResult = iota
+	escapeMatchFound
+	escapeMatchExhausted
+)
+
+// escapeMaskState holds the active candidate character masks and rejected
+// candidate set during a single-pass backslash scan. Keeping candidate slices
+// and match predicates out of this pointer-passed struct preserves non-escaping
+// stack allocation for callers' closures.
+type escapeMaskState struct {
+	rejectedMask uint64
+	rejected     []bool
+	remaining    int
+	asciiMask    [2]uint64
+	lastCharMask [2]uint64
+	hasNonASCII  bool
+}
+
+func (s *escapeMaskState) isRejected(i int) bool {
+	if i < 64 {
+		return s.rejectedMask&(1<<uint(i)) != 0
+	}
+	return s.rejected != nil && s.rejected[i-64]
+}
+
+func (s *escapeMaskState) reject(i int, total int) {
+	if i < 64 {
+		bit := uint64(1) << uint(i)
+		if s.rejectedMask&bit != 0 {
+			return
+		}
+		s.rejectedMask |= bit
+		s.remaining--
+		return
+	}
+	if s.rejected == nil {
+		s.rejected = make([]bool, total-64)
+	}
+	if s.rejected[i-64] {
+		return
+	}
+	s.rejected[i-64] = true
+	s.remaining--
+}
+
+func (s *escapeMaskState) rebuildMasks(names []string) {
+	s.asciiMask = [2]uint64{}
+	s.lastCharMask = [2]uint64{}
+	s.hasNonASCII = false
+	for i, name := range names {
+		if !s.isRejected(i) {
+			addNameToMasks(name, &s.asciiMask, &s.lastCharMask, &s.hasNonASCII)
+		}
+	}
+}
+
+func matchAllCandidates(names []string, match func(string) bool, state *escapeMaskState) bool {
+	if match == nil {
+		return true
+	}
+	for i, name := range names {
+		if state.isRejected(i) {
+			continue
+		}
+		if match(name) {
+			return true
+		}
+		state.reject(i, len(names))
+	}
+	return false
+}
+
+func matchCandidatesWithByte(
+	b byte,
+	names []string,
+	match func(string) bool,
+	state *escapeMaskState,
+) escapeMatchResult {
+	if match == nil {
+		return escapeMatchFound
+	}
+	rejectedAny := false
+	for i, name := range names {
+		if state.isRejected(i) || strings.IndexByte(name, b) < 0 {
+			continue
+		}
+		if match(name) {
+			return escapeMatchFound
+		}
+		state.reject(i, len(names))
+		rejectedAny = true
+		if state.remaining == 0 {
+			return escapeMatchExhausted
+		}
+	}
+	if rejectedAny {
+		state.rebuildMasks(names)
+	}
+	return escapeMatchNone
+}
+
+func matchCandidatesWithNonASCIIRune(
+	r rune,
+	singleName string,
+	names []string,
+	match func(string) bool,
+	state *escapeMaskState,
+) escapeMatchResult {
+	if match == nil {
+		if runeInNames(r, singleName, names) {
+			return escapeMatchFound
+		}
+		return escapeMatchNone
+	}
+	rejectedAny := false
+	for i, name := range names {
+		if state.isRejected(i) || !strings.ContainsRune(name, r) {
+			continue
+		}
+		if match(name) {
+			return escapeMatchFound
+		}
+		state.reject(i, len(names))
+		rejectedAny = true
+		if state.remaining == 0 {
+			return escapeMatchExhausted
+		}
+	}
+	if rejectedAny {
+		state.rebuildMasks(names)
+	}
+	return escapeMatchNone
+}
+
+func matchCandidatesWithAnyNonASCII(
+	names []string,
+	match func(string) bool,
+	state *escapeMaskState,
+) escapeMatchResult {
+	if match == nil {
+		return escapeMatchFound
+	}
+	rejectedAny := false
+	for i, name := range names {
+		if state.isRejected(i) || !hasNonASCIIByte(name) {
+			continue
+		}
+		if match(name) {
+			return escapeMatchFound
+		}
+		state.reject(i, len(names))
+		rejectedAny = true
+		if state.remaining == 0 {
+			return escapeMatchExhausted
+		}
+	}
+	if rejectedAny {
+		state.rebuildMasks(names)
+	}
+	return escapeMatchNone
+}
+
+// mayContainEscaped scans backslash runs in diagnostic-free text in a single
+// pass and reports whether any escape sequence or line continuation could
+// produce singleName or a matching element of names. When match != nil, each
+// candidate is tested lazily at most once and rejected candidates are excluded
+// from later escape sites.
 func mayContainEscaped(
 	text string,
 	singleName string,
 	names []string,
-	asciiMask [2]uint64,
-	lastCharMask [2]uint64,
-	hasNonASCII bool,
+	match func(string) bool,
+	state *escapeMaskState,
 ) bool {
-	hasBackslashInName := hasASCIIMask(asciiMask, '\\')
 	i := 0
 	for {
 		rel := strings.IndexByte(text[i:], '\\')
@@ -423,8 +559,10 @@ func mayContainEscaped(
 			// Inside any string or template literal (which never begins with '\'),
 			// an even backslash run pairs completely into literal '\' characters
 			// and cannot escape text[runEnd].
-			if hasBackslashInName {
-				return true
+			if hasASCIIMask(state.asciiMask, '\\') {
+				if res := matchCandidatesWithByte('\\', names, match, state); res != escapeMatchNone {
+					return res == escapeMatchFound
+				}
 			}
 			i = runEnd
 			continue
@@ -432,113 +570,104 @@ func mayContainEscaped(
 
 		// Odd run: (runLen-1)/2 literal '\\' pairs followed by an active escape
 		// starting at runEnd-1.
-		if runLen >= 3 && hasBackslashInName {
-			return true
+		if runLen >= 3 && hasASCIIMask(state.asciiMask, '\\') {
+			if res := matchCandidatesWithByte('\\', names, match, state); res != escapeMatchNone {
+				return res == escapeMatchFound
+			}
 		}
 		if runEnd >= len(text) {
 			return false
 		}
 		ch := text[runEnd]
+		var res escapeMatchResult
 		switch ch {
 		case '\n', '\r':
 			// LineContinuation decodes to "" and can stitch any two halves of name.
-			return true
-		case 'b':
-			if hasASCIIMask(asciiMask, '\b') {
-				return true
+			return matchAllCandidates(names, match, state)
+		case 'b', 't', 'n', 'v', 'f', 'r', '\'', '"':
+			var decoded byte
+			switch ch {
+			case 'b':
+				decoded = '\b'
+			case 't':
+				decoded = '\t'
+			case 'n':
+				decoded = '\n'
+			case 'v':
+				decoded = '\v'
+			case 'f':
+				decoded = '\f'
+			case 'r':
+				decoded = '\r'
+			default:
+				decoded = ch
 			}
-		case 't':
-			if hasASCIIMask(asciiMask, '\t') {
-				return true
-			}
-		case 'n':
-			if hasASCIIMask(asciiMask, '\n') {
-				return true
-			}
-		case 'v':
-			if hasASCIIMask(asciiMask, '\v') {
-				return true
-			}
-		case 'f':
-			if hasASCIIMask(asciiMask, '\f') {
-				return true
-			}
-		case 'r':
-			if hasASCIIMask(asciiMask, '\r') {
-				return true
-			}
-		case '\'':
-			if hasASCIIMask(asciiMask, '\'') {
-				return true
-			}
-		case '"':
-			if hasASCIIMask(asciiMask, '"') {
-				return true
+			if hasASCIIMask(state.asciiMask, decoded) {
+				res = matchCandidatesWithByte(decoded, names, match, state)
 			}
 		case 'u':
-			if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok &&
-				escapedRuneMayMatch(text, nextPos, r, true, singleName, names, asciiMask, lastCharMask, hasNonASCII) {
-				return true
+			if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok {
+				res = matchEscapedRune(text, nextPos, r, true, singleName, names, match, state)
 			}
 		case 'x':
-			if r, nextPos, ok := decodeHexEscape(text, runEnd+1); ok &&
-				escapedRuneMayMatch(text, nextPos, r, false, singleName, names, asciiMask, lastCharMask, hasNonASCII) {
-				return true
+			if r, nextPos, ok := decodeHexEscape(text, runEnd+1); ok {
+				res = matchEscapedRune(text, nextPos, r, false, singleName, names, match, state)
 			}
 		case '0', '1', '2', '3', '4', '5', '6', '7':
 			r, nextPos := decodeOctalEscape(text, runEnd)
-			if escapedRuneMayMatch(text, nextPos, r, false, singleName, names, asciiMask, lastCharMask, hasNonASCII) {
-				return true
-			}
+			res = matchEscapedRune(text, nextPos, r, false, singleName, names, match, state)
 		default:
 			if ch >= utf8.RuneSelf {
 				r, size := utf8.DecodeRuneInString(text[runEnd:])
 				if r == '\u2028' || r == '\u2029' {
 					// LineContinuation (`\<LS>` / `\<PS>`) decodes to "".
-					return true
+					return matchAllCandidates(names, match, state)
 				}
-				if hasNonASCII && runeInNames(r, singleName, names) {
-					return true
+				if state.hasNonASCII {
+					if res := matchCandidatesWithNonASCIIRune(r, singleName, names, match, state); res != escapeMatchNone {
+						return res == escapeMatchFound
+					}
 				}
 				i = runEnd + size
 				continue
 			}
 			// ASCII identity escape (`\<ch>` -> `ch`).
-			if hasASCIIMask(asciiMask, ch) &&
-				escapedASCIIByteMatches(text, runEnd+1, ch, false, singleName, names, asciiMask, lastCharMask, hasNonASCII) {
-				return true
+			if hasASCIIMask(state.asciiMask, ch) {
+				res = matchEscapedASCIIByte(text, runEnd+1, ch, false, singleName, names, match, state)
 			}
+		}
+		if res != escapeMatchNone {
+			return res == escapeMatchFound
 		}
 		i = runEnd + 1
 	}
 }
 
-func escapedRuneMayMatch(
+func matchEscapedRune(
 	text string,
 	nextPos int,
 	r rune,
 	allowIdentEnd bool,
 	singleName string,
 	names []string,
-	asciiMask [2]uint64,
-	lastCharMask [2]uint64,
-	hasNonASCII bool,
-) bool {
+	match func(string) bool,
+	state *escapeMaskState,
+) escapeMatchResult {
 	if r < utf8.RuneSelf {
 		b := byte(r)
-		if !hasASCIIMask(asciiMask, b) {
-			return false
+		if !hasASCIIMask(state.asciiMask, b) {
+			return escapeMatchNone
 		}
-		return escapedASCIIByteMatches(text, nextPos, b, allowIdentEnd, singleName, names, asciiMask, lastCharMask, hasNonASCII)
+		return matchEscapedASCIIByte(text, nextPos, b, allowIdentEnd, singleName, names, match, state)
 	}
-	if !hasNonASCII {
-		return false
+	if !state.hasNonASCII {
+		return escapeMatchNone
 	}
 	// Surrogates may combine into a supplementary code point or encode as a lone surrogate.
 	if r >= 0xD800 && r <= 0xDFFF {
-		return true
+		return matchCandidatesWithAnyNonASCII(names, match, state)
 	}
-	return runeInNames(r, singleName, names)
+	return matchCandidatesWithNonASCIIRune(r, singleName, names, match, state)
 }
 
 func runeInNames(r rune, singleName string, names []string) bool {
@@ -553,47 +682,85 @@ func runeInNames(r rune, singleName string, names []string) bool {
 	return false
 }
 
-// escapedASCIIByteMatches reports whether an escape decoding to ASCII byte ch
+// matchEscapedASCIIByte reports whether an escape decoding to ASCII byte ch
 // and ending immediately before text[nextPos] has a right neighbor compatible
-// with producing singleName or any element of names in a diagnostic-free file.
+// with producing singleName or an active element of names in a diagnostic-free
+// file.
 //
 // When allowIdentEnd is true (Unicode escapes `\uXXXX` / `\u{...}`), a match on
 // the final byte of name may end an identifier as well as a string/template
 // literal. Otherwise (`\xDD`, octal, identity escapes) only string/template
 // closing delimiters or trailing line continuations can end name.
-func escapedASCIIByteMatches(
+func matchEscapedASCIIByte(
 	text string,
 	nextPos int,
 	ch byte,
 	allowIdentEnd bool,
 	singleName string,
 	names []string,
-	asciiMask [2]uint64,
-	lastCharMask [2]uint64,
-	hasNonASCII bool,
-) bool {
+	match func(string) bool,
+	state *escapeMaskState,
+) escapeMatchResult {
 	if nextPos >= len(text) {
-		return allowIdentEnd && hasASCIIMask(lastCharMask, ch)
+		if !allowIdentEnd || !hasASCIIMask(state.lastCharMask, ch) {
+			return escapeMatchNone
+		}
+		if match == nil {
+			return escapeMatchFound
+		}
+		rejectedAny := false
+		for i, name := range names {
+			if state.isRejected(i) || len(name) == 0 || name[len(name)-1] != ch {
+				continue
+			}
+			if match(name) {
+				return escapeMatchFound
+			}
+			state.reject(i, len(names))
+			rejectedAny = true
+			if state.remaining == 0 {
+				return escapeMatchExhausted
+			}
+		}
+		if rejectedAny {
+			state.rebuildMasks(names)
+		}
+		return escapeMatchNone
 	}
 	next := text[nextPos]
-	canContinue := (next < utf8.RuneSelf && hasASCIIMask(asciiMask, next)) ||
-		(next >= utf8.RuneSelf && hasNonASCII) ||
+	canContinue := (next < utf8.RuneSelf && hasASCIIMask(state.asciiMask, next)) ||
+		(next >= utf8.RuneSelf && state.hasNonASCII) ||
 		next == '\\' ||
-		(next == '\r' && hasASCIIMask(asciiMask, '\n'))
-	canEnd := hasASCIIMask(lastCharMask, ch) && (allowIdentEnd ||
+		(next == '\r' && hasASCIIMask(state.asciiMask, '\n'))
+	canEnd := hasASCIIMask(state.lastCharMask, ch) && (allowIdentEnd ||
 		next == '\'' || next == '"' || next == '`' || next == '\\')
 	if !canContinue && !canEnd {
-		return false
+		return escapeMatchNone
 	}
 	if singleName != "" {
-		return escapedASCIIByteMatchesName(text, nextPos, ch, allowIdentEnd, singleName)
+		if escapedASCIIByteMatchesName(text, nextPos, ch, allowIdentEnd, singleName) {
+			return escapeMatchFound
+		}
+		return escapeMatchNone
 	}
-	for _, name := range names {
-		if escapedASCIIByteMatchesName(text, nextPos, ch, allowIdentEnd, name) {
-			return true
+	rejectedAny := false
+	for i, name := range names {
+		if state.isRejected(i) || !escapedASCIIByteMatchesName(text, nextPos, ch, allowIdentEnd, name) {
+			continue
+		}
+		if match == nil || match(name) {
+			return escapeMatchFound
+		}
+		state.reject(i, len(names))
+		rejectedAny = true
+		if state.remaining == 0 {
+			return escapeMatchExhausted
 		}
 	}
-	return false
+	if rejectedAny {
+		state.rebuildMasks(names)
+	}
+	return escapeMatchNone
 }
 
 func escapedASCIIByteMatchesName(
