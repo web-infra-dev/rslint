@@ -661,8 +661,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*speculativeConfigFS)(nil)
 )
 
-func (d *configDepTrackingFS) HasOverlayPackageJSON() bool {
-	return d != nil && (hostfs.HasOverlayPackageJSON(d.FS) || hostfs.HasOverlayPackageJSON(d.lookup))
+func (d *configDepTrackingFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return d != nil && (probe.Has(d.FS) || probe.Has(d.lookup))
 }
 
 type configInputs struct {

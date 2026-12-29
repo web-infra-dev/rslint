@@ -23,8 +23,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*configSnapshotFS)(nil)
 )
 
-func (fsys *configSnapshotFS) HasOverlayPackageJSON() bool {
-	return fsys != nil && hostfs.HasOverlayPackageJSON(fsys.FS)
+func (fsys *configSnapshotFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fsys != nil && probe.Has(fsys.FS)
 }
 
 func (fsys *configSnapshotFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {

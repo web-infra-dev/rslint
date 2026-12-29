@@ -4397,4 +4397,13 @@ func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
 			t.Fatalf("%s: HasOverlayPackageJSON = false, want true", tc.name)
 		}
 	}
+
+	// Self-cyclic multi-child configDepTrackingFS must stay bounded by both
+	// depth and total step count.
+	cyclicDep := &configDepTrackingFS{configDependencies: &configDependencies{}}
+	cyclicDep.FS = cyclicDep
+	cyclicDep.lookup = cyclicDep
+	if hostfs.HasOverlayPackageJSON(cyclicDep) {
+		t.Fatal("cyclic configDepTrackingFS must return false")
+	}
 }

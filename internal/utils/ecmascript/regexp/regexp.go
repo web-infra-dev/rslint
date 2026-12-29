@@ -321,8 +321,11 @@ func (r *RegExp) FindString(s string) (string, bool, error) {
 // FindStringSubmatch returns the first match in s and its JavaScript-numbered
 // capture groups (index 0 is the full match, 1..N follow opening parentheses
 // including named groups), or nil if there is no match. Unmatched optional
-// groups yield the empty string. A timeout returns (nil, err) and discards the
-// borrowed backend instead of returning it to the pool.
+// groups yield the empty string. As with Unwrap().FindStringMatch, capture
+// group strings reflect regexp2's last-captured value (nested optional groups
+// inside repeated groups are not cleared across iterations as in ECMA-262
+// RepeatMatcher). A timeout returns (nil, err) and discards the borrowed
+// backend instead of returning it to the pool.
 func (r *RegExp) FindStringSubmatch(s string) ([]string, error) {
 	re, pooled := r.borrow()
 	if re == nil {

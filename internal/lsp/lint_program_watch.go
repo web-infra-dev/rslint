@@ -30,8 +30,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*lintTrackingFS)(nil)
 )
 
-func (fs *lintTrackingFS) HasOverlayPackageJSON() bool {
-	return fs != nil && fs.FS != nil && hostfs.HasOverlayPackageJSON(fs.Inner)
+func (fs *lintTrackingFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fs != nil && fs.FS != nil && probe.Has(fs.Inner)
 }
 
 type lintProgramLookups struct {

@@ -125,8 +125,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*frozenLintTargetOverlayFS)(nil)
 )
 
-func (fs *frozenLintTargetOverlayFS) HasOverlayPackageJSON() bool {
-	return fs != nil && hostfs.HasOverlayPackageJSON(fs.FS)
+func (fs *frozenLintTargetOverlayFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fs != nil && probe.Has(fs.FS)
 }
 
 // Query caching must preserve the BOM supplied by the current source layer.
@@ -141,8 +141,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*cachedLintQueryFS)(nil)
 )
 
-func (fs *cachedLintQueryFS) HasOverlayPackageJSON() bool {
-	return fs != nil && hostfs.HasOverlayPackageJSON(fs.sourceFS)
+func (fs *cachedLintQueryFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fs != nil && probe.Has(fs.sourceFS)
 }
 
 func newCachedLintQueryFS(sourceFS vfs.FS) *cachedLintQueryFS {

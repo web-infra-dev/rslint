@@ -26,8 +26,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*canonicalPathVFS)(nil)
 )
 
-func (fs *canonicalPathVFS) HasOverlayPackageJSON() bool {
-	return fs != nil && hostfs.HasOverlayPackageJSON(fs.FS)
+func (fs *canonicalPathVFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fs != nil && probe.Has(fs.FS)
 }
 
 func (fs *canonicalPathVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
@@ -537,8 +537,8 @@ var (
 	_ hostfs.OverlayManifestFS            = (*scopedOverrideVFS)(nil)
 )
 
-func (f *scopedOverrideVFS) HasOverlayPackageJSON() bool {
-	return f != nil && (hostfs.HasOverlayPackageJSON(&f.overrideView) || hostfs.HasOverlayPackageJSON(f.baseOverlay) || hostfs.HasOverlayPackageJSON(f.FS))
+func (f *scopedOverrideVFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return f != nil && (probe.Has(&f.overrideView) || probe.Has(f.baseOverlay) || probe.Has(f.FS))
 }
 
 func newScopedOverrideVFS(

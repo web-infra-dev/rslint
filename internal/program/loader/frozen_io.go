@@ -258,8 +258,8 @@ func (f *frozenIdentityFS) HasCachedMetadata() bool {
 
 var _ hostfs.OverlayManifestFS = (*frozenIdentityFS)(nil)
 
-func (f *frozenIdentityFS) HasOverlayPackageJSON() bool {
-	return f != nil && hostfs.HasOverlayPackageJSON(f.FS)
+func (f *frozenIdentityFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return f != nil && probe.Has(f.FS)
 }
 
 func (f *frozenIdentityFS) NextSourceFS() vfs.FS {
@@ -670,8 +670,8 @@ func (f *frozenFileSystem) HasCachedMetadata() bool {
 
 var _ hostfs.OverlayManifestFS = (*frozenFileSystem)(nil)
 
-func (f *frozenFileSystem) HasOverlayPackageJSON() bool {
-	return f != nil && hostfs.HasOverlayPackageJSON(f.FS)
+func (f *frozenFileSystem) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return f != nil && probe.Has(f.FS)
 }
 
 func (f *frozenFileSystem) NextSourceFS() vfs.FS {

@@ -141,4 +141,26 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 			t.Fatalf("%s: HasOverlayPackageJSON = false, want true", tc.name)
 		}
 	}
+
+	// Mixed cycles passing through configSnapshotFS must respect the shared
+	// depth bound rather than recursing infinitely.
+	mixedBase := &lspBaseFSWrapper{FS: base}
+	mixedSnap := newConfigSnapshotFS(mixedBase)
+	mixedBase.base = mixedSnap
+
+	selfSnap := newConfigSnapshotFS(base)
+	selfSnap.FS = selfSnap
+
+	for _, candidate := range []vfs.FS{mixedBase, mixedSnap, selfSnap} {
+		if hostfs.HasOverlayPackageJSON(candidate) {
+			t.Fatalf("cyclic HasOverlayPackageJSON(%T) = true, want false", candidate)
+		}
+	}
 }
+
+type lspBaseFSWrapper struct {
+	vfs.FS
+	base vfs.FS
+}
+
+func (f *lspBaseFSWrapper) BaseFS() vfs.FS { return f.base }

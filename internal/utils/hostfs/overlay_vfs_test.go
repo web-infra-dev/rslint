@@ -939,8 +939,20 @@ type customManifestCheckFS struct {
 
 var _ OverlayManifestFS = (*customManifestCheckFS)(nil)
 
-func (f *customManifestCheckFS) HasOverlayPackageJSON() bool {
-	return HasOverlayPackageJSON(f.inner)
+func (f *customManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+	return probe.Has(f.inner)
+}
+
+type branchingManifestCheckFS struct {
+	vfs.FS
+	left  vfs.FS
+	right vfs.FS
+}
+
+var _ OverlayManifestFS = (*branchingManifestCheckFS)(nil)
+
+func (f *branchingManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+	return probe.Has(f.left) || probe.Has(f.right)
 }
 
 type selfReturningSnapshotFS struct {
@@ -1068,15 +1080,40 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		cycleB := &baseOnlyFS{FS: osvfs.FS(), base: cycleA}
 		cycleA.base = cycleB
 
+		selfManifest := &customManifestCheckFS{FS: osvfs.FS()}
+		selfManifest.inner = selfManifest
+
+		mixedBase := &baseOnlyFS{FS: osvfs.FS()}
+		mixedManifest := &customManifestCheckFS{FS: osvfs.FS(), inner: mixedBase}
+		mixedBase.base = mixedManifest
+
+		branchCycle := &branchingManifestCheckFS{FS: osvfs.FS()}
+		branchCycle.left = branchCycle
+		branchCycle.right = branchCycle
+
 		for _, candidate := range []vfs.FS{
 			&selfReturningSnapshotFS{FS: osvfs.FS()},
 			&selfReturningBaseFS{FS: osvfs.FS()},
 			nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}},
 			cycleA,
+			selfManifest,
+			mixedBase,
+			branchCycle,
 		} {
 			if HasOverlayPackageJSON(candidate) {
 				t.Fatalf("cyclic/self-returning HasOverlayPackageJSON(%T) = true, want false", candidate)
 			}
+		}
+
+		// Depth bound applies across OverlayManifestFS hops as well.
+		var deep vfs.FS = NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		for range maxOverlayUnwrapDepth {
+			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
+		}
+		if HasOverlayPackageJSON(deep) {
+			t.Fatal("deep OverlayManifestFS chain beyond maxOverlayUnwrapDepth must stop and return false")
 		}
 	})
 }

@@ -376,19 +376,44 @@ func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotI
 	}
 }
 
-const maxOverlayUnwrapDepth = 32
+const (
+	maxOverlayUnwrapDepth = 32
+	maxOverlayUnwrapSteps = 128
+)
+
+// OverlayManifestProbe tracks unwrap depth and total traversal steps while
+// checking whether a filesystem or any wrapped layer contains an [OverlayVFS]
+// with a virtual package.json entry. Implementers of [OverlayManifestFS]
+// should delegate child lookups to p.Has(child) so cycles and deep wrapper
+// chains stay strictly bounded.
+type OverlayManifestProbe struct {
+	depth int
+	steps *int
+}
+
+// Has reports whether fsys or any wrapped filesystem contains a virtual
+// package.json entry while advancing the shared depth and step bounds.
+func (p OverlayManifestProbe) Has(fsys vfs.FS) bool {
+	steps := p.steps
+	if steps == nil {
+		local := 0
+		steps = &local
+	}
+	return hasOverlayPackageJSON(fsys, p.depth+1, steps)
+}
 
 // OverlayManifestFS is implemented by VFS wrappers that know whether they or
 // an underlying filesystem contain an [OverlayVFS] with a virtual
 // package.json entry. Wrappers that delegate to another [vfs.FS] without
 // exposing it via [SourceSnapshotFSProvider] or BaseFS should implement this
-// interface and delegate to [HasOverlayPackageJSON].
+// interface and delegate child checks to probe.Has(child) so the unwrap depth
+// bound is preserved across layers.
 type OverlayManifestFS interface {
-	HasOverlayPackageJSON() bool
+	HasOverlayPackageJSON(probe OverlayManifestProbe) bool
 }
 
 type overlayManifestFS interface {
-	hasOverlayPackageJSON(depth int) bool
+	hasOverlayPackageJSON(depth int, steps *int) bool
 }
 
 // HasOverlayPackageJSON reports whether fsys or any wrapped filesystem
@@ -397,16 +422,23 @@ type overlayManifestFS interface {
 // snapshot-forwarding, and base-exposing layers without changing
 // [SourceSnapshotIdentity].
 func HasOverlayPackageJSON(fsys vfs.FS) bool {
-	return hasOverlayPackageJSON(fsys, 0)
+	steps := 0
+	return hasOverlayPackageJSON(fsys, 0, &steps)
 }
 
-func hasOverlayPackageJSON(fsys vfs.FS, depth int) bool {
+func hasOverlayPackageJSON(fsys vfs.FS, depth int, steps *int) bool {
 	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+		if steps != nil {
+			if *steps >= maxOverlayUnwrapSteps {
+				return false
+			}
+			*steps++
+		}
 		if checker, ok := fsys.(OverlayManifestFS); ok {
-			return checker.HasOverlayPackageJSON()
+			return checker.HasOverlayPackageJSON(OverlayManifestProbe{depth: depth, steps: steps})
 		}
 		if checker, ok := fsys.(overlayManifestFS); ok {
-			return checker.hasOverlayPackageJSON(depth)
+			return checker.hasOverlayPackageJSON(depth, steps)
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
@@ -440,14 +472,14 @@ func (f *OverlayVFS) hasDirectOverlayPackageJSON() bool {
 	return false
 }
 
-func (f *OverlayVFS) hasOverlayPackageJSON(depth int) bool {
+func (f *OverlayVFS) hasOverlayPackageJSON(depth int, steps *int) bool {
 	if f == nil || depth >= maxOverlayUnwrapDepth {
 		return false
 	}
 	if f.hasDirectOverlayPackageJSON() {
 		return true
 	}
-	return hasOverlayPackageJSON(f.fs, depth+1)
+	return hasOverlayPackageJSON(f.fs, depth+1, steps)
 }
 
 func isCaseInsensitivePackageJSONPath(fileName string) bool {

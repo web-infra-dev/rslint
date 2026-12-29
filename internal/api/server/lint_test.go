@@ -4076,5 +4076,10 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		if !hostfs.HasOverlayPackageJSON(withOverridePkg) {
 			t.Fatal("scopedOverrideVFS with package.json in overrideView must report true")
 		}
+		cyclicScoped := &scopedOverrideVFS{}
+		cyclicScoped.FS = cyclicScoped
+		if hostfs.HasOverlayPackageJSON(cyclicScoped) {
+			t.Fatal("cyclic scopedOverrideVFS must return false")
+		}
 	})
 }
