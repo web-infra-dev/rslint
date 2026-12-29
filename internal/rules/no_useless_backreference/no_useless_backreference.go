@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
@@ -294,15 +295,23 @@ func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval
 	if cache.arguments == nil {
 		if ctx.TypeChecker == nil {
 			cache.arguments = rulectx.ForWithCallEscapes(ctx)
-		} else {
+		} else if scopeanalysis.BlockFunctions(ctx).IsEmpty() {
 			// Per-file lookup can pick an outer binding over a namespace
 			// member merged across scripts, and RefStore.IsGlobalNameReference
 			// treats type-only bindings (`type String = ...`) as shadowing
 			// runtime globals. Prefer the checker when available while still
-			// sharing the per-file rulectx evaluator slot.
+			// sharing the per-file rulectx evaluator slot when no Annex B
+			// block-function copies apply.
 			noRefsCtx := ctx
 			noRefsCtx.Refs = nil
 			cache.arguments = rulectx.ForWithCallEscapes(noRefsCtx)
+		} else {
+			// Keep a rule-local call-escape evaluator without Annex B
+			// block-function rejection in sloppy script/commonjs files with
+			// block functions so a later `var` initializer unconditionally
+			// assigning a backreference pattern still reports.
+			cache.arguments = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
+			cache.arguments.GlobalAccess = ctx.Globals.Access
 		}
 	}
 	return cache.arguments

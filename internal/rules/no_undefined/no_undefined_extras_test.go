@@ -96,8 +96,9 @@ func TestNoUndefinedExtras(t *testing.T) {
 			{Code: `declare namespace A {} let y: A.undefined;`},
 			// Locks in isNonBindingUndefinedPosition() KindNamespaceExport arm
 			{Code: `export * as undefined from 'foo';`},
-			// Locks in isImportTypeSyntax() qualifier branch
+			// Locks in isImportTypeSyntax() qualifier and import-attribute branches
 			{Code: `type T = import('foo').undefined;`},
+			{Code: `type T = import("pkg", { with: { type: "" as typeof undefined } }).X;`},
 			// Locks in isInJSDocSyntax(): a JSDoc comment's synthetic AST
 			// subtree is invisible to this rule, matching upstream (which
 			// never sees JSDoc content as executable syntax at all).
@@ -156,6 +157,11 @@ func TestNoUndefinedExtras(t *testing.T) {
 			{
 				Code:   `typeof (undefined);`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUndefined", Line: 1, Column: 9}},
+			},
+			// Type arguments of ImportType remain checked references.
+			{
+				Code:   `type U = import("pkg").X<{ x: typeof undefined }>;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUndefined", Line: 1, Column: 38}},
 			},
 
 			// ---- Dimension 4: access/key forms — computed keys are always

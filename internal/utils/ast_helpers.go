@@ -778,6 +778,34 @@ func IsInJSDocSyntax(node *ast.Node) bool {
 	return false
 }
 
+func isImportTypeAncestorKind(kind ast.Kind) bool {
+	if kind >= ast.KindFirstTypeNode && kind <= ast.KindLastTypeNode {
+		return true
+	}
+	switch kind {
+	case ast.KindQualifiedName,
+		ast.KindImportAttribute,
+		ast.KindImportAttributes,
+		// Assertion and parenthesization wrappers can appear inside an
+		// ImportAttribute value (e.g. `{ with: { type: "" as typeof undefined } }`).
+		ast.KindParenthesizedExpression,
+		ast.KindAsExpression,
+		ast.KindSatisfiesExpression,
+		ast.KindTypeAssertionExpression,
+		ast.KindNonNullExpression,
+		// Type-literal and signature sub-nodes can appear inside a TypeNode.
+		ast.KindPropertySignature,
+		ast.KindMethodSignature,
+		ast.KindCallSignature,
+		ast.KindConstructSignature,
+		ast.KindIndexSignature,
+		ast.KindTypeParameter,
+		ast.KindParameter:
+		return true
+	}
+	return false
+}
+
 // IsImportTypeSyntax reports whether node belongs to the argument,
 // attributes, or qualifier of an ImportType. Type arguments are siblings of
 // those fields and remain references.
@@ -793,14 +821,9 @@ func IsImportTypeSyntax(node *ast.Node) bool {
 			return importType != nil &&
 				(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
 		}
-		// An ImportType can contain descendants of its Argument, Attributes,
-		// or Qualifier only through type nodes, qualified names, or import
-		// attributes. Stop immediately on any other ancestor instead of
-		// climbing to SourceFile for ordinary type/expression identifiers.
-		if (parent.Kind < ast.KindFirstTypeNode || parent.Kind > ast.KindLastTypeNode) &&
-			parent.Kind != ast.KindQualifiedName &&
-			parent.Kind != ast.KindImportAttribute &&
-			parent.Kind != ast.KindImportAttributes {
+		// Stop immediately at statements, blocks, declarations, calls, and other
+		// ancestors that cannot sit under ImportType.{Argument, Attributes, Qualifier}.
+		if !isImportTypeAncestorKind(parent.Kind) {
 			return false
 		}
 		current = parent

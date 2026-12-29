@@ -2512,3 +2512,43 @@ func TestNoUselessBackreferenceDeeplyNestedGroups(t *testing.T) {
 		},
 	)
 }
+
+func TestNoUselessBackreferenceAnnexBBlockFunctionVarInitializer(t *testing.T) {
+	code := `function demo(flag: boolean) {
+  if (flag) {
+    function pattern() {}
+  }
+  var pattern = "\\1(a)";
+  return RegExp(pattern);
+}`
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessBackreferenceRule,
+		nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:            code,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "forward", Line: 6, Column: 10},
+				},
+			},
+			{
+				Code:            code,
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "forward", Line: 6, Column: 10},
+				},
+			},
+			{
+				Code:            code,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "forward", Line: 6, Column: 10},
+				},
+			},
+		},
+	)
+}

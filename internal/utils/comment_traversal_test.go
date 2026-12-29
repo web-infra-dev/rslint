@@ -534,4 +534,58 @@ func TestCommentTraversalMonotonicPruningEdgeCases(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("subtree with both internal and trailing comments keeps both without scanning past end", func(t *testing.T) {
+		const source = "const a = /* inner */ 1; /* trailing */\nconst b = 2; // later\n"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		firstStmt := sf.Statements.Nodes[0]
+		assertTraversalComments(t, sf, firstStmt, []traversalCommentExpectation{
+			{"/* inner */", block, false},
+			{"/* trailing */", block, false},
+		})
+		if !HasCommentInsideNode(sf, firstStmt) {
+			t.Fatal("expected HasCommentInsideNode to find internal comment")
+		}
+		secondStmt := sf.Statements.Nodes[1]
+		if HasCommentInsideNode(sf, secondStmt) {
+			t.Fatal("trailing comment after secondStmt must not count as inside secondStmt")
+		}
+	})
+
+	t.Run("repeated division-slash statements stay bounded per subtree", func(t *testing.T) {
+		const count = 4000
+		var b strings.Builder
+		for range count {
+			b.WriteString("Math.pow(x / 2, 2);\n")
+		}
+		b.WriteString("Math.pow(x / 2, f(\"http://example.com\")); // tail\n")
+		b.WriteString("Math.pow(x / /* real */ 2, 2);\n")
+		sf := parseCommentTraversalSource(b.String(), core.ScriptKindTS)
+		stmts := sf.Statements.Nodes
+		if len(stmts) != count+2 {
+			t.Fatalf("got %d statements, want %d", len(stmts), count+2)
+		}
+		for i := range count {
+			stmt := stmts[i]
+			if HasCommentInsideNode(sf, stmt) {
+				t.Fatalf("statement %d unexpectedly reported a comment", i)
+			}
+			var found int
+			ForEachComment(stmt, func(*ast.CommentRange) { found++ }, sf)
+			if found != 0 {
+				t.Fatalf("ForEachComment on division statement %d found %d comments, want 0", i, found)
+			}
+		}
+		urlStmt := stmts[count]
+		if HasCommentInsideNode(sf, urlStmt) {
+			t.Fatal("string URL inside Math.pow must not count as a comment")
+		}
+		assertTraversalComments(t, sf, urlStmt, []traversalCommentExpectation{
+			{"// tail", line, true},
+		})
+		realStmt := stmts[count+1]
+		if !HasCommentInsideNode(sf, realStmt) {
+			t.Fatal("expected real block comment inside final Math.pow statement")
+		}
+	})
 }

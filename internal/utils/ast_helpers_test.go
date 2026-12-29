@@ -324,7 +324,10 @@ type T2 = typeof import("pkg").DeepA.DeepB;
 type T3 = import(ArgMissing).Box;
 type T4 = import((ParenArg)).Box;
 type T5 = import("pkg", { with: { type: AttrVal } }).AttrQual;
+type T5b = import("pkg", { with: { type: "" as typeof AttrAsType } }).AttrAsQual;
+type T5c = import("pkg", { with: { type: ("" satisfies typeof AttrSatType)! } }).AttrSatQual;
 type T6 = import("pkg").Box<TypeArgDirect>;
+type T6b = import("pkg").X<{ x: typeof TypeArgProp }>;
 type T7 = import("pkg").Box<OuterGeneric<InnerGeneric>>;
 type T8 = import("outer").OuterQ<import("inner").InnerQ<InnerTypeArg>>;
 function fn(param: NormalParamType<NestedParamArg>) {
@@ -364,10 +367,15 @@ function fn(param: NormalParamType<NestedParamArg>) {
 		{name: "type", want: true},
 		{name: "AttrVal", want: true},
 		{name: "AttrQual", want: true},
+		{name: "AttrAsType", want: true},
+		{name: "AttrAsQual", want: true},
+		{name: "AttrSatType", want: true},
+		{name: "AttrSatQual", want: true},
 		{name: "OuterQ", want: true},
 		{name: "InnerQ", want: true},
 		// Type arguments of ImportType remain ordinary references.
 		{name: "TypeArgDirect", want: false},
+		{name: "TypeArgProp", want: false},
 		{name: "OuterGeneric", want: false},
 		{name: "InnerGeneric", want: false},
 		{name: "InnerTypeArg", want: false},
