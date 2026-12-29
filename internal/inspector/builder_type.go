@@ -235,9 +235,10 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 		target = nil
 	}
 
-	// Reserve one visit per direct non-leaf child before descending into any
-	// child's subtree so an earlier complex sibling cannot exhaust the visit
-	// budget and starve later direct siblings.
+	// Reserve visits for all direct non-leaf children (including each
+	// signature's eligible type parameters, return type, and predicate type)
+	// before descending into any child's subtree so an earlier complex sibling
+	// cannot exhaust the visit budget and starve later direct siblings.
 	directCount := 0
 	for _, arg := range typeArgs {
 		if state.canVisitType(arg, childDepth) {
@@ -254,14 +255,20 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 			directCount++
 		}
 	}
-	for _, sig := range callSigs {
-		if b.signatureHasDirectTypeVisit(sig, state, childDepth) {
-			directCount++
+	var callSigCounts []int
+	if len(callSigs) > 0 {
+		callSigCounts = make([]int, len(callSigs))
+		for i, sig := range callSigs {
+			callSigCounts[i] = b.signatureDirectTypeVisitCount(sig, state, childDepth)
+			directCount += callSigCounts[i]
 		}
 	}
-	for _, sig := range constructSigs {
-		if b.signatureHasDirectTypeVisit(sig, state, childDepth) {
-			directCount++
+	var constructSigCounts []int
+	if len(constructSigs) > 0 {
+		constructSigCounts = make([]int, len(constructSigs))
+		for i, sig := range constructSigs {
+			constructSigCounts[i] = b.signatureDirectTypeVisitCount(sig, state, childDepth)
+			directCount += constructSigCounts[i]
 		}
 	}
 	for _, ii := range indexInfos {
@@ -290,10 +297,11 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 		}
 		return b.buildTypeInfo(child, state, childDepth)
 	}
-	buildSigChild := func(sig *checker.Signature) *SignatureInfo {
-		if reserved > 0 && b.signatureHasDirectTypeVisit(sig, state, childDepth) {
-			reserved--
-			state.reserved--
+	buildSigChild := func(sig *checker.Signature, sigVisits int) *SignatureInfo {
+		if sigVisits > 0 && reserved > 0 {
+			release := min(sigVisits, reserved)
+			reserved -= release
+			state.reserved -= release
 		}
 		return b.buildSignatureInfo(sig, state, childDepth)
 	}
@@ -338,16 +346,16 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 	// Call signatures (full info)
 	if len(callSigs) > 0 {
 		info.CallSignatures = make([]*SignatureInfo, 0, len(callSigs))
-		for _, sig := range callSigs {
-			info.CallSignatures = append(info.CallSignatures, buildSigChild(sig))
+		for i, sig := range callSigs {
+			info.CallSignatures = append(info.CallSignatures, buildSigChild(sig, callSigCounts[i]))
 		}
 	}
 
 	// Construct signatures (full info)
 	if len(constructSigs) > 0 {
 		info.ConstructSignatures = make([]*SignatureInfo, 0, len(constructSigs))
-		for _, sig := range constructSigs {
-			info.ConstructSignatures = append(info.ConstructSignatures, buildSigChild(sig))
+		for i, sig := range constructSigs {
+			info.ConstructSignatures = append(info.ConstructSignatures, buildSigChild(sig, constructSigCounts[i]))
 		}
 	}
 

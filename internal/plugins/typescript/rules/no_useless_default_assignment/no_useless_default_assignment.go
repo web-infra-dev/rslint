@@ -364,8 +364,8 @@ const (
 	undefinedCheckTrue
 )
 
-type skippedUndefinedCheck struct {
-	typ   *checker.Type
+type skippedUndefinedBatch struct {
+	parts []*checker.Type
 	depth int
 }
 
@@ -377,7 +377,7 @@ type skippedUndefinedCheck struct {
 type undefinedCheckMemo struct {
 	states       map[*checker.Type]undefinedCheckState
 	tentative    []*checker.Type
-	skipped      []skippedUndefinedCheck
+	skipped      []skippedUndefinedBatch
 	activeCycles int
 	steps        int
 	resolved     int
@@ -404,12 +404,14 @@ func needsUndefinedCheckMemo(t *checker.Type) bool {
 		checker.TypeFlagsStringMapping) != 0
 }
 
-func recordSkippedUndefinedChecks(memo *undefinedCheckMemo, parts []*checker.Type, depth int) {
-	for _, part := range parts {
-		if needsUndefinedCheckMemo(part) {
-			memo.skipped = append(memo.skipped, skippedUndefinedCheck{typ: part, depth: depth})
-		}
+func recordSkippedUndefinedChecks(memo *undefinedCheckMemo, parts []*checker.Type, parentDepth int) {
+	if parentDepth == 0 || parentDepth+1 >= maxUndefinedCheckDepth || len(parts) == 0 {
+		return
 	}
+	memo.skipped = append(memo.skipped, skippedUndefinedBatch{
+		parts: parts,
+		depth: parentDepth + 1,
+	})
 }
 
 // warmSkippedUndefinedChecks evaluates union/intersection constituents that
@@ -428,23 +430,40 @@ func warmSkippedUndefinedChecks(tc *checker.Checker, memo *undefinedCheckMemo, m
 	}()
 
 	before := memo.resolved
-	batch := append([]skippedUndefinedCheck(nil), memo.skipped[mark:]...)
+	batches := append([]skippedUndefinedBatch(nil), memo.skipped[mark:]...)
 	memo.skipped = memo.skipped[:mark]
-	for _, item := range batch {
+	for i, batch := range batches {
 		if memo.steps >= maxUndefinedCheckSteps {
-			memo.skipped = append(memo.skipped, item)
-			continue
+			memo.skipped = append(memo.skipped, batches[i:]...)
+			break
 		}
-		switch memo.states[item.typ] {
-		case undefinedCheckTrue, undefinedCheckFalse:
-			continue
-		case undefinedCheckVisiting, undefinedCheckVisitingCycle:
-			memo.skipped = append(memo.skipped, item)
-			continue
+		var requeue []*checker.Type
+		for j, part := range batch.parts {
+			if memo.steps >= maxUndefinedCheckSteps {
+				if len(requeue) > 0 {
+					memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: requeue, depth: batch.depth})
+				}
+				memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: batch.parts[j:], depth: batch.depth})
+				memo.skipped = append(memo.skipped, batches[i+1:]...)
+				return memo.resolved > before
+			}
+			if !needsUndefinedCheckMemo(part) {
+				continue
+			}
+			switch memo.states[part] {
+			case undefinedCheckTrue, undefinedCheckFalse:
+				continue
+			case undefinedCheckVisiting, undefinedCheckVisitingCycle:
+				requeue = append(requeue, part)
+				continue
+			}
+			_, partCapped := typeCanBeUndefinedVisit(tc, part, memo, batch.depth)
+			if partCapped || (memo.activeCycles > 0 && memo.states[part] == undefinedCheckTrue) {
+				requeue = append(requeue, part)
+			}
 		}
-		_, itemCapped := typeCanBeUndefinedVisit(tc, item.typ, memo, item.depth)
-		if itemCapped || (memo.activeCycles > 0 && memo.states[item.typ] == undefinedCheckTrue) {
-			memo.skipped = append(memo.skipped, item)
+		if len(requeue) > 0 {
+			memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: requeue, depth: batch.depth})
 		}
 	}
 	return memo.resolved > before
@@ -522,7 +541,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 				if !partCapped {
 					result = true
 					capped = false
-					recordSkippedUndefinedChecks(memo, parts[i+1:], depth+1)
+					recordSkippedUndefinedChecks(memo, parts[i+1:], depth)
 					break
 				}
 				deferred = append(deferred, part)
@@ -545,7 +564,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 					if !partCapped {
 						result = true
 						capped = false
-						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth+1)
+						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth)
 						break
 					}
 					nextDeferred = append(nextDeferred, part)
@@ -575,7 +594,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 				if !partUndef {
 					result = false
 					capped = false
-					recordSkippedUndefinedChecks(memo, parts[i+1:], depth+1)
+					recordSkippedUndefinedChecks(memo, parts[i+1:], depth)
 					break
 				}
 				if partCapped {
@@ -598,7 +617,7 @@ func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefin
 					if !partUndef {
 						result = false
 						capped = false
-						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth+1)
+						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth)
 						break
 					}
 					if partCapped {

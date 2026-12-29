@@ -48,26 +48,39 @@ func (b *Builder) BuildShallowSignatureInfo(sig *checker.Signature) *SignatureIn
 	return info
 }
 
-func (b *Builder) signatureHasDirectTypeVisit(sig *checker.Signature, state *inspectState, sigDepth int) bool {
-	if sig == nil || sigDepth <= 1 {
-		return false
+func countDirectSignatureTypeVisits(typeParams []*checker.Type, returnType *checker.Type, pred *checker.TypePredicate, state *inspectState, childDepth int) int {
+	if childDepth <= 0 {
+		return 0
 	}
-	if _, seen := state.signatures[sig]; seen {
-		return false
-	}
-	childDepth := sigDepth - 1
-	for _, tp := range sig.TypeParameters() {
+	count := 0
+	for _, tp := range typeParams {
 		if state.canVisitType(tp, childDepth) {
-			return true
+			count++
 		}
 	}
-	if state.canVisitType(b.checker.GetReturnTypeOfSignature(sig), childDepth) {
-		return true
+	if state.canVisitType(returnType, childDepth) {
+		count++
 	}
-	if pred := b.checker.GetTypePredicateOfSignature(sig); pred != nil && state.canVisitType(pred.Type(), childDepth) {
-		return true
+	if pred != nil && state.canVisitType(pred.Type(), childDepth) {
+		count++
 	}
-	return false
+	return count
+}
+
+func (b *Builder) signatureDirectTypeVisitCount(sig *checker.Signature, state *inspectState, sigDepth int) int {
+	if sig == nil || sigDepth <= 1 {
+		return 0
+	}
+	if _, seen := state.signatures[sig]; seen {
+		return 0
+	}
+	return countDirectSignatureTypeVisits(
+		sig.TypeParameters(),
+		b.checker.GetReturnTypeOfSignature(sig),
+		b.checker.GetTypePredicateOfSignature(sig),
+		state,
+		sigDepth-1,
+	)
 }
 
 // BuildSignatureInfo builds SignatureInfo from a Signature
@@ -147,18 +160,7 @@ func (b *Builder) buildSignatureInfo(sig *checker.Signature, state *inspectState
 	returnType := b.checker.GetReturnTypeOfSignature(sig)
 	pred := b.checker.GetTypePredicateOfSignature(sig)
 
-	directCount := 0
-	for _, tp := range typeParams {
-		if state.canVisitType(tp, childDepth) {
-			directCount++
-		}
-	}
-	if state.canVisitType(returnType, childDepth) {
-		directCount++
-	}
-	if pred != nil && state.canVisitType(pred.Type(), childDepth) {
-		directCount++
-	}
+	directCount := countDirectSignatureTypeVisits(typeParams, returnType, pred, state, childDepth)
 	reserved := state.reserveTypeVisits(directCount)
 	defer func() {
 		state.reserved -= reserved

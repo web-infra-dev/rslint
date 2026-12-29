@@ -394,6 +394,7 @@ func TestBuilderDirectChildrenReservedWithinVisitBudget(t *testing.T) {
 	rootDir := fixtures.GetRootDir()
 	filePath := tspath.ResolvePath(rootDir.Dir, "direct_children_budget_inspector.ts")
 	code := `
+interface NamedResult { a: string }
 type Point = [number, number];
 type Triangle = [Point, Point, Point];
 type GrowBranch<T> = [GrowBranch<[T, 0]>, GrowBranch<[T, 1]>];
@@ -405,6 +406,52 @@ declare const unionOrder2: { a: string } | Triangle[];
 declare const interOrder1: Triangle[] & { a: string };
 declare const interOrder2: { a: string } & Triangle[];
 declare const overloaded: { (): Triangle[]; (x: number): { a: string } };
+declare const pick: { (): Triangle[]; <T>(x: T): { a: T } };
+declare const flipped: { <T>(x: T): { a: T }; (): Triangle[] };
+declare const pickNamed: { (): Triangle[]; <T>(x: T): NamedResult };
+declare const flippedNamed: { <T>(x: T): NamedResult; (): Triangle[] };
+declare const ctorPick: { new (): Triangle[]; new <T>(x: T): { a: T } };
+declare const ctorFlipped: { new <T>(x: T): { a: T }; new (): Triangle[] };
+declare const predPick: { (): Triangle[]; <T>(x: unknown): x is { a: T } };
+declare const predFlipped: { <T>(x: unknown): x is { a: T }; (): Triangle[] };
+declare const manyOverloads: {
+  <T>(x: T, k: 0): { a: T };
+  <T>(x: T, k: 1): { a: T };
+  <T>(x: T, k: 2): { a: T };
+  <T>(x: T, k: 3): { a: T };
+  <T>(x: T, k: 4): { a: T };
+  <T>(x: T, k: 5): { a: T };
+  <T>(x: T, k: 6): { a: T };
+  <T>(x: T, k: 7): { a: T };
+  <T>(x: T, k: 8): { a: T };
+  <T>(x: T, k: 9): { a: T };
+  <T>(x: T, k: 10): { a: T };
+  <T>(x: T, k: 11): { a: T };
+  <T>(x: T, k: 12): { a: T };
+  <T>(x: T, k: 13): { a: T };
+  <T>(x: T, k: 14): { a: T };
+  <T>(x: T, k: 15): { a: T };
+  <T>(x: T, k: 16): { a: T };
+  <T>(x: T, k: 17): { a: T };
+  <T>(x: T, k: 18): { a: T };
+  <T>(x: T, k: 19): { a: T };
+  <T>(x: T, k: 20): { a: T };
+  <T>(x: T, k: 21): { a: T };
+  <T>(x: T, k: 22): { a: T };
+  <T>(x: T, k: 23): { a: T };
+  <T>(x: T, k: 24): { a: T };
+  <T>(x: T, k: 25): { a: T };
+  <T>(x: T, k: 26): { a: T };
+  <T>(x: T, k: 27): { a: T };
+  <T>(x: T, k: 28): { a: T };
+  <T>(x: T, k: 29): { a: T };
+  <T>(x: T, k: 30): { a: T };
+  <T>(x: T, k: 31): { a: T };
+  <T>(x: T, k: 32): { a: T };
+  <T>(x: T, k: 33): { a: T };
+  <T>(x: T, k: 34): { a: T };
+  <T>(x: T, k: 35): { a: T };
+};
 declare const growBranch: GrowBranch<number>;
 `
 	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
@@ -439,9 +486,36 @@ declare const growBranch: GrowBranch<number>;
 		if info == nil || info.Id == 0 {
 			t.Fatalf("%s: expected full TypeInfo with non-zero Id, got %+v", label, info)
 		}
-		if len(info.Properties) != 1 || info.Properties[0] == nil || info.Properties[0].Name != "a" || info.Properties[0].Id == 0 {
-			t.Fatalf("%s: expected full property 'a', got %+v", label, info.Properties)
+		if len(info.Properties) != 1 || info.Properties[0] == nil || info.Properties[0].Name != "a" || info.Properties[0].Id == 0 || info.Properties[0].Pos == 0 {
+			t.Fatalf("%s: expected full property 'a' with non-zero Id and Pos, got %+v", label, info.Properties)
 		}
+	}
+
+	splitGenericAndArraySigs := func(t *testing.T, label string, sigs []*SignatureInfo) (genSig, arrSig *SignatureInfo) {
+		t.Helper()
+		if len(sigs) != 2 {
+			t.Fatalf("%s: expected 2 signatures, got %+v", label, sigs)
+		}
+		for _, sig := range sigs {
+			if sig == nil {
+				t.Fatalf("%s: nil signature in %+v", label, sigs)
+			}
+			if len(sig.TypeParameters) == 1 {
+				genSig = sig
+			} else {
+				arrSig = sig
+			}
+		}
+		if genSig == nil || arrSig == nil {
+			t.Fatalf("%s: expected one generic and one non-generic signature, got %+v", label, sigs)
+		}
+		if genSig.TypeParameters[0] == nil || genSig.TypeParameters[0].Id == 0 || genSig.TypeParameters[0].Pos == 0 {
+			t.Fatalf("%s: expected full generic TypeParameter with non-zero Id and Pos, got %+v", label, genSig.TypeParameters)
+		}
+		if arrSig.ReturnType == nil || arrSig.ReturnType.Id == 0 {
+			t.Fatalf("%s: expected full array ReturnType with non-zero Id, got %+v", label, arrSig.ReturnType)
+		}
+		return genSig, arrSig
 	}
 
 	buildAndCheckBudget := func(t *testing.T, name string) *TypeInfo {
@@ -491,6 +565,63 @@ declare const growBranch: GrowBranch<number>;
 			t.Fatalf("overloaded: expected 2 CallSignatures, got %+v", info.CallSignatures)
 		}
 		assertObjectWithPropA(t, "overloaded.CallSignatures[1].ReturnType", info.CallSignatures[1].ReturnType)
+	})
+
+	t.Run("generic call signature overload order preserves return type properties", func(t *testing.T) {
+		pickInfo := buildAndCheckBudget(t, "pick")
+		flippedInfo := buildAndCheckBudget(t, "flipped")
+		pickGen, _ := splitGenericAndArraySigs(t, "pick", pickInfo.CallSignatures)
+		flippedGen, _ := splitGenericAndArraySigs(t, "flipped", flippedInfo.CallSignatures)
+		assertObjectWithPropA(t, "pick.generic.ReturnType", pickGen.ReturnType)
+		assertObjectWithPropA(t, "flipped.generic.ReturnType", flippedGen.ReturnType)
+		if pickGen.ReturnType.Pos != flippedGen.ReturnType.Pos {
+			t.Fatalf("expected matching ReturnType.Pos across overload orders, got pick=%d flipped=%d", pickGen.ReturnType.Pos, flippedGen.ReturnType.Pos)
+		}
+
+		pickNamedInfo := buildAndCheckBudget(t, "pickNamed")
+		flippedNamedInfo := buildAndCheckBudget(t, "flippedNamed")
+		pickNamedGen, _ := splitGenericAndArraySigs(t, "pickNamed", pickNamedInfo.CallSignatures)
+		flippedNamedGen, _ := splitGenericAndArraySigs(t, "flippedNamed", flippedNamedInfo.CallSignatures)
+		assertObjectWithPropA(t, "pickNamed.generic.ReturnType", pickNamedGen.ReturnType)
+		assertObjectWithPropA(t, "flippedNamed.generic.ReturnType", flippedNamedGen.ReturnType)
+		if pickNamedGen.ReturnType.Pos == 0 || pickNamedGen.ReturnType.Pos != flippedNamedGen.ReturnType.Pos {
+			t.Fatalf("expected non-zero matching NamedResult ReturnType.Pos across overload orders, got pick=%d flipped=%d", pickNamedGen.ReturnType.Pos, flippedNamedGen.ReturnType.Pos)
+		}
+	})
+
+	t.Run("generic construct signature overload order preserves return type properties", func(t *testing.T) {
+		for _, name := range []string{"ctorPick", "ctorFlipped"} {
+			info := buildAndCheckBudget(t, name)
+			genSig, _ := splitGenericAndArraySigs(t, name, info.ConstructSignatures)
+			assertObjectWithPropA(t, name+".generic.ReturnType", genSig.ReturnType)
+		}
+	})
+
+	t.Run("generic type predicate signature overload order preserves predicate type properties", func(t *testing.T) {
+		for _, name := range []string{"predPick", "predFlipped"} {
+			info := buildAndCheckBudget(t, name)
+			genSig, _ := splitGenericAndArraySigs(t, name, info.CallSignatures)
+			if genSig.TypePredicate == nil {
+				t.Fatalf("%s: expected TypePredicate on generic overload, got %+v", name, genSig)
+			}
+			assertObjectWithPropA(t, name+".generic.TypePredicate.Type", genSig.TypePredicate.Type)
+		}
+	})
+
+	t.Run("many generic overloads respect visit budget without negative reservations", func(t *testing.T) {
+		info := buildAndCheckBudget(t, "manyOverloads")
+		if info == nil || info.Id == 0 || len(info.CallSignatures) != 36 {
+			t.Fatalf("manyOverloads: expected 36 CallSignatures, got %+v", info)
+		}
+		// 1 visit for root + 31 generic overloads * 2 visits (T and { a: T }) = 63 visits,
+		// plus T of overload 32 = 64 visits total.
+		for i := range 31 {
+			sig := info.CallSignatures[i]
+			if sig == nil || len(sig.TypeParameters) != 1 || sig.TypeParameters[0] == nil || sig.TypeParameters[0].Id == 0 {
+				t.Fatalf("manyOverloads.CallSignatures[%d]: expected full TypeParameter, got %+v", i, sig)
+			}
+			assertObjectWithPropA(t, "manyOverloads.CallSignatures.ReturnType", sig.ReturnType)
+		}
 	})
 
 	t.Run("exponentially branching generic remains strictly bounded", func(t *testing.T) {
