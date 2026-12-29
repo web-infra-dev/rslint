@@ -371,8 +371,10 @@ func memberOf(value trackedValue, name string) trackedValue {
 // memberAccessName returns the statically-known member name of a dot or
 // computed member access. Computed names go through the pure literal-key
 // static evaluator (without variable scope and rejecting side-effecting
-// subexpressions), so pure folded forms like `Object["as" + "sign"]` resolve
-// while local bindings and side-effecting keys do not.
+// subexpressions or prototype reads), so pure folded forms like
+// `Object["as" + "sign"]`, `Object[["assign"][0]]`, and
+// `Object[({method: "assign"}).method]` resolve while local bindings,
+// side-effecting keys, and prototype lookups do not.
 func (t *objectTracker) memberAccessName(node *ast.Node) (string, bool) {
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:

@@ -131,8 +131,9 @@ func NewStaticStringEvaluatorWithoutScope() *StaticStringEvaluator {
 	return staticEvaluator
 }
 
-// NewStaticStringEvaluatorForLiteralKeys folds primitive expressions without
-// assuming property reads, method calls or object coercions use builtins.
+// NewStaticStringEvaluatorForLiteralKeys folds primitive expressions and own
+// data property reads on fresh literals without assuming prototype lookups,
+// method calls, or object coercions use builtins.
 func NewStaticStringEvaluatorForLiteralKeys() *StaticStringEvaluator {
 	e := NewStaticStringEvaluatorWithoutScope()
 	e.primitiveConstantsOnly = true
@@ -140,12 +141,12 @@ func NewStaticStringEvaluatorForLiteralKeys() *StaticStringEvaluator {
 }
 
 // NewStaticStringEvaluatorForPureLiteralKeys folds literal key expressions only
-// when the entire expression—including discarded comma/void operands and
-// unselected conditional/logical branches—is a pure, non-throwing,
-// engine-deterministic literal computation (rejecting assignments, array
-// spreads, and implementation-approximated Number exponentiation). Use this
-// when a fix replaces the key expression with its folded literal instead of
-// merely inspecting its name.
+// when the entire expression—including discarded comma/void operands,
+// unselected conditional/logical branches, and every element/property of
+// evaluated literals—is a pure, non-throwing, engine-deterministic literal
+// computation (rejecting assignments, array spreads, prototype lookups, and
+// implementation-approximated Number exponentiation). Use this when a fix
+// replaces or removes the key expression instead of merely inspecting its name.
 func NewStaticStringEvaluatorForPureLiteralKeys() *StaticStringEvaluator {
 	e := NewStaticStringEvaluatorForLiteralKeys()
 	e.requirePureEvaluation = true
@@ -666,9 +667,11 @@ func (staticEvaluator *StaticStringEvaluator) EvalStringValue(node *ast.Node) (s
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalUncachedValue(node *ast.Node) staticEvalResult {
-	// A call or property read can yield an arbitrary value. Even a fresh
-	// literal can inherit a property, and global constructors are writable.
-	if staticEvaluator.primitiveConstantsOnly && (ast.IsAccessExpression(node) || ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node)) {
+	// Calls, tagged templates, and optional chains can invoke arbitrary code or
+	// short-circuit unevaluated operands; access expressions under
+	// primitiveConstantsOnly are restricted to own data properties in
+	// evalMemberAccess.
+	if staticEvaluator.primitiveConstantsOnly && (ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node) || ast.IsOptionalChain(node)) {
 		return staticEvalResult{}
 	}
 	if staticEvaluator.evaluation.optionalChainShortCircuits(node, staticEvaluator) {
@@ -747,8 +750,10 @@ func (staticEvaluator *StaticStringEvaluator) evalUncachedValue(node *ast.Node) 
 			return result
 		}
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		if result := staticEvaluator.evalWellKnownSymbolMember(node); result.ok {
-			return result
+		if !staticEvaluator.primitiveConstantsOnly {
+			if result := staticEvaluator.evalWellKnownSymbolMember(node); result.ok {
+				return result
+			}
 		}
 		return staticEvaluator.evalMemberAccess(node)
 	case ast.KindCallExpression:
@@ -1671,6 +1676,9 @@ func (staticEvaluator *StaticStringEvaluator) evalObjectLiteralMember(node *ast.
 		if !value.ok {
 			return staticEvalResult{}
 		}
+		if staticEvaluator.primitiveConstantsOnly {
+			return staticOwnMemberValue(value.value, key)
+		}
 		return staticMemberValue(value.value, key)
 	}
 
@@ -1691,7 +1699,7 @@ func (staticEvaluator *StaticStringEvaluator) evalObjectLiteralMember(node *ast.
 
 		if isObjectLiteralPrototypeSetter(property) {
 			prototypeNode := utils.SkipAssertionsAndParens(valueNode)
-			if prototypeNode != nil && prototypeNode.Kind == ast.KindObjectLiteralExpression {
+			if !staticEvaluator.primitiveConstantsOnly && prototypeNode != nil && prototypeNode.Kind == ast.KindObjectLiteralExpression {
 				prototypeValue = staticEvaluator.evalObjectLiteralMember(prototypeNode, key)
 				prototypeSet = true
 				continue
@@ -1701,15 +1709,17 @@ func (staticEvaluator *StaticStringEvaluator) evalObjectLiteralMember(node *ast.
 			if !value.ok {
 				return staticEvalResult{}
 			}
-			switch value.value.(type) {
-			case *staticRegExpNode, *staticObjectValue, *staticArrayValue:
-				prototypeValue = staticPrototypeMemberValue(value.value, key)
-				prototypeSet = true
-			case staticNullValue:
-				prototypeValue = staticEvalResult{value: staticUndefinedValue{}, ok: true}
-				prototypeSet = true
-			default:
-				// JavaScript ignores primitive prototype-setter values.
+			if !staticEvaluator.primitiveConstantsOnly {
+				switch value.value.(type) {
+				case *staticRegExpNode, *staticObjectValue, *staticArrayValue:
+					prototypeValue = staticPrototypeMemberValue(value.value, key)
+					prototypeSet = true
+				case staticNullValue:
+					prototypeValue = staticEvalResult{value: staticUndefinedValue{}, ok: true}
+					prototypeSet = true
+				default:
+					// JavaScript ignores primitive prototype-setter values.
+				}
 			}
 			continue
 		}
@@ -1731,6 +1741,9 @@ func (staticEvaluator *StaticStringEvaluator) evalObjectLiteralMember(node *ast.
 	if ownFound {
 		return ownValue
 	}
+	if staticEvaluator.primitiveConstantsOnly {
+		return staticEvalResult{}
+	}
 	if prototypeSet {
 		return prototypeValue
 	}
@@ -1751,7 +1764,7 @@ func (staticEvaluator *StaticStringEvaluator) evalArrayLiteralValue(node *ast.No
 		return staticArrayValue{}, false
 	}
 	if slices.ContainsFunc(array.Elements.Nodes, ast.IsSpreadElement) {
-		if staticEvaluator.requirePureEvaluation {
+		if staticEvaluator.requirePureEvaluation || (staticEvaluator.primitiveConstantsOnly && staticEvaluator.sourceFile == nil) {
 			return staticArrayValue{}, false
 		}
 		values, ok := staticEvaluator.evalElementValues(array.Elements.Nodes)
@@ -1848,7 +1861,7 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 	if !ok {
 		return staticEvalResult{}
 	}
-	if staticEvaluator.resolveIdentifiers && ast.IsIdentifier(objectNode) {
+	if !staticEvaluator.primitiveConstantsOnly && staticEvaluator.resolveIdentifiers && ast.IsIdentifier(objectNode) {
 		name := objectNode.AsIdentifier().Text
 		if number, ok := BuiltinNumberConstant(name, key); ok && staticEvaluator.isBuiltinIdentifier(objectNode, name) {
 			return staticEvalResult{value: staticNumberValue(number), ok: true}
@@ -1864,10 +1877,13 @@ func (staticEvaluator *StaticStringEvaluator) evalMemberAccess(node *ast.Node) s
 	}
 	object := staticEvaluator.evalValue(objectNode)
 	if !object.ok {
-		if staticEvaluator.escapeFacts != nil {
+		if !staticEvaluator.primitiveConstantsOnly && staticEvaluator.escapeFacts != nil {
 			return staticEvaluator.capturedOwnMember(objectNode, key)
 		}
 		return staticEvalResult{}
+	}
+	if staticEvaluator.primitiveConstantsOnly {
+		return staticOwnMemberValue(object.value, key)
 	}
 	if key == "length" {
 		if text, ok := staticValueAsString(object.value); ok {
@@ -1952,17 +1968,62 @@ func hasSurrogateOrAstralByte(s string) bool {
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalAccessExpressionKey(node *ast.Node) (string, bool) {
-	if key, ok := utils.AccessExpressionStaticName(node); ok {
-		return key, true
+	if !staticEvaluator.primitiveConstantsOnly {
+		if key, ok := utils.AccessExpressionStaticName(node); ok {
+			return key, true
+		}
+	} else if node != nil && node.Kind == ast.KindPropertyAccessExpression {
+		return utils.AccessExpressionStaticName(node)
 	}
 	if node == nil || node.Kind != ast.KindElementAccessExpression {
 		return "", false
 	}
-	argument := staticEvaluator.evalValue(node.AsElementAccessExpression().ArgumentExpression)
+	argument := staticEvaluator.evalCoercionOperand(node.AsElementAccessExpression().ArgumentExpression)
 	if !argument.ok {
 		return "", false
 	}
 	return staticValueToString(argument.value)
+}
+
+// staticOwnMemberValue reads only guaranteed own non-accessor data properties
+// of a freshly evaluated value, without consulting any prototype chain or
+// synthesizing undefined for missing, hole, or out-of-bounds properties.
+func staticOwnMemberValue(object any, key string) staticEvalResult {
+	switch object := object.(type) {
+	case *staticObjectValue:
+		if value, ok := staticObjectOwnProperty(object, key); ok {
+			return staticEvalResult{value: value, ok: true}
+		}
+	case *staticArrayValue:
+		if key == "length" {
+			return staticEvalResult{value: staticNumberValue(object.length), ok: true}
+		}
+		index, ok := staticArrayIndex(key)
+		if !ok || index >= object.length {
+			return staticEvalResult{}
+		}
+		if value, own := object.ownElement(index); own {
+			return staticEvalResult{value: value, ok: true}
+		}
+	case string, *staticStringNode:
+		str, ok := staticValueAsString(object)
+		if !ok {
+			return staticEvalResult{}
+		}
+		if key == "length" {
+			return staticEvalResult{value: staticNumberValue(ecmascript.StringCodeUnitCount(str)), ok: true}
+		}
+		index, ok := staticArrayIndex(key)
+		if !ok {
+			return staticEvalResult{}
+		}
+		units := ecmascript.StringCodeUnits(str)
+		if index >= len(units) {
+			return staticEvalResult{}
+		}
+		return staticEvalResult{value: ecmascript.StringFromCodeUnits(units[index : index+1]), ok: true}
+	}
+	return staticEvalResult{}
 }
 
 // staticMemberValue reads key off a folded object, array, or string literal.

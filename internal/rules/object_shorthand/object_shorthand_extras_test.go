@@ -46,6 +46,28 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Code:    `function outer() { let arguments = 1; return { foo: () => { return arguments; } }; }`,
 				Options: avoidArrows,
 			},
+			// Actual `arguments` references in computed member access and shorthand properties
+			// still capture outer `arguments` and must not be converted.
+			{
+				Code:     `function outer() { let arguments = 1; return { foo: () => { return obj[arguments]; } }; }`,
+				FileName: "script.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Options:  avoidArrows,
+			},
+			{
+				Code:     `function outer() { let arguments = 1; return { foo: () => { return { arguments }; } }; }`,
+				FileName: "script.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Options:  avoidArrows,
+			},
+			{
+				Code:    `function outer() { return { foo: () => { return obj[arguments]; } }; }`,
+				Options: avoidArrows,
+			},
+			{
+				Code:    `function outer() { return { foo: () => { return { arguments }; } }; }`,
+				Options: avoidArrows,
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -66,6 +88,44 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Code:    `function outer() { return { foo: () => { function inner() { return [this, arguments, new.target]; } return inner; } }; }`,
 				Options: avoidArrows,
 				Output:  []string{`function outer() { return { foo() { function inner() { return [this, arguments, new.target]; } return inner; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Non-reference `arguments` property names (`obj.arguments`, `{ arguments: 1 }`)
+			// do not capture outer `arguments`, so the arrow is safely convertible.
+			{
+				Code:     `function outer() { let arguments = 1; return { foo: () => { return obj.arguments; } }; }`,
+				FileName: "script.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Options:  avoidArrows,
+				Output:   []string{`function outer() { let arguments = 1; return { foo() { return obj.arguments; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 48},
+				},
+			},
+			{
+				Code:     `function outer() { let arguments = 1; return { foo: () => { return { arguments: 1 }; } }; }`,
+				FileName: "script.js",
+				TSConfig: "tsconfig.allow-js.json",
+				Options:  avoidArrows,
+				Output:   []string{`function outer() { let arguments = 1; return { foo() { return { arguments: 1 }; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 48},
+				},
+			},
+			{
+				Code:    `function outer() { return { foo: () => { return obj.arguments; } }; }`,
+				Options: avoidArrows,
+				Output:  []string{`function outer() { return { foo() { return obj.arguments; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			{
+				Code:    `function outer() { return { foo: () => { return { arguments: 1 }; } }; }`,
+				Options: avoidArrows,
+				Output:  []string{`function outer() { return { foo() { return { arguments: 1 }; } }; }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
 				},

@@ -215,10 +215,11 @@ func TestNoParamReassignWideDestructuring(t *testing.T) {
 		names = append(names, fmt.Sprintf("p%d", i))
 	}
 
-	// Mix plain parameters before and after a wide destructured parameter list,
-	// including duplicate sloppy-mode names that span the inline->map promotion.
+	// Mix plain parameters before and after a wide destructured parameter list
+	// so parameter tracking promotes past the inline buffer and reports writes
+	// across all parameter positions in source order.
 	source := fmt.Sprintf(
-		"function wide(first, { %s }, last, first, p299) {\n  p299 = 1;\n  first = 2;\n  p0 = 3;\n  last.x = 4;\n}\n",
+		"function wide(first, { %s }, last) {\n  p299 = 1;\n  first = 2;\n  p0 = 3;\n  last.x = 4;\n}\n",
 		strings.Join(names, ", "),
 	)
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/wide.js", PathKey: "/wide.js"}, source, core.ScriptKindJS)
@@ -259,5 +260,71 @@ func TestNoParamReassignWideDestructuring(t *testing.T) {
 		if got[i].Message.Id != w.id || got[i].Message.Description != w.desc {
 			t.Errorf("diagnostic[%d] = (%s, %q), want (%s, %q)", i, got[i].Message.Id, got[i].Message.Description, w.id, w.desc)
 		}
+	}
+}
+
+func TestParamSymbolSetDeduplication(t *testing.T) {
+	t.Parallel()
+
+	symbols := make([]*ast.Symbol, seenInlineCap+8)
+	for i := range symbols {
+		symbols[i] = new(ast.Symbol)
+	}
+
+	var seen paramSymbolSet
+
+	// Fill the inline buffer without promoting to a map.
+	for i := range seenInlineCap {
+		if !seen.add(symbols[i]) {
+			t.Fatalf("inline add(%d) = false, want true", i)
+		}
+		if seen.set != nil {
+			t.Fatalf("promoted prematurely at count %d", i+1)
+		}
+	}
+
+	// Reinserting pointers already in the inline buffer must return false and
+	// must not trigger map promotion even at exact inline capacity.
+	for _, idx := range []int{0, seenInlineCap / 2, seenInlineCap - 1} {
+		if seen.add(symbols[idx]) {
+			t.Fatalf("inline duplicate add(%d) = true, want false", idx)
+		}
+		if seen.set != nil {
+			t.Fatalf("duplicate inline add(%d) triggered promotion", idx)
+		}
+	}
+
+	// Adding one more unique symbol promotes the inline buffer to a map.
+	if !seen.add(symbols[seenInlineCap]) {
+		t.Fatal("promotion add = false, want true")
+	}
+	if seen.set == nil {
+		t.Fatal("expected map promotion after exceeding inline capacity")
+	}
+	if len(seen.set) != seenInlineCap+1 {
+		t.Fatalf("promoted map len = %d, want %d", len(seen.set), seenInlineCap+1)
+	}
+
+	// Pointers originally inserted into the inline buffer and the promotion
+	// symbol must both deduplicate after promotion.
+	for _, idx := range []int{0, seenInlineCap / 2, seenInlineCap - 1, seenInlineCap} {
+		if seen.add(symbols[idx]) {
+			t.Fatalf("post-promotion duplicate add(%d) = true, want false", idx)
+		}
+	}
+
+	// Subsequent unique insertions succeed and deduplicate in map mode.
+	for i := seenInlineCap + 1; i < len(symbols); i++ {
+		if !seen.add(symbols[i]) {
+			t.Fatalf("post-promotion add(%d) = false, want true", i)
+		}
+	}
+	for _, idx := range []int{0, seenInlineCap - 1, seenInlineCap, len(symbols) - 1} {
+		if seen.add(symbols[idx]) {
+			t.Fatalf("final duplicate add(%d) = true, want false", idx)
+		}
+	}
+	if len(seen.set) != len(symbols) {
+		t.Fatalf("final map len = %d, want %d", len(seen.set), len(symbols))
 	}
 }

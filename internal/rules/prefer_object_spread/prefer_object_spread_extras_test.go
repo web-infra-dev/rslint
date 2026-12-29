@@ -68,10 +68,19 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			{Code: `const opts = { method: "assign" }; function setMethod(o) { o.method = "is"; } setMethod(opts); const equal = Object[opts.method]({}, source);`},
 			{Code: `let calls = 0; const key = "assign"; const copy = Object[(calls++, key)]({}, source);`},
 			// ---- Pure literal-key evaluation also rejects side-effecting
-			// subexpressions in computed keys so autofixing the callee cannot
-			// drop side effects ----
+			// subexpressions, getters, and prototype reads in computed keys so
+			// autofixing the callee cannot drop side effects or trust prototypes ----
 			{Code: `let calls = 0; const copy = Object[(calls++, "assign")]({}, source);`},
 			{Code: `let key; const copy = Object[key = "assign"]({}, source);`},
+			{Code: `const copy = Object[({ get method() { sideEffect(); return "assign"; } }).method]({}, source);`},
+			{Code: `const copy = Object[([sideEffect(), "assign"])[1]]({}, source);`},
+			{Code: `const copy = Object[({ a: sideEffect(), method: "assign" }).method]({}, source);`},
+			{Code: `const copy = Object[({}).toString]({}, source);`},
+			{Code: `const copy = Object[({}).missing ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[([, "assign"][0]) ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[({ __proto__: { method: "assign" } }).method]({}, source);`},
+			{Code: `const copy = Object[({ __proto__: { a: sideEffect() }, method: "assign" }).method]({}, source);`},
+			{Code: `const copy = Object[["assign"][[0]]]({}, source);`},
 
 			// ---- Alias tracking: a computed destructured property name that
 			// cannot be statically folded must not match ----
@@ -377,12 +386,23 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			},
 
 			// ---- Member-name evaluation: computed member name folded by the
-			// static string evaluator (`"as" + "sign"`), like ESLint's
-			// getStaticValue-based ReferenceTracker ----
+			// static string evaluator (`"as" + "sign"` and pure fresh literal
+			// own data property reads), like ESLint's getStaticValue-based
+			// ReferenceTracker ----
 			{
 				Code:   `Object["as" + "sign"]({}, foo)`,
 				Output: []string{`({ ...foo})`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				Code:   `const copy = Object[["assign"][0]]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[({method:"assign"}).method]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
 			},
 
 			// ---- Alias tracking: `Object` receiver reached through a
@@ -404,6 +424,16 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Code:   `const { ["as" + "sign"]: b } = Object; b({}, foo)`,
 				Output: []string{`const { ["as" + "sign"]: b } = Object; ({ ...foo})`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 40}},
+			},
+			{
+				Code:   `const { [ ["assign"][0] ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ["assign"][0] ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 59}},
+			},
+			{
+				Code:   `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ({method:"assign"}).method ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 72}},
 			},
 
 			// ---- Global-object entries: window / self / global alongside the
@@ -748,6 +778,63 @@ let key;
 const copy = Object[key = 'assign']({}, source);
 `,
 		},
+		{
+			name: "getter-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ get method() { sideEffect(); return 'assign'; } }).method]({}, source);
+`,
+		},
+		{
+			name: "array-element-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[([sideEffect(), 'assign'])[1]]({}, source);
+`,
+		},
+		{
+			name: "object-property-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ a: sideEffect(), method: 'assign' }).method]({}, source);
+`,
+		},
+		{
+			name: "object-proto-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ __proto__: { a: sideEffect() }, method: 'assign' }).method]({}, source);
+`,
+		},
+		{
+			name: "prototype-property-read",
+			code: `
+const source = { x: 1 };
+const copy = Object[({}).toString]({}, source);
+`,
+		},
+		{
+			name: "missing-prototype-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[({}).missing ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "array-hole-prototype-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[([, 'assign'][0]) ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "destructured-getter-side-effect",
+			code: `
+const source = { x: 1 };
+const { [ ({ get method() { sideEffect(); return 'assign'; } }).method ]: merge } = Object;
+const copy = merge({}, source);
+`,
+		},
 	}
 
 	for _, tc := range safeCases {
@@ -760,14 +847,62 @@ const copy = Object[key = 'assign']({}, source);
 		})
 	}
 
-	t.Run("pure-literal-computed-key", func(t *testing.T) {
-		t.Parallel()
-		diagnostics := lintSourceOnly(t, "pure-literal.js", `const copy = Object["as" + "sign"]({}, source);`)
-		if len(diagnostics) != 1 || diagnostics[0].Message.Id != "useSpreadMessage" {
-			t.Fatalf("diagnostics = %#v, want 1 useSpreadMessage", diagnostics)
-		}
-		if diagnostics[0].FixesPtr == nil || len(*diagnostics[0].FixesPtr) == 0 {
-			t.Fatal("expected autofix for pure literal computed key")
-		}
-	})
+	positiveCases := []struct {
+		name       string
+		code       string
+		wantFixed  string
+		wantColumn int
+	}{
+		{
+			name:       "pure-literal-computed-key",
+			code:       `const copy = Object["as" + "sign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-array-element-computed-key",
+			code:       `const copy = Object[["assign"][0]]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-object-property-computed-key",
+			code:       `const copy = Object[({method:"assign"}).method]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-destructured-array-element-key",
+			code:       `const { [ ["assign"][0] ]: merge } = Object; const copy = merge({}, source);`,
+			wantFixed:  `const { [ ["assign"][0] ]: merge } = Object; const copy = { ...source};`,
+			wantColumn: 59,
+		},
+		{
+			name:       "pure-destructured-object-property-key",
+			code:       `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = merge({}, source);`,
+			wantFixed:  `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = { ...source};`,
+			wantColumn: 72,
+		},
+	}
+
+	for _, tc := range positiveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			diagnostics := lintSourceOnly(t, tc.name+".js", tc.code)
+			if len(diagnostics) != 1 || diagnostics[0].Message.Id != "useSpreadMessage" {
+				t.Fatalf("diagnostics = %#v, want 1 useSpreadMessage", diagnostics)
+			}
+			gotColumn := diagnostics[0].Range.Pos() + 1
+			if gotColumn != tc.wantColumn {
+				t.Errorf("column = %d, want %d", gotColumn, tc.wantColumn)
+			}
+			if diagnostics[0].FixesPtr == nil || len(*diagnostics[0].FixesPtr) == 0 {
+				t.Fatal("expected autofix for pure literal computed key")
+			}
+			fixed, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+			if !applied || fixed != tc.wantFixed {
+				t.Errorf("fixed = (%q, applied=%v), want (%q, applied=true)", fixed, applied, tc.wantFixed)
+			}
+		})
+	}
 }

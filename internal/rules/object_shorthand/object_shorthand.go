@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 )
 
 //go:embed object_shorthand.schema.json
@@ -957,6 +958,9 @@ var ObjectShorthandRule = rule.Rule{
 					// GetAccessor, SetAccessor, Constructor). Arrow functions do
 					// NOT push a new entry, so they are correctly transparent.
 					if len(lexical.scopeBase) <= 1 {
+						return
+					}
+					if !scope.IsReferenceIdentifier(n) {
 						return
 					}
 					// A block-scoped `let`/`const`/`using arguments` between the
