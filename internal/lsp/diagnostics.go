@@ -217,11 +217,15 @@ func (s *Server) refreshWatchedDiagnostics(update watchedFilesUpdate) {
 }
 
 func convertRuleDiagnosticToLSP(ruleDiag rule.RuleDiagnostic, editorHasBOM bool) *lsproto.Diagnostic {
+	return convertRuleDiagnosticToLSPWithRange(ruleDiag, lsproto.Range{
+		Start: sourcePositionToLSP(ruleDiag.SourceFile, ruleDiag.Range.Pos(), editorHasBOM),
+		End:   sourcePositionToLSP(ruleDiag.SourceFile, ruleDiag.Range.End(), editorHasBOM),
+	})
+}
+
+func convertRuleDiagnosticToLSPWithRange(ruleDiag rule.RuleDiagnostic, diagRange lsproto.Range) *lsproto.Diagnostic {
 	return &lsproto.Diagnostic{
-		Range: lsproto.Range{
-			Start: sourcePositionToLSP(ruleDiag.SourceFile, ruleDiag.Range.Pos(), editorHasBOM),
-			End:   sourcePositionToLSP(ruleDiag.SourceFile, ruleDiag.Range.End(), editorHasBOM),
-		},
+		Range:    diagRange,
 		Severity: ptrTo(lsproto.DiagnosticSeverity(ruleDiag.Severity.Int())),
 		Source:   ptrTo("rslint"),
 		Message:  lsproto.StringOrMarkupContent{String: ptrTo(fmt.Sprintf("[%s] %s", ruleDiag.RuleName, ruleDiag.Message.Description))},

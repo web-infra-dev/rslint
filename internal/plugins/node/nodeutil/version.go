@@ -1,10 +1,11 @@
 package nodeutil
 
 import (
-	"sync"
+	"strings"
 
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -12,7 +13,7 @@ import (
 
 const (
 	defaultNodeVersionText = ">=16.0.0"
-	maxCachedSemverEntries = 256
+	maxCachedSemverPerGen  = 256
 	maxCachedSemverTextLen = 128
 )
 
@@ -29,12 +30,7 @@ type cachedSemverResult struct {
 	ok      bool
 }
 
-var (
-	semverCacheMu sync.RWMutex
-	semverCache   = map[string]cachedSemverResult{
-		defaultNodeVersionText: {version: defaultNodeVersion, ok: true},
-	}
-)
+var semverCache = utils.NewRotatingCache[string, cachedSemverResult](maxCachedSemverPerGen)
 
 // parseCachedNodeVersion parses an immutable npmsemver.Range from raw text.
 // Results depend solely on text and carry no Program or filesystem state.
@@ -45,19 +41,12 @@ func parseCachedNodeVersion(text string) (npmsemver.Range, bool) {
 	if len(text) > maxCachedSemverTextLen {
 		return npmsemver.Parse(text)
 	}
-	semverCacheMu.RLock()
-	cached, found := semverCache[text]
-	semverCacheMu.RUnlock()
-	if found {
+	if cached, found := semverCache.Get(text); found {
 		return cached.version, cached.ok
 	}
 	version, ok := npmsemver.Parse(text)
-	semverCacheMu.Lock()
-	if len(semverCache) < maxCachedSemverEntries {
-		semverCache[text] = cachedSemverResult{version: version, ok: ok}
-	}
-	semverCacheMu.Unlock()
-	return version, ok
+	cached, _ := semverCache.LoadOrStore(strings.Clone(text), cachedSemverResult{version: version, ok: ok})
+	return cached.version, cached.ok
 }
 
 type packageNodeVersionKey string

@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
@@ -51,22 +50,16 @@ type esBuiltinsCacheKey struct {
 	ignoresKey string
 }
 
-const maxCachedESBuiltins = 64
+const maxCachedESBuiltinsPerGen = 64
 
-var (
-	esBuiltinsCacheMu sync.RWMutex
-	esBuiltinsCache   = make(map[esBuiltinsCacheKey]*compiledESBuiltins)
-)
+var esBuiltinsCache = utils.NewRotatingCache[esBuiltinsCacheKey, *compiledESBuiltins](maxCachedESBuiltinsPerGen)
 
 func getCompiledESBuiltins(version npmsemver.Range, ignores []any) *compiledESBuiltins {
 	key := esBuiltinsCacheKey{
 		versionRaw: version.Raw(),
 		ignoresKey: nodeutil.NormalizeIgnoreKey(ignores),
 	}
-	esBuiltinsCacheMu.RLock()
-	cached := esBuiltinsCache[key]
-	esBuiltinsCacheMu.RUnlock()
-	if cached != nil {
+	if cached, ok := esBuiltinsCache.Get(key); ok {
 		return cached
 	}
 	var ignored map[string]struct{}
@@ -74,16 +67,9 @@ func getCompiledESBuiltins(version npmsemver.Range, ignores []any) *compiledESBu
 		ignored = nodeutil.IgnoreSet(ignores)
 	}
 	compiled := compileESBuiltins(version, ignored)
-	esBuiltinsCacheMu.Lock()
-	if existing := esBuiltinsCache[key]; existing != nil {
-		esBuiltinsCacheMu.Unlock()
-		return existing
-	}
-	if len(esBuiltinsCache) < maxCachedESBuiltins {
-		esBuiltinsCache[key] = compiled
-	}
-	esBuiltinsCacheMu.Unlock()
-	return compiled
+	key.versionRaw = strings.Clone(key.versionRaw)
+	actual, _ := esBuiltinsCache.LoadOrStore(key, compiled)
+	return actual
 }
 
 func compileESBuiltins(version npmsemver.Range, ignored map[string]struct{}) *compiledESBuiltins {

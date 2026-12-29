@@ -3,12 +3,15 @@ package regexp
 import (
 	"strings"
 	"sync"
+
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// Bound process-wide retention for long-lived API and LSP hosts. Large or
-// expanding patterns still compile normally, but are not retained in the cache.
+// Bound process-wide retention for long-lived API and LSP hosts with a
+// two-generation rotating cache (up to 2*patternCacheMaxPerGen entries). Large
+// or expanding patterns still compile normally, but are not retained.
 const (
-	patternCacheCapacity  = 256
+	patternCacheMaxPerGen = 512
 	maxCachedSourceBytes  = 4 << 10
 	maxCachedRewriteBytes = 64 << 10
 )
@@ -24,22 +27,31 @@ type patternResult struct {
 }
 
 type patternCache struct {
-	mu      sync.RWMutex
-	entries map[patternKey]patternResult
-	order   [patternCacheCapacity]patternKey
-	next    int
+	cache     *utils.RotatingCache[patternKey, patternResult]
+	initOnce  sync.Once
+	initCache *utils.RotatingCache[patternKey, patternResult]
 }
 
-var patterns patternCache
+var patterns = patternCache{
+	cache: utils.NewRotatingCache[patternKey, patternResult](patternCacheMaxPerGen),
+}
+
+func (c *patternCache) rotating() *utils.RotatingCache[patternKey, patternResult] {
+	if c.cache != nil {
+		return c.cache
+	}
+	c.initOnce.Do(func() {
+		c.initCache = utils.NewRotatingCache[patternKey, patternResult](patternCacheMaxPerGen)
+	})
+	return c.initCache
+}
 
 func (c *patternCache) compile(key patternKey) (*compiledPattern, error) {
 	if len(key.source)+len(key.flags) > maxCachedSourceBytes {
 		return compilePattern(key)
 	}
-	c.mu.RLock()
-	result, ok := c.entries[key]
-	c.mu.RUnlock()
-	if ok {
+	cache := c.rotating()
+	if result, ok := cache.Get(key); ok {
 		return result.pattern, result.err
 	}
 
@@ -53,19 +65,6 @@ func (c *patternCache) compile(key patternKey) (*compiledPattern, error) {
 
 	// Expensive compilation stays outside the lock. Concurrent cold misses may
 	// compile independently; publish one result and discard redundant work.
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if result, ok = c.entries[key]; ok {
-		return result.pattern, result.err
-	}
-	if c.entries == nil {
-		c.entries = make(map[patternKey]patternResult, patternCacheCapacity)
-	}
-	if len(c.entries) == patternCacheCapacity {
-		delete(c.entries, c.order[c.next])
-	}
-	c.entries[key] = patternResult{pattern: pattern, err: err}
-	c.order[c.next] = key
-	c.next = (c.next + 1) % patternCacheCapacity
-	return pattern, err
+	result, _ := cache.LoadOrStore(key, patternResult{pattern: pattern, err: err})
+	return result.pattern, result.err
 }

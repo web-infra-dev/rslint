@@ -6,8 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"unsafe"
+	"weak"
 )
 
 func TestMatcherExplicitPatterns(t *testing.T) {
@@ -390,8 +393,8 @@ func TestMatcherAllowRelativePaths(t *testing.T) {
 }
 
 func TestMatcherCacheConcurrentAndBounded(t *testing.T) {
-	// Exercise cache eviction beyond capacity and concurrent lookups under -race.
-	patterns := make([]string, compiledPatternCacheCapacity+32)
+	// Exercise two-generation cache rotation beyond capacity and concurrent lookups under -race.
+	patterns := make([]string, compiledPatternCacheMaxPerGen*2+32)
 	for i := range patterns {
 		patterns[i] = "pkg-" + string(rune('a'+i%26)) + "/" + strings.Repeat("x", i%7+1) + "/**"
 	}
@@ -407,6 +410,43 @@ func TestMatcherCacheConcurrentAndBounded(t *testing.T) {
 	}
 	for range 8 {
 		<-done
+	}
+	if n := patternCache.Len(); n > 2*compiledPatternCacheMaxPerGen {
+		t.Fatalf("patternCache.Len() = %d, exceeds 2*maxPerGen (%d)", n, 2*compiledPatternCacheMaxPerGen)
+	}
+}
+
+func TestMatcherCachePromotionDoesNotRetainLookupBuffer(t *testing.T) {
+	opts := Options{AllowRelativePaths: true}
+	const target = "promotion-target-unique-sentinel/*.log"
+	if _, ok := compileCachedPattern(target, "", opts); !ok {
+		t.Fatal("failed to compile sentinel pattern")
+	}
+	// Rotate target into the previous generation.
+	for i := range compiledPatternCacheMaxPerGen {
+		p := "rot-" + string(rune('a'+i%26)) + "/" + strings.Repeat("p", i/26+1) + "/*.tmp"
+		_, _ = compileCachedPattern(p, "", opts)
+	}
+
+	// Promote target using a lookup string sliced into a 1 MiB buffer.
+	weakBuf := func() weak.Pointer[byte] {
+		bigBuf := make([]byte, 1<<20)
+		copy(bigBuf, target)
+		lookup := unsafe.String(&bigBuf[0], len(target))
+		if _, ok := compileCachedPattern(lookup, "", opts); !ok {
+			t.Fatal("failed to promote sentinel pattern")
+		}
+		return weak.Make(&bigBuf[0])
+	}()
+
+	for range 20 {
+		runtime.GC()
+		if weakBuf.Value() == nil {
+			break
+		}
+	}
+	if weakBuf.Value() != nil {
+		t.Fatal("promoting gitignore cache entry retained caller's 1 MiB lookup buffer")
 	}
 }
 

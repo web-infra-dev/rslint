@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
@@ -18,20 +19,80 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-// defaultMaxResidentPrograms caps the number of full configured TypeScript
-// Programs kept resident simultaneously for background open tabs. Active
+// Memory-weighted residency parameters for background open tabs. Active
 // borrowed Programs are never evicted early; least-recently-used idle
 // background Programs drop their heavy compiler state while retaining a tiny
 // path-only summary so unrelated edits do not thrash them and evicted tabs
 // rebuild transparently on demand.
-const defaultMaxResidentPrograms = 6
+const (
+	// defaultMaxResidentPrograms is a safety count cap for tiny packages so
+	// residency stays bounded even when individual Programs have small graphs.
+	defaultMaxResidentPrograms = 32
+	// minResidentPrograms keeps at least two recently-used Programs resident
+	// under memory-weighted eviction so switching between two large projects
+	// does not thrash, unless maxPrograms is explicitly configured lower.
+	minResidentPrograms = 2
 
-var programEvictionGCRunning atomic.Bool
+	lspMemoryGiB = uint64(1) << 30
 
-func triggerProgramEvictionGC() {
+	constrainedLSPMemoryBudget = 1200
+	defaultLSPMemoryBudget     = 1800
+	standardLSPMemoryBudget    = 3000
+	maxLSPMemoryBudget         = 5400
+
+	// lspProgramBaseWeight prices a single-checker resident Program's baseline
+	// heap cost (checker tables + shared-library symbol state) in file-equivalent
+	// units matching internal/linter's memory budget calibration (~1 MiB/unit).
+	lspProgramBaseWeight = 150
+
+	// substantialEvictionGCWeight is the minimum dropped weight in one prune or
+	// invalidation before requesting an asynchronous runtime.GC(). Smaller
+	// evictions rely on Go's normal GC and GOMEMLIMIT pacing.
+	substantialEvictionGCWeight = 1000
+)
+
+var (
+	lspHostMemoryLimit       = sysmem.EffectiveMemoryLimit
+	programEvictionGCRunning atomic.Bool
+)
+
+func computeLSPResidentMemoryBudget(limit sysmem.MemoryLimit) int {
+	switch {
+	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= 4*lspMemoryGiB):
+		return constrainedLSPMemoryBudget
+	case !limit.Known || limit.Bytes <= 8*lspMemoryGiB:
+		return defaultLSPMemoryBudget
+	case limit.Bytes <= 16*lspMemoryGiB:
+		span := standardLSPMemoryBudget - defaultLSPMemoryBudget
+		return defaultLSPMemoryBudget + int((limit.Bytes-8*lspMemoryGiB)*uint64(span)/(8*lspMemoryGiB))
+	case limit.Bytes < 48*lspMemoryGiB:
+		span := maxLSPMemoryBudget - standardLSPMemoryBudget
+		return standardLSPMemoryBudget + int((limit.Bytes-16*lspMemoryGiB)*uint64(span)/(32*lspMemoryGiB))
+	default:
+		return maxLSPMemoryBudget
+	}
+}
+
+func defaultLSPResidentMemoryBudget() int {
+	return computeLSPResidentMemoryBudget(lspHostMemoryLimit())
+}
+
+func lspProgramMemoryWeight(p *compiler.Program) int {
+	if p == nil {
+		return lspProgramBaseWeight
+	}
+	return lspProgramBaseWeight + lintprogram.NewFromCompiler(p).NonDefaultLibrarySourceFileCount()
+}
+
+func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
+	if evictedWeight < substantialEvictionGCWeight {
+		return
+	}
 	if !programEvictionGCRunning.CompareAndSwap(false, true) {
 		return
 	}
@@ -48,6 +109,7 @@ type lintProgramStore struct {
 	generation          uint64
 	accessSeq           uint64
 	maxPrograms         int
+	memoryBudget        int
 	documentPrograms    map[lsproto.DocumentUri]lintProgramKey
 	parseCache          *hostfs.ParseCache
 	coverage            *lintProgramCoverage
@@ -92,15 +154,16 @@ type projectCommandLine struct {
 }
 
 type lintProgramState struct {
-	program      *compiler.Program
-	tracker      *lintTrackingFS
-	sources      *hostfs.ProgramSourceLookup
-	overlayFS    *frozenLintTargetOverlayFS
-	dirtyFiles   map[tspath.PathKey]struct{}
+	program    *compiler.Program
+	tracker    *lintTrackingFS
+	sources    *hostfs.ProgramSourceLookup
+	overlayFS  *frozenLintTargetOverlayFS
+	dirtyFiles map[tspath.PathKey]struct{}
 	// A detached typed request keeps the compiler host's filesystem immutable
 	// until its finalizer returns to the dispatch loop.
 	borrowers    int
 	lastUsed     uint64
+	memoryWeight int
 	root         projectRootIdentity
 	commandLines []projectCommandLine
 	// Sources that were symlink-aliased (or outside root) at build time map
@@ -153,6 +216,7 @@ func newLintProgramStore(server *Server) *lintProgramStore {
 	return &lintProgramStore{
 		server:              server,
 		maxPrograms:         defaultMaxResidentPrograms,
+		memoryBudget:        defaultLSPResidentMemoryBudget(),
 		documentPrograms:    make(map[lsproto.DocumentUri]lintProgramKey),
 		parseCache:          hostfs.NewParseCache(),
 		coverage:            newLintProgramCoverage(server),
@@ -400,6 +464,7 @@ func (r *lintProgramRequest) load(
 	if allGraphsReused {
 		state.sources.UpdateProgramForReusedGraph(program, r.overlayFS)
 	} else {
+		state.memoryWeight = lspProgramMemoryWeight(program)
 		state.sources = hostfs.NewProgramSourceLookup(program, r.overlayFS)
 		state.recordAliasedSources(state.tracker.Inner, r.store.server.fs)
 		state.recordProjectReferences(state.tracker.Inner, r.store.server.fs)
@@ -493,6 +558,7 @@ func (r *lintProgramRequest) rebuild(
 			sources:                  hostfs.NewProgramSourceLookup(program, r.overlayFS),
 			overlayFS:                r.overlayFS,
 			dirtyFiles:               make(map[tspath.PathKey]struct{}),
+			memoryWeight:             lspProgramMemoryWeight(program),
 			root:                     newProjectRootIdentity(program.GetCurrentDirectory().AsString(), tracker.Inner, r.store.server.fs),
 			failedLookups:            make(map[tspath.PathKey]struct{}),
 			seenFiles:                make(map[tspath.PathKey]struct{}),
@@ -660,9 +726,16 @@ func (s *Server) releaseDocumentProgram(uri lsproto.DocumentUri) {
 	}
 }
 
+func (s *lintProgramState) programMemoryWeight() int {
+	if s.memoryWeight <= 0 {
+		s.memoryWeight = lspProgramMemoryWeight(s.program)
+	}
+	return s.memoryWeight
+}
+
 // prune bounds Program and parsed-source residency to document ownership,
 // requests still establishing ownership of a borrowed state, and the
-// least-recently-used background residency cap.
+// memory-weighted least-recently-used background residency budget.
 func (s *lintProgramStore) prune() {
 	live := make(map[lintProgramKey]bool, len(s.documentPrograms))
 	for _, key := range s.documentPrograms {
@@ -673,21 +746,23 @@ func (s *lintProgramStore) prune() {
 			delete(s.evictedPrograms, key)
 		}
 	}
-	evicted := false
+	evictedWeight := 0
 	for key, state := range s.programs {
 		if !live[key] && state.borrowers == 0 {
+			evictedWeight += state.programMemoryWeight()
 			delete(s.programs, key)
 			delete(s.evictedPrograms, key)
 			if state.metadata != nil {
 				s.deleteProjectMetadata(state.metadata.configPath)
 			}
-			evicted = true
 		}
 	}
-	if s.maxPrograms > 0 && len(s.programs) > s.maxPrograms {
-		// Retain the maxPrograms most-recently-used Programs as the active
-		// working set; evict any idle Programs outside that set. Borrowed
-		// Programs outside the set are evicted when their final borrower ends.
+	if len(s.programs) > 0 && (s.maxPrograms > 0 || s.memoryBudget > 0) {
+		// Retain the most-recently-used Programs that fit within both the
+		// memory-weighted budget (subject to a residency floor of 2 Programs)
+		// and the hard maxPrograms safety/test cap. Borrowed Programs outside
+		// the retained set stay alive until their final borrower ends while
+		// still charging their live weight against remaining idle headroom.
 		ordered := make([]lintProgramKey, 0, len(s.programs))
 		for key := range s.programs {
 			ordered = append(ordered, key)
@@ -698,16 +773,32 @@ func (s *lintProgramStore) prune() {
 			}
 			return cmp.Compare(b, a)
 		})
-		for _, key := range ordered[s.maxPrograms:] {
+		minFloor := minResidentPrograms
+		if s.maxPrograms > 0 && s.maxPrograms < minFloor {
+			minFloor = s.maxPrograms
+		}
+		retainedCount := 0
+		retainedWeight := 0
+		for _, key := range ordered {
 			state := s.programs[key]
-			if state.borrowers != 0 {
+			weight := state.programMemoryWeight()
+			overCount := s.maxPrograms > 0 && retainedCount >= s.maxPrograms
+			overBudget := s.memoryBudget > 0 && retainedCount >= minFloor && retainedWeight+weight > s.memoryBudget
+			if !overCount && !overBudget {
+				retainedCount++
+				retainedWeight += weight
 				continue
 			}
+			if state.borrowers != 0 {
+				retainedCount++
+				retainedWeight += weight
+				continue
+			}
+			evictedWeight += weight
 			delete(s.programs, key)
 			if state.metadata != nil {
 				s.deleteProjectMetadata(state.metadata.configPath)
 			}
-			evicted = true
 			if live[key] {
 				s.evictedPrograms[key] = newEvictedProgramDeps(state, s.server.fs)
 			}
@@ -717,15 +808,13 @@ func (s *lintProgramStore) prune() {
 	for _, state := range s.programs {
 		programs = append(programs, state.program)
 	}
-	s.parseCache.RetainOnly(programs)
+	s.parseCache.RetainOnlyKeepingBundled(programs)
 	if len(s.documentPrograms) == 0 && len(programs) == 0 {
 		clear(s.projectMetadata)
 		clear(s.observedRootConfigs)
 		clear(s.evictedPrograms)
 	}
-	if evicted {
-		triggerProgramEvictionGC()
-	}
+	triggerProgramEvictionGCIfNeeded(evictedWeight)
 }
 
 func (s *lintProgramStore) DidOpen(
@@ -860,20 +949,21 @@ func (s *lintProgramStore) isOpenSourceOverlayWatchChange(
 
 func (s *lintProgramStore) Invalidate() bool {
 	s.generation++
-	hadPrograms := len(s.programs) != 0
-	hadState := hadPrograms ||
+	evictedWeight := 0
+	for _, state := range s.programs {
+		evictedWeight += state.programMemoryWeight()
+	}
+	hadState := len(s.programs) != 0 ||
 		len(s.evictedPrograms) != 0 ||
 		len(s.projectMetadata) != 0 ||
 		len(s.observedRootConfigs) != 0
 	clear(s.programs)
 	clear(s.evictedPrograms)
 	clear(s.documentPrograms)
-	s.parseCache.RetainOnly(nil)
+	s.parseCache.RetainOnlyKeepingBundled(nil)
 	clear(s.projectMetadata)
 	clear(s.observedRootConfigs)
-	if hadPrograms {
-		triggerProgramEvictionGC()
-	}
+	triggerProgramEvictionGCIfNeeded(evictedWeight)
 	return hadState
 }
 
@@ -1395,6 +1485,23 @@ func (s *lintProgramState) seenFileMatches(id *eventPathIdentity) bool {
 	})
 }
 
+type canonicalDirEntries struct {
+	valid    bool
+	files    map[string]struct{}
+	symlinks map[string]struct{}
+}
+
+func canonicalDirectoryForAliasScan(dir string, fsys vfs.FS) string {
+	dir = tspath.NormalizePath(dir)
+	if dir == "" || fsys == nil || !tspath.IsRootedDiskPath(dir) {
+		return dir
+	}
+	if realDir := hostfs.VFSRealpath(fsys, dir); realDir != "" {
+		return tspath.NormalizePath(realDir)
+	}
+	return tspath.NormalizePath(config.FreezeFileIdentity(dir, fsys).CanonicalPath)
+}
+
 func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) {
 	if s.program == nil {
 		return
@@ -1403,6 +1510,44 @@ func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) 
 		lookupFS = baseFS
 	}
 	sourceFiles := s.program.GetSourceFiles()
+	cs := hostfs.VFSCaseSensitivity(baseFS)
+	caseSensitive := cs.IsCaseSensitive()
+	entryKey := func(name string) string {
+		if caseSensitive {
+			return name
+		}
+		return cs.Canonicalize(name)
+	}
+
+	canonicalDirs := make(map[string]string)
+	dirEntriesByCanonical := make(map[string]canonicalDirEntries)
+	loadDirEntries := func(canonicalDir string) canonicalDirEntries {
+		if info, ok := dirEntriesByCanonical[canonicalDir]; ok {
+			return info
+		}
+		var info canonicalDirEntries
+		if lookupFS != nil {
+			if rootedDir, ok := tspath.TryRootedPathFromAbsolute(canonicalDir); ok {
+				entries := lookupFS.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
+				if entries.Symlinks != nil && len(entries.Files) > 0 {
+					info.valid = true
+					info.files = make(map[string]struct{}, len(entries.Files))
+					for _, name := range entries.Files {
+						info.files[entryKey(name)] = struct{}{}
+					}
+					if len(entries.Symlinks) > 0 {
+						info.symlinks = make(map[string]struct{}, len(entries.Symlinks))
+						for name := range entries.Symlinks {
+							info.symlinks[entryKey(name)] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		dirEntriesByCanonical[canonicalDir] = info
+		return info
+	}
+
 	seenPhysical := make(map[tspath.PathKey]struct{}, len(sourceFiles))
 	var aliased map[tspath.PathKey]tspath.PathKey
 	var aliasedPhysical map[tspath.PathKey]struct{}
@@ -1414,10 +1559,43 @@ func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) 
 	}
 	for _, sf := range sourceFiles {
 		lexical := tspath.NormalizePath(sf.FileName().AsString())
-		if !tspath.IsRootedDiskPath(lexical) {
+		if bundled.IsBundled(lexical) || !tspath.IsRootedDiskPath(lexical) {
 			continue
 		}
-		canonical := tspath.NormalizePath(config.FreezeFileIdentity(lexical, lookupFS).CanonicalPath)
+		var canonical string
+		if s.overlayFS != nil {
+			pathID := lspLexicalPathID(lexical, caseSensitive)
+			if pathID == s.overlayFS.lexicalPathID || pathID == s.overlayFS.canonicalPathID {
+				canonical = s.overlayFS.canonicalPath
+			}
+		}
+		if canonical == "" {
+			dir := tspath.GetDirectoryPath(lexical)
+			base := tspath.GetBaseFileName(lexical)
+			canonicalDir, ok := canonicalDirs[dir]
+			if !ok {
+				canonicalDir = canonicalDirectoryForAliasScan(dir, lookupFS)
+				canonicalDirs[dir] = canonicalDir
+			}
+			candidate := tspath.CombinePaths(canonicalDir, base)
+			canonical = candidate
+
+			entries := loadDirEntries(canonicalDir)
+			needsFileRealpath := true
+			if entries.valid {
+				baseKey := entryKey(base)
+				_, isListed := entries.files[baseKey]
+				_, isSymlink := entries.symlinks[baseKey]
+				if isListed && !isSymlink {
+					needsFileRealpath = false
+				}
+			}
+			if needsFileRealpath {
+				if realPath := hostfs.VFSRealpath(lookupFS, candidate); realPath != "" {
+					canonical = tspath.NormalizePath(realPath)
+				}
+			}
+		}
 		canonicalKey := lintProgramLexicalPathID(canonical, baseFS)
 		if _, duplicate := seenPhysical[canonicalKey]; duplicate {
 			addAliasedPhysical(canonicalKey)

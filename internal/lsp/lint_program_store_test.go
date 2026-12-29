@@ -23,6 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -3198,4 +3199,495 @@ func TestLintProgramStoreOpenSymlinkDepAndNonScriptEditsInvalidate(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestComputeLSPResidentMemoryBudget(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit sysmem.MemoryLimit
+		want  int
+	}{
+		{name: "unknown defaults", limit: sysmem.MemoryLimit{}, want: defaultLSPMemoryBudget},
+		{name: "unresolved constraint", limit: sysmem.MemoryLimit{Bytes: 64 * lspMemoryGiB, Known: true, UnresolvedConstraint: true}, want: constrainedLSPMemoryBudget},
+		{name: "4 GiB container", limit: sysmem.MemoryLimit{Bytes: 4 * lspMemoryGiB, Known: true}, want: constrainedLSPMemoryBudget},
+		{name: "8 GiB laptop", limit: sysmem.MemoryLimit{Bytes: 8 * lspMemoryGiB, Known: true}, want: defaultLSPMemoryBudget},
+		{name: "12 GiB interpolated", limit: sysmem.MemoryLimit{Bytes: 12 * lspMemoryGiB, Known: true}, want: (defaultLSPMemoryBudget + standardLSPMemoryBudget) / 2},
+		{name: "16 GiB laptop", limit: sysmem.MemoryLimit{Bytes: 16 * lspMemoryGiB, Known: true}, want: standardLSPMemoryBudget},
+		{name: "32 GiB workstation", limit: sysmem.MemoryLimit{Bytes: 32 * lspMemoryGiB, Known: true}, want: (standardLSPMemoryBudget + maxLSPMemoryBudget) / 2},
+		{name: "48 GiB workstation", limit: sysmem.MemoryLimit{Bytes: 48 * lspMemoryGiB, Known: true}, want: maxLSPMemoryBudget},
+		{name: "128 GiB capped", limit: sysmem.MemoryLimit{Bytes: 128 * lspMemoryGiB, Known: true}, want: maxLSPMemoryBudget},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := computeLSPResidentMemoryBudget(tc.limit); got != tc.want {
+				t.Fatalf("computeLSPResidentMemoryBudget(%+v) = %d, want %d", tc.limit, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreMemoryWeightedResidencySmallAndLargeProjects(t *testing.T) {
+	t.Run("many small packages stay resident beyond legacy 6-program cap", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		f.store.maxPrograms = defaultMaxResidentPrograms
+		f.store.memoryBudget = defaultLSPMemoryBudget
+
+		const numSmall = 10
+		configs := make([]string, numSmall)
+		sources := make([]string, numSmall)
+		for i := range numSmall {
+			pkg := "small-" + strconv.Itoa(i)
+			configs[i] = f.writeFile(t, pkg+"/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			text := "export const v = " + strconv.Itoa(i) + ";\n"
+			sources[i] = f.writeFile(t, pkg+"/src/index.ts", text)
+			f.server.documents[documentURIFromPath(sources[i])] = text
+		}
+
+		loaded := make([]*compiler.Program, numSmall)
+		for i := range numSmall {
+			loaded[i] = f.load(t, configs[i], sources[i])
+		}
+		if len(f.store.programs) != numSmall {
+			t.Fatalf("resident small packages = %d, want all %d retained within budget %d", len(f.store.programs), numSmall, f.store.memoryBudget)
+		}
+		if len(f.store.evictedPrograms) != 0 {
+			t.Fatalf("unexpected evictions for small packages: %d", len(f.store.evictedPrograms))
+		}
+		// Revisiting the oldest package hits the resident Program without rebuild.
+		if again := f.load(t, configs[0], sources[0]); again != loaded[0] {
+			t.Fatal("small-0 was rebuilt despite fitting inside memory-weighted budget")
+		}
+	})
+
+	t.Run("large projects respect memory budget with 2-program residency floor", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		f.store.maxPrograms = defaultMaxResidentPrograms
+		// Each project below has 10 non-lib files (weight = 150 + 10 = 160).
+		// Budget 300 is exceeded by 2 projects (320), so the floor of 2 keeps
+		// the 2 MRU projects resident and evicts older projects into evictedPrograms.
+		f.store.memoryBudget = 300
+
+		const numLarge = 4
+		configs := make([]string, numLarge)
+		sources := make([]string, numLarge)
+		keys := make([]lintProgramKey, numLarge)
+		for i := range numLarge {
+			pkg := "large-" + strconv.Itoa(i)
+			configs[i] = f.writeFile(t, pkg+"/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			for j := range 9 {
+				f.writeFile(t, pkg+"/src/mod"+strconv.Itoa(j)+".ts", "export const m = "+strconv.Itoa(j)+";\n")
+			}
+			text := "export const idx = " + strconv.Itoa(i) + ";\n"
+			sources[i] = f.writeFile(t, pkg+"/src/index.ts", text)
+			keys[i] = lintProgramLexicalPathID(configs[i], f.server.fs)
+			f.server.documents[documentURIFromPath(sources[i])] = text
+		}
+
+		for i := range numLarge {
+			_ = f.load(t, configs[i], sources[i])
+		}
+		if len(f.store.programs) != minResidentPrograms {
+			t.Fatalf("resident large projects = %d, want floor %d", len(f.store.programs), minResidentPrograms)
+		}
+		if f.store.programs[keys[2]] == nil || f.store.programs[keys[3]] == nil {
+			t.Fatal("expected the 2 MRU large projects (large-2, large-3) to remain resident")
+		}
+		if f.store.evictedPrograms[keys[0]] == nil || f.store.evictedPrograms[keys[1]] == nil {
+			t.Fatal("expected LRU large-0 and large-1 to transition to evictedPrograms")
+		}
+	})
+
+	t.Run("heavy cold project ages out without evicting small packages that fit", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		f.store.maxPrograms = defaultMaxResidentPrograms
+		// s-0 has 1 file (weight 151), s-1 and s-2 have 50 files each (weight 200),
+		// heavy has 250 files (weight 400). Budget 760 holds [s-1, heavy, s-0]
+		// (200 + 400 + 151 = 751 <= 760), then loading s-2 pushes heavy to slot 3
+		// where 200 + 200 + 400 = 800 > 760 evicts heavy while keeping s-0
+		// (200 + 200 + 151 = 551 <= 760).
+		f.store.memoryBudget = 760
+
+		makeProject := func(name string, fileCount int) (string, string, lintProgramKey) {
+			cfg := f.writeFile(t, name+"/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			for j := range fileCount - 1 {
+				f.writeFile(t, name+"/src/f"+strconv.Itoa(j)+".ts", "export const f = "+strconv.Itoa(j)+";\n")
+			}
+			text := "export const main = 1;\n"
+			src := f.writeFile(t, name+"/src/index.ts", text)
+			f.server.documents[documentURIFromPath(src)] = text
+			return cfg, src, lintProgramLexicalPathID(cfg, f.server.fs)
+		}
+
+		s0Cfg, s0Src, s0Key := makeProject("s-0", 1)
+		s1Cfg, s1Src, s1Key := makeProject("s-1", 50)
+		s2Cfg, s2Src, s2Key := makeProject("s-2", 50)
+		heavyCfg, heavySrc, heavyKey := makeProject("heavy", 250)
+
+		_ = f.load(t, s0Cfg, s0Src)
+		_ = f.load(t, heavyCfg, heavySrc)
+		_ = f.load(t, s1Cfg, s1Src)
+		if len(f.store.programs) != 3 {
+			t.Fatalf("expected [s-1, heavy, s-0] all resident before s-2, got %d", len(f.store.programs))
+		}
+
+		_ = f.load(t, s2Cfg, s2Src)
+
+		if f.store.programs[heavyKey] != nil || f.store.evictedPrograms[heavyKey] == nil {
+			t.Fatal("expected cold heavy project to be evicted past the 2-program floor")
+		}
+		for name, key := range map[string]lintProgramKey{"s-0": s0Key, "s-1": s1Key, "s-2": s2Key} {
+			if f.store.programs[key] == nil {
+				t.Fatalf("small project %s was evicted despite fitting inside remaining budget", name)
+			}
+		}
+	})
+}
+
+func TestLintProgramStoreWatchedInvalidationPreservesBundledLibParseCache(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+
+	// Enable default bundled lib (no noLib) so ParseCache bundled-lib retention is exercised.
+	cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"target":"es5"},"include":["src/**/*.ts"]}`)
+	helperA := f.writeFile(t, "pkg-a/src/helper.ts", "export const helper = 'ok';\n")
+	indexA := f.writeFile(t, "pkg-a/src/index.ts", "import { helper } from './helper';\nexport const out: string = helper;\n")
+
+	cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"target":"es5"},"include":["src/**/*.ts"]}`)
+	indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b: number = 1;\n")
+
+	uriA := documentURIFromPath(indexA)
+	uriB := documentURIFromPath(indexB)
+	f.server.documents[uriA] = "import { helper } from './helper';\nexport const out: string = helper;\n"
+	f.server.documents[uriB] = "export const b: number = 1;\n"
+
+	progA1 := f.load(t, cfgA, indexA)
+	_ = f.load(t, cfgB, indexB)
+
+	var bundledLibSF *ast.SourceFile
+	for _, sf := range progA1.GetSourceFiles() {
+		if bundled.IsBundled(sf.FileName().AsString()) {
+			bundledLibSF = sf
+			break
+		}
+	}
+	if bundledLibSF == nil {
+		t.Fatal("expected at least one bundled lib SourceFile in pkg-a Program")
+	}
+
+	// Non-open watched events (source change, config change, non-script change)
+	// conservatively invalidate resident Programs while keeping immutable bundled
+	// lib.*.d.ts ASTs warm in ParseCache across rebuilds.
+	f.writeFile(t, "pkg-a/src/helper.ts", "export const helper = 42;\n")
+	for _, ev := range []*lsproto.FileEvent{
+		{Uri: documentURIFromPath(helperA), Type: lsproto.FileChangeTypeChanged},
+		{Uri: documentURIFromPath(tspath.ResolvePath(f.root, "pkg-a/tsconfig.json")), Type: lsproto.FileChangeTypeChanged},
+		{Uri: documentURIFromPath(tspath.ResolvePath(f.root, "pkg-a/src/helper.css")), Type: lsproto.FileChangeTypeCreated},
+	} {
+		_ = f.load(t, cfgA, indexA)
+		_ = f.load(t, cfgB, indexB)
+		update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{ev})
+		if !update.fullRefresh {
+			t.Fatalf("non-open watched event %+v did not trigger fullRefresh", ev)
+		}
+		if len(f.store.programs) != 0 {
+			t.Fatalf("non-open watched event %+v retained stale Programs", ev)
+		}
+		rebuilt := f.load(t, cfgA, indexA)
+		if reusedLib := rebuilt.GetSourceFileByPath(bundledLibSF.PathKey()); reusedLib != bundledLibSF {
+			t.Fatalf("bundled lib AST was evicted from ParseCache by watched event %+v", ev)
+		}
+	}
+}
+
+func TestLintProgramStoreDirectoryGroupedAliasedSources(t *testing.T) {
+	f := newMultiProjectStoreFixture(t)
+
+	// External targets for a symlinked directory and an individual file symlink.
+	extDir := tspath.ResolvePath(f.root, "external/pkg")
+	for i := range 8 {
+		f.writeFile(t, "external/pkg/ext"+strconv.Itoa(i)+".ts", "export const e"+strconv.Itoa(i)+" = "+strconv.Itoa(i)+";\n")
+	}
+	extSingle := f.writeFile(t, "external/single.d.ts", "export declare const linkedSingle: string;\n")
+
+	// Project with bundled default libs + 20 regular files in one directory +
+	// 1 file symlink inside that same directory + 1 symlinked directory.
+	cfgPath := f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"target":"es5","module":"esnext","moduleResolution":"bundler"},"include":["src/**/*.ts"]}`)
+	var imports strings.Builder
+	for i := range 20 {
+		name := "reg" + strconv.Itoa(i)
+		f.writeFile(t, "app/src/many/"+name+".ts", "export const "+name+" = "+strconv.Itoa(i)+";\n")
+		imports.WriteString("import { " + name + " } from './many/" + name + "';\n")
+	}
+	for i := range 8 {
+		name := "ext" + strconv.Itoa(i)
+		imports.WriteString("import { e" + strconv.Itoa(i) + " } from './linked/" + name + "';\n")
+	}
+	imports.WriteString("import { linkedSingle } from './many/file_link';\n")
+	imports.WriteString("export const summary = [reg0, e0, linkedSingle];\n")
+
+	indexPath := f.writeFile(t, "app/src/index.ts", imports.String())
+	if err := os.Symlink(extDir, tspath.ResolvePath(f.root, "app/src/linked")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := os.Symlink(extSingle, tspath.ResolvePath(f.root, "app/src/many/file_link.d.ts")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	f.server.documents[documentURIFromPath(indexPath)] = imports.String()
+	_ = f.load(t, cfgPath, indexPath)
+
+	key := lintProgramLexicalPathID(cfgPath, f.server.fs)
+	state := f.store.programs[key]
+	if state == nil {
+		t.Fatal("expected app Program resident")
+	}
+
+	// Re-run recordAliasedSources against an uncached counting FS to assert
+	// directory-grouped Realpath behavior (skips bundled libs and non-symlink files).
+	countingFS := &statAndRealpathCountingFS{FS: f.server.fs}
+	state.recordAliasedSources(countingFS, countingFS)
+
+	totalSources := len(state.program.GetSourceFiles())
+	realpaths := countingFS.realpathCalls.Load()
+	// 3 unique project dirs (app/src, app/src/many, app/src/linked) + 1 individual file symlink = ~4 calls,
+	// vastly below totalSources (30+ including bundled libs + 20 regular + 8 linked files).
+	if realpaths >= 10 {
+		t.Fatalf("directory-grouped recordAliasedSources made %d Realpath calls for %d source files, expected < 10", realpaths, totalSources)
+	}
+
+	// Individual file symlink target MUST be tracked in aliasedSourceKeys & aliasedPhysicalKeys.
+	canonSingle := tspath.NormalizePath(f.server.fs.Realpath(tspath.RootedPathFromAbsolute(extSingle)).AsString())
+	canonSingleKey := lintProgramLexicalPathID(canonSingle, f.server.fs)
+	if _, ok := state.aliasedPhysicalKeys[canonSingleKey]; !ok {
+		t.Fatalf("individual file symlink target %q missing from aliasedPhysicalKeys", canonSingle)
+	}
+	lexSingleKey := lintProgramLexicalPathID(tspath.ResolvePath(f.root, "app/src/many/file_link.d.ts"), f.server.fs)
+	if got := state.aliasedSourceKeys[lexSingleKey]; got != canonSingleKey {
+		t.Fatalf("aliasedSourceKeys[%q] = %q, want %q", lexSingleKey, got, canonSingleKey)
+	}
+
+	// Symlinked directory targets MUST all be tracked.
+	for i := range 8 {
+		extFile := tspath.ResolvePath(extDir, "ext"+strconv.Itoa(i)+".ts")
+		canonExt := tspath.NormalizePath(f.server.fs.Realpath(tspath.RootedPathFromAbsolute(extFile)).AsString())
+		canonExtKey := lintProgramLexicalPathID(canonExt, f.server.fs)
+		if _, ok := state.aliasedPhysicalKeys[canonExtKey]; !ok {
+			t.Fatalf("symlinked dir file %q missing from aliasedPhysicalKeys", canonExt)
+		}
+	}
+
+	// Regular non-symlink files in app/src/many MUST NOT be marked aliased.
+	reg0Key := lintProgramLexicalPathID(tspath.ResolvePath(f.root, "app/src/many/reg0.ts"), f.server.fs)
+	if _, aliased := state.aliasedSourceKeys[reg0Key]; aliased {
+		t.Fatalf("regular file %q was unexpectedly marked aliased", reg0Key)
+	}
+}
+
+func TestLintProgramStoreWatchedSoundnessRegressions(t *testing.T) {
+	t.Run("sibling non-script file in listed dir invalidates", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.initialized = true
+		s.backgroundCtx = context.Background()
+		s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+		const indexText = "import './helper.js';\n"
+		f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true,"allowJs":true,"module":"esnext","moduleResolution":"bundler"},"files":["src/index.js","src/helper.js"]}`)
+		f.writeFile(t, "pkg-a/src/helper.js", "export const x = 1;\n")
+		indexA := f.writeFile(t, "pkg-a/src/index.js", indexText)
+		uriA := documentURIFromPath(indexA)
+		s.documents[uriA] = indexText
+
+		installJSConfigsForTest(s, map[string]config.RslintConfig{
+			s.cwd: {{
+				Files:           []string{"pkg-a/**/*.js"},
+				Plugins:         []string{"node"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-a/tsconfig.json"}}},
+				Rules:           config.Rules{"node/file-extension-in-import": []any{"error", "never"}},
+			}},
+		})
+		select {
+		case <-s.refreshCh:
+		default:
+		}
+
+		if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+			t.Fatalf("initial pushDiagnostics: %v", err)
+		}
+		if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+			t.Fatalf("second pushDiagnostics: %v", err)
+		}
+		if len(s.diagnostics[uriA]) != 1 || len(s.diagnostics[uriA][0].Fixes()) != 1 {
+			t.Fatalf("initial diagnostics = %+v, want 1 fixable node/file-extension-in-import", s.diagnostics[uriA])
+		}
+
+		cssPath := f.writeFile(t, "pkg-a/src/helper.css", "body {}\n")
+		genA := s.docGeneration[uriA]
+		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+			Changes: []*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(cssPath),
+				Type: lsproto.FileChangeTypeCreated,
+			}},
+		}); err != nil {
+			t.Fatalf("handleDidChangeWatchedFiles(Created helper.css): %v", err)
+		}
+		if s.docGeneration[uriA] == genA {
+			t.Fatal("creating sibling helper.css did not invalidate pkg-a/src/index.js")
+		}
+		if err := s.pushDiagnostics(context.Background(), uriA); err != nil {
+			t.Fatalf("refreshed pushDiagnostics: %v", err)
+		}
+		if len(s.diagnostics[uriA]) != 1 || len(s.diagnostics[uriA][0].Fixes()) != 0 {
+			t.Fatalf("expected autofix suppressed after helper.css appeared, got %+v", s.diagnostics[uriA])
+		}
+	})
+
+	t.Run("candidate extended tsconfig change rechecks project priority", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		s := f.server
+		s.initialized = true
+		s.backgroundCtx = context.Background()
+		s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+		const indexText = "export function f(s: string | null) { return s!; }\n"
+		basePath := f.writeFile(t, "app/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":true},"files":["other.ts"]}`)
+		cfgA := f.writeFile(t, "app/tsconfig.a.json", `{"extends":"./tsconfig.base"}`)
+		cfgB := f.writeFile(t, "app/tsconfig.b.json", `{"compilerOptions":{"noLib":true,"strictNullChecks":false},"files":["index.ts"]}`)
+		f.writeFile(t, "app/other.ts", "export const other = 1;\n")
+		indexA := f.writeFile(t, "app/index.ts", indexText)
+		uriIndex := documentURIFromPath(indexA)
+		s.documents[uriIndex] = indexText
+
+		installJSConfigsForTest(s, map[string]config.RslintConfig{
+			s.cwd: {{
+				Files:           []string{"app/**/*.ts"},
+				Plugins:         []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.a.json", "./app/tsconfig.b.json"}}},
+				Rules:           config.Rules{"@typescript-eslint/no-unnecessary-type-assertion": "error"},
+			}},
+		})
+		select {
+		case <-s.refreshCh:
+		default:
+		}
+
+		if err := s.pushDiagnostics(context.Background(), uriIndex); err != nil {
+			t.Fatalf("initial pushDiagnostics: %v", err)
+		}
+		keyA := lintProgramLexicalPathID(cfgA, s.fs)
+		keyB := lintProgramLexicalPathID(cfgB, s.fs)
+		if f.store.documentPrograms[uriIndex] != keyB || len(s.diagnostics[uriIndex]) != 1 {
+			t.Fatalf("expected initial ownership by B with 1 diagnostic, got owner=%q diags=%+v", f.store.documentPrograms[uriIndex], s.diagnostics[uriIndex])
+		}
+
+		f.writeFile(t, "app/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":true},"files":["other.ts","index.ts"]}`)
+		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+			Changes: []*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(basePath),
+				Type: lsproto.FileChangeTypeChanged,
+			}},
+		}); err != nil {
+			t.Fatalf("handleDidChangeWatchedFiles(tsconfig.base): %v", err)
+		}
+		if err := s.pushDiagnostics(context.Background(), uriIndex); err != nil {
+			t.Fatalf("refreshed pushDiagnostics: %v", err)
+		}
+		if f.store.documentPrograms[uriIndex] != keyA || len(s.diagnostics[uriIndex]) != 0 {
+			t.Fatalf("expected ownership switched to A with 0 diagnostics, got owner=%q diags=%+v", f.store.documentPrograms[uriIndex], s.diagnostics[uriIndex])
+		}
+	})
+
+	t.Run("symlinked root tsconfig target and dotted config dir deletion invalidate", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		f.writeFile(t, "config.v1/base.json", `{"compilerOptions":{"strictNullChecks":false}}`)
+		templatePath := f.writeFile(t, "app/tsconfig.template", `{"extends":"../config.v1/base.json","compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		cfgPath := tspath.ResolvePath(f.root, "app/tsconfig.json")
+		if err := os.Symlink("tsconfig.template", cfgPath); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		const indexText = "export const x: string = null;\n"
+		indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+		f.server.documents[documentURIFromPath(indexPath)] = indexText
+
+		hasNullError := func(prog *compiler.Program) bool {
+			rooted := tspath.RootedFilePathFromAbsolute(indexPath)
+			for _, d := range prog.GetSemanticDiagnostics(context.Background(), prog.GetSourceFile(rooted)) {
+				if d.Code() == 2322 {
+					return true
+				}
+			}
+			return false
+		}
+
+		if hasNullError(f.load(t, cfgPath, indexPath)) {
+			t.Fatal("expected 0 TS2322 initially")
+		}
+
+		// Modify non-JSON physical target app/tsconfig.template.
+		f.writeFile(t, "app/tsconfig.template", `{"extends":"../config.v1/base.json","compilerOptions":{"noLib":true,"strictNullChecks":true},"include":["src/**/*.ts"]}`)
+		if update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(templatePath),
+			Type: lsproto.FileChangeTypeChanged,
+		}}); !update.fullRefresh {
+			t.Fatal("modifying symlinked tsconfig.template did not trigger fullRefresh")
+		}
+		if !hasNullError(f.load(t, cfgPath, indexPath)) {
+			t.Fatal("reloaded app did not observe updated app/tsconfig.template")
+		}
+
+		// Restore extends-only strictNullChecks=false and delete dotted directory config.v1.
+		f.writeFile(t, "app/tsconfig.template", `{"extends":"../config.v1/base.json","compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		f.store.Invalidate()
+		if hasNullError(f.load(t, cfgPath, indexPath)) {
+			t.Fatal("expected 0 TS2322 before deleting config.v1")
+		}
+		configDir := tspath.ResolvePath(f.root, "config.v1")
+		if err := os.RemoveAll(configDir); err != nil {
+			t.Fatal(err)
+		}
+		if update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(configDir),
+			Type: lsproto.FileChangeTypeDeleted,
+		}}); !update.fullRefresh {
+			t.Fatal("deleting dotted directory config.v1 did not trigger fullRefresh")
+		}
+		if !hasNullError(f.load(t, cfgPath, indexPath)) {
+			t.Fatal("reloaded app did not observe deletion of config.v1")
+		}
+	})
+
+	t.Run("broken declaration symlink non-script target created invalidates", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		if err := os.MkdirAll(tspath.ResolvePath(f.root, "shared"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		genDir := tspath.ResolvePath(f.root, "app/generated")
+		if err := os.MkdirAll(genDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../../shared/dep.generated", tspath.ResolvePath(genDir, "dep.d.ts")); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		const indexText = "import { value } from './generated/dep';\nexport const out: string = value;\n"
+		cfgPath := f.writeFile(t, "app/tsconfig.json", `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`)
+		indexPath := f.writeFile(t, "app/index.ts", indexText)
+		f.server.documents[documentURIFromPath(indexPath)] = indexText
+
+		prog1 := f.load(t, cfgPath, indexPath)
+		rooted := tspath.RootedFilePathFromAbsolute(indexPath)
+		if diags := prog1.GetSemanticDiagnostics(context.Background(), prog1.GetSourceFile(rooted)); len(diags) == 0 {
+			t.Fatal("expected initial unresolved module diagnostic")
+		}
+
+		targetPath := f.writeFile(t, "shared/dep.generated", "export declare const value: string;\n")
+		if update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+			Uri:  documentURIFromPath(targetPath),
+			Type: lsproto.FileChangeTypeCreated,
+		}}); !update.fullRefresh {
+			t.Fatal("creating shared/dep.generated did not trigger fullRefresh")
+		}
+		prog2 := f.load(t, cfgPath, indexPath)
+		if diags := prog2.GetSemanticDiagnostics(context.Background(), prog2.GetSourceFile(rooted)); len(diags) != 0 {
+			t.Fatalf("expected 0 diagnostics after shared/dep.generated appeared, got %v", diags)
+		}
+	})
 }

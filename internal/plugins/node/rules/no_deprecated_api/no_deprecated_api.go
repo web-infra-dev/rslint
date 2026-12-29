@@ -6,11 +6,11 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
@@ -47,14 +47,13 @@ type deprecatedSpecsCacheKey struct {
 	moduleIgnores string
 }
 
-const maxCachedDeprecatedSpecs = 64
+const maxCachedDeprecatedSpecsPerGen = 64
 
 var (
 	deprecatedEntries      []deprecatedEntry
 	defaultDeprecatedSpecs *compiledDeprecatedSpecs
 
-	deprecatedSpecsCacheMu sync.RWMutex
-	deprecatedSpecsCache   = make(map[deprecatedSpecsCacheKey]*compiledDeprecatedSpecs)
+	deprecatedSpecsCache = utils.NewRotatingCache[deprecatedSpecsCacheKey, *compiledDeprecatedSpecs](maxCachedDeprecatedSpecsPerGen)
 )
 
 func init() {
@@ -90,26 +89,15 @@ func getCompiledDeprecatedSpecs(ignoreGlobalItems, ignoreModuleItems []any) *com
 		globalIgnores: globalKey,
 		moduleIgnores: moduleKey,
 	}
-	deprecatedSpecsCacheMu.RLock()
-	cached := deprecatedSpecsCache[key]
-	deprecatedSpecsCacheMu.RUnlock()
-	if cached != nil {
+	if cached, ok := deprecatedSpecsCache.Get(key); ok {
 		return cached
 	}
 	compiled := compileDeprecatedSpecs(
 		nodeutil.IgnoreSet(ignoreGlobalItems),
 		nodeutil.IgnoreSet(ignoreModuleItems),
 	)
-	deprecatedSpecsCacheMu.Lock()
-	if existing := deprecatedSpecsCache[key]; existing != nil {
-		deprecatedSpecsCacheMu.Unlock()
-		return existing
-	}
-	if len(deprecatedSpecsCache) < maxCachedDeprecatedSpecs {
-		deprecatedSpecsCache[key] = compiled
-	}
-	deprecatedSpecsCacheMu.Unlock()
-	return compiled
+	actual, _ := deprecatedSpecsCache.LoadOrStore(key, compiled)
+	return actual
 }
 
 func compileDeprecatedSpecs(ignoredGlobals, ignoredModules map[string]struct{}) *compiledDeprecatedSpecs {

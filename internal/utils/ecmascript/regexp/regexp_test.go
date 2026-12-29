@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 
 	"github.com/dlclark/regexp2"
 )
@@ -690,17 +692,32 @@ func TestPatternCacheEvictionAndCollection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	hotKey := patternKey{source: `^hot_promoted$`, flags: ""}
+	hotPattern, err := cache.compile(hotKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	re := &RegExp{pattern: pattern}
-	for i := range patternCacheCapacity + 1 {
+	// Insert past two generations so cold entries evict while promoted hot entries survive.
+	for i := range patternCacheMaxPerGen*2 + 1 {
 		if _, err := cache.compile(patternKey{source: fmt.Sprintf("pattern%d", i)}); err != nil {
 			t.Fatal(err)
 		}
+		if i%128 == 0 {
+			got, err := cache.compile(hotKey)
+			if err != nil || got != hotPattern {
+				t.Fatalf("hot pattern was not retained across rotation at i=%d: err=%v", i, err)
+			}
+		}
 	}
-	if len(cache.entries) != patternCacheCapacity {
-		t.Fatal("cache capacity was not enforced")
+	if n := cache.rotating().Len(); n > 2*patternCacheMaxPerGen {
+		t.Fatalf("cache capacity was not enforced: Len() = %d > %d", n, 2*patternCacheMaxPerGen)
 	}
-	if _, ok := cache.entries[key]; ok {
-		t.Fatal("old pattern was not evicted")
+	if _, ok := cache.rotating().Peek(key); ok {
+		t.Fatal("old cold pattern was not evicted after two rotations")
+	}
+	if got, ok := cache.rotating().Peek(hotKey); !ok || got.pattern != hotPattern {
+		t.Fatal("promoted hot pattern did not survive rotation")
 	}
 	// Pools may discard all idle backends; recreation must keep JS captures,
 	// flags and timeout semantics, and eviction must not invalidate live handles.
@@ -714,6 +731,46 @@ func TestPatternCacheEvictionAndCollection(t *testing.T) {
 	}
 }
 
+func TestPatternCachePromotionDoesNotRetainLookupBuffer(t *testing.T) {
+	var cache patternCache
+	const targetSource = `^promotion_sentinel_regex$`
+	const targetFlags = "i"
+	orig, err := cache.compile(patternKey{source: targetSource, flags: targetFlags})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rotate target into previous generation.
+	for i := range patternCacheMaxPerGen {
+		if _, err := cache.compile(patternKey{source: fmt.Sprintf(`^rot_%d$`, i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Promote target using source/flags sliced from a 1 MiB buffer.
+	weakBuf := func() weak.Pointer[byte] {
+		bigBuf := make([]byte, 1<<20)
+		copy(bigBuf, targetSource)
+		copy(bigBuf[len(targetSource):], targetFlags)
+		lookupSource := unsafe.String(&bigBuf[0], len(targetSource))
+		lookupFlags := unsafe.String(&bigBuf[len(targetSource)], len(targetFlags))
+		got, err := cache.compile(patternKey{source: lookupSource, flags: lookupFlags})
+		if err != nil || got != orig {
+			t.Fatalf("promoted pattern mismatch: got=%p orig=%p err=%v", got, orig, err)
+		}
+		return weak.Make(&bigBuf[0])
+	}()
+
+	for range 20 {
+		runtime.GC()
+		if weakBuf.Value() == nil {
+			break
+		}
+	}
+	if weakBuf.Value() != nil {
+		t.Fatal("promoting regexp cache entry retained caller's 1 MiB lookup buffer")
+	}
+}
+
 func TestPatternCacheAdmissionAndErrors(t *testing.T) {
 	var cache patternCache
 	for _, key := range []patternKey{
@@ -723,7 +780,7 @@ func TestPatternCacheAdmissionAndErrors(t *testing.T) {
 		if _, err := cache.compile(key); err != nil {
 			t.Fatal(err)
 		}
-		if len(cache.entries) != 0 {
+		if cache.rotating().Len() != 0 {
 			t.Fatal("oversized source or rewrite was retained")
 		}
 	}
@@ -893,18 +950,15 @@ func TestValidateMatchesCompileAndDoesNotEvictCache(t *testing.T) {
 		t.Fatalf("Compile sentinel: %v", err)
 	}
 
-	patterns.mu.RLock()
-	beforeEntry, ok := patterns.entries[sentinelKey]
-	beforeLen := len(patterns.entries)
-	beforeNext := patterns.next
-	patterns.mu.RUnlock()
+	beforeEntry, ok := patterns.rotating().Peek(sentinelKey)
+	beforeLen := patterns.rotating().Len()
 	if !ok || beforeEntry.pattern != sentinel.pattern {
 		t.Fatal("sentinel pattern was not cached by Compile")
 	}
 
-	// Validate more than patternCacheCapacity distinct valid and invalid
+	// Validate more than 2*patternCacheMaxPerGen distinct valid and invalid
 	// patterns, serially and concurrently; none may enter or evict from cache.
-	for i := range patternCacheCapacity + 32 {
+	for i := range patternCacheMaxPerGen*2 + 32 {
 		if err := Validate(fmt.Sprintf(`^validate_only_%d$`, i), "u"); err != nil {
 			t.Fatalf("Validate valid pattern %d: %v", i, err)
 		}
@@ -924,20 +978,17 @@ func TestValidateMatchesCompileAndDoesNotEvictCache(t *testing.T) {
 	}
 	wg.Wait()
 
-	patterns.mu.RLock()
-	afterEntry, stillCached := patterns.entries[sentinelKey]
-	afterLen := len(patterns.entries)
-	afterNext := patterns.next
-	_, leakedValid := patterns.entries[patternKey{source: `^validate_only_0$`, flags: "u"}]
-	_, leakedInvalid := patterns.entries[patternKey{source: `(unclosed_0`, flags: ""}]
-	patterns.mu.RUnlock()
+	afterEntry, stillCached := patterns.rotating().Peek(sentinelKey)
+	afterLen := patterns.rotating().Len()
+	_, leakedValid := patterns.rotating().Peek(patternKey{source: `^validate_only_0$`, flags: "u"})
+	_, leakedInvalid := patterns.rotating().Peek(patternKey{source: `(unclosed_0`, flags: ""})
 
 	if !stillCached || afterEntry.pattern != beforeEntry.pattern {
 		t.Fatal("Validate evicted or replaced sentinel pattern from shared cache")
 	}
-	if afterLen != beforeLen || afterNext != beforeNext || leakedValid || leakedInvalid {
-		t.Fatalf("Validate mutated shared pattern cache: len %d->%d next %d->%d leaked=(%v,%v)",
-			beforeLen, afterLen, beforeNext, afterNext, leakedValid, leakedInvalid)
+	if afterLen != beforeLen || leakedValid || leakedInvalid {
+		t.Fatalf("Validate mutated shared pattern cache: len %d->%d leaked=(%v,%v)",
+			beforeLen, afterLen, leakedValid, leakedInvalid)
 	}
 
 	// Verify exact error parity with Compile across valid and invalid inputs.

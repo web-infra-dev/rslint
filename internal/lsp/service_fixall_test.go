@@ -5,11 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
@@ -604,5 +608,213 @@ func TestHandleFixAllCodeAction_DocumentNotInMap(t *testing.T) {
 	// The server is uninitialized, so it returns empty without panicking
 	if resp.CommandOrCodeActionArray == nil || len(*resp.CommandOrCodeActionArray) != 0 {
 		t.Error("expected empty code actions for document not in map")
+	}
+}
+
+func TestHandleCodeAction_FastPathZeroDiagnosticsSkipsFilesystem(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	pkgDir := filepath.Join(dir, "packages", "a")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "tsconfig.json"), []byte(`{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(pkgDir, "src", "index.ts")
+	const text = "var x = 1;\n"
+	if err := os.WriteFile(filePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	baseFS := bundled.WrapFS(osvfs.FS())
+	countingFS := &statAndRealpathCountingFS{FS: baseFS}
+	s := newTestServer()
+	s.cwd = dir
+	s.fs = countingFS
+	s.initialized = true
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		dir: {{
+			Files: []string{"packages/**/*.ts"},
+			LanguageOptions: &config.LanguageOptions{
+				ParserOptions: &config.ParserOptions{
+					Project: config.ProjectPaths{"./packages/*/tsconfig.json"},
+				},
+			},
+			Rules: config.Rules{"no-var": "error"},
+		}},
+	})
+	uri := documentURIFromPath(filePath)
+	s.documents[uri] = text
+	s.diagnostics[uri] = []rule.RuleDiagnostic{}
+
+	// Cursor move quick-fix request with zero stored diagnostics must perform
+	// zero Realpath/Stat calls.
+	countingFS.realpathCalls.Store(0)
+	countingFS.statCalls.Store(0)
+	resp, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		Range:        lsproto.Range{},
+		Context:      &lsproto.CodeActionContext{},
+	})
+	if err != nil {
+		t.Fatalf("handleCodeAction(quickfix, zero diagnostics): %v", err)
+	}
+	if resp.CommandOrCodeActionArray == nil || len(*resp.CommandOrCodeActionArray) != 0 {
+		t.Fatalf("expected empty actions, got %+v", resp.CommandOrCodeActionArray)
+	}
+	if got := countingFS.realpathCalls.Load(); got != 0 {
+		t.Fatalf("zero-diagnostic quickfix called Realpath %d times, want 0", got)
+	}
+	if got := countingFS.statCalls.Load(); got != 0 {
+		t.Fatalf("zero-diagnostic quickfix called Stat %d times, want 0", got)
+	}
+
+	// source.fixAll.rslint must still run full availability & speculative fix resolution.
+	only := []lsproto.CodeActionKind{codeActionKindSourceFixAllRslint}
+	fixAllResp, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		Range:        lsproto.Range{},
+		Context:      &lsproto.CodeActionContext{Only: &only},
+	})
+	if err != nil {
+		t.Fatalf("handleCodeAction(source.fixAll.rslint): %v", err)
+	}
+	if fixAllResp.CommandOrCodeActionArray == nil || len(*fixAllResp.CommandOrCodeActionArray) != 1 {
+		t.Fatalf("expected 1 fixAll action for no-var, got %+v", fixAllResp.CommandOrCodeActionArray)
+	}
+}
+
+type projectGlobProbeRecordingFS struct {
+	vfs.FS
+	mu     sync.Mutex
+	probes []string
+}
+
+func (fs *projectGlobProbeRecordingFS) record(path string) {
+	fs.mu.Lock()
+	fs.probes = append(fs.probes, tspath.NormalizePath(path))
+	fs.mu.Unlock()
+}
+
+func (fs *projectGlobProbeRecordingFS) reset() {
+	fs.mu.Lock()
+	fs.probes = nil
+	fs.mu.Unlock()
+}
+
+func (fs *projectGlobProbeRecordingFS) snapshot() []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := make([]string, len(fs.probes))
+	copy(out, fs.probes)
+	return out
+}
+
+func (fs *projectGlobProbeRecordingFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	fs.record(path.AsString())
+	return fs.FS.Stat(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) FileExists(path tspath.RootedFilePath) bool {
+	fs.record(path.AsString())
+	return fs.FS.FileExists(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	fs.record(path.AsString())
+	return fs.FS.DirectoryExists(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	fs.record(path.AsString())
+	return fs.FS.GetAccessibleEntries(path)
+}
+
+func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiagnostic(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	// Bound CollectGitPolicy ancestor traversal at dir on every OS regardless of
+	// temp-directory nesting depth.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(dir, "packages", "a")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Sibling package matching ./packages/*/tsconfig.json so any ResolveProjectPaths
+	// glob walk would probe packages/b and tsconfig.json.
+	siblingPkgDir := filepath.Join(dir, "packages", "b")
+	if err := os.MkdirAll(siblingPkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingPkgDir, "tsconfig.json"), []byte(`{"compilerOptions":{"noLib":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(pkgDir, "src", "index.ts")
+	const text = "var x = 1;\n"
+	if err := os.WriteFile(filePath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	probeFS := &projectGlobProbeRecordingFS{FS: bundled.WrapFS(osvfs.FS())}
+	s := newTestServer()
+	s.cwd = dir
+	s.fs = probeFS
+	s.initialized = true
+	installJSConfigsForTest(s, map[string]config.RslintConfig{
+		dir: {{
+			Files: []string{"packages/**/*.ts"},
+			LanguageOptions: &config.LanguageOptions{
+				ParserOptions: &config.ParserOptions{
+					Project: config.ProjectPaths{"./packages/*/tsconfig.json"},
+				},
+			},
+			Rules: config.Rules{"no-var": "error"},
+		}},
+	})
+	uri := documentURIFromPath(filePath)
+	s.documents[uri] = text
+	s.diagnostics[uri] = []rule.RuleDiagnostic{{
+		RuleName:   "no-var",
+		Range:      core.NewTextRange(0, 3),
+		Message:    rule.RuleMessage{Description: "Unexpected var, use let or const instead."},
+		Severity:   rule.SeverityError,
+		SourceFile: textOnlySourceFile{text: text},
+		FixesPtr:   &[]rule.RuleFix{{Range: core.NewTextRange(0, 3), Text: "let"}},
+		Suggestions: &[]rule.RuleSuggestion{{
+			Message:  rule.RuleMessage{Description: "Use const instead."},
+			FixesArr: []rule.RuleFix{{Range: core.NewTextRange(0, 3), Text: "const"}},
+		}},
+	}}
+
+	probeFS.reset()
+	resp, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		Range:        lsproto.Range{Start: lsproto.Position{Line: 0, Character: 0}, End: lsproto.Position{Line: 0, Character: 3}},
+		Context:      &lsproto.CodeActionContext{},
+	})
+	if err != nil {
+		t.Fatalf("handleCodeAction: %v", err)
+	}
+	actions := resp.CommandOrCodeActionArray
+	if actions == nil || len(*actions) != 4 {
+		t.Fatalf("expected 4 code actions (fix + 2 disables + suggestion), got %+v", actions)
+	}
+	// All 4 actions for the same overlapping diagnostic must share the single
+	// converted *lsproto.Diagnostic instance.
+	firstDiag := (*(*actions)[0].CodeAction.Diagnostics)[0]
+	for i := 1; i < len(*actions); i++ {
+		got := (*(*actions)[i].CodeAction.Diagnostics)[0]
+		if got != firstDiag {
+			t.Fatalf("action[%d] created a duplicate *lsproto.Diagnostic instead of reusing the converted diagnostic", i)
+		}
+	}
+	// Quick-fix suppression check must not run tsconfig glob resolution or walk
+	// sibling packages under ./packages/*/tsconfig.json.
+	for _, probed := range probeFS.snapshot() {
+		lower := strings.ToLower(probed)
+		if strings.Contains(lower, "tsconfig.json") || strings.Contains(lower, "/packages/b") {
+			t.Fatalf("handleCodeAction unexpectedly probed %q (ResolveProjectPaths glob walk should be skipped)", probed)
+		}
 	}
 }
