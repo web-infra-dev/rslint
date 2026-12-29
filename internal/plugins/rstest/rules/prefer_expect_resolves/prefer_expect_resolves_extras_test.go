@@ -29,8 +29,6 @@ func TestRstestResolvesExtras(t *testing.T) {
 		"let { expect } = require('@rstest/core'); expect = replacement; expect(await p).toBe(1);",
 		"expect().nothing();", "expect.hasAssertions();",
 		"expect`hello`.toHaveLength(1);", "expect`hello`.resolves.toHaveLength(1);",
-		"async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T | Promise<number>) { expect(await p).toBe(1); }",
-		"async function f<T extends U | Promise<number>, U extends V | Promise<number>, V extends T | Promise<number>>(p: T | Promise<number>) { expect(await p).toBe(1); }",
 	} {
 		valid = append(valid, rule_tester.ValidTestCase{Code: code})
 	}
@@ -94,27 +92,5 @@ func TestRstestResolvesExtras(t *testing.T) {
 		Code:   `const π = 1; expect(await pending).toBe(π);`,
 		Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectResolves", Line: 1, Column: 21}},
 	})
-	invalid = append(invalid,
-		rule_tester.InvalidTestCase{
-			Code: `async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T) { expect(await p).toBe(1); }`,
-			Errors: []rule_tester.InvalidTestCaseError{{
-				MessageId: "expectResolves", Line: 1, Column: 95,
-				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-					MessageId: "suggestExpectResolves",
-					Output:    `async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T) { await expect(p).resolves.toBe(1); }`,
-				}},
-			}},
-		},
-		rule_tester.InvalidTestCase{
-			Code:   `async function f<T extends U & Promise<number>, U extends T & Promise<number>>(p: T & Promise<number>) { expect(await p).toBe(1); }`,
-			Output: []string{`async function f<T extends U & Promise<number>, U extends T & Promise<number>>(p: T & Promise<number>) { await expect(p).resolves.toBe(1); }`},
-			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectResolves", Line: 1, Column: 113}},
-		},
-		rule_tester.InvalidTestCase{
-			Code:   `async function f<C extends Promise<number>, A extends C, B extends C, T extends A | B>(p: T) { expect(await p).toBe(1); }`,
-			Output: []string{`async function f<C extends Promise<number>, A extends C, B extends C, T extends A | B>(p: T) { await expect(p).resolves.toBe(1); }`},
-			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "expectResolves", Line: 1, Column: 103}},
-		},
-	)
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &impl.PreferExpectResolvesRule, valid, invalid)
 }

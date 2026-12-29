@@ -72,16 +72,25 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 	exports := symbol.Exports()
 	childEntries := members.Len() + exports.Len()
 	isRoot := state.symbolVisits == 0 && depth == maxInspectDepth
-	if childEntries > 0 && !isRoot {
-		if state.symbolVisits+state.symbolReserved >= maxInspectSymbols ||
-			state.symbolEntries+childEntries > maxInspectSymbolEntries {
-			return b.BuildShallowSymbolInfo(symbol)
-		}
-	}
+	hasDecl := symbol.ValueDeclaration() != nil || len(symbol.Declarations()) > 0
+	remEntries := maxInspectSymbolEntries - state.symbolEntries
 
 	if childEntries > 0 {
+		if !isRoot {
+			if state.symbolVisits+state.symbolReserved >= maxInspectSymbols || remEntries <= 0 {
+				return b.BuildShallowSymbolInfo(symbol)
+			}
+			// Symbols with a declaration position can be lazy-fetched in full on
+			// demand, so degrade them to a shallow stub rather than returning a
+			// partial preview when their entries exceed the remaining budget.
+			// Symbols without a declaration position (such as `globalThis` via
+			// Type.Symbol) cannot be lazy-fetched, so keep a bounded preview.
+			if hasDecl && childEntries > remEntries {
+				return b.BuildShallowSymbolInfo(symbol)
+			}
+		}
+
 		state.symbolVisits++
-		state.symbolEntries += childEntries
 		if state.symbols == nil {
 			state.symbols = make(map[*ast.Symbol]struct{})
 		}
@@ -135,15 +144,55 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 		return info
 	}
 
+	// Collect up to remEntries non-internal member/export children before
+	// recursing so state.symbolEntries accounts for this symbol's own emitted
+	// entries upfront and truncation is strictly accurate.
+	allowedEntries := remEntries
+	if allowedEntries < 0 {
+		allowedEntries = 0
+	}
+	var memberSymbols []*ast.Symbol
+	if members.Len() > 0 {
+		capHint := min(members.Len(), allowedEntries)
+		memberSymbols = make([]*ast.Symbol, 0, capHint)
+		for _, member := range members.All() {
+			if member == nil || IsInternalSymbol(member) {
+				continue
+			}
+			if len(memberSymbols) >= allowedEntries {
+				info.Truncated = true
+				break
+			}
+			memberSymbols = append(memberSymbols, member)
+		}
+	}
+	exportBudget := allowedEntries - len(memberSymbols)
+	var exportSymbols []*ast.Symbol
+	if exports.Len() > 0 {
+		capHint := min(exports.Len(), exportBudget)
+		exportSymbols = make([]*ast.Symbol, 0, capHint)
+		for _, exp := range exports.All() {
+			if exp == nil || IsInternalSymbol(exp) {
+				continue
+			}
+			if len(exportSymbols) >= exportBudget {
+				info.Truncated = true
+				break
+			}
+			exportSymbols = append(exportSymbols, exp)
+		}
+	}
+	state.symbolEntries += len(memberSymbols) + len(exportSymbols)
+
 	childDepth := depth - 1
 	directCount := 0
 	if childDepth > 0 && state.symbolVisits+state.symbolReserved < maxInspectSymbols {
-		for _, member := range members.All() {
+		for _, member := range memberSymbols {
 			if state.canVisitSymbol(member, childDepth) {
 				directCount++
 			}
 		}
-		for _, exp := range exports.All() {
+		for _, exp := range exportSymbols {
 			if state.canVisitSymbol(exp, childDepth) {
 				directCount++
 			}
@@ -163,17 +212,17 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 	}
 
 	// Members (full for detailed info, degrading to shallow when capped)
-	if members.Len() > 0 {
-		info.Members = make([]*SymbolInfo, 0, members.Len())
-		for _, member := range members.All() {
+	if len(memberSymbols) > 0 {
+		info.Members = make([]*SymbolInfo, 0, len(memberSymbols))
+		for _, member := range memberSymbols {
 			info.Members = append(info.Members, buildChild(member))
 		}
 	}
 
 	// Exports (full for detailed info, degrading to shallow when capped)
-	if exports.Len() > 0 {
-		info.Exports = make([]*SymbolInfo, 0, exports.Len())
-		for _, exp := range exports.All() {
+	if len(exportSymbols) > 0 {
+		info.Exports = make([]*SymbolInfo, 0, len(exportSymbols))
+		for _, exp := range exportSymbols {
 			info.Exports = append(info.Exports, buildChild(exp))
 		}
 	}

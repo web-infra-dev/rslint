@@ -63,38 +63,12 @@ func splitOriginalTypeParts(t *checker.Type, flags checker.TypeFlags) (nonNullab
 	return types, nonNullableCount, nonNullableCount != len(types.union)
 }
 
-func markVisitedType(t, prev *checker.Type, visited map[*checker.Type]struct{}) map[*checker.Type]struct{} {
-	if visited != nil {
-		visited[t] = struct{}{}
-		return visited
-	}
-	if prev == nil {
-		return nil
-	}
-	v := make(map[*checker.Type]struct{}, 4)
-	v[prev] = struct{}{}
-	v[t] = struct{}{}
-	return v
-}
-
-// couldBeNullable recursively checks if a type could be null or undefined,
-// guarding against mutually circular type-parameter constraints (e.g.
-// `T extends U | string, U extends T | string`) with a lazy visited set.
+// couldBeNullable recursively checks if a type could be null or undefined.
+// No explicit cycle detection is needed because TypeScript prevents circular
+// type parameter constraints. This matches the upstream implementation.
 func couldBeNullable(typeChecker *checker.Checker, t *checker.Type) bool {
-	return couldBeNullableVisited(typeChecker, t, nil, nil)
-}
-
-func couldBeNullableVisited(typeChecker *checker.Checker, t, prev *checker.Type, visited map[*checker.Type]struct{}) bool {
 	if t == nil {
 		return false
-	}
-	if t == prev {
-		return true
-	}
-	if visited != nil {
-		if _, seen := visited[t]; seen {
-			return true
-		}
 	}
 	flags := checker.Type_flags(t)
 	if flags&checker.TypeFlagsTypeParameter != 0 {
@@ -102,19 +76,11 @@ func couldBeNullableVisited(typeChecker *checker.Checker, t, prev *checker.Type,
 		if constraint == nil {
 			return true
 		}
-		nextVisited := markVisitedType(t, prev, visited)
-		if visited != nil {
-			defer delete(visited, t)
-		}
-		return couldBeNullableVisited(typeChecker, constraint, t, nextVisited)
+		return couldBeNullable(typeChecker, constraint)
 	}
 	if flags&checker.TypeFlagsUnion != 0 {
-		nextVisited := markVisitedType(t, prev, visited)
-		if visited != nil {
-			defer delete(visited, t)
-		}
 		for _, part := range t.Types() {
-			if couldBeNullableVisited(typeChecker, part, t, nextVisited) {
+			if couldBeNullable(typeChecker, part) {
 				return true
 			}
 		}

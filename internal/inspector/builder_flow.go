@@ -111,7 +111,10 @@ func flowNodeId(flow *ast.FlowNode) uint64 {
 }
 
 // BuildFlowGraph builds a bounded flow graph by BFS from flow. Every emitted
-// edge connects nodes present in Nodes.
+// edge connects nodes present in Nodes, and every returned node has a directed
+// path of emitted edges to flow (no isolated/disconnected nodes). Truncated is
+// set to true iff at least one reachable node or edge was omitted due to the
+// node or edge cap.
 func (b *Builder) BuildFlowGraph(flow *ast.FlowNode) *FlowGraph {
 	if flow == nil {
 		return nil
@@ -120,6 +123,7 @@ func (b *Builder) BuildFlowGraph(flow *ast.FlowNode) *FlowGraph {
 	visited := make(map[*ast.FlowNode]struct{})
 	nodes := make([]*FlowGraphNode, 0)
 	edges := make([]*FlowEdge, 0)
+	truncated := false
 
 	// BFS to traverse reachable nodes within bounds
 	queue := []*ast.FlowNode{flow}
@@ -129,19 +133,22 @@ func (b *Builder) BuildFlowGraph(flow *ast.FlowNode) *FlowGraph {
 		if antecedent == nil {
 			return
 		}
+		if len(edges) >= maxFlowGraphEdges {
+			truncated = true
+			return
+		}
 		if _, seen := visited[antecedent]; !seen {
 			if len(visited) >= maxFlowGraphNodes {
+				truncated = true
 				return
 			}
 			visited[antecedent] = struct{}{}
 			queue = append(queue, antecedent)
 		}
-		if len(edges) < maxFlowGraphEdges {
-			edges = append(edges, &FlowEdge{
-				From: flowNodeId(antecedent),
-				To:   flowNodeId(current),
-			})
-		}
+		edges = append(edges, &FlowEdge{
+			From: flowNodeId(antecedent),
+			To:   flowNodeId(current),
+		})
 	}
 
 	for head := 0; head < len(queue); head++ {
@@ -180,6 +187,9 @@ func (b *Builder) BuildFlowGraph(flow *ast.FlowNode) *FlowGraph {
 			for list := current.Antecedents; list != nil; list = list.Next {
 				steps++
 				if steps > maxFlowGraphEdges {
+					if list.Flow != nil {
+						truncated = true
+					}
 					break
 				}
 				addAntecedent(list.Flow, current)
@@ -188,7 +198,8 @@ func (b *Builder) BuildFlowGraph(flow *ast.FlowNode) *FlowGraph {
 	}
 
 	return &FlowGraph{
-		Nodes: nodes,
-		Edges: edges,
+		Nodes:     nodes,
+		Edges:     edges,
+		Truncated: truncated,
 	}
 }

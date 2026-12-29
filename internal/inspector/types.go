@@ -219,8 +219,9 @@ type SymbolInfo struct {
 	ValueDeclaration *NodeInfo   `json:"valueDeclaration,omitempty"` // Primary value declaration (as node)
 
 	// Nested objects (shallow - only basic info included)
-	Members []*SymbolInfo `json:"members,omitempty"` // Member symbols (shallow)
-	Exports []*SymbolInfo `json:"exports,omitempty"` // Exported symbols (shallow)
+	Members   []*SymbolInfo `json:"members,omitempty"`   // Member symbols (shallow)
+	Exports   []*SymbolInfo `json:"exports,omitempty"`   // Exported symbols (shallow)
+	Truncated bool          `json:"truncated,omitempty"` // True when Members or Exports were capped to fit the inspection budget
 }
 
 
@@ -277,8 +278,9 @@ type FlowInfo struct {
 
 // FlowGraph contains the complete flow graph for visualization
 type FlowGraph struct {
-	Nodes []*FlowGraphNode `json:"nodes"`
-	Edges []*FlowEdge      `json:"edges"`
+	Nodes     []*FlowGraphNode `json:"nodes"`
+	Edges     []*FlowEdge      `json:"edges"`
+	Truncated bool             `json:"truncated,omitempty"`
 }
 
 // FlowGraphNode represents a node in the flow graph

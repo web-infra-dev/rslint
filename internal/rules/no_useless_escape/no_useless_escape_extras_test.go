@@ -44,11 +44,11 @@ func TestNoUselessEscapeDeepVFlagNesting(t *testing.T) {
 	openBrackets := strings.Repeat("[", depth)
 	closeBrackets := strings.Repeat("]", depth)
 
-	// Deeply nested v-flag class with useless escape `\a` at the bottom:
+	// Deeply nested v-flag class with useless escape `\.` at the bottom:
 	// must complete in linear time and emit both suggestions.
-	plainCode := "/" + openBrackets + `\a` + closeBrackets + "/v;"
-	plainRemove := "/" + openBrackets + `a` + closeBrackets + "/v;"
-	plainDouble := "/" + openBrackets + `\\a` + closeBrackets + "/v;"
+	plainCode := "/" + openBrackets + `\.` + closeBrackets + "/v;"
+	plainRemove := "/" + openBrackets + `.` + closeBrackets + "/v;"
+	plainDouble := "/" + openBrackets + `\\.` + closeBrackets + "/v;"
 
 	// Deeply nested v-flag class with set operator `--` in the innermost class:
 	// `escapeBackslash` suggestion must be suppressed.

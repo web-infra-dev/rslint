@@ -161,6 +161,7 @@ export interface SymbolInfo {
   valueDeclaration?: NodeInfo; // Value declaration as node (for lazy loading)
   members?: SymbolInfo[];
   exports?: SymbolInfo[];
+  truncated?: boolean;
 }
 
 export interface SignatureInfo {
@@ -206,6 +207,7 @@ export interface FlowInfo {
 export interface FlowGraph {
   nodes: FlowGraphNode[];
   edges: FlowEdge[];
+  truncated?: boolean;
 }
 
 export interface FlowGraphNode {
