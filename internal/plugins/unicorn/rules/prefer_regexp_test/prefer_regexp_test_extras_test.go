@@ -553,14 +553,14 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 		{Code: "type P = string | RegExp; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type P = string | RegExp | number; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type Q = RegExp | number; function f(text: Q) { if (text.match(/x/)) {} }", FileName: "file.ts"},
-		// Template literal and string-mapping types stay silent in pattern position and non-asserted parameter/union receiver positions.
+		// Template literal and string-mapping types stay silent in pattern position and union receiver positions;
+		// non-asserted template literal parameters also stay silent (matching upstream Unicorn v79).
 		{Code: "type Path = `/${string}`; export function check(text: string, pattern: Path) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "export function check(text: string, pattern: Uppercase<string>) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type Path = `/${string}`;\ninterface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(item: Path | Matcher) {\n  if (item.match(/x/)) return true;\n  return false;\n}", FileName: "file.ts"},
 		{Code: "type Path = `/${string}`;\ninterface Matcher {\n  search(re: RegExp): number;\n}\nexport function check(item: Path | Matcher) {\n  if (item.search(/x/) !== -1) return true;\n  return false;\n}", FileName: "file.ts"},
 		{Code: "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(item: Uppercase<string> | Matcher) {\n  if (item.match(/x/)) return true;\n  return false;\n}", FileName: "file.ts"},
 		{Code: "type Path = `/${string}`;\nexport function check(path: Path) {\n  if (path.match(/x/)) return true;\n  return false;\n}", FileName: "file.ts"},
-		{Code: "export function check(text: Uppercase<string>) {\n  if (text.search(/x/) !== -1) return true;\n  return false;\n}", FileName: "file.ts"},
 		{Code: "type Path = `/${string}`;\nexport function check(path: Path) {\n  if (/x/.exec(path)) return true;\n  return false;\n}", FileName: "file.ts"},
 	}, []rule_tester.InvalidTestCase{
 		// Unresolved recursive base on receiver with custom match() withholds automatic --fix and offers a suggestion instead.
@@ -688,6 +688,39 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 			Output:   []string{"export function check(raw: unknown) {\n  if (/x/.test(raw as Uppercase<string>)) return true;\n  return false;\n}"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "regexp-exec", Message: "Prefer `.test(…)` over `.exec(…)`.", Line: 2, Column: 11, EndLine: 2, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		// Standalone string-mapping parameters keep diagnostics and automatic fixes (matching upstream Unicorn v79).
+		{
+			Code:     "export function check(text: Uppercase<string>) {\n  if (text.search(/x/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(text: Uppercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 2, Column: 7, EndLine: 2, EndColumn: 23, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(text: Uppercase<string>) {\n  if (text.match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(text: Uppercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 2, Column: 7, EndLine: 2, EndColumn: 22, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(text: Uppercase<string>) {\n  if (/x/.exec(text)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(text: Uppercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "regexp-exec", Message: "Prefer `.test(…)` over `.exec(…)`.", Line: 2, Column: 11, EndLine: 2, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(text: Lowercase<string>) {\n  if (text.search(/x/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(text: Lowercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 2, Column: 7, EndLine: 2, EndColumn: 23, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 			},
 		},
 		{

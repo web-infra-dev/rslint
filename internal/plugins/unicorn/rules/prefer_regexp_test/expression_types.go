@@ -111,7 +111,11 @@ func (types *expressionTypes) checkerType(node *ast.Node) (expressionType, bool)
 	// JavaScript parser services do not supply project types upstream. Authored
 	// TS annotations were handled above; only TS files use the optional checker.
 	if types.ctx.TypeChecker != nil && !ast.IsSourceFileJS(types.ctx.SourceFile) {
-		return classifyCheckerType(types.ctx, types.ctx.TypeChecker.GetTypeAtLocation(node), nil)
+		t := types.ctx.TypeChecker.GetTypeAtLocation(node)
+		if t != nil && utils.IsTypeFlagSet(t, checker.TypeFlagsStringMapping) {
+			return typeString, false
+		}
+		return classifyCheckerType(types.ctx, t, nil)
 	}
 	return typeUnknown, false
 }
