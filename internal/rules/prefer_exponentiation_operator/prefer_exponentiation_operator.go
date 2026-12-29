@@ -445,20 +445,31 @@ func buildFixes(sf *ast.SourceFile, node *ast.Node) []rule.RuleFix {
 	}
 }
 
+var preferExponentiationCandidateGlobals = [...]string{
+	"Math",
+	"globalThis",
+}
+
 // https://eslint.org/docs/latest/rules/prefer-exponentiation-operator
 var PreferExponentiationOperatorRule = rule.Rule{
 	Name:   "prefer-exponentiation-operator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sourceFile := ctx.SourceFile
+		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, preferExponentiationCandidateGlobals[:], func(name string) bool {
+			return ctx.Globals.Access(name).IsDeclared()
+		}) {
+			return nil
+		}
+		ruleCtx := ctx
+		sourceFile := ruleCtx.SourceFile
 		message := buildUseExponentiationMessage()
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				if !isMathPowCall(node, ctx.Globals) {
+				if !isMathPowCall(node, ruleCtx.Globals) {
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 					return buildFixes(sourceFile, node)
 				})
 			},

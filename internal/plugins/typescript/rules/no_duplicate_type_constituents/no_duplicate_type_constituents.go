@@ -3,6 +3,7 @@ package no_duplicate_type_constituents
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -44,6 +45,20 @@ const (
 type NoDuplicateTypeConstituentsOptions struct {
 	IgnoreIntersections bool
 	IgnoreUnions        bool
+}
+
+var defaultNoDuplicateTypeConstituentsOptions = NoDuplicateTypeConstituentsOptions{
+	IgnoreIntersections: false,
+	IgnoreUnions:        false,
+}
+
+func getOptions(ctx rule.RuleContext, options []any) NoDuplicateTypeConstituentsOptions {
+	if len(options) == 0 {
+		return defaultNoDuplicateTypeConstituentsOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() NoDuplicateTypeConstituentsOptions {
+		return parseOptions(options)
+	})
 }
 
 func parseOptions(options []any) NoDuplicateTypeConstituentsOptions {
@@ -425,210 +440,516 @@ func isSameTypeAstNode(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
 	return true
 }
 
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+type typeAstHasher struct {
+	sourceFile *ast.SourceFile
+	h          uint64
+}
+
+func (h *typeAstHasher) writeUint64(v uint64) {
+	h.h ^= v
+	h.h *= fnvPrime64
+	h.h ^= v >> 32
+	h.h *= fnvPrime64
+}
+
+func (h *typeAstHasher) writeBool(b bool) {
+	if b {
+		h.h ^= 1
+	} else {
+		h.h ^= 0
+	}
+	h.h *= fnvPrime64
+}
+
+func (h *typeAstHasher) writeString(s string) {
+	h.writeUint64(uint64(len(s)))
+	for i := range len(s) {
+		h.h ^= uint64(s[i])
+		h.h *= fnvPrime64
+	}
+}
+
+func (h *typeAstHasher) writeNodeList(list *ast.NodeList) {
+	if list == nil || len(list.Nodes) == 0 {
+		h.writeUint64(0)
+		return
+	}
+	h.writeUint64(uint64(len(list.Nodes)))
+	for _, node := range list.Nodes {
+		h.writeNode(node)
+	}
+}
+
+func (h *typeAstHasher) writeModifierList(list *ast.ModifierList) {
+	if list == nil || len(list.Nodes) == 0 {
+		h.writeUint64(0)
+		return
+	}
+	h.writeUint64(uint64(len(list.Nodes)))
+	for _, node := range list.Nodes {
+		h.writeNode(node)
+	}
+}
+
+// hashTypeAstNode computes a canonical structural hash mirroring
+// isSameTypeAstNode so any two nodes for which isSameTypeAstNode returns true
+// are guaranteed to produce the same hash.
+func hashTypeAstNode(sourceFile *ast.SourceFile, node *ast.Node) uint64 {
+	hasher := typeAstHasher{sourceFile: sourceFile, h: fnvOffset64}
+	hasher.writeNode(node)
+	return hasher.h
+}
+
+func (h *typeAstHasher) writeNode(node *ast.Node) {
+	node = skipTypeAndExprParens(node)
+	if node == nil {
+		h.writeUint64(0)
+		return
+	}
+	h.writeUint64(1 + uint64(node.Kind))
+
+	switch node.Kind {
+	case ast.KindAnyKeyword, ast.KindUnknownKeyword, ast.KindNumberKeyword,
+		ast.KindBigIntKeyword, ast.KindObjectKeyword, ast.KindBooleanKeyword,
+		ast.KindStringKeyword, ast.KindSymbolKeyword, ast.KindVoidKeyword,
+		ast.KindUndefinedKeyword, ast.KindNullKeyword, ast.KindNeverKeyword,
+		ast.KindIntrinsicKeyword, ast.KindThisType, ast.KindTrueKeyword,
+		ast.KindFalseKeyword, ast.KindReadonlyKeyword, ast.KindPlusToken,
+		ast.KindMinusToken, ast.KindQuestionToken, ast.KindDotDotDotToken,
+		ast.KindAssertsKeyword:
+		return
+	case ast.KindIdentifier:
+		h.writeString(node.AsIdentifier().Text)
+		return
+	case ast.KindPrivateIdentifier:
+		h.writeString(node.AsPrivateIdentifier().Text)
+		return
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
+		ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateHead, ast.KindTemplateMiddle, ast.KindTemplateTail:
+		h.writeString(node.Text())
+		h.writeString(utils.TrimmedNodeText(h.sourceFile, node))
+		return
+	case ast.KindLiteralType:
+		h.writeNode(node.AsLiteralTypeNode().Literal)
+		return
+	case ast.KindTypeLiteral:
+		h.writeNodeList(node.AsTypeLiteralNode().Members)
+		return
+	case ast.KindArrayType:
+		h.writeNode(node.AsArrayTypeNode().ElementType)
+		return
+	case ast.KindTupleType:
+		h.writeNodeList(node.AsTupleTypeNode().Elements)
+		return
+	case ast.KindUnionType:
+		h.writeNodeList(node.AsUnionTypeNode().Types)
+		return
+	case ast.KindIntersectionType:
+		h.writeNodeList(node.AsIntersectionTypeNode().Types)
+		return
+	case ast.KindTypeReference:
+		r := node.AsTypeReferenceNode()
+		h.writeNode(r.TypeName)
+		h.writeNodeList(r.TypeArguments)
+		return
+	case ast.KindQualifiedName:
+		q := node.AsQualifiedName()
+		h.writeNode(q.Left)
+		h.writeNode(q.Right)
+		return
+	case ast.KindFunctionType:
+		f := node.AsFunctionTypeNode()
+		h.writeNodeList(f.TypeParameters)
+		h.writeNodeList(f.Parameters)
+		h.writeNode(f.Type)
+		return
+	case ast.KindConstructorType:
+		c := node.AsConstructorTypeNode()
+		h.writeModifierList(c.Modifiers())
+		h.writeNodeList(c.TypeParameters)
+		h.writeNodeList(c.Parameters)
+		h.writeNode(c.Type)
+		return
+	case ast.KindIndexedAccessType:
+		i := node.AsIndexedAccessTypeNode()
+		h.writeNode(i.ObjectType)
+		h.writeNode(i.IndexType)
+		return
+	case ast.KindConditionalType:
+		c := node.AsConditionalTypeNode()
+		h.writeNode(c.CheckType)
+		h.writeNode(c.ExtendsType)
+		h.writeNode(c.TrueType)
+		h.writeNode(c.FalseType)
+		return
+	case ast.KindOptionalType:
+		h.writeNode(node.AsOptionalTypeNode().Type)
+		return
+	case ast.KindRestType:
+		h.writeNode(node.AsRestTypeNode().Type)
+		return
+	case ast.KindInferType:
+		h.writeNode(node.AsInferTypeNode().TypeParameter)
+		return
+	case ast.KindTypeQuery:
+		q := node.AsTypeQueryNode()
+		h.writeNode(q.ExprName)
+		h.writeNodeList(q.TypeArguments)
+		return
+	case ast.KindIndexSignature:
+		i := node.AsIndexSignatureDeclaration()
+		h.writeModifierList(i.Modifiers())
+		h.writeNodeList(i.Parameters)
+		h.writeNode(i.Type)
+		return
+	case ast.KindCallSignature:
+		c := node.AsCallSignatureDeclaration()
+		h.writeNodeList(c.TypeParameters)
+		h.writeNodeList(c.Parameters)
+		h.writeNode(c.Type)
+		return
+	case ast.KindConstructSignature:
+		c := node.AsConstructSignatureDeclaration()
+		h.writeNodeList(c.TypeParameters)
+		h.writeNodeList(c.Parameters)
+		h.writeNode(c.Type)
+		return
+	case ast.KindTemplateLiteralType:
+		t := node.AsTemplateLiteralTypeNode()
+		h.writeNode(t.Head)
+		h.writeNodeList(t.TemplateSpans)
+		return
+	case ast.KindTemplateLiteralTypeSpan:
+		t := node.AsTemplateLiteralTypeSpan()
+		h.writeNode(t.Type)
+		h.writeNode(t.Literal)
+		return
+	case ast.KindTypeOperator:
+		o := node.AsTypeOperatorNode()
+		h.writeUint64(uint64(o.Operator))
+		h.writeNode(o.Type)
+		return
+	case ast.KindTypeParameter:
+		tp := node.AsTypeParameterDeclaration()
+		h.writeModifierList(tp.Modifiers())
+		h.writeNode(tp.Name())
+		h.writeNode(tp.Constraint)
+		h.writeNode(tp.DefaultType)
+		return
+	case ast.KindMappedType:
+		m := node.AsMappedTypeNode()
+		h.writeNode(m.ReadonlyToken)
+		h.writeNode(m.TypeParameter)
+		h.writeNode(m.NameType)
+		h.writeNode(m.QuestionToken)
+		h.writeNode(m.Type)
+		h.writeNodeList(m.Members)
+		return
+	case ast.KindImportType:
+		i := node.AsImportTypeNode()
+		h.writeBool(i.IsTypeOf)
+		h.writeNode(i.Argument)
+		h.writeNode(i.Attributes)
+		h.writeNode(i.Qualifier)
+		h.writeNodeList(i.TypeArguments)
+		return
+	case ast.KindPropertySignature:
+		p := node.AsPropertySignatureDeclaration()
+		h.writeModifierList(p.Modifiers())
+		h.writeNode(p.Name())
+		h.writeNode(p.PostfixToken)
+		h.writeNode(p.Type)
+		h.writeNode(p.Initializer)
+		return
+	case ast.KindMethodSignature:
+		m := node.AsMethodSignatureDeclaration()
+		h.writeModifierList(m.Modifiers())
+		h.writeNode(m.Name())
+		h.writeNode(m.PostfixToken)
+		h.writeNodeList(m.TypeParameters)
+		h.writeNodeList(m.Parameters)
+		h.writeNode(m.Type)
+		return
+	case ast.KindParameter:
+		p := node.AsParameterDeclaration()
+		h.writeModifierList(p.Modifiers())
+		h.writeNode(p.DotDotDotToken)
+		h.writeNode(p.Name())
+		h.writeNode(p.QuestionToken)
+		h.writeNode(p.Type)
+		h.writeNode(p.Initializer)
+		return
+	case ast.KindNamedTupleMember:
+		n := node.AsNamedTupleMember()
+		h.writeNode(n.DotDotDotToken)
+		h.writeNode(n.Name())
+		h.writeNode(n.QuestionToken)
+		h.writeNode(n.Type)
+		return
+	case ast.KindTypePredicate:
+		p := node.AsTypePredicateNode()
+		h.writeNode(p.AssertsModifier)
+		h.writeNode(p.ParameterName)
+		h.writeNode(p.Type)
+		return
+	case ast.KindPrefixUnaryExpression:
+		p := node.AsPrefixUnaryExpression()
+		h.writeUint64(uint64(p.Operator))
+		h.writeNode(p.Operand)
+		return
+	case ast.KindPostfixUnaryExpression:
+		p := node.AsPostfixUnaryExpression()
+		h.writeUint64(uint64(p.Operator))
+		h.writeNode(p.Operand)
+		return
+	case ast.KindMetaProperty:
+		m := node.AsMetaProperty()
+		h.writeUint64(uint64(m.KeywordToken))
+		h.writeNode(m.Name())
+		return
+	}
+
+	var count uint64
+	node.ForEachChild(func(c *ast.Node) bool {
+		count++
+		h.writeNode(c)
+		return false
+	})
+	h.writeUint64(count)
+}
+
 var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-duplicate-type-constituents",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		unwindedParentType := func(node *ast.Node, kind ast.Kind) *ast.Node {
-			for {
-				node = node.Parent
-				if node == nil {
-					return nil
-				}
-
-				if node.Kind == kind {
-					return node
-				}
-
-				if node.Kind != ast.KindParenthesizedType {
-					return nil
-				}
+		opts := getOptions(ctx, options)
+		needIntersections := !opts.IgnoreIntersections
+		needUnions := !opts.IgnoreUnions
+		if ctx.SourceFile != nil {
+			text := ctx.SourceFile.Text()
+			if needIntersections && strings.IndexByte(text, '&') < 0 {
+				needIntersections = false
+			}
+			if needUnions && strings.IndexByte(text, '|') < 0 {
+				needUnions = false
 			}
 		}
-
-		getConstituentTypes := func(node *ast.Node) []*ast.Node {
-			switch node.Kind {
-			case ast.KindUnionType:
-				if u := node.AsUnionTypeNode(); u != nil && u.Types != nil {
-					return u.Types.Nodes
-				}
-			case ast.KindIntersectionType:
-				if i := node.AsIntersectionTypeNode(); i != nil && i.Types != nil {
-					return i.Types.Nodes
-				}
-			}
+		if !needIntersections && !needUnions {
 			return nil
 		}
+		return buildListeners(ctx, needIntersections, needUnions)
+	},
+})
 
-		report := func(
-			withFix bool,
-			unionOrIntersection unionOrIntersection,
-			message rule.RuleMessage,
-			constituentNode *ast.Node,
-		) {
-			if !withFix {
-				ctx.ReportNode(constituentNode, message)
-				return
-			}
-			kind := ast.KindUnionType
-			if unionOrIntersection == unionOrIntersection_Intersection {
-				kind = ast.KindIntersectionType
+func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions bool) rule.RuleListeners {
+
+	unwindedParentType := func(node *ast.Node, kind ast.Kind) *ast.Node {
+		for {
+			node = node.Parent
+			if node == nil {
+				return nil
 			}
 
-			parent := unwindedParentType(constituentNode, kind)
-			if parent == nil {
-				ctx.ReportNode(constituentNode, message)
-				return
+			if node.Kind == kind {
+				return node
 			}
 
-			types := getConstituentTypes(parent)
-			directChild := constituentNode
-			for directChild.Parent != nil && directChild.Parent != parent {
-				directChild = directChild.Parent
+			if node.Kind != ast.KindParenthesizedType {
+				return nil
 			}
-			idx := -1
-			for i, t := range types {
-				if t == directChild {
-					idx = i
-					break
-				}
-			}
-			if idx < 0 {
-				ctx.ReportNode(constituentNode, message)
-				return
-			}
+		}
+	}
 
-			// Start scanning from the end of the preceding constituent (when present)
-			// rather than parent.Pos() so we only inspect trivia, parentheses, and
-			// the adjacent '|'/'&' separator and never scan through arbitrary prior
-			// constituent bodies (such as template literal types).
-			scanBeforeStart := parent.Pos()
-			if idx > 0 {
-				scanBeforeStart = types[idx-1].End()
+	getConstituentTypes := func(node *ast.Node) []*ast.Node {
+		switch node.Kind {
+		case ast.KindUnionType:
+			if u := node.AsUnionTypeNode(); u != nil && u.Types != nil {
+				return u.Types.Nodes
 			}
-			constituentRange := utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)
-			constituentStart := constituentRange.Pos()
+		case ast.KindIntersectionType:
+			if i := node.AsIntersectionTypeNode(); i != nil && i.Types != nil {
+				return i.Types.Nodes
+			}
+		}
+		return nil
+	}
 
-			s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanBeforeStart)
-			foundBefore := false
-			var prevOpRange core.TextRange
-			var bracketBeforeTokens []core.TextRange
+	report := func(
+		withFix bool,
+		unionOrIntersection unionOrIntersection,
+		message rule.RuleMessage,
+		constituentNode *ast.Node,
+	) {
+		if !withFix {
+			ctx.ReportNode(constituentNode, message)
+			return
+		}
+		kind := ast.KindUnionType
+		if unionOrIntersection == unionOrIntersection_Intersection {
+			kind = ast.KindIntersectionType
+		}
 
-			for s.Token() != ast.KindEndOfFile && s.TokenStart() < constituentStart {
-				if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
-					foundBefore = true
-					prevOpRange = s.TokenRange()
-					bracketBeforeTokens = bracketBeforeTokens[:0]
-				} else if s.Token() == ast.KindOpenParenToken {
-					bracketBeforeTokens = append(bracketBeforeTokens, s.TokenRange())
-				}
+		parent := unwindedParentType(constituentNode, kind)
+		if parent == nil {
+			ctx.ReportNode(constituentNode, message)
+			return
+		}
+
+		types := getConstituentTypes(parent)
+		directChild := constituentNode
+		for directChild.Parent != nil && directChild.Parent != parent {
+			directChild = directChild.Parent
+		}
+		idx := -1
+		for i, t := range types {
+			if t == directChild {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			ctx.ReportNode(constituentNode, message)
+			return
+		}
+
+		// Start scanning from the end of the preceding constituent (when present)
+		// rather than parent.Pos() so we only inspect trivia, parentheses, and
+		// the adjacent '|'/'&' separator and never scan through arbitrary prior
+		// constituent bodies (such as template literal types).
+		scanBeforeStart := parent.Pos()
+		if idx > 0 {
+			scanBeforeStart = types[idx-1].End()
+		}
+		constituentRange := utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)
+		constituentStart := constituentRange.Pos()
+
+		s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanBeforeStart)
+		foundBefore := false
+		var prevOpRange core.TextRange
+		var bracketBeforeTokens []core.TextRange
+
+		for s.Token() != ast.KindEndOfFile && s.TokenStart() < constituentStart {
+			if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
+				foundBefore = true
+				prevOpRange = s.TokenRange()
+				bracketBeforeTokens = bracketBeforeTokens[:0]
+			} else if s.Token() == ast.KindOpenParenToken {
+				bracketBeforeTokens = append(bracketBeforeTokens, s.TokenRange())
+			}
+			s.Scan()
+		}
+
+		fixes := []rule.RuleFix{
+			rule.RuleFixRemoveRange(constituentRange),
+		}
+		if foundBefore {
+			fixes = append(fixes, rule.RuleFixRemoveRange(prevOpRange))
+			for _, before := range bracketBeforeTokens {
+				fixes = append(fixes, rule.RuleFixRemoveRange(before))
+			}
+			s.ResetPos(constituentNode.End())
+			for range bracketBeforeTokens {
 				s.Scan()
-			}
-
-			fixes := []rule.RuleFix{
-				rule.RuleFixRemoveRange(constituentRange),
-			}
-			if foundBefore {
-				fixes = append(fixes, rule.RuleFixRemoveRange(prevOpRange))
-				for _, before := range bracketBeforeTokens {
-					fixes = append(fixes, rule.RuleFixRemoveRange(before))
-				}
-				s.ResetPos(constituentNode.End())
-				for range bracketBeforeTokens {
-					s.Scan()
-					if s.Token() != ast.KindCloseParenToken {
-						ctx.ReportNode(constituentNode, message)
-						return
-					}
-					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-				}
-			} else {
-				scanAfterEnd := parent.End()
-				if idx+1 < len(types) {
-					scanAfterEnd = utils.TrimNodeTextRange(ctx.SourceFile, types[idx+1]).Pos()
-				}
-				s.ResetPos(constituentNode.End())
-
-				foundAfter := false
-				closingParensCount := 0
-				for {
-					s.Scan()
-					if s.Token() == ast.KindEndOfFile || s.TokenStart() >= scanAfterEnd {
-						break
-					}
-					if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
-						fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-						foundAfter = true
-						break
-					}
-					if s.Token() != ast.KindCloseParenToken {
-						break
-					}
-					closingParensCount++
-					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-				}
-				if !foundAfter {
+				if s.Token() != ast.KindCloseParenToken {
 					ctx.ReportNode(constituentNode, message)
 					return
 				}
+				fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+			}
+		} else {
+			scanAfterEnd := parent.End()
+			if idx+1 < len(types) {
+				scanAfterEnd = utils.TrimNodeTextRange(ctx.SourceFile, types[idx+1]).Pos()
+			}
+			s.ResetPos(constituentNode.End())
 
-				if closingParensCount > 0 {
-					var openingParens []core.TextRange
-					s.ResetPos(scanBeforeStart)
-					for {
-						s.Scan()
-						if s.Token() == ast.KindEndOfFile || s.TokenStart() >= constituentStart {
-							break
-						}
-						if s.Token() == ast.KindOpenParenToken {
-							openingParens = append(openingParens, s.TokenRange())
-						} else {
-							openingParens = openingParens[:0]
-						}
+			foundAfter := false
+			closingParensCount := 0
+			for {
+				s.Scan()
+				if s.Token() == ast.KindEndOfFile || s.TokenStart() >= scanAfterEnd {
+					break
+				}
+				if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
+					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+					foundAfter = true
+					break
+				}
+				if s.Token() != ast.KindCloseParenToken {
+					break
+				}
+				closingParensCount++
+				fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+			}
+			if !foundAfter {
+				ctx.ReportNode(constituentNode, message)
+				return
+			}
+
+			if closingParensCount > 0 {
+				var openingParens []core.TextRange
+				s.ResetPos(scanBeforeStart)
+				for {
+					s.Scan()
+					if s.Token() == ast.KindEndOfFile || s.TokenStart() >= constituentStart {
+						break
 					}
-					if len(openingParens) < closingParensCount {
-						ctx.ReportNode(constituentNode, message)
-						return
-					}
-					for _, openingParenRange := range openingParens[len(openingParens)-closingParensCount:] {
-						fixes = append(fixes, rule.RuleFixRemoveRange(openingParenRange))
+					if s.Token() == ast.KindOpenParenToken {
+						openingParens = append(openingParens, s.TokenRange())
+					} else {
+						openingParens = openingParens[:0]
 					}
 				}
+				if len(openingParens) < closingParensCount {
+					ctx.ReportNode(constituentNode, message)
+					return
+				}
+				for _, openingParenRange := range openingParens[len(openingParens)-closingParensCount:] {
+					fixes = append(fixes, rule.RuleFixRemoveRange(openingParenRange))
+				}
 			}
-			ctx.ReportNodeWithFixes(constituentNode, message, fixes...)
+		}
+		ctx.ReportNodeWithFixes(constituentNode, message, fixes...)
+	}
+
+	var checkDuplicateRecursively func(
+		withFix bool,
+		unionOrIntersection unionOrIntersection,
+		constituentNode *ast.Node,
+		structuralByHash *map[uint64][]*ast.Node,
+		cachedTypeMap map[*checker.Type]*ast.Node,
+		forEachNodeType func(t *checker.Type, node *ast.Node),
+	) bool
+	checkDuplicateRecursively = func(
+		withFix bool,
+		unionOrIntersection unionOrIntersection,
+		constituentNode *ast.Node,
+		structuralByHash *map[uint64][]*ast.Node,
+		cachedTypeMap map[*checker.Type]*ast.Node,
+		forEachNodeType func(t *checker.Type, node *ast.Node),
+	) bool {
+		t := ctx.TypeChecker.GetTypeAtLocation(constituentNode)
+		if utils.IsIntrinsicErrorType(t) {
+			return false
 		}
 
-		var checkDuplicateRecursively func(
-			withFix bool,
-			unionOrIntersection unionOrIntersection,
-			constituentNode *ast.Node,
-			structuralByKind *map[ast.Kind][]*ast.Node,
-			cachedTypeMap map[*checker.Type]*ast.Node,
-			forEachNodeType func(t *checker.Type, node *ast.Node),
-		) bool
-		checkDuplicateRecursively = func(
-			withFix bool,
-			unionOrIntersection unionOrIntersection,
-			constituentNode *ast.Node,
-			structuralByKind *map[ast.Kind][]*ast.Node,
-			cachedTypeMap map[*checker.Type]*ast.Node,
-			forEachNodeType func(t *checker.Type, node *ast.Node),
-		) bool {
-			t := ctx.TypeChecker.GetTypeAtLocation(constituentNode)
-			if utils.IsIntrinsicErrorType(t) {
-				return false
-			}
-
-			duplicatedPreviousNode := cachedTypeMap[t]
-			withoutParens := ast.SkipTypeParentheses(constituentNode)
-			structural := false
-			if duplicatedPreviousNode == nil {
-				structural = needsAstStructuralDedup(withoutParens)
-				if structural && *structuralByKind != nil {
-					for _, prev := range (*structuralByKind)[withoutParens.Kind] {
+		duplicatedPreviousNode := cachedTypeMap[t]
+		withoutParens := ast.SkipTypeParentheses(constituentNode)
+		structural := false
+		var structuralHash uint64
+		if duplicatedPreviousNode == nil {
+			structural = needsAstStructuralDedup(withoutParens)
+			if structural {
+				structuralHash = hashTypeAstNode(ctx.SourceFile, constituentNode)
+				if *structuralByHash != nil {
+					for _, prev := range (*structuralByHash)[structuralHash] {
 						if isSameTypeAstNode(ctx.SourceFile, prev, constituentNode) {
 							duplicatedPreviousNode = prev
 							break
@@ -636,116 +957,116 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 					}
 				}
 			}
+		}
 
-			if duplicatedPreviousNode != nil {
-				prevText := utils.TrimmedNodeText(ctx.SourceFile, ast.SkipTypeParentheses(duplicatedPreviousNode))
-				report(withFix, unionOrIntersection, buildDuplicateMessage(unionOrIntersection, prevText), constituentNode)
-				return true
-			}
+		if duplicatedPreviousNode != nil {
+			prevText := utils.TrimmedNodeText(ctx.SourceFile, ast.SkipTypeParentheses(duplicatedPreviousNode))
+			report(withFix, unionOrIntersection, buildDuplicateMessage(unionOrIntersection, prevText), constituentNode)
+			return true
+		}
 
-			if forEachNodeType != nil {
-				forEachNodeType(t, constituentNode)
+		if forEachNodeType != nil {
+			forEachNodeType(t, constituentNode)
+		}
+		cachedTypeMap[t] = constituentNode
+		if structural {
+			if *structuralByHash == nil {
+				*structuralByHash = make(map[uint64][]*ast.Node, 2)
 			}
-			cachedTypeMap[t] = constituentNode
-			if structural {
-				if *structuralByKind == nil {
-					*structuralByKind = make(map[ast.Kind][]*ast.Node, 2)
-				}
-				(*structuralByKind)[withoutParens.Kind] = append((*structuralByKind)[withoutParens.Kind], constituentNode)
-			}
+			(*structuralByHash)[structuralHash] = append((*structuralByHash)[structuralHash], constituentNode)
+		}
 
-			var types []*ast.Node
-			if unionOrIntersection == unionOrIntersection_Union && withoutParens.Kind == ast.KindUnionType {
-				types = withoutParens.AsUnionTypeNode().Types.Nodes
-			} else if unionOrIntersection == unionOrIntersection_Intersection && withoutParens.Kind == ast.KindIntersectionType {
-				types = withoutParens.AsIntersectionTypeNode().Types.Nodes
-			} else {
-				return false
-			}
-
-			allPrevRemoved := true
-			for i, constituent := range types {
-				if !checkDuplicateRecursively(
-					i < len(types)-1 || !allPrevRemoved,
-					unionOrIntersection,
-					constituent,
-					structuralByKind,
-					cachedTypeMap,
-					forEachNodeType,
-				) {
-					allPrevRemoved = false
-				}
-			}
+		var types []*ast.Node
+		if unionOrIntersection == unionOrIntersection_Union && withoutParens.Kind == ast.KindUnionType {
+			types = withoutParens.AsUnionTypeNode().Types.Nodes
+		} else if unionOrIntersection == unionOrIntersection_Intersection && withoutParens.Kind == ast.KindIntersectionType {
+			types = withoutParens.AsIntersectionTypeNode().Types.Nodes
+		} else {
 			return false
 		}
 
-		checkDuplicate := func(
-			node *ast.Node,
-			forEachNodeType func(
-				constituentNodeType *checker.Type,
-				constituentNode *ast.Node,
-			),
-		) {
-			var unionOrIntersection unionOrIntersection
-			var types []*ast.Node
-			switch node.Kind {
-			case ast.KindIntersectionType:
-				unionOrIntersection = unionOrIntersection_Intersection
-				types = node.AsIntersectionTypeNode().Types.Nodes
-			case ast.KindUnionType:
-				unionOrIntersection = unionOrIntersection_Union
-				types = node.AsUnionTypeNode().Types.Nodes
-			default:
-				panic(fmt.Sprintf("expected union or intersection, got %v", node.Kind))
-			}
-
-			cachedTypeMap := make(map[*checker.Type]*ast.Node, len(types))
-			var structuralByKind map[ast.Kind][]*ast.Node
-
-			for _, t := range types {
-				checkDuplicateRecursively(
-					true,
-					unionOrIntersection,
-					t,
-					&structuralByKind,
-					cachedTypeMap,
-					forEachNodeType,
-				)
+		allPrevRemoved := true
+		for i, constituent := range types {
+			if !checkDuplicateRecursively(
+				i < len(types)-1 || !allPrevRemoved,
+				unionOrIntersection,
+				constituent,
+				structuralByHash,
+				cachedTypeMap,
+				forEachNodeType,
+			) {
+				allPrevRemoved = false
 			}
 		}
+		return false
+	}
 
-		ruleListeners := make(rule.RuleListeners, 2)
+	checkDuplicate := func(
+		node *ast.Node,
+		forEachNodeType func(
+			constituentNodeType *checker.Type,
+			constituentNode *ast.Node,
+		),
+	) {
+		var unionOrIntersection unionOrIntersection
+		var types []*ast.Node
+		switch node.Kind {
+		case ast.KindIntersectionType:
+			unionOrIntersection = unionOrIntersection_Intersection
+			types = node.AsIntersectionTypeNode().Types.Nodes
+		case ast.KindUnionType:
+			unionOrIntersection = unionOrIntersection_Union
+			types = node.AsUnionTypeNode().Types.Nodes
+		default:
+			panic(fmt.Sprintf("expected union or intersection, got %v", node.Kind))
+		}
 
-		if !opts.IgnoreIntersections {
-			ruleListeners[ast.KindIntersectionType] = func(node *ast.Node) {
-				if unwindedParentType(node, ast.KindIntersectionType) != nil {
+		cachedTypeMap := make(map[*checker.Type]*ast.Node, len(types))
+		var structuralByHash map[uint64][]*ast.Node
+
+		for _, t := range types {
+			checkDuplicateRecursively(
+				true,
+				unionOrIntersection,
+				t,
+				&structuralByHash,
+				cachedTypeMap,
+				forEachNodeType,
+			)
+		}
+	}
+
+	ruleListeners := make(rule.RuleListeners, 2)
+
+	if needIntersections {
+		ruleListeners[ast.KindIntersectionType] = func(node *ast.Node) {
+			if unwindedParentType(node, ast.KindIntersectionType) != nil {
+				return
+			}
+			checkDuplicate(node, nil)
+		}
+	}
+
+	if needUnions {
+		ruleListeners[ast.KindUnionType] = func(node *ast.Node) {
+			if unwindedParentType(node, ast.KindUnionType) != nil {
+				return
+			}
+
+			checkDuplicate(node, func(constituentNodeType *checker.Type, constituentNode *ast.Node) {
+				if !ast.IsParameterDeclaration(node.Parent) {
 					return
 				}
-				checkDuplicate(node, nil)
-			}
-		}
-
-		if !opts.IgnoreUnions {
-			ruleListeners[ast.KindUnionType] = func(node *ast.Node) {
-				if unwindedParentType(node, ast.KindUnionType) != nil {
+				param := node.Parent.AsParameterDeclaration()
+				if param.QuestionToken == nil {
 					return
 				}
-
-				checkDuplicate(node, func(constituentNodeType *checker.Type, constituentNode *ast.Node) {
-					if !ast.IsParameterDeclaration(node.Parent) {
-						return
-					}
-					param := node.Parent.AsParameterDeclaration()
-					if param.QuestionToken == nil {
-						return
-					}
-					if utils.IsTypeFlagSet(constituentNodeType, checker.TypeFlagsUndefined) {
-						report(true, unionOrIntersection_Union, buildUnnecessaryMessage(), constituentNode)
-					}
-				})
-			}
+				if utils.IsTypeFlagSet(constituentNodeType, checker.TypeFlagsUndefined) {
+					report(true, unionOrIntersection_Union, buildUnnecessaryMessage(), constituentNode)
+				}
+			})
 		}
+	}
 
-		return ruleListeners
-	},
-})
+	return ruleListeners
+}

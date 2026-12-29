@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -428,6 +430,114 @@ func BenchmarkNoDuplicateTypeConstituentsLargeLiteralUnion(b *testing.B) {
 		})
 		if count != 0 {
 			b.Fatalf("expected 0 diagnostics, got %d", count)
+		}
+	}
+}
+
+func TestHashTypeAstNodeParityAndLargeStructuralUnion(t *testing.T) {
+	// Every pair of equivalent type AST nodes accepted by isSameTypeAstNode
+	// must yield the exact same hashTypeAstNode digest.
+	code := `
+type Pair0 = ({ a: 1; readonly b?: string; m<T extends string = 'x'>(x: T, ...rest: number[]): void; [k: string]: unknown; (x: number): boolean; new <U>(u: U): U }) | { a: 1; readonly b?: string; m<T extends string = 'x'>(x: T, ...rest: number[]): void; [k: string]: unknown; (x: number): boolean; new <U>(u: U): U };
+type Pair1 = ((new <T>(x: T) => T)) | (new <T>(x: T) => T);
+type Pair2 = ((abstract new (x: number) => object)) | (abstract new (x: number) => object);
+type Pair3 = (T extends U ? [a: string, b?: number, ...c: boolean[]] : readonly (keyof A.B<infer R>)[]) | (T extends U ? [a: string, b?: number, ...c: boolean[]] : readonly (keyof A.B<infer R>)[]);
+type Pair4 = ({ +readonly [K in keyof T as string]-?: T[K] }) | { +readonly [K in keyof T as string]-?: T[K] };
+type Pair5 = (import('mod').Foo<string>) | import('mod').Foo<string>;
+type Pair6 = (typeof import('mod').Bar) | typeof import('mod').Bar;
+type Pair7 = (typeof fn<number>) | typeof fn<number>;
+type Pair8 = ((x: unknown) => asserts x is string) | ((x: unknown) => asserts x is string);
+type Pair9 = (` + "`a${string}b${1n}c`" + `) | ` + "`a${string}b${1n}c`" + `;
+type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any | unknown | symbol | bigint | object | this) | (-1 | -2n | true | false | null | undefined | void | never | any | unknown | symbol | bigint | object | this);
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/hash_parity.ts",
+		PathKey:  "/hash_parity.ts",
+	}, code, core.ScriptKindTS)
+	if len(sf.Diagnostics()) != 0 {
+		t.Fatalf("unexpected parse diagnostics in hash parity fixture: %d", len(sf.Diagnostics()))
+	}
+
+	checked := 0
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindTypeAliasDeclaration {
+			continue
+		}
+		aliasType := stmt.AsTypeAliasDeclaration().Type
+		if aliasType.Kind != ast.KindUnionType {
+			t.Fatalf("%s parsed as %v, want KindUnionType", stmt.Name().Text(), aliasType.Kind)
+		}
+		union := aliasType.AsUnionTypeNode()
+		if union == nil || len(union.Types.Nodes) != 2 {
+			continue
+		}
+		left, right := union.Types.Nodes[0], union.Types.Nodes[1]
+		if !isSameTypeAstNode(sf, left, right) {
+			t.Fatalf("expected %s constituents to match via isSameTypeAstNode", stmt.Name().Text())
+		}
+		if hl, hr := hashTypeAstNode(sf, left), hashTypeAstNode(sf, right); hl != hr {
+			t.Fatalf("%s: hashTypeAstNode mismatch: %d != %d", stmt.Name().Text(), hl, hr)
+		}
+		checked++
+	}
+	if checked != 11 {
+		t.Fatalf("expected 11 parity pairs checked, got %d", checked)
+	}
+
+	// File without '|' or '&' returns nil listeners immediately.
+	plainSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "export type Foo = { a: string; b: number };\n", core.ScriptKindTS)
+	if listeners := NoDuplicateTypeConstituentsRule.Run(rule.RuleContext{SourceFile: plainSF}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners for file without union/intersection operators, got %d", len(listeners))
+	}
+
+	// Large union of distinct anonymous object types plus a trailing duplicate.
+	var sb strings.Builder
+	sb.WriteString("export type BigStruct =\n")
+	for i := range 400 {
+		if i > 0 {
+			sb.WriteString(" | ")
+		}
+		fmt.Fprintf(&sb, "{ f%d: number }", i)
+	}
+	uniqueCode := sb.String() + ";\n"
+	dupCode := sb.String() + " | { f0: number };\n"
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	for _, tc := range []struct {
+		name string
+		code string
+		want int
+	}{
+		{"unique", uniqueCode, 0},
+		{"duplicate", dupCode, 1},
+	} {
+		prog, testSF, err := helper.CreateTestProgram(tc.code, "big-struct-"+tc.name+".ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program: lintprogram.NewFromCompiler(prog),
+			File:    testSF.FileName().AsString(),
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     NoDuplicateTypeConstituentsRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoDuplicateTypeConstituentsRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+			},
+		})
+		if len(diagnostics) != tc.want {
+			t.Fatalf("%s: got %d diagnostics, want %d", tc.name, len(diagnostics), tc.want)
 		}
 	}
 }

@@ -110,11 +110,11 @@ func (t *typeFlagsWithNodeOrType) ToString(typeChecker *checker.Checker) string 
 	return typeChecker.TypeToString(t.t)
 }
 
-// nonWatchedTypePart is a non-empty sentinel representing a single non-union
-// constituent whose flags are none of the bottom/top/primitive/literal flags
-// tracked by this rule. Returning len == 1 (never nil) preserves union-length
+// nonWatchedTypePartSentinel represents a single non-union constituent whose
+// flags are none of the bottom/top/primitive/literal flags tracked by this
+// rule. Returning it as a single part (with nil multi) preserves union-length
 // detection in intersection checks such as `('a' | null) & string`.
-var nonWatchedTypePart = []typeFlagsWithNodeOrType{{flags: checker.TypeFlagsNone}}
+var nonWatchedTypePartSentinel = typeFlagsWithNodeOrType{flags: checker.TypeFlagsNone}
 
 func isRestFreeTupleType(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindTupleType {
@@ -142,8 +142,8 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var getTypeNodeTypePartFlags func(node *ast.Node) []typeFlagsWithNodeOrType
-		getTypeNodeTypePartFlags = func(node *ast.Node) []typeFlagsWithNodeOrType {
+		var getTypeNodeTypePartFlags func(node *ast.Node) (typeFlagsWithNodeOrType, []typeFlagsWithNodeOrType)
+		getTypeNodeTypePartFlags = func(node *ast.Node) (typeFlagsWithNodeOrType, []typeFlagsWithNodeOrType) {
 			node = ast.SkipParentheses(node)
 
 			flags := checker.TypeFlagsNone
@@ -170,30 +170,30 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				ast.KindFunctionType,
 				ast.KindConstructorType,
 				ast.KindArrayType:
-				return nonWatchedTypePart
+				return nonWatchedTypePartSentinel, nil
 			case ast.KindTupleType:
 				if isRestFreeTupleType(node) {
-					return nonWatchedTypePart
+					return nonWatchedTypePartSentinel, nil
 				}
 			case ast.KindTypeOperator:
 				op := node.AsTypeOperatorNode()
 				switch op.Operator {
 				case ast.KindUniqueKeyword:
 					if op.Type != nil && op.Type.Kind == ast.KindSymbolKeyword {
-						return nonWatchedTypePart
+						return nonWatchedTypePartSentinel, nil
 					}
 				case ast.KindReadonlyKeyword:
 					if op.Type != nil && (op.Type.Kind == ast.KindArrayType || isRestFreeTupleType(op.Type)) {
-						return nonWatchedTypePart
+						return nonWatchedTypePartSentinel, nil
 					}
 				}
 			}
 
 			if flags != checker.TypeFlagsNone {
-				return []typeFlagsWithNodeOrType{{
+				return typeFlagsWithNodeOrType{
 					flags: flags,
 					node:  node,
-				}}
+				}, nil
 			}
 
 			if ast.IsLiteralTypeNode(node) {
@@ -207,32 +207,47 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				case ast.KindStringLiteral:
 					flags = checker.TypeFlagsStringLiteral
 				case ast.KindNullKeyword:
-					return nonWatchedTypePart
+					return nonWatchedTypePartSentinel, nil
 				}
 
 				if flags != checker.TypeFlagsNone {
-					return []typeFlagsWithNodeOrType{{
+					return typeFlagsWithNodeOrType{
 						flags: flags,
 						node:  node,
-					}}
+					}, nil
 				}
 			}
 
 			if node.Kind == ast.KindUnionType {
-				var result []typeFlagsWithNodeOrType
-				for _, subArray := range node.AsUnionTypeNode().Types.Nodes {
-					result = append(result, getTypeNodeTypePartFlags(subArray)...)
+				subNodes := node.AsUnionTypeNode().Types.Nodes
+				result := make([]typeFlagsWithNodeOrType, 0, len(subNodes))
+				for _, subArray := range subNodes {
+					single, multi := getTypeNodeTypePartFlags(subArray)
+					if multi == nil {
+						result = append(result, single)
+					} else {
+						result = append(result, multi...)
+					}
 				}
-				return result
+				return typeFlagsWithNodeOrType{}, result
 			}
 
 			t := ctx.TypeChecker.GetTypeAtLocation(node)
 
-			var typeParts []*checker.Type
-			if t == checker.Checker_booleanType(ctx.TypeChecker) {
-				typeParts = []*checker.Type{t}
-			} else {
-				typeParts = utils.UnionTypeParts(t)
+			if t == checker.Checker_booleanType(ctx.TypeChecker) || !utils.IsUnionType(t) {
+				return typeFlagsWithNodeOrType{
+					flags: checker.Type_flags(t),
+					t:     t,
+				}, nil
+			}
+
+			typeParts := t.AsUnionType().Types()
+			if len(typeParts) == 1 {
+				part := typeParts[0]
+				return typeFlagsWithNodeOrType{
+					flags: checker.Type_flags(part),
+					t:     part,
+				}, nil
 			}
 
 			res := make([]typeFlagsWithNodeOrType, len(typeParts))
@@ -242,7 +257,7 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 					t:     part,
 				}
 			}
-			return res
+			return typeFlagsWithNodeOrType{}, res
 		}
 
 		checkIntersectionBottomAndTopTypes := func(typePart typeFlagsWithNodeOrType, typeNode *ast.Node) bool {
@@ -269,28 +284,35 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 
 		return rule.RuleListeners{
 			ast.KindIntersectionType: func(node *ast.Node) {
-				seenBigIntLiteralTypes := []typeFlagsWithNodeOrType{}
-				seenBooleanLiteralTypes := []typeFlagsWithNodeOrType{}
-				seenNumberLiteralTypes := []typeFlagsWithNodeOrType{}
-				seenStringLiteralTypes := []typeFlagsWithNodeOrType{}
+				var seenBigIntLiteralTypes []typeFlagsWithNodeOrType
+				var seenBooleanLiteralTypes []typeFlagsWithNodeOrType
+				var seenNumberLiteralTypes []typeFlagsWithNodeOrType
+				var seenStringLiteralTypes []typeFlagsWithNodeOrType
 
-				seenBigIntPrimitiveTypes := []*ast.Node{}
-				seenBooleanPrimitiveTypes := []*ast.Node{}
-				seenNumberPrimitiveTypes := []*ast.Node{}
-				seenStringPrimitiveTypes := []*ast.Node{}
+				var seenBigIntPrimitiveTypes []*ast.Node
+				var seenBooleanPrimitiveTypes []*ast.Node
+				var seenNumberPrimitiveTypes []*ast.Node
+				var seenStringPrimitiveTypes []*ast.Node
 
-				seenUnionTypes := []seenUnionPart{}
+				var seenUnionTypes []seenUnionPart
 
+				var singleBuf [1]typeFlagsWithNodeOrType
 				for _, typeNode := range node.AsIntersectionTypeNode().Types.Nodes {
 					typeNode = ast.SkipTypeParentheses(typeNode)
-					typePartFlags := getTypeNodeTypePartFlags(typeNode)
+					single, multi := getTypeNodeTypePartFlags(typeNode)
 
 					// if any typeNode is TSTypeReference and typePartFlags have more than 1 element, than the referenced type is definitely a union.
-					if len(typePartFlags) >= 2 {
+					if len(multi) >= 2 {
 						seenUnionTypes = append(seenUnionTypes, seenUnionPart{
-							typePartFlags,
+							multi,
 							typeNode,
 						})
+					}
+
+					typePartFlags := multi
+					if multi == nil {
+						singleBuf[0] = single
+						typePartFlags = singleBuf[:]
 					}
 
 					for _, typePart := range typePartFlags {
@@ -393,28 +415,8 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				checkLiteralTypeOverridesPrimitive(seenStringLiteralTypes, seenStringPrimitiveTypes, "string")
 			},
 			ast.KindUnionType: func(node *ast.Node) {
-				type overriddenTypeNode struct {
-					node  *ast.Node
-					flags []typeFlagsWithNodeOrType
-				}
-
-				var overriddenBigIntTypeNodes []overriddenTypeNode
-				var overriddenBooleanTypeNodes []overriddenTypeNode
-				var overriddenNumberTypeNodes []overriddenTypeNode
-				var overriddenStringTypeNodes []overriddenTypeNode
-
-				appendOverridden := func(nodes *[]overriddenTypeNode, typeNode *ast.Node, typePart typeFlagsWithNodeOrType) {
-					if n := len(*nodes); n > 0 && (*nodes)[n-1].node == typeNode {
-						(*nodes)[n-1].flags = append((*nodes)[n-1].flags, typePart)
-						return
-					}
-					*nodes = append(*nodes, overriddenTypeNode{
-						node:  typeNode,
-						flags: []typeFlagsWithNodeOrType{typePart},
-					})
-				}
-
 				seenPrimitiveTypeFlags := checker.TypeFlagsNone
+				seenLiteralTypeFlags := checker.TypeFlagsNone
 
 				checkUnionBottomAndTopTypes := func(typePart typeFlagsWithNodeOrType, typeNode *ast.Node) bool {
 					var message rule.RuleMessage
@@ -441,31 +443,106 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 					return true
 				}
 
-				for _, typeNode := range node.AsUnionTypeNode().Types.Nodes {
+				const watchedLiteralFlags = checker.TypeFlagsBigIntLiteral |
+					checker.TypeFlagsBooleanLiteral |
+					checker.TypeFlagsNumberLiteral |
+					checker.TypeFlagsStringLiteral |
+					checker.TypeFlagsTemplateLiteral
+				const watchedPrimitiveFlags = checker.TypeFlagsBigInt |
+					checker.TypeFlagsBoolean |
+					checker.TypeFlagsNumber |
+					checker.TypeFlagsString
+
+				nodes := node.AsUnionTypeNode().Types.Nodes
+				var singleBuf [1]typeFlagsWithNodeOrType
+				for _, typeNode := range nodes {
 					typeNode = ast.SkipTypeParentheses(typeNode)
-					typePartFlags := getTypeNodeTypePartFlags(typeNode)
+					single, multi := getTypeNodeTypePartFlags(typeNode)
+					typePartFlags := multi
+					if multi == nil {
+						singleBuf[0] = single
+						typePartFlags = singleBuf[:]
+					}
 
 					for _, typePart := range typePartFlags {
 						if checkUnionBottomAndTopTypes(typePart, typeNode) {
 							continue
 						}
+						seenLiteralTypeFlags |= typePart.flags & watchedLiteralFlags
+						seenPrimitiveTypeFlags |= typePart.flags & watchedPrimitiveFlags
+					}
+				}
 
-						// For each primitive type of all the seen literal types,
-						// if there was a primitive type seen that overrides it,
-						// upsert the literal text and primitive type under the backing type node
-						// in source order so reporting is deterministic.
+				overriddenPrimitives := checker.TypeFlagsNone
+				if seenPrimitiveTypeFlags&checker.TypeFlagsBigInt != 0 && seenLiteralTypeFlags&checker.TypeFlagsBigIntLiteral != 0 {
+					overriddenPrimitives |= checker.TypeFlagsBigInt
+				}
+				if seenPrimitiveTypeFlags&checker.TypeFlagsBoolean != 0 && seenLiteralTypeFlags&checker.TypeFlagsBooleanLiteral != 0 {
+					overriddenPrimitives |= checker.TypeFlagsBoolean
+				}
+				if seenPrimitiveTypeFlags&checker.TypeFlagsNumber != 0 && seenLiteralTypeFlags&checker.TypeFlagsNumberLiteral != 0 {
+					overriddenPrimitives |= checker.TypeFlagsNumber
+				}
+				if seenPrimitiveTypeFlags&checker.TypeFlagsString != 0 && seenLiteralTypeFlags&(checker.TypeFlagsStringLiteral|checker.TypeFlagsTemplateLiteral) != 0 {
+					overriddenPrimitives |= checker.TypeFlagsString
+				}
+				if overriddenPrimitives == checker.TypeFlagsNone {
+					return
+				}
+
+				type overriddenTypeNode struct {
+					node  *ast.Node
+					flags []typeFlagsWithNodeOrType
+				}
+
+				var overriddenBigIntTypeNodes []overriddenTypeNode
+				var overriddenBooleanTypeNodes []overriddenTypeNode
+				var overriddenNumberTypeNodes []overriddenTypeNode
+				var overriddenStringTypeNodes []overriddenTypeNode
+
+				appendOverridden := func(entries *[]overriddenTypeNode, typeNode *ast.Node, typePart typeFlagsWithNodeOrType) {
+					if n := len(*entries); n > 0 && (*entries)[n-1].node == typeNode {
+						(*entries)[n-1].flags = append((*entries)[n-1].flags, typePart)
+						return
+					}
+					*entries = append(*entries, overriddenTypeNode{
+						node:  typeNode,
+						flags: []typeFlagsWithNodeOrType{typePart},
+					})
+				}
+
+				// For each primitive type of all the seen literal types,
+				// if there was a primitive type seen that overrides it,
+				// upsert the literal text and primitive type under the backing type node
+				// in source order so reporting is deterministic.
+				for _, typeNode := range nodes {
+					typeNode = ast.SkipTypeParentheses(typeNode)
+					single, multi := getTypeNodeTypePartFlags(typeNode)
+					typePartFlags := multi
+					if multi == nil {
+						singleBuf[0] = single
+						typePartFlags = singleBuf[:]
+					}
+
+					for _, typePart := range typePartFlags {
 						switch typePart.flags {
 						case checker.TypeFlagsBigIntLiteral:
-							appendOverridden(&overriddenBigIntTypeNodes, typeNode, typePart)
+							if overriddenPrimitives&checker.TypeFlagsBigInt != 0 {
+								appendOverridden(&overriddenBigIntTypeNodes, typeNode, typePart)
+							}
 						case checker.TypeFlagsBooleanLiteral:
-							appendOverridden(&overriddenBooleanTypeNodes, typeNode, typePart)
+							if overriddenPrimitives&checker.TypeFlagsBoolean != 0 {
+								appendOverridden(&overriddenBooleanTypeNodes, typeNode, typePart)
+							}
 						case checker.TypeFlagsNumberLiteral:
-							appendOverridden(&overriddenNumberTypeNodes, typeNode, typePart)
+							if overriddenPrimitives&checker.TypeFlagsNumber != 0 {
+								appendOverridden(&overriddenNumberTypeNodes, typeNode, typePart)
+							}
 						case checker.TypeFlagsStringLiteral, checker.TypeFlagsTemplateLiteral:
-							appendOverridden(&overriddenStringTypeNodes, typeNode, typePart)
+							if overriddenPrimitives&checker.TypeFlagsString != 0 {
+								appendOverridden(&overriddenStringTypeNodes, typeNode, typePart)
+							}
 						}
-
-						seenPrimitiveTypeFlags |= typePart.flags & (checker.TypeFlagsBigInt | checker.TypeFlagsBoolean | checker.TypeFlagsNumber | checker.TypeFlagsString)
 					}
 				}
 
@@ -474,7 +551,7 @@ var NoRedundantTypeConstituentsRule = rule.CreateRule(rule.Rule{
 				// then report each primitive type with all its literals
 
 				checkOverriddenTypes := func(primitiveFlag checker.TypeFlags, overriddenNodes []overriddenTypeNode, primitiveName string) {
-					if seenPrimitiveTypeFlags&primitiveFlag == 0 {
+					if overriddenPrimitives&primitiveFlag == 0 {
 						return
 					}
 

@@ -42,28 +42,28 @@ var NoUndefRule = rule.Rule{
 	Name:   "no-undef",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
 		if ctx.Refs == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
+		opts := parseOptions(rawOptions)
+		ruleCtx := ctx
 
 		listeners := rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
 				if !scope.IsReferenceIdentifier(node) || (!opts.checkTypeof && isTypeOfOperand(node)) {
 					return
 				}
-				reportUndefinedReference(&ctx, node, node.Text())
+				reportUndefinedReference(&ruleCtx, node, node.Text())
 			},
 		}
 		// TSESTree represents bare `<this>` tag names as JSXIdentifiers and
 		// records them as references. tsgo preserves `this` as a keyword, so it
 		// needs its own listener; member tags such as `<this.Component>` are not
 		// references and are rejected by the shared scope classifier.
-		if ctx.SourceFile.ScriptKind == core.ScriptKindTSX {
+		if ruleCtx.SourceFile.ScriptKind == core.ScriptKindTSX {
 			listeners[ast.KindThisKeyword] = func(node *ast.Node) {
 				if scope.IsTypeScriptJsxThisReference(node) {
-					reportUndefinedReference(&ctx, node, "this")
+					reportUndefinedReference(&ruleCtx, node, "this")
 				}
 			}
 		}
@@ -72,10 +72,9 @@ var NoUndefRule = rule.Rule{
 }
 
 func reportUndefinedReference(ctx *rule.RuleContext, node *ast.Node, name string) {
-	if ctx.Globals.Access(name).IsDeclared() {
-		return
-	}
 	referenceSpace := noUndefReferenceSpace(node)
+	// Check same-file declarations before ctx.Globals so local identifiers
+	// never wake lazy inline /* global */ directive parsing.
 	// An explicit `off` removes only implicit globals. A declaration or
 	// import authored in this file still defines its references.
 	if ctx.Refs.ResolveInFileWithMeaning(node, referenceSpace.DeclarationMeaning()) != nil {
@@ -85,6 +84,9 @@ func reportUndefinedReference(ctx *rule.RuleContext, node *ast.Node, name string
 	// a configurable global, so it remains defined even when a same-named
 	// global is disabled.
 	if ctx.Refs.HasImplicitWrapperBinding(name) {
+		return
+	}
+	if ctx.Globals.Access(name).IsDeclared() {
 		return
 	}
 	// TypeScript's default `esnext` library is seeded in a separate type

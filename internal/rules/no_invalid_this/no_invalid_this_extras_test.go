@@ -832,4 +832,34 @@ func TestNoInvalidThisTypeQueryAndGating(t *testing.T) {
 			},
 		},
 	)
+
+	// Without `@this` in the source text, strict function analysis must not
+	// materialize ctx.Comments.All() (verified by running with nil Comments).
+	noAtThisSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_at_this.ts",
+		PathKey:  "/no_at_this.ts",
+	}, "/* ordinary comment */\nexport function f() { return this.x; }\n", core.ScriptKindTS)
+	reports := 0
+	noAtThisCtx := (rule.RuleContext{
+		SourceFile: noAtThisSF,
+		Comments:   nil,
+	}).WithReporter(NoInvalidThisRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		reports++
+	})
+	fnListeners := NoInvalidThisRule.Run(noAtThisCtx, nil)
+	var visit ast.Visitor
+	visit = func(n *ast.Node) bool {
+		if fn, ok := fnListeners[n.Kind]; ok {
+			fn(n)
+		}
+		n.ForEachChild(visit)
+		if fn, ok := fnListeners[rule.ListenerOnExit(n.Kind)]; ok {
+			fn(n)
+		}
+		return false
+	}
+	visit(noAtThisSF.AsNode())
+	if reports != 1 {
+		t.Fatalf("expected 1 unexpectedThis report without @this comment materialization, got %d", reports)
+	}
 }

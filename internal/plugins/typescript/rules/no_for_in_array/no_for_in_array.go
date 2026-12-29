@@ -19,31 +19,38 @@ var NoForInArrayRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasArrayishLength := func(t *checker.Type) bool {
-			lengthProperty := checker.Checker_getPropertyOfType(ctx.TypeChecker, t, "length")
-			if lengthProperty == nil {
-				return false
-			}
-
-			return utils.IsTypeFlagSet(checker.Checker_getTypeOfSymbol(ctx.TypeChecker, lengthProperty), checker.TypeFlagsNumberLike)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "in") {
+			return nil
 		}
-		isArrayLike := func(t *checker.Type) bool {
-			return utils.TypeRecurser(t, func(t *checker.Type) bool {
-				return utils.GetNumberIndexType(ctx.TypeChecker, t) != nil && hasArrayishLength(t)
-			})
-		}
-
-		return rule.RuleListeners{
-			ast.KindForInStatement: func(node *ast.Node) {
-				t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node.AsForInOrOfStatement().Expression)
-
-				if isArrayLike(t) {
-					ctx.ReportRange(
-						utils.GetForStatementHeadLoc(ctx.SourceFile, node),
-						buildForInViolationMessage(),
-					)
-				}
-			},
-		}
+		return buildListeners(ctx)
 	},
 })
+
+func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
+	hasArrayishLength := func(t *checker.Type) bool {
+		lengthProperty := checker.Checker_getPropertyOfType(ctx.TypeChecker, t, "length")
+		if lengthProperty == nil {
+			return false
+		}
+
+		return utils.IsTypeFlagSet(checker.Checker_getTypeOfSymbol(ctx.TypeChecker, lengthProperty), checker.TypeFlagsNumberLike)
+	}
+	isArrayLike := func(t *checker.Type) bool {
+		return utils.TypeRecurser(t, func(t *checker.Type) bool {
+			return utils.GetNumberIndexType(ctx.TypeChecker, t) != nil && hasArrayishLength(t)
+		})
+	}
+
+	return rule.RuleListeners{
+		ast.KindForInStatement: func(node *ast.Node) {
+			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node.AsForInOrOfStatement().Expression)
+
+			if isArrayLike(t) {
+				ctx.ReportRange(
+					utils.GetForStatementHeadLoc(ctx.SourceFile, node),
+					buildForInViolationMessage(),
+				)
+			}
+		},
+	}
+}

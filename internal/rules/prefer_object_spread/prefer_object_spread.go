@@ -796,12 +796,26 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 	}
 }
 
+var preferObjectSpreadCandidateGlobals = [...]string{
+	"Object",
+	"globalThis",
+	"window",
+	"self",
+	"global",
+}
+
 // https://eslint.org/docs/latest/rules/prefer-object-spread
 var PreferObjectSpreadRule = rule.Rule{
 	Name:   "prefer-object-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Object", "globalThis", "window", "self", "global") {
+		// Check source text before Globals.Access so files without any
+		// candidate global name never wake inline /* global */ directive
+		// parsing, while files mentioning undeclared aliases (e.g. `window`
+		// in Node) still skip listener registration.
+		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, preferObjectSpreadCandidateGlobals[:], func(name string) bool {
+			return ctx.Globals.Access(name).IsDeclared()
+		}) {
 			return nil
 		}
 		return buildListeners(ctx)

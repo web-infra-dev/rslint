@@ -111,38 +111,45 @@ func (c *strictVoidReturnChecker) isVoidReturningFunctionType(t *checker.Type) b
 // `return` reachable from the function head.
 func walkStatements(stmts []*ast.Node, out *[]*ast.Node) {
 	for _, s := range stmts {
-		switch s.Kind {
-		case ast.KindBlock:
-			walkStatements(s.AsBlock().Statements.Nodes, out)
-		case ast.KindSwitchStatement:
-			for _, clause := range s.AsSwitchStatement().CaseBlock.AsCaseBlock().Clauses.Nodes {
-				walkStatements(clause.CaseOrDefaultClauseData().Statements.Nodes, out)
-			}
-		case ast.KindIfStatement:
-			ifs := s.AsIfStatement()
-			walkStatements([]*ast.Node{ifs.ThenStatement}, out)
-			if ifs.ElseStatement != nil {
-				walkStatements([]*ast.Node{ifs.ElseStatement}, out)
-			}
-		case ast.KindWhileStatement, ast.KindDoStatement,
-			ast.KindForStatement, ast.KindForInStatement,
-			ast.KindForOfStatement, ast.KindWithStatement,
-			ast.KindLabeledStatement:
-			if body := s.Statement(); body != nil {
-				walkStatements([]*ast.Node{body}, out)
-			}
-		case ast.KindTryStatement:
-			try := s.AsTryStatement()
-			walkStatements([]*ast.Node{try.TryBlock}, out)
-			if try.CatchClause != nil {
-				walkStatements([]*ast.Node{try.CatchClause.AsCatchClause().Block}, out)
-			}
-			if try.FinallyBlock != nil {
-				walkStatements([]*ast.Node{try.FinallyBlock}, out)
-			}
-		default:
-			*out = append(*out, s)
+		walkStatement(s, out)
+	}
+}
+
+func walkStatement(s *ast.Node, out *[]*ast.Node) {
+	if s == nil {
+		return
+	}
+	switch s.Kind {
+	case ast.KindBlock:
+		walkStatements(s.AsBlock().Statements.Nodes, out)
+	case ast.KindSwitchStatement:
+		for _, clause := range s.AsSwitchStatement().CaseBlock.AsCaseBlock().Clauses.Nodes {
+			walkStatements(clause.CaseOrDefaultClauseData().Statements.Nodes, out)
 		}
+	case ast.KindIfStatement:
+		ifs := s.AsIfStatement()
+		walkStatement(ifs.ThenStatement, out)
+		if ifs.ElseStatement != nil {
+			walkStatement(ifs.ElseStatement, out)
+		}
+	case ast.KindWhileStatement, ast.KindDoStatement,
+		ast.KindForStatement, ast.KindForInStatement,
+		ast.KindForOfStatement, ast.KindWithStatement,
+		ast.KindLabeledStatement:
+		if body := s.Statement(); body != nil {
+			walkStatement(body, out)
+		}
+	case ast.KindTryStatement:
+		try := s.AsTryStatement()
+		walkStatement(try.TryBlock, out)
+		if try.CatchClause != nil {
+			walkStatement(try.CatchClause.AsCatchClause().Block, out)
+		}
+		if try.FinallyBlock != nil {
+			walkStatement(try.FinallyBlock, out)
+		}
+	default:
+		*out = append(*out, s)
 	}
 }
 
@@ -222,7 +229,8 @@ func (c *strictVoidReturnChecker) reportIfNonVoidFunction(funcNode *ast.Node) {
 		return
 	}
 
-	var stmts []*ast.Node
+	var stmtBuf [16]*ast.Node
+	stmts := stmtBuf[:0]
 	walkStatements(body.AsBlock().Statements.Nodes, &stmts)
 	for _, stmt := range stmts {
 		if stmt.Kind != ast.KindReturnStatement {

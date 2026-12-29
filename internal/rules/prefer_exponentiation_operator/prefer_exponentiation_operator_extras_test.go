@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -268,5 +270,49 @@ const kept = Math.pow(base /* keep */, exponent);`,
 				t.Errorf("diagnostic %d: autofix-only rule materialized suggestions", index)
 			}
 		}
+	}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestPreferExponentiationOperatorSkipsLazyInlineGlobals(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* header */\nconst x = calc.pow(a, b);\n", core.ScriptKindTS)
+	plainLoader := &countingInlineGlobalsLoader{}
+	if listeners := PreferExponentiationOperatorRule.Run(rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, plainLoader),
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners on non-matching file, got %d", len(listeners))
+	}
+	if plainLoader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	}
+
+	disabledMath := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/math_off.ts",
+		PathKey:  "/math_off.ts",
+	}, "/* global Math: off */\nMath.pow(a, b);\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessOff},
+	}
+	if listeners := PreferExponentiationOperatorRule.Run(rule.RuleContext{
+		SourceFile: disabledMath,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners when Math is disabled, got %d", len(listeners))
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times, want 1", offLoader.calls)
 	}
 }

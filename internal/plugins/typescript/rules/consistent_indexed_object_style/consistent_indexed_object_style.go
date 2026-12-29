@@ -458,26 +458,25 @@ func isIdentifierFreeType(kind ast.Kind) bool {
 }
 
 func subtreeReferencesSymbolWorker(refs *rule.RefStore, node *ast.Node, target *ast.Symbol, fallbackName string) bool {
-	if node == nil {
-		return false
+	var visit ast.Visitor
+	visit = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if n.Kind == ast.KindIdentifier {
+			if n.Text() == fallbackName {
+				if refs == nil {
+					return true
+				}
+				if symbol := refs.ResolveInFile(n); symbol != nil && symbol == target {
+					return true
+				}
+			}
+			return false
+		}
+		return n.ForEachChild(visit)
 	}
-	if node.Kind == ast.KindIdentifier && node.Text() == fallbackName {
-		if refs == nil {
-			return true
-		}
-		if symbol := refs.ResolveInFile(node); symbol != nil && symbol == target {
-			return true
-		}
-	}
-	found := false
-	node.ForEachChild(func(child *ast.Node) bool {
-		if subtreeReferencesSymbolWorker(refs, child, target, fallbackName) {
-			found = true
-			return true
-		}
-		return false
-	})
-	return found
+	return visit(node)
 }
 
 func reportRecordAsIndexSignature(ctx *rule.RuleContext, node *ast.Node) {
@@ -531,13 +530,11 @@ func hasUnpreservedComments(ctx *rule.RuleContext, nodeRange core.TextRange, pre
 	if ctx.Comments == nil {
 		return false
 	}
-	for _, comment := range ctx.Comments.All() {
-		if comment.End() <= nodeRange.Pos() {
-			continue
-		}
-		if comment.Pos() >= nodeRange.End() {
-			break
-		}
+	comments := utils.CommentsInSpan(ctx.Comments.All(), nodeRange.Pos(), nodeRange.End())
+	if len(comments) == 0 {
+		return false
+	}
+	for _, comment := range comments {
 		if comment.Pos() < nodeRange.Pos() || comment.End() > nodeRange.End() {
 			continue
 		}

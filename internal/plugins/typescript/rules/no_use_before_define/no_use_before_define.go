@@ -47,16 +47,27 @@ type options struct {
 	allowNamedExports    bool
 }
 
-func parseOptions(rawOptions []any) options {
-	opts := options{
-		functions:            true,
-		classes:              true,
-		variables:            true,
-		enums:                true,
-		typedefs:             true,
-		ignoreTypeReferences: true,
-		allowNamedExports:    false,
+var defaultOptions = options{
+	functions:            true,
+	classes:              true,
+	variables:            true,
+	enums:                true,
+	typedefs:             true,
+	ignoreTypeReferences: true,
+	allowNamedExports:    false,
+}
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
 	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
+func parseOptions(rawOptions []any) options {
+	opts := defaultOptions
 	if len(rawOptions) == 0 {
 		return opts
 	}
@@ -90,10 +101,10 @@ var NoUseBeforeDefineRule = rule.CreateRule(rule.Rule{
 	Name:   "no-use-before-define",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
 		if ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
+		opts := getOptions(ctx, rawOptions)
 
 		manager := scopeAnalysis.Get(ctx, scope.Options{CollectReferences: true})
 
@@ -116,7 +127,7 @@ var NoUseBeforeDefineRule = rule.CreateRule(rule.Rule{
 			report(ctx, identifier, manager.PatternTargets[identifier])
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 })
 

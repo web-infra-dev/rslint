@@ -108,42 +108,46 @@ var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
-
-		opts := parseOptions(ctx, options)
-		readonlyOpts := typescriptutil.ReadonlynessOptions{
-			Allow:                  opts.Allow,
-			TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
-		}
-		sourceProgram := program.FromContext(&ctx)
-
-		checkParameters := func(node *ast.Node) {
-			params := node.Parameters()
-			if params == nil {
-				return
-			}
-
-			for _, param := range params {
-				if !opts.CheckParameterProperties && ast.IsParameterPropertyDeclaration(param, node) {
-					continue
-				}
-				checkParameter(ctx, param, opts, readonlyOpts, sourceProgram)
-			}
-		}
-
-		return rule.RuleListeners{
-			ast.KindFunctionDeclaration: checkParameters,
-			ast.KindFunctionExpression:  checkParameters,
-			ast.KindArrowFunction:       checkParameters,
-			ast.KindMethodDeclaration:   checkParameters,
-			ast.KindConstructor:         checkParameters,
-			ast.KindGetAccessor:         checkParameters,
-			ast.KindSetAccessor:         checkParameters,
-			ast.KindCallSignature:       checkParameters,
-			ast.KindConstructSignature:  checkParameters,
-			ast.KindFunctionType:        checkParameters,
-			ast.KindMethodSignature:     checkParameters,
-		}
+		return buildListeners(ctx, options)
 	},
 })
+
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+
+	opts := parseOptions(ctx, options)
+	readonlyOpts := typescriptutil.ReadonlynessOptions{
+		Allow:                  opts.Allow,
+		TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
+	}
+	sourceProgram := program.FromContext(&ctx)
+
+	checkParameters := func(node *ast.Node) {
+		params := node.Parameters()
+		if params == nil {
+			return
+		}
+
+		for _, param := range params {
+			if !opts.CheckParameterProperties && ast.IsParameterPropertyDeclaration(param, node) {
+				continue
+			}
+			checkParameter(ctx, param, opts, readonlyOpts, sourceProgram)
+		}
+	}
+
+	return rule.RuleListeners{
+		ast.KindFunctionDeclaration: checkParameters,
+		ast.KindFunctionExpression:  checkParameters,
+		ast.KindArrowFunction:       checkParameters,
+		ast.KindMethodDeclaration:   checkParameters,
+		ast.KindConstructor:         checkParameters,
+		ast.KindGetAccessor:         checkParameters,
+		ast.KindSetAccessor:         checkParameters,
+		ast.KindCallSignature:       checkParameters,
+		ast.KindConstructSignature:  checkParameters,
+		ast.KindFunctionType:        checkParameters,
+		ast.KindMethodSignature:     checkParameters,
+	}
+}

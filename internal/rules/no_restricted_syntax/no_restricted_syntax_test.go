@@ -1,7 +1,6 @@
 package no_restricted_syntax
 
 import (
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	tsparser "github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/languages/js/estree"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -1817,43 +1817,48 @@ func TestNoRestrictedSyntaxDispatchMatchesFullMatcher(t *testing.T) {
 }
 
 func TestNoRestrictedSyntaxRulePlanCache(t *testing.T) {
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	ctx1 := rule.RuleContext{}.WithFileCache(fc1)
+	ctx2 := rule.RuleContext{}.WithFileCache(fc2)
+
 	options := []any{
 		"Identifier[name='target']",
 		"Identifier[name='other']",
 	}
-	want := cachedRulePlan(options)
-
-	// In-place slice mutation must not return a stale cached plan.
-	mutated := []any{"UnknownNodeType"}
-	if p := cachedRulePlan(mutated); !p.empty {
-		t.Fatal("unknown node type should produce empty plan")
-	}
-	mutated[0] = "WithStatement"
-	if p := cachedRulePlan(mutated); p.empty {
-		t.Fatal("in-place mutated slice hit stale empty plan in cache")
+	want := getRulePlan(ctx1, options)
+	if got := getRulePlan(ctx2, options); got != want {
+		t.Fatalf("expected CachedByOptions to share plan across files: got %p, want %p", got, want)
 	}
 
+	// Distinct slice prefix lengths sharing the same backing array must not collide.
+	shorter := getRulePlan(ctx1, options[:1])
+	if shorter == want {
+		t.Fatalf("expected distinct plan for shorter slice sharing backing array")
+	}
+
+	// Concurrent lookups against the shared OptionCache must return the same plan.
 	var waitGroup sync.WaitGroup
 	for range 32 {
 		waitGroup.Go(func() {
-			if got := cachedRulePlan(options); got != want {
+			fc := rule.NewFileCache()
+			fc.Options = optionCache
+			if got := getRulePlan(rule.RuleContext{}.WithFileCache(fc), options); got != want {
 				t.Errorf("concurrent cache lookup returned plan %p, want %p", got, want)
 			}
 		})
 	}
 	waitGroup.Wait()
 
-	for index := range maxCachedRulePlans + 16 {
-		cachedRulePlan([]any{"Identifier[name='entry" + strconv.Itoa(index) + "']"})
-	}
-
-	rulePlanCache.RLock()
-	defer rulePlanCache.RUnlock()
-	if len(rulePlanCache.entries) > maxCachedRulePlans {
-		t.Fatalf("rule plan cache has %d entries, want at most %d", len(rulePlanCache.entries), maxCachedRulePlans)
-	}
-	if len(rulePlanCache.order) != len(rulePlanCache.entries) {
-		t.Fatalf("cache order has %d entries for %d plans", len(rulePlanCache.order), len(rulePlanCache.entries))
+	// A separate OptionCache builds an independent plan.
+	separateFC := rule.NewFileCache()
+	separateFC.Options = &rule.OptionCache{}
+	if separate := getRulePlan(rule.RuleContext{}.WithFileCache(separateFC), options); separate == want {
+		t.Fatal("expected separate OptionCache to build an independent plan")
 	}
 }
 

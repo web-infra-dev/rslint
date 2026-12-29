@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -1089,5 +1090,44 @@ const copy = Object[(undefined)?.m ?? 'assign']({}, source);
 				t.Errorf("fixed = (%q, applied=%v), want (%q, applied=true)", fixed, applied, tc.wantFixed)
 			}
 		})
+	}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestPreferObjectSpreadSkipsLazyInlineGlobalsAndUndeclaredAliases(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* header */\nconst merged = merge({}, src);\n", core.ScriptKindTS)
+	plainLoader := &countingInlineGlobalsLoader{}
+	if listeners := PreferObjectSpreadRule.Run(rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, plainLoader),
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners on non-matching file, got %d", len(listeners))
+	}
+	if plainLoader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	}
+
+	// Undeclared global object alias (`window` without browser globals) skips registration.
+	undeclaredWindow := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/window.ts",
+		PathKey:  "/window.ts",
+	}, "window.assign({}, src);\n", core.ScriptKindTS)
+	if listeners := PreferObjectSpreadRule.Run(rule.RuleContext{
+		SourceFile: undeclaredWindow,
+		Globals:    rule.NewGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, nil, nil),
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners when only undeclared window is present, got %d", len(listeners))
 	}
 }

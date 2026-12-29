@@ -118,7 +118,32 @@ type U =
 				Column:    10,
 			}},
 		},
+		// Deferred pass preserves exact grouping and primitive reporting order
+		// (bigint, boolean, number, string) when matching primitives exist.
+		{
+			Code: `type AB = 'a' | 'b'; type U = AB | 1 | true | 2n | 'c' | string | number | boolean | bigint;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "literalOverridden", Message: "2n is overridden by bigint in this union type.", Line: 1, Column: 47},
+				{MessageId: "literalOverridden", Message: "true is overridden by boolean in this union type.", Line: 1, Column: 40},
+				{MessageId: "literalOverridden", Message: "1 is overridden by number in this union type.", Line: 1, Column: 36},
+				{MessageId: "literalOverridden", Message: `"a" | "b" is overridden by string in this union type.`, Line: 1, Column: 31},
+				{MessageId: "literalOverridden", Message: `"c" is overridden by string in this union type.`, Line: 1, Column: 52},
+			},
+		},
 	}
+
+	// Large literal-only union with no overriding primitive stays clean without
+	// allocating overriddenTypeNode tracking slices.
+	var largeUnion strings.Builder
+	largeUnion.WriteString("type Icons = ")
+	for i := range 200 {
+		if i > 0 {
+			largeUnion.WriteString(" | ")
+		}
+		fmt.Fprintf(&largeUnion, "'icon_%d'", i)
+	}
+	largeUnion.WriteString(";")
+	valid = append(valid, rule_tester.ValidTestCase{Code: largeUnion.String()})
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoRedundantTypeConstituentsRule, valid, invalid)
 }

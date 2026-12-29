@@ -40,8 +40,12 @@ var NoUnnecessaryTypeParametersRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		checkFunctionNode := func(node *ast.Node) { checkNode(ctx, node, "function") }
-		checkClassNode := func(node *ast.Node) { checkNode(ctx, node, "class") }
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		checkFunctionNode := func(node *ast.Node) { checkNode(ruleCtx, node, "function") }
+		checkClassNode := func(node *ast.Node) { checkNode(ruleCtx, node, "class") }
 
 		return rule.RuleListeners{
 			// Mirrors upstream's selector groups. TSConstructSignatureDeclaration

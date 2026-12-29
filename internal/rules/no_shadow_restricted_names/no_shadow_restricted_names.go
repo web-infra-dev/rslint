@@ -185,164 +185,180 @@ func hasSameScopeNonVarUndefinedDeclaration(identNode *ast.Node, scopesWithFnOrC
 	return scope != nil && scopesWithFnOrClass[scope]
 }
 
+var (
+	restrictedNamesWithGlobalThis    = [...]string{"undefined", "NaN", "Infinity", "arguments", "eval", "globalThis"}
+	restrictedNamesWithoutGlobalThis = [...]string{"undefined", "NaN", "Infinity", "arguments", "eval"}
+)
+
 var NoShadowRestrictedNamesRule = rule.Rule{
 	Name:   "no-shadow-restricted-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getOptions(ctx, options)
-
-		var analysis undefinedAnalysis
-		undefinedComputed := false
-		ensureUndefinedAnalysis := func() {
-			if undefinedComputed {
-				return
-			}
-			undefinedComputed = true
-			analysis = analyzeUndefinedDeclarations(ctx)
+		candidates := restrictedNamesWithoutGlobalThis[:]
+		if opts.ReportGlobalThis {
+			candidates = restrictedNamesWithGlobalThis[:]
 		}
-
-		var reported map[*ast.Node]bool
-		report := func(ident *ast.Node, name string) {
-			if ident == nil || reported[ident] {
-				return
-			}
-			if reported == nil {
-				reported = map[*ast.Node]bool{}
-			}
-			reported[ident] = true
-			ctx.ReportNode(ident, buildMessage(name))
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, candidates...) {
+			return nil
 		}
-
-		// checkIdent reports ident if its name is restricted. When allowSafeUndefined
-		// is true (plain `var/let/const undefined;` without initializer), skip the
-		// report if the symbol has no write references anywhere in the file.
-		checkIdent := func(ident *ast.Node, name string, allowSafeUndefined bool) {
-			if !isRestrictedName(name, opts.ReportGlobalThis) {
-				return
-			}
-			if name == "undefined" && allowSafeUndefined {
-				if ctx.Refs == nil {
-					// No reference info: be permissive, matching ESLint's
-					// safelyShadowsUndefined when the declaration has no initializer.
-					return
-				}
-				ensureUndefinedAnalysis()
-				// ident is a declaration name, not a reference position, so it
-				// resolves through the binder-attached symbol on its own
-				// declaring node rather than ctx.Refs.Resolve.
-				var sym *ast.Symbol
-				if decl := ident.Parent; decl != nil && decl.Name() == ident {
-					sym = decl.Symbol()
-				}
-				if isSymbolSafelyShadowingUndefined(sym, analysis.written) &&
-					!hasSameScopeNonVarUndefinedDeclaration(ident, analysis.scopesWithFnOrClass) {
-					return
-				}
-			}
-			report(ident, name)
-		}
-
-		checkBinding := func(nameNode *ast.Node, allowSafeUndefined bool) {
-			if nameNode == nil {
-				return
-			}
-			utils.CollectBindingNames(nameNode, func(ident *ast.Node, name string) {
-				checkIdent(ident, name, allowSafeUndefined)
-			})
-		}
-
-		checkNamedDeclaration := func(node *ast.Node) {
-			n := node.Name()
-			if n == nil || !ast.IsIdentifier(n) {
-				return
-			}
-			checkIdent(n, n.AsIdentifier().Text, false)
-		}
-
-		return rule.RuleListeners{
-			ast.KindVariableDeclaration: func(node *ast.Node) {
-				vd := node.AsVariableDeclaration()
-				if vd == nil {
-					return
-				}
-				allowSafe := vd.Initializer == nil && !isForInOrOfLoopVariable(node)
-				checkBinding(vd.Name(), allowSafe)
-			},
-
-			ast.KindParameter: func(node *ast.Node) {
-				// Skip parameters in type-level contexts (FunctionType,
-				// ConstructorType, CallSignature, ConstructSignature,
-				// MethodSignature, IndexSignature). They don't create runtime
-				// bindings and are not visited by ESLint's :function selector.
-				if node.Parent == nil || !ast.IsFunctionLikeDeclaration(node.Parent) {
-					return
-				}
-				param := node.AsParameterDeclaration()
-				if param == nil {
-					return
-				}
-				checkBinding(param.Name(), false)
-			},
-
-			ast.KindCatchClause: func(node *ast.Node) {
-				cc := node.AsCatchClause()
-				if cc == nil || cc.VariableDeclaration == nil {
-					return
-				}
-				vd := cc.VariableDeclaration.AsVariableDeclaration()
-				if vd == nil {
-					return
-				}
-				checkBinding(vd.Name(), false)
-			},
-
-			ast.KindFunctionDeclaration: checkNamedDeclaration,
-			ast.KindFunctionExpression:  checkNamedDeclaration,
-			ast.KindClassDeclaration:    checkNamedDeclaration,
-			ast.KindClassExpression:     checkNamedDeclaration,
-
-			ast.KindImportDeclaration: func(node *ast.Node) {
-				imp := node.AsImportDeclaration()
-				if imp == nil || imp.ImportClause == nil {
-					return
-				}
-				clause := imp.ImportClause.AsImportClause()
-				if clause == nil {
-					return
-				}
-
-				checkImportName := func(name *ast.Node) {
-					if name != nil && ast.IsIdentifier(name) {
-						checkIdent(name, name.AsIdentifier().Text, false)
-					}
-				}
-
-				// Default import: import X from '...'
-				checkImportName(clause.Name())
-
-				if clause.NamedBindings == nil {
-					return
-				}
-				switch clause.NamedBindings.Kind {
-				case ast.KindNamespaceImport:
-					if ns := clause.NamedBindings.AsNamespaceImport(); ns != nil {
-						checkImportName(ns.Name())
-					}
-				case ast.KindNamedImports:
-					named := clause.NamedBindings.AsNamedImports()
-					if named == nil || named.Elements == nil {
-						return
-					}
-					for _, elem := range named.Elements.Nodes {
-						if elem == nil {
-							continue
-						}
-						if spec := elem.AsImportSpecifier(); spec != nil {
-							checkImportName(spec.Name())
-						}
-					}
-				}
-			},
-		}
+		return buildListeners(ctx, opts)
 	},
+}
+
+func buildListeners(ctx rule.RuleContext, opts ruleOptions) rule.RuleListeners {
+
+	var analysis undefinedAnalysis
+	undefinedComputed := false
+	ensureUndefinedAnalysis := func() {
+		if undefinedComputed {
+			return
+		}
+		undefinedComputed = true
+		analysis = analyzeUndefinedDeclarations(ctx)
+	}
+
+	var reported map[*ast.Node]bool
+	report := func(ident *ast.Node, name string) {
+		if ident == nil || reported[ident] {
+			return
+		}
+		if reported == nil {
+			reported = map[*ast.Node]bool{}
+		}
+		reported[ident] = true
+		ctx.ReportNode(ident, buildMessage(name))
+	}
+
+	// checkIdent reports ident if its name is restricted. When allowSafeUndefined
+	// is true (plain `var/let/const undefined;` without initializer), skip the
+	// report if the symbol has no write references anywhere in the file.
+	checkIdent := func(ident *ast.Node, name string, allowSafeUndefined bool) {
+		if !isRestrictedName(name, opts.ReportGlobalThis) {
+			return
+		}
+		if name == "undefined" && allowSafeUndefined {
+			if ctx.Refs == nil {
+				// No reference info: be permissive, matching ESLint's
+				// safelyShadowsUndefined when the declaration has no initializer.
+				return
+			}
+			ensureUndefinedAnalysis()
+			// ident is a declaration name, not a reference position, so it
+			// resolves through the binder-attached symbol on its own
+			// declaring node rather than ctx.Refs.Resolve.
+			var sym *ast.Symbol
+			if decl := ident.Parent; decl != nil && decl.Name() == ident {
+				sym = decl.Symbol()
+			}
+			if isSymbolSafelyShadowingUndefined(sym, analysis.written) &&
+				!hasSameScopeNonVarUndefinedDeclaration(ident, analysis.scopesWithFnOrClass) {
+				return
+			}
+		}
+		report(ident, name)
+	}
+
+	checkBinding := func(nameNode *ast.Node, allowSafeUndefined bool) {
+		if nameNode == nil {
+			return
+		}
+		utils.CollectBindingNames(nameNode, func(ident *ast.Node, name string) {
+			checkIdent(ident, name, allowSafeUndefined)
+		})
+	}
+
+	checkNamedDeclaration := func(node *ast.Node) {
+		n := node.Name()
+		if n == nil || !ast.IsIdentifier(n) {
+			return
+		}
+		checkIdent(n, n.AsIdentifier().Text, false)
+	}
+
+	return rule.RuleListeners{
+		ast.KindVariableDeclaration: func(node *ast.Node) {
+			vd := node.AsVariableDeclaration()
+			if vd == nil {
+				return
+			}
+			allowSafe := vd.Initializer == nil && !isForInOrOfLoopVariable(node)
+			checkBinding(vd.Name(), allowSafe)
+		},
+
+		ast.KindParameter: func(node *ast.Node) {
+			// Skip parameters in type-level contexts (FunctionType,
+			// ConstructorType, CallSignature, ConstructSignature,
+			// MethodSignature, IndexSignature). They don't create runtime
+			// bindings and are not visited by ESLint's :function selector.
+			if node.Parent == nil || !ast.IsFunctionLikeDeclaration(node.Parent) {
+				return
+			}
+			param := node.AsParameterDeclaration()
+			if param == nil {
+				return
+			}
+			checkBinding(param.Name(), false)
+		},
+
+		ast.KindCatchClause: func(node *ast.Node) {
+			cc := node.AsCatchClause()
+			if cc == nil || cc.VariableDeclaration == nil {
+				return
+			}
+			vd := cc.VariableDeclaration.AsVariableDeclaration()
+			if vd == nil {
+				return
+			}
+			checkBinding(vd.Name(), false)
+		},
+
+		ast.KindFunctionDeclaration: checkNamedDeclaration,
+		ast.KindFunctionExpression:  checkNamedDeclaration,
+		ast.KindClassDeclaration:    checkNamedDeclaration,
+		ast.KindClassExpression:     checkNamedDeclaration,
+
+		ast.KindImportDeclaration: func(node *ast.Node) {
+			imp := node.AsImportDeclaration()
+			if imp == nil || imp.ImportClause == nil {
+				return
+			}
+			clause := imp.ImportClause.AsImportClause()
+			if clause == nil {
+				return
+			}
+
+			checkImportName := func(name *ast.Node) {
+				if name != nil && ast.IsIdentifier(name) {
+					checkIdent(name, name.AsIdentifier().Text, false)
+				}
+			}
+
+			// Default import: import X from '...'
+			checkImportName(clause.Name())
+
+			if clause.NamedBindings == nil {
+				return
+			}
+			switch clause.NamedBindings.Kind {
+			case ast.KindNamespaceImport:
+				if ns := clause.NamedBindings.AsNamespaceImport(); ns != nil {
+					checkImportName(ns.Name())
+				}
+			case ast.KindNamedImports:
+				named := clause.NamedBindings.AsNamedImports()
+				if named == nil || named.Elements == nil {
+					return
+				}
+				for _, elem := range named.Elements.Nodes {
+					if elem == nil {
+						continue
+					}
+					if spec := elem.AsImportSpecifier(); spec != nil {
+						checkImportName(spec.Name())
+					}
+				}
+			}
+		},
+	}
 }

@@ -168,11 +168,27 @@ func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 		Description: "Unexpected 'this'.",
 	}
 
+	// Only materialize ctx.Comments.All() when the source text can contain an
+	// `@this` JSDoc/leading comment tag.
+	mayHaveAtThis := strings.Contains(sf.Text(), "@this")
+	var comments []*ast.CommentRange
+	commentsLoaded := false
+	getComments := func() []*ast.CommentRange {
+		if !mayHaveAtThis {
+			return nil
+		}
+		if !commentsLoaded {
+			commentsLoaded = true
+			comments = ctx.Comments.All()
+		}
+		return comments
+	}
+
 	pushFunction := func(node *ast.Node) {
 		if !hasFunctionBody(node) {
 			return
 		}
-		push(computeFunctionValid(node, sf, ctx.Comments.All(), eo.CapIsConstructor, eo.IsStrict))
+		push(computeFunctionValid(node, sf, getComments, eo.CapIsConstructor, eo.IsStrict))
 	}
 	exitFunction := func(node *ast.Node) {
 		if hasFunctionBody(node) {
@@ -354,14 +370,14 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 //  5. Otherwise, walk the parent chain via `isDefaultThisBinding` — VALID
 //     iff the surrounding context binds `this` explicitly (method assignment,
 //     `.call`/`.apply`/`.bind`, `Reflect.apply`, array-method `thisArg`, …).
-func computeFunctionValid(node *ast.Node, sf *ast.SourceFile, comments []*ast.CommentRange, capIsConstructor bool, isStrict func(*ast.Node, *ast.SourceFile) bool) bool {
+func computeFunctionValid(node *ast.Node, sf *ast.SourceFile, getComments func() []*ast.CommentRange, capIsConstructor bool, isStrict func(*ast.Node, *ast.SourceFile) bool) bool {
 	if !isStrict(node, sf) {
 		return true
 	}
 	if hasThisParameter(node) {
 		return true
 	}
-	if hasJSDocThisTag(node, comments, sf) {
+	if comments := getComments(); len(comments) > 0 && hasJSDocThisTag(node, comments, sf) {
 		return true
 	}
 	if capIsConstructor && utils.IsES5Constructor(node) {
