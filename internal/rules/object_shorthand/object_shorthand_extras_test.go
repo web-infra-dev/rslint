@@ -79,6 +79,18 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 			},
+			// Explicit Program-scope `const arguments` binding referenced inside
+			// an arrow in a computed method key must block arrow→method conversion
+			// because converting to a method would shadow it with the method's own
+			// implicit `arguments`.
+			{
+				Code: `const arguments = ["start"];
+const api = {
+  [({ key: () => { return arguments[0]; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -160,6 +172,23 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Output:          []string{`function f() { return { m() { const arguments = ["key"]; return { [arguments[0]]() {} }; } }; }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 25},
+				},
+			},
+			// Positive control for explicit Program-scope `arguments`: when the
+			// arrow does not reference `arguments`, shorthand conversion still applies.
+			{
+				Code: `const arguments = ["start"];
+const api = {
+  [({ key: () => { return "start"; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output: []string{`const arguments = ["start"];
+const api = {
+  [({ key() { return "start"; } }).key()]() {}
+};`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 3, Column: 7},
 				},
 			},
 			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.

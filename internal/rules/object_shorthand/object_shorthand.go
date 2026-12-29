@@ -265,14 +265,37 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 }
 
 // hasEnclosingNonArrowFunction reports whether node sits inside at least one
-// non-arrow function. ESLint only collects `arguments` references inside a
-// non-arrow function because Program scope has no implicit `arguments` binding.
+// non-arrow function. ESLint only collects `arguments` references from a
+// non-arrow function's scope or an explicit Program-scope `arguments` binding.
 func hasEnclosingNonArrowFunction(node *ast.Node) bool {
 	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		if isNonArrowFunction(cur) {
 			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
 				continue
 			}
+			return true
+		}
+	}
+	return false
+}
+
+// sourceFileHasProgramArgumentsBinding reports whether the file declares an
+// explicit Program-scope value binding named `arguments`, matching ESLint's
+// `Program: enterFunction` check on `sourceCode.getScope(program).variables`.
+// Type-only declarations (`type arguments = ...`) and unresolved global
+// `arguments` references do not count.
+func sourceFileHasProgramArgumentsBinding(sf *ast.SourceFile) bool {
+	if sf == nil {
+		return false
+	}
+	node := sf.AsNode()
+	if locals := node.Locals(); locals != nil {
+		if sym := locals.Get("arguments"); sym != nil && sym.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) != 0 {
+			return true
+		}
+	}
+	if sym := node.Symbol(); sym != nil && sym.Exports() != nil {
+		if exp := sym.Exports().Get("arguments"); exp != nil && exp.Flags()&ast.SymbolFlagsValue != 0 {
 			return true
 		}
 	}
@@ -420,10 +443,11 @@ var ObjectShorthandRule = rule.Rule{
 		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
 		isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
 		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
+		hasProgramArguments := mayHaveArguments && sourceFileHasProgramArgumentsBinding(ctx.SourceFile)
 		var lexicalMemo map[*ast.Node]bool
 
-		var checkArrowLexical func(arrow *ast.Node, inNonArrowFn bool) bool
-		checkArrowLexical = func(arrow *ast.Node, inNonArrowFn bool) bool {
+		var checkArrowLexical func(arrow *ast.Node, hasArgumentsBinding bool) bool
+		checkArrowLexical = func(arrow *ast.Node, hasArgumentsBinding bool) bool {
 			if cached, ok := lexicalMemo[arrow]; ok {
 				return cached
 			}
@@ -451,13 +475,13 @@ var ObjectShorthandRule = rule.Rule{
 						return true
 					}
 				case ast.KindIdentifier:
-					if mayHaveArguments && inNonArrowFn && isArgumentsIdentifier(node) &&
+					if hasArgumentsBinding && isArgumentsIdentifier(node) &&
 						scope.IsReferenceIdentifier(node) && !isArgumentsShadowedInBlockScope(node) {
 						found = true
 						return true
 					}
 				case ast.KindArrowFunction:
-					if checkArrowLexical(node, inNonArrowFn) {
+					if checkArrowLexical(node, hasArgumentsBinding) {
 						found = true
 						return true
 					}
@@ -491,8 +515,8 @@ var ObjectShorthandRule = rule.Rule{
 			if cached, ok := lexicalMemo[arrow]; ok {
 				return cached
 			}
-			inNonArrowFn := mayHaveArguments && hasEnclosingNonArrowFunction(arrow)
-			return checkArrowLexical(arrow, inNonArrowFn)
+			hasArgumentsBinding := mayHaveArguments && (hasProgramArguments || hasEnclosingNonArrowFunction(arrow))
+			return checkArrowLexical(arrow, hasArgumentsBinding)
 		}
 
 		// Messages.

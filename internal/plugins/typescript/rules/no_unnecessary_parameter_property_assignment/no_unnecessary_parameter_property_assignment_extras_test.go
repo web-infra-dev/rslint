@@ -543,6 +543,31 @@ class Outer {
 }
     `,
 			},
+			// ---- Parameter reassignment before `this.name = name` means the
+			// explicit assignment copies a transformed value, not the original
+			// parameter-property initializer.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    name = name.trim();
+    const handlers = { [this.name = name]() {} };
+  }
+}
+    `,
+			},
+			// ---- Dynamic bracket write `this[key] = key` writes to a runtime
+			// property key, not statically to `this.key`.
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this[key] = key]() {} };
+  }
+}
+    `,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: NoSubstitutionTemplateLiteral as the computed
@@ -1132,6 +1157,65 @@ class Outer {
       `,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssign", Line: 12, Column: 5},
+				},
+			},
+			// ---- Positive control without parameter reassignment: still reports.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    const handlers = { [this.name = name]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 25},
+				},
+			},
+			// ---- Reassigning a block-shadowed local `let name` does NOT mark
+			// the outer constructor parameter as reassigned.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    {
+      let name = 'local';
+      name = name.trim();
+    }
+    this.name = name;
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 8, Column: 5},
+				},
+			},
+			// ---- Positive controls for static property names (`this.key` and
+			// `this["key"]`) alongside dynamic `this[key]`.
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this.key = key]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 25},
+				},
+			},
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this["key"] = key]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 25},
 				},
 			},
 

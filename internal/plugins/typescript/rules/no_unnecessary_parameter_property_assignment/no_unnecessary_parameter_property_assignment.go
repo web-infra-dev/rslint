@@ -140,9 +140,18 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			leftName, ok := getPropertyName(bin.Left)
-			if !ok {
+			left := ast.SkipParentheses(bin.Left)
+			if left == nil {
 				return
+			}
+			isIdentLeft := left.Kind == ast.KindIdentifier
+			var leftName string
+			if !isIdentLeft {
+				var ok bool
+				leftName, ok = getPropertyName(left)
+				if !ok {
+					return
+				}
 			}
 
 			funcNode := findParentFunction(node)
@@ -158,7 +167,22 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 			if ctorFunc != nil && ctorFunc.Kind == ast.KindConstructor {
+				if isIdentLeft {
+					// A prior write to the parameter binding means a later
+					// `this.x = x` may copy a different value than the
+					// parameter property initialized.
+					if isReferenceFromParameter(ruleCtx, left) {
+						if info.assignedBeforeUnnecessary == nil {
+							info.assignedBeforeUnnecessary = map[string]bool{}
+						}
+						info.assignedBeforeUnnecessary[left.AsIdentifier().Text] = true
+					}
+					return
+				}
 				handleConstructor(ruleCtx, info, bin, leftName, op, ctorFunc)
+			}
+			if isIdentLeft {
+				return
 			}
 
 			// PropertyDefinition listener — mirrors upstream's
@@ -294,22 +318,16 @@ func isUnnecessaryOperator(op ast.Kind) bool {
 	return false
 }
 
-// getPropertyName extracts the property name from a `this.X` / `this[X]`
+// getPropertyName extracts the property name from a `this.X` / `this['X']`
 // access on the assignment's left-hand side. Returns ("", false) if `left`
 // is not a `this`-rooted member access or the property is not a statically
 // known name.
 //
 // Upstream's logic (verbatim):
 //
-//	if (node.property.type === Identifier) return node.property.name
+//	if (!node.computed && node.property.type === Identifier) return node.property.name
 //	if (node.computed) return getStaticStringValue(node.property)
 //	return null
-//
-// Note the first branch fires for BOTH `this.foo` (non-computed Identifier)
-// AND `this[foo]` (computed Identifier) — the same name string is returned
-// in both cases. We mirror that, including the case where a `this[ident]`
-// is treated as if it directly named `ident`; the downstream leftName ==
-// rightId.name + isReferenceFromParameter checks act as the safety net.
 func getPropertyName(left *ast.Node) (string, bool) {
 	left = ast.SkipParentheses(left)
 	if left == nil {
@@ -336,14 +354,11 @@ func getPropertyName(left *ast.Node) (string, bool) {
 		if receiver == nil || receiver.Kind != ast.KindThisKeyword {
 			return "", false
 		}
-		// Index argument is also paren-elided in ESTree, so unwrap before
-		// kind dispatch (`this[(foo)]` should behave like `this[foo]`).
+		// Computed bracket access requires a statically known string key
+		// (not a dynamic identifier like `this[key]`).
 		arg := ast.SkipParentheses(ea.ArgumentExpression)
 		if arg == nil {
 			return "", false
-		}
-		if arg.Kind == ast.KindIdentifier {
-			return arg.AsIdentifier().Text, true
 		}
 		if v := utils.GetStaticStringValue(arg); v != "" {
 			return v, true
