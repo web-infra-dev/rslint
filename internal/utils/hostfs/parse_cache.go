@@ -3,12 +3,14 @@ package hostfs
 import (
 	"os"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
@@ -116,7 +118,10 @@ func NewParseCache() *ParseCache {
 
 // NewWeakParseCache shares ASTs while Programs still own them, without keeping
 // completed Programs' sources alive during an overlapping load/execute pass.
-// Source text snapshots remain strong and immutable until explicitly invalidated.
+// Bundled default-library ASTs stay strongly referenced until RetainOnly evicts
+// them so multi-project runs do not re-parse and re-bind lib.*.d.ts across
+// sequential project loads. Source text snapshots remain strong and immutable
+// until explicitly invalidated.
 func NewWeakParseCache() *ParseCache {
 	return newParseCache(true)
 }
@@ -204,6 +209,18 @@ func (c *ParseCache) acquireParseMiss(
 	}
 }
 
+type weakParseCacheCleanup struct {
+	cache weak.Pointer[ParseCache]
+	key   project.ParseCacheKey
+	entry weak.Pointer[ast.SourceFile]
+}
+
+func cleanupWeakParseCacheEntry(arg weakParseCacheCleanup) {
+	if cache := arg.cache.Value(); cache != nil {
+		cache.m.CompareAndDelete(arg.key, arg.entry)
+	}
+}
+
 func (c *ParseCache) parseAndPublish(
 	key project.ParseCacheKey,
 	flight *parseCacheFlight,
@@ -218,10 +235,18 @@ func (c *ParseCache) parseAndPublish(
 	}()
 
 	sourceFile := parse()
-	if sourceFile != nil && c.weakASTs.Load() {
+	if sourceFile != nil && c.weakASTs.Load() && !bundled.IsBundled(key.FileName.AsString()) {
 		// The single-flight owner is the only publisher for this key. A dead
 		// weak entry can be replaced; its parse inputs and snapshot are equal.
-		c.m.Store(key, weak.Make(sourceFile))
+		// Bundled default libraries stay strongly cached until RetainOnly
+		// evicts them, avoiding repeated lib.*.d.ts re-parses across projects.
+		wp := weak.Make(sourceFile)
+		c.m.Store(key, wp)
+		runtime.AddCleanup(sourceFile, cleanupWeakParseCacheEntry, weakParseCacheCleanup{
+			cache: weak.Make(c),
+			key:   key,
+			entry: wp,
+		})
 	} else if sourceFile != nil {
 		actual, _ := c.m.LoadOrStore(key, sourceFile)
 		if winner, ok := actual.(*ast.SourceFile); ok {

@@ -3,14 +3,19 @@ package hostfs
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unicode/utf16"
+	"unsafe"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -1125,5 +1130,188 @@ func TestOverlayVFS_EmptyOverlaySkipsRealpath(t *testing.T) {
 	files[diskPath] = "export const x = 2;\n"
 	if got, ok := overlay.ReadFile(rootedFile); !ok || got != "export const x = 2;\n" {
 		t.Fatalf("ReadFile(%q) after live insert = (%q, %v), want virtual content", diskPath, got, ok)
+	}
+}
+
+func TestBOMTrackingDiskFSConcurrentShardedReadsAndInvalidation(t *testing.T) {
+	t.Parallel()
+
+	const fileCount = 256
+	type fileSpec struct {
+		path    tspath.RootedFilePath
+		raw     []byte
+		want    string
+		wantBOM bool
+	}
+	specs := make([]fileSpec, fileCount)
+	rawByRest := make(map[string][]byte, fileCount)
+	for i := range fileCount {
+		rest := fmt.Sprintf("repo/pkg-%02d/file-%03d.ts", i%16, i)
+		path := tspath.RootedFilePathFromAbsolute("/" + rest)
+		body := fmt.Sprintf("export const v = %d;\n", i)
+		var raw []byte
+		var wantBOM bool
+		switch i % 16 {
+		case 0:
+			raw = []byte(utils.BOM + body)
+			wantBOM = true
+		case 1:
+			raw = append([]byte{0xFF, 0xFE}, encodeTestUTF16(body, binary.LittleEndian)...)
+			wantBOM = true
+		case 2:
+			raw = append([]byte{0xFE, 0xFF}, encodeTestUTF16(body, binary.BigEndian)...)
+			wantBOM = true
+		default:
+			raw = []byte(body)
+			wantBOM = false
+		}
+		specs[i] = fileSpec{path: path, raw: raw, want: body, wantBOM: wantBOM}
+		rawByRest[rest] = raw
+	}
+
+	fallback := &countingBOMSource{
+		FS: osvfs.FS(),
+		fallbackFn: func(path string) (bool, error) {
+			return false, os.ErrNotExist
+		},
+	}
+	tracker := newBOMTrackingDiskFS(fallback, func(_ string, rest string) ([]byte, error) {
+		raw, ok := rawByRest[rest]
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return raw, nil
+	})
+
+	// Phase 1: parallel cold & repeated reads across all shards with zero
+	// fallback opens on every read file (both BOM and non-BOM).
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for round := range 4 {
+				for i := worker; i < fileCount; i += 16 {
+					spec := specs[(i+round*7)%fileCount]
+					text, ok := tracker.ReadFile(spec.path)
+					if !ok || text != spec.want {
+						t.Errorf("ReadFile(%q) = (%q, %v), want (%q, true)", spec.path, text, ok, spec.want)
+						return
+					}
+					gotBOM, err := utils.ReadSourceBOM(tracker, spec.path.AsString())
+					if err != nil || gotBOM != spec.wantBOM {
+						t.Errorf("ReadSourceBOM(%q) = (%v, %v), want (%v, nil)", spec.path, gotBOM, err, spec.wantBOM)
+						return
+					}
+				}
+				// Missing file reads must not poison any shard.
+				if _, ok := tracker.ReadFile("/repo/missing-file.ts"); ok {
+					t.Error("ReadFile succeeded for missing file")
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if opens := fallback.calls.Load(); opens != 0 {
+		t.Fatalf("fallback opens after sharded ReadFile = %d, want 0", opens)
+	}
+
+	// Phase 2: concurrent reads racing with generation invalidation.
+	fallback.fallbackFn = func(path string) (bool, error) {
+		for _, spec := range specs {
+			if spec.path.AsString() == path {
+				return spec.wantBOM, nil
+			}
+		}
+		return false, nil
+	}
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for round := range 20 {
+				spec := specs[(worker*19+round)%fileCount]
+				if _, ok := tracker.ReadFile(spec.path); !ok {
+					t.Errorf("ReadFile(%q) failed", spec.path)
+					return
+				}
+				gotBOM, err := utils.ReadSourceBOM(tracker, spec.path.AsString())
+				if err != nil || gotBOM != spec.wantBOM {
+					t.Errorf("concurrent ReadSourceBOM(%q) = (%v, %v), want (%v, nil)", spec.path, gotBOM, err, spec.wantBOM)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 30 {
+			tracker.InvalidateSourceFS(false)
+			runtime.Gosched()
+		}
+	}()
+	wg.Wait()
+}
+
+func TestBOMTrackingDiskFSChangedBOMDoesNotRetainCallerBuffer(t *testing.T) {
+	path := writeTestFile(t, t.TempDir(), "app.ts", []byte("export {};"))
+	fs := NewDiskFSWithBOM()
+	readFromLargeBuffer := func() weak.Pointer[byte] {
+		backing := path + strings.Repeat(" ", (1<<20)-len(path))
+		if text, ok := fs.ReadFile(tspath.RootedFilePathFromAbsolute(backing[:len(path)])); !ok || text != "export {};" {
+			t.Fatalf("ReadFile(%q) = (%q, %v), want (%q, true)", path, text, ok, "export {};")
+		}
+		return weak.Make(unsafe.StringData(backing))
+	}
+	waitCollected := func(label string, ptr weak.Pointer[byte]) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for ptr.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s retained caller 1 MiB backing buffer while tracker is live", label)
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+	}
+
+	cold := readFromLargeBuffer()
+	waitCollected("cold read", cold)
+
+	unchanged := readFromLargeBuffer()
+	waitCollected("unchanged read", unchanged)
+
+	// External write adds a BOM within the same tracker generation.
+	if err := os.WriteFile(path, []byte(utils.BOM+"export {};"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changedToBOM := readFromLargeBuffer()
+	waitCollected("changed read (clean -> BOM)", changedToBOM)
+	if hasBOM, err := utils.ReadSourceBOM(fs, path); err != nil || !hasBOM {
+		t.Fatalf("ReadSourceBOM after adding BOM = (%v, %v), want (true, nil)", hasBOM, err)
+	}
+
+	// External write removes the BOM within the same tracker generation.
+	if err := os.WriteFile(path, []byte("export {};"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	changedToClean := readFromLargeBuffer()
+	waitCollected("changed read (BOM -> clean)", changedToClean)
+	if hasBOM, err := utils.ReadSourceBOM(fs, path); err != nil || hasBOM {
+		t.Fatalf("ReadSourceBOM after removing BOM = (%v, %v), want (false, nil)", hasBOM, err)
+	}
+
+	runtime.KeepAlive(fs)
+
+	// Unchanged-value fast path must stay zero-alloc.
+	var gen bomGeneration
+	gen.store(path, true)
+	if allocs := testing.AllocsPerRun(100, func() {
+		gen.store(path, true)
+	}); allocs != 0 {
+		t.Fatalf("unchanged bomGeneration.store allocated %v times per run, want 0", allocs)
 	}
 }

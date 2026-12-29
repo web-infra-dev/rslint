@@ -15,17 +15,38 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+type overlayDirEntries struct {
+	files       []string
+	directories []string
+}
+
+type overlaySnapshotIndex struct {
+	// dirEntries maps each normalized directory key (produced by
+	// overlayQueryDirKey / trimOverlayDirKey) to its deduplicated, sorted
+	// direct virtual children. Every ancestor directory of every virtual file
+	// has an entry here, so key presence also answers DirectoryExists in O(1).
+	dirEntries map[string]overlayDirEntries
+}
+
 type OverlayVFS struct {
 	fs           vfs.FS
 	VirtualFiles map[string]string
+	index        *overlaySnapshotIndex
 }
 
 var _ vfs.FS = (*OverlayVFS)(nil)
 
-// Snapshot pins the virtual entries for a reader's lifetime. The base owns
-// its own generation. Cloning the map shares the immutable strings.
+// Snapshot pins the virtual entries for a reader's lifetime and builds an
+// immutable directory index for O(1) DirectoryExists and GetAccessibleEntries
+// lookups. The base owns its own generation. Cloning the map shares the
+// immutable strings.
 func (f *OverlayVFS) Snapshot() *OverlayVFS {
-	return NewTypedOverlayVFS(f.fs, maps.Clone(f.VirtualFiles))
+	cloned := maps.Clone(f.VirtualFiles)
+	return &OverlayVFS{
+		fs:           f.fs,
+		VirtualFiles: cloned,
+		index:        buildOverlaySnapshotIndex(cloned),
+	}
 }
 
 func (f *OverlayVFS) NextSourceFS() vfs.FS {
@@ -82,6 +103,15 @@ func (vfs *OverlayVFS) ReadSourceBOM(path string) (bool, error) {
 }
 
 func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	if len(vfs.VirtualFiles) == 0 {
+		return vfs.fs.DirectoryExists(path)
+	}
+	if vfs.index != nil {
+		if _, ok := vfs.index.dirEntries[overlayQueryDirKey(path)]; ok {
+			return true
+		}
+		return vfs.fs.DirectoryExists(path)
+	}
 	normalizedPath := tspath.NormalizePath(path.AsString())
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
@@ -99,6 +129,19 @@ func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 
 func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (result vfs.Entries) {
 	result = vfs.fs.GetAccessibleEntries(path)
+	if len(vfs.VirtualFiles) == 0 {
+		return result
+	}
+	if vfs.index != nil {
+		entry, ok := vfs.index.dirEntries[overlayQueryDirKey(path)]
+		if !ok {
+			return result
+		}
+		cs := vfs.CaseSensitivity()
+		result.Files = mergeSortedOverlayEntries(result.Files, entry.files, cs)
+		result.Directories = mergeSortedOverlayEntries(result.Directories, entry.directories, cs)
+		return result
+	}
 	var files, directories collections.Set[string]
 
 	normalizedPath := tspath.NormalizePath(path.AsString())
@@ -126,6 +169,179 @@ func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (re
 	result.Files = mergeOverlayEntries(result.Files, files, vfs.CaseSensitivity())
 	result.Directories = mergeOverlayEntries(result.Directories, directories, vfs.CaseSensitivity())
 	return result
+}
+
+func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotIndex {
+	if len(virtualFiles) == 0 {
+		return nil
+	}
+	type dirBuilder struct {
+		files       []string
+		directories []string
+	}
+	builders := make(map[string]*dirBuilder)
+	for virtualFilePath := range virtualFiles {
+		canonical := NormalizeAbsoluteDrive(virtualFilePath)
+		idx := strings.LastIndexByte(canonical, '/')
+		if idx < 0 {
+			continue
+		}
+		dirKey := trimOverlayDirKey(canonical[:idx+1])
+		b, existed := builders[dirKey]
+		if !existed {
+			b = &dirBuilder{}
+			builders[dirKey] = b
+		}
+		b.files = append(b.files, canonical[idx+1:])
+		if existed {
+			continue
+		}
+		// Walk ancestor directories upward until reaching an already-indexed
+		// ancestor, whose own ancestor chain is already populated.
+		for idx > 0 {
+			parentIdx := strings.LastIndexByte(canonical[:idx], '/')
+			if parentIdx < 0 {
+				break
+			}
+			childDir := canonical[parentIdx+1 : idx]
+			parentKey := trimOverlayDirKey(canonical[:parentIdx+1])
+			parent, parentExisted := builders[parentKey]
+			if !parentExisted {
+				parent = &dirBuilder{}
+				builders[parentKey] = parent
+			}
+			parent.directories = append(parent.directories, childDir)
+			if parentExisted {
+				break
+			}
+			idx = parentIdx
+		}
+	}
+	dirEntries := make(map[string]overlayDirEntries, len(builders))
+	for dirKey, b := range builders {
+		if len(b.files) > 1 {
+			slices.Sort(b.files)
+			b.files = slices.Compact(b.files)
+		}
+		if len(b.directories) > 1 {
+			slices.Sort(b.directories)
+			b.directories = slices.Compact(b.directories)
+		}
+		dirEntries[dirKey] = overlayDirEntries{
+			files:       b.files,
+			directories: b.directories,
+		}
+	}
+	return &overlaySnapshotIndex{dirEntries: dirEntries}
+}
+
+// overlayQueryDirKey converts a queried directory path to the exact key stored
+// in overlaySnapshotIndex.dirEntries without allocating a trailing "/" on
+// already-normalized non-root paths.
+func overlayQueryDirKey(path tspath.RootedDirectoryPath) string {
+	normalizedPath := tspath.NormalizePath(path.AsString())
+	if normalizedPath == "" {
+		return "/"
+	}
+	if tspath.IsEncodedDynamicFileName(normalizedPath) {
+		// GetRootLength treats "^/~ts-uri~/<scheme>/" as a root but
+		// "^/~ts-uri~/<scheme>" as a child of "^/", so restore the
+		// slash-terminated form used when indexing virtual files.
+		normalizedPath = tspath.EnsureTrailingDirectorySeparator(normalizedPath)
+	}
+	return trimOverlayDirKey(NormalizeAbsoluteDrive(normalizedPath))
+}
+
+// trimOverlayDirKey is a one-to-one mapping on slash-terminated directory
+// prefixes: it drops a single trailing "/" when doing so cannot collide with a
+// tspath root ("/", "c:/", "//server/", "file:///c:/", "^/") or an
+// empty-segment double-slash prefix ("/dir//").
+func trimOverlayDirKey(p string) string {
+	n := len(p)
+	if n <= 1 || p[n-1] != '/' || p[n-2] == '/' {
+		return p
+	}
+	if n <= tspath.GetRootLength(p) {
+		return p
+	}
+	return p[:n-1]
+}
+
+// mergeSortedOverlayEntries merges immutable, sorted, deduplicated virtual
+// entries into base with exact parity to mergeOverlayEntries.
+func mergeSortedOverlayEntries(base []string, added []string, cs tspath.CaseSensitivity) []string {
+	if len(added) == 0 {
+		return base
+	}
+	if len(base) == 0 {
+		return slices.Clone(added)
+	}
+	var missing []string
+	if len(base) <= 16 || len(added) <= 4 {
+		for i, name := range added {
+			if !slices.Contains(base, name) {
+				if missing == nil {
+					missing = make([]string, 0, len(added)-i)
+				}
+				missing = append(missing, name)
+			}
+		}
+	} else {
+		baseSet := make(map[string]struct{}, len(base))
+		for _, name := range base {
+			baseSet[name] = struct{}{}
+		}
+		for i, name := range added {
+			if _, ok := baseSet[name]; !ok {
+				if missing == nil {
+					missing = make([]string, 0, len(added)-i)
+				}
+				missing = append(missing, name)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return base
+	}
+	// Keep the cached filesystem's shared backing array intact.
+	entries := append(slices.Clip(base), missing...)
+	if cs.IsCaseSensitive() {
+		slices.Sort(entries)
+		return entries
+	}
+	// Wildcard roots keep the first spelling of a path. Sort virtual aliases
+	// beside the disk spelling, after it, without folding the sort order of
+	// unrelated names (notably A.js and a.d.ts).
+	disk := make(map[string]string, len(base))
+	for _, name := range base {
+		disk[cs.Canonicalize(name)] = name
+	}
+	var missingSet map[string]struct{}
+	if len(missing) > 8 {
+		missingSet = make(map[string]struct{}, len(missing))
+		for _, name := range missing {
+			missingSet[name] = struct{}{}
+		}
+	}
+	sortName := func(name string) string {
+		var isAdded bool
+		if missingSet != nil {
+			_, isAdded = missingSet[name]
+		} else {
+			isAdded = slices.Contains(missing, name)
+		}
+		if isAdded {
+			if spelling, ok := disk[cs.Canonicalize(name)]; ok {
+				return spelling
+			}
+		}
+		return name
+	}
+	// missing preserves added's sorted order, so entries[len(base):] is sorted.
+	slices.SortStableFunc(entries, func(a, b string) int {
+		return strings.Compare(sortName(a), sortName(b))
+	})
+	return entries
 }
 
 // Overwriting a file must not add a second glob match. TypeScript uses
@@ -327,15 +543,15 @@ func NewOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) vfs.FS {
 
 func NewTypedOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) *OverlayVFS {
 	return &OverlayVFS{
-		baseFS,
-		virtualFiles,
+		fs:           baseFS,
+		VirtualFiles: virtualFiles,
 	}
 }
 func NewOverlayVFSForFile(filePath string, source string) vfs.FS {
 	virtualFiles := make(map[string]string, 1)
 	virtualFiles[filePath] = source
 	return &OverlayVFS{
-		bundled.WrapFS(osvfs.FS()),
-		virtualFiles,
+		fs:           bundled.WrapFS(osvfs.FS()),
+		VirtualFiles: virtualFiles,
 	}
 }

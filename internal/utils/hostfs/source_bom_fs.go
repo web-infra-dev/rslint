@@ -18,6 +18,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/zeebo/xxh3"
+	"golang.org/x/sys/cpu"
 )
 
 // diskReadSemaphore bounds concurrent raw disk reads to match osvfs's read
@@ -93,7 +95,7 @@ func NewCachedDiskFS() vfs.FS {
 // encoding byte order mark in the returned string without allocating a tracking
 // filesystem.
 func ReadDiskFileWithBOM(path string) (string, bool) {
-	_, rootName, rest := splitDiskPath(path)
+	_, rootName, rest, _ := splitDiskPath(path)
 	b, err := readDiskFileBytes(rootName, rest)
 	if err != nil {
 		return "", false
@@ -105,13 +107,74 @@ func ReadDiskFileWithBOM(path string) (string, bool) {
 	return contents, true
 }
 
+const bomShardCount = 64
+
+// bomGeneration holds one invalidation epoch of sharded BOM observations.
+// Swapping the generation pointer on writes/invalidations keeps concurrent
+// readers lock-free on epoch checks and prevents in-flight reads from an
+// earlier generation from contaminating a newer one.
+type bomGeneration struct {
+	shards [bomShardCount]bomShard
+}
+
+type bomShard struct {
+	mu           sync.RWMutex
+	hasBOMByPath map[string]bool
+	_            cpu.CacheLinePad
+}
+
+func bomShardIndex(key string) uint64 {
+	return xxh3.HashString(key) & (bomShardCount - 1)
+}
+
+func (g *bomGeneration) load(key string) (bool, bool) {
+	shard := &g.shards[bomShardIndex(key)]
+	shard.mu.RLock()
+	hasBOM, ok := shard.hasBOMByPath[key]
+	shard.mu.RUnlock()
+	return hasBOM, ok
+}
+
+func (g *bomGeneration) store(key string, hasBOM bool) {
+	shard := &g.shards[bomShardIndex(key)]
+	shard.mu.RLock()
+	if existing, ok := shard.hasBOMByPath[key]; ok && existing == hasBOM {
+		shard.mu.RUnlock()
+		return
+	}
+	shard.mu.RUnlock()
+
+	shard.mu.Lock()
+	if shard.hasBOMByPath == nil {
+		shard.hasBOMByPath = make(map[string]bool)
+	}
+	if existing, ok := shard.hasBOMByPath[key]; !ok || existing != hasBOM {
+		// Clone on both insert and flag update: Go map assignment may replace
+		// the stored key header with the caller's slice and pin its backing buffer.
+		shard.hasBOMByPath[strings.Clone(key)] = hasBOM
+	}
+	shard.mu.Unlock()
+}
+
+func (g *bomGeneration) delete(key string) {
+	shard := &g.shards[bomShardIndex(key)]
+	shard.mu.RLock()
+	_, exists := shard.hasBOMByPath[key]
+	shard.mu.RUnlock()
+	if !exists {
+		return
+	}
+
+	shard.mu.Lock()
+	delete(shard.hasBOMByPath, key)
+	shard.mu.Unlock()
+}
+
 type bomTrackingDiskFS struct {
 	vfs.FS
 	readRaw func(rootName string, rest string) ([]byte, error)
 
-	mu           sync.RWMutex
-	epoch        uint64
-	hasBOMByPath map[string]bool
+	gen atomic.Pointer[bomGeneration]
 }
 
 var (
@@ -130,25 +193,25 @@ func newBOMTrackingDiskFS(
 }
 
 func (f *bomTrackingDiskFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
-	normalized, rootName, rest := splitDiskPath(path.AsString())
+	normalized, rootName, rest, rootLen := splitDiskPath(path.AsString())
 
-	startEpoch := f.currentEpoch()
+	gen := f.ensureGen()
 	b, err := f.readBytes(rootName, rest)
-	key := f.pathKey(normalized)
+	key := normalizedPathKey(normalized, rootLen)
 	if err != nil {
 		// Drop any previously recorded BOM if a subsequent read fails within
 		// the same generation, and do not cache failures so fallback
 		// ReadSourceBOM preserves real errors.
-		f.mu.Lock()
-		if f.epoch == startEpoch {
-			delete(f.hasBOMByPath, key)
+		if gen != nil && f.gen.Load() == gen {
+			gen.delete(key)
 		}
-		f.mu.Unlock()
 		return "", false
 	}
 
 	contents, hasBOM := decodeSourceBytes(b)
-	f.storeBOM(startEpoch, key, hasBOM)
+	if gen != nil && f.gen.Load() == gen {
+		gen.store(key, hasBOM)
+	}
 	return contents, true
 }
 
@@ -163,8 +226,10 @@ func (f *bomTrackingDiskFS) InvalidateSourceFS(timestampsOnly bool) {
 }
 
 func (f *bomTrackingDiskFS) ReadSourceBOM(path string) (bool, error) {
-	if hasBOM, ok := f.loadBOM(f.pathKey(path)); ok {
-		return hasBOM, nil
+	if gen := f.gen.Load(); gen != nil {
+		if hasBOM, ok := gen.load(f.pathKey(path)); ok {
+			return hasBOM, nil
+		}
 	}
 	return utils.ReadSourceBOM(f.FS, path)
 }
@@ -198,15 +263,23 @@ func (f *bomTrackingDiskFS) readBytes(rootName string, rest string) ([]byte, err
 	return readDiskFileBytes(rootName, rest)
 }
 
-func splitDiskPath(path string) (normalized string, rootName string, rest string) {
+func splitDiskPath(path string) (normalized string, rootName string, rest string, rootLen int) {
 	normalized = tspath.NormalizePath(path)
-	rootLen := diskRootLength(normalized)
+	rootLen = diskRootLength(normalized)
 	rootName = normalized[:rootLen]
 	rest = tspath.RemoveTrailingDirectorySeparator(normalized[rootLen:])
 	if rest == "" {
 		rest = "."
 	}
-	return normalized, rootName, rest
+	return normalized, rootName, rest, rootLen
+}
+
+func normalizedPathKey(normalized string, rootLen int) string {
+	p := NormalizeAbsoluteDrive(normalized)
+	if len(p) > rootLen {
+		p = tspath.RemoveTrailingDirectorySeparator(p)
+	}
+	return p
 }
 
 func readDiskFileBytes(rootName string, rest string) ([]byte, error) {
@@ -229,36 +302,19 @@ func (f *bomTrackingDiskFS) pathKey(path string) string {
 	return p
 }
 
-func (f *bomTrackingDiskFS) currentEpoch() uint64 {
-	f.mu.RLock()
-	epoch := f.epoch
-	f.mu.RUnlock()
-	return epoch
+func (f *bomTrackingDiskFS) ensureGen() *bomGeneration {
+	if gen := f.gen.Load(); gen != nil {
+		return gen
+	}
+	candidate := new(bomGeneration)
+	if f.gen.CompareAndSwap(nil, candidate) {
+		return candidate
+	}
+	return f.gen.Load()
 }
 
 func (f *bomTrackingDiskFS) invalidate() {
-	f.mu.Lock()
-	f.epoch++
-	f.hasBOMByPath = nil
-	f.mu.Unlock()
-}
-
-func (f *bomTrackingDiskFS) loadBOM(key string) (bool, bool) {
-	f.mu.RLock()
-	hasBOM, ok := f.hasBOMByPath[key]
-	f.mu.RUnlock()
-	return hasBOM, ok
-}
-
-func (f *bomTrackingDiskFS) storeBOM(startEpoch uint64, key string, hasBOM bool) {
-	f.mu.Lock()
-	if f.epoch == startEpoch {
-		if f.hasBOMByPath == nil {
-			f.hasBOMByPath = make(map[string]bool)
-		}
-		f.hasBOMByPath[strings.Clone(key)] = hasBOM
-	}
-	f.mu.Unlock()
+	f.gen.Store(nil)
 }
 
 // diskRootLength matches typescript-go/tsc/internal/vfs/internal.RootLength.
