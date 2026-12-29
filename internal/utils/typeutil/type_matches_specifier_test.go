@@ -789,41 +789,39 @@ func TestFileGlobCacheHitsAndBoundedCapacity(t *testing.T) {
 	combinatorialMatcher := cache.get(combinatorial)
 	assert.Equal(t, combinatorialMatcher.Match("generated/2026/task.ts"), true)
 	assert.Equal(t, combinatorialMatcher.Match("generated/other/task.ts"), false)
-	cache.mu.RLock()
-	_, combinatorialCached := cache.entries[combinatorial]
-	cache.mu.RUnlock()
+	_, combinatorialCached := cache.rotating().Peek(combinatorial)
 	assert.Assert(t, !combinatorialCached, "expected combinatorial brace expansion not to be retained in cache")
 
 	// Patterns exceeding the compiled-part cap (even with few expansion rows) are not retained.
 	manyParts := strings.Repeat("a/", maxCachedFileGlobParts/2+1) + "{x,y}"
 	manyPartsMatcher := cache.get(manyParts)
 	assert.Equal(t, manyPartsMatcher.Match(strings.Repeat("a/", maxCachedFileGlobParts/2+1)+"x"), true)
-	cache.mu.RLock()
-	_, manyPartsCached := cache.entries[manyParts]
-	cache.mu.RUnlock()
+	_, manyPartsCached := cache.rotating().Peek(manyParts)
 	assert.Assert(t, !manyPartsCached, "expected pattern exceeding compiled part cap not to be retained in cache")
 
 	// Patterns larger than maxCachedFileGlobBytes still compile and match, but are not retained.
 	oversized := strings.Repeat("a/", maxCachedFileGlobBytes/2+1) + "*.ts"
 	oversizedMatcher := cache.get(oversized)
 	assert.Equal(t, oversizedMatcher.Match(strings.Repeat("a/", maxCachedFileGlobBytes/2+1)+"x.ts"), true)
-	cache.mu.RLock()
-	_, oversizedCached := cache.entries[oversized]
-	cache.mu.RUnlock()
+	_, oversizedCached := cache.rotating().Peek(oversized)
 	assert.Assert(t, !oversizedCached, "expected oversized pattern not to be retained in cache")
 
-	// Filling past capacity must keep len(entries) bounded at fileGlobCacheCapacity.
-	for i := range fileGlobCacheCapacity + 50 {
+	// Filling past two generations must keep Len bounded at <= 2*fileGlobCacheMaxPerGen,
+	// evict cold patterns, and retain frequently promoted hot patterns.
+	for i := range fileGlobCacheMaxPerGen*2 + 50 {
 		pattern := fmt.Sprintf("**/pkg-%d/*.ts", i)
 		m := cache.get(pattern)
 		assert.Equal(t, m.Match(fmt.Sprintf("/repo/pkg-%d/a.ts", i)), true)
+		if i%128 == 0 {
+			assert.Assert(t, cache.get("**/*.{ts,tsx}") == smallBraceFirst, "expected promoted hot pattern to survive rotation")
+		}
 	}
-	cache.mu.RLock()
-	size := len(cache.entries)
-	_, oldestStillPresent := cache.entries["**/src/*.ts"]
-	cache.mu.RUnlock()
-	assert.Equal(t, size, fileGlobCacheCapacity)
-	assert.Assert(t, !oldestStillPresent, "expected oldest pattern to be evicted once cache wraps")
+	size := cache.rotating().Len()
+	_, oldestStillPresent := cache.rotating().Peek("**/src/*.ts")
+	_, hotStillPresent := cache.rotating().Peek("**/*.{ts,tsx}")
+	assert.Assert(t, size <= 2*fileGlobCacheMaxPerGen, "expected cache size %d <= %d", size, 2*fileGlobCacheMaxPerGen)
+	assert.Assert(t, !oldestStillPresent, "expected cold untouched pattern to be evicted after two rotations")
+	assert.Assert(t, hotStillPresent, "expected promoted hot pattern to remain cached")
 }
 
 func TestPackageMatcher(t *testing.T) {

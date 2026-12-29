@@ -39,17 +39,17 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 		return lsproto.CodeActionResponse{}, err
 	}
 
-	snapshot := s.documentLintSnapshot(uri)
-	if snapshot.unavailable || snapshot.resolvedConfig.GloballyIgnored {
-		return lsproto.CodeActionResponse{CommandOrCodeActionArray: &[]lsproto.CommandOrCodeAction{}}, nil
-	}
-
-	// Get stored diagnostics for this document
-	ruleDiagnostics, exists := s.diagnostics[uri]
-	if !exists {
+	// Fast path: cursor moves on clean files have no quick-fix diagnostics, so
+	// skip config/filesystem snapshot work completely.
+	ruleDiagnostics := s.diagnostics[uri]
+	if len(ruleDiagnostics) == 0 {
 		return lsproto.CodeActionResponse{
 			CommandOrCodeActionArray: &[]lsproto.CommandOrCodeAction{},
 		}, nil
+	}
+
+	if s.isDocumentCodeActionSuppressed(uri) {
+		return lsproto.CodeActionResponse{CommandOrCodeActionArray: &[]lsproto.CommandOrCodeAction{}}, nil
 	}
 
 	var codeActions []lsproto.CommandOrCodeAction
@@ -64,8 +64,10 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 		}
 
 		if rangesOverlap(diagRange, params.Range) {
+			lspDiagnostic := convertRuleDiagnosticToLSPWithRange(ruleDiag, diagRange)
+
 			// Add code action for fixes
-			codeAction := createCodeActionFromRuleDiagnostic(ruleDiag, uri, editorHasBOM)
+			codeAction := createCodeActionFromRuleDiagnostic(ruleDiag, uri, editorHasBOM, lspDiagnostic)
 			if codeAction != nil {
 				codeActions = append(codeActions, lsproto.CommandOrCodeAction{
 					Command:    nil,
@@ -73,13 +75,13 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 				})
 			}
 			// add extract disable rule actions
-			disableActions := createDisableRuleActions(ruleDiag, uri, editorHasBOM)
+			disableActions := createDisableRuleActions(ruleDiag, uri, lspDiagnostic)
 			codeActions = append(codeActions, disableActions...)
 
 			// Add code actions for suggestions
 			if ruleDiag.Suggestions != nil {
 				for _, suggestion := range *ruleDiag.Suggestions {
-					suggestionAction := createCodeActionFromSuggestion(ruleDiag, suggestion, uri, editorHasBOM)
+					suggestionAction := createCodeActionFromSuggestion(ruleDiag, suggestion, uri, editorHasBOM, lspDiagnostic)
 					if suggestionAction != nil {
 						codeActions = append(codeActions, lsproto.CommandOrCodeAction{
 							Command:    nil,
@@ -94,6 +96,25 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 	return lsproto.CodeActionResponse{
 		CommandOrCodeActionArray: &codeActions,
 	}, nil
+}
+
+// isDocumentCodeActionSuppressed reports whether quick-fix code actions for
+// uri must be suppressed because the document's owning configuration is
+// unavailable (such as a broken config or uncovered moved alias) or
+// globally ignored. Unlike documentLintSnapshot, it skips workspace-boundary
+// discovery and tsconfig glob resolution because quick-fix dispatch consumes
+// cached diagnostics and never constructs a Program.
+func (s *Server) isDocumentCodeActionSuppressed(uri lsproto.DocumentUri) bool {
+	target := lspTargetIdentity(uriToPath(uri), s.fs)
+	selection := s.selectDocumentConfig(target)
+	if selection.unavailable || selection.resolved.GloballyIgnored {
+		return true
+	}
+	if selection.configKey != "" {
+		_, unavailable := s.jsUnavailableConfigs[selection.configKey]
+		return unavailable
+	}
+	return false
 }
 
 // isFixAllRequest returns true if the code action context requests source.fixAll actions.
@@ -271,7 +292,7 @@ func rangesOverlap(a, b lsproto.Range) bool {
 }
 
 // Helper function to create a code action from a rule diagnostic
-func createCodeActionFromRuleDiagnostic(ruleDiag rule.RuleDiagnostic, uri lsproto.DocumentUri, editorHasBOM bool) *lsproto.CodeAction {
+func createCodeActionFromRuleDiagnostic(ruleDiag rule.RuleDiagnostic, uri lsproto.DocumentUri, editorHasBOM bool, lspDiagnostic *lsproto.Diagnostic) *lsproto.CodeAction {
 	fixes := ruleDiag.Fixes()
 	if len(fixes) == 0 {
 		return nil
@@ -294,13 +315,13 @@ func createCodeActionFromRuleDiagnostic(ruleDiag rule.RuleDiagnostic, uri lsprot
 		Title:       "Fix: " + ruleDiag.Message.Description,
 		Kind:        ptrTo(lsproto.CodeActionKind("quickfix")),
 		Edit:        workspaceEdit,
-		Diagnostics: &[]*lsproto.Diagnostic{convertRuleDiagnosticToLSP(ruleDiag, editorHasBOM)},
+		Diagnostics: &[]*lsproto.Diagnostic{lspDiagnostic},
 		IsPreferred: ptrTo(true), // Mark auto-fixes as preferred
 	}
 }
 
 // Helper function to create a code action from a rule suggestion
-func createCodeActionFromSuggestion(ruleDiag rule.RuleDiagnostic, suggestion rule.RuleSuggestion, uri lsproto.DocumentUri, editorHasBOM bool) *lsproto.CodeAction {
+func createCodeActionFromSuggestion(ruleDiag rule.RuleDiagnostic, suggestion rule.RuleSuggestion, uri lsproto.DocumentUri, editorHasBOM bool, lspDiagnostic *lsproto.Diagnostic) *lsproto.CodeAction {
 	fixes := suggestion.Fixes()
 	if len(fixes) == 0 {
 		return nil
@@ -323,19 +344,17 @@ func createCodeActionFromSuggestion(ruleDiag rule.RuleDiagnostic, suggestion rul
 		Title:       "Suggestion: " + suggestion.Message.Description,
 		Kind:        ptrTo(lsproto.CodeActionKind("quickfix")),
 		Edit:        workspaceEdit,
-		Diagnostics: &[]*lsproto.Diagnostic{convertRuleDiagnosticToLSP(ruleDiag, editorHasBOM)},
+		Diagnostics: &[]*lsproto.Diagnostic{lspDiagnostic},
 		IsPreferred: ptrTo(false), // Mark suggestions as not preferred
 	}
 }
 
 // Helper function to create disable rule actions for diagnostics without fixes
-func createDisableRuleActions(ruleDiag rule.RuleDiagnostic, uri lsproto.DocumentUri, editorHasBOM bool) []lsproto.CommandOrCodeAction {
+func createDisableRuleActions(ruleDiag rule.RuleDiagnostic, uri lsproto.DocumentUri, lspDiagnostic *lsproto.Diagnostic) []lsproto.CommandOrCodeAction {
 	if ruleDiag.Origin == rule.DiagnosticOriginTypeScript {
 		return nil
 	}
 	var actions []lsproto.CommandOrCodeAction
-
-	lspDiagnostic := convertRuleDiagnosticToLSP(ruleDiag, editorHasBOM)
 
 	// Action 1: Disable rule for this line
 	disableLineAction := createDisableRuleForLineAction(ruleDiag, uri, lspDiagnostic)

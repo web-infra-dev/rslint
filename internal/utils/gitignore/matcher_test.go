@@ -390,8 +390,8 @@ func TestMatcherAllowRelativePaths(t *testing.T) {
 }
 
 func TestMatcherCacheConcurrentAndBounded(t *testing.T) {
-	// Exercise cache eviction beyond capacity and concurrent lookups under -race.
-	patterns := make([]string, compiledPatternCacheCapacity+32)
+	// Exercise two-generation cache rotation beyond capacity and concurrent lookups under -race.
+	patterns := make([]string, compiledPatternCacheMaxPerGen*2+32)
 	for i := range patterns {
 		patterns[i] = "pkg-" + string(rune('a'+i%26)) + "/" + strings.Repeat("x", i%7+1) + "/**"
 	}
@@ -407,6 +407,9 @@ func TestMatcherCacheConcurrentAndBounded(t *testing.T) {
 	}
 	for range 8 {
 		<-done
+	}
+	if n := patternCache.Len(); n > 2*compiledPatternCacheMaxPerGen {
+		t.Fatalf("patternCache.Len() = %d, exceeds 2*maxPerGen (%d)", n, 2*compiledPatternCacheMaxPerGen)
 	}
 }
 

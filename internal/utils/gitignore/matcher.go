@@ -2,8 +2,8 @@ package gitignore
 
 import (
 	"strings"
-	"sync"
 
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
 
@@ -58,11 +58,11 @@ type compiledPattern struct {
 	singlePart     minimatch3.Part
 }
 
-// Bound process-wide retention for long-lived API and LSP hosts, mirroring
-// ecmascript/regexp's pattern cache.
+// Bound process-wide retention for long-lived API and LSP hosts with a
+// two-generation rotating cache (up to 2*compiledPatternCacheMaxPerGen entries).
 const (
-	compiledPatternCacheCapacity = 256
-	maxCachedPatternBytes        = 4 << 10
+	compiledPatternCacheMaxPerGen = 1024
+	maxCachedPatternBytes         = 4 << 10
 )
 
 type patternCacheKey struct {
@@ -78,16 +78,9 @@ type cachedPatternResult struct {
 	ok      bool
 }
 
-type compiledPatternCache struct {
-	mu      sync.RWMutex
-	entries map[patternCacheKey]cachedPatternResult
-	order   [compiledPatternCacheCapacity]patternCacheKey
-	next    int
-}
+var patternCache = utils.NewRotatingCache[patternCacheKey, cachedPatternResult](compiledPatternCacheMaxPerGen)
 
-var patternCache compiledPatternCache
-
-func (c *compiledPatternCache) compile(raw string, baseDir string, opts Options) (compiledPattern, bool) {
+func compileCachedPattern(raw string, baseDir string, opts Options) (compiledPattern, bool) {
 	if len(raw)+len(baseDir) > maxCachedPatternBytes {
 		return compilePattern(raw, baseDir, opts)
 	}
@@ -98,10 +91,7 @@ func (c *compiledPatternCache) compile(raw string, baseDir string, opts Options)
 		allowRelativePaths:   opts.AllowRelativePaths,
 		rejectMalformedClass: opts.RejectMalformedClass,
 	}
-	c.mu.RLock()
-	result, ok := c.entries[key]
-	c.mu.RUnlock()
-	if ok {
+	if result, ok := patternCache.Get(key); ok {
 		return result.pattern, result.ok
 	}
 
@@ -114,21 +104,8 @@ func (c *compiledPatternCache) compile(raw string, baseDir string, opts Options)
 	}
 	pattern, valid := compilePattern(clonedKey.pattern, clonedKey.baseDir, opts)
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if result, ok = c.entries[clonedKey]; ok {
-		return result.pattern, result.ok
-	}
-	if c.entries == nil {
-		c.entries = make(map[patternCacheKey]cachedPatternResult, compiledPatternCacheCapacity)
-	}
-	if len(c.entries) == compiledPatternCacheCapacity {
-		delete(c.entries, c.order[c.next])
-	}
-	c.entries[clonedKey] = cachedPatternResult{pattern: pattern, ok: valid}
-	c.order[c.next] = clonedKey
-	c.next = (c.next + 1) % compiledPatternCacheCapacity
-	return pattern, valid
+	result, _ := patternCache.LoadOrStore(clonedKey, cachedPatternResult{pattern: pattern, ok: valid})
+	return result.pattern, result.ok
 }
 
 // NewMatcher accepts a list of individual patterns. An embedded newline stays
@@ -153,7 +130,7 @@ func (matcher *Matcher) appendPatterns(patterns []string, baseDir string, opts O
 		matcher.patterns = make([]compiledPattern, 0, len(patterns))
 	}
 	for _, line := range patterns {
-		if compiled, ok := patternCache.compile(line, baseDir, opts); ok {
+		if compiled, ok := compileCachedPattern(line, baseDir, opts); ok {
 			matcher.patterns = append(matcher.patterns, compiled)
 		}
 	}

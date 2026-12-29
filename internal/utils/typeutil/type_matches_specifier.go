@@ -272,60 +272,56 @@ func (info *fileMatchProgramInfo) getCanonicalTypeRoots(p *program.Program) []st
 	return info.canonicalTypeRoots
 }
 
-// Bound process-wide retention for long-lived API and LSP hosts, mirroring
-// ecmascript/regexp and gitignore pattern caches. Patterns whose brace
-// expansions exceed the compiled limits still match normally, but are not
-// retained in the global cache.
+// Bound process-wide retention for long-lived API and LSP hosts with a
+// two-generation rotating cache (up to 2*fileGlobCacheMaxPerGen entries).
+// Patterns whose brace expansions exceed the compiled limits still match
+// normally, but are not retained in the global cache.
 const (
-	fileGlobCacheCapacity       = 256
+	fileGlobCacheMaxPerGen      = 512
 	maxCachedFileGlobBytes      = 4 << 10
 	maxCachedFileGlobExpansions = 64
 	maxCachedFileGlobParts      = 512
 )
 
 type fileGlobCache struct {
-	mu      sync.RWMutex
-	entries map[string]*minimatch3.Matcher
-	order   [fileGlobCacheCapacity]string
-	next    int
+	cache     *utils.RotatingCache[string, *minimatch3.Matcher]
+	initOnce  sync.Once
+	initCache *utils.RotatingCache[string, *minimatch3.Matcher]
 }
 
 // fileGlobMatchers caches compiled minimatch3 matchers keyed by pattern for
 // PreserveWhitespace: true (matching picomatch's literal whitespace behavior).
-var fileGlobMatchers fileGlobCache
+var fileGlobMatchers = fileGlobCache{
+	cache: utils.NewRotatingCache[string, *minimatch3.Matcher](fileGlobCacheMaxPerGen),
+}
+
+func (c *fileGlobCache) rotating() *utils.RotatingCache[string, *minimatch3.Matcher] {
+	if c.cache != nil {
+		return c.cache
+	}
+	c.initOnce.Do(func() {
+		c.initCache = utils.NewRotatingCache[string, *minimatch3.Matcher](fileGlobCacheMaxPerGen)
+	})
+	return c.initCache
+}
 
 func (c *fileGlobCache) get(pattern string) *minimatch3.Matcher {
 	if len(pattern) > maxCachedFileGlobBytes {
 		return minimatch3.New(pattern, minimatch3.Options{PreserveWhitespace: true})
 	}
-	c.mu.RLock()
-	matcher, ok := c.entries[pattern]
-	c.mu.RUnlock()
-	if ok {
+	cache := c.rotating()
+	if matcher, ok := cache.Get(pattern); ok {
 		return matcher
 	}
 
 	cloned := strings.Clone(pattern)
-	matcher = minimatch3.New(cloned, minimatch3.Options{PreserveWhitespace: true})
+	matcher := minimatch3.New(cloned, minimatch3.Options{PreserveWhitespace: true})
 	if matcher.ExpansionCount() > maxCachedFileGlobExpansions || matcher.CompiledPartCount() > maxCachedFileGlobParts {
 		return matcher
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if existing, ok := c.entries[cloned]; ok {
-		return existing
-	}
-	if c.entries == nil {
-		c.entries = make(map[string]*minimatch3.Matcher, fileGlobCacheCapacity)
-	}
-	if len(c.entries) == fileGlobCacheCapacity {
-		delete(c.entries, c.order[c.next])
-	}
-	c.entries[cloned] = matcher
-	c.order[c.next] = cloned
-	c.next = (c.next + 1) % fileGlobCacheCapacity
-	return matcher
+	actual, _ := cache.LoadOrStore(cloned, matcher)
+	return actual
 }
 
 func fileGlobMatcher(pattern string) *minimatch3.Matcher {

@@ -1575,3 +1575,50 @@ func TestWeakParseCacheCleanupEvictsDeadEntriesAndDoesNotPinCache(t *testing.T) 
 		wg.Wait()
 	})
 }
+
+func TestParseCacheRetainOnlyKeepingBundled(t *testing.T) {
+	libPath := tspath.CombinePaths(bundled.LibPath().AsString(), "lib.es5.d.ts")
+	if !bundled.IsBundled(libPath) {
+		t.Fatalf("expected %q to be a bundled lib path", libPath)
+	}
+
+	const userAText = "export const a = 1;\n"
+	const userBText = "export const b = 2;\n"
+	baseFS := bundled.WrapFS(newMemoryReadFS(map[string]string{
+		"/virtual/a.ts": userAText,
+		"/virtual/b.ts": userBText,
+	}))
+	cache := NewParseCache()
+	host := WithASTCache(CreateCompilerHost("/", baseFS), cache)
+
+	libOpts := testParseOpts(libPath, ast.ExternalModuleIndicatorOptions{})
+	userAOpts := testParseOpts("/virtual/a.ts", ast.ExternalModuleIndicatorOptions{})
+	userBOpts := testParseOpts("/virtual/b.ts", ast.ExternalModuleIndicatorOptions{})
+
+	libSF := host.GetSourceFile(libOpts)
+	userASF := host.GetSourceFile(userAOpts)
+	userBSF := host.GetSourceFile(userBOpts)
+	if libSF == nil || userASF == nil || userBSF == nil {
+		t.Fatalf("unexpected nil SourceFile: lib=%v a=%v b=%v", libSF, userASF, userBSF)
+	}
+
+	// RetainOnlyKeepingBundled(nil) evicts all non-bundled ASTs while keeping
+	// bundled default-library ASTs strongly cached.
+	cache.RetainOnlyKeepingBundled(nil)
+
+	if again := host.GetSourceFile(libOpts); again != libSF {
+		t.Fatal("RetainOnlyKeepingBundled(nil) evicted bundled lib AST")
+	}
+	if againA := host.GetSourceFile(userAOpts); againA == userASF {
+		t.Fatal("RetainOnlyKeepingBundled(nil) failed to evict unreferenced user a.ts AST")
+	}
+	if againB := host.GetSourceFile(userBOpts); againB == userBSF {
+		t.Fatal("RetainOnlyKeepingBundled(nil) failed to evict unreferenced user b.ts AST")
+	}
+
+	// Standard RetainOnly(nil) still clears bundled entries too.
+	cache.RetainOnly(nil)
+	if afterFullClear := host.GetSourceFile(libOpts); afterFullClear == libSF {
+		t.Fatal("RetainOnly(nil) unexpectedly kept bundled lib AST")
+	}
+}

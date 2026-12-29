@@ -311,7 +311,26 @@ func (c *ParseCache) RetainOnly(programs []*compiler.Program) {
 			live[sf] = struct{}{}
 		}
 	}
-	c.retainLiveSet(live)
+	c.retainLiveSet(live, false)
+}
+
+// RetainOnlyKeepingBundled evicts every non-bundled entry whose SourceFile is
+// absent from programs while keeping immutable bundled default-library ASTs
+// (lib.*.d.ts) warm across LSP Program invalidations and evictions.
+func (c *ParseCache) RetainOnlyKeepingBundled(programs []*compiler.Program) {
+	if c == nil {
+		return
+	}
+	live := make(map[*ast.SourceFile]struct{})
+	for _, p := range programs {
+		if p == nil {
+			continue
+		}
+		for _, sf := range p.GetSourceFiles() {
+			live[sf] = struct{}{}
+		}
+	}
+	c.retainLiveSet(live, true)
 }
 
 // RetainOnlyFileGroups evicts every entry whose SourceFile is absent from all
@@ -335,12 +354,15 @@ func (c *ParseCache) RetainOnlyFileGroups(groups [][]*ast.SourceFile) {
 			}
 		}
 	}
-	c.retainLiveSet(live)
+	c.retainLiveSet(live, false)
 }
 
-func (c *ParseCache) retainLiveSet(live map[*ast.SourceFile]struct{}) {
+func (c *ParseCache) retainLiveSet(live map[*ast.SourceFile]struct{}, keepBundled bool) {
 	c.m.Range(func(k, v any) bool {
 		sourceFile := cachedSourceFile(v)
+		if keepBundled && sourceFile != nil && bundled.IsBundled(sourceFile.FileName().AsString()) {
+			return true
+		}
 		if _, ok := live[sourceFile]; !ok {
 			c.m.CompareAndDelete(k, v)
 		}

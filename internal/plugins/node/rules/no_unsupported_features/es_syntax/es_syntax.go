@@ -7,7 +7,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -394,22 +393,16 @@ type syntaxPlanCacheKey struct {
 	ignoresKey string
 }
 
-const maxCachedSyntaxPlans = 64
+const maxCachedSyntaxPlansPerGen = 64
 
-var (
-	syntaxPlanCacheMu sync.RWMutex
-	syntaxPlanCache   = make(map[syntaxPlanCacheKey]*esSyntaxPlan)
-)
+var syntaxPlanCache = utils.NewRotatingCache[syntaxPlanCacheKey, *esSyntaxPlan](maxCachedSyntaxPlansPerGen)
 
 func getSyntaxPlan(version npmsemver.Range, ignores []any) *esSyntaxPlan {
 	key := syntaxPlanCacheKey{
 		versionRaw: version.Raw(),
 		ignoresKey: nodeutil.NormalizeIgnoreKey(ignores),
 	}
-	syntaxPlanCacheMu.RLock()
-	cached := syntaxPlanCache[key]
-	syntaxPlanCacheMu.RUnlock()
-	if cached != nil {
+	if cached, ok := syntaxPlanCache.Get(key); ok {
 		return cached
 	}
 	var ignored map[string]struct{}
@@ -417,16 +410,9 @@ func getSyntaxPlan(version npmsemver.Range, ignores []any) *esSyntaxPlan {
 		ignored = nodeutil.IgnoreSet(ignores)
 	}
 	plan := compileSyntaxPlan(version, ignored)
-	syntaxPlanCacheMu.Lock()
-	if existing := syntaxPlanCache[key]; existing != nil {
-		syntaxPlanCacheMu.Unlock()
-		return existing
-	}
-	if len(syntaxPlanCache) < maxCachedSyntaxPlans {
-		syntaxPlanCache[key] = plan
-	}
-	syntaxPlanCacheMu.Unlock()
-	return plan
+	key.versionRaw = strings.Clone(key.versionRaw)
+	actual, _ := syntaxPlanCache.LoadOrStore(key, plan)
+	return actual
 }
 
 func compileSyntaxPlan(version npmsemver.Range, ignored map[string]struct{}) *esSyntaxPlan {

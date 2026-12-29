@@ -6,7 +6,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
@@ -117,12 +116,9 @@ type builtinSpecCacheKey struct {
 	ignoresKey        string
 }
 
-const maxCachedBuiltinSpecs = 64
+const maxCachedBuiltinSpecsPerGen = 64
 
-var (
-	builtinSpecCacheMu sync.RWMutex
-	builtinSpecCache   = make(map[builtinSpecCacheKey]*compiledBuiltinSpecs)
-)
+var builtinSpecCache = utils.NewRotatingCache[builtinSpecCacheKey, *compiledBuiltinSpecs](maxCachedBuiltinSpecsPerGen)
 
 func getCompiledBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignores []any) *compiledBuiltinSpecs {
 	key := builtinSpecCacheKey{
@@ -130,10 +126,7 @@ func getCompiledBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ig
 		allowExperimental: allowExperimental,
 		ignoresKey:        nodeutil.NormalizeIgnoreKey(ignores),
 	}
-	builtinSpecCacheMu.RLock()
-	cached := builtinSpecCache[key]
-	builtinSpecCacheMu.RUnlock()
-	if cached != nil {
+	if cached, ok := builtinSpecCache.Get(key); ok {
 		return cached
 	}
 	var ignored map[string]struct{}
@@ -141,16 +134,9 @@ func getCompiledBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ig
 		ignored = nodeutil.IgnoreSet(ignores)
 	}
 	compiled := compileBuiltinSpecs(version, allowExperimental, ignored)
-	builtinSpecCacheMu.Lock()
-	if existing := builtinSpecCache[key]; existing != nil {
-		builtinSpecCacheMu.Unlock()
-		return existing
-	}
-	if len(builtinSpecCache) < maxCachedBuiltinSpecs {
-		builtinSpecCache[key] = compiled
-	}
-	builtinSpecCacheMu.Unlock()
-	return compiled
+	key.versionRaw = strings.Clone(key.versionRaw)
+	actual, _ := builtinSpecCache.LoadOrStore(key, compiled)
+	return actual
 }
 
 func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignored map[string]struct{}) *compiledBuiltinSpecs {
