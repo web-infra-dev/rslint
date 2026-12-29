@@ -593,6 +593,9 @@ fn slot_client_roundtrip_chunked_abort_rebind_and_eof() {
     let lease1 = inner.acquire_slot().unwrap();
     let client1 = RpcSlotClient::new(reg.id(), lease1.slot, lease1.epoch).unwrap();
 
+    // Deterministic signal sent once the server claims request 3 as IN_FLIGHT.
+    let (in_flight_tx, in_flight_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
     let srv = Arc::clone(&inner);
     let child_fd = child_sock.as_raw_fd();
     let server_thread = thread::spawn(move || {
@@ -688,7 +691,9 @@ fn slot_client_roundtrip_chunked_abort_rebind_and_eof() {
                         }
                     }
                 } else {
-                    // Wait for client abort_slot while in flight, then clear quarantine.
+                    // Signal aborter once request 3 is deterministically IN_FLIGHT,
+                    // then wait for client abort_slot and clear quarantine.
+                    in_flight_tx.send(()).unwrap();
                     while srv.slot_word(0, SLOT_STATE_OFF).load(Ordering::SeqCst) == STATE_IN_FLIGHT
                     {
                         thread::sleep(Duration::from_millis(1));
@@ -723,7 +728,9 @@ fn slot_client_roundtrip_chunked_abort_rebind_and_eof() {
     let dup_client = RpcSlotClient::new(reg.id(), lease1.slot, lease1.epoch).unwrap();
     let abort_inner = Arc::clone(&inner);
     let aborter = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(5));
+        in_flight_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server did not claim request 3 as IN_FLIGHT in time");
         let probe = b"x";
         let (dup_st, dup_reply) = dup_client.call_sync_raw(probe.as_ptr(), probe.len(), || false);
         assert_eq!(dup_st, JS_STATUS_FALLBACK);

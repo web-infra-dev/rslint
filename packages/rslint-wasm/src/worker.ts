@@ -25,14 +25,14 @@ const encoder = new TextEncoder();
 const EMPTY_CHUNK = new Uint8Array(0);
 
 function normalizeVfsPath(filePath: string): string {
-  if (!filePath.startsWith('/')) {
+  if (
+    filePath.startsWith('/') &&
+    !filePath.includes('//') &&
+    !filePath.includes('/.')
+  ) {
     return filePath;
   }
-  if (!filePath.includes('//') && !filePath.includes('/.')) {
-    return filePath.length > 1 && filePath.endsWith('/')
-      ? filePath.slice(0, -1)
-      : filePath;
-  }
+  const trailingSlash = filePath.length > 1 && filePath.endsWith('/');
   const parts = filePath.split('/');
   const resolved: string[] = [];
   for (const part of parts) {
@@ -43,7 +43,8 @@ function normalizeVfsPath(filePath: string): string {
       resolved.push(part);
     }
   }
-  return '/' + resolved.join('/');
+  const normalized = '/' + resolved.join('/');
+  return trailingSlash && normalized.length > 1 ? normalized + '/' : normalized;
 }
 
 /**

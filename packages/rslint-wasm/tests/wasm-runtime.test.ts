@@ -515,8 +515,9 @@ describe('rslint-wasm worker runtime', () => {
       'let a:any; a.b = 20',
     );
 
-    // Path alias write updates the normalized key so reverting via canonical
-    // path is not mistakenly skipped.
+    // Path alias writes (double slash, relative './', bare relative, and '..')
+    // resolve against '/' so reverting via the canonical absolute path is never
+    // skipped as a stale cache hit.
     await runtime.handleRequest(
       new MessageEvent('message', {
         data: {
@@ -545,7 +546,77 @@ describe('rslint-wasm worker runtime', () => {
       'export const v = 1;',
     );
 
+    const origProcessCwd = process.cwd;
+    process.cwd = () => '/';
+    try {
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 51,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 52,
+            kind: 'lint',
+            data: { fileContents: { './dep.ts': 'v2' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v2');
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 53,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
+
+      // Bare relative path (no './' prefix) and parent traversal share the same key.
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 54,
+            kind: 'lint',
+            data: { fileContents: { 'dep.ts': 'v3' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v3');
+      const writesBeforeDedup = writes.length;
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 55,
+            kind: 'lint',
+            data: { fileContents: { '/a/../dep.ts': 'v3' } },
+          },
+        }),
+      );
+      expect(writes).toHaveLength(writesBeforeDedup);
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 56,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
+    } finally {
+      process.cwd = origProcessCwd;
+    }
+
     // External unlink invalidates cache so identical content is restored.
+    const writesBeforeUnlink = writes.length;
     innerFs.unlinkSync('/extra.ts');
     expect(innerFs.existsSync('/extra.ts')).toBe(false);
     await runtime.handleRequest(
@@ -561,7 +632,7 @@ describe('rslint-wasm worker runtime', () => {
     expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
       'export const v = 1;',
     );
-    expect(writes).toHaveLength(5);
+    expect(writes).toHaveLength(writesBeforeUnlink + 1);
 
     // Volume reset invalidates cache so identical content is rewritten.
     innerFs.reset();
@@ -577,7 +648,7 @@ describe('rslint-wasm worker runtime', () => {
     expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
       'export const v = 1;',
     );
-    expect(writes).toHaveLength(6);
+    expect(writes).toHaveLength(writesBeforeUnlink + 2);
 
     // Re-init creates a fresh volume and resets the cache cleanly.
     await runtime.handleRequest(
