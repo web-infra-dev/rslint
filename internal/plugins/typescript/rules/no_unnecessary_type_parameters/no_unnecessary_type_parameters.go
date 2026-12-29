@@ -98,7 +98,7 @@ func checkNode(ctx rule.RuleContext, node *ast.Node, descriptor string) {
 			continue
 		}
 
-		if len(typeParams) == 1 || len(sym.Declarations()) > 1 {
+		if len(typeParams) == 1 || !hasSingleTypeParameterDecl(sym) {
 			if isTypeParameterRepeatedInAST(ctx, typeParamNode, node, sym) {
 				continue
 			}
@@ -1890,6 +1890,22 @@ func collectLegacyObjectSpreadSignatureUsages(tc *checker.Checker, node *ast.Nod
 	collectDeclaration(node)
 }
 
+func hasSingleTypeParameterDecl(sym *ast.Symbol) bool {
+	if sym == nil {
+		return false
+	}
+	count := 0
+	for _, decl := range sym.Declarations() {
+		if decl != nil && decl.Kind == ast.KindTypeParameter {
+			count++
+			if count > 1 {
+				return false
+			}
+		}
+	}
+	return count == 1
+}
+
 type astTypeParamCandidate struct {
 	decl  *ast.Node
 	count uint8
@@ -1932,7 +1948,7 @@ func collectRepeatedTypeParametersInAST(ctx rule.RuleContext, container *ast.Nod
 			continue
 		}
 		sym := tp.Symbol()
-		if sym == nil || len(sym.Declarations()) > 1 {
+		if !hasSingleTypeParameterDecl(sym) {
 			continue
 		}
 		if _, exists := symToIdx[sym]; exists {
