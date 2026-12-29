@@ -3,7 +3,11 @@ package forbid_dom_props
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -1833,5 +1837,23 @@ func TestForbidDomPropsSchema(t *testing.T) {
 	}}}
 	if err := ruleschema.Validate(ForbidDomPropsRule.Schema, valid); err != nil {
 		t.Errorf("expected disallowedValues to pass schema validation, got: %v", err)
+	}
+}
+
+func TestForbidDomPropsDefaultOptionsSkipZeroAllocs(t *testing.T) {
+	tsxFile := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/component.tsx", PathKey: "/component.tsx"},
+		`export const View = () => <div id="a" className="b" />;`,
+		core.ScriptKindTSX,
+	)
+	ctx := (rule.RuleContext{SourceFile: tsxFile}).WithFileCache(rule.NewFileCache())
+	if listeners := ForbidDomPropsRule.Run(ctx, nil); listeners != nil {
+		t.Fatalf("expected nil listeners for default options on JSX file, got %d", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = ForbidDomPropsRule.Run(ctx, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("ForbidDomPropsRule.Run with default options on JSX file allocated %.1f times/run, want 0", allocs)
 	}
 }

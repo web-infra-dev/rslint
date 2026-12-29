@@ -50,7 +50,7 @@ var NoUndefRule = rule.Rule{
 
 		listeners := rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
-				if !scope.IsReferenceIdentifier(node) || (!opts.checkTypeof && isTypeOfOperand(node)) {
+				if !scope.IsReferenceIdentifierInFile(ruleCtx.SourceFile, node) || (!opts.checkTypeof && isTypeOfOperand(node)) {
 					return
 				}
 				reportUndefinedReference(&ruleCtx, node, node.Text())

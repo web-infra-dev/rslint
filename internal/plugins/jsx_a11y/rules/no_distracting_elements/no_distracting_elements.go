@@ -80,8 +80,7 @@ var NoDistractingElementsRule = rule.Rule{
 		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
-		ruleCtx := ctx
-		opts := getOptions(ruleCtx, rawOptions)
+		opts := getOptions(ctx, rawOptions)
 
 		// Empty element list — rule is effectively disabled for this run.
 		// Skip listener registration to avoid `GetElementType` + an empty
@@ -95,6 +94,7 @@ var NoDistractingElementsRule = rule.Rule{
 			return nil
 		}
 
+		ruleCtx := ctx
 		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {

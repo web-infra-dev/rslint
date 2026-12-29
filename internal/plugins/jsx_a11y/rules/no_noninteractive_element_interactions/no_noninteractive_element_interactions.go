@@ -147,15 +147,15 @@ var NoNoninteractiveElementInteractionsRule = rule.Rule{
 		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
-		ruleCtx := ctx
-		opts := getOptions(ruleCtx, rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		handlerSet := &defaultInteractivePropsSet
 		if opts.HandlersProvided {
 			handlerSet = &opts.HandlerSet
 		}
 		if handlerSet.Len() == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		ruleCtx := ctx
 		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {

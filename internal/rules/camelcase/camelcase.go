@@ -728,7 +728,7 @@ func isRuntimeReference(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	if isJsxNamePart(node) {
 		// Keep direct, member, namespaced, attribute, and parser-specific
 		// opening/closing behavior in the shared scope-manager predicate.
-		return scope.IsReferenceIdentifier(node)
+		return scope.IsReferenceIdentifierInFile(sourceFile, node)
 	}
 	if utils.IsImportTypeSyntaxInFile(sourceFile, node) {
 		return false
@@ -740,7 +740,7 @@ func isRuntimeReference(sourceFile *ast.SourceFile, node *ast.Node) bool {
 		return isTypeQueryValueReference(node)
 	}
 	if ast.IsPartOfTypeNode(node) {
-		return scope.IsReferenceIdentifier(node)
+		return scope.IsReferenceIdentifierInFile(sourceFile, node)
 	}
 	return node != nil && !ast.IsPartOfTypeNode(node) && !utils.IsNonReferenceIdentifier(node)
 }

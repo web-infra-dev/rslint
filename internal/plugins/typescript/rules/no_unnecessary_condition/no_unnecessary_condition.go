@@ -1182,14 +1182,7 @@ func isAlwaysBooleanCondition(expr *ast.Node) bool {
 	case ast.KindDeleteExpression:
 		return true
 	case ast.KindBinaryExpression:
-		switch expr.AsBinaryExpression().OperatorToken.Kind {
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInstanceOfKeyword, ast.KindInKeyword:
-			return true
-		}
+		return utils.IsPureBooleanBinaryOperator(expr.AsBinaryExpression().OperatorToken.Kind)
 	}
 	return false
 }

@@ -286,8 +286,7 @@ var AnchorAmbiguousTextRule = rule.Rule{
 		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
-		ruleCtx := ctx
-		parsed := getParsedOptions(ruleCtx, rawOptions)
+		parsed := getParsedOptions(ctx, rawOptions)
 
 		// Empty wordlist — the lookup can never hit. Skip the per-element
 		// elementType call entirely. Matches upstream's behavior for the
@@ -297,6 +296,7 @@ var AnchorAmbiguousTextRule = rule.Rule{
 			return nil
 		}
 
+		ruleCtx := ctx
 		elementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(node *ast.Node) {

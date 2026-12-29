@@ -26,7 +26,7 @@ var NoNativeRule = rule.Rule{
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
-				if node.Text() != "Promise" || !scope.IsReferenceIdentifier(node) {
+				if node.Text() != "Promise" || !scope.IsReferenceIdentifierInFile(ruleCtx.SourceFile, node) {
 					return
 				}
 				meaning := scope.ESLintReferenceSpace(node).DeclarationMeaning()

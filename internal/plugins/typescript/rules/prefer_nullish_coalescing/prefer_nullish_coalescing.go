@@ -822,14 +822,7 @@ func isSyntacticallyNonNullable(container *ast.Node, expr *ast.Node) bool {
 	case ast.KindPrefixUnaryExpression:
 		return expr.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
 	case ast.KindBinaryExpression:
-		switch expr.AsBinaryExpression().OperatorToken.Kind {
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
-			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInstanceOfKeyword, ast.KindInKeyword:
-			return true
-		}
+		return utils.IsPureBooleanBinaryOperator(expr.AsBinaryExpression().OperatorToken.Kind)
 	case ast.KindObjectLiteralExpression:
 		props := expr.AsObjectLiteralExpression().Properties
 		if props != nil {

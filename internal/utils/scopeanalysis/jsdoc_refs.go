@@ -249,7 +249,7 @@ func (idx *JSDocBindingIndex) ensure() {
 					return false
 				}
 				if n.Kind == ast.KindIdentifier {
-					if !scope.IsReferenceIdentifier(n) {
+					if !scope.IsReferenceIdentifierInFile(file, n) {
 						return false
 					}
 					name := n.Text()

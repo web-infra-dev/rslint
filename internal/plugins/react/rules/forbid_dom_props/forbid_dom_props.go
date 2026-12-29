@@ -176,14 +176,14 @@ var ForbidDomPropsRule = rule.Rule{
 		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
-		ruleCtx := ctx
-		cfg := getOptions(ruleCtx, options)
+		cfg := getOptions(ctx, options)
 		// Empty config short-circuits the whole listener — matches the
 		// no-options / `forbid: []` path where upstream's Map iteration
 		// finds nothing.
 		if len(cfg.byProp) == 0 {
 			return nil
 		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
 				parent := reactutil.GetJsxParentElement(node)
