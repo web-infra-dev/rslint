@@ -69,9 +69,13 @@ var PreferRegexpTestRule = rule.Rule{
 				regexpType == typeOther || regexpType == typeString || regexpType == typeStringOrOther {
 				return
 			}
-			receiverCyclic := stringCyclic
+			receiverUnsafeFix := stringCyclic
 			if method == "exec" {
-				receiverCyclic = regexpCyclic
+				receiverUnsafeFix = regexpCyclic
+			} else if !receiverUnsafeFix && stringType == typeStringOrOther && ctx.TypeChecker != nil && !ast.IsSourceFileJS(ctx.SourceFile) {
+				if checkerKind, _ := types.checkerType(stringNode); checkerKind != typeString {
+					receiverUnsafeFix = true
+				}
 			}
 			buildFix := func() []rule.RuleFix {
 				var fixes []rule.RuleFix
@@ -96,7 +100,7 @@ var PreferRegexpTestRule = rule.Rule{
 			// Edit policy belongs to the rule. The evaluator only supplies a
 			// safe static RegExp value, without exposing its internal objects.
 			ctx.ReportNodeWithDeferredFixesAndSuggestions(report, message(id), func() []rule.RuleFix {
-				if length != nil || receiverCyclic || !canRemoveSearchTail(ctx, node, search) || !autofix.canFix(regexpNode, search != nil) {
+				if length != nil || receiverUnsafeFix || !canRemoveSearchTail(ctx, node, search) || !autofix.canFix(regexpNode, search != nil) {
 					return nil
 				}
 				return buildFix()
@@ -107,7 +111,7 @@ var PreferRegexpTestRule = rule.Rule{
 							return nil
 						}
 					}
-				} else if !canRemoveSearchTail(ctx, node, search) || (!receiverCyclic && autofix.canFix(regexpNode, search != nil)) {
+				} else if !canRemoveSearchTail(ctx, node, search) || (!receiverUnsafeFix && autofix.canFix(regexpNode, search != nil)) {
 					return nil
 				}
 				return []rule.RuleSuggestion{{Message: message("suggestion"), FixesArr: buildFix()}}

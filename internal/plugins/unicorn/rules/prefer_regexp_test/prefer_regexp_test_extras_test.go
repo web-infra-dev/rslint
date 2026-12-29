@@ -199,6 +199,7 @@ func TestPreferRegexpTestArtifactsFollowDemand(t *testing.T) {
 		{`const re = /x/; re.compile("x", "g"); if ("x".match(re)) {}`, `const re = /x/; re.compile("x", "g"); if (re.test("x")) {}`, false, true},
 		{`type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): boolean; } export function check(item: Matcher<any>) { if (item.match(/x/)) return true; return false; }`, `type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): boolean; } export function check(item: Matcher<any>) { if (/x/.test(item)) return true; return false; }`, false, true},
 		{`type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): RegExpMatchArray | null; } export function check(useString: boolean) { const item: string | Matcher<any> = useString ? "x" : { match: (re: RegExp) => "x".match(re) }; if (item.match(/x/)) return true; return false; }`, `type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): RegExpMatchArray | null; } export function check(useString: boolean) { const item: string | Matcher<any> = useString ? "x" : { match: (re: RegExp) => "x".match(re) }; if (/x/.test(item)) return true; return false; }`, false, true},
+		{`interface Matcher { match(re: RegExp): boolean; } export function check(flag: boolean, text: Uppercase<string>, obj: Matcher) { const item = flag ? text : obj; if (item.match(/X/)) return true; return false; }`, `interface Matcher { match(re: RegExp): boolean; } export function check(flag: boolean, text: Uppercase<string>, obj: Matcher) { const item = flag ? text : obj; if (/X/.test(item)) return true; return false; }`, false, true},
 		{`type Path = ` + "`/${string}`" + `; export function check(raw: unknown) { if ((raw as Path).match(/x/)) return true; return false; }`, `type Path = ` + "`/${string}`" + `; export function check(raw: unknown) { if ((/x/).test(raw as Path)) return true; return false; }`, true, false},
 		{`text.search(/x/) /* keep */ !== -1;`, `text.search(/x/) /* keep */ !== -1;`, false, false},
 	} {
@@ -721,6 +722,48 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 			Output:   []string{"export function check(text: Lowercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 2, Column: 7, EndLine: 2, EndColumn: 23, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		// Mixed conditional receivers (string-mapping + custom matcher) withhold unsafe autofix and offer a suggestion instead.
+		{
+			Code:     "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (item.match(/X/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 6, Column: 7, EndLine: 6, EndColumn: 22, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (/X/.test(item)) return true;\n  return false;\n}"}}},
+			},
+		},
+		{
+			Code:     "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  if ((flag ? text : obj).match(/X/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 5, Column: 7, EndLine: 5, EndColumn: 37, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  if ((/X/).test(flag ? text : obj)) return true;\n  return false;\n}"}}},
+			},
+		},
+		{
+			Code:     "interface Matcher {\n  search(re: RegExp): number;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (item.search(/X/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 6, Column: 7, EndLine: 6, EndColumn: 23, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "interface Matcher {\n  search(re: RegExp): number;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (/X/.test(item)) return true;\n  return false;\n}"}}},
+			},
+		},
+		// String-only conditionals and narrowed mixed conditionals still receive automatic fixes.
+		{
+			Code:     "export function check(flag: boolean, text1: Uppercase<string>, text2: string) {\n  const item = flag ? text1 : text2;\n  if (item.match(/X/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(flag: boolean, text1: Uppercase<string>, text2: string) {\n  const item = flag ? text1 : text2;\n  if (/X/.test(item)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 3, Column: 7, EndLine: 3, EndColumn: 22, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (typeof item === \"string\" && item.match(/X/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"interface Matcher {\n  match(re: RegExp): boolean;\n}\nexport function check(flag: boolean, text: Uppercase<string>, obj: Matcher) {\n  const item = flag ? text : obj;\n  if (typeof item === \"string\" && /X/.test(item)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 6, Column: 35, EndLine: 6, EndColumn: 50, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 			},
 		},
 		{

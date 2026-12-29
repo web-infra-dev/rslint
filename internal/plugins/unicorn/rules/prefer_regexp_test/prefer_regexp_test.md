@@ -59,9 +59,10 @@ re.compile('x', 'g');
 if ('x'.match(re)) {}
 ```
 
-Receivers whose type cannot be resolved due to a recursive type cycle also
-receive suggestions instead of automatic fixes so custom `match()` or
-`search()` methods are not silently replaced.
+Receivers whose type cannot be resolved due to a recursive type cycle, as well
+as mixed string-or-other receivers in typed TypeScript files that are not
+narrowed to `string` at the call site, receive suggestions instead of automatic
+fixes so custom `match()` or `search()` methods are not silently replaced.
 
 ## Original documentation
 
