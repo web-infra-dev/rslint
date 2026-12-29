@@ -4495,6 +4495,236 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			})
 		}
 	})
+
+	t.Run("full-program pool balances unbound ts-nocheck declaration checks across all checkers", func(t *testing.T) {
+		const dtsRoot = "/reclaimable-unbound-decl-checks"
+		dtsEntries := make(map[string]string, 64)
+		dtsNames := make([]string, 0, 64)
+		for i := range 64 {
+			name := tspath.ResolvePath(dtsRoot, fmt.Sprintf("mod_%02d.ts", i))
+			dtsNames = append(dtsNames, name)
+			dtsEntries[name] = "// @ts-nocheck\nexport const leak = (() => { class Hidden { private secret = 1; } return new Hidden(); })();\n"
+		}
+		dtsEntries[dtsNames[63]] = "export const ok = 1;\n"
+
+		dtsFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), dtsEntries)
+		dtsHost := hostfs.CreateCompilerHost(dtsRoot, dtsFS)
+		dtsOpts := &core.CompilerOptions{
+			Strict:       core.TSTrue,
+			Module:       core.ModuleKindESNext,
+			Target:       core.ScriptTargetES2022,
+			SkipLibCheck: core.TSTrue,
+			Declaration:  core.TSTrue,
+		}
+
+		baseDtsCfg := testParsedCommandLine(dtsOpts, dtsNames, dtsHost)
+		baseDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseDtsCfg, dtsHost, false, nil)
+		if err != nil {
+			t.Fatalf("baseline CreateProgram: %v", err)
+		}
+		baseDtsProg := lintprogram.NewFromCompiler(baseDtsRaw)
+
+		fullDtsCfg := testParsedCommandLine(dtsOpts, dtsNames, dtsHost)
+		fullDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			fullDtsCfg,
+			dtsHost,
+			false,
+			lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(dtsNames)),
+		)
+		if err != nil {
+			t.Fatalf("full-program CreateProgram: %v", err)
+		}
+		fullDtsProg := lintprogram.NewFromCompiler(fullDtsRaw)
+		if got := fullDtsProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+		}
+
+		wantDiags := baseDtsProg.NoEmitDiagnostics(ctx)
+		gotDiags := fullDtsProg.NoEmitDiagnostics(ctx)
+		if !slices.Equal(diagSigs(gotDiags), diagSigs(wantDiags)) {
+			t.Fatalf("NoEmitDiagnostics mismatch:\ngot:  %v\nwant: %v", diagSigs(gotDiags), diagSigs(wantDiags))
+		}
+		if len(gotDiags) != 63 {
+			t.Fatalf("NoEmitDiagnostics count = %d, want 63 TS4094 diagnostics", len(gotDiags))
+		}
+
+		noCheckCounts := make(map[*checker.Checker]int, 4)
+		for _, d := range gotDiags {
+			if d.Code() != 4094 || d.File() == nil || !fullDtsRaw.SkipTypeChecking(d.File(), false) {
+				t.Fatalf("unexpected diagnostic %d on %v", d.Code(), d.File())
+			}
+			c, release := fullDtsProg.TypeCheckerForFile(ctx, d.File())
+			noCheckCounts[c]++
+			release()
+		}
+		noCheckGroups := make([]int, 0, len(noCheckCounts))
+		for _, count := range noCheckCounts {
+			noCheckGroups = append(noCheckGroups, count)
+		}
+		slices.Sort(noCheckGroups)
+		if !slices.Equal(noCheckGroups, []int{15, 16, 16, 16}) {
+			t.Fatalf("ts-nocheck TS4094 checker distribution = %v, want [15 16 16 16]", noCheckGroups)
+		}
+
+		allRootCounts := make(map[*checker.Checker]int, 4)
+		for _, name := range dtsNames {
+			sf := fullDtsProg.GetSourceFile(name)
+			c, release := fullDtsProg.TypeCheckerForFile(ctx, sf)
+			allRootCounts[c]++
+			release()
+		}
+		allRootGroups := make([]int, 0, len(allRootCounts))
+		for _, count := range allRootCounts {
+			allRootGroups = append(allRootGroups, count)
+		}
+		slices.Sort(allRootGroups)
+		if !slices.Equal(allRootGroups, []int{16, 16, 16, 16}) {
+			t.Fatalf("all-root checker distribution = %v, want [16 16 16 16]", allRootGroups)
+		}
+
+		// Thin-root variant: 1 normal root importing 63 transitive // @ts-nocheck
+		// files with Declaration: true must scale to 4 checkers and spread all 63
+		// declaration-checked files evenly.
+		const thinDtsRoot = "/reclaimable-thin-unbound-decl"
+		thinEntries := make(map[string]string, 64)
+		var imports strings.Builder
+		for i := range 63 {
+			rel := fmt.Sprintf("dep_%02d.ts", i)
+			thinEntries[tspath.ResolvePath(thinDtsRoot, rel)] = "// @ts-nocheck\nexport const leak = (() => { class Hidden { private secret = 1; } return new Hidden(); })();\n"
+			fmt.Fprintf(&imports, "import './dep_%02d';\n", i)
+		}
+		thinEntry := tspath.ResolvePath(thinDtsRoot, "index.ts")
+		thinEntries[thinEntry] = imports.String() + "export const ok = 1;\n"
+
+		thinFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), thinEntries)
+		thinHost := hostfs.CreateCompilerHost(thinDtsRoot, thinFS)
+		thinDtsCfg := testParsedCommandLine(dtsOpts, []string{thinEntry}, thinHost)
+		thinDtsRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			thinDtsCfg,
+			thinHost,
+			false,
+			lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
+		)
+		if err != nil {
+			t.Fatalf("thin declaration CreateProgram: %v", err)
+		}
+		thinDtsProg := lintprogram.NewFromCompiler(thinDtsRaw)
+		if got := thinDtsProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("thin declaration ConfiguredCheckerCount = %d, want 4", got)
+		}
+		thinDiags := thinDtsProg.NoEmitDiagnostics(ctx)
+		if len(thinDiags) != 63 {
+			t.Fatalf("thin declaration NoEmitDiagnostics count = %d, want 63", len(thinDiags))
+		}
+		thinNoCheckCounts := make(map[*checker.Checker]int, 4)
+		for _, d := range thinDiags {
+			if d.Code() != 4094 || d.File() == nil {
+				t.Fatalf("unexpected thin diagnostic %d on %v", d.Code(), d.File())
+			}
+			c, release := thinDtsProg.TypeCheckerForFile(ctx, d.File())
+			thinNoCheckCounts[c]++
+			release()
+		}
+		thinNoCheckGroups := make([]int, 0, len(thinNoCheckCounts))
+		for _, count := range thinNoCheckCounts {
+			thinNoCheckGroups = append(thinNoCheckGroups, count)
+		}
+		slices.Sort(thinNoCheckGroups)
+		// index.ts carries 63 import declarations (~6 deps of syntax weight), so
+		// LPT balances combined declaration weight by placing fewer deps on
+		// index.ts's slot while keeping all 4 checkers active.
+		if len(thinNoCheckGroups) != 4 || thinNoCheckGroups[0] < 10 || thinNoCheckGroups[3] > 20 {
+			t.Fatalf("thin ts-nocheck TS4094 checker distribution = %v, want all 4 checkers balanced (10..20)", thinNoCheckGroups)
+		}
+	})
+
+	t.Run("LPT balances skewed file sizes identically across root orders", func(t *testing.T) {
+		const skewRoot = "/reclaimable-skewed-lpt"
+		skewEntries := make(map[string]string, 64)
+		baseNames := make([]string, 0, 64)
+		for i := range 64 {
+			name := tspath.ResolvePath(skewRoot, fmt.Sprintf("mod_%02d.ts", i))
+			src := "export const value = 1;\n"
+			if i == 63 {
+				var b strings.Builder
+				for j := range 256 {
+					fmt.Fprintf(&b, "export const value%d = %d;\n", j, j)
+				}
+				src = b.String()
+			}
+			skewEntries[name] = src
+			baseNames = append(baseNames, name)
+		}
+		makeOrder := func(order string) []string {
+			roots := slices.Clone(baseNames)
+			switch order {
+			case "large-last":
+				return roots
+			case "large-first":
+				slices.Reverse(roots)
+				return roots
+			case "large-middle":
+				large := roots[63]
+				copy(roots[33:], roots[32:63])
+				roots[32] = large
+				return roots
+			default:
+				t.Fatalf("unknown order %q", order)
+				return nil
+			}
+		}
+
+		for _, poolMode := range []string{"full-program", "targeted"} {
+			for _, order := range []string{"large-first", "large-middle", "large-last"} {
+				t.Run(poolMode+"/"+order, func(t *testing.T) {
+					roots := makeOrder(order)
+					skewFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), skewEntries)
+					skewHost := hostfs.CreateCompilerHost(skewRoot, skewFS)
+					skewOpts := &core.CompilerOptions{
+						Strict:       core.TSTrue,
+						Module:       core.ModuleKindESNext,
+						Target:       core.ScriptTargetES2022,
+						SkipLibCheck: core.TSTrue,
+					}
+					skewCfg := testParsedCommandLine(skewOpts, roots, skewHost)
+					var factory func(*compiler.Program) compiler.CheckerPool
+					if poolMode == "full-program" {
+						factory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots))
+					} else {
+						factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
+					}
+					skewRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
+					if err != nil {
+						t.Fatalf("CreateProgram: %v", err)
+					}
+					skewProg := lintprogram.NewFromCompiler(skewRaw)
+					if poolMode == "full-program" {
+						skewProg.ConfigureReclaimableTargets(len(roots), roots)
+					}
+					if got := skewProg.ConfiguredCheckerCount(); got != 4 {
+						t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+					}
+					counts := make(map[*checker.Checker]int, 4)
+					for _, name := range roots {
+						sf := skewProg.GetSourceFile(name)
+						c, release := skewProg.TypeCheckerForFile(ctx, sf)
+						counts[c]++
+						release()
+					}
+					groups := make([]int, 0, len(counts))
+					for _, count := range counts {
+						groups = append(groups, count)
+					}
+					slices.Sort(groups)
+					if !slices.Equal(groups, []int{1, 21, 21, 21}) {
+						t.Fatalf("%s %s distribution = %v, want [1 21 21 21]", poolMode, order, groups)
+					}
+				})
+			}
+		}
+	})
 }
 
 type countingExternalGlobalPool struct {

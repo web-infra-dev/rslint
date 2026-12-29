@@ -6034,4 +6034,119 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 			}
 		})
 	}
+
+	t.Run("skewed target sizes balance identically across root orders", func(t *testing.T) {
+		const skewRoot = "/full-program-skewed-targets"
+		entries := make(map[string]string, 64)
+		baseNames := make([]string, 0, 64)
+		for i := range 64 {
+			name := tspath.ResolvePath(skewRoot, fmt.Sprintf("mod_%02d.ts", i))
+			src := "export const value = 1;\n"
+			if i == 63 {
+				var b strings.Builder
+				for j := range 256 {
+					fmt.Fprintf(&b, "export const value%d = %d;\n", j, j)
+				}
+				src = b.String()
+			}
+			entries[name] = src
+			baseNames = append(baseNames, name)
+		}
+
+		for _, order := range []string{"large-first", "large-last"} {
+			t.Run(order, func(t *testing.T) {
+				roots := slices.Clone(baseNames)
+				if order == "large-first" {
+					slices.Reverse(roots)
+				}
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+				host := hostfs.CreateCompilerHost(skewRoot, fsys)
+				opts := &core.CompilerOptions{
+					Strict:       core.TSTrue,
+					Module:       core.ModuleKindESNext,
+					Target:       core.ScriptTargetES2022,
+					SkipLibCheck: core.TSTrue,
+				}
+				cfg := testLinterParsedCommandLine(opts, roots, host)
+				raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					cfg,
+					host,
+					false,
+					program.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+				)
+				if err != nil {
+					t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+				}
+				prog := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+				prog.ConfigureReclaimableTargets(len(roots), roots)
+				if got := prog.ConfiguredCheckerCount(); got != 4 {
+					t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+				}
+
+				var mu sync.Mutex
+				fileCounts := make(map[*checker.Checker]int, 4)
+				queryCounts := make(map[*checker.Checker]int, 4)
+				ruleList := []rule.ConfiguredRule{{
+					Name:             "native/skew-probe",
+					RequiresTypeInfo: true,
+					Severity:         rule.SeverityError,
+					Run: func(rc rule.RuleContext) rule.RuleListeners {
+						c := rc.TypeChecker
+						mu.Lock()
+						fileCounts[c]++
+						mu.Unlock()
+						return rule.RuleListeners{
+							ast.KindVariableDeclaration: func(n *ast.Node) {
+								if c.GetTypeAtLocation(n.AsVariableDeclaration().Initializer) == nil {
+									t.Errorf("missing type for %q", rc.SourceFile.FileName())
+								}
+								mu.Lock()
+								queryCounts[c]++
+								mu.Unlock()
+							},
+						}
+					},
+				}}
+				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+					Programs:         []*program.Program{prog},
+					TargetsByProgram: [][]string{roots},
+					GetRulesForFile:  func(_ *ast.SourceFile) []rule.ConfiguredRule { return ruleList },
+				})
+
+				var diags atomic.Int32
+				res, err := RunLinter(RunLinterOptions{
+					TypeCheck: true,
+					LintPlan:  plan,
+					Consumer: rule.DiagnosticConsumer{
+						Report: func(rule.RuleDiagnostic) { diags.Add(1) },
+					},
+				})
+				if err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				if res.LintedFileCount != 64 {
+					t.Fatalf("LintedFileCount = %d, want 64", res.LintedFileCount)
+				}
+				if got := diags.Load(); got != 0 {
+					t.Fatalf("unexpected diagnostics = %d, want 0", got)
+				}
+
+				counts := make([]int, 0, len(fileCounts))
+				queries := make([]int, 0, len(queryCounts))
+				for c, n := range fileCounts {
+					counts = append(counts, n)
+					queries = append(queries, queryCounts[c])
+				}
+				slices.Sort(counts)
+				slices.Sort(queries)
+				if !slices.Equal(counts, []int{1, 21, 21, 21}) {
+					t.Fatalf("%s per-checker file counts = %v, want [1 21 21 21]", order, counts)
+				}
+				if !slices.Equal(queries, []int{21, 21, 21, 256}) {
+					t.Fatalf("%s per-checker type queries = %v, want [21 21 21 256]", order, queries)
+				}
+			})
+		}
+	})
 }

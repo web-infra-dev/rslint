@@ -1,6 +1,7 @@
 package program
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -71,21 +72,26 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 // callback for one-shot full-program checking (--type-check / --type-check-only).
 // Demand is floored at max(minDemand, directRoots, checkedFirstPartyFiles)
 // so checker count scales accurately for both tiny subprojects and thin-root
-// projects with many transitive implementation or checked declaration files.
-// Bound lint targets configured via ConfigureBoundTargets are partitioned
-// independently across all checker slots alongside any remaining semantically
-// checked files; when no lint targets are bound (e.g. --type-check-only), all
-// semantically checked files partition evenly across all slots.
+// projects with many transitive implementation, checked declaration, or
+// declaration-checked files. Bound lint targets configured via
+// ConfigureBoundTargets are partitioned via deterministic Graham LPT across all
+// checker slots, followed by remaining semantically checked files and (when
+// declaration emission is enabled) remaining declaration-checked files.
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
 		if cmd := raw.CommandLine(); cmd != nil {
 			demand = max(demand, len(cmd.FileNames()))
 		}
+		emitDeclarations := false
+		if opts := raw.Options(); opts != nil {
+			emitDeclarations = opts.GetEmitDeclarations()
+		}
 		files := raw.SourceFiles()
 		checkedFiles := 0
 		for _, sf := range files {
-			if sf != nil && !raw.IsSourceFileDefaultLibrary(sf.PathKey()) && !raw.IsSourceFileFromExternalLibrary(sf) && !raw.SkipTypeChecking(sf, false) {
+			if sf != nil && !raw.IsSourceFileDefaultLibrary(sf.PathKey()) && !raw.IsSourceFileFromExternalLibrary(sf) &&
+				(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
 				checkedFiles++
 			}
 		}
@@ -116,7 +122,7 @@ type checkerPoolView struct {
 }
 
 // reclaimableCheckerPool is a one-shot compiler.CheckerPool with zero-alloc
-// checker leases, O(N) locality-preserving syntax-weight partitioning across
+// checker leases, deterministic Graham LPT syntax-weight partitioning across
 // selected lint targets, grouped program-wide diagnostic dispatch, and
 // post-native ShrinkToAnchor reclamation.
 type reclaimableCheckerPool struct {
@@ -383,6 +389,12 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	if checkerCount > 1 && len(files) > 0 {
 		targetFiles := p.resolveTargetSourceFiles(files)
 		if p.fullProgram {
+			var isDeclarationEligible func(*ast.SourceFile) bool
+			if opts := p.program.Options(); opts != nil && opts.GetEmitDeclarations() {
+				isDeclarationEligible = func(sf *ast.SourceFile) bool {
+					return isDeclarationDiagnosticEligible(p.program, sf)
+				}
+			}
 			fileAssociations = partitionFullProgramFilesBySyntaxWeight(
 				files,
 				checkerCount,
@@ -390,6 +402,7 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 				func(sf *ast.SourceFile) bool {
 					return sf != nil && !p.program.SkipTypeChecking(sf, false)
 				},
+				isDeclarationEligible,
 			)
 		} else {
 			var isTarget func(*ast.SourceFile) bool
@@ -459,17 +472,48 @@ func fileSyntaxWeight(file *ast.SourceFile) int64 {
 	return int64(max(1, file.NodeCount+len(file.Text())/syntaxTextWeightDivisor))
 }
 
+// isDeclarationDiagnosticEligible matches TypeScript's getDeclarationDiagnostics
+// eligibility (sourceFileMayBeEmitted && !ast.IsJsonSourceFile when
+// GetEmitDeclarations is enabled), including // @ts-nocheck implementation files
+// that skip semantic checking but still undergo declaration checking.
+func isDeclarationDiagnosticEligible(raw *compiler.Program, file *ast.SourceFile) bool {
+	if raw == nil || file == nil || file.IsDeclarationFile || ast.IsJsonSourceFile(file) {
+		return false
+	}
+	opts := raw.Options()
+	if opts == nil || !opts.GetEmitDeclarations() {
+		return false
+	}
+	if opts.NoEmitForJsFiles.IsTrue() && ast.IsSourceFileJS(file) {
+		return false
+	}
+	if raw.IsSourceFileFromExternalLibrary(file) {
+		return false
+	}
+	sourcePath := file.PathKey()
+	if canonical := file.CanonicalSourceFile(); canonical != nil {
+		sourcePath = canonical.PathKey()
+	}
+	return raw.GetProjectReferenceFromSource(sourcePath) == nil
+}
+
+type weightedSourceFile struct {
+	file          *ast.SourceFile
+	weight        int64
+	originalIndex int
+}
+
 func partitionFullProgramFilesBySyntaxWeight(
 	files []*ast.SourceFile,
 	checkerCount int,
 	targetFiles map[*ast.SourceFile]struct{},
 	isChecked func(*ast.SourceFile) bool,
+	isDeclarationEligible func(*ast.SourceFile) bool,
 ) map[*ast.SourceFile]int {
 	var (
-		targetBucket  []*ast.SourceFile
-		targetWeight  int64
-		checkedBucket []*ast.SourceFile
-		checkedWeight int64
+		targetBucket      []*ast.SourceFile
+		checkedBucket     []*ast.SourceFile
+		declarationBucket []*ast.SourceFile
 	)
 	if len(targetFiles) > 0 {
 		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
@@ -481,53 +525,66 @@ func partitionFullProgramFilesBySyntaxWeight(
 		if len(targetFiles) > 0 {
 			if _, ok := targetFiles[file]; ok {
 				targetBucket = append(targetBucket, file)
-				targetWeight += fileSyntaxWeight(file)
 				continue
 			}
 		}
 		if isChecked != nil && isChecked(file) {
 			checkedBucket = append(checkedBucket, file)
-			checkedWeight += fileSyntaxWeight(file)
+			continue
+		}
+		if isDeclarationEligible != nil && isDeclarationEligible(file) {
+			declarationBucket = append(declarationBucket, file)
 		}
 	}
-	if len(targetBucket) == 0 && len(checkedBucket) == 0 {
+	totalAssigned := len(targetBucket) + len(checkedBucket) + len(declarationBucket)
+	if totalAssigned == 0 {
 		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
 	}
-	associations := make(map[*ast.SourceFile]int, len(targetBucket)+len(checkedBucket))
-	if len(targetBucket) > 0 {
-		assignWeightedBucket(associations, targetBucket, targetWeight, checkerCount, false)
-	}
-	if len(checkedBucket) > 0 {
-		assignWeightedBucket(associations, checkedBucket, checkedWeight, checkerCount, len(targetBucket) > 0)
-	}
+	associations := make(map[*ast.SourceFile]int, totalAssigned)
+	slotWeights := make([]int64, checkerCount)
+	assignWeightedBucket(associations, slotWeights, targetBucket)
+	assignWeightedBucket(associations, slotWeights, checkedBucket)
+	assignWeightedBucket(associations, slotWeights, declarationBucket)
 	return associations
 }
 
+// assignWeightedBucket assigns files to checker slots using deterministic
+// Longest Processing Time first (Graham LPT) greedy min-load scheduling,
+// accumulating assigned weights into slotWeights so subsequent buckets balance
+// combined load across all checkers.
 func assignWeightedBucket(
 	associations map[*ast.SourceFile]int,
+	slotWeights []int64,
 	files []*ast.SourceFile,
-	remainingWeight int64,
-	checkerCount int,
-	reverseSlots bool,
 ) {
-	if remainingWeight <= 0 || len(files) == 0 {
+	if len(files) == 0 || len(slotWeights) == 0 {
 		return
 	}
-	slot := 0
-	var slotWeight int64
-	for _, file := range files {
-		assignedSlot := slot
-		if reverseSlots {
-			assignedSlot = checkerCount - 1 - slot
+	items := make([]weightedSourceFile, len(files))
+	for i, file := range files {
+		items[i] = weightedSourceFile{
+			file:          file,
+			weight:        fileSyntaxWeight(file),
+			originalIndex: i,
 		}
-		associations[file] = assignedSlot
-		slotWeight += fileSyntaxWeight(file)
-		remainingSlots := int64(checkerCount - slot)
-		if remainingSlots > 1 && slotWeight*remainingSlots >= remainingWeight {
-			remainingWeight -= slotWeight
-			slotWeight = 0
-			slot++
+	}
+	slices.SortFunc(items, func(a, b weightedSourceFile) int {
+		if c := cmp.Compare(b.weight, a.weight); c != 0 {
+			return c
 		}
+		return cmp.Compare(a.originalIndex, b.originalIndex)
+	})
+	for _, item := range items {
+		bestSlot := 0
+		bestWeight := slotWeights[0]
+		for slot := 1; slot < len(slotWeights); slot++ {
+			if slotWeights[slot] < bestWeight {
+				bestWeight = slotWeights[slot]
+				bestSlot = slot
+			}
+		}
+		associations[item.file] = bestSlot
+		slotWeights[bestSlot] += item.weight
 	}
 }
 
@@ -536,40 +593,42 @@ func partitionFilesBySyntaxWeight(
 	checkerCount int,
 	isTarget func(*ast.SourceFile) bool,
 ) map[*ast.SourceFile]int {
-	var targetWeight, nonDeclWeight, totalWeight int64
-	for _, file := range files {
-		w := fileSyntaxWeight(file)
-		totalWeight += w
-		if !file.IsDeclarationFile {
-			nonDeclWeight += w
-		}
-		if isTarget != nil && isTarget(file) {
-			targetWeight += w
-		}
-	}
-	useTargets := targetWeight > 0
-	useNonDecl := !useTargets && nonDeclWeight > 0
-	switch {
-	case useTargets:
-		totalWeight = targetWeight
-	case useNonDecl:
-		totalWeight = nonDeclWeight
-	}
-	associations := make(map[*ast.SourceFile]int, len(files))
-	slot := 0
-	var slotWeight int64
-	for _, file := range files {
-		associations[file] = slot
-		if (useTargets && !isTarget(file)) || (useNonDecl && file.IsDeclarationFile) {
-			continue
-		}
-		slotWeight += fileSyntaxWeight(file)
-		remainingSlots := int64(checkerCount - slot)
-		if remainingSlots > 1 && slotWeight*remainingSlots >= totalWeight {
-			totalWeight -= slotWeight
-			slotWeight = 0
-			slot++
+	var (
+		primaryBucket []*ast.SourceFile
+		restBucket    []*ast.SourceFile
+	)
+	if isTarget != nil {
+		for _, file := range files {
+			if file == nil {
+				continue
+			}
+			if isTarget(file) {
+				primaryBucket = append(primaryBucket, file)
+			} else {
+				restBucket = append(restBucket, file)
+			}
 		}
 	}
+	if len(primaryBucket) == 0 {
+		restBucket = restBucket[:0]
+		for _, file := range files {
+			if file == nil {
+				continue
+			}
+			if !file.IsDeclarationFile {
+				primaryBucket = append(primaryBucket, file)
+			} else {
+				restBucket = append(restBucket, file)
+			}
+		}
+		if len(primaryBucket) == 0 {
+			primaryBucket = restBucket
+			restBucket = nil
+		}
+	}
+	associations := make(map[*ast.SourceFile]int, len(primaryBucket)+len(restBucket))
+	slotWeights := make([]int64, checkerCount)
+	assignWeightedBucket(associations, slotWeights, primaryBucket)
+	assignWeightedBucket(associations, slotWeights, restBucket)
 	return associations
 }
