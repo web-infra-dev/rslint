@@ -231,7 +231,7 @@ func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*che
 		}
 		return combineTypes(classes, intersection), sawCycle
 	}
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike) {
+	if utils.IsTypeFlagSet(t, checker.TypeFlagsString|checker.TypeFlagsStringLiteral) {
 		return typeString, false
 	}
 	if name, ok := unicornutil.TypeSymbolName(t); ok && name == "RegExp" {
