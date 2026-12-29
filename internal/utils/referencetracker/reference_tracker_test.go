@@ -606,6 +606,26 @@ func TestPreloadGlobalsSinglePassAndPreservesLazyGlobals(t *testing.T) {
 			t.Fatal("expected escaped Array reference candidate")
 		}
 	})
+
+	t.Run("first TrackGlobal indexes name in a single selective pass", func(t *testing.T) {
+		ctx := trackerContext(`const a = 1; api.fn(); api.fn();`)
+		tracker := New(ctx)
+		var calls int
+		tracker.TrackGlobal("api", &Trace{
+			Properties: map[string]*Trace{
+				"fn": {Call: func(*ast.Node) { calls++ }},
+			},
+		})
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2", calls)
+		}
+		if tracker.names.scans != 1 || tracker.names.allIndexed {
+			t.Fatalf("scans = %d, allIndexed = %v; want 1, false", tracker.names.scans, tracker.names.allIndexed)
+		}
+		if len(tracker.names.refsByName["api"]) != 2 {
+			t.Fatalf("cached api refs = %d, want 2", len(tracker.names.refsByName["api"]))
+		}
+	})
 }
 
 func TestGlobalThisDirectAndGlobalObject(t *testing.T) {

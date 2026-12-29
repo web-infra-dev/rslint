@@ -1249,3 +1249,89 @@ func TestIsShadowedForLoopHoistedFunctionExplicitAnswers(t *testing.T) {
 		})
 	}
 }
+
+func TestIsShadowedCachedForLoopIndexAmortizedOnLargeFile(t *testing.T) {
+	// Build a 1,000-statement bound file with both `for` and `function` present
+	// (so the text pre-check runs the one-time AST index build), plus both
+	// hoisted and non-hoisted unbraced loop functions and repeated calls.
+	var sb strings.Builder
+	sb.WriteString("function helper(x) { return x; }\n")
+	for i := range 1000 {
+		sb.WriteString("var v")
+		sb.WriteString(strings.Repeat("0", 1))
+		sb.WriteByte(byte('a' + i%26))
+		sb.WriteString(" = parseInt(\"10\", 10);\n")
+	}
+	sb.WriteString("function hoistedScope() {\n")
+	sb.WriteString("  for (var k of [1]) if (k) function parseInt() { return 42; }\n")
+	sb.WriteString("  return parseInt(\"10\", 2);\n")
+	sb.WriteString("}\n")
+	sb.WriteString("function letControlScope() {\n")
+	sb.WriteString("  for (let k of [1]) if (k) function parseInt() { return 42; }\n")
+	sb.WriteString("  return parseInt(\"10\", 2);\n")
+	sb.WriteString("}\n")
+
+	code := sb.String()
+	boundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large_amortized.js",
+		PathKey:  "/large_amortized.js",
+	}, code, core.ScriptKindJS)
+	binder.BindSourceFile(boundSF)
+
+	unboundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large_amortized.js",
+		PathKey:  "/large_amortized.js",
+	}, code, core.ScriptKindJS)
+
+	collectParseIntCallees := func(sf *ast.SourceFile) []*ast.Node {
+		var out []*ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if n.Kind == ast.KindCallExpression {
+				expr := n.AsCallExpression().Expression
+				if expr != nil && expr.Kind == ast.KindIdentifier && expr.AsIdentifier().Text == "parseInt" {
+					out = append(out, expr)
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		sf.ForEachChild(visit)
+		return out
+	}
+
+	boundCallees := collectParseIntCallees(boundSF)
+	unboundCallees := collectParseIntCallees(unboundSF)
+	if len(boundCallees) != 1002 || len(unboundCallees) != 1002 {
+		t.Fatalf("callee counts = (%d, %d), want (1002, 1002)", len(boundCallees), len(unboundCallees))
+	}
+
+	// Verify exact parity across all 1,002 calls (1,000 top-level + hoistedScope + letControlScope).
+	for i := range boundCallees {
+		want := i == 1000 // only hoistedScope shadows parseInt
+		if got := utils.IsShadowed(unboundCallees[i], "parseInt"); got != want {
+			t.Fatalf("unbound call %d: IsShadowed = %v, want %v", i, got, want)
+		}
+		if got := utils.IsShadowed(boundCallees[i], "parseInt"); got != want {
+			t.Fatalf("bound call %d: IsShadowed = %v, want %v", i, got, want)
+		}
+	}
+
+	// Repeated lookups on the cached bound file must allocate 0 objects.
+	topCallee := boundCallees[500]
+	hoistedCallee := boundCallees[1000]
+	letCallee := boundCallees[1001]
+	if allocs := testing.AllocsPerRun(200, func() {
+		if utils.IsShadowed(topCallee, "parseInt") {
+			panic("top-level parseInt must not be shadowed")
+		}
+		if !utils.IsShadowed(hoistedCallee, "parseInt") {
+			panic("hoistedScope parseInt must be shadowed")
+		}
+		if utils.IsShadowed(letCallee, "parseInt") {
+			panic("letControlScope parseInt must not be shadowed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("repeated IsShadowed on bound 1,000-statement file allocated %.1f objects/op, want 0", allocs)
+	}
+}

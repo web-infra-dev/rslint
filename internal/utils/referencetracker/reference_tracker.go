@@ -230,6 +230,14 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 	return idx.refsByName[name]
 }
 
+func (idx *globalNameIndex) refsForPresentName(name string) []*ast.Node {
+	if idx == nil || name == "" || idx.allIndexed {
+		return nil
+	}
+	idx.ensureNames([]string{name})
+	return idx.refsByName[name]
+}
+
 const bindingResolutionMeaning = ast.SymbolFlagsValue | ast.SymbolFlagsAlias | ast.SymbolFlagsNamespace
 
 // Most bindings have a unique symbol. Use the lexical owner for globals,
@@ -602,7 +610,7 @@ func (tracker *Tracker) globalReferenceCandidates(name string) []*ast.Node {
 	if !tracker.ctx.Globals.Access(name).IsDeclared() {
 		return nil
 	}
-	return tracker.names.refsForName(name)
+	return tracker.names.refsForPresentName(name)
 }
 
 // HasGlobalReferenceCandidates reports whether the file contains any

@@ -722,101 +722,157 @@ func enclosingVarContainer(node *ast.Node) *ast.Node {
 	return nil
 }
 
-// hasHoistedFunctionThroughForLoop checks the sole binder/hoisting divergence:
-// when a non-block-scoped for/for-in/for-of loop wraps an unbraced
-// FunctionDeclaration (directly or through if/label/while/do/for), tsgo binds
-// that function into the loop's Locals table rather than the enclosing scope's
-// Locals table. Braced blocks, expressions, and variable declarations are
-// skipped immediately, and any non-lexical loop probes its own Locals table in
-// O(1) before verifying its unbraced body.
-func hasHoistedFunctionThroughForLoopInStatements(statements []*ast.Node, name string) bool {
-	for _, stmt := range statements {
+// forLoopHoistedFuncs records the sole binder/hoisting divergence once per
+// bound SourceFile: when a non-block-scoped for/for-in/for-of loop wraps an
+// unbraced FunctionDeclaration (directly or through if/label/while/do/for),
+// tsgo binds that function into the loop's Locals table rather than the
+// enclosing container's Locals table. For the overwhelming majority of files
+// with no such construct, the cached entry is nil so every IsShadowed miss
+// stays O(1) without rescanning statements.
+type forLoopHoistedFuncs map[*ast.Node]map[string]struct{}
+
+var forLoopHoistedFuncsKey = ast.NewSourceFileDataKey[forLoopHoistedFuncs]()
+
+func getForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
+	if sf == nil {
+		return nil
+	}
+	return sf.GetOrComputeData(forLoopHoistedFuncsKey, computeForLoopHoistedFuncs)
+}
+
+func (idx forLoopHoistedFuncs) has(container *ast.Node, name string) bool {
+	if idx == nil {
+		return false
+	}
+	names := idx[container]
+	if names == nil {
+		return false
+	}
+	_, ok := names[name]
+	return ok
+}
+
+func computeForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
+	if sf == nil || sf.Statements == nil {
+		return nil
+	}
+	if !SourceFileMayHaveIdentifier(sf, "for") || !SourceFileMayHaveIdentifier(sf, "function") {
+		return nil
+	}
+
+	var index forLoopHoistedFuncs
+	record := func(container *ast.Node, name string) {
+		if index == nil {
+			index = make(forLoopHoistedFuncs)
+		}
+		names := index[container]
+		if names == nil {
+			names = make(map[string]struct{})
+			index[container] = names
+		}
+		names[name] = struct{}{}
+	}
+
+	var collectFromStatement func(container *ast.Node, stmt *ast.Node, inForLoop bool)
+	collectFromStatement = func(container *ast.Node, stmt *ast.Node, inForLoop bool) {
 		if stmt == nil {
-			continue
+			return
 		}
 		switch stmt.Kind {
-		case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement,
-			ast.KindIfStatement, ast.KindLabeledStatement, ast.KindWhileStatement, ast.KindDoStatement:
-			if hasHoistedFunctionThroughForLoop(stmt, name) {
-				return true
+		case ast.KindFunctionDeclaration:
+			if inForLoop {
+				if n := stmt.Name(); n != nil && n.Kind == ast.KindIdentifier {
+					record(container, n.AsIdentifier().Text)
+				}
+			}
+		case ast.KindForStatement:
+			forStmt := stmt.AsForStatement()
+			if forStmt == nil || forStmt.Statement == nil || forStmt.Statement.Kind == ast.KindBlock ||
+				isBlockScopedForInitializer(forStmt.Initializer) {
+				return
+			}
+			collectFromStatement(container, forStmt.Statement, true)
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			forInOrOf := stmt.AsForInOrOfStatement()
+			if forInOrOf == nil || forInOrOf.Statement == nil || forInOrOf.Statement.Kind == ast.KindBlock ||
+				isBlockScopedForInitializer(forInOrOf.Initializer) {
+				return
+			}
+			collectFromStatement(container, forInOrOf.Statement, true)
+		case ast.KindIfStatement:
+			ifStmt := stmt.AsIfStatement()
+			if ifStmt == nil {
+				return
+			}
+			if ifStmt.ThenStatement != nil && ifStmt.ThenStatement.Kind != ast.KindBlock {
+				collectFromStatement(container, ifStmt.ThenStatement, inForLoop)
+			}
+			if ifStmt.ElseStatement != nil && ifStmt.ElseStatement.Kind != ast.KindBlock {
+				collectFromStatement(container, ifStmt.ElseStatement, inForLoop)
+			}
+		case ast.KindLabeledStatement:
+			labeled := stmt.AsLabeledStatement()
+			if labeled != nil && labeled.Statement != nil && labeled.Statement.Kind != ast.KindBlock {
+				collectFromStatement(container, labeled.Statement, inForLoop)
+			}
+		case ast.KindWhileStatement:
+			whileStmt := stmt.AsWhileStatement()
+			if whileStmt != nil && whileStmt.Statement != nil && whileStmt.Statement.Kind != ast.KindBlock {
+				collectFromStatement(container, whileStmt.Statement, inForLoop)
+			}
+		case ast.KindDoStatement:
+			doStmt := stmt.AsDoStatement()
+			if doStmt != nil && doStmt.Statement != nil && doStmt.Statement.Kind != ast.KindBlock {
+				collectFromStatement(container, doStmt.Statement, inForLoop)
 			}
 		}
 	}
-	return false
-}
 
-func hasHoistedFunctionThroughForLoopInCaseBlock(node *ast.Node, name string) bool {
-	caseBlock := node.AsCaseBlock()
-	if caseBlock == nil || caseBlock.Clauses == nil {
+	collectStatements := func(container *ast.Node, statements []*ast.Node) {
+		for _, stmt := range statements {
+			if stmt == nil {
+				continue
+			}
+			switch stmt.Kind {
+			case ast.KindForStatement, ast.KindForInStatement, ast.KindForOfStatement,
+				ast.KindIfStatement, ast.KindLabeledStatement, ast.KindWhileStatement, ast.KindDoStatement:
+				collectFromStatement(container, stmt, false)
+			}
+		}
+	}
+
+	var walk ast.Visitor
+	walk = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindSourceFile:
+			if s := node.AsSourceFile(); s != nil && s.Statements != nil {
+				collectStatements(node, s.Statements.Nodes)
+			}
+		case ast.KindBlock:
+			if b := node.AsBlock(); b != nil && b.Statements != nil {
+				collectStatements(node, b.Statements.Nodes)
+			}
+		case ast.KindModuleBlock:
+			if mb := node.AsModuleBlock(); mb != nil && mb.Statements != nil {
+				collectStatements(node, mb.Statements.Nodes)
+			}
+		case ast.KindCaseBlock:
+			if cb := node.AsCaseBlock(); cb != nil && cb.Clauses != nil {
+				for _, clause := range cb.Clauses.Nodes {
+					if clause == nil {
+						continue
+					}
+					if cd := clause.CaseOrDefaultClauseData(); cd != nil && cd.Statements != nil {
+						collectStatements(node, cd.Statements.Nodes)
+					}
+				}
+			}
+		}
+		node.ForEachChild(walk)
 		return false
 	}
-	for _, clause := range caseBlock.Clauses.Nodes {
-		if clause == nil {
-			continue
-		}
-		clauseData := clause.CaseOrDefaultClauseData()
-		if clauseData == nil || clauseData.Statements == nil {
-			continue
-		}
-		if hasHoistedFunctionThroughForLoopInStatements(clauseData.Statements.Nodes, name) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasHoistedFunctionThroughForLoop(stmt *ast.Node, name string) bool {
-	switch stmt.Kind {
-	case ast.KindForStatement:
-		forStmt := stmt.AsForStatement()
-		if forStmt == nil || forStmt.Statement == nil || forStmt.Statement.Kind == ast.KindBlock ||
-			isBlockScopedForInitializer(forStmt.Initializer) {
-			return false
-		}
-		if stmt.Locals().Get(name) != nil && hasHoistedFunctionDeclarationInStatement(forStmt.Statement, name) {
-			return true
-		}
-		return hasHoistedFunctionThroughForLoop(forStmt.Statement, name)
-
-	case ast.KindForInStatement, ast.KindForOfStatement:
-		forInOrOf := stmt.AsForInOrOfStatement()
-		if forInOrOf == nil || forInOrOf.Statement == nil || forInOrOf.Statement.Kind == ast.KindBlock ||
-			isBlockScopedForInitializer(forInOrOf.Initializer) {
-			return false
-		}
-		if stmt.Locals().Get(name) != nil && hasHoistedFunctionDeclarationInStatement(forInOrOf.Statement, name) {
-			return true
-		}
-		return hasHoistedFunctionThroughForLoop(forInOrOf.Statement, name)
-
-	case ast.KindIfStatement:
-		ifStmt := stmt.AsIfStatement()
-		if ifStmt == nil {
-			return false
-		}
-		if ifStmt.ThenStatement != nil && ifStmt.ThenStatement.Kind != ast.KindBlock &&
-			hasHoistedFunctionThroughForLoop(ifStmt.ThenStatement, name) {
-			return true
-		}
-		return ifStmt.ElseStatement != nil && ifStmt.ElseStatement.Kind != ast.KindBlock &&
-			hasHoistedFunctionThroughForLoop(ifStmt.ElseStatement, name)
-
-	case ast.KindLabeledStatement:
-		labeled := stmt.AsLabeledStatement()
-		return labeled != nil && labeled.Statement != nil && labeled.Statement.Kind != ast.KindBlock &&
-			hasHoistedFunctionThroughForLoop(labeled.Statement, name)
-
-	case ast.KindWhileStatement:
-		whileStmt := stmt.AsWhileStatement()
-		return whileStmt != nil && whileStmt.Statement != nil && whileStmt.Statement.Kind != ast.KindBlock &&
-			hasHoistedFunctionThroughForLoop(whileStmt.Statement, name)
-
-	case ast.KindDoStatement:
-		doStmt := stmt.AsDoStatement()
-		return doStmt != nil && doStmt.Statement != nil && doStmt.Statement.Kind != ast.KindBlock &&
-			hasHoistedFunctionThroughForLoop(doStmt.Statement, name)
-	}
-	return false
+	walk(sf.AsNode())
+	return index
 }
 
 // Local scans can be shared across siblings without caching entry-dependent traversal state.
@@ -829,6 +885,8 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 	var varContainer *ast.Node
 	var varContainerChecked bool
 	var varContainerMayBind bool
+	var forLoopFuncs forLoopHoistedFuncs
+	var forLoopFuncsLoaded bool
 
 	prevChild := node
 	inParameterDecorator := false
@@ -840,31 +898,39 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		}
 		switch current.Kind {
 		case ast.KindSourceFile:
-			mayBind := !bound
 			if bound {
-				if varContainerChecked && varContainer == current {
-					mayBind = varContainerMayBind
-				} else {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current {
 					mayBind = BoundContainerMayHaveBinding(current, name)
 				}
-			}
-			return scans.checkBound(current, name, shadowScanFile, bound, mayBind)
-
-		case ast.KindBlock:
-			mayBind := !bound
-			if bound {
-				if current.Locals().Get(name) != nil {
-					mayBind = true
-				} else {
-					if !varContainerChecked {
-						varContainer = enclosingVarContainer(current)
-						varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
-						varContainerChecked = true
+				if !mayBind {
+					if !forLoopFuncsLoaded {
+						forLoopFuncs = getForLoopHoistedFuncs(sf)
 					}
-					mayBind = varContainerMayBind
+					return forLoopFuncs.has(current, name)
 				}
 			}
-			if scans.checkBound(current, name, shadowScanBlock, bound, mayBind) {
+			return scans.check(current, name, shadowScanFile)
+
+		case ast.KindBlock:
+			if bound && current.Locals().Get(name) == nil {
+				if !varContainerChecked {
+					varContainer = enclosingVarContainer(current)
+					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
+					varContainerChecked = true
+				}
+				if !varContainerMayBind {
+					if !forLoopFuncsLoaded {
+						forLoopFuncs = getForLoopHoistedFuncs(sf)
+						forLoopFuncsLoaded = true
+					}
+					if forLoopFuncs.has(current, name) {
+						return true
+					}
+					break
+				}
+			}
+			if scans.check(current, name, shadowScanBlock) {
 				return true
 			}
 
@@ -874,17 +940,23 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		// for the whole block, while the block itself still nests lexically
 		// inside its parent scope.
 		case ast.KindModuleBlock:
-			mayBind := !bound
-			if bound {
-				if current.Parent == nil || current.Parent.Kind != ast.KindModuleDeclaration {
-					mayBind = true
-				} else if varContainerChecked && varContainer == current.Parent {
-					mayBind = varContainerMayBind
-				} else {
+			if bound && current.Parent != nil && current.Parent.Kind == ast.KindModuleDeclaration {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current.Parent {
 					mayBind = BoundContainerMayHaveBinding(current.Parent, name)
 				}
+				if !mayBind {
+					if !forLoopFuncsLoaded {
+						forLoopFuncs = getForLoopHoistedFuncs(sf)
+						forLoopFuncsLoaded = true
+					}
+					if forLoopFuncs.has(current, name) {
+						return true
+					}
+					break
+				}
 			}
-			if scans.checkBound(current, name, shadowScanModuleBlock, bound, mayBind) {
+			if scans.check(current, name, shadowScanModuleBlock) {
 				return true
 			}
 
@@ -893,34 +965,39 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		// the outer binding for the whole block. The static block is not a
 		// function-like declaration, so the arm below never reaches its body.
 		case ast.KindClassStaticBlockDeclaration:
-			mayBind := !bound
 			if bound {
-				if varContainerChecked && varContainer == current {
-					mayBind = varContainerMayBind
-				} else {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current {
 					mayBind = BoundContainerMayHaveBinding(current, name)
+				}
+				if !mayBind {
+					break
 				}
 			}
 			if body := current.AsClassStaticBlockDeclaration().Body; body != nil &&
-				scans.checkBound(body, name, shadowScanHoistedVar, bound, mayBind) {
+				scans.check(body, name, shadowScanHoistedVar) {
 				return true
 			}
 
 		case ast.KindCaseBlock:
-			mayBind := !bound
-			if bound {
-				if current.Locals().Get(name) != nil {
-					mayBind = true
-				} else {
-					if !varContainerChecked {
-						varContainer = enclosingVarContainer(current)
-						varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
-						varContainerChecked = true
+			if bound && current.Locals().Get(name) == nil {
+				if !varContainerChecked {
+					varContainer = enclosingVarContainer(current)
+					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
+					varContainerChecked = true
+				}
+				if !varContainerMayBind {
+					if !forLoopFuncsLoaded {
+						forLoopFuncs = getForLoopHoistedFuncs(sf)
+						forLoopFuncsLoaded = true
 					}
-					mayBind = varContainerMayBind
+					if forLoopFuncs.has(current, name) {
+						return true
+					}
+					break
 				}
 			}
-			if scans.checkBound(current, name, shadowScanCaseBlock, bound, mayBind) {
+			if scans.check(current, name, shadowScanCaseBlock) {
 				return true
 			}
 
@@ -981,8 +1058,8 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 						hasLocal = BoundContainerMayHaveBinding(current, name)
 					}
 				}
-				if !isDirectTypeParameterOf(current, prevChild) &&
-					scans.checkBound(current, name, shadowScanParameters, bound, hasLocal) {
+				if hasLocal && !isDirectTypeParameterOf(current, prevChild) &&
+					scans.check(current, name, shadowScanParameters) {
 					return true
 				}
 				// Function declarations and expressions can shadow via their own name.
@@ -994,9 +1071,11 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 				// Body-level `var` declarations are scoped to the function body
 				// alone — not to parameters, return type annotations, or type
 				// parameter constraints/defaults.
-				if body := current.Body(); body != nil && prevChild == body &&
-					scans.checkBound(body, name, shadowScanHoistedVar, bound, hasLocal) {
-					return true
+				if hasLocal {
+					if body := current.Body(); body != nil && prevChild == body &&
+						scans.check(body, name, shadowScanHoistedVar) {
+						return true
+					}
 				}
 			}
 		}
