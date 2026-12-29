@@ -504,6 +504,9 @@ func collectReactGenericImports(node *ast.Node, imports *map[string]string) {
 }
 
 func reactGenericPropsType(node *ast.Node, imports map[string]string) *ast.Node {
+	if node == nil || node.Kind != ast.KindTypeReference {
+		return nil
+	}
 	ref := node.AsTypeReferenceNode()
 	if ref == nil || ref.TypeArguments == nil || len(ref.TypeArguments.Nodes) == 0 || !isReactGenericType(ref.TypeName, imports) {
 		return nil
@@ -519,6 +522,9 @@ func reactGenericPropsType(node *ast.Node, imports map[string]string) *ast.Node 
 }
 
 func reactGenericPropsTypeForTraversal(node *ast.Node, imports map[string]string) *ast.Node {
+	if node == nil || node.Kind != ast.KindTypeReference {
+		return nil
+	}
 	ref := node.AsTypeReferenceNode()
 	if ref == nil || ref.TypeArguments == nil || len(ref.TypeArguments.Nodes) == 0 {
 		return nil
