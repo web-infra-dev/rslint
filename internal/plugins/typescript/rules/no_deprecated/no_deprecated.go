@@ -1260,11 +1260,13 @@ func constrainedType(tc *checker.Checker, t *checker.Type) *checker.Type {
 }
 
 // isCleanDirectFunctionSymbol reports whether a direct non-`with` identifier
-// callee refers solely to a non-alias, non-merged FunctionDeclaration symbol
-// whose declarations are all non-deprecated TypeScript function declarations.
-// In tsgo's checkIdentifier, only Variable and Alias symbols participate in
-// control-flow narrowing, so a pure SymbolFlagsFunction symbol always yields
-// the signatures of its own FunctionDeclaration list.
+// callee refers solely to a single-declaration, non-alias, non-merged
+// FunctionDeclaration symbol that is a non-deprecated TypeScript function
+// declaration. In tsgo's checkIdentifier, only Variable and Alias symbols
+// participate in control-flow narrowing, so a pure SymbolFlagsFunction symbol
+// always yields the signature of its own FunctionDeclaration. Multi-overload
+// functions are excluded so repeated calls reuse checkerCache.typeCallSigs in
+// O(1) instead of rescanning all overload declarations on every call.
 func isCleanDirectFunctionSymbol(tc *checker.Checker, symbol *ast.Symbol, state *sourceDeprecationState) bool {
 	if symbol == nil {
 		return false
@@ -1277,25 +1279,20 @@ func isCleanDirectFunctionSymbol(tc *checker.Checker, symbol *ast.Symbol, state 
 		return false
 	}
 	decls := merged.Declarations()
-	if len(decls) == 0 {
+	if len(decls) != 1 {
 		return false
 	}
-	for _, decl := range decls {
-		if decl == nil || decl.Kind != ast.KindFunctionDeclaration || ast.IsInJSFile(decl) {
-			return false
-		}
-		if data := decl.FunctionLikeData(); data != nil && data.FullSignature != nil {
-			return false
-		}
-		if state != nil {
-			if state.isDeclarationDeprecated(decl) {
-				return false
-			}
-		} else if isDeclarationDeprecated(tc, decl) {
-			return false
-		}
+	decl := decls[0]
+	if decl == nil || decl.Kind != ast.KindFunctionDeclaration || ast.IsInJSFile(decl) {
+		return false
 	}
-	return true
+	if data := decl.FunctionLikeData(); data != nil && data.FullSignature != nil {
+		return false
+	}
+	if state != nil {
+		return !state.isDeclarationDeprecated(decl)
+	}
+	return !isDeclarationDeprecated(tc, decl)
 }
 
 func getCallLikeDeprecation(ctx rule.RuleContext, callLikeNode *ast.Node, state *sourceDeprecationState) (bool, string, bool) {

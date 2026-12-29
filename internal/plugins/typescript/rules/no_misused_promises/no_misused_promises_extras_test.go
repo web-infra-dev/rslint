@@ -1858,6 +1858,44 @@ if (text) {}
 					{MessageId: "conditional", Line: 9},
 				},
 			},
+			// Generic T whose constraint expands to Promise | Record<string, string>
+			// must not cache typeNoThen[T] after checking x: T, because T itself inside
+			// y: T | Promise<string> resolves a synthetic union `then` property.
+			{
+				Code: `
+function check<T extends Promise<number> | Record<string, string>>(
+  x: T,
+  y: T | Promise<string>,
+) {
+  if (y) {}
+  if (x) {}
+  if (y) {}
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditional", Line: 6},
+					{MessageId: "conditional", Line: 8},
+				},
+			},
+			// Augmented ReadonlyArray<T> index 0 returning () => void must still report
+			// on repeated calls to rest-parameter functions (never cached in sigAllNonFn).
+			{
+				Code: `
+export {};
+declare global {
+  interface ReadonlyArray<T> {
+    0: T & (() => void);
+  }
+}
+declare function run(...items: readonly unknown[]): void;
+run(async () => {});
+run(async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 9},
+					{MessageId: "voidReturnArgument", Line: 10},
+				},
+			},
 		},
 	)
 }

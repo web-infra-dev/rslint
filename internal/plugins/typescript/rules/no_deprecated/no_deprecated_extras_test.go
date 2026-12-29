@@ -3974,4 +3974,72 @@ void [a, rec];
 				len(diagnostics), gotCounts, diagnostics)
 		}
 	})
+
+	t.Run("multi-overload-direct-calls-use-typeCallSigs-cache", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+function cleanMulti(x: number): number;
+function cleanMulti(x: string): string;
+function cleanMulti(x: boolean): boolean;
+function cleanMulti(x: number | string | boolean): number | string | boolean {
+  return x;
+}
+
+const a = cleanMulti(1);
+const b = cleanMulti('s');
+const c = cleanMulti(true);
+void [a, b, c];
+`
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): code,
+		}
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+		var capturedTC *checker.Checker
+		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         programs,
+			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "no-deprecated",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						capturedTC = ctx.TypeChecker
+						return NoDeprecatedRule.Run(ctx, nil)
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+		diagCount := 0
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(rule.RuleDiagnostic) { diagCount++ },
+			},
+		}); err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if diagCount != 0 {
+			t.Fatalf("expected 0 diagnostics, got %d", diagCount)
+		}
+		cache := getNoDeprecatedCheckerCache(capturedTC)
+		if len(cache.typeCallSigs) == 0 {
+			t.Fatal("expected multi-overload direct calls to populate checkerCache.typeCallSigs instead of rescanning declarations per call")
+		}
+	})
 }

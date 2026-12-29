@@ -260,14 +260,13 @@ type noMisusedPromisesChecker struct {
 	// return). A lookup of a `then` symbol at a particular location can
 	// observe narrowing. Results without such a lookup are valid everywhere.
 	typeClassCache map[*checker.Type]uint8
-	// Per-file memoization of types proven to have at least one constituent
-	// without a `"then"` property (location-independent negative result for
-	// isAlwaysThenable).
+	// Per-file memoization of types directly observed to have
+	// Checker_getPropertyOfType(tc, t, "then") == nil.
 	typeNoThen map[*checker.Type]struct{}
-	// Per-file memoization for non-generic signatures: true means every fixed
-	// parameter (and rest array element type, if any) has neither void nor
-	// thenable call signatures and is location-insensitive; false means the
-	// signature was already inspected and cannot use the fast skip.
+	// Per-file memoization for non-generic, non-rest signatures: true means every
+	// parameter has neither void nor thenable call signatures and is
+	// location-insensitive; false means the signature was already inspected and
+	// cannot use the fast skip.
 	sigAllNonFn map[*checker.Signature]bool
 
 	// 1-entry cache for the enclosing ObjectLiteralExpression's contextual type.
@@ -530,27 +529,17 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 	if rawType == nil || c.isNotThenableByFlags(rawType) {
 		return false
 	}
-	if _, ok := c.typeNoThen[rawType]; ok {
-		return false
-	}
 	apparent := checker.Checker_getApparentType(tc, rawType)
 	if !utils.IsUnionType(apparent) {
-		if apparent != rawType {
-			if c.isNotThenableByFlags(apparent) {
-				c.markNoThen(rawType)
-				return false
-			}
-			if _, ok := c.typeNoThen[apparent]; ok {
-				c.markNoThen(rawType)
-				return false
-			}
+		if c.isNotThenableByFlags(apparent) {
+			return false
+		}
+		if _, ok := c.typeNoThen[apparent]; ok {
+			return false
 		}
 		thenProp := checker.Checker_getPropertyOfType(tc, apparent, "then")
 		if thenProp == nil {
 			c.markNoThen(apparent)
-			if rawType != apparent {
-				c.markNoThen(rawType)
-			}
 			return false
 		}
 		return c.hasThenableCallback(thenProp, node)
@@ -560,11 +549,9 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 	// Checker_getPropertyOfType("then") on any constituent (e.g. Promise<T> | undefined).
 	for _, subType := range parts {
 		if c.isNotThenableByFlags(subType) {
-			c.markNoThen(rawType)
 			return false
 		}
 		if _, ok := c.typeNoThen[subType]; ok {
-			c.markNoThen(rawType)
 			return false
 		}
 	}
@@ -574,7 +561,6 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 		thenProp := checker.Checker_getPropertyOfType(tc, subType, "then")
 		if thenProp == nil {
 			c.markNoThen(subType)
-			c.markNoThen(rawType)
 			return false
 		}
 		thenProps = append(thenProps, thenProp)
@@ -698,21 +684,10 @@ func (c *noMisusedPromisesChecker) isPromiseFinallyMethod(node *ast.Node) bool {
 	return typeutil.IsPromiseLike(program.FromContext(&c.ctx), c.ctx.TypeChecker, objectType)
 }
 
-func (c *noMisusedPromisesChecker) isParamCleanNonFn(tc *checker.Checker, parameter *ast.Symbol, isRest bool) bool {
+func (c *noMisusedPromisesChecker) isParamCleanNonFn(tc *checker.Checker, parameter *ast.Symbol) bool {
 	paramType := tc.GetTypeOfSymbolAtLocation(parameter, nil)
 	if paramType == nil {
 		return false
-	}
-	if isRest {
-		if !checker.Checker_isArrayType(tc, paramType) {
-			return false
-		}
-		typeArgs := checker.Checker_getTypeArguments(tc, paramType)
-		if len(typeArgs) == 0 || typeArgs[0] == nil {
-			return false
-		}
-		class, locSens := c.classifyFunctionTypeEx(nil, typeArgs[0])
-		return class == 0 && !locSens
 	}
 	class, locSens := c.classifyFunctionTypeEx(nil, paramType)
 	return class == 0 && !locSens
@@ -816,9 +791,8 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		}
 
 		// Fast path: if every signature of a single non-instantiable callee is
-		// already known to be non-generic and have zero void/thenable parameters
-		// (including rest array element types), this call site cannot trigger
-		// voidReturnArgument.
+		// already known to be non-generic, non-rest, and have zero void/thenable
+		// parameters, this call site cannot trigger voidReturnArgument.
 		if canSkipContextual && len(subTypes) == 1 && c.sigAllNonFn != nil {
 			allCachedNonFn := true
 			for _, signature := range signatures {
@@ -866,7 +840,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 				}
 			}
 			_, sigChecked := c.sigAllNonFn[signature]
-			canCacheSigNonFn := !hasTypeParams && !sigChecked
+			canCacheSigNonFn := !hasTypeParams && !sigHasRest && !sigChecked
 			var checkedParamMask uint64
 			for index, parameter := range params {
 				if index >= len(args) {
@@ -874,42 +848,23 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 				}
 				decl := parameter.ValueDeclaration()
 				if decl != nil && utils.IsRestParameterDeclaration(decl) {
+					canCacheSigNonFn = false
 					if index < minRestIndex {
 						minRestIndex = index
 					}
 					paramType := tc.GetTypeOfSymbolAtLocation(parameter, callee)
-					if calleeSensitive && tc.GetTypeOfSymbolAtLocation(parameter, nil) != paramType {
-						canCacheSigNonFn = false
-						canSkipContextual = false
-					}
 					if checker.Checker_isArrayType(tc, paramType) {
-						typeArgs := checker.Checker_getTypeArguments(tc, paramType)
-						if len(typeArgs) == 0 {
-							canCacheSigNonFn = false
-							continue
-						}
-						elemType := typeArgs[0]
 						lastCandidate := c.lastCallableArgIndex(args, index, len(args))
 						if lastCandidate < 0 {
-							if canCacheSigNonFn {
-								if elemType == nil {
-									canCacheSigNonFn = false
-								} else if elemClass, elemLocSens := c.classifyFunctionTypeEx(nil, elemType); elemClass != 0 || elemLocSens {
-									canCacheSigNonFn = false
-								} else if index < 64 {
-									checkedParamMask |= 1 << uint(index)
-								}
-							}
+							continue
+						}
+						typeArgs := checker.Checker_getTypeArguments(tc, paramType)
+						if len(typeArgs) == 0 {
 							continue
 						}
 						ensureIndex(lastCandidate)
-						elemClass, elemLocSens := c.classifyFunctionTypeEx(callee, elemType)
-						if elemClass != 0 || elemLocSens {
-							canCacheSigNonFn = false
-						} else if index < 64 {
-							checkedParamMask |= 1 << uint(index)
-						}
-						mask := argTouched | classToArgMask(elemClass)
+						elemType := typeArgs[0]
+						mask := argTouched | classToArgMask(c.classifyFunctionType(callee, elemType))
 						if mask&argThenable != 0 {
 							for i := index; i <= lastCandidate; i++ {
 								states[i] |= mask
@@ -925,25 +880,19 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 								states[i] |= mask
 							}
 						}
-					} else {
-						canCacheSigNonFn = false
-						if checker.IsTupleType(paramType) {
-							typeArgs := checker.Checker_getTypeArguments(tc, paramType)
-							end := min(len(args), index+len(typeArgs))
-							if lastCandidate := c.lastCallableArgIndex(args, index, end); lastCandidate >= index {
-								ensureIndex(lastCandidate)
-								for i := index; i <= lastCandidate; i++ {
-									if !c.isGuaranteedNonCallable(args[i]) {
-										recordParamType(typeArgs[i-index], i)
-									}
+					} else if checker.IsTupleType(paramType) {
+						typeArgs := checker.Checker_getTypeArguments(tc, paramType)
+						end := min(len(args), index+len(typeArgs))
+						if lastCandidate := c.lastCallableArgIndex(args, index, end); lastCandidate >= index {
+							ensureIndex(lastCandidate)
+							for i := index; i <= lastCandidate; i++ {
+								if !c.isGuaranteedNonCallable(args[i]) {
+									recordParamType(typeArgs[i-index], i)
 								}
 							}
 						}
 					}
 					continue
-				}
-				if sigHasRest && index == len(params)-1 {
-					canCacheSigNonFn = false
 				}
 
 				if index < len(states) && states[index]&(argThenable|argSkip) != 0 {
@@ -971,17 +920,20 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					canCacheSigNonFn = false
 				}
 			}
-			if !hasTypeParams && !sigChecked {
+			if !hasTypeParams && !sigHasRest && !sigChecked {
 				if canCacheSigNonFn {
-					// Verify any parameters not checked in the main loop (omitted
-					// optional/rest params or positions with literal/skipped args).
+					// Verify any fixed parameters not checked in the main loop
+					// (omitted optional params or positions with literal/skipped args).
 					for index, parameter := range params {
 						if index < 64 && checkedParamMask&(1<<uint(index)) != 0 {
 							continue
 						}
 						decl := parameter.ValueDeclaration()
-						isRest := (sigHasRest && index == len(params)-1) || (decl != nil && utils.IsRestParameterDeclaration(decl))
-						if !c.isParamCleanNonFn(tc, parameter, isRest) {
+						if decl != nil && utils.IsRestParameterDeclaration(decl) {
+							canCacheSigNonFn = false
+							break
+						}
+						if !c.isParamCleanNonFn(tc, parameter) {
 							canCacheSigNonFn = false
 							break
 						}
