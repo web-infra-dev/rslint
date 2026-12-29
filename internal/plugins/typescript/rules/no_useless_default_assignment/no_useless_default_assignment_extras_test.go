@@ -7,12 +7,15 @@ package no_useless_default_assignment
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -20,6 +23,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUselessDefaultAssignmentEditDemand(t *testing.T) {
@@ -2191,4 +2195,526 @@ for ([a] of arr) {}
 			},
 		},
 	)
+}
+
+func buildDiamondMappedTupleCode(layers int, baseConstraint string, withDefault bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "function diamond<\n  T0 extends %s,\n", baseConstraint)
+	b.WriteString("  A1 extends Readonly<T0>,\n  B1 extends Readonly<T0>,\n")
+	for k := 2; k <= layers; k++ {
+		fmt.Fprintf(&b, "  A%d extends Readonly<A%d | B%d>,\n", k, k-1, k-1)
+		fmt.Fprintf(&b, "  B%d extends Readonly<A%d | B%d>,\n", k, k-1, k-1)
+	}
+	fmt.Fprintf(&b, ">(xs: [Readonly<A%d | B%d>]) {\n", layers, layers)
+	if withDefault {
+		b.WriteString("  const [x = {}] = xs;\n")
+	} else {
+		b.WriteString("  const [x] = xs;\n")
+	}
+	b.WriteString("  return x;\n}\n")
+	return b.String()
+}
+
+func TestNoUselessDefaultAssignmentDiamondTypeMemoization(t *testing.T) {
+	const layers = 20
+	nonUndefinedCode := buildDiamondMappedTupleCode(layers, "object", true)
+	nonUndefinedFixed := buildDiamondMappedTupleCode(layers, "object", false)
+	maybeUndefinedCode := buildDiamondMappedTupleCode(layers, "object | undefined", true)
+	defaultLine := 2 + 2*layers + 2
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			{Code: maybeUndefinedCode},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: nonUndefinedCode,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      defaultLine,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{nonUndefinedFixed},
+			},
+		},
+	)
+}
+
+func TestNoUselessDefaultAssignmentSCCAndExpandingTypes(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessDefaultAssignmentRule,
+		[]rule_tester.ValidTestCase{
+			// Expanding conditional/mapped deferred type must hit the depth cap cleanly instead of hanging.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+function f<T>(xs: [GrowDeferred<T>]) {
+  const [x = 1] = xs;
+  return x;
+}
+`,
+			},
+			// Depth-capped expanding union with a resolved sibling must stay conservative and avoid false positives.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+function f<T>(xs: [GrowDeferred<T> | string]) {
+  const [x = 1] = xs;
+  return x;
+}
+`,
+			},
+			// Depth-capped branch paired with an actually undefined sibling must remain valid.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function f<T, A extends Walk<T>>(xs: [A | undefined]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+			},
+			// Skipped expanding intersection constituent warmed for a depth-capped sibling must stay conservative and bounded.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function f<T, A extends Walk<T>>(xs: [A | ({ key: string } & GrowDeferred<T>)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+			},
+			// Large mapped-type union short-circuiting on `undefined` produces zero diagnostics without scanning skipped members.
+			{
+				Code: `
+type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type Key = ` + "`${Digit}${Digit}${Digit}${Digit}`" + `;
+type Choices = { [K in Key]: Readonly<{ key: K }> }[Key];
+function read(xs: [Choices | undefined], fallback: unknown) {
+  const [x = fallback] = xs;
+  return x;
+}
+`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Mutual SCC whose anchor resolves non-undefined via intersection must invalidate tentative true entries.
+			{
+				Code: `
+function f<A extends Readonly<B> & { tag: 1 }, B extends Readonly<A>>(both: { p: A | B }) {
+  const { p = { tag: 1 } as any } = both;
+  return p;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    15,
+						EndColumn: 32,
+					},
+				},
+				Output: []string{`
+function f<A extends Readonly<B> & { tag: 1 }, B extends Readonly<A>>(both: { p: A | B }) {
+  const { p } = both;
+  return p;
+}
+`},
+			},
+			// Self-referential cycle resolving non-undefined via intersection must not poison sibling U extends Readonly<T>.
+			{
+				Code: `
+function f<T extends Readonly<T> & { ok: true }, U extends Readonly<T>>(xs: [T | U]) {
+  const [x = { ok: true } as any] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      3,
+						Column:    14,
+						EndColumn: 33,
+					},
+				},
+				Output: []string{`
+function f<T extends Readonly<T> & { ok: true }, U extends Readonly<T>>(xs: [T | U]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Depth-capped cycle anchor in a deep branch must roll back tentative true entries
+			// so a shallower query of cycle member B still proves non-undefined in both intersection and union forms.
+			{
+				Code: buildDepthCappedCycleAnchorCode("D0 & B", true),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      38,
+						Column:    14,
+						EndColumn: 31,
+					},
+				},
+				Output: []string{buildDepthCappedCycleAnchorCode("D0 & B", false)},
+			},
+			{
+				Code: buildDepthCappedCycleAnchorCode("(D0 & { ok: true }) | B", true),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      38,
+						Column:    14,
+						EndColumn: 31,
+					},
+				},
+				Output: []string{buildDepthCappedCycleAnchorCode("(D0 & { ok: true }) | B", false)},
+			},
+			// Union order independence when one member hits the depth cap and another member resolves the shared tail.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function second<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | M]) {
+  const [x] = xs;
+  return x;
+}
+
+function second<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z | M]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Multi-step union chain and intersection order independence across depth-capped branches.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function chain<T, A extends Walk<T>, B extends Walk<T, [0, 0]>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | B | M]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interFirst<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (M | undefined)]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interSecond<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z & (M | undefined)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      17,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function chain<T, A extends Walk<T>, B extends Walk<T, [0, 0]>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | B | M]) {
+  const [x] = xs;
+  return x;
+}
+
+function interFirst<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (M | undefined)]) {
+  const [x] = xs;
+  return x;
+}
+
+function interSecond<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z & (M | undefined)]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Short-circuited intersection/union siblings must still warm shared tails for depth-capped branches regardless of constituent order.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | (M & { key: string })]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function second<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | ({ key: string } & M)]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function third<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [({ key: string } & M) | A]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function indirect<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>, S extends { key: string } & M>(xs: [A | S]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interShortCircuitUnion<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (T | M)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      17,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      22,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      27,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | (M & { key: string })]) {
+  const [x] = xs;
+  return x;
+}
+
+function second<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | ({ key: string } & M)]) {
+  const [x] = xs;
+  return x;
+}
+
+function third<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [({ key: string } & M) | A]) {
+  const [x] = xs;
+  return x;
+}
+
+function indirect<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>, S extends { key: string } & M>(xs: [A | S]) {
+  const [x] = xs;
+  return x;
+}
+
+function interShortCircuitUnion<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (T | M)]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+		},
+	)
+}
+
+func buildDepthCappedCycleAnchorCode(paramType string, withDefault bool) string {
+	var b strings.Builder
+	b.WriteString("function depthCappedCycle<\n")
+	for i := range 28 {
+		fmt.Fprintf(&b, "  D%d extends Readonly<D%d>,\n", i, i+1)
+	}
+	b.WriteString("  D28 extends A,\n")
+	b.WriteString("  A extends Readonly<B> & C0,\n")
+	b.WriteString("  B extends Readonly<A>,\n")
+	b.WriteString("  C0 extends Readonly<C1>,\n")
+	b.WriteString("  C1 extends Readonly<C2>,\n")
+	b.WriteString("  C2 extends Readonly<C3>,\n")
+	b.WriteString("  C3 extends { tag: 1 },\n")
+	fmt.Fprintf(&b, ">(xs: [%s]) {\n", paramType)
+	if withDefault {
+		b.WriteString("  const [x = { tag: 1 } as any] = xs;\n")
+	} else {
+		b.WriteString("  const [x] = xs;\n")
+	}
+	b.WriteString("  return x;\n}\n")
+	return b.String()
+}
+
+func TestNoUselessDefaultAssignmentLargeUnionNoSkippedAllocation(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "large_union_short_circuit.ts")
+	code := `
+type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type Key = ` + "`${Digit}${Digit}${Digit}${Digit}`" + `;
+type Choices = { [K in Key]: Readonly<{ key: K }> }[Key];
+function readTop(xs: [Choices | undefined], fallback: unknown) {
+  const [x = fallback] = xs;
+  return x;
+}
+function readNested<T extends Choices | undefined>(xs: [T], fallback: unknown) {
+  const [x = fallback] = xs;
+  return x;
+}
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	prog, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	sf := prog.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	if sf == nil {
+		t.Fatal("missing source file")
+	}
+	tc, done := prog.GetTypeChecker(t.Context())
+	defer done()
+
+	params := map[string]*ast.Node{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsFunctionDeclaration(node) && node.Name() != nil && len(node.Parameters()) > 0 {
+			params[node.Name().Text()] = node.Parameters()[0]
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sf.AsNode())
+
+	getTupleSlot0 := func(t *testing.T, fnName string) *checker.Type {
+		t.Helper()
+		param := params[fnName]
+		if param == nil {
+			t.Fatalf("missing parameter for %s", fnName)
+		}
+		tupleType := tc.GetTypeAtLocation(param)
+		if !checker.IsTupleType(tupleType) {
+			t.Fatalf("%s: expected tuple type, got %s", fnName, tc.TypeToString(tupleType))
+		}
+		args := checker.Checker_getTypeArguments(tc, tupleType)
+		if len(args) != 1 || args[0] == nil {
+			t.Fatalf("%s: expected 1 tuple type argument, got %d", fnName, len(args))
+		}
+		return args[0]
+	}
+
+	t.Run("top-level resolved union records zero skipped batches", func(t *testing.T) {
+		elemType := getTupleSlot0(t, "readTop")
+		memo := &undefinedCheckMemo{
+			states: make(map[*checker.Type]undefinedCheckState),
+		}
+		if !typeCanBeUndefined(tc, elemType, memo) {
+			t.Fatal("expected Choices | undefined to report canBeUndefined=true")
+		}
+		if memo.steps != 1 {
+			t.Fatalf("expected minimal 1 step on top-level union short-circuit, got %d", memo.steps)
+		}
+		if len(memo.skipped) != 0 || cap(memo.skipped) != 0 {
+			t.Fatalf("expected 0 skipped allocations at top level, got len=%d cap=%d", len(memo.skipped), cap(memo.skipped))
+		}
+	})
+
+	t.Run("nested resolved union stores single O(1) batch without scanning members", func(t *testing.T) {
+		elemType := getTupleSlot0(t, "readNested")
+		memo := &undefinedCheckMemo{
+			states: make(map[*checker.Type]undefinedCheckState),
+		}
+		if !typeCanBeUndefined(tc, elemType, memo) {
+			t.Fatal("expected T extends Choices | undefined to report canBeUndefined=true")
+		}
+		if memo.steps != 2 {
+			t.Fatalf("expected minimal 2 steps on nested union short-circuit, got %d", memo.steps)
+		}
+		if len(memo.skipped) != 1 {
+			t.Fatalf("expected 1 O(1) skipped batch for nested union, got %d", len(memo.skipped))
+		}
+		if memo.skipped[0].depth != 2 {
+			t.Fatalf("expected skipped batch depth=2, got %d", memo.skipped[0].depth)
+		}
+		if len(memo.skipped[0].parts) != 10000 {
+			t.Fatalf("expected skipped batch to hold unvisited 10,000-element tail slice, got %d", len(memo.skipped[0].parts))
+		}
+	})
 }

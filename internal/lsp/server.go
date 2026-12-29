@@ -347,8 +347,32 @@ func (s *Server) RefreshDiagnostics(ctx context.Context) error {
 
 // PublishDiagnostics queues document diagnostics for the client.
 func (s *Server) PublishDiagnostics(ctx context.Context, params *lsproto.PublishDiagnosticsParams) error {
-	s.outgoingQueue <- lsproto.TextDocumentPublishDiagnosticsInfo.NewNotificationMessage(params).Message()
-	return nil
+	var done <-chan struct{}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		done = ctx.Done()
+	}
+	var bgDone <-chan struct{}
+	bg := s.backgroundCtx
+	if bg != nil {
+		if err := bg.Err(); err != nil {
+			return err
+		}
+		if ch := bg.Done(); ch != done {
+			bgDone = ch
+		}
+	}
+	msg := lsproto.TextDocumentPublishDiagnosticsInfo.NewNotificationMessage(params).Message()
+	select {
+	case s.outgoingQueue <- msg:
+		return nil
+	case <-done:
+		return ctx.Err()
+	case <-bgDone:
+		return bg.Err()
+	}
 }
 
 func (s *Server) Run() error {
@@ -389,6 +413,9 @@ func (s *Server) readLoop(ctx context.Context) error {
 				s.sendError(nil, err)
 				continue
 			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -437,7 +464,14 @@ func (s *Server) readLoop(ctx context.Context) error {
 					s.dispatchRequest(ctx, req, func() {})
 					continue
 				}
-				s.requestQueue <- req
+				select {
+				case s.requestQueue <- req:
+				case <-ctx.Done():
+					if req.ID != nil {
+						s.finishClientRequest(req.ID)
+					}
+					return ctx.Err()
+				}
 			}
 		}
 	}
@@ -718,7 +752,19 @@ func (s *Server) sendError(id *jsonrpc.ID, err error) {
 }
 
 func (s *Server) sendResponse(resp *lsproto.ResponseMessage) {
-	s.outgoingQueue <- resp.Message()
+	msg := resp.Message()
+	bg := s.backgroundCtx
+	if bg == nil {
+		s.outgoingQueue <- msg
+		return
+	}
+	if bg.Err() != nil {
+		return
+	}
+	select {
+	case s.outgoingQueue <- msg:
+	case <-bg.Done():
+	}
 }
 
 func (s *Server) handleRequestOrNotification(ctx context.Context, req *lsproto.RequestMessage) error {

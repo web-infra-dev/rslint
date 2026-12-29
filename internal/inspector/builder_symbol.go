@@ -49,6 +49,10 @@ func (b *Builder) BuildShallowSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
 // BuildSymbolInfo builds SymbolInfo from a Symbol
 // Returns nil for internal/synthetic symbols (compiler-generated virtual symbols)
 func (b *Builder) BuildSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
+	return b.buildSymbolInfo(symbol, &inspectState{}, maxInspectDepth)
+}
+
+func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth int) *SymbolInfo {
 	if symbol == nil {
 		return nil
 	}
@@ -57,6 +61,17 @@ func (b *Builder) BuildSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
 	if IsInternalSymbol(symbol) {
 		return nil
 	}
+	if depth <= 0 {
+		return b.BuildShallowSymbolInfo(symbol)
+	}
+	if _, seen := state.symbols[symbol]; seen {
+		return b.BuildShallowSymbolInfo(symbol)
+	}
+	if state.symbols == nil {
+		state.symbols = make(map[*ast.Symbol]struct{})
+	}
+	state.symbols[symbol] = struct{}{}
+	defer delete(state.symbols, symbol)
 
 	info := &SymbolInfo{
 		Id:             uint64(ast.GetSymbolId(symbol)),
@@ -104,7 +119,7 @@ func (b *Builder) BuildSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
 	if members := symbol.Members(); members.Len() > 0 {
 		info.Members = make([]*SymbolInfo, 0, members.Len())
 		for _, member := range members.All() {
-			info.Members = append(info.Members, b.BuildSymbolInfo(member))
+			info.Members = append(info.Members, b.buildSymbolInfo(member, state, depth-1))
 		}
 	}
 
@@ -112,7 +127,7 @@ func (b *Builder) BuildSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
 	if exports := symbol.Exports(); exports.Len() > 0 {
 		info.Exports = make([]*SymbolInfo, 0, exports.Len())
 		for _, exp := range exports.All() {
-			info.Exports = append(info.Exports, b.BuildSymbolInfo(exp))
+			info.Exports = append(info.Exports, b.buildSymbolInfo(exp, state, depth-1))
 		}
 	}
 

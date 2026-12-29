@@ -691,6 +691,9 @@ func uniqueJSDocReturnTag(doc *ast.Node, allowTypeTag bool, source string, scope
 func parseCallableJSDoc(comment string, scope *ast.Node) []*ast.Node {
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.js", PathKey: "/annotation.js"},
 		comment+"\nconst documented = 0;", core.ScriptKindJS)
+	if file == nil || file.Statements == nil || len(file.Statements.Nodes) == 0 {
+		return nil
+	}
 	docs := file.Statements.Nodes[0].JSDoc(file)
 	for _, doc := range docs {
 		// Resolve names in the original lexical scope.
@@ -739,10 +742,15 @@ func adaptClosureCallableTag(tag *ast.Node, source string, scope *ast.Node) (*as
 	}
 	// Call signatures preserve the grouping of Closure callables under ? and !.
 	normalized, changed := normalizeClosureFunctionTypes(braced[1 : end-1])
-	if !changed {
+	if !changed || strings.Contains(normalized, "*/") {
 		return tag, source
 	}
-	comment := "/** " + source[tag.Pos():expression.Pos()+brace] + "{" + normalized + braced[end-1:] + " */"
+	prefix := source[tag.Pos() : expression.Pos()+brace]
+	suffix := braced[end-1:]
+	if strings.Contains(prefix, "*/") || strings.Contains(suffix, "*/") {
+		return tag, source
+	}
+	comment := "/** " + prefix + "{" + normalized + suffix + " */"
 	for _, doc := range parseCallableJSDoc(comment, scope) {
 		if tags := doc.AsJSDoc().Tags; tags != nil && len(tags.Nodes) != 0 {
 			if parsed := tags.Nodes[0]; parsed.Kind == tag.Kind && parsed.TypeExpression() != nil {

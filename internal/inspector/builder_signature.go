@@ -48,11 +48,61 @@ func (b *Builder) BuildShallowSignatureInfo(sig *checker.Signature) *SignatureIn
 	return info
 }
 
+func countDirectSignatureTypeVisits(typeParams []*checker.Type, returnType *checker.Type, pred *checker.TypePredicate, state *inspectState, childDepth int) int {
+	if childDepth <= 0 {
+		return 0
+	}
+	count := 0
+	for _, tp := range typeParams {
+		if state.canVisitType(tp, childDepth) {
+			count++
+		}
+	}
+	if state.canVisitType(returnType, childDepth) {
+		count++
+	}
+	if pred != nil && state.canVisitType(pred.Type(), childDepth) {
+		count++
+	}
+	return count
+}
+
+func (b *Builder) signatureDirectTypeVisitCount(sig *checker.Signature, state *inspectState, sigDepth int) int {
+	if sig == nil || sigDepth <= 1 {
+		return 0
+	}
+	if _, seen := state.signatures[sig]; seen {
+		return 0
+	}
+	return countDirectSignatureTypeVisits(
+		sig.TypeParameters(),
+		b.checker.GetReturnTypeOfSignature(sig),
+		b.checker.GetTypePredicateOfSignature(sig),
+		state,
+		sigDepth-1,
+	)
+}
+
 // BuildSignatureInfo builds SignatureInfo from a Signature
 func (b *Builder) BuildSignatureInfo(sig *checker.Signature) *SignatureInfo {
+	return b.buildSignatureInfo(sig, &inspectState{}, maxInspectDepth)
+}
+
+func (b *Builder) buildSignatureInfo(sig *checker.Signature, state *inspectState, depth int) *SignatureInfo {
 	if sig == nil {
 		return nil
 	}
+	if depth <= 0 {
+		return b.BuildShallowSignatureInfo(sig)
+	}
+	if _, seen := state.signatures[sig]; seen {
+		return b.BuildShallowSignatureInfo(sig)
+	}
+	if state.signatures == nil {
+		state.signatures = make(map[*checker.Signature]struct{})
+	}
+	state.signatures[sig] = struct{}{}
+	defer delete(state.signatures, sig)
 
 	// Get flags
 	flags := sig.Flags()
@@ -91,37 +141,54 @@ func (b *Builder) BuildSignatureInfo(sig *checker.Signature) *SignatureInfo {
 		}
 	}
 
+	childDepth := depth - 1
+
 	// Parameters as symbols (full for detailed info)
 	if len(params) > 0 {
 		info.Parameters = make([]*SymbolInfo, 0, len(params))
 		for _, param := range params {
-			info.Parameters = append(info.Parameters, b.BuildSymbolInfo(param))
+			info.Parameters = append(info.Parameters, b.buildSymbolInfo(param, state, childDepth))
 		}
 	}
 
 	// This parameter as symbol (full for detailed info)
 	if thisSym := sig.ThisParameter(); thisSym != nil {
-		info.ThisParameter = b.BuildSymbolInfo(thisSym)
+		info.ThisParameter = b.buildSymbolInfo(thisSym, state, childDepth)
+	}
+
+	typeParams := sig.TypeParameters()
+	returnType := b.checker.GetReturnTypeOfSignature(sig)
+	pred := b.checker.GetTypePredicateOfSignature(sig)
+
+	directCount := countDirectSignatureTypeVisits(typeParams, returnType, pred, state, childDepth)
+	reserved := state.reserveTypeVisits(directCount)
+	defer func() {
+		state.reserved -= reserved
+	}()
+	buildChild := func(child *checker.Type) *TypeInfo {
+		if reserved > 0 && state.canVisitType(child, childDepth) {
+			reserved--
+			state.reserved--
+		}
+		return b.buildTypeInfo(child, state, childDepth)
 	}
 
 	// Type parameters as full types
-	typeParams := sig.TypeParameters()
 	if len(typeParams) > 0 {
 		info.TypeParameters = make([]*TypeInfo, 0, len(typeParams))
 		for _, tp := range typeParams {
-			info.TypeParameters = append(info.TypeParameters, b.BuildTypeInfo(tp))
+			info.TypeParameters = append(info.TypeParameters, buildChild(tp))
 		}
 	}
 
 	// Return type (full type info)
-	returnType := b.checker.GetReturnTypeOfSignature(sig)
 	if returnType != nil {
-		info.ReturnType = b.BuildTypeInfo(returnType)
+		info.ReturnType = buildChild(returnType)
 	}
 
 	// Type predicate (with full type)
-	if pred := b.checker.GetTypePredicateOfSignature(sig); pred != nil {
-		info.TypePredicate = b.buildTypePredicateInfo(pred)
+	if pred != nil {
+		info.TypePredicate = b.buildTypePredicateInfo(pred, buildChild)
 	}
 
 	// Declaration (shallow node info for lazy loading)
@@ -133,7 +200,7 @@ func (b *Builder) BuildSignatureInfo(sig *checker.Signature) *SignatureInfo {
 }
 
 // buildTypePredicateInfo builds TypePredicateInfo with full type info
-func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate) *TypePredicateInfo {
+func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate, buildChild func(*checker.Type) *TypeInfo) *TypePredicateInfo {
 	if pred == nil {
 		return nil
 	}
@@ -163,7 +230,7 @@ func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate) *TypePredi
 
 	// Predicate type (full)
 	if t := pred.Type(); t != nil {
-		info.Type = b.BuildTypeInfo(t)
+		info.Type = buildChild(t)
 	}
 
 	return info

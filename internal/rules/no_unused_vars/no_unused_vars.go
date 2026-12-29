@@ -1897,6 +1897,28 @@ func typeParameterSymbol(node *ast.Node, name string) *ast.Symbol {
 	return nil
 }
 
+// enumMemberName extracts the static member name bound by TypeScript's binder
+// (matching binder.getDeclarationName: property-name literals or unparenthesized
+// string/numeric-literal-like computed property names).
+func enumMemberName(nameNode *ast.Node) (string, bool) {
+	if nameNode == nil {
+		return "", false
+	}
+	if ast.IsPropertyNameLiteral(nameNode) {
+		return nameNode.Text(), true
+	}
+	if nameNode.Kind == ast.KindComputedPropertyName {
+		cpn := nameNode.AsComputedPropertyName()
+		if cpn == nil || cpn.Expression == nil {
+			return "", false
+		}
+		if ast.IsStringOrNumericLiteralLike(cpn.Expression) {
+			return cpn.Expression.Text(), true
+		}
+	}
+	return "", false
+}
+
 func enumMemberSymbol(node *ast.Node, name string) *ast.Symbol {
 	if node == nil || node.Kind != ast.KindEnumDeclaration {
 		return nil
@@ -1906,7 +1928,10 @@ func enumMemberSymbol(node *ast.Node, name string) *ast.Symbol {
 		return nil
 	}
 	for _, member := range memberList.Nodes {
-		if member != nil && member.Name() != nil && member.Name().Text() == name {
+		if member == nil {
+			continue
+		}
+		if memberName, ok := enumMemberName(member.Name()); ok && memberName == name {
 			return member.Symbol()
 		}
 	}

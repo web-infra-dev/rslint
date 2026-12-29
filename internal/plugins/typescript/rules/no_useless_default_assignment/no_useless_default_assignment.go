@@ -349,6 +349,126 @@ func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Ty
 	})
 }
 
+const (
+	maxUndefinedCheckDepth = 64
+	maxUndefinedCheckSteps = 4096
+)
+
+type undefinedCheckState uint8
+
+const (
+	undefinedCheckUnseen undefinedCheckState = iota
+	undefinedCheckVisiting
+	undefinedCheckVisitingCycle
+	undefinedCheckFalse
+	undefinedCheckTrue
+)
+
+type skippedUndefinedBatch struct {
+	parts []*checker.Type
+	depth int
+}
+
+// undefinedCheckMemo tracks visiting/resolved states for typeCanBeUndefined.
+// Active cycles conservatively return true; when a cycle anchor later resolves
+// to false (for example via another intersection constituent), tentative true
+// results recorded inside that cycle are cleared so sibling checks can
+// re-evaluate against the resolved false anchor.
+type undefinedCheckMemo struct {
+	states       map[*checker.Type]undefinedCheckState
+	tentative    []*checker.Type
+	skipped      []skippedUndefinedBatch
+	activeCycles int
+	steps        int
+	resolved     int
+	warming      bool
+}
+
+func needsUndefinedCheckMemo(t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	flags := checker.Type_flags(t)
+	if flags&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
+		return false
+	}
+	if flags&checker.TypeFlagsObject != 0 && checker.Type_objectFlags(t)&checker.ObjectFlagsMapped != 0 {
+		return true
+	}
+	return flags&(checker.TypeFlagsUnion|
+		checker.TypeFlagsIntersection|
+		checker.TypeFlagsTypeParameter|
+		checker.TypeFlagsIndexedAccess|
+		checker.TypeFlagsConditional|
+		checker.TypeFlagsSubstitution|
+		checker.TypeFlagsStringMapping) != 0
+}
+
+func recordSkippedUndefinedChecks(memo *undefinedCheckMemo, parts []*checker.Type, parentDepth int) {
+	if parentDepth == 0 || parentDepth+1 >= maxUndefinedCheckDepth || len(parts) == 0 {
+		return
+	}
+	memo.skipped = append(memo.skipped, skippedUndefinedBatch{
+		parts: parts,
+		depth: parentDepth + 1,
+	})
+}
+
+// warmSkippedUndefinedChecks evaluates union/intersection constituents that
+// were skipped by earlier short-circuits within the current subtree (at or
+// after `mark`) so shared sub-types can populate memo before retrying
+// depth-capped deferred branches. Scoping to `memo.skipped[mark:]` avoids
+// warming sibling skipped items from outer frames while an inner branch is
+// still actively visiting shared nodes on the recursion stack.
+func warmSkippedUndefinedChecks(tc *checker.Checker, memo *undefinedCheckMemo, mark int) bool {
+	if memo.warming || mark >= len(memo.skipped) || memo.steps >= maxUndefinedCheckSteps {
+		return false
+	}
+	memo.warming = true
+	defer func() {
+		memo.warming = false
+	}()
+
+	before := memo.resolved
+	batches := append([]skippedUndefinedBatch(nil), memo.skipped[mark:]...)
+	memo.skipped = memo.skipped[:mark]
+	for i, batch := range batches {
+		if memo.steps >= maxUndefinedCheckSteps {
+			memo.skipped = append(memo.skipped, batches[i:]...)
+			break
+		}
+		var requeue []*checker.Type
+		for j, part := range batch.parts {
+			if memo.steps >= maxUndefinedCheckSteps {
+				if len(requeue) > 0 {
+					memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: requeue, depth: batch.depth})
+				}
+				memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: batch.parts[j:], depth: batch.depth})
+				memo.skipped = append(memo.skipped, batches[i+1:]...)
+				return memo.resolved > before
+			}
+			if !needsUndefinedCheckMemo(part) {
+				continue
+			}
+			switch memo.states[part] {
+			case undefinedCheckTrue, undefinedCheckFalse:
+				continue
+			case undefinedCheckVisiting, undefinedCheckVisitingCycle:
+				requeue = append(requeue, part)
+				continue
+			}
+			_, partCapped := typeCanBeUndefinedVisit(tc, part, memo, batch.depth)
+			if partCapped || (memo.activeCycles > 0 && memo.states[part] == undefinedCheckTrue) {
+				requeue = append(requeue, part)
+			}
+		}
+		if len(requeue) > 0 {
+			memo.skipped = append(memo.skipped, skippedUndefinedBatch{parts: requeue, depth: batch.depth})
+		}
+	}
+	return memo.resolved > before
+}
+
 // typeCanBeUndefined conservatively reports whether a runtime value of type `t`
 // can evaluate to `undefined`. Unlike `canBeUndefined`, it resolves base
 // constraints for type parameters, indexed accesses, conditional types,
@@ -356,13 +476,18 @@ func tupleSlotGuaranteedNonUndefined(tc *checker.Checker, sourceType *checker.Ty
 // instantiable types as potentially `undefined`, handles deferred `keyof`
 // mapped types, and checks intersections so that an intersection rules out
 // `undefined` if any constituent does.
-func typeCanBeUndefined(tc *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) bool {
+func typeCanBeUndefined(tc *checker.Checker, t *checker.Type, memo *undefinedCheckMemo) bool {
+	res, _ := typeCanBeUndefinedVisit(tc, t, memo, 0)
+	return res
+}
+
+func typeCanBeUndefinedVisit(tc *checker.Checker, t *checker.Type, memo *undefinedCheckMemo, depth int) (bool, bool) {
 	if t == nil {
-		return true
+		return true, false
 	}
 	flags := checker.Type_flags(t)
 	if flags&(checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsUndefined|checker.TypeFlagsVoid) != 0 {
-		return true
+		return true, false
 	}
 	isMappedObject := flags&checker.TypeFlagsObject != 0 && checker.Type_objectFlags(t)&checker.ObjectFlagsMapped != 0
 	if !isMappedObject && flags&(checker.TypeFlagsUnion|
@@ -372,51 +497,189 @@ func typeCanBeUndefined(tc *checker.Checker, t *checker.Type, visited map[*check
 		checker.TypeFlagsConditional|
 		checker.TypeFlagsSubstitution|
 		checker.TypeFlagsStringMapping) == 0 {
-		return false
+		return false, false
 	}
-	if visited == nil {
-		visited = make(map[*checker.Type]bool)
-	} else if visited[t] {
-		return true
+	if memo == nil {
+		memo = &undefinedCheckMemo{
+			states: make(map[*checker.Type]undefinedCheckState),
+		}
+	} else {
+		switch memo.states[t] {
+		case undefinedCheckTrue:
+			return true, false
+		case undefinedCheckFalse:
+			return false, false
+		case undefinedCheckVisiting:
+			memo.states[t] = undefinedCheckVisitingCycle
+			memo.activeCycles++
+			return true, false
+		case undefinedCheckVisitingCycle:
+			return true, false
+		}
 	}
-	visited[t] = true
-	defer delete(visited, t)
+	if depth >= maxUndefinedCheckDepth || memo.steps >= maxUndefinedCheckSteps {
+		return true, true
+	}
+	memo.steps++
 
-	if flags&checker.TypeFlagsUnion != 0 {
-		for _, part := range t.Types() {
-			if typeCanBeUndefined(tc, part, visited) {
-				return true
+	mark := len(memo.tentative)
+	skippedMark := len(memo.skipped)
+	memo.states[t] = undefinedCheckVisiting
+
+	result := false
+	capped := false
+	switch {
+	case flags&checker.TypeFlagsUnion != 0:
+		parts := t.Types()
+		var deferred []*checker.Type
+		retryNeeded := false
+		for i, part := range parts {
+			hadDeferred := len(deferred) > 0
+			before := memo.resolved
+			partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+			if partUndef {
+				if !partCapped {
+					result = true
+					capped = false
+					recordSkippedUndefinedChecks(memo, parts[i+1:], depth)
+					break
+				}
+				deferred = append(deferred, part)
+			}
+			if hadDeferred && memo.resolved > before {
+				retryNeeded = true
 			}
 		}
-		return false
-	}
-	if flags&checker.TypeFlagsIntersection != 0 {
+		for !result && len(deferred) > 0 && memo.steps < maxUndefinedCheckSteps {
+			if !retryNeeded && !warmSkippedUndefinedChecks(tc, memo, skippedMark) {
+				break
+			}
+			retryNeeded = false
+			nextDeferred := deferred[:0]
+			for i, part := range deferred {
+				hadDeferred := len(nextDeferred) > 0
+				before := memo.resolved
+				partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+				if partUndef {
+					if !partCapped {
+						result = true
+						capped = false
+						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth)
+						break
+					}
+					nextDeferred = append(nextDeferred, part)
+				}
+				if hadDeferred && memo.resolved > before {
+					retryNeeded = true
+				}
+			}
+			deferred = nextDeferred
+		}
+		if !result && len(deferred) > 0 {
+			result = true
+			capped = true
+		}
+	case flags&checker.TypeFlagsIntersection != 0:
 		parts := t.Types()
 		if len(parts) == 0 {
-			return true
-		}
-		for _, part := range parts {
-			if !typeCanBeUndefined(tc, part, visited) {
-				return false
+			result = true
+		} else {
+			result = true
+			var deferred []*checker.Type
+			retryNeeded := false
+			for i, part := range parts {
+				hadDeferred := len(deferred) > 0
+				before := memo.resolved
+				partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+				if !partUndef {
+					result = false
+					capped = false
+					recordSkippedUndefinedChecks(memo, parts[i+1:], depth)
+					break
+				}
+				if partCapped {
+					deferred = append(deferred, part)
+				}
+				if hadDeferred && memo.resolved > before {
+					retryNeeded = true
+				}
+			}
+			for result && len(deferred) > 0 && memo.steps < maxUndefinedCheckSteps {
+				if !retryNeeded && !warmSkippedUndefinedChecks(tc, memo, skippedMark) {
+					break
+				}
+				retryNeeded = false
+				nextDeferred := deferred[:0]
+				for i, part := range deferred {
+					hadDeferred := len(nextDeferred) > 0
+					before := memo.resolved
+					partUndef, partCapped := typeCanBeUndefinedVisit(tc, part, memo, depth+1)
+					if !partUndef {
+						result = false
+						capped = false
+						recordSkippedUndefinedChecks(memo, deferred[i+1:], depth)
+						break
+					}
+					if partCapped {
+						nextDeferred = append(nextDeferred, part)
+					}
+					if hadDeferred && memo.resolved > before {
+						retryNeeded = true
+					}
+				}
+				deferred = nextDeferred
+			}
+			if result && len(deferred) > 0 {
+				capped = true
 			}
 		}
-		return true
-	}
-	// Deferred `keyof` mapped types (`Partial<T>`, `Readonly<T>`, `Required<T>`,
-	// `{ [K in keyof T]: ... }`, `Partial<T['a']>`) preserve `undefined` when their
-	// mapped target instantiates to `undefined`.
-	if isMappedObject {
+	case isMappedObject:
+		// Deferred `keyof` mapped types (`Partial<T>`, `Readonly<T>`, `Required<T>`,
+		// `{ [K in keyof T]: ... }`, `Partial<T['a']>`) preserve `undefined` when their
+		// mapped target instantiates to `undefined`.
 		constraintType := checker.Checker_getConstraintTypeFromMappedType(tc, t)
 		if constraintType != nil && checker.Type_flags(constraintType)&checker.TypeFlagsIndex != 0 {
-			return typeCanBeUndefined(tc, constraintType.AsIndexType().Target(), visited)
+			result, capped = typeCanBeUndefinedVisit(tc, constraintType.AsIndexType().Target(), memo, depth+1)
 		}
-		return false
+	default:
+		constraint := checker.Checker_getBaseConstraintOfType(tc, t)
+		if constraint == nil || constraint == t {
+			result = true
+		} else {
+			result, capped = typeCanBeUndefinedVisit(tc, constraint, memo, depth+1)
+		}
 	}
-	constraint := checker.Checker_getBaseConstraintOfType(tc, t)
-	if constraint == nil || constraint == t {
-		return true
+
+	wasCycleTarget := memo.states[t] == undefinedCheckVisitingCycle
+	if wasCycleTarget {
+		memo.activeCycles--
 	}
-	return typeCanBeUndefined(tc, constraint, visited)
+	if wasCycleTarget && (!result || capped) {
+		for _, x := range memo.tentative[mark:] {
+			if memo.states[x] == undefinedCheckTrue {
+				delete(memo.states, x)
+			}
+		}
+		memo.tentative = memo.tentative[:mark]
+	}
+	if !result {
+		memo.states[t] = undefinedCheckFalse
+		memo.resolved++
+	} else if capped {
+		delete(memo.states, t)
+		if memo.activeCycles == 0 {
+			memo.tentative = memo.tentative[:0]
+		}
+	} else {
+		memo.states[t] = undefinedCheckTrue
+		if memo.activeCycles > 0 {
+			memo.tentative = append(memo.tentative, t)
+		} else {
+			memo.tentative = memo.tentative[:0]
+			memo.resolved++
+		}
+	}
+	return result, capped
 }
 
 // getTypeOfBindingElementProperty is the tsgo equivalent of upstream's
