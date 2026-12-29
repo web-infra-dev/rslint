@@ -18,6 +18,8 @@
  * normally — for the runtime path it still ends in the rule-error
  * channel, but the message is now actionable.
  */
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { describe, test, expect } from 'rstack/test';
 
 import { makeMinimalProgramFrame } from '../program-frame.js';
@@ -1444,5 +1446,70 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
       },
     ]);
     expect(decodedUnaligned.comments).toEqual(commentsFirst);
+  });
+
+  test('decodeFrame lazy comments getter does not retain the input ArrayBuffer', async () => {
+    v8.setFlagsFromString('--expose_gc');
+    const triggerGC = vm.runInNewContext('gc') as () => void;
+
+    const decodeOwned = () => {
+      // Build a large (~1 MiB) frame with a comment to catch any closure
+      // context retaining `bytes` / `bytes.buffer`.
+      const src = `// keep me\n${' '.repeat(1 << 20)}`;
+      const srcBytes = Buffer.from(src, 'utf8');
+      const count = 1;
+      const valueCount = 2;
+      const listWords = 1;
+      const commentCount = 1;
+      const align4 = (n: number) => Math.ceil(n / 4) * 4;
+      const typesOff = 40;
+      const startsOff = align4(typesOff + count * 2);
+      const endsOff = startsOff + count * 4;
+      const valueStartsOff = endsOff + count * 4;
+      const valuesOff = valueStartsOff + count * 4;
+      const listsOff = valuesOff + valueCount * 4;
+      const commentsOff = listsOff + listWords * 4;
+      const sourceOff = commentsOff + commentCount * 12;
+
+      const input = new Uint8Array(sourceOff + srcBytes.length);
+      const dv = new DataView(input.buffer);
+      dv.setUint32(0, 2, true); // FLAG_STRICT_POST_ORDER
+      dv.setUint32(4, 1, true); // root = 1
+      dv.setUint32(8, count, true);
+      dv.setUint32(12, valueCount, true);
+      dv.setUint32(16, listWords, true);
+      dv.setUint32(36, commentCount, true);
+      dv.setUint16(typesOff, 0, true); // Program
+      dv.setUint32(startsOff, 0, true);
+      dv.setUint32(endsOff, src.length, true);
+      dv.setUint32(valueStartsOff, 0, true);
+      dv.setUint32(valuesOff, (2 << 29) | 0, true); // body: []
+      dv.setUint32(valuesOff + 4, 7 << 29, true); // sourceType: undefined
+      dv.setUint32(listsOff, 0, true);
+      dv.setUint32(commentsOff, 0, true); // Line
+      dv.setUint32(commentsOff + 4, 0, true);
+      dv.setUint32(commentsOff + 8, 10, true);
+      input.set(srcBytes, sourceOff);
+
+      const inputBufferRef = new WeakRef(input.buffer);
+      const decoded = decodeFrame(input);
+      return { decoded, inputBufferRef };
+    };
+
+    const { decoded, inputBufferRef } = decodeOwned();
+    // WeakRef targets cannot clear in the same job turn they were created.
+    for (
+      let attempt = 0;
+      attempt < 5 && inputBufferRef.deref() !== undefined;
+      attempt++
+    ) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      triggerGC();
+    }
+    expect(inputBufferRef.deref()).toBeUndefined();
+    // Lazy comment materialization still works after input.buffer is collected.
+    expect(decoded.comments).toEqual([
+      { type: 'Line', value: ' keep me', start: 0, end: 10 },
+    ]);
   });
 });

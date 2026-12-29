@@ -237,6 +237,42 @@ function materializeFrameComments(
   return out;
 }
 
+// Build the returned DecodedFrame in an isolated module-level scope so V8's
+// closure context for the lazy `comments` getter captures only `commentData`,
+// `text`, and `cachedComments` — never `decodeFrame`'s input buffer or scratch.
+function createDecodedFrame(
+  ast: ESTreeNode,
+  nodes: ReadonlyArray<ESTreeNode | undefined>,
+  text: string,
+  utf16ToByte: number[] | undefined,
+  hasBOM: boolean,
+  lineStarts: number[],
+  tokenTypes: Uint8Array,
+  tokenStarts: Uint32Array,
+  tokenEnds: Uint32Array,
+  commentData: Uint32Array,
+): DecodedFrame {
+  let cachedComments: FrameComment[] | undefined;
+  return {
+    ast,
+    nodes,
+    text,
+    utf16ToByte,
+    hasBOM,
+    lineStarts,
+    tokenTypes,
+    tokenStarts,
+    tokenEnds,
+    commentData,
+    get comments(): FrameComment[] {
+      if (cachedComments === undefined) {
+        cachedComments = materializeFrameComments(commentData, text);
+      }
+      return cachedComments;
+    },
+  };
+}
+
 function linkChild(child: FrameNode | null, parent: FrameNode): void {
   if (child !== null) child.parent = parent;
 }
@@ -1797,23 +1833,16 @@ export function decodeFrame(
     }
   }
   checkFrameCancellation(cancelFlag);
-  let cachedComments: FrameComment[] | undefined;
-  return {
-    ast: nodes[root],
+  return createDecodedFrame(
+    nodes[root],
     nodes,
     text,
     utf16ToByte,
-    hasBOM: (flags & FLAG_HAS_BOM) !== 0,
+    (flags & FLAG_HAS_BOM) !== 0,
     lineStarts,
     tokenTypes,
     tokenStarts,
     tokenEnds,
     commentData,
-    get comments(): FrameComment[] {
-      if (cachedComments === undefined) {
-        cachedComments = materializeFrameComments(commentData, text);
-      }
-      return cachedComments;
-    },
-  };
+  );
 }
