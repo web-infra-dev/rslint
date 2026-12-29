@@ -126,13 +126,17 @@ var AltTextRule = rule.Rule{
 	Name:   "jsx-a11y/alt-text",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		parsed := getParsedOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		parsed := getParsedOptions(ruleCtx, rawOptions)
 		opts := parsed.options
 		typesToValidate := parsed.typesToValidate
 
 		// elementType resolves the effective HTML name for a JSX node, applying
 		// jsx-a11y's polymorphicPropName / componentMap transformations.
-		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
+		elementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(node *ast.Node) {
 			nodeType := elementType(node)
@@ -174,13 +178,13 @@ var AltTextRule = rule.Rule{
 			attrs := reactutil.GetJsxElementAttributes(node)
 			switch domElement {
 			case "img":
-				checkImg(ctx, node, attrs, nodeType)
+				checkImg(ruleCtx, node, attrs, nodeType)
 			case "object":
-				checkObject(ctx, node, attrs, elementType)
+				checkObject(ruleCtx, node, attrs, elementType)
 			case "area":
-				checkArea(ctx, node, attrs)
+				checkArea(ruleCtx, node, attrs)
 			case `input[type="image"]`:
-				checkInputImage(ctx, node, attrs, nodeType)
+				checkInputImage(ruleCtx, node, attrs, nodeType)
 			}
 		}
 

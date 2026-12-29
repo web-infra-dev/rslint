@@ -427,22 +427,30 @@ var NoUnusedClassComponentMethodsRule = rule.Rule{
 	Name:   "react/no-unused-class-component-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-
-		runOnClass := func(node *ast.Node) {
-			if !reactutil.ExtendsReactComponent(node, pragma) {
-				return
-			}
-			ci := newClassInfo(true, getClassName(node))
-			processES6Class(ci, node)
-			reportUnused(ctx, ci)
+		hasES6 := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
+		hasES5 := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		if !hasES6 && !hasES5 {
+			return nil
 		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
 
-		return rule.RuleListeners{
-			ast.KindClassDeclaration: runOnClass,
-			ast.KindClassExpression:  runOnClass,
-			ast.KindCallExpression: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasES6 {
+			runOnClass := func(node *ast.Node) {
+				if !reactutil.ExtendsReactComponent(node, pragma) {
+					return
+				}
+				ci := newClassInfo(true, getClassName(node))
+				processES6Class(ci, node)
+				reportUnused(ruleCtx, ci)
+			}
+			listeners[ast.KindClassDeclaration] = runOnClass
+			listeners[ast.KindClassExpression] = runOnClass
+		}
+		if hasES5 {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !reactutil.IsCreateClassCall(call, pragma, createClass) {
 					return
@@ -456,8 +464,9 @@ var NoUnusedClassComponentMethodsRule = rule.Rule{
 				}
 				ci := newClassInfo(false, "")
 				processES5Object(ci, arg)
-				reportUnused(ctx, ci)
-			},
+				reportUnused(ruleCtx, ci)
+			}
 		}
+		return listeners
 	},
 }

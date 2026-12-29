@@ -112,6 +112,10 @@ var JsxClosingBracketLocationRule = rule.Rule{
 	Name:   "react/jsx-closing-bracket-location",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 
 		check := func(node *ast.Node) {
@@ -144,10 +148,10 @@ var JsxClosingBracketLocationRule = rule.Rule{
 				return
 			}
 
-			text := ctx.SourceFile.Text()
-			lineStarts := ctx.SourceFile.ECMALineMap()
+			text := ruleCtx.SourceFile.Text()
+			lineStarts := ruleCtx.SourceFile.ECMALineMap()
 
-			elemTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			elemTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			openingPos := elemTrimmed.Pos()
 			elemEnd := elemTrimmed.End()
 
@@ -179,7 +183,7 @@ var JsxClosingBracketLocationRule = rule.Rule{
 			closingLineStart := int(lineStarts[closingLine])
 			closingColumn := reactutil.UTF16Length(text[closingLineStart:closingPos])
 
-			tagTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, tagName)
+			tagTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, tagName)
 			tagLine := scanner.ComputeLineOfPosition(lineStarts, tagTrimmed.Pos())
 
 			openingStartIndent := leadingWhitespace(text, openingLineStart)
@@ -200,7 +204,7 @@ var JsxClosingBracketLocationRule = rule.Rule{
 
 			if len(attrs) > 0 {
 				lastProp := attrs[len(attrs)-1]
-				lpTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, lastProp)
+				lpTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, lastProp)
 				lpStart := lpTrimmed.Pos()
 				lpEnd := lpTrimmed.End()
 				lpFirstLine := scanner.ComputeLineOfPosition(lineStarts, lpStart)
@@ -258,9 +262,9 @@ var JsxClosingBracketLocationRule = rule.Rule{
 			reportRange := core.NewTextRange(closingPos, closingEnd)
 
 			if fix != nil {
-				ctx.ReportRangeWithFixes(reportRange, msg, *fix)
+				ruleCtx.ReportRangeWithFixes(reportRange, msg, *fix)
 			} else {
-				ctx.ReportRange(reportRange, msg)
+				ruleCtx.ReportRange(reportRange, msg)
 			}
 		}
 

@@ -23,6 +23,15 @@ var defaultOptions = options{
 	explicitSpread: "enforce",
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 // JsxPropsNoSpreadingRule disallows JSX prop spreading, with separate
 // controls for intrinsic elements, custom components, and explicit object
 // spreads.
@@ -30,7 +39,11 @@ var JsxPropsNoSpreadingRule = rule.Rule{
 	Name:   "react/jsx-props-no-spreading",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 
 		return rule.RuleListeners{
 			ast.KindJsxSpreadAttribute: func(node *ast.Node) {
@@ -66,7 +79,7 @@ var JsxPropsNoSpreadingRule = rule.Rule{
 					}
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "noSpreading",
 					Description: "Prop spreading is forbidden",
 				})

@@ -279,182 +279,193 @@ var NoInvalidHtmlAttributeRule = rule.Rule{
 	Name: "react/no-invalid-html-attribute", Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !configured(options) {
-			return rule.RuleListeners{}
+			return nil
 		}
-		scopes := scopeAnalysis.For(ctx)
-		reportLiteral := func(valueNode, attrNode *ast.Node, element string, decodeJSX bool) {
-			value, isString := literalString(valueNode)
-			if decodeJSX {
-				value, isString = reactutil.GetJsxStringLiteralValue(ctx.SourceFile, valueNode)
-			}
-			if !isString {
-				ctx.ReportNodeWithDeferredSuggestions(valueNode, message("onlyStrings", "“rel” attribute only supports strings."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveNonString", "remove non-string value in “rel”", rule.RuleFixRemove(ctx.SourceFile, attrNode))
-				})
-				return
-			}
-			if ecmascript.IsBlank(value) {
-				ctx.ReportNodeWithDeferredSuggestions(valueNode, message("noEmpty", "An empty “rel” attribute is meaningless."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ctx.SourceFile, attrNode))
-				})
-				return
-			}
-			nodeRange, positions := literalSource(ctx, valueNode)
-			for _, part := range stringParts(value) {
-				word := value[part.bytes[0]:part.bytes[1]]
-				tags, exists := relValues[word]
-				id, desc := "", ""
-				if !exists {
-					id, desc = "neverValid", "“"+word+"” is never a valid “rel” attribute value."
-				} else if _, allowed := tags[element]; !allowed {
-					id, desc = "notValidFor", "“"+word+"” is not a valid “rel” attribute value for <"+element+">."
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "rel") {
+			return nil
+		}
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if hasJSX {
+			reportLiteral := func(valueNode, attrNode *ast.Node, element string, decodeJSX bool) {
+				value, isString := literalString(valueNode)
+				if decodeJSX {
+					value, isString = reactutil.GetJsxStringLiteralValue(ruleCtx.SourceFile, valueNode)
 				}
-				if id != "" {
-					partRange := literalRange(nodeRange, positions, part.units)
-					ctx.ReportNodeWithDeferredSuggestions(valueNode, message(id, desc), func() []rule.RuleSuggestion {
-						return suggestion("suggestRemoveInvalid", "“remove invalid attribute "+word+"”", rule.RuleFixRemoveRange(partRange))
+				if !isString {
+					ruleCtx.ReportNodeWithDeferredSuggestions(valueNode, message("onlyStrings", "“rel” attribute only supports strings."), func() []rule.RuleSuggestion {
+						return suggestion("suggestRemoveNonString", "remove non-string value in “rel”", rule.RuleFixRemove(ruleCtx.SourceFile, attrNode))
 					})
+					return
 				}
-			}
-			reportShortcutPairs(ctx, valueNode, value)
-			for _, part := range whitespaceParts(value) {
-				r := literalRange(nodeRange, positions, part.units)
-				whitespace := value[part.bytes[0]:part.bytes[1]]
-				if r.Pos() == nodeRange.Pos()+1 || r.End() == nodeRange.End()-1 || whitespace != " " {
-					replacement := " "
-					if r.Pos() == nodeRange.Pos()+1 || r.End() == nodeRange.End()-1 {
-						replacement = ""
+				if ecmascript.IsBlank(value) {
+					ruleCtx.ReportNodeWithDeferredSuggestions(valueNode, message("noEmpty", "An empty “rel” attribute is meaningless."), func() []rule.RuleSuggestion {
+						return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ruleCtx.SourceFile, attrNode))
+					})
+					return
+				}
+				nodeRange, positions := literalSource(ruleCtx, valueNode)
+				for _, part := range stringParts(value) {
+					word := value[part.bytes[0]:part.bytes[1]]
+					tags, exists := relValues[word]
+					id, desc := "", ""
+					if !exists {
+						id, desc = "neverValid", "“"+word+"” is never a valid “rel” attribute value."
+					} else if _, allowed := tags[element]; !allowed {
+						id, desc = "notValidFor", "“"+word+"” is not a valid “rel” attribute value for <"+element+">."
 					}
-					ctx.ReportNodeWithDeferredSuggestions(valueNode, message("spaceDelimited", "”rel“ attribute values should be space delimited."), func() []rule.RuleSuggestion {
-						return suggestion("suggestRemoveWhitespaces", "remove whitespaces in “rel”", rule.RuleFixReplaceRange(r, replacement))
-					})
+					if id != "" {
+						partRange := literalRange(nodeRange, positions, part.units)
+						ruleCtx.ReportNodeWithDeferredSuggestions(valueNode, message(id, desc), func() []rule.RuleSuggestion {
+							return suggestion("suggestRemoveInvalid", "“remove invalid attribute "+word+"”", rule.RuleFixRemoveRange(partRange))
+						})
+					}
+				}
+				reportShortcutPairs(ruleCtx, valueNode, value)
+				for _, part := range whitespaceParts(value) {
+					r := literalRange(nodeRange, positions, part.units)
+					whitespace := value[part.bytes[0]:part.bytes[1]]
+					if r.Pos() == nodeRange.Pos()+1 || r.End() == nodeRange.End()-1 || whitespace != " " {
+						replacement := " "
+						if r.Pos() == nodeRange.Pos()+1 || r.End() == nodeRange.End()-1 {
+							replacement = ""
+						}
+						ruleCtx.ReportNodeWithDeferredSuggestions(valueNode, message("spaceDelimited", "”rel“ attribute values should be space delimited."), func() []rule.RuleSuggestion {
+							return suggestion("suggestRemoveWhitespaces", "remove whitespaces in “rel”", rule.RuleFixReplaceRange(r, replacement))
+						})
+					}
 				}
 			}
-		}
-		checkJsx := func(node *ast.Node) {
-			attr := node.AsJsxAttribute()
-			name := attr.Name()
-			if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "rel" {
-				return
-			}
-			parent := reactutil.GetJsxParentElement(node)
-			tag := reactutil.GetJsxTagName(parent)
-			if tag == nil || tag.Kind != ast.KindIdentifier {
-				return
-			}
-			element := tag.AsIdentifier().Text
-			if _, ok := htmlElements[element]; !ok {
-				return
-			}
-			if _, ok := relElements[element]; !ok {
-				ctx.ReportNodeWithDeferredSuggestions(name, message("onlyMeaningfulFor", "The ”rel“ attribute only has meaning on the tags: \"<link>\", \"<a>\", \"<area>\", \"<form>\""), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveDefault", "\"remove rel\"", rule.RuleFixRemove(ctx.SourceFile, node))
-				})
-				return
-			}
-			init := attr.Initializer
-			if init == nil {
-				ctx.ReportNodeWithDeferredSuggestions(name, message("emptyIsMeaningless", "An empty “rel” attribute is meaningless."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ctx.SourceFile, node))
-				})
-				return
-			}
-			if init.Kind == ast.KindStringLiteral {
-				reportLiteral(init, node, element, true)
-				return
-			}
-			if init.Kind != ast.KindJsxExpression {
-				return
-			}
-			expr := ast.SkipParentheses(init.AsJsxExpression().Expression)
-			if expr == nil {
-				return
-			}
-			if expr.Kind == ast.KindStringLiteral || expr.Kind == ast.KindNumericLiteral || expr.Kind == ast.KindBigIntLiteral || expr.Kind == ast.KindTrueKeyword || expr.Kind == ast.KindFalseKeyword || expr.Kind == ast.KindNullKeyword || expr.Kind == ast.KindRegularExpressionLiteral {
-				reportLiteral(expr, node, element, false)
-				return
-			}
-			if expr.Kind == ast.KindObjectLiteralExpression || (expr.Kind == ast.KindIdentifier && expr.AsIdentifier().Text == "undefined") {
-				ctx.ReportNodeWithDeferredSuggestions(init, message("onlyStrings", "“rel” attribute only supports strings."), func() []rule.RuleSuggestion {
-					return suggestion("suggestRemoveDefault", "\"remove rel\"", rule.RuleFixRemove(ctx.SourceFile, node))
-				})
-			}
-		}
-		checkCall := func(node *ast.Node) {
-			call := node.AsCallExpression()
-			if !isCreateElementCall(call.Expression, scopes) || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
-				return
-			}
-			tagNode := ast.SkipParentheses(call.Arguments.Nodes[0])
-			if !isESTreeLiteral(tagNode) {
-				return
-			}
-			element, isString := literalString(tagNode)
-			if isString {
+			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
+				attr := node.AsJsxAttribute()
+				name := attr.Name()
+				if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "rel" {
+					return
+				}
+				parent := reactutil.GetJsxParentElement(node)
+				tag := reactutil.GetJsxTagName(parent)
+				if tag == nil || tag.Kind != ast.KindIdentifier {
+					return
+				}
+				element := tag.AsIdentifier().Text
 				if _, ok := htmlElements[element]; !ok {
 					return
 				}
-			}
-			if len(call.Arguments.Nodes) < 2 {
-				return
-			}
-			props := ast.SkipParentheses(call.Arguments.Nodes[1])
-			if props.Kind != ast.KindObjectLiteralExpression {
-				return
-			}
-			for _, property := range props.AsObjectLiteralExpression().Properties.Nodes {
-				var key, value *ast.Node
-				method := false
-				shorthand := false
-				computed := false
-				accessor := false
-				switch property.Kind {
-				case ast.KindMethodDeclaration:
-					method = true
-					key = property.AsMethodDeclaration().Name()
-				case ast.KindPropertyAssignment:
-					p := property.AsPropertyAssignment()
-					key, value = p.Name(), p.Initializer
-				case ast.KindShorthandPropertyAssignment:
-					shorthand = true
-					key = property.AsShorthandPropertyAssignment().Name()
-				case ast.KindGetAccessor, ast.KindSetAccessor:
-					accessor = true
-					key = property.Name()
-				default:
-					continue
+				if _, ok := relElements[element]; !ok {
+					ruleCtx.ReportNodeWithDeferredSuggestions(name, message("onlyMeaningfulFor", "The ”rel“ attribute only has meaning on the tags: \"<link>\", \"<a>\", \"<area>\", \"<form>\""), func() []rule.RuleSuggestion {
+						return suggestion("suggestRemoveDefault", "\"remove rel\"", rule.RuleFixRemove(ruleCtx.SourceFile, node))
+					})
+					return
 				}
-				if key != nil && key.Kind == ast.KindComputedPropertyName {
-					computed = true
-					key = ast.SkipParentheses(key.AsComputedPropertyName().Expression)
+				init := attr.Initializer
+				if init == nil {
+					ruleCtx.ReportNodeWithDeferredSuggestions(name, message("emptyIsMeaningless", "An empty “rel” attribute is meaningless."), func() []rule.RuleSuggestion {
+						return suggestion("suggestRemoveEmpty", "\"remove empty attribute rel\"", rule.RuleFixRemove(ruleCtx.SourceFile, node))
+					})
+					return
 				}
-				if key == nil || key.Kind != ast.KindIdentifier || key.AsIdentifier().Text != "rel" {
-					continue
+				if init.Kind == ast.KindStringLiteral {
+					reportLiteral(init, node, element, true)
+					return
 				}
-				if !isString || (element != "link" && element != "a" && element != "area" && element != "form") {
-					ctx.ReportNode(key, message("onlyMeaningfulFor", "The ”rel“ attribute only has meaning on the tags: \"<link>\", \"<a>\", \"<area>\", \"<form>\""))
-					continue
+				if init.Kind != ast.KindJsxExpression {
+					return
 				}
-				if method {
-					ctx.ReportNode(property, message("noMethod", "The ”rel“ attribute cannot be a method."))
-					continue
+				expr := ast.SkipParentheses(init.AsJsxExpression().Expression)
+				if expr == nil {
+					return
 				}
-				if shorthand || computed || accessor {
-					continue
+				if expr.Kind == ast.KindStringLiteral || expr.Kind == ast.KindNumericLiteral || expr.Kind == ast.KindBigIntLiteral || expr.Kind == ast.KindTrueKeyword || expr.Kind == ast.KindFalseKeyword || expr.Kind == ast.KindNullKeyword || expr.Kind == ast.KindRegularExpressionLiteral {
+					reportLiteral(expr, node, element, false)
+					return
 				}
-				value = ast.SkipParentheses(value)
-				if value != nil && value.Kind == ast.KindArrayLiteralExpression {
-					for _, item := range value.AsArrayLiteralExpression().Elements.Nodes {
-						if item != nil {
-							reportCreateElementValue(ctx, item, element)
-						}
-					}
-					continue
+				if expr.Kind == ast.KindObjectLiteralExpression || (expr.Kind == ast.KindIdentifier && expr.AsIdentifier().Text == "undefined") {
+					ruleCtx.ReportNodeWithDeferredSuggestions(init, message("onlyStrings", "“rel” attribute only supports strings."), func() []rule.RuleSuggestion {
+						return suggestion("suggestRemoveDefault", "\"remove rel\"", rule.RuleFixRemove(ruleCtx.SourceFile, node))
+					})
 				}
-				reportCreateElementValue(ctx, value, element)
 			}
 		}
-		return rule.RuleListeners{ast.KindJsxAttribute: checkJsx, ast.KindCallExpression: checkCall}
+		if hasCreateElement {
+			scopes := scopeAnalysis.For(ruleCtx)
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+				call := node.AsCallExpression()
+				if !isCreateElementCall(call.Expression, scopes) || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+					return
+				}
+				tagNode := ast.SkipParentheses(call.Arguments.Nodes[0])
+				if !isESTreeLiteral(tagNode) {
+					return
+				}
+				element, isString := literalString(tagNode)
+				if isString {
+					if _, ok := htmlElements[element]; !ok {
+						return
+					}
+				}
+				if len(call.Arguments.Nodes) < 2 {
+					return
+				}
+				props := ast.SkipParentheses(call.Arguments.Nodes[1])
+				if props.Kind != ast.KindObjectLiteralExpression {
+					return
+				}
+				for _, property := range props.AsObjectLiteralExpression().Properties.Nodes {
+					var key, value *ast.Node
+					method := false
+					shorthand := false
+					computed := false
+					accessor := false
+					switch property.Kind {
+					case ast.KindMethodDeclaration:
+						method = true
+						key = property.AsMethodDeclaration().Name()
+					case ast.KindPropertyAssignment:
+						p := property.AsPropertyAssignment()
+						key, value = p.Name(), p.Initializer
+					case ast.KindShorthandPropertyAssignment:
+						shorthand = true
+						key = property.AsShorthandPropertyAssignment().Name()
+					case ast.KindGetAccessor, ast.KindSetAccessor:
+						accessor = true
+						key = property.Name()
+					default:
+						continue
+					}
+					if key != nil && key.Kind == ast.KindComputedPropertyName {
+						computed = true
+						key = ast.SkipParentheses(key.AsComputedPropertyName().Expression)
+					}
+					if key == nil || key.Kind != ast.KindIdentifier || key.AsIdentifier().Text != "rel" {
+						continue
+					}
+					if !isString || (element != "link" && element != "a" && element != "area" && element != "form") {
+						ruleCtx.ReportNode(key, message("onlyMeaningfulFor", "The ”rel“ attribute only has meaning on the tags: \"<link>\", \"<a>\", \"<area>\", \"<form>\""))
+						continue
+					}
+					if method {
+						ruleCtx.ReportNode(property, message("noMethod", "The ”rel“ attribute cannot be a method."))
+						continue
+					}
+					if shorthand || computed || accessor {
+						continue
+					}
+					value = ast.SkipParentheses(value)
+					if value != nil && value.Kind == ast.KindArrayLiteralExpression {
+						for _, item := range value.AsArrayLiteralExpression().Elements.Nodes {
+							if item != nil {
+								reportCreateElementValue(ruleCtx, item, element)
+							}
+						}
+						continue
+					}
+					reportCreateElementValue(ruleCtx, value, element)
+				}
+			}
+		}
+		return listeners
 	},
 }
 

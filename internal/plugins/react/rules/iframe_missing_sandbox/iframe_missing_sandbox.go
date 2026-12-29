@@ -122,35 +122,44 @@ var IframeMissingSandboxRule = rule.Rule{
 	Name:   "react/iframe-missing-sandbox",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		checkJSX := func(node *ast.Node) {
-			tag := reactutil.GetJsxTagName(node)
-			if tag == nil || tag.Kind != ast.KindIdentifier || tag.Text() != "iframe" {
-				return
-			}
-			found := false
-			for _, attribute := range reactutil.GetJsxElementAttributes(node) {
-				if attribute.Kind != ast.KindJsxAttribute || reactutil.GetJsxPropName(attribute) != "sandbox" {
-					continue
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "iframe") {
+			return nil
+		}
+		ruleCtx := ctx
+
+		listeners := make(rule.RuleListeners, 3)
+		if hasJSX {
+			checkJSX := func(node *ast.Node) {
+				tag := reactutil.GetJsxTagName(node)
+				if tag == nil || tag.Kind != ast.KindIdentifier || tag.Text() != "iframe" {
+					return
 				}
-				found = true
-				initializer := attribute.AsJsxAttribute().Initializer
-				if initializer != nil && initializer.Kind == ast.KindStringLiteral {
-					value, ok := reactutil.GetJsxStringLiteralValue(ctx.SourceFile, initializer)
-					if ok && value != "" {
-						validateSandboxValue(ctx, node, value)
+				found := false
+				for _, attribute := range reactutil.GetJsxElementAttributes(node) {
+					if attribute.Kind != ast.KindJsxAttribute || reactutil.GetJsxPropName(attribute) != "sandbox" {
+						continue
+					}
+					found = true
+					initializer := attribute.AsJsxAttribute().Initializer
+					if initializer != nil && initializer.Kind == ast.KindStringLiteral {
+						value, ok := reactutil.GetJsxStringLiteralValue(ruleCtx.SourceFile, initializer)
+						if ok && value != "" {
+							validateSandboxValue(ruleCtx, node, value)
+						}
 					}
 				}
+				if !found {
+					ruleCtx.ReportNode(node, message("attributeMissing", msgAttributeMissing))
+				}
 			}
-			if !found {
-				ctx.ReportNode(node, message("attributeMissing", msgAttributeMissing))
-			}
+			listeners[ast.KindJsxOpeningElement] = checkJSX
+			listeners[ast.KindJsxSelfClosingElement] = checkJSX
 		}
-
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
-		return rule.RuleListeners{
-			ast.KindJsxOpeningElement:     checkJSX,
-			ast.KindJsxSelfClosingElement: checkJSX,
-			ast.KindCallExpression: func(node *ast.Node) {
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
 					return
@@ -179,7 +188,7 @@ var IframeMissingSandboxRule = rule.Rule{
 							if value != nil && value.Kind == ast.KindStringLiteral {
 								text := value.AsStringLiteral().Text
 								if text != "" {
-									validateSandboxValue(ctx, node, text)
+									validateSandboxValue(ruleCtx, node, text)
 								}
 							}
 							break
@@ -187,9 +196,10 @@ var IframeMissingSandboxRule = rule.Rule{
 					}
 				}
 				if !found {
-					ctx.ReportNode(node, message("attributeMissing", msgAttributeMissing))
+					ruleCtx.ReportNode(node, message("attributeMissing", msgAttributeMissing))
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }

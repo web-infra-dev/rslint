@@ -19,7 +19,11 @@ var LangRule = rule.Rule{
 	Name:   "jsx-a11y/lang",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream: `if (name && name.toUpperCase() !== 'LANG') return;`
@@ -66,10 +70,10 @@ var LangRule = rule.Rule{
 					// `TypeError` on non-string input. We surface as a normal
 					// diagnostic so the user sees the problem without losing
 					// the rest of the file's reports.
-					reportInvalid(ctx, attr)
+					reportInvalid(ruleCtx, attr)
 				case jsxa11yutil.ExtractString:
 					if !isValidBCP47Tag(val) {
-						reportInvalid(ctx, attr)
+						reportInvalid(ruleCtx, attr)
 					}
 				}
 			},

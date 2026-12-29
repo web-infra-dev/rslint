@@ -39,10 +39,14 @@ var AriaActivedescendantHasTabindexRule = rule.Rule{
 	Name:   "jsx-a11y/aria-activedescendant-has-tabindex",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).
-		sourceText := ctx.SourceFile.Text()
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		sourceText := ruleCtx.SourceFile.Text()
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 
@@ -106,7 +110,7 @@ var AriaActivedescendantHasTabindexRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "tabIndexRequired",
 				Description: errorMessage,
 			})

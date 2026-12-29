@@ -18,6 +18,10 @@ var SortDefaultPropsRule = rule.Rule{
 	Name:   "react/sort-default-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "defaultProps", "getDefaultProps") {
+			return nil
+		}
+		ruleCtx := ctx
 		ignoreCase := false
 		if len(options) != 0 {
 			config, _ := options[0].(map[string]any)
@@ -69,13 +73,13 @@ var SortDefaultPropsRule = rule.Rule{
 					continue
 				}
 				// Compare authored keys, including quotes and escapes, as upstream does.
-				current := utils.TrimmedNodeText(ctx.SourceFile, key)
+				current := utils.TrimmedNodeText(ruleCtx.SourceFile, key)
 				if ignoreCase {
 					current = ecmascript.StringToLowerCase(current)
 				}
 				if hasPrevious && ecmascript.CompareStrings(current, previous) < 0 {
 					// Keep the largest key in this spread-delimited group.
-					ctx.ReportNode(property, rule.RuleMessage{
+					ruleCtx.ReportNode(property, rule.RuleMessage{
 						Id:          "propsNotSorted",
 						Description: "Default prop types declarations should be sorted alphabetically",
 					})
@@ -114,14 +118,14 @@ var SortDefaultPropsRule = rule.Rule{
 			},
 			ast.KindEndOfFile: func(_ *ast.Node) {
 				if len(identifiers) != 0 {
-					manager := scopeanalysis.References(ctx, names)
+					manager := scopeanalysis.References(ruleCtx, names)
 					for _, reference := range manager.References {
 						if _, needed := identifiers[reference.Identifier]; !needed {
 							continue
 						}
 						// Separate namespace declarations share exported values in TypeScript.
 						// The ESLint scope graph keeps those declarations separate.
-						if initializer, found := mergedNamespaceInitializer(ctx, reference); found {
+						if initializer, found := mergedNamespaceInitializer(ruleCtx, reference); found {
 							identifiers[reference.Identifier] = initializer
 							continue
 						}

@@ -30,25 +30,55 @@ var messages = map[string]string{
 	"beforeCloseNeedNewline":     "A newline is required before closing bracket",
 }
 
+type tagSpacingOptions struct {
+	closingSlash      string
+	beforeSelfClosing string
+	afterOpening      string
+	beforeClosing     string
+}
+
+var defaultTagSpacingOptions = tagSpacingOptions{
+	closingSlash:      "never",
+	beforeSelfClosing: "always",
+	afterOpening:      "never",
+	beforeClosing:     "allow",
+}
+
+func getTagSpacingOptions(ctx rule.RuleContext, options []any) tagSpacingOptions {
+	if len(options) == 0 {
+		return defaultTagSpacingOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() tagSpacingOptions {
+		cfg := defaultTagSpacingOptions
+		if values, ok := options[0].(map[string]any); ok {
+			if value, ok := values["closingSlash"].(string); ok {
+				cfg.closingSlash = value
+			}
+			if value, ok := values["beforeSelfClosing"].(string); ok {
+				cfg.beforeSelfClosing = value
+			}
+			if value, ok := values["afterOpening"].(string); ok {
+				cfg.afterOpening = value
+			}
+			if value, ok := values["beforeClosing"].(string); ok {
+				cfg.beforeClosing = value
+			}
+		}
+		return cfg
+	})
+}
+
 var JsxTagSpacingRule = rule.Rule{
 	Name:   "react/jsx-tag-spacing",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		config := map[string]string{
-			"closingSlash": "never", "beforeSelfClosing": "always",
-			"afterOpening": "never", "beforeClosing": "allow",
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
 		}
-		if len(options) > 0 {
-			if values, ok := options[0].(map[string]any); ok {
-				for key := range config {
-					if value, ok := values[key].(string); ok {
-						config[key] = value
-					}
-				}
-			}
-		}
+		ruleCtx := ctx
+		config := getTagSpacingOptions(ruleCtx, options)
 
-		sf := ctx.SourceFile
+		sf := ruleCtx.SourceFile
 		s := scanner.NewScanner()
 		s.SetText(sf.Text())
 		s.SetSkipTrivia(false)
@@ -67,12 +97,12 @@ var JsxTagSpacingRule = rule.Rule{
 			return false
 		}
 		report := func(id string, loc, edit core.TextRange, text string) {
-			ctx.ReportRangeWithFixes(loc, rule.RuleMessage{Id: id, Description: messages[id]}, rule.RuleFix{Range: edit, Text: text})
+			ruleCtx.ReportRangeWithFixes(loc, rule.RuleMessage{Id: id, Description: messages[id]}, rule.RuleFix{Range: edit, Text: text})
 		}
 		insert := func(pos int) core.TextRange { return core.NewTextRange(pos, pos) }
 		checkSlash := func(left, right core.TextRange, prefix string) {
 			loc := core.NewTextRange(left.Pos(), right.End())
-			switch config["closingSlash"] {
+			switch config.closingSlash {
 			case "never":
 				if spaced(left, right) {
 					report(prefix+"NoSpace", loc, core.NewTextRange(left.End(), right.Pos()), "")
@@ -81,7 +111,7 @@ var JsxTagSpacingRule = rule.Rule{
 				if !spaced(left, right) {
 					if prefix == "closeSlash" {
 						// Inserting whitespace into `</` would produce invalid TSX.
-						ctx.ReportRange(loc, rule.RuleMessage{Id: "closeSlashNeedSpace", Description: messages["closeSlashNeedSpace"]})
+						ruleCtx.ReportRange(loc, rule.RuleMessage{Id: "closeSlashNeedSpace", Description: messages["closeSlashNeedSpace"]})
 						return
 					}
 					report(prefix+"NeedSpace", loc, insert(right.Pos()), " ")
@@ -115,7 +145,7 @@ var JsxTagSpacingRule = rule.Rule{
 			if selfClosing {
 				checkSlash(utils.TrimNodeTextRange(sf, children[len(children)-2]), last, "selfCloseSlash")
 			}
-			option := config["afterOpening"]
+			option := config.afterOpening
 			if option != "allow" && (option != "allow-multiline" || utils.IsSameLine(sf, opening.Pos(), nameRange.Pos())) {
 				loc := core.NewTextRange(opening.Pos(), nameRange.Pos())
 				if (option == "never" || option == "allow-multiline") && spaced(opening, nameRange) {
@@ -141,9 +171,9 @@ var JsxTagSpacingRule = rule.Rule{
 				}
 			}
 			if selfClosing {
-				option = config["beforeSelfClosing"]
+				option = config.beforeSelfClosing
 			} else {
-				option = config["beforeClosing"]
+				option = config.beforeClosing
 				if option != "allow" && option != "proportional-always" {
 					previous, ok := utils.PreviousTokenBefore(sf, node, last.Pos())
 					if !ok {

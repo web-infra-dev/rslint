@@ -100,6 +100,10 @@ var ForwardRefUsesRefRule = rule.Rule{
 	Name:   "react/forward-ref-uses-ref",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "forwardRef") {
+			return nil
+		}
+		ruleCtx := ctx
 		checkFunction := func(node *ast.Node) {
 			call := parentForwardRefCall(node)
 			if call == nil {
@@ -110,11 +114,11 @@ var ForwardRefUsesRefRule = rule.Rule{
 				return
 			}
 			param := params[0]
-			ctx.ReportNodeWithSuggestions(
+			ruleCtx.ReportNodeWithSuggestions(
 				node,
 				missingRefParameterMessage(),
-				addRefParameterSuggestion(ctx, node, param),
-				removeForwardRefSuggestion(ctx, call, node),
+				addRefParameterSuggestion(ruleCtx, node, param),
+				removeForwardRefSuggestion(ruleCtx, call, node),
 			)
 		}
 

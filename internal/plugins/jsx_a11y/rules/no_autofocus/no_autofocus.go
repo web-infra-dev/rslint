@@ -64,14 +64,27 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var NoAutofocusRule = rule.Rule{
 	Name:   "jsx-a11y/no-autofocus",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 		var elemSettings jsxa11yutil.ElementTypeSettings
 		if opts.IgnoreNonDOM {
-			elemSettings = jsxa11yutil.GetElementTypeSettings(ctx)
+			elemSettings = jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -108,7 +121,7 @@ var NoAutofocusRule = rule.Rule{
 				if jsxa11yutil.PropIsStaticallyDisabled(attr) {
 					return
 				}
-				ctx.ReportNode(attr, rule.RuleMessage{
+				ruleCtx.ReportNode(attr, rule.RuleMessage{
 					Id:          "noAutoFocus",
 					Description: errorMessage,
 				})

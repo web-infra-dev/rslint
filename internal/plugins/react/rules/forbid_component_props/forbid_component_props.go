@@ -313,6 +313,9 @@ var ForbidComponentPropsRule = rule.Rule{
 	Name:   "react/forbid-component-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
 		cfg := getOptions(ctx, options)
 		if len(cfg.ordered) == 0 {
 			return nil

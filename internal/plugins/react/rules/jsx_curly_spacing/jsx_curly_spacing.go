@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -360,6 +361,26 @@ func fixByTrimmingWhitespace(text string, from, to int, mode, spacing string) ru
 // JsxCurlySpacingRule is the eslint-plugin-react variant of jsx-curly-spacing.
 var JsxCurlySpacingRule = BuildRule("react/jsx-curly-spacing")
 
+type curlySpacingOptions struct {
+	attrs    *sideConfig
+	children *sideConfig
+}
+
+var defaultCurlySpacingOptions = func() curlySpacingOptions {
+	attrs, children := parseOptions(nil)
+	return curlySpacingOptions{attrs: attrs, children: children}
+}()
+
+func getCurlySpacingOptions(ctx rule.RuleContext, options []any) curlySpacingOptions {
+	if len(options) == 0 {
+		return defaultCurlySpacingOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() curlySpacingOptions {
+		attrs, children := parseOptions(options)
+		return curlySpacingOptions{attrs: attrs, children: children}
+	})
+}
+
 // BuildRule constructs the jsx-curly-spacing rule registered under name. The
 // rule enforces or disallows whitespace inside JSX braces in attribute and
 // child positions; it listens for `JsxExpression` (covers ESTree's
@@ -370,9 +391,14 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			attrsConfig, childrenConfig := parseOptions(options)
+			if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+				return nil
+			}
+			ruleCtx := ctx
+			parsed := getCurlySpacingOptions(ruleCtx, options)
+			attrsConfig, childrenConfig := parsed.attrs, parsed.children
 
-			text := ctx.SourceFile.Text()
+			text := ruleCtx.SourceFile.Text()
 
 			validate := func(node *ast.Node) {
 				parent := node.Parent
@@ -410,7 +436,7 @@ func BuildRule(name string) rule.Rule {
 					return
 				}
 
-				trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+				trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				start := trimmed.Pos()
 				end := trimmed.End()
 				if start >= end || text[start] != '{' || text[end-1] != '}' {
@@ -451,7 +477,7 @@ func BuildRule(name string) rule.Rule {
 						// upstream trims only up to min(realToken, comment).
 						toLoc = scan.secondPos
 					}
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "noSpaceAfter",
@@ -468,7 +494,7 @@ func BuildRule(name string) rule.Rule {
 						// upstream trims only from max(realToken, comment).
 						fromLoc = scan.penultimateEnd
 					}
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "noSpaceBefore",
@@ -479,7 +505,7 @@ func BuildRule(name string) rule.Rule {
 				}
 
 				reportNoBeginningNewline := func() {
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "noNewlineAfter",
@@ -490,7 +516,7 @@ func BuildRule(name string) rule.Rule {
 				}
 
 				reportNoEndingNewline := func() {
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "noNewlineBefore",
@@ -501,7 +527,7 @@ func BuildRule(name string) rule.Rule {
 				}
 
 				reportRequiredBeginningSpace := func() {
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "spaceNeededAfter",
@@ -515,7 +541,7 @@ func BuildRule(name string) rule.Rule {
 				}
 
 				reportRequiredEndingSpace := func() {
-					ctx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "spaceNeededBefore",

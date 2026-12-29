@@ -27,10 +27,53 @@ var PreferReadOnlyPropsRule = rule.Rule{
 // TypeScript shapes understood by tsgo.
 func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 	pragma := reactutil.GetReactPragmaFromContext(ctx)
-	scopes := scopeAnalysis.For(ctx)
-	typeAliases := map[string][]*ast.Node{}
-	genericImports := map[string]string{}
-	classExpressions := make([]*ast.Node, 0)
+	var scopes scopeAnalysis.Provider
+	scopesLoaded := false
+	getScopes := func() scopeAnalysis.Provider {
+		if !scopesLoaded {
+			scopes = scopeAnalysis.For(ctx)
+			scopesLoaded = true
+		}
+		return scopes
+	}
+	var typeAliases map[string][]*ast.Node
+	typeAliasesLoaded := false
+	ensureTypeAliases := func() map[string][]*ast.Node {
+		if typeAliasesLoaded {
+			return typeAliases
+		}
+		typeAliasesLoaded = true
+		// eslint-plugin-react resolves TypeScript declarations by searching the
+		// complete Program body, so a component may refer to a type declared later
+		// in the file. Imports remain source-order sensitive and are collected by
+		// their listener below.
+		if ctx.SourceFile == nil || ctx.SourceFile.Statements == nil {
+			return nil
+		}
+		for _, node := range ctx.SourceFile.Statements.Nodes {
+			if node == nil {
+				continue
+			}
+			switch node.Kind {
+			case ast.KindTypeAliasDeclaration:
+				if typeAliases == nil {
+					typeAliases = map[string][]*ast.Node{}
+				}
+				collectTypeAlias(node, typeAliases)
+			case ast.KindInterfaceDeclaration:
+				if ast.GetCombinedModifierFlags(node)&ast.ModifierFlagsDefault == 0 {
+					if typeAliases == nil {
+						typeAliases = map[string][]*ast.Node{}
+					}
+					collectInterface(node, typeAliases)
+				}
+			}
+		}
+		return typeAliases
+	}
+
+	var genericImports map[string]string
+	var classExpressions []*ast.Node
 	wrapperFunctions := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
 	type reportKey struct {
 		owner *ast.Node
@@ -41,12 +84,15 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		name     string
 		readonly bool
 	}
-	pending := make(map[reportKey]int)
-	reports := make([]pendingReport, 0)
+	var pending map[reportKey]int
+	var reports []pendingReport
 
 	report := func(owner, node *ast.Node, name string, readonly bool) {
 		if owner == nil || node == nil {
 			return
+		}
+		if pending == nil {
+			pending = make(map[reportKey]int)
 		}
 		key := reportKey{owner: owner, name: name}
 		if index, ok := pending[key]; ok {
@@ -58,6 +104,9 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 	}
 
 	flushReports := func() {
+		if len(reports) == 0 {
+			return
+		}
 		sort.SliceStable(reports, func(i, j int) bool {
 			return reports[i].node.Pos() < reports[j].node.Pos()
 		})
@@ -77,35 +126,20 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 	}
 
 	validateType := func(owner, node *ast.Node) {
-		validateTypeNode(node, typeAliases, genericImports, func(node *ast.Node, name string, readonly bool) {
+		aliases := ensureTypeAliases()
+		validateTypeNode(node, aliases, genericImports, func(node *ast.Node, name string, readonly bool) {
 			report(owner, node, name, readonly)
 		}, map[*ast.Node]bool{})
 	}
 
-	// eslint-plugin-react resolves TypeScript declarations by searching the
-	// complete Program body, so a component may refer to a type declared later
-	// in the file. Imports remain source-order sensitive and are collected by
-	// their listener below.
-	if ctx.SourceFile != nil {
-		ctx.SourceFile.Node.ForEachChild(func(node *ast.Node) bool {
-			switch node.Kind {
-			case ast.KindTypeAliasDeclaration:
-				if isTopLevelDeclaration(node) {
-					collectTypeAlias(node, typeAliases)
-				}
-			case ast.KindInterfaceDeclaration:
-				if isTopLevelDeclaration(node) && ast.GetCombinedModifierFlags(node)&ast.ModifierFlagsDefault == 0 {
-					collectInterface(node, typeAliases)
-				}
-			}
-			return false
-		})
+	onFunction := func(node *ast.Node) {
+		checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, getScopes, validateType)
 	}
 
 	return rule.RuleListeners{
 		ast.KindImportDeclaration: func(node *ast.Node) {
 			if isTopLevelDeclaration(node) {
-				collectReactGenericImports(node, genericImports)
+				collectReactGenericImports(node, &genericImports)
 			}
 		},
 		ast.KindClassDeclaration: func(node *ast.Node) {
@@ -121,11 +155,11 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		},
 		ast.KindPropertyDeclaration: func(node *ast.Node) {
 			pd := node.AsPropertyDeclaration()
-			if pd == nil || pd.Type == nil || reactutil.EnclosingClass(node) == nil {
+			if pd == nil || pd.Type == nil {
 				return
 			}
 			classNode := reactutil.EnclosingClass(node)
-			if !isReactComponentClass(classNode, pragma, ctx) {
+			if classNode == nil || !isReactComponentClass(classNode, pragma, ctx) {
 				return
 			}
 			name := pd.Name()
@@ -134,24 +168,12 @@ func runRule(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			}
 			validateType(classNode, pd.Type)
 		},
-		ast.KindFunctionDeclaration: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
-		ast.KindFunctionExpression: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
-		ast.KindArrowFunction: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
-		ast.KindMethodDeclaration: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
-		ast.KindGetAccessor: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
-		ast.KindSetAccessor: func(node *ast.Node) {
-			checkFunction(node, ctx.TypeChecker, pragma, genericImports, wrapperFunctions, scopes, validateType)
-		},
+		ast.KindFunctionDeclaration: onFunction,
+		ast.KindFunctionExpression:  onFunction,
+		ast.KindArrowFunction:       onFunction,
+		ast.KindMethodDeclaration:   onFunction,
+		ast.KindGetAccessor:         onFunction,
+		ast.KindSetAccessor:         onFunction,
 		ast.KindEndOfFile: func(_ *ast.Node) {
 			for _, node := range classExpressions {
 				if !isReactComponentClass(node, pragma, ctx) {
@@ -193,52 +215,61 @@ func classPropsTypeArgument(node *ast.Node) *ast.Node {
 	return propsType
 }
 
-func checkFunction(node *ast.Node, tc *checker.Checker, pragma string, genericImports map[string]string, wrappers []reactutil.ComponentWrapperEntry, scopes scopeAnalysis.Provider, validateType func(*ast.Node, *ast.Node)) {
+func checkFunction(node *ast.Node, tc *checker.Checker, pragma string, genericImports map[string]string, wrappers []reactutil.ComponentWrapperEntry, getScopes func() scopeAnalysis.Provider, validateType func(*ast.Node, *ast.Node)) {
 	if isAsyncGenerator(node) {
 		return
 	}
 	// The forwardRef arm is checked before component-return heuristics in the
 	// upstream collector. Its second type argument is the props type.
 	if call := parentCall(node); call != nil && call.TypeArguments != nil &&
-		isForwardRefWrapper(call, node, wrappers, pragma, tc, scopes) {
+		forwardRefCallName(call, pragma) == "forwardRef" &&
+		isForwardRefWrapper(call, node, wrappers, pragma, tc, getScopes()) {
 		if len(call.TypeArguments.Nodes) >= 2 {
 			validateType(node, call.TypeArguments.Nodes[1])
 		}
 		return
 	}
 
-	if !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, tc, wrappers, scopes) {
-		return
-	}
 	params := reactutil.FunctionParameters(node)
 	if len(params) == 0 {
 		return
 	}
-	hasParameterType := false
+	var paramType *ast.Node
 	if param := params[0].AsParameterDeclaration(); param != nil && param.Type != nil {
 		name := param.Name()
 		if isDestructuredParameter(name) || isPropsParameter(name) {
-			hasParameterType = true
-			validateType(node, param.Type)
+			paramType = param.Type
 		}
 	}
 
 	// For `const Component: React.FC<Props> = (...) => ...` without a parameter
 	// annotation, the upstream collector uses the variable's annotation.
-	parent := reactutil.SkipExpressionWrappersUp(node)
-	if !hasParameterType && parent != nil && parent.Kind == ast.KindVariableDeclaration {
-		vd := parent.AsVariableDeclaration()
-		if vd != nil && vd.Type != nil {
-			if propsType := reactGenericPropsType(vd.Type, genericImports); propsType != nil {
-				validateType(node, propsType)
+	var varPropsType *ast.Node
+	if paramType == nil && len(genericImports) > 0 {
+		parent := reactutil.SkipExpressionWrappersUp(node)
+		if parent != nil && parent.Kind == ast.KindVariableDeclaration {
+			vd := parent.AsVariableDeclaration()
+			if vd != nil && vd.Type != nil {
+				varPropsType = reactGenericPropsType(vd.Type, genericImports)
 			}
 		}
 	}
+	if paramType == nil && varPropsType == nil {
+		return
+	}
+
+	if !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, tc, wrappers, getScopes()) {
+		return
+	}
+	if paramType != nil {
+		validateType(node, paramType)
+		return
+	}
+	validateType(node, varPropsType)
 }
 
 func isForwardRefWrapper(call *ast.CallExpression, fn *ast.Node, wrappers []reactutil.ComponentWrapperEntry, pragma string, tc *checker.Checker, scopes scopeAnalysis.Provider) bool {
-	return call != nil && fn != nil && reactutil.MatchesAnyComponentWrapperWithChecker(call.AsNode(), fn, wrappers, pragma, tc, scopes) &&
-		forwardRefCallName(call, pragma) == "forwardRef"
+	return call != nil && fn != nil && reactutil.MatchesAnyComponentWrapperWithChecker(call.AsNode(), fn, wrappers, pragma, tc, scopes)
 }
 
 func forwardRefCallName(call *ast.CallExpression, pragma string) string {
@@ -422,7 +453,7 @@ func collectInterface(node *ast.Node, types map[string][]*ast.Node) {
 	types[name] = append(types[name], node)
 }
 
-func collectReactGenericImports(node *ast.Node, imports map[string]string) {
+func collectReactGenericImports(node *ast.Node, imports *map[string]string) {
 	decl := node.AsImportDeclaration()
 	if decl == nil || decl.ModuleSpecifier == nil || decl.ModuleSpecifier.Kind != ast.KindStringLiteral ||
 		decl.ModuleSpecifier.AsStringLiteral().Text != "react" || decl.ImportClause == nil {
@@ -432,8 +463,14 @@ func collectReactGenericImports(node *ast.Node, imports map[string]string) {
 	if clause == nil {
 		return
 	}
+	setImport := func(local, imported string) {
+		if *imports == nil {
+			*imports = map[string]string{}
+		}
+		(*imports)[local] = imported
+	}
 	if clause.Name() != nil && clause.Name().Kind == ast.KindIdentifier {
-		imports[clause.Name().AsIdentifier().Text] = "*"
+		setImport(clause.Name().AsIdentifier().Text, "*")
 	}
 	if clause.NamedBindings == nil {
 		return
@@ -442,7 +479,7 @@ func collectReactGenericImports(node *ast.Node, imports map[string]string) {
 	case ast.KindNamespaceImport:
 		ns := clause.NamedBindings.AsNamespaceImport()
 		if ns != nil && ns.Name() != nil {
-			imports[ns.Name().AsIdentifier().Text] = "*"
+			setImport(ns.Name().AsIdentifier().Text, "*")
 		}
 	case ast.KindNamedImports:
 		named := clause.NamedBindings.AsNamedImports()
@@ -460,7 +497,7 @@ func collectReactGenericImports(node *ast.Node, imports map[string]string) {
 				imported = local
 			}
 			if local.Kind == ast.KindIdentifier && imported.Kind == ast.KindIdentifier && isGenericTypeName(imported.AsIdentifier().Text) {
-				imports[local.AsIdentifier().Text] = imported.AsIdentifier().Text
+				setImport(local.AsIdentifier().Text, imported.AsIdentifier().Text)
 			}
 		}
 	}

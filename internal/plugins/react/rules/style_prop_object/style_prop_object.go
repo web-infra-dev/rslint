@@ -13,27 +13,43 @@ import (
 //go:embed style_prop_object.schema.json
 var schemaJSON []byte
 
+type stylePropOptions struct {
+	allowedComponents map[string]bool
+}
+
+func getStylePropOptions(ctx rule.RuleContext, options []any) stylePropOptions {
+	if len(options) == 0 {
+		return stylePropOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() stylePropOptions {
+		var allowedComponents map[string]bool
+		optsMap, _ := options[0].(map[string]interface{})
+		if arr, ok := optsMap["allow"].([]interface{}); ok && len(arr) > 0 {
+			allowedComponents = make(map[string]bool, len(arr))
+			for _, item := range arr {
+				if name, ok := item.(string); ok {
+					allowedComponents[name] = true
+				}
+			}
+		}
+		return stylePropOptions{allowedComponents: allowedComponents}
+	})
+}
+
 var StylePropObjectRule = rule.Rule{
 	Name:   "react/style-prop-object",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		scopes := scopeAnalysis.For(ctx)
-		// Parse the `allow` option: list of component names to skip
-		var allowedComponents map[string]bool
-		if len(options) > 0 {
-			optsMap, _ := options[0].(map[string]interface{})
-			if arr, ok := optsMap["allow"].([]interface{}); ok {
-				allowedComponents = make(map[string]bool)
-				for _, item := range arr {
-					if name, ok := item.(string); ok {
-						allowedComponents[name] = true
-					}
-				}
-			}
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "style") {
+			return nil
 		}
+		ruleCtx := ctx
+		allowedComponents := getStylePropOptions(ruleCtx, options).allowedComponents
 
 		report := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "stylePropNotObject",
 				Description: "Style prop value must be an object",
 			})
@@ -48,10 +64,10 @@ var StylePropObjectRule = rule.Rule{
 			// TypeChecker is nil when this Program cannot provide semantic
 			// services. Without it we cannot resolve the identifier
 			// to its declaration — skip the check instead of panicking.
-			if ctx.TypeChecker == nil {
+			if ruleCtx.TypeChecker == nil {
 				return
 			}
-			decl := utils.GetDeclaration(ctx.TypeChecker, expr)
+			decl := utils.GetDeclaration(ruleCtx.TypeChecker, expr)
 			if decl == nil {
 				return
 			}
@@ -67,9 +83,9 @@ var StylePropObjectRule = rule.Rule{
 			}
 		}
 
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopes)
-		return rule.RuleListeners{
-			ast.KindJsxAttribute: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 2)
+		if hasJSX {
+			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
 
 				// Check if the attribute name is "style"
@@ -83,7 +99,7 @@ var StylePropObjectRule = rule.Rule{
 
 				// Check if the parent component is in the allow list
 				if len(allowedComponents) > 0 {
-					componentName := getParentComponentName(ctx.SourceFile, node)
+					componentName := getParentComponentName(ruleCtx.SourceFile, node)
 					if allowedComponents[componentName] {
 						return
 					}
@@ -119,11 +135,14 @@ var StylePropObjectRule = rule.Rule{
 						checkIdentifier(expr, node)
 					}
 				}
-			},
+			}
+		}
 
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
 			// Handle <pragma>.createElement('div', { style: ... }) and bare
 			// createElement(...) imported or destructured from the pragma module.
-			ast.KindCallExpression: func(node *ast.Node) {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
 					return
@@ -185,10 +204,10 @@ var StylePropObjectRule = rule.Rule{
 						// already nil-guards, but GetShorthandAssignmentValueSymbol
 						// is a direct checker method with no wrapper, so the guard
 						// lives here.
-						if ctx.TypeChecker == nil {
+						if ruleCtx.TypeChecker == nil {
 							return
 						}
-						valueSymbol := ctx.TypeChecker.GetShorthandAssignmentValueSymbol(prop)
+						valueSymbol := ruleCtx.TypeChecker.GetShorthandAssignmentValueSymbol(prop)
 						if valueSymbol != nil && len(valueSymbol.Declarations()) > 0 {
 							decl := valueSymbol.Declarations()[0]
 							if decl.Kind == ast.KindVariableDeclaration {
@@ -203,8 +222,9 @@ var StylePropObjectRule = rule.Rule{
 						continue
 					}
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }
 

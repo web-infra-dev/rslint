@@ -52,12 +52,25 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var MediaHasCaptionRule = rule.Rule{
 	Name:   "jsx-a11y/media-has-caption",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		// Mirrors upstream's `isMediaType`:
 		//   MEDIA_TYPES.concat(flatMap(MEDIA_TYPES, m => options[m]))
@@ -139,7 +152,7 @@ var MediaHasCaptionRule = rule.Rule{
 			}
 
 			if len(trackChildren) == 0 {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "mediaHasCaption",
 					Description: errorMessage,
 				})
@@ -168,7 +181,7 @@ var MediaHasCaptionRule = rule.Rule{
 			}
 
 			if !hasCaption {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "mediaHasCaption",
 					Description: errorMessage,
 				})

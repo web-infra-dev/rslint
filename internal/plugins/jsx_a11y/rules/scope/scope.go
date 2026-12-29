@@ -47,7 +47,11 @@ var ScopeRule = rule.Rule{
 	Name:   "jsx-a11y/scope",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream: `if (name && name.toUpperCase() !== 'SCOPE') return;`
@@ -92,7 +96,7 @@ var ScopeRule = rule.Rule{
 				if ecmascript.EqualsWhenUppercased(tagName, "th") {
 					return
 				}
-				ctx.ReportNode(attr, rule.RuleMessage{
+				ruleCtx.ReportNode(attr, rule.RuleMessage{
 					Id:          "scopeOnTh",
 					Description: errorMessage,
 				})

@@ -14,15 +14,60 @@ import (
 //go:embed jsx_wrap_multilines.schema.json
 var schemaJSON []byte
 
-// Default option values for each context.
-var defaultOptions = map[string]string{
-	"declaration": "parens",
-	"assignment":  "parens",
-	"return":      "parens",
-	"arrow":       "parens",
-	"condition":   "ignore",
-	"logical":     "ignore",
-	"prop":        "ignore",
+type wrapOptions struct {
+	declaration string
+	assignment  string
+	ret         string
+	arrow       string
+	condition   string
+	logical     string
+	prop        string
+}
+
+var defaultWrapOptions = wrapOptions{
+	declaration: "parens",
+	assignment:  "parens",
+	ret:         "parens",
+	arrow:       "parens",
+	condition:   "ignore",
+	logical:     "ignore",
+	prop:        "ignore",
+}
+
+func applyOptionField(optsMap map[string]interface{}, key string, dst *string) {
+	if val, ok := optsMap[key]; ok {
+		switch v := val.(type) {
+		case string:
+			*dst = v
+		case bool:
+			if v {
+				*dst = "parens"
+			} else {
+				*dst = "ignore"
+			}
+		}
+	}
+}
+
+func getWrapOptions(ctx rule.RuleContext, raw []any) wrapOptions {
+	if len(raw) == 0 {
+		return defaultWrapOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() wrapOptions {
+		opts := defaultWrapOptions
+		optsMap, _ := raw[0].(map[string]interface{})
+		if optsMap == nil {
+			return opts
+		}
+		applyOptionField(optsMap, "declaration", &opts.declaration)
+		applyOptionField(optsMap, "assignment", &opts.assignment)
+		applyOptionField(optsMap, "return", &opts.ret)
+		applyOptionField(optsMap, "arrow", &opts.arrow)
+		applyOptionField(optsMap, "condition", &opts.condition)
+		applyOptionField(optsMap, "logical", &opts.logical)
+		applyOptionField(optsMap, "prop", &opts.prop)
+		return opts
+	})
 }
 
 // JsxWrapMultilinesRule enforces parentheses around multiline JSX.
@@ -30,34 +75,16 @@ var JsxWrapMultilinesRule = rule.Rule{
 	Name:   "react/jsx-wrap-multilines",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Build effective options from defaults
-		opts := make(map[string]string)
-		for k, v := range defaultOptions {
-			opts[k] = v
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
 		}
+		ruleCtx := ctx
+		opts := getWrapOptions(ruleCtx, options)
 
-		if len(options) > 0 {
-			optsMap, _ := options[0].(map[string]interface{})
-			for key := range defaultOptions {
-				if val, ok := optsMap[key]; ok {
-					switch v := val.(type) {
-					case string:
-						opts[key] = v
-					case bool:
-						if v {
-							opts[key] = "parens"
-						} else {
-							opts[key] = "ignore"
-						}
-					}
-				}
-			}
-		}
-
-		lineStarts := ctx.SourceFile.ECMALineMap()
+		lineStarts := ruleCtx.SourceFile.ECMALineMap()
 
 		isMultiline := func(node *ast.Node) bool {
-			trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			startLine := scanner.ComputeLineOfPosition(lineStarts, trimmed.Pos())
 			endLine := scanner.ComputeLineOfPosition(lineStarts, trimmed.End())
 			return startLine != endLine
@@ -83,8 +110,8 @@ var JsxWrapMultilinesRule = rule.Rule{
 				return false
 			}
 			paren := node.Parent
-			parenTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, paren)
-			innerTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			parenTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, paren)
+			innerTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 
 			// Check that opening paren is followed by newline
 			parenStartLine := scanner.ComputeLineOfPosition(lineStarts, parenTrimmed.Pos())
@@ -99,7 +126,7 @@ var JsxWrapMultilinesRule = rule.Rule{
 			return innerEndLine != parenEndLine
 		}
 
-		text := ctx.SourceFile.Text()
+		text := ruleCtx.SourceFile.Text()
 
 		checkJSX := func(jsxNode *ast.Node, setting string) {
 			if setting == "ignore" {
@@ -110,12 +137,12 @@ var JsxWrapMultilinesRule = rule.Rule{
 			}
 
 			wrapped := isWrappedInParens(jsxNode)
-			jsxTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, jsxNode)
+			jsxTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode)
 
 			switch setting {
 			case "parens":
 				if !wrapped {
-					ctx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
 						Id:          "missingParens",
 						Description: "Missing parentheses around multilines JSX",
 					},
@@ -134,7 +161,7 @@ var JsxWrapMultilinesRule = rule.Rule{
 					}
 					outerIndent := text[jsxLineStart:indentEnd]
 
-					ctx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
 						Id:          "missingParens",
 						Description: "Missing parentheses around multilines JSX",
 					},
@@ -142,7 +169,7 @@ var JsxWrapMultilinesRule = rule.Rule{
 						rule.RuleFix{Text: "\n" + outerIndent + ")", Range: core.NewTextRange(jsxTrimmed.End(), jsxTrimmed.End())},
 					)
 				} else if !isParensOnSeparateLines(jsxNode) {
-					ctx.ReportNode(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNode(jsxNode, rule.RuleMessage{
 						Id:          "parensOnNewLines",
 						Description: "Parentheses around JSX should be on separate lines",
 					})
@@ -150,8 +177,8 @@ var JsxWrapMultilinesRule = rule.Rule{
 			case "never":
 				if wrapped {
 					parenNode := jsxNode.Parent
-					parenTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, parenNode)
-					ctx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					parenTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, parenNode)
+					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
 						Id:          "extraParens",
 						Description: "Expected no parentheses around multilines JSX",
 					}, rule.RuleFix{
@@ -165,43 +192,43 @@ var JsxWrapMultilinesRule = rule.Rule{
 		listeners := rule.RuleListeners{}
 
 		// VariableDeclaration → "declaration"
-		if opts["declaration"] != "ignore" {
+		if opts.declaration != "ignore" {
 			listeners[ast.KindVariableDeclaration] = func(node *ast.Node) {
 				decl := node.AsVariableDeclaration()
 				if decl.Initializer == nil {
 					return
 				}
 				init := unwrapParens(decl.Initializer)
-				if opts["condition"] == "ignore" && init.Kind == ast.KindConditionalExpression {
+				if opts.condition == "ignore" && init.Kind == ast.KindConditionalExpression {
 					cond := init.AsConditionalExpression()
 					consequent := unwrapParens(cond.WhenTrue)
 					if isJSX(consequent) {
-						checkJSX(consequent, opts["declaration"])
+						checkJSX(consequent, opts.declaration)
 					}
 					alternate := unwrapParens(cond.WhenFalse)
 					if isJSX(alternate) {
-						checkJSX(alternate, opts["declaration"])
+						checkJSX(alternate, opts.declaration)
 					}
 					return
 				}
 				if isJSX(init) {
-					checkJSX(init, opts["declaration"])
+					checkJSX(init, opts.declaration)
 				}
 			}
 		}
 
 		// BinaryExpression → "assignment" or "logical"
-		if opts["assignment"] != "ignore" || opts["logical"] != "ignore" {
+		if opts.assignment != "ignore" || opts.logical != "ignore" {
 			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
 				opKind := bin.OperatorToken.Kind
 
 				// Check for logical operators: &&, ||, ??
 				if opKind == ast.KindAmpersandAmpersandToken || opKind == ast.KindBarBarToken || opKind == ast.KindQuestionQuestionToken {
-					if opts["logical"] != "ignore" {
+					if opts.logical != "ignore" {
 						rightUnwrapped := unwrapParens(bin.Right)
 						if isJSX(rightUnwrapped) {
-							checkJSX(rightUnwrapped, opts["logical"])
+							checkJSX(rightUnwrapped, opts.logical)
 						}
 					}
 					return
@@ -209,20 +236,20 @@ var JsxWrapMultilinesRule = rule.Rule{
 
 				// Check for assignment operators
 				if ast.IsAssignmentExpression(node, false) {
-					if opts["assignment"] != "ignore" {
+					if opts.assignment != "ignore" {
 						rightUnwrapped := unwrapParens(bin.Right)
-						if opts["condition"] == "ignore" && rightUnwrapped.Kind == ast.KindConditionalExpression {
+						if opts.condition == "ignore" && rightUnwrapped.Kind == ast.KindConditionalExpression {
 							cond := rightUnwrapped.AsConditionalExpression()
 							consequent := unwrapParens(cond.WhenTrue)
 							if isJSX(consequent) {
-								checkJSX(consequent, opts["assignment"])
+								checkJSX(consequent, opts.assignment)
 							}
 							alternate := unwrapParens(cond.WhenFalse)
 							if isJSX(alternate) {
-								checkJSX(alternate, opts["assignment"])
+								checkJSX(alternate, opts.assignment)
 							}
 						} else if isJSX(rightUnwrapped) {
-							checkJSX(rightUnwrapped, opts["assignment"])
+							checkJSX(rightUnwrapped, opts.assignment)
 						}
 					}
 				}
@@ -230,7 +257,7 @@ var JsxWrapMultilinesRule = rule.Rule{
 		}
 
 		// ReturnStatement → "return"
-		if opts["return"] != "ignore" {
+		if opts.ret != "ignore" {
 			listeners[ast.KindReturnStatement] = func(node *ast.Node) {
 				ret := node.AsReturnStatement()
 				if ret.Expression == nil {
@@ -238,13 +265,13 @@ var JsxWrapMultilinesRule = rule.Rule{
 				}
 				expr := unwrapParens(ret.Expression)
 				if isJSX(expr) {
-					checkJSX(expr, opts["return"])
+					checkJSX(expr, opts.ret)
 				}
 			}
 		}
 
 		// ArrowFunction → "arrow"
-		if opts["arrow"] != "ignore" {
+		if opts.arrow != "ignore" {
 			listeners[ast.KindArrowFunction] = func(node *ast.Node) {
 				body := node.Body()
 				if body == nil {
@@ -256,28 +283,28 @@ var JsxWrapMultilinesRule = rule.Rule{
 				}
 				expr := unwrapParens(body)
 				if isJSX(expr) {
-					checkJSX(expr, opts["arrow"])
+					checkJSX(expr, opts.arrow)
 				}
 			}
 		}
 
 		// ConditionalExpression → "condition"
-		if opts["condition"] != "ignore" {
+		if opts.condition != "ignore" {
 			listeners[ast.KindConditionalExpression] = func(node *ast.Node) {
 				cond := node.AsConditionalExpression()
 				consequent := unwrapParens(cond.WhenTrue)
 				if isJSX(consequent) {
-					checkJSX(consequent, opts["condition"])
+					checkJSX(consequent, opts.condition)
 				}
 				alternate := unwrapParens(cond.WhenFalse)
 				if isJSX(alternate) {
-					checkJSX(alternate, opts["condition"])
+					checkJSX(alternate, opts.condition)
 				}
 			}
 		}
 
 		// JsxExpression in JsxAttribute → "prop"
-		if opts["prop"] != "ignore" {
+		if opts.prop != "ignore" {
 			listeners[ast.KindJsxExpression] = func(node *ast.Node) {
 				// Only check if parent is a JsxAttribute
 				if node.Parent == nil || !ast.IsJsxAttribute(node.Parent) {
@@ -289,7 +316,7 @@ var JsxWrapMultilinesRule = rule.Rule{
 				}
 				expr := unwrapParens(jsxExpr.Expression)
 				if isJSX(expr) {
-					checkJSX(expr, opts["prop"])
+					checkJSX(expr, opts.prop)
 				}
 			}
 		}

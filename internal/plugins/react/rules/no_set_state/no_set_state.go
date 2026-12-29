@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -29,10 +30,14 @@ var NoSetStateRule = rule.Rule{
 	Name:   "react/no-set-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
-		scopes := scopeAnalysis.For(ctx)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") {
+			return nil
+		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
+		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
+		scopes := scopeAnalysis.For(ruleCtx)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -76,7 +81,7 @@ var NoSetStateRule = rule.Rule{
 				// that — when the callee itself is parenthesized (e.g.
 				// `(this.setState)({})`), the column lands at `this`, after
 				// the stripped `(`.
-				ctx.ReportNode(callee, rule.RuleMessage{
+				ruleCtx.ReportNode(callee, rule.RuleMessage{
 					Id:          "noSetState",
 					Description: "Do not use setState",
 				})

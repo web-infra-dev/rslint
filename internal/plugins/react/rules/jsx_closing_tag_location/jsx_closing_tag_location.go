@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -19,6 +20,10 @@ var JsxClosingTagLocationRule = rule.Rule{
 	Name:   "react/jsx-closing-tag-location",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		// Default: "tag-aligned"
 		location := "tag-aligned"
 
@@ -55,11 +60,11 @@ var JsxClosingTagLocationRule = rule.Rule{
 				return
 			}
 
-			lineStarts := ctx.SourceFile.ECMALineMap()
-			text := ctx.SourceFile.Text()
+			lineStarts := ruleCtx.SourceFile.ECMALineMap()
+			text := ruleCtx.SourceFile.Text()
 
-			openingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, openingNode)
-			closingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, openingNode)
+			closingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 
 			openingLine := scanner.ComputeLineOfPosition(lineStarts, openingTrimmed.Pos())
 			closingLine := scanner.ComputeLineOfPosition(lineStarts, closingTrimmed.Pos())
@@ -107,7 +112,7 @@ var JsxClosingTagLocationRule = rule.Rule{
 				for wsStart > closingLineStart && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
 					wsStart--
 				}
-				ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 					Id:          "onOwnLine",
 					Description: "Closing tag of a multiline JSX expression must be on its own line.",
 				}, rule.RuleFix{
@@ -121,7 +126,7 @@ var JsxClosingTagLocationRule = rule.Rule{
 					msgId = "alignWithOpening"
 					msgDesc = "Expected closing tag to be aligned with the line containing the opening tag"
 				}
-				ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 					Id:          msgId,
 					Description: msgDesc,
 				}, rule.RuleFix{

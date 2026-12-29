@@ -20,6 +20,10 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 	Name:   "react/jsx-max-props-per-line",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		// Defaults
 		singleLimit := 0 // 0 means "not explicitly set"
 		multiLimit := 0
@@ -82,10 +86,10 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 				return
 			}
 
-			lineMap := ctx.SourceFile.ECMALineMap()
+			lineMap := ruleCtx.SourceFile.ECMALineMap()
 
 			// Determine if the tag is single-line or multi-line
-			openingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			firstLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.Pos())
 			lastLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.End())
 			isSingleLine := firstLine == lastLine
@@ -116,7 +120,7 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 
 			var groups []lineGroup
 			for _, prop := range props {
-				propTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, prop)
+				propTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, prop)
 				propStartLine := scanner.ComputeLineOfPosition(lineMap, propTrimmed.Pos())
 				propEndLine := scanner.ComputeLineOfPosition(lineMap, propTrimmed.End())
 				if len(groups) == 0 || groups[len(groups)-1].endLine != propStartLine {
@@ -127,20 +131,20 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 				}
 			}
 
-			text := ctx.SourceFile.Text()
+			text := ruleCtx.SourceFile.Text()
 
 			// Check each group — report one error per line at the first excess prop
 			for _, group := range groups {
 				if len(group.props) > limit {
 					prop := group.props[limit]
 					propName := getPropName(prop)
-					propTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, prop)
+					propTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, prop)
 					propStart := propTrimmed.Pos()
 					wsStart := propStart
 					for wsStart > 0 && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
 						wsStart--
 					}
-					ctx.ReportNodeWithFixes(prop, rule.RuleMessage{
+					ruleCtx.ReportNodeWithFixes(prop, rule.RuleMessage{
 						Id:          "newLine",
 						Description: fmt.Sprintf("Prop `%s` must be placed on a new line", propName),
 					}, rule.RuleFix{

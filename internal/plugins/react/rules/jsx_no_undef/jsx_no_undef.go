@@ -25,6 +25,10 @@ var JsxNoUndefRule = rule.Rule{
 	Name:   "react/jsx-no-undef",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		allowGlobals := false
 		if len(options) > 0 {
 			optsMap, _ := options[0].(map[string]interface{})
@@ -35,7 +39,7 @@ var JsxNoUndefRule = rule.Rule{
 		// files, or for module files when `allowGlobals: true` is set — by
 		// default a module's top-level scope sits between the file and the
 		// true global scope, so declared globals are invisible to it.
-		checkGlobals := allowGlobals || !ast.IsExternalModule(ctx.SourceFile)
+		checkGlobals := allowGlobals || !ast.IsExternalModule(ruleCtx.SourceFile)
 		var scopes *scope.Manager
 		var shadowCache utils.ScopeManagerShadowCache
 
@@ -70,13 +74,13 @@ var JsxNoUndefRule = rule.Rule{
 			if name == "this" {
 				return
 			}
-			if isDeclaredInFile(&ctx, identNode, name, &scopes, &shadowCache) {
+			if isDeclaredInFile(&ruleCtx, identNode, name, &scopes, &shadowCache) {
 				return
 			}
-			if checkGlobals && ctx.Globals.Access(name).IsDeclared() {
+			if checkGlobals && ruleCtx.Globals.Access(name).IsDeclared() {
 				return
 			}
-			ctx.ReportNode(identNode, rule.RuleMessage{
+			ruleCtx.ReportNode(identNode, rule.RuleMessage{
 				Id:          "undefined",
 				Description: "'" + name + "' is not defined.",
 			})

@@ -22,10 +22,14 @@ var JsxNoUselessFragmentRule = rule.Rule{
 	Name:   "react/jsx-no-useless-fragment",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		allowExpressions := parseAllowExpressions(options)
-		reactPragma := reactutil.GetReactPragmaFromContext(ctx)
-		fragmentPragma := reactutil.GetReactFragmentPragma(ctx.Settings)
-		sourceText := ctx.SourceFile.Text()
+		reactPragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		fragmentPragma := reactutil.GetReactFragmentPragma(ruleCtx.Settings)
+		sourceText := ruleCtx.SourceFile.Text()
 
 		// rawText returns a JsxText child's source spelling — upstream reads
 		// `node.raw`, so entity references and the exact whitespace run must
@@ -174,13 +178,13 @@ var JsxNoUselessFragmentRule = rule.Rule{
 			case ast.KindJsxSelfClosingElement:
 				// Upstream's `opener.selfClosing ? '' : ...` arm — a
 				// self-closing fragment element has no children text.
-				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "")}
+				return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, "")}
 			default:
 				return nil
 			}
 
 			return []rule.RuleFix{
-				rule.RuleFixReplace(ctx.SourceFile, node, trimLikeReact(sourceText[childrenStart:childrenEnd])),
+				rule.RuleFixReplace(ruleCtx.SourceFile, node, trimLikeReact(sourceText[childrenStart:childrenEnd])),
 			}
 		}
 
@@ -197,14 +201,14 @@ var JsxNoUselessFragmentRule = rule.Rule{
 				!containsCallExpression(firstNonPaddingChild) &&
 				!isFragmentWithOnlyTextAndIsNotChild(node) &&
 				!allowedSingleExpression {
-				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          "NeedsMoreChildren",
 					Description: needsMoreChildrenDescription,
 				}, func() []rule.RuleFix { return buildFix(node) })
 			}
 
 			if isChildOfHtmlElement(node) {
-				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          "ChildOfHtmlElement",
 					Description: childOfHtmlElementDescription,
 				}, func() []rule.RuleFix { return buildFix(node) })

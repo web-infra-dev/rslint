@@ -1076,6 +1076,10 @@ var JsxMaxDepthRule = rule.Rule{
 	Name:   "react/jsx-max-depth",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 
 		handleJSX := func(node *ast.Node) {
@@ -1088,7 +1092,7 @@ var JsxMaxDepthRule = rule.Rule{
 			}
 			d := getDepth(node)
 			if d > opts.max {
-				report(ctx, node, d, opts.max)
+				report(ruleCtx, node, d, opts.max)
 			}
 		}
 
@@ -1111,12 +1115,12 @@ var JsxMaxDepthRule = rule.Rule{
 				if expr == nil || expr.Kind != ast.KindIdentifier {
 					return
 				}
-				element := findJsxElementOrFragment(expr, ctx.TypeChecker, map[string]bool{}, 0)
+				element := findJsxElementOrFragment(expr, ruleCtx.TypeChecker, map[string]bool{}, 0)
 				if element == nil {
 					return
 				}
 				baseDepth := getDepth(node)
-				checkDescendant(ctx, baseDepth, opts.max, reactutil.GetJsxChildren(element))
+				checkDescendant(ruleCtx, baseDepth, opts.max, reactutil.GetJsxChildren(element))
 			},
 		}
 	},

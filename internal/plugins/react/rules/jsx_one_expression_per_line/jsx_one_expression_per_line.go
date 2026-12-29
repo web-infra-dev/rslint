@@ -415,10 +415,14 @@ var JsxOneExpressionPerLineRule = rule.Rule{
 	Name:   ruleName,
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		return rule.RuleListeners{
-			ast.KindJsxElement:  func(node *ast.Node) { handleJSX(ctx, node, opts) },
-			ast.KindJsxFragment: func(node *ast.Node) { handleJSX(ctx, node, opts) },
+			ast.KindJsxElement:  func(node *ast.Node) { handleJSX(ruleCtx, node, opts) },
+			ast.KindJsxFragment: func(node *ast.Node) { handleJSX(ruleCtx, node, opts) },
 		}
 	},
 }

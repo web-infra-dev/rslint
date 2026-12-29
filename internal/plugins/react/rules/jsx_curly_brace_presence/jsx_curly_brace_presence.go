@@ -430,8 +430,12 @@ func BuildRule(name string) rule.Rule {
 
 func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 	return func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
-		text := ctx.SourceFile.Text()
+		text := ruleCtx.SourceFile.Text()
 
 		unnecessaryMsg := rule.RuleMessage{
 			Id:          "unnecessaryCurly",
@@ -449,7 +453,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 			if je == nil {
 				return
 			}
-			ctx.ReportNodeWithDeferredFixes(jsxExpr, unnecessaryMsg, func() []rule.RuleFix {
+			ruleCtx.ReportNodeWithDeferredFixes(jsxExpr, unnecessaryMsg, func() []rule.RuleFix {
 				// Skip ParenthesizedExpression so `{('foo')}` and `{(<Foo />)}`
 				// classify (and emit replacement text) based on their inner
 				// content, matching upstream's ESTree-flattened view.
@@ -460,7 +464,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 				var replacement string
 				switch {
 				case isJSXLike(expr):
-					replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+					replacement = utils.TrimmedNodeText(ruleCtx.SourceFile, expr)
 				case parentIsAttribute:
 					switch expr.Kind {
 					case ast.KindNoSubstitutionTemplateLiteral:
@@ -469,7 +473,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 						if rawText == "" {
 							// tsgo may not populate RawText for substitution-free
 							// templates; fall back to source-text slicing.
-							src := utils.TrimmedNodeText(ctx.SourceFile, expr)
+							src := utils.TrimmedNodeText(ruleCtx.SourceFile, expr)
 							if len(src) >= 2 && src[0] == '`' && src[len(src)-1] == '`' {
 								rawText = src[1 : len(src)-1]
 							} else {
@@ -488,7 +492,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 							replacement = `"` + inner + `"`
 						}
 					default:
-						replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+						replacement = utils.TrimmedNodeText(ruleCtx.SourceFile, expr)
 					}
 				default:
 					switch expr.Kind {
@@ -499,11 +503,11 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 					case ast.KindStringLiteral:
 						replacement = expr.AsStringLiteral().Text
 					default:
-						replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+						replacement = utils.TrimmedNodeText(ruleCtx.SourceFile, expr)
 					}
 				}
 
-				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, jsxExpr, replacement)}
+				return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, jsxExpr, replacement)}
 			})
 		}
 
@@ -511,9 +515,9 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 		// attribute initializers and uses line-aware wrapping for JsxText.
 		reportMissingCurlyOnLiteral := func(literal *ast.Node) {
 			if isJSXLike(literal) {
-				ctx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
-					inner := utils.TrimmedNodeText(ctx.SourceFile, literal)
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, literal, "{"+inner+"}")}
+				ruleCtx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
+					inner := utils.TrimmedNodeText(ruleCtx.SourceFile, literal)
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, literal, "{"+inner+"}")}
 				})
 				return
 			}
@@ -531,23 +535,23 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 			// Bail-outs that mirror upstream's `fix(fixer)` returning null.
 			// Still emit the report (no fix attached).
 			if parentIsAttribute && containsLineTerminators(rawWithDelimiters) {
-				ctx.ReportNode(literal, missingMsg)
+				ruleCtx.ReportNode(literal, missingMsg)
 				return
 			}
 			if isLineBreak(rawWithDelimiters) {
 				return
 			}
 			if containsOnlyHTMLEntities(rawWithDelimiters) {
-				ctx.ReportNode(literal, missingMsg)
+				ruleCtx.ReportNode(literal, missingMsg)
 				return
 			}
 
 			if parentIsAttribute {
-				ctx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
 					inner := trimQuotes(rawWithDelimiters)
 					escaped := escapeDoubleQuotes(escapeBackslashes(inner))
 					replacement := `{"` + escaped + `"}`
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, literal, replacement)}
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, literal, replacement)}
 				})
 				return
 			}
@@ -557,7 +561,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 			// `[Pos, End)` to match upstream (which uses the JSXText node's
 			// own range, not a trivia-skipped one).
 			rawRange := core.NewTextRange(literal.Pos(), literal.End())
-			ctx.ReportRangeWithDeferredFixes(rawRange, missingMsg, func() []rule.RuleFix {
+			ruleCtx.ReportRangeWithDeferredFixes(rawRange, missingMsg, func() []rule.RuleFix {
 				replacement := wrapJsxTextWithCurlyBraces(rawWithDelimiters)
 				return []rule.RuleFix{rule.RuleFixReplaceRange(rawRange, replacement)}
 			})
@@ -677,7 +681,7 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 				ntl := expr.AsNoSubstitutionTemplateLiteral()
 				rawText := ntl.RawText
 				if rawText == "" {
-					src := utils.TrimmedNodeText(ctx.SourceFile, expr)
+					src := utils.TrimmedNodeText(ruleCtx.SourceFile, expr)
 					if len(src) >= 2 && src[0] == '`' && src[len(src)-1] == '`' {
 						rawText = src[1 : len(src)-1]
 					} else {

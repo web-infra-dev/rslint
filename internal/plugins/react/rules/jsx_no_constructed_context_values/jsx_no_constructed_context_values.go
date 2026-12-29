@@ -172,10 +172,14 @@ var JsxNoConstructedContextValuesRule = rule.Rule{
 	Name:   "react/jsx-no-constructed-context-values",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		scopes := scopeanalysis.For(ctx)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		scopes := scopeanalysis.For(ruleCtx)
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
+		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
 		check := func(node *ast.Node) {
 			for _, attribute := range reactutil.GetJsxElementAttributes(node) {
 				if attribute.Kind != ast.KindJsxAttribute || reactutil.GetJsxPropName(attribute) != "value" {
@@ -191,7 +195,7 @@ var JsxNoConstructedContextValuesRule = rule.Rule{
 				}
 				constructed := findConstruction(value.AsJsxExpression().Expression, scopes.Declarations().Acquire(node), make(map[*ast.Node]bool))
 				if constructed.kind != "" && reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes) != nil {
-					ctx.ReportNode(constructed.node, constructionMessage(ctx, constructed))
+					ruleCtx.ReportNode(constructed.node, constructionMessage(ruleCtx, constructed))
 				}
 				// Upstream inspects only the first value attribute.
 				return

@@ -59,6 +59,10 @@ var AriaPropsRule = rule.Rule{
 	Name:   "jsx-a11y/aria-props",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				name := reactutil.GetJsxPropName(attr)
@@ -71,7 +75,7 @@ var AriaPropsRule = rule.Rule{
 				if _, ok := jsxa11yutil.AriaPropertySet[name]; ok {
 					return
 				}
-				ctx.ReportNode(attr, rule.RuleMessage{
+				ruleCtx.ReportNode(attr, rule.RuleMessage{
 					Id:          "invalidAriaProp",
 					Description: errorMessage(name),
 				})

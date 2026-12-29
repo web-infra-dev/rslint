@@ -23,6 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -127,8 +128,12 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+				return nil
+			}
+			ruleCtx := ctx
 			config := parseOption(options)
-			sf := ctx.SourceFile
+			sf := ruleCtx.SourceFile
 			if sf == nil {
 				return rule.RuleListeners{}
 			}
@@ -184,7 +189,7 @@ func BuildRule(name string) rule.Rule {
 
 					if config == "never" {
 						if info.spacedBefore {
-							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceBefore",
 								Description: messages["noSpaceBefore"],
 							}, rule.RuleFix{
@@ -193,7 +198,7 @@ func BuildRule(name string) rule.Rule {
 							})
 						}
 						if info.spacedAfter {
-							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceAfter",
 								Description: messages["noSpaceAfter"],
 							}, rule.RuleFix{
@@ -203,7 +208,7 @@ func BuildRule(name string) rule.Rule {
 						}
 					} else { // "always"
 						if !info.spacedBefore {
-							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceBefore",
 								Description: messages["needSpaceBefore"],
 							}, rule.RuleFix{
@@ -212,7 +217,7 @@ func BuildRule(name string) rule.Rule {
 							})
 						}
 						if !info.spacedAfter {
-							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceAfter",
 								Description: messages["needSpaceAfter"],
 							}, rule.RuleFix{

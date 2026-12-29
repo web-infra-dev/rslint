@@ -16,6 +16,10 @@ var JsxNoDuplicatePropsRule = rule.Rule{
 	Name:   "react/jsx-no-duplicate-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		ignoreCase := false
 		if len(options) > 0 {
 			optsMap, _ := options[0].(map[string]interface{})
@@ -52,7 +56,7 @@ var JsxNoDuplicatePropsRule = rule.Rule{
 					name = ecmascript.StringToLowerCase(name)
 				}
 				if _, dup := seen[name]; dup {
-					ctx.ReportNode(attr, rule.RuleMessage{
+					ruleCtx.ReportNode(attr, rule.RuleMessage{
 						Id:          "noDuplicateProps",
 						Description: "No duplicate props allowed",
 					})

@@ -65,9 +65,13 @@ var AnchorHasContentRule = rule.Rule{
 	Name:   "jsx-a11y/anchor-has-content",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		typeCheck := getParsedOptions(ctx, rawOptions).typeCheck
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		typeCheck := getParsedOptions(ruleCtx, rawOptions).typeCheck
 
-		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
+		elementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(node *ast.Node) {
 			nodeType := elementType(node)
@@ -88,7 +92,7 @@ var AnchorHasContentRule = rule.Rule{
 			if jsxa11yutil.HasAnyJsxPropStrict(attrs, "title", "aria-label") {
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "anchorHasContent",
 				Description: errorMessage,
 			})

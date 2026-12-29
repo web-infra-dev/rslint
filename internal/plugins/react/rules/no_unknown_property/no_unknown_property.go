@@ -661,12 +661,16 @@ func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
 // runRule is the rule entrypoint. Registers a single JsxAttribute listener
 // and walks the decision tree from upstream's `JSXAttribute(node)` handler.
 func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := getOptions(ctx, options)
+	if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		return nil
+	}
+	ruleCtx := ctx
+	opts := getOptions(ruleCtx, options)
 	ignore := opts.ignore
 	requireDataLowercase := opts.requireDataLowercase
 	// Keep ctx.Settings outside CachedByOptions because options cache keys
 	// solely on rule options, not settings.
-	domPropertyLookup := preparedDOMPropertyLookup(reactutil.GetReactSettings(ctx))
+	domPropertyLookup := preparedDOMPropertyLookup(reactutil.GetReactSettings(ruleCtx))
 
 	return rule.RuleListeners{
 		ast.KindJsxAttribute: func(node *ast.Node) {
@@ -676,7 +680,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				return
 			}
 
-			actualName := getAttributeNameText(ctx.SourceFile, node)
+			actualName := getAttributeNameText(ruleCtx.SourceFile, node)
 			if actualName == "" {
 				return
 			}
@@ -693,7 +697,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 			if isValidDataAttribute(name) {
 				if requireDataLowercase && hasUpperCaseCharacter(name) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id: "dataLowercaseRequired",
 						Description: "React does not recognize data-* props with uppercase characters on a DOM element. Found '" +
 							actualName + "', use '" + ecmascript.StringToLowerCase(actualName) + "' instead",
@@ -719,7 +723,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			// Element-specific attribute list: `crossOrigin`, `download`, etc.
 			if allowed, ok := attributeTagsMap[name]; ok {
 				if !slices.Contains(allowed, tagName) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id: "invalidPropOnTag",
 						Description: "Invalid property '" + actualName + "' found on tag '" +
 							tagName + "', but it is only allowed on: " + strings.Join(allowed, ", "),
@@ -735,13 +739,13 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if standardName != "" && standardName != name {
 				// Close match: report with suggestion + autofix that rewrites
 				// the attribute name node directly.
-				ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 					Id:          "unknownPropWithStandardName",
 					Description: "Unknown property '" + actualName + "' found, use '" + standardName + "' instead",
-				}, rule.RuleFixReplace(ctx.SourceFile, attr.Name(), standardName))
+				}, rule.RuleFixReplace(ruleCtx.SourceFile, attr.Name(), standardName))
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "unknownProp",
 				Description: "Unknown property '" + actualName + "' found",
 			})

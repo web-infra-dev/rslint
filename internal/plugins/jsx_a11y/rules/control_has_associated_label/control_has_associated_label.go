@@ -31,6 +31,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
@@ -117,13 +118,17 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 	Name:   "jsx-a11y/control-has-associated-label",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		parsed := getParsedOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		parsed := getParsedOptions(ruleCtx, rawOptions)
 		opts := parsed.options
 		controlPatterns := parsed.controlPatterns
 		newIgnoreElements := parsed.newIgnoreElements
 		var globCache minimatch3.GlobMatcherCache
 
-		getElementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
+		getElementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(elementNode *ast.Node) {
 			opening, openingAttrs := jsxa11yutil.OpeningElementOf(elementNode)
@@ -178,7 +183,7 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNode(opening, rule.RuleMessage{
+			ruleCtx.ReportNode(opening, rule.RuleMessage{
 				Id:          "controlHasAssociatedLabel",
 				Description: errorMessage,
 			})

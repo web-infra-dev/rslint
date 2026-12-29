@@ -23,6 +23,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -39,6 +40,10 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+				return nil
+			}
+			ruleCtx := ctx
 			// Default option
 			option := "multiline-multiprop"
 
@@ -76,14 +81,14 @@ func BuildRule(name string) rule.Rule {
 					return
 				}
 
-				lineMap := ctx.SourceFile.ECMALineMap()
-				text := ctx.SourceFile.Text()
+				lineMap := ruleCtx.SourceFile.ECMALineMap()
+				text := ruleCtx.SourceFile.Text()
 				firstProp := props[0]
 
 				// Use the trimmed position for the opening element
-				openingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, openingNode)
+				openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, openingNode)
 				openingLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.Pos())
-				firstPropTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, firstProp)
+				firstPropTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, firstProp)
 				firstPropLine := scanner.ComputeLineOfPosition(lineMap, firstPropTrimmed.Pos())
 
 				// Determine if element is multiline (opening tag start to opening tag end)
@@ -135,25 +140,25 @@ func BuildRule(name string) rule.Rule {
 				switch option {
 				case "always":
 					if openingLine == firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
 					}
 				case "never":
 					if openingLine != firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
 					}
 				case "multiline":
 					if isMultiline && openingLine == firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
 					}
 				case "multiline-multiprop":
 					if isMultiline && len(props) > 1 && openingLine == firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
 					}
 				case "multiprop":
 					if len(props) > 1 && openingLine == firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
 					} else if len(props) <= 1 && isMultiline && openingLine != firstPropLine {
-						ctx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
+						ruleCtx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
 					}
 				}
 			}

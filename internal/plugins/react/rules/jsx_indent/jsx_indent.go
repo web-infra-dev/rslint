@@ -36,11 +36,15 @@ var JsxIndentRule = rule.Rule{
 	Name:   "react/jsx-indent",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		indentType, indentSize, indentChar := parseIndentOption(options)
 		checkAttributes, indentLogicalExpressions := parseSecondOption(options)
 
-		text := ctx.SourceFile.Text()
-		lineMap := ctx.SourceFile.ECMALineMap()
+		text := ruleCtx.SourceFile.Text()
+		lineMap := ruleCtx.SourceFile.ECMALineMap()
 
 		// lineOfPos is the only line-number helper kept local; the indent
 		// / first-in-line / message helpers live in `reactutil`.
@@ -62,10 +66,10 @@ var JsxIndentRule = rule.Rule{
 			rawRange := core.NewTextRange(node.Pos(), node.End())
 			msg := reactutil.WrongIndentMessage(needed, gotten, indentType)
 			if needed < 0 {
-				ctx.ReportRange(rawRange, msg)
+				ruleCtx.ReportRange(rawRange, msg)
 				return
 			}
-			ctx.ReportRangeWithFixes(rawRange, msg, rule.RuleFix{
+			ruleCtx.ReportRangeWithFixes(rawRange, msg, rule.RuleFix{
 				Text:  fixed,
 				Range: rawRange,
 			})
@@ -77,19 +81,19 @@ var JsxIndentRule = rule.Rule{
 		// `replaceTextRange([lastNL, end])`.
 		reportReturn := func(node *ast.Node, needed, gotten int) {
 			indent := strings.Repeat(string(indentChar), needed)
-			trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			start := trimmed.Pos()
 			end := trimmed.End()
 			raw := text[start:end]
 			msg := reactutil.WrongIndentMessage(needed, gotten, indentType)
 			if !strings.Contains(raw, "\n") {
-				ctx.ReportNode(node, msg)
+				ruleCtx.ReportNode(node, msg)
 				return
 			}
 			lastNL := strings.LastIndex(raw, "\n")
 			lastLine := raw[lastNL:]
 			fixedLast := replaceFirstLeadingIndent(lastLine, indent)
-			ctx.ReportNodeWithFixes(node, msg, rule.RuleFix{
+			ruleCtx.ReportNodeWithFixes(node, msg, rule.RuleFix{
 				Text:  fixedLast,
 				Range: core.NewTextRange(start+lastNL, end),
 			})
@@ -102,7 +106,7 @@ var JsxIndentRule = rule.Rule{
 		// the anchor token, NOT on the JsxAttribute.
 		reportAttribute := func(anchorPos int, needed, gotten int, fixRange core.TextRange, fixText string) {
 			anchorRange := core.NewTextRange(anchorPos, anchorPos+1)
-			ctx.ReportRangeWithFixes(anchorRange, reactutil.WrongIndentMessage(needed, gotten, indentType), rule.RuleFix{
+			ruleCtx.ReportRangeWithFixes(anchorRange, reactutil.WrongIndentMessage(needed, gotten, indentType), rule.RuleFix{
 				Text:  fixText,
 				Range: fixRange,
 			})
@@ -189,7 +193,7 @@ var JsxIndentRule = rule.Rule{
 			if ce.WhenFalse != cur {
 				return false
 			}
-			trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			i := trimmed.Pos() - 1
 			for i >= 0 {
 				c := text[i]
@@ -203,14 +207,14 @@ var JsxIndentRule = rule.Rule{
 		}
 
 		checkNodesIndent := func(node *ast.Node, indent int) {
-			nodeIndent := reactutil.NodeStartIndent(ctx.SourceFile, node, indentChar)
+			nodeIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, node, indentChar)
 			isCorrectRightInLogicalExp := isRightInLogicalExp(node) && (nodeIndent-indent) == indentSize
 			isCorrectAlternateInCondExp := isAlternateInConditionalExp(node) && (nodeIndent-indent) == 0
 			if nodeIndent != indent &&
-				reactutil.IsNodeFirstInLine(ctx.SourceFile, node) &&
+				reactutil.IsNodeFirstInLine(ruleCtx.SourceFile, node) &&
 				!isCorrectRightInLogicalExp &&
 				!isCorrectAlternateInCondExp {
-				reactutil.ReportIndentReplaceLeading(ctx, node, indent, nodeIndent, indentChar, indentType)
+				reactutil.ReportIndentReplaceLeading(ruleCtx, node, indent, nodeIndent, indentChar, indentType)
 			}
 		}
 
@@ -349,11 +353,11 @@ var JsxIndentRule = rule.Rule{
 		//     char: comma → list-container, `:` → conditional's
 		//     consequent, anything else → that char's line.
 		previousAnchorIndent := func(node *ast.Node) (int, bool, bool) {
-			trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			startPos := trimmed.Pos()
 
 			if opening := jsxParentOpening(node); opening != nil {
-				openingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, opening)
+				openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, opening)
 				sameLine := lineOfPos(openingTrimmed.Pos()) == lineOfPos(startPos)
 				return reactutil.IndentLeading(text, lineMap, openingTrimmed.Pos(), indentChar), sameLine, true
 			}
@@ -368,7 +372,7 @@ var JsxIndentRule = rule.Rule{
 			if text[i] == ',' {
 				container := commaContainer(node)
 				if container != nil {
-					containerTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, container)
+					containerTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, container)
 					sameLine := lineOfPos(containerTrimmed.Pos()) == lineOfPos(startPos)
 					return reactutil.IndentLeading(text, lineMap, containerTrimmed.Pos(), indentChar), sameLine, true
 				}
@@ -384,7 +388,7 @@ var JsxIndentRule = rule.Rule{
 			if text[i] == ':' {
 				anchor := colonAnchor(node)
 				if anchor != nil {
-					anchorTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, anchor)
+					anchorTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, anchor)
 					sameLine := lineOfPos(anchorTrimmed.Pos()) == lineOfPos(startPos)
 					return reactutil.IndentLeading(text, lineMap, anchorTrimmed.Pos(), indentChar), sameLine, true
 				}
@@ -423,7 +427,7 @@ var JsxIndentRule = rule.Rule{
 			default:
 				return
 			}
-			peerIndent := reactutil.NodeStartIndent(ctx.SourceFile, openingNode, indentChar)
+			peerIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, openingNode, indentChar)
 			checkNodesIndent(node, peerIndent)
 		}
 
@@ -482,7 +486,7 @@ var JsxIndentRule = rule.Rule{
 			}
 			nameLine := lineOfPos(nameNode.Pos())
 			anchorLine := lineOfPos(anchorPos)
-			expectedIndent := reactutil.NodeStartIndent(ctx.SourceFile, nameNode, indentChar)
+			expectedIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, nameNode, indentChar)
 			if nameLine == anchorLine {
 				expectedIndent = 0
 			}
@@ -499,7 +503,7 @@ var JsxIndentRule = rule.Rule{
 			if parent == nil {
 				return
 			}
-			parentIndent := reactutil.NodeStartIndent(ctx.SourceFile, parent, indentChar)
+			parentIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, parent, indentChar)
 			checkNodesIndent(node, parentIndent+indentSize)
 		}
 
@@ -511,7 +515,7 @@ var JsxIndentRule = rule.Rule{
 			if parent.Kind != ast.KindJsxElement && parent.Kind != ast.KindJsxFragment {
 				return
 			}
-			parentIndent := reactutil.NodeStartIndent(ctx.SourceFile, parent, indentChar)
+			parentIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, parent, indentChar)
 			checkLiteralNodeIndent(node, parentIndent+indentSize)
 		}
 
@@ -539,8 +543,8 @@ var JsxIndentRule = rule.Rule{
 			if fn == nil {
 				return
 			}
-			openingIndent := reactutil.NodeStartIndent(ctx.SourceFile, node, indentChar)
-			closingIndent := reactutil.NodeEndIndent(ctx.SourceFile, node, indentChar)
+			openingIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, node, indentChar)
+			closingIndent := reactutil.NodeEndIndent(ruleCtx.SourceFile, node, indentChar)
 			if openingIndent != closingIndent {
 				reportReturn(node, openingIndent, closingIndent)
 			}

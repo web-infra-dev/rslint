@@ -73,7 +73,11 @@ var RoleSupportsAriaPropsRule = rule.Rule{
 	Name:   "jsx-a11y/role-supports-aria-props",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 			if len(attrs) == 0 {
@@ -156,7 +160,7 @@ var RoleSupportsAriaPropsRule = rule.Rule{
 				if jsxa11yutil.PropValueIsNullish(attr) {
 					continue
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "role-supports-aria-props",
 					Description: errorMessage(name, roleValue, elementType, isImplicit),
 				})

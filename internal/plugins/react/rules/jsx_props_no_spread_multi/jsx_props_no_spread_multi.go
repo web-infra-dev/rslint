@@ -12,6 +12,10 @@ var JsxPropsNoSpreadMultiRule = rule.Rule{
 	Name:   "react/jsx-props-no-spread-multi",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 			if len(attrs) == 0 {
@@ -35,7 +39,7 @@ var JsxPropsNoSpreadMultiRule = rule.Rule{
 				}
 				name := expr.AsIdentifier().Text
 				if _, ok := seen[name]; ok {
-					ctx.ReportNode(attr, rule.RuleMessage{
+					ruleCtx.ReportNode(attr, rule.RuleMessage{
 						Id:          "noMultiSpreading",
 						Description: "Spreading the same expression multiple times is forbidden",
 					})

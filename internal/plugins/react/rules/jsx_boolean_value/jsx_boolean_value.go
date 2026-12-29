@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -12,40 +13,62 @@ import (
 //go:embed jsx_boolean_value.schema.json
 var schemaJSON []byte
 
-var JsxBooleanValueRule = rule.Rule{
-	Name:   "react/jsx-boolean-value",
-	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		mode := "never" // default mode
-		var exceptions map[string]bool
-		assumeUndefinedIsFalse := false
+type booleanValueOptions struct {
+	mode                   string
+	exceptions             map[string]bool
+	assumeUndefinedIsFalse bool
+}
 
+var defaultBooleanValueOptions = booleanValueOptions{
+	mode: "never",
+}
+
+func getBooleanValueOptions(ctx rule.RuleContext, options []any) booleanValueOptions {
+	if len(options) == 0 {
+		return defaultBooleanValueOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() booleanValueOptions {
+		opts := defaultBooleanValueOptions
 		// Parse options: first element is mode string, second is options object
-		if len(options) > 0 {
-			if m, ok := options[0].(string); ok {
-				mode = m
-			}
+		if m, ok := options[0].(string); ok {
+			opts.mode = m
 		}
 		if len(options) > 1 {
 			if optsObj, ok := options[1].(map[string]interface{}); ok {
 				// ESLint schema: when mode is "always", exceptions are in "never" key and vice versa
 				exKey := "always"
-				if mode == "always" {
+				if opts.mode == "always" {
 					exKey = "never"
 				}
 				if exList, ok := optsObj[exKey]; ok {
 					if exArr, ok := exList.([]interface{}); ok {
-						exceptions = make(map[string]bool)
+						opts.exceptions = make(map[string]bool, len(exArr))
 						for _, item := range exArr {
 							if name, ok := item.(string); ok {
-								exceptions[name] = true
+								opts.exceptions[name] = true
 							}
 						}
 					}
 				}
-				assumeUndefinedIsFalse, _ = optsObj["assumeUndefinedIsFalse"].(bool)
+				opts.assumeUndefinedIsFalse, _ = optsObj["assumeUndefinedIsFalse"].(bool)
 			}
 		}
+		return opts
+	})
+}
+
+var JsxBooleanValueRule = rule.Rule{
+	Name:   "react/jsx-boolean-value",
+	Schema: rule.NewSchema(schemaJSON),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getBooleanValueOptions(ruleCtx, options)
+		mode := opts.mode
+		exceptions := opts.exceptions
+		assumeUndefinedIsFalse := opts.assumeUndefinedIsFalse
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -59,8 +82,8 @@ var JsxBooleanValueRule = rule.Rule{
 				if nameNode.Kind == ast.KindIdentifier {
 					propName = nameNode.AsIdentifier().Text
 				} else {
-					trimmed := utils.TrimNodeTextRange(ctx.SourceFile, nameNode)
-					propName = ctx.SourceFile.Text()[trimmed.Pos():trimmed.End()]
+					trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, nameNode)
+					propName = ruleCtx.SourceFile.Text()[trimmed.Pos():trimmed.End()]
 				}
 
 				// Determine effective mode for this prop (considering exceptions)
@@ -84,7 +107,7 @@ var JsxBooleanValueRule = rule.Rule{
 						initEnd := initializer.End()
 						fixRange := core.NewTextRange(nameEnd, initEnd)
 
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 							Id:          "omitBoolean",
 							Description: "Value must be omitted for boolean attribute `" + propName + "`",
 						}, rule.RuleFix{
@@ -95,17 +118,17 @@ var JsxBooleanValueRule = rule.Rule{
 
 					// In "never" mode with assumeUndefinedIsFalse: if ={false}, suggest removing the entire prop
 					if assumeUndefinedIsFalse && initializer != nil && isExpressionFalse(initializer) {
-						trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+						trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 
 						// Also remove any leading whitespace before the attribute
-						text := ctx.SourceFile.Text()
+						text := ruleCtx.SourceFile.Text()
 						start := trimmed.Pos()
 						for start > 0 && (text[start-1] == ' ' || text[start-1] == '\t') {
 							start--
 						}
 						fixRange := core.NewTextRange(start, trimmed.End())
 
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 							Id:          "omitPropAndBoolean",
 							Description: "Value must be omitted for `false` attribute: `" + propName + "`",
 						}, rule.RuleFix{
@@ -120,7 +143,7 @@ var JsxBooleanValueRule = rule.Rule{
 						nameEnd := nameNode.End()
 						fixRange := core.NewTextRange(nameEnd, nameEnd)
 
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
 							Id:          "setBoolean",
 							Description: "Value must be set for boolean attribute `" + propName + "`",
 						}, rule.RuleFix{

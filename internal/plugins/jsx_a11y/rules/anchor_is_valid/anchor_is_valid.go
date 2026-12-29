@@ -65,14 +65,16 @@ const (
 	aspectPreferButton = "preferButton"
 )
 
+var defaultPropsToValidate = []string{"href"}
+
 // options mirrors the upstream JSON shape. Each field maps directly to the
 // schema entry of the same name; defaults are applied at use-sites because
 // upstream's per-aspect default depends on whether `aspects` was provided
 // at all (an empty / absent `aspects` enables all three; an explicit list
 // enables only the listed names).
 type options struct {
-	components  []string
-	specialLink []string
+	components      []string
+	propsToValidate []string
 	// These booleans mirror upstream's activeAspects object without requiring
 	// three map lookups for every matching JSX element.
 	noHref       bool
@@ -80,18 +82,26 @@ type options struct {
 	preferButton bool
 }
 
+var defaultOptions = options{
+	propsToValidate: defaultPropsToValidate,
+	noHref:          true,
+	invalidHref:     true,
+	preferButton:    true,
+}
+
 func parseOptions(raw []any) options {
-	opts := options{
-		noHref:       true,
-		invalidHref:  true,
-		preferButton: true,
-	}
+	opts := defaultOptions
 	if len(raw) == 0 {
 		return opts
 	}
 	m, _ := raw[0].(map[string]interface{})
 	opts.components = jsxa11yutil.StringSliceOption(m["components"])
-	opts.specialLink = jsxa11yutil.StringSliceOption(m["specialLink"])
+	if specialLink := jsxa11yutil.StringSliceOption(m["specialLink"]); len(specialLink) > 0 {
+		props := make([]string, 1+len(specialLink))
+		props[0] = "href"
+		copy(props[1:], specialLink)
+		opts.propsToValidate = props
+	}
 	if rawAspects, ok := m["aspects"]; ok {
 		// An explicit aspects array — including an empty one — replaces the
 		// default. Upstream's schema requires `minItems: 1`, but the rule
@@ -124,11 +134,24 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var AnchorIsValidRule = rule.Rule{
 	Name:   "jsx-a11y/anchor-is-valid",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 		// typeCheck = ['a'].concat(componentOptions). Resolved against the
 		// element's effective name via `jsxa11yutil.GetElementType` so both
 		// `settings['jsx-a11y'].components` remap (Link → a) and the
@@ -137,18 +160,18 @@ var AnchorIsValidRule = rule.Rule{
 		isTargetType := func(elementType string) bool {
 			return elementType == "a" || slices.Contains(opts.components, elementType)
 		}
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		// propsToValidate = ['href'].concat(propOptions). Each prop is
 		// looked up case-insensitively via FindAttributeByName and walked
 		// through any literal-spread, mirroring `getProp(attrs, name)`.
-		propsToValidate := append([]string{"href"}, opts.specialLink...)
+		propsToValidate := opts.propsToValidate
 		checkInvalidHref := opts.invalidHref || opts.preferButton
-		sourceText := ctx.SourceFile.Text()
+		sourceText := ruleCtx.SourceFile.Text()
 		reportNode := func(node *ast.Node, message rule.RuleMessage) {
 			// ReportNode trims leading trivia by constructing a fresh scanner.
 			// JSX opening nodes always end at node.End(); scanner.SkipTrivia gives
 			// the identical first-token position without allocating a scanner.
-			ctx.ReportRange(core.NewTextRange(scanner.SkipTrivia(sourceText, node.Pos()), node.End()), message)
+			ruleCtx.ReportRange(core.NewTextRange(scanner.SkipTrivia(sourceText, node.Pos()), node.End()), message)
 		}
 
 		check := func(node *ast.Node) {

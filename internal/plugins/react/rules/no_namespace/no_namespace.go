@@ -16,28 +16,36 @@ var NoNamespaceRule = rule.Rule{
 	Name:   "react/no-namespace",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
+		ruleCtx := ctx
 
 		reportIfNamespaced := func(node *ast.Node, name string) {
 			if name == "" || strings.IndexByte(name, ':') == -1 {
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noNamespace",
 				Description: strings.Replace(msgNoNamespace, "{{name}}", name, 1),
 			})
 		}
 
-		checkJSX := func(node *ast.Node) {
-			// ESTree exposes both JSX element forms through JSXOpeningElement;
-			// tsgo separates paired and self-closing JSX, so listen to both.
-			reportIfNamespaced(node, reactutil.GetJsxElementTypeString(node))
+		listeners := make(rule.RuleListeners, 3)
+		if hasJSX {
+			checkJSX := func(node *ast.Node) {
+				// ESTree exposes both JSX element forms through JSXOpeningElement;
+				// tsgo separates paired and self-closing JSX, so listen to both.
+				reportIfNamespaced(node, reactutil.GetJsxElementTypeString(node))
+			}
+			listeners[ast.KindJsxOpeningElement] = checkJSX
+			listeners[ast.KindJsxSelfClosingElement] = checkJSX
 		}
-
-		return rule.RuleListeners{
-			ast.KindJsxOpeningElement:     checkJSX,
-			ast.KindJsxSelfClosingElement: checkJSX,
-			ast.KindCallExpression: func(node *ast.Node) {
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				// Unrelated bare calls are common and need no argument inspection.
 				if callee := call.Expression; callee != nil && callee.Kind == ast.KindIdentifier && callee.Text() != "createElement" {
@@ -60,7 +68,8 @@ var NoNamespaceRule = rule.Rule{
 					return
 				}
 				reportIfNamespaced(node, name)
-			},
+			}
 		}
+		return listeners
 	},
 }

@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_unsafe.schema.json
@@ -21,23 +22,34 @@ type unsafeMeta struct {
 
 const asyncRenderingDoc = "See https://reactjs.org/blog/2018/03/27/update-on-async-rendering.html."
 
-// buildUnsafeMap returns the table of unsafe lifecycle method names. The three
-// `UNSAFE_`-prefixed names are always present; the unprefixed aliases are
-// added only when `checkAliases` is true. Mirrors upstream's `unsafe` object
-// constructed inside `create(context)`.
-func buildUnsafeMap(checkAliases bool) map[string]unsafeMeta {
-	m := map[string]unsafeMeta{
+var (
+	unsafeOnlyMap = map[string]unsafeMeta{
 		"UNSAFE_componentWillMount":        {newMethod: "componentDidMount", details: asyncRenderingDoc},
 		"UNSAFE_componentWillReceiveProps": {newMethod: "getDerivedStateFromProps", details: asyncRenderingDoc},
 		"UNSAFE_componentWillUpdate":       {newMethod: "componentDidUpdate", details: asyncRenderingDoc},
 	}
-	if checkAliases {
-		m["componentWillMount"] = m["UNSAFE_componentWillMount"]
-		m["componentWillReceiveProps"] = m["UNSAFE_componentWillReceiveProps"]
-		m["componentWillUpdate"] = m["UNSAFE_componentWillUpdate"]
+	unsafeWithAliasesMap = map[string]unsafeMeta{
+		"UNSAFE_componentWillMount":        {newMethod: "componentDidMount", details: asyncRenderingDoc},
+		"UNSAFE_componentWillReceiveProps": {newMethod: "getDerivedStateFromProps", details: asyncRenderingDoc},
+		"UNSAFE_componentWillUpdate":       {newMethod: "componentDidUpdate", details: asyncRenderingDoc},
+		"componentWillMount":               {newMethod: "componentDidMount", details: asyncRenderingDoc},
+		"componentWillReceiveProps":        {newMethod: "getDerivedStateFromProps", details: asyncRenderingDoc},
+		"componentWillUpdate":              {newMethod: "componentDidUpdate", details: asyncRenderingDoc},
 	}
-	return m
-}
+	unsafeOnlyNames = []string{
+		"UNSAFE_componentWillMount",
+		"UNSAFE_componentWillReceiveProps",
+		"UNSAFE_componentWillUpdate",
+	}
+	unsafeWithAliasesNames = []string{
+		"UNSAFE_componentWillMount",
+		"UNSAFE_componentWillReceiveProps",
+		"UNSAFE_componentWillUpdate",
+		"componentWillMount",
+		"componentWillReceiveProps",
+		"componentWillUpdate",
+	}
+)
 
 // formatMessage builds the diagnostic string. Mirrors upstream's template:
 //
@@ -91,13 +103,22 @@ var NoUnsafeRule = rule.Rule{
 		// itself entirely. Default version (no `settings.react.version`)
 		// resolves to "latest" → the rule is active.
 		if reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0) {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		checkAliases := parseOptions(options)
-		unsafeMap := buildUnsafeMap(checkAliases)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		unsafeMap := unsafeOnlyMap
+		unsafeNames := unsafeOnlyNames
+		if checkAliases {
+			unsafeMap = unsafeWithAliasesMap
+			unsafeNames = unsafeWithAliasesNames
+		}
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, unsafeNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
 
 		// checkLifeCycleMethods iterates a component's members in source
 		// order and reports each one whose name is a known unsafe lifecycle.
@@ -157,7 +178,7 @@ var NoUnsafeRule = rule.Rule{
 				meta := unsafeMap[name]
 				node := firstNode[name]
 				for range counts[name] {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "unsafeMethod",
 						Description: formatMessage(name, meta),
 					})

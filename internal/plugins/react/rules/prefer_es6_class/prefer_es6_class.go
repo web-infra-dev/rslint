@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed prefer_es6_class.schema.json
@@ -119,56 +120,65 @@ var PreferEs6ClassRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		mode := parseMode(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 
-		listeners := rule.RuleListeners{}
-
 		if mode == "always" {
-			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
-				parent := skipParenParent(node)
-				if parent == nil {
-					return
-				}
-				// ESLint's `isES5Component` gate is `node.parent.callee` —
-				// any parent node kind that exposes a `.callee` property.
-				// In ESTree that is both CallExpression AND NewExpression,
-				// so `new createReactClass({...})` also reports.
-				var callee *ast.Node
-				var arguments *ast.NodeList
-				switch parent.Kind {
-				case ast.KindCallExpression:
-					call := parent.AsCallExpression()
-					callee = call.Expression
-					arguments = call.Arguments
-				case ast.KindNewExpression:
-					newExpr := parent.AsNewExpression()
-					callee = newExpr.Expression
-					arguments = newExpr.Arguments
-				default:
-					return
-				}
-				if !isCreateClassCallee(callee, pragma, createClass) {
-					return
-				}
-				// Belt-and-suspenders: make sure the object is an argument
-				// (i.e. not somehow the callee itself); in practice the
-				// callee check above already rejects object callees.
-				if !containsArg(arguments, node) {
-					return
-				}
-				ctx.ReportNode(node, rule.RuleMessage{
-					Id:          "shouldUseES6Class",
-					Description: "Component should use es6 class instead of createClass",
-				})
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass) {
+				return nil
+			}
+			ruleCtx := ctx
+			pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+			return rule.RuleListeners{
+				ast.KindObjectLiteralExpression: func(node *ast.Node) {
+					parent := skipParenParent(node)
+					if parent == nil {
+						return
+					}
+					// ESLint's `isES5Component` gate is `node.parent.callee` —
+					// any parent node kind that exposes a `.callee` property.
+					// In ESTree that is both CallExpression AND NewExpression,
+					// so `new createReactClass({...})` also reports.
+					var callee *ast.Node
+					var arguments *ast.NodeList
+					switch parent.Kind {
+					case ast.KindCallExpression:
+						call := parent.AsCallExpression()
+						callee = call.Expression
+						arguments = call.Arguments
+					case ast.KindNewExpression:
+						newExpr := parent.AsNewExpression()
+						callee = newExpr.Expression
+						arguments = newExpr.Arguments
+					default:
+						return
+					}
+					if !isCreateClassCallee(callee, pragma, createClass) {
+						return
+					}
+					// Belt-and-suspenders: make sure the object is an argument
+					// (i.e. not somehow the callee itself); in practice the
+					// callee check above already rejects object callees.
+					if !containsArg(arguments, node) {
+						return
+					}
+					ruleCtx.ReportNode(node, rule.RuleMessage{
+						Id:          "shouldUseES6Class",
+						Description: "Component should use es6 class instead of createClass",
+					})
+				},
 			}
 		}
 
-		if mode == "never" {
-			// Upstream only subscribes to ClassDeclaration; ClassExpression is
-			// not reported even when it extends React.Component. Matching that
-			// behavior — lock-in test in the Go test file.
-			listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") {
+			return nil
+		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		// Upstream only subscribes to ClassDeclaration; ClassExpression is
+		// not reported even when it extends React.Component. Matching that
+		// behavior — lock-in test in the Go test file.
+		return rule.RuleListeners{
+			ast.KindClassDeclaration: func(node *ast.Node) {
 				if !reactutil.ExtendsReactComponent(node, pragma) {
 					return
 				}
@@ -178,14 +188,12 @@ var PreferEs6ClassRule = rule.Rule{
 				// the outer Export* wrapper; tsgo inlines modifiers into the
 				// ClassDeclaration, so we skip past them to match ESLint's
 				// report position.
-				classStart := classKeywordStart(ctx.SourceFile.Text(), node)
-				ctx.ReportRange(core.NewTextRange(classStart, node.End()), rule.RuleMessage{
+				classStart := classKeywordStart(ruleCtx.SourceFile.Text(), node)
+				ruleCtx.ReportRange(core.NewTextRange(classStart, node.End()), rule.RuleMessage{
 					Id:          "shouldUseCreateClass",
 					Description: "Component should use createClass instead of es6 class",
 				})
-			}
+			},
 		}
-
-		return listeners
 	},
 }

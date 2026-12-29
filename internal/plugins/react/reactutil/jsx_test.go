@@ -8,9 +8,113 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
+
+func TestSourceFileMayHaveJSX(t *testing.T) {
+	t.Parallel()
+	if SourceFileMayHaveJSX(nil) {
+		t.Fatal("SourceFileMayHaveJSX(nil) = true, want false")
+	}
+
+	cases := []struct {
+		name       string
+		fileName   tspath.RootedFilePath
+		pathKey    tspath.PathKey
+		scriptKind core.ScriptKind
+		code       string
+		want       bool
+	}{
+		{
+			name:       "ts file with comparison operator",
+			fileName:   "/a.ts",
+			pathKey:    "/a.ts",
+			scriptKind: core.ScriptKindTS,
+			code:       "export const x = a < b && c > d; type T = Array<string>;",
+			want:       false,
+		},
+		{
+			name:       "ts file without angle bracket",
+			fileName:   "/b.ts",
+			pathKey:    "/b.ts",
+			scriptKind: core.ScriptKindTS,
+			code:       "export const x = 1 + 2;",
+			want:       false,
+		},
+		{
+			name:       "tsx file without angle bracket",
+			fileName:   "/c.tsx",
+			pathKey:    "/c.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code:       "export const x = 1 + 2;",
+			want:       false,
+		},
+		{
+			name:       "tsx file with jsx element",
+			fileName:   "/d.tsx",
+			pathKey:    "/d.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code:       "export const C = () => <div />;",
+			want:       true,
+		},
+		{
+			name:       "tsx file with jsx fragment",
+			fileName:   "/e.tsx",
+			pathKey:    "/e.tsx",
+			scriptKind: core.ScriptKindTSX,
+			code:       "export const C = () => <>hi</>;",
+			want:       true,
+		},
+		{
+			name:       "jsx file without angle bracket",
+			fileName:   "/f.jsx",
+			pathKey:    "/f.jsx",
+			scriptKind: core.ScriptKindJSX,
+			code:       "export function add(a, b) { return a + b; }",
+			want:       false,
+		},
+		{
+			name:       "jsx file with jsx",
+			fileName:   "/g.jsx",
+			pathKey:    "/g.jsx",
+			scriptKind: core.ScriptKindJSX,
+			code:       "export const C = () => <span />;",
+			want:       true,
+		},
+		{
+			name:       "js file without angle bracket",
+			fileName:   "/h.js",
+			pathKey:    "/h.js",
+			scriptKind: core.ScriptKindJS,
+			code:       "export const x = 42;",
+			want:       false,
+		},
+		{
+			name:       "js file with angle bracket",
+			fileName:   "/i.js",
+			pathKey:    "/i.js",
+			scriptKind: core.ScriptKindJS,
+			code:       "export const C = () => <div />;",
+			want:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(
+				ast.SourceFileParseOptions{FileName: tc.fileName, PathKey: tc.pathKey},
+				tc.code,
+				tc.scriptKind,
+			)
+			if got := SourceFileMayHaveJSX(sf); got != tc.want {
+				t.Fatalf("SourceFileMayHaveJSX(%s) = %v, want %v (variant=%v)", tc.fileName, got, tc.want, sf.LanguageVariant)
+			}
+		})
+	}
+}
 
 func TestGetJsxStringLiteralValue(t *testing.T) {
 	t.Parallel()

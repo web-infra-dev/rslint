@@ -52,11 +52,15 @@ var TabindexNoPositiveRule = rule.Rule{
 	Name:   "jsx-a11y/tabindex-no-positive",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		// Source text is needed for raw-string extraction on template
 		// literals (NoSubstitutionTemplateLiteral has no RawText field in
 		// tsgo). Captured once per file so the per-attribute callback
 		// doesn't need to re-read it.
-		sourceText := ctx.SourceFile.Text()
+		sourceText := ruleCtx.SourceFile.Text()
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Upstream uses `propName(attribute).toUpperCase() === 'TABINDEX'`,
@@ -79,7 +83,7 @@ var TabindexNoPositiveRule = rule.Rule{
 					// also skipped here, mirroring upstream's check.
 					return
 				}
-				ctx.ReportNode(attr, rule.RuleMessage{
+				ruleCtx.ReportNode(attr, rule.RuleMessage{
 					Id:          "tabIndexNoPositive",
 					Description: errorMessage,
 				})

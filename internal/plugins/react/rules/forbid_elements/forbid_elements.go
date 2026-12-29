@@ -156,37 +156,57 @@ func isCreateElementCall(callee *ast.Node, pragma string, tc *checker.Checker, s
 	return true
 }
 
+type forbidElementsOptions struct {
+	indexed map[string]forbidEntry
+}
+
+func getForbidElementsOptions(ctx rule.RuleContext, options []any) forbidElementsOptions {
+	if len(options) == 0 {
+		return forbidElementsOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() forbidElementsOptions {
+		return forbidElementsOptions{indexed: parseOptions(options)}
+	})
+}
+
 var ForbidElementsRule = rule.Rule{
 	Name:   "react/forbid-elements",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		indexed := parseOptions(options)
+		indexed := getForbidElementsOptions(ctx, options).indexed
 		if len(indexed) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
+		ruleCtx := ctx
 
-		// checkJsxTag mirrors upstream `getText(context, node.name)` —
-		// `TrimNodeTextRange` skips leading trivia, so the dotted /
-		// namespaced canonical form (e.g. `dotted.Component`, `ns:Name`,
-		// `Foo.Bar.Baz`, `this.Foo`) comes through byte-for-byte for any
-		// wrapper-free shape. JSX grammar enforces wrapper-freeness at
-		// tag-name positions (no parens, type assertions, or non-null
-		// allowed), so this captures the full grammar.
-		checkJsxTag := func(element *ast.Node) {
-			tagName := reactutil.GetJsxTagName(element)
-			if tagName == nil {
-				return
+		listeners := make(rule.RuleListeners, 3)
+		if hasJSX {
+			// checkJsxTag mirrors upstream `getText(context, node.name)` —
+			// `TrimNodeTextRange` skips leading trivia, so the dotted /
+			// namespaced canonical form (e.g. `dotted.Component`, `ns:Name`,
+			// `Foo.Bar.Baz`, `this.Foo`) comes through byte-for-byte for any
+			// wrapper-free shape. JSX grammar enforces wrapper-freeness at
+			// tag-name positions (no parens, type assertions, or non-null
+			// allowed), so this captures the full grammar.
+			checkJsxTag := func(element *ast.Node) {
+				tagName := reactutil.GetJsxTagName(element)
+				if tagName == nil {
+					return
+				}
+				reportIfForbidden(ruleCtx, indexed, utils.TrimmedNodeText(ruleCtx.SourceFile, tagName), tagName)
 			}
-			reportIfForbidden(ctx, indexed, utils.TrimmedNodeText(ctx.SourceFile, tagName), tagName)
+			listeners[ast.KindJsxOpeningElement] = checkJsxTag
+			listeners[ast.KindJsxSelfClosingElement] = checkJsxTag
 		}
-
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		scopes := scopeAnalysis.For(ctx)
-
-		return rule.RuleListeners{
-			ast.KindJsxOpeningElement:     checkJsxTag,
-			ast.KindJsxSelfClosingElement: checkJsxTag,
-			ast.KindCallExpression: func(node *ast.Node) {
+		if hasCreateElement {
+			pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+			scopes := scopeAnalysis.For(ruleCtx)
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				// `isCreateElement` mirrors upstream's util byte-for-byte,
 				// including for optional-chain pragma access. The shared
@@ -196,7 +216,7 @@ var ForbidElementsRule = rule.Rule{
 				// not by upstream `forbid-elements`, which inspects
 				// `callee.property.name` / `callee.object.name` directly —
 				// neither sensitive to optionality).
-				if !isCreateElementCall(call.Expression, pragma, ctx.TypeChecker, scopes) {
+				if !isCreateElementCall(call.Expression, pragma, ruleCtx.TypeChecker, scopes) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
@@ -217,12 +237,12 @@ var ForbidElementsRule = rule.Rule{
 				case ast.KindIdentifier:
 					name := arg.AsIdentifier().Text
 					if identifierStartRegex.MatchString(name) {
-						reportIfForbidden(ctx, indexed, name, arg)
+						reportIfForbidden(ruleCtx, indexed, name, arg)
 					}
 				case ast.KindStringLiteral:
 					text := arg.AsStringLiteral().Text
 					if literalElementRegex.MatchString(text) {
-						reportIfForbidden(ctx, indexed, text, arg)
+						reportIfForbidden(ruleCtx, indexed, text, arg)
 					}
 				case ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
 					// In ESTree, `true` / `false` / `null` are `Literal` nodes;
@@ -241,7 +261,7 @@ var ForbidElementsRule = rule.Rule{
 					case ast.KindNullKeyword:
 						text = "null"
 					}
-					reportIfForbidden(ctx, indexed, text, arg)
+					reportIfForbidden(ruleCtx, indexed, text, arg)
 				case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 					// Upstream (espree on ESLint ≥8) wraps optional-chain
 					// member access in `ChainExpression`, so `argument.type`
@@ -251,9 +271,10 @@ var ForbidElementsRule = rule.Rule{
 					if ast.IsOptionalChain(arg) {
 						return
 					}
-					reportIfForbidden(ctx, indexed, utils.TrimmedNodeText(ctx.SourceFile, arg), arg)
+					reportIfForbidden(ruleCtx, indexed, utils.TrimmedNodeText(ruleCtx.SourceFile, arg), arg)
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }

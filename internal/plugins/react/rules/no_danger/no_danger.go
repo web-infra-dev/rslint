@@ -18,21 +18,39 @@ var dangerousProps = map[string]bool{
 	"dangerouslySetInnerHTML": true,
 }
 
+type dangerOptions struct {
+	customComponentNames []string
+}
+
+func getDangerOptions(ctx rule.RuleContext, options []any) dangerOptions {
+	if len(options) == 0 {
+		return dangerOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() dangerOptions {
+		var customComponentNames []string
+		optsMap, _ := options[0].(map[string]interface{})
+		if arr, ok := optsMap["customComponentNames"].([]interface{}); ok {
+			customComponentNames = make([]string, 0, len(arr))
+			for _, item := range arr {
+				if name, ok := item.(string); ok {
+					customComponentNames = append(customComponentNames, name)
+				}
+			}
+		}
+		return dangerOptions{customComponentNames: customComponentNames}
+	})
+}
+
 var NoDangerRule = rule.Rule{
 	Name:   "react/no-danger",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var customComponentNames []string
-		if len(options) > 0 {
-			optsMap, _ := options[0].(map[string]interface{})
-			if arr, ok := optsMap["customComponentNames"].([]interface{}); ok {
-				for _, item := range arr {
-					if name, ok := item.(string); ok {
-						customComponentNames = append(customComponentNames, name)
-					}
-				}
-			}
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "dangerouslySetInnerHTML") {
+			return nil
 		}
+		ruleCtx := ctx
+		customComponentNames := getDangerOptions(ruleCtx, options).customComponentNames
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -48,7 +66,7 @@ var NoDangerRule = rule.Rule{
 
 				matched := reactutil.IsDOMComponent(parent)
 				if !matched && len(customComponentNames) > 0 {
-					functionName := getTagNameText(ctx.SourceFile, reactutil.GetJsxTagName(parent))
+					functionName := getTagNameText(ruleCtx.SourceFile, reactutil.GetJsxTagName(parent))
 					for _, pattern := range customComponentNames {
 						// path.Match mirrors minimatch for the simple patterns this rule
 						// accepts in practice (`*`, `Foo*`, `*Foo`, exact names). Component
@@ -63,7 +81,7 @@ var NoDangerRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "dangerousProp",
 					Description: "Dangerous property '" + attrName + "' found",
 				})

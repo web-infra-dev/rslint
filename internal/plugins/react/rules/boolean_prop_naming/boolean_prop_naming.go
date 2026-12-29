@@ -23,11 +23,12 @@ var BooleanPropNamingRule = rule.Rule{
 }
 
 type ruleOptions struct {
-	rule           *esregexp.RegExp
-	rulePattern    string
-	propTypeNames  map[string]bool
-	customMessage  string
-	validateNested bool
+	rule              *esregexp.RegExp
+	rulePattern       string
+	propTypeNames     map[string]bool
+	propTypeNamesList []string
+	customMessage     string
+	validateNested    bool
 }
 
 // parseOptions extracts the rule's options from rslint's weakly-typed input.
@@ -49,15 +50,20 @@ type ruleOptions struct {
 //     produces a no-op (matching upstream's `config.rule ? ... : null`), but
 //     the schema's `minLength: 1` rejects an explicit "", so that only
 //     happens when a caller bypasses validation.
-var defaultPropTypeNames = map[string]bool{"bool": true}
+var (
+	defaultPropTypeNames     = map[string]bool{"bool": true}
+	defaultPropTypeNamesList = []string{"bool"}
+)
 
 var defaultRuleOptions = ruleOptions{
-	propTypeNames: defaultPropTypeNames,
+	propTypeNames:     defaultPropTypeNames,
+	propTypeNamesList: defaultPropTypeNamesList,
 }
 
 func parseOptions(input []any) ruleOptions {
 	opts := ruleOptions{
-		propTypeNames: defaultPropTypeNames,
+		propTypeNames:     defaultPropTypeNames,
+		propTypeNamesList: defaultPropTypeNamesList,
 	}
 	if len(input) == 0 {
 		return opts
@@ -71,13 +77,18 @@ func parseOptions(input []any) ruleOptions {
 	}
 	if names, ok := optsMap["propTypeNames"].([]interface{}); ok {
 		set := make(map[string]bool, len(names))
+		list := make([]string, 0, len(names))
 		for _, n := range names {
 			if s, ok := n.(string); ok && s != "" {
-				set[s] = true
+				if !set[s] {
+					set[s] = true
+					list = append(list, s)
+				}
 			}
 		}
 		// Even when set is empty, swap it in — caller cleared the list.
 		opts.propTypeNames = set
+		opts.propTypeNamesList = list
 	}
 	opts.customMessage, _ = optsMap["message"].(string)
 	opts.validateNested, _ = optsMap["validateNested"].(bool)
@@ -129,15 +140,21 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// followed by `if (!rule) return;` in every listener. Malformed patterns
 	// also leave `opts.rule == nil`, degrading gracefully to a no-op.
 	if opts.rule == nil {
-		return rule.RuleListeners{}
+		return nil
 	}
+	hasBoolean := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "boolean")
+	if !hasBoolean && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.propTypeNamesList...) {
+		return nil
+	}
+	ruleCtx := ctx
+	hasPropTypes := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "propTypes")
 
-	settings := reactutil.GetReactSettings(ctx)
-	pragma := settings.EffectivePragma(ctx)
+	settings := reactutil.GetReactSettings(ruleCtx)
+	pragma := settings.EffectivePragma(ruleCtx)
 	createClass := settings.CreateClass
 	propWrappers := settings.PropWrappers
 	componentWrappers := settings.ComponentWrappers(pragma)
-	scopes := scopeAnalysis.For(ctx)
+	scopes := scopeAnalysis.For(ruleCtx)
 
 	// reportedSet protects against a single PropertySignature / property
 	// being reported twice when both `static propTypes = {...}` and `props:
@@ -162,7 +179,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		} else {
 			description = renderTemplate("Prop name `{{propName}}` doesn't match rule `{{pattern}}`", data)
 		}
-		ctx.ReportNode(propNode, rule.RuleMessage{
+		ruleCtx.ReportNode(propNode, rule.RuleMessage{
 			Id:          "patternMismatch",
 			Description: description,
 			Data:        data,
@@ -200,112 +217,133 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	var fnComponents []fnComponentEntry
 
-	var preWalk ast.Visitor
-	preWalk = func(n *ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		switch n.Kind {
-		case ast.KindTypeAliasDeclaration:
-			decl := n.AsTypeAliasDeclaration()
-			if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
-				flattenTypeIntoMap(typeAliasMap, decl.Name().AsIdentifier().Text, decl.Type)
+	if hasBoolean || hasPropTypes {
+		var preWalk ast.Visitor
+		preWalk = func(n *ast.Node) bool {
+			if n == nil {
+				return false
 			}
-		case ast.KindInterfaceDeclaration:
-			// Interface declaration merging: each `interface Foo {...}`
-			// appends under the same name.
-			decl := n.AsInterfaceDeclaration()
-			if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
-				name := decl.Name().AsIdentifier().Text
-				typeAliasMap[name] = append(typeAliasMap[name], n)
-			}
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			if reactutil.ExtendsReactComponent(n, pragma) {
-				if name := reactutil.BindingIdentifierName(n); name != "" {
-					componentsByName[name] = true
+			switch n.Kind {
+			case ast.KindTypeAliasDeclaration:
+				if hasBoolean {
+					decl := n.AsTypeAliasDeclaration()
+					if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
+						flattenTypeIntoMap(typeAliasMap, decl.Name().AsIdentifier().Text, decl.Type)
+					}
 				}
-			}
-		case ast.KindFunctionDeclaration:
-			if reactutil.IsStatelessReactComponent(n, pragma, scopes) {
-				if name := reactutil.BindingIdentifierName(n); name != "" {
-					componentsByName[name] = true
+			case ast.KindInterfaceDeclaration:
+				// Interface declaration merging: each `interface Foo {...}`
+				// appends under the same name.
+				if hasBoolean {
+					decl := n.AsInterfaceDeclaration()
+					if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
+						name := decl.Name().AsIdentifier().Text
+						typeAliasMap[name] = append(typeAliasMap[name], n)
+					}
 				}
-				if pt := reactutil.FirstParamType(n); pt != nil {
-					fnComponents = append(fnComponents, fnComponentEntry{paramType: pt})
+			case ast.KindClassDeclaration, ast.KindClassExpression:
+				if hasPropTypes && reactutil.ExtendsReactComponent(n, pragma) {
+					if name := reactutil.BindingIdentifierName(n); name != "" {
+						componentsByName[name] = true
+					}
 				}
-			}
-		case ast.KindVariableDeclaration:
-			vd := n.AsVariableDeclaration()
-			if vd == nil || vd.Initializer == nil {
-				break
-			}
-			nameNode := vd.Name()
-			if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
-				break
-			}
-			init := reactutil.SkipExpressionWrappers(vd.Initializer)
-
-			var fcArg *ast.Node
-			if vd.Type != nil {
-				fcArg = firstTypeArgumentOfType(vd.Type)
-			}
-
-			// `const X = class extends React.Component {}` registers `X` as
-			// a component without further checks.
-			if init.Kind == ast.KindClassExpression && reactutil.ExtendsReactComponent(init, pragma) {
-				componentsByName[nameNode.AsIdentifier().Text] = true
-				break
-			}
-			// `const X = memo(...)` / `forwardRef(...)` / nested
-			// combinations like `memo(forwardRef(fn))`. Mirrors
-			// upstream's `Components.detect` HOC recognition; honors
-			// `settings.componentWrapperFunctions` via the shared
-			// reactutil helper. We unwrap the chain and validate the
-			// innermost function's first param type annotation.
-			if init.Kind == ast.KindCallExpression {
-				inner := unwrapComponentWrapperChain(init, componentWrappers, scopes)
-				if inner != nil {
-					componentsByName[nameNode.AsIdentifier().Text] = true
-					if pt := reactutil.FirstParamType(inner); pt != nil {
+			case ast.KindFunctionDeclaration:
+				pt := reactutil.FirstParamType(n)
+				if (!hasBoolean || pt == nil) && !hasPropTypes {
+					break
+				}
+				if reactutil.IsStatelessReactComponent(n, pragma, scopes) {
+					if hasPropTypes {
+						if name := reactutil.BindingIdentifierName(n); name != "" {
+							componentsByName[name] = true
+						}
+					}
+					if hasBoolean && pt != nil {
 						fnComponents = append(fnComponents, fnComponentEntry{paramType: pt})
 					}
-					if vd.Type != nil {
-						if fcArg2 := firstTypeArgumentOfType(vd.Type); fcArg2 != nil {
-							fnComponents = append(fnComponents, fnComponentEntry{fcTypeArg: fcArg2})
-						}
+				}
+			case ast.KindVariableDeclaration:
+				vd := n.AsVariableDeclaration()
+				if vd == nil || vd.Initializer == nil {
+					break
+				}
+				nameNode := vd.Name()
+				if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
+					break
+				}
+				init := reactutil.SkipExpressionWrappers(vd.Initializer)
+
+				var fcArg *ast.Node
+				if vd.Type != nil {
+					fcArg = firstTypeArgumentOfType(vd.Type)
+				}
+
+				// `const X = class extends React.Component {}` registers `X` as
+				// a component without further checks.
+				if init.Kind == ast.KindClassExpression {
+					if hasPropTypes && reactutil.ExtendsReactComponent(init, pragma) {
+						componentsByName[nameNode.AsIdentifier().Text] = true
 					}
 					break
 				}
-			}
-			if init.Kind != ast.KindArrowFunction && init.Kind != ast.KindFunctionExpression {
-				break
-			}
-			isComp := false
-			if reactutil.IsStatelessReactComponent(init, pragma, scopes) {
-				isComp = true
-			} else if fcArg != nil {
-				// Trust an explicit `React.FC<Props>` / `<Props>`
-				// generic annotation even when the body wouldn't on its
-				// own classify (e.g. `() => null`). Matches upstream:
-				// `getComponentTypeAnnotation` for the
-				// VariableDeclarator+typeAnnotation arm doesn't gate on
-				// JSX-return-ness.
-				isComp = true
-			}
-			if !isComp {
-				break
-			}
-			componentsByName[nameNode.AsIdentifier().Text] = true
+				// `const X = memo(...)` / `forwardRef(...)` / nested
+				// combinations like `memo(forwardRef(fn))`. Mirrors
+				// upstream's `Components.detect` HOC recognition; honors
+				// `settings.componentWrapperFunctions` via the shared
+				// reactutil helper. We unwrap the chain and validate the
+				// innermost function's first param type annotation.
+				if init.Kind == ast.KindCallExpression {
+					inner := unwrapComponentWrapperChain(init, componentWrappers, scopes)
+					if inner != nil {
+						if hasPropTypes {
+							componentsByName[nameNode.AsIdentifier().Text] = true
+						}
+						if hasBoolean {
+							if pt := reactutil.FirstParamType(inner); pt != nil {
+								fnComponents = append(fnComponents, fnComponentEntry{paramType: pt})
+							}
+							if fcArg != nil {
+								fnComponents = append(fnComponents, fnComponentEntry{fcTypeArg: fcArg})
+							}
+						}
+						break
+					}
+				}
+				if init.Kind != ast.KindArrowFunction && init.Kind != ast.KindFunctionExpression {
+					break
+				}
+				pt := reactutil.FirstParamType(init)
+				if (!hasBoolean || (pt == nil && fcArg == nil)) && !hasPropTypes {
+					break
+				}
+				isComp := false
+				if fcArg != nil {
+					// Trust an explicit `React.FC<Props>` / `<Props>`
+					// generic annotation even when the body wouldn't on its
+					// own classify (e.g. `() => null`). Matches upstream:
+					// `getComponentTypeAnnotation` for the
+					// VariableDeclarator+typeAnnotation arm doesn't gate on
+					// JSX-return-ness.
+					isComp = true
+				} else if reactutil.IsStatelessReactComponent(init, pragma, scopes) {
+					isComp = true
+				}
+				if !isComp {
+					break
+				}
+				if hasPropTypes {
+					componentsByName[nameNode.AsIdentifier().Text] = true
+				}
 
-			pt := reactutil.FirstParamType(init)
-			if pt != nil || fcArg != nil {
-				fnComponents = append(fnComponents, fnComponentEntry{paramType: pt, fcTypeArg: fcArg})
+				if hasBoolean && (pt != nil || fcArg != nil) {
+					fnComponents = append(fnComponents, fnComponentEntry{paramType: pt, fcTypeArg: fcArg})
+				}
 			}
+			n.ForEachChild(preWalk)
+			return false
 		}
-		n.ForEachChild(preWalk)
-		return false
+		ruleCtx.SourceFile.Node.ForEachChild(preWalk)
 	}
-	ctx.SourceFile.Node.ForEachChild(preWalk)
 
 	// Track the highest remaining depth at which each AST type node and type
 	// alias name has already been validated so cyclic or diamond type graphs
@@ -322,49 +360,50 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 
-	return rule.RuleListeners{
-		// Class fields: `static propTypes = {...}` and TS / Flow-style
-		// `props: <Type>`. Both are PropertyDeclaration in tsgo.
-		ast.KindPropertyDeclaration: func(node *ast.Node) {
-			pd := node.AsPropertyDeclaration()
-			if pd == nil {
-				return
+	listeners := make(rule.RuleListeners, 3)
+	// Class fields: `static propTypes = {...}` and TS / Flow-style
+	// `props: <Type>`. Both are PropertyDeclaration in tsgo.
+	listeners[ast.KindPropertyDeclaration] = func(node *ast.Node) {
+		pd := node.AsPropertyDeclaration()
+		if pd == nil {
+			return
+		}
+		cls := reactutil.EnclosingClass(node)
+		if cls == nil || !reactutil.ExtendsReactComponent(cls, pragma) {
+			return
+		}
+		keyNode := pd.Name()
+		if keyNode == nil {
+			return
+		}
+		keyName, ok := utils.GetStaticPropertyName(keyNode)
+		if !ok {
+			return
+		}
+		isPropsField := keyName == "props" && pd.Type != nil
+		if keyName != "propTypes" && !isPropsField {
+			return
+		}
+		if pd.Initializer != nil {
+			init := reactutil.SkipExpressionWrappers(pd.Initializer)
+			if init.Kind == ast.KindCallExpression && reactutil.IsPropWrapperCall(init, propWrappers) {
+				checkPropWrapperArguments(init, opts, report)
+			} else if init.Kind == ast.KindObjectLiteralExpression {
+				validateObjectLiteralProps(init, opts, report)
 			}
-			cls := reactutil.EnclosingClass(node)
-			if cls == nil || !reactutil.ExtendsReactComponent(cls, pragma) {
-				return
-			}
-			keyNode := pd.Name()
-			if keyNode == nil {
-				return
-			}
-			keyName, ok := utils.GetStaticPropertyName(keyNode)
-			if !ok {
-				return
-			}
-			isPropsField := keyName == "props" && pd.Type != nil
-			if keyName != "propTypes" && !isPropsField {
-				return
-			}
-			if pd.Initializer != nil {
-				init := reactutil.SkipExpressionWrappers(pd.Initializer)
-				if init.Kind == ast.KindCallExpression && reactutil.IsPropWrapperCall(init, propWrappers) {
-					checkPropWrapperArguments(init, opts, report)
-				} else if init.Kind == ast.KindObjectLiteralExpression {
-					validateObjectLiteralProps(init, opts, report)
-				}
-			}
-			if pd.Type != nil {
-				validateTypeNode(pd.Type, typeAliasMap, opts, report, resolveDepth, &typeVisit)
-			}
-		},
+		}
+		if pd.Type != nil {
+			validateTypeNode(pd.Type, typeAliasMap, opts, report, resolveDepth, &typeVisit)
+		}
+	}
 
+	if hasPropTypes {
 		// Assignment outside the class body:
 		//   `Foo.propTypes = ...`,
 		//   `Foo['propTypes'] = ...`,
 		//   `ns.Foo.propTypes = ...`.
 		// All three reach this listener as a BinaryExpression with `=`.
-		ast.KindBinaryExpression: func(node *ast.Node) {
+		listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 			bin := node.AsBinaryExpression()
 			if bin == nil || bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
 				return
@@ -414,12 +453,12 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if right.Kind == ast.KindObjectLiteralExpression {
 				validateObjectLiteralProps(right, opts, report)
 			}
-		},
+		}
 
 		// `createReactClass({propTypes: {...}})` /
 		// `<pragma>.createClass({...})`. Other listeners cover the class /
 		// assignment forms.
-		ast.KindObjectLiteralExpression: func(node *ast.Node) {
+		listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
 			if !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
 				return
 			}
@@ -450,8 +489,10 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					checkPropWrapperArguments(value, opts, report)
 				}
 			}
-		},
+		}
 	}
+
+	return listeners
 }
 
 // isKnownComponentExpr reports whether `expr` (the receiver of a

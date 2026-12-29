@@ -3,7 +3,11 @@ package jsx_no_bind
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -729,4 +733,35 @@ function C(x) {
 			},
 		},
 	})
+}
+
+func TestJsxNoBindFastSkipNonJSXZeroAllocs(t *testing.T) {
+	tsFile := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/plain.ts", PathKey: "/plain.ts"},
+		"export function f<T>(a: number, b: number) { const h = () => a < b; return h; }\n",
+		core.ScriptKindTS,
+	)
+	tsxNoJSX := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/plain.tsx", PathKey: "/plain.tsx"},
+		"export function f(a: number, b: number) { const h = () => a + b; return h; }\n",
+		core.ScriptKindTSX,
+	)
+
+	for _, tc := range []struct {
+		name string
+		sf   *ast.SourceFile
+	}{
+		{name: "ts_with_angle_brackets", sf: tsFile},
+		{name: "tsx_without_angle_brackets", sf: tsxNoJSX},
+	} {
+		ctx := (rule.RuleContext{SourceFile: tc.sf}).WithFileCache(rule.NewFileCache())
+		if listeners := JsxNoBindRule.Run(ctx, nil); listeners != nil {
+			t.Fatalf("%s: got non-nil listeners (%d), want nil", tc.name, len(listeners))
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			_ = JsxNoBindRule.Run(ctx, nil)
+		}); allocs != 0 {
+			t.Fatalf("%s: got %.1f allocs/run, want 0", tc.name, allocs)
+		}
+	}
 }

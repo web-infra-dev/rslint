@@ -389,16 +389,20 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 	Name:   "react/default-props-match-prop-types",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "defaultProps", "getDefaultProps") {
+			return nil
+		}
+		ruleCtx := ctx
 		allowRequired := false
 		if len(options) > 0 {
 			if opts, ok := options[0].(map[string]any); ok {
 				allowRequired, _ = opts["allowRequiredDefaults"].(bool)
 			}
 		}
-		a := analysis{ctx: ctx, wrappers: reactutil.GetPropWrapperFunctions(ctx.Settings)}
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
-		scopes := scopeAnalysis.For(ctx)
+		a := analysis{ctx: ruleCtx, wrappers: reactutil.GetPropWrapperFunctions(ruleCtx.Settings)}
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
+		scopes := scopeAnalysis.For(ruleCtx)
 		byNode := map[*ast.Node]*component{}
 		byKey := map[componentKey]*component{}
 		var components []*component
@@ -415,7 +419,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 			components = append(components, c)
 			byNode[node] = c
 			name := strings.Join(reactutil.ComponentTarget(node), ".")
-			binding := reactutil.ComponentBinding(node, ctx.Refs.Resolve)
+			binding := reactutil.ComponentBinding(node, ruleCtx.Refs.Resolve)
 			if name != "" {
 				byKey[keyFor(name, binding, node)] = c
 			}
@@ -431,18 +435,18 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 			}
 		}
 		visitFunction := func(node *ast.Node) {
-			if reactutil.IsAsyncGeneratorFunction(node) || !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, ctx.TypeChecker, wrappers, scopes) {
+			if reactutil.IsAsyncGeneratorFunction(node) || !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, ruleCtx.TypeChecker, wrappers, scopes) {
 				return
 			}
 			c := register(node)
 			params := utils.ESTreeParameters(node)
 			if len(params) > 0 {
-				typ, forwardRef, typedRef := reactutil.FunctionComponentTypeDetailsWithPragma(node, pragma, ctx.Refs.Resolve)
+				typ, forwardRef, typedRef := reactutil.FunctionComponentTypeDetailsWithPragma(node, pragma, ruleCtx.Refs.Resolve)
 				if !typedRef {
 					typ = params[0].AsParameterDeclaration().Type
 					if typ == nil && !forwardRef {
 						annotation := reactutil.ComponentTypeAnnotation(node)
-						if reactutil.ReactFunctionComponentArgumentWithAmbient(annotation, ctx.Refs.Resolve) != nil {
+						if reactutil.ReactFunctionComponentArgumentWithAmbient(annotation, ruleCtx.Refs.Resolve) != nil {
 							typ = annotation
 						}
 					}
@@ -499,7 +503,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 			ast.KindClassDeclaration: visitClass, ast.KindClassExpression: visitClass,
 			ast.KindFunctionDeclaration: visitFunction, ast.KindFunctionExpression: visitFunction, ast.KindArrowFunction: visitFunction,
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				if reactutil.IsCreateReactClassObjectArg(node, pragma, reactutil.GetReactCreateClass(ctx.Settings)) {
+				if reactutil.IsCreateReactClassObjectArg(node, pragma, reactutil.GetReactCreateClass(ruleCtx.Settings)) {
 					register(node)
 				}
 			},
@@ -535,7 +539,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 				for _, d := range declarations {
 					c := d.owner
 					if c == nil {
-						c = byKey[keyFor(d.member, ctx.Refs.Resolve(d.target), d.target)]
+						c = byKey[keyFor(d.member, ruleCtx.Refs.Resolve(d.target), d.target)]
 						if c == nil {
 							continue
 						}
@@ -578,7 +582,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 							id = "requiredHasDefault"
 							description = fmt.Sprintf("defaultProp \"%s\" defined for isRequired propType.", name)
 						}
-						ctx.ReportNode(c.defaults[name], rule.RuleMessage{Id: id, Description: description, Data: map[string]string{"name": name}})
+						ruleCtx.ReportNode(c.defaults[name], rule.RuleMessage{Id: id, Description: description, Data: map[string]string{"name": name}})
 					}
 				}
 			},

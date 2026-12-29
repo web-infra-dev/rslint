@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
@@ -71,6 +72,10 @@ var JsxNoCommentTextnodesRule = rule.Rule{
 	Name:   "react/jsx-no-comment-textnodes",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			// In tsgo, comment-like source (e.g. `<div>// foo</div>`) is parsed
 			// as a JsxText child of the surrounding JsxElement / JsxFragment.
@@ -106,7 +111,7 @@ var JsxNoCommentTextnodesRule = rule.Rule{
 				// node (producing an inverted slice). JsxText in JSX grammar
 				// is not subject to JS trivia rules, so slicing the source
 				// buffer directly is the only correct read.
-				source := ctx.SourceFile.Text()
+				source := ruleCtx.SourceFile.Text()
 				startPos, endPos := node.Pos(), node.End()
 				if startPos < 0 || endPos > len(source) || startPos >= endPos {
 					return
@@ -123,7 +128,7 @@ var JsxNoCommentTextnodesRule = rule.Rule{
 				// (or into the next token entirely). `//` inside a JsxText is
 				// not a comment in the JSX grammar, so we must keep the range
 				// verbatim.
-				ctx.ReportRange(core.NewTextRange(startPos, endPos), rule.RuleMessage{
+				ruleCtx.ReportRange(core.NewTextRange(startPos, endPos), rule.RuleMessage{
 					Id:          "putCommentInBraces",
 					Description: "Comments inside children section of tag should be placed inside braces",
 				})
