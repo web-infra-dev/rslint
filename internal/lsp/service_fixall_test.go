@@ -5,12 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
@@ -681,24 +684,82 @@ func TestHandleCodeAction_FastPathZeroDiagnosticsSkipsFilesystem(t *testing.T) {
 	}
 }
 
+type projectGlobProbeRecordingFS struct {
+	vfs.FS
+	mu     sync.Mutex
+	probes []string
+}
+
+func (fs *projectGlobProbeRecordingFS) record(path string) {
+	fs.mu.Lock()
+	fs.probes = append(fs.probes, tspath.NormalizePath(path))
+	fs.mu.Unlock()
+}
+
+func (fs *projectGlobProbeRecordingFS) reset() {
+	fs.mu.Lock()
+	fs.probes = nil
+	fs.mu.Unlock()
+}
+
+func (fs *projectGlobProbeRecordingFS) snapshot() []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	out := make([]string, len(fs.probes))
+	copy(out, fs.probes)
+	return out
+}
+
+func (fs *projectGlobProbeRecordingFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	fs.record(path.AsString())
+	return fs.FS.Stat(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) FileExists(path tspath.RootedFilePath) bool {
+	fs.record(path.AsString())
+	return fs.FS.FileExists(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	fs.record(path.AsString())
+	return fs.FS.DirectoryExists(path)
+}
+
+func (fs *projectGlobProbeRecordingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	fs.record(path.AsString())
+	return fs.FS.GetAccessibleEntries(path)
+}
+
 func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiagnostic(t *testing.T) {
 	dir := tspath.NormalizePath(t.TempDir())
+	// Bound CollectGitPolicy ancestor traversal at dir on every OS regardless of
+	// temp-directory nesting depth.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	pkgDir := filepath.Join(dir, "packages", "a")
 	if err := os.MkdirAll(filepath.Join(pkgDir, "src"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Do NOT create any tsconfig matching ./packages/*/tsconfig.json so that
-	// calling ResolveProjectPaths would stat/glob-walk and fail with a project error.
+	// Sibling package matching ./packages/*/tsconfig.json so any ResolveProjectPaths
+	// glob walk would probe packages/b and tsconfig.json.
+	siblingPkgDir := filepath.Join(dir, "packages", "b")
+	if err := os.MkdirAll(siblingPkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingPkgDir, "tsconfig.json"), []byte(`{"compilerOptions":{"noLib":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	filePath := filepath.Join(pkgDir, "src", "index.ts")
 	const text = "var x = 1;\n"
 	if err := os.WriteFile(filePath, []byte(text), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	countingFS := &statAndRealpathCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+	probeFS := &projectGlobProbeRecordingFS{FS: bundled.WrapFS(osvfs.FS())}
 	s := newTestServer()
 	s.cwd = dir
-	s.fs = countingFS
+	s.fs = probeFS
 	s.initialized = true
 	installJSConfigsForTest(s, map[string]config.RslintConfig{
 		dir: {{
@@ -726,7 +787,7 @@ func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiag
 		}},
 	}}
 
-	countingFS.statCalls.Store(0)
+	probeFS.reset()
 	resp, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
 		TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
 		Range:        lsproto.Range{Start: lsproto.Position{Line: 0, Character: 0}, End: lsproto.Position{Line: 0, Character: 3}},
@@ -748,8 +809,12 @@ func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiag
 			t.Fatalf("action[%d] created a duplicate *lsproto.Diagnostic instead of reusing the converted diagnostic", i)
 		}
 	}
-	// Quick-fix suppression check must not run tsconfig glob resolution / Stat walks.
-	if stats := countingFS.statCalls.Load(); stats > 1 {
-		t.Fatalf("handleCodeAction ran %d Stat calls (expected <= 1 without ResolveProjectPaths glob walk)", stats)
+	// Quick-fix suppression check must not run tsconfig glob resolution or walk
+	// sibling packages under ./packages/*/tsconfig.json.
+	for _, probed := range probeFS.snapshot() {
+		lower := strings.ToLower(probed)
+		if strings.Contains(lower, "tsconfig.json") || strings.Contains(lower, "/packages/b") {
+			t.Fatalf("handleCodeAction unexpectedly probed %q (ResolveProjectPaths glob walk should be skipped)", probed)
+		}
 	}
 }
