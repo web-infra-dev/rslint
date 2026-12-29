@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -23,19 +24,22 @@ var NoWarningCommentsRule = rule.Rule{
 	Name:   "no-warning-comments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		decoration := strings.Join(opts.Decoration, "")
-		warningRegExps := make([]*esregexp.RegExp, len(opts.Terms))
-		for i, term := range opts.Terms {
-			warningRegExps[i] = warningcomments.Pattern(term, opts.Location, decoration)
+		comments := ctx.Comments.All()
+		if len(comments) == 0 {
+			return nil
+		}
+
+		compiled := getOptions(ctx, options)
+		if len(compiled.warningRegExps) == 0 {
+			return nil
 		}
 
 		text := ctx.SourceFile.Text()
-		for _, comment := range ctx.Comments.All() {
-			checkComment(ctx, text, comment, opts.Terms, warningRegExps)
+		for _, comment := range comments {
+			checkComment(ctx, text, comment, compiled.terms, compiled.warningRegExps)
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 
@@ -43,6 +47,37 @@ type ruleOptions struct {
 	Terms      []string
 	Location   string
 	Decoration []string
+}
+
+type compiledOptions struct {
+	terms          []string
+	warningRegExps []*esregexp.RegExp
+}
+
+func compileOptions(options []any) compiledOptions {
+	opts := parseOptions(options)
+	decoration := strings.Join(opts.Decoration, "")
+	warningRegExps := make([]*esregexp.RegExp, len(opts.Terms))
+	for i, term := range opts.Terms {
+		warningRegExps[i] = warningcomments.Pattern(term, opts.Location, decoration)
+	}
+	return compiledOptions{
+		terms:          opts.Terms,
+		warningRegExps: warningRegExps,
+	}
+}
+
+var defaultCompiledOptions = sync.OnceValue(func() compiledOptions {
+	return compileOptions(nil)
+})
+
+func getOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions()
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+		return compileOptions(options)
+	})
 }
 
 func parseOptions(options []any) ruleOptions {

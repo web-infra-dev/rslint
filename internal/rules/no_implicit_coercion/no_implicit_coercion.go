@@ -12,38 +12,80 @@ import (
 var schemaJSON []byte
 
 type options struct {
-	boolean                   bool
-	number                    bool
-	str                       bool
+	checkDoubleBang           bool
+	checkTilde                bool
+	checkUnaryPlus            bool
+	checkDoubleMinus          bool
+	checkMultiply             bool
+	checkMinusZero            bool
+	checkStringPlus           bool
 	disallowTemplateShorthand bool
-	allow                     *utils.Set[string]
+}
+
+var defaultOptions = options{
+	checkDoubleBang:           true,
+	checkTilde:                true,
+	checkUnaryPlus:            true,
+	checkDoubleMinus:          true,
+	checkMultiply:             true,
+	checkMinusZero:            true,
+	checkStringPlus:           true,
+	disallowTemplateShorthand: false,
+}
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
 }
 
 func parseOptions(rawOptions []any) options {
-	opts := options{
-		boolean: true,
-		number:  true,
-		str:     true,
-		allow:   utils.NewSetWithSizeHint[string](0),
-	}
+	opts := defaultOptions
 	if len(rawOptions) == 0 {
 		return opts
 	}
 	m, _ := rawOptions[0].(map[string]any)
-	if v, ok := m["boolean"].(bool); ok {
-		opts.boolean = v
+	if v, ok := m["boolean"].(bool); ok && !v {
+		opts.checkDoubleBang = false
+		opts.checkTilde = false
 	}
-	if v, ok := m["number"].(bool); ok {
-		opts.number = v
+	if v, ok := m["number"].(bool); ok && !v {
+		opts.checkUnaryPlus = false
+		opts.checkDoubleMinus = false
+		opts.checkMultiply = false
+		opts.checkMinusZero = false
 	}
-	if v, ok := m["string"].(bool); ok {
-		opts.str = v
+	if v, ok := m["string"].(bool); ok && !v {
+		opts.checkStringPlus = false
 	}
 	if v, ok := m["disallowTemplateShorthand"].(bool); ok {
 		opts.disallowTemplateShorthand = v
 	}
-	for _, op := range utils.ToStringSlice(m["allow"]) {
-		opts.allow.Add(op)
+	if allow, ok := m["allow"].([]any); ok {
+		for _, item := range allow {
+			op, ok := item.(string)
+			if !ok {
+				continue
+			}
+			switch op {
+			case "!!":
+				opts.checkDoubleBang = false
+			case "~":
+				opts.checkTilde = false
+			case "+":
+				opts.checkUnaryPlus = false
+				opts.checkStringPlus = false
+			case "- -":
+				opts.checkDoubleMinus = false
+			case "*":
+				opts.checkMultiply = false
+			case "-":
+				opts.checkMinusZero = false
+			}
+		}
 	}
 	return opts
 }
@@ -55,109 +97,134 @@ var NoImplicitCoercionRule = rule.Rule{
 	Name:   "no-implicit-coercion",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 
-		// report emits the diagnostic for `node` (replaced with `recommendation`).
-		// ESLint's semantics:
-		//   - shouldFix  → autofix applied (no suggestion).
-		//   - shouldSuggest (and !shouldFix) → suggestion only.
-		//   - neither → plain report (no fix, no suggestion).
-		report := func(node *ast.Node, recommendation string, shouldSuggest, shouldFix bool) {
-			msg := rule.RuleMessage{
-				Id:          "implicitCoercion",
-				Description: "Unexpected implicit coercion encountered. Use `" + recommendation + "` instead.",
-			}
-			buildFix := func() rule.RuleFix {
-				replacement := recommendation
-				// Guard `typeof+foo` → `typeof Number(foo)`: without a space, the fix
-				// would lex as a single `typeofNumber` identifier.
-				if utils.NeedsLeadingSpaceBeforeNode(ctx.SourceFile, node, recommendation) {
-					replacement = " " + recommendation
-				}
-				return rule.RuleFixReplace(ctx.SourceFile, node, replacement)
-			}
-
-			if shouldFix {
-				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
-					return []rule.RuleFix{buildFix()}
-				})
-				return
-			}
-			if shouldSuggest {
-				ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
-					return []rule.RuleSuggestion{{
-						Message: rule.RuleMessage{
-							Id:          "useRecommendation",
-							Description: "Use `" + recommendation + "` instead.",
-						},
-						FixesArr: []rule.RuleFix{buildFix()},
-					}}
-				})
-				return
-			}
-			ctx.ReportNode(node, msg)
+		needUnary := opts.checkDoubleBang || opts.checkTilde || opts.checkUnaryPlus || opts.checkDoubleMinus
+		needBinary := opts.checkMultiply || opts.checkMinusZero || opts.checkStringPlus
+		needTemplate := opts.disallowTemplateShorthand
+		if !needUnary && !needBinary && !needTemplate {
+			return nil
 		}
 
-		checkUnary := func(node *ast.Node) {
+		return buildListeners(ctx, opts, needUnary, needBinary, needTemplate)
+	},
+}
+
+func buildListeners(ctx rule.RuleContext, opts options, needUnary, needBinary, needTemplate bool) rule.RuleListeners {
+	// report emits the diagnostic for `node` (replaced with `recommendation`).
+	// ESLint's semantics:
+	//   - shouldFix  → autofix applied (no suggestion).
+	//   - shouldSuggest (and !shouldFix) → suggestion only.
+	//   - neither → plain report (no fix, no suggestion).
+	report := func(node *ast.Node, recommendation string, shouldSuggest, shouldFix bool) {
+		msg := rule.RuleMessage{
+			Id:          "implicitCoercion",
+			Description: "Unexpected implicit coercion encountered. Use `" + recommendation + "` instead.",
+		}
+		buildFix := func() rule.RuleFix {
+			replacement := recommendation
+			// Guard `typeof+foo` → `typeof Number(foo)`: without a space, the fix
+			// would lex as a single `typeofNumber` identifier.
+			if utils.NeedsLeadingSpaceBeforeNode(ctx.SourceFile, node, recommendation) {
+				replacement = " " + recommendation
+			}
+			return rule.RuleFixReplace(ctx.SourceFile, node, replacement)
+		}
+
+		if shouldFix {
+			ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{buildFix()}
+			})
+			return
+		}
+		if shouldSuggest {
+			ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+				return []rule.RuleSuggestion{{
+					Message: rule.RuleMessage{
+						Id:          "useRecommendation",
+						Description: "Use `" + recommendation + "` instead.",
+					},
+					FixesArr: []rule.RuleFix{buildFix()},
+				}}
+			})
+			return
+		}
+		ctx.ReportNode(node, msg)
+	}
+
+	listeners := make(rule.RuleListeners, 3)
+
+	if needUnary {
+		listeners[ast.KindPrefixUnaryExpression] = func(node *ast.Node) {
 			pue := node.AsPrefixUnaryExpression()
 			if pue == nil || pue.Operand == nil {
 				return
 			}
 
-			// !!foo → Boolean(foo) — autofix unless `Boolean` is locally shadowed
-			// or configured `off` (ESLint's `booleanExists` check downgrades the
-			// fix to a suggestion; the report itself is unaffected).
-			// Parens between the two `!`s (e.g. `!(!foo)`) are transparent in
-			// ESLint's AST, so we peel them off to match that behavior.
-			if opts.boolean && !opts.allow.Has("!!") && isDoubleLogicalNegating(pue) {
-				innerPue := ast.SkipParentheses(pue.Operand).AsPrefixUnaryExpression()
-				target := ast.SkipParentheses(innerPue.Operand)
-				recommendation := "Boolean(" + utils.TrimmedNodeText(ctx.SourceFile, target) + ")"
-				shouldFix := !utils.IsShadowed(node, "Boolean")
-				if !ctx.Globals.Access("Boolean").IsDeclared() {
-					shouldFix = false
+			switch pue.Operator {
+			case ast.KindExclamationToken:
+				// !!foo → Boolean(foo) — autofix unless `Boolean` is locally shadowed
+				// or configured `off` (ESLint's `booleanExists` check downgrades the
+				// fix to a suggestion; the report itself is unaffected).
+				// Parens between the two `!`s (e.g. `!(!foo)`) are transparent in
+				// ESLint's AST, so we peel them off to match that behavior.
+				if opts.checkDoubleBang && isDoubleLogicalNegating(pue) {
+					innerPue := ast.SkipParentheses(pue.Operand).AsPrefixUnaryExpression()
+					target := ast.SkipParentheses(innerPue.Operand)
+					recommendation := "Boolean(" + utils.TrimmedNodeText(ctx.SourceFile, target) + ")"
+					shouldFix := !utils.IsShadowed(node, "Boolean")
+					if !ctx.Globals.Access("Boolean").IsDeclared() {
+						shouldFix = false
+					}
+					report(node, recommendation, true, shouldFix)
 				}
-				report(node, recommendation, true, shouldFix)
-			}
 
-			// ~foo.indexOf(bar) → foo.indexOf(bar) !== -1 (or `>= 0` on an
-			// optional chain, since `?.indexOf(x) !== -1` flips to true when
-			// `foo` is nullish). No autofix: the rewrite changes semantics on
-			// non-array targets (e.g. `String.prototype.indexOf`).
-			if opts.boolean && !opts.allow.Has("~") && isBinaryNegatingOfIndexOf(pue) {
-				callNode := ast.SkipParentheses(pue.Operand)
-				comparison := "!== -1"
-				if ast.IsOptionalChain(callNode) {
-					comparison = ">= 0"
+			case ast.KindTildeToken:
+				// ~foo.indexOf(bar) → foo.indexOf(bar) !== -1 (or `>= 0` on an
+				// optional chain, since `?.indexOf(x) !== -1` flips to true when
+				// `foo` is nullish). No autofix: the rewrite changes semantics on
+				// non-array targets (e.g. `String.prototype.indexOf`).
+				if opts.checkTilde && isBinaryNegatingOfIndexOf(pue) {
+					callNode := ast.SkipParentheses(pue.Operand)
+					comparison := "!== -1"
+					if ast.IsOptionalChain(callNode) {
+						comparison = ">= 0"
+					}
+					recommendation := utils.TrimmedNodeText(ctx.SourceFile, callNode) + " " + comparison
+					report(node, recommendation, false, false)
 				}
-				recommendation := utils.TrimmedNodeText(ctx.SourceFile, callNode) + " " + comparison
-				report(node, recommendation, false, false)
-			}
 
-			// +foo → Number(foo) (suggestion only — `+` on BigInt throws).
-			if opts.number && !opts.allow.Has("+") && pue.Operator == ast.KindPlusToken {
-				operand := ast.SkipParentheses(pue.Operand)
-				if !isNumeric(operand) {
-					recommendation := "Number(" + utils.TrimmedNodeText(ctx.SourceFile, operand) + ")"
-					report(node, recommendation, true, false)
-				}
-			}
-
-			// -(-foo) → Number(foo) (suggestion only — same BigInt caveat).
-			if opts.number && !opts.allow.Has("- -") && pue.Operator == ast.KindMinusToken {
-				inner := ast.SkipParentheses(pue.Operand)
-				if inner != nil && inner.Kind == ast.KindPrefixUnaryExpression {
-					innerPue := inner.AsPrefixUnaryExpression()
-					operand := ast.SkipParentheses(innerPue.Operand)
-					if innerPue.Operator == ast.KindMinusToken && !isNumeric(operand) {
+			case ast.KindPlusToken:
+				// +foo → Number(foo) (suggestion only — `+` on BigInt throws).
+				if opts.checkUnaryPlus {
+					operand := ast.SkipParentheses(pue.Operand)
+					if !isNumeric(operand) {
 						recommendation := "Number(" + utils.TrimmedNodeText(ctx.SourceFile, operand) + ")"
 						report(node, recommendation, true, false)
 					}
 				}
+
+			case ast.KindMinusToken:
+				// -(-foo) → Number(foo) (suggestion only — same BigInt caveat).
+				if opts.checkDoubleMinus {
+					inner := ast.SkipParentheses(pue.Operand)
+					if inner != nil && inner.Kind == ast.KindPrefixUnaryExpression {
+						innerPue := inner.AsPrefixUnaryExpression()
+						operand := ast.SkipParentheses(innerPue.Operand)
+						if innerPue.Operator == ast.KindMinusToken && !isNumeric(operand) {
+							recommendation := "Number(" + utils.TrimmedNodeText(ctx.SourceFile, operand) + ")"
+							report(node, recommendation, true, false)
+						}
+					}
+				}
 			}
 		}
+	}
 
-		checkBinary := func(node *ast.Node) {
+	if needBinary {
+		// :exit on BinaryExpression matches ESLint's ordering and keeps us
+		// from reporting the same multiplicative chain twice.
+		listeners[rule.ListenerOnExit(ast.KindBinaryExpression)] = func(node *ast.Node) {
 			bin := node.AsBinaryExpression()
 			if bin == nil || bin.OperatorToken == nil {
 				return
@@ -168,7 +235,7 @@ var NoImplicitCoercionRule = rule.Rule{
 				// `1 * foo` / `foo * 1` → Number(foo). `a * 1 / b` is skipped:
 				// the reader naturally parses it as `a * (1 / b)` rather than
 				// `(a * 1) / b`, so there's no coercion intent (issue eslint#16373).
-				if opts.number && !opts.allow.Has("*") && isMultiplyByOne(bin) && !isMultiplyByFractionOfOne(node) {
+				if opts.checkMultiply && isMultiplyByOne(bin) && !isMultiplyByFractionOfOne(node) {
 					if operand := getNonNumericOperand(bin); operand != nil {
 						recommendation := "Number(" + utils.TrimmedNodeText(ctx.SourceFile, operand) + ")"
 						report(node, recommendation, true, false)
@@ -176,7 +243,7 @@ var NoImplicitCoercionRule = rule.Rule{
 				}
 			case ast.KindMinusToken:
 				// foo - 0 → Number(foo).
-				if opts.number && !opts.allow.Has("-") {
+				if opts.checkMinusZero {
 					left := ast.SkipParentheses(bin.Left)
 					if isLiteralZero(ast.SkipParentheses(bin.Right)) && !isNumeric(left) {
 						recommendation := "Number(" + utils.TrimmedNodeText(ctx.SourceFile, left) + ")"
@@ -185,25 +252,24 @@ var NoImplicitCoercionRule = rule.Rule{
 				}
 			case ast.KindPlusToken:
 				// "" + foo / foo + "" → String(foo).
-				if opts.str && !opts.allow.Has("+") && isConcatWithEmptyString(bin) {
+				if opts.checkStringPlus && isConcatWithEmptyString(bin) {
 					operand := ast.SkipParentheses(getNonEmptyOperand(bin))
 					recommendation := "String(" + utils.TrimmedNodeText(ctx.SourceFile, operand) + ")"
 					report(node, recommendation, true, false)
 				}
 			case ast.KindPlusEqualsToken:
 				// foo += "" → foo = String(foo).
-				if opts.str && !opts.allow.Has("+") && isEmptyString(ast.SkipParentheses(bin.Right)) {
+				if opts.checkStringPlus && isEmptyString(ast.SkipParentheses(bin.Right)) {
 					leftText := utils.TrimmedNodeText(ctx.SourceFile, ast.SkipParentheses(bin.Left))
 					recommendation := leftText + " = String(" + leftText + ")"
 					report(node, recommendation, true, false)
 				}
 			}
 		}
+	}
 
-		checkTemplate := func(node *ast.Node) {
-			if !opts.disallowTemplateShorthand {
-				return
-			}
+	if needTemplate {
+		listeners[ast.KindTemplateExpression] = func(node *ast.Node) {
 			// tag`${foo}` is not a coercion — the tag function decides the result.
 			if node.Parent != nil && node.Parent.Kind == ast.KindTaggedTemplateExpression {
 				return
@@ -228,15 +294,9 @@ var NoImplicitCoercionRule = rule.Rule{
 			recommendation := "String(" + utils.TrimmedNodeText(ctx.SourceFile, expr) + ")"
 			report(node, recommendation, true, false)
 		}
+	}
 
-		return rule.RuleListeners{
-			ast.KindPrefixUnaryExpression: checkUnary,
-			// :exit on BinaryExpression matches ESLint's ordering and keeps us
-			// from reporting the same multiplicative chain twice.
-			rule.ListenerOnExit(ast.KindBinaryExpression): checkBinary,
-			ast.KindTemplateExpression:                    checkTemplate,
-		}
-	},
+	return listeners
 }
 
 // isDoubleLogicalNegating reports whether node is `!!x` (with any number of

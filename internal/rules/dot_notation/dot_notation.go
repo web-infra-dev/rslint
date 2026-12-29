@@ -394,6 +394,29 @@ func buildUseBracketsFix(
 	)}
 }
 
+type compiledOptions struct {
+	allowKeywords bool
+	matcher       ComputedPropertyMatcher
+}
+
+var defaultCompiledOptions = &compiledOptions{
+	allowKeywords: true,
+	matcher:       ComputedPropertyMatcher{allowKeywords: true},
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
+		opts := parseOptions(options)
+		return &compiledOptions{
+			allowKeywords: opts.AllowKeywords,
+			matcher:       NewComputedPropertyMatcher(opts.AllowKeywords, opts.AllowPattern),
+		}
+	})
+}
+
 // DotNotationRule enforces dot notation whenever possible, matching ESLint
 // core's `dot-notation` rule (eslint/lib/rules/dot-notation.js) 1:1. This is
 // the plain, non-type-aware port; the TypeScript-enhanced variant with
@@ -404,13 +427,12 @@ var DotNotationRule = rule.Rule{
 	Name:   "dot-notation",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		matcher := NewComputedPropertyMatcher(opts.AllowKeywords, opts.AllowPattern)
+		compiled := getCompiledOptions(ctx, options)
 
 		listeners := rule.RuleListeners{
 			ast.KindElementAccessExpression: func(node *ast.Node) {
 				elem := node.AsElementAccessExpression()
-				if eligible, ok := matcher.MatchElementAccess(elem); ok {
+				if eligible, ok := compiled.matcher.MatchElementAccess(elem); ok {
 					ReportEligibleComputedKey(ctx, node, elem, eligible)
 				}
 			},
@@ -419,7 +441,7 @@ var DotNotationRule = rule.Rule{
 		// Handle dot -> bracket (PropertyAccessExpression) only when keywords
 		// are disallowed. Omitting the listener when allowKeywords is true
 		// avoids a callback for every ordinary dot access.
-		if !opts.AllowKeywords {
+		if !compiled.allowKeywords {
 			listeners[ast.KindPropertyAccessExpression] = NewPropertyAccessListener(ctx)
 		}
 

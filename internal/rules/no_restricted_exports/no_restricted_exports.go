@@ -3,6 +3,7 @@ package no_restricted_exports
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -30,6 +31,15 @@ type options struct {
 	restrictDefaultExports *restrictDefaultExportsOptions
 }
 
+func getOptions(ctx rule.RuleContext, optionsList []any) options {
+	if len(optionsList) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, optionsList, func() options {
+		return parseOptions(optionsList)
+	})
+}
+
 func parseOptions(optionsList []any) options {
 	out := options{}
 	if len(optionsList) == 0 {
@@ -40,7 +50,7 @@ func parseOptions(optionsList []any) options {
 		return out
 	}
 
-	if names, ok := optsMap["restrictedNamedExports"].([]any); ok {
+	if names, ok := optsMap["restrictedNamedExports"].([]any); ok && len(names) > 0 {
 		out.restrictedNames = make(map[string]bool, len(names))
 		for _, n := range names {
 			if s, ok := n.(string); ok {
@@ -95,7 +105,7 @@ var restrictedDefaultMessage = rule.RuleMessage{
 // The pattern never applies to "default" — restrictDefaultExports is the
 // dedicated mechanism for that name.
 func (o options) isRestrictedName(name string) bool {
-	if name != "default" && o.restrictedNamesPattern.Test(name) {
+	if name != "default" && o.restrictedNamesPattern != nil && o.restrictedNamesPattern.Test(name) {
 		return true
 	}
 	return o.restrictedNames[name]
@@ -244,90 +254,98 @@ var NoRestrictedExportsRule = rule.Rule{
 	Name:   "no-restricted-exports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, optionsList []any) rule.RuleListeners {
-		opts := parseOptions(optionsList)
+		opts := getOptions(ctx, optionsList)
 		if len(opts.restrictedNames) == 0 && opts.restrictedNamesPattern == nil && opts.restrictDefaultExports == nil {
 			return nil
 		}
-
-		checkFunctionOrClassDeclaration := func(node *ast.Node) {
-			flags := node.ModifierFlags()
-			if flags&ast.ModifierFlagsExport == 0 {
-				return
-			}
-			if flags&ast.ModifierFlagsDefault != 0 {
-				checkDefaultExportedDeclaration(ctx, opts, node)
-				return
-			}
-			checkNamedExportedDeclaration(ctx, opts, node)
+		// Every ES export syntax handled by this rule requires the `export` keyword
+		// in source text (reserved keywords cannot contain Unicode escapes).
+		if ctx.SourceFile == nil || !strings.Contains(ctx.SourceFile.Text(), "export") {
+			return nil
 		}
+		return buildListeners(ctx, opts)
+	},
+}
 
-		// An interface is the one declaration kind besides a function and a
-		// class that TypeScript lets carry the default modifier, and the only
-		// one reachable here: `export default enum`, `export default type` and
-		// `export default namespace` are all parse errors. Its named form
-		// (`export interface Foo {}`) is a TS-only declaration type upstream
-		// leaves unchecked, so only the default modifier reports.
-		checkDefaultInterfaceDeclaration := func(node *ast.Node) {
-			flags := node.ModifierFlags()
-			if flags&ast.ModifierFlagsExport == 0 || flags&ast.ModifierFlagsDefault == 0 {
+func buildListeners(ctx rule.RuleContext, opts options) rule.RuleListeners {
+	checkFunctionOrClassDeclaration := func(node *ast.Node) {
+		flags := node.ModifierFlags()
+		if flags&ast.ModifierFlagsExport == 0 {
+			return
+		}
+		if flags&ast.ModifierFlagsDefault != 0 {
+			checkDefaultExportedDeclaration(ctx, opts, node)
+			return
+		}
+		checkNamedExportedDeclaration(ctx, opts, node)
+	}
+
+	// An interface is the one declaration kind besides a function and a
+	// class that TypeScript lets carry the default modifier, and the only
+	// one reachable here: `export default enum`, `export default type` and
+	// `export default namespace` are all parse errors. Its named form
+	// (`export interface Foo {}`) is a TS-only declaration type upstream
+	// leaves unchecked, so only the default modifier reports.
+	checkDefaultInterfaceDeclaration := func(node *ast.Node) {
+		flags := node.ModifierFlags()
+		if flags&ast.ModifierFlagsExport == 0 || flags&ast.ModifierFlagsDefault == 0 {
+			return
+		}
+		checkDefaultExportedDeclaration(ctx, opts, node)
+	}
+
+	return rule.RuleListeners{
+		// `export * from 'mod'` / `export * as name from 'mod'` /
+		// `export { a, b as c }` / `export { a, b as c } from 'mod'`.
+		ast.KindExportDeclaration: func(node *ast.Node) {
+			exportDecl := node.AsExportDeclaration()
+			if exportDecl.ExportClause == nil {
+				// Bare `export * from 'mod'` re-exports everything but
+				// has no exported name of its own to check.
+				return
+			}
+			isSourceSpecified := exportDecl.ModuleSpecifier != nil
+			switch exportDecl.ExportClause.Kind {
+			case ast.KindNamespaceExport:
+				opts.checkExportAllName(ctx, exportDecl.ExportClause.AsNamespaceExport().Name())
+			case ast.KindNamedExports:
+				checkNamedExportsClause(ctx, opts, exportDecl.ExportClause.AsNamedExports(), isSourceSpecified)
+			}
+		},
+		// `export default <expression>`, e.g. `export default foo;`,
+		// `export default 42;`, or `export default (function foo() {});`.
+		ast.KindExportAssignment: func(node *ast.Node) {
+			exportAssignment := node.AsExportAssignment()
+			if exportAssignment.IsExportEquals {
+				// `export = foo;` is a TS-specific CommonJS-style export,
+				// not an ES default export.
 				return
 			}
 			checkDefaultExportedDeclaration(ctx, opts, node)
-		}
-
-		return rule.RuleListeners{
-			// `export * from 'mod'` / `export * as name from 'mod'` /
-			// `export { a, b as c }` / `export { a, b as c } from 'mod'`.
-			ast.KindExportDeclaration: func(node *ast.Node) {
-				exportDecl := node.AsExportDeclaration()
-				if exportDecl.ExportClause == nil {
-					// Bare `export * from 'mod'` re-exports everything but
-					// has no exported name of its own to check.
+		},
+		// `export function foo() {}` / `export default function foo() {}`.
+		ast.KindFunctionDeclaration: checkFunctionOrClassDeclaration,
+		// `export class Foo {}` / `export default class Foo {}`.
+		ast.KindClassDeclaration: checkFunctionOrClassDeclaration,
+		// `export default interface Foo {}`.
+		ast.KindInterfaceDeclaration: checkDefaultInterfaceDeclaration,
+		// `export var/let/const a = 1, { b } = obj, [c] = arr;`.
+		ast.KindVariableStatement: func(node *ast.Node) {
+			if node.ModifierFlags()&ast.ModifierFlagsExport == 0 {
+				return
+			}
+			// Upstream reads the statement's declared names out of scope
+			// analysis, which knows one variable per name, so a name bound
+			// twice by one statement — `export var a, a;` — is reported
+			// once, on its first binding.
+			seen := map[string]bool{}
+			utils.ForEachVariableDeclarationBinding(node.AsVariableStatement().DeclarationList, func(_ *ast.Node, ident *ast.Node, name string) {
+				if seen[name] {
 					return
 				}
-				isSourceSpecified := exportDecl.ModuleSpecifier != nil
-				switch exportDecl.ExportClause.Kind {
-				case ast.KindNamespaceExport:
-					opts.checkExportAllName(ctx, exportDecl.ExportClause.AsNamespaceExport().Name())
-				case ast.KindNamedExports:
-					checkNamedExportsClause(ctx, opts, exportDecl.ExportClause.AsNamedExports(), isSourceSpecified)
-				}
-			},
-			// `export default <expression>`, e.g. `export default foo;`,
-			// `export default 42;`, or `export default (function foo() {});`.
-			ast.KindExportAssignment: func(node *ast.Node) {
-				exportAssignment := node.AsExportAssignment()
-				if exportAssignment.IsExportEquals {
-					// `export = foo;` is a TS-specific CommonJS-style export,
-					// not an ES default export.
-					return
-				}
-				checkDefaultExportedDeclaration(ctx, opts, node)
-			},
-			// `export function foo() {}` / `export default function foo() {}`.
-			ast.KindFunctionDeclaration: checkFunctionOrClassDeclaration,
-			// `export class Foo {}` / `export default class Foo {}`.
-			ast.KindClassDeclaration: checkFunctionOrClassDeclaration,
-			// `export default interface Foo {}`.
-			ast.KindInterfaceDeclaration: checkDefaultInterfaceDeclaration,
-			// `export var/let/const a = 1, { b } = obj, [c] = arr;`.
-			ast.KindVariableStatement: func(node *ast.Node) {
-				if node.ModifierFlags()&ast.ModifierFlagsExport == 0 {
-					return
-				}
-				// Upstream reads the statement's declared names out of scope
-				// analysis, which knows one variable per name, so a name bound
-				// twice by one statement — `export var a, a;` — is reported
-				// once, on its first binding.
-				seen := map[string]bool{}
-				utils.ForEachVariableDeclarationBinding(node.AsVariableStatement().DeclarationList, func(_ *ast.Node, ident *ast.Node, name string) {
-					if seen[name] {
-						return
-					}
-					seen[name] = true
-					opts.checkNamedRange(ctx, ident, utils.GetESTreeBindingIdentifierRange(ctx.SourceFile, ident))
-				})
-			},
-		}
-	},
+				seen[name] = true
+				opts.checkNamedRange(ctx, ident, utils.GetESTreeBindingIdentifierRange(ctx.SourceFile, ident))
+			})
+		},
+	}
 }

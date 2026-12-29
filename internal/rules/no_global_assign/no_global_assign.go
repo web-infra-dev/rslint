@@ -15,6 +15,15 @@ type options struct {
 	exceptions map[string]bool
 }
 
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 func parseOptions(rawOptions []any) options {
 	var opts options
 	if len(rawOptions) == 0 {
@@ -239,7 +248,7 @@ var NoGlobalAssignRule = rule.Rule{
 	Name:   "no-global-assign",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		// A single-entry cache covers the common case of repeated writes to one
 		// global without allocating maps for files that report once.
 		cache := struct {
@@ -268,7 +277,7 @@ var NoGlobalAssignRule = rule.Rule{
 				}
 
 				name := node.Text()
-				if opts.exceptions[name] || !isReadonlyGlobal(&ctx, name) {
+				if (len(opts.exceptions) > 0 && opts.exceptions[name]) || !isReadonlyGlobal(&ctx, name) {
 					return
 				}
 

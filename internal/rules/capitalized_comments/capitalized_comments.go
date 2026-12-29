@@ -35,9 +35,12 @@ var CapitalizedCommentsRule = rule.Rule{
 	Name:   "capitalized-comments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		text := ctx.SourceFile.Text()
 		comments := ctx.Comments.All()
+		if len(comments) == 0 {
+			return nil
+		}
+		opts := getOptions(ctx, options)
+		text := ctx.SourceFile.Text()
 
 		// Only the inline and consecutive checks need the token stream, and
 		// only for a comment that gets as far as them, so the walk that
@@ -61,7 +64,7 @@ var CapitalizedCommentsRule = rule.Rule{
 			checkComment(ctx, text, comments, i, opts, precedingEnd, followingStart)
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 
@@ -77,6 +80,17 @@ type ruleOptions struct {
 	Block      commentOptions
 }
 
+var defaultOptions = ruleOptions{Capitalize: "always"}
+
+func getOptions(ctx rule.RuleContext, options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) ruleOptions {
 	opts := ruleOptions{Capitalize: "always"}
 	if len(options) > 0 {
@@ -88,21 +102,32 @@ func parseOptions(options []any) ruleOptions {
 	if len(options) > 1 {
 		raw, _ = options[1].(map[string]any)
 	}
-	opts.Line = normalizeCommentOptions(raw, "line")
-	opts.Block = normalizeCommentOptions(raw, "block")
+	lineSub, hasLine := raw["line"].(map[string]any)
+	blockSub, hasBlock := raw["block"].(map[string]any)
+	if !hasLine && !hasBlock {
+		// Flat options apply identically to line and block comments, so compile
+		// ignorePattern once and share the compiled matcher between both.
+		shared := parseCommentOptions(raw)
+		opts.Line = shared
+		opts.Block = shared
+		return opts
+	}
+	if hasLine {
+		opts.Line = parseCommentOptions(lineSub)
+	} else {
+		opts.Line = parseCommentOptions(raw)
+	}
+	if hasBlock {
+		opts.Block = parseCommentOptions(blockSub)
+	} else {
+		opts.Block = parseCommentOptions(raw)
+	}
 	return opts
 }
 
-// normalizeCommentOptions ports getNormalizedOptions: options for `which`
-// ("line" or "block") come from raw[which] when present, otherwise from raw
-// itself — so a single flat options object applies to both line and block
-// comments, and a `{line: {...}, block: {...}}` shape lets each diverge.
-func normalizeCommentOptions(raw map[string]any, which string) commentOptions {
-	source := raw
-	if sub, ok := raw[which].(map[string]any); ok {
-		source = sub
-	}
-
+// parseCommentOptions parses a single comment-option object (either the top-level
+// flat options map or a `line` / `block` sub-object).
+func parseCommentOptions(source map[string]any) commentOptions {
 	var result commentOptions
 	if v, ok := source["ignoreInlineComments"].(bool); ok {
 		result.IgnoreInlineComments = v
@@ -164,7 +189,10 @@ func isCommentValid(value string, capitalize string, opts commentOptions, isInli
 		return true
 	}
 
-	withoutAsterisks := strings.ReplaceAll(value, "*", "")
+	withoutAsterisks := value
+	if strings.ContainsRune(value, '*') {
+		withoutAsterisks = strings.ReplaceAll(value, "*", "")
+	}
 
 	// 2. Custom ignore pattern.
 	if opts.IgnorePattern != nil && opts.IgnorePattern.TestOrTimeout(withoutAsterisks) {
@@ -187,16 +215,25 @@ func isCommentValid(value string, capitalize string, opts commentOptions, isInli
 	}
 
 	// 6. Is the initial word character a letter?
-	wordCharsOnly := stripWhitespace(withoutAsterisks)
-	if wordCharsOnly == "" {
-		return true
-	}
-	firstChar, _ := utf8.DecodeRuneInString(wordCharsOnly)
-	if !unicode.IsLetter(firstChar) {
+	firstChar, ok := firstNonWhitespaceRune(withoutAsterisks)
+	if !ok {
 		return true
 	}
 
 	// 7. Check the case of the initial word character.
+	if firstChar < utf8.RuneSelf {
+		if firstChar >= 'a' && firstChar <= 'z' {
+			return capitalize != "always"
+		}
+		if firstChar >= 'A' && firstChar <= 'Z' {
+			return capitalize != "never"
+		}
+		return true
+	}
+	if !unicode.IsLetter(firstChar) {
+		return true
+	}
+
 	firstCharStr := string(firstChar)
 	isUppercase := firstCharStr != ecmascript.StringToLocaleLowerCase(firstCharStr)
 	isLowercase := firstCharStr != ecmascript.StringToLocaleUpperCase(firstCharStr)
@@ -210,17 +247,27 @@ func isCommentValid(value string, capitalize string, opts commentOptions, isInli
 	return true
 }
 
-// stripWhitespace removes every ECMAScript `\s` character from s, matching
-// upstream's `.replace(WHITESPACE, "")` with the global `/\s/gu` pattern.
-func stripWhitespace(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if !ecmascript.IsWhiteSpaceOrLineTerminator(r) {
-			b.WriteRune(r)
+// firstNonWhitespaceRune returns the first rune in s that is not an ECMAScript
+// `\s` character (WhiteSpace or LineTerminator), matching the first character of
+// upstream's `.replace(/\s/gu, "")` without allocating a stripped copy.
+func firstNonWhitespaceRune(s string) (rune, bool) {
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			switch b {
+			case ' ', '\t', '\n', '\r', '\v', '\f':
+				i++
+				continue
+			default:
+				return rune(b), true
+			}
 		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !ecmascript.IsWhiteSpaceOrLineTerminator(r) {
+			return r, true
+		}
+		i += size
 	}
-	return b.String()
+	return 0, false
 }
 
 // buildFix locates the same character isCommentValid found invalid — the

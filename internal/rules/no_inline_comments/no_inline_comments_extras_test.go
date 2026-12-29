@@ -30,7 +30,12 @@ package no_inline_comments
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -154,4 +159,71 @@ func TestNoInlineCommentsExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoInlineCommentsOptionsCacheAndNoCommentsEarlyExit(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	opts := []any{map[string]any{"ignorePattern": "webpackChunkName"}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if first.ignorePattern == nil || first.ignorePattern != second.ignorePattern {
+		t.Fatal("expected CachedByOptions to reuse compiled ignorePattern across files")
+	}
+
+	// A comment-free file must exit before parsing options into a fresh OptionCache.
+	noCommentFC := rule.NewFileCache()
+	noCommentFC.Options = &rule.OptionCache{}
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-comments.ts",
+		PathKey:  "/no-comments.ts",
+	}, "const x = 1;\n", core.ScriptKindTS)
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Comments:   ruleruntime.NewCommentStore(sourceFile),
+	}.WithFileCache(noCommentFC).WithReporter(NoInlineCommentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		t.Fatalf("unexpected diagnostic on comment-free file: %+v", d)
+	})
+	if listeners := NoInlineCommentsRule.Run(ctx, opts); len(listeners) != 0 {
+		t.Fatalf("expected no listeners for comment-free file, got %d", len(listeners))
+	}
+	builderRan := false
+	rule.CachedByOptions(ctx, opts, func() options {
+		builderRan = true
+		return options{}
+	})
+	if !builderRan {
+		t.Fatal("expected comment-free file to leave OptionCache empty")
+	}
+
+	// Positive control: a file containing a comment populates the fresh OptionCache.
+	withCommentFC := rule.NewFileCache()
+	withCommentFC.Options = &rule.OptionCache{}
+	commentFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-comment.ts",
+		PathKey:  "/with-comment.ts",
+	}, "// standalone comment\nconst x = 1;\n", core.ScriptKindTS)
+	commentCtx := rule.RuleContext{
+		SourceFile: commentFile,
+		Comments:   ruleruntime.NewCommentStore(commentFile),
+	}.WithFileCache(withCommentFC).WithReporter(NoInlineCommentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		t.Fatalf("unexpected diagnostic on standalone comment: %+v", d)
+	})
+	if listeners := NoInlineCommentsRule.Run(commentCtx, opts); len(listeners) != 0 {
+		t.Fatalf("expected no listeners for file with comments, got %d", len(listeners))
+	}
+	builderRan = false
+	cached := rule.CachedByOptions(commentCtx, opts, func() options {
+		builderRan = true
+		return options{}
+	})
+	if builderRan || cached.ignorePattern == nil {
+		t.Fatal("expected file with comments to populate OptionCache")
+	}
 }

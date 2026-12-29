@@ -24,6 +24,15 @@ type options struct {
 	ignorePattern *esregexp.RegExp
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 func parseOptions(raw []any) options {
 	opts := options{}
 	if len(raw) == 0 {
@@ -46,7 +55,11 @@ var NoInlineCommentsRule = rule.Rule{
 	Name:   "no-inline-comments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		comments := ctx.Comments.All()
+		if len(comments) == 0 {
+			return nil
+		}
+		opts := getOptions(ctx, rawOptions)
 		sourceFile := ctx.SourceFile
 		text := sourceFile.Text()
 		lineStarts := scanner.GetECMALineStarts(sourceFile)
@@ -111,10 +124,10 @@ var NoInlineCommentsRule = rule.Rule{
 			ctx.ReportRange(comment.TextRange, unexpectedInlineCommentMessage)
 		}
 
-		for _, comment := range ctx.Comments.All() {
+		for _, comment := range comments {
 			check(comment)
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }

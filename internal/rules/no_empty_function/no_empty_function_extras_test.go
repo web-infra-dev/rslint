@@ -14,9 +14,16 @@
 package no_empty_function
 
 import (
+	"reflect"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -164,4 +171,148 @@ func TestNoEmptyFunctionExtras(t *testing.T) {
 			generatedInvalidCase(`class C extends B { override field = () => {} }`, "method 'field'", []any{map[string]any{"allow": []any{"overrideMethods"}}}),
 		},
 	)
+}
+
+type countingCommentStore struct {
+	backend *rule.CommentStore
+	reads   int
+}
+
+func (s *countingCommentStore) All() []*ast.CommentRange {
+	s.reads++
+	return s.backend.All()
+}
+
+func TestNoEmptyFunctionOptionsCacheAndAllowBeforeComments(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	if got := getOptions(rule.RuleContext{}.WithFileCache(fc1), nil); got.allow != nil {
+		t.Fatal("expected empty options to skip allocating allow map")
+	}
+
+	opts := []any{map[string]any{"allow": []any{"arrowFunctions", "methods"}}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if !first.allow["arrowFunctions"] || !second.allow["methods"] {
+		t.Fatalf("expected cached allow options, got %+v", second.allow)
+	}
+	if reflect.ValueOf(first.allow).Pointer() != reflect.ValueOf(second.allow).Pointer() {
+		t.Fatal("expected getOptions to reuse the same cached allow map across distinct FileCaches")
+	}
+
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/empty-function.ts",
+		PathKey:  "/empty-function.ts",
+	}, "class C { method() {} }\nfunction disallowed() {}\n", core.ScriptKindTS)
+	binder.BindSourceFile(sourceFile)
+
+	commentSpy := &countingCommentStore{backend: ruleruntime.NewCommentStore(sourceFile)}
+	var diagnostics []rule.RuleDiagnostic
+	ctx := rule.RuleContext{
+		SourceFile: sourceFile,
+		Comments:   rule.WrapCommentStore(commentSpy),
+	}.WithFileCache(fc1).WithReporter(NoEmptyFunctionRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		diagnostics = append(diagnostics, d)
+	})
+
+	listeners := NoEmptyFunctionRule.Run(ctx, opts)
+	if listeners[ast.KindArrowFunction] != nil {
+		t.Fatal("expected KindArrowFunction listener to be omitted when arrowFunctions is allowed")
+	}
+	if listeners[ast.KindMethodDeclaration] == nil {
+		t.Fatal("expected KindMethodDeclaration listener to remain registered")
+	}
+	if listeners[ast.KindFunctionDeclaration] == nil {
+		t.Fatal("expected KindFunctionDeclaration listener to remain registered")
+	}
+
+	var methodNode, funcNode *ast.Node
+	var findNodes func(*ast.Node) bool
+	findNodes = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindMethodDeclaration:
+			methodNode = node
+		case ast.KindFunctionDeclaration:
+			funcNode = node
+		}
+		node.ForEachChild(findNodes)
+		return false
+	}
+	findNodes(sourceFile.AsNode())
+	if methodNode == nil || funcNode == nil {
+		t.Fatalf("failed to locate test nodes: method=%v func=%v", methodNode != nil, funcNode != nil)
+	}
+
+	listeners[ast.KindMethodDeclaration](methodNode)
+	if commentSpy.reads != 0 {
+		t.Fatalf("allowed empty method triggered %d comment reads, want 0", commentSpy.reads)
+	}
+	if len(diagnostics) != 0 {
+		t.Fatalf("allowed empty method reported %d diagnostics, want 0", len(diagnostics))
+	}
+
+	listeners[ast.KindFunctionDeclaration](funcNode)
+	if commentSpy.reads != 1 {
+		t.Fatalf("disallowed empty function triggered %d comment reads, want 1", commentSpy.reads)
+	}
+	if len(diagnostics) != 1 {
+		t.Fatalf("disallowed empty function reported %d diagnostics, want 1", len(diagnostics))
+	}
+}
+
+func TestNoEmptyFunctionTSOptionsCacheAndIsolation(t *testing.T) {
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	legacyOpts := []any{map[string]any{
+		"allow": []any{"functions", "private-constructors", "protected-constructors"},
+	}}
+	wantOriginal := []any{map[string]any{
+		"allow": []any{"functions", "private-constructors", "protected-constructors"},
+	}}
+
+	tsFirst := getTSOptions(rule.RuleContext{}.WithFileCache(fc1), legacyOpts)
+	if !reflect.DeepEqual(legacyOpts, wantOriginal) {
+		t.Fatalf("getTSOptions mutated its input: %#v", legacyOpts)
+	}
+	if !tsFirst.allow["functions"] || !tsFirst.allow["privateConstructors"] || !tsFirst.allow["protectedConstructors"] {
+		t.Fatalf("unexpected normalized TS allow set: %#v", tsFirst.allow)
+	}
+	if tsFirst.allow["private-constructors"] || tsFirst.allow["protected-constructors"] {
+		t.Fatalf("legacy kebab-case names should be normalized: %#v", tsFirst.allow)
+	}
+
+	// Core and TS option caches use distinct types, so sharing the same slice
+	// and OptionCache never leaks legacy normalization into the core rule.
+	coreOpts := getOptions(rule.RuleContext{}.WithFileCache(fc1), legacyOpts)
+	if coreOpts.allow["privateConstructors"] || coreOpts.allow["protectedConstructors"] {
+		t.Fatalf("core cache entry collided with TS normalization: %#v", coreOpts.allow)
+	}
+
+	tsSecond := getTSOptions(rule.RuleContext{}.WithFileCache(fc2), legacyOpts)
+	if reflect.ValueOf(tsFirst.allow).Pointer() != reflect.ValueOf(tsSecond.allow).Pointer() {
+		t.Fatal("expected getTSOptions to reuse the same cached allow map across distinct FileCaches")
+	}
+
+	// Warm lookups across distinct FileCaches sharing one OptionCache must not allocate.
+	fc3 := rule.NewFileCache()
+	fc3.Options = optionCache
+	ctx3 := rule.RuleContext{}.WithFileCache(fc3)
+	if allocs := testing.AllocsPerRun(100, func() {
+		got := getTSOptions(ctx3, legacyOpts)
+		if !got.allow["privateConstructors"] {
+			t.Fatal("cache miss")
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm getTSOptions lookup allocated %.1f times/run, want 0", allocs)
+	}
 }

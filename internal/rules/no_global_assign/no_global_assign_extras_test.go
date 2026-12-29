@@ -2,6 +2,7 @@ package no_global_assign
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -177,5 +178,35 @@ Object = 4; // eslint-disable-line no-global-assign`,
 				}
 			}
 		})
+	}
+}
+
+func TestNoGlobalAssignOptionsCacheAndEmptyMapSkip(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	if got := getOptions(rule.RuleContext{}.WithFileCache(fc1), nil); got.exceptions != nil {
+		t.Fatal("expected empty options to skip allocating exceptions map")
+	}
+	if got := getOptions(rule.RuleContext{}.WithFileCache(fc1), []any{map[string]any{"exceptions": []any{}}}); got.exceptions != nil {
+		t.Fatal("expected empty exceptions slice to skip allocating exceptions map")
+	}
+
+	opts := []any{map[string]any{"exceptions": []any{"Object", "window"}}}
+	first := getOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if !first.exceptions["Object"] || !second.exceptions["window"] {
+		t.Fatalf("expected cached exceptions to contain configured entries: %+v", second.exceptions)
+	}
+	if len(first.exceptions) != 2 || len(second.exceptions) != 2 {
+		t.Fatalf("unexpected cached exceptions map lengths: %d, %d", len(first.exceptions), len(second.exceptions))
+	}
+	if reflect.ValueOf(first.exceptions).Pointer() != reflect.ValueOf(second.exceptions).Pointer() {
+		t.Fatal("expected getOptions to reuse the same cached exceptions map across distinct FileCaches")
 	}
 }

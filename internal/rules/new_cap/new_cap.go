@@ -1,3 +1,5 @@
+// cspell:ignore noinline
+
 package new_cap
 
 import (
@@ -38,6 +40,15 @@ type options struct {
 	properties               bool
 }
 
+var defaultCapIsNewExceptionsSet = stringSet(defaultCapIsNewExceptions)
+
+var defaultOptions = options{
+	newIsCap:           true,
+	capIsNew:           true,
+	capIsNewExceptions: defaultCapIsNewExceptionsSet,
+	properties:         true,
+}
+
 func stringSet(values []string) map[string]struct{} {
 	set := make(map[string]struct{}, len(values))
 	for _, value := range values {
@@ -46,13 +57,29 @@ func stringSet(values []string) map[string]struct{} {
 	return set
 }
 
-func addStringOptions(set map[string]struct{}, value any) {
+func addStringOptions(base map[string]struct{}, value any) map[string]struct{} {
 	items, _ := value.([]any)
-	for _, item := range items {
-		if text, ok := item.(string); ok {
-			set[text] = struct{}{}
-		}
+	if len(items) == 0 {
+		return base
 	}
+	var set map[string]struct{}
+	for _, item := range items {
+		text, ok := item.(string)
+		if !ok {
+			continue
+		}
+		if set == nil {
+			set = make(map[string]struct{}, len(base)+len(items))
+			for k := range base {
+				set[k] = struct{}{}
+			}
+		}
+		set[text] = struct{}{}
+	}
+	if set == nil {
+		return base
+	}
+	return set
 }
 
 func compilePattern(value any) *esregexp.RegExp {
@@ -67,14 +94,18 @@ func compilePattern(value any) *esregexp.RegExp {
 	return compiled
 }
 
-func parseOptions(raw []any) options {
-	opts := options{
-		newIsCap:           true,
-		capIsNew:           true,
-		newIsCapExceptions: make(map[string]struct{}),
-		capIsNewExceptions: stringSet(defaultCapIsNewExceptions),
-		properties:         true,
+func getOptions(ctx rule.RuleContext, raw []any) *options {
+	if len(raw) == 0 {
+		return &defaultOptions
 	}
+	return rule.CachedByOptions(ctx, raw, func() *options {
+		opts := parseOptions(raw)
+		return &opts
+	})
+}
+
+func parseOptions(raw []any) options {
+	opts := defaultOptions
 	if len(raw) == 0 {
 		return opts
 	}
@@ -88,8 +119,8 @@ func parseOptions(raw []any) options {
 	if value, ok := object["properties"].(bool); ok {
 		opts.properties = value
 	}
-	addStringOptions(opts.newIsCapExceptions, object["newIsCapExceptions"])
-	addStringOptions(opts.capIsNewExceptions, object["capIsNewExceptions"])
+	opts.newIsCapExceptions = addStringOptions(nil, object["newIsCapExceptions"])
+	opts.capIsNewExceptions = addStringOptions(defaultCapIsNewExceptionsSet, object["capIsNewExceptions"])
 	opts.newIsCapExceptionPattern = compilePattern(object["newIsCapExceptionPattern"])
 	opts.capIsNewExceptionPattern = compilePattern(object["capIsNewExceptionPattern"])
 	return opts
@@ -107,6 +138,18 @@ const (
 // one UTF-16 code unit here, so an astral letter begins with a lone high
 // surrogate and is consequently non-alphabetic for this rule.
 func getCap(name string) capitalization {
+	if len(name) == 0 {
+		return capitalizationNonAlpha
+	}
+	if c := name[0]; c < utf8.RuneSelf {
+		if c >= 'a' && c <= 'z' {
+			return capitalizationLower
+		}
+		if c >= 'A' && c <= 'Z' {
+			return capitalizationUpper
+		}
+		return capitalizationNonAlpha
+	}
 	firstRune, size := utf8.DecodeRuneInString(name)
 	if size == 0 || firstRune > 0xFFFF {
 		return capitalizationNonAlpha
@@ -185,21 +228,27 @@ func isAllowed(
 	if callee == nil {
 		return false
 	}
-	sourceText := utils.TrimmedNodeText(ctx.SourceFile, callee)
 	if _, ok := allowed[name]; ok {
-		return true
-	}
-	if _, ok := allowed[sourceText]; ok {
-		return true
-	}
-	if pattern != nil && pattern.TestOrTimeout(sourceText) {
 		return true
 	}
 	if name == "UTC" && ast.IsAccessExpression(callee) {
 		object := ast.SkipParentheses(utils.AccessExpressionObject(callee))
-		return object != nil && object.Kind == ast.KindIdentifier && object.AsIdentifier().Text == "Date"
+		if object != nil && object.Kind == ast.KindIdentifier && object.AsIdentifier().Text == "Date" {
+			return true
+		}
+	} else if skipProperties && ast.IsAccessExpression(callee) {
+		return true
 	}
-	return skipProperties && ast.IsAccessExpression(callee)
+	if len(allowed) > 0 || pattern != nil {
+		sourceText := utils.TrimmedNodeText(ctx.SourceFile, callee)
+		if _, ok := allowed[sourceText]; ok {
+			return true
+		}
+		if pattern != nil && pattern.TestOrTimeout(sourceText) {
+			return true
+		}
+	}
+	return false
 }
 
 var lowerMessage = rule.RuleMessage{
@@ -217,43 +266,53 @@ var NewCapRule = rule.Rule{
 	Name:   "new-cap",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		listeners := rule.RuleListeners{}
-
-		if opts.newIsCap {
-			listeners[ast.KindNewExpression] = func(node *ast.Node) {
-				if hasEmptyTypeArguments(node) {
-					return
-				}
-				callee := node.AsNewExpression().Expression
-				name, ok := calleeName(callee)
-				if !ok || getCap(name) != capitalizationLower ||
-					isAllowed(ctx, opts.newIsCapExceptions, callee, name, opts.newIsCapExceptionPattern, !opts.properties) {
-					return
-				}
-				if reportNode := calleeReportNode(callee); reportNode != nil {
-					ctx.ReportNode(reportNode, lowerMessage)
-				}
-			}
+		opts := getOptions(ctx, rawOptions)
+		if !opts.newIsCap && !opts.capIsNew {
+			return nil
 		}
-
-		if opts.capIsNew {
-			listeners[ast.KindCallExpression] = func(node *ast.Node) {
-				if hasEmptyTypeArguments(node) {
-					return
-				}
-				callee := node.AsCallExpression().Expression
-				name, ok := calleeName(callee)
-				if !ok || getCap(name) != capitalizationUpper ||
-					isAllowed(ctx, opts.capIsNewExceptions, callee, name, opts.capIsNewExceptionPattern, !opts.properties) {
-					return
-				}
-				if reportNode := calleeReportNode(callee); reportNode != nil {
-					ctx.ReportNode(reportNode, upperMessage)
-				}
-			}
-		}
-
-		return listeners
+		return buildListeners(ctx, opts)
 	},
+}
+
+// Keep listener construction out of Run so the early-return path does not heap-allocate ctx.
+//
+//go:noinline
+func buildListeners(ctx rule.RuleContext, opts *options) rule.RuleListeners {
+	listeners := rule.RuleListeners{}
+
+	if opts.newIsCap {
+		listeners[ast.KindNewExpression] = func(node *ast.Node) {
+			if hasEmptyTypeArguments(node) {
+				return
+			}
+			callee := node.AsNewExpression().Expression
+			name, ok := calleeName(callee)
+			if !ok || getCap(name) != capitalizationLower ||
+				isAllowed(ctx, opts.newIsCapExceptions, callee, name, opts.newIsCapExceptionPattern, !opts.properties) {
+				return
+			}
+			if reportNode := calleeReportNode(callee); reportNode != nil {
+				ctx.ReportNode(reportNode, lowerMessage)
+			}
+		}
+	}
+
+	if opts.capIsNew {
+		listeners[ast.KindCallExpression] = func(node *ast.Node) {
+			if hasEmptyTypeArguments(node) {
+				return
+			}
+			callee := node.AsCallExpression().Expression
+			name, ok := calleeName(callee)
+			if !ok || getCap(name) != capitalizationUpper ||
+				isAllowed(ctx, opts.capIsNewExceptions, callee, name, opts.capIsNewExceptionPattern, !opts.properties) {
+				return
+			}
+			if reportNode := calleeReportNode(callee); reportNode != nil {
+				ctx.ReportNode(reportNode, upperMessage)
+			}
+		}
+	}
+
+	return listeners
 }

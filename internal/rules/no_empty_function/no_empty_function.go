@@ -22,19 +22,21 @@ var NoEmptyFunctionRule = rule.Rule{
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	return runWithMessageData(ctx, options, true)
+	return runWithOptions(ctx, getOptions(ctx, options), true)
 }
 
 // RunTSESLint runs the shared implementation for the typescript-eslint
 // extension. ESLint uses report data only to interpolate the already formatted
 // message and does not expose it in lint results, so the extension avoids a
 // per-diagnostic Go map that its previous implementation also did not provide.
+// Legacy kebab-case constructor allow names ("private-constructors",
+// "protected-constructors") are normalized inside the cached option parser so
+// OptionCache hits stay bound to the immutable caller options slice.
 func RunTSESLint(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	return runWithMessageData(ctx, options, false)
+	return runWithOptions(ctx, getTSOptions(ctx, options), false)
 }
 
-func runWithMessageData(ctx rule.RuleContext, options []any, includeMessageData bool) rule.RuleListeners {
-	opts := parseOptions(options)
+func runWithOptions(ctx rule.RuleContext, opts noEmptyFunctionOptions, includeMessageData bool) rule.RuleListeners {
 
 	check := func(node *ast.Node) {
 		body := node.Body()
@@ -42,6 +44,11 @@ func runWithMessageData(ctx rule.RuleContext, options []any, includeMessageData 
 			return
 		}
 		if len(body.Statements()) != 0 {
+			return
+		}
+		// Check syntactic allow rules before materializing comments so allowed
+		// empty functions never trigger whole-file comment scanning.
+		if isAllowedEmptyFunction(node, opts) {
 			return
 		}
 		bodyRange := core.NewTextRange(scanner.SkipTrivia(ctx.SourceFile.Text(), body.Pos()), body.End())
@@ -56,9 +63,6 @@ func runWithMessageData(ctx rule.RuleContext, options []any, includeMessageData 
 			hasComment = utils.HasCommentInsideNode(ctx.SourceFile, body)
 		}
 		if hasComment {
-			return
-		}
-		if isAllowedEmptyFunction(node, opts) {
 			return
 		}
 
@@ -87,8 +91,7 @@ func runWithMessageData(ctx rule.RuleContext, options []any, includeMessageData 
 		})
 	}
 
-	return rule.RuleListeners{
-		ast.KindArrowFunction:       check,
+	listeners := rule.RuleListeners{
 		ast.KindConstructor:         check,
 		ast.KindFunctionDeclaration: check,
 		ast.KindFunctionExpression:  check,
@@ -96,26 +99,65 @@ func runWithMessageData(ctx rule.RuleContext, options []any, includeMessageData 
 		ast.KindMethodDeclaration:   check,
 		ast.KindSetAccessor:         check,
 	}
+	if !opts.allow["arrowFunctions"] {
+		listeners[ast.KindArrowFunction] = check
+	}
+	return listeners
 }
 
 type noEmptyFunctionOptions struct {
 	allow map[string]bool
 }
 
-func parseOptions(options []any) noEmptyFunctionOptions {
+// tsNoEmptyFunctionOptions uses a distinct type for CachedByOptions so
+// @typescript-eslint/no-empty-function's legacy kebab-case constructor options
+// never collide with ESLint core's option cache entries.
+type tsNoEmptyFunctionOptions struct {
+	noEmptyFunctionOptions
+}
+
+func getOptions(ctx rule.RuleContext, options []any) noEmptyFunctionOptions {
+	if len(options) == 0 {
+		return noEmptyFunctionOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() noEmptyFunctionOptions {
+		return parseOptions(options, false)
+	})
+}
+
+func getTSOptions(ctx rule.RuleContext, options []any) noEmptyFunctionOptions {
+	if len(options) == 0 {
+		return noEmptyFunctionOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() tsNoEmptyFunctionOptions {
+		return tsNoEmptyFunctionOptions{parseOptions(options, true)}
+	}).noEmptyFunctionOptions
+}
+
+func parseOptions(options []any, normalizeLegacyConstructors bool) noEmptyFunctionOptions {
 	var opts noEmptyFunctionOptions
 	if len(options) == 0 {
 		return opts
 	}
 	m, _ := options[0].(map[string]any)
 	allow, _ := m["allow"].([]any)
-	if len(allow) != 0 {
-		opts.allow = make(map[string]bool, len(allow))
-	}
 	for _, item := range allow {
-		if s, ok := item.(string); ok {
-			opts.allow[s] = true
+		s, ok := item.(string)
+		if !ok {
+			continue
 		}
+		if normalizeLegacyConstructors {
+			switch s {
+			case "private-constructors":
+				s = "privateConstructors"
+			case "protected-constructors":
+				s = "protectedConstructors"
+			}
+		}
+		if opts.allow == nil {
+			opts.allow = make(map[string]bool, len(allow))
+		}
+		opts.allow[s] = true
 	}
 	return opts
 }
@@ -125,25 +167,28 @@ func isAllowedEmptyFunction(node *ast.Node, opts noEmptyFunctionOptions) bool {
 	if opts.allow[kind] {
 		return true
 	}
-	modifierFlags := utils.ESTreeModifierFlags(node)
 
 	if kind == "constructors" {
-		if modifierFlags&ast.ModifierFlagsPrivate != 0 && opts.allow["privateConstructors"] {
-			return true
-		}
-		if modifierFlags&ast.ModifierFlagsProtected != 0 && opts.allow["protectedConstructors"] {
-			return true
+		if opts.allow["privateConstructors"] || opts.allow["protectedConstructors"] {
+			modifierFlags := utils.ESTreeModifierFlags(node)
+			if modifierFlags&ast.ModifierFlagsPrivate != 0 && opts.allow["privateConstructors"] {
+				return true
+			}
+			if modifierFlags&ast.ModifierFlagsProtected != 0 && opts.allow["protectedConstructors"] {
+				return true
+			}
 		}
 		if hasParameterProperty(node) {
 			return true
 		}
+		return false
 	}
 
 	if isMethodOrAccessorKind(kind) {
-		if ast.HasDecorators(node) && opts.allow["decoratedFunctions"] {
+		if opts.allow["decoratedFunctions"] && ast.HasDecorators(node) {
 			return true
 		}
-		if modifierFlags&ast.ModifierFlagsOverride != 0 && opts.allow["overrideMethods"] {
+		if opts.allow["overrideMethods"] && utils.ESTreeModifierFlags(node)&ast.ModifierFlagsOverride != 0 {
 			return true
 		}
 	}

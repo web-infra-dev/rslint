@@ -365,3 +365,27 @@ func TestIsValidIdentifierMatchesASCIIPattern(t *testing.T) {
 		}
 	}
 }
+
+func TestDotNotationOptionsCache(t *testing.T) {
+	t.Parallel()
+
+	optionCache := &rule.OptionCache{}
+	fc1 := rule.NewFileCache()
+	fc1.Options = optionCache
+	fc2 := rule.NewFileCache()
+	fc2.Options = optionCache
+
+	if got := getCompiledOptions(rule.RuleContext{}.WithFileCache(fc1), nil); got != defaultCompiledOptions {
+		t.Fatal("expected empty options to return defaultCompiledOptions")
+	}
+
+	opts := []any{map[string]any{"allowKeywords": false, "allowPattern": `^[a-z]+_[a-z]+$`}}
+	first := getCompiledOptions(rule.RuleContext{}.WithFileCache(fc1), opts)
+	second := getCompiledOptions(rule.RuleContext{}.WithFileCache(fc2), opts)
+	if first != second {
+		t.Fatal("expected CachedByOptions to reuse compiled dot-notation options across files")
+	}
+	if first.allowKeywords || first.matcher.allowRE == nil {
+		t.Fatalf("unexpected compiled options: %+v", first)
+	}
+}
