@@ -53,10 +53,11 @@ func (types *expressionTypes) expression(node *ast.Node) (expressionType, bool) 
 				if declaration.Kind == ast.KindVariableDeclaration && declaration.Parent != nil && ast.IsVariableDeclarationList(declaration.Parent) && ast.IsVarConst(declaration.Parent) && declaration.AsVariableDeclaration().Initializer != nil {
 					types.visiting[symbol] = true
 					defer delete(types.visiting, symbol)
-					if result, cyclic := types.expression(declaration.AsVariableDeclaration().Initializer); result != typeUnknown || cyclic {
-						return result, cyclic
+					result, cyclic := types.expression(declaration.AsVariableDeclaration().Initializer)
+					if !cyclic && result != typeString && result != typeRegExp {
+						_, cyclic = types.checkerType(node)
 					}
-					return types.checkerType(node)
+					return result, cyclic
 				}
 			}
 		}
@@ -64,10 +65,11 @@ func (types *expressionTypes) expression(node *ast.Node) (expressionType, bool) 
 		if result := annotationType(node.Type()); result != typeUnknown {
 			return result, false
 		}
-		if result, cyclic := types.expression(node.Expression()); result != typeUnknown || cyclic {
-			return result, cyclic
+		result, cyclic := types.expression(node.Expression())
+		if !cyclic && result != typeString && result != typeRegExp {
+			_, cyclic = types.checkerType(node)
 		}
-		return types.checkerType(node)
+		return result, cyclic
 	case ast.KindNonNullExpression:
 		return types.expression(node.Expression())
 	case ast.KindBinaryExpression:
@@ -229,7 +231,7 @@ func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*che
 		}
 		return combineTypes(classes, intersection), sawCycle
 	}
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsString|checker.TypeFlagsStringLiteral) {
+	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike) {
 		return typeString, false
 	}
 	if name, ok := unicornutil.TypeSymbolName(t); ok && name == "RegExp" {

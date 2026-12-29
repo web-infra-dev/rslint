@@ -198,6 +198,8 @@ func TestPreferRegexpTestArtifactsFollowDemand(t *testing.T) {
 		{`const re = /x/; re[Symbol.match] = () => null; if ("x".match(re)) {}`, `const re = /x/; re[Symbol.match] = () => null; if (re.test("x")) {}`, false, true},
 		{`const re = /x/; re.compile("x", "g"); if ("x".match(re)) {}`, `const re = /x/; re.compile("x", "g"); if (re.test("x")) {}`, false, true},
 		{`type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): boolean; } export function check(item: Matcher<any>) { if (item.match(/x/)) return true; return false; }`, `type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): boolean; } export function check(item: Matcher<any>) { if (/x/.test(item)) return true; return false; }`, false, true},
+		{`type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): RegExpMatchArray | null; } export function check(useString: boolean) { const item: string | Matcher<any> = useString ? "x" : { match: (re: RegExp) => "x".match(re) }; if (item.match(/x/)) return true; return false; }`, `type Id<T> = T; interface Matcher<T extends Matcher<any>> extends Id<T> { match(re: RegExp): RegExpMatchArray | null; } export function check(useString: boolean) { const item: string | Matcher<any> = useString ? "x" : { match: (re: RegExp) => "x".match(re) }; if (/x/.test(item)) return true; return false; }`, false, true},
+		{`type Path = ` + "`/${string}`" + `; export function check(raw: unknown) { if ((raw as Path).match(/x/)) return true; return false; }`, `type Path = ` + "`/${string}`" + `; export function check(raw: unknown) { if ((/x/).test(raw as Path)) return true; return false; }`, true, false},
 		{`text.search(/x/) /* keep */ !== -1;`, `text.search(/x/) /* keep */ !== -1;`, false, false},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
@@ -551,6 +553,9 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 		{Code: "type P = string | RegExp; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type P = string | RegExp | number; function f(pattern: P) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 		{Code: "type Q = RegExp | number; function f(text: Q) { if (text.match(/x/)) {} }", FileName: "file.ts"},
+		// Template literal and string-mapping types classify as strings in pattern position.
+		{Code: "type Path = `/${string}`; export function check(text: string, pattern: Path) { if (text.match(pattern)) {} }", FileName: "file.ts"},
+		{Code: "export function check(text: string, pattern: Uppercase<string>) { if (text.match(pattern)) {} }", FileName: "file.ts"},
 	}, []rule_tester.InvalidTestCase{
 		// Unresolved recursive base on receiver with custom match() withholds automatic --fix and offers a suggestion instead.
 		{
@@ -593,6 +598,114 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 			Output:   []string{},
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 6, Column: 7, EndLine: 6, EndColumn: 39, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): boolean;\n}\nexport function check(raw: any) {\n  if ((/x/).test(raw as Matcher<any>)) return true;\n  return false;\n}"}}},
+			},
+		},
+		{
+			Code:     "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): boolean;\n}\nexport function check(raw: unknown) {\n  if ((raw as Matcher<any>).match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 6, Column: 7, EndLine: 6, EndColumn: 39, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): boolean;\n}\nexport function check(raw: unknown) {\n  if ((/x/).test(raw as Matcher<any>)) return true;\n  return false;\n}"}}},
+			},
+		},
+		// Typed const with a cyclic union and mixed conditional initializer still withholds unsafe autofix.
+		{
+			Code:     "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  const item: string | Matcher<any> = useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) };\n  if (item.match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 7, Column: 7, EndLine: 7, EndColumn: 22, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  const item: string | Matcher<any> = useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) };\n  if (/x/.test(item)) return true;\n  return false;\n}"}}},
+			},
+		},
+		// Mixed conditional asserted to a cyclic union also withholds unsafe autofix.
+		{
+			Code:     "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  if (((useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) }) as string | Matcher<any>).match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 6, Column: 7, EndLine: 6, EndColumn: 105, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  if ((/x/).test((useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) }) as string | Matcher<any>)) return true;\n  return false;\n}"}}},
+			},
+		},
+		// Narrowing a cyclic union const back to string restores the automatic fix at the narrowed site.
+		{
+			Code:     "type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  const item: string | Matcher<any> = useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) };\n  if (typeof item === \"string\" && item.match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Id<T> = T;\ninterface Matcher<T extends Matcher<any>> extends Id<T> {\n  match(re: RegExp): RegExpMatchArray | null;\n}\nexport function check(useString: boolean) {\n  const item: string | Matcher<any> = useString ? \"x\" : { match: (re: RegExp) => \"x\".match(re) };\n  if (typeof item === \"string\" && /x/.test(item)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 7, Column: 35, EndLine: 7, EndColumn: 50, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		// Template literal and string-mapping assertions and typed receivers keep diagnostics and automatic fixes.
+		{
+			Code:     "type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if ((raw as Path).match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if ((/x/).test(raw as Path)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 3, Column: 7, EndLine: 3, EndColumn: 31, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if ((raw as Path).search(/x/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if ((/x/).test(raw as Path)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 3, Column: 7, EndLine: 3, EndColumn: 32, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if (/x/.exec(raw as Path)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Path = `/${string}`;\nexport function check(raw: unknown) {\n  if (/x/.test(raw as Path)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "regexp-exec", Message: "Prefer `.test(…)` over `.exec(…)`.", Line: 3, Column: 11, EndLine: 3, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(raw: unknown) {\n  if ((raw as Uppercase<string>).match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(raw: unknown) {\n  if ((/x/).test(raw as Uppercase<string>)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 2, Column: 7, EndLine: 2, EndColumn: 44, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(raw: unknown) {\n  if ((raw as Uppercase<string>).search(/x/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(raw: unknown) {\n  if ((/x/).test(raw as Uppercase<string>)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 2, Column: 7, EndLine: 2, EndColumn: 45, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(raw: unknown) {\n  if (/x/.exec(raw as Uppercase<string>)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(raw: unknown) {\n  if (/x/.test(raw as Uppercase<string>)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "regexp-exec", Message: "Prefer `.test(…)` over `.exec(…)`.", Line: 2, Column: 11, EndLine: 2, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "type Path = `/${string}`;\nexport function check(path: Path) {\n  if (path.match(/x/)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Path = `/${string}`;\nexport function check(path: Path) {\n  if (/x/.test(path)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 3, Column: 7, EndLine: 3, EndColumn: 22, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "export function check(text: Uppercase<string>) {\n  if (text.search(/x/) !== -1) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"export function check(text: Uppercase<string>) {\n  if (/x/.test(text)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "string-search", Message: "Prefer `RegExp#test(…)` over `String#search(…)` when checking for existence.", Line: 2, Column: 7, EndLine: 2, EndColumn: 23, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+			},
+		},
+		{
+			Code:     "type Path = `/${string}`;\nexport function check(path: Path) {\n  if (/x/.exec(path)) return true;\n  return false;\n}",
+			FileName: "file.ts",
+			Output:   []string{"type Path = `/${string}`;\nexport function check(path: Path) {\n  if (/x/.test(path)) return true;\n  return false;\n}"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "regexp-exec", Message: "Prefer `.test(…)` over `.exec(…)`.", Line: 3, Column: 11, EndLine: 3, EndColumn: 15, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 			},
 		},
 		{
