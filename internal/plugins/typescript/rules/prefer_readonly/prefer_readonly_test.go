@@ -2195,7 +2195,7 @@ enum Foo {
 }
 
 class Test {
-  private readonly prop = Foo.Bar;
+  private readonly prop: Foo = Foo.Bar;
 
   constructor() {
     this.prop = Foo.Bazz;
@@ -2259,7 +2259,7 @@ enum Foo {
 const foo = Foo.Bar;
 
 class Test {
-  private readonly prop = foo;
+  private readonly prop: Foo = foo;
 
   constructor() {
     this.prop = foo;
@@ -2328,6 +2328,7 @@ class Test {
 			`},
 		},
 		// Enum with const shadowing by value
+		// (value-only `const Foo` does not shadow `enum Foo` in type position; see prefer_readonly.md)
 		{
 			Code: `
 enum Foo {
@@ -2364,7 +2365,7 @@ function wrapper() {
   const Foo = 10;
 
   class Test {
-    private readonly prop = bar;
+    private readonly prop: Foo = bar;
 
     constructor() {
       this.prop = bar;
@@ -2374,6 +2375,7 @@ function wrapper() {
 			`},
 		},
 		// Enum with type shadowing
+		// (skips autofix when the widened enum type cannot be safely expressed; see prefer_readonly.md)
 		{
 			Code: `
 enum Foo {
@@ -2398,28 +2400,9 @@ function wrapper() {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "preferReadonly", Line: 13},
 			},
-			Output: []string{`
-enum Foo {
-  Bar,
-  Bazz,
-}
-
-const bar = Foo.Bar;
-
-function wrapper() {
-  type Foo = 10;
-
-  class Test {
-    private readonly prop = bar;
-
-    constructor() {
-      this.prop = bar;
-    }
-  }
-}
-			`},
 		},
 		// IIFE enum const
+		// (skips autofix when the widened enum type is not in scope; see prefer_readonly.md)
 		{
 			Code: `
 const Bar = (function () {
@@ -2444,26 +2427,6 @@ class Test {
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "preferReadonly", Line: 14},
 			},
-			Output: []string{`
-const Bar = (function () {
-  enum Foo {
-    Bar,
-    Bazz,
-  }
-
-  return Foo;
-})();
-
-const bar = Bar.Bar;
-
-class Test {
-  private readonly prop = bar;
-
-  constructor() {
-    this.prop = bar;
-  }
-}
-			`},
 		},
 		// Object literal without constructor
 		{

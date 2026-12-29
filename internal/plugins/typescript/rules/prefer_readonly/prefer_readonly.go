@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -769,13 +770,11 @@ func getMemberHeadRange(ctx rule.RuleContext, node *ast.Node, nameNode *ast.Node
 }
 
 func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *ast.Node) []rule.RuleFix {
-	var fixes []rule.RuleFix
-
-	// Insert 'readonly ' before the name
-	fixes = append(fixes, rule.RuleFixInsertBefore(ctx.SourceFile, nameNode, "readonly "))
+	var annotation string
 
 	// For property declarations without type annotation but with an initializer
 	// that has constructor modifications, we may need to add a type annotation
+	// so adding `readonly` does not narrow a literal initializer type.
 	if ast.IsPropertyDeclaration(node) {
 		typeAnno := getTypeAnnotation(node)
 		initializer := getInitializer(node)
@@ -789,26 +788,58 @@ func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *
 
 				if violatingType != nil && initializerType != nil &&
 					isLiteralType(initializerType) && !isLiteralType(violatingType) {
-					annotation := ctx.TypeChecker.TypeToString(violatingType)
-					if annotation != "" {
-						fixes = append(fixes, rule.RuleFixInsertAfter(nameNode, ": "+annotation))
+					var ok bool
+					annotation, ok = getWidenedTypeAnnotation(ctx.TypeChecker, node, violatingType, initializerType)
+					if !ok {
+						return nil
 					}
 				}
 			}
 		}
 	}
 
+	fixes := []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, nameNode, "readonly ")}
+	if annotation != "" {
+		fixes = append(fixes, rule.RuleFixInsertAfter(nameNode, ": "+annotation))
+	}
 	return fixes
 }
 
-func isLiteralType(t *checker.Type) bool {
-	if t == nil {
-		return false
+func getWidenedTypeAnnotation(
+	tc *checker.Checker,
+	node *ast.Node,
+	violatingType *checker.Type,
+	initializerType *checker.Type,
+) (string, bool) {
+	if violatingType.Flags()&checker.TypeFlagsEnumLike != 0 ||
+		initializerType.Flags()&checker.TypeFlagsEnumLike != 0 {
+		enumSym := violatingType.Symbol()
+		if enumSym == nil || !tc.IsTypeSymbolAccessible(enumSym, node) {
+			return "", false
+		}
+		annotation := tc.TypeToStringEx(violatingType, node, checker.TypeFormatFlagsNoTruncation, nil)
+		if annotation == "" || annotation == "?" ||
+			strings.HasPrefix(annotation, "import(") ||
+			strings.HasPrefix(annotation, "globalThis.") {
+			return "", false
+		}
+		return annotation, true
 	}
-	flags := t.Flags()
-	return flags&checker.TypeFlagsStringLiteral != 0 ||
-		flags&checker.TypeFlagsNumberLiteral != 0 ||
-		flags&checker.TypeFlagsBooleanLiteral != 0 ||
-		flags&checker.TypeFlagsBigIntLiteral != 0 ||
-		flags&checker.TypeFlagsEnumLiteral != 0
+
+	annotation := tc.TypeToString(violatingType)
+	if annotation == "" || annotation == "?" {
+		return "", false
+	}
+	return annotation, true
+}
+
+// isLiteralType reports whether t is a literal unit type that widens when
+// assigned to a non-readonly property and narrows when `readonly` is added:
+// string, number, bigint, or boolean literals (including literal enum members,
+// which combine TypeFlagsEnumLiteral with StringLiteral/NumberLiteral) and
+// computed numeric enum members (TypeFlagsEnum). Enum unions carry
+// TypeFlagsUnion | TypeFlagsEnumLiteral without TypeFlagsLiteral or
+// TypeFlagsEnum, so they are not treated as literal types.
+func isLiteralType(t *checker.Type) bool {
+	return t != nil && t.Flags()&(checker.TypeFlagsLiteral|checker.TypeFlagsEnum) != 0
 }

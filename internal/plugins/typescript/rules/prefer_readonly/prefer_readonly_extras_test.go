@@ -1184,5 +1184,350 @@ class Box {
 }
 `},
 		},
+		// Preserve widened numeric enum union type on both `#private` and `private`
+		// fields reassigned in a constructor under a narrowed `this` type guard.
+		{
+			Code: `
+enum Status { Pending, Ready }
+class Box<T extends typeof Box> {
+  #state = Status.Pending;
+  private status = Status.Pending;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#state = Status.Ready;
+      this.status = Status.Ready;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+				{MessageId: "preferReadonly", Line: 5, Column: 3},
+			},
+			Output: []string{`
+enum Status { Pending, Ready }
+class Box<T extends typeof Box> {
+  readonly #state: Status = Status.Pending;
+  private readonly status: Status = Status.Pending;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#state = Status.Ready;
+      this.status = Status.Ready;
+    }
+  }
+}
+`},
+		},
+		// Preserve widened string enum union type on both `#private` and `private` fields.
+		{
+			Code: `
+enum Mode { Fast = "fast", Slow = "slow" }
+class Box<T extends typeof Box> {
+  #mode = Mode.Fast;
+  private mode = Mode.Fast;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#mode = Mode.Slow;
+      this.mode = Mode.Slow;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+				{MessageId: "preferReadonly", Line: 5, Column: 3},
+			},
+			Output: []string{`
+enum Mode { Fast = "fast", Slow = "slow" }
+class Box<T extends typeof Box> {
+  readonly #mode: Mode = Mode.Fast;
+  private readonly mode: Mode = Mode.Fast;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#mode = Mode.Slow;
+      this.mode = Mode.Slow;
+    }
+  }
+}
+`},
+		},
+		// Preserve widened computed numeric enum union type on both `#private` and `private` fields.
+		{
+			Code: `
+declare function nextCode(): number;
+enum Code { First = nextCode(), Second = nextCode() }
+class Box {
+  #code = Code.First;
+  private code = Code.First;
+
+  constructor() {
+    this.#code = Code.Second;
+    this.code = Code.Second;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 5, Column: 3},
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+			},
+			Output: []string{`
+declare function nextCode(): number;
+enum Code { First = nextCode(), Second = nextCode() }
+class Box {
+  readonly #code: Code = Code.First;
+  private readonly code: Code = Code.First;
+
+  constructor() {
+    this.#code = Code.Second;
+    this.code = Code.Second;
+  }
+}
+`},
+		},
+		// Single-member enum does not widen, so no redundant annotation is emitted.
+		{
+			Code: `
+enum Single { Only }
+class Box {
+  #state = Single.Only;
+  private status = Single.Only;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+				{MessageId: "preferReadonly", Line: 5, Column: 3},
+			},
+			Output: []string{`
+enum Single { Only }
+class Box {
+  readonly #state = Single.Only;
+  private readonly status = Single.Only;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+  }
+}
+`},
+		},
+		// Namespace-qualified enum emits a qualified type annotation valid in scope.
+		{
+			Code: `
+namespace NS {
+  export enum Status { Pending, Ready }
+}
+class Box<T extends typeof Box> {
+  #state = NS.Status.Pending;
+  private status = NS.Status.Pending;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#state = NS.Status.Ready;
+      this.status = NS.Status.Ready;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+				{MessageId: "preferReadonly", Line: 7, Column: 3},
+			},
+			Output: []string{`
+namespace NS {
+  export enum Status { Pending, Ready }
+}
+class Box<T extends typeof Box> {
+  readonly #state: NS.Status = NS.Status.Pending;
+  private readonly status: NS.Status = NS.Status.Pending;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#state = NS.Status.Ready;
+      this.status = NS.Status.Ready;
+    }
+  }
+}
+`},
+		},
+		// Value-only shadowing (`const Status = 10`) does not shadow `enum Status` in type position.
+		{
+			Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  const Status = 10;
+  void Status;
+  class Box<T extends typeof Box> {
+    #state = pending;
+    private status = pending;
+
+    constructor(isT: (x: unknown) => x is T) {
+      if (isT(this)) {
+        this.#state = ready;
+        this.status = ready;
+      }
+    }
+  }
+  return Box;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 9, Column: 5},
+				{MessageId: "preferReadonly", Line: 10, Column: 5},
+			},
+			Output: []string{`
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  const Status = 10;
+  void Status;
+  class Box<T extends typeof Box> {
+    readonly #state: Status = pending;
+    private readonly status: Status = pending;
+
+    constructor(isT: (x: unknown) => x is T) {
+      if (isT(this)) {
+        this.#state = ready;
+        this.status = ready;
+      }
+    }
+  }
+  return Box;
+}
+`},
+		},
+		// Shadowed enum name (`type Status = string` in a module) skips autofix rather than
+		// emitting an invalid `: Status` or narrowing to `Status.Pending`.
+		{
+			Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  type Status = string;
+  class Box<T extends typeof Box> {
+    #state = pending;
+    private status = pending;
+
+    constructor(isT: (x: unknown) => x is T) {
+      if (isT(this)) {
+        this.#state = ready;
+        this.status = ready;
+      }
+    }
+  }
+  return [Box, "" as Status];
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 8, Column: 5},
+				{MessageId: "preferReadonly", Line: 9, Column: 5},
+			},
+		},
+		// Enum shadowed by a class type parameter skips autofix.
+		{
+			Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+class Box<Status> {
+  #state = pending;
+  private status = pending;
+  value?: Status;
+
+  constructor() {
+    this.#state = ready;
+    this.status = ready;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+				{MessageId: "preferReadonly", Line: 7, Column: 3},
+			},
+		},
+		// Enum shadowed by a different inner enum skips autofix.
+		{
+			Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  enum Status { OtherA, OtherB }
+  class Box {
+    #state = pending;
+    private status = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return [Box, Status.OtherA];
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 8, Column: 5},
+				{MessageId: "preferReadonly", Line: 9, Column: 5},
+			},
+		},
+		// Enum shadowed by a named class expression skips autofix.
+		{
+			Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+export const Box = class Status {
+  #state = pending;
+  private status = pending;
+
+  constructor() {
+    this.#state = ready;
+    this.status = ready;
+  }
+};
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+				{MessageId: "preferReadonly", Line: 7, Column: 3},
+			},
+		},
+		// Out-of-scope IIFE enum skips autofix when constructor assigns another member.
+		{
+			Code: `
+const Holder = (function () {
+  enum Status { Pending, Ready }
+  return Status;
+})();
+const pending = Holder.Pending;
+const ready = Holder.Ready;
+class Box<T extends typeof Box> {
+  #state = pending;
+  private status = pending;
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 9, Column: 3},
+				{MessageId: "preferReadonly", Line: 10, Column: 3},
+			},
+		},
 	})
 }
