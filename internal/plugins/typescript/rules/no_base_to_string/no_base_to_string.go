@@ -556,6 +556,8 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 				if expr.OperatorToken.Kind != ast.KindPlusToken && expr.OperatorToken.Kind != ast.KindPlusEqualsToken {
 					return
 				}
+				rightIsKnownString := false
+				rightIsStringLit := false
 				if node.Flags&ast.NodeFlagsInWithStatement == 0 && !ast.IsInJSFile(node) {
 					left := ast.SkipParentheses(expr.Left)
 					right := ast.SkipParentheses(expr.Right)
@@ -574,19 +576,22 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 						c.checkExpression(expr.Right, nil)
 						return
 					}
-					if (right.Kind == ast.KindStringLiteral ||
+					rightIsStringLit = right.Kind == ast.KindStringLiteral
+					rightIsKnownString = rightIsStringLit ||
 						right.Kind == ast.KindNoSubstitutionTemplateLiteral ||
-						right.Kind == ast.KindTemplateExpression) &&
-						c.safePrimitiveFlags&(checker.TypeFlagsStringLike|checker.TypeFlagsNumberLike) == checker.TypeFlagsStringLike|checker.TypeFlagsNumberLike &&
-						expr.Left.Kind != ast.KindPrivateIdentifier {
-						c.checkExpression(expr.Left, nil)
-						return
-					}
+						right.Kind == ast.KindTemplateExpression
 				}
 				leftType := ctx.TypeChecker.GetTypeAtLocation(expr.Left)
 				if utils.IsStringTypeName(ctx.TypeChecker, leftType) {
+					if rightIsStringLit || (rightIsKnownString && c.safePrimitiveFlags&checker.TypeFlagsStringLike != 0) {
+						return
+					}
 					c.checkExpression(expr.Right, nil)
 				} else if expr.Left.Kind != ast.KindPrivateIdentifier {
+					if rightIsKnownString {
+						c.checkExpression(expr.Left, leftType)
+						return
+					}
 					rightType := ctx.TypeChecker.GetTypeAtLocation(expr.Right)
 					if utils.IsStringTypeName(ctx.TypeChecker, rightType) {
 						c.checkExpression(expr.Left, leftType)

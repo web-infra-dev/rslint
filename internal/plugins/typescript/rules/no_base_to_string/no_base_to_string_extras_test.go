@@ -88,6 +88,9 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			// via epoch-tagged tentative-false memoization instead of exponential re-traversal.
 			{Code: buildCyclicIntersectionDiamondCase(30, "T0")},
 			{Code: buildCyclicIntersectionDiamondCase(30, "T30")},
+			// Anonymous class named `string`: IsStringTypeName(leftType) matches "string",
+			// so both `obj + ''` and `obj + suffix` inspect the RHS and do not report `obj`.
+			{Code: "export {};\nconst string = class { x = 1 };\nconst obj = new string();\nconst suffix = '';\nobj + '';\nobj + suffix;"},
 		},
 		[]rule_tester.InvalidTestCase{
 			// The astral character occupies two UTF-16 columns before the report.
@@ -162,6 +165,9 @@ func TestNoBaseToStringRegressions(t *testing.T) {
 			// still trigger binary `+` checks against the other operand.
 			{Code: "export {};\nconst string = class { a = 1 };\nnew string() + {};", Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 3, Column: 16, EndLine: 3, EndColumn: 18},
+			}},
+			{Code: "export {};\nconst string = class { x = 1 };\nconst obj = new string();\n'' + obj;", Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "baseToString", Message: "'obj' will use Object's default stringification format ('[object Object]') when stringified.", Line: 4, Column: 6, EndLine: 4, EndColumn: 9},
 			}},
 			{Code: "export default class string { a = 1 }\nnew string() + {};", Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "baseToString", Message: "'{}' will use Object's default stringification format ('[object Object]') when stringified.", Line: 2, Column: 16, EndLine: 2, EndColumn: 18},

@@ -76,6 +76,9 @@ func checkNode(ctx rule.RuleContext, node *ast.Node, descriptor string) {
 
 	// Lazily resolved: only pay for the type-checker walk when at least one
 	// type parameter isn't already proven repeated by the cheap AST check.
+	// When a signature has multiple type parameters, scan its AST once so P
+	// type parameters stay O(P + N) instead of O(P * N).
+	var repeatedSet *astTypeParamRepeats
 	var counts map[*ast.Node]int
 
 	for _, typeParamNode := range typeParams {
@@ -95,8 +98,18 @@ func checkNode(ctx rule.RuleContext, node *ast.Node, descriptor string) {
 			continue
 		}
 
-		if isTypeParameterRepeatedInAST(ctx, typeParamNode, node, sym) {
-			continue
+		if len(typeParams) == 1 || len(sym.Declarations()) > 1 {
+			if isTypeParameterRepeatedInAST(ctx, typeParamNode, node, sym) {
+				continue
+			}
+		} else {
+			if repeatedSet == nil {
+				s := collectRepeatedTypeParametersInAST(ctx, node, typeParams)
+				repeatedSet = &s
+			}
+			if repeatedSet.isRepeated(sym) {
+				continue
+			}
 		}
 
 		if counts == nil {
@@ -1877,13 +1890,134 @@ func collectLegacyObjectSpreadSignatureUsages(tc *checker.Checker, node *ast.Nod
 	collectDeclaration(node)
 }
 
-// isTypeParameterRepeatedInAST is the cheap syntactic shortcut: if the type
-// parameter is textually referenced at least twice within its own declaring
-// signature (excluding its own declaration and anything past the function
-// body / end of signature), it's provably not "sole" and the type-checker
-// walk can be skipped entirely. Walking the declaring signature directly avoids
-// triggering RefStore's full-file candidate scan on non-confined containers
-// (signatures, function types, classes) and skips walking function bodies.
+type astTypeParamCandidate struct {
+	decl  *ast.Node
+	count uint8
+}
+
+type astTypeParamRepeats struct {
+	symToIdx map[*ast.Symbol]int
+	states   []astTypeParamCandidate
+}
+
+func (r astTypeParamRepeats) isRepeated(sym *ast.Symbol) bool {
+	if r.symToIdx == nil {
+		return false
+	}
+	idx, ok := r.symToIdx[sym]
+	return ok && r.states[idx].count >= 2
+}
+
+// collectRepeatedTypeParametersInAST walks container's declaring signature
+// once and counts non-self references for every candidate type parameter up to
+// 2 (including the direct generic type-argument shortcut), keeping signatures
+// with P type parameters O(P + N) instead of O(P * N).
+func collectRepeatedTypeParametersInAST(ctx rule.RuleContext, container *ast.Node, typeParams []*ast.Node) astTypeParamRepeats {
+	if ctx.Refs == nil {
+		return astTypeParamRepeats{}
+	}
+	symToIdx := make(map[*ast.Symbol]int, len(typeParams))
+	candidateNames := make(map[string]struct{}, len(typeParams))
+	states := make([]astTypeParamCandidate, 0, len(typeParams))
+	for _, tp := range typeParams {
+		if utils.IsJSDocSyntaxNode(tp) {
+			continue
+		}
+		typeParam := tp.AsTypeParameterDeclaration()
+		if typeParam == nil {
+			continue
+		}
+		nameNode := typeParam.Name()
+		if nameNode == nil || !ast.IsIdentifier(nameNode) {
+			continue
+		}
+		sym := tp.Symbol()
+		if sym == nil || len(sym.Declarations()) > 1 {
+			continue
+		}
+		if _, exists := symToIdx[sym]; exists {
+			continue
+		}
+		symToIdx[sym] = len(states)
+		candidateNames[sym.Name()] = struct{}{}
+		states = append(states, astTypeParamCandidate{decl: tp})
+	}
+	pending := len(states)
+	if pending == 0 {
+		return astTypeParamRepeats{}
+	}
+
+	cutoff := declaringSignatureEnd(container)
+	var activeTypeParam *ast.Node
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n == nil || n.Pos() > cutoff {
+			return false
+		}
+		if n.Kind == ast.KindIdentifier {
+			if _, ok := candidateNames[n.AsIdentifier().Text]; !ok {
+				return false
+			}
+			sym := ctx.Refs.ResolveInFile(n)
+			if sym == nil {
+				return false
+			}
+			idx, ok := symToIdx[sym]
+			if !ok {
+				return false
+			}
+			state := &states[idx]
+			// References inside a type parameter's own declaration (e.g. a
+			// self-referential constraint like `T extends Foo<T>`) don't count.
+			if state.decl == activeTypeParam || state.count >= 2 {
+				return false
+			}
+			if isDirectGenericTypeArgumentUsage(n) {
+				state.count = 2
+				pending--
+				return pending == 0
+			}
+			state.count++
+			if state.count >= 2 {
+				pending--
+				return pending == 0
+			}
+			return false
+		}
+		return n.ForEachChild(visit)
+	}
+
+	for _, tp := range container.TypeParameters() {
+		activeTypeParam = tp
+		if visit(tp) {
+			return astTypeParamRepeats{symToIdx: symToIdx, states: states}
+		}
+	}
+	activeTypeParam = nil
+	if !ast.IsClassLike(container) {
+		for _, param := range container.Parameters() {
+			if visit(param) {
+				return astTypeParamRepeats{symToIdx: symToIdx, states: states}
+			}
+		}
+		if returnType := container.Type(); returnType != nil {
+			visit(returnType)
+		}
+	} else if clauses := utils.GetHeritageClauses(container); clauses != nil {
+		for _, clause := range clauses.Nodes {
+			if visit(clause) {
+				return astTypeParamRepeats{symToIdx: symToIdx, states: states}
+			}
+		}
+	}
+	return astTypeParamRepeats{symToIdx: symToIdx, states: states}
+}
+
+// isTypeParameterRepeatedInAST is the zero-allocation single-parameter AST
+// shortcut: if the type parameter is textually referenced at least twice within
+// its own declaring signature (excluding its own declaration and anything past
+// the function body / end of signature), it's provably not "sole" and the
+// type-checker walk can be skipped entirely.
 func isTypeParameterRepeatedInAST(ctx rule.RuleContext, typeParamNode *ast.Node, container *ast.Node, sym *ast.Symbol) bool {
 	if ctx.Refs == nil {
 		return false
