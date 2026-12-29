@@ -620,6 +620,78 @@ func TestNoDoneCallbackRule(t *testing.T) {
 					},
 				},
 			},
+			// Tagged `.each` calls on `jest` (and `describe`) without `it`/`test` in the file.
+			{
+				Code: "jest.each`n\n${1}`(\"case\", (row, done) => { done(); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    21,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "jest.each`n\n${1}`(\"case\", () => {return new Promise(done => { done(); })});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "/* it */ jest.each`n\n${1}`(\"case\", (row, done) => { done(); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    21,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "/* it */ jest.each`n\n${1}`(\"case\", () => {return new Promise(done => { done(); })});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "describe.each`n\n${1}`(\"suite\", (row, done) => { done(); });",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    22,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "describe.each`n\n${1}`(\"suite\", () => {return new Promise(done => { done(); })});",
+							},
+						},
+					},
+				},
+			},
+			{
+				Code: "runner.each`n\n${1}`(\"case\", (row, done) => { done(); });",
+				Settings: map[string]interface{}{
+					"jest": map[string]interface{}{
+						"globalAliases": map[string]interface{}{
+							"jest": []interface{}{"runner"},
+						},
+					},
+				},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "noDoneCallback",
+						Line:      2,
+						Column:    21,
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "suggestWrappingInPromise",
+								Output:    "runner.each`n\n${1}`(\"case\", () => {return new Promise(done => { done(); })});",
+							},
+						},
+					},
+				},
+			},
 		},
 	)
 }

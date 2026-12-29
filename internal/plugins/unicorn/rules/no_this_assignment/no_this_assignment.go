@@ -25,34 +25,50 @@ var NoThisAssignmentRule = rule.Rule{
 	Name:   "unicorn/no-this-assignment",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		checkAssignment := func(reportNode, variableNode, valueNode *ast.Node) {
-			if variableNode == nil || valueNode == nil {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+			return nil
+		}
+		ruleCtx := ctx
+		checkAssignment := func(reportNode, variableNode *ast.Node) {
+			if variableNode == nil {
 				return
 			}
 			variableNode = ast.SkipParentheses(variableNode)
-			valueNode = ast.SkipParentheses(valueNode)
-			if variableNode.Kind != ast.KindIdentifier || valueNode.Kind != ast.KindThisKeyword {
+			if variableNode.Kind != ast.KindIdentifier {
 				return
 			}
 
-			ctx.ReportNode(reportNode, assignmentMessage(variableNode.AsIdentifier().Text))
+			ruleCtx.ReportNode(reportNode, assignmentMessage(variableNode.AsIdentifier().Text))
 		}
 
 		return rule.RuleListeners{
-			ast.KindVariableDeclaration: func(node *ast.Node) {
-				declaration := node.AsVariableDeclaration()
-				checkAssignment(node, declaration.Name(), declaration.Initializer)
-			},
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary.OperatorToken == nil || !ast.IsAssignmentOperator(binary.OperatorToken.Kind) {
-					return
+			ast.KindThisKeyword: func(node *ast.Node) {
+				parent := node.Parent
+				for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
+					parent = parent.Parent
 				}
-				if utils.IsDefaultValueInDestructuringAssignment(node) {
+				if parent == nil {
 					return
 				}
 
-				checkAssignment(node, binary.Left, binary.Right)
+				switch parent.Kind {
+				case ast.KindVariableDeclaration:
+					declaration := parent.AsVariableDeclaration()
+					if declaration.Initializer != nil && ast.SkipParentheses(declaration.Initializer) == node {
+						checkAssignment(parent, declaration.Name())
+					}
+				case ast.KindBinaryExpression:
+					binary := parent.AsBinaryExpression()
+					if binary.OperatorToken == nil || !ast.IsAssignmentOperator(binary.OperatorToken.Kind) {
+						return
+					}
+					if utils.IsDefaultValueInDestructuringAssignment(parent) {
+						return
+					}
+					if binary.Right != nil && ast.SkipParentheses(binary.Right) == node {
+						checkAssignment(parent, binary.Left)
+					}
+				}
 			},
 		}
 	},

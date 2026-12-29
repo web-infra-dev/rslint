@@ -5,6 +5,7 @@ import (
 	"cmp"
 	_ "embed"
 	"slices"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -17,28 +18,103 @@ import (
 //go:embed prefer_object_from_entries.schema.json
 var schemaJSON []byte
 
+const maxCallGateNames = 8
+
+type parsedOptions struct {
+	functions     []string
+	callGateNames []string // nil when > maxCallGateNames or contains empty leaf
+}
+
+var defaultOptions = parsedOptions{
+	functions:     []string{"_.fromPairs", "lodash.fromPairs"},
+	callGateNames: []string{"reduce", "fromPairs"},
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	settings, ok := options[0].(map[string]any)
+	if !ok {
+		return defaultOptions
+	}
+	configured, ok := settings["functions"].([]any)
+	if !ok || len(configured) == 0 {
+		return defaultOptions
+	}
+	functions := make([]string, 0, len(configured)+len(defaultOptions.functions))
+	callGateNames := make([]string, len(defaultOptions.callGateNames), maxCallGateNames)
+	copy(callGateNames, defaultOptions.callGateNames)
+	disableCallGate := false
+	for _, value := range configured {
+		name, ok := value.(string)
+		if !ok {
+			continue
+		}
+		trimmed := ecmascript.StringTrim(name)
+		functions = append(functions, trimmed)
+		if disableCallGate {
+			continue
+		}
+		leaf := trimmed
+		if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
+			leaf = trimmed[dot+1:]
+		}
+		if leaf == "" {
+			disableCallGate = true
+			callGateNames = nil
+			continue
+		}
+		if slices.Contains(callGateNames, leaf) {
+			continue
+		}
+		if len(callGateNames) >= maxCallGateNames {
+			disableCallGate = true
+			callGateNames = nil
+			continue
+		}
+		callGateNames = append(callGateNames, leaf)
+	}
+	if len(functions) == 0 {
+		return defaultOptions
+	}
+	functions = append(functions, defaultOptions.functions...)
+	return parsedOptions{functions: functions, callGateNames: callGateNames}
+}
+
 var PreferObjectFromEntriesRule = rule.Rule{
 	Name:   "unicorn/prefer-object-from-entries",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var functions []string
-		if len(options) > 0 {
-			settings, _ := options[0].(map[string]any)
-			configured, _ := settings["functions"].([]any)
-			for _, value := range configured {
-				if name, ok := value.(string); ok {
-					functions = append(functions, ecmascript.StringTrim(name))
-				}
-			}
+		opts := resolveOptions(ctx, options)
+		hasForOf := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "of")
+		hasCall := len(opts.callGateNames) == 0 ||
+			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.callGateNames...)
+		if !hasForOf && !hasCall {
+			return nil
 		}
-		functions = append(functions, "_.fromPairs", "lodash.fromPairs")
-		return rule.RuleListeners{
-			ast.KindForOfStatement: func(node *ast.Node) { checkForOfLoop(ctx, node) },
-			ast.KindCallExpression: func(node *ast.Node) {
-				if call, callback, property := reduceProperty(ctx, node); property != nil {
-					ctx.ReportNodeWithDeferredFixes(call.Property, rule.RuleMessage{
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if hasForOf {
+			listeners[ast.KindForOfStatement] = func(node *ast.Node) { checkForOfLoop(ruleCtx, node) }
+		}
+		if hasCall {
+			functions := opts.functions
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+				if call, callback, property := reduceProperty(ruleCtx, node); property != nil {
+					ruleCtx.ReportNodeWithDeferredFixes(call.Property, rule.RuleMessage{
 						Id: "reduce", Description: "Prefer `Object.fromEntries()` over `Array#reduce()`.",
-					}, func() []rule.RuleFix { return reduceFixes(ctx, call, callback, property) })
+					}, func() []rule.RuleFix { return reduceFixes(ruleCtx, call, callback, property) })
 				}
 
 				if ast.IsOptionalChainRoot(node) || len(node.Arguments()) != 1 || node.Arguments()[0].Kind == ast.KindSpreadElement {
@@ -47,16 +123,17 @@ var PreferObjectFromEntriesRule = rule.Rule{
 				callee := utils.ESTreeCallCallee(node.Expression())
 				for _, name := range functions {
 					if unicornutil.NodeMatchesPath(callee, name) {
-						ctx.ReportNodeWithDeferredFixes(callee, rule.RuleMessage{
+						ruleCtx.ReportNodeWithDeferredFixes(callee, rule.RuleMessage{
 							Id: "function", Description: "Prefer `Object.fromEntries()` over `" + name + "()`.",
 							Data: map[string]string{"functionName": name},
 						}, func() []rule.RuleFix {
-							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, callee, "Object.fromEntries")}
+							return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, callee, "Object.fromEntries")}
 						})
 					}
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }
 

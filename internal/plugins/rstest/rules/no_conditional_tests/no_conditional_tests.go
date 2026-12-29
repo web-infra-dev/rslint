@@ -18,7 +18,12 @@ var NoConditionalTestsRule = rule.Rule{
 	Name:   "rstest/no-conditional-tests",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestBlock(ctx) ||
+			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "if") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseFnCall(node)
@@ -38,8 +43,8 @@ var NoConditionalTestsRule = rule.Rule{
 				if parsed.Head.Local.Node != nil {
 					reportNode = parsed.Head.Local.Node
 				}
-				ctx.ReportRange(
-					internalUtils.TrimNodeTextRange(ctx.SourceFile, reportNode),
+				ruleCtx.ReportRange(
+					internalUtils.TrimNodeTextRange(ruleCtx.SourceFile, reportNode),
 					buildNoConditionalTestsMessage(),
 				)
 			},

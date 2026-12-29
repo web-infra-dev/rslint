@@ -37,10 +37,17 @@ var suggestMoveHoistedApiToTopMessage = rule.RuleMessage{
 	Description: "Move this hoisted API to the top of the file to better reflect its behavior.",
 }
 
+var hoistedAPINames = []string{"mock", "mockRequire", "unmock", "unmockRequire", "hoisted"}
+
 var HoistedApisOnTopRule = rule.Rule{
 	Name:   "rstest/hoisted-apis-on-top",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !rstestUtils.MayContainRstestUtilities(ctx) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, hoistedAPINames...) {
+			return nil
+		}
+		ruleCtx := ctx
 		// Both of these are needed only to materialize a move suggestion, and
 		// the insertion point in particular depends on imports that can sit
 		// after the call being reported. They are resolved once, on the first
@@ -48,7 +55,7 @@ var HoistedApisOnTopRule = rule.Rule{
 		insertPos, insertResolved := 0, false
 		insertionPoint := func() int {
 			if !insertResolved {
-				insertPos = topLevelInsertionPoint(ctx.SourceFile)
+				insertPos = topLevelInsertionPoint(ruleCtx.SourceFile)
 				insertResolved = true
 			}
 			return insertPos
@@ -56,7 +63,7 @@ var HoistedApisOnTopRule = rule.Rule{
 		var topLevelNames map[string]bool
 		topLevelBindings := func() map[string]bool {
 			if topLevelNames == nil {
-				topLevelNames = topLevelBindingNames(ctx.SourceFile)
+				topLevelNames = topLevelBindingNames(ruleCtx.SourceFile)
 			}
 			return topLevelNames
 		}
@@ -72,10 +79,10 @@ var HoistedApisOnTopRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredSuggestions(node, hoistedApisOnTopMessage, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, hoistedApisOnTopMessage, func() []rule.RuleSuggestion {
 					suggestions := make([]rule.RuleSuggestion, 0, 2)
 
-					if fixes := moveToTopFixes(ctx, position, insertionPoint(), topLevelBindings); fixes != nil {
+					if fixes := moveToTopFixes(ruleCtx, position, insertionPoint(), topLevelBindings); fixes != nil {
 						suggestions = append(suggestions, rule.RuleSuggestion{
 							Message:  suggestMoveHoistedApiToTopMessage,
 							FixesArr: fixes,
@@ -86,7 +93,7 @@ var HoistedApisOnTopRule = rule.Rule{
 						suggestions = append(suggestions, rule.RuleSuggestion{
 							Message: useNonHoistedAPIMessage(namespace, api, nonHoisted),
 							FixesArr: []rule.RuleFix{
-								rule.RuleFixReplace(ctx.SourceFile, accessor, nonHoisted),
+								rule.RuleFixReplace(ruleCtx.SourceFile, accessor, nonHoisted),
 							},
 						})
 					}

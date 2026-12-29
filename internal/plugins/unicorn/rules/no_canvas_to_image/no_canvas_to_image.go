@@ -11,21 +11,35 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
+var canvasDrawMethods = []string{"drawImage", "putImageData"}
+
 var NoCanvasToImageRule = rule.Rule{
 	Name:   "unicorn/no-canvas-to-image",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		mayDrawImage := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "drawImage") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "loadImage") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toDataURL")
+		mayPutImageData := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "putImageData") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "getImageData")
+		if !mayDrawImage && !mayPutImageData {
+			return nil
+		}
+		ruleCtx := ctx
 		oneArgument := 1
-		singleReferences := make(map[*ast.Symbol]*ast.Node)
+		var singleReferences map[*ast.Symbol]*ast.Node
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-				Methods: []string{"drawImage", "putImageData"}, MinimumArguments: &oneArgument,
+				Methods: canvasDrawMethods, MinimumArguments: &oneArgument,
 			})
 			if !ok || node.Arguments()[0].Kind == ast.KindSpreadElement {
 				return
 			}
 			argument := node.Arguments()[0]
-			expression := directExpressionOrOneUseConst(ctx, argument, singleReferences)
+			if singleReferences == nil {
+				singleReferences = make(map[*ast.Symbol]*ast.Node)
+			}
+			expression := directExpressionOrOneUseConst(ruleCtx, argument, singleReferences)
 			if expression == nil {
 				return
 			}
@@ -38,7 +52,7 @@ var NoCanvasToImageRule = rule.Rule{
 			}); !ok {
 				return
 			}
-			ctx.ReportNode(utils.ESTreeRuntimeExpression(argument), rule.RuleMessage{
+			ruleCtx.ReportNode(utils.ESTreeRuntimeExpression(argument), rule.RuleMessage{
 				Id:          "no-canvas-to-image",
 				Description: "Prefer drawing the canvas directly with `drawImage()`.",
 			})

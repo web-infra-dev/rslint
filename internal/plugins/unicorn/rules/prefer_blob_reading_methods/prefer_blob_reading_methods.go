@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const messageID = "error"
@@ -38,6 +39,10 @@ var PreferBlobReadingMethodsRule = rule.Rule{
 	Name:   "unicorn/prefer-blob-reading-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, fileReaderMethods...) {
+			return nil
+		}
+		ruleCtx := ctx
 		oneArgument := 1
 
 		return rule.RuleListeners{
@@ -52,7 +57,7 @@ var PreferBlobReadingMethodsRule = rule.Rule{
 				}
 
 				method := call.Property.AsIdentifier().Text
-				ctx.ReportNode(call.Property, preferBlobMethodMessage(method))
+				ruleCtx.ReportNode(call.Property, preferBlobMethodMessage(method))
 			},
 		}
 	},

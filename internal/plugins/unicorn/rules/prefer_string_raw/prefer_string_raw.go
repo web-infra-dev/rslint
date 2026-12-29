@@ -33,13 +33,24 @@ var PreferStringRawRule = rule.Rule{
 	Name:   "unicorn/prefer-string-raw",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		checkTemplate := func(node *ast.Node) { checkTemplateLiteral(ctx, node) }
-		return rule.RuleListeners{
-			ast.KindStringLiteral:                 func(node *ast.Node) { checkStringLiteral(ctx, node) },
-			ast.KindNoSubstitutionTemplateLiteral: checkTemplate,
-			ast.KindTemplateExpression:            checkTemplate,
-			ast.KindTaggedTemplateExpression:      func(node *ast.Node) { checkRawTag(ctx, node) },
+		hasBackslash := strings.IndexByte(ctx.SourceFile.Text(), '\\') >= 0
+		hasStringRaw := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "raw") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "String")
+		if !hasBackslash && !hasStringRaw {
+			return nil
 		}
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 4)
+		if hasBackslash {
+			checkTemplate := func(node *ast.Node) { checkTemplateLiteral(ruleCtx, node) }
+			listeners[ast.KindStringLiteral] = func(node *ast.Node) { checkStringLiteral(ruleCtx, node) }
+			listeners[ast.KindNoSubstitutionTemplateLiteral] = checkTemplate
+			listeners[ast.KindTemplateExpression] = checkTemplate
+		}
+		if hasStringRaw {
+			listeners[ast.KindTaggedTemplateExpression] = func(node *ast.Node) { checkRawTag(ruleCtx, node) }
+		}
+		return listeners
 	},
 }
 

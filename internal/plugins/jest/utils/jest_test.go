@@ -124,6 +124,72 @@ func TestMayContainJestKindPredicates(t *testing.T) {
 	if !MayContainJestTest(imported) || !MayContainJestDescribe(imported) || !MayContainJestExpect(imported) || !MayContainJestHook(imported) || !MayContainJestUtilities(imported) {
 		t.Fatal("@jest/globals import must pass all Jest gates")
 	}
+
+	// Repeated aliases deduplicate and stay under the pre-filter cap.
+	repeatedAliases := make([]interface{}, 64)
+	for i := range repeatedAliases {
+		repeatedAliases[i] = "mySpec"
+	}
+	repeatedSettings := map[string]interface{}{
+		"jest": map[string]interface{}{
+			"globalAliases": map[string]interface{}{
+				"it": repeatedAliases,
+			},
+		},
+	}
+	idx := buildGlobalJestAliasIndex(repeatedSettings)
+	if idx.testAliases.tooLarge || len(idx.testAliases.names) != 1 || idx.testAliases.names[0] != "mySpec" {
+		t.Fatalf("repeated aliases were not deduplicated: %+v", idx.testAliases)
+	}
+	if MayContainJestTest(makeCtx(`export const x = 1;`, repeatedSettings)) {
+		t.Fatal("deduplicated single alias should still skip plain file")
+	}
+	if !MayContainJestTest(makeCtx(`mySpec('a', () => {});`, repeatedSettings)) {
+		t.Fatal("deduplicated alias should match file using it")
+	}
+
+	// Alias groups exceeding maxGlobalAliasPreFilterNames skip per-alias text
+	// scans and conservatively return true without affecting other families.
+	manyAliases := make([]interface{}, maxGlobalAliasPreFilterNames+4)
+	for i := range manyAliases {
+		manyAliases[i] = fmt.Sprintf("customDescribe%d", i)
+	}
+	largeSettings := map[string]interface{}{
+		"jest": map[string]interface{}{
+			"globalAliases": map[string]interface{}{
+				"describe": manyAliases,
+			},
+		},
+	}
+	largeIdx := buildGlobalJestAliasIndex(largeSettings)
+	if !largeIdx.describeAliases.tooLarge || largeIdx.describeAliases.names != nil ||
+		!largeIdx.blockAliases.tooLarge || !largeIdx.allAliases.tooLarge {
+		t.Fatalf("large alias group should disable upfront alias scan: %+v", largeIdx)
+	}
+	if largeIdx.testAliases.tooLarge || largeIdx.hookAliases.tooLarge ||
+		largeIdx.expectAliases.tooLarge || largeIdx.jestAliases.tooLarge {
+		t.Fatalf("unrelated alias groups must remain bounded: %+v", largeIdx)
+	}
+	plainLarge := makeCtx(`export const x = 1;`, largeSettings)
+	if !MayContainJestDescribe(plainLarge) || !MayContainJestBlock(plainLarge) || !MayContainJestCall(plainLarge) {
+		t.Fatal("over-cap describe alias group must conservatively pass describe/block/call gates")
+	}
+	if MayContainJestTest(plainLarge) || MayContainJestHook(plainLarge) ||
+		MayContainJestExpect(plainLarge) || MayContainJestUtilities(plainLarge) {
+		t.Fatal("over-cap describe alias group must not affect unrelated gates")
+	}
+
+	// Cross-kind alias (e.g. mapping `it` to `describe`) must still pass MayContainJestDescribe.
+	crossKindSettings := map[string]interface{}{
+		"jest": map[string]interface{}{
+			"globalAliases": map[string]interface{}{
+				"describe": []interface{}{"it"},
+			},
+		},
+	}
+	if !MayContainJestDescribe(makeCtx(`it('suite', () => {});`, crossKindSettings)) {
+		t.Fatal("cross-kind alias must pass MayContainJestDescribe")
+	}
 }
 
 func BenchmarkReadJestVersionFromPackageJson(b *testing.B) {

@@ -12,9 +12,13 @@ var PreferDomNodeTextContentRule = rule.Rule{
 	Name:   "unicorn/prefer-dom-node-text-content",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		isKnownNonDOMNode := unicornutil.NewNonDOMNodeCheck(ctx)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "innerText") {
+			return nil
+		}
+		ruleCtx := ctx
+		isKnownNonDOMNode := unicornutil.NewNonDOMNodeCheck(ruleCtx)
 		report := func(key *ast.Node, shorthand bool) {
-			ctx.ReportNodeWithDeferredSuggestions(key, rule.RuleMessage{
+			ruleCtx.ReportNodeWithDeferredSuggestions(key, rule.RuleMessage{
 				Id: "error", Description: "Prefer `.textContent` over `.innerText`.",
 			}, func() []rule.RuleSuggestion {
 				replacement := "textContent"
@@ -23,7 +27,7 @@ var PreferDomNodeTextContentRule = rule.Rule{
 				}
 				return []rule.RuleSuggestion{{
 					Message:  rule.RuleMessage{Id: "suggestion", Description: "Switch to `.textContent`."},
-					FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, key, replacement)},
+					FixesArr: []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, key, replacement)},
 				}}
 			})
 		}

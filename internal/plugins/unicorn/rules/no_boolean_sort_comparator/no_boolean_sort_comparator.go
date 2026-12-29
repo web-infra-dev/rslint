@@ -3,6 +3,7 @@ package no_boolean_sort_comparator
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -18,11 +19,24 @@ var comparatorMessage = rule.RuleMessage{
 	Description: "Do not return a boolean from a sort comparator.",
 }
 
+var sortMethodNames = []string{"sort", "toSorted"}
+
 var NoBooleanSortComparatorRule = rule.Rule{
 	Name:   "unicorn/no-boolean-sort-comparator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		booleans := unicornutil.NewBooleanAnalyzer(&ctx)
+		hasSort := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, sortMethodNames...)
+		if !hasSort && strings.IndexByte(ctx.SourceFile.Text(), '[') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		var booleans *unicornutil.BooleanAnalyzer
+		getBooleans := func() *unicornutil.BooleanAnalyzer {
+			if booleans == nil {
+				booleans = unicornutil.NewBooleanAnalyzer(&ruleCtx)
+			}
+			return booleans
+		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			args := node.Arguments()
 			if len(args) == 0 || ast.IsSpreadElement(args[0]) {
@@ -32,11 +46,15 @@ var NoBooleanSortComparatorRule = rule.Rule{
 			if callee == nil || !ast.IsAccessExpression(callee) {
 				return
 			}
-			if name := staticMemberName(booleans, callee); name != "sort" && name != "toSorted" {
+			if !hasSort && !ast.IsElementAccessExpression(callee) {
 				return
 			}
+			if name := staticMemberName(getBooleans, callee); name != "sort" && name != "toSorted" {
+				return
+			}
+			analyzer := getBooleans()
 			comparator := utils.ESTreeRuntimeExpression(args[0])
-			value, assertedBoolean := unwrapComparator(booleans, comparator)
+			value, assertedBoolean := unwrapComparator(analyzer, comparator)
 			if value == nil {
 				return
 			}
@@ -44,31 +62,31 @@ var NoBooleanSortComparatorRule = rule.Rule{
 			inline := ast.IsArrowFunction(value) || ast.IsFunctionExpression(value)
 			if inline {
 				result = unicornutil.SingleReturnExpression(value)
-				if !assertedBoolean && !booleans.IsFunction(value, result) {
+				if !assertedBoolean && !analyzer.IsFunction(value, result) {
 					return
 				}
-			} else if !assertedBoolean && !booleans.IsFunctionReference(value) {
+			} else if !assertedBoolean && !analyzer.IsFunctionReference(value) {
 				return
 			}
 			receiver := callee.Expression()
-			if unicornutil.IsKnownNonIndexedCollectionWithOptions(ctx, receiver, unicornutil.ArrayReceiverOptions{ReadJSDoc: true}) {
+			if unicornutil.IsKnownNonIndexedCollectionWithOptions(ruleCtx, receiver, unicornutil.ArrayReceiverOptions{ReadJSDoc: true}) {
 				return
 			}
 			if !inline || comparator != value || result == nil {
-				ctx.ReportNode(comparator, comparatorMessage)
+				ruleCtx.ReportNode(comparator, comparatorMessage)
 				return
 			}
-			ctx.ReportNodeWithDeferredSuggestions(comparator, comparatorMessage, func() []rule.RuleSuggestion {
-				return comparatorSuggestion(ctx, booleans, comparator, result, receiver)
+			ruleCtx.ReportNodeWithDeferredSuggestions(comparator, comparatorMessage, func() []rule.RuleSuggestion {
+				return comparatorSuggestion(ruleCtx, analyzer, comparator, result, receiver)
 			})
 		}}
 	},
 }
 
-func staticMemberName(booleans *unicornutil.BooleanAnalyzer, node *ast.Node) string {
+func staticMemberName(getBooleans func() *unicornutil.BooleanAnalyzer, node *ast.Node) string {
 	name, known := utils.AccessExpressionStaticName(node)
 	if !known && ast.IsElementAccessExpression(node) {
-		name, _ = booleans.StaticEvaluator().EvalAccessExpressionName(node)
+		name, _ = getBooleans().StaticEvaluator().EvalAccessExpressionName(node)
 	}
 	return name
 }
@@ -195,7 +213,7 @@ func hasStringOrBigIntOperand(ctx rule.RuleContext, booleans *unicornutil.Boolea
 	if !isCall {
 		return true
 	}
-	method := staticMemberName(booleans, callee)
+	method := staticMemberName(func() *unicornutil.BooleanAnalyzer { return booleans }, callee)
 	return method == "from" || method == "of"
 }
 

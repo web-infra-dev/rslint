@@ -29,6 +29,8 @@ func TestNoBooleanSortComparatorEdges(t *testing.T) {
 			"case.js", 1, 62, 1, 91, "class Row { #score = 0; static sort(rows) { return rows.sort((a, b) => a.#score - b.#score); } }"),
 		invalidComparator("const sort = 'so' + 'rt'; rows[sort]((a, b) => a['rank'] >= b[`rank`]);", "case.js", 1, 38, 1, 70,
 			"const sort = 'so' + 'rt'; rows[sort]((a, b) => a['rank'] - b[`rank`]);"),
+		invalidComparator("const method = 'so' + 'rt'; rows[method]((a, b) => a > b);", "case.js", 1, 42, 1, 57,
+			"const method = 'so' + 'rt'; rows[method]((a, b) => a - b);"),
 		invalidComparator("rows.sort((a, b) => a.rank > b['rank']);", "case.js", 1, 11, 1, 39),
 		invalidComparator("rows.sort((a = 0, b) => a > b);", "case.js", 1, 11, 1, 30),
 		invalidComparator("rows.sort((a, b) => /x/.test(a.name));", "case.js", 1, 11, 1, 37),

@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -34,11 +35,18 @@ var coercingMatchers = map[string]struct {
 	},
 }
 
+var coercingMatcherNames = []string{"toBeTruthy", "toBeFalsy"}
+
 var PreferStrictBooleanMatchersRule = rule.Rule{
 	Name:   "rstest/prefer-strict-boolean-matchers",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, coercingMatcherNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				matcher, matcherCall, matcherName, ok := coercingMatcherEntry(analysis.ParseExpectCall(node))
@@ -47,9 +55,9 @@ var PreferStrictBooleanMatchersRule = rule.Rule{
 				}
 				replacement := coercingMatchers[matcherName]
 
-				ctx.ReportNodeWithDeferredFixes(matcher.Node, replacement.message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(matcher.Node, replacement.message, func() []rule.RuleFix {
 					nameRange, nameText, ok := testFramework.AccessorReplacement(
-						ctx.SourceFile,
+						ruleCtx.SourceFile,
 						matcher.Node,
 						strictMatcher,
 					)
@@ -57,7 +65,7 @@ var PreferStrictBooleanMatchersRule = rule.Rule{
 						return nil
 					}
 
-					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ctx.SourceFile, matcherCall)
+					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ruleCtx.SourceFile, matcherCall)
 					if !ok {
 						return nil
 					}

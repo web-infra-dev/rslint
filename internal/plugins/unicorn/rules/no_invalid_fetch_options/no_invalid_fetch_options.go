@@ -3,6 +3,7 @@ package no_invalid_fetch_options
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
@@ -168,19 +169,32 @@ var NoInvalidFetchOptionsRule = rule.Rule{
 	Name:   "unicorn/no-invalid-fetch-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "body") {
+			return nil
+		}
+		hasFetch := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fetch")
+		hasRequest := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Request")
+		if !hasFetch && !hasRequest {
+			return nil
+		}
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if hasFetch {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				options := secondArgumentOfDirectCall(node, "fetch", true)
 				if options != nil {
-					checkFetchOptions(ctx, options)
+					checkFetchOptions(ruleCtx, options)
 				}
-			},
-			ast.KindNewExpression: func(node *ast.Node) {
+			}
+		}
+		if hasRequest {
+			listeners[ast.KindNewExpression] = func(node *ast.Node) {
 				options := secondArgumentOfDirectCall(node, "Request", false)
 				if options != nil {
-					checkFetchOptions(ctx, options)
+					checkFetchOptions(ruleCtx, options)
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }

@@ -16,20 +16,48 @@ import (
 //go:embed prefer_single_call.schema.json
 var schemaJSON []byte
 
+var (
+	singleCallGateNames   = []string{"importScripts", "push", "unshift", "classList"}
+	singleCallMethods     = []string{"push", "unshift", "add", "remove"}
+	ignoredArrayReceivers = []string{"stream", "this", "this.stream", "process.stdin", "process.stdout", "process.stderr"}
+)
+
+type parsedOptions struct {
+	ignored []string
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		object, ok := options[0].(map[string]any)
+		if !ok {
+			return parsedOptions{}
+		}
+		paths, ok := object["ignore"].([]any)
+		if !ok || len(paths) == 0 {
+			return parsedOptions{}
+		}
+		ignored := make([]string, 0, len(paths))
+		for _, path := range paths {
+			if path, ok := path.(string); ok {
+				ignored = append(ignored, path)
+			}
+		}
+		return parsedOptions{ignored: ignored}
+	})
+}
+
 var PreferSingleCallRule = rule.Rule{
 	Name:   "unicorn/prefer-single-call",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var ignored []string
-		if len(options) > 0 {
-			object, _ := options[0].(map[string]any)
-			paths, _ := object["ignore"].([]any)
-			for _, path := range paths {
-				if path, ok := path.(string); ok {
-					ignored = append(ignored, path)
-				}
-			}
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, singleCallGateNames...) {
+			return nil
 		}
+		ignored := resolveOptions(ctx, options).ignored
+		ruleCtx := ctx
 
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			second, ok := matchCall(node)
@@ -46,7 +74,7 @@ var PreferSingleCallRule = rule.Rule{
 			}
 			first, ok := matchCall(utils.ESTreeRuntimeExpression(firstStatement.Expression()))
 			if !ok || first.method != second.method || !unicornutil.IsSameReference(first.callee, second.callee) ||
-				(second.isArrayMethod() && unicornutil.ShouldSkipKnownNonArrayReceiver(ctx, second.receiver)) {
+				(second.isArrayMethod() && unicornutil.ShouldSkipKnownNonArrayReceiver(ruleCtx, second.receiver)) {
 				return
 			}
 
@@ -57,8 +85,8 @@ var PreferSingleCallRule = rule.Rule{
 			}
 			keepSecond := second.method == "unshift" &&
 				(!unicornutil.HasOptionalChainElement(second.callee) || unicornutil.HasOptionalChainElement(first.callee))
-			firstRange := utils.TrimNodeTextRange(ctx.SourceFile, firstStatement)
-			secondRange := utils.TrimNodeTextRange(ctx.SourceFile, secondStatement)
+			firstRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, firstStatement)
+			secondRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, secondStatement)
 			removal := core.NewTextRange(firstRange.End(), secondRange.End())
 			if keepSecond {
 				removal = core.NewTextRange(firstRange.Pos(), secondRange.Pos())
@@ -69,17 +97,17 @@ var PreferSingleCallRule = rule.Rule{
 					return
 				}
 				checked = true
-				blocked = utils.HasCommentInSpan(ctx.Comments.All(), removal.Pos(), removal.End())
+				blocked = utils.HasCommentInSpan(ruleCtx.Comments.All(), removal.Pos(), removal.End())
 				if blocked {
 					return
 				}
-				suggest = needsSuggestion(ctx, rulectx.For(ctx), first, second)
+				suggest = needsSuggestion(ruleCtx, rulectx.For(ruleCtx), first, second)
 			}
 
 			buildFixes := func() []rule.RuleFix {
-				return mergeFixes(ctx, first.node, second.node, firstRange, secondRange, removal, keepSecond, second.method == "unshift" && !keepSecond)
+				return mergeFixes(ruleCtx, first.node, second.node, firstRange, secondRange, removal, keepSecond, second.method == "unshift" && !keepSecond)
 			}
-			ctx.ReportNodeWithDeferredFixesAndSuggestions(second.report, message,
+			ruleCtx.ReportNodeWithDeferredFixesAndSuggestions(second.report, message,
 				func() []rule.RuleFix {
 					checkEdits()
 					if blocked || suggest {
@@ -129,7 +157,7 @@ func matchCall(node *ast.Node) (mergeCall, bool) {
 		return mergeCall{node: node, callee: callee, report: callee, method: "importScripts"}, true
 	}
 	call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-		Methods: []string{"push", "unshift", "add", "remove"}, AllowOptionalMember: true,
+		Methods: singleCallMethods, AllowOptionalMember: true,
 	})
 	if !ok {
 		return mergeCall{}, false
@@ -148,7 +176,7 @@ func matchCall(node *ast.Node) (mergeCall, bool) {
 
 func isIgnored(call mergeCall, ignored []string) bool {
 	if call.isArrayMethod() && !ast.IsOptionalChainRoot(call.callee) {
-		for _, receiver := range []string{"stream", "this", "this.stream", "process.stdin", "process.stdout", "process.stderr"} {
+		for _, receiver := range ignoredArrayReceivers {
 			if unicornutil.NodeMatchesPath(call.receiver, receiver) {
 				return true
 			}

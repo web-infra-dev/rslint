@@ -51,10 +51,14 @@ func replaceableReads(ctx rule.RuleContext) map[*ast.Node]bool {
 var PreferGlobalNumberConstantsRule = rule.Rule{
 	Name: "unicorn/prefer-global-number-constants", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !referencetracker.SourceMayUseGlobal(ctx, "Number") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			reported := make(map[*ast.Node]bool)
 			var replaceable map[*ast.Node]bool
-			walkNumberConstants(referencetracker.NewForStableReads(ctx), func(node *ast.Node, constant numberConstant) {
+			walkNumberConstants(referencetracker.NewForStableReads(ruleCtx), func(node *ast.Node, constant numberConstant) {
 				if reported[node] {
 					return
 				}
@@ -63,25 +67,25 @@ var PreferGlobalNumberConstantsRule = rule.Rule{
 				// A type or interface leaves the runtime name available. Even
 				// a type-only import can prevent using that name as a value.
 				if (parent != nil && parent.Kind == ast.KindDeleteExpression) || utils.IsWriteReference(node) ||
-					!ctx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
+					!ruleCtx.Refs.IsGlobalNameReference(node, constant.global, ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias) {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          "prefer-global-number-constants",
 					Description: "Prefer `" + constant.replacement + "` over `Number." + constant.property + "`.",
 					Data:        map[string]string{"replacement": constant.replacement, "property": constant.property},
 				}, func() []rule.RuleFix {
-					if !ast.IsAccessExpression(node) || constant.property == "NEGATIVE_INFINITY" || utils.HasCommentInsideNode(ctx.SourceFile, node) {
+					if !ast.IsAccessExpression(node) || constant.property == "NEGATIVE_INFINITY" || utils.HasCommentInsideNode(ruleCtx.SourceFile, node) {
 						return nil
 					}
 					if replaceable == nil {
-						replaceable = replaceableReads(ctx)
+						replaceable = replaceableReads(ruleCtx)
 					}
 					if !replaceable[node] {
 						return nil
 					}
-					replacement := utils.SafeReplacementText(ctx.SourceFile, node, constant.replacement)
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, replacement)}
+					replacement := utils.SafeReplacementText(ruleCtx.SourceFile, node, constant.replacement)
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, replacement)}
 				})
 			})
 		}}

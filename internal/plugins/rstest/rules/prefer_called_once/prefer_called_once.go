@@ -34,11 +34,21 @@ var preferCalledOnceMessage = rule.RuleMessage{
 	Description: "Prefer " + calledOnceMatcher + "()",
 }
 
+var calledTimesMatcherNames = []string{
+	"toHaveBeenCalledTimes",
+	"toBeCalledTimes",
+}
+
 var PreferCalledOnceRule = rule.Rule{
 	Name:   "rstest/prefer-called-once",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, calledTimesMatcherNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				matcher, matcherCall, ok := calledOnceMatcherEntry(analysis.ParseExpectCall(node))
@@ -46,9 +56,9 @@ var PreferCalledOnceRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(matcher.Node, preferCalledOnceMessage, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(matcher.Node, preferCalledOnceMessage, func() []rule.RuleFix {
 					nameRange, nameText, ok := testFramework.AccessorReplacement(
-						ctx.SourceFile,
+						ruleCtx.SourceFile,
 						matcher.Node,
 						calledOnceMatcher,
 					)
@@ -56,7 +66,7 @@ var PreferCalledOnceRule = rule.Rule{
 						return nil
 					}
 
-					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ctx.SourceFile, matcherCall)
+					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ruleCtx.SourceFile, matcherCall)
 					if !ok {
 						return nil
 					}
@@ -65,7 +75,7 @@ var PreferCalledOnceRule = rule.Rule{
 					// between the parentheses would go with it, so the rename
 					// is withheld too and the diagnostic stands alone rather
 					// than the fix silently dropping what the author wrote.
-					if utils.HasCommentInSpan(ctx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
+					if utils.HasCommentInSpan(ruleCtx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
 						return nil
 					}
 

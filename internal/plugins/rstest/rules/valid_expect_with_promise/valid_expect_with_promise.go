@@ -19,11 +19,15 @@ var ValidExpectWithPromiseRule = rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           shared.Schema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !rstestUtils.MayContainRstestExpect(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		checkThenables := shared.ParseOptions(options).CheckThenables
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		isPromise := func(node *ast.Node, typ *checker.Type) bool {
-			return typeutil.IsPromiseLike(program.FromContext(&ctx), ctx.TypeChecker, typ) ||
-				(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, node, typ))
+			return typeutil.IsPromiseLike(program.FromContext(&ruleCtx), ruleCtx.TypeChecker, typ) ||
+				(checkThenables && shared.IsStrictThenable(ruleCtx.TypeChecker, node, typ))
 		}
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			parsed := analysis.ParseExpectCallThroughTransparentExpressions(node)
@@ -45,14 +49,14 @@ var ValidExpectWithPromiseRule = rule.Rule{
 					return
 				}
 			}
-			typ := ctx.TypeChecker.GetTypeAtLocation(subject)
+			typ := ruleCtx.TypeChecker.GetTypeAtLocation(subject)
 			typ, poorlyExpected, known := analyzePromiseSubject(
-				ctx.TypeChecker, parsed, modifier, typ, func(typ *checker.Type) bool {
+				ruleCtx.TypeChecker, parsed, modifier, typ, func(typ *checker.Type) bool {
 					return isPromise(subject, typ)
 				},
 			)
 			if poorlyExpected {
-				ctx.ReportNode(parsed.Expression, shared.PoorlyExpectedPromiseMessage)
+				ruleCtx.ReportNode(parsed.Expression, shared.PoorlyExpectedPromiseMessage)
 				return
 			}
 			if modifier == nil || !known {
@@ -61,19 +65,19 @@ var ValidExpectWithPromiseRule = rule.Rule{
 			promise := false
 			if modifier.Name == "rejects" {
 				// Rstest invokes callable subjects before testing their returned value.
-				promise = utils.Every(utils.UnionTypeParts(checker.Checker_getApparentType(ctx.TypeChecker, typ)), func(part *checker.Type) bool {
-					signatures := checker.Checker_getSignaturesOfType(ctx.TypeChecker, part, checker.SignatureKindCall)
+				promise = utils.Every(utils.UnionTypeParts(checker.Checker_getApparentType(ruleCtx.TypeChecker, typ)), func(part *checker.Type) bool {
+					signatures := checker.Checker_getSignaturesOfType(ruleCtx.TypeChecker, part, checker.SignatureKindCall)
 					if len(signatures) == 0 {
 						return isPromise(subject, part)
 					}
-					returned, ok := callableReturnType(ctx.TypeChecker, subject, part)
+					returned, ok := callableReturnType(ruleCtx.TypeChecker, subject, part)
 					return ok && isPromise(subject, returned)
 				})
 			} else {
 				promise = isPromise(subject, typ)
 			}
 			if !promise {
-				ctx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
+				ruleCtx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
 			}
 		}}
 	},

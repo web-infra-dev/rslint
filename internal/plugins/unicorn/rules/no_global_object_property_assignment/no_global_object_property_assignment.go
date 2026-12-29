@@ -22,16 +22,22 @@ var globalObjectNames = map[string]struct{}{
 	"window":     {},
 }
 
+var globalObjectNameList = []string{"global", "globalThis", "self", "window"}
+
 var NoGlobalObjectPropertyAssignmentRule = rule.Rule{
 	Name:   "unicorn/no-global-object-property-assignment",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, globalObjectNameList...) {
+			return nil
+		}
+		ruleCtx := ctx
 		check := func(node *ast.Node) {
 			object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
 			if !ast.IsIdentifier(object) {
 				return
 			}
-			if _, ok := globalObjectNames[object.Text()]; !ok || !unicornutil.IsGlobalReference(ctx, object) {
+			if _, ok := globalObjectNames[object.Text()]; !ok || !unicornutil.IsGlobalReference(ruleCtx, object) {
 				return
 			}
 			assignmentTarget := node
@@ -43,11 +49,11 @@ var NoGlobalObjectPropertyAssignmentRule = rule.Rule{
 			}
 			knownStringKey := node.Kind == ast.KindElementAccessExpression &&
 				ast.IsStringLiteralLike(node.AsElementAccessExpression().ArgumentExpression)
-			if !knownStringKey && !rulectx.For(ctx).HasStaticAccessExpressionKey(node) {
+			if !knownStringKey && !rulectx.For(ruleCtx).HasStaticAccessExpressionKey(node) {
 				return
 			}
 
-			ctx.ReportNode(node, message)
+			ruleCtx.ReportNode(node, message)
 		}
 
 		return rule.RuleListeners{

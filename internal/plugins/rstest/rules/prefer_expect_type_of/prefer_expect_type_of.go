@@ -38,11 +38,19 @@ type typeofAssertion struct {
 	matcherArgument *ast.Node
 }
 
+var typeofMatchers = []string{"toBe", "toEqual"}
+
 var PreferExpectTypeOfRule = rule.Rule{
 	Name:   "rstest/prefer-expect-type-of",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "typeof") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, typeofMatchers...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				assertion, ok := matchTypeofAssertion(analysis.ParseExpectCall(node))
@@ -51,11 +59,11 @@ var PreferExpectTypeOfRule = rule.Rule{
 				}
 
 				message := buildPreferExpectTypeOfMessage(
-					utils.TrimmedNodeText(ctx.SourceFile, assertion.operand),
-					utils.TrimmedNodeText(ctx.SourceFile, assertion.matcherArgument),
+					utils.TrimmedNodeText(ruleCtx.SourceFile, assertion.operand),
+					utils.TrimmedNodeText(ruleCtx.SourceFile, assertion.matcherArgument),
 				)
-				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
-					return buildFixes(ctx, assertion)
+				ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+					return buildFixes(ruleCtx, assertion)
 				})
 			},
 		}

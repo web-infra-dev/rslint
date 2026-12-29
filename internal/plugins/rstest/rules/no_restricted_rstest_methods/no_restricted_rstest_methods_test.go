@@ -1,9 +1,14 @@
 package no_restricted_rstest_methods
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/rstest/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -223,4 +228,50 @@ func TestNoRestrictedRstestMethods(t *testing.T) {
 			{Code: `(rs.fn)();`, Options: noFn, Errors: disallowed("fn", 1, 5, 7)},
 		},
 	)
+}
+
+func TestNoRestrictedRstestMethodsLargeOptionList(t *testing.T) {
+	largeMap := make(map[string]any, 12)
+	for i := range 10 {
+		largeMap[fmt.Sprintf("method%d", i)] = nil
+	}
+	largeMap["fn"] = nil
+	largeMap["mock"] = "Do not use mocks"
+	largeOpts := []any{largeMap}
+
+	if parsed := parseOptions(largeOpts); parsed.names != nil {
+		t.Fatalf("expected over-cap option list to disable upfront method scan, got %d names", len(parsed.names))
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoRestrictedRstestMethodsRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `rs.spyOn(obj, 'm');`, Options: largeOpts},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    `rs.fn();`,
+				Options: largeOpts,
+				Errors:  disallowed("fn", 1, 4, 6),
+			},
+			{
+				Code:    `rs.mock('./m');`,
+				Options: largeOpts,
+				Errors:  withMessage("Do not use mocks", 1, 4, 8),
+			},
+		},
+	)
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/a.ts", PathKey: "/a.ts"}, `rs.spyOn(obj, 'm');`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+	smallOpts := []any{map[string]any{"fn": nil, "mock": nil}}
+	if listeners := NoRestrictedRstestMethodsRule.Run(ctx, smallOpts); listeners != nil {
+		t.Fatalf("expected small option list without matching method to skip file, got %d listeners", len(listeners))
+	}
+	if listeners := NoRestrictedRstestMethodsRule.Run(ctx, largeOpts); len(listeners) == 0 {
+		t.Fatal("expected large option list (> 8) to bypass per-method pre-filter and keep listener registered")
+	}
 }

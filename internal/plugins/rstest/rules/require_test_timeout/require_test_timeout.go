@@ -42,8 +42,12 @@ var RequireTestTimeoutRule = rule.Rule{
 	Name:   "rstest/require-test-timeout",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
-		runtimeConfig := runtimeConfigTracker{ctx: ctx}
+		if !rstestUtils.MayContainRstestTest(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
+		runtimeConfig := runtimeConfigTracker{ctx: ruleCtx}
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -65,15 +69,15 @@ var RequireTestTimeoutRule = rule.Rule{
 				if runtimeConfig.exemptsAt(node.Pos()) {
 					return
 				}
-				if inheritsSuiteTimeout(ctx, analysis, node) {
+				if inheritsSuiteTimeout(ruleCtx, analysis, node) {
 					return
 				}
-				switch registrationTimeout(ctx, node) {
+				switch registrationTimeout(ruleCtx, node) {
 				case timeoutDeclared, timeoutUnknown:
 					return
 				}
 
-				ctx.ReportNode(node, missingTimeoutMessage)
+				ruleCtx.ReportNode(node, missingTimeoutMessage)
 			},
 		}
 	},

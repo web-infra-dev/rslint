@@ -95,11 +95,15 @@ var NoInstanceofBuiltinsRule = rule.Rule{
 	Name:   "unicorn/no-instanceof-builtins",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "instanceof") {
+			return nil
+		}
 		opts := getOptions(ctx, rawOptions)
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
-				checkBinaryExpression(ctx, node, opts)
+				checkBinaryExpression(ruleCtx, node, opts)
 			},
 		}
 	},

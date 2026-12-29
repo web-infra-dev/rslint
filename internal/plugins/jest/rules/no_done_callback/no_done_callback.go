@@ -62,7 +62,14 @@ var NoDoneCallbackRule = rule.Rule{
 	Name:   "jest/no-done-callback",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
+		if !utils.MayContainJestTest(ctx) && !utils.MayContainJestHook(ctx) {
+			if !rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "each") ||
+				(!utils.MayContainJestDescribe(ctx) && !utils.MayContainJestUtilities(ctx)) {
+				return nil
+			}
+		}
+		ruleCtx := ctx
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
@@ -101,18 +108,18 @@ var NoDoneCallbackRule = rule.Rule{
 				if paramDecl.DotDotDotToken != nil ||
 					nameNode == nil ||
 					nameNode.Kind != ast.KindIdentifier {
-					ctx.ReportNode(argument, buildErrorNoDoneCallbackMessage())
+					ruleCtx.ReportNode(argument, buildErrorNoDoneCallbackMessage())
 					return
 				}
 
 				if ast.IsAsyncFunction(callback) {
-					ctx.ReportNode(argument, buildErrorUseAwaitInsteadOfCallbackMessage())
+					ruleCtx.ReportNode(argument, buildErrorUseAwaitInsteadOfCallbackMessage())
 					return
 				}
 
 				body := callback.Body()
 				if body == nil {
-					ctx.ReportNode(argument, buildErrorNoDoneCallbackMessage())
+					ruleCtx.ReportNode(argument, buildErrorNoDoneCallbackMessage())
 					return
 				}
 
@@ -123,10 +130,10 @@ var NoDoneCallbackRule = rule.Rule{
 				// Skipping trivia via TokenAtOrAfter detects parentheses even
 				// when whitespace, newlines, or comments precede `)`.
 				paramListLoc := callback.FunctionLikeData().Parameters.Loc
-				nextToken, hasNextToken := rslintUtils.TokenAtOrAfter(ctx.SourceFile, paramListLoc.End())
+				nextToken, hasNextToken := rslintUtils.TokenAtOrAfter(ruleCtx.SourceFile, paramListLoc.End())
 				hasParens := hasNextToken && nextToken.Kind == ast.KindCloseParenToken
 
-				bodyStart := scanner.GetTokenPosOfNode(body, ctx.SourceFile, false)
+				bodyStart := scanner.GetTokenPosOfNode(body, ruleCtx.SourceFile, false)
 				bodyEnd := body.End()
 				bodyIsBlock := body.Kind == ast.KindBlock
 				callbackName := nameNode.Text()
@@ -138,7 +145,7 @@ var NoDoneCallbackRule = rule.Rule{
 					))
 				} else {
 					firstParam := params[0]
-					firstParamStart := scanner.GetTokenPosOfNode(firstParam, ctx.SourceFile, false)
+					firstParamStart := scanner.GetTokenPosOfNode(firstParam, ruleCtx.SourceFile, false)
 					fixes = append(fixes, rule.RuleFixReplaceRange(
 						core.NewTextRange(firstParamStart, firstParam.End()),
 						"()",
@@ -165,7 +172,7 @@ var NoDoneCallbackRule = rule.Rule{
 					afterReplacement,
 				))
 
-				ctx.ReportNodeWithSuggestions(
+				ruleCtx.ReportNodeWithSuggestions(
 					argument,
 					buildErrorNoDoneCallbackMessage(),
 					rule.RuleSuggestion{

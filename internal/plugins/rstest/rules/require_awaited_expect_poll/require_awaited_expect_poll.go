@@ -6,8 +6,11 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
+
+var awaitedExpectFactories = []string{"poll", "element"}
 
 func buildNotAwaitedMessage(method string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -20,7 +23,12 @@ var RequireAwaitedExpectPollRule = rule.Rule{
 	Name:   "rstest/require-awaited-expect-poll",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, awaitedExpectFactories...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseExpectCall(node)
@@ -46,7 +54,7 @@ var RequireAwaitedExpectPollRule = rule.Rule{
 				// spells the root differently (`import.meta.rstest.expect`, a
 				// renamed import, a test-context expect). Upstream builds the
 				// same fixed `expect.` prefix from its own template.
-				ctx.ReportNode(accessor, buildNotAwaitedMessage("expect."+string(parsed.Entry)))
+				ruleCtx.ReportNode(accessor, buildNotAwaitedMessage("expect."+string(parsed.Entry)))
 			},
 		}
 	},

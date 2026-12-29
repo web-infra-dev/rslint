@@ -57,7 +57,11 @@ var ValidDescribeCallbackRule = rule.Rule{
 	Name:   "jest/valid-describe-callback",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
+		if !utils.MayContainJestDescribe(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				jestFnCall := analysis.ParseFnCall(node)
@@ -69,9 +73,9 @@ var ValidDescribeCallbackRule = rule.Rule{
 
 				switch len(args) {
 				case 0:
-					ctx.ReportNode(node, buildErrorNameAndCallbackMessage())
+					ruleCtx.ReportNode(node, buildErrorNameAndCallbackMessage())
 				case 1:
-					ctx.ReportNode(args[0], buildErrorNameAndCallbackMessage())
+					ruleCtx.ReportNode(args[0], buildErrorNameAndCallbackMessage())
 				default:
 					callback := ast.SkipParentheses(args[1])
 					if callback == nil {
@@ -81,47 +85,47 @@ var ValidDescribeCallbackRule = rule.Rule{
 					case ast.KindArrowFunction:
 						{
 							if ast.IsAsyncFunction(callback) {
-								ctx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
+								ruleCtx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
 							}
 
 							arrowFn := callback.AsArrowFunction()
 							if !slices.Contains(jestFnCall.Members, "each") && len(arrowFn.Parameters.Nodes) > 0 {
-								ctx.ReportNode(arrowFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
+								ruleCtx.ReportNode(arrowFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
 							}
 
 							body := arrowFn.Body
 							if body != nil {
 								if body.Kind == ast.KindBlock {
 									if ret := findFirstReturnStatement(body.AsBlock().Statements.Nodes); ret != nil {
-										ctx.ReportNode(ret, buildErrorUnexpectedReturnInDescribeMessage())
+										ruleCtx.ReportNode(ret, buildErrorUnexpectedReturnInDescribeMessage())
 									}
 								} else {
 									// Concise arrow body: implicit return value (not a block).
-									ctx.ReportNode(body, buildErrorUnexpectedReturnInDescribeMessage())
+									ruleCtx.ReportNode(body, buildErrorUnexpectedReturnInDescribeMessage())
 								}
 							}
 						}
 					case ast.KindFunctionExpression:
 						{
 							if ast.IsAsyncFunction(callback) {
-								ctx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
+								ruleCtx.ReportNode(callback, buildErrorNoAsyncDescribeCallbackMessage())
 							}
 
 							funcFn := callback.AsFunctionExpression()
 							if !slices.Contains(jestFnCall.Members, "each") && len(funcFn.Parameters.Nodes) > 0 {
-								ctx.ReportNode(funcFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
+								ruleCtx.ReportNode(funcFn.Parameters.Nodes[0], buildErrorUnexpectedDescribeArgumentMessage())
 							}
 
 							body := funcFn.Body
 							if body != nil {
 								returnStatement := findFirstReturnStatement(body.AsBlock().Statements.Nodes)
 								if returnStatement != nil {
-									ctx.ReportNode(returnStatement, buildErrorUnexpectedReturnInDescribeMessage())
+									ruleCtx.ReportNode(returnStatement, buildErrorUnexpectedReturnInDescribeMessage())
 								}
 							}
 						}
 					default:
-						ctx.ReportNode(callback, buildErrorSecondArgumentMustBeFunctionMessage())
+						ruleCtx.ReportNode(callback, buildErrorSecondArgumentMustBeFunctionMessage())
 					}
 				}
 			},

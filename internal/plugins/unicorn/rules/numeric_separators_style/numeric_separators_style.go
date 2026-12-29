@@ -25,9 +25,17 @@ var NumericSeparatorsStyleRule = rule.Rule{
 	Name:   "unicorn/numeric-separators-style",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		formats := parseOptions(options)
+		formats := resolveOptions(ctx, options)
 		source := ctx.SourceFile.Text()
-		allowsSeparators := ctx.LanguageOptions.EffectiveECMAVersion() >= 2021
+		if formats.binary.onlyIfContainsSeparator &&
+			formats.octal.onlyIfContainsSeparator &&
+			formats.hexadecimal.onlyIfContainsSeparator &&
+			formats.decimal.onlyIfContainsSeparator &&
+			strings.IndexByte(source, '_') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		allowsSeparators := ruleCtx.LanguageOptions.EffectiveECMAVersion() >= 2021
 		checkLiteral := func(node *ast.Node, flags ast.TokenFlags) {
 			// The scanner marks legacy octal and leading-zero decimals as invalid.
 			// Inserting separators into those spellings can produce invalid JavaScript.
@@ -38,14 +46,14 @@ var NumericSeparatorsStyleRule = rule.Rule{
 			if format.onlyIfContainsSeparator && flags&ast.TokenFlagsContainsSeparator == 0 {
 				return
 			}
-			start, end := scanner.GetTokenPosOfNode(node, ctx.SourceFile, false), node.End()
+			start, end := scanner.GetTokenPosOfNode(node, ruleCtx.SourceFile, false), node.End()
 			raw := source[start:end]
 			formatted := formatLiteral(raw, format, flags&ast.TokenFlagsWithSpecifier != 0)
 			if formatted == raw {
 				return
 			}
 			span := core.NewTextRange(start, end)
-			ctx.ReportRangeWithDeferredFixes(span, invalidGroupLength, func() []rule.RuleFix {
+			ruleCtx.ReportRangeWithDeferredFixes(span, invalidGroupLength, func() []rule.RuleFix {
 				if !allowsSeparators && strings.Contains(formatted, "_") {
 					return nil
 				}
@@ -72,6 +80,17 @@ type grouping struct {
 
 type numberFormats struct {
 	binary, octal, hexadecimal, decimal grouping
+}
+
+var defaultNumberFormats = parseOptions(nil)
+
+func resolveOptions(ctx rule.RuleContext, options []any) numberFormats {
+	if len(options) == 0 {
+		return defaultNumberFormats
+	}
+	return rule.CachedByOptions(ctx, options, func() numberFormats {
+		return parseOptions(options)
+	})
 }
 
 func parseOptions(options []any) numberFormats {

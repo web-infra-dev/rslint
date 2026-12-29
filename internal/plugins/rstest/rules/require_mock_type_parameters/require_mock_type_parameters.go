@@ -47,8 +47,25 @@ func missingTypeParameterMessage(member string) rule.RuleMessage {
 	}
 }
 
+var mockAndLoaderNames = []string{
+	mockFactory,
+	"importActual",
+	"importMock",
+	"requireActual",
+	"requireMock",
+}
+
 type options struct {
 	CheckImportFunctions bool
+}
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
 }
 
 func parseOptions(rawOptions []any) options {
@@ -68,8 +85,19 @@ func parseOptions(rawOptions []any) options {
 var RequireMockTypeParametersRule = rule.Rule{
 	Name:   "rstest/require-mock-type-parameters",
 	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !rstestUtils.MayContainRstestUtilities(ctx) {
+			return nil
+		}
+		opts := resolveOptions(ctx, rawOptions)
+		if opts.CheckImportFunctions {
+			if !internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, mockAndLoaderNames...) {
+				return nil
+			}
+		} else if !internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, mockFactory) {
+			return nil
+		}
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -88,8 +116,8 @@ var RequireMockTypeParametersRule = rule.Rule{
 					if loader := rstestUtils.ParseRstestPluginManagedCall(node); loader != nil &&
 						moduleLoaders[loader.Member] &&
 						loadsOneModule(call) &&
-						!receiverTakesTheCall(ctx, loader) {
-						ctx.ReportNode(loader.MemberNode, missingTypeParameterMessage(loader.Member))
+						!receiverTakesTheCall(ruleCtx, loader) {
+						ruleCtx.ReportNode(loader.MemberNode, missingTypeParameterMessage(loader.Member))
 						return
 					}
 				}
@@ -98,10 +126,10 @@ var RequireMockTypeParametersRule = rule.Rule{
 				if member == nil || member.Text() != mockFactory {
 					return
 				}
-				if !rstestUtils.IsUtilitiesObject(ctx, receiver) {
+				if !rstestUtils.IsUtilitiesObject(ruleCtx, receiver) {
 					return
 				}
-				ctx.ReportNode(member, missingTypeParameterMessage(mockFactory))
+				ruleCtx.ReportNode(member, missingTypeParameterMessage(mockFactory))
 			},
 		}
 	},

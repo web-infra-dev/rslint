@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func buildGlobalSetTimeoutMessage() rule.RuleMessage {
@@ -73,7 +74,12 @@ var NoConfusingSetTimeoutRule = rule.Rule{
 	Name:   "jest/no-confusing-set-timeout",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
+		if !utils.MayContainJestUtilities(ctx) ||
+			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setTimeout") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		seenJestTimeout := false
 		shouldEmitOrderSetTimeout := false
 
@@ -90,13 +96,13 @@ var NoConfusingSetTimeoutRule = rule.Rule{
 				}
 
 				if !isInGlobalOrModuleScope(node) {
-					ctx.ReportNode(node, buildGlobalSetTimeoutMessage())
+					ruleCtx.ReportNode(node, buildGlobalSetTimeoutMessage())
 				}
 				if shouldEmitOrderSetTimeout {
-					ctx.ReportNode(node, buildOrderSetTimeoutMessage())
+					ruleCtx.ReportNode(node, buildOrderSetTimeoutMessage())
 				}
 				if seenJestTimeout {
-					ctx.ReportNode(node, buildMultipleSetTimeoutsMessage())
+					ruleCtx.ReportNode(node, buildMultipleSetTimeoutsMessage())
 				}
 
 				seenJestTimeout = true
