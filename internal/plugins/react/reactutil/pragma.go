@@ -2,7 +2,6 @@ package reactutil
 
 import (
 	"encoding/json"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -84,11 +83,42 @@ func GetReactCreateClass(settings map[string]interface{}) string {
 	return v
 }
 
-// reactVersionRe captures the leading major[.minor[.patch]] numeric triple of
-// a semver-ish string. Prerelease / build metadata / range qualifiers are
-// ignored — matching eslint-plugin-react's `semver.coerce`-like behavior for
-// the simple comparisons this package performs.
-var reactVersionRe = regexp.MustCompile(`(\d+)(?:\.(\d+))?(?:\.(\d+))?`)
+// parseReactVersionString captures the leading major[.minor[.patch]] numeric
+// triple of a semver-ish string — equivalent to `(\d+)(?:\.(\d+))?(?:\.(\d+))?`
+// without invoking the regexp engine. Prerelease / build metadata / range
+// qualifiers are ignored, matching eslint-plugin-react's `semver.coerce`-like
+// behavior for the simple comparisons this package performs.
+func parseReactVersionString(raw string) ([3]int, bool) {
+	i := 0
+	for i < len(raw) && (raw[i] < '0' || raw[i] > '9') {
+		i++
+	}
+	if i == len(raw) {
+		return [3]int{}, false
+	}
+	parsePart := func() int {
+		start := i
+		for i < len(raw) && raw[i] >= '0' && raw[i] <= '9' {
+			i++
+		}
+		n, err := strconv.Atoi(raw[start:i])
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	var out [3]int
+	out[0] = parsePart()
+	if i+1 < len(raw) && raw[i] == '.' && raw[i+1] >= '0' && raw[i+1] <= '9' {
+		i++
+		out[1] = parsePart()
+		if i+1 < len(raw) && raw[i] == '.' && raw[i+1] >= '0' && raw[i+1] <= '9' {
+			i++
+			out[2] = parsePart()
+		}
+	}
+	return out, true
+}
 
 // ParseReactVersion returns the (major, minor, patch) triple of
 // `settings.react.version`. When version is absent, settings.react.defaultVersion
@@ -163,24 +193,6 @@ func reactVersionSettingString(value any) (string, bool) {
 	}
 }
 
-func parseReactVersionString(raw string) ([3]int, bool) {
-	m := reactVersionRe.FindStringSubmatch(raw)
-	if m == nil {
-		return [3]int{}, false
-	}
-	toInt := func(s string) int {
-		if s == "" {
-			return 0
-		}
-		n, err := strconv.Atoi(s)
-		if err != nil {
-			return 0
-		}
-		return n
-	}
-	return [3]int{toInt(m[1]), toInt(m[2]), toInt(m[3])}, true
-}
-
 // ReactVersionLessThan reports whether `settings.react.version` is strictly
 // less than the given major.minor.patch. See ParseReactVersion for the default
 // when the setting is missing.
@@ -210,20 +222,7 @@ func ReactVersionLessThan(settings map[string]interface{}, major, minor, patch i
 // configured ones. GetReactPragma remains correct for the settings-only
 // lookups upstream performs the same way, such as `getFragmentFromContext`.
 func GetReactPragmaFromContext(ctx rule.RuleContext) string {
-	if ctx.SourceFile != nil {
-		annotation := ctx.SourceFile.GetOrComputeData(jsxPragmaAnnotationKey, jsxAnnotationPragma)
-		if annotation.found {
-			if isJavaScriptIdentifier(annotation.name) {
-				return annotation.name
-			}
-			return DefaultReactPragma
-		}
-	}
-	pragma := GetReactPragma(ctx.Settings)
-	if !isJavaScriptIdentifier(pragma) {
-		return DefaultReactPragma
-	}
-	return pragma
+	return GetReactSettings(ctx).EffectivePragma(ctx)
 }
 
 type jsxPragmaAnnotation struct {

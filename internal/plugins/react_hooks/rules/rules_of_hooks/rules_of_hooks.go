@@ -158,31 +158,16 @@ func isInsideEffectArgument(idNode *ast.Node, additional *esregexp.RegExp) bool 
 	return false
 }
 
-// getAdditionalEffectHooks delegates to the shared settings reader.
-func getAdditionalEffectHooks(settings map[string]interface{}) *esregexp.RegExp {
-	return react_hooksutil.AdditionalHooksFromSettings(settings, "additionalEffectHooks")
-}
-
-// parseAdditionalHooks resolves the additional-effect-hooks regex: the
-// rule-level `additionalHooks` option takes precedence, with
-// `settings['react-hooks'].additionalEffectHooks` as the fallback —
+// resolveAdditionalHooks resolves the additional-effect-hooks regex: the
+// rule-level `additionalHooks` option takes precedence (cached via
+// [rule.CachedByOptions]), with `settings['react-hooks'].additionalEffectHooks`
+// as the fallback (cached per environment via [react_hooksutil.AdditionalHooksFromContext]) —
 // mirroring upstream's create() since facebook/react#37085.
-func parseAdditionalHooks(options []any, settings map[string]interface{}) *esregexp.RegExp {
-	re := getAdditionalEffectHooks(settings)
-	if len(options) == 0 {
-		return re
+func resolveAdditionalHooks(ctx rule.RuleContext, options []any) *esregexp.RegExp {
+	if opt := react_hooksutil.ParseAdditionalHooksOption(ctx, options); opt.Configured {
+		return opt.Regex
 	}
-	optsMap, _ := options[0].(map[string]interface{})
-	// Mirrors upstream's `rawOptions.additionalHooks` truthiness check: a
-	// non-empty rule-level pattern replaces the settings fallback even when
-	// it fails to compile; absent or empty keeps the settings-derived value.
-	if raw, _ := optsMap["additionalHooks"].(string); raw != "" {
-		re = nil
-		if compiled, err := esregexp.Compile(raw, ""); err == nil {
-			re = compiled
-		}
-	}
-	return re
+	return react_hooksutil.AdditionalHooksFromContext(ctx, "additionalEffectHooks")
 }
 
 func sourceMayUseHooks(sourceFile *ast.SourceFile) bool {
@@ -576,7 +561,7 @@ func runRulesOfHooks(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if sourceMayUseEffectEvent(sf) {
 		registry = collectEffectEventBindings(sf)
 		if registry != nil {
-			additionalRe = parseAdditionalHooks(options, ctx.Settings)
+			additionalRe = resolveAdditionalHooks(ctx, options)
 		}
 	}
 	sourceText := sf.Text()

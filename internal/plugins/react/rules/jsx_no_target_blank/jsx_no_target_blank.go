@@ -37,14 +37,16 @@ type options struct {
 	forms                  bool
 }
 
+var defaultOptions = options{
+	allowReferrer:          false,
+	enforceDynamicLinks:    "always",
+	warnOnSpreadAttributes: false,
+	links:                  true,
+	forms:                  false,
+}
+
 func parseOptions(raw []any) options {
-	opts := options{
-		allowReferrer:          false,
-		enforceDynamicLinks:    "always",
-		warnOnSpreadAttributes: false,
-		links:                  true,
-		forms:                  false,
-	}
+	opts := defaultOptions
 	if len(raw) == 0 {
 		return opts
 	}
@@ -59,6 +61,15 @@ func parseOptions(raw []any) options {
 	}
 	opts.forms, _ = m["forms"].(bool)
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
 }
 
 // jsxExpressionInner unwraps a JsxExpression container and transparently
@@ -469,7 +480,17 @@ var JsxNoTargetBlankRule = rule.Rule{
 	Name:   "react/jsx-no-target-blank",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
+		if !opts.links && !opts.forms {
+			return nil
+		}
+		// Under default options (warnOnSpreadAttributes=false), a report
+		// requires a JSX `target` attribute. When warnOnSpreadAttributes=true,
+		// a JSX spread (`...`) can also trigger checking without `target`.
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "target") &&
+			(!opts.warnOnSpreadAttributes || !strings.Contains(ctx.SourceFile.Text(), "...")) {
+			return nil
+		}
 		linkComponents := reactutil.ReadComponentsFromSettings(ctx.Settings, "linkComponents", "linkAttribute", "href", reactutil.DefaultLinkComponents())
 		formComponents := reactutil.ReadComponentsFromSettings(ctx.Settings, "formComponents", "formAttribute", "action", reactutil.DefaultFormComponents())
 

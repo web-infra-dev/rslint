@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -85,9 +86,13 @@ var NoDirectMutationStateRule = rule.Rule{
 	Name:   "react/no-direct-mutation-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
+			return nil
+		}
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
+		wrappers := settings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ctx)
 
 		report := func(node *ast.Node) {

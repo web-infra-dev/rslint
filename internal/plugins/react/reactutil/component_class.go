@@ -187,6 +187,9 @@ func componentJSDoc(host *ast.Node, pos int, sourceFile *ast.SourceFile) (*ast.N
 		return nil, sourceFile
 	}
 	fragment := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/component.ts", PathKey: "/component.ts"}, text[last.Pos():last.End()]+"\nconst component = 0;", core.ScriptKindTS)
+	if fragment == nil || fragment.Statements == nil || len(fragment.Statements.Nodes) == 0 {
+		return nil, sourceFile
+	}
 	docs := fragment.Statements.Nodes[0].JSDoc(fragment)
 	if len(docs) == 0 {
 		return nil, sourceFile

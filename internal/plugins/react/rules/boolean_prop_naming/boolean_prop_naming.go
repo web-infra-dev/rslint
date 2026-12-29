@@ -49,17 +49,28 @@ type ruleOptions struct {
 //     produces a no-op (matching upstream's `config.rule ? ... : null`), but
 //     the schema's `minLength: 1` rejects an explicit "", so that only
 //     happens when a caller bypasses validation.
+var defaultPropTypeNames = map[string]bool{"bool": true}
+
+var defaultRuleOptions = ruleOptions{
+	propTypeNames: defaultPropTypeNames,
+}
+
 func parseOptions(input []any) ruleOptions {
 	opts := ruleOptions{
-		propTypeNames: map[string]bool{"bool": true},
+		propTypeNames: defaultPropTypeNames,
 	}
 	if len(input) == 0 {
 		return opts
 	}
 	optsMap, _ := input[0].(map[string]interface{})
 	opts.rulePattern, _ = optsMap["rule"].(string)
+	if opts.rulePattern != "" {
+		if re, err := esregexp.Compile(opts.rulePattern, ""); err == nil {
+			opts.rule = re
+		}
+	}
 	if names, ok := optsMap["propTypeNames"].([]interface{}); ok {
-		set := map[string]bool{}
+		set := make(map[string]bool, len(names))
 		for _, n := range names {
 			if s, ok := n.(string); ok && s != "" {
 				set[s] = true
@@ -71,6 +82,15 @@ func parseOptions(input []any) ruleOptions {
 	opts.customMessage, _ = optsMap["message"].(string)
 	opts.validateNested, _ = optsMap["validateNested"].(bool)
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, input []any) ruleOptions {
+	if len(input) == 0 {
+		return defaultRuleOptions
+	}
+	return rule.CachedByOptions(ctx, input, func() ruleOptions {
+		return parseOptions(input)
+	})
 }
 
 // templatePlaceholder matches an ESLint-style `{{key}}` placeholder.
@@ -104,26 +124,19 @@ func renderTemplate(tmpl string, data map[string]string) string {
 const resolveDepth = 8
 
 func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
+	opts := getOptions(ctx, options)
 	// Upstream: `const rule = config.rule ? new RegExp(config.rule) : null;`
-	// followed by `if (!rule) return;` in every listener.
-	if opts.rulePattern == "" {
+	// followed by `if (!rule) return;` in every listener. Malformed patterns
+	// also leave `opts.rule == nil`, degrading gracefully to a no-op.
+	if opts.rule == nil {
 		return rule.RuleListeners{}
 	}
-	re, err := esregexp.Compile(opts.rulePattern, "")
-	if err != nil {
-		// Upstream throws (`new RegExp(...)`) on a malformed pattern,
-		// blowing up the whole lint run. We choose to silently degrade so
-		// one bad project config doesn't make rslint unusable. This is a
-		// documented divergence; tests lock the no-op behavior.
-		return rule.RuleListeners{}
-	}
-	opts.rule = re
 
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
-	createClass := reactutil.GetReactCreateClass(ctx.Settings)
-	propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
-	componentWrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+	settings := reactutil.GetReactSettings(ctx)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
+	propWrappers := settings.PropWrappers
+	componentWrappers := settings.ComponentWrappers(pragma)
 	scopes := scopeAnalysis.For(ctx)
 
 	// reportedSet protects against a single PropertySignature / property
@@ -294,12 +307,18 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	ctx.SourceFile.Node.ForEachChild(preWalk)
 
+	// Track the highest remaining depth at which each AST type node and type
+	// alias name has already been validated so cyclic or diamond type graphs
+	// (e.g. `type A = A & A & ... & A`) stay linear instead of blowing up
+	// exponentially in resolveDepth.
+	var typeVisit typeVisitState
+
 	for _, c := range fnComponents {
 		if c.paramType != nil {
-			validateTypeNode(c.paramType, typeAliasMap, opts, report, resolveDepth)
+			validateTypeNode(c.paramType, typeAliasMap, opts, report, resolveDepth, &typeVisit)
 		}
 		if c.fcTypeArg != nil {
-			validateTypeNode(c.fcTypeArg, typeAliasMap, opts, report, resolveDepth)
+			validateTypeNode(c.fcTypeArg, typeAliasMap, opts, report, resolveDepth, &typeVisit)
 		}
 	}
 
@@ -336,7 +355,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 			if pd.Type != nil {
-				validateTypeNode(pd.Type, typeAliasMap, opts, report, resolveDepth)
+				validateTypeNode(pd.Type, typeAliasMap, opts, report, resolveDepth, &typeVisit)
 			}
 		},
 
@@ -497,15 +516,46 @@ func flattenTypeIntoMap(m map[string][]*ast.Node, name string, typeNode *ast.Nod
 	}
 }
 
+type typeVisitState struct {
+	nodes   map[*ast.Node]int
+	aliases map[string]int
+}
+
+func (v *typeVisitState) enterNode(node *ast.Node, depth int) bool {
+	if v.nodes == nil {
+		v.nodes = make(map[*ast.Node]int)
+	}
+	if prev := v.nodes[node]; prev >= depth {
+		return false
+	}
+	v.nodes[node] = depth
+	return true
+}
+
+func (v *typeVisitState) enterAlias(name string, depth int) bool {
+	if v.aliases == nil {
+		v.aliases = make(map[string]int)
+	}
+	if prev := v.aliases[name]; prev >= depth {
+		return false
+	}
+	v.aliases[name] = depth
+	return true
+}
+
 // validateTypeNode resolves `typeNode` to a list of TypeLiteral / Interface
 // member sets and validates each. TypeReferences are looked up in
-// typeAliasMap (one hop per call; the depth budget allows us to follow
-// `type A = B; type B = {x:boolean}` without recursing forever on cycles).
-// Intersection / union / parenthesized wrappers are descended into. Inline
-// TypeLiterals are validated directly. Anything else (primitive keyword,
-// function type, generic with a non-resolvable name) is ignored.
-func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, opts ruleOptions, report func(*ast.Node, string), depth int) {
+// typeAliasMap (one hop per call; the depth budget plus per-node/per-alias
+// visited tracking prevents both infinite recursion and exponential blowups on
+// cyclic or diamond type graphs). Intersection / union / parenthesized
+// wrappers are descended into. Inline TypeLiterals are validated directly.
+// Anything else (primitive keyword, function type, generic with a
+// non-resolvable name) is ignored.
+func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, opts ruleOptions, report func(*ast.Node, string), depth int, visited *typeVisitState) {
 	if typeNode == nil || depth <= 0 {
+		return
+	}
+	if visited != nil && !visited.enterNode(typeNode, depth) {
 		return
 	}
 	switch typeNode.Kind {
@@ -543,8 +593,12 @@ func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, o
 					if name == nil {
 						continue
 					}
-					for _, target := range typeAliasMap[name.AsIdentifier().Text] {
-						validateTypeNode(target, typeAliasMap, opts, report, depth-1)
+					aliasName := name.AsIdentifier().Text
+					if visited != nil && !visited.enterAlias(aliasName, depth-1) {
+						continue
+					}
+					for _, target := range typeAliasMap[aliasName] {
+						validateTypeNode(target, typeAliasMap, opts, report, depth-1, visited)
 					}
 				}
 			}
@@ -555,18 +609,22 @@ func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, o
 		if nameIdent == nil {
 			return
 		}
-		for _, t := range typeAliasMap[nameIdent.AsIdentifier().Text] {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+		aliasName := nameIdent.AsIdentifier().Text
+		if visited != nil && !visited.enterAlias(aliasName, depth-1) {
+			return
+		}
+		for _, t := range typeAliasMap[aliasName] {
+			validateTypeNode(t, typeAliasMap, opts, report, depth-1, visited)
 		}
 	case ast.KindParenthesizedType:
-		validateTypeNode(typeNode.AsParenthesizedTypeNode().Type, typeAliasMap, opts, report, depth-1)
+		validateTypeNode(typeNode.AsParenthesizedTypeNode().Type, typeAliasMap, opts, report, depth-1, visited)
 	case ast.KindIntersectionType:
 		for _, t := range typeNode.AsIntersectionTypeNode().Types.Nodes {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+			validateTypeNode(t, typeAliasMap, opts, report, depth-1, visited)
 		}
 	case ast.KindUnionType:
 		for _, t := range typeNode.AsUnionTypeNode().Types.Nodes {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+			validateTypeNode(t, typeAliasMap, opts, report, depth-1, visited)
 		}
 	}
 }

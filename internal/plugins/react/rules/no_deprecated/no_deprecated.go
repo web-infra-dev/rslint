@@ -300,22 +300,58 @@ var defaultDeprecatedMessages = func() map[string]string {
 	return messages
 }()
 
+// deprecatedAPINames lists every non-lifecycle API identifier whose presence
+// is necessary for PropertyAccessExpression, QualifiedName, ImportDeclaration,
+// or VariableDeclaration to match an entry in buildDeprecated.
+var deprecatedAPINames = []string{
+	"render",
+	"PropTypes",
+	"createClass",
+	"findDOMNode",
+	"unmountComponentAtNode",
+	"hydrate",
+	"DOM",
+	"addons",
+	"renderToString",
+	"renderToStaticMarkup",
+	"renderToNodeStream",
+	"renderComponent",
+	"renderComponentToString",
+	"renderComponentToStaticMarkup",
+	"isValidComponent",
+	"isValidClass",
+	"transferPropsTo",
+	"printDOM",
+	"getMeasurementsSummaryMap",
+}
+
 var NoDeprecatedRule = rule.Rule{
 	Name:   "react/no-deprecated",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasLifecycle := utils.SourceFileMayHaveAnyIdentifier(
+			ctx.SourceFile,
+			"componentWillMount",
+			"componentWillReceiveProps",
+			"componentWillUpdate",
+		)
+		hasDeprecatedAPI := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, deprecatedAPINames...)
+		if !hasLifecycle && !hasDeprecatedAPI {
+			return nil
+		}
+
 		// A `@jsx` annotation in the source wins over
 		// `settings.react.pragma`, matching upstream's
 		// `pragmaUtil.getFromContext`.
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
 		usesDefaultPragma := pragma == reactutil.DefaultReactPragma
 		deprecated := defaultDeprecated
 		if !usesDefaultPragma {
 			deprecated = buildDeprecated(pragma)
 		}
-		reactMajor, reactMinor, reactPatch := 0, 0, 0
-		reactVersionParsed := false
+		reactMajor, reactMinor, reactPatch := settings.Version[0], settings.Version[1], settings.Version[2]
 
 		report := func(node *ast.Node, methodName string, d deprecationInfo) {
 			description := ""
@@ -337,10 +373,6 @@ var NoDeprecatedRule = rule.Rule{
 			d, ok := deprecated[methodName]
 			if !ok {
 				return
-			}
-			if !reactVersionParsed {
-				reactMajor, reactMinor, reactPatch = reactutil.ParseReactVersion(ctx.Settings)
-				reactVersionParsed = true
 			}
 			if !versionAtLeast(reactMajor, reactMinor, reactPatch, d.version) {
 				return
@@ -380,17 +412,19 @@ var NoDeprecatedRule = rule.Rule{
 			}
 		}
 
-		return rule.RuleListeners{
+		listeners := make(rule.RuleListeners, 7)
+
+		if hasDeprecatedAPI {
 			// `React.createClass`, `React.addons.TestUtils`,
 			// `this.transferPropsTo`, `ReactDOM.render`, … Each
 			// PropertyAccessExpression level is checked independently;
 			// `React.DOM.div` ⇒ inner `React.DOM` matches, outer doesn't.
-			ast.KindPropertyAccessExpression: checkMember,
-			ast.KindQualifiedName:            checkMember,
+			listeners[ast.KindPropertyAccessExpression] = checkMember
+			listeners[ast.KindQualifiedName] = checkMember
 
 			// `import { createClass, PropTypes } from 'react'` → check each
 			// named specifier as `<canonical>.<imported-name>`.
-			ast.KindImportDeclaration: func(node *ast.Node) {
+			listeners[ast.KindImportDeclaration] = func(node *ast.Node) {
 				decl := node.AsImportDeclaration()
 				if decl == nil || decl.ModuleSpecifier == nil || decl.ModuleSpecifier.Kind != ast.KindStringLiteral {
 					return
@@ -429,13 +463,13 @@ var NoDeprecatedRule = rule.Rule{
 					}
 					check(elem, canonical+"."+importedNode.AsIdentifier().Text)
 				}
-			},
+			}
 
 			// Destructuring from a React-module call (`require('react')`,
 			// `import('react-dom')`, etc.) or from an identifier whose name is
 			// a module alias (`ReactPerf`). Mirrors upstream's
 			// `VariableDeclarator` branch.
-			ast.KindVariableDeclaration: func(node *ast.Node) {
+			listeners[ast.KindVariableDeclaration] = func(node *ast.Node) {
 				vd := node.AsVariableDeclaration()
 				if vd == nil || vd.Initializer == nil {
 					return
@@ -502,21 +536,23 @@ var NoDeprecatedRule = rule.Rule{
 					}
 					check(keyNode, canonical+"."+keyNode.AsIdentifier().Text)
 				}
-			},
+			}
+		}
 
-			ast.KindClassDeclaration: func(node *ast.Node) {
+		if hasLifecycle {
+			listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
 				if !reactutil.ExtendsReactComponent(node, pragma) {
 					return
 				}
 				checkComponentMembers(node.Members())
-			},
-			ast.KindClassExpression: func(node *ast.Node) {
+			}
+			listeners[ast.KindClassExpression] = func(node *ast.Node) {
 				if !reactutil.ExtendsReactComponent(node, pragma) {
 					return
 				}
 				checkComponentMembers(node.Members())
-			},
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			}
+			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
 				if !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
 					return
 				}
@@ -525,7 +561,9 @@ var NoDeprecatedRule = rule.Rule{
 					return
 				}
 				checkComponentMembers(ol.Properties.Nodes)
-			},
+			}
 		}
+
+		return listeners
 	},
 }

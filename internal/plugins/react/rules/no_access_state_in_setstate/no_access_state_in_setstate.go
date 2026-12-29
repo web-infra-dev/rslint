@@ -303,8 +303,16 @@ var NoAccessStateInSetstateRule = rule.Rule{
 	Name:   "react/no-access-state-in-setstate",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		// Every report path requires both a `this.setState(...)` (or
+		// `this.#setState(...)`) call and a `this.state` / `{ state } = this`
+		// reference in the same file.
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
+			return nil
+		}
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
 
 		// Upstream `no-access-state-in-setstate` calls
 		// `componentUtil.getParentES6Component || getParentES5Component`
@@ -396,7 +404,9 @@ var NoAccessStateInSetstateRule = rule.Rule{
 			},
 
 			ast.KindCallExpression: func(node *ast.Node) {
-				if !isClassComponent(node) {
+				// Without tracked methods, neither propagation nor reporting
+				// can execute — bail before the AST ancestor walk.
+				if len(methods) == 0 {
 					return
 				}
 				call := node.AsCallExpression()
@@ -413,27 +423,28 @@ var NoAccessStateInSetstateRule = rule.Rule{
 				case ast.KindPrivateIdentifier:
 					calleeName = strings.TrimPrefix(call.Expression.AsPrivateIdentifier().Text, "#")
 				}
+				if calleeName == "" || !isClassComponent(node) {
+					return
+				}
 
 				// Propagate tracked methods up one class-body frame: if this
 				// call invokes a tracked method by bare identifier, find the
 				// enclosing MethodDefinition and register it too so later
 				// `this.setState(outerMethod())` reports.
-				if calleeName != "" {
-					// Snapshot length so appends during iteration don't feed
-					// back into the same loop — mirrors upstream's single
-					// forEach pass.
-					n := len(methods)
-					for i := range n {
-						method := methods[i]
-						if method.methodName != calleeName {
-							continue
-						}
-						if enclosing := findEnclosingClassMethod(node.Parent); enclosing != nil {
-							methods = append(methods, methodEntry{
-								methodName: containerKeyName(enclosing, containerClass),
-								node:       method.node,
-							})
-						}
+				// Snapshot length so appends during iteration don't feed
+				// back into the same loop — mirrors upstream's single
+				// forEach pass.
+				n := len(methods)
+				for i := range n {
+					method := methods[i]
+					if method.methodName != calleeName {
+						continue
+					}
+					if enclosing := findEnclosingClassMethod(node.Parent); enclosing != nil {
+						methods = append(methods, methodEntry{
+							methodName: containerKeyName(enclosing, containerClass),
+							node:       method.node,
+						})
 					}
 				}
 
@@ -446,11 +457,9 @@ var NoAccessStateInSetstateRule = rule.Rule{
 					if !isFirstArgumentInSetStateCall(current, node) {
 						continue
 					}
-					if calleeName != "" {
-						for _, method := range methods {
-							if method.methodName == calleeName {
-								report(method.node)
-							}
+					for _, method := range methods {
+						if method.methodName == calleeName {
+							report(method.node)
 						}
 					}
 					return
@@ -458,6 +467,12 @@ var NoAccessStateInSetstateRule = rule.Rule{
 			},
 
 			ast.KindIdentifier: func(node *ast.Node) {
+				// Without tracked state variables, the inner matching loop
+				// would be a no-op — bail before position checks, symbol
+				// resolution, and ancestor walks.
+				if len(vars) == 0 {
+					return
+				}
 				if !isValueOrObjectPosition(node) {
 					return
 				}
@@ -466,15 +481,20 @@ var NoAccessStateInSetstateRule = rule.Rule{
 				// from the same position ESLint sees.
 				start := walkUpBinary(node)
 				useName := node.AsIdentifier().Text
-				// Prefer symbol-identity matching (aligns with ESLint's
-				// block-scope manager); fall back to function-scope + name
-				// when either side lacks a symbol (no TypeChecker, or the
-				// use site doesn't resolve — e.g. undeclared identifier).
-				useSymbol := utils.GetReferenceSymbol(node, ctx.TypeChecker)
+				var useSymbol *ast.Symbol
+				symbolResolved := false
 				var useScope *ast.Node // lazily computed for fallback
 				for current := start; current != nil; current = current.Parent {
 					if !isFirstArgumentInSetStateCall(current, node) {
 						continue
+					}
+					if !symbolResolved {
+						// Prefer symbol-identity matching (aligns with ESLint's
+						// block-scope manager); fall back to function-scope + name
+						// when either side lacks a symbol (no TypeChecker, or the
+						// use site doesn't resolve — e.g. undeclared identifier).
+						useSymbol = utils.GetReferenceSymbol(node, ctx.TypeChecker)
+						symbolResolved = true
 					}
 					for _, v := range vars {
 						var matched bool

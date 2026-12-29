@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -47,5 +48,18 @@ func TestIgnoreCheckMinimatchOptions(t *testing.T) {
 	}
 	if !ignoreCheck(cfg.ignore, "#literal") {
 		t.Error("an exact ignore entry must match even when minimatch treats it as a comment")
+	}
+}
+
+func TestJsxPascalCaseOptionCache(t *testing.T) {
+	t.Parallel()
+	cache := new(rule.OptionCache)
+	opts := []any{map[string]any{"ignore": []any{"Foo_*"}}}
+	ctx1 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	ctx2 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	first := getOptions(ctx1, opts)
+	second := getOptions(ctx2, opts)
+	if len(first.ignore) != 1 || first.ignore[0].matcher != second.ignore[0].matcher {
+		t.Fatal("expected CachedByOptions to reuse compiled ignore matchers across files")
 	}
 }

@@ -122,30 +122,25 @@ func sourceOnlyPragmaBinding(ident *ast.Node, pragma, pragmaLower string, scopes
 	if sourceFile == nil {
 		return false
 	}
-	manager := scopes.Get(scope.Options{
-		CollectReferences: true,
-		ReferenceNames:    map[string]struct{}{ident.AsIdentifier().Text: {}},
-	})
-	for _, reference := range manager.References {
-		if reference.Identifier != ident {
-			continue
-		}
-		var declaration *scope.Variable
-		for i := len(reference.Declarations) - 1; i >= 0; i-- {
-			if reference.Declarations[i] != nil {
-				declaration = reference.Declarations[i]
-				break
-			}
-		}
-		if declaration == nil {
-			return false
-		}
-		if declaration.Kind != scope.DefImport && declaration.Kind != scope.DefVariable {
-			return false
-		}
-		return isDestructuredFromPragmaDeclaration(declaration.DefNode, pragma, pragmaLower)
+	manager := scopes.Declarations()
+	if manager == nil {
+		return false
 	}
-	return false
+	declarations := manager.ResolveValueAt(ident, ident.AsIdentifier().Text)
+	var declaration *scope.Variable
+	for i := len(declarations) - 1; i >= 0; i-- {
+		if declarations[i] != nil {
+			declaration = declarations[i]
+			break
+		}
+	}
+	if declaration == nil {
+		return false
+	}
+	if declaration.Kind != scope.DefImport && declaration.Kind != scope.DefVariable {
+		return false
+	}
+	return isDestructuredFromPragmaDeclaration(declaration.DefNode, pragma, pragmaLower)
 }
 
 // findEnclosingVariableDeclaration walks up from a BindingElement to its

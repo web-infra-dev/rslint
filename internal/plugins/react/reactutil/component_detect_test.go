@@ -158,3 +158,128 @@ func TestIsStatelessReactComponentBranches7_8_13(t *testing.T) {
 		})
 	}
 }
+
+func TestKnownSiblingComponentsMatchesDirectScanAndSharesFileCache(t *testing.T) {
+	t.Parallel()
+	code := `
+		class ClassComp {}
+		const ArrowComp = () => <div />;
+		const WrappedArrow = ((() => <div />) as any);
+		function FuncComp() { return <div />; }
+		const NotArrow = function() { return <div />; };
+
+		const W1 = React.memo(() => <ClassComp />);
+		const W2 = React.memo(() => <ArrowComp />);
+		const W3 = React.memo(() => <WrappedArrow />);
+		const W4 = React.memo(() => <FuncComp />);
+		const W5 = React.memo(() => <NotArrow />);
+		const W6 = React.memo(() => <DeclaredLater />);
+		const W7 = memo(() => <ArrowComp />);
+
+		const DeclaredLater = () => <div />;
+		class ClassCompDup {}
+	`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/siblings.tsx",
+		PathKey:  "/siblings.tsx",
+	}, code, core.ScriptKindTSX)
+
+	fc := rule.NewFileCache()
+	ctx1 := rule.RuleContext{SourceFile: sf}.WithFileCache(fc)
+	ctx2 := rule.RuleContext{SourceFile: sf}.WithFileCache(fc)
+	idx1 := KnownSiblingComponentsFor(ctx1)
+	idx2 := KnownSiblingComponentsFor(ctx2)
+	if idx1 != idx2 {
+		t.Fatal("KnownSiblingComponentsFor did not share index across calls on the same FileCache")
+	}
+	otherIdx := KnownSiblingComponentsFor(rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache()))
+	if otherIdx == idx1 {
+		t.Fatal("KnownSiblingComponentsFor unexpectedly shared index across distinct FileCaches")
+	}
+	if idx1.indexed {
+		t.Fatal("KnownSiblingComponentsFor should index lazily, not on construction")
+	}
+
+	var calls []*ast.Node
+	utils.VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindCallExpression {
+			calls = append(calls, node)
+		}
+		return true
+	})
+	if len(calls) != 7 {
+		t.Fatalf("expected 7 wrapper calls, got %d", len(calls))
+	}
+	want := []bool{true, true, true, false, false, false, false}
+	for i, call := range calls {
+		fn := SkipExpressionWrappers(call.AsCallExpression().Arguments.Nodes[0])
+		direct := WrapperWrapsKnownSiblingComponent(call, fn)
+		indexed := idx1.WrapperWrapsKnownSiblingComponent(call, fn)
+		if direct != want[i] || indexed != direct {
+			t.Fatalf("call #%d: indexed=%v direct=%v want=%v", i+1, indexed, direct, want[i])
+		}
+	}
+	if !idx1.indexed {
+		t.Fatal("expected lazy index to be populated after querying MemberExpression wrappers")
+	}
+
+	// Verify earliest-position semantics for duplicate names and boundary checks.
+	for _, name := range []string{"ClassComp", "ArrowComp", "WrappedArrow", "FuncComp", "NotArrow", "DeclaredLater", "Missing"} {
+		for _, pos := range []int{0, 10, 100, 300, len(code)} {
+			got := idx1.HasComponentNamedBefore(name, pos)
+			ref := SourceHasComponentNamedBefore(sf.AsNode(), name, pos)
+			if got != ref {
+				t.Fatalf("HasComponentNamedBefore(%q, %d) = %v, want %v", name, pos, got, ref)
+			}
+		}
+	}
+}
+
+func TestFunctionReturnsOnlyNullStatementSubtrees(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		code string
+		want bool
+	}{
+		{name: "arrow null expr", code: `const f = () => null;`, want: true},
+		{name: "arrow parenthesized null", code: `const f = () => ((null));`, want: true},
+		{name: "arrow jsx expr", code: `const f = () => <div />;`, want: false},
+		{name: "block empty", code: `function f() {}`, want: false},
+		{name: "block single null return", code: `function f() { return null; }`, want: true},
+		{name: "block bare return and null", code: `function f(x) { if (x) return; return null; }`, want: false},
+		{name: "block iife returning non-null plus outer null", code: `function f() { const v = (() => 123)(); const w = (function() { return <div />; })(); return null; }`, want: true},
+		{name: "block iife returning null only", code: `function f() { (() => { return null; })(); }`, want: false},
+		{name: "block nested function declaration returning jsx plus outer null", code: `function f() { function inner() { return <span />; } return null; }`, want: true},
+		{name: "block if/else both null", code: `function f(x) { if (x) return null; else return (null); }`, want: true},
+		{name: "block if/else mixed", code: `function f(x) { if (x) return <div />; else return null; }`, want: false},
+		{name: "block switch case and default all null", code: `function f(x) { switch (x) { case 1: return null; default: return null; } }`, want: true},
+		{name: "block switch case non-null", code: `function f(x) { switch (x) { case 1: return null; default: return <div />; } }`, want: false},
+		{name: "block try/catch/finally all null", code: `function f() { try { return null; } catch (e) { return null; } finally { return null; } }`, want: true},
+		{name: "block try/catch with non-null finally", code: `function f() { try { return null; } catch (e) { return null; } finally { return 1; } }`, want: false},
+		{name: "block loops and label", code: `function f(xs) { outer: for (const x of xs) { while (x) { do { return null; } while (false); } } for (let i = 0; i < 1; i++) { return null; } for (const k in xs) { return null; } }`, want: true},
+		{name: "block loop with non-null return", code: `function f(xs) { for (const x of xs) { return x; } return null; }`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/null.tsx",
+				PathKey:  "/null.tsx",
+			}, tc.code, core.ScriptKindTSX)
+			var target *ast.Node
+			utils.VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+				if target == nil && (node.Kind == ast.KindFunctionDeclaration || node.Kind == ast.KindArrowFunction) {
+					target = node
+					return false
+				}
+				return true
+			})
+			if target == nil {
+				t.Fatalf("function not found in %q", tc.code)
+			}
+			if got := functionReturnsOnlyNull(target); got != tc.want {
+				t.Fatalf("functionReturnsOnlyNull(%q) = %v, want %v", tc.code, got, tc.want)
+			}
+		})
+	}
+}

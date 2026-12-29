@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_method_set_state.schema.json
@@ -67,6 +68,9 @@ func MakeNoMethodSetStateRule(cfg NoMethodSetStateConfig) rule.Rule {
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if cfg.ShouldBeNoop != nil && cfg.ShouldBeNoop(ctx.Settings) {
 				return rule.RuleListeners{}
+			}
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") {
+				return nil
 			}
 			disallowInFunc := parseDisallowInFunc(options)
 			checkUnsafe := cfg.ShouldCheckUnsafe != nil && cfg.ShouldCheckUnsafe(ctx.Settings)

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // isFunctionLikeExpression mirrors eslint-plugin-react's astUtil.isFunctionLikeExpression:
@@ -184,8 +185,17 @@ var RequireRenderReturnRule = rule.Rule{
 	Name:   "react/require-render-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "render") {
+			return nil
+		}
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
+		hasClassComp := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
+		hasCreateClass := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		if !hasClassComp && !hasCreateClass {
+			return nil
+		}
 
 		report := func(member *ast.Node) {
 			ctx.ReportNode(member, rule.RuleMessage{
@@ -210,18 +220,20 @@ var RequireRenderReturnRule = rule.Rule{
 			report(renders[0])
 		}
 
-		checkClass := func(classNode *ast.Node) {
-			if !reactutil.ExtendsReactComponent(classNode, pragma) {
-				return
+		listeners := make(rule.RuleListeners, 3)
+		if hasClassComp {
+			checkClass := func(classNode *ast.Node) {
+				if !reactutil.ExtendsReactComponent(classNode, pragma) {
+					return
+				}
+				checkComponent(classNode.Members())
 			}
-			checkComponent(classNode.Members())
+			listeners[ast.KindClassDeclaration] = checkClass
+			listeners[ast.KindClassExpression] = checkClass
 		}
 
-		return rule.RuleListeners{
-			ast.KindClassDeclaration: checkClass,
-			ast.KindClassExpression:  checkClass,
-
-			ast.KindCallExpression: func(node *ast.Node) {
+		if hasCreateClass {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !reactutil.IsCreateClassCall(call, pragma, createClass) {
 					return
@@ -234,7 +246,9 @@ var RequireRenderReturnRule = rule.Rule{
 					return
 				}
 				checkComponent(arg.AsObjectLiteralExpression().Properties.Nodes)
-			},
+			}
 		}
+
+		return listeners
 	},
 }

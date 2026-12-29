@@ -12,6 +12,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react_hooks/react_hooksutil"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
@@ -208,31 +209,56 @@ type Options struct {
 	AutoDepsHooks map[string]bool
 }
 
-// parseOptions parses the rule's options object.
-func parseOptions(options []any, settings map[string]interface{}) Options {
-	opts := Options{
-		AdditionalHooks: react_hooksutil.AdditionalHooksFromSettings(settings, "additionalEffectHooks"),
-	}
+type parsedRuleOptions struct {
+	hasAdditionalHooks                              bool
+	additionalHooks                                 *esregexp.RegExp
+	enableDangerousAutofixThisMayCauseInfiniteLoops bool
+	requireExplicitEffectDeps                       bool
+	autoDepsHooks                                   map[string]bool
+}
+
+func getRuleOptions(ctx rule.RuleContext, options []any) parsedRuleOptions {
 	if len(options) == 0 {
-		return opts
+		return parsedRuleOptions{}
 	}
-	optsMap, _ := options[0].(map[string]interface{})
-	opts.EnableDangerousAutofixThisMayCauseInfiniteLoops, _ = optsMap["enableDangerousAutofixThisMayCauseInfiniteLoops"].(bool)
-	opts.RequireExplicitEffectDeps, _ = optsMap["requireExplicitEffectDeps"].(bool)
-	if hooks := utils.ToStringSlice(optsMap["experimental_autoDependenciesHooks"]); len(hooks) > 0 {
-		opts.AutoDepsHooks = make(map[string]bool, len(hooks))
-		for _, h := range hooks {
-			opts.AutoDepsHooks[h] = true
+	return rule.CachedByOptions(ctx, options, func() parsedRuleOptions {
+		var parsed parsedRuleOptions
+		optsMap, _ := options[0].(map[string]interface{})
+		parsed.enableDangerousAutofixThisMayCauseInfiniteLoops, _ = optsMap["enableDangerousAutofixThisMayCauseInfiniteLoops"].(bool)
+		parsed.requireExplicitEffectDeps, _ = optsMap["requireExplicitEffectDeps"].(bool)
+		if hooks := utils.ToStringSlice(optsMap["experimental_autoDependenciesHooks"]); len(hooks) > 0 {
+			parsed.autoDepsHooks = make(map[string]bool, len(hooks))
+			for _, h := range hooks {
+				parsed.autoDepsHooks[h] = true
+			}
 		}
+		if raw, _ := optsMap["additionalHooks"].(string); raw != "" {
+			parsed.hasAdditionalHooks = true
+			if re, err := esregexp.Compile(raw, ""); err == nil {
+				parsed.additionalHooks = re
+			}
+		}
+		return parsed
+	})
+}
+
+// resolveOptions merges cached rule options with settings-level fallback
+// (`settings['react-hooks'].additionalEffectHooks`). Settings stay outside
+// [rule.CachedByOptions] because OptionCache keys solely on rule options.
+func resolveOptions(ctx rule.RuleContext, options []any) Options {
+	parsed := getRuleOptions(ctx, options)
+	opts := Options{
+		EnableDangerousAutofixThisMayCauseInfiniteLoops: parsed.enableDangerousAutofixThisMayCauseInfiniteLoops,
+		RequireExplicitEffectDeps:                       parsed.requireExplicitEffectDeps,
+		AutoDepsHooks:                                   parsed.autoDepsHooks,
 	}
 	// Mirrors upstream's `rawOptions.additionalHooks` truthiness check: a
 	// non-empty rule-level pattern replaces the settings fallback even when
 	// it fails to compile; absent or empty keeps the settings-derived value.
-	if raw, _ := optsMap["additionalHooks"].(string); raw != "" {
-		opts.AdditionalHooks = nil
-		if re, err := esregexp.Compile(raw, ""); err == nil {
-			opts.AdditionalHooks = re
-		}
+	if parsed.hasAdditionalHooks {
+		opts.AdditionalHooks = parsed.additionalHooks
+	} else {
+		opts.AdditionalHooks = react_hooksutil.AdditionalHooksFromContext(ctx, "additionalEffectHooks")
 	}
 	return opts
 }

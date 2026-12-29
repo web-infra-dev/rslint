@@ -52,17 +52,31 @@ type options struct {
 	propNamePattern *minimatch3.Matcher
 }
 
+var (
+	defaultPropNamePattern = minimatch3.New("render*", minimatch3.Options{})
+	defaultOptions         = options{propNamePattern: defaultPropNamePattern}
+)
+
 func parseOptions(raw []any) options {
-	opts := options{propNamePattern: minimatch3.New("render*", minimatch3.Options{})}
 	if len(raw) == 0 {
-		return opts
+		return defaultOptions
 	}
+	opts := defaultOptions
 	optsMap, _ := raw[0].(map[string]interface{})
 	opts.allowAsProps, _ = optsMap["allowAsProps"].(bool)
-	if v, ok := optsMap["propNamePattern"].(string); ok && v != "" {
+	if v, ok := optsMap["propNamePattern"].(string); ok && v != "" && v != "render*" {
 		opts.propNamePattern = minimatch3.New(v, minimatch3.Options{})
 	}
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
 }
 
 // unwrap peels off ParenthesizedExpression and TS-only expression wrappers
@@ -82,14 +96,15 @@ type componentEnv struct {
 	wrappers       []reactutil.ComponentWrapperEntry
 	tc             *checker.Checker
 	scopes         scopeAnalysis.Provider
+	siblings       *reactutil.KnownSiblingComponents
 	componentStack []*ast.Node
 }
 
 // isDetectedComponent is a thin env-aware adapter over
-// reactutil.IsDetectedComponent — see that function's doc for the canonical
-// component-classification semantics.
+// reactutil.IsDetectedComponentWithSiblings — see reactutil.IsDetectedComponent
+// for the canonical component-classification semantics.
 func isDetectedComponent(node *ast.Node, env *componentEnv) bool {
-	return reactutil.IsDetectedComponent(node, env.pragma, env.createClass, env.wrappers, env.tc, env.scopes)
+	return reactutil.IsDetectedComponentWithSiblings(node, env.pragma, env.createClass, env.wrappers, env.tc, env.scopes, env.siblings)
 }
 
 // functionReturnsJSX keeps the checker-aware strict-return query behind the
@@ -562,21 +577,21 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 	Name:   "react/no-unstable-nested-components",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
 		// componentEnv bundles every per-invocation derivative the helpers
 		// below need. Building it once at rule entry avoids both repeated
 		// `ctx.Settings` lookups and the risk of helpers drifting on
 		// pragma / createClass / wrapper / TypeChecker reads.
 		env := &componentEnv{
-			pragma:      reactutil.GetReactPragmaFromContext(ctx),
-			createClass: reactutil.GetReactCreateClass(ctx.Settings),
+			pragma:      pragma,
+			createClass: settings.CreateClass,
+			wrappers:    settings.ComponentWrappers(pragma),
 			tc:          ctx.TypeChecker,
 			scopes:      scopeAnalysis.For(ctx),
+			siblings:    reactutil.KnownSiblingComponentsFor(ctx),
 		}
-		// `settings.componentWrapperFunctions` decides which CallExpression
-		// wrappers count as "creating a component" — defaults to memo +
-		// forwardRef (pragma-qualified and bare), users may add more.
-		env.wrappers = reactutil.GetComponentWrapperFunctions(ctx.Settings, env.pragma)
 
 		// The only possible duplicate is a wrapper CallExpression followed
 		// immediately by its FunctionLike argument at the same position. AST

@@ -3,6 +3,7 @@ package no_find_dom_node
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const noFindDOMNodeMessage = "Do not use findDOMNode. It doesn’t work with function components and is deprecated in StrictMode. See https://reactjs.org/docs/react-dom.html#finddomnode"
@@ -40,6 +41,9 @@ var NoFindDomNodeRule = rule.Rule{
 	Name:   "react/no-find-dom-node",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "findDOMNode") {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := ast.SkipParentheses(node.AsCallExpression().Expression)

@@ -14,11 +14,14 @@
 package react_hooksutil
 
 import (
-	"regexp"
+	"runtime"
 	"strings"
+	"sync"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
@@ -30,50 +33,45 @@ const (
 	CompilerReactFunctionHook      CompilerReactFunctionType = "Hook"
 )
 
-// hookNameTailRegex matches the suffix part of a hook identifier:
-// after the leading `use`, the next character must be uppercase Latin
-// or a digit. Mirrors upstream's `/^use[A-Z0-9]/`.
-var hookNameTailRegex = regexp.MustCompile(`^use[A-Z0-9]`)
-
-// pascalCaseRegex matches identifiers whose first character is an
-// uppercase Latin letter. Mirrors upstream's `/^[A-Z].*/` predicate.
-var pascalCaseRegex = regexp.MustCompile(`^[A-Z]`)
-
-// effectNameRegex mirrors upstream `exhaustive-deps`' `/Effect($|[^a-z])/g`
-// — used to distinguish "effect"-style hooks (lenient about over-specified
-// deps) from "memo"-style hooks (strict).
-var effectNameRegex = regexp.MustCompile(`Effect($|[^a-z])`)
-
 // IsHookName reports whether `s` follows the React hook naming
 // convention: either the bare `use` (the React `use(...)` hook) or
 // `useFoo` / `use1` (`use` followed by uppercase letter or digit).
 func IsHookName(s string) bool {
-	return s == "use" || hookNameTailRegex.MatchString(s)
+	return s == "use" || IsCompilerHookName(s)
 }
 
 // IsCompilerHookName reports whether `s` follows the React Compiler
-// hook-like naming convention. Unlike rules-of-hooks, the compiler lint
-// predicates do not treat the bare `use` identifier as a custom hook name.
+// hook-like naming convention (`/^use[A-Z0-9]/`). Unlike rules-of-hooks,
+// the compiler lint predicates do not treat the bare `use` identifier as a
+// custom hook name.
 func IsCompilerHookName(s string) bool {
-	return hookNameTailRegex.MatchString(s)
+	return len(s) >= 4 && s[0] == 'u' && s[1] == 's' && s[2] == 'e' &&
+		((s[3] >= 'A' && s[3] <= 'Z') || (s[3] >= '0' && s[3] <= '9'))
 }
 
 // IsComponentNameStr reports whether `s` looks like a React component
-// name — PascalCase. Upstream's `isComponentName` is identical.
+// name — PascalCase (`/^[A-Z]/`). Upstream's `isComponentName` is identical.
 func IsComponentNameStr(s string) bool {
-	if s == "" {
-		return false
-	}
-	return pascalCaseRegex.MatchString(s)
+	return len(s) > 0 && s[0] >= 'A' && s[0] <= 'Z'
 }
 
 // IsEffectStyleHookName reports whether the bare hook name (no
 // `React.` prefix) parses as an effect-style hook by the
-// `Effect($|[^a-z])` rule. Used by exhaustive-deps to gate the
+// `/Effect($|[^a-z])/` rule. Used by exhaustive-deps to gate the
 // "extra over-specified deps are okay" exception that effects get
 // but memo / callback don't.
 func IsEffectStyleHookName(name string) bool {
-	return effectNameRegex.MatchString(name)
+	for offset := 0; ; {
+		idx := strings.Index(name[offset:], "Effect")
+		if idx < 0 {
+			return false
+		}
+		end := offset + idx + len("Effect")
+		if end == len(name) || name[end] < 'a' || name[end] > 'z' {
+			return true
+		}
+		offset += idx + 1
+	}
 }
 
 // StripReactNamespace returns the property identifier of a
@@ -871,6 +869,92 @@ func IsInsideComponentOrHook(node *ast.Node) bool {
 		}
 	}
 	return false
+}
+
+type additionalHooksEnvKey struct {
+	env weak.Pointer[rule.RuleEnvironment]
+	key string
+}
+
+type additionalHooksFileKey struct {
+	env *rule.RuleEnvironment
+	key string
+}
+
+type cachedAdditionalHooksRegex struct {
+	re *esregexp.RegExp
+}
+
+var additionalHooksEnvCache sync.Map // additionalHooksEnvKey -> cachedAdditionalHooksRegex
+
+// AdditionalHooksFromContext reads `settings['react-hooks'].<key>` and returns
+// its compiled regex, caching per immutable [rule.RuleEnvironment] (with weak
+// GC cleanup) and per file in [rule.FileCache] without observing Program.
+func AdditionalHooksFromContext(ctx rule.RuleContext, key string) *esregexp.RegExp {
+	if len(ctx.Settings) == 0 {
+		return nil
+	}
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		return rule.CachedByFile(ctx, additionalHooksFileKey{env: env, key: key}, func() *esregexp.RegExp {
+			return cachedAdditionalHooksForEnv(env, key)
+		})
+	}
+	return AdditionalHooksFromSettings(ctx.Settings, key)
+}
+
+func cachedAdditionalHooksForEnv(env *rule.RuleEnvironment, key string) *esregexp.RegExp {
+	envPtr := weak.Make(env)
+	cacheKey := additionalHooksEnvKey{env: envPtr, key: key}
+	if stored, ok := additionalHooksEnvCache.Load(cacheKey); ok {
+		if entry, ok := stored.(cachedAdditionalHooksRegex); ok {
+			return entry.re
+		}
+	}
+	entry := cachedAdditionalHooksRegex{re: AdditionalHooksFromSettings(env.Settings, key)}
+	if stored, loaded := additionalHooksEnvCache.LoadOrStore(cacheKey, entry); loaded {
+		if existing, ok := stored.(cachedAdditionalHooksRegex); ok {
+			return existing.re
+		}
+	}
+	runtime.AddCleanup(env, func(dead additionalHooksEnvKey) {
+		additionalHooksEnvCache.Delete(dead)
+	}, cacheKey)
+	return entry.re
+}
+
+// AdditionalHooksOption holds a compiled `additionalHooks` rule option parsed
+// once per [rule.OptionCache] via [rule.CachedByOptions]. `Configured` tracks
+// whether a non-empty rule-level string was supplied (even if compilation
+// failed, so callers know to override any settings-level fallback).
+type AdditionalHooksOption struct {
+	Configured bool
+	Regex      *esregexp.RegExp
+}
+
+type cachedAdditionalHooksOption struct {
+	option AdditionalHooksOption
+}
+
+// ParseAdditionalHooksOption parses and caches the rule-level `additionalHooks`
+// option from `options[0]["additionalHooks"]` via [rule.CachedByOptions].
+func ParseAdditionalHooksOption(ctx rule.RuleContext, options []any) AdditionalHooksOption {
+	if len(options) == 0 {
+		return AdditionalHooksOption{}
+	}
+	return rule.CachedByOptions(ctx, options, func() cachedAdditionalHooksOption {
+		optsMap, _ := options[0].(map[string]interface{})
+		raw, _ := optsMap["additionalHooks"].(string)
+		if raw == "" {
+			return cachedAdditionalHooksOption{}
+		}
+		var re *esregexp.RegExp
+		if compiled, err := esregexp.Compile(raw, ""); err == nil {
+			re = compiled
+		}
+		return cachedAdditionalHooksOption{
+			option: AdditionalHooksOption{Configured: true, Regex: re},
+		}
+	}).option
 }
 
 // AdditionalHooksFromSettings reads `settings['react-hooks'].<key>`

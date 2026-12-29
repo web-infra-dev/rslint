@@ -35,6 +35,17 @@ type forbidConfig struct {
 	ordered []*forbidEntry
 }
 
+var defaultForbidConfig = parseOptions(nil)
+
+func getOptions(ctx rule.RuleContext, options []any) *forbidConfig {
+	if len(options) == 0 {
+		return defaultForbidConfig
+	}
+	return rule.CachedByOptions(ctx, options, func() *forbidConfig {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) *forbidConfig {
 	cfg := &forbidConfig{byKey: map[string]*forbidEntry{}}
 
@@ -300,7 +311,10 @@ var ForbidComponentPropsRule = rule.Rule{
 	Name:   "react/forbid-component-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		cfg := parseOptions(options)
+		cfg := getOptions(ctx, options)
+		if len(cfg.ordered) == 0 {
+			return nil
+		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
 				parent := reactutil.GetJsxParentElement(node)

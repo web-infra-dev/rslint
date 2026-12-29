@@ -236,3 +236,20 @@ func TestNoUnstableNestedComponentsMultilineGenericNamedDisableDirective(t *test
 		t.Fatalf("expected 0 diagnostics when suppressed by rule-named eslint-disable-next-line, got %d: %+v", len(diags), diags)
 	}
 }
+
+func TestNoUnstableNestedComponentsOptionCache(t *testing.T) {
+	t.Parallel()
+	// Default options must reuse the package-level singleton without recompiling "render*".
+	if got := getOptions(rule.RuleContext{}, nil); got.propNamePattern != defaultPropNamePattern {
+		t.Fatal("expected default options to reuse defaultPropNamePattern singleton")
+	}
+	cache := new(rule.OptionCache)
+	opts := []any{map[string]any{"propNamePattern": "render!(Header)"}}
+	ctx1 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	ctx2 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
+	first := getOptions(ctx1, opts)
+	second := getOptions(ctx2, opts)
+	if first.propNamePattern == nil || first.propNamePattern != second.propNamePattern {
+		t.Fatal("expected CachedByOptions to reuse compiled propNamePattern matcher")
+	}
+}

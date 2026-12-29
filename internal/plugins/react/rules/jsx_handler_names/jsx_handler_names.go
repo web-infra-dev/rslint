@@ -203,11 +203,25 @@ func isPlainMemberAccess(node *ast.Node) bool {
 	return !ast.IsOptionalChain(node)
 }
 
+var defaultOptions = parseOptions(nil)
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var JsxHandlerNamesRule = rule.Rule{
 	Name:   "react/jsx-handler-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := getOptions(ctx, options)
+		if opts.eventHandlerRegex == nil && opts.propEventHandlerRegex == nil {
+			return nil
+		}
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {

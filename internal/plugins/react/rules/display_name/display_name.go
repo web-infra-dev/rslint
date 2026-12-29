@@ -44,16 +44,12 @@ func parseOptions(options []any) Options {
 
 // reactVersionAtLeast reports whether settings.react.version is >= the given
 // major.minor.patch. Uses the same parsing as ReactVersionLessThan.
-func reactVersionAtLeast(settings map[string]interface{}, major, minor, patch int) bool {
-	return !reactutil.ReactVersionLessThan(settings, major, minor, patch)
-}
-
-// supportsNestedMemo reports whether settings.react.version is in the range
+// supportsNestedMemo reports whether the configured React version is in the range
 // `^0.14.10 || ^15.7.0 || >= 16.12.0`. Mirrors upstream's
 // `testReactVersion(context, '^0.14.10 || ^15.7.0 || >= 16.12.0')` gate that
 // suppresses the inner forwardRef-inside-memo report.
-func supportsNestedMemo(settings map[string]interface{}) bool {
-	major, minor, patch := reactutil.ParseReactVersion(settings)
+func supportsNestedMemo(settings *reactutil.ReactSettings) bool {
+	major, minor, patch := settings.Version[0], settings.Version[1], settings.Version[2]
 	// `^0.14.10` — 0.14.x with patch ≥ 10.
 	if major == 0 && minor == 14 && patch >= 10 {
 		return true
@@ -63,7 +59,7 @@ func supportsNestedMemo(settings map[string]interface{}) bool {
 		return true
 	}
 	// `>= 16.12.0`.
-	return reactVersionAtLeast(settings, 16, 12, 0)
+	return !settings.VersionLessThan(16, 12, 0)
 }
 
 // detectedComponent pairs a registered component node with its sort key and
@@ -155,12 +151,9 @@ type nodeWalker struct {
 	// CallExpression, nested-wrapper, and reporting paths.
 	wrapperCalls map[*ast.Node]wrapperCallCacheEntry
 
-	// knownSiblingPositions replaces SourceHasComponentNamedBefore's repeated
-	// full-file scans with one lazy source index. The earliest declaration is
-	// sufficient because the query only asks whether any matching declaration
-	// starts before a wrapper call.
-	knownSiblingPositions map[string]int
-	knownSiblingsIndexed  bool
+	// knownSiblings shares reactutil's per-file component-position index via
+	// rule.CachedByFile across display_name, no_multi_comp, and other rules.
+	knownSiblings *reactutil.KnownSiblingComponents
 }
 
 // addComponent registers `node` in the component registry, deduping on the
@@ -474,16 +467,10 @@ func (w *nodeWalker) wrapperWrapsKnownSiblingComponent(call, fn *ast.Node) bool 
 		return entry.wrapsSibling == boolCacheTrue
 	}
 
-	matched := false
-	callee := reactutil.SkipExpressionWrappers(callExpression.Expression)
-	if callee != nil && callee.Kind == ast.KindPropertyAccessExpression {
-		if tag := reactutil.ReturnedJSXRootTagName(fn); tag != "" {
-			w.indexKnownSiblingComponents()
-			if pos, ok := w.knownSiblingPositions[tag]; ok && pos < call.Pos() {
-				matched = true
-			}
-		}
+	if w.knownSiblings == nil {
+		w.knownSiblings = reactutil.KnownSiblingComponentsFor(w.ctx)
 	}
+	matched := w.knownSiblings.WrapperWrapsKnownSiblingComponent(call, fn)
 	if w.wrapperCalls == nil {
 		w.wrapperCalls = make(map[*ast.Node]wrapperCallCacheEntry)
 	}
@@ -494,46 +481,6 @@ func (w *nodeWalker) wrapperWrapsKnownSiblingComponent(call, fn *ast.Node) bool 
 	}
 	w.wrapperCalls[call] = entry
 	return matched
-}
-
-func (w *nodeWalker) indexKnownSiblingComponents() {
-	if w.knownSiblingsIndexed {
-		return
-	}
-	w.knownSiblingsIndexed = true
-
-	record := func(name *ast.Node, declaration *ast.Node) {
-		if name == nil || name.Kind != ast.KindIdentifier {
-			return
-		}
-		text := name.AsIdentifier().Text
-		pos := declaration.Pos()
-		if previous, ok := w.knownSiblingPositions[text]; !ok || pos < previous {
-			if w.knownSiblingPositions == nil {
-				w.knownSiblingPositions = make(map[string]int)
-			}
-			w.knownSiblingPositions[text] = pos
-		}
-	}
-
-	var visit ast.Visitor
-	visit = func(node *ast.Node) bool {
-		switch node.Kind {
-		case ast.KindClassDeclaration:
-			record(node.Name(), node)
-		case ast.KindVariableDeclaration:
-			declaration := node.AsVariableDeclaration()
-			if declaration.Initializer != nil {
-				initializer := reactutil.SkipExpressionWrappers(declaration.Initializer)
-				if initializer != nil && initializer.Kind == ast.KindArrowFunction {
-					record(declaration.Name(), node)
-				}
-			}
-		}
-		node.ForEachChild(visit)
-		return false
-	}
-	w.ctx.SourceFile.Node.ForEachChild(visit)
 }
 
 // bindingNameForFunctionLike returns the binding-identifier name of the
@@ -1514,16 +1461,17 @@ var DisplayNameRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		createClass := settings.CreateClass
+		wrappers := settings.ComponentWrappers(pragma)
 
 		// upstream: `(config.checkContextObjects || false) &&
 		// testReactVersion(context, '>= 16.3.0')` — the React-version gate
 		// is independent of the option and silently disables it on older
 		// configured versions.
-		checkContextObjects := opts.CheckContextObjects && reactVersionAtLeast(ctx.Settings, 16, 3, 0)
-		nestedMemoSupported := supportsNestedMemo(ctx.Settings)
+		checkContextObjects := opts.CheckContextObjects && !settings.VersionLessThan(16, 3, 0)
+		nestedMemoSupported := supportsNestedMemo(settings)
 
 		w := &nodeWalker{
 			ctx:                 ctx,
@@ -1535,6 +1483,7 @@ var DisplayNameRule = rule.Rule{
 			scopes:              scopeAnalysis.For(ctx),
 			checkContextObjects: checkContextObjects,
 			nestedMemoSupported: nestedMemoSupported,
+			knownSiblings:       reactutil.KnownSiblingComponentsFor(ctx),
 		}
 		return w.listeners()
 	},

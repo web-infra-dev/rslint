@@ -3,6 +3,7 @@ package reactutil
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -703,7 +704,11 @@ func functionReturnsOnlyNull(fn *ast.Node) bool {
 	}
 	sawReturn := false
 	allNull := true
-	var visit ast.Visitor
+	// Only walk statement-bearing subtrees: pure expressions cannot contain a
+	// ReturnStatement belonging to `fn` (any return inside an expression must
+	// sit inside a nested function-like, which is excluded anyway). Abort as
+	// soon as a non-null return is encountered.
+	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		if n == nil {
 			return false
@@ -714,18 +719,72 @@ func functionReturnsOnlyNull(fn *ast.Node) bool {
 			rs := n.AsReturnStatement()
 			if rs.Expression == nil || ast.SkipParentheses(rs.Expression).Kind != ast.KindNullKeyword {
 				allNull = false
+				return true
 			}
 			return false
-		case ast.KindFunctionExpression,
-			ast.KindFunctionDeclaration,
-			ast.KindArrowFunction,
-			ast.KindMethodDeclaration,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor,
-			ast.KindConstructor:
+		case ast.KindBlock:
+			block := n.AsBlock()
+			if block != nil && block.Statements != nil {
+				for _, stmt := range block.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
 			return false
+		case ast.KindIfStatement:
+			stmt := n.AsIfStatement()
+			return visit(stmt.ThenStatement) || visit(stmt.ElseStatement)
+		case ast.KindDoStatement:
+			return visit(n.AsDoStatement().Statement)
+		case ast.KindWhileStatement:
+			return visit(n.AsWhileStatement().Statement)
+		case ast.KindForStatement:
+			return visit(n.AsForStatement().Statement)
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			return visit(n.AsForInOrOfStatement().Statement)
+		case ast.KindSwitchStatement:
+			return visit(n.AsSwitchStatement().CaseBlock)
+		case ast.KindCaseBlock:
+			cb := n.AsCaseBlock()
+			if cb != nil && cb.Clauses != nil {
+				for _, clause := range cb.Clauses.Nodes {
+					if visit(clause) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindCaseClause:
+			cc := n.AsCaseClause()
+			if cc != nil && cc.Statements != nil {
+				for _, stmt := range cc.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindDefaultClause:
+			dc := n.AsDefaultClause()
+			if dc != nil && dc.Statements != nil {
+				for _, stmt := range dc.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindWithStatement:
+			return visit(n.AsWithStatement().Statement)
+		case ast.KindLabeledStatement:
+			return visit(n.AsLabeledStatement().Statement)
+		case ast.KindTryStatement:
+			stmt := n.AsTryStatement()
+			return visit(stmt.TryBlock) || visit(stmt.CatchClause) || visit(stmt.FinallyBlock)
+		case ast.KindCatchClause:
+			return visit(n.AsCatchClause().Block)
 		}
-		n.ForEachChild(visit)
 		return false
 	}
 	visit(body)
@@ -836,6 +895,100 @@ func isPragmaComponentWrapperCall(call, fn *ast.Node, pragma string) bool {
 		return text == "memo" || text == "forwardRef"
 	}
 	return false
+}
+
+// KnownSiblingComponents lazily indexes the earliest declaration start
+// position of every ClassDeclaration and arrow-assigned VariableDeclaration in
+// a SourceFile. Sharing one index per file via [rule.CachedByFile] replaces
+// O(N²) repeated full-AST walks in [SourceHasComponentNamedBefore] /
+// [WrapperWrapsKnownSiblingComponent] with a single O(N) pass shared across
+// all React rules on that file.
+type KnownSiblingComponents struct {
+	sourceFile *ast.SourceFile
+	positions  map[string]int
+	indexed    bool
+}
+
+type knownSiblingComponentsKey struct{}
+
+// KnownSiblingComponentsFor returns the per-file lazy component-position index
+// for ctx, cached in ctx's FileCache. Files that never query sibling component
+// positions pay zero AST-walk cost.
+func KnownSiblingComponentsFor(ctx rule.RuleContext) *KnownSiblingComponents {
+	return rule.CachedByFile(ctx, knownSiblingComponentsKey{}, func() *KnownSiblingComponents {
+		return &KnownSiblingComponents{sourceFile: ctx.SourceFile}
+	})
+}
+
+func (idx *KnownSiblingComponents) ensureIndexed() {
+	if idx.indexed {
+		return
+	}
+	idx.indexed = true
+	if idx.sourceFile == nil {
+		return
+	}
+	record := func(name *ast.Node, declaration *ast.Node) {
+		if name == nil || name.Kind != ast.KindIdentifier {
+			return
+		}
+		text := name.AsIdentifier().Text
+		pos := declaration.Pos()
+		if previous, ok := idx.positions[text]; !ok || pos < previous {
+			if idx.positions == nil {
+				idx.positions = make(map[string]int)
+			}
+			idx.positions[text] = pos
+		}
+	}
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindClassDeclaration:
+			record(node.Name(), node)
+		case ast.KindVariableDeclaration:
+			declaration := node.AsVariableDeclaration()
+			if declaration.Initializer != nil {
+				initializer := SkipExpressionWrappers(declaration.Initializer)
+				if initializer != nil && initializer.Kind == ast.KindArrowFunction {
+					record(declaration.Name(), node)
+				}
+			}
+		}
+		node.ForEachChild(visit)
+		return false
+	}
+	idx.sourceFile.Node.ForEachChild(visit)
+}
+
+// HasComponentNamedBefore reports whether the indexed source file declares a
+// sibling/outer ClassDeclaration or arrow-assigned VariableDeclaration named
+// `name` whose start position precedes `before`, matching
+// [SourceHasComponentNamedBefore] in O(1) after the single lazy pass.
+func (idx *KnownSiblingComponents) HasComponentNamedBefore(name string, before int) bool {
+	if idx == nil || name == "" {
+		return false
+	}
+	idx.ensureIndexed()
+	pos, ok := idx.positions[name]
+	return ok && pos < before
+}
+
+// WrapperWrapsKnownSiblingComponent is the indexed counterpart to
+// [WrapperWrapsKnownSiblingComponent].
+func (idx *KnownSiblingComponents) WrapperWrapsKnownSiblingComponent(call, fn *ast.Node) bool {
+	if idx == nil || call == nil || call.Kind != ast.KindCallExpression {
+		return false
+	}
+	expr := SkipExpressionWrappers(call.AsCallExpression().Expression)
+	if expr == nil || expr.Kind != ast.KindPropertyAccessExpression {
+		return false
+	}
+	tag := ReturnedJSXRootTagName(fn)
+	if tag == "" {
+		return false
+	}
+	return idx.HasComponentNamedBefore(tag, call.Pos())
 }
 
 // SourceHasComponentNamedBefore scans `root`'s subtree for a sibling/outer
@@ -960,6 +1113,20 @@ func IsDetectedComponent(
 	tc *checker.Checker,
 	scopes scopeAnalysis.Provider,
 ) bool {
+	return IsDetectedComponentWithSiblings(node, pragma, createClass, wrappers, tc, scopes, nil)
+}
+
+// IsDetectedComponentWithSiblings mirrors [IsDetectedComponent] and uses the
+// shared [KnownSiblingComponents] index when non-nil instead of rescanning the
+// file for every MemberExpression wrapper call.
+func IsDetectedComponentWithSiblings(
+	node *ast.Node,
+	pragma, createClass string,
+	wrappers []ComponentWrapperEntry,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+	siblings *KnownSiblingComponents,
+) bool {
 	if node == nil {
 		return false
 	}
@@ -996,7 +1163,11 @@ func IsDetectedComponent(
 		if !MatchesAnyComponentWrapperWithChecker(node, inner, wrappers, pragma, tc, scopes) {
 			return false
 		}
-		if WrapperWrapsKnownSiblingComponent(node, inner) {
+		if siblings != nil {
+			if siblings.WrapperWrapsKnownSiblingComponent(node, inner) {
+				return false
+			}
+		} else if WrapperWrapsKnownSiblingComponent(node, inner) {
 			return false
 		}
 		return true

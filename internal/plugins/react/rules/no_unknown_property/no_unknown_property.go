@@ -349,22 +349,52 @@ var reactOnProps = []string{
 	"onPointerUpCapture",
 }
 
-// buildDOMPropertyLookup builds a lowercased-name → canonical-name map for
-// the version-dependent set of recognized DOM property names, used as the
-// case-insensitive fallback in getStandardName. Each version band is immutable;
-// upstream's `names.find(e => e.toLowerCase() === name.toLowerCase())` returns
-// the first match, so entries inserted earlier take precedence (later
-// duplicates are skipped).
+// domPropertiesIgnoreCaseMap pre-indexes domPropertiesIgnoreCase by lowercased
+// ASCII name for O(1) lookup without per-attribute linear scans.
+var domPropertiesIgnoreCaseMap = func() map[string]string {
+	m := make(map[string]string, len(domPropertiesIgnoreCase))
+	for _, canonical := range domPropertiesIgnoreCase {
+		m[ecmascript.StringToLowerCase(canonical)] = canonical
+	}
+	return m
+}()
+
+type domPropertyLookupTable struct {
+	// canonical holds exact-match standard React DOM property names that are
+	// not remapped by domAttributeNames / svgDomAttributeNames, allowing the
+	// common valid-attribute path to succeed in one map lookup with zero
+	// StringToLowerCase allocations.
+	canonical map[string]struct{}
+	// lower maps lowercased attribute names to their first canonical entry.
+	lower map[string]string
+}
+
+// buildDOMPropertyLookup builds exact-match and lowercased-name → canonical
+// lookup tables for the version-dependent set of recognized DOM property names,
+// used in getStandardName. Each version band is immutable; upstream's
+// `names.find(e => e.toLowerCase() === name.toLowerCase())` returns the first
+// match, so entries inserted earlier take precedence (later duplicates are
+// skipped).
 //
 // Older React versions (< 16.1) recognize `allowTransparency`;
 // React >= 16.4 adds pointer-event handlers; React >= 19 adds `precedence`.
-func buildDOMPropertyLookup(version int) map[string]string {
+func buildDOMPropertyLookup(version int) *domPropertyLookupTable {
 	// Upper bound: two full lists + optional extras.
-	m := make(map[string]string, len(domPropertyNamesTwoWords)+len(domPropertyNamesOneWord)+len(reactOnProps)+2)
+	capacity := len(domPropertyNamesTwoWords) + len(domPropertyNamesOneWord) + len(reactOnProps) + 2
+	lower := make(map[string]string, capacity)
+	canonical := make(map[string]struct{}, capacity)
 	add := func(name string) {
 		key := ecmascript.StringToLowerCase(name)
-		if _, ok := m[key]; !ok {
-			m[key] = name
+		if _, ok := lower[key]; !ok {
+			lower[key] = name
+			// Preserve precedence of domAttributeNames / svgDomAttributeNames
+			// (e.g. `rendering-intent` maps to `renderingIntent` before falling
+			// through to the DOM property lists).
+			if _, inDom := domAttributeNames[name]; !inDom {
+				if _, inSvg := svgDomAttributeNames[name]; !inSvg {
+					canonical[name] = struct{}{}
+				}
+			}
 		}
 	}
 	for _, n := range domPropertyNamesTwoWords {
@@ -376,7 +406,7 @@ func buildDOMPropertyLookup(version int) map[string]string {
 	// React < 16.1 still accepts `allowTransparency` (see facebook/react#10823).
 	if version == 0 {
 		add("allowTransparency")
-		return m
+		return &domPropertyLookupTable{canonical: canonical, lower: lower}
 	}
 	// Pointer events arrived in React 16.4.
 	if version >= 2 {
@@ -388,39 +418,70 @@ func buildDOMPropertyLookup(version int) map[string]string {
 			add("precedence")
 		}
 	}
-	return m
+	return &domPropertyLookupTable{canonical: canonical, lower: lower}
 }
 
 var domPropertyLookups [4]struct {
 	once  sync.Once
-	names map[string]string
+	table *domPropertyLookupTable
 }
 
-func preparedDOMPropertyLookup(settings map[string]interface{}) map[string]string {
+func preparedDOMPropertyLookup(settings *reactutil.ReactSettings) *domPropertyLookupTable {
 	version := 0
 	switch {
-	case reactutil.ReactVersionLessThan(settings, 16, 1, 0):
-	case reactutil.ReactVersionLessThan(settings, 16, 4, 0):
+	case settings.VersionLessThan(16, 1, 0):
+	case settings.VersionLessThan(16, 4, 0):
 		version = 1
-	case reactutil.ReactVersionLessThan(settings, 19, 0, 0):
+	case settings.VersionLessThan(19, 0, 0):
 		version = 2
 	default:
 		version = 3
 	}
 	lookup := &domPropertyLookups[version]
-	lookup.once.Do(func() { lookup.names = buildDOMPropertyLookup(version) })
-	return lookup.names
+	lookup.once.Do(func() { lookup.table = buildDOMPropertyLookup(version) })
+	return lookup.table
 }
 
 // normalizeAttributeCase returns the canonical casing for `name` when its
 // lowercased form matches a known case-insensitive entry, otherwise returns
 // `name` unchanged. This lets `charset` / `charSet` / `CHARSET` compare equal.
 func normalizeAttributeCase(name string) string {
-	lower := ecmascript.StringToLowerCase(name)
-	for _, canonical := range domPropertiesIgnoreCase {
-		if ecmascript.StringToLowerCase(canonical) == lower {
-			return canonical
+	// Every entry in domPropertiesIgnoreCase is ASCII, length >= 7, and starts
+	// with one of {c, a, w, m, p} (none of which have non-ASCII uppercase
+	// equivalents in ECMAScript toLowerCase).
+	if len(name) < 7 {
+		return name
+	}
+	switch name[0] {
+	case 'c', 'C', 'a', 'A', 'w', 'W', 'm', 'M', 'p', 'P':
+	default:
+		return name
+	}
+	// Stack-allocated ASCII lowercase lookup keeps common attributes like
+	// `className`, `placeholder`, `aria-label`, and `autoComplete` allocation-free.
+	if len(name) <= 32 {
+		var buf [32]byte
+		allASCII := true
+		for i := range len(name) {
+			b := name[i]
+			if b >= 0x80 {
+				allASCII = false
+				break
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			buf[i] = b
 		}
+		if allASCII {
+			if canonical, ok := domPropertiesIgnoreCaseMap[string(buf[:len(name)])]; ok {
+				return canonical
+			}
+			return name
+		}
+	}
+	if canonical, ok := domPropertiesIgnoreCaseMap[ecmascript.StringToLowerCase(name)]; ok {
+		return canonical
 	}
 	return name
 }
@@ -429,17 +490,25 @@ func normalizeAttributeCase(name string) string {
 // React will accept: starts with `data-`, does not start with `data-xml`
 // (case-insensitive), and does not contain a colon.
 func isValidDataAttribute(name string) bool {
-	lower := ecmascript.StringToLowerCase(name)
-	if !strings.HasPrefix(lower, "data-") {
+	if len(name) < 5 || (name[0] != 'd' && name[0] != 'D') {
+		return false
+	}
+	if (name[1] != 'a' && name[1] != 'A') ||
+		(name[2] != 't' && name[2] != 'T') ||
+		(name[3] != 'a' && name[3] != 'A') ||
+		name[4] != '-' {
 		return false
 	}
 	// `data-xml*` is reserved and rejected by React.
-	if strings.HasPrefix(lower, "data-xml") {
+	if len(name) >= 8 &&
+		(name[5] == 'x' || name[5] == 'X') &&
+		(name[6] == 'm' || name[6] == 'M') &&
+		(name[7] == 'l' || name[7] == 'L') {
 		return false
 	}
 	// Colons split the attribute into a namespace; `data-*` must not contain
 	// one (matches upstream `/^data-[^:]*$/`).
-	return !strings.Contains(name[5:], ":")
+	return strings.IndexByte(name[5:], ':') < 0
 }
 
 // hasUpperCaseCharacter reports whether `name` contains any letter that
@@ -450,16 +519,19 @@ func hasUpperCaseCharacter(name string) bool {
 
 // getStandardName looks up `name` (case-insensitively, after the
 // DOM_ATTRIBUTE_NAMES / SVGDOM_ATTRIBUTE_NAMES direct-maps) in the known React
-// DOM property lookup map. Returns the canonical property name or "" when no
+// DOM property lookup table. Returns the canonical property name or "" when no
 // close match exists.
-func getStandardName(name string, domPropertyLookup map[string]string) string {
+func getStandardName(name string, domPropertyLookup *domPropertyLookupTable) string {
+	if _, ok := domPropertyLookup.canonical[name]; ok {
+		return name
+	}
 	if v, ok := domAttributeNames[name]; ok {
 		return v
 	}
 	if v, ok := svgDomAttributeNames[name]; ok {
 		return v
 	}
-	if v, ok := domPropertyLookup[ecmascript.StringToLowerCase(name)]; ok {
+	if v, ok := domPropertyLookup.lower[ecmascript.StringToLowerCase(name)]; ok {
 		return v
 	}
 	return ""
@@ -559,18 +631,6 @@ func hasIsAttribute(parent *ast.Node) bool {
 	return false
 }
 
-// isValidHTMLTagInJSX reports whether the JsxAttribute's parent element is an
-// HTML/DOM tag that should be subject to attribute validation — i.e. the tag
-// name matches the lowercase-no-hyphen convention AND the element does not
-// carry an `is="..."` attribute (which would make it a customized built-in).
-func isValidHTMLTagInJSX(parent *ast.Node) bool {
-	tagName := getJsxTagLocalName(reactutil.GetJsxTagName(parent))
-	if !matchesTagConvention(tagName) {
-		return false
-	}
-	return !hasIsAttribute(parent)
-}
-
 type parsedOptions struct {
 	ignore               map[string]bool
 	requireDataLowercase bool
@@ -606,7 +666,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	requireDataLowercase := opts.requireDataLowercase
 	// Keep ctx.Settings outside CachedByOptions because options cache keys
 	// solely on rule options, not settings.
-	domPropertyLookup := preparedDOMPropertyLookup(ctx.Settings)
+	domPropertyLookup := preparedDOMPropertyLookup(reactutil.GetReactSettings(ctx))
 
 	return rule.RuleListeners{
 		ast.KindJsxAttribute: func(node *ast.Node) {
@@ -652,7 +712,7 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if tagName == "fbt" || tagName == "fbs" {
 				return
 			}
-			if !isValidHTMLTagInJSX(parent) {
+			if !matchesTagConvention(tagName) || hasIsAttribute(parent) {
 				return
 			}
 

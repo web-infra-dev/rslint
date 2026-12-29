@@ -67,12 +67,33 @@ func getPropertyAccessName(node *ast.Node) string {
 	return nameNode.AsIdentifier().Text
 }
 
+var defaultRuleOptions = ruleOptions{forbid: defaultForbid}
+
+func getOptions(ctx rule.RuleContext, input []any) ruleOptions {
+	if len(input) == 0 {
+		return defaultRuleOptions
+	}
+	return rule.CachedByOptions(ctx, input, func() ruleOptions {
+		return parseOptions(input)
+	})
+}
+
 var ForbidPropTypesRule = rule.Rule{
 	Name:   "react/forbid-prop-types",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+		opts := getOptions(ctx, options)
+		if len(opts.forbid) == 0 {
+			return nil
+		}
+		hasRelevantProp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") ||
+			(opts.checkContextTypes && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "contextTypes")) ||
+			(opts.checkChildContextTypes && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "childContextTypes"))
+		hasShape := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "shape")
+		if !hasRelevantProp && !hasShape {
+			return nil
+		}
+		propWrappers := reactutil.GetReactSettings(ctx).PropWrappers
 
 		// Per-file import tracking. Mirrors upstream's three module-state
 		// variables verbatim — see the upstream `ImportDeclaration` handler
@@ -82,68 +103,58 @@ var ForbidPropTypesRule = rule.Rule{
 		isForeignPropTypesPackage := false
 
 		// Scope-aware Identifier resolution map: scope-node → name →
-		// ObjectLiteralExpression initializer. Mirrors upstream's
-		// `variableUtil.findVariableByName`, which walks the surrounding
-		// scope chain via ESLint's scope manager and returns the
-		// variable's `defs[0].node.init` (the FIRST declaration's
-		// initializer — NOT the last assigned value). So:
-		//   1. We pre-scan the file for every VariableDeclaration whose
-		//      initializer is an object literal (TS / paren wrappers
-		//      stripped) and bind it under its enclosing function-like /
-		//      class-static-block / source-file scope (via
-		//      `utils.FindEnclosingScope`).
-		//   2. Same-scope re-declaration: first-write-wins (match
-		//      upstream's `defs[0]` — first definition seen by the scope
-		//      manager).
-		//   3. Plain reassignments (`x = {...}` without `var`/`let`/
-		//      `const`) are NOT tracked — upstream's lookup ignores them
-		//      because they don't create new defs.
-		//   4. At lookup time, we walk from the referencing identifier's
-		//      enclosing scope upward — the closest binding wins, matching
-		//      ESLint's `scope.upper` chain.
-		scopeBindings := map[*ast.Node]map[string]*ast.Node{}
-
-		var preWalk ast.Visitor
-		preWalk = func(n *ast.Node) bool {
-			if n == nil {
-				return false
+		// ObjectLiteralExpression initializer. Populated lazily on the first
+		// Identifier propTypes reference so files with inline object literals
+		// (or no propTypes identifiers) skip the full-file AST walk.
+		var scopeBindings map[*ast.Node]map[string]*ast.Node
+		ensureScopeBindings := func() {
+			if scopeBindings != nil {
+				return
 			}
-			if n.Kind == ast.KindVariableDeclaration {
-				vd := n.AsVariableDeclaration()
-				if vd != nil && vd.Initializer != nil {
-					nameNode := vd.Name()
-					if nameNode != nil && nameNode.Kind == ast.KindIdentifier {
-						init := reactutil.SkipExpressionWrappers(vd.Initializer)
-						if init.Kind == ast.KindObjectLiteralExpression {
-							scope := utils.FindEnclosingScope(n)
-							if scope == nil {
-								scope = ctx.SourceFile.AsNode()
-							}
-							inner, ok := scopeBindings[scope]
-							if !ok {
-								inner = map[string]*ast.Node{}
-								scopeBindings[scope] = inner
-							}
-							// First-write-wins: matches upstream's
-							// `defs[0]` semantics. Subsequent `var x =
-							// {...}` redeclarations within the same
-							// scope are ignored.
-							name := nameNode.AsIdentifier().Text
-							if _, exists := inner[name]; !exists {
-								inner[name] = init
+			scopeBindings = map[*ast.Node]map[string]*ast.Node{}
+			var preWalk ast.Visitor
+			preWalk = func(n *ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				if n.Kind == ast.KindVariableDeclaration {
+					vd := n.AsVariableDeclaration()
+					if vd != nil && vd.Initializer != nil {
+						nameNode := vd.Name()
+						if nameNode != nil && nameNode.Kind == ast.KindIdentifier {
+							init := reactutil.SkipExpressionWrappers(vd.Initializer)
+							if init.Kind == ast.KindObjectLiteralExpression {
+								scope := utils.FindEnclosingScope(n)
+								if scope == nil {
+									scope = ctx.SourceFile.AsNode()
+								}
+								inner, ok := scopeBindings[scope]
+								if !ok {
+									inner = map[string]*ast.Node{}
+									scopeBindings[scope] = inner
+								}
+								// First-write-wins: matches upstream's
+								// `defs[0]` semantics. Subsequent `var x =
+								// {...}` redeclarations within the same
+								// scope are ignored.
+								name := nameNode.AsIdentifier().Text
+								if _, exists := inner[name]; !exists {
+									inner[name] = init
+								}
 							}
 						}
 					}
 				}
+				n.ForEachChild(preWalk)
+				return false
 			}
-			n.ForEachChild(preWalk)
-			return false
+			ctx.SourceFile.Node.ForEachChild(preWalk)
 		}
-		ctx.SourceFile.Node.ForEachChild(preWalk)
 
 		// resolveIdentifier walks the scope chain from `ident` upward and
 		// returns the closest object-literal binding for `name`, or nil.
 		resolveIdentifier := func(ident *ast.Node, name string) *ast.Node {
+			ensureScopeBindings()
 			scope := utils.FindEnclosingScope(ident)
 			for scope != nil {
 				if inner, ok := scopeBindings[scope]; ok {
@@ -416,7 +427,7 @@ var ForbidPropTypesRule = rule.Rule{
 			}
 		}
 
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			// Track package bindings. Mirrors upstream's three branches:
 			//   - source === 'prop-types' → propTypesPackageName = first
 			//     specifier's local name
@@ -453,11 +464,13 @@ var ForbidPropTypesRule = rule.Rule{
 					}
 				}
 			},
+		}
 
+		if hasRelevantProp {
 			// Class fields: `static propTypes = {...}`,
 			// `static contextTypes = {...}`, etc. Mirrors upstream's
 			// `'ClassProperty, PropertyDefinition'` listener.
-			ast.KindPropertyDeclaration: func(node *ast.Node) {
+			listeners[ast.KindPropertyDeclaration] = func(node *ast.Node) {
 				pd := node.AsPropertyDeclaration()
 				if pd == nil {
 					return
@@ -473,7 +486,7 @@ var ForbidPropTypesRule = rule.Rule{
 				if pd.Initializer != nil {
 					checkNode(pd.Initializer)
 				}
-			},
+			}
 
 			// Assignment / mutation of `<expr>.propTypes` etc. Mirrors
 			// upstream's `MemberExpression` listener: fires on every
@@ -489,7 +502,7 @@ var ForbidPropTypesRule = rule.Rule{
 			// cases rarely trigger real reports because checkNode falls
 			// through on most non-ObjectLiteral right-hand sides; the
 			// broad gate is what byte-for-byte alignment requires.
-			ast.KindBinaryExpression: func(node *ast.Node) {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
 				if bin == nil {
 					return
@@ -503,12 +516,12 @@ var ForbidPropTypesRule = rule.Rule{
 					return
 				}
 				checkNode(bin.Right)
-			},
+			}
 
 			// Class methods and getters with body returning the propTypes
 			// object: `static propTypes() { return ... }` or
 			// `static get propTypes() { return ... }`.
-			ast.KindMethodDeclaration: func(node *ast.Node) {
+			listeners[ast.KindMethodDeclaration] = func(node *ast.Node) {
 				md := node.AsMethodDeclaration()
 				if md == nil || md.Name() == nil {
 					return
@@ -518,8 +531,8 @@ var ForbidPropTypesRule = rule.Rule{
 					return
 				}
 				handleMethodLikeReturn(name, md.Body)
-			},
-			ast.KindGetAccessor: func(node *ast.Node) {
+			}
+			listeners[ast.KindGetAccessor] = func(node *ast.Node) {
 				ga := node.AsGetAccessorDeclaration()
 				if ga == nil || ga.Name() == nil {
 					return
@@ -529,15 +542,50 @@ var ForbidPropTypesRule = rule.Rule{
 					return
 				}
 				handleMethodLikeReturn(name, ga.Body)
-			},
+			}
 
+			// `createReactClass({propTypes: {...}, ...})` — fires on every
+			// ObjectLiteralExpression. Mirrors upstream's ObjectExpression
+			// listener: for each property, check if the key is propTypes /
+			// contextTypes / childContextTypes (gated) AND the value is a
+			// nested ObjectLiteral. CallExpression-wrapped values (e.g.
+			// `propTypes: forbidExtraProps({...})`) are NOT recursed into,
+			// matching upstream — see PropertyDeclaration / BinaryExpression
+			// listeners for those forms.
+			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
+				obj := node.AsObjectLiteralExpression()
+				if obj == nil || obj.Properties == nil {
+					return
+				}
+				for _, prop := range obj.Properties.Nodes {
+					if prop.Kind != ast.KindPropertyAssignment {
+						continue
+					}
+					pa := prop.AsPropertyAssignment()
+					keyNode := pa.Name()
+					if keyNode == nil {
+						continue
+					}
+					keyName, ok := utils.GetStaticPropertyName(keyNode)
+					if !ok || !isRelevantName(keyName) {
+						continue
+					}
+					value := reactutil.SkipExpressionWrappers(pa.Initializer)
+					if value != nil && value.Kind == ast.KindObjectLiteralExpression {
+						checkProperties(value.AsObjectLiteralExpression().Properties.Nodes)
+					}
+				}
+			}
+		}
+
+		if hasShape {
 			// CallExpression: `PropTypes.shape({...})` or
 			// `shape({...})` — recurse into the argument's properties.
 			// Mirrors upstream's CallExpression listener literally,
 			// including the gate that returns early when the callee is a
 			// MemberExpression NOT receiving from a propTypes package and
 			// NOT named `propTypes` itself.
-			ast.KindCallExpression: func(node *ast.Node) {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if call == nil {
 					return
@@ -581,41 +629,10 @@ var ForbidPropTypesRule = rule.Rule{
 					return
 				}
 				checkProperties(arg0.AsObjectLiteralExpression().Properties.Nodes)
-			},
-
-			// `createReactClass({propTypes: {...}, ...})` — fires on every
-			// ObjectLiteralExpression. Mirrors upstream's ObjectExpression
-			// listener: for each property, check if the key is propTypes /
-			// contextTypes / childContextTypes (gated) AND the value is a
-			// nested ObjectLiteral. CallExpression-wrapped values (e.g.
-			// `propTypes: forbidExtraProps({...})`) are NOT recursed into,
-			// matching upstream — see PropertyDeclaration / BinaryExpression
-			// listeners for those forms.
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				obj := node.AsObjectLiteralExpression()
-				if obj == nil || obj.Properties == nil {
-					return
-				}
-				for _, prop := range obj.Properties.Nodes {
-					if prop.Kind != ast.KindPropertyAssignment {
-						continue
-					}
-					pa := prop.AsPropertyAssignment()
-					keyNode := pa.Name()
-					if keyNode == nil {
-						continue
-					}
-					keyName, ok := utils.GetStaticPropertyName(keyNode)
-					if !ok || !isRelevantName(keyName) {
-						continue
-					}
-					value := reactutil.SkipExpressionWrappers(pa.Initializer)
-					if value != nil && value.Kind == ast.KindObjectLiteralExpression {
-						checkProperties(value.AsObjectLiteralExpression().Properties.Nodes)
-					}
-				}
-			},
+			}
 		}
+
+		return listeners
 	},
 }
 
