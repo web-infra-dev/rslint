@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -429,5 +431,278 @@ func BenchmarkNoDuplicateTypeConstituentsLargeLiteralUnion(b *testing.B) {
 		if count != 0 {
 			b.Fatalf("expected 0 diagnostics, got %d", count)
 		}
+	}
+}
+
+func TestHashTypeAstNodeParityAndLargeStructuralUnion(t *testing.T) {
+	// Every pair of equivalent type AST nodes accepted by isSameTypeAstNode
+	// must yield the exact same hashTypeAstNode digest.
+	code := `
+type Pair0 = ({ a: 1; readonly b?: string; m<T extends string = 'x'>(x: T, ...rest: number[]): void; [k: string]: unknown; (x: number): boolean; new <U>(u: U): U }) | { a: 1; readonly b?: string; m<T extends string = 'x'>(x: T, ...rest: number[]): void; [k: string]: unknown; (x: number): boolean; new <U>(u: U): U };
+type Pair1 = ((new <T>(x: T) => T)) | (new <T>(x: T) => T);
+type Pair2 = ((abstract new (x: number) => object)) | (abstract new (x: number) => object);
+type Pair3 = (T extends U ? [a: string, b?: number, ...c: boolean[]] : readonly (keyof A.B<infer R>)[]) | (T extends U ? [a: string, b?: number, ...c: boolean[]] : readonly (keyof A.B<infer R>)[]);
+type Pair4 = ({ +readonly [K in keyof T as string]-?: T[K] }) | { +readonly [K in keyof T as string]-?: T[K] };
+type Pair5 = (import('mod').Foo<string>) | import('mod').Foo<string>;
+type Pair6 = (typeof import('mod').Bar) | typeof import('mod').Bar;
+type Pair7 = (typeof fn<number>) | typeof fn<number>;
+type Pair8 = ((x: unknown) => asserts x is string) | ((x: unknown) => asserts x is string);
+type Pair9 = (` + "`a${string}b${1n}c`" + `) | ` + "`a${string}b${1n}c`" + `;
+type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any | unknown | symbol | bigint | object | this) | (-1 | -2n | true | false | null | undefined | void | never | any | unknown | symbol | bigint | object | this);
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/hash_parity.ts",
+		PathKey:  "/hash_parity.ts",
+	}, code, core.ScriptKindTS)
+	if len(sf.Diagnostics()) != 0 {
+		t.Fatalf("unexpected parse diagnostics in hash parity fixture: %d", len(sf.Diagnostics()))
+	}
+
+	checked := 0
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindTypeAliasDeclaration {
+			continue
+		}
+		aliasType := stmt.AsTypeAliasDeclaration().Type
+		if aliasType.Kind != ast.KindUnionType {
+			t.Fatalf("%s parsed as %v, want KindUnionType", stmt.Name().Text(), aliasType.Kind)
+		}
+		union := aliasType.AsUnionTypeNode()
+		if union == nil || len(union.Types.Nodes) != 2 {
+			continue
+		}
+		left, right := union.Types.Nodes[0], union.Types.Nodes[1]
+		if !isSameTypeAstNode(sf, left, right) {
+			t.Fatalf("expected %s constituents to match via isSameTypeAstNode", stmt.Name().Text())
+		}
+		memo := make(map[*ast.Node]uint64)
+		hl, hr := hashTypeAstNode(sf, left, nil), hashTypeAstNode(sf, right, nil)
+		if hl != hr {
+			t.Fatalf("%s: direct hashTypeAstNode mismatch: %d != %d", stmt.Name().Text(), hl, hr)
+		}
+		ml, mr := hashTypeAstNode(sf, left, memo), hashTypeAstNode(sf, right, memo)
+		if ml != hl || mr != hr {
+			t.Fatalf("%s: memoized hashTypeAstNode mismatch: (%d,%d) != (%d,%d)", stmt.Name().Text(), ml, mr, hl, hr)
+		}
+		checked++
+	}
+	if checked != 11 {
+		t.Fatalf("expected 11 parity pairs checked, got %d", checked)
+	}
+
+	// Verify memo short-circuiting: pre-seeding a child node's digest in memo
+	// must be observed by its parent without re-hashing the child subtree.
+	sentinelSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/memo_sentinel.ts",
+		PathKey:  "/memo_sentinel.ts",
+	}, "type S = { child: { leaf: number } };\n", core.ScriptKindTS)
+	rootLiteral := sentinelSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type
+	childProp := rootLiteral.AsTypeLiteralNode().Members.Nodes[0]
+	childLiteral := childProp.AsPropertySignatureDeclaration().Type
+	baseHash := hashTypeAstNode(sentinelSF, rootLiteral, nil)
+	seededMemo := map[*ast.Node]uint64{childLiteral: 0xdeadbeefcafebabe}
+	if seededHash := hashTypeAstNode(sentinelSF, rootLiteral, seededMemo); seededHash == baseHash {
+		t.Fatal("expected hashTypeAstNode to short-circuit on memoized child entry")
+	}
+
+	// File without '|' or '&' returns nil listeners immediately.
+	plainSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "export type Foo = { a: string; b: number };\n", core.ScriptKindTS)
+	if listeners := NoDuplicateTypeConstituentsRule.Run(rule.RuleContext{SourceFile: plainSF}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners for file without union/intersection operators, got %d", len(listeners))
+	}
+
+	// Verify structuralDedupState directly:
+	// - 1-2 candidates of the same kind compare directly via isSameTypeAstNode
+	//   with 0 hashing and 0 hash-map allocations;
+	// - 3rd candidate promotes to hash buckets backed by fileHashMemo;
+	// - spilling a promoted inline slot when another AST kind arrives preserves
+	//   the promoted hash buckets for subsequent candidates of the first kind.
+	kindTestSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dedup_state.ts",
+		PathKey:  "/dedup_state.ts",
+	}, "type T = { a: 1 } | { a: 2 } | { a: 3 } | (() => void) | { a: 1 };\n", core.ScriptKindTS)
+	kindUnion := kindTestSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type.AsUnionTypeNode()
+	var unitMemo map[*ast.Node]uint64
+	dedup := structuralDedupState{fileHashMemo: &unitMemo}
+	nodes := kindUnion.Types.Nodes
+	// 1st TypeLiteral
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[0], nodes[0].Kind); dup != nil || hashed {
+		t.Fatalf("1st TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[0], nodes[0].Kind, h, hashed)
+	}
+	// 2nd distinct TypeLiteral: direct isSameTypeAstNode check, still no hashing
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[1], nodes[1].Kind); dup != nil || hashed {
+		t.Fatalf("2nd distinct TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[1], nodes[1].Kind, h, hashed)
+	}
+	if dedup.byHash != nil || unitMemo != nil {
+		t.Fatal("expected zero hashing and nil hash map for 2 distinct TypeLiterals")
+	}
+	// 3rd TypeLiteral: promotes inline slot to hash buckets
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[2], nodes[2].Kind); dup != nil || !hashed {
+		t.Fatalf("3rd TypeLiteral should promote and hash: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[2], nodes[2].Kind, h, hashed)
+	}
+	if dedup.byHash == nil || unitMemo == nil {
+		t.Fatal("expected hash map and file memo to be populated on 3rd TypeLiteral")
+	}
+	// FunctionType arrives after inline TypeLiteral was promoted: spills to byKind
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[3], nodes[3].Kind); dup != nil || hashed {
+		t.Fatalf("1st FunctionType unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[3], nodes[3].Kind, h, hashed)
+	}
+	// 4th TypeLiteral duplicates 1st TypeLiteral after spill
+	if dup, _, hashed := dedup.findDuplicate(kindTestSF, nodes[4], nodes[4].Kind); dup != nodes[0] || !hashed {
+		t.Fatalf("duplicate TypeLiteral after spill should match 1st: dup=%v hashed=%v", dup, hashed)
+	}
+
+	// Build flat 400-member union, depth-128 nested nullable union, depth-128
+	// 2-branch `{ error: string } | { data: ... }` union, and depth-128
+	// 3-branch `{ a: string } | { b: number } | { data: ... }` union.
+	var sb strings.Builder
+	sb.WriteString("export type BigStruct =\n")
+	for i := range 400 {
+		if i > 0 {
+			sb.WriteString(" | ")
+		}
+		fmt.Fprintf(&sb, "{ f%d: number }", i)
+	}
+	uniqueCode := sb.String() + ";\n"
+	dupCode := sb.String() + " | { f0: number };\n"
+
+	buildNestedUnion := func(prefix, leaf string, depth int) string {
+		var b strings.Builder
+		b.WriteString("export type Nested = ")
+		for range depth {
+			b.WriteString(prefix)
+		}
+		b.WriteString(leaf)
+		for range depth {
+			b.WriteString(" }")
+		}
+		b.WriteString(";\n")
+		return b.String()
+	}
+
+	const nestedDepth = 128
+	nestedNullableUnique := buildNestedUnion("null | { child: ", "number", nestedDepth)
+	nestedNullableDup := buildNestedUnion("null | { child: ", "null | { leaf: number } | { leaf: number }", nestedDepth)
+	nested2BranchUnique := buildNestedUnion("{ error: string } | { data: ", "string", nestedDepth)
+	nested2BranchDup := buildNestedUnion("{ error: string } | { data: ", "{ a: number } | { a: number }", nestedDepth)
+	nested3BranchUnique := buildNestedUnion("{ a: string } | { b: number } | { data: ", "string", nestedDepth)
+	nested3BranchDup := buildNestedUnion("{ a: string } | { b: number } | { data: ", "{ a: number } | { b: string } | { a: number }", nestedDepth)
+
+	countAstNodes := func(root *ast.Node) int {
+		n := 0
+		var walk ast.Visitor
+		walk = func(node *ast.Node) bool {
+			n++
+			return node.ForEachChild(walk)
+		}
+		walk(root)
+		return n
+	}
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	for _, tc := range []struct {
+		name         string
+		code         string
+		wantDiags    int
+		expectNoMemo bool
+		expectLinear bool
+	}{
+		{name: "unique", code: uniqueCode, wantDiags: 0, expectLinear: true},
+		{name: "duplicate", code: dupCode, wantDiags: 1, expectLinear: true},
+		{name: "nested_nullable_unique", code: nestedNullableUnique, wantDiags: 0, expectNoMemo: true},
+		{name: "nested_nullable_duplicate", code: nestedNullableDup, wantDiags: 1, expectNoMemo: true},
+		{name: "nested_2branch_unique", code: nested2BranchUnique, wantDiags: 0, expectNoMemo: true},
+		{name: "nested_2branch_duplicate", code: nested2BranchDup, wantDiags: 1, expectNoMemo: true},
+		{name: "nested_3branch_unique", code: nested3BranchUnique, wantDiags: 0, expectLinear: true},
+		{name: "nested_3branch_duplicate", code: nested3BranchDup, wantDiags: 1, expectLinear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, testSF, err := helper.CreateTestProgram(tc.code, "struct-"+tc.name+".ts", "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diagnostics []rule.RuleDiagnostic
+			var fileHashMemo map[*ast.Node]uint64
+			nestedReuseChecks := 0
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: lintprogram.NewFromCompiler(prog),
+				File:    testSF.FileName().AsString(),
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     NoDuplicateTypeConstituentsRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							listeners := buildListenersWithHashMemo(ctx, true, true, &fileHashMemo)
+							if tc.name != "nested_3branch_unique" {
+								return listeners
+							}
+							origUnion := listeners[ast.KindUnionType]
+							unionsSeen := 0
+							listeners[ast.KindUnionType] = func(node *ast.Node) {
+								unionsSeen++
+								if unionsSeen == 1 {
+									origUnion(node)
+									return
+								}
+								// After the outermost union hashes the full nested
+								// subtree into fileHashMemo, replace each inner
+								// constituent's memo entry with a sentinel digest
+								// and assert it survives the nested visit unchanged
+								// (proving cached hashes are reused rather than
+								// recomputed, overwritten, or cleared).
+								members := node.AsUnionTypeNode().Types.Nodes
+								sentinels := make([]uint64, len(members))
+								for i, m := range members {
+									origHash, ok := fileHashMemo[m]
+									if !ok {
+										t.Fatalf("nested union %d member %d missing from shared fileHashMemo", unionsSeen, i)
+									}
+									sentinels[i] = origHash ^ 0x5555555555555555
+									fileHashMemo[m] = sentinels[i]
+								}
+								origUnion(node)
+								for i, m := range members {
+									if got, ok := fileHashMemo[m]; !ok || got != sentinels[i] {
+										t.Fatalf("nested union %d member %d memo sentinel was not preserved: ok=%v got=%x want=%x", unionsSeen, i, ok, got, sentinels[i])
+									}
+								}
+								nestedReuseChecks++
+							}
+							return listeners
+						},
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) != tc.wantDiags {
+				t.Fatalf("%s: got %d diagnostics, want %d", tc.name, len(diagnostics), tc.wantDiags)
+			}
+			if tc.name == "nested_3branch_unique" && nestedReuseChecks != nestedDepth-1 {
+				t.Fatalf("nested_3branch_unique: checked memo reuse on %d nested unions, want %d", nestedReuseChecks, nestedDepth-1)
+			}
+			if tc.expectNoMemo && fileHashMemo != nil {
+				t.Fatalf("%s: expected 0 hash visits (nil fileHashMemo), got %d memoized nodes", tc.name, len(fileHashMemo))
+			}
+			if tc.expectLinear {
+				totalNodes := countAstNodes(testSF.AsNode())
+				if len(fileHashMemo) == 0 || len(fileHashMemo) > totalNodes {
+					t.Fatalf("%s: expected 0 < memoized nodes (%d) <= total AST nodes (%d)", tc.name, len(fileHashMemo), totalNodes)
+				}
+			}
+		})
 	}
 }

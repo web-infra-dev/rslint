@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -57,26 +59,42 @@ type StrBox = Box;
 				{MessageId: "unnecessaryTypeParameter", Line: 3, Column: 19},
 			},
 		},
-		// Merged declarations (class + interface) still sort by context.
+		// Merged declarations (class + interface) still partition by context
+		// across repeated usages (verifying memoized (symbol, inTypeContext)).
 		{
 			Code: `
 class Merged<T = number> {}
 interface Merged<T = string> {}
-type AsType = Merged<string>;
-class AsValue extends Merged<number> {}
+type AsType1 = Merged<string>;
+type AsType2 = Merged<string>;
+class AsValue1 extends Merged<number> {}
+class AsValue2 extends Merged<number> {}
 `,
 			Output: []string{`
 class Merged<T = number> {}
 interface Merged<T = string> {}
-type AsType = Merged;
-class AsValue extends Merged {}
+type AsType1 = Merged;
+type AsType2 = Merged;
+class AsValue1 extends Merged {}
+class AsValue2 extends Merged {}
 `},
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unnecessaryTypeParameter", Line: 4, Column: 22},
-				{MessageId: "unnecessaryTypeParameter", Line: 5, Column: 30},
+				{MessageId: "unnecessaryTypeParameter", Line: 4, Column: 23},
+				{MessageId: "unnecessaryTypeParameter", Line: 5, Column: 23},
+				{MessageId: "unnecessaryTypeParameter", Line: 6, Column: 31},
+				{MessageId: "unnecessaryTypeParameter", Line: 7, Column: 31},
 			},
 		},
 	})
+
+	// Files with no '<' skip listener registration immediately.
+	plainSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_angle.ts",
+		PathKey:  "/no_angle.ts",
+	}, "export const value = fn(1, 2);\n", core.ScriptKindTS)
+	if listeners := NoUnnecessaryTypeArgumentsRule.Run(rule.RuleContext{SourceFile: plainSF}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners when source contains no '<', got %d", len(listeners))
+	}
 }
 
 func BenchmarkNoUnnecessaryTypeArguments(b *testing.B) {

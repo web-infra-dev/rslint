@@ -390,7 +390,7 @@ func TestNoRestrictedSyntaxIdentGuardPreFilter(t *testing.T) {
 		":matches(callExpression[callee.name='helper'], WithStatement[object.name='missing'])",
 	} {
 		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/none.js", PathKey: "/none.js"}, "helper();", core.ScriptKindJS)
-		if wouldProject(sf, cachedRulePlan([]any{sel})) {
+		if wouldProject(sf, buildRulePlan([]any{sel})) {
 			t.Fatalf("unreachable branch triggered projection for %s", sel)
 		}
 	}
@@ -398,7 +398,7 @@ func TestNoRestrictedSyntaxIdentGuardPreFilter(t *testing.T) {
 		for _, name := range []string{"helper", "eval"} {
 			code := "/** @type {eval} */ const x = /** @type {eval} */ (" + name + "());"
 			sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/cast.js", PathKey: "/cast.js"}, code, core.ScriptKindJS)
-			if wouldProject(sf, cachedRulePlan([]any{sel})) != (name == "eval") {
+			if wouldProject(sf, buildRulePlan([]any{sel})) != (name == "eval") {
 				t.Fatalf("expected %s to see only the authored expression in %s", sel, code)
 			}
 		}
@@ -413,7 +413,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 }`, core.ScriptKindTS)
 	ctx := rule.RuleContext{SourceFile: coldSF}
 
-	if wouldProject(coldSF, cachedRulePlan([]any{"Identifier[name='only']"})) {
+	if wouldProject(coldSF, buildRulePlan([]any{"Identifier[name='only']"})) {
 		t.Fatal("readonly must not satisfy the identifier only")
 	}
 
@@ -422,7 +422,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"MemberExpression[object.name='console'][property.name='log']",
 		"CallExpression:matches([callee.name='execScript'], [callee.name='setImmediate'])",
 	}
-	plan := cachedRulePlan(lazyOpts)
+	plan := buildRulePlan(lazyOpts)
 	if wouldProject(coldSF, plan) {
 		t.Fatal("expected identifier filter to reject substring decoys evaluate/medieval/_eval/eval2")
 	}
@@ -439,11 +439,11 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	for i := range manyCallees {
 		manyCallees[i] = fmt.Sprintf("CallExpression[callee.name='blocked%d']", i)
 	}
-	plan65 := cachedRulePlan(manyCallees[:65])
+	plan65 := buildRulePlan(manyCallees[:65])
 	if wouldProject(markerAndCallsSF, plan65) {
 		t.Fatal("expected 65 absent banned callees to remain guarded and skip ESTree build")
 	}
-	plan300 := cachedRulePlan(manyCallees)
+	plan300 := buildRulePlan(manyCallees)
 	if wouldProject(markerAndCallsSF, plan300) {
 		t.Fatal("expected 300 absent banned callees to remain guarded and skip ESTree build")
 	}
@@ -481,7 +481,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		"comma_65":        comma65Opts,
 		"matches_65":      matches65Opts,
 	} {
-		casePlan := cachedRulePlan(caseOpts)
+		casePlan := buildRulePlan(caseOpts)
 		if wouldProject(markerAndCallsSF, casePlan) {
 			t.Fatalf("%s: expected selector plan to stay guarded and skip ESTree build", name)
 		}
@@ -506,7 +506,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 	for i := range 16 {
 		sixteenCallees[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
 	}
-	if wouldProject(largeNoCallsSF, cachedRulePlan(sixteenCallees)) {
+	if wouldProject(largeNoCallsSF, buildRulePlan(sixteenCallees)) {
 		t.Fatal("literal triggered projection")
 	}
 
@@ -519,7 +519,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		FileName: "/recovered_call.ts",
 		PathKey:  "/recovered_call.ts",
 	}, `123foo();`, core.ScriptKindTS)
-	fooCallPlan := cachedRulePlan([]any{"CallExpression[callee.name='foo']"})
+	fooCallPlan := buildRulePlan([]any{"CallExpression[callee.name='foo']"})
 	if !wouldProject(recoveredCallSF, fooCallPlan) {
 		t.Fatal("expected numeric-prefixed recovery input 123foo(); to match CallExpression foo guard")
 	}
@@ -527,7 +527,7 @@ function evaluate(medieval: number, _eval: number, eval2: number) {
 		FileName: "/recovered_decl.ts",
 		PathKey:  "/recovered_decl.ts",
 	}, `const x = 123foo();`, core.ScriptKindTS)
-	fooIdentPlan := cachedRulePlan([]any{"Identifier[name='foo']"})
+	fooIdentPlan := buildRulePlan([]any{"Identifier[name='foo']"})
 	if !wouldProject(recoveredDeclSF, fooIdentPlan) {
 		t.Fatal("expected numeric-prefixed recovery input const x = 123foo(); to match eager Identifier foo guard")
 	}
@@ -750,7 +750,7 @@ func TestNoRestrictedSyntaxProjectionTiming(t *testing.T) {
 		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/early.js", PathKey: "/early.js"}, tc.source+"other(0);", core.ScriptKindJS)
 		var current *ast.Node
 		projections := 0
-		listeners := cachedRulePlan(tc.options).listeners(sf, func() {
+		listeners := buildRulePlan(tc.options).listeners(sf, func() {
 			projections++
 			if current == nil && tc.trigger != ast.KindUnknown || current != nil && current.Kind != tc.trigger {
 				t.Fatalf("%v projected at the wrong node", tc.options)
@@ -844,14 +844,15 @@ func BenchmarkNoRestrictedSyntax_LargeStringDataModule(b *testing.B) {
 	for i := range 16 {
 		opts[i] = fmt.Sprintf("CallExpression[callee.name='restrictedCallee%d']", i)
 	}
-	_ = cachedRulePlan(opts)
+	optionCache := new(rule.OptionCache)
 
 	b.Run("no_calls", func(b *testing.B) {
 		sf := tsparser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/data_module.ts",
 			PathKey:  "/data_module.ts",
 		}, `export const data = "`+payload+`";`, core.ScriptKindTS)
-		ctx := rule.RuleContext{SourceFile: sf}
+		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&rule.FileCache{Options: optionCache})
+		_ = NoRestrictedSyntaxRule.Run(ctx, opts)
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -866,7 +867,8 @@ func BenchmarkNoRestrictedSyntax_LargeStringDataModule(b *testing.B) {
 			FileName: "/data_module_call.ts",
 			PathKey:  "/data_module_call.ts",
 		}, `export const data = helper("`+payload+`");`, core.ScriptKindTS)
-		ctx := rule.RuleContext{SourceFile: sf}
+		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&rule.FileCache{Options: optionCache})
+		_ = NoRestrictedSyntaxRule.Run(ctx, opts)
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -898,7 +900,8 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 		"CallExpression[callee.name='eval']",
 		"MemberExpression[object.name='console'][property.name='log']",
 	}
-	_ = cachedRulePlan(pureOpts)
+	optionCache := new(rule.OptionCache)
+	_ = getRulePlan((rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: optionCache}), pureOpts)
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -906,7 +909,7 @@ func BenchmarkNoRestrictedSyntax_ColdSourceFile(b *testing.B) {
 	for b.Loop() {
 		sf := coldFiles[idx&(poolSize-1)]
 		idx++
-		ctx := rule.RuleContext{SourceFile: sf}
+		ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&rule.FileCache{Options: optionCache})
 		listeners := NoRestrictedSyntaxRule.Run(ctx, pureOpts)
 		dispatchListenersForTest(sf, listeners)
 	}

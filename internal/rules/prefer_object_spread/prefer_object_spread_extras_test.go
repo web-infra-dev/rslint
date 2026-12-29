@@ -5,7 +5,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -1089,5 +1091,84 @@ const copy = Object[(undefined)?.m ?? 'assign']({}, source);
 				t.Errorf("fixed = (%q, applied=%v), want (%q, applied=true)", fixed, applied, tc.wantFixed)
 			}
 		})
+	}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestPreferObjectSpreadSkipsLazyInlineGlobals(t *testing.T) {
+	runCode := func(code string, loader *countingInlineGlobalsLoader) (listeners rule.RuleListeners, reports int) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/lazy.ts",
+			PathKey:  "/lazy.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+		}).WithReporter(PreferObjectSpreadRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		listeners = PreferObjectSpreadRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			return listeners, reports
+		}
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if fn, ok := listeners[node.Kind]; ok {
+				fn(node)
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		return listeners, reports
+	}
+
+	plainLoader := &countingInlineGlobalsLoader{}
+	if listeners, reports := runCode("/* header */\nconst merged = merge({}, src);\n", plainLoader); listeners != nil || reports != 0 {
+		t.Fatalf("plain file: got (listeners=%d, reports=%d), want (nil, 0)", len(listeners), reports)
+	}
+	if plainLoader.calls != 0 {
+		t.Fatalf("plain file: LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	}
+
+	// Unrelated Object.* calls must not wake inline /* global */ parsing.
+	keysLoader := &countingInlineGlobalsLoader{}
+	if _, reports := runCode("/* global APP */\nObject.keys(APP);\nObject.keys({});\n", keysLoader); reports != 0 {
+		t.Fatalf("Object.keys: got %d reports, want 0", reports)
+	}
+	if keysLoader.calls != 0 {
+		t.Fatalf("Object.keys: LoadInlineGlobals called %d times, want 0", keysLoader.calls)
+	}
+
+	// Real Object.assign calls still consult inline /* global Object */ overrides.
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Object": rule.GlobalAccessOff},
+	}
+	if _, reports := runCode("/* global Object: off */\nObject.assign({}, src);\n", offLoader); reports != 0 {
+		t.Fatalf("Object: off: got %d reports, want 0", reports)
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("Object: off: LoadInlineGlobals called %d times, want 1", offLoader.calls)
+	}
+
+	onLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Object": rule.GlobalAccessReadonly},
+	}
+	if _, reports := runCode("/* global Object */\nObject.assign({}, src);\n", onLoader); reports != 1 {
+		t.Fatalf("Object: on: got %d reports, want 1", reports)
+	}
+	if onLoader.calls != 1 {
+		t.Fatalf("Object: on: LoadInlineGlobals called %d times, want 1", onLoader.calls)
 	}
 }

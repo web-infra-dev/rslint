@@ -10,6 +10,10 @@ var PreferForOfRule = rule.CreateRule(rule.Rule{
 	Name:   "prefer-for-of",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindForStatement: func(node *ast.Node) {
 				forStmt := node.AsForStatement()
@@ -77,10 +81,10 @@ var PreferForOfRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				arrayText := utils.TrimmedNodeText(ctx.SourceFile, arrayExpression)
+				arrayText := utils.TrimmedNodeText(ruleCtx.SourceFile, arrayExpression)
 
-				if isIndexOnlyUsedWithArray(ctx, body, sym, arrayText) {
-					ctx.ReportNode(node, rule.RuleMessage{
+				if isIndexOnlyUsedWithArray(ruleCtx, body, indexName, sym, arrayText) {
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "preferForOf",
 						Description: "Expected a `for-of` loop instead of a `for` loop with this simple iteration.",
 					})
@@ -223,33 +227,30 @@ func isIncrement(node *ast.Node, name string) bool {
 // references it even though it also declares a property. A `var` redeclaration
 // of the index is the one declaration name that still matters, so it is checked
 // separately.
-func isIndexOnlyUsedWithArray(ctx rule.RuleContext, body *ast.Node, indexSym *ast.Symbol, arrayText string) bool {
-	result := true
-	var walk func(n *ast.Node)
-	walk = func(n *ast.Node) {
-		if n == nil || !result {
-			return
+func isIndexOnlyUsedWithArray(ctx rule.RuleContext, body *ast.Node, indexName string, indexSym *ast.Symbol, arrayText string) bool {
+	var visit ast.Visitor
+	visit = func(n *ast.Node) bool {
+		if n == nil {
+			return false
 		}
 		if n.Kind == ast.KindIdentifier {
+			if n.AsIdentifier().Text != indexName {
+				return false
+			}
 			if ctx.Refs.Resolve(n) == indexSym {
 				// This identifier references the index variable.
 				// It must be used as arr[i] with matching array text and not as assignee.
 				if !isValidIndexUsage(ctx, n, arrayText) {
-					result = false
-					return
+					return true
 				}
 			} else if isIndexRedeclarationWrite(n, indexSym) {
-				result = false
-				return
+				return true
 			}
-		}
-		n.ForEachChild(func(child *ast.Node) bool {
-			walk(child)
 			return false
-		})
+		}
+		return n.ForEachChild(visit)
 	}
-	walk(body)
-	return result
+	return !visit(body)
 }
 
 // isIndexRedeclarationWrite checks if an identifier declares the index variable

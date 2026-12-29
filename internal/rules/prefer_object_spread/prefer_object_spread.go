@@ -796,12 +796,23 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 	}
 }
 
+var preferObjectSpreadCandidateGlobals = [...]string{
+	"Object",
+	"globalThis",
+	"window",
+	"self",
+	"global",
+}
+
 // https://eslint.org/docs/latest/rules/prefer-object-spread
 var PreferObjectSpreadRule = rule.Rule{
 	Name:   "prefer-object-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Object", "globalThis", "window", "self", "global") {
+		// Pure text pre-filter only: defer ctx.Globals.Access to actual
+		// Object.assign calls so unrelated Object.* calls never wake inline
+		// /* global */ comment parsing.
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, preferObjectSpreadCandidateGlobals[:]...) {
 			return nil
 		}
 		return buildListeners(ctx)

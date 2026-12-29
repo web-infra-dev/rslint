@@ -171,21 +171,22 @@ type checker struct {
 
 func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.RuleListeners {
 	return func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := resolveOptions(ctx, rawOptions, variant)
 		if ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
+		opts := resolveOptions(ctx, rawOptions, variant)
+		ruleCtx := ctx
 
 		c := checker{
-			sourceFile:                          ctx.SourceFile,
+			sourceFile:                          ruleCtx.SourceFile,
 			includeDefaultTypeScriptTypeGlobals: variant.includeDefaultTypeScriptTypeGlobals,
 			typeImportUsesOwnSpecifier:          variant.typeImportUsesOwnSpecifier,
 			reportEnumShadow:                    variant.reportEnumShadow,
 		}
 
 		filename := ""
-		if ctx.SourceFile.AsNode() != nil {
-			filename = ctx.SourceFile.FileName().AsString()
+		if ruleCtx.SourceFile.AsNode() != nil {
+			filename = ruleCtx.SourceFile.FileName().AsString()
 		}
 		isDeclFile := strings.HasSuffix(filename, ".d.ts") ||
 			strings.HasSuffix(filename, ".d.cts") ||
@@ -193,7 +194,7 @@ func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.Rule
 
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				manager := scopeAnalysis.Declarations(ctx)
+				manager := scopeAnalysis.Declarations(ruleCtx)
 				// Walk scopes top-down and check each variable. The global scope is
 				// included so that `builtinGlobals: true` can flag a module-level
 				// declaration shadowing an ECMAScript global (ESLint's module scope
@@ -209,7 +210,7 @@ func runWithVariant(variant ruleVariant) func(rule.RuleContext, []any) rule.Rule
 							isDeclFile && v.DeclareModifier {
 							continue
 						}
-						c.checkVariable(ctx, s, v, opts)
+						c.checkVariable(ruleCtx, s, v, opts)
 					}
 				}
 			},

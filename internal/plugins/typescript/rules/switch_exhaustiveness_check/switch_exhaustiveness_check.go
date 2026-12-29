@@ -127,10 +127,13 @@ type missingCase struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if ctx.TypeChecker == nil {
-		return rule.RuleListeners{}
+	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "switch") {
+		return nil
 	}
+	return buildListeners(ctx, options)
+}
 
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	parsed := parseOptions(ctx, options)
 	opts := parsed.opts
 	commentPattern := parsed.commentPattern

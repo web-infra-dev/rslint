@@ -210,228 +210,261 @@ func canSkipNonPromiseReturnType(
 	return false
 }
 
+type compiledOptions struct {
+	opts                   PromiseFunctionAsyncOptions
+	allAllowedPromiseNames *utils.Set[string]
+}
+
+var defaultCompiledOptions = buildCompiledOptions(nil)
+
+func buildCompiledOptions(options []any) compiledOptions {
+	opts := parseOptions(options)
+	names := utils.NewSetWithSizeHint[string](len(opts.AllowedPromiseNames) + 1)
+	names.Add("Promise")
+	for _, name := range opts.AllowedPromiseNames {
+		names.Add(name)
+	}
+	return compiledOptions{
+		opts:                   opts,
+		allAllowedPromiseNames: names,
+	}
+}
+
+func getOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
+		return buildCompiledOptions(options)
+	})
+}
+
 var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 	Name:             "promise-function-async",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		allAllowedPromiseNames := utils.NewSetWithSizeHint[string](len(opts.AllowedPromiseNames))
-		allAllowedPromiseNames.Add("Promise")
-		for _, name := range opts.AllowedPromiseNames {
-			allAllowedPromiseNames.Add(name)
+		compiled := getOptions(ctx, options)
+		opts := compiled.opts
+		if !opts.CheckArrowFunctions && !opts.CheckFunctionDeclarations && !opts.CheckFunctionExpressions && !opts.CheckMethodDeclarations {
+			return nil
 		}
-
-		var containsAllTypesByNameRec func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool)
-		containsAllTypesByNameRec = func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool) {
-			if utils.IsTypeFlagSet(t, checker.TypeFlagsAnyOrUnknown) {
-				return false, false
-			}
-
-			if utils.IsTypeFlagSet(t, checker.TypeFlagsObject) && checker.Type_objectFlags(t)&checker.ObjectFlagsReference != 0 {
-				t = t.Target()
-			}
-
-			symbol := checker.Type_symbol(t)
-			if symbol != nil && allAllowedPromiseNames.Has(symbol.Name()) {
-				return true, false
-			}
-
-			if *states != nil {
-				switch (*states)[t] {
-				case visitActive:
-					return false, true
-				case visitTrue:
-					return true, false
-				case visitFalse:
-					return false, false
-				}
-			} else if root == t {
-				return false, true
-			}
-
-			var children []*checker.Type
-			var requireAll bool
-			if utils.IsUnionType(t) || utils.IsIntersectionType(t) {
-				children = t.Types()
-				requireAll = matchAnyInstead
-			} else {
-				if checker.Type_objectFlags(t)&checker.ObjectFlagsClassOrInterface == 0 {
-					return false, false
-				}
-				if !typeutil.SymbolMayHaveBaseTypes(symbol) {
-					return false, false
-				}
-				children = checker.Checker_getBaseTypes(ctx.TypeChecker, t)
-				if len(children) == 0 {
-					return false, false
-				}
-				requireAll = !matchAnyInstead
-			}
-
-			if *states != nil {
-				(*states)[t] = visitActive
-			} else if root != nil {
-				m := make(map[*checker.Type]visitState, 4)
-				m[root] = visitActive
-				m[t] = visitActive
-				*states = m
-			}
-
-			nextRoot := root
-			if nextRoot == nil {
-				nextRoot = t
-			}
-
-			var matched, hitCycle bool
-			if requireAll {
-				matched = true
-				for _, child := range children {
-					ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
-					if childCycle {
-						hitCycle = true
-					}
-					if !ok {
-						matched = false
-						break
-					}
-				}
-			} else {
-				for _, child := range children {
-					ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
-					if ok {
-						matched = true
-						break
-					}
-					if childCycle {
-						hitCycle = true
-					}
-				}
-			}
-
-			if *states != nil {
-				switch {
-				case matched:
-					(*states)[t] = visitTrue
-					return true, false
-				case hitCycle:
-					delete(*states, t)
-					return false, true
-				default:
-					(*states)[t] = visitFalse
-					return false, false
-				}
-			}
-
-			if matched {
-				return true, false
-			}
-			return false, hitCycle
-		}
-
-		containsAllTypesByName := func(t *checker.Type, matchAnyInstead bool) bool {
-			var states map[*checker.Type]visitState
-			matched, _ := containsAllTypesByNameRec(t, matchAnyInstead, nil, &states)
-			return matched
-		}
-
-		listeners := make(rule.RuleListeners, 3)
-
-		var computedCache classComputedMemberCache
-
-		validateNode := func(node *ast.Node) {
-			if utils.IncludesModifier(node, ast.KindAsyncKeyword) || node.Body() == nil {
-				return
-			}
-
-			if canSkipNonPromiseReturnType(ctx.TypeChecker, node, &computedCache) {
-				return
-			}
-
-			t := ctx.TypeChecker.GetTypeAtLocation(node)
-			signatures := utils.GetCallSignatures(ctx.TypeChecker, t)
-			if len(signatures) == 0 {
-				return
-			}
-
-			everySignatureReturnsPromise := true
-			for _, signature := range signatures {
-				returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
-				if !opts.AllowAny && utils.IsTypeFlagSet(returnType, checker.TypeFlagsAnyOrUnknown) {
-					// Report without auto fixer because the return type is unknown
-					ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage())
-					return
-				}
-
-				if everySignatureReturnsPromise {
-					// require all potential return types to be promise/any/unknown
-					everySignatureReturnsPromise = containsAllTypesByName(
-						returnType,
-						// If no return type is explicitly set, we check if any parts of the return type match a Promise (instead of requiring all to match).
-						node.Type() != nil,
-					)
-					if !everySignatureReturnsPromise && opts.AllowAny {
-						return
-					}
-				}
-			}
-
-			if !everySignatureReturnsPromise {
-				return
-			}
-
-			insertAt := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-			text := "async "
-			if ast.IsFunctionDeclaration(node) {
-				// Export modifiers belong to ESTree's wrapper, not the function.
-				insertAt = utils.FindFunctionKeywordPos(ctx.SourceFile, node)
-			} else if ast.IsMethodDeclaration(node) {
-				insertAt = utils.TrimNodeTextRange(ctx.SourceFile, node.Name()).Pos()
-			}
-			if previous, ok := utils.TokenBeforePosition(ctx.SourceFile, insertAt); ok {
-				needsSpace := previous.End == insertAt && !utils.CanTokenTextsBeAdjacent(previous.Text, text)
-				if ast.IsMethodDeclaration(node) {
-					// Retain upstream's method formatting. Comments alone do not
-					// count as whitespace, but gaps around them do.
-					end := previous.End
-					comments := ctx.Comments.All()
-					i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
-					for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
-						end = comments[i].End()
-					}
-					needsSpace = end == insertAt
-				}
-				if needsSpace {
-					text = " " + text
-				}
-			}
-			insertion := node.Loc.WithPos(insertAt).WithEnd(insertAt)
-			ctx.ReportRangeWithFixes(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage(), rule.RuleFixReplaceRange(insertion, text))
-		}
-
-		if opts.CheckArrowFunctions {
-			listeners[ast.KindArrowFunction] = validateNode
-		}
-
-		if opts.CheckFunctionDeclarations {
-			listeners[ast.KindFunctionDeclaration] = validateNode
-		}
-
-		if opts.CheckFunctionExpressions {
-			listeners[ast.KindFunctionExpression] = validateNode
-		}
-
-		if opts.CheckMethodDeclarations {
-			listeners[ast.KindMethodDeclaration] = func(node *ast.Node) {
-				if utils.IncludesModifier(node, ast.KindAbstractKeyword) {
-					// Abstract method can't be async
-					return
-				}
-				validateNode(node)
-			}
-		}
-
-		return listeners
+		return buildListeners(ctx, compiled)
 	},
 })
+
+func buildListeners(ctx rule.RuleContext, compiled compiledOptions) rule.RuleListeners {
+	opts := compiled.opts
+	allAllowedPromiseNames := compiled.allAllowedPromiseNames
+
+	var containsAllTypesByNameRec func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool)
+	containsAllTypesByNameRec = func(t *checker.Type, matchAnyInstead bool, root *checker.Type, states *map[*checker.Type]visitState) (bool, bool) {
+		if utils.IsTypeFlagSet(t, checker.TypeFlagsAnyOrUnknown) {
+			return false, false
+		}
+
+		if utils.IsTypeFlagSet(t, checker.TypeFlagsObject) && checker.Type_objectFlags(t)&checker.ObjectFlagsReference != 0 {
+			t = t.Target()
+		}
+
+		symbol := checker.Type_symbol(t)
+		if symbol != nil && allAllowedPromiseNames.Has(symbol.Name()) {
+			return true, false
+		}
+
+		if *states != nil {
+			switch (*states)[t] {
+			case visitActive:
+				return false, true
+			case visitTrue:
+				return true, false
+			case visitFalse:
+				return false, false
+			}
+		} else if root == t {
+			return false, true
+		}
+
+		var children []*checker.Type
+		var requireAll bool
+		if utils.IsUnionType(t) || utils.IsIntersectionType(t) {
+			children = t.Types()
+			requireAll = matchAnyInstead
+		} else {
+			if checker.Type_objectFlags(t)&checker.ObjectFlagsClassOrInterface == 0 {
+				return false, false
+			}
+			if !typeutil.SymbolMayHaveBaseTypes(symbol) {
+				return false, false
+			}
+			children = checker.Checker_getBaseTypes(ctx.TypeChecker, t)
+			if len(children) == 0 {
+				return false, false
+			}
+			requireAll = !matchAnyInstead
+		}
+
+		if *states != nil {
+			(*states)[t] = visitActive
+		} else if root != nil {
+			m := make(map[*checker.Type]visitState, 4)
+			m[root] = visitActive
+			m[t] = visitActive
+			*states = m
+		}
+
+		nextRoot := root
+		if nextRoot == nil {
+			nextRoot = t
+		}
+
+		var matched, hitCycle bool
+		if requireAll {
+			matched = true
+			for _, child := range children {
+				ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
+				if childCycle {
+					hitCycle = true
+				}
+				if !ok {
+					matched = false
+					break
+				}
+			}
+		} else {
+			for _, child := range children {
+				ok, childCycle := containsAllTypesByNameRec(child, matchAnyInstead, nextRoot, states)
+				if ok {
+					matched = true
+					break
+				}
+				if childCycle {
+					hitCycle = true
+				}
+			}
+		}
+
+		if *states != nil {
+			switch {
+			case matched:
+				(*states)[t] = visitTrue
+				return true, false
+			case hitCycle:
+				delete(*states, t)
+				return false, true
+			default:
+				(*states)[t] = visitFalse
+				return false, false
+			}
+		}
+
+		if matched {
+			return true, false
+		}
+		return false, hitCycle
+	}
+
+	containsAllTypesByName := func(t *checker.Type, matchAnyInstead bool) bool {
+		var states map[*checker.Type]visitState
+		matched, _ := containsAllTypesByNameRec(t, matchAnyInstead, nil, &states)
+		return matched
+	}
+
+	listeners := make(rule.RuleListeners, 4)
+
+	var computedCache classComputedMemberCache
+
+	validateNode := func(node *ast.Node) {
+		if utils.IncludesModifier(node, ast.KindAsyncKeyword) || node.Body() == nil {
+			return
+		}
+
+		if canSkipNonPromiseReturnType(ctx.TypeChecker, node, &computedCache) {
+			return
+		}
+
+		t := ctx.TypeChecker.GetTypeAtLocation(node)
+		signatures := utils.GetCallSignatures(ctx.TypeChecker, t)
+		if len(signatures) == 0 {
+			return
+		}
+
+		everySignatureReturnsPromise := true
+		for _, signature := range signatures {
+			returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
+			if !opts.AllowAny && utils.IsTypeFlagSet(returnType, checker.TypeFlagsAnyOrUnknown) {
+				// Report without auto fixer because the return type is unknown
+				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage())
+				return
+			}
+
+			if everySignatureReturnsPromise {
+				// require all potential return types to be promise/any/unknown
+				everySignatureReturnsPromise = containsAllTypesByName(
+					returnType,
+					// If no return type is explicitly set, we check if any parts of the return type match a Promise (instead of requiring all to match).
+					node.Type() != nil,
+				)
+				if !everySignatureReturnsPromise && opts.AllowAny {
+					return
+				}
+			}
+		}
+
+		if !everySignatureReturnsPromise {
+			return
+		}
+
+		insertAt := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+		text := "async "
+		if ast.IsFunctionDeclaration(node) {
+			// Export modifiers belong to ESTree's wrapper, not the function.
+			insertAt = utils.FindFunctionKeywordPos(ctx.SourceFile, node)
+		} else if ast.IsMethodDeclaration(node) {
+			insertAt = utils.TrimNodeTextRange(ctx.SourceFile, node.Name()).Pos()
+		}
+		if previous, ok := utils.TokenBeforePosition(ctx.SourceFile, insertAt); ok {
+			needsSpace := previous.End == insertAt && !utils.CanTokenTextsBeAdjacent(previous.Text, text)
+			if ast.IsMethodDeclaration(node) {
+				// Retain upstream's method formatting. Comments alone do not
+				// count as whitespace, but gaps around them do.
+				end := previous.End
+				comments := ctx.Comments.All()
+				i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
+				for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
+					end = comments[i].End()
+				}
+				needsSpace = end == insertAt
+			}
+			if needsSpace {
+				text = " " + text
+			}
+		}
+		insertion := node.Loc.WithPos(insertAt).WithEnd(insertAt)
+		ctx.ReportRangeWithFixes(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage(), rule.RuleFixReplaceRange(insertion, text))
+	}
+
+	if opts.CheckArrowFunctions {
+		listeners[ast.KindArrowFunction] = validateNode
+	}
+
+	if opts.CheckFunctionDeclarations {
+		listeners[ast.KindFunctionDeclaration] = validateNode
+	}
+
+	if opts.CheckFunctionExpressions {
+		listeners[ast.KindFunctionExpression] = validateNode
+	}
+
+	if opts.CheckMethodDeclarations {
+		listeners[ast.KindMethodDeclaration] = func(node *ast.Node) {
+			if utils.IncludesModifier(node, ast.KindAbstractKeyword) {
+				// Abstract method can't be async
+				return
+			}
+			validateNode(node)
+		}
+	}
+
+	return listeners
+}

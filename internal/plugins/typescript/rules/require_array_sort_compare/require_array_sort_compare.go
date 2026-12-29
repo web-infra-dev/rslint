@@ -43,59 +43,63 @@ var RequireArraySortCompareRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
-		opts := parseOptions(options)
+		return buildListeners(ctx, options)
+	},
+})
 
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				expr := node.AsCallExpression()
-				if expr == nil || (expr.Arguments != nil && len(expr.Arguments.Nodes) != 0) {
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions(options)
+
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			expr := node.AsCallExpression()
+			if expr == nil || (expr.Arguments != nil && len(expr.Arguments.Nodes) != 0) {
+				return
+			}
+			callee := expr.Expression
+			if callee == nil {
+				return
+			}
+
+			switch callee.Kind {
+			case ast.KindPropertyAccessExpression:
+				name := callee.AsPropertyAccessExpression().Name()
+				if name == nil || name.Kind != ast.KindIdentifier {
 					return
 				}
-				callee := expr.Expression
-				if callee == nil {
+				propertyName := name.AsIdentifier().Text
+				if propertyName != "sort" && propertyName != "toSorted" {
 					return
 				}
-
-				switch callee.Kind {
-				case ast.KindPropertyAccessExpression:
-					name := callee.AsPropertyAccessExpression().Name()
-					if name == nil || name.Kind != ast.KindIdentifier {
-						return
-					}
-					propertyName := name.AsIdentifier().Text
-					if propertyName != "sort" && propertyName != "toSorted" {
-						return
-					}
-				case ast.KindElementAccessExpression:
-					propertyName, found := checker.Checker_getAccessedPropertyName(ctx.TypeChecker, callee)
-					if !found || (propertyName != "sort" && propertyName != "toSorted") {
-						return
-					}
-				default:
+			case ast.KindElementAccessExpression:
+				propertyName, found := checker.Checker_getAccessedPropertyName(ctx.TypeChecker, callee)
+				if !found || (propertyName != "sort" && propertyName != "toSorted") {
 					return
 				}
+			default:
+				return
+			}
 
-				calleeObjType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
+			calleeObjType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
 
-				isArray := checker.Checker_isArrayType(ctx.TypeChecker, calleeObjType)
-				if !isArray && !utils.Every(utils.UnionTypeParts(calleeObjType), func(t *checker.Type) bool {
-					return checker.Checker_isArrayType(ctx.TypeChecker, t)
+			isArray := checker.Checker_isArrayType(ctx.TypeChecker, calleeObjType)
+			if !isArray && !utils.Every(utils.UnionTypeParts(calleeObjType), func(t *checker.Type) bool {
+				return checker.Checker_isArrayType(ctx.TypeChecker, t)
+			}) {
+				return
+			}
+
+			if opts.IgnoreStringArrays && isArray {
+				if utils.Every(checker.Checker_getTypeArguments(ctx.TypeChecker, calleeObjType), func(t *checker.Type) bool {
+					return utils.IsStringTypeName(ctx.TypeChecker, t)
 				}) {
 					return
 				}
+			}
 
-				if opts.IgnoreStringArrays && isArray {
-					if utils.Every(checker.Checker_getTypeArguments(ctx.TypeChecker, calleeObjType), func(t *checker.Type) bool {
-						return utils.IsStringTypeName(ctx.TypeChecker, t)
-					}) {
-						return
-					}
-				}
-
-				ctx.ReportNode(node, buildRequireCompareMessage())
-			},
-		}
-	},
-})
+			ctx.ReportNode(node, buildRequireCompareMessage())
+		},
+	}
+}

@@ -2,6 +2,7 @@ package no_useless_default_assignment
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -80,7 +81,7 @@ func buildUselessUndefinedMessage(kind string) rule.RuleMessage {
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if ctx.TypeChecker == nil {
-		return rule.RuleListeners{}
+		return nil
 	}
 
 	opts := parseOptions(options)
@@ -89,7 +90,14 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if !isStrictNullChecks && !opts.allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing {
 		ctx.ReportRange(core.NewTextRange(0, 0), buildNoStrictNullCheckMessage())
 	}
+	if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '=') < 0 {
+		return nil
+	}
 
+	return buildListeners(ctx)
+}
+
+func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 	return rule.RuleListeners{
 		ast.KindParameter: func(node *ast.Node) {
 			initializer := node.AsParameterDeclaration().Initializer

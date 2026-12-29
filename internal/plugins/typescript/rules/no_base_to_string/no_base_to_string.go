@@ -181,6 +181,19 @@ func (m *ignoredTypeMatcher) matchesSimpleCandidateSymbol(candidate *checker.Typ
 	return false
 }
 
+var defaultNoBaseToStringOptions = NoBaseToStringOptions{
+	Ignored: defaultIgnoredMatcher,
+}
+
+func getOptions(ctx rule.RuleContext, options []any) NoBaseToStringOptions {
+	if len(options) == 0 {
+		return defaultNoBaseToStringOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() NoBaseToStringOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) NoBaseToStringOptions {
 	opts := NoBaseToStringOptions{
 		Ignored: defaultIgnoredMatcher,
@@ -522,7 +535,7 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 		c := &baseToStringChecker{
 			ctx:                ctx,
 			prog:               prog,
-			opts:               parseOptions(options),
+			opts:               getOptions(ctx, options),
 			safePrimitiveFlags: resolveSafePrimitiveFlags(prog, ctx.TypeChecker),
 		}
 

@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -39,12 +38,12 @@ var NoRestrictedSyntaxRule = rule.Rule{
 		if len(options) == 0 {
 			return nil
 		}
-		// Options have a stable identity only within one immutable config.
-		// Direct callers without an environment use the content cache.
-		plan := rule.CachedByOptions(ctx, options, func() *rulePlan {
-			return cachedRulePlan(options)
-		})
-		return plan.listeners(ctx.SourceFile, func() { evaluateFile(ctx, plan) })
+		plan := getRulePlan(ctx, options)
+		if plan.empty {
+			return nil
+		}
+		ruleCtx := ctx
+		return plan.listeners(ruleCtx.SourceFile, func() { evaluateFile(ruleCtx, plan) })
 	},
 }
 
@@ -116,8 +115,6 @@ func (e ruleEntry) formatMessage() string {
 	return e.message
 }
 
-const maxCachedRulePlans = 64
-
 type rulePlan struct {
 	enter, exit    []*ruleBucket
 	triggers       fileTriggers
@@ -127,75 +124,13 @@ type rulePlan struct {
 
 var emptyRulePlan = &rulePlan{empty: true}
 
-var rulePlanCache = struct {
-	sync.RWMutex
-	entries map[string]*rulePlan
-	order   []string
-}{
-	entries: make(map[string]*rulePlan),
-	order:   make([]string, 0, maxCachedRulePlans),
-}
-
-func optionsCacheKey(options []any) (string, bool) {
-	var sb strings.Builder
-	for _, item := range options {
-		switch x := item.(type) {
-		case string:
-			sb.WriteByte('S')
-			sb.WriteString(strconv.Itoa(len(x)))
-			sb.WriteByte(':')
-			sb.WriteString(x)
-		case map[string]any:
-			sel, _ := x["selector"].(string)
-			msg, _ := x["message"].(string)
-			sb.WriteByte('O')
-			sb.WriteString(strconv.Itoa(len(sel)))
-			sb.WriteByte(':')
-			sb.WriteString(sel)
-			sb.WriteByte(':')
-			sb.WriteString(strconv.Itoa(len(msg)))
-			sb.WriteByte(':')
-			sb.WriteString(msg)
-		default:
-			return "", false
-		}
-	}
-	return sb.String(), true
-}
-
-func cachedRulePlan(options []any) *rulePlan {
+func getRulePlan(ctx rule.RuleContext, options []any) *rulePlan {
 	if len(options) == 0 {
 		return emptyRulePlan
 	}
-	key, cacheable := optionsCacheKey(options)
-	if !cacheable {
+	return rule.CachedByOptions(ctx, options, func() *rulePlan {
 		return buildRulePlan(options)
-	}
-
-	rulePlanCache.RLock()
-	plan := rulePlanCache.entries[key]
-	rulePlanCache.RUnlock()
-	if plan != nil {
-		return plan
-	}
-
-	plan = buildRulePlan(options)
-	rulePlanCache.Lock()
-	if cached := rulePlanCache.entries[key]; cached != nil {
-		rulePlanCache.Unlock()
-		return cached
-	}
-	if len(rulePlanCache.order) == maxCachedRulePlans {
-		oldest := rulePlanCache.order[0]
-		delete(rulePlanCache.entries, oldest)
-		copy(rulePlanCache.order, rulePlanCache.order[1:])
-		rulePlanCache.order[len(rulePlanCache.order)-1] = key
-	} else {
-		rulePlanCache.order = append(rulePlanCache.order, key)
-	}
-	rulePlanCache.entries[key] = plan
-	rulePlanCache.Unlock()
-	return plan
+	})
 }
 
 type typeSet struct {

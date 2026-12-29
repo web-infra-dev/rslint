@@ -47,39 +47,46 @@ var NoMeaninglessVoidOperatorRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		return rule.RuleListeners{
-			ast.KindVoidExpression: func(node *ast.Node) {
-				arg := node.AsVoidExpression().Expression
-				argType := ctx.TypeChecker.GetTypeAtLocation(arg)
-
-				unionParts := utils.UnionTypeParts(argType)
-				isVoidLike := utils.Every(unionParts, func(t *checker.Type) bool {
-					return utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike)
-				})
-				if !isVoidLike && (!opts.CheckNever || !utils.Every(unionParts, func(t *checker.Type) bool {
-					return utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike|checker.TypeFlagsNever)
-				})) {
-					return
-				}
-
-				reportRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-				message := buildMeaninglessVoidOperatorMessage(ctx.TypeChecker.TypeToString(argType))
-				buildFixes := func() []rule.RuleFix {
-					return []rule.RuleFix{rule.RuleFixRemoveRange(reportRange.WithEnd(utils.TrimNodeTextRange(ctx.SourceFile, arg).Pos()))}
-				}
-				if isVoidLike {
-					ctx.ReportRangeWithDeferredFixes(reportRange, message, buildFixes)
-				} else {
-					ctx.ReportRangeWithDeferredSuggestions(reportRange, message, func() []rule.RuleSuggestion {
-						return []rule.RuleSuggestion{{
-							Message:  buildRemoveVoidMessage(),
-							FixesArr: buildFixes(),
-						}}
-					})
-				}
-			},
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "void") {
+			return nil
 		}
+		return buildListeners(ctx, options)
 	},
 })
+
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions(options)
+
+	return rule.RuleListeners{
+		ast.KindVoidExpression: func(node *ast.Node) {
+			arg := node.AsVoidExpression().Expression
+			argType := ctx.TypeChecker.GetTypeAtLocation(arg)
+
+			unionParts := utils.UnionTypeParts(argType)
+			isVoidLike := utils.Every(unionParts, func(t *checker.Type) bool {
+				return utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike)
+			})
+			if !isVoidLike && (!opts.CheckNever || !utils.Every(unionParts, func(t *checker.Type) bool {
+				return utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike|checker.TypeFlagsNever)
+			})) {
+				return
+			}
+
+			reportRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			message := buildMeaninglessVoidOperatorMessage(ctx.TypeChecker.TypeToString(argType))
+			buildFixes := func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixRemoveRange(reportRange.WithEnd(utils.TrimNodeTextRange(ctx.SourceFile, arg).Pos()))}
+			}
+			if isVoidLike {
+				ctx.ReportRangeWithDeferredFixes(reportRange, message, buildFixes)
+			} else {
+				ctx.ReportRangeWithDeferredSuggestions(reportRange, message, func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{{
+						Message:  buildRemoveVoidMessage(),
+						FixesArr: buildFixes(),
+					}}
+				})
+			}
+		},
+	}
+}

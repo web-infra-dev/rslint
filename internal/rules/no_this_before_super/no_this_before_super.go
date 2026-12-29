@@ -74,6 +74,10 @@ var NoThisBeforeSuperRule = rule.Rule{
 	Name:   "no-this-before-super",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "extends") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindConstructor: func(node *ast.Node) {
 				classNode := ast.GetContainingClass(node)
@@ -96,7 +100,7 @@ var NoThisBeforeSuperRule = rule.Rule{
 					return
 				}
 
-				c := superChecker{ctx: &ctx}
+				c := superChecker{ctx: &ruleCtx}
 				state := flowState{reachable: true, superCalled: false}
 
 				// Check constructor parameter binding patterns and default values.

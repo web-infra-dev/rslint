@@ -3,6 +3,7 @@ package triple_slash_reference
 import (
 	_ "embed"
 	"regexp"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -55,14 +56,42 @@ var TripleSlashReferenceRule = rule.CreateRule(rule.Rule{
 	Run:    run,
 })
 
+// mayHaveLeadingComment checks in O(leading whitespace) whether text can
+// contain any leading comment before the first syntax token (accounting for an
+// optional UTF-8 BOM, ASCII/Unicode whitespace, and shebangs). This avoids
+// allocating a comment iterator on files starting directly with code, without
+// scanning the body of large files.
+func mayHaveLeadingComment(text string) bool {
+	i := 0
+	if strings.HasPrefix(text, "\xef\xbb\xbf") {
+		i = 3
+	}
+	for i < len(text) {
+		c := text[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			i++
+			continue
+		}
+		return c == '/' || c == '#' || c >= 0x80
+	}
+	return false
+}
+
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
+	opts := getOptions(ctx, options)
 	if opts.Lib == "always" && opts.Path == "always" && opts.Types == "always" {
-		return rule.RuleListeners{}
+		return nil
 	}
 
 	text := ctx.SourceFile.Text()
-	references := make([]pendingReference, 0)
+	if !mayHaveLeadingComment(text) {
+		return nil
+	}
+	return runWithTripleSlash(ctx, opts, text)
+}
+
+func runWithTripleSlash(ctx rule.RuleContext, opts TripleSlashReferenceOptions, text string) rule.RuleListeners {
+	var references []pendingReference
 
 	// sourceCode.getCommentsBefore(Program) only exposes the comments in the
 	// file's leading trivia. Scanning that prefix also avoids materializing the
@@ -76,6 +105,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 
 		commentValue := text[comment.Pos()+2 : comment.End()]
+		if len(commentValue) == 0 || commentValue[0] != '/' {
+			continue
+		}
 		match := tripleSlashReferencePattern.FindStringSubmatchIndex(commentValue)
 		if match == nil {
 			continue
@@ -108,7 +140,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	if len(references) == 0 {
-		return rule.RuleListeners{}
+		return nil
 	}
 
 	reportMatchingReferences := func(module string) {
@@ -141,6 +173,21 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 		},
 	}
+}
+
+var defaultTripleSlashReferenceOptions = TripleSlashReferenceOptions{
+	Lib:   "always",
+	Path:  "never",
+	Types: "prefer-import",
+}
+
+func getOptions(ctx rule.RuleContext, options []any) TripleSlashReferenceOptions {
+	if len(options) == 0 {
+		return defaultTripleSlashReferenceOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() TripleSlashReferenceOptions {
+		return parseOptions(options)
+	})
 }
 
 func parseOptions(options []any) TripleSlashReferenceOptions {

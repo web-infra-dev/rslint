@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -711,5 +712,28 @@ async function run() {
 		if diagnostics := runAwaitThenableWithDemand(t, suppressed, demand); len(diagnostics) != 0 {
 			t.Fatalf("demand %d: suppressed reports escaped: %#v", demand, diagnostics)
 		}
+	}
+}
+
+func TestAwaitThenableAwaitListenerGate(t *testing.T) {
+	noAwaitSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_await.ts",
+		PathKey:  "/no_await.ts",
+	}, "const x = 1; Promise.all([1]);\n", core.ScriptKindTS)
+	noAwaitListeners := AwaitThenableRule.Run(rule.RuleContext{SourceFile: noAwaitSF}, nil)
+	if len(noAwaitListeners) != 1 {
+		t.Fatalf("expected only CallExpression listener without await, got %d", len(noAwaitListeners))
+	}
+	if _, ok := noAwaitListeners[ast.KindCallExpression]; !ok {
+		t.Fatal("expected KindCallExpression listener to remain registered without await")
+	}
+
+	withAwaitSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_await.ts",
+		PathKey:  "/with_await.ts",
+	}, "async function f() { await 1; }\n", core.ScriptKindTS)
+	withAwaitListeners := AwaitThenableRule.Run(rule.RuleContext{SourceFile: withAwaitSF}, nil)
+	if len(withAwaitListeners) != 4 {
+		t.Fatalf("expected all 4 listeners with await, got %d", len(withAwaitListeners))
 	}
 }

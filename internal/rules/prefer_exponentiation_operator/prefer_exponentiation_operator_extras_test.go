@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -268,5 +271,84 @@ const kept = Math.pow(base /* keep */, exponent);`,
 				t.Errorf("diagnostic %d: autofix-only rule materialized suggestions", index)
 			}
 		}
+	}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestPreferExponentiationOperatorSkipsLazyInlineGlobals(t *testing.T) {
+	runCode := func(code string, loader *countingInlineGlobalsLoader) (listeners rule.RuleListeners, reports int) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/lazy.ts",
+			PathKey:  "/lazy.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+		}).WithReporter(PreferExponentiationOperatorRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		listeners = PreferExponentiationOperatorRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			return listeners, reports
+		}
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if fn, ok := listeners[node.Kind]; ok {
+				fn(node)
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		return listeners, reports
+	}
+
+	plainLoader := &countingInlineGlobalsLoader{}
+	if listeners, reports := runCode("/* header */\nconst x = calc.pow(a, b);\n", plainLoader); listeners != nil || reports != 0 {
+		t.Fatalf("plain file: got (listeners=%d, reports=%d), want (nil, 0)", len(listeners), reports)
+	}
+	if plainLoader.calls != 0 {
+		t.Fatalf("plain file: LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	}
+
+	// Unrelated Math.* calls must not wake inline /* global */ parsing.
+	floorLoader := &countingInlineGlobalsLoader{}
+	if _, reports := runCode("/* global APP */\nMath.floor(APP);\n", floorLoader); reports != 0 {
+		t.Fatalf("Math.floor(APP): got %d reports, want 0", reports)
+	}
+	if floorLoader.calls != 0 {
+		t.Fatalf("Math.floor(APP): LoadInlineGlobals called %d times, want 0", floorLoader.calls)
+	}
+
+	// Real Math.pow calls still consult inline /* global Math */ overrides.
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessOff},
+	}
+	if _, reports := runCode("/* global Math: off */\nMath.pow(a, b);\n", offLoader); reports != 0 {
+		t.Fatalf("Math: off: got %d reports, want 0", reports)
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("Math: off: LoadInlineGlobals called %d times, want 1", offLoader.calls)
+	}
+
+	onLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessReadonly},
+	}
+	if _, reports := runCode("/* global Math */\nMath.pow(a, b);\n", onLoader); reports != 1 {
+		t.Fatalf("Math: on: got %d reports, want 1", reports)
+	}
+	if onLoader.calls != 1 {
+		t.Fatalf("Math: on: LoadInlineGlobals called %d times, want 1", onLoader.calls)
 	}
 }

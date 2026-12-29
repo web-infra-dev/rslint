@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_this_alias.schema.json
@@ -137,17 +138,35 @@ func configuredThisListener(ctx *rule.RuleContext, opts NoThisAliasOptions) func
 	}
 }
 
+var defaultNoThisAliasOptions = NoThisAliasOptions{AllowDestructuring: true}
+
+func getOptions(ctx rule.RuleContext, options []any) NoThisAliasOptions {
+	if len(options) == 0 {
+		return defaultNoThisAliasOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() NoThisAliasOptions {
+		return parseOptions(options)
+	})
+}
+
 var NoThisAliasRule = rule.CreateRule(rule.Rule{
 	Name:   "no-this-alias",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if len(options) == 0 {
-			return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+			return nil
 		}
-		opts := parseOptions(options)
-		if opts.AllowDestructuring && len(opts.AllowedNames) == 0 {
-			return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
-		}
-		return rule.RuleListeners{ast.KindThisKeyword: configuredThisListener(&ctx, opts)}
+		return buildListeners(ctx, options)
 	},
 })
+
+func buildListeners(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if len(options) == 0 {
+		return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
+	}
+	opts := getOptions(ctx, options)
+	if opts.AllowDestructuring && len(opts.AllowedNames) == 0 {
+		return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
+	}
+	return rule.RuleListeners{ast.KindThisKeyword: configuredThisListener(&ctx, opts)}
+}
