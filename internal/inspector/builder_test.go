@@ -1,6 +1,8 @@
 package inspector
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -633,6 +635,712 @@ declare const growBranch: GrowBranch<number>;
 			if arg == nil || arg.Id == 0 {
 				t.Fatalf("growBranch.TypeArguments[%d]: expected reserved direct child to have full TypeInfo, got %+v", i, arg)
 			}
+		}
+	})
+}
+
+func TestBuilderFlowCrossFileAndBoundedTraversal(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	shortPath := tspath.ResolvePath(rootDir.Dir, "flow_short.ts")
+	longPath := tspath.ResolvePath(rootDir.Dir, "flow_long.ts")
+	shortCode := `const s = 1;`
+	// Place the inspected function far past len(shortCode) so reading from the
+	// wrong SourceFile would slice out of bounds and panic.
+	longCode := strings.Repeat("// padding line for cross-file offset separation\n", 10) + `
+export function check(x: string | number) {
+  let y = x;
+  if (typeof y === "string") {
+    return y.length;
+  }
+  return y;
+}
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		shortPath: shortCode,
+		longPath:  longCode,
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	shortSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(shortPath))
+	longSF := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(longPath))
+	if shortSF == nil || longSF == nil {
+		t.Fatalf("missing source files: short=%v long=%v", shortSF != nil, longSF != nil)
+	}
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	var targetFlow *ast.FlowNode
+	var walk func(*ast.Node)
+	walk = func(node *ast.Node) {
+		if targetFlow != nil {
+			return
+		}
+		if ast.IsIdentifier(node) && node.Text() == "y" && node.Parent != nil && ast.IsReturnStatement(node.Parent) {
+			targetFlow = GetFlowNodeOfNode(node)
+			return
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(longSF.AsNode())
+	if targetFlow == nil {
+		t.Fatal("failed to locate flow node in flow_long.ts")
+	}
+
+	t.Run("cross-file flow node reads text from its own SourceFile without panicking", func(t *testing.T) {
+		builder := NewBuilder(typeChecker, shortSF)
+		info := builder.BuildFlowInfo(targetFlow)
+		if info == nil || info.Graph == nil || len(info.Graph.Nodes) == 0 {
+			t.Fatalf("expected non-empty FlowInfo and FlowGraph, got %+v", info)
+		}
+		foundText := false
+		for _, n := range info.Graph.Nodes {
+			if strings.Contains(n.NodeText, "typeof y") || strings.Contains(n.NodeText, "y = x") {
+				foundText = true
+				break
+			}
+		}
+		if !foundText {
+			t.Fatalf("expected FlowGraph nodes to extract source text from flow_long.ts, got %+v", info.Graph.Nodes)
+		}
+	})
+
+	t.Run("nil builder SourceFile still extracts text from flow node SourceFile", func(t *testing.T) {
+		builder := NewBuilder(nil, nil)
+		graph := builder.BuildFlowGraph(targetFlow)
+		if graph == nil || len(graph.Nodes) == 0 {
+			t.Fatalf("expected non-empty FlowGraph with nil builder SourceFile, got %+v", graph)
+		}
+	})
+
+	t.Run("cyclic flow graph terminates cleanly in BuildFlowInfoWithDepth and BuildFlowGraph", func(t *testing.T) {
+		builder := NewBuilder(nil, nil)
+		a := &ast.FlowNode{Flags: ast.FlowFlagsBranchLabel}
+		b := &ast.FlowNode{Flags: ast.FlowFlagsAssignment, Antecedent: a}
+		a.Antecedent = b
+
+		info := builder.BuildFlowInfoWithDepth(a, 10000)
+		if info == nil || info.Antecedent == nil || info.Antecedent.Antecedent == nil {
+			t.Fatalf("expected cycle to expand a -> b -> a(leaf), got %+v", info)
+		}
+		if info.Antecedent.Antecedent.Antecedent != nil {
+			t.Fatalf("expected cycle back-edge to stop at leaf FlowInfo, got %+v", info.Antecedent.Antecedent)
+		}
+
+		graph := builder.BuildFlowGraph(a)
+		if graph == nil || len(graph.Nodes) != 2 || len(graph.Edges) != 2 || graph.Truncated {
+			t.Fatalf("expected 2 nodes, 2 edges, Truncated=false for 2-node cycle, got %+v", graph)
+		}
+	})
+
+	assertFlowGraphConnected := func(t *testing.T, graph *FlowGraph, startID uint64) {
+		t.Helper()
+		nodeIDs := make(map[uint64]struct{}, len(graph.Nodes))
+		for _, n := range graph.Nodes {
+			nodeIDs[n.Id] = struct{}{}
+		}
+		if _, ok := nodeIDs[startID]; !ok {
+			t.Fatalf("start node %d missing from graph.Nodes", startID)
+		}
+		// Build reverse adjacency (To -> From) to verify every node reaches startID.
+		reverseAdj := make(map[uint64][]uint64, len(graph.Nodes))
+		for _, e := range graph.Edges {
+			if _, ok := nodeIDs[e.From]; !ok {
+				t.Fatalf("dangling edge.From %d not in Nodes", e.From)
+			}
+			if _, ok := nodeIDs[e.To]; !ok {
+				t.Fatalf("dangling edge.To %d not in Nodes", e.To)
+			}
+			reverseAdj[e.To] = append(reverseAdj[e.To], e.From)
+		}
+		reachable := map[uint64]struct{}{startID: {}}
+		q := []uint64{startID}
+		for len(q) > 0 {
+			cur := q[0]
+			q = q[1:]
+			for _, prev := range reverseAdj[cur] {
+				if _, seen := reachable[prev]; !seen {
+					reachable[prev] = struct{}{}
+					q = append(q, prev)
+				}
+			}
+		}
+		if len(reachable) != len(graph.Nodes) {
+			t.Fatalf("found %d disconnected/isolated flow nodes (reachable=%d, total=%d)", len(graph.Nodes)-len(reachable), len(reachable), len(graph.Nodes))
+		}
+	}
+
+	t.Run("exact node and edge limits report Truncated=false and +1 reports Truncated=true", func(t *testing.T) {
+		builder := NewBuilder(nil, nil)
+
+		// Exact node limit: 512 nodes (511 edges) must NOT be marked truncated.
+		exactNodesHead := &ast.FlowNode{Flags: ast.FlowFlagsStart}
+		for range maxFlowGraphNodes - 1 {
+			exactNodesHead = &ast.FlowNode{Flags: ast.FlowFlagsAssignment, Antecedent: exactNodesHead}
+		}
+		exactNodesGraph := builder.BuildFlowGraph(exactNodesHead)
+		if len(exactNodesGraph.Nodes) != maxFlowGraphNodes || exactNodesGraph.Truncated {
+			t.Fatalf("exact node limit: len(Nodes)=%d Truncated=%v, want %d false", len(exactNodesGraph.Nodes), exactNodesGraph.Truncated, maxFlowGraphNodes)
+		}
+		assertFlowGraphConnected(t, exactNodesGraph, flowNodeId(exactNodesHead))
+
+		// One node past limit: must cap at maxFlowGraphNodes and mark Truncated=true.
+		overNodesHead := &ast.FlowNode{Flags: ast.FlowFlagsAssignment, Antecedent: exactNodesHead}
+		overNodesGraph := builder.BuildFlowGraph(overNodesHead)
+		if len(overNodesGraph.Nodes) != maxFlowGraphNodes || !overNodesGraph.Truncated {
+			t.Fatalf("over node limit: len(Nodes)=%d Truncated=%v, want %d true", len(overNodesGraph.Nodes), overNodesGraph.Truncated, maxFlowGraphNodes)
+		}
+		assertFlowGraphConnected(t, overNodesGraph, flowNodeId(overNodesHead))
+
+		// Exact edge limit: root -> 32 layer1 nodes, each -> 63 layer2 nodes
+		// => 32 + 32*63 = 2048 edges, 1 + 32 + 63 = 96 nodes (< maxFlowGraphNodes).
+		buildBipartite := func(l1Count, l2Count, extraL2OnFirst int) *ast.FlowNode {
+			l2 := make([]*ast.FlowNode, l2Count+extraL2OnFirst)
+			for i := range l2 {
+				l2[i] = &ast.FlowNode{Flags: ast.FlowFlagsStart}
+			}
+			var rootList *ast.FlowList
+			for i := range l1Count {
+				var list *ast.FlowList
+				limit := l2Count
+				if i == 0 {
+					limit += extraL2OnFirst
+				}
+				for j := range limit {
+					list = &ast.FlowList{Flow: l2[j], Next: list}
+				}
+				node := &ast.FlowNode{Flags: ast.FlowFlagsBranchLabel, Antecedents: list}
+				rootList = &ast.FlowList{Flow: node, Next: rootList}
+			}
+			return &ast.FlowNode{Flags: ast.FlowFlagsBranchLabel, Antecedents: rootList}
+		}
+
+		exactEdgesRoot := buildBipartite(32, 63, 0)
+		exactEdgesGraph := builder.BuildFlowGraph(exactEdgesRoot)
+		if len(exactEdgesGraph.Edges) != maxFlowGraphEdges || exactEdgesGraph.Truncated {
+			t.Fatalf("exact edge limit: len(Edges)=%d Truncated=%v, want %d false", len(exactEdgesGraph.Edges), exactEdgesGraph.Truncated, maxFlowGraphEdges)
+		}
+		assertFlowGraphConnected(t, exactEdgesGraph, flowNodeId(exactEdgesRoot))
+
+		// One edge past limit (with < maxFlowGraphNodes nodes): must cap edges,
+		// mark Truncated=true, and admit NO isolated nodes.
+		overEdgesRoot := buildBipartite(32, 63, 1)
+		overEdgesGraph := builder.BuildFlowGraph(overEdgesRoot)
+		if len(overEdgesGraph.Edges) != maxFlowGraphEdges || !overEdgesGraph.Truncated {
+			t.Fatalf("over edge limit: len(Edges)=%d Truncated=%v, want %d true", len(overEdgesGraph.Edges), overEdgesGraph.Truncated, maxFlowGraphEdges)
+		}
+		assertFlowGraphConnected(t, overEdgesGraph, flowNodeId(overEdgesRoot))
+	})
+
+	t.Run("50 nested labeled blocks with breaks produce a fully connected bounded graph", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("export function nestedLabeledBreaks(c: number) {\n  let x = 0;\n")
+		const blocks = 50
+		for i := range blocks {
+			fmt.Fprintf(&sb, "L%d: {\n", i)
+		}
+		for i := range blocks {
+			fmt.Fprintf(&sb, "  if (c === %d) { x = %d; break L%d; }\n", i, i, i)
+		}
+		for i := blocks - 1; i >= 0; i-- {
+			sb.WriteString("}\n")
+			if i > 0 {
+				fmt.Fprintf(&sb, "if (c === %d) { x = %d; break L0; }\n", blocks+i, blocks+i)
+			}
+		}
+		sb.WriteString("  return x;\n}\n")
+
+		nestedPath := tspath.ResolvePath(rootDir.Dir, "flow_nested_breaks.ts")
+		nestedFS := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{nestedPath: sb.String()})
+		nestedProg, nestedErr := hostfs.CreateProgram(true, nestedFS, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, nestedFS))
+		if nestedErr != nil {
+			t.Fatalf("CreateProgram failed: %v", nestedErr)
+		}
+		nestedSF := nestedProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(nestedPath))
+		if nestedSF == nil {
+			t.Fatal("missing nested source file")
+		}
+		nestedTC, nestedDone := nestedProg.GetTypeChecker(t.Context())
+		defer nestedDone()
+
+		var retFlow *ast.FlowNode
+		var findRet func(*ast.Node)
+		findRet = func(n *ast.Node) {
+			if retFlow != nil {
+				return
+			}
+			if ast.IsIdentifier(n) && n.Text() == "x" && n.Parent != nil && ast.IsReturnStatement(n.Parent) {
+				retFlow = GetFlowNodeOfNode(n)
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				findRet(child)
+				return false
+			})
+		}
+		findRet(nestedSF.AsNode())
+		if retFlow == nil {
+			t.Fatal("missing return flow node in nestedLabeledBreaks")
+		}
+
+		nestedBuilder := NewBuilder(nestedTC, nestedSF)
+		graph := nestedBuilder.BuildFlowGraph(retFlow)
+		if graph == nil || len(graph.Nodes) == 0 {
+			t.Fatalf("expected non-empty FlowGraph for nestedLabeledBreaks, got %+v", graph)
+		}
+		if len(graph.Nodes) > maxFlowGraphNodes || len(graph.Edges) > maxFlowGraphEdges {
+			t.Fatalf("nestedLabeledBreaks exceeded caps: nodes=%d edges=%d", len(graph.Nodes), len(graph.Edges))
+		}
+		assertFlowGraphConnected(t, graph, flowNodeId(retFlow))
+	})
+
+	t.Run("deep and wide flow graphs respect caps with no dangling or isolated nodes", func(t *testing.T) {
+		builder := NewBuilder(nil, nil)
+
+		// Deep chain exceeding maxFlowGraphNodes and maxFlowInfoDepth.
+		const chainLen = maxFlowGraphNodes + 500
+		head := &ast.FlowNode{Flags: ast.FlowFlagsStart}
+		for range chainLen {
+			head = &ast.FlowNode{Flags: ast.FlowFlagsAssignment, Antecedent: head}
+		}
+
+		graph := builder.BuildFlowGraph(head)
+		if len(graph.Nodes) != maxFlowGraphNodes || !graph.Truncated {
+			t.Fatalf("chain len(Nodes) = %d Truncated=%v, want %d true", len(graph.Nodes), graph.Truncated, maxFlowGraphNodes)
+		}
+		assertFlowGraphConnected(t, graph, flowNodeId(head))
+
+		depthCount := 0
+		for cur := builder.BuildFlowInfoWithDepth(head, 10000); cur != nil; cur = cur.Antecedent {
+			depthCount++
+		}
+		if depthCount != maxFlowInfoDepth {
+			t.Fatalf("clamped FlowInfo chain depth = %d, want %d", depthCount, maxFlowInfoDepth)
+		}
+
+		// Wide dense fan-in exceeding maxFlowInfoNodes and maxFlowGraphEdges
+		// while total distinct nodes (1 + 80 + 80 = 161) stays well below maxFlowGraphNodes.
+		const fanWidth = 80
+		layer1 := make([]*ast.FlowNode, fanWidth)
+		layer2 := make([]*ast.FlowNode, fanWidth)
+		for i := range fanWidth {
+			layer2[i] = &ast.FlowNode{Flags: ast.FlowFlagsStart}
+		}
+		for i := range fanWidth {
+			var list *ast.FlowList
+			for j := range fanWidth {
+				list = &ast.FlowList{Flow: layer2[j], Next: list}
+			}
+			layer1[i] = &ast.FlowNode{Flags: ast.FlowFlagsBranchLabel, Antecedents: list}
+		}
+		var rootList *ast.FlowList
+		for i := range fanWidth {
+			rootList = &ast.FlowList{Flow: layer1[i], Next: rootList}
+		}
+		root := &ast.FlowNode{Flags: ast.FlowFlagsBranchLabel, Antecedents: rootList}
+
+		wideGraph := builder.BuildFlowGraph(root)
+		if len(wideGraph.Nodes) > maxFlowGraphNodes {
+			t.Fatalf("wide len(Nodes) = %d, want <= %d", len(wideGraph.Nodes), maxFlowGraphNodes)
+		}
+		if len(wideGraph.Edges) != maxFlowGraphEdges || !wideGraph.Truncated {
+			t.Fatalf("wide len(Edges) = %d Truncated=%v, want %d true", len(wideGraph.Edges), wideGraph.Truncated, maxFlowGraphEdges)
+		}
+		assertFlowGraphConnected(t, wideGraph, flowNodeId(root))
+
+		var countFlowInfo func(*FlowInfo) int
+		countFlowInfo = func(f *FlowInfo) int {
+			if f == nil {
+				return 0
+			}
+			total := 1 + countFlowInfo(f.Antecedent)
+			for _, ant := range f.Antecedents {
+				total += countFlowInfo(ant)
+			}
+			return total
+		}
+		wideInfo := builder.BuildFlowInfoWithDepth(root, 4)
+		if total := countFlowInfo(wideInfo); total > maxFlowInfoNodes {
+			t.Fatalf("wide FlowInfo total nodes = %d, want <= %d", total, maxFlowInfoNodes)
+		}
+	})
+}
+
+func TestBuilderBoundedSymbolsAndGlobalThis(t *testing.T) {
+	builder := NewBuilder(nil, nil)
+
+	t.Run("wide multi-level symbol tree is strictly bounded", func(t *testing.T) {
+		var arena ast.SymbolExtraArena
+		const width = 60
+
+		makeContainer := func(name string, children []*ast.Symbol) *ast.Symbol {
+			sym := ast.NewSymbol()
+			sym.SetName(name)
+			sym.SetFlags(ast.SymbolFlagsValueModule)
+			tbl := ast.NewSymbolTableWithCapacity(len(children))
+			for i, child := range children {
+				tbl.Set(fmt.Sprintf("c%d", i), child)
+			}
+			sym.SetExports(tbl, &arena)
+			return sym
+		}
+
+		leaves := make([]*ast.Symbol, width)
+		for i := range width {
+			s := ast.NewSymbol()
+			s.SetName(fmt.Sprintf("Leaf%d", i))
+			s.SetFlags(ast.SymbolFlagsVariable)
+			leaves[i] = s
+		}
+		level2 := make([]*ast.Symbol, width)
+		for i := range width {
+			level2[i] = makeContainer(fmt.Sprintf("L2_%d", i), leaves)
+		}
+		level1 := make([]*ast.Symbol, width)
+		for i := range width {
+			level1[i] = makeContainer(fmt.Sprintf("L1_%d", i), level2)
+		}
+		root := makeContainer("Root", level1)
+
+		state := &inspectState{}
+		info := builder.buildSymbolInfo(root, state, maxInspectDepth)
+		if info == nil || info.Id == 0 || len(info.Exports) != width {
+			t.Fatalf("expected full root SymbolInfo with %d exports, got %+v", width, info)
+		}
+		if state.symbolReserved != 0 {
+			t.Fatalf("expected state.symbolReserved == 0, got %d", state.symbolReserved)
+		}
+		if state.symbolVisits > maxInspectSymbols {
+			t.Fatalf("state.symbolVisits = %d, want <= %d", state.symbolVisits, maxInspectSymbols)
+		}
+		if state.symbolEntries > maxInspectSymbolEntries {
+			t.Fatalf("state.symbolEntries = %d, want <= %d", state.symbolEntries, maxInspectSymbolEntries)
+		}
+	})
+
+	t.Run("deep symbol chain and 3-node export cycle terminate cleanly", func(t *testing.T) {
+		var arena ast.SymbolExtraArena
+		const depth = 20
+		chain := make([]*ast.Symbol, depth)
+		for i := range depth {
+			s := ast.NewSymbol()
+			s.SetName(fmt.Sprintf("M%d", i))
+			s.SetFlags(ast.SymbolFlagsValueModule)
+			chain[i] = s
+		}
+		for i := range depth - 1 {
+			chain[i].SetExports(ast.SymbolTableOf("next", chain[i+1]), &arena)
+		}
+		info := builder.BuildSymbolInfo(chain[0])
+		cur := info
+		expanded := 0
+		for cur != nil && cur.Id != 0 {
+			expanded++
+			if len(cur.Exports) == 0 {
+				break
+			}
+			cur = cur.Exports[0]
+		}
+		if expanded != maxInspectDepth {
+			t.Fatalf("deep chain expanded %d full levels, want %d", expanded, maxInspectDepth)
+		}
+		if cur == nil || cur.Id != 0 {
+			t.Fatalf("expected depth-capped symbol to degrade to shallow stub, got %+v", cur)
+		}
+
+		// 3-node export cycle: A -> B -> C -> A.
+		symA := ast.NewSymbol()
+		symA.SetName("A")
+		symA.SetFlags(ast.SymbolFlagsValueModule)
+		symB := ast.NewSymbol()
+		symB.SetName("B")
+		symB.SetFlags(ast.SymbolFlagsValueModule)
+		symC := ast.NewSymbol()
+		symC.SetName("C")
+		symC.SetFlags(ast.SymbolFlagsValueModule)
+		symA.SetExports(ast.SymbolTableOf("B", symB), &arena)
+		symB.SetExports(ast.SymbolTableOf("C", symC), &arena)
+		symC.SetExports(ast.SymbolTableOf("A", symA), &arena)
+
+		ringInfo := builder.BuildSymbolInfo(symA)
+		backEdge := ringInfo.Exports[0].Exports[0].Exports[0]
+		if backEdge == nil || backEdge.Id != 0 || backEdge.Name != "A" {
+			t.Fatalf("expected 3-node cycle back-edge A to degrade to shallow stub, got %+v", backEdge)
+		}
+	})
+
+	t.Run("direct container sibling is preserved via symbol visit reservation", func(t *testing.T) {
+		var arena ast.SymbolExtraArena
+		// Build a heavy first child with 70 nested containers (exceeding maxInspectSymbols=64).
+		deepLeaf := ast.NewSymbol()
+		deepLeaf.SetName("leaf")
+		deepLeaf.SetFlags(ast.SymbolFlagsVariable)
+
+		heavyTbl := ast.NewSymbolTableWithCapacity(70)
+		for i := range 70 {
+			c := ast.NewSymbol()
+			name := fmt.Sprintf("Sub%d", i)
+			c.SetName(name)
+			c.SetFlags(ast.SymbolFlagsValueModule)
+			c.SetExports(ast.SymbolTableOf("leaf", deepLeaf), &arena)
+			heavyTbl.Set(name, c)
+		}
+		heavy := ast.NewSymbol()
+		heavy.SetName("Heavy")
+		heavy.SetFlags(ast.SymbolFlagsValueModule)
+		heavy.SetExports(heavyTbl, &arena)
+
+		small := ast.NewSymbol()
+		small.SetName("Small")
+		small.SetFlags(ast.SymbolFlagsValueModule)
+		small.SetExports(ast.SymbolTableOf("leaf", deepLeaf), &arena)
+
+		root := ast.NewSymbol()
+		root.SetName("Root")
+		root.SetFlags(ast.SymbolFlagsValueModule)
+		rootTbl := ast.NewSymbolTableWithCapacity(2)
+		rootTbl.Set("Heavy", heavy)
+		rootTbl.Set("Small", small)
+		root.SetExports(rootTbl, &arena)
+
+		state := &inspectState{}
+		info := builder.buildSymbolInfo(root, state, maxInspectDepth)
+		if state.symbolReserved != 0 || state.symbolVisits > maxInspectSymbols {
+			t.Fatalf("budget invariant violated: reserved=%d visits=%d", state.symbolReserved, state.symbolVisits)
+		}
+		var smallInfo *SymbolInfo
+		for _, exp := range info.Exports {
+			if exp != nil && exp.Name == "Small" {
+				smallInfo = exp
+				break
+			}
+		}
+		if smallInfo == nil || smallInfo.Id == 0 || len(smallInfo.Exports) != 1 {
+			t.Fatalf("expected direct sibling Small to keep full SymbolInfo, got %+v", smallInfo)
+		}
+	})
+
+	t.Run("globalThis type and symbol inspection stays bounded", func(t *testing.T) {
+		rootDir := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(rootDir.Dir, "global_this_inspector.ts")
+		code := `declare const g: typeof globalThis;
+export const ref = g;
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram failed: %v", err)
+		}
+		sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		if sf == nil {
+			t.Fatal("missing source file")
+		}
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+
+		var gIdent *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if gIdent != nil {
+				return
+			}
+			if ast.IsIdentifier(n) && n.Text() == "g" && n.Parent != nil && ast.IsVariableDeclaration(n.Parent) && n.Parent.AsVariableDeclaration().Initializer == n {
+				gIdent = n
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(sf.AsNode())
+		if gIdent == nil {
+			t.Fatal("missing g reference")
+		}
+
+		b := NewBuilder(typeChecker, sf)
+		typ := GetTypeAtNode(typeChecker, gIdent)
+		state := &inspectState{}
+		typeInfo := b.buildTypeInfo(typ, state, maxInspectDepth)
+		if typeInfo == nil || typeInfo.Id == 0 {
+			t.Fatalf("expected full TypeInfo for typeof globalThis, got %+v", typeInfo)
+		}
+		if state.reserved != 0 || state.symbolReserved != 0 {
+			t.Fatalf("unbalanced reservations: type=%d symbol=%d", state.reserved, state.symbolReserved)
+		}
+		if state.typeVisits > maxInspectTypes || state.symbolVisits > maxInspectSymbols {
+			t.Fatalf("exceeded bounds: typeVisits=%d symbolVisits=%d", state.typeVisits, state.symbolVisits)
+		}
+		if state.symbolEntries > maxInspectSymbolEntries {
+			t.Fatalf("exceeded symbolEntries cap: %d > %d", state.symbolEntries, maxInspectSymbolEntries)
+		}
+
+		// Inspecting g: typeof globalThis must retain a bounded non-empty
+		// exports preview on Type.Symbol (which has no declaration position and
+		// cannot be lazy-fetched via pos), with Truncated accurately reflecting
+		// whether any non-internal exports were omitted.
+		if typeInfo.Symbol == nil || typeInfo.Symbol.Id == 0 || typeInfo.Symbol.Name != "globalThis" {
+			t.Fatalf("expected full bounded preview for Type.Symbol(globalThis), got %+v", typeInfo.Symbol)
+		}
+		if typeInfo.Symbol.Pos != 0 {
+			t.Fatalf("expected undeclared globalThis symbol (Pos=0), got Pos=%d", typeInfo.Symbol.Pos)
+		}
+		if len(typeInfo.Symbol.Exports) == 0 || len(typeInfo.Symbol.Exports) > maxInspectSymbolEntries {
+			t.Fatalf("expected bounded non-empty exports on Type.Symbol(globalThis), got %d", len(typeInfo.Symbol.Exports))
+		}
+		rawGlobalSym := typ.Symbol()
+		nonInternalExports := 0
+		for _, exp := range rawGlobalSym.Exports().All() {
+			if exp != nil && !IsInternalSymbol(exp) {
+				nonInternalExports++
+			}
+		}
+		wantTruncated := nonInternalExports > maxInspectSymbolEntries
+		if typeInfo.Symbol.Truncated != wantTruncated {
+			t.Fatalf("Type.Symbol(globalThis).Truncated = %v, want %v (nonInternalExports=%d, cap=%d)", typeInfo.Symbol.Truncated, wantTruncated, nonInternalExports, maxInspectSymbolEntries)
+		}
+		if wantTruncated && len(typeInfo.Symbol.Exports) != maxInspectSymbolEntries {
+			t.Fatalf("truncated Type.Symbol(globalThis) exports = %d, want %d", len(typeInfo.Symbol.Exports), maxInspectSymbolEntries)
+		}
+
+		symState := &inspectState{}
+		symInfo := b.buildSymbolInfo(rawGlobalSym, symState, maxInspectDepth)
+		if symInfo == nil || symInfo.Id == 0 || len(symInfo.Exports) == 0 || len(symInfo.Exports) > maxInspectSymbolEntries {
+			t.Fatalf("expected bounded non-empty SymbolInfo for globalThis, got %+v", symInfo)
+		}
+		if symInfo.Truncated != wantTruncated {
+			t.Fatalf("BuildSymbolInfo(globalThis).Truncated = %v, want %v", symInfo.Truncated, wantTruncated)
+		}
+		if symState.symbolReserved != 0 || symState.symbolVisits > maxInspectSymbols || symState.symbolEntries > maxInspectSymbolEntries {
+			t.Fatalf("exceeded symbol bounds: reserved=%d visits=%d entries=%d", symState.symbolReserved, symState.symbolVisits, symState.symbolEntries)
+		}
+	})
+
+	t.Run("undeclared symbol exceeding maxInspectSymbolEntries returns bounded truncated preview", func(t *testing.T) {
+		var arena ast.SymbolExtraArena
+		makeUndeclaredWithExports := func(name string, count int) *ast.Symbol {
+			sym := ast.NewSymbol()
+			sym.SetName(name)
+			sym.SetFlags(ast.SymbolFlagsValueModule)
+			tbl := ast.NewSymbolTableWithCapacity(count)
+			for i := range count {
+				child := ast.NewSymbol()
+				cname := fmt.Sprintf("E%d", i)
+				child.SetName(cname)
+				child.SetFlags(ast.SymbolFlagsVariable)
+				tbl.Set(cname, child)
+			}
+			sym.SetExports(tbl, &arena)
+			return sym
+		}
+
+		// Exact cap: not truncated.
+		exactSym := makeUndeclaredWithExports("ExactGlobal", maxInspectSymbolEntries)
+		exactState := &inspectState{}
+		exactInfo := builder.buildSymbolInfo(exactSym, exactState, maxInspectDepth-1)
+		if exactInfo == nil || exactInfo.Id == 0 || len(exactInfo.Exports) != maxInspectSymbolEntries || exactInfo.Truncated {
+			t.Fatalf("exact cap undeclared symbol: id=%d exports=%d truncated=%v", exactInfo.Id, len(exactInfo.Exports), exactInfo.Truncated)
+		}
+
+		// Over cap: nested undeclared symbol (like Type.Symbol for globalThis)
+		// keeps a bounded preview of maxInspectSymbolEntries exports with Truncated=true.
+		overSym := makeUndeclaredWithExports("HugeGlobal", maxInspectSymbolEntries+250)
+		overState := &inspectState{}
+		overInfo := builder.buildSymbolInfo(overSym, overState, maxInspectDepth-1)
+		if overInfo == nil || overInfo.Id == 0 || len(overInfo.Exports) != maxInspectSymbolEntries || !overInfo.Truncated {
+			t.Fatalf("over cap undeclared symbol: id=%d exports=%d truncated=%v, want non-zero id, %d exports, true", overInfo.Id, len(overInfo.Exports), overInfo.Truncated, maxInspectSymbolEntries)
+		}
+		if overState.symbolEntries != maxInspectSymbolEntries || overState.symbolReserved != 0 {
+			t.Fatalf("over cap state: entries=%d reserved=%d", overState.symbolEntries, overState.symbolReserved)
+		}
+
+		// When the shared budget is already exhausted, an undeclared symbol with
+		// zero visible entries (only internal symbols) stays Truncated=false.
+		internalOnly := ast.NewSymbol()
+		internalOnly.SetName("InternalOnly")
+		internalOnly.SetFlags(ast.SymbolFlagsInterface)
+		internalChild := ast.NewSymbol()
+		internalChild.SetName("\xFEcall")
+		internalChild.SetFlags(ast.SymbolFlagsMethod)
+		internalOnly.SetMembers(ast.SymbolTableOf("\xFEcall", internalChild), &arena)
+
+		exhaustedState := &inspectState{symbolEntries: maxInspectSymbolEntries}
+		internalInfo := builder.buildSymbolInfo(internalOnly, exhaustedState, maxInspectDepth-1)
+		if internalInfo == nil || internalInfo.Truncated {
+			t.Fatalf("undeclared symbol with zero visible entries should keep Truncated=false, got %+v", internalInfo)
+		}
+		exhaustedOverInfo := builder.buildSymbolInfo(overSym, exhaustedState, maxInspectDepth-1)
+		if exhaustedOverInfo == nil || len(exhaustedOverInfo.Exports) != 0 || !exhaustedOverInfo.Truncated {
+			t.Fatalf("exhausted undeclared symbol with visible exports should return truncated stub, got %+v", exhaustedOverInfo)
+		}
+	})
+
+	t.Run("tuple of two typeof globalThis marks exhausted second stub as Truncated", func(t *testing.T) {
+		rootDir := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(rootDir.Dir, "global_this_tuple_inspector.ts")
+		code := `declare const pair: [typeof globalThis, typeof globalThis];
+export const ref = pair;
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram failed: %v", err)
+		}
+		sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		if sf == nil {
+			t.Fatal("missing source file")
+		}
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+
+		var pairIdent *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if pairIdent != nil {
+				return
+			}
+			if ast.IsIdentifier(n) && n.Text() == "pair" && n.Parent != nil && ast.IsVariableDeclaration(n.Parent) && n.Parent.AsVariableDeclaration().Initializer == n {
+				pairIdent = n
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(sf.AsNode())
+		if pairIdent == nil {
+			t.Fatal("missing pair reference")
+		}
+
+		b := NewBuilder(typeChecker, sf)
+		pairType := GetTypeAtNode(typeChecker, pairIdent)
+		state := &inspectState{}
+		info := b.buildTypeInfo(pairType, state, maxInspectDepth)
+		if info == nil || len(info.TypeArguments) != 2 {
+			t.Fatalf("expected tuple TypeInfo with 2 TypeArguments, got %+v", info)
+		}
+		if state.symbolEntries > maxInspectSymbolEntries || state.symbolReserved != 0 || state.reserved != 0 {
+			t.Fatalf("budget invariant violated: entries=%d symbolReserved=%d reserved=%d", state.symbolEntries, state.symbolReserved, state.reserved)
+		}
+
+		firstSym := info.TypeArguments[0].Symbol
+		secondSym := info.TypeArguments[1].Symbol
+		if firstSym == nil || secondSym == nil {
+			t.Fatalf("expected globalThis symbols on both tuple elements, got first=%+v second=%+v", firstSym, secondSym)
+		}
+		if len(firstSym.Exports) == 0 || len(firstSym.Exports) > maxInspectSymbolEntries {
+			t.Fatalf("expected bounded non-empty exports on first globalThis, got %d", len(firstSym.Exports))
+		}
+		// Standard lib.dom + ES libs exceed maxInspectSymbolEntries exports on
+		// globalThis, so the first tuple element exhausts the shared cap and
+		// the second element's undeclared stub must report Truncated=true.
+		if !secondSym.Truncated {
+			t.Fatalf("expected second globalThis symbol in tuple to have Truncated=true (entries=%d, firstExports=%d, secondExports=%d), got %+v", state.symbolEntries, len(firstSym.Exports), len(secondSym.Exports), secondSym)
 		}
 	})
 }

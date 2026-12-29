@@ -375,6 +375,7 @@ export interface SymbolInfo {
   valueDeclaration?: NodeInfo;
   members?: SymbolInfo[];
   exports?: SymbolInfo[];
+  truncated?: boolean;
 }
 
 /**
@@ -447,6 +448,7 @@ export interface FlowInfo {
 export interface FlowGraph {
   nodes: FlowGraphNode[];
   edges: FlowEdge[];
+  truncated?: boolean;
 }
 
 /**

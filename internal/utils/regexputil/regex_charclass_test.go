@@ -2,6 +2,7 @@ package regexputil
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -234,6 +235,94 @@ func TestIterateRegexCharacterClasses_Malformed(t *testing.T) {
 		if ok {
 			t.Errorf("expected ok=false for %q", p)
 		}
+	}
+	// Under v flag, an unterminated or malformed outer class must not invoke
+	// cb for already-closed inner classes.
+	for _, p := range []string{"[[a]", "[[]", `[[a][\c`, `[[a][\`} {
+		called := 0
+		ok := IterateRegexCharacterClasses(p, RegexFlags{UnicodeSets: true}, func(s, e int) {
+			called++
+		})
+		if ok {
+			t.Errorf("expected ok=false for malformed v-flag pattern %q", p)
+		}
+		if called != 0 {
+			t.Errorf("malformed v-flag pattern %q invoked cb %d times, want 0", p, called)
+		}
+	}
+	// A completed earlier top-level class is reported before a later malformed
+	// top-level class returns ok=false.
+	var got [][2]int
+	ok := IterateRegexCharacterClasses("[a][[b]", RegexFlags{UnicodeSets: true}, func(s, e int) {
+		got = append(got, [2]int{s, e})
+	})
+	if ok {
+		t.Fatal("expected ok=false for trailing malformed class")
+	}
+	want := [][2]int{{0, 3}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestIterateRegexCharacterClasses_DeepVFlagNesting5000(t *testing.T) {
+	const depth = 5000
+	pattern := strings.Repeat("[", depth) + "x" + strings.Repeat("]", depth)
+	got := make([][2]int, 0, depth)
+	ok := IterateRegexCharacterClasses(pattern, RegexFlags{UnicodeSets: true}, func(s, e int) {
+		got = append(got, [2]int{s, e})
+	})
+	if !ok {
+		t.Fatal("expected ok=true for valid deeply nested v-flag class")
+	}
+	if len(got) != depth {
+		t.Fatalf("got %d callbacks, want %d", len(got), depth)
+	}
+	// Exact post-order (innermost first).
+	for k := range depth {
+		wantStart := depth - 1 - k
+		wantEnd := depth + 2 + k
+		if got[k] != [2]int{wantStart, wantEnd} {
+			t.Fatalf("callback %d = %v, want [%d %d]", k, got[k], wantStart, wantEnd)
+		}
+	}
+
+	// Unterminated deep nesting must return ok=false with zero callbacks.
+	malformed := strings.Repeat("[", depth) + "x" + strings.Repeat("]", depth-1)
+	called := 0
+	if IterateRegexCharacterClasses(malformed, RegexFlags{UnicodeSets: true}, func(s, e int) {
+		called++
+	}) {
+		t.Fatal("expected ok=false for unterminated deep v-flag class")
+	}
+	if called != 0 {
+		t.Fatalf("unterminated deep v-flag class invoked cb %d times, want 0", called)
+	}
+}
+
+func TestIterateRegexCharacterClasses_VFlagTreeOrder(t *testing.T) {
+	cases := []struct {
+		pattern string
+		want    [][2]int
+	}{
+		// Complex nested siblings + set ops + negated inner classes
+		{"[[a[b]][c[d--[e]]]]", [][2]int{{3, 6}, {1, 7}, {13, 16}, {9, 17}, {7, 18}, {0, 19}}},
+		{"[^[^a][^b]]", [][2]int{{2, 6}, {6, 10}, {0, 11}}},
+		{`[[\]][a\q{b]c}][d]]`, [][2]int{{1, 5}, {5, 15}, {15, 18}, {0, 19}}},
+	}
+	for _, c := range cases {
+		t.Run(c.pattern, func(t *testing.T) {
+			var got [][2]int
+			ok := IterateRegexCharacterClasses(c.pattern, RegexFlags{UnicodeSets: true}, func(s, e int) {
+				got = append(got, [2]int{s, e})
+			})
+			if !ok {
+				t.Fatalf("scan failed for %q", c.pattern)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("%q: got %v, want %v", c.pattern, got, c.want)
+			}
+		})
 	}
 }
 

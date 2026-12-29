@@ -19,6 +19,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/testutil"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
@@ -2445,4 +2446,69 @@ func TestNoUselessBackreferenceSkipsLazyInlineGlobals(t *testing.T) {
 	if offListeners[ast.KindCallExpression] != nil || offListeners[ast.KindNewExpression] != nil {
 		t.Fatal("unexpected call/new listeners when inline globals disable RegExp roots")
 	}
+}
+
+func TestNoUselessBackreferenceDeeplyNestedGroups(t *testing.T) {
+	const depth = 10000
+	openCap := strings.Repeat("(", depth)
+	closeCap := strings.Repeat(")", depth)
+	openNonCap := strings.Repeat("(?:", depth)
+
+	t.Run("parser handles depth 10000 iteratively", func(t *testing.T) {
+		root, backrefs, ok := parsePattern(openCap+`\1`+closeCap, regexputil.RegexFlags{})
+		if !ok || root == nil || len(backrefs) != 1 {
+			t.Fatalf("parsePattern nested failed: ok=%v root=%v backrefs=%d", ok, root != nil, len(backrefs))
+		}
+		if len(backrefs[0].resolved) != 1 || backrefs[0].resolved[0].start != 0 || backrefs[0].resolved[0].end != 2*depth+2 {
+			t.Fatalf("unexpected resolved outer group: %+v", backrefs[0].resolved)
+		}
+
+		// Quantifiers after closing parens at deep nesting.
+		const quantDepth = 2000
+		_, qBackrefs, qOk := parsePattern(
+			strings.Repeat("(", quantDepth)+"a"+strings.Repeat(")+", quantDepth)+`\1`,
+			regexputil.RegexFlags{},
+		)
+		if !qOk || len(qBackrefs) != 1 || len(qBackrefs[0].resolved) != 1 {
+			t.Fatalf("parsePattern quantified deep groups failed: ok=%v backrefs=%d", qOk, len(qBackrefs))
+		}
+
+		// Malformed unclosed deep groups fail cleanly without stack overflow.
+		if _, _, ok := parsePattern(openCap+`\1`+strings.Repeat(")", depth-1), regexputil.RegexFlags{}); ok {
+			t.Fatal("expected unclosed deeply nested pattern to return ok=false")
+		}
+		if _, _, ok := parsePattern(openCap+`\1`+closeCap+")", regexputil.RegexFlags{}); ok {
+			t.Fatal("expected extra closing paren pattern to return ok=false")
+		}
+	})
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUselessBackreferenceRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `const re = /` + openNonCap + `(a)\1` + closeCap + `/;`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `const re = /` + openCap + `\1` + closeCap + `/;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "nested", Line: 1, Column: 12},
+				},
+			},
+			{
+				Code: `const re = /` + openNonCap + `\1(a)` + closeCap + `/;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "forward", Line: 1, Column: 12},
+				},
+			},
+			{
+				Code: `const re = /` + openNonCap + `(?<=(a)\1)` + closeCap + `/;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "backward", Line: 1, Column: 12},
+				},
+			},
+		},
+	)
 }

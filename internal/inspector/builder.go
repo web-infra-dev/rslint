@@ -6,23 +6,29 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
-// maxInspectDepth and maxInspectTypes bound recursive Type/Symbol/Signature
-// inspection so cyclic or infinitely expanding generic types cannot overflow
-// the stack or blow up response size.
+// maxInspectDepth, maxInspectTypes, maxInspectSymbols, and
+// maxInspectSymbolEntries bound recursive Type/Symbol/Signature inspection so
+// cyclic, infinitely expanding, or wide graphs (such as global Window/lib
+// tables) cannot overflow the stack or blow up response size.
 const (
-	maxInspectDepth = 8
-	maxInspectTypes = 64
+	maxInspectDepth         = 8
+	maxInspectTypes         = 64
+	maxInspectSymbols       = 64
+	maxInspectSymbolEntries = 1024
 )
 
-// inspectState tracks active-path nodes and total non-leaf type expansions
-// during BuildTypeInfo, BuildSignatureInfo, and BuildSymbolInfo traversal so
-// back-edges and deep/expanding graphs degrade to shallow stubs.
+// inspectState tracks active-path nodes and total non-leaf expansions during
+// BuildTypeInfo, BuildSignatureInfo, and BuildSymbolInfo traversal so
+// back-edges and deep/wide/expanding graphs degrade to shallow stubs.
 type inspectState struct {
-	types      map[*checker.Type]struct{}
-	signatures map[*checker.Signature]struct{}
-	symbols    map[*ast.Symbol]struct{}
-	typeVisits int
-	reserved   int
+	types          map[*checker.Type]struct{}
+	signatures     map[*checker.Signature]struct{}
+	symbols        map[*ast.Symbol]struct{}
+	typeVisits     int
+	reserved       int
+	symbolVisits   int
+	symbolReserved int
+	symbolEntries  int
 }
 
 func (s *inspectState) canVisitType(t *checker.Type, depth int) bool {
@@ -45,6 +51,33 @@ func (s *inspectState) reserveTypeVisits(count int) int {
 		count = rem
 	}
 	s.reserved += count
+	return count
+}
+
+func isLeafSymbol(sym *ast.Symbol) bool {
+	return sym.Members().Len() == 0 && sym.Exports().Len() == 0
+}
+
+func (s *inspectState) canVisitSymbol(sym *ast.Symbol, depth int) bool {
+	if sym == nil || depth <= 0 || IsInternalSymbol(sym) || isLeafSymbol(sym) {
+		return false
+	}
+	_, seen := s.symbols[sym]
+	return !seen
+}
+
+func (s *inspectState) reserveSymbolVisits(count int) int {
+	if count <= 0 {
+		return 0
+	}
+	rem := maxInspectSymbols - s.symbolVisits - s.symbolReserved
+	if rem <= 0 {
+		return 0
+	}
+	if count > rem {
+		count = rem
+	}
+	s.symbolReserved += count
 	return count
 }
 

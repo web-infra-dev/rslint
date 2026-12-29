@@ -65,6 +65,12 @@ export const SymbolInfoView: React.FC<SymbolInfoViewProps> = ({ info }) => {
       {info.exports && info.exports.length > 0 && (
         <LazySymbolArray label="Exports" items={info.exports} />
       )}
+
+      {info.truncated && (
+        <div className="text-[10px] text-amber-600 dark:text-amber-400 py-0.5">
+          Members/exports truncated to fit inspector budget
+        </div>
+      )}
     </div>
   );
 };

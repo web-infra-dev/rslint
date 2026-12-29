@@ -93,6 +93,11 @@ export const FlowGraphSection: React.FC<FlowGraphSectionProps> = ({ info }) => {
     <div className="mt-3 pt-3 border-t border-gray-200 dark:border-gray-700">
       <div className="text-gray-500 text-[10px] mb-2">
         Graph: {info.graph.nodes.length} nodes, {info.graph.edges.length} edges
+        {info.graph.truncated && (
+          <span className="ml-1 text-amber-600 dark:text-amber-400">
+            (truncated)
+          </span>
+        )}
       </div>
       <div className="border border-gray-200 rounded bg-gray-50 p-2 dark:border-gray-700 dark:bg-gray-900">
         <FlowGraphView graph={info.graph} onNodeHover={handleNodeHover} />
