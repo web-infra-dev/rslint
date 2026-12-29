@@ -62,8 +62,11 @@ var NoDoneCallbackRule = rule.Rule{
 	Name:   "jest/no-done-callback",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.MayContainJestBlock(ctx) && !utils.MayContainJestHook(ctx) {
-			return nil
+		if !utils.MayContainJestTest(ctx) && !utils.MayContainJestHook(ctx) {
+			if !rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "each") ||
+				(!utils.MayContainJestDescribe(ctx) && !utils.MayContainJestUtilities(ctx)) {
+				return nil
+			}
 		}
 		ruleCtx := ctx
 		analysis := utils.GetJestCallAnalysis(ruleCtx)

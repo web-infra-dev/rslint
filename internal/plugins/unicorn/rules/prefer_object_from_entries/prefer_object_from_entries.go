@@ -18,9 +18,11 @@ import (
 //go:embed prefer_object_from_entries.schema.json
 var schemaJSON []byte
 
+const maxCallGateNames = 8
+
 type parsedOptions struct {
 	functions     []string
-	callGateNames []string
+	callGateNames []string // nil when > maxCallGateNames or contains empty leaf
 }
 
 var defaultOptions = parsedOptions{
@@ -33,34 +35,60 @@ func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
 		return defaultOptions
 	}
 	return rule.CachedByOptions(ctx, options, func() parsedOptions {
-		settings, ok := options[0].(map[string]any)
-		if !ok {
-			return defaultOptions
-		}
-		configured, ok := settings["functions"].([]any)
-		if !ok || len(configured) == 0 {
-			return defaultOptions
-		}
-		functions := make([]string, 0, len(configured)+len(defaultOptions.functions))
-		callGateNames := make([]string, 0, len(configured)+len(defaultOptions.callGateNames))
-		callGateNames = append(callGateNames, defaultOptions.callGateNames...)
-		for _, value := range configured {
-			if name, ok := value.(string); ok {
-				trimmed := ecmascript.StringTrim(name)
-				functions = append(functions, trimmed)
-				leaf := trimmed
-				if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
-					leaf = trimmed[dot+1:]
-				}
-				callGateNames = append(callGateNames, leaf)
-			}
-		}
-		if len(functions) == 0 {
-			return defaultOptions
-		}
-		functions = append(functions, defaultOptions.functions...)
-		return parsedOptions{functions: functions, callGateNames: callGateNames}
+		return parseOptions(options)
 	})
+}
+
+func parseOptions(options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	settings, ok := options[0].(map[string]any)
+	if !ok {
+		return defaultOptions
+	}
+	configured, ok := settings["functions"].([]any)
+	if !ok || len(configured) == 0 {
+		return defaultOptions
+	}
+	functions := make([]string, 0, len(configured)+len(defaultOptions.functions))
+	callGateNames := make([]string, len(defaultOptions.callGateNames), maxCallGateNames)
+	copy(callGateNames, defaultOptions.callGateNames)
+	disableCallGate := false
+	for _, value := range configured {
+		name, ok := value.(string)
+		if !ok {
+			continue
+		}
+		trimmed := ecmascript.StringTrim(name)
+		functions = append(functions, trimmed)
+		if disableCallGate {
+			continue
+		}
+		leaf := trimmed
+		if dot := strings.LastIndexByte(trimmed, '.'); dot >= 0 {
+			leaf = trimmed[dot+1:]
+		}
+		if leaf == "" {
+			disableCallGate = true
+			callGateNames = nil
+			continue
+		}
+		if slices.Contains(callGateNames, leaf) {
+			continue
+		}
+		if len(callGateNames) >= maxCallGateNames {
+			disableCallGate = true
+			callGateNames = nil
+			continue
+		}
+		callGateNames = append(callGateNames, leaf)
+	}
+	if len(functions) == 0 {
+		return defaultOptions
+	}
+	functions = append(functions, defaultOptions.functions...)
+	return parsedOptions{functions: functions, callGateNames: callGateNames}
 }
 
 var PreferObjectFromEntriesRule = rule.Rule{
@@ -70,7 +98,8 @@ var PreferObjectFromEntriesRule = rule.Rule{
 		opts := resolveOptions(ctx, options)
 		hasForOf := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") &&
 			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "of")
-		hasCall := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.callGateNames...)
+		hasCall := len(opts.callGateNames) == 0 ||
+			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.callGateNames...)
 		if !hasForOf && !hasCall {
 			return nil
 		}

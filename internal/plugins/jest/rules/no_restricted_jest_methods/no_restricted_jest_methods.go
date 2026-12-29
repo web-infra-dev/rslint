@@ -38,6 +38,8 @@ func buildRestrictedJestMethodWithMessage(method string, message string) rule.Ru
 	}
 }
 
+const maxPreFilterNames = 8
+
 type parsedOptions struct {
 	methods map[string]restrictedMethod
 	names   []string
@@ -63,11 +65,9 @@ func parseOptions(options []any) parsedOptions {
 	}
 
 	restricted := make(map[string]restrictedMethod, len(raw))
-	names := make([]string, 0, len(raw))
 	for method, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[method] = restrictedMethod{}
-			names = append(names, method)
 			continue
 		}
 
@@ -78,7 +78,6 @@ func parseOptions(options []any) parsedOptions {
 
 		if message == "" {
 			restricted[method] = restrictedMethod{}
-			names = append(names, method)
 			continue
 		}
 
@@ -86,7 +85,18 @@ func parseOptions(options []any) parsedOptions {
 			Message: message,
 			HasMsg:  true,
 		}
-		names = append(names, method)
+	}
+
+	var names []string
+	if len(restricted) > 0 && len(restricted) <= maxPreFilterNames {
+		names = make([]string, 0, len(restricted))
+		for method := range restricted {
+			if method == "" {
+				names = nil
+				break
+			}
+			names = append(names, method)
+		}
 	}
 
 	return parsedOptions{methods: restricted, names: names}
@@ -119,7 +129,10 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 			return nil
 		}
 		restricted := resolveOptions(ctx, options)
-		if len(restricted.methods) == 0 ||
+		if len(restricted.methods) == 0 {
+			return nil
+		}
+		if len(restricted.names) > 0 &&
 			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
 			return nil
 		}

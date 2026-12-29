@@ -4,11 +4,14 @@
 package prefer_object_from_entries_test
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_object_from_entries"
@@ -556,4 +559,62 @@ func TestPreferObjectFromEntriesASTBoundaries(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestPreferObjectFromEntriesOptionGateDeduplicationAndCap(t *testing.T) {
+	// 65 configured functions sharing the same `fromPairs` leaf deduplicate
+	// to the 2-name gate (`reduce`, `fromPairs`) and still skip non-matching files.
+	repeated := make([]any, 65)
+	for i := range repeated {
+		repeated[i] = fmt.Sprintf("lib%d.fromPairs", i)
+	}
+	repeatedOpts := []any{map[string]any{"functions": repeated}}
+
+	// > 8 distinct leaf names bypass the upfront per-name scan and keep the
+	// CallExpression listener registered without losing diagnostic parity.
+	distinct := make([]any, 12)
+	for i := range distinct {
+		distinct[i] = fmt.Sprintf("customFromEntries%d", i)
+	}
+	largeOpts := []any{map[string]any{"functions": distinct}}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&prefer_object_from_entries.PreferObjectFromEntriesRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `const x = other(pairs);`, FileName: "case.js", Options: repeatedOpts},
+			{Code: `const x = other(pairs);`, FileName: "case.js", Options: largeOpts},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:     `const x = lib64.fromPairs(pairs);`,
+				FileName: "case.js",
+				Options:  repeatedOpts,
+				Output:   []string{`const x = Object.fromEntries(pairs);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "function", Message: "Prefer `Object.fromEntries()` over `lib64.fromPairs()`.", Line: 1, Column: 11, EndLine: 1, EndColumn: 26},
+				},
+			},
+			{
+				Code:     `const x = customFromEntries11(pairs);`,
+				FileName: "case.js",
+				Options:  largeOpts,
+				Output:   []string{`const x = Object.fromEntries(pairs);`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "function", Message: "Prefer `Object.fromEntries()` over `customFromEntries11()`.", Line: 1, Column: 11, EndLine: 1, EndColumn: 30},
+				},
+			},
+		},
+	)
+
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/plain.js", PathKey: "/plain.js"}, `const x = other(pairs);`, core.ScriptKindJS)
+	ctx := rule.RuleContext{SourceFile: plain}
+	if listeners := prefer_object_from_entries.PreferObjectFromEntriesRule.Run(ctx, repeatedOpts); listeners != nil {
+		t.Fatalf("expected deduplicated repeated leaves to skip plain file, got %d listeners", len(listeners))
+	}
+	if listeners := prefer_object_from_entries.PreferObjectFromEntriesRule.Run(ctx, largeOpts); listeners[ast.KindCallExpression] == nil {
+		t.Fatal("expected large distinct option list (> 8) to keep CallExpression listener registered")
+	}
 }

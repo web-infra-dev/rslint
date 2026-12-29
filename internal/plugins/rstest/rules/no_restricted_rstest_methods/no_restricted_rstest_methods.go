@@ -19,6 +19,8 @@ type restriction struct {
 	HasMessage bool
 }
 
+const maxPreFilterNames = 8
+
 type parsedOptions struct {
 	methods map[string]restriction
 	names   []string
@@ -43,11 +45,9 @@ func parseOptions(rawOptions []any) parsedOptions {
 	}
 
 	restricted := make(map[string]restriction, len(raw))
-	names := make([]string, 0, len(raw))
 	for member, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[member] = restriction{}
-			names = append(names, member)
 			continue
 		}
 		message, ok := rawMessage.(string)
@@ -56,12 +56,23 @@ func parseOptions(rawOptions []any) parsedOptions {
 		}
 		if message == "" {
 			restricted[member] = restriction{}
-			names = append(names, member)
 			continue
 		}
 		restricted[member] = restriction{Message: message, HasMessage: true}
-		names = append(names, member)
 	}
+
+	var names []string
+	if len(restricted) > 0 && len(restricted) <= maxPreFilterNames {
+		names = make([]string, 0, len(restricted))
+		for member := range restricted {
+			if member == "" {
+				names = nil
+				break
+			}
+			names = append(names, member)
+		}
+	}
+
 	return parsedOptions{methods: restricted, names: names}
 }
 
@@ -92,7 +103,10 @@ var NoRestrictedRstestMethodsRule = rule.Rule{
 			return nil
 		}
 		restricted := resolveOptions(ctx, options)
-		if len(restricted.methods) == 0 ||
+		if len(restricted.methods) == 0 {
+			return nil
+		}
+		if len(restricted.names) > 0 &&
 			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
 			return nil
 		}
