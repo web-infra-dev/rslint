@@ -4227,6 +4227,24 @@ function f(mk: () => any) {
 		{Code: `function f() { const a = 1; try { work(); } catch (e) { console.error(e, a); } }`},
 		{Code: `function f() { const a = 1; try { work(); } finally { console.log(a); } }`},
 		{Code: `function f() { const a = 1; try { work(); } catch (e) { console.error(e); return; } return a; }`},
+		// Exported module declarations (direct, destructured, redeclared, local export).
+		{Code: `export const x = 1;`},
+		{Code: `export let { a, b: [c] } = obj;`},
+		{Code: `export var v = 1; var v = 2;`},
+		{Code: `var v = 1; export var v = 2;`},
+		{Code: `export let x = 1; x = 2;`},
+		{Code: `let a = 1; export { a }; export function f() { const b = 2; return b; }`},
+		// Nested blocks with inner declarations, barriers, try/do/enum, and closure captures.
+		{Code: `function f(c1: boolean, c2: boolean) { const a = 1; if (c1) { const b = 2; if (c2) { const c = 3; return a + b + c; } return b; } return a; }`},
+		{Code: `function f(cond: () => boolean) { const a = 1; do { work(); } while (cond() && a > 0); }`},
+		{Code: `function f() { const a = 1; enum E { X = 0, Y = 1 } return [a, E]; }`},
+		{Code: `function f() { const a = 1; enum E { X = a } return E; }`},
+		{Code: `function f() { const a = 1; const obj = { get v() { return a; } }; return obj; }`},
+		{Code: `function f() { const a = 1; function inner() { return a; } return inner; }`},
+		{Code: `function f(cond: boolean) { let result = 1; if (cond) { result = 2; } return { result }; }`},
+		{Code: `function f(cond: boolean) { let result = 1; if (cond) { result = 2; } return { [result]: 1 }; }`},
+		{Code: `function f(arr: number[]) { let i = 0; i++; return arr[i]; }`},
+		{Code: `window = {} as any;`},
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
@@ -5072,6 +5090,196 @@ dead = 3;`,
 }`,
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
 		},
+		// Exported module destructuring still checks side-effect writes in computed keys,
+		// and `export let` inside a namespace is not a file-level module export.
+		{
+			Code:   `let k = 1; export const { [k = 2]: a } = obj; void a; console.log(k);`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 5}},
+		},
+		{
+			Code:   `export namespace N { export let x = 1; x = 2; console.log(x); }`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 33}},
+		},
+		// Nested block shadowing, barriers pausing outer frames, and outer multi-write overwrites.
+		{
+			Code: `function f(c: boolean) {
+  const outer = 1;
+  if (c) {
+    const innerLive = 2;
+    console.log(innerLive);
+    return;
+    console.log(outer);
+    const afterBarrier = 3;
+    console.log(afterBarrier);
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(c1: boolean, c2: boolean) {
+  const x = 1;
+  if (c1) {
+    const y = 2;
+    if (c2) {
+      const x = 3;
+      console.log(x, y);
+    }
+  }
+  return;
+  console.log(x);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  let m = 1;
+  {
+    const y = 2;
+    console.log(y);
+    m = 2;
+  }
+  console.log(m);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		// `try`, `do`, `enum`, and nested-function shadowing / barrier / capture edge cases.
+		{
+			Code: `function f() {
+  const a = 1;
+  try {
+    throw new Error();
+    console.log(a);
+  } catch {}
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const a = 1;
+  try {
+    const a = 2;
+    console.log(a);
+  } catch {}
+  return;
+  console.log(a);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const a = 1;
+  do {
+    return;
+  } while (a);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const a = 1;
+  do {
+    const a = 2;
+    console.log(a);
+  } while (false);
+  return;
+  console.log(a);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const A = 1;
+  enum E {
+    A = 2,
+    B = A,
+  }
+  return E;
+  console.log(A);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const a = 1;
+  enum E {
+    [class { static { throw 1; } }.name] = 1,
+  }
+  return [a, E];
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f() {
+  const a = 1;
+  const fn = (a: number) => a;
+  return fn;
+  console.log(a);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function outer() {
+  function inner(a: number, b = (a = 2)) {
+    a = 3;
+    return [a, b];
+  }
+  return inner;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 34}},
+		},
+		// Property-name collisions, JSX attribute collisions, script globals, and early-stop file scan.
+		{
+			Code: `let result = 1;
+export function useTop() {
+  return result;
+}
+export function other(obj: any) {
+  let result = 1;
+  void obj.result;
+  void ({ result: 3 });
+  result = 2;
+  return result;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 6, Column: 7}},
+		},
+		{
+			Code: `function App(props: any) {
+  let title = "a";
+  void (<div title={props.other} />);
+  title = "b";
+  return <div>{title}</div>;
+}`,
+			Tsx:    true,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 7}},
+		},
+		{
+			Code:            `var g = 1; g = 2; console.log(g);`,
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors:          []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 1, Column: 5}},
+		},
+		{
+			Code: `const top = 1;
+export function f0(c: boolean) {
+  let a = 1;
+  if (c) {
+    console.log(top);
+  }
+  a = 2;
+  return a;
+}
+export function f1(c: boolean) {
+  let b = 1;
+  if (c) {
+    console.log(1);
+  }
+  b = 2;
+  return b;
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 3, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 11, Column: 7},
+			},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
@@ -5319,6 +5527,83 @@ func BenchmarkNoUselessAssignmentStructuredAndArrows(b *testing.B) {
 	})
 }
 
+func BenchmarkNoUselessAssignmentNestedBlocksExportsAndCaptures(b *testing.B) {
+	var exported strings.Builder
+	for i := range 60 {
+		fmt.Fprintf(&exported, "export const EXPORTED_%d = %d;\n", i, i)
+	}
+	exported.WriteString("const TOP_TAG = 'v1';\n")
+	for i := range 40 {
+		fmt.Fprintf(&exported, `export function handle%d(obj: { result: number; count: number }, flag: boolean) {
+  const tag = TOP_TAG;
+  const val = obj.result + obj.count;
+  const cfg = { result: val, tag };
+  if (flag) {
+    const inner = cfg.result + 1;
+    if (inner > 0) {
+      const deep = inner * 2;
+      try {
+        return { result: deep, tag };
+      } catch {
+        return { result: 0, tag: '' };
+      }
+    }
+  }
+  return cfg;
+}
+`, i)
+	}
+	b.Run("ExportedConstantsAndPropertyCollisions", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/exported.ts", exported.String(), core.ScriptKindTS, false)
+	})
+
+	var nested strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&nested, `export function nested%d(items: number[], flag: boolean, cond: () => boolean) {
+  const a = items.length;
+  const b = a + 1;
+  const c = b + 2;
+  if (flag) {
+    const d = c + 1;
+    if (d > 0) {
+      const e = d + 1;
+      do {
+        const f = e + a;
+        if (f > 10) {
+          const cb = () => b + f;
+          return cb;
+        }
+      } while (cond());
+    }
+  }
+  return () => a + c;
+}
+`, i)
+	}
+	b.Run("NestedBlocksDoTryAndClosures", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/nested.ts", nested.String(), core.ScriptKindTS, false)
+	})
+
+	var propAssign strings.Builder
+	propAssign.WriteString("export class State {\n  a = 0; b = 0; c = 0; items: number[] = [];\n")
+	for i := range 30 {
+		fmt.Fprintf(&propAssign, `  update%d(x: number, y: number) {
+    const sum = x + y;
+    this.a = sum;
+    this.b += x;
+    this.c++;
+    this.items[0] = y;
+    this.items[1]++;
+    return this.a + this.b + this.c;
+  }
+`, i)
+	}
+	propAssign.WriteString("}\n")
+	b.Run("PropertyAndElementAssignments", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/prop_assign.ts", propAssign.String(), core.ScriptKindTS, false)
+	})
+}
+
 // TestFastLivenessWalkerDifferentialParity compares the full fast-path + CFG
 // pipeline against CFG-only across hundreds of randomly generated programs
 // combining structured control flow, shadowing, destructuring, throwing static
@@ -5355,7 +5640,7 @@ func TestFastLivenessWalkerDifferentialParity(t *testing.T) {
 		}
 		cond := conditions[rng.IntN(len(conditions))]
 		v := vars[rng.IntN(len(vars))]
-		switch rng.IntN(10) {
+		switch rng.IntN(12) {
 		case 0:
 			return genStmt(depth-1) + "\n" + genStmt(depth-1)
 		case 1:
@@ -5383,6 +5668,10 @@ func TestFastLivenessWalkerDifferentialParity(t *testing.T) {
 			return fmt.Sprintf("for (const k in obj) { void k; %s }", genStmt(depth-1))
 		case 8:
 			return fmt.Sprintf("switch (k) { case %s: const %s = 9; use(%s); break; default: %s }", v, v, v, genStmt(depth-1))
+		case 9:
+			return fmt.Sprintf("do { %s } while (%s);", genStmt(depth-1), cond)
+		case 10:
+			return fmt.Sprintf("enum E%d { %s = 1, M = %s } use(E%d);", depth, v, v, depth)
 		default:
 			return fmt.Sprintf("try { %s } catch (%s) { use(%s); } finally { %s }", genStmt(depth-1), v, v, genStmt(depth-1))
 		}

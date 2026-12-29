@@ -1511,3 +1511,122 @@ func TestBuilderReusesWithoutScopeEvaluator(t *testing.T) {
 		t.Fatal("expected lazy withoutScope evaluator to be initialized during try coercion/binding analysis")
 	}
 }
+
+func TestDeadWritesFromBinderPreconditionFastFail(t *testing.T) {
+	t.Run("parameter write fails precondition before AST walk", func(t *testing.T) {
+		const source = `function f(x: number) { x = 1; return x; }`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/param.ts", PathKey: "/param.ts"}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		fn := sf.Statements.Nodes[0]
+		paramID := fn.ParameterList().Nodes[0].Name()
+		var assignID, readID *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if n.Kind == ast.KindIdentifier && n.Text() == "x" && n != paramID {
+				if n.Parent.Kind == ast.KindBinaryExpression {
+					assignID = n
+				} else {
+					readID = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(fn)
+		writes := []VariableWrite{{Node: paramID, Variable: 0}, {Node: assignID, Variable: 0}}
+		reads := map[*ast.Node]int{readID: 0}
+		if dead, ok := deadWritesFromBinder(fn, reads, writes); ok || len(dead) != 0 {
+			t.Fatalf("deadWritesFromBinder = (%v, %v), want (nil, false)", dead, ok)
+		}
+		dead := DeadWrites(fn, reads, writes, 1, nil)
+		if len(dead) != 1 || dead[0] != paramID {
+			t.Fatalf("DeadWrites = %v, want only parameter write", dead)
+		}
+	})
+
+	t.Run("type assertion write target and nil FlowNode fail precondition", func(t *testing.T) {
+		const source = `function f() { let x: any = 1; (x as any) = 2; return x; }`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/assert.ts", PathKey: "/assert.ts"}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		fn := sf.Statements.Nodes[0]
+		var declID, assertID, readID *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if n.Kind == ast.KindIdentifier && n.Text() == "x" {
+				switch n.Parent.Kind {
+				case ast.KindVariableDeclaration:
+					declID = n
+				case ast.KindAsExpression:
+					assertID = n
+				default:
+					readID = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+		}
+		walk(fn)
+		writes := []VariableWrite{{Node: declID, Variable: 0}, {Node: assertID, Variable: 0}}
+		reads := map[*ast.Node]int{readID: 0}
+		if dead, ok := deadWritesFromBinder(fn, reads, writes); ok || len(dead) != 0 {
+			t.Fatalf("deadWritesFromBinder = (%v, %v), want (nil, false)", dead, ok)
+		}
+		// Unbound identifier read has nil FlowNode and must fast-fail without panic.
+		sfUnbound := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/unbound.ts", PathKey: "/unbound.ts"}, `function g() { let y = 1; return y; }`, core.ScriptKindTS)
+		gFn := sfUnbound.Statements.Nodes[0]
+		var gDecl, gRead *ast.Node
+		var walkG func(*ast.Node)
+		walkG = func(n *ast.Node) {
+			if n.Kind == ast.KindIdentifier && n.Text() == "y" {
+				if n.Parent.Kind == ast.KindVariableDeclaration {
+					gDecl = n
+				} else {
+					gRead = n
+				}
+			}
+			n.ForEachChild(func(c *ast.Node) bool { walkG(c); return false })
+		}
+		walkG(gFn)
+		if dead, ok := deadWritesFromBinder(gFn, map[*ast.Node]int{gRead: 0}, []VariableWrite{{Node: gDecl, Variable: 0}}); ok || len(dead) != 0 {
+			t.Fatalf("unbound deadWritesFromBinder = (%v, %v), want (nil, false)", dead, ok)
+		}
+	})
+}
+
+func BenchmarkDeadWritesFromBinderFastFail(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("function large(x: number) {\n")
+	for i := range 200 {
+		sb.WriteString("  const v")
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(" = x + ")
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(";\n")
+	}
+	sb.WriteString("  x = 1;\n  return x;\n}\n")
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/bench_fast_fail.ts", PathKey: "/bench_fast_fail.ts"}, sb.String(), core.ScriptKindTS)
+	binder.BindSourceFile(sf)
+	fn := sf.Statements.Nodes[0]
+	paramID := fn.ParameterList().Nodes[0].Name()
+	var assignID, readID *ast.Node
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		if n.Kind == ast.KindIdentifier && n.Text() == "x" && n != paramID {
+			if n.Parent.Kind == ast.KindBinaryExpression && n.Parent.AsBinaryExpression().Left == n {
+				assignID = n
+			} else if n.Parent.Kind == ast.KindReturnStatement {
+				readID = n
+			}
+		}
+		n.ForEachChild(func(c *ast.Node) bool { walk(c); return false })
+	}
+	walk(fn)
+	writes := []VariableWrite{{Node: paramID, Variable: 0}, {Node: assignID, Variable: 0}}
+	reads := map[*ast.Node]int{readID: 0}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := deadWritesFromBinder(fn, reads, writes); ok {
+			b.Fatal("expected parameter write to reject binder flow")
+		}
+	}
+}

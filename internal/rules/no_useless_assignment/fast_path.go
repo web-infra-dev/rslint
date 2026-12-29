@@ -1,6 +1,8 @@
 package no_useless_assignment
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -14,6 +16,8 @@ import (
 type assignedSymbol struct {
 	sym         *ast.Symbol
 	root        *ast.Node
+	block       *ast.Node
+	nextInBlock *assignedSymbol
 	firstWrite  *ast.Node
 	extraWrites []*ast.Node
 	reads       []*ast.Node
@@ -45,98 +49,194 @@ func (s *assignedSymbol) allWritesInTryBlock() bool {
 
 const maxChildScanDepth = 4
 
-// A write is live if a read follows it on a straight-line path before the next write.
-// Scan each statement list independently. Single-write bindings (len(extraWrites) == 0)
-// cannot be overwritten by another write in the root, so reads inside guaranteed-reachable
-// structured child statements (with block/loop shadowing tracked on the shadow stack) also
-// prove them live without invoking the full CFG. Leave all multi-write joins and complex
-// syntax (try, switch bodies, loop fallthrough) to cfg.DeadWrites.
-type fastLivenessWalker struct {
-	bySymbol     map[*ast.Symbol]*assignedSymbol
+type livenessFrame struct {
 	locals       ast.SymbolTable
-	shadow0      ast.SymbolTable
-	shadowed     []ast.SymbolTable
 	segment      *ast.Node
 	active       int
 	singleActive int
-	singleOnly   bool
-	exprReads    []*assignedSymbol
+	depth        int // 0 when walking this frame's own statement list; >0 inside child statements
 }
 
-func (w *fastLivenessWalker) pushShadow(locals ast.SymbolTable) bool {
+type exprRead struct {
+	frameIdx int
+	sym      *assignedSymbol
+}
+
+// A write is live if a read follows it on a straight-line path before the next write.
+// Walk outermost pending blocks top-down once using a lexical frame stack so nested
+// blocks are never re-walked. Single-write bindings (len(extraWrites) == 0) cannot
+// be overwritten by another write in the root, so reads inside guaranteed-reachable
+// structured child statements (including try bodies and do-while loops, with inner
+// frames providing exact shadowing) also prove them live without invoking the full
+// CFG. Deferred closure capture checks clear captured bindings within non-file blocks.
+// Leave all multi-write joins and complex syntax (catch/finally, switch bodies, loop
+// fallthrough) to cfg.DeadWrites.
+type fastLivenessWalker struct {
+	ctx                  *rule.RuleContext
+	file                 *ast.Node
+	globalScript         bool
+	bySymbol             map[*ast.Symbol]*assignedSymbol
+	pendingBlocks        map[*ast.Node]*assignedSymbol
+	frames               []livenessFrame
+	minActiveFrame       int
+	singleOnly           bool
+	skipDeferredClosures bool
+	exprReads            []exprRead
+	runSymbols           []*assignedSymbol
+	deferredClosures     []*ast.Node
+	captureNames         map[string]struct{}
+	captureSymbols          map[*ast.Symbol]*assignedSymbol
+}
+
+func runFastLiveness(ctx *rule.RuleContext, collector *assignments) {
+	pendingBlocks := make(map[*ast.Node]*assignedSymbol)
+	blockOrder := make([]*ast.Node, 0, min(len(collector.bySymbol), 16))
+	for _, s := range collector.order {
+		if collector.bySymbol[s.sym] == nil || s.block == nil {
+			continue
+		}
+		head := pendingBlocks[s.block]
+		if head == nil {
+			blockOrder = append(blockOrder, s.block)
+		}
+		s.nextInBlock = head
+		pendingBlocks[s.block] = s
+	}
+	if len(blockOrder) == 0 {
+		return
+	}
+	// Sort outermost blocks before any nested descendant blocks so each block
+	// in pendingBlocks is entered at most once in top-down order.
+	if len(blockOrder) > 1 {
+		slices.SortFunc(blockOrder, func(a, b *ast.Node) int {
+			if diff := a.Pos() - b.Pos(); diff != 0 {
+				return diff
+			}
+			return b.End() - a.End()
+		})
+	}
+	file := ctx.SourceFile.AsNode()
+	var framesBuf [8]livenessFrame
+	var exprReadsBuf [8]exprRead
+	walker := fastLivenessWalker{
+		ctx:           ctx,
+		file:          file,
+		globalScript:  ast.IsGlobalSourceFile(file),
+		bySymbol:      collector.bySymbol,
+		pendingBlocks: pendingBlocks,
+		frames:        framesBuf[:0],
+		exprReads:     exprReadsBuf[:0],
+	}
+	for _, block := range blockOrder {
+		head, ok := walker.pendingBlocks[block]
+		if !ok {
+			continue
+		}
+		walker.run(block, head)
+	}
+}
+
+func (w *fastLivenessWalker) run(block *ast.Node, head *assignedSymbol) {
+	delete(w.pendingBlocks, block)
+	statements := block.Statements()
+	// A case test can contain a write even when the clause has no body.
+	if len(statements) == 0 {
+		return
+	}
+	locals := ast.GetEnclosingBlockScopeContainer(statements[0]).Locals()
 	if locals == nil {
-		return false
-	}
-	if w.shadow0 == nil {
-		w.shadow0 = locals
-		return true
-	}
-	w.shadowed = append(w.shadowed, locals)
-	return true
-}
-
-func (w *fastLivenessWalker) popShadow(pushed bool) {
-	if !pushed {
 		return
 	}
-	if len(w.shadowed) > 0 {
-		w.shadowed = w.shadowed[:len(w.shadowed)-1]
-		return
+	w.frames = append(w.frames[:0], livenessFrame{
+		locals: locals,
+	})
+	w.minActiveFrame = 0
+	// File-level remaining bindings are scanned once by collectRemainingReads
+	// with early stop when fileRootRemaining hits 0; avoid scanning top-level
+	// closures twice when an uncaptured file-level binding remains dead.
+	w.skipDeferredClosures = block == w.file
+	w.runSymbols = w.runSymbols[:0]
+	for s := head; s != nil; s = s.nextInBlock {
+		w.runSymbols = append(w.runSymbols, s)
 	}
-	w.shadow0 = nil
+	w.deferredClosures = w.deferredClosures[:0]
+	for _, stmt := range statements {
+		if !w.walkStmt(stmt) {
+			w.frames[0].active = 0
+			w.frames[0].singleActive = 0
+		}
+	}
+	if !w.skipDeferredClosures && len(w.deferredClosures) != 0 {
+		w.checkDeferredClosures()
+	}
 }
 
-func (w *fastLivenessWalker) isShadowed(name string) bool {
-	if w.shadow0 == nil {
-		return false
-	}
-	if w.shadow0.Get(name) != nil {
-		return true
-	}
-	for _, table := range w.shadowed {
-		if table.Get(name) != nil {
+func (w *fastLivenessWalker) hasSingleActive() bool {
+	for i := len(w.frames) - 1; i >= w.minActiveFrame; i-- {
+		if w.frames[i].singleActive > 0 {
 			return true
 		}
 	}
 	return false
 }
 
-func (w *fastLivenessWalker) run(block *ast.Node) {
-	statements := block.Statements()
-	// A case test can contain a write even when the clause has no body.
-	if len(statements) == 0 {
-		return
-	}
-	w.locals = ast.GetEnclosingBlockScopeContainer(statements[0]).Locals()
-	if w.locals == nil {
-		return
-	}
-	w.shadow0 = nil
-	w.shadowed = w.shadowed[:0]
-	w.active = 0
-	w.singleActive = 0
-	for _, stmt := range statements {
-		if !w.walkStmt(stmt, 0) {
-			w.active = 0
-			w.singleActive = 0
+func (w *fastLivenessWalker) hasAnyActive() bool {
+	for i := len(w.frames) - 1; i >= w.minActiveFrame; i-- {
+		f := &w.frames[i]
+		if f.singleActive > 0 || (f.depth == 0 && f.active > 0) {
+			return true
 		}
+	}
+	return false
+}
+
+func (w *fastLivenessWalker) enterChild() int {
+	savedMin := w.minActiveFrame
+	for i := savedMin; i < len(w.frames); i++ {
+		w.frames[i].depth++
+	}
+	for w.minActiveFrame < len(w.frames) && w.frames[w.minActiveFrame].depth > maxChildScanDepth {
+		w.minActiveFrame++
+	}
+	return savedMin
+}
+
+func (w *fastLivenessWalker) exitChild(savedMin int) {
+	w.minActiveFrame = savedMin
+	for i := savedMin; i < len(w.frames); i++ {
+		w.frames[i].depth--
+	}
+}
+
+func (w *fastLivenessWalker) pushShadowFrame(locals ast.SymbolTable) bool {
+	if locals == nil {
+		return false
+	}
+	w.frames = append(w.frames, livenessFrame{locals: locals, depth: 1})
+	return true
+}
+
+func (w *fastLivenessWalker) popShadowFrame(pushed bool) {
+	if pushed {
+		w.frames = w.frames[:len(w.frames)-1]
 	}
 }
 
 func (w *fastLivenessWalker) activate(id *ast.Node) {
-	s := w.bySymbol[w.locals.Get(id.Text())]
+	f := &w.frames[len(w.frames)-1]
+	s := w.bySymbol[f.locals.Get(id.Text())]
 	if s == nil || s.nextWrite() != id {
 		return
 	}
 	// The first write identifies this run of statements. A barrier starts
 	// a new run without clearing or restoring any other binding's state.
-	if w.active == 0 {
-		w.segment = id
+	if f.active == 0 {
+		f.segment = id
 	}
-	s.segment = w.segment
-	w.active++
+	s.segment = f.segment
+	f.active++
 	if len(s.extraWrites) == 0 {
-		w.singleActive++
+		f.singleActive++
 	}
 }
 
@@ -147,17 +247,44 @@ func (w *fastLivenessWalker) evalExpr(node *ast.Node, nested bool) bool {
 	return w.walkExpr(node)
 }
 
-// walkStmt walks a statement at nesting depth (0 = current block, >0 = child
-// statement whose entry is guaranteed reachable in cfg.DeadWrites) and returns
-// whether active writes can reach the statement immediately following stmt.
-// Nested walks (depth > 0) only prove single-write bindings and never activate
-// new writes.
-func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
+func simpleWriteTarget(expr *ast.Node) *ast.Node {
+	if ast.IsAssignmentExpression(expr, false) && !ast.IsLogicalOrCoalescingAssignmentExpression(expr) {
+		if target := ast.SkipParentheses(expr.AsBinaryExpression().Left); ast.IsIdentifier(target) {
+			return target
+		}
+		return nil
+	}
+	switch expr.Kind {
+	case ast.KindPrefixUnaryExpression:
+		u := expr.AsPrefixUnaryExpression()
+		if u.Operator == ast.KindPlusPlusToken || u.Operator == ast.KindMinusMinusToken {
+			if target := ast.SkipParentheses(u.Operand); ast.IsIdentifier(target) {
+				return target
+			}
+		}
+	case ast.KindPostfixUnaryExpression:
+		u := expr.AsPostfixUnaryExpression()
+		if u.Operator == ast.KindPlusPlusToken || u.Operator == ast.KindMinusMinusToken {
+			if target := ast.SkipParentheses(u.Operand); ast.IsIdentifier(target) {
+				return target
+			}
+		}
+	}
+	return nil
+}
+
+// walkStmt walks a statement at the current lexical frame depth (depth == 0 on
+// the innermost frame's own statement list; depth > 0 inside a child statement
+// whose entry is guaranteed reachable in cfg.DeadWrites) and returns whether
+// active writes can reach the statement immediately following stmt.
+// Nested walks only prove single-write bindings and never activate new writes,
+// except when entering a child Block that is itself in pendingBlocks.
+func (w *fastLivenessWalker) walkStmt(stmt *ast.Node) bool {
 	if stmt == nil {
 		return true
 	}
-	nested := depth > 0
-	if nested && (w.singleActive == 0 || depth > maxChildScanDepth) {
+	nested := w.frames[len(w.frames)-1].depth > 0
+	if nested && !w.hasSingleActive() {
 		return false
 	}
 	switch stmt.Kind {
@@ -184,12 +311,12 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
 		return true
 	case ast.KindExpressionStatement:
 		expr := ast.SkipParentheses(stmt.Expression())
-		// A compound assignment reads its target before it writes it.
+		// A compound assignment or update expression reads its target before writing it.
 		if !w.evalExpr(expr, nested) {
 			return false
 		}
-		if !nested && ast.IsAssignmentExpression(expr, false) && !ast.IsLogicalOrCoalescingAssignmentExpression(expr) {
-			if target := ast.SkipParentheses(expr.AsBinaryExpression().Left); ast.IsIdentifier(target) {
+		if !nested {
+			if target := simpleWriteTarget(expr); target != nil {
 				w.activate(target)
 			}
 		}
@@ -198,22 +325,56 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
 		w.evalExpr(stmt.Expression(), nested)
 		return false
 	case ast.KindBlock:
-		if w.singleActive == 0 {
+		if !w.hasSingleActive() {
 			return false
 		}
-		pushed := w.pushShadow(stmt.Locals())
+		head, isPending := w.pendingBlocks[stmt]
+		locals := stmt.Locals()
 		falls := true
-		if blk := stmt.AsBlock(); blk != nil && blk.Statements != nil {
-			for _, child := range blk.Statements.Nodes {
-				if !w.walkStmt(child, depth+1) {
-					falls = false
-					break
+		if isPending && locals != nil {
+			delete(w.pendingBlocks, stmt)
+			for s := head; s != nil; s = s.nextInBlock {
+				w.runSymbols = append(w.runSymbols, s)
+			}
+			savedMin := w.enterChild()
+			myIdx := len(w.frames)
+			w.frames = append(w.frames, livenessFrame{
+				locals: locals,
+			})
+			if blk := stmt.AsBlock(); blk != nil && blk.Statements != nil {
+				for _, child := range blk.Statements.Nodes {
+					if !w.walkStmt(child) {
+						falls = false
+						w.frames[myIdx].active = 0
+						w.frames[myIdx].singleActive = 0
+						if w.minActiveFrame < myIdx {
+							w.minActiveFrame = myIdx
+						}
+					}
 				}
 			}
+			w.frames = w.frames[:myIdx]
+			w.exitChild(savedMin)
+		} else {
+			if isPending {
+				delete(w.pendingBlocks, stmt)
+			}
+			savedMin := w.enterChild()
+			pushed := w.pushShadowFrame(locals)
+			if blk := stmt.AsBlock(); blk != nil && blk.Statements != nil {
+				for _, child := range blk.Statements.Nodes {
+					if !w.walkStmt(child) {
+						falls = false
+						break
+					}
+				}
+			}
+			w.popShadowFrame(pushed)
+			w.exitChild(savedMin)
 		}
-		w.popShadow(pushed)
 		if !nested {
-			return w.active == w.singleActive && falls
+			cur := &w.frames[len(w.frames)-1]
+			return cur.active == cur.singleActive && falls
 		}
 		return falls
 	case ast.KindIfStatement:
@@ -221,14 +382,19 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
 		if !w.evalExpr(branch.Expression, nested) {
 			return false
 		}
-		if w.singleActive > 0 {
-			thenFalls := w.walkStmt(branch.ThenStatement, depth+1)
+		if w.hasSingleActive() {
+			savedMin := w.enterChild()
+			thenFalls := w.walkStmt(branch.ThenStatement)
+			w.exitChild(savedMin)
 			if branch.ElseStatement == nil {
-				return !nested || w.singleActive > 0
+				return !nested || w.hasSingleActive()
 			}
-			elseFalls := w.walkStmt(branch.ElseStatement, depth+1)
+			savedMin = w.enterChild()
+			elseFalls := w.walkStmt(branch.ElseStatement)
+			w.exitChild(savedMin)
 			if !nested {
-				return w.active == w.singleActive && (thenFalls || elseFalls)
+				cur := &w.frames[len(w.frames)-1]
+				return cur.active == cur.singleActive && (thenFalls || elseFalls)
 			}
 			return thenFalls || elseFalls
 		}
@@ -236,40 +402,98 @@ func (w *fastLivenessWalker) walkStmt(stmt *ast.Node, depth int) bool {
 		return !nested && branch.ElseStatement == nil
 	case ast.KindWhileStatement:
 		ws := stmt.AsWhileStatement()
-		if w.evalExpr(ws.Expression, nested) && w.singleActive > 0 {
-			w.walkStmt(ws.Statement, depth+1)
+		if w.evalExpr(ws.Expression, nested) && w.hasSingleActive() {
+			savedMin := w.enterChild()
+			w.walkStmt(ws.Statement)
+			w.exitChild(savedMin)
+		}
+		return false
+	case ast.KindDoStatement:
+		// Body always executes at least once before the loop condition.
+		if w.hasSingleActive() {
+			ds := stmt.AsDoStatement()
+			savedMin := w.enterChild()
+			bodyFalls := w.walkStmt(ds.Statement)
+			w.exitChild(savedMin)
+			if bodyFalls && w.hasSingleActive() {
+				w.walkExprSingle(ds.Expression)
+			}
+		}
+		return false
+	case ast.KindTryStatement:
+		// TryBlock entry is always reachable; liveness is existential and
+		// walkStmt stops on throw/return/barriers inside TryBlock.
+		if w.hasSingleActive() {
+			savedMin := w.enterChild()
+			w.walkStmt(stmt.AsTryStatement().TryBlock)
+			w.exitChild(savedMin)
 		}
 		return false
 	case ast.KindSwitchStatement:
 		w.evalExpr(stmt.AsSwitchStatement().Expression, nested)
 		return false
 	case ast.KindForInStatement, ast.KindForOfStatement:
-		if w.active != 0 {
+		if w.hasAnyActive() {
 			fs := stmt.AsForInOrOfStatement()
-			pushed := w.pushShadow(stmt.Locals())
+			pushed := w.pushShadowFrame(stmt.Locals())
 			ok := w.evalExpr(fs.Expression, nested)
-			if ok && w.singleActive > 0 && isSafeBlockScopedForInOfInit(fs.Initializer) {
-				w.walkStmt(fs.Statement, depth+1)
+			if ok && w.hasSingleActive() && isSafeBlockScopedForInOfInit(fs.Initializer) {
+				savedMin := w.enterChild()
+				w.walkStmt(fs.Statement)
+				w.exitChild(savedMin)
 			}
-			w.popShadow(pushed)
+			w.popShadowFrame(pushed)
 		}
 		return false
 	case ast.KindForStatement:
-		if w.active != 0 {
+		if w.hasAnyActive() {
 			forStmt := stmt.AsForStatement()
-			pushed := w.pushShadow(stmt.Locals())
+			pushed := w.pushShadowFrame(stmt.Locals())
 			ok := w.walkForInit(forStmt.Initializer, nested) && w.evalExpr(forStmt.Condition, nested)
-			if ok && w.singleActive > 0 {
-				if w.walkStmt(forStmt.Statement, depth+1) && w.singleActive > 0 && forStmt.Incrementor != nil {
+			if ok && w.hasSingleActive() {
+				savedMin := w.enterChild()
+				bodyFalls := w.walkStmt(forStmt.Statement)
+				w.exitChild(savedMin)
+				if bodyFalls && w.hasSingleActive() && forStmt.Incrementor != nil {
 					w.walkExprSingle(forStmt.Incrementor)
 				}
 			}
-			w.popShadow(pushed)
+			w.popShadowFrame(pushed)
 		}
 		return false
+	case ast.KindEnumDeclaration:
+		if ast.HasDecorators(stmt) {
+			return false
+		}
+		var exports ast.SymbolTable
+		if sym := stmt.Symbol(); sym != nil {
+			exports = sym.Exports()
+		}
+		pushed := w.pushShadowFrame(exports)
+		ok := true
+		if members := stmt.AsEnumDeclaration().Members; members != nil {
+			for _, member := range members.Nodes {
+				m := member.AsEnumMember()
+				if m.Name() != nil && ast.IsComputedPropertyName(m.Name()) {
+					ok = false
+					break
+				}
+				if m.Initializer != nil && !w.evalExpr(m.Initializer, nested) {
+					ok = false
+					break
+				}
+			}
+		}
+		w.popShadowFrame(pushed)
+		return ok
 	case ast.KindExportAssignment:
 		return w.evalExpr(stmt.Expression(), nested)
-	case ast.KindFunctionDeclaration, ast.KindEmptyStatement, ast.KindDebuggerStatement,
+	case ast.KindFunctionDeclaration:
+		if !w.skipDeferredClosures && !hasOwnOrParamDecorators(stmt) {
+			w.deferredClosures = append(w.deferredClosures, stmt)
+		}
+		return true
+	case ast.KindEmptyStatement, ast.KindDebuggerStatement,
 		ast.KindImportDeclaration, ast.KindImportEqualsDeclaration, ast.KindExportDeclaration,
 		ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration:
 		return true
@@ -342,7 +566,7 @@ func isPureLiteral(node *ast.Node) bool {
 // can instead terminate the expression, and JSX or destructuring may reorder
 // operands. Commit reads only after checking the entire expression.
 func (w *fastLivenessWalker) walkExpr(node *ast.Node) bool {
-	if node == nil || w.active == 0 {
+	if node == nil || !w.hasAnyActive() {
 		return true
 	}
 	return w.walkExprWithMode(node, false)
@@ -352,7 +576,7 @@ func (w *fastLivenessWalker) walkExprSingle(node *ast.Node) bool {
 	if node == nil {
 		return true
 	}
-	if w.singleActive == 0 {
+	if !w.hasSingleActive() {
 		return false
 	}
 	return w.walkExprWithMode(node, true)
@@ -364,14 +588,16 @@ func (w *fastLivenessWalker) walkExprWithMode(node *ast.Node, singleOnly bool) b
 	if w.visitExpr(node) {
 		return false
 	}
-	for _, s := range w.exprReads {
+	for _, r := range w.exprReads {
+		s := r.sym
 		if s.segment == nil {
 			continue // Another read of the same write in this expression.
 		}
 		s.segment = nil
-		w.active--
+		f := &w.frames[r.frameIdx]
+		f.active--
 		if len(s.extraWrites) == 0 {
-			w.singleActive--
+			f.singleActive--
 		}
 		s.proven++
 		if s.proven == 1+len(s.extraWrites) {
@@ -384,26 +610,48 @@ func (w *fastLivenessWalker) walkExprWithMode(node *ast.Node, singleOnly bool) b
 func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 	switch node.Kind {
 	case ast.KindIdentifier:
-		// Only prove a use when the nearest block's own locals bind the
-		// identifier. Leave all outer-scope lookup to reference collection.
+		// Check lexical frames innermost-to-outermost so inner locals shadow
+		// outer bindings with exact lexical parity.
 		name := node.Text()
-		if w.isShadowed(name) {
-			return false
-		}
-		s := w.bySymbol[w.locals.Get(name)]
-		if s != nil && s.segment == w.segment && (!w.singleOnly || len(s.extraWrites) == 0) &&
-			scope.IsReferenceIdentifier(node) && isRead(node) {
-			w.exprReads = append(w.exprReads, s)
+		for i := len(w.frames) - 1; i >= w.minActiveFrame; i-- {
+			f := &w.frames[i]
+			if f.locals == nil {
+				continue
+			}
+			sym := f.locals.Get(name)
+			if sym == nil {
+				continue
+			}
+			if f.active > 0 {
+				if s := w.bySymbol[sym]; s != nil && s.segment == f.segment &&
+					((f.depth == 0 && !w.singleOnly) || len(s.extraWrites) == 0) &&
+					scope.IsReferenceIdentifier(node) && isRead(node) {
+					w.exprReads = append(w.exprReads, exprRead{frameIdx: i, sym: s})
+				}
+			}
+			break
 		}
 		return false
 	case ast.KindFunctionExpression, ast.KindArrowFunction:
 		// Own and parameter decorators evaluate synchronously in the enclosing path.
-		return hasOwnOrParamDecorators(node)
+		if hasOwnOrParamDecorators(node) {
+			return true
+		}
+		if !w.skipDeferredClosures {
+			w.deferredClosures = append(w.deferredClosures, node)
+		}
+		return false
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 		// Plain object-literal methods/accessors evaluate nothing in the enclosing
 		// path; computed names and own/parameter decorators evaluate synchronously.
 		name := node.Name()
-		return (name != nil && ast.IsComputedPropertyName(name)) || hasOwnOrParamDecorators(node)
+		if (name != nil && ast.IsComputedPropertyName(name)) || hasOwnOrParamDecorators(node) {
+			return true
+		}
+		if !w.skipDeferredClosures {
+			w.deferredClosures = append(w.deferredClosures, node)
+		}
+		return false
 	case ast.KindJsxClosingElement, ast.KindJsxClosingFragment:
 		return false
 	case ast.KindBinaryExpression:
@@ -422,11 +670,91 @@ func (w *fastLivenessWalker) visitExpr(node *ast.Node) bool {
 		return true
 	case ast.KindPropertyAccessExpression:
 		return w.visitExpr(node.Expression())
+	case ast.KindPropertyAssignment:
+		pa := node.AsPropertyAssignment()
+		if pa.Modifiers() != nil || pa.Type != nil {
+			return node.ForEachChild(w.visitExpr)
+		}
+		if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+			if w.visitExpr(name) {
+				return true
+			}
+		}
+		if pa.Initializer != nil {
+			return w.visitExpr(pa.Initializer)
+		}
+		return false
+	case ast.KindJsxAttribute:
+		if init := node.AsJsxAttribute().Initializer; init != nil {
+			return w.visitExpr(init)
+		}
+		return false
 	}
-	if ast.IsTypeNode(node) {
+	if node.Kind <= ast.KindLastToken || ast.IsTypeNode(node) {
 		return false
 	}
 	return node.ForEachChild(w.visitExpr)
+}
+
+func (w *fastLivenessWalker) checkDeferredClosures() {
+	remaining := 0
+	for _, s := range w.runSymbols {
+		if w.bySymbol[s.sym] != nil &&
+			(!w.globalScript || s.root != w.file) &&
+			!hasAmbientDeclaration(s.sym) {
+			w.runSymbols[remaining] = s
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		return
+	}
+	if w.captureNames == nil {
+		w.captureNames = make(map[string]struct{}, remaining)
+		w.captureSymbols = make(map[*ast.Symbol]*assignedSymbol, remaining)
+	} else {
+		clear(w.captureNames)
+		clear(w.captureSymbols)
+	}
+	for _, s := range w.runSymbols[:remaining] {
+		w.captureSymbols[s.sym] = s
+		w.captureNames[s.sym.Name()] = struct{}{}
+		for _, decl := range s.sym.Declarations() {
+			if name := decl.Name(); name != nil && ast.IsIdentifier(name) {
+				w.captureNames[name.Text()] = struct{}{}
+			}
+		}
+	}
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier {
+			if _, ok := w.captureNames[n.Text()]; ok && isRead(n) {
+				if sym := w.ctx.Refs.ResolveInFile(n); sym != nil {
+					if s := w.captureSymbols[sym]; s != nil && !cfg.RunsSynchronouslyIn(n, s.root) {
+						s.captured = true
+						delete(w.bySymbol, sym)
+						delete(w.captureSymbols, sym)
+						remaining--
+						return remaining == 0
+					}
+				}
+			}
+			return false
+		}
+		return visitPrunedChildren(n, visit)
+	}
+	for _, fn := range w.deferredClosures {
+		fnName := fn.Name()
+		fn.ForEachChild(func(child *ast.Node) bool {
+			if child == fnName {
+				return false
+			}
+			return visit(child)
+		})
+		if remaining == 0 {
+			return
+		}
+	}
 }
 
 func hasOwnOrParamDecorators(node *ast.Node) bool {
@@ -447,19 +775,74 @@ func isRead(id *ast.Node) bool {
 	return !utils.IsWriteReference(id) || isReadWriteReference(id)
 }
 
-// Scan each outermost unresolved root once. Names filter candidates, while
-// the binder symbol distinguishes shadowed bindings and same-named locals.
+// visitPrunedChildren traverses only child subtrees of n that can contain
+// reference-position identifiers, skipping leaf tokens, JSDoc, imports,
+// break/continue labels, and non-computed property/attribute names.
+func visitPrunedChildren(n *ast.Node, visit func(*ast.Node) bool) bool {
+	if n.Kind <= ast.KindLastToken || ast.IsJSDocNode(n) || n.Flags&ast.NodeFlagsJSDoc != 0 {
+		return false
+	}
+	switch n.Kind {
+	case ast.KindPropertyAccessExpression:
+		if expr := n.AsPropertyAccessExpression().Expression; expr != nil {
+			return visit(expr)
+		}
+		return false
+	case ast.KindPropertyAssignment:
+		pa := n.AsPropertyAssignment()
+		if pa.Modifiers() != nil || pa.Type != nil {
+			return n.ForEachChild(visit)
+		}
+		if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+			if visit(name) {
+				return true
+			}
+		}
+		if pa.Initializer != nil {
+			return visit(pa.Initializer)
+		}
+		return false
+	case ast.KindQualifiedName:
+		if left := n.AsQualifiedName().Left; left != nil {
+			return visit(left)
+		}
+		return false
+	case ast.KindJsxAttribute:
+		if init := n.AsJsxAttribute().Initializer; init != nil {
+			return visit(init)
+		}
+		return false
+	case ast.KindImportDeclaration, ast.KindBreakStatement, ast.KindContinueStatement:
+		return false
+	}
+	return n.ForEachChild(visit)
+}
+
+// Scan each outermost unresolved root once. Pending names are partitioned by
+// owning root so unrelated functions never trigger ResolveInFile for names
+// scoped elsewhere, and a file-level scan stops as soon as all file-root
+// bindings have been resolved/captured, jumping directly to remaining roots.
 func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
+	if len(c.bySymbol) == 0 {
+		return
+	}
 	file := ctx.SourceFile.AsNode()
 	globalScript := ast.IsGlobalSourceFile(file)
-	scanFile := false
-	names := make(map[string]bool)
+	namesByRoot := make(map[*ast.Node]map[string]bool)
+	fileRootRemaining := 0
 	for sym, s := range c.bySymbol {
 		if (globalScript && s.root == file) || hasAmbientDeclaration(sym) {
 			c.collectIndexedReads(ctx)
 			return
 		}
-		scanFile = scanFile || s.root == file
+		if s.root == file {
+			fileRootRemaining++
+		}
+		names := namesByRoot[s.root]
+		if names == nil {
+			names = make(map[string]bool)
+			namesByRoot[s.root] = names
+		}
 		names[sym.Name()] = true
 		// A reference can spell the declaration name instead of the
 		// symbol's exported name, as in a named default export.
@@ -470,30 +853,78 @@ func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
 		}
 	}
 
+	visitedRoots := make(map[*ast.Node]bool, len(namesByRoot))
+	var activeSetsBuf [4]map[string]bool
+	activeSets := activeSetsBuf[:0]
+	inFileScan := false
+
 	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
-		if !ast.IsIdentifier(n) {
-			return n.ForEachChild(visit)
+		if n.Kind == ast.KindIdentifier {
+			text := n.Text()
+			start := 0
+			if inFileScan && fileRootRemaining == 0 {
+				start = 1
+			}
+			matched := false
+			for _, set := range activeSets[start:] {
+				if set[text] {
+					matched = true
+					break
+				}
+			}
+			if !matched || !isRead(n) {
+				return false
+			}
+			if s := c.bySymbol[ctx.Refs.ResolveInFile(n)]; s != nil {
+				if !c.addRead(s, n) && s.root == file {
+					fileRootRemaining--
+				}
+			}
+			if len(c.bySymbol) == 0 {
+				return true
+			}
+			return inFileScan && fileRootRemaining == 0 && len(activeSets) == 1
 		}
-		if !names[n.Text()] || !isRead(n) {
-			return false
+		if subNames := namesByRoot[n]; subNames != nil && !visitedRoots[n] {
+			visitedRoots[n] = true
+			activeSets = append(activeSets, subNames)
+			stopped := visitPrunedChildren(n, visit)
+			activeSets = activeSets[:len(activeSets)-1]
+			if stopped || len(c.bySymbol) == 0 {
+				return true
+			}
+			return inFileScan && fileRootRemaining == 0 && len(activeSets) == 1
 		}
-		if s := c.bySymbol[ctx.Refs.ResolveInFile(n)]; s != nil {
-			c.addRead(s, n)
-		}
-		return len(c.bySymbol) == 0
+		return visitPrunedChildren(n, visit)
 	}
-	if scanFile {
+
+	if fileNames := namesByRoot[file]; fileNames != nil {
+		visitedRoots[file] = true
+		inFileScan = true
+		activeSets = append(activeSets, fileNames)
 		file.ForEachChild(visit)
-		return
+		activeSets = activeSets[:0]
+		inFileScan = false
+		if len(c.bySymbol) == 0 {
+			return
+		}
 	}
-	roots := make(map[*ast.Node]bool)
-	for _, s := range c.bySymbol {
-		roots[s.root] = true
-	}
-	for root := range roots {
-		if ast.FindAncestor(root.Parent, func(parent *ast.Node) bool { return roots[parent] }) == nil {
-			root.ForEachChild(visit)
+
+	for root, rootNames := range namesByRoot {
+		if visitedRoots[root] {
+			continue
+		}
+		if ast.FindAncestor(root.Parent, func(parent *ast.Node) bool {
+			return namesByRoot[parent] != nil && !visitedRoots[parent]
+		}) != nil {
+			continue
+		}
+		visitedRoots[root] = true
+		activeSets = append(activeSets[:0], rootNames)
+		root.ForEachChild(visit)
+		if len(c.bySymbol) == 0 {
+			return
 		}
 	}
 }

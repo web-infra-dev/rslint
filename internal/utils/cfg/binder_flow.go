@@ -16,12 +16,13 @@ func deadWritesFromBinder(
 	reads map[*ast.Node]int,
 	writes []VariableWrite,
 ) ([]*ast.Node, bool) {
-	if !supportedBinderFlowRoot(root) || root.ForEachChild(unsupportedBinderFlow) {
+	if !supportedBinderFlowRoot(root) {
 		return nil, false
 	}
+	// Check cheap O(W+R) preconditions before walking the full root AST.
 	for _, write := range writes {
 		node := write.Node
-		if node.AsIdentifier().FlowNode == nil {
+		if node.Kind != ast.KindIdentifier || node.AsIdentifier().FlowNode == nil {
 			return nil, false
 		}
 		parent := node.Parent
@@ -38,16 +39,17 @@ func deadWritesFromBinder(
 			return nil, false
 		}
 	}
+	for read := range reads {
+		if read.Kind != ast.KindIdentifier || read.AsIdentifier().FlowNode == nil {
+			return nil, false
+		}
+	}
+	if root.ForEachChild(unsupportedBinderFlow) {
+		return nil, false
+	}
 	pending := make([]*ast.FlowNode, 0, len(reads))
 	for read := range reads {
-		if read.Kind != ast.KindIdentifier {
-			return nil, false
-		}
-		flow := read.AsIdentifier().FlowNode
-		if flow == nil {
-			return nil, false
-		}
-		pending = append(pending, flow)
+		pending = append(pending, read.AsIdentifier().FlowNode)
 	}
 	visited := make(map[*ast.FlowNode]struct{})
 	live := make(map[*ast.Node]bool, len(writes))
