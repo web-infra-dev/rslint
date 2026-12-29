@@ -2557,12 +2557,63 @@ func TestRootUniverseSnapshotFSUnicodeAliasesScaleLinearly(t *testing.T) {
 			runtime.ReadMemStats(&before)
 
 			batch, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-				RootFileNames:  batchRoots,
-				Universe:       universe,
-				SingleThreaded: tc.singleThreaded,
+				RootFileNames:        batchRoots,
+				Universe:             universe,
+				SingleThreaded:       tc.singleThreaded,
+				LazyModuleResolution: true,
 			})
 			if err != nil {
 				t.Fatalf("NewFromRoots: %v", err)
+			}
+
+			// NewFromRoots must not eagerly trigger import resolution probes.
+			statsBefore, ok := lintprogram.LookupSnapshotDirStatsForTest(batch.FS(), normDir)
+			if !ok {
+				t.Fatalf("missing snapshot dir stats for %s", normDir)
+			}
+			if statsBefore.FileCandidatesBuilds != 0 || statsBefore.LiveDirReads != 0 {
+				t.Fatalf("NewFromRoots eagerly triggered alias resolution: FileCandidatesBuilds=%d, LiveDirReads=%d",
+					statsBefore.FileCandidatesBuilds, statsBefore.LiveDirReads)
+			}
+
+			resolveEntry := func(entryPath string) error {
+				entrySF := batch.GetSourceFile(entryPath)
+				if entrySF == nil {
+					return fmt.Errorf("missing %s source file", entryPath)
+				}
+				for i, imp := range entrySF.Imports() {
+					spec := imp.Text()
+					mode := batch.GetModeForUsageLocation(entrySF, imp)
+					res := batch.GetResolvedModule(entrySF, spec, mode)
+					if res == nil || !res.IsResolved() {
+						return fmt.Errorf("%s import %d (%q) failed to resolve", entryPath, i, spec)
+					}
+				}
+				return nil
+			}
+			if tc.singleThreaded {
+				for _, entryPath := range batchRoots {
+					if err := resolveEntry(entryPath); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				var wg sync.WaitGroup
+				errCh := make(chan error, len(batchRoots))
+				for _, entryPath := range batchRoots {
+					wg.Add(1)
+					go func(path string) {
+						defer wg.Done()
+						if err := resolveEntry(path); err != nil {
+							errCh <- err
+						}
+					}(entryPath)
+				}
+				wg.Wait()
+				close(errCh)
+				for err := range errCh {
+					t.Fatal(err)
+				}
 			}
 
 			runtime.ReadMemStats(&after)
@@ -2574,20 +2625,6 @@ func TestRootUniverseSnapshotFSUnicodeAliasesScaleLinearly(t *testing.T) {
 			t.Logf("%s: TotalAlloc=%.2f MiB, FileCandidatesBuilds=%d, LiveDirReads=%d",
 				tc.name, float64(delta)/(1024*1024), stats.FileCandidatesBuilds, stats.LiveDirReads)
 
-			for _, entryPath := range batchRoots {
-				entrySF := batch.GetSourceFile(entryPath)
-				if entrySF == nil {
-					t.Fatalf("missing %s source file", entryPath)
-				}
-				for i, imp := range entrySF.Imports() {
-					spec := imp.Text()
-					mode := batch.GetModeForUsageLocation(entrySF, imp)
-					res := batch.GetResolvedModule(entrySF, spec, mode)
-					if res == nil || !res.IsResolved() {
-						t.Fatalf("%s import %d (%q) failed to resolve", entryPath, i, spec)
-					}
-				}
-			}
 			if stats.FileCandidatesBuilds != 1 {
 				t.Fatalf("FileCandidatesBuilds = %d, want 1", stats.FileCandidatesBuilds)
 			}

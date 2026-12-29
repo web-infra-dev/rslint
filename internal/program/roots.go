@@ -20,6 +20,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/module"
+	"github.com/microsoft/TypeScript/tsc/shim/packagejson"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -1179,15 +1180,16 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 		fs:               snapshotFS,
 		currentDirectory: currentDirectory,
 	}
+	clonedOptions := cloneCompilerOptions(opts.CompilerOptions)
 	return &RootUniverse{
 		callerHost:       opts.Host,
 		snapshotHost:     snapshotHost,
 		fs:               snapshotFS,
 		currentDirectory: currentDirectory,
-		options:          opts.CompilerOptions,
+		options:          clonedOptions,
 		resolver: module.NewResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: snapshotFS, currentDirectory: currentDirectory},
-			CompilerOptions: opts.CompilerOptions,
+			CompilerOptions: clonedOptions,
 		}),
 		files:      files,
 		fileByPath: fileByPath,
@@ -1229,6 +1231,56 @@ func (u *RootUniverse) transientFileView(path tspath.PathKey) (UniverseFileView,
 	}, true
 }
 
+// SharedResolverOptions describes a concurrency-safe, AST-free module resolver
+// shared across sibling source-only root Programs built against the same
+// filesystem, current directory, and compiler options when RootUniverse is not
+// required.
+type SharedResolverOptions struct {
+	FS               vfs.FS
+	CurrentDirectory string
+	CompilerOptions  *core.CompilerOptions
+}
+
+// SharedResolver holds a validated, concurrency-safe module resolver
+// (moduleResolutionCache + packageJsonInfoCache) shared across sibling
+// streamed source-only batch Programs. It never retains *Program handles,
+// *ast.SourceFile nodes, CompilerHosts, or raw source buffers.
+type SharedResolver struct {
+	fs               vfs.FS
+	currentDirectory tspath.RootedDirectoryPath
+	options          *core.CompilerOptions
+	resolver         *module.DefaultResolver
+}
+
+// NewSharedResolver constructs a concurrency-safe module resolver that can be
+// reused across sibling non-universe NewFromRoots batches sharing the same
+// filesystem, rooted current directory, and compiler options.
+func NewSharedResolver(opts SharedResolverOptions) (*SharedResolver, error) {
+	if isNilInterface(opts.FS) {
+		return nil, errors.New("program: shared resolver requires a filesystem")
+	}
+	if !isComparableValue(opts.FS) {
+		return nil, errors.New("program: shared resolver requires a comparable filesystem")
+	}
+	if opts.CompilerOptions == nil {
+		return nil, errors.New("program: shared resolver requires compiler options")
+	}
+	currentDirectory, ok := tryToRootedDirectoryPath(opts.CurrentDirectory, "")
+	if !ok {
+		return nil, errors.New("program: shared resolver requires an absolute current directory")
+	}
+	clonedOptions := cloneCompilerOptions(opts.CompilerOptions)
+	return &SharedResolver{
+		fs:               opts.FS,
+		currentDirectory: currentDirectory,
+		options:          clonedOptions,
+		resolver: module.NewResolver(module.ResolverOptions{
+			Host:            &parsedResolutionHost{fs: opts.FS, currentDirectory: currentDirectory},
+			CompilerOptions: clonedOptions,
+		}),
+	}, nil
+}
+
 // RootOptions describes one parser/binder-built source universe.
 // RootFileNames are parsed exactly; imports may resolve to paths, but the
 // source Program does not recursively materialize an import closure.
@@ -1242,10 +1294,23 @@ type RootOptions struct {
 	// RootUniverse so cross-file universe queries span the complete root set
 	// while keeping only this batch's ASTs resident in memory.
 	Universe *RootUniverse
+	// SharedResolver optionally shares one concurrency-safe module resolver
+	// (moduleResolutionCache + packageJsonInfoCache) across sibling streamed
+	// non-universe batches with matching filesystem, current directory, and
+	// compiler options. Cannot be combined with Universe.
+	SharedResolver *SharedResolver
 	// KnownRootPaths optionally supplies normalized root filenames for sibling
 	// non-cross-file batches (when Universe is nil) so relative .mjs/.mts->.ts
 	// fallback resolution matches monolithic LoadCLI without retaining source text.
 	KnownRootPaths map[tspath.PathKey]string
+	// LazyModuleResolution defers per-file direct import and string-literal
+	// module-augmentation resolution until first query instead of resolving
+	// eagerly during NewFromRoots. Callers must only enable this when the
+	// supplied filesystem view is immutable for the lifetime of the Program
+	// (such as an in-memory snapshot or overlay that is never mutated after
+	// construction), so published Programs never resolve against a later
+	// filesystem state.
+	LazyModuleResolution bool
 }
 
 type parsedResolutionHost struct {
@@ -1308,22 +1373,47 @@ type parsedRedirect struct {
 	sourcePath string
 }
 
+type lazyResolvedModuleEntry struct {
+	once    sync.Once
+	modules module.ModeAwareCache[*module.ResolvedModule]
+}
+
+type recordedModuleResolutionKey struct {
+	containingDirectory tspath.RootedDirectoryPath
+	moduleName          string
+	resolutionMode      core.ResolutionMode
+	redirectConfigName  tspath.RootedFilePath
+}
+
+func redirectConfigName(redirect module.ResolvedProjectReference) tspath.RootedFilePath {
+	if redirect == nil {
+		return ""
+	}
+	return redirect.ConfigName()
+}
+
 type parsedBackend struct {
-	host                       compiler.CompilerHost
-	fs                         vfs.FS
-	currentDirectory           tspath.RootedDirectoryPath
-	options                    *core.CompilerOptions
-	contentMappers             *module.ContentMapperResolution
-	resolver                   *module.DefaultResolver
-	universe                   *RootUniverse
-	knownRootPaths             map[tspath.PathKey]string
-	files                      []*ast.SourceFile
-	metadataByPath             map[tspath.PathKey]ast.SourceFileMetaData
-	sourcesByPath              map[tspath.PathKey]*ast.SourceFile
-	defaultLibPaths            map[tspath.PathKey]struct{}
-	redirectsByPath            map[tspath.PathKey]parsedRedirect
-	resolvedModules            map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
-	syntacticDiagnosticsByPath map[tspath.PathKey][]*ast.Diagnostic
+	host                          compiler.CompilerHost
+	fs                            vfs.FS
+	currentDirectory              tspath.RootedDirectoryPath
+	options                       *core.CompilerOptions
+	contentMappers                *module.ContentMapperResolution
+	resolver                      *module.DefaultResolver
+	sharedResolver                bool
+	lazyModuleResolution          bool
+	universe                      *RootUniverse
+	knownRootPaths                map[tspath.PathKey]string
+	files                         []*ast.SourceFile
+	metadataByPath                map[tspath.PathKey]ast.SourceFileMetaData
+	sourcesByPath                 map[tspath.PathKey]*ast.SourceFile
+	defaultLibPaths               map[tspath.PathKey]struct{}
+	redirectsByPath               map[tspath.PathKey]parsedRedirect
+	recordedResolvedModules       map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	recordedModuleResolutionsOnce sync.Once
+	recordedModuleResolutions     map[recordedModuleResolutionKey]*module.ResolvedModule
+	resolvedModulesInit           sync.Once
+	resolvedModules               map[tspath.PathKey]*lazyResolvedModuleEntry
+	syntacticDiagnosticsByPath    map[tspath.PathKey][]*ast.Diagnostic
 }
 
 type parsedResult struct {
@@ -1334,11 +1424,14 @@ type parsedResult struct {
 	err                  error
 }
 
-// NewFromRoots parses, resolves direct imports for, and binds one immutable
-// source universe (or one streamed batch within opts.Universe). The returned
-// Program owns its source-file slice and AST generation; callers must build a
-// new Program after source changes.
+// NewFromRoots parses, binds, and (unless opts.LazyModuleResolution is set)
+// resolves direct imports for one immutable source universe (or one streamed
+// batch within opts.Universe). The returned Program owns its source-file slice
+// and AST generation; callers must build a new Program after source changes.
 func NewFromRoots(opts RootOptions) (*Program, error) {
+	if opts.Universe != nil && opts.SharedResolver != nil {
+		return nil, errors.New("program: root construction cannot combine Universe and SharedResolver")
+	}
 	if opts.Universe != nil {
 		if opts.Universe.resolver == nil || opts.Universe.cache == nil ||
 			isNilInterface(opts.Universe.fs) || isNilInterface(opts.Universe.callerHost) ||
@@ -1376,7 +1469,9 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 	}
 
 	var resolver *module.DefaultResolver
+	var sharedResolver bool
 	var universeCache *derivedCache
+	var resolvedOptions *core.CompilerOptions
 	if opts.Universe != nil {
 		if currentDirectory != opts.Universe.currentDirectory {
 			return nil, fmt.Errorf(
@@ -1408,25 +1503,53 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 			}
 		}
 		resolver = opts.Universe.resolver
+		sharedResolver = true
 		universeCache = opts.Universe.cache
+		resolvedOptions = opts.Universe.options
+	} else if opts.SharedResolver != nil {
+		if opts.SharedResolver.resolver == nil || isNilInterface(opts.SharedResolver.fs) || opts.SharedResolver.options == nil {
+			return nil, errors.New("program: shared resolver must be created with NewSharedResolver")
+		}
+		if !sameInterfaceValue(fs, opts.SharedResolver.fs) {
+			return nil, errors.New("program: batch filesystem does not match shared resolver")
+		}
+		if currentDirectory != opts.SharedResolver.currentDirectory {
+			return nil, fmt.Errorf(
+				"program: batch current directory %q does not match shared resolver %q",
+				currentDirectory,
+				opts.SharedResolver.currentDirectory,
+			)
+		}
+		if !opts.CompilerOptions.Equals(opts.SharedResolver.options) {
+			return nil, errors.New("program: batch compiler options do not match shared resolver")
+		}
+		resolver = opts.SharedResolver.resolver
+		sharedResolver = true
+		resolvedOptions = opts.SharedResolver.options
 	} else {
+		resolvedOptions = cloneCompilerOptions(opts.CompilerOptions)
 		resolver = module.NewResolver(module.ResolverOptions{
 			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
-			CompilerOptions: opts.CompilerOptions,
+			CompilerOptions: resolvedOptions,
 		})
 	}
 
+	lazyModuleResolution := opts.LazyModuleResolution
 	backend := &parsedBackend{
-		host:             opts.Host,
-		fs:               fs,
-		currentDirectory: currentDirectory,
-		options:          opts.CompilerOptions,
-		resolver:         resolver,
-		universe:         opts.Universe,
-		knownRootPaths:   opts.KnownRootPaths,
-		metadataByPath:   make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
-		sourcesByPath:    make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
-		resolvedModules:  make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames)),
+		host:                 opts.Host,
+		fs:                   fs,
+		currentDirectory:     currentDirectory,
+		options:              resolvedOptions,
+		resolver:             resolver,
+		sharedResolver:       sharedResolver,
+		lazyModuleResolution: lazyModuleResolution,
+		universe:             opts.Universe,
+		knownRootPaths:       opts.KnownRootPaths,
+		metadataByPath:       make(map[tspath.PathKey]ast.SourceFileMetaData, len(rootFileNames)),
+		sourcesByPath:        make(map[tspath.PathKey]*ast.SourceFile, len(rootFileNames)),
+	}
+	if !lazyModuleResolution {
+		backend.recordedResolvedModules = make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(rootFileNames))
 	}
 	results := make([]parsedResult, len(rootFileNames))
 
@@ -1438,7 +1561,10 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 			return
 		}
 		syntacticDiagnostics := backend.computeSyntacticDiagnostics(file)
-		resolvedModules := backend.resolveImports(file, metadata, nil, "")
+		var resolvedModules module.ModeAwareCache[*module.ResolvedModule]
+		if !lazyModuleResolution {
+			resolvedModules = backend.resolveImports(file, metadata, nil, "")
+		}
 		binder.BindSourceFile(file)
 		results[index] = parsedResult{
 			file:                 file,
@@ -1528,18 +1654,55 @@ func isNilInterface(value any) bool {
 	}
 }
 
-func sameInterfaceValue(left, right any) bool {
-	leftType, rightType := reflect.TypeOf(left), reflect.TypeOf(right)
-	if leftType != rightType {
-		return false
-	}
-	if leftType == nil {
+func isComparableValue(value any) bool {
+	if value == nil {
 		return true
 	}
-	if leftType.Comparable() {
+	return reflect.ValueOf(value).Comparable()
+}
+
+func sameInterfaceValue(left, right any) bool {
+	if left == nil || right == nil {
 		return left == right
 	}
-	return false
+	leftVal, rightVal := reflect.ValueOf(left), reflect.ValueOf(right)
+	if leftVal.Type() != rightVal.Type() {
+		return false
+	}
+	if !leftVal.Comparable() || !rightVal.Comparable() {
+		return false
+	}
+	return left == right
+}
+
+func cloneCompilerOptions(options *core.CompilerOptions) *core.CompilerOptions {
+	if options == nil {
+		return nil
+	}
+	cloned := options.Clone()
+	cloned.CustomConditions = slices.Clone(options.CustomConditions)
+	cloned.Lib = slices.Clone(options.Lib)
+	cloned.ModuleSuffixes = slices.Clone(options.ModuleSuffixes)
+	cloned.Plugins = slices.Clone(options.Plugins)
+	cloned.RootDirs = slices.Clone(options.RootDirs)
+	cloned.TypeRoots = slices.Clone(options.TypeRoots)
+	cloned.Types = slices.Clone(options.Types)
+	if options.Paths != nil {
+		paths := options.Paths.Clone()
+		for k, v := range options.Paths.Entries() {
+			paths.Set(k, slices.Clone(v))
+		}
+		cloned.Paths = paths
+	}
+	if options.MaxNodeModuleJsDepth != nil {
+		depth := *options.MaxNodeModuleJsDepth
+		cloned.MaxNodeModuleJsDepth = &depth
+	}
+	if options.Checkers != nil {
+		checkers := *options.Checkers
+		cloned.Checkers = &checkers
+	}
+	return cloned
 }
 
 // NewFromBoundSources creates a source-only rslint Program from an already-
@@ -1569,6 +1732,18 @@ func NewFromBoundSources(
 	currentDirectory := typeScript.GetCurrentDirectory()
 
 	contentMappers := buildContentMapperResolution(typeScript, nil)
+	pkgCache := packagejson.NewInfoCache(fs.CaseSensitivity())
+	hasPkgEntries := false
+	typeScript.PackageJsonCacheEntries(func(_ tspath.PathKey, entry *packagejson.InfoCacheEntry) bool {
+		if entry != nil {
+			pkgCache.Set(entry.PackageDirectory, entry)
+			hasPkgEntries = true
+		}
+		return true
+	})
+	if hasPkgEntries {
+		pkgCache = pkgCache.Clone()
+	}
 	backend := &parsedBackend{
 		host:             host,
 		fs:               fs,
@@ -1576,17 +1751,30 @@ func NewFromBoundSources(
 		options:          options,
 		contentMappers:   contentMappers,
 		resolver: module.NewResolver(module.ResolverOptions{
-			Host:            &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
-			CompilerOptions: options,
-			ContentMappers:  contentMappers,
+			Host:             &parsedResolutionHost{fs: fs, currentDirectory: currentDirectory},
+			CompilerOptions:  options,
+			ContentMappers:   contentMappers,
+			PackageJsonCache: pkgCache,
 		}),
-		metadataByPath:  make(map[tspath.PathKey]ast.SourceFileMetaData, len(files)),
-		sourcesByPath:   make(map[tspath.PathKey]*ast.SourceFile, len(files)),
-		resolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(files)),
+		metadataByPath:          make(map[tspath.PathKey]ast.SourceFileMetaData, len(files)),
+		sourcesByPath:           make(map[tspath.PathKey]*ast.SourceFile, len(files)),
+		recordedResolvedModules: make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(files)),
 	}
 	normalized, err := normalizeSourceFiles(files)
 	if err != nil {
 		return nil, err
+	}
+	compilerResolvedModules := typeScript.GetResolvedModules()
+	var (
+		compilerIndexBuilt bool
+		compilerIndex      map[recordedModuleResolutionKey]*module.ResolvedModule
+	)
+	getCompilerIndex := func() map[recordedModuleResolutionKey]*module.ResolvedModule {
+		if !compilerIndexBuilt {
+			compilerIndexBuilt = true
+			compilerIndex = buildCompilerModuleResolutionIndex(typeScript, compilerResolvedModules, currentDirectory)
+		}
+		return compilerIndex
 	}
 	for _, file := range normalized {
 		if !file.IsBound() {
@@ -1615,11 +1803,24 @@ func NewFromBoundSources(
 				sourcePath: sourcePath,
 			}
 		}
-		metadata := backend.sourceFileMetaData(file.FileName())
+		metadata := typeScript.GetSourceFileMetaData(file.PathKey())
+		resolvedModules := compilerResolvedModules[file.PathKey()]
+		if resolvedModules == nil && fileHasResolvableImports(file) {
+			resolvedModules = backend.resolveImports(file, metadata, redirect, sourcePath)
+		} else if resolvedModules != nil {
+			resolvedModules = backend.completeCompilerResolvedModules(
+				file,
+				metadata,
+				resolvedModules,
+				redirect,
+				sourcePath,
+				getCompilerIndex,
+			)
+		}
 		backend.install(
 			file,
 			metadata,
-			backend.resolveImports(file, metadata, redirect, sourcePath),
+			resolvedModules,
 			backend.computeSyntacticDiagnostics(file),
 		)
 	}
@@ -1694,19 +1895,314 @@ func (p *parsedBackend) parse(fileName tspath.RootedFilePath) (*ast.SourceFile, 
 	return file, metadata
 }
 
+func fileHasResolvableImports(file *ast.SourceFile) bool {
+	if file == nil {
+		return false
+	}
+	if len(file.Imports()) > 0 {
+		return true
+	}
+	for _, augmentation := range file.ModuleAugmentations {
+		if augmentation.Kind == ast.KindStringLiteral {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *parsedBackend) ensureResolvedModulesTable() {
+	p.resolvedModulesInit.Do(func() {
+		count := 0
+		for _, file := range p.files {
+			if fileHasResolvableImports(file) {
+				count++
+			}
+		}
+		if count == 0 {
+			return
+		}
+		entries := make([]lazyResolvedModuleEntry, count)
+		table := make(map[tspath.PathKey]*lazyResolvedModuleEntry, count)
+		idx := 0
+		for _, file := range p.files {
+			if fileHasResolvableImports(file) {
+				table[file.PathKey()] = &entries[idx]
+				idx++
+			}
+		}
+		p.resolvedModules = table
+	})
+}
+
+func (p *parsedBackend) resolvedModulesForFile(file *ast.SourceFile) module.ModeAwareCache[*module.ResolvedModule] {
+	if file == nil {
+		return nil
+	}
+	if recorded, ok := p.recordedResolvedModules[file.PathKey()]; ok {
+		return recorded
+	}
+	if !p.lazyModuleResolution || !fileHasResolvableImports(file) {
+		return nil
+	}
+	p.ensureResolvedModulesTable()
+	entry := p.resolvedModules[file.PathKey()]
+	if entry == nil {
+		return nil
+	}
+	entry.once.Do(func() {
+		pathKey := file.PathKey()
+		metadata := p.metadataByPath[pathKey]
+		var redirect module.ResolvedProjectReference
+		var sourcePath string
+		if r, ok := p.redirectsByPath[pathKey]; ok {
+			redirect = r.redirect
+			sourcePath = r.sourcePath
+		}
+		entry.modules = p.resolveImports(file, metadata, redirect, sourcePath)
+	})
+	return entry.modules
+}
+
+func (p *parsedBackend) containingFileFor(file *ast.SourceFile, sourcePath string) tspath.RootedFilePath {
+	if sourcePath != "" {
+		if rooted, ok := tryToRootedFilePath(sourcePath, p.currentDirectory); ok {
+			return rooted
+		}
+	}
+	return file.FileName()
+}
+
+func isAmbientCompilerPlaceholder(file *ast.SourceFile, moduleName string, resolved *module.ResolvedModule) bool {
+	return len(file.AmbientModuleNames) > 0 &&
+		(resolved == nil || !resolved.IsResolved()) &&
+		slices.Contains(file.AmbientModuleNames, moduleName)
+}
+
+// buildCompilerModuleResolutionIndex indexes actual (non-placeholder) module
+// resolutions recorded by typeScript by (containingDirectory, moduleName,
+// resolutionMode, redirectConfigName) so placeholders and source-phase gaps
+// reuse matching compiler-generation results regardless of file order.
+func buildCompilerModuleResolutionIndex(
+	typeScript *compiler.Program,
+	compilerResolvedModules map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule],
+	currentDirectory tspath.RootedDirectoryPath,
+) map[recordedModuleResolutionKey]*module.ResolvedModule {
+	if len(compilerResolvedModules) == 0 {
+		return nil
+	}
+	var index map[recordedModuleResolutionKey]*module.ResolvedModule
+	for _, sf := range typeScript.SourceFiles() {
+		modules := compilerResolvedModules[sf.PathKey()]
+		if len(modules) == 0 {
+			continue
+		}
+		var redirect module.ResolvedProjectReference
+		if r := typeScript.GetRedirectForResolution(sf); r != nil {
+			redirect = r
+		}
+		containingFile := sf.FileName()
+		if sourcePath := typeScript.GetSourceOfProjectReferenceIfOutputIncluded(sf).AsString(); sourcePath != "" {
+			if rooted, ok := tryToRootedFilePath(sourcePath, currentDirectory); ok {
+				containingFile = rooted
+			}
+		}
+		dir := containingFile.Directory()
+		redirectName := redirectConfigName(redirect)
+		for key, resolved := range modules {
+			if resolved == nil || isAmbientCompilerPlaceholder(sf, key.Name, resolved) {
+				continue
+			}
+			if index == nil {
+				index = make(map[recordedModuleResolutionKey]*module.ResolvedModule)
+			}
+			cacheKey := recordedModuleResolutionKey{
+				containingDirectory: dir,
+				moduleName:          key.Name,
+				resolutionMode:      key.Mode,
+				redirectConfigName:  redirectName,
+			}
+			if _, exists := index[cacheKey]; !exists {
+				index[cacheKey] = resolved
+			}
+		}
+	}
+	return index
+}
+
+// completeCompilerResolvedModules fills two gaps left in TypeScript's per-file
+// resolvedModules map during compiler program construction:
+//  1. Locally declared ambient module placeholders (`declare module '...'`),
+//     which TypeScript records as empty results without consulting the resolver.
+//  2. Source-phase imports (`import source ...` / `import.source(...)`), which
+//     TypeScript skips when populating per-file resolvedModules.
+//
+// Any matching actual compiler lookup from the same directory, module name,
+// resolution mode, and project-reference redirect is reused first so results
+// stay consistent with the compiler generation regardless of file order. Only
+// entries absent from the compiler index fall back to p.resolver, storing a
+// non-nil empty *module.ResolvedModule when unresolved so later writes cannot
+// alter queries on the published Program. The compiler's map is cloned
+// copy-on-write only when a gap is found.
+func (p *parsedBackend) completeCompilerResolvedModules(
+	file *ast.SourceFile,
+	metadata ast.SourceFileMetaData,
+	resolvedModules module.ModeAwareCache[*module.ResolvedModule],
+	redirect module.ResolvedProjectReference,
+	sourcePath string,
+	getCompilerIndex func() map[recordedModuleResolutionKey]*module.ResolvedModule,
+) module.ModeAwareCache[*module.ResolvedModule] {
+	var (
+		cloned         module.ModeAwareCache[*module.ResolvedModule]
+		containingFile tspath.RootedFilePath
+		dir            tspath.RootedDirectoryPath
+		redirectName   tspath.RootedFilePath
+		compilerIndex  map[recordedModuleResolutionKey]*module.ResolvedModule
+		initialized    bool
+	)
+	resolveGap := func(key module.ModeAwareCacheKey) *module.ResolvedModule {
+		if !initialized {
+			containingFile = p.containingFileFor(file, sourcePath)
+			dir = containingFile.Directory()
+			redirectName = redirectConfigName(redirect)
+			if getCompilerIndex != nil {
+				compilerIndex = getCompilerIndex()
+			}
+			initialized = true
+		}
+		if compilerIndex != nil {
+			if existing, ok := compilerIndex[recordedModuleResolutionKey{
+				containingDirectory: dir,
+				moduleName:          key.Name,
+				resolutionMode:      key.Mode,
+				redirectConfigName:  redirectName,
+			}]; ok {
+				return existing
+			}
+		}
+		resolved, _, _ := p.resolver.ResolveModuleName(key.Name, containingFile, key.Mode, redirect)
+		if resolved == nil {
+			resolved = &module.ResolvedModule{}
+		}
+		return resolved
+	}
+
+	if len(file.AmbientModuleNames) > 0 {
+		for key, existing := range resolvedModules {
+			if !isAmbientCompilerPlaceholder(file, key.Name, existing) {
+				continue
+			}
+			if cloned == nil {
+				cloned = maps.Clone(resolvedModules)
+			}
+			cloned[key] = resolveGap(key)
+		}
+	}
+
+	if imports := file.Imports(); len(imports) > 0 {
+		var optionsForFile *core.CompilerOptions
+		for _, imp := range imports {
+			if !ast.IsSourcePhaseImport(imp.Parent) {
+				continue
+			}
+			name := imp.Text()
+			if name == "" {
+				continue
+			}
+			if optionsForFile == nil {
+				optionsForFile = module.GetCompilerOptionsWithRedirect(p.options, redirect)
+			}
+			mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, imp, optionsForFile)
+			key := module.ModeAwareCacheKey{Name: name, Mode: mode}
+			current := resolvedModules
+			if cloned != nil {
+				current = cloned
+			}
+			if existing, exists := current[key]; exists && existing != nil {
+				continue
+			}
+			if cloned == nil {
+				cloned = maps.Clone(resolvedModules)
+			}
+			cloned[key] = resolveGap(key)
+		}
+	}
+
+	if cloned != nil {
+		return cloned
+	}
+	return resolvedModules
+}
+
+// ensureRecordedModuleResolutions indexes per-file recorded resolutions by
+// (containingDirectory, moduleName, resolutionMode, redirectConfigName)
+// matching module.DefaultResolver's moduleResolutionCacheKey so
+// ResolveModuleName and ResolveModuleNameAt stay consistent with
+// GetResolvedModule across later filesystem writes without re-probing disk.
+func (p *parsedBackend) ensureRecordedModuleResolutions() map[recordedModuleResolutionKey]*module.ResolvedModule {
+	if len(p.recordedResolvedModules) == 0 {
+		return nil
+	}
+	p.recordedModuleResolutionsOnce.Do(func() {
+		total := 0
+		for _, modules := range p.recordedResolvedModules {
+			total += len(modules)
+		}
+		if total == 0 {
+			return
+		}
+		table := make(map[recordedModuleResolutionKey]*module.ResolvedModule, total)
+		for _, file := range p.files {
+			modules := p.recordedResolvedModules[file.PathKey()]
+			if len(modules) == 0 {
+				continue
+			}
+			containingFile := file.FileName()
+			var redirect module.ResolvedProjectReference
+			if r, ok := p.redirectsByPath[file.PathKey()]; ok {
+				redirect = r.redirect
+				if r.sourcePath != "" {
+					if rooted, ok := tryToRootedFilePath(r.sourcePath, p.currentDirectory); ok {
+						containingFile = rooted
+					}
+				}
+			}
+			dir := containingFile.Directory()
+			redirectName := redirectConfigName(redirect)
+			for key, resolved := range modules {
+				if resolved == nil {
+					continue
+				}
+				cacheKey := recordedModuleResolutionKey{
+					containingDirectory: dir,
+					moduleName:          key.Name,
+					resolutionMode:      key.Mode,
+					redirectConfigName:  redirectName,
+				}
+				if _, exists := table[cacheKey]; !exists {
+					table[cacheKey] = resolved
+				}
+			}
+		}
+		p.recordedModuleResolutions = table
+	})
+	return p.recordedModuleResolutions
+}
+
 func (p *parsedBackend) resolveImports(
 	file *ast.SourceFile,
 	metadata ast.SourceFileMetaData,
 	redirect module.ResolvedProjectReference,
 	sourcePath string,
 ) module.ModeAwareCache[*module.ResolvedModule] {
-	moduleNames := append([]*ast.Node(nil), file.Imports()...)
-	for _, augmentation := range file.ModuleAugmentations {
+	imports := file.Imports()
+	augmentations := file.ModuleAugmentations
+	count := len(imports)
+	for _, augmentation := range augmentations {
 		if augmentation.Kind == ast.KindStringLiteral {
-			moduleNames = append(moduleNames, augmentation)
+			count++
 		}
 	}
-	if len(moduleNames) == 0 {
+	if count == 0 {
 		return nil
 	}
 
@@ -1717,22 +2213,33 @@ func (p *parsedBackend) resolveImports(
 			containingFile = rooted
 		}
 	}
-	resolutions := make(module.ModeAwareCache[*module.ResolvedModule], len(moduleNames))
-	for _, moduleName := range moduleNames {
+	resolutions := make(module.ModeAwareCache[*module.ResolvedModule], count)
+	resolveOne := func(moduleName *ast.Node) {
 		name := moduleName.Text()
 		if name == "" {
-			continue
+			return
 		}
 		cacheName := name
-		if p.universe != nil {
-			// Detach from file.Text() before caching inside the shared
-			// RootUniverse resolver so moduleResolutionCache keys never pin
-			// a completed batch's source buffer across GC.
+		if p.sharedResolver {
+			// Detach from file.Text() before caching inside a shared resolver
+			// (RootUniverse or SharedResolver) so moduleResolutionCache keys
+			// never pin a completed batch's source buffer across GC.
 			cacheName = strings.Clone(name)
 		}
 		mode := compiler.GetModeForUsageLocation(file.FileName(), metadata, moduleName, options)
 		resolved, _, _ := p.resolver.ResolveModuleName(cacheName, containingFile, mode, redirect)
+		if resolved == nil {
+			resolved = &module.ResolvedModule{}
+		}
 		resolutions[module.ModeAwareCacheKey{Name: name, Mode: mode}] = resolved
+	}
+	for _, moduleName := range imports {
+		resolveOne(moduleName)
+	}
+	for _, augmentation := range augmentations {
+		if augmentation.Kind == ast.KindStringLiteral {
+			resolveOne(augmentation)
+		}
 	}
 	return resolutions
 }
@@ -1746,7 +2253,7 @@ func (p *parsedBackend) install(
 	p.metadataByPath[file.PathKey()] = metadata
 	p.sourcesByPath[file.PathKey()] = file
 	if resolvedModules != nil {
-		p.resolvedModules[file.PathKey()] = resolvedModules
+		p.recordedResolvedModules[file.PathKey()] = resolvedModules
 	}
 	if len(syntacticDiagnostics) > 0 {
 		if p.syntacticDiagnosticsByPath == nil {

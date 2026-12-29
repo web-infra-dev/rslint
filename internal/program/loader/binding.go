@@ -2,7 +2,10 @@ package loader
 
 import (
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
+	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
@@ -563,6 +566,171 @@ func allRootsSupportedByParser(targets []target.File, cs tspath.CaseSensitivity)
 	return true
 }
 
+// batchResolverCache shares one AST-free *lintprogram.SharedResolver across
+// sibling non-universe source-only batches bound to the same filesystem,
+// generation/invalidation epoch, current directory, and compiler options,
+// avoiding repeated package.json walks and node_modules resolutions across
+// 192-file batches while rotating cleanly on InvalidateSourceSnapshots and
+// in-generation Session.FS() writes without retaining *sourceGeneration.
+type batchResolverCache struct {
+	mu         sync.Mutex
+	version    batchResolverVersion
+	minVersion batchResolverVersion
+	fs         vfs.FS
+	cwd        tspath.RootedDirectoryPath
+	options    *core.CompilerOptions
+	resolver   *lintprogram.SharedResolver
+	closed     bool
+}
+
+func isComparableFS(fs vfs.FS) bool {
+	return fs != nil && reflect.ValueOf(fs).Comparable()
+}
+
+func sameComparableFS(left, right vfs.FS) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	leftVal, rightVal := reflect.ValueOf(left), reflect.ValueOf(right)
+	if leftVal.Type() != rightVal.Type() {
+		return false
+	}
+	if !leftVal.Comparable() || !rightVal.Comparable() {
+		return false
+	}
+	return left == right
+}
+
+func cloneCompilerOptionsForCache(options *core.CompilerOptions) *core.CompilerOptions {
+	if options == nil {
+		return nil
+	}
+	cloned := options.Clone()
+	cloned.CustomConditions = slices.Clone(options.CustomConditions)
+	cloned.Lib = slices.Clone(options.Lib)
+	cloned.ModuleSuffixes = slices.Clone(options.ModuleSuffixes)
+	cloned.Plugins = slices.Clone(options.Plugins)
+	cloned.RootDirs = slices.Clone(options.RootDirs)
+	cloned.TypeRoots = slices.Clone(options.TypeRoots)
+	cloned.Types = slices.Clone(options.Types)
+	if options.Paths != nil {
+		paths := options.Paths.Clone()
+		for k, v := range options.Paths.Entries() {
+			paths.Set(k, slices.Clone(v))
+		}
+		cloned.Paths = paths
+	}
+	if options.MaxNodeModuleJsDepth != nil {
+		depth := *options.MaxNodeModuleJsDepth
+		cloned.MaxNodeModuleJsDepth = &depth
+	}
+	if options.Checkers != nil {
+		checkers := *options.Checkers
+		cloned.Checkers = &checkers
+	}
+	return cloned
+}
+
+func (c *batchResolverCache) get(
+	host compiler.CompilerHost,
+	options *core.CompilerOptions,
+	version batchResolverVersion,
+) *lintprogram.SharedResolver {
+	if c == nil || host == nil || options == nil || version.writeInFlight() {
+		return nil
+	}
+	fs := host.FS()
+	var cwd tspath.RootedDirectoryPath
+	if h, ok := host.(interface {
+		GetCurrentDirectory() tspath.RootedDirectoryPath
+	}); ok {
+		cwd = h.GetCurrentDirectory()
+	}
+	if isNilFS(fs) || cwd == "" || !isComparableFS(fs) {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	if version.olderThan(c.minVersion) {
+		// Do not regress the shared cache to an older generation or write
+		// epoch under concurrent Load() + InvalidateSourceSnapshots()/WriteFile().
+		return nil
+	}
+	if c.resolver != nil && c.version == version && sameComparableFS(c.fs, fs) && c.cwd == cwd && options.Equals(c.options) {
+		return c.resolver
+	}
+	clonedOptions := cloneCompilerOptionsForCache(options)
+	built, err := lintprogram.NewSharedResolver(lintprogram.SharedResolverOptions{
+		FS:               fs,
+		CurrentDirectory: cwd.AsString(),
+		CompilerOptions:  clonedOptions,
+	})
+	if err != nil {
+		return nil
+	}
+	c.version = version
+	c.minVersion = c.minVersion.mergeMax(version)
+	c.fs = fs
+	c.cwd = cwd
+	c.options = clonedOptions
+	c.resolver = built
+	return built
+}
+
+// evict removes resolver if it is still the active cached entry and advances
+// minVersion to observed so concurrent batches carrying an older version
+// cannot repopulate the shared cache after an overlapping write or
+// InvalidateSourceSnapshots().
+func (c *batchResolverCache) evict(resolver *lintprogram.SharedResolver, observed batchResolverVersion) {
+	if c == nil || resolver == nil {
+		return
+	}
+	c.mu.Lock()
+	c.minVersion = c.minVersion.mergeMax(observed)
+	if c.resolver == resolver {
+		c.version = batchResolverVersion{}
+		c.fs = nil
+		c.cwd = ""
+		c.options = nil
+		c.resolver = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *batchResolverCache) release() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.version = batchResolverVersion{}
+	c.minVersion = batchResolverVersion{}
+	c.fs = nil
+	c.cwd = ""
+	c.options = nil
+	c.resolver = nil
+	c.closed = true
+	c.mu.Unlock()
+}
+
+func (s *Session) rootBatchCompilerHost(
+	cwd string,
+	cacheSnapshots bool,
+	cacheASTs bool,
+) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
+	g := s.refreshSnapshots()
+	host := s.context.compilerHostForGeneration(g, cwd)
+	switch {
+	case cacheASTs:
+		host = hostfs.WithCompilerCaches(host, s.context.parseCache, g.sources)
+	case cacheSnapshots:
+		host = hostfs.WithSourceSnapshots(host, g.sources)
+	}
+	return g, host, g.resolverVersion(), g.tracksWrites()
+}
+
 func (s *Session) appendRootPrograms(
 	binding *LoadResult,
 	groups [][]target.File,
@@ -570,11 +738,13 @@ func (s *Session) appendRootPrograms(
 	singleThreaded bool,
 ) error {
 	cacheASTs := s.reuseASTsEnabled()
+	// Keep each case-collision group's resolver isolated so case-folded package
+	// scopes cannot leak between groups partitioned by groupUnboundTargets.
 	for _, group := range groups {
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
 			return err
 		}
 	}
@@ -587,15 +757,17 @@ func (s *Session) appendRootPrograms(
 // loads share one immutable source-text snapshot per file without retaining
 // bound ASTs. On OneShot purely source-only streamed plans, cacheSnapshots is
 // false: without RequiresCrossFileAST rules (universe == nil), each batch
-// releases both ASTs and raw source text upon completion; with
-// RequiresCrossFileAST rules, universe shares one coherent raw-text snapshot
-// (released once the final batch completes) alongside complete root membership,
-// module resolution, and AST-free cross-file caches while completed batches
-// reclaim their parsed+bound ASTs.
+// releases both ASTs and raw source text upon completion while sharing one
+// AST-free module resolver (package.json and module resolution caches) across
+// sibling batches; with RequiresCrossFileAST rules, universe shares one
+// coherent raw-text snapshot (released once the final batch completes)
+// alongside complete root membership, module resolution, and AST-free
+// cross-file caches while completed batches reclaim their parsed+bound ASTs.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
 	universe *lintprogram.RootUniverse,
+	sharedResolvers *batchResolverCache,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
@@ -605,6 +777,7 @@ func (s *Session) appendSortedRootGroup(
 		binding,
 		group,
 		universe,
+		sharedResolvers,
 		knownRootPaths,
 		currentDirectory,
 		singleThreaded,
@@ -617,6 +790,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	binding *LoadResult,
 	group []target.File,
 	universe *lintprogram.RootUniverse,
+	sharedResolvers *batchResolverCache,
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
@@ -627,25 +801,40 @@ func (s *Session) appendSortedRootGroupWithCache(
 	for index, target := range group {
 		rootFileNames[index] = target.Path
 	}
+	options := lintprogram.SourceOnlyCompilerOptions()
+	var gen *sourceGeneration
 	var host compiler.CompilerHost
+	var versionBefore batchResolverVersion
+	var tracksWrites bool
 	if universe == nil || cacheASTs {
-		switch {
-		case cacheASTs:
-			host = s.context.newCompilerHostWithCache(currentDirectory)
-		case cacheSnapshots:
-			host = s.context.newTransientCompilerHost(currentDirectory)
-		default:
-			host = s.context.newCompilerHost(currentDirectory)
-		}
+		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, cacheSnapshots, cacheASTs)
 	}
+	var sharedResolver *lintprogram.SharedResolver
+	if universe == nil && sharedResolvers != nil && tracksWrites && !versionBefore.writeInFlight() &&
+		!gen.hasCaseInsensitiveOverlayManifest(hostfs.VFSCaseSensitivity(gen.fs())) {
+		sharedResolver = sharedResolvers.get(host, options, versionBefore)
+	}
+	// Resolve imports eagerly during batch construction so published Programs
+	// stay frozen after Load() returns. If a tracked Session.FS() write or
+	// InvalidateSourceSnapshots() overlaps construction, evict the shared
+	// resolver immediately so stale or mixed entries never leak into sibling
+	// batches; callers needing an immutable cross-file snapshot use RootUniverse.
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
 		RootFileNames:   rootFileNames,
 		Host:            host,
-		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		CompilerOptions: options,
 		SingleThreaded:  singleThreaded,
 		Universe:        universe,
+		SharedResolver:  sharedResolver,
 		KnownRootPaths:  knownRootPaths,
 	})
+	if sharedResolver != nil {
+		afterGen := s.refreshSnapshots()
+		afterVersion := afterGen.resolverVersion()
+		if afterGen != gen || afterVersion != versionBefore {
+			sharedResolvers.evict(sharedResolver, afterVersion)
+		}
+	}
 	if err != nil {
 		return err
 	}

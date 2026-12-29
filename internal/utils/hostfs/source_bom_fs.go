@@ -182,6 +182,7 @@ var (
 	_ vfs.FS                       = (*bomTrackingDiskFS)(nil)
 	_ utils.BOMSource              = (*bomTrackingDiskFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*bomTrackingDiskFS)(nil)
+	_ overlayManifestFS            = (*bomTrackingDiskFS)(nil)
 )
 
 func newBOMTrackingDiskFS(
@@ -241,6 +242,13 @@ func (f *bomTrackingDiskFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 		return AccessibleDirectoryEntries{}
 	}
 	return getAccessibleEntriesComplete(f.FS, path)
+}
+
+func (f *bomTrackingDiskFS) hasOverlayPackageJSON(depth int) bool {
+	if f == nil {
+		return false
+	}
+	return hasOverlayPackageJSON(f.FS, depth+1)
 }
 
 // Writes and removals invalidate the tracked generation both before and after
@@ -394,6 +402,7 @@ var (
 	_ vfs.FS                       = (*cachedBOMSourceFS)(nil)
 	_ utils.BOMSource              = (*cachedBOMSourceFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
+	_ overlayManifestFS            = (*cachedBOMSourceFS)(nil)
 )
 
 func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
@@ -406,6 +415,13 @@ func (f *cachedBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
 }
 
 func (f *cachedBOMSourceFS) HasCachedMetadata() bool { return true }
+
+func (f *cachedBOMSourceFS) hasOverlayPackageJSON(depth int) bool {
+	if f == nil {
+		return false
+	}
+	return hasOverlayPackageJSON(f.FS, depth+1)
+}
 
 func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
 	if !timestampsOnly {
@@ -482,6 +498,7 @@ var (
 	_ vfs.FS                       = (*bundledBOMSourceFS)(nil)
 	_ utils.BOMSource              = (*bundledBOMSourceFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
+	_ overlayManifestFS            = (*bundledBOMSourceFS)(nil)
 )
 
 func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
@@ -494,6 +511,13 @@ func (f *bundledBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
 
 func (f *bundledBOMSourceFS) HasCachedMetadata() bool {
 	return HasCachedMetadata(f.base)
+}
+
+func (f *bundledBOMSourceFS) hasOverlayPackageJSON(depth int) bool {
+	if f == nil {
+		return false
+	}
+	return hasOverlayPackageJSON(f.base, depth+1)
 }
 
 func (f *bundledBOMSourceFS) ReadSourceBOM(path string) (bool, error) {

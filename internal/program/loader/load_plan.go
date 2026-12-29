@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -221,20 +222,25 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				})
 				var (
 					knownUnboundPaths map[tspath.PathKey]string
+					sharedResolvers   *batchResolverCache
 					universeOnce      sync.Once
 					universePtr       atomic.Pointer[lintprogram.RootUniverse]
 					universeErr       error
 					remainingUnbound  atomic.Int32
 				)
+				remainingUnbound.Store(int32(len(unboundBatches)))
 				var allRootNames []string
 				if hasCrossFilePolicy {
 					allRootNames = make([]string, len(unboundAllSorted))
 					for i, file := range unboundAllSorted {
 						allRootNames[i] = file.Path
 					}
-					remainingUnbound.Store(int32(len(unboundBatches)))
 				} else {
 					knownUnboundPaths = buildKnownRootPaths(unboundAllSorted, cwd, cs)
+					if !hasCaseCollidingAncestorDirs(unboundAllSorted, cwd, cs) &&
+						!s.refreshSnapshots().hasCaseInsensitiveOverlayManifest(cs) {
+						sharedResolvers = &batchResolverCache{}
+					}
 				}
 				for _, batch := range unboundBatches {
 					var released atomic.Bool
@@ -244,8 +250,12 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						Load: func() (LoadResult, error) {
 							defer func() {
 								if !released.Swap(true) {
-									if hasCrossFilePolicy && remainingUnbound.Add(-1) == 0 {
-										universePtr.Store(nil)
+									if remainingUnbound.Add(-1) == 0 {
+										if hasCrossFilePolicy {
+											universePtr.Store(nil)
+										} else {
+											sharedResolvers.release()
+										}
 									}
 									releaseWhenComplete()
 								}
@@ -259,11 +269,10 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							var universe *lintprogram.RootUniverse
 							if hasCrossFilePolicy {
 								universeOnce.Do(func() {
-									var universeHost compiler.CompilerHost
+									g := s.refreshSnapshots()
+									universeHost := s.context.compilerHostForGeneration(g, cwd)
 									if cacheBatchSnapshots {
-										universeHost = s.context.newTransientCompilerHost(cwd)
-									} else {
-										universeHost = s.context.newCompilerHost(cwd)
+										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
 									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
@@ -287,6 +296,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								&binding,
 								batch,
 								universe,
+								sharedResolvers,
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
@@ -757,6 +767,62 @@ func buildKnownRootPaths(sorted []target.File, cwd string, cs tspath.CaseSensiti
 		knownPaths[hostfs.PathKey(normalized, cwd, cs)] = normalized
 	}
 	return knownPaths
+}
+
+// hasCaseCollidingAncestorDirs reports whether two roots in sorted share a
+// case-folded ancestor directory key under distinct raw spellings (for example
+// src/Pkg/a.ts and src/pkg/b.ts on a case-insensitive filesystem). Because
+// packagejson.InfoCache keys manifests by case-folded directory, sharing a
+// batch resolver across such roots would make batch load order decide which
+// overlay manifest wins; callers fall back to per-batch resolvers instead.
+func hasCaseCollidingAncestorDirs(sorted []target.File, cwd string, cs tspath.CaseSensitivity) bool {
+	if cs.IsCaseSensitive() || len(sorted) < 2 {
+		return false
+	}
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+	}
+	seen := make(map[tspath.PathKey]string)
+	for _, file := range sorted {
+		var normalized string
+		if cwdDir != "" {
+			normalized = tspath.GetNormalizedAbsolutePath(file.Path, cwdDir)
+		} else {
+			normalized = tspath.ResolvePath(cwd, file.Path)
+		}
+		dir := tspath.GetDirectoryPath(normalized)
+		for dir != "" {
+			key := hostfs.PathKey(dir, cwd, cs)
+			if prev, exists := seen[key]; exists {
+				if prev != dir {
+					return true
+				}
+				break
+			}
+			seen[key] = dir
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == "" || parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	return false
+}
+
+// hasCaseInsensitiveOverlayManifest reports whether fs wraps any *hostfs.OverlayVFS
+// containing a virtual package.json on a case-insensitive filesystem. Because
+// OverlayVFS matches VirtualFiles by exact key casing while packagejson.InfoCache
+// keys manifests by case-folded directory, sharing a batch resolver across
+// sibling batches would let batch load order decide whether an overlaid manifest
+// or a differently-cased lookup wins even when the manifest directory contains
+// no lint roots.
+func hasCaseInsensitiveOverlayManifest(fs vfs.FS, cs tspath.CaseSensitivity) bool {
+	if cs.IsCaseSensitive() {
+		return false
+	}
+	return hostfs.HasOverlayPackageJSON(fs)
 }
 
 func (execution *targetedProjectExecution) loadTargetsByProject(

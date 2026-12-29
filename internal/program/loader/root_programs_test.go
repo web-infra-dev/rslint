@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unsafe"
 	"weak"
@@ -23,6 +24,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	api "github.com/web-infra-dev/rslint/internal/api"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
@@ -42,6 +44,7 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
 func rootProgramTestPlan(dir string, names ...string) target.Plan {
@@ -1901,9 +1904,9 @@ func TestPlanLoadsCrossFileUnicodeEquivalentSpellingsAcrossBatchThreshold(t *tes
 		{
 			name: "file shadows directory via NFC import of NFD file",
 			targetFiles: map[string]string{
-				nfdFileName:           "export const present = 1;\n",
+				nfdFileName:              "export const present = 1;\n",
 				nfcDirName + "/index.js": "export const other = 2;\n",
-				"y.js":                "import { present } from './" + nfcDirName + "';\nexport const y = present;\n",
+				"y.js":                   "import { present } from './" + nfcDirName + "';\nexport const y = present;\n",
 			},
 			rules: []rule.ConfiguredRule{namedRule},
 		},
@@ -2128,4 +2131,1475 @@ func TestPlanLoadsCrossFileUnicodeAtomicSaveAfterSiblingAlias(t *testing.T) {
 	if got, ok := b1.Programs[0].FS().ReadFile(tspath.RootedFilePathFromAbsolute(cNFCPath)); !ok || got != "export const c = 2;\n" {
 		t.Fatalf("ReadFile(%q) after atomic save = (%q, %v), want frozen snapshot content", cNFCPath, got, ok)
 	}
+}
+
+type loaderProbeCountingFS struct {
+	vfs.FS
+	mu          sync.Mutex
+	probedPaths []string
+}
+
+func (f *loaderProbeCountingFS) record(path string) {
+	f.mu.Lock()
+	f.probedPaths = append(f.probedPaths, path)
+	f.mu.Unlock()
+}
+
+func (f *loaderProbeCountingFS) reset() {
+	f.mu.Lock()
+	f.probedPaths = nil
+	f.mu.Unlock()
+}
+
+func (f *loaderProbeCountingFS) snapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.probedPaths)
+}
+
+func (f *loaderProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	f.record(path.AsString())
+	return f.FS.FileExists(path)
+}
+
+func (f *loaderProbeCountingFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	f.record(path.AsString())
+	return f.FS.DirectoryExists(path)
+}
+
+func (f *loaderProbeCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	f.record(path.AsString())
+	return f.FS.ReadFile(path)
+}
+
+func (f *loaderProbeCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.record(path.AsString())
+	return f.FS.Realpath(path)
+}
+
+func TestPlanLoadsStreamedNonUniverseSharedResolverAndGCReclamation(t *testing.T) {
+	// Verify streamed non-universe (RequiresCrossFileAST: false, OneShot: true)
+	// batches:
+	//  1. Share one AST-free SharedResolver across sibling 192-file batches so
+	//     Batch 1 avoids repeated package.json walks and node_modules resolution
+	//     already warmed by Batch 0.
+	//  2. Eagerly freeze each batch's direct import resolutions at Load() time so
+	//     published Programs remain pinned to their creation generation even
+	//     across external os.WriteFile + InvalidateSourceSnapshots().
+	//  3. Reclaim BOTH completed batch ASTs AND 32 KiB raw source buffers before
+	//     subsequent batches load, even after import/* rules populate the shared
+	//     moduleResolutionCache.
+	//  4. Match monolithic LoadCLI diagnostics bit-for-bit, work concurrently
+	//     under -race, and handle mid-plan InvalidateSourceSnapshots cleanly.
+	const (
+		totalFiles = unboundRootBatchSize + 8 // 200 -> 2 batches (192 + 8)
+		bodySize   = 32 * 1024
+	)
+	padding := strings.Repeat("p", bodySize)
+	dir := tspath.NormalizePath(t.TempDir())
+	diskFiles := make(map[string]string, totalFiles+4)
+	diskFiles["package.json"] = `{"name":"stream-non-univ","version":"1.0.0","type":"module"}`
+	diskFiles["node_modules/shared-pkg/package.json"] = `{"name":"shared-pkg","version":"1.0.0","types":"index.d.ts"}`
+	diskFiles["node_modules/shared-pkg/index.d.ts"] = "export declare const sharedVal: number;\n"
+	paths := make([]string, 0, totalFiles)
+	for i := range totalFiles {
+		name := fmt.Sprintf("src/f_%03d.ts", i)
+		var content string
+		if i == 0 || i == totalFiles-1 {
+			content = fmt.Sprintf(
+				"import { sharedVal } from 'shared-pkg';\nimport './f_%03d';\nexport const v = [sharedVal, %q];\n",
+				i, padding,
+			)
+		} else {
+			content = fmt.Sprintf(
+				"import { sharedVal } from 'shared-pkg';\nexport const v = [sharedVal, %q];\n",
+				padding,
+			)
+		}
+		diskFiles[name] = content
+		paths = append(paths, tspath.ResolvePath(dir, name))
+	}
+	writeProgramTestFiles(t, dir, diskFiles)
+
+	selfImportRules := []rule.ConfiguredRule{{
+		Name:                 import_no_self_import.NoSelfImportRule.Name,
+		Severity:             rule.SeverityError,
+		RequiresCrossFileAST: import_no_self_import.NoSelfImportRule.RequiresCrossFileAST,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			return import_no_self_import.NoSelfImportRule.Run(ctx, nil)
+		},
+	}}
+
+	// Monolithic LoadCLI baseline.
+	baseFS := bundled.WrapFS(osvfs.FS())
+	targets := make([]target.File, len(paths))
+	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+	for i, p := range paths {
+		tf := testLintTarget(baseFS, dir, p)
+		targets[i] = tf
+		policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+	}
+	plan := target.Plan{Files: targets}
+	monoBinding, err := NewSession(baseFS).LoadCLI(ProjectSet{}, plan, dir, true)
+	if err != nil {
+		t.Fatalf("LoadCLI: %v", err)
+	}
+	monoDiags := canonicalizeDiagnostics(lintProgramsWithRules(t, monoBinding.Programs, monoBinding.TargetsByProgram, selfImportRules, true))
+	if len(monoDiags) != 2 {
+		t.Fatalf("expected 2 self-import diagnostics in monolithic baseline, got %+v", monoDiags)
+	}
+	monoBinding = LoadResult{}
+
+	// Streamed PlanLoads with single-threaded cold FS (no cachedvfs) to observe
+	// exact package.json and node_modules cache hits across sibling batches.
+	// When RSLINT_DISABLE_PROGRAM_METADATA_CACHE=1 is set on a raw non-SourceView
+	// FS, writes through Session.FS() cannot be observed, so resolver sharing is
+	// intentionally skipped to preserve soundness.
+	tracksWrites := os.Getenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE") == ""
+	countingFS := &loaderProbeCountingFS{FS: baseFS}
+	streamSession := NewSession(countingFS)
+	loads, err := streamSession.PlanLoads(ProjectBuildRequest{
+		Scope:          ActiveOwners,
+		Targets:        plan,
+		Policies:       policies,
+		OneShot:        true,
+		SingleThreaded: true,
+	}, dir, false)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != totalFiles-unboundRootBatchSize {
+		t.Fatalf("PlanLoads expected 2 streamed batches (192 + %d), got loads=%d err=%v", totalFiles-unboundRootBatchSize, len(loads), err)
+	}
+
+	var streamedDiags []canonicalDiagnostic
+	batch0ASTs, batch0Texts := func() ([]weak.Pointer[ast.SourceFile], []weak.Pointer[byte]) {
+		countingFS.reset()
+		b0, loadErr := loads[0].Load()
+		if loadErr != nil || len(b0.Programs) != 1 {
+			t.Fatalf("batch 0 load: %+v, err=%v", b0, loadErr)
+		}
+		// Batch 0 eagerly resolves its direct imports during Load(), freezing
+		// its resolutions to its creation generation and warming SharedResolver.
+		streamedDiags = append(streamedDiags, canonicalizeDiagnostics(lintProgramsWithRules(t, b0.Programs, b0.TargetsByProgram, selfImportRules, true))...)
+		sfs := b0.Programs[0].SourceFiles()
+		astRefs := make([]weak.Pointer[ast.SourceFile], 0, len(sfs))
+		textRefs := make([]weak.Pointer[byte], 0, len(sfs))
+		for _, sf := range sfs {
+			astRefs = append(astRefs, weak.Make(sf))
+			textRefs = append(textRefs, weak.Make(unsafe.StringData(sf.Text())))
+		}
+		return astRefs, textRefs
+	}()
+
+	// All 192 Batch 0 ASTs AND 32 KiB raw source buffers must be reclaimed
+	// BEFORE Batch 1 even loads (SharedResolver detaches cached keys via strings.Clone).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		liveASTs, liveTexts := 0, 0
+		for _, ref := range batch0ASTs {
+			if ref.Value() != nil {
+				liveASTs++
+			}
+		}
+		for _, ref := range batch0Texts {
+			if ref.Value() != nil {
+				liveTexts++
+			}
+		}
+		if liveASTs == 0 && liveTexts == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("non-universe streamed batch 0 retained memory before batch 1: liveASTs=%d/%d liveTexts=%d/%d",
+				liveASTs, len(batch0ASTs), liveTexts, len(batch0Texts))
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	// Batch 1 must hit the warm SharedResolver when write tracking is active:
+	// ZERO package.json probes during Load() and ZERO node_modules/shared-pkg
+	// probes during linting!
+	countingFS.reset()
+	b1, err := loads[1].Load()
+	if err != nil || len(b1.Programs) != 1 {
+		t.Fatalf("batch 1 load: %+v, err=%v", b1, err)
+	}
+	if tracksWrites {
+		for _, p := range countingFS.snapshot() {
+			if strings.HasSuffix(p, "/package.json") || strings.Contains(p, "node_modules") {
+				t.Fatalf("batch 1 Load() probed %q despite SharedResolver warmed by batch 0", p)
+			}
+		}
+	}
+	countingFS.reset()
+	streamedDiags = append(streamedDiags, canonicalizeDiagnostics(lintProgramsWithRules(t, b1.Programs, b1.TargetsByProgram, selfImportRules, true))...)
+	if tracksWrites {
+		for _, p := range countingFS.snapshot() {
+			if strings.Contains(p, "shared-pkg") {
+				t.Fatalf("batch 1 linting re-probed cached 'shared-pkg' path %q", p)
+			}
+		}
+	}
+	b1 = LoadResult{}
+
+	slices.SortFunc(streamedDiags, func(a, b canonicalDiagnostic) int {
+		if c := cmp.Compare(a.FilePath, b.FilePath); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Pos, b.Pos)
+	})
+	if !slices.Equal(streamedDiags, monoDiags) {
+		t.Fatalf("streamed non-universe diagnostics diverged from LoadCLI:\nstreamed=%+v\nmono=%+v", streamedDiags, monoDiags)
+	}
+	runtime.KeepAlive(streamSession)
+	runtime.KeepAlive(loads)
+
+	// Concurrent non-universe batch Load() + concurrent linting under -race.
+	t.Run("concurrent_batches_and_invalidation", func(t *testing.T) {
+		concSession := NewSession(baseFS)
+		concLoads, planErr := concSession.PlanLoads(ProjectBuildRequest{
+			Scope:    ActiveOwners,
+			Targets:  plan,
+			Policies: policies,
+			OneShot:  true,
+		}, dir, false)
+		if planErr != nil || len(concLoads) != 2 {
+			t.Fatalf("PlanLoads concurrent: loads=%d err=%v", len(concLoads), planErr)
+		}
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(concLoads))
+		for idx, load := range concLoads {
+			wg.Add(1)
+			go func(i int, l ProgramLoad) {
+				defer wg.Done()
+				res, lErr := l.Load()
+				if lErr != nil {
+					errCh <- fmt.Errorf("batch %d Load: %w", i, lErr)
+					return
+				}
+				_ = lintProgramsWithRules(t, res.Programs, res.TargetsByProgram, selfImportRules, false)
+			}(idx, load)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+
+		// Verify Batch 1 observes updated package.json (v1.d.ts -> v2.d.ts) and a
+		// newly created module file (src/added.ts) across:
+		//  1. InvalidateSourceSnapshots() under default metadata caching,
+		//  2. InvalidateSourceSnapshots() with RSLINT_DISABLE_PROGRAM_METADATA_CACHE=1,
+		//  3. In-generation Session.FS().WriteFile(...) under both single- and multi-threaded plans,
+		//     both with default metadata caching and with RSLINT_DISABLE_PROGRAM_METADATA_CACHE=1
+		//     (for raw non-SourceView FS and SourceView FS),
+		//  4. Cold (not yet queried) Batch 0 Programs staying pinned to v1.d.ts across Session.FS().WriteFile.
+		for _, tc := range []struct {
+			name                 string
+			disableMetadataCache bool
+			useSessionFSWrite    bool
+			useSourceViewFS      bool
+			coldBatch0           bool
+			singleThreaded       bool
+		}{
+			{name: "invalidate_default_env", singleThreaded: true},
+			{name: "invalidate_metadata_cache_disabled", disableMetadataCache: true, singleThreaded: true},
+			{name: "session_fs_write_single_threaded", useSessionFSWrite: true, singleThreaded: true},
+			{name: "session_fs_write_parallel", useSessionFSWrite: true, singleThreaded: false},
+			{name: "session_fs_write_single_threaded_metadata_cache_disabled", disableMetadataCache: true, useSessionFSWrite: true, singleThreaded: true},
+			{name: "session_fs_write_parallel_metadata_cache_disabled", disableMetadataCache: true, useSessionFSWrite: true, singleThreaded: false},
+			{name: "session_fs_write_source_view_metadata_cache_disabled", disableMetadataCache: true, useSessionFSWrite: true, useSourceViewFS: true, singleThreaded: true},
+			{name: "cold_batch0_external_write_default_env", coldBatch0: true, singleThreaded: true},
+			{name: "cold_batch0_external_write_cached_disk", coldBatch0: true, useSourceViewFS: true, singleThreaded: true},
+			{name: "cold_batch0_external_write_metadata_cache_disabled", disableMetadataCache: true, coldBatch0: true, singleThreaded: true},
+			{name: "cold_batch0_session_fs_write_default_env", useSessionFSWrite: true, coldBatch0: true, singleThreaded: true},
+			{name: "cold_batch0_session_fs_write_metadata_cache_disabled", disableMetadataCache: true, useSessionFSWrite: true, coldBatch0: true, singleThreaded: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.disableMetadataCache {
+					t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+				}
+				mutDir := tspath.NormalizePath(t.TempDir())
+				const mutFiles = unboundRootBatchSize + 2
+				mutDisk := make(map[string]string, mutFiles+5)
+				mutDisk["package.json"] = `{"name":"mut-app","version":"1.0.0","type":"module"}`
+				mutDisk["node_modules/shared-pkg/package.json"] = `{"name":"shared-pkg","version":"1.0.0","types":"v1.d.ts"}`
+				mutDisk["node_modules/shared-pkg/v1.d.ts"] = "export declare const v1: number;\n"
+				mutDisk["node_modules/shared-pkg/v2.d.ts"] = "export declare const v2: number;\n"
+				mutPaths := make([]string, 0, mutFiles)
+				for i := range mutFiles {
+					rel := fmt.Sprintf("src/m_%03d.ts", i)
+					mutDisk[rel] = fmt.Sprintf("import 'shared-pkg';\nimport './added';\nexport const x = %d;\n", i)
+					mutPaths = append(mutPaths, tspath.ResolvePath(mutDir, rel))
+				}
+				writeProgramTestFiles(t, mutDir, mutDisk)
+
+				var mutFS vfs.FS
+				if tc.useSourceViewFS {
+					mutFS = hostfs.NewCachedDiskFS()
+				} else {
+					mutFS = bundled.WrapFS(osvfs.FS())
+				}
+				mutTargets := make([]target.File, len(mutPaths))
+				mutPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(mutPaths))
+				for i, p := range mutPaths {
+					tf := testLintTarget(mutFS, mutDir, p)
+					mutTargets[i] = tf
+					mutPolicies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+				}
+				rotSession := NewSession(mutFS)
+				rotLoads, rotErr := rotSession.PlanLoads(ProjectBuildRequest{
+					Scope:          ActiveOwners,
+					Targets:        target.Plan{Files: mutTargets},
+					Policies:       mutPolicies,
+					OneShot:        true,
+					SingleThreaded: tc.singleThreaded,
+				}, mutDir, false)
+				if rotErr != nil || len(rotLoads) != 2 {
+					t.Fatalf("PlanLoads(%s): loads=%d err=%v", tc.name, len(rotLoads), rotErr)
+				}
+
+				b0Rot, err := rotLoads[0].Load()
+				if err != nil || len(b0Rot.Programs) != 1 {
+					t.Fatalf("batch 0 Load: %+v err=%v", b0Rot, err)
+				}
+				sf0 := b0Rot.Programs[0].GetSourceFile(mutPaths[0])
+				if sf0 == nil || len(sf0.Imports()) != 2 {
+					t.Fatalf("unexpected batch 0 source file: %+v", sf0)
+				}
+				v1Path := mutFS.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(mutDir, "node_modules/shared-pkg/v1.d.ts"))).AsString()
+				if v1Path == "" {
+					v1Path = tspath.ResolvePath(mutDir, "node_modules/shared-pkg/v1.d.ts")
+				}
+				if !tc.coldBatch0 {
+					pkgRes0 := b0Rot.Programs[0].GetResolvedModule(sf0, "shared-pkg", b0Rot.Programs[0].GetModeForUsageLocation(sf0, sf0.Imports()[0]))
+					if pkgRes0 == nil || pkgRes0.ResolvedFileName.AsString() != v1Path {
+						t.Fatalf("batch 0 shared-pkg = %+v, want %q", pkgRes0, v1Path)
+					}
+					addRes0 := b0Rot.Programs[0].GetResolvedModule(sf0, "./added", b0Rot.Programs[0].GetModeForUsageLocation(sf0, sf0.Imports()[1]))
+					if addRes0 != nil && addRes0.IsResolved() {
+						t.Fatalf("batch 0 ./added unexpectedly resolved: %+v", addRes0)
+					}
+				}
+
+				// Mutate package.json (v1.d.ts -> v2.d.ts) and create src/added.ts.
+				pkgJSONPath := tspath.ResolvePath(mutDir, "node_modules/shared-pkg/package.json")
+				addedPath := tspath.ResolvePath(mutDir, "src/added.ts")
+				updatedPkgJSON := `{"name":"shared-pkg","version":"2.0.0","types":"v2.d.ts"}`
+				addedBody := "export const added = 1;\n"
+				if tc.useSessionFSWrite {
+					if err := rotSession.FS().WriteFile(tspath.RootedFilePathFromAbsolute(pkgJSONPath), updatedPkgJSON); err != nil {
+						t.Fatalf("Session.FS().WriteFile(package.json): %v", err)
+					}
+					if err := rotSession.FS().WriteFile(tspath.RootedFilePathFromAbsolute(addedPath), addedBody); err != nil {
+						t.Fatalf("Session.FS().WriteFile(added.ts): %v", err)
+					}
+				} else {
+					if err := os.WriteFile(filepath.FromSlash(pkgJSONPath), []byte(updatedPkgJSON), 0o600); err != nil {
+						t.Fatalf("WriteFile(package.json): %v", err)
+					}
+					if err := os.WriteFile(filepath.FromSlash(addedPath), []byte(addedBody), 0o600); err != nil {
+						t.Fatalf("WriteFile(added.ts): %v", err)
+					}
+					rotSession.InvalidateSourceSnapshots()
+				}
+
+				if tc.coldBatch0 {
+					// Cold Batch 0 published before the write must stay pinned to v1.d.ts and unresolved ./added.
+					pkgRes0 := b0Rot.Programs[0].GetResolvedModule(sf0, "shared-pkg", b0Rot.Programs[0].GetModeForUsageLocation(sf0, sf0.Imports()[0]))
+					if pkgRes0 == nil || pkgRes0.ResolvedFileName.AsString() != v1Path {
+						t.Fatalf("cold batch 0 shared-pkg after write = %+v, want %q", pkgRes0, v1Path)
+					}
+					addRes0 := b0Rot.Programs[0].GetResolvedModule(sf0, "./added", b0Rot.Programs[0].GetModeForUsageLocation(sf0, sf0.Imports()[1]))
+					if addRes0 != nil && addRes0.IsResolved() {
+						t.Fatalf("cold batch 0 ./added after write unexpectedly resolved: %+v", addRes0)
+					}
+				}
+
+				// Batch 1 must observe v2.d.ts and src/added.ts via a fresh resolver.
+				b1Rot, err := rotLoads[1].Load()
+				if err != nil || len(b1Rot.Programs) != 1 {
+					t.Fatalf("batch 1 Load: %+v err=%v", b1Rot, err)
+				}
+				sf1 := b1Rot.Programs[0].GetSourceFile(mutPaths[mutFiles-1])
+				if sf1 == nil || len(sf1.Imports()) != 2 {
+					t.Fatalf("unexpected batch 1 source file: %+v", sf1)
+				}
+				v2Path := mutFS.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(mutDir, "node_modules/shared-pkg/v2.d.ts"))).AsString()
+				if v2Path == "" {
+					v2Path = tspath.ResolvePath(mutDir, "node_modules/shared-pkg/v2.d.ts")
+				}
+				pkgRes1 := b1Rot.Programs[0].GetResolvedModule(sf1, "shared-pkg", b1Rot.Programs[0].GetModeForUsageLocation(sf1, sf1.Imports()[0]))
+				if pkgRes1 == nil || pkgRes1.ResolvedFileName.AsString() != v2Path {
+					t.Fatalf("batch 1 shared-pkg = %+v, want %q", pkgRes1, v2Path)
+				}
+				addRes1 := b1Rot.Programs[0].GetResolvedModule(sf1, "./added", b1Rot.Programs[0].GetModeForUsageLocation(sf1, sf1.Imports()[1]))
+				if addRes1 == nil || !addRes1.IsResolved() || addRes1.ResolvedFileName.AsString() != addedPath {
+					t.Fatalf("batch 1 ./added = %+v, want %q", addRes1, addedPath)
+				}
+			})
+		}
+
+		// Verify wrapped non-comparable filesystems fall back cleanly to private resolvers without panicking.
+		t.Run("wrapped_non_comparable_fs_fallback", func(t *testing.T) {
+			type sliceBackedFS struct {
+				vfs.FS
+				tags []string
+			}
+			wrapped := struct{ vfs.FS }{sliceBackedFS{FS: baseFS, tags: []string{"x"}}}
+			cache := &batchResolverCache{}
+			wrappedHost := hostfs.CreateCompilerHost(dir, wrapped)
+			opts := lintprogram.SourceOnlyCompilerOptions()
+			if got := cache.get(wrappedHost, opts, batchResolverVersion{epoch: 1}); got != nil {
+				t.Fatalf("expected nil shared resolver for wrapped non-comparable FS, got %p", got)
+			}
+			if sameComparableFS(wrapped, wrapped) || sameComparableFS(baseFS, wrapped) || sameComparableFS(wrapped, baseFS) {
+				t.Fatal("sameComparableFS returned true for wrapped non-comparable FS")
+			}
+			t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+			wrapSession := NewSession(wrapped)
+			wrapLoads, wrapErr := wrapSession.PlanLoads(ProjectBuildRequest{
+				Scope:          ActiveOwners,
+				Targets:        plan,
+				Policies:       policies,
+				OneShot:        true,
+				SingleThreaded: true,
+			}, dir, false)
+			if wrapErr != nil || len(wrapLoads) != 2 {
+				t.Fatalf("PlanLoads(wrapped): loads=%d err=%v", len(wrapLoads), wrapErr)
+			}
+			for i, l := range wrapLoads {
+				if _, err := l.Load(); err != nil {
+					t.Fatalf("wrapped batch %d Load: %v", i, err)
+				}
+			}
+		})
+
+		// Verify batchResolverCache never regresses to an older generation/write epoch
+		// and refuses to cache resolvers while a write is in flight.
+		t.Run("older_epoch_does_not_regress_cache", func(t *testing.T) {
+			cache := &batchResolverCache{}
+			host := hostfs.CreateCompilerHost(dir, baseFS)
+			opts := lintprogram.SourceOnlyCompilerOptions()
+
+			if inFlight := cache.get(host, opts, batchResolverVersion{epoch: 2, writeStarts: 4, writeCompletions: 3, writeEpoch: 3, metaEpoch: 3}); inFlight != nil {
+				t.Fatalf("in-flight write version unexpectedly obtained cached resolver: %p", inFlight)
+			}
+			newer := cache.get(host, opts, batchResolverVersion{epoch: 2, writeStarts: 3, writeCompletions: 3, writeEpoch: 3, metaEpoch: 3})
+			if newer == nil {
+				t.Fatal("expected non-nil resolver for newer version")
+			}
+			if regressed := cache.get(host, opts, batchResolverVersion{epoch: 1, writeStarts: 99, writeCompletions: 99, writeEpoch: 99}); regressed != nil {
+				t.Fatalf("older epoch unexpectedly obtained/regressed cached resolver: %p", regressed)
+			}
+			if regressed := cache.get(host, opts, batchResolverVersion{epoch: 2, writeStarts: 2, writeCompletions: 2, writeEpoch: 2, metaEpoch: 3}); regressed != nil {
+				t.Fatalf("older writeEpoch unexpectedly obtained/regressed cached resolver: %p", regressed)
+			}
+			if same := cache.get(host, opts, batchResolverVersion{epoch: 2, writeStarts: 3, writeCompletions: 3, writeEpoch: 3, metaEpoch: 3}); same != newer {
+				t.Fatalf("newer cached resolver was clobbered: got %p, want %p", same, newer)
+			}
+
+			// evict only clears a matching resolver pointer and advances minVersion so
+			// superseded versions cannot repopulate the cache, while the settled
+			// post-write version cleanly obtains a fresh resolver.
+			other, err := lintprogram.NewSharedResolver(lintprogram.SharedResolverOptions{
+				FS:               baseFS,
+				CurrentDirectory: dir,
+				CompilerOptions:  opts,
+			})
+			if err != nil {
+				t.Fatalf("NewSharedResolver(other): %v", err)
+			}
+			v2 := batchResolverVersion{epoch: 2, writeStarts: 3, writeCompletions: 3, writeEpoch: 3, metaEpoch: 3}
+			v3InFlight := batchResolverVersion{epoch: 2, writeStarts: 4, writeCompletions: 3, writeEpoch: 3, metaEpoch: 3}
+			v3Settled := batchResolverVersion{epoch: 2, writeStarts: 4, writeCompletions: 4, writeEpoch: 4, metaEpoch: 4}
+			cache.evict(other, v2)
+			if same := cache.get(host, opts, v2); same != newer {
+				t.Fatalf("evict with non-matching resolver unexpectedly cleared cache: got %p, want %p", same, newer)
+			}
+			cache.evict(newer, v3InFlight)
+			if stale := cache.get(host, opts, v2); stale != nil {
+				t.Fatalf("superseded version repopulated cache after evict: %p", stale)
+			}
+			if inFlight := cache.get(host, opts, v3InFlight); inFlight != nil {
+				t.Fatalf("in-flight version populated cache after evict: %p", inFlight)
+			}
+			fresh := cache.get(host, opts, v3Settled)
+			if fresh == nil || fresh == newer {
+				t.Fatalf("expected fresh resolver after evict, got %p (old %p)", fresh, newer)
+			}
+			if reused := cache.get(host, opts, v3Settled); reused != fresh {
+				t.Fatalf("expected settled resolver reuse after evict: got %p, want %p", reused, fresh)
+			}
+		})
+	})
+}
+
+func TestStreamedBatchDuringWrite(t *testing.T) {
+	resolveImport := func(t *testing.T, p *lintprogram.Program, dir, name string) string {
+		t.Helper()
+		sf := p.GetSourceFile(tspath.ResolvePath(dir, name))
+		if sf == nil || len(sf.Imports()) != 1 {
+			t.Fatalf("missing import in %s", name)
+		}
+		res := p.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+		if res == nil || !res.IsResolved() {
+			t.Fatalf("unresolved import in %s", name)
+		}
+		return res.ResolvedFileName.AsString()
+	}
+
+	makeFixture := func(t *testing.T, extraBatches int, requiresCrossFile bool) (string, target.Plan, map[target.File]rslintconfig.ProjectPolicy, []string) {
+		t.Helper()
+		dir := tspath.NormalizePath(t.TempDir())
+		names := []string{"a.ts", "sub/b.ts"}
+		files := map[string]string{
+			"a.ts":     "import './dep';",
+			"sub/b.ts": "import '../dep';",
+			"dep.js":   "export const value = 1;",
+		}
+		totalFiles := unboundRootBatchSize*(extraBatches) + 1
+		var probeNames []string
+		for i := 0; len(names) < totalFiles; i++ {
+			name := fmt.Sprintf("z%03d.ts", i)
+			names = append(names, name)
+			files[name] = "export {};"
+		}
+		// Give each subsequent batch a file in dir importing './dep' (the exact
+		// same resolver cache key as a.ts) so any stale SharedResolver leak from
+		// batch 0 is immediately observable.
+		for batch := 1; batch <= extraBatches; batch++ {
+			idx := batch * unboundRootBatchSize
+			if idx >= len(names) {
+				idx = len(names) - 1
+			}
+			probeName := names[idx]
+			files[probeName] = "import './dep';"
+			probeNames = append(probeNames, probeName)
+		}
+		writeProgramTestFiles(t, dir, files)
+		plan := rootProgramTestPlan(dir, names...)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(plan.Files))
+		for _, file := range plan.Files {
+			policies[file] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: requiresCrossFile}
+		}
+		return dir, plan, policies, probeNames
+	}
+
+	t.Run("paused_write_overlaps_batch0", func(t *testing.T) {
+		dir, plan, policies, probeNames := makeFixture(t, 1, false)
+		base := bundled.WrapFS(osvfs.FS())
+		entered, resume := make(chan struct{}), make(chan struct{})
+		release := sync.OnceFunc(func() { close(resume) })
+		defer release()
+		disk := &parallelProgramTestFS{
+			FS: base,
+			writeFile: func(path tspath.RootedFilePath, data string) error {
+				close(entered)
+				<-resume
+				return base.WriteFile(path, data)
+			},
+		}
+		session := NewSession(hostfs.CachedFS(disk))
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+
+		// Pause Session.FS().WriteFile before the underlying file appears on disk.
+		done := make(chan error, 1)
+		go func() {
+			done <- session.FS().WriteFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(dir, "dep.ts")), "export const value = 2;")
+		}()
+		<-entered
+		first, err := loads[0].Load()
+		if err != nil || len(first.Programs) != 1 {
+			t.Fatalf("first load: %v", err)
+		}
+		p0 := first.Programs[0]
+		if got := resolveImport(t, p0, dir, "a.ts"); got != tspath.ResolvePath(dir, "dep.js") {
+			t.Fatalf("before write: %s", got)
+		}
+		release()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		second, err := loads[1].Load()
+		if err != nil || len(second.Programs) != 1 {
+			t.Fatalf("second load: %v", err)
+		}
+		if a, b := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts"); a != b || a != tspath.ResolvePath(dir, "dep.js") {
+			t.Fatalf("same published Program after Session.FS().WriteFile: a.ts -> %s, sub/b.ts -> %s", a, b)
+		}
+		if got := resolveImport(t, second.Programs[0], dir, probeNames[0]); got != tspath.ResolvePath(dir, "dep.ts") {
+			t.Fatalf("batch 1 after Session.FS().WriteFile: %s -> %s, want dep.ts", probeNames[0], got)
+		}
+	})
+
+	// When a Session.FS().WriteFile starts mid-batch 0 (after a.ts already
+	// populated SharedResolver with (dir, "./dep") -> dep.js) and remains in
+	// flight until after batch 0 returns, batch 0 completes without blocking,
+	// evicts the shared resolver immediately, and neither batch 1 (loaded while
+	// the write is still in flight) nor batch 2 (loaded after the write finishes)
+	// observes the stale dep.js entry. Batch 0 stays frozen after Load() returns.
+	t.Run("write_starts_mid_batch0_and_evicts_shared_resolver", func(t *testing.T) {
+		t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "")
+		dir, plan, policies, probeNames := makeFixture(t, 2, false)
+		base := hostfs.NewCachedDiskFS()
+		depTSPath := tspath.ResolvePath(dir, "dep.ts")
+		depJSPath := tspath.ResolvePath(dir, "dep.js")
+		depTS := tspath.RootedFilePathFromAbsolute(depTSPath)
+		subBPath := tspath.ResolvePath(dir, "sub/b.ts")
+
+		visible, finish := make(chan struct{}), make(chan struct{})
+		allowFinish := sync.OnceFunc(func() { close(finish) })
+		defer allowFinish()
+		var session *Session
+		var startWriteOnce sync.Once
+		writeDone := make(chan error, 1)
+
+		disk := &parallelProgramTestFS{
+			FS: base,
+			writeFile: func(path tspath.RootedFilePath, body string) error {
+				err := base.WriteFile(path, body)
+				if path == depTS {
+					close(visible)
+					<-finish
+				}
+				return err
+			},
+			readFile: func(path tspath.RootedFilePath) (string, bool) {
+				if path.AsString() == subBPath {
+					startWriteOnce.Do(func() {
+						go func() {
+							writeDone <- session.FS().WriteFile(depTS, "export const value = 2;")
+						}()
+						<-visible
+					})
+				}
+				return base.ReadFile(path)
+			},
+		}
+		session = NewSession(disk)
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 3 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+
+		first, err := loads[0].Load()
+		if err != nil || len(first.Programs) != 1 {
+			t.Fatalf("batch 0 Load: %v", err)
+		}
+		p0 := first.Programs[0]
+		a0, b0 := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts")
+		if a0 != depJSPath {
+			t.Fatalf("expected batch 0 a.ts to observe pre-write dep.js, got %s", a0)
+		}
+		if b0 != depTSPath {
+			t.Fatalf("expected batch 0 sub/b.ts to observe mid-batch dep.ts, got %s", b0)
+		}
+
+		// Batch 1 loads while WriteFile is still paused: SharedResolver was evicted
+		// by batch 0 and writeInFlight() keeps batch 1 on a private resolver.
+		second, err := loads[1].Load()
+		if err != nil || len(second.Programs) != 1 {
+			t.Fatalf("batch 1 Load: %v", err)
+		}
+		if got := resolveImport(t, second.Programs[0], dir, probeNames[0]); got != depTSPath {
+			t.Fatalf("batch 1 during in-flight write: %s -> %s, want %s", probeNames[0], got, depTSPath)
+		}
+
+		// Complete the write, then verify batch 2 cleanly uses a fresh resolver.
+		allowFinish()
+		if err := <-writeDone; err != nil {
+			t.Fatalf("Session.FS().WriteFile(dep.ts): %v", err)
+		}
+		third, err := loads[2].Load()
+		if err != nil || len(third.Programs) != 1 {
+			t.Fatalf("batch 2 Load: %v", err)
+		}
+		if got := resolveImport(t, third.Programs[0], dir, probeNames[1]); got != depTSPath {
+			t.Fatalf("batch 2 after write completion: %s -> %s, want %s", probeNames[1], got, depTSPath)
+		}
+
+		// Batch 0's published Program must stay frozen even after later removals.
+		if err := session.FS().Remove(depTS.AsPath()); err != nil {
+			t.Fatalf("Session.FS().Remove(dep.ts): %v", err)
+		}
+		if gotA, gotB := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts"); gotA != a0 || gotB != b0 {
+			t.Fatalf("published batch 0 mutated after Load(): (%s, %s), want (%s, %s)", gotA, gotB, a0, b0)
+		}
+	})
+
+	// Verify the SharedResolver soundness invariant across mid-batch mutations:
+	// overlapping writes or InvalidateSourceSnapshots() evict the shared resolver
+	// so sibling batches never inherit stale dep.js resolutions, and batch 0's
+	// published Program remains frozen after Load() returns.
+	for _, tc := range []struct {
+		name           string
+		singleThreaded bool
+		externalWrite  bool
+		rawFS          bool
+		toggleCount    int
+	}{
+		{name: "mid_batch_session_write_single_threaded", singleThreaded: true, toggleCount: 1},
+		{name: "mid_batch_session_write_parallel", singleThreaded: false, toggleCount: 1},
+		{name: "mid_batch_external_write_invalidate_single_threaded", singleThreaded: true, externalWrite: true, toggleCount: 1},
+		{name: "mid_batch_external_write_invalidate_raw_fs_metadata_disabled", singleThreaded: true, externalWrite: true, rawFS: true, toggleCount: 1},
+		{name: "mid_batch_repeated_writes_evict_shared_resolver", singleThreaded: true, toggleCount: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, plan, policies, probeNames := makeFixture(t, 1, false)
+			base := bundled.WrapFS(osvfs.FS())
+			depTSPath := tspath.ResolvePath(dir, "dep.ts")
+			depJSPath := tspath.ResolvePath(dir, "dep.js")
+			depTS := tspath.RootedFilePathFromAbsolute(depTSPath)
+			subBPath := tspath.ResolvePath(dir, "sub/b.ts")
+			var session *Session
+			var writeOnce sync.Once
+			var writeErr error
+			disk := &parallelProgramTestFS{
+				FS: base,
+				readFile: func(path tspath.RootedFilePath) (string, bool) {
+					if path.AsString() == subBPath {
+						writeOnce.Do(func() {
+							for step := 1; step <= tc.toggleCount; step++ {
+								if tc.externalWrite {
+									if step%2 == 1 {
+										writeErr = os.WriteFile(filepath.FromSlash(depTSPath), []byte("export const value = 2;"), 0o600)
+									} else {
+										writeErr = os.Remove(filepath.FromSlash(depTSPath))
+									}
+									session.InvalidateSourceSnapshots()
+								} else {
+									if step%2 == 1 {
+										writeErr = session.FS().WriteFile(depTS, "export const value = 2;")
+									} else {
+										writeErr = session.FS().Remove(depTS.AsPath())
+									}
+								}
+								if writeErr != nil {
+									return
+								}
+							}
+						})
+					}
+					return base.ReadFile(path)
+				},
+			}
+			if tc.rawFS {
+				t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+				session = NewSession(disk)
+			} else {
+				session = NewSession(hostfs.CachedFS(disk))
+			}
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: tc.singleThreaded,
+			}, dir, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+			}
+
+			first, err := loads[0].Load()
+			if err != nil || len(first.Programs) != 1 {
+				t.Fatalf("first load: %v", err)
+			}
+			if writeErr != nil {
+				t.Fatalf("mid-batch write failed: %v", writeErr)
+			}
+			p0 := first.Programs[0]
+			a0, b0 := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts")
+			for _, got := range []string{a0, b0} {
+				if got != depJSPath && got != depTSPath {
+					t.Fatalf("batch 0 resolved to unexpected path %q", got)
+				}
+			}
+
+			// Batch 1 imports ./dep from the same directory as a.ts and must observe
+			// dep.ts rather than a stale dep.js entry cached in SharedResolver.
+			second, err := loads[1].Load()
+			if err != nil || len(second.Programs) != 1 {
+				t.Fatalf("second load: %v", err)
+			}
+			if got := resolveImport(t, second.Programs[0], dir, probeNames[0]); got != depTSPath {
+				t.Fatalf("batch 1 after mid-batch write: %s -> %s, want %s", probeNames[0], got, depTSPath)
+			}
+
+			// Removing dep.ts after batch 0 returned must not mutate p0's resolutions.
+			if tc.externalWrite {
+				if err := os.Remove(filepath.FromSlash(depTSPath)); err != nil {
+					t.Fatalf("os.Remove(dep.ts): %v", err)
+				}
+				session.InvalidateSourceSnapshots()
+			} else {
+				if err := session.FS().Remove(depTS.AsPath()); err != nil {
+					t.Fatalf("Session.FS().Remove(dep.ts): %v", err)
+				}
+			}
+			if gotA, gotB := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts"); gotA != a0 || gotB != b0 {
+				t.Fatalf("published batch 0 mutated after Load(): (%s, %s), want (%s, %s)", gotA, gotB, a0, b0)
+			}
+		})
+	}
+
+	// RootUniverse (RequiresCrossFileAST: true) provides the explicit immutable
+	// cross-file snapshot path: every file across all sibling batches resolves
+	// against the single captured snapshot even if dep.ts changes later.
+	t.Run("root_universe_snapshots_cross_file_batches", func(t *testing.T) {
+		dir, plan, policies, probeNames := makeFixture(t, 1, true)
+		base := bundled.WrapFS(osvfs.FS())
+		depTSPath := tspath.ResolvePath(dir, "dep.ts")
+		depTS := tspath.RootedFilePathFromAbsolute(depTSPath)
+		subBPath := tspath.ResolvePath(dir, "sub/b.ts")
+		var session *Session
+		var writeOnce sync.Once
+		var writeErr error
+		disk := &parallelProgramTestFS{
+			FS: base,
+			readFile: func(path tspath.RootedFilePath) (string, bool) {
+				if path.AsString() == subBPath {
+					writeOnce.Do(func() {
+						writeErr = session.FS().WriteFile(depTS, "export const value = 2;")
+					})
+				}
+				return base.ReadFile(path)
+			},
+		}
+		session = NewSession(hostfs.CachedFS(disk))
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope: ActiveOwners, Targets: plan, Policies: policies, OneShot: true, SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+
+		first, err := loads[0].Load()
+		if err != nil || len(first.Programs) != 1 {
+			t.Fatalf("batch 0 Load: %v", err)
+		}
+		if writeErr != nil {
+			t.Fatalf("mid-snapshot write failed: %v", writeErr)
+		}
+		p0 := first.Programs[0]
+		a0, b0 := resolveImport(t, p0, dir, "a.ts"), resolveImport(t, p0, dir, "sub/b.ts")
+		if a0 != depTSPath || b0 != depTSPath {
+			t.Fatalf("RootUniverse batch 0 expected consistent snapshot %s, got a.ts -> %s, sub/b.ts -> %s", depTSPath, a0, b0)
+		}
+
+		// Delete dep.ts before batch 1: batch 1 must still observe the exact same
+		// RootUniverse snapshot as batch 0.
+		if err := session.FS().Remove(depTS.AsPath()); err != nil {
+			t.Fatalf("Session.FS().Remove(dep.ts): %v", err)
+		}
+		second, err := loads[1].Load()
+		if err != nil || len(second.Programs) != 1 {
+			t.Fatalf("batch 1 Load: %v", err)
+		}
+		if got := resolveImport(t, second.Programs[0], dir, probeNames[0]); got != depTSPath {
+			t.Fatalf("RootUniverse batch 1 drifted from snapshot: %s -> %s, want %s", probeNames[0], got, depTSPath)
+		}
+	})
+}
+
+func TestLoadAPIMatchesLoadCLIForLocallyDeclaredAmbientModuleAndConsistentLookups(t *testing.T) {
+	t.Run("no_restricted_paths_locally_declared_ambient_module", func(t *testing.T) {
+		rawDir := t.TempDir()
+		if evalDir, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = evalDir
+		}
+		dir := tspath.NormalizePath(rawDir)
+		writeProgramTestFiles(t, dir, map[string]string{
+			"node_modules/dep/package.json": `{"name":"dep","version":"1.0.0","main":"index.js"}`,
+			"node_modules/dep/index.js":     "export const value = 1;\n",
+			"src/main.ts":                   "declare module 'dep';\nvoid import('dep');\n",
+		})
+		plan := rootProgramTestPlan(dir, "src/main.ts")
+		opts := []any{
+			map[string]any{
+				"basePath": dir,
+				"zones": []any{
+					map[string]any{
+						"target": "./src",
+						"from":   "./node_modules/dep",
+					},
+				},
+			},
+		}
+		rules := []rule.ConfiguredRule{{
+			Name:                 import_no_restricted_paths.NoRestrictedPathsRule.Name,
+			Severity:             rule.SeverityError,
+			RequiresCrossFileAST: import_no_restricted_paths.NoRestrictedPathsRule.RequiresCrossFileAST,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return import_no_restricted_paths.NoRestrictedPathsRule.Run(ctx, opts)
+			},
+		}}
+
+		cliBinding, err := NewSession(hostfs.NewCachedDiskFS()).LoadCLI(ProjectSet{}, plan, dir, true)
+		if err != nil {
+			t.Fatalf("LoadCLI: %v", err)
+		}
+		apiBinding, err := NewSession(hostfs.NewCachedDiskFS()).LoadAPI(ProjectSet{}, plan, dir, true)
+		if err != nil {
+			t.Fatalf("LoadAPI: %v", err)
+		}
+		cliDiags := canonicalizeDiagnostics(lintProgramsWithRules(t, cliBinding.Programs, cliBinding.TargetsByProgram, rules, true))
+		apiDiags := canonicalizeDiagnostics(lintProgramsWithRules(t, apiBinding.Programs, apiBinding.TargetsByProgram, rules, true))
+		if len(cliDiags) != 1 {
+			t.Fatalf("LoadCLI diagnostics = %+v, want 1", cliDiags)
+		}
+		if !slices.Equal(apiDiags, cliDiags) {
+			t.Fatalf("LoadAPI diagnostics diverged from LoadCLI: api=%+v cli=%+v", apiDiags, cliDiags)
+		}
+	})
+
+	t.Run("load_api_resolve_module_name_consistent_after_write", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"main.ts":  "import './dep';\n",
+			"other.ts": "import './dep?raw';\n",
+			"dep.js":   "export const v = 1;\n",
+		})
+		session := NewSession(hostfs.NewCachedDiskFS())
+		plan := rootProgramTestPlan(dir, "main.ts", "other.ts")
+		binding, err := session.LoadAPI(ProjectSet{}, plan, dir, true)
+		if err != nil || len(binding.Programs) != 1 {
+			t.Fatalf("LoadAPI: programs=%d err=%v", len(binding.Programs), err)
+		}
+		prog := binding.Programs[0]
+
+		depJS := tspath.ResolvePath(dir, "dep.js")
+		depTS := tspath.ResolvePath(dir, "dep.ts")
+		if err := session.FS().WriteFile(tspath.RootedFilePathFromAbsolute(depTS), "export const v = 2;\n"); err != nil {
+			t.Fatalf("WriteFile(dep.ts): %v", err)
+		}
+		session.InvalidateSourceSnapshots()
+
+		mainPath := tspath.ResolvePath(dir, "main.ts")
+		otherPath := tspath.ResolvePath(dir, "other.ts")
+		mainSF := prog.GetSourceFile(mainPath)
+		otherSF := prog.GetSourceFile(otherPath)
+		if mainSF == nil || len(mainSF.Imports()) != 1 || otherSF == nil || len(otherSF.Imports()) != 1 {
+			t.Fatalf("missing source files/imports: main=%v other=%v", mainSF, otherSF)
+		}
+		mode := prog.GetModeForUsageLocation(mainSF, mainSF.Imports()[0])
+
+		gotRecorded := prog.GetResolvedModule(mainSF, "./dep", mode)
+		if gotRecorded == nil || gotRecorded.ResolvedFileName.AsString() != depJS {
+			t.Fatalf("GetResolvedModule(./dep) = %+v, want %q", gotRecorded, depJS)
+		}
+		gotByName := prog.ResolveModuleName("./dep", mainPath, mode)
+		if gotByName == nil || gotByName.ResolvedFileName.AsString() != depJS {
+			t.Fatalf("ResolveModuleName(./dep, main.ts) = %+v, want %q", gotByName, depJS)
+		}
+		gotAtSibling, _, ok := prog.ResolveModuleNameAt(otherSF, "./dep", modules.SourceFromSpecifier(otherSF.Imports()[0]))
+		if !ok || gotAtSibling != depJS {
+			t.Fatalf("ResolveModuleNameAt(other.ts, ./dep) = (%q, %v), want (%q, true)", gotAtSibling, ok, depJS)
+		}
+	})
+}
+
+func TestPlanLoadsCaseInsensitiveOverlayDistinctAncestorManifests(t *testing.T) {
+	// On a case-insensitive filesystem with an overlay serving distinct
+	// package.json manifests under case-colliding ancestor spellings (src/Pkg vs
+	// src/pkg), streamed batches must not share a batch resolver whose
+	// packagejson.InfoCache would let the first loaded batch win.
+	const root = "/case-overlay"
+	virtualFiles := map[string]string{
+		root + "/src/Pkg/package.json": `{"name":"upper-pkg","imports":{"#impl":"./upper.js"}}`,
+		root + "/src/Pkg/upper.js":     "export const side = 'upper';\n",
+		root + "/src/Pkg/a.ts":         "import '#impl';\n",
+		root + "/src/pkg/package.json": `{"name":"lower-pkg","imports":{"#impl":"./lower.js"}}`,
+		root + "/src/pkg/lower.js":     "export const side = 'lower';\n",
+		root + "/src/pkg/b.ts":         "import '#impl';\n",
+	}
+	names := make([]string, 0, unboundRootBatchSize+1)
+	names = append(names, root+"/src/Pkg/a.ts")
+	for i := range unboundRootBatchSize - 1 {
+		// Sort between src/Pkg/a.ts and src/pkg/b.ts so batch 0 owns Pkg/a.ts
+		// and batch 1 owns pkg/b.ts.
+		p := fmt.Sprintf("%s/src/Pkg/filler_%03d.ts", root, i)
+		virtualFiles[p] = "export {};\n"
+		names = append(names, p)
+	}
+	names = append(names, root+"/src/pkg/b.ts")
+
+	targets := make([]target.File, len(names))
+	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+	for i, name := range names {
+		tf := target.File{
+			PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+			ConfigDirectory: root,
+		}
+		targets[i] = tf
+		policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+	}
+	plan := target.Plan{Files: targets}
+
+	upperPath := root + "/src/Pkg/upper.js"
+	lowerPath := root + "/src/pkg/lower.js"
+
+	for _, reverse := range []bool{false, true} {
+		name := "batch0_then_batch1"
+		if reverse {
+			name = "batch1_then_batch0"
+		}
+		t.Run(name, func(t *testing.T) {
+			baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+			overlay := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+			session := NewOverlaySession(overlay)
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope:          ActiveOwners,
+				Targets:        plan,
+				Policies:       policies,
+				OneShot:        true,
+				SingleThreaded: true,
+			}, root, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+			}
+
+			order := []int{0, 1}
+			if reverse {
+				order = []int{1, 0}
+			}
+			results := make([]LoadResult, 2)
+			for _, idx := range order {
+				res, loadErr := loads[idx].Load()
+				if loadErr != nil || len(res.Programs) != 1 {
+					t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+				}
+				results[idx] = res
+			}
+
+			checkImport := func(prog *lintprogram.Program, filePath, want string) {
+				t.Helper()
+				sf := prog.GetSourceFile(filePath)
+				if sf == nil || len(sf.Imports()) != 1 {
+					t.Fatalf("missing source file or import for %s", filePath)
+				}
+				res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+				if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
+					t.Fatalf("%s (#impl) = %+v, want %q", filePath, res, want)
+				}
+			}
+			checkImport(results[0].Programs[0], root+"/src/Pkg/a.ts", upperPath)
+			checkImport(results[1].Programs[0], root+"/src/pkg/b.ts", lowerPath)
+		})
+	}
+}
+
+func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T) {
+	// Put all 193 lint roots in src/ (neither Pkg nor pkg contains a lint root).
+	// a.ts (batch 0) imports ./Pkg and z.ts (batch 1) imports ./pkg, with 191
+	// filler files sorting between them. Each imported directory has its own
+	// virtual package.json and entry file. On a case-insensitive overlay, both
+	// load orders must keep resolvers private so batch 0 does not poison batch 1's
+	// package.json cache (and vice versa).
+	const root = "/case-imported-overlay"
+	makePlan := func(names []string) (target.Plan, map[target.File]rslintconfig.ProjectPolicy) {
+		targets := make([]target.File, len(names))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+		for i, name := range names {
+			tf := target.File{
+				PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+				ConfigDirectory: root,
+			}
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+		}
+		return target.Plan{Files: targets}, policies
+	}
+
+	buildFixture := func(includeUpper bool) (map[string]string, []string) {
+		virtualFiles := map[string]string{
+			root + "/src/a.ts":             "import './Pkg';\n",
+			root + "/src/z.ts":             "import './pkg';\n",
+			root + "/src/pkg/package.json": `{"name":"lower-pkg","main":"./lower.js"}`,
+			root + "/src/pkg/lower.js":     "export const side = 'lower';\n",
+		}
+		if includeUpper {
+			virtualFiles[root+"/src/Pkg/package.json"] = `{"name":"upper-pkg","main":"./upper.js"}`
+			virtualFiles[root+"/src/Pkg/upper.js"] = "export const side = 'upper';\n"
+		}
+		names := make([]string, 0, unboundRootBatchSize+1)
+		names = append(names, root+"/src/a.ts")
+		for i := range unboundRootBatchSize - 1 {
+			p := fmt.Sprintf("%s/src/filler_%03d.ts", root, i)
+			virtualFiles[p] = "export {};\n"
+			names = append(names, p)
+		}
+		names = append(names, root+"/src/z.ts")
+		return virtualFiles, names
+	}
+
+	upperPath := root + "/src/Pkg/upper.js"
+	lowerPath := root + "/src/pkg/lower.js"
+
+	type sessionMode struct {
+		name                 string
+		wrap                 func(vfs.FS) vfs.FS
+		useNewSession        bool
+		disableMetadataCache bool
+		includeUpper         bool
+	}
+	modes := []sessionMode{
+		{name: "cached_overlay", includeUpper: true, wrap: hostfs.CachedFS},
+		{name: "bundled_overlay", includeUpper: true, wrap: hostfs.BundledFS},
+		{name: "bundled_cached_overlay", includeUpper: true, wrap: func(fs vfs.FS) vfs.FS { return hostfs.BundledFS(hostfs.CachedFS(fs)) }},
+		{name: "bundled_cached_overlay_plain_session", includeUpper: true, useNewSession: true, wrap: func(fs vfs.FS) vfs.FS { return hostfs.BundledFS(hostfs.CachedFS(fs)) }},
+		{name: "overlay_session_distinct_manifests", includeUpper: true},
+		{name: "plain_session_distinct_manifests", useNewSession: true, includeUpper: true},
+		{name: "overlay_session_metadata_cache_disabled", disableMetadataCache: true, includeUpper: true},
+		{name: "overlay_session_single_manifest_miss_vs_hit", includeUpper: false},
+	}
+
+	for _, mode := range modes {
+		for _, reverse := range []bool{false, true} {
+			orderName := "batch0_then_batch1"
+			if reverse {
+				orderName = "batch1_then_batch0"
+			}
+			t.Run(mode.name+"/"+orderName, func(t *testing.T) {
+				if mode.disableMetadataCache {
+					t.Setenv("RSLINT_DISABLE_PROGRAM_METADATA_CACHE", "1")
+				}
+				virtualFiles, names := buildFixture(mode.includeUpper)
+				plan, policies := makePlan(names)
+				baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+				overlay := hostfs.NewOverlayVFS(baseFS, virtualFiles)
+				if mode.wrap != nil {
+					overlay = mode.wrap(overlay)
+				}
+
+				var session *Session
+				if mode.useNewSession {
+					session = NewSession(overlay)
+				} else {
+					session = NewOverlaySession(overlay)
+				}
+				loads, err := session.PlanLoads(ProjectBuildRequest{
+					Scope:          ActiveOwners,
+					Targets:        plan,
+					Policies:       policies,
+					OneShot:        true,
+					SingleThreaded: true,
+				}, root, false)
+				if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 1 {
+					t.Fatalf("PlanLoads expected 2 streamed batches (192 + 1), got loads=%d err=%v", len(loads), err)
+				}
+
+				order := []int{0, 1}
+				if reverse {
+					order = []int{1, 0}
+				}
+				results := make([]LoadResult, 2)
+				for _, idx := range order {
+					res, loadErr := loads[idx].Load()
+					if loadErr != nil || len(res.Programs) != 1 {
+						t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+					}
+					results[idx] = res
+				}
+
+				checkImport := func(prog *lintprogram.Program, filePath, want string) {
+					t.Helper()
+					sf := prog.GetSourceFile(filePath)
+					if sf == nil || len(sf.Imports()) != 1 {
+						t.Fatalf("missing source file or import for %s", filePath)
+					}
+					res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+					if want == "" {
+						if res != nil && res.IsResolved() {
+							t.Fatalf("%s resolved %q, want unresolved", filePath, res.ResolvedFileName)
+						}
+						return
+					}
+					if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
+						t.Fatalf("%s = %+v, want %q", filePath, res, want)
+					}
+				}
+
+				wantUpper := ""
+				if mode.includeUpper {
+					wantUpper = upperPath
+				}
+				checkImport(results[0].Programs[0], root+"/src/a.ts", wantUpper)
+				checkImport(results[1].Programs[0], root+"/src/z.ts", lowerPath)
+			})
+		}
+	}
+}
+
+type manifestCheckCountingFS struct {
+	vfs.FS
+	checks *atomic.Int32
+}
+
+func (f *manifestCheckCountingFS) BaseFS() vfs.FS {
+	f.checks.Add(1)
+	return f.FS
+}
+
+func (f *manifestCheckCountingFS) NextSourceFS() vfs.FS {
+	return &manifestCheckCountingFS{
+		FS:     hostfs.NextSourceFS(f.FS),
+		checks: f.checks,
+	}
+}
+
+func (f *manifestCheckCountingFS) InvalidateSourceFS(timestampsOnly bool) {
+	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
+}
+
+func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
+	const root = "/manifest-scan-cache"
+	const batches = 10
+	const count = unboundRootBatchSize * batches
+
+	makeFixture := func() (map[string]string, target.Plan, map[target.File]rslintconfig.ProjectPolicy) {
+		names := make([]string, count)
+		files := make(map[string]string, count)
+		for i := range count {
+			names[i] = fmt.Sprintf("src/m%04d.ts", i)
+			files[tspath.ResolvePath(root, names[i])] = "export {};\n"
+		}
+		plan := rootProgramTestPlan(root, names...)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(plan.Files))
+		for _, file := range plan.Files {
+			policies[file] = rslintconfig.ProjectPolicy{}
+		}
+		return files, plan, policies
+	}
+
+	t.Run("overlay_session_caches_negative_across_batches_and_recomputes_on_invalidation", func(t *testing.T) {
+		files, plan, policies := makeFixture()
+		base := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+		var checks atomic.Int32
+		counter := &manifestCheckCountingFS{FS: base, checks: &checks}
+		session := NewOverlaySession(hostfs.NewOverlayVFS(counter, files))
+
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(loads) != batches {
+			t.Fatalf("PlanLoads: loads=%d err=%v, want %d", len(loads), err, batches)
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("manifest checks after PlanLoads = %d, want 1", got)
+		}
+
+		g := session.refreshSnapshots()
+		for i, load := range loads {
+			if _, loadErr := load.Load(); loadErr != nil {
+				t.Fatalf("batch %d Load: %v", i, loadErr)
+			}
+			if session.refreshSnapshots() != g {
+				t.Fatalf("batch %d unexpectedly rotated generation", i)
+			}
+			if got := checks.Load(); got != 1 {
+				t.Fatalf("batch %d manifest checks = %d, want 1 (cached negative result)", i, got)
+			}
+		}
+
+		// Case-sensitive query must short-circuit without checking.
+		session.InvalidateSourceSnapshots()
+		g2 := session.refreshSnapshots()
+		if g2 == g {
+			t.Fatal("InvalidateSourceSnapshots did not install a fresh generation")
+		}
+		if g2.hasCaseInsensitiveOverlayManifest(tspath.CaseSensitive) {
+			t.Fatal("CaseSensitive query unexpectedly returned true")
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("CaseSensitive query triggered manifest check: %d, want 1", got)
+		}
+
+		// Case-insensitive query on fresh generation recomputes once and caches.
+		if g2.hasCaseInsensitiveOverlayManifest(tspath.CaseInsensitive) {
+			t.Fatal("expected false before adding package.json")
+		}
+		if got := checks.Load(); got != 2 {
+			t.Fatalf("manifest checks after first query on new generation = %d, want 2", got)
+		}
+		if g2.hasCaseInsensitiveOverlayManifest(tspath.CaseInsensitive) {
+			t.Fatal("expected cached false on repeat query")
+		}
+		if got := checks.Load(); got != 2 {
+			t.Fatalf("repeat query on same generation recomputed: %d, want 2", got)
+		}
+
+		// Adding a virtual package.json and invalidating must recompute to true.
+		files[tspath.ResolvePath(root, "src/Pkg/package.json")] = `{"name":"upper"}`
+		session.InvalidateSourceSnapshots()
+		g3 := session.refreshSnapshots()
+		if g3 == g2 {
+			t.Fatal("second InvalidateSourceSnapshots did not install a fresh generation")
+		}
+		if !g3.hasCaseInsensitiveOverlayManifest(tspath.CaseInsensitive) {
+			t.Fatal("expected true after adding virtual package.json and invalidating")
+		}
+	})
+
+	t.Run("bundled_cached_raw_overlay_scans_once_per_generation", func(t *testing.T) {
+		files, plan, policies := makeFixture()
+		base := iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive)
+		var checks atomic.Int32
+		overlay := hostfs.NewOverlayVFS(base, files)
+		counter := &manifestCheckCountingFS{FS: overlay, checks: &checks}
+		wrapped := hostfs.BundledFS(hostfs.CachedFS(counter))
+		session := NewSession(wrapped)
+
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(loads) != batches {
+			t.Fatalf("PlanLoads: loads=%d err=%v, want %d", len(loads), err, batches)
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("manifest checks after PlanLoads = %d, want 1", got)
+		}
+
+		g := session.refreshSnapshots()
+		for i, load := range loads {
+			if _, loadErr := load.Load(); loadErr != nil {
+				t.Fatalf("batch %d Load: %v", i, loadErr)
+			}
+			if session.refreshSnapshots() != g {
+				t.Fatalf("batch %d unexpectedly rotated generation", i)
+			}
+			if got := checks.Load(); got != 1 {
+				t.Fatalf("batch %d manifest checks = %d, want 1", i, got)
+			}
+		}
+
+		// Adding a virtual manifest and invalidating rotates generation and recomputes once.
+		files[tspath.ResolvePath(root, "src/Pkg/Package.JSON")] = `{"name":"upper"}`
+		session.InvalidateSourceSnapshots()
+		g2 := session.refreshSnapshots()
+		if g2 == g {
+			t.Fatal("InvalidateSourceSnapshots did not rotate generation")
+		}
+		if !g2.hasCaseInsensitiveOverlayManifest(tspath.CaseInsensitive) {
+			t.Fatal("expected true after adding Package.JSON and invalidating")
+		}
+		if got := checks.Load(); got != 2 {
+			t.Fatalf("manifest checks after recompute = %d, want 2", got)
+		}
+		if !g2.hasCaseInsensitiveOverlayManifest(tspath.CaseInsensitive) {
+			t.Fatal("expected cached true on repeat query")
+		}
+		if got := checks.Load(); got != 2 {
+			t.Fatalf("repeat query on positive generation recomputed: %d, want 2", got)
+		}
+	})
+
+	t.Run("loader_local_wrappers_unwrap_cached_and_bundled_overlays", func(t *testing.T) {
+		base := iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive)
+		overlay := hostfs.NewOverlayVFS(base, map[string]string{
+			root + "/src/Pkg/package.json": `{"name":"upper"}`,
+		})
+		wrapped := hostfs.BundledFS(hostfs.CachedFS(overlay))
+		session := NewSession(wrapped)
+		session.context.enableConcurrentProgramQueries()
+		g := session.refreshSnapshots()
+
+		candidates := []struct {
+			name string
+			fs   vfs.FS
+		}{
+			{"frozenIdentityFS", &frozenIdentityFS{FS: wrapped}},
+			{"frozenFileSystem", &frozenFileSystem{FS: wrapped}},
+			{"cached_over_frozenFileSystem", hostfs.CachedFS(&frozenFileSystem{FS: overlay})},
+			{"programSourceFS", g.programSourceFS},
+			{"programMetadataFS", g.metadata},
+			{"parallelProgramFS", g.compilerFS()},
+		}
+		for _, candidate := range candidates {
+			if !hasCaseInsensitiveOverlayManifest(candidate.fs, tspath.CaseInsensitive) {
+				t.Fatalf("%s: hasCaseInsensitiveOverlayManifest(CaseInsensitive) = false, want true", candidate.name)
+			}
+			if hasCaseInsensitiveOverlayManifest(candidate.fs, tspath.CaseSensitive) {
+				t.Fatalf("%s: hasCaseInsensitiveOverlayManifest(CaseSensitive) = true, want false", candidate.name)
+			}
+		}
+	})
+
+	t.Run("mid_stream_invalidation_recomputes_manifest_check_for_remaining_batch", func(t *testing.T) {
+		names := make([]string, 0, unboundRootBatchSize+1)
+		files := map[string]string{
+			root + "/src/a.ts":         "import './Pkg';\n",
+			root + "/src/z.ts":         "import './pkg';\n",
+			root + "/src/pkg/lower.js": "export const side = 'lower';\n",
+			root + "/src/Pkg/upper.js": "export const side = 'upper';\n",
+		}
+		names = append(names, "src/a.ts")
+		for i := range unboundRootBatchSize - 1 {
+			rel := fmt.Sprintf("src/filler_%03d.ts", i)
+			files[tspath.ResolvePath(root, rel)] = "export {};\n"
+			names = append(names, rel)
+		}
+		names = append(names, "src/z.ts")
+		plan := rootProgramTestPlan(root, names...)
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(plan.Files))
+		for _, file := range plan.Files {
+			policies[file] = rslintconfig.ProjectPolicy{}
+		}
+
+		base := iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive)
+		var checks atomic.Int32
+		overlay := hostfs.NewOverlayVFS(base, files)
+		counter := &manifestCheckCountingFS{FS: overlay, checks: &checks}
+		session := NewSession(hostfs.BundledFS(hostfs.CachedFS(counter)))
+
+		loads, err := session.PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v, want 2", len(loads), err)
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("checks after PlanLoads = %d, want 1", got)
+		}
+		if _, err := loads[0].Load(); err != nil {
+			t.Fatalf("batch 0 Load: %v", err)
+		}
+		if got := checks.Load(); got != 1 {
+			t.Fatalf("checks after batch 0 Load = %d, want 1", got)
+		}
+
+		files[root+"/src/Pkg/package.json"] = `{"name":"upper-pkg","main":"./upper.js"}`
+		files[root+"/src/pkg/package.json"] = `{"name":"lower-pkg","main":"./lower.js"}`
+		session.InvalidateSourceSnapshots()
+
+		res, err := loads[1].Load()
+		if err != nil || len(res.Programs) != 1 {
+			t.Fatalf("batch 1 Load: programs=%d err=%v", len(res.Programs), err)
+		}
+		if got := checks.Load(); got != 2 {
+			t.Fatalf("checks after invalidated batch 1 Load = %d, want 2", got)
+		}
+		sf := res.Programs[0].GetSourceFile(root + "/src/z.ts")
+		if sf == nil || len(sf.Imports()) != 1 {
+			t.Fatal("missing source file or import for z.ts")
+		}
+		resolved := res.Programs[0].GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != root+"/src/pkg/lower.js" {
+			t.Fatalf("z.ts resolved = %+v, want %q", resolved, root+"/src/pkg/lower.js")
+		}
+	})
 }
