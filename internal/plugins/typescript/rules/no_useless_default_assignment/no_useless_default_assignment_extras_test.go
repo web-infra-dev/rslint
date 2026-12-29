@@ -2286,6 +2286,21 @@ function f<T, A extends Walk<T>>(xs: [A | undefined]) {
 }
 `,
 			},
+			// Skipped expanding intersection constituent warmed for a depth-capped sibling must stay conservative and bounded.
+			{
+				Code: `
+interface Box<T> { a: T; }
+type GrowDeferred<T> = [T] extends [never] ? number : Readonly<GrowDeferred<Box<T> & T>>;
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function f<T, A extends Walk<T>>(xs: [A | ({ key: string } & GrowDeferred<T>)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// Mutual SCC whose anchor resolves non-undefined via intersection must invalidate tentative true entries.
@@ -2465,6 +2480,101 @@ function interFirst<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [
 }
 
 function interSecond<T, Z extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [Z & (M | undefined)]) {
+  const [x] = xs;
+  return x;
+}
+`},
+			},
+			// Short-circuited intersection/union siblings must still warm shared tails for depth-capped branches regardless of constituent order.
+			{
+				Code: `
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | (M & { key: string })]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function second<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | ({ key: string } & M)]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function third<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [({ key: string } & M) | A]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function indirect<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>, S extends { key: string } & M>(xs: [A | S]) {
+  const [x = {}] = xs;
+  return x;
+}
+
+function interShortCircuitUnion<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (T | M)]) {
+  const [x = {}] = xs;
+  return x;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      7,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      12,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      17,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      22,
+						Column:    14,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "uselessDefaultAssignment",
+						Line:      27,
+						Column:    14,
+						EndColumn: 16,
+					},
+				},
+				Output: []string{`
+type Walk<T, N extends 0[] = []> =
+  N['length'] extends 22 ? object :
+  [T] extends [never] ? number : Readonly<Walk<T, [...N, 0]>>;
+
+function first<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | (M & { key: string })]) {
+  const [x] = xs;
+  return x;
+}
+
+function second<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A | ({ key: string } & M)]) {
+  const [x] = xs;
+  return x;
+}
+
+function third<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [({ key: string } & M) | A]) {
+  const [x] = xs;
+  return x;
+}
+
+function indirect<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>, S extends { key: string } & M>(xs: [A | S]) {
+  const [x] = xs;
+  return x;
+}
+
+function interShortCircuitUnion<T, A extends Walk<T>, M extends Walk<T, [0, 0, 0, 0]>>(xs: [A & (T | M)]) {
   const [x] = xs;
   return x;
 }

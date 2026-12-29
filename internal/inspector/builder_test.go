@@ -389,3 +389,119 @@ declare const deepEnumLit: Box8<Color.Red>;
 		}
 	})
 }
+
+func TestBuilderDirectChildrenReservedWithinVisitBudget(t *testing.T) {
+	rootDir := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(rootDir.Dir, "direct_children_budget_inspector.ts")
+	code := `
+type Point = [number, number];
+type Triangle = [Point, Point, Point];
+type GrowBranch<T> = [GrowBranch<[T, 0]>, GrowBranch<[T, 1]>];
+
+declare const triangles: [Triangle[], { a: string }];
+declare const trianglesFlipped: [{ a: string }, Triangle[]];
+declare const unionOrder1: Triangle[] | { a: string };
+declare const unionOrder2: { a: string } | Triangle[];
+declare const interOrder1: Triangle[] & { a: string };
+declare const interOrder2: { a: string } & Triangle[];
+declare const overloaded: { (): Triangle[]; (x: number): { a: string } };
+declare const growBranch: GrowBranch<number>;
+`
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatalf("CreateProgram failed: %v", err)
+	}
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	if sourceFile == nil {
+		t.Fatal("missing source file")
+	}
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	builder := NewBuilder(typeChecker, sourceFile)
+
+	decls := map[string]*ast.Node{}
+	var walk func(node *ast.Node)
+	walk = func(node *ast.Node) {
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			decls[node.Name().Text()] = node.Name()
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(sourceFile.AsNode())
+
+	assertObjectWithPropA := func(t *testing.T, label string, info *TypeInfo) {
+		t.Helper()
+		if info == nil || info.Id == 0 {
+			t.Fatalf("%s: expected full TypeInfo with non-zero Id, got %+v", label, info)
+		}
+		if len(info.Properties) != 1 || info.Properties[0] == nil || info.Properties[0].Name != "a" || info.Properties[0].Id == 0 {
+			t.Fatalf("%s: expected full property 'a', got %+v", label, info.Properties)
+		}
+	}
+
+	buildAndCheckBudget := func(t *testing.T, name string) *TypeInfo {
+		t.Helper()
+		state := &inspectState{}
+		info := builder.buildTypeInfo(GetTypeAtNode(typeChecker, decls[name]), state, maxInspectDepth)
+		if state.reserved != 0 {
+			t.Fatalf("%s: expected state.reserved == 0 after traversal, got %d", name, state.reserved)
+		}
+		if state.typeVisits > maxInspectTypes {
+			t.Fatalf("%s: expected state.typeVisits <= %d, got %d", name, maxInspectTypes, state.typeVisits)
+		}
+		return info
+	}
+
+	t.Run("tuple sibling order preserves object properties", func(t *testing.T) {
+		triangles := buildAndCheckBudget(t, "triangles")
+		if len(triangles.TypeArguments) != 2 {
+			t.Fatalf("triangles: expected 2 TypeArguments, got %+v", triangles.TypeArguments)
+		}
+		assertObjectWithPropA(t, "triangles.TypeArguments[1]", triangles.TypeArguments[1])
+
+		flipped := buildAndCheckBudget(t, "trianglesFlipped")
+		if len(flipped.TypeArguments) != 2 {
+			t.Fatalf("trianglesFlipped: expected 2 TypeArguments, got %+v", flipped.TypeArguments)
+		}
+		assertObjectWithPropA(t, "trianglesFlipped.TypeArguments[0]", flipped.TypeArguments[0])
+	})
+
+	t.Run("union and intersection sibling orders preserve object properties", func(t *testing.T) {
+		for _, name := range []string{"unionOrder1", "unionOrder2", "interOrder1", "interOrder2"} {
+			info := buildAndCheckBudget(t, name)
+			var objMember *TypeInfo
+			for _, member := range info.Types {
+				if member != nil && member.TypeString == "{ a: string; }" {
+					objMember = member
+					break
+				}
+			}
+			assertObjectWithPropA(t, name, objMember)
+		}
+	})
+
+	t.Run("overloaded call signature preserves later return type", func(t *testing.T) {
+		info := buildAndCheckBudget(t, "overloaded")
+		if len(info.CallSignatures) != 2 || info.CallSignatures[1] == nil {
+			t.Fatalf("overloaded: expected 2 CallSignatures, got %+v", info.CallSignatures)
+		}
+		assertObjectWithPropA(t, "overloaded.CallSignatures[1].ReturnType", info.CallSignatures[1].ReturnType)
+	})
+
+	t.Run("exponentially branching generic remains strictly bounded", func(t *testing.T) {
+		info := buildAndCheckBudget(t, "growBranch")
+		if info == nil || info.Id == 0 || len(info.TypeArguments) != 2 {
+			t.Fatalf("growBranch: expected full root tuple with 2 TypeArguments, got %+v", info)
+		}
+		for i, arg := range info.TypeArguments {
+			if arg == nil || arg.Id == 0 {
+				t.Fatalf("growBranch.TypeArguments[%d]: expected reserved direct child to have full TypeInfo, got %+v", i, arg)
+			}
+		}
+	})
+}

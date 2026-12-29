@@ -22,6 +22,30 @@ type inspectState struct {
 	signatures map[*checker.Signature]struct{}
 	symbols    map[*ast.Symbol]struct{}
 	typeVisits int
+	reserved   int
+}
+
+func (s *inspectState) canVisitType(t *checker.Type, depth int) bool {
+	if t == nil || depth <= 0 || isLeafType(t) {
+		return false
+	}
+	_, seen := s.types[t]
+	return !seen
+}
+
+func (s *inspectState) reserveTypeVisits(count int) int {
+	if count <= 0 {
+		return 0
+	}
+	rem := maxInspectTypes - s.typeVisits - s.reserved
+	if rem <= 0 {
+		return 0
+	}
+	if count > rem {
+		count = rem
+	}
+	s.reserved += count
+	return count
 }
 
 // Builder builds AST info responses from TypeScript AST nodes

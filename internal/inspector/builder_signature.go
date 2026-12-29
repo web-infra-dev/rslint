@@ -48,6 +48,28 @@ func (b *Builder) BuildShallowSignatureInfo(sig *checker.Signature) *SignatureIn
 	return info
 }
 
+func (b *Builder) signatureHasDirectTypeVisit(sig *checker.Signature, state *inspectState, sigDepth int) bool {
+	if sig == nil || sigDepth <= 1 {
+		return false
+	}
+	if _, seen := state.signatures[sig]; seen {
+		return false
+	}
+	childDepth := sigDepth - 1
+	for _, tp := range sig.TypeParameters() {
+		if state.canVisitType(tp, childDepth) {
+			return true
+		}
+	}
+	if state.canVisitType(b.checker.GetReturnTypeOfSignature(sig), childDepth) {
+		return true
+	}
+	if pred := b.checker.GetTypePredicateOfSignature(sig); pred != nil && state.canVisitType(pred.Type(), childDepth) {
+		return true
+	}
+	return false
+}
+
 // BuildSignatureInfo builds SignatureInfo from a Signature
 func (b *Builder) BuildSignatureInfo(sig *checker.Signature) *SignatureInfo {
 	return b.buildSignatureInfo(sig, &inspectState{}, maxInspectDepth)
@@ -106,37 +128,65 @@ func (b *Builder) buildSignatureInfo(sig *checker.Signature, state *inspectState
 		}
 	}
 
+	childDepth := depth - 1
+
 	// Parameters as symbols (full for detailed info)
 	if len(params) > 0 {
 		info.Parameters = make([]*SymbolInfo, 0, len(params))
 		for _, param := range params {
-			info.Parameters = append(info.Parameters, b.buildSymbolInfo(param, state, depth-1))
+			info.Parameters = append(info.Parameters, b.buildSymbolInfo(param, state, childDepth))
 		}
 	}
 
 	// This parameter as symbol (full for detailed info)
 	if thisSym := sig.ThisParameter(); thisSym != nil {
-		info.ThisParameter = b.buildSymbolInfo(thisSym, state, depth-1)
+		info.ThisParameter = b.buildSymbolInfo(thisSym, state, childDepth)
+	}
+
+	typeParams := sig.TypeParameters()
+	returnType := b.checker.GetReturnTypeOfSignature(sig)
+	pred := b.checker.GetTypePredicateOfSignature(sig)
+
+	directCount := 0
+	for _, tp := range typeParams {
+		if state.canVisitType(tp, childDepth) {
+			directCount++
+		}
+	}
+	if state.canVisitType(returnType, childDepth) {
+		directCount++
+	}
+	if pred != nil && state.canVisitType(pred.Type(), childDepth) {
+		directCount++
+	}
+	reserved := state.reserveTypeVisits(directCount)
+	defer func() {
+		state.reserved -= reserved
+	}()
+	buildChild := func(child *checker.Type) *TypeInfo {
+		if reserved > 0 && state.canVisitType(child, childDepth) {
+			reserved--
+			state.reserved--
+		}
+		return b.buildTypeInfo(child, state, childDepth)
 	}
 
 	// Type parameters as full types
-	typeParams := sig.TypeParameters()
 	if len(typeParams) > 0 {
 		info.TypeParameters = make([]*TypeInfo, 0, len(typeParams))
 		for _, tp := range typeParams {
-			info.TypeParameters = append(info.TypeParameters, b.buildTypeInfo(tp, state, depth-1))
+			info.TypeParameters = append(info.TypeParameters, buildChild(tp))
 		}
 	}
 
 	// Return type (full type info)
-	returnType := b.checker.GetReturnTypeOfSignature(sig)
 	if returnType != nil {
-		info.ReturnType = b.buildTypeInfo(returnType, state, depth-1)
+		info.ReturnType = buildChild(returnType)
 	}
 
 	// Type predicate (with full type)
-	if pred := b.checker.GetTypePredicateOfSignature(sig); pred != nil {
-		info.TypePredicate = b.buildTypePredicateInfo(pred, state, depth)
+	if pred != nil {
+		info.TypePredicate = b.buildTypePredicateInfo(pred, buildChild)
 	}
 
 	// Declaration (shallow node info for lazy loading)
@@ -148,7 +198,7 @@ func (b *Builder) buildSignatureInfo(sig *checker.Signature, state *inspectState
 }
 
 // buildTypePredicateInfo builds TypePredicateInfo with full type info
-func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate, state *inspectState, depth int) *TypePredicateInfo {
+func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate, buildChild func(*checker.Type) *TypeInfo) *TypePredicateInfo {
 	if pred == nil {
 		return nil
 	}
@@ -178,7 +228,7 @@ func (b *Builder) buildTypePredicateInfo(pred *checker.TypePredicate, state *ins
 
 	// Predicate type (full)
 	if t := pred.Type(); t != nil {
-		info.Type = b.buildTypeInfo(t, state, depth-1)
+		info.Type = buildChild(t)
 	}
 
 	return info

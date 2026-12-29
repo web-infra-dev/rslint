@@ -160,7 +160,7 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 		b.populateNonRecursiveTypeInfo(info, t)
 		return info
 	}
-	if depth <= 0 || state.typeVisits >= maxInspectTypes {
+	if depth <= 0 || state.typeVisits+state.reserved >= maxInspectTypes {
 		return b.BuildShallowTypeInfo(t)
 	}
 	if _, seen := state.types[t]; seen {
@@ -194,50 +194,133 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 		}
 	}
 
-	// Type arguments (full for detailed info - these are often primitives without valid positions)
+	childDepth := depth - 1
+
+	var typeArgs []*checker.Type
 	if t.Flags()&checker.TypeFlagsObject != 0 && t.ObjectFlags()&checker.ObjectFlagsReference != 0 {
-		typeArgs := b.checker.GetTypeArguments(t)
-		if len(typeArgs) > 0 {
-			info.TypeArguments = make([]*TypeInfo, 0, len(typeArgs))
-			for _, arg := range typeArgs {
-				info.TypeArguments = append(info.TypeArguments, b.buildTypeInfo(arg, state, depth-1))
-			}
+		typeArgs = b.checker.GetTypeArguments(t)
+	}
+
+	var baseTypes []*checker.Type
+	if t.Flags()&checker.TypeFlagsObject != 0 && t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 {
+		baseTypes = b.checker.GetBaseTypes(t)
+	}
+
+	var memberTypes []*checker.Type
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		if union := t.AsUnionType(); union != nil {
+			memberTypes = union.Types()
+		}
+	} else if t.Flags()&checker.TypeFlagsIntersection != 0 {
+		if inter := t.AsIntersectionType(); inter != nil {
+			memberTypes = inter.Types()
+		}
+	}
+
+	callSigs := b.checker.GetSignaturesOfType(t, checker.SignatureKindCall)
+	constructSigs := b.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)
+
+	var indexInfos []*checker.IndexInfo
+	if t.Flags()&checker.TypeFlagsObject != 0 {
+		indexInfos = checker.Checker_getIndexInfosOfType(b.checker, t)
+	}
+
+	var constraint *checker.Type
+	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
+		constraint = b.checker.GetConstraintOfTypeParameter(t)
+	}
+
+	target := b.SafeGetTarget(t)
+	if target == t {
+		target = nil
+	}
+
+	// Reserve one visit per direct non-leaf child before descending into any
+	// child's subtree so an earlier complex sibling cannot exhaust the visit
+	// budget and starve later direct siblings.
+	directCount := 0
+	for _, arg := range typeArgs {
+		if state.canVisitType(arg, childDepth) {
+			directCount++
+		}
+	}
+	for _, base := range baseTypes {
+		if state.canVisitType(base, childDepth) {
+			directCount++
+		}
+	}
+	for _, member := range memberTypes {
+		if state.canVisitType(member, childDepth) {
+			directCount++
+		}
+	}
+	for _, sig := range callSigs {
+		if b.signatureHasDirectTypeVisit(sig, state, childDepth) {
+			directCount++
+		}
+	}
+	for _, sig := range constructSigs {
+		if b.signatureHasDirectTypeVisit(sig, state, childDepth) {
+			directCount++
+		}
+	}
+	for _, ii := range indexInfos {
+		if state.canVisitType(ii.KeyType(), childDepth) {
+			directCount++
+		}
+		if state.canVisitType(ii.ValueType(), childDepth) {
+			directCount++
+		}
+	}
+	if state.canVisitType(constraint, childDepth) {
+		directCount++
+	}
+	if state.canVisitType(target, childDepth) {
+		directCount++
+	}
+
+	reserved := state.reserveTypeVisits(directCount)
+	defer func() {
+		state.reserved -= reserved
+	}()
+	buildChild := func(child *checker.Type) *TypeInfo {
+		if reserved > 0 && state.canVisitType(child, childDepth) {
+			reserved--
+			state.reserved--
+		}
+		return b.buildTypeInfo(child, state, childDepth)
+	}
+	buildSigChild := func(sig *checker.Signature) *SignatureInfo {
+		if reserved > 0 && b.signatureHasDirectTypeVisit(sig, state, childDepth) {
+			reserved--
+			state.reserved--
+		}
+		return b.buildSignatureInfo(sig, state, childDepth)
+	}
+
+	// Type arguments (full for detailed info - these are often primitives without valid positions)
+	if len(typeArgs) > 0 {
+		info.TypeArguments = make([]*TypeInfo, 0, len(typeArgs))
+		for _, arg := range typeArgs {
+			info.TypeArguments = append(info.TypeArguments, buildChild(arg))
 		}
 	}
 
 	// Base types (full for detailed info)
-	if t.Flags()&checker.TypeFlagsObject != 0 {
-		objFlags := t.ObjectFlags()
-		if objFlags&checker.ObjectFlagsClassOrInterface != 0 {
-			baseTypes := b.checker.GetBaseTypes(t)
-			if len(baseTypes) > 0 {
-				info.BaseTypes = make([]*TypeInfo, 0, len(baseTypes))
-				for _, base := range baseTypes {
-					info.BaseTypes = append(info.BaseTypes, b.buildTypeInfo(base, state, depth-1))
-				}
-			}
+	if len(baseTypes) > 0 {
+		info.BaseTypes = make([]*TypeInfo, 0, len(baseTypes))
+		for _, base := range baseTypes {
+			info.BaseTypes = append(info.BaseTypes, buildChild(base))
 		}
 	}
 
 	// Union/Intersection types - use full info since members are typically leaf types
 	// and intrinsic types (string, number, etc.) don't have positions to fetch from
-	if t.Flags()&(checker.TypeFlagsUnion|checker.TypeFlagsIntersection) != 0 {
-		var types []*checker.Type
-		if t.Flags()&checker.TypeFlagsUnion != 0 {
-			if union := t.AsUnionType(); union != nil {
-				types = union.Types()
-			}
-		} else if t.Flags()&checker.TypeFlagsIntersection != 0 {
-			if inter := t.AsIntersectionType(); inter != nil {
-				types = inter.Types()
-			}
-		}
-		if len(types) > 0 {
-			info.Types = make([]*TypeInfo, 0, len(types))
-			for _, member := range types {
-				// Use full type info to avoid fetch issues with intrinsic types
-				info.Types = append(info.Types, b.buildTypeInfo(member, state, depth-1))
-			}
+	if len(memberTypes) > 0 {
+		info.Types = make([]*TypeInfo, 0, len(memberTypes))
+		for _, member := range memberTypes {
+			// Use full type info to avoid fetch issues with intrinsic types
+			info.Types = append(info.Types, buildChild(member))
 		}
 	}
 
@@ -247,62 +330,53 @@ func (b *Builder) buildTypeInfo(t *checker.Type, state *inspectState, depth int)
 		if len(props) > 0 {
 			info.Properties = make([]*SymbolInfo, 0, len(props))
 			for _, prop := range props {
-				info.Properties = append(info.Properties, b.buildSymbolInfo(prop, state, depth-1))
+				info.Properties = append(info.Properties, b.buildSymbolInfo(prop, state, childDepth))
 			}
 		}
 	}
 
 	// Call signatures (full info)
-	callSigs := b.checker.GetSignaturesOfType(t, checker.SignatureKindCall)
 	if len(callSigs) > 0 {
 		info.CallSignatures = make([]*SignatureInfo, 0, len(callSigs))
 		for _, sig := range callSigs {
-			info.CallSignatures = append(info.CallSignatures, b.buildSignatureInfo(sig, state, depth-1))
+			info.CallSignatures = append(info.CallSignatures, buildSigChild(sig))
 		}
 	}
 
 	// Construct signatures (full info)
-	constructSigs := b.checker.GetSignaturesOfType(t, checker.SignatureKindConstruct)
 	if len(constructSigs) > 0 {
 		info.ConstructSignatures = make([]*SignatureInfo, 0, len(constructSigs))
 		for _, sig := range constructSigs {
-			info.ConstructSignatures = append(info.ConstructSignatures, b.buildSignatureInfo(sig, state, depth-1))
+			info.ConstructSignatures = append(info.ConstructSignatures, buildSigChild(sig))
 		}
 	}
 
 	// Index signatures (full types for detailed info)
-	if t.Flags()&checker.TypeFlagsObject != 0 {
-		indexInfos := checker.Checker_getIndexInfosOfType(b.checker, t)
-		if len(indexInfos) > 0 {
-			info.IndexInfos = make([]*IndexInfoType, 0, len(indexInfos))
-			for _, ii := range indexInfos {
-				indexInfo := &IndexInfoType{
-					IsReadonly: ii.IsReadonly(),
-				}
-				if keyType := ii.KeyType(); keyType != nil {
-					indexInfo.KeyType = b.buildTypeInfo(keyType, state, depth-1)
-				}
-				if valueType := ii.ValueType(); valueType != nil {
-					indexInfo.ValueType = b.buildTypeInfo(valueType, state, depth-1)
-				}
-				info.IndexInfos = append(info.IndexInfos, indexInfo)
+	if len(indexInfos) > 0 {
+		info.IndexInfos = make([]*IndexInfoType, 0, len(indexInfos))
+		for _, ii := range indexInfos {
+			indexInfo := &IndexInfoType{
+				IsReadonly: ii.IsReadonly(),
 			}
+			if keyType := ii.KeyType(); keyType != nil {
+				indexInfo.KeyType = buildChild(keyType)
+			}
+			if valueType := ii.ValueType(); valueType != nil {
+				indexInfo.ValueType = buildChild(valueType)
+			}
+			info.IndexInfos = append(info.IndexInfos, indexInfo)
 		}
 	}
 
 	// Type parameter constraint (full for detailed info)
-	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
-		constraint := b.checker.GetConstraintOfTypeParameter(t)
-		if constraint != nil {
-			info.Constraint = b.buildTypeInfo(constraint, state, depth-1)
-		}
+	if constraint != nil {
+		info.Constraint = buildChild(constraint)
 	}
 
 	// Target type for type references, type parameters, index types, etc. (full for detailed info)
 	// Target() returns the underlying type for generic references like Array<string> -> Array<T>
-	target := b.SafeGetTarget(t)
-	if target != nil && target != t {
-		info.Target = b.buildTypeInfo(target, state, depth-1)
+	if target != nil {
+		info.Target = buildChild(target)
 	}
 
 	return info
