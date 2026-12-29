@@ -1,6 +1,7 @@
 package no_labels
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -633,6 +634,54 @@ func TestNoLabelsRule(t *testing.T) {
 				Code: `A: try {} catch (e) {}`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unexpectedLabel", Line: 1, Column: 1},
+				},
+			},
+		},
+	)
+}
+
+func TestNoLabelsDeeplyNestedBreakParity(t *testing.T) {
+	const depth = 150
+	var nestedValid strings.Builder
+	nestedValid.WriteString("outer: while (ok) { ")
+	for range depth {
+		nestedValid.WriteString("if (c) { ")
+	}
+	nestedValid.WriteString("break outer; continue outer; ")
+	for range depth {
+		nestedValid.WriteString("} break outer; ")
+	}
+	nestedValid.WriteString("}")
+
+	var nestedMixed strings.Builder
+	nestedMixed.WriteString("outer: while (ok) { inner: { ")
+	for range depth {
+		nestedMixed.WriteString("if (c) { ")
+	}
+	nestedMixed.WriteString("break outer; break inner; ")
+	for range depth {
+		nestedMixed.WriteString("} ")
+	}
+	nestedMixed.WriteString("} }")
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoLabelsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    nestedValid.String(),
+				Options: []any{map[string]interface{}{"allowLoop": true}},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    nestedMixed.String(),
+				Options: []any{map[string]interface{}{"allowLoop": true}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unexpectedLabelInBreak", Line: 1},
+					{MessageId: "unexpectedLabel", Line: 1, Column: 21},
 				},
 			},
 		},

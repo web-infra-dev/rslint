@@ -83,42 +83,28 @@ func isFixable(ctx rule.RuleContext, node *ast.Node) bool {
 	return !isPotentialDirectiveLabel(node)
 }
 
-func isLabelUsed(stmt *ast.Node, label string) bool {
-	if stmt == nil {
+func isJumpBoundary(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindSourceFile,
+		ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindConstructor,
+		ast.KindClassStaticBlockDeclaration:
+		return true
+	default:
 		return false
 	}
-	found := false
-	var walk func(*ast.Node) bool
-	walk = func(n *ast.Node) bool {
-		if n == nil || found {
-			return true
-		}
-		switch n.Kind {
-		case ast.KindBreakStatement:
-			if lbl := n.AsBreakStatement().Label; lbl != nil && lbl.Text() == label {
-				found = true
-				return true
-			}
-			return false
-		case ast.KindContinueStatement:
-			if lbl := n.AsContinueStatement().Label; lbl != nil && lbl.Text() == label {
-				found = true
-				return true
-			}
-			return false
-		case ast.KindLabeledStatement:
-			if inner := n.AsLabeledStatement(); inner != nil && inner.Label != nil && inner.Label.Text() == label {
-				return false
-			}
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
-			ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor,
-			ast.KindConstructor, ast.KindClassStaticBlockDeclaration:
-			return false
-		}
-		return n.ForEachChild(walk)
-	}
-	walk(stmt)
-	return found
+}
+
+type trackedLabel struct {
+	node     *ast.Node
+	boundary *ast.Node
+	end      int
+	used     bool
 }
 
 // https://eslint.org/docs/latest/rules/no-unused-labels
@@ -126,7 +112,63 @@ var NoUnusedLabelsRule = rule.Rule{
 	Name:   "no-unused-labels",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var unusedLabels []*ast.Node
+		var allLabels []trackedLabel
+		var activeByName map[string][]int
+		var boundaryMemo map[*ast.Node]*ast.Node
+
+		boundaryOf := func(node *ast.Node) *ast.Node {
+			if node == nil {
+				return nil
+			}
+			var chainBuf [8]*ast.Node
+			chain := chainBuf[:0]
+			var boundary *ast.Node
+			for cur := node.Parent; cur != nil; cur = cur.Parent {
+				if boundaryMemo != nil {
+					if cached, ok := boundaryMemo[cur]; ok {
+						boundary = cached
+						break
+					}
+				}
+				if isJumpBoundary(cur) {
+					boundary = cur
+					break
+				}
+				chain = append(chain, cur)
+			}
+			if len(chain) > 1 {
+				if boundaryMemo == nil {
+					boundaryMemo = make(map[*ast.Node]*ast.Node, len(chain))
+				}
+				for _, n := range chain {
+					boundaryMemo[n] = boundary
+				}
+			}
+			return boundary
+		}
+
+		markAsUsed := func(stmt *ast.Node, labelNode *ast.Node) {
+			if labelNode == nil || len(activeByName) == 0 {
+				return
+			}
+			name := labelNode.Text()
+			stack := activeByName[name]
+			if len(stack) == 0 {
+				return
+			}
+			pos := stmt.Pos()
+			for len(stack) > 0 && allLabels[stack[len(stack)-1]].end <= pos {
+				stack = stack[:len(stack)-1]
+			}
+			activeByName[name] = stack
+			if len(stack) == 0 {
+				return
+			}
+			topIdx := stack[len(stack)-1]
+			if allLabels[topIdx].boundary == boundaryOf(stmt) {
+				allLabels[topIdx].used = true
+			}
+		}
 
 		reportUnused := func(node *ast.Node) {
 			ls := node.AsLabeledStatement()
@@ -150,28 +192,54 @@ var NoUnusedLabelsRule = rule.Rule{
 				if ls == nil || ls.Label == nil {
 					return
 				}
-				if !isLabelUsed(ls.Statement, ls.Label.Text()) {
-					unusedLabels = append(unusedLabels, node)
+				name := ls.Label.Text()
+				pos := node.Pos()
+				if activeByName == nil {
+					activeByName = make(map[string][]int, 4)
 				}
+				stack := activeByName[name]
+				for len(stack) > 0 && allLabels[stack[len(stack)-1]].end <= pos {
+					stack = stack[:len(stack)-1]
+				}
+				idx := len(allLabels)
+				allLabels = append(allLabels, trackedLabel{
+					node:     node,
+					boundary: boundaryOf(node),
+					end:      node.End(),
+				})
+				activeByName[name] = append(stack, idx)
+			},
+			ast.KindBreakStatement: func(node *ast.Node) {
+				markAsUsed(node, node.AsBreakStatement().Label)
+			},
+			ast.KindContinueStatement: func(node *ast.Node) {
+				markAsUsed(node, node.AsContinueStatement().Label)
 			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				if len(unusedLabels) == 0 {
+				if len(allLabels) == 0 {
 					return
 				}
-				if len(unusedLabels) > 1 {
+				var unused []*ast.Node
+				for i := range allLabels {
+					if !allLabels[i].used {
+						unused = append(unused, allLabels[i].node)
+					}
+				}
+				if len(unused) > 1 {
 					// Preserve exact post-order (inner before outer) matching exit-listener order.
-					sort.Slice(unusedLabels, func(i, j int) bool {
-						a, b := unusedLabels[i], unusedLabels[j]
+					sort.Slice(unused, func(i, j int) bool {
+						a, b := unused[i], unused[j]
 						if a.End() != b.End() {
 							return a.End() < b.End()
 						}
 						return a.Pos() > b.Pos()
 					})
 				}
-				for _, node := range unusedLabels {
+				for _, node := range unused {
 					reportUnused(node)
 				}
-				unusedLabels = nil
+				allLabels = nil
+				activeByName = nil
 			},
 		}
 	},

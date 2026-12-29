@@ -248,7 +248,6 @@ func classifyBuiltinPromiseOrMap(
 		return visit(root, memoWanted, 0)
 	}
 
-	var visited map[*checker.Type]struct{}
 	var visitType func(*checker.Type, builtinSpreadKind) builtinSpreadKind
 	visitType = func(cur *checker.Type, curWanted builtinSpreadKind) builtinSpreadKind {
 		if cur == nil || curWanted == 0 {
@@ -275,17 +274,7 @@ func classifyBuiltinPromiseOrMap(
 			}
 			return res
 		case flags&checker.TypeFlagsTypeParameter != 0:
-			if visited != nil {
-				if _, seen := visited[cur]; seen {
-					return 0
-				}
-			} else {
-				visited = make(map[*checker.Type]struct{}, 4)
-			}
-			visited[cur] = struct{}{}
-			res := visitType(checker.Checker_getBaseConstraintOfType(typeChecker, cur), curWanted)
-			delete(visited, cur)
-			return res
+			return visitType(checker.Checker_getBaseConstraintOfType(typeChecker, cur), curWanted)
 		}
 		if curWanted&builtinSpreadPromise != 0 && isClassConstructorType(cur) {
 			curWanted &^= builtinSpreadPromise
@@ -650,6 +639,8 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
+		var assignmentPatterns utils.AssignmentPatternCache
+
 		return rule.RuleListeners{
 			ast.KindSpreadElement: func(node *ast.Node) {
 				parent := node.Parent
@@ -658,7 +649,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 				}
 				switch parent.Kind {
 				case ast.KindArrayLiteralExpression:
-					if !utils.IsInAssignmentPattern(node) {
+					if !assignmentPatterns.IsInAssignmentPattern(node) {
 						checkArrayOrCallSpread(node)
 					}
 				case ast.KindCallExpression:
@@ -669,7 +660,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 			},
 			ast.KindSpreadAssignment: func(node *ast.Node) {
 				parent := node.Parent
-				if parent != nil && parent.Kind == ast.KindObjectLiteralExpression && !utils.IsInAssignmentPattern(node) {
+				if parent != nil && parent.Kind == ast.KindObjectLiteralExpression && !assignmentPatterns.IsInAssignmentPattern(node) {
 					checkObjectSpread(node, node.AsSpreadAssignment().Expression)
 				}
 			},

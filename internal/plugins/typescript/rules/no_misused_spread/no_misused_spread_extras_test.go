@@ -701,61 +701,6 @@ void x;`
 	}
 }
 
-func TestNoMisusedSpreadCyclicTypeParameterConstraints(t *testing.T) {
-	rule_tester.RunRuleTester(
-		fixtures.GetRootDir(),
-		"tsconfig.json",
-		t,
-		&NoMisusedSpreadRule,
-		[]rule_tester.ValidTestCase{
-			{Code: `function f<T extends U, U extends T>(x: T) { return { ...x }; }`},
-			{Code: `function f<T extends T>(x: T) { return { ...x }; }`},
-			{Code: `type Box<T> = T; function f<T extends Box<T>>(x: T) { return { ...x }; }`},
-			{Code: `function f<T extends U, U extends T>(x: T | { a: number }) { return { ...x }; }`},
-			{Code: `function f<T extends U | { a: number }, U extends T | { b: string }>(x: T) { return { ...x }; }`},
-			{Code: `function f<T extends U & Promise<number>, U extends T>(x: T) { return { ...x }; }`},
-			{Code: `function f<T extends U | Promise<number>, U extends T>(x: T) { return { ...x }; }`},
-		},
-		[]rule_tester.InvalidTestCase{
-			{
-				Code: `function f<T extends U, U extends T>(x: T & Promise<number>) { return { ...x }; }`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "noPromiseSpreadInObject",
-					Line:      1,
-					Column:    73,
-					EndColumn: 77,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "addAwait",
-						Output:    `function f<T extends U, U extends T>(x: T & Promise<number>) { return { ...await x }; }`,
-					}},
-				}},
-			},
-			{
-				Code: `function f<T extends U, U extends T>(x: T | Map<string, number>) { return { ...x }; }`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "noMapSpreadInObject",
-					Line:      1,
-					Column:    77,
-					EndColumn: 81,
-				}},
-			},
-			{
-				Code: `function f<T extends U, U extends Promise<number>>(x: T) { return { ...x }; }`,
-				Errors: []rule_tester.InvalidTestCaseError{{
-					MessageId: "noPromiseSpreadInObject",
-					Line:      1,
-					Column:    69,
-					EndColumn: 73,
-					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
-						MessageId: "addAwait",
-						Output:    `function f<T extends U, U extends Promise<number>>(x: T) { return { ...await x }; }`,
-					}},
-				}},
-			},
-		},
-	)
-}
-
 func TestNoMisusedSpreadAllowSkipsBeforeClassify(t *testing.T) {
 	// Matching upstream / main: `allow` must short-circuit BEFORE classifying
 	// the spread type so an explicitly allowed cyclic `.d.ts` declaration

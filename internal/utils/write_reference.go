@@ -232,6 +232,97 @@ func IsInAssignmentPattern(node *ast.Node) bool {
 	return false
 }
 
+// AssignmentPatternCache memoizes IsInAssignmentPattern queries across a file
+// so deeply nested object/array literals and destructuring targets resolve in
+// O(N) total time while performing zero allocations on shallow expressions.
+type AssignmentPatternCache struct {
+	memo map[*ast.Node]bool
+}
+
+// IsInAssignmentPattern reports whether node sits in an assignment-pattern
+// context, matching IsInAssignmentPattern with lazy memoization for chains
+// that traverse multiple enclosing containers or wrappers.
+func (c *AssignmentPatternCache) IsInAssignmentPattern(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if c == nil {
+		return IsInAssignmentPattern(node)
+	}
+	if c.memo != nil {
+		if cached, ok := c.memo[node]; ok {
+			return cached
+		}
+	}
+
+	var chainBuf [8]*ast.Node
+	chain := chainBuf[:0]
+	result := false
+	cur := node
+	for cur != nil {
+		parent := cur.Parent
+		if parent == nil {
+			break
+		}
+		var next *ast.Node
+		switch parent.Kind {
+		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
+			next = parent
+		case ast.KindSpreadElement, ast.KindSpreadAssignment,
+			ast.KindParenthesizedExpression, ast.KindNonNullExpression,
+			ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression:
+			if parent.Expression() != cur {
+				goto done
+			}
+			next = parent
+		case ast.KindPropertyAssignment:
+			pa := parent.AsPropertyAssignment()
+			if pa == nil || pa.Initializer != cur {
+				goto done
+			}
+			next = parent
+		case ast.KindShorthandPropertyAssignment:
+			spa := parent.AsShorthandPropertyAssignment()
+			if spa == nil || spa.Name() != cur {
+				goto done
+			}
+			next = parent
+		case ast.KindBinaryExpression:
+			bin := parent.AsBinaryExpression()
+			result = bin != nil && bin.Left == cur && isAssignmentPatternBinary(bin)
+			goto done
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			stmt := parent.AsForInOrOfStatement()
+			result = stmt != nil && stmt.Initializer == cur && cur.Kind != ast.KindVariableDeclarationList
+			goto done
+		default:
+			goto done
+		}
+		chain = append(chain, cur)
+		if c.memo != nil {
+			if cached, ok := c.memo[next]; ok {
+				result = cached
+				goto done
+			}
+		}
+		cur = next
+	}
+
+done:
+	if len(chain) > 1 {
+		if c.memo == nil {
+			c.memo = make(map[*ast.Node]bool, len(chain)+1)
+		}
+		for _, n := range chain {
+			c.memo[n] = result
+		}
+		if cur != nil {
+			c.memo[cur] = result
+		}
+	}
+	return result
+}
+
 // IsInDestructuringAssignment checks if a node is part of a destructuring assignment pattern.
 // Walks up from the node strictly through assignment-pattern edges (nested
 // array/object literals, property/spread/default targets, parentheses, and

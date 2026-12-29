@@ -440,6 +440,8 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 		}
 	}
 
+	var assignmentPatterns utils.AssignmentPatternCache
+
 	return rule.RuleListeners{
 		ast.KindPropertyAccessExpression: checkMember,
 		ast.KindElementAccessExpression:  checkMember,
@@ -456,7 +458,7 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 		},
 
 		ast.KindObjectLiteralExpression: func(node *ast.Node) {
-			if !ast.IsAssignmentExpression(node.Parent, true) || !utils.IsInAssignmentPattern(node) {
+			if !ast.IsAssignmentExpression(node.Parent, true) || !assignmentPatterns.IsInAssignmentPattern(node) {
 				return
 			}
 

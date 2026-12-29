@@ -39,10 +39,11 @@ func parseOptions(opts []any) options {
 }
 
 type noUselessRenameState struct {
-	ctx        rule.RuleContext
-	sourceText string
-	comments   []*ast.CommentRange
-	commentsOk bool
+	ctx                rule.RuleContext
+	sourceText         string
+	comments           []*ast.CommentRange
+	commentsOk         bool
+	assignmentPatterns utils.AssignmentPatternCache
 }
 
 func (s *noUselessRenameState) hasCommentInSpan(start, end int) bool {
@@ -209,7 +210,7 @@ func (s *noUselessRenameState) checkAssignmentProperty(node *ast.Node) {
 		keyName != targetIdentifier.AsIdentifier().Text {
 		return
 	}
-	if !utils.IsInAssignmentPattern(node) {
+	if !s.assignmentPatterns.IsInAssignmentPattern(node) {
 		return
 	}
 

@@ -984,6 +984,8 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				isSideEffectFreeFunction(init)
 		}
 
+		var assignmentPatterns utils.AssignmentPatternCache
+
 		return rule.RuleListeners{
 			// ESTree PropertyDefinition, AccessorProperty
 			ast.KindPropertyDeclaration: func(node *ast.Node) {
@@ -1054,7 +1056,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 
 			// object pattern props are checked via assignments
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				if utils.IsInAssignmentPattern(node) {
+				if assignmentPatterns.IsInAssignmentPattern(node) {
 					return
 				}
 				checkedContextForMethods := false
@@ -1105,7 +1107,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 
 			ast.KindSpreadElement: func(node *ast.Node) {
 				parent := node.Parent
-				if parent == nil || parent.Kind != ast.KindArrayLiteralExpression || utils.IsInAssignmentPattern(node) {
+				if parent == nil || parent.Kind != ast.KindArrayLiteralExpression || assignmentPatterns.IsInAssignmentPattern(node) {
 					return
 				}
 

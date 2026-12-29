@@ -1,6 +1,7 @@
 package no_restricted_globals
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -431,4 +432,79 @@ func TestNoRestrictedGlobalsOptionsCachePerFileIsolation(t *testing.T) {
 	if got := runWithWindow(rule.GlobalAccessReadonly); got != 1 {
 		t.Fatalf("with window readonly again: got %d diagnostics, want 1", got)
 	}
+}
+
+func TestNoRestrictedGlobalsLongExpressionAndNestedNamedExprSpans(t *testing.T) {
+	terms := make([]string, 256)
+	for i := range terms {
+		terms[i] = "window.innerWidth"
+	}
+	longValid := "const total = " + strings.Join(terms, " + ") + ";"
+	longInvalid := longValid + "\nwindow.foo();"
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoRestrictedGlobalsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code: longValid,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			// Nested named FunctionExpressions with the same name as a global object:
+			// both inner and outer references remain shadowed.
+			{
+				Code: `const f = function window() {
+  const g = function window() {
+    window.foo();
+  };
+  window.foo();
+  return g;
+};`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: longInvalid,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 2, Column: 8, EndLine: 2, EndColumn: 11},
+				},
+			},
+			// After nested named FunctionExpression / ClassExpression spans expire,
+			// subsequent references resolve to the global object again.
+			{
+				Code: `const f = function window() {
+  const g = class window {
+    m() { window.foo(); }
+  };
+  window.foo();
+  return g;
+};
+window.foo();`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 8, Column: 8, EndLine: 8, EndColumn: 11},
+				},
+			},
+		},
+	)
 }

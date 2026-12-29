@@ -165,6 +165,11 @@ func sourceMayUseRestrictedGlobal(
 	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
 }
 
+type namedExprSpan struct {
+	pos int
+	end int
+}
+
 // globalObjectTracker holds per-file shadowing state for active global objects
 // (e.g. window, self, globalThis). It is allocated only when checkGlobalObject
 // is enabled and at least one configured global object is declared in the file.
@@ -174,6 +179,7 @@ type globalObjectTracker struct {
 	globalObjectNames []string
 	stateBuf          [4]sourceBindingState
 	bindingStates     []sourceBindingState
+	namedExprSpans    map[string][]namedExprSpan
 	localsChecked     bool
 }
 
@@ -197,19 +203,49 @@ func newGlobalObjectTracker(
 	return tracker
 }
 
-func hasEnclosingNamedExpr(node *ast.Node, name string) bool {
-	for cur := node.Parent; cur != nil; cur = cur.Parent {
-		if cur.Kind == ast.KindFunctionExpression || cur.Kind == ast.KindClassExpression {
-			if exprName := cur.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier && exprName.AsIdentifier().Text == name {
-				return true
-			}
-		}
+func (t *globalObjectTracker) recordNamedExpr(node *ast.Node) {
+	exprName := node.Name()
+	if exprName == nil || exprName.Kind != ast.KindIdentifier {
+		return
 	}
-	return false
+	name := exprName.AsIdentifier().Text
+	idx, ok := t.globalObjects[name]
+	if !ok || t.bindingStates[idx] == sourceBindingUndeclared {
+		return
+	}
+	if t.namedExprSpans == nil {
+		t.namedExprSpans = make(map[string][]namedExprSpan, 1)
+	}
+	spans := t.namedExprSpans[name]
+	pos := node.Pos()
+	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
+		spans = spans[:len(spans)-1]
+	}
+	t.namedExprSpans[name] = append(spans, namedExprSpan{pos: pos, end: node.End()})
+}
+
+func (t *globalObjectTracker) hasEnclosingNamedExpr(node *ast.Node, name string) bool {
+	if len(t.namedExprSpans) == 0 {
+		return false
+	}
+	spans := t.namedExprSpans[name]
+	if len(spans) == 0 {
+		return false
+	}
+	pos := node.Pos()
+	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
+		spans = spans[:len(spans)-1]
+	}
+	t.namedExprSpans[name] = spans
+	if len(spans) == 0 {
+		return false
+	}
+	top := spans[len(spans)-1]
+	return top.pos <= pos && node.End() <= top.end
 }
 
 func (t *globalObjectTracker) isUnshadowed(node *ast.Node, name string, idx int) bool {
-	if hasEnclosingNamedExpr(node, name) {
+	if t.hasEnclosingNamedExpr(node, name) {
 		return !utils.IsShadowed(node, name)
 	}
 	if !t.localsChecked {
@@ -240,11 +276,13 @@ func buildListeners(
 	}
 
 	var tracker *globalObjectTracker
+	listenerCap := 1
 	if activeGlobalObjectCount > 0 {
 		tracker = newGlobalObjectTracker(ctx.SourceFile, cfg, initialStates)
+		listenerCap = 3
 	}
 
-	listeners := make(rule.RuleListeners, 1)
+	listeners := make(rule.RuleListeners, listenerCap)
 	listeners[ast.KindIdentifier] = func(node *ast.Node) {
 		name := node.AsIdentifier().Text
 		entry, restricted := cfg.restrictedGlobals[name]
@@ -275,6 +313,12 @@ func buildListeners(
 		if globalIdx >= 0 && tracker.isUnshadowed(node, name, globalIdx) {
 			checkGlobalObjectAccess(node, name, cfg.restrictedGlobals, report)
 		}
+	}
+
+	if tracker != nil {
+		recordNamedExpr := tracker.recordNamedExpr
+		listeners[ast.KindFunctionExpression] = recordNamedExpr
+		listeners[ast.KindClassExpression] = recordNamedExpr
 	}
 
 	return listeners
@@ -320,8 +364,8 @@ var NoRestrictedGlobalsRule = rule.Rule{
 // computeLocalsBindings walks the binder's LocalsContainer chain once for all
 // active global objects to mark which ones have no local value binding
 // anywhere in sourceFile. Named FunctionExpression/ClassExpression bindings
-// are checked along the parent chain on demand in isUnshadowed, avoiding any
-// extra full-file AST walk or exit listeners.
+// are tracked lazily by source span on enter, avoiding any extra full-file
+// AST walk or exit listeners.
 func computeLocalsBindings(
 	sourceFile *ast.SourceFile,
 	globalObjectNames []string,

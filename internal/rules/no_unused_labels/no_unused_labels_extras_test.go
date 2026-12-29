@@ -1,6 +1,8 @@
 package no_unused_labels
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -256,6 +258,110 @@ foo();`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unused", Line: 1, Column: 70, EndLine: 1, EndColumn: 72},
 					{MessageId: "unused", Line: 1, Column: 51, EndLine: 1, EndColumn: 66},
+				},
+			},
+		},
+	)
+}
+
+func TestNoUnusedLabelsChainedAndBoundaryParity(t *testing.T) {
+	// 201 chained labels l0: l1: ... : l200: ; must resolve in linear time and
+	// emit diagnostics in exact post-order (innermost l200 first, l0 last).
+	const chainCount = 201
+	var chainCode strings.Builder
+	var chainErrors []rule_tester.InvalidTestCaseError
+	col := 1
+	cols := make([]int, chainCount)
+	names := make([]string, chainCount)
+	for i := range chainCount {
+		name := fmt.Sprintf("l%d", i)
+		names[i] = name
+		cols[i] = col
+		chainCode.WriteString(name)
+		chainCode.WriteString(": ")
+		col += len(name) + 2
+	}
+	chainCode.WriteString(";")
+	for i := chainCount - 1; i >= 0; i-- {
+		chainErrors = append(chainErrors, rule_tester.InvalidTestCaseError{
+			MessageId: "unused",
+			Message:   fmt.Sprintf("'%s:' is defined but never used.", names[i]),
+			Line:      1,
+			Column:    cols[i],
+			EndLine:   1,
+			EndColumn: cols[i] + len(names[i]),
+		})
+	}
+
+	// Chained labels where a middle label (l100) is targeted by break:
+	// only l100 is marked used; all other 200 labels remain reported in post-order.
+	var usedMidCode strings.Builder
+	var usedMidErrors []rule_tester.InvalidTestCaseError
+	for i := range chainCount {
+		usedMidCode.WriteString(names[i])
+		usedMidCode.WriteString(": ")
+	}
+	usedMidCode.WriteString("break l100;")
+	for i := chainCount - 1; i >= 0; i-- {
+		if i == 100 {
+			continue
+		}
+		usedMidErrors = append(usedMidErrors, rule_tester.InvalidTestCaseError{
+			MessageId: "unused",
+			Message:   fmt.Sprintf("'%s:' is defined but never used.", names[i]),
+			Line:      1,
+			Column:    cols[i],
+			EndLine:   1,
+			EndColumn: cols[i] + len(names[i]),
+		})
+	}
+	var usedMidAfterFix strings.Builder
+	usedMidAfterFix.WriteString("l100: break l100;")
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnusedLabelsRule,
+		[]rule_tester.ValidTestCase{
+			// Same label name reused across function / class static-block boundaries,
+			// with each label used inside its own boundary.
+			{Code: `A: { function f() { A: { break A; } } break A; }`},
+			{Code: `A: { class C { static { A: { break A; } } } break A; }`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   chainCode.String(),
+				Output: []string{";"},
+				Errors: chainErrors,
+			},
+			{
+				Code:   usedMidCode.String(),
+				Output: []string{usedMidAfterFix.String()},
+				Errors: usedMidErrors,
+			},
+			// Inner function reuses label A; outer A is never targeted in its own boundary.
+			{
+				Code:   `A: { function f() { A: { break A; } } }`,
+				Output: []string{`{ function f() { A: { break A; } } }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unused", Message: "'A:' is defined but never used.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
+				},
+			},
+			// Inner class static block reuses label A; outer A stays unused.
+			{
+				Code:   `A: { class C { static { A: { break A; } } } }`,
+				Output: []string{`{ class C { static { A: { break A; } } } }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unused", Message: "'A:' is defined but never used.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
+				},
+			},
+			// Nested same-name label shadows outer label: break A marks only inner A used.
+			{
+				Code:   `A: { A: { break A; } }`,
+				Output: []string{`{ A: { break A; } }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unused", Message: "'A:' is defined but never used.", Line: 1, Column: 1, EndLine: 1, EndColumn: 2},
 				},
 			},
 		},

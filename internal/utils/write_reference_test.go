@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -440,5 +441,91 @@ for (const x of [loopExprArr]) {}
 	}
 	if varDeclListInPat != 0 {
 		t.Errorf("VariableDeclarationList in pattern = %d, want 0", varDeclListInPat)
+	}
+}
+
+func TestAssignmentPatternCache(t *testing.T) {
+	// Shallow expressions must not allocate a memo map.
+	shallow := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/shallow.ts",
+		PathKey:  "/shallow.ts",
+	}, `
+const o = { a: 1 };
+const p = { a: a };
+({ a } = src);
+const arr = [...xs];
+`, core.ScriptKindTS)
+	var shallowCache AssignmentPatternCache
+	VisitDescendants(shallow.AsNode(), func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindObjectLiteralExpression, ast.KindPropertyAssignment, ast.KindSpreadElement:
+			got := shallowCache.IsInAssignmentPattern(node)
+			want := IsInAssignmentPattern(node)
+			if got != want {
+				t.Errorf("shallow cache mismatch on %v: got %v, want %v", node.Kind, got, want)
+			}
+		}
+		return true
+	})
+	if shallowCache.memo != nil {
+		t.Fatalf("expected shallow expressions to leave cache memo nil, got %d entries", len(shallowCache.memo))
+	}
+
+	// Build deeply nested destructuring targets, ordinary object literals,
+	// computed keys, and default values to verify O(N) memoization parity.
+	const depth = 200
+	var deepDestructure strings.Builder
+	deepDestructure.WriteString("for (")
+	for range depth {
+		deepDestructure.WriteString("{ child: ")
+	}
+	deepDestructure.WriteString("{ target: target, [computedKey]: computedVal, defProp = { fallback: 1 } }")
+	for range depth {
+		deepDestructure.WriteString(" }")
+	}
+	deepDestructure.WriteString(" of entries) {}\n")
+
+	var deepOrdinary strings.Builder
+	deepOrdinary.WriteString("const nested = ")
+	for range depth {
+		deepOrdinary.WriteString("{ x: x, child: ")
+	}
+	deepOrdinary.WriteString("{ x: x }")
+	for range depth {
+		deepOrdinary.WriteString(" }")
+	}
+	deepOrdinary.WriteString(";\n")
+
+	mixed := deepDestructure.String() + deepOrdinary.String() + `
+({
+  [({ k: { m: 1 } })]: target1,
+  a: { b: [{ c } = { d: { e: 1 } }, ...rest] },
+  s = { f: { g: 2 } },
+} = src);
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/deep.ts",
+		PathKey:  "/deep.ts",
+	}, mixed, core.ScriptKindTS)
+
+	var allNodes []*ast.Node
+	VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		allNodes = append(allNodes, node)
+		return true
+	})
+
+	// Verify exact parity in pre-order (outermost first) and reverse order (innermost first).
+	var preCache AssignmentPatternCache
+	for _, node := range allNodes {
+		if got, want := preCache.IsInAssignmentPattern(node), IsInAssignmentPattern(node); got != want {
+			t.Fatalf("pre-order cache mismatch on %v at pos %d: got %v, want %v", node.Kind, node.Pos(), got, want)
+		}
+	}
+	var revCache AssignmentPatternCache
+	for i := len(allNodes) - 1; i >= 0; i-- {
+		node := allNodes[i]
+		if got, want := revCache.IsInAssignmentPattern(node), IsInAssignmentPattern(node); got != want {
+			t.Fatalf("reverse-order cache mismatch on %v at pos %d: got %v, want %v", node.Kind, node.Pos(), got, want)
+		}
 	}
 }
