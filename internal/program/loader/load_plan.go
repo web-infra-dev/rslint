@@ -214,6 +214,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	cacheBatchSnapshots := !request.OneShot || projectCount > 0
 	var specIndexByConfigPath map[tspath.PathKey]int
 	var memCache lintprogram.MemoryLimitCache
+	if !request.SingleThreaded && projectCount > 1 {
+		memCache.SetConcurrentPrograms(projectCount)
+	}
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
@@ -302,6 +305,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								cwd,
 								request.SingleThreaded,
 								cacheBatchSnapshots,
+								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
 							return binding, err
@@ -328,7 +332,14 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
 					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
-						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
+						err = s.appendRootProgramsWithOptions(
+							&binding,
+							groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())),
+							cwd,
+							request.SingleThreaded,
+							cacheBatchSnapshots,
+							request.LazyModuleResolution,
+						)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}

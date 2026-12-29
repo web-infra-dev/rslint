@@ -216,6 +216,7 @@ func directRootOwners(
 	// Resolve those root identities once per path, in directory batches.
 	canonicalLimitByTarget := make([]int, len(targets))
 	needsCanonicalRoots := make([]bool, len(roots))
+	anyNeedsCanonical := false
 	for _, group := range groups {
 		orderedPrograms := group.projectIndexes
 		for _, targetIndex := range group.targetIndexes {
@@ -226,12 +227,35 @@ func directRootOwners(
 			canonicalLimitByTarget[targetIndex] = limit
 			for position := range limit {
 				needsCanonicalRoots[orderedPrograms[position]] = true
+				anyNeedsCanonical = true
 			}
 		}
+	}
+	if !anyNeedsCanonical {
+		return owners
 	}
 
 	identityResolver := newProgramFileIndex(nil, targets, fsys, singleThreaded)
 	identityResolver.initialize()
+	if fsys != nil {
+		cs := fsys.CaseSensitivity()
+		unmatchedDirKeys := make(map[string]struct{})
+		for _, group := range groups {
+			for _, targetIndex := range group.targetIndexes {
+				if canonicalLimitByTarget[targetIndex] <= 0 {
+					continue
+				}
+				target := targets[targetIndex]
+				canonicalPath := target.CanonicalPath
+				if canonicalPath == "" {
+					canonicalPath = target.Path
+				}
+				dir := tspath.GetDirectoryPath(tspath.NormalizePath(canonicalPath))
+				unmatchedDirKeys[cs.Canonicalize(exactPathID(dir))] = struct{}{}
+			}
+		}
+		identityResolver.targetCanonicalDirKeys = unmatchedDirKeys
+	}
 	canonicalRootPaths := make([]string, 0)
 	canonicalRootPathIndexes := make([]int, 0)
 	seenRootPathIndexes := make(map[int]struct{})
@@ -287,6 +311,9 @@ func directRootOwners(
 			}
 			for _, membership := range membershipsByProgram[programIndex] {
 				canonicalID := canonicalIDsByRootPathIndex[membership.pathIndex]
+				if canonicalID == "" {
+					continue
+				}
 				for _, targetIndex := range targetsByCanonicalID[canonicalID] {
 					if canonicalOwnerFound[targetIndex] ||
 						position >= canonicalLimitByTarget[targetIndex] {

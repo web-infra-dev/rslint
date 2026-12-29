@@ -236,3 +236,64 @@ func TestCheckerPoolMemoryProbeAvoidanceAndGraphWeightCaching(t *testing.T) {
 		t.Fatalf("shared MemoryLimitCache across pools/planning probed memory %d times, want 1", got)
 	}
 }
+
+func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
+	const gib = uint64(1) << 30
+
+	// MaxConcurrentProgramsForResources mirrors pipeline admission caps.
+	if got := MaxConcurrentProgramsForResources(sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8); got != 2 {
+		t.Fatalf("4GiB/8CPU MaxConcurrentProgramsForResources = %d, want 2", got)
+	}
+	if got := MaxConcurrentProgramsForResources(sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8); got != 2 {
+		t.Fatalf("unresolved-constraint MaxConcurrentProgramsForResources = %d, want 2", got)
+	}
+	if got := MaxConcurrentProgramsForResources(sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8); got != 4 {
+		t.Fatalf("8GiB/8CPU MaxConcurrentProgramsForResources = %d, want 4", got)
+	}
+	if got := MaxConcurrentProgramsForResources(sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 2); got != 2 {
+		t.Fatalf("16GiB/2CPU MaxConcurrentProgramsForResources = %d, want 2", got)
+	}
+
+	// On 8 GiB with 5,000 graph units (272 MiB/checker):
+	// - Solo (concurrentPrograms=1): 2 GiB / 272 MiB -> 4 checkers.
+	// - 4 concurrent Programs: (2 GiB / 4 = 512 MiB) / 272 MiB -> 1 checker.
+	mem8G := sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 8, mem8G, 1); got != 4 {
+		t.Fatalf("8GiB solo 5000 files = %d, want 4", got)
+	}
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 8, mem8G, 4); got != 1 {
+		t.Fatalf("8GiB 4-concurrent 5000 files = %d, want 1", got)
+	}
+
+	// On constrained 4 GiB with 8 requested projects, active divisor clamps to 2
+	// (MaxConcurrentProgramsForResources), so 2,000 files (128 MiB/checker) get
+	// (1 GiB / 2 = 512 MiB) / 128 MiB = 4 checkers rather than over-dividing by 8.
+	mem4G := sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 2000, nil, 8, mem4G, 8); got != 4 {
+		t.Fatalf("4GiB 8-project clamped to 2 active (2000 files) = %d, want 4", got)
+	}
+	// With 5,000 files (272 MiB/checker) on 4 GiB and 2 concurrent Programs:
+	// (1 GiB / 2 = 512 MiB) / 272 MiB = 1 checker (vs solo 1 GiB / 272 MiB = 3).
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 8, mem4G, 1); got != 3 {
+		t.Fatalf("4GiB solo 5000 files = %d, want 3", got)
+	}
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 8, mem4G, 2); got != 1 {
+		t.Fatalf("4GiB 2-concurrent 5000 files = %d, want 1", got)
+	}
+
+	// MemoryLimitCache.SetConcurrentPrograms propagates into PlannedCheckerCountWithMemoryCache.
+	prevGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	prevLimit := checkerPoolMemoryLimit
+	checkerPoolMemoryLimit = func() sysmem.MemoryLimit { return mem8G }
+	t.Cleanup(func() { checkerPoolMemoryLimit = prevLimit })
+
+	var soloCache, multiCache MemoryLimitCache
+	multiCache.SetConcurrentPrograms(4)
+	if got := PlannedCheckerCountWithMemoryCache(false, 400, 5000, nil, &soloCache); got != 4 {
+		t.Fatalf("soloCache 5000 files = %d, want 4", got)
+	}
+	if got := PlannedCheckerCountWithMemoryCache(false, 400, 5000, nil, &multiCache); got != 1 {
+		t.Fatalf("multiCache(4) 5000 files = %d, want 1", got)
+	}
+}

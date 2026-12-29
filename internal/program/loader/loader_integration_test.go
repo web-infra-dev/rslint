@@ -2325,7 +2325,7 @@ func TestBuildProjectsDeduplicatesSharedTsconfigAndRetainsOwners(t *testing.T) {
 func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	rootDir := t.TempDir()
 	const (
-		testGOMAXPROCS = 9 // Deliberately exceeds the former fixed worker limit.
+		testGOMAXPROCS = 9 // Exceeds maxConcurrentProjectProgramBuilds so the cap is exercised.
 		configCount    = testGOMAXPROCS + 3
 	)
 	previousGOMAXPROCS := runtime.GOMAXPROCS(testGOMAXPROCS)
@@ -2345,7 +2345,7 @@ func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	files["shared.ts"] = "export const shared = true;\n"
 	writeProgramTestFiles(t, rootDir, files)
 
-	expectedConcurrency := testGOMAXPROCS
+	expectedConcurrency := min(testGOMAXPROCS, maxConcurrentProjectProgramBuilds)
 	fsys := &blockingProgramConfigFS{
 		FS:         bundled.WrapFS(osvfs.FS()),
 		paths:      configPaths,
@@ -7701,4 +7701,172 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want %d", got, wantThin)
 		}
 	})
+}
+
+func TestOneShotSnapshotCoherenceAcrossTransitiveProjectAndUnboundLoads(t *testing.T) {
+	const (
+		xOriginal = "export const x: number = 1;\n"
+		xMutated  = "export const x: string = \"broken\";\n"
+		bSource   = "import { x } from \"../a/x\";\nexport const y: number = x;\n"
+	)
+
+	t.Run("project_a_declares_x_then_project_b_transitively_imports_x", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{
+			"a/tsconfig.json": `{"compilerOptions":{"strict":true,"noLib":true},"files":["x.ts"]}`,
+			"a/x.ts":          xOriginal,
+			"b/tsconfig.json": `{"compilerOptions":{"strict":true,"noLib":true},"files":["b.ts"]}`,
+			"b/b.ts":          bSource,
+		})
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		aXPath := tspath.ResolvePath(dir, "a/x.ts")
+		bPath := tspath.ResolvePath(dir, "b/b.ts")
+		declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+		declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+		targetA := testLintTarget(fsys, dir, aXPath)
+		targetB := testLintTarget(fsys, dir, bPath)
+
+		loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+			Scope:   ActiveOwners,
+			Targets: target.Plan{Files: []target.File{targetA, targetB}},
+			Policies: map[target.File]rslintconfig.ProjectPolicy{
+				targetA: {ExplicitProject: declA},
+				targetB: {ExplicitProject: declB},
+			},
+			OneShot:        true,
+			SingleThreaded: true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+
+		resA, err := loads[0].Load()
+		if err != nil || len(resA.Programs) != 1 {
+			t.Fatalf("load A: %v", err)
+		}
+		if sf := resA.Programs[0].GetSourceFile(aXPath); sf == nil || sf.Text() != xOriginal {
+			t.Fatalf("load A a/x.ts = %v, want %q", sf, xOriginal)
+		}
+
+		// Mutate a/x.ts on disk after project A finishes loading; project B
+		// transitively imports ../a/x without declaring it or referencing A and
+		// must still observe the generation snapshot.
+		if err := os.WriteFile(filepath.FromSlash(aXPath), []byte(xMutated), 0o600); err != nil {
+			t.Fatalf("mutate a/x.ts: %v", err)
+		}
+
+		resB, err := loads[1].Load()
+		if err != nil || len(resB.Programs) != 1 {
+			t.Fatalf("load B: %v", err)
+		}
+		if sf := resB.Programs[0].GetSourceFile(aXPath); sf == nil || sf.Text() != xOriginal {
+			t.Fatalf("load B observed drifted a/x.ts snapshot: got %v, want %q", sf, xOriginal)
+		}
+		if diags := collectProgramTypeDiagnostics(t, resB.Programs); containsTSDiagnostic(diags, "2322") {
+			t.Fatalf("load B reported unexpected TS2322 after post-load edit of a/x.ts: %+v", diags)
+		}
+	})
+
+	for _, unboundCount := range []int{1, unboundRootBatchSize + 2} {
+		name := "single_unbound_batch_then_project_b"
+		if unboundCount > 1 {
+			name = "multi_unbound_batch_then_project_b"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := tspath.NormalizePath(t.TempDir())
+			diskFiles := map[string]string{
+				"a/x.ts":          xOriginal,
+				"b/tsconfig.json": `{"compilerOptions":{"strict":true,"noLib":true},"files":["b.ts"]}`,
+				"b/b.ts":          bSource,
+			}
+			if unboundCount == 1 {
+				// PlanLoads streams when projectCount >= 2 or len(unboundBatches) >= 2.
+				// Add a second configured project so a single unbound file exercises
+				// the single-batch unbound branch alongside project B.
+				diskFiles["c/tsconfig.json"] = `{"compilerOptions":{"strict":true,"noLib":true},"files":["c.ts"]}`
+				diskFiles["c/c.ts"] = "export const c = 1;\n"
+			}
+			for i := 1; i < unboundCount; i++ {
+				diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = fmt.Sprintf("export const u%d = %d;\n", i, i)
+			}
+			writeProgramTestFiles(t, dir, diskFiles)
+
+			fsys := bundled.WrapFS(osvfs.FS())
+			aXPath := tspath.ResolvePath(dir, "a/x.ts")
+			bPath := tspath.ResolvePath(dir, "b/b.ts")
+			declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+
+			targetX := testLintTarget(fsys, dir, aXPath)
+			targetB := testLintTarget(fsys, dir, bPath)
+			targets := []target.File{targetX, targetB}
+			policies := map[target.File]rslintconfig.ProjectPolicy{
+				targetX: {},
+				targetB: {ExplicitProject: declB},
+			}
+			unboundLoadStart := 1
+			if unboundCount == 1 {
+				cPath := tspath.ResolvePath(dir, "c/c.ts")
+				targetC := testLintTarget(fsys, dir, cPath)
+				declC := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"c/tsconfig.json"}}
+				targets = append(targets, targetC)
+				policies[targetC] = rslintconfig.ProjectPolicy{ExplicitProject: declC}
+				unboundLoadStart = 2
+			}
+			for i := 1; i < unboundCount; i++ {
+				p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+				tf := testLintTarget(fsys, dir, p)
+				targets = append(targets, tf)
+				policies[tf] = rslintconfig.ProjectPolicy{}
+			}
+
+			loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+				Scope:          ActiveOwners,
+				Targets:        target.Plan{Files: targets},
+				Policies:       policies,
+				OneShot:        true,
+				SingleThreaded: true,
+			}, dir, false)
+			if err != nil || len(loads) <= unboundLoadStart {
+				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+			}
+
+			// Configured projects precede unbound owner -1 in loads; load the
+			// unbound batch(es) containing a/x.ts FIRST so a/x.ts is read
+			// through the unbound batch before project B loads.
+			loadedAX := false
+			for i := unboundLoadStart; i < len(loads); i++ {
+				resU, err := loads[i].Load()
+				if err != nil {
+					t.Fatalf("unbound load %d: %v", i, err)
+				}
+				for _, prog := range resU.Programs {
+					if sf := prog.GetSourceFile(aXPath); sf != nil {
+						if sf.Text() != xOriginal {
+							t.Fatalf("unbound load a/x.ts = %q, want %q", sf.Text(), xOriginal)
+						}
+						loadedAX = true
+					}
+				}
+			}
+			if !loadedAX {
+				t.Fatal("unbound loads did not contain a/x.ts")
+			}
+
+			if err := os.WriteFile(filepath.FromSlash(aXPath), []byte(xMutated), 0o600); err != nil {
+				t.Fatalf("mutate a/x.ts: %v", err)
+			}
+
+			resB, err := loads[0].Load()
+			if err != nil || len(resB.Programs) != 1 {
+				t.Fatalf("load B: %v", err)
+			}
+			if sf := resB.Programs[0].GetSourceFile(aXPath); sf == nil || sf.Text() != xOriginal {
+				t.Fatalf("load B observed drifted a/x.ts snapshot: got %v, want %q", sf, xOriginal)
+			}
+			if diags := collectProgramTypeDiagnostics(t, resB.Programs); containsTSDiagnostic(diags, "2322") {
+				t.Fatalf("load B reported unexpected TS2322 after post-unbound-load edit of a/x.ts: %+v", diags)
+			}
+		})
+	}
 }

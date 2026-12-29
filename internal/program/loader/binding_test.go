@@ -786,3 +786,132 @@ func TestProgramDirectoryIdentityLargeDirectoryParityAndConcurrency(t *testing.T
 		})
 	}
 }
+
+func TestCanonicalSourcePathIDsFastPathSymlinkAndNonSymlinkParity(t *testing.T) {
+	for _, cs := range []tspath.CaseSensitivity{tspath.CaseSensitive, tspath.CaseInsensitive} {
+		label := "case-sensitive"
+		if cs == tspath.CaseInsensitive {
+			label = "case-insensitive"
+		}
+		t.Run(label, func(t *testing.T) {
+			const (
+				skipDir   = "/repo/plain"
+				linkDir   = "/repo/with_symlink"
+				aliasDir  = "/repo/alias_dir"
+				targetDir = "/repo/target_dir"
+			)
+			plainNames := make([]string, 32)
+			plainPaths := make([]string, 32)
+			for i := range 32 {
+				plainNames[i] = fmt.Sprintf("p_%02d.ts", i)
+				plainPaths[i] = fmt.Sprintf("%s/%s", skipDir, plainNames[i])
+			}
+			linkTarget := targetDir + "/via_file_link.ts"
+			dirAliasTarget := targetDir + "/via_dir_link.ts"
+			directTarget := targetDir + "/direct.ts"
+
+			allFiles := append([]string{}, plainPaths...)
+			allFiles = append(allFiles,
+				linkDir+"/other.ts",
+				linkDir+"/sym.ts",
+				aliasDir+"/other.ts",
+				aliasDir+"/via_dir_link.ts",
+				directTarget,
+				linkTarget,
+				dirAliasTarget,
+			)
+			realPaths := map[string]string{
+				skipDir:                   skipDir,
+				linkDir:                   linkDir,
+				linkDir + "/sym.ts":       linkTarget,
+				aliasDir:                  targetDir,
+				aliasDir + "/other.ts":    targetDir + "/other.ts",
+				aliasDir + "/via_dir_link.ts": dirAliasTarget,
+				targetDir:                 targetDir,
+			}
+			fsys := newBindingIndexTestFS(allFiles, realPaths)
+			fsys.caseSensitive = cs == tspath.CaseSensitive
+			fsys.entries[skipDir] = vfs.Entries{Files: plainNames, Symlinks: map[string]struct{}{}}
+			fsys.entries[linkDir] = vfs.Entries{
+				Files:    []string{"other.ts", "sym.ts"},
+				Symlinks: map[string]struct{}{"sym.ts": {}},
+			}
+			fsys.entries[aliasDir] = vfs.Entries{
+				Files:    []string{"other.ts", "via_dir_link.ts"},
+				Symlinks: map[string]struct{}{},
+			}
+			fsys.entries[targetDir] = vfs.Entries{
+				Files:    []string{"direct.ts", "via_dir_link.ts", "via_file_link.ts"},
+				Symlinks: map[string]struct{}{},
+			}
+
+			targets := []target.File{
+				{PathIdentity: rslintconfig.PathIdentity{Path: linkTarget, CanonicalPath: linkTarget}},
+				{PathIdentity: rslintconfig.PathIdentity{Path: dirAliasTarget, CanonicalPath: dirAliasTarget}},
+				{PathIdentity: rslintconfig.PathIdentity{Path: directTarget, CanonicalPath: directTarget}},
+			}
+			prog := createBindingIndexTestProgram(t, fsys,
+				append(append([]string{}, plainPaths...),
+					linkDir+"/other.ts",
+					linkDir+"/sym.ts",
+					aliasDir+"/other.ts",
+					aliasDir+"/via_dir_link.ts",
+					directTarget,
+				)...,
+			)
+			fsys.resetCalls()
+
+			index := newProgramFileIndex([]*compiler.Program{prog}, targets, fsys, false)
+			if sf := index.sourceFile([]int{0}, 0, linkTarget); sf == nil || sf.FileName().AsString() != linkDir+"/sym.ts" {
+				t.Fatalf("symlink file lookup = %v, want %q", sf, linkDir+"/sym.ts")
+			}
+			if sf := index.sourceFile([]int{0}, 0, dirAliasTarget); sf == nil || sf.FileName().AsString() != aliasDir+"/via_dir_link.ts" {
+				t.Fatalf("symlink dir lookup = %v, want %q", sf, aliasDir+"/via_dir_link.ts")
+			}
+			if sf := index.sourceFile([]int{0}, 0, directTarget); sf == nil || sf.FileName().AsString() != directTarget {
+				t.Fatalf("direct target lookup = %v, want %q", sf, directTarget)
+			}
+
+			// Canonical symlink-free non-target directory was marked skipNonTargetDir
+			// and skipped per-file Realpath calls and canonical ID reconstruction.
+			identity, ok := index.directoryIdentities[exactPathID(skipDir)]
+			if !ok || !identity.skipNonTargetDir {
+				t.Fatalf("skipDir identity = %+v (ok=%v), want skipNonTargetDir=true", identity, ok)
+			}
+			for _, p := range plainPaths {
+				if got := index.canonicalBySourcePath[exactPathID(p)]; got != "" {
+					t.Fatalf("skipped regular file %q unexpectedly materialized canonical ID %q", p, got)
+				}
+				if calls := fsys.callCount(p); calls != 0 {
+					t.Fatalf("non-target regular file %q made %d per-file Realpath calls, want 0", p, calls)
+				}
+			}
+
+			// directRootOwners parity: project 0 owns plainPaths + symlink aliases;
+			// project 1 owns canonical targetDir paths directly. Project 0 must still
+			// win for symlinked targets via canonical matching while skipping plainDir.
+			fsys.resetCalls()
+			roots := [][]string{
+				append(append([]string{}, plainPaths...), linkDir+"/other.ts", linkDir+"/sym.ts", aliasDir+"/other.ts", aliasDir+"/via_dir_link.ts"),
+				{linkTarget, dirAliasTarget, directTarget},
+			}
+			groups := []projectTargetGroup{{
+				owner:          "/repo",
+				targetIndexes:  []int{0, 1, 2},
+				projectIndexes: []int{0, 1},
+			}}
+			gotOwners := directRootOwners(roots, targets, nil, groups, fsys, false)
+			wantOwners := []int{0, 0, 1}
+			for i, want := range wantOwners {
+				if gotOwners[i] != want {
+					t.Fatalf("directRootOwners[%d] = %d, want %d (got=%v)", i, gotOwners[i], want, gotOwners)
+				}
+			}
+			for _, p := range plainPaths {
+				if calls := fsys.callCount(p); calls != 0 {
+					t.Fatalf("directRootOwners called Realpath %d times on skipped non-target file %q", calls, p)
+				}
+			}
+		})
+	}
+}

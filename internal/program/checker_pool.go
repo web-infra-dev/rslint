@@ -17,27 +17,45 @@ import (
 )
 
 const (
-	defaultMaxCheckers             = 4
-	minTargetsPerChecker           = 16
-	largeGraphTargetsPerChecker    = 64
-	checkerGrainRampStartFiles     = 4_000
-	checkerGrainRampEndFiles       = 20_000
-	maxExplicitCheckers            = 256
-	syntaxTextWeightDivisor        = 100
-	checkerSyntaxWeightPerFileUnit = 2_000
-	checkerBaseMemoryBytes         = 32 << 20 // 32 MiB baseline per checker
-	checkerMemoryBytesPerGraphUnit = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
-	checkerDefaultMemoryBytes      = 8 << 30
-	checkerConstrainedMemoryBytes  = 4 << 30
+	defaultMaxCheckers               = 4
+	defaultMaxConcurrentPrograms     = 4
+	constrainedMaxConcurrentPrograms = 2
+	minTargetsPerChecker             = 16
+	largeGraphTargetsPerChecker      = 64
+	checkerGrainRampStartFiles       = 4_000
+	checkerGrainRampEndFiles         = 20_000
+	maxExplicitCheckers              = 256
+	syntaxTextWeightDivisor          = 100
+	checkerSyntaxWeightPerFileUnit   = 2_000
+	checkerBaseMemoryBytes           = 32 << 20 // 32 MiB baseline per checker
+	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
+	checkerDefaultMemoryBytes        = 8 << 30
+	checkerConstrainedMemoryBytes    = 4 << 30
 )
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
+// MaxConcurrentProgramsForResources returns the maximum number of resident
+// TypeScript Programs admitted concurrently for the given memory and CPU
+// limits, keeping checker-pool memory budgeting aligned with pipeline
+// Program admission.
+func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
+	cpuCap := max(1, gomaxprocs)
+	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes) {
+		return min(cpuCap, constrainedMaxConcurrentPrograms)
+	}
+	return min(cpuCap, defaultMaxConcurrentPrograms)
+}
+
 // MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once
-// across multiple checker-pool sizing decisions in the same load or build.
+// across multiple checker-pool sizing decisions in the same load or build,
+// and optionally shares the planned concurrent-Program count so N concurrent
+// Programs divide the process checker budget instead of each assuming the full
+// solo ceiling.
 type MemoryLimitCache struct {
-	once  sync.Once
-	limit sysmem.MemoryLimit
+	once               sync.Once
+	limit              sysmem.MemoryLimit
+	concurrentPrograms atomic.Int32
 }
 
 // Get returns the cached effective memory limit, probing at most once.
@@ -49,6 +67,24 @@ func (c *MemoryLimitCache) Get() sysmem.MemoryLimit {
 		c.limit = checkerPoolMemoryLimit()
 	})
 	return c.limit
+}
+
+// SetConcurrentPrograms records how many configured Programs may execute
+// concurrently under this cache so maxCheckersForMemory divides the process
+// checker budget across up to min(count, MaxConcurrentProgramsForResources).
+func (c *MemoryLimitCache) SetConcurrentPrograms(count int) {
+	if c == nil {
+		return
+	}
+	c.concurrentPrograms.Store(int32(max(1, count)))
+}
+
+// ConcurrentPrograms returns the recorded concurrent-Program hint (>= 1).
+func (c *MemoryLimitCache) ConcurrentPrograms() int {
+	if c == nil {
+		return 1
+	}
+	return max(1, int(c.concurrentPrograms.Load()))
 }
 
 // PlannedCheckerCount returns the checker-pool size for a TypeScript Program,
@@ -84,6 +120,7 @@ func PlannedCheckerCountWithMemoryCache(
 		0,
 		options,
 		runtime.GOMAXPROCS(0),
+		cache.ConcurrentPrograms(),
 		cache.Get,
 	)
 }
@@ -98,7 +135,30 @@ func PlannedCheckerCountForResources(
 	gomaxprocs int,
 	memLimit sysmem.MemoryLimit,
 ) int {
-	return plannedCheckerCount(
+	return PlannedCheckerCountForResourcesWithConcurrency(
+		singleThreaded,
+		targetCount,
+		fileCount,
+		options,
+		gomaxprocs,
+		memLimit,
+		1,
+	)
+}
+
+// PlannedCheckerCountForResourcesWithConcurrency returns the checker-pool size
+// using caller-supplied CPU, memory, and concurrent-Program ceilings without
+// probing host globals.
+func PlannedCheckerCountForResourcesWithConcurrency(
+	singleThreaded bool,
+	targetCount int,
+	fileCount int,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	memLimit sysmem.MemoryLimit,
+	concurrentPrograms int,
+) int {
+	return plannedCheckerCountLazy(
 		singleThreaded,
 		targetCount,
 		0,
@@ -106,7 +166,8 @@ func PlannedCheckerCountForResources(
 		0,
 		options,
 		gomaxprocs,
-		memLimit,
+		concurrentPrograms,
+		func() sysmem.MemoryLimit { return memLimit },
 	)
 }
 
@@ -128,6 +189,7 @@ func plannedCheckerCount(
 		graphWeight,
 		options,
 		gomaxprocs,
+		1,
 		func() sysmem.MemoryLimit { return memLimit },
 	)
 }
@@ -140,6 +202,7 @@ func plannedCheckerCountLazy(
 	graphWeight int64,
 	options *core.CompilerOptions,
 	gomaxprocs int,
+	concurrentPrograms int,
 	resolveMemLimit func() sysmem.MemoryLimit,
 ) int {
 	if singleThreaded {
@@ -179,11 +242,15 @@ func plannedCheckerCountLazy(
 	} else {
 		memLimit = checkerPoolMemoryLimit()
 	}
-	memCap := maxCheckersForMemory(memLimit, effectiveGraphUnits)
+	activePrograms := 1
+	if concurrentPrograms > 1 {
+		activePrograms = min(concurrentPrograms, MaxConcurrentProgramsForResources(memLimit, cpuCap))
+	}
+	memCap := maxCheckersForMemory(memLimit, effectiveGraphUnits, activePrograms)
 	return max(1, min(wanted, maxWithoutMem, memCap))
 }
 
-func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64) int {
+func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
 	var memBytes uint64
 	switch {
 	case limit.UnresolvedConstraint:
@@ -198,7 +265,7 @@ func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64) i
 	}
 	units := uint64(max(int64(1), effectiveGraphUnits))
 	perCheckerBytes := uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
-	checkerBudget := memBytes / 4
+	checkerBudget := memBytes / 4 / uint64(max(1, concurrentPrograms))
 	return max(1, int(min(uint64(defaultMaxCheckers), checkerBudget/perCheckerBytes)))
 }
 
@@ -268,6 +335,7 @@ func NewRightSizedCheckerPoolFactoryWithMemoryCache(
 			graphWeight,
 			opts,
 			gomaxprocs,
+			memCache.ConcurrentPrograms(),
 			memCache.Get,
 		)
 		pool := newReclaimableCheckerPool(raw, count, transferred, allowShrink, memCache)
@@ -345,6 +413,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 			graphWeight,
 			opts,
 			gomaxprocs,
+			memCache.ConcurrentPrograms(),
 			memCache.Get,
 		)
 		pool := newReclaimableCheckerPool(raw, count, nil, allowShrink, memCache)
@@ -358,9 +427,10 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 }
 
 type checkerSlot struct {
-	checker *checker.Checker
-	mu      sync.Mutex
-	unlock  func()
+	checker        *checker.Checker
+	retiredGlobals []*ast.Diagnostic
+	mu             sync.Mutex
+	unlock         func()
 }
 
 type checkerPoolView struct {
@@ -374,18 +444,19 @@ type checkerPoolView struct {
 // selected lint targets, grouped program-wide diagnostic dispatch, and optional
 // post-native ShrinkToAnchor reclamation.
 type reclaimableCheckerPool struct {
-	program         *compiler.Program
-	initMu          sync.Mutex
-	configuredCount int
-	fullProgram     bool
-	allowShrink     bool
-	minDemand       int
-	minDemandWeight int64
-	graphWeight     int64
-	hasGraphWeight  bool
-	memCache        *MemoryLimitCache
-	targetPaths     []string
-	view            atomic.Pointer[checkerPoolView]
+	program            *compiler.Program
+	initMu             sync.Mutex
+	configuredCount    int
+	fullProgram        bool
+	allowShrink        bool
+	reclaimOnShardDone atomic.Bool
+	minDemand          int
+	minDemandWeight    int64
+	graphWeight        int64
+	hasGraphWeight     bool
+	memCache           *MemoryLimitCache
+	targetPaths        []string
+	view               atomic.Pointer[checkerPoolView]
 }
 
 var _ compiler.CheckerPool = (*reclaimableCheckerPool)(nil)
@@ -443,6 +514,7 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 		p.graphWeight,
 		opts,
 		gomaxprocs,
+		p.memCache.ConcurrentPrograms(),
 		p.memCache.Get,
 	))
 	p.targetPaths = slices.Clone(targetPaths)
@@ -475,7 +547,57 @@ func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceF
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
+			if slot.checker == nil {
+				slot.checker, _ = checker.NewChecker(p.program, nil)
+			}
 			return slot.checker, slot.unlock
+		}
+		slot.mu.Unlock()
+	}
+}
+
+// EnableNativeShardReclamation opts a reclaimable pool (allowShrink == true)
+// into releasing each completed native lint shard's checker as soon as that
+// shard finishes its final file on pure-native one-shot runs.
+func (p *reclaimableCheckerPool) EnableNativeShardReclamation() {
+	if p.allowShrink {
+		p.reclaimOnShardDone.Store(true)
+	}
+}
+
+// ReclaimShardChecker drops the checker associated with file when native shard
+// reclamation is enabled, retiring its global diagnostics so completed shard
+// checker heaps become immediately GC-eligible while slower shards or sibling
+// Programs still run. Any later GetChecker borrow on the same slot
+// transparently materializes a fresh checker under slot.mu.
+func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
+	if !p.allowShrink || !p.reclaimOnShardDone.Load() {
+		return
+	}
+	for {
+		v := p.view.Load()
+		if v == nil || len(v.slots) == 0 {
+			return
+		}
+		idx := 0
+		if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
+			if mapped, ok := v.fileAssociations[file]; ok && mapped >= 0 && mapped < len(v.slots) {
+				idx = mapped
+			}
+		}
+		slot := v.slots[idx]
+		slot.mu.Lock()
+		if p.view.Load() == v {
+			if slot.checker != nil {
+				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
+					slot.retiredGlobals = compiler.SortAndDeduplicateDiagnostics(
+						append(slot.retiredGlobals, globals...),
+					)
+				}
+				slot.checker = nil
+			}
+			slot.mu.Unlock()
+			return
 		}
 		slot.mu.Unlock()
 	}
@@ -496,10 +618,19 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 			}
 			continue
 		}
-		perChecker := make([][]*ast.Diagnostic, len(v.slots)+1)
-		perChecker[0] = v.retiredGlobals
-		for i, slot := range v.slots {
-			perChecker[i+1] = slot.checker.GetGlobalDiagnostics()
+		perChecker := make([][]*ast.Diagnostic, 0, len(v.slots)*2+1)
+		if len(v.retiredGlobals) > 0 {
+			perChecker = append(perChecker, v.retiredGlobals)
+		}
+		for _, slot := range v.slots {
+			if len(slot.retiredGlobals) > 0 {
+				perChecker = append(perChecker, slot.retiredGlobals)
+			}
+			if slot.checker != nil {
+				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
+					perChecker = append(perChecker, globals)
+				}
+			}
 		}
 		for i := len(v.slots) - 1; i >= 0; i-- {
 			v.slots[i].mu.Unlock()
@@ -621,7 +752,12 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	retired := slices.Clone(v.retiredGlobals)
 	for i, slot := range v.slots {
 		if i != anchorIdx {
-			retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
+			if len(slot.retiredGlobals) > 0 {
+				retired = append(retired, slot.retiredGlobals...)
+			}
+			if slot.checker != nil {
+				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
+			}
 		}
 	}
 	if len(retired) > 0 {

@@ -80,7 +80,7 @@ func newTargetedProjectBuildQueue(execution *targetedProjectExecution) *targeted
 		enqueued:  make([]bool, len(execution.plan.specs)),
 		errs:      make([]error, len(execution.plan.specs)),
 	}
-	workerCount := min(runtime.GOMAXPROCS(0), len(execution.plan.specs))
+	workerCount := min(runtime.GOMAXPROCS(0), maxConcurrentProjectProgramBuilds, len(execution.plan.specs))
 	queue.parallel = !execution.singleThreaded && workerCount > 1
 	queue.workersN = workerCount
 	return queue
@@ -551,6 +551,9 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
 	if useRightSizedPools && len(set.programs) > 0 {
+		if !singleThreaded && len(set.programs) > 1 && execution.memCache != nil {
+			execution.memCache.SetConcurrentPrograms(len(set.programs))
+		}
 		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
 	}
 	if fallback == nil && s != nil && s.reuseState != nil &&

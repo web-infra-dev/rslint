@@ -110,16 +110,17 @@ func exactProgramSourceFile(program *compiler.Program, targetPath string) *ast.S
 // consulting the filesystem, and unknown source paths are resolved at most once
 // across all Programs in the pass.
 type programFileIndex struct {
-	programs              []*compiler.Program
-	targets               []target.File
-	fsys                  vfs.FS
-	singleThreaded        bool
-	initialized           bool
-	builtByProgram        []bool
-	sourcesByProgram      []map[string]*ast.SourceFile
-	targetCanonicalIDs    map[string]struct{}
-	canonicalBySourcePath map[string]string
-	directoryIdentities   map[string]programDirectoryIdentity
+	programs               []*compiler.Program
+	targets                []target.File
+	fsys                   vfs.FS
+	singleThreaded         bool
+	initialized            bool
+	builtByProgram         []bool
+	sourcesByProgram       []map[string]*ast.SourceFile
+	targetCanonicalIDs     map[string]struct{}
+	targetCanonicalDirKeys map[string]struct{}
+	canonicalBySourcePath  map[string]string
+	directoryIdentities    map[string]programDirectoryIdentity
 }
 
 func newProgramFileIndex(
@@ -150,6 +151,17 @@ func (index *programFileIndex) initialize() {
 		index.canonicalBySourcePath,
 		index.targetCanonicalIDs,
 	)
+	if index.fsys != nil {
+		cs := index.fsys.CaseSensitivity()
+		index.targetCanonicalDirKeys = make(map[string]struct{}, len(index.targetCanonicalIDs))
+		for _, target := range index.targets {
+			if target.CanonicalPath == "" {
+				continue
+			}
+			dir := tspath.GetDirectoryPath(tspath.NormalizePath(target.CanonicalPath))
+			index.targetCanonicalDirKeys[cs.Canonicalize(exactPathID(dir))] = struct{}{}
+		}
+	}
 	index.targets = nil
 }
 
@@ -179,9 +191,10 @@ type programSourceMembership struct {
 const linearRegularFileScanLimit = 8
 
 type programDirectoryIdentity struct {
-	canonicalPath string
-	entries       vfs.Entries
-	regularFiles  map[string]string
+	canonicalPath    string
+	entries          vfs.Entries
+	regularFiles     map[string]string
+	skipNonTargetDir bool
 }
 
 func newProgramDirectoryIdentity(canonicalPath string, entries vfs.Entries, cs tspath.CaseSensitivity) programDirectoryIdentity {
@@ -308,6 +321,21 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 			continue
 		}
 		if cached {
+			if directory.skipNonTargetDir {
+				for _, sourceIndex := range sourceIndexes {
+					if _, regular := directory.regularFileName(
+						tspath.GetBaseFileName(sourcePaths[sourceIndex]),
+						cs,
+					); regular {
+						continue
+					}
+					idx := sourceIndex
+					work.Queue(func() {
+						canonicalIDs[idx] = canonicalPathID(sourcePaths[idx], index.fsys)
+					})
+				}
+				continue
+			}
 			for _, sourceIndex := range sourceIndexes {
 				queueSource(sourceIndex, directory)
 			}
@@ -318,11 +346,38 @@ func (index *programFileIndex) canonicalSourcePathIDs(sourcePaths []string) []st
 				if rootedDir, ok := tspath.TryRootedPathFromAbsolute(directoryPath); ok {
 					entries = index.fsys.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
 				}
+				canonicalPath := authoritativePath(directoryPath, index.fsys)
 				directory = newProgramDirectoryIdentity(
-					authoritativePath(directoryPath, index.fsys),
+					canonicalPath,
 					entries,
 					cs,
 				)
+				if index.targetCanonicalDirKeys != nil &&
+					entries.Symlinks != nil && len(entries.Symlinks) == 0 && len(entries.Files) > 0 &&
+					exactPathID(canonicalPath) == directoryID {
+					if _, hasTargetDir := index.targetCanonicalDirKeys[cs.Canonicalize(directoryID)]; !hasTargetDir {
+						directory.skipNonTargetDir = true
+						pendingIdentities[directoryIndex] = directory
+						hasPendingIdentity[directoryIndex] = true
+						// Every entry proved regular by GetAccessibleEntries has
+						// canonical parent directory == directoryPath, which holds
+						// no unmatched target; skip per-file path combination and
+						// worker queuing while keeping fallback for unlisted entries.
+						for _, sourceIndex := range sourceIndexes {
+							if _, regular := directory.regularFileName(
+								tspath.GetBaseFileName(sourcePaths[sourceIndex]),
+								cs,
+							); regular {
+								continue
+							}
+							idx := sourceIndex
+							work.Queue(func() {
+								canonicalIDs[idx] = canonicalPathID(sourcePaths[idx], index.fsys)
+							})
+						}
+						return
+					}
+				}
 				pendingIdentities[directoryIndex] = directory
 				hasPendingIdentity[directoryIndex] = true
 				// Queue per-file work before the directory task returns. A
@@ -717,15 +772,14 @@ func (c *batchResolverCache) release() {
 
 func (s *Session) rootBatchCompilerHost(
 	cwd string,
-	cacheSnapshots bool,
+	cacheBatchSnapshots bool,
 	cacheASTs bool,
 ) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
 	g := s.refreshSnapshots()
 	host := s.context.compilerHostForGeneration(g, cwd)
-	switch {
-	case cacheASTs:
+	if cacheASTs {
 		host = hostfs.WithCompilerCaches(host, s.context.parseCache, g.sources)
-	case cacheSnapshots:
+	} else if cacheBatchSnapshots {
 		host = hostfs.WithSourceSnapshots(host, g.sources)
 	}
 	return g, host, g.resolverVersion(), g.tracksWrites()
@@ -737,6 +791,17 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
+	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, true, false)
+}
+
+func (s *Session) appendRootProgramsWithOptions(
+	binding *LoadResult,
+	groups [][]target.File,
+	currentDirectory string,
+	singleThreaded bool,
+	cacheBatchSnapshots bool,
+	lazyModuleResolution bool,
+) error {
 	cacheASTs := s.reuseASTsEnabled()
 	// Keep each case-collision group's resolver isolated so case-folded package
 	// scopes cannot leak between groups partitioned by groupUnboundTargets.
@@ -744,7 +809,7 @@ func (s *Session) appendRootPrograms(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, cacheBatchSnapshots, cacheASTs, lazyModuleResolution); err != nil {
 			return err
 		}
 	}
@@ -752,17 +817,11 @@ func (s *Session) appendRootPrograms(
 }
 
 // appendSortedRootGroup constructs one source-only root Program from an already
-// sorted, case-collision-free slice of targets. Reusable Sessions, coherent root
-// groups, and mixed plans set cacheSnapshots so configured projects and root
-// loads share one immutable source-text snapshot per file without retaining
-// bound ASTs. On OneShot purely source-only streamed plans, cacheSnapshots is
-// false: without RequiresCrossFileAST rules (universe == nil), each batch
-// releases both ASTs and raw source text upon completion while sharing one
-// AST-free module resolver (package.json and module resolution caches) across
-// sibling batches; with RequiresCrossFileAST rules, universe shares one
-// coherent raw-text snapshot (released once the final batch completes)
-// alongside complete root membership, module resolution, and AST-free
-// cross-file caches while completed batches reclaim their parsed+bound ASTs.
+// sorted, case-collision-free slice of targets. When cacheBatchSnapshots is
+// true (reusable Sessions or mixed plans with configured projects), raw source
+// bytes are shared through g.sources without retaining bound ASTs; on OneShot
+// purely source-only streamed plans, cacheBatchSnapshots is false so completed
+// batches release raw source text along with their ASTs.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
@@ -771,7 +830,8 @@ func (s *Session) appendSortedRootGroup(
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheSnapshots bool,
+	cacheBatchSnapshots bool,
+	lazyModuleResolution bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
 		binding,
@@ -781,8 +841,9 @@ func (s *Session) appendSortedRootGroup(
 		knownRootPaths,
 		currentDirectory,
 		singleThreaded,
-		cacheSnapshots,
+		cacheBatchSnapshots,
 		false,
+		lazyModuleResolution,
 	)
 }
 
@@ -794,8 +855,9 @@ func (s *Session) appendSortedRootGroupWithCache(
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	cacheSnapshots bool,
+	cacheBatchSnapshots bool,
 	cacheASTs bool,
+	lazyModuleResolution bool,
 ) error {
 	rootFileNames := make([]string, len(group))
 	for index, target := range group {
@@ -807,26 +869,29 @@ func (s *Session) appendSortedRootGroupWithCache(
 	var versionBefore batchResolverVersion
 	var tracksWrites bool
 	if universe == nil || cacheASTs {
-		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, cacheSnapshots, cacheASTs)
+		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, cacheBatchSnapshots, cacheASTs)
 	}
 	var sharedResolver *lintprogram.SharedResolver
 	if universe == nil && sharedResolvers != nil && tracksWrites && !versionBefore.writeInFlight() &&
 		!gen.hasCaseInsensitiveOverlayManifest(hostfs.VFSCaseSensitivity(gen.fs())) {
 		sharedResolver = sharedResolvers.get(host, options, versionBefore)
 	}
-	// Resolve imports eagerly during batch construction so published Programs
-	// stay frozen after Load() returns. If a tracked Session.FS() write or
-	// InvalidateSourceSnapshots() overlaps construction, evict the shared
-	// resolver immediately so stale or mixed entries never leak into sibling
-	// batches; callers needing an immutable cross-file snapshot use RootUniverse.
+	// Resolve imports eagerly during batch construction by default so published
+	// Programs stay frozen after Load() returns unless the caller opted into
+	// LazyModuleResolution on an immutable filesystem view. If a tracked
+	// Session.FS() write or InvalidateSourceSnapshots() overlaps construction,
+	// evict the shared resolver immediately so stale or mixed entries never
+	// leak into sibling batches; callers needing an immutable cross-file
+	// snapshot use RootUniverse.
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   rootFileNames,
-		Host:            host,
-		CompilerOptions: options,
-		SingleThreaded:  singleThreaded,
-		Universe:        universe,
-		SharedResolver:  sharedResolver,
-		KnownRootPaths:  knownRootPaths,
+		RootFileNames:        rootFileNames,
+		Host:                 host,
+		CompilerOptions:      options,
+		SingleThreaded:       singleThreaded,
+		Universe:             universe,
+		SharedResolver:       sharedResolver,
+		KnownRootPaths:       knownRootPaths,
+		LazyModuleResolution: lazyModuleResolution,
 	})
 	if sharedResolver != nil {
 		afterGen := s.refreshSnapshots()
@@ -874,7 +939,7 @@ func (s *Session) LoadCLI(
 			// backend shares source snapshots, not bound compiler AST objects.
 			s.retainCompilerPrograms(binding.compilerPrograms)
 		}
-		if err := s.appendRootPrograms(&binding, groups, currentDirectory, singleThreaded); err != nil {
+		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, true, set.lazyModuleResolution); err != nil {
 			return LoadResult{}, err
 		}
 		if s.reuseASTsEnabled() {

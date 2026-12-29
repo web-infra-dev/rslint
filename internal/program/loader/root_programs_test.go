@@ -3960,3 +3960,195 @@ func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
 		}
 	})
 }
+
+func TestPlanLoadsLazyModuleResolutionOptInVsDefaultImmutability(t *testing.T) {
+	const totalFiles = unboundRootBatchSize + 2
+	makeFixture := func(t *testing.T, crossFile bool) (string, target.Plan, map[target.File]rslintconfig.ProjectPolicy, []string) {
+		t.Helper()
+		dir := tspath.NormalizePath(t.TempDir())
+		files := make(map[string]string, totalFiles+4)
+		files["package.json"] = `{"name":"lazy-opt-in","version":"1.0.0","type":"module"}`
+		files["node_modules/lazy-pkg/package.json"] = `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`
+		files["node_modules/lazy-pkg/index.js"] = "export const v = 1;\n"
+		files["src/dep.js"] = "export const dep = 1;\n"
+		paths := make([]string, 0, totalFiles)
+		for i := range totalFiles {
+			rel := fmt.Sprintf("src/f_%03d.ts", i)
+			files[rel] = "import { v } from 'lazy-pkg';\nimport { dep } from './dep';\nexport const out = v + dep;\n"
+			paths = append(paths, tspath.ResolvePath(dir, rel))
+		}
+		writeProgramTestFiles(t, dir, files)
+		base := bundled.WrapFS(osvfs.FS())
+		targets := make([]target.File, len(paths))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for i, p := range paths {
+			tf := testLintTarget(base, dir, p)
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: crossFile}
+		}
+		return dir, target.Plan{Files: targets}, policies, paths
+	}
+
+	for _, crossFile := range []bool{false, true} {
+		label := "source_only"
+		if crossFile {
+			label = "root_universe"
+		}
+		t.Run("opt_in_defers_probes/"+label, func(t *testing.T) {
+			dir, plan, policies, paths := makeFixture(t, crossFile)
+			countingFS := &loaderProbeCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+			session := NewSession(countingFS)
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope:                ActiveOwners,
+				Targets:              plan,
+				Policies:             policies,
+				OneShot:              true,
+				LazyModuleResolution: true,
+				SingleThreaded:       true,
+			}, dir, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+			}
+
+			countingFS.reset()
+			res, err := loads[0].Load()
+			if err != nil || len(res.Programs) != 1 {
+				t.Fatalf("batch 0 Load: %v", err)
+			}
+			for _, probed := range countingFS.snapshot() {
+				if strings.Contains(probed, "node_modules/lazy-pkg") {
+					t.Fatalf("LazyModuleResolution=true eagerly probed %q during Load()", probed)
+				}
+			}
+			// First query resolves lazily and matches exact disk resolution.
+			prog := res.Programs[0]
+			sf := prog.GetSourceFile(paths[0])
+			if sf == nil || len(sf.Imports()) != 2 {
+				t.Fatalf("missing source file or imports for %q", paths[0])
+			}
+			resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+			want := bundled.WrapFS(osvfs.FS()).Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(dir, "node_modules/lazy-pkg/index.js"))).AsString()
+			if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != want {
+				t.Fatalf("lazy resolution = %+v, want %q", resolved, want)
+			}
+		})
+	}
+
+	// Default (LazyModuleResolution: false) keeps both OneShot and non-OneShot
+	// published Programs frozen across post-Load Session.FS().WriteFile mutations.
+	for _, oneShot := range []bool{false, true} {
+		t.Run(fmt.Sprintf("default_immutability/oneShot=%t", oneShot), func(t *testing.T) {
+			dir, plan, policies, paths := makeFixture(t, false)
+			session := NewSession(hostfs.NewCachedDiskFS())
+			loads, err := session.PlanLoads(ProjectBuildRequest{
+				Scope:          ActiveOwners,
+				Targets:        plan,
+				Policies:       policies,
+				OneShot:        oneShot,
+				SingleThreaded: true,
+			}, dir, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+			}
+			res, err := loads[0].Load()
+			if err != nil || len(res.Programs) != 1 {
+				t.Fatalf("batch 0 Load: %v", err)
+			}
+			depTS := tspath.ResolvePath(dir, "src/dep.ts")
+			if err := session.FS().WriteFile(tspath.RootedFilePathFromAbsolute(depTS), "export const dep = 2;\n"); err != nil {
+				t.Fatalf("Session.FS().WriteFile(dep.ts): %v", err)
+			}
+			prog := res.Programs[0]
+			sf := prog.GetSourceFile(paths[0])
+			resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[1])
+			want := tspath.ResolvePath(dir, "src/dep.js")
+			if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != want {
+				t.Fatalf("oneShot=%t post-Load resolution drifted to %+v, want load-time %q", oneShot, resolved, want)
+			}
+		})
+	}
+}
+
+func TestLazyModuleResolutionSingleBatchBuildProjectsAndLoadCLI(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	writeProgramTestFiles(t, dir, map[string]string{
+		"package.json":                        `{"name":"lazy-single-batch","version":"1.0.0","type":"module"}`,
+		"node_modules/lazy-pkg/package.json":  `{"name":"lazy-pkg","version":"1.0.0","main":"./index.js"}`,
+		"node_modules/lazy-pkg/index.js":      "export const v = 1;\n",
+		"src/a.ts":                            "import { v } from 'lazy-pkg';\nexport const out = v;\n",
+	})
+	base := bundled.WrapFS(osvfs.FS())
+	filePath := tspath.ResolvePath(dir, "src/a.ts")
+	tf := testLintTarget(base, dir, filePath)
+	plan := target.Plan{Files: []target.File{tf}}
+	policies := map[target.File]rslintconfig.ProjectPolicy{tf: {}}
+
+	t.Run("lazy_opt_in_defers_probes", func(t *testing.T) {
+		countingFS := &loaderProbeCountingFS{FS: base}
+		session := NewSession(countingFS)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:                ActiveOwners,
+			Targets:              plan,
+			Policies:             policies,
+			OneShot:              true,
+			LazyModuleResolution: true,
+			SingleThreaded:       true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+
+		countingFS.reset()
+		binding, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(binding.Programs) != 1 {
+			t.Fatalf("LoadCLI: programs=%d err=%v", len(binding.Programs), err)
+		}
+		for _, probed := range countingFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				t.Fatalf("LazyModuleResolution=true eagerly probed %q during LoadCLI", probed)
+			}
+		}
+
+		prog := binding.Programs[0]
+		sf := prog.GetSourceFile(filePath)
+		if sf == nil || len(sf.Imports()) != 1 {
+			t.Fatalf("missing source file or import for %q", filePath)
+		}
+		resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+		want := base.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(dir, "node_modules/lazy-pkg/index.js"))).AsString()
+		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != want {
+			t.Fatalf("lazy resolution = %+v, want %q", resolved, want)
+		}
+	})
+
+	t.Run("default_stays_eager", func(t *testing.T) {
+		countingFS := &loaderProbeCountingFS{FS: base}
+		session := NewSession(countingFS)
+		set, err := session.BuildProjects(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		})
+		if err != nil {
+			t.Fatalf("BuildProjects: %v", err)
+		}
+
+		countingFS.reset()
+		binding, err := session.LoadCLI(set, plan, dir, true)
+		if err != nil || len(binding.Programs) != 1 {
+			t.Fatalf("LoadCLI: programs=%d err=%v", len(binding.Programs), err)
+		}
+		sawProbe := false
+		for _, probed := range countingFS.snapshot() {
+			if strings.Contains(probed, "node_modules/lazy-pkg") {
+				sawProbe = true
+				break
+			}
+		}
+		if !sawProbe {
+			t.Fatal("default LazyModuleResolution=false did not eagerly resolve lazy-pkg during LoadCLI")
+		}
+	})
+}

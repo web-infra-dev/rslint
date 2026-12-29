@@ -128,6 +128,8 @@ type typeBackend interface {
 	configuredCheckerCount() int
 	configureReclaimableTargets(targetCount int, targetPaths []string)
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
+	enableNativeShardReclamation()
+	reclaimNativeShardChecker(file *ast.SourceFile)
 }
 
 type compilerBackend struct {
@@ -512,6 +514,23 @@ func (p *Program) ShrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	}
 }
 
+// EnableNativeShardReclamation opts a reclaimable one-shot checker pool into
+// dropping each native lint shard's checker as soon as that shard finishes its
+// final file on pure-native observations.
+func (p *Program) EnableNativeShardReclamation() {
+	if p.IsValid() && p.types != nil {
+		p.types.enableNativeShardReclamation()
+	}
+}
+
+// ReclaimNativeShardChecker drops the checker associated with file when native
+// shard reclamation is enabled on p's reclaimable checker pool.
+func (p *Program) ReclaimNativeShardChecker(file *ast.SourceFile) {
+	if p.IsValid() && p.types != nil {
+		p.types.reclaimNativeShardChecker(file)
+	}
+}
+
 // NoEmitDiagnostics returns program-wide type diagnostics when this source
 // generation supports them. An unavailable capability produces no diagnostics.
 // The first complete (non-canceled) result is cached for this immutable
@@ -647,6 +666,32 @@ func (p *Program) NonDefaultLibrarySourceFileCount() int {
 	}
 	p.cache.nonDefaultLibCount.Store(int32(count + 1))
 	return count
+}
+
+// NonDefaultLibrarySourceFiles returns all non-default-library source files in
+// p (both first-party files and external/imported .d.ts files) in stable
+// SourceFiles order so admission tracks shared ASTs across Programs while
+// pricing each Program's complete non-default-library graph consistently with
+// NonDefaultLibrarySourceFileCount.
+func (p *Program) NonDefaultLibrarySourceFiles() []*ast.SourceFile {
+	if !p.IsValid() {
+		return nil
+	}
+	all := p.source.sourceFiles()
+	if len(all) == 0 {
+		return nil
+	}
+	out := make([]*ast.SourceFile, 0, len(all))
+	for _, sf := range all {
+		if sf == nil || p.isOwnedSourceFileDefaultLibrary(sf) {
+			continue
+		}
+		out = append(out, sf)
+	}
+	if p.cache.nonDefaultLibCount.Load() == 0 {
+		p.cache.nonDefaultLibCount.Store(int32(len(out) + 1))
+	}
+	return out
 }
 
 // FirstPartySourceFiles returns all non-default-library, non-external-library
@@ -1139,6 +1184,16 @@ func (b *compilerBackend) configuredCheckerCount() int {
 func (b *compilerBackend) shrinkCheckersAfterNative(anchor *ast.SourceFile) {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
 		pool.ShrinkToAnchor(anchor)
+	}
+}
+func (b *compilerBackend) enableNativeShardReclamation() {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		pool.EnableNativeShardReclamation()
+	}
+}
+func (b *compilerBackend) reclaimNativeShardChecker(file *ast.SourceFile) {
+	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+		pool.ReclaimShardChecker(file)
 	}
 }
 

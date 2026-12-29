@@ -5256,3 +5256,264 @@ func (p *countingExternalGlobalPool) GetChecker(_ context.Context, _ *ast.Source
 func (p *countingExternalGlobalPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 	return slices.Clone(p.extra)
 }
+
+func TestNonDefaultLibrarySourceFilesIncludesExternalDTSAndExcludesBundledLibs(t *testing.T) {
+	const root = "/non-default-lib-sources"
+	files := map[string]string{
+		tspath.ResolvePath(root, "tsconfig.json"):                     `{"compilerOptions":{"lib":["es2022"],"module":"ESNext","moduleResolution":"Bundler"},"files":["index.ts","local.ts"]}`,
+		tspath.ResolvePath(root, "index.ts"):                          `import { a } from "ext-pkg/a"; import { b } from "ext-pkg/b"; import { local } from "./local"; export const v = a + b + local;`,
+		tspath.ResolvePath(root, "local.ts"):                          `export const local = 1;`,
+		tspath.ResolvePath(root, "node_modules/ext-pkg/package.json"): `{"name":"ext-pkg","version":"1.0.0"}`,
+		tspath.ResolvePath(root, "node_modules/ext-pkg/a.d.ts"):       `export declare const a: number;`,
+		tspath.ResolvePath(root, "node_modules/ext-pkg/b.d.ts"):       `export declare const b: number;`,
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	raw, err := hostfs.CreateProgram(false, fsys, root, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	if len(prog.SourceFiles()) <= 4 {
+		t.Fatalf("expected bundled lib.*.d.ts files in SourceFiles, got %d", len(prog.SourceFiles()))
+	}
+	if got := len(prog.FirstPartySourceFiles()); got != 2 {
+		t.Fatalf("len(FirstPartySourceFiles) = %d, want 2", got)
+	}
+	nonDefault := prog.NonDefaultLibrarySourceFiles()
+	if len(nonDefault) != 4 {
+		t.Fatalf("len(NonDefaultLibrarySourceFiles) = %d, want 4 (2 first-party + 2 node_modules .d.ts)", len(nonDefault))
+	}
+	if got := prog.NonDefaultLibrarySourceFileCount(); got != 4 {
+		t.Fatalf("NonDefaultLibrarySourceFileCount = %d, want 4", got)
+	}
+	for _, sf := range nonDefault {
+		if prog.IsSourceFileDefaultLibrary(sf) {
+			t.Fatalf("NonDefaultLibrarySourceFiles included default library %q", sf.FileName())
+		}
+	}
+}
+
+func TestReclaimableCheckerPoolNativeShardReclamationAndConcurrentRecovery(t *testing.T) {
+	const root = "/native-shard-reclamation"
+	files := make(map[string]string, 64)
+	names := make([]string, 0, 64)
+	for i := range 64 {
+		p := tspath.ResolvePath(root, fmt.Sprintf("m_%02d.ts", i))
+		names = append(names, p)
+		files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+
+	// allowShrink=false keeps ReclaimNativeShardChecker a strict no-op.
+	noShrinkRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false, cfg, host, false,
+		lintprogram.NewRightSizedCheckerPoolFactory(len(names), names, false),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram(allowShrink=false): %v", err)
+	}
+	noShrinkProg := lintprogram.NewFromCompiler(noShrinkRaw)
+	noShrinkProg.EnableNativeShardReclamation()
+	ctx := t.Context()
+	sf0 := noShrinkProg.GetSourceFile(names[0])
+	cBefore, releaseBefore := noShrinkProg.TypeCheckerForFileExclusive(ctx, sf0)
+	releaseBefore()
+	noShrinkProg.ReclaimNativeShardChecker(sf0)
+	cAfter, releaseAfter := noShrinkProg.TypeCheckerForFileExclusive(ctx, sf0)
+	releaseAfter()
+	if cAfter != cBefore {
+		t.Fatal("allowShrink=false pool reclaimed checker despite shrinking disabled")
+	}
+
+	// allowShrink=true with EnableNativeShardReclamation reclaims only the
+	// finished shard's checker while sibling shards remain live, and any
+	// subsequent borrow transparently recreates a checker under -race.
+	shrinkRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false, cfg, host, false,
+		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram(allowShrink=true): %v", err)
+	}
+	shrinkProg := lintprogram.NewFromCompiler(shrinkRaw)
+	shrinkProg.EnableNativeShardReclamation()
+
+	byChecker := make(map[*checker.Checker]*ast.SourceFile, 4)
+	for _, name := range names {
+		sf := shrinkProg.GetSourceFile(name)
+		c, rel := shrinkProg.TypeCheckerForFileExclusive(ctx, sf)
+		if _, exists := byChecker[c]; !exists {
+			byChecker[c] = sf
+		}
+		rel()
+		if len(byChecker) == 4 {
+			break
+		}
+	}
+	if len(byChecker) != 4 {
+		t.Fatalf("expected 4 distinct checker shards, got %d", len(byChecker))
+	}
+
+	var firstSF *ast.SourceFile
+	var firstWeak weak.Pointer[checker.Checker]
+	siblingWeakRefs := make([]weak.Pointer[checker.Checker], 0, 3)
+	for c, sf := range byChecker {
+		if firstSF == nil {
+			firstSF = sf
+			firstWeak = weak.Make(c)
+		} else {
+			siblingWeakRefs = append(siblingWeakRefs, weak.Make(c))
+		}
+	}
+	clear(byChecker)
+
+	shrinkProg.ReclaimNativeShardChecker(firstSF)
+	deadline := time.Now().Add(5 * time.Second)
+	for firstWeak.Value() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("reclaimed shard checker remained reachable after ReclaimNativeShardChecker + GC")
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+	for i, wp := range siblingWeakRefs {
+		if wp.Value() == nil {
+			t.Fatalf("sibling shard %d checker was unexpectedly reclaimed", i)
+		}
+	}
+
+	// Concurrent borrow + reclaim + global diagnostics under -race must stay safe.
+	sources := shrinkProg.SourceFiles()
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for iter := range 16 {
+				sf := sources[(w*5+iter)%len(sources)]
+				c, rel := shrinkProg.TypeCheckerForFileExclusive(ctx, sf)
+				if c == nil {
+					t.Errorf("GetChecker returned nil after reclamation")
+					rel()
+					return
+				}
+				if len(sf.Statements.Nodes) > 0 {
+					_ = c.GetTypeAtLocation(sf.Statements.Nodes[0])
+				}
+				rel()
+				if iter%4 == 0 {
+					shrinkProg.ReclaimNativeShardChecker(sf)
+				}
+				_ = shrinkProg.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestGlobalDiagnosticsPreservedAcrossNativeShardReclamation(t *testing.T) {
+	const root = "/reclaim-global-diags"
+	const fileCount = 64
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		files[p] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		names = append(names, p)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+	ctx := t.Context()
+
+	raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		false, cfg, host, false,
+		lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+	)
+	if err != nil {
+		t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+	}
+	prog := lintprogram.NewFromCompiler(raw)
+	prog.EnableNativeShardReclamation()
+
+	countTS2318 := func(diags []*ast.Diagnostic) int {
+		count := 0
+		for _, d := range diags {
+			if d != nil && d.Code() == 2318 {
+				count++
+			}
+		}
+		return count
+	}
+
+	before := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+	if got := countTS2318(before); got != 10 {
+		t.Fatalf("before lint TS2318 count = %d, want 10 (total=%d)", got, len(before))
+	}
+
+	byChecker := make(map[*checker.Checker]*ast.SourceFile, 4)
+	for _, name := range names {
+		sf := prog.GetSourceFile(name)
+		c, rel := prog.TypeCheckerForFileExclusive(ctx, sf)
+		if _, exists := byChecker[c]; !exists {
+			byChecker[c] = sf
+		}
+		rel()
+		if len(byChecker) == 4 {
+			break
+		}
+	}
+	if len(byChecker) != 4 {
+		t.Fatalf("expected 4 distinct checker shards, got %d", len(byChecker))
+	}
+
+	shardFiles := make([]*ast.SourceFile, 0, len(byChecker))
+	weakRefs := make([]weak.Pointer[checker.Checker], 0, len(byChecker))
+	for c, sf := range byChecker {
+		shardFiles = append(shardFiles, sf)
+		weakRefs = append(weakRefs, weak.Make(c))
+	}
+	clear(byChecker)
+
+	for _, sf := range shardFiles {
+		prog.ReclaimNativeShardChecker(sf)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		alive := 0
+		for _, wp := range weakRefs {
+			if wp.Value() != nil {
+				alive++
+			}
+		}
+		if alive == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d reclaimed shard checkers remained reachable after GC", alive)
+		}
+		runtime.GC()
+		runtime.Gosched()
+	}
+
+	afterReclaim := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+	if got := countTS2318(afterReclaim); got != 10 {
+		t.Fatalf("immediately after native shard reclamation TS2318 count = %d, want 10 (total=%d)", got, len(afterReclaim))
+	}
+
+	// Another checker checkout on a reclaimed slot must still return all 10 TS2318 diagnostics.
+	c, rel := prog.TypeCheckerForFileExclusive(ctx, shardFiles[0])
+	if c == nil {
+		rel()
+		t.Fatal("expected non-nil checker on post-reclamation checkout")
+	}
+	rel()
+
+	afterCheckout := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+	if got := countTS2318(afterCheckout); got != 10 {
+		t.Fatalf("after post-reclamation checkout TS2318 count = %d, want 10 (total=%d)", got, len(afterCheckout))
+	}
+}
