@@ -328,6 +328,8 @@ type T5b = import("pkg", { with: { type: "" as typeof AttrAsType } }).AttrAsQual
 type T5c = import("pkg", { with: { type: ("" satisfies typeof AttrSatType)! } }).AttrSatQual;
 type T5d = import("pkg", { with: { type: attrCall<typeof AttrCallType>() } }).AttrCallQual;
 type T5e = import("pkg", { with: { type: AttrCondFlag ? AttrCondThen : AttrNullishLeft ?? AttrNullishRight } }).AttrCondQual;
+type T5f = import("pkg", { with: { type: (() => { return attrIife<typeof AttrIifeType>(); })() } }).AttrIifeQual;
+type T5g = import("outer", { with: { type: "" as import("inner").NestedAttrQ<typeof NestedAttrArg> } }).NestedOuterQ;
 type T6 = import("pkg").Box<TypeArgDirect>;
 type T6b = import("pkg").X<{ x: typeof TypeArgProp }>;
 type T6c = import("pkg").X<typeof TypeArgQuery>;
@@ -382,6 +384,12 @@ function fn(param: NormalParamType<NestedParamArg>) {
 		{name: "AttrNullishLeft", want: true},
 		{name: "AttrNullishRight", want: true},
 		{name: "AttrCondQual", want: true},
+		{name: "attrIife", want: true},
+		{name: "AttrIifeType", want: true},
+		{name: "AttrIifeQual", want: true},
+		{name: "NestedAttrQ", want: true},
+		{name: "NestedAttrArg", want: true},
+		{name: "NestedOuterQ", want: true},
 		{name: "OuterQ", want: true},
 		{name: "InnerQ", want: true},
 		// Type arguments of ImportType remain ordinary references.
@@ -401,9 +409,98 @@ function fn(param: NormalParamType<NestedParamArg>) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := IsImportTypeSyntax(findIdent(tc.name)); got != tc.want {
+			ident := findIdent(tc.name)
+			if got := IsImportTypeSyntax(ident); got != tc.want {
 				t.Errorf("IsImportTypeSyntax(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+			if got := IsImportTypeSyntaxInFile(sourceFile, ident); got != tc.want {
+				t.Errorf("IsImportTypeSyntaxInFile(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+			if got := IsImportTypeSyntaxInFile(nil, ident); got != tc.want {
+				t.Errorf("IsImportTypeSyntaxInFile(nil, %q) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
 	}
+
+	t.Run("JSDoc import type parity in JS and TS files", func(t *testing.T) {
+		t.Parallel()
+		const jsCode = "/** @type {import(\"pkg\").JsDocQual<JsDocArg>} */\nconst jsVal = 1;\n"
+		jsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jsdoc_import_type.js",
+			PathKey:  "/jsdoc_import_type.js",
+		}, jsCode, core.ScriptKindJS)
+
+		var foundQual, foundArg, foundVal bool
+		VisitDescendants(jsFile.AsNode(), func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier {
+				switch node.AsIdentifier().Text {
+				case "JsDocQual":
+					foundQual = true
+					if !IsImportTypeSyntax(node) || !IsImportTypeSyntaxInFile(jsFile, node) {
+						t.Error("expected reparsed JSDoc ImportType qualifier to return true")
+					}
+				case "JsDocArg":
+					foundArg = true
+					if IsImportTypeSyntax(node) || IsImportTypeSyntaxInFile(jsFile, node) {
+						t.Error("expected reparsed JSDoc ImportType type argument to return false")
+					}
+				case "jsVal":
+					foundVal = true
+					if IsImportTypeSyntax(node) || IsImportTypeSyntaxInFile(jsFile, node) {
+						t.Error("expected executable identifier outside JSDoc ImportType to return false")
+					}
+				}
+			}
+			return true
+		})
+		if !foundQual || !foundArg || !foundVal {
+			t.Fatalf("missing JSDoc nodes: qual=%v arg=%v val=%v", foundQual, foundArg, foundVal)
+		}
+
+		// Also check raw JSDoc nodes accessed via node.JSDoc(sf) in a TS file.
+		tsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jsdoc_import_type.ts",
+			PathKey:  "/jsdoc_import_type.ts",
+		}, jsCode, core.ScriptKindTS)
+		var sawRawQual, sawRawArg bool
+		for _, doc := range tsFile.Statements.Nodes[0].JSDoc(tsFile) {
+			VisitDescendants(doc, func(node *ast.Node) bool {
+				if node.Kind == ast.KindIdentifier {
+					switch node.AsIdentifier().Text {
+					case "JsDocQual":
+						sawRawQual = true
+						if !IsImportTypeSyntax(node) || !IsImportTypeSyntaxInFile(tsFile, node) {
+							t.Error("expected raw TS JSDoc ImportType qualifier to return true")
+						}
+					case "JsDocArg":
+						sawRawArg = true
+						if IsImportTypeSyntax(node) || IsImportTypeSyntaxInFile(tsFile, node) {
+							t.Error("expected raw TS JSDoc ImportType type argument to return false")
+						}
+					}
+				}
+				return true
+			})
+		}
+		if !sawRawQual || !sawRawArg {
+			t.Fatalf("missing raw TS JSDoc nodes: qual=%v arg=%v", sawRawQual, sawRawArg)
+		}
+	})
+
+	t.Run("dynamic import without ImportType caches empty spans", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/dynamic_only.ts",
+			PathKey:  "/dynamic_only.ts",
+		}, `const p = import("./mod"); const v = p;`, core.ScriptKindTS)
+		if spans := getImportTypeSpans(sf); len(spans) != 0 {
+			t.Fatalf("expected 0 ImportType spans for runtime import(), got %v", spans)
+		}
+		VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && IsImportTypeSyntaxInFile(sf, node) {
+				t.Errorf("unexpected true for %q in file without ImportType", node.AsIdentifier().Text)
+			}
+			return true
+		})
+	})
 }

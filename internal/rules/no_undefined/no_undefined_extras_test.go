@@ -1,6 +1,8 @@
 package no_undefined
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -101,6 +103,7 @@ func TestNoUndefinedExtras(t *testing.T) {
 			{Code: `type T = import("pkg", { with: { type: "" as typeof undefined } }).X;`},
 			{Code: `type T = import("pkg", { with: { type: attr<typeof undefined>() } }).X;`},
 			{Code: `type T = import("pkg", { with: { type: cond ? undefined : fallback ?? undefined } }).X;`},
+			{Code: `type T = import("pkg", { with: { type: (() => { return attr<typeof undefined>() })() } }).X;`},
 			// Locks in isInJSDocSyntax(): a JSDoc comment's synthetic AST
 			// subtree is invisible to this rule, matching upstream (which
 			// never sees JSDoc content as executable syntax at all).
@@ -499,6 +502,40 @@ func TestNoUndefinedExtras(t *testing.T) {
 			{
 				Code:   "declare const foo: any;\n({ undefined = 1 } = foo);",
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUndefined", Line: 2, Column: 4}},
+			},
+		},
+	)
+}
+
+func TestNoUndefinedLongOrChain(t *testing.T) {
+	const terms = 4000
+	var b strings.Builder
+	b.WriteString("declare const row: Record<string, unknown>;\nconst missing = ")
+	errs := make([]rule_tester.InvalidTestCaseError, 0, terms)
+	for i := range terms {
+		if i > 0 {
+			b.WriteString(" || ")
+		}
+		fmt.Fprintf(&b, "row.p%d === undefined", i)
+		errs = append(errs, rule_tester.InvalidTestCaseError{MessageId: "unexpectedUndefined"})
+	}
+	b.WriteString(";\n")
+	baseCode := b.String()
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUndefinedRule,
+		nil,
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   baseCode,
+				Errors: errs,
+			},
+			{
+				Code:   "type Imported = import(\"pkg\").Foo;\n" + baseCode,
+				Errors: errs,
 			},
 		},
 	)

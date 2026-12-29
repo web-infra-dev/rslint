@@ -33,7 +33,7 @@ var NoUndefinedRule = rule.Rule{
 				if node.Text() != "undefined" {
 					return
 				}
-				if isNonBindingUndefinedPosition(node) {
+				if isNonBindingUndefinedPosition(ruleCtx.SourceFile, node) {
 					return
 				}
 				ruleCtx.ReportRange(undefinedReportRange(ruleCtx.SourceFile, node), rule.RuleMessage{
@@ -49,7 +49,7 @@ var NoUndefinedRule = rule.Rule{
 // position that never creates or reads a variable binding — a property/member
 // name, an import/export specifier's remote name, a label, or similar — and
 // therefore is not a use of the `undefined` variable regardless of its text.
-func isNonBindingUndefinedPosition(node *ast.Node) bool {
+func isNonBindingUndefinedPosition(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	parent := node.Parent
 	if parent == nil {
 		return true
@@ -114,7 +114,7 @@ func isNonBindingUndefinedPosition(node *ast.Node) bool {
 		return true
 	}
 
-	if utils.IsImportTypeSyntax(node) {
+	if utils.IsImportTypeSyntaxInFile(sourceFile, node) {
 		return true
 	}
 	if ast.IsJsxTagName(node) {

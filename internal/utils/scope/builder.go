@@ -149,7 +149,7 @@ func (b *builder) reference(id *ast.Node, s *Scope) {
 	if !b.collectReferences {
 		return
 	}
-	if !IsReferenceIdentifier(id) {
+	if !isReferenceIdentifier(id, b.manager.SourceFile) {
 		return
 	}
 	space := ESLintReferenceSpace(id)

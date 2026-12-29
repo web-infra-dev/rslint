@@ -197,7 +197,7 @@ func shouldCheck(ctx rule.RuleContext, node *ast.Node) bool {
 
 	// Import attributes are defined by environments, so naming conventions
 	// shouldn't apply to them.
-	if isImportAttributeKey(node) {
+	if isImportAttributeKey(ctx.SourceFile, node) {
 		return false
 	}
 
@@ -363,7 +363,7 @@ func isReferenceToGlobalVariable(ctx rule.RuleContext, node *ast.Node) bool {
 	// import("pkg").Name names an imported module member rather than an
 	// implicit global. Type arguments nested within the ImportType are not
 	// covered by this helper and keep their normal reference role.
-	if utils.IsImportTypeSyntax(node) {
+	if utils.IsImportTypeSyntaxInFile(ctx.SourceFile, node) {
 		return false
 	}
 
@@ -415,7 +415,7 @@ func isVariableReference(node *ast.Node) bool {
 // of a static `with { type: 'json' }` clause, or any key of the options object
 // of a dynamic `import(specifier, { with: { type: 'json' } })`, including keys
 // nested under such a key.
-func isImportAttributeKey(node *ast.Node) bool {
+func isImportAttributeKey(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	parent := node.Parent
 	if parent == nil {
 		return false
@@ -425,10 +425,10 @@ func isImportAttributeKey(node *ast.Node) bool {
 	if parent.Kind == ast.KindImportAttribute && parent.AsImportAttribute().Name() == node {
 		// ImportType options reuse ImportAttribute syntax in ts-go, while
 		// upstream exposes those keys as ordinary identifiers.
-		return !utils.IsImportTypeSyntax(node)
+		return !utils.IsImportTypeSyntaxInFile(sourceFile, node)
 	}
 	// Nested ImportType option keys use object syntax too.
-	if utils.IsImportTypeSyntax(node) {
+	if utils.IsImportTypeSyntaxInFile(sourceFile, node) {
 		return false
 	}
 
@@ -460,7 +460,7 @@ func isImportAttributeKey(node *ast.Node) bool {
 	if owner == nil {
 		return false
 	}
-	if ast.IsImportCall(owner) && !utils.IsImportTypeSyntax(owner) {
+	if ast.IsImportCall(owner) && !utils.IsImportTypeSyntaxInFile(sourceFile, owner) {
 		arguments := owner.AsCallExpression().Arguments
 		if arguments != nil && len(arguments.Nodes) > 1 && arguments.Nodes[1] == object {
 			return true
@@ -469,7 +469,7 @@ func isImportAttributeKey(node *ast.Node) bool {
 	// Nested key: `type` in `{ with: { type: 'json' } }` is reached through
 	// `with`.
 	if owner.Kind == ast.KindPropertyAssignment && owner.AsPropertyAssignment().Initializer == object {
-		return isImportAttributeKey(owner.Name())
+		return isImportAttributeKey(sourceFile, owner.Name())
 	}
 	return false
 }

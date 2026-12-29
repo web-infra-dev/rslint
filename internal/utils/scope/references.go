@@ -17,6 +17,10 @@ import (
 // references here is equivalent — and it keeps the two representations of the
 // same identifier from disagreeing.
 func IsReferenceIdentifier(id *ast.Node) bool {
+	return isReferenceIdentifier(id, nil)
+}
+
+func isReferenceIdentifier(id *ast.Node, sourceFile *ast.SourceFile) bool {
 	if id == nil || id.Kind != ast.KindIdentifier {
 		return false
 	}
@@ -29,11 +33,11 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 	// syntax rather than bindings in this file. Type arguments remain normal
 	// references. An identifier can only sit inside ImportType through a type
 	// node, qualified name, or import attribute, so guard the cross-package
-	// ancestor walk for ordinary expressions.
+	// lookup for ordinary expressions.
 	if (parent.Kind >= ast.KindFirstTypeNode && parent.Kind <= ast.KindLastTypeNode ||
 		parent.Kind == ast.KindQualifiedName ||
 		parent.Kind == ast.KindImportAttribute ||
-		parent.Kind == ast.KindImportAttributes) && utils.IsImportTypeSyntax(id) {
+		parent.Kind == ast.KindImportAttributes) && utils.IsImportTypeSyntaxInFile(sourceFile, id) {
 		return false
 	}
 

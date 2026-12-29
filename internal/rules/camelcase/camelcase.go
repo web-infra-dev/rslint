@@ -256,7 +256,7 @@ func (s *camelcaseState) checkFile() {
 			s.reportReference(identifier, name)
 			continue
 		}
-		if !isRuntimeReference(identifier) {
+		if !isRuntimeReference(s.ctx.SourceFile, identifier) {
 			continue
 		}
 		globalDeclared := s.ctx.Globals.Access(name).IsDeclared()
@@ -308,7 +308,7 @@ func (s *camelcaseState) needsScopeAnalysis(identifier *ast.Node) bool {
 	if isAssignedPropertyAccessName(identifier) || isExportedName(identifier) || isLabel(identifier) {
 		return false
 	}
-	return isRuntimeReference(identifier)
+	return isRuntimeReference(s.ctx.SourceFile, identifier)
 }
 
 func (s *camelcaseState) checkBindings(
@@ -724,13 +724,13 @@ func isLabel(node *ast.Node) bool {
 	return false
 }
 
-func isRuntimeReference(node *ast.Node) bool {
+func isRuntimeReference(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	if isJsxNamePart(node) {
 		// Keep direct, member, namespaced, attribute, and parser-specific
 		// opening/closing behavior in the shared scope-manager predicate.
 		return scope.IsReferenceIdentifier(node)
 	}
-	if utils.IsImportTypeSyntax(node) {
+	if utils.IsImportTypeSyntaxInFile(sourceFile, node) {
 		return false
 	}
 	if isAliasedTypeExportSource(node) {
