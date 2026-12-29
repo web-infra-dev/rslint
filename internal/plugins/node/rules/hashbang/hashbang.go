@@ -82,7 +82,7 @@ var HashbangRule = rule.Rule{
 			opts, _ = options[0].(map[string]any)
 		}
 		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, program.FS().CaseSensitivity())
-		converted, ok := nodeutil.ConvertPath(relative, opts, ctx.Settings)
+		converted, ok := nodeutil.ConvertPathForContext(ctx, relative, options)
 		if !ok {
 			return nil
 		}

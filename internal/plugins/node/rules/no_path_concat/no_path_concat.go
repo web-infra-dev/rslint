@@ -17,6 +17,13 @@ var NoPathConcatRule = rule.Rule{
 	Name:   "node/no-path-concat",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasDirOrFile := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "__dirname", "__filename")
+		hasImportMeta := ctx.SourceFile.Flags&ast.NodeFlagsPossiblyContainsImportMeta != 0
+		if !hasDirOrFile && !hasImportMeta {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		type report struct {
 			node    *ast.Node
 			message rule.RuleMessage
@@ -67,7 +74,7 @@ var NoPathConcatRule = rule.Rule{
 				return templateElementStartsWithSeparator(template.Head, template.TemplateSpans.Nodes[0].AsTemplateSpan().Expression)
 			case ast.KindIdentifier, ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 				if separators == nil {
-					separators = nodeutil.CollectModulePropertyReads(ctx, "path", "sep")
+					separators = nodeutil.CollectModulePropertyReads(ruleCtx, "path", "sep")
 				}
 				// An optional member is wrapped in ESTree's ChainExpression,
 				// so it does not match a tracked MemberExpression here.
@@ -76,10 +83,12 @@ var NoPathConcatRule = rule.Rule{
 				}
 			}
 			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, ctx.SourceFile, ctx.Refs)
+				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, ruleCtx.SourceFile, ruleCtx.Refs)
 			}
-			// Reuse the shared static evaluator; uncommon calls such as
-			// String.fromCodePoint remain unknown (see Differences from upstream).
+			// Reuse the per-file static evaluator without type-checker or
+			// global-access overrides to match upstream ESLint scope evaluation;
+			// uncommon calls such as String.fromCodePoint remain unknown
+			// (see Differences from upstream).
 			text, ok := evaluator.EvalToString(node)
 			return ok && isPathSeparator(text)
 		}
@@ -140,26 +149,6 @@ var NoPathConcatRule = rule.Rule{
 			}
 		}
 		listeners := rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				index := 0
-				switch node.Text() {
-				case "__dirname":
-				case "__filename":
-					index = 1
-				default:
-					return
-				}
-				global := &globals[index]
-				if global.modified || !ctx.Globals.Access(node.Text()).IsDeclared() || !ctx.Refs.IsGlobalReference(node) {
-					return
-				}
-				if utils.IsWriteReference(node) {
-					global.modified = true
-					global.references = nil
-					return
-				}
-				global.references = append(global.references, node)
-			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				for _, global := range globals {
 					for _, node := range global.references {
@@ -170,11 +159,33 @@ var NoPathConcatRule = rule.Rule{
 				// source order, preserving duplicate reports on the same template.
 				slices.SortStableFunc(reports, func(a, b report) int { return cmp.Compare(a.node.Pos(), b.node.Pos()) })
 				for _, report := range reports {
-					ctx.ReportNode(report.node, report.message)
+					ruleCtx.ReportNode(report.node, report.message)
 				}
 			},
 		}
-		if ctx.SourceFile.Flags&ast.NodeFlagsPossiblyContainsImportMeta != 0 {
+		if hasDirOrFile {
+			listeners[ast.KindIdentifier] = func(node *ast.Node) {
+				index := 0
+				switch node.Text() {
+				case "__dirname":
+				case "__filename":
+					index = 1
+				default:
+					return
+				}
+				global := &globals[index]
+				if global.modified || !ruleCtx.Globals.Access(node.Text()).IsDeclared() || !ruleCtx.Refs.IsGlobalReference(node) {
+					return
+				}
+				if utils.IsWriteReference(node) {
+					global.modified = true
+					global.references = nil
+					return
+				}
+				global.references = append(global.references, node)
+			}
+		}
+		if hasImportMeta {
 			listeners[ast.KindPropertyAccessExpression] = checkImportMeta
 			listeners[ast.KindElementAccessExpression] = checkImportMeta
 		}

@@ -20,11 +20,19 @@ type restriction struct {
 // Restrictions shares the ordered module restrictions used by import and require.
 type Restrictions []restriction
 
-// ParseRestrictions compiles the validated no-restricted-import/require options.
-func ParseRestrictions(options []any) Restrictions {
+type cachedRestrictions Restrictions
+
+// ParseRestrictions compiles and caches the validated no-restricted-import/require options.
+func ParseRestrictions(ctx rule.RuleContext, options []any) Restrictions {
 	if len(options) == 0 {
 		return nil
 	}
+	return Restrictions(rule.CachedByOptions(ctx, options, func() cachedRestrictions {
+		return cachedRestrictions(parseRestrictions(options))
+	}))
+}
+
+func parseRestrictions(options []any) Restrictions {
 	definitions, _ := options[0].([]any)
 	restrictions := make(Restrictions, 0, len(definitions))
 	for _, definition := range definitions {

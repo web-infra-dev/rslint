@@ -26,7 +26,7 @@ var NoUnpublishedRequireRule = rule.Rule{
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
-		publication := nodeutil.NewPublicationCheck(ctx, opts)
+		publication := nodeutil.NewPublicationCheck(ctx, options)
 		if publication == nil {
 			return nil
 		}

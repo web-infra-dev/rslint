@@ -13,6 +13,9 @@ var NoExportsAssignRule = rule.Rule{
 	Name:   "node/no-exports-assign",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "exports") {
+			return nil
+		}
 		exportsAccess := ctx.Globals.Access("exports")
 		// Module-local declarations cannot supply the global variable this
 		// rule requires. Globals already includes inline directives.
@@ -20,6 +23,8 @@ var NoExportsAssignRule = rule.Rule{
 			ctx.Refs.HasNonGlobalProgramScope() {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		var scopes *scope.Manager
 		isGlobalIdentifier := func(node *ast.Node, name string) bool {
@@ -32,20 +37,20 @@ var NoExportsAssignRule = rule.Rule{
 			// implicit CommonJS exports binding and JSDoc declarations.
 			// Once scopes are built, reuse them without another fast-path query.
 			if scopes != nil || !isDirectProgramExpression(node) ||
-				(ctx.SourceFile.Locals.Get(name) != nil && !ctx.Refs.IsGlobalNameReference(node, name, scope.ReferenceDual.DeclarationMeaning())) {
+				(ruleCtx.SourceFile.Locals.Get(name) != nil && !ruleCtx.Refs.IsGlobalNameReference(node, name, scope.ReferenceDual.DeclarationMeaning())) {
 				// Upstream's syntactic lookup includes type-only declarations and
 				// sees function-body bindings from parameter defaults. Ordinary
 				// reference resolution alone cannot model these nested scopes.
 				if scopes == nil {
-					scopes = scopeAnalysis.Declarations(ctx)
+					scopes = scopeAnalysis.Declarations(ruleCtx)
 				}
 				for current := scopes.Acquire(node); current != nil; current = current.Parent {
 					if len(current.Declarations(name)) != 0 {
-						return current == scopes.Global && !ctx.Refs.HasNonGlobalProgramScope()
+						return current == scopes.Global && !ruleCtx.Refs.HasNonGlobalProgramScope()
 					}
 				}
 			}
-			access := ctx.Globals.Access(name)
+			access := ruleCtx.Globals.Access(name)
 			return access == utils.GlobalAccessReadonly || access == utils.GlobalAccessWritable
 		}
 		isModuleExports := func(node *ast.Node) bool {
@@ -82,7 +87,7 @@ var NoExportsAssignRule = rule.Rule{
 					isModuleExports(right.AsBinaryExpression().Left) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "forbidden",
 					Description: "Unexpected assignment to 'exports' variable. Use 'module.exports' instead.",
 				})

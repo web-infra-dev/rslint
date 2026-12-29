@@ -50,6 +50,10 @@ func TestHandleCallbackErrExtras(t *testing.T) {
 			{Code: `function f({data, err}) {} function g([, data, err]) {} function h({err: error}) {}`, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json"},
 			// Pattern mismatch.
 			{Code: `function f(err) {}`, Options: []any{`^error$`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json"},
+			// Literal option absent from file skips cleanly via file gate.
+			{Code: `function f(value) {} const g = (x) => x + 1;`, Options: []any{`myErr`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json"},
+			// Regex option skips when no parameter matches even across multiple functions.
+			{Code: `function f(value) {} const g = (result) => result;`, Options: []any{`^(err|error)$`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json"},
 			// Getter and class static block are not callbacks.
 			{Code: `class C { get err() { return value; } static { const err = 1; } }`, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json"},
 			// TS signatures do not introduce runtime functions.
@@ -109,6 +113,10 @@ function g(err) {}`, Errors: []rule_tester.InvalidTestCaseError{expectedAt(4, 1,
 			{Code: `function f(errerr) {}`, Options: []any{`^(?=err)(err)\1$`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json", Errors: []rule_tester.InvalidTestCaseError{expectedAt(1, 1, 1, 22)}},
 			// Unicode category escapes use the u flag.
 			{Code: `function f(错误) {}`, Options: []any{`^\p{L}+$`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json", Errors: []rule_tester.InvalidTestCaseError{expectedAt(1, 1, 1, 18)}},
+			// Regex option matches alternate branch when "err" is not present verbatim in the file.
+			{Code: `function f(error) {}`, Options: []any{`^(err|error)$`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json", Errors: []rule_tester.InvalidTestCaseError{expectedAt(1, 1, 1, 21)}},
+			// Custom literal option matches verbatim and Unicode-escaped spellings.
+			{Code: `function f(myErr) {} function g(my\u0045rr) {}`, Options: []any{`myErr`}, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json", Errors: []rule_tester.InvalidTestCaseError{expectedAt(1, 1, 1, 21), expectedAt(1, 22, 1, 47)}},
 			// Unicode escaped names are decoded.
 			{Code: `function f(e\u0072r) {}`, FileName: `input.js`, TSConfig: "tsconfig.allowJs.json", Errors: []rule_tester.InvalidTestCaseError{expectedAt(1, 1, 1, 24)}},
 			// Function declarations exclude export modifiers.

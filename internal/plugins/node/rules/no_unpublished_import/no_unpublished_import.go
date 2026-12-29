@@ -27,7 +27,7 @@ var NoUnpublishedImportRule = rule.Rule{
 		if len(modules.Collect(ctx.SourceFile, modules.ESModuleReferences)) == 0 {
 			return nil
 		}
-		publication := nodeutil.NewPublicationCheck(ctx, opts)
+		publication := nodeutil.NewPublicationCheck(ctx, options)
 		if publication == nil {
 			return nil
 		}

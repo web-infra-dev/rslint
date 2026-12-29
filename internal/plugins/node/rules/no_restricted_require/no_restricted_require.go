@@ -21,7 +21,7 @@ var NoRestrictedRequireRule = rule.Rule{
 		if len(options) == 0 || !nodeutil.MayHaveRequire(ctx.SourceFile) {
 			return nil
 		}
-		restrictions := nodeutil.ParseRestrictions(options)
+		restrictions := nodeutil.ParseRestrictions(ctx, options)
 		if len(restrictions) == 0 {
 			return nil
 		}

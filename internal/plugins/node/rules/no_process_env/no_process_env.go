@@ -17,6 +17,11 @@ var NoProcessEnvRule = rule.Rule{
 	Name:   "node/no-process-env",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "process") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		var allowedVariables []any
 		if len(options) > 0 {
 			if opts, ok := options[0].(map[string]any); ok {
@@ -58,7 +63,7 @@ var NoProcessEnvRule = rule.Rule{
 					return
 				}
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "unexpectedProcessEnv",
 				Description: "Unexpected use of process.env.",
 			})

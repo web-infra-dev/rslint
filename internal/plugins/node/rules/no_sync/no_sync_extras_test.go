@@ -45,6 +45,10 @@ func TestNoSyncExtras(t *testing.T) {
 			{Code: "declare function original():void; function run<T extends typeof original>(fooSync:T){fooSync()}", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"from": "file", "name": []any{"original"}}}}}},
 			// namespace full name stops at module
 			{Code: "namespace Local { export function fooSync(){} } Local.fooSync();", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"from": "file", "name": []any{"fooSync"}}}}}},
+			// normal string/regex escapes and lowercase escaped suffix do not trigger false positives
+			{Code: "const s = \"hello\\nworld\\\\\"; const re = /\\d+\\s+/; foo\\u0073ync();", FileName: "input.js"},
+			// repeated calls matched by cached mixed string + typed ignores
+			{Code: "class Task { runSync(){} checkSync(){} } const t = new Task(); t.runSync(); t.checkSync(); t.runSync(); t.checkSync();", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"from": "file", "name": []any{"Task.runSync"}}, "checkSync"}}}},
 		},
 		[]rule_tester.InvalidTestCase{
 			// empty options
@@ -107,6 +111,15 @@ func TestNoSyncExtras(t *testing.T) {
 			{Code: "declare function fooSync():void; fooSync();", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"from": "package"}}}}, Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 34, 1, 43)}},
 			// missing from property
 			{Code: "declare function fooSync():void; fooSync();", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"path": "**/*.ts"}}}}, Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 34, 1, 43)}},
+			// Unicode escapes inside the Sync suffix itself (no verbatim "Sync" anywhere in file)
+			// cspell:ignore fooS fooSy fooSyn
+			{Code: "foo\\u0053ync();", FileName: "input.js", Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 1, 1, 15)}},
+			{Code: "fooS\\u0079nc();", FileName: "input.js", Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 1, 1, 15)}},
+			{Code: "fooSy\\u006ec();", FileName: "input.js", Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 1, 1, 15)}},
+			{Code: "fooSyn\\u0063();", FileName: "input.js", Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 1, 1, 15)}},
+			{Code: "foo\\u{53}ync();", FileName: "input.js", Errors: []rule_tester.InvalidTestCaseError{syncError("fooSync", 1, 1, 1, 15)}},
+			// object ignore with missing "from" still resolves qualified type name in diagnostic
+			{Code: "class Task { runSync(){} } new Task().runSync();", FileName: "input.ts", Options: []any{map[string]any{"ignores": []any{map[string]any{"path": "**/*.ts"}}}}, Errors: []rule_tester.InvalidTestCaseError{syncError("Task.runSync", 1, 28, 1, 46)}},
 		},
 	)
 }

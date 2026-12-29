@@ -4,8 +4,15 @@ import (
 	"os"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_path_concat"
+	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/testutil"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // Boundary cases checked against eslint-plugin-n v18.3.0 with eslint-utils 4.10.1.
@@ -217,7 +224,75 @@ func TestNoPathConcatExtras(t *testing.T) {
 		{Code: "import p, {sep, default as other} from \"path\"; __dirname + p.sep; __dirname + sep; __filename + other.sep;", Errors: []rule_tester.InvalidTestCaseError{concatErrorAt("usePathFunctions", 1, 48, 1, 65), concatErrorAt("usePathFunctions", 1, 84, 1, 106)}},
 		// string default import.
 		{Code: "import {\"default\" as p} from \"path\"; __dirname + p.sep;", Errors: []rule_tester.InvalidTestCaseError{concatErrorAt("usePathFunctions", 1, 38, 1, 55)}},
+		// disabling the String global still evaluates String("/logs") in TypeScript, matching upstream.
+		{Code: "import.meta.url + String(\"/logs\");", FileName: "input.ts", Globals: map[string]any{"String": "off"}, Errors: []rule_tester.InvalidTestCaseError{concatErrorAt("useUrl", 1, 1, 1, 34)}},
 	})
+}
+
+func TestNoPathConcatCrossScriptGlobalConstant(t *testing.T) {
+	// Upstream evaluates suffixes only within the current file's ESLint scope,
+	// so a constant declared in a sibling TypeScript script must not trigger.
+	rootDir := fixtures.GetRootDir()
+	constantsFile := tspath.ResolvePath(rootDir.Dir, "constants.ts")
+	pathsFile := tspath.ResolvePath(rootDir.Dir, "paths.ts")
+	fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{
+		constantsFile: "declare const __dirname: string;\nconst subpath = \"/logs\";\n",
+		pathsFile:     "namespace Paths { export const logs = __dirname + subpath; }\n",
+	})
+	program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := lintprogram.NewFromCompiler(program)
+	if typed.GetSourceFile(constantsFile) == nil {
+		t.Fatalf("expected sibling script %q to be loaded in the program", constantsFile)
+	}
+	// Verify the TypeScript checker actually resolves the cross-script constant
+	// so this test proves the rule stays scope-only rather than passing vacuously.
+	pathsSF := typed.GetSourceFile(pathsFile)
+	tc, done := program.GetTypeCheckerForFile(t.Context(), pathsSF)
+	var subpathType string
+	var findSubpath ast.Visitor
+	findSubpath = func(node *ast.Node) bool {
+		if node.Kind == ast.KindIdentifier && node.Text() == "subpath" {
+			subpathType = tc.TypeToString(tc.GetTypeAtLocation(node))
+			return true
+		}
+		return node.ForEachChild(findSubpath)
+	}
+	pathsSF.ForEachChild(findSubpath)
+	done()
+	if subpathType != `"/logs"` {
+		t.Fatalf("expected TypeChecker to resolve cross-script subpath to \"/logs\", got %q", subpathType)
+	}
+
+	var diagnostics []rule.RuleDiagnostic
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: typed,
+		Files:   []string{pathsFile},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name: no_path_concat.NoPathConcatRule.Name,
+				Environment: &rule.RuleEnvironment{
+					Globals: map[string]rule.GlobalAccess{
+						"__dirname": rule.GlobalAccessReadonly,
+					},
+					LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				},
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return no_path_concat.NoPathConcatRule.Run(ctx, nil)
+				},
+			}}
+		},
+		OnDiagnostic: func(d rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, d)
+		},
+	})
+
+	if len(diagnostics) != 0 {
+		t.Fatalf("got %d diagnostics for cross-script constant, want 0: %+v", len(diagnostics), diagnostics)
+	}
 }
 
 func TestNoPathConcatPlatformSeparator(t *testing.T) {

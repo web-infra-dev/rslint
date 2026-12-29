@@ -13,25 +13,50 @@ import (
 //go:embed handle_callback_err.schema.json
 var schemaJSON []byte
 
+type parsedOptions struct {
+	name    string
+	pattern *esregexp.RegExp
+	invalid bool
+}
+
+var defaultOptions = parsedOptions{name: "err"}
+
+func parseOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		name := "err"
+		if value, ok := options[0].(string); ok && value != "" {
+			name = value
+		}
+		if !strings.HasPrefix(name, "^") {
+			return parsedOptions{name: name}
+		}
+		pattern, err := esregexp.Compile(name, "u")
+		if err != nil {
+			return parsedOptions{name: name, invalid: true}
+		}
+		return parsedOptions{name: name, pattern: pattern}
+	})
+}
+
 // https://github.com/eslint-community/eslint-plugin-n/blob/v18.3.0/lib/rules/handle-callback-err.js
 var HandleCallbackErrRule = rule.Rule{
 	Name:   "node/handle-callback-err",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		name := "err"
-		if len(options) > 0 {
-			if value, ok := options[0].(string); ok && value != "" {
-				name = value
-			}
+		opts := parseOptions(ctx, options)
+		if opts.invalid {
+			return nil
 		}
-		var pattern *esregexp.RegExp
-		if strings.HasPrefix(name, "^") {
-			var err error
-			pattern, err = esregexp.Compile(name, "u")
-			if err != nil {
-				return nil
-			}
+		if opts.pattern == nil && !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, opts.name) {
+			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		name := opts.name
+		pattern := opts.pattern
 
 		check := func(node *ast.Node) {
 			if node.Body() == nil {
@@ -65,11 +90,11 @@ var HandleCallbackErrRule = rule.Rule{
 					}
 				}
 			}
-			if len(ctx.Refs.References(symbol)) != 0 {
+			if len(ruleCtx.Refs.References(symbol)) != 0 {
 				return
 			}
 
-			ctx.ReportRange(utils.ESTreeFunctionRange(ctx.SourceFile, node), rule.RuleMessage{
+			ruleCtx.ReportRange(utils.ESTreeFunctionRange(ruleCtx.SourceFile, node), rule.RuleMessage{
 				Id:          "expected",
 				Description: "Expected error to be handled.",
 			})

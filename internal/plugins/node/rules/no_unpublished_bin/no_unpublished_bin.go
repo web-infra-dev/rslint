@@ -27,12 +27,8 @@ var NoUnpublishedBinRule = rule.Rule{
 		if pkg == nil {
 			return nil
 		}
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
 		relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), fileName, program.FS().CaseSensitivity())
-		converted, ok := nodeutil.ConvertPath(relative, opts, ctx.Settings)
+		converted, ok := nodeutil.ConvertPathForContext(ctx, relative, options)
 		if !ok {
 			return nil
 		}

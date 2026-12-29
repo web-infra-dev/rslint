@@ -1075,3 +1075,65 @@ func TestESSyntaxEqualStartPositionOrdering(t *testing.T) {
 		},
 	})
 }
+
+func TestESSyntaxTypedPrimitiveReceivers(t *testing.T) {
+	rule_tester.RunRuleTester(syntaxRoot(t), "tsconfig.json", t, &ESSyntaxRule,
+		[]rule_tester.ValidTestCase{
+			// Primitive and intrinsic receivers never match Array/String/etc. prototypes, even in aggressive mode.
+			{
+				Code: `declare const n: number;
+declare const nl: 42;
+declare const b: boolean;
+declare const bl: true;
+declare const bi: bigint;
+declare const bil: 1n;
+declare const sym: symbol;
+declare const uniqueSym: unique symbol;
+declare const v: void;
+declare const u: undefined;
+declare const nil: null;
+declare const nv: never;
+declare const obj: object;
+n.toSorted; nl.toSorted; b.toSorted; bl.toSorted; bi.toSorted; bil.toSorted;
+sym.toSorted; uniqueSym.toSorted; v.toSorted; u.toSorted; nil.toSorted; nv.toSorted; obj.toSorted;
+n.at; b.at; bi.at; sym.at; v.at; u.at; nil.at; nv.at; obj.at;`,
+				FileName:        "primitives.ts",
+				Options:         []any{map[string]any{"version": "10.0.0", "ignores": []any{"bigint"}}},
+				Settings:        map[string]any{"es-x": map[string]any{"aggressive": true}},
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			// Global interface augmentation with a call signature takes precedence over StringLike flags, matching es-x.
+			{
+				Code: `export {};
+declare global { interface String { (): void } }
+declare const s: string;
+s.isWellFormed();`,
+				FileName:        "callable_string.ts",
+				Options:         []any{map[string]any{"version": "18.0.0"}},
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Unions mixing primitives with String/Array still report matching arms; Symbol.prototype.description still reports via Symbol interface.
+			{
+				Code: `declare const s: symbol;
+s.description;
+s["description"];
+declare const maybeStr: number | boolean | null | undefined | string;
+maybeStr.isWellFormed();
+declare const maybeArr: number | bigint | number[];
+maybeArr.toSorted();`,
+				FileName:        "primitives_invalid.ts",
+				Options:         []any{map[string]any{"version": "10.0.0", "ignores": []any{"bigint"}}},
+				Settings:        map[string]any{"es-x": map[string]any{"aggressive": false}},
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "not-supported-till", Message: "'symbol-prototype-description' is not supported until Node.js >=11.0.0. The configured version range is '10.0.0'.", Line: 2, Column: 1, EndLine: 2, EndColumn: 14},
+					{MessageId: "not-supported-till", Message: "'symbol-prototype-description' is not supported until Node.js >=11.0.0. The configured version range is '10.0.0'.", Line: 3, Column: 1, EndLine: 3, EndColumn: 17},
+					{MessageId: "not-supported-till", Message: "'string-prototype-iswellformed-towellformed' is not supported until Node.js >=20.0.0. The configured version range is '10.0.0'.", Line: 5, Column: 1, EndLine: 5, EndColumn: 22},
+					{MessageId: "not-supported-till", Message: "'array-prototype-tosorted' is not supported until Node.js >=20.0.0. The configured version range is '10.0.0'.", Line: 7, Column: 1, EndLine: 7, EndColumn: 18},
+				},
+			},
+		},
+	)
+}
