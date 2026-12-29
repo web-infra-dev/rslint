@@ -198,6 +198,24 @@ func putJSONEncoder(p *pooledJSONEncoder) {
 	}
 }
 
+func finishJSONEncoderBuffer(p *pooledJSONEncoder) []byte {
+	// Encoder.Encode appends a trailing newline; drop it for framing.
+	b := p.buf.Bytes()
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+	}
+	if p.buf.Cap() > maxPooledFrameCap {
+		// Oversized buffers are discarded rather than returned to jsonEncoderPool,
+		// so transfer ownership directly without cloning.
+		return b[:len(b):len(b)]
+	}
+	// Copy exact bytes before returning the pooled buffer so the caller owns
+	// an independent slice with no aliasing or excess capacity.
+	out := bytes.Clone(b)
+	putJSONEncoder(p)
+	return out
+}
+
 // marshalJSON encodes v WITHOUT Go's default HTML escaping (`<` `>` `&` →
 // `<` …) so the bytes match Node's JSON.stringify, which emits those
 // characters literally. Lint diagnostics routinely contain `<`/`>`/`&` (JSX,
@@ -208,21 +226,7 @@ func marshalJSON(v any) ([]byte, error) {
 	if err := p.enc.Encode(v); err != nil {
 		return nil, err
 	}
-	// Encoder.Encode appends a trailing newline; drop it for framing.
-	b := p.buf.Bytes()
-	if n := len(b); n > 0 && b[n-1] == '\n' {
-		b = b[:n-1]
-	}
-	if p.buf.Cap() > maxPooledFrameCap {
-		// Oversized buffers are discarded rather than returned to jsonEncoderPool,
-		// so transfer ownership directly without cloning.
-		return b[:len(b):len(b)], nil
-	}
-	// Copy exact bytes before returning the pooled buffer so the caller owns
-	// an independent slice with no aliasing or excess capacity.
-	out := bytes.Clone(b)
-	putJSONEncoder(p)
-	return out, nil
+	return finishJSONEncoderBuffer(p), nil
 }
 
 func appendMarshaledJSON(dst []byte, v any) ([]byte, error) {

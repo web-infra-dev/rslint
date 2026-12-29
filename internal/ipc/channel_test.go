@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestChannelAttachmentsPreserveCompleteValues(t *testing.T) {
@@ -2219,24 +2220,33 @@ func TestMarshalJSONPooledEncoderSafetyAndParity(t *testing.T) {
 	if err != nil || string(afterHuge) != `{"ok":"1"}` {
 		t.Fatalf("post-huge marshalJSON = %q, err=%v", afterHuge, err)
 	}
-	// Direct transfer avoids the redundant bytes.Clone allocation on oversized buffers.
-	rawEncodeAllocs := testing.AllocsPerRun(5, func() {
-		var buf bytes.Buffer
-		buf.Grow(4096)
-		enc := json.NewEncoder(&buf)
-		enc.SetEscapeHTML(false)
-		if encErr := enc.Encode(&hugePayload); encErr != nil {
-			t.Fatal(encErr)
-		}
-	})
-	pooledHugeAllocs := testing.AllocsPerRun(5, func() {
-		got, encErr := marshalJSON(&hugePayload)
-		if encErr != nil || len(got) != len(wantHuge) {
-			t.Fatalf("oversized marshalJSON: err=%v len=%d", encErr, len(got))
-		}
-	})
-	if pooledHugeAllocs > rawEncodeAllocs {
-		t.Fatalf("oversized marshalJSON allocs = %v, want <= raw json.Encoder allocs (%v) with no redundant clone", pooledHugeAllocs, rawEncodeAllocs)
+	// Verify deterministic buffer handoff contract via finishJSONEncoderBuffer:
+	// oversized buffers (> maxPooledFrameCap) transfer zero-copy without pooling,
+	// while normal buffers (<= maxPooledFrameCap) clone before returning to the pool.
+	oversizedEnc := getJSONEncoder()
+	if err := oversizedEnc.enc.Encode(&hugePayload); err != nil {
+		t.Fatalf("oversizedEnc.Encode: %v", err)
+	}
+	oversizedOrigPtr := unsafe.SliceData(oversizedEnc.buf.Bytes())
+	oversizedOut := finishJSONEncoderBuffer(oversizedEnc)
+	if unsafe.SliceData(oversizedOut) != oversizedOrigPtr {
+		t.Fatal("oversized buffer unexpectedly cloned instead of direct zero-copy handoff")
+	}
+	if cap(oversizedOut) != len(oversizedOut) || string(oversizedOut) != wantHuge {
+		t.Fatalf("oversized handoff mismatch: len=%d cap=%d wantLen=%d", len(oversizedOut), cap(oversizedOut), len(wantHuge))
+	}
+
+	smallEnc := getJSONEncoder()
+	if err := smallEnc.enc.Encode(map[string]string{"k": "v"}); err != nil {
+		t.Fatalf("smallEnc.Encode: %v", err)
+	}
+	smallOrigPtr := unsafe.SliceData(smallEnc.buf.Bytes())
+	smallOut := finishJSONEncoderBuffer(smallEnc)
+	if unsafe.SliceData(smallOut) == smallOrigPtr {
+		t.Fatal("pooled buffer unexpectedly aliased instead of cloned")
+	}
+	if string(smallOut) != `{"k":"v"}` {
+		t.Fatalf("smallOut = %q, want %q", smallOut, `{"k":"v"}`)
 	}
 
 	// Concurrent stress test under -race verifies zero aliasing across goroutines.
