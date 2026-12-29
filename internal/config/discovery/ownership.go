@@ -348,8 +348,7 @@ func (coordinator *discoveryCoordinator) findCandidateForOwnerWithEntries(
 	}
 	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 	for _, name := range AutoJSConfigFileNames {
-		found, _ := gitignore.FindEntryName(entries.Files, name, useCaseSensitive)
-		if !found {
+		if !gitignore.FindEntryName(entries.Files, name, useCaseSensitive) {
 			continue
 		}
 		candidatePath := tspath.CombinePaths(directory, name)

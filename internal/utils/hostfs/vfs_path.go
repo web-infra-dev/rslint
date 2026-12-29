@@ -138,6 +138,13 @@ func hasDirectoryEntries(entries vfs.Entries) bool {
 	return len(entries.Files) > 0 || len(entries.Directories) > 0
 }
 
+// AccessibleDirectoryEntriesFS is implemented by VFS wrappers that know
+// whether their directory listings are complete (for example, overlays or
+// wrappers delegating to an underlying filesystem).
+type AccessibleDirectoryEntriesFS interface {
+	GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries
+}
+
 type directoryEntriesCompletenessFS interface {
 	directoryEntriesComplete(path tspath.RootedDirectoryPath, entries vfs.Entries) bool
 }
@@ -153,15 +160,29 @@ func VFSGetAccessibleEntriesWithCompleteness(fsys vfs.FS, path string) Accessibl
 	if !ok {
 		return AccessibleDirectoryEntries{}
 	}
-	return getAccessibleEntriesComplete(fsys, rooted)
+	return GetAccessibleEntriesWithCompleteness(fsys, rooted)
+}
+
+// GetAccessibleEntriesWithCompleteness lists entries in path via fsys and
+// reports whether the listing can be trusted as complete proof that unlisted
+// names are absent. Wrappers implementing [AccessibleDirectoryEntriesFS] should
+// delegate to this helper so completeness is preserved across layers.
+func GetAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return getAccessibleEntriesComplete(fsys, path)
+}
+
+// DirectoryEntriesComplete reports whether pre-fetched entries for path from
+// fsys can be trusted as complete proof that unlisted names are absent.
+func DirectoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
+	return directoryEntriesComplete(fsys, path, entries)
 }
 
 func getAccessibleEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
 	if fsys == nil {
 		return AccessibleDirectoryEntries{}
 	}
-	if overlay, ok := fsys.(*OverlayVFS); ok {
-		return overlay.getAccessibleEntries(path, true)
+	if completer, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+		return completer.GetAccessibleEntriesWithCompleteness(path)
 	}
 	entries := fsys.GetAccessibleEntries(path)
 	return AccessibleDirectoryEntries{
@@ -196,11 +217,14 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == fsys {
+			if next == nil || next == fsys {
 				return true
 			}
 			fsys = next
 			continue
+		}
+		if completer, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+			return completer.GetAccessibleEntriesWithCompleteness(path).Complete
 		}
 		return true
 	}
@@ -230,11 +254,14 @@ func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			next := provider.SourceSnapshotFS()
-			if next == fsys {
+			if next == nil || next == fsys {
 				return false
 			}
 			fsys = next
 			continue
+		}
+		if _, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+			return true
 		}
 		return false
 	}

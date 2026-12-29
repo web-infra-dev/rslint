@@ -4361,17 +4361,20 @@ func TestConfigDiscoverySyscallReduction(t *testing.T) {
 				t.Fatalf("expected >= 35 visited directories, got %d", catalog.Stats.DirectoriesVisited)
 			}
 
-			// DirectoryExists should only probe root's .git during Ancestors;
-			// every descended directory resolves .git from its entries listing.
-			if got := counter.directoryExists.Load(); got > 1 {
-				t.Fatalf("DirectoryExists calls = %d, want <= 1 (no per-child .git stat probes)", got)
+			// DirectoryExists should only probe root's .git during Ancestors
+			// plus one existence confirmation for the 1 listed nested .git
+			// marker (sub-repo/.git), never the 35+ marker-free descended
+			// directories.
+			if got := counter.directoryExists.Load(); got > 2 {
+				t.Fatalf("DirectoryExists calls = %d, want <= 2 (root Ancestors + 1 listed nested .git confirmation)", got)
 			}
 			// FileExists should only probe the upward ancestor chain above root
-			// plus one existence confirmation per discovered nested config
-			// candidate, never the 35+ config-free descended directories.
-			maxExpectedFileExists := int64(ancestorCount*len(AutoJSConfigFileNames) + 1)
+			// plus existence confirmations for discovered nested config
+			// candidates and listed .git markers, never the 35+ marker/config-
+			// free descended directories.
+			maxExpectedFileExists := int64(ancestorCount*len(AutoJSConfigFileNames) + 2)
 			if got := counter.fileExists.Load(); got > maxExpectedFileExists {
-				t.Fatalf("FileExists calls = %d, want <= %d (upward ancestry + nested config confirmation)", got, maxExpectedFileExists)
+				t.Fatalf("FileExists calls = %d, want <= %d (upward ancestry + nested config and .git confirmation)", got, maxExpectedFileExists)
 			}
 			// ReadFile should only read the 3 actual .gitignore files that exist.
 			if got := counter.readFile.Load(); got != 3 {

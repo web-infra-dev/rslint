@@ -3,6 +3,9 @@
 package gitignore
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1101,33 +1104,119 @@ func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing
 		assert.Assert(t, slices.Contains(reader.Snapshot().CoveredDirectories, "/repo/src"))
 	})
 
-	t.Run("recognizes git marker from entries without stat", func(t *testing.T) {
-		for _, asDirectory := range []bool{false, true} {
-			fsys := newReaderTestFS(map[string]string{
-				"/repo/.git":              "",
-				"/repo/nested/.gitignore": "drop/\n",
+	t.Run("confirms listed git marker via VFS before promoting boundary", func(t *testing.T) {
+		for _, kind := range []string{"file", "dir", "symlink"} {
+			t.Run("accessible_"+kind, func(t *testing.T) {
+				files := map[string]string{
+					"/repo/.git":              "",
+					"/repo/.gitignore":        "input.js\n",
+					"/repo/nested/.gitignore": "drop/\n",
+				}
+				var dirs []string
+				entries := hostfs.AccessibleDirectoryEntries{
+					Entries:  vfs.Entries{Files: []string{".gitignore", "index.ts"}},
+					Complete: true,
+				}
+				switch kind {
+				case "dir":
+					dirs = append(dirs, "/repo/nested/.git")
+					entries.Directories = []string{".git"}
+				case "file":
+					files["/repo/nested/.git"] = "gitdir: /elsewhere"
+					entries.Files = append(entries.Files, ".git")
+				case "symlink":
+					dirs = append(dirs, "/repo/nested/.git")
+					entries.Symlinks = map[string]struct{}{".git": {}}
+				}
+				fsys := newReaderTestFS(files, dirs...)
+				reader := NewReader(fsys)
+				root := reader.Ancestors("/repo")
+				root = reader.Observe(root, "/repo")
+				child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
+				assert.Assert(t, !blocked)
+				child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
+				child = reader.ObserveWithEntries(child, "/repo/nested", entries)
+				assert.Equal(t, child.RootDirectory(), "/repo/nested")
+				assert.Assert(t, fsys.markerCalls["/repo/nested/.git"] > 0)
+				assert.Equal(t, fsys.readCalls["/repo/nested/.gitignore"], 1)
+				_, dropBlocked := child.Enter("/repo/nested/drop")
+				assert.Assert(t, dropBlocked)
 			})
-			reader := NewReader(fsys)
-			root := reader.Ancestors("/repo")
-			entries := hostfs.AccessibleDirectoryEntries{
-				Entries:  vfs.Entries{Files: []string{".gitignore", "index.ts"}},
-				Complete: true,
-			}
-			if asDirectory {
-				entries.Directories = []string{".git"}
-			} else {
-				entries.Files = append(entries.Files, ".git")
-			}
-			child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
-			assert.Assert(t, !blocked)
-			child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
-			child = reader.ObserveWithEntries(child, "/repo/nested", entries)
-			assert.Equal(t, child.RootDirectory(), "/repo/nested")
-			assert.Equal(t, fsys.markerCalls["/repo/nested/.git"], 0)
-			assert.Equal(t, fsys.readCalls["/repo/nested/.gitignore"], 1)
-			_, dropBlocked := child.Enter("/repo/nested/drop")
-			assert.Assert(t, dropBlocked)
+
+			t.Run("inaccessible_"+kind, func(t *testing.T) {
+				fsys := newReaderTestFS(map[string]string{
+					"/repo/.git":       "",
+					"/repo/.gitignore": "input.js\n",
+				})
+				entries := hostfs.AccessibleDirectoryEntries{
+					Entries:  vfs.Entries{Files: []string{"input.js"}},
+					Complete: true,
+				}
+				switch kind {
+				case "dir":
+					entries.Directories = []string{".git"}
+				case "file":
+					entries.Files = append(entries.Files, ".git")
+				case "symlink":
+					entries.Symlinks = map[string]struct{}{".git": {}}
+				}
+				reader := NewReader(fsys)
+				root := reader.Ancestors("/repo")
+				root = reader.Observe(root, "/repo")
+				child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
+				assert.Assert(t, !blocked)
+				child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
+				child = reader.ObserveWithEntries(child, "/repo/nested", entries)
+				assert.Equal(t, child.RootDirectory(), "/repo")
+				assert.Assert(t, fsys.markerCalls["/repo/nested/.git"] > 0)
+				assert.Assert(t, !slices.Contains(reader.Snapshot().Roots, "/repo/nested"))
+			})
 		}
+	})
+
+	t.Run("list-only 0444 directory with inaccessible git marker preserves parent gitignore", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("list-only directory test requires non-root Unix")
+		}
+		physical, err := filepath.EvalSymlinks(t.TempDir())
+		assert.NilError(t, err)
+		root := tspath.NormalizePath(physical)
+		pkg := tspath.CombinePaths(root, "pkg")
+		marker := tspath.CombinePaths(pkg, ".git")
+		input := tspath.CombinePaths(pkg, "input.js")
+		for rel, content := range map[string]string{
+			".git/HEAD":     "ref: refs/heads/main\n",
+			".gitignore":    "input.js\n",
+			"pkg/.git/HEAD": "ref: refs/heads/main\n",
+			"pkg/input.js":  "debugger;\n",
+		} {
+			full := filepath.Join(physical, filepath.FromSlash(rel))
+			assert.NilError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			assert.NilError(t, os.WriteFile(full, []byte(content), 0o644))
+		}
+		assert.NilError(t, os.Chmod(pkg, 0o444))
+		t.Cleanup(func() { _ = os.Chmod(pkg, 0o755) })
+
+		_, statErr := os.Stat(marker)
+		fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
+		entries := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, pkg)
+		if !slices.Contains(entries.Directories, ".git") || !os.IsPermission(statErr) {
+			t.Skip("requires directory listing without search permission")
+		}
+		assert.Assert(t, !hostfs.VFSDirectoryExists(fsys, marker) && !hostfs.VFSFileExists(fsys, marker))
+
+		reader := NewReader(fsys)
+		rootCursor := reader.Observe(reader.Ancestors(root), root)
+		child, blocked := reader.EnterWithoutMarker(rootCursor, pkg)
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, pkg, entries)
+		child = reader.ObserveWithEntries(child, pkg, entries)
+		assert.Equal(t, child.RootDirectory(), root)
+
+		snapshot := reader.Snapshot()
+		assert.Assert(t, !slices.Contains(snapshot.Roots, pkg))
+		_, inputBlocked := child.Enter(input)
+		assert.Assert(t, inputBlocked)
 	})
 
 	t.Run("empty entries fall back to direct stat and read", func(t *testing.T) {

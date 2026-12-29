@@ -78,6 +78,14 @@ func (f *parallelProgramFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 	return f.metadataFS().GetAccessibleEntries(path)
 }
 
+func (f *parallelProgramFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	entries := f.GetAccessibleEntries(path)
+	return hostfs.AccessibleDirectoryEntries{
+		Entries:  entries,
+		Complete: hostfs.DirectoryEntriesComplete(f.programMetadataFS, path, entries),
+	}
+}
+
 func (f *parallelProgramFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	return f.metadataFS().Stat(path)
 }

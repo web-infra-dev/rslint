@@ -34,7 +34,10 @@ type OverlayVFS struct {
 	index        *overlaySnapshotIndex
 }
 
-var _ vfs.FS = (*OverlayVFS)(nil)
+var (
+	_ vfs.FS                       = (*OverlayVFS)(nil)
+	_ AccessibleDirectoryEntriesFS = (*OverlayVFS)(nil)
+)
 
 // Snapshot pins the virtual entries for a reader's lifetime and builds an
 // immutable directory index for O(1) DirectoryExists and GetAccessibleEntries
@@ -129,6 +132,10 @@ func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 
 func (f *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	return f.getAccessibleEntries(path, false).Entries
+}
+
+func (f *OverlayVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return f.getAccessibleEntries(path, true)
 }
 
 func (f *OverlayVFS) getAccessibleEntries(path tspath.RootedDirectoryPath, checkCompleteness bool) AccessibleDirectoryEntries {

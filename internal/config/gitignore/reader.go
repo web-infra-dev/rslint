@@ -63,7 +63,6 @@ func NewReader(fsys vfs.FS) *Reader {
 }
 
 func markerFalse() bool { return false }
-func markerTrue() bool  { return true }
 
 // HasUsableDirectoryEntries reports whether entries came from a complete,
 // readable, non-empty directory listing. Empty listings (for example, from an
@@ -75,18 +74,32 @@ func HasUsableDirectoryEntries(entries hostfs.AccessibleDirectoryEntries) bool {
 }
 
 // FindEntryName searches names for target while respecting filesystem case
-// sensitivity. exact reports an exact byte match; found && !exact reports a
-// case-folded match on a case-insensitive filesystem.
-func FindEntryName(names []string, target string, useCaseSensitive bool) (found bool, exact bool) {
+// sensitivity.
+func FindEntryName(names []string, target string, useCaseSensitive bool) bool {
 	for _, name := range names {
-		if name == target {
-			return true, true
-		}
-		if !useCaseSensitive && strings.EqualFold(name, target) {
-			found = true
+		if name == target || (!useCaseSensitive && strings.EqualFold(name, target)) {
+			return true
 		}
 	}
-	return found, false
+	return false
+}
+
+func hasSymlinkEntryName(symlinks map[string]struct{}, target string, useCaseSensitive bool) bool {
+	if len(symlinks) == 0 {
+		return false
+	}
+	if _, ok := symlinks[target]; ok {
+		return true
+	}
+	if useCaseSensitive {
+		return false
+	}
+	for name := range symlinks {
+		if strings.EqualFold(name, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (reader *Reader) pathID(path string) tspath.PathKey {
@@ -112,30 +125,24 @@ func (reader *Reader) hasMarkerWithEntries(directory string, entries hostfs.Acce
 	if !HasUsableDirectoryEntries(entries) {
 		return reader.hasMarker(directory)
 	}
-	dirFound, dirExact := FindEntryName(entries.Directories, ".git", reader.useCaseSensitive)
-	fileFound, fileExact := false, false
-	if !dirExact {
-		fileFound, fileExact = FindEntryName(entries.Files, ".git", reader.useCaseSensitive)
-	}
-	if (dirFound || fileFound) && !dirExact && !fileExact {
-		// Case-folded match (e.g. ".GIT") on a case-insensitive FS: confirm via
-		// VFS so synthetic CaseSensitivity() wrappers stay faithful.
+	if FindEntryName(entries.Directories, ".git", reader.useCaseSensitive) ||
+		FindEntryName(entries.Files, ".git", reader.useCaseSensitive) ||
+		hasSymlinkEntryName(entries.Symlinks, ".git", reader.useCaseSensitive) {
+		// Confirm any listed .git entry via VFS so inaccessible entries (for
+		// example, inside a list-only 0444 directory where stat fails with
+		// EACCES) and synthetic CaseSensitivity() wrappers match direct
+		// hasMarker probes.
 		return reader.hasMarker(directory)
 	}
-	present := dirExact || fileExact
 	id := reader.pathID(directory)
 	reader.mu.Lock()
 	if load, ok := reader.markers[id]; ok {
 		reader.mu.Unlock()
 		return load()
 	}
-	if present {
-		reader.markers[id] = markerTrue
-	} else {
-		reader.markers[id] = markerFalse
-	}
+	reader.markers[id] = markerFalse
 	reader.mu.Unlock()
-	return present
+	return false
 }
 
 func (reader *Reader) newRoot(directory string) Cursor {
@@ -269,8 +276,7 @@ func (reader *Reader) observe(cursor Cursor, physicalDir string, entries vfs.Ent
 
 	entriesHaveGitignore := true
 	if useEntries && cursor.SourceReachable() {
-		found, _ := FindEntryName(entries.Files, ".gitignore", reader.useCaseSensitive)
-		entriesHaveGitignore = found
+		entriesHaveGitignore = FindEntryName(entries.Files, ".gitignore", reader.useCaseSensitive)
 	}
 
 	reader.mu.Lock()

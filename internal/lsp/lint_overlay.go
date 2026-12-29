@@ -133,6 +133,14 @@ func (fs *cachedLintQueryFS) ReadSourceBOM(filePath string) (bool, error) {
 	return utils.ReadSourceBOM(fs.sourceFS, filePath)
 }
 
+func (fs *cachedLintQueryFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	entries := fs.GetAccessibleEntries(path)
+	return hostfs.AccessibleDirectoryEntries{
+		Entries:  entries,
+		Complete: hostfs.DirectoryEntriesComplete(fs.sourceFS, path, entries),
+	}
+}
+
 func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) vfs.FS {
 	diskFS := newCachedLintQueryFS(baseFS)
 	return newCachedLintQueryFS(newFrozenLintTargetOverlayFS(diskFS, files, target))
@@ -222,18 +230,34 @@ func (fs *frozenLintTargetOverlayFS) DirectoryExists(directory tspath.RootedDire
 }
 
 func (fs *frozenLintTargetOverlayFS) GetAccessibleEntries(directory tspath.RootedDirectoryPath) vfs.Entries {
-	entries := fs.FS.GetAccessibleEntries(directory)
+	return fs.getAccessibleEntries(directory, false).Entries
+}
+
+func (fs *frozenLintTargetOverlayFS) GetAccessibleEntriesWithCompleteness(directory tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return fs.getAccessibleEntries(directory, true)
+}
+
+func (fs *frozenLintTargetOverlayFS) getAccessibleEntries(directory tspath.RootedDirectoryPath, checkCompleteness bool) hostfs.AccessibleDirectoryEntries {
+	var base hostfs.AccessibleDirectoryEntries
+	if checkCompleteness {
+		base = hostfs.GetAccessibleEntriesWithCompleteness(fs.FS, directory)
+	} else {
+		base.Entries = fs.FS.GetAccessibleEntries(directory)
+	}
 	canonical := fs.Realpath(directory.AsPath()).AsString()
 	if canonical == tspath.NormalizePath(directory.AsString()) {
-		return entries
+		return base
 	}
+	entries := base.Entries
 	entries.Files = slices.Clone(entries.Files)
 	entries.Directories = slices.Clone(entries.Directories)
 	caseSensitive := fs.CaseSensitivity().IsCaseSensitive()
+	addedOverlay := false
 	// Project only editor entries. Keep the selected lexical buffer reachable
 	// if its alias moves, and preserve the underlying directory's disk view.
 	for filePath := range fs.overlayFiles {
 		if relative, within := config.RelativePathWithinConfigRoot(filePath, canonical, caseSensitive); within && relative != "" {
+			addedOverlay = true
 			name, _, nested := strings.Cut(relative, "/")
 			if nested {
 				if !slices.Contains(entries.Directories, name) {
@@ -246,7 +270,20 @@ func (fs *frozenLintTargetOverlayFS) GetAccessibleEntries(directory tspath.Roote
 	}
 	slices.Sort(entries.Files)
 	slices.Sort(entries.Directories)
-	return entries
+	if !checkCompleteness {
+		return hostfs.AccessibleDirectoryEntries{Entries: entries}
+	}
+	if base.Complete {
+		return hostfs.AccessibleDirectoryEntries{Entries: entries, Complete: true}
+	}
+	if !addedOverlay {
+		return hostfs.AccessibleDirectoryEntries{Entries: entries, Complete: false}
+	}
+	complete := false
+	if overlay, ok := fs.FS.(*hostfs.OverlayVFS); ok {
+		complete = overlay.BaseFS() == nil || !overlay.BaseFS().DirectoryExists(directory)
+	}
+	return hostfs.AccessibleDirectoryEntries{Entries: entries, Complete: complete}
 }
 
 func (fs *frozenLintTargetOverlayFS) ReadSourceBOM(filePath string) (bool, error) {

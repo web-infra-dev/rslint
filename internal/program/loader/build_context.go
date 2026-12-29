@@ -525,6 +525,11 @@ func (d *configDepTrackingFS) GetAccessibleEntries(path tspath.RootedDirectoryPa
 	return d.FS.GetAccessibleEntries(path)
 }
 
+func (d *configDepTrackingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	d.recordDirectory(path.AsString())
+	return hostfs.GetAccessibleEntriesWithCompleteness(d.FS, path)
+}
+
 func (d *configDependencies) record(paths ...string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -678,6 +683,10 @@ func newMetadataView(source *programSourceFS, base *programMetadataState, probe 
 
 func (f *programSourceFS) SourceSnapshotFS() vfs.FS {
 	return f.FS
+}
+
+func (f *programSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
 func (f *programMetadataFS) isOverlaid(fileName string) bool {

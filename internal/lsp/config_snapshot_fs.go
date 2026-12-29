@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // configSnapshotFS freezes path bases for one discovery transaction. Git source
@@ -15,6 +16,15 @@ type configSnapshotFS struct {
 	mu               sync.Mutex
 	realpathSnapshot map[string]tspath.RootedPath
 	caseSensitive    bool
+}
+
+var _ hostfs.AccessibleDirectoryEntriesFS = (*configSnapshotFS)(nil)
+
+func (fsys *configSnapshotFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	if fsys == nil || fsys.FS == nil {
+		return hostfs.AccessibleDirectoryEntries{}
+	}
+	return hostfs.GetAccessibleEntriesWithCompleteness(fsys.FS, path)
 }
 
 func newConfigSnapshotFS(fsys vfs.FS) *configSnapshotFS {

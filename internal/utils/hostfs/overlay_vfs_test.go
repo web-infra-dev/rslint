@@ -532,6 +532,22 @@ func (f *emptyOverrideFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) 
 	return f.FS.GetAccessibleEntries(path)
 }
 
+type completenessForwardingFS struct {
+	vfs.FS
+	realpathOverride map[string]string
+}
+
+func (f *completenessForwardingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if override, ok := f.realpathOverride[tspath.NormalizePath(path.AsString())]; ok {
+		return tspath.RootedPathFromAbsolute(override)
+	}
+	return f.FS.Realpath(path)
+}
+
+func (f *completenessForwardingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return GetAccessibleEntriesWithCompleteness(f.FS, path)
+}
+
 func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 	t.Parallel()
 
@@ -659,6 +675,67 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		got := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
 		if got.IsComplete() || len(got.Files) != 0 || len(got.Directories) != 0 {
 			t.Fatalf("emptyOverrideFS must not be bypassed: %+v", got)
+		}
+	})
+
+	t.Run("AccessibleDirectoryEntriesFS wrapper forwards completeness and preserves Realpath", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		for _, overlay := range []*OverlayVFS{
+			NewTypedOverlayVFS(base, map[string]string{
+				"/repo/pkg/virtual.ts":    "export {};",
+				"/repo/virtual-only/a.ts": "export {};",
+			}),
+			NewTypedOverlayVFS(base, map[string]string{
+				"/repo/pkg/virtual.ts":    "export {};",
+				"/repo/virtual-only/a.ts": "export {};",
+			}).Snapshot(),
+		} {
+			forwarded := &completenessForwardingFS{
+				FS: overlay,
+				realpathOverride: map[string]string{
+					"/repo/pkg/virtual.ts": "/canonical/pkg/virtual.ts",
+				},
+			}
+			if got := forwarded.Realpath("/repo/pkg/virtual.ts").AsString(); got != "/canonical/pkg/virtual.ts" {
+				t.Fatalf("Realpath override lost: got %q", got)
+			}
+			outer := NewTypedOverlayVFS(forwarded, map[string]string{
+				"/repo/pkg/outer.ts":      "export {};",
+				"/repo/virtual-only/b.ts": "export {};",
+			})
+			for _, candidate := range []vfs.FS{
+				forwarded,
+				BundledFS(CachedFS(forwarded)),
+				outer,
+				outer.Snapshot(),
+				BundledFS(CachedFS(outer)),
+				BundledFS(CachedFS(outer.Snapshot())),
+			} {
+				if got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg"); got.IsComplete() {
+					t.Fatalf("%T over existing empty base dir must be incomplete: %+v", candidate, got)
+				}
+				if got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/virtual-only"); !got.IsComplete() {
+					t.Fatalf("%T over purely virtual dir must be complete: %+v", candidate, got)
+				}
+			}
+		}
+
+		readableBase := &sharedDirectoryEntriesFS{
+			entries:   vfs.Entries{Files: []string{"disk.ts"}},
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		readableOverlay := NewTypedOverlayVFS(readableBase, map[string]string{
+			"/repo/pkg/virtual.ts": "export {};",
+		})
+		forwardedReadable := &completenessForwardingFS{FS: readableOverlay}
+		for _, candidate := range []vfs.FS{forwardedReadable, BundledFS(CachedFS(forwardedReadable))} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
+			if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
+				t.Fatalf("%T over readable base + overlay = %+v", candidate, got)
+			}
 		}
 	})
 

@@ -286,6 +286,10 @@ func (f *frozenIdentityFS) GetAccessibleEntries(path tspath.RootedDirectoryPath)
 	return f.FS.GetAccessibleEntries(f.ioDirPath(path))
 }
 
+func (f *frozenIdentityFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
+}
+
 func (f *frozenIdentityFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	return f.FS.Stat(f.ioRootedPath(path))
 }
@@ -686,6 +690,10 @@ func (f *frozenFileSystem) DirectoryExists(path tspath.RootedDirectoryPath) bool
 
 func (f *frozenFileSystem) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
 	return f.FS.GetAccessibleEntries(f.ioDirPath(path))
+}
+
+func (f *frozenFileSystem) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
 }
 
 func (f *frozenFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
