@@ -4747,6 +4747,126 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		}
 	})
 
+	t.Run("full-program pool isolates semantic weights from ts-nocheck declaration-only files", func(t *testing.T) {
+		const semDeclRoot = "/reclaimable-semantic-isolated-from-ts-nocheck-decl"
+		const dtsCount = 31
+		entries := make(map[string]string, dtsCount+1)
+		roots := make([]string, 0, dtsCount+1)
+		for i := range dtsCount {
+			name := tspath.ResolvePath(semDeclRoot, fmt.Sprintf("d_%02d.d.ts", i))
+			roots = append(roots, name)
+			entries[name] = fmt.Sprintf("export declare const v: UnknownType%02d;\n", i)
+		}
+		var generatedSrc strings.Builder
+		generatedSrc.WriteString("// @ts-nocheck\n")
+		for i := range 64 {
+			fmt.Fprintf(&generatedSrc, "export const v%d = %d;\n", i, i)
+		}
+		generatedPath := tspath.ResolvePath(semDeclRoot, "generated.ts")
+		roots = append(roots, generatedPath)
+		entries[generatedPath] = generatedSrc.String()
+
+		for _, tc := range []struct {
+			name        string
+			declaration bool
+		}{
+			{name: "declaration false", declaration: false},
+			{name: "declaration true", declaration: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+				host := hostfs.CreateCompilerHost(semDeclRoot, fsys)
+				opts := &core.CompilerOptions{
+					Strict:              core.TSTrue,
+					Module:              core.ModuleKindESNext,
+					Target:              core.ScriptTargetES2022,
+					SkipDefaultLibCheck: core.TSTrue,
+				}
+				if tc.declaration {
+					opts.Declaration = core.TSTrue
+				}
+
+				baseCfg := testParsedCommandLine(opts, roots, host)
+				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				if err != nil {
+					t.Fatalf("baseline CreateProgram: %v", err)
+				}
+				baseProg := lintprogram.NewFromCompiler(baseRaw)
+
+				fullCfg := testParsedCommandLine(opts, roots, host)
+				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					fullCfg,
+					host,
+					false,
+					lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+				)
+				if err != nil {
+					t.Fatalf("full-program CreateProgram: %v", err)
+				}
+				fullProg := lintprogram.NewFromCompiler(fullRaw)
+				if got := fullProg.ConfiguredCheckerCount(); got != 2 {
+					t.Fatalf("ConfiguredCheckerCount = %d, want 2", got)
+				}
+
+				generatedSF := fullProg.GetSourceFile(generatedPath)
+				if generatedSF == nil || !fullRaw.SkipTypeChecking(generatedSF, false) {
+					t.Fatalf("fixture expected %q to skip semantic checking", generatedPath)
+				}
+
+				wantDiags := baseProg.NoEmitDiagnostics(ctx)
+				gotDiags := fullProg.NoEmitDiagnostics(ctx)
+				if !slices.Equal(diagSigs(gotDiags), diagSigs(wantDiags)) {
+					t.Fatalf("NoEmitDiagnostics mismatch:\ngot:  %v\nwant: %v", diagSigs(gotDiags), diagSigs(wantDiags))
+				}
+				if len(gotDiags) != dtsCount {
+					t.Fatalf("NoEmitDiagnostics count = %d, want %d TS2304 diagnostics", len(gotDiags), dtsCount)
+				}
+
+				seenFiles := make(map[string]struct{}, dtsCount)
+				for _, d := range gotDiags {
+					if d.Code() != diagnostics.Cannot_find_name_0.Code() || d.File() == nil || !d.File().IsDeclarationFile {
+						t.Fatalf("unexpected diagnostic %d on %v", d.Code(), d.File())
+					}
+					seenFiles[d.File().FileName().AsString()] = struct{}{}
+				}
+				if len(seenFiles) != dtsCount {
+					t.Fatalf("TS2304 diagnostics covered %d distinct files, want %d", len(seenFiles), dtsCount)
+				}
+
+				semCounts := make(map[*checker.Checker]int, 2)
+				checkedInputs := 0
+				for _, sf := range fullProg.SourceFiles() {
+					if fullRaw.SkipTypeChecking(sf, false) {
+						continue
+					}
+					checkedInputs++
+					if !sf.IsDeclarationFile {
+						t.Fatalf("unexpected non-declaration semantic input %q", sf.FileName())
+					}
+					c, release := fullProg.TypeCheckerForFile(ctx, sf)
+					semCounts[c]++
+					release()
+				}
+				if checkedInputs != dtsCount {
+					t.Fatalf("semantic inputs = %d, want %d", checkedInputs, dtsCount)
+				}
+
+				groups := make([]int, 0, fullProg.ConfiguredCheckerCount())
+				for _, count := range semCounts {
+					groups = append(groups, count)
+				}
+				for len(groups) < fullProg.ConfiguredCheckerCount() {
+					groups = append(groups, 0)
+				}
+				slices.Sort(groups)
+				if !slices.Equal(groups, []int{15, 16}) {
+					t.Fatalf("semantic pass checker distribution = %v, want [15 16]", groups)
+				}
+			})
+		}
+	})
+
 	t.Run("LPT balances skewed file sizes identically across root orders", func(t *testing.T) {
 		const skewRoot = "/reclaimable-skewed-lpt"
 		skewEntries := make(map[string]string, 64)

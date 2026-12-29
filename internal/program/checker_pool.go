@@ -74,12 +74,10 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 // so checker count scales accurately for both tiny subprojects and thin-root
 // projects with many transitive implementation, checked declaration, or
 // declaration-checked files. Bound lint targets configured via
-// ConfigureBoundTargets are partitioned via deterministic Graham LPT across all
-// checker slots; when declaration emission is enabled, remaining
-// declaration-eligible files (semantically checked first, then unchecked) are
-// balanced before non-declaration checked files (such as libraries) so heavy
-// library files do not serialize declaration diagnostics, and otherwise
-// remaining semantically checked files are balanced together.
+// ConfigureBoundTargets and remaining semantically checked or
+// declaration-eligible files are partitioned via deterministic Graham LPT using
+// separate per-phase weight vectors (lint, semantic, declaration) so each file
+// only contributes load to the passes that process it.
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
@@ -507,16 +505,24 @@ type weightedSourceFile struct {
 }
 
 // partitionFullProgramFilesBySyntaxWeight assigns full-program files across
-// checker slots via cumulative Graham LPT in phase-priority order:
-//  1. bound lint targets (targetBucket)
-//  2. semantically checked declaration-eligible files (checkedDeclBucket)
-//  3. remaining declaration-eligible files that skip semantic checks, such as
-//     // @ts-nocheck sources (declarationBucket)
-//  4. remaining semantically checked non-declaration files, such as checked
-//     .d.ts and default libraries (checkedOtherBucket)
+// checker slots via deterministic Graham LPT using separate per-phase weight
+// vectors (lint, semantic, declaration) so each file only counts toward the
+// passes that actually process it:
+//  1. bound lint targets (targetBucket) -> min lint weight, updating lint plus
+//     semantic and/or declaration weights if the file participates in those passes
+//  2. semantically checked declaration-eligible files (checkedDeclBucket) ->
+//     min declaration weight (tie-breaking on semantic weight), updating both
+//  3. semantically checked non-declaration files (checkedOtherBucket) ->
+//     min semantic weight, updating semantic weight only
+//  4. remaining declaration-eligible files that skip semantic checks, such as
+//     // @ts-nocheck sources (declarationBucket) -> min declaration weight,
+//     updating declaration weight only
 //
-// When declaration emission is disabled (isDeclarationEligible == nil), buckets
-// 2 and 3 are empty and all remaining checked files balance together in bucket 4.
+// Keeping semantic and declaration weights orthogonal ensures heavy checked
+// libraries (bucket 3) cannot serialize declaration checks (buckets 2/4), and
+// unchecked declaration-only files (bucket 4) cannot serialize semantic checks
+// (bucket 3). When declaration emission is disabled (isDeclarationEligible == nil),
+// buckets 2 and 4 are empty and all remaining checked files balance in bucket 3.
 func partitionFullProgramFilesBySyntaxWeight(
 	files []*ast.SourceFile,
 	checkerCount int,
@@ -527,8 +533,8 @@ func partitionFullProgramFilesBySyntaxWeight(
 	var (
 		targetBucket       []*ast.SourceFile
 		checkedDeclBucket  []*ast.SourceFile
-		declarationBucket  []*ast.SourceFile
 		checkedOtherBucket []*ast.SourceFile
+		declarationBucket  []*ast.SourceFile
 	)
 	if len(targetFiles) > 0 {
 		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
@@ -548,36 +554,55 @@ func partitionFullProgramFilesBySyntaxWeight(
 		switch {
 		case checked && declEligible:
 			checkedDeclBucket = append(checkedDeclBucket, file)
-		case declEligible:
-			declarationBucket = append(declarationBucket, file)
 		case checked:
 			checkedOtherBucket = append(checkedOtherBucket, file)
+		case declEligible:
+			declarationBucket = append(declarationBucket, file)
 		}
 	}
-	totalAssigned := len(targetBucket) + len(checkedDeclBucket) + len(declarationBucket) + len(checkedOtherBucket)
+	totalAssigned := len(targetBucket) + len(checkedDeclBucket) + len(checkedOtherBucket) + len(declarationBucket)
 	if totalAssigned == 0 {
 		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
 	}
 	associations := make(map[*ast.SourceFile]int, totalAssigned)
-	slotWeights := make([]int64, checkerCount)
-	assignWeightedBucket(associations, slotWeights, targetBucket)
-	assignWeightedBucket(associations, slotWeights, checkedDeclBucket)
-	assignWeightedBucket(associations, slotWeights, declarationBucket)
-	assignWeightedBucket(associations, slotWeights, checkedOtherBucket)
+	lintWeights := make([]int64, checkerCount)
+	semanticWeights := make([]int64, checkerCount)
+	declWeights := make([]int64, checkerCount)
+
+	for _, item := range sortFilesBySyntaxWeight(targetBucket) {
+		checked := isChecked != nil && isChecked(item.file)
+		declEligible := isDeclarationEligible != nil && isDeclarationEligible(item.file)
+		var tieBreak []int64
+		switch {
+		case checked:
+			tieBreak = semanticWeights
+		case declEligible:
+			tieBreak = declWeights
+		}
+		slot := minWeightSlot(lintWeights, tieBreak)
+		associations[item.file] = slot
+		lintWeights[slot] += item.weight
+		if checked {
+			semanticWeights[slot] += item.weight
+		}
+		if declEligible {
+			declWeights[slot] += item.weight
+		}
+	}
+	for _, item := range sortFilesBySyntaxWeight(checkedDeclBucket) {
+		slot := minWeightSlot(declWeights, semanticWeights)
+		associations[item.file] = slot
+		semanticWeights[slot] += item.weight
+		declWeights[slot] += item.weight
+	}
+	assignWeightedBucket(associations, semanticWeights, checkedOtherBucket)
+	assignWeightedBucket(associations, declWeights, declarationBucket)
 	return associations
 }
 
-// assignWeightedBucket assigns files to checker slots using deterministic
-// Longest Processing Time first (Graham LPT) greedy min-load scheduling,
-// accumulating assigned weights into slotWeights so subsequent buckets balance
-// combined load across all checkers.
-func assignWeightedBucket(
-	associations map[*ast.SourceFile]int,
-	slotWeights []int64,
-	files []*ast.SourceFile,
-) {
-	if len(files) == 0 || len(slotWeights) == 0 {
-		return
+func sortFilesBySyntaxWeight(files []*ast.SourceFile) []weightedSourceFile {
+	if len(files) == 0 {
+		return nil
 	}
 	items := make([]weightedSourceFile, len(files))
 	for i, file := range files {
@@ -593,17 +618,36 @@ func assignWeightedBucket(
 		}
 		return cmp.Compare(a.originalIndex, b.originalIndex)
 	})
-	for _, item := range items {
-		bestSlot := 0
-		bestWeight := slotWeights[0]
-		for slot := 1; slot < len(slotWeights); slot++ {
-			if slotWeights[slot] < bestWeight {
-				bestWeight = slotWeights[slot]
-				bestSlot = slot
-			}
+	return items
+}
+
+func minWeightSlot(primary, secondary []int64) int {
+	bestSlot := 0
+	for slot := 1; slot < len(primary); slot++ {
+		if primary[slot] < primary[bestSlot] ||
+			(primary[slot] == primary[bestSlot] && secondary != nil && secondary[slot] < secondary[bestSlot]) {
+			bestSlot = slot
 		}
-		associations[item.file] = bestSlot
-		slotWeights[bestSlot] += item.weight
+	}
+	return bestSlot
+}
+
+// assignWeightedBucket assigns files to checker slots using deterministic
+// Longest Processing Time first (Graham LPT) greedy min-load scheduling,
+// accumulating assigned weights into slotWeights so subsequent buckets balance
+// combined load across all checkers.
+func assignWeightedBucket(
+	associations map[*ast.SourceFile]int,
+	slotWeights []int64,
+	files []*ast.SourceFile,
+) {
+	if len(files) == 0 || len(slotWeights) == 0 {
+		return
+	}
+	for _, item := range sortFilesBySyntaxWeight(files) {
+		slot := minWeightSlot(slotWeights, nil)
+		associations[item.file] = slot
+		slotWeights[slot] += item.weight
 	}
 }
 
