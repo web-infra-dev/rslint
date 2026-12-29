@@ -30,6 +30,8 @@ func (m *Matcher) MakeRe() *RegexpMatcher {
 			switch {
 			case part.globstar:
 				parts = append(parts, globstar)
+			case part.affix != nil:
+				parts = append(parts, part.affix.regexSource())
 			case part.re != nil:
 				parts = append(parts, part.source)
 			default:

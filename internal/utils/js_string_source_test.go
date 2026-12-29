@@ -3,6 +3,7 @@ package utils
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -273,9 +274,9 @@ func TestParseJSStringLiteralSource_LegacyOctal(t *testing.T) {
 
 func TestParseJSStringLiteralSource_UnterminatedReturnsNil(t *testing.T) {
 	for _, src := range []string{
-		`"abc`,     // no closing quote
-		`"ab\`,     // ends on backslash
-		`"\u004`,   // truncated \u escape (still returns nil as the whole source is malformed overall: no closing quote)
+		`"abc`,   // no closing quote
+		`"ab\`,   // ends on backslash
+		`"\u004`, // truncated \u escape (still returns nil as the whole source is malformed overall: no closing quote)
 		``,
 		`"`,
 		`'`,
@@ -460,8 +461,8 @@ func TestParseJSStringLiteralSource_NestedBackslashEscapes(t *testing.T) {
 	src := `"\\\u0041"`
 	got := ParseJSStringLiteralSource(src)
 	want := []expectedUnit{
-		{'\\', 1, 3},    // \\ → \
-		{0x41, 3, 9},    // \u0041 → A (6 bytes)
+		{'\\', 1, 3}, // \\ → \
+		{0x41, 3, 9}, // \u0041 → A (6 bytes)
 	}
 	assertCodeUnits(t, "nested-\\\\\\u", src, got, want)
 
@@ -582,7 +583,7 @@ func TestParseJSStringLiteralSource_SourceCoverage(t *testing.T) {
 		`"\x41\x42"`,
 		`"\u0041\u0042"`,
 		`"\u{1F44D}Z"`,
-		"\"A\\\nB\"",          // with line continuation
+		"\"A\\\nB\"",           // with line continuation
 		"\"\U0001F44D\u00C1\"", // raw astral + raw 2-byte
 	}
 	for _, src := range srcs {
@@ -613,4 +614,174 @@ func TestParseJSStringLiteralSource_SourceCoverage(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseJSStringLiteralSource_OctalExhaustiveAndSingleAlloc(t *testing.T) {
+	// Verify every valid 1..3-digit octal value 0..255 decodes identically.
+	for v := range 256 {
+		var lit string
+		if v < 8 {
+			lit = fmt.Sprintf(`"\%o"`, v)
+		} else if v < 64 {
+			lit = fmt.Sprintf(`"\%02o"`, v)
+		} else {
+			lit = fmt.Sprintf(`"\%03o"`, v)
+		}
+		got := ParseJSStringLiteralSource(lit)
+		if len(got) != 1 || got[0].Value != uint32(v) || got[0].Start != 1 || got[0].End != len(lit)-1 {
+			t.Fatalf("ParseJSStringLiteralSource(%s) = %+v, want value %d span [1,%d)", lit, got, v, len(lit)-1)
+		}
+	}
+
+	// Verify single-allocation pre-sizing for strings, templates, and octal escapes.
+	longStr := `"` + strings.Repeat("abcdef0123456789", 16) + `"`
+	longTpl := "`" + strings.Repeat("abcdef0123456789", 16) + "`"
+	octalStr := `"\0\012\377\45\77\123"`
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{name: "string", fn: func() { _ = ParseJSStringLiteralSource(longStr) }},
+		{name: "template", fn: func() { _ = ParseJSTemplateLiteralSource(longTpl) }},
+		{name: "octal", fn: func() { _ = ParseJSStringLiteralSource(octalStr) }},
+	} {
+		if allocs := testing.AllocsPerRun(100, tc.fn); allocs != 1 {
+			t.Errorf("Parse %s allocs = %v, want 1", tc.name, allocs)
+		}
+	}
+}
+
+func TestParseJSLiteralSource_LargeEscapedCapacityAndAccuracy(t *testing.T) {
+	t.Run("unicode_escapes_1MiB", func(t *testing.T) {
+		const count = 174_762
+		body := strings.Repeat(`\u0061`, count)
+		for _, tc := range []struct {
+			name   string
+			source string
+			parse  func(string) []StringCodeUnit
+		}{
+			{name: "string", source: `"` + body + `"`, parse: ParseJSStringLiteralSource},
+			{name: "template", source: "`" + body + "`", parse: ParseJSTemplateLiteralSource},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := tc.parse(tc.source)
+				if len(got) != count {
+					t.Fatalf("len = %d, want %d", len(got), count)
+				}
+				if cap(got) != count {
+					t.Fatalf("cap = %d, want exact %d (source len %d)", cap(got), count, len(tc.source))
+				}
+				for _, idx := range []int{0, 1, count / 2, count - 1} {
+					want := StringCodeUnit{Value: 'a', Start: 1 + idx*6, End: 1 + (idx+1)*6}
+					if got[idx] != want {
+						t.Fatalf("got[%d] = %+v, want %+v", idx, got[idx], want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("line_continuations_1MiB", func(t *testing.T) {
+		const count = 524_288
+		body := strings.Repeat("\\\n", count)
+		for _, tc := range []struct {
+			name   string
+			source string
+			parse  func(string) []StringCodeUnit
+		}{
+			{name: "string", source: `"` + body + `"`, parse: ParseJSStringLiteralSource},
+			{name: "template", source: "`" + body + "`", parse: ParseJSTemplateLiteralSource},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := tc.parse(tc.source)
+				if got == nil {
+					t.Fatal("got nil, want non-nil empty slice")
+				}
+				if len(got) != 0 || cap(got) != 0 {
+					t.Fatalf("len=%d cap=%d, want 0/0", len(got), cap(got))
+				}
+			})
+		}
+	})
+
+	t.Run("large_alloc_counts_and_variants", func(t *testing.T) {
+		const repeatEscapes = 3000 // 18 KiB > maxDirectCodeUnitCapacity
+		escStr := `"` + strings.Repeat(`\u0061`, repeatEscapes) + `"`
+		escTpl := "`" + strings.Repeat(`\u0061`, repeatEscapes) + "`"
+		contStr := `"` + strings.Repeat("\\\n", repeatEscapes) + `"`
+		contTpl := "`" + strings.Repeat("\\\n", repeatEscapes) + "`"
+		asciiStr := `"` + strings.Repeat("a", 8192) + `"`
+		asciiTpl := "`" + strings.Repeat("a", 8192) + "`"
+		cjkStr := `"` + strings.Repeat("中", 2048) + `"`
+		cjkTpl := "`" + strings.Repeat("中", 2048) + "`"
+		astralStr := `"` + strings.Repeat("\U0001F44D", 2048) + `"`
+		astralTpl := "`" + strings.Repeat("\U0001F44D", 2048) + "`"
+		crlfTpl := "`" + strings.Repeat("\r\n", 4096) + "`"
+		substTpl := "`abc${" + strings.Repeat("x", 8192) + "}`"
+		unterminatedStr := `"` + strings.Repeat(`\u0061`, repeatEscapes)
+		unterminatedTpl := "`" + strings.Repeat(`\u0061`, repeatEscapes)
+
+		for _, tc := range []struct {
+			name      string
+			source    string
+			parse     func(string) []StringCodeUnit
+			wantNil   bool
+			wantLen   int
+			wantAlloc float64
+		}{
+			{name: "escaped_string", source: escStr, parse: ParseJSStringLiteralSource, wantLen: repeatEscapes, wantAlloc: 1},
+			{name: "escaped_template", source: escTpl, parse: ParseJSTemplateLiteralSource, wantLen: repeatEscapes, wantAlloc: 1},
+			{name: "continuation_string", source: contStr, parse: ParseJSStringLiteralSource, wantLen: 0, wantAlloc: 0},
+			{name: "continuation_template", source: contTpl, parse: ParseJSTemplateLiteralSource, wantLen: 0, wantAlloc: 0},
+			{name: "plain_ascii_string", source: asciiStr, parse: ParseJSStringLiteralSource, wantLen: 8192, wantAlloc: 1},
+			{name: "plain_ascii_template", source: asciiTpl, parse: ParseJSTemplateLiteralSource, wantLen: 8192, wantAlloc: 1},
+			{name: "cjk_string", source: cjkStr, parse: ParseJSStringLiteralSource, wantLen: 2048, wantAlloc: 1},
+			{name: "cjk_template", source: cjkTpl, parse: ParseJSTemplateLiteralSource, wantLen: 2048, wantAlloc: 1},
+			{name: "astral_string", source: astralStr, parse: ParseJSStringLiteralSource, wantLen: 4096, wantAlloc: 1},
+			{name: "astral_template", source: astralTpl, parse: ParseJSTemplateLiteralSource, wantLen: 4096, wantAlloc: 1},
+			{name: "crlf_template", source: crlfTpl, parse: ParseJSTemplateLiteralSource, wantLen: 4096, wantAlloc: 1},
+			{name: "early_subst_template", source: substTpl, parse: ParseJSTemplateLiteralSource, wantLen: 3, wantAlloc: 1},
+			{name: "unterminated_string", source: unterminatedStr, parse: ParseJSStringLiteralSource, wantNil: true, wantAlloc: 0},
+			{name: "unterminated_template", source: unterminatedTpl, parse: ParseJSTemplateLiteralSource, wantNil: true, wantAlloc: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := tc.parse(tc.source)
+				if tc.wantNil {
+					if got != nil {
+						t.Fatalf("got %d units, want nil", len(got))
+					}
+				} else {
+					if got == nil {
+						t.Fatal("got nil, want non-nil slice")
+					}
+					if len(got) != tc.wantLen || cap(got) != tc.wantLen {
+						t.Fatalf("len=%d cap=%d, want %d/%d", len(got), cap(got), tc.wantLen, tc.wantLen)
+					}
+				}
+				if allocs := testing.AllocsPerRun(5, func() { _ = tc.parse(tc.source) }); allocs != tc.wantAlloc {
+					t.Errorf("allocs = %v, want %v", allocs, tc.wantAlloc)
+				}
+			})
+		}
+
+		// Verify decoded content of large plain ASCII, astral, CRLF, and early-subst cases.
+		gotASCII := ParseJSStringLiteralSource(asciiStr)
+		if gotASCII[0] != (StringCodeUnit{Value: 'a', Start: 1, End: 2}) ||
+			gotASCII[8191] != (StringCodeUnit{Value: 'a', Start: 8192, End: 8193}) {
+			t.Fatalf("unexpected plain ASCII boundary units: first=%+v last=%+v", gotASCII[0], gotASCII[8191])
+		}
+		gotAstral := ParseJSTemplateLiteralSource(astralTpl)
+		if gotAstral[0] != (StringCodeUnit{Value: 0xD83D, Start: 1, End: 5}) ||
+			gotAstral[1] != (StringCodeUnit{Value: 0xDC4D, Start: 1, End: 5}) {
+			t.Fatalf("unexpected astral surrogate pair: %+v %+v", gotAstral[0], gotAstral[1])
+		}
+		gotCRLF := ParseJSTemplateLiteralSource(crlfTpl)
+		if gotCRLF[0] != (StringCodeUnit{Value: '\n', Start: 1, End: 3}) ||
+			gotCRLF[4095] != (StringCodeUnit{Value: '\n', Start: 8191, End: 8193}) {
+			t.Fatalf("unexpected CRLF template units: first=%+v last=%+v", gotCRLF[0], gotCRLF[4095])
+		}
+		assertCodeUnits(t, "early-subst", substTpl, ParseJSTemplateLiteralSource(substTpl), []expectedUnit{
+			{'a', 1, 2}, {'b', 2, 3}, {'c', 3, 4},
+		})
+	})
 }

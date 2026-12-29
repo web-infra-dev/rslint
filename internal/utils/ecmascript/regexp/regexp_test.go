@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dlclark/regexp2"
 )
 
 func TestNormalizeAnnexBEscapesForParser(t *testing.T) {
@@ -907,6 +909,57 @@ func TestValidateMatchesCompileAndDoesNotEvictCache(t *testing.T) {
 	}
 }
 
+func TestCompileCaseInsensitiveBitmasks(t *testing.T) {
+	// Verify parseFlags accepts every valid flag combination and rejects duplicates
+	// and unsupported flags with identical error kinds.
+	validFlags := []string{"", "i", "m", "s", "u", "y", "g", "d", "imsuygd", "dgyusmi"} // cspell:ignore imsuygd dgyusmi
+	for _, flags := range validFlags {
+		if _, err := parseFlags(flags); err != nil {
+			t.Errorf("parseFlags(%q) unexpected error: %v", flags, err)
+		}
+	}
+	for _, flags := range []string{"ii", "mm", "ss", "uu", "yy", "gg", "dd", "igi", "dgd", "v", "vv", "z", "zz", "iz", "😀"} {
+		if _, err := parseFlags(flags); !errors.Is(err, ErrUnsupportedFlag) {
+			t.Errorf("parseFlags(%q) error = %v, want ErrUnsupportedFlag", flags, err)
+		}
+	}
+
+	// Verify modifierGroup bitmask handling across enable/disable combinations.
+	for _, tc := range []struct {
+		source  string
+		wantOK  bool
+		wantI   bool
+		wantM   bool
+		wantS   bool
+		wantLen int
+	}{
+		{source: "(?i:a)", wantOK: true, wantI: true, wantLen: 4},
+		{source: "(?ims:a)", wantOK: true, wantI: true, wantM: true, wantS: true, wantLen: 6},
+		{source: "(?i-ms:a)", wantOK: true, wantI: true, wantM: false, wantS: false, wantLen: 7},
+		{source: "(?-i:a)", wantOK: true, wantI: false, wantLen: 5},
+		{source: "(?ii:a)", wantOK: false},
+		{source: "(?mm:a)", wantOK: false},
+		{source: "(?ss:a)", wantOK: false},
+		{source: "(?i-i:a)", wantOK: false},
+		{source: "(?m-m:a)", wantOK: false},
+		{source: "(?s-s:a)", wantOK: false},
+		{source: "(?--i:a)", wantOK: false},
+		{source: "(?-:a)", wantOK: false},
+		{source: "(?u:a)", wantOK: false},
+		{source: "(?:a)", wantOK: false},
+	} {
+		got, width, ok := modifierGroup(tc.source, rewriteOptions{})
+		if ok != tc.wantOK {
+			t.Errorf("modifierGroup(%q) ok = %v, want %v", tc.source, ok, tc.wantOK)
+			continue
+		}
+		if ok && (width != tc.wantLen || got.ignoreCase != tc.wantI || got.multiline != tc.wantM || got.dotAll != tc.wantS) {
+			t.Errorf("modifierGroup(%q) = (%+v, %d), want (i=%v m=%v s=%v, %d)",
+				tc.source, got, width, tc.wantI, tc.wantM, tc.wantS, tc.wantLen)
+		}
+	}
+}
+
 func BenchmarkValidateDistinctPatterns(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		b.ReportAllocs()
@@ -926,4 +979,191 @@ func BenchmarkValidateDistinctPatterns(b *testing.B) {
 			}
 		})
 	})
+}
+
+func TestBackendPoolLargeThenSmallHeapRetention(t *testing.T) {
+	pattern, err := compilePattern(patternKey{source: `^([a-z])+$`, flags: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give backends headroom under -race so the large match succeeds cleanly
+	// rather than timing out (proving GC reclamation, not timeout discard).
+	_ = pattern.backends.Get()
+	pattern.backends.New = func() any {
+		re := regexp2.MustCompile(pattern.rewritten, pattern.options)
+		re.MatchTimeout = 10 * time.Second
+		return re
+	}
+	re := &RegExp{pattern: pattern}
+	if !re.Test("a") {
+		t.Fatal("initial small match failed")
+	}
+
+	readLiveHeap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	before := readLiveHeap()
+
+	// Scope the large subject inside a helper so it is unreachable after return.
+	// 512 KiB of repeated single-char captures grows regexp2's runner buffers to
+	// ~44 MiB; sync.Pool lets GC reclaim all idle backends and their buffers.
+	runLarge := func() {
+		large := strings.Repeat("a", 512<<10)
+		matched, matchErr := re.TestOrError(large)
+		if matchErr != nil || !matched {
+			t.Fatalf("large match = (%v, %v), want (true, nil)", matched, matchErr)
+		}
+	}
+	runLarge()
+
+	if !re.Test("a") {
+		t.Fatal("post-large small match failed")
+	}
+
+	after := readLiveHeap()
+	runtime.KeepAlive(pattern)
+	runtime.KeepAlive(re)
+	const maxAllowedRetained = 16 << 20
+	if after > before+maxAllowedRetained {
+		t.Fatalf("live heap grew from %d to %d (+%d bytes) after large-then-small match; backend buffers appear retained",
+			before, after, after-before)
+	}
+}
+
+func TestBackendPoolShortInputLargeRepetitionHeapRetention(t *testing.T) {
+	pattern, err := compilePattern(patternKey{source: `^(?:b|(a?){524288})$`, flags: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give backends headroom under -race so the 524,288-iteration match succeeds
+	// cleanly rather than timing out.
+	_ = pattern.backends.Get()
+	pattern.backends.New = func() any {
+		re := regexp2.MustCompile(pattern.rewritten, pattern.options)
+		re.MatchTimeout = 10 * time.Second
+		return re
+	}
+	re := &RegExp{pattern: pattern}
+	if !re.Test("b") {
+		t.Fatal("initial small match failed")
+	}
+
+	readLiveHeap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	before := readLiveHeap()
+
+	// A 1-byte match against a large mandatory repetition grows regexp2's
+	// backtracking and capture buffers to ~64 MiB. Keeping the pattern alive
+	// across GC verifies that sync.Pool reclaims those buffers without relying
+	// on subject-size or pattern-shape heuristics.
+	matched, matchErr := re.TestOrError("a")
+	if matchErr != nil || !matched {
+		t.Fatalf("short-input large-repetition match = (%v, %v), want (true, nil)", matched, matchErr)
+	}
+	if !re.Test("b") {
+		t.Fatal("post-repetition small match failed")
+	}
+
+	after := readLiveHeap()
+	runtime.KeepAlive(pattern)
+	runtime.KeepAlive(re)
+	const maxAllowedRetained = 16 << 20
+	if after > before+maxAllowedRetained {
+		t.Fatalf("live heap grew from %d to %d (+%d bytes) after short-input large-repetition match; backend buffers appear retained",
+			before, after, after-before)
+	}
+}
+
+func TestBackendPoolDiscardsOnTimeout(t *testing.T) {
+	subject := strings.Repeat("a", 200) // small subject, triggers timeout
+
+	for _, tc := range []struct {
+		name      string
+		trigger   func(t *testing.T, re *RegExp)
+		checkGood func(t *testing.T, re *RegExp)
+	}{
+		{
+			name: "TestOrError",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				matched, err := re.TestOrError(subject)
+				if err == nil || matched {
+					t.Fatalf("TestOrError timeout = (%v, %v), want (false, non-nil err)", matched, err)
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				matched, err := re.TestOrError("ab")
+				if err != nil || !matched {
+					t.Fatalf("post-timeout TestOrError(\"ab\") = (%v, %v), want (true, nil)", matched, err)
+				}
+			},
+		},
+		{
+			name: "TestRunes",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				if re.TestRunes([]rune(subject)) {
+					t.Fatal("TestRunes timeout = true, want false")
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				if !re.TestRunes([]rune("ab")) {
+					t.Fatal("post-timeout TestRunes(\"ab\") = false, want true")
+				}
+			},
+		},
+		{
+			name: "ReplaceFirst",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.ReplaceFirst(subject, "x")
+				if err == nil || got != subject {
+					t.Fatalf("ReplaceFirst timeout = (%q, %v), want unchanged input and non-nil err", got, err)
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.ReplaceFirst("ab", "x")
+				if err != nil || got != "x" {
+					t.Fatalf("post-timeout ReplaceFirst(\"ab\") = (%q, %v), want (\"x\", nil)", got, err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pattern, err := compilePattern(patternKey{source: `^(a+)+b$`, flags: ""})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Drain initial backend and provide a short-timeout backend so the
+			// trigger always times out quickly (even if -race drops sync.Pool puts).
+			_ = pattern.backends.Get()
+			pattern.backends.New = func() any {
+				b := regexp2.MustCompile(pattern.rewritten, pattern.options)
+				b.MatchTimeout = time.Nanosecond
+				return b
+			}
+
+			re := &RegExp{pattern: pattern}
+			tc.trigger(t, re)
+			pattern.backends.New = nil
+			if got := pattern.backends.Get(); got != nil {
+				t.Fatalf("timed-out backend %p was returned to sync.Pool", got)
+			}
+
+			// Subsequent normal match compiles a fresh backend with default MatchTimeout.
+			tc.checkGood(t, re)
+		})
+	}
 }

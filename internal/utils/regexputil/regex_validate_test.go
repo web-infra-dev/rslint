@@ -40,9 +40,13 @@ func TestRegexPatternLiteral(t *testing.T) {
 		{name: "escaped line feed", pattern: "\\\n", flags: RegexFlags{Unicode: true}},
 		{name: "lone surrogate", pattern: high, flags: RegexFlags{Unicode: true}, want: `/\uD800/u`, ok: true},
 		{name: "surrogate pair", pattern: "😀", flags: RegexFlags{Unicode: true}, want: `/\uD83D\uDE00/u`, ok: true},
+		{name: "wtf8 surrogate pair combined", pattern: ecmascript.StringFromCodeUnits([]uint16{0xD83D}) + ecmascript.StringFromCodeUnits([]uint16{0xDE00}), flags: RegexFlags{Unicode: true}, want: `/\uD83D\uDE00/u`, ok: true},
+		{name: "bmp utf8", pattern: "中文a/b", flags: RegexFlags{Unicode: true}, want: `/中文a\/b/u`, ok: true},
+		{name: "escaped astral", pattern: `\😀`, flags: RegexFlags{Unicode: true}},
 		{name: "escaped surrogate", pattern: `\` + high, flags: RegexFlags{Unicode: true}},
 		{name: "trailing backslash", pattern: `\`, flags: RegexFlags{Unicode: true}},
 		{name: "invalid utf8", pattern: string([]byte{0xFF}), flags: RegexFlags{Unicode: true}},
+		{name: "truncated utf8", pattern: string([]byte{0xC2}), flags: RegexFlags{Unicode: true}},
 	}
 
 	for _, test := range tests {

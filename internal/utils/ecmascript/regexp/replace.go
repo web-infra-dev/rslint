@@ -14,12 +14,12 @@ func (r *RegExp) ReplaceFirst(input, replacement string) (string, error) {
 	if re == nil {
 		return input, nil
 	}
-	if pooled {
-		defer r.pattern.backends.Put(re)
-	}
 	captures := r.pattern.captures
 	runes := []rune(input)
 	match, err := re.FindRunesMatch(runes)
+	if pooled && err == nil {
+		defer r.pattern.backends.Put(re)
+	}
 	if err != nil || match == nil {
 		return input, err
 	}

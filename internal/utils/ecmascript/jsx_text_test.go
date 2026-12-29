@@ -5,6 +5,7 @@ package ecmascript
 import (
 	"slices"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestJSXTextTokenValuesEqual(t *testing.T) {
@@ -80,5 +81,59 @@ func TestProjectedJSXValuesPreserveCodeUnitsAndSourceNewlines(t *testing.T) {
 	wantAttribute := []uint16{'&', 'a', 'm', 'p', ';', '\r', '\n', '\r', '\n', 0xd800}
 	if !slices.Equal(text, wantText) || !slices.Equal(attribute, wantAttribute) {
 		t.Fatalf("JSX values = %x/%x", text, attribute)
+	}
+}
+
+func TestDecodeJSXFastPathsAndSurrogates(t *testing.T) {
+	high := StringFromCodeUnits([]uint16{0xD83D})
+	low := StringFromCodeUnits([]uint16{0xDE00})
+	replacement := string(utf8.RuneError)
+
+	for _, tc := range []struct {
+		name          string
+		raw           string
+		wantEntities  string
+		wantText      string
+		wantAttribute string
+	}{
+		{name: "empty", raw: "", wantEntities: "", wantText: "", wantAttribute: ""},
+		{name: "plain ASCII", raw: "noopener noreferrer", wantEntities: "noopener noreferrer", wantText: "noopener noreferrer", wantAttribute: "noopener noreferrer"},
+		{name: "plain UTF-8 with astral", raw: "你好 😀 мир", wantEntities: "你好 😀 мир", wantText: "你好 😀 мир", wantAttribute: "你好 😀 мир"},
+		{name: "CRLF without entities", raw: "line1\r\nline2", wantEntities: "line1\r\nline2", wantText: "line1\nline2", wantAttribute: "line1\r\nline2"},
+		{name: "lone CR without entities", raw: "line1\rline2", wantEntities: "line1\rline2", wantText: "line1\rline2", wantAttribute: "line1\rline2"},
+		{name: "WTF-8 lone surrogate", raw: "a" + high + "b", wantEntities: "a" + replacement + "b", wantText: "a" + high + "b", wantAttribute: "a" + high + "b"},
+		{name: "WTF-8 surrogate pair", raw: "a" + high + low + "b", wantEntities: "a😀b", wantText: "a😀b", wantAttribute: "a😀b"},
+		{name: "invalid UTF-8 byte", raw: "a\xFFb", wantEntities: "a" + replacement + "b", wantText: "a" + replacement + "b", wantAttribute: "a" + replacement + "b"},
+		{name: "invalid UTF-8 with entity", raw: "\xFF&amp;", wantEntities: replacement + "&", wantText: replacement + "&", wantAttribute: replacement + "&"},
+		{name: "unterminated ampersand", raw: "a & b", wantEntities: "a & b", wantText: "a & b", wantAttribute: "a & b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DecodeJSXEntities(tc.raw); got != tc.wantEntities {
+				t.Errorf("DecodeJSXEntities(%q) = %q, want %q", tc.raw, got, tc.wantEntities)
+			}
+			if got := DecodeJSXText(tc.raw); got != tc.wantText {
+				t.Errorf("DecodeJSXText(%q) = %q, want %q", tc.raw, got, tc.wantText)
+			}
+			if got := DecodeJSXAttribute(tc.raw); got != tc.wantAttribute {
+				t.Errorf("DecodeJSXAttribute(%q) = %q, want %q", tc.raw, got, tc.wantAttribute)
+			}
+		})
+	}
+}
+
+func TestDecodeJSXZeroAllocFastPath(t *testing.T) {
+	for _, raw := range []string{"plain ASCII text", "你好 😀 valid UTF-8"} {
+		if allocs := testing.AllocsPerRun(100, func() { _ = DecodeJSXEntities(raw) }); allocs != 0 {
+			t.Errorf("DecodeJSXEntities(%q) allocs = %v, want 0", raw, allocs)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = DecodeJSXText(raw) }); allocs != 0 {
+			t.Errorf("DecodeJSXText(%q) allocs = %v, want 0", raw, allocs)
+		}
+		if allocs := testing.AllocsPerRun(100, func() { _ = DecodeJSXAttribute(raw) }); allocs != 0 {
+			t.Errorf("DecodeJSXAttribute(%q) allocs = %v, want 0", raw, allocs)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = DecodeJSXAttribute("line1\r\nline2") }); allocs != 0 {
+		t.Errorf("DecodeJSXAttribute(CRLF) allocs = %v, want 0", allocs)
 	}
 }

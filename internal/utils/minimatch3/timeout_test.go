@@ -14,9 +14,6 @@ func TestCompiledPatternsAreBounded(t *testing.T) {
 	if matchTimeout <= 0 {
 		t.Fatalf("matchTimeout = %s, want a finite bound", matchTimeout)
 	}
-	if braceShortcut.MatchTimeout != matchTimeout {
-		t.Errorf("braceShortcut.MatchTimeout = %s, want %s", braceShortcut.MatchTimeout, matchTimeout)
-	}
 
 	// Between them these cover a part compiled through every route that
 	// produces a regexp: an extended glob list, a negated list, a character

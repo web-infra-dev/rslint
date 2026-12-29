@@ -99,30 +99,48 @@ type flagSet struct {
 // driven rather than what matches, so they are accepted and ignored. `y` does
 // change what matches and is kept.
 func parseFlags(flags string) (flagSet, error) {
+	const (
+		flagIgnoreCase uint8 = 1 << iota
+		flagMultiline
+		flagDotAll
+		flagUnicode
+		flagSticky
+		flagGlobal
+		flagIndices
+	)
 	var set flagSet
-	seen := map[rune]bool{}
+	var seen uint8
 	for _, flag := range flags {
-		if seen[flag] {
-			return set, fmt.Errorf("%w: %q given twice", ErrUnsupportedFlag, flag)
-		}
-		seen[flag] = true
+		var bit uint8
 		switch flag {
 		case 'i':
+			bit = flagIgnoreCase
 			set.ignoreCase = true
 		case 'm':
+			bit = flagMultiline
 			set.multiline = true
 		case 's':
+			bit = flagDotAll
 			set.dotAll = true
 		case 'u':
+			bit = flagUnicode
 			set.unicode = true
 		case 'y':
+			bit = flagSticky
 			set.sticky = true
-		case 'g', 'd':
+		case 'g':
+			bit = flagGlobal
+		case 'd':
+			bit = flagIndices
 		case 'v':
 			return set, fmt.Errorf("%w: %q", ErrUnsupportedFlag, flag)
 		default:
 			return set, fmt.Errorf("%w: %q", ErrUnsupportedFlag, flag)
 		}
+		if seen&bit != 0 {
+			return set, fmt.Errorf("%w: %q given twice", ErrUnsupportedFlag, flag)
+		}
+		seen |= bit
 	}
 	return set, nil
 }
@@ -243,7 +261,7 @@ func (r *RegExp) TestRunes(runes []rune) bool {
 		return false
 	}
 	matched, err := re.MatchRunes(runes)
-	if pooled {
+	if pooled && err == nil {
 		r.pattern.backends.Put(re)
 	}
 	return err == nil && matched
@@ -268,7 +286,7 @@ func (r *RegExp) TestOrError(s string) (bool, error) {
 		return false, nil
 	}
 	matched, err := re.MatchString(s)
-	if pooled {
+	if pooled && err == nil {
 		r.pattern.backends.Put(re)
 	}
 	return matched, err

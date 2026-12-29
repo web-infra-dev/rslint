@@ -12,6 +12,9 @@ import (
 // as decoded text in direct attribute values. Invalid or unterminated
 // references remain in the result, matching the JSX token reader.
 func DecodeJSXEntities(raw string) string {
+	if strings.IndexByte(raw, '&') < 0 && utf8.ValidString(raw) {
+		return raw
+	}
 	units := make([]jsxDecodedUnit, 0, len(raw))
 	for pos := 0; pos < len(raw); {
 		if raw[pos] == '&' {
@@ -199,6 +202,9 @@ func DecodeJSXText(raw string) string { return decodeJSXValue(raw, true) }
 // DecodeJSXAttribute exposes a quoted JSX attribute's unquoted value.
 func DecodeJSXAttribute(raw string) string { return decodeJSXValue(raw, false) }
 func decodeJSXValue(raw string, fold bool) string {
+	if strings.IndexByte(raw, '&') < 0 && (!fold || strings.IndexByte(raw, '\r') < 0) && utf8.ValidString(raw) {
+		return raw
+	}
 	iterator := jsxTextCodeUnits{raw: raw, foldCRLF: fold}
 	units := make([]uint16, 0, len(raw))
 	for {

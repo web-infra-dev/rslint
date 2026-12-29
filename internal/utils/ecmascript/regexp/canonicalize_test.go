@@ -2,7 +2,9 @@ package regexp
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // Every expectation here is what `new RegExp("^"+x+"$", flags).test(y)` answers
@@ -175,4 +177,172 @@ func unicode17Pairs() [][2]rune {
 		}
 	}
 	return pairs
+}
+
+// referenceCaseExtras preserves the original full-table scan over
+// CaseEquivalenceGroups to verify exact parity of optimized caseExtras.
+func referenceCaseExtras(atoms []classAtom, unicodeMode bool) string {
+	covers := func(r rune) bool {
+		return slices.ContainsFunc(atoms, func(atom classAtom) bool { return atom.covers(r) })
+	}
+	var extras strings.Builder
+	for _, members := range CaseEquivalenceGroups(unicodeMode) {
+		if !slices.ContainsFunc(members, covers) {
+			continue
+		}
+		for _, member := range members {
+			if !covers(member) {
+				extras.WriteString(literalRune(member))
+			}
+		}
+	}
+	return extras.String()
+}
+
+// decodeCaseExtrasRunes parses the literalRune output of caseExtras into the
+// list of runes it emits, verifying no malformed escape sequences exist.
+func decodeCaseExtrasRunes(t *testing.T, s string) []rune {
+	t.Helper()
+	var runes []rune
+	for i := 0; i < len(s); {
+		if s[i] == '\\' {
+			esc, err := decodeEscape(s, i+1, escapeContext{inClass: true})
+			if err != nil || esc.kind != escapeRune {
+				t.Fatalf("unexpected escape in caseExtras %q at %d: %+v, %v", s, i, esc, err)
+			}
+			runes = append(runes, esc.r)
+			i += 1 + esc.width
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		runes = append(runes, r)
+		i += size
+	}
+	return runes
+}
+
+func TestCaseExtrasExhaustiveParity(t *testing.T) {
+	// Verify the non-Unicode ASCII partition invariant that asciiCaseExtras relies on.
+	for r := rune(0); r < utf8.RuneSelf; r++ {
+		got := CaseEquivalents(r, false)
+		switch {
+		case r >= 'A' && r <= 'Z':
+			if !slices.Equal(got, []rune{r, r + ('a' - 'A')}) {
+				t.Fatalf("CaseEquivalents(%q, false) = %U", r, got)
+			}
+		case r >= 'a' && r <= 'z':
+			if !slices.Equal(got, []rune{r - ('a' - 'A'), r}) {
+				t.Fatalf("CaseEquivalents(%q, false) = %U", r, got)
+			}
+		default:
+			if got != nil {
+				t.Fatalf("CaseEquivalents(%U, false) = %U, want nil", r, got)
+			}
+		}
+	}
+	for _, group := range CaseEquivalenceGroups(false) {
+		hasASCII, hasNonASCII := false, false
+		for _, r := range group {
+			if r < utf8.RuneSelf {
+				hasASCII = true
+			} else {
+				hasNonASCII = true
+			}
+		}
+		if hasASCII && hasNonASCII {
+			t.Fatalf("non-Unicode group %U crosses ASCII boundary", group)
+		}
+	}
+
+	assertParity := func(t *testing.T, label string, atoms []classAtom, unicodeMode bool) {
+		t.Helper()
+		gotStr := caseExtras(atoms, unicodeMode)
+		wantStr := referenceCaseExtras(atoms, unicodeMode)
+		got := decodeCaseExtrasRunes(t, gotStr)
+		want := decodeCaseExtrasRunes(t, wantStr)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s (unicode=%v): got %U (%q), want %U (%q)", label, unicodeMode, got, gotStr, want, wantStr)
+			return
+		}
+		// Ensure no duplicate runes were emitted.
+		for i := 1; i < len(got); i++ {
+			if got[i] == got[i-1] {
+				t.Errorf("%s (unicode=%v): duplicate rune %U in %q", label, unicodeMode, got[i], gotStr)
+			}
+		}
+	}
+
+	for _, unicodeMode := range []bool{false, true} {
+		// Every ASCII rune individually.
+		for r := rune(0); r < utf8.RuneSelf; r++ {
+			assertParity(t, "ascii_rune", []classAtom{{kind: classRune, lo: r}}, unicodeMode)
+		}
+		// Every member of every case equivalence group (plus adjacent non-members).
+		for _, group := range CaseEquivalenceGroups(unicodeMode) {
+			for _, r := range group {
+				assertParity(t, "group_member", []classAtom{{kind: classRune, lo: r}}, unicodeMode)
+			}
+			// Partial group subset (all but last member) exercises duplicate-group skipping.
+			if len(group) >= 2 {
+				subset := make([]classAtom, 0, len(group)-1)
+				for _, r := range group[:len(group)-1] {
+					subset = append(subset, classAtom{kind: classRune, lo: r})
+				}
+				assertParity(t, "group_subset", subset, unicodeMode)
+			}
+		}
+
+		// Diverse ranges, multi-atom classes, sets, dashes, overlaps, and Unicode boundaries.
+		atomCases := []struct {
+			name  string
+			atoms []classAtom
+		}{
+			{name: "empty", atoms: nil},
+			{name: "set_only", atoms: []classAtom{{kind: classSet, text: `\d`}}},
+			{name: "dash_only", atoms: []classAtom{{kind: classDash, lo: '-'}}},
+			{name: "ascii_lower", atoms: []classAtom{{kind: classRange, lo: 'a', hi: 'z'}}},
+			{name: "ascii_upper", atoms: []classAtom{{kind: classRange, lo: 'A', hi: 'Z'}}},
+			{name: "ascii_both_and_digits", atoms: []classAtom{
+				{kind: classRange, lo: '0', hi: '9'},
+				{kind: classRange, lo: 'A', hi: 'Z'},
+				{kind: classRune, lo: '_'},
+				{kind: classRange, lo: 'a', hi: 'z'},
+			}},
+			{name: "ascii_cross_punct", atoms: []classAtom{{kind: classRange, lo: 'A', hi: 'z'}}},
+			{name: "ascii_partial_overlap", atoms: []classAtom{
+				{kind: classRange, lo: 'a', hi: 'm'},
+				{kind: classRange, lo: 'G', hi: 'S'},
+				{kind: classRune, lo: 'k'},
+				{kind: classRune, lo: 'K'},
+			}},
+			{name: "ascii_to_long_s", atoms: []classAtom{{kind: classRange, lo: 'a', hi: 0x017F}}},
+			{name: "ascii_to_kelvin", atoms: []classAtom{{kind: classRange, lo: 'Z', hi: 0x212A}}},
+			{name: "latin_supplement", atoms: []classAtom{{kind: classRange, lo: 0x00C0, hi: 0x024F}}},
+			{name: "greek_sigma_partial", atoms: []classAtom{
+				{kind: classRune, lo: 0x03A3},
+				{kind: classRune, lo: 0x03C3},
+			}},
+			{name: "greek_block", atoms: []classAtom{{kind: classRange, lo: 0x0370, hi: 0x03FF}}},
+			{name: "eszett_range", atoms: []classAtom{{kind: classRange, lo: 0x00DF, hi: 0x1E9E}}},
+			{name: "ligatures", atoms: []classAtom{{kind: classRange, lo: 0xFB00, hi: 0xFB10}}},
+			{name: "deseret_astral", atoms: []classAtom{{kind: classRange, lo: 0x10400, hi: 0x10427}}},
+			{name: "unicode17_garay", atoms: []classAtom{{kind: classRange, lo: 0x10D50, hi: 0x10D65}}},
+			{name: "unicode17_beria", atoms: []classAtom{{kind: classRange, lo: 0x16EA0, hi: 0x16EBB}}},
+			{name: "full_bmp", atoms: []classAtom{{kind: classRange, lo: 0x0000, hi: 0xFFFF}}},
+			{name: "full_unicode", atoms: []classAtom{{kind: classRange, lo: 0x0000, hi: 0x10FFFF}}},
+			{name: "non_word_iu", atoms: nonWordClassAtoms(rewriteOptions{ignoreCase: true, unicode: true})},
+			{name: "mixed_set_and_runes", atoms: []classAtom{
+				{kind: classSet, text: `\d`},
+				{kind: classDash, lo: '-'},
+				{kind: classRune, lo: 'a'},
+				{kind: classRune, lo: 'a'},
+				{kind: classRune, lo: 0x03C2},
+			}},
+		}
+		for _, tc := range atomCases {
+			assertParity(t, tc.name, tc.atoms, unicodeMode)
+		}
+	}
 }

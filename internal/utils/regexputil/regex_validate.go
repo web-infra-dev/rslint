@@ -893,9 +893,12 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 		}
 		return offset
 	}
-	units := ecmascript.StringCodeUnits(pattern)
-	if ecmascript.StringFromCodeUnits(units) != pattern {
-		return "", nil, 0, false
+	validUTF8 := utf8.ValidString(pattern)
+	if !validUTF8 {
+		units := ecmascript.StringCodeUnits(pattern)
+		if ecmascript.StringFromCodeUnits(units) != pattern {
+			return "", nil, 0, false
+		}
 	}
 
 	var literal strings.Builder
@@ -931,15 +934,22 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 	}
 
 	writeString("/", 0)
-	if len(units) == 0 {
+	if len(pattern) == 0 {
 		writeString("(?:)", 0)
 	}
 
 	escaped := false
 	escapeStart := -1
-	unitIndex := 0
 	for sourceStart := 0; sourceStart < len(pattern); {
-		r, size := ecmascript.DecodeStringRune(pattern[sourceStart:])
+		var r rune
+		var size int
+		if b := pattern[sourceStart]; b < utf8.RuneSelf {
+			r, size = rune(b), 1
+		} else if validUTF8 {
+			r, size = utf8.DecodeRuneInString(pattern[sourceStart:])
+		} else {
+			r, size = ecmascript.DecodeStringRune(pattern[sourceStart:])
+		}
 		originalSourceStart := patternOffset(sourceStart)
 		if escaped && trackOffsets &&
 			(r == '\n' || r == '\r' || r == 0x2028 || r == 0x2029 || r >= 0xD800 && r <= 0xDFFF || r > 0xFFFF) {
@@ -950,20 +960,20 @@ func buildRegexPatternLiteral(pattern string, flags RegexFlags, trackOffsets boo
 			writeString("q", escapeStart)
 			escaped = false
 			escapeStart = -1
-			unitIndex++
-			if r > 0xFFFF {
-				unitIndex++
-			}
 			sourceStart += size
 			continue
 		}
+		var unitBuf [2]uint16
 		unitCount := 1
 		if r > 0xFFFF {
+			high, low := utf16.EncodeRune(r)
+			unitBuf[0] = uint16(high)
+			unitBuf[1] = uint16(low)
 			unitCount = 2
+		} else {
+			unitBuf[0] = uint16(r)
 		}
-		for range unitCount {
-			unit := units[unitIndex]
-			unitIndex++
+		for _, unit := range unitBuf[:unitCount] {
 			if unit == '\\' {
 				writeString("\\", originalSourceStart)
 				if escaped {

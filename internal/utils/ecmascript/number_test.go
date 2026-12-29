@@ -2,6 +2,9 @@ package ecmascript
 
 import (
 	"math"
+	"math/big"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -218,5 +221,116 @@ func TestStringToBigInt(t *testing.T) {
 				t.Errorf("StringToBigInt(%q) = %s, want %s", test.value, got, test.want)
 			}
 		})
+	}
+}
+
+func TestNumberParseIEEE754RoundingBoundaries(t *testing.T) {
+	bigToFloat := func(digits string, base int, sign float64) float64 {
+		integer, ok := new(big.Int).SetString(digits, base)
+		if !ok {
+			t.Fatalf("big.Int.SetString(%q, %d) failed", digits, base)
+		}
+		number, _ := new(big.Float).SetInt(integer).Float64()
+		return math.Copysign(number, sign)
+	}
+
+	// Test IEEE-754 round-to-nearest ties-to-even across every bit width 53..63
+	// (including MaxUint64 = 2^64-1) and bases 2, 8, 10, 16, 36.
+	var boundaryUint64s []uint64
+	boundaryUint64s = append(boundaryUint64s, 0, 1, (1<<53)-1, 1<<53)
+	for shift := uint(53); shift <= 63; shift++ {
+		ulp := uint64(1) << (shift - 52)
+		half := ulp >> 1
+		baseVal := uint64(1) << shift
+		// Even mantissa tie (baseVal + half) and odd mantissa tie (baseVal + ulp + half).
+		for _, center := range []uint64{baseVal + half, baseVal + ulp + half} {
+			boundaryUint64s = append(boundaryUint64s, center-1, center, center+1)
+		}
+		// Upper end of the exponent range near 2^(shift+1) - 1.
+		top := (uint64(1)<<shift - 1) | (uint64(1) << shift)
+		topTie := top - (half - 1)
+		boundaryUint64s = append(boundaryUint64s, topTie-1, topTie, topTie+1, top-1, top)
+	}
+
+	for _, u := range boundaryUint64s {
+		for _, base := range []int{2, 8, 10, 16, 36} {
+			digits := strconv.FormatUint(u, base)
+			for _, sign := range []struct {
+				prefix string
+				val    float64
+			}{{"", 1}, {"+", 1}, {"-", -1}} {
+				want := bigToFloat(digits, base, sign.val)
+				got := NumberParseInt(sign.prefix+digits, int32(base))
+				if math.Float64bits(got) != math.Float64bits(want) {
+					t.Errorf("NumberParseInt(%q, %d) = %x (%v), want %x (%v)",
+						sign.prefix+digits, base, math.Float64bits(got), got, math.Float64bits(want), want)
+				}
+			}
+			// Non-decimal StringToNumber (0b, 0o, 0x) including leading zeros.
+			var prefix string
+			switch base {
+			case 2:
+				prefix = "0b"
+			case 8:
+				prefix = "0o"
+			case 16:
+				prefix = "0x"
+			default:
+				continue
+			}
+			want := bigToFloat(digits, base, 1)
+			for _, literal := range []string{prefix + digits, prefix + "0000" + digits} {
+				got, ok := StringToNumber(literal)
+				if !ok || math.Float64bits(got) != math.Float64bits(want) {
+					t.Errorf("StringToNumber(%q) = (%x, %v), want (%x, true)",
+						literal, math.Float64bits(got), ok, math.Float64bits(want))
+				}
+			}
+		}
+	}
+
+	// Values beyond MaxUint64 must fall back to big.Int/big.Float cleanly,
+	// including overflow-to-Inf and malformed oversized strings.
+	overflowDigits := []struct {
+		digits string
+		base   int
+		prefix string
+	}{
+		{"18446744073709551616", 10, ""},
+		{"18446744073709552640", 10, ""},
+		{"18446744073709552641", 10, ""},
+		{"10000000000000000", 16, "0x"},
+		{"10000000000000400", 16, "0x"},
+		{"10000000000000401", 16, "0x"},
+		{"2000000000000000000000", 8, "0o"},
+		{"1" + strings.Repeat("0", 64), 2, "0b"},
+		{strings.Repeat("f", 300), 16, "0x"},
+		{strings.Repeat("9", 400), 10, ""},
+		{strings.Repeat("z", 20), 36, ""},
+	}
+	for _, tc := range overflowDigits {
+		wantPos := bigToFloat(tc.digits, tc.base, 1)
+		wantNeg := bigToFloat(tc.digits, tc.base, -1)
+		if got := NumberParseInt(tc.digits, int32(tc.base)); math.Float64bits(got) != math.Float64bits(wantPos) {
+			t.Errorf("NumberParseInt(%q, %d) = %v, want %v", tc.digits, tc.base, got, wantPos)
+		}
+		if got := NumberParseInt("-"+tc.digits, int32(tc.base)); math.Float64bits(got) != math.Float64bits(wantNeg) {
+			t.Errorf("NumberParseInt(-%q, %d) = %v, want %v", tc.digits, tc.base, got, wantNeg)
+		}
+		if tc.prefix != "" {
+			if got, ok := StringToNumber(tc.prefix + tc.digits); !ok || math.Float64bits(got) != math.Float64bits(wantPos) {
+				t.Errorf("StringToNumber(%q) = (%v, %v), want (%v, true)", tc.prefix+tc.digits, got, ok, wantPos)
+			}
+		}
+	}
+	// Oversized non-decimal with trailing invalid digit must still return false.
+	for _, bad := range []string{
+		"0x" + strings.Repeat("f", 40) + "z",
+		"0o" + strings.Repeat("7", 40) + "8",
+		"0b" + strings.Repeat("1", 100) + "2",
+	} {
+		if _, ok := StringToNumber(bad); ok {
+			t.Errorf("StringToNumber(%q) unexpectedly succeeded", bad)
+		}
 	}
 }
