@@ -79,17 +79,32 @@ func hasLocalTypeOrValueDeclaration(ident *ast.Node, name string) bool {
 	if utils.IsShadowed(ident, name) {
 		return true
 	}
+	sf := ast.GetSourceFileOfNode(ident)
+	bound := sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0
 	for current := ident.Parent; current != nil; current = current.Parent {
 		switch current.Kind {
 		case ast.KindSourceFile:
-			sf := current.AsSourceFile()
-			if sf != nil && sf.Statements != nil {
-				if hasTypeOrInterfaceInStatements(sf.Statements.Nodes, name) {
+			if bound && !utils.BoundContainerMayHaveBinding(current, name) {
+				return false
+			}
+			sfNode := current.AsSourceFile()
+			if sfNode != nil && sfNode.Statements != nil {
+				if hasTypeOrInterfaceInStatements(sfNode.Statements.Nodes, name) {
 					return true
 				}
 			}
 			return false
 		case ast.KindBlock:
+			if bound {
+				scope := current
+				if current.Parent != nil &&
+					(ast.IsFunctionLike(current.Parent) || current.Parent.Kind == ast.KindClassStaticBlockDeclaration) {
+					scope = current.Parent
+				}
+				if scope.Locals().Get(name) == nil {
+					continue
+				}
+			}
 			block := current.AsBlock()
 			if block != nil && block.Statements != nil {
 				if hasTypeOrInterfaceInStatements(block.Statements.Nodes, name) {
@@ -97,6 +112,10 @@ func hasLocalTypeOrValueDeclaration(ident *ast.Node, name string) bool {
 				}
 			}
 		case ast.KindModuleBlock:
+			if bound && current.Parent != nil && current.Parent.Kind == ast.KindModuleDeclaration &&
+				!utils.BoundContainerMayHaveBinding(current.Parent, name) {
+				continue
+			}
 			modBlock := current.AsModuleBlock()
 			if modBlock != nil && modBlock.Statements != nil {
 				if hasTypeOrInterfaceInStatements(modBlock.Statements.Nodes, name) {

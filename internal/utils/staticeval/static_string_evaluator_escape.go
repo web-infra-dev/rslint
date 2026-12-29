@@ -312,11 +312,11 @@ func (staticEvaluator *StaticStringEvaluator) markReturnedReferences(node *ast.N
 		staticEvaluator.markReference(body, flag)
 		return
 	}
-	var visit func(*ast.Node)
-	visit = func(child *ast.Node) {
+	var visit ast.Visitor
+	visit = func(child *ast.Node) bool {
 		if child.Kind == ast.KindReturnStatement || child.Kind == ast.KindThrowStatement || child.Kind == ast.KindYieldExpression {
 			staticEvaluator.markReference(child.Expression(), flag)
-			return
+			return false
 		}
 		if child.Kind == ast.KindBinaryExpression {
 			binary := child.AsBinaryExpression()
@@ -325,9 +325,10 @@ func (staticEvaluator *StaticStringEvaluator) markReturnedReferences(node *ast.N
 			}
 		}
 		if child != body && child.Body() != nil {
-			return
+			return false
 		}
-		child.ForEachChild(func(next *ast.Node) bool { visit(next); return false })
+		child.ForEachChild(visit)
+		return false
 	}
 	visit(body)
 }

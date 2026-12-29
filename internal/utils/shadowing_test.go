@@ -876,3 +876,263 @@ func TestIsNameShadowedBetweenAndIsShadowedSignaturePositions(t *testing.T) {
 		})
 	}
 }
+
+func TestIsShadowedBoundMatchesUnboundAcrossAllDeclarationForms(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		fileName   string
+		scriptKind core.ScriptKind
+		code       string
+		names      []string
+	}{
+		{
+			name:       "var hoisting across blocks, switch, try/catch/finally, loops, with, labeled",
+			fileName:   "/hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+function outer() {
+  use(vBlock, vSwitch, vTry, vCatch, vFinally, vFor, vForIn, vForOf, vWith, vLbl, missing);
+  if (cond) { var vBlock = 1; }
+  switch (x) { case 1: var vSwitch = 1; break; default: use(vSwitch); }
+  try { var vTry = 1; } catch (e) { var vCatch = 1; use(e, vCatch); } finally { var vFinally = 1; }
+  for (var vFor = 0; vFor < 1; vFor++) { use(vFor); }
+  for (var vForIn in obj) { use(vForIn); }
+  for (var vForOf of arr) { use(vForOf); }
+  with (obj) { var vWith = 1; use(vWith); }
+  lbl: var vLbl = 1;
+}
+use(vBlock, topVar);
+{ var topVar = 1; }
+`,
+			names: []string{"vBlock", "vSwitch", "vTry", "vCatch", "vFinally", "vFor", "vForIn", "vForOf", "vWith", "vLbl", "e", "topVar", "missing"},
+		},
+		{
+			name:       "function hoisting in sloppy and strict blocks",
+			fileName:   "/fn_hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+if (cond) function topIfFn() {}
+lbl: function topLblFn() {}
+function f() {
+  if (cond) function fnIf() {}
+  else function fnElse() {}
+  lbl2: function fnLbl() {}
+  { function blockFn() {} use(blockFn); }
+  switch (x) { case 1: if (cond) function caseFn() {} case 2: use(caseFn); }
+  use(fnIf, fnElse, fnLbl, blockFn, topIfFn, topLblFn, missing);
+}
+use(topIfFn, topLblFn, fnIf);
+`,
+			names: []string{"topIfFn", "topLblFn", "fnIf", "fnElse", "fnLbl", "blockFn", "caseFn", "missing"},
+		},
+		{
+			name:       "export default function and class, module vs script exports",
+			fileName:   "/default_fn.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export default function DefaultFn() { return DefaultFn(); }
+export const { a: [destA, { b: destB = 1 }] } = source;
+export var expVar = 1;
+export import ExpImport = NS.Item;
+import DefImp, { orig as NamedImp } from "pkg";
+import * as NsImp from "pkg2";
+import type { TypeImp } from "pkg3";
+import LocalImpEq = NS.Item;
+namespace NS {
+  export const Item = 1;
+  export import InnerExpImp = Other.X;
+  const nsLocal = 2;
+  var nsVar = 3;
+  { use(nsLocal, nsVar, InnerExpImp, DefaultFn, missing); }
+}
+namespace Dotted.Seg {
+  const segInner = 1;
+  use(Dotted, Seg, segInner);
+}
+use(DefaultFn, destA, destB, expVar, ExpImport, DefImp, NamedImp, NsImp, TypeImp, LocalImpEq, NS, Dotted, Seg, missing);
+`,
+			names: []string{
+				"DefaultFn", "destA", "destB", "expVar", "ExpImport", "DefImp",
+				"NamedImp", "NsImp", "TypeImp", "LocalImpEq", "NS", "InnerExpImp",
+				"nsLocal", "nsVar", "Dotted", "Seg", "segInner", "missing",
+			},
+		},
+		{
+			name:       "export default class",
+			fileName:   "/default_class.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export default class DefaultCls {
+  static { var staticVar = 1; const staticConst = 2; use(staticVar, staticConst, DefaultCls); }
+  method(p = DefaultCls) { return DefaultCls; }
+}
+use(DefaultCls, staticVar, staticConst);
+`,
+			names: []string{"DefaultCls", "staticVar", "staticConst", "p", "missing"},
+		},
+		{
+			name:       "type, interface, enum, const enum, ambient declare, declare global",
+			fileName:   "/ts_decls.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export {};
+type LocalType = number;
+interface LocalIface { x: number; }
+enum RegularEnum { A = RegularEnum.B, B = 1 }
+const enum ConstEnum { X = 1 }
+declare var ambVar: number;
+declare function ambFn(): void;
+declare class ambCls {}
+declare namespace AmbNS { var inAmb: number; }
+declare module "ambient-mod" {
+  export const inMod: number;
+  export default function modDefFn(): void;
+  export import modImp = AmbNS;
+}
+declare global {
+  var globalVar: string;
+}
+function check() {
+  type FnType = string;
+  interface FnIface {}
+  {
+    namespace BlockNS {}
+    use(BlockNS, FnType, FnIface, LocalType, LocalIface, RegularEnum, ConstEnum, ambVar, ambFn, ambCls, AmbNS, global, globalVar, missing);
+  }
+  use(BlockNS, FnType, FnIface);
+}
+use(LocalType, LocalIface, RegularEnum, ConstEnum, ambVar, ambFn, ambCls, AmbNS, global, globalVar, missing);
+`,
+			names: []string{
+				"LocalType", "LocalIface", "RegularEnum", "ConstEnum", "ambVar", "ambFn",
+				"ambCls", "AmbNS", "inAmb", "inMod", "modDefFn", "modImp",
+				"global", "globalVar", "FnType", "FnIface", "BlockNS", "missing",
+			},
+		},
+		{
+			name:       "ambient .d.ts script and module files",
+			fileName:   "/types.d.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+declare var dtsVar: number;
+declare function dtsFn(param: typeof dtsVar): void;
+declare namespace DtsNS {
+  function inside(): void;
+  type T = typeof inside;
+}
+`,
+			names: []string{"dtsVar", "dtsFn", "param", "DtsNS", "inside", "T", "missing"},
+		},
+		{
+			name:       "named function/class expressions, decorators, catch destructuring, for let/const/using",
+			fileName:   "/exprs.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+const f = function NamedFn(param = NamedFn) { return NamedFn; };
+const c = @dec(NamedCls) class NamedCls { m() { return NamedCls; } };
+const c2 = @dec(() => NamedCls2) class NamedCls2 { m() { return NamedCls2; } };
+try { use(errProp, errRest); } catch ({ errProp, ...errRest }) { use(errProp, errRest); }
+for (let loopLet = 0; loopLet < 1; loopLet++) { use(loopLet); }
+for (const loopConst of arr) { use(loopConst); }
+for (using loopUsing of arr) { use(loopUsing); }
+use(NamedFn, NamedCls, NamedCls2, errProp, errRest, loopLet, loopConst, loopUsing);
+`,
+			names: []string{"NamedFn", "param", "NamedCls", "NamedCls2", "errProp", "errRest", "loopLet", "loopConst", "loopUsing", "missing"},
+		},
+		{
+			name:       "CommonJS require inside block and top-level plus JSDoc typedef/import",
+			fileName:   "/cjs.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+/** @typedef {string} JsDocType */
+/** @import { Foo as JsDocImp } from "./foo" */
+const topReq = require("./a");
+function run() {
+  {
+    const blockReq = require("./b");
+    use(blockReq, topReq, JsDocType, JsDocImp, missing);
+  }
+  use(blockReq, topReq, JsDocType, JsDocImp, missing);
+}
+module.exports = { run };
+`,
+			names: []string{"topReq", "blockReq", "JsDocType", "JsDocImp", "module", "exports", "missing"},
+		},
+		{
+			name:       "merged namespaces",
+			fileName:   "/merged_ns.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+namespace M { export const onlyInFirst = 1; use(onlyInFirst, onlyInSecond); }
+namespace M { const onlyInSecond = 2; use(onlyInFirst, onlyInSecond); }
+`,
+			names: []string{"M", "onlyInFirst", "onlyInSecond", "missing"},
+		},
+		{
+			name:       "parse error fallback stays identical to unbound",
+			fileName:   "/broken.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+function f() {
+  const valid = 1;
+  use(valid, missing);
+  if (
+}
+`,
+			names: []string{"valid", "missing", "f"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			unboundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePathFromAbsolute(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+			boundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePathFromAbsolute(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+			binder.BindSourceFile(boundSF)
+
+			if unboundSF.IsBound() {
+				t.Fatal("expected unboundSF.IsBound() == false")
+			}
+			if !boundSF.IsBound() {
+				t.Fatal("expected boundSF.IsBound() == true")
+			}
+
+			var unboundIDs, boundIDs []*ast.Node
+			collect := func(root *ast.Node, out *[]*ast.Node) {
+				var visit func(*ast.Node) bool
+				visit = func(n *ast.Node) bool {
+					if n.Kind == ast.KindIdentifier {
+						*out = append(*out, n)
+					}
+					n.ForEachChild(visit)
+					return false
+				}
+				root.ForEachChild(visit)
+			}
+			collect(unboundSF.AsNode(), &unboundIDs)
+			collect(boundSF.AsNode(), &boundIDs)
+			if len(unboundIDs) != len(boundIDs) || len(boundIDs) == 0 {
+				t.Fatalf("identifier count mismatch: unbound=%d bound=%d", len(unboundIDs), len(boundIDs))
+			}
+
+			for i := range boundIDs {
+				for _, name := range tc.names {
+					want := utils.IsShadowed(unboundIDs[i], name)
+					got := utils.IsShadowed(boundIDs[i], name)
+					if got != want {
+						t.Fatalf("IsShadowed(%q at pos %d, %q): bound=%v, unbound=%v",
+							boundIDs[i].Text(), boundIDs[i].Pos(), name, got, want)
+					}
+				}
+			}
+		})
+	}
+}

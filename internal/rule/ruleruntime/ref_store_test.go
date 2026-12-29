@@ -2781,6 +2781,117 @@ export function run() {
 			t.Fatalf("References(hoisted) = %v, want [%v]", gotHoisted, hoistedIDs[1])
 		}
 	})
+
+	t.Run("memoizes confined lookups and stays clean across full-walk transition", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/confined-memo.ts",
+			PathKey:  "/confined-memo.ts",
+		}, `
+export const top = 1;
+export function first() {
+  let shared = 1;
+  shared += 2;
+  return shared + top;
+}
+export function second() {
+  let shared = 10;
+  return shared;
+}
+`, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/confined-memo.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		sharedIDs := identifiers(sf.AsNode(), "shared")
+		if len(sharedIDs) != 5 {
+			t.Fatalf("expected 5 shared identifiers, got %d", len(sharedIDs))
+		}
+		firstSym := sharedIDs[0].Parent.Symbol()
+		secondSym := sharedIDs[3].Parent.Symbol()
+		topSym := identifiers(sf.AsNode(), "top")[0].Parent.Symbol()
+
+		gotFirst1 := store.References(firstSym)
+		walkedAfterFirst := store.subtreeWalked
+		if store.walked {
+			t.Fatal("first confined lookup must not trigger full walk")
+		}
+		// Repeat lookup many times — must reuse memo without growing subtreeWalked or triggering full walk.
+		for range 10 {
+			gotRepeat := store.References(firstSym)
+			if !slices.Equal(gotRepeat, gotFirst1) {
+				t.Fatalf("repeated confined lookup = %v, want %v", gotRepeat, gotFirst1)
+			}
+			if store.subtreeWalked != walkedAfterFirst || store.walked {
+				t.Fatalf("repeated confined lookup re-walked subtree: walked=%v subtreeWalked=%d (want %d)",
+					store.walked, store.subtreeWalked, walkedAfterFirst)
+			}
+		}
+
+		// Now trigger full walk via top-level symbol, then query both same-named locals.
+		gotTop := store.References(topSym)
+		if !store.walked || len(gotTop) != 1 {
+			t.Fatalf("expected full walk with 1 top ref, got walked=%v refs=%d", store.walked, len(gotTop))
+		}
+		gotSecond := store.References(secondSym)
+		if !slices.Equal(gotSecond, []*ast.Node{sharedIDs[4]}) {
+			t.Fatalf("References(second shared) = %v, want [%v]", gotSecond, sharedIDs[4])
+		}
+		gotFirstAfterWalk := store.References(firstSym)
+		if !slices.Equal(gotFirstAfterWalk, []*ast.Node{sharedIDs[1], sharedIDs[2]}) {
+			t.Fatalf("References(first shared after full walk) = %v, want [%v, %v]",
+				gotFirstAfterWalk, sharedIDs[1], sharedIDs[2])
+		}
+	})
+
+	t.Run("IsGlobalNameReference skips authoredImports allocation for unbound names", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/no-imports.ts",
+			PathKey:  "/no-imports.ts",
+		}, `
+export const a = 1;
+export const b = 2;
+export function run() { return console.log(a + b); }
+`, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/no-imports.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		consoleID := identifiers(sf.AsNode(), "console")[0]
+		if !store.IsGlobalNameReference(consoleID, "console", ast.SymbolFlagsValue) {
+			t.Fatal("expected console to be a global reference")
+		}
+		if store.authoredImports != nil {
+			t.Fatal("expected authoredImports map to remain nil when name is absent from file locals/exports")
+		}
+	})
+
+	t.Run("IsGlobalNameReference still detects export import equals binding", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/export-import-eq.ts",
+			PathKey:  "/export-import-eq.ts",
+		}, `
+namespace NS { export const Item = 1; }
+export import ExpEq = NS.Item;
+export const use = ExpEq;
+`, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		_, refsInit, _ := ResolveLanguageDefaults("/export-import-eq.ts", rule.LanguageOptions{})
+		store := &RefStore{
+			sourceFile: sf,
+			resolver:   binder.NameResolver{CompilerOptions: &core.CompilerOptions{}},
+			init:       refsInit,
+		}
+		useID := identifiers(sf.AsNode(), "ExpEq")[1]
+		if store.IsGlobalNameReference(useID, "ExpEq", ast.SymbolFlagsValue) {
+			t.Fatal("export import equals binding must not be reported as a global reference")
+		}
+	})
 }
 
 func BenchmarkRefStoreCatchSubtree(b *testing.B) {

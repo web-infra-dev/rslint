@@ -56,6 +56,9 @@ type RefStore struct {
 	// still awaiting resolution; entries move into refs on first query.
 	candidates map[string][]*ast.Node
 	refs       map[*ast.Symbol][]*ast.Node
+	// confinedRefs memoizes subtree-scoped reference lookups before (and across)
+	// any subsequent full-file walk without colliding with refs population.
+	confinedRefs map[*ast.Symbol][]*ast.Node
 	// authoredImports maps each local name bound by an authored import
 	// declaration in this file to its real bound symbol (preferring a runtime
 	// import over a type-only import when both exist); nil until a JSDoc-
@@ -102,13 +105,25 @@ func (s *RefStore) References(sym *ast.Symbol) []*ast.Node {
 	if s == nil || sym == nil {
 		return nil
 	}
+	if refs, ok := s.confinedRefs[sym]; ok {
+		return refs
+	}
 	if !s.walked {
 		if container := s.confinedContainer(sym); container != nil {
 			if span := container.End() - container.Pos(); span <= 0 {
+				if s.confinedRefs == nil {
+					s.confinedRefs = make(map[*ast.Symbol][]*ast.Node)
+				}
+				s.confinedRefs[sym] = nil
 				return nil
 			} else if fileSpan := s.sourceFile.End(); fileSpan <= 0 || s.subtreeWalked+span <= fileSpan {
 				s.subtreeWalked += span
-				return s.referencesInConfinedContainer(sym, container)
+				refs := s.referencesInConfinedContainer(sym, container)
+				if s.confinedRefs == nil {
+					s.confinedRefs = make(map[*ast.Symbol][]*ast.Node)
+				}
+				s.confinedRefs[sym] = refs
+				return refs
 			}
 		}
 		s.walked = true
@@ -146,7 +161,7 @@ func (s *RefStore) referencesInConfinedContainer(sym *ast.Symbol, container *ast
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		if n.Kind == ast.KindIdentifier {
-			if n.Text() == name && scope.IsReferenceIdentifier(n) && s.resolveCandidateSymbol(n) == sym {
+			if n.AsIdentifier().Text == name && scope.IsReferenceIdentifier(n) && s.resolveCandidateSymbol(n) == sym {
 				result = append(result, n)
 			}
 			return false
@@ -873,6 +888,14 @@ func (s *RefStore) authoredImportSymbol(name string) *ast.Symbol {
 }
 
 func (s *RefStore) hasAuthoredImportBinding(name string) bool {
+	if s.authoredImports != nil {
+		return s.authoredImports[name] != nil
+	}
+	if sf := s.sourceFile; sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0 {
+		if sf.Locals.Get(name) == nil && (sf.Symbol == nil || sf.Symbol.Exports().Get(name) == nil) {
+			return false
+		}
+	}
 	return s.authoredImportSymbol(name) != nil
 }
 
@@ -1318,7 +1341,7 @@ func (s *RefStore) collectCandidates() {
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		if scope.IsReferenceIdentifier(n) {
-			text := n.Text()
+			text := n.AsIdentifier().Text
 			s.candidates[text] = append(s.candidates[text], n)
 		}
 		n.ForEachChild(visit)

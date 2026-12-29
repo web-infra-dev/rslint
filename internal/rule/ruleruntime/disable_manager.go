@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -13,12 +12,12 @@ import (
 
 var _ rule.DisableManagerBackend = (*DisableManager)(nil)
 
-// blockDirective represents a block-level disable or enable event at a source location
-type blockDirective struct {
-	line      int
-	column    core.UTF16Offset
-	isDisable bool     // true = disable, false = enable
-	rules     []string // nil means all rules (wildcard)
+// blockEvent represents a single block-level disable or enable event at a
+// source byte position, ordered by a monotonically increasing sequence number.
+type blockEvent struct {
+	pos       int
+	seq       int
+	isDisable bool // true = disable, false = enable
 }
 
 // directiveKind represents the type of an inline directive comment.
@@ -50,9 +49,11 @@ type DisableManager struct {
 	sourceFile            *ast.SourceFile
 	comments              *rule.CommentStore
 	parsed                bool
-	blockDirectives       []blockDirective // block disable/enable events in source order
-	lineDisabledRules     map[int][]string // Rules disabled for specific lines
-	nextLineDisabledRules map[int][]string // Rules disabled for the next line
+	nextBlockSeq          int
+	wildcardEvents        []blockEvent            // wildcard block disable/enable events in source order
+	ruleEvents            map[string][]blockEvent // per-rule block disable/enable events in source order
+	lineDisabledRules     map[int][]string        // Rules disabled for specific lines
+	nextLineDisabledRules map[int][]string        // Rules disabled for the next line
 }
 
 // NewDisableManager creates a manager whose directives are parsed on the first
@@ -135,14 +136,28 @@ func (dm *DisableManager) parseDirectives(comments []*ast.CommentRange) {
 			if comment.Kind != ast.KindMultiLineCommentTrivia {
 				continue
 			}
-			lineNum, columnNum := scanner.GetECMALineAndUTF16CharacterOfPosition(dm.sourceFile, comment.Pos())
-			dm.blockDirectives = append(dm.blockDirectives, blockDirective{
-				line:      lineNum,
-				column:    columnNum,
-				isDisable: kind == directiveBlock,
-				rules:     rules,
-			})
+			dm.recordBlockDirective(comment.Pos(), kind == directiveBlock, rules)
 		}
+	}
+}
+
+func (dm *DisableManager) recordBlockDirective(pos int, isDisable bool, rules []string) {
+	seq := dm.nextBlockSeq
+	dm.nextBlockSeq++
+	ev := blockEvent{pos: pos, seq: seq, isDisable: isDisable}
+	if len(rules) == 0 {
+		dm.wildcardEvents = append(dm.wildcardEvents, ev)
+		return
+	}
+	if dm.ruleEvents == nil {
+		dm.ruleEvents = make(map[string][]blockEvent)
+	}
+	for _, r := range rules {
+		existing := dm.ruleEvents[r]
+		if len(existing) > 0 && existing[len(existing)-1].seq == seq {
+			continue
+		}
+		dm.ruleEvents[r] = append(existing, ev)
 	}
 }
 
@@ -189,16 +204,22 @@ func (dm *DisableManager) IsRuleDisabled(ruleName string, pos int) bool {
 		return false
 	}
 	dm.ensureParsed()
-	if len(dm.blockDirectives) == 0 && len(dm.lineDisabledRules) == 0 && len(dm.nextLineDisabledRules) == 0 {
+	hasBlock := len(dm.wildcardEvents) > 0 || len(dm.ruleEvents) > 0
+	hasLine := len(dm.lineDisabledRules) > 0 || len(dm.nextLineDisabledRules) > 0
+	if !hasBlock && !hasLine {
 		return false
 	}
 
-	line, column := scanner.GetECMALineAndUTF16CharacterOfPosition(dm.sourceFile, pos)
-
-	// Check block disable/enable directives (range-based)
-	if dm.isBlockDisabled(ruleName, line, column) {
+	// Check block disable/enable directives by byte position without UTF-16 conversion.
+	if hasBlock && dm.isBlockDisabled(ruleName, pos) {
 		return true
 	}
+
+	if !hasLine {
+		return false
+	}
+
+	line := scanner.GetECMALineOfPosition(dm.sourceFile, pos)
 
 	// Check if rule is disabled for this specific line
 	if lineRules, exists := dm.lineDisabledRules[line]; exists {
@@ -221,34 +242,44 @@ func (dm *DisableManager) IsRuleDisabled(ruleName string, pos int) bool {
 	return false
 }
 
-// isBlockDisabled replays block directives in source order to determine
-// whether a rule is disabled at the given source location.
-func (dm *DisableManager) isBlockDisabled(ruleName string, line int, column core.UTF16Offset) bool {
-	allDisabled := false
-	ruleDisabled := false
-	hasRuleSpecific := false
-
-	for _, d := range dm.blockDirectives {
-		if d.line > line || (d.line == line && d.column > column) {
-			break
-		}
-
-		if len(d.rules) == 0 {
-			// Wildcard directive: affects all rules and resets rule-specific state
-			allDisabled = d.isDisable
-			hasRuleSpecific = false
+// lastBlockEventAtOrBefore returns the last event in sorted slice events whose
+// pos <= pos (using upper-bound binary search so same-pos ties pick the latest
+// directive in source order).
+func lastBlockEventAtOrBefore(events []blockEvent, pos int) (blockEvent, bool) {
+	lo, hi := 0, len(events)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if events[mid].pos <= pos {
+			lo = mid + 1
 		} else {
-			for _, r := range d.rules {
-				if r == ruleName {
-					ruleDisabled = d.isDisable
-					hasRuleSpecific = true
-				}
-			}
+			hi = mid
 		}
 	}
-
-	if hasRuleSpecific {
-		return ruleDisabled
+	if lo == 0 {
+		return blockEvent{}, false
 	}
-	return allDisabled
+	return events[lo-1], true
+}
+
+// isBlockDisabled determines whether a rule is disabled at byte position pos by
+// comparing the latest wildcard and rule-specific block events at or before pos.
+func (dm *DisableManager) isBlockDisabled(ruleName string, pos int) bool {
+	if pos < 0 {
+		pos = 0
+	}
+	wEv, hasW := lastBlockEventAtOrBefore(dm.wildcardEvents, pos)
+	var rEv blockEvent
+	var hasR bool
+	if dm.ruleEvents != nil {
+		if events := dm.ruleEvents[ruleName]; len(events) > 0 {
+			rEv, hasR = lastBlockEventAtOrBefore(events, pos)
+		}
+	}
+	if hasR && (!hasW || rEv.seq > wEv.seq) {
+		return rEv.isDisable
+	}
+	if hasW {
+		return wEv.isDisable
+	}
+	return false
 }

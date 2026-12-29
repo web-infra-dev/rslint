@@ -2,6 +2,7 @@ package utils
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 )
 
@@ -662,8 +663,76 @@ func IsShadowed(node *ast.Node, name string) bool {
 	return isShadowed(node, name, nil)
 }
 
+// BoundContainerMayHaveBinding reports whether a bound binder container
+// (SourceFile, ModuleDeclaration, FunctionLike, ClassStaticBlockDeclaration,
+// Block, CaseBlock, etc.) has a symbol table entry that could correspond to a
+// local declaration named name.
+//
+// Callers may use a false return to skip an AST scan only when the enclosing
+// SourceFile is bound with no parse diagnostics. On any hit (or nil container),
+// callers must fall back to the exact AST scan so JSDoc-synthesized symbols,
+// type-only declarations, re-exports, or merged namespaces do not alter results.
+func BoundContainerMayHaveBinding(container *ast.Node, name string) bool {
+	if container == nil {
+		return true
+	}
+	if locals := container.Locals(); locals != nil {
+		if locals.Get(name) != nil {
+			return true
+		}
+		if name == "global" && locals.Get(ast.InternalSymbolNameGlobal) != nil {
+			return true
+		}
+	}
+	if container.Kind == ast.KindSourceFile || container.Kind == ast.KindModuleDeclaration {
+		if sym := container.Symbol(); sym != nil {
+			if exports := sym.Exports(); exports != nil {
+				if exports.Get(name) != nil {
+					return true
+				}
+				if defSym := exports.Get(ast.InternalSymbolNameDefault); defSym != nil {
+					if local := binder.GetLocalSymbolForExportDefault(defSym); local != nil && local.Name() == name {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// enclosingVarContainer returns the nearest enclosing binder variable-environment
+// container (FunctionLike, ClassStaticBlockDeclaration, ModuleDeclaration, or
+// SourceFile) for node, or nil if a non-locals container intervenes.
+func enclosingVarContainer(node *ast.Node) *ast.Node {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindSourceFile, ast.KindModuleDeclaration, ast.KindClassStaticBlockDeclaration:
+			return cur
+		case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindEnumDeclaration,
+			ast.KindInterfaceDeclaration, ast.KindObjectLiteralExpression, ast.KindTypeLiteral,
+			ast.KindJsxAttributes:
+			return nil
+		default:
+			if ast.IsFunctionLike(cur) {
+				return cur
+			}
+		}
+	}
+	return nil
+}
+
 // Local scans can be shared across siblings without caching entry-dependent traversal state.
 func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
+	if node == nil {
+		return false
+	}
+	sf := ast.GetSourceFileOfNode(node)
+	bound := sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0
+	var varContainer *ast.Node
+	var varContainerChecked bool
+	var varContainerMayBind bool
+
 	prevChild := node
 	inParameterDecorator := false
 	crossedScope := false
@@ -674,9 +743,28 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		}
 		switch current.Kind {
 		case ast.KindSourceFile:
+			if bound {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current {
+					mayBind = BoundContainerMayHaveBinding(current, name)
+				}
+				if !mayBind {
+					return false
+				}
+			}
 			return scans.check(current, name, shadowScanFile)
 
 		case ast.KindBlock:
+			if bound && current.Locals().Get(name) == nil {
+				if !varContainerChecked {
+					varContainer = enclosingVarContainer(current)
+					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
+					varContainerChecked = true
+				}
+				if !varContainerMayBind {
+					break
+				}
+			}
 			if scans.check(current, name, shadowScanBlock) {
 				return true
 			}
@@ -687,6 +775,15 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		// for the whole block, while the block itself still nests lexically
 		// inside its parent scope.
 		case ast.KindModuleBlock:
+			if bound && current.Parent != nil && current.Parent.Kind == ast.KindModuleDeclaration {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current.Parent {
+					mayBind = BoundContainerMayHaveBinding(current.Parent, name)
+				}
+				if !mayBind {
+					break
+				}
+			}
 			if scans.check(current, name, shadowScanModuleBlock) {
 				return true
 			}
@@ -696,12 +793,31 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 		// the outer binding for the whole block. The static block is not a
 		// function-like declaration, so the arm below never reaches its body.
 		case ast.KindClassStaticBlockDeclaration:
+			if bound {
+				mayBind := varContainerMayBind
+				if !varContainerChecked || varContainer != current {
+					mayBind = BoundContainerMayHaveBinding(current, name)
+				}
+				if !mayBind {
+					break
+				}
+			}
 			if body := current.AsClassStaticBlockDeclaration().Body; body != nil &&
 				scans.check(body, name, shadowScanHoistedVar) {
 				return true
 			}
 
 		case ast.KindCaseBlock:
+			if bound && current.Locals().Get(name) == nil {
+				if !varContainerChecked {
+					varContainer = enclosingVarContainer(current)
+					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
+					varContainerChecked = true
+				}
+				if !varContainerMayBind {
+					break
+				}
+			}
 			if scans.check(current, name, shadowScanCaseBlock) {
 				return true
 			}
@@ -755,7 +871,15 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 				if escapesFunctionScope(current, prevChild, inParameterDecorator, crossedScope) {
 					break
 				}
-				if !isDirectTypeParameterOf(current, prevChild) && scans.check(current, name, shadowScanParameters) {
+				hasLocal := !bound
+				if bound {
+					if varContainerChecked && varContainer == current {
+						hasLocal = varContainerMayBind
+					} else {
+						hasLocal = BoundContainerMayHaveBinding(current, name)
+					}
+				}
+				if hasLocal && !isDirectTypeParameterOf(current, prevChild) && scans.check(current, name, shadowScanParameters) {
 					return true
 				}
 				// Function declarations and expressions can shadow via their own name.
@@ -767,10 +891,16 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 				// Body-level `var` declarations are scoped to the function body
 				// alone — not to parameters, return type annotations, or type
 				// parameter constraints/defaults.
-				if body := current.Body(); body != nil && prevChild == body && scans.check(body, name, shadowScanHoistedVar) {
-					return true
+				if hasLocal {
+					if body := current.Body(); body != nil && prevChild == body && scans.check(body, name, shadowScanHoistedVar) {
+						return true
+					}
 				}
 			}
+		}
+		if varContainerChecked && current == varContainer {
+			varContainer = nil
+			varContainerChecked = false
 		}
 		if ast.IsFunctionLikeDeclaration(current) || ast.IsClassLike(current) {
 			crossedScope = true
