@@ -778,32 +778,30 @@ func IsInJSDocSyntax(node *ast.Node) bool {
 	return false
 }
 
-func isImportTypeAncestorKind(kind ast.Kind) bool {
-	if kind >= ast.KindFirstTypeNode && kind <= ast.KindLastTypeNode {
+func isImportTypeStopBoundary(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindSourceFile,
+		ast.KindBlock,
+		ast.KindModuleBlock,
+		ast.KindCaseBlock,
+		ast.KindVariableDeclaration,
+		ast.KindVariableDeclarationList,
+		ast.KindInterfaceDeclaration,
+		ast.KindClassDeclaration,
+		ast.KindEnumDeclaration,
+		ast.KindModuleDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindImportDeclaration,
+		ast.KindExportDeclaration,
+		ast.KindFunctionDeclaration,
+		ast.KindMethodDeclaration,
+		ast.KindPropertyDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor:
 		return true
 	}
-	switch kind {
-	case ast.KindQualifiedName,
-		ast.KindImportAttribute,
-		ast.KindImportAttributes,
-		// Assertion and parenthesization wrappers can appear inside an
-		// ImportAttribute value (e.g. `{ with: { type: "" as typeof undefined } }`).
-		ast.KindParenthesizedExpression,
-		ast.KindAsExpression,
-		ast.KindSatisfiesExpression,
-		ast.KindTypeAssertionExpression,
-		ast.KindNonNullExpression,
-		// Type-literal and signature sub-nodes can appear inside a TypeNode.
-		ast.KindPropertySignature,
-		ast.KindMethodSignature,
-		ast.KindCallSignature,
-		ast.KindConstructSignature,
-		ast.KindIndexSignature,
-		ast.KindTypeParameter,
-		ast.KindParameter:
-		return true
-	}
-	return false
+	return ast.IsStatement(node)
 }
 
 // IsImportTypeSyntax reports whether node belongs to the argument,
@@ -821,9 +819,10 @@ func IsImportTypeSyntax(node *ast.Node) bool {
 			return importType != nil &&
 				(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
 		}
-		// Stop immediately at statements, blocks, declarations, calls, and other
-		// ancestors that cannot sit under ImportType.{Argument, Attributes, Qualifier}.
-		if !isImportTypeAncestorKind(parent.Kind) {
+		// Stop at statement, block, and declaration boundaries so ordinary
+		// type annotations and expressions exit in 1-3 hops while still
+		// crossing arbitrary expressions inside ImportType.Attributes.
+		if isImportTypeStopBoundary(parent) {
 			return false
 		}
 		current = parent

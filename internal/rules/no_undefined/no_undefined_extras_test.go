@@ -99,6 +99,8 @@ func TestNoUndefinedExtras(t *testing.T) {
 			// Locks in isImportTypeSyntax() qualifier and import-attribute branches
 			{Code: `type T = import('foo').undefined;`},
 			{Code: `type T = import("pkg", { with: { type: "" as typeof undefined } }).X;`},
+			{Code: `type T = import("pkg", { with: { type: attr<typeof undefined>() } }).X;`},
+			{Code: `type T = import("pkg", { with: { type: cond ? undefined : fallback ?? undefined } }).X;`},
 			// Locks in isInJSDocSyntax(): a JSDoc comment's synthetic AST
 			// subtree is invisible to this rule, matching upstream (which
 			// never sees JSDoc content as executable syntax at all).
@@ -162,6 +164,10 @@ func TestNoUndefinedExtras(t *testing.T) {
 			{
 				Code:   `type U = import("pkg").X<{ x: typeof undefined }>;`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUndefined", Line: 1, Column: 38}},
+			},
+			{
+				Code:   `type V = import("pkg").X<typeof undefined>;`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unexpectedUndefined", Line: 1, Column: 33}},
 			},
 
 			// ---- Dimension 4: access/key forms — computed keys are always

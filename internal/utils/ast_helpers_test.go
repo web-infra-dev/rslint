@@ -326,8 +326,11 @@ type T4 = import((ParenArg)).Box;
 type T5 = import("pkg", { with: { type: AttrVal } }).AttrQual;
 type T5b = import("pkg", { with: { type: "" as typeof AttrAsType } }).AttrAsQual;
 type T5c = import("pkg", { with: { type: ("" satisfies typeof AttrSatType)! } }).AttrSatQual;
+type T5d = import("pkg", { with: { type: attrCall<typeof AttrCallType>() } }).AttrCallQual;
+type T5e = import("pkg", { with: { type: AttrCondFlag ? AttrCondThen : AttrNullishLeft ?? AttrNullishRight } }).AttrCondQual;
 type T6 = import("pkg").Box<TypeArgDirect>;
 type T6b = import("pkg").X<{ x: typeof TypeArgProp }>;
+type T6c = import("pkg").X<typeof TypeArgQuery>;
 type T7 = import("pkg").Box<OuterGeneric<InnerGeneric>>;
 type T8 = import("outer").OuterQ<import("inner").InnerQ<InnerTypeArg>>;
 function fn(param: NormalParamType<NestedParamArg>) {
@@ -371,11 +374,20 @@ function fn(param: NormalParamType<NestedParamArg>) {
 		{name: "AttrAsQual", want: true},
 		{name: "AttrSatType", want: true},
 		{name: "AttrSatQual", want: true},
+		{name: "attrCall", want: true},
+		{name: "AttrCallType", want: true},
+		{name: "AttrCallQual", want: true},
+		{name: "AttrCondFlag", want: true},
+		{name: "AttrCondThen", want: true},
+		{name: "AttrNullishLeft", want: true},
+		{name: "AttrNullishRight", want: true},
+		{name: "AttrCondQual", want: true},
 		{name: "OuterQ", want: true},
 		{name: "InnerQ", want: true},
 		// Type arguments of ImportType remain ordinary references.
 		{name: "TypeArgDirect", want: false},
 		{name: "TypeArgProp", want: false},
+		{name: "TypeArgQuery", want: false},
 		{name: "OuterGeneric", want: false},
 		{name: "InnerGeneric", want: false},
 		{name: "InnerTypeArg", want: false},
