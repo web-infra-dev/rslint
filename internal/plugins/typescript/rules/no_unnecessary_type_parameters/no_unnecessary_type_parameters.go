@@ -1881,27 +1881,52 @@ func collectLegacyObjectSpreadSignatureUsages(tc *checker.Checker, node *ast.Nod
 // parameter is textually referenced at least twice within its own declaring
 // signature (excluding its own declaration and anything past the function
 // body / end of signature), it's provably not "sole" and the type-checker
-// walk can be skipped entirely.
+// walk can be skipped entirely. Walking the declaring signature directly avoids
+// triggering RefStore's full-file candidate scan on non-confined containers
+// (signatures, function types, classes) and skips walking function bodies.
 func isTypeParameterRepeatedInAST(ctx rule.RuleContext, typeParamNode *ast.Node, container *ast.Node, sym *ast.Symbol) bool {
+	if ctx.Refs == nil {
+		return false
+	}
+	name := sym.Name()
 	cutoff := declaringSignatureEnd(container)
 	total := 0
-	for _, ref := range ctx.Refs.References(sym) {
-		// References inside the type parameter's own declaration (e.g. a
-		// self-referential constraint like `T extends Foo<T>`) don't count.
-		if ref.Pos() < typeParamNode.End() && ref.End() > typeParamNode.Pos() {
-			continue
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n == nil || n.Pos() > cutoff {
+			return false
 		}
-		// References outside the declaring signature (i.e. only reachable
-		// from the function body) don't count either.
-		if ref.Pos() > cutoff {
-			continue
+		if n.Kind == ast.KindIdentifier {
+			if n.AsIdentifier().Text != name || ctx.Refs.ResolveInFile(n) != sym {
+				return false
+			}
+			if isDirectGenericTypeArgumentUsage(n) {
+				return true
+			}
+			total++
+			return total >= 2
 		}
-		if isDirectGenericTypeArgumentUsage(ref) {
+		return n.ForEachChild(visit)
+	}
+	for _, tp := range container.TypeParameters() {
+		if tp != typeParamNode && visit(tp) {
 			return true
 		}
-		total++
-		if total >= 2 {
+	}
+	if !ast.IsClassLike(container) {
+		for _, param := range container.Parameters() {
+			if visit(param) {
+				return true
+			}
+		}
+		if returnType := container.Type(); returnType != nil && visit(returnType) {
 			return true
+		}
+	} else if clauses := utils.GetHeritageClauses(container); clauses != nil {
+		for _, clause := range clauses.Nodes {
+			if visit(clause) {
+				return true
+			}
 		}
 	}
 	return false

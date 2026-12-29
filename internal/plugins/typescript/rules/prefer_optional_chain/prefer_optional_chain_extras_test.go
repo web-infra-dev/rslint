@@ -810,6 +810,10 @@ func TestPreferOptionalChainDeferredBooleanCheckInvariants(t *testing.T) {
 			},
 			// Intersection containing a falsy literal inside a union must fail isValidBooleanCheckType.
 			{Code: `declare const a: (false & { tag: string }) | { b: number } | undefined; a && a.b;`},
+			// (foo || {}) as computed index argument is NOT an object base for optional chaining.
+			{Code: `declare const obj: Record<string, number>; declare const foo: any; obj[(foo || {})];`},
+			// File without &&, ||, or ?? is skipped by the source-text gate.
+			{Code: `const x = { a: 1 }; const y = x.a;`},
 		},
 		[]rule_tester.InvalidTestCase{
 			// 4-chain with failing 2nd operand splits into [a] and [a.b.c, a.b.c.d], reporting ONLY `a.b.c?.d`.
@@ -847,6 +851,27 @@ func TestPreferOptionalChainDeferredBooleanCheckInvariants(t *testing.T) {
 					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 						MessageId: "optionalChainSuggest",
 						Output:    `declare const a: { b: number } | undefined; a?.b === 1;`,
+					}},
+				}},
+			},
+			// (foo || {}).bar / (foo ?? {}).bar folded into KindBinaryExpression listener.
+			{
+				Code: `declare const foo: { bar: number } | undefined; (foo ?? {}).bar;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "preferOptionalChain",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "optionalChainSuggest",
+						Output:    `declare const foo: { bar: number } | undefined; foo?.bar;`,
+					}},
+				}},
+			},
+			{
+				Code: `declare const foo: { bar: number } | undefined; ((foo || {}) || {}).bar;`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "preferOptionalChain",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "optionalChainSuggest",
+						Output:    `declare const foo: { bar: number } | undefined; (foo || {})?.bar;`,
 					}},
 				}},
 			},

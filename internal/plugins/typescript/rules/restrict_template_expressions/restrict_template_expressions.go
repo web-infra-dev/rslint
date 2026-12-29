@@ -153,6 +153,47 @@ func (m *allowMemo) finishDisallowed(t *checker.Type, hitCycle bool) {
 	m.entries[t] = allowMemoDisallowedPerm
 }
 
+// mayHaveIndirectDisplayName reports whether an internal or default-export
+// symbol name can format as a distinct identifier via TypeToString (e.g.,
+// `export default class RegExp` or `const RegExp = class {}`). Structural
+// anonymous object/type/JSX/function literals never format as `"RegExp"`.
+func mayHaveIndirectDisplayName(name string) bool {
+	if name == ast.InternalSymbolNameDefault {
+		return true
+	}
+	if len(name) == 0 || name[0] != ast.InternalSymbolNamePrefix[0] {
+		return false
+	}
+	return name != ast.InternalSymbolNameType &&
+		name != ast.InternalSymbolNameObject &&
+		name != ast.InternalSymbolNameJSXAttributes &&
+		name != ast.InternalSymbolNameFunction
+}
+
+// mayHaveRegExpTypeName reports whether utils.GetTypeName(tc, t) can possibly
+// equal "RegExp", avoiding TypeToString formatting on unrelated types.
+func mayHaveRegExpTypeName(t *checker.Type) bool {
+	flags := checker.Type_flags(t)
+	if flags&(checker.TypeFlagsInstantiable|checker.TypeFlagsUnionOrIntersection|checker.TypeFlagsEnumLike) != 0 {
+		return true
+	}
+	if alias := checker.Type_alias(t); alias != nil {
+		if sym := alias.Symbol(); sym != nil {
+			name := sym.Name()
+			if name == "RegExp" || mayHaveIndirectDisplayName(name) {
+				return true
+			}
+		}
+	}
+	if sym := checker.Type_symbol(t); sym != nil {
+		name := sym.Name()
+		if name == "RegExp" || mayHaveIndirectDisplayName(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *templateExpressionTypeChecker) isAllowedByTail(innerType *checker.Type) bool {
 	if len(c.options.Allow) > 0 && typescriptutil.MatchesTypeOrBaseType(
 		c.typeChecker,
@@ -163,7 +204,7 @@ func (c *templateExpressionTypeChecker) isAllowedByTail(innerType *checker.Type)
 	) {
 		return true
 	}
-	return c.options.AllowRegExp && utils.GetTypeName(c.typeChecker, innerType) == "RegExp"
+	return c.options.AllowRegExp && mayHaveRegExpTypeName(innerType) && utils.GetTypeName(c.typeChecker, innerType) == "RegExp"
 }
 
 func (c *templateExpressionTypeChecker) isAllowedLeaf(innerType *checker.Type) (allowed bool, composite bool) {

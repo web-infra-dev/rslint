@@ -165,6 +165,22 @@ func assertionTypeContains(
 	if predicate(root) {
 		return true
 	}
+	rootFlags := checker.Type_flags(root)
+	rootAlias := checker.Type_alias(root)
+	if rootFlags&checker.TypeFlagsStructuredType == 0 && rootAlias == nil {
+		if rootFlags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+			return false
+		}
+		if len(utils.GetCallSignatures(typeChecker, root)) == 0 {
+			return false
+		}
+	} else if !root.IsUnion() && !root.IsIntersection() {
+		if len(utils.GetCallSignatures(typeChecker, root)) == 0 &&
+			(!utils.IsTypeReference(root) || len(checker.Checker_getTypeArguments(typeChecker, root)) == 0) &&
+			(rootAlias == nil || len(rootAlias.TypeArguments()) == 0) {
+			return false
+		}
+	}
 	seen := make(map[*checker.Type]bool)
 	activeSignatures := make(map[assertionSignatureIdentity]bool)
 	stack := []assertionTypeWalkFrame{{
@@ -1420,7 +1436,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			constrainedType *checker.Type
 			typeFlags       checker.TypeFlags
 		}
-		identifierInfoCache := make(map[*ast.Symbol]identifierInfo)
+		var identifierInfoCache map[*ast.Symbol]identifierInfo
 		getIdentifierInfo := func(node *ast.Node) (identifierInfo, bool) {
 			symbol := ctx.TypeChecker.GetSymbolAtLocation(node)
 			if symbol == nil {
@@ -1442,8 +1458,88 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				}
 				info.typeFlags = getUnionTypeFlags(info.constrainedType)
 			}
+			if identifierInfoCache == nil {
+				identifierInfoCache = make(map[*ast.Symbol]identifierInfo)
+			}
 			identifierInfoCache[symbol] = info
 			return info, true
+		}
+
+		var containsAnyCache map[*checker.Type]bool
+		containsAny := func(t *checker.Type) bool {
+			if t == nil {
+				return false
+			}
+			if utils.IsTypeAnyType(t) {
+				return true
+			}
+			flags := checker.Type_flags(t)
+			if flags&checker.TypeFlagsStructuredType == 0 && checker.Type_alias(t) == nil &&
+				flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsUnknown) != 0 {
+				return false
+			}
+			if containsAnyCache != nil {
+				if cached, ok := containsAnyCache[t]; ok {
+					return cached
+				}
+			}
+			res := assertionTypeContainsAny(ctx.TypeChecker, t)
+			if containsAnyCache == nil {
+				containsAnyCache = make(map[*checker.Type]bool, 8)
+			}
+			containsAnyCache[t] = res
+			return res
+		}
+
+		var containsTypeVarCache map[*checker.Type]bool
+		containsTypeVariable := func(t *checker.Type) bool {
+			if t == nil {
+				return false
+			}
+			flags := checker.Type_flags(t)
+			if flags&(checker.TypeFlagsTypeVariable|checker.TypeFlagsIndex) != 0 {
+				return true
+			}
+			if flags&checker.TypeFlagsStructuredType == 0 && checker.Type_alias(t) == nil &&
+				flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
+				return false
+			}
+			if containsTypeVarCache != nil {
+				if cached, ok := containsTypeVarCache[t]; ok {
+					return cached
+				}
+			}
+			res := assertionTypeContainsTypeVariable(ctx.TypeChecker, t)
+			if containsTypeVarCache == nil {
+				containsTypeVarCache = make(map[*checker.Type]bool, 8)
+			}
+			containsTypeVarCache[t] = res
+			return res
+		}
+
+		isSyntacticLiteralForConstAssertion := func(node *ast.Node) bool {
+			if node.Flags&ast.NodeFlagsInWithStatement != 0 || ast.IsInJSFile(node) || !ast.IsConstTypeReference(node.Type()) {
+				return false
+			}
+			expr := ast.SkipParentheses(node.Expression())
+			if expr == nil {
+				return false
+			}
+			switch expr.Kind {
+			case ast.KindStringLiteral,
+				ast.KindNoSubstitutionTemplateLiteral,
+				ast.KindNumericLiteral,
+				ast.KindBigIntLiteral,
+				ast.KindTrueKeyword,
+				ast.KindFalseKeyword:
+				return true
+			case ast.KindPrefixUnaryExpression:
+				unary := expr.AsPrefixUnaryExpression()
+				return unary.Operator == ast.KindMinusToken &&
+					unary.Operand != nil &&
+					(unary.Operand.Kind == ast.KindNumericLiteral || unary.Operand.Kind == ast.KindBigIntLiteral)
+			}
+			return false
 		}
 
 		isConstAssertion := func(node *ast.Node) bool {
@@ -1528,7 +1624,7 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					otherPart = castParts[0]
 				}
 				if otherPart == nil || !assertionIsEmptyObjectType(ctx.TypeChecker, otherPart) ||
-					assertionTypeContainsTypeVariable(ctx.TypeChecker, otherPart) {
+					containsTypeVariable(otherPart) {
 					return false
 				}
 				constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, uncast)
@@ -1550,15 +1646,15 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			if ast.SkipTypeParentheses(node.Type()).Kind == ast.KindIntersectionType && assertionTypeContainsTypeVariable(ctx.TypeChecker, cast) {
+			if ast.SkipTypeParentheses(node.Type()).Kind == ast.KindIntersectionType && containsTypeVariable(cast) {
 				return false
 			}
 
 			if (utils.IsTypeFlagSetWithUnion(uncast, checker.TypeFlagsNonPrimitive) && !utils.IsTypeFlagSetWithUnion(cast, checker.TypeFlagsNonPrimitive)) ||
 				assertionHasIndexSignature(ctx.TypeChecker, uncast) != assertionHasIndexSignature(ctx.TypeChecker, cast) ||
-				assertionTypeContainsAny(ctx.TypeChecker, uncast) ||
-				assertionTypeContainsAny(ctx.TypeChecker, cast) ||
-				(assertionTypeContainsTypeVariable(ctx.TypeChecker, cast) && !assertionTypeContainsTypeVariable(ctx.TypeChecker, uncast)) {
+				containsAny(uncast) ||
+				containsAny(cast) ||
+				(containsTypeVariable(cast) && !containsTypeVariable(uncast)) {
 				return false
 			}
 
@@ -1619,9 +1715,13 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
+			typeAnnotationIsConstAssertion := isConstAssertion(typeNode)
+			if !opts.CheckLiteralConstAssertions && typeAnnotationIsConstAssertion && isSyntacticLiteralForConstAssertion(node) {
+				return
+			}
+
 			castType := ctx.TypeChecker.GetTypeAtLocation(node)
 			castTypeIsLiteral := assertionIsTypeLiteral(castType)
-			typeAnnotationIsConstAssertion := isConstAssertion(typeNode)
 			if !opts.CheckLiteralConstAssertions && castTypeIsLiteral && typeAnnotationIsConstAssertion {
 				return
 			}
@@ -1638,9 +1738,10 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					return buildAssertionFixes(node, nil)
 				})
 			}
+			innerExpression := ast.SkipParentheses(expression)
+			isDoubleAssertionCandidate := ast.IsAssertionExpression(innerExpression) && !ast.IsConstAssertion(innerExpression)
 			reportDoubleAssertionIfUnnecessary := func(contextualType *checker.Type) {
-				innerExpression := ast.SkipParentheses(expression)
-				if !ast.IsAssertionExpression(innerExpression) || ast.IsConstAssertion(innerExpression) {
+				if !isDoubleAssertionCandidate {
 					return
 				}
 				intermediateType := ctx.TypeChecker.GetTypeAtLocation(innerExpression)
@@ -1657,8 +1758,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 					msg = buildUnnecessaryAssertionMessage()
 				} else if contextualType != nil &&
 					checker.Checker_isTypeAssignableTo(ctx.TypeChecker, retainedType, contextualType) &&
-					!assertionTypeContainsAny(ctx.TypeChecker, retainedType) &&
-					!assertionTypeContainsAny(ctx.TypeChecker, contextualType) &&
+					!containsAny(retainedType) &&
+					!containsAny(contextualType) &&
 					canRemove(retainedExpression, retainedType, false) {
 					msg = buildContextuallyUnnecessaryMessage()
 				}
@@ -1686,6 +1787,14 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
+			// Neither the direct contextual check nor double-assertion bridge
+			// removal can fire for `as const` or `any`-typed operands unless an
+			// inner non-const assertion is present.
+			uncastIsAny := utils.IsTypeAnyType(uncastType)
+			if !isDoubleAssertionCandidate && (typeAnnotationIsConstAssertion || uncastIsAny) {
+				return
+			}
+
 			semanticNode := assertionWalkUpParentheses(node)
 			parent := semanticNode.Parent
 			castIsAny := utils.IsTypeFlagSet(castType, checker.TypeFlagsAny)
@@ -1693,22 +1802,21 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if assertionHasStableContext(ctx, node, castType, castIsAny) {
 				contextualType = assertionContextualType(ctx, node)
 			}
-			if contextualType != nil && !typeAnnotationIsConstAssertion {
-				originalExpression := ast.SkipParentheses(expression)
-				isNullishLiteralToUnion := castType.IsUnion() && (originalExpression.Kind == ast.KindNullKeyword ||
-					(ast.IsIdentifier(originalExpression) && originalExpression.Text() == "undefined"))
+			if contextualType != nil && !typeAnnotationIsConstAssertion && !uncastIsAny {
+				isNullishLiteralToUnion := castType.IsUnion() && (innerExpression.Kind == ast.KindNullKeyword ||
+					(ast.IsIdentifier(innerExpression) && innerExpression.Text() == "undefined"))
 				contextualTypeIsAny := utils.IsTypeAnyType(contextualType)
 				if !isNullishLiteralToUnion &&
 					(contextualTypeIsAny || checker.Checker_isTypeAssignableTo(ctx.TypeChecker, uncastType, contextualType)) {
 					anyInvolvedInContextualCheck := false
 					if contextualTypeIsAny {
 						_, isCallArgument := assertionArgumentIndex(parent, node)
-						anyInvolvedInContextualCheck = isCallArgument && !assertionTypeContainsAny(ctx.TypeChecker, castType)
+						anyInvolvedInContextualCheck = isCallArgument && !containsAny(castType)
 					} else {
-						anyInvolvedInContextualCheck = !assertionTypeContainsAny(ctx.TypeChecker, contextualType)
+						anyInvolvedInContextualCheck = !containsAny(contextualType)
 					}
 					if anyInvolvedInContextualCheck &&
-						!assertionTypeContainsAny(ctx.TypeChecker, uncastType) &&
+						!containsAny(uncastType) &&
 						!assertionHasPhantomTypeArgumentMismatch(ctx, node, uncastType, contextualType) &&
 						(castIsAny || !assertionGenericsMismatch(ctx, uncastType, contextualType)) &&
 						canRemove(expression, uncastType, false) {

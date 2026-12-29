@@ -2,6 +2,7 @@ package prefer_optional_chain
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -21,15 +22,26 @@ type PreferOptionalChainOptions struct {
 	RequireNullish                                                     bool
 }
 
-func parseOptions(options []any) PreferOptionalChainOptions {
-	opts := PreferOptionalChainOptions{
-		CheckAny:     true,
-		CheckUnknown: true,
-		CheckString:  true,
-		CheckNumber:  true,
-		CheckBoolean: true,
-		CheckBigInt:  true,
+var defaultPreferOptionalChainOptions = PreferOptionalChainOptions{
+	CheckAny:     true,
+	CheckUnknown: true,
+	CheckString:  true,
+	CheckNumber:  true,
+	CheckBoolean: true,
+	CheckBigInt:  true,
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) PreferOptionalChainOptions {
+	if len(options) == 0 {
+		return defaultPreferOptionalChainOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() PreferOptionalChainOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) PreferOptionalChainOptions {
+	opts := defaultPreferOptionalChainOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -80,15 +92,39 @@ var PreferOptionalChainRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if ctx.SourceFile != nil {
+			text := ctx.SourceFile.Text()
+			if !strings.Contains(text, "&&") && !strings.Contains(text, "||") && !strings.Contains(text, "??") {
+				return nil
+			}
+		}
+		ruleCtx := ctx
+		opts := resolveOptions(ruleCtx, options)
 
-		analyzer := NewOperandAnalyzer(ctx, opts)
-		chainAnalyzer := NewChainAnalyzer(ctx, opts)
+		analyzer := NewOperandAnalyzer(ruleCtx, opts)
+		chainAnalyzer := NewChainAnalyzer(ruleCtx, opts)
 
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
 				op := bin.OperatorToken.Kind
+
+				// Check for (foo || {}).bar / (foo ?? {}).bar patterns directly
+				// from the binary expression instead of listening on every member access.
+				if (op == ast.KindBarBarToken || op == ast.KindQuestionQuestionToken) &&
+					ast.IsEmptyObjectLiteral(ast.SkipParentheses(bin.Right)) {
+					child := node
+					parent := node.Parent
+					for parent != nil && ast.IsParenthesizedExpression(parent) {
+						child = parent
+						parent = parent.Parent
+					}
+					if parent != nil &&
+						((ast.IsPropertyAccessExpression(parent) && parent.AsPropertyAccessExpression().Expression == child) ||
+							(ast.IsElementAccessExpression(parent) && parent.AsElementAccessExpression().Expression == child)) {
+						chainAnalyzer.AnalyzeOrEmptyObjectPattern(parent)
+					}
+				}
 
 				// Only handle && and || chains
 				if op != ast.KindAmpersandAmpersandToken && op != ast.KindBarBarToken {
@@ -117,16 +153,6 @@ var PreferOptionalChainRule = rule.CreateRule(rule.Rule{
 
 				// Analyze and report chains
 				chainAnalyzer.AnalyzeChain(operands, chainOp, node)
-			},
-
-			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				// Check for (foo || {}).bar pattern
-				chainAnalyzer.AnalyzeOrEmptyObjectPattern(node)
-			},
-
-			ast.KindElementAccessExpression: func(node *ast.Node) {
-				// Check for (foo || {})[bar] pattern
-				chainAnalyzer.AnalyzeOrEmptyObjectPattern(node)
 			},
 		}
 	},

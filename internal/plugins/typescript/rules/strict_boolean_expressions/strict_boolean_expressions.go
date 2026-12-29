@@ -38,15 +38,26 @@ type resolvedOptions struct {
 	allowString                                            bool
 }
 
+var defaultResolvedOptions = resolvedOptions{
+	allowString:         true,
+	allowNumber:         true,
+	allowNullableObject: true,
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) resolvedOptions {
+	if len(options) == 0 {
+		return defaultResolvedOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() resolvedOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) resolvedOptions {
 	// Defaults match upstream:
 	//   allowString=true, allowNumber=true, allowNullableObject=true,
 	//   all other booleans default to false.
-	opts := resolvedOptions{
-		allowString:         true,
-		allowNumber:         true,
-		allowNullableObject: true,
-	}
+	opts := defaultResolvedOptions
 
 	if len(options) == 0 {
 		return opts
@@ -249,7 +260,7 @@ var StrictBooleanExpressionsRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 		tc := ctx.TypeChecker
 		sf := ctx.SourceFile
 
@@ -686,12 +697,14 @@ func reportConditional(
 		return
 	}
 
-	sugs := getSuggestionsForConditionError(sf, tc, node, messageID, opts)
-	if len(sugs) == 0 {
+	switch messageID {
+	case "conditionErrorObject", "conditionErrorNullish", "conditionErrorOther":
 		ctx.ReportNode(node, msg)
 		return
 	}
-	ctx.ReportNodeWithSuggestions(node, msg, sugs...)
+	ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+		return getSuggestionsForConditionError(sf, tc, node, messageID, opts)
+	})
 }
 
 // enclosingNegation returns the outermost `!` UnaryExpression that wraps
@@ -1009,27 +1022,31 @@ func checkArrayMethodPredicate(
 		msg = msgConditionErrorString(contextLabel)
 	}
 
-	var suggestions []rule.RuleSuggestion
-	if isFunctionExpression {
-		body := predicateNode.Body()
-		// Expression-bodied function: emit the same suggestion fixes as a
-		// conditional, anchored at the body expression.
-		if body != nil && !ast.IsBlock(body) {
-			suggestions = append(suggestions, getSuggestionsForConditionError(sf, tc, body, reportID, opts)...)
-		}
-
-		// Add explicit boolean return-type annotation suggestion when the
-		// function does not already have one.
-		if !hasReturnTypeAnnotation(predicateNode) {
-			suggestions = append(suggestions, explicitBooleanReturnTypeSuggestion(sf, predicateNode))
-		}
-	}
-
-	if len(suggestions) == 0 {
+	if !isFunctionExpression {
 		ctx.ReportNode(predicateNode, msg)
 		return
 	}
-	ctx.ReportNodeWithSuggestions(predicateNode, msg, suggestions...)
+	body := predicateNode.Body()
+	hasExprBody := body != nil && !ast.IsBlock(body)
+	needsReturnType := !hasReturnTypeAnnotation(predicateNode)
+	if !hasExprBody && !needsReturnType {
+		ctx.ReportNode(predicateNode, msg)
+		return
+	}
+	ctx.ReportNodeWithDeferredSuggestions(predicateNode, msg, func() []rule.RuleSuggestion {
+		var suggestions []rule.RuleSuggestion
+		if hasExprBody {
+			// Expression-bodied function: emit the same suggestion fixes as a
+			// conditional, anchored at the body expression.
+			suggestions = append(suggestions, getSuggestionsForConditionError(sf, tc, body, reportID, opts)...)
+		}
+		if needsReturnType {
+			// Add explicit boolean return-type annotation suggestion when the
+			// function does not already have one.
+			suggestions = append(suggestions, explicitBooleanReturnTypeSuggestion(sf, predicateNode))
+		}
+		return suggestions
+	})
 }
 
 func hasReturnTypeAnnotation(fn *ast.Node) bool {

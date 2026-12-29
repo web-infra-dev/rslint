@@ -35,6 +35,15 @@ type UnboundMethodOptions struct {
 	IgnoreStatic bool
 }
 
+func resolveOptions(ctx rule.RuleContext, options []any) UnboundMethodOptions {
+	if len(options) == 0 {
+		return UnboundMethodOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() UnboundMethodOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) UnboundMethodOptions {
 	opts := UnboundMethodOptions{}
 	if len(options) == 0 {
@@ -260,7 +269,7 @@ func (b *bindingPatternTypes) getInitType() *checker.Type {
 
 // CreateListeners lets adapters exempt member references without changing binding-pattern checks.
 func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node) bool) rule.RuleListeners {
-	opts := parseOptions(options)
+	opts := resolveOptions(ctx, options)
 	prog := program.FromContext(&ctx)
 
 	isNativelyBound := func(object *ast.Node, objectType *checker.Type, property *ast.Node) bool {

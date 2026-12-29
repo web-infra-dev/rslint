@@ -289,6 +289,22 @@ n + 1;
 `,
 				Options: map[string]interface{}{"checkThenables": true},
 			},
+			// Overloaded and generic-class methods returning non-Promise interfaces.
+			{
+				Code: `
+interface IDisposable { dispose(): void; }
+class Emitter<T> {
+  event(cb: (e: T) => void): IDisposable;
+  event(cb: (e: T) => void, thisArg: unknown): IDisposable;
+  event(_cb: (e: T) => void, _thisArg?: unknown): IDisposable {
+    return { dispose() {} };
+  }
+}
+declare const emitter: Emitter<number>;
+emitter.event((x) => { void x; });
+emitter.event((x) => { void x; }, null);
+`,
+			},
 			// allowForKnownSafePromises still applies to generic/overloaded calls returning a safe Promise subtype.
 			{
 				Code: `
@@ -1319,6 +1335,44 @@ p.catch(...a);
 						{MessageId: "floatingFixAwait", Output: "\ndeclare const p: Promise<number>;\nconst a: [] = [];\nawait p.catch(...a);\n"},
 					},
 				}},
+			},
+			// Broadened canSkipCallbackCall must still report when an overload returns Promise,
+			// a Promise-extending interface, or ReadonlyArray<Promise<...>>.
+			{
+				Code: `
+interface IDisposable { dispose(): void; }
+declare function sub(kind: 'sync', cb: () => void): IDisposable;
+declare function sub(kind: 'async', cb: () => void): Promise<void>;
+sub('async', () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					Line: 5, MessageId: "floatingVoid",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+						{MessageId: "floatingFixVoid", Output: "\ninterface IDisposable { dispose(): void; }\ndeclare function sub(kind: 'sync', cb: () => void): IDisposable;\ndeclare function sub(kind: 'async', cb: () => void): Promise<void>;\nvoid sub('async', () => {});\n"},
+						{MessageId: "floatingFixAwait", Output: "\ninterface IDisposable { dispose(): void; }\ndeclare function sub(kind: 'sync', cb: () => void): IDisposable;\ndeclare function sub(kind: 'async', cb: () => void): Promise<void>;\nawait sub('async', () => {});\n"},
+					},
+				}},
+			},
+			{
+				Code: `
+declare function makeRO(cb: () => void): ReadonlyArray<Promise<void>>;
+makeRO(() => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{{Line: 3, MessageId: "floatingPromiseArrayVoid"}},
+			},
+			// Fused union loop preserves promise-array priority over promise and await.
+			{
+				Code: `
+declare const mixed: Promise<void> | Promise<void>[];
+mixed;
+async function f() {
+  await mixed;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{Line: 3, MessageId: "floatingPromiseArrayVoid"},
+					{Line: 5, MessageId: "floatingPromiseArrayVoid"},
+				},
 			},
 		},
 	)
