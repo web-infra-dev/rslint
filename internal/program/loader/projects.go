@@ -473,7 +473,7 @@ func (s *Session) prepareProjectPlan(request ProjectBuildRequest) (projectPlan, 
 	plan := buildProjectPlan(request, fsys)
 	plan.configDeps = deps
 	if plan.terminalErr == nil {
-		if err := s.discoverServiceProjects(&plan, fsys, request.Targets, request.Policies); err != nil {
+		if err := s.discoverServiceProjects(&plan, fsys, request.Targets, request.Policies, request.SingleThreaded); err != nil {
 			return projectPlan{}, err
 		}
 	}

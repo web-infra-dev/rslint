@@ -36,8 +36,13 @@ const (
 )
 
 const (
-	projectRefChunkSize         = 32
-	maxDiscoveryRedirectEntries = 4096
+	projectRefChunkSize          = 32
+	maxDiscoveryRedirectEntries  = 4096
+	maxDiscoveryRedirectFiles    = 262144
+	maxDiscoveryRefIndexFiles    = 524288
+	minRefIndexRefs              = 4
+	minRefIndexQueries           = 2
+	redirectVisitedIndexMinCount = 4
 )
 
 // missingConfigEntry is a read-only sentinel stored in cached reference and
@@ -57,10 +62,24 @@ type redirectFrame struct {
 // redirectSearch tracks an incremental DFS over configs reachable from one
 // containing config (excluding itself) for source-redirect checks.
 type redirectSearch struct {
-	stack    []redirectFrame
-	seen     map[tspath.PathKey]bool
-	visited  []*configEntry
-	complete bool
+	stack             []redirectFrame
+	seen              map[tspath.PathKey]bool
+	visited           []*configEntry
+	visitedFiles      map[tspath.PathKey]struct{}
+	visitedFilesTotal int
+	visitedChecks     int
+	indexedVisited    int
+	complete          bool
+}
+
+// refOwnerIndex lazily indexes immediate project references for configs with
+// many references once queried repeatedly, avoiding O(targets * references).
+type refOwnerIndex struct {
+	indexedCount       int
+	owners             map[tspath.PathKey]int32
+	extraOwners        map[tspath.PathKey][]int32
+	nonLeafRefs        []int32
+	indexedNonLeafSeen map[tspath.PathKey]struct{}
 }
 
 // configRefState holds project-reference and redirect-search state only for
@@ -72,6 +91,8 @@ type configRefState struct {
 	refChunks        [][]projectRef
 	refCount         int
 	redirect         *redirectSearch
+	refIndex         *refOwnerIndex
+	refQueries       uint8
 	redirectQueried  bool
 	redirectDisabled bool
 }
@@ -134,22 +155,24 @@ func (e *configEntry) refAt(d *TypeScriptProjectDiscovery, index int) *projectRe
 // owns config parsing and constructs the selected project through its existing
 // Program loader. Calls are sequential.
 type TypeScriptProjectDiscovery struct {
-	fs              vfs.FS
-	caseSensitivity tspath.CaseSensitivity
-	parseConfig     func(string) (*tsoptions.ParsedCommandLine, error)
-	configs         map[tspath.PathKey]*configEntry
-	lastDir         *dirEntry
-	dirs            map[string]*dirEntry
-	hasLastBoundary bool
-	lastBoundaryKey searchBoundaryKey
-	lastBoundary    string
-	boundaries      map[searchBoundaryKey]string
-	seenGen         map[tspath.PathKey]uint32
-	searchGen       uint32
-	redirectSeenGen map[tspath.PathKey]uint32
-	redirectGen     uint32
-	redirectStack   []redirectFrame
-	redirectEntries int
+	fs                  vfs.FS
+	caseSensitivity     tspath.CaseSensitivity
+	parseConfig         func(string) (*tsoptions.ParsedCommandLine, error)
+	configs             map[tspath.PathKey]*configEntry
+	lastDir             *dirEntry
+	dirs                map[string]*dirEntry
+	hasLastBoundary     bool
+	lastBoundaryKey     searchBoundaryKey
+	lastBoundary        string
+	boundaries          map[searchBoundaryKey]string
+	seenGen             map[tspath.PathKey]uint32
+	searchGen           uint32
+	redirectSeenGen     map[tspath.PathKey]uint32
+	redirectGen         uint32
+	redirectStack       []redirectFrame
+	redirectEntries     int
+	redirectFileEntries int
+	refIndexEntries     int
 }
 
 func NewTypeScriptProjectDiscovery(
@@ -170,10 +193,6 @@ func NewTypeScriptProjectDiscovery(
 
 func (d *TypeScriptProjectDiscovery) path(name string) tspath.PathKey {
 	return PathKey(name, "", d.caseSensitivity)
-}
-
-func (d *TypeScriptProjectDiscovery) config(name string) (*configEntry, error) {
-	return d.configByPath(name, d.path(name))
 }
 
 func (d *TypeScriptProjectDiscovery) configByPath(name string, key tspath.PathKey) (*configEntry, error) {
@@ -278,13 +297,15 @@ func (d *TypeScriptProjectDiscovery) parentDir(entry *dirEntry) *dirEntry {
 }
 
 func (d *TypeScriptProjectDiscovery) dirSlotConfig(dir *dirEntry, index int) (*configEntry, error) {
-	if slot := dir.slots[index]; slot != nil {
+	slot := dir.slots[index]
+	if slot != nil {
 		if slot == &missingConfigEntry {
 			return nil, nil //nolint:nilnil // Cached absent config slot.
 		}
 		return slot, nil
 	}
-	entry, err := d.config(tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]))
+	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
+	entry, err := d.configByPath(name, d.path(name))
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +315,108 @@ func (d *TypeScriptProjectDiscovery) dirSlotConfig(dir *dirEntry, index int) (*c
 	}
 	dir.slots[index] = entry
 	return entry, nil
+}
+
+type probeSlotState uint8
+
+const (
+	probeSlotUnknown probeSlotState = iota
+	probeSlotMissing
+	probeSlotExists
+)
+
+// ConfigProbeCursor tracks a position along one target's ancestor config walk
+// so a caller can discover the nearest existing config path and (only if that
+// config does not resolve the target) advance to the next existing ancestor
+// config without probing shadowed ancestors eagerly.
+type ConfigProbeCursor struct {
+	dir             *dirEntry
+	slot            int
+	boundaryExactID string
+	done            bool
+}
+
+// ConfigProber speculatively probes ancestor config existence without mutating
+// TypeScriptProjectDiscovery's authoritative directory slots or case-folded
+// config cache. Ordered Find calls remain the sole writers to authoritative
+// config hits and misses.
+type ConfigProber struct {
+	discovery *TypeScriptProjectDiscovery
+	fs        vfs.FS
+	slots     map[*dirEntry][2]probeSlotState
+}
+
+// NewConfigProber returns a speculative config prober sharing d's directory
+// and boundary tables while keeping existence probes isolated from d's
+// authoritative config caches. If probeFS is nil, d's filesystem is used.
+func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProber {
+	if probeFS == nil {
+		probeFS = d.fs
+	}
+	return &ConfigProber{
+		discovery: d,
+		fs:        probeFS,
+		slots:     make(map[*dirEntry][2]probeSlotState),
+	}
+}
+
+// Start initializes a cursor at fileName's directory bounded by rootDirectory,
+// matching Find's exact ancestor and symlink boundary rules.
+func (p *ConfigProber) Start(fileName, rootDirectory string) ConfigProbeCursor {
+	if p == nil || p.discovery == nil {
+		return ConfigProbeCursor{done: true}
+	}
+	fileName = tspath.NormalizePath(fileName)
+	directory := tspath.GetDirectoryPath(fileName)
+	return ConfigProbeCursor{
+		dir:             p.discovery.dirEntry(directory),
+		boundaryExactID: p.discovery.searchBoundary(directory, rootDirectory),
+	}
+}
+
+func (p *ConfigProber) dirSlotExists(dir *dirEntry, index int) (string, bool) {
+	states := p.slots[dir]
+	switch states[index] {
+	case probeSlotMissing:
+		return "", false
+	case probeSlotExists:
+		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
+	}
+	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
+	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)
+	if !ok || p.fs == nil || !p.fs.FileExists(rooted) {
+		states[index] = probeSlotMissing
+		p.slots[dir] = states
+		return "", false
+	}
+	states[index] = probeSlotExists
+	p.slots[dir] = states
+	return name, true
+}
+
+// Next advances cursor to the next existing tsconfig.json or jsconfig.json
+// within its boundary without parsing any config or updating authoritative
+// discovery caches. Returns "" when no further configs exist along the walk.
+func (p *ConfigProber) Next(cursor *ConfigProbeCursor) string {
+	if p == nil || p.discovery == nil || cursor == nil || cursor.done || cursor.dir == nil {
+		return ""
+	}
+	for {
+		for cursor.slot < len(typeScriptConfigFileNames) {
+			idx := cursor.slot
+			cursor.slot++
+			if name, ok := p.dirSlotExists(cursor.dir, idx); ok {
+				return name
+			}
+		}
+		if cursor.dir.exactID == cursor.boundaryExactID || cursor.dir.isNodeModules || cursor.dir.atRoot {
+			cursor.done = true
+			cursor.dir = nil
+			return ""
+		}
+		cursor.dir = p.discovery.parentDir(cursor.dir)
+		cursor.slot = 0
+	}
 }
 
 func (d *TypeScriptProjectDiscovery) searchBoundary(directory, rootDirectory string) string {
@@ -355,10 +478,8 @@ func (d *TypeScriptProjectDiscovery) isReferencedRoot(entry *configEntry, file t
 		}
 		r.redirect = st
 	}
-	for _, cfg := range st.visited {
-		if cfg.filePaths.Has(file) {
-			return true, nil
-		}
+	if d.redirectVisitedHas(st, file) {
+		return true, nil
 	}
 	if st.complete {
 		return false, nil
@@ -399,6 +520,7 @@ func (d *TypeScriptProjectDiscovery) isReferencedRoot(entry *configEntry, file t
 			// Budget reached: disable redirect caching for this config and
 			// finish draining the current DFS stack without retaining entries.
 			d.redirectEntries -= len(st.visited)
+			d.redirectFileEntries -= len(st.visitedFiles)
 			r.redirect = nil
 			r.redirectDisabled = true
 			if child.filePaths.Has(file) {
@@ -410,6 +532,7 @@ func (d *TypeScriptProjectDiscovery) isReferencedRoot(entry *configEntry, file t
 			return d.drainRedirectSearch(st.stack, st.seen, file)
 		}
 		st.visited = append(st.visited, child)
+		st.visitedFilesTotal += child.filePaths.Len()
 		d.redirectEntries++
 		if child.refs != nil {
 			st.stack = append(st.stack, redirectFrame{entry: child, index: 0})
@@ -434,6 +557,69 @@ func (d *TypeScriptProjectDiscovery) isReferencedRoot(entry *configEntry, file t
 	st.stack = nil
 	st.seen = nil
 	return false, nil
+}
+
+func (d *TypeScriptProjectDiscovery) redirectVisitedHas(st *redirectSearch, file tspath.PathKey) bool {
+	if st.visitedFiles != nil {
+		if _, ok := st.visitedFiles[file]; ok {
+			return true
+		}
+		if st.indexedVisited < len(st.visited) {
+			d.indexRedirectVisited(st)
+			if _, ok := st.visitedFiles[file]; ok {
+				return true
+			}
+		}
+		for _, cfg := range st.visited[st.indexedVisited:] {
+			if cfg.filePaths.Has(file) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(st.visited) > redirectVisitedIndexMinCount && st.visitedFilesTotal > 0 && st.visitedChecks >= st.visitedFilesTotal {
+		d.indexRedirectVisited(st)
+		if st.visitedFiles != nil {
+			if _, ok := st.visitedFiles[file]; ok {
+				return true
+			}
+			for _, cfg := range st.visited[st.indexedVisited:] {
+				if cfg.filePaths.Has(file) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	for i, cfg := range st.visited {
+		if cfg.filePaths.Has(file) {
+			st.visitedChecks += i + 1
+			return true
+		}
+	}
+	st.visitedChecks += len(st.visited)
+	return false
+}
+
+func (d *TypeScriptProjectDiscovery) indexRedirectVisited(st *redirectSearch) {
+	if st.visitedFiles == nil {
+		if d.redirectFileEntries+st.visitedFilesTotal > maxDiscoveryRedirectFiles {
+			return
+		}
+		st.visitedFiles = make(map[tspath.PathKey]struct{}, st.visitedFilesTotal)
+	}
+	for st.indexedVisited < len(st.visited) {
+		cfg := st.visited[st.indexedVisited]
+		if d.redirectFileEntries+cfg.filePaths.Len() > maxDiscoveryRedirectFiles {
+			return
+		}
+		before := len(st.visitedFiles)
+		for p := range cfg.filePaths.Keys() {
+			st.visitedFiles[p] = struct{}{}
+		}
+		d.redirectFileEntries += len(st.visitedFiles) - before
+		st.indexedVisited++
+	}
 }
 
 func (d *TypeScriptProjectDiscovery) drainRedirectSearch(
@@ -594,6 +780,12 @@ func (q *typeScriptProjectSearch) references(cfg *configEntry) (*tsoptions.Parse
 		return nil, nil //nolint:nilnil // The config explicitly stops reference discovery or has no references.
 	}
 	rawRefs := cfg.rawRefPaths()
+	if len(rawRefs) >= minRefIndexRefs {
+		if cfg.refs.refQueries+1 >= minRefIndexQueries {
+			return q.referencesIndexed(cfg, rawRefs)
+		}
+		cfg.refs.refQueries++
+	}
 	var childrenBuf [8]*configEntry
 	children := childrenBuf[:0]
 	for i, name := range rawRefs {
@@ -626,6 +818,207 @@ func (q *typeScriptProjectSearch) references(cfg *configEntry) (*tsoptions.Parse
 			children = append(children, child)
 		}
 	}
+	for _, child := range children {
+		if selected, err := q.references(child); err != nil || selected != nil {
+			return selected, err
+		}
+	}
+	return nil, nil //nolint:nilnil // No referenced config directly includes this target.
+}
+
+func (q *typeScriptProjectSearch) tryIndexedRef(cfg *configEntry, idx int) (*tsoptions.ParsedCommandLine, error) {
+	ref := cfg.refAt(q.discovery, idx)
+	child := ref.entry
+	if child.refs == nil {
+		// Leaf config: never marked in seenGen, never redirects, cannot error.
+		return child.parsed, nil
+	}
+	if q.isSeen(ref.path) || (child.configPath != ref.path && q.isSeen(child.configPath)) {
+		return nil, nil //nolint:nilnil // Already visited in this search.
+	}
+	return q.direct(child)
+}
+
+func (idx *refOwnerIndex) advance(index, total int) {
+	idx.indexedCount = index + 1
+	if idx.indexedCount == total {
+		idx.indexedNonLeafSeen = nil
+	}
+}
+
+func (d *TypeScriptProjectDiscovery) indexImmediateRef(
+	cfg *configEntry,
+	idx *refOwnerIndex,
+	index int,
+	ref *projectRef,
+	child *configEntry,
+) bool {
+	r := cfg.refs
+	if len(idx.indexedNonLeafSeen) > 0 {
+		if _, seen := idx.indexedNonLeafSeen[ref.path]; seen {
+			idx.advance(index, len(r.rawRefs))
+			return true
+		}
+		if child.configPath != ref.path {
+			if _, seen := idx.indexedNonLeafSeen[child.configPath]; seen {
+				idx.advance(index, len(r.rawRefs))
+				return true
+			}
+		}
+	}
+	if d.refIndexEntries+child.filePaths.Len() > maxDiscoveryRefIndexFiles {
+		return false
+	}
+	if child.refs != nil {
+		if idx.indexedNonLeafSeen == nil {
+			idx.indexedNonLeafSeen = make(map[tspath.PathKey]struct{})
+		}
+		idx.indexedNonLeafSeen[ref.path] = struct{}{}
+		if child.configPath != ref.path {
+			idx.indexedNonLeafSeen[child.configPath] = struct{}{}
+		}
+		idx.nonLeafRefs = append(idx.nonLeafRefs, int32(index))
+	}
+	if child.filePaths.Len() > 0 {
+		if idx.owners == nil {
+			hint := min(len(r.rawRefs)*child.filePaths.Len(), 1024)
+			if hint < child.filePaths.Len() {
+				hint = child.filePaths.Len()
+			}
+			idx.owners = make(map[tspath.PathKey]int32, hint)
+		}
+		idx32 := int32(index)
+		for p := range child.filePaths.Keys() {
+			if firstIdx, exists := idx.owners[p]; !exists {
+				idx.owners[p] = idx32
+				d.refIndexEntries++
+			} else {
+				firstEntry := cfg.refAt(d, int(firstIdx)).entry
+				if firstEntry.refs == nil {
+					continue
+				}
+				extras := idx.extraOwners[p]
+				if len(extras) > 0 && cfg.refAt(d, int(extras[len(extras)-1])).entry.refs == nil {
+					continue
+				}
+				if idx.extraOwners == nil {
+					idx.extraOwners = make(map[tspath.PathKey][]int32)
+				}
+				idx.extraOwners[p] = append(extras, idx32)
+				d.refIndexEntries++
+			}
+		}
+	}
+	idx.advance(index, len(r.rawRefs))
+	return true
+}
+
+func (q *typeScriptProjectSearch) referencesIndexed(
+	cfg *configEntry,
+	rawRefs []tspath.RootedFilePath,
+) (*tsoptions.ParsedCommandLine, error) {
+	d := q.discovery
+	r := cfg.refs
+	idx := r.refIndex
+	if idx == nil {
+		idx = &refOwnerIndex{}
+		r.refIndex = idx
+	}
+	indexed := idx.indexedCount
+
+	if indexed > 0 && idx.owners != nil {
+		if firstIdx, ok := idx.owners[q.file]; ok {
+			if selected, err := q.tryIndexedRef(cfg, int(firstIdx)); err != nil || selected != nil {
+				return selected, err
+			}
+			for _, extraIdx := range idx.extraOwners[q.file] {
+				if selected, err := q.tryIndexedRef(cfg, int(extraIdx)); err != nil || selected != nil {
+					return selected, err
+				}
+			}
+		}
+	}
+
+	if indexed == len(rawRefs) && len(idx.nonLeafRefs) == 0 {
+		return nil, nil //nolint:nilnil // All immediate refs are indexed leaves and none own this target.
+	}
+
+	var childrenBuf [8]*configEntry
+	children := childrenBuf[:0]
+	for _, refIdx := range idx.nonLeafRefs {
+		ref := cfg.refAt(d, int(refIdx))
+		child := ref.entry
+		if q.isSeen(ref.path) || (child.configPath != ref.path && q.isSeen(child.configPath)) {
+			continue
+		}
+		q.markSeen(ref.path)
+		if child.configPath != ref.path {
+			q.markSeen(child.configPath)
+		}
+		if child.flags&configDisableRefLoad == 0 {
+			children = append(children, child)
+		}
+	}
+
+	canIndex := true
+	for i := indexed; i < len(rawRefs); i++ {
+		ref := cfg.refAt(d, i)
+		if ref.path == cfg.configPath || ref.path == r.lookupPath {
+			if canIndex {
+				idx.advance(i, len(rawRefs))
+			}
+			continue
+		}
+		if q.isSeen(ref.path) {
+			if canIndex {
+				if entry, known := d.configs[ref.path]; known {
+					if entry == nil {
+						ref.entry = &missingConfigEntry
+						idx.advance(i, len(rawRefs))
+					} else {
+						ref.entry = entry
+						if !d.indexImmediateRef(cfg, idx, i, ref, entry) {
+							canIndex = false
+						}
+					}
+				} else {
+					canIndex = false
+				}
+			}
+			continue
+		}
+		child, err := d.loadRef(rawRefs[i].AsString(), ref)
+		if err != nil {
+			return nil, err
+		}
+		if child == nil {
+			if canIndex {
+				idx.advance(i, len(rawRefs))
+			}
+			continue
+		}
+		if canIndex {
+			if !d.indexImmediateRef(cfg, idx, i, ref, child) {
+				canIndex = false
+			}
+		}
+		if child.configPath != ref.path && q.isSeen(child.configPath) {
+			continue
+		}
+		if child.refs != nil {
+			q.markSeen(ref.path)
+			if child.configPath != ref.path {
+				q.markSeen(child.configPath)
+			}
+		}
+		if selected, err := q.direct(child); err != nil || selected != nil {
+			return selected, err
+		}
+		if child.flags&configDisableRefLoad == 0 && child.refs != nil {
+			children = append(children, child)
+		}
+	}
+
 	for _, child := range children {
 		if selected, err := q.references(child); err != nil || selected != nil {
 			return selected, err
