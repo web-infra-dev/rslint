@@ -15,7 +15,7 @@ var schemaJSON []byte
 type options struct {
 	allowConciseArrowFunctionExpressionsStartingWithVoid bool
 	allowDirectConstAssertionInArrowFunctions            bool
-	allowedNames                                         []string
+	allowedNames                                         map[string]struct{}
 	allowExpressions                                     bool
 	allowFunctionsWithoutTypeParameters                  bool
 	allowHigherOrderFunctions                            bool
@@ -23,17 +23,19 @@ type options struct {
 	allowTypedFunctionExpressions                        bool
 }
 
+var defaultOptions = options{
+	allowConciseArrowFunctionExpressionsStartingWithVoid: false,
+	allowDirectConstAssertionInArrowFunctions:            true,
+	allowedNames:                        nil,
+	allowExpressions:                    false,
+	allowFunctionsWithoutTypeParameters: false,
+	allowHigherOrderFunctions:           true,
+	allowIIFEs:                          false,
+	allowTypedFunctionExpressions:       true,
+}
+
 func parseOptions(rawOpts []any) options {
-	opts := options{
-		allowConciseArrowFunctionExpressionsStartingWithVoid: false,
-		allowDirectConstAssertionInArrowFunctions:            true,
-		allowedNames:                        nil,
-		allowExpressions:                    false,
-		allowFunctionsWithoutTypeParameters: false,
-		allowHigherOrderFunctions:           true,
-		allowIIFEs:                          false,
-		allowTypedFunctionExpressions:       true,
-	}
+	opts := defaultOptions
 
 	if len(rawOpts) == 0 {
 		return opts
@@ -46,11 +48,15 @@ func parseOptions(rawOpts []any) options {
 	if v, ok := optsMap["allowDirectConstAssertionInArrowFunctions"].(bool); ok {
 		opts.allowDirectConstAssertionInArrowFunctions = v
 	}
-	if v, ok := optsMap["allowedNames"].([]interface{}); ok {
+	if v, ok := optsMap["allowedNames"].([]interface{}); ok && len(v) > 0 {
+		allowed := make(map[string]struct{}, len(v))
 		for _, name := range v {
 			if s, ok := name.(string); ok {
-				opts.allowedNames = append(opts.allowedNames, s)
+				allowed[s] = struct{}{}
 			}
+		}
+		if len(allowed) > 0 {
+			opts.allowedNames = allowed
 		}
 	}
 	if v, ok := optsMap["allowExpressions"].(bool); ok {
@@ -84,7 +90,14 @@ var ExplicitFunctionReturnTypeRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-	opts := parseOptions(rawOptions)
+	var opts options
+	if len(rawOptions) == 0 {
+		opts = defaultOptions
+	} else {
+		opts = rule.CachedByOptions(ctx, rawOptions, func() options {
+			return parseOptions(rawOptions)
+		})
+	}
 	var functionStack []functionInfo
 
 	enterFunction := func(node *ast.Node) {
@@ -135,7 +148,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		if len(opts.allowedNames) == 0 {
 			return false
 		}
-		return isNameAllowed(ctx.SourceFile, node, opts.allowedNames)
+		return isNameAllowed(node, opts.allowedNames)
 	}
 
 	// exitFunctionExpression handles ArrowFunction and FunctionExpression exit
@@ -222,7 +235,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		popFunctionInfo()
 	}
 
-	return rule.RuleListeners{
+	listeners := rule.RuleListeners{
 		// Enter listeners - push to stack
 		ast.KindFunctionDeclaration: enterFunction,
 		ast.KindFunctionExpression:  enterFunction,
@@ -240,10 +253,11 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		rule.ListenerOnExit(ast.KindGetAccessor):         exitMethodOrAccessor,
 		rule.ListenerOnExit(ast.KindConstructor):         exitConstructorOrSetter,
 		rule.ListenerOnExit(ast.KindSetAccessor):         exitConstructorOrSetter,
+	}
 
-		// Return statement listener
-		ast.KindReturnStatement: func(node *ast.Node) {
-			if len(functionStack) == 0 || !opts.allowHigherOrderFunctions {
+	if opts.allowHigherOrderFunctions {
+		listeners[ast.KindReturnStatement] = func(node *ast.Node) {
+			if len(functionStack) == 0 {
 				return
 			}
 			info := &functionStack[len(functionStack)-1]
@@ -256,8 +270,10 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 				info.returnsOnlyFunctions = argument != nil &&
 					typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(argument))
 			}
-		},
+		}
 	}
+
+	return listeners
 }
 
 func doesImmediatelyReturnFunctionExpression(node *ast.Node, info functionInfo) bool {
@@ -304,8 +320,8 @@ func isObjectMethodTyped(node *ast.Node, opts options) bool {
 		typescriptutil.IsPropertyOfObjectWithType(parent, node)
 }
 
-// isNameAllowed checks if a function's name is in the allowed names list.
-func isNameAllowed(sourceFile *ast.SourceFile, node *ast.Node, allowedNames []string) bool {
+// isNameAllowed checks if a function's name is in the allowed names set.
+func isNameAllowed(node *ast.Node, allowedNames map[string]struct{}) bool {
 	var funcName string
 
 	switch node.Kind {
@@ -365,10 +381,6 @@ func isNameAllowed(sourceFile *ast.SourceFile, node *ast.Node, allowedNames []st
 	if funcName == "" {
 		return false
 	}
-	for _, name := range allowedNames {
-		if name == funcName {
-			return true
-		}
-	}
-	return false
+	_, ok := allowedNames[funcName]
+	return ok
 }

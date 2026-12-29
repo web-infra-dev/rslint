@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -1321,4 +1322,35 @@ p.catch(...a);
 			},
 		},
 	)
+}
+
+func TestNoFloatingPromisesZeroArgArrayNoPanic(t *testing.T) {
+	if got := firstTypeArgument(nil); got != nil {
+		t.Fatalf("firstTypeArgument(nil) = %v, want nil", got)
+	}
+	if got := firstTypeArgument([]*checker.Type{}); got != nil {
+		t.Fatalf("firstTypeArgument(empty) = %v, want nil", got)
+	}
+	first := new(checker.Type)
+	second := new(checker.Type)
+	if got := firstTypeArgument([]*checker.Type{first, second}); got != first {
+		t.Fatalf("firstTypeArgument([first, second]) = %v, want %v", got, first)
+	}
+
+	root := fixtures.GetRootDir()
+	const noLibConfig = "tsconfig.no-lib-array.json"
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, noLibConfig): `{"compilerOptions":{"target":"esnext","module":"esnext","strict":true,"noLib":true}}`,
+	})
+	rule_tester.RunRuleTester(root, noLibConfig, t, &NoFloatingPromisesRule, []rule_tester.ValidTestCase{
+		// Custom zero-type-argument global `interface Array {}` must not panic
+		// when checking whether an apparent array type holds Promises.
+		{
+			Code: `
+interface Array {}
+declare const arr: Array;
+arr;
+`,
+		},
+	}, nil)
 }

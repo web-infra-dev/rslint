@@ -48,33 +48,80 @@ const (
 	optionalityRequiredFirst    = "required-first"
 )
 
-// memberKind represents the kind of a class/interface member
-type memberKind string
+// memberKind represents the kind of a class/interface member.
+type memberKind uint8
 
 const (
-	kindAccessor          memberKind = "accessor"
-	kindCallSignature     memberKind = "call-signature"
-	kindConstructor       memberKind = "constructor"
-	kindField             memberKind = "field"
-	kindReadonlyField     memberKind = "readonly-field"
-	kindGet               memberKind = "get"
-	kindMethod            memberKind = "method"
-	kindSet               memberKind = "set"
-	kindSignature         memberKind = "signature"
-	kindReadonlySignature memberKind = "readonly-signature"
-	kindStaticInit        memberKind = "static-initialization"
+	kindUnknown memberKind = iota
+	kindAccessor
+	kindCallSignature
+	kindConstructor
+	kindField
+	kindReadonlyField
+	kindGet
+	kindMethod
+	kindSet
+	kindSignature
+	kindReadonlySignature
+	kindStaticInit
+	memberKindCount
 )
 
-// parsedConfig holds the parsed configuration for a single context
+var memberKindNames = [memberKindCount]string{
+	kindAccessor:          "accessor",
+	kindCallSignature:     "call-signature",
+	kindConstructor:       "constructor",
+	kindField:             "field",
+	kindReadonlyField:     "readonly-field",
+	kindGet:               "get",
+	kindMethod:            "method",
+	kindSet:               "set",
+	kindSignature:         "signature",
+	kindReadonlySignature: "readonly-signature",
+	kindStaticInit:        "static-initialization",
+}
+
+type memberAccessibility uint8
+
+const (
+	accPublic memberAccessibility = iota
+	accProtected
+	accPrivate
+	accHashPrivate
+	accCount
+)
+
+var accessibilityNames = [accCount]string{
+	accPublic:      "public",
+	accProtected:   "protected",
+	accPrivate:     "private",
+	accHashPrivate: "#private",
+}
+
+type memberScope uint8
+
+const (
+	scopeInstance memberScope = iota
+	scopeStatic
+	scopeAbstract
+	scopeCount
+)
+
+var scopeNames = [scopeCount]string{
+	scopeInstance: "instance",
+	scopeStatic:   "static",
+	scopeAbstract: "abstract",
+}
+
+// parsedConfig holds the parsed configuration for a single context.
 type parsedConfig struct {
-	memberTypes []interface{} // each element is either string or []string
-	// memberTypeRanks is shared by configurations that use the immutable default
-	// order. Custom orders retain linear lookup to avoid rebuilding an index for
-	// every file-level Rule.Run call.
-	memberTypeRanks  map[string]int
-	order            string
-	optionalityOrder string
-	neverCheck       bool
+	memberTypes          []interface{} // each element is either string or []string
+	memberTypeRanks      map[string]int
+	rankTableNoModifiers [memberKindCount]int
+	rankTable            [memberKindCount][accCount][scopeCount][2]int
+	order                string
+	optionalityOrder     string
+	neverCheck           bool
 }
 
 // --- Default order ---
@@ -261,12 +308,97 @@ func buildMemberTypeRanks(orderConfig []interface{}) map[string]int {
 	return ranks
 }
 
+func populateRankTables(cfg *parsedConfig) {
+	if cfg.memberTypeRanks == nil {
+		return
+	}
+	ranks := cfg.memberTypeRanks
+	lookup := func(groups []string) int {
+		for _, g := range groups {
+			if rank, exists := ranks[g]; exists {
+				return rank
+			}
+		}
+		return -1
+	}
+
+	var buf [12]string
+	for kind := kindAccessor; kind < memberKindCount; kind++ {
+		memberType := memberKindNames[kind]
+
+		groups := buf[:0]
+		groups = append(groups, memberType)
+		if kind == kindReadonlyField {
+			groups = append(groups, "field")
+		}
+		if kind == kindReadonlySignature {
+			groups = append(groups, "signature")
+		}
+		cfg.rankTableNoModifiers[kind] = lookup(groups)
+
+		for acc := accPublic; acc < accCount; acc++ {
+			accName := accessibilityNames[acc]
+			for sc := scopeInstance; sc < scopeCount; sc++ {
+				scName := scopeNames[sc]
+				for dec := range 2 {
+					groups = buf[:0]
+					if dec == 1 && canBeDecorated(kind) && acc != accHashPrivate {
+						groups = append(groups, accName+"-decorated-"+memberType)
+						if kind == kindReadonlyField {
+							groups = append(groups, accName+"-decorated-field")
+						}
+						groups = append(groups, "decorated-"+memberType)
+						if kind == kindReadonlyField {
+							groups = append(groups, "decorated-field")
+						}
+					}
+					switch kind {
+					case kindConstructor, kindSignature, kindReadonlySignature, kindCallSignature, kindStaticInit:
+						if kind == kindConstructor {
+							groups = append(groups, accName+"-"+memberType)
+						}
+					default:
+						groups = append(groups, accName+"-"+scName+"-"+memberType)
+						if kind == kindReadonlyField {
+							groups = append(groups, accName+"-"+scName+"-field")
+						}
+						groups = append(groups, scName+"-"+memberType)
+						if kind == kindReadonlyField {
+							groups = append(groups, scName+"-field")
+						}
+						groups = append(groups, accName+"-"+memberType)
+						if kind == kindReadonlyField {
+							groups = append(groups, accName+"-field")
+						}
+					}
+					groups = append(groups, memberType)
+					if kind == kindReadonlyField {
+						groups = append(groups, "field")
+					}
+					if kind == kindReadonlySignature {
+						groups = append(groups, "signature")
+					}
+					cfg.rankTable[kind][acc][sc][dec] = lookup(groups)
+				}
+			}
+		}
+	}
+}
+
 var defaultMemberTypeRanks = buildMemberTypeRanks(defaultOrder)
 
-var defaultParsedConfig = parsedConfig{
-	memberTypes:     defaultOrder,
-	memberTypeRanks: defaultMemberTypeRanks,
-	order:           orderAsWritten,
+var defaultParsedConfig = func() parsedConfig {
+	cfg := parsedConfig{
+		memberTypes:     defaultOrder,
+		memberTypeRanks: defaultMemberTypeRanks,
+		order:           orderAsWritten,
+	}
+	populateRankTables(&cfg)
+	return cfg
+}()
+
+var defaultRuleOptions = ruleOptions{
+	defaultConfig: &defaultParsedConfig,
 }
 
 // --- Options parsing ---
@@ -291,10 +423,14 @@ func parseConfig(val interface{}) *parsedConfig {
 		}
 		return nil
 	case []interface{}:
-		return &parsedConfig{
-			memberTypes: convertToMemberTypes(v),
-			order:       orderAsWritten,
+		memberTypes := convertToMemberTypes(v)
+		cfg := &parsedConfig{
+			memberTypes:     memberTypes,
+			memberTypeRanks: buildMemberTypeRanks(memberTypes),
+			order:           orderAsWritten,
 		}
+		populateRankTables(cfg)
+		return cfg
 	case map[string]interface{}:
 		cfg := &parsedConfig{order: orderAsWritten}
 
@@ -306,11 +442,15 @@ func parseConfig(val interface{}) *parsedConfig {
 				}
 			case []interface{}:
 				cfg.memberTypes = convertToMemberTypes(mtv)
+				cfg.memberTypeRanks = buildMemberTypeRanks(cfg.memberTypes)
+				populateRankTables(cfg)
 			}
 		} else {
-			// If memberTypes not specified, use default
+			// If memberTypes not specified, reuse the precomputed default tables.
 			cfg.memberTypes = defaultOrder
 			cfg.memberTypeRanks = defaultMemberTypeRanks
+			cfg.rankTableNoModifiers = defaultParsedConfig.rankTableNoModifiers
+			cfg.rankTable = defaultParsedConfig.rankTable
 		}
 
 		if order, ok := v["order"].(string); ok {
@@ -439,33 +579,33 @@ func getNodeType(node *ast.Node) memberKind {
 
 	}
 
-	return ""
+	return kindUnknown
 }
 
-// getAccessibility returns the accessibility modifier: "public", "protected", "private",
-// or "#private" for JS private fields (PrivateIdentifier). Defaults to "public".
-func getAccessibility(node *ast.Node) string {
+// getAccessibility returns the accessibility modifier: public, protected,
+// private, or #private for JS private fields (PrivateIdentifier). Defaults to public.
+func getAccessibility(node *ast.Node) memberAccessibility {
 	if ast.HasSyntacticModifier(node, ast.ModifierFlagsPrivate) {
-		return "private"
+		return accPrivate
 	}
 	if ast.HasSyntacticModifier(node, ast.ModifierFlagsProtected) {
-		return "protected"
+		return accProtected
 	}
 	if name := node.Name(); name != nil && name.Kind == ast.KindPrivateIdentifier {
-		return "#private"
+		return accHashPrivate
 	}
-	return "public"
+	return accPublic
 }
 
-// getScope returns the scope of a member (static, abstract, instance)
-func getScope(node *ast.Node) string {
+// getScope returns the scope of a member (static, abstract, instance).
+func getScope(node *ast.Node) memberScope {
 	if ast.IsStatic(node) {
-		return "static"
+		return scopeStatic
 	}
 	if ast.HasAbstractModifier(node) {
-		return "abstract"
+		return scopeAbstract
 	}
-	return "instance"
+	return scopeInstance
 }
 
 // canBeDecorated returns whether a member kind supports the "decorated" modifier group
@@ -584,108 +724,41 @@ func isOverloadSignature(node *ast.Node) bool {
 
 // --- Ranking ---
 
-// getRankOrder finds the rank (index) of memberGroups in cfg.memberTypes.
-func getRankOrder(memberGroups []string, cfg *parsedConfig) int {
-	if cfg.memberTypeRanks != nil {
-		for _, group := range memberGroups {
-			if rank, exists := cfg.memberTypeRanks[group]; exists {
-				return rank
-			}
-		}
-		return -1
-	}
-
-	for _, group := range memberGroups {
-		for i, configEntry := range cfg.memberTypes {
-			switch entry := configEntry.(type) {
-			case string:
-				if entry == group {
-					return i
-				}
-			case []string:
-				for _, s := range entry {
-					if s == group {
-						return i
-					}
-				}
-			}
-		}
-	}
-	return -1
-}
-
-// getRank computes the rank (index in orderConfig) for a member.
-// Builds a list of candidate group names from most specific to least specific:
-//
-//	accessibility-decorated-type → decorated-type →
-//	accessibility-scope-type → scope-type → accessibility-type → type
-//
+// getRank computes the rank (index in orderConfig) for a member via the
+// precomputed rank lookup tables on cfg.
 // Returns -1 for overload signatures (skipped), or orderConfig length - 1 for unknown types.
 func getRank(node *ast.Node, cfg *parsedConfig, supportsModifiers bool) int {
 	nodeType := getNodeType(node)
-	if nodeType == "" {
+	if nodeType == kindUnknown {
 		return len(cfg.memberTypes) - 1
 	}
 
 	// Skip overload signatures
-	if isOverloadSignature(node) {
+	if (nodeType == kindMethod || nodeType == kindConstructor) && isOverloadSignature(node) {
 		return -1
 	}
 
-	memberType := string(nodeType)
-	var memberGroupBuffer [12]string
-	memberGroups := memberGroupBuffer[:0]
+	if !supportsModifiers {
+		return cfg.rankTableNoModifiers[nodeType]
+	}
 
-	if supportsModifiers {
-		accessibility := getAccessibility(node)
-		scope := getScope(node)
-		decorated := ast.HasDecorators(node)
-
-		// Decorated variants
-		if decorated && canBeDecorated(nodeType) && accessibility != "#private" {
-			memberGroups = append(memberGroups, accessibility+"-decorated-"+memberType)
-			if nodeType == kindReadonlyField {
-				memberGroups = append(memberGroups, accessibility+"-decorated-field")
-			}
-			memberGroups = append(memberGroups, "decorated-"+memberType)
-			if nodeType == kindReadonlyField {
-				memberGroups = append(memberGroups, "decorated-field")
-			}
-		}
-
-		// Scope-based variants (not for constructor, signature, call-signature, static-initialization)
-		switch nodeType {
-		case kindConstructor, kindSignature, kindReadonlySignature, kindCallSignature, kindStaticInit:
-			// These don't have scope variants (except accessibility for constructor)
-			if nodeType == kindConstructor {
-				memberGroups = append(memberGroups, accessibility+"-"+memberType)
-			}
-		default:
-			memberGroups = append(memberGroups, accessibility+"-"+scope+"-"+memberType)
-			if nodeType == kindReadonlyField {
-				memberGroups = append(memberGroups, accessibility+"-"+scope+"-field")
-			}
-			memberGroups = append(memberGroups, scope+"-"+memberType)
-			if nodeType == kindReadonlyField {
-				memberGroups = append(memberGroups, scope+"-field")
-			}
-			memberGroups = append(memberGroups, accessibility+"-"+memberType)
-			if nodeType == kindReadonlyField {
-				memberGroups = append(memberGroups, accessibility+"-field")
-			}
+	acc := accPublic
+	sc := scopeInstance
+	dec := 0
+	switch nodeType {
+	case kindSignature, kindReadonlySignature, kindCallSignature, kindStaticInit:
+		// No accessibility, scope, or decorator variants.
+	case kindConstructor:
+		acc = getAccessibility(node)
+	default:
+		acc = getAccessibility(node)
+		sc = getScope(node)
+		if canBeDecorated(nodeType) && acc != accHashPrivate && ast.HasDecorators(node) {
+			dec = 1
 		}
 	}
 
-	// Always add the base type
-	memberGroups = append(memberGroups, memberType)
-	if nodeType == kindReadonlyField {
-		memberGroups = append(memberGroups, "field")
-	}
-	if nodeType == kindReadonlySignature {
-		memberGroups = append(memberGroups, "signature")
-	}
-
-	return getRankOrder(memberGroups, cfg)
+	return cfg.rankTable[nodeType][acc][sc][dec]
 }
 
 // getLowestRank returns the human-readable name of the first group that should come
@@ -987,53 +1060,100 @@ func validateWithOptionality(ctx rule.RuleContext, members []*ast.Node, cfg *par
 
 // --- Rule definition ---
 
+func resolveMemberConfig(specific, fallback *parsedConfig) *parsedConfig {
+	if specific != nil {
+		return specific
+	}
+	return fallback
+}
+
+func isActiveConfig(cfg *parsedConfig) bool {
+	return cfg != nil && !cfg.neverCheck
+}
+
+// Keep listener construction outside Run so ctx does not escape when all
+// container kinds are disabled via "never".
+func buildListeners(
+	ctx rule.RuleContext,
+	classDeclCfg, classExprCfg, ifaceCfg, typeLitCfg *parsedConfig,
+	activeCount int,
+) rule.RuleListeners {
+	validate := func(node *ast.Node) {
+		rawMembers := node.Members()
+		if len(rawMembers) <= 1 {
+			return
+		}
+		members := utils.ESTreeMembers(rawMembers)
+		if len(members) <= 1 {
+			return
+		}
+		var cfg *parsedConfig
+		supportsModifiers := false
+		switch node.Kind {
+		case ast.KindClassDeclaration:
+			cfg = classDeclCfg
+			supportsModifiers = true
+		case ast.KindClassExpression:
+			cfg = classExprCfg
+			supportsModifiers = true
+		case ast.KindInterfaceDeclaration:
+			cfg = ifaceCfg
+		case ast.KindTypeLiteral:
+			cfg = typeLitCfg
+		}
+		validateMembersOrder(ctx, members, cfg, supportsModifiers)
+	}
+
+	listeners := make(rule.RuleListeners, activeCount)
+	if isActiveConfig(classDeclCfg) {
+		listeners[ast.KindClassDeclaration] = validate
+	}
+	if isActiveConfig(classExprCfg) {
+		listeners[ast.KindClassExpression] = validate
+	}
+	if isActiveConfig(ifaceCfg) {
+		listeners[ast.KindInterfaceDeclaration] = validate
+	}
+	if isActiveConfig(typeLitCfg) {
+		listeners[ast.KindTypeLiteral] = validate
+	}
+	return listeners
+}
+
 var MemberOrderingRule = rule.CreateRule(rule.Rule{
 	Name:   "member-ordering",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-
-		getConfig := func(nodeKind ast.Kind) *parsedConfig {
-			switch nodeKind {
-			case ast.KindClassDeclaration:
-				if opts.classesConfig != nil {
-					return opts.classesConfig
-				}
-				return opts.defaultConfig
-			case ast.KindClassExpression:
-				if opts.classExpressionsConfig != nil {
-					return opts.classExpressionsConfig
-				}
-				return opts.defaultConfig
-			case ast.KindInterfaceDeclaration:
-				if opts.interfacesConfig != nil {
-					return opts.interfacesConfig
-				}
-				return opts.defaultConfig
-			case ast.KindTypeLiteral:
-				if opts.typeLiteralsConfig != nil {
-					return opts.typeLiteralsConfig
-				}
-				return opts.defaultConfig
-			}
-			return opts.defaultConfig
+		var opts ruleOptions
+		if len(options) == 0 {
+			opts = defaultRuleOptions
+		} else {
+			opts = rule.CachedByOptions(ctx, options, func() ruleOptions {
+				return parseOptions(options)
+			})
 		}
 
-		validate := func(node *ast.Node) {
-			members := utils.ESTreeMembers(node.Members())
-			if members == nil {
-				return
-			}
-			cfg := getConfig(node.Kind)
-			supportsModifiers := node.Kind == ast.KindClassDeclaration || node.Kind == ast.KindClassExpression
-			validateMembersOrder(ctx, members, cfg, supportsModifiers)
-		}
+		classDeclCfg := resolveMemberConfig(opts.classesConfig, opts.defaultConfig)
+		classExprCfg := resolveMemberConfig(opts.classExpressionsConfig, opts.defaultConfig)
+		ifaceCfg := resolveMemberConfig(opts.interfacesConfig, opts.defaultConfig)
+		typeLitCfg := resolveMemberConfig(opts.typeLiteralsConfig, opts.defaultConfig)
 
-		return rule.RuleListeners{
-			ast.KindClassDeclaration:     validate,
-			ast.KindClassExpression:      validate,
-			ast.KindInterfaceDeclaration: validate,
-			ast.KindTypeLiteral:          validate,
+		activeCount := 0
+		if isActiveConfig(classDeclCfg) {
+			activeCount++
 		}
+		if isActiveConfig(classExprCfg) {
+			activeCount++
+		}
+		if isActiveConfig(ifaceCfg) {
+			activeCount++
+		}
+		if isActiveConfig(typeLitCfg) {
+			activeCount++
+		}
+		if activeCount == 0 {
+			return nil
+		}
+		return buildListeners(ctx, classDeclCfg, classExprCfg, ifaceCfg, typeLitCfg, activeCount)
 	},
 })

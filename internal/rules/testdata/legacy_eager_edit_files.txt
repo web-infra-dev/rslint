@@ -47,10 +47,8 @@ internal/plugins/typescript/rules/no_unnecessary_type_arguments/no_unnecessary_t
 internal/plugins/typescript/rules/no_useless_empty_export/no_useless_empty_export.go
 internal/plugins/typescript/rules/no_wrapper_object_types/no_wrapper_object_types.go
 internal/plugins/typescript/rules/prefer_find/prefer_find.go
-internal/plugins/typescript/rules/prefer_includes/prefer_includes.go
 internal/plugins/typescript/rules/prefer_readonly/prefer_readonly.go
 internal/plugins/typescript/rules/prefer_reduce_type_parameter/prefer_reduce_type_parameter.go
-internal/plugins/typescript/rules/prefer_regexp_exec/prefer_regexp_exec.go
 internal/plugins/typescript/rules/prefer_return_this_type/prefer_return_this_type.go
 internal/plugins/typescript/rules/prefer_string_starts_ends_with/prefer_string_starts_ends_with.go
 internal/plugins/typescript/rules/prefer_ts_expect_error/prefer_ts_expect_error.go

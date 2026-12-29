@@ -31,13 +31,15 @@ type options struct {
 	EnforceForDeclarationWithTypeAnnotation bool
 }
 
+var defaultOptions = options{
+	VariableDeclarator:   destructuringConfig{Array: true, Object: true},
+	AssignmentExpression: destructuringConfig{Array: true, Object: true},
+}
+
 // parseOptions reads the two-element option tuple
 // [enabledTypes, enforcementOptions].
 func parseOptions(raw []any) options {
-	opts := options{
-		VariableDeclarator:   destructuringConfig{Array: true, Object: true},
-		AssignmentExpression: destructuringConfig{Array: true, Object: true},
-	}
+	opts := defaultOptions
 
 	if len(raw) == 0 {
 		return opts
@@ -117,46 +119,69 @@ func buildPreferDestructuringMessage(typ string) rule.RuleMessage {
 
 const precedenceOfAssignmentExpr = 1
 
+// Keep listener construction outside Run so ctx does not escape when both
+// declarator and assignment checks are disabled by options.
+func buildListeners(ctx rule.RuleContext, opts options, varEnabled, assignEnabled bool) rule.RuleListeners {
+	listeners := make(rule.RuleListeners, 2)
+	if varEnabled {
+		// VariableDeclarator (ESTree) → VariableDeclaration (tsgo)
+		listeners[ast.KindVariableDeclaration] = func(node *ast.Node) {
+			varDecl := node.AsVariableDeclaration()
+			if varDecl == nil {
+				return
+			}
+			init := varDecl.Initializer
+			if init == nil {
+				return
+			}
+
+			// Skip using/await using declarations
+			parent := node.Parent
+			if parent != nil && parent.Kind == ast.KindVariableDeclarationList {
+				if ast.IsVarUsing(parent) || ast.IsVarAwaitUsing(parent) {
+					return
+				}
+			}
+
+			performCheck(ctx, opts, varDecl.Name(), init, node, true)
+		}
+	}
+
+	if assignEnabled {
+		// AssignmentExpression (ESTree) → BinaryExpression with = operator (tsgo)
+		listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
+			if !ast.IsAssignmentExpression(node, true) {
+				return
+			}
+			bin := node.AsBinaryExpression()
+			performCheck(ctx, opts, bin.Left, bin.Right, node, false)
+		}
+	}
+
+	return listeners
+}
+
 // PreferDestructuringRule implements @typescript-eslint/prefer-destructuring.
 var PreferDestructuringRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-destructuring",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		return rule.RuleListeners{
-			// VariableDeclarator (ESTree) → VariableDeclaration (tsgo)
-			ast.KindVariableDeclaration: func(node *ast.Node) {
-				varDecl := node.AsVariableDeclaration()
-				if varDecl == nil {
-					return
-				}
-				init := varDecl.Initializer
-				if init == nil {
-					return
-				}
-
-				// Skip using/await using declarations
-				parent := node.Parent
-				if parent != nil && parent.Kind == ast.KindVariableDeclarationList {
-					if ast.IsVarUsing(parent) || ast.IsVarAwaitUsing(parent) {
-						return
-					}
-				}
-
-				performCheck(ctx, opts, varDecl.Name(), init, node, true)
-			},
-
-			// AssignmentExpression (ESTree) → BinaryExpression with = operator (tsgo)
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				if !ast.IsAssignmentExpression(node, true) {
-					return
-				}
-				bin := node.AsBinaryExpression()
-				performCheck(ctx, opts, bin.Left, bin.Right, node, false)
-			},
+		var opts options
+		if len(rawOptions) == 0 {
+			opts = defaultOptions
+		} else {
+			opts = rule.CachedByOptions(ctx, rawOptions, func() options {
+				return parseOptions(rawOptions)
+			})
 		}
+
+		varEnabled := opts.VariableDeclarator.Array || opts.VariableDeclarator.Object
+		assignEnabled := opts.AssignmentExpression.Array || opts.AssignmentExpression.Object
+		if !varEnabled && !assignEnabled {
+			return nil
+		}
+		return buildListeners(ctx, opts, varEnabled, assignEnabled)
 	},
 })
 
@@ -212,6 +237,9 @@ func performCheck(ctx rule.RuleContext, opts options, leftNode *ast.Node, rightN
 
 	// Check for integer-literal index access (array-like)
 	if utils.IsIntegerElementAccess(right) {
+		if !cfg.Array && (!opts.EnforceForRenamedProperties || !cfg.Object) {
+			return
+		}
 		// typescript-eslint uses type info to determine if this is truly iterable
 		if ctx.TypeChecker != nil && objectNode != nil {
 			objType := ctx.TypeChecker.GetTypeAtLocation(objectNode)

@@ -6,7 +6,6 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
-	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -135,7 +134,7 @@ func regExpFlagInfo(ctx rule.RuleContext, args []*ast.Node) (known bool, global 
 		}
 	}
 
-	if len(args) < 2 || args[1] == nil || isUndefinedLiteral(ctx, args[1]) {
+	if len(args) < 2 || args[1] == nil || typescriptutil.IsUndefinedLiteral(ctx, args[1]) {
 		if !patternKnown {
 			return false, false
 		}
@@ -146,37 +145,6 @@ func regExpFlagInfo(ctx rule.RuleContext, args []*ast.Node) (known bool, global 
 		return false, false
 	}
 	return true, strings.Contains(flagsArg.AsStringLiteral().Text, "g")
-}
-
-func isUndefinedLiteral(ctx rule.RuleContext, node *ast.Node) bool {
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return false
-	}
-	if node.Kind != ast.KindIdentifier {
-		return false
-	}
-	id := node.AsIdentifier()
-	if id == nil || id.Text != "undefined" {
-		return false
-	}
-	if ctx.TypeChecker == nil || program.FromContext(&ctx) == nil {
-		return true
-	}
-	sym := ctx.TypeChecker.GetSymbolAtLocation(node)
-	if sym == nil || sym.Declarations() == nil || len(sym.Declarations()) == 0 {
-		return true
-	}
-	for _, decl := range sym.Declarations() {
-		if decl == nil {
-			return false
-		}
-		sourceFile := ast.GetSourceFileOfNode(decl)
-		if sourceFile == nil || !sourceFile.IsDeclarationFile {
-			return false
-		}
-	}
-	return true
 }
 
 func resolveStaticArgumentInfo(ctx rule.RuleContext, node *ast.Node, seen map[*ast.Symbol]bool) staticArgInfo {
@@ -209,11 +177,9 @@ func resolveStaticArgumentInfo(ctx rule.RuleContext, node *ast.Node, seen map[*a
 		if sym == nil {
 			return staticArgInfo{}
 		}
-		if seen[sym] {
+		if seen != nil && seen[sym] {
 			return staticArgInfo{}
 		}
-		seen[sym] = true
-		defer delete(seen, sym)
 		if sym.Declarations() == nil {
 			return staticArgInfo{}
 		}
@@ -228,38 +194,18 @@ func resolveStaticArgumentInfo(ctx rule.RuleContext, node *ast.Node, seen map[*a
 			if varDecl == nil || varDecl.Initializer == nil {
 				continue
 			}
+			if seen == nil {
+				seen = make(map[*ast.Symbol]bool, 4)
+			}
+			seen[sym] = true
 			info := resolveStaticArgumentInfo(ctx, varDecl.Initializer, seen)
+			delete(seen, sym)
 			if info.known {
 				return info
 			}
 		}
 	}
 	return staticArgInfo{}
-}
-
-func definitelyDoesNotContainGlobalFlag(ctx rule.RuleContext, node *ast.Node) bool {
-	node = unwrapExpression(node)
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindCallExpression:
-		call := node.AsCallExpression()
-		if call == nil || call.Expression == nil || call.Expression.Kind != ast.KindIdentifier || call.Expression.AsIdentifier().Text != "RegExp" || call.Arguments == nil {
-			return false
-		}
-		known, global := regExpFlagInfo(ctx, call.Arguments.Nodes)
-		return known && !global
-	case ast.KindNewExpression:
-		newExpr := node.AsNewExpression()
-		if newExpr == nil || newExpr.Expression == nil || newExpr.Expression.Kind != ast.KindIdentifier || newExpr.Expression.AsIdentifier().Text != "RegExp" || newExpr.Arguments == nil {
-			return false
-		}
-		known, global := regExpFlagInfo(ctx, newExpr.Arguments.Nodes)
-		return known && !global
-	default:
-		return false
-	}
 }
 
 func isStringMatchCall(node *ast.Node) (*ast.CallExpression, bool) {
@@ -322,7 +268,7 @@ func buildRegexLiteralFromString(pattern string) (string, bool) {
 	return literal, true
 }
 
-func buildPreferRegExpExecReplacement(ctx rule.RuleContext, callNode *ast.Node, receiver *ast.Node, arg *ast.Node, argumentTypes int) (string, bool) {
+func buildPreferRegExpExecReplacement(ctx rule.RuleContext, callNode *ast.Node, receiver *ast.Node, arg *ast.Node, argumentTypes int, prebuiltRegexLiteral string) (string, bool) {
 	if ctx.SourceFile == nil || callNode == nil || receiver == nil || arg == nil {
 		return "", false
 	}
@@ -334,9 +280,13 @@ func buildPreferRegExpExecReplacement(ctx rule.RuleContext, callNode *ast.Node, 
 
 	var replacement string
 	if arg.Kind == ast.KindStringLiteral {
-		regexLiteral, ok := buildRegexLiteralFromString(arg.AsStringLiteral().Text)
-		if !ok {
-			return "", false
+		regexLiteral := prebuiltRegexLiteral
+		if regexLiteral == "" {
+			var ok bool
+			regexLiteral, ok = buildRegexLiteralFromString(arg.AsStringLiteral().Text)
+			if !ok {
+				return "", false
+			}
 		}
 		replacement = regexLiteral + ".exec(" + receiverText + ")"
 	} else {
@@ -355,66 +305,85 @@ func buildPreferRegExpExecReplacement(ctx rule.RuleContext, callNode *ast.Node, 
 	return replacement, true
 }
 
+// Keep listener construction outside Run so ctx does not escape on files
+// rejected by the identifier fast path.
+func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			call, ok := isStringMatchCall(node)
+			if !ok || call.Arguments == nil || len(call.Arguments.Nodes) != 1 {
+				return
+			}
+
+			arg := call.Arguments.Nodes[0]
+			unwrappedArg := unwrapExpression(arg)
+			if isGlobalRegexLiteral(unwrappedArg) {
+				return
+			}
+
+			var receiver *ast.Node
+			var reportNode *ast.Node
+			switch call.Expression.Kind {
+			case ast.KindPropertyAccessExpression:
+				access := call.Expression.AsPropertyAccessExpression()
+				receiver = access.Expression
+				reportNode = access.Name().AsNode()
+			case ast.KindElementAccessExpression:
+				access := call.Expression.AsElementAccessExpression()
+				receiver = access.Expression
+				reportNode = access.ArgumentExpression
+			}
+			if receiver == nil || reportNode == nil {
+				return
+			}
+			if !isStringLikeReceiver(ctx, receiver) {
+				return
+			}
+
+			argumentTypes := collectArgumentTypes(ctx, unwrappedArg)
+			if argumentTypes == argumentTypeOther || argumentTypes == argumentTypeString|argumentTypeRegExp {
+				return
+			}
+			staticInfo := resolveStaticArgumentInfo(ctx, unwrappedArg, nil)
+			if staticInfo.known && staticInfo.global {
+				return
+			}
+			if !staticInfo.known && argumentTypes&argumentTypeRegExp != 0 {
+				return
+			}
+			var regexLiteral string
+			if arg.Kind == ast.KindStringLiteral {
+				var valid bool
+				regexLiteral, valid = buildRegexLiteralFromString(arg.AsStringLiteral().Text)
+				if !valid {
+					return
+				}
+			}
+
+			msg := buildPreferRegExpExecMessage()
+			if ctx.SourceFile == nil {
+				ctx.ReportNode(reportNode, msg)
+				return
+			}
+			ctx.ReportNodeWithDeferredFixes(reportNode, msg, func() []rule.RuleFix {
+				replacement, ok := buildPreferRegExpExecReplacement(ctx, node, receiver, arg, argumentTypes, regexLiteral)
+				if !ok {
+					return nil
+				}
+				return []rule.RuleFix{rule.RuleFixReplaceRange(utils.TrimNodeTextRange(ctx.SourceFile, node), replacement)}
+			})
+		},
+	}
+}
+
 var PreferRegExpExecRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-regexp-exec",
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := isStringMatchCall(node)
-				if !ok || call.Arguments == nil || len(call.Arguments.Nodes) != 1 {
-					return
-				}
-
-				var receiver *ast.Node
-				var reportNode *ast.Node
-				switch call.Expression.Kind {
-				case ast.KindPropertyAccessExpression:
-					access := call.Expression.AsPropertyAccessExpression()
-					receiver = access.Expression
-					reportNode = access.Name().AsNode()
-				case ast.KindElementAccessExpression:
-					access := call.Expression.AsElementAccessExpression()
-					receiver = access.Expression
-					reportNode = access.ArgumentExpression
-				}
-				if receiver == nil || reportNode == nil {
-					return
-				}
-				if !isStringLikeReceiver(ctx, receiver) {
-					return
-				}
-
-				arg := call.Arguments.Nodes[0]
-				argumentTypes := collectArgumentTypes(ctx, arg)
-				if argumentTypes == argumentTypeOther || argumentTypes == argumentTypeString|argumentTypeRegExp {
-					return
-				}
-				staticInfo := resolveStaticArgumentInfo(ctx, arg, map[*ast.Symbol]bool{})
-				if staticInfo.known && staticInfo.global {
-					return
-				}
-				if !staticInfo.known && argumentTypes&argumentTypeRegExp != 0 && !definitelyDoesNotContainGlobalFlag(ctx, arg) {
-					return
-				}
-				if arg.Kind == ast.KindStringLiteral {
-					if _, ok := buildRegexLiteralFromString(arg.AsStringLiteral().Text); !ok {
-						return
-					}
-				}
-
-				msg := buildPreferRegExpExecMessage()
-				if replacement, ok := buildPreferRegExpExecReplacement(ctx, node, receiver, arg, argumentTypes); ok {
-					if ctx.SourceFile == nil {
-						ctx.ReportNode(reportNode, msg)
-						return
-					}
-					ctx.ReportNodeWithFixes(reportNode, msg, rule.RuleFixReplaceRange(utils.TrimNodeTextRange(ctx.SourceFile, node), replacement))
-					return
-				}
-				ctx.ReportNode(reportNode, msg)
-			},
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "match") {
+			return nil
 		}
+		return buildListeners(ctx)
 	},
 })

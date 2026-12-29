@@ -169,6 +169,12 @@ export namespace Example {
 			TSConfig: "tsconfig.react.json",
 			Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}},
 		},
+		{
+			// JSX inside an erasable interface computed property key still uses classic React factory.
+			Code:     "import React from 'react';\ndeclare function k(x: unknown): symbol;\nexport type T = React.FC;\nexport interface I { [k(<div />)]: number; }",
+			FileName: "test.tsx",
+			TSConfig: "tsconfig.react.json",
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ---- ECMAScript trim: a BOM between the default binding and comma is whitespace ----
 		{
@@ -558,5 +564,80 @@ func TestConsistentTypeImportsSyntaxOnlyReactSettings(t *testing.T) {
 	}
 	if len(diagnostics[0].Fixes()) != 0 {
 		t.Fatalf("expected autofix to be withheld in syntax-only JSX mode, got %+v", diagnostics[0].Fixes())
+	}
+
+	// Fragment in syntax-only `settings.react.runtime: "automatic"` also withholds autofix.
+	fragFileName := tspath.ResolvePath(rootDir, "frag.tsx")
+	fragCode := "import { Fragment } from 'react';\nexport type Frag = typeof Fragment;\nexport const view = <>hello</>;\n"
+	fragFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{fragFileName: fragCode})
+	fragProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fragFileName},
+		Host:            hostfs.CreateCompilerHost(rootDir, fragFS),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots (fragment): %v", err)
+	}
+	var fragDiags []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: fragProg,
+		File:    fragFileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:        ConsistentTypeImportsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ConsistentTypeImportsRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { fragDiags = append(fragDiags, d) },
+		},
+	})
+	if len(fragDiags) != 1 {
+		t.Fatalf("expected 1 diagnostic for fragment, got %d: %+v", len(fragDiags), fragDiags)
+	}
+	if len(fragDiags[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld for fragment in syntax-only JSX mode, got %+v", fragDiags[0].Fixes())
+	}
+
+	// JSX inside an erasable interface computed key in syntax-only
+	// `settings.react.runtime: "automatic"` also withholds autofix.
+	ifaceFileName := tspath.ResolvePath(rootDir, "iface-jsx.tsx")
+	ifaceCode := "import * as React from './factory.js';\ndeclare function k(x: unknown): symbol;\nexport type Factory = typeof React;\nexport interface I { [k(<div />)]: number; }\n"
+	ifaceFS := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{ifaceFileName: ifaceCode})
+	ifaceProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{ifaceFileName},
+		Host:            hostfs.CreateCompilerHost(rootDir, ifaceFS),
+		CompilerOptions: lintprogram.SourceOnlyCompilerOptions(),
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots (interface JSX): %v", err)
+	}
+	var ifaceDiags []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program: ifaceProg,
+		File:    ifaceFileName,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:        ConsistentTypeImportsRule.Name,
+				Severity:    rule.SeverityError,
+				Environment: &rule.RuleEnvironment{Settings: map[string]any{"react": map[string]any{"runtime": "automatic"}}},
+				Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ConsistentTypeImportsRule.Run(ctx, nil) },
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(d rule.RuleDiagnostic) { ifaceDiags = append(ifaceDiags, d) },
+		},
+	})
+	if len(ifaceDiags) != 1 {
+		t.Fatalf("expected 1 diagnostic for interface JSX, got %d: %+v", len(ifaceDiags), ifaceDiags)
+	}
+	if len(ifaceDiags[0].Fixes()) != 0 {
+		t.Fatalf("expected autofix to be withheld for interface JSX in syntax-only JSX mode, got %+v", ifaceDiags[0].Fixes())
 	}
 }

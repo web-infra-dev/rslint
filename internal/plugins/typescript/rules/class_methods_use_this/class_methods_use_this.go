@@ -83,16 +83,25 @@ func parseOptions(raw []any) ruleOptions {
 	return opts
 }
 
+var defaultRuleOptions = ruleOptions{enforceForClassFields: true}
+
 type stackEntry struct {
 	classNode *ast.Node // ClassDeclaration / ClassExpression — nil when no member
 	member    *ast.Node // MethodDeclaration / GetAccessor / SetAccessor / Constructor / PropertyDeclaration — nil when anonymous
-	parent    *stackEntry
 	usesThis  bool
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	opts := parseOptions(options)
-	var stack *stackEntry
+	var opts ruleOptions
+	if len(options) == 0 {
+		opts = defaultRuleOptions
+	} else {
+		opts = rule.CachedByOptions(ctx, options, func() ruleOptions {
+			return parseOptions(options)
+		})
+	}
+	var stack []stackEntry
+	classDepth := 0
 
 	// pushMember pushes a class-member context whose `member` is the given
 	// node. Mirrors upstream's pushContext(member) when the member's parent
@@ -101,10 +110,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	pushMember := func(member *ast.Node) {
 		parent := member.Parent
 		if parent != nil && ast.IsClassLike(parent) {
-			stack = &stackEntry{classNode: parent, member: member, parent: stack}
+			stack = append(stack, stackEntry{classNode: parent, member: member})
 			return
 		}
-		stack = &stackEntry{parent: stack}
+		stack = append(stack, stackEntry{})
 	}
 
 	// pushAnonymous pushes a context with no member. Used for nested
@@ -112,15 +121,17 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// for class static blocks, and for the value-visit slot of a class field
 	// (mirroring upstream's `PropertyDefinition > *.key:exit → pushContext()`).
 	pushAnonymous := func() {
-		stack = &stackEntry{parent: stack}
+		stack = append(stack, stackEntry{})
 	}
 
-	popContext := func() *stackEntry {
-		old := stack
-		if stack != nil {
-			stack = stack.parent
+	popContext := func() (stackEntry, bool) {
+		n := len(stack)
+		if n == 0 {
+			return stackEntry{}, false
 		}
-		return old
+		old := stack[n-1]
+		stack = stack[:n-1]
+		return old, true
 	}
 
 	// classImplementsInterface reports whether the class node has an
@@ -253,8 +264,11 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// reportable class member that did not use `this`/`super`, emits the
 	// diagnostic. Mirrors upstream's `exitFunction`.
 	exitFunction := func(node *ast.Node) {
-		frame := popContext()
-		if frame == nil || frame.member == nil || frame.usesThis {
+		if classDepth == 0 {
+			return
+		}
+		frame, ok := popContext()
+		if !ok || frame.member == nil || frame.usesThis {
 			return
 		}
 		if opts.ignoreOverrideMethods && utils.ESTreeModifierFlags(frame.member)&ast.ModifierFlagsOverride != 0 {
@@ -329,6 +343,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// non-nil — keeping the stack balanced against the unconditional pop on
 	// the member's exit listener.
 	enterClassLikeMember := func(node *ast.Node) {
+		if classDepth == 0 {
+			return
+		}
 		if name := ast.GetNameOfDeclaration(node); name != nil && name.Kind == ast.KindComputedPropertyName {
 			// Defer push to ComputedPropertyName:exit.
 			return
@@ -351,6 +368,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	//     those shapes; arrows nested inside method bodies inherit the
 	//     enclosing `this` instead of getting their own frame.
 	enterFreestandingFunction := func(node *ast.Node) {
+		if classDepth == 0 {
+			return
+		}
 		field := classFieldOfFunctionLike(node)
 		if node.Kind == ast.KindArrowFunction {
 			if field == nil {
@@ -370,6 +390,9 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	exitFreestandingFunction := func(node *ast.Node) {
+		if classDepth == 0 {
+			return
+		}
 		if node.Kind == ast.KindArrowFunction {
 			if classFieldOfFunctionLike(node) == nil {
 				return
@@ -379,16 +402,32 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	markUsesThis := func(*ast.Node) {
-		if stack != nil {
-			stack.usesThis = true
+		if len(stack) > 0 {
+			stack[len(stack)-1].usesThis = true
 		}
 	}
 
+	enterClass := func(*ast.Node) { classDepth++ }
+	exitClass := func(*ast.Node) { classDepth-- }
+
 	return rule.RuleListeners{
+		ast.KindClassDeclaration:                      enterClass,
+		rule.ListenerOnExit(ast.KindClassDeclaration): exitClass,
+		ast.KindClassExpression:                       enterClass,
+		rule.ListenerOnExit(ast.KindClassExpression):  exitClass,
+
 		// Function declarations always carry their own `this` context but
 		// are never reportable members — push anonymous, pop on exit.
-		ast.KindFunctionDeclaration:                      func(*ast.Node) { pushAnonymous() },
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): func(*ast.Node) { popContext() },
+		ast.KindFunctionDeclaration: func(*ast.Node) {
+			if classDepth > 0 {
+				pushAnonymous()
+			}
+		},
+		rule.ListenerOnExit(ast.KindFunctionDeclaration): func(*ast.Node) {
+			if classDepth > 0 {
+				popContext()
+			}
+		},
 
 		ast.KindFunctionExpression:                      enterFreestandingFunction,
 		rule.ListenerOnExit(ast.KindFunctionExpression): exitFreestandingFunction,
@@ -416,13 +455,20 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// non-computed keys push on enter, but computed keys defer the push
 		// to ComputedPropertyName:exit.
 		ast.KindPropertyDeclaration: func(node *ast.Node) {
-			if isComputedKey(node) {
+			if classDepth == 0 || isComputedKey(node) {
 				return
 			}
 			pushAnonymous()
 		},
-		rule.ListenerOnExit(ast.KindPropertyDeclaration): func(*ast.Node) { popContext() },
+		rule.ListenerOnExit(ast.KindPropertyDeclaration): func(*ast.Node) {
+			if classDepth > 0 {
+				popContext()
+			}
+		},
 		rule.ListenerOnExit(ast.KindComputedPropertyName): func(node *ast.Node) {
+			if classDepth == 0 {
+				return
+			}
 			parent := node.Parent
 			if parent == nil {
 				return
@@ -444,8 +490,16 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		},
 
 		// Static blocks have their own `this`; isolate them.
-		ast.KindClassStaticBlockDeclaration:                      func(*ast.Node) { pushAnonymous() },
-		rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration): func(*ast.Node) { popContext() },
+		ast.KindClassStaticBlockDeclaration: func(*ast.Node) {
+			if classDepth > 0 {
+				pushAnonymous()
+			}
+		},
+		rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration): func(*ast.Node) {
+			if classDepth > 0 {
+				popContext()
+			}
+		},
 
 		ast.KindThisKeyword:  markUsesThis,
 		ast.KindSuperKeyword: markUsesThis,

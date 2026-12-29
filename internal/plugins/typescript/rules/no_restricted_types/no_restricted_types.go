@@ -47,7 +47,15 @@ type bannedTypeConfig struct {
 	Suggest []string
 }
 
-func parseBannedTypes(raw map[string]interface{}) map[string]bannedTypeConfig {
+type parsedBannedTypes struct {
+	bannedTypes     map[string]bannedTypeConfig
+	hasActiveBan    bool
+	hasGenericKey   bool
+	bansEmptyTuple  bool
+	bansEmptyObject bool
+}
+
+func parseBannedTypes(raw map[string]interface{}) parsedBannedTypes {
 	out := make(map[string]bannedTypeConfig, len(raw))
 	for key, value := range raw {
 		normalized := removeSpaces(key)
@@ -87,10 +95,52 @@ func parseBannedTypes(raw map[string]interface{}) map[string]bannedTypeConfig {
 		}
 		out[normalized] = cfg
 	}
-	return out
+
+	parsed := parsedBannedTypes{bannedTypes: out}
+	for name, cfg := range out {
+		if cfg.Disabled {
+			continue
+		}
+		parsed.hasActiveBan = true
+		if strings.ContainsRune(name, '<') {
+			parsed.hasGenericKey = true
+		}
+		if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+			parsed.bansEmptyTuple = true
+		}
+		if strings.HasPrefix(name, "{") && strings.HasSuffix(name, "}") {
+			parsed.bansEmptyObject = true
+		}
+	}
+	return parsed
+}
+
+func parseOptions(options []any) parsedBannedTypes {
+	if len(options) == 0 {
+		return parsedBannedTypes{}
+	}
+	optsMap, _ := options[0].(map[string]interface{})
+	types, ok := optsMap["types"].(map[string]interface{})
+	if !ok || len(types) == 0 {
+		return parsedBannedTypes{}
+	}
+	return parseBannedTypes(types)
 }
 
 func removeSpaces(s string) string {
+	// Fast path: avoid allocating when s has no ASCII whitespace or non-ASCII bytes.
+	hasSpaceOrNonASCII := false
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x80 || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			hasSpaceOrNonASCII = true
+			break
+		}
+	}
+	if !hasSpaceOrNonASCII {
+		return s
+	}
+
 	// Match upstream's `replaceAll(/\s/g, '')` — strip every Unicode whitespace
 	// codepoint, not just ASCII space. tsgo's source text is the raw input, so
 	// tabs and newlines inside `Banned<\n  A\n>` must collapse the same way
@@ -151,118 +201,119 @@ func buildReplacementSuggestions(
 	return suggestions
 }
 
-var NoRestrictedTypesRule = rule.CreateRule(rule.Rule{
-	Name:   "no-restricted-types",
-	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		bannedTypes := map[string]bannedTypeConfig{}
-		if len(options) > 0 {
-			optsMap, _ := options[0].(map[string]interface{})
-			if types, ok := optsMap["types"].(map[string]interface{}); ok {
-				bannedTypes = parseBannedTypes(types)
-			}
+// Keep listener construction outside Run so ctx does not escape on files
+// rejected by the empty-options / no-active-bans early exit.
+func buildListeners(ctx rule.RuleContext, parsed parsedBannedTypes) rule.RuleListeners {
+	bannedTypes := parsed.bannedTypes
+	hasBackslash := ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '\\') >= 0
+
+	nodeText := func(node *ast.Node) string {
+		r := utils.TrimNodeTextRange(ctx.SourceFile, node)
+		return ctx.SourceFile.Text()[r.Pos():r.End()]
+	}
+
+	checkBannedTypes := func(typeNode *ast.Node, presetName string) {
+		if typeNode == nil {
+			return
+		}
+		name := presetName
+		if name == "" {
+			name = removeSpaces(nodeText(typeNode))
+		}
+		cfg, found := bannedTypes[name]
+		if !found || cfg.Disabled {
+			return
 		}
 
-		nodeText := func(node *ast.Node) string {
-			r := utils.TrimNodeTextRange(ctx.SourceFile, node)
-			return ctx.SourceFile.Text()[r.Pos():r.End()]
+		customMessage := customMessageFor(cfg)
+		msg := rule.RuleMessage{
+			Id:          "bannedTypeMessage",
+			Description: fmt.Sprintf("Don't use `%s` as a type.%s", name, customMessage),
+			Data: map[string]string{
+				"name":          name,
+				"customMessage": customMessage,
+			},
 		}
 
-		checkBannedTypes := func(typeNode *ast.Node, presetName string) {
-			if typeNode == nil {
-				return
-			}
-			name := presetName
-			if name == "" {
-				name = removeSpaces(nodeText(typeNode))
-			}
-			cfg, found := bannedTypes[name]
-			if !found || cfg.Disabled {
-				return
-			}
-
-			customMessage := customMessageFor(cfg)
-			msg := rule.RuleMessage{
-				Id:          "bannedTypeMessage",
-				Description: fmt.Sprintf("Don't use `%s` as a type.%s", name, customMessage),
-				Data: map[string]string{
-					"name":          name,
-					"customMessage": customMessage,
-				},
-			}
-
-			hasFix := cfg.Kind == "object" && cfg.HasFix
-			hasSuggestions := len(cfg.Suggest) > 0
-			switch {
-			case hasFix && hasSuggestions:
-				fixWith := cfg.FixWith
-				replacements := cfg.Suggest
-				ctx.ReportNodeWithDeferredFixesAndSuggestions(
-					typeNode,
-					msg,
-					func() []rule.RuleFix {
-						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, typeNode, fixWith)}
-					},
-					func() []rule.RuleSuggestion {
-						return buildReplacementSuggestions(ctx.SourceFile, typeNode, name, replacements)
-					},
-				)
-			case hasFix:
-				fixWith := cfg.FixWith
-				ctx.ReportNodeWithDeferredFixes(typeNode, msg, func() []rule.RuleFix {
+		hasFix := cfg.Kind == "object" && cfg.HasFix
+		hasSuggestions := len(cfg.Suggest) > 0
+		switch {
+		case hasFix && hasSuggestions:
+			fixWith := cfg.FixWith
+			replacements := cfg.Suggest
+			ctx.ReportNodeWithDeferredFixesAndSuggestions(
+				typeNode,
+				msg,
+				func() []rule.RuleFix {
 					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, typeNode, fixWith)}
-				})
-			case hasSuggestions:
-				replacements := cfg.Suggest
-				ctx.ReportNodeWithDeferredSuggestions(typeNode, msg, func() []rule.RuleSuggestion {
+				},
+				func() []rule.RuleSuggestion {
 					return buildReplacementSuggestions(ctx.SourceFile, typeNode, name, replacements)
-				})
-			default:
-				ctx.ReportNode(typeNode, msg)
-			}
+				},
+			)
+		case hasFix:
+			fixWith := cfg.FixWith
+			ctx.ReportNodeWithDeferredFixes(typeNode, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, typeNode, fixWith)}
+			})
+		case hasSuggestions:
+			replacements := cfg.Suggest
+			ctx.ReportNodeWithDeferredSuggestions(typeNode, msg, func() []rule.RuleSuggestion {
+				return buildReplacementSuggestions(ctx.SourceFile, typeNode, name, replacements)
+			})
+		default:
+			ctx.ReportNode(typeNode, msg)
 		}
+	}
 
-		listeners := rule.RuleListeners{}
+	listeners := rule.RuleListeners{}
 
-		// Mirror upstream's `objectReduceKey(TYPE_KEYWORDS, ...)`: only
-		// register a keyword listener when the corresponding name is
-		// actually present in the user's banned-types map. This keeps the
-		// traversal cost proportional to the configured set rather than
-		// firing on every primitive annotation in the file.
-		for kind, name := range keywordTypeNames {
-			if cfg, banned := bannedTypes[name]; !banned || cfg.Disabled {
-				continue
-			}
-			kw := name
-			kindCopy := kind
-			if kindCopy == ast.KindNullKeyword {
-				// Unlike TSESTree (which separates TSNullKeyword from runtime null
-				// literals), tsgo uses KindNullKeyword for both; type-position `null`
-				// is always wrapped in a LiteralType node.
-				listeners[ast.KindNullKeyword] = func(node *ast.Node) {
-					if node.Parent == nil || !ast.IsLiteralTypeNode(node.Parent) {
-						return
-					}
-					checkBannedTypes(node, kw)
+	// Mirror upstream's `objectReduceKey(TYPE_KEYWORDS, ...)`: only
+	// register a keyword listener when the corresponding name is
+	// actually present in the user's banned-types map. This keeps the
+	// traversal cost proportional to the configured set rather than
+	// firing on every primitive annotation in the file.
+	for kind, name := range keywordTypeNames {
+		if cfg, banned := bannedTypes[name]; !banned || cfg.Disabled {
+			continue
+		}
+		kw := name
+		kindCopy := kind
+		if kindCopy == ast.KindNullKeyword {
+			// Unlike TSESTree (which separates TSNullKeyword from runtime null
+			// literals), tsgo uses KindNullKeyword for both; type-position `null`
+			// is always wrapped in a LiteralType node.
+			listeners[ast.KindNullKeyword] = func(node *ast.Node) {
+				if node.Parent == nil || !ast.IsLiteralTypeNode(node.Parent) {
+					return
 				}
-				continue
-			}
-			listeners[kindCopy] = func(node *ast.Node) {
 				checkBannedTypes(node, kw)
 			}
+			continue
 		}
+		listeners[kindCopy] = func(node *ast.Node) {
+			checkBannedTypes(node, kw)
+		}
+	}
 
-		listeners[ast.KindTypeReference] = func(node *ast.Node) {
-			ref := node.AsTypeReferenceNode()
-			if ref == nil {
-				return
-			}
-			checkBannedTypes(ref.TypeName, "")
-			if ref.TypeArguments != nil {
-				checkBannedTypes(node, "")
+	listeners[ast.KindTypeReference] = func(node *ast.Node) {
+		ref := node.AsTypeReferenceNode()
+		if ref == nil {
+			return
+		}
+		if ref.TypeName != nil {
+			if ref.TypeName.Kind == ast.KindIdentifier && !hasBackslash {
+				checkBannedTypes(ref.TypeName, ref.TypeName.AsIdentifier().Text)
+			} else {
+				checkBannedTypes(ref.TypeName, "")
 			}
 		}
+		if parsed.hasGenericKey && ref.TypeArguments != nil {
+			checkBannedTypes(node, "")
+		}
+	}
 
+	if parsed.bansEmptyTuple {
 		listeners[ast.KindTupleType] = func(node *ast.Node) {
 			tuple := node.AsTupleTypeNode()
 			if tuple == nil {
@@ -272,7 +323,9 @@ var NoRestrictedTypesRule = rule.CreateRule(rule.Rule{
 				checkBannedTypes(node, "")
 			}
 		}
+	}
 
+	if parsed.bansEmptyObject {
 		listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
 			literal := node.AsTypeLiteralNode()
 			if literal == nil {
@@ -282,7 +335,24 @@ var NoRestrictedTypesRule = rule.CreateRule(rule.Rule{
 				checkBannedTypes(node, "")
 			}
 		}
+	}
 
-		return listeners
+	return listeners
+}
+
+var NoRestrictedTypesRule = rule.CreateRule(rule.Rule{
+	Name:   "no-restricted-types",
+	Schema: rule.NewSchema(schemaJSON),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if len(options) == 0 {
+			return nil
+		}
+		parsed := rule.CachedByOptions(ctx, options, func() parsedBannedTypes {
+			return parseOptions(options)
+		})
+		if !parsed.hasActiveBan {
+			return nil
+		}
+		return buildListeners(ctx, parsed)
 	},
 })
