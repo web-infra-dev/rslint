@@ -218,6 +218,103 @@ func (t *globalObjectTracker) isDeclared(name string, idx int) bool {
 	return s&bindingDeclared != 0
 }
 
+// isPrevChildIndependentScope reports whether utils.IsShadowed starting from
+// any direct child of scope depends solely on (scope, name) and never inspects
+// which direct child was entered from.
+func isPrevChildIndependentScope(scope *ast.Node) bool {
+	if scope == nil {
+		return false
+	}
+	switch scope.Kind {
+	case ast.KindSourceFile,
+		ast.KindBlock,
+		ast.KindModuleBlock,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindCaseBlock,
+		ast.KindCatchClause,
+		ast.KindEnumDeclaration,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement:
+		return true
+	default:
+		return false
+	}
+}
+
+// isScopeRelevantParent reports whether node is inspected by utils.IsShadowed
+// during its parent walk. Any ancestor outside this set is a pure expression
+// or statement node that utils.IsShadowed skips without side effects.
+func isScopeRelevantParent(node *ast.Node) bool {
+	if isPrevChildIndependentScope(node) {
+		return true
+	}
+	switch node.Kind {
+	case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindParameter:
+		return true
+	default:
+		return ast.IsFunctionLikeDeclaration(node)
+	}
+}
+
+type shadowCacheKey struct {
+	anchor *ast.Node
+	name   string
+}
+
+// shadowLookupCache path-compresses chains of non-scope expression/statement
+// ancestors up to the nearest scope-relevant parent and memoizes
+// utils.IsShadowed per (scope anchor, name), keeping both deep expression
+// chains (e.g. left-associative sums) and many-scope/many-name files O(N).
+type shadowLookupCache struct {
+	anchorByNode   map[*ast.Node]*ast.Node
+	shadowByAnchor map[shadowCacheKey]bool
+}
+
+func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
+	var pathBuf [8]*ast.Node
+	path := pathBuf[:0]
+	cur := node
+	for cur.Parent != nil && !isScopeRelevantParent(cur.Parent) {
+		if c.anchorByNode != nil {
+			if cached, ok := c.anchorByNode[cur]; ok {
+				cur = cached
+				break
+			}
+		}
+		path = append(path, cur)
+		cur = cur.Parent
+	}
+	if len(path) > 0 {
+		if c.anchorByNode == nil {
+			c.anchorByNode = make(map[*ast.Node]*ast.Node, max(8, len(path)))
+		}
+		for _, visited := range path {
+			c.anchorByNode[visited] = cur
+		}
+	}
+	return cur
+}
+
+func (c *shadowLookupCache) isShadowed(node *ast.Node, name string) bool {
+	cur := c.enclosingAnchor(node)
+	cacheAnchor := cur
+	if isPrevChildIndependentScope(cur.Parent) {
+		cacheAnchor = cur.Parent
+	}
+	key := shadowCacheKey{anchor: cacheAnchor, name: name}
+	if c.shadowByAnchor != nil {
+		if shadowed, ok := c.shadowByAnchor[key]; ok {
+			return shadowed
+		}
+	} else {
+		c.shadowByAnchor = make(map[shadowCacheKey]bool, 4)
+	}
+	shadowed := utils.IsShadowed(cur, name)
+	c.shadowByAnchor[key] = shadowed
+	return shadowed
+}
+
 func buildListeners(
 	ctx rule.RuleContext,
 	cfg parsedConfig,
@@ -242,19 +339,7 @@ func buildListeners(
 	if needTracker {
 		tracker = newGlobalObjectTracker(ctx, cfg, initialStates)
 	}
-	var fileMayShadow map[string]bool
-	nameMayShadow := func(name string) bool {
-		if fileMayShadow != nil {
-			if may, ok := fileMayShadow[name]; ok {
-				return may
-			}
-		} else {
-			fileMayShadow = make(map[string]bool, 4)
-		}
-		may := utils.SourceFileMayHaveShadowingBinding(ctx.SourceFile, name)
-		fileMayShadow[name] = may
-		return may
-	}
+	var shadowCache shadowLookupCache
 
 	return rule.RuleListeners{
 		ast.KindIdentifier: func(node *ast.Node) {
@@ -277,9 +362,7 @@ func buildListeners(
 			shadowed := false
 			checkShadowed := func() bool {
 				if !shadowedChecked {
-					if nameMayShadow(name) {
-						shadowed = utils.IsShadowed(node, name)
-					}
+					shadowed = shadowCache.isShadowed(node, name)
 					shadowedChecked = true
 				}
 				return shadowed

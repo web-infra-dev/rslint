@@ -1336,7 +1336,7 @@ func TestIsShadowedCachedForLoopIndexAmortizedOnLargeFile(t *testing.T) {
 	}
 }
 
-func TestIsShadowedGlobalScopeAugmentationAndFileBindingProbe(t *testing.T) {
+func TestIsShadowedGlobalScopeAugmentation(t *testing.T) {
 	t.Parallel()
 
 	findIdent := func(t *testing.T, sf *ast.SourceFile, targetLine int, text string) *ast.Node {
@@ -1384,32 +1384,6 @@ func TestIsShadowedGlobalScopeAugmentationAndFileBindingProbe(t *testing.T) {
 		ident := findIdent(t, sf, line, "global")
 		if !utils.IsShadowed(ident, "global") {
 			t.Fatalf("expected %q to shadow global", code)
-		}
-	}
-
-	// SourceFileMayHaveShadowingBinding: false when truly absent, true for all
-	// binding forms (locals, export import, named FunctionExpression, named
-	// ClassExpression, parse diagnostics, and unbound files).
-	for _, tc := range []struct {
-		name string
-		code string
-		bind bool
-		want bool
-	}{
-		{name: "plain_unshadowed", code: "const x = window.foo + window.foo;", bind: true, want: false},
-		{name: "unrelated_class_unshadowed", code: "class Other { m() { return window.foo; } }", bind: true, want: false},
-		{name: "unbound_conservative", code: "const x = window.foo;", bind: false, want: true},
-		{name: "parse_error_conservative", code: "function f(window: any) { window.foo(); if ( }", bind: true, want: true},
-		{name: "export_import", code: "namespace NS { export const X = 1; } export import window = NS.X;", bind: true, want: true},
-		{name: "named_func_expr", code: "const f = function window() { return window.foo; };", bind: true, want: true},
-		{name: "named_class_expr", code: "const C = class window { m() { return window.foo; } };", bind: true, want: true},
-	} {
-		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/probe.ts", PathKey: "/probe.ts"}, tc.code, core.ScriptKindTS)
-		if tc.bind {
-			binder.BindSourceFile(sf)
-		}
-		if got := utils.SourceFileMayHaveShadowingBinding(sf, "window"); got != tc.want {
-			t.Fatalf("%s: SourceFileMayHaveShadowingBinding = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

@@ -691,3 +691,103 @@ customGlobal8.foo();
 		},
 	)
 }
+
+func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
+	t.Parallel()
+
+	// 1. Named function expression outside a 512-term left-associative sum must
+	// not trigger quadratic parent walks or suppress diagnostics.
+	const sumTerms = 512
+	var sumBuilder strings.Builder
+	sumBuilder.WriteString("const w = function window() {};\nconst total = ")
+	for i := range sumTerms {
+		if i > 0 {
+			sumBuilder.WriteString(" + ")
+		}
+		sumBuilder.WriteString("window.innerWidth")
+	}
+	sumBuilder.WriteString(";\n")
+	sumSource := sumBuilder.String()
+
+	sumFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/sum.ts", PathKey: "/sum.ts"}, sumSource, core.ScriptKindTS)
+	binder.BindSourceFile(sumFile)
+
+	var cache shadowLookupCache
+	var windowNodes []*ast.Node
+	var collect func(*ast.Node) bool
+	collect = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == "window" && n.Parent != nil && n.Parent.Kind == ast.KindPropertyAccessExpression {
+			windowNodes = append(windowNodes, n)
+		}
+		return n.ForEachChild(collect)
+	}
+	collect(sumFile.AsNode())
+	if len(windowNodes) != sumTerms {
+		t.Fatalf("collected %d window receivers, want %d", len(windowNodes), sumTerms)
+	}
+	for _, n := range windowNodes {
+		if cache.isShadowed(n, "window") {
+			t.Fatal("window receiver outside named function expression must not be shadowed")
+		}
+	}
+	if len(cache.shadowByAnchor) != 1 {
+		t.Fatalf("expected 1 cached scope entry across all %d terms, got %d", sumTerms, len(cache.shadowByAnchor))
+	}
+
+	// End-to-end rule run reports all 512 restricted accesses.
+	sumDiags := 0
+	sumCtx := (rule.RuleContext{
+		SourceFile: sumFile,
+		Globals: rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{
+			globals: map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly},
+		}),
+	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		sumDiags++
+	})
+	sumListeners := NoRestrictedGlobalsRule.Run(sumCtx, []any{map[string]any{
+		"globals":           []any{"innerWidth"},
+		"checkGlobalObject": true,
+	}})
+	var runWalk func(*ast.Node) bool
+	runWalk = func(n *ast.Node) bool {
+		if fn := sumListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(runWalk)
+	}
+	runWalk(sumFile.AsNode())
+	if sumDiags != sumTerms {
+		t.Fatalf("sum fixture diagnostics = %d, want %d", sumDiags, sumTerms)
+	}
+
+	// 2. Many functions with distinct locally shadowed restricted names stay local (no file-wide scans).
+	const fnCount = 512
+	var fnBuilder strings.Builder
+	restrictedNames := make([]any, fnCount)
+	for i := range fnCount {
+		name := fmt.Sprintf("g%d", i)
+		restrictedNames[i] = name
+		fmt.Fprintf(&fnBuilder, "function f%d(%s: number) { return %s; }\n", i, name, name)
+	}
+	fnFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/fns.ts", PathKey: "/fns.ts"}, fnBuilder.String(), core.ScriptKindTS)
+	binder.BindSourceFile(fnFile)
+	fnDiags := 0
+	fnCtx := (rule.RuleContext{
+		SourceFile: fnFile,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, nil),
+	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		fnDiags++
+	})
+	fnListeners := NoRestrictedGlobalsRule.Run(fnCtx, restrictedNames)
+	var walkFns func(*ast.Node) bool
+	walkFns = func(n *ast.Node) bool {
+		if fn := fnListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(walkFns)
+	}
+	walkFns(fnFile.AsNode())
+	if fnDiags != 0 {
+		t.Fatalf("distinct shadowed functions diagnostics = %d, want 0", fnDiags)
+	}
+}
