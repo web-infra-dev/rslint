@@ -193,16 +193,17 @@ type Server struct {
 	// collect one exact target with a request-local reader.
 	gitPolicy *config.GitPolicy
 	// Failed uncovered-directory refreshes belong to the committed generation.
-	failedGitPolicyDirectories   map[string]struct{}
-	// coveredOpenURIs caches open document URIs already verified against the
-	// current committed gitPolicy (or recorded in failedGitPolicyDirectories)
-	// so per-keystroke didChange skips disk Realpath/Stat in refreshUncoveredDocument.
-	coveredOpenURIs              map[lsproto.DocumentUri]struct{}
-	coveredOpenURIsPolicy        *config.GitPolicy
-	configGeneration             uint64
-	codeActionSuppressed         map[lsproto.DocumentUri]bool
-	codeActionSuppressedKey      codeActionSuppressionKey
-	gitPolicyWatcherID           project.WatcherID
+	failedGitPolicyDirectories map[string]struct{}
+	// coveredOpenURIs maps open document URIs to the last physical Git
+	// directory verified against the committed gitPolicy (or recorded in
+	// failedGitPolicyDirectories), so matching didChange events skip redundant
+	// Git policy lookups while moved directory symlinks still refresh.
+	coveredOpenURIs         map[lsproto.DocumentUri]string
+	coveredOpenURIsPolicy   *config.GitPolicy
+	configGeneration        uint64
+	codeActionSuppressed    map[lsproto.DocumentUri]cachedCodeActionSuppression
+	codeActionSuppressedKey codeActionSuppressionKey
+	gitPolicyWatcherID      project.WatcherID
 	gitPolicyWatcherGeneration   uint64
 	gitPolicyWatcherKey          string
 	committedGitWatchDirectories []string

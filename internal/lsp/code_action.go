@@ -29,6 +29,12 @@ type codeActionSuppressionKey struct {
 	unavailableCount      int
 }
 
+type cachedCodeActionSuppression struct {
+	canonicalPath       string
+	canonicalParentPath string
+	suppressed          bool
+}
+
 const codeActionKindSourceFixAllRslint = lsproto.CodeActionKind("source.fixAll.rslint")
 
 func ruleFixToTextEdit(sourceFile ast.SourceFileLike, fix rule.RuleFix, editorHasBOM bool) *lsproto.TextEdit {
@@ -185,25 +191,33 @@ func (s *Server) currentCodeActionSuppressionKey() codeActionSuppressionKey {
 // globally ignored. Unlike documentLintSnapshot, it skips workspace-boundary
 // discovery and tsconfig glob resolution because quick-fix dispatch consumes
 // cached diagnostics and never constructs a Program. Results are cached per
-// (uri, configGeneration) and invalidated on config/watch/document changes.
+// (uri, configGeneration, resolved physical identity) so moved symlinks
+// into ignored or uncovered directories immediately bypass stale cache hits.
 func (s *Server) isDocumentCodeActionSuppressed(uri lsproto.DocumentUri) bool {
 	key := s.currentCodeActionSuppressionKey()
 	if s.codeActionSuppressedKey != key {
 		clear(s.codeActionSuppressed)
 		s.codeActionSuppressedKey = key
-	} else if suppressed, cached := s.codeActionSuppressed[uri]; cached {
-		return suppressed
 	}
 	target := lspTargetIdentity(uriToPath(uri), s.fs)
+	if entry, cached := s.codeActionSuppressed[uri]; cached &&
+		entry.canonicalPath == target.CanonicalPath &&
+		entry.canonicalParentPath == target.CanonicalParentPath {
+		return entry.suppressed
+	}
 	selection := s.selectDocumentConfig(target)
 	suppressed := selection.unavailable || selection.resolved.GloballyIgnored
 	if !suppressed && selection.configKey != "" {
 		_, suppressed = s.jsUnavailableConfigs[selection.configKey]
 	}
 	if s.codeActionSuppressed == nil {
-		s.codeActionSuppressed = make(map[lsproto.DocumentUri]bool)
+		s.codeActionSuppressed = make(map[lsproto.DocumentUri]cachedCodeActionSuppression)
 	}
-	s.codeActionSuppressed[uri] = suppressed
+	s.codeActionSuppressed[uri] = cachedCodeActionSuppression{
+		canonicalPath:       target.CanonicalPath,
+		canonicalParentPath: target.CanonicalParentPath,
+		suppressed:          suppressed,
+	}
 	return suppressed
 }
 

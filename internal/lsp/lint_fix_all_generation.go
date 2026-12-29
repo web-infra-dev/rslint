@@ -4,10 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
-	"strings"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -19,57 +16,19 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
-// speculativeResidentProgram captures an immutable view of a resident Program
-// eligible to seed round 0 of source.fixAll without mutating lintProgramStore.
-type speculativeResidentProgram struct {
-	state      *lintProgramState
-	program    *compiler.Program
-	sourceFile *ast.SourceFile
-	metadata   *lintProjectMetadata
-	overlayFS  *frozenLintTargetOverlayFS
-	clean      bool
-	configDir  string
-}
-
-func (r *speculativeResidentProgram) canReuseDirectly(
-	target target.File,
-	content string,
-	files map[string]string,
-	baseFS vfs.FS,
-) bool {
-	if !r.clean || r.overlayFS == nil || r.sourceFile == nil {
-		return false
-	}
-	if r.sourceFile.Text() != strings.TrimPrefix(content, utils.BOM) {
-		return false
-	}
-	caseSensitive := true
-	if baseFS != nil {
-		caseSensitive = baseFS.CaseSensitivity().IsCaseSensitive()
-	}
-	canonical := target.CanonicalPath
-	if canonical == "" {
-		canonical = target.Path
-	}
-	if r.overlayFS.lexicalPathID != lspLexicalPathID(target.Path, caseSensitive) ||
-		r.overlayFS.canonicalPathID != lspLexicalPathID(canonical, caseSensitive) {
-		return false
-	}
-	return maps.Equal(r.overlayFS.overlayFiles, files)
-}
-
 // speculativeFixSession retains request-local metadata, ASTs, and the previous
-// round's Program across speculative fix-all rounds. It is discarded as soon as
-// handleFixAllCodeAction returns and never writes into lintProgramStore.
+// round's Program across speculative fix-all rounds within one request. Round 0
+// always builds against the current filesystem through a read-through AST cache
+// (so closed dependency edits on disk are never missed and unrelated resident
+// Programs are never scanned); Round 1+ derives from Round 0's Program via
+// ReuseProgram. It is discarded when handleFixAllCodeAction returns and never
+// mutates lintProgramStore or its shared ParseCache.
 type speculativeFixSession struct {
-	localParseCache  *hostfs.ParseCache
-	residentMetadata map[lintProgramKey]*lintProjectMetadata
-	parsedMetadata   map[lintProgramKey]*lintProjectMetadata
-	residentPrograms map[lintProgramKey]*speculativeResidentProgram
+	localParseCache *hostfs.ParseCache
+	parsedMetadata  map[lintProgramKey]*lintProjectMetadata
 
 	prevProgram      *compiler.Program
 	prevSourceFile   *ast.SourceFile
@@ -91,20 +50,18 @@ func (s *speculativeFixSession) recordProgram(
 	sourceFile *ast.SourceFile,
 	configDir string,
 	snapshot documentLintSnapshot,
-	aliasChecked bool,
-	canReuse bool,
 ) {
 	s.prevProgram = program
 	s.prevSourceFile = sourceFile
 	s.prevConfigDir = configDir
 	s.prevPolicy = snapshot.projectPolicy
 	s.prevConfigPaths = slices.Clone(snapshot.typeScriptConfigPaths)
-	s.prevAliasChecked = aliasChecked
-	s.prevCanReuse = canReuse
+	s.prevAliasChecked = false
+	s.prevCanReuse = false
 }
 
 // speculativeLintEnvironment captures the base filesystem identity, process
-// directory, open-editor text, and read-only resident cache seeds used to build
+// directory, open-editor text, and read-only shared ParseCache used to build
 // isolated fix-all generations.
 type speculativeLintEnvironment struct {
 	baseFS           vfs.FS
@@ -128,167 +85,8 @@ func (s *Server) freezeSpeculativeLintEnvironment(
 	}
 	if s.lintPrograms != nil {
 		env.sharedParseCache = s.lintPrograms.parseCache
-		if s.lintPrograms.Usable() && !aliasesConflict && isDiskDocumentURI(uri) {
-			env.session = s.captureSpeculativeFixSession(uri, target, openFiles)
-		}
 	}
 	return env
-}
-
-func (s *Server) captureSpeculativeFixSession(
-	uri lsproto.DocumentUri,
-	target target.File,
-	openFiles map[string]string,
-) *speculativeFixSession {
-	store := s.lintPrograms
-	if store == nil || !store.Usable() {
-		return nil
-	}
-	// If a non-lintable file (such as an unsaved tsconfig.json) is open in
-	// s.documents, skip resident metadata/Program reuse so overlay edits to
-	// configs are observed fresh from overlayFS.
-	for docURI := range s.documents {
-		if docURI == uri || !isDiskDocumentURI(docURI) {
-			continue
-		}
-		if !config.IsSupportedLintFile(uriToPath(docURI)) {
-			return nil
-		}
-	}
-	targetPath := tspath.NormalizePath(target.Path)
-	targetCanonical := target.CanonicalPath
-	if targetCanonical == "" {
-		targetCanonical = targetPath
-	} else {
-		targetCanonical = tspath.NormalizePath(targetCanonical)
-	}
-	targetLexID := lintProgramLexicalPathID(targetPath, s.fs)
-	targetPhysID := lintProgramLexicalPathID(targetCanonical, s.fs)
-
-	session := &speculativeFixSession{
-		localParseCache: hostfs.NewParseCache(),
-	}
-	metadataCompatible := func(metadata *lintProjectMetadata) bool {
-		if metadata == nil {
-			return false
-		}
-		// If the target or another open file is absent from metadata's root
-		// set yet matches its command-line glob, re-parse metadata from the
-		// overlay instead of reusing a stale file list.
-		if !metadata.Contains(targetPath, targetCanonical) &&
-			(commandLinePossiblyMatchesFileName(metadata.commandLine, targetPath) ||
-				(targetCanonical != targetPath && commandLinePossiblyMatchesFileName(metadata.commandLine, targetCanonical))) {
-			return false
-		}
-		for filePath := range openFiles {
-			if !metadata.Contains(filePath, "") &&
-				commandLinePossiblyMatchesFileName(metadata.commandLine, filePath) {
-				return false
-			}
-		}
-		return true
-	}
-
-	if len(store.projectMetadata) > 0 || len(store.programs) > 0 {
-		session.residentMetadata = make(map[lintProgramKey]*lintProjectMetadata, len(store.projectMetadata)+len(store.programs))
-		for configPath, metadata := range store.projectMetadata {
-			if metadataCompatible(metadata) {
-				session.residentMetadata[lintProgramLexicalPathID(configPath, s.fs)] = metadata
-			}
-		}
-		for key, state := range store.programs {
-			if state == nil || state.metadata == nil {
-				continue
-			}
-			if metadataCompatible(state.metadata) {
-				session.residentMetadata[key] = state.metadata
-			}
-		}
-	}
-
-	for key, state := range store.programs {
-		if state == nil || state.program == nil || state.metadata == nil || state.sources == nil {
-			continue
-		}
-		if session.residentMetadata[key] != state.metadata {
-			continue
-		}
-		targetSource := state.sources.SourceFileForTarget(targetPath, targetCanonical)
-		if targetSource == nil {
-			continue
-		}
-		if prevPhys, known := state.selectedSourceIdentities[targetLexID]; known && prevPhys != targetPhysID {
-			continue
-		}
-		if _, aliased := state.aliasedPhysicalKeys[targetPhysID]; aliased {
-			continue
-		}
-		if _, aliased := state.aliasedSourceKeys[targetSource.PathKey()]; aliased {
-			continue
-		}
-		if _, aliased := state.aliasedSourceKeys[targetLexID]; aliased {
-			continue
-		}
-		if !state.root.isUnaliasedPath(targetPath, targetCanonical, s.fs) {
-			continue
-		}
-		clean := len(state.dirtyFiles) == 0
-		if !clean {
-			if len(state.dirtyFiles) != 1 {
-				continue
-			}
-			if _, onlyTarget := state.dirtyFiles[targetSource.PathKey()]; !onlyTarget {
-				continue
-			}
-		}
-		if !residentStateMatchesOpenFiles(state, openFiles, s.fs) {
-			continue
-		}
-		if session.residentPrograms == nil {
-			session.residentPrograms = make(map[lintProgramKey]*speculativeResidentProgram, 1)
-		}
-		session.residentPrograms[key] = &speculativeResidentProgram{
-			state:      state,
-			program:    state.program,
-			sourceFile: targetSource,
-			metadata:   state.metadata,
-			overlayFS:  state.overlayFS,
-			clean:      clean,
-			configDir:  tspath.GetDirectoryPath(state.metadata.configPath),
-		}
-	}
-	return session
-}
-
-func residentStateMatchesOpenFiles(
-	state *lintProgramState,
-	openFiles map[string]string,
-	baseFS vfs.FS,
-) bool {
-	for filePath, text := range openFiles {
-		if sf := state.sources.SourceFileForCandidate(filePath, ""); sf != nil {
-			if state.overlayFS != nil {
-				if prev, ok := state.overlayFS.overlayFiles[filePath]; ok {
-					if prev != text {
-						return false
-					}
-					continue
-				}
-			}
-			if sf.Text() != text {
-				return false
-			}
-			continue
-		}
-		key := lintProgramLexicalPathID(filePath, baseFS)
-		if _, seen := state.seenFiles[key]; seen {
-			return false
-		}
-		if failedLookupPathSetMatches(state.failedLookups, key) {
-			return false
-		}
-	}
-	return true
 }
 
 func tryReuseSpeculativeProgram(
@@ -420,25 +218,6 @@ func isSpeculativeTargetUnaliased(
 	return true
 }
 
-func matchesResidentProjectReferences(
-	program *compiler.Program,
-	projects map[string]*lintProjectMetadata,
-	rootKey lintProgramKey,
-	baseFS vfs.FS,
-) bool {
-	for _, metadata := range projects {
-		path := lintProgramLexicalPathID(metadata.configPath, baseFS)
-		if path == rootKey {
-			continue
-		}
-		if built, referenced := program.GetResolvedProjectReferenceFor(path); referenced &&
-			!lintProjectSnapshotsEqual(metadata.commandLine, built, baseFS) {
-			return false
-		}
-	}
-	return true
-}
-
 func acquireSpeculativeGeneration(
 	ctx context.Context,
 	content string,
@@ -532,7 +311,6 @@ func acquireSpeculativeGeneration(
 		request.localParseCache = session.localParseCache
 	}
 	loaders := request.loaders()
-	var release linter.ReleaseFunc
 	if session != nil && !aliasesConflict {
 		loaders.metadata = func(tsConfigPath string) (*lintProjectMetadata, bool, error) {
 			tsConfigPath = tspath.NormalizePath(tsConfigPath)
@@ -541,10 +319,6 @@ func acquireSpeculativeGeneration(
 			}
 			key := lintProgramLexicalPathID(tsConfigPath, environment.baseFS)
 			if metadata := session.parsedMetadata[key]; metadata != nil {
-				request.projects[tsConfigPath] = metadata
-				return metadata, true, nil
-			}
-			if metadata := session.residentMetadata[key]; metadata != nil {
 				request.projects[tsConfigPath] = metadata
 				return metadata, true, nil
 			}
@@ -558,37 +332,9 @@ func acquireSpeculativeGeneration(
 			return metadata, available, err
 		}
 		loaders.program = func(metadata *lintProjectMetadata) (*compiler.Program, *ast.SourceFile, error) {
-			key := lintProgramLexicalPathID(metadata.configPath, environment.baseFS)
-			configDir := tspath.GetDirectoryPath(metadata.configPath)
-			if resident := session.residentPrograms[key]; resident != nil &&
-				resident.metadata == metadata &&
-				resident.program != session.prevProgram &&
-				matchesResidentProjectReferences(resident.program, request.projects, key, environment.baseFS) {
-				if resident.canReuseDirectly(target, content, files, environment.baseFS) {
-					resident.state.borrowers++
-					var once sync.Once
-					release = func() {
-						once.Do(func() {
-							resident.state.borrowers--
-						})
-					}
-					session.recordProgram(resident.program, resident.sourceFile, resident.configDir, snapshot, true, true)
-					return resident.program, resident.sourceFile, nil
-				}
-				if updated, newFile, reused := tryReuseSpeculativeProgram(
-					resident.program,
-					resident.sourceFile,
-					resident.configDir,
-					overlayFS,
-					environment.sharedParseCache,
-				); reused {
-					session.recordProgram(updated, newFile, resident.configDir, snapshot, true, true)
-					return updated, newFile, nil
-				}
-			}
 			program, sourceFile, err := request.program(metadata)
 			if err == nil && program != nil && sourceFile != nil {
-				session.recordProgram(program, sourceFile, configDir, snapshot, false, false)
+				session.recordProgram(program, sourceFile, tspath.GetDirectoryPath(metadata.configPath), snapshot)
 			}
 			return program, sourceFile, err
 		}
@@ -602,18 +348,12 @@ func acquireSpeculativeGeneration(
 		loaders,
 	)
 	if err != nil {
-		if release != nil {
-			release()
-		}
 		return linter.Generation{}, nil, err
 	}
 	if sourceFile == nil {
-		if release != nil {
-			release()
-		}
 		return emptyLintGeneration(environment.processCwd), nil, nil
 	}
-	return newGeneration(program, sourceFile, hasTypeInfo), release, nil
+	return newGeneration(program, sourceFile, hasTypeInfo), nil, nil
 }
 
 type speculativeGenerationAcquire func(

@@ -3698,28 +3698,26 @@ func TestLintProgramStoreWatchedSoundnessRegressions(t *testing.T) {
 }
 
 func TestHandleDidChangeCoveredURISkipsRealpathAndPreservesAliasInvalidation(t *testing.T) {
-	t.Run("didChange skips disk Realpath/Stat for covered open URI and invalidates on close/watch/save", func(t *testing.T) {
-		root := tspath.NormalizePath(t.TempDir())
-		filePath := tspath.ResolvePath(root, "src/index.ts")
-		if err := os.MkdirAll(tspath.GetDirectoryPath(filePath), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	t.Run("didChange shares physical identity lookup with lintPrograms and invalidates on watch/close", func(t *testing.T) {
 		const content = "export const x = 1;\n"
-		if err := os.WriteFile(filePath, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		countingFS := &statAndRealpathCountingFS{FS: bundled.WrapFS(osvfs.FS())}
-		s := newTestServer()
+		fixture := newLintProgramStoreFixture(t, content)
+		root := tspath.NormalizePath(fixture.server.cwd)
+		countingFS := &statAndRealpathCountingFS{FS: fixture.server.fs}
+		s := fixture.server
 		s.outgoingQueue = make(chan *lsproto.Message, 16)
-		s.cwd = root
 		s.fs = countingFS
+		s.lintPrograms = fixture.store
 		s.initialized = true
 		s.configDiscoveryActive = true
 		s.gitPolicy = config.CollectGitPolicy(nil, root, countingFS, nil, config.ResolveDirectoryIdentities([]string{root}, countingFS))
-		installJSConfigsForTest(s, map[string]config.RslintConfig{root: {{Rules: config.Rules{"no-var": "error"}}}})
+		installJSConfigsForTest(s, map[string]config.RslintConfig{root: {{
+			LanguageOptions: &config.LanguageOptions{
+				ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+			},
+			Rules: config.Rules{"no-var": "error"},
+		}}})
 
-		uri := documentURIFromPath(filePath)
+		uri := fixture.sourceURI
 		if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
 			TextDocument: &lsproto.TextDocumentItem{
 				Uri:        uri,
@@ -3730,56 +3728,40 @@ func TestHandleDidChangeCoveredURISkipsRealpathAndPreservesAliasInvalidation(t *
 		}); err != nil {
 			t.Fatalf("handleDidOpen: %v", err)
 		}
-		if _, covered := s.coveredOpenURIs[uri]; !covered {
-			t.Fatal("expected didOpen to cache covered URI")
+		wantDir := lspGitDirectory(config.FreezeFileIdentity(fixture.sourcePath, countingFS))
+		if gotDir, covered := s.coveredOpenURIs[uri]; !covered || gotDir != wantDir {
+			t.Fatalf("coveredOpenURIs[%s] = (%q, %v), want (%q, true)", uri, gotDir, covered, wantDir)
 		}
+		// Warm the resident Program so DidChange resolves the target identity once.
+		fixture.load(t)
 
-		// Per-keystroke didChange on a covered URI must perform zero disk
-		// Realpath/Stat calls in refreshUncoveredDocument.
+		// Per-keystroke didChange with a resident Program reuses the single
+		// FreezeFileIdentity lookup between lintProgramStore and refreshUncoveredDocument.
 		countingFS.realpathCalls.Store(0)
 		countingFS.statCalls.Store(0)
-		for version := int32(2); version <= 5; version++ {
-			if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, version, content+"// edit\n")); err != nil {
-				t.Fatalf("handleDidChange(%d): %v", version, err)
-			}
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 2, content+"// edit\n")); err != nil {
+			t.Fatalf("handleDidChange: %v", err)
 		}
-		if got := countingFS.realpathCalls.Load(); got != 0 {
-			t.Fatalf("didChange on covered URI called Realpath %d times, want 0", got)
-		}
-		if got := countingFS.statCalls.Load(); got != 0 {
-			t.Fatalf("didChange on covered URI called Stat %d times, want 0", got)
+		// One FreezeFileIdentity call performs at most 2 Realpath calls (parent + file).
+		if got := countingFS.realpathCalls.Load(); got > 2 {
+			t.Fatalf("didChange called Realpath %d times, want <= 2 (shared identity lookup)", got)
 		}
 
-		// Watched-file notification clears coveredOpenURIs so the next edit rechecks.
+		// Watched-file notification clears coveredOpenURIs and the next edit re-caches it.
 		if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{}); err != nil {
 			t.Fatalf("handleDidChangeWatchedFiles: %v", err)
 		}
 		if len(s.coveredOpenURIs) != 0 {
 			t.Fatalf("watched-file change did not clear coveredOpenURIs: %v", s.coveredOpenURIs)
 		}
-		countingFS.realpathCalls.Store(0)
-		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 6, content+"// after watch\n")); err != nil {
+		if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 3, content+"// after watch\n")); err != nil {
 			t.Fatalf("handleDidChange after watch: %v", err)
 		}
-		if countingFS.realpathCalls.Load() == 0 {
-			t.Fatal("expected first didChange after watched-file change to re-verify coverage")
-		}
-		if _, covered := s.coveredOpenURIs[uri]; !covered {
-			t.Fatal("expected URI to be re-cached after watch re-verification")
+		if gotDir, covered := s.coveredOpenURIs[uri]; !covered || gotDir != wantDir {
+			t.Fatalf("expected URI to be re-cached after watch: (%q, %v)", gotDir, covered)
 		}
 
-		// didSave rechecks and re-caches coverage; didClose removes the URI.
-		countingFS.realpathCalls.Store(0)
-		saved := content + "// after watch\n"
-		if err := s.handleDidSave(context.Background(), &lsproto.DidSaveTextDocumentParams{
-			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
-			Text:         &saved,
-		}); err != nil {
-			t.Fatalf("handleDidSave: %v", err)
-		}
-		if countingFS.realpathCalls.Load() == 0 {
-			t.Fatal("expected didSave to re-verify coverage")
-		}
+		// didClose removes the URI from coveredOpenURIs.
 		if err := s.handleDidClose(context.Background(), &lsproto.DidCloseTextDocumentParams{
 			TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
 		}); err != nil {

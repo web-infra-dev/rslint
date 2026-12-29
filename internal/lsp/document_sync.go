@@ -18,6 +18,7 @@ func (s *Server) handleDidOpen(ctx context.Context, params *lsproto.DidOpenTextD
 
 	s.documents[uri] = content
 	var affected []lsproto.DocumentUri
+	var resolvedIdentity *config.PathIdentity
 	if s.lintPrograms != nil {
 		existedOnDisk := false
 		if s.fs != nil && isDiskDocumentURI(uri) {
@@ -25,12 +26,12 @@ func (s *Server) handleDidOpen(ctx context.Context, params *lsproto.DidOpenTextD
 				existedOnDisk = s.fs.FileExists(rooted)
 			}
 		}
-		affected = s.lintPrograms.DidOpen(uri, content, existedOnDisk)
+		affected, resolvedIdentity = s.lintPrograms.didOpenWithIdentity(uri, content, existedOnDisk)
 	}
 	s.invalidateDocumentInputs(uri, affected)
 
 	delete(s.coveredOpenURIs, uri)
-	s.refreshUncoveredDocument(ctx, uri)
+	s.refreshUncoveredDocumentWithIdentity(ctx, uri, resolvedIdentity)
 	if s.initialized {
 		s.queueDiagnostics(uri)
 	}
@@ -53,8 +54,9 @@ func (s *Server) handleDidChange(ctx context.Context, params *lsproto.DidChangeT
 	}
 	s.documents[uri] = content
 	var affected []lsproto.DocumentUri
+	var resolvedIdentity *config.PathIdentity
 	if s.lintPrograms != nil {
-		affected = s.lintPrograms.DidChange(uri, s.documents[uri])
+		affected, resolvedIdentity = s.lintPrograms.didChangeWithIdentity(uri, s.documents[uri])
 	}
 
 	// A content version change supersedes plugin work immediately, not when the
@@ -65,7 +67,7 @@ func (s *Server) handleDidChange(ctx context.Context, params *lsproto.DidChangeT
 	if s.initialized {
 		s.scheduleLint(uri)
 	}
-	s.refreshUncoveredDocument(ctx, uri)
+	s.refreshUncoveredDocumentWithIdentity(ctx, uri, resolvedIdentity)
 	return nil
 }
 
@@ -124,20 +126,33 @@ func (s *Server) handleDidSave(ctx context.Context, params *lsproto.DidSaveTextD
 // refresh once per uncovered physical directory. Config/watch refreshes can
 // retry failures; content-only edits retain the last-good generation.
 func (s *Server) refreshUncoveredDocument(ctx context.Context, uri lsproto.DocumentUri) {
+	s.refreshUncoveredDocumentWithIdentity(ctx, uri, nil)
+}
+
+func (s *Server) refreshUncoveredDocumentWithIdentity(
+	ctx context.Context,
+	uri lsproto.DocumentUri,
+	resolvedIdentity *config.PathIdentity,
+) {
 	if !s.configDiscoveryActive || !isDiskDocumentURI(uri) || !isLintableScriptFile(uri) {
 		return
 	}
-	if s.isDocumentGitPolicyChecked(uri) {
+	var identity config.PathIdentity
+	if resolvedIdentity != nil {
+		identity = *resolvedIdentity
+	} else {
+		identity = config.FreezeFileIdentity(uriToPath(uri), s.fs)
+	}
+	directory := lspGitDirectory(identity)
+	if s.isDocumentGitDirectoryChecked(uri, directory) {
 		return
 	}
-	identity := config.FreezeFileIdentity(uriToPath(uri), s.fs)
-	directory := lspGitDirectory(identity)
 	if s.gitPolicy.CoversDirectory(directory) {
-		s.markDocumentGitPolicyChecked(uri)
+		s.markDocumentGitDirectoryChecked(uri, directory)
 		return
 	}
 	if _, failed := s.failedGitPolicyDirectories[directory]; failed {
-		s.markDocumentGitPolicyChecked(uri)
+		s.markDocumentGitDirectoryChecked(uri, directory)
 		return
 	}
 	if _, err := s.refreshConfig(ctx); err != nil {
@@ -145,34 +160,34 @@ func (s *Server) refreshUncoveredDocument(ctx context.Context, uri lsproto.Docum
 			s.failedGitPolicyDirectories = make(map[string]struct{})
 		}
 		s.failedGitPolicyDirectories[directory] = struct{}{}
-		s.markDocumentGitPolicyChecked(uri)
+		s.markDocumentGitDirectoryChecked(uri, directory)
 		log.Printf("[rslint] Failed to collect Git policy for %s: %v", uri, err)
 		return
 	}
 	if s.gitPolicy.CoversDirectory(directory) {
-		s.markDocumentGitPolicyChecked(uri)
+		s.markDocumentGitDirectoryChecked(uri, directory)
 	}
 }
 
-func (s *Server) isDocumentGitPolicyChecked(uri lsproto.DocumentUri) bool {
+func (s *Server) isDocumentGitDirectoryChecked(uri lsproto.DocumentUri, directory string) bool {
 	if s.coveredOpenURIsPolicy != s.gitPolicy {
 		clear(s.coveredOpenURIs)
 		s.coveredOpenURIsPolicy = s.gitPolicy
 		return false
 	}
-	_, checked := s.coveredOpenURIs[uri]
-	return checked
+	checkedDir, checked := s.coveredOpenURIs[uri]
+	return checked && checkedDir == directory
 }
 
-func (s *Server) markDocumentGitPolicyChecked(uri lsproto.DocumentUri) {
+func (s *Server) markDocumentGitDirectoryChecked(uri lsproto.DocumentUri, directory string) {
 	if s.coveredOpenURIsPolicy != s.gitPolicy {
 		clear(s.coveredOpenURIs)
 		s.coveredOpenURIsPolicy = s.gitPolicy
 	}
 	if s.coveredOpenURIs == nil {
-		s.coveredOpenURIs = make(map[lsproto.DocumentUri]struct{})
+		s.coveredOpenURIs = make(map[lsproto.DocumentUri]string)
 	}
-	s.coveredOpenURIs[uri] = struct{}{}
+	s.coveredOpenURIs[uri] = directory
 }
 
 // shouldForwardDidSave suppresses only saves that are known to describe an

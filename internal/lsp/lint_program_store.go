@@ -827,30 +827,47 @@ func (s *lintProgramStore) DidOpen(
 	content string,
 	existedOnDisk bool,
 ) []lsproto.DocumentUri {
+	affected, _ := s.didOpenWithIdentity(uri, content, existedOnDisk)
+	return affected
+}
+
+func (s *lintProgramStore) didOpenWithIdentity(
+	uri lsproto.DocumentUri,
+	content string,
+	existedOnDisk bool,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	if !isDiskDocumentURI(uri) {
-		return nil
+		return nil, nil
 	}
 	filePath := uriToPath(uri)
 	if _, ok := lspTryRootedFilePath(filePath); !ok {
 		// Non-disk buffers cannot enter configured disk projects.
-		return nil
+		return nil, nil
 	}
 	if !existedOnDisk {
 		s.Invalidate()
-		return nil
+		return nil, nil
 	}
-	return s.markContent(filePath, content, true)
+	return s.markContentWithIdentity(filePath, content, true)
 }
 
 func (s *lintProgramStore) DidChange(uri lsproto.DocumentUri, content string) []lsproto.DocumentUri {
+	affected, _ := s.didChangeWithIdentity(uri, content)
+	return affected
+}
+
+func (s *lintProgramStore) didChangeWithIdentity(
+	uri lsproto.DocumentUri,
+	content string,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	if !isDiskDocumentURI(uri) {
-		return nil
+		return nil, nil
 	}
 	filePath := uriToPath(uri)
 	if _, ok := lspTryRootedFilePath(filePath); !ok {
-		return nil
+		return nil, nil
 	}
-	return s.markContent(filePath, content, false)
+	return s.markContentWithIdentity(filePath, content, false)
 }
 
 func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programStoreUpdate {
@@ -1037,6 +1054,7 @@ type eventPathIdentity struct {
 	fileName          string
 	lexicalID         tspath.PathKey
 	canonicalResolved bool
+	identity          config.PathIdentity
 	canonicalPath     string
 	physicalID        tspath.PathKey
 }
@@ -1056,12 +1074,26 @@ func (id *eventPathIdentity) resolveCanonical() {
 	}
 	id.canonicalResolved = true
 	id.canonicalPath = id.fileName
+	id.identity = config.PathIdentity{
+		Path:                id.fileName,
+		CanonicalPath:       id.fileName,
+		CanonicalParentPath: tspath.GetDirectoryPath(id.fileName),
+	}
 	if id.fs != nil {
 		// An unsaved dependency can live beneath a directory alias even when
 		// its missing suffix cannot be resolved by disk Realpath.
-		id.canonicalPath = tspath.NormalizePath(config.FreezeFileIdentity(id.fileName, id.fs).CanonicalPath)
+		id.identity = config.FreezeFileIdentity(id.fileName, id.fs)
+		id.canonicalPath = tspath.NormalizePath(id.identity.CanonicalPath)
 	}
 	id.physicalID = lintProgramLexicalPathID(id.canonicalPath, id.fs)
+}
+
+func (id *eventPathIdentity) resolvedPathIdentity() *config.PathIdentity {
+	if !id.canonicalResolved {
+		return nil
+	}
+	identity := id.identity
+	return &identity
 }
 
 func (id *eventPathIdentity) canonical() string {
@@ -1250,7 +1282,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	fileName string,
 	content string,
 	opts contentUpdateOptions,
-) []lsproto.DocumentUri {
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
 	fsys := opts.fs
 	if fsys == nil {
@@ -1345,7 +1377,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	// Report ownership affected by this update without making the Program store
 	// responsible for diagnostic scheduling or publication. Unowned documents
 	// have no resident graph with which to establish dependency membership.
-	return s.ownersForKeys(changed)
+	return s.ownersForKeys(changed), id.resolvedPathIdentity()
 }
 
 func (s *lintProgramStore) markContent(
@@ -1353,10 +1385,19 @@ func (s *lintProgramStore) markContent(
 	content string,
 	invalidatePossibleNewSource bool,
 ) []lsproto.DocumentUri {
+	affected, _ := s.markContentWithIdentity(fileName, content, invalidatePossibleNewSource)
+	return affected
+}
+
+func (s *lintProgramStore) markContentWithIdentity(
+	fileName string,
+	content string,
+	invalidatePossibleNewSource bool,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
 	if !config.IsSupportedLintFile(fileName) || s.isObservedRootConfig(fileName) {
 		s.Invalidate()
-		return nil
+		return nil, nil
 	}
 	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
 		invalidatePossibleNewSource: invalidatePossibleNewSource,
@@ -1370,11 +1411,12 @@ func (s *lintProgramStore) markSavedContent(
 	content string,
 	fsys vfs.FS,
 ) []lsproto.DocumentUri {
-	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
+	affected, _ := s.applyContentUpdate(fileName, content, contentUpdateOptions{
 		includeUnchangedOwners: true,
 		ownerURI:               uri,
 		fs:                     fsys,
 	})
+	return affected
 }
 
 // sourceFileForContentUpdate resolves a document content event against one

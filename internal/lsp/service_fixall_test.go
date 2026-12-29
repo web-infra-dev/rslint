@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -821,13 +822,14 @@ func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiag
 	}
 }
 
-type fixAllReadCountingFS struct {
+type fixAllReadAndRealpathRecordingFS struct {
 	vfs.FS
-	mu    sync.Mutex
-	reads map[string]int
+	mu        sync.Mutex
+	reads     map[string]int
+	realpaths []string
 }
 
-func (f *fixAllReadCountingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+func (f *fixAllReadAndRealpathRecordingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	f.mu.Lock()
 	if f.reads == nil {
 		f.reads = make(map[string]int)
@@ -837,19 +839,56 @@ func (f *fixAllReadCountingFS) ReadFile(path tspath.RootedFilePath) (string, boo
 	return f.FS.ReadFile(path)
 }
 
-func (f *fixAllReadCountingFS) count(path string) int {
+func (f *fixAllReadAndRealpathRecordingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.mu.Lock()
+	f.realpaths = append(f.realpaths, tspath.NormalizePath(path.AsString()))
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func (f *fixAllReadAndRealpathRecordingFS) countRead(path string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.reads[tspath.NormalizePath(path)]
 }
 
-func (f *fixAllReadCountingFS) reset() {
+func (f *fixAllReadAndRealpathRecordingFS) countBase(base string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total := 0
+	for p, n := range f.reads {
+		if tspath.GetBaseFileName(p) == base {
+			total += n
+		}
+	}
+	return total
+}
+
+func (f *fixAllReadAndRealpathRecordingFS) realpathsUnder(dirs ...string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var matched []string
+	for _, p := range f.realpaths {
+		for _, dir := range dirs {
+			norm := tspath.NormalizePath(dir)
+			prefix := strings.TrimSuffix(norm, "/") + "/"
+			if strings.HasPrefix(p, prefix) || p == norm {
+				matched = append(matched, p)
+				break
+			}
+		}
+	}
+	return matched
+}
+
+func (f *fixAllReadAndRealpathRecordingFS) reset() {
 	f.mu.Lock()
 	clear(f.reads)
+	f.realpaths = nil
 	f.mu.Unlock()
 }
 
-func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(t *testing.T) {
+func TestHandleFixAllCodeActionReusesParseCacheAndReuseProgramSafely(t *testing.T) {
 	// Cascading multi-round autofix:
 	// Round 0: no-wrapper-object-types fixes `Number` -> `number`, no-var fixes `var` -> `let`
 	// Round 1: no-inferrable-types fixes `: number = 1` -> ` = 1`
@@ -865,7 +904,7 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 	if err := os.WriteFile(depPath, []byte(depCode), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	readFS := &fixAllReadCountingFS{FS: fixture.server.fs}
+	readFS := &fixAllReadAndRealpathRecordingFS{FS: fixture.server.fs}
 	server := fixture.server
 	server.outgoingQueue = make(chan *lsproto.Message, 16)
 	server.fs = readFS
@@ -889,7 +928,7 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		}},
 	})
 
-	// Warm the resident Program via normal diagnostics.
+	// Warm the resident Program and shared parseCache via normal diagnostics.
 	if err := server.pushDiagnostics(context.Background(), fixture.sourceURI); err != nil {
 		t.Fatalf("pushDiagnostics: %v", err)
 	}
@@ -905,28 +944,28 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		t.Fatal("expected resident source files for dep.ts and index.ts")
 	}
 
-	assertNoSpeculativeLeak := func(t *testing.T, label, speculativeText string) {
+	assertNoSpeculativeLeak := func(t *testing.T, label, filePath string, parseOpts ast.SourceFileParseOptions, speculativeText string) {
 		t.Helper()
 		probeFS := hostfs.NewOverlayVFS(server.fs, map[string]string{
-			fixture.sourcePath: speculativeText,
+			filePath: speculativeText,
 		})
 		probeHost := hostfs.WithReadThroughASTCache(
 			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(fixture.configPath), probeFS),
 			fixture.store.parseCache,
 			nil,
 		)
-		sf1 := probeHost.GetSourceFile(residentIndexSF.ParseOptions())
-		sf2 := probeHost.GetSourceFile(residentIndexSF.ParseOptions())
+		sf1 := probeHost.GetSourceFile(parseOpts)
+		sf2 := probeHost.GetSourceFile(parseOpts)
 		if sf1 == nil || sf2 == nil || sf1 == sf2 {
 			t.Fatalf("%s: speculative buffer leaked into shared parseCache", label)
 		}
-		// Meanwhile unmodified dep.ts must still hit shared parseCache.
+		// Unmodified dep.ts must still hit shared parseCache.
 		if gotDep := probeHost.GetSourceFile(residentDepSF.ParseOptions()); gotDep != residentDepSF {
 			t.Fatalf("%s: unmodified dep.ts lost its shared parseCache entry", label)
 		}
 	}
 
-	t.Run("clean resident Program reused on round 0 and ReuseProgram on cascading rounds", func(t *testing.T) {
+	t.Run("round 0 reads through parseCache and cascading rounds reuse Program via ReuseProgram", func(t *testing.T) {
 		readFS.reset()
 		resp, err := server.handleFixAllCodeAction(context.Background(), fixture.sourceURI)
 		if err != nil {
@@ -940,12 +979,14 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		if len(edits) != 1 || edits[0].NewText != wantFixed {
 			t.Fatalf("fixAll NewText = %q, want %q", edits[0].NewText, wantFixed)
 		}
-		// Unchanged sibling files and tsconfig.json must not be re-read from disk.
-		if got := readFS.count(fixture.configPath); got != 0 {
-			t.Fatalf("fixAll re-read tsconfig.json %d times, want 0", got)
+		// Round 0 reads tsconfig.json and dep.ts once against the live filesystem
+		// (so disk edits are always observed), while Round 1 and Round 2 reuse
+		// Round 0's Program via ReuseProgram without re-reading tsconfig.json or dep.ts.
+		if got := readFS.countRead(fixture.configPath); got != 1 {
+			t.Fatalf("fixAll read tsconfig.json %d times across 3 rounds, want 1", got)
 		}
-		if got := readFS.count(depPath); got != 0 {
-			t.Fatalf("fixAll re-read dep.ts %d times, want 0", got)
+		if got := readFS.countRead(depPath); got != 1 {
+			t.Fatalf("fixAll read dep.ts %d times across 3 rounds, want 1", got)
 		}
 		// Resident Program, borrowers, and open document must remain untouched.
 		if fixture.store.programs[key] != residentState || residentState.program != residentProg || residentState.borrowers != 0 {
@@ -954,61 +995,18 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		if server.documents[fixture.sourceURI] != initialCode {
 			t.Fatal("fixAll mutated server.documents")
 		}
-		assertNoSpeculativeLeak(t, "clean-resident", wantFixed)
-	})
-
-	t.Run("dirty-target resident Program derives round 0 via ReuseProgram without cold rebuild", func(t *testing.T) {
-		const editedCode = "import { helper } from './dep';\nexport function run() { var value: Number = 2; return value + helper; }\n"
-		const wantEditedFixed = "import { helper } from './dep';\nexport function run() { let value = 2; return value + helper; }\n"
-		if err := server.handleDidChange(context.Background(), makeDidChangeParams(fixture.sourceURI, 2, editedCode)); err != nil {
-			t.Fatalf("handleDidChange: %v", err)
-		}
-		if len(residentState.dirtyFiles) != 1 {
-			t.Fatalf("expected 1 dirty file on resident state, got %d", len(residentState.dirtyFiles))
-		}
-
-		readFS.reset()
-		resp, err := server.handleFixAllCodeAction(context.Background(), fixture.sourceURI)
-		if err != nil {
-			t.Fatalf("handleFixAllCodeAction (dirty): %v", err)
-		}
-		actions := resp.CommandOrCodeActionArray
-		if actions == nil || len(*actions) != 1 {
-			t.Fatalf("expected 1 fixAll action, got %+v", actions)
-		}
-		edits := (*(*actions)[0].CodeAction.Edit.Changes)[fixture.sourceURI]
-		if len(edits) != 1 || edits[0].NewText != wantEditedFixed {
-			t.Fatalf("fixAll (dirty) NewText = %q, want %q", edits[0].NewText, wantEditedFixed)
-		}
-		if got := readFS.count(fixture.configPath); got != 0 {
-			t.Fatalf("fixAll (dirty) re-read tsconfig.json %d times, want 0", got)
-		}
-		if got := readFS.count(depPath); got != 0 {
-			t.Fatalf("fixAll (dirty) re-read dep.ts %d times, want 0", got)
-		}
-		if residentState.program != residentProg || residentState.borrowers != 0 || len(residentState.dirtyFiles) != 1 {
-			t.Fatalf("fixAll (dirty) mutated resident Program state (borrowers=%d, dirty=%d)", residentState.borrowers, len(residentState.dirtyFiles))
-		}
-		assertNoSpeculativeLeak(t, "dirty-resident", editedCode)
-		assertNoSpeculativeLeak(t, "dirty-resident-fixed", wantEditedFixed)
+		assertNoSpeculativeLeak(t, "cascading-fix", fixture.sourcePath, residentIndexSF.ParseOptions(), wantFixed)
 	})
 
 	t.Run("fallback rebuild after import change reads through shared parseCache without polluting it", func(t *testing.T) {
-		// Adding a second import inside an autofix forces ReuseProgram to return
-		// reused=false and rebuild the Program; unchanged sibling dep.ts must still
-		// hit shared parseCache without leaking the speculative buffer.
 		otherDepPath := tspath.ResolvePath(tspath.GetDirectoryPath(fixture.sourcePath), "other.ts")
 		if err := os.WriteFile(otherDepPath, []byte("export const other = 7;\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// Reset document back to initialCode so resident state is clean again.
-		if err := server.handleDidChange(context.Background(), makeDidChangeParams(fixture.sourceURI, 3, initialCode)); err != nil {
-			t.Fatalf("handleDidChange reset: %v", err)
-		}
 		const withNewImport = "import { helper } from './dep';\nimport { other } from './other';\nexport let value = other;\nexport const used = helper;\n"
 		snapshot := server.documentLintSnapshot(fixture.sourceURI)
-		env := server.freezeSpeculativeLintEnvironment(fixture.sourceURI, snapshot.target)
-		gen0, rel0, err := acquireSpeculativeGeneration(context.Background(), initialCode, snapshot, env)
+		provider := server.newSpeculativeGenerationProvider(fixture.sourceURI, initialCode, snapshot)
+		gen0, rel0, err := acquireSpeculativeGeneration(context.Background(), initialCode, snapshot, provider.environment)
 		if err != nil {
 			t.Fatalf("round 0: %v", err)
 		}
@@ -1018,9 +1016,12 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		if len(gen0.Native.Programs) != 1 {
 			t.Fatalf("round 0 programs = %d, want 1", len(gen0.Native.Programs))
 		}
-		// Round 1 changes imports -> ReuseProgram declines -> fallback rebuild uses
-		// shared parseCache (reusing residentDepSF) without leaking withNewImport.
-		gen1, rel1, err := acquireSpeculativeGeneration(context.Background(), withNewImport, snapshot, env)
+		if gotDep := gen0.Native.Programs[0].GetSourceFile(depPath); gotDep != residentDepSF {
+			t.Fatal("round 0 did not reuse unmodified dep.ts AST from shared parseCache")
+		}
+		// Round 1 changes imports -> ReuseProgram declines -> fallback rebuild still
+		// reads unmodified dep.ts through shared parseCache without leaking withNewImport.
+		gen1, rel1, err := acquireSpeculativeGeneration(context.Background(), withNewImport, snapshot, provider.environment)
 		if err != nil {
 			t.Fatalf("round 1 (import change): %v", err)
 		}
@@ -1037,7 +1038,171 @@ func TestHandleFixAllCodeActionReusesResidentProgramAndDoesNotPolluteParseCache(
 		if gotOther := rebuiltProg.GetSourceFile(otherDepPath); gotOther == nil {
 			t.Fatal("fallback rebuild did not resolve newly added import ./other")
 		}
-		assertNoSpeculativeLeak(t, "import-change-fallback", withNewImport)
+		assertNoSpeculativeLeak(t, "import-change-fallback", fixture.sourcePath, residentIndexSF.ParseOptions(), withNewImport)
+	})
+
+	t.Run("closed dependency edited on disk before watcher event prevents stale type-aware autofix", func(t *testing.T) {
+		const (
+			indexSrc    = "import { value } from './dep';\nimport { keep } from './sibling';\nexport const out: string = value as string;\nexport const used = keep;\n"
+			depString   = "export const value: string = 'ok';\n"
+			depUnknown  = "export const value: unknown = 'ok';\n"
+			siblingCode = "export const keep = 1;\n"
+		)
+		depFixture := newLintProgramStoreFixture(t, indexSrc)
+		srcDir := tspath.GetDirectoryPath(depFixture.sourcePath)
+		closedDepPath := tspath.ResolvePath(srcDir, "dep.ts")
+		siblingPath := tspath.ResolvePath(srcDir, "sibling.ts")
+		if err := os.WriteFile(closedDepPath, []byte(depString), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(siblingPath, []byte(siblingCode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		srv := depFixture.server
+		srv.outgoingQueue = make(chan *lsproto.Message, 16)
+		srv.lintPrograms = depFixture.store
+		srv.initialized = true
+		srv.backgroundCtx = context.Background()
+		installJSConfigsForTest(srv, map[string]config.RslintConfig{
+			tspath.NormalizePath(srv.cwd): {{
+				Plugins: []string{"@typescript-eslint"},
+				LanguageOptions: &config.LanguageOptions{
+					ParserOptions: &config.ParserOptions{
+						Project: config.ProjectPaths{"./tsconfig.json"},
+					},
+				},
+				Rules: config.Rules{
+					"@typescript-eslint/no-unnecessary-type-assertion": "error",
+				},
+			}},
+		})
+
+		// Warm resident Program while closed dep.ts exports `value: string`.
+		if err := srv.pushDiagnostics(context.Background(), depFixture.sourceURI); err != nil {
+			t.Fatalf("pushDiagnostics: %v", err)
+		}
+		cfgKey := lintProgramLexicalPathID(depFixture.configPath, srv.fs)
+		resState := depFixture.store.programs[cfgKey]
+		if resState == nil || resState.program == nil {
+			t.Fatal("expected resident Program after pushDiagnostics")
+		}
+		residentSiblingSF := resState.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(siblingPath))
+		residentDepOrigSF := resState.program.GetSourceFile(tspath.RootedFilePathFromAbsolute(closedDepPath))
+		if residentSiblingSF == nil || residentDepOrigSF == nil {
+			t.Fatal("expected resident source files for sibling.ts and dep.ts")
+		}
+
+		// Sanity check: while dep.ts exports string, fixAll strips `as string`.
+		beforeResp, err := srv.handleFixAllCodeAction(context.Background(), depFixture.sourceURI)
+		if err != nil {
+			t.Fatalf("handleFixAllCodeAction (before disk edit): %v", err)
+		}
+		if beforeResp.CommandOrCodeActionArray == nil || len(*beforeResp.CommandOrCodeActionArray) != 1 {
+			t.Fatalf("expected 1 fixAll action while dep.ts exports string, got %+v", beforeResp.CommandOrCodeActionArray)
+		}
+
+		// Edit closed dep.ts on disk to `unknown` WITHOUT sending a watcher event.
+		if err := os.WriteFile(closedDepPath, []byte(depUnknown), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Round 0 must read dep.ts from the live filesystem so `value as string`
+		// is preserved (never introducing TS2322).
+		afterResp, err := srv.handleFixAllCodeAction(context.Background(), depFixture.sourceURI)
+		if err != nil {
+			t.Fatalf("handleFixAllCodeAction (after disk edit): %v", err)
+		}
+		if afterResp.CommandOrCodeActionArray == nil || len(*afterResp.CommandOrCodeActionArray) != 0 {
+			t.Fatalf("fixAll stripped required `as string` assertion after closed dep.ts changed to unknown: %+v", afterResp.CommandOrCodeActionArray)
+		}
+
+		// Verify unmodified sibling.ts still hits shared parseCache, and the
+		// edited dep.ts buffer did not leak into shared parseCache.
+		probeFS := hostfs.NewOverlayVFS(srv.fs, map[string]string{
+			closedDepPath: depUnknown,
+		})
+		probeHost := hostfs.WithReadThroughASTCache(
+			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(depFixture.configPath), probeFS),
+			depFixture.store.parseCache,
+			nil,
+		)
+		if gotSibling := probeHost.GetSourceFile(residentSiblingSF.ParseOptions()); gotSibling != residentSiblingSF {
+			t.Fatal("unmodified sibling.ts did not reuse shared parseCache")
+		}
+		miss1 := probeHost.GetSourceFile(residentDepOrigSF.ParseOptions())
+		miss2 := probeHost.GetSourceFile(residentDepOrigSF.ParseOptions())
+		if miss1 == nil || miss2 == nil || miss1 == miss2 {
+			t.Fatal("speculative read of edited dep.ts leaked into shared parseCache")
+		}
+	})
+
+	t.Run("unrelated resident project incurs zero Realpath calls during sibling fixAll", func(t *testing.T) {
+		f := newMultiProjectStoreFixture(t)
+		const fileBody = "export const a = 1;\n"
+		for i := range 50 {
+			f.writeFile(t, "pkg-a/src/file-"+strconv.Itoa(i)+".ts", fileBody)
+		}
+		cfgA := f.writeFile(t, "pkg-a/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		entryA := tspath.ResolvePath(f.root, "pkg-a/src/file-0.ts")
+		uriA := documentURIFromPath(entryA)
+		f.server.documents[uriA] = fileBody
+
+		const bBody = "export function run() { var x = 1; return x; }\n"
+		const bWant = "export function run() { let x = 1; return x; }\n"
+		cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+		entryB := f.writeFile(t, "pkg-b/src/index.ts", bBody)
+		uriB := documentURIFromPath(entryB)
+		f.server.documents[uriB] = bBody
+
+		recFS := &fixAllReadAndRealpathRecordingFS{FS: f.server.fs}
+		f.server.fs = recFS
+		f.server.lintPrograms = f.store
+		f.server.initialized = true
+		f.server.outgoingQueue = make(chan *lsproto.Message, 16)
+		f.server.gitPolicy = config.CollectGitPolicy(nil, f.root, recFS, nil, config.ResolveDirectoryIdentities([]string{f.root}, recFS))
+		installJSConfigsForTest(f.server, map[string]config.RslintConfig{
+			tspath.ResolvePath(f.root, "pkg-a"): {{
+				LanguageOptions: &config.LanguageOptions{
+					ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+				},
+				Rules: config.Rules{"no-var": "error"},
+			}},
+			tspath.ResolvePath(f.root, "pkg-b"): {{
+				LanguageOptions: &config.LanguageOptions{
+					ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./tsconfig.json"}},
+				},
+				Rules: config.Rules{"no-var": "error"},
+			}},
+		})
+
+		// Make both Project A (50 files) and Project B resident, then keep Project A
+		// resident in the store while closing its tab so only Project B is open.
+		f.load(t, cfgA, entryA)
+		f.load(t, cfgB, entryB)
+		delete(f.server.documents, uriA)
+		if len(f.store.programs) != 2 {
+			t.Fatalf("expected 2 resident Programs, got %d", len(f.store.programs))
+		}
+
+		pkgALex := tspath.ResolvePath(f.root, "pkg-a")
+		pkgACanon := tspath.NormalizePath(recFS.FS.Realpath(tspath.RootedPathFromAbsolute(pkgALex)).AsString())
+		recFS.reset()
+		resp, err := f.server.handleFixAllCodeAction(context.Background(), uriB)
+		if err != nil {
+			t.Fatalf("handleFixAllCodeAction (pkg-b): %v", err)
+		}
+		actions := resp.CommandOrCodeActionArray
+		if actions == nil || len(*actions) != 1 {
+			t.Fatalf("expected 1 fixAll action for pkg-b, got %+v", actions)
+		}
+		edits := (*(*actions)[0].CodeAction.Edit.Changes)[uriB]
+		if len(edits) != 1 || edits[0].NewText != bWant {
+			t.Fatalf("fixAll (pkg-b) NewText = %q, want %q", edits[0].NewText, bWant)
+		}
+		if pkgARealpaths := recFS.realpathsUnder(pkgALex, pkgACanon); len(pkgARealpaths) != 0 {
+			t.Fatalf("fixAll for pkg-b performed %d Realpath calls under unrelated pkg-a: %v", len(pkgARealpaths), pkgARealpaths)
+		}
 	})
 }
 
@@ -1061,12 +1226,16 @@ func TestHandleCodeAction_CachesSuppressionAndSkipsNonOverlappingByByteOffset(t 
 			if err := os.WriteFile(filePath, []byte(docText), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			countingFS := &statAndRealpathCountingFS{FS: bundled.WrapFS(osvfs.FS())}
+			// Bootstrap mode (s.gitPolicy == nil): uncached isDocumentCodeActionSuppressed
+			// would call selectDocumentConfig -> CollectGitPolicy and read .gitignore.
+			if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("ignored.ts\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			readFS := &fixAllReadAndRealpathRecordingFS{FS: bundled.WrapFS(osvfs.FS())}
 			s := newTestServer()
 			s.cwd = dir
-			s.fs = countingFS
+			s.fs = readFS
 			s.initialized = true
-			s.gitPolicy = config.CollectGitPolicy(nil, dir, countingFS, nil, config.ResolveDirectoryIdentities([]string{dir}, countingFS))
 			installJSConfigsForTest(s, map[string]config.RslintConfig{
 				dir: {{Rules: config.Rules{"no-var": "error"}}},
 			})
@@ -1133,7 +1302,8 @@ func TestHandleCodeAction_CachesSuppressionAndSkipsNonOverlappingByByteOffset(t 
 				return want
 			}
 
-			// First call warms the suppression cache.
+			// First call warms the suppression cache (reading .gitignore via bootstrap CollectGitPolicy).
+			readFS.reset()
 			firstRange := lsproto.Range{
 				Start: lsproto.Position{Line: 1, Character: 0},
 				End:   lsproto.Position{Line: 1, Character: 3},
@@ -1149,11 +1319,14 @@ func TestHandleCodeAction_CachesSuppressionAndSkipsNonOverlappingByByteOffset(t 
 			if resp.CommandOrCodeActionArray == nil || len(*resp.CommandOrCodeActionArray) == 0 {
 				t.Fatal("expected code actions for var a")
 			}
+			if got := readFS.countBase(".gitignore"); got == 0 {
+				t.Fatal("expected initial handleCodeAction to compute suppression and read .gitignore")
+			}
 
 			// Subsequent cursor moves across diverse ranges must hit the cached
-			// suppression state (0 Realpath/Stat) and match the exact oracle.
-			countingFS.realpathCalls.Store(0)
-			countingFS.statCalls.Store(0)
+			// suppression entry (skipping selectDocumentConfig / .gitignore reads)
+			// and match the exact oracle.
+			readFS.reset()
 			testRanges := []lsproto.Range{
 				{Start: lsproto.Position{Line: 0, Character: 0}, End: lsproto.Position{Line: 0, Character: 0}},
 				{Start: lsproto.Position{Line: 0, Character: 1}, End: lsproto.Position{Line: 0, Character: 1}},
@@ -1205,18 +1378,16 @@ func TestHandleCodeAction_CachesSuppressionAndSkipsNonOverlappingByByteOffset(t 
 					}
 				}
 			}
-			if got := countingFS.realpathCalls.Load(); got != 0 {
-				t.Fatalf("cached handleCodeAction called Realpath %d times, want 0", got)
-			}
-			if got := countingFS.statCalls.Load(); got != 0 {
-				t.Fatalf("cached handleCodeAction called Stat %d times, want 0", got)
+			if got := readFS.countBase(".gitignore"); got != 0 {
+				t.Fatalf("cached handleCodeAction re-read .gitignore %d times, want 0", got)
 			}
 
-			// Invalidating config generation (e.g. watched-file change) must clear cache.
+			// Invalidating config generation (e.g. watched-file change) must clear cache
+			// so selectDocumentConfig re-runs and reads .gitignore again.
 			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{}); err != nil {
 				t.Fatalf("handleDidChangeWatchedFiles: %v", err)
 			}
-			countingFS.realpathCalls.Store(0)
+			readFS.reset()
 			if _, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
 				TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
 				Range:        firstRange,
@@ -1224,7 +1395,7 @@ func TestHandleCodeAction_CachesSuppressionAndSkipsNonOverlappingByByteOffset(t 
 			}); err != nil {
 				t.Fatalf("handleCodeAction after watch: %v", err)
 			}
-			if countingFS.realpathCalls.Load() == 0 {
+			if got := readFS.countBase(".gitignore"); got == 0 {
 				t.Fatal("expected handleCodeAction to recompute suppression after watched-file change")
 			}
 		})
