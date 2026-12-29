@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"maps"
 	"runtime"
 	"sync"
 
@@ -127,6 +128,8 @@ func (s *Session) discoverServiceProjects(
 	return nil
 }
 
+const maxSpeculativeRefDepth = 8
+
 // preParseServiceConfigs concurrently parses candidate tsconfig/jsconfig files
 // in deterministic phases before sequential Find runs:
 //   - nearest: each target's nearest existing ancestor config (never shadowed,
@@ -136,8 +139,10 @@ func (s *Session) discoverServiceProjects(
 //     disableSolutionSearching), plus predicted first-level project references
 //     (respecting disableReferencedProjectLoad and
 //     disableSourceOfProjectReferenceRedirect).
-//   - nestedRefs: predicted sub-references for pure nested solution configs
-//     discovered in directRefs, filtered to targets unresolved after directRefs.
+//   - nestedRefs (depth 2..maxSpeculativeRefDepth): general depth-bounded BFS
+//     over any referenced config declaring project references (including
+//     solutions that also list files such as env.d.ts), filtered to targets
+//     still unresolved by definitive direct owners and guarded against cycles.
 //
 // Speculative directory and reference probes bypass dependency/input tracking
 // and authoritative discovery caches, and speculative parses isolate
@@ -298,11 +303,37 @@ func (s *Session) preParseServiceConfigs(
 		}
 	}
 
-	type parentDirectRefs struct {
+	type refExpansionGroup struct {
 		targets []int
 		refs    []string
+		visited map[tspath.PathKey]struct{}
 	}
-	var parentGroups []parentDirectRefs
+	addVisited := func(visited map[tspath.PathKey]struct{}, refStr string, parsed *tsoptions.ParsedCommandLine) {
+		visited[hostfs.PathKey(refStr, "", cs)] = struct{}{}
+		if cfgName := parsed.ConfigName().AsString(); cfgName != "" {
+			visited[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)] = struct{}{}
+		}
+	}
+	isVisited := func(visited map[tspath.PathKey]struct{}, refStr string, parsed *tsoptions.ParsedCommandLine) bool {
+		if _, ok := visited[hostfs.PathKey(refStr, "", cs)]; ok {
+			return true
+		}
+		if cfgName := parsed.ConfigName().AsString(); cfgName != "" {
+			if _, ok := visited[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Track the furthest reference index already expanded per exact solution
+	// config spelling (separate from per-group cycle detection) so shared
+	// project references reached by multiple groups or waves expand any
+	// additional [prevMax+1..maxPos] references in parallel without re-probing
+	// already-covered prefixes or dropping case-distinct spellings.
+	expandedMaxIdx := make(map[string]int)
+
+	var frontier []refExpansionGroup
 	for _, cfgPath := range refOwnersOrder {
 		parsed := preParsed[cfgPath].parsed
 		rawRefs := parsed.ResolvedProjectReferencePaths()
@@ -317,94 +348,182 @@ func (s *Session) preParseServiceConfigs(
 		if maxPos < 0 {
 			continue
 		}
+		prevMax := -1
+		if v, ok := expandedMaxIdx[cfgPath]; ok {
+			prevMax = v
+		}
+		if maxPos > prevMax {
+			expandedMaxIdx[cfgPath] = maxPos
+		}
+		groupVisited := make(map[tspath.PathKey]struct{}, 2)
+		addVisited(groupVisited, cfgPath, parsed)
 		groupRefs := make([]string, 0, maxPos+1)
+		groupSeen := make(map[string]struct{}, maxPos+1)
 		for j := 0; j <= maxPos; j++ {
 			refPath := rawRefs[j]
 			refStr := refPath.AsString()
+			if _, dup := groupSeen[refStr]; dup {
+				continue
+			}
 			if _, parsed := preParsed[refStr]; parsed {
+				groupSeen[refStr] = struct{}{}
 				groupRefs = append(groupRefs, refStr)
 				continue
 			}
 			if _, seen := queuedDirect[refStr]; seen {
+				groupSeen[refStr] = struct{}{}
 				groupRefs = append(groupRefs, refStr)
+				continue
+			}
+			if j <= prevMax {
 				continue
 			}
 			if !probeFS.FileExists(refPath) {
 				continue
 			}
 			queueDirect(refStr, true)
+			groupSeen[refStr] = struct{}{}
 			groupRefs = append(groupRefs, refStr)
 		}
 		if len(groupRefs) > 0 {
-			parentGroups = append(parentGroups, parentDirectRefs{
+			frontier = append(frontier, refExpansionGroup{
 				targets: needed,
 				refs:    groupRefs,
+				visited: groupVisited,
 			})
 		}
 	}
 	parseBatch(directBatch)
-	if len(parentGroups) == 0 {
-		return preParsed
-	}
 
-	// Phase 3 (nestedRefs): expand pure nested solution configs parsed in
-	// directRefs, filtering to targets not already owned by first-level
-	// non-solution configs and matching only sub-ref directories directly.
-	var nestedBatch []serviceParseTask
-	queuedNested := make(map[string]struct{})
-	for _, group := range parentGroups {
-		var nestedSolutions []*tsoptions.ParsedCommandLine
-		var directOwners []*tsoptions.ParsedCommandLine
-		for _, refStr := range group.refs {
-			res, ok := preParsed[refStr]
-			if !ok || res.err != nil || res.parsed == nil {
-				continue
+	// Depth-bounded BFS expansion (depth 2..maxSpeculativeRefDepth): expand any
+	// referenced config declaring project references (even if it also includes
+	// direct files such as env.d.ts), filtering out targets definitively owned
+	// by direct configs at the current wave and guarding against cycles.
+	for depth := 2; depth <= maxSpeculativeRefDepth && len(frontier) > 0; depth++ {
+		var waveBatch []serviceParseTask
+		queuedWave := make(map[string]struct{})
+		var nextFrontier []refExpansionGroup
+
+		for _, group := range frontier {
+			type candidateSolution struct {
+				refStr string
+				parsed *tsoptions.ParsedCommandLine
 			}
-			if len(res.parsed.FileNames()) == 0 && len(res.parsed.ProjectReferences()) > 0 {
-				if opts := res.parsed.CompilerOptions(); opts == nil || !opts.DisableReferencedProjectLoad.IsTrue() {
-					nestedSolutions = append(nestedSolutions, res.parsed)
+			var candidateSolutions []candidateSolution
+			var candidateParsed []*tsoptions.ParsedCommandLine
+			var directOwners []*tsoptions.ParsedCommandLine
+			seenInGroup := make(map[tspath.PathKey]struct{})
+
+			for _, refStr := range group.refs {
+				res, ok := preParsed[refStr]
+				if !ok || res.err != nil || res.parsed == nil {
+					continue
 				}
-				continue
-			}
-			if len(res.parsed.FileNames()) > 0 {
 				opts := res.parsed.CompilerOptions()
-				if len(res.parsed.ProjectReferences()) == 0 || (opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue()) {
+				hasRefs := len(res.parsed.ProjectReferences()) > 0
+				if len(res.parsed.FileNames()) > 0 && (!hasRefs || (opts != nil && opts.DisableSourceOfProjectReferenceRedirect.IsTrue())) {
 					directOwners = append(directOwners, res.parsed)
 				}
+				if hasRefs && (opts == nil || !opts.DisableReferencedProjectLoad.IsTrue()) {
+					if isVisited(group.visited, refStr, res.parsed) {
+						continue
+					}
+					refKey := hostfs.PathKey(refStr, "", cs)
+					if _, dup := seenInGroup[refKey]; dup {
+						continue
+					}
+					seenInGroup[refKey] = struct{}{}
+					if cfgName := res.parsed.ConfigName().AsString(); cfgName != "" {
+						cfgKey := hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)
+						if cfgKey != refKey {
+							if _, dup := seenInGroup[cfgKey]; dup {
+								continue
+							}
+							seenInGroup[cfgKey] = struct{}{}
+						}
+					}
+					candidateSolutions = append(candidateSolutions, candidateSolution{
+						refStr: refStr,
+						parsed: res.parsed,
+					})
+					candidateParsed = append(candidateParsed, res.parsed)
+				}
 			}
-		}
-		if len(nestedSolutions) == 0 {
-			continue
-		}
-		unresolved := filterUnresolvedTargets(group.targets, serviceTargets, directOwners)
-		if len(unresolved) <= 1 {
-			continue
-		}
-		nestedMaxPos := predictNestedSolutionMaxPositions(nestedSolutions, serviceTargets, unresolved, cs)
-		for solIdx, sol := range nestedSolutions {
-			maxPos := nestedMaxPos[solIdx]
-			if maxPos < 0 {
+			if len(candidateSolutions) == 0 {
 				continue
 			}
-			rawRefs := sol.ResolvedProjectReferencePaths()
-			for j := 0; j <= maxPos; j++ {
-				refPath := rawRefs[j]
-				refStr := refPath.AsString()
-				if _, parsed := preParsed[refStr]; parsed {
+			unresolved := filterUnresolvedTargets(group.targets, serviceTargets, directOwners)
+			if len(unresolved) <= 1 {
+				continue
+			}
+			nestedMaxPos := predictNestedSolutionMaxPositions(candidateParsed, serviceTargets, unresolved, cs)
+			var nextGroupRefs []string
+			nextGroupSeen := make(map[string]struct{})
+			var nextVisited map[tspath.PathKey]struct{}
+			for solIdx, sol := range candidateSolutions {
+				maxPos := nestedMaxPos[solIdx]
+				if maxPos < 0 {
 					continue
 				}
-				if _, seen := queuedNested[refStr]; seen {
+				if nextVisited == nil {
+					nextVisited = maps.Clone(group.visited)
+					if nextVisited == nil {
+						nextVisited = make(map[tspath.PathKey]struct{}, len(candidateSolutions)*2)
+					}
+				}
+				if isVisited(nextVisited, sol.refStr, sol.parsed) {
 					continue
 				}
-				if !probeFS.FileExists(refPath) {
-					continue
+				addVisited(nextVisited, sol.refStr, sol.parsed)
+				prevMax := -1
+				if v, ok := expandedMaxIdx[sol.refStr]; ok {
+					prevMax = v
 				}
-				queuedNested[refStr] = struct{}{}
-				nestedBatch = append(nestedBatch, serviceParseTask{path: refStr, speculative: true})
+				if maxPos > prevMax {
+					expandedMaxIdx[sol.refStr] = maxPos
+				}
+				rawRefs := sol.parsed.ResolvedProjectReferencePaths()
+				for j := 0; j <= maxPos; j++ {
+					refPath := rawRefs[j]
+					refStr := refPath.AsString()
+					if _, dup := nextGroupSeen[refStr]; dup {
+						continue
+					}
+					if _, parsed := preParsed[refStr]; parsed {
+						nextGroupSeen[refStr] = struct{}{}
+						nextGroupRefs = append(nextGroupRefs, refStr)
+						continue
+					}
+					if _, seen := queuedWave[refStr]; seen {
+						nextGroupSeen[refStr] = struct{}{}
+						nextGroupRefs = append(nextGroupRefs, refStr)
+						continue
+					}
+					if j <= prevMax {
+						continue
+					}
+					if !probeFS.FileExists(refPath) {
+						continue
+					}
+					queuedWave[refStr] = struct{}{}
+					waveBatch = append(waveBatch, serviceParseTask{path: refStr, speculative: true})
+					nextGroupSeen[refStr] = struct{}{}
+					nextGroupRefs = append(nextGroupRefs, refStr)
+				}
+			}
+			if len(nextGroupRefs) > 0 {
+				nextFrontier = append(nextFrontier, refExpansionGroup{
+					targets: unresolved,
+					refs:    nextGroupRefs,
+					visited: nextVisited,
+				})
 			}
 		}
+		if len(waveBatch) > 0 {
+			parseBatch(waveBatch)
+		}
+		frontier = nextFrontier
 	}
-	parseBatch(nestedBatch)
 	return preParsed
 }
 
@@ -461,15 +580,17 @@ func filterUnresolvedTargets(
 // that any target in targetIndexes may need to scan. Building a map from each
 // reference's directory to its last index and walking each distinct target
 // directory upward runs in O(refs + distinctTargetDirs * depth) without
-// O(targets * refs) path-component splitting. Targets outside all reference
-// directories fall back to scanning all references.
+// O(targets * refs) path-component splitting. When any target sits outside
+// every referenced package directory, speculative scanning is bounded by the
+// number of distinct targets (the upper bound on distinct owning projects)
+// rather than blindly parsing the entire solution.
 func maxPredictedRefPosition(
 	rawRefs []tspath.RootedFilePath,
 	serviceTargets []serviceTargetEntry,
 	targetIndexes []int,
 	cs tspath.CaseSensitivity,
 ) int {
-	if len(rawRefs) == 0 || len(targetIndexes) == 0 {
+	if len(rawRefs) == 0 || len(targetIndexes) <= 1 {
 		return -1
 	}
 	lastRefIdx := len(rawRefs) - 1
@@ -479,10 +600,18 @@ func maxPredictedRefPosition(
 		refDirLastPos[hostfs.PathKey(dir, "", cs)] = pos
 	}
 
+	seenFiles := make(map[tspath.PathKey]struct{}, len(targetIndexes))
 	checkedDirs := make(map[string]struct{})
-	maxPos := -1
+	matchedMaxPos := -1
+	hasUnmatched := false
 	for _, targetIdx := range targetIndexes {
-		targetDir := tspath.GetDirectoryPath(serviceTargets[targetIdx].normPath)
+		entry := &serviceTargets[targetIdx]
+		if _, dup := seenFiles[entry.fileKey]; dup {
+			continue
+		}
+		seenFiles[entry.fileKey] = struct{}{}
+
+		targetDir := tspath.GetDirectoryPath(entry.normPath)
 		if _, seen := checkedDirs[targetDir]; seen {
 			continue
 		}
@@ -501,16 +630,21 @@ func maxPredictedRefPosition(
 			cur = parent
 		}
 		if bestPos < 0 {
-			return lastRefIdx
+			hasUnmatched = true
+			continue
 		}
-		if bestPos > maxPos {
-			maxPos = bestPos
-			if maxPos == lastRefIdx {
-				return lastRefIdx
-			}
+		if bestPos > matchedMaxPos {
+			matchedMaxPos = bestPos
 		}
 	}
-	return maxPos
+	if len(seenFiles) <= 1 {
+		return -1
+	}
+	if hasUnmatched {
+		unmatchedMax := len(seenFiles) - 1
+		return min(lastRefIdx, max(matchedMaxPos, unmatchedMax))
+	}
+	return matchedMaxPos
 }
 
 type nestedRefDirMatch struct {

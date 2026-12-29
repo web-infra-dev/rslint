@@ -3076,3 +3076,218 @@ func goroutineID() int {
 	}
 	return id
 }
+
+type multiConfigConcurrencyFS struct {
+	vfs.FS
+	watched map[string]struct{}
+	release chan struct{}
+	once    sync.Once
+
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (f *multiConfigConcurrencyFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if _, ok := f.watched[tspath.NormalizePath(path.AsString())]; !ok {
+		return f.FS.GetAccessibleEntries(path)
+	}
+	f.mu.Lock()
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	if f.active == len(f.watched) {
+		f.once.Do(func() { close(f.release) })
+	}
+	f.mu.Unlock()
+
+	select {
+	case <-f.release:
+	case <-time.After(2 * time.Second):
+	}
+	entries := f.FS.GetAccessibleEntries(path)
+
+	f.mu.Lock()
+	f.active--
+	f.mu.Unlock()
+	return entries
+}
+
+func TestDiscoverLintTargetsMultiConfig_ParallelSharedPoolDeterminism(t *testing.T) {
+	files := map[string]string{
+		".git":                   "",
+		".gitignore":             "ignored-by-git/\n",
+		"root/index.ts":          "export const root = 1;\n",
+		"root/README.md":         "# ignored non-lint file\n",
+		"ignored-by-git/skip.ts": "export const skip = 0;\n",
+	}
+	const numPackages = 8
+	for i := range numPackages {
+		pkg := "packages/pkg-" + strconvI(i)
+		files[pkg+"/src/a.ts"] = "export const a = 1;\n"
+		files[pkg+"/src/nested/b.tsx"] = "export const b = 2;\n"
+		files[pkg+"/src/nested/meta.json"] = "{}\n"
+		files[pkg+"/dist/drop.ts"] = "export const drop = 3;\n"
+		files[pkg+"/node_modules/dep/index.ts"] = "export const dep = 4;\n"
+	}
+	root := setupDiscoveryContentFixture(t, files)
+
+	configMap := map[string]rslintconfig.RslintConfig{
+		root: {
+			{Ignores: []string{"**/dist/**"}},
+			{Files: []string{"**/*.ts", "**/*.tsx"}, Rules: rslintconfig.Rules{"no-debugger": "error"}},
+		},
+	}
+	allowDirs := []string{root}
+	watched := make(map[string]struct{}, 2)
+	for i := range numPackages {
+		pkgDir := tspath.ResolvePath(root, "packages/pkg-"+strconvI(i))
+		configMap[pkgDir] = rslintconfig.RslintConfig{
+			{Ignores: []string{"dist/**"}},
+			{Files: []string{"src/**/*.ts", "src/**/*.tsx"}, Rules: rslintconfig.Rules{"no-console": "warn"}},
+		}
+		if i < 2 {
+			// Include overlapping child roots to exercise multi-root dedup determinism.
+			allowDirs = append(allowDirs, tspath.ResolvePath(pkgDir, "src"))
+			watched[pkgDir] = struct{}{}
+		}
+	}
+
+	explicit := []string{tspath.ResolvePath(root, "packages/pkg-0/src/a.ts")}
+	serial := discoverLintTargetsMultiConfig(configMap, nil, osvfs.FS(), explicit, allowDirs, true)
+	assert.Equal(t, len(serial), 1+numPackages*2)
+
+	// Verify shared walkPool walks distinct config roots concurrently.
+	probeFS := &multiConfigConcurrencyFS{
+		FS:      osvfs.FS(),
+		watched: watched,
+		release: make(chan struct{}),
+	}
+	concurrent := discoverLintTargetsMultiConfig(configMap, nil, probeFS, explicit, allowDirs, false)
+	assert.DeepEqual(t, concurrent, serial, cmpopts.IgnoreFields(File{}, "match"))
+	probeFS.mu.Lock()
+	peak := probeFS.maxActive
+	probeFS.mu.Unlock()
+	if peak < 2 {
+		t.Fatalf("shared multi-config walkPool peak concurrency across configs = %d, want >= 2", peak)
+	}
+
+	// Verify repeated parallel runs match serial output deterministically.
+	for attempt := range 8 {
+		got := discoverLintTargetsMultiConfig(configMap, nil, osvfs.FS(), explicit, allowDirs, false)
+		assert.DeepEqual(t, got, serial, cmpopts.IgnoreFields(File{}, "match"))
+		for j := 1; j < len(got); j++ {
+			if got[j-1].Path >= got[j].Path {
+				t.Fatalf("attempt %d not strictly sorted at %d: %q >= %q", attempt, j, got[j-1].Path, got[j].Path)
+			}
+		}
+	}
+}
+
+func TestDiscoverLintTargets_LiteralBackslashExcludedEntryNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("literal backslash filenames are not valid on Windows")
+	}
+
+	root := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.NormalizePath(t.TempDir()))).AsString()
+	writeFile := func(dir, name, content string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %q: %v", dir, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %q/%q: %v", dir, name, err)
+		}
+	}
+
+	// Create real excluded files alongside literal backslash-named files whose
+	// normalized combined paths collide with those excluded paths.
+	srcDir := filepath.Join(root, "src")
+	writeFile(srcDir, "keep.ts", "export const rootKeep = 1;\n")
+	writeFile(filepath.Join(srcDir, "node_modules"), "dependency.ts", "export const realDep = 1;\n")
+	writeFile(srcDir, `node_modules\dependency.ts`, "export const fakeDep = 2;\n")
+	writeFile(filepath.Join(srcDir, ".git"), "hook.ts", "export const realHook = 1;\n")
+	writeFile(srcDir, `.git\hook.ts`, "export const fakeHook = 2;\n")
+
+	pkgDir := filepath.Join(root, "packages", "app")
+	pkgSrcDir := filepath.Join(pkgDir, "src")
+	writeFile(pkgSrcDir, "keep.ts", "export const pkgKeep = 1;\n")
+	writeFile(filepath.Join(pkgSrcDir, "node_modules"), "dependency.ts", "export const realPkgDep = 1;\n")
+	writeFile(pkgSrcDir, `node_modules\dependency.ts`, "export const fakePkgDep = 2;\n")
+	writeFile(filepath.Join(pkgSrcDir, ".git"), "hook.ts", "export const realPkgHook = 1;\n")
+	writeFile(pkgSrcDir, `.git\hook.ts`, "export const fakePkgHook = 2;\n")
+
+	normRoot := tspath.NormalizePath(root)
+	normPkgDir := tspath.NormalizePath(pkgDir)
+	wantFiles := []string{
+		tspath.ResolvePath(normRoot, "packages/app/src/keep.ts"),
+		tspath.ResolvePath(normRoot, "src/keep.ts"),
+	}
+	sort.Strings(wantFiles)
+
+	singleConfig := rslintconfig.RslintConfig{
+		{Files: []string{"**/*.ts"}, Rules: rslintconfig.Rules{"no-debugger": "error"}},
+	}
+	for _, singleThreaded := range []bool{true, false} {
+		got := discoverLintFiles(singleConfig, normRoot, osvfs.FS(), nil, nil, singleThreaded)
+		assert.DeepEqual(t, got, wantFiles)
+	}
+
+	configMap := map[string]rslintconfig.RslintConfig{
+		normRoot:   singleConfig,
+		normPkgDir: singleConfig,
+	}
+	for _, singleThreaded := range []bool{true, false} {
+		got := discoverLintFilesMultiConfig(configMap, osvfs.FS(), nil, []string{normRoot}, singleThreaded)
+		assert.DeepEqual(t, got, wantFiles)
+	}
+}
+
+func TestDiscoverLintTargets_LiteralBackslashParentTraversalDoesNotEscapeRequestedDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("literal backslash filenames are not valid on Windows")
+	}
+
+	root := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.NormalizePath(t.TempDir()))).AsString()
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir %q: %v", srcDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "outside.ts"), []byte("export const outside = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write outside.ts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.ts"), []byte("export const keep = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write src/keep.ts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, `..\outside.ts`), []byte("export const escape = 2;\n"), 0o644); err != nil {
+		t.Fatalf("write src/..\\outside.ts: %v", err)
+	}
+
+	normRoot := tspath.NormalizePath(root)
+	normSrc := tspath.ResolvePath(normRoot, "src")
+	wantFiles := []string{tspath.ResolvePath(normRoot, "src/keep.ts")}
+	config := rslintconfig.RslintConfig{
+		{Files: []string{"**/*.ts"}, Rules: rslintconfig.Rules{"no-debugger": "error"}},
+	}
+
+	for _, singleThreaded := range []bool{true, false} {
+		directories := rslintconfig.ResolveDirectoryIdentities([]string{normSrc}, osvfs.FS())
+		plan, err := Resolve(withTestGitPolicy(Request{
+			Config:          config,
+			ConfigDirectory: normRoot,
+			ScanRoot:        normRoot,
+			FS:              osvfs.FS(),
+			Directories:     directories,
+			SingleThreaded:  singleThreaded,
+		}))
+		if err != nil {
+			t.Fatalf("singleThreaded=%v Resolve: %v", singleThreaded, err)
+		}
+		got := make([]string, len(plan.Files))
+		for i, file := range plan.Files {
+			got[i] = file.Path
+		}
+		assert.DeepEqual(t, got, wantFiles)
+	}
+}

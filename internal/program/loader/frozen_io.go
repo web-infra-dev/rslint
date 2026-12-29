@@ -262,6 +262,10 @@ func (f *frozenIdentityFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestPro
 	return f != nil && probe.Has(f.FS)
 }
 
+func (f *frozenIdentityFS) HasVirtualOverlayEntries() bool {
+	return f != nil && hostfs.HasVirtualOverlayEntries(f.FS)
+}
+
 func (f *frozenIdentityFS) NextSourceFS() vfs.FS {
 	view := *f
 	view.FS = hostfs.NextSourceFS(f.FS)
@@ -294,6 +298,13 @@ func (f *frozenIdentityFS) GetAccessibleEntries(path tspath.RootedDirectoryPath)
 
 func (f *frozenIdentityFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
+}
+
+func (f *frozenIdentityFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+	if f == nil {
+		return hostfs.AccessibleDirectoryEntries{}, false
+	}
+	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
 }
 
 func (f *frozenIdentityFS) Stat(path tspath.RootedPath) vfs.FileInfo {
@@ -674,6 +685,10 @@ func (f *frozenFileSystem) HasOverlayPackageJSON(probe hostfs.OverlayManifestPro
 	return f != nil && probe.Has(f.FS)
 }
 
+func (f *frozenFileSystem) HasVirtualOverlayEntries() bool {
+	return f != nil && hostfs.HasVirtualOverlayEntries(f.FS)
+}
+
 func (f *frozenFileSystem) NextSourceFS() vfs.FS {
 	view := *f
 	view.FS = hostfs.NextSourceFS(f.FS)
@@ -706,6 +721,13 @@ func (f *frozenFileSystem) GetAccessibleEntries(path tspath.RootedDirectoryPath)
 
 func (f *frozenFileSystem) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
+}
+
+func (f *frozenFileSystem) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+	if f == nil {
+		return hostfs.AccessibleDirectoryEntries{}, false
+	}
+	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
 }
 
 func (f *frozenFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {

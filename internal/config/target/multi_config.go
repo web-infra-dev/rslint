@@ -96,9 +96,16 @@ func discoverLintTargetsMultiConfigWithPreparedFiles(
 		filesSpecifiedByConfig[configDir] = true
 	}
 
-	seen := make(map[tspath.PathKey]struct{})
-	var allTargets []File
+	useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
+	var explicitTargets []File
+	var allJobs []lintWalkJob
+	rootOrder := 0
+
 	for _, configDir := range configDirs {
+		cfg, ok := configMap[configDir]
+		if !ok {
+			continue
+		}
 		var configAllowFiles []*explicitLintTarget
 		if filesSpecifiedByConfig[configDir] {
 			configAllowFiles = filesByConfig[configDir]
@@ -121,85 +128,63 @@ func discoverLintTargetsMultiConfigWithPreparedFiles(
 		if scopes[configDir].ExplicitOnly {
 			configAllowDirs = []rslintconfig.DirectoryIdentity{}
 		}
-		targets := discoverLintTargetsForConfigInMap(
-			configMap,
-			automaticOwnerIndex,
-			assignedExplicitOwners,
-			configDir,
-			fsys,
-			configAllowFiles,
-			configAllowDirs,
-			singleThreaded,
-			pathSpaces,
-			gitPolicy,
-		)
-		for _, target := range targets {
-			pathID := hostfs.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
-			if _, exists := seen[pathID]; !exists {
-				seen[pathID] = struct{}{}
-				allTargets = append(allTargets, target)
+
+		normalizedConfigDir := tspath.NormalizePath(configDir)
+		targetMatcher := mustTargetMatcher(cfg, normalizedConfigDir, fsys, pathSpaces, gitPolicy)
+		allowFileSet := buildAllowFileSet(configAllowFiles)
+		if allowFileSet != nil {
+			for _, target := range collectExplicitTargets(configAllowFiles, normalizedConfigDir, normalizedConfigDir, useCaseSensitive, targetMatcher) {
+				targetID := hostfs.PathKey(target.Path, "", tspath.CaseSensitive)
+				if assignedOwner, assigned := assignedExplicitOwners[targetID]; assigned {
+					if assignedOwner == configDir {
+						target.ConfigDirectory = configDir
+						explicitTargets = append(explicitTargets, target)
+					}
+					continue
+				}
+				ownerDir, _ := automaticOwnerIndex.Resolve(target.Identity())
+				if ownerDir == configDir {
+					target.ConfigDirectory = configDir
+					explicitTargets = append(explicitTargets, target)
+				}
+			}
+			if configAllowDirs == nil {
+				continue
 			}
 		}
-	}
-	sort.Slice(allTargets, func(i, j int) bool {
-		return allTargets[i].Path < allTargets[j].Path
-	})
-	return allTargets
-}
-
-func discoverLintTargetsForConfigInMap(
-	configMap map[string]rslintconfig.RslintConfig,
-	ownerIndex *OwnerIndex,
-	assignedExplicitOwners map[tspath.PathKey]string,
-	configDir string,
-	fsys vfs.FS,
-	explicitFiles []*explicitLintTarget,
-	allowDirs []rslintconfig.DirectoryIdentity,
-	singleThreaded bool,
-	pathSpaces *rslintconfig.PathSpaceSnapshot,
-	gitPolicy *rslintconfig.GitPolicy,
-) []File {
-	cfg, ok := configMap[configDir]
-	if !ok {
-		return nil
-	}
-
-	stopDirs := ownerIndex.ChildOwnerDirectories(configDir)
-	var targets []File
-	visit := func(directories []rslintconfig.DirectoryIdentity) {
-		targets = append(targets, discoverLintTargetsWithinRoot(
-			cfg, configDir, configDir, fsys, explicitFiles, directories,
-			stopDirs, singleThreaded, pathSpaces, gitPolicy,
-		)...)
-	}
-	// Keep each input's Git entry independent while retaining the owner's
-	// existing walk clipping and lexical projections.
-	if len(allowDirs) > 1 {
-		for _, directory := range allowDirs {
-			visit([]rslintconfig.DirectoryIdentity{directory})
-		}
-	} else {
-		visit(allowDirs)
-	}
-	if len(targets) == 0 {
-		return targets
-	}
-
-	ownedTargets := make([]File, 0, len(targets))
-	for _, target := range targets {
-		targetID := hostfs.PathKey(tspath.NormalizePath(target.Path), "", tspath.CaseSensitive)
-		if assignedOwner, assigned := assignedExplicitOwners[targetID]; assigned {
-			if assignedOwner == configDir {
-				target.ConfigDirectory = configDir
-				ownedTargets = append(ownedTargets, target)
-			}
+		if configAllowDirs != nil && len(configAllowDirs) == 0 {
 			continue
 		}
-		ownerDir, _ := ownerIndex.Resolve(target.Identity())
-		if ownerDir == configDir {
-			target.ConfigDirectory = configDir
-			ownedTargets = append(ownedTargets, target)
+
+		stopDirs := automaticOwnerIndex.ChildOwnerDirectories(configDir)
+		enqueueDirs := func(dirs []rslintconfig.DirectoryIdentity) {
+			jobs := prepareLintWalkRoot(
+				rootOrder,
+				configDir,
+				normalizedConfigDir,
+				fsys,
+				targetMatcher,
+				allowFileSet,
+				dirs,
+				stopDirs,
+				useCaseSensitive,
+				pathSpaces,
+				automaticOwnerIndex,
+				assignedExplicitOwners,
+			)
+			rootOrder++
+			allJobs = append(allJobs, jobs...)
+		}
+		// Keep each input's Git entry independent while retaining the owner's
+		// existing walk clipping and lexical projections.
+		if len(configAllowDirs) > 1 {
+			for _, directory := range configAllowDirs {
+				enqueueDirs([]rslintconfig.DirectoryIdentity{directory})
+			}
+		} else {
+			enqueueDirs(configAllowDirs)
 		}
 	}
-	return ownedTargets
+
+	return mergeLintTargets(explicitTargets, executeLintWalkJobs(allJobs, singleThreaded), true)
 }

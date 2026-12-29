@@ -1326,3 +1326,239 @@ func TestBOMTrackingDiskFSChangedBOMDoesNotRetainCallerBuffer(t *testing.T) {
 		t.Fatalf("unchanged bomGeneration.store allocated %v times per run, want 0", allocs)
 	}
 }
+
+type statCountingTestFS struct {
+	vfs.FS
+	statCalls       atomic.Int64
+	fileExistsCalls atomic.Int64
+	dirExistsCalls  atomic.Int64
+}
+
+func (f *statCountingTestFS) Stat(path tspath.RootedPath) vfs.FileInfo {
+	f.statCalls.Add(1)
+	return f.FS.Stat(path)
+}
+
+func (f *statCountingTestFS) FileExists(path tspath.RootedFilePath) bool {
+	f.fileExistsCalls.Add(1)
+	return f.FS.FileExists(path)
+}
+
+func (f *statCountingTestFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	f.dirExistsCalls.Add(1)
+	return f.FS.DirectoryExists(path)
+}
+
+func TestCachedBOMSourceFSUnifiedStatParityAndCaching(t *testing.T) {
+	t.Parallel()
+
+	t.Run("osvfs parity for files directories symlinks and errors", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		regFile := writeTestFile(t, dir, "regular.ts", []byte("export const a = 1;\n"))
+		subDir := tspath.NormalizePath(filepath.Join(dir, "subdir"))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir subdir: %v", err)
+		}
+		missing := tspath.NormalizePath(filepath.Join(dir, "does-not-exist.ts"))
+
+		candidates := []struct {
+			name string
+			path string
+		}{
+			{"regular file", regFile},
+			{"directory", subDir},
+			{"missing", missing},
+		}
+
+		linkToFile := tspath.NormalizePath(filepath.Join(dir, "link-file.ts"))
+		if err := os.Symlink(regFile, linkToFile); err == nil {
+			candidates = append(candidates, struct{ name, path string }{"symlink to file", linkToFile})
+			chainToFile := tspath.NormalizePath(filepath.Join(dir, "chain-file.ts"))
+			if err := os.Symlink(linkToFile, chainToFile); err == nil {
+				candidates = append(candidates, struct{ name, path string }{"chained symlink to file", chainToFile})
+			}
+		}
+		linkToDir := tspath.NormalizePath(filepath.Join(dir, "link-dir"))
+		if err := os.Symlink(subDir, linkToDir); err == nil {
+			candidates = append(candidates, struct{ name, path string }{"symlink to dir", linkToDir})
+		}
+		brokenLink := tspath.NormalizePath(filepath.Join(dir, "broken-link.ts"))
+		if err := os.Symlink(missing, brokenLink); err == nil {
+			candidates = append(candidates, struct{ name, path string }{"broken symlink", brokenLink})
+		}
+
+		// Permission-denied child check on non-root Unix.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedDir := filepath.Join(dir, "locked")
+			if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+				t.Fatalf("mkdir locked: %v", err)
+			}
+			lockedChild := writeTestFile(t, lockedDir, "secret.ts", []byte("export {};\n"))
+			if err := os.Chmod(lockedDir, 0o000); err == nil {
+				t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+				candidates = append(candidates, struct{ name, path string }{"permission denied child", lockedChild})
+			}
+		}
+
+		baseline := osvfs.FS()
+		// Exercise every query order on fresh cached instances so the first
+		// method populates the unified stat cache and the other two reuse it.
+		orders := [][]string{
+			{"stat", "file", "dir"},
+			{"file", "dir", "stat"},
+			{"dir", "file", "stat"},
+		}
+		for _, order := range orders {
+			for _, makeCached := range []struct {
+				label string
+				fs    vfs.FS
+			}{
+				{"NewCachedDiskFS", NewCachedDiskFS()},
+				{"CachedFS(osvfs)", CachedFS(osvfs.FS())},
+			} {
+				for _, tc := range candidates {
+					p := tspath.RootedPathFromAbsolute(tc.path)
+					wantStat := baseline.Stat(p)
+					wantFile := baseline.FileExists(tspath.RootedFilePathFromPath(p))
+					wantDir := baseline.DirectoryExists(tspath.RootedDirectoryPathFromPath(p))
+
+					var gotStat vfs.FileInfo
+					var gotFile, gotDir bool
+					for _, op := range order {
+						switch op {
+						case "stat":
+							gotStat = makeCached.fs.Stat(p)
+						case "file":
+							gotFile = makeCached.fs.FileExists(tspath.RootedFilePathFromPath(p))
+						case "dir":
+							gotDir = makeCached.fs.DirectoryExists(tspath.RootedDirectoryPathFromPath(p))
+						}
+					}
+					if gotFile != wantFile || gotDir != wantDir || (gotStat != nil) != (wantStat != nil) {
+						t.Fatalf("%s order=%v %s: got (stat=%v file=%v dir=%v), want (stat=%v file=%v dir=%v)",
+							makeCached.label, order, tc.name, gotStat != nil, gotFile, gotDir, wantStat != nil, wantFile, wantDir)
+					}
+					if gotStat != nil && (gotStat.IsDir() != wantStat.IsDir() || gotStat.Size() != wantStat.Size()) {
+						t.Fatalf("%s order=%v %s: Stat mismatch got=(dir=%v size=%d) want=(dir=%v size=%d)",
+							makeCached.label, order, tc.name, gotStat.IsDir(), gotStat.Size(), wantStat.IsDir(), wantStat.Size())
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("single Stat call serves Stat FileExists and DirectoryExists", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		filePath := writeTestFile(t, dir, "a.ts", []byte("export const a = 1;\n"))
+		subDir := tspath.NormalizePath(filepath.Join(dir, "sub"))
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatalf("mkdir sub: %v", err)
+		}
+		missingPath := tspath.NormalizePath(filepath.Join(dir, "missing.ts"))
+
+		spy := &statCountingTestFS{FS: osvfs.FS()}
+		cached := &cachedBOMSourceFS{FS: spy, unifyStat: true}
+		cached.reset(false)
+
+		for _, tc := range []struct {
+			path     string
+			wantFile bool
+			wantDir  bool
+		}{
+			{filePath, true, false},
+			{subDir, false, true},
+			{missingPath, false, false},
+		} {
+			p := tspath.RootedPathFromAbsolute(tc.path)
+			before := spy.statCalls.Load()
+			gotDir := cached.DirectoryExists(tspath.RootedDirectoryPathFromPath(p))
+			gotFile := cached.FileExists(tspath.RootedFilePathFromPath(p))
+			gotStat := cached.Stat(p)
+			if gotFile != tc.wantFile || gotDir != tc.wantDir || (gotStat != nil) != (tc.wantFile || tc.wantDir) {
+				t.Fatalf("%s: got (file=%v dir=%v stat=%v), want (file=%v dir=%v)",
+					tc.path, gotFile, gotDir, gotStat != nil, tc.wantFile, tc.wantDir)
+			}
+			if delta := spy.statCalls.Load() - before; delta != 1 {
+				t.Fatalf("%s: Stat calls = %d, want 1 across DirectoryExists+FileExists+Stat", tc.path, delta)
+			}
+		}
+		if spy.fileExistsCalls.Load() != 0 || spy.dirExistsCalls.Load() != 0 {
+			t.Fatalf("unexpected direct exists calls: file=%d dir=%d, want 0",
+				spy.fileExistsCalls.Load(), spy.dirExistsCalls.Load())
+		}
+
+		// Non-OS custom wrappers passed to CachedFS keep distinct delegation.
+		customCached := CachedFS(spy)
+		_ = customCached.FileExists(tspath.RootedFilePathFromAbsolute(filePath))
+		if spy.fileExistsCalls.Load() != 1 {
+			t.Fatalf("custom CachedFS wrapper FileExists calls = %d, want 1", spy.fileExistsCalls.Load())
+		}
+
+		// Mutation resets the unified stat cache.
+		if err := cached.WriteFile(tspath.RootedFilePathFromAbsolute(missingPath), "export {};\n"); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if !cached.FileExists(tspath.RootedFilePathFromAbsolute(missingPath)) {
+			t.Fatal("FileExists after WriteFile = false, want true")
+		}
+		if err := cached.Remove(tspath.RootedPathFromAbsolute(missingPath)); err != nil {
+			t.Fatalf("Remove: %v", err)
+		}
+		if cached.FileExists(tspath.RootedFilePathFromAbsolute(missingPath)) {
+			t.Fatal("FileExists after Remove = true, want false")
+		}
+	})
+
+	t.Run("concurrent unified stat and invalidation", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		filePath := tspath.RootedPathFromAbsolute(writeTestFile(t, dir, "concurrent.ts", []byte("export {};\n")))
+		dirPath := tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(dir))
+		missingPath := tspath.RootedPathFromAbsolute(tspath.ResolvePath(tspath.NormalizePath(dir), "missing.ts"))
+
+		fsys := NewCachedDiskFS()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 30 {
+					if !fsys.FileExists(tspath.RootedFilePathFromPath(filePath)) {
+						t.Error("FileExists(filePath) = false, want true")
+						return
+					}
+					if fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(filePath)) {
+						t.Error("DirectoryExists(filePath) = true, want false")
+						return
+					}
+					if fsys.Stat(filePath) == nil {
+						t.Error("Stat(filePath) = nil, want non-nil")
+						return
+					}
+					if !fsys.DirectoryExists(dirPath) || fsys.FileExists(tspath.RootedFilePathFromPath(dirPath.AsPath())) {
+						t.Error("dirPath classification mismatch")
+						return
+					}
+					if fsys.FileExists(tspath.RootedFilePathFromPath(missingPath)) || fsys.Stat(missingPath) != nil {
+						t.Error("missingPath unexpectedly existed")
+						return
+					}
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				InvalidateSourceFS(fsys, false)
+				runtime.Gosched()
+			}
+		}()
+		wg.Wait()
+	})
+}

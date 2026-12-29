@@ -430,11 +430,7 @@ func TestDirectoryBlockMatcherCachesLexicalDirectory(t *testing.T) {
 			uniqueDirectories[tspath.GetDirectoryPath(filePath)] = struct{}{}
 		}
 
-		cacheEntries := 0
-		matcher.results.entries.Range(func(_, _ any) bool {
-			cacheEntries++
-			return true
-		})
+		cacheEntries := matcher.results.entries.Size()
 		if cacheEntries != len(uniqueDirectories) {
 			t.Fatalf("%s cache entries = %d, want one per lexical directory (%d)", test.name, cacheEntries, len(uniqueDirectories))
 		}

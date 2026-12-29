@@ -4991,3 +4991,77 @@ func (l diskCheckedConfigLoader) LoadConfigs(ctx context.Context, request Config
 	}
 	return l.fakeConfigModuleLoader.LoadConfigs(ctx, request)
 }
+
+func TestConfigDiscoveryPersistentPoolMultiDepthDeterminismAndAncestorIgnores(t *testing.T) {
+	root := discoveryTempDir(t)
+	rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+	aConfig := writeConfigCandidate(t, root, "packages/a/rslint.config.js")
+	blockedUnderA := writeConfigCandidate(t, root, "packages/a/blocked/rslint.config.js")
+	visibleUnderA := writeConfigCandidate(t, root, "packages/a/visible/rslint.config.js")
+	deepBConfig := writeConfigCandidate(t, root, "packages/b/sub/deep/rslint.config.js")
+	innerBConfig := writeConfigCandidate(t, root, "packages/b/sub/deep/inner/rslint.config.js")
+
+	// Deep zero-config branch to exercise multi-level traversal without per-depth barriers.
+	writeDiscoveryFixture(t, root, "packages/zero/l1/l2/l3/l4/l5/index.ts", "export {};\n")
+	writeDiscoveryFixture(t, root, "packages/a/visible/index.ts", "export {};\n")
+	writeDiscoveryFixture(t, root, "packages/b/sub/deep/inner/index.ts", "export {};\n")
+
+	makeLoader := func() *fakeConfigModuleLoader {
+		loader := newFixtureConfigLoader()
+		loader.configs[rootConfig] = namedConfig("root")
+		loader.configs[aConfig] = rslintconfig.RslintConfig{
+			{Ignores: []string{"blocked/**"}},
+			{Name: "a", Rules: rslintconfig.Rules{}},
+		}
+		loader.configs[blockedUnderA] = namedConfig("must-not-load")
+		loader.configs[visibleUnderA] = namedConfig("a-visible")
+		loader.configs[deepBConfig] = namedConfig("b-deep")
+		loader.configs[innerBConfig] = namedConfig("b-inner")
+		return loader
+	}
+
+	serialLoader := makeLoader()
+	serialCatalog := buildFixtureCatalog(t, root, serialLoader, ConfigDiscoveryRequest{
+		CWD:            root,
+		ImplicitCWD:    true,
+		SingleThreaded: true,
+	})
+	wantDirs := []string{
+		tspath.NormalizePath(root),
+		tspath.CombinePaths(root, "packages/a"),
+		tspath.CombinePaths(root, "packages/a/visible"),
+		tspath.CombinePaths(root, "packages/b/sub/deep"),
+		tspath.CombinePaths(root, "packages/b/sub/deep/inner"),
+	}
+	if got := serialCatalog.ConfigDirectories(); !reflect.DeepEqual(got, wantDirs) {
+		t.Fatalf("serial config dirs = %v, want %v", got, wantDirs)
+	}
+	if slices.Contains(requestedConfigPaths(serialLoader), blockedUnderA) {
+		t.Fatalf("ancestor ignore failed to block %q: requested=%v", blockedUnderA, requestedConfigPaths(serialLoader))
+	}
+
+	for attempt := range 6 {
+		parallelLoader := makeLoader()
+		parallelCatalog := buildFixtureCatalog(t, root, parallelLoader, ConfigDiscoveryRequest{
+			CWD:            root,
+			ImplicitCWD:    true,
+			SingleThreaded: false,
+		})
+		if !reflect.DeepEqual(parallelCatalog.ConfigDirectories(), serialCatalog.ConfigDirectories()) {
+			t.Fatalf("attempt %d config dirs mismatch:\nparallel=%v\nserial=%v",
+				attempt, parallelCatalog.ConfigDirectories(), serialCatalog.ConfigDirectories())
+		}
+		if !reflect.DeepEqual(parallelCatalog.EffectiveConfigIDs, serialCatalog.EffectiveConfigIDs) {
+			t.Fatalf("attempt %d effective IDs mismatch:\nparallel=%v\nserial=%v",
+				attempt, parallelCatalog.EffectiveConfigIDs, serialCatalog.EffectiveConfigIDs)
+		}
+		if !reflect.DeepEqual(parallelCatalog.Stats, serialCatalog.Stats) {
+			t.Fatalf("attempt %d stats mismatch:\nparallel=%+v\nserial=%+v",
+				attempt, parallelCatalog.Stats, serialCatalog.Stats)
+		}
+		if !reflect.DeepEqual(requestedConfigPathsByBatch(parallelLoader), requestedConfigPathsByBatch(serialLoader)) {
+			t.Fatalf("attempt %d batches mismatch:\nparallel=%v\nserial=%v",
+				attempt, requestedConfigPathsByBatch(parallelLoader), requestedConfigPathsByBatch(serialLoader))
+		}
+	}
+}

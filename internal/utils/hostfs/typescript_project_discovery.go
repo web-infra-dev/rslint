@@ -341,9 +341,10 @@ type ConfigProbeCursor struct {
 // config cache. Ordered Find calls remain the sole writers to authoritative
 // config hits and misses.
 type ConfigProber struct {
-	discovery *TypeScriptProjectDiscovery
-	fs        vfs.FS
-	slots     map[*dirEntry][2]probeSlotState
+	discovery        *TypeScriptProjectDiscovery
+	fs               vfs.FS
+	useCachedEntries bool
+	slots            map[*dirEntry][2]probeSlotState
 }
 
 // NewConfigProber returns a speculative config prober sharing d's directory
@@ -354,10 +355,64 @@ func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProb
 		probeFS = d.fs
 	}
 	return &ConfigProber{
-		discovery: d,
-		fs:        probeFS,
-		slots:     make(map[*dirEntry][2]probeSlotState),
+		discovery:        d,
+		fs:               probeFS,
+		useCachedEntries: !HasVirtualOverlayEntries(probeFS) && supportsCachedDirectoryEntries(probeFS),
+		slots:            make(map[*dirEntry][2]probeSlotState),
 	}
+}
+
+func supportsCachedDirectoryEntries(fsys vfs.FS) bool {
+	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+		switch current := fsys.(type) {
+		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.base
+			continue
+		case *OverlayVFS:
+			if current == nil || len(current.VirtualFiles) > 0 {
+				return false
+			}
+			fsys = current.fs
+			continue
+		}
+		if _, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
+			return true
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func hasConfigEntryName(files []string, symlinks map[string]struct{}, target string, useCaseSensitive bool) bool {
+	for _, name := range files {
+		if name == target || (!useCaseSensitive && tspath.CaseInsensitive.Canonicalize(name) == target) {
+			return true
+		}
+	}
+	if len(symlinks) == 0 {
+		return false
+	}
+	if _, ok := symlinks[target]; ok {
+		return true
+	}
+	if useCaseSensitive {
+		return false
+	}
+	for name := range symlinks {
+		if tspath.CaseInsensitive.Canonicalize(name) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // Start initializes a cursor at fileName's directory bounded by rootDirectory,
@@ -381,6 +436,22 @@ func (p *ConfigProber) dirSlotExists(dir *dirEntry, index int) (string, bool) {
 		return "", false
 	case probeSlotExists:
 		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
+	}
+	if p.useCachedEntries && states[0] == probeSlotUnknown && states[1] == probeSlotUnknown {
+		if rootedDir, ok := RootedDirectoryPath(dir.dir); ok {
+			if entries, hit := CachedAccessibleEntriesWithCompleteness(p.fs, rootedDir); hit && entries.IsComplete() {
+				useCaseSensitive := VFSCaseSensitive(p.fs)
+				for i, cfgName := range typeScriptConfigFileNames {
+					if !hasConfigEntryName(entries.Files, entries.Symlinks, cfgName, useCaseSensitive) {
+						states[i] = probeSlotMissing
+					}
+				}
+				p.slots[dir] = states
+				if states[index] == probeSlotMissing {
+					return "", false
+				}
+			}
+		}
 	}
 	name := tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index])
 	rooted, ok := tspath.TryRootedFilePathFromAbsolute(name)

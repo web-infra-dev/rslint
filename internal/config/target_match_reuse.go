@@ -14,9 +14,13 @@ func (r *FileConfigResolver) reuseTargetMatch(target PathIdentity, match *Target
 		source.hasFS != current.hasFS {
 		return configTargetDecision{}, false
 	}
-	if !r.matchSources.getOrInit(source, func() bool {
-		return hasSameSelectionPrefix(source.config, r.config, current.configDirectory)
-	}) {
+	compatible, ok := r.matchSources.load(source)
+	if !ok {
+		compatible = r.matchSources.getOrInit(source, func() bool {
+			return hasSameSelectionPrefix(source.config, r.config, current.configDirectory)
+		})
+	}
+	if !compatible {
 		return configTargetDecision{}, false
 	}
 

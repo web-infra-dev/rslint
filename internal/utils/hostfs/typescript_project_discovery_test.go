@@ -2405,3 +2405,205 @@ func BenchmarkTypeScriptProjectDiscoveryFind(b *testing.B) {
 		})
 	}
 }
+
+type entriesProbeCountingFS struct {
+	vfs.FS
+	fileExistsCalls    int
+	entriesCalls       int
+	cachedEntriesCalls int
+	fileExistsByPath   map[string]int
+}
+
+func (f *entriesProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	f.fileExistsCalls++
+	if f.fileExistsByPath == nil {
+		f.fileExistsByPath = make(map[string]int)
+	}
+	f.fileExistsByPath[path.AsString()]++
+	return f.FS.FileExists(path)
+}
+
+func (f *entriesProbeCountingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	f.entriesCalls++
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *entriesProbeCountingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	f.entriesCalls++
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
+}
+
+func (f *entriesProbeCountingFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+	f.cachedEntriesCalls++
+	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, path)
+}
+
+func warmDirectoryEntriesTree(fsys vfs.FS, dir string) {
+	entries := hostfs.VFSGetAccessibleEntries(fsys, dir)
+	for _, sub := range entries.Directories {
+		warmDirectoryEntriesTree(fsys, tspath.ResolvePath(dir, sub))
+	}
+}
+
+func TestConfigProberUsesCachedDirectoryEntriesSafely(t *testing.T) {
+	t.Parallel()
+
+	t.Run("warm cache skips negative FileExists without cold ReadDir", func(t *testing.T) {
+		t.Parallel()
+
+		root := tspath.NormalizePath(t.TempDir())
+		files := map[string]string{
+			"tsconfig.json":           `{"compilerOptions":{"noLib":true}}`,
+			"js-pkg/jsconfig.json":    `{"compilerOptions":{"noLib":true}}`,
+			"js-pkg/src/nested/js.js": "export const j = 1;\n",
+		}
+		targetFiles := []string{
+			tspath.ResolvePath(root, "js-pkg/src/nested/js.js"),
+		}
+		for i := range 20 {
+			rel := fmt.Sprintf("packages/sub-%02d/deep/leaf/index.ts", i)
+			files[rel] = "export const v = 1;\n"
+			targetFiles = append(targetFiles, tspath.ResolvePath(root, rel))
+		}
+		writeDiscoveryFiles(t, root, files)
+
+		baseCached := hostfs.NewCachedDiskFS()
+		// Simulate target discovery warming directory listings prior to service discovery.
+		warmDirectoryEntriesTree(baseCached, root)
+
+		counter := &entriesProbeCountingFS{FS: baseCached}
+		host := newRecordingHost(counter)
+		d := hostfs.NewTypeScriptProjectDiscovery(counter, host.host().ParseConfig)
+		prober := d.NewConfigProber(counter)
+
+		rootCfg := tspath.ResolvePath(root, "tsconfig.json")
+		jsCfg := tspath.ResolvePath(root, "js-pkg/jsconfig.json")
+		for i, targetPath := range targetFiles {
+			cursor := prober.Start(targetPath, root)
+			got := prober.Next(&cursor)
+			want := rootCfg
+			if i == 0 {
+				want = jsCfg
+			}
+			if got != want {
+				t.Fatalf("target %q: Next = %q, want %q", targetPath, got, want)
+			}
+		}
+
+		// Only the two directories actually listing tsconfig.json / jsconfig.json
+		// should trigger FileExists confirmation calls; none of the 60+ config-free
+		// subdirectories should call FileExists or issue fresh ReadDir calls.
+		if counter.fileExistsCalls != 2 {
+			t.Fatalf("FileExists calls = %d, want 2 (only listed configs); calls=%v",
+				counter.fileExistsCalls, counter.fileExistsByPath)
+		}
+		if counter.entriesCalls != 0 {
+			t.Fatalf("cold GetAccessibleEntries calls = %d, want 0", counter.entriesCalls)
+		}
+		if counter.cachedEntriesCalls == 0 {
+			t.Fatal("expected CachedAccessibleEntriesWithCompleteness to be consulted")
+		}
+	})
+
+	t.Run("cold CachedFS triggers zero directory listings and falls back to FileExists", func(t *testing.T) {
+		t.Parallel()
+
+		root := tspath.NormalizePath(t.TempDir())
+		files := map[string]string{
+			"tsconfig.json":        `{"compilerOptions":{"noLib":true}}`,
+			"packages/app/src/a.ts": "export const a = 1;\n",
+		}
+		for i := range 90 {
+			files[fmt.Sprintf("sibling-%02d.txt", i)] = "sibling\n"
+		}
+		writeDiscoveryFiles(t, root, files)
+
+		diskCounter := &entriesProbeCountingFS{FS: osvfs.FS()}
+		cached := hostfs.CachedFS(diskCounter)
+		host := newRecordingHost(cached)
+		d := hostfs.NewTypeScriptProjectDiscovery(cached, host.host().ParseConfig)
+		prober := d.NewConfigProber(cached)
+
+		rootCfg := tspath.ResolvePath(root, "tsconfig.json")
+		cursor := prober.Start(tspath.ResolvePath(root, "packages/app/src/a.ts"), root)
+		if got := prober.Next(&cursor); got != rootCfg {
+			t.Fatalf("Next = %q, want %q", got, rootCfg)
+		}
+		if diskCounter.entriesCalls != 0 {
+			t.Fatalf("cold CachedFS triggered %d directory listings, want 0", diskCounter.entriesCalls)
+		}
+	})
+
+	t.Run("overlay with realpath-remapped renamed virtual config falls back to FileExists", func(t *testing.T) {
+		t.Parallel()
+
+		const root = "/workspace"
+		baseMap := fstest.MapFS{
+			"workspace/tsconfig.json":    &fstest.MapFile{Data: []byte(`{"compilerOptions":{"noLib":true}}`)},
+			"workspace/pkg/src/app.ts":   &fstest.MapFile{Data: []byte("export const a = 1;\n")},
+			"workspace/pkg/sibling.txt":  &fstest.MapFile{Data: []byte("non-empty dir\n")},
+		}
+		pkgCfg := root + "/pkg/tsconfig.json"
+		renamedVirtualCfg := root + "/configs/tsconfig.app.json"
+
+		makeOverlay := func() *hostfs.OverlayVFS {
+			baseFS := hostfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive))
+			aliasedBase := &realpathOverrideFS{
+				FS: baseFS,
+				realPaths: map[string]string{
+					pkgCfg: renamedVirtualCfg,
+				},
+			}
+			return hostfs.NewTypedOverlayVFS(aliasedBase, map[string]string{
+				renamedVirtualCfg: `{"compilerOptions":{"noLib":true},"files":["src/app.ts"]}`,
+			})
+		}
+
+		for _, tc := range []struct {
+			name   string
+			makeFS func() vfs.FS
+		}{
+			{
+				name:   "direct overlay",
+				makeFS: func() vfs.FS { return makeOverlay() },
+			},
+			{
+				name: "warm BundledFS(CachedFS(overlay))",
+				makeFS: func() vfs.FS {
+					fsys := hostfs.BundledFS(hostfs.CachedFS(makeOverlay()))
+					// Warm pkg/ listing (which has sibling.txt and src/ but NOT tsconfig.json).
+					_ = hostfs.VFSGetAccessibleEntries(fsys, root+"/pkg")
+					return fsys
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fsys := tc.makeFS()
+				host := newRecordingHost(fsys)
+				d := hostfs.NewTypeScriptProjectDiscovery(fsys, host.host().ParseConfig)
+				prober := d.NewConfigProber(fsys)
+
+				cursor := prober.Start(root+"/pkg/src/app.ts", root)
+				if got := prober.Next(&cursor); got != pkgCfg {
+					t.Fatalf("aliased renamed virtual tsconfig Next = %q, want %q", got, pkgCfg)
+				}
+			})
+		}
+	})
+}
+
+type realpathOverrideFS struct {
+	vfs.FS
+	realPaths map[string]string
+}
+
+func (f *realpathOverrideFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if mapped, ok := f.realPaths[path.AsString()]; ok {
+		return tspath.RootedPathFromAbsolute(mapped)
+	}
+	return f.FS.Realpath(path)
+}
+
+func (f *realpathOverrideFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
+}

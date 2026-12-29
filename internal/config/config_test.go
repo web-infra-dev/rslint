@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestProjectPathsUnmarshalJSON(t *testing.T) {
@@ -781,4 +783,149 @@ func TestParseArrayRuleConfig_OptionShapes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNormalizePathWithCaseSensitivityFastPathParity(t *testing.T) {
+	referenceNormalize := func(filePath, cwd string, useCaseSensitive bool) string {
+		var currentDir tspath.RootedDirectoryPath
+		if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+			currentDir = tspath.RootedDirectoryPath(dir)
+		}
+		return tspath.NormalizePath(tspath.ConvertToRelativePath(
+			filePath,
+			currentDir,
+			hostfs.CaseSensitivityFromBool(useCaseSensitive),
+		))
+	}
+
+	cases := []struct {
+		name     string
+		filePath string
+		cwd      string
+	}{
+		{"posix child", "/repo/src/app.ts", "/repo"},
+		{"posix nested child", "/repo/packages/a/src/index.tsx", "/repo"},
+		{"posix equal cwd", "/repo", "/repo"},
+		{"posix root cwd child", "/src/app.ts", "/"},
+		{"posix root cwd equal", "/", "/"},
+		{"posix cwd trailing slash", "/repo/src/app.ts", "/repo/"},
+		{"posix cwd double trailing slash", "/repo/src/app.ts", "/repo//"},
+		{"posix sibling prefix collision", "/repo2/src/app.ts", "/repo"},
+		{"posix outside cwd", "/other/src/app.ts", "/repo"},
+		{"posix file trailing slash", "/repo/src/dir/", "/repo"},
+		{"posix file double trailing slash", "/repo/src/dir//", "/repo"},
+		{"posix double slash inside", "/repo//src/app.ts", "/repo"},
+		{"posix dot segment", "/repo/./src/app.ts", "/repo"},
+		{"posix trailing dot segment", "/repo/src/.", "/repo"},
+		{"posix parent dotdot segment", "/repo/src/../app.ts", "/repo"},
+		{"posix trailing dotdot segment", "/repo/src/..", "/repo"},
+		{"posix dotfile", "/repo/.eslintrc.js", "/repo"},
+		{"posix triple dot segment", "/repo/.../app.ts", "/repo"},
+		{"posix internal double dot", "/repo/a..b/c.ts", "/repo"},
+		{"posix backslash in file", `/repo/src\app.ts`, "/repo"},
+		{"posix backslash in cwd", `/repo\sub/app.ts`, `/repo\sub`},
+		{"posix case mismatch", "/Repo/src/app.ts", "/repo"},
+		{"posix case mismatch subdir", "/repo/Src/app.ts", "/repo/src"},
+		{"posix dos drive suffix", "/repo/c:", "/repo"},
+		{"posix uppercase dos drive suffix", "/repo/C:", "/repo"},
+		{"posix dos drive child suffix", "/repo/c:/app.ts", "/repo"},
+		{"posix dos drive root suffix", "/c:", "/"},
+		{"posix dos drive child root suffix", "/c:/app.ts", "/"},
+		{"posix untitled suffix", "/repo/^/untitled/ts-nul-authority/Untitled-1", "/repo"},
+		{"posix untitled short suffix", "/repo/^/untitled/scheme", "/repo"},
+		{"posix colon filename", "/repo/a:b", "/repo"},
+		{"posix unicode equal", "/repo/日本語/app.ts", "/repo"},
+		{"posix unicode case diff", "/repo/Ä/app.ts", "/repo/ä"},
+		{"posix turkish dotted I", "/repo/\u0130/app.ts", "/repo/i"},
+		{"posix long s", "/repo/\u017f/app.ts", "/repo/s"},
+		{"file url", "file:///repo/src/app.ts", "file:///repo"},
+		{"dynamic untitled path", "^/untitled/ts-nul-authority/Untitled-1", "^/untitled/ts-nul-authority"},
+		{"unc matching share", "//server/share/repo/src/app.ts", "//server/share/repo"},
+		{"unc case diff", "//SERVER/Share/Repo/src/App.ts", "//server/share/repo"},
+		{"double slash root cwd", "//repo/src/app.ts", "//"},
+		{"windows drive exact", "C:/Users/Project/src/app.ts", "C:/Users/Project"},
+		{"windows drive case diff", "C:/Users/Project/src/App.ts", "c:/users/project"},
+		{"windows drive letter case diff", "c:/Users/Project/src/app.ts", "C:/Users/Project"},
+		{"windows backslashes", `C:\Users\Project\src\App.ts`, `c:\users\project`},
+		{"windows different drives", "D:/other/app.ts", "C:/repo"},
+		{"relative path with posix cwd", "src/app.ts", "/repo"},
+		{"dot-relative path with posix cwd", "./src/../src/app.ts", "/repo"},
+		{"empty cwd", "/repo/src/app.ts", ""},
+		{"empty filePath", "", "/repo"},
+		{"both empty", "", ""},
+		{"cwd with dot segment", "/repo/./src/app.ts", "/repo/."},
+		{"cwd equals dot segment", "/repo/.", "/repo/."},
+	}
+
+	for _, tc := range cases {
+		for _, cs := range []bool{true, false} {
+			got := normalizePathWithCaseSensitivity(tc.filePath, tc.cwd, cs)
+			want := referenceNormalize(tc.filePath, tc.cwd, cs)
+			if got != want {
+				t.Errorf("%s (cs=%v) normalizePathWithCaseSensitivity(%q, %q) = %q, want %q",
+					tc.name, cs, tc.filePath, tc.cwd, got, want)
+			}
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := normalizePathWithCaseSensitivity("/repo/packages/app/src/index.ts", "/repo", true); got != "packages/app/src/index.ts" {
+			t.Fatalf("got %q", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("normalized POSIX fast path allocated %v times per run, want 0", allocs)
+	}
+}
+
+func TestConfigTargetResolverZeroGlobalIgnoresAndStackMatches(t *testing.T) {
+	t.Run("skips directoryBlocks cache when no global ignores exist", func(t *testing.T) {
+		cfg := RslintConfig{
+			{Files: []string{"**/*.ts"}, Rules: Rules{"no-console": "error"}},
+		}
+		resolver := newConfigTargetResolver(cfg, "/repo", nil)
+		decision := resolver.resolve("/repo/src/app.ts", "/repo/src/app.ts")
+		if !decision.matched || !decision.selected || decision.globallyIgnored {
+			t.Fatalf("unexpected decision: %+v", decision)
+		}
+		if got := resolver.directoryBlocks.entries.Size(); got != 0 {
+			t.Fatalf("directoryBlocks populated %d entries with zero global ignores, want 0", got)
+		}
+		if resolver.blocksDirectory("/repo/src", "/repo/src") {
+			t.Fatal("blocksDirectory returned true with zero global ignores")
+		}
+		if resolver.reopensDirectory("/repo/src", "/repo/src") {
+			t.Fatal("reopensDirectory returned true with zero global ignores")
+		}
+	})
+
+	t.Run("matches across 1..6 distinct authored bases", func(t *testing.T) {
+		for _, baseCount := range []int{1, 4, 5, 6} {
+			cfg := make(RslintConfig, 0, baseCount+1)
+			cfg = append(cfg, ConfigEntry{Ignores: []string{"dist/**"}})
+			for i := range baseCount {
+				base := filepath.ToSlash(filepath.Join("packages", "pkg-"+string(rune('a'+i))))
+				baseCopy := base
+				cfg = append(cfg, ConfigEntry{
+					BasePath: &baseCopy,
+					Files:    []string{"src/**/*.ts"},
+					Rules:    Rules{"no-debugger": "error"},
+				})
+			}
+			resolvedCfg := ConfigWithResolvedBasePaths(cfg, "/repo")
+			resolver := newConfigTargetResolver(resolvedCfg, "/repo", nil)
+
+			if len(resolver.bases) != baseCount+1 {
+				t.Fatalf("baseCount=%d: resolver.bases=%d, want %d", baseCount, len(resolver.bases), baseCount+1)
+			}
+			lastPkg := "/repo/packages/pkg-" + string(rune('a'+baseCount-1)) + "/src/index.ts"
+			dec := resolver.resolve(lastPkg, lastPkg)
+			if !dec.matched || !dec.selected || dec.globallyIgnored {
+				t.Fatalf("baseCount=%d: %s decision = %+v, want matched & selected", baseCount, lastPkg, dec)
+			}
+			ignored := "/repo/dist/out.ts"
+			if igDec := resolver.resolve(ignored, ignored); !igDec.globallyIgnored {
+				t.Fatalf("baseCount=%d: %s expected globallyIgnored", baseCount, ignored)
+			}
+		}
+	})
 }
