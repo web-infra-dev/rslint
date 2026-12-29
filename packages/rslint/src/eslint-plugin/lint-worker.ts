@@ -50,7 +50,7 @@ import {
   checkFrameCancellation,
 } from '../languages/js/frame.js';
 import {
-  createCopyOnWriteGlobals,
+  clonePlainGlobals,
   markInternedGlobals,
 } from '../languages/js/scope-factory.js';
 
@@ -379,10 +379,10 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
             if (shared === undefined) {
               internError = `worker: languageOptionsId ${msg.languageOptionsId} not registered`;
             } else {
-              // Shallow 1-level copy per file, wrapping shared globals in an
-              // ECMA-262 Copy-On-Write Proxy so read-only files hit the
-              // scope-factory interned globals cache zero-copy while mutations
-              // stay strictly file-local across files and configs.
+              // Shallow 1-level copy per file with a genuine plain per-file
+              // `globals` object (never a Proxy, so `structuredClone` works)
+              // linked to the immutable backing snapshot so unmodified files
+              // hit scope-factory's pre-merged globals cache cleanly.
               const sharedGlobals = shared.globals;
               const sharedParserOptions = shared.parserOptions;
               languageOptions = {
@@ -390,7 +390,7 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
                 ...(sharedGlobals !== undefined &&
                 sharedGlobals !== null &&
                 typeof sharedGlobals === 'object'
-                  ? { globals: createCopyOnWriteGlobals(sharedGlobals) }
+                  ? { globals: clonePlainGlobals(sharedGlobals) }
                   : {}),
                 ...(sharedParserOptions !== undefined &&
                 sharedParserOptions !== null &&

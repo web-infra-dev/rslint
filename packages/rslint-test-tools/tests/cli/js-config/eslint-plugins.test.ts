@@ -1405,4 +1405,57 @@ export default [
       await cleanupTempDir(run.dir);
     }
   });
+
+  test('rules can structuredClone(context.languageOptions.globals) on single-file and multi-file runs', async () => {
+    const clonePlugin = `export default {
+  rules: {
+    'clone-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            const cloned = structuredClone(context.languageOptions.globals);
+            if (cloned?.AppGlobal !== 'readonly') {
+              context.report({ node, message: 'unexpected cloned globals' });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const files = {
+      'clone-plugin.mjs': clonePlugin,
+      'rslint.config.mjs': `import clonePlugin from './clone-plugin.mjs';
+export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: { AppGlobal: 'readonly', ExtraOne: 'writable' },
+    },
+    plugins: { clone: clonePlugin },
+    rules: { 'clone/clone-globals': 'error' },
+  },
+];
+`,
+      'a.js': 'export const a = 1;\n',
+      'b.js': 'export const b = 2;\n',
+    };
+    const single = await lint(files, ['--singleThreaded', 'a.js']);
+    try {
+      expect(single.exitCode).toBe(0);
+      expect(single.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(single.dir);
+    }
+    const multi = await lint(files, ['--singleThreaded', 'a.js', 'b.js']);
+    try {
+      expect(multi.exitCode).toBe(0);
+      expect(multi.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(multi.dir);
+    }
+  });
 });

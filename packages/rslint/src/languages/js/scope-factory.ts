@@ -590,12 +590,39 @@ const mergedConfigGlobalsCache = new WeakMap<
   >
 >();
 
-interface CowGlobalsState {
+interface PlainGlobalsBackingMeta {
   readonly backing: GlobalsConfig;
-  mutated: GlobalsConfig | undefined;
+  readonly proto: object | null;
+  readonly keys: readonly string[];
+  readonly values: readonly GlobalAccess[];
 }
 
-const cowGlobalsStates = new WeakMap<object, CowGlobalsState>();
+const backingMetaCache = new WeakMap<object, PlainGlobalsBackingMeta>();
+const internedGlobalsCopies = new WeakMap<object, PlainGlobalsBackingMeta>();
+
+function isOwnEnumerable(obj: object, name: string): boolean {
+  return Object.prototype.propertyIsEnumerable.call(obj, name);
+}
+
+function getOrCreateBackingMeta(
+  backing: GlobalsConfig,
+): PlainGlobalsBackingMeta {
+  let meta = backingMetaCache.get(backing);
+  if (meta === undefined) {
+    const proto = Object.getPrototypeOf(backing) as object | null;
+    const keys: string[] = [];
+    const values: GlobalAccess[] = [];
+    for (const name in backing) {
+      if (!isOwnEnumerable(backing, name)) continue;
+      keys.push(name);
+      values.push(backing[name]);
+    }
+    meta = { backing, proto, keys, values };
+    backingMetaCache.set(backing, meta);
+    internedGlobals.add(backing);
+  }
+  return meta;
+}
 
 /**
  * Mark an immutable worker-interned `languageOptions.globals` object as safe
@@ -608,96 +635,61 @@ export function markInternedGlobals(globals: object): void {
 }
 
 /**
- * Wrap a worker-private interned `languageOptions.globals` object in an
- * ECMA-262-compliant Copy-On-Write Proxy for one file lint:
- * - Zero-copy reads delegate to the worker-private `backing` object so
- *   `applyDeclaredGlobals` hits the cached pre-merged globals table in O(1).
- * - First mutating operation (`set`, `defineProperty`, `deleteProperty`,
- *   `setPrototypeOf`, `preventExtensions`) materializes a file-local shallow
- *   copy onto the Proxy's target and records it in `state.mutated`, isolating
- *   the shared interned object across files/configs and making `scope-factory`
- *   read the file-local mutated copy on subsequent `getScope()` calls.
+ * Clone a worker-private interned `languageOptions.globals` object into a
+ * genuine plain per-file object copy (never a Proxy, so `structuredClone`,
+ * `Object.freeze`, etc. behave identically to an inline JSON map), preserving
+ * `Object.prototype` vs `null` prototype and own `__proto__` data properties,
+ * and register its immutable backing snapshot so `applyDeclaredGlobals` can
+ * reuse the cached pre-merged globals table when unmodified.
  */
-export function createCopyOnWriteGlobals(
-  backing: GlobalsConfig,
-): GlobalsConfig {
-  internedGlobals.add(backing);
-  const backingProto: unknown = Object.getPrototypeOf(backing);
-  if (
-    (backingProto !== Object.prototype && backingProto !== null) ||
-    !Object.isExtensible(backing)
-  ) {
-    // Non-extensible or unusual-prototype backing objects cannot safely sit
-    // behind a lazy empty target without risking Proxy invariant errors;
-    // return an eager file-local copy instead.
-    const copy: GlobalsConfig =
-      backingProto === null
-        ? (Object.create(null) as GlobalsConfig)
-        : Object.create(backingProto as object);
-    Object.defineProperties(copy, Object.getOwnPropertyDescriptors(backing));
-    return copy;
-  }
-  const target: GlobalsConfig =
-    backingProto === null ? (Object.create(null) as GlobalsConfig) : {};
-  const state: CowGlobalsState = { backing, mutated: undefined };
-  const materialize = (): GlobalsConfig => {
-    if (state.mutated === undefined) {
-      Object.defineProperties(
-        target,
-        Object.getOwnPropertyDescriptors(backing),
-      );
-      state.mutated = target;
-    }
-    return state.mutated;
-  };
-  const proxy: GlobalsConfig = new Proxy(target, {
-    get(_t, prop, receiver) {
-      const cur = state.mutated ?? backing;
-      return Reflect.get(cur, prop, receiver === proxy ? cur : receiver);
-    },
-    has(_t, prop) {
-      return Reflect.has(state.mutated ?? backing, prop);
-    },
-    ownKeys() {
-      return Reflect.ownKeys(state.mutated ?? backing);
-    },
-    getOwnPropertyDescriptor(_t, prop) {
-      return Reflect.getOwnPropertyDescriptor(state.mutated ?? backing, prop);
-    },
-    getPrototypeOf() {
-      return Reflect.getPrototypeOf(state.mutated ?? backing);
-    },
-    isExtensible() {
-      return Reflect.isExtensible(state.mutated ?? backing);
-    },
-    set(_t, prop, value, receiver) {
-      const local = materialize();
-      return Reflect.set(
-        local,
-        prop,
+export function clonePlainGlobals(backing: GlobalsConfig): GlobalsConfig {
+  const meta = getOrCreateBackingMeta(backing);
+  const copy: GlobalsConfig =
+    meta.proto === null ? (Object.create(null) as GlobalsConfig) : {};
+  const { keys, values } = meta;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = values[i];
+    if (key === '__proto__') {
+      Object.defineProperty(copy, '__proto__', {
         value,
-        receiver === proxy ? local : receiver,
-      );
-    },
-    defineProperty(_t, prop, descriptor) {
-      return Reflect.defineProperty(materialize(), prop, descriptor);
-    },
-    deleteProperty(_t, prop) {
-      return Reflect.deleteProperty(materialize(), prop);
-    },
-    setPrototypeOf(_t, proto) {
-      return Reflect.setPrototypeOf(materialize(), proto);
-    },
-    preventExtensions() {
-      return Reflect.preventExtensions(materialize());
-    },
-  });
-  cowGlobalsStates.set(proxy, state);
-  return proxy;
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      copy[key] = value;
+    }
+  }
+  internedGlobalsCopies.set(copy, meta);
+  return copy;
 }
 
-function isOwnEnumerable(obj: object, name: string): boolean {
-  return Object.prototype.propertyIsEnumerable.call(obj, name);
+/**
+ * Associate an independently materialized plain per-file globals copy with its
+ * immutable interned `backing` snapshot so `applyDeclaredGlobals` can hit
+ * `mergedConfigGlobalsCache` when the copy remains unmodified.
+ */
+export function registerInternedGlobalsCopy(
+  copy: GlobalsConfig,
+  backing: GlobalsConfig,
+): void {
+  internedGlobalsCopies.set(copy, getOrCreateBackingMeta(backing));
+}
+
+function matchesBackingMeta(
+  globals: GlobalsConfig,
+  meta: PlainGlobalsBackingMeta,
+): boolean {
+  const { keys, values } = meta;
+  if (Object.keys(globals).length !== keys.length) return false;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (!isOwnEnumerable(globals, key) || !Object.is(globals[key], values[i])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function builtinGlobals(version: number, commonjs: boolean): BuiltinGlobals {
@@ -754,35 +746,48 @@ export function applyDeclaredGlobals(
   let configNames: readonly string[] | undefined = builtin.names;
   const rawUserGlobals = options.globals;
   if (rawUserGlobals) {
-    const cowState = cowGlobalsStates.get(rawUserGlobals);
-    const userGlobals =
-      cowState !== undefined
-        ? (cowState.mutated ?? cowState.backing)
-        : rawUserGlobals;
-    if (internedGlobals.has(userGlobals)) {
-      let byEdition = mergedConfigGlobalsCache.get(userGlobals);
+    const backingMeta = internedGlobalsCopies.get(rawUserGlobals);
+    const cacheTarget =
+      backingMeta !== undefined
+        ? matchesBackingMeta(rawUserGlobals, backingMeta)
+          ? backingMeta.backing
+          : undefined
+        : internedGlobals.has(rawUserGlobals)
+          ? rawUserGlobals
+          : undefined;
+    if (cacheTarget !== undefined) {
+      let byEdition = mergedConfigGlobalsCache.get(cacheTarget);
       let cached = byEdition?.get(builtin.key);
       if (!cached) {
         const merged = copyBuiltinGlobals(builtin);
-        for (const name in userGlobals) {
-          if (!isOwnEnumerable(userGlobals, name)) continue;
-          const mode = normalizeGlobalAccess(userGlobals[name]);
-          if (mode == null) continue;
-          merged[name] = mode;
+        if (backingMeta !== undefined) {
+          const { keys, values } = backingMeta;
+          for (let i = 0; i < keys.length; i++) {
+            const mode = normalizeGlobalAccess(values[i]);
+            if (mode == null) continue;
+            merged[keys[i]] = mode;
+          }
+        } else {
+          for (const name in cacheTarget) {
+            if (!isOwnEnumerable(cacheTarget, name)) continue;
+            const mode = normalizeGlobalAccess(cacheTarget[name]);
+            if (mode == null) continue;
+            merged[name] = mode;
+          }
         }
         cached = { map: merged, names: Object.keys(merged) };
         if (!byEdition) {
           byEdition = new Map();
-          mergedConfigGlobalsCache.set(userGlobals, byEdition);
+          mergedConfigGlobalsCache.set(cacheTarget, byEdition);
         }
         byEdition.set(builtin.key, cached);
       }
       configGlobals = cached.map;
       configNames = cached.names;
     } else {
-      for (const name in userGlobals) {
-        if (!isOwnEnumerable(userGlobals, name)) continue;
-        const mode = normalizeGlobalAccess(userGlobals[name]);
+      for (const name in rawUserGlobals) {
+        if (!isOwnEnumerable(rawUserGlobals, name)) continue;
+        const mode = normalizeGlobalAccess(rawUserGlobals[name]);
         if (mode == null) continue;
         if (configGlobals === builtin.map) {
           configGlobals = copyBuiltinGlobals(builtin);

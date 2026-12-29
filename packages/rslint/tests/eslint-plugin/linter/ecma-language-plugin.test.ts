@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { describe, test, expect, rs } from 'rstack/test';
 import { makeMinimalProgramFrame } from '../program-frame.js';
 import {
@@ -7,9 +8,10 @@ import {
 } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
 import {
   applyDeclaredGlobals,
-  createCopyOnWriteGlobals,
+  clonePlainGlobals,
   makeScopeManagerFactory,
   markInternedGlobals,
+  registerInternedGlobalsCopy,
 } from '../../../src/languages/js/scope-factory.js';
 import {
   buildPreparedOptionsTemplate,
@@ -830,7 +832,7 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(buildPreparedOptionsTemplate(regexpRule, [], true)).toBeUndefined();
   });
 
-  test('createCopyOnWriteGlobals isolates mutations per file and protects scope-factory cache', () => {
+  test('clonePlainGlobals produces plain structuredClone-able per-file objects while protecting scope-factory cache', () => {
     const sharedBacking: Record<string, 'readonly' | 'writable' | 'off'> = {
       SharedBase: 'readonly',
       Removable: 'writable',
@@ -856,44 +858,77 @@ describe('Global bindings and prepared rule isolation', () => {
       return sm.globalScope.set;
     };
 
-    // Read-only COW proxy reads straight from backing and warms the cache.
-    const cow0 = createCopyOnWriteGlobals(sharedBacking);
-    expect(cow0.SharedBase).toBe('readonly');
-    expect(Object.keys(cow0)).toEqual(['SharedBase', 'Removable']);
-    expect(getScopeNames(cow0).has('SharedBase')).toBe(true);
-    expect(getScopeNames(cow0).has('fromFirst')).toBe(false);
+    // Unmodified plain copy is never a Proxy, supports structuredClone, and warms cache.
+    const copy0 = clonePlainGlobals(sharedBacking);
+    expect(types.isProxy(copy0)).toBe(false);
+    expect(structuredClone(copy0)).toEqual(sharedBacking);
+    expect(copy0.SharedBase).toBe('readonly');
+    expect(Object.keys(copy0)).toEqual(['SharedBase', 'Removable']);
+    expect(getScopeNames(copy0).has('SharedBase')).toBe(true);
+    expect(getScopeNames(copy0).has('fromFirst')).toBe(false);
 
-    // File 1 mutates its COW proxy via set, defineProperty, deleteProperty, and freeze.
-    const cow1 = createCopyOnWriteGlobals(sharedBacking);
-    cow1.fromFirst = 'readonly';
-    Object.defineProperty(cow1, 'DefinedOnlyHere', {
+    // Preserves null prototype and own __proto__ property cleanly.
+    const nullBacking = Object.create(null) as Record<
+      string,
+      'readonly' | 'writable' | 'off'
+    >;
+    nullBacking.CustomNull = 'readonly';
+    const nullCopy = clonePlainGlobals(nullBacking);
+    expect(Object.getPrototypeOf(nullCopy)).toBeNull();
+    expect(nullCopy.CustomNull).toBe('readonly');
+    expect(types.isProxy(nullCopy)).toBe(false);
+
+    const protoBacking = JSON.parse(
+      '{"__proto__":"readonly","Ok":"writable"}',
+    ) as Record<string, 'readonly' | 'writable' | 'off'>;
+    const protoCopy = clonePlainGlobals(protoBacking);
+    expect(Object.hasOwn(protoCopy, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(protoCopy, '__proto__')?.value).toBe(
+      'readonly',
+    );
+    expect(protoCopy.Ok).toBe('writable');
+
+    // File 1 mutates its plain copy via set, defineProperty, deleteProperty, and freeze.
+    const copy1 = clonePlainGlobals(sharedBacking);
+    copy1.fromFirst = 'readonly';
+    Object.defineProperty(copy1, 'DefinedOnlyHere', {
       value: 'writable',
       enumerable: true,
       configurable: false,
       writable: false,
     });
-    delete cow1.Removable;
-    expect(cow1.fromFirst).toBe('readonly');
-    expect('Removable' in cow1).toBe(false);
-    expect(() => Object.freeze(cow1)).not.toThrow();
-    expect(Object.isFrozen(cow1)).toBe(true);
+    delete copy1.Removable;
+    expect(copy1.fromFirst).toBe('readonly');
+    expect('Removable' in copy1).toBe(false);
+    expect(() => Object.freeze(copy1)).not.toThrow();
+    expect(Object.isFrozen(copy1)).toBe(true);
 
-    // File 1's scope sees its own mutations.
-    const s1 = getScopeNames(cow1);
+    // File 1's scope falls through to the uncached loop and observes mutations.
+    const s1 = getScopeNames(copy1);
     expect(s1.has('fromFirst')).toBe(true);
     expect(s1.get('DefinedOnlyHere')?.writeable).toBe(true);
     expect(s1.has('Removable')).toBe(false);
 
-    // Backing object and File 2's COW proxy + scope stay completely untouched.
+    // Backing object and File 2's copy + scope stay completely untouched.
     expect('fromFirst' in sharedBacking).toBe(false);
     expect(Object.isFrozen(sharedBacking)).toBe(false);
-    const cow2 = createCopyOnWriteGlobals(sharedBacking);
-    expect('fromFirst' in cow2).toBe(false);
-    expect(cow2.Removable).toBe('writable');
-    const s2 = getScopeNames(cow2);
+    const copy2 = clonePlainGlobals(sharedBacking);
+    expect('fromFirst' in copy2).toBe(false);
+    expect(copy2.Removable).toBe('writable');
+    const s2 = getScopeNames(copy2);
     expect(s2.has('fromFirst')).toBe(false);
     expect(s2.has('DefinedOnlyHere')).toBe(false);
     expect(s2.has('Removable')).toBe(true);
+
+    // Same-length value mutation (in-place override) also bypasses cache.
+    const copy3: Record<string, 'readonly' | 'writable' | 'off'> = {
+      SharedBase: 'readonly',
+      Removable: 'writable',
+    };
+    registerInternedGlobalsCopy(copy3, sharedBacking);
+    copy3.SharedBase = 'writable';
+    const s3 = getScopeNames(copy3);
+    expect(s3.get('SharedBase')?.writeable).toBe(true);
   });
 
   test('clonePlainJson and clonePlainJsonOrStructured preserve own __proto__ in options and settings', () => {

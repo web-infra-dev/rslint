@@ -41,7 +41,10 @@ export type TypeServiceHostTransport = (
  * always exposes decoded `origins`, `reverse`, and `aliases`.
  */
 export type InternalTypeServiceProjectionPayload =
-  | (TypeServiceProjectionData & { tree: string | Uint8Array })
+  | (Omit<TypeServiceProjectionData, 'origins'> & {
+      readonly origins: readonly number[] | Uint32Array;
+      tree: string | Uint8Array;
+    })
   | { tree: string | Uint8Array; originsBinary: Uint8Array };
 
 export interface InternalTypeServiceHostResponse extends Omit<

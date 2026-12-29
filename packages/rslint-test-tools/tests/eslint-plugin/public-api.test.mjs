@@ -309,6 +309,64 @@ export default [{ plugins: { local: { rules: { store: rule } } }, rules: { 'loca
     }
   });
 
+  test('lintFiles supports structuredClone(context.languageOptions.globals) on single-file and multi-file batches', async () => {
+    const tmp = await mkdtemp(
+      path.join(os.tmpdir(), 'rslint-api-clone-globals-'),
+    );
+    try {
+      await writeFile(
+        path.join(tmp, 'rslint.config.mjs'),
+        `export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: { AppGlobal: 'readonly', ExtraOne: 'writable' },
+    },
+    plugins: {
+      clone: {
+        rules: {
+          'clone-globals': {
+            create(context) {
+              return {
+                Program(node) {
+                  const cloned = structuredClone(context.languageOptions.globals);
+                  if (cloned?.AppGlobal !== 'readonly') {
+                    context.report({ node, message: 'unexpected cloned globals' });
+                  }
+                },
+              };
+            },
+          },
+        },
+      },
+    },
+    rules: { 'clone/clone-globals': 'error' },
+  },
+];
+`,
+      );
+      await writeFile(path.join(tmp, 'a.js'), 'export const a = 1;\n');
+      await writeFile(path.join(tmp, 'b.js'), 'export const b = 2;\n');
+
+      const rslint = new Rslint({ cwd: tmp });
+      try {
+        const single = await rslint.lintFiles('a.js');
+        expect(single).toHaveLength(1);
+        expect(single[0].messages).toEqual([]);
+
+        const multi = await rslint.lintFiles(['a.js', 'b.js']);
+        expect(multi).toHaveLength(2);
+        expect(multi.every((r) => r.messages.length === 0)).toBe(true);
+      } finally {
+        await rslint.close();
+      }
+    } finally {
+      await cleanupTempDir(tmp);
+    }
+  });
+
   // Regression for the unref() fix: a script that lints and never calls close()
   // must still let the Node process exit. Without unref the resident `--api`
   // child + its stdio pipes keep the event loop alive and the process hangs.

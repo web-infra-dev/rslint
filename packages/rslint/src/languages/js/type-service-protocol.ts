@@ -78,7 +78,7 @@ export interface TypeServiceProjection {
   readonly sourceFileName: string;
   readonly binding: FileBinding;
   readonly tree: Uint8Array;
-  readonly origins: readonly number[] | Uint32Array;
+  readonly origins: readonly number[];
   readonly firstTokens?: Readonly<Record<number, number>>;
   readonly reverse: Readonly<Record<string, number>>;
   readonly aliases: readonly SequenceAlias[] | null;
@@ -86,6 +86,17 @@ export interface TypeServiceProjection {
   readonly sequenceMembers?: Readonly<Record<number, readonly number[]>>;
   /** Optional chain prefixes removed from the ordinary frame. */
   readonly chainAliases?: readonly ChainAlias[];
+}
+
+/**
+ * Internal table projection allowing typed-array `origins` inside worker
+ * syntax views without widening the public `TypeServiceHostResponse` contract.
+ */
+export interface InternalTypeServiceProjection extends Omit<
+  TypeServiceProjection,
+  'origins'
+> {
+  readonly origins: readonly number[] | Uint32Array;
 }
 
 /**
@@ -101,7 +112,9 @@ export interface BinaryTypeServiceProjection {
 }
 
 export type AnyTypeServiceProjection =
-  TypeServiceProjection | BinaryTypeServiceProjection;
+  | TypeServiceProjection
+  | InternalTypeServiceProjection
+  | BinaryTypeServiceProjection;
 
 export type SyntaxSource = (
   scope: Scope,
