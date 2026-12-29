@@ -32,9 +32,10 @@ var JsxFragmentsRule = rule.Rule{
 
 func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	mode := parseMode(options)
-	reactVersionTooOld := reactutil.ReactVersionLessThan(ctx.Settings, 16, 2, 0)
-	reactPragma := reactutil.GetReactPragmaFromContext(ctx)
-	fragmentPragma := reactutil.GetReactFragmentPragma(ctx.Settings)
+	settings := reactutil.GetReactSettings(ctx)
+	reactVersionTooOld := settings.VersionLessThan(16, 2, 0)
+	reactPragma := settings.EffectivePragma(ctx)
+	fragmentPragma := settings.Fragment
 
 	reportVersionTooOld := func(node *ast.Node) {
 		ctx.ReportNode(node, rule.RuleMessage{

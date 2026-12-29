@@ -1066,10 +1066,11 @@ func (c *component) report(ctx rule.RuleContext, opts options, props []*prop) {
 
 func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleListeners {
 	opts := parseOptions(ctx, optionsRaw)
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
+	settings := reactutil.GetReactSettings(ctx)
+	pragma := settings.EffectivePragma(ctx)
 	scopes := scopeAnalysis.For(ctx)
-	createClass := reactutil.GetReactCreateClass(ctx.Settings)
-	componentWrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+	createClass := settings.CreateClass
+	componentWrappers := settings.ComponentWrappers(pragma)
 
 	var components []*component
 	var nested map[*ast.Node]bool
@@ -1147,8 +1148,8 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 			if len(components) == 0 {
 				return
 			}
-			checkAsyncSafe := !reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0)
-			propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
+			checkAsyncSafe := !settings.VersionLessThan(16, 3, 0)
+			propWrappers := settings.PropWrappers
 			resolveSymbol := func(identifier *ast.Node) *ast.Symbol {
 				if identifier == nil || identifier.Kind != ast.KindIdentifier {
 					return nil

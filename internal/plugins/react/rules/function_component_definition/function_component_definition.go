@@ -126,8 +126,9 @@ var FunctionComponentDefinitionRule = rule.Rule{
 			return nil
 		}
 
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		wrappers := settings.ComponentWrappers(pragma)
 
 		w := &walker{
 			ctx:      ctx,

@@ -280,17 +280,18 @@ var RequireOptimizationRule = rule.Rule{
 	Name:   "react/require-optimization",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", createClass) {
+		settings := reactutil.GetReactSettings(ctx)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", settings.CreateClass) {
 			return nil
 		}
-		return runRequireOptimization(ctx, createClass, options)
+		return runRequireOptimization(ctx, settings, options)
 	},
 }
 
-func runRequireOptimization(ctx rule.RuleContext, createClass string, options []any) rule.RuleListeners {
+func runRequireOptimization(ctx rule.RuleContext, settings *reactutil.ReactSettings, options []any) rule.RuleListeners {
 	opts := parseOptions(ctx, options)
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
 	scopes := scopeAnalysis.For(ctx)
 
 	msg := rule.RuleMessage{

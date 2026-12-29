@@ -922,9 +922,10 @@ var DestructuringAssignmentRule = rule.Rule{
 }
 
 func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.RuleListeners {
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
-	createClass := reactutil.GetReactCreateClass(ctx.Settings)
-	wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+	settings := reactutil.GetReactSettings(ctx)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
+	wrappers := settings.ComponentWrappers(pragma)
 	scopes := scopeAnalysis.For(ctx)
 
 	reportUseDestruct := func(node *ast.Node, t string) {

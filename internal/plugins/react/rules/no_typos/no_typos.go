@@ -191,8 +191,9 @@ var NoTyposRule = rule.Rule{
 }
 
 func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	pragma := reactutil.GetReactPragmaFromContext(ctx)
-	createClass := reactutil.GetReactCreateClass(ctx.Settings)
+	settings := reactutil.GetReactSettings(ctx)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
 
 	propTypesPackageName := ""
 	reactPackageName := ""
