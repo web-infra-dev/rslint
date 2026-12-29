@@ -21,6 +21,15 @@ type canonicalPathVFS struct {
 	canonicalPaths map[string]string
 }
 
+var _ hostfs.AccessibleDirectoryEntriesFS = (*canonicalPathVFS)(nil)
+
+func (fs *canonicalPathVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	if fs == nil || fs.FS == nil {
+		return hostfs.AccessibleDirectoryEntries{}
+	}
+	return hostfs.GetAccessibleEntriesWithCompleteness(fs.FS, path)
+}
+
 func (fs *canonicalPathVFS) HasCachedMetadata() bool {
 	return hostfs.HasCachedMetadata(fs.FS)
 }
@@ -515,8 +524,9 @@ type scopedOverrideVFS struct {
 }
 
 var (
-	_ vfs.FS          = (*scopedOverrideVFS)(nil)
-	_ utils.BOMSource = (*scopedOverrideVFS)(nil)
+	_ vfs.FS                              = (*scopedOverrideVFS)(nil)
+	_ utils.BOMSource                     = (*scopedOverrideVFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS = (*scopedOverrideVFS)(nil)
 )
 
 func newScopedOverrideVFS(
@@ -668,6 +678,13 @@ func (f *scopedOverrideVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath
 		return f.baseOverlay.GetAccessibleEntries(path)
 	}
 	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *scopedOverrideVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	if f.baseOverlay != nil {
+		return hostfs.GetAccessibleEntriesWithCompleteness(f.baseOverlay, path)
+	}
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
 func (f *scopedOverrideVFS) Stat(path tspath.RootedPath) vfs.FileInfo {

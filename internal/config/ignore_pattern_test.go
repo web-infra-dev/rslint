@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
+	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
 	"gotest.tools/v3/assert"
 )
 
@@ -789,14 +790,14 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 		"i\u0307/a.js",
 	}
 
-	if compileDoublestarGlob("**/dist/**").kind != compiledGlobAnyDepthSubtree {
-		t.Fatalf("expected compiledGlobAnyDepthSubtree for **/dist/**, got %d", compileDoublestarGlob("**/dist/**").kind)
+	if globmatch.Compile("**/dist/**").Kind() != globmatch.KindAnyDepthSubtree {
+		t.Fatalf("expected KindAnyDepthSubtree for **/dist/**, got %d", globmatch.Compile("**/dist/**").Kind())
 	}
-	if compileDoublestarGlob("**/dist/**/*").kind != compiledGlobAnyDepthDirSuffix {
-		t.Fatalf("expected compiledGlobAnyDepthDirSuffix for **/dist/**/*, got %d", compileDoublestarGlob("**/dist/**/*").kind)
+	if globmatch.Compile("**/dist/**/*").Kind() != globmatch.KindAnyDepthDirSuffix {
+		t.Fatalf("expected KindAnyDepthDirSuffix for **/dist/**/*, got %d", globmatch.Compile("**/dist/**/*").Kind())
 	}
-	if compileDoublestarGlob("**/dist/**/*.ts").kind != compiledGlobAnyDepthDirSuffix {
-		t.Fatalf("expected compiledGlobAnyDepthDirSuffix for **/dist/**/*.ts, got %d", compileDoublestarGlob("**/dist/**/*.ts").kind)
+	if globmatch.Compile("**/dist/**/*.ts").Kind() != globmatch.KindAnyDepthDirSuffix {
+		t.Fatalf("expected KindAnyDepthDirSuffix for **/dist/**/*.ts, got %d", globmatch.Compile("**/dist/**/*.ts").Kind())
 	}
 
 	csSlice := make([]IgnorePattern, len(patterns))
@@ -809,15 +810,15 @@ func TestIgnorePatternCompiledGlobParity(t *testing.T) {
 	prepareIgnorePatterns(ciSlice)
 
 	for i, pat := range patterns {
-		cg := compileDoublestarGlob(pat)
+		cg := globmatch.Compile(pat)
 		parsed := ParseIgnorePattern(pat)
 		parsedSlice := []IgnorePattern{parsed}
 		prepareIgnorePatterns(parsedSlice)
 
 		for _, cand := range candidates {
 			wantCS := MatchGlob(pat, cand)
-			if got := cg.match(cand); got != wantCS {
-				t.Fatalf("compileDoublestarGlob(%q) [kind=%d].match(%q) = %v, want %v", pat, cg.kind, cand, got, wantCS)
+			if got := cg.Match(cand); got != wantCS {
+				t.Fatalf("globmatch.Compile(%q) [kind=%d].Match(%q) = %v, want %v", pat, cg.Kind(), cand, got, wantCS)
 			}
 			if got := ignorePatternMatches(csSlice[i], cand); got != wantCS {
 				t.Fatalf("ignorePatternMatches CS(%q, %q) = %v, want %v", pat, cand, got, wantCS)
@@ -846,10 +847,10 @@ func TestIgnoreOverlappingDirectories(t *testing.T) {
 	const segment = "aa/"
 	for _, tail := range []string{"/**", "/**/*", "/**/*.ts"} {
 		pattern := "**/" + strings.Repeat(segment, 64) + "a" + tail
-		glob := compileDoublestarGlob(pattern)
+		glob := globmatch.Compile(pattern)
 		for _, end := range []string{"a", "aa", "a/", "a/.ts", "a/x.ts", "aa/x.ts", "a/x.js"} {
 			name := strings.Repeat(segment, 128) + end
-			if got, want := glob.match(name), MatchGlob(pattern, name); got != want {
+			if got, want := glob.Match(name), MatchGlob(pattern, name); got != want {
 				t.Fatalf("pattern suffix %q path ending %q got %v want %v", tail, end, got, want)
 			}
 		}
@@ -979,28 +980,28 @@ func TestIgnorePreparationByResolverMode(t *testing.T) {
 		},
 	}
 	oneShot := newOneShotConfigTargetResolver(scopedCfg, "/repo", nil)
-	if oneShot.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobUnprepared {
+	if oneShot.entries[0].ignorePatternGroups[0].patterns[0].matchKind != globmatch.KindUnprepared {
 		t.Fatal("one-shot resolver unexpectedly precompiled global ignore group")
 	}
-	if oneShot.entries[1].fileIgnores == nil || oneShot.entries[1].fileIgnores.patterns[0].matchKind != compiledGlobUnprepared || oneShot.entries[1].fileIgnores.literals != nil {
+	if oneShot.entries[1].fileIgnores == nil || oneShot.entries[1].fileIgnores.patterns[0].matchKind != globmatch.KindUnprepared || oneShot.entries[1].fileIgnores.literals != nil {
 		t.Fatal("one-shot resolver unexpectedly precompiled entry-local fileIgnores")
 	}
 	oneShotGlobal := newOneShotGlobalIgnoreTargetResolver(scopedCfg, "/repo")
-	if oneShotGlobal.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobUnprepared {
+	if oneShotGlobal.entries[0].ignorePatternGroups[0].patterns[0].matchKind != globmatch.KindUnprepared {
 		t.Fatal("one-shot global-ignore resolver unexpectedly precompiled global ignore group")
 	}
 
 	// Reusable resolvers and GlobalIgnoreMatcher DO precompile non-fallback globs.
 	reusable := newConfigTargetResolver(scopedCfg, "/repo", nil)
-	if reusable.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobSubtree {
+	if reusable.entries[0].ignorePatternGroups[0].patterns[0].matchKind != globmatch.KindSubtree {
 		t.Fatal("reusable resolver did not precompile global ignore group")
 	}
-	if reusable.entries[1].fileIgnores == nil || reusable.entries[1].fileIgnores.patterns[0].matchKind != compiledGlobSubtree {
+	if reusable.entries[1].fileIgnores == nil || reusable.entries[1].fileIgnores.patterns[0].matchKind != globmatch.KindSubtree {
 		t.Fatal("reusable resolver did not precompile entry-local fileIgnores")
 	}
 
 	global := NewGlobalIgnoreMatcher(scopedCfg, "/repo", nil)
-	if global.resolver.entries[0].ignorePatternGroups[0].patterns[0].matchKind != compiledGlobSubtree {
+	if global.resolver.entries[0].ignorePatternGroups[0].patterns[0].matchKind != globmatch.KindSubtree {
 		t.Fatal("global ignore matcher did not precompile dist/**")
 	}
 
@@ -1019,11 +1020,11 @@ func TestIgnorePreparationByResolverMode(t *testing.T) {
 			t.Fatalf("caseSensitive=%v: unexpected source state patterns=%d fileRules=%d",
 				caseSensitive, len(source.patterns), len(source.fileRules))
 		}
-		if got := source.patterns[0].matchKind; got != compiledGlobDirAnyDepthSuffix {
+		if got := source.patterns[0].matchKind; got != globmatch.KindDirAnyDepthSuffix {
 			t.Fatalf("caseSensitive=%v: Git projection %q got kind %d, want a compiled directory suffix", caseSensitive, source.patterns[0].Glob, got)
 		}
 		if source.patterns[0].matcher() != source.fileRules[0].glob {
-			t.Fatalf("caseSensitive=%v: projection compiledGlob %+v was not shared with fileRule %+v",
+			t.Fatalf("caseSensitive=%v: projection glob %+v was not shared with fileRule %+v",
 				caseSensitive, source.patterns[0].matcher(), source.fileRules[0].glob)
 		}
 		if !policy.ignored("/Repo/Build/out.js") {
@@ -1486,11 +1487,11 @@ func BenchmarkBuildResolverNormalizedLiterals(b *testing.B) {
 func BenchmarkIgnoreOverlappingDirectories(b *testing.B) {
 	for _, n := range []int{64, 256, 1024} {
 		b.Run(fmt.Sprintf("depth_%d", n), func(b *testing.B) {
-			glob := compileDoublestarGlob("**/" + strings.Repeat("aa/", n) + "a/**")
+			glob := globmatch.Compile("**/" + strings.Repeat("aa/", n) + "a/**")
 			path := strings.Repeat("aa/", 2*n) + "file.ts"
 			b.ReportAllocs()
 			for b.Loop() {
-				glob.match(path)
+				glob.Match(path)
 			}
 		})
 	}

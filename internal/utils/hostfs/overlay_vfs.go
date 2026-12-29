@@ -34,7 +34,10 @@ type OverlayVFS struct {
 	index        *overlaySnapshotIndex
 }
 
-var _ vfs.FS = (*OverlayVFS)(nil)
+var (
+	_ vfs.FS                       = (*OverlayVFS)(nil)
+	_ AccessibleDirectoryEntriesFS = (*OverlayVFS)(nil)
+)
 
 // Snapshot pins the virtual entries for a reader's lifetime and builds an
 // immutable directory index for O(1) DirectoryExists and GetAccessibleEntries
@@ -127,30 +130,133 @@ func (vfs *OverlayVFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
 	return vfs.fs.DirectoryExists(path)
 }
 
-func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (result vfs.Entries) {
-	result = vfs.fs.GetAccessibleEntries(path)
-	if len(vfs.VirtualFiles) == 0 {
-		return result
-	}
-	if vfs.index != nil {
-		entry, ok := vfs.index.dirEntries[overlayQueryDirKey(path)]
-		if !ok {
-			return result
-		}
-		cs := vfs.CaseSensitivity()
-		result.Files = mergeSortedOverlayEntries(result.Files, entry.files, cs)
-		result.Directories = mergeSortedOverlayEntries(result.Directories, entry.directories, cs)
-		return result
-	}
-	var files, directories collections.Set[string]
+func (f *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return f.getAccessibleEntries(path, false).Entries
+}
 
+func (f *OverlayVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return f.getAccessibleEntries(path, true)
+}
+
+func (f *OverlayVFS) getAccessibleEntries(path tspath.RootedDirectoryPath, checkCompleteness bool) AccessibleDirectoryEntries {
+	if f == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	if len(f.VirtualFiles) == 0 {
+		if f.fs == nil {
+			return AccessibleDirectoryEntries{}
+		}
+		if checkCompleteness {
+			return getAccessibleEntriesComplete(f.fs, path)
+		}
+		return AccessibleDirectoryEntries{Entries: f.fs.GetAccessibleEntries(path)}
+	}
+	var result vfs.Entries
+	var baseComplete bool
+	cs := tspath.CaseSensitive
+	if f.fs != nil {
+		cs = f.CaseSensitivity()
+		if checkCompleteness {
+			base := getAccessibleEntriesComplete(f.fs, path)
+			result = base.Entries
+			baseComplete = base.Complete
+		} else {
+			result = f.fs.GetAccessibleEntries(path)
+		}
+	}
+
+	var overlayAdded bool
+	if f.index != nil {
+		if entry, ok := f.index.dirEntries[overlayQueryDirKey(path)]; ok {
+			overlayAdded = len(entry.files) > 0 || len(entry.directories) > 0
+			result.Files = mergeSortedOverlayEntries(result.Files, entry.files, cs)
+			result.Directories = mergeSortedOverlayEntries(result.Directories, entry.directories, cs)
+		}
+	} else {
+		files, directories := f.directVirtualEntries(path)
+		overlayAdded = files.Len() > 0 || directories.Len() > 0
+		result.Files = mergeOverlayEntries(result.Files, files, cs)
+		result.Directories = mergeOverlayEntries(result.Directories, directories, cs)
+	}
+	if !checkCompleteness {
+		return AccessibleDirectoryEntries{Entries: result}
+	}
+	if baseComplete {
+		return AccessibleDirectoryEntries{Entries: result, Complete: true}
+	}
+	if !overlayAdded {
+		return AccessibleDirectoryEntries{Entries: result, Complete: false}
+	}
+	// The base filesystem returned an empty or incomplete listing while this
+	// overlay supplied entries for path. If path exists as a directory on the
+	// base filesystem (for example, an execute-only 0111 directory whose
+	// ReadDir failed with EACCES), the merged listing cannot prove that
+	// unlisted disk entries are absent.
+	complete := f.fs == nil || !f.fs.DirectoryExists(path)
+	return AccessibleDirectoryEntries{Entries: result, Complete: complete}
+}
+
+func (f *OverlayVFS) directoryEntriesComplete(path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
+	if f == nil || !hasDirectoryEntries(entries) {
+		return false
+	}
+	if len(f.VirtualFiles) == 0 {
+		if f.fs == nil {
+			return false
+		}
+		return directoryEntriesComplete(f.fs, path, entries)
+	}
+	if f.index != nil {
+		entry, ok := f.index.dirEntries[overlayQueryDirKey(path)]
+		if !ok || (len(entry.files) == 0 && len(entry.directories) == 0) {
+			if f.fs == nil {
+				return false
+			}
+			return directoryEntriesComplete(f.fs, path, entries)
+		}
+		if f.fs == nil {
+			return true
+		}
+		// When the underlying filesystem cannot itself produce partial non-empty
+		// listings, any entry not supplied by this overlay proves the base listing
+		// was readable and non-empty. Never re-read f.fs here: a fresh listing
+		// could observe a different filesystem state than pre-fetched entries.
+		if !mayHavePartialDirectoryEntries(f.fs, path) && hasNonSortedOverlayEntry(entries, entry.files, entry.directories) {
+			return true
+		}
+		return !f.fs.DirectoryExists(path)
+	}
+	files, directories := f.directVirtualEntries(path)
+	if files.Len() == 0 && directories.Len() == 0 {
+		if f.fs == nil {
+			return false
+		}
+		return directoryEntriesComplete(f.fs, path, entries)
+	}
+	if f.fs == nil {
+		return true
+	}
+	// When the underlying filesystem cannot itself produce partial non-empty
+	// listings, any entry not supplied by this overlay proves the base listing
+	// was readable and non-empty. Never re-read f.fs here: a fresh listing
+	// could observe a different filesystem state than pre-fetched entries.
+	if !mayHavePartialDirectoryEntries(f.fs, path) && hasNonOverlayEntry(entries, files, directories) {
+		return true
+	}
+	return !f.fs.DirectoryExists(path)
+}
+
+func (f *OverlayVFS) directVirtualEntries(path tspath.RootedDirectoryPath) (files, directories collections.Set[string]) {
+	if len(f.VirtualFiles) == 0 {
+		return files, directories
+	}
 	normalizedPath := tspath.NormalizePath(path.AsString())
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
 	}
 	alternatePath := alternateAbsoluteDrivePath(normalizedPath)
 
-	for virtualFilePath := range vfs.VirtualFiles {
+	for virtualFilePath := range f.VirtualFiles {
 		withoutPrefix, found := strings.CutPrefix(virtualFilePath, normalizedPath)
 		if !found && alternatePath != "" {
 			withoutPrefix, found = strings.CutPrefix(virtualFilePath, alternatePath)
@@ -165,10 +271,35 @@ func (vfs *OverlayVFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) (re
 			files.Add(withoutPrefix)
 		}
 	}
+	return files, directories
+}
 
-	result.Files = mergeOverlayEntries(result.Files, files, vfs.CaseSensitivity())
-	result.Directories = mergeOverlayEntries(result.Directories, directories, vfs.CaseSensitivity())
-	return result
+func hasNonOverlayEntry(entries vfs.Entries, virtualFiles, virtualDirs collections.Set[string]) bool {
+	for _, name := range entries.Files {
+		if !virtualFiles.Has(name) {
+			return true
+		}
+	}
+	for _, name := range entries.Directories {
+		if !virtualDirs.Has(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonSortedOverlayEntry(entries vfs.Entries, virtualFiles, virtualDirs []string) bool {
+	for _, name := range entries.Files {
+		if _, found := slices.BinarySearch(virtualFiles, name); !found {
+			return true
+		}
+	}
+	for _, name := range entries.Directories {
+		if _, found := slices.BinarySearch(virtualDirs, name); !found {
+			return true
+		}
+	}
+	return false
 }
 
 func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotIndex {

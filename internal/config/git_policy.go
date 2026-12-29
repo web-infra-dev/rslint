@@ -7,12 +7,13 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/config/gitignore"
+	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type gitCompiledFileRule struct {
-	glob            compiledGlob
+	glob            globmatch.Compiled
 	negated         bool
 	caseInsensitive bool
 	basenameOnly    bool
@@ -146,18 +147,18 @@ func compileGitFileRules(patterns []IgnorePattern) []gitCompiledFileRule {
 		}
 		if basenameGlob, ok := gitIgnoreRootBasenameGlob(pattern); ok {
 			rules = append(rules, gitCompiledFileRule{
-				glob:            compileDoublestarGlob(basenameGlob),
+				glob:            globmatch.Compile(basenameGlob),
 				negated:         pattern.Negated,
 				caseInsensitive: pattern.CaseInsensitive,
 				basenameOnly:    true,
 			})
 			continue
 		}
-		var glob compiledGlob
+		var glob globmatch.Compiled
 		if pattern.GitContentsOnly {
 			glob = pattern.matcher()
 		} else {
-			glob = compileDoublestarGlob(gitIgnoreNodeGlob(pattern))
+			glob = globmatch.Compile(gitIgnoreNodeGlob(pattern))
 		}
 		rules = append(rules, gitCompiledFileRule{
 			glob:            glob,
@@ -376,7 +377,7 @@ func (policy *GitPolicy) ignored(physicalPath string) bool {
 					candidate = lowerRel
 				}
 			}
-			if rule.glob.match(candidate) {
+			if rule.glob.Match(candidate) {
 				return !rule.negated
 			}
 		}
@@ -482,18 +483,26 @@ func CollectGitPolicy(
 		reader.Observe(reader.Ancestors(directory), directory)
 	}
 	matcher := NewGlobalIgnoreMatcher(authored, configDirectory, fsys)
-	var visit func(string, string, gitignore.Cursor)
-	visit = func(lexical, physical string, cursor gitignore.Cursor) {
-		if IsDefaultExcludedPath(lexical, "", hostfs.VFSCaseSensitive(fsys)) || matcher.CanPruneDirectory(lexical, physical) {
+	var visit func(string, string, gitignore.Cursor, bool)
+	visit = func(lexical, physical string, cursor gitignore.Cursor, pendingMarker bool) {
+		useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
+		if IsDefaultExcludedPath(lexical, "", useCaseSensitive) || matcher.CanPruneDirectory(lexical, physical) {
 			return
 		}
-		cursor = reader.Observe(cursor, physical)
 		if fsys == nil {
+			if pendingMarker {
+				cursor = reader.ResolveMarker(cursor, physical)
+			}
+			reader.Observe(cursor, physical)
 			return
 		}
-		entries := hostfs.VFSGetAccessibleEntries(fsys, physical)
+		entries := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, physical)
+		if pendingMarker {
+			cursor = reader.ResolveMarkerWithEntries(cursor, physical, entries)
+		}
+		cursor = reader.ObserveWithEntries(cursor, physical, entries)
 		for _, name := range entries.Directories {
-			if excludedGitDirectory(name, hostfs.VFSCaseSensitive(fsys)) {
+			if excludedGitDirectory(name, useCaseSensitive) {
 				continue
 			}
 			childLexical := tspath.CombinePaths(lexical, name)
@@ -503,17 +512,26 @@ func CollectGitPolicy(
 				}
 			} else {
 				if resolved := hostfs.VFSRealpath(fsys, tspath.CombinePaths(physical, name)); resolved != "" &&
-					!PathsEqual(resolved, tspath.CombinePaths(physical, name), hostfs.VFSCaseSensitive(fsys)) {
+					!PathsEqual(resolved, tspath.CombinePaths(physical, name), useCaseSensitive) {
 					continue
 				}
 			}
 			childPhysical := tspath.CombinePaths(physical, name)
-			childCursor, entryBlocked := reader.Enter(cursor, childPhysical)
-			if (entryBlocked || !childCursor.SourceReachable()) && !matcher.MayReopenGitDescendants(childLexical, childPhysical) {
-				reader.Observe(childCursor.BlockSourceTraversal(), childPhysical)
-				continue
+			if cursor.SourceReachable() {
+				childCursor, entryBlocked := reader.EnterWithoutMarker(cursor, childPhysical)
+				if entryBlocked && !matcher.MayReopenGitDescendants(childLexical, childPhysical) {
+					reader.Observe(childCursor.BlockSourceTraversal(), childPhysical)
+					continue
+				}
+				visit(childLexical, childPhysical, childCursor, true)
+			} else {
+				childCursor, entryBlocked := reader.Enter(cursor, childPhysical)
+				if (entryBlocked || !childCursor.SourceReachable()) && !matcher.MayReopenGitDescendants(childLexical, childPhysical) {
+					reader.Observe(childCursor.BlockSourceTraversal(), childPhysical)
+					continue
+				}
+				visit(childLexical, childPhysical, childCursor, false)
 			}
-			visit(childLexical, childPhysical, childCursor)
 		}
 	}
 	for _, directory := range directories {
@@ -526,7 +544,7 @@ func CollectGitPolicy(
 			reader.Observe(cursor, physical)
 			continue
 		}
-		visit(directory.LexicalPath, physical, cursor)
+		visit(directory.LexicalPath, physical, cursor, false)
 	}
 	return NewGitPolicy(reader.Snapshot())
 }

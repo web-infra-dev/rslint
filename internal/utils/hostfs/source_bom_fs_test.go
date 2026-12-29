@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -470,8 +471,12 @@ func TestCachedDiskFSRefreshesMetadataOnMutation(t *testing.T) {
 				writeTestFile(t, dir, "file.ts", []byte("a"))
 			}
 			disk := NewCachedDiskFS()
+			normDir := tspath.NormalizePath(dir)
 			before := disk.Stat(path.AsPath())
-			if disk.FileExists(path) != (op != "write") || (before != nil) != (op != "write") {
+			beforeEntries := VFSGetAccessibleEntriesWithCompleteness(disk, normDir)
+			if disk.FileExists(path) != (op != "write") || (before != nil) != (op != "write") ||
+				slices.Contains(beforeEntries.Files, "file.ts") != (op != "write") ||
+				beforeEntries.IsComplete() != (op != "write") {
 				t.Fatal("unexpected initial state")
 			}
 			var err error
@@ -496,6 +501,12 @@ func TestCachedDiskFSRefreshesMetadataOnMutation(t *testing.T) {
 			}
 			if got != nil && (got.Size() != actual.Size() || !got.ModTime().Equal(actual.ModTime())) {
 				t.Fatalf("post-mutation Stat = %v, want %v", got, actual)
+			}
+			dirEntries := VFSGetAccessibleEntriesWithCompleteness(disk, normDir)
+			wantPresent := actual != nil
+			hasFile := slices.Contains(dirEntries.Files, "file.ts")
+			if hasFile != wantPresent || dirEntries.IsComplete() != wantPresent {
+				t.Fatalf("post-mutation directory entries = %+v, want present=%v", dirEntries, wantPresent)
 			}
 		})
 	}

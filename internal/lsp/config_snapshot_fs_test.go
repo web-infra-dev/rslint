@@ -2,9 +2,14 @@ package lsp
 
 import (
 	"fmt"
+	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/config/target"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type caseInsensitiveConfigSnapshotFS struct {
@@ -32,5 +37,49 @@ func TestConfigSnapshotFSCaseInsensitiveRealpathIdentity(t *testing.T) {
 	}
 	if underlying.realpathCalls != 1 {
 		t.Fatalf("Realpath calls = %d, want one case-insensitive observation", underlying.realpathCalls)
+	}
+}
+
+type lintOverlayTransitionFS struct {
+	mockFS
+	dir   string
+	reads atomic.Int64
+}
+
+func (f *lintOverlayTransitionFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return tspath.NormalizePath(path.AsString()) == f.dir
+}
+
+func (f *lintOverlayTransitionFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(path.AsString()) != f.dir {
+		return vfs.Entries{}
+	}
+	if f.reads.Add(1) == 1 {
+		return vfs.Entries{}
+	}
+	return vfs.Entries{Files: []string{"disk.ts"}}
+}
+
+func TestCachedLintTargetOverlayFSSingleObservationCompleteness(t *testing.T) {
+	base := &lintOverlayTransitionFS{dir: "/repo/pkg"}
+	fsys := newCachedLintTargetOverlayFS(base, map[string]string{
+		"/repo/pkg/virtual.ts": "export {};",
+	}, target.File{
+		Path:          "/repo/pkg/virtual.ts",
+		CanonicalPath: "/repo/pkg/virtual.ts",
+	})
+
+	got := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, "/repo/pkg")
+	if got.Complete || got.IsComplete() {
+		t.Fatalf("expected incomplete listing from first observation, got %+v", got)
+	}
+	if !slices.Equal(got.Files, []string{"virtual.ts"}) {
+		t.Fatalf("files = %v, want [virtual.ts]", got.Files)
+	}
+	if raw := hostfs.VFSGetAccessibleEntries(fsys, "/repo/pkg"); !slices.Equal(raw.Files, []string{"virtual.ts"}) {
+		t.Fatalf("cached raw files = %v, want [virtual.ts]", raw.Files)
+	}
+	if reads := base.reads.Load(); reads != 1 {
+		t.Fatalf("base reads = %d, want 1", reads)
 	}
 }

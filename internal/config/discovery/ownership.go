@@ -313,10 +313,47 @@ func (coordinator *discoveryCoordinator) findCandidateForOwner(
 	if canonicalDirectory == "" {
 		canonicalDirectory = coordinator.physicalDirectory(directory)
 	}
+	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
 	for _, name := range AutoJSConfigFileNames {
 		candidatePath := tspath.CombinePaths(directory, name)
 		canonicalCandidate := tspath.CombinePaths(canonicalDirectory, name)
-		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, hostfs.VFSCaseSensitive(coordinator.fs)) ||
+		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, useCaseSensitive) ||
+			!hostfs.VFSFileExists(coordinator.fs, canonicalCandidate) {
+			continue
+		}
+		if coordinator.isGloballyIgnoredCandidate(ownerPath, rslintconfig.PathIdentity{
+			Path: candidatePath, CanonicalPath: canonicalCandidate, CanonicalParentPath: canonicalDirectory,
+		}) {
+			continue
+		}
+		return configCandidate{path: tspath.NormalizePath(candidatePath), directory: directory, physicalDirectory: canonicalDirectory}, true
+	}
+	return configCandidate{}, false
+}
+
+func (coordinator *discoveryCoordinator) findCandidateForOwnerWithEntries(
+	directory string,
+	ownerPath string,
+	canonicalDirectory string,
+	entries hostfs.AccessibleDirectoryEntries,
+) (configCandidate, bool) {
+	if !gitignore.HasUsableDirectoryEntries(entries) {
+		return coordinator.findCandidateForOwner(directory, ownerPath, canonicalDirectory)
+	}
+	if len(entries.Files) == 0 {
+		return configCandidate{}, false
+	}
+	if canonicalDirectory == "" {
+		canonicalDirectory = coordinator.physicalDirectory(directory)
+	}
+	useCaseSensitive := hostfs.VFSCaseSensitive(coordinator.fs)
+	for _, name := range AutoJSConfigFileNames {
+		if !gitignore.FindEntryName(entries.Files, name, useCaseSensitive) {
+			continue
+		}
+		candidatePath := tspath.CombinePaths(directory, name)
+		canonicalCandidate := tspath.CombinePaths(canonicalDirectory, name)
+		if isDefaultDiscoveryExcluded(candidatePath, coordinator.request.CWD, useCaseSensitive) ||
 			!hostfs.VFSFileExists(coordinator.fs, canonicalCandidate) {
 			continue
 		}

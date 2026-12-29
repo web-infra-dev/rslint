@@ -5,10 +5,13 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -19,7 +22,7 @@ import (
 type sharedDirectoryEntriesFS struct {
 	vfs.FS
 	entries     vfs.Entries
-	dirs        map[tspath.RootedDirectoryPath]bool
+	dirExists   map[string]bool
 	sensitivity tspath.CaseSensitivity
 }
 
@@ -28,7 +31,7 @@ func (fs *sharedDirectoryEntriesFS) CaseSensitivity() tspath.CaseSensitivity {
 }
 
 func (fs *sharedDirectoryEntriesFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
-	return fs.dirs[path]
+	return fs.dirExists[tspath.NormalizePath(path.AsString())]
 }
 
 func (fs *sharedDirectoryEntriesFS) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.Entries {
@@ -123,6 +126,8 @@ func assertOverlayParity(
 	queries []tspath.RootedDirectoryPath,
 ) {
 	t.Helper()
+	wrappedLive := BundledFS(CachedFS(live))
+	wrappedSnapshot := BundledFS(CachedFS(snapshot))
 	for _, dir := range queries {
 		wantExists := live.DirectoryExists(dir)
 		gotExists := snapshot.DirectoryExists(dir)
@@ -136,6 +141,20 @@ func assertOverlayParity(
 		}
 		if !slices.Equal(gotEntries.Directories, wantEntries.Directories) {
 			t.Errorf("GetAccessibleEntries(%q).Directories:\n  snapshot = %v\n  live     = %v", dir, gotEntries.Directories, wantEntries.Directories)
+		}
+		wantComplete := VFSGetAccessibleEntriesWithCompleteness(live, dir.AsString())
+		gotComplete := VFSGetAccessibleEntriesWithCompleteness(snapshot, dir.AsString())
+		if gotComplete.Complete != wantComplete.Complete ||
+			!slices.Equal(gotComplete.Files, wantComplete.Files) ||
+			!slices.Equal(gotComplete.Directories, wantComplete.Directories) {
+			t.Errorf("VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, gotComplete, wantComplete)
+		}
+		wantWrapped := VFSGetAccessibleEntriesWithCompleteness(wrappedLive, dir.AsString())
+		gotWrapped := VFSGetAccessibleEntriesWithCompleteness(wrappedSnapshot, dir.AsString())
+		if gotWrapped.Complete != wantWrapped.Complete ||
+			!slices.Equal(gotWrapped.Files, wantWrapped.Files) ||
+			!slices.Equal(gotWrapped.Directories, wantWrapped.Directories) {
+			t.Errorf("wrapped VFSGetAccessibleEntriesWithCompleteness(%q): snapshot=%+v, live=%+v", dir, gotWrapped, wantWrapped)
 		}
 	}
 }
@@ -486,7 +505,7 @@ func newTestOverlaySnapshot(fileCount int) *OverlayVFS {
 	}
 	base := &sharedDirectoryEntriesFS{
 		sensitivity: tspath.CaseSensitive,
-		dirs: map[tspath.RootedDirectoryPath]bool{
+		dirExists: map[string]bool{
 			"/repo/node_modules/react": true,
 		},
 		entries: vfs.Entries{
@@ -495,4 +514,406 @@ func newTestOverlaySnapshot(fileCount int) *OverlayVFS {
 		},
 	}
 	return NewTypedOverlayVFS(base, virtualFiles).Snapshot()
+}
+
+type embeddedOverlaySnapshotFS struct {
+	*OverlayVFS
+}
+
+func (f *embeddedOverlaySnapshotFS) SourceSnapshotFS() vfs.FS { return f.OverlayVFS }
+
+type emptyOverrideFS struct {
+	vfs.FS
+	emptyDir string
+}
+
+func (f *emptyOverrideFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(path.AsString()) == f.emptyDir {
+		return vfs.Entries{}
+	}
+	return f.FS.GetAccessibleEntries(path)
+}
+
+type completenessForwardingFS struct {
+	vfs.FS
+	realpathOverride map[string]string
+}
+
+func (f *completenessForwardingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if override, ok := f.realpathOverride[tspath.NormalizePath(path.AsString())]; ok {
+		return tspath.RootedPathFromAbsolute(override)
+	}
+	return f.FS.Realpath(path)
+}
+
+func (f *completenessForwardingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return GetAccessibleEntriesWithCompleteness(f.FS, path)
+}
+
+type transitioningDirectoryEntriesFS struct {
+	vfs.FS
+	dir          string
+	restore      bool
+	reads        atomic.Int64
+	laterEntries vfs.Entries
+	dirExists    bool
+}
+
+func (f *transitioningDirectoryEntriesFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseSensitive
+}
+
+func (f *transitioningDirectoryEntriesFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return tspath.NormalizePath(path.AsString()) == f.dir && f.dirExists
+}
+
+func (f *transitioningDirectoryEntriesFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(path.AsString()) != f.dir {
+		return vfs.Entries{}
+	}
+	read := f.reads.Add(1)
+	if f.restore && read > 1 {
+		return f.laterEntries
+	}
+	return vfs.Entries{}
+}
+
+func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
+	t.Parallel()
+
+	t.Run("overlay over existing empty or unreadable base directory is incomplete", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		overlay := NewTypedOverlayVFS(base, map[string]string{
+			"/repo/pkg/virtual.ts":    "export {};",
+			"/repo/pkg/sub/nested.ts": "export {};",
+			"/repo/virtual-only/a.ts": "export {};",
+		})
+
+		got := VFSGetAccessibleEntriesWithCompleteness(overlay, "/repo/pkg")
+		if got.Complete || got.IsComplete() {
+			t.Fatalf("existing base dir with empty base listing must be incomplete: %+v", got)
+		}
+		if !slices.Equal(got.Files, []string{"virtual.ts"}) || !slices.Equal(got.Directories, []string{"sub"}) {
+			t.Fatalf("overlay entries = %+v", got.Entries)
+		}
+
+		// Snapshot preserves the same completeness semantics, both directly
+		// and when wrapped by BundledFS(CachedFS(...)).
+		snap := overlay.Snapshot()
+		if gotSnap := VFSGetAccessibleEntriesWithCompleteness(snap, "/repo/pkg"); gotSnap.Complete || gotSnap.IsComplete() {
+			t.Fatalf("snapshot over existing empty base dir must be incomplete: %+v", gotSnap)
+		}
+		if gotSnapWrapped := VFSGetAccessibleEntriesWithCompleteness(BundledFS(CachedFS(snap)), "/repo/pkg"); gotSnapWrapped.IsComplete() {
+			t.Fatalf("BundledFS(CachedFS(snapshot)) over existing empty base dir must be incomplete: %+v", gotSnapWrapped)
+		}
+
+		// Purely virtual directory absent from base FS is complete.
+		virtualOnly := VFSGetAccessibleEntriesWithCompleteness(overlay, "/repo/virtual-only")
+		if !virtualOnly.Complete || !virtualOnly.IsComplete() {
+			t.Fatalf("purely virtual dir must be complete: %+v", virtualOnly)
+		}
+		if !slices.Equal(virtualOnly.Files, []string{"a.ts"}) {
+			t.Fatalf("virtual-only entries = %+v", virtualOnly.Entries)
+		}
+		if gotSnapVirtual := VFSGetAccessibleEntriesWithCompleteness(snap, "/repo/virtual-only"); !gotSnapVirtual.Complete || !gotSnapVirtual.IsComplete() {
+			t.Fatalf("snapshot over purely virtual dir must be complete: %+v", gotSnapVirtual)
+		}
+		if gotSnapVirtualWrapped := VFSGetAccessibleEntriesWithCompleteness(BundledFS(CachedFS(snap)), "/repo/virtual-only"); !gotSnapVirtualWrapped.IsComplete() {
+			t.Fatalf("BundledFS(CachedFS(snapshot)) over purely virtual dir must be complete: %+v", gotSnapVirtualWrapped)
+		}
+
+		// Wrapped in BundledFS(CachedFS(...)) and SourceSnapshotFS wrapper.
+		wrapped := BundledFS(CachedFS(overlay))
+		if gotWrapped := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg"); gotWrapped.IsComplete() {
+			t.Fatalf("BundledFS(CachedFS(overlay)) over existing empty base dir must be incomplete: %+v", gotWrapped)
+		}
+		if gotWrappedVirtual := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/virtual-only"); !gotWrappedVirtual.IsComplete() {
+			t.Fatalf("BundledFS(CachedFS(overlay)) over purely virtual dir must be complete: %+v", gotWrappedVirtual)
+		}
+		embedded := &embeddedOverlaySnapshotFS{OverlayVFS: overlay}
+		if gotEmbedded := VFSGetAccessibleEntriesWithCompleteness(embedded, "/repo/pkg"); gotEmbedded.IsComplete() {
+			t.Fatalf("embedded overlay wrapper over existing empty base dir must be incomplete: %+v", gotEmbedded)
+		}
+	})
+
+	t.Run("overlay over readable non-empty base directory is complete", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			entries:   vfs.Entries{Files: []string{"disk.ts"}},
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		overlay := NewTypedOverlayVFS(base, map[string]string{
+			"/repo/pkg/virtual.ts": "export {};",
+		})
+		for _, candidate := range []vfs.FS{overlay, overlay.Snapshot(), BundledFS(CachedFS(overlay)), BundledFS(CachedFS(overlay.Snapshot()))} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
+			if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
+				t.Fatalf("%T readable base + overlay = %+v", candidate, got)
+			}
+		}
+
+		// Overwriting the only disk file stays complete.
+		overwrite := NewTypedOverlayVFS(base, map[string]string{
+			"/repo/pkg/disk.ts": "edited",
+		})
+		for _, candidate := range []vfs.FS{overwrite, overwrite.Snapshot(), BundledFS(CachedFS(overwrite)), BundledFS(CachedFS(overwrite.Snapshot()))} {
+			if gotOverwrite := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg"); !gotOverwrite.IsComplete() {
+				t.Fatalf("%T overwriting readable base file must stay complete: %+v", candidate, gotOverwrite)
+			}
+		}
+	})
+
+	t.Run("nested overlays preserve incompleteness from unreadable base", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		inner := NewTypedOverlayVFS(base, map[string]string{"/repo/pkg/a.ts": ""})
+		outer := NewTypedOverlayVFS(inner, map[string]string{"/repo/pkg/b.ts": ""})
+		for _, candidate := range []vfs.FS{outer, outer.Snapshot(), BundledFS(CachedFS(outer)), BundledFS(CachedFS(outer.Snapshot()))} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
+			if got.IsComplete() {
+				t.Fatalf("%T nested overlay over existing empty base must be incomplete: %+v", candidate, got)
+			}
+			if !slices.Equal(got.Files, []string{"a.ts", "b.ts"}) {
+				t.Fatalf("%T nested overlay files = %v", candidate, got.Files)
+			}
+		}
+
+		// Purely virtual nested overlays stay complete.
+		virtualInner := NewTypedOverlayVFS(base, map[string]string{"/repo/virtual/a.ts": ""})
+		virtualOuter := NewTypedOverlayVFS(virtualInner, map[string]string{"/repo/virtual/b.ts": ""})
+		for _, candidate := range []vfs.FS{virtualOuter, virtualOuter.Snapshot(), BundledFS(CachedFS(virtualOuter)), BundledFS(CachedFS(virtualOuter.Snapshot()))} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/virtual")
+			if !got.IsComplete() {
+				t.Fatalf("%T nested purely virtual overlay must be complete: %+v", candidate, got)
+			}
+		}
+	})
+
+	t.Run("custom GetAccessibleEntries override is never bypassed", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			entries:   vfs.Entries{Files: []string{"disk.ts"}},
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		overlay := NewOverlayVFS(base, map[string]string{"/repo/pkg/virtual.ts": ""})
+		wrapped := &emptyOverrideFS{FS: overlay, emptyDir: "/repo/pkg"}
+		got := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+		if got.IsComplete() || len(got.Files) != 0 || len(got.Directories) != 0 {
+			t.Fatalf("emptyOverrideFS must not be bypassed: %+v", got)
+		}
+	})
+
+	t.Run("AccessibleDirectoryEntriesFS wrapper forwards completeness and preserves Realpath", func(t *testing.T) {
+		t.Parallel()
+		base := &sharedDirectoryEntriesFS{
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		for _, overlay := range []*OverlayVFS{
+			NewTypedOverlayVFS(base, map[string]string{
+				"/repo/pkg/virtual.ts":    "export {};",
+				"/repo/virtual-only/a.ts": "export {};",
+			}),
+			NewTypedOverlayVFS(base, map[string]string{
+				"/repo/pkg/virtual.ts":    "export {};",
+				"/repo/virtual-only/a.ts": "export {};",
+			}).Snapshot(),
+		} {
+			forwarded := &completenessForwardingFS{
+				FS: overlay,
+				realpathOverride: map[string]string{
+					"/repo/pkg/virtual.ts": "/canonical/pkg/virtual.ts",
+				},
+			}
+			if got := forwarded.Realpath("/repo/pkg/virtual.ts").AsString(); got != "/canonical/pkg/virtual.ts" {
+				t.Fatalf("Realpath override lost: got %q", got)
+			}
+			outer := NewTypedOverlayVFS(forwarded, map[string]string{
+				"/repo/pkg/outer.ts":      "export {};",
+				"/repo/virtual-only/b.ts": "export {};",
+			})
+			for _, candidate := range []vfs.FS{
+				forwarded,
+				BundledFS(CachedFS(forwarded)),
+				outer,
+				outer.Snapshot(),
+				BundledFS(CachedFS(outer)),
+				BundledFS(CachedFS(outer.Snapshot())),
+			} {
+				if got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg"); got.IsComplete() {
+					t.Fatalf("%T over existing empty base dir must be incomplete: %+v", candidate, got)
+				}
+				if got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/virtual-only"); !got.IsComplete() {
+					t.Fatalf("%T over purely virtual dir must be complete: %+v", candidate, got)
+				}
+			}
+		}
+
+		readableBase := &sharedDirectoryEntriesFS{
+			entries:   vfs.Entries{Files: []string{"disk.ts"}},
+			dirExists: map[string]bool{"/repo/pkg": true},
+		}
+		readableOverlay := NewTypedOverlayVFS(readableBase, map[string]string{
+			"/repo/pkg/virtual.ts": "export {};",
+		})
+		forwardedReadable := &completenessForwardingFS{FS: readableOverlay}
+		for _, candidate := range []vfs.FS{forwardedReadable, BundledFS(CachedFS(forwardedReadable))} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, "/repo/pkg")
+			if !got.IsComplete() || !slices.Equal(got.Files, []string{"disk.ts", "virtual.ts"}) {
+				t.Fatalf("%T over readable base + overlay = %+v", candidate, got)
+			}
+		}
+	})
+
+	t.Run("real execute-only directory with overlay reports incomplete", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("execute-only directory test requires non-root Unix")
+		}
+		root := t.TempDir()
+		pkgDir := filepath.Join(root, "pkg")
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkgDir, "disk.ts"), []byte("export {};"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(pkgDir, 0o111); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(pkgDir, 0o755) })
+		if _, err := os.ReadDir(pkgDir); !os.IsPermission(err) {
+			t.Skip("filesystem does not enforce execute-only directories")
+		}
+
+		normPkg := tspath.NormalizePath(pkgDir)
+		overlay := NewTypedOverlayVFS(NewCachedDiskFS(), map[string]string{
+			tspath.CombinePaths(normPkg, "virtual.ts"): "export {};",
+		})
+		for _, candidate := range []vfs.FS{overlay, overlay.Snapshot()} {
+			got := VFSGetAccessibleEntriesWithCompleteness(candidate, normPkg)
+			if got.IsComplete() {
+				t.Fatalf("%T execute-only disk dir with overlay must be incomplete: %+v", candidate, got)
+			}
+			if !slices.Equal(got.Files, []string{"virtual.ts"}) {
+				t.Fatalf("%T execute-only disk dir overlay files = %v, want [virtual.ts]", candidate, got.Files)
+			}
+		}
+	})
+
+	t.Run("cached overlay binds entries and completeness to one observation without retrying", func(t *testing.T) {
+		t.Parallel()
+
+		for _, indexed := range []bool{false, true} {
+			for _, restore := range []bool{false, true} {
+				for _, entriesFirst := range []bool{false, true} {
+					name := fmt.Sprintf("indexed=%v/restore=%v/entriesFirst=%v", indexed, restore, entriesFirst)
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						base := &transitioningDirectoryEntriesFS{
+							dir:          "/repo/pkg",
+							restore:      restore,
+							laterEntries: vfs.Entries{Files: []string{"disk.ts", ".gitignore"}},
+							dirExists:    true,
+						}
+						overlay := NewTypedOverlayVFS(base, map[string]string{
+							"/repo/pkg/virtual.ts": "export {};",
+						})
+						if indexed {
+							overlay = overlay.Snapshot()
+						}
+						wrapped := BundledFS(CachedFS(overlay))
+
+						if entriesFirst {
+							raw := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
+							if !slices.Equal(raw.Files, []string{"virtual.ts"}) {
+								t.Fatalf("initial GetAccessibleEntries = %+v, want [virtual.ts]", raw)
+							}
+						}
+
+						got := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						if got.Complete || got.IsComplete() {
+							t.Fatalf("first observation over unreadable base must stay incomplete: %+v", got)
+						}
+						if !slices.Equal(got.Files, []string{"virtual.ts"}) {
+							t.Fatalf("files = %v, want [virtual.ts]", got.Files)
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("underlying reads after first listing = %d, want 1", reads)
+						}
+
+						// Repeated reads through both entrypoints hit the same cached observation.
+						again := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						rawAgain := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
+						if again.Complete || !slices.Equal(again.Files, []string{"virtual.ts"}) || !slices.Equal(rawAgain.Files, []string{"virtual.ts"}) {
+							t.Fatalf("cached repeat mismatch: withCompleteness=%+v raw=%+v", again, rawAgain)
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("underlying reads after cached repeats = %d, want 1", reads)
+						}
+
+						// DirectoryEntriesComplete never re-reads the base or wrapper.
+						rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
+						if DirectoryEntriesComplete(overlay, rootedDir, got.Entries) {
+							t.Fatal("DirectoryEntriesComplete must not re-read overlay base to mark stale entries complete")
+						}
+						if DirectoryEntriesComplete(&completenessForwardingFS{FS: overlay}, rootedDir, got.Entries) {
+							t.Fatal("DirectoryEntriesComplete must not re-read AccessibleDirectoryEntriesFS")
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("DirectoryEntriesComplete caused extra base reads: %d, want 1", reads)
+						}
+
+						// Invalidating or advancing the cached view observes the new state cleanly.
+						next := NextSourceFS(wrapped)
+						nextGot := VFSGetAccessibleEntriesWithCompleteness(next, "/repo/pkg")
+						if restore {
+							if !nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{".gitignore", "disk.ts", "virtual.ts"}) {
+								t.Fatalf("NextSourceFS after restore = %+v", nextGot)
+							}
+						} else if nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{"virtual.ts"}) {
+							t.Fatalf("NextSourceFS without restore = %+v", nextGot)
+						}
+						if reads := base.reads.Load(); reads != 2 {
+							t.Fatalf("reads after NextSourceFS = %d, want 2", reads)
+						}
+
+						InvalidateSourceFS(wrapped, false)
+						refreshed := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						if restore && !refreshed.IsComplete() {
+							t.Fatalf("InvalidateSourceFS did not refresh completeness: %+v", refreshed)
+						}
+						if reads := base.reads.Load(); reads != 3 {
+							t.Fatalf("reads after InvalidateSourceFS = %d, want 3", reads)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("bundled paths report completeness without consulting base", func(t *testing.T) {
+		t.Parallel()
+		if !bundled.Embedded {
+			t.Skip("requires embedded bundled libs")
+		}
+		base := &transitioningDirectoryEntriesFS{dir: "/repo/pkg"}
+		fsys := BundledFS(CachedFS(base))
+
+		libs := VFSGetAccessibleEntriesWithCompleteness(fsys, bundled.LibPath().AsString())
+		if !libs.IsComplete() || len(libs.Files) == 0 {
+			t.Fatalf("bundled libs completeness = %+v", libs)
+		}
+		missing := VFSGetAccessibleEntriesWithCompleteness(fsys, "bundled:///nonexistent")
+		if missing.Complete || missing.IsComplete() || len(missing.Files) != 0 || len(missing.Directories) != 0 {
+			t.Fatalf("bundled nonexistent completeness = %+v", missing)
+		}
+		if reads := base.reads.Load(); reads != 0 {
+			t.Fatalf("bundled queries consulted base %d times, want 0", reads)
+		}
+	})
 }

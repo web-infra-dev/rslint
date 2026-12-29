@@ -3,7 +3,6 @@ package lsp
 import (
 	"net/url"
 
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -174,7 +173,7 @@ func (s *Server) selectDocumentConfig(lintFile target.File) documentConfigSelect
 		// owner selection, Git collection, and authored path bases cannot observe
 		// different config-directory aliases within one document operation.
 		if s.fs != nil {
-			evaluationFS = newConfigSnapshotFS(bundled.WrapFS(cachedvfs.From(s.fs)))
+			evaluationFS = newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(s.fs)))
 		}
 		if len(s.jsConfigs) > 0 {
 			jsOwnerIndex = target.NewOwnerIndex(s.jsConfigs, evaluationFS)

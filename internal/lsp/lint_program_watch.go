@@ -127,6 +127,11 @@ func (fs *lintTrackingFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) 
 	return fs.Inner.GetAccessibleEntries(path)
 }
 
+func (fs *lintTrackingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	fs.SeenFiles.Add(lintProgramDirectoryWatchRootedPath(path.AsString()))
+	return hostfs.GetAccessibleEntriesWithCompleteness(fs.Inner, path)
+}
+
 func isDiskPathRoot(path string) bool {
 	rootLength := tspath.GetEncodedRootLength(path)
 	return rootLength > 0 && rootLength == len(path)

@@ -828,3 +828,4 @@ doesn
 ruleruntime
 ruleschema
 typeglobals
+globmatch

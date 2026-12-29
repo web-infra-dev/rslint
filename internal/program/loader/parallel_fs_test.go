@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -607,6 +608,60 @@ func TestParallelProgramFSCachesMetadataAndInvalidatesOnAllMutations(t *testing.
 	if fileCalls != 5 || dirCalls != 5 || entriesCalls != 5 || realpathCalls != 4 || statCalls != 5 {
 		t.Fatalf("mutation invalidation counts mismatch: file=%d dir=%d entries=%d real=%d stat=%d, want 5/5/5/4/5",
 			fileCalls, dirCalls, entriesCalls, realpathCalls, statCalls)
+	}
+}
+
+func TestParallelProgramFSSingleObservationCompleteness(t *testing.T) {
+	t.Parallel()
+
+	var reads atomic.Int64
+	base := &parallelProgramTestFS{
+		FS: osvfs.FS(),
+		directoryExists: func(path tspath.RootedDirectoryPath) bool {
+			return tspath.NormalizePath(path.AsString()) == "/repo/pkg"
+		},
+		getAccessibleEntries: func(path tspath.RootedDirectoryPath) vfs.Entries {
+			if tspath.NormalizePath(path.AsString()) != "/repo/pkg" {
+				return vfs.Entries{}
+			}
+			if reads.Add(1) == 1 {
+				return vfs.Entries{}
+			}
+			return vfs.Entries{Files: []string{"disk.ts"}}
+		},
+		writeFile: func(tspath.RootedFilePath, string) error {
+			return nil
+		},
+	}
+	overlay := hostfs.NewTypedOverlayVFS(base, map[string]string{
+		"/repo/pkg/virtual.ts": "export {};",
+	})
+	cached := testParallelFS(overlay)
+
+	first := hostfs.VFSGetAccessibleEntriesWithCompleteness(cached, "/repo/pkg")
+	if first.Complete || first.IsComplete() || !slices.Equal(first.Files, []string{"virtual.ts"}) {
+		t.Fatalf("first observation = %+v, want incomplete [virtual.ts]", first)
+	}
+	if second := hostfs.VFSGetAccessibleEntriesWithCompleteness(cached, "/repo/pkg"); second.Complete || !slices.Equal(second.Files, []string{"virtual.ts"}) {
+		t.Fatalf("cached observation = %+v, want incomplete [virtual.ts]", second)
+	}
+	if raw := hostfs.VFSGetAccessibleEntries(cached, "/repo/pkg"); !slices.Equal(raw.Files, []string{"virtual.ts"}) {
+		t.Fatalf("cached raw entries = %+v, want [virtual.ts]", raw)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("underlying reads = %d, want 1", got)
+	}
+
+	// Mutation invalidates the cached entries generation.
+	if err := cached.WriteFile("/repo/pkg/other.ts", "export {};"); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	after := hostfs.VFSGetAccessibleEntriesWithCompleteness(cached, "/repo/pkg")
+	if !after.IsComplete() || !slices.Equal(after.Files, []string{"disk.ts", "virtual.ts"}) {
+		t.Fatalf("post-invalidation observation = %+v, want complete [disk.ts virtual.ts]", after)
+	}
+	if got := reads.Load(); got != 2 {
+		t.Fatalf("underlying reads after invalidation = %d, want 2", got)
 	}
 }
 

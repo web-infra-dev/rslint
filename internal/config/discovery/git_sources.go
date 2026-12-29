@@ -69,9 +69,14 @@ func isSymlinkDirectoryChild(
 	entries vfs.Entries,
 ) bool {
 	if entries.Symlinks != nil {
-		for symlink := range entries.Symlinks {
-			if symlink == name || (!hostfs.VFSCaseSensitive(fsys) && strings.EqualFold(symlink, name)) {
-				return true
+		if _, ok := entries.Symlinks[name]; ok {
+			return true
+		}
+		if !hostfs.VFSCaseSensitive(fsys) {
+			for symlink := range entries.Symlinks {
+				if strings.EqualFold(symlink, name) {
+					return true
+				}
 			}
 		}
 		return false

@@ -11,11 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/discovery"
@@ -419,7 +417,7 @@ func (s *Server) refreshConfig(ctx context.Context) (configRefreshResponse, erro
 	// would make file creation/deletion and .gitignore edits invisible to later
 	// refreshes; retaining the committed resolver retains only the last-good
 	// generation's path identity snapshot.
-	snapshotFS := newConfigSnapshotFS(bundled.WrapFS(cachedvfs.From(s.fs)))
+	snapshotFS := newConfigSnapshotFS(hostfs.BundledFS(hostfs.CachedFS(s.fs)))
 	loader := &lspConfigModuleLoader{server: s}
 	cwd := tspath.NormalizePath(s.cwd)
 	directories := config.ResolveDirectoryIdentities([]string{cwd}, snapshotFS)

@@ -3772,6 +3772,138 @@ async function awaited() { const result = await promise; return result; }
 	}
 }
 
+func TestHandleLintCanonicalFilesPreservesIncompleteOverlayOnExecuteOnlyDir(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("execute-only directory test requires non-root Unix")
+	}
+	physical, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(physical)
+	pkg := tspath.CombinePaths(root, "pkg")
+	input := tspath.CombinePaths(pkg, "input.js")
+	childConfig := tspath.CombinePaths(pkg, "rslint.config.js")
+	writeProgramTestFiles(t, root, map[string]string{
+		".git/HEAD":            "ref: refs/heads/main\n",
+		"rslint.config.js":     "export default [];\n",
+		"pkg/rslint.config.js": "export default [];\n",
+		"pkg/.gitignore":       "input.js\n",
+		"pkg/input.js":         "debugger;\n",
+	})
+	if err := os.Chmod(pkg, 0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(pkg, 0o755) })
+	if _, err := os.ReadDir(pkg); !os.IsPermission(err) {
+		t.Skip("requires an execute-only directory and an unprivileged user")
+	}
+	for _, file := range []string{input, childConfig, tspath.CombinePaths(pkg, ".gitignore")} {
+		if _, err := os.ReadFile(file); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, useHint := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canonicalFiles=%v", useHint), func(t *testing.T) {
+			var requested []string
+			entries := mustAPIConfig(t, `[{"rules":{"no-debugger":"error"}}]`)
+			requester := apiRequesterFunc(func(_ context.Context, kind ipc.MessageKind, payload any) (*ipc.Message, error) {
+				switch kind {
+				case api.KindLoadConfigs:
+					load := payload.(discovery.ConfigLoadBatchRequest)
+					response := discovery.ConfigLoadBatchResponse{TransactionID: load.TransactionID}
+					for _, candidate := range load.Candidates {
+						requested = append(requested, candidate.ConfigPath)
+						response.Results = append(response.Results, discovery.ConfigLoadResult{
+							ID: candidate.ID, Status: "loaded", Entries: entries,
+						})
+					}
+					return ipc.NewMessage(ipc.KindResponse, 1, response)
+				case api.KindActivateConfigs:
+					activate := payload.(discovery.ConfigActivationRequest)
+					return ipc.NewMessage(ipc.KindResponse, 1, discovery.ConfigActivationResponse{TransactionID: activate.TransactionID})
+				default:
+					return nil, fmt.Errorf("unexpected reverse request %q", kind)
+				}
+			})
+			request := api.LintRequest{
+				WorkingDirectory:    root,
+				Files:               []string{input},
+				FileScanDirectories: [][]string{{root}},
+				FileContents:        map[string]string{input: "debugger;\n"},
+				ConfigDiscovery:     &api.ConfigDiscoveryRequest{},
+			}
+			if useHint {
+				request.CanonicalFiles = []string{input}
+			}
+			result, err := (&Handler{}).HandleLintWithContext(context.Background(), request, requester)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(requested, childConfig) {
+				t.Errorf("requested configs = %v, missing %s", requested, childConfig)
+			}
+			if result.FileCount != 0 || len(result.Diagnostics) != 0 {
+				t.Errorf("pkg/.gitignore should exclude pkg/input.js: files=%d diagnostics=%d", result.FileCount, len(result.Diagnostics))
+			}
+		})
+	}
+}
+
+func TestHandleLintListOnlyDirInaccessibleGitMarkerKeepsParentGitignore(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("list-only directory test requires non-root Unix")
+	}
+	physical, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := tspath.NormalizePath(physical)
+	dir := tspath.CombinePaths(root, "pkg")
+	input := tspath.CombinePaths(dir, "input.js")
+	marker := tspath.CombinePaths(dir, ".git")
+	writeProgramTestFiles(t, root, map[string]string{
+		".git/HEAD":     "ref: refs/heads/main\n",
+		".gitignore":    "input.js\n",
+		"pkg/.git/HEAD": "ref: refs/heads/main\n",
+		"pkg/input.js":  "debugger;\n",
+	})
+	if err := os.Chmod(dir, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	_, statErr := os.Stat(marker)
+	fs := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
+	listing := hostfs.VFSGetAccessibleEntriesWithCompleteness(fs, dir)
+	if !slices.Contains(listing.Directories, ".git") || !os.IsPermission(statErr) {
+		t.Skip("requires directory listing without search permission")
+	}
+	if hostfs.VFSDirectoryExists(fs, marker) || hostfs.VFSFileExists(fs, marker) {
+		t.Fatal("expected the marker to be inaccessible")
+	}
+	for _, scanned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("scanned=%v", scanned), func(t *testing.T) {
+			request := api.LintRequest{
+				WorkingDirectory: root,
+				ConfigDirectory:  root,
+				Config:           json.RawMessage(`[{"rules":{"no-debugger":"error"}}]`),
+				Files:            []string{input},
+				FileContents:     map[string]string{input: "debugger;\n"},
+			}
+			if scanned {
+				request.FileScanDirectories = [][]string{{root}}
+			}
+			result, err := (&Handler{}).HandleLint(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.FileCount != 0 || len(result.Diagnostics) != 0 {
+				t.Errorf("inaccessible marker reset parent .gitignore: files=%d diagnostics=%d", result.FileCount, len(result.Diagnostics))
+			}
+		})
+	}
+}
+
 func (f apiRequesterFunc) NewRequestOutput(ctx context.Context) (*ipc.RequestOutput, error) {
 	return ipc.NewRequestOutput(ctx), nil
 }

@@ -1,6 +1,7 @@
 package hostfs
 
 import (
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 )
@@ -115,4 +116,178 @@ func VFSGetAccessibleEntries(fsys vfs.FS, path string) vfs.Entries {
 		return fsys.GetAccessibleEntries(rooted)
 	}
 	return vfs.Entries{}
+}
+
+// AccessibleDirectoryEntries pairs a directory's entries with whether the
+// listing is complete enough to prove that unlisted names do not exist.
+// When Complete is false (for example, an empty listing from an execute-only
+// directory or an overlay listing merged over an unreadable base directory),
+// callers may still enumerate Entries but must fall back to direct probes
+// before treating unlisted names as absent.
+type AccessibleDirectoryEntries struct {
+	vfs.Entries
+	Complete bool
+}
+
+// IsComplete reports whether the listing is complete and non-empty.
+func (e AccessibleDirectoryEntries) IsComplete() bool {
+	return e.Complete && hasDirectoryEntries(e.Entries)
+}
+
+func hasDirectoryEntries(entries vfs.Entries) bool {
+	return len(entries.Files) > 0 || len(entries.Directories) > 0
+}
+
+// AccessibleDirectoryEntriesFS is implemented by VFS wrappers that know
+// whether their directory listings are complete (for example, overlays or
+// wrappers delegating to an underlying filesystem).
+type AccessibleDirectoryEntriesFS interface {
+	GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries
+}
+
+type directoryEntriesCompletenessFS interface {
+	directoryEntriesComplete(path tspath.RootedDirectoryPath, entries vfs.Entries) bool
+}
+
+// VFSGetAccessibleEntriesWithCompleteness lists entries in path via fsys and
+// reports whether the listing can be trusted as complete proof that unlisted
+// names are absent.
+func VFSGetAccessibleEntriesWithCompleteness(fsys vfs.FS, path string) AccessibleDirectoryEntries {
+	if fsys == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	rooted, ok := RootedDirectoryPath(path)
+	if !ok {
+		return AccessibleDirectoryEntries{}
+	}
+	return GetAccessibleEntriesWithCompleteness(fsys, rooted)
+}
+
+// GetAccessibleEntriesWithCompleteness lists entries in path via fsys and
+// reports whether the listing can be trusted as complete proof that unlisted
+// names are absent. Wrappers implementing [AccessibleDirectoryEntriesFS] should
+// delegate to this helper so completeness is preserved across layers.
+func GetAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	return getAccessibleEntriesComplete(fsys, path)
+}
+
+// DirectoryEntriesComplete reports whether pre-fetched entries for path from
+// fsys can be trusted as complete proof that unlisted names are absent without
+// performing a fresh directory read. It returns false conservatively whenever
+// completeness cannot be proven from pre-fetched entries alone; prefer
+// [GetAccessibleEntriesWithCompleteness] for atomic single-observation reads.
+func DirectoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
+	return directoryEntriesComplete(fsys, path, entries)
+}
+
+func getAccessibleEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	if fsys == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	if completer, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+		return completer.GetAccessibleEntriesWithCompleteness(path)
+	}
+	entries := fsys.GetAccessibleEntries(path)
+	return AccessibleDirectoryEntries{
+		Entries:  entries,
+		Complete: directoryEntriesComplete(fsys, path, entries),
+	}
+}
+
+func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
+	if !hasDirectoryEntries(entries) {
+		return false
+	}
+	for fsys != nil {
+		switch current := fsys.(type) {
+		case *OverlayVFS:
+			return current.directoryEntriesComplete(path, entries)
+		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			if bundled.IsBundled(path.AsString()) {
+				return true
+			}
+			fsys = current.base
+			continue
+		case *cachedBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		case *bomTrackingDiskFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		}
+		if checker, ok := fsys.(directoryEntriesCompletenessFS); ok {
+			return checker.directoryEntriesComplete(path, entries)
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			next := provider.SourceSnapshotFS()
+			if next == nil || next == fsys {
+				return true
+			}
+			fsys = next
+			continue
+		}
+		if _, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+			// Never re-read an AccessibleDirectoryEntriesFS to infer completeness
+			// for pre-fetched entries: a fresh observation could disagree with
+			// the listing already returned to the caller.
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath) bool {
+	for fsys != nil {
+		switch current := fsys.(type) {
+		case *OverlayVFS:
+			return true
+		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			if bundled.IsBundled(path.AsString()) {
+				return false
+			}
+			fsys = current.base
+			continue
+		case *cachedBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		case *bomTrackingDiskFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		}
+		if _, ok := fsys.(directoryEntriesCompletenessFS); ok {
+			return true
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			next := provider.SourceSnapshotFS()
+			if next == nil || next == fsys {
+				return false
+			}
+			fsys = next
+			continue
+		}
+		if _, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+			return true
+		}
+		return false
+	}
+	return false
 }

@@ -3,13 +3,22 @@
 package gitignore
 
 import (
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
-	"github.com/microsoft/TypeScript/tsc/shim/vfs"
-	"gotest.tools/v3/assert"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/bmatcuk/doublestar/v4"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"gotest.tools/v3/assert"
 )
 
 func TestConvertGitignoreToGlobs_DirectoryPattern(t *testing.T) {
@@ -706,4 +715,574 @@ func convertSinglePattern(line string, baseDir string) string {
 		return ""
 	}
 	return patterns[0].Glob
+}
+
+func TestCompiledNodePatternMatchesDoublestarParity(t *testing.T) {
+	gitignoreInputs := []struct {
+		baseDir string
+		content string
+	}{
+		{
+			baseDir: "",
+			content: strings.Join([]string{
+				"**",
+				"*",
+				"dist/",
+				"build",
+				"/artifacts/",
+				"/dist-*",
+				"/*.log",
+				"*.log",
+				"*.d.ts",
+				"dist-*",
+				"foo/**",
+				"foo/**/",
+				"**/cache/**",
+				"**/cache/**/*.log",
+				"packages/*/temp",
+				"a/**/b",
+				"report.[0-9]*.json",
+				"\\!important",
+				"\\#generated",
+				"literal\\*.ts",
+				"{one,two}",
+				"CASE-DIR/",
+				"!dist-keep/",
+				"!foo/keep/",
+			}, "\n") + "\n",
+		},
+		{
+			baseDir: "packages/app",
+			content: strings.Join([]string{
+				"**",
+				"*",
+				"tmp/",
+				"*.gen.ts",
+				"dist-*",
+				"/local-out/",
+				"sub/**",
+				"!tmp-keep/",
+			}, "\n") + "\n",
+		},
+		{
+			baseDir: "!pkg[1]{x}",
+			content: "ignored/\n*.tmp\n",
+		},
+	}
+
+	candidates := []string{
+		"",
+		"dist",
+		"a/dist",
+		"dist/sub",
+		"dist-a",
+		"dist-",
+		"a/dist-a",
+		"dist-a/sub",
+		"dist-keep",
+		"a/dist-keep",
+		"build",
+		"artifacts",
+		"a/artifacts",
+		"a.log",
+		".log",
+		"a/b.log",
+		"a/.log",
+		"dir.log/sub",
+		"foo",
+		"foo/a",
+		"foo/keep",
+		"foo/a/b",
+		"foobar/a",
+		"cache",
+		"cache/cache",
+		"cache/a",
+		"cache/.log",
+		"a/cache",
+		"a/cache/b",
+		"a/cache/x.log",
+		"a/cache.log",
+		"packages/x/temp",
+		"packages/app",
+		"packages/app/tmp",
+		"packages/app/a/b/tmp",
+		"packages/app/tmp/sub",
+		"packages/app/tmp-keep",
+		"packages/app/local-out",
+		"packages/app/sub",
+		"packages/app/sub/child",
+		"packages/app/x.gen.ts",
+		"packages/app/a/x.gen.ts",
+		"packages/app/dist-1",
+		"packages/other/tmp",
+		"a/b",
+		"a/x/y/b",
+		"a/b/c",
+		"report.1.json",
+		"!important",
+		"dir/!important",
+		"#generated",
+		"literal*.ts",
+		"{one,two}",
+		"case-dir",
+		"Case-Dir",
+		"a/CASE-DIR",
+		"!pkg[1]{x}/ignored",
+		"!pkg[1]{x}/sub/ignored",
+		"!pkg1x/ignored",
+		"bad\xff-name",
+		"bad" + string(utf8.RuneError) + "-name",
+	}
+
+	seenKinds := make(map[globmatch.Kind]bool)
+	for _, useCaseSensitive := range []bool{true, false} {
+		for _, input := range gitignoreInputs {
+			patterns := convertGitignoreToPatterns(input.content, input.baseDir)
+			// Also cover direct glob shapes like "**/cache/**/*.log" and "/*.log".
+			patterns = append(patterns,
+				Pattern{NodeGlob: "**/cache/**/*.log"},
+				Pattern{NodeGlob: "/*.log"},
+				Pattern{NodeGlob: "*.log"},
+				Pattern{NodeGlob: "dist-*"},
+				Pattern{NodeGlob: "a/**/b"},
+			)
+			for _, pattern := range patterns {
+				compiled := compileNodePattern(pattern, useCaseSensitive)
+				seenKinds[compiled.glob.Kind()] = true
+				rawGlob := pattern.NodeGlob
+				if pattern.ContentsOnly {
+					rawGlob += "/*"
+				}
+				for _, rel := range candidates {
+					cand := rel
+					refGlob := rawGlob
+					if !useCaseSensitive {
+						cand = strings.ToLower(cand)
+						refGlob = strings.ToLower(refGlob)
+					}
+					lastSlash := strings.LastIndexByte(cand, '/')
+					baseName := cand[lastSlash+1:]
+					got := compiled.glob.MatchSplit(cand, baseName, lastSlash)
+					want := doublestar.MatchUnvalidated(refGlob, cand)
+					if got != want {
+						t.Fatalf(
+							"parity mismatch (caseSensitive=%v, kind=%d, glob=%q, rel=%q): got=%v want=%v",
+							useCaseSensitive, compiled.glob.Kind(), rawGlob, rel, got, want,
+						)
+					}
+				}
+			}
+		}
+	}
+
+	for _, kind := range []globmatch.Kind{
+		globmatch.KindFallback,
+		globmatch.KindAnyNonEmpty,
+		globmatch.KindLiteral,
+		globmatch.KindAnyDepthBasename,
+		globmatch.KindAnyDepthSuffix,
+		globmatch.KindAnyDepthBasenamePrefix,
+		globmatch.KindStarSuffix,
+		globmatch.KindStarPrefix,
+		globmatch.KindDirAnyDepthBasename,
+		globmatch.KindDirAnyDepthSuffix,
+		globmatch.KindAnyDepthDirSuffix,
+	} {
+		if !seenKinds[kind] {
+			t.Errorf("expected globmatch.Kind %d to be exercised by parity test", kind)
+		}
+	}
+}
+
+func TestCursorEnterWindowsAndUNCFastPathParity(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		root             string
+		useCaseSensitive bool
+		gitignore        string
+		dir              string
+		wantBlocked      bool
+		wantReachable    bool
+	}{
+		{
+			name:             "windows drive mixed case ignored",
+			root:             "C:/Repo",
+			useCaseSensitive: false,
+			gitignore:        "Dist/\n!Dist-Keep/\n",
+			dir:              "c:/repo/packages/dist",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "windows drive mixed case reopened",
+			root:             "C:/Repo",
+			useCaseSensitive: false,
+			gitignore:        "Dist-*/\n!Dist-Keep/\n",
+			dir:              "c:/repo/packages/DIST-KEEP",
+			wantBlocked:      false,
+			wantReachable:    true,
+		},
+		{
+			name:             "windows backslashes normalized",
+			root:             `C:\Repo`,
+			useCaseSensitive: false,
+			gitignore:        "dist/\n",
+			dir:              `c:\repo\packages\dist`,
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "windows drive root child",
+			root:             "C:/",
+			useCaseSensitive: false,
+			gitignore:        "dist/\n",
+			dir:              "c:/dist",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "unc share mixed case",
+			root:             "//server/share/Repo",
+			useCaseSensitive: true,
+			gitignore:        "dist/\n",
+			dir:              "//SERVER/SHARE/repo/dist",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "posix root rejects unc path",
+			root:             "/",
+			useCaseSensitive: true,
+			gitignore:        "dist/\n",
+			dir:              "//server/share/repo",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "hidden dot directory segment stays on fast path",
+			root:             "/repo",
+			useCaseSensitive: true,
+			gitignore:        ".cache/\n",
+			dir:              "/repo/packages/.cache",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "parent segment normalizes cleanly",
+			root:             "/repo",
+			useCaseSensitive: true,
+			gitignore:        "dist/\n",
+			dir:              "/repo/src/../dist",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "parent segment escaping root is blocked",
+			root:             "/repo",
+			useCaseSensitive: true,
+			gitignore:        "dist/\n",
+			dir:              "/repo/../other",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "partial unc server root does not match share path",
+			root:             "//server",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "//server/share/pkg",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "partial unc server trailing slash does not match share path",
+			root:             "//server/",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "//server/share/pkg",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "file url root does not cross into drive volume root",
+			root:             "file:///",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "file:///c:/pkg",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "untitled root allows non-dynamic child",
+			root:             "^/",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "^/untitled/auth/file",
+			wantBlocked:      false,
+			wantReachable:    true,
+		},
+		{
+			name:             "untitled root does not cross into dynamic uri authority root",
+			root:             "^/",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "^/~ts-uri~/untitled/auth/file",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "dynamic uri scheme prefix does not cross into authority root",
+			root:             "^/~ts-uri~/untitled",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "^/~ts-uri~/untitled/auth/file",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "double slash root does not panic or match share",
+			root:             "//",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "//server/share/pkg",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+		{
+			name:             "triple slash root does not panic or match share",
+			root:             "///",
+			useCaseSensitive: true,
+			gitignore:        "",
+			dir:              "//server/share/pkg",
+			wantBlocked:      true,
+			wantReachable:    false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cursor := NewCursor(test.root, test.useCaseSensitive)
+			gotRel, gotOK := cursor.relativeDir(test.dir)
+			wantRel, wantOK := relativeDir(test.root, normalizeGlobPath(test.dir), test.useCaseSensitive)
+			assert.Equal(t, gotOK, wantOK)
+			assert.Equal(t, gotRel, wantRel)
+			cursor, _ = cursor.AppendSource(test.root, test.gitignore)
+			next, blocked := cursor.Enter(test.dir)
+			assert.Equal(t, blocked, test.wantBlocked)
+			assert.Equal(t, next.SourceReachable(), test.wantReachable)
+		})
+	}
+}
+
+func TestReaderWithEntriesAvoidsFilesystemProbesAndFallsBackWhenEmpty(t *testing.T) {
+	t.Run("skips marker and gitignore IO when entries prove absence", func(t *testing.T) {
+		fsys := newReaderTestFS(map[string]string{
+			"/repo/.git": "",
+		})
+		reader := NewReader(fsys)
+		root := reader.Ancestors("/repo")
+		root = reader.ObserveWithEntries(root, "/repo", hostfs.AccessibleDirectoryEntries{
+			Entries: vfs.Entries{
+				Files:       []string{".git", "index.ts"},
+				Directories: []string{"src"},
+			},
+			Complete: true,
+		})
+		assert.Equal(t, fsys.readCalls["/repo/.gitignore"], 0)
+
+		child, blocked := reader.EnterWithoutMarker(root, "/repo/src")
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, "/repo/src", hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"app.ts"}},
+			Complete: true,
+		})
+		child = reader.ObserveWithEntries(child, "/repo/src", hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"app.ts"}},
+			Complete: true,
+		})
+		assert.Equal(t, child.RootDirectory(), "/repo")
+		assert.Equal(t, fsys.markerCalls["/repo/src/.git"], 0)
+		assert.Equal(t, fsys.readCalls["/repo/src/.gitignore"], 0)
+		assert.Assert(t, slices.Contains(reader.Snapshot().CoveredDirectories, "/repo/src"))
+	})
+
+	t.Run("confirms listed git marker via VFS before promoting boundary", func(t *testing.T) {
+		for _, kind := range []string{"file", "dir", "symlink"} {
+			t.Run("accessible_"+kind, func(t *testing.T) {
+				files := map[string]string{
+					"/repo/.git":              "",
+					"/repo/.gitignore":        "input.js\n",
+					"/repo/nested/.gitignore": "drop/\n",
+				}
+				var dirs []string
+				entries := hostfs.AccessibleDirectoryEntries{
+					Entries:  vfs.Entries{Files: []string{".gitignore", "index.ts"}},
+					Complete: true,
+				}
+				switch kind {
+				case "dir":
+					dirs = append(dirs, "/repo/nested/.git")
+					entries.Directories = []string{".git"}
+				case "file":
+					files["/repo/nested/.git"] = "gitdir: /elsewhere"
+					entries.Files = append(entries.Files, ".git")
+				case "symlink":
+					dirs = append(dirs, "/repo/nested/.git")
+					entries.Symlinks = map[string]struct{}{".git": {}}
+				}
+				fsys := newReaderTestFS(files, dirs...)
+				reader := NewReader(fsys)
+				root := reader.Ancestors("/repo")
+				root = reader.Observe(root, "/repo")
+				child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
+				assert.Assert(t, !blocked)
+				child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
+				child = reader.ObserveWithEntries(child, "/repo/nested", entries)
+				assert.Equal(t, child.RootDirectory(), "/repo/nested")
+				assert.Assert(t, fsys.markerCalls["/repo/nested/.git"] > 0)
+				assert.Equal(t, fsys.readCalls["/repo/nested/.gitignore"], 1)
+				_, dropBlocked := child.Enter("/repo/nested/drop")
+				assert.Assert(t, dropBlocked)
+			})
+
+			t.Run("inaccessible_"+kind, func(t *testing.T) {
+				fsys := newReaderTestFS(map[string]string{
+					"/repo/.git":       "",
+					"/repo/.gitignore": "input.js\n",
+				})
+				entries := hostfs.AccessibleDirectoryEntries{
+					Entries:  vfs.Entries{Files: []string{"input.js"}},
+					Complete: true,
+				}
+				switch kind {
+				case "dir":
+					entries.Directories = []string{".git"}
+				case "file":
+					entries.Files = append(entries.Files, ".git")
+				case "symlink":
+					entries.Symlinks = map[string]struct{}{".git": {}}
+				}
+				reader := NewReader(fsys)
+				root := reader.Ancestors("/repo")
+				root = reader.Observe(root, "/repo")
+				child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
+				assert.Assert(t, !blocked)
+				child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
+				child = reader.ObserveWithEntries(child, "/repo/nested", entries)
+				assert.Equal(t, child.RootDirectory(), "/repo")
+				assert.Assert(t, fsys.markerCalls["/repo/nested/.git"] > 0)
+				assert.Assert(t, !slices.Contains(reader.Snapshot().Roots, "/repo/nested"))
+			})
+		}
+	})
+
+	t.Run("list-only 0444 directory with inaccessible git marker preserves parent gitignore", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("list-only directory test requires non-root Unix")
+		}
+		physical, err := filepath.EvalSymlinks(t.TempDir())
+		assert.NilError(t, err)
+		root := tspath.NormalizePath(physical)
+		pkg := tspath.CombinePaths(root, "pkg")
+		marker := tspath.CombinePaths(pkg, ".git")
+		input := tspath.CombinePaths(pkg, "input.js")
+		for rel, content := range map[string]string{
+			".git/HEAD":     "ref: refs/heads/main\n",
+			".gitignore":    "input.js\n",
+			"pkg/.git/HEAD": "ref: refs/heads/main\n",
+			"pkg/input.js":  "debugger;\n",
+		} {
+			full := filepath.Join(physical, filepath.FromSlash(rel))
+			assert.NilError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+			assert.NilError(t, os.WriteFile(full, []byte(content), 0o644))
+		}
+		assert.NilError(t, os.Chmod(pkg, 0o444))
+		t.Cleanup(func() { _ = os.Chmod(pkg, 0o755) })
+
+		_, statErr := os.Stat(marker)
+		fsys := hostfs.NewOverlayVFS(hostfs.NewCachedDiskFS(), map[string]string{input: "debugger;\n"})
+		entries := hostfs.VFSGetAccessibleEntriesWithCompleteness(fsys, pkg)
+		if !slices.Contains(entries.Directories, ".git") || !os.IsPermission(statErr) {
+			t.Skip("requires directory listing without search permission")
+		}
+		assert.Assert(t, !hostfs.VFSDirectoryExists(fsys, marker) && !hostfs.VFSFileExists(fsys, marker))
+
+		reader := NewReader(fsys)
+		rootCursor := reader.Observe(reader.Ancestors(root), root)
+		child, blocked := reader.EnterWithoutMarker(rootCursor, pkg)
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, pkg, entries)
+		child = reader.ObserveWithEntries(child, pkg, entries)
+		assert.Equal(t, child.RootDirectory(), root)
+
+		snapshot := reader.Snapshot()
+		assert.Assert(t, !slices.Contains(snapshot.Roots, pkg))
+		_, inputBlocked := child.Enter(input)
+		assert.Assert(t, inputBlocked)
+	})
+
+	t.Run("empty entries fall back to direct stat and read", func(t *testing.T) {
+		fsys := newReaderTestFS(map[string]string{
+			"/repo/.git":              "",
+			"/repo/hidden/.git":       "gitdir: /elsewhere",
+			"/repo/hidden/.gitignore": "secret/\n",
+		})
+		reader := NewReader(fsys)
+		root := reader.Ancestors("/repo")
+		child, blocked := reader.EnterWithoutMarker(root, "/repo/hidden")
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, "/repo/hidden", hostfs.AccessibleDirectoryEntries{})
+		child = reader.ObserveWithEntries(child, "/repo/hidden", hostfs.AccessibleDirectoryEntries{})
+		assert.Equal(t, child.RootDirectory(), "/repo/hidden")
+		assert.Assert(t, fsys.markerCalls["/repo/hidden/.git"] > 0)
+		assert.Equal(t, fsys.readCalls["/repo/hidden/.gitignore"], 1)
+		_, secretBlocked := child.Enter("/repo/hidden/secret")
+		assert.Assert(t, secretBlocked)
+	})
+
+	t.Run("non-empty incomplete entries fall back to direct stat and read", func(t *testing.T) {
+		fsys := newReaderTestFS(map[string]string{
+			"/repo/.git":              "",
+			"/repo/hidden/.git":       "gitdir: /elsewhere",
+			"/repo/hidden/.gitignore": "virtual.ts\n",
+		})
+		reader := NewReader(fsys)
+		root := reader.Ancestors("/repo")
+		partial := hostfs.AccessibleDirectoryEntries{
+			Entries:  vfs.Entries{Files: []string{"virtual.ts"}},
+			Complete: false,
+		}
+		child, blocked := reader.EnterWithoutMarker(root, "/repo/hidden")
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, "/repo/hidden", partial)
+		child = reader.ObserveWithEntries(child, "/repo/hidden", partial)
+		assert.Equal(t, child.RootDirectory(), "/repo/hidden")
+		assert.Assert(t, fsys.markerCalls["/repo/hidden/.git"] > 0)
+		assert.Equal(t, fsys.readCalls["/repo/hidden/.gitignore"], 1)
+		snapshot := reader.Snapshot()
+		assert.Assert(t, slices.Contains(snapshot.Roots, "/repo/hidden"))
+	})
+
+	t.Run("case-insensitive entries confirm case-folded marker and gitignore", func(t *testing.T) {
+		fsys := newReaderTestFS(map[string]string{
+			"/repo/.git":              "",
+			"/repo/nested/.git":       "gitdir: /elsewhere",
+			"/repo/nested/.gitignore": "dist/\n",
+		})
+		fsys.caseSensitive = false
+		reader := NewReader(fsys)
+		root := reader.Ancestors("/repo")
+		entries := hostfs.AccessibleDirectoryEntries{
+			Entries: vfs.Entries{
+				Files: []string{".GIT", ".GITIGNORE", "index.ts"},
+			},
+			Complete: true,
+		}
+		child, blocked := reader.EnterWithoutMarker(root, "/repo/nested")
+		assert.Assert(t, !blocked)
+		child = reader.ResolveMarkerWithEntries(child, "/repo/nested", entries)
+		child = reader.ObserveWithEntries(child, "/repo/nested", entries)
+		assert.Equal(t, child.RootDirectory(), "/repo/nested")
+		assert.Equal(t, fsys.readCalls["/repo/nested/.gitignore"], 1)
+		_, distBlocked := child.Enter("/repo/nested/DIST")
+		assert.Assert(t, distBlocked)
+	})
 }

@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
+	"github.com/web-infra-dev/rslint/internal/config/internal/globmatch"
 )
 
 // GlobalIgnoreMatcher is the config-candidate discovery view of authored
@@ -157,7 +158,7 @@ type IgnorePattern struct {
 	GitPattern       bool
 	GitDirectoryOnly bool
 	GitContentsOnly  bool
-	matchKind        compiledGlobKind
+	matchKind        globmatch.Kind
 	suffixLen        uint8 // literal suffix after a directory wildcard
 }
 
@@ -174,22 +175,22 @@ func (p *IgnorePattern) prepare() {
 	if p.CaseInsensitive && !p.GitPattern {
 		p.Glob = strings.ToLower(p.Glob)
 	}
-	kind, suffixStart := classifyDoublestarGlob(p.Glob)
+	kind, suffixStart := globmatch.Classify(p.Glob)
 	p.matchKind = kind
 	if suffixStart > 0 {
 		// Use the general matcher if the suffix does not fit the compact
 		// representation. The selector compiler keeps a full-width offset.
 		length := len(p.Glob) - suffixStart
 		if length > math.MaxUint8 {
-			p.matchKind = compiledGlobFallback
+			p.matchKind = globmatch.KindFallback
 		} else {
 			p.suffixLen = uint8(length)
 		}
 	}
 }
 
-func (p IgnorePattern) matcher() compiledGlob {
-	return compiledGlob{pattern: p.Glob, kind: p.matchKind, suffixStart: len(p.Glob) - int(p.suffixLen)}
+func (p IgnorePattern) matcher() globmatch.Compiled {
+	return globmatch.FromClassified(p.Glob, p.matchKind, len(p.Glob)-int(p.suffixLen))
 }
 
 // ParseIgnorePattern parses one raw ignore string (user config or a
@@ -352,11 +353,11 @@ func hasCaseInsensitivePattern(patterns []IgnorePattern) bool {
 func ignorePatternMatches(pattern IgnorePattern, path string) bool {
 	if pattern.CaseInsensitive {
 		path = strings.ToLower(path)
-		if pattern.matchKind == compiledGlobUnprepared {
+		if pattern.matchKind == globmatch.KindUnprepared {
 			pattern.Glob = strings.ToLower(pattern.Glob)
 		}
 	}
-	return pattern.matcher().match(path)
+	return pattern.matcher().Match(path)
 }
 
 // isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
@@ -491,7 +492,7 @@ func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
 	// Glob is the node pattern's conservative subtree projection. One match
 	// against the complete target cheaply rejects the overwhelmingly common
 	// case where this rule cannot name any ancestor.
-	if !pattern.matcher().match(path) {
+	if !pattern.matcher().Match(path) {
 		return false
 	}
 
@@ -556,7 +557,7 @@ func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path 
 	// matching entirely. Wildcard components first use the subtree projection
 	// to reject non-matches, then inspect only the candidate's ancestors.
 	literal := !strings.ContainsAny(glob, "*?[{")
-	if !literal && !pattern.matcher().match(path) {
+	if !literal && !pattern.matcher().Match(path) {
 		return false
 	}
 	for depth >= 0 && state.unresolved > 0 {
@@ -624,7 +625,7 @@ func gitIgnorePatternMatchesNode(pattern *IgnorePattern, path string) bool {
 		// Glob is NodeGlob with a required final component (/**/*), which
 		// expresses Git's true trailing-/** semantics without ambiguity when
 		// an earlier doublestar can match the same complete path.
-		return pattern.matcher().match(path)
+		return pattern.matcher().Match(path)
 	}
 	return MatchGlob(gitIgnoreNodeGlob(pattern), path)
 }
