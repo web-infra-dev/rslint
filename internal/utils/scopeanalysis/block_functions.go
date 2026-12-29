@@ -57,6 +57,11 @@ func BlockFunctions(ctx rule.RuleContext) BlockFunctionCopies {
 	})
 }
 
+// IsEmpty reports whether no Annex B block-function copies apply in the file.
+func (copies BlockFunctionCopies) IsEmpty() bool {
+	return len(copies.owners) == 0
+}
+
 // Has reports whether a function or the file receives a copy of name.
 func (copies BlockFunctionCopies) Has(owner *ast.Node, name string) bool {
 	return copies.owners[name][owner]

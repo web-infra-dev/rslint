@@ -1,9 +1,13 @@
 package utils
 
 import (
+	"cmp"
 	"slices"
+	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
@@ -778,34 +782,121 @@ func IsInJSDocSyntax(node *ast.Node) bool {
 	return false
 }
 
+var importTypeSpansKey = ast.NewSourceFileDataKey[[]core.TextRange]()
+
+func getImportTypeSpans(sf *ast.SourceFile) []core.TextRange {
+	if sf == nil {
+		return nil
+	}
+	// TypeScript's parser unconditionally sets NodeFlagsPossiblyContainsDynamicImport
+	// in parseImportType(). Non-JS files without that flag cannot contain any
+	// executable ImportType nodes, avoiding even a cache lookup or text scan.
+	if sf.Flags&ast.NodeFlagsPossiblyContainsDynamicImport == 0 && !ast.IsInJSFile(sf.AsNode()) {
+		return nil
+	}
+	return sf.GetOrComputeData(importTypeSpansKey, computeImportTypeSpans)
+}
+
+func computeImportTypeSpans(sf *ast.SourceFile) []core.TextRange {
+	if sf == nil {
+		return nil
+	}
+	text := sf.Text()
+	if !strings.Contains(text, "import") {
+		return nil
+	}
+	if sf.Flags&ast.NodeFlagsPossiblyContainsDynamicImport == 0 && !strings.Contains(text, "/**") {
+		return nil
+	}
+	var spans []core.TextRange
+	addSpan := func(n *ast.Node) {
+		if n != nil && n.Pos() >= 0 && n.Pos() <= n.End() {
+			spans = append(spans, core.NewTextRange(n.Pos(), n.End()))
+		}
+	}
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindImportType {
+			if it := node.AsImportTypeNode(); it != nil {
+				addSpan(it.Argument)
+				addSpan(it.Attributes)
+				addSpan(it.Qualifier)
+			}
+		}
+		node.ForEachChild(visit)
+		return false
+	}
+	sf.AsNode().ForEachChild(visit)
+	if len(spans) <= 1 {
+		return spans
+	}
+	slices.SortFunc(spans, func(a, b core.TextRange) int {
+		if c := cmp.Compare(a.Pos(), b.Pos()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.End(), b.End())
+	})
+	merged := spans[:1]
+	for _, s := range spans[1:] {
+		last := &merged[len(merged)-1]
+		if s.Pos() <= last.End() {
+			if s.End() > last.End() {
+				*last = core.NewTextRange(last.Pos(), s.End())
+			}
+		} else {
+			merged = append(merged, s)
+		}
+	}
+	return merged
+}
+
+func importTypeSpansContain(spans []core.TextRange, pos, end int) bool {
+	idx := sort.Search(len(spans), func(i int) bool {
+		return spans[i].Pos() > pos
+	}) - 1
+	return idx >= 0 && end <= spans[idx].End()
+}
+
 // IsImportTypeSyntax reports whether node belongs to the argument,
 // attributes, or qualifier of an ImportType. Type arguments are siblings of
 // those fields and remain references.
 func IsImportTypeSyntax(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	for current := node; current.Parent != nil; current = current.Parent {
+		if current.Parent.Kind == ast.KindImportType {
+			importType := current.Parent.AsImportTypeNode()
+			if importType != nil &&
+				(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsImportTypeSyntaxInFile matches IsImportTypeSyntax using a per-SourceFile
+// cached span index of ImportType argument/attributes/qualifier ranges so
+// files without ImportType syntax return false in O(1) and identifiers outside
+// those spans return false in O(log K) without walking AST parents.
+func IsImportTypeSyntaxInFile(sf *ast.SourceFile, node *ast.Node) bool {
 	if node == nil || node.Parent == nil {
 		return false
 	}
-	if node.Kind == ast.KindIdentifier {
-		// Ordinary value identifiers are the dominant caller path. An
-		// ImportType can contain an identifier only through a type node, a
-		// qualified name, or its attributes, so avoid walking to SourceFile for
-		// every expression reference.
-		parentKind := node.Parent.Kind
-		if (parentKind < ast.KindFirstTypeNode || parentKind > ast.KindLastTypeNode) &&
-			parentKind != ast.KindQualifiedName &&
-			parentKind != ast.KindImportAttribute &&
-			parentKind != ast.KindImportAttributes {
-			return false
-		}
+	if sf == nil || node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
+		return IsImportTypeSyntax(node)
 	}
-	current := node
-	for current.Parent != nil && current.Parent.Kind != ast.KindImportType {
-		current = current.Parent
-	}
-	if current.Parent == nil || current.Parent.Kind != ast.KindImportType {
+	spans := getImportTypeSpans(sf)
+	if len(spans) == 0 {
 		return false
 	}
-	importType := current.Parent.AsImportTypeNode()
-	return importType != nil &&
-		(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
+	pos, end := node.Pos(), node.End()
+	if pos < 0 {
+		return IsImportTypeSyntax(node)
+	}
+	if !importTypeSpansContain(spans, pos, end) {
+		return false
+	}
+	return IsImportTypeSyntax(node)
 }

@@ -429,12 +429,12 @@ func HasCommentInsideNode(sourceFile *ast.SourceFile, node *ast.Node) bool {
 		return false
 	}
 	nodeRange := TrimNodeTextRange(sourceFile, node)
-	if !rangeMayHaveCommentStart(sourceFile.Text(), nodeRange) {
+	if findNextCommentStartInRange(sourceFile.Text(), nodeRange.Pos(), nodeRange.End()) < 0 {
 		return false
 	}
 	return forEachComment(node, func(comment *ast.CommentRange) bool {
 		return comment.Pos() >= nodeRange.Pos() && comment.End() <= nodeRange.End()
-	}, sourceFile)
+	}, sourceFile, false)
 }
 
 // CommentsInSpan returns a read-only view of the comments that overlap the

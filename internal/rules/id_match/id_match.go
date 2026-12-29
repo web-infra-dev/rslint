@@ -353,7 +353,7 @@ func (r *idMatch) shouldReport(node *ast.Node, effectiveParent *ast.Node) bool {
 // so upstream leaves them alone.
 func (r *idMatch) isReferenceToGlobalVariable(node *ast.Node, name string) bool {
 	// A name this file declares is the author's, however global the spelling.
-	return r.ctx.Globals.Access(name).IsDeclared() && !isNonReferenceIdentifier(node) &&
+	return r.ctx.Globals.Access(name).IsDeclared() && !isNonReferenceIdentifier(r.ctx.SourceFile, node) &&
 		!r.isDeclaredInFile(node, name)
 }
 
@@ -376,8 +376,8 @@ func (r *idMatch) isDeclaredInFile(node *ast.Node, name string) bool {
 // un-aliased export specifier, whose exported half is no reference. Upstream
 // dedupes such a pair by range, so the half that is not a reference is the one
 // that decides.
-func isNonReferenceIdentifier(node *ast.Node) bool {
-	if utils.IsImportTypeSyntax(node) {
+func isNonReferenceIdentifier(sourceFile *ast.SourceFile, node *ast.Node) bool {
+	if utils.IsImportTypeSyntaxInFile(sourceFile, node) {
 		return true
 	}
 	if parent := node.Parent; parent != nil && parent.Name() == node {
@@ -403,7 +403,7 @@ func isNonReferenceIdentifier(node *ast.Node) bool {
 // in the project is reported against a pattern its author never chose. A name
 // the file itself declares or imports still counts as the author's.
 func (r *idMatch) isExternallyDeclaredType(node *ast.Node, name string) bool {
-	if r.ctx.SourceFile == nil || ast.IsInJSFile(node) || !isTypeGlobalReference(node) {
+	if r.ctx.SourceFile == nil || ast.IsInJSFile(node) || !isTypeGlobalReference(r.ctx.SourceFile, node) {
 		return false
 	}
 	// A local export specifier has an overlaid exported-name role in ESTree.
@@ -473,8 +473,8 @@ func (r *idMatch) isDefaultTypeGlobal(name string) bool {
 // as tuple labels are authored names, while an import-type qualifier names an
 // export of the imported module; neither inherits an exemption merely because
 // it is spelled `Record`, `Array`, or another standard-library type name.
-func isTypeGlobalReference(node *ast.Node) bool {
-	return !isNonReferenceIdentifier(node)
+func isTypeGlobalReference(sourceFile *ast.SourceFile, node *ast.Node) bool {
+	return !isNonReferenceIdentifier(sourceFile, node)
 }
 
 // checkConstructor reports a class constructor. tsgo spells its name with a

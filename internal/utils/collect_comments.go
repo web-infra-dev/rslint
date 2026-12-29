@@ -3,7 +3,6 @@ package utils
 import (
 	"slices"
 	"sort"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 )
@@ -40,16 +39,5 @@ func CollectSourceFileComments(sourceFile *ast.SourceFile) []*ast.CommentRange {
 }
 
 func mayContainComment(text string) bool {
-	for searchStart := 0; searchStart < len(text); {
-		offset := strings.IndexByte(text[searchStart:], '/')
-		if offset < 0 {
-			return false
-		}
-		slash := searchStart + offset
-		if slash+1 < len(text) && (text[slash+1] == '/' || text[slash+1] == '*') {
-			return true
-		}
-		searchStart = slash + 1
-	}
-	return false
+	return findNextCommentStart(text, 0) >= 0
 }

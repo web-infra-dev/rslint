@@ -258,11 +258,12 @@ func CollectBaseUnusedVariables(
 	// Group references onto their target logical variable, classify each
 	// reference's read/write semantics once, and mark identifier targets of
 	// single-return for-in/for-of loops inline.
+	var assignCache assignmentReferenceCache
 	for i, ref := range manager.References {
 		if resolvedTarget != nil {
 			if idx := resolvedTarget[i]; idx > 0 {
 				lv := &collected.AllVars[idx-1]
-				isRead, isWrite := ClassifyReference(ref.Identifier, manager.PatternTargets)
+				isRead, isWrite := classifyReference(ref.Identifier, manager.PatternTargets, &assignCache)
 				lv.Refs = append(lv.Refs, ClassifiedReference{
 					Ref:     ref,
 					IsRead:  isRead,
@@ -448,10 +449,14 @@ func SortClassifiedReferences(refs []ClassifiedReference) {
 
 // ClassifyReference returns whether id reads and/or writes its target binding.
 func ClassifyReference(id *ast.Node, patternTargets map[*ast.Node]*ast.Node) (isRead bool, isWrite bool) {
+	return classifyReference(id, patternTargets, nil)
+}
+
+func classifyReference(id *ast.Node, patternTargets map[*ast.Node]*ast.Node, assignCache *assignmentReferenceCache) (isRead bool, isWrite bool) {
 	if patternTargets != nil && patternTargets[id] != nil {
 		return false, true
 	}
-	switch classifyAssignmentReference(id) {
+	switch classifyAssignmentReference(id, assignCache) {
 	case assignmentReferenceWriteOnly:
 		return false, true
 	case assignmentReferenceReadWrite:
@@ -547,7 +552,7 @@ func markBaseImplicitUses(manager *scope.Manager, collected *CollectedVariables)
 			if _, seen := visitedParams[param]; seen {
 				continue
 			}
-			markIdentifiersInPattern(param, manager, collected, &visitedParams)
+			markIdentifiersInPattern(param, s, manager, collected, &visitedParams)
 		}
 	}
 }
@@ -582,18 +587,61 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *Col
 	}
 }
 
+// mayIntroduceScope reports whether node can own a nested scope entry in
+// manager.Acquire's block index (matching every scope pushed by scope.Build).
+func mayIntroduceScope(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindFunctionType,
+		ast.KindConstructorType,
+		ast.KindCallSignature,
+		ast.KindConstructSignature,
+		ast.KindMethodSignature,
+		ast.KindMappedType,
+		ast.KindConditionalType,
+		ast.KindClassDeclaration,
+		ast.KindClassExpression,
+		ast.KindPropertyDeclaration,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindJSTypeAliasDeclaration,
+		ast.KindEnumDeclaration,
+		ast.KindModuleDeclaration,
+		ast.KindBlock,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement,
+		ast.KindCatchClause,
+		ast.KindSwitchStatement,
+		ast.KindWithStatement:
+		return true
+	}
+	return false
+}
+
 // markIdentifiersInPattern mirrors UnusedVarsVisitor's PatternVisitor traversal
 // over function type signature and setter parameters: every identifier in the
 // parameter subtree marks the nearest lexical binding with that name as used.
 // Nested Parameter nodes are recorded in visitedParams so nested function types
-// are walked once instead of O(depth^2).
+// are walked once instead of O(depth^2). Passing ownerScope avoids triggering
+// manager.Acquire's lazy file-wide scope map on ordinary parameters, falling
+// back to Acquire only after descending into a nested scope-creating node.
 func markIdentifiersInPattern(
 	param *ast.Node,
+	ownerScope *scope.Scope,
 	manager *scope.Manager,
 	collected *CollectedVariables,
 	visitedParams *map[*ast.Node]struct{},
 ) {
 	isJS := ast.IsInJSFile(param)
+	currentScope := ownerScope
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		if isJS {
@@ -617,9 +665,19 @@ func markIdentifiersInPattern(
 			(*visitedParams)[node] = struct{}{}
 		}
 		if ast.IsIdentifier(node) {
-			markVariableByNameFromScope(manager.Acquire(node), node.Text(), collected)
+			targetScope := currentScope
+			if targetScope == nil {
+				targetScope = manager.Acquire(node)
+			}
+			markVariableByNameFromScope(targetScope, node.Text(), collected)
+			return false
+		}
+		prevScope := currentScope
+		if currentScope != nil && mayIntroduceScope(node) {
+			currentScope = nil
 		}
 		node.ForEachChild(visit)
+		currentScope = prevScope
 		return false
 	}
 	visit(param)
@@ -642,9 +700,12 @@ func forInOfLoopOfDef(def *scope.Variable) *ast.Node {
 	if def == nil || def.DefNode == nil {
 		return nil
 	}
-	root := ast.GetRootDeclaration(def.DefNode)
-	if root == nil || root.Kind != ast.KindVariableDeclaration {
-		return nil
+	root := def.DefNode
+	if root.Kind != ast.KindVariableDeclaration {
+		root = ast.GetRootDeclaration(root)
+		if root == nil || root.Kind != ast.KindVariableDeclaration {
+			return nil
+		}
 	}
 	return IsForInOfDeclaration(root)
 }
@@ -706,6 +767,9 @@ func IsDirectlyExportedVariable(lv *LogicalVariable) bool {
 }
 
 func isDirectlyExportedVariable(lv *LogicalVariable, strictMergedTypeValue bool) bool {
+	if lv.Scope != nil && lv.Scope.Kind != scope.KindGlobal && lv.Scope.Kind != scope.KindModule {
+		return false
+	}
 	mergedTypeValue := strictMergedTypeValue && isMergedTypeValueVariable(lv)
 	for _, def := range lv.Defs {
 		if def.Kind == scope.DefParameter || def.DefNode == nil {
@@ -809,7 +873,7 @@ func hasMeaningfulReadReference(lv *LogicalVariable, strictMergedTypeValue bool)
 		}
 	}
 
-	importedAsType := IsImportedAsType(lv)
+	importedAsType := len(lv.Defs) > 0 && lv.Defs[0].Kind == scope.DefImport && IsImportedAsType(lv)
 	var varScope *scope.Scope
 	var rhsNode *ast.Node
 
@@ -1038,15 +1102,33 @@ const (
 	assignmentReferenceReadWrite
 )
 
+type assignmentReferenceCache struct {
+	memo map[*ast.Node]assignmentReferenceKind
+}
+
+func (c *assignmentReferenceCache) record(containers []*ast.Node, hitCache bool, result assignmentReferenceKind) assignmentReferenceKind {
+	if c != nil && (len(containers) > 1 || (hitCache && len(containers) > 0)) {
+		if c.memo == nil {
+			c.memo = make(map[*ast.Node]assignmentReferenceKind, len(containers))
+		}
+		for _, container := range containers {
+			c.memo[container] = result
+		}
+	}
+	return result
+}
+
 // classifyAssignmentReference distinguishes write-only references from
 // read/write updates, walking upward through transparent wrappers
 // (parentheses, non-null, and type assertions) and destructuring containers
 // until it reaches the enclosing assignment, update, or for-in/of target.
-func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
+func classifyAssignmentReference(node *ast.Node, cache *assignmentReferenceCache) assignmentReferenceKind {
 	if node == nil || node.Parent == nil {
 		return assignmentReferenceNone
 	}
 
+	var containerBuf [8]*ast.Node
+	containers := containerBuf[:0]
 	current := node
 	sawSatisfies := false
 	assertionLayers := 0
@@ -1064,7 +1146,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 
 		case ast.KindAsExpression:
 			if parent.Expression() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			if !utils.IsJSDocTypeCastWrapper(parent) {
 				assertionLayers++
@@ -1074,7 +1156,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 
 		case ast.KindTypeAssertionExpression:
 			if parent.Expression() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			assertionLayers++
 			current = parent
@@ -1082,7 +1164,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 
 		case ast.KindSatisfiesExpression:
 			if parent.Expression() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			if !utils.IsJSDocTypeCastWrapper(parent) {
 				sawSatisfies = true
@@ -1096,7 +1178,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			// target; an identifier in `ObjectAssignmentInitializer`
 			// (`({ a = def } = obj)`) is a read of the default expression.
 			if parent.Name() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			sawSatisfies = false
 			assertionLayers = 0
@@ -1105,7 +1187,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 
 		case ast.KindPropertyAssignment:
 			if parent.Initializer() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			sawSatisfies = false
 			assertionLayers = 0
@@ -1113,8 +1195,25 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 			continue
 
 		case ast.KindArrayLiteralExpression,
-			ast.KindObjectLiteralExpression,
-			ast.KindSpreadElement,
+			ast.KindObjectLiteralExpression:
+			// Once inside an array/object literal, sawSatisfies and
+			// assertionLayers reset to (false, 0), so the outcome depends
+			// solely on the container node and can be memoized across sibling
+			// and nested references.
+			if cache != nil {
+				if cache.memo != nil {
+					if cached, ok := cache.memo[parent]; ok {
+						return cache.record(containers, true, cached)
+					}
+				}
+				containers = append(containers, parent)
+			}
+			sawSatisfies = false
+			assertionLayers = 0
+			current = parent
+			continue
+
+		case ast.KindSpreadElement,
 			ast.KindSpreadAssignment:
 			sawSatisfies = false
 			assertionLayers = 0
@@ -1124,7 +1223,7 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 		case ast.KindBinaryExpression:
 			bin := parent.AsBinaryExpression()
 			if bin == nil || bin.Left != current || !ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
 			if bin.OperatorToken.Kind == ast.KindEqualsToken {
 				if utils.IsDefaultValueInDestructuringAssignment(parent) {
@@ -1134,40 +1233,40 @@ func classifyAssignmentReference(node *ast.Node) assignmentReferenceKind {
 					continue
 				}
 				if sawSatisfies || assertionLayers > 1 {
-					return assignmentReferenceNone
+					return cache.record(containers, false, assignmentReferenceNone)
 				}
-				return assignmentReferenceWriteOnly
+				return cache.record(containers, false, assignmentReferenceWriteOnly)
 			}
 			if ast.IsCompoundAssignment(bin.OperatorToken.Kind) {
-				return assignmentReferenceReadWrite
+				return cache.record(containers, false, assignmentReferenceReadWrite)
 			}
-			return assignmentReferenceNone
+			return cache.record(containers, false, assignmentReferenceNone)
 
 		case ast.KindPrefixUnaryExpression:
 			op := parent.AsPrefixUnaryExpression().Operator
 			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
-				return assignmentReferenceReadWrite
+				return cache.record(containers, false, assignmentReferenceReadWrite)
 			}
-			return assignmentReferenceNone
+			return cache.record(containers, false, assignmentReferenceNone)
 
 		case ast.KindPostfixUnaryExpression:
 			op := parent.AsPostfixUnaryExpression().Operator
 			if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
-				return assignmentReferenceReadWrite
+				return cache.record(containers, false, assignmentReferenceReadWrite)
 			}
-			return assignmentReferenceNone
+			return cache.record(containers, false, assignmentReferenceNone)
 
 		case ast.KindForInStatement, ast.KindForOfStatement:
 			if parent.Initializer() != current {
-				return assignmentReferenceNone
+				return cache.record(containers, false, assignmentReferenceNone)
 			}
-			return assignmentReferenceWriteOnly
+			return cache.record(containers, false, assignmentReferenceWriteOnly)
 
 		default:
-			return assignmentReferenceNone
+			return cache.record(containers, false, assignmentReferenceNone)
 		}
 	}
-	return assignmentReferenceNone
+	return cache.record(containers, false, assignmentReferenceNone)
 }
 
 // isInsideLoop checks whether node is lexically inside a loop construct (for,

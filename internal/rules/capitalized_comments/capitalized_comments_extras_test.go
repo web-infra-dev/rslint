@@ -336,6 +336,68 @@ func TestFollowingTokenStarts(t *testing.T) {
 	}
 }
 
+func TestTokenBoundariesEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+
+	t.Run("leading regex inline and trailing comments", func(t *testing.T) {
+		t.Parallel()
+		source := "/* Head */\nconst rx = /a\\/\\/b/;\nfn<T /* Inline */>(1);\n// Tail"
+		_, sf, err := helper.CreateTestProgram(source, "token-boundaries-edges.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments := ruleruntime.NewCommentStore(sf).All()
+		preceding, following := tokenBoundaries(sf, comments)
+
+		wantPreceding := []int{
+			-1,
+			strings.Index(source, "T") + 1,
+			strings.Index(source, ";\n// Tail") + 1,
+		}
+		wantFollowing := []int{
+			strings.Index(source, "const"),
+			strings.Index(source, ">"),
+			-1,
+		}
+		if !reflect.DeepEqual(preceding, wantPreceding) {
+			t.Fatalf("precedingEnds = %v, want %v", preceding, wantPreceding)
+		}
+		if !reflect.DeepEqual(following, wantFollowing) {
+			t.Fatalf("followingStarts = %v, want %v", following, wantFollowing)
+		}
+	})
+
+	t.Run("comment only file has no token boundaries", func(t *testing.T) {
+		t.Parallel()
+		source := "/* First */\n// Second"
+		_, sf, err := helper.CreateTestProgram(source, "token-boundaries-comment-only.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments := ruleruntime.NewCommentStore(sf).All()
+		preceding, following := tokenBoundaries(sf, comments)
+		if !reflect.DeepEqual(preceding, []int{-1, -1}) || !reflect.DeepEqual(following, []int{-1, -1}) {
+			t.Fatalf("comment-only boundaries = (%v, %v), want ([-1 -1], [-1 -1])", preceding, following)
+		}
+	})
+
+	t.Run("early exit after top-of-file comment in large file", func(t *testing.T) {
+		t.Parallel()
+		source := "// Header\n" + strings.Repeat("const x = 1;\n", 128)
+		_, sf, err := helper.CreateTestProgram(source, "token-boundaries-header.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		comments := ruleruntime.NewCommentStore(sf).All()
+		preceding, following := tokenBoundaries(sf, comments)
+		if !reflect.DeepEqual(preceding, []int{-1}) || !reflect.DeepEqual(following, []int{strings.Index(source, "const")}) {
+			t.Fatalf("header boundaries = (%v, %v)", preceding, following)
+		}
+	})
+}
+
 func BenchmarkTokenBoundaries(b *testing.B) {
 	for _, commentCount := range []int{1_000, 2_000, 4_000} {
 		b.Run(strconv.Itoa(commentCount), func(b *testing.B) {

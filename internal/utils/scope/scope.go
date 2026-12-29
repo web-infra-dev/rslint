@@ -13,6 +13,7 @@ package scope
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // DefKind classifies what syntactic construct introduced a binding. It maps to
@@ -107,9 +108,10 @@ const (
 
 // Scope is one node of the scope tree.
 type Scope struct {
-	Kind   Kind
-	Block  *ast.Node
-	Parent *Scope
+	Kind         Kind
+	Block        *ast.Node
+	Parent       *Scope
+	lookupParent *Scope
 
 	// Vars lists every declaration in this scope in declaration order.
 	Vars []*Variable
@@ -124,6 +126,8 @@ type Scope struct {
 
 	// GlobalAugmentation is true inside a `declare global { ... }` chain.
 	GlobalAugmentation bool
+	// hasLookupParent reports whether lookupParent was computed by [Build].
+	hasLookupParent bool
 
 	varCount uint32
 	refCount uint32
@@ -317,6 +321,7 @@ func Build(sf *ast.SourceFile, opts Options) *Manager {
 		collectReferences: opts.CollectReferences,
 		isJSFile:          sf != nil && ast.IsInJSFile(sf.AsNode()),
 		pruneJSDoc:        !opts.IncludeJSDoc,
+		mayHaveVar:        utils.SourceFileMayHaveIdentifier(sf, "var"),
 		referenceNames:    opts.ReferenceNames,
 	}
 	m.Global = b.buildProgram(sf)
@@ -382,8 +387,19 @@ func (m *Manager) ResolveFromScope(start *Scope, pos int, name string, space Ref
 	return decls
 }
 
+func (s *Scope) nextLookupScope() *Scope {
+	if s.hasLookupParent {
+		return s.lookupParent
+	}
+	return s.Parent
+}
+
 func (m *Manager) resolveName(start *Scope, pos int, name string, isValue, isType bool) ([]*Variable, bool) {
-	for current := start; current != nil; current = current.Parent {
+	current := start
+	if current != nil && current.hasLookupParent && len(current.Vars) == 0 && !current.hasImplicitArguments() {
+		current = current.lookupParent
+	}
+	for ; current != nil; current = current.nextLookupScope() {
 		if declarations := current.Declarations(name); len(declarations) > 0 && current.bindsAt(pos, isValue, isType, declarations) {
 			return declarations, false
 		}

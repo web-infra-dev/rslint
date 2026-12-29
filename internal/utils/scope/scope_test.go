@@ -1728,3 +1728,255 @@ func BenchmarkBuild(b *testing.B) {
 		})
 	}
 }
+
+func TestESLintReferenceSpaceFastPathsMatchInTypePosition(t *testing.T) {
+	t.Parallel()
+
+	source := `
+namespace NS { export class Base {} export interface Iface {} export type T = number; }
+import Alias = NS.Base;
+type QRef = NS.T;
+type QQuery = typeof NS.Base;
+type BareQuery = typeof valueExpr;
+class ExtendsClass extends NS.Base implements NS.Iface {}
+interface ExtendsIface extends NS.Iface {}
+declare function dec(target: unknown): void;
+declare function genericCall<T>(a: unknown, b?: unknown): unknown;
+declare class GenericCtor<T> { constructor(a: unknown); }
+declare function tagFn<T>(s: TemplateStringsArray, v: unknown): unknown;
+const valueExpr = 1;
+const propVal = NS.Base;
+@dec
+class Decorated {
+  prop = valueExpr;
+  [valueExpr] = 1;
+}
+async function* gen(param = valueExpr) {
+  const { a = valueExpr } = { ...valueExpr };
+  const arr = [...valueExpr];
+  await valueExpr;
+  yield valueExpr;
+  typeof valueExpr;
+  void valueExpr;
+  delete propVal.name;
+  const nn = valueExpr!;
+  genericCall<QRef>(valueExpr, propVal);
+  new GenericCtor<QRef>(valueExpr);
+  tagFn<QRef>` + "`${valueExpr}`" + `;
+  const arrow = () => valueExpr;
+  for (let i = valueExpr; valueExpr; valueExpr) {}
+  for (const k in valueExpr) {}
+  for (const v of valueExpr) {}
+  while (valueExpr) {}
+  do {} while (valueExpr);
+  switch (valueExpr) {
+    case valueExpr:
+      throw valueExpr;
+  }
+  return [Alias, a, arr, nn, arrow, param, Decorated, ExtendsClass];
+}
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/ref_space_fast_paths.ts",
+		PathKey:  "/ref_space_fast_paths.ts",
+	}, source, core.ScriptKindTS)
+	m := Build(sf, Options{CollectReferences: true})
+	if len(m.References) == 0 {
+		t.Fatal("expected collected references")
+	}
+
+	// Verify every non-export, non-predicate reference agrees with InTypePosition.
+	var sawType, sawValue int
+	for _, ref := range m.References {
+		id := ref.Identifier
+		got := ESLintReferenceSpace(id)
+		want := ReferenceValue
+		if InTypePosition(id) {
+			want = ReferenceType
+		}
+		if got != want {
+			t.Errorf("ESLintReferenceSpace(%q at %d, parent=%v) = %v, want %v",
+				id.AsIdentifier().Text, id.Pos(), id.Parent.Kind, got, want)
+		}
+		if got == ReferenceType {
+			sawType++
+		} else {
+			sawValue++
+		}
+	}
+	if sawType == 0 || sawValue == 0 {
+		t.Fatalf("expected both type and value references, got type=%d value=%d", sawType, sawValue)
+	}
+}
+
+func TestImportTypeBuilderVisitsOnlyTypeArguments(t *testing.T) {
+	t.Parallel()
+
+	source := `
+type Used1 = string;
+type Used2 = number;
+type Ignored = boolean;
+type T = import("mod", { with: { type: Ignored } }).Deep.Qual<Used1, (p: Used2) => p extends infer U ? U : never>;
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/import_type_builder.ts",
+		PathKey:  "/import_type_builder.ts",
+	}, source, core.ScriptKindTS)
+	m := Build(sf, Options{CollectReferences: true})
+
+	refNames := make(map[string]int)
+	for _, ref := range m.References {
+		refNames[ref.Identifier.AsIdentifier().Text]++
+	}
+	for _, expected := range []string{"Used1", "Used2", "p", "U"} {
+		if refNames[expected] == 0 {
+			t.Errorf("expected reference to %q inside ImportType.TypeArguments, got %v", expected, refNames)
+		}
+	}
+	for _, skipped := range []string{"Ignored", "type", "Deep", "Qual"} {
+		if refNames[skipped] != 0 {
+			t.Errorf("unexpected reference to %q outside ImportType.TypeArguments, got %v", skipped, refNames)
+		}
+	}
+}
+
+func TestBuildHoistVarOnlySkipAndEmptyScopeLookupParent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no-var file still hoists scope-less functions", func(t *testing.T) {
+		t.Parallel()
+		// Identifiers containing "var" as a substring must not defeat boundary matching,
+		// and skipping hoistVarOnly must keep scope-less function hoisting intact.
+		source := `
+const variable = 1;
+const myVar = 2;
+function outer(cond: boolean) {
+  if (cond) function hoistedIf() { return variable + myVar; }
+  while (cond) function hoistedWhile() {}
+  lbl: function hoistedLabel() {}
+  return [hoistedIf, hoistedWhile, hoistedLabel];
+}
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/no_var_scope_less.ts",
+			PathKey:  "/no_var_scope_less.ts",
+		}, source, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		var fnScope *Scope
+		for _, s := range m.Scopes {
+			if s.Kind == KindFunction {
+				fnScope = s
+				break
+			}
+		}
+		if fnScope == nil {
+			t.Fatal("expected function scope")
+		}
+		for _, name := range []string{"hoistedIf", "hoistedWhile", "hoistedLabel"} {
+			assertDeclares(t, fnScope, name, DefFunctionName)
+		}
+	})
+
+	t.Run("var adjacent to punctuation still hoists to function scope", func(t *testing.T) {
+		t.Parallel()
+		source := `
+function f(list: any[]) {
+  {var[a]=list;}
+  for(var{b}of list){}
+  ;if (list.length) { var/*c*/c = 1; }
+  return [a, b, c];
+}
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/var_punct.ts",
+			PathKey:  "/var_punct.ts",
+		}, source, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		var fnScope *Scope
+		for _, s := range m.Scopes {
+			if s.Kind == KindFunction {
+				fnScope = s
+				break
+			}
+		}
+		if fnScope == nil {
+			t.Fatal("expected function scope")
+		}
+		for _, name := range []string{"a", "b", "c"} {
+			assertDeclares(t, fnScope, name, DefVariable)
+		}
+	})
+
+	t.Run("lookupParent skips empty scopes and preserves implicit arguments with zero vars", func(t *testing.T) {
+		t.Parallel()
+		// Zero explicit declarations in the entire file, nested empty blocks and
+		// arrow functions inside a non-arrow function referencing `arguments`.
+		source := `
+(function () {
+  {
+    {
+      (() => {
+        try {
+          return arguments;
+        } catch {
+          return arguments;
+        }
+      })();
+    }
+  }
+});
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/zero_vars_arguments.ts",
+			PathKey:  "/zero_vars_arguments.ts",
+		}, source, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		argRefs := 0
+		for _, ref := range m.References {
+			if ref.Identifier.AsIdentifier().Text == "arguments" {
+				argRefs++
+				if !ref.IsImplicitBinding() {
+					t.Errorf("arguments reference at %d did not resolve to implicit binding", ref.Identifier.Pos())
+				}
+			}
+		}
+		if argRefs != 2 {
+			t.Fatalf("found %d arguments references, want 2", argRefs)
+		}
+	})
+
+	t.Run("lookupParent skips empty scopes to resolve outer declarations", func(t *testing.T) {
+		t.Parallel()
+		source := `
+const outerVal = 1;
+const fn = () => {
+  {
+    {
+      try {
+        return (() => outerVal)();
+      } catch {
+        return outerVal;
+      }
+    }
+  }
+};
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/empty_scope_chain.ts",
+			PathKey:  "/empty_scope_chain.ts",
+		}, source, core.ScriptKindTS)
+		m := Build(sf, Options{CollectReferences: true})
+		resolved := 0
+		for _, ref := range m.References {
+			if ref.Identifier.AsIdentifier().Text == "outerVal" {
+				if ref.Resolved() == nil || ref.Resolved().Scope != m.Global {
+					t.Fatalf("outerVal at %d resolved to %v, want global binding", ref.Identifier.Pos(), ref.Resolved())
+				}
+				resolved++
+			}
+		}
+		if resolved != 2 {
+			t.Fatalf("found %d outerVal references, want 2", resolved)
+		}
+	})
+}

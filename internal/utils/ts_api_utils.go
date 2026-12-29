@@ -391,6 +391,81 @@ func ForEachToken(node *ast.Node, callback func(token *ast.Node), sourceFile *as
 	}, sourceFile)
 }
 
+// ForEachTokenRange iterates over every non-empty trimmed token range
+// `(kind, start, end)` contained in `node` in source order, matching
+// ForEachToken + TrimNodeTextRange without materializing or caching synthetic
+// token AST nodes via sourceFile.GetOrCreateToken. Returning true from
+// callback stops the traversal immediately.
+func ForEachTokenRange(node *ast.Node, callback func(kind ast.Kind, start, end int) bool, sourceFile *ast.SourceFile) {
+	if node == nil || sourceFile == nil {
+		return
+	}
+	type item struct {
+		node       *ast.Node
+		kind       ast.Kind
+		start, end int
+	}
+	var stackBuf [32]item
+	stackBuf[0] = item{node: node}
+	queue := stackBuf[:1]
+	var tokens *scanner.Scanner
+	var pos int
+	scanGap := func(end int) {
+		if pos >= end {
+			return
+		}
+		resetTokenScanner(&tokens, sourceFile, pos)
+		for pos < end {
+			tokKind := tokens.Token()
+			tokStart := tokens.TokenStart()
+			tokEnd := tokens.TokenEnd()
+			if tokStart < tokEnd {
+				queue = append(queue, item{kind: tokKind, start: tokStart, end: tokEnd})
+			}
+			if tokEnd <= pos {
+				break
+			}
+			pos = tokEnd
+			tokens.Scan()
+		}
+	}
+	appendChild := func(child *ast.Node) bool {
+		if child.Flags&ast.NodeFlagsReparsed != 0 {
+			return false
+		}
+		scanGap(child.Pos())
+		queue = append(queue, item{node: child})
+		pos = child.End()
+		return false
+	}
+	for len(queue) > 0 {
+		next := queue[len(queue)-1]
+		queue[len(queue)-1] = item{}
+		queue = queue[:len(queue)-1]
+		if next.node == nil {
+			if callback(next.kind, next.start, next.end) {
+				return
+			}
+			continue
+		}
+		cur := next.node
+		if ast.IsTokenKind(cur.Kind) {
+			trimmed := TrimNodeTextRange(sourceFile, cur)
+			if trimmed.Pos() < trimmed.End() && callback(cur.Kind, trimmed.Pos(), trimmed.End()) {
+				return
+			}
+			continue
+		}
+		pos = cur.Pos()
+		start := len(queue)
+		cur.ForEachChild(appendChild)
+		scanGap(cur.End())
+		for left, right := start, len(queue)-1; left < right; left, right = left+1, right-1 {
+			queue[left], queue[right] = queue[right], queue[left]
+		}
+	}
+}
+
 // forEachToken is the short-circuiting core used when a caller only needs the
 // first matching token. Returning true from callback stops the traversal.
 func forEachToken(node *ast.Node, callback func(token *ast.Node) bool, sourceFile *ast.SourceFile) bool {
@@ -438,23 +513,23 @@ func ForEachComment(node *ast.Node, callback func(comment *ast.CommentRange), so
 			return
 		}
 	} else if node.Pos() < node.End() &&
-		!rangeMayHaveCommentStart(fullText, core.NewTextRange(node.Pos(), node.End())) &&
+		findNextCommentStartInRange(fullText, node.Pos(), node.End()) < 0 &&
 		!mayStartCommentTrivia(fullText, node.End(), true) {
 		// O(subtree) fast exit: any comment owned by a non-empty subtree starts
-		// with '/' inside [node.Pos(), node.End()) or in trailing trivia at node.End().
+		// with "//" or "/*" inside [node.Pos(), node.End()) or in trailing trivia at node.End().
 		return
 	}
 	forEachComment(node, func(comment *ast.CommentRange) bool {
 		callback(comment)
 		return false
-	}, sourceFile)
+	}, sourceFile, true)
 }
 
 // forEachComment is the short-circuiting core used when a caller only needs
 // the first matching comment. Returning true from callback stops the traversal.
 // Callers pre-check whether node (and its trailing trivia, if applicable) may
-// contain a '/' comment start before invoking this helper.
-func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) bool, sourceFile *ast.SourceFile) bool {
+// contain a comment start before invoking this helper.
+func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) bool, sourceFile *ast.SourceFile, includeTrailing bool) bool {
 	fullText := sourceFile.Text()
 	notJsx := sourceFile.LanguageVariant != core.LanguageVariantJSX
 	stopped := false
@@ -489,7 +564,7 @@ func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) boo
 				}
 			}
 
-			if notJsx || canHaveTrailingTriviaRange(kind, end, parent) {
+			if (includeTrailing || end < node.End()) && (notJsx || canHaveTrailingTriviaRange(kind, end, parent)) {
 				if mayStartCommentTrivia(fullText, end, true) {
 					scanner.GetTrailingCommentRanges(commentNodeFactory, fullText, end)(yieldComment)
 					if stopped {
@@ -500,6 +575,8 @@ func forEachComment(node *ast.Node, callback func(comment *ast.CommentRange) boo
 			return false
 		},
 		sourceFile,
+		&sawToken,
+		includeTrailing,
 	)
 	if stopped {
 		return true
@@ -713,21 +790,90 @@ func mayStartCommentTrivia(text string, pos int, trailing bool) bool {
 	return pos >= 0 && pos < len(text)
 }
 
+// findNextCommentStartInRange returns the byte offset of the first `//` or `/*`
+// whose opening `/` lies in [from, limit) in text, or -1 if none exists.
+func findNextCommentStartInRange(text string, from, limit int) int {
+	if from < 0 {
+		from = 0
+	}
+	if limit > len(text) {
+		limit = len(text)
+	}
+	for from < limit {
+		offset := strings.IndexByte(text[from:limit], '/')
+		if offset < 0 {
+			return -1
+		}
+		slash := from + offset
+		if slash+1 < len(text) && (text[slash+1] == '/' || text[slash+1] == '*') {
+			return slash
+		}
+		from = slash + 1
+	}
+	return -1
+}
+
+// findNextCommentStart returns the byte offset of the first `//` or `/*` at or
+// after from in text, or -1 if none exists.
+func findNextCommentStart(text string, from int) int {
+	return findNextCommentStartInRange(text, from, len(text))
+}
+
 // A comment visitor needs token ranges and their AST owners, not token nodes.
 // Gap scans reset lexical state. The explicit stack preserves deep-tree safety.
-// Returning true from callback stops the traversal immediately.
-func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, *ast.Node) bool, sourceFile *ast.SourceFile) {
+// A monotonic cursor bounded to [root.Pos(), searchLimit) tracks the next `//`
+// or `/*` byte offset so subtrees and gaps with neither internal comment starts
+// nor trailing comment trivia are pruned in O(1) without scanning past
+// root.End() on subtree calls, while preserving sawToken for non-empty code
+// ranges. Returning true from callback stops the traversal immediately.
+func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, *ast.Node) bool, sourceFile *ast.SourceFile, sawToken *bool, includeTrailing bool) {
+	fullText := sourceFile.Text()
+	searchLimit := len(fullText)
+	if root != sourceFile.AsNode() && root.End() < searchLimit {
+		searchLimit = root.End()
+	}
+	hasTrailing := includeTrailing && root != sourceFile.AsNode() && mayStartCommentTrivia(fullText, searchLimit, true)
+	nextComment := func(from int) int {
+		if pos := findNextCommentStartInRange(fullText, from, searchLimit); pos >= 0 {
+			return pos
+		}
+		if hasTrailing {
+			return searchLimit
+		}
+		return -1
+	}
+	nextCommentStart := nextComment(root.Pos())
+	if nextCommentStart < 0 {
+		return
+	}
+
 	type item struct {
 		node, parent *ast.Node
 		kind         ast.Kind
 		pos, end     int
 	}
-	queue := []item{{node: root}}
+	var stackBuf [32]item
+	stackBuf[0] = item{node: root}
+	queue := stackBuf[:1]
 	var tokens *scanner.Scanner
 	var parent *ast.Node
 	var pos int
+
+	hasTrailingAt := func(end int) bool {
+		return (end < searchLimit || hasTrailing) && mayStartCommentTrivia(fullText, end, true)
+	}
+	advanceCommentCursor := func(from int) {
+		if nextCommentStart >= 0 && from > nextCommentStart {
+			nextCommentStart = nextComment(from)
+		}
+	}
 	scanGap := func(end int) {
 		if pos >= end {
+			return
+		}
+		if end <= nextCommentStart && !hasTrailingAt(end) {
+			*sawToken = true
+			pos = end
 			return
 		}
 		resetTokenScanner(&tokens, sourceFile, pos)
@@ -742,7 +888,11 @@ func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, 
 			return false
 		}
 		scanGap(child.Pos())
-		queue = append(queue, item{node: child})
+		if child.End() > nextCommentStart || hasTrailingAt(child.End()) {
+			queue = append(queue, item{node: child})
+		} else if child.Pos() < child.End() {
+			*sawToken = true
+		}
 		pos = child.End()
 		return false
 	}
@@ -751,12 +901,38 @@ func forEachCommentTokenRange(root *ast.Node, callback func(ast.Kind, int, int, 
 		queue[len(queue)-1] = item{}
 		queue = queue[:len(queue)-1]
 		if next.node == nil {
+			advanceCommentCursor(next.pos)
+			if nextCommentStart < 0 {
+				if next.pos < next.end {
+					*sawToken = true
+				}
+				return
+			}
+			if next.end <= nextCommentStart && !hasTrailingAt(next.end) {
+				if next.pos < next.end {
+					*sawToken = true
+				}
+				continue
+			}
 			if callback(next.kind, next.pos, next.end, next.parent) {
 				return
 			}
 			continue
 		}
 		node := next.node
+		advanceCommentCursor(node.Pos())
+		if nextCommentStart < 0 {
+			if node != root && node.Pos() < node.End() {
+				*sawToken = true
+			}
+			return
+		}
+		if node != root && node.End() <= nextCommentStart && !hasTrailingAt(node.End()) {
+			if node.Pos() < node.End() {
+				*sawToken = true
+			}
+			continue
+		}
 		if ast.IsTokenKind(node.Kind) {
 			if callback(node.Kind, node.Pos(), node.End(), node.Parent) {
 				return

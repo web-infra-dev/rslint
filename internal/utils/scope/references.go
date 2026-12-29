@@ -1,6 +1,8 @@
 package scope
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -15,6 +17,10 @@ import (
 // references here is equivalent — and it keeps the two representations of the
 // same identifier from disagreeing.
 func IsReferenceIdentifier(id *ast.Node) bool {
+	return isReferenceIdentifier(id, nil)
+}
+
+func isReferenceIdentifier(id *ast.Node, sourceFile *ast.SourceFile) bool {
 	if id == nil || id.Kind != ast.KindIdentifier {
 		return false
 	}
@@ -27,11 +33,11 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 	// syntax rather than bindings in this file. Type arguments remain normal
 	// references. An identifier can only sit inside ImportType through a type
 	// node, qualified name, or import attribute, so guard the cross-package
-	// ancestor walk for ordinary expressions.
+	// lookup for ordinary expressions.
 	if (parent.Kind >= ast.KindFirstTypeNode && parent.Kind <= ast.KindLastTypeNode ||
 		parent.Kind == ast.KindQualifiedName ||
 		parent.Kind == ast.KindImportAttribute ||
-		parent.Kind == ast.KindImportAttributes) && utils.IsImportTypeSyntax(id) {
+		parent.Kind == ast.KindImportAttributes) && utils.IsImportTypeSyntaxInFile(sourceFile, id) {
 		return false
 	}
 
@@ -280,16 +286,87 @@ func ESLintReferenceSpace(id *ast.Node) ReferenceSpace {
 		ast.KindReturnStatement, ast.KindIfStatement, ast.KindExpressionStatement,
 		ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment,
 		ast.KindJsxExpression, ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement,
-		ast.KindJsxClosingElement, ast.KindTemplateSpan:
+		ast.KindJsxClosingElement, ast.KindTemplateSpan,
+		ast.KindSpreadElement, ast.KindSpreadAssignment,
+		ast.KindAwaitExpression, ast.KindThrowStatement, ast.KindYieldExpression,
+		ast.KindForOfStatement, ast.KindForInStatement, ast.KindForStatement,
+		ast.KindWhileStatement, ast.KindDoStatement,
+		ast.KindSwitchStatement, ast.KindCaseClause,
+		ast.KindComputedPropertyName, ast.KindNonNullExpression,
+		ast.KindTypeOfExpression, ast.KindVoidExpression, ast.KindDeleteExpression,
+		ast.KindDecorator, ast.KindBindingElement, ast.KindTypeQuery:
 		if id.Kind == ast.KindIdentifier {
 			return ReferenceValue
 		}
+	case ast.KindPropertyAccessExpression:
+		if id.Kind == ast.KindIdentifier {
+			entity := parent
+			for entity.Parent != nil && entity.Parent.Kind == ast.KindPropertyAccessExpression {
+				entity = entity.Parent
+			}
+			// Dotted property accesses are value expressions unless wrapped by
+			// a type-only heritage ExpressionWithTypeArguments (e.g.
+			// `implements A.B`) or a type node.
+			if entity.Parent == nil ||
+				(entity.Parent.Kind != ast.KindExpressionWithTypeArguments &&
+					entity.Parent.Kind != ast.KindQualifiedName &&
+					(entity.Parent.Kind < ast.KindFirstTypeNode || entity.Parent.Kind > ast.KindLastTypeNode)) {
+				return ReferenceValue
+			}
+		}
+	case ast.KindQualifiedName:
+		if id.Kind == ast.KindIdentifier {
+			entity := parent
+			for entity.Parent != nil && entity.Parent.Kind == ast.KindQualifiedName {
+				entity = entity.Parent
+			}
+			if entity.Parent != nil {
+				switch entity.Parent.Kind {
+				case ast.KindTypeReference:
+					return ReferenceType
+				case ast.KindTypeQuery, ast.KindImportEqualsDeclaration:
+					return ReferenceValue
+				}
+			}
+		}
 	case ast.KindCallExpression:
-		if id.Kind == ast.KindIdentifier && parent.AsCallExpression().TypeArguments == nil {
-			return ReferenceValue
+		if id.Kind == ast.KindIdentifier {
+			ce := parent.AsCallExpression()
+			if ce.TypeArguments == nil || ce.Expression == id || !slices.Contains(ce.TypeArguments.Nodes, id) {
+				return ReferenceValue
+			}
+			return ReferenceType
+		}
+	case ast.KindNewExpression:
+		if id.Kind == ast.KindIdentifier {
+			ne := parent.AsNewExpression()
+			if ne.TypeArguments == nil || ne.Expression == id || !slices.Contains(ne.TypeArguments.Nodes, id) {
+				return ReferenceValue
+			}
+			return ReferenceType
+		}
+	case ast.KindTaggedTemplateExpression:
+		if id.Kind == ast.KindIdentifier {
+			tte := parent.AsTaggedTemplateExpression()
+			if tte.TypeArguments == nil || tte.Tag == id || !slices.Contains(tte.TypeArguments.Nodes, id) {
+				return ReferenceValue
+			}
+			return ReferenceType
 		}
 	case ast.KindVariableDeclaration:
 		if id.Kind == ast.KindIdentifier && parent.AsVariableDeclaration().Type != id {
+			return ReferenceValue
+		}
+	case ast.KindParameter:
+		if id.Kind == ast.KindIdentifier && parent.AsParameterDeclaration().Type != id {
+			return ReferenceValue
+		}
+	case ast.KindArrowFunction:
+		if id.Kind == ast.KindIdentifier && parent.AsArrowFunction().Type != id {
+			return ReferenceValue
+		}
+	case ast.KindPropertyDeclaration:
+		if id.Kind == ast.KindIdentifier && parent.AsPropertyDeclaration().Type != id {
 			return ReferenceValue
 		}
 	case ast.KindTypeReference:

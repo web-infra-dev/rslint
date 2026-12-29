@@ -313,20 +313,17 @@ func tokenBoundaries(sourceFile *ast.SourceFile, comments []*ast.CommentRange) (
 	precedingCursor := 0
 	followingCursor := 0
 	last := -1
-	utils.ForEachToken(sourceFile.AsNode(), func(token *ast.Node) {
-		tokenRange := utils.TrimNodeTextRange(sourceFile, token)
-		if tokenRange.Pos() >= tokenRange.End() {
-			return
-		}
-		for precedingCursor < len(comments) && comments[precedingCursor].Pos() < tokenRange.End() {
+	utils.ForEachTokenRange(sourceFile.AsNode(), func(_ ast.Kind, start, end int) bool {
+		for precedingCursor < len(comments) && comments[precedingCursor].Pos() < end {
 			precedingEnds[precedingCursor] = last
 			precedingCursor++
 		}
-		for followingCursor < len(comments) && comments[followingCursor].End() <= tokenRange.Pos() {
-			followingStarts[followingCursor] = tokenRange.Pos()
+		for followingCursor < len(comments) && comments[followingCursor].End() <= start {
+			followingStarts[followingCursor] = start
 			followingCursor++
 		}
-		last = tokenRange.End()
+		last = end
+		return precedingCursor == len(comments) && followingCursor == len(comments)
 	}, sourceFile)
 	for ; precedingCursor < len(comments); precedingCursor++ {
 		precedingEnds[precedingCursor] = last
