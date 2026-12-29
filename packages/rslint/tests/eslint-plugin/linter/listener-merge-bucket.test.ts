@@ -1572,4 +1572,40 @@ describe('visit — amortized cancelFlag polling', () => {
     expect(res.visitedNodes).toBe(256);
     expect(seen).toBeLessThan(400);
   });
+
+  test('short-file cancellation flipped in Program listener is observed after traversal finishes', () => {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const ast = {
+      type: 'Program',
+      body: [
+        {
+          type: 'VariableDeclaration',
+          kind: 'const',
+          declarations: [
+            {
+              type: 'VariableDeclarator',
+              id: { type: 'Identifier', name: 'v' },
+              init: { type: 'Literal', value: 1 },
+            },
+          ],
+        },
+      ],
+    } as unknown as ESTreeNode;
+    const res = visit(
+      ast,
+      mergeListeners([
+        {
+          ruleName: 'c',
+          listeners: {
+            Program() {
+              Atomics.store(flag, 0, 1);
+            },
+          },
+        },
+      ]),
+      { cancelFlag: flag },
+    );
+    expect(res.cancelled).toBe(true);
+    expect(res.visitedNodes).toBeLessThan(256);
+  });
 });

@@ -8,10 +8,17 @@ import type {
   LintInboundHandlers,
 } from '../types.js';
 import {
+  API_BINARY_TYPE_ORIGINS_CAPABILITY,
+  API_COMPACT_PLUGIN_BATCH_CAPABILITY,
   API_PROTOCOL_VERSION,
   API_REVERSE_CONFIG_LOAD_CAPABILITY,
   API_REVERSE_PLUGIN_LINT_CAPABILITY,
 } from './protocol.js';
+import {
+  getBackendNativeTypeQuerier,
+  hasCompactPluginWire,
+  registerServiceNativeTypeQuerier,
+} from './compact-wire.js';
 import type {
   TypeServiceHostRequest,
   TypeServiceHostResponse,
@@ -36,6 +43,17 @@ export class RSLintService {
     this.service.setInboundHandler?.((message) =>
       this.handleInboundRequest(message),
     );
+    registerServiceNativeTypeQuerier(this, async (request) => {
+      if (this.closeRequested || !this.activeLintHandlers?.pluginLint) {
+        throw new Error('rslint service has no active plugin type session');
+      }
+      const nativeQuerier = getBackendNativeTypeQuerier(this.service);
+      if (nativeQuerier) return nativeQuerier(request);
+      if (!this.service.queryPluginTypes) {
+        throw new Error('rslint service has no active plugin type session');
+      }
+      return this.service.queryPluginTypes(request);
+    });
   }
 
   /** Serve reads inside an active reverse plugin batch without queueing them
@@ -224,6 +242,12 @@ export class RSLintService {
     const requestedCapabilities: string[] = [];
     if (requiredReverse.pluginLint) {
       requestedCapabilities.push(API_REVERSE_PLUGIN_LINT_CAPABILITY);
+      if (hasCompactPluginWire(this)) {
+        requestedCapabilities.push(
+          API_COMPACT_PLUGIN_BATCH_CAPABILITY,
+          API_BINARY_TYPE_ORIGINS_CAPABILITY,
+        );
+      }
     }
     if (requiredReverse.configLoad) {
       requestedCapabilities.push(API_REVERSE_CONFIG_LOAD_CAPABILITY);

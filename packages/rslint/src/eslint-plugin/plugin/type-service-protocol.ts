@@ -54,7 +54,9 @@ export type TypeServiceWorkerRequest = TypeServiceHostRequest & {
 };
 export interface TypeServiceWorkerResponse {
   descriptor?: TypeServiceDescriptor;
-  projection?: TypeServiceProjectionData & { tree: Uint8Array };
+  projection?:
+    | (TypeServiceProjectionData & { tree: Uint8Array })
+    | { tree: Uint8Array; originsBinary: Uint8Array };
   packets?: readonly Uint8Array[];
   source?: {
     fileName: string;

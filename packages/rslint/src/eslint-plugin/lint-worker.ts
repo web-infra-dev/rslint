@@ -49,7 +49,10 @@ import {
   FrameCancelled,
   checkFrameCancellation,
 } from '../languages/js/frame.js';
-import { markInternedGlobals } from '../languages/js/scope-factory.js';
+import {
+  createCopyOnWriteGlobals,
+  markInternedGlobals,
+} from '../languages/js/scope-factory.js';
 
 // ─── Worker bootstrap data ──────────────────────────────────────────────
 
@@ -90,6 +93,11 @@ interface ReadyMessage {
 interface InitErrorMessage {
   kind: 'init-error';
   message: string;
+}
+interface ConfigLoadedMessage {
+  kind: 'config-loaded';
+  taskId: number;
+  configKey: string;
 }
 interface ResultMessage {
   kind: 'result';
@@ -210,11 +218,13 @@ function selectPlugins(configKey?: string): LoadedPlugins | string {
 async function ensureConfigLoaded(
   configKey: string | undefined,
   cancelFlag: Int32Array | undefined,
-): Promise<void> {
-  if (configKey === undefined || pendingConfigsByDir === undefined) return;
-  if (loadedPluginsByDir.has(configKey)) return;
+): Promise<boolean> {
+  if (configKey === undefined || pendingConfigsByDir === undefined) {
+    return false;
+  }
+  if (loadedPluginsByDir.has(configKey)) return false;
   const descriptors = pendingConfigsByDir.get(configKey);
-  if (descriptors === undefined) return;
+  if (descriptors === undefined) return false;
   checkFrameCancellation(cancelFlag);
   const loaded = await loadPluginsFromConfigs(descriptors);
   checkFrameCancellation(cancelFlag);
@@ -223,6 +233,7 @@ async function ensureConfigLoaded(
     loadedPluginsByDir.set(dir, plugins);
   }
   pendingConfigsByDir.delete(configKey);
+  return true;
 }
 
 function resolveContext(msg: WorkerTask): LintContext | string {
@@ -336,7 +347,18 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
           : activePlan?.id === msg.contextId
             ? activePlan.configKey
             : undefined;
-      await ensureConfigLoaded(neededConfigKey, cancelFlag);
+      const loadedLazyConfig = await ensureConfigLoaded(
+        neededConfigKey,
+        cancelFlag,
+      );
+      if (loadedLazyConfig && neededConfigKey !== undefined && !closing) {
+        const loadedMsg: ConfigLoadedMessage = {
+          kind: 'config-loaded',
+          taskId: msg.taskId,
+          configKey: neededConfigKey,
+        };
+        parentPort!.postMessage(loadedMsg);
+      }
       const context = resolveContext(msg);
       if (typeof context === 'string') {
         result = {
@@ -357,10 +379,28 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
             if (shared === undefined) {
               internError = `worker: languageOptionsId ${msg.languageOptionsId} not registered`;
             } else {
-              // Shallow 1-level copy per file preserves shared globals ref for
-              // scope-factory caching without freezing `globals` or leaking
-              // top-level per-file mutations across files.
-              languageOptions = { ...shared };
+              // Shallow 1-level copy per file, wrapping shared globals in an
+              // ECMA-262 Copy-On-Write Proxy so read-only files hit the
+              // scope-factory interned globals cache zero-copy while mutations
+              // stay strictly file-local across files and configs.
+              const sharedGlobals = shared.globals;
+              const sharedParserOptions = shared.parserOptions;
+              languageOptions = {
+                ...shared,
+                ...(sharedGlobals !== undefined &&
+                sharedGlobals !== null &&
+                typeof sharedGlobals === 'object'
+                  ? { globals: createCopyOnWriteGlobals(sharedGlobals) }
+                  : {}),
+                ...(sharedParserOptions !== undefined &&
+                sharedParserOptions !== null &&
+                typeof sharedParserOptions === 'object'
+                  ? {
+                      parserOptions:
+                        clonePlainJsonOrStructured(sharedParserOptions),
+                    }
+                  : {}),
+              };
             }
           }
           if (internError === undefined && msg.settingsId !== undefined) {

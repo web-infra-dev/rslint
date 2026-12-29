@@ -1375,6 +1375,15 @@ export function visit(
   };
 
   dfs(root);
+  // Check cancelFlag once more after traversal so short files (< 256 nodes)
+  // that flip cancelFlag inside a listener still observe cancellation cleanly.
+  if (
+    !result.cancelled &&
+    cancelFlag !== undefined &&
+    Atomics.load(cancelFlag, 0) !== 0
+  ) {
+    result.cancelled = true;
+  }
   reversed.length = 0;
   return result;
 }

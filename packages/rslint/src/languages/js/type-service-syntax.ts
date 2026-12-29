@@ -16,6 +16,7 @@ import {
   type SharedByteBudget,
 } from './type-service-cache.js';
 import {
+  type AnyTypeServiceProjection,
   type FileBinding,
   type GeneratedSyntax,
   type NodeFact,
@@ -23,10 +24,13 @@ import {
   type SourceDescriptor,
   type SyntaxSource,
   type TypeServiceDescriptor,
-  type TypeServiceProjection,
   type SequenceAlias,
   type ChainAlias,
 } from './type-service-protocol.js';
+import {
+  decodeBinaryOrigins,
+  isOwnedStandaloneArrayBuffer,
+} from './type-service-origins-binary.js';
 import type { DecodedFrame } from './frame.js';
 import type { ESTreeNode } from './types.js';
 import { offsetToLineColumn } from './positions.js';
@@ -42,23 +46,6 @@ function getProp(target: object, key: PropertyKey): unknown {
   return Reflect.get(target, key);
 }
 
-const BINARY_ORIGINS_MAGIC = 0x314f5452; // "RTO1"
-const BINARY_ORIGINS_FLAG_DENSE_REVERSE = 1 << 0;
-const BINARY_ORIGINS_HEADER_WORDS = 8;
-const HOST_IS_LITTLE_ENDIAN =
-  new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
-
-function isOwnedStandaloneArrayBuffer(
-  bytes: Readonly<Uint8Array>,
-): bytes is Uint8Array<ArrayBuffer> {
-  return (
-    bytes.byteOffset === 0 &&
-    bytes.byteLength === bytes.buffer.byteLength &&
-    bytes.buffer instanceof ArrayBuffer &&
-    !('resizable' in bytes.buffer && bytes.buffer.resizable === true)
-  );
-}
-
 function ownSyntaxBytes(
   bytes: Readonly<Uint8Array>,
   ownedReplies: boolean,
@@ -69,163 +56,6 @@ function ownSyntaxBytes(
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   return copy;
-}
-
-interface DecodedBinaryOrigins {
-  readonly origins: Uint32Array;
-  readonly reverseDense?: Uint32Array;
-  readonly reverseMap?: Map<number, number>;
-  readonly firstTokens?: Uint32Array;
-  readonly aliases: readonly SequenceAlias[];
-  readonly sequenceMembers: ReadonlyMap<number, readonly number[]>;
-  readonly chainAliases: readonly ChainAlias[];
-}
-
-function decodeBinaryOrigins(
-  raw: Readonly<Uint8Array>,
-  ownedProjection: boolean,
-): DecodedBinaryOrigins {
-  if (
-    raw.byteLength < BINARY_ORIGINS_HEADER_WORDS * 4 ||
-    (raw.byteLength & 3) !== 0
-  ) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const totalWords = raw.byteLength >>> 2;
-  let words: Uint32Array;
-  if (
-    HOST_IS_LITTLE_ENDIAN &&
-    ownedProjection &&
-    isOwnedStandaloneArrayBuffer(raw)
-  ) {
-    words = new Uint32Array(raw.buffer, 0, totalWords);
-  } else if (HOST_IS_LITTLE_ENDIAN) {
-    const copy = new Uint8Array(raw.byteLength);
-    copy.set(raw);
-    words = new Uint32Array(copy.buffer, 0, totalWords);
-  } else {
-    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-    words = new Uint32Array(totalWords);
-    for (let i = 0; i < totalWords; i++) {
-      words[i] = dv.getUint32(i * 4, true);
-    }
-  }
-
-  if (words[0] !== BINARY_ORIGINS_MAGIC) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const flags = words[1];
-  if ((flags & ~BINARY_ORIGINS_FLAG_DENSE_REVERSE) !== 0) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const denseReverse = (flags & BINARY_ORIGINS_FLAG_DENSE_REVERSE) !== 0;
-  const originsLen = words[2];
-  const reverseCount = words[3];
-  const firstTokensCount = words[4];
-  const aliasesCount = words[5];
-  const seqMembersGroups = words[6];
-  const chainAliasesCount = words[7];
-
-  let pos = BINARY_ORIGINS_HEADER_WORDS;
-  if (pos + originsLen > totalWords) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const origins = words.subarray(pos, pos + originsLen);
-  pos += originsLen;
-
-  let reverseDense: Uint32Array | undefined;
-  let reverseMap: Map<number, number> | undefined;
-  if (denseReverse) {
-    if (pos + reverseCount > totalWords) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    reverseDense = words.subarray(pos, pos + reverseCount);
-    pos += reverseCount;
-  } else {
-    const reverseWords = reverseCount * 2;
-    if (pos + reverseWords > totalWords) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    reverseMap = new Map<number, number>();
-    for (let i = 0; i < reverseCount; i++) {
-      reverseMap.set(words[pos], words[pos + 1]);
-      pos += 2;
-    }
-  }
-
-  const firstTokenWords = firstTokensCount * 2;
-  if (pos + firstTokenWords > totalWords) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const firstTokens =
-    firstTokensCount > 0
-      ? words.subarray(pos, pos + firstTokenWords)
-      : undefined;
-  pos += firstTokenWords;
-
-  const aliasWords = aliasesCount * 5;
-  if (pos + aliasWords > totalWords) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const aliases: SequenceAlias[] = [];
-  for (let i = 0; i < aliasesCount; i++) {
-    aliases.push({
-      index: words[pos],
-      sequence: words[pos + 1],
-      count: words[pos + 2],
-      start: words[pos + 3],
-      end: words[pos + 4],
-    });
-    pos += 5;
-  }
-
-  const sequenceMembers = new Map<number, readonly number[]>();
-  for (let g = 0; g < seqMembersGroups; g++) {
-    if (pos + 2 > totalWords) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    const seqId = words[pos];
-    const count = words[pos + 1];
-    pos += 2;
-    if (pos + count > totalWords) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    const members = new Array<number>(count);
-    for (let j = 0; j < count; j++) {
-      members[j] = words[pos + j];
-    }
-    pos += count;
-    sequenceMembers.set(seqId, members);
-  }
-
-  const chainWords = chainAliasesCount * 5;
-  if (pos + chainWords > totalWords) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  const chainAliases: ChainAlias[] = [];
-  for (let i = 0; i < chainAliasesCount; i++) {
-    chainAliases.push({
-      index: words[pos],
-      origin: words[pos + 1],
-      expression: words[pos + 2],
-      start: words[pos + 3],
-      end: words[pos + 4],
-    });
-    pos += 5;
-  }
-
-  if (pos !== totalWords) {
-    throw new Error('stale or incompatible projection origins');
-  }
-  return {
-    origins,
-    reverseDense,
-    reverseMap,
-    firstTokens,
-    aliases,
-    sequenceMembers,
-    chainAliases,
-  };
 }
 
 function isObject(value: unknown): value is object {
@@ -2284,7 +2114,7 @@ export class FileSyntaxViews {
 
   attach(
     frame: Readonly<DecodedFrame>,
-    projection: TypeServiceProjection,
+    projection: AnyTypeServiceProjection,
     sourceFileName: string,
   ): void {
     this.ensure();
@@ -2294,35 +2124,32 @@ export class FileSyntaxViews {
       throw new Error('stale or incompatible projection origins');
     }
 
-    const binary =
-      projection.originsBinary !== undefined
-        ? decodeBinaryOrigins(projection.originsBinary, this.ownedProjection)
-        : undefined;
-    const origins = binary ? binary.origins : projection.origins;
-    if (!origins || origins.length !== frame.nodes.length) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    if (!binary && projection.reverse === undefined) {
-      throw new Error('stale or incompatible projection origins');
-    }
-    if (
-      projection.sourceFileName !== this.binding.sourceFileName ||
-      projection.binding.sourceFileName !== this.binding.sourceFileName ||
-      (sourceFileName !== this.binding.sourceFileName &&
-        this.registry.sourceView(sourceFileName) !==
-          this.registry.sourceView(this.binding.sourceFileName))
-    ) {
-      throw new Error('type service projection belongs to a different source');
-    }
-    this.registry.attach(projection.tree, {
-      file: this.binding.sourceFileName,
-      text: frame.text,
-    });
-    this.state.attached = true;
-    this.nodes = frame.nodes;
-    this.lineStarts = frame.lineStarts;
-
-    if (binary) {
+    if ('originsBinary' in projection) {
+      const binary = decodeBinaryOrigins(
+        projection.originsBinary,
+        this.ownedProjection,
+      );
+      if (binary.origins.length !== frame.nodes.length) {
+        throw new Error('stale or incompatible projection origins');
+      }
+      if (
+        projection.sourceFileName !== this.binding.sourceFileName ||
+        projection.binding.sourceFileName !== this.binding.sourceFileName ||
+        (sourceFileName !== this.binding.sourceFileName &&
+          this.registry.sourceView(sourceFileName) !==
+            this.registry.sourceView(this.binding.sourceFileName))
+      ) {
+        throw new Error(
+          'type service projection belongs to a different source',
+        );
+      }
+      this.registry.attach(projection.tree, {
+        file: this.binding.sourceFileName,
+        text: frame.text,
+      });
+      this.state.attached = true;
+      this.nodes = frame.nodes;
+      this.lineStarts = frame.lineStarts;
       this.pendingOrigins = binary.origins;
       this.pendingFirstTokensPacked = binary.firstTokens;
       this.reverseDense = binary.reverseDense;
@@ -2357,7 +2184,35 @@ export class FileSyntaxViews {
       return;
     }
 
-    this.pendingOrigins = this.ownedProjection ? origins : origins.slice();
+    const origins = projection.origins;
+    if (
+      origins.length !== frame.nodes.length ||
+      projection.reverse === undefined
+    ) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    if (
+      projection.sourceFileName !== this.binding.sourceFileName ||
+      projection.binding.sourceFileName !== this.binding.sourceFileName ||
+      (sourceFileName !== this.binding.sourceFileName &&
+        this.registry.sourceView(sourceFileName) !==
+          this.registry.sourceView(this.binding.sourceFileName))
+    ) {
+      throw new Error('type service projection belongs to a different source');
+    }
+    this.registry.attach(projection.tree, {
+      file: this.binding.sourceFileName,
+      text: frame.text,
+    });
+    this.state.attached = true;
+    this.nodes = frame.nodes;
+    this.lineStarts = frame.lineStarts;
+
+    this.pendingOrigins = this.ownedProjection
+      ? origins
+      : origins instanceof Uint32Array
+        ? new Uint32Array(origins)
+        : [...origins];
     if (projection.firstTokens) {
       const entries: Array<readonly [number, number]> = [];
       for (const [id, firstTokenOf] of Object.entries(projection.firstTokens)) {

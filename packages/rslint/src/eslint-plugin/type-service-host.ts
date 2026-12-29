@@ -13,11 +13,13 @@ import {
 } from '../languages/js/type-service-codec.js';
 import type {
   TypeServiceHostRequest,
-  TypeServiceHostResponse,
-  TypeServiceHostTransport,
   TypeServiceWorkerRequest,
   TypeServiceWorkerResponse,
 } from './plugin/type-service-protocol.js';
+import type {
+  InternalTypeServiceHostResponse,
+  InternalTypeServiceHostTransport,
+} from '../service/plugin-type-service-protocol.js';
 import { recordReplyTransfers } from './type-service-bridge.js';
 
 const MAX_SESSION_CACHE_BYTES = 8 << 20;
@@ -128,7 +130,7 @@ async function awaitWithSignal<T>(
 
 function extractProjection(
   requested: string | undefined,
-  result: TypeServiceHostResponse | undefined,
+  result: InternalTypeServiceHostResponse | undefined,
   assumeTransportOwned: boolean,
   transfers: Uint8Array[],
 ): TypeServiceWorkerResponse['projection'] {
@@ -137,26 +139,24 @@ function extractProjection(
     throw new Error('missing type service projection');
   }
   if (!projection) return undefined;
-  const {
-    tree: rawTree,
-    originsBinary: rawOriginsBinary,
-    ...rest
-  } = projection;
-  const tree = treeBytes(rawTree, assumeTransportOwned);
+  const tree = treeBytes(projection.tree, assumeTransportOwned);
   if (tree.transferable) {
     transfers.push(tree.bytes);
   }
-  if (rawOriginsBinary !== undefined) {
-    const originsBinary = treeBytes(rawOriginsBinary, assumeTransportOwned);
+  if ('originsBinary' in projection) {
+    const originsBinary = treeBytes(
+      projection.originsBinary,
+      assumeTransportOwned,
+    );
     if (originsBinary.transferable) {
       transfers.push(originsBinary.bytes);
     }
     return {
-      ...rest,
       tree: tree.bytes,
       originsBinary: originsBinary.bytes,
     };
   }
+  const { tree: _rawTree, ...rest } = projection;
   return {
     ...rest,
     tree: tree.bytes,
@@ -191,11 +191,11 @@ export class PluginTypeServices {
     owner: Session,
     syntaxOnly: boolean | undefined,
     request: TypeServiceHostRequest,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceHostResponse> {
+  ): Promise<InternalTypeServiceHostResponse> {
     this.assertActive(sessionId, owner, syntaxOnly, signal);
-    let result: TypeServiceHostResponse;
+    let result: InternalTypeServiceHostResponse;
     try {
       result = await awaitWithSignal(transport(request, signal), signal);
     } catch (error) {
@@ -221,9 +221,9 @@ export class PluginTypeServices {
     owner: Session,
     syntaxOnly: boolean | undefined,
     request: TypeServiceHostRequest,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceHostResponse> {
+  ): Promise<InternalTypeServiceHostResponse> {
     if (syntaxOnly) {
       return this.send(sessionId, owner, true, request, transport, signal);
     }
@@ -349,7 +349,7 @@ export class PluginTypeServices {
     sessionId: string,
     generation: number,
     owner: Session,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
   ): Promise<ActiveSession> {
     if (owner.active) return owner.active;
@@ -424,7 +424,7 @@ export class PluginTypeServices {
     active: ActiveSession,
     request: TypeServiceHostRequest,
     queries: readonly TypeServiceQuery[],
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
   ): Promise<TypeServiceWorkerResponse> {
     const resolved = new Array<Uint8Array>(queries.length);
@@ -470,7 +470,7 @@ export class PluginTypeServices {
   async query(
     { syntaxOnly, ...request }: TypeServiceWorkerRequest,
     signal: AbortSignal,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     assumeTransportOwnedTrees = false,
   ): Promise<TypeServiceWorkerResponse> {
     if (this.closed) throw closedError();

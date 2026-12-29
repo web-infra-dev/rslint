@@ -160,6 +160,23 @@ function schemaForSlot(
  * No-op unless `target` is a plain object (mirrors ajv `useDefaults`,
  * which only fills missing properties of an object that is present).
  */
+function setOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, '__proto__', {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function fillSchemaPropertyDefaults(
   target: unknown,
   schemaEntry: RuleSchemaEntry,
@@ -171,7 +188,7 @@ function fillSchemaPropertyDefaults(
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
     if (!(key in target) && 'default' in propSchema) {
-      target[key] = cloneDefault(propSchema.default);
+      setOwnDataProperty(target, key, cloneDefault(propSchema.default));
     }
     // Recurse into a nested object schema regardless of whether the key
     // was just defaulted or supplied by the user — v10's ajv fills
@@ -207,9 +224,13 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
       ...(defaultValue as Record<string, unknown>),
     };
     for (const k of Object.keys(userValue)) {
-      result[k] = mergeDefault(
-        (userValue as Record<string, unknown>)[k],
-        (defaultValue as Record<string, unknown>)[k],
+      setOwnDataProperty(
+        result,
+        k,
+        mergeDefault(
+          (userValue as Record<string, unknown>)[k],
+          (defaultValue as Record<string, unknown>)[k],
+        ),
       );
     }
     return result;
@@ -219,7 +240,7 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
 
 function cloneDefault(value: unknown, sharedJson = false): unknown {
   if (value == null || typeof value !== 'object') return value;
-  const fast = tryClonePlainJson(value, 0);
+  const fast = tryClonePlainJson(value, 0, new Set<object>());
   if (fast !== NOT_PLAIN_JSON) return fast;
   try {
     return structuredClone(value);
@@ -238,15 +259,21 @@ function isPlainJsonImpl(
   value: unknown,
   requireFrozen: boolean,
   depth: number,
+  seen: Set<object>,
 ): boolean {
   if (value === null || value === undefined) return true;
   const t = typeof value;
   if (t === 'string' || t === 'number' || t === 'boolean') return true;
   if (t !== 'object') return false;
   if (depth > MAX_PLAIN_JSON_DEPTH) return false;
+  if (seen.has(value)) return false;
   if (types.isProxy(value)) return false;
   if (requireFrozen && !Object.isFrozen(value)) return false;
   if (Object.getOwnPropertySymbols(value).length !== 0) return false;
+  // Keep every visited reference in `seen` across the whole graph (do NOT
+  // delete on subtree exit) so both cycles and DAG shared object references
+  // route through `structuredClone`, preserving reference aliasing.
+  seen.add(value);
   if (Array.isArray(value)) {
     if (Object.getPrototypeOf(value) !== Array.prototype) return false;
     const len = value.length;
@@ -261,7 +288,9 @@ function isPlainJsonImpl(
       ) {
         return false;
       }
-      if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1)) return false;
+      if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1, seen)) {
+        return false;
+      }
     }
     return true;
   }
@@ -278,24 +307,37 @@ function isPlainJsonImpl(
     ) {
       return false;
     }
-    if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1)) return false;
+    if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1, seen)) {
+      return false;
+    }
   }
   return true;
 }
 
 /**
- * Returns true iff `value` is pure plain JSON (primitives, dense plain arrays,
- * plain `Object.prototype` or `null`-prototype objects with only own
+ * Returns true iff `value` is pure plain JSON tree (primitives, dense plain
+ * arrays, plain `Object.prototype` or `null`-prototype objects with only own
  * enumerable data properties, no proxies/getters/RegExps/functions/symbols,
- * and depth bounded by {@link MAX_PLAIN_JSON_DEPTH} which also rejects cycles).
+ * no cycles or shared object references, and depth bounded by
+ * {@link MAX_PLAIN_JSON_DEPTH}).
  */
 export function isPlainJson(value: unknown): boolean {
-  return isPlainJsonImpl(value, false, 0);
+  if (value === null || typeof value !== 'object') {
+    return (
+      value === null ||
+      value === undefined ||
+      typeof value === 'string' ||
+      typeof value === 'number' ||
+      typeof value === 'boolean'
+    );
+  }
+  return isPlainJsonImpl(value, false, 0, new Set<object>());
 }
 
 /**
  * Fast pure-JS deep clone for values previously verified by {@link isPlainJson}.
- * Produces fresh writable arrays and objects preserving `null`-prototype maps.
+ * Produces fresh writable arrays and objects preserving `null`-prototype maps
+ * and own `__proto__` data properties.
  */
 export function clonePlainJson<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -313,20 +355,28 @@ export function clonePlainJson<T>(value: T): T {
   const record = value as Record<string, unknown>;
   for (const key in record) {
     if (Object.hasOwn(record, key)) {
-      copy[key] = clonePlainJson(record[key]);
+      setOwnDataProperty(copy, key, clonePlainJson(record[key]));
     }
   }
   return copy as unknown as T;
 }
 
-function tryClonePlainJson(value: unknown, depth: number): unknown {
+function tryClonePlainJson(
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+): unknown {
   if (value === null || value === undefined) return value;
   const t = typeof value;
   if (t === 'string' || t === 'number' || t === 'boolean') return value;
   if (t !== 'object') return NOT_PLAIN_JSON;
   if (depth > MAX_PLAIN_JSON_DEPTH) return NOT_PLAIN_JSON;
+  if (seen.has(value)) return NOT_PLAIN_JSON;
   if (types.isProxy(value)) return NOT_PLAIN_JSON;
   if (Object.getOwnPropertySymbols(value).length !== 0) return NOT_PLAIN_JSON;
+  // Never delete from `seen`: any DAG shared object reference falls back to
+  // `structuredClone` so object identity aliasing is preserved.
+  seen.add(value);
   if (Array.isArray(value)) {
     if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN_JSON;
     const len = value.length;
@@ -344,7 +394,7 @@ function tryClonePlainJson(value: unknown, depth: number): unknown {
       ) {
         return NOT_PLAIN_JSON;
       }
-      const cloned = tryClonePlainJson(desc.value, depth + 1);
+      const cloned = tryClonePlainJson(desc.value, depth + 1, seen);
       if (cloned === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
       copy[i] = cloned;
     }
@@ -366,9 +416,9 @@ function tryClonePlainJson(value: unknown, depth: number): unknown {
     ) {
       return NOT_PLAIN_JSON;
     }
-    const cloned = tryClonePlainJson(desc.value, depth + 1);
+    const cloned = tryClonePlainJson(desc.value, depth + 1, seen);
     if (cloned === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
-    copy[key] = cloned;
+    setOwnDataProperty(copy, key, cloned);
   }
   return copy;
 }
@@ -379,7 +429,7 @@ function tryClonePlainJson(value: unknown, depth: number): unknown {
  */
 export function clonePlainJsonOrStructured<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
-  const fast = tryClonePlainJson(value, 0);
+  const fast = tryClonePlainJson(value, 0, new Set<object>());
   if (fast !== NOT_PLAIN_JSON) return fast as T;
   return structuredClone(value);
 }
@@ -468,7 +518,9 @@ export function buildPreparedOptionsTemplate(
     const schemaProp = readFrozenOwnDataProp(meta, 'schema');
     if (!schemaProp.ok) return undefined;
     if (schemaProp.value !== undefined && schemaProp.value !== null) {
-      if (!isPlainJsonImpl(schemaProp.value, true, 0)) return undefined;
+      if (!isPlainJsonImpl(schemaProp.value, true, 0, new Set<object>())) {
+        return undefined;
+      }
       schema = schemaProp.value as RuleSchema;
     }
 
@@ -477,7 +529,7 @@ export function buildPreparedOptionsTemplate(
     if (defaultsProp.value !== undefined) {
       if (
         !Array.isArray(defaultsProp.value) ||
-        !isPlainJsonImpl(defaultsProp.value, true, 0)
+        !isPlainJsonImpl(defaultsProp.value, true, 0, new Set<object>())
       ) {
         return undefined;
       }
@@ -498,6 +550,6 @@ export function buildPreparedOptionsTemplate(
     true,
     true,
   );
-  if (!isPlainJsonImpl(template, false, 0)) return undefined;
+  if (!isPlainJsonImpl(template, false, 0, new Set<object>())) return undefined;
   return template;
 }

@@ -240,10 +240,21 @@ func deduplicatePluginFileMaps(
 }
 
 // WithFrameAttachments moves the immutable binary frames into the existing IPC
-// attachment channel and deduplicates shared per-file option/settings maps into
-// batch-level tables. LSP serializes the same frames and maps inline instead.
+// attachment channel while keeping per-file languageOptions and settings inline
+// for reversePluginLint-only peers. LSP serializes the same frames inline.
 // It preserves the request and does not own storage or transport lifetimes.
 func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
+	return req.withFrameAttachments(false)
+}
+
+// WithCompactFrameAttachments moves the immutable binary frames into the IPC
+// attachment channel and deduplicates shared per-file languageOptions/settings
+// maps into batch-level tables for peers advertising compactPluginBatchV1.
+func (req EslintPluginLintRequest) WithCompactFrameAttachments() (EslintPluginLintRequest, [][]byte) {
+	return req.withFrameAttachments(true)
+}
+
+func (req EslintPluginLintRequest) withFrameAttachments(compactEnv bool) (EslintPluginLintRequest, [][]byte) {
 	if req.ruleContextID != nil {
 		req.RuleContextID = req.ruleContextID.get()
 	} else if req.batchKey != "" {
@@ -258,26 +269,28 @@ func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintReque
 		files[i].Frame = nil
 		files[i].FrameAttachment = &index
 	}
-	req.LanguageOptionsTable, req.LanguageOptionsIDs = deduplicatePluginFileMaps(
-		files,
-		func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
-			return f.LanguageOptions, f.languageOptionsID
-		},
-		func(f *EslintPluginLintFile, idx *uint32) {
-			f.LanguageOptions = nil
-			f.LanguageOptionsIndex = idx
-		},
-	)
-	req.SettingsTable, req.SettingsIDs = deduplicatePluginFileMaps(
-		files,
-		func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
-			return f.Settings, f.settingsID
-		},
-		func(f *EslintPluginLintFile, idx *uint32) {
-			f.Settings = nil
-			f.SettingsIndex = idx
-		},
-	)
+	if compactEnv {
+		req.LanguageOptionsTable, req.LanguageOptionsIDs = deduplicatePluginFileMaps(
+			files,
+			func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
+				return f.LanguageOptions, f.languageOptionsID
+			},
+			func(f *EslintPluginLintFile, idx *uint32) {
+				f.LanguageOptions = nil
+				f.LanguageOptionsIndex = idx
+			},
+		)
+		req.SettingsTable, req.SettingsIDs = deduplicatePluginFileMaps(
+			files,
+			func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
+				return f.Settings, f.settingsID
+			},
+			func(f *EslintPluginLintFile, idx *uint32) {
+				f.Settings = nil
+				f.SettingsIndex = idx
+			},
+		)
+	}
 	req.Files = files
 	return req, frames
 }

@@ -3465,13 +3465,27 @@ func TestEslintPluginWire_DeduplicatesSharedMaps(t *testing.T) {
 		}
 	}
 
-	// Native attachment path deduplicates shared maps + emits stable IDs, concurrently safe.
+	// Legacy reversePluginLint-only WithFrameAttachments keeps inline fields and omits tables.
+	legacyWire, legacyFrames := req.WithFrameAttachments()
+	if len(legacyFrames) != 3 {
+		t.Fatalf("legacy frames = %d, want 3", len(legacyFrames))
+	}
+	if len(legacyWire.LanguageOptionsTable) != 0 || len(legacyWire.SettingsTable) != 0 {
+		t.Fatal("legacy WithFrameAttachments unexpectedly emitted deduplication tables")
+	}
+	for i, f := range legacyWire.Files {
+		if f.LanguageOptions == nil || f.LanguageOptionsIndex != nil || f.Settings == nil || f.SettingsIndex != nil {
+			t.Fatalf("legacy WithFrameAttachments file %d unexpectedly used table indices: %+v", i, f)
+		}
+	}
+
+	// Compact attachment path deduplicates shared maps + emits stable IDs, concurrently safe.
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			wire, frames := req.WithFrameAttachments()
+			wire, frames := req.WithCompactFrameAttachments()
 			if len(frames) != 3 {
 				t.Errorf("frames = %d, want 3", len(frames))
 				return

@@ -155,6 +155,8 @@ interface WorkerSlot {
   /** True for multi-config expansion workers that verify fingerprints eagerly
    *  but import each config directory lazily on first dispatched task. */
   lazyConfigs?: boolean;
+  /** Config directory keys already imported in this worker thread. */
+  loadedConfigKeys: Set<string>;
   /**
    * Set to `true` by the `'exit'` handler once the worker thread has
    * fully torn down. `shutdown()` skips waiting on these — the 'exit'
@@ -218,8 +220,12 @@ interface PendingTask {
    * pool and shouldn't be reported as a fault.
    */
   reject: (err: Error, kind?: 'crash' | 'shutdown') => void;
-  /** Per-task timeout handle. */
+  /** Per-task (or lazy config-init) timeout handle. */
   timer: NodeJS.Timeout;
+  /** True while an expansion worker is lazily importing this task's config under workerInitTimeoutMs. */
+  awaitingConfigLoad?: boolean;
+  /** Switches `timer` from workerInitTimeoutMs to taskTimeoutMs once the worker reports `config-loaded`. */
+  startTaskTimer?: () => void;
   cancelled: boolean;
   typeServices?: WorkerTypeTransport;
   typeSession?: string;
@@ -1014,6 +1020,8 @@ export class WorkerPool {
    * the replacement is either adopted or — when `closed` raced ahead
    * — fully terminated.
    */
+  /** Distinct config directory keys declared in `opts.configs`. */
+  private readonly declaredConfigKeys: ReadonlySet<string>;
   private readonly respawns = new Set<Promise<void>>();
 
   constructor(opts: WorkerPoolOptions) {
@@ -1054,6 +1062,9 @@ export class WorkerPool {
       retryCap: opts.retryCap ?? 3,
       onLog: opts.onLog,
     };
+    this.declaredConfigKeys = new Set(
+      this.opts.configs.map((config) => config.configDirectory),
+    );
     // Cancel pool: lintBatch dispatches every task in a batch up-front
     // via Promise.all, so the concurrent-in-flight count equals the
     // batch size, NOT the worker count. The previous workerCount × 8
@@ -2223,6 +2234,9 @@ export class WorkerPool {
         worker,
         ready: false,
         lazyConfigs,
+        loadedConfigKeys: lazyConfigs
+          ? new Set()
+          : new Set(this.declaredConfigKeys),
         exited: false,
         respawning: false,
         inflight: new Map(),
@@ -2397,6 +2411,19 @@ export class WorkerPool {
     slot.worker.on('message', (msg: { kind: string; [k: string]: unknown }) => {
       if (msg.kind === 'type-bridge') {
         this.attachTypeBridge(slot, msg as unknown as OpenTypeServiceBridge);
+        return;
+      }
+      if (msg.kind === 'config-loaded') {
+        if (typeof msg.configKey === 'string') {
+          slot.loadedConfigKeys.add(msg.configKey);
+        }
+        const taskId = msg.taskId as number;
+        const p = slot.inflight.get(taskId);
+        if (p && p.awaitingConfigLoad) {
+          p.awaitingConfigLoad = false;
+          clearTimeout(p.timer);
+          p.startTaskTimer?.();
+        }
         return;
       }
       // Note: the previous `kind: 'log'` branch is gone — plugin /
@@ -2669,16 +2696,16 @@ export class WorkerPool {
   private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): void {
     const { task, taskId, cancelSlot, resolve: resolveOk } = q;
 
-    const timer = setTimeout(() => {
+    const onTimeout = (timeoutMs: number, phase: 'init' | 'task'): void => {
       // Signal cooperative cancellation BEFORE closing bridge / aborting SHM
       // slot, and defer releasing cancelSlot until the worker exits so a live
       // synchronous worker call never observes a recycled slot.
       this.cancelPool.cancel(cancelSlot);
       this.closeSlotTypeBridge(slot);
-      // Per-task timeout fired: terminate the worker (its exit
-      // handler triggers respawn) and fail just this task. Under the
-      // queue model each worker has concurrency cap = 1, so there
-      // are no sibling inflight tasks on this worker to reject.
+      // Timeout fired: terminate the worker (its exit handler triggers
+      // respawn) and fail just this task. Under the queue model each worker
+      // has concurrency cap = 1, so there are no sibling inflight tasks on
+      // this worker to reject.
       slot.inflight.delete(taskId);
       this.releaseWave(pending, !pending.cancelled);
       this.resetCongestedArrivalsIfQuiescent();
@@ -2721,7 +2748,10 @@ export class WorkerPool {
       this.opts.onLog?.({
         level: 'warn',
         source: 'runner',
-        text: `worker task timed out after ${this.opts.taskTimeoutMs}ms; terminating worker`,
+        text:
+          phase === 'init'
+            ? `worker config init timed out after ${timeoutMs}ms; terminating worker`
+            : `worker task timed out after ${timeoutMs}ms; terminating worker`,
       });
       // Reject this task with a "plugin-lint-failed"-shaped result.
       resolveOk({
@@ -2734,12 +2764,34 @@ export class WorkerPool {
       });
       // Force termination — exit handler respawns.
       void terminateWorker(slot.worker);
-    }, this.opts.taskTimeoutMs);
+    };
+
+    const taskConfigKey = task.configKey ?? '';
+    const awaitingConfigLoad =
+      slot.lazyConfigs === true &&
+      this.declaredConfigKeys.has(taskConfigKey) &&
+      !slot.loadedConfigKeys.has(taskConfigKey);
+
+    const timer = awaitingConfigLoad
+      ? setTimeout(() => {
+          onTimeout(this.opts.workerInitTimeoutMs, 'init');
+        }, this.opts.workerInitTimeoutMs)
+      : setTimeout(() => {
+          onTimeout(this.opts.taskTimeoutMs, 'task');
+        }, this.opts.taskTimeoutMs);
 
     const pending: PendingTask = {
       taskId,
       cancelSlot,
       cancelled: false,
+      awaitingConfigLoad,
+      startTaskTimer: awaitingConfigLoad
+        ? () => {
+            pending.timer = setTimeout(() => {
+              onTimeout(this.opts.taskTimeoutMs, 'task');
+            }, this.opts.taskTimeoutMs);
+          }
+        : undefined,
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
       checkerSession:

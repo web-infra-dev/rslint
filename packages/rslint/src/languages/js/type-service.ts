@@ -21,6 +21,7 @@ import {
   typeQueryKey,
   isCacheableTypeQuery,
   nameToUnits,
+  type AnyTypeServiceProjection,
   type FileBinding,
   type IndexInfoFact,
   type NamedSymbolFact,
@@ -33,7 +34,6 @@ import {
   type SyntaxSource,
   type TypeFact,
   type TypeServiceDescriptor,
-  type TypeServiceProjection,
   type TypeServiceQuery,
 } from './type-service-protocol.js';
 import {
@@ -1412,7 +1412,7 @@ export class TypeServiceFile {
    * projection, automatically forwarding per-file `parserOptions`.
    */
   parserServicesFactory(
-    projection: TypeServiceProjection,
+    projection: AnyTypeServiceProjection,
     sourceFileName = this.binding.sourceFileName,
   ) {
     return (
@@ -1423,7 +1423,7 @@ export class TypeServiceFile {
 
   parserServices(
     frame: Readonly<DecodedFrame>,
-    projection: TypeServiceProjection,
+    projection: AnyTypeServiceProjection,
     sourceFileName = this.binding.sourceFileName,
     parserOptions?: Readonly<ParserServiceOptions>,
   ) {

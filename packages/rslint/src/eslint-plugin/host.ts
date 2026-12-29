@@ -26,6 +26,7 @@ import type { ConfigDescriptor } from './types.js';
 import type { ByteInput, RpcHostChannel } from '../native/types.js';
 import { PluginTypeServices } from './type-service-host.js';
 import type { TypeServiceHostTransport } from './plugin/type-service-protocol.js';
+import type { InternalTypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
 import { resolvePluginAttachments } from './plugin/attachments.js';
 import type { WorkerTypeTransport } from './type-service-bridge.js';
 
@@ -52,6 +53,12 @@ export interface PluginLintHost {
  * editor-facing `PluginLintHost` contract remains unchanged.
  */
 export interface CliPluginLintHost extends PluginLintHost {
+  lint(
+    req: NativeEslintPluginLintRequest,
+    signal?: AbortSignal,
+    attachments?: readonly ByteInput[],
+    typeServices?: InternalTypeServiceHostTransport,
+  ): Promise<EslintPluginLintResult>;
   prewarm(expectedFiles: number): void;
 }
 

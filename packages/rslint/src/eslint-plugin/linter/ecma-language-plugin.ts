@@ -707,6 +707,10 @@ function lintFileBody(
     },
   });
   result.cancelled = visitResult.cancelled;
+  if (result.cancelled) {
+    // Discard partial diagnostics and fixes from a cancelled traversal.
+    return result;
+  }
 
   // ── 6. drain diagnostics ─────────────────────────────────────────
   //

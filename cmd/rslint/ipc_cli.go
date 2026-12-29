@@ -230,7 +230,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	ch.SetInboundHandler(func(session context.Context, msg *ipc.Message) (any, error) {
 		switch msg.Kind {
 		case api.KindTypeService:
-			return plugin.HandleTypeServices(session, msg)
+			return plugin.HandleCompactTypeServices(session, msg)
 		case kindInit:
 			var p initPayload
 			if err := msg.Decode(&p); err != nil {
@@ -424,7 +424,7 @@ func runIPCCommand(ch *ipc.Channel, args []string, explicitIPC bool) int {
 	// Reverse dispatcher: send each plugin-lint batch back to the Node host
 	// over the IPC channel and decode its result. Runs concurrently with the
 	// native lint pass (handleLintCommand awaits it before output / --fix).
-	dispatch := plugin.NewDispatcher(ch)
+	dispatch := plugin.NewCompactDispatcher(ch)
 
 	// Hold the --timing table until Node confirms that its real stdout sink has
 	// completed every forwarded write. Draining the Go pipe alone is not a

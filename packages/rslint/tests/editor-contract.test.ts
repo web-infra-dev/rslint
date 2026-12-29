@@ -158,6 +158,23 @@ describe('rstack-editor integration surface', () => {
         TypeServiceHostTransport,
         WorkerPoolOptions,
       ];
+
+      // Public TypeServiceHostResponse['projection'] must keep origins,
+      // reverse, and aliases required under strict TypeScript.
+      export function assertProjectionContract(
+        res: TypeServiceHostResponse,
+      ): [
+        readonly number[] | Uint32Array,
+        Readonly<Record<string, number>>,
+        readonly unknown[] | null,
+      ] | undefined {
+        const projection = res.projection;
+        if (!projection) return undefined;
+        const origins: readonly number[] | Uint32Array = projection.origins;
+        const reverse: Readonly<Record<string, number>> = projection.reverse;
+        const aliases: readonly unknown[] | null = projection.aliases;
+        return [origins, reverse, aliases];
+      }
     `;
 
     const options: ts.CompilerOptions = {

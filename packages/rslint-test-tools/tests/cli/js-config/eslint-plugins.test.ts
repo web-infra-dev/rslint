@@ -1334,4 +1334,75 @@ export default [
       await cleanupTempDir(dialect.dir);
     }
   });
+
+  test('context.languageOptions.globals mutations stay isolated across flat-config entries sharing identical globals', async () => {
+    const isolationPlugin = `export default {
+  rules: {
+    'mutate-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            context.languageOptions.globals.fromFirst = 'readonly';
+            const scope = context.sourceCode.getScope(node);
+            if (!scope.set.has('fromFirst')) {
+              context.report({ node, message: 'rule-A did not see own mutation in getScope' });
+            }
+          },
+        };
+      },
+    },
+    'inspect-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            const leakedInObj = 'fromFirst' in context.languageOptions.globals;
+            const scope = context.sourceCode.getScope(node);
+            const leakedInScope = scope.set.has('fromFirst');
+            if (leakedInObj || leakedInScope) {
+              context.report({
+                node,
+                message: 'leaked obj=' + leakedInObj + ' scope=' + leakedInScope,
+              });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const run = await lint(
+      {
+        'iso-plugin.mjs': isolationPlugin,
+        'rslint.config.mjs': `import isoPlugin from './iso-plugin.mjs';
+const sharedGlobals = { AppGlobal: 'readonly', ExtraOne: 'writable' };
+export default [
+  {
+    files: ['a*.js'],
+    languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: sharedGlobals },
+    plugins: { iso: isoPlugin },
+    rules: { 'iso/mutate-globals': 'error' },
+  },
+  {
+    files: ['b*.js'],
+    languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: sharedGlobals },
+    plugins: { iso: isoPlugin },
+    rules: { 'iso/inspect-globals': 'error' },
+  },
+];
+`,
+        'a1.js': 'export const a1 = 1;\n',
+        'a2.js': 'export const a2 = 2;\n',
+        'b1.js': 'export const b1 = 1;\n',
+        'b2.js': 'export const b2 = 2;\n',
+      },
+      ['--singleThreaded', 'a1.js', 'a2.js', 'b1.js', 'b2.js'],
+    );
+    try {
+      expect(run.exitCode).toBe(0);
+      expect(run.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(run.dir);
+    }
+  });
 });

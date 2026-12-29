@@ -288,9 +288,10 @@ func TestService_BidirectionalLintKeepsReadLoopRunning(t *testing.T) {
 	if !handshakeResult.OK || handshakeResult.Version != Version {
 		t.Fatalf("unexpected handshake response: %+v", handshakeResult)
 	}
-	if len(handshakeResult.Capabilities) != 2 ||
+	if len(handshakeResult.Capabilities) != 3 ||
 		handshakeResult.Capabilities[0] != CapabilityReversePluginLint ||
-		handshakeResult.Capabilities[1] != CapabilityReverseConfigLoad {
+		handshakeResult.Capabilities[1] != CapabilityReverseConfigLoad ||
+		handshakeResult.Capabilities[2] != CapabilityCompactPluginBatch {
 		t.Fatalf("bidirectional handler did not advertise reverse capabilities: %+v", handshakeResult.Capabilities)
 	}
 
@@ -538,5 +539,91 @@ func TestService_TruncatedFrameIsNotCleanShutdown(t *testing.T) {
 	err := NewService(reader, io.Discard, &serviceTestHandler{}).Start()
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected truncated frame error, got %v", err)
+	}
+}
+
+type capabilityInspectHandler struct {
+	serviceTestHandler
+	sawCompactBatch atomic.Bool
+	sawBinaryOrigin atomic.Bool
+}
+
+func (h *capabilityInspectHandler) HandleLintWithContext(_ context.Context, _ LintRequest, requester Requester) (*LintResponse, error) {
+	if capReq, ok := requester.(PeerCapabilityRequester); ok {
+		h.sawCompactBatch.Store(capReq.PeerSupportsCapability(CapabilityCompactPluginBatch))
+	}
+	return &LintResponse{}, nil
+}
+
+func (h *capabilityInspectHandler) HandlePluginTypeServices(ctx context.Context, _ *ipc.Message) (any, error) {
+	h.sawBinaryOrigin.Store(PeerSupportsCapabilityFromContext(ctx, CapabilityBinaryTypeOrigins))
+	return map[string]any{"status": "closed"}, nil
+}
+
+func TestService_CompactWireCapabilityNegotiation(t *testing.T) {
+	tests := []struct {
+		name             string
+		peerCapabilities []string
+		wantCompactBatch bool
+		wantBinaryOrigin bool
+	}{
+		{
+			name:             "legacy reversePluginLint-only peer",
+			peerCapabilities: []string{CapabilityReversePluginLint},
+			wantCompactBatch: false,
+			wantBinaryOrigin: false,
+		},
+		{
+			name: "compact wire capability-advertising peer",
+			peerCapabilities: []string{
+				CapabilityReversePluginLint,
+				CapabilityCompactPluginBatch,
+				CapabilityBinaryTypeOrigins,
+			},
+			wantCompactBatch: true,
+			wantBinaryOrigin: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := &capabilityInspectHandler{}
+			pair := newServiceChannelPair(t, handler, nil)
+			ctx := requestContext(t)
+
+			msg, err := pair.peer.SendRequest(ctx, ipc.KindHandshake, HandshakeRequest{
+				Version:      Version,
+				Capabilities: tc.peerCapabilities,
+			})
+			if err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			var hs HandshakeResponse
+			if err := msg.Decode(&hs); err != nil {
+				t.Fatalf("decode handshake: %v", err)
+			}
+			if !hs.OK || len(hs.Capabilities) != 4 ||
+				hs.Capabilities[0] != CapabilityReversePluginLint ||
+				hs.Capabilities[1] != CapabilityReverseConfigLoad ||
+				hs.Capabilities[2] != CapabilityCompactPluginBatch ||
+				hs.Capabilities[3] != CapabilityBinaryTypeOrigins {
+				t.Fatalf("unexpected advertised capabilities: %+v", hs.Capabilities)
+			}
+
+			if _, err := pair.peer.SendRequest(ctx, KindLint, LintRequest{}); err != nil {
+				t.Fatalf("lint: %v", err)
+			}
+			if _, err := pair.peer.SendRequest(ctx, KindTypeService, map[string]any{"session": "s"}); err != nil {
+				t.Fatalf("typeService: %v", err)
+			}
+
+			if got := handler.sawCompactBatch.Load(); got != tc.wantCompactBatch {
+				t.Fatalf("compactPluginBatchV1 = %v, want %v", got, tc.wantCompactBatch)
+			}
+			if got := handler.sawBinaryOrigin.Load(); got != tc.wantBinaryOrigin {
+				t.Fatalf("binaryTypeOriginsV1 = %v, want %v", got, tc.wantBinaryOrigin)
+			}
+			_, _ = pair.peer.SendRequest(ctx, ipc.KindExit, struct{}{})
+		})
 	}
 }

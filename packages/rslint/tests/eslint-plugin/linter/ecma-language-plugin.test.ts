@@ -7,12 +7,14 @@ import {
 } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
 import {
   applyDeclaredGlobals,
+  createCopyOnWriteGlobals,
   makeScopeManagerFactory,
   markInternedGlobals,
 } from '../../../src/languages/js/scope-factory.js';
 import {
   buildPreparedOptionsTemplate,
   clonePlainJson,
+  clonePlainJsonOrStructured,
   isPlainJson,
 } from '../../../src/eslint-plugin/linter/options-defaults.js';
 import { decodeFrame } from '../../../src/languages/js/frame.js';
@@ -826,5 +828,239 @@ describe('Global bindings and prepared rule isolation', () => {
       create: () => ({}),
     });
     expect(buildPreparedOptionsTemplate(regexpRule, [], true)).toBeUndefined();
+  });
+
+  test('createCopyOnWriteGlobals isolates mutations per file and protects scope-factory cache', () => {
+    const sharedBacking: Record<string, 'readonly' | 'writable' | 'off'> = {
+      SharedBase: 'readonly',
+      Removable: 'writable',
+    };
+    markInternedGlobals(sharedBacking);
+
+    const src = 'const x = 1;';
+    const decoded = decodeFrame(
+      makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length),
+    );
+    const getScopeNames = (globals: Record<string, unknown>) => {
+      const sm = makeScopeManagerFactory(decoded.ast, {
+        filePath: 'a.js',
+        sourceType: 'module',
+        ecmaVersion: 2024,
+        useTsScope: false,
+      })() as { globalScope: { set: Map<string, { writeable?: boolean }> } };
+      applyDeclaredGlobals(sm, {
+        ecmaVersion: 2024,
+        sourceType: 'module',
+        globals: globals as Record<string, 'readonly' | 'writable' | 'off'>,
+      });
+      return sm.globalScope.set;
+    };
+
+    // Read-only COW proxy reads straight from backing and warms the cache.
+    const cow0 = createCopyOnWriteGlobals(sharedBacking);
+    expect(cow0.SharedBase).toBe('readonly');
+    expect(Object.keys(cow0)).toEqual(['SharedBase', 'Removable']);
+    expect(getScopeNames(cow0).has('SharedBase')).toBe(true);
+    expect(getScopeNames(cow0).has('fromFirst')).toBe(false);
+
+    // File 1 mutates its COW proxy via set, defineProperty, deleteProperty, and freeze.
+    const cow1 = createCopyOnWriteGlobals(sharedBacking);
+    cow1.fromFirst = 'readonly';
+    Object.defineProperty(cow1, 'DefinedOnlyHere', {
+      value: 'writable',
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    });
+    delete cow1.Removable;
+    expect(cow1.fromFirst).toBe('readonly');
+    expect('Removable' in cow1).toBe(false);
+    expect(() => Object.freeze(cow1)).not.toThrow();
+    expect(Object.isFrozen(cow1)).toBe(true);
+
+    // File 1's scope sees its own mutations.
+    const s1 = getScopeNames(cow1);
+    expect(s1.has('fromFirst')).toBe(true);
+    expect(s1.get('DefinedOnlyHere')?.writeable).toBe(true);
+    expect(s1.has('Removable')).toBe(false);
+
+    // Backing object and File 2's COW proxy + scope stay completely untouched.
+    expect('fromFirst' in sharedBacking).toBe(false);
+    expect(Object.isFrozen(sharedBacking)).toBe(false);
+    const cow2 = createCopyOnWriteGlobals(sharedBacking);
+    expect('fromFirst' in cow2).toBe(false);
+    expect(cow2.Removable).toBe('writable');
+    const s2 = getScopeNames(cow2);
+    expect(s2.has('fromFirst')).toBe(false);
+    expect(s2.has('DefinedOnlyHere')).toBe(false);
+    expect(s2.has('Removable')).toBe(true);
+  });
+
+  test('clonePlainJson and clonePlainJsonOrStructured preserve own __proto__ in options and settings', () => {
+    const protoPayload = JSON.parse('{"__proto__":{"extra":"data"}}') as Record<
+      string,
+      unknown
+    >;
+    expect(Object.hasOwn(protoPayload, '__proto__')).toBe(true);
+
+    const clonedFast = clonePlainJson(protoPayload);
+    expect(Object.hasOwn(clonedFast, '__proto__')).toBe(true);
+    expect(clonedFast.extra).toBeUndefined();
+    expect(
+      (
+        Object.getOwnPropertyDescriptor(clonedFast, '__proto__')?.value as {
+          extra: string;
+        }
+      ).extra,
+    ).toBe('data');
+
+    const clonedOrStructured = clonePlainJsonOrStructured(protoPayload);
+    expect(Object.hasOwn(clonedOrStructured, '__proto__')).toBe(true);
+    expect(clonedOrStructured.extra).toBeUndefined();
+
+    // End-to-end through rule options + settings in lintFileWithContext.
+    const protoRule = Object.freeze({
+      meta: Object.freeze({ schema: Object.freeze([]) }),
+      create(ctx: {
+        options: Record<string, unknown>[];
+        settings: Record<string, unknown>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const opt = ctx.options[0];
+        const s = ctx.settings;
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: [
+            Object.hasOwn(opt, '__proto__'),
+            opt.extra === undefined,
+            Object.hasOwn(s, '__proto__'),
+            s.extra === undefined,
+          ].join(','),
+        });
+        return {};
+      },
+    });
+    const prepared = prepareLintContext(
+      {
+        cwd: '/workspace',
+        rules: { 'test/proto': { options: [protoPayload] } },
+      },
+      { plugins: [], rules: new Map([['test/proto', protoRule]]) },
+    );
+    const frame = makeMinimalProgramFrame(
+      Buffer.from('const x = 1;', 'utf8'),
+      12,
+    );
+    const res = lintFileWithContext(
+      {
+        filePath: 'a.js',
+        frame,
+        settings: clonePlainJsonOrStructured(protoPayload),
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      prepared,
+    );
+    expect(res.diagnostics[0]?.message).toBe('true,true,true,true');
+  });
+
+  test('preserves shared/repeated object references inside meta.defaultOptions via structuredClone fallback', () => {
+    const shared = Object.freeze({ value: 123 });
+    const rule = Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([
+          Object.freeze({ left: shared, right: shared }),
+        ]),
+      }),
+      create(ctx: {
+        options: Array<{ left: { value: number }; right: { value: number } }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const opt = ctx.options[0];
+        const sameRef = opt.left === opt.right;
+        const distinctFromOriginal = opt.left !== shared;
+        const initialValue = opt.left.value;
+        // Mutating through left must reflect in right on the same file,
+        // without leaking to the next file.
+        opt.left.value = 999;
+        const mutatedReflected = opt.right.value === 999;
+        ctx.report({
+          loc: { line: 1, column: 0 },
+          message: `${sameRef}|${distinctFromOriginal}|${initialValue}|${mutatedReflected}`,
+        });
+        return {};
+      },
+    });
+
+    expect(isPlainJson({ left: shared, right: shared })).toBe(false);
+    expect(buildPreparedOptionsTemplate(rule, [], true)).toBeUndefined();
+
+    const prepared = prepareLintContext(
+      { cwd: '/workspace', rules: { 'test/shared-default': { options: [] } } },
+      { plugins: [], rules: new Map([['test/shared-default', rule]]) },
+    );
+    const frame = makeMinimalProgramFrame(
+      Buffer.from('const x = 1;', 'utf8'),
+      12,
+    );
+    const r1 = lintFileWithContext(
+      { filePath: 'a.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      prepared,
+    );
+    const r2 = lintFileWithContext(
+      { filePath: 'b.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      prepared,
+    );
+    expect(r1.diagnostics[0]?.message).toBe('true|true|123|true');
+    expect(r2.diagnostics[0]?.message).toBe('true|true|123|true');
+  });
+
+  test('short-file cancellation inside Program listener discards diagnostics and fixes and sets cancelled: true', () => {
+    const cancelFlag = new Int32Array(new SharedArrayBuffer(4));
+    const rule = {
+      meta: { fixable: 'code' },
+      create(ctx: {
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+          fix: (f: {
+            replaceTextRange: (r: [number, number], t: string) => unknown;
+          }) => unknown;
+        }) => void;
+      }) {
+        return {
+          Program() {
+            ctx.report({
+              loc: { line: 1, column: 0 },
+              message: 'should be discarded on cancel',
+              fix: (fixer) => fixer.replaceTextRange([0, 5], 'let'),
+            });
+            Atomics.store(cancelFlag, 0, 1);
+          },
+        };
+      },
+    };
+    const src = 'const v = 1;';
+    const frame = makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length);
+    const res = lintFile(
+      {
+        filePath: 'short.js',
+        frame,
+        rules: { 'test/cancel-short': { options: [] } },
+        collectFixes: true,
+        suggestionsMode: 'off',
+        cancelFlag,
+      },
+      { plugins: [], rules: new Map([['test/cancel-short', rule]]) },
+    );
+    expect(res.cancelled).toBe(true);
+    expect(res.diagnostics).toEqual([]);
+    expect(res.fixes).toEqual([]);
   });
 });

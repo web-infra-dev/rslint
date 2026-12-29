@@ -486,5 +486,165 @@ export default [{
         await cleanupTempDir(root);
       }
     });
+
+    test('lazy config import on expansion worker runs under workerInitTimeoutMs rather than taskTimeoutMs', async () => {
+      const root = await mkdtemp(
+        path.join(os.tmpdir(), 'rslint-lazy-init-timeout-'),
+      );
+      const dirA = path.join(root, 'pkgA');
+      const dirB = path.join(root, 'pkgB');
+      const logB = path.join(root, 'loads-b.txt');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(dirA);
+      mkdirSync(dirB);
+      const cfgA = path.join(dirA, 'rslint.config.mjs');
+      const cfgB = path.join(dirB, 'rslint.config.mjs');
+
+      // cfgA has a short busy rule (~120ms, safely under 250ms taskTimeoutMs) so
+      // warmup worker #0 stays occupied while cfgB is routed to expansion worker #1.
+      await writeFile(
+        cfgA,
+        `export default [{
+  plugins: {
+    pa: {
+      rules: {
+        hold: {
+          create(ctx) {
+            return {
+              Program(node) {
+                const until = Date.now() + 120;
+                while (Date.now() < until) {}
+                ctx.report({ node, message: 'from-A' });
+              },
+            };
+          },
+        },
+      },
+    },
+  },
+}];
+`,
+        'utf8',
+      );
+      // cfgB takes 700ms to import (> 250ms taskTimeoutMs, < 5000ms workerInitTimeoutMs).
+      await writeFile(
+        cfgB,
+        `import fs from 'node:fs';
+await new Promise((r) => setTimeout(r, 700));
+fs.appendFileSync(${JSON.stringify(logB)}, '1\\n');
+export default [{
+  plugins: {
+    pb: {
+      rules: {
+        flag: {
+          create(ctx) {
+            return {
+              Program(node) {
+                ctx.report({ node, message: 'from-B' });
+              },
+            };
+          },
+        },
+      },
+    },
+  },
+}];
+`,
+        'utf8',
+      );
+      const fpA = fingerprintConfigSource(await readFile(cfgA));
+      const fpB = fingerprintConfigSource(await readFile(cfgB));
+
+      const pool = new WorkerPool({
+        configs: [
+          { configPath: cfgA, configDirectory: dirA, sourceFingerprint: fpA },
+          { configPath: cfgB, configDirectory: dirB, sourceFingerprint: fpB },
+        ],
+        workerCount: 2,
+        warmupWorkerCount: 1,
+        workerInitTimeoutMs: 5_000,
+        taskTimeoutMs: 250,
+      });
+      try {
+        await pool.init();
+        // Warmup worker #0 loaded cfgB once at init.
+        expect((await readFile(logB, 'utf8')).trim().split('\n')).toHaveLength(
+          1,
+        );
+
+        // First spawn expansion worker #1 with cfgA tasks only (so #1 has NOT loaded cfgB).
+        const frame = projectFrame('a.ts', 'const a = 1;');
+        const warmupBatch = await pool.lintBatch([
+          {
+            filePath: 'a1.ts',
+            frame,
+            rules: { 'pa/hold': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            configKey: dirA,
+          },
+          {
+            filePath: 'a2.ts',
+            frame,
+            rules: { 'pa/hold': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            configKey: dirA,
+          },
+        ]);
+        await Promise.all([...(pool as any).startingWorkers]);
+        expect((pool as any).workers).toHaveLength(2);
+        for (const r of warmupBatch) {
+          expect(r.parseError).toBeUndefined();
+        }
+        // Expansion worker #1 still hasn't loaded cfgB.
+        expect((await readFile(logB, 'utf8')).trim().split('\n')).toHaveLength(
+          1,
+        );
+
+        // Now dispatch cfgA (to occupy worker #0 for ~120ms) + two cfgB tasks
+        // so at least one cfgB task MUST run on lazy expansion worker #1 and
+        // trigger the 700ms lazy import under workerInitTimeoutMs (5000ms), NOT
+        // taskTimeoutMs (250ms).
+        const mixed = await pool.lintBatch([
+          {
+            filePath: 'hold.ts',
+            frame,
+            rules: { 'pa/hold': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            configKey: dirA,
+          },
+          {
+            filePath: 'b1.ts',
+            frame,
+            rules: { 'pb/flag': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            configKey: dirB,
+          },
+          {
+            filePath: 'b2.ts',
+            frame,
+            rules: { 'pb/flag': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off',
+            configKey: dirB,
+          },
+        ]);
+        for (const r of mixed) {
+          expect(r.parseError).toBeUndefined();
+        }
+        expect(mixed[1].diagnostics[0]?.message).toBe('from-B');
+        expect(mixed[2].diagnostics[0]?.message).toBe('from-B');
+        // Expansion worker #1 lazily imported cfgB (total loads = 2).
+        expect((await readFile(logB, 'utf8')).trim().split('\n')).toHaveLength(
+          2,
+        );
+      } finally {
+        await pool.shutdown();
+        await cleanupTempDir(root);
+      }
+    });
   },
 );

@@ -11,5 +11,8 @@
     "${configDir}/src/eslint-plugin/**",
     "${configDir}/src/languages/**"
   ],
-  "files": ["${configDir}/src/languages/js/type-service-protocol.ts"]
+  "files": [
+    "${configDir}/src/languages/js/type-service-protocol.ts",
+    "${configDir}/src/languages/js/type-service-origins-binary.ts"
+  ]
 }

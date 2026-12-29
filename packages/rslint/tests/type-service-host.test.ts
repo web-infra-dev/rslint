@@ -24,7 +24,10 @@ import {
   receiveMessageOnPort,
   type MessagePort,
 } from 'node:worker_threads';
-import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
+import {
+  resolveNativeTypeServiceReply,
+  resolveTypeServiceReply,
+} from '../src/internal/plugin-type-service.js';
 import {
   SharedByteBudget,
   TypeServiceClient,
@@ -2649,7 +2652,7 @@ describe('HostTypeBridge buffer transfer', () => {
       seqMembers: [[1, [1]]],
       chainAliases: [[30, 31, 1, 0, 1]],
     });
-    const resolved = resolveTypeServiceReply({
+    const nativeResolved = resolveNativeTypeServiceReply({
       kind: 'response',
       id: 1,
       data: {
@@ -2657,8 +2660,24 @@ describe('HostTypeBridge buffer transfer', () => {
       },
       attachments: [treeBuf, originsBuf],
     });
-    expect(resolved.projection?.tree).toEqual(treeBuf);
-    expect(resolved.projection?.originsBinary).toEqual(Buffer.from(originsBuf));
+    expect(nativeResolved.projection?.tree).toEqual(treeBuf);
+    expect(
+      nativeResolved.projection &&
+        'originsBinary' in nativeResolved.projection &&
+        nativeResolved.projection.originsBinary,
+    ).toEqual(Buffer.from(originsBuf));
+
+    const publicResolved = resolveTypeServiceReply({
+      kind: 'response',
+      id: 1,
+      data: {
+        projection: { treeAttachment: 0, originsAttachment: 1 },
+      },
+      attachments: [treeBuf, originsBuf],
+    });
+    expect(publicResolved.projection?.tree).toEqual(treeBuf);
+    expect(publicResolved.projection?.origins).toEqual([0, 5, 0]);
+    expect(publicResolved.projection?.reverse).toEqual({ '5': 1 });
 
     // 2. PluginTypeServices transfers BOTH tree and originsBinary over MessagePort.
     const host = new PluginTypeServices();
