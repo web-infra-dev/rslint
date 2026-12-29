@@ -28,6 +28,12 @@ type derivedCache struct {
 	defaultLibPaths    map[tspath.PathKey]struct{}
 	nonDefaultLibCount atomic.Int32 // 0 = unset; stores count + 1
 
+	pkgNamesMu         sync.Mutex
+	pkgNamesByFileDone atomic.Bool
+	pkgNamesByFile     map[tspath.PathKey][]string
+	pkgNamesOrderDone  atomic.Bool
+	pkgNamesOrder      []PackageNameEntry
+
 	// resolvedModuleFiles lazily caches individual GetSourceFileForResolvedModule
 	// spellings that miss the compiler's canonical tspath.PathKey lookup (such as
 	// mixed-case paths on case-insensitive filesystems, project-reference

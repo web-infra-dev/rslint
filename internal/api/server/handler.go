@@ -7,6 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/api/plugin"
 	"github.com/web-infra-dev/rslint/internal/ipc"
 	"github.com/web-infra-dev/rslint/internal/linter"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 )
 
 // Handler implements rslint's concrete API requests.
@@ -14,6 +15,9 @@ type Handler struct {
 	// onGenerationBinding is an optional test hook invoked with len(binding.Programs)
 	// each time handleLint projects a loaded binding into a linter.Generation.
 	onGenerationBinding func(programCount int)
+	// onGenerationPrograms is an optional test hook invoked with binding.Programs
+	// each time handleLint projects a loaded binding into a linter.Generation.
+	onGenerationPrograms func(programs []*lintprogram.Program)
 	// beforeReconcileInitial is an optional test hook invoked in provider.initial
 	// after building initial Programs and immediately before per-program target
 	// reconciliation.

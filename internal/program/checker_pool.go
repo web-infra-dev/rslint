@@ -1,6 +1,7 @@
 package program
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -67,6 +68,48 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 	}
 }
 
+// NewFullProgramReclaimableCheckerPoolFactory returns a CreateCheckerPool
+// callback for one-shot full-program checking (--type-check / --type-check-only).
+// Demand is floored at max(minDemand, directRoots, checkedFirstPartyFiles)
+// so checker count scales accurately for both tiny subprojects and thin-root
+// projects with many transitive implementation, checked declaration, or
+// declaration-checked files. Bound lint targets configured via
+// ConfigureBoundTargets and remaining semantically checked or
+// declaration-eligible files are partitioned via deterministic Graham LPT using
+// separate per-phase weight vectors (lint, semantic, declaration) so each file
+// only contributes load to the passes that process it.
+func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
+	return func(raw *compiler.Program) compiler.CheckerPool {
+		demand := max(0, minDemand)
+		if cmd := raw.CommandLine(); cmd != nil {
+			demand = max(demand, len(cmd.FileNames()))
+		}
+		emitDeclarations := false
+		if opts := raw.Options(); opts != nil {
+			emitDeclarations = opts.GetEmitDeclarations()
+		}
+		files := raw.SourceFiles()
+		checkedFiles := 0
+		for _, sf := range files {
+			if sf != nil && !raw.IsSourceFileDefaultLibrary(sf.PathKey()) && !raw.IsSourceFileFromExternalLibrary(sf) &&
+				(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
+				checkedFiles++
+			}
+		}
+		demand = max(demand, checkedFiles)
+		count := PlannedCheckerCount(
+			raw.SingleThreaded(),
+			demand,
+			len(files),
+			raw.Options(),
+		)
+		pool := newReclaimableCheckerPool(raw, count, nil)
+		pool.fullProgram = true
+		pool.minDemand = demand
+		return pool
+	}
+}
+
 type checkerSlot struct {
 	checker *checker.Checker
 	mu      sync.Mutex
@@ -80,13 +123,15 @@ type checkerPoolView struct {
 }
 
 // reclaimableCheckerPool is a one-shot compiler.CheckerPool with zero-alloc
-// checker leases, O(N) locality-preserving syntax-weight partitioning across
+// checker leases, deterministic Graham LPT syntax-weight partitioning across
 // selected lint targets, grouped program-wide diagnostic dispatch, and
 // post-native ShrinkToAnchor reclamation.
 type reclaimableCheckerPool struct {
 	program         *compiler.Program
 	initMu          sync.Mutex
 	configuredCount int
+	fullProgram     bool
+	minDemand       int
 	targetPaths     []string
 	view            atomic.Pointer[checkerPoolView]
 }
@@ -107,9 +152,13 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 	if p.view.Load() != nil {
 		return
 	}
+	demand := targetCount
+	if p.fullProgram {
+		demand = max(demand, p.minDemand)
+	}
 	p.configuredCount = max(1, PlannedCheckerCount(
 		p.program.SingleThreaded(),
-		targetCount,
+		demand,
 		len(p.program.SourceFiles()),
 		p.program.Options(),
 	))
@@ -339,53 +388,33 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 
 	var fileAssociations map[*ast.SourceFile]int
 	if checkerCount > 1 && len(files) > 0 {
-		var isTarget func(*ast.SourceFile) bool
-		if len(p.targetPaths) > 0 {
-			cwd := p.program.GetCurrentDirectory()
-			fsys := p.program.Host().FS()
-			caseSensitivity := tspath.CaseSensitive
-			if fsys != nil {
-				caseSensitivity = fsys.CaseSensitivity()
-			}
-			targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
-			var unmatched []string
-			for _, rawPath := range p.targetPaths {
-				if rawPath == "" {
-					continue
-				}
-				rooted, ok := tryToRootedPath(rawPath, cwd)
-				if !ok {
-					unmatched = append(unmatched, tspath.GetNormalizedAbsolutePath(rawPath, cwd))
-					continue
-				}
-				if sf := p.program.GetSourceFileByPath(caseSensitivity.PathKey(rooted)); sf != nil {
-					targetFiles[sf] = struct{}{}
-				} else {
-					unmatched = append(unmatched, rooted.AsString())
+		targetFiles := p.resolveTargetSourceFiles(files)
+		if p.fullProgram {
+			var isDeclarationEligible func(*ast.SourceFile) bool
+			if opts := p.program.Options(); opts != nil && opts.GetEmitDeclarations() {
+				isDeclarationEligible = func(sf *ast.SourceFile) bool {
+					return isDeclarationDiagnosticEligible(p.program, sf)
 				}
 			}
-			if len(unmatched) > 0 && fsys != nil {
-				sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
-				for _, sf := range files {
-					cid := rootFileCanonicalPathID(sf.FileName().AsString(), fsys, caseSensitivity)
-					if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
-						sourceByCanonical[cid] = sf
-					}
-				}
-				for _, normalized := range unmatched {
-					if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitivity)]; sf != nil {
-						targetFiles[sf] = struct{}{}
-					}
-				}
-			}
+			fileAssociations = partitionFullProgramFilesBySyntaxWeight(
+				files,
+				checkerCount,
+				targetFiles,
+				func(sf *ast.SourceFile) bool {
+					return sf != nil && !p.program.SkipTypeChecking(sf, false)
+				},
+				isDeclarationEligible,
+			)
+		} else {
+			var isTarget func(*ast.SourceFile) bool
 			if len(targetFiles) > 0 {
 				isTarget = func(sf *ast.SourceFile) bool {
 					_, ok := targetFiles[sf]
 					return ok
 				}
 			}
+			fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
 		}
-		fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
 	}
 	p.targetPaths = nil
 	v := &checkerPoolView{
@@ -396,8 +425,267 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	return v
 }
 
+func (p *reclaimableCheckerPool) resolveTargetSourceFiles(files []*ast.SourceFile) map[*ast.SourceFile]struct{} {
+	if len(p.targetPaths) == 0 {
+		return nil
+	}
+	cwd := p.program.GetCurrentDirectory()
+	fsys := p.program.Host().FS()
+	caseSensitivity := tspath.CaseSensitive
+	if fsys != nil {
+		caseSensitivity = fsys.CaseSensitivity()
+	}
+	targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
+	var unmatched []string
+	for _, rawPath := range p.targetPaths {
+		if rawPath == "" {
+			continue
+		}
+		rooted, ok := tryToRootedPath(rawPath, cwd)
+		if !ok {
+			unmatched = append(unmatched, tspath.GetNormalizedAbsolutePath(rawPath, cwd))
+			continue
+		}
+		if sf := p.program.GetSourceFileByPath(caseSensitivity.PathKey(rooted)); sf != nil {
+			targetFiles[sf] = struct{}{}
+		} else {
+			unmatched = append(unmatched, rooted.AsString())
+		}
+	}
+	if len(unmatched) > 0 && fsys != nil {
+		sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
+		for _, sf := range files {
+			cid := rootFileCanonicalPathID(sf.FileName().AsString(), fsys, caseSensitivity)
+			if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
+				sourceByCanonical[cid] = sf
+			}
+		}
+		for _, normalized := range unmatched {
+			if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitivity)]; sf != nil {
+				targetFiles[sf] = struct{}{}
+			}
+		}
+	}
+	return targetFiles
+}
+
 func fileSyntaxWeight(file *ast.SourceFile) int64 {
 	return int64(max(1, file.NodeCount+len(file.Text())/syntaxTextWeightDivisor))
+}
+
+// isDeclarationDiagnosticEligible matches TypeScript's getDeclarationDiagnostics
+// eligibility (sourceFileMayBeEmitted && !ast.IsJsonSourceFile when
+// GetEmitDeclarations is enabled), including // @ts-nocheck implementation files
+// that skip semantic checking but still undergo declaration checking.
+func isDeclarationDiagnosticEligible(raw *compiler.Program, file *ast.SourceFile) bool {
+	if raw == nil || file == nil || file.IsDeclarationFile || ast.IsJsonSourceFile(file) {
+		return false
+	}
+	opts := raw.Options()
+	if opts == nil || !opts.GetEmitDeclarations() {
+		return false
+	}
+	if opts.NoEmitForJsFiles.IsTrue() && ast.IsSourceFileJS(file) {
+		return false
+	}
+	if raw.IsSourceFileFromExternalLibrary(file) {
+		return false
+	}
+	sourcePath := file.PathKey()
+	if canonical := file.CanonicalSourceFile(); canonical != nil {
+		sourcePath = canonical.PathKey()
+	}
+	return raw.GetProjectReferenceFromSource(sourcePath) == nil
+}
+
+type weightedSourceFile struct {
+	file          *ast.SourceFile
+	weight        int64
+	originalIndex int
+}
+
+// partitionFullProgramFilesBySyntaxWeight assigns full-program files across
+// checker slots via deterministic Graham LPT using separate per-phase weight
+// vectors (lint, semantic, declaration) so each file only counts toward the
+// passes that actually process it:
+//  1. bound lint targets (targetBucket) -> min lint weight, updating lint plus
+//     semantic and/or declaration weights if the file participates in those passes
+//  2. semantically checked declaration-eligible files (checkedDeclBucket) ->
+//     min projected combined two-pass peak load (max semantic + max declaration,
+//     tie-breaking on projected slot peak, then declaration and semantic weights),
+//     updating both
+//  3. semantically checked non-declaration files (checkedOtherBucket) ->
+//     min semantic weight, updating semantic weight only
+//  4. remaining declaration-eligible files that skip semantic checks, such as
+//     // @ts-nocheck sources (declarationBucket) -> min declaration weight,
+//     updating declaration weight only
+//
+// Keeping semantic and declaration weights orthogonal ensures heavy checked
+// libraries (bucket 3) cannot serialize declaration checks (buckets 2/4), and
+// unchecked declaration-only files (bucket 4) cannot serialize semantic checks
+// (bucket 3). When declaration emission is disabled (isDeclarationEligible == nil),
+// buckets 2 and 4 are empty and all remaining checked files balance in bucket 3.
+func partitionFullProgramFilesBySyntaxWeight(
+	files []*ast.SourceFile,
+	checkerCount int,
+	targetFiles map[*ast.SourceFile]struct{},
+	isChecked func(*ast.SourceFile) bool,
+	isDeclarationEligible func(*ast.SourceFile) bool,
+) map[*ast.SourceFile]int {
+	var (
+		targetBucket       []*ast.SourceFile
+		checkedDeclBucket  []*ast.SourceFile
+		checkedOtherBucket []*ast.SourceFile
+		declarationBucket  []*ast.SourceFile
+	)
+	if len(targetFiles) > 0 {
+		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
+	}
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		if len(targetFiles) > 0 {
+			if _, ok := targetFiles[file]; ok {
+				targetBucket = append(targetBucket, file)
+				continue
+			}
+		}
+		checked := isChecked != nil && isChecked(file)
+		declEligible := isDeclarationEligible != nil && isDeclarationEligible(file)
+		switch {
+		case checked && declEligible:
+			checkedDeclBucket = append(checkedDeclBucket, file)
+		case checked:
+			checkedOtherBucket = append(checkedOtherBucket, file)
+		case declEligible:
+			declarationBucket = append(declarationBucket, file)
+		}
+	}
+	totalAssigned := len(targetBucket) + len(checkedDeclBucket) + len(checkedOtherBucket) + len(declarationBucket)
+	if totalAssigned == 0 {
+		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
+	}
+	associations := make(map[*ast.SourceFile]int, totalAssigned)
+	lintWeights := make([]int64, checkerCount)
+	semanticWeights := make([]int64, checkerCount)
+	declWeights := make([]int64, checkerCount)
+
+	for _, item := range sortFilesBySyntaxWeight(targetBucket) {
+		checked := isChecked != nil && isChecked(item.file)
+		declEligible := isDeclarationEligible != nil && isDeclarationEligible(item.file)
+		var tieBreak []int64
+		switch {
+		case checked:
+			tieBreak = semanticWeights
+		case declEligible:
+			tieBreak = declWeights
+		}
+		slot := minWeightSlot(lintWeights, tieBreak)
+		associations[item.file] = slot
+		lintWeights[slot] += item.weight
+		if checked {
+			semanticWeights[slot] += item.weight
+		}
+		if declEligible {
+			declWeights[slot] += item.weight
+		}
+	}
+	for _, item := range sortFilesBySyntaxWeight(checkedDeclBucket) {
+		slot := minCombinedPeakSlot(semanticWeights, declWeights, item.weight)
+		associations[item.file] = slot
+		semanticWeights[slot] += item.weight
+		declWeights[slot] += item.weight
+	}
+	assignWeightedBucket(associations, semanticWeights, checkedOtherBucket)
+	assignWeightedBucket(associations, declWeights, declarationBucket)
+	return associations
+}
+
+func sortFilesBySyntaxWeight(files []*ast.SourceFile) []weightedSourceFile {
+	if len(files) == 0 {
+		return nil
+	}
+	items := make([]weightedSourceFile, len(files))
+	for i, file := range files {
+		items[i] = weightedSourceFile{
+			file:          file,
+			weight:        fileSyntaxWeight(file),
+			originalIndex: i,
+		}
+	}
+	slices.SortFunc(items, func(a, b weightedSourceFile) int {
+		if c := cmp.Compare(b.weight, a.weight); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.originalIndex, b.originalIndex)
+	})
+	return items
+}
+
+func minWeightSlot(primary, secondary []int64) int {
+	bestSlot := 0
+	for slot := 1; slot < len(primary); slot++ {
+		if primary[slot] < primary[bestSlot] ||
+			(primary[slot] == primary[bestSlot] && secondary != nil && secondary[slot] < secondary[bestSlot]) {
+			bestSlot = slot
+		}
+	}
+	return bestSlot
+}
+
+// minCombinedPeakSlot chooses the slot minimizing the exact projected
+// sequential two-pass peak load (max_i semanticWeights[i] + max_i declWeights[i])
+// after placing a file of weight that participates in both the semantic and
+// declaration passes. Ties break on the candidate slot's projected peak load
+// max(semanticWeights[s]+weight, declWeights[s]+weight), then current
+// declaration weight, then current semantic weight, then lowest slot index.
+func minCombinedPeakSlot(semanticWeights, declWeights []int64, weight int64) int {
+	if len(semanticWeights) <= 1 || len(declWeights) != len(semanticWeights) {
+		return 0
+	}
+	curSemPeak := slices.Max(semanticWeights)
+	curDeclPeak := slices.Max(declWeights)
+
+	bestSlot := 0
+	bestCombinedPeak := max(curSemPeak, semanticWeights[0]+weight) + max(curDeclPeak, declWeights[0]+weight)
+	bestSlotPeak := max(semanticWeights[0]+weight, declWeights[0]+weight)
+	for slot := 1; slot < len(semanticWeights); slot++ {
+		nextSem := semanticWeights[slot] + weight
+		nextDecl := declWeights[slot] + weight
+		combinedPeak := max(curSemPeak, nextSem) + max(curDeclPeak, nextDecl)
+		slotPeak := max(nextSem, nextDecl)
+		if cmp.Or(
+			cmp.Compare(combinedPeak, bestCombinedPeak),
+			cmp.Compare(slotPeak, bestSlotPeak),
+			cmp.Compare(declWeights[slot], declWeights[bestSlot]),
+			cmp.Compare(semanticWeights[slot], semanticWeights[bestSlot]),
+		) < 0 {
+			bestSlot = slot
+			bestCombinedPeak = combinedPeak
+			bestSlotPeak = slotPeak
+		}
+	}
+	return bestSlot
+}
+
+// assignWeightedBucket assigns files to checker slots using deterministic
+// Longest Processing Time first (Graham LPT) greedy min-load scheduling,
+// accumulating assigned weights into slotWeights so subsequent buckets balance
+// combined load across all checkers.
+func assignWeightedBucket(
+	associations map[*ast.SourceFile]int,
+	slotWeights []int64,
+	files []*ast.SourceFile,
+) {
+	if len(files) == 0 || len(slotWeights) == 0 {
+		return
+	}
+	for _, item := range sortFilesBySyntaxWeight(files) {
+		slot := minWeightSlot(slotWeights, nil)
+		associations[item.file] = slot
+		slotWeights[slot] += item.weight
+	}
 }
 
 func partitionFilesBySyntaxWeight(
@@ -405,40 +693,42 @@ func partitionFilesBySyntaxWeight(
 	checkerCount int,
 	isTarget func(*ast.SourceFile) bool,
 ) map[*ast.SourceFile]int {
-	var targetWeight, nonDeclWeight, totalWeight int64
-	for _, file := range files {
-		w := fileSyntaxWeight(file)
-		totalWeight += w
-		if !file.IsDeclarationFile {
-			nonDeclWeight += w
-		}
-		if isTarget != nil && isTarget(file) {
-			targetWeight += w
-		}
-	}
-	useTargets := targetWeight > 0
-	useNonDecl := !useTargets && nonDeclWeight > 0
-	switch {
-	case useTargets:
-		totalWeight = targetWeight
-	case useNonDecl:
-		totalWeight = nonDeclWeight
-	}
-	associations := make(map[*ast.SourceFile]int, len(files))
-	slot := 0
-	var slotWeight int64
-	for _, file := range files {
-		associations[file] = slot
-		if (useTargets && !isTarget(file)) || (useNonDecl && file.IsDeclarationFile) {
-			continue
-		}
-		slotWeight += fileSyntaxWeight(file)
-		remainingSlots := int64(checkerCount - slot)
-		if remainingSlots > 1 && slotWeight*remainingSlots >= totalWeight {
-			totalWeight -= slotWeight
-			slotWeight = 0
-			slot++
+	var (
+		primaryBucket []*ast.SourceFile
+		restBucket    []*ast.SourceFile
+	)
+	if isTarget != nil {
+		for _, file := range files {
+			if file == nil {
+				continue
+			}
+			if isTarget(file) {
+				primaryBucket = append(primaryBucket, file)
+			} else {
+				restBucket = append(restBucket, file)
+			}
 		}
 	}
+	if len(primaryBucket) == 0 {
+		restBucket = restBucket[:0]
+		for _, file := range files {
+			if file == nil {
+				continue
+			}
+			if !file.IsDeclarationFile {
+				primaryBucket = append(primaryBucket, file)
+			} else {
+				restBucket = append(restBucket, file)
+			}
+		}
+		if len(primaryBucket) == 0 {
+			primaryBucket = restBucket
+			restBucket = nil
+		}
+	}
+	associations := make(map[*ast.SourceFile]int, len(primaryBucket)+len(restBucket))
+	slotWeights := make([]int64, checkerCount)
+	assignWeightedBucket(associations, slotWeights, primaryBucket)
+	assignWeightedBucket(associations, slotWeights, restBucket)
 	return associations
 }

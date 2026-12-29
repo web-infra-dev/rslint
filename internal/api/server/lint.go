@@ -503,6 +503,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		Targets:  targetPlan,
 		Policies: projectPolicies,
 		Scope:    loader.Targeted,
+		OneShot:  !req.Fix,
 	}
 	// Keep exact request buffers above physical IO projection, including when
 	// callers supply different contents under two spellings of the same file.
@@ -629,6 +630,9 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	generationForBinding := func(binding loader.LoadResult, generationFS vfs.FS) linter.Generation {
 		if h != nil && h.onGenerationBinding != nil {
 			h.onGenerationBinding(len(binding.Programs))
+		}
+		if h != nil && h.onGenerationPrograms != nil {
+			h.onGenerationPrograms(binding.Programs)
 		}
 		fileConfigResolver := configResolver.WithSourceMappings(binding.LintTargetBySourcePath, generationFS, true)
 		targetPathForSourcePath := func(sourcePath string) string {

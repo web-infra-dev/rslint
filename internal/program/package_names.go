@@ -578,15 +578,23 @@ func (b *compilerBackend) resolutionContextForPath(path tspath.PathKey, defaultF
 	return b.raw.Options(), defaultFile
 }
 
+func (b *compilerBackend) newPackageIDLookup() *packageIDLookup {
+	return newPackageIDLookup(b.raw, b.raw.GetCurrentDirectory(), b.raw.Host().FS().CaseSensitivity())
+}
+
 func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
-	currDir := b.raw.GetCurrentDirectory()
-	cs := b.raw.Host().FS().CaseSensitivity()
-	autoDir := currDir.AsString()
+	return b.packageNamesBySourceFileWithLookup(getSourceFile, b.newPackageIDLookup())
+}
+
+func (b *compilerBackend) packageNamesBySourceFileWithLookup(
+	getSourceFile func(string) *ast.SourceFile,
+	lookup *packageIDLookup,
+) map[tspath.PathKey][]string {
+	autoDir := lookup.currDir.AsString()
 	if opts := b.raw.Options(); opts != nil && opts.ConfigFilePath != "" {
 		autoDir = opts.ConfigFilePath.Directory().AsString()
 	}
 	autoContainingFile := tspath.CombinePaths(autoDir, module.InferredTypesContainingFile)
-	lookup := newPackageIDLookup(b.raw, currDir, cs)
 	return packageNamesFromResolutions(
 		getSourceFile,
 		b.raw.GetResolvedModules(),
@@ -602,7 +610,16 @@ func (b *compilerBackend) packageNamesBySourceFile(getSourceFile func(string) *a
 	)
 }
 
+func (b *compilerBackend) packageNames(getSourceFile func(string) *ast.SourceFile) (map[tspath.PathKey][]string, []PackageNameEntry) {
+	lookup := b.newPackageIDLookup()
+	return b.packageNamesBySourceFileWithLookup(getSourceFile, lookup), b.sourceFilePackageNamesWithLookup(lookup)
+}
+
 func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
+	return b.sourceFilePackageNamesWithLookup(b.newPackageIDLookup())
+}
+
+func (b *compilerBackend) sourceFilePackageNamesWithLookup(lookup *packageIDLookup) []PackageNameEntry {
 	raw := b.raw
 	resolvedModules := raw.GetResolvedModules()
 	typeResolutions := raw.GetResolvedTypeReferenceDirectives()
@@ -615,9 +632,7 @@ func (b *compilerBackend) sourceFilePackageNames() []PackageNameEntry {
 		maxDepth = *opts.MaxNodeModuleJsDepth
 	}
 
-	currDir := raw.GetCurrentDirectory()
-	cs := raw.Host().FS().CaseSensitivity()
-	lookup := newPackageIDLookup(raw, currDir, cs)
+	currDir := lookup.currDir
 	toPath := lookup.toPath
 	autoDir := currDir.AsString()
 	if opts := raw.Options(); opts != nil && opts.ConfigFilePath != "" {

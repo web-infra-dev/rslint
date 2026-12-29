@@ -7318,3 +7318,368 @@ func BenchmarkFrozenFileSystemResolve(b *testing.B) {
 		}
 	})
 }
+
+func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	files := map[string]string{
+		// Tiny project (4 roots): should use 1 checker instead of 4.
+		"tiny/tsconfig.json": `{"compilerOptions":{"strict":true,"declaration":true,"lib":["es2022"],"skipLibCheck":true},"files":["t0.ts","t1.ts","t2.ts","t3.ts"]}`,
+		"tiny/t0.ts":         "export const t0: number = 'bad';\n",
+		"tiny/t1.ts":         "import { t0 } from './t0';\nexport const t1 = t0;\n",
+		"tiny/t2.ts":         "export const leak = (() => { class Secret { private x = 1; } return new Secret(); })();\n",
+		"tiny/t3.ts":         "export const t3 = 3;\n",
+	}
+	largeRoots := make([]string, 0, 64)
+	largePaths := make([]string, 0, 64)
+	for i := range 64 {
+		rel := fmt.Sprintf("f_%02d.ts", i)
+		largeRoots = append(largeRoots, fmt.Sprintf("%q", rel))
+		largePaths = append(largePaths, tspath.ResolvePath(dir, "large/"+rel))
+		if i == 63 {
+			files["large/"+rel] = "export const bad: number = 'err';\n"
+		} else {
+			files["large/"+rel] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+		}
+	}
+	files["large/tsconfig.json"] = fmt.Sprintf(
+		`{"compilerOptions":{"strict":true,"declaration":true,"lib":["es2022"],"skipLibCheck":true},"files":[%s]}`,
+		strings.Join(largeRoots, ","),
+	)
+	// Thin-root project: 1 direct root importing 64 local files.
+	var thinImports strings.Builder
+	thinPaths := []string{tspath.ResolvePath(dir, "thin/entry.ts")}
+	for i := range 64 {
+		rel := fmt.Sprintf("dep_%02d.ts", i)
+		files["thin/"+rel] = fmt.Sprintf("export const d%d: number = %d;\n", i, i)
+		fmt.Fprintf(&thinImports, "import { d%d } from './dep_%02d';\nexport const out%d = d%d;\n", i, i, i, i)
+		thinPaths = append(thinPaths, tspath.ResolvePath(dir, "thin/"+rel))
+	}
+	files["thin/entry.ts"] = thinImports.String()
+	files["thin/tsconfig.json"] = `{"compilerOptions":{"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":["entry.ts"]}`
+	// Project-reference fixture: 1-file app referencing a 64-root composite
+	// library without importing from it. Scheduling estimates the reference's
+	// roots, but the app's checker pool must still right-size to 1 checker.
+	refLibRoots := make([]string, 0, 64)
+	for i := range 64 {
+		rel := fmt.Sprintf("lib_%02d.ts", i)
+		refLibRoots = append(refLibRoots, fmt.Sprintf("%q", rel))
+		files["ref-lib/"+rel] = fmt.Sprintf("export const libVal%d: number = %d;\n", i, i)
+	}
+	files["ref-lib/tsconfig.json"] = fmt.Sprintf(
+		`{"compilerOptions":{"composite":true,"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":[%s]}`,
+		strings.Join(refLibRoots, ","),
+	)
+	files["ref-app/tsconfig.json"] = `{"compilerOptions":{"strict":true,"lib":["es2022"],"skipLibCheck":true},"files":["index.ts"],"references":[{"path":"../ref-lib"}]}`
+	files["ref-app/index.ts"] = "export const appVal: number = 1;\n"
+	writeProgramTestFiles(t, dir, files)
+
+	fsys := bundled.WrapFS(osvfs.FS())
+
+	type diagSummary struct {
+		prog int
+		file string
+		code int32
+		pos  int
+	}
+	collectDiagSummaries := func(progs []*lintprogram.Program) []diagSummary {
+		var out []diagSummary
+		for idx, prog := range progs {
+			for _, d := range prog.NoEmitDiagnostics(t.Context()) {
+				file := ""
+				if d.File() != nil {
+					file = d.File().FileName().AsString()
+				}
+				out = append(out, diagSummary{prog: idx, file: file, code: d.Code(), pos: d.Pos()})
+			}
+		}
+		return out
+	}
+
+	t.Run("PlanLoads multi-project AllDeclared OneShot sizes by max(targets, roots) and matches diagnostics", func(t *testing.T) {
+		config := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"tiny/tsconfig.json", "large/tsconfig.json"}},
+		}}}
+		// Select only 1 file in tiny and 1 file in large: large must still get 4 checkers for --type-check!
+		selected := []string{tspath.ResolvePath(dir, "tiny/t0.ts"), largePaths[0]}
+		plan, err := target.Resolve(withGitPolicyForTest(target.Request{
+			Config:          config,
+			ConfigDirectory: dir,
+			FS:              fsys,
+			Files:           rslintconfig.ResolveFileIdentities(selected, fsys),
+		}))
+		if err != nil {
+			t.Fatalf("target.Resolve: %v", err)
+		}
+		resolver := configLint.NewResolver(configLint.ResolverOptions{
+			ConfigsByOwner:       map[string]rslintconfig.RslintConfig{dir: config},
+			DefaultRootDirectory: dir,
+			FS:                   fsys,
+			PathSpaces:           plan.PathSpaces(),
+			Catalog:              testRuleCatalog(),
+		})
+		policies, err := resolver.ProjectPolicies(plan.Files, false)
+		if err != nil {
+			t.Fatalf("ProjectPolicies: %v", err)
+		}
+
+		// Baseline (OneShot=false).
+		baseSession := NewSession(fsys)
+		baseSet, err := baseSession.BuildProjects(ProjectBuildRequest{
+			Configs:  map[string]rslintconfig.RslintConfig{dir: config},
+			Targets:  plan,
+			Policies: policies,
+			Scope:    AllDeclared,
+			OneShot:  false,
+		})
+		if err != nil {
+			t.Fatalf("baseline BuildProjects: %v", err)
+		}
+		for i, prog := range baseSet.Programs() {
+			if prog.HasReclaimableCheckerPool() {
+				t.Fatalf("baseline prog[%d] unexpectedly has reclaimable pool when OneShot=false", i)
+			}
+		}
+		wantDiags := collectDiagSummaries(baseSet.Programs())
+		tinyErrPath := tspath.ResolvePath(dir, "tiny/t0.ts")
+		largeErrPath := largePaths[63]
+		assertExpectedTypeErrors := func(label string, diags []diagSummary) {
+			t.Helper()
+			if len(diags) != 2 {
+				t.Fatalf("%s: got %d diagnostics (%+v), want exactly 2 TS2322 diagnostics", label, len(diags), diags)
+			}
+			if diags[0].prog != 0 || diags[0].file != tinyErrPath || diags[0].code != 2322 {
+				t.Fatalf("%s: diags[0] = %+v, want prog=0 file=%q code=2322", label, diags[0], tinyErrPath)
+			}
+			if diags[1].prog != 1 || diags[1].file != largeErrPath || diags[1].code != 2322 {
+				t.Fatalf("%s: diags[1] = %+v, want prog=1 file=%q code=2322", label, diags[1], largeErrPath)
+			}
+		}
+		assertExpectedTypeErrors("baseline", wantDiags)
+
+		// Streamed PlanLoads with OneShot=true (both --type-check and --type-check-only).
+		for _, skipLint := range []bool{false, true} {
+			s := NewSession(fsys)
+			loads, err := s.PlanLoads(ProjectBuildRequest{
+				Configs:         map[string]rslintconfig.RslintConfig{dir: config},
+				Targets:         plan,
+				Policies:        policies,
+				Scope:           AllDeclared,
+				SkipLintBinding: skipLint,
+				OneShot:         true,
+			}, dir, false)
+			if err != nil || len(loads) != 2 {
+				t.Fatalf("skipLint=%v: PlanLoads = %d, err=%v", skipLint, len(loads), err)
+			}
+			if loads[0].CheckerCount != 1 {
+				t.Fatalf("skipLint=%v: tiny PlannedCheckerCount = %d, want 1", skipLint, loads[0].CheckerCount)
+			}
+			if loads[1].CheckerCount != 4 {
+				t.Fatalf("skipLint=%v: large PlannedCheckerCount = %d, want 4", skipLint, loads[1].CheckerCount)
+			}
+			loadedProgs := make([]*lintprogram.Program, 0, 2)
+			for idx, load := range loads {
+				res, loadErr := load.Load()
+				if loadErr != nil || len(res.Programs) != 1 {
+					t.Fatalf("skipLint=%v load[%d]: len=%d err=%v", skipLint, idx, len(res.Programs), loadErr)
+				}
+				prog := res.Programs[0]
+				if !prog.HasReclaimableCheckerPool() {
+					t.Fatalf("skipLint=%v load[%d]: expected HasReclaimableCheckerPool() == true", skipLint, idx)
+				}
+				wantCheckers := loads[idx].CheckerCount
+				if got := prog.ConfiguredCheckerCount(); got != wantCheckers {
+					t.Fatalf("skipLint=%v load[%d]: ConfiguredCheckerCount = %d, want %d", skipLint, idx, got, wantCheckers)
+				}
+				loadedProgs = append(loadedProgs, prog)
+			}
+			gotDiags := collectDiagSummaries(loadedProgs)
+			assertExpectedTypeErrors(fmt.Sprintf("skipLint=%v", skipLint), gotDiags)
+			if !slices.Equal(gotDiags, wantDiags) {
+				t.Fatalf("skipLint=%v: diagnostics mismatch:\ngot:  %+v\nwant: %+v", skipLint, gotDiags, wantDiags)
+			}
+			// Verify ShrinkCheckersAfterNative works on the 4-checker large project.
+			loadedProgs[1].ShrinkCheckersAfterNative(loadedProgs[1].GetSourceFile(largePaths[0]))
+			if got := loadedProgs[1].ConfiguredCheckerCount(); got != 1 {
+				t.Fatalf("skipLint=%v: post-shrink ConfiguredCheckerCount = %d, want 1", skipLint, got)
+			}
+		}
+	})
+
+	t.Run("referenced composite library does not inflate 1-file app checker count in BuildProjects or PlanLoads", func(t *testing.T) {
+		refCfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{
+				"ref-app/tsconfig.json",
+				"ref-lib/tsconfig.json",
+			}},
+		}}}
+		req := ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: refCfg},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+			OneShot:         true,
+		}
+
+		// BuildProjects: 1 checker for app, 4 checkers for 64-root composite library.
+		buildSession := NewSession(fsys)
+		buildSet, err := buildSession.BuildProjects(req)
+		if err != nil || buildSet.Len() != 2 {
+			t.Fatalf("BuildProjects: len=%d err=%v", buildSet.Len(), err)
+		}
+		if diags := buildSet.Programs()[0].NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+			t.Fatalf("BuildProjects app unexpected diagnostics: %v", diags)
+		}
+		if diags := buildSet.Programs()[1].NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+			t.Fatalf("BuildProjects lib unexpected diagnostics: %v", diags)
+		}
+		if got := buildSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("BuildProjects app ConfiguredCheckerCount = %d, want 1", got)
+		}
+		if got := buildSet.Programs()[1].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want 4", got)
+		}
+
+		// PlanLoads: RootFileCount keeps the 65-file scheduling estimate, while
+		// CheckerCount and the actual pool stay at 1 checker for app and 4 for lib.
+		planSession := NewSession(fsys)
+		loads, err := planSession.PlanLoads(req, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: len=%d err=%v", len(loads), err)
+		}
+		if loads[0].RootFileCount != 65 {
+			t.Fatalf("PlanLoads app RootFileCount = %d, want 65 (scheduling estimate)", loads[0].RootFileCount)
+		}
+		if loads[0].CheckerCount != 1 {
+			t.Fatalf("PlanLoads app PlannedCheckerCount = %d, want 1", loads[0].CheckerCount)
+		}
+		if loads[1].CheckerCount != 4 {
+			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want 4", loads[1].CheckerCount)
+		}
+		wantCheckers := []int{1, 4}
+		for i, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("PlanLoads load[%d]: len=%d err=%v", i, len(res.Programs), loadErr)
+			}
+			prog := res.Programs[0]
+			if diags := prog.NoEmitDiagnostics(t.Context()); len(diags) != 0 {
+				t.Fatalf("PlanLoads load[%d] unexpected diagnostics: %v", i, diags)
+			}
+			if got := prog.ConfiguredCheckerCount(); got != wantCheckers[i] {
+				t.Fatalf("PlanLoads load[%d] ConfiguredCheckerCount = %d, want %d", i, got, wantCheckers[i])
+			}
+		}
+	})
+
+	t.Run("BuildProjects single-project AllDeclared OneShot preserves root demand across LoadCLI", func(t *testing.T) {
+		// Single tiny project -> 1 checker (not 4), matching diagnostics.
+		tinyCfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"tiny/tsconfig.json"}},
+		}}}
+		tinySession := NewSession(fsys)
+		tinySet, err := tinySession.BuildProjects(ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: tinyCfg},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+			OneShot:         true,
+		})
+		if err != nil || tinySet.Len() != 1 {
+			t.Fatalf("tiny BuildProjects: len=%d err=%v", tinySet.Len(), err)
+		}
+		if !tinySet.Programs()[0].HasReclaimableCheckerPool() || tinySet.Programs()[0].ConfiguredCheckerCount() != 1 {
+			t.Fatalf("tiny BuildProjects: reclaimable=%v checkers=%d, want true/1",
+				tinySet.Programs()[0].HasReclaimableCheckerPool(), tinySet.Programs()[0].ConfiguredCheckerCount())
+		}
+
+		// Single large project with 1 lint target -> stays 4 checkers after LoadCLI (not downgraded to 1).
+		largeCfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"large/tsconfig.json"}},
+		}}}
+		largePlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+			Config:          largeCfg,
+			ConfigDirectory: dir,
+			FS:              fsys,
+			Files:           rslintconfig.ResolveFileIdentities([]string{largePaths[0]}, fsys),
+		}))
+		if err != nil {
+			t.Fatalf("large target.Resolve: %v", err)
+		}
+		largeResolver := configLint.NewResolver(configLint.ResolverOptions{
+			ConfigsByOwner:       map[string]rslintconfig.RslintConfig{dir: largeCfg},
+			DefaultRootDirectory: dir,
+			FS:                   fsys,
+			PathSpaces:           largePlan.PathSpaces(),
+			Catalog:              testRuleCatalog(),
+		})
+		largePolicies, err := largeResolver.ProjectPolicies(largePlan.Files, false)
+		if err != nil {
+			t.Fatalf("large ProjectPolicies: %v", err)
+		}
+		largeSession := NewSession(fsys)
+		largeSet, err := largeSession.BuildProjects(ProjectBuildRequest{
+			Configs:  map[string]rslintconfig.RslintConfig{dir: largeCfg},
+			Targets:  largePlan,
+			Policies: largePolicies,
+			Scope:    AllDeclared,
+			OneShot:  true,
+		})
+		if err != nil || largeSet.Len() != 1 {
+			t.Fatalf("large BuildProjects: len=%d err=%v", largeSet.Len(), err)
+		}
+		largeBinding, err := largeSession.LoadCLI(largeSet, largePlan, dir, false)
+		if err != nil || len(largeBinding.Programs) != 1 {
+			t.Fatalf("large LoadCLI: len=%d err=%v", len(largeBinding.Programs), err)
+		}
+		if got := largeBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("large post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		}
+
+		// Thin-root project (1 direct root transitively importing 64 local .ts files):
+		// full-program checking counts all 65 checked implementation files so checker
+		// pool scales to 4 checkers (not undersized to 1 by len(cmd.FileNames()) == 1),
+		// and preserves 4 checkers after LoadCLI binds the single lint target.
+		thinCfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{"thin/tsconfig.json"}},
+		}}}
+		thinPlan, err := target.Resolve(withGitPolicyForTest(target.Request{
+			Config:          thinCfg,
+			ConfigDirectory: dir,
+			FS:              fsys,
+			Files:           rslintconfig.ResolveFileIdentities(thinPaths[:1], fsys),
+		}))
+		if err != nil {
+			t.Fatalf("thin target.Resolve: %v", err)
+		}
+		thinResolver := configLint.NewResolver(configLint.ResolverOptions{
+			ConfigsByOwner:       map[string]rslintconfig.RslintConfig{dir: thinCfg},
+			DefaultRootDirectory: dir,
+			FS:                   fsys,
+			PathSpaces:           thinPlan.PathSpaces(),
+			Catalog:              testRuleCatalog(),
+		})
+		thinPolicies, err := thinResolver.ProjectPolicies(thinPlan.Files, false)
+		if err != nil {
+			t.Fatalf("thin ProjectPolicies: %v", err)
+		}
+		thinSession := NewSession(fsys)
+		thinSet, err := thinSession.BuildProjects(ProjectBuildRequest{
+			Configs:  map[string]rslintconfig.RslintConfig{dir: thinCfg},
+			Targets:  thinPlan,
+			Policies: thinPolicies,
+			Scope:    AllDeclared,
+			OneShot:  true,
+		})
+		if err != nil || thinSet.Len() != 1 {
+			t.Fatalf("thin BuildProjects: len=%d err=%v", thinSet.Len(), err)
+		}
+		if got := thinSet.Programs()[0].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("thin pre-LoadCLI ConfiguredCheckerCount = %d, want 4 for 65 checked implementation files", got)
+		}
+		thinBinding, err := thinSession.LoadCLI(thinSet, thinPlan, dir, false)
+		if err != nil || len(thinBinding.Programs) != 1 {
+			t.Fatalf("thin LoadCLI: len=%d err=%v", len(thinBinding.Programs), err)
+		}
+		if got := thinBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		}
+	})
+}

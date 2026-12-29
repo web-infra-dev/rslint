@@ -236,7 +236,7 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 				s.sentMask = make(map[recordCacheKey]uint64)
 			}
 			for _, commit := range commits {
-				if s.slotEpoch[commit.slot] != commit.epoch {
+				if s.slotEpoch[commit.slot].Load() != commit.epoch {
 					continue
 				}
 				bit := uint64(1) << uint(commit.slot)
@@ -272,8 +272,11 @@ func (s *Session) prepareSlotSentBit(slot int, workerEpoch uint32) uint64 {
 		return 0
 	}
 	slotBit := uint64(1) << uint(slot)
+	if s.slotEpoch[slot].Load() == workerEpoch {
+		return slotBit
+	}
 	s.sentMu.Lock()
-	if s.slotEpoch[slot] != workerEpoch {
+	if s.slotEpoch[slot].Load() != workerEpoch {
 		// Respawned or newly attached worker on this slot: clear stale sent bits.
 		clearMask := ^slotBit
 		for _, m := range []map[recordCacheKey]uint64{s.sentMask, s.sentMaskPrev} {
@@ -285,7 +288,7 @@ func (s *Session) prepareSlotSentBit(slot int, workerEpoch uint32) uint64 {
 				}
 			}
 		}
-		s.slotEpoch[slot] = workerEpoch
+		s.slotEpoch[slot].Store(workerEpoch)
 	}
 	s.sentMu.Unlock()
 	return slotBit
@@ -361,8 +364,6 @@ func (s *Session) checkSlots(
 			continue
 		}
 
-		slotBit := s.prepareSlotSentBit(req.Slot, req.WorkerEpoch)
-
 		res, err := s.execute(ctx, c, req.Query.Request, natives[i])
 		if c.WasCanceled() {
 			return fmt.Errorf("%w: type service checker was canceled", ErrClosed)
@@ -376,14 +377,18 @@ func (s *Session) checkSlots(
 			topCacheable[i] = s.isCacheableRecord(tag, id)
 		}
 		if !req.Query.SkipRecords {
-			recs, pending, recErr := s.directRecordsForSlot(ctx, c, req.Query.Request.operation(), res, slotBit)
-			if recErr != nil {
-				out[i].Err = recErr
-				results[i] = nil
-				continue
+			op := req.Query.Request.operation()
+			if directRecordKind(op) != "" {
+				slotBit := s.prepareSlotSentBit(req.Slot, req.WorkerEpoch)
+				recs, pending, recErr := s.directRecordsForSlot(ctx, c, op, res, slotBit)
+				if recErr != nil {
+					out[i].Err = recErr
+					results[i] = nil
+					continue
+				}
+				records[i] = recs
+				pendingSent[i] = pending
 			}
-			records[i] = recs
-			pendingSent[i] = pending
 		}
 	}
 	return nil

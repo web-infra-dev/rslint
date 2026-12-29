@@ -81,7 +81,9 @@ func (s *Session) directRecordsForSlot(ctx context.Context, c *checker.Checker, 
 	var ids []uint32
 	switch value := result.(type) {
 	case Handle:
-		ids = []uint32{uint32(value)}
+		if value != 0 {
+			ids = []uint32{uint32(value)}
+		}
 	case Handles:
 		ids = value
 	case NamedSymbols:
@@ -102,9 +104,12 @@ func (s *Session) directRecordsForSlot(ctx context.Context, c *checker.Checker, 
 			}
 		}
 	case *TypePredicateFact:
-		if value != nil {
+		if value != nil && value.Type != 0 {
 			ids = []uint32{value.Type}
 		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
 	}
 	var records []Record
 	var pending []recordCacheKey
