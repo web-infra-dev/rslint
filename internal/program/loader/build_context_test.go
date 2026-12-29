@@ -4398,6 +4398,26 @@ func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
 		}
 	}
 
+	// Stacking 6 configDepTrackingFS layers over cachedvfs.From(overlay) where
+	// FS and lookup share the same child must visit each wrapper once instead
+	// of 2^6 times and still detect an overlay package.json in the outer lookup.
+	var stacked vfs.FS = cachedvfs.From(plainOverlay)
+	for range 6 {
+		stacked = &configDepTrackingFS{
+			FS:                 stacked,
+			lookup:             stacked,
+			configDependencies: &configDependencies{},
+		}
+	}
+	outerWithPkgLookup := &configDepTrackingFS{
+		FS:                 stacked,
+		lookup:             pkgOverlay,
+		configDependencies: &configDependencies{},
+	}
+	if !hostfs.HasOverlayPackageJSON(outerWithPkgLookup) {
+		t.Fatal("stacked configDepTrackingFS DAG must not exhaust step budget before reaching outer lookup")
+	}
+
 	// Self-cyclic multi-child configDepTrackingFS must stay bounded by both
 	// depth and total step count.
 	cyclicDep := &configDepTrackingFS{configDependencies: &configDependencies{}}

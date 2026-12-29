@@ -974,6 +974,14 @@ type nonComparableSelfBaseFS struct {
 
 func (f nonComparableSelfBaseFS) BaseFS() vfs.FS { return f }
 
+// interfaceWrappingBaseFS is statically comparable (its fields are interfaces),
+// but dynamically non-comparable when FS holds nonComparableSelfBaseFS.
+type interfaceWrappingBaseFS struct {
+	vfs.FS
+}
+
+func (f interfaceWrappingBaseFS) BaseFS() vfs.FS { return f }
+
 type embeddedOverlayWithoutSnapshotFS struct {
 	*OverlayVFS
 }
@@ -1095,6 +1103,7 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 			&selfReturningSnapshotFS{FS: osvfs.FS()},
 			&selfReturningBaseFS{FS: osvfs.FS()},
 			nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}},
+			interfaceWrappingBaseFS{FS: nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}}},
 			cycleA,
 			selfManifest,
 			mixedBase,
@@ -1114,6 +1123,34 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		}
 		if HasOverlayPackageJSON(deep) {
 			t.Fatal("deep OverlayManifestFS chain beyond maxOverlayUnwrapDepth must stop and return false")
+		}
+	})
+
+	t.Run("deduplicates shared DAG wrappers without exhausting step bound", func(t *testing.T) {
+		t.Parallel()
+		pkgOverlay := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		shared := osvfs.FS()
+		for range 10 {
+			shared = &branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: shared}
+		}
+		outer := &branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: pkgOverlay}
+		if !HasOverlayPackageJSON(outer) {
+			t.Fatal("shared branching DAG must deduplicate visited wrappers and still reach outer right branch")
+		}
+
+		asymmetric := osvfs.FS()
+		for range 10 {
+			asymmetric = &branchingManifestCheckFS{
+				FS:    osvfs.FS(),
+				left:  &customManifestCheckFS{FS: osvfs.FS(), inner: asymmetric},
+				right: asymmetric,
+			}
+		}
+		outerAsymmetric := &branchingManifestCheckFS{FS: osvfs.FS(), left: asymmetric, right: pkgOverlay}
+		if !HasOverlayPackageJSON(outerAsymmetric) {
+			t.Fatal("asymmetric branching DAG must deduplicate visited wrappers and still reach outer right branch")
 		}
 	})
 }
