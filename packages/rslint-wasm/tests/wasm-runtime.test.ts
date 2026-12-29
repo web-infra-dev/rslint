@@ -46,7 +46,9 @@ describe('rslint-wasm worker runtime', () => {
       },
       fs,
       process: proc,
-      initializeWasm: async () => {},
+      initializeWasm: async () => {
+        await Promise.resolve();
+      },
     });
     return { posted, fs, proc, runtime };
   }

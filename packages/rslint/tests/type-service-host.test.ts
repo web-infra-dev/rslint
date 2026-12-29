@@ -2192,7 +2192,7 @@ describe('HostTypeBridge buffer transfer', () => {
     const host: ViewHost = {
       typescript: TYPESCRIPT_COMPILER_DATA,
       checker: dummyChecker,
-      ensure: () => {},
+      ensure: () => undefined,
       withReplyRecords: (run) => run(),
       query: (() => {
         throw new Error('unexpected query');
@@ -2521,7 +2521,7 @@ describe('HostTypeBridge buffer transfer', () => {
     const unowned = new FileSyntaxViews(
       fakeRegistry as never,
       binding,
-      () => {},
+      () => undefined,
     );
     unowned.attach(frame, defaultProj, '/a.ts');
     delete callerReverse[5];
@@ -2550,7 +2550,7 @@ describe('HostTypeBridge buffer transfer', () => {
     const owned = new FileSyntaxViews(
       fakeRegistry as never,
       binding,
-      () => {},
+      () => undefined,
       { attached: false },
       true,
     );
