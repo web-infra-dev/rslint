@@ -809,13 +809,10 @@ var PreferObjectSpreadRule = rule.Rule{
 	Name:   "prefer-object-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Check source text before Globals.Access so files without any
-		// candidate global name never wake inline /* global */ directive
-		// parsing, while files mentioning undeclared aliases (e.g. `window`
-		// in Node) still skip listener registration.
-		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, preferObjectSpreadCandidateGlobals[:], func(name string) bool {
-			return ctx.Globals.Access(name).IsDeclared()
-		}) {
+		// Pure text pre-filter only: defer ctx.Globals.Access to actual
+		// Object.assign calls so unrelated Object.* calls never wake inline
+		// /* global */ comment parsing.
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, preferObjectSpreadCandidateGlobals[:]...) {
 			return nil
 		}
 		return buildListeners(ctx)

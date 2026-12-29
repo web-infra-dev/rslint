@@ -493,7 +493,9 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 		t.Fatalf("expected nil listeners for file without union/intersection operators, got %d", len(listeners))
 	}
 
-	// Large union of distinct anonymous object types plus a trailing duplicate.
+	// Large union of distinct anonymous object types plus a trailing duplicate,
+	// and deeply nested nullable object unions (`null | { child: null | { ... } }`)
+	// where each union has at most one structural constituent per AST kind.
 	var sb strings.Builder
 	sb.WriteString("export type BigStruct =\n")
 	for i := range 400 {
@@ -505,6 +507,49 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 	uniqueCode := sb.String() + ";\n"
 	dupCode := sb.String() + " | { f0: number };\n"
 
+	var nested strings.Builder
+	nested.WriteString("export type Nested = ")
+	const nestedDepth = 120
+	for range nestedDepth {
+		nested.WriteString("null | { child: ")
+	}
+	nested.WriteString("number")
+	for range nestedDepth {
+		nested.WriteString(" }")
+	}
+	nested.WriteString(";\n")
+	nestedUniqueCode := nested.String()
+	nestedDupCode := strings.Replace(nestedUniqueCode, "number", "null | { leaf: number } | { leaf: number }", 1)
+
+	// Verify structuralDedupState keeps single candidates per kind without hashing
+	// until a second candidate of the same kind arrives.
+	kindTestSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dedup_state.ts",
+		PathKey:  "/dedup_state.ts",
+	}, "type T = { a: 1 } | (() => void) | { a: 1 };\n", core.ScriptKindTS)
+	kindUnion := kindTestSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type.AsUnionTypeNode()
+	var dedup structuralDedupState
+	n0, n1, n2 := kindUnion.Types.Nodes[0], kindUnion.Types.Nodes[1], kindUnion.Types.Nodes[2]
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, n0, n0.Kind); dup != nil || hashed {
+		t.Fatalf("first TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(n0, n0.Kind, h, hashed)
+	}
+	if dedup.byHash != nil {
+		t.Fatal("expected nil hash map after single structural candidate")
+	}
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, n1, n1.Kind); dup != nil || hashed {
+		t.Fatalf("first FunctionType unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(n1, n1.Kind, h, hashed)
+	}
+	if dedup.byHash != nil {
+		t.Fatal("expected nil hash map when all structural candidates have distinct AST kinds")
+	}
+	if dup, _, hashed := dedup.findDuplicate(kindTestSF, n2, n2.Kind); dup != n0 || !hashed {
+		t.Fatalf("second TypeLiteral should hash and match first: dup=%v hashed=%v", dup, hashed)
+	}
+
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
 		name string
@@ -513,6 +558,8 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 	}{
 		{"unique", uniqueCode, 0},
 		{"duplicate", dupCode, 1},
+		{"nested_nullable_unique", nestedUniqueCode, 0},
+		{"nested_nullable_duplicate", nestedDupCode, 1},
 	} {
 		prog, testSF, err := helper.CreateTestProgram(tc.code, "big-struct-"+tc.name+".ts", "tsconfig.json")
 		if err != nil {

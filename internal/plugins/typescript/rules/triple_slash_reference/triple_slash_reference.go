@@ -56,6 +56,27 @@ var TripleSlashReferenceRule = rule.CreateRule(rule.Rule{
 	Run:    run,
 })
 
+// mayHaveLeadingComment checks in O(leading whitespace) whether text can
+// contain any leading comment before the first syntax token (accounting for an
+// optional UTF-8 BOM, ASCII/Unicode whitespace, and shebangs). This avoids
+// allocating a comment iterator on files starting directly with code, without
+// scanning the body of large files.
+func mayHaveLeadingComment(text string) bool {
+	i := 0
+	if strings.HasPrefix(text, "\xef\xbb\xbf") {
+		i = 3
+	}
+	for i < len(text) {
+		c := text[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			i++
+			continue
+		}
+		return c == '/' || c == '#' || c >= 0x80
+	}
+	return false
+}
+
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	opts := getOptions(ctx, options)
 	if opts.Lib == "always" && opts.Path == "always" && opts.Types == "always" {
@@ -63,7 +84,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	text := ctx.SourceFile.Text()
-	if !strings.Contains(text, "///") {
+	if !mayHaveLeadingComment(text) {
 		return nil
 	}
 	return runWithTripleSlash(ctx, opts, text)

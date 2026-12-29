@@ -724,6 +724,79 @@ func (h *typeAstHasher) writeNode(node *ast.Node) {
 	h.writeUint64(count)
 }
 
+// structuralDedupState tracks anonymous/structural type constituents within a
+// single union or intersection. The first structural candidate per ast.Kind is
+// stored without hashing so nested single-candidate unions (such as
+// `null | { child: null | { ... } }`) avoid re-hashing descendants
+// quadratically; hashTypeAstNode and the hash bucket map are only used once a
+// second structural candidate of the same ast.Kind appears.
+type structuralDedupState struct {
+	firstKind   ast.Kind
+	firstNode   *ast.Node
+	firstByKind map[ast.Kind]*ast.Node
+	byHash      map[uint64][]*ast.Node
+}
+
+func (s *structuralDedupState) findDuplicate(sourceFile *ast.SourceFile, node *ast.Node, kind ast.Kind) (dup *ast.Node, hash uint64, hashed bool) {
+	if s.firstByKind == nil {
+		if s.firstNode == nil || s.firstKind != kind {
+			return nil, 0, false
+		}
+		first := s.firstNode
+		firstHash := hashTypeAstNode(sourceFile, first)
+		hash = hashTypeAstNode(sourceFile, node)
+		s.firstByKind = make(map[ast.Kind]*ast.Node, 2)
+		s.firstByKind[kind] = nil
+		s.byHash = make(map[uint64][]*ast.Node, 2)
+		s.byHash[firstHash] = append(s.byHash[firstHash], first)
+		s.firstNode = nil
+		if hash == firstHash && isSameTypeAstNode(sourceFile, first, node) {
+			return first, hash, true
+		}
+		return nil, hash, true
+	}
+
+	prev, seen := s.firstByKind[kind]
+	if !seen {
+		return nil, 0, false
+	}
+	if prev != nil {
+		prevHash := hashTypeAstNode(sourceFile, prev)
+		s.firstByKind[kind] = nil
+		if s.byHash == nil {
+			s.byHash = make(map[uint64][]*ast.Node, 2)
+		}
+		s.byHash[prevHash] = append(s.byHash[prevHash], prev)
+	}
+	hash = hashTypeAstNode(sourceFile, node)
+	for _, existing := range s.byHash[hash] {
+		if isSameTypeAstNode(sourceFile, existing, node) {
+			return existing, hash, true
+		}
+	}
+	return nil, hash, true
+}
+
+func (s *structuralDedupState) record(node *ast.Node, kind ast.Kind, hash uint64, hashed bool) {
+	if hashed {
+		s.byHash[hash] = append(s.byHash[hash], node)
+		return
+	}
+	if s.firstByKind == nil {
+		if s.firstNode == nil {
+			s.firstKind = kind
+			s.firstNode = node
+			return
+		}
+		s.firstByKind = make(map[ast.Kind]*ast.Node, 2)
+		s.firstByKind[s.firstKind] = s.firstNode
+		s.firstByKind[kind] = node
+		s.firstNode = nil
+		return
+	}
+	s.firstByKind[kind] = node
+}
+
 var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-duplicate-type-constituents",
 	Schema:           rule.NewSchema(schemaJSON),
@@ -923,7 +996,7 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		withFix bool,
 		unionOrIntersection unionOrIntersection,
 		constituentNode *ast.Node,
-		structuralByHash *map[uint64][]*ast.Node,
+		structuralDedup *structuralDedupState,
 		cachedTypeMap map[*checker.Type]*ast.Node,
 		forEachNodeType func(t *checker.Type, node *ast.Node),
 	) bool
@@ -931,7 +1004,7 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		withFix bool,
 		unionOrIntersection unionOrIntersection,
 		constituentNode *ast.Node,
-		structuralByHash *map[uint64][]*ast.Node,
+		structuralDedup *structuralDedupState,
 		cachedTypeMap map[*checker.Type]*ast.Node,
 		forEachNodeType func(t *checker.Type, node *ast.Node),
 	) bool {
@@ -943,19 +1016,18 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		duplicatedPreviousNode := cachedTypeMap[t]
 		withoutParens := ast.SkipTypeParentheses(constituentNode)
 		structural := false
+		var structuralKind ast.Kind
 		var structuralHash uint64
+		var structuralHashed bool
 		if duplicatedPreviousNode == nil {
 			structural = needsAstStructuralDedup(withoutParens)
 			if structural {
-				structuralHash = hashTypeAstNode(ctx.SourceFile, constituentNode)
-				if *structuralByHash != nil {
-					for _, prev := range (*structuralByHash)[structuralHash] {
-						if isSameTypeAstNode(ctx.SourceFile, prev, constituentNode) {
-							duplicatedPreviousNode = prev
-							break
-						}
-					}
-				}
+				structuralKind = skipTypeAndExprParens(withoutParens).Kind
+				duplicatedPreviousNode, structuralHash, structuralHashed = structuralDedup.findDuplicate(
+					ctx.SourceFile,
+					constituentNode,
+					structuralKind,
+				)
 			}
 		}
 
@@ -970,10 +1042,7 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		}
 		cachedTypeMap[t] = constituentNode
 		if structural {
-			if *structuralByHash == nil {
-				*structuralByHash = make(map[uint64][]*ast.Node, 2)
-			}
-			(*structuralByHash)[structuralHash] = append((*structuralByHash)[structuralHash], constituentNode)
+			structuralDedup.record(constituentNode, structuralKind, structuralHash, structuralHashed)
 		}
 
 		var types []*ast.Node
@@ -991,7 +1060,7 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 				i < len(types)-1 || !allPrevRemoved,
 				unionOrIntersection,
 				constituent,
-				structuralByHash,
+				structuralDedup,
 				cachedTypeMap,
 				forEachNodeType,
 			) {
@@ -1022,14 +1091,14 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		}
 
 		cachedTypeMap := make(map[*checker.Type]*ast.Node, len(types))
-		var structuralByHash map[uint64][]*ast.Node
+		var structuralDedup structuralDedupState
 
 		for _, t := range types {
 			checkDuplicateRecursively(
 				true,
 				unionOrIntersection,
 				t,
-				&structuralByHash,
+				&structuralDedup,
 				cachedTypeMap,
 				forEachNodeType,
 			)

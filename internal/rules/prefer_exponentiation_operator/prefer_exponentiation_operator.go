@@ -455,9 +455,10 @@ var PreferExponentiationOperatorRule = rule.Rule{
 	Name:   "prefer-exponentiation-operator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, preferExponentiationCandidateGlobals[:], func(name string) bool {
-			return ctx.Globals.Access(name).IsDeclared()
-		}) {
+		// Pure text pre-filter only: defer ctx.Globals.Access to actual
+		// Math.pow calls so unrelated Math.* calls never wake inline
+		// /* global */ comment parsing.
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, preferExponentiationCandidateGlobals[:]...) {
 			return nil
 		}
 		ruleCtx := ctx

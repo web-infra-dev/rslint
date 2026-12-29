@@ -391,3 +391,26 @@ func runTripleSlashReferenceDirect(source string, options []any) []rule.RuleDiag
 	}
 	return diagnostics
 }
+
+func TestMayHaveLeadingCommentPrefixGate(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		text string
+		want bool
+	}{
+		{name: "empty", text: "", want: false},
+		{name: "whitespace_only", text: "  \t\r\n ", want: false},
+		{name: "code_with_body_slashes", text: "export const blob = \"/// <reference path='x' />\";\n", want: false},
+		{name: "bom_then_code", text: "\xef\xbb\xbf" + "export const x = 1;\n", want: false},
+		{name: "bom_then_triple_slash", text: "\xef\xbb\xbf" + "/// <reference path=\"bom\" />\n", want: true},
+		{name: "whitespace_then_comment", text: "\n\t  /// <reference path=\"ws\" />\n", want: true},
+		{name: "shebang_then_comment", text: "#!/usr/bin/env node\n/// <reference path=\"sh\" />\n", want: true},
+		{name: "unicode_ws_then_comment", text: "\u00a0/// <reference path=\"nbsp\" />\n", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mayHaveLeadingComment(tc.text); got != tc.want {
+				t.Fatalf("mayHaveLeadingComment(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
+	}
+}

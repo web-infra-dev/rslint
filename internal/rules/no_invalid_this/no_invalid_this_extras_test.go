@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -833,33 +834,51 @@ func TestNoInvalidThisTypeQueryAndGating(t *testing.T) {
 		},
 	)
 
-	// Without `@this` in the source text, strict function analysis must not
-	// materialize ctx.Comments.All() (verified by running with nil Comments).
-	noAtThisSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no_at_this.ts",
-		PathKey:  "/no_at_this.ts",
-	}, "/* ordinary comment */\nexport function f() { return this.x; }\n", core.ScriptKindTS)
-	reports := 0
-	noAtThisCtx := (rule.RuleContext{
-		SourceFile: noAtThisSF,
-		Comments:   nil,
-	}).WithReporter(NoInvalidThisRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
-		reports++
-	})
-	fnListeners := NoInvalidThisRule.Run(noAtThisCtx, nil)
-	var visit ast.Visitor
-	visit = func(n *ast.Node) bool {
-		if fn, ok := fnListeners[n.Kind]; ok {
-			fn(n)
+	// Verify comment materialization via a counting CommentStore backend:
+	// ordinary comments without `@this` perform 0 reads, while a matching
+	// `@this` tag materializes comments once and suppresses the report.
+	runWithCommentSpy := func(code string) (reports int, commentReads int) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/comment_spy.ts",
+			PathKey:  "/comment_spy.ts",
+		}, code, core.ScriptKindTS)
+		spy := &countingCommentStore{backend: ruleruntime.NewCommentStore(sf)}
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Comments:   rule.WrapCommentStore(spy),
+		}).WithReporter(NoInvalidThisRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		fnListeners := NoInvalidThisRule.Run(ctx, nil)
+		var visit ast.Visitor
+		visit = func(n *ast.Node) bool {
+			if fn, ok := fnListeners[n.Kind]; ok {
+				fn(n)
+			}
+			n.ForEachChild(visit)
+			if fn, ok := fnListeners[rule.ListenerOnExit(n.Kind)]; ok {
+				fn(n)
+			}
+			return false
 		}
-		n.ForEachChild(visit)
-		if fn, ok := fnListeners[rule.ListenerOnExit(n.Kind)]; ok {
-			fn(n)
-		}
-		return false
+		visit(sf.AsNode())
+		return reports, spy.reads
 	}
-	visit(noAtThisSF.AsNode())
-	if reports != 1 {
-		t.Fatalf("expected 1 unexpectedThis report without @this comment materialization, got %d", reports)
+
+	if reports, reads := runWithCommentSpy("/* ordinary comment */\nexport function f() { return this.x; }\n"); reports != 1 || reads != 0 {
+		t.Fatalf("without @this: got (reports=%d, reads=%d), want (1, 0)", reports, reads)
 	}
+	if reports, reads := runWithCommentSpy("/** @this Foo */\nexport function f() { return this.x; }\nexport function g() { return this.y; }\n"); reports != 1 || reads != 1 {
+		t.Fatalf("with @this: got (reports=%d, reads=%d), want (1, 1)", reports, reads)
+	}
+}
+
+type countingCommentStore struct {
+	backend *rule.CommentStore
+	reads   int
+}
+
+func (s *countingCommentStore) All() []*ast.CommentRange {
+	s.reads++
+	return s.backend.All()
 }

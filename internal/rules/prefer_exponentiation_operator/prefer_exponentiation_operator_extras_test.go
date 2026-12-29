@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -284,35 +285,70 @@ func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.Globa
 }
 
 func TestPreferExponentiationOperatorSkipsLazyInlineGlobals(t *testing.T) {
-	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/plain.ts",
-		PathKey:  "/plain.ts",
-	}, "/* header */\nconst x = calc.pow(a, b);\n", core.ScriptKindTS)
-	plainLoader := &countingInlineGlobalsLoader{}
-	if listeners := PreferExponentiationOperatorRule.Run(rule.RuleContext{
-		SourceFile: plain,
-		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, plainLoader),
-	}, nil); listeners != nil {
-		t.Fatalf("expected nil listeners on non-matching file, got %d", len(listeners))
-	}
-	if plainLoader.calls != 0 {
-		t.Fatalf("LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	runCode := func(code string, loader *countingInlineGlobalsLoader) (listeners rule.RuleListeners, reports int) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/lazy.ts",
+			PathKey:  "/lazy.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+		}).WithReporter(PreferExponentiationOperatorRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		listeners = PreferExponentiationOperatorRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			return listeners, reports
+		}
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if fn, ok := listeners[node.Kind]; ok {
+				fn(node)
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		return listeners, reports
 	}
 
-	disabledMath := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/math_off.ts",
-		PathKey:  "/math_off.ts",
-	}, "/* global Math: off */\nMath.pow(a, b);\n", core.ScriptKindTS)
+	plainLoader := &countingInlineGlobalsLoader{}
+	if listeners, reports := runCode("/* header */\nconst x = calc.pow(a, b);\n", plainLoader); listeners != nil || reports != 0 {
+		t.Fatalf("plain file: got (listeners=%d, reports=%d), want (nil, 0)", len(listeners), reports)
+	}
+	if plainLoader.calls != 0 {
+		t.Fatalf("plain file: LoadInlineGlobals called %d times, want 0", plainLoader.calls)
+	}
+
+	// Unrelated Math.* calls must not wake inline /* global */ parsing.
+	floorLoader := &countingInlineGlobalsLoader{}
+	if _, reports := runCode("/* global APP */\nMath.floor(APP);\n", floorLoader); reports != 0 {
+		t.Fatalf("Math.floor(APP): got %d reports, want 0", reports)
+	}
+	if floorLoader.calls != 0 {
+		t.Fatalf("Math.floor(APP): LoadInlineGlobals called %d times, want 0", floorLoader.calls)
+	}
+
+	// Real Math.pow calls still consult inline /* global Math */ overrides.
 	offLoader := &countingInlineGlobalsLoader{
 		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessOff},
 	}
-	if listeners := PreferExponentiationOperatorRule.Run(rule.RuleContext{
-		SourceFile: disabledMath,
-		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
-	}, nil); listeners != nil {
-		t.Fatalf("expected nil listeners when Math is disabled, got %d", len(listeners))
+	if _, reports := runCode("/* global Math: off */\nMath.pow(a, b);\n", offLoader); reports != 0 {
+		t.Fatalf("Math: off: got %d reports, want 0", reports)
 	}
 	if offLoader.calls != 1 {
-		t.Fatalf("LoadInlineGlobals called %d times, want 1", offLoader.calls)
+		t.Fatalf("Math: off: LoadInlineGlobals called %d times, want 1", offLoader.calls)
+	}
+
+	onLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessReadonly},
+	}
+	if _, reports := runCode("/* global Math */\nMath.pow(a, b);\n", onLoader); reports != 1 {
+		t.Fatalf("Math: on: got %d reports, want 1", reports)
+	}
+	if onLoader.calls != 1 {
+		t.Fatalf("Math: on: LoadInlineGlobals called %d times, want 1", onLoader.calls)
 	}
 }
