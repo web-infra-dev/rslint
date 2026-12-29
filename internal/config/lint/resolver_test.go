@@ -761,3 +761,34 @@ func TestResolverResolveProjectPoliciesCountsPluginTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveProjectTargetConfigsDynamicStealingDeterministicOrder(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+	configs := map[string]config.RslintConfig{
+		"/repo": {{
+			Files: []string{"**/*.ts"},
+			Rules: config.Rules{"no-debugger": "error"},
+		}},
+	}
+	resolver := newBaseResolver(ResolverOptions{
+		ConfigsByOwner:       configs,
+		DefaultRootDirectory: "/repo",
+	})
+	files := make([]target.File, 64)
+	for i := range files {
+		files[i] = targetForTest(fmt.Sprintf("/repo/src/f_%02d.ts", i), "/repo")
+	}
+	// Place two missing-owner targets so dynamic stealing must always report the
+	// earliest missing target deterministically.
+	files[17] = targetForTest("/other/missing_first.ts", "/missing_a")
+	files[41] = targetForTest("/other/missing_second.ts", "/missing_b")
+
+	for attempt := range 5 {
+		_, _, err := resolver.ResolveProjectPolicies(files, false)
+		if err == nil || !strings.Contains(err.Error(), "/other/missing_first.ts") {
+			t.Fatalf("attempt %d ResolveProjectPolicies err = %v, want earliest missing file error", attempt, err)
+		}
+	}
+}

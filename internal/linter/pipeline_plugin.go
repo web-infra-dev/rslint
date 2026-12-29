@@ -332,6 +332,10 @@ func materializePluginTask(
 			estreeBuilderPool.Put(builder)
 		}
 	}()
+	var detachedRulesCache map[detachedRuleSliceKey][]rule.ConfiguredRule
+	if detached && len(inputs) > 1 {
+		detachedRulesCache = make(map[detachedRuleSliceKey][]rule.ConfiguredRule)
+	}
 	workers := min(cap(sourceReads), len(missing))
 	// Keep tiny batches inline: scheduling workers can dominate a small
 	// in-memory request. Inline reads still share the observation's slots.
@@ -343,14 +347,14 @@ func materializePluginTask(
 					return pluginTask{}, err
 				}
 			}
-			if err := finishPluginInput(ctx, borrowBuilder(), input, detached); err != nil {
+			if err := finishPluginInputWithCache(ctx, borrowBuilder(), input, detached, detachedRulesCache); err != nil {
 				return pluginTask{}, err
 			}
 		}
 	} else {
 		ready, readErr := sourceReads.prefetch(ctx, missing, len(inputs), workers, read)
 		for i := range ready {
-			if err := finishPluginInput(ctx, borrowBuilder(), &inputs[i], detached); err != nil {
+			if err := finishPluginInputWithCache(ctx, borrowBuilder(), &inputs[i], detached, detachedRulesCache); err != nil {
 				return pluginTask{}, err
 			}
 		}
@@ -386,9 +390,29 @@ func materializePluginTask(
 	}, nil
 }
 
+type detachedRuleSliceKey struct {
+	first  *rule.ConfiguredRule
+	length int
+}
+
 // finishPluginInput projects a detached frame while its generation is leased,
 // or retains just the rule data required by a joined plugin task.
-func finishPluginInput(ctx context.Context, builder *estree.Builder, input *EslintPluginFileInput, detached bool) error {
+func finishPluginInput(
+	ctx context.Context,
+	builder *estree.Builder,
+	input *EslintPluginFileInput,
+	detached bool,
+) error {
+	return finishPluginInputWithCache(ctx, builder, input, detached, nil)
+}
+
+func finishPluginInputWithCache(
+	ctx context.Context,
+	builder *estree.Builder,
+	input *EslintPluginFileInput,
+	detached bool,
+	detachedRulesCache map[detachedRuleSliceKey][]rule.ConfiguredRule,
+) error {
 	if detached {
 		frame, projectErr := projectPluginFrame(ctx, builder, input, nil)
 		if projectErr != nil {
@@ -399,7 +423,7 @@ func finishPluginInput(ctx context.Context, builder *estree.Builder, input *Esli
 		} else {
 			input.Frame = frame
 		}
-		frozen, err := detachPluginInput(*input)
+		frozen, err := detachPluginInputWithCache(*input, detachedRulesCache)
 		if err != nil {
 			return fmt.Errorf("linter pipeline: freeze plugin input %q: %w", input.Path, err)
 		}
@@ -490,7 +514,30 @@ func (slots pluginSourceReadSlots) prefetch(ctx context.Context, missing []int, 
 	return ready, firstErr
 }
 
-func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, error) {
+func cloneDetachedPluginRules(source []rule.ConfiguredRule) ([]rule.ConfiguredRule, error) {
+	rules := make([]rule.ConfiguredRule, len(source))
+	for index, configured := range source {
+		options, cloneErr := clonePluginJSON(configured.Options)
+		if cloneErr != nil {
+			return nil, fmt.Errorf("clone rule %q options: %w", configured.Name, cloneErr)
+		}
+		// Only these fields participate in plugin request construction and result
+		// rebuilding. Dropping Environment and Run prevents the continuation from
+		// retaining the generation's native rule/config graph.
+		rules[index] = rule.ConfiguredRule{
+			Name:               configured.Name,
+			Severity:           configured.Severity,
+			IsEslintPluginRule: true,
+			Options:            options,
+		}
+	}
+	return rules, nil
+}
+
+func detachPluginInputWithCache(
+	input EslintPluginFileInput,
+	rulesCache map[detachedRuleSliceKey][]rule.ConfiguredRule,
+) (EslintPluginFileInput, error) {
 	if input.Text == nil || (input.Frame == nil && input.FrameError == "") {
 		return EslintPluginFileInput{}, errors.New("frozen ESTree and diagnostic text are required")
 	}
@@ -503,21 +550,22 @@ func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, erro
 	if err != nil {
 		return EslintPluginFileInput{}, fmt.Errorf("clone settings: %w", err)
 	}
-	rules := make([]rule.ConfiguredRule, len(input.Rules))
-	for index, configured := range input.Rules {
-		options, cloneErr := clonePluginJSON(configured.Options)
-		if cloneErr != nil {
-			return EslintPluginFileInput{}, fmt.Errorf("clone rule %q options: %w", configured.Name, cloneErr)
+	var rules []rule.ConfiguredRule
+	if rulesCache != nil && len(input.Rules) > 0 {
+		key := detachedRuleSliceKey{first: &input.Rules[0], length: len(input.Rules)}
+		if cached, ok := rulesCache[key]; ok {
+			rules = cached
+		} else {
+			rules, err = cloneDetachedPluginRules(input.Rules)
+			if err == nil {
+				rulesCache[key] = rules
+			}
 		}
-		// Only these fields participate in plugin request construction and result
-		// rebuilding. Dropping Environment and Run prevents the continuation from
-		// retaining the generation's native rule/config graph.
-		rules[index] = rule.ConfiguredRule{
-			Name:               configured.Name,
-			Severity:           configured.Severity,
-			IsEslintPluginRule: true,
-			Options:            options,
-		}
+	} else {
+		rules, err = cloneDetachedPluginRules(input.Rules)
+	}
+	if err != nil {
+		return EslintPluginFileInput{}, err
 	}
 	return EslintPluginFileInput{
 		Path:            input.Path,

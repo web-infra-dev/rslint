@@ -354,6 +354,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		SkipLintBinding:              typeCheckOnly,
 		IncludeProgramRootIdentities: format == output.FormatDefault && mode != output.ModeLint,
 		OneShot:                      !fix,
+		RightSizeCheckerPools:        true,
 	}
 	pathSpaces := configCatalog.PathSpaces
 	if pathSpaces != nil {

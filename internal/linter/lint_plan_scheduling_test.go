@@ -6,6 +6,7 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,13 +15,14 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
-	"github.com/web-infra-dev/rslint/internal/linter/sysmem"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
 func TestPreparedRuleSetsPublishCompleteConcurrentViews(t *testing.T) {
@@ -1987,5 +1989,169 @@ func TestSingleThreadedPipelineSkipsMemoryLimitProbe(t *testing.T) {
 	}
 	if got := probes.Load(); got != 0 {
 		t.Fatalf("SingleThreaded pipeline probed hostMemoryLimitBytes %d times, want 0", got)
+	}
+}
+
+func TestCheckerFreeWeightSizingAndStreamedShardCap(t *testing.T) {
+	// 50 large JS files (200k total syntax weight) must scale across all 8 cores
+	// instead of being serialized onto 1 worker by fileCount/32.
+	if got := checkerFreeLintWorkerCountByWeight(50, 200_000, 8); got != 8 {
+		t.Fatalf("checkerFreeLintWorkerCountByWeight(50, 200k, 8) = %d, want 8", got)
+	}
+	// A single giant file can never use more than 1 worker.
+	if got := checkerFreeLintWorkerCountByWeight(1, 500_000, 8); got != 1 {
+		t.Fatalf("checkerFreeLintWorkerCountByWeight(1, 500k, 8) = %d, want 1", got)
+	}
+	// Streamed fair shard cap removes the 192->193 inverted scaling cliff:
+	// 2 active batches on 16 cores each get up to 8 shards (16 total) instead of 4.
+	if got := streamedCheckerFreeShardCap(2, 4, 16); got != 8 {
+		t.Fatalf("streamedCheckerFreeShardCap(2, 4, 16) = %d, want 8", got)
+	}
+	if got := streamedCheckerFreeShardCap(6, 4, 16); got != 4 {
+		t.Fatalf("streamedCheckerFreeShardCap(6, 4, 16) = %d, want 4", got)
+	}
+	if got := streamedCheckerFreeShardCap(6, 4, 32); got != 8 {
+		t.Fatalf("streamedCheckerFreeShardCap(6, 4, 32) = %d, want 8", got)
+	}
+	if got := streamedCheckerFreeShardCap(4, 2, 2); got != 1 {
+		t.Fatalf("streamedCheckerFreeShardCap(4, 2, 2) = %d, want 1", got)
+	}
+}
+
+func TestCheckerFreeDynamicWorkStealingDeterministicDiagnosticOrder(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	// Create 64 files where the last file is much larger than the rest so
+	// descending-weight dynamic stealing processes it first while output
+	// diagnostics must still emit in exact original file index order.
+	const fileCount = 64
+	dir := t.TempDir()
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		rel := fmt.Sprintf("file_%03d.ts", i)
+		var body string
+		if i == fileCount-1 {
+			var b strings.Builder
+			for j := range 200 {
+				fmt.Fprintf(&b, "const giant_%d = %d;\n", j, j)
+			}
+			body = b.String()
+		} else {
+			body = fmt.Sprintf("const x_%d = %d;\n", i, i)
+		}
+		files[rel] = body
+		names = append(names, norm(dir, rel))
+	}
+	writeTestFiles(t, dir, files)
+
+	prog, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   names,
+		Host:            hostfs.CreateCompilerHost(dir, osvfs.FS()),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	runRule := func(ctx rule.RuleContext) rule.RuleListeners {
+		ctx.ReportRange(core.NewTextRange(0, 5), rule.RuleMessage{Description: ctx.SourceFile.FileName().AsString()})
+		return nil
+	}
+	gen := Generation{
+		Native: NativeGeneration{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{names},
+			RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{Name: "native/order", Run: runRule}}
+			},
+		},
+		Target: TargetProjection{
+			ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil },
+		},
+	}
+
+	for attempt := range 5 {
+		res, err := RunPipeline(context.Background(), NewLintRequest(pipelineTestProvider(gen, nil), ObservationPolicy{}, nil))
+		if err != nil {
+			t.Fatalf("attempt %d RunPipeline: %v", attempt, err)
+		}
+		diags := res.Observation.Native.Diagnostics
+		if len(diags) != fileCount {
+			t.Fatalf("attempt %d diagnostics = %d, want %d", attempt, len(diags), fileCount)
+		}
+		for i, d := range diags {
+			if d.FilePath != names[i] {
+				t.Fatalf("attempt %d diag[%d].FilePath = %q, want %q (deterministic original index order)", attempt, i, d.FilePath, names[i])
+			}
+		}
+	}
+}
+
+func TestPrepareLintPlanDynamicWorkStealingDeterministicSyntaxOrder(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	const fileCount = 32
+	dir := t.TempDir()
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		rel := fmt.Sprintf("broken_%02d.ts", i)
+		files[rel] = fmt.Sprintf("const x_%d = ;\n", i)
+		names = append(names, norm(dir, rel))
+	}
+	writeTestFiles(t, dir, files)
+	prog, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   names,
+		Host:            hostfs.CreateCompilerHost(dir, osvfs.FS()),
+		CompilerOptions: program.SourceOnlyCompilerOptions(),
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	for attempt := range 5 {
+		plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+			Programs:         []*program.Program{prog},
+			TargetsByProgram: [][]string{names},
+			GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return nil },
+		})
+		if err != nil {
+			t.Fatalf("attempt %d PrepareLintPlan: %v", attempt, err)
+		}
+		diags := plan.SyntacticDiagnostics(false)
+		if len(diags) < fileCount {
+			t.Fatalf("attempt %d syntactic diagnostics = %d, want >= %d", attempt, len(diags), fileCount)
+		}
+		seen := make([]string, 0, fileCount)
+		for _, d := range diags {
+			if len(seen) == 0 || seen[len(seen)-1] != d.FilePath {
+				seen = append(seen, d.FilePath)
+			}
+		}
+		if !slices.Equal(seen, names) {
+			t.Fatalf("attempt %d syntactic diagnostic file order diverged:\ngot:  %v\nwant: %v", attempt, seen[:min(5, len(seen))], names[:5])
+		}
+	}
+}
+
+func TestMaxConcurrentThinRootBuildsScalesWithMemoryHeadroom(t *testing.T) {
+	cases := []struct {
+		memBudget   int
+		maxPrograms int
+		want        int
+	}{
+		{constrainedProgramMemoryBudget, 2, 1},
+		{defaultProgramMemoryBudget, 4, 2},
+		{standardProgramMemoryBudget, 4, 3},
+		{3100, 4, 4},
+		{maxProgramMemoryBudget, 4, 4},
+		{maxProgramMemoryBudget, 1, 1},
+	}
+	for _, tc := range cases {
+		if got := maxConcurrentThinRootBuilds(tc.memBudget, tc.maxPrograms); got != tc.want {
+			t.Errorf("maxConcurrentThinRootBuilds(%d, %d) = %d, want %d", tc.memBudget, tc.maxPrograms, got, tc.want)
+		}
 	}
 }

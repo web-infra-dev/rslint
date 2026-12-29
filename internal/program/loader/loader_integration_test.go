@@ -5568,10 +5568,10 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 	if err != nil || len(loads) != 3 {
 		t.Fatalf("pure source-only loads=%d (want 3), err=%v", len(loads), err)
 	}
-	if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 16 {
+	if loads[0].TargetCount != 134 || loads[1].TargetCount != 133 || loads[2].TargetCount != 133 {
 		t.Fatalf("unexpected batch sizes: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
 	}
-	if loads[0].RootFileCount != unboundRootBatchSize || loads[1].RootFileCount != unboundRootBatchSize || loads[2].RootFileCount != 16 {
+	if loads[0].RootFileCount != 134 || loads[1].RootFileCount != 133 || loads[2].RootFileCount != 133 {
 		t.Fatalf("unexpected batch RootFileCount: %d, %d, %d", loads[0].RootFileCount, loads[1].RootFileCount, loads[2].RootFileCount)
 	}
 	var streamedTargets []string
@@ -5632,7 +5632,7 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 	if err != nil || len(crossFileLoads) != 3 {
 		t.Fatalf("cross-file unbound streaming loads=%d (want 3), err=%v", len(crossFileLoads), err)
 	}
-	if crossFileLoads[0].TargetCount != unboundRootBatchSize || crossFileLoads[1].TargetCount != unboundRootBatchSize || crossFileLoads[2].TargetCount != 16 {
+	if crossFileLoads[0].TargetCount != 134 || crossFileLoads[1].TargetCount != 133 || crossFileLoads[2].TargetCount != 133 {
 		t.Fatalf("unexpected cross-file batch sizes: %d, %d, %d", crossFileLoads[0].TargetCount, crossFileLoads[1].TargetCount, crossFileLoads[2].TargetCount)
 	}
 	crossBatch0, err := crossFileLoads[0].Load()
@@ -5723,10 +5723,10 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 		Policies: mixedPolicies,
 	}, dir, false)
 	if err != nil || len(mixedCrossFile) != 5 ||
-		mixedCrossFile[2].TargetCount != unboundRootBatchSize ||
-		mixedCrossFile[3].TargetCount != unboundRootBatchSize ||
-		mixedCrossFile[4].TargetCount != 16 {
-		t.Fatalf("mixed cross-file loads=%d (want 5 with 3 streamed unbound batches), err=%v", len(mixedCrossFile), err)
+		mixedCrossFile[2].TargetCount != 134 ||
+		mixedCrossFile[3].TargetCount != 133 ||
+		mixedCrossFile[4].TargetCount != 133 {
+		t.Fatalf("mixed cross-file loads=%d (want 5 with 3 balanced streamed unbound batches), err=%v", len(mixedCrossFile), err)
 	}
 }
 
@@ -5944,21 +5944,21 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			if err != nil || len(loads) != 3 {
 				t.Fatalf("loads=%d (want 3), err=%v", len(loads), err)
 			}
-			if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 1 {
+			if loads[0].TargetCount != 129 || loads[1].TargetCount != 128 || loads[2].TargetCount != 128 {
 				t.Fatalf("unexpected batch target counts: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
 			}
 
 			completedASTs, completedTextBuffers := func() ([]weak.Pointer[ast.SourceFile], []weak.Pointer[byte]) {
-				astRefs := make([]weak.Pointer[ast.SourceFile], 0, unboundRootBatchSize*2)
-				textRefs := make([]weak.Pointer[byte], 0, unboundRootBatchSize*2)
+				astRefs := make([]weak.Pointer[ast.SourceFile], 0, loads[0].TargetCount+loads[1].TargetCount)
+				textRefs := make([]weak.Pointer[byte], 0, loads[0].TargetCount+loads[1].TargetCount)
 				for batchIdx := range 2 {
 					binding, loadErr := loads[batchIdx].Load()
 					if loadErr != nil || len(binding.Programs) != 1 {
 						t.Fatalf("batch %d load: %+v, err=%v", batchIdx, binding, loadErr)
 					}
 					sfs := binding.Programs[0].SourceFiles()
-					if len(sfs) != unboundRootBatchSize {
-						t.Fatalf("batch %d SourceFiles=%d, want %d", batchIdx, len(sfs), unboundRootBatchSize)
+					if len(sfs) != loads[batchIdx].TargetCount {
+						t.Fatalf("batch %d SourceFiles=%d, want %d", batchIdx, len(sfs), loads[batchIdx].TargetCount)
 					}
 					for _, sf := range sfs {
 						text := sf.Text()
@@ -6000,7 +6000,7 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			}
 
 			finalBinding, err := loads[2].Load()
-			if err != nil || len(finalBinding.Programs) != 1 || len(finalBinding.Programs[0].SourceFiles()) != 1 {
+			if err != nil || len(finalBinding.Programs) != 1 || len(finalBinding.Programs[0].SourceFiles()) != loads[2].TargetCount {
 				t.Fatalf("final batch load: %+v, err=%v", finalBinding, err)
 			}
 			runtime.KeepAlive(session)
@@ -6799,8 +6799,8 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Scope:    ActiveOwners,
 	}
 	loads, err := pureSession.PlanLoads(pureReq, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != len(filePaths)-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed unbound batches (192 + %d), got loads=%d err=%v", len(filePaths)-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 98 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed unbound batches (98 + 97), got loads=%d (%d, %d) err=%v", len(loads), loads[0].TargetCount, loads[1].TargetCount, err)
 	}
 	batch0Binding, err := loads[0].Load()
 	if err != nil {
@@ -6854,8 +6854,8 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Policies: mixedPolicies,
 		Scope:    ActiveOwners,
 	}, dir, false)
-	if err != nil || len(mixedLoads) != 4 || mixedLoads[2].TargetCount != unboundRootBatchSize || mixedLoads[3].TargetCount != len(filePaths)-unboundRootBatchSize {
-		t.Fatalf("mixedLoads=%d (want 4 with streamed unbound batches 192 + %d), err=%v", len(mixedLoads), len(filePaths)-unboundRootBatchSize, err)
+	if err != nil || len(mixedLoads) != 4 || mixedLoads[2].TargetCount != 98 || mixedLoads[3].TargetCount != 97 {
+		t.Fatalf("mixedLoads=%d (want 4 with balanced streamed unbound batches 98 + 97), err=%v", len(mixedLoads), err)
 	}
 	unboundBatch0Binding, err := mixedLoads[2].Load()
 	if err != nil {
@@ -6929,6 +6929,9 @@ func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
 }
 
 func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
 	dir := tspath.NormalizePath(t.TempDir())
 	fixtureFiles := map[string]string{
 		"legacy.js": "export const legacy = 1;\n",
@@ -6991,8 +6994,9 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 	if len(set.Programs()) != 2 {
 		t.Fatalf("len(set.Programs()) = %d, want 2", len(set.Programs()))
 	}
-	if got := set.Programs()[0].ConfiguredCheckerCount(); got != 4 {
-		t.Fatalf("a.json ConfiguredCheckerCount = %d, want 4 for 64 bound targets", got)
+	wantA := lintprogram.PlannedCheckerCount(false, 64, len(set.Programs()[0].SourceFiles()), nil)
+	if got := set.Programs()[0].ConfiguredCheckerCount(); got != wantA {
+		t.Fatalf("a.json ConfiguredCheckerCount = %d, want %d for 64 bound targets", got, wantA)
 	}
 	if got := set.Programs()[1].ConfiguredCheckerCount(); got != 1 {
 		t.Fatalf("b.json ConfiguredCheckerCount = %d, want 1 for 2 bound fallback targets (not inflated by 64 a.json targets)", got)
@@ -7320,6 +7324,14 @@ func BenchmarkFrozenFileSystemResolve(b *testing.B) {
 }
 
 func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+	wantLarge := lintprogram.PlannedCheckerCount(false, 64, 64, nil)
+	wantProgCheckers := func(prog *lintprogram.Program, demand int) int {
+		return lintprogram.PlannedCheckerCount(false, demand, len(prog.SourceFiles()), nil)
+	}
+
 	dir := tspath.NormalizePath(t.TempDir())
 	files := map[string]string{
 		// Tiny project (4 roots): should use 1 checker instead of 4.
@@ -7473,8 +7485,8 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 			if loads[0].CheckerCount != 1 {
 				t.Fatalf("skipLint=%v: tiny PlannedCheckerCount = %d, want 1", skipLint, loads[0].CheckerCount)
 			}
-			if loads[1].CheckerCount != 4 {
-				t.Fatalf("skipLint=%v: large PlannedCheckerCount = %d, want 4", skipLint, loads[1].CheckerCount)
+			if loads[1].CheckerCount != wantLarge {
+				t.Fatalf("skipLint=%v: large PlannedCheckerCount = %d, want %d", skipLint, loads[1].CheckerCount, wantLarge)
 			}
 			loadedProgs := make([]*lintprogram.Program, 0, 2)
 			for idx, load := range loads {
@@ -7486,7 +7498,10 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 				if !prog.HasReclaimableCheckerPool() {
 					t.Fatalf("skipLint=%v load[%d]: expected HasReclaimableCheckerPool() == true", skipLint, idx)
 				}
-				wantCheckers := loads[idx].CheckerCount
+				wantCheckers := 1
+				if idx == 1 {
+					wantCheckers = wantProgCheckers(prog, 64)
+				}
 				if got := prog.ConfiguredCheckerCount(); got != wantCheckers {
 					t.Fatalf("skipLint=%v load[%d]: ConfiguredCheckerCount = %d, want %d", skipLint, idx, got, wantCheckers)
 				}
@@ -7534,12 +7549,12 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if got := buildSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
 			t.Fatalf("BuildProjects app ConfiguredCheckerCount = %d, want 1", got)
 		}
-		if got := buildSet.Programs()[1].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want 4", got)
+		if wantLib := wantProgCheckers(buildSet.Programs()[1], 64); buildSet.Programs()[1].ConfiguredCheckerCount() != wantLib {
+			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want %d", buildSet.Programs()[1].ConfiguredCheckerCount(), wantLib)
 		}
 
 		// PlanLoads: RootFileCount keeps the 65-file scheduling estimate, while
-		// CheckerCount and the actual pool stay at 1 checker for app and 4 for lib.
+		// CheckerCount and the actual pool stay at 1 checker for app and right-sized checkers for lib.
 		planSession := NewSession(fsys)
 		loads, err := planSession.PlanLoads(req, dir, false)
 		if err != nil || len(loads) != 2 {
@@ -7551,10 +7566,9 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if loads[0].CheckerCount != 1 {
 			t.Fatalf("PlanLoads app PlannedCheckerCount = %d, want 1", loads[0].CheckerCount)
 		}
-		if loads[1].CheckerCount != 4 {
-			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want 4", loads[1].CheckerCount)
+		if loads[1].CheckerCount != wantLarge {
+			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want %d", loads[1].CheckerCount, wantLarge)
 		}
-		wantCheckers := []int{1, 4}
 		for i, load := range loads {
 			res, loadErr := load.Load()
 			if loadErr != nil || len(res.Programs) != 1 {
@@ -7564,8 +7578,12 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 			if diags := prog.NoEmitDiagnostics(t.Context()); len(diags) != 0 {
 				t.Fatalf("PlanLoads load[%d] unexpected diagnostics: %v", i, diags)
 			}
-			if got := prog.ConfiguredCheckerCount(); got != wantCheckers[i] {
-				t.Fatalf("PlanLoads load[%d] ConfiguredCheckerCount = %d, want %d", i, got, wantCheckers[i])
+			wantCheckers := 1
+			if i == 1 {
+				wantCheckers = wantProgCheckers(prog, 64)
+			}
+			if got := prog.ConfiguredCheckerCount(); got != wantCheckers {
+				t.Fatalf("PlanLoads load[%d] ConfiguredCheckerCount = %d, want %d", i, got, wantCheckers)
 			}
 		}
 	})
@@ -7629,8 +7647,8 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if err != nil || len(largeBinding.Programs) != 1 {
 			t.Fatalf("large LoadCLI: len=%d err=%v", len(largeBinding.Programs), err)
 		}
-		if got := largeBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("large post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		if wantLoaded := wantProgCheckers(largeBinding.Programs[0], 64); largeBinding.Programs[0].ConfiguredCheckerCount() != wantLoaded {
+			t.Fatalf("large post-LoadCLI ConfiguredCheckerCount = %d, want %d", largeBinding.Programs[0].ConfiguredCheckerCount(), wantLoaded)
 		}
 
 		// Thin-root project (1 direct root transitively importing 64 local .ts files):
@@ -7671,15 +7689,16 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if err != nil || thinSet.Len() != 1 {
 			t.Fatalf("thin BuildProjects: len=%d err=%v", thinSet.Len(), err)
 		}
-		if got := thinSet.Programs()[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("thin pre-LoadCLI ConfiguredCheckerCount = %d, want 4 for 65 checked implementation files", got)
+		wantThin := wantProgCheckers(thinSet.Programs()[0], 65)
+		if got := thinSet.Programs()[0].ConfiguredCheckerCount(); got != wantThin {
+			t.Fatalf("thin pre-LoadCLI ConfiguredCheckerCount = %d, want %d for 65 checked implementation files", got, wantThin)
 		}
 		thinBinding, err := thinSession.LoadCLI(thinSet, thinPlan, dir, false)
 		if err != nil || len(thinBinding.Programs) != 1 {
 			t.Fatalf("thin LoadCLI: len=%d err=%v", len(thinBinding.Programs), err)
 		}
-		if got := thinBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		if got := thinBinding.Programs[0].ConfiguredCheckerCount(); got != wantThin {
+			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want %d", got, wantThin)
 		}
 	})
 }

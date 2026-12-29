@@ -11,22 +11,19 @@ import (
 )
 
 const (
-	// Streamed small checker-free batches (such as 192-file unbound source-only
-	// batches) run under maxAdmittedPrograms=4: split each 192-file batch across
-	// up to 4 workers (48 files/worker) while capping per-load shard estimates to
-	// 4 so multiple batches pipeline preparation, projection, and native lint
-	// concurrently across high-core machines.
-	streamedSmallCheckerFreeTargetCap       = 256
-	maxStreamedSmallCheckerFreeShards       = 4
-	minStreamedCheckerFreeFilesPerLintShard = 48
+	// Streamed small checker-free batches (such as balanced unbound source-only
+	// batches) reserve a single parse/load slot upfront so concurrent batches
+	// overlap source reads and AST construction, then claim up to a fair share
+	// of the CPU budget once native lint begins.
+	streamedSmallCheckerFreeTargetCap = 256
 )
 
-func streamedSmallCheckerFreeWorkerCount(fileCount int, budget int) int {
-	if fileCount <= 0 || budget <= 0 {
+func streamedCheckerFreeShardCap(loadCount int, maxPrograms int, budget int) int {
+	if loadCount <= 0 || budget <= 0 {
 		return 0
 	}
-	capWorkers := min(maxStreamedSmallCheckerFreeShards, budget)
-	return max(1, min(capWorkers, fileCount/minStreamedCheckerFreeFilesPerLintShard))
+	activeBatches := max(1, min(loadCount, max(1, maxPrograms)))
+	return max(1, (budget+activeBatches-1)/activeBatches)
 }
 
 // executeObservation owns admission, lifetime and the result boundary for all
@@ -70,6 +67,11 @@ func executeObservation(
 	}
 	sourceReads := make(pluginSourceReadSlots, sourceReadLimit)
 	budget := max(1, runtime.GOMAXPROCS(0))
+	needsScheduling := !plan.SingleThreaded && len(loads) > 1
+	var memBudget, maxPrograms int
+	if needsScheduling {
+		memBudget, maxPrograms = effectiveSchedulingLimits(budget)
+	}
 	estimates := make([]int, len(loads))
 	weights := make([]int, len(loads))
 	thinRoots := make([]bool, len(loads))
@@ -80,11 +82,11 @@ func executeObservation(
 		retainedCheckers[i] = load.CheckerCount
 		if load.CheckerCount > 0 {
 			estimates[i] = load.CheckerCount
-		} else if len(loads) > 1 && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
-			checkerFreeCaps[i] = max(1, streamedSmallCheckerFreeWorkerCount(load.TargetCount, budget))
+		} else if needsScheduling && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
+			checkerFreeCaps[i] = streamedCheckerFreeShardCap(len(loads), maxPrograms, budget)
 			// Reserve only the single loading/parsing slot up front so up to
-			// min(budget, maxAdmittedPrograms) streamed batches overlap source reads
-			// and AST construction; native lint claims any spare worker shards from
+			// min(budget, maxPrograms) streamed batches overlap source reads
+			// and AST construction; native lint claims spare worker shards from
 			// the remaining CPU budget when execution begins.
 			estimates[i] = 1
 		} else {
@@ -97,7 +99,6 @@ func executeObservation(
 			load.CheckerCount,
 		)
 	}
-	needsScheduling := !plan.SingleThreaded && len(loads) > 1
 	var singleUnitAutofixCache *autofixNativeCache
 	if len(loads) == 1 {
 		singleUnitAutofixCache = autofixCache
@@ -231,10 +232,9 @@ func executeObservation(
 		runScheduled := func(i int, reservation *programReservation) {
 			runUnit(i, reservation, nil)
 		}
-		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
 		maxBuilding := 0
 		if prepared == nil {
-			maxBuilding = min(maxPrograms, maxConcurrentProgramBuilds)
+			maxBuilding = maxConcurrentThinRootBuilds(memBudget, maxPrograms)
 		}
 		newProgramAdmissionWithBuildCap(
 			budget,

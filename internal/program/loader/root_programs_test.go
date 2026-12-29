@@ -1098,8 +1098,8 @@ func TestPlanLoadsCrossFileStreamingReclaimsBatchASTsAndMatchesLoadCLI(t *testin
 		Policies: policies,
 		OneShot:  true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != totalFiles-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + %d), got loads=%d err=%v", totalFiles-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 100 || loads[1].TargetCount != 100 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (100 + 100), got loads=%d err=%v", len(loads), err)
 	}
 
 	var streamedCanon []canonicalDiagnostic
@@ -1693,8 +1693,8 @@ func TestPlanLoadsCrossFileDeletedRootResolvesCoherently(t *testing.T) {
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 3 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 3), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 98 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (98 + 97), got loads=%d err=%v", len(loads), err)
 	}
 
 	namedRules := []rule.ConfiguredRule{{
@@ -1783,8 +1783,8 @@ func TestPlanLoadsCrossFileCreatedShadowFilePreservesImportNamedError(t *testing
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 2 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 2), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 97), got loads=%d err=%v", len(loads), err)
 	}
 
 	namedRules := []rule.ConfiguredRule{{
@@ -2092,8 +2092,8 @@ func TestPlanLoadsCrossFileUnicodeAtomicSaveAfterSiblingAlias(t *testing.T) {
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 1 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 1), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 96 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 96), got loads=%d err=%v", len(loads), err)
 	}
 
 	b0, err := loads[0].Load()
@@ -2265,8 +2265,8 @@ func TestPlanLoadsStreamedNonUniverseSharedResolverAndGCReclamation(t *testing.T
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != totalFiles-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + %d), got loads=%d err=%v", totalFiles-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 100 || loads[1].TargetCount != 100 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (100 + 100), got loads=%d err=%v", len(loads), err)
 	}
 
 	var streamedDiags []canonicalDiagnostic
@@ -3115,80 +3115,193 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctAncestorManifests(t *testing.T) 
 		root + "/src/pkg/lower.js":     "export const side = 'lower';\n",
 		root + "/src/pkg/b.ts":         "import '#impl';\n",
 	}
-	names := make([]string, 0, unboundRootBatchSize+1)
-	names = append(names, root+"/src/Pkg/a.ts")
-	for i := range unboundRootBatchSize - 1 {
-		// Sort between src/Pkg/a.ts and src/pkg/b.ts so batch 0 owns Pkg/a.ts
-		// and batch 1 owns pkg/b.ts.
-		p := fmt.Sprintf("%s/src/Pkg/filler_%03d.ts", root, i)
-		virtualFiles[p] = "export {};\n"
-		names = append(names, p)
-	}
-	names = append(names, root+"/src/pkg/b.ts")
-
-	targets := make([]target.File, len(names))
-	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
-	for i, name := range names {
-		tf := target.File{
-			PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
-			ConfigDirectory: root,
-		}
-		targets[i] = tf
-		policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
-	}
-	plan := target.Plan{Files: targets}
-
 	upperPath := root + "/src/Pkg/upper.js"
 	lowerPath := root + "/src/pkg/lower.js"
 
-	for _, reverse := range []bool{false, true} {
-		name := "batch0_then_batch1"
-		if reverse {
-			name = "batch1_then_batch0"
-		}
-		t.Run(name, func(t *testing.T) {
-			baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
-			overlay := hostfs.NewOverlayVFS(baseFS, virtualFiles)
-			session := NewOverlaySession(overlay)
-			loads, err := session.PlanLoads(ProjectBuildRequest{
-				Scope:          ActiveOwners,
-				Targets:        plan,
-				Policies:       policies,
-				OneShot:        true,
-				SingleThreaded: true,
-			}, root, false)
-			if err != nil || len(loads) != 2 {
-				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+	for _, fillerLayout := range []struct {
+		name      string
+		fillerDir string
+	}{
+		// 191 fillers inside src/Pkg alongside src/Pkg/a.ts and src/pkg/b.ts:
+		// balanced batching must isolate conflicting ancestor spellings into
+		// separate batches instead of mixing src/Pkg and src/pkg into one batch.
+		{name: "pkg_fillers", fillerDir: root + "/src/Pkg"},
+		{name: "neutral_fillers", fillerDir: root + "/src/mid"},
+	} {
+		t.Run(fillerLayout.name, func(t *testing.T) {
+			caseFiles := make(map[string]string, len(virtualFiles)+unboundRootBatchSize)
+			for k, v := range virtualFiles {
+				caseFiles[k] = v
 			}
+			names := make([]string, 0, unboundRootBatchSize+1)
+			names = append(names, root+"/src/Pkg/a.ts")
+			for i := range unboundRootBatchSize - 1 {
+				p := fmt.Sprintf("%s/filler_%03d.ts", fillerLayout.fillerDir, i)
+				caseFiles[p] = "export {};\n"
+				names = append(names, p)
+			}
+			names = append(names, root+"/src/pkg/b.ts")
 
-			order := []int{0, 1}
-			if reverse {
-				order = []int{1, 0}
-			}
-			results := make([]LoadResult, 2)
-			for _, idx := range order {
-				res, loadErr := loads[idx].Load()
-				if loadErr != nil || len(res.Programs) != 1 {
-					t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+			targets := make([]target.File, len(names))
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+			for i, name := range names {
+				tf := target.File{
+					PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+					ConfigDirectory: root,
 				}
-				results[idx] = res
+				targets[i] = tf
+				policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
 			}
+			plan := target.Plan{Files: targets}
 
-			checkImport := func(prog *lintprogram.Program, filePath, want string) {
-				t.Helper()
-				sf := prog.GetSourceFile(filePath)
-				if sf == nil || len(sf.Imports()) != 1 {
-					t.Fatalf("missing source file or import for %s", filePath)
+			for _, reverse := range []bool{false, true} {
+				name := "batch0_then_batch1"
+				if reverse {
+					name = "batch1_then_batch0"
 				}
-				res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
-				if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
-					t.Fatalf("%s (#impl) = %+v, want %q", filePath, res, want)
-				}
+				t.Run(name, func(t *testing.T) {
+					baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+					overlay := hostfs.NewOverlayVFS(baseFS, caseFiles)
+					session := NewOverlaySession(overlay)
+					loads, err := session.PlanLoads(ProjectBuildRequest{
+						Scope:          ActiveOwners,
+						Targets:        plan,
+						Policies:       policies,
+						OneShot:        true,
+						SingleThreaded: true,
+					}, root, false)
+					if err != nil || len(loads) != 2 {
+						t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+					}
+
+					order := []int{0, 1}
+					if reverse {
+						order = []int{1, 0}
+					}
+					results := make([]LoadResult, 2)
+					for _, idx := range order {
+						res, loadErr := loads[idx].Load()
+						if loadErr != nil || len(res.Programs) != 1 {
+							t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+						}
+						results[idx] = res
+					}
+
+					checkImport := func(prog *lintprogram.Program, filePath, want string) {
+						t.Helper()
+						sf := prog.GetSourceFile(filePath)
+						if sf == nil || len(sf.Imports()) != 1 {
+							t.Fatalf("missing source file or import for %s", filePath)
+						}
+						res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+						if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
+							t.Fatalf("%s (#impl) = %+v, want %q", filePath, res, want)
+						}
+					}
+					checkImport(results[0].Programs[0], root+"/src/Pkg/a.ts", upperPath)
+					checkImport(results[1].Programs[0], root+"/src/pkg/b.ts", lowerPath)
+				})
 			}
-			checkImport(results[0].Programs[0], root+"/src/Pkg/a.ts", upperPath)
-			checkImport(results[1].Programs[0], root+"/src/pkg/b.ts", lowerPath)
 		})
 	}
+
+	t.Run("contiguous run splitting preserves sorted target and first-error order vs LoadCLI", func(t *testing.T) {
+		caseFiles := make(map[string]string, len(virtualFiles)+unboundRootBatchSize)
+		for k, v := range virtualFiles {
+			caseFiles[k] = v
+		}
+		names := make([]string, 0, unboundRootBatchSize+1)
+		names = append(names, root+"/src/Pkg/a.ts", root+"/src/pkg/b.ts")
+		for i := range unboundRootBatchSize - 1 {
+			p := fmt.Sprintf("%s/src/z/f_%03d.ts", root, i)
+			caseFiles[p] = "export {};\n"
+			names = append(names, p)
+		}
+		targets := make([]target.File, len(names))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+		for i, name := range names {
+			tf := target.File{
+				PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+				ConfigDirectory: root,
+			}
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+		}
+		plan := target.Plan{Files: targets}
+
+		// Target order parity: contiguous run splitting keeps [src/Pkg/a.ts]
+		// and [src/pkg/b.ts, src/z/f_000..190.ts] without moving src/z/ ahead
+		// of src/pkg/b.ts, matching LoadCLI's exact sorted target order.
+		baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+		overlay := hostfs.NewOverlayVFS(baseFS, caseFiles)
+		cliBinding, err := NewOverlaySession(overlay).LoadCLI(ProjectSet{}, plan, root, true)
+		if err != nil {
+			t.Fatalf("LoadCLI: %v", err)
+		}
+		var wantOrder []string
+		for _, progTargets := range cliBinding.TargetsByProgram {
+			wantOrder = append(wantOrder, progTargets...)
+		}
+
+		loads, err := NewOverlaySession(overlay).PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+		var gotOrder []string
+		for idx, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("batch %d Load: %v", idx, loadErr)
+			}
+			for _, progTargets := range res.TargetsByProgram {
+				gotOrder = append(gotOrder, progTargets...)
+			}
+		}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("streamed target order diverged from LoadCLI:\ngot[:4]:  %v\nwant[:4]: %v", gotOrder[:4], wantOrder[:4])
+		}
+
+		// First-error parity: when both src/pkg/b.ts and src/z/f_000.ts are
+		// missing, streamed PlanLoads fails on src/pkg/b.ts first just like LoadCLI.
+		missingFiles := make(map[string]string, len(caseFiles))
+		for k, v := range caseFiles {
+			missingFiles[k] = v
+		}
+		delete(missingFiles, root+"/src/pkg/b.ts")
+		delete(missingFiles, root+"/src/z/f_000.ts")
+		missingOverlay := hostfs.NewOverlayVFS(baseFS, missingFiles)
+
+		_, cliErr := NewOverlaySession(missingOverlay).LoadCLI(ProjectSet{}, plan, root, true)
+		if cliErr == nil || !strings.Contains(cliErr.Error(), root+"/src/pkg/b.ts") {
+			t.Fatalf("LoadCLI err = %v, want error for %s/src/pkg/b.ts", cliErr, root)
+		}
+		missingLoads, err := NewOverlaySession(missingOverlay).PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(missingLoads) != 2 {
+			t.Fatalf("missing PlanLoads: loads=%d err=%v", len(missingLoads), err)
+		}
+		var firstStreamErr error
+		for _, load := range missingLoads {
+			if _, loadErr := load.Load(); loadErr != nil {
+				firstStreamErr = loadErr
+				break
+			}
+		}
+		if firstStreamErr == nil || firstStreamErr.Error() != cliErr.Error() {
+			t.Fatalf("streamed first error = %v, want exact LoadCLI error %v", firstStreamErr, cliErr)
+		}
+	})
 }
 
 func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T) {
@@ -3287,8 +3400,8 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T
 					OneShot:        true,
 					SingleThreaded: true,
 				}, root, false)
-				if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 1 {
-					t.Fatalf("PlanLoads expected 2 streamed batches (192 + 1), got loads=%d err=%v", len(loads), err)
+				if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 96 {
+					t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 96), got loads=%d err=%v", len(loads), err)
 				}
 
 				order := []int{0, 1}
@@ -3600,6 +3713,250 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		resolved := res.Programs[0].GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
 		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != root+"/src/pkg/lower.js" {
 			t.Fatalf("z.ts resolved = %+v, want %q", resolved, root+"/src/pkg/lower.js")
+		}
+	})
+}
+
+func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
+	t.Run("partitionUnboundRootBatches distributes remainders evenly", func(t *testing.T) {
+		const dir = "/balanced-batches"
+		cases := []struct {
+			total int
+			want  []int
+		}{
+			{total: 193, want: []int{97, 96}},
+			{total: 384, want: []int{192, 192}},
+			{total: 385, want: []int{129, 128, 128}},
+			{total: 400, want: []int{134, 133, 133}},
+		}
+		for _, tc := range cases {
+			files := make([]target.File, tc.total)
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, tc.total)
+			for i := range tc.total {
+				p := fmt.Sprintf("%s/f_%04d.ts", dir, i)
+				tf := target.File{
+					PathIdentity:    rslintconfig.PathIdentity{Path: p, CanonicalPath: p},
+					ConfigDirectory: dir,
+				}
+				files[i] = tf
+				policies[tf] = rslintconfig.ProjectPolicy{}
+			}
+			batches, sorted := partitionUnboundRootBatches(files, policies, dir, tspath.CaseSensitive)
+			if len(sorted) != tc.total {
+				t.Fatalf("total=%d: len(sorted)=%d", tc.total, len(sorted))
+			}
+			got := make([]int, len(batches))
+			for i, b := range batches {
+				got[i] = len(b)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("total=%d: batch sizes = %v, want %v", tc.total, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("disk-backed streamed root loads preserve load-time package.json resolution after post-Load manifest edit", func(t *testing.T) {
+		for _, crossFile := range []bool{false, true} {
+			name := "source_only"
+			if crossFile {
+				name = "root_universe"
+			}
+			t.Run(name, func(t *testing.T) {
+				const totalFiles = unboundRootBatchSize + 2
+				dir := tspath.NormalizePath(t.TempDir())
+				diskFiles := make(map[string]string, totalFiles+5)
+				diskFiles["package.json"] = `{"name":"pinned-loader","version":"1.0.0","type":"module"}`
+				diskFiles["node_modules/dep-pkg/package.json"] = `{"name":"dep-pkg","version":"1.0.0","main":"./v1.js"}`
+				diskFiles["node_modules/dep-pkg/v1.js"] = "export const dep = 1;\n"
+				diskFiles["node_modules/dep-pkg/v2.js"] = "export const dep = 2;\n"
+				paths := make([]string, 0, totalFiles)
+				for i := range totalFiles {
+					rel := fmt.Sprintf("src/m_%03d.ts", i)
+					diskFiles[rel] = "import { dep } from 'dep-pkg';\nexport const v = dep;\n"
+					paths = append(paths, tspath.ResolvePath(dir, rel))
+				}
+				writeProgramTestFiles(t, dir, diskFiles)
+
+				fsys := bundled.WrapFS(osvfs.FS())
+				targets := make([]target.File, len(paths))
+				policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+				for i, p := range paths {
+					tf := testLintTarget(fsys, dir, p)
+					targets[i] = tf
+					policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: crossFile}
+				}
+				loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+					Scope:          ActiveOwners,
+					Targets:        target.Plan{Files: targets},
+					Policies:       policies,
+					OneShot:        true,
+					SingleThreaded: true,
+				}, dir, false)
+				if err != nil || len(loads) != 2 {
+					t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+				}
+				res, err := loads[0].Load()
+				if err != nil || len(res.Programs) != 1 {
+					t.Fatalf("batch 0 Load: %v", err)
+				}
+				// Mutate dep-pkg/package.json on disk AFTER Load() returned; the
+				// published Program must keep its load-time v1.js resolution.
+				manifestPath := filepath.Join(filepath.FromSlash(dir), "node_modules", "dep-pkg", "package.json")
+				if err := os.WriteFile(manifestPath, []byte(`{"name":"dep-pkg","version":"1.0.0","main":"./v2.js"}`), 0o600); err != nil {
+					t.Fatalf("mutate dep-pkg/package.json: %v", err)
+				}
+				prog := res.Programs[0]
+				sf := prog.GetSourceFile(paths[0])
+				if sf == nil || len(sf.Imports()) != 1 {
+					t.Fatalf("missing source file or import for %s", paths[0])
+				}
+				resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+				want := fsys.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(dir, "node_modules/dep-pkg/v1.js"))).AsString()
+				if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != want {
+					t.Fatalf("post-Load resolution = %+v, want load-time %q", resolved, want)
+				}
+			})
+		}
+	})
+
+	t.Run("entry-point project with more than 4 direct roots still gets reference-root estimation", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := make(map[string]string, 80)
+		var appFiles, libFiles strings.Builder
+		for i := range 8 {
+			if i > 0 {
+				appFiles.WriteByte(',')
+			}
+			name := fmt.Sprintf("entry_%02d.ts", i)
+			fmt.Fprintf(&appFiles, "%q", name)
+			diskFiles["app/"+name] = fmt.Sprintf("export const e%d = %d;\n", i, i)
+		}
+		for i := range 64 {
+			if i > 0 {
+				libFiles.WriteByte(',')
+			}
+			name := fmt.Sprintf("lib_%02d.ts", i)
+			fmt.Fprintf(&libFiles, "%q", name)
+			diskFiles["lib/"+name] = fmt.Sprintf("export const l%d = %d;\n", i, i)
+		}
+		diskFiles["app/tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true},"files":[%s],"references":[{"path":"../lib"}]}`, appFiles.String())
+		diskFiles["lib/tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"composite":true,"strict":true,"noLib":true},"files":[%s]}`, libFiles.String())
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		cfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{
+				"app/tsconfig.json",
+				"lib/tsconfig.json",
+			}},
+		}}}
+		loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: cfg},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+			OneShot:         true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+		if loads[0].RootFileCount != 8+64 {
+			t.Fatalf("app RootFileCount = %d, want 72 (8 direct + 64 referenced)", loads[0].RootFileCount)
+		}
+	})
+
+	t.Run("RightSizeCheckerPools without OneShot right-sizes targets while gating ShrinkToAnchor", func(t *testing.T) {
+		previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := make(map[string]string, 66)
+		var fileList strings.Builder
+		paths := make([]string, 0, 64)
+		for i := range 64 {
+			if i > 0 {
+				fileList.WriteByte(',')
+			}
+			name := fmt.Sprintf("m_%02d.ts", i)
+			fmt.Fprintf(&fileList, "%q", name)
+			diskFiles[name] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+			paths = append(paths, tspath.ResolvePath(dir, name))
+		}
+		diskFiles["tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true},"files":[%s]}`, fileList.String())
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		decl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}}
+
+		// 1-target build with RightSizeCheckerPools: true, OneShot: false -> 1 checker.
+		oneTarget := testLintTarget(fsys, dir, paths[0])
+		oneSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: []target.File{oneTarget}},
+			Policies:              map[target.File]rslintconfig.ProjectPolicy{oneTarget: {ExplicitProject: decl}},
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || oneSet.Len() != 1 {
+			t.Fatalf("BuildProjects(1 target): len=%d err=%v", oneSet.Len(), err)
+		}
+		if got := oneSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("1-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want 1", got)
+		}
+
+		// 64-target build with RightSizeCheckerPools: true, OneShot: false -> 4 checkers and ShrinkCheckersAfterNative is a no-op.
+		allTargets := make([]target.File, len(paths))
+		allPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for i, p := range paths {
+			tf := testLintTarget(fsys, dir, p)
+			allTargets[i] = tf
+			allPolicies[tf] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+		}
+		allSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: allTargets},
+			Policies:              allPolicies,
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || allSet.Len() != 1 {
+			t.Fatalf("BuildProjects(64 targets): len=%d err=%v", allSet.Len(), err)
+		}
+		prog := allSet.Programs()[0]
+		wantAll := lintprogram.PlannedCheckerCount(false, len(paths), len(paths), nil)
+		if got := prog.ConfiguredCheckerCount(); got != wantAll {
+			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want %d", got, wantAll)
+		}
+		prog.ShrinkCheckersAfterNative(prog.GetSourceFile(paths[0]))
+		if got := prog.ConfiguredCheckerCount(); got != wantAll {
+			t.Fatalf("post-shrink non-OneShot ConfiguredCheckerCount = %d, want %d", got, wantAll)
+		}
+
+		// Explicitly-4-checker tsconfig guarantees multi-checker no-shrink
+		// verification even under constrained GOMEMLIMIT=256MiB.
+		diskFiles["tsconfig.explicit.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true,"checkers":4},"files":[%s]}`, fileList.String())
+		writeProgramTestFiles(t, dir, map[string]string{"tsconfig.explicit.json": diskFiles["tsconfig.explicit.json"]})
+		explicitDecl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.explicit.json"}}
+		explicitPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for _, tf := range allTargets {
+			explicitPolicies[tf] = rslintconfig.ProjectPolicy{ExplicitProject: explicitDecl}
+		}
+		explicitSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: allTargets},
+			Policies:              explicitPolicies,
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || explicitSet.Len() != 1 {
+			t.Fatalf("BuildProjects(explicit checkers=4): len=%d err=%v", explicitSet.Len(), err)
+		}
+		explicitProg := explicitSet.Programs()[0]
+		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("explicit checkers=4 ConfiguredCheckerCount = %d, want 4", got)
+		}
+		explicitProg.ShrinkCheckersAfterNative(explicitProg.GetSourceFile(paths[0]))
+		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("post-shrink non-OneShot explicit checkers=4 ConfiguredCheckerCount = %d, want 4", got)
 		}
 	})
 }

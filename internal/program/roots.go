@@ -243,16 +243,15 @@ func newRootUniverseSnapshotFS(
 			readDir(index)
 		}
 	} else {
-		chunkSize := (len(rawListings) + workerCount - 1) / workerCount
+		var next atomic.Int64
 		work := core.NewWorkGroup(0)
-		for worker := range workerCount {
-			start := worker * chunkSize
-			end := min(start+chunkSize, len(rawListings))
-			if start >= end {
-				continue
-			}
+		for range workerCount {
 			work.Queue(func() {
-				for index := start; index < end; index++ {
+				for {
+					index := int(next.Add(1) - 1)
+					if index >= len(rawListings) {
+						return
+					}
 					readDir(index)
 				}
 			})
@@ -1125,16 +1124,15 @@ func NewRootUniverse(opts RootUniverseOptions) (*RootUniverse, error) {
 			readOne(index)
 		}
 	} else {
-		chunkSize := (len(reads) + workerCount - 1) / workerCount
+		var next atomic.Int64
 		work := core.NewWorkGroup(0)
-		for worker := range workerCount {
-			start := worker * chunkSize
-			end := min(start+chunkSize, len(reads))
-			if start >= end {
-				continue
-			}
+		for range workerCount {
 			work.Queue(func() {
-				for index := start; index < end; index++ {
+				for {
+					index := int(next.Add(1) - 1)
+					if index >= len(reads) {
+						return
+					}
 					readOne(index)
 				}
 			})
@@ -1580,16 +1578,15 @@ func NewFromRoots(opts RootOptions) (*Program, error) {
 			parse(index)
 		}
 	} else {
-		chunkSize := (len(results) + workerCount - 1) / workerCount
+		var next atomic.Int64
 		work := core.NewWorkGroup(0)
-		for worker := range workerCount {
-			start := worker * chunkSize
-			end := min(start+chunkSize, len(results))
-			if start >= end {
-				continue
-			}
+		for range workerCount {
 			work.Queue(func() {
-				for index := start; index < end; index++ {
+				for {
+					index := int(next.Add(1) - 1)
+					if index >= len(results) {
+						return
+					}
 					parse(index)
 				}
 			})

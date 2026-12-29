@@ -213,6 +213,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	}
 	cacheBatchSnapshots := !request.OneShot || projectCount > 0
 	var specIndexByConfigPath map[tspath.PathKey]int
+	var memCache lintprogram.MemoryLimitCache
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
@@ -363,7 +364,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		var plannedCheckers int
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
-		if request.OneShot {
+		if request.usesRightSizedCheckerPools() {
 			demand := len(files)
 			if request.Scope == AllDeclared {
 				// Full-program --type-check / --type-check-only checks the whole
@@ -372,15 +373,16 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				// project roots do not inflate the pool's minimum demand; the
 				// factory counts actual checked files in raw.SourceFiles().
 				demand = max(demand, directRoots)
-				poolFactory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(demand)
+				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.OneShot, &memCache)
 			} else {
-				poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(demand, reclaimableTargetPaths(files))
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.OneShot, &memCache)
 			}
-			plannedCheckers = lintprogram.PlannedCheckerCount(
+			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,
 				demand,
 				rootFileCount,
 				parsed.CompilerOptions(),
+				&memCache,
 			)
 		}
 		var released atomic.Bool
@@ -742,13 +744,118 @@ func partitionUnboundRootBatches(
 	sort.Slice(sorted, func(left, right int) bool {
 		return sorted[left].Path < sorted[right].Path
 	})
-	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
-	batches := make([][]target.File, 0, batchCount)
-	for start := 0; start < len(sorted); start += unboundRootBatchSize {
-		end := min(start+unboundRootBatchSize, len(sorted))
-		batches = append(batches, sorted[start:end:end])
+	// Isolate roots with distinct exact-case spellings of any shared
+	// case-folded ancestor directory into contiguous runs before balanced
+	// batching so a single batch resolver's case-folded package.json cache
+	// never merges conflicting overlay manifests while preserving exact sorted
+	// target and first-error order vs LoadCLI. Normal repos with no
+	// ancestor-case collisions take the single balanced-split fast path unchanged.
+	collisionFreeRuns := splitContiguousCaseCollidingAncestorRuns(sorted, cwd, cs)
+	batches := make([][]target.File, 0, len(collisionFreeRuns))
+	for _, run := range collisionFreeRuns {
+		batchCount := (len(run) + unboundRootBatchSize - 1) / unboundRootBatchSize
+		baseSize := len(run) / batchCount
+		remainder := len(run) % batchCount
+		start := 0
+		for i := range batchCount {
+			size := baseSize
+			if i < remainder {
+				size++
+			}
+			end := start + size
+			batches = append(batches, run[start:end:end])
+			start = end
+		}
 	}
 	return batches, sorted
+}
+
+func splitContiguousCaseCollidingAncestorRuns(
+	sorted []target.File,
+	cwd string,
+	cs tspath.CaseSensitivity,
+) [][]target.File {
+	if cs.IsCaseSensitive() || len(sorted) < 2 {
+		return [][]target.File{sorted}
+	}
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+	}
+	normalizePath := func(path string) string {
+		if cwdDir != "" {
+			return tspath.GetNormalizedAbsolutePath(path, cwdDir)
+		}
+		return tspath.ResolvePath(cwd, path)
+	}
+	seen := make(map[tspath.PathKey]string)
+	var collidingKeys map[tspath.PathKey]struct{}
+	for _, file := range sorted {
+		dir := tspath.GetDirectoryPath(normalizePath(file.Path))
+		for dir != "" {
+			key := hostfs.PathKey(dir, cwd, cs)
+			if prev, exists := seen[key]; exists {
+				if prev != dir {
+					if collidingKeys == nil {
+						collidingKeys = make(map[tspath.PathKey]struct{})
+					}
+					collidingKeys[key] = struct{}{}
+				} else {
+					break
+				}
+			} else {
+				seen[key] = dir
+			}
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == "" || parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if len(collidingKeys) == 0 {
+		return [][]target.File{sorted}
+	}
+	type ancestorConstraint struct {
+		key      tspath.PathKey
+		spelling string
+	}
+	var runs [][]target.File
+	runStart := 0
+	runSpellings := make(map[tspath.PathKey]string, len(collidingKeys))
+	var constraints []ancestorConstraint
+	for i, file := range sorted {
+		constraints = constraints[:0]
+		dir := tspath.GetDirectoryPath(normalizePath(file.Path))
+		for dir != "" {
+			key := hostfs.PathKey(dir, cwd, cs)
+			if _, collides := collidingKeys[key]; collides {
+				constraints = append(constraints, ancestorConstraint{key: key, spelling: dir})
+			}
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == "" || parent == dir {
+				break
+			}
+			dir = parent
+		}
+		conflicts := false
+		for _, c := range constraints {
+			if existing, ok := runSpellings[c.key]; ok && existing != c.spelling {
+				conflicts = true
+				break
+			}
+		}
+		if conflicts {
+			runs = append(runs, sorted[runStart:i:i])
+			runStart = i
+			clear(runSpellings)
+		}
+		for _, c := range constraints {
+			runSpellings[c.key] = c.spelling
+		}
+	}
+	runs = append(runs, sorted[runStart:len(sorted):len(sorted)])
+	return runs
 }
 
 func buildKnownRootPaths(sorted []target.File, cwd string, cs tspath.CaseSensitivity) map[tspath.PathKey]string {
@@ -970,14 +1077,13 @@ func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandL
 }
 
 const (
-	thinRootReferenceThreshold   = 4
 	thinRootMaxDirectRoots       = 32
 	maxPreLoadReferenceRootBoost = 250
 )
 
 // estimatedConfiguredRootCount computes a non-allocating-I/O static lower bound
-// on a thin-root project's source file count for LPT scheduling by summing root
-// files of referenced projects already parsed in slots (capped at
+// on a project's source file count for LPT scheduling by summing root files of
+// referenced projects already parsed in slots (capped at
 // maxPreLoadReferenceRootBoost so shared composite references do not serialize
 // independent subprojects before post-Acquire reconciliation).
 func estimatedConfiguredRootCount(
@@ -988,7 +1094,7 @@ func estimatedConfiguredRootCount(
 	cs tspath.CaseSensitivity,
 ) int {
 	directRoots := len(parsed.FileNames())
-	if directRoots > thinRootReferenceThreshold || len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
+	if len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
 		return directRoots
 	}
 	visited := make([]bool, len(slots))

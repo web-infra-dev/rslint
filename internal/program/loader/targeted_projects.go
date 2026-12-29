@@ -54,11 +54,13 @@ type targetedProjectSlot struct {
 }
 
 type targetedProjectExecution struct {
-	session        *Session
-	plan           projectPlan
-	singleThreaded bool
-	oneShot        bool
-	slots          []targetedProjectSlot
+	session            *Session
+	plan               projectPlan
+	singleThreaded     bool
+	useRightSizedPools bool
+	allowPoolShrink    bool
+	memCache           *lintprogram.MemoryLimitCache
+	slots              []targetedProjectSlot
 }
 
 type targetedProjectBuildQueue struct {
@@ -195,8 +197,8 @@ func (execution *targetedProjectExecution) build(index int) error {
 			return
 		}
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
-		if execution.oneShot {
-			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(0, nil)
+		if execution.useRightSizedPools {
+			poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, execution.allowPoolShrink, execution.memCache)
 		}
 		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
 			execution.singleThreaded,
@@ -443,8 +445,12 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
 
-	oneShot := request.OneShot
-	execution.oneShot = oneShot
+	useRightSizedPools := request.usesRightSizedCheckerPools()
+	execution.useRightSizedPools = useRightSizedPools
+	execution.allowPoolShrink = request.OneShot
+	if useRightSizedPools {
+		execution.memCache = &lintprogram.MemoryLimitCache{}
+	}
 	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {
 		groups = fallback.groups
@@ -544,7 +550,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	}
 
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
-	if oneShot && len(set.programs) > 0 {
+	if useRightSizedPools && len(set.programs) > 0 {
 		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
 	}
 	if fallback == nil && s != nil && s.reuseState != nil &&

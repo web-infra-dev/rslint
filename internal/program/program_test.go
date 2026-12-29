@@ -29,6 +29,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
 func TestOwnedCompilerProgramsShareCacheOnlyWithinBatch(t *testing.T) {
@@ -1556,6 +1557,9 @@ func testParsedCommandLine(opts *core.CompilerOptions, fileNames []string, host 
 }
 
 func TestPlannedCheckerCountRightSizesByDemandAndGraphScale(t *testing.T) {
+	const gib = uint64(1) << 30
+	mem16G := sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}
+
 	explicitThree := 3
 	explicitZero := 0
 	explicitHuge := 999
@@ -1572,21 +1576,164 @@ func TestPlannedCheckerCountRightSizesByDemandAndGraphScale(t *testing.T) {
 		{"explicit-zero-floor", false, 80, 200, &core.CompilerOptions{Checkers: &explicitZero}, 1},
 		{"explicit-clamped-to-256", false, 80, 5000, &core.CompilerOptions{Checkers: &explicitHuge}, 256},
 		{"zero-targets", false, 0, 500, nil, 1},
-		{"up-to-one-grain", false, 16, 8000, nil, 1},
+		{"up-to-one-grain", false, 16, 4000, nil, 1},
 		{"two-checkers", false, 17, 500, nil, 2},
 		{"two-checkers-upper", false, 32, 500, nil, 2},
 		{"three-checkers", false, 33, 500, nil, 3},
 		{"three-checkers-upper", false, 48, 500, nil, 3},
 		{"four-checkers", false, 49, 1200, nil, 4},
 		{"large-graph-single-grain", false, 64, 25000, nil, 1},
-		{"large-graph-two-checkers", false, 65, 25000, nil, 2},
-		{"large-graph-capped-at-two", false, 400, 100000, nil, 2},
 	}
 	for _, tc := range cases {
-		if got := lintprogram.PlannedCheckerCount(tc.singleThreaded, tc.targets, tc.files, tc.opts); got != tc.want {
-			t.Errorf("%s: PlannedCheckerCount = %d, want %d", tc.name, got, tc.want)
+		if got := lintprogram.PlannedCheckerCountForResources(tc.singleThreaded, tc.targets, tc.files, tc.opts, 8, mem16G); got != tc.want {
+			t.Errorf("%s: PlannedCheckerCountForResources = %d, want %d", tc.name, got, tc.want)
 		}
 	}
+
+	// Verify GOMAXPROCS=1 and GOMAXPROCS=2 cap PlannedCheckerCountForResources directly,
+	// and live PlannedCheckerCount respects runtime.GOMAXPROCS(1) regardless of host RAM.
+	if got := lintprogram.PlannedCheckerCountForResources(false, 200, 500, nil, 1, mem16G); got != 1 {
+		t.Errorf("GOMAXPROCS=1: PlannedCheckerCountForResources = %d, want 1", got)
+	}
+	if got := lintprogram.PlannedCheckerCountForResources(false, 200, 500, nil, 2, mem16G); got != 2 {
+		t.Errorf("GOMAXPROCS=2: PlannedCheckerCountForResources = %d, want 2", got)
+	}
+	if got := lintprogram.PlannedCheckerCountForResources(false, 64, 64, nil, 8, sysmem.MemoryLimit{Bytes: 256 << 20, Known: true}); got != 1 {
+		t.Errorf("256MiB: PlannedCheckerCountForResources = %d, want 1", got)
+	}
+	previousGOMAXPROCS := runtime.GOMAXPROCS(1)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	if got := lintprogram.PlannedCheckerCount(false, 200, 500, nil); got != 1 {
+		t.Errorf("live GOMAXPROCS=1: PlannedCheckerCount = %d, want 1", got)
+	}
+}
+
+func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+	ctx := t.Context()
+
+	t.Run("10 giant files scale beyond 1 checker while 1 giant file stays at 1", func(t *testing.T) {
+		const root = "/reclaimable-giant-files"
+		var bigBody strings.Builder
+		for j := range 500 {
+			fmt.Fprintf(&bigBody, "export function fn_%d(x: number): number { return x + %d; }\n", j, j)
+		}
+		bigSrc := bigBody.String()
+		entries := make(map[string]string, 10)
+		names := make([]string, 0, 10)
+		for i := range 10 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("giant_%02d.ts", i))
+			entries[p] = bigSrc
+			names = append(names, p)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		opts := &core.CompilerOptions{Module: core.ModuleKindESNext, NoLib: core.TSTrue}
+
+		cfgAll := testParsedCommandLine(opts, names, host)
+		rawAll, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfgAll, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram(10 giant): %v", err)
+		}
+		progAll := lintprogram.NewFromCompiler(rawAll)
+		if got := progAll.ConfiguredCheckerCount(); got < 2 {
+			t.Fatalf("10 giant files ConfiguredCheckerCount = %d, want >= 2", got)
+		}
+
+		cfgOne := testParsedCommandLine(opts, names, host)
+		rawOne, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfgOne, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(1, names[:1]),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram(1 giant): %v", err)
+		}
+		progOne := lintprogram.NewFromCompiler(rawOne)
+		if got := progOne.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("1 giant file ConfiguredCheckerCount = %d, want 1", got)
+		}
+	})
+
+	t.Run("full-program factory counts external d.ts when skipLibCheck is false", func(t *testing.T) {
+		const root = "/reclaimable-external-dts"
+		entries := make(map[string]string, 66)
+		var imports strings.Builder
+		for i := range 64 {
+			rel := fmt.Sprintf("node_modules/ext-pkg/m_%02d.d.ts", i)
+			entries[tspath.ResolvePath(root, rel)] = fmt.Sprintf("export declare const ext%d: number;\n", i)
+			fmt.Fprintf(&imports, "import { ext%d } from 'ext-pkg/m_%02d';\n", i, i)
+		}
+		entries[tspath.ResolvePath(root, "node_modules/ext-pkg/package.json")] = `{"name":"ext-pkg","version":"1.0.0"}`
+		entryPath := tspath.ResolvePath(root, "index.ts")
+		entries[entryPath] = imports.String() + "export const ok = 1;\n"
+
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		for _, skipLibCheck := range []bool{false, true} {
+			opts := &core.CompilerOptions{
+				Module:           core.ModuleKindESNext,
+				ModuleResolution: core.ModuleResolutionKindBundler,
+				NoLib:            core.TSTrue,
+			}
+			if skipLibCheck {
+				opts.SkipLibCheck = core.TSTrue
+			}
+			cfg := testParsedCommandLine(opts, []string{entryPath}, host)
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false, cfg, host, false,
+				lintprogram.NewFullProgramReclaimableCheckerPoolFactory(1),
+			)
+			if err != nil {
+				t.Fatalf("skipLibCheck=%v CreateProgram: %v", skipLibCheck, err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			got := prog.ConfiguredCheckerCount()
+			if !skipLibCheck && got < 2 {
+				t.Fatalf("skipLibCheck=false ConfiguredCheckerCount = %d, want >= 2 (external .d.ts checked)", got)
+			}
+			if skipLibCheck && got != 1 {
+				t.Fatalf("skipLibCheck=true ConfiguredCheckerCount = %d, want 1", got)
+			}
+		}
+	})
+
+	t.Run("non-reclaimable right-sized pool keeps ShrinkCheckersAfterNative a no-op", func(t *testing.T) {
+		const root = "/right-sized-no-shrink"
+		entries := make(map[string]string, 40)
+		names := make([]string, 0, 40)
+		for i := range 40 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			entries[p] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+			names = append(names, p)
+		}
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+		host := hostfs.CreateCompilerHost(root, fsys)
+		opts := &core.CompilerOptions{Module: core.ModuleKindESNext, NoLib: core.TSTrue}
+		cfg := testParsedCommandLine(opts, names, host)
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewRightSizedCheckerPoolFactory(len(names), names, false),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		if got := prog.ConfiguredCheckerCount(); got != 3 {
+			t.Fatalf("initial ConfiguredCheckerCount = %d, want 3", got)
+		}
+		anchor := prog.GetSourceFile(names[0])
+		_, release := prog.TypeCheckerForFileExclusive(ctx, anchor)
+		release()
+		prog.ShrinkCheckersAfterNative(anchor)
+		if got := prog.ConfiguredCheckerCount(); got != 3 {
+			t.Fatalf("post-ShrinkCheckersAfterNative ConfiguredCheckerCount = %d, want 3 (no-op when allowShrink=false)", got)
+		}
+	})
 }
 
 func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testing.T) {
@@ -1616,10 +1763,12 @@ func TestReclaimableCheckerPoolZeroAllocDeclarationDiagnosticsAndShrink(t *testi
 	targetNames := names[1:]
 
 	buildReclaimable := func(targets int, isolatedDecls bool) *lintprogram.Program {
+		fourCheckers := 4
 		opts := &core.CompilerOptions{
 			Module:      core.ModuleKindESNext,
 			Declaration: core.TSTrue,
 			NoLib:       core.TSTrue,
+			Checkers:    &fourCheckers,
 		}
 		if isolatedDecls {
 			opts.IsolatedDeclarations = core.TSTrue
@@ -1764,7 +1913,8 @@ func TestReclaimableCheckerPoolTargetPartitioningAndBoundedWholeProgramDiagnosti
 
 	t.Run("balances 64 selected targets across all 4 checkers in 256-file program", func(t *testing.T) {
 		targetSlice := names[:selectedTargets]
-		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
+		fourCheckers := 4
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, names, host)
 		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -1923,7 +2073,8 @@ func TestReclaimableCheckerPoolSymlinkTargetsNoCheckAndPathGC(t *testing.T) {
 		cwd := tspath.NormalizePath(tmp)
 		fsys := bundled.WrapFS(osvfs.FS())
 		host := hostfs.CreateCompilerHost(cwd, fsys)
-		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, rootNames, host)
+		fourCheckers := 4
+		cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, rootNames, host)
 		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 			false,
 			cfg,
@@ -4023,6 +4174,10 @@ func TestFirstPartySourceFilesRightSizedCapacityAndNodeModulesParity(t *testing.
 }
 
 func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+
 	const root = "/reclaimable-decl-global-parity"
 	files := make(map[string]string, 66)
 	names := make([]string, 0, 66)

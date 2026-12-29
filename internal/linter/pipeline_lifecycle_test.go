@@ -5140,7 +5140,8 @@ func TestPipelineReclaimablePoolShrinksTypedPluginCheckersAndUnblocksBudget(t *t
 			Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), firstOverlay)
 				host := hostfs.CreateCompilerHost(firstRoot, fsys)
-				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, firstNames, host)
+				fourCheckers := 4
+				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, firstNames, host)
 				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 					false,
 					cfg,
@@ -5352,7 +5353,8 @@ func TestPipelineSingleLoadReclaimablePoolShrinksCheckersBeforeTypedPlugin(t *te
 		Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
 			host := hostfs.CreateCompilerHost(root, fsys)
-			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue}, names, host)
+			fourCheckers := 4
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &fourCheckers}, names, host)
 			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
 				false,
 				cfg,
@@ -5903,10 +5905,12 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 			runCase := func(useFullProgramPool bool) (groups []int, diags []string, linted int, configured int) {
 				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
 				host := hostfs.CreateCompilerHost(root, fsys)
+				fourCheckers := 4
 				opts := &core.CompilerOptions{
-					Strict: core.TSTrue,
-					Module: core.ModuleKindESNext,
-					Target: core.ScriptTargetES2022,
+					Strict:   core.TSTrue,
+					Module:   core.ModuleKindESNext,
+					Target:   core.ScriptTargetES2022,
+					Checkers: &fourCheckers,
 				}
 				if tc.skipLibCheck {
 					opts.SkipLibCheck = core.TSTrue
@@ -6061,11 +6065,13 @@ func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *test
 				}
 				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
 				host := hostfs.CreateCompilerHost(skewRoot, fsys)
+				fourCheckers := 4
 				opts := &core.CompilerOptions{
 					Strict:       core.TSTrue,
 					Module:       core.ModuleKindESNext,
 					Target:       core.ScriptTargetES2022,
 					SkipLibCheck: core.TSTrue,
+					Checkers:     &fourCheckers,
 				}
 				cfg := testLinterParsedCommandLine(opts, roots, host)
 				raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(

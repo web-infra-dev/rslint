@@ -1,6 +1,6 @@
 package linter
 
-import "github.com/web-infra-dev/rslint/internal/linter/sysmem"
+import "github.com/web-infra-dev/rslint/internal/utils/sysmem"
 
 const (
 	gib = uint64(1) << 30
