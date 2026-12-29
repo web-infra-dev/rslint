@@ -247,7 +247,12 @@ var ConsistentThisRule = rule.Rule{
 			}
 		}
 
+		var pendingScopes []*ast.Node
+
 		flush := func() {
+			for _, scopeNode := range pendingScopes {
+				ensureWasAssigned(scopeNode)
+			}
 			ensureWasAssigned(ruleCtx.SourceFile.AsNode())
 			sort.SliceStable(diagnostics, func(i, j int) bool {
 				return diagnostics[i].textRange.Pos() < diagnostics[j].textRange.Pos()
@@ -298,7 +303,11 @@ var ConsistentThisRule = rule.Rule{
 			}
 		}
 		for _, kind := range scopeKinds {
-			listeners[rule.ListenerOnExit(kind)] = func(node *ast.Node) {
+			previous := listeners[kind]
+			listeners[kind] = func(node *ast.Node) {
+				if previous != nil {
+					previous(node)
+				}
 				// A signature with no body is a TSDeclareFunction or a
 				// TSEmptyBodyFunctionExpression upstream — an overload, an
 				// ambient declaration, an abstract method — and neither of
@@ -307,27 +316,14 @@ var ConsistentThisRule = rule.Rule{
 				if node.Body() == nil {
 					return
 				}
-				ensureWasAssigned(node)
+				pendingScopes = append(pendingScopes, node)
 			}
 		}
 
-		// There is no listener that fires once after the whole file has been
-		// walked (rslint never visits the SourceFile node itself), so the
-		// Program-scope check — and the final sort — piggybacks on the exit
-		// of the file's last top-level statement instead, the same technique
-		// consistent-return uses for its own end-of-file pass.
-		statements := ctx.SourceFile.Statements
-		if statements == nil || len(statements.Nodes) == 0 {
-			return listeners
-		}
-		lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-		exitKind := rule.ListenerOnExit(lastTopLevelNode.Kind)
-		previous := listeners[exitKind]
-		listeners[exitKind] = func(node *ast.Node) {
-			if previous != nil {
-				previous(node)
-			}
-			if node == lastTopLevelNode {
+		if ctx.SourceFile.EndOfFileToken == nil {
+			flush()
+		} else {
+			listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
 				flush()
 			}
 		}

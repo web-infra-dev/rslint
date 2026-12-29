@@ -455,8 +455,8 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 			}
 		},
 
-		rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression): func(node *ast.Node) {
-			if !ast.IsAssignmentExpression(node.Parent, true) {
+		ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			if !ast.IsAssignmentExpression(node.Parent, true) || !utils.IsInAssignmentPattern(node) {
 				return
 			}
 

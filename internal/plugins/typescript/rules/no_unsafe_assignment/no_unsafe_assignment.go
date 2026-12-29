@@ -1053,7 +1053,10 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			},
 
 			// object pattern props are checked via assignments
-			rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression): func(node *ast.Node) {
+			ast.KindObjectLiteralExpression: func(node *ast.Node) {
+				if utils.IsInAssignmentPattern(node) {
+					return
+				}
 				checkedContextForMethods := false
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
@@ -1100,9 +1103,9 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				}
 			},
 
-			rule.ListenerOnNotAllowPattern(ast.KindSpreadElement): func(node *ast.Node) {
+			ast.KindSpreadElement: func(node *ast.Node) {
 				parent := node.Parent
-				if parent == nil || parent.Kind != ast.KindArrayLiteralExpression {
+				if parent == nil || parent.Kind != ast.KindArrayLiteralExpression || utils.IsInAssignmentPattern(node) {
 					return
 				}
 

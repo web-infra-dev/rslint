@@ -2411,13 +2411,14 @@ func newRule() rule.Rule {
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if ctx.SourceFile == nil {
-				return rule.RuleListeners{}
+				return nil
 			}
 			opts := parseOptionsForContext(ctx, options)
 			reporter := &diagnosticReporter{ctx: ctx}
-			inlineGlobals := ctx.Globals.InlineDeclarations()
+			var inlineGlobals []rule.InlineGlobal
 			var globalRefsByName map[string][]*ast.Node
 			if opts.Vars != "local" {
+				inlineGlobals = ctx.Globals.InlineDeclarations()
 				for _, inlineGlobal := range inlineGlobals {
 					if !inlineGlobal.Access.IsDeclared() || len(inlineGlobal.NameRanges) == 0 {
 						continue
@@ -2766,8 +2767,8 @@ func newRule() rule.Rule {
 				},
 			}
 
-			ensureCollected(ctx.SourceFile.AsNode())
-			if opts.Vars != "local" {
+			if len(globalRefsByName) > 0 {
+				ensureCollected(ctx.SourceFile.AsNode())
 				for _, inlineGlobal := range inlineGlobals {
 					if !inlineGlobal.Access.IsDeclared() || len(inlineGlobal.NameRanges) == 0 {
 						continue
@@ -2782,15 +2783,11 @@ func newRule() rule.Rule {
 				}
 			}
 
-			statements := ctx.SourceFile.Statements
-			if statements == nil || len(statements.Nodes) == 0 {
+			if ctx.SourceFile.EndOfFileToken == nil {
 				reporter.flush(ac)
 			} else {
-				lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-				listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
-					if node == lastTopLevelNode {
-						reporter.flush(ac)
-					}
+				listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
+					reporter.flush(ac)
 				}
 			}
 

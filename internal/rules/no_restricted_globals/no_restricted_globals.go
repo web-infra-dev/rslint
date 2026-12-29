@@ -169,14 +169,12 @@ func sourceMayUseRestrictedGlobal(
 // (e.g. window, self, globalThis). It is allocated only when checkGlobalObject
 // is enabled and at least one configured global object is declared in the file.
 type globalObjectTracker struct {
-	sourceFile           *ast.SourceFile
-	globalObjects        map[string]int
-	globalObjectNames    []string
-	stateBuf             [4]sourceBindingState
-	depthBuf             [4]int
-	bindingStates        []sourceBindingState
-	namedExprShadowDepth []int
-	localsChecked        bool
+	sourceFile        *ast.SourceFile
+	globalObjects     map[string]int
+	globalObjectNames []string
+	stateBuf          [4]sourceBindingState
+	bindingStates     []sourceBindingState
+	localsChecked     bool
 }
 
 func newGlobalObjectTracker(
@@ -192,33 +190,26 @@ func newGlobalObjectTracker(
 	n := len(cfg.globalObjectNames)
 	if n <= len(tracker.stateBuf) {
 		tracker.bindingStates = tracker.stateBuf[:n]
-		tracker.namedExprShadowDepth = tracker.depthBuf[:n]
 	} else {
 		tracker.bindingStates = make([]sourceBindingState, n)
-		tracker.namedExprShadowDepth = make([]int, n)
 	}
 	copy(tracker.bindingStates, initialStates)
 	return tracker
 }
 
-func (t *globalObjectTracker) enterNamedExpr(node *ast.Node) {
-	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
-		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
-			t.namedExprShadowDepth[idx]++
+func hasEnclosingNamedExpr(node *ast.Node, name string) bool {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindFunctionExpression || cur.Kind == ast.KindClassExpression {
+			if exprName := cur.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier && exprName.AsIdentifier().Text == name {
+				return true
+			}
 		}
 	}
-}
-
-func (t *globalObjectTracker) exitNamedExpr(node *ast.Node) {
-	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
-		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
-			t.namedExprShadowDepth[idx]--
-		}
-	}
+	return false
 }
 
 func (t *globalObjectTracker) isUnshadowed(node *ast.Node, name string, idx int) bool {
-	if t.namedExprShadowDepth[idx] > 0 {
+	if hasEnclosingNamedExpr(node, name) {
 		return !utils.IsShadowed(node, name)
 	}
 	if !t.localsChecked {
@@ -253,11 +244,7 @@ func buildListeners(
 		tracker = newGlobalObjectTracker(ctx.SourceFile, cfg, initialStates)
 	}
 
-	listenerCap := 1
-	if tracker != nil {
-		listenerCap = 5
-	}
-	listeners := make(rule.RuleListeners, listenerCap)
+	listeners := make(rule.RuleListeners, 1)
 	listeners[ast.KindIdentifier] = func(node *ast.Node) {
 		name := node.AsIdentifier().Text
 		entry, restricted := cfg.restrictedGlobals[name]
@@ -290,15 +277,6 @@ func buildListeners(
 		}
 	}
 
-	if tracker != nil {
-		enterNamedExpr := tracker.enterNamedExpr
-		exitNamedExpr := tracker.exitNamedExpr
-		listeners[ast.KindFunctionExpression] = enterNamedExpr
-		listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitNamedExpr
-		listeners[ast.KindClassExpression] = enterNamedExpr
-		listeners[rule.ListenerOnExit(ast.KindClassExpression)] = exitNamedExpr
-	}
-
 	return listeners
 }
 
@@ -323,7 +301,7 @@ var NoRestrictedGlobalsRule = rule.Rule{
 				bindingStates = make([]sourceBindingState, len(cfg.globalObjectNames))
 			}
 			for idx, name := range cfg.globalObjectNames {
-				if ctx.Globals.Access(name).IsDeclared() {
+				if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
 					activeGlobalObjectCount++
 				} else {
 					bindingStates[idx] = sourceBindingUndeclared
@@ -342,8 +320,8 @@ var NoRestrictedGlobalsRule = rule.Rule{
 // computeLocalsBindings walks the binder's LocalsContainer chain once for all
 // active global objects to mark which ones have no local value binding
 // anywhere in sourceFile. Named FunctionExpression/ClassExpression bindings
-// are tracked separately by the rule's own enter/exit listeners, avoiding any
-// extra full-file AST walk.
+// are checked along the parent chain on demand in isUnshadowed, avoiding any
+// extra full-file AST walk or exit listeners.
 func computeLocalsBindings(
 	sourceFile *ast.SourceFile,
 	globalObjectNames []string,

@@ -165,6 +165,73 @@ func IsBindingPatternInAssignment(node *ast.Node) bool {
 	return false
 }
 
+// isAssignmentPatternBinary reports whether expr is a plain `=` assignment
+// whose left operand (unwrapping parentheses and TS assertion/non-null
+// wrappers) is a left-hand-side expression, matching internal/linter's
+// allowPattern transition.
+func isAssignmentPatternBinary(expr *ast.BinaryExpression) bool {
+	if expr == nil || expr.OperatorToken == nil || expr.OperatorToken.Kind != ast.KindEqualsToken {
+		return false
+	}
+	left := expr.Left
+	for left != nil {
+		switch left.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression,
+			ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression:
+			left = left.Expression()
+		default:
+			return ast.IsLeftHandSideExpression(left)
+		}
+	}
+	return false
+}
+
+// IsInAssignmentPattern reports whether node sits in an assignment-pattern
+// context, matching internal/linter's patternVisitor / allowPattern semantics
+// across destructuring targets, default-value assignments, non-declaration
+// for-in/for-of initializers, and parenthesized or TypeScript assertion /
+// non-null wrappers.
+func IsInAssignmentPattern(node *ast.Node) bool {
+	for cur := node; cur != nil; {
+		parent := cur.Parent
+		if parent == nil {
+			return false
+		}
+		switch parent.Kind {
+		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
+			cur = parent
+		case ast.KindSpreadElement, ast.KindSpreadAssignment,
+			ast.KindParenthesizedExpression, ast.KindNonNullExpression,
+			ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression:
+			if parent.Expression() != cur {
+				return false
+			}
+			cur = parent
+		case ast.KindPropertyAssignment:
+			pa := parent.AsPropertyAssignment()
+			if pa == nil || pa.Initializer != cur {
+				return false
+			}
+			cur = parent
+		case ast.KindShorthandPropertyAssignment:
+			spa := parent.AsShorthandPropertyAssignment()
+			if spa == nil || spa.Name() != cur {
+				return false
+			}
+			cur = parent
+		case ast.KindBinaryExpression:
+			bin := parent.AsBinaryExpression()
+			return bin != nil && bin.Left == cur && isAssignmentPatternBinary(bin)
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			stmt := parent.AsForInOrOfStatement()
+			return stmt != nil && stmt.Initializer == cur && cur.Kind != ast.KindVariableDeclarationList
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // IsInDestructuringAssignment checks if a node is part of a destructuring assignment pattern.
 // Walks up from the node strictly through assignment-pattern edges (nested
 // array/object literals, property/spread/default targets, parentheses, and

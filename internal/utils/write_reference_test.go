@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
 func TestIsWriteReferenceThroughSatisfiesExpression(t *testing.T) {
@@ -160,5 +161,284 @@ func TestReferenceIndexShorthandDestructuringNoDuplicates(t *testing.T) {
 	}
 	if decSeen[0] == decSeen[1] || decSeen[0].Pos() >= decSeen[1].Pos() {
 		t.Fatalf("ForEachReferenceByName(\"target\") on decorated shorthand was duplicated or out of order: %v", decSeen)
+	}
+}
+
+func TestIsInAssignmentPattern(t *testing.T) {
+	if IsInAssignmentPattern(nil) {
+		t.Fatal("IsInAssignmentPattern(nil) = true, want false")
+	}
+
+	type expectation struct {
+		ident string
+		want  bool
+	}
+	tests := []struct {
+		name       string
+		fileName   string
+		scriptKind core.ScriptKind
+		code       string
+		checks     []expectation
+	}{
+		{
+			name:       "plain assignment and compound assignment",
+			fileName:   "/plain.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+lhsTarget = rhsValue;
+compoundTarget += compoundRhs;
+(a + b) = nonLhsRhs;
+`,
+			checks: []expectation{
+				{"lhsTarget", true},
+				{"rhsValue", false},
+				{"compoundTarget", false},
+				{"compoundRhs", false},
+				{"a", false},
+				{"b", false},
+				{"nonLhsRhs", false},
+			},
+		},
+		{
+			name:       "destructured object keys, values, shorthand defaults, and spreads",
+			fileName:   "/destructure.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+({
+  plainKey: plainVal,
+  [computedKey]: computedVal,
+  shortTarget,
+  shortWithDefault = defaultExpr,
+  nested: [{ innerTarget } = { fallbackKey: fallbackVal }, ...arrRest],
+  ...objRest
+} = sourceObj);
+const exprObj = { exprKey: exprVal, ...exprSpread };
+const exprArr = [...exprArrSpread];
+fn(...callSpread);
+`,
+			checks: []expectation{
+				{"plainKey", false},
+				{"plainVal", true},
+				{"computedKey", false},
+				{"computedVal", true},
+				{"shortTarget", true},
+				{"shortWithDefault", true},
+				{"defaultExpr", false},
+				{"nested", false},
+				{"innerTarget", true},
+				{"fallbackKey", false},
+				{"fallbackVal", false},
+				{"arrRest", true},
+				{"objRest", true},
+				{"sourceObj", false},
+				{"exprKey", false},
+				{"exprVal", false},
+				{"exprSpread", false},
+				{"exprArrSpread", false},
+				{"callSpread", false},
+			},
+		},
+		{
+			name:       "parenthesized and TypeScript assertion wrappers preserve pattern on expression only",
+			fileName:   "/wrappers.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+(({ parenTarget }) = src1);
+({ nonNullTarget }! = src2);
+[{ asTarget } as AsType] = src3;
+[{ satTarget } satisfies SatType] = src4;
+[<AssertionType>{ taTarget }] = src5;
+({ k: (({ deepTarget } as DeepType)!) } = src6);
+[({ defTarget } as DefType) = { defFallback: 1 }] = src7;
+`,
+			checks: []expectation{
+				{"parenTarget", true},
+				{"nonNullTarget", true},
+				{"asTarget", true},
+				{"AsType", false},
+				{"satTarget", true},
+				{"SatType", false},
+				{"AssertionType", false},
+				{"taTarget", true},
+				{"deepTarget", true},
+				{"DeepType", false},
+				{"defTarget", true},
+				{"DefType", false},
+				{"defFallback", false},
+			},
+		},
+		{
+			name:       "for-in and for-of initializers vs declarations",
+			fileName:   "/loops.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+for ([...forOfArr] of forOfSrc) {}
+for ({ forOfKey: forOfVal, [forOfCompKey]: forOfCompVal } of forOfSrc2) {}
+for (forInIdent in forInSrc) {}
+for (({ forInParen }) in forInSrc2) {}
+for (const { declProp } of declSrc) {}
+for (let [declElem] in declSrc2) {}
+`,
+			checks: []expectation{
+				{"forOfArr", true},
+				{"forOfSrc", false},
+				{"forOfKey", false},
+				{"forOfVal", true},
+				{"forOfCompKey", false},
+				{"forOfCompVal", true},
+				{"forInIdent", true},
+				{"forInSrc", false},
+				{"forInParen", true},
+				{"declProp", false},
+				{"declSrc", false},
+				{"declElem", false},
+			},
+		},
+		{
+			name:       "wrapped member expressions drop back out of pattern context",
+			fileName:   "/member.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+for ((obj[{ loopKey: loopVal }]) of loopSrc) {}
+({ a: obj[({ propKey: propVal })] } = propSrc);
+((obj[{ assignKey: assignVal }])! = assignSrc);
+`,
+			checks: []expectation{
+				{"obj", false},
+				{"loopKey", false},
+				{"loopVal", false},
+				{"propKey", false},
+				{"propVal", false},
+				{"assignKey", false},
+				{"assignVal", false},
+			},
+		},
+		{
+			name:       "JS JSDoc type and satisfies cast wrappers",
+			fileName:   "/jsdoc.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+(/** @type {any} */ ({ jsdocAssign }) = src1);
+for (/** @type {any} */ ({ jsdocLoop }) of src2) {}
+({ jsdocDefault = /** @satisfies {any} */ ({ jsdocFallback: 1 }) } = src3);
+`,
+			checks: []expectation{
+				{"jsdocAssign", true},
+				{"jsdocLoop", true},
+				{"jsdocDefault", true},
+				{"jsdocFallback", false},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+
+			found := make(map[string]*ast.Node, len(tc.checks))
+			VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+				if node.Kind == ast.KindIdentifier {
+					text := node.AsIdentifier().Text
+					if _, exists := found[text]; !exists {
+						found[text] = node
+					}
+				}
+				return true
+			})
+
+			for _, check := range tc.checks {
+				node := found[check.ident]
+				if node == nil {
+					t.Fatalf("identifier %q not found in AST", check.ident)
+				}
+				if got := IsInAssignmentPattern(node); got != check.want {
+					t.Errorf("IsInAssignmentPattern(%s) = %v, want %v", check.ident, got, check.want)
+				}
+			}
+		})
+	}
+
+	// Verify container/property/spread nodes directly as well.
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/containers.ts",
+		PathKey:  "/containers.ts",
+	}, `
+({ a: x, ...restObj } = src1);
+const exprObj = { a: x, ...spreadObj };
+[y, ...restArr] = src2;
+const exprArr = [y, ...spreadArr];
+({ [({ keyObj: 1 })]: val } = src3);
+for (const x of [loopExprArr]) {}
+`, core.ScriptKindTS)
+
+	var (
+		objInPattern, objNotPattern       int
+		arrInPattern, arrNotPattern       int
+		propInPattern, propNotPattern     int
+		spreadArrInPat, spreadArrNotPat   int
+		spreadObjInPat, spreadObjNotPat   int
+		varDeclListInPat                  int
+	)
+	VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		inPat := IsInAssignmentPattern(node)
+		switch node.Kind {
+		case ast.KindObjectLiteralExpression:
+			if inPat {
+				objInPattern++
+			} else {
+				objNotPattern++
+			}
+		case ast.KindArrayLiteralExpression:
+			if inPat {
+				arrInPattern++
+			} else {
+				arrNotPattern++
+			}
+		case ast.KindPropertyAssignment:
+			if inPat {
+				propInPattern++
+			} else {
+				propNotPattern++
+			}
+		case ast.KindSpreadElement:
+			if inPat {
+				spreadArrInPat++
+			} else {
+				spreadArrNotPat++
+			}
+		case ast.KindSpreadAssignment:
+			if inPat {
+				spreadObjInPat++
+			} else {
+				spreadObjNotPat++
+			}
+		case ast.KindVariableDeclarationList:
+			if inPat {
+				varDeclListInPat++
+			}
+		}
+		return true
+	})
+
+	if objInPattern != 2 || objNotPattern != 2 {
+		t.Errorf("ObjectLiteralExpression = (%d in, %d out), want (2, 2)", objInPattern, objNotPattern)
+	}
+	if arrInPattern != 1 || arrNotPattern != 2 {
+		t.Errorf("ArrayLiteralExpression = (%d in, %d out), want (1, 2)", arrInPattern, arrNotPattern)
+	}
+	if propInPattern != 2 || propNotPattern != 2 {
+		t.Errorf("PropertyAssignment = (%d in, %d out), want (2, 2)", propInPattern, propNotPattern)
+	}
+	if spreadArrInPat != 1 || spreadArrNotPat != 1 {
+		t.Errorf("SpreadElement = (%d in, %d out), want (1, 1)", spreadArrInPat, spreadArrNotPat)
+	}
+	if spreadObjInPat != 1 || spreadObjNotPat != 1 {
+		t.Errorf("SpreadAssignment = (%d in, %d out), want (1, 1)", spreadObjInPat, spreadObjNotPat)
+	}
+	if varDeclListInPat != 0 {
+		t.Errorf("VariableDeclarationList in pattern = %d, want 0", varDeclListInPat)
 	}
 }

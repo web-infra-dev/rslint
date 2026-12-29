@@ -1235,7 +1235,12 @@ var PreferNullishCoalescingRule = rule.CreateRule(rule.Rule{
 		caches := &evalCaches{shadows: &shadowLookup{ctx: ctx}}
 		pending := &pendingReports{}
 		listeners := rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindBinaryExpression): func(node *ast.Node) {
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				pending.flush()
+			},
+		}
+		if ctx.SourceFile == nil || strings.Contains(ctx.SourceFile.Text(), "||") {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				bin := node.AsBinaryExpression()
 				op := bin.OperatorToken.Kind
 				if !isLogicalOrLikeOperator(op) {
@@ -1246,10 +1251,7 @@ var PreferNullishCoalescingRule = rule.CreateRule(rule.Rule{
 				} else {
 					reportPreferNullishOverOr(ctx, &opts, caches, pending, node, "assignment", "=")
 				}
-			},
-			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				pending.flush()
-			},
+			}
 		}
 		if !opts.ignoreTernaryTests {
 			listeners[ast.KindConditionalExpression] = func(node *ast.Node) {

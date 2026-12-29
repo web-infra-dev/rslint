@@ -615,8 +615,11 @@ var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, rawOpts []any) rule.RuleListeners {
-		if ctx.TypeChecker == nil {
-			return rule.RuleListeners{}
+		if ctx.TypeChecker == nil ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") ||
+			(ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 &&
+				!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "private")) {
+			return nil
 		}
 
 		opts := parseOptions(rawOpts)

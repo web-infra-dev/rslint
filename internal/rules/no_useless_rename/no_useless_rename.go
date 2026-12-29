@@ -177,8 +177,9 @@ func (s *noUselessRenameState) checkBindingElement(node *ast.Node) {
 	s.report(node, node, keyName, "Destructuring assignment", bindingName, true)
 }
 
-// checkAssignmentProperty is registered only for object properties traversed
-// as assignment patterns, so ordinary object literals never enter this path.
+// checkAssignmentProperty checks object properties that sit in assignment
+// patterns; ordinary object literals are filtered out lazily only when the key
+// and value names match.
 func (s *noUselessRenameState) checkAssignmentProperty(node *ast.Node) {
 	property := node.AsPropertyAssignment()
 	nameNode := property.Name()
@@ -206,6 +207,9 @@ func (s *noUselessRenameState) checkAssignmentProperty(node *ast.Node) {
 	targetIdentifier = ast.SkipParentheses(targetIdentifier)
 	if targetIdentifier == nil || targetIdentifier.Kind != ast.KindIdentifier ||
 		keyName != targetIdentifier.AsIdentifier().Text {
+		return
+	}
+	if !utils.IsInAssignmentPattern(node) {
 		return
 	}
 
@@ -244,7 +248,7 @@ var NoUselessRenameRule = rule.Rule{
 		}
 		if !opts.ignoreDestructuring {
 			listeners[ast.KindBindingElement] = state.checkBindingElement
-			listeners[rule.ListenerOnAllowPattern(ast.KindPropertyAssignment)] = state.checkAssignmentProperty
+			listeners[ast.KindPropertyAssignment] = state.checkAssignmentProperty
 		}
 		return listeners
 	},

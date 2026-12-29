@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // NoUnnecessaryQualifierRule ports @typescript-eslint/no-unnecessary-qualifier.
@@ -33,6 +34,11 @@ var NoUnnecessaryQualifierRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	sf := ctx.SourceFile
+	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveAnyIdentifier(sf, "enum", "namespace", "module", "global") {
+		return nil
+	}
+
 	// namespacesInScope tracks the enum / namespace declaration nodes whose
 	// bodies enclose the current traversal point. The qualifier check
 	// resolves a symbol and verifies one of its declarations is on this
@@ -43,8 +49,6 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// otherwise also report; the cursor blocks that, then resets on the
 	// outer node's exit so sibling chains still get visited.
 	var currentFailedNamespaceExpression *ast.Node
-
-	sf := ctx.SourceFile
 
 	tryGetAliasedSymbol := func(symbol *ast.Symbol) *ast.Symbol {
 		if symbol == nil || symbol.Flags()&ast.SymbolFlagsAlias == 0 {
