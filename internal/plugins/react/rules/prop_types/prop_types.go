@@ -23,10 +23,10 @@ type options struct {
 	skipUndeclared           bool
 }
 type propType struct {
-	children                           map[string]propType
-	union                              []propType
-	unionSource                        *ast.Node
-	any, open, invalid, shared, sealed bool
+	children                   map[string]propType
+	union                      []propType
+	unionSource                *ast.Node
+	any, open, invalid, shared bool
 }
 type use struct {
 	node  *ast.Node
@@ -436,38 +436,6 @@ func typeDeclarationScope(n *ast.Node) *ast.Node {
 	return nil
 }
 
-func addDeclaredPropRightToLeft(dst map[string]propType, name string, value propType) {
-	existing, ok := dst[name]
-	if !ok {
-		dst[name] = value
-		return
-	}
-	if existing.children == nil || existing.sealed {
-		// A higher-precedence non-shape prop (or a non-shape separator) already
-		// shadows any lower-precedence declaration for this key.
-		return
-	}
-	if value.children == nil {
-		// A lower-precedence non-shape prop prevents anything further left from
-		// merging into this higher-precedence shape, matching left-to-right replacement.
-		existing.sealed = true
-		dst[name] = existing
-		return
-	}
-	// Both declarations are shapes: merge lower-precedence children beneath
-	// higher-precedence ones (first-write-wins), copying on write if shared.
-	target := existing.children
-	if existing.shared {
-		target = maps.Clone(existing.children)
-		existing.children = target
-		existing.shared = false
-		dst[name] = existing
-	}
-	for childName, childVal := range value.children {
-		addDeclaredPropRightToLeft(target, childName, childVal)
-	}
-}
-
 func collectDeclaredTypeMembers(members *ast.TypeElementList, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, target map[string]propType) {
 	if members == nil {
 		return
@@ -483,17 +451,17 @@ func collectDeclaredTypeMembers(members *ast.TypeElementList, aliases map[string
 			if property != nil {
 				if name := reactutil.StaticPropertyName(property.Name()); name != "" {
 					if property.Type != nil {
-						addDeclaredPropRightToLeft(target, name, propTypeFromType(property.Type.AsNode(), aliases, aliasesBySymbol))
+						target[name] = propTypeFromType(property.Type.AsNode(), aliases, aliasesBySymbol)
 					} else {
 						// TypeScript permits a property signature without an annotation.
 						// It is still a declared prop, but its nested shape is unknown.
-						addDeclaredPropRightToLeft(target, name, propType{open: true})
+						target[name] = propType{open: true}
 					}
 				}
 			}
 		case ast.KindMethodSignature:
 			if name := reactutil.StaticPropertyName(member.AsMethodSignatureDeclaration().Name()); name != "" {
-				addDeclaredPropRightToLeft(target, name, propType{open: true})
+				target[name] = propType{open: true}
 			}
 		}
 	}
@@ -530,8 +498,14 @@ func collectReturnTypeObjectDeclaration(object *ast.Node, aliases map[string][]*
 			}
 		}
 	}
+	// Upstream replaces ReturnType keys by last-wins order while explicit
+	// TypeScript property signatures take precedence over ReturnType shapes.
+	// Keeping the first write during right-to-left traversal preserves both
+	// without recursively merging or cloning nested shape maps.
 	for name, val := range props {
-		addDeclaredPropRightToLeft(target, name, val)
+		if _, exists := target[name]; !exists {
+			target[name] = val
+		}
 	}
 	return true, minCycle
 }
@@ -677,7 +651,7 @@ func collectDeclaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesByS
 			return node.Symbol()
 		}); propsType != nil {
 			prevChildren, hadChildren := target["children"]
-			addDeclaredPropRightToLeft(target, "children", propType{open: true})
+			target["children"] = propType{open: true}
 			childOK, childCycle := collectDeclaredType(propsType, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
 			if !childOK {
 				if hadChildren {

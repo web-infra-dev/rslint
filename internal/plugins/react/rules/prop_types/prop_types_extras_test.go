@@ -252,6 +252,15 @@ func TestPropTypesIntersectionChainCOWAndSelfInitializer(t *testing.T) {
 		fmt.Fprintf(&nestedAssigns, "A.propTypes.user.k%d = PropTypes.string;\n", i)
 	}
 
+	const returnTypeDiamondDepth = 12
+	var returnTypeDiamond strings.Builder
+	returnTypeDiamond.WriteString("const s0 = PropTypes.shape({ leaf: PropTypes.string });\n")
+	for i := 1; i <= returnTypeDiamondDepth; i++ {
+		fmt.Fprintf(&returnTypeDiamond, "const s%d = PropTypes.shape({ left: s%d, right: s%d });\n", i, i-1, i-1)
+	}
+	fmt.Fprintf(&returnTypeDiamond, "const makeA = () => ({ user: s%d });\nconst makeB = () => ({ user: s%d });\n", returnTypeDiamondDepth, returnTypeDiamondDepth)
+	returnTypeDiamond.WriteString("type P = ReturnType<typeof makeA> & ReturnType<typeof makeB>;\n")
+
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PropTypesRule,
 		[]rule_tester.ValidTestCase{
 			// 256-type intersection chain resolves in O(N) time and memory.
@@ -259,13 +268,27 @@ func TestPropTypesIntersectionChainCOWAndSelfInitializer(t *testing.T) {
 				Code: intersectionChain.String() + fmt.Sprintf("function C(props: P%d) { return <div>{props.k1}{props.k%d}</div>; }", chainLen, chainLen),
 				Tsx:  true,
 			},
-			// Adjacent ReturnType shapes merge both child keys in right-to-left traversal.
+			// Explicit TypeScript property signature takes precedence over intersected ReturnType shapes.
 			{
 				Code: `const makeA = () => ({ user: PropTypes.shape({ a: PropTypes.string }) });
 const makeB = () => ({ user: PropTypes.shape({ b: PropTypes.string }) });
-type P = ReturnType<typeof makeA> & ReturnType<typeof makeB>;
+type P = ReturnType<typeof makeA> & { user: string } & ReturnType<typeof makeB>;
 function C(props: P) { return <div>{props.user.a}{props.user.b}</div>; }`,
 				Tsx: true,
+			},
+			// Grouped intersection with explicit TypeScript property signature still overrides ReturnType shapes.
+			{
+				Code: `const makeA = () => ({ user: PropTypes.shape({ a: PropTypes.string }) });
+const makeB = () => ({ user: PropTypes.shape({ b: PropTypes.string }) });
+type Right = { user: object } & ReturnType<typeof makeB>;
+type P = ReturnType<typeof makeA> & Right;
+function C(props: P) { return <div>{props.user.a}{props.user.b}</div>; }`,
+				Tsx: true,
+			},
+			// Intersecting two ReturnType factories sharing a depth-12 diamond shape does O(1) key replacement without cloning.
+			{
+				Code: returnTypeDiamond.String() + `function C(props: P) { return <div>{props.user.left.right}</div>; }`,
+				Tsx:  true,
 			},
 			// 256 nested assignments on an inline shape run in O(1) per assignment without repeated cloning.
 			{
@@ -290,14 +313,20 @@ C.propTypes = { entry: PropTypes.shape({ label: labelType }) };`,
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}},
 			},
-			// A non-shape separator between two ReturnType shapes prevents merging the earlier shape's children.
+			// Intersected ReturnType shapes replace by key (last ReturnType wins, matching upstream).
 			{
 				Code: `const makeA = () => ({ user: PropTypes.shape({ a: PropTypes.string }) });
 const makeB = () => ({ user: PropTypes.shape({ b: PropTypes.string }) });
-type P = ReturnType<typeof makeA> & { user: string } & ReturnType<typeof makeB>;
+type P = ReturnType<typeof makeA> & ReturnType<typeof makeB>;
 function C(props: P) { return <div>{props.user.a}{props.user.b}</div>; }`,
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.a' is missing in props validation`}},
+			},
+			// Depth-12 shared diamond shape across intersected ReturnType factories still reports missing keys.
+			{
+				Code:   returnTypeDiamond.String() + `function C(props: P) { return <div>{props.user.missing}</div>; }`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.missing' is missing in props validation`}},
 			},
 			// Shared cached shape copies on first nested write only while keeping sibling components isolated.
 			{
