@@ -356,8 +356,8 @@ function fnBodyOnly(a: string): string { return a; }
 			t.Fatalf("first-lookup name=%q: got (%v, %q), want (%v, %q)", name, gotDep, gotReason, wantDep, wantReason)
 		}
 	}
-	if !state.hasFirstLookup || state.indexed {
-		t.Fatalf("expected first distinct lookup key to stream without building file index (hasFirstLookup=%v, indexed=%v)", state.hasFirstLookup, state.indexed)
+	if !state.indexed {
+		t.Fatal("expected first non-empty lookup to build single-pass file index")
 	}
 
 	for _, kind := range kinds {
@@ -370,20 +370,7 @@ function fnBodyOnly(a: string): string { return a; }
 				for argCount := 0; argCount <= maxArgs; argCount++ {
 					wantDep, wantReason := referenceSourceLookup(tc, sf, kind, name, argCount, matchArgCount, false)
 
-					// Verify zero-slice first-lookup streaming path on a fresh state.
-					freshState := newSourceDeprecationState(tc, sf)
-					streamDep, streamReason := freshState.lookup(kind, name, argCount, matchArgCount)
-					if streamDep != wantDep || streamReason != wantReason {
-						t.Fatalf(
-							"stream kind=%d name=%q argCount=%d matchArg=%v: got (%v, %q), want (%v, %q)",
-							kind, name, argCount, matchArgCount, streamDep, streamReason, wantDep, wantReason,
-						)
-					}
-					if freshState.indexed {
-						t.Fatalf("expected single lookup on freshState not to build index for kind=%d name=%q", kind, name)
-					}
-
-					// Verify indexed multi-lookup path and cache hit path on shared state.
+					// Verify indexed lookup path and cache hit path on shared state.
 					gotDep, gotReason := state.lookup(kind, name, argCount, matchArgCount)
 					if gotDep != wantDep || gotReason != wantReason {
 						t.Fatalf(
@@ -479,7 +466,8 @@ export const keys = Object.keys(catalog);
 	}
 
 	// When the file mentions "@deprecated" in non-JSDoc text (e.g. a string literal),
-	// the second lookup builds the index, yet still leaves all negative caches nil.
+	// the first lookup builds the single-pass index once, yet still leaves all
+	// negative caches nil.
 	codeWithMention := code + "export const note = '@deprecated';\n"
 	virtualFilesWithMention := map[string]string{
 		tspath.ResolvePath(rootDir.Dir, "main.ts"): codeWithMention,
@@ -498,17 +486,17 @@ export const keys = Object.keys(catalog);
 	if !stateMention.hasDeprecatedText {
 		t.Fatal("expected file containing '@deprecated' literal to pass pre-check")
 	}
-	if dep, reason := stateMention.lookup(sourceDeprecationVariable, "JSON", 0, false); dep || reason != "" {
-		t.Fatalf("unexpected JSON deprecation: (%v, %q)", dep, reason)
+	if stateMention.mayHaveSourceDeprecation("JSON") {
+		t.Fatal("unexpected JSON deprecation candidate")
 	}
-	if stateMention.indexed || stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil {
-		t.Fatal("expected first lookup not to build index")
+	if !stateMention.indexed || stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil || stateMention.deprecatedDecls != nil {
+		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil after indexing")
 	}
 	if dep, reason := stateMention.lookup(sourceDeprecationVariable, "Object", 0, false); dep || reason != "" {
 		t.Fatalf("unexpected Object deprecation: (%v, %q)", dep, reason)
 	}
-	if !stateMention.indexed || stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil || stateMention.deprecatedDecls != nil {
-		t.Fatal("expected file without @deprecated tags to leave declsByName, sourceDeprecationCache, and deprecatedDecls nil after indexing")
+	if stateMention.declsByName != nil || stateMention.sourceDeprecationCache != nil || stateMention.deprecatedDecls != nil {
+		t.Fatal("expected subsequent lookup on empty index to keep all negative caches nil")
 	}
 }
 
@@ -3666,6 +3654,7 @@ class CleanBox<T> {
   get(): T { return this.v; }
 }
 interface Shape {
+  /** Non-deprecated doc to exercise aliasDep caching on mapped symbols. */
   prop: number;
 }
 declare const partialShape: Partial<Shape>;
@@ -3759,4 +3748,230 @@ void el;
 	}
 	_, stillPresent := noDeprecatedCheckerCaches.Load(weakTC)
 	t.Fatalf("checker cache leaked after GC: weakTC.Value()=%v, mapEntryPresent=%v", weakTC.Value() != nil, stillPresent)
+}
+
+func TestNoDeprecatedHotPathOptimizations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("undocumented-local-symbols-do-not-pollute-aliasDep-cache", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+function helper(a: number, b: number): number {
+  const sum = a + b;
+  return sum;
+}
+interface Plain {
+  x: number;
+  y: number;
+}
+const item: Plain = { x: 1, y: 2 };
+const result = helper(item.x, item.y);
+void result;
+`
+		rootDir := fixtures.GetRootDir()
+		virtualFiles := map[string]string{
+			tspath.ResolvePath(rootDir.Dir, "main.ts"): code,
+		}
+		fs := hostfs.NewOverlayVFS(cachedvfs.From(rootDir.FS), virtualFiles)
+		host := hostfs.CreateCompilerHost(rootDir.Dir, fs)
+		compilerProgram, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", host)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		sf := compilerProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(rootDir.Dir, "main.ts")))
+		if sf == nil {
+			t.Fatal("failed to resolve main.ts")
+		}
+		var capturedTC *checker.Checker
+		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
+		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+			Programs:         programs,
+			TargetsByProgram: [][]string{{sf.FileName().AsString()}},
+			SingleThreaded:   true,
+			GetRulesForFile: func(_ *ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     "no-deprecated",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						capturedTC = ctx.TypeChecker
+						return NoDeprecatedRule.Run(ctx, nil)
+					},
+				}}
+			},
+		})
+		if err != nil {
+			t.Fatalf("PrepareLintPlan: %v", err)
+		}
+		diagCount := 0
+		if _, err := linter.RunLinter(linter.RunLinterOptions{
+			SingleThreaded: true,
+			LintPlan:       lintPlan,
+			Consumer: rule.DiagnosticConsumer{
+				Report: func(rule.RuleDiagnostic) { diagCount++ },
+			},
+		}); err != nil {
+			t.Fatalf("RunLinter: %v", err)
+		}
+		if diagCount != 0 {
+			t.Fatalf("expected 0 diagnostics, got %d", diagCount)
+		}
+		cache := getNoDeprecatedCheckerCache(capturedTC)
+		if len(cache.aliasDep) != 0 {
+			t.Fatalf("expected 0 aliasDep entries for undocumented local symbols, got %d", len(cache.aliasDep))
+		}
+	})
+
+	t.Run("deprecated-comment-with-zero-deprecated-declarations", func(t *testing.T) {
+		t.Parallel()
+		const code = `
+// Note: mentions @deprecated in a plain comment, but declares nothing deprecated.
+interface Data {
+  alpha: number;
+  beta: string;
+}
+declare const data: Data;
+declare const dict: Record<string, string>;
+function compute(x: number): number { return x * 2; }
+const a = compute(data.alpha);
+const b = data['beta'];
+const c = dict.alpha;
+const d = dict['beta'];
+void [a, b, c, d];
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"main.ts": code,
+		}, "main.ts", nil)
+		if len(diagnostics) != 0 {
+			t.Fatalf("expected 0 diagnostics, got %d: %#v", len(diagnostics), diagnostics)
+		}
+	})
+
+	t.Run("o1-isInsideImport-preserves-import-and-non-import-semantics", func(t *testing.T) {
+		t.Parallel()
+		const depCode = `
+/** @deprecated Use NewDefault. */
+export default function OldDefault(): void {}
+/** @deprecated Use newNamed. */
+export const oldNamed = 1;
+/** @deprecated Use NewType. */
+export type OldType = { a: number };
+export namespace Ns {
+  /** @deprecated Use Ns.newVal. */
+  export const oldVal = 2;
+}
+`
+		const mainCode = `
+import OldDefault, { oldNamed, oldNamed as renamedOld } from './dep';
+import * as depNs from './dep';
+import type { OldType } from './dep';
+import { Ns } from './dep' with { type: 'json' };
+import legacyAlias = Ns.oldVal;
+
+/** @deprecated Use nextPath. */
+const oldPath = './dep';
+export async function load() {
+  return import(oldPath);
+}
+export function useAll(v: OldType) {
+  OldDefault();
+  return [oldNamed, renamedOld, depNs.oldNamed, legacyAlias, v];
+}
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"dep.ts":  depCode,
+			"main.ts": mainCode,
+		}, "main.ts", nil)
+
+		// ImportDeclaration bindings must NOT be reported; usages outside
+		// ImportDeclaration (including ImportEqualsDeclaration `Ns.oldVal`,
+		// dynamic `import(oldPath)`, type reference `OldType`, calls, reads,
+		// and references to `legacyAlias`) must all report.
+		wantCounts := map[string]int{
+			"oldVal":      1,
+			"oldPath":     1,
+			"OldType":     1,
+			"OldDefault":  1,
+			"oldNamed":    2, // oldNamed + depNs.oldNamed
+			"renamedOld":  1,
+			"legacyAlias": 1,
+		}
+		gotCounts := map[string]int{}
+		for _, d := range diagnostics {
+			lineStart := strings.LastIndex(mainCode[:d.Range.Pos()], "\n") + 1
+			lineEndRel := strings.Index(mainCode[d.Range.Pos():], "\n")
+			lineEnd := len(mainCode)
+			if lineEndRel >= 0 {
+				lineEnd = d.Range.Pos() + lineEndRel
+			}
+			line := strings.TrimSpace(mainCode[lineStart:lineEnd])
+			if strings.HasPrefix(line, "import ") && !strings.Contains(line, "=") {
+				t.Errorf("unexpected diagnostic inside ImportDeclaration line %q: %#v", line, d.Message)
+			}
+			gotCounts[mainCode[d.Range.Pos():d.Range.End()]]++
+		}
+		totalWant := 0
+		for _, c := range wantCounts {
+			totalWant += c
+		}
+		if len(diagnostics) != totalWant {
+			t.Fatalf("expected %d diagnostics, got %d: counts=%#v diagnostics=%#v", totalWant, len(diagnostics), gotCounts, diagnostics)
+		}
+		for name, want := range wantCounts {
+			if gotCounts[name] != want {
+				t.Errorf("target %q count = %d, want %d (all=%#v)", name, gotCounts[name], want, gotCounts)
+			}
+		}
+	})
+
+	t.Run("direct-call-fast-path-handles-clean-overloaded-merged-and-named-fn-expr", func(t *testing.T) {
+		t.Parallel()
+		const globalsDts = `
+declare function ambientClean(x: number): number;
+declare function ambientOverloaded(x: number): void;
+/** @deprecated Pass a number instead. */
+declare function ambientOverloaded(x: string): void;
+`
+		const mainCode = `
+export function exportedClean(x: number): number { return x + 1; }
+function localClean(x: number): number { return x + 2; }
+
+function mergedFn(x: number): void { void x; }
+namespace mergedFn {
+  export const tag = 1;
+}
+
+/** @deprecated Pass number. */
+function localOverloaded(x: string): void;
+function localOverloaded(x: number): void;
+function localOverloaded(_x: string | number): void {}
+
+const rec = /** @deprecated Recursive fn expr. */ function deprecatedExpr(n: number): number {
+  return n > 0 ? deprecatedExpr(n - 1) : 0;
+};
+
+const a = exportedClean(localClean(ambientClean(1)));
+mergedFn(1);
+ambientOverloaded(1);
+ambientOverloaded('old');
+localOverloaded(1);
+localOverloaded('old');
+void [a, rec];
+`
+		diagnostics := runNoDeprecatedDiagnosticsForFiles(t, map[string]string{
+			"globals.d.ts": globalsDts,
+			"main.ts":      mainCode,
+		}, "main.ts", nil)
+
+		gotCounts := map[string]int{}
+		for _, d := range diagnostics {
+			gotCounts[mainCode[d.Range.Pos():d.Range.End()]]++
+		}
+		if len(diagnostics) != 3 ||
+			gotCounts["deprecatedExpr"] != 1 ||
+			gotCounts["ambientOverloaded"] != 1 ||
+			gotCounts["localOverloaded"] != 1 {
+			t.Fatalf("expected 3 diagnostics (deprecatedExpr, ambientOverloaded('old'), localOverloaded('old')), got %d: counts=%#v diagnostics=%#v",
+				len(diagnostics), gotCounts, diagnostics)
+		}
+	})
 }
