@@ -11,18 +11,18 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{
     atomic::{AtomicU32, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, OnceLock, RwLock,
 };
 
 use crate::NativeResult;
 
 // Native addon statics are shared by Node's worker isolates. An Arc pins both
 // the immutable batch contents and their mapping across revocation and shutdown.
-static READERS: OnceLock<Mutex<HashMap<u32, Arc<Lease>>>> = OnceLock::new();
+static READERS: OnceLock<RwLock<HashMap<u32, Arc<Lease>>>> = OnceLock::new();
 static NEXT_LEASE: AtomicU32 = AtomicU32::new(1);
 
-fn readers() -> &'static Mutex<HashMap<u32, Arc<Lease>>> {
-    READERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn readers() -> &'static RwLock<HashMap<u32, Arc<Lease>>> {
+    READERS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn invalid() -> Error {
@@ -284,20 +284,23 @@ impl MemoryArena {
         self.slots
             .try_reserve(batches.len())
             .map_err(|_| invalid())?;
-        let mut registry = readers().lock().map_err(|_| invalid())?;
-        registry.try_reserve(1).map_err(|_| invalid())?;
-        // Never wrap and accidentally validate a capability from an old session.
-        let id = NEXT_LEASE
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .map_err(|_| invalid())?;
-        registry.insert(
-            id,
-            Arc::new(Lease {
-                mapping: Arc::clone(mapping),
-                regions,
-                length: length as usize,
-            }),
-        );
+        let id = {
+            let mut registry = readers().write().map_err(|_| invalid())?;
+            registry.try_reserve(1).map_err(|_| invalid())?;
+            // Never wrap and accidentally validate a capability from an old session.
+            let id = NEXT_LEASE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map_err(|_| invalid())?;
+            registry.insert(
+                id,
+                Arc::new(Lease {
+                    mapping: Arc::clone(mapping),
+                    regions,
+                    length: length as usize,
+                }),
+            );
+            id
+        };
         for batch in batches {
             let entry = self.slots.entry(batch.slot).or_default();
             entry.generation = batch.generation;
@@ -314,11 +317,12 @@ impl MemoryArena {
         if lease == 0 || !self.slots.values().any(|slot| slot.lease == lease) {
             return false;
         }
-        let mut registry = readers().lock().unwrap_or_else(|error| error.into_inner());
-        let reader = self
-            .revoked
-            .remove(&lease)
-            .or_else(|| registry.remove(&lease));
+        let reader = self.revoked.remove(&lease).or_else(|| {
+            readers()
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&lease)
+        });
         let Some(reader) = reader else {
             return false;
         };
@@ -334,9 +338,13 @@ impl MemoryArena {
 
     #[napi]
     pub fn close(&mut self) {
-        let mut registry = readers().lock().unwrap_or_else(|error| error.into_inner());
-        for slot in self.slots.values() {
-            registry.remove(&slot.lease);
+        if self.slots.values().any(|slot| slot.lease != 0) {
+            let mut registry = readers().write().unwrap_or_else(|error| error.into_inner());
+            for slot in self.slots.values() {
+                if slot.lease != 0 {
+                    registry.remove(&slot.lease);
+                }
+            }
         }
         self.slots.clear();
         self.revoked.clear();
@@ -378,7 +386,7 @@ pub struct SharedBytes {
 
 fn acquire(bytes: &SharedBytes) -> Result<Arc<Lease>> {
     readers()
-        .lock()
+        .read()
         .map_err(|_| invalid())?
         .get(&bytes.lease)
         .cloned()
@@ -592,7 +600,7 @@ mod tests {
         assert!(read(id, u32::MAX, u32::MAX).is_err());
         assert!(arena.release(id));
         assert!(!arena.release(id));
-        assert!(!readers().lock().unwrap().contains_key(&id));
+        assert!(!readers().read().unwrap().contains_key(&id));
         assert!(arena.register(vec![batch(0, 1, 8)]).is_err());
         arena.mapping.as_ref().unwrap().publish_for_test(0, 2);
         let next = arena.register(vec![batch(0, 2, 8)]).unwrap();
@@ -610,7 +618,7 @@ mod tests {
         assert_ne!(one, two);
         assert!(!first.release(two));
         first.close();
-        assert!(!readers().lock().unwrap().contains_key(&one));
+        assert!(!readers().read().unwrap().contains_key(&one));
         assert!(second.release(two));
     }
 
@@ -826,5 +834,61 @@ mod tests {
         assert!(read(old, 0, 1).is_err());
         assert_eq!(read(current, 0, 7).unwrap(), b"datanew"); // cspell:ignore datanew
         assert!(arena.release(current));
+    }
+
+    #[test]
+    fn concurrent_reader_lookups_and_independent_mutations() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let mut arena = configured_arena();
+        let mapping = arena.mapping.as_ref().unwrap();
+        let payload_a: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..512).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        mapping.write_for_test(0, 1, &payload_a);
+        mapping.write_for_test(1, 1, &payload_b);
+        let pinned_lease = arena
+            .register(vec![
+                batch(0, 1, payload_a.len() as u32),
+                batch(1, 1, payload_b.len() as u32),
+            ])
+            .unwrap();
+        let mut expected = Vec::with_capacity(payload_a.len() + payload_b.len());
+        expected.extend_from_slice(&payload_a);
+        expected.extend_from_slice(&payload_b);
+        let expected = Arc::new(expected);
+
+        let reader_threads = 8;
+        let iterations = 250;
+        let start = Arc::new(Barrier::new(reader_threads + 1));
+
+        let mut handles = Vec::with_capacity(reader_threads);
+        for _ in 0..reader_threads {
+            let start = Arc::clone(&start);
+            let expected = Arc::clone(&expected);
+            handles.push(thread::spawn(move || {
+                start.wait();
+                for _ in 0..iterations {
+                    let bytes = read(pinned_lease, 0, expected.len() as u32).unwrap();
+                    assert_eq!(bytes, *expected);
+                }
+            }));
+        }
+
+        // Concurrently mutate READERS on an independent slot while readers take shared locks.
+        start.wait();
+        for generation in 1..=64u32 {
+            let mapping = arena.mapping.as_ref().unwrap();
+            mapping.write_for_test(2, generation, b"ephemeral");
+            let temp = arena.register(vec![batch(2, generation, 9)]).unwrap();
+            assert_eq!(read(temp, 0, 9).unwrap(), b"ephemeral");
+            assert!(arena.release(temp));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(arena.release(pinned_lease));
+        assert!(!readers().read().unwrap().contains_key(&pinned_lease));
     }
 }

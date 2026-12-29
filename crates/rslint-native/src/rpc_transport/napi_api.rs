@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ptr;
 use std::sync::{
     atomic::{AtomicI32, AtomicU32, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, OnceLock, RwLock,
 };
 
 use super::channel::RpcChannelInner;
@@ -18,11 +18,11 @@ use super::protocol::{
 };
 use crate::NativeResult;
 
-static CHANNELS: OnceLock<Mutex<HashMap<u32, Arc<RpcChannelInner>>>> = OnceLock::new();
+static CHANNELS: OnceLock<RwLock<HashMap<u32, Arc<RpcChannelInner>>>> = OnceLock::new();
 static NEXT_CHANNEL_ID: AtomicU32 = AtomicU32::new(1);
 
-fn channels() -> &'static Mutex<HashMap<u32, Arc<RpcChannelInner>>> {
-    CHANNELS.get_or_init(|| Mutex::new(HashMap::new()))
+fn channels() -> &'static RwLock<HashMap<u32, Arc<RpcChannelInner>>> {
+    CHANNELS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 fn invalid() -> Error {
@@ -88,7 +88,7 @@ impl RpcChannel {
         let descriptor = mapping.descriptor(inherited_fd, inherited_doorbell_fd);
         let inner = Arc::new(RpcChannelInner::new(mapping));
 
-        let mut reg = channels().lock().map_err(|_| invalid())?;
+        let mut reg = channels().write().map_err(|_| invalid())?;
         reg.try_reserve(1).map_err(|_| invalid())?;
         let id = NEXT_CHANNEL_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -108,7 +108,7 @@ impl RpcChannel {
     #[napi]
     pub fn close(&mut self) {
         if let Some(id) = self.channel_id.take() {
-            let mut reg = channels().lock().unwrap_or_else(|e| e.into_inner());
+            let mut reg = channels().write().unwrap_or_else(|e| e.into_inner());
             reg.remove(&id);
         }
         if let Some(inner) = self.inner.take() {
@@ -124,8 +124,8 @@ impl Drop for RpcChannel {
     }
 }
 
-fn lookup_channel(channel_id: u32) -> Option<Arc<RpcChannelInner>> {
-    channels().lock().ok()?.get(&channel_id).cloned()
+pub(super) fn lookup_channel(channel_id: u32) -> Option<Arc<RpcChannelInner>> {
+    channels().read().ok()?.get(&channel_id).cloned()
 }
 
 #[napi]

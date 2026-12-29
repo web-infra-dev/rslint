@@ -442,16 +442,12 @@ impl RpcChannelInner {
                         self.abandon_slot(slot_idx, req_seq);
                         return Ok((JS_STATUS_FALLBACK, None));
                     }
-                    let start = buf.len();
-                    buf.resize(start + resp_len, 0);
-                    // SAFETY: state == RESP_CHUNK grants exclusive read of payload[0..resp_len].
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            self.slot_payload_ptr(slot_idx),
-                            buf.as_mut_ptr().add(start),
-                            resp_len,
-                        );
-                    }
+                    // SAFETY: state == RESP_CHUNK grants exclusive read of payload[0..resp_len],
+                    // and `try_reserve_exact(expected_total)` already reserved capacity for all chunks.
+                    let chunk = unsafe {
+                        std::slice::from_raw_parts(self.slot_payload_ptr(slot_idx), resp_len)
+                    };
+                    buf.extend_from_slice(chunk);
                     state_word.store(STATE_CHUNK_ACK, Ordering::SeqCst);
                     // Always ring doorbell on chunk ACK (rare >64 KiB path) to wake chunk writer immediately.
                     self.mapping.ring_node_to_go();
@@ -524,19 +520,14 @@ impl RpcChannelInner {
             is_cancelled,
             |prefix, tail_ptr, tail_len| {
                 let prefix_len = prefix.map_or(0, <[u8]>::len);
-                let mut out = vec![0u8; prefix_len + tail_len];
+                let mut out = Vec::with_capacity(prefix_len + tail_len);
                 if let Some(p) = prefix {
-                    out[..prefix_len].copy_from_slice(p);
+                    out.extend_from_slice(p);
                 }
                 if tail_len > 0 {
                     // SAFETY: state == RESP_READY grants exclusive read of tail_ptr[0..tail_len].
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            tail_ptr,
-                            out.as_mut_ptr().add(prefix_len),
-                            tail_len,
-                        );
-                    }
+                    let tail = unsafe { std::slice::from_raw_parts(tail_ptr, tail_len) };
+                    out.extend_from_slice(tail);
                 }
                 Ok(out)
             },
