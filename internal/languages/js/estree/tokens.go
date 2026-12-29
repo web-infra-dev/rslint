@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
@@ -93,10 +94,13 @@ func scanTokensAndCommentsInto(
 ) ([]projectedToken, []projectedComment) {
 	// Projection order can differ from source order. Stable sorting preserves
 	// the last recorded cover at a repeated position, like index assignment.
-	slices.SortStableFunc(covers, func(a, b tokenCover) int {
-		return int(a.start) - int(b.start)
-	})
+	if len(covers) > 1 {
+		slices.SortStableFunc(covers, func(a, b tokenCover) int {
+			return int(a.start) - int(b.start)
+		})
+	}
 	coverIndex := 0
+	isJSX := file.LanguageVariant == core.LanguageVariantJSX
 	scan.SetText(file.Text())
 	scan.SetLanguageVariant(file.LanguageVariant)
 	scan.SetSkipTrivia(false)
@@ -111,15 +115,23 @@ func scanTokensAndCommentsInto(
 	}
 	scanned := 0
 	for kind := scan.Scan(); kind != ast.KindEndOfFile; kind = scan.Scan() {
-		if uint64(len(tokens))*9+uint64(len(comments))*12+18 > uint64(budget) {
-			panic(errors.New("ESTree token columns do not fit frame encoding"))
-		}
 		if scanned&1023 == 0 {
 			if err := ctx.Err(); err != nil {
 				panic(err)
 			}
 		}
 		scanned++
+		// Whitespace and newlines never emit tokens or comments unless covered
+		// by a JSXText span (which starts at node.Pos() including leading
+		// whitespace/newlines). Skip them before cover lookup and UTF-16 mapping.
+		if kind == ast.KindWhitespaceTrivia || kind == ast.KindNewLineTrivia {
+			if !isJSX || coverIndex >= len(covers) || uint32(scan.TokenStart()) < covers[coverIndex].start {
+				continue
+			}
+		}
+		if uint64(len(tokens))*9+uint64(len(comments))*12+18 > uint64(budget) {
+			panic(errors.New("ESTree token columns do not fit frame encoding"))
+		}
 		start := scan.TokenStart()
 		end := scan.TokenEnd()
 		for coverIndex < len(covers) && covers[coverIndex].start <= uint32(start) {
@@ -140,19 +152,19 @@ func scanTokensAndCommentsInto(
 			end = coverEnd
 			scan.ResetTokenState(end)
 		}
-		utf16Start := offsets.At(start)
-		utf16End := offsets.At(end)
 		if kind == ast.KindSingleLineCommentTrivia || kind == ast.KindMultiLineCommentTrivia {
 			commentKind := uint32(0)
 			if kind == ast.KindMultiLineCommentTrivia {
 				commentKind = 1
 			}
-			comments = append(comments, projectedComment{kind: commentKind, start: utf16Start, end: utf16End})
+			comments = append(comments, projectedComment{kind: commentKind, start: offsets.At(start), end: offsets.At(end)})
 			continue
 		}
 		if kind >= ast.KindFirstTriviaToken && kind <= ast.KindLastTriviaToken {
 			continue
 		}
+		utf16Start := offsets.At(start)
+		utf16End := offsets.At(end)
 		if kind == ast.KindLessThanSlashToken && end == start+2 {
 			tokens = append(tokens,
 				projectedToken{typeCode: tokenPunctuator, start: utf16Start, end: offsets.At(start + 1)},
@@ -212,6 +224,20 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 		cover.end = uint32(start + 1)
 		cover.typeCode = tokenPunctuator
 	case ast.KindIdentifier:
+		if !jsxName {
+			// Ordinary non-JSX identifiers are already classified identically by
+			// the plain scanner; only keep covers for lowercase keywords that the
+			// scanner would otherwise classify as non-identifier tokens (e.g.
+			// property names like `obj.default` or `obj.true`).
+			text := node.Text()
+			if len(text) < 2 || text[0] < 'a' || text[0] > 'z' {
+				return tokenCover{}, 0, false
+			}
+			tok := scanner.StringToToken(text)
+			if tok == ast.KindUnknown || classifyTokenKind(tok, !p.isJS) == identTokenCode(!p.isJS) {
+				return tokenCover{}, 0, false
+			}
+		}
 		start = p.tokenStart(node)
 		cover.typeCode = identTokenCode(!p.isJS)
 		if jsxName {
@@ -220,18 +246,12 @@ func (p *estreeProjector) coverForNode(node *ast.Node, jsxName bool) (tokenCover
 				cover.typeCode = tokenIdentifierRaw
 			}
 		}
-	case ast.KindPrivateIdentifier:
-		start = p.tokenStart(node)
-		cover.typeCode = privateIdentTokenCode(!p.isJS)
 	case ast.KindStringLiteral:
-		start = p.tokenStart(node)
-		cover.typeCode = tokenString
-		if node.Parent != nil && node.Parent.Kind == ast.KindJsxAttribute {
-			cover.typeCode = tokenJSXTextRaw
+		if node.Parent == nil || node.Parent.Kind != ast.KindJsxAttribute {
+			return tokenCover{}, 0, false
 		}
-	case ast.KindNumericLiteral, ast.KindBigIntLiteral:
 		start = p.tokenStart(node)
-		cover.typeCode = tokenNumeric
+		cover.typeCode = tokenJSXTextRaw
 	case ast.KindRegularExpressionLiteral:
 		start = p.tokenStart(node)
 		cover.typeCode = tokenRegexp

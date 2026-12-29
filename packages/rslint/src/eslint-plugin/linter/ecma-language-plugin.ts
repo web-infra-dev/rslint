@@ -433,7 +433,7 @@ function lintFileBody(
     // `SourceCode.hasBOM` reflects whether the source on disk started
     // with a BOM (matches ESLint's API).
     hasBOM: hadBOM,
-    parsedComments: parsed.comments,
+    parsedCommentData: parsed.commentData,
     // Go-projected token stream (columnar, UTF-16). The SourceCode lazily rebuilds
     // Token[] from these on first token-API use.
     parsedTokens: {

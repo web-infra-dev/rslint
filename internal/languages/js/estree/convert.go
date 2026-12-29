@@ -959,6 +959,19 @@ func (p *estreeProjector) convertParameterNode(node *ast.Node) uint32 {
 		return 0
 	}
 	n := node.AsParameterDeclaration()
+	if n.Name() == nil || isJSDocCommentSyntax(n.Name()) {
+		return 0
+	}
+	isParamProp := utils.ESTreeModifierFlags(node)&ast.ModifierFlagsParameterPropertyModifier != 0
+	// Evaluate non-parameter-property decorators before emitting the binding,
+	// RestElement, or AssignmentPattern so every Decorator node ID is strictly
+	// smaller than its owning parameter node ID (strict post-order).
+	paramDecorators := undefinedValue()
+	hasParamDecorators := false
+	if !isParamProp && (n.DotDotDotToken != nil || n.Initializer != nil || canHaveBindingExtras(n.Name())) {
+		paramDecorators = p.decorators(node)
+		hasParamDecorators = true
+	}
 	var parameter uint32
 	if n.DotDotDotToken == nil {
 		parameter = p.identifierWithAnnotation(n.Name(), n.Type)
@@ -978,12 +991,20 @@ func (p *estreeProjector) convertParameterNode(node *ast.Node) uint32 {
 	}
 	result := parameter
 	if n.DotDotDotToken != nil {
+		decs := p.listValue(nil)
+		if hasParamDecorators && !p.isJS {
+			decs = paramDecorators
+		}
 		result = p.addNode(typeRestElement, node,
-			p.listValue(nil), nodeValue(parameter), boolValue(optional),
+			decs, nodeValue(parameter), boolValue(optional),
 			p.typeAnnotation(n.Type))
 	} else if n.Initializer != nil {
+		decs := p.listValue(nil)
+		if hasParamDecorators && !p.isJS {
+			decs = paramDecorators
+		}
 		result = p.addNode(typeAssignmentPattern, node,
-			p.listValue(nil), nodeValue(parameter), boolValue(optional),
+			decs, nodeValue(parameter), boolValue(optional),
 			nodeValue(p.convert(n.Initializer, false)), undefinedValue())
 	}
 	// Accessibility and readonly belong to TSParameterProperty, not its binding.
@@ -991,16 +1012,17 @@ func (p *estreeProjector) convertParameterNode(node *ast.Node) uint32 {
 	if n.DotDotDotToken != nil {
 		p.nodes[result-1].start = p.offsets.At(p.tokenStart(n.DotDotDotToken))
 	}
-	if utils.ESTreeModifierFlags(node)&ast.ModifierFlagsParameterPropertyModifier != 0 {
+	if isParamProp {
 		return p.addNode(typeTSParameterProperty, node,
 			p.accessibility(node), p.decorators(node),
 			boolValue(p.hasModifier(node, ast.ModifierFlagsOverride)), nodeValue(result),
 			boolValue(p.hasModifier(node, ast.ModifierFlagsReadonly)),
 			boolValue(p.hasModifier(node, ast.ModifierFlagsStatic)))
 	}
-	if slot := fieldSlot[p.nodes[result-1].typeID][fieldDecorators]; slot >= 0 {
-		decorators := p.decorators(node)
-		p.values[int(p.nodes[result-1].valueStart)+int(slot)] = decorators
+	if hasParamDecorators && (result == parameter || (p.isJS && paramDecorators != undefinedValue())) {
+		if slot := fieldSlot[p.nodes[result-1].typeID][fieldDecorators]; slot >= 0 {
+			p.values[int(p.nodes[result-1].valueStart)+int(slot)] = paramDecorators
+		}
 	}
 	return result
 }

@@ -897,4 +897,552 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
       }
     }
   });
+
+  test('buildLineStartOffsets LF-only SIMD fast path matches ECMAScript line terminators', () => {
+    const cases: Array<[string, number[]]> = [
+      ['', [0]],
+      ['single line', [0]],
+      ['\n', [0, 1]],
+      ['\n\n\n', [0, 1, 2, 3]],
+      ['a\nb\nc', [0, 2, 4]],
+      ['a\nb\n', [0, 2, 4]],
+      ['😀\n世界\nend', [0, 3, 6]],
+      ['a\r\nb\rc\u2028d\u2029e\nf', [0, 3, 5, 7, 9, 11]],
+      ['\r\n\r\n', [0, 2, 4]],
+    ];
+    for (const [text, expected] of cases) {
+      expect(buildLineStartOffsets(text)).toEqual(expected);
+    }
+  });
+
+  test('decodeFrame single-pass monomorphic factories match 2-pass fallback in schema key order, descriptors, tiny strings, and lazy comments', () => {
+    const typeIdOf = (name: string): number => {
+      const idx = FRAME_SCHEMAS.findIndex(([type]) => type === name);
+      if (idx < 0) throw new Error(`missing schema ${name}`);
+      return idx;
+    };
+    const fieldCount = (typeId: number): number =>
+      FRAME_SCHEMAS[typeId][1].length;
+    const fieldIdx = (typeId: number, field: string): number => {
+      const idx = FRAME_SCHEMAS[typeId][1].indexOf(field);
+      if (idx < 0)
+        throw new Error(
+          `missing field ${field} on ${FRAME_SCHEMAS[typeId][0]}`,
+        );
+      return idx;
+    };
+
+    const TAG_NULL = 0 << 29;
+    const tagNode = (id: number) => (1 << 29) | id;
+    const tagList = (off: number) => (2 << 29) | off;
+    const tagStr = (id: number) => (3 << 29) | id;
+    const TAG_FALSE = 4 << 29;
+    const TAG_TRUE = 5 << 29;
+    const tagNum = (id: number) => (6 << 29) | id;
+    const TAG_UNDEF = 7 << 29;
+
+    // Source carries 1..4 byte ASCII spans, a 2-byte UTF-8 non-ASCII span ("é"),
+    // a 3-byte UTF-8 CJK span ("世"), and comments for lazy materialization.
+    const source = '// c1\na ab abc abcd é 世 /* c2 */';
+    const srcBytes = Buffer.from(source, 'utf8');
+    const spanOf = (sub: string): { offset: number; byteLen: number } => {
+      const subBytes = Buffer.from(sub, 'utf8');
+      const offset = srcBytes.indexOf(subBytes);
+      if (offset < 0) throw new Error(`missing span ${sub}`);
+      return { offset, byteLen: subBytes.length };
+    };
+
+    const stringRecords: Uint8Array[] = [];
+    const addUtf16String = (s: string): number => {
+      const id = stringRecords.length;
+      const byteLen = Math.ceil((4 + s.length * 2) / 4) * 4;
+      const buf = new Uint8Array(byteLen);
+      const dv = new DataView(buf.buffer);
+      dv.setInt32(0, s.length, true);
+      for (let i = 0; i < s.length; i++) {
+        dv.setUint16(4 + i * 2, s.charCodeAt(i), true);
+      }
+      stringRecords.push(buf);
+      return id;
+    };
+    const addSourceSpanString = (sub: string): number => {
+      const id = stringRecords.length;
+      const { offset, byteLen } = spanOf(sub);
+      const buf = new Uint8Array(8);
+      const dv = new DataView(buf.buffer);
+      dv.setInt32(0, ~byteLen, true);
+      dv.setUint32(4, offset, true);
+      stringRecords.push(buf);
+      return id;
+    };
+
+    const sModule = addUtf16String('module');
+    const sEmpty = addUtf16String('');
+    const sU1 = addUtf16String('x');
+    const sU2 = addUtf16String('xy');
+    const sU3 = addUtf16String('xyz');
+    const sU4 = addUtf16String('four');
+    const sSurrogate = addUtf16String('\ud800a');
+    const sSrc1 = addSourceSpanString('a');
+    const sSrc2 = addSourceSpanString('ab');
+    const sSrc3 = addSourceSpanString('abc');
+    const sSrc4 = addSourceSpanString('abcd');
+    const sSrcNonAscii2 = addSourceSpanString('é');
+    const sSrcNonAscii3 = addSourceSpanString('世');
+    const sPlus = addUtf16String('+');
+    const sAnd = addUtf16String('&&');
+    const sEq = addUtf16String('=');
+    const sInit = addUtf16String('init');
+    const sConst = addUtf16String('const');
+    const sUseStrict = addUtf16String('use strict');
+    const sRawNum = addUtf16String('42.5');
+    const sBigInt = addUtf16String('9007199254740993');
+    const sRawBigInt = addUtf16String('9007199254740993n');
+    const sPat = addUtf16String('a+');
+    const sFlags = addUtf16String('gi');
+    const sRawRe = addUtf16String('/a+/gi');
+    const sBadPat = addUtf16String('(((');
+    const sRawStr = addUtf16String('"hi"');
+    const sJsxText = addUtf16String('hello');
+
+    const numbersArr = [42.5];
+    const listsWords: number[] = [];
+    const pushList = (ids: number[]): number => {
+      const off = listsWords.length;
+      listsWords.push(ids.length, ...ids);
+      return off;
+    };
+    const emptyList = pushList([]);
+
+    const nodesSpec: Array<{
+      type: string;
+      start: number;
+      end: number;
+      fields: Record<string, number>;
+    }> = [];
+    const addNode = (
+      type: string,
+      fields: Record<string, number>,
+      start = 0,
+      end = 1,
+    ): number => {
+      nodesSpec.push({ type, start, end, fields });
+      return nodesSpec.length; // 1-based strict post-order ID
+    };
+
+    // Build every hot ESTree node shape strictly in post-order (children first).
+    const idJs = addNode('Identifier', { name: tagStr(sSrc1) });
+    const idTs = addNode('Identifier', {
+      decorators: tagList(emptyList),
+      name: tagStr(sSrc3),
+      optional: TAG_FALSE,
+    });
+    const tsKw = addNode('TSStringKeyword', {});
+    const tsAnn = addNode('TSTypeAnnotation', {
+      typeAnnotation: tagNode(tsKw),
+    });
+    const idTsAnn = addNode('Identifier', {
+      decorators: tagList(emptyList),
+      name: tagStr(sSrc4),
+      optional: TAG_TRUE,
+      typeAnnotation: tagNode(tsAnn),
+    });
+    const tsRefNoArgs = addNode('TSTypeReference', {
+      typeName: tagNode(addNode('Identifier', { name: tagStr(sSrcNonAscii2) })),
+    });
+    const tsRefWithArgs = addNode('TSTypeReference', {
+      typeName: tagNode(addNode('Identifier', { name: tagStr(sSrcNonAscii3) })),
+      typeArguments: tagNode(
+        addNode('TSTypeParameterInstantiation', {
+          params: tagList(pushList([tsRefNoArgs])),
+        }),
+      ),
+    });
+
+    const litNum = addNode('Literal', {
+      value: tagNum(0),
+      raw: tagStr(sRawNum),
+    });
+    const litStr = addNode('Literal', {
+      value: tagStr(sSurrogate),
+      raw: tagStr(sRawStr),
+    });
+    const litBool = addNode('Literal', {
+      value: TAG_TRUE,
+      raw: tagStr(sU4),
+    });
+    const litNull = addNode('Literal', {
+      value: TAG_NULL,
+      raw: tagStr(sEmpty),
+    });
+    const litBig = addNode('Literal', {
+      value: TAG_NULL,
+      raw: tagStr(sRawBigInt),
+      bigint: tagStr(sBigInt),
+    });
+    const litRe = addNode('Literal', {
+      value: TAG_NULL,
+      raw: tagStr(sRawRe),
+      $regexPattern: tagStr(sPat),
+      $regexFlags: tagStr(sFlags),
+    });
+    const litBadRe = addNode('Literal', {
+      value: TAG_NULL,
+      raw: tagStr(sBadPat),
+      $regexPattern: tagStr(sBadPat),
+      $regexFlags: tagStr(sFlags),
+    });
+
+    const thisExpr = addNode('ThisExpression', {});
+    const member = addNode('MemberExpression', {
+      object: tagNode(thisExpr),
+      property: tagNode(idJs),
+      computed: TAG_FALSE,
+      optional: TAG_TRUE,
+    });
+    const callNoTypeArgs = addNode('CallExpression', {
+      callee: tagNode(member),
+      arguments: tagList(pushList([litNum, litStr])),
+      optional: TAG_FALSE,
+    });
+    const callWithTypeArgs = addNode('CallExpression', {
+      callee: tagNode(idTs),
+      arguments: tagList(pushList([litBool, litNull, litBig])),
+      optional: TAG_TRUE,
+      typeArguments: tagNode(
+        addNode('TSTypeParameterInstantiation', {
+          params: tagList(pushList([tsRefWithArgs])),
+        }),
+      ),
+    });
+
+    const bin = addNode('BinaryExpression', {
+      left: tagNode(callNoTypeArgs),
+      operator: tagStr(sPlus),
+      right: tagNode(callWithTypeArgs),
+    });
+    const log = addNode('LogicalExpression', {
+      left: tagNode(bin),
+      operator: tagStr(sAnd),
+      right: tagNode(litRe),
+    });
+    const assign = addNode('AssignmentExpression', {
+      left: tagNode(addNode('Identifier', { name: tagStr(sSrc2) })),
+      operator: tagStr(sEq),
+      right: tagNode(log),
+    });
+
+    const propJs = addNode('Property', {
+      key: tagNode(addNode('Identifier', { name: tagStr(sU1) })),
+      value: tagNode(assign),
+      kind: tagStr(sInit),
+      method: TAG_FALSE,
+      shorthand: TAG_FALSE,
+      computed: TAG_FALSE,
+    });
+    const propTs = addNode('Property', {
+      key: tagNode(addNode('Identifier', { name: tagStr(sU2) })),
+      value: tagNode(litBadRe),
+      kind: tagStr(sInit),
+      method: TAG_FALSE,
+      shorthand: TAG_FALSE,
+      computed: TAG_FALSE,
+      optional: TAG_TRUE,
+    });
+    const objExpr = addNode('ObjectExpression', {
+      properties: tagList(pushList([propJs, propTs])),
+    });
+    const spread = addNode('SpreadElement', { argument: tagNode(objExpr) });
+    const arrExpr = addNode('ArrayExpression', {
+      elements: tagList(pushList([spread, 0])),
+    });
+    const unary = addNode('UnaryExpression', {
+      operator: tagStr(sPlus),
+      prefix: TAG_TRUE,
+      argument: tagNode(arrExpr),
+    });
+    const awaitExpr = addNode('AwaitExpression', {
+      argument: tagNode(unary),
+    });
+    const newExpr = addNode('NewExpression', {
+      callee: tagNode(addNode('Identifier', { name: tagStr(sU3) })),
+      arguments: tagList(pushList([awaitExpr])),
+    });
+    const tplElem1 = addNode('TemplateElement', {
+      tail: TAG_FALSE,
+      $cooked: tagStr(sSrc3),
+      $raw: tagStr(sSrc3),
+    });
+    const tplElem2 = addNode('TemplateElement', {
+      tail: TAG_TRUE,
+      $cooked: TAG_NULL,
+      $raw: tagStr(sRawStr),
+    });
+    const tplLit = addNode('TemplateLiteral', {
+      expressions: tagList(pushList([newExpr])),
+      quasis: tagList(pushList([tplElem1, tplElem2])),
+    });
+    const cond = addNode('ConditionalExpression', {
+      test: tagNode(addNode('Identifier', { name: tagStr(sU1) })),
+      consequent: tagNode(tplLit),
+      alternate: tagNode(addNode('Identifier', { name: tagStr(sU2) })),
+    });
+
+    const jsxIdOpen = addNode('JSXIdentifier', { name: tagStr(sSrc3) });
+    const jsxIdAttr = addNode('JSXIdentifier', { name: tagStr(sSrc4) });
+    const jsxContainer = addNode('JSXExpressionContainer', {
+      expression: tagNode(cond),
+    });
+    const jsxAttr = addNode('JSXAttribute', {
+      name: tagNode(jsxIdAttr),
+      value: tagNode(jsxContainer),
+    });
+    const jsxOpen = addNode('JSXOpeningElement', {
+      name: tagNode(jsxIdOpen),
+      attributes: tagList(pushList([jsxAttr])),
+      selfClosing: TAG_FALSE,
+    });
+    const jsxText = addNode('JSXText', {
+      value: tagStr(sJsxText),
+      raw: tagStr(sJsxText),
+    });
+    const jsxClose = addNode('JSXClosingElement', {
+      name: tagNode(addNode('JSXIdentifier', { name: tagStr(sSrc3) })),
+    });
+    const jsxEl = addNode('JSXElement', {
+      openingElement: tagNode(jsxOpen),
+      children: tagList(pushList([jsxText])),
+      closingElement: tagNode(jsxClose),
+    });
+
+    const retStmt = addNode('ReturnStatement', { argument: tagNode(jsxEl) });
+    const blockStmt = addNode('BlockStatement', {
+      body: tagList(pushList([retStmt])),
+    });
+    const arrowNoRet = addNode('ArrowFunctionExpression', {
+      id: TAG_NULL,
+      params: tagList(pushList([idTsAnn])),
+      body: tagNode(blockStmt),
+      generator: TAG_FALSE,
+      async: TAG_TRUE,
+      expression: TAG_FALSE,
+    });
+    const arrowWithRet = addNode('ArrowFunctionExpression', {
+      id: TAG_NULL,
+      params: tagList(emptyList),
+      body: tagNode(arrowNoRet),
+      generator: TAG_FALSE,
+      async: TAG_FALSE,
+      expression: TAG_TRUE,
+      returnType: tagNode(
+        addNode('TSTypeAnnotation', {
+          typeAnnotation: tagNode(addNode('TSVoidKeyword', {})),
+        }),
+      ),
+    });
+
+    const declJs = addNode('VariableDeclarator', {
+      id: tagNode(addNode('Identifier', { name: tagStr(sSrc1) })),
+      init: tagNode(arrowWithRet),
+    });
+    const varDeclJs = addNode('VariableDeclaration', {
+      declarations: tagList(pushList([declJs])),
+      kind: tagStr(sConst),
+    });
+    const declTs = addNode('VariableDeclarator', {
+      id: tagNode(addNode('Identifier', { name: tagStr(sSrc2) })),
+      init: TAG_NULL,
+      definite: TAG_TRUE,
+    });
+    const varDeclTs = addNode('VariableDeclaration', {
+      declarations: tagList(pushList([declTs])),
+      declare: TAG_FALSE,
+      kind: tagStr(sConst),
+    });
+    const exprStmtDirective = addNode('ExpressionStatement', {
+      expression: tagNode(
+        addNode('Literal', { value: tagStr(sUseStrict), raw: tagStr(sRawStr) }),
+      ),
+      directive: tagStr(sUseStrict),
+    });
+    const exprStmtPlain = addNode('ExpressionStatement', {
+      expression: tagNode(addNode('Identifier', { name: tagStr(sU4) })),
+    });
+    const ifStmt = addNode('IfStatement', {
+      test: tagNode(addNode('Identifier', { name: tagStr(sU1) })),
+      consequent: tagNode(exprStmtPlain),
+      alternate: TAG_NULL,
+    });
+    const rootId = addNode(
+      'Program',
+      {
+        body: tagList(
+          pushList([exprStmtDirective, varDeclJs, varDeclTs, ifStmt]),
+        ),
+        sourceType: tagStr(sModule),
+      },
+      0,
+      source.length,
+    );
+
+    const count = nodesSpec.length;
+    const typeIds = nodesSpec.map((n) => typeIdOf(n.type));
+    const valueStartsArr: number[] = [];
+    const valuesWords: number[] = [];
+    for (let i = 0; i < count; i++) {
+      valueStartsArr.push(valuesWords.length);
+      const tid = typeIds[i];
+      const fCount = fieldCount(tid);
+      const start = valuesWords.length;
+      for (let f = 0; f < fCount; f++) valuesWords.push(TAG_UNDEF);
+      for (const [fname, val] of Object.entries(nodesSpec[i].fields)) {
+        valuesWords[start + fieldIdx(tid, fname)] = val;
+      }
+    }
+
+    const stringBytesTotal = stringRecords.reduce((a, b) => a + b.length, 0);
+    const blockCommentStart = source.indexOf('/*');
+    const commentsSpec = [
+      { kind: 0, start: 0, end: 5 },
+      { kind: 1, start: blockCommentStart, end: source.length },
+    ];
+    const align4 = (n: number) => Math.ceil(n / 4) * 4;
+    const typesOff = 40;
+    const startsOff = align4(typesOff + count * 2);
+    const endsOff = startsOff + count * 4;
+    const valueStartsOff = endsOff + count * 4;
+    const valuesOff = valueStartsOff + count * 4;
+    const listsOff = valuesOff + valuesWords.length * 4;
+    const stringsOff = listsOff + listsWords.length * 4;
+    const numbersOff = stringsOff + stringBytesTotal;
+    const tokenTypesOff = numbersOff + numbersArr.length * 8;
+    const tokenStartsOff = align4(tokenTypesOff);
+    const tokenEndsOff = tokenStartsOff;
+    const commentsOff = tokenEndsOff;
+    const sourceOff = commentsOff + commentsSpec.length * 12;
+
+    const buildFrame = (flagsWord: number): Uint8Array => {
+      const raw = new Uint8Array(sourceOff + srcBytes.length);
+      const dv = new DataView(raw.buffer);
+      dv.setUint32(0, flagsWord, true);
+      dv.setUint32(4, rootId, true);
+      dv.setUint32(8, count, true);
+      dv.setUint32(12, valuesWords.length, true);
+      dv.setUint32(16, listsWords.length, true);
+      dv.setUint32(20, stringRecords.length, true);
+      dv.setUint32(24, stringBytesTotal, true);
+      dv.setUint32(28, numbersArr.length, true);
+      dv.setUint32(36, commentsSpec.length, true);
+      for (let i = 0; i < count; i++) {
+        dv.setUint16(typesOff + i * 2, typeIds[i], true);
+        dv.setUint32(startsOff + i * 4, nodesSpec[i].start, true);
+        dv.setUint32(endsOff + i * 4, nodesSpec[i].end, true);
+        dv.setUint32(valueStartsOff + i * 4, valueStartsArr[i], true);
+      }
+      for (let i = 0; i < valuesWords.length; i++) {
+        dv.setUint32(valuesOff + i * 4, valuesWords[i], true);
+      }
+      for (let i = 0; i < listsWords.length; i++) {
+        dv.setUint32(listsOff + i * 4, listsWords[i], true);
+      }
+      let sCursor = stringsOff;
+      for (const buf of stringRecords) {
+        raw.set(buf, sCursor);
+        sCursor += buf.length;
+      }
+      for (let i = 0; i < numbersArr.length; i++) {
+        dv.setFloat64(numbersOff + i * 8, numbersArr[i], true);
+      }
+      for (let i = 0; i < commentsSpec.length; i++) {
+        dv.setUint32(commentsOff + i * 12, commentsSpec[i].kind, true);
+        dv.setUint32(commentsOff + i * 12 + 4, commentsSpec[i].start, true);
+        dv.setUint32(commentsOff + i * 12 + 8, commentsSpec[i].end, true);
+      }
+      raw.set(srcBytes, sourceOff);
+      return raw;
+    };
+
+    const twoPassFrame = buildFrame(0);
+    const singlePassFrame = buildFrame(2); // FLAG_STRICT_POST_ORDER
+    const unalignedBacking = new Uint8Array(singlePassFrame.length + 5);
+    unalignedBacking.set(singlePassFrame, 1);
+
+    const decodedTwoPass = decodeFrame(twoPassFrame);
+    const decodedSinglePass = decodeFrame(singlePassFrame);
+    const decodedUnaligned = decodeFrame(
+      unalignedBacking.subarray(1, 1 + singlePassFrame.length),
+    );
+    // Zero the input buffer after decode to prove commentData and strings are owned copies.
+    singlePassFrame.fill(0);
+    unalignedBacking.fill(0);
+
+    expect(decodedSinglePass.nodes.length).toBe(decodedTwoPass.nodes.length);
+    for (let id = 1; id <= count; id++) {
+      const got = decodedSinglePass.nodes[id] as Record<string, unknown>;
+      const gotUnaligned = decodedUnaligned.nodes[id] as Record<
+        string,
+        unknown
+      >;
+      const want = decodedTwoPass.nodes[id] as Record<string, unknown>;
+
+      expect(Object.getPrototypeOf(got)).toBe(Object.prototype);
+      expect(Object.keys(got)).toEqual(Object.keys(want));
+      expect(Object.keys(gotUnaligned)).toEqual(Object.keys(want));
+      for (const key of Object.keys(got)) {
+        const desc = Object.getOwnPropertyDescriptor(got, key);
+        expect(desc?.enumerable).toBe(true);
+        expect(desc?.writable).toBe(true);
+        expect(desc?.configurable).toBe(true);
+      }
+      // Verify parent identity points to the matching node index.
+      const wantParent = want.parent as Record<string, unknown> | null;
+      const gotParent = got.parent as Record<string, unknown> | null;
+      if (wantParent === null) {
+        expect(gotParent).toBeNull();
+      } else {
+        const parentIdx = decodedTwoPass.nodes.indexOf(wantParent as never);
+        expect(parentIdx).toBeGreaterThan(0);
+        expect(gotParent).toBe(decodedSinglePass.nodes[parentIdx]);
+      }
+    }
+    expect(decodedSinglePass.ast).toEqual(decodedTwoPass.ast);
+    expect(decodedUnaligned.ast).toEqual(decodedTwoPass.ast);
+    expect(
+      (decodedSinglePass.nodes[litBig] as Record<string, unknown>).value,
+    ).toBe(BigInt('9007199254740993'));
+    expect(
+      (decodedSinglePass.nodes[litStr] as Record<string, unknown>).value,
+    ).toBe('\ud800a');
+    expect(
+      (decodedSinglePass.nodes[idJs] as Record<string, unknown>).name,
+    ).toBe('a');
+    expect(
+      (decodedSinglePass.nodes[idTs] as Record<string, unknown>).name,
+    ).toBe('abc');
+    expect(
+      (decodedSinglePass.nodes[idTsAnn] as Record<string, unknown>).name,
+    ).toBe('abcd');
+
+    // Verify lazy comments getter caches and survives zeroing the source buffer.
+    expect([...decodedSinglePass.commentData]).toEqual([
+      0,
+      0,
+      5,
+      1,
+      blockCommentStart,
+      source.length,
+    ]);
+    const commentsFirst = decodedSinglePass.comments;
+    expect(decodedSinglePass.comments).toBe(commentsFirst);
+    expect(commentsFirst).toEqual([
+      { type: 'Line', value: ' c1', start: 0, end: 5 },
+      {
+        type: 'Block',
+        value: ' c2 ',
+        start: blockCommentStart,
+        end: source.length,
+      },
+    ]);
+    expect(decodedUnaligned.comments).toEqual(commentsFirst);
+  });
 });

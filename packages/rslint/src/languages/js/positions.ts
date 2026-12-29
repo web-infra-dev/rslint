@@ -33,6 +33,22 @@ export interface SourceLocation {
  */
 export function buildLineStartOffsets(text: string): number[] {
   const offsets = [0];
+  // Fast path for LF-only files: delegate newline search to V8's SIMD
+  // StringIndexOf instead of scanning every UTF-16 code unit in JS.
+  if (
+    !text.includes('\r') &&
+    !text.includes('\u2028') &&
+    !text.includes('\u2029')
+  ) {
+    let pos = 0;
+    for (;;) {
+      const nl = text.indexOf('\n', pos);
+      if (nl === -1) break;
+      pos = nl + 1;
+      offsets.push(pos);
+    }
+    return offsets;
+  }
   for (let i = 0; i < text.length; i++) {
     const ch = text.charCodeAt(i);
     if (ch === 0x0a /* \n */) {

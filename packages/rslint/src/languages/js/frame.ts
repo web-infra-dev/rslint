@@ -10,6 +10,8 @@ import {
 import type { ESTreeNode } from './types.js';
 
 const HEADER = 40;
+const FLAG_HAS_BOM = 1 << 0;
+const FLAG_STRICT_POST_ORDER = 1 << 1;
 const MASK = 0x1fffffff;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -38,7 +40,10 @@ const VISIBLE_FIELD_MASKS = FRAME_SCHEMAS.map(([, fields]) => {
   }
   return mask;
 });
-const LITERAL_TYPE_ID = FRAME_SCHEMAS.findIndex(([type]) => type === 'Literal');
+const typeIdOf = (name: string): number =>
+  FRAME_SCHEMAS.findIndex(([type]) => type === name);
+
+const LITERAL_TYPE_ID = typeIdOf('Literal');
 const LITERAL_REGEX_PATTERN_INDEX =
   LITERAL_TYPE_ID >= 0
     ? FRAME_SCHEMAS[LITERAL_TYPE_ID][1].indexOf('$regexPattern')
@@ -47,9 +52,39 @@ const LITERAL_REGEX_FLAGS_INDEX =
   LITERAL_TYPE_ID >= 0
     ? FRAME_SCHEMAS[LITERAL_TYPE_ID][1].indexOf('$regexFlags')
     : -1;
-const TEMPLATE_ELEMENT_TYPE_ID = FRAME_SCHEMAS.findIndex(
-  ([type]) => type === 'TemplateElement',
-);
+const TEMPLATE_ELEMENT_TYPE_ID = typeIdOf('TemplateElement');
+
+const TYPE_IDENTIFIER = typeIdOf('Identifier');
+const TYPE_MEMBER_EXPRESSION = typeIdOf('MemberExpression');
+const TYPE_CALL_EXPRESSION = typeIdOf('CallExpression');
+const TYPE_PROPERTY = typeIdOf('Property');
+const TYPE_EXPRESSION_STATEMENT = typeIdOf('ExpressionStatement');
+const TYPE_BINARY_EXPRESSION = typeIdOf('BinaryExpression');
+const TYPE_LOGICAL_EXPRESSION = typeIdOf('LogicalExpression');
+const TYPE_ASSIGNMENT_EXPRESSION = typeIdOf('AssignmentExpression');
+const TYPE_BLOCK_STATEMENT = typeIdOf('BlockStatement');
+const TYPE_VARIABLE_DECLARATOR = typeIdOf('VariableDeclarator');
+const TYPE_VARIABLE_DECLARATION = typeIdOf('VariableDeclaration');
+const TYPE_OBJECT_EXPRESSION = typeIdOf('ObjectExpression');
+const TYPE_ARRAY_EXPRESSION = typeIdOf('ArrayExpression');
+const TYPE_RETURN_STATEMENT = typeIdOf('ReturnStatement');
+const TYPE_IF_STATEMENT = typeIdOf('IfStatement');
+const TYPE_UNARY_EXPRESSION = typeIdOf('UnaryExpression');
+const TYPE_THIS_EXPRESSION = typeIdOf('ThisExpression');
+const TYPE_CONDITIONAL_EXPRESSION = typeIdOf('ConditionalExpression');
+const TYPE_ARROW_FUNCTION_EXPRESSION = typeIdOf('ArrowFunctionExpression');
+const TYPE_SPREAD_ELEMENT = typeIdOf('SpreadElement');
+const TYPE_AWAIT_EXPRESSION = typeIdOf('AwaitExpression');
+const TYPE_NEW_EXPRESSION = typeIdOf('NewExpression');
+const TYPE_TEMPLATE_LITERAL = typeIdOf('TemplateLiteral');
+const TYPE_TS_TYPE_ANNOTATION = typeIdOf('TSTypeAnnotation');
+const TYPE_TS_TYPE_REFERENCE = typeIdOf('TSTypeReference');
+const TYPE_JSX_IDENTIFIER = typeIdOf('JSXIdentifier');
+const TYPE_JSX_ATTRIBUTE = typeIdOf('JSXAttribute');
+const TYPE_JSX_EXPRESSION_CONTAINER = typeIdOf('JSXExpressionContainer');
+const TYPE_JSX_OPENING_ELEMENT = typeIdOf('JSXOpeningElement');
+const TYPE_JSX_ELEMENT = typeIdOf('JSXElement');
+const TYPE_JSX_TEXT = typeIdOf('JSXText');
 
 type FrameNode = ESTreeNode & Record<string, unknown>;
 type NodeConstructor = new (
@@ -150,6 +185,13 @@ export function checkFrameCancellation(flag?: Int32Array): void {
   if (flag && Atomics.load(flag, 0) !== 0) throw new FrameCancelled();
 }
 
+export interface FrameComment {
+  type: 'Line' | 'Block' | 'Shebang';
+  value: string;
+  start: number;
+  end: number;
+}
+
 export interface DecodedFrame {
   ast: ESTreeNode;
   /** One-based projection IDs, for an optional exact compiler origin table. */
@@ -162,12 +204,126 @@ export interface DecodedFrame {
   tokenTypes: Uint8Array;
   tokenStarts: Uint32Array;
   tokenEnds: Uint32Array;
-  comments: Array<{
-    type: 'Line' | 'Block' | 'Shebang';
-    value: string;
-    start: number;
-    end: number;
-  }>;
+  /** Owned copy of Go-projected comment triples `[kind, start, end, ...]`. */
+  commentData: Uint32Array;
+  /** Lazily materialized from `commentData` and `text` on first access. */
+  readonly comments: FrameComment[];
+}
+
+function materializeFrameComments(
+  commentData: Uint32Array,
+  text: string,
+): FrameComment[] {
+  const count = (commentData.length / 3) | 0;
+  const out: FrameComment[] = new Array(count);
+  for (let index = 0; index < count; index++) {
+    const cIdx = index * 3;
+    const kind = commentData[cIdx];
+    const start = commentData[cIdx + 1];
+    const end = commentData[cIdx + 2];
+    const type: FrameComment['type'] =
+      kind === 1 ? 'Block' : kind === 2 ? 'Shebang' : 'Line';
+    const valueEnd =
+      kind === 1 && end - start >= 4 && text.endsWith('*/', end)
+        ? end - 2
+        : end;
+    out[index] = {
+      type,
+      value: text.slice(start + 2, valueEnd),
+      start,
+      end,
+    };
+  }
+  return out;
+}
+
+function linkChild(child: FrameNode | null, parent: FrameNode): void {
+  if (child !== null) child.parent = parent;
+}
+
+function linkList(
+  list: ReadonlyArray<FrameNode | null>,
+  parent: FrameNode,
+): void {
+  for (let j = 0; j < list.length; j++) {
+    const child = list[j];
+    if (child !== null) child.parent = parent;
+  }
+}
+
+// Concise static object-literal factories for the hottest ESTree node shapes.
+// Each factory initializes every present field in exact schema order with
+// final values so V8 allocates directly into a monomorphic in-object hidden
+// class with Object.prototype and immediately links `.parent`.
+function makeBinaryLike(
+  type: string,
+  start: number,
+  end: number,
+  loc: SourceLocation,
+  left: FrameNode | null,
+  operator: string,
+  right: FrameNode | null,
+): FrameNode {
+  const node: FrameNode = {
+    type,
+    start,
+    end,
+    range: [start, end],
+    loc,
+    left,
+    operator,
+    right,
+    parent: undefined,
+  };
+  linkChild(left, node);
+  linkChild(right, node);
+  return node;
+}
+
+function makeArgumentNode(
+  type: string,
+  start: number,
+  end: number,
+  loc: SourceLocation,
+  argument: FrameNode | null,
+): FrameNode {
+  const node: FrameNode = {
+    type,
+    start,
+    end,
+    range: [start, end],
+    loc,
+    argument,
+    parent: undefined,
+  };
+  linkChild(argument, node);
+  return node;
+}
+
+function makeBranchNode(
+  type: string,
+  start: number,
+  end: number,
+  loc: SourceLocation,
+  test: FrameNode | null,
+  consequent: FrameNode | null,
+  alternate: FrameNode | null,
+): FrameNode {
+  const node: FrameNode = {
+    type,
+    start,
+    end,
+    range: [start, end],
+    loc,
+    test,
+    consequent,
+    alternate,
+    parent: undefined,
+  };
+  linkChild(test, node);
+  linkChild(consequent, node);
+  linkChild(alternate, node);
+  return node;
 }
 
 function decodeCompilerSource(
@@ -348,8 +504,42 @@ export function decodeFrame(
         end = start + length;
       // Decode source spans into owned strings, never slices of the full text
       // or views of transport bytes. Chunk boundaries stay on UTF-8 scalars.
-      if (length < 8192) {
-        value = length === 0 ? '' : stringData.toString('utf8', start, end);
+      if (length <= 4) {
+        if (length === 0) {
+          value = '';
+        } else if (length === 1) {
+          const b0 = bytes[start];
+          value =
+            b0 < 0x80
+              ? String.fromCharCode(b0)
+              : stringData.toString('utf8', start, end);
+        } else if (length === 2) {
+          const b0 = bytes[start],
+            b1 = bytes[start + 1];
+          value =
+            (b0 | b1) < 0x80
+              ? String.fromCharCode(b0, b1)
+              : stringData.toString('utf8', start, end);
+        } else if (length === 3) {
+          const b0 = bytes[start],
+            b1 = bytes[start + 1],
+            b2 = bytes[start + 2];
+          value =
+            (b0 | b1 | b2) < 0x80
+              ? String.fromCharCode(b0, b1, b2)
+              : stringData.toString('utf8', start, end);
+        } else {
+          const b0 = bytes[start],
+            b1 = bytes[start + 1],
+            b2 = bytes[start + 2],
+            b3 = bytes[start + 3];
+          value =
+            (b0 | b1 | b2 | b3) < 0x80
+              ? String.fromCharCode(b0, b1, b2, b3)
+              : stringData.toString('utf8', start, end);
+        }
+      } else if (length < 8192) {
+        value = stringData.toString('utf8', start, end);
       } else {
         value = '';
         for (let offset = start; offset < end;) {
@@ -366,11 +556,33 @@ export function decodeFrame(
     const length = encoded;
     // Decode UTF-16 code units into owned JS strings, including unpaired
     // surrogates. Chunking keeps cancellation observable for large literals.
-    if (length < 4096) {
-      value =
-        length === 0
-          ? ''
-          : stringData.toString('utf16le', base + 4, base + 4 + length * 2);
+    if (length <= 4) {
+      const p = base + 4;
+      if (length === 0) {
+        value = '';
+      } else if (length === 1) {
+        value = String.fromCharCode(bytes[p] | (bytes[p + 1] << 8));
+      } else if (length === 2) {
+        value = String.fromCharCode(
+          bytes[p] | (bytes[p + 1] << 8),
+          bytes[p + 2] | (bytes[p + 3] << 8),
+        );
+      } else if (length === 3) {
+        value = String.fromCharCode(
+          bytes[p] | (bytes[p + 1] << 8),
+          bytes[p + 2] | (bytes[p + 3] << 8),
+          bytes[p + 4] | (bytes[p + 5] << 8),
+        );
+      } else {
+        value = String.fromCharCode(
+          bytes[p] | (bytes[p + 1] << 8),
+          bytes[p + 2] | (bytes[p + 3] << 8),
+          bytes[p + 4] | (bytes[p + 5] << 8),
+          bytes[p + 6] | (bytes[p + 7] << 8),
+        );
+      }
+    } else if (length < 4096) {
+      value = stringData.toString('utf16le', base + 4, base + 4 + length * 2);
     } else {
       value = '';
       for (let start = 0; start < length; start += 4096) {
@@ -385,58 +597,35 @@ export function decodeFrame(
     stringCache[id] = value;
     return value;
   };
-  const lineCursor = createLineCursor(lineStarts);
-  if (aligned) {
-    const typesArr = typesU16!;
-    const startsArr = startsU32!;
-    const endsArr = endsU32!;
-    const valueStartsArr = valueStartsU32!;
-    const valuesArr = valuesU32!;
-    for (let id = 1; id <= count; id++) {
-      poll(id);
-      const idx = id - 1;
-      const start = startsArr[idx],
-        end = endsArr[idx];
-      const typeID = typesArr[idx];
-      const baseWord = valueStartsArr[idx];
-      const fields = FRAME_SCHEMAS[typeID][1];
-      const visibleMask = VISIBLE_FIELD_MASKS[typeID];
-      let mask = 0;
+  const createGenericNode = (
+    typeID: number,
+    start: number,
+    end: number,
+    loc: SourceLocation,
+    baseWord: number,
+  ): FrameNode => {
+    const fields = FRAME_SCHEMAS[typeID][1];
+    const visibleMask = VISIBLE_FIELD_MASKS[typeID];
+    let mask = 0;
+    if (valuesU32) {
       for (let index = 0; index < fields.length; index++) {
         if (
           (visibleMask & (1 << index)) !== 0 &&
-          valuesArr[baseWord + index] >>> 29 !== 7
+          valuesU32[baseWord + index] >>> 29 !== 7
         ) {
           mask |= 1 << index;
         }
       }
       if (
         (typeID === LITERAL_TYPE_ID &&
-          valuesArr[baseWord + LITERAL_REGEX_PATTERN_INDEX] >>> 29 === 3 &&
-          valuesArr[baseWord + LITERAL_REGEX_FLAGS_INDEX] >>> 29 === 3) ||
+          valuesU32[baseWord + LITERAL_REGEX_PATTERN_INDEX] >>> 29 === 3 &&
+          valuesU32[baseWord + LITERAL_REGEX_FLAGS_INDEX] >>> 29 === 3) ||
         typeID === TEMPLATE_ELEMENT_TYPE_ID
       ) {
         mask |= 1 << fields.length;
       }
-      const Constructor = resolveNodeConstructor(typeID, mask);
-      nodes[id] = new Constructor(
-        start,
-        end,
-        lineCursor.locFromRange(start, end),
-        mask,
-      );
-    }
-  } else {
-    for (let id = 1; id <= count; id++) {
-      poll(id);
-      const idx = id - 1;
-      const start = view.getUint32(starts + idx * 4, true),
-        end = view.getUint32(ends + idx * 4, true);
-      const typeID = view.getUint16(types + idx * 2, true);
-      const base = values + view.getUint32(valueStarts + idx * 4, true) * 4;
-      const fields = FRAME_SCHEMAS[typeID][1];
-      const visibleMask = VISIBLE_FIELD_MASKS[typeID];
-      let mask = 0;
+    } else {
+      const base = values + baseWord * 4;
       for (let index = 0; index < fields.length; index++) {
         if (
           (visibleMask & (1 << index)) !== 0 &&
@@ -456,31 +645,19 @@ export function decodeFrame(
       ) {
         mask |= 1 << fields.length;
       }
-      const Constructor = resolveNodeConstructor(typeID, mask);
-      nodes[id] = new Constructor(
-        start,
-        end,
-        lineCursor.locFromRange(start, end),
-        mask,
-      );
     }
-  }
-  // Pass 2: materialize node fields and link `.parent` pointers directly from
-  // each schema's precomputed child-field bitmask.
-  for (let id = 1; id <= count; id++) {
-    poll(id);
-    const idx = id - 1;
-    const node = nodes[id];
-    const typeID = typesU16
-      ? typesU16[idx]
-      : view.getUint16(types + idx * 2, true);
+    const Constructor = resolveNodeConstructor(typeID, mask);
+    return new Constructor(start, end, loc, mask);
+  };
+  const populateNodeFields = (
+    node: FrameNode,
+    typeID: number,
+    baseWord: number,
+  ): void => {
     const fields = FRAME_SCHEMAS[typeID][1];
     const childMask = CHILD_FIELD_MASKS[typeID];
     const visibleMask = VISIBLE_FIELD_MASKS[typeID];
-    const baseWord = valueStartsU32
-      ? valueStartsU32[idx]
-      : view.getUint32(valueStarts + idx * 4, true);
-    let pattern: unknown, flags: unknown, cooked: unknown, raw: unknown;
+    let pattern: unknown, flagsVal: unknown, cooked: unknown, raw: unknown;
     for (let i = 0; i < fields.length; i++) {
       const encoded = valuesU32
         ? valuesU32[baseWord + i]
@@ -571,7 +748,7 @@ export function decodeFrame(
       } else if (fieldName === '$regexPattern') {
         pattern = value;
       } else if (fieldName === '$regexFlags') {
-        flags = value;
+        flagsVal = value;
       } else if (fieldName === '$cooked') {
         cooked = value;
       } else if (fieldName === '$raw') {
@@ -579,10 +756,10 @@ export function decodeFrame(
       }
     }
     if (typeID === LITERAL_TYPE_ID) {
-      if (typeof pattern === 'string' && typeof flags === 'string') {
-        node.regex = { pattern, flags };
+      if (typeof pattern === 'string' && typeof flagsVal === 'string') {
+        node.regex = { pattern, flags: flagsVal };
         try {
-          node.value = new RegExp(pattern, flags);
+          node.value = new RegExp(pattern, flagsVal);
         } catch {
           node.value = null;
         }
@@ -590,6 +767,990 @@ export function decodeFrame(
       if (typeof node.bigint === 'string') node.value = BigInt(node.bigint);
     } else if (typeID === TEMPLATE_ELEMENT_TYPE_ID) {
       node.value = { cooked, raw };
+    }
+  };
+  const lineCursor = createLineCursor(lineStarts);
+  const isStrictPostOrder = (flags & FLAG_STRICT_POST_ORDER) !== 0;
+  if (
+    isStrictPostOrder &&
+    typesU16 &&
+    startsU32 &&
+    endsU32 &&
+    valueStartsU32 &&
+    valuesU32 &&
+    listsU32
+  ) {
+    // Single-pass monomorphic decoding: strict post-order guarantees every
+    // referenced child ID is strictly less than the current node ID, so hot
+    // node types materialize directly via static object literals with final
+    // property values and immediate `.parent` linkage.
+    const readAlignedList = (payload: number): Array<FrameNode | null> => {
+      const length = listsU32[payload];
+      if (length === 0) return [];
+      const result = new Array<FrameNode | null>(length);
+      const listStart = payload + 1;
+      for (let j = 0; j < length; j++) {
+        poll(j);
+        const childID = listsU32[listStart + j];
+        result[j] = childID === 0 ? null : nodes[childID];
+      }
+      return result;
+    };
+    const decodeAlignedNode = (
+      typeID: number,
+      start: number,
+      end: number,
+      loc: SourceLocation,
+      baseWord: number,
+    ): FrameNode | null => {
+      switch (typeID) {
+        case TYPE_IDENTIFIER: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29;
+          if (t1 !== 3) return null;
+          if (t0 === 7 && t2 === 7 && t3 === 7) {
+            return {
+              type: 'Identifier',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              name: readString(w1 & MASK),
+              parent: undefined,
+            };
+          }
+          if (t0 === 2 && (t2 === 4 || t2 === 5)) {
+            if (t3 === 7) {
+              const decorators = readAlignedList(w0 & MASK);
+              const node: FrameNode = {
+                type: 'Identifier',
+                start,
+                end,
+                range: [start, end],
+                loc,
+                decorators,
+                name: readString(w1 & MASK),
+                optional: t2 === 5,
+                parent: undefined,
+              };
+              if (decorators.length > 0) linkList(decorators, node);
+              return node;
+            }
+            if (t3 <= 1) {
+              const decorators = readAlignedList(w0 & MASK);
+              const typeAnnotation = t3 === 1 ? nodes[w3 & MASK] : null;
+              const node: FrameNode = {
+                type: 'Identifier',
+                start,
+                end,
+                range: [start, end],
+                loc,
+                decorators,
+                name: readString(w1 & MASK),
+                optional: t2 === 5,
+                typeAnnotation,
+                parent: undefined,
+              };
+              if (decorators.length > 0) linkList(decorators, node);
+              linkChild(typeAnnotation, node);
+              return node;
+            }
+          }
+          return null;
+        }
+        case LITERAL_TYPE_ID: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3],
+            w4 = valuesU32[baseWord + 4];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29,
+            t4 = w4 >>> 29;
+          if (t0 === 7 || t1 !== 3) return null;
+          if (t2 === 7 && t3 === 7 && t4 === 7) {
+            let value: unknown;
+            if (t0 === 3) value = readString(w0 & MASK);
+            else if (t0 === 6)
+              value = view.getFloat64(numbers + (w0 & MASK) * 8, true);
+            else if (t0 === 5) value = true;
+            else if (t0 === 4) value = false;
+            else if (t0 === 0) value = null;
+            else return null;
+            return {
+              type: 'Literal',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              value,
+              raw: readString(w1 & MASK),
+              parent: undefined,
+            };
+          }
+          if (t2 === 7 && t3 === 3 && t4 === 3) {
+            const pattern = readString(w3 & MASK);
+            const regexFlags = readString(w4 & MASK);
+            let value: RegExp | null;
+            try {
+              value = new RegExp(pattern, regexFlags);
+            } catch {
+              value = null;
+            }
+            return {
+              type: 'Literal',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              value,
+              raw: readString(w1 & MASK),
+              regex: { pattern, flags: regexFlags },
+              parent: undefined,
+            };
+          }
+          if (t2 === 3 && t3 === 7 && t4 === 7) {
+            const bigint = readString(w2 & MASK);
+            return {
+              type: 'Literal',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              value: BigInt(bigint),
+              raw: readString(w1 & MASK),
+              bigint,
+              parent: undefined,
+            };
+          }
+          return null;
+        }
+        case TYPE_MEMBER_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29;
+          if (
+            t0 > 1 ||
+            t1 > 1 ||
+            (t2 !== 4 && t2 !== 5) ||
+            (t3 !== 4 && t3 !== 5)
+          ) {
+            return null;
+          }
+          const object = t0 === 1 ? nodes[w0 & MASK] : null;
+          const property = t1 === 1 ? nodes[w1 & MASK] : null;
+          const node: FrameNode = {
+            type: 'MemberExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            object,
+            property,
+            computed: t2 === 5,
+            optional: t3 === 5,
+            parent: undefined,
+          };
+          linkChild(object, node);
+          linkChild(property, node);
+          return node;
+        }
+        case TYPE_CALL_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29;
+          if (t0 > 1 || t1 !== 2 || (t2 !== 4 && t2 !== 5)) return null;
+          if (t3 === 7) {
+            const callee = t0 === 1 ? nodes[w0 & MASK] : null;
+            const args = readAlignedList(w1 & MASK);
+            const node: FrameNode = {
+              type: 'CallExpression',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              callee,
+              arguments: args,
+              optional: t2 === 5,
+              parent: undefined,
+            };
+            linkChild(callee, node);
+            if (args.length > 0) linkList(args, node);
+            return node;
+          }
+          if (t3 <= 1) {
+            const callee = t0 === 1 ? nodes[w0 & MASK] : null;
+            const args = readAlignedList(w1 & MASK);
+            const typeArguments = t3 === 1 ? nodes[w3 & MASK] : null;
+            const node: FrameNode = {
+              type: 'CallExpression',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              callee,
+              arguments: args,
+              optional: t2 === 5,
+              typeArguments,
+              parent: undefined,
+            };
+            linkChild(callee, node);
+            linkChild(typeArguments, node);
+            if (args.length > 0) linkList(args, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_PROPERTY: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3],
+            w4 = valuesU32[baseWord + 4],
+            w5 = valuesU32[baseWord + 5],
+            w6 = valuesU32[baseWord + 6];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29,
+            t4 = w4 >>> 29,
+            t5 = w5 >>> 29,
+            t6 = w6 >>> 29;
+          if (
+            t0 > 1 ||
+            t1 > 1 ||
+            t2 !== 3 ||
+            (t3 !== 4 && t3 !== 5) ||
+            (t4 !== 4 && t4 !== 5) ||
+            (t5 !== 4 && t5 !== 5)
+          ) {
+            return null;
+          }
+          if (t6 === 7) {
+            const key = t0 === 1 ? nodes[w0 & MASK] : null;
+            const value = t1 === 1 ? nodes[w1 & MASK] : null;
+            const node: FrameNode = {
+              type: 'Property',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              key,
+              value,
+              kind: readString(w2 & MASK),
+              method: t3 === 5,
+              shorthand: t4 === 5,
+              computed: t5 === 5,
+              parent: undefined,
+            };
+            linkChild(key, node);
+            linkChild(value, node);
+            return node;
+          }
+          if (t6 === 4 || t6 === 5) {
+            const key = t0 === 1 ? nodes[w0 & MASK] : null;
+            const value = t1 === 1 ? nodes[w1 & MASK] : null;
+            const node: FrameNode = {
+              type: 'Property',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              key,
+              value,
+              kind: readString(w2 & MASK),
+              method: t3 === 5,
+              shorthand: t4 === 5,
+              computed: t5 === 5,
+              optional: t6 === 5,
+              parent: undefined,
+            };
+            linkChild(key, node);
+            linkChild(value, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_EXPRESSION_STATEMENT: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29;
+          if (t0 > 1) return null;
+          if (t1 === 7) {
+            const expression = t0 === 1 ? nodes[w0 & MASK] : null;
+            const node: FrameNode = {
+              type: 'ExpressionStatement',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              expression,
+              parent: undefined,
+            };
+            linkChild(expression, node);
+            return node;
+          }
+          if (t1 === 3) {
+            const expression = t0 === 1 ? nodes[w0 & MASK] : null;
+            const node: FrameNode = {
+              type: 'ExpressionStatement',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              expression,
+              directive: readString(w1 & MASK),
+              parent: undefined,
+            };
+            linkChild(expression, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_BINARY_EXPRESSION:
+        case TYPE_LOGICAL_EXPRESSION:
+        case TYPE_ASSIGNMENT_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 > 1 || t1 !== 3 || t2 > 1) return null;
+          return makeBinaryLike(
+            FRAME_SCHEMAS[typeID][0],
+            start,
+            end,
+            loc,
+            t0 === 1 ? nodes[w0 & MASK] : null,
+            readString(w1 & MASK),
+            t2 === 1 ? nodes[w2 & MASK] : null,
+          );
+        }
+        case TYPE_BLOCK_STATEMENT: {
+          const w0 = valuesU32[baseWord];
+          if (w0 >>> 29 !== 2) return null;
+          const body = readAlignedList(w0 & MASK);
+          const node: FrameNode = {
+            type: 'BlockStatement',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            body,
+            parent: undefined,
+          };
+          if (body.length > 0) linkList(body, node);
+          return node;
+        }
+        case TYPE_VARIABLE_DECLARATOR: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 > 1 || t1 > 1) return null;
+          if (t2 === 7) {
+            const idNode = t0 === 1 ? nodes[w0 & MASK] : null;
+            const init = t1 === 1 ? nodes[w1 & MASK] : null;
+            const node: FrameNode = {
+              type: 'VariableDeclarator',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              id: idNode,
+              init,
+              parent: undefined,
+            };
+            linkChild(idNode, node);
+            linkChild(init, node);
+            return node;
+          }
+          if (t2 === 4 || t2 === 5) {
+            const idNode = t0 === 1 ? nodes[w0 & MASK] : null;
+            const init = t1 === 1 ? nodes[w1 & MASK] : null;
+            const node: FrameNode = {
+              type: 'VariableDeclarator',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              id: idNode,
+              init,
+              definite: t2 === 5,
+              parent: undefined,
+            };
+            linkChild(idNode, node);
+            linkChild(init, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_VARIABLE_DECLARATION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 !== 2 || t2 !== 3) return null;
+          if (t1 === 7) {
+            const declarations = readAlignedList(w0 & MASK);
+            const node: FrameNode = {
+              type: 'VariableDeclaration',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              declarations,
+              kind: readString(w2 & MASK),
+              parent: undefined,
+            };
+            if (declarations.length > 0) linkList(declarations, node);
+            return node;
+          }
+          if (t1 === 4 || t1 === 5) {
+            const declarations = readAlignedList(w0 & MASK);
+            const node: FrameNode = {
+              type: 'VariableDeclaration',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              declarations,
+              declare: t1 === 5,
+              kind: readString(w2 & MASK),
+              parent: undefined,
+            };
+            if (declarations.length > 0) linkList(declarations, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_OBJECT_EXPRESSION: {
+          const w0 = valuesU32[baseWord];
+          if (w0 >>> 29 !== 2) return null;
+          const properties = readAlignedList(w0 & MASK);
+          const node: FrameNode = {
+            type: 'ObjectExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            properties,
+            parent: undefined,
+          };
+          if (properties.length > 0) linkList(properties, node);
+          return node;
+        }
+        case TYPE_ARRAY_EXPRESSION: {
+          const w0 = valuesU32[baseWord];
+          if (w0 >>> 29 !== 2) return null;
+          const elements = readAlignedList(w0 & MASK);
+          const node: FrameNode = {
+            type: 'ArrayExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            elements,
+            parent: undefined,
+          };
+          if (elements.length > 0) linkList(elements, node);
+          return node;
+        }
+        case TYPE_TS_TYPE_ANNOTATION: {
+          const w0 = valuesU32[baseWord];
+          const t0 = w0 >>> 29;
+          if (t0 > 1) return null;
+          const typeAnnotation = t0 === 1 ? nodes[w0 & MASK] : null;
+          const node: FrameNode = {
+            type: 'TSTypeAnnotation',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            typeAnnotation,
+            parent: undefined,
+          };
+          linkChild(typeAnnotation, node);
+          return node;
+        }
+        case TYPE_TS_TYPE_REFERENCE: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29;
+          if (t0 > 1) return null;
+          if (t1 === 7) {
+            const typeName = t0 === 1 ? nodes[w0 & MASK] : null;
+            const node: FrameNode = {
+              type: 'TSTypeReference',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              typeName,
+              parent: undefined,
+            };
+            linkChild(typeName, node);
+            return node;
+          }
+          if (t1 <= 1) {
+            const typeName = t0 === 1 ? nodes[w0 & MASK] : null;
+            const typeArguments = t1 === 1 ? nodes[w1 & MASK] : null;
+            const node: FrameNode = {
+              type: 'TSTypeReference',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              typeName,
+              typeArguments,
+              parent: undefined,
+            };
+            linkChild(typeName, node);
+            linkChild(typeArguments, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_RETURN_STATEMENT:
+        case TYPE_SPREAD_ELEMENT:
+        case TYPE_AWAIT_EXPRESSION: {
+          const w0 = valuesU32[baseWord];
+          const t0 = w0 >>> 29;
+          if (t0 > 1) return null;
+          return makeArgumentNode(
+            FRAME_SCHEMAS[typeID][0],
+            start,
+            end,
+            loc,
+            t0 === 1 ? nodes[w0 & MASK] : null,
+          );
+        }
+        case TYPE_IF_STATEMENT:
+        case TYPE_CONDITIONAL_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 > 1 || t1 > 1 || t2 > 1) return null;
+          return makeBranchNode(
+            FRAME_SCHEMAS[typeID][0],
+            start,
+            end,
+            loc,
+            t0 === 1 ? nodes[w0 & MASK] : null,
+            t1 === 1 ? nodes[w1 & MASK] : null,
+            t2 === 1 ? nodes[w2 & MASK] : null,
+          );
+        }
+        case TYPE_UNARY_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 !== 3 || (t1 !== 4 && t1 !== 5) || t2 > 1) return null;
+          const argument = t2 === 1 ? nodes[w2 & MASK] : null;
+          const node: FrameNode = {
+            type: 'UnaryExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            operator: readString(w0 & MASK),
+            prefix: t1 === 5,
+            argument,
+            parent: undefined,
+          };
+          linkChild(argument, node);
+          return node;
+        }
+        case TYPE_THIS_EXPRESSION:
+          return {
+            type: 'ThisExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            parent: undefined,
+          };
+        case TYPE_ARROW_FUNCTION_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3],
+            w4 = valuesU32[baseWord + 4],
+            w5 = valuesU32[baseWord + 5],
+            w6 = valuesU32[baseWord + 6],
+            w7 = valuesU32[baseWord + 7];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29,
+            t4 = w4 >>> 29,
+            t5 = w5 >>> 29,
+            t6 = w6 >>> 29,
+            t7 = w7 >>> 29;
+          if (
+            t0 !== 0 ||
+            t1 !== 2 ||
+            t2 > 1 ||
+            (t3 !== 4 && t3 !== 5) ||
+            (t4 !== 4 && t4 !== 5) ||
+            (t5 !== 4 && t5 !== 5) ||
+            t6 !== 7
+          ) {
+            return null;
+          }
+          if (t7 === 7) {
+            const params = readAlignedList(w1 & MASK);
+            const body = t2 === 1 ? nodes[w2 & MASK] : null;
+            const node: FrameNode = {
+              type: 'ArrowFunctionExpression',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              id: null,
+              params,
+              body,
+              generator: t3 === 5,
+              async: t4 === 5,
+              expression: t5 === 5,
+              parent: undefined,
+            };
+            if (params.length > 0) linkList(params, node);
+            linkChild(body, node);
+            return node;
+          }
+          if (t7 <= 1) {
+            const params = readAlignedList(w1 & MASK);
+            const body = t2 === 1 ? nodes[w2 & MASK] : null;
+            const returnType = t7 === 1 ? nodes[w7 & MASK] : null;
+            const node: FrameNode = {
+              type: 'ArrowFunctionExpression',
+              start,
+              end,
+              range: [start, end],
+              loc,
+              id: null,
+              params,
+              body,
+              generator: t3 === 5,
+              async: t4 === 5,
+              expression: t5 === 5,
+              returnType,
+              parent: undefined,
+            };
+            if (params.length > 0) linkList(params, node);
+            linkChild(returnType, node);
+            linkChild(body, node);
+            return node;
+          }
+          return null;
+        }
+        case TYPE_NEW_EXPRESSION: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 > 1 || t1 !== 2 || t2 !== 7) return null;
+          const callee = t0 === 1 ? nodes[w0 & MASK] : null;
+          const args = readAlignedList(w1 & MASK);
+          const node: FrameNode = {
+            type: 'NewExpression',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            callee,
+            arguments: args,
+            parent: undefined,
+          };
+          linkChild(callee, node);
+          if (args.length > 0) linkList(args, node);
+          return node;
+        }
+        case TYPE_TEMPLATE_LITERAL: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1];
+          if (w0 >>> 29 !== 2 || w1 >>> 29 !== 2) return null;
+          const expressions = readAlignedList(w0 & MASK);
+          const quasis = readAlignedList(w1 & MASK);
+          const node: FrameNode = {
+            type: 'TemplateLiteral',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            expressions,
+            quasis,
+            parent: undefined,
+          };
+          if (quasis.length > 0) linkList(quasis, node);
+          if (expressions.length > 0) linkList(expressions, node);
+          return node;
+        }
+        case TEMPLATE_ELEMENT_TYPE_ID: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if ((t0 !== 4 && t0 !== 5) || (t1 !== 3 && t1 !== 0) || t2 !== 3) {
+            return null;
+          }
+          return {
+            type: 'TemplateElement',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            tail: t0 === 5,
+            value: {
+              cooked: t1 === 3 ? readString(w1 & MASK) : null,
+              raw: readString(w2 & MASK),
+            },
+            parent: undefined,
+          };
+        }
+        case TYPE_JSX_IDENTIFIER: {
+          const w0 = valuesU32[baseWord];
+          if (w0 >>> 29 !== 3) return null;
+          return {
+            type: 'JSXIdentifier',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            name: readString(w0 & MASK),
+            parent: undefined,
+          };
+        }
+        case TYPE_JSX_ATTRIBUTE: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29;
+          if (t0 > 1 || t1 > 1) return null;
+          const name = t0 === 1 ? nodes[w0 & MASK] : null;
+          const value = t1 === 1 ? nodes[w1 & MASK] : null;
+          const node: FrameNode = {
+            type: 'JSXAttribute',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            name,
+            value,
+            parent: undefined,
+          };
+          linkChild(name, node);
+          linkChild(value, node);
+          return node;
+        }
+        case TYPE_JSX_EXPRESSION_CONTAINER: {
+          const w0 = valuesU32[baseWord];
+          const t0 = w0 >>> 29;
+          if (t0 > 1) return null;
+          const expression = t0 === 1 ? nodes[w0 & MASK] : null;
+          const node: FrameNode = {
+            type: 'JSXExpressionContainer',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            expression,
+            parent: undefined,
+          };
+          linkChild(expression, node);
+          return node;
+        }
+        case TYPE_JSX_OPENING_ELEMENT: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2],
+            w3 = valuesU32[baseWord + 3];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29,
+            t3 = w3 >>> 29;
+          if (t0 > 1 || t1 !== 2 || (t2 !== 4 && t2 !== 5) || t3 !== 7) {
+            return null;
+          }
+          const name = t0 === 1 ? nodes[w0 & MASK] : null;
+          const attributes = readAlignedList(w1 & MASK);
+          const node: FrameNode = {
+            type: 'JSXOpeningElement',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            name,
+            attributes,
+            selfClosing: t2 === 5,
+            parent: undefined,
+          };
+          linkChild(name, node);
+          if (attributes.length > 0) linkList(attributes, node);
+          return node;
+        }
+        case TYPE_JSX_ELEMENT: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1],
+            w2 = valuesU32[baseWord + 2];
+          const t0 = w0 >>> 29,
+            t1 = w1 >>> 29,
+            t2 = w2 >>> 29;
+          if (t0 > 1 || t1 !== 2 || t2 > 1) return null;
+          const openingElement = t0 === 1 ? nodes[w0 & MASK] : null;
+          const children = readAlignedList(w1 & MASK);
+          const closingElement = t2 === 1 ? nodes[w2 & MASK] : null;
+          const node: FrameNode = {
+            type: 'JSXElement',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            openingElement,
+            children,
+            closingElement,
+            parent: undefined,
+          };
+          linkChild(openingElement, node);
+          if (children.length > 0) linkList(children, node);
+          linkChild(closingElement, node);
+          return node;
+        }
+        case TYPE_JSX_TEXT: {
+          const w0 = valuesU32[baseWord],
+            w1 = valuesU32[baseWord + 1];
+          if (w0 >>> 29 !== 3 || w1 >>> 29 !== 3) return null;
+          return {
+            type: 'JSXText',
+            start,
+            end,
+            range: [start, end],
+            loc,
+            value: readString(w0 & MASK),
+            raw: readString(w1 & MASK),
+            parent: undefined,
+          };
+        }
+        default:
+          return null;
+      }
+    };
+    for (let id = 1; id <= count; id++) {
+      poll(id);
+      const idx = id - 1;
+      const start = startsU32[idx];
+      const end = endsU32[idx];
+      const loc = lineCursor.locFromRange(start, end);
+      const typeID = typesU16[idx];
+      const baseWord = valueStartsU32[idx];
+      const fastNode = decodeAlignedNode(typeID, start, end, loc, baseWord);
+      if (fastNode !== null) {
+        nodes[id] = fastNode;
+      } else {
+        const node = createGenericNode(typeID, start, end, loc, baseWord);
+        populateNodeFields(node, typeID, baseWord);
+        nodes[id] = node;
+      }
+    }
+  } else if (isStrictPostOrder) {
+    // Unaligned / big-endian strict post-order single-pass fallback.
+    for (let id = 1; id <= count; id++) {
+      poll(id);
+      const idx = id - 1;
+      const start = view.getUint32(starts + idx * 4, true);
+      const end = view.getUint32(ends + idx * 4, true);
+      const typeID = view.getUint16(types + idx * 2, true);
+      const baseWord = view.getUint32(valueStarts + idx * 4, true);
+      const node = createGenericNode(
+        typeID,
+        start,
+        end,
+        lineCursor.locFromRange(start, end),
+        baseWord,
+      );
+      populateNodeFields(node, typeID, baseWord);
+      nodes[id] = node;
+    }
+  } else {
+    // Legacy 2-pass fallback for frames without the strict post-order flag.
+    if (typesU16 && startsU32 && endsU32 && valueStartsU32) {
+      for (let id = 1; id <= count; id++) {
+        poll(id);
+        const idx = id - 1;
+        const start = startsU32[idx];
+        const end = endsU32[idx];
+        nodes[id] = createGenericNode(
+          typesU16[idx],
+          start,
+          end,
+          lineCursor.locFromRange(start, end),
+          valueStartsU32[idx],
+        );
+      }
+      for (let id = 1; id <= count; id++) {
+        poll(id);
+        const idx = id - 1;
+        populateNodeFields(nodes[id], typesU16[idx], valueStartsU32[idx]);
+      }
+    } else {
+      for (let id = 1; id <= count; id++) {
+        poll(id);
+        const idx = id - 1;
+        const start = view.getUint32(starts + idx * 4, true);
+        const end = view.getUint32(ends + idx * 4, true);
+        nodes[id] = createGenericNode(
+          view.getUint16(types + idx * 2, true),
+          start,
+          end,
+          lineCursor.locFromRange(start, end),
+          view.getUint32(valueStarts + idx * 4, true),
+        );
+      }
+      for (let id = 1; id <= count; id++) {
+        poll(id);
+        const idx = id - 1;
+        populateNodeFields(
+          nodes[id],
+          view.getUint16(types + idx * 2, true),
+          view.getUint32(valueStarts + idx * 4, true),
+        );
+      }
     }
   }
   // ESLint sets `Program.parent = null` (Traverser starts at `_traverse(ast, null)`).
@@ -622,44 +1783,37 @@ export function decodeFrame(
       tokenEnds[index] = view.getUint32(tokenEndsOffset + index * 4, true);
     }
   }
-  const comments: DecodedFrame['comments'] = [];
-  for (let index = 0; index < commentCount; index++) {
-    poll(index);
-    let kind: number, start: number, end: number;
-    if (commentsU32) {
-      const cIdx = index * 3;
-      kind = commentsU32[cIdx];
-      start = commentsU32[cIdx + 1];
-      end = commentsU32[cIdx + 2];
-    } else {
+  const commentData = new Uint32Array(commentCount * 3);
+  if (commentsU32) {
+    commentData.set(commentsU32);
+  } else {
+    for (let index = 0; index < commentCount; index++) {
+      poll(index);
       const base = commentsOffset + index * 12;
-      kind = view.getUint32(base, true);
-      start = view.getUint32(base + 4, true);
-      end = view.getUint32(base + 8, true);
+      const cIdx = index * 3;
+      commentData[cIdx] = view.getUint32(base, true);
+      commentData[cIdx + 1] = view.getUint32(base + 4, true);
+      commentData[cIdx + 2] = view.getUint32(base + 8, true);
     }
-    const type = kind === 1 ? 'Block' : kind === 2 ? 'Shebang' : 'Line';
-    const valueEnd =
-      kind === 1 && end - start >= 4 && text.endsWith('*/', end)
-        ? end - 2
-        : end;
-    comments.push({
-      type,
-      value: text.slice(start + 2, valueEnd),
-      start,
-      end,
-    });
   }
   checkFrameCancellation(cancelFlag);
+  let cachedComments: FrameComment[] | undefined;
   return {
     ast: nodes[root],
     nodes,
     text,
     utf16ToByte,
-    hasBOM: (flags & 1) !== 0,
+    hasBOM: (flags & FLAG_HAS_BOM) !== 0,
     lineStarts,
     tokenTypes,
     tokenStarts,
     tokenEnds,
-    comments,
+    commentData,
+    get comments(): FrameComment[] {
+      if (cachedComments === undefined) {
+        cachedComments = materializeFrameComments(commentData, text);
+      }
+      return cachedComments;
+    },
   };
 }
