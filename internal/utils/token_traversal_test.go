@@ -283,3 +283,45 @@ func TestTokenTraversalDeepAndWide(t *testing.T) {
 		})
 	}
 }
+
+func TestForEachTokenRangeMatchesForEachToken(t *testing.T) {
+	type tokenSpan struct {
+		kind       ast.Kind
+		start, end int
+	}
+	collectExpected := func(sf *ast.SourceFile) []tokenSpan {
+		var want []tokenSpan
+		ForEachToken(sf.AsNode(), func(tok *ast.Node) {
+			r := TrimNodeTextRange(sf, tok)
+			if r.Pos() < r.End() {
+				want = append(want, tokenSpan{tok.Kind, r.Pos(), r.End()})
+			}
+		}, sf)
+		return want
+	}
+	collectActual := func(sf *ast.SourceFile, limit int) []tokenSpan {
+		var got []tokenSpan
+		ForEachTokenRange(sf.AsNode(), func(kind ast.Kind, start, end int) bool {
+			got = append(got, tokenSpan{kind, start, end})
+			return limit >= 0 && len(got) >= limit
+		}, sf)
+		return got
+	}
+
+	sf := parseTokenTraversalSource(tokenTraversalSource)
+	got := collectActual(sf, -1)
+	want := collectExpected(sf)
+	if !slices.Equal(got, want) {
+		t.Fatalf("ForEachTokenRange mismatch:\ngot  %v\nwant %v", got, want)
+	}
+	if len(want) < 5 {
+		t.Fatalf("expected at least 5 tokens, got %d", len(want))
+	}
+	// Verify early-stop returns exact prefix.
+	for _, stopAt := range []int{1, 3, len(want) / 2, len(want)} {
+		prefix := collectActual(sf, stopAt)
+		if !slices.Equal(prefix, want[:stopAt]) {
+			t.Fatalf("ForEachTokenRange stopAt=%d mismatch: got %d tokens, want %d", stopAt, len(prefix), stopAt)
+		}
+	}
+}

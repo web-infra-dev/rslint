@@ -835,3 +835,120 @@ func TestHasLocalTypeOrValueDeclarationBoundMatchesUnbound(t *testing.T) {
 		})
 	}
 }
+
+func TestUnusedVariablesOptimizationsParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("memoized nested container assignment classification matches uncached ClassifyReference", func(t *testing.T) {
+		t.Parallel()
+		source := `
+let a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8;
+const nestedRead = { x: { y: { z: [a, b, { k: c }] } } };
+({ x: { y: { z: [d, e = a, { k: f }] } } } = nestedRead as any);
+const badSatisfies = [{ m: { n: g } } satisfies unknown];
+let i = 9, j = 10;
+([({ p: { q: i } } as any) as any] = [{ p: { q: j } }]);
+void [badSatisfies, h];
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/nested_assign.ts",
+			PathKey:  "/nested_assign.ts",
+		}, source, core.ScriptKindTS)
+		manager := scope.Build(sf, scope.Options{CollectReferences: true})
+		collected := CollectBaseUnusedVariables(manager, nil)
+
+		for _, lv := range collected.AllVars {
+			for _, cr := range lv.Refs {
+				wantRead, wantWrite := ClassifyReference(cr.Ref.Identifier, manager.PatternTargets)
+				if cr.IsRead != wantRead || cr.IsWrite != wantWrite {
+					t.Errorf("var %q at %d: cached (%v,%v) != uncached (%v,%v)",
+						lv.Name, cr.Ref.Identifier.Pos(), cr.IsRead, cr.IsWrite, wantRead, wantWrite)
+				}
+			}
+		}
+		// d, e, f are write-only inside destructuring assignment (unused); a, b, c, g, j are read (used).
+		for _, name := range []string{"d", "e", "f"} {
+			if lv := collected.Lookup(manager.Global, name); lv == nil || IsVariableUsed(lv) {
+				t.Errorf("expected %q to be unused (write-only destructuring target)", name)
+			}
+		}
+		for _, name := range []string{"a", "b", "c", "g", "j"} {
+			if lv := collected.Lookup(manager.Global, name); lv == nil || !IsVariableUsed(lv) {
+				t.Errorf("expected %q to be used", name)
+			}
+		}
+	})
+
+	t.Run("markIdentifiersInPattern handles direct and nested scopes accurately", func(t *testing.T) {
+		t.Parallel()
+		source := `
+type OuterType = string;
+const defaultVal = 1;
+export type SimpleFn = (paramA: OuterType, paramB: number) => void;
+export type NestedFn = (cb: (innerParam: OuterType) => void, mapped: { [K in keyof OuterType]: K }) => void;
+export class Box {
+  set value(v = (() => { const innerUsed = defaultVal; return innerUsed; })()) {}
+}
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/pattern_scopes.ts",
+			PathKey:  "/pattern_scopes.ts",
+		}, source, core.ScriptKindTS)
+		manager := scope.Build(sf, scope.Options{CollectReferences: true})
+		collected := CollectBaseUnusedVariables(manager, nil)
+
+		for i := range collected.AllVars {
+			lv := &collected.AllVars[i]
+			if !IsVariableUsed(lv) {
+				t.Errorf("expected variable %q in scope kind %d to be marked used", lv.Name, lv.Scope.Kind)
+			}
+		}
+	})
+
+	t.Run("for-in-of single return, direct exports, and type-only imports", func(t *testing.T) {
+		t.Parallel()
+		source := `
+import type { TypeOnly } from './types';
+import { valImp } from './vals';
+export const exportedTop = 1;
+namespace NS {
+  export const exportedNS = 2;
+  const unusedNS = 3;
+}
+function run(obj: Record<string, number>, items: [number, number][]) {
+  const localUnused = 1;
+  for (const key in obj) return key ? 1 : 0;
+  for (const [first, second] of items) { return; }
+  const x: TypeOnly = valImp as any;
+  return x;
+}
+`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/micro_trims.ts",
+			PathKey:  "/micro_trims.ts",
+		}, source, core.ScriptKindTS)
+		manager := scope.Build(sf, scope.Options{CollectReferences: true})
+		collected := CollectBaseUnusedVariables(manager, nil)
+
+		usedByName := map[string]bool{}
+		for i := range collected.AllVars {
+			lv := &collected.AllVars[i]
+			usedByName[lv.Name] = IsVariableUsed(lv)
+		}
+		for name, want := range map[string]bool{
+			"TypeOnly":    true,
+			"valImp":      true,
+			"exportedTop": true,
+			"exportedNS":  true,
+			"unusedNS":    false,
+			"localUnused": false,
+			"key":         true,
+			"first":       true,
+			"second":      false,
+		} {
+			if got := usedByName[name]; got != want {
+				t.Errorf("IsVariableUsed(%q) = %v, want %v", name, got, want)
+			}
+		}
+	})
+}

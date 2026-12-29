@@ -21,6 +21,7 @@ type builder struct {
 	collectReferences bool
 	isJSFile          bool
 	pruneJSDoc        bool
+	mayHaveVar        bool
 	referenceNames    map[string]struct{}
 
 	scopeChunk    []Scope
@@ -84,33 +85,46 @@ func hasDuplicateVarNames(vars []*Variable) bool {
 }
 
 func (b *builder) finalizeVars() {
-	if b.totalVars == 0 {
-		return
-	}
-	slab := make([]*Variable, b.totalVars)
-	offset := 0
-	for _, s := range b.manager.Scopes {
-		if n := int(s.varCount); n > 0 {
-			s.Vars = slab[offset : offset : offset+n]
-			offset += n
+	if b.totalVars > 0 {
+		slab := make([]*Variable, b.totalVars)
+		offset := 0
+		for _, s := range b.manager.Scopes {
+			if n := int(s.varCount); n > 0 {
+				s.Vars = slab[offset : offset : offset+n]
+				offset += n
+			}
+		}
+		remaining := b.totalVars
+		appendChunk := func(chunk []Variable) {
+			count := min(len(chunk), remaining)
+			for i := range count {
+				v := &chunk[i]
+				v.Scope.Vars = append(v.Scope.Vars, v)
+			}
+			remaining -= count
+		}
+		appendChunk(b.firstVarChunk)
+		for _, chunk := range b.varChunks {
+			appendChunk(chunk)
+		}
+		for _, s := range b.manager.Scopes {
+			if len(s.Vars) > smallScopeMapThreshold || hasDuplicateVarNames(s.Vars) {
+				s.buildByName()
+			}
 		}
 	}
-	remaining := b.totalVars
-	appendChunk := func(chunk []Variable) {
-		count := min(len(chunk), remaining)
-		for i := range count {
-			v := &chunk[i]
-			v.Scope.Vars = append(v.Scope.Vars, v)
-		}
-		remaining -= count
-	}
-	appendChunk(b.firstVarChunk)
-	for _, chunk := range b.varChunks {
-		appendChunk(chunk)
-	}
+	// Precompute lookupParent in parent-before-child pre-order so resolveName
+	// skips empty intermediate scopes (blocks, arrows, class field initializers)
+	// that hold neither declarations nor an implicit `arguments` binding.
 	for _, s := range b.manager.Scopes {
-		if len(s.Vars) > smallScopeMapThreshold || hasDuplicateVarNames(s.Vars) {
-			s.buildByName()
+		s.hasLookupParent = true
+		if s.Parent == nil {
+			continue
+		}
+		if len(s.Parent.Vars) > 0 || s.Parent.hasImplicitArguments() {
+			s.lookupParent = s.Parent
+		} else {
+			s.lookupParent = s.Parent.lookupParent
 		}
 	}
 }
@@ -298,7 +312,7 @@ func (b *builder) hoistStatement(stmt *ast.Node, s *Scope, blockScope bool) {
 	}
 	b.hoistFunctionsThroughScopeLessStatement(stmt, s)
 
-	if blockScope {
+	if blockScope || !b.mayHaveVar {
 		return
 	}
 	// For variable-scope hoisting, recurse into statement containers to collect
@@ -928,6 +942,14 @@ func (b *builder) visitExpression(expr *ast.Node, parent *Scope) {
 			b.visitExpression(tr.TypeName, parent)
 			if tr.TypeArguments != nil {
 				b.visitExpressionList(tr.TypeArguments.Nodes, parent)
+			}
+			return
+		case ast.KindImportType:
+			// Argument, Attributes, and Qualifier name external module syntax
+			// rather than local bindings or scopes; only TypeArguments remain
+			// local type references / nested scopes.
+			if it := expr.AsImportTypeNode(); it != nil && it.TypeArguments != nil {
+				b.visitExpressionList(it.TypeArguments.Nodes, parent)
 			}
 			return
 		case ast.KindJsxElement:

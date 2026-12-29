@@ -310,3 +310,80 @@ const obj = { propKey: refVal, shorthandRef };
 		})
 	}
 }
+
+func TestIsImportTypeSyntax(t *testing.T) {
+	t.Parallel()
+
+	if IsImportTypeSyntax(nil) {
+		t.Fatal("IsImportTypeSyntax(nil) = true, want false")
+	}
+
+	source := `
+type T1 = import("pkg").DirectQual;
+type T2 = typeof import("pkg").DeepA.DeepB;
+type T3 = import(ArgMissing).Box;
+type T4 = import((ParenArg)).Box;
+type T5 = import("pkg", { with: { type: AttrVal } }).AttrQual;
+type T6 = import("pkg").Box<TypeArgDirect>;
+type T7 = import("pkg").Box<OuterGeneric<InnerGeneric>>;
+type T8 = import("outer").OuterQ<import("inner").InnerQ<InnerTypeArg>>;
+function fn(param: NormalParamType<NestedParamArg>) {
+  const local: LocalType = valueRef;
+  return local + param;
+}
+`
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/import_type.ts",
+		PathKey:  "/import_type.ts",
+	}, source, core.ScriptKindTS)
+
+	findIdent := func(name string) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		VisitDescendants(sourceFile.AsNode(), func(node *ast.Node) bool {
+			if found == nil && node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == name {
+				found = node
+			}
+			return found == nil
+		})
+		if found == nil {
+			t.Fatalf("identifier %q not found", name)
+		}
+		return found
+	}
+
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{name: "DirectQual", want: true},
+		{name: "DeepA", want: true},
+		{name: "DeepB", want: true},
+		{name: "ArgMissing", want: true},
+		{name: "ParenArg", want: true},
+		{name: "type", want: true},
+		{name: "AttrVal", want: true},
+		{name: "AttrQual", want: true},
+		{name: "OuterQ", want: true},
+		{name: "InnerQ", want: true},
+		// Type arguments of ImportType remain ordinary references.
+		{name: "TypeArgDirect", want: false},
+		{name: "OuterGeneric", want: false},
+		{name: "InnerGeneric", want: false},
+		{name: "InnerTypeArg", want: false},
+		// Ordinary type and expression identifiers outside ImportType stop early.
+		{name: "NormalParamType", want: false},
+		{name: "NestedParamArg", want: false},
+		{name: "LocalType", want: false},
+		{name: "valueRef", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsImportTypeSyntax(findIdent(tc.name)); got != tc.want {
+				t.Errorf("IsImportTypeSyntax(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

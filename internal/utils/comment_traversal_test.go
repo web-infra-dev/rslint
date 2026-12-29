@@ -455,3 +455,83 @@ func TestHasCommentInsideNodeEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestCommentTraversalMonotonicPruningEdgeCases(t *testing.T) {
+	const (
+		block = ast.KindMultiLineCommentTrivia
+		line  = ast.KindSingleLineCommentTrivia
+	)
+
+	t.Run("sparse comments across large file", func(t *testing.T) {
+		body := strings.Repeat("const item = 1 + 2;\n", 128)
+		source := "// top\n" + body + "/* middle */\n" + body + "const last = 1; // end\r\n"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		assertTraversalComments(t, sf, sf.AsNode(), []traversalCommentExpectation{
+			{"// top", line, true},
+			{"/* middle */", block, true},
+			{"// end", line, true},
+		})
+	})
+
+	t.Run("trailing comments at end of large function and tight/padded/unicode spacing", func(t *testing.T) {
+		stmts := strings.Repeat("  const v = 1 + 2;\n", 64)
+		source := "function big() {\n" + stmts + "} // after big\n" +
+			"const tight = 1;/* tight */\n" +
+			"const padded = 2;            /* padded */\n" +
+			"const nbsp = 3;\u00a0/* nbsp */\n" +
+			"const uls = 4;\u2028/* after ls */\n" +
+			"const tail = 5;\n"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		assertTraversalComments(t, sf, sf.AsNode(), []traversalCommentExpectation{
+			{"// after big", line, true},
+			{"/* tight */", block, false},
+			{"/* padded */", block, false},
+			{"/* nbsp */", block, false},
+			// TypeScript's trailing comment scanner treats U+2028 as non-ASCII
+			// whitespace rather than stopping at it, so it owns `/* after ls */`
+			// as trailing trivia of `;` (with HasTrailingNewLine=false).
+			{"/* after ls */", block, false},
+		})
+	})
+
+	t.Run("regexes strings and divisions with sparse real comments", func(t *testing.T) {
+		source := "const div = 10 / 2 / 5;\n" +
+			"const url = \"https://example.com/*not*/\";\n" +
+			"const rx = /https?:\\/\\/[^/*]+/g;\n" +
+			strings.Repeat("const pad = 1;\n", 64) +
+			"/* real after fakes */\n" +
+			"const more = \"// fake tail\";\n" +
+			"const divEnd = 8 / 4;\n"
+		sf := parseCommentTraversalSource(source, core.ScriptKindTS)
+		assertTraversalComments(t, sf, sf.AsNode(), []traversalCommentExpectation{
+			{"/* real after fakes */", block, true},
+		})
+	})
+
+	t.Run("division only and shebang with double slash", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			source string
+			want   []traversalCommentExpectation
+		}{
+			{name: "division only", source: "const a = 6 / 2; const b = 8 / 4;"},
+			{name: "shebang double slash only", source: "#!//bin/sh\nconst a = 1;"},
+			{
+				name:   "shebang double slash with comment only",
+				source: "#!//bin/sh\r\n/* only */\r\n",
+				want:   []traversalCommentExpectation{{"/* only */", block, true}},
+			},
+			{
+				name:   "comment only with leading BOM and whitespace",
+				source: "\ufeff   \r\n/* bom comment */",
+				want:   []traversalCommentExpectation{{"/* bom comment */", block, false}},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				sf := parseCommentTraversalSource(tc.source, core.ScriptKindTS)
+				assertTraversalComments(t, sf, sf.AsNode(), tc.want)
+			})
+		}
+	})
+}

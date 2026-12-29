@@ -7,7 +7,9 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 func buildUseUnknownMessageBase(method string) string {
@@ -272,16 +274,23 @@ var UseUnknownInCatchCallbackVariableRule = rule.CreateRule(rule.Rule{
 						return
 					}
 					if evaluator == nil {
-						// Keep a rule-local call-escape evaluator without Annex B block-function
-						// rejection: rulectx.ForWithCallEscapes aborts lookup whenever a block
-						// function shares a name in sloppy script/commonjs mode even if a later
-						// `var` initializer unconditionally assigns `'catch'` / `'then'`.
-						var refs staticeval.StaticReferenceResolver
-						if ctx.Refs != nil {
-							refs = ctx.Refs
+						// Reuse the shared per-file call-escape evaluator whenever
+						// no Annex B block-function copies apply (all modules,
+						// strict scripts, and sloppy scripts without block functions).
+						// Only sloppy script/commonjs files with block functions need
+						// a rule-local evaluator without Annex B rejection so a later
+						// `var` initializer unconditionally assigning `'catch'` / `'then'`
+						// still folds.
+						if scopeanalysis.BlockFunctions(ctx).IsEmpty() {
+							evaluator = rulectx.ForWithCallEscapes(ctx)
+						} else {
+							var refs staticeval.StaticReferenceResolver
+							if ctx.Refs != nil {
+								refs = ctx.Refs
+							}
+							evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, refs)
+							evaluator.GlobalAccess = ctx.Globals.Access
 						}
-						evaluator = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, refs)
-						evaluator.GlobalAccess = ctx.Globals.Access
 					}
 					propertyName, found = evaluator.EvalAccessExpressionName(callee)
 					if !found {

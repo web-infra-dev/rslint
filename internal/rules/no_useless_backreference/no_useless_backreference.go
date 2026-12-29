@@ -298,9 +298,11 @@ func (cache *regExpConstructorCache) evaluator(ctx rule.RuleContext) *staticeval
 			// Per-file lookup can pick an outer binding over a namespace
 			// member merged across scripts, and RefStore.IsGlobalNameReference
 			// treats type-only bindings (`type String = ...`) as shadowing
-			// runtime globals. Prefer the checker when available.
-			cache.arguments = staticeval.NewStaticStringEvaluatorWithCallEscapes(ctx.TypeChecker, ctx.SourceFile, nil)
-			cache.arguments.GlobalAccess = ctx.Globals.Access
+			// runtime globals. Prefer the checker when available while still
+			// sharing the per-file rulectx evaluator slot.
+			noRefsCtx := ctx
+			noRefsCtx.Refs = nil
+			cache.arguments = rulectx.ForWithCallEscapes(noRefsCtx)
 		}
 	}
 	return cache.arguments

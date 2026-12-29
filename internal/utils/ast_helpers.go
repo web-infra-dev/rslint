@@ -782,30 +782,28 @@ func IsInJSDocSyntax(node *ast.Node) bool {
 // attributes, or qualifier of an ImportType. Type arguments are siblings of
 // those fields and remain references.
 func IsImportTypeSyntax(node *ast.Node) bool {
-	if node == nil || node.Parent == nil {
+	if node == nil {
 		return false
-	}
-	if node.Kind == ast.KindIdentifier {
-		// Ordinary value identifiers are the dominant caller path. An
-		// ImportType can contain an identifier only through a type node, a
-		// qualified name, or its attributes, so avoid walking to SourceFile for
-		// every expression reference.
-		parentKind := node.Parent.Kind
-		if (parentKind < ast.KindFirstTypeNode || parentKind > ast.KindLastTypeNode) &&
-			parentKind != ast.KindQualifiedName &&
-			parentKind != ast.KindImportAttribute &&
-			parentKind != ast.KindImportAttributes {
-			return false
-		}
 	}
 	current := node
-	for current.Parent != nil && current.Parent.Kind != ast.KindImportType {
-		current = current.Parent
+	for current.Parent != nil {
+		parent := current.Parent
+		if parent.Kind == ast.KindImportType {
+			importType := parent.AsImportTypeNode()
+			return importType != nil &&
+				(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
+		}
+		// An ImportType can contain descendants of its Argument, Attributes,
+		// or Qualifier only through type nodes, qualified names, or import
+		// attributes. Stop immediately on any other ancestor instead of
+		// climbing to SourceFile for ordinary type/expression identifiers.
+		if (parent.Kind < ast.KindFirstTypeNode || parent.Kind > ast.KindLastTypeNode) &&
+			parent.Kind != ast.KindQualifiedName &&
+			parent.Kind != ast.KindImportAttribute &&
+			parent.Kind != ast.KindImportAttributes {
+			return false
+		}
+		current = parent
 	}
-	if current.Parent == nil || current.Parent.Kind != ast.KindImportType {
-		return false
-	}
-	importType := current.Parent.AsImportTypeNode()
-	return importType != nil &&
-		(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
+	return false
 }
