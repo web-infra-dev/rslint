@@ -31,12 +31,14 @@ var NoMissingRequireRule = rule.Rule{
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
+				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
 				var resolution *moduleresolver.Options
 				resolveErrors := map[string]string{}
-				for _, target := range nodeutil.CollectRequireTargets(ctx) {
+				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					resolveError, checked := resolveErrors[target.Name]
 					if !checked {
 						if len(allowed) > 0 {
@@ -47,14 +49,14 @@ var NoMissingRequireRule = rule.Rule{
 							}
 						}
 						if resolution == nil {
-							value := nodeutil.RequireResolutionOptions(ctx, opts)
+							value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
 							resolution = &value
 						}
 						resolveError = nodeutil.RequireResolveError(p, target.Name, fileName, *resolution)
 						resolveErrors[target.Name] = resolveError
 					}
 					if resolveError != "" {
-						ctx.ReportNode(target.Node, rule.RuleMessage{
+						ruleCtx.ReportNode(target.Node, rule.RuleMessage{
 							Id: "notFound", Description: resolveError,
 							Data: map[string]string{"resolveError": resolveError},
 						})

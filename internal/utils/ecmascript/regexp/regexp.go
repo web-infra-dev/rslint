@@ -256,15 +256,23 @@ func (r *RegExp) Test(s string) bool {
 // first so Go's string-to-rune conversion does not replace surrogates with
 // U+FFFD.
 func (r *RegExp) TestRunes(runes []rune) bool {
+	matched, err := r.TestRunesWithErr(runes)
+	return err == nil && matched
+}
+
+// TestRunesWithErr is TestRunes for callers that must distinguish "no match"
+// from a MatchTimeout error while retaining pooled backend reuse and discarding
+// timed-out runners cleanly.
+func (r *RegExp) TestRunesWithErr(runes []rune) (bool, error) {
 	re, pooled := r.borrow()
 	if re == nil {
-		return false
+		return false, nil
 	}
 	matched, err := re.MatchRunes(runes)
 	if pooled && err == nil {
 		r.pattern.backends.Put(re)
 	}
-	return err == nil && matched
+	return matched, err
 }
 
 // TestOrTimeout is Test for a caller whose no answer is what produces a

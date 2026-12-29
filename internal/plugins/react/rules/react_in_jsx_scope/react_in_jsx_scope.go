@@ -13,6 +13,6 @@ var ReactInJsxScopeRule = rule.Rule{
 	Name:   "react/react-in-jsx-scope",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{}
+		return nil
 	},
 }

@@ -1023,6 +1023,20 @@ func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.Rul
 	stack := &sfcParamsStack{}
 	var stackNodes []*ast.Node
 
+	// Pop exited SFC ancestors lazily using AST span containment rather than
+	// registering per-function exit listeners, keeping the linter on its
+	// enter-only traversal fast path.
+	pruneStack := func(node *ast.Node) {
+		for n := len(stackNodes); n > 0; n = len(stackNodes) {
+			top := stackNodes[n-1]
+			if node.Pos() >= top.Pos() && node.Pos() < top.End() && node.End() <= top.End() {
+				break
+			}
+			stackNodes = stackNodes[:n-1]
+			stack.pop()
+		}
+	}
+
 	// handleStatelessComponent enters an SFC: in `always` mode, an entry on
 	// `stack` is only ever read when param 0 or param 1 is a plain
 	// identifier (non-rest, non-default). Gate component classification on
@@ -1041,17 +1055,13 @@ func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.Rul
 		if !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, nil, wrappers, scopes) {
 			return
 		}
+		if len(stackNodes) > 0 {
+			pruneStack(node)
+		}
 		evalLen := min(len(rawParams), 2)
 		params := evalParams(rawParams[:evalLen], ctx.Refs, ctx.TypeChecker)
 		stack.push(params)
 		stackNodes = append(stackNodes, node)
-	}
-
-	handleStatelessComponentExit := func(node *ast.Node) {
-		if n := len(stackNodes); n > 0 && stackNodes[n-1] == node {
-			stackNodes = stackNodes[:n-1]
-			stack.pop()
-		}
 	}
 
 	// matchesSFCParam returns true when the receiver Identifier `obj`
@@ -1143,8 +1153,11 @@ func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.Rul
 	}
 
 	memberExprListener := func(node *ast.Node) {
-		if len(stack.queue) > 0 {
-			handleSFCUsage(node)
+		if len(stackNodes) > 0 {
+			pruneStack(node)
+			if len(stack.queue) > 0 {
+				handleSFCUsage(node)
+			}
 		}
 		handleClassUsage(node)
 	}
@@ -1156,14 +1169,10 @@ func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.Rul
 		// `IsStatelessReactComponent`'s MethodDeclaration arm then
 		// classifies them when the parent is ObjectLiteralExpression and
 		// the key is a capitalized Identifier returning JSX.
-		ast.KindFunctionDeclaration:                      handleStatelessComponent,
-		ast.KindFunctionExpression:                       handleStatelessComponent,
-		ast.KindArrowFunction:                            handleStatelessComponent,
-		ast.KindMethodDeclaration:                        handleStatelessComponent,
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): handleStatelessComponentExit,
-		rule.ListenerOnExit(ast.KindFunctionExpression):  handleStatelessComponentExit,
-		rule.ListenerOnExit(ast.KindArrowFunction):       handleStatelessComponentExit,
-		rule.ListenerOnExit(ast.KindMethodDeclaration):   handleStatelessComponentExit,
+		ast.KindFunctionDeclaration: handleStatelessComponent,
+		ast.KindFunctionExpression:  handleStatelessComponent,
+		ast.KindArrowFunction:       handleStatelessComponent,
+		ast.KindMethodDeclaration:   handleStatelessComponent,
 
 		ast.KindPropertyAccessExpression: memberExprListener,
 		ast.KindElementAccessExpression:  memberExprListener,
@@ -1173,6 +1182,10 @@ func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.Rul
 		// matches (its `Left` is an Identifier); outer wrappers in
 		// `props.a.b` have a QualifiedName as `Left` and are skipped.
 		ast.KindQualifiedName: func(node *ast.Node) {
+			if len(stackNodes) == 0 {
+				return
+			}
+			pruneStack(node)
 			if len(stack.queue) == 0 {
 				return
 			}

@@ -316,7 +316,22 @@ func materializePluginTask(
 		input.Text = &text
 		return nil
 	}
-	var builder estree.Builder
+	var builder *estree.Builder
+	borrowBuilder := func() *estree.Builder {
+		if !detached {
+			return nil
+		}
+		if builder == nil {
+			builder = estreeBuilderPool.Get().(*estree.Builder) //nolint:forcetypeassert // Private pool stores only *estree.Builder.
+		}
+		return builder
+	}
+	defer func() {
+		if builder != nil {
+			builder.Reset()
+			estreeBuilderPool.Put(builder)
+		}
+	}()
 	workers := min(cap(sourceReads), len(missing))
 	// Keep tiny batches inline: scheduling workers can dominate a small
 	// in-memory request. Inline reads still share the observation's slots.
@@ -328,14 +343,14 @@ func materializePluginTask(
 					return pluginTask{}, err
 				}
 			}
-			if err := finishPluginInput(ctx, &builder, input, detached); err != nil {
+			if err := finishPluginInput(ctx, borrowBuilder(), input, detached); err != nil {
 				return pluginTask{}, err
 			}
 		}
 	} else {
 		ready, readErr := sourceReads.prefetch(ctx, missing, len(inputs), workers, read)
 		for i := range ready {
-			if err := finishPluginInput(ctx, &builder, &inputs[i], detached); err != nil {
+			if err := finishPluginInput(ctx, borrowBuilder(), &inputs[i], detached); err != nil {
 				return pluginTask{}, err
 			}
 		}

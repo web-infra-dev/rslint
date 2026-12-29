@@ -14,6 +14,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
+var regexpRootCandidateNames = [...]string{"RegExp", "globalThis", "window", "self", "global"}
+
 // https://eslint.org/docs/latest/rules/prefer-named-capture-group
 var PreferNamedCaptureGroupRule = rule.Rule{
 	Name:   "prefer-named-capture-group",
@@ -25,15 +27,11 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 				checkRegex(ctx, node, node, pattern, flags, 1)
 			},
 		}
-		var regexpRootNames [5]string
-		rootCount := 0
-		for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
-			if ctx.Globals.Access(name).IsDeclared() {
-				regexpRootNames[rootCount] = name
-				rootCount++
-			}
-		}
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, regexpRootNames[:rootCount]...) {
+		// Check source text before Globals.Access so files without any
+		// candidate root never trigger lazy inline /* global */ parsing.
+		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, regexpRootCandidateNames[:], func(name string) bool {
+			return ctx.Globals.Access(name).IsDeclared()
+		}) {
 			return listeners
 		}
 

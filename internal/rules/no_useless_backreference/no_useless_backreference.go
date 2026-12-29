@@ -29,8 +29,10 @@ var NoUselessBackreferenceRule = rule.Rule{
 			return nil
 		}
 
-		hasTypedProgram := ctx.TypeChecker != nil && program.FromContext(&ctx) != nil
-		mayUseRegExp := hasTypedProgram || sourceMayUseUntypedRegExp(ctx)
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		hasTypedProgram := ruleCtx.TypeChecker != nil && program.FromContext(&ruleCtx) != nil
+		mayUseRegExp := hasTypedProgram || sourceMayUseUntypedRegExp(ruleCtx)
 		var cache *regExpConstructorCache
 		listeners := rule.RuleListeners{
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
@@ -41,11 +43,11 @@ var NoUselessBackreferenceRule = rule.Rule{
 				if !mayContainBackreference(pattern) {
 					return
 				}
-				if mayUseRegExp && isRegexLiteralHandledByConstructor(ctx, node, cache) {
+				if mayUseRegExp && isRegexLiteralHandledByConstructor(ruleCtx, node, cache) {
 					return
 				}
 				rxFlags := regexputil.ParseRegexFlags(flags)
-				checkRegex(ctx, node, pattern, rxFlags)
+				checkRegex(ruleCtx, node, pattern, rxFlags)
 			},
 		}
 		if !mayUseRegExp {
@@ -60,11 +62,11 @@ var NoUselessBackreferenceRule = rule.Rule{
 
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
 			call := node.AsCallExpression()
-			handleRegExpConstructor(ctx, node, call.Expression, call.Arguments, cache)
+			handleRegExpConstructor(ruleCtx, node, call.Expression, call.Arguments, cache)
 		}
 		listeners[ast.KindNewExpression] = func(node *ast.Node) {
 			newExpr := node.AsNewExpression()
-			handleRegExpConstructor(ctx, node, newExpr.Expression, newExpr.Arguments, cache)
+			handleRegExpConstructor(ruleCtx, node, newExpr.Expression, newExpr.Arguments, cache)
 		}
 		return listeners
 	},
@@ -74,19 +76,18 @@ func sourceMayUseUntypedRegExp(ctx rule.RuleContext) bool {
 	// Without type information only the syntactically recognized global
 	// constructor forms can match. Every such form (direct `RegExp(...)`,
 	// `<root>.RegExp(...)`, or a destructured/aliased `RegExp` binding)
-	// requires both at least one declared global root and the name `"RegExp"`
-	// somewhere in the source file.
-	anyDeclared := false
-	for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
-		if ctx.Globals.Access(name).IsDeclared() {
-			anyDeclared = true
-			break
-		}
-	}
-	if !anyDeclared {
+	// requires both the name `"RegExp"` somewhere in the source file and at
+	// least one declared global root. Check source text first so files without
+	// `"RegExp"` never trigger lazy inline `/* global */` directive parsing.
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
 		return false
 	}
-	return utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp")
+	for _, name := range [...]string{"RegExp", "globalThis", "window", "self", "global"} {
+		if ctx.Globals.Access(name).IsDeclared() {
+			return true
+		}
+	}
+	return false
 }
 
 func handleRegExpConstructor(

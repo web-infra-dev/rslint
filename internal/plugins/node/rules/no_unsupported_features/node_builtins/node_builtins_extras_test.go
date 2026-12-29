@@ -9,6 +9,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
@@ -921,4 +922,29 @@ func TestNodeBuiltinsIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 			},
 		)
 	})
+}
+
+func TestNodeBuiltinsImportMetaListenerGate(t *testing.T) {
+	opts := []any{map[string]any{"version": "20.10.0"}}
+
+	withoutMeta := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-meta.ts",
+		PathKey:  "/no-meta.ts",
+	}, "export const x = 1; function C() { return new.target; }\n", core.ScriptKindTS)
+	noMetaListeners := NodeBuiltinsRule.Run(rule.RuleContext{SourceFile: withoutMeta}, opts)
+	if noMetaListeners[ast.KindMetaProperty] != nil || noMetaListeners[rule.ListenerOnExit(ast.KindMetaProperty)] != nil {
+		t.Fatalf("unexpected MetaProperty listener registered without import.meta: %v", noMetaListeners)
+	}
+
+	withMeta := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-meta.ts",
+		PathKey:  "/with-meta.ts",
+	}, "export const dir = import.meta.dirname;\n", core.ScriptKindTS)
+	metaListeners := NodeBuiltinsRule.Run(rule.RuleContext{SourceFile: withMeta}, opts)
+	if metaListeners[ast.KindMetaProperty] == nil {
+		t.Fatal("expected enter MetaProperty listener when import.meta is present")
+	}
+	if metaListeners[rule.ListenerOnExit(ast.KindMetaProperty)] != nil {
+		t.Fatal("unexpected exit MetaProperty listener registered")
+	}
 }

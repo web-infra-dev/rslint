@@ -445,6 +445,77 @@ func TestTestRunes(t *testing.T) {
 	}
 }
 
+func TestTestRunesWithErr(t *testing.T) {
+	re := MustCompile(`^a\uD83Db$`, "i")
+	matched, err := re.TestRunesWithErr([]rune{'A', 0xD83D, 'B'})
+	if err != nil || !matched {
+		t.Fatalf("TestRunesWithErr(match) = (%v, %v), want (true, nil)", matched, err)
+	}
+	matched, err = re.TestRunesWithErr([]rune{'A', 0xFFFD, 'B'})
+	if err != nil || matched {
+		t.Fatalf("TestRunesWithErr(mismatch) = (%v, %v), want (false, nil)", matched, err)
+	}
+
+	// Nil and zero handles return (false, nil) safely.
+	for _, empty := range []*RegExp{nil, {}} {
+		if matched, err := empty.TestRunesWithErr([]rune{'a'}); matched || err != nil {
+			t.Fatalf("empty TestRunesWithErr = (%v, %v), want (false, nil)", matched, err)
+		}
+	}
+
+	// Unwrapped handle propagates MatchTimeout error.
+	pathological := MustCompile(`^(?:(a+)+b|a+)$`, "")
+	pathological.Unwrap().MatchTimeout = time.Nanosecond
+	subject := []rune(strings.Repeat("a", 200))
+	if matched, err := pathological.TestRunesWithErr(subject); matched || err == nil {
+		t.Fatalf("timed out unwrapped TestRunesWithErr = (%v, %v), want (false, non-nil err)", matched, err)
+	}
+
+	// Pooled handle propagates MatchTimeout error and discards the timed-out backend.
+	rewritten, options, captures, timedBackend, compileErr := compileBackend(`^(?:(a+)+b|a+)$`, "")
+	if compileErr != nil {
+		t.Fatal(compileErr)
+	}
+	timedBackend.MatchTimeout = time.Nanosecond
+	pooledPattern := &compiledPattern{
+		key:       patternKey{source: `^(?:(a+)+b|a+)$`},
+		rewritten: rewritten,
+		options:   options,
+		captures:  captures,
+	}
+	pooledPattern.backends.Put(timedBackend)
+	pooledRE := &RegExp{pattern: pooledPattern}
+	if matched, err := pooledRE.TestRunesWithErr(subject); matched || err == nil {
+		t.Fatalf("timed out pooled TestRunesWithErr = (%v, %v), want (false, non-nil err)", matched, err)
+	}
+	// A subsequent borrow must receive a fresh backend with MatchTimeout (not the discarded timedBackend).
+	fresh, isPooled := pooledRE.borrow()
+	if !isPooled || fresh == timedBackend || fresh.MatchTimeout != MatchTimeout {
+		t.Fatalf("timed-out backend was not discarded from pool: pooled=%v same=%v timeout=%s",
+			isPooled, fresh == timedBackend, fresh.MatchTimeout)
+	}
+	pooledPattern.backends.Put(fresh)
+
+	// Concurrent pooled TestRunesWithErr calls must stay race-free.
+	shared := MustCompile(`^(?:foo|bar)-\d+$`, "")
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Go(func() {
+			yes := []rune(fmt.Sprintf("foo-%d", worker))
+			no := []rune(fmt.Sprintf("baz-%d", worker))
+			for range 50 {
+				if ok, err := shared.TestRunesWithErr(yes); err != nil || !ok {
+					t.Errorf("concurrent TestRunesWithErr(yes) = (%v, %v)", ok, err)
+				}
+				if ok, err := shared.TestRunesWithErr(no); err != nil || ok {
+					t.Errorf("concurrent TestRunesWithErr(no) = (%v, %v)", ok, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func TestNilIsSafe(t *testing.T) {
 	var re *RegExp
 	if re.Test("anything") {

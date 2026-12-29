@@ -36,12 +36,14 @@ var NoExtraneousRequireRule = rule.Rule{
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
+				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
 				var resolution *moduleresolver.Options
 				targets := map[string]string{}
-				for _, target := range nodeutil.CollectRequireTargets(ctx) {
+				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					specifier := target.Name
 					name, found := targets[specifier]
 					if !found {
@@ -52,7 +54,7 @@ var NoExtraneousRequireRule = rule.Rule{
 						}
 						if name != "" {
 							if resolution == nil {
-								value := nodeutil.RequireResolutionOptions(ctx, opts)
+								value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
 								resolution = &value
 							}
 							if moduleresolver.ResolveModule(p, resource, fileName, *resolution) == "" {
@@ -62,7 +64,7 @@ var NoExtraneousRequireRule = rule.Rule{
 						targets[specifier] = name
 					}
 					if name != "" {
-						ctx.ReportNode(target.Node, rule.RuleMessage{
+						ruleCtx.ReportNode(target.Node, rule.RuleMessage{
 							Id: "extraneous", Description: `"` + name + `" is extraneous.`,
 							Data: map[string]string{"moduleName": name},
 						})

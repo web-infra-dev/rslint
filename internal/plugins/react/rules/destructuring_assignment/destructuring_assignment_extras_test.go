@@ -3,7 +3,11 @@ package destructuring_assignment
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -83,5 +87,45 @@ func TestDestructuringAssignmentExtras(t *testing.T) {
 			Options: []interface{}{"never"},
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "noDestructAssignment", Line: 1}},
 		},
+		// `always` mode: nested and sibling SFCs prune stack cleanly without exit listeners.
+		{
+			Code: `
+				function Outer(props) {
+					function Inner(innerProps) {
+						return <div>{innerProps.a}</div>;
+					}
+					type T = typeof props.b;
+					return <div>{props.c}<Inner /></div>;
+				}
+				function Sibling(other) {
+					return <span>{other.d}</span>;
+				}
+				const outside = (props) => props.ignored;
+			`,
+			Tsx:     true,
+			Options: []interface{}{"always"},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "useDestructAssignment", Line: 4},
+				{MessageId: "useDestructAssignment", Line: 6},
+				{MessageId: "useDestructAssignment", Line: 7},
+				{MessageId: "useDestructAssignment", Line: 10},
+			},
+		},
 	})
+}
+
+func TestDestructuringAssignmentHasNoExitListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/comp.tsx",
+		PathKey:  "/comp.tsx",
+	}, "function Card(props) { return <div>{props.title}</div>; }\n", core.ScriptKindTSX)
+	for _, mode := range []string{"always", "never"} {
+		listeners := DestructuringAssignmentRule.Run(rule.RuleContext{SourceFile: sf}, []any{mode})
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 {
+				t.Fatalf("mode %q registered unexpected exit listener kind %d", mode, kind)
+			}
+		}
+	}
 }

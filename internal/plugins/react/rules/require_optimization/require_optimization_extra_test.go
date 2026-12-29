@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
@@ -2658,4 +2660,44 @@ func dispatchRuleListeners(root *ast.Node, listeners rule.RuleListeners) {
 		}
 	}
 	walk(root)
+}
+
+func TestRequireOptimizationHasNoExitListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/comp.tsx",
+		PathKey:  "/comp.tsx",
+	}, "class A extends React.Component { render() { return <div />; } }\n", core.ScriptKindTSX)
+	listeners := RequireOptimizationRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 {
+			t.Fatalf("unexpected exit listener kind %d registered by require-optimization", kind)
+		}
+	}
+}
+
+func TestRequireOptimizationDeepChainedObjectsAndSiblings(t *testing.T) {
+	// Deeply chained object literals inside a plain class must stay linear
+	// (no quadratic parent walk) while subsequent sibling React components
+	// outside the class are still detected and reported.
+	code := "class Plain { run() { return chain" + strings.Repeat(".step({})", 2000) + "; } }\n" +
+		"@dec({ a: 1 })\n" +
+		"class ComponentA extends React.Component { render() { return <div />; } }\n" +
+		"const ComponentB = createReactClass({ render() { return <span />; } });\n"
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/chained.tsx",
+		PathKey:  "/chained.tsx",
+	}, code, core.ScriptKindTSX)
+	var reported []int
+	ctx := (rule.RuleContext{
+		SourceFile: sf,
+		Settings:   map[string]interface{}{},
+	}).WithReporter(RequireOptimizationRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		reported = append(reported, d.Range.Pos())
+	})
+	listeners := RequireOptimizationRule.Run(ctx, nil)
+	dispatchRuleListeners(sf.AsNode(), listeners)
+	if len(reported) != 2 {
+		t.Fatalf("reported %d diagnostics, want 2 (ComponentA and ComponentB): %v", len(reported), reported)
+	}
 }

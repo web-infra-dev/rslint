@@ -432,37 +432,62 @@ func runRequireOptimization(ctx rule.RuleContext, settings *reactutil.ReactSetti
 		}
 	}
 
+	// Track the outermost processed root by span instead of registering exit
+	// listeners, preserving the linter's enter-only traversal without a
+	// per-node parent walk. Strictly contained nodes with valid spans are
+	// guaranteed descendants in tsgo's AST; only ambiguous/equal/synthetic spans
+	// fall back to walking parent pointers.
 	var activeRoot *ast.Node
-	exitRoot := func(node *ast.Node) {
-		if activeRoot == node {
+	isInsideActiveRoot := func(node *ast.Node) bool {
+		if activeRoot == nil || node == nil || node == activeRoot {
+			return false
+		}
+		rootPos, rootEnd := activeRoot.Pos(), activeRoot.End()
+		nodePos, nodeEnd := node.Pos(), node.End()
+		if rootPos >= 0 && rootEnd > rootPos && nodePos >= 0 && nodeEnd > nodePos {
+			if nodeEnd <= rootPos || nodePos >= rootEnd {
+				activeRoot = nil
+				return false
+			}
+			if nodePos > rootPos && nodeEnd <= rootEnd {
+				return true
+			}
+		} else if nodePos < rootPos || nodeEnd > rootEnd {
+			activeRoot = nil
+			return false
+		}
+		for p := node.Parent; p != nil; p = p.Parent {
+			if p == activeRoot {
+				return true
+			}
+		}
+		if nodePos >= rootEnd {
 			activeRoot = nil
 		}
+		return false
 	}
 
 	return rule.RuleListeners{
 		ast.KindClassDeclaration: func(node *ast.Node) {
-			if activeRoot != nil {
+			if isInsideActiveRoot(node) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindClassDeclaration): exitRoot,
 		ast.KindClassExpression: func(node *ast.Node) {
-			if activeRoot != nil || !reactutil.ExtendsReactComponent(node, pragma) {
+			if isInsideActiveRoot(node) || !reactutil.ExtendsReactComponent(node, pragma) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindClassExpression): exitRoot,
 		ast.KindObjectLiteralExpression: func(node *ast.Node) {
-			if activeRoot != nil || !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
+			if isInsideActiveRoot(node) || !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindObjectLiteralExpression): exitRoot,
 	}
 }

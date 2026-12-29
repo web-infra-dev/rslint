@@ -129,11 +129,9 @@ var ValidTypeofRule = rule.Rule{
 					ctx.ReportNode(sibling, invalidValueMsg())
 
 				case sibling.Kind == ast.KindIdentifier:
-					isUndefinedOff := false
-					if !ctx.Globals.Access("undefined").IsDeclared() {
-						isUndefinedOff = true
-					}
-					if sibling.Text() == "undefined" && !utils.IsShadowed(sibling, "undefined") && !isUndefinedOff {
+					// Check the identifier name before Globals.Access so comparisons
+					// against other identifiers never trigger lazy inline global parsing.
+					if sibling.Text() == "undefined" && !utils.IsShadowed(sibling, "undefined") && ctx.Globals.Access("undefined").IsDeclared() {
 						// Bare `undefined` referencing the global variable:
 						// report with suggestion to use "undefined" string.
 						msg := invalidValueMsg()

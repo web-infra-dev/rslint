@@ -585,11 +585,11 @@ var ESSyntaxRule = rule.Rule{
 		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
 			check.checkBuiltins()
 			if check.has(featHashbang) {
-				text := ctx.SourceFile.Text()
+				text := check.ctx.SourceFile.Text()
 				if shebang := scanner.GetShebang(text); shebang != "" {
 					// ESLint treats hashbangs terminated by U+2028/U+2029 as line comments.
 					if rest := text[len(shebang):]; !strings.HasPrefix(rest, "\u2028") && !strings.HasPrefix(rest, "\u2029") {
-						check.reportRangeOrdered(featHashbang, ctx.SourceFile.AsNode(), core.NewTextRange(0, len(shebang)), len(features)+3)
+						check.reportRangeOrdered(featHashbang, check.ctx.SourceFile.AsNode(), core.NewTextRange(0, len(shebang)), len(features)+3)
 					}
 				}
 			}
@@ -597,7 +597,7 @@ var ESSyntaxRule = rule.Rule{
 				return cmp.Or(cmp.Compare(a.loc.Pos(), b.loc.Pos()), cmp.Compare(a.order, b.order))
 			})
 			for _, diagnostic := range check.diagnostics {
-				ctx.ReportRange(diagnostic.loc, diagnostic.message)
+				check.ctx.ReportRange(diagnostic.loc, diagnostic.message)
 			}
 		}
 		return listeners

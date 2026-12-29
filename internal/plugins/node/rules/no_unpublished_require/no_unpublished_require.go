@@ -30,11 +30,13 @@ var NoUnpublishedRequireRule = rule.Rule{
 		if publication == nil {
 			return nil
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				var resolution *moduleresolver.Options
 				messages := map[string]*rule.RuleMessage{}
-				for _, target := range nodeutil.CollectRequireTargets(ctx) {
+				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					if modules.IsNodeBuiltin(target.Name) {
 						continue
 					}
@@ -46,10 +48,10 @@ var NoUnpublishedRequireRule = rule.Rule{
 							ignored = publication.IsUnpublishedDependency(name)
 						} else {
 							if resolution == nil {
-								value := nodeutil.RequireResolutionOptions(ctx, opts)
+								value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
 								resolution = &value
 							}
-							filePath := nodeutil.RequireFilePath(program.FromContext(&ctx), resource, ctx.SourceFile.FileName().AsString(), *resolution)
+							filePath := nodeutil.RequireFilePath(program.FromContext(&ruleCtx), resource, ruleCtx.SourceFile.FileName().AsString(), *resolution)
 							ignored = publication.IsUnpublishedFile(filePath)
 						}
 						if ignored {
@@ -64,7 +66,7 @@ var NoUnpublishedRequireRule = rule.Rule{
 						messages[target.Name] = message
 					}
 					if message != nil {
-						ctx.ReportNode(target.Node, *message)
+						ruleCtx.ReportNode(target.Node, *message)
 					}
 				}
 			},

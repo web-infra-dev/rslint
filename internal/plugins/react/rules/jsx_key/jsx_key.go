@@ -261,10 +261,15 @@ var JsxKeyRule = rule.Rule{
 			}
 		}
 
-		return rule.RuleListeners{
+		// isChildrenToArrayCall only matches `.toArray(...)` property accesses,
+		// so files without a `toArray` identifier never enter Children.toArray
+		// and can omit the CallExpression exit listener to keep simpleVisitor.
+		hasToArray := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toArray")
+
+		listeners := rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if isChildrenToArrayCall(call, reactPragma) {
+				if hasToArray && isChildrenToArrayCall(call, reactPragma) {
 					isWithinChildrenToArray = true
 					return
 				}
@@ -282,11 +287,6 @@ var JsxKeyRule = rule.Rule{
 						return
 					}
 					processMapOrFromCallback(call.Arguments.Nodes[1])
-				}
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				if isChildrenToArrayCall(node.AsCallExpression(), reactPragma) {
-					isWithinChildrenToArray = false
 				}
 			},
 			ast.KindArrayLiteralExpression: func(node *ast.Node) {
@@ -322,6 +322,14 @@ var JsxKeyRule = rule.Rule{
 				}
 			},
 		}
+		if hasToArray {
+			listeners[rule.ListenerOnExit(ast.KindCallExpression)] = func(node *ast.Node) {
+				if isChildrenToArrayCall(node.AsCallExpression(), reactPragma) {
+					isWithinChildrenToArray = false
+				}
+			}
+		}
+		return listeners
 	},
 }
 

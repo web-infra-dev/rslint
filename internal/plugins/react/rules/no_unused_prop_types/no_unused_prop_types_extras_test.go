@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -226,5 +228,46 @@ LocalApp.propTypes = LocalPropTypes;`,
 
 	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "unusedPropType" || diagnostics[0].Message.Data["name"] != "localUnused" {
 		t.Fatalf("diagnostics = %+v, want single localUnused unusedPropType diagnostic", diagnostics)
+	}
+}
+
+func TestNoUnusedPropTypesGatesCallAndBinaryListeners(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.tsx",
+		PathKey:  "/plain.tsx",
+	}, "type Props = { a: string };\nexport const Foo = ({ a }: Props) => <div>{a}</div>;\n", core.ScriptKindTSX)
+	plainListeners := NoUnusedPropTypesRule.Run(rule.RuleContext{SourceFile: plain}, nil)
+	if plainListeners[ast.KindCallExpression] != nil {
+		t.Fatal("unexpected CallExpression listener without createReactClass")
+	}
+	if plainListeners[ast.KindBinaryExpression] != nil {
+		t.Fatal("unexpected BinaryExpression listener without propTypes")
+	}
+
+	withPropTypes := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/proptypes.tsx",
+		PathKey:  "/proptypes.tsx",
+	}, "function Foo() { return <div />; }\nFoo.propTypes = { a: PropTypes.string };\n", core.ScriptKindTSX)
+	propTypesListeners := NoUnusedPropTypesRule.Run(rule.RuleContext{SourceFile: withPropTypes}, nil)
+	if propTypesListeners[ast.KindCallExpression] != nil {
+		t.Fatal("unexpected CallExpression listener without createReactClass")
+	}
+	if propTypesListeners[ast.KindBinaryExpression] == nil {
+		t.Fatal("expected BinaryExpression listener when propTypes is present")
+	}
+
+	withCustomCreate := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/custom-create.tsx",
+		PathKey:  "/custom-create.tsx",
+	}, "const Foo = makeComp({ render() { return <div />; } });\n", core.ScriptKindTSX)
+	customListeners := NoUnusedPropTypesRule.Run(rule.RuleContext{
+		SourceFile: withCustomCreate,
+		Settings:   map[string]any{"react": map[string]any{"createClass": "makeComp"}},
+	}, nil)
+	if customListeners[ast.KindCallExpression] == nil {
+		t.Fatal("expected CallExpression listener when custom createClass is present")
+	}
+	if customListeners[ast.KindBinaryExpression] != nil {
+		t.Fatal("unexpected BinaryExpression listener without propTypes")
 	}
 }

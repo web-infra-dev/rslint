@@ -22,6 +22,8 @@ var NoUnsafeFunctionTypeRule = rule.CreateRule(rule.Rule{
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Function") {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		checkBannedType := func(ident *ast.Node) {
 			if ident == nil || ident.Kind != ast.KindIdentifier {
 				return
@@ -29,10 +31,10 @@ var NoUnsafeFunctionTypeRule = rule.CreateRule(rule.Rule{
 			if ident.AsIdentifier().Text != "Function" {
 				return
 			}
-			if !typescriptutil.IsReferenceToGlobalIdentifier(ctx, ident) {
+			if !typescriptutil.IsReferenceToGlobalIdentifier(ruleCtx, ident) {
 				return
 			}
-			ctx.ReportNode(ident, buildBannedFunctionTypeMessage())
+			ruleCtx.ReportNode(ident, buildBannedFunctionTypeMessage())
 		}
 
 		return rule.RuleListeners{

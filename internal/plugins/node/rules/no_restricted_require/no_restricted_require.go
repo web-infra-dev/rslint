@@ -25,22 +25,24 @@ var NoRestrictedRequireRule = rule.Rule{
 		if len(restrictions) == 0 {
 			return nil
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				var resolution *moduleresolver.Options
-				for _, target := range nodeutil.CollectRequireTargets(ctx) {
+				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					message := restrictions.Match(target.Name, func() string {
-						if program.FromContext(&ctx) == nil {
+						if program.FromContext(&ruleCtx) == nil {
 							return ""
 						}
 						if resolution == nil {
-							options := nodeutil.RequireResolutionOptions(ctx, nil)
+							options := nodeutil.RequireResolutionOptions(ruleCtx, nil)
 							resolution = &options
 						}
-						return nodeutil.RequireFilePath(program.FromContext(&ctx), target.Name, ctx.SourceFile.FileName().AsString(), *resolution)
+						return nodeutil.RequireFilePath(program.FromContext(&ruleCtx), target.Name, ruleCtx.SourceFile.FileName().AsString(), *resolution)
 					})
 					if message != nil {
-						ctx.ReportNode(target.Node, *message)
+						ruleCtx.ReportNode(target.Node, *message)
 					}
 				}
 			},

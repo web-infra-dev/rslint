@@ -7,8 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/no_document_cookie"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -182,4 +186,50 @@ func extraFileName(code string) string {
 		}
 	}
 	return "file.mjs"
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestNoDocumentCookieSkipsLazyInlineGlobals(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* header */\nconst x = 1;\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	listeners := no_document_cookie.NoDocumentCookieRule.Run(rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+	}, nil)
+	if listeners != nil {
+		t.Fatalf("expected nil listeners on non-matching file, got %d", len(listeners))
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times without candidate identifiers, want 0", loader.calls)
+	}
+
+	withDoc := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/doc.ts",
+		PathKey:  "/doc.ts",
+	}, "/* global document: off */\ndocument.cookie = 'a=b';\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"document": rule.GlobalAccessOff},
+	}
+	offListeners := no_document_cookie.NoDocumentCookieRule.Run(rule.RuleContext{
+		SourceFile: withDoc,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
+	}, nil)
+	if offListeners != nil {
+		t.Fatalf("expected nil listeners when inline global disables document, got %d", len(offListeners))
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times with document, want 1", offLoader.calls)
+	}
 }
