@@ -40,6 +40,8 @@ var NoUnnecessaryParameterPropertyAssignmentRule = rule.CreateRule(rule.Rule{
 //     assignments that survived the assignedBeforeUnnecessary gate; reported on
 //     ClassBody:exit unless suppressed by assignedBeforeConstructor.
 type reportInfo struct {
+	bodyStart                 int
+	end                       int
 	assignedBeforeConstructor map[string]bool
 	assignedBeforeUnnecessary map[string]bool
 	unnecessaryAssignments    []unnecessaryAssignment
@@ -50,171 +52,18 @@ type unnecessaryAssignment struct {
 	node *ast.Node
 }
 
-func constructorHasAnyParameterProperty(constructorNode *ast.Node) bool {
-	for _, param := range constructorNode.Parameters() {
-		if !ast.IsParameterPropertyDeclaration(param, constructorNode) {
-			continue
-		}
-		if nameNode := param.Name(); nameNode != nil && ast.IsIdentifier(nameNode) {
-			return true
-		}
+func classBodyStart(classNode *ast.Node) int {
+	var members *ast.NodeList
+	switch classNode.Kind {
+	case ast.KindClassDeclaration:
+		members = classNode.AsClassDeclaration().Members
+	case ast.KindClassExpression:
+		members = classNode.AsClassExpression().Members
 	}
-	return false
-}
-
-func visitDecoratorsAndComputedName(node *ast.Node, visit ast.Visitor) {
-	if mods := node.Modifiers(); mods != nil {
-		for _, m := range mods.Nodes {
-			if m != nil && m.Kind == ast.KindDecorator {
-				visit(m)
-			}
-		}
+	if members != nil {
+		return members.Pos()
 	}
-	if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-		visit(name)
-	}
-}
-
-func visitNestedClassOuterExpressions(classNode *ast.Node, includeMemberOuter bool, visit ast.Visitor) {
-	if mods := classNode.Modifiers(); mods != nil {
-		for _, m := range mods.Nodes {
-			if m != nil && m.Kind == ast.KindDecorator {
-				visit(m)
-			}
-		}
-	}
-	if clauses := utils.GetHeritageClauses(classNode); clauses != nil {
-		for _, clause := range clauses.Nodes {
-			visit(clause)
-		}
-	}
-	if !includeMemberOuter {
-		return
-	}
-	for _, member := range classNode.Members() {
-		visitDecoratorsAndComputedName(member, visit)
-	}
-}
-
-func scanConstructorAssignments(ctx rule.RuleContext, ctor *ast.Node, info *reportInfo, isJSFile bool) {
-	inArrowIIFE := false
-	var visit ast.Visitor
-	visit = func(node *ast.Node) bool {
-		if node == nil || utils.IsJSDocSyntaxNode(node) {
-			return false
-		}
-		if isJSFile {
-			switch node.Kind {
-			case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-				if expr := utils.JSDocTypeCastExpression(node); expr != nil {
-					visit(expr)
-					return false
-				}
-			}
-		}
-		switch node.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			// Class decorators, heritage clauses (`extends`), and member
-			// decorators/computed names execute in the enclosing constructor
-			// while member bodies/initializers belong to the nested class.
-			visitNestedClassOuterExpressions(node, true, visit)
-			return false
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
-			return false
-		case ast.KindMethodDeclaration, ast.KindGetAccessor,
-			ast.KindSetAccessor, ast.KindConstructor:
-			visitDecoratorsAndComputedName(node, visit)
-			return false
-		case ast.KindArrowFunction:
-			if inArrowIIFE || iifeCallOfArrow(node) == nil {
-				return false
-			}
-			inArrowIIFE = true
-			node.ForEachChild(visit)
-			inArrowIIFE = false
-			return false
-		case ast.KindBinaryExpression:
-			bin := node.AsBinaryExpression()
-			op := bin.OperatorToken.Kind
-			if ast.IsAssignmentOperator(op) {
-				if leftName, ok := getPropertyName(bin.Left); ok {
-					handleConstructor(ctx, info, bin, leftName, op, ctor)
-				}
-			}
-		}
-		node.ForEachChild(visit)
-		return false
-	}
-
-	if params := ctor.ParameterList(); params != nil {
-		for _, param := range params.Nodes {
-			visit(param)
-		}
-	}
-	if body := ctor.Body(); body != nil {
-		visit(body)
-	}
-}
-
-func scanPropertyDeclarationAssignments(prop *ast.Node, info *reportInfo, isJSFile bool) {
-	propDecl := prop.AsPropertyDeclaration()
-	if propDecl == nil {
-		return
-	}
-	var topInit *ast.Node
-	if propDecl.Initializer != nil {
-		topInit = ast.SkipParentheses(propDecl.Initializer)
-	}
-	inArrowIIFE := false
-	var visit ast.Visitor
-	visit = func(node *ast.Node) bool {
-		if node == nil || utils.IsJSDocSyntaxNode(node) {
-			return false
-		}
-		if isJSFile {
-			switch node.Kind {
-			case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-				if expr := utils.JSDocTypeCastExpression(node); expr != nil {
-					visit(expr)
-					return false
-				}
-			}
-		}
-		switch node.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			visitNestedClassOuterExpressions(node, false, visit)
-			return false
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
-			return false
-		case ast.KindMethodDeclaration, ast.KindGetAccessor,
-			ast.KindSetAccessor, ast.KindConstructor:
-			visitDecoratorsAndComputedName(node, visit)
-			return false
-		case ast.KindArrowFunction:
-			if inArrowIIFE || topInit == nil || iifeCallOfArrow(node) != topInit {
-				return false
-			}
-			inArrowIIFE = true
-			node.ForEachChild(visit)
-			inArrowIIFE = false
-			return false
-		case ast.KindBinaryExpression:
-			bin := node.AsBinaryExpression()
-			if ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
-				if leftName, ok := getPropertyName(bin.Left); ok {
-					handlePropertyDef(info, findParentFunction(node), node, leftName)
-				}
-			}
-		}
-		node.ForEachChild(visit)
-		return false
-	}
-	// Upstream's `PropertyDefinition AssignmentExpression` listener covers
-	// decorators, computed property names, and initializers on the field.
-	visitDecoratorsAndComputedName(prop, visit)
-	if propDecl.Initializer != nil {
-		visit(propDecl.Initializer)
-	}
+	return classNode.Pos()
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
@@ -223,44 +72,17 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	// Copy after early exit so ctx does not escape on the fast path.
 	ruleCtx := ctx
-	isJSFile := ast.IsSourceFileJS(ruleCtx.SourceFile)
 
-	// fileBuffer accumulates unsuppressed unnecessary assignments across all
-	// classes in the file, flushed in source-position order at EndOfFile so
-	// nested classes emit diagnostics in deterministic document order.
+	// stack mirrors upstream's per-ClassBody frame stack using source-span
+	// bounds instead of class exit listeners: frames whose end <= pos are
+	// pruned lazily, and activeClass(pos) selects the innermost frame whose
+	// bodyStart <= pos (so class decorators and heritage clauses before `{`
+	// naturally see the enclosing class while members inside `{ ... }` see
+	// their own class).
+	var stack []reportInfo
 	var fileBuffer []unnecessaryAssignment
 
-	msg := rule.RuleMessage{
-		Id:          "unnecessaryAssign",
-		Description: "This assignment is unnecessary since it is already assigned by a parameter property.",
-	}
-
-	checkClass := func(classNode *ast.Node) {
-		members := classNode.Members()
-		if len(members) == 0 {
-			return
-		}
-
-		var info reportInfo
-		for _, member := range members {
-			if member.Kind != ast.KindConstructor || member.Body() == nil {
-				continue
-			}
-			if !constructorHasAnyParameterProperty(member) {
-				continue
-			}
-			scanConstructorAssignments(ruleCtx, member, &info, isJSFile)
-		}
-		if len(info.unnecessaryAssignments) == 0 {
-			return
-		}
-
-		for _, member := range members {
-			if member.Kind == ast.KindPropertyDeclaration {
-				scanPropertyDeclarationAssignments(member, &info, isJSFile)
-			}
-		}
-
+	flushClass := func(info *reportInfo) {
 		for _, ua := range info.unnecessaryAssignments {
 			if info.assignedBeforeConstructor[ua.name] {
 				continue
@@ -269,10 +91,90 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 
+	pruneTo := func(pos int) {
+		for len(stack) > 0 && stack[len(stack)-1].end <= pos {
+			n := len(stack) - 1
+			flushClass(&stack[n])
+			stack = stack[:n]
+		}
+	}
+
+	activeClass := func(pos int) *reportInfo {
+		pruneTo(pos)
+		for i := len(stack) - 1; i >= 0; i-- {
+			if pos >= stack[i].bodyStart {
+				return &stack[i]
+			}
+		}
+		return nil
+	}
+
+	msg := rule.RuleMessage{
+		Id:          "unnecessaryAssign",
+		Description: "This assignment is unnecessary since it is already assigned by a parameter property.",
+	}
+
+	enterClass := func(node *ast.Node) {
+		pruneTo(node.Pos())
+		stack = append(stack, reportInfo{
+			bodyStart: classBodyStart(node),
+			end:       node.End(),
+		})
+	}
+
 	return rule.RuleListeners{
-		ast.KindClassDeclaration: checkClass,
-		ast.KindClassExpression:  checkClass,
+		ast.KindClassDeclaration: enterClass,
+		ast.KindClassExpression:  enterClass,
+
+		ast.KindBinaryExpression: func(node *ast.Node) {
+			bin := node.AsBinaryExpression()
+			op := bin.OperatorToken.Kind
+			if !ast.IsAssignmentOperator(op) {
+				return
+			}
+			if len(stack) == 0 {
+				return
+			}
+			info := activeClass(node.Pos())
+			if info == nil {
+				return
+			}
+
+			leftName, ok := getPropertyName(bin.Left)
+			if !ok {
+				return
+			}
+
+			funcNode := findParentFunction(node)
+
+			// Constructor listener — mirrors upstream's
+			// `MethodDefinition[kind='constructor'] > FunctionExpression
+			// AssignmentExpression`. Arrow IIFE wrappers between the
+			// assignment and the constructor are transparent.
+			ctorFunc := funcNode
+			if ctorFunc != nil && ast.IsArrowFunction(ctorFunc) {
+				if call := iifeCallOfArrow(ctorFunc); call != nil {
+					ctorFunc = findParentFunction(call)
+				}
+			}
+			if ctorFunc != nil && ctorFunc.Kind == ast.KindConstructor {
+				handleConstructor(ruleCtx, info, bin, leftName, op, ctorFunc)
+			}
+
+			// PropertyDefinition listener — mirrors upstream's
+			// `PropertyDefinition AssignmentExpression`. The two listeners
+			// fire independently in upstream and may both apply to the same
+			// assignment (e.g. a nested class field initializer inside an
+			// outer constructor); we mirror that by running both arms here.
+			handlePropertyDef(info, funcNode, node, leftName)
+		},
+
 		rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+			for len(stack) > 0 {
+				n := len(stack) - 1
+				flushClass(&stack[n])
+				stack = stack[:n]
+			}
 			if len(fileBuffer) == 0 {
 				return
 			}
@@ -467,7 +369,17 @@ func getPropertyName(left *ast.Node) (string, bool) {
 // past it to find any enclosing function. (None of the upstream tests
 // exercise this combination; we mirror the behavior for parity.)
 func findParentFunction(node *ast.Node) *ast.Node {
-	return ast.FindAncestor(node.Parent, ast.IsFunctionLikeDeclaration)
+	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
+		if ast.IsFunctionLikeDeclaration(cur) {
+			// In ESTree, a member's decorators and computed property name live
+			// on MethodDefinition/Property outside its FunctionExpression.
+			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
+				continue
+			}
+			return cur
+		}
+	}
+	return nil
 }
 
 // iifeCallOfArrow returns the CallExpression that immediately invokes

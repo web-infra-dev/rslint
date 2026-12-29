@@ -524,6 +524,25 @@ class C {
 }
     `,
 			},
+			// ---- Nested class inside a zero-parameter outer constructor:
+			// `snapshot = (this.x += 1)` sits inside Inner's ClassBody while
+			// its enclosing function is Outer's constructor, so upstream's
+			// constructor arm records `x` in Inner's assignedBeforeUnnecessary
+			// and suppresses Inner's `this.x = x`.
+			{
+				Code: `
+class Outer {
+  constructor() {
+    class Inner {
+      snapshot = (this.x += 1);
+      constructor(public x: number) {
+        this.x = x;
+      }
+    }
+  }
+}
+    `,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: NoSubstitutionTemplateLiteral as the computed
@@ -1092,6 +1111,29 @@ class C {
 					{MessageId: "unnecessaryAssign", Line: 4, Column: 18},
 				},
 			},
+			// ---- Nested class member decorator sits inside Inner's ClassBody,
+			// so `this.x += 1` records `x` on Inner (suppressing Inner's
+			// `this.x = x`) without polluting Outer's `assignedBeforeUnnecessary`.
+			{
+				Code: `
+declare function dec(value: number): PropertyDecorator;
+class Outer {
+  constructor(public x: number) {
+    class Inner {
+      @dec(this.x += 1)
+      field = 0;
+      constructor(public x: number) {
+        this.x = x;
+      }
+    }
+    this.x = x;
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 12, Column: 5},
+				},
+			},
 
 		},
 	)
@@ -1113,9 +1155,6 @@ func TestNoUnnecessaryParameterPropertyAssignmentEnterOnlyListeners(t *testing.T
 	listeners := NoUnnecessaryParameterPropertyAssignmentRule.Run(rule.RuleContext{SourceFile: withCtor}, nil)
 	if len(listeners) == 0 {
 		t.Fatal("expected class listeners")
-	}
-	if _, hasBin := listeners[ast.KindBinaryExpression]; hasBin {
-		t.Fatal("unexpectedly registered KindBinaryExpression listener")
 	}
 	for kind := range listeners {
 		phase := uint(kind) / uint(rule.ListenerPhaseStride)
