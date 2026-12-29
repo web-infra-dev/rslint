@@ -31,6 +31,7 @@ jobs:
       changed: ${{ steps.changes.outputs.changed }}
       go-mode: ${{ steps.changes.outputs.go-mode }}
       go-changed-files: ${{ steps.changes.outputs.go-changed-files }}
+      rust: ${{ steps.changes.outputs.rust }}
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -350,7 +351,7 @@ jobs:
   test-rust:
     name: Test Rust
     needs: changes
-    if: needs.changes.outputs.changed == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -422,7 +423,7 @@ jobs:
     name: CI Done
     steps:
       - run: exit 1
-        # The Go matrix has its own PR scope and requires every selected platform to pass.
+        # Go and Rust test jobs have their own PR scopes and must succeed whenever selected.
         # Other test jobs retain the existing documentation filter.
         if: >-
           ${{ always() && (
@@ -431,10 +432,10 @@ jobs:
             needs.changes.result != 'success' ||
             needs.lint.result != 'success' ||
             (needs.changes.outputs.go-mode != 'skip' && needs.test-go.result != 'success') ||
+            (needs.changes.outputs.rust != 'false' && needs.test-rust.result != 'success') ||
             (needs.changes.outputs.changed != 'false' && (
               needs.test-node.result != 'success' ||
               needs.test-node-windows.result != 'success' ||
-              needs.test-wasm.result != 'success' ||
-              needs.test-rust.result != 'success'
+              needs.test-wasm.result != 'success'
             ))
           ) }}
