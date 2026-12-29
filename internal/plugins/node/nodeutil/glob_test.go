@@ -138,10 +138,15 @@ func TestCompileGlobEquivalenceWithESRegExp(t *testing.T) {
 		"**/a/**/b", "**/a/b/**/c", "a/**/b/**", "a/**/b/**/c", "a/**/b/*",
 		"**/a/", "a/**/*/", "a/**//", "a/**//b", "a/**//**", "**//", "**//**",
 		"/**//*", "/*/", "ab*bc", "a*a*a", "**a*", "a**b", "a*b**c*",
+		"**/a/b/**", "**/a/b", "a/b/**", "**/a/b/**/c/d/**", "**/a/b/**/c/d",
+		"**/a*/b/**", "**/a/b*/**", "**/a*/b*/**", "a/**/b*/c/**/d",
+		"**//a/**", "**/a/b/**//",
 	}
 	inputs := []string{
 		"", "/", "//", "///", "a", "b", "aa", "aaa", "ab", "abc", "abbc",
 		"a/b", "a//b", "a///b", "a////b", "/a", "a/", "/a/", "a//", "/a/b", "/a//b",
+		"/a/b/", "xa/b", "xa/b/", "a/bx", "a/bx/", "a/a/b", "a/a/b/", "x/a/b/y",
+		"x/a/b/", "/a/b/c", "a/b//", "x//a/y", "a/b/c/d/", "a1/b/", "x/a1/b/y",
 		"/b", "x/b", "a/x/b", "a/x//b", "a/x/y", "a/x/", "a/x//", "a/x//y", "a/b/",
 		"a/b/c", "a/b/y", "a/x/b/y", "a/x/b/", "a/a/b/c", "x/a/b/y/c", "a/b/b/c",
 		"a-b-c", "a-b-c-d", "x-a-y", "x-a-y-b", "ba", "aa-bb", "aa/bb", "aa/bb/cc",
@@ -198,6 +203,89 @@ func TestCompileGlobLinearTimeMultiStar(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("multi-star ASCII glob Match allocated %v times, want 0", allocs)
+	}
+}
+
+func TestCompileGlobRepeatedMiddleRunLinearTime(t *testing.T) {
+	// Regression: long literal middle runs between globstar wildcards must
+	// scan in O(N + M) via stdlib strings.Index rather than O(N * M) segment
+	// restarts.
+	pattern := "**/" + strings.Repeat("a/", 1024) + "b/**"
+	name := strings.Repeat("a/", 256<<10)
+	matcher := CompileGlob(pattern)
+	if matcher.ascii == nil {
+		t.Fatal("expected literal middle-run glob to use ASCII fast path")
+	}
+
+	start := time.Now()
+	if matcher.Match(name) {
+		t.Fatal("expected missing final segment not to match")
+	}
+	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+		t.Fatalf("non-matching repeated middle run took %v, want < 50ms", elapsed)
+	}
+
+	matchInput := name + "b/end"
+	start = time.Now()
+	if !matcher.Match(matchInput) {
+		t.Fatal("expected repeated middle run with trailing b/end to match")
+	}
+	if elapsed := time.Since(start); elapsed >= 50*time.Millisecond {
+		t.Fatalf("matching repeated middle run took %v, want < 50ms", elapsed)
+	}
+
+	litMiddle := CompileGlob("**/a/b/**")
+	if litMiddle.ascii == nil {
+		t.Fatal("expected **/a/b/** to use ASCII fast path")
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"a/b", false},
+		{"a/b/", true},
+		{"/a/b", false},
+		{"/a/b/", true},
+		{"xa/b", false},
+		{"xa/b/", false},
+		{"a/bx", false},
+		{"a/bx/", false},
+		{"a/a/b", false},
+		{"a/a/b/", true},
+		{"a/a/b/c", true},
+		{"x/a/b/y", true},
+	} {
+		if got := litMiddle.Match(tc.name); got != tc.want {
+			t.Errorf("CompileGlob(\"**/a/b/**\").Match(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !litMiddle.Match("x/a/b/y") {
+			t.Fatal("expected glob match")
+		}
+	}); allocs != 0 {
+		t.Fatalf("literal middle-run ASCII glob Match allocated %v times, want 0", allocs)
+	}
+
+	// Multi-segment wildcard middle runs fall back to the time-limited esregexp engine.
+	wildcardMiddle := CompileGlob("**/a*/b/**")
+	if wildcardMiddle.ascii != nil || wildcardMiddle.expression == nil {
+		t.Fatal("expected **/a*/b/** to fall back to esregexp")
+	}
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{"a/b", false},
+		{"a/b/", true},
+		{"ax/b/y", true},
+		{"x/a123/b/y", true},
+		{"xa/b/y", false},
+		{"a/bx/y", false},
+	} {
+		if got := wildcardMiddle.Match(tc.name); got != tc.want {
+			t.Errorf("CompileGlob(\"**/a*/b/**\").Match(%q) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -12,13 +12,30 @@ import (
 
 // GlobMatcher keeps literal names out of the regexp engine, matches
 // pure-ASCII wildcard patterns directly without allocations, and falls back
-// to pooled esregexp matching for optional-slash or non-ASCII patterns.
+// to pooled esregexp matching for optional-slash, multi-segment wildcard
+// middle runs, or non-ASCII patterns.
 type GlobMatcher struct {
 	literal      string
 	literalASCII bool
 	nonASCII     bool
-	asciiRuns    [][]globSegment
+	ascii        *asciiGlob
 	expression   *esregexp.RegExp
+}
+
+type globMiddleRun struct {
+	// slashLit holds "/seg0/.../segN/" for a run of one or more literal
+	// segments so matching can scan at segment boundaries with stdlib
+	// strings.HasPrefix / strings.Index in O(N + M) time. When empty, seg is a
+	// single wildcard segment.
+	slashLit string
+	seg      globSegment
+}
+
+type asciiGlob struct {
+	hasGlobstar bool
+	prefix      []globSegment // exact segments when !hasGlobstar; segments before first globstar otherwise
+	middles     []globMiddleRun
+	suffix      []globSegment
 }
 
 // globSegment matches a single '/'-delimited segment composed of literals and
@@ -189,7 +206,55 @@ func compileASCIIGlob(pattern string) *GlobMatcher {
 		finishSeg()
 	}
 	runs = append(runs, curRun)
-	return &GlobMatcher{asciiRuns: runs}
+	if len(runs) == 1 {
+		return &GlobMatcher{ascii: &asciiGlob{prefix: runs[0]}}
+	}
+	var middles []globMiddleRun
+	if len(runs) > 2 {
+		middles = make([]globMiddleRun, 0, len(runs)-2)
+		for _, run := range runs[1 : len(runs)-1] {
+			mid, ok := compileMiddleRun(run)
+			if !ok {
+				return nil
+			}
+			middles = append(middles, mid)
+		}
+	}
+	return &GlobMatcher{
+		ascii: &asciiGlob{
+			hasGlobstar: true,
+			prefix:      runs[0],
+			middles:     middles,
+			suffix:      runs[len(runs)-1],
+		},
+	}
+}
+
+func compileMiddleRun(run []globSegment) (globMiddleRun, bool) {
+	allLiteral := true
+	totalLen := 1 // leading '/'
+	for _, seg := range run {
+		if seg.hasStar {
+			allLiteral = false
+			break
+		}
+		totalLen += len(seg.prefix) + 1 // segment + trailing '/'
+	}
+	if allLiteral {
+		var b strings.Builder
+		b.Grow(totalLen)
+		b.WriteByte('/')
+		for _, seg := range run {
+			b.WriteString(seg.prefix)
+			b.WriteByte('/')
+		}
+		return globMiddleRun{slashLit: b.String()}, true
+	}
+	if len(run) == 1 {
+		return globMiddleRun{seg: run[0]}, true
+	}
+	// Multi-segment wildcard middle runs defer to the time-limited esregexp engine.
+	return globMiddleRun{}, false
 }
 
 func matchExactRun(run []globSegment, s string) bool {
@@ -209,24 +274,13 @@ func matchExactRun(run []globSegment, s string) bool {
 	return false
 }
 
-func matchPrefixRun(run []globSegment, s string) (string, bool) {
-	for _, segPat := range run {
-		slash := strings.IndexByte(s, '/')
-		if slash < 0 || !segPat.match(s[:slash]) {
-			return "", false
-		}
-		s = s[slash+1:]
-	}
-	return s, true
-}
-
-func matchGlobRuns(runs [][]globSegment, s string) bool {
-	if len(runs) == 1 {
-		return matchExactRun(runs[0], s)
+func (g *asciiGlob) match(s string) bool {
+	if !g.hasGlobstar {
+		return matchExactRun(g.prefix, s)
 	}
 
 	// Prefix run before the first globstar: every segment must end with '/'.
-	for _, segPat := range runs[0] {
+	for _, segPat := range g.prefix {
 		slash := strings.IndexByte(s, '/')
 		if slash < 0 || !segPat.match(s[:slash]) {
 			return false
@@ -235,24 +289,23 @@ func matchGlobRuns(runs [][]globSegment, s string) bool {
 	}
 
 	// Suffix run after the last globstar: match segments from the right.
-	suffixRun := runs[len(runs)-1]
-	hasMiddle := len(runs) > 2
-	if len(suffixRun) > 0 {
-		for i := len(suffixRun) - 1; i >= 0; i-- {
+	hasMiddle := len(g.middles) > 0
+	if len(g.suffix) > 0 {
+		for i := len(g.suffix) - 1; i >= 0; i-- {
 			slash := strings.LastIndexByte(s, '/')
 			if i > 0 {
-				if slash < 0 || !suffixRun[i].match(s[slash+1:]) {
+				if slash < 0 || !g.suffix[i].match(s[slash+1:]) {
 					return false
 				}
 				s = s[:slash]
 			} else {
 				if slash < 0 {
-					if !suffixRun[0].match(s) {
+					if !g.suffix[0].match(s) {
 						return false
 					}
 					return !hasMiddle
 				}
-				if !suffixRun[0].match(s[slash+1:]) {
+				if !g.suffix[0].match(s[slash+1:]) {
 					return false
 				}
 				// Retain the terminating '/' so middle runs can require a '/'.
@@ -262,37 +315,28 @@ func matchGlobRuns(runs [][]globSegment, s string) bool {
 	}
 
 	// Middle runs between globstar wildcards: greedy earliest match is always optimal.
-	for _, midRun := range runs[1 : len(runs)-1] {
-		if len(midRun) == 1 {
-			pat := midRun[0]
-			for {
-				slash := strings.IndexByte(s, '/')
-				if slash < 0 {
-					return false
-				}
-				if pat.match(s[:slash]) {
-					s = s[slash+1:]
-					break
-				}
-				s = s[slash+1:]
+	for _, mid := range g.middles {
+		if mid.slashLit != "" {
+			lit := mid.slashLit[1:]
+			if strings.HasPrefix(s, lit) {
+				s = s[len(lit):]
+			} else if idx := strings.Index(s, mid.slashLit); idx >= 0 {
+				s = s[idx+len(mid.slashLit):]
+			} else {
+				return false
 			}
 			continue
 		}
-		matched := false
-		for len(s) > 0 {
-			if rest, ok := matchPrefixRun(midRun, s); ok {
-				s = rest
-				matched = true
-				break
-			}
+		for {
 			slash := strings.IndexByte(s, '/')
 			if slash < 0 {
 				return false
 			}
+			if mid.seg.match(s[:slash]) {
+				s = s[slash+1:]
+				break
+			}
 			s = s[slash+1:]
-		}
-		if !matched {
-			return false
 		}
 	}
 	return true
@@ -300,8 +344,8 @@ func matchGlobRuns(runs [][]globSegment, s string) bool {
 
 // Match compares a module name or path without normalizing its separators.
 func (matcher *GlobMatcher) Match(name string) bool {
-	if matcher.asciiRuns != nil {
-		return matchGlobRuns(matcher.asciiRuns, name)
+	if matcher.ascii != nil {
+		return matcher.ascii.match(name)
 	}
 	if matcher.expression == nil {
 		if matcher.literalASCII {
