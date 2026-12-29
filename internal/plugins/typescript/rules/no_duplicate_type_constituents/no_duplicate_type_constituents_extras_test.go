@@ -634,6 +634,7 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 			}
 			var diagnostics []rule.RuleDiagnostic
 			var fileHashMemo map[*ast.Node]uint64
+			nestedReuseChecks := 0
 			linter.LintSingleFile(linter.LintSingleFileOptions{
 				Program: lintprogram.NewFromCompiler(prog),
 				File:    testSF.FileName().AsString(),
@@ -642,7 +643,43 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 						Name:     NoDuplicateTypeConstituentsRule.Name,
 						Severity: rule.SeverityError,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							return buildListenersWithHashMemo(ctx, true, true, &fileHashMemo)
+							listeners := buildListenersWithHashMemo(ctx, true, true, &fileHashMemo)
+							if tc.name != "nested_3branch_unique" {
+								return listeners
+							}
+							origUnion := listeners[ast.KindUnionType]
+							unionsSeen := 0
+							listeners[ast.KindUnionType] = func(node *ast.Node) {
+								unionsSeen++
+								if unionsSeen == 1 {
+									origUnion(node)
+									return
+								}
+								// After the outermost union hashes the full nested
+								// subtree into fileHashMemo, replace each inner
+								// constituent's memo entry with a sentinel digest
+								// and assert it survives the nested visit unchanged
+								// (proving cached hashes are reused rather than
+								// recomputed, overwritten, or cleared).
+								members := node.AsUnionTypeNode().Types.Nodes
+								sentinels := make([]uint64, len(members))
+								for i, m := range members {
+									origHash, ok := fileHashMemo[m]
+									if !ok {
+										t.Fatalf("nested union %d member %d missing from shared fileHashMemo", unionsSeen, i)
+									}
+									sentinels[i] = origHash ^ 0x5555555555555555
+									fileHashMemo[m] = sentinels[i]
+								}
+								origUnion(node)
+								for i, m := range members {
+									if got, ok := fileHashMemo[m]; !ok || got != sentinels[i] {
+										t.Fatalf("nested union %d member %d memo sentinel was not preserved: ok=%v got=%x want=%x", unionsSeen, i, ok, got, sentinels[i])
+									}
+								}
+								nestedReuseChecks++
+							}
+							return listeners
 						},
 					}}
 				},
@@ -653,6 +690,9 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 			})
 			if len(diagnostics) != tc.wantDiags {
 				t.Fatalf("%s: got %d diagnostics, want %d", tc.name, len(diagnostics), tc.wantDiags)
+			}
+			if tc.name == "nested_3branch_unique" && nestedReuseChecks != nestedDepth-1 {
+				t.Fatalf("nested_3branch_unique: checked memo reuse on %d nested unions, want %d", nestedReuseChecks, nestedDepth-1)
 			}
 			if tc.expectNoMemo && fileHashMemo != nil {
 				t.Fatalf("%s: expected 0 hash visits (nil fileHashMemo), got %d memoized nodes", tc.name, len(fileHashMemo))
