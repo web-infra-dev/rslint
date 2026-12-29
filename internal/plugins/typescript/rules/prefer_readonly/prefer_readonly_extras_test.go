@@ -1531,3 +1531,443 @@ class Box<T extends typeof Box> {
 		},
 	})
 }
+
+func TestPreferReadonlyOptionalFields(t *testing.T) {
+	// strictNullChecks: false — optional fields do not include `| undefined` in
+	// their widened type, and the annotation must be inserted after `?`.
+	t.Run("strictNullChecks_false", func(t *testing.T) {
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.strict-with-null-checks-off.json", t, &PreferReadonlyRule, nil, []rule_tester.InvalidTestCase{
+			// Exact PR #2854 review repro: optional enum fields reassigned in constructor.
+			{
+				Code: `
+enum Status { Pending, Ready }
+class Box {
+  #state? = Status.Pending;
+  private status? = Status.Pending;
+
+  constructor() {
+    this.#state = Status.Pending;
+    this.status = Status.Pending;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+				},
+				Output: []string{`
+enum Status { Pending, Ready }
+class Box {
+  readonly #state?: Status = Status.Pending;
+  private readonly status?: Status = Status.Pending;
+
+  constructor() {
+    this.#state = Status.Pending;
+    this.status = Status.Pending;
+  }
+}
+`},
+			},
+			// Optional primitive/bigint fields under strictNullChecks: false.
+			{
+				Code: `
+class Box {
+  #count? = 0;
+  private total? = 0n;
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 3, Column: 3},
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+				},
+				Output: []string{`
+class Box {
+  readonly #count?: number = 0;
+  private readonly total?: bigint = 0n;
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+  }
+}
+`},
+			},
+			// Shadowed optional enum under strictNullChecks: false skips autofix.
+			{
+				Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  type Status = string;
+  class Box {
+    #state? = pending;
+    private status? = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return [Box, "" as Status];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 8, Column: 5},
+					{MessageId: "preferReadonly", Line: 9, Column: 5},
+				},
+			},
+		})
+	})
+
+	// strict: true — optional fields widen to `<T> | undefined` and insert `: <T> | undefined` after `?`.
+	t.Run("strict", func(t *testing.T) {
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferReadonlyRule, nil, []rule_tester.InvalidTestCase{
+			// Optional `#private` number, `private` bigint, and whitespace/comments around `?`.
+			{
+				Code: `
+class Box {
+  #count? = 0;
+  private total? = 0n;
+  #flag /* opt */ ? = true;
+  private label? /* init */ = 'a';
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+    this.#flag = false;
+    this.label = 'b';
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 3, Column: 3},
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+					{MessageId: "preferReadonly", Line: 6, Column: 3},
+				},
+				Output: []string{`
+class Box {
+  readonly #count?: number | undefined = 0;
+  private readonly total?: bigint | undefined = 0n;
+  readonly #flag /* opt */ ?: boolean | undefined = true;
+  private readonly label?: string | undefined /* init */ = 'a';
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+    this.#flag = false;
+    this.label = 'b';
+  }
+}
+`},
+			},
+			// Optional enum fields under strict: true resolve the enum symbol via GetNonNullableType.
+			{
+				Code: `
+enum Status { Pending, Ready }
+class Box {
+  #state? = Status.Pending;
+  private status? = Status.Pending;
+
+  constructor() {
+    this.#state = Status.Ready;
+    this.status = Status.Ready;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+				},
+				Output: []string{`
+enum Status { Pending, Ready }
+class Box {
+  readonly #state?: Status | undefined = Status.Pending;
+  private readonly status?: Status | undefined = Status.Pending;
+
+  constructor() {
+    this.#state = Status.Ready;
+    this.status = Status.Ready;
+  }
+}
+`},
+			},
+			// Optional computed numeric enum, namespace-qualified enum, and imported enum under strict: true.
+			{
+				Code: `
+import { Enum } from './mixed-enums-decl';
+declare function nextCode(): number;
+enum Code { First = nextCode(), Second = nextCode() }
+namespace NS {
+  export enum Status { Pending, Ready }
+}
+class Box {
+  #code? = Code.First;
+  private status? = NS.Status.Pending;
+  #imported? = Enum.A;
+
+  constructor() {
+    this.#code = Code.Second;
+    this.status = NS.Status.Ready;
+    this.#imported = Enum.B;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 9, Column: 3},
+					{MessageId: "preferReadonly", Line: 10, Column: 3},
+					{MessageId: "preferReadonly", Line: 11, Column: 3},
+				},
+				Output: []string{`
+import { Enum } from './mixed-enums-decl';
+declare function nextCode(): number;
+enum Code { First = nextCode(), Second = nextCode() }
+namespace NS {
+  export enum Status { Pending, Ready }
+}
+class Box {
+  readonly #code?: Code | undefined = Code.First;
+  private readonly status?: NS.Status | undefined = NS.Status.Pending;
+  readonly #imported?: Enum | undefined = Enum.A;
+
+  constructor() {
+    this.#code = Code.Second;
+    this.status = NS.Status.Ready;
+    this.#imported = Enum.B;
+  }
+}
+`},
+			},
+			// Value-only shadowing (`const Status = 10`) still emits optional enum annotation.
+			{
+				Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  const Status = 10;
+  void Status;
+  class Box {
+    #state? = pending;
+    private status? = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return Box;
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 9, Column: 5},
+					{MessageId: "preferReadonly", Line: 10, Column: 5},
+				},
+				Output: []string{`
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  const Status = 10;
+  void Status;
+  class Box {
+    readonly #state?: Status | undefined = pending;
+    private readonly status?: Status | undefined = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return Box;
+}
+`},
+			},
+			// Single-member optional enum and non-widening literal optional field do not widen,
+			// so no redundant annotation is emitted under strict: true.
+			{
+				Code: `
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  #state? = Single.Only;
+  private status? = Single.Only;
+  #zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+					{MessageId: "preferReadonly", Line: 6, Column: 3},
+					{MessageId: "preferReadonly", Line: 7, Column: 3},
+				},
+				Output: []string{`
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  readonly #state? = Single.Only;
+  private readonly status? = Single.Only;
+  readonly #zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+  }
+}
+`},
+			},
+			// Unimported external module enum (`import(...)` inside union) skips autofix cleanly.
+			{
+				Code: `
+declare const ns: typeof import('./mixed-enums-decl');
+class Box {
+  #state? = ns.Enum.A;
+  private status? = ns.Enum.A;
+
+  constructor() {
+    this.#state = ns.Enum.B;
+    this.status = ns.Enum.B;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+				},
+			},
+			// Shadowed optional enum (module scope) under strict: true skips autofix cleanly.
+			{
+				Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  type Status = string;
+  class Box {
+    #state? = pending;
+    private status? = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return [Box, "" as Status];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 8, Column: 5},
+					{MessageId: "preferReadonly", Line: 9, Column: 5},
+				},
+			},
+			// Shadowed optional enum (script/global scope -> globalThis.Status in union)
+			// under strict: true skips autofix cleanly.
+			{
+				Code: `
+enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  type Status = string;
+  class Box {
+    #state? = pending;
+    private status? = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return [Box, "" as Status];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 8, Column: 5},
+					{MessageId: "preferReadonly", Line: 9, Column: 5},
+				},
+			},
+			// Out-of-scope IIFE optional enum under strict: true skips autofix cleanly.
+			{
+				Code: `
+const Holder = (function () {
+  enum Status { Pending, Ready }
+  return Status;
+})();
+const pending = Holder.Pending;
+const ready = Holder.Ready;
+class Box {
+  #state? = pending;
+  private status? = pending;
+
+  constructor() {
+    this.#state = ready;
+    this.status = ready;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 9, Column: 3},
+					{MessageId: "preferReadonly", Line: 10, Column: 3},
+				},
+			},
+		})
+	})
+
+	// strict: true + exactOptionalPropertyTypes: true.
+	t.Run("exactOptionalPropertyTypes", func(t *testing.T) {
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.exactOptionalPropertyTypes.json", t, &PreferReadonlyRule, nil, []rule_tester.InvalidTestCase{
+			{
+				Code: `
+enum Status { Pending, Ready }
+class Box {
+  #count? = 0;
+  private total? = 0n;
+  #state? = Status.Pending;
+  private status? = Status.Pending;
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+    this.#state = Status.Ready;
+    this.status = Status.Ready;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+					{MessageId: "preferReadonly", Line: 6, Column: 3},
+					{MessageId: "preferReadonly", Line: 7, Column: 3},
+				},
+				Output: []string{`
+enum Status { Pending, Ready }
+class Box {
+  readonly #count?: number | undefined = 0;
+  private readonly total?: bigint | undefined = 0n;
+  readonly #state?: Status | undefined = Status.Pending;
+  private readonly status?: Status | undefined = Status.Pending;
+
+  constructor() {
+    this.#count = 1;
+    this.total = 1n;
+    this.#state = Status.Ready;
+    this.status = Status.Ready;
+  }
+}
+`},
+			},
+		})
+	})
+}

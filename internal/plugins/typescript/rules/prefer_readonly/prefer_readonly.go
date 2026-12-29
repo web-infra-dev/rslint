@@ -787,7 +787,9 @@ func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *
 				initializerType := ctx.TypeChecker.GetTypeAtLocation(initializer)
 
 				if violatingType != nil && initializerType != nil &&
-					isLiteralType(initializerType) && !isLiteralType(violatingType) {
+					isLiteralType(initializerType) &&
+					!isLiteralType(violatingType) &&
+					!isLiteralType(ctx.TypeChecker.GetNonNullableType(violatingType)) {
 					var ok bool
 					annotation, ok = getWidenedTypeAnnotation(ctx.TypeChecker, node, violatingType, initializerType)
 					if !ok {
@@ -800,7 +802,11 @@ func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *
 
 	fixes := []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, nameNode, "readonly ")}
 	if annotation != "" {
-		fixes = append(fixes, rule.RuleFixInsertAfter(nameNode, ": "+annotation))
+		insertAfter := nameNode
+		if postfix := node.PostfixToken(); postfix != nil {
+			insertAfter = postfix
+		}
+		fixes = append(fixes, rule.RuleFixInsertAfter(insertAfter, ": "+annotation))
 	}
 	return fixes
 }
@@ -814,13 +820,18 @@ func getWidenedTypeAnnotation(
 	if violatingType.Flags()&checker.TypeFlagsEnumLike != 0 ||
 		initializerType.Flags()&checker.TypeFlagsEnumLike != 0 {
 		enumSym := violatingType.Symbol()
+		if enumSym == nil {
+			if nonNullable := tc.GetNonNullableType(violatingType); nonNullable != nil {
+				enumSym = nonNullable.Symbol()
+			}
+		}
 		if enumSym == nil || !tc.IsTypeSymbolAccessible(enumSym, node) {
 			return "", false
 		}
 		annotation := tc.TypeToStringEx(violatingType, node, checker.TypeFormatFlagsNoTruncation, nil)
 		if annotation == "" || annotation == "?" ||
-			strings.HasPrefix(annotation, "import(") ||
-			strings.HasPrefix(annotation, "globalThis.") {
+			strings.Contains(annotation, "import(") ||
+			strings.Contains(annotation, "globalThis.") {
 			return "", false
 		}
 		return annotation, true
