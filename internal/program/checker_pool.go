@@ -75,8 +75,11 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 // projects with many transitive implementation, checked declaration, or
 // declaration-checked files. Bound lint targets configured via
 // ConfigureBoundTargets are partitioned via deterministic Graham LPT across all
-// checker slots, followed by remaining semantically checked files and (when
-// declaration emission is enabled) remaining declaration-checked files.
+// checker slots; when declaration emission is enabled, remaining
+// declaration-eligible files (semantically checked first, then unchecked) are
+// balanced before non-declaration checked files (such as libraries) so heavy
+// library files do not serialize declaration diagnostics, and otherwise
+// remaining semantically checked files are balanced together.
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
@@ -503,6 +506,17 @@ type weightedSourceFile struct {
 	originalIndex int
 }
 
+// partitionFullProgramFilesBySyntaxWeight assigns full-program files across
+// checker slots via cumulative Graham LPT in phase-priority order:
+//  1. bound lint targets (targetBucket)
+//  2. semantically checked declaration-eligible files (checkedDeclBucket)
+//  3. remaining declaration-eligible files that skip semantic checks, such as
+//     // @ts-nocheck sources (declarationBucket)
+//  4. remaining semantically checked non-declaration files, such as checked
+//     .d.ts and default libraries (checkedOtherBucket)
+//
+// When declaration emission is disabled (isDeclarationEligible == nil), buckets
+// 2 and 3 are empty and all remaining checked files balance together in bucket 4.
 func partitionFullProgramFilesBySyntaxWeight(
 	files []*ast.SourceFile,
 	checkerCount int,
@@ -511,9 +525,10 @@ func partitionFullProgramFilesBySyntaxWeight(
 	isDeclarationEligible func(*ast.SourceFile) bool,
 ) map[*ast.SourceFile]int {
 	var (
-		targetBucket      []*ast.SourceFile
-		checkedBucket     []*ast.SourceFile
-		declarationBucket []*ast.SourceFile
+		targetBucket       []*ast.SourceFile
+		checkedDeclBucket  []*ast.SourceFile
+		declarationBucket  []*ast.SourceFile
+		checkedOtherBucket []*ast.SourceFile
 	)
 	if len(targetFiles) > 0 {
 		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
@@ -528,23 +543,27 @@ func partitionFullProgramFilesBySyntaxWeight(
 				continue
 			}
 		}
-		if isChecked != nil && isChecked(file) {
-			checkedBucket = append(checkedBucket, file)
-			continue
-		}
-		if isDeclarationEligible != nil && isDeclarationEligible(file) {
+		checked := isChecked != nil && isChecked(file)
+		declEligible := isDeclarationEligible != nil && isDeclarationEligible(file)
+		switch {
+		case checked && declEligible:
+			checkedDeclBucket = append(checkedDeclBucket, file)
+		case declEligible:
 			declarationBucket = append(declarationBucket, file)
+		case checked:
+			checkedOtherBucket = append(checkedOtherBucket, file)
 		}
 	}
-	totalAssigned := len(targetBucket) + len(checkedBucket) + len(declarationBucket)
+	totalAssigned := len(targetBucket) + len(checkedDeclBucket) + len(declarationBucket) + len(checkedOtherBucket)
 	if totalAssigned == 0 {
 		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
 	}
 	associations := make(map[*ast.SourceFile]int, totalAssigned)
 	slotWeights := make([]int64, checkerCount)
 	assignWeightedBucket(associations, slotWeights, targetBucket)
-	assignWeightedBucket(associations, slotWeights, checkedBucket)
+	assignWeightedBucket(associations, slotWeights, checkedDeclBucket)
 	assignWeightedBucket(associations, slotWeights, declarationBucket)
+	assignWeightedBucket(associations, slotWeights, checkedOtherBucket)
 	return associations
 }
 

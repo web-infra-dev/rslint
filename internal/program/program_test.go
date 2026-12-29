@@ -4640,6 +4640,113 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		}
 	})
 
+	t.Run("full-program pool balances ordinary declaration checks ahead of checked default libraries", func(t *testing.T) {
+		const declLibRoot = "/reclaimable-decl-checked-default-libs"
+		const fileCount = 32
+		entries := make(map[string]string, fileCount)
+		roots := make([]string, fileCount)
+		for i := range fileCount {
+			name := tspath.ResolvePath(declLibRoot, fmt.Sprintf("mod_%02d.ts", i))
+			roots[i] = name
+			entries[name] = "export const leak = (() => { class Hidden { private secret = 1; } return new Hidden(); })();\n"
+		}
+
+		for _, tc := range []struct {
+			name         string
+			skipLibCheck bool
+		}{
+			{name: "skipLibCheck false (checked default libs)", skipLibCheck: false},
+			{name: "skipLibCheck true", skipLibCheck: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+				host := hostfs.CreateCompilerHost(declLibRoot, fsys)
+				opts := &core.CompilerOptions{
+					Strict:      core.TSTrue,
+					Module:      core.ModuleKindESNext,
+					Target:      core.ScriptTargetES2022,
+					Declaration: core.TSTrue,
+				}
+				if tc.skipLibCheck {
+					opts.SkipLibCheck = core.TSTrue
+				}
+
+				baseCfg := testParsedCommandLine(opts, roots, host)
+				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				if err != nil {
+					t.Fatalf("baseline CreateProgram: %v", err)
+				}
+				baseProg := lintprogram.NewFromCompiler(baseRaw)
+
+				fullCfg := testParsedCommandLine(opts, roots, host)
+				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					fullCfg,
+					host,
+					false,
+					lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+				)
+				if err != nil {
+					t.Fatalf("full-program CreateProgram: %v", err)
+				}
+				fullProg := lintprogram.NewFromCompiler(fullRaw)
+				if got := fullProg.ConfiguredCheckerCount(); got != 2 {
+					t.Fatalf("ConfiguredCheckerCount = %d, want 2", got)
+				}
+
+				foundDOMLib := false
+				for _, sf := range fullRaw.SourceFiles() {
+					if strings.HasSuffix(sf.FileName().AsString(), "/lib.dom.d.ts") {
+						foundDOMLib = true
+						if !tc.skipLibCheck && fullRaw.SkipTypeChecking(sf, false) {
+							t.Fatalf("fixture expected %q to be semantically checked when skipLibCheck is false", sf.FileName())
+						}
+						break
+					}
+				}
+				if !foundDOMLib {
+					t.Fatal("fixture expected bundled lib.dom.d.ts in SourceFiles")
+				}
+
+				wantDiags := baseProg.NoEmitDiagnostics(ctx)
+				gotDiags := fullProg.NoEmitDiagnostics(ctx)
+				if !slices.Equal(diagSigs(gotDiags), diagSigs(wantDiags)) {
+					t.Fatalf("NoEmitDiagnostics mismatch:\ngot:  %v\nwant: %v", diagSigs(gotDiags), diagSigs(wantDiags))
+				}
+				if len(gotDiags) != fileCount {
+					t.Fatalf("NoEmitDiagnostics count = %d, want %d TS4094 diagnostics", len(gotDiags), fileCount)
+				}
+
+				seenFiles := make(map[string]struct{}, fileCount)
+				declCounts := make(map[*checker.Checker]int, 2)
+				for _, d := range gotDiags {
+					if d.Code() != 4094 || d.File() == nil || fullRaw.SkipTypeChecking(d.File(), false) {
+						t.Fatalf("unexpected diagnostic %d on %v", d.Code(), d.File())
+					}
+					seenFiles[d.File().FileName().AsString()] = struct{}{}
+					c, release := fullProg.TypeCheckerForFile(ctx, d.File())
+					declCounts[c]++
+					release()
+				}
+				if len(seenFiles) != fileCount {
+					t.Fatalf("TS4094 diagnostics covered %d distinct files, want %d", len(seenFiles), fileCount)
+				}
+
+				groups := make([]int, 0, fullProg.ConfiguredCheckerCount())
+				for _, count := range declCounts {
+					groups = append(groups, count)
+				}
+				for len(groups) < fullProg.ConfiguredCheckerCount() {
+					groups = append(groups, 0)
+				}
+				slices.Sort(groups)
+				if !slices.Equal(groups, []int{16, 16}) {
+					t.Fatalf("declaration pass checker distribution = %v, want [16 16]", groups)
+				}
+			})
+		}
+	})
+
 	t.Run("LPT balances skewed file sizes identically across root orders", func(t *testing.T) {
 		const skewRoot = "/reclaimable-skewed-lpt"
 		skewEntries := make(map[string]string, 64)
