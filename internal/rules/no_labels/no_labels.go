@@ -26,27 +26,9 @@ func getBodyKind(node *ast.Node) string {
 	}
 }
 
-func isJumpBoundary(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindSourceFile,
-		ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression,
-		ast.KindArrowFunction,
-		ast.KindMethodDeclaration,
-		ast.KindGetAccessor,
-		ast.KindSetAccessor,
-		ast.KindConstructor,
-		ast.KindClassStaticBlockDeclaration:
-		return true
-	default:
-		return false
-	}
-}
-
 type activeLabel struct {
-	boundary *ast.Node
-	end      int
-	kind     string
+	end  int
+	kind string
 }
 
 type ruleOptions struct {
@@ -95,40 +77,8 @@ var NoLabelsRule = rule.Rule{
 
 		var pending []pendingLabelDiagnostic
 		var activeByName map[string][]activeLabel
-		var boundaryMemo map[*ast.Node]*ast.Node
 
-		boundaryOf := func(node *ast.Node) *ast.Node {
-			if node == nil {
-				return nil
-			}
-			var chainBuf [8]*ast.Node
-			chain := chainBuf[:0]
-			var boundary *ast.Node
-			for cur := node.Parent; cur != nil; cur = cur.Parent {
-				if boundaryMemo != nil {
-					if cached, ok := boundaryMemo[cur]; ok {
-						boundary = cached
-						break
-					}
-				}
-				if isJumpBoundary(cur) {
-					boundary = cur
-					break
-				}
-				chain = append(chain, cur)
-			}
-			if len(chain) > 1 {
-				if boundaryMemo == nil {
-					boundaryMemo = make(map[*ast.Node]*ast.Node, len(chain))
-				}
-				for _, n := range chain {
-					boundaryMemo[n] = boundary
-				}
-			}
-			return boundary
-		}
-
-		lookupLabelKind := func(stmt *ast.Node, label string) string {
+		lookupLabelKind := func(pos int, label string) string {
 			if len(activeByName) == 0 {
 				return "other"
 			}
@@ -136,7 +86,6 @@ var NoLabelsRule = rule.Rule{
 			if len(stack) == 0 {
 				return "other"
 			}
-			pos := stmt.Pos()
 			for len(stack) > 0 && stack[len(stack)-1].end <= pos {
 				stack = stack[:len(stack)-1]
 			}
@@ -144,11 +93,7 @@ var NoLabelsRule = rule.Rule{
 			if len(stack) == 0 {
 				return "other"
 			}
-			top := stack[len(stack)-1]
-			if top.boundary != boundaryOf(stmt) {
-				return "other"
-			}
-			return top.kind
+			return stack[len(stack)-1].kind
 		}
 
 		return rule.RuleListeners{
@@ -169,9 +114,8 @@ var NoLabelsRule = rule.Rule{
 						stack = stack[:len(stack)-1]
 					}
 					activeByName[name] = append(stack, activeLabel{
-						boundary: boundaryOf(node),
-						end:      node.End(),
-						kind:     kind,
+						end:  node.End(),
+						kind: kind,
 					})
 				}
 				if !isAllowed(kind) {
@@ -186,7 +130,7 @@ var NoLabelsRule = rule.Rule{
 			},
 			ast.KindBreakStatement: func(node *ast.Node) {
 				bs := node.AsBreakStatement()
-				if bs.Label != nil && (!trackActiveLabels || !isAllowed(lookupLabelKind(node, bs.Label.Text()))) {
+				if bs.Label != nil && (!trackActiveLabels || !isAllowed(lookupLabelKind(node.Pos(), bs.Label.Text()))) {
 					pending = append(pending, pendingLabelDiagnostic{
 						node: node,
 						message: rule.RuleMessage{
@@ -198,7 +142,7 @@ var NoLabelsRule = rule.Rule{
 			},
 			ast.KindContinueStatement: func(node *ast.Node) {
 				cs := node.AsContinueStatement()
-				if cs.Label != nil && (!trackActiveLabels || !isAllowed(lookupLabelKind(node, cs.Label.Text()))) {
+				if cs.Label != nil && (!trackActiveLabels || !isAllowed(lookupLabelKind(node.Pos(), cs.Label.Text()))) {
 					pending = append(pending, pendingLabelDiagnostic{
 						node: node,
 						message: rule.RuleMessage{

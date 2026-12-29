@@ -328,6 +328,11 @@ func TestNoUnusedLabelsChainedAndBoundaryParity(t *testing.T) {
 			// with each label used inside its own boundary.
 			{Code: `A: { function f() { A: { break A; } } break A; }`},
 			{Code: `A: { class C { static { A: { break A; } } } break A; }`},
+			// Matches ESLint's no-unused-labels lookup: labeled break/continue marks
+			// the innermost enclosing label with the same name without filtering
+			// across function or class static-block boundaries.
+			{Code: `A: while (true) { function f() { break A; } }`},
+			{Code: `A: { class C { static { break A; } } }`},
 		},
 		[]rule_tester.InvalidTestCase{
 			{

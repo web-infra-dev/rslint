@@ -674,6 +674,17 @@ func TestNoLabelsDeeplyNestedBreakParity(t *testing.T) {
 				Code:    nestedValid.String(),
 				Options: []any{map[string]interface{}{"allowLoop": true}},
 			},
+			// Matches ESLint's no-labels label lookup: resolves the innermost
+			// enclosing label by name without filtering across function/static-block
+			// boundaries.
+			{
+				Code:    `A: while (true) { function f() { break A; } }`,
+				Options: []any{map[string]interface{}{"allowLoop": true}},
+			},
+			{
+				Code:    `A: while (true) { class C { static { break A; } } }`,
+				Options: []any{map[string]interface{}{"allowLoop": true}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{

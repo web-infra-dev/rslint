@@ -83,28 +83,10 @@ func isFixable(ctx rule.RuleContext, node *ast.Node) bool {
 	return !isPotentialDirectiveLabel(node)
 }
 
-func isJumpBoundary(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindSourceFile,
-		ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression,
-		ast.KindArrowFunction,
-		ast.KindMethodDeclaration,
-		ast.KindGetAccessor,
-		ast.KindSetAccessor,
-		ast.KindConstructor,
-		ast.KindClassStaticBlockDeclaration:
-		return true
-	default:
-		return false
-	}
-}
-
 type trackedLabel struct {
-	node     *ast.Node
-	boundary *ast.Node
-	end      int
-	used     bool
+	node *ast.Node
+	end  int
+	used bool
 }
 
 // https://eslint.org/docs/latest/rules/no-unused-labels
@@ -114,40 +96,8 @@ var NoUnusedLabelsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		var allLabels []trackedLabel
 		var activeByName map[string][]int
-		var boundaryMemo map[*ast.Node]*ast.Node
 
-		boundaryOf := func(node *ast.Node) *ast.Node {
-			if node == nil {
-				return nil
-			}
-			var chainBuf [8]*ast.Node
-			chain := chainBuf[:0]
-			var boundary *ast.Node
-			for cur := node.Parent; cur != nil; cur = cur.Parent {
-				if boundaryMemo != nil {
-					if cached, ok := boundaryMemo[cur]; ok {
-						boundary = cached
-						break
-					}
-				}
-				if isJumpBoundary(cur) {
-					boundary = cur
-					break
-				}
-				chain = append(chain, cur)
-			}
-			if len(chain) > 1 {
-				if boundaryMemo == nil {
-					boundaryMemo = make(map[*ast.Node]*ast.Node, len(chain))
-				}
-				for _, n := range chain {
-					boundaryMemo[n] = boundary
-				}
-			}
-			return boundary
-		}
-
-		markAsUsed := func(stmt *ast.Node, labelNode *ast.Node) {
+		markAsUsed := func(pos int, labelNode *ast.Node) {
 			if labelNode == nil || len(activeByName) == 0 {
 				return
 			}
@@ -156,7 +106,6 @@ var NoUnusedLabelsRule = rule.Rule{
 			if len(stack) == 0 {
 				return
 			}
-			pos := stmt.Pos()
 			for len(stack) > 0 && allLabels[stack[len(stack)-1]].end <= pos {
 				stack = stack[:len(stack)-1]
 			}
@@ -164,10 +113,7 @@ var NoUnusedLabelsRule = rule.Rule{
 			if len(stack) == 0 {
 				return
 			}
-			topIdx := stack[len(stack)-1]
-			if allLabels[topIdx].boundary == boundaryOf(stmt) {
-				allLabels[topIdx].used = true
-			}
+			allLabels[stack[len(stack)-1]].used = true
 		}
 
 		reportUnused := func(node *ast.Node) {
@@ -203,17 +149,16 @@ var NoUnusedLabelsRule = rule.Rule{
 				}
 				idx := len(allLabels)
 				allLabels = append(allLabels, trackedLabel{
-					node:     node,
-					boundary: boundaryOf(node),
-					end:      node.End(),
+					node: node,
+					end:  node.End(),
 				})
 				activeByName[name] = append(stack, idx)
 			},
 			ast.KindBreakStatement: func(node *ast.Node) {
-				markAsUsed(node, node.AsBreakStatement().Label)
+				markAsUsed(node.Pos(), node.AsBreakStatement().Label)
 			},
 			ast.KindContinueStatement: func(node *ast.Node) {
-				markAsUsed(node, node.AsContinueStatement().Label)
+				markAsUsed(node.Pos(), node.AsContinueStatement().Label)
 			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				if len(allLabels) == 0 {
