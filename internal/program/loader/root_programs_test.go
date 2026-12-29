@@ -3204,6 +3204,104 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctAncestorManifests(t *testing.T) 
 			}
 		})
 	}
+
+	t.Run("contiguous run splitting preserves sorted target and first-error order vs LoadCLI", func(t *testing.T) {
+		caseFiles := make(map[string]string, len(virtualFiles)+unboundRootBatchSize)
+		for k, v := range virtualFiles {
+			caseFiles[k] = v
+		}
+		names := make([]string, 0, unboundRootBatchSize+1)
+		names = append(names, root+"/src/Pkg/a.ts", root+"/src/pkg/b.ts")
+		for i := range unboundRootBatchSize - 1 {
+			p := fmt.Sprintf("%s/src/z/f_%03d.ts", root, i)
+			caseFiles[p] = "export {};\n"
+			names = append(names, p)
+		}
+		targets := make([]target.File, len(names))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+		for i, name := range names {
+			tf := target.File{
+				PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+				ConfigDirectory: root,
+			}
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+		}
+		plan := target.Plan{Files: targets}
+
+		// Target order parity: contiguous run splitting keeps [src/Pkg/a.ts]
+		// and [src/pkg/b.ts, src/z/f_000..190.ts] without moving src/z/ ahead
+		// of src/pkg/b.ts, matching LoadCLI's exact sorted target order.
+		baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+		overlay := hostfs.NewOverlayVFS(baseFS, caseFiles)
+		cliBinding, err := NewOverlaySession(overlay).LoadCLI(ProjectSet{}, plan, root, true)
+		if err != nil {
+			t.Fatalf("LoadCLI: %v", err)
+		}
+		var wantOrder []string
+		for _, progTargets := range cliBinding.TargetsByProgram {
+			wantOrder = append(wantOrder, progTargets...)
+		}
+
+		loads, err := NewOverlaySession(overlay).PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+		var gotOrder []string
+		for idx, load := range loads {
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("batch %d Load: %v", idx, loadErr)
+			}
+			for _, progTargets := range res.TargetsByProgram {
+				gotOrder = append(gotOrder, progTargets...)
+			}
+		}
+		if !slices.Equal(gotOrder, wantOrder) {
+			t.Fatalf("streamed target order diverged from LoadCLI:\ngot[:4]:  %v\nwant[:4]: %v", gotOrder[:4], wantOrder[:4])
+		}
+
+		// First-error parity: when both src/pkg/b.ts and src/z/f_000.ts are
+		// missing, streamed PlanLoads fails on src/pkg/b.ts first just like LoadCLI.
+		missingFiles := make(map[string]string, len(caseFiles))
+		for k, v := range caseFiles {
+			missingFiles[k] = v
+		}
+		delete(missingFiles, root+"/src/pkg/b.ts")
+		delete(missingFiles, root+"/src/z/f_000.ts")
+		missingOverlay := hostfs.NewOverlayVFS(baseFS, missingFiles)
+
+		_, cliErr := NewOverlaySession(missingOverlay).LoadCLI(ProjectSet{}, plan, root, true)
+		if cliErr == nil || !strings.Contains(cliErr.Error(), root+"/src/pkg/b.ts") {
+			t.Fatalf("LoadCLI err = %v, want error for %s/src/pkg/b.ts", cliErr, root)
+		}
+		missingLoads, err := NewOverlaySession(missingOverlay).PlanLoads(ProjectBuildRequest{
+			Scope:          ActiveOwners,
+			Targets:        plan,
+			Policies:       policies,
+			OneShot:        true,
+			SingleThreaded: true,
+		}, root, false)
+		if err != nil || len(missingLoads) != 2 {
+			t.Fatalf("missing PlanLoads: loads=%d err=%v", len(missingLoads), err)
+		}
+		var firstStreamErr error
+		for _, load := range missingLoads {
+			if _, loadErr := load.Load(); loadErr != nil {
+				firstStreamErr = loadErr
+				break
+			}
+		}
+		if firstStreamErr == nil || firstStreamErr.Error() != cliErr.Error() {
+			t.Fatalf("streamed first error = %v, want exact LoadCLI error %v", firstStreamErr, cliErr)
+		}
+	})
 }
 
 func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T) {
@@ -3825,15 +3923,40 @@ func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
 		}
 		prog := allSet.Programs()[0]
 		wantAll := lintprogram.PlannedCheckerCount(false, len(paths), len(paths), nil)
-		if wantAll < 2 {
-			t.Fatalf("expected multi-checker plan for %d targets, got %d", len(paths), wantAll)
-		}
 		if got := prog.ConfiguredCheckerCount(); got != wantAll {
 			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want %d", got, wantAll)
 		}
 		prog.ShrinkCheckersAfterNative(prog.GetSourceFile(paths[0]))
 		if got := prog.ConfiguredCheckerCount(); got != wantAll {
 			t.Fatalf("post-shrink non-OneShot ConfiguredCheckerCount = %d, want %d", got, wantAll)
+		}
+
+		// Explicitly-4-checker tsconfig guarantees multi-checker no-shrink
+		// verification even under constrained GOMEMLIMIT=256MiB.
+		diskFiles["tsconfig.explicit.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true,"checkers":4},"files":[%s]}`, fileList.String())
+		writeProgramTestFiles(t, dir, map[string]string{"tsconfig.explicit.json": diskFiles["tsconfig.explicit.json"]})
+		explicitDecl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.explicit.json"}}
+		explicitPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for _, tf := range allTargets {
+			explicitPolicies[tf] = rslintconfig.ProjectPolicy{ExplicitProject: explicitDecl}
+		}
+		explicitSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: allTargets},
+			Policies:              explicitPolicies,
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || explicitSet.Len() != 1 {
+			t.Fatalf("BuildProjects(explicit checkers=4): len=%d err=%v", explicitSet.Len(), err)
+		}
+		explicitProg := explicitSet.Programs()[0]
+		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("explicit checkers=4 ConfiguredCheckerCount = %d, want 4", got)
+		}
+		explicitProg.ShrinkCheckersAfterNative(explicitProg.GetSourceFile(paths[0]))
+		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("post-shrink non-OneShot explicit checkers=4 ConfiguredCheckerCount = %d, want 4", got)
 		}
 	})
 }

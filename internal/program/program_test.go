@@ -1598,6 +1598,9 @@ func TestPlannedCheckerCountRightSizesByDemandAndGraphScale(t *testing.T) {
 	if got := lintprogram.PlannedCheckerCountForResources(false, 200, 500, nil, 2, mem16G); got != 2 {
 		t.Errorf("GOMAXPROCS=2: PlannedCheckerCountForResources = %d, want 2", got)
 	}
+	if got := lintprogram.PlannedCheckerCountForResources(false, 64, 64, nil, 8, sysmem.MemoryLimit{Bytes: 256 << 20, Known: true}); got != 1 {
+		t.Errorf("256MiB: PlannedCheckerCountForResources = %d, want 1", got)
+	}
 	previousGOMAXPROCS := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
 	if got := lintprogram.PlannedCheckerCount(false, 200, 500, nil); got != 1 {
@@ -1608,6 +1611,7 @@ func TestPlannedCheckerCountRightSizesByDemandAndGraphScale(t *testing.T) {
 func TestRightSizedCheckerPoolWeightScalingExternalLibsAndNoShrink(t *testing.T) {
 	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
 	ctx := t.Context()
 
 	t.Run("10 giant files scale beyond 1 checker while 1 giant file stays at 1", func(t *testing.T) {
@@ -4172,6 +4176,7 @@ func TestFirstPartySourceFilesRightSizedCapacityAndNodeModulesParity(t *testing.
 func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *testing.T) {
 	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
 
 	const root = "/reclaimable-decl-global-parity"
 	files := make(map[string]string, 66)

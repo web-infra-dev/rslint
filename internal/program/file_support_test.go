@@ -58,6 +58,16 @@ func HasCachedResolvedModuleFileForTest(p *Program, fileName string) bool {
 	return ok
 }
 
+// SetCheckerPoolMemoryLimitForTest pins checkerPoolMemoryLimit for the duration
+// of t so program_test cases exercising auto-sizing or multi-checker LPT
+// partitioning stay deterministic under constrained GOMEMLIMIT environments.
+func SetCheckerPoolMemoryLimitForTest(t *testing.T, limit sysmem.MemoryLimit) {
+	t.Helper()
+	prev := checkerPoolMemoryLimit
+	checkerPoolMemoryLimit = func() sysmem.MemoryLimit { return limit }
+	t.Cleanup(func() { checkerPoolMemoryLimit = prev })
+}
+
 func TestIsDefaultCompilerCheckerPool(t *testing.T) {
 	const root = "/default-checker-pool-fixture"
 	entry := tspath.ResolvePath(root, "index.ts")
@@ -116,6 +126,8 @@ func TestPlannedCheckerCountResourceAwareScaling(t *testing.T) {
 		{"four-checkers", false, 49, 0, 1200, 0, nil, 8, sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 4},
 		{"10-giant-files-scale-on-8-cores", false, 10, 180_000, 500, 200_000, nil, 8, sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 4},
 		{"1-giant-file-never-exceeds-1-checker", false, 1, 200_000, 500, 200_000, nil, 8, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 1},
+		{"256MiB-caps-64-targets-to-1", false, 64, 0, 64, 0, nil, 8, sysmem.MemoryLimit{Bytes: 256 << 20, Known: true}, 1},
+		{"512MiB-caps-64-targets-to-3", false, 64, 0, 64, 0, nil, 8, sysmem.MemoryLimit{Bytes: 512 << 20, Known: true}, 3},
 		{"19999-files-on-4GiB-container-capped-at-1", false, 19999, 0, 19999, 0, nil, 8, sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 1},
 		{"unresolved-cgroup-constraint-caps-large-graph", false, 19999, 0, 19999, 0, nil, 8, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 1},
 		{"20000-files-on-8GiB-smooth-cap-2", false, 400, 0, 20000, 0, nil, 8, sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 2},

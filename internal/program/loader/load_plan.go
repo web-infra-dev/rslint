@@ -745,16 +745,17 @@ func partitionUnboundRootBatches(
 		return sorted[left].Path < sorted[right].Path
 	})
 	// Isolate roots with distinct exact-case spellings of any shared
-	// case-folded ancestor directory before balanced batching so a single batch
-	// resolver's case-folded package.json cache never merges conflicting overlay
-	// manifests. Normal repos with no ancestor-case collisions take the single
-	// balanced-split fast path unchanged.
-	collisionFreeGroups := splitCaseCollidingAncestorGroups(sorted, cwd, cs)
-	batches := make([][]target.File, 0, len(collisionFreeGroups))
-	for _, group := range collisionFreeGroups {
-		batchCount := (len(group) + unboundRootBatchSize - 1) / unboundRootBatchSize
-		baseSize := len(group) / batchCount
-		remainder := len(group) % batchCount
+	// case-folded ancestor directory into contiguous runs before balanced
+	// batching so a single batch resolver's case-folded package.json cache
+	// never merges conflicting overlay manifests while preserving exact sorted
+	// target and first-error order vs LoadCLI. Normal repos with no
+	// ancestor-case collisions take the single balanced-split fast path unchanged.
+	collisionFreeRuns := splitContiguousCaseCollidingAncestorRuns(sorted, cwd, cs)
+	batches := make([][]target.File, 0, len(collisionFreeRuns))
+	for _, run := range collisionFreeRuns {
+		batchCount := (len(run) + unboundRootBatchSize - 1) / unboundRootBatchSize
+		baseSize := len(run) / batchCount
+		remainder := len(run) % batchCount
 		start := 0
 		for i := range batchCount {
 			size := baseSize
@@ -762,14 +763,14 @@ func partitionUnboundRootBatches(
 				size++
 			}
 			end := start + size
-			batches = append(batches, group[start:end:end])
+			batches = append(batches, run[start:end:end])
 			start = end
 		}
 	}
 	return batches, sorted
 }
 
-func splitCaseCollidingAncestorGroups(
+func splitContiguousCaseCollidingAncestorRuns(
 	sorted []target.File,
 	cwd string,
 	cs tspath.CaseSensitivity,
@@ -819,13 +820,11 @@ func splitCaseCollidingAncestorGroups(
 		key      tspath.PathKey
 		spelling string
 	}
-	type spellingGroup struct {
-		files     []target.File
-		spellings map[tspath.PathKey]string
-	}
-	var result []spellingGroup
+	var runs [][]target.File
+	runStart := 0
+	runSpellings := make(map[tspath.PathKey]string, len(collidingKeys))
 	var constraints []ancestorConstraint
-	for _, file := range sorted {
+	for i, file := range sorted {
 		constraints = constraints[:0]
 		dir := tspath.GetDirectoryPath(normalizePath(file.Path))
 		for dir != "" {
@@ -839,36 +838,24 @@ func splitCaseCollidingAncestorGroups(
 			}
 			dir = parent
 		}
-		groupIndex := -1
-		for i := range result {
-			compatible := true
-			for _, c := range constraints {
-				if existing, ok := result[i].spellings[c.key]; ok && existing != c.spelling {
-					compatible = false
-					break
-				}
-			}
-			if compatible {
-				groupIndex = i
+		conflicts := false
+		for _, c := range constraints {
+			if existing, ok := runSpellings[c.key]; ok && existing != c.spelling {
+				conflicts = true
 				break
 			}
 		}
-		if groupIndex < 0 {
-			groupIndex = len(result)
-			result = append(result, spellingGroup{
-				spellings: make(map[tspath.PathKey]string, len(constraints)),
-			})
+		if conflicts {
+			runs = append(runs, sorted[runStart:i:i])
+			runStart = i
+			clear(runSpellings)
 		}
-		result[groupIndex].files = append(result[groupIndex].files, file)
 		for _, c := range constraints {
-			result[groupIndex].spellings[c.key] = c.spelling
+			runSpellings[c.key] = c.spelling
 		}
 	}
-	groups := make([][]target.File, len(result))
-	for i := range result {
-		groups[i] = result[i].files
-	}
-	return groups
+	runs = append(runs, sorted[runStart:len(sorted):len(sorted)])
+	return runs
 }
 
 func buildKnownRootPaths(sorted []target.File, cwd string, cs tspath.CaseSensitivity) map[tspath.PathKey]string {

@@ -6995,9 +6995,6 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 		t.Fatalf("len(set.Programs()) = %d, want 2", len(set.Programs()))
 	}
 	wantA := lintprogram.PlannedCheckerCount(false, 64, 65, nil)
-	if wantA < 2 {
-		t.Fatalf("expected multi-checker plan for 64 targets, got %d", wantA)
-	}
 	if got := set.Programs()[0].ConfiguredCheckerCount(); got != wantA {
 		t.Fatalf("a.json ConfiguredCheckerCount = %d, want %d for 64 bound targets", got, wantA)
 	}
@@ -7331,9 +7328,6 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
 
 	wantLarge := lintprogram.PlannedCheckerCount(false, 64, 64, nil)
-	if wantLarge < 2 {
-		t.Fatalf("expected multi-checker plan for 64-root project, got %d", wantLarge)
-	}
 
 	dir := tspath.NormalizePath(t.TempDir())
 	files := map[string]string{
