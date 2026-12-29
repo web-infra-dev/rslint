@@ -2099,3 +2099,101 @@ func TestNewFromBoundSourcesCapturesSourcePhaseImport(t *testing.T) {
 		}
 	})
 }
+
+func TestParsedBackendPackageNamesEagerAndLazyParity(t *testing.T) {
+	t.Parallel()
+
+	const root = "/pkg-names-parity"
+	files := map[string]string{
+		root + "/package.json":                      `{"name":"app","version":"1.0.0","type":"module"}`,
+		root + "/node_modules/pkg-a/package.json":   `{"name":"pkg-a","version":"1.0.0","types":"index.d.ts"}`,
+		root + "/node_modules/pkg-a/index.d.ts":     `export declare const a: number;`,
+		root + "/node_modules/pkg-b/package.json":   `{"name":"pkg-b","version":"1.0.0","types":"sub.d.ts"}`,
+		root + "/node_modules/pkg-b/sub.d.ts":       `export declare const b: string;`,
+		root + "/node_modules/pkg-aug/package.json": `{"name":"pkg-aug","version":"1.0.0","types":"index.d.ts"}`,
+		root + "/node_modules/pkg-aug/index.d.ts":   `export interface Aug {}`,
+		root + "/no-imports.ts":                     `export const plain = 1;`,
+		root + "/entry.ts":                          "import { a } from 'pkg-a';\nimport { b } from 'pkg-b';\nexport const x = [a, b];\n",
+		root + "/dup.ts":                            "import { a } from 'pkg-a';\ndeclare module 'pkg-aug' { interface Aug { extra: number; } }\nexport const y = a;\n",
+	}
+	roots := []string{
+		root + "/no-imports.ts",
+		root + "/entry.ts",
+		root + "/dup.ts",
+		root + "/node_modules/pkg-a/index.d.ts",
+		root + "/node_modules/pkg-b/sub.d.ts",
+		root + "/node_modules/pkg-aug/index.d.ts",
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := lintprogram.SourceOnlyCompilerOptions()
+
+	build := func(lazy bool) *lintprogram.Program {
+		t.Helper()
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:        roots,
+			Host:                 host,
+			CurrentDirectory:     root,
+			CompilerOptions:      opts,
+			LazyModuleResolution: lazy,
+			SingleThreaded:       true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots(lazy=%v): %v", lazy, err)
+		}
+		return prog
+	}
+
+	// Compare fused PackageNames() against separate PackageNamesForSourceFile +
+	// SourceFilePackageNames across both eager and lazy resolution modes.
+	var wantEntries []lintprogram.PackageNameEntry
+	wantByPath := map[tspath.PathKey][]string{}
+	for _, lazy := range []bool{false, true} {
+		fusedProg := build(lazy)
+		gotByPath, gotEntries := fusedProg.PackageNames()
+
+		sepByFileProg := build(lazy)
+		sepByPath := make(map[tspath.PathKey][]string)
+		for _, sf := range sepByFileProg.SourceFiles() {
+			if names := sepByFileProg.PackageNamesForSourceFile(sf); len(names) > 0 {
+				sepByPath[sf.PathKey()] = names
+			}
+		}
+		sepEntriesProg := build(lazy)
+		sepEntries := sepEntriesProg.SourceFilePackageNames()
+
+		if !slices.Equal(gotEntries, sepEntries) {
+			t.Fatalf("lazy=%v fused entries = %+v, separate entries = %+v", lazy, gotEntries, sepEntries)
+		}
+		if len(gotByPath) != len(sepByPath) {
+			t.Fatalf("lazy=%v fused map = %+v, separate map = %+v", lazy, gotByPath, sepByPath)
+		}
+		for k, v := range sepByPath {
+			if !slices.Equal(gotByPath[k], v) {
+				t.Fatalf("lazy=%v map[%s] fused=%v separate=%v", lazy, k, gotByPath[k], v)
+			}
+		}
+		if !lazy {
+			wantEntries = gotEntries
+			wantByPath = gotByPath
+			if len(wantEntries) != 2 || wantEntries[0].Name != "pkg-a/index.d.ts" || wantEntries[1].Name != "pkg-b/sub.d.ts" {
+				t.Fatalf("unexpected eager ordered entries: %+v", wantEntries)
+			}
+			if len(wantByPath) != 3 {
+				t.Fatalf("expected 3 package-name targets (2 imports + 1 augmentation), got %+v", wantByPath)
+			}
+		} else {
+			if !slices.Equal(gotEntries, wantEntries) {
+				t.Fatalf("lazy vs eager entries mismatch: lazy=%+v eager=%+v", gotEntries, wantEntries)
+			}
+			if len(gotByPath) != len(wantByPath) {
+				t.Fatalf("lazy vs eager map mismatch: lazy=%+v eager=%+v", gotByPath, wantByPath)
+			}
+			for k, v := range wantByPath {
+				if !slices.Equal(gotByPath[k], v) {
+					t.Fatalf("lazy vs eager map[%s] mismatch: lazy=%v eager=%v", k, gotByPath[k], v)
+				}
+			}
+		}
+	}
+}

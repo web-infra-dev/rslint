@@ -1370,21 +1370,91 @@ func (s *parsedBackend) contentMapperResolution(redirect module.ResolvedProjectR
 	}
 	return s.contentMappers
 }
-func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
-	var all map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
-	for _, file := range s.files {
-		if modules := s.resolvedModulesForFile(file); len(modules) > 0 {
-			if all == nil {
-				all = make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(s.files))
-			}
-			all[file.PathKey()] = modules
+func addResolvedModulePackageNames(
+	names map[tspath.PathKey][]string,
+	getSourceFile func(string) *ast.SourceFile,
+	modules module.ModeAwareCache[*module.ResolvedModule],
+) {
+	for _, resolution := range modules {
+		if resolution == nil || resolution.PackageId.Name == "" {
+			continue
+		}
+		target := getSourceFile(resolution.ResolvedFileName.AsString())
+		if target == nil {
+			continue
+		}
+		name := resolution.PackageId.PackageName()
+		if !slices.Contains(names[target.PathKey()], name) {
+			names[target.PathKey()] = append(names[target.PathKey()], name)
 		}
 	}
-	return packageNamesFromResolutions(getSourceFile, all, nil, nil, nil)
 }
+
+func (s *parsedBackend) appendSourceFilePackageNames(
+	file *ast.SourceFile,
+	imports []*ast.Node,
+	modules module.ModeAwareCache[*module.ResolvedModule],
+	cs tspath.CaseSensitivity,
+	seen *map[tspath.PathKey]bool,
+	entries *[]PackageNameEntry,
+) {
+	for _, imp := range imports {
+		mode := s.modeForUsageLocation(file, imp)
+		res := modules[module.ModeAwareCacheKey{Name: imp.Text(), Mode: mode}]
+		if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
+			continue
+		}
+		path := cs.PathKey(res.ResolvedFileName.AsPath())
+		if *seen == nil {
+			*seen = make(map[tspath.PathKey]bool)
+		}
+		if !(*seen)[path] {
+			(*seen)[path] = true
+			*entries = append(*entries, PackageNameEntry{
+				Path: path,
+				Name: res.PackageId.PackageName(),
+			})
+		}
+	}
+}
+
+func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
+	if !s.lazyModuleResolution {
+		return packageNamesFromResolutions(getSourceFile, s.recordedResolvedModules, nil, nil, nil)
+	}
+	names := make(map[tspath.PathKey][]string)
+	for _, file := range s.files {
+		if modules := s.resolvedModulesForFile(file); len(modules) > 0 {
+			addResolvedModulePackageNames(names, getSourceFile, modules)
+		}
+	}
+	return names
+}
+
 func (s *parsedBackend) packageNames(getSourceFile func(string) *ast.SourceFile) (map[tspath.PathKey][]string, []PackageNameEntry) {
-	return s.packageNamesBySourceFile(getSourceFile), s.sourceFilePackageNames()
+	names := make(map[tspath.PathKey][]string)
+	if len(s.files) == 0 {
+		return names, nil
+	}
+	cs := tspath.CaseInsensitive
+	if s.fs != nil {
+		cs = s.fs.CaseSensitivity()
+	}
+	var entries []PackageNameEntry
+	var seen map[tspath.PathKey]bool
+	for _, file := range s.files {
+		modules := s.resolvedModulesForFile(file)
+		if len(modules) == 0 {
+			continue
+		}
+		addResolvedModulePackageNames(names, getSourceFile, modules)
+		if imports := file.Imports(); len(imports) > 0 {
+			s.appendSourceFilePackageNames(file, imports, modules, cs, &seen, &entries)
+		}
+	}
+	return names, entries
 }
+
 func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 	if len(s.files) == 0 {
 		return nil
@@ -1400,24 +1470,11 @@ func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 		if len(imports) == 0 {
 			continue
 		}
-		for _, imp := range imports {
-			mode := s.modeForUsageLocation(file, imp)
-			res := s.resolvedModule(file, imp.Text(), mode)
-			if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
-				continue
-			}
-			path := cs.PathKey(res.ResolvedFileName.AsPath())
-			if seen == nil {
-				seen = make(map[tspath.PathKey]bool)
-			}
-			if !seen[path] {
-				seen[path] = true
-				entries = append(entries, PackageNameEntry{
-					Path: path,
-					Name: res.PackageId.PackageName(),
-				})
-			}
+		modules := s.resolvedModulesForFile(file)
+		if len(modules) == 0 {
+			continue
 		}
+		s.appendSourceFilePackageNames(file, imports, modules, cs, &seen, &entries)
 	}
 	return entries
 }

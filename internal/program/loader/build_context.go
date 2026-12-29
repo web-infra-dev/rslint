@@ -655,6 +655,16 @@ type configDepTrackingFS struct {
 	*configDependencies
 }
 
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*configDepTrackingFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*configDepTrackingFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*speculativeConfigFS)(nil)
+)
+
+func (d *configDepTrackingFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return d != nil && (probe.Has(d.FS) || probe.Has(d.lookup))
+}
+
 type configInputs struct {
 	missingFiles collections.Set[tspath.RootedFilePath]
 	missingDirs  collections.Set[tspath.RootedDirectoryPath]

@@ -1,6 +1,7 @@
 package unicornutil
 
 import (
+	"strings"
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -40,6 +41,10 @@ func booleanValueAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.N
 }
 
 func closureCallableAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*ast.Node, bool) {
+	if ctx.SourceFile == nil {
+		return nil, false
+	}
+	source := ctx.SourceFile.Text()
 	host := declaration
 	if declaration.Kind == ast.KindParameter {
 		host = declaration.Parent
@@ -60,7 +65,11 @@ func closureCallableAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*as
 				if expression == nil {
 					continue
 				}
-				text := ctx.SourceFile.Text()[expression.Pos():tag.End()]
+				exprPos, tagEnd := expression.Pos(), tag.End()
+				if exprPos < 0 || tagEnd < exprPos || tagEnd > len(source) {
+					continue
+				}
+				text := source[exprPos:tagEnd]
 				tokens := scanner.NewScanner()
 				tokens.SetText(text)
 				tokens.SetSkipJSDocLeadingAsterisks(true)
@@ -92,7 +101,11 @@ func closureCallableAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*as
 						return nil, false
 					}
 				}
-				result := text[start:tokens.TokenStart()]
+				end := tokens.TokenStart()
+				if start < 0 || end < start || end > len(text) {
+					continue
+				}
+				result := text[start:end]
 				optional := ast.HasQuestionToken(declaration)
 				if declaration.Kind == ast.KindParameter {
 					kind := tokens.Scan()
@@ -108,23 +121,51 @@ func closureCallableAnnotation(ctx rule.RuleContext, declaration *ast.Node) (*as
 						if next := tokens.Scan(); next != ast.KindCloseBracketToken && next != ast.KindEqualsToken {
 							continue
 						}
-					} else if end := tokens.TokenEnd(); end < len(text) {
-						next, _ := utf8.DecodeRuneInString(text[end:])
+					} else if paramEnd := tokens.TokenEnd(); paramEnd < len(text) {
+						next, _ := utf8.DecodeRuneInString(text[paramEnd:])
 						if !ecmascript.IsWhiteSpaceOrLineTerminator(next) {
 							continue
 						}
 					}
 				}
-				file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/annotation.ts", PathKey: "/annotation.ts"}, "/** @type {() => "+result+"} */ let value;", core.ScriptKindTS)
-				value := file.Statements.Nodes[0].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0]
-				adapted, _ := ValueTypeAnnotation(rule.RuleContext{SourceFile: file}, value)
-				if adapted != nil && adapted.Kind == ast.KindFunctionType {
-					// Resolve any names in the annotation's original lexical scope.
-					adapted.Parent = declaration
+				if adapted := parseClosureCallableReturnType(result, declaration); adapted != nil {
 					return adapted, optional
 				}
 			}
 		}
 	}
 	return nil, false
+}
+
+func parseClosureCallableReturnType(result string, declaration *ast.Node) *ast.Node {
+	if strings.Contains(result, "*/") {
+		return nil
+	}
+	file := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/annotation.ts", PathKey: "/annotation.ts"},
+		"/** @type {() => "+result+"} */ let value;",
+		core.ScriptKindTS,
+	)
+	if file == nil || file.Statements == nil || len(file.Statements.Nodes) == 0 {
+		return nil
+	}
+	stmt := file.Statements.Nodes[0]
+	if stmt == nil || !ast.IsVariableStatement(stmt) {
+		return nil
+	}
+	declList := stmt.AsVariableStatement().DeclarationList
+	if declList == nil || !ast.IsVariableDeclarationList(declList) {
+		return nil
+	}
+	decls := declList.AsVariableDeclarationList().Declarations
+	if decls == nil || len(decls.Nodes) == 0 {
+		return nil
+	}
+	adapted, _ := ValueTypeAnnotation(rule.RuleContext{SourceFile: file}, decls.Nodes[0])
+	if adapted != nil && adapted.Kind == ast.KindFunctionType {
+		// Resolve any names in the annotation's original lexical scope.
+		adapted.Parent = declaration
+		return adapted
+	}
+	return nil
 }

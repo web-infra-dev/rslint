@@ -4020,3 +4020,66 @@ func TestSingleFileAPINonFixUsesOneShotSingleCheckerPool(t *testing.T) {
 		}
 	})
 }
+
+func TestOverlayManifestFSPropagation(t *testing.T) {
+	t.Parallel()
+
+	pkgOverlay := hostfs.NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+		"/repo/pkg/package.json": `{"name":"pkg"}`,
+	})
+	plainOverlay := hostfs.NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+		"/repo/src/index.ts": "export {};",
+	})
+
+	t.Run("canonicalPathVFS", func(t *testing.T) {
+		t.Parallel()
+		var nilCanonical *canonicalPathVFS
+		if hostfs.HasOverlayPackageJSON(nilCanonical) {
+			t.Fatal("nil canonicalPathVFS must report false")
+		}
+		if hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: plainOverlay}) {
+			t.Fatal("canonicalPathVFS without virtual package.json must report false")
+		}
+		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: pkgOverlay}) {
+			t.Fatal("canonicalPathVFS wrapping overlay package.json must report true")
+		}
+		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: hostfs.BundledFS(hostfs.CachedFS(pkgOverlay.Snapshot()))}) {
+			t.Fatal("canonicalPathVFS wrapping bundled cached overlay package.json must report true")
+		}
+	})
+
+	t.Run("scopedOverrideVFS", func(t *testing.T) {
+		t.Parallel()
+		var nilScoped *scopedOverrideVFS
+		if hostfs.HasOverlayPackageJSON(nilScoped) {
+			t.Fatal("nil scopedOverrideVFS must report false")
+		}
+		if hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(osvfs.FS(), plainOverlay, nil, nil, nil, nil)) {
+			t.Fatal("scopedOverrideVFS without virtual package.json must report false")
+		}
+		if !hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(osvfs.FS(), pkgOverlay, nil, nil, nil, nil)) {
+			t.Fatal("scopedOverrideVFS with package.json in baseOverlay must report true")
+		}
+		if !hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(pkgOverlay, nil, nil, nil, nil, nil)) {
+			t.Fatal("scopedOverrideVFS with package.json in underlying FS must report true")
+		}
+		withOverridePkg := newScopedOverrideVFS(
+			osvfs.FS(),
+			plainOverlay,
+			nil,
+			nil,
+			map[string]selectedDirectBuffer{
+				"/repo/pkg/package.json": {path: "/repo/pkg/package.json", content: `{"name":"override"}`},
+			},
+			nil,
+		)
+		if !hostfs.HasOverlayPackageJSON(withOverridePkg) {
+			t.Fatal("scopedOverrideVFS with package.json in overrideView must report true")
+		}
+		cyclicScoped := &scopedOverrideVFS{}
+		cyclicScoped.FS = cyclicScoped
+		if hostfs.HasOverlayPackageJSON(cyclicScoped) {
+			t.Fatal("cyclic scopedOverrideVFS must return false")
+		}
+	})
+}

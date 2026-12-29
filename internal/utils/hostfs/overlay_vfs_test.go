@@ -937,8 +937,22 @@ type customManifestCheckFS struct {
 	inner vfs.FS
 }
 
-func (f *customManifestCheckFS) HasOverlayPackageJSON() bool {
-	return HasOverlayPackageJSON(f.inner)
+var _ OverlayManifestFS = (*customManifestCheckFS)(nil)
+
+func (f *customManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+	return probe.Has(f.inner)
+}
+
+type branchingManifestCheckFS struct {
+	vfs.FS
+	left  vfs.FS
+	right vfs.FS
+}
+
+var _ OverlayManifestFS = (*branchingManifestCheckFS)(nil)
+
+func (f *branchingManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+	return probe.Has(f.left) || probe.Has(f.right)
 }
 
 type selfReturningSnapshotFS struct {
@@ -959,6 +973,14 @@ type nonComparableSelfBaseFS struct {
 }
 
 func (f nonComparableSelfBaseFS) BaseFS() vfs.FS { return f }
+
+// interfaceWrappingBaseFS is statically comparable (its fields are interfaces),
+// but dynamically non-comparable when FS holds nonComparableSelfBaseFS.
+type interfaceWrappingBaseFS struct {
+	vfs.FS
+}
+
+func (f interfaceWrappingBaseFS) BaseFS() vfs.FS { return f }
 
 type embeddedOverlayWithoutSnapshotFS struct {
 	*OverlayVFS
@@ -1066,15 +1088,104 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		cycleB := &baseOnlyFS{FS: osvfs.FS(), base: cycleA}
 		cycleA.base = cycleB
 
+		selfManifest := &customManifestCheckFS{FS: osvfs.FS()}
+		selfManifest.inner = selfManifest
+
+		mixedBase := &baseOnlyFS{FS: osvfs.FS()}
+		mixedManifest := &customManifestCheckFS{FS: osvfs.FS(), inner: mixedBase}
+		mixedBase.base = mixedManifest
+
+		branchCycle := &branchingManifestCheckFS{FS: osvfs.FS()}
+		branchCycle.left = branchCycle
+		branchCycle.right = branchCycle
+
 		for _, candidate := range []vfs.FS{
 			&selfReturningSnapshotFS{FS: osvfs.FS()},
 			&selfReturningBaseFS{FS: osvfs.FS()},
 			nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}},
+			interfaceWrappingBaseFS{FS: nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}}},
 			cycleA,
+			selfManifest,
+			mixedBase,
+			branchCycle,
 		} {
 			if HasOverlayPackageJSON(candidate) {
 				t.Fatalf("cyclic/self-returning HasOverlayPackageJSON(%T) = true, want false", candidate)
 			}
+		}
+
+		// Depth bound applies across OverlayManifestFS hops as well.
+		var deep vfs.FS = NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		for range maxOverlayUnwrapDepth {
+			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
+		}
+		if HasOverlayPackageJSON(deep) {
+			t.Fatal("deep OverlayManifestFS chain beyond maxOverlayUnwrapDepth must stop and return false")
+		}
+	})
+
+	t.Run("deduplicates shared DAG wrappers without exhausting step bound", func(t *testing.T) {
+		t.Parallel()
+		pkgOverlay := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		shared := osvfs.FS()
+		for range 10 {
+			shared = &branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: shared}
+		}
+		outer := &branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: pkgOverlay}
+		if !HasOverlayPackageJSON(outer) {
+			t.Fatal("shared branching DAG must deduplicate visited wrappers and still reach outer right branch")
+		}
+
+		asymmetric := osvfs.FS()
+		for range 10 {
+			asymmetric = &branchingManifestCheckFS{
+				FS:    osvfs.FS(),
+				left:  &customManifestCheckFS{FS: osvfs.FS(), inner: asymmetric},
+				right: asymmetric,
+			}
+		}
+		outerAsymmetric := &branchingManifestCheckFS{FS: osvfs.FS(), left: asymmetric, right: pkgOverlay}
+		if !HasOverlayPackageJSON(outerAsymmetric) {
+			t.Fatal("asymmetric branching DAG must deduplicate visited wrappers and still reach outer right branch")
+		}
+	})
+
+	t.Run("revisits depth-cut shared wrapper on shorter path in both orders", func(t *testing.T) {
+		t.Parallel()
+		pkgOverlay := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		var sharedWrapper vfs.FS = &customManifestCheckFS{FS: osvfs.FS(), inner: pkgOverlay}
+
+		// From the root branching node (depth 0):
+		// - longPath reaches sharedWrapper at depth 31 (so pkgOverlay hits depth 32 cutoff).
+		// - shortPath reaches sharedWrapper at depth 3 (so pkgOverlay is at depth 4).
+		longPath := sharedWrapper
+		for range maxOverlayUnwrapDepth - 2 {
+			longPath = &customManifestCheckFS{FS: osvfs.FS(), inner: longPath}
+		}
+		shortPath := sharedWrapper
+		for range 2 {
+			shortPath = &customManifestCheckFS{FS: osvfs.FS(), inner: shortPath}
+		}
+
+		// Sanity check: the 32-hop path alone is cut off by maxOverlayUnwrapDepth.
+		if HasOverlayPackageJSON(&customManifestCheckFS{FS: osvfs.FS(), inner: longPath}) {
+			t.Fatal("32-hop path alone must hit maxOverlayUnwrapDepth cutoff")
+		}
+
+		longFirst := &branchingManifestCheckFS{FS: osvfs.FS(), left: longPath, right: shortPath}
+		if !HasOverlayPackageJSON(longFirst) {
+			t.Fatal("long-path-first must revisit shared wrapper when reached on shorter path")
+		}
+
+		shortFirst := &branchingManifestCheckFS{FS: osvfs.FS(), left: shortPath, right: longPath}
+		if !HasOverlayPackageJSON(shortFirst) {
+			t.Fatal("short-path-first must find virtual package.json on shared wrapper")
 		}
 	})
 }

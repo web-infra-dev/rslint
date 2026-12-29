@@ -76,7 +76,7 @@ var NoUseBeforeDefineRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions(rawOptions)
 		if ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		manager := scopeAnalysis.Get(ctx, scope.Options{CollectReferences: true})
@@ -112,7 +112,7 @@ var NoUseBeforeDefineRule = rule.Rule{
 			})
 		}
 
-		return rule.RuleListeners{}
+		return nil
 	},
 }
 

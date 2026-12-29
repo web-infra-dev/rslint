@@ -287,16 +287,8 @@ var (
 type argument struct{ kind, name, condition, version string }
 
 func captures(pattern *esregexp.RegExp, text string) []string {
-	match, _ := pattern.Unwrap().FindStringMatch(text)
-	if match == nil {
-		return nil
-	}
-	groups := match.Groups()
-	result := make([]string, len(groups))
-	for i, group := range groups {
-		result[i] = group.String()
-	}
-	return result
+	match, _ := pattern.FindStringSubmatch(text)
+	return match
 }
 
 func parseArgument(text string, hasPackage bool) argument {

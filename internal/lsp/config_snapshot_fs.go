@@ -18,7 +18,14 @@ type configSnapshotFS struct {
 	caseSensitive    bool
 }
 
-var _ hostfs.AccessibleDirectoryEntriesFS = (*configSnapshotFS)(nil)
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*configSnapshotFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*configSnapshotFS)(nil)
+)
+
+func (fsys *configSnapshotFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+	return fsys != nil && probe.Has(fsys.FS)
+}
 
 func (fsys *configSnapshotFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	if fsys == nil || fsys.FS == nil {

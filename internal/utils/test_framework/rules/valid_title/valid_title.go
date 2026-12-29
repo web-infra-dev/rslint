@@ -277,18 +277,15 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					if co.disallowedConcat != nil {
-						m, err := co.disallowedConcat.Unwrap().FindStringMatch(title)
-						if err == nil && m != nil {
-							g := m.GroupByNumber(1)
-							if g != nil && g.String() != "" {
-								word := g.String()
-								ctx.ReportNode(arg, rule.RuleMessage{
-									Id:          "disallowedWord",
-									Description: fmt.Sprintf("%q is not allowed in test titles", word),
-									Data:        map[string]string{"word": word},
-								})
-								return
-							}
+						m, err := co.disallowedConcat.FindStringSubmatch(title)
+						if err == nil && len(m) > 1 && m[1] != "" {
+							word := m[1]
+							ctx.ReportNode(arg, rule.RuleMessage{
+								Id:          "disallowedWord",
+								Description: fmt.Sprintf("%q is not allowed in test titles", word),
+								Data:        map[string]string{"word": word},
+							})
+							return
 						}
 					}
 
