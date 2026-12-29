@@ -213,3 +213,140 @@ func TestNoMeaninglessVoidOperatorFixes(t *testing.T) {
 		},
 	})
 }
+
+func TestNoMeaninglessVoidOperatorSyntacticFastPaths(t *testing.T) {
+	for _, checkNever := range []bool{false, true} {
+		name := "default"
+		if checkNever {
+			name = "checkNever"
+		}
+		t.Run(name, func(t *testing.T) {
+			options := map[string]any{"checkNever": checkNever}
+			valid := []rule_tester.ValidTestCase{
+				{
+					Code: `
+declare let n: number;
+declare const anyVal: any;
+declare const neverVal: never;
+declare const obj: { a?: number };
+declare const p: Promise<void>;
+
+void 0;
+void (1);
+void 'str';
+void ` + "`plain`" + `;
+void ` + "`hi ${neverVal}`" + `;
+void 1n;
+void true;
+void false;
+void null;
+void /foo/g;
+void (() => {});
+void (function () {});
+void (class {});
+void ({ a: 1 });
+void ({ ...neverVal });
+void ([1, 2]);
+void (typeof neverVal);
+void (delete obj.a);
+void (!neverVal);
+void (+n);
+void (-n);
+void (~n);
+void (++n);
+void (n++);
+void (n === 1);
+void (n < 1);
+void (obj instanceof Error);
+void ('a' in obj);
+void (async () => {})();
+void (async function () { await p; })();
+void (async () => { throw new Error(); })();
+void (async () => anyVal)();
+`,
+					Options: options,
+				},
+			}
+
+			invalid := []rule_tester.InvalidTestCase{
+				// `void (void 0)` has operand type `undefined` -> must still report.
+				{
+					Code:    "void (void 0);",
+					Output:  []string{"(void 0);"},
+					Options: options,
+					Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "meaninglessVoidOperator", Line: 1, Column: 1}},
+				},
+				// Annotated `async` IIFE with `: void` return type must NOT be skipped.
+				{
+					Code:    "void (async (): void => {})();",
+					Output:  []string{"(async (): void => {})();"},
+					Options: options,
+					Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "meaninglessVoidOperator", Line: 1, Column: 1}},
+				},
+				// JS JSDoc casts to `undefined` / `void` must NOT be skipped.
+				{
+					FileName: "jsdoc-void.js",
+					TSConfig: "tsconfig.allowJs.json",
+					Code: `
+void /** @type {undefined} */ (0);
+void /** @type {void} */ ({ a: 1 });
+`,
+					Output: []string{`
+(0);
+({ a: 1 });
+`},
+					Options: options,
+					Errors: []rule_tester.InvalidTestCaseError{
+						{MessageId: "meaninglessVoidOperator", Line: 2, Column: 1},
+						{MessageId: "meaninglessVoidOperator", Line: 3, Column: 1},
+					},
+				},
+			}
+
+			if checkNever {
+				invalid = append(invalid,
+					// Annotated `async` IIFE with `: never` return type must NOT be skipped.
+					rule_tester.InvalidTestCase{
+						Code:    "void (async (): never => { throw new Error(); })();",
+						Options: options,
+						Errors: []rule_tester.InvalidTestCaseError{{
+							MessageId: "meaninglessVoidOperator",
+							Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+								MessageId: "removeVoid",
+								Output:    "(async (): never => { throw new Error(); })();",
+							}},
+						}},
+					},
+					// TemplateExpression wrapped in `as const` with `never` span evaluates to `never`.
+					rule_tester.InvalidTestCase{
+						Code:    "declare const neverVal: never;\nvoid (`${neverVal}` as const);",
+						Options: options,
+						Errors: []rule_tester.InvalidTestCaseError{{
+							MessageId: "meaninglessVoidOperator",
+							Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+								MessageId: "removeVoid",
+								Output:    "declare const neverVal: never;\n(`${neverVal}` as const);",
+							}},
+						}},
+					},
+					// JS JSDoc cast to `never` must NOT be skipped.
+					rule_tester.InvalidTestCase{
+						FileName: "jsdoc-never.js",
+						TSConfig: "tsconfig.allowJs.json",
+						Code:     "void /** @type {never} */ (1);",
+						Options:  options,
+						Errors: []rule_tester.InvalidTestCaseError{{
+							MessageId: "meaninglessVoidOperator",
+							Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+								MessageId: "removeVoid",
+								Output:    "(1);",
+							}},
+						}},
+					},
+				)
+			}
+
+			rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMeaninglessVoidOperatorRule, valid, invalid)
+		})
+	}
+}

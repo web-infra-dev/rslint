@@ -944,3 +944,288 @@ func TestNoUnsafeAssignmentPatternContexts(t *testing.T) {
 	}
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, valid, invalid)
 }
+
+func TestNoUnsafeAssignmentSyntacticAndTypeRefFastPaths(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// Pure scalar expressions, regexps, unannotated templates, unannotated arrays,
+		// annotated `: unknown`, context-free functions, object methods, and safe TypeReferences.
+		{
+			Code: `
+declare const anyVal: any;
+declare let num: number;
+declare const obj: { a?: number };
+declare function getStrings(): string[];
+declare function getSafeMap(): Map<string, number[]>;
+declare function run<T>(cb: (p: { ad: { id: string } }) => T): T;
+
+const cmp1: boolean = anyVal === 'x';
+const cmp2: boolean = anyVal !== null;
+const cmp3: boolean = anyVal == 0;
+const cmp4: boolean = anyVal != 0;
+const cmp5: boolean = anyVal < 1;
+const cmp6: boolean = anyVal <= 1;
+const cmp7: boolean = anyVal > 1;
+const cmp8: boolean = anyVal >= 1;
+const cmp9: boolean = anyVal instanceof Error;
+const cmp10: boolean = 'a' in anyVal;
+const tOf: string = typeof anyVal;
+const del: boolean = delete obj.a;
+const neg: boolean = !anyVal;
+const pos: number = +anyVal;
+const minus: number | bigint = -anyVal;
+const bit: number | bigint = ~anyVal;
+const preInc: number = ++num;
+const preDec: number = --num;
+const postInc: number = num++;
+const postDec: number = num--;
+const re: RegExp = /foo/gi;
+const tpl = ` + "`hi ${anyVal}`" + `;
+const arr = [anyVal, 1];
+const arrConst = [1, 2] as const;
+
+const unk1: unknown = anyVal;
+const unk2: unknown = run(({ ad = {} }) => ({ id: ad.id }));
+const safeArr: string[] = getStrings();
+const safeMap: Map<string, number[]> = getSafeMap();
+
+const cbVoid: () => void = () => {
+  num++;
+};
+const cbAnnotated: (x: number) => string = (x: number): string => String(x);
+const fnExpr: () => void = function () {
+  if (num > 0) return;
+};
+const objWithMethods = {
+  a: anyVal === 1,
+  b: /abc/,
+  m(x: number) {
+    return x + 1;
+  },
+  cb: () => {
+    num++;
+  },
+};
+const typedObj: {
+  m(p: { ad: { id: string } }): { id: string };
+  cb: () => void;
+  u: unknown;
+} = {
+  m({ ad = {} }) {
+    return { id: ad.id };
+  },
+  cb: () => {
+    num++;
+  },
+  u: anyVal,
+};
+const contextualReturnFn: () => (p: { ad: { id: string } }) => void = () => {
+  return ({ ad = {} }) => ({ id: ad.id });
+};
+
+class Holder {
+  unk: unknown = anyVal;
+  tpl = ` + "`id=${anyVal}`" + `;
+  arr = [anyVal];
+  cb: () => void = () => {
+    num++;
+  };
+}
+`,
+		},
+		// Static class property array literal with context-sensitive callback must keep contextual typing.
+		{
+			Code: `
+export const C: {
+  new (): object;
+  handlers: Array<(p: { ad: { id: string } }) => void>;
+} = class {
+  static handlers = [({ ad = {} }) => ({ id: ad.id })];
+};
+`,
+		},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Binary arithmetic (`+`, `-`) must NOT be skipped.
+		{
+			Code: `
+declare const anyVal: any;
+const a = anyVal + 1;
+const b = 1n - 1;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+			},
+		},
+		// Redeclared `var` with earlier non-unknown type must NOT skip `: unknown`.
+		{
+			Code: `
+declare const anyVal: any;
+var x: number;
+var x: unknown = anyVal;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+			},
+		},
+		// Annotated `: unknown` object literal still checks inner properties; destructuring still checks.
+		{
+			Code: `
+declare const anyVal: any;
+const x: unknown = { a: anyVal };
+const { b }: unknown = { b: anyVal };
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "unsafeObjectPattern", Line: 4},
+				{MessageId: "anyAssignment", Line: 4},
+			},
+		},
+		// Object-literal GetAccessor returning `any` must NOT be skipped like MethodDeclaration.
+		{
+			Code: `
+const o: { x: number } = {
+  get x(): any {
+    return 1;
+  },
+};
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+			},
+		},
+		// Non-contextual object literal properties with `any` still report `anyAssignment` and `anyAssignmentThis`.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+declare const anyVal: any;
+function f() {
+  const o = { a: anyVal, b: this };
+  return o;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignmentThis", Line: 4},
+			},
+		},
+		// Nested TypeReference containing `any` must still report unsafeAssignment.
+		{
+			Code: `
+declare function getUnsafeMap(): Map<string, any[]>;
+const m: Map<string, number[]> = getUnsafeMap();
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeAssignment", Line: 3},
+			},
+		},
+		// Unannotated array literal still checks nested spreads and object literal properties.
+		{
+			Code: `
+declare const anyVal: any;
+const a = [...anyVal];
+const b = [{ x: anyVal }];
+const [c] = [anyVal];
+const d: string[] = [anyVal];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArraySpread", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "unsafeArrayPatternFromTuple", Line: 5},
+				{MessageId: "unsafeAssignment", Line: 6},
+			},
+		},
+		// TemplateExpression under `as const` can still overflow TS2590 -> errorType.
+		{
+			Code: `
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+const s = ` + "`${d}${d}${d}${d}${d}_`" + ` as const;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+			},
+		},
+		// Const-asserted (`as const` / `<const>`) array literals with spreads can overflow
+		// TS2800 (tuple too large to represent) to `errorType` (`TypeFlagsAny`).
+		{
+			Code: `
+type Tuple10<T> = [T, T, T, T, T, T, T, T, T, T];
+type Tuple100<T> = [
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+];
+type Tuple1000<T> = [
+  ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>,
+  ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>,
+];
+type Tuple5000<T> = [
+  ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>,
+];
+declare const items: Tuple5000<number>;
+const pair = [...items, ...items] as const;
+const pairAngle = <const>[...items, ...items];
+class Lists {
+  pair = [...items, ...items] as const;
+  pairAngle = <const>[...items, ...items];
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 15},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 16},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 18},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 19},
+			},
+		},
+		// JSDoc casts in JS files must never be skipped for any of the new syntactic forms.
+		{
+			FileName: "jsdoc-fast-paths.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+const x = 1;
+const a = /** @type {any} */ (x === 1);
+const b = /** @type {any} */ (!x);
+const c = /** @type {any} */ (/foo/);
+const d = /** @type {any} */ (` + "`hi ${x}`" + `);
+const e = /** @type {any} */ ([1]);
+const f = /** @type {any} */ (() => {});
+/** @type {string[]} */
+const g = [/** @type {any} */ (1)];
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 3},
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 7},
+				{MessageId: "anyAssignment", Line: 8},
+				{MessageId: "unsafeAssignment", Line: 10},
+			},
+		},
+		// Inside `with` statement, TS expressions including `: unknown` and comparisons evaluate to errorType.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+function f(o: any) {
+  with (o) {
+    const a: unknown = 1;
+    const b = 1 === 1;
+    const c = !o;
+    const d = /re/;
+    const e = [1];
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Line: 4},
+				{MessageId: "anyAssignment", Line: 5},
+				{MessageId: "anyAssignment", Line: 6},
+				{MessageId: "anyAssignment", Line: 7},
+				{MessageId: "anyAssignment", Line: 8},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeAssignmentRule, valid, invalid)
+}

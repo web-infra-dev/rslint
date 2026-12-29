@@ -1462,6 +1462,55 @@ func isUnsafeAssignmentWorker(
 	return nil, nil, false
 }
 
+const (
+	maxTypeReferenceAnyDepth  = 3
+	maxTypeReferenceAnyVisits = 64
+)
+
+// TypeReferenceMayContainAny reports whether t is `any` or a TypeReference
+// that may contain `any` in a generic type-argument position inspected by
+// IsUnsafeAssignment.
+//
+// It returns false only when t is guaranteed not to reach `any` through nested
+// non-deferred TypeReference arguments within maxTypeReferenceAnyDepth levels
+// and maxTypeReferenceAnyVisits total visits. Deferred TypeReferences, deeper
+// nesting, and wide/fanout references conservatively return true so callers
+// never trigger deferred type instantiation (TS2589) or exponential walks.
+func TypeReferenceMayContainAny(tc *checker.Checker, t *checker.Type) bool {
+	budget := maxTypeReferenceAnyVisits
+	return typeReferenceMayContainAnyWorker(tc, t, 0, &budget)
+}
+
+func typeReferenceMayContainAnyWorker(tc *checker.Checker, t *checker.Type, depth int, budget *int) bool {
+	if t == nil {
+		return false
+	}
+	if IsTypeAnyType(t) {
+		return true
+	}
+	if !IsTypeReference(t) {
+		return false
+	}
+	if *budget <= 0 || depth >= maxTypeReferenceAnyDepth || !checker.IsNonDeferredTypeReference(t) {
+		return true
+	}
+	*budget--
+	typeArgs := checker.Checker_getTypeArguments(tc, t)
+	if len(typeArgs) > *budget {
+		return true
+	}
+	for _, arg := range typeArgs {
+		if *budget <= 0 {
+			return true
+		}
+		*budget--
+		if typeReferenceMayContainAnyWorker(tc, arg, depth+1, budget) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsGuaranteedSafeLiteral reports whether node is a primitive literal expression
 // whose checker type is guaranteed to be a non-`any`, non-TypeReference primitive
 // (never inside a `with` statement, JSDoc-reparsed clone, or non-expression position).
@@ -1490,6 +1539,360 @@ func IsGuaranteedSafeLiteral(node *ast.Node) bool {
 	default:
 		return false
 	}
+}
+
+const maxPureExprWalkNodes = 32
+
+// SkipParensSafe unwraps ParenthesizedExpression wrappers while rejecting any
+// node inside a `with` statement or JSDoc-reparsed subtree.
+func SkipParensSafe(node *ast.Node) *ast.Node {
+	for node != nil {
+		if node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return nil
+		}
+		if node.Kind == ast.KindParenthesizedExpression {
+			node = node.Expression()
+			continue
+		}
+		return node
+	}
+	return nil
+}
+
+// SkipParensAndConstAssertionsSafe unwraps ParenthesizedExpression and
+// `as const` / `<const>` assertions while rejecting any node inside a `with`
+// statement or JSDoc-reparsed subtree.
+func SkipParensAndConstAssertionsSafe(node *ast.Node) *ast.Node {
+	for node != nil {
+		if node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return nil
+		}
+		if node.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(node) {
+			node = node.Expression()
+			continue
+		}
+		return node
+	}
+	return nil
+}
+
+// HasNoContextualTargets reports whether node (within a bounded AST walk)
+// contains no nested functions, object literals, class expressions, JSX nodes,
+// `with`-statement nodes, or JSDoc-reparsed nodes. Skipping GetTypeAtLocation
+// on an expression whose operands satisfy this cannot suppress contextual
+// typing side effects for any descendant.
+func HasNoContextualTargets(node *ast.Node) bool {
+	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindIdentifier,
+		ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindThisKeyword,
+		ast.KindRegularExpressionLiteral:
+		return true
+	}
+	remaining := maxPureExprWalkNodes
+	return hasNoContextualTargetsWithBudget(node, &remaining)
+}
+
+func hasNoContextualTargetsWithBudget(node *ast.Node, remaining *int) bool {
+	if node == nil {
+		return false
+	}
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if *remaining <= 0 {
+			return true
+		}
+		*remaining--
+		if n.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return true
+		}
+		switch n.Kind {
+		case ast.KindArrowFunction,
+			ast.KindFunctionExpression,
+			ast.KindObjectLiteralExpression,
+			ast.KindClassExpression,
+			ast.KindJsxElement,
+			ast.KindJsxSelfClosingElement,
+			ast.KindJsxFragment:
+			return true
+		}
+		return n.ForEachChild(visit)
+	}
+	return !visit(node)
+}
+
+func isInExpressionContextSafe(node *ast.Node) bool {
+	return node != nil && node.Parent != nil && ast.IsInExpressionContext(node)
+}
+
+// isPureLiteralPrefixChain reports whether node is a safe literal, `void expr`,
+// or unary `+`/`-`/`~`/`!` chain applied to one (valid in both TS and JS).
+func isPureLiteralPrefixChain(node *ast.Node) bool {
+	for {
+		node = SkipParensAndConstAssertionsSafe(node)
+		if node == nil {
+			return false
+		}
+		if IsGuaranteedSafeLiteral(node) {
+			return true
+		}
+		switch node.Kind {
+		case ast.KindVoidExpression:
+			return isInExpressionContextSafe(node)
+		case ast.KindPrefixUnaryExpression:
+			prefix := node.AsPrefixUnaryExpression()
+			switch prefix.Operator {
+			case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken, ast.KindExclamationToken:
+				node = prefix.Operand
+				continue
+			}
+		}
+		return false
+	}
+}
+
+// IsPureBooleanBinaryOperator reports whether op is a comparison or relational
+// binary operator whose TypeScript result type in CheckModeTypeOnly is always
+// `boolean` (never `any`, `TypeReference`, or `never`).
+func IsPureBooleanBinaryOperator(op ast.Kind) bool {
+	switch op {
+	case ast.KindEqualsEqualsEqualsToken,
+		ast.KindExclamationEqualsEqualsToken,
+		ast.KindEqualsEqualsToken,
+		ast.KindExclamationEqualsToken,
+		ast.KindLessThanToken,
+		ast.KindLessThanEqualsToken,
+		ast.KindGreaterThanToken,
+		ast.KindGreaterThanEqualsToken,
+		ast.KindInstanceOfKeyword,
+		ast.KindInKeyword:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsPurePrimitiveExpression reports whether evaluating node via
+// Checker.GetTypeAtLocation is syntactically guaranteed to yield a single
+// TypeFlagsPrimitive type (never `any`, `TypeReference`, or a non-boolean union
+// such as `number | bigint` or `typeofType`), with no contextual-typing side
+// effects on operands.
+func IsPurePrimitiveExpression(node *ast.Node) bool {
+	if isPureLiteralPrefixChain(node) {
+		return true
+	}
+	node = SkipParensAndConstAssertionsSafe(node)
+	if node == nil || ast.IsInJSFile(node) || !isInExpressionContextSafe(node) {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindDeleteExpression:
+		return HasNoContextualTargets(node.Expression())
+	case ast.KindPrefixUnaryExpression:
+		prefix := node.AsPrefixUnaryExpression()
+		switch prefix.Operator {
+		case ast.KindExclamationToken, ast.KindPlusToken:
+			return HasNoContextualTargets(prefix.Operand)
+		}
+	case ast.KindBinaryExpression:
+		binary := node.AsBinaryExpression()
+		if IsPureBooleanBinaryOperator(binary.OperatorToken.Kind) {
+			return HasNoContextualTargets(binary.Left) && HasNoContextualTargets(binary.Right)
+		}
+	}
+	return false
+}
+
+// IsPureScalarExpression reports whether evaluating node via
+// Checker.GetTypeAtLocation is syntactically guaranteed to yield a non-`any`,
+// non-TypeReference scalar type (primitive, `typeof` literal union, `number |
+// bigint`, or `RegExp`), with no contextual-typing side effects on operands.
+func IsPureScalarExpression(node *ast.Node) bool {
+	if IsPurePrimitiveExpression(node) {
+		return true
+	}
+	node = SkipParensAndConstAssertionsSafe(node)
+	if node == nil || ast.IsInJSFile(node) || !isInExpressionContextSafe(node) {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindRegularExpressionLiteral:
+		return true
+	case ast.KindTypeOfExpression:
+		return HasNoContextualTargets(node.Expression())
+	case ast.KindPrefixUnaryExpression:
+		prefix := node.AsPrefixUnaryExpression()
+		switch prefix.Operator {
+		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+			return HasNoContextualTargets(prefix.Operand)
+		}
+	case ast.KindPostfixUnaryExpression:
+		postfix := node.AsPostfixUnaryExpression()
+		switch postfix.Operator {
+		case ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+			return HasNoContextualTargets(postfix.Operand)
+		}
+	}
+	return false
+}
+
+// IsSideEffectFreeTemplateExpression reports whether node (unwrapping only
+// parentheses, never `as const`) is a non-JS TemplateExpression whose spans
+// contain no contextual targets. Callers must only use this in positions proven
+// to have no const context, template-literal context, or contextual type (so
+// checkTemplateExpression cannot invoke getTemplateLiteralType / TS2590).
+func IsSideEffectFreeTemplateExpression(node *ast.Node) bool {
+	node = SkipParensSafe(node)
+	if node == nil || node.Kind != ast.KindTemplateExpression || ast.IsInJSFile(node) || !isInExpressionContextSafe(node) {
+		return false
+	}
+	remaining := maxPureExprWalkNodes
+	for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
+		if !hasNoContextualTargetsWithBudget(span.Expression(), &remaining) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsSideEffectFreeFunction reports whether node is a (possibly parenthesized)
+// arrow function or function expression whose signature has no context-sensitive
+// parameters, destructuring parameters, or parameter initializers.
+func IsSideEffectFreeFunction(node *ast.Node) bool {
+	node = SkipParensSafe(node)
+	if node == nil {
+		return false
+	}
+	if node.Kind != ast.KindArrowFunction && node.Kind != ast.KindFunctionExpression {
+		return false
+	}
+	if ast.HasContextSensitiveParameters(node) {
+		return false
+	}
+	for _, param := range node.Parameters() {
+		if !ast.IsIdentifier(param.Name()) || param.Type() == nil || param.Initializer() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// IsContextFreeSideEffectFreeFunction reports whether node is a non-JS,
+// non-generator arrow function or function expression whose type is guaranteed
+// to be an anonymous function type (never `any` or a TypeReference) and whose
+// checker evaluation performs neither contextual parameter typing nor
+// contextual return-body checking (either it has an explicit return type
+// annotation, or its block body contains no value-returning `return expr;`).
+func IsContextFreeSideEffectFreeFunction(node *ast.Node) bool {
+	fn := SkipParensAndConstAssertionsSafe(node)
+	if fn == nil || ast.IsInJSFile(fn) || !isInExpressionContextSafe(fn) {
+		return false
+	}
+	if !IsSideEffectFreeFunction(fn) {
+		return false
+	}
+	if ast.GetFunctionFlags(fn)&ast.FunctionFlagsGenerator != 0 {
+		return false
+	}
+	if fn.Type() != nil {
+		return true
+	}
+	body := fn.Body()
+	if body == nil || !ast.IsBlock(body) {
+		return false
+	}
+	return !ast.ForEachReturnStatement(body, func(ret *ast.Node) bool {
+		return ret.Expression() != nil
+	})
+}
+
+func objectPropertyNameMayBeThen(name *ast.Node) bool {
+	if name == nil {
+		return true
+	}
+	switch name.Kind {
+	case ast.KindIdentifier, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		return name.Text() == "then"
+	case ast.KindNumericLiteral, ast.KindBigIntLiteral, ast.KindPrivateIdentifier:
+		return false
+	default:
+		// ComputedPropertyName or unknown syntax may dynamically evaluate to "then".
+		return true
+	}
+}
+
+// IsSideEffectFreeObjectLiteral reports whether node is a non-JS, non-spread
+// ObjectLiteralExpression (bounded in AST size) containing only simple property
+// and shorthand assignments with no contextual-typing targets (no methods,
+// accessors, nested functions, classes, or JSX). When forbidThen is true,
+// top-level properties named "then" or with computed property names are also
+// rejected so the object cannot be a thenable via own properties.
+func IsSideEffectFreeObjectLiteral(node *ast.Node, forbidThen bool) bool {
+	remaining := maxPureExprWalkNodes
+	return isSideEffectFreeObjectLiteralWithBudget(node, forbidThen, &remaining)
+}
+
+func isSideEffectFreeObjectLiteralWithBudget(node *ast.Node, forbidThen bool, remaining *int) bool {
+	obj := SkipParensAndConstAssertionsSafe(node)
+	if obj == nil || obj.Kind != ast.KindObjectLiteralExpression || ast.IsInJSFile(obj) || !isInExpressionContextSafe(obj) {
+		return false
+	}
+	if *remaining <= 0 {
+		return false
+	}
+	*remaining--
+	props := obj.AsObjectLiteralExpression().Properties
+	if props == nil {
+		return true
+	}
+	for _, prop := range props.Nodes {
+		if *remaining <= 0 {
+			return false
+		}
+		*remaining--
+		if prop.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+			return false
+		}
+		switch prop.Kind {
+		case ast.KindPropertyAssignment:
+			name := prop.Name()
+			if forbidThen && objectPropertyNameMayBeThen(name) {
+				return false
+			}
+			if ast.IsComputedPropertyName(name) && !hasNoContextualTargetsWithBudget(name.Expression(), remaining) {
+				return false
+			}
+			init := prop.Initializer()
+			if inner := SkipParensAndConstAssertionsSafe(init); inner != nil && inner.Kind == ast.KindObjectLiteralExpression {
+				if !isSideEffectFreeObjectLiteralWithBudget(init, false, remaining) {
+					return false
+				}
+			} else if !hasNoContextualTargetsWithBudget(init, remaining) {
+				return false
+			}
+		case ast.KindShorthandPropertyAssignment:
+			shorthand := prop.AsShorthandPropertyAssignment()
+			if shorthand.ObjectAssignmentInitializer != nil {
+				return false
+			}
+			if forbidThen && objectPropertyNameMayBeThen(shorthand.Name()) {
+				return false
+			}
+		default:
+			// Reject SpreadAssignment, MethodDeclaration, GetAccessor, SetAccessor.
+			return false
+		}
+	}
+	return true
 }
 
 /**

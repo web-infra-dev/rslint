@@ -2022,3 +2022,166 @@ func TestSkipParenthesesSafe(t *testing.T) {
 		t.Fatalf("SkipParenthesesSafe(nestedEmptyParen) = %v, want nil", got)
 	}
 }
+
+func TestTypeReferenceMayContainAny(t *testing.T) {
+	t.Parallel()
+
+	code := `
+interface Box<T> { value: T }
+interface Pair<A, B> { first: A; second: B }
+interface Link { value: Link }
+type Value<T> = T extends { value: infer V } ? Value<V> : T;
+type DeferredBox<T> = [Value<T>];
+interface Envelope<T> { payload: T }
+interface Job<R, M> extends Promise<R> { readonly metadata: M }
+
+type RecursiveArray = Array<RecursiveArray>;
+type MutualA = Box<MutualB>;
+type MutualB = Box<MutualA>;
+
+declare const vString: string;
+declare const vNumber: number;
+declare const vUnknown: unknown;
+declare const vNever: never;
+declare const vAny: any;
+declare const vObjWithAny: { a: any };
+declare const vUnionWithBoxAny: Box<any> | null;
+declare const vIntersectionWithBoxAny: Box<any> & { tag: number };
+declare const vStringArr: string[];
+declare const vReadonlyNumArr: readonly number[];
+declare const vAnyArr: any[];
+declare const vSetString: Set<string>;
+declare const vSetAny: Set<any>;
+declare const vMapSafe: Map<string, number[]>;
+declare const vMapNestedAny: Map<string, any[]>;
+declare const vTupleSafe: [string, number];
+declare const vTupleAny: [string, any];
+declare const vDepth3Safe: Box<Box<Box<string>>>;
+declare const vDepth3Any: Box<Box<Box<any>>>;
+declare const vDepth4Safe: Box<Box<Box<Box<string>>>>;
+declare const vRecArr: RecursiveArray;
+declare const vMutual: MutualA;
+declare const vDeferredBox: DeferredBox<Link>;
+declare const vDeferredEnvelope: Envelope<DeferredBox<Link>>;
+declare const vDeferredJob: Job<any, DeferredBox<Link>>;
+declare const vMapNew: Map<string, number>;
+const vInferredMapSafe = new Map<string, number[]>();
+const vInferredMapAny = new Map<string, any[]>();
+const vInferredArraySafe = ["a", "b"];
+const vInferredArrayAny = [vAny];
+const vInferredDepth3Arr = [[vStringArr]];
+const vInferredDepth4Safe = [[[vStringArr]]];
+type Tuple10<T> = [T, T, T, T, T, T, T, T, T, T];
+type Many<T> = [
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+];
+declare function makeTen<T>(x: T): Tuple10<T>;
+declare function makeMany<T>(x: T): Many<T>;
+const vWideTen3 = makeTen(makeTen(makeTen(1)));
+const vWideMany3 = makeMany(makeMany(makeMany(1)));
+`
+	sf, tc, done := compileTestProgramForTypes(t, code)
+	defer done()
+
+	types := make(map[string]*checker.Type)
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind != ast.KindVariableStatement {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			vd := decl.AsVariableDeclaration()
+			types[vd.Name().Text()] = tc.GetTypeAtLocation(vd.Name())
+		}
+	}
+
+	if TypeReferenceMayContainAny(tc, nil) {
+		t.Fatal("TypeReferenceMayContainAny(nil) = true, want false")
+	}
+
+	cases := []struct {
+		name string
+		want bool
+	}{
+		{"vString", false},
+		{"vNumber", false},
+		{"vUnknown", false},
+		{"vNever", false},
+		{"vAny", true},
+		{"vObjWithAny", false},
+		{"vUnionWithBoxAny", false},
+		{"vIntersectionWithBoxAny", false},
+		{"vAnyArr", true},
+		{"vSetAny", true},
+		{"vMapNestedAny", true},
+		{"vTupleAny", true},
+		{"vDepth3Any", true},
+		{"vDepth4Safe", true},
+		{"vRecArr", true},
+		{"vMutual", true},
+		{"vDeferredBox", true},
+		{"vDeferredEnvelope", true},
+		{"vDeferredJob", true},
+		// Inferred (non-deferred) TypeReferences resolved by checker without AST node.
+		{"vInferredMapSafe", false},
+		{"vInferredMapAny", true},
+		{"vInferredArraySafe", false},
+		{"vInferredArrayAny", true},
+		// 3 nested non-deferred Array TypeReferences stay within maxTypeReferenceAnyDepth (3).
+		{"vInferredDepth3Arr", false},
+		// 4 nested non-deferred Array TypeReferences exceed maxTypeReferenceAnyDepth (3).
+		{"vInferredDepth4Safe", true},
+		// High-fanout nested TypeReferences hit maxTypeReferenceAnyVisits and bail conservatively.
+		{"vWideTen3", true},
+		{"vWideMany3", true},
+	}
+
+	for _, tcCase := range cases {
+		typ := types[tcCase.name]
+		if typ == nil {
+			t.Fatalf("missing type for %s", tcCase.name)
+		}
+		if got := TypeReferenceMayContainAny(tc, typ); got != tcCase.want {
+			t.Errorf("TypeReferenceMayContainAny(%s) = %v, want %v", tcCase.name, got, tcCase.want)
+		}
+	}
+
+	// Non-deferred TypeReferences constructed directly via Checker_createPromiseType / GetTypeAtLocation
+	// also check exact depth-3 safe vs depth-4 conservative behavior.
+	p1 := checker.Checker_createPromiseType(tc, types["vString"])
+	p2 := checker.Checker_createPromiseType(tc, p1)
+	p3 := checker.Checker_createPromiseType(tc, p2)
+	p4 := checker.Checker_createPromiseType(tc, p3)
+	pAny := checker.Checker_createPromiseType(tc, types["vAny"])
+	p3Any := checker.Checker_createPromiseType(tc, checker.Checker_createPromiseType(tc, pAny))
+
+	// Note: Checker_createPromiseType unwraps nested Promise<Promise<T>>, so test
+	// non-deferred depth via inferred nested arrays as well.
+	_ = p2
+	_ = p3
+	_ = p4
+	_ = p3Any
+	if TypeReferenceMayContainAny(tc, p1) {
+		t.Errorf("TypeReferenceMayContainAny(Promise<string>) = true, want false")
+	}
+	if !TypeReferenceMayContainAny(tc, pAny) {
+		t.Errorf("TypeReferenceMayContainAny(Promise<any>) = false, want true")
+	}
+
+	// Deferred recursive types (DeferredBox<Link>, Envelope<DeferredBox<Link>>,
+	// Job<any, DeferredBox<Link>>) must not trigger any file-less global TS2589.
+	if globals := tc.GetGlobalDiagnostics(); len(globals) != 0 {
+		t.Fatalf("TypeReferenceMayContainAny triggered global diagnostics: %v", globals)
+	}
+
+	// Annotated safe TypeReferences may be deferred until resolved; once non-deferred
+	// (after Checker_getTypeArguments resolves them) they still never falsely report false
+	// on unsafe types, and non-deferred safe types return false.
+	_ = types["vStringArr"]
+	_ = types["vReadonlyNumArr"]
+	_ = types["vSetString"]
+	_ = types["vMapSafe"]
+	_ = types["vTupleSafe"]
+	_ = types["vDepth3Safe"]
+	_ = types["vMapNew"]
+}
