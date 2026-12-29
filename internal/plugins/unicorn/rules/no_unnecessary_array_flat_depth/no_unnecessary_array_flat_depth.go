@@ -127,6 +127,7 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") {
 			return nil
 		}
+		ruleCtx := ctx
 		oneArgument := 1
 		var pending []pendingFlatDepthReport
 		return rule.RuleListeners{
@@ -147,12 +148,12 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 					return
 				}
 
-				if shouldSkipFlatReceiver(ctx, call.Object) {
+				if shouldSkipFlatReceiver(ruleCtx, call.Object) {
 					return
 				}
 
 				pending = append(pending, pendingFlatDepthReport{
-					pos:         utils.TrimNodeTextRange(ctx.SourceFile, depth).Pos(),
+					pos:         utils.TrimNodeTextRange(ruleCtx.SourceFile, depth).Pos(),
 					depth:       depth,
 					rawArgument: rawArgument,
 				})
@@ -171,8 +172,8 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 				}
 				for _, report := range pending {
 					rawArgument := report.rawArgument
-					ctx.ReportNodeWithDeferredFixes(report.depth, unnecessaryDepthMessage, func() []rule.RuleFix {
-						return removeDepthArgumentFix(ctx.SourceFile, rawArgument)
+					ruleCtx.ReportNodeWithDeferredFixes(report.depth, unnecessaryDepthMessage, func() []rule.RuleFix {
+						return removeDepthArgumentFix(ruleCtx.SourceFile, rawArgument)
 					})
 				}
 				pending = nil

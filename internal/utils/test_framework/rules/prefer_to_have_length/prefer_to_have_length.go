@@ -78,7 +78,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			parseLengthAccessor := config.ParseLengthAccessor
 			if parseLengthAccessor == nil {
 				parseLengthAccessor = lengthAccess
@@ -103,14 +104,14 @@ func NewRule(config Config) rule.Rule {
 						}
 
 						match := Match{Expect: parsed, Receiver: receiver, LengthEntry: lengthEntry}
-						ctx.ReportNodeWithDeferredFixes(
+						ruleCtx.ReportNodeWithDeferredFixes(
 							parsed.MatcherEntry.Node,
 							useToHaveLengthMessage,
 							func() []rule.RuleFix {
 								if config.BuildFixes == nil {
 									return nil
 								}
-								return config.BuildFixes(ctx, match)
+								return config.BuildFixes(ruleCtx, match)
 							},
 						)
 					}

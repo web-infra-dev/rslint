@@ -385,6 +385,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 			return nil
 		}
 
+		ruleCtx := ctx
 		var propertiesInfoStack []*propertiesInfo
 
 		listeners := rule.RuleListeners{}
@@ -433,13 +434,13 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				name := getStaticMemberAccessValue(ctx, node)
+				name := getStaticMemberAccessValue(ruleCtx, node)
 
 				// Check if there's a corresponding setter
 				if name.valid() && node.Parent != nil {
 					members := node.Parent.Members()
 					for _, member := range members {
-						if ast.IsSetAccessorDeclaration(member) && isStaticMemberAccessOfValue(ctx, member, name) {
+						if ast.IsSetAccessorDeclaration(member) && isStaticMemberAccessOfValue(ruleCtx, member, name) {
 							return // Skip if there's a setter with the same name
 						}
 					}
@@ -448,8 +449,8 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 				// Report with suggestion to convert to readonly field
 				// For the fix text, we need to get the actual text of the name and value
 				nameNode := getter.Name()
-				nameText := formatMemberNameText(ctx.SourceFile, nameNode)
-				valueText := utils.TrimmedNodeText(ctx.SourceFile, returnStmt.Expression)
+				nameText := formatMemberNameText(ruleCtx.SourceFile, nameNode)
+				valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, returnStmt.Expression)
 
 				var fixText string
 				fixText += printNodeModifiers(node, "readonly")
@@ -465,11 +466,11 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						reportNode = computed.Expression
 					}
 				}
-				ctx.ReportNodeWithSuggestions(reportNode, buildPreferFieldStyleMessage(),
+				ruleCtx.ReportNodeWithSuggestions(reportNode, buildPreferFieldStyleMessage(),
 					rule.RuleSuggestion{
 						Message: buildPreferFieldStyleSuggestionMessage(),
 						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplace(ctx.SourceFile, node, fixText),
+							rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
 						},
 					})
 			}
@@ -498,7 +499,7 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 
-					name := getStaticMemberAccessValue(ctx, node)
+					name := getStaticMemberAccessValue(ruleCtx, node)
 					if name.valid() && info.excludeSet[name] {
 						continue
 					}
@@ -506,8 +507,8 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					// Report with suggestion to convert to getter
 					// Get the name and value text for the fix
 					nameNode := property.Name()
-					nameText := formatMemberNameText(ctx.SourceFile, nameNode)
-					valueText := utils.TrimmedNodeText(ctx.SourceFile, property.Initializer)
+					nameText := formatMemberNameText(ruleCtx.SourceFile, nameNode)
+					valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, property.Initializer)
 
 					var fixText string
 					fixText += printNodeModifiers(node, "get")
@@ -524,11 +525,11 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						}
 					}
 
-					ctx.ReportNodeWithSuggestions(reportNode, buildPreferGetterStyleMessage(),
+					ruleCtx.ReportNodeWithSuggestions(reportNode, buildPreferGetterStyleMessage(),
 						rule.RuleSuggestion{
 							Message: buildPreferGetterStyleSuggestionMessage(),
 							FixesArr: []rule.RuleFix{
-								rule.RuleFixReplace(ctx.SourceFile, node, fixText),
+								rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
 							},
 						})
 				}
@@ -564,13 +565,13 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					if propAccess == nil || propAccess.Expression != outerThis {
 						return
 					}
-					propKey = extractPropertyName(ctx, propAccess.Name())
+					propKey = extractPropertyName(ruleCtx, propAccess.Name())
 				} else if ast.IsElementAccessExpression(memberExpr) {
 					elemAccess := memberExpr.AsElementAccessExpression()
 					if elemAccess == nil || elemAccess.Expression != outerThis {
 						return
 					}
-					propKey = extractPropertyNameFromExpression(ctx, elemAccess.ArgumentExpression)
+					propKey = extractPropertyNameFromExpression(ruleCtx, elemAccess.ArgumentExpression)
 				} else {
 					return
 				}

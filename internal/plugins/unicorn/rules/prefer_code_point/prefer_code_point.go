@@ -38,6 +38,7 @@ var PreferCodePointRule = rule.Rule{
 		if !hasCharCodeAt && !hasFromCharCode {
 			return nil
 		}
+		ruleCtx := ctx
 		listeners := rule.RuleListeners{}
 		if hasCharCodeAt {
 			listeners[ast.KindCallExpression] = func(node *ast.Node) {
@@ -54,15 +55,15 @@ var PreferCodePointRule = rule.Rule{
 
 				target := call.Property
 				if isResultUsedNumerically(node) {
-					ctx.ReportNode(target, messageErrorCharCodeAt)
+					ruleCtx.ReportNode(target, messageErrorCharCodeAt)
 					return
 				}
 
-				ctx.ReportNodeWithDeferredSuggestions(target, messageErrorCharCodeAt, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(target, messageErrorCharCodeAt, func() []rule.RuleSuggestion {
 					return []rule.RuleSuggestion{{
 						Message: messageSuggestionCodePointAt,
 						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplace(ctx.SourceFile, target, "codePointAt"),
+							rule.RuleFixReplace(ruleCtx.SourceFile, target, "codePointAt"),
 						},
 					}}
 				})
@@ -75,11 +76,11 @@ var PreferCodePointRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredSuggestions(target, messageErrorFromCharCode, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(target, messageErrorFromCharCode, func() []rule.RuleSuggestion {
 					return []rule.RuleSuggestion{{
 						Message: messageSuggestionFromCodePoint,
 						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplace(ctx.SourceFile, target, "fromCodePoint"),
+							rule.RuleFixReplace(ruleCtx.SourceFile, target, "fromCodePoint"),
 						},
 					}}
 				})

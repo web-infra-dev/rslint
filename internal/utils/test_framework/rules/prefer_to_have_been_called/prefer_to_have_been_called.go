@@ -27,7 +27,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			parse := config.Prepare(ctx)
+			ruleCtx := ctx
+			parse := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					for _, assertion := range parse(node) {
@@ -42,30 +43,30 @@ func NewRule(config Config) rule.Rule {
 						if argument == nil || argument.Kind != ast.KindNumericLiteral || utils.NormalizeNumericLiteral(argument.Text()) != "0" {
 							continue
 						}
-						ctx.ReportNodeWithDeferredFixes(assertion.Matcher.Node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithDeferredFixes(assertion.Matcher.Node, rule.RuleMessage{
 							Id: "preferMatcher", Description: "Use `toHaveBeenCalled`",
 						}, func() []rule.RuleFix {
 							if !assertion.CanFix || len(call.AsCallExpression().Arguments.Nodes) != 1 {
 								return nil
 							}
-							nameRange, name, ok := testFramework.AccessorReplacement(ctx.SourceFile, assertion.Matcher.Node, "toHaveBeenCalled")
+							nameRange, name, ok := testFramework.AccessorReplacement(ruleCtx.SourceFile, assertion.Matcher.Node, "toHaveBeenCalled")
 							if !ok {
 								return nil
 							}
-							argumentsRange, ok := testFramework.CallArgumentListRange(ctx.SourceFile, call)
-							if !ok || utils.HasCommentInSpan(ctx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
+							argumentsRange, ok := testFramework.CallArgumentListRange(ruleCtx.SourceFile, call)
+							if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), argumentsRange.Pos(), argumentsRange.End()) {
 								return nil
 							}
 							fixes := []rule.RuleFix{rule.RuleFixReplaceRange(nameRange, name), rule.RuleFixRemoveRange(argumentsRange)}
 							if call.AsCallExpression().TypeArguments != nil {
-								typeRange, ok := testFramework.CallTypeArgumentListRange(ctx.SourceFile, call)
-								if !ok || utils.HasCommentInSpan(ctx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+								typeRange, ok := testFramework.CallTypeArgumentListRange(ruleCtx.SourceFile, call)
+								if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), typeRange.Pos(), typeRange.End()) {
 									return nil
 								}
 								fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))
 							}
 							if assertion.Not != nil {
-								ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments.All(), assertion.Not)
+								ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments.All(), assertion.Not)
 								if !ok {
 									return nil
 								}

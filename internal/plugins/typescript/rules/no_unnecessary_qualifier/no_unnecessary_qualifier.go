@@ -38,6 +38,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if ctx.TypeChecker == nil || !utils.SourceFileMayHaveAnyIdentifier(sf, "enum", "namespace", "module", "global") {
 		return nil
 	}
+	ruleCtx := ctx
 
 	// namespacesInScope tracks the enum / namespace declaration nodes whose
 	// bodies enclose the current traversal point. The qualifier check
@@ -54,7 +55,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if symbol == nil || symbol.Flags()&ast.SymbolFlagsAlias == 0 {
 			return nil
 		}
-		return ctx.TypeChecker.GetAliasedSymbol(symbol)
+		return ruleCtx.TypeChecker.GetAliasedSymbol(symbol)
 	}
 
 	symbolIsNamespaceInScope := func(symbol *ast.Symbol) bool {
@@ -89,7 +90,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 
 	getSymbolInScope := func(location *ast.Node, flags ast.SymbolFlags, name string) *ast.Symbol {
-		for _, sym := range ctx.TypeChecker.GetSymbolsInScope(location, flags) {
+		for _, sym := range ruleCtx.TypeChecker.GetSymbolsInScope(location, flags) {
 			if sym.Name() == name {
 				return sym
 			}
@@ -101,7 +102,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if accessed == nil || inScope == nil {
 			return false
 		}
-		return accessed == ctx.TypeChecker.GetExportSymbolOfSymbol(inScope)
+		return accessed == ruleCtx.TypeChecker.GetExportSymbolOfSymbol(inScope)
 	}
 
 	qualifierIsUnnecessary := func(qualifier *ast.Node, name *ast.Node) bool {
@@ -114,11 +115,11 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// switch on KindPropertyAccessExpression / KindQualifiedName), so we
 		// pass the qualifier node as-is — same as upstream's
 		// `services.getSymbolAtLocation(qualifier)`.
-		namespaceSymbol := ctx.TypeChecker.GetSymbolAtLocation(qualifier)
+		namespaceSymbol := ruleCtx.TypeChecker.GetSymbolAtLocation(qualifier)
 		if namespaceSymbol == nil || !symbolIsNamespaceInScope(namespaceSymbol) {
 			return false
 		}
-		accessedSymbol := ctx.TypeChecker.GetSymbolAtLocation(name)
+		accessedSymbol := ruleCtx.TypeChecker.GetSymbolAtLocation(name)
 		if accessedSymbol == nil {
 			return false
 		}
@@ -136,7 +137,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		currentFailedNamespaceExpression = node
 		qualifierStart := scanner.GetTokenPosOfNode(qualifier, sf, false)
 		nameStart := scanner.GetTokenPosOfNode(name, sf, false)
-		ctx.ReportNodeWithFixes(qualifier, rule.RuleMessage{
+		ruleCtx.ReportNodeWithFixes(qualifier, rule.RuleMessage{
 			Id:          "unnecessaryQualifier",
 			Description: "Qualifier is unnecessary since '" + name.Text() + "' is in scope.",
 			Data:        map[string]string{"name": name.Text()},

@@ -407,6 +407,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
 			return nil
 		}
+		ruleCtx := ctx
 		var scopes []scopeInfo
 
 		enterFunction := func(node *ast.Node) {
@@ -425,11 +426,11 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 			scope := &scopes[len(scopes)-1]
 			if scope.functionFlags&ast.FunctionFlagsAsync != 0 && !scope.hasAwait && (scope.functionFlags&ast.FunctionFlagsGenerator == 0 || !scope.isAsyncYield) {
 				isGenerator := scope.functionFlags&ast.FunctionFlagsGenerator != 0
-				ctx.ReportRangeWithDeferredSuggestions(
-					utils.GetFunctionHeadLoc(ctx.SourceFile, node),
+				ruleCtx.ReportRangeWithDeferredSuggestions(
+					utils.GetFunctionHeadLoc(ruleCtx.SourceFile, node),
 					buildMissingAwaitMessage(node),
 					func() []rule.RuleSuggestion {
-						return buildRemoveAsyncSuggestion(ctx.SourceFile, node, isGenerator)
+						return buildRemoveAsyncSuggestion(ruleCtx.SourceFile, node, isGenerator)
 					},
 				)
 			}
@@ -449,7 +450,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				body := ast.SkipParentheses(node.Body())
 				if !ast.IsBlock(body) &&
 					!ast.IsAwaitExpression(body) &&
-					utils.IsThenableType(ctx.TypeChecker, body, ctx.TypeChecker.GetTypeAtLocation(body)) {
+					utils.IsThenableType(ruleCtx.TypeChecker, body, ruleCtx.TypeChecker.GetTypeAtLocation(body)) {
 					scope.hasAwait = true
 				}
 			}
@@ -510,14 +511,14 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				}
 
 				if node.AsYieldExpression().AsteriskToken == nil {
-					if utils.IsThenableType(ctx.TypeChecker, argument, ctx.TypeChecker.GetTypeAtLocation(argument)) {
+					if utils.IsThenableType(ruleCtx.TypeChecker, argument, ruleCtx.TypeChecker.GetTypeAtLocation(argument)) {
 						scope.isAsyncYield = true
 					}
 					return
 				}
 
-				t := ctx.TypeChecker.GetTypeAtLocation(argument)
-				if hasAsyncIterator(ctx.TypeChecker, t) {
+				t := ruleCtx.TypeChecker.GetTypeAtLocation(argument)
+				if hasAsyncIterator(ruleCtx.TypeChecker, t) {
 					scope.isAsyncYield = true
 				}
 			},
@@ -531,7 +532,7 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := node.Expression()
-				if expr != nil && utils.IsThenableType(ctx.TypeChecker, expr, ctx.TypeChecker.GetTypeAtLocation(expr)) {
+				if expr != nil && utils.IsThenableType(ruleCtx.TypeChecker, expr, ruleCtx.TypeChecker.GetTypeAtLocation(expr)) {
 					scope.hasAwait = true
 				}
 			},

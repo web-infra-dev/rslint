@@ -60,8 +60,9 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
+			ruleCtx := ctx
 			outside, inside := ParseOptions(options)
-			runtime := config.Prepare(ctx)
+			runtime := config.Prepare(ruleCtx)
 			depth := 0
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
@@ -91,7 +92,7 @@ func NewRule(config Config) rule.Rule {
 						Description: fmt.Sprintf("Prefer using '%s' instead of '%s'%s", preferred, opposite, suffix),
 						Data:        map[string]string{key: preferred, "oppositeTestKeyword": opposite},
 					}
-					ctx.ReportNodeWithDeferredFixes(report, message, func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(report, message, func() []rule.RuleFix {
 						return runtime.Fix(node, parsed, preferred)
 					})
 				},

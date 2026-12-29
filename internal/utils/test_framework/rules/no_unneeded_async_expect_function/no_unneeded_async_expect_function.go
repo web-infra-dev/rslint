@@ -255,7 +255,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if runtime.ParseExpect == nil || config.Report == nil {
@@ -275,7 +276,7 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 
-					config.Report(ctx, Match{
+					config.Report(ruleCtx, Match{
 						HeadCall: headCall,
 						Wrapper:  arguments[0],
 						Awaited:  awaited,

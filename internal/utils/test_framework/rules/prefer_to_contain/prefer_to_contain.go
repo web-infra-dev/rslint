@@ -209,7 +209,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			fixBuilder := config.BuildFixes
 			if fixBuilder == nil {
 				fixBuilder = BuildFixes
@@ -221,17 +222,17 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 					matched, ok := match(runtime.Parse(node))
-					if !ok || (config.IgnoreMatch != nil && config.IgnoreMatch(ctx, matched)) {
+					if !ok || (config.IgnoreMatch != nil && config.IgnoreMatch(ruleCtx, matched)) {
 						return
 					}
 					if _, seen := reported[matched.Expect.MatcherCall]; seen {
 						return
 					}
 					reported[matched.Expect.MatcherCall] = struct{}{}
-					ctx.ReportNodeWithDeferredFixes(
+					ruleCtx.ReportNodeWithDeferredFixes(
 						matched.Expect.MatcherEntry.Node,
 						message(),
-						func() []rule.RuleFix { return fixBuilder(ctx, matched) },
+						func() []rule.RuleFix { return fixBuilder(ruleCtx, matched) },
 					)
 				},
 			}

@@ -69,11 +69,12 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
+			ruleCtx := ctx
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if runtime.IsStandaloneSkippedCall != nil &&
 						runtime.IsStandaloneSkippedCall(node) {
-						ctx.ReportNode(node, buildErrorSkippedTestMessage())
+						ruleCtx.ReportNode(node, buildErrorSkippedTestMessage())
 						return
 					}
 
@@ -85,13 +86,13 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					if parsed.HasSkip {
-						ctx.ReportNode(node, buildErrorSkippedTestMessage())
+						ruleCtx.ReportNode(node, buildErrorSkippedTestMessage())
 					}
 
 					if parsed.Call.Kind == testFramework.FnKindTest &&
 						!parsed.HasTodo &&
 						isMissingFunctionArgument(node, config.HasOptionsOverload) {
-						ctx.ReportNode(node, buildErrorMissingFunctionMessage())
+						ruleCtx.ReportNode(node, buildErrorMissingFunctionMessage())
 					}
 				},
 			}

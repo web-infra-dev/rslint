@@ -39,6 +39,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 		if !hasTest && !hasIndexOrSlice {
 			return nil
 		}
+		ruleCtx := ctx
 		one, two := 1, 2
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
@@ -61,7 +62,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					return
 				}
 				target := utils.ESTreeRuntimeExpression(node.Arguments()[0])
-				if unicornutil.IsKnownNonStringSyntax(ctx, target) {
+				if unicornutil.IsKnownNonStringSyntax(ruleCtx, target) {
 					return
 				}
 				method := "startsWith"
@@ -80,10 +81,10 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					knownString = target.Kind == ast.KindTemplateExpression || target.Kind == ast.KindNoSubstitutionTemplateLiteral
 					if ast.IsCallExpression(target) {
 						callee := utils.ESTreeCallCallee(target.Expression())
-						knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ctx, callee)
+						knownString = callee != nil && ast.IsIdentifier(callee) && callee.Text() == "String" && unicornutil.IsGlobalReference(ruleCtx, callee)
 					}
 					if !knownString {
-						if value, known := rulectx.For(ctx).EvalValueIfNoSideEffects(target); known {
+						if value, known := rulectx.For(ruleCtx).EvalValueIfNoSideEffects(target); known {
 							_, knownString = value.(string)
 							knownNonString = !knownString
 						} else {
@@ -92,7 +93,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					}
 				}
 				fix := func(kind string) []rule.RuleFix {
-					text := utils.TrimmedNodeText(ctx.SourceFile, utils.OutermostParenthesizedExpression(target))
+					text := utils.TrimmedNodeText(ruleCtx.SourceFile, utils.OutermostParenthesizedExpression(target))
 					regexWrapped := utils.OutermostParenthesizedExpression(regex) != regex
 					targetWrapped := utils.OutermostParenthesizedExpression(target) != target
 					var edits []rule.RuleFix
@@ -109,27 +110,27 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 						}
 					default:
 						if kind == "useOptionalChaining" {
-							dot, _ := utils.TokenBeforePosition(ctx.SourceFile, utils.TrimNodeTextRange(ctx.SourceFile, call.Property).Pos())
+							dot, _ := utils.TokenBeforePosition(ruleCtx.SourceFile, utils.TrimNodeTextRange(ruleCtx.SourceFile, call.Property).Pos())
 							edits = append(edits, rule.RuleFixReplaceRange(core.NewTextRange(dot.Start, dot.End), "?."))
 						}
-						if !regexWrapped && !targetWrapped && unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(ctx.SourceFile, target, regex) {
+						if !regexWrapped && !targetWrapped && unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(ruleCtx.SourceFile, target, regex) {
 							text = "(" + text + ")"
 						}
 					}
-					edits = append(edits, rule.RuleFixReplace(ctx.SourceFile, regex, text))
-					edits = append(edits, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, regex)...)
-					edits = append(edits, rule.RuleFixReplace(ctx.SourceFile, call.Property, method),
-						rule.RuleFixReplace(ctx.SourceFile, utils.OutermostParenthesizedExpression(target), quotePattern(pattern)))
+					edits = append(edits, rule.RuleFixReplace(ruleCtx.SourceFile, regex, text))
+					edits = append(edits, unicornutil.SpaceAroundKeywordFixes(ruleCtx.SourceFile, regex)...)
+					edits = append(edits, rule.RuleFixReplace(ruleCtx.SourceFile, call.Property, method),
+						rule.RuleFixReplace(ruleCtx.SourceFile, utils.OutermostParenthesizedExpression(target), quotePattern(pattern)))
 					return edits
 				}
-				ctx.ReportNodeWithDeferredFixesAndSuggestions(node, message(id), func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixesAndSuggestions(node, message(id), func() []rule.RuleFix {
 					evalTarget()
 					if !knownString && !knownNonString && rulectxUnknown {
 						// When lint globals (e.g. `/* global NaN:off */`) prevent the
 						// shared evaluator from folding a constant non-string, use the
 						// shared no-globals evaluator solely to veto unsafe direct
 						// autofixes (never to mark knownString or drop suggestions).
-						if value, ok := rulectx.ForWithoutGlobals(ctx).EvalValueIfNoSideEffects(target); ok {
+						if value, ok := rulectx.ForWithoutGlobals(ruleCtx).EvalValueIfNoSideEffects(target); ok {
 							if _, isStr := value.(string); !isStr {
 								knownNonString = true
 							}
@@ -146,8 +147,8 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					}
 					var suggestions []rule.RuleSuggestion
 					var canUseString bool
-					if ctx.Refs != nil {
-						canUseString = ctx.Refs.IsGlobalNameReference(node, "String", ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
+					if ruleCtx.Refs != nil {
+						canUseString = ruleCtx.Refs.IsGlobalNameReference(node, "String", ast.SymbolFlagsValue|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
 					} else {
 						canUseString = !utils.IsShadowed(node, "String")
 					}
@@ -192,7 +193,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				var evaluator *staticeval.StaticStringEvaluator
 				if indexOf {
 					search = call.Call.Arguments()[0]
-					evaluator = rulectx.For(ctx)
+					evaluator = rulectx.For(ruleCtx)
 				} else {
 					var ok bool
 					call, ok = match(left, "slice", &one, &two)
@@ -204,11 +205,11 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					if !ok {
 						return
 					}
-					evaluator = rulectx.For(ctx)
-					if !unicornutil.IsString(ctx, search, evaluator) {
+					evaluator = rulectx.For(ruleCtx)
+					if !unicornutil.IsString(ruleCtx, search, evaluator) {
 						return
 					}
-					method, removedEvaluation = sliceMethod(ctx, call.Call.Arguments(), search, evaluator)
+					method, removedEvaluation = sliceMethod(ruleCtx, call.Call.Arguments(), search, evaluator)
 					if method == "" {
 						return
 					}
@@ -218,36 +219,36 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					}
 				}
 				target := utils.ESTreeRuntimeExpression(call.Object)
-				if !unicornutil.IsString(ctx, target, evaluator) {
+				if !unicornutil.IsString(ruleCtx, target, evaluator) {
 					return
 				}
 				negated := operator == ast.KindExclamationEqualsToken || operator == ast.KindExclamationEqualsEqualsToken
 				fix := func() []rule.RuleFix {
-					if (indexOf && !unicornutil.IsString(ctx, search, evaluator)) || removesComments(ctx, node, target, search) {
+					if (indexOf && !unicornutil.IsString(ruleCtx, search, evaluator)) || removesComments(ruleCtx, node, target, search) {
 						return nil
 					}
 					if removedEvaluation != nil && evaluator.HasSideEffect(removedEvaluation, true) {
 						return nil
 					}
-					text := utils.TrimmedNodeText(ctx.SourceFile, utils.OutermostParenthesizedExpression(target))
+					text := utils.TrimmedNodeText(ruleCtx.SourceFile, utils.OutermostParenthesizedExpression(target))
 					position := node
 					if negated {
 						position = target
 					}
-					if utils.OutermostParenthesizedExpression(target) == target && unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(ctx.SourceFile, target, position) {
+					if utils.OutermostParenthesizedExpression(target) == target && unicornutil.ShouldAddParenthesesToMemberExpressionObjectAt(ruleCtx.SourceFile, target, position) {
 						text = "(" + text + ")"
 					}
 					if negated {
 						text = "!" + text
 					}
-					text += "." + method + "(" + utils.TrimmedNodeText(ctx.SourceFile, utils.OutermostParenthesizedExpression(search)) + ")"
-					if unicornutil.NeedsSemicolonBefore(ctx.SourceFile, node, text) {
+					text += "." + method + "(" + utils.TrimmedNodeText(ruleCtx.SourceFile, utils.OutermostParenthesizedExpression(search)) + ")"
+					if unicornutil.NeedsSemicolonBefore(ruleCtx.SourceFile, node, text) {
 						text = ";" + text
 					}
-					return append([]rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, text)}, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, node)...)
+					return append([]rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, text)}, unicornutil.SpaceAroundKeywordFixes(ruleCtx.SourceFile, node)...)
 				}
 				if reversed && hasReceiverSideEffect(target, evaluator) {
-					ctx.ReportNodeWithDeferredSuggestions(node, message(id), func() []rule.RuleSuggestion {
+					ruleCtx.ReportNodeWithDeferredSuggestions(node, message(id), func() []rule.RuleSuggestion {
 						fixes := fix()
 						if len(fixes) == 0 {
 							return nil
@@ -257,7 +258,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 						}, FixesArr: fixes}}
 					})
 				} else {
-					ctx.ReportNodeWithDeferredFixes(node, message(id), fix)
+					ruleCtx.ReportNodeWithDeferredFixes(node, message(id), fix)
 				}
 			}
 		}

@@ -148,7 +148,8 @@ func NewRule(config Config) rule.Rule {
 			if len(additional) == 0 && config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 
 			isTestBlock := func(node *ast.Node, call *ast.CallExpression) bool {
 				if runtime.ClassifyTest != nil {
@@ -183,7 +184,7 @@ func NewRule(config Config) rule.Rule {
 						isAssertionCall(lastFunctionStatement(callback), runtime, matcher) {
 						return
 					}
-					ctx.ReportNode(call.Expression, buildMustEndWithExpectMessage())
+					ruleCtx.ReportNode(call.Expression, buildMustEndWithExpectMessage())
 				},
 			}
 		},

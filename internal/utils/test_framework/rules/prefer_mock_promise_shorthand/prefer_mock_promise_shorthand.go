@@ -79,6 +79,7 @@ func NewRule(config Config) rule.Rule {
 			) {
 				return nil
 			}
+			ruleCtx := ctx
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					arguments := node.Arguments()
@@ -112,8 +113,8 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 
-					promiseCall, method, wrapped, ok := mock_shorthand.PromiseFactoryCall(ctx, returned)
-					if !ok || callback != nil && !isEvaluatedOnceSafe(ctx, callback, returned, promiseCall) {
+					promiseCall, method, wrapped, ok := mock_shorthand.PromiseFactoryCall(ruleCtx, returned)
+					if !ok || callback != nil && !isEvaluatedOnceSafe(ruleCtx, callback, returned, promiseCall) {
 						return
 					}
 
@@ -121,8 +122,8 @@ func NewRule(config Config) rule.Rule {
 					if method == "reject" {
 						replacement = mock_shorthand.WithOnce(rejectedValueMethod, once)
 					}
-					ctx.ReportNodeWithDeferredFixes(accessor, useMockShorthandMessage(replacement), func() []rule.RuleFix {
-						return buildFix(ctx, node, accessor, replacement, arguments[0], replaced, callback, promiseCall, method, wrapped)
+					ruleCtx.ReportNodeWithDeferredFixes(accessor, useMockShorthandMessage(replacement), func() []rule.RuleFix {
+						return buildFix(ruleCtx, node, accessor, replacement, arguments[0], replaced, callback, promiseCall, method, wrapped)
 					})
 				},
 			}

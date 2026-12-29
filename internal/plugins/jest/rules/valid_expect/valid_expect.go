@@ -267,8 +267,9 @@ var ValidExpectRule = rule.Rule{
 		if !utils.MayContainJestExpect(ctx) {
 			return nil
 		}
-		opts := resolveOptions(ctx, options)
-		analysis := utils.GetJestCallAnalysis(ctx)
+		ruleCtx := ctx
+		opts := resolveOptions(ruleCtx, options)
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		var asyncResolver *sharedValidExpect.AsyncAssertionResolver
 		var arrayExceptions map[string]bool
 		var fnFixable map[*ast.Node]bool
@@ -292,20 +293,20 @@ var ValidExpectRule = rule.Rule{
 
 					switch reason {
 					case utils.ExpectParseReasonMatcherNotFound:
-						ctx.ReportNode(reportNode, buildErrorMatcherNotFoundMessage())
+						ruleCtx.ReportNode(reportNode, buildErrorMatcherNotFoundMessage())
 					case utils.ExpectParseReasonMatcherNotCalled:
 						propNode, propName := testFramework.AccessorPropertyAndName(reportNode)
 						if propNode == nil {
-							ctx.ReportNode(reportNode, buildErrorMatcherNotCalledMessage())
+							ruleCtx.ReportNode(reportNode, buildErrorMatcherNotCalledMessage())
 							return
 						}
 						if propName != "" && !testFramework.IsComputedIdentifierAccessor(propNode) && utils.EXPECT_MODIFIER_NAMES[propName] {
-							ctx.ReportNode(propNode, buildErrorMatcherNotFoundMessage())
+							ruleCtx.ReportNode(propNode, buildErrorMatcherNotFoundMessage())
 							return
 						}
-						ctx.ReportNode(propNode, buildErrorMatcherNotCalledMessage())
+						ruleCtx.ReportNode(propNode, buildErrorMatcherNotCalledMessage())
 					case utils.ExpectParseReasonModifierUnknown:
-						ctx.ReportNode(reportNode, buildErrorModifierUnknownMessage())
+						ruleCtx.ReportNode(reportNode, buildErrorModifierUnknownMessage())
 					}
 					return
 				}
@@ -320,14 +321,14 @@ var ValidExpectRule = rule.Rule{
 
 				args := expectCall.AsCallExpression().Arguments.Nodes
 				if len(args) < opts.MinArgs {
-					ctx.ReportRange(
-						expectOpenParenRange(ctx.SourceFile, expectCall),
+					ruleCtx.ReportRange(
+						expectOpenParenRange(ruleCtx.SourceFile, expectCall),
 						buildErrorNotEnoughArgsMessage(opts.MinArgs),
 					)
 				}
 				if len(args) > opts.MaxArgs {
-					ctx.ReportRange(
-						tooManyArgsRange(ctx.SourceFile, args, opts.MaxArgs),
+					ruleCtx.ReportRange(
+						tooManyArgsRange(ruleCtx.SourceFile, args, opts.MaxArgs),
 						buildErrorTooManyArgsMessage(opts.MaxArgs),
 					)
 				}
@@ -337,7 +338,7 @@ var ValidExpectRule = rule.Rule{
 				}
 
 				if asyncResolver == nil {
-					asyncResolver = sharedValidExpect.NewAsyncAssertionResolver(ctx)
+					asyncResolver = sharedValidExpect.NewAsyncAssertionResolver(ruleCtx)
 				}
 				reportNode, promiseWrapped, insideAssertionArray, shouldReport := resolveAsyncAssertionReportNode(
 					asyncResolver,
@@ -348,7 +349,7 @@ var ValidExpectRule = rule.Rule{
 					return
 				}
 
-				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ctx.SourceFile, reportNode)
+				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ruleCtx.SourceFile, reportNode)
 				if shouldReport && !arrayExceptions[reportNodeKey] {
 					if arrayExceptions == nil {
 						arrayExceptions = map[string]bool{}
@@ -376,7 +377,7 @@ var ValidExpectRule = rule.Rule{
 					fnFixable = map[*ast.Node]bool{}
 				}
 				for _, descriptor := range descriptors {
-					reportAsyncDescriptor(ctx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
+					reportAsyncDescriptor(ruleCtx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
 				}
 			},
 		}

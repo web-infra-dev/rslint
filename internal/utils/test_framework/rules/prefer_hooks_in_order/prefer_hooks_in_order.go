@@ -52,6 +52,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
+			ruleCtx := ctx
 
 			// previousHookIndexes[len-1] is the run currently being checked; a
 			// value of -1 means the run has no hook to compare against yet.
@@ -82,7 +83,7 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					if currentHookIndex < previousHookIndexes[top] {
-						ctx.ReportNode(
+						ruleCtx.ReportNode(
 							node,
 							buildReorderHooksMessage(
 								parsed.Name,

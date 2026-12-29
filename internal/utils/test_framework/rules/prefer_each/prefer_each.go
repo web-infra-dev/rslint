@@ -91,7 +91,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			recommend := func(pending []registration) string {
 				if len(pending) == 1 && pending[0].kind == testFramework.FnKindTest {
 					if config.SingleTestFn != nil {
@@ -117,7 +118,7 @@ func NewRule(config Config) rule.Rule {
 				if len(frame.registrations) == 0 {
 					return
 				}
-				ctx.ReportNode(node, buildPreferEachMessage(recommend(frame.registrations)))
+				ruleCtx.ReportNode(node, buildPreferEachMessage(recommend(frame.registrations)))
 			}
 
 			return rule.RuleListeners{

@@ -257,8 +257,9 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
 			return nil
 		}
+		ruleCtx := ctx
 		option := parseReturnAwaitOption(options)
-		sourceFile := ctx.SourceFile
+		sourceFile := ruleCtx.SourceFile
 
 		var scopes []scopeInfo
 		var primChecked, primThenable uint8
@@ -381,7 +382,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 				// context requires awaiting and the expression is a thenable.
 				// Skip type checking for `never` mode, non-thenable primitive
 				// literals, and contexts that do not require awaiting.
-				if option == ReturnAwaitOptionNever || isNonThenableLiteral(ctx.TypeChecker, node, &primChecked, &primThenable) {
+				if option == ReturnAwaitOptionNever || isNonThenableLiteral(ruleCtx.TypeChecker, node, &primChecked, &primThenable) {
 					return
 				}
 				switch option {
@@ -398,8 +399,8 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			if isAwait {
 				child = node.Expression()
 			}
-			t := ctx.TypeChecker.GetTypeAtLocation(child)
-			certainty := utils.NeedsToBeAwaited(ctx.TypeChecker, node, t)
+			t := ruleCtx.TypeChecker.GetTypeAtLocation(child)
+			certainty := utils.NeedsToBeAwaited(ruleCtx.TypeChecker, node, t)
 
 			if certainty != utils.TypeAwaitableAlways {
 				if isAwait {
@@ -407,7 +408,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 						return
 					}
 
-					ctx.ReportNodeWithDeferredFixes(node, buildNonPromiseAwaitMessage(), func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(node, buildNonPromiseAwaitMessage(), func() []rule.RuleFix {
 						return buildRemoveAwaitFix(sourceFile, node)
 					})
 				}
@@ -428,7 +429,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 					break
 				}
 				reportNodeWithDeferredFixesOrSuggestions(
-					&ctx,
+					&ruleCtx,
 					node,
 					useAutoFix,
 					buildRequiredPromiseAwaitMessage(),
@@ -444,7 +445,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 					break
 				}
 				reportNodeWithDeferredFixesOrSuggestions(
-					&ctx,
+					&ruleCtx,
 					node,
 					useAutoFix,
 					buildDisallowedPromiseAwaitMessage(),

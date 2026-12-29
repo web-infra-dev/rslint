@@ -400,8 +400,9 @@ var ValidExpectRule = rule.Rule{
 		if !rstestUtils.MayContainRstestExpect(ctx) {
 			return nil
 		}
-		opts := resolveOptions(ctx, options)
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		ruleCtx := ctx
+		opts := resolveOptions(ruleCtx, options)
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		var asyncResolver *sharedValidExpect.AsyncAssertionResolver
 		var arrayExceptions map[string]bool
 		var fnFixable map[*ast.Node]bool
@@ -415,7 +416,7 @@ var ValidExpectRule = rule.Rule{
 				}
 
 				if parsed.Reason != rstestUtils.RstestExpectParseReasonNone {
-					reportBrokenChain(ctx, parsed)
+					reportBrokenChain(ruleCtx, parsed)
 					return
 				}
 
@@ -430,8 +431,8 @@ var ValidExpectRule = rule.Rule{
 
 				args := parsed.Head.AsCallExpression().Arguments.Nodes
 				if len(args) < opts.MinArgs {
-					ctx.ReportRange(
-						expectFactoryOpenParenRange(ctx.SourceFile, parsed.Head),
+					ruleCtx.ReportRange(
+						expectFactoryOpenParenRange(ruleCtx.SourceFile, parsed.Head),
 						buildErrorNotEnoughArgsMessage(opts.MinArgs),
 					)
 				}
@@ -439,8 +440,8 @@ var ValidExpectRule = rule.Rule{
 					// vitest allowance: a lone message string/template, or the
 					// options object of poll/element, is not an excess argument.
 					if len(args) != opts.MaxArgs+1 || !isAllowedExtraExpectArg(args[opts.MaxArgs], parsed.Entry) {
-						ctx.ReportRange(
-							tooManyArgsRange(ctx.SourceFile, args, opts.MaxArgs),
+						ruleCtx.ReportRange(
+							tooManyArgsRange(ruleCtx.SourceFile, args, opts.MaxArgs),
 							buildErrorTooManyArgsMessage(opts.MaxArgs),
 						)
 					}
@@ -451,7 +452,7 @@ var ValidExpectRule = rule.Rule{
 				}
 
 				if asyncResolver == nil {
-					asyncResolver = sharedValidExpect.NewAsyncAssertionResolver(ctx)
+					asyncResolver = sharedValidExpect.NewAsyncAssertionResolver(ruleCtx)
 					asyncResolver.DisableBuiltinToResolveReject()
 				}
 				reportNode, promiseWrapped, insideAssertionArray, shouldReport := asyncResolver.ResolveAsyncAssertionReportNode(
@@ -462,7 +463,7 @@ var ValidExpectRule = rule.Rule{
 					return
 				}
 
-				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ctx.SourceFile, reportNode)
+				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ruleCtx.SourceFile, reportNode)
 				if shouldReport && !arrayExceptions[reportNodeKey] {
 					if arrayExceptions == nil {
 						arrayExceptions = map[string]bool{}
@@ -490,7 +491,7 @@ var ValidExpectRule = rule.Rule{
 					fnFixable = map[*ast.Node]bool{}
 				}
 				for _, descriptor := range descriptors {
-					reportAsyncDescriptor(ctx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
+					reportAsyncDescriptor(ruleCtx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
 				}
 			},
 		}

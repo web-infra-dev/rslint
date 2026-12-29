@@ -61,14 +61,15 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					call := runtime.ParseExpectCall(node)
 					if !shouldReport(call) {
 						return
 					}
-					ctx.ReportNode(call.MatcherEntry.Node, buildAddErrorMessage(call.Matcher))
+					ruleCtx.ReportNode(call.MatcherEntry.Node, buildAddErrorMessage(call.Matcher))
 				},
 			}
 		},

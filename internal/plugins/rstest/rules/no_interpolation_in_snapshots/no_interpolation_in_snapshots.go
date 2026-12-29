@@ -133,9 +133,10 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !sourceMayContainInterpolatedSnapshot(ctx.SourceFile) {
-			return rule.RuleListeners{}
+			return nil
 		}
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -168,13 +169,13 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 					// Custom messages follow the snapshot argument and are never
 					// rewritten into the source file, so only inspect the argument
 					// selected by the matcher's overload.
-					arg := getInlineSnapshotArgument(ctx, matcher.Name, call)
+					arg := getInlineSnapshotArgument(ruleCtx, matcher.Name, call)
 					if arg == nil {
 						continue
 					}
 					arg = ast.SkipParentheses(arg)
 					if arg.Kind == ast.KindTemplateExpression {
-						ctx.ReportNode(arg, buildNoInterpolationMessage())
+						ruleCtx.ReportNode(arg, buildNoInterpolationMessage())
 					}
 				}
 			},

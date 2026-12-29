@@ -105,6 +105,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Parse == nil {
 				return nil
 			}
+			ruleCtx := ctx
 			opts := parseOptions(rawOptions)
 			describes := make([]describeFrame, 0, 4)
 			topLevelDescribes := 0
@@ -132,7 +133,7 @@ func NewRule(config Config) rule.Rule {
 						}
 						topLevelDescribes++
 						if topLevelDescribes > opts.maxNumberOfTopLevelDescribes {
-							ctx.ReportNode(node, tooManyDescribesMessage(opts.maxNumberOfTopLevelDescribes))
+							ruleCtx.ReportNode(node, tooManyDescribesMessage(opts.maxNumberOfTopLevelDescribes))
 						}
 						return
 					}
@@ -146,10 +147,10 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					if parsed.Kind == testFramework.FnKindTest {
-						ctx.ReportNode(node, unexpectedMessage("unexpectedTestCase", config.Messages.UnexpectedTestCase))
+						ruleCtx.ReportNode(node, unexpectedMessage("unexpectedTestCase", config.Messages.UnexpectedTestCase))
 						return
 					}
-					ctx.ReportNode(node, unexpectedMessage("unexpectedHook", config.Messages.UnexpectedHook))
+					ruleCtx.ReportNode(node, unexpectedMessage("unexpectedHook", config.Messages.UnexpectedHook))
 				},
 				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
 					last := len(describes) - 1

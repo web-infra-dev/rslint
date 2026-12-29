@@ -56,7 +56,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if runtime.Parse == nil {
@@ -76,12 +77,12 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					matcherNode := matcher.Node
-					ctx.ReportNodeWithDeferredFixes(
+					ruleCtx.ReportNodeWithDeferredFixes(
 						matcherNode,
 						buildReplaceAliasMessage(matcher.Name, canonical),
 						func() []rule.RuleFix {
 							fixRange, fixText, ok := testFramework.AccessorReplacement(
-								ctx.SourceFile,
+								ruleCtx.SourceFile,
 								matcherNode,
 								canonical,
 							)

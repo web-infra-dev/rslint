@@ -34,6 +34,7 @@ func NewRule(name string, mockFunction string) rule.Rule {
 			if !sourceMayContainMocksImport(ctx.SourceFile) {
 				return nil
 			}
+			ruleCtx := ctx
 			return rule.RuleListeners{
 				ast.KindImportDeclaration: func(node *ast.Node) {
 					specifier, ok := testFramework.ImportDeclarationModuleSpecifier(node.AsImportDeclaration())
@@ -41,7 +42,7 @@ func NewRule(name string, mockFunction string) rule.Rule {
 						return
 					}
 					if isMocksImportPath(specifier) {
-						ctx.ReportNode(node, buildNoManualImportErrorMessage(mockFunction))
+						ruleCtx.ReportNode(node, buildNoManualImportErrorMessage(mockFunction))
 					}
 				},
 				ast.KindCallExpression: func(node *ast.Node) {
@@ -62,7 +63,7 @@ func NewRule(name string, mockFunction string) rule.Rule {
 
 					firstArg := arguments[0]
 					if firstArg != nil && isStringNode(firstArg) && isMocksImportPath(firstArg.Text()) {
-						ctx.ReportNode(firstArg, buildNoManualImportErrorMessage(mockFunction))
+						ruleCtx.ReportNode(firstArg, buildNoManualImportErrorMessage(mockFunction))
 					}
 				},
 			}

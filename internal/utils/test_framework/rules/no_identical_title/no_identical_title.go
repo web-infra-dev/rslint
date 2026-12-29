@@ -62,6 +62,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
+			ruleCtx := ctx
 			contexts := []*titleLayer{newTitleLayer()}
 			var describeCalls []*ast.Node
 
@@ -94,7 +95,7 @@ func NewRule(config Config) rule.Rule {
 
 					if parsed.Call.Kind == testFramework.FnKindTest {
 						if _, exists := current.testTitles[title]; exists {
-							ctx.ReportNode(arg0, buildMultipleTestTitleMessage())
+							ruleCtx.ReportNode(arg0, buildMultipleTestTitleMessage())
 						}
 						current.testTitles[title] = struct{}{}
 						return
@@ -104,7 +105,7 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 					if _, exists := current.describeTitles[title]; exists {
-						ctx.ReportNode(arg0, buildMultipleDescribeTitleMessage())
+						ruleCtx.ReportNode(arg0, buildMultipleDescribeTitleMessage())
 					}
 					current.describeTitles[title] = struct{}{}
 				},

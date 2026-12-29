@@ -64,7 +64,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 
 			// hooksContext[len-1] records whether the scope currently being
 			// visited has already registered a test case.
@@ -93,7 +94,7 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					if hooksContext[top] && testFramework.IsCallOfKind(parsed, testFramework.FnKindHook) {
-						ctx.ReportNode(node, buildNoHookOnTopMessage())
+						ruleCtx.ReportNode(node, buildNoHookOnTopMessage())
 					}
 
 					pushScope(node)

@@ -51,7 +51,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			isFnCall := config.Prepare(ctx)
+			ruleCtx := ctx
+			isFnCall := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindBinaryExpression: func(node *ast.Node) {
 					if !ast.IsAssignmentExpression(node, config.PlainAssignmentOnly) {
@@ -86,8 +87,8 @@ func NewRule(config Config) rule.Rule {
 						FnCall:     fnCall,
 						Receiver:   receiver,
 					}
-					ctx.ReportNodeWithDeferredFixes(node, config.Message, func() []rule.RuleFix {
-						return config.Fix(ctx, target)
+					ruleCtx.ReportNodeWithDeferredFixes(node, config.Message, func() []rule.RuleFix {
+						return config.Fix(ruleCtx, target)
 					})
 				},
 			}

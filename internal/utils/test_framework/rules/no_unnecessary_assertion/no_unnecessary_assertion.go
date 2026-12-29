@@ -108,14 +108,15 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					assertion := runtime.Check(node)
 					if assertion == nil {
 						return
 					}
-					ctx.ReportNode(assertion.Node, unnecessaryAssertionMessage(assertion.Matcher.Thing))
+					ruleCtx.ReportNode(assertion.Node, unnecessaryAssertionMessage(assertion.Matcher.Thing))
 				},
 			}
 		},
