@@ -175,24 +175,19 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 
 	relation := cs.getTypeToClassRelation(modifierType)
 
-	if relation == relationInstance || relation == relationClassAndInstance {
-		// Direct writes to an instance field on `this` inside the constructor
-		// remain valid constructor initializations even when a type guard
-		// narrows `this` to an intersection that also includes `typeof Class`.
-		isConstructorInit := cs.constructorScopeDepth == directlyInsideConstructor &&
-			(relation == relationInstance ||
-				(propAccess.Expression != nil && ast.SkipParentheses(propAccess.Expression).Kind == ast.KindThisKeyword))
-		if isConstructorInit {
-			if cs.memberVariableWithConstructorModifications == nil {
-				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
-			}
-			cs.memberVariableWithConstructorModifications.Add(name)
-		} else {
-			if cs.memberVariableModifications == nil {
-				cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
-			}
-			cs.memberVariableModifications.Add(name)
+	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
+		if cs.memberVariableWithConstructorModifications == nil {
+			cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
 		}
+		cs.memberVariableWithConstructorModifications.Add(name)
+		return
+	}
+
+	if relation == relationInstance || relation == relationClassAndInstance {
+		if cs.memberVariableModifications == nil {
+			cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+		}
+		cs.memberVariableModifications.Add(name)
 	}
 	if relation == relationClass || relation == relationClassAndInstance {
 		if cs.staticVariableModifications == nil {
@@ -285,17 +280,11 @@ func (cs *classScope) getTypeToClassRelationVisited(t, prev *checker.Type, visit
 		}
 	}
 
-	// Handle TypeParameter (e.g., 'this' type in class methods)
-	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
-		constraint := checker.Checker_getBaseConstraintOfType(cs.checker, t)
-		if constraint == nil || constraint == t || constraint == prev {
-			return relationNone
-		}
-		return cs.getTypeToClassRelationVisited(constraint, t, markVisitedType(t, prev, visited))
-	}
-
 	if utils.IsIntersectionType(t) {
 		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
 		result := relationNone
 		for _, subType := range utils.IntersectionTypeParts(t) {
 			subResult := cs.getTypeToClassRelationVisited(subType, t, nextVisited)
@@ -310,8 +299,6 @@ func (cs *classScope) getTypeToClassRelationVisited(t, prev *checker.Type, visit
 					return relationClassAndInstance
 				}
 				result = relationInstance
-			case relationClassAndInstance:
-				return relationClassAndInstance
 			}
 		}
 		return result
@@ -322,18 +309,22 @@ func (cs *classScope) getTypeToClassRelationVisited(t, prev *checker.Type, visit
 		if len(parts) == 0 {
 			return relationNone
 		}
-		return cs.getTypeToClassRelationVisited(parts[0], t, markVisitedType(t, prev, visited))
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		return cs.getTypeToClassRelationVisited(parts[0], t, nextVisited)
 	}
 
 	if t.Symbol() == nil || !typeIsOrHasBaseType(cs.checker, t, cs.getClassType()) {
 		return relationNone
 	}
 
-	if utils.IsObjectType(t) && t.ObjectFlags()&checker.ObjectFlagsClassOrInterface != 0 && !isObjectFlagAnonymous(t) {
-		return relationInstance
+	if utils.IsObjectType(t) && isObjectFlagAnonymous(t) {
+		return relationClass
 	}
 
-	return relationClass
+	return relationInstance
 }
 
 func typeIsOrHasBaseType(ch *checker.Checker, t *checker.Type, baseType *checker.Type) bool {

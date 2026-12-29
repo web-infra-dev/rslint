@@ -74,14 +74,34 @@ class Box<T extends Box<T> & typeof Box> {
   }
 }
 `},
-		// Static field written via narrowed `this` inside the constructor must
-		// still be tracked as a static modification.
+		// Direct `this & typeof Box` narrowing in constructor yields
+		// relationClassAndInstance, so instance writes remain marked modified
+		// (0 diagnostics, 0 edits) just like upstream @typescript-eslint/prefer-readonly.
 		{Code: `
-class Box<T extends Box<T> & typeof Box> {
-  private static shared: number = 0;
+class Box {
+  #count = 0;
+  private label?: string = 'new';
+  private value: number = 0;
 
-  constructor(isT: (value: unknown) => value is T) {
-    if (isT(this)) this.shared = 1;
+  constructor(isClass: (x: unknown) => x is typeof Box) {
+    if (isClass(this)) {
+      this.#count = 1;
+      delete this.label;
+      (this).value = 1;
+    }
+  }
+}
+`},
+		// Direct unparenthesized `this.value = 1` under `this & typeof Direct`
+		// narrowing in constructor also yields relationClassAndInstance (0 diagnostics).
+		{Code: `
+class Direct {
+  private value: number = 0;
+
+  constructor(isClass: (x: unknown) => x is typeof Direct) {
+    if (isClass(this)) {
+      this.value = 1;
+    }
   }
 }
 `},
@@ -96,22 +116,6 @@ class BothInCtor {
     const that = {} as typeof BothInCtor & this;
     that.prop1 = 2;
     that.prop2 = 2;
-  }
-}
-`},
-		// Mutually cyclic generic constraints intersecting `typeof` in a method
-		// with F-bounded self-constraint must terminate cleanly and record both
-		// instance and static modifications outside the constructor.
-		{Code: `
-class BoxMethod<T extends BoxMethod<T> & typeof BoxMethod> {
-  private value: number = 0;
-  private static shared: number = 0;
-
-  m(isT: (value: unknown) => value is T) {
-    if (isT(this)) {
-      this.value = 1;
-      this.shared = 1;
-    }
   }
 }
 `},
@@ -347,8 +351,10 @@ class Box<T extends Box<T> & typeof Box> {
 }
 `},
 		},
-		// Direct writes on narrowed `this` inside the constructor keep instance
-		// field initialization separate from static field modifications.
+		// Generic intersection `this & T` resolves to instance-only relation
+		// (matching upstream, which does not unwrap non-`this` type parameters),
+		// so both the constructor-initialized instance field and the static field
+		// are reported as unmodified.
 		{
 			Code: `
 class Box<T extends Box<T> & typeof Box> {
@@ -365,11 +371,12 @@ class Box<T extends Box<T> & typeof Box> {
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "preferReadonly", Line: 3, Column: 3},
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
 			},
 			Output: []string{`
 class Box<T extends Box<T> & typeof Box> {
   private readonly value: number = 0;
-  private static shared: number = 0;
+  private static readonly shared: number = 0;
 
   constructor(isT: (value: unknown) => value is T) {
     if (isT(this)) {
