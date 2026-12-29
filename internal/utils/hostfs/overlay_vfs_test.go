@@ -1153,4 +1153,39 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 			t.Fatal("asymmetric branching DAG must deduplicate visited wrappers and still reach outer right branch")
 		}
 	})
+
+	t.Run("revisits depth-cut shared wrapper on shorter path in both orders", func(t *testing.T) {
+		t.Parallel()
+		pkgOverlay := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/package.json": "{}",
+		})
+		var sharedWrapper vfs.FS = &customManifestCheckFS{FS: osvfs.FS(), inner: pkgOverlay}
+
+		// From the root branching node (depth 0):
+		// - longPath reaches sharedWrapper at depth 31 (so pkgOverlay hits depth 32 cutoff).
+		// - shortPath reaches sharedWrapper at depth 3 (so pkgOverlay is at depth 4).
+		longPath := sharedWrapper
+		for range maxOverlayUnwrapDepth - 2 {
+			longPath = &customManifestCheckFS{FS: osvfs.FS(), inner: longPath}
+		}
+		shortPath := sharedWrapper
+		for range 2 {
+			shortPath = &customManifestCheckFS{FS: osvfs.FS(), inner: shortPath}
+		}
+
+		// Sanity check: the 32-hop path alone is cut off by maxOverlayUnwrapDepth.
+		if HasOverlayPackageJSON(&customManifestCheckFS{FS: osvfs.FS(), inner: longPath}) {
+			t.Fatal("32-hop path alone must hit maxOverlayUnwrapDepth cutoff")
+		}
+
+		longFirst := &branchingManifestCheckFS{FS: osvfs.FS(), left: longPath, right: shortPath}
+		if !HasOverlayPackageJSON(longFirst) {
+			t.Fatal("long-path-first must revisit shared wrapper when reached on shorter path")
+		}
+
+		shortFirst := &branchingManifestCheckFS{FS: osvfs.FS(), left: shortPath, right: longPath}
+		if !HasOverlayPackageJSON(shortFirst) {
+			t.Fatal("short-path-first must find virtual package.json on shared wrapper")
+		}
+	})
 }

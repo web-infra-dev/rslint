@@ -382,12 +382,14 @@ const (
 )
 
 type overlayManifestProbeState struct {
-	steps int
-	first vfs.FS
-	seen  map[vfs.FS]struct{}
+	steps         int
+	hitDepthLimit bool
+	first         vfs.FS
+	firstDepth    int
+	seen          map[vfs.FS]int
 }
 
-func (s *overlayManifestProbeState) visit(fsys vfs.FS) bool {
+func (s *overlayManifestProbeState) visit(fsys vfs.FS, depth int) bool {
 	if s == nil {
 		return true
 	}
@@ -398,16 +400,20 @@ func (s *overlayManifestProbeState) visit(fsys vfs.FS) bool {
 		switch s.first {
 		case nil:
 			s.first = fsys
+			s.firstDepth = depth
 		case fsys:
-			return false
-		default:
-			if s.seen == nil {
-				s.seen = make(map[vfs.FS]struct{}, 8)
-			}
-			if _, visited := s.seen[fsys]; visited {
+			if !s.hitDepthLimit || depth >= s.firstDepth {
 				return false
 			}
-			s.seen[fsys] = struct{}{}
+			s.firstDepth = depth
+		default:
+			if s.seen == nil {
+				s.seen = make(map[vfs.FS]int, 8)
+			}
+			if prevDepth, visited := s.seen[fsys]; visited && (!s.hitDepthLimit || depth >= prevDepth) {
+				return false
+			}
+			s.seen[fsys] = depth
 		}
 	}
 	s.steps++
@@ -461,8 +467,14 @@ func HasOverlayPackageJSON(fsys vfs.FS) bool {
 }
 
 func hasOverlayPackageJSON(fsys vfs.FS, depth int, state *overlayManifestProbeState) bool {
-	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
-		if !state.visit(fsys) {
+	for ; !isNilFS(fsys); depth++ {
+		if depth >= maxOverlayUnwrapDepth {
+			if state != nil {
+				state.hitDepthLimit = true
+			}
+			return false
+		}
+		if !state.visit(fsys, depth) {
 			return false
 		}
 		if checker, ok := fsys.(OverlayManifestFS); ok {
