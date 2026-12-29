@@ -36,13 +36,9 @@ type lintProjectLoaders struct {
 // project generation. A standalone adapter retains the parsed command line so
 // selecting the project never requires parsing its config again.
 type lintProjectMetadata struct {
-	configPath         string
-	commandLine        *tsoptions.ParsedCommandLine
-	rootFiles          *lintprogram.RootFileIndex
-	extendedConfigs    map[tspath.PathKey]struct{}
-	seenDirs           map[tspath.PathKey]struct{}
-	failedLookups      map[tspath.PathKey]struct{}
-	unresolvedSymlinks map[tspath.PathKey]string
+	configPath  string
+	commandLine *tsoptions.ParsedCommandLine
+	rootFiles   *lintprogram.RootFileIndex
 }
 
 func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
@@ -51,54 +47,6 @@ func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
 		result[i] = path.AsString()
 	}
 	return result
-}
-
-func addConfigPathKeys(
-	path string,
-	lookupFS vfs.FS,
-	baseFS vfs.FS,
-	dest map[tspath.PathKey]struct{},
-) map[tspath.PathKey]struct{} {
-	normalized := tspath.NormalizePath(path)
-	if normalized == "" {
-		return dest
-	}
-	if lookupFS == nil {
-		lookupFS = baseFS
-	}
-	if dest == nil {
-		dest = make(map[tspath.PathKey]struct{}, 2)
-	}
-	dest[lintProgramLexicalPathID(normalized, baseFS)] = struct{}{}
-	if tspath.IsRootedDiskPath(normalized) {
-		canonical := tspath.NormalizePath(config.FreezeFileIdentity(normalized, lookupFS).CanonicalPath)
-		if canonical != "" && canonical != normalized {
-			dest[lintProgramLexicalPathID(canonical, baseFS)] = struct{}{}
-		}
-	}
-	return dest
-}
-
-func collectExtendedConfigKeys(
-	commandLine *tsoptions.ParsedCommandLine,
-	lookupFS vfs.FS,
-	baseFS vfs.FS,
-	dest map[tspath.PathKey]struct{},
-) map[tspath.PathKey]struct{} {
-	if commandLine == nil {
-		return dest
-	}
-	extended := commandLine.ExtendedSourceFiles()
-	if len(extended) == 0 {
-		return dest
-	}
-	if dest == nil {
-		dest = make(map[tspath.PathKey]struct{}, len(extended))
-	}
-	for _, extPath := range extended {
-		dest = addConfigPathKeys(extPath.AsString(), lookupFS, baseFS, dest)
-	}
-	return dest
 }
 
 func newLintProjectMetadata(
@@ -116,7 +64,6 @@ func newLintProjectMetadata(
 			rootedFilePathsToStrings(commandLine.FileNames()),
 			identityFS,
 		),
-		extendedConfigs: collectExtendedConfigKeys(commandLine, identityFS, identityFS, nil),
 	}
 }
 

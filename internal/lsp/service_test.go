@@ -1294,11 +1294,8 @@ func TestHandleDidChangeWatchedFilesScopesOpenSaveEchoToAffectedProject(t *testi
 		t.Fatalf("consumer diagnostics after open save watcher echo = %d, want 1", got)
 	}
 
-	// A non-open script change inside pkg-a must invalidate only pkg-a while
-	// keeping unrelated pkg-b resident and avoiding a workspace-wide refresh.
+	// Any non-open external file change conservatively triggers full invalidation.
 	externalPath := f.writeFile(t, "pkg-a/src/closed.ts", "export const closed = 1;\n")
-	keyA := s.lintPrograms.documentPrograms[consumerURI]
-	clear(s.lintSchedule.pending)
 	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
 		Changes: []*lsproto.FileEvent{{
 			Uri:  documentURIFromPath(externalPath),
@@ -1307,40 +1304,13 @@ func TestHandleDidChangeWatchedFilesScopesOpenSaveEchoToAffectedProject(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if s.lintPrograms.programs[keyA] != nil {
-		t.Fatal("non-open watched script change in pkg-a retained stale pkg-a Program")
-	}
-	if s.lintPrograms.programs[keyB] == nil || s.lintPrograms.programs[keyB].program != programB {
-		t.Fatal("non-open watched script change in pkg-a disrupted unrelated pkg-b Program")
-	}
-	if _, queued := s.lintSchedule.pending[consumerURI]; !queued {
-		t.Fatal("non-open watched script change in pkg-a did not queue consumer")
-	}
-	if s.docGeneration[unrelatedURI] != genUnrelated {
-		t.Fatal("non-open watched script change in pkg-a invalidated unrelated pkg-b")
-	}
-	select {
-	case <-s.refreshCh:
-		t.Fatal("scoped non-open watched script change triggered workspace-wide refreshCh")
-	default:
-	}
-
-	// Config/manifest changes conservatively trigger full invalidation.
-	if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
-		Changes: []*lsproto.FileEvent{{
-			Uri:  documentURIFromPath(tspath.ResolvePath(s.cwd, "pkg-a/tsconfig.json")),
-			Type: lsproto.FileChangeTypeChanged,
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	select {
 	case <-s.refreshCh:
 	default:
-		t.Fatal("watched tsconfig change did not trigger RefreshDiagnostics")
+		t.Fatal("non-open watched change did not trigger RefreshDiagnostics")
 	}
 	if len(s.lintPrograms.programs) != 0 {
-		t.Fatal("watched tsconfig change retained stale resident Programs")
+		t.Fatal("non-open watched change retained stale resident Programs")
 	}
 }
 
