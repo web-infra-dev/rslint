@@ -7,11 +7,23 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
 const mocksDirName = "__mocks__"
+
+func sourceMayContainMocksImport(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return true
+	}
+	text := sourceFile.Text()
+	// `__mocks__` appears inside string-literal paths (possibly preceded by an
+	// escaped path separator such as `\x2f` or `\u002f`), not as a JS identifier.
+	return strings.Contains(text, mocksDirName) || strings.IndexByte(text, '\\') >= 0
+}
 
 // NewRule creates a no-mocks-import rule for a test framework.
 func NewRule(name string, mockFunction string) rule.Rule {
@@ -19,7 +31,7 @@ func NewRule(name string, mockFunction string) rule.Rule {
 		Name:   name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, mocksDirName) {
+			if !sourceMayContainMocksImport(ctx.SourceFile) {
 				return nil
 			}
 			return rule.RuleListeners{

@@ -71,6 +71,18 @@ func TestNoMocksImportRule(t *testing.T) {
 					{MessageId: "noManualImport", Line: 1, Column: 1},
 				},
 			},
+			{
+				Code: `import foo from ".\x2f__mocks__/foo"`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noManualImport", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `require(".\u002f__mocks__/foo")`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "noManualImport", Line: 1, Column: 9},
+				},
+			},
 		},
 	)
 }

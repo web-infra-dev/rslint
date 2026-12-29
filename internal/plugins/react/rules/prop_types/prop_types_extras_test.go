@@ -191,3 +191,49 @@ function B(props: Shared) { return <div>{props.name}{props.children}</div>; }`,
 			},
 		})
 }
+
+func TestPropTypesValidatorAliasAndCustomValidatorCacheIsolation(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PropTypesRule,
+		[]rule_tester.ValidTestCase{
+			// Nested validator alias chain inside PropTypes.shape must not be flagged as a cycle.
+			{
+				Code: `const base = PropTypes.string;
+const alias = base;
+function C(props) { return <div>{props.info.name}</div>; }
+C.propTypes = { info: PropTypes.shape({ name: alias }) };`,
+				Tsx: true,
+			},
+			// ReturnType evaluates `shared` without customValidators; it must not poison
+			// runtime validation of `User.propTypes = { user: shared }` when customValidators is set.
+			{
+				Code: `const shared = Custom.shape({});
+function makeProps() { return { user: shared }; }
+function Meta(props: ReturnType<typeof makeProps>) { return <div>{props.user}</div>; }
+function User(props) { return <div>{props.user.name}</div>; }
+User.propTypes = { user: shared };`,
+				Options: map[string]interface{}{"customValidators": []interface{}{"Custom"}},
+				Tsx:     true,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Nested validator alias still reports missing sibling properties on the shape.
+			{
+				Code: `const base = PropTypes.string;
+const alias = base;
+function C(props) { return <div>{props.info.missing}</div>; }
+C.propTypes = { info: PropTypes.shape({ name: alias }) };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'info.missing' is missing in props validation`}},
+			},
+			// Without customValidators, Custom.shape({}) stays a closed empty shape.
+			{
+				Code: `const shared = Custom.shape({});
+function makeProps() { return { user: shared }; }
+function Meta(props: ReturnType<typeof makeProps>) { return <div>{props.user}</div>; }
+function User(props) { return <div>{props.user.name}</div>; }
+User.propTypes = { user: shared };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.name' is missing in props validation`}},
+			},
+		})
+}

@@ -136,8 +136,9 @@ func parseOptions(raw []any) options {
 func unwrap(n *ast.Node) *ast.Node { return reactutil.SkipExpressionWrappers(n) }
 
 type validatorCacheKey struct {
-	node   *ast.Node
-	nested bool
+	node                *ast.Node
+	nested              bool
+	hasCustomValidators bool
 }
 
 type validatorCache map[validatorCacheKey]propType
@@ -215,20 +216,16 @@ func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Nod
 		return propType{any: true}, math.MaxInt
 	}
 	if n.Kind == ast.KindIdentifier {
-		if d, active := seen[n]; active {
-			if compositeDepth == 0 {
-				// Plain alias cycles still declare the containing prop upstream.
-				// Structured recursive validators fail the whole validator instead.
-				return propType{open: true}, d
-			}
-			return propType{invalid: true}, d
-		}
 		var initializer *ast.Node
 		if resolve != nil {
 			initializer, _ = resolve(n)
 		}
-		if initializer != nil && initializer != n {
-			key := validatorCacheKey{node: initializer, nested: compositeDepth > 0}
+		if initializer != nil {
+			key := validatorCacheKey{
+				node:                initializer,
+				nested:              compositeDepth > 0,
+				hasCustomValidators: len(customValidators) > 0,
+			}
 			if cache != nil {
 				if cached, ok := cache[key]; ok {
 					return cached, math.MaxInt
@@ -236,20 +233,24 @@ func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Nod
 			}
 			if d, active := seen[initializer]; active {
 				if compositeDepth == 0 {
+					// Plain alias cycles still declare the containing prop upstream.
+					// Structured recursive validators fail the whole validator instead.
 					return propType{open: true}, d
 				}
 				return propType{invalid: true}, d
 			}
 			myDepth := stackDepth + 1
-			seen[n] = myDepth
 			seen[initializer] = myDepth
 			pt, minCycle := validatorTypeSeen(initializer, customValidators, seen, myDepth, compositeDepth, resolve, cache)
 			delete(seen, initializer)
-			delete(seen, n)
 			if minCycle >= myDepth && cache != nil {
 				cache[key] = pt
 				if minCycle == math.MaxInt {
-					cache[validatorCacheKey{node: initializer, nested: !key.nested}] = pt
+					cache[validatorCacheKey{
+						node:                initializer,
+						nested:              !key.nested,
+						hasCustomValidators: key.hasCustomValidators,
+					}] = pt
 				}
 			}
 			return pt, minCycle

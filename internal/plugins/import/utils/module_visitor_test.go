@@ -445,6 +445,26 @@ const important = compute(1, 2);
 		}
 	})
 
+	t.Run("omits CallExpression on repeated import comments", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/comments.ts", PathKey: "/comments.ts"},
+			"// "+strings.Repeat("import // ", 5000)+"\nexport const x = 1;\n", core.ScriptKindTS)
+		listeners := import_utils.VisitModules(func(modules.Source) {}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, AMD: true, SourceFile: sf})
+		if listeners[ast.KindCallExpression] != nil {
+			t.Fatal("expected VisitModules to omit KindCallExpression when import only appears in comments")
+		}
+	})
+
+	t.Run("omits CallExpression on type-only import type", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/type-import.ts", PathKey: "/type-import.ts"},
+			`export type T = import("./type-only").Foo;`, core.ScriptKindTS)
+		listeners := import_utils.VisitModules(func(modules.Source) {}, import_utils.VisitModulesOptions{ESModule: true, SourceFile: sf})
+		if listeners[ast.KindCallExpression] != nil {
+			t.Fatal("expected VisitModules to omit KindCallExpression on type-only import()")
+		}
+	})
+
 	for _, tc := range []struct {
 		name string
 		code string
@@ -474,6 +494,12 @@ const important = compute(1, 2);
 			code: "import\u00a0(\"./nbsp\");",
 			opts: import_utils.VisitModulesOptions{ESModule: true},
 			want: []string{"./nbsp"},
+		},
+		{
+			name: "dynamic import with type arguments",
+			code: `import<unknown>("/project/lib/a.js");`,
+			opts: import_utils.VisitModulesOptions{ESModule: true},
+			want: []string{"/project/lib/a.js"},
 		},
 		{
 			name: "commonjs require",

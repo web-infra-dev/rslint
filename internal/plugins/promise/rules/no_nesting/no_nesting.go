@@ -130,21 +130,34 @@ var NoNestingRule = rule.Rule{
 			return nil
 		}
 		ruleCtx := ctx
+		// Active enclosing promise-callback function nodes, innermost last.
+		// Maintaining active spans by expiring finished callbacks on enter keeps
+		// the rule enter-only (simpleVisitor fast path) and O(N) on deep flat
+		// Promise chains without registering exit listeners.
+		var callbackStack []*ast.Node
+		popExpired := func(pos int) {
+			for len(callbackStack) > 0 && callbackStack[len(callbackStack)-1].End() <= pos {
+				callbackStack = callbackStack[:len(callbackStack)-1]
+			}
+		}
+		onEnterFn := func(node *ast.Node) {
+			if isPromiseCallback(node) {
+				popExpired(node.Pos())
+				callbackStack = append(callbackStack, node)
+			}
+		}
 		return rule.RuleListeners{
+			ast.KindFunctionExpression: onEnterFn,
+			ast.KindArrowFunction:      onEnterFn,
 			ast.KindCallExpression: func(node *ast.Node) {
-				if !isThenOrCatchCall(node) {
+				if !isThenOrCatchCall(node) || len(callbackStack) == 0 {
 					return
 				}
-				var closestCallback *ast.Node
-				for curr := node.Parent; curr != nil; curr = curr.Parent {
-					if isPromiseCallback(curr) {
-						closestCallback = curr
-						break
-					}
-				}
-				if closestCallback == nil {
+				popExpired(node.Pos())
+				if len(callbackStack) == 0 {
 					return
 				}
+				closestCallback := callbackStack[len(callbackStack)-1]
 				if argsContainRef(node, closestCallback) {
 					return
 				}

@@ -213,6 +213,10 @@ type publication struct {
 // pkg is the source's publishing package; absolute is the converted target.
 // Nested package metadata cannot change what the publishing package includes.
 func IsUnpublished(p *program.Program, pkg *packagejson.Package, absolute string) bool {
+	return isUnpublished(p, pkg, absolute, nil)
+}
+
+func isUnpublished(p *program.Program, pkg *packagejson.Package, absolute string, globCache *minimatch3.GlobMatcherCache) bool {
 	cs := p.FS().CaseSensitivity()
 	if !tspath.ContainsPath(pkg.Directory(), absolute, cs) {
 		return true
@@ -237,7 +241,10 @@ func IsUnpublished(p *program.Program, pkg *packagejson.Package, absolute string
 	if !published.hasFiles {
 		return false
 	}
-	var globCache minimatch3.GlobMatcherCache
+	if globCache == nil {
+		var local minimatch3.GlobMatcherCache
+		globCache = &local
+	}
 	matches := func(pattern minimatch3.CompiledGlob) bool { return globCache.Match(pattern, relative) }
 	included := published.includes.Match(relative) || slices.ContainsFunc(published.extendedIncludes, matches)
 	excluded := published.excludes.Match(relative) || slices.ContainsFunc(published.extendedExcludes, matches)

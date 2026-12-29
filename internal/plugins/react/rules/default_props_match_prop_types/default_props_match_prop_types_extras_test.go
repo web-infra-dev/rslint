@@ -297,6 +297,13 @@ func TestDefaultPropsMatchPropTypesDiamondDAGAndOrderParity(t *testing.T) {
 		fmt.Fprintf(&diamond, "type T%d = T%d & T%d;\n", i, i-1, i-1)
 	}
 
+	const chainLen = 256
+	var linearChain strings.Builder
+	linearChain.WriteString("interface P0 { p0: string }\n")
+	for i := 1; i < chainLen; i++ {
+		fmt.Fprintf(&linearChain, "interface P%d extends P%d { p%d: string }\n", i, i-1, i)
+	}
+
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &DefaultPropsMatchPropTypesRule,
 		[]rule_tester.ValidTestCase{
 			// Left-to-right intersection override: Req & Opt makes `a` optional.
@@ -316,12 +323,26 @@ function C(props: EmptyFC & { a?: string }) { return <div />; }
 C.defaultProps = { children: 'ok', a: 'ok' };`,
 				Tsx: true,
 			},
+			// Linear interface chain where leaf overrides ancestor prop to optional.
+			{
+				Code: linearChain.String() + fmt.Sprintf("interface PLeaf extends P%d { p0?: string }\nfunction C(props: PLeaf) { return <div />; }\nC.defaultProps = { p0: 'ok' };", chainLen-1),
+				Tsx:  true,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{
 				Code:   diamond.String() + fmt.Sprintf("function C(props: T%d) { return <div />; }\nC.defaultProps = { req: 'x' };", depth),
 				Tsx:    true,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "req" defined for isRequired propType.`}},
+			},
+			// 256-interface linear inheritance chain stays O(N) in time and memory.
+			{
+				Code: linearChain.String() + fmt.Sprintf("function C(props: P%d) { return <div />; }\nC.defaultProps = { p0: 'x', p%d: 'y' };", chainLen-1, chainLen-1),
+				Tsx:  true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "requiredHasDefault", Message: `defaultProp "p0" defined for isRequired propType.`},
+					{MessageId: "requiredHasDefault", Message: fmt.Sprintf(`defaultProp "p%d" defined for isRequired propType.`, chainLen-1)},
+				},
 			},
 			// Left-to-right intersection override: Opt & Req makes `a` required.
 			{
