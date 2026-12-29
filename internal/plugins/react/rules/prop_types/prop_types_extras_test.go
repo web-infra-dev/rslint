@@ -2,6 +2,7 @@ package prop_types
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -236,4 +237,125 @@ User.propTypes = { user: shared };`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.name' is missing in props validation`}},
 			},
 		})
+}
+
+func TestPropTypesIntersectionChainCOWAndSelfInitializer(t *testing.T) {
+	const chainLen = 256
+	var intersectionChain strings.Builder
+	intersectionChain.WriteString("type P1 = { k1: number };\n")
+	for i := 2; i <= chainLen; i++ {
+		fmt.Fprintf(&intersectionChain, "type P%d = P%d & { k%d: number };\n", i, i-1, i)
+	}
+
+	var nestedAssigns strings.Builder
+	for i := 1; i <= chainLen; i++ {
+		fmt.Fprintf(&nestedAssigns, "A.propTypes.user.k%d = PropTypes.string;\n", i)
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PropTypesRule,
+		[]rule_tester.ValidTestCase{
+			// 256-type intersection chain resolves in O(N) time and memory.
+			{
+				Code: intersectionChain.String() + fmt.Sprintf("function C(props: P%d) { return <div>{props.k1}{props.k%d}</div>; }", chainLen, chainLen),
+				Tsx:  true,
+			},
+			// Adjacent ReturnType shapes merge both child keys in right-to-left traversal.
+			{
+				Code: `const makeA = () => ({ user: PropTypes.shape({ a: PropTypes.string }) });
+const makeB = () => ({ user: PropTypes.shape({ b: PropTypes.string }) });
+type P = ReturnType<typeof makeA> & ReturnType<typeof makeB>;
+function C(props: P) { return <div>{props.user.a}{props.user.b}</div>; }`,
+				Tsx: true,
+			},
+			// 256 nested assignments on an inline shape run in O(1) per assignment without repeated cloning.
+			{
+				Code: `function A(props) { return <div>{props.user.k1}{props.user.k256}</div>; }
+A.propTypes = { user: PropTypes.shape({}) };
+` + nestedAssigns.String(),
+				Tsx: true,
+			},
+			// Self-referencing variable initializer is treated as an opaque leaf validator, not a recursive shape cycle.
+			{
+				Code: `var labelType = labelType;
+labelType ??= PropTypes.string;
+function C(props) { return <div>{props.entry.label}</div>; }
+C.propTypes = { entry: PropTypes.shape({ label: labelType }) };`,
+				Tsx: true,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// 256-type intersection chain still reports undeclared properties.
+			{
+				Code:   intersectionChain.String() + fmt.Sprintf("function C(props: P%d) { return <div>{props.missing}</div>; }", chainLen),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}},
+			},
+			// A non-shape separator between two ReturnType shapes prevents merging the earlier shape's children.
+			{
+				Code: `const makeA = () => ({ user: PropTypes.shape({ a: PropTypes.string }) });
+const makeB = () => ({ user: PropTypes.shape({ b: PropTypes.string }) });
+type P = ReturnType<typeof makeA> & { user: string } & ReturnType<typeof makeB>;
+function C(props: P) { return <div>{props.user.a}{props.user.b}</div>; }`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.a' is missing in props validation`}},
+			},
+			// Shared cached shape copies on first nested write only while keeping sibling components isolated.
+			{
+				Code: `const shared = PropTypes.shape({ inner: PropTypes.shape({ base: PropTypes.string }) });
+function A(props) { return <div>{props.user.inner.base}{props.user.inner.added}{props.user.k1}{props.user.k256}</div>; }
+function B(props) { return <div>{props.user.inner.base}{props.user.inner.added}{props.user.k1}</div>; }
+A.propTypes = { user: shared };
+B.propTypes = { user: shared };
+A.propTypes.user.inner.added = PropTypes.string;
+` + nestedAssigns.String(),
+				Tsx: true,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "missingPropType", Message: `'user.inner.added' is missing in props validation`},
+					{MessageId: "missingPropType", Message: `'user.k1' is missing in props validation`},
+				},
+			},
+			// Self-referencing variable initializer preserves the enclosing shape so only unknown sibling props report.
+			{
+				Code: `var labelType = labelType;
+labelType ??= PropTypes.string;
+function C(props) { return <div>{props.entry.label}{props.entry.other}</div>; }
+C.propTypes = { entry: PropTypes.shape({ label: labelType }) };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'entry.other' is missing in props validation`}},
+			},
+		})
+}
+
+func TestSetDeclaredExistingCopyOnWriteClonesOnce(t *testing.T) {
+	origChildren := map[string]propType{"base": {open: true}}
+	origPtr := reflect.ValueOf(origChildren).Pointer()
+	declared := map[string]propType{
+		"user": markShared(propType{children: origChildren}),
+	}
+
+	if !setDeclaredExisting(declared, []string{"user", "k1"}, propType{open: true}) {
+		t.Fatal("expected first nested assignment to succeed")
+	}
+	ownedPtr := reflect.ValueOf(declared["user"].children).Pointer()
+	if ownedPtr == origPtr {
+		t.Fatal("expected first write to a shared shape to copy-on-write clone")
+	}
+	if _, leaked := origChildren["k1"]; leaked {
+		t.Fatal("copy-on-write mutated original shared map")
+	}
+	if declared["user"].shared {
+		t.Fatal("expected shared flag to be cleared after copy-on-write clone")
+	}
+
+	for i := 2; i <= 256; i++ {
+		if !setDeclaredExisting(declared, []string{"user", fmt.Sprintf("k%d", i)}, propType{open: true}) {
+			t.Fatalf("expected nested assignment k%d to succeed", i)
+		}
+		if gotPtr := reflect.ValueOf(declared["user"].children).Pointer(); gotPtr != ownedPtr {
+			t.Fatalf("subsequent write k%d unexpectedly cloned component-owned children map", i)
+		}
+	}
+	if len(declared["user"].children) != 257 {
+		t.Fatalf("got %d children, want 257", len(declared["user"].children))
+	}
 }
