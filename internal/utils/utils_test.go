@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -1521,6 +1522,156 @@ declare const strVal: string;
 			if got := isArrayTypeWithElementFlag(tcCase.isArray, tcCase.typeArgs, tcCase.flag); got != tcCase.want {
 				t.Errorf("%s: isArrayTypeWithElementFlag() = %v, want %v", tcCase.name, got, tcCase.want)
 			}
+		}
+	})
+}
+
+func TestIsNumberLiteralZeroOrNaNAndNonUnionHelpers(t *testing.T) {
+	t.Run("IsNumberLiteralZeroOrNaN direct jsnum fast path", func(t *testing.T) {
+		tests := []struct {
+			name string
+			val  any
+			want bool
+		}{
+			{"positive zero", jsnum.Number(0), true},
+			{"negative zero", jsnum.Number(math.Copysign(0, -1)), true},
+			{"NaN", jsnum.NaN(), true},
+			{"positive integer", jsnum.Number(42), false},
+			{"negative float", jsnum.Number(-3.14), false},
+			{"positive infinity", jsnum.Inf(1), false},
+			{"negative infinity", jsnum.Inf(-1), false},
+			{"string fallback non-number", "hello", false},
+		}
+		for _, tc := range tests {
+			if got := IsNumberLiteralZeroOrNaN(tc.val); got != tc.want {
+				t.Errorf("%s: IsNumberLiteralZeroOrNaN() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+
+		// Direct jsnum.Number checks must be zero-allocation.
+		numVal := any(jsnum.Number(42.5))
+		if allocs := testing.AllocsPerRun(100, func() {
+			if IsNumberLiteralZeroOrNaN(numVal) {
+				panic("unexpected")
+			}
+		}); allocs != 0 {
+			t.Fatalf("IsNumberLiteralZeroOrNaN(jsnum.Number) allocated %.1f times, want 0", allocs)
+		}
+	})
+
+	t.Run("isBigIntLiteralZero direct PseudoBigInt fast path", func(t *testing.T) {
+		tests := []struct {
+			name string
+			val  any
+			want bool
+		}{
+			{"zero struct", jsnum.PseudoBigInt{}, true},
+			{"NewPseudoBigInt zero", jsnum.NewPseudoBigInt("0", false), true},
+			{"NewPseudoBigInt negative zero", jsnum.NewPseudoBigInt("0", true), true},
+			{"positive bigint", jsnum.NewPseudoBigInt("1", false), false},
+			{"negative bigint", jsnum.NewPseudoBigInt("42", true), false},
+			{"unnormalized zero", jsnum.PseudoBigInt{Base10Value: "0"}, true},
+		}
+		for _, tc := range tests {
+			if got := isBigIntLiteralZero(tc.val); got != tc.want {
+				t.Errorf("%s: isBigIntLiteralZero() = %v, want %v", tc.name, got, tc.want)
+			}
+		}
+
+		biVal := any(jsnum.NewPseudoBigInt("12345678901234567890", false))
+		if allocs := testing.AllocsPerRun(100, func() {
+			if isBigIntLiteralZero(biVal) {
+				panic("unexpected")
+			}
+		}); allocs != 0 {
+			t.Fatalf("isBigIntLiteralZero(jsnum.PseudoBigInt) allocated %.1f times, want 0", allocs)
+		}
+	})
+
+	t.Run("truthiness, nullability, and union flag helpers", func(t *testing.T) {
+		code := `
+declare const numZero: 0;
+declare const numNegZero: -0;
+declare const numNonZero: 42;
+declare const biZero: 0n;
+declare const biNonZero: 123n;
+declare const biNeg: -5n;
+declare const strEmpty: "";
+declare const strNonEmpty: "hi";
+declare const strWide: string;
+declare const boolTrue: true;
+declare const boolFalse: false;
+declare const nullVal: null;
+declare const undefVal: undefined;
+declare const unionNullable: string | null;
+declare const unionNonNull: 1 | 2n | "ok";
+declare const unionMixedFalsy: 1 | 0n;
+`
+		sf, tc, done := compileNoLibTestProgram(t, code)
+		defer done()
+		types := collectDeclaredVarTypes(sf, tc)
+
+		for _, entry := range []struct {
+			name     string
+			nullable bool
+			falsy    bool
+			truthy   bool
+		}{
+			{"numZero", false, true, false},
+			{"numNegZero", false, true, false},
+			{"numNonZero", false, false, true},
+			{"biZero", false, true, false},
+			{"biNonZero", false, false, true},
+			{"biNeg", false, false, true},
+			{"strEmpty", false, true, false},
+			{"strNonEmpty", false, false, true},
+			{"strWide", false, true, true},
+			{"boolTrue", false, false, true},
+			{"boolFalse", false, true, false},
+			{"nullVal", true, true, false},
+			{"undefVal", true, true, false},
+			{"unionNullable", true, true, true},
+			{"unionNonNull", false, false, true},
+			{"unionMixedFalsy", false, true, true},
+		} {
+			typ := types[entry.name]
+			if typ == nil {
+				t.Fatalf("missing type %q", entry.name)
+			}
+			if got := IsNullableType(typ); got != entry.nullable {
+				t.Errorf("%s: IsNullableType() = %v, want %v", entry.name, got, entry.nullable)
+			}
+			if got := IsPossiblyFalsy(typ); got != entry.falsy {
+				t.Errorf("%s: IsPossiblyFalsy() = %v, want %v", entry.name, got, entry.falsy)
+			}
+			if got := IsPossiblyTruthy(typ); got != entry.truthy {
+				t.Errorf("%s: IsPossiblyTruthy() = %v, want %v", entry.name, got, entry.truthy)
+			}
+		}
+
+		if !IsTypeFlagSetWithUnion(types["unionNullable"], checker.TypeFlagsNull) {
+			t.Error("expected unionNullable to match TypeFlagsNull")
+		}
+		if IsTypeFlagSetWithUnion(types["strWide"], checker.TypeFlagsNumber) {
+			t.Error("expected strWide not to match TypeFlagsNumber")
+		}
+		if IsTypeFlagSetWithUnion(nil, checker.TypeFlagsAny) || IsNullableType(nil) || IsPossiblyFalsy(nil) || IsPossiblyTruthy(nil) {
+			t.Error("nil type checks must return false")
+		}
+
+		// Non-union fast path must be zero-allocation.
+		numT := types["numNonZero"]
+		biT := types["biNonZero"]
+		strT := types["strWide"]
+		if allocs := testing.AllocsPerRun(100, func() {
+			_ = IsTypeFlagSetWithUnion(strT, checker.TypeFlagsString)
+			_ = IsNullableType(strT)
+			_ = IsPossiblyFalsy(numT)
+			_ = IsPossiblyTruthy(numT)
+			_ = IsPossiblyFalsy(biT)
+			_ = IsPossiblyTruthy(biT)
+		}); allocs != 0 {
+			t.Fatalf("non-union type helpers allocated %.1f times, want 0", allocs)
 		}
 	})
 }

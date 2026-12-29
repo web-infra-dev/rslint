@@ -257,31 +257,35 @@ func (safety *staticControlFlowSafety) passThroughArgument(node *ast.Node) (*ast
 // Constant initializers get upstream's stricter getter check. A direct literal
 // member may be safe while an alias initialized by a member read remains unknown.
 func (safety *staticControlFlowSafety) safeReferencesAndMembers(node *ast.Node) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil || ast.IsTypeNode(node) {
-		return true
-	}
-	switch node.Kind {
-	case ast.KindIdentifier:
-		if utils.IsNonReferenceIdentifier(node) {
-			return true
-		}
-		initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(node)
-		if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
-			return true
-		}
-		return memoizeControlFlow(safety, &safety.safeSymbols, symbol, symbol, false, func() bool {
-			defer safety.evaluator.restoreNodeFile(safety.evaluator.enterNodeFile(initializer))
-			return safety.safeValue(initializer, true)
-		})
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		if !safety.safeMember(node) {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		node = utils.SkipAssertionsAndParens(node)
+		if node == nil || ast.IsTypeNode(node) {
 			return false
 		}
-	case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression:
-		return true
+		switch node.Kind {
+		case ast.KindIdentifier:
+			if utils.IsNonReferenceIdentifier(node) {
+				return false
+			}
+			initializer, symbol, ok := safety.evaluator.resolveIdentifierInitializer(node)
+			if !ok || !ast.IsVarConst(symbol.Declarations()[0].Parent) {
+				return false
+			}
+			return !memoizeControlFlow(safety, &safety.safeSymbols, symbol, symbol, false, func() bool {
+				defer safety.evaluator.restoreNodeFile(safety.evaluator.enterNodeFile(initializer))
+				return safety.safeValue(initializer, true)
+			})
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			if !safety.safeMember(node) {
+				return true
+			}
+		case ast.KindFunctionExpression, ast.KindArrowFunction, ast.KindClassExpression:
+			return false
+		}
+		return node.ForEachChild(visit)
 	}
-	return !node.ForEachChild(func(child *ast.Node) bool { return !safety.safeReferencesAndMembers(child) })
+	return !visit(node)
 }
 
 func (safety *staticControlFlowSafety) propertyName(node *ast.Node) (string, bool) {
@@ -387,65 +391,69 @@ func safeControlFlowGlobalMember(node, object *ast.Node, key string) bool {
 // safe unless their children have effects. Implicit coercions and property
 // getters are otherwise ignored, as upstream does.
 func (staticEvaluator *StaticStringEvaluator) HasSideEffect(node *ast.Node, considerGetters bool) bool {
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return false
-	}
-	// Class extends clauses and TS instantiation expressions share a type-node
-	// kind, but evaluate their expression. Implements/interface heritage does not.
-	if node.Kind == ast.KindExpressionWithTypeArguments {
-		return !ast.IsPartOfTypeNode(node) && staticEvaluator.HasSideEffect(node.Expression(), considerGetters)
-	}
-	if ast.IsTypeNode(node) {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindCallExpression, ast.KindNewExpression, ast.KindAwaitExpression,
-		ast.KindYieldExpression, ast.KindDeleteExpression, ast.KindPostfixUnaryExpression,
-		ast.KindDecorator:
-		return true
-	case ast.KindSpreadElement:
-		if staticEvaluator != nil && staticEvaluator.hasModifiedIterator(nil) {
-			value := staticEvaluator.evalValue(node.Expression())
-			if !value.ok || staticEvaluator.hasModifiedIterator(value.value) {
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		node = utils.SkipAssertionsAndParens(node)
+		if node == nil {
+			return false
+		}
+		// Class extends clauses and TS instantiation expressions share a type-node
+		// kind, but evaluate their expression. Implements/interface heritage does not.
+		if node.Kind == ast.KindExpressionWithTypeArguments {
+			return !ast.IsPartOfTypeNode(node) && visit(node.Expression())
+		}
+		if ast.IsTypeNode(node) {
+			return false
+		}
+		switch node.Kind {
+		case ast.KindCallExpression, ast.KindNewExpression, ast.KindAwaitExpression,
+			ast.KindYieldExpression, ast.KindDeleteExpression, ast.KindPostfixUnaryExpression,
+			ast.KindDecorator:
+			return true
+		case ast.KindSpreadElement:
+			if staticEvaluator != nil && staticEvaluator.hasModifiedIterator(nil) {
+				value := staticEvaluator.evalValue(node.Expression())
+				if !value.ok || staticEvaluator.hasModifiedIterator(value.value) {
+					return true
+				}
+			}
+		case ast.KindTaggedTemplateExpression:
+			if staticEvaluator == nil || !staticEvaluator.isStringRawTag(node.AsTaggedTemplateExpression().Tag) {
 				return true
 			}
-		}
-	case ast.KindTaggedTemplateExpression:
-		if staticEvaluator == nil || !staticEvaluator.isStringRawTag(node.AsTaggedTemplateExpression().Tag) {
-			return true
-		}
-	case ast.KindBinaryExpression:
-		if ast.IsAssignmentOperator(node.AsBinaryExpression().OperatorToken.Kind) {
-			return true
-		}
-	case ast.KindPrefixUnaryExpression:
-		operator := node.AsPrefixUnaryExpression().Operator
-		if operator == ast.KindPlusPlusToken || operator == ast.KindMinusMinusToken {
-			return true
-		}
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		if considerGetters {
-			return true
-		}
-	case ast.KindFunctionExpression, ast.KindArrowFunction:
-		return false
-	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
-		for _, decorator := range node.Decorators() {
-			if staticEvaluator.HasSideEffect(decorator, considerGetters) {
+		case ast.KindBinaryExpression:
+			if ast.IsAssignmentOperator(node.AsBinaryExpression().OperatorToken.Kind) {
 				return true
 			}
-		}
-		// Legacy parameter decorators run during class definition. Parameter
-		// initializers and the function body still wait until invocation.
-		for _, parameter := range node.Parameters() {
-			if len(parameter.Decorators()) > 0 {
+		case ast.KindPrefixUnaryExpression:
+			operator := node.AsPrefixUnaryExpression().Operator
+			if operator == ast.KindPlusPlusToken || operator == ast.KindMinusMinusToken {
 				return true
 			}
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			if considerGetters {
+				return true
+			}
+		case ast.KindFunctionExpression, ast.KindArrowFunction:
+			return false
+		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
+			for _, decorator := range node.Decorators() {
+				if visit(decorator) {
+					return true
+				}
+			}
+			// Legacy parameter decorators run during class definition. Parameter
+			// initializers and the function body still wait until invocation.
+			for _, parameter := range node.Parameters() {
+				if len(parameter.Decorators()) > 0 {
+					return true
+				}
+			}
+			return visit(node.Name())
 		}
-		return staticEvaluator.HasSideEffect(node.Name(), considerGetters)
+		return node.ForEachChild(visit)
 	}
-	return node.ForEachChild(func(child *ast.Node) bool { return staticEvaluator.HasSideEffect(child, considerGetters) })
+	return visit(node)
 }
 
 func (safety *staticControlFlowSafety) hasMutableBinding(node *ast.Node) bool {

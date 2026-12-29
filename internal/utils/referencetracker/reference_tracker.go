@@ -143,7 +143,7 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 		walk = func(n *ast.Node) bool {
 			switch n.Kind {
 			case ast.KindIdentifier:
-				if n.Text() == firstMissing && !utils.IsNonReferenceIdentifier(n) {
+				if n.AsIdentifier().Text == firstMissing && !utils.IsNonReferenceIdentifier(n) {
 					found = append(found, n)
 				}
 			case ast.KindModuleDeclaration:
@@ -165,7 +165,7 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 	walk = func(n *ast.Node) bool {
 		switch n.Kind {
 		case ast.KindIdentifier:
-			text := n.Text()
+			text := n.AsIdentifier().Text
 			if _, want := missingSet[text]; want && !utils.IsNonReferenceIdentifier(n) {
 				idx.refsByName[text] = append(idx.refsByName[text], n)
 			}
@@ -194,7 +194,7 @@ func (idx *globalNameIndex) indexAllRemaining() {
 		switch n.Kind {
 		case ast.KindIdentifier:
 			if !utils.IsNonReferenceIdentifier(n) {
-				text := n.Text()
+				text := n.AsIdentifier().Text
 				if hasAlreadyScanned {
 					if _, done := alreadyScanned[text]; done {
 						break
@@ -224,6 +224,14 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 		}
 	}
 	if idx.allIndexed || !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
+		return nil
+	}
+	idx.ensureNames([]string{name})
+	return idx.refsByName[name]
+}
+
+func (idx *globalNameIndex) refsForPresentName(name string) []*ast.Node {
+	if idx == nil || name == "" || idx.allIndexed {
 		return nil
 	}
 	idx.ensureNames([]string{name})
@@ -519,19 +527,21 @@ var GlobalObjectNames = [...]string{"global", "globalThis", "self", "window"}
 // SourceMayUseGlobal checks the declared roots that can reach name, including
 // global objects with computed properties that do not spell the name directly.
 func SourceMayUseGlobal(ctx rule.RuleContext, name string) bool {
-	var names [len(GlobalObjectNames) + 1]string
+	var candidates [len(GlobalObjectNames) + 1]string
 	n := 0
-	if ctx.Globals.Access(name).IsDeclared() {
-		names[n] = name
+	if name != "" {
+		candidates[n] = name
 		n++
 	}
 	for _, root := range GlobalObjectNames {
-		if ctx.Globals.Access(root).IsDeclared() {
-			names[n] = root
+		if root != name {
+			candidates[n] = root
 			n++
 		}
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+	return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, candidates[:n], func(candidate string) bool {
+		return ctx.Globals.Access(candidate).IsDeclared()
+	})
 }
 
 // New follows API aliases using existing name and symbol indexes.
@@ -568,36 +578,45 @@ func NewForReplacement(ctx rule.RuleContext) *Tracker {
 	return tracker
 }
 
-// PreloadGlobals indexes declared names in a single AST pass. Large batches
-// such as builtins should not scan the source text once per name.
+// PreloadGlobals indexes requested names in a single AST pass without
+// per-name source text scans or waking lazy globals for absent names.
 func (tracker *Tracker) PreloadGlobals(names ...string) {
 	if tracker == nil || tracker.names == nil || tracker.names.allIndexed || len(names) == 0 {
 		return
 	}
-	var active []string
-	for _, name := range names {
-		if name == "" || !tracker.ctx.Globals.Access(name).IsDeclared() {
-			continue
-		}
-		if tracker.names.refsByName != nil {
-			if _, ok := tracker.names.refsByName[name]; ok {
-				continue
+	tracker.names.ensureNames(names)
+}
+
+func (tracker *Tracker) globalReferenceCandidates(name string) []*ast.Node {
+	if tracker == nil || name == "" {
+		return nil
+	}
+	if idx := tracker.names; idx != nil {
+		if idx.refsByName != nil {
+			if refs, ok := idx.refsByName[name]; ok {
+				if len(refs) == 0 || !tracker.ctx.Globals.Access(name).IsDeclared() {
+					return nil
+				}
+				return refs
 			}
 		}
-		active = append(active, name)
+		if idx.allIndexed {
+			return nil
+		}
 	}
-	if len(active) > 0 {
-		tracker.names.ensureNames(active)
+	if !utils.SourceFileMayHaveIdentifier(tracker.ctx.SourceFile, name) {
+		return nil
 	}
+	if !tracker.ctx.Globals.Access(name).IsDeclared() {
+		return nil
+	}
+	return tracker.names.refsForPresentName(name)
 }
 
 // HasGlobalReferenceCandidates reports whether the file contains any
 // reference-position identifier for declared global name.
 func (tracker *Tracker) HasGlobalReferenceCandidates(name string) bool {
-	if tracker == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
-		return false
-	}
-	return len(tracker.names.refsForName(name)) > 0
+	return len(tracker.globalReferenceCandidates(name)) > 0
 }
 
 // HasGlobalObjectCandidate reports whether any reference-position identifier
@@ -606,10 +625,7 @@ func (tracker *Tracker) HasGlobalReferenceCandidates(name string) bool {
 // via aliasing, destructuring, element access, etc.). Returns false when every
 // occurrence is an unwatched static property access or type-only reference.
 func (tracker *Tracker) HasGlobalObjectCandidate(name string, watchedProperties map[string]bool) bool {
-	if tracker == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
-		return false
-	}
-	for _, ref := range tracker.names.refsForName(name) {
+	for _, ref := range tracker.globalReferenceCandidates(name) {
 		if !isUnwatchedStaticPropertyRead(ref, watchedProperties) {
 			return true
 		}
@@ -688,12 +704,16 @@ func (tracker *Tracker) trackGlobals(globalObject *Trace) {
 // TrackGlobal follows one unmodified configured global. Callers may select
 // their own global-object roots and traversal order.
 func (tracker *Tracker) TrackGlobal(name string, value *Trace) {
-	if value == nil || !tracker.ctx.Globals.Access(name).IsDeclared() {
+	if value == nil {
+		return
+	}
+	refs := tracker.globalReferenceCandidates(name)
+	if len(refs) == 0 {
 		return
 	}
 	var first *ast.Node
 	var rest []*ast.Node
-	for _, reference := range tracker.names.refsForName(name) {
+	for _, reference := range refs {
 		// Deleting a global name can remove the corresponding property.
 		// Keep the reference visible to diagnostic-only walks.
 		if utils.IsWriteReference(reference) || value.Write != nil && isDeleteTarget(reference) {

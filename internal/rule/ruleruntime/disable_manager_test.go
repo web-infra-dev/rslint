@@ -236,15 +236,32 @@ func TestMatchDirective(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// isBlockDisabled — unit tests for the event-replay algorithm
+// isBlockDisabled — unit tests for the binary-search event model
 // ---------------------------------------------------------------------------
+
+type testBlockDirective struct {
+	pos       int
+	isDisable bool
+	rules     []string
+}
+
+func makeTestBlockDisableManager(directives []testBlockDirective) *DisableManager {
+	dm := &DisableManager{
+		lineDisabledRules:     make(map[int][]string),
+		nextLineDisabledRules: make(map[int][]string),
+	}
+	for _, d := range directives {
+		dm.recordBlockDirective(d.pos, d.isDisable, d.rules)
+	}
+	return dm
+}
 
 func TestIsBlockDisabled(t *testing.T) {
 	tests := []struct {
 		name       string
-		directives []blockDirective
+		directives []testBlockDirective
 		ruleName   string
-		line       int
+		pos        int
 		want       bool
 	}{
 		// ---- basic --------------------------------------------------------
@@ -252,330 +269,365 @@ func TestIsBlockDisabled(t *testing.T) {
 			name:       "no directives",
 			directives: nil,
 			ruleName:   "no-console",
-			line:       5,
+			pos:        5,
 			want:       false,
 		},
 		{
 			name: "disable specific rule, no enable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     99,
+			pos:      99,
 			want:     true,
 		},
 		{
 			name: "disable specific rule, other rule unaffected",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-alert",
-			line:     99,
+			pos:      99,
 			want:     false,
 		},
 		{
 			name: "wildcard disable, no enable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
 			},
 			ruleName: "anything",
-			line:     99,
+			pos:      99,
 			want:     true,
 		},
 		{
-			name: "before disable line — not disabled",
-			directives: []blockDirective{
-				{line: 5, isDisable: true, rules: []string{"no-console"}},
+			name: "before disable pos — not disabled",
+			directives: []testBlockDirective{
+				{pos: 5, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     3,
+			pos:      3,
 			want:     false,
 		},
 		{
-			name: "on disable line — disabled",
-			directives: []blockDirective{
-				{line: 5, isDisable: true, rules: []string{"no-console"}},
+			name: "on disable pos — disabled",
+			directives: []testBlockDirective{
+				{pos: 5, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     true,
 		},
 
 		// ---- disable + enable range (core bug fix) ------------------------
 		{
 			name: "inside disable/enable range — disabled",
-			directives: []blockDirective{
-				{line: 1, isDisable: true, rules: []string{"no-console"}},
-				{line: 10, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 1, isDisable: true, rules: []string{"no-console"}},
+				{pos: 10, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     true,
 		},
 		{
 			name: "after enable — not disabled",
-			directives: []blockDirective{
-				{line: 1, isDisable: true, rules: []string{"no-console"}},
-				{line: 10, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 1, isDisable: true, rules: []string{"no-console"}},
+				{pos: 10, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     15,
+			pos:      15,
 			want:     false,
 		},
 		{
-			name: "on enable line — not disabled",
-			directives: []blockDirective{
-				{line: 1, isDisable: true, rules: nil},
-				{line: 5, isDisable: false, rules: nil},
+			name: "on enable pos — not disabled",
+			directives: []testBlockDirective{
+				{pos: 1, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     false,
 		},
 		{
 			name: "wildcard disable/enable — inside range",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 20, isDisable: false, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 20, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     10,
+			pos:      10,
 			want:     true,
 		},
 		{
 			name: "wildcard disable/enable — after range",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 20, isDisable: false, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 20, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     25,
+			pos:      25,
 			want:     false,
 		},
 
 		// ---- multiple ranges ----------------------------------------------
 		{
 			name: "multiple disable/enable ranges — gap between",
-			directives: []blockDirective{
-				{line: 1, isDisable: true, rules: []string{"no-console"}},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
-				{line: 10, isDisable: true, rules: []string{"no-console"}},
-				{line: 15, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 1, isDisable: true, rules: []string{"no-console"}},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
+				{pos: 10, isDisable: true, rules: []string{"no-console"}},
+				{pos: 15, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     7,
+			pos:      7,
 			want:     false, // between ranges
 		},
 		{
 			name: "multiple disable/enable ranges — in second range",
-			directives: []blockDirective{
-				{line: 1, isDisable: true, rules: []string{"no-console"}},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
-				{line: 10, isDisable: true, rules: []string{"no-console"}},
-				{line: 15, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 1, isDisable: true, rules: []string{"no-console"}},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
+				{pos: 10, isDisable: true, rules: []string{"no-console"}},
+				{pos: 15, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     12,
+			pos:      12,
 			want:     true,
 		},
 
 		// ---- wildcard + specific interaction ------------------------------
 		{
 			name: "wildcard disable + specific enable — enabled rule",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     10,
+			pos:      10,
 			want:     false, // specifically re-enabled
 		},
 		{
 			name: "wildcard disable + specific enable — other rules still disabled",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-alert",
-			line:     10,
+			pos:      10,
 			want:     true, // not specifically enabled, wildcard still active
 		},
 		{
 			name: "specific disable + wildcard enable — all re-enabled",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
-				{line: 10, isDisable: false, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
+				{pos: 10, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     15,
+			pos:      15,
 			want:     false,
 		},
 		{
 			name: "wildcard disable + specific enable + specific re-disable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
-				{line: 10, isDisable: true, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
+				{pos: 10, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     7,
-			want:     false, // enabled at line 5
+			pos:      7,
+			want:     false, // enabled at pos 5
 		},
 		{
 			name: "wildcard disable + specific enable + specific re-disable — after re-disable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
-				{line: 10, isDisable: true, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
+				{pos: 10, isDisable: true, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     15,
-			want:     true, // re-disabled at line 10
+			pos:      15,
+			want:     true, // re-disabled at pos 10
 		},
 
 		// ---- wildcard enable resets specific state -------------------------
 		{
 			name: "specific disable + wildcard enable resets specific state",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
-				{line: 5, isDisable: false, rules: nil}, // enable all → resets
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
+				{pos: 5, isDisable: false, rules: nil}, // enable all → resets
 			},
 			ruleName: "no-console",
-			line:     10,
+			pos:      10,
 			want:     false,
 		},
 		{
 			name: "wildcard disable + wildcard enable + query before enable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: nil},
-				{line: 20, isDisable: false, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: nil},
+				{pos: 20, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     0,
-			want:     true, // disable takes effect on its own line
+			pos:      0,
+			want:     true, // disable takes effect at its own pos
 		},
 
 		// ---- multiple rules in one directive ------------------------------
 		{
 			name: "disable multiple rules — match first",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     true,
 		},
 		{
 			name: "disable multiple rules — match second",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
 			},
 			ruleName: "no-debugger",
-			line:     5,
+			pos:      5,
 			want:     true,
 		},
 		{
 			name: "disable multiple rules — no match",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
 			},
 			ruleName: "no-alert",
-			line:     5,
+			pos:      5,
 			want:     false,
 		},
 		{
 			name: "enable one of multiple disabled rules",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     10,
+			pos:      10,
 			want:     false,
 		},
 		{
 			name: "enable one of multiple disabled rules — other still disabled",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-debugger"}},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-debugger",
-			line:     10,
+			pos:      10,
 			want:     true,
 		},
 
 		// ---- edge cases ---------------------------------------------------
 		{
 			name: "enable without preceding disable is no-op",
-			directives: []blockDirective{
-				{line: 0, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     false,
 		},
 		{
 			name: "wildcard enable without preceding disable is no-op",
-			directives: []blockDirective{
-				{line: 0, isDisable: false, rules: nil},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: false, rules: nil},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     false,
 		},
 		{
-			name: "disable and enable on same line — enable wins (processed in order)",
-			directives: []blockDirective{
-				{line: 5, isDisable: true, rules: []string{"no-console"}},
-				{line: 5, isDisable: false, rules: []string{"no-console"}},
+			name: "disable and enable at same pos — enable wins (processed in order)",
+			directives: []testBlockDirective{
+				{pos: 5, isDisable: true, rules: []string{"no-console"}},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     false,
 		},
 		{
-			name:       "query line 0 with no directives",
+			name: "wildcard disable and specific enable at same pos — specific enable wins",
+			directives: []testBlockDirective{
+				{pos: 5, isDisable: true, rules: nil},
+				{pos: 5, isDisable: false, rules: []string{"no-console"}},
+			},
+			ruleName: "no-console",
+			pos:      5,
+			want:     false,
+		},
+		{
+			name: "specific disable and wildcard enable at same pos — wildcard enable wins",
+			directives: []testBlockDirective{
+				{pos: 5, isDisable: true, rules: []string{"no-console"}},
+				{pos: 5, isDisable: false, rules: nil},
+			},
+			ruleName: "no-console",
+			pos:      5,
+			want:     false,
+		},
+		{
+			name:       "query pos 0 with no directives",
 			directives: nil,
 			ruleName:   "no-console",
-			line:       0,
+			pos:        0,
 			want:       false,
+		},
+		{
+			name: "negative pos clamps to 0",
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
+			},
+			ruleName: "no-console",
+			pos:      -1,
+			want:     true,
 		},
 
 		// ---- duplicate disable (idempotent) --------------------------------
 		{
 			name: "duplicate disable is harmless",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
-				{line: 3, isDisable: true, rules: []string{"no-console"}},
-				{line: 10, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
+				{pos: 3, isDisable: true, rules: []string{"no-console"}},
+				{pos: 10, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     5,
+			pos:      5,
 			want:     true,
 		},
 		{
 			name: "duplicate disable — after enable",
-			directives: []blockDirective{
-				{line: 0, isDisable: true, rules: []string{"no-console"}},
-				{line: 3, isDisable: true, rules: []string{"no-console"}},
-				{line: 10, isDisable: false, rules: []string{"no-console"}},
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console"}},
+				{pos: 3, isDisable: true, rules: []string{"no-console"}},
+				{pos: 10, isDisable: false, rules: []string{"no-console"}},
 			},
 			ruleName: "no-console",
-			line:     15,
+			pos:      15,
 			want:     false,
+		},
+		{
+			name: "duplicate rule name within same directive",
+			directives: []testBlockDirective{
+				{pos: 0, isDisable: true, rules: []string{"no-console", "no-console"}},
+				{pos: 10, isDisable: false, rules: []string{"no-console"}},
+			},
+			ruleName: "no-console",
+			pos:      5,
+			want:     true,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dm := &DisableManager{
-				blockDirectives:       tt.directives,
-				lineDisabledRules:     make(map[int][]string),
-				nextLineDisabledRules: make(map[int][]string),
-			}
-			got := dm.isBlockDisabled(tt.ruleName, tt.line, 0)
+			dm := makeTestBlockDisableManager(tt.directives)
+			got := dm.isBlockDisabled(tt.ruleName, tt.pos)
 			if got != tt.want {
-				t.Errorf("isBlockDisabled(%q, %d) = %v, want %v", tt.ruleName, tt.line, got, tt.want)
+				t.Errorf("isBlockDisabled(%q, %d) = %v, want %v", tt.ruleName, tt.pos, got, tt.want)
 			}
 		})
 	}
@@ -648,17 +700,15 @@ func (dm *DisableManager) isLineDisabled(ruleName string, line int) bool {
 // ---------------------------------------------------------------------------
 
 func TestDisableManagerBlockAndLineCombined(t *testing.T) {
-	dm := &DisableManager{
-		blockDirectives: []blockDirective{
-			{line: 0, isDisable: true, rules: []string{"no-console"}},
-			{line: 10, isDisable: false, rules: []string{"no-console"}},
-		},
-		lineDisabledRules: map[int][]string{
-			15: {"no-alert"},
-		},
-		nextLineDisabledRules: map[int][]string{
-			20: {"no-debugger"},
-		},
+	dm := makeTestBlockDisableManager([]testBlockDirective{
+		{pos: 0, isDisable: true, rules: []string{"no-console"}},
+		{pos: 10, isDisable: false, rules: []string{"no-console"}},
+	})
+	dm.lineDisabledRules = map[int][]string{
+		15: {"no-alert"},
+	}
+	dm.nextLineDisabledRules = map[int][]string{
+		20: {"no-debugger"},
 	}
 
 	tests := []struct {
@@ -678,7 +728,7 @@ func TestDisableManagerBlockAndLineCombined(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := dm.isBlockDisabled(tt.ruleName, tt.line, 0)
+			got := dm.isBlockDisabled(tt.ruleName, tt.line)
 			// For line-level checks we call the helper directly
 			if !got {
 				got = dm.isLineDisabled(tt.ruleName, tt.line)
@@ -687,5 +737,119 @@ func TestDisableManagerBlockAndLineCombined(t *testing.T) {
 				t.Errorf("rule %q at line %d: got %v, want %v", tt.ruleName, tt.line, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDisableManagerBytePosBinarySearchMatchesLinearReplayAndUnicodeCRLF(t *testing.T) {
+	// Interleaved wildcard + specific block directives across CRLF lines,
+	// surrogate-pair emoji (😀), accented characters (café), and descriptions.
+	code := strings.Join([]string{
+		"const s0 = '😀 café'; a0();",
+		"/* eslint-disable -- wildcard open */",
+		"const s1 = '😀'; a1(); /* eslint-enable no-console -- carve out */ a2(); /* rslint-disable no-console */ a3();",
+		"/* eslint-enable -- wildcard close */",
+		"a4();",
+		"/* rslint-disable no-console, no-alert -- multi */",
+		"a5();",
+		"/* eslint-enable no-console */",
+		"a6();",
+		"/* eslint-disable no-console */ a7(); /* eslint-enable */ a8();",
+		"/* eslint-disable-next-line no-eval -- line rule */",
+		"a9();",
+		"a10(); // rslint-disable-line no-eval",
+	}, "\r\n")
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/crlf_unicode.js",
+		PathKey:  "/crlf_unicode.js",
+	}, code, core.ScriptKindJS)
+	dm := NewDisableManager(sf, NewCommentStore(sf))
+
+	rules := []string{"no-console", "no-alert", "no-eval", "no-unused-vars"}
+	expectations := []struct {
+		marker string
+		want   map[string]bool
+	}{
+		{"a0()", map[string]bool{"no-console": false, "no-alert": false, "no-eval": false, "no-unused-vars": false}},
+		{"a1()", map[string]bool{"no-console": true, "no-alert": true, "no-eval": true, "no-unused-vars": true}},
+		{"a2()", map[string]bool{"no-console": false, "no-alert": true, "no-eval": true, "no-unused-vars": true}},
+		{"a3()", map[string]bool{"no-console": true, "no-alert": true, "no-eval": true, "no-unused-vars": true}},
+		{"a4()", map[string]bool{"no-console": false, "no-alert": false, "no-eval": false, "no-unused-vars": false}},
+		{"a5()", map[string]bool{"no-console": true, "no-alert": true, "no-eval": false, "no-unused-vars": false}},
+		{"a6()", map[string]bool{"no-console": false, "no-alert": true, "no-eval": false, "no-unused-vars": false}},
+		{"a7()", map[string]bool{"no-console": true, "no-alert": true, "no-eval": false, "no-unused-vars": false}},
+		{"a8()", map[string]bool{"no-console": false, "no-alert": false, "no-eval": false, "no-unused-vars": false}},
+		{"a9()", map[string]bool{"no-console": false, "no-alert": false, "no-eval": true, "no-unused-vars": false}},
+		{"a10()", map[string]bool{"no-console": false, "no-alert": false, "no-eval": true, "no-unused-vars": false}},
+	}
+
+	for _, exp := range expectations {
+		pos := strings.Index(code, exp.marker)
+		if pos < 0 {
+			t.Fatalf("missing marker %q", exp.marker)
+		}
+		for _, r := range rules {
+			if got := dm.IsRuleDisabled(r, pos); got != exp.want[r] {
+				t.Errorf("%s rule %q: got %v, want %v", exp.marker, r, got, exp.want[r])
+			}
+		}
+	}
+
+	// Exhaustive parity against a direct linear replay oracle across 60
+	// overlapping directives and every position boundary.
+	var directives []testBlockDirective
+	for i := range 60 {
+		pos := i * 17
+		switch i % 5 {
+		case 0:
+			directives = append(directives, testBlockDirective{pos: pos, isDisable: true, rules: nil})
+		case 1:
+			directives = append(directives, testBlockDirective{pos: pos, isDisable: false, rules: []string{"r1"}})
+		case 2:
+			directives = append(directives, testBlockDirective{pos: pos, isDisable: true, rules: []string{"r1", "r2"}})
+		case 3:
+			directives = append(directives, testBlockDirective{pos: pos, isDisable: false, rules: nil})
+		case 4:
+			directives = append(directives, testBlockDirective{pos: pos, isDisable: true, rules: []string{"r2", "r3"}})
+		}
+	}
+	linearOracle := func(ruleName string, pos int) bool {
+		if pos < 0 {
+			pos = 0
+		}
+		allDisabled := false
+		ruleDisabled := false
+		hasRule := false
+		for _, d := range directives {
+			if d.pos > pos {
+				break
+			}
+			if len(d.rules) == 0 {
+				allDisabled = d.isDisable
+				hasRule = false
+			} else {
+				for _, r := range d.rules {
+					if r == ruleName {
+						ruleDisabled = d.isDisable
+						hasRule = true
+					}
+				}
+			}
+		}
+		if hasRule {
+			return ruleDisabled
+		}
+		return allDisabled
+	}
+
+	dmOracle := makeTestBlockDisableManager(directives)
+	for _, r := range []string{"r1", "r2", "r3", "r4"} {
+		for pos := -2; pos <= 60*17+5; pos++ {
+			got := dmOracle.isBlockDisabled(r, pos)
+			want := linearOracle(r, pos)
+			if got != want {
+				t.Fatalf("parity mismatch for rule %q at pos %d: got %v, want %v", r, pos, got, want)
+			}
+		}
 	}
 }

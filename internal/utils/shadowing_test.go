@@ -876,3 +876,462 @@ func TestIsNameShadowedBetweenAndIsShadowedSignaturePositions(t *testing.T) {
 		})
 	}
 }
+
+func TestIsShadowedBoundMatchesUnboundAcrossAllDeclarationForms(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		fileName   string
+		scriptKind core.ScriptKind
+		code       string
+		names      []string
+	}{
+		{
+			name:       "var hoisting across blocks, switch, try/catch/finally, loops, with, labeled",
+			fileName:   "/hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+function outer() {
+  use(vBlock, vSwitch, vTry, vCatch, vFinally, vFor, vForIn, vForOf, vWith, vLbl, missing);
+  if (cond) { var vBlock = 1; }
+  switch (x) { case 1: var vSwitch = 1; break; default: use(vSwitch); }
+  try { var vTry = 1; } catch (e) { var vCatch = 1; use(e, vCatch); } finally { var vFinally = 1; }
+  for (var vFor = 0; vFor < 1; vFor++) { use(vFor); }
+  for (var vForIn in obj) { use(vForIn); }
+  for (var vForOf of arr) { use(vForOf); }
+  with (obj) { var vWith = 1; use(vWith); }
+  lbl: var vLbl = 1;
+}
+use(vBlock, topVar);
+{ var topVar = 1; }
+`,
+			names: []string{"vBlock", "vSwitch", "vTry", "vCatch", "vFinally", "vFor", "vForIn", "vForOf", "vWith", "vLbl", "e", "topVar", "missing"},
+		},
+		{
+			name:       "function hoisting in sloppy and strict blocks",
+			fileName:   "/fn_hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+if (cond) function topIfFn() {}
+lbl: function topLblFn() {}
+function f() {
+  if (cond) function fnIf() {}
+  else function fnElse() {}
+  lbl2: function fnLbl() {}
+  { function blockFn() {} use(blockFn); }
+  switch (x) { case 1: if (cond) function caseFn() {} case 2: use(caseFn); }
+  use(fnIf, fnElse, fnLbl, blockFn, topIfFn, topLblFn, missing);
+}
+use(topIfFn, topLblFn, fnIf);
+`,
+			names: []string{"topIfFn", "topLblFn", "fnIf", "fnElse", "fnLbl", "blockFn", "caseFn", "missing"},
+		},
+		{
+			name:       "export default function and class, module vs script exports",
+			fileName:   "/default_fn.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export default function DefaultFn() { return DefaultFn(); }
+export const { a: [destA, { b: destB = 1 }] } = source;
+export var expVar = 1;
+export import ExpImport = NS.Item;
+import DefImp, { orig as NamedImp } from "pkg";
+import * as NsImp from "pkg2";
+import type { TypeImp } from "pkg3";
+import LocalImpEq = NS.Item;
+namespace NS {
+  export const Item = 1;
+  export import InnerExpImp = Other.X;
+  const nsLocal = 2;
+  var nsVar = 3;
+  { use(nsLocal, nsVar, InnerExpImp, DefaultFn, missing); }
+}
+namespace Dotted.Seg {
+  const segInner = 1;
+  use(Dotted, Seg, segInner);
+}
+use(DefaultFn, destA, destB, expVar, ExpImport, DefImp, NamedImp, NsImp, TypeImp, LocalImpEq, NS, Dotted, Seg, missing);
+`,
+			names: []string{
+				"DefaultFn", "destA", "destB", "expVar", "ExpImport", "DefImp",
+				"NamedImp", "NsImp", "TypeImp", "LocalImpEq", "NS", "InnerExpImp",
+				"nsLocal", "nsVar", "Dotted", "Seg", "segInner", "missing",
+			},
+		},
+		{
+			name:       "export default class",
+			fileName:   "/default_class.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export default class DefaultCls {
+  static { var staticVar = 1; const staticConst = 2; use(staticVar, staticConst, DefaultCls); }
+  method(p = DefaultCls) { return DefaultCls; }
+}
+use(DefaultCls, staticVar, staticConst);
+`,
+			names: []string{"DefaultCls", "staticVar", "staticConst", "p", "missing"},
+		},
+		{
+			name:       "type, interface, enum, const enum, ambient declare, declare global",
+			fileName:   "/ts_decls.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+export {};
+type LocalType = number;
+interface LocalIface { x: number; }
+enum RegularEnum { A = RegularEnum.B, B = 1 }
+const enum ConstEnum { X = 1 }
+declare var ambVar: number;
+declare function ambFn(): void;
+declare class ambCls {}
+declare namespace AmbNS { var inAmb: number; }
+declare module "ambient-mod" {
+  export const inMod: number;
+  export default function modDefFn(): void;
+  export import modImp = AmbNS;
+}
+declare global {
+  var globalVar: string;
+}
+function check() {
+  type FnType = string;
+  interface FnIface {}
+  {
+    namespace BlockNS {}
+    use(BlockNS, FnType, FnIface, LocalType, LocalIface, RegularEnum, ConstEnum, ambVar, ambFn, ambCls, AmbNS, global, globalVar, missing);
+  }
+  use(BlockNS, FnType, FnIface);
+}
+use(LocalType, LocalIface, RegularEnum, ConstEnum, ambVar, ambFn, ambCls, AmbNS, global, globalVar, missing);
+`,
+			names: []string{
+				"LocalType", "LocalIface", "RegularEnum", "ConstEnum", "ambVar", "ambFn",
+				"ambCls", "AmbNS", "inAmb", "inMod", "modDefFn", "modImp",
+				"global", "globalVar", "FnType", "FnIface", "BlockNS", "missing",
+			},
+		},
+		{
+			name:       "ambient .d.ts script and module files",
+			fileName:   "/types.d.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+declare var dtsVar: number;
+declare function dtsFn(param: typeof dtsVar): void;
+declare namespace DtsNS {
+  function inside(): void;
+  type T = typeof inside;
+}
+`,
+			names: []string{"dtsVar", "dtsFn", "param", "DtsNS", "inside", "T", "missing"},
+		},
+		{
+			name:       "named function/class expressions, decorators, catch destructuring, for let/const/using",
+			fileName:   "/exprs.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+const f = function NamedFn(param = NamedFn) { return NamedFn; };
+const c = @dec(NamedCls) class NamedCls { m() { return NamedCls; } };
+const c2 = @dec(() => NamedCls2) class NamedCls2 { m() { return NamedCls2; } };
+try { use(errProp, errRest); } catch ({ errProp, ...errRest }) { use(errProp, errRest); }
+for (let loopLet = 0; loopLet < 1; loopLet++) { use(loopLet); }
+for (const loopConst of arr) { use(loopConst); }
+for (using loopUsing of arr) { use(loopUsing); }
+use(NamedFn, NamedCls, NamedCls2, errProp, errRest, loopLet, loopConst, loopUsing);
+`,
+			names: []string{"NamedFn", "param", "NamedCls", "NamedCls2", "errProp", "errRest", "loopLet", "loopConst", "loopUsing", "missing"},
+		},
+		{
+			name:       "CommonJS require inside block and top-level plus JSDoc typedef/import",
+			fileName:   "/cjs.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+/** @typedef {string} JsDocType */
+/** @import { Foo as JsDocImp } from "./foo" */
+const topReq = require("./a");
+function run() {
+  {
+    const blockReq = require("./b");
+    use(blockReq, topReq, JsDocType, JsDocImp, missing);
+  }
+  use(blockReq, topReq, JsDocType, JsDocImp, missing);
+}
+module.exports = { run };
+`,
+			names: []string{"topReq", "blockReq", "JsDocType", "JsDocImp", "module", "exports", "missing"},
+		},
+		{
+			name:       "merged namespaces",
+			fileName:   "/merged_ns.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+namespace M { export const onlyInFirst = 1; use(onlyInFirst, onlyInSecond); }
+namespace M { const onlyInSecond = 2; use(onlyInFirst, onlyInSecond); }
+`,
+			names: []string{"M", "onlyInFirst", "onlyInSecond", "missing"},
+		},
+		{
+			name:       "parse error fallback stays identical to unbound",
+			fileName:   "/broken.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+function f() {
+  const valid = 1;
+  use(valid, missing);
+  if (
+}
+`,
+			names: []string{"valid", "missing", "f"},
+		},
+		{
+			name:       "unbraced function inside non-lexical for/for-in/for-of loops hoists in bound AST",
+			fileName:   "/for_hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+for (var k of [1]) if (k) function topForOf() { return 42; }
+for (var m in obj) if (m) function topForIn() { return 42; }
+for (var i = 0; i < 1; i++) if (i === 0) function topForVar() { return 42; }
+for (; cond;) if (cond) function topForNoInit() { return 42; }
+for (var a of [1]) for (var b of [2]) if (b) function nestedForOf() { return 42; }
+if (cond) lbl: while (cond) do for (var c in obj) if (c) function deepControlFlow() {} while (false);
+for (let lk of [1]) if (lk) function letForOfNoHoist() {}
+for (const ck of [1]) if (ck) function constForOfNoHoist() {}
+for (var bk of [1]) { if (bk) function bracedForOfNoHoist() {} }
+for (var ok of [1]) for (let innerLet of [2]) if (innerLet) function innerLetNoHoist() {}
+
+function insideFn() {
+  for (var fk of [1]) if (fk) function parseInt() { return 42; }
+  for (var fa of [1]) for (var fb of [2]) if (fb) function nestedFnParseInt() { return 42; }
+  for (let flk of [1]) if (flk) function letFnNoHoist() {}
+  switch (x) {
+    case 1:
+      for (var sk of [1]) if (sk) function caseForOfFn() {}
+    case 2:
+      use(caseForOfFn);
+  }
+  return parseInt("10", 2) + nestedFnParseInt() + letFnNoHoist();
+}
+
+use(
+  topForOf, topForIn, topForVar, topForNoInit, nestedForOf, deepControlFlow,
+  letForOfNoHoist, constForOfNoHoist, bracedForOfNoHoist, innerLetNoHoist,
+  parseInt, missing
+);
+`,
+			names: []string{
+				"topForOf", "topForIn", "topForVar", "topForNoInit", "nestedForOf", "deepControlFlow",
+				"letForOfNoHoist", "constForOfNoHoist", "bracedForOfNoHoist", "innerLetNoHoist",
+				"parseInt", "nestedFnParseInt", "letFnNoHoist", "caseForOfFn", "missing",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			unboundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePathFromAbsolute(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+			boundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePathFromAbsolute(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+			binder.BindSourceFile(boundSF)
+
+			if unboundSF.IsBound() {
+				t.Fatal("expected unboundSF.IsBound() == false")
+			}
+			if !boundSF.IsBound() {
+				t.Fatal("expected boundSF.IsBound() == true")
+			}
+
+			var unboundIDs, boundIDs []*ast.Node
+			collect := func(root *ast.Node, out *[]*ast.Node) {
+				var visit func(*ast.Node) bool
+				visit = func(n *ast.Node) bool {
+					if n.Kind == ast.KindIdentifier {
+						*out = append(*out, n)
+					}
+					n.ForEachChild(visit)
+					return false
+				}
+				root.ForEachChild(visit)
+			}
+			collect(unboundSF.AsNode(), &unboundIDs)
+			collect(boundSF.AsNode(), &boundIDs)
+			if len(unboundIDs) != len(boundIDs) || len(boundIDs) == 0 {
+				t.Fatalf("identifier count mismatch: unbound=%d bound=%d", len(unboundIDs), len(boundIDs))
+			}
+
+			for i := range boundIDs {
+				for _, name := range tc.names {
+					want := utils.IsShadowed(unboundIDs[i], name)
+					got := utils.IsShadowed(boundIDs[i], name)
+					if got != want {
+						t.Fatalf("IsShadowed(%q at pos %d, %q): bound=%v, unbound=%v",
+							boundIDs[i].Text(), boundIDs[i].Pos(), name, got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestIsShadowedForLoopHoistedFunctionExplicitAnswers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "top-level for-of var with unbraced if function",
+			code: `for (var k of [1]) if (k) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "function body for-of var with unbraced if function",
+			code: `function run() { for (var k of [1]) if (k) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: true,
+		},
+		{
+			name: "nested unbraced for-of var loops with unbraced if function",
+			code: `function run() { for (var a of [1]) for (var b of [2]) if (b) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: true,
+		},
+		{
+			name: "for-in var with unbraced if function",
+			code: `for (var k in obj) if (k) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "classic for var with unbraced if function",
+			code: `for (var i = 0; i < 1; i++) if (i === 0) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "classic for without initializer and unbraced if function",
+			code: `for (; cond;) if (cond) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "for-of let does NOT hoist function out of loop",
+			code: `function run() { for (let k of [1]) if (k) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: false,
+		},
+		{
+			name: "for-of var with braced body does NOT hoist function out of block",
+			code: `function run() { for (var k of [1]) { if (k) function parseInt() { return 42; } } return parseInt("10", 2); }`,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/for_hoist_case.js",
+				PathKey:  "/for_hoist_case.js",
+			}, tt.code, core.ScriptKindJS)
+			binder.BindSourceFile(sf)
+
+			call := findNodeWithText(t, sf, `parseInt("10", 2)`)
+			callee := call.AsCallExpression().Expression
+			if got := utils.IsShadowed(callee, "parseInt"); got != tt.want {
+				t.Fatalf("IsShadowed(bound) = %v, want %v", got, tt.want)
+			}
+			cache := utils.NewShadowCache(sf)
+			if got := cache.IsShadowed(callee, "parseInt"); got != tt.want {
+				t.Fatalf("ShadowCache.IsShadowed(bound) = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsShadowedCachedForLoopIndexAmortizedOnLargeFile(t *testing.T) {
+	// Build a 1,000-statement bound file with both `for` and `function` present
+	// (so the text pre-check runs the one-time AST index build), plus both
+	// hoisted and non-hoisted unbraced loop functions and repeated calls.
+	var sb strings.Builder
+	sb.WriteString("function helper(x) { return x; }\n")
+	for i := range 1000 {
+		sb.WriteString("var v")
+		sb.WriteString(strings.Repeat("0", 1))
+		sb.WriteByte(byte('a' + i%26))
+		sb.WriteString(" = parseInt(\"10\", 10);\n")
+	}
+	sb.WriteString("function hoistedScope() {\n")
+	sb.WriteString("  for (var k of [1]) if (k) function parseInt() { return 42; }\n")
+	sb.WriteString("  return parseInt(\"10\", 2);\n")
+	sb.WriteString("}\n")
+	sb.WriteString("function letControlScope() {\n")
+	sb.WriteString("  for (let k of [1]) if (k) function parseInt() { return 42; }\n")
+	sb.WriteString("  return parseInt(\"10\", 2);\n")
+	sb.WriteString("}\n")
+
+	code := sb.String()
+	boundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large_amortized.js",
+		PathKey:  "/large_amortized.js",
+	}, code, core.ScriptKindJS)
+	binder.BindSourceFile(boundSF)
+
+	unboundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large_amortized.js",
+		PathKey:  "/large_amortized.js",
+	}, code, core.ScriptKindJS)
+
+	collectParseIntCallees := func(sf *ast.SourceFile) []*ast.Node {
+		var out []*ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if n.Kind == ast.KindCallExpression {
+				expr := n.AsCallExpression().Expression
+				if expr != nil && expr.Kind == ast.KindIdentifier && expr.AsIdentifier().Text == "parseInt" {
+					out = append(out, expr)
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		sf.ForEachChild(visit)
+		return out
+	}
+
+	boundCallees := collectParseIntCallees(boundSF)
+	unboundCallees := collectParseIntCallees(unboundSF)
+	if len(boundCallees) != 1002 || len(unboundCallees) != 1002 {
+		t.Fatalf("callee counts = (%d, %d), want (1002, 1002)", len(boundCallees), len(unboundCallees))
+	}
+
+	// Verify exact parity across all 1,002 calls (1,000 top-level + hoistedScope + letControlScope).
+	for i := range boundCallees {
+		want := i == 1000 // only hoistedScope shadows parseInt
+		if got := utils.IsShadowed(unboundCallees[i], "parseInt"); got != want {
+			t.Fatalf("unbound call %d: IsShadowed = %v, want %v", i, got, want)
+		}
+		if got := utils.IsShadowed(boundCallees[i], "parseInt"); got != want {
+			t.Fatalf("bound call %d: IsShadowed = %v, want %v", i, got, want)
+		}
+	}
+
+	// Repeated lookups on the cached bound file must allocate 0 objects.
+	topCallee := boundCallees[500]
+	hoistedCallee := boundCallees[1000]
+	letCallee := boundCallees[1001]
+	if allocs := testing.AllocsPerRun(200, func() {
+		if utils.IsShadowed(topCallee, "parseInt") {
+			panic("top-level parseInt must not be shadowed")
+		}
+		if !utils.IsShadowed(hoistedCallee, "parseInt") {
+			panic("hoistedScope parseInt must be shadowed")
+		}
+		if utils.IsShadowed(letCallee, "parseInt") {
+			panic("letControlScope parseInt must not be shadowed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("repeated IsShadowed on bound 1,000-statement file allocated %.1f objects/op, want 0", allocs)
+	}
+}

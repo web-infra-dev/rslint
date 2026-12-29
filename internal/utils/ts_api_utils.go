@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
@@ -105,7 +106,10 @@ func IsFalseLiteralType(t *checker.Type) bool {
 // IsTypeFlagSetWithUnion checks type flags, iterating through union constituents.
 // This matches typescript-eslint's isTypeFlagSet which aggregates union constituent flags.
 func IsTypeFlagSetWithUnion(t *checker.Type, flags checker.TypeFlags) bool {
-	for _, part := range UnionTypeParts(t) {
+	if !IsUnionType(t) {
+		return IsTypeFlagSet(t, flags)
+	}
+	for _, part := range t.AsUnionType().Types() {
 		if IsTypeFlagSet(part, flags) {
 			return true
 		}
@@ -116,23 +120,42 @@ func IsTypeFlagSetWithUnion(t *checker.Type, flags checker.TypeFlags) bool {
 // IsNullableType checks if the type includes null, undefined, void, any or unknown.
 // This matches typescript-eslint's isNullableType utility.
 func IsNullableType(t *checker.Type) bool {
-	return Some(UnionTypeParts(t), func(part *checker.Type) bool {
-		return IsTypeFlagSet(part, checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsNull|checker.TypeFlagsUndefined|checker.TypeFlagsVoid)
-	})
+	const nullableFlags = checker.TypeFlagsAny | checker.TypeFlagsUnknown | checker.TypeFlagsNull | checker.TypeFlagsUndefined | checker.TypeFlagsVoid
+	if !IsUnionType(t) {
+		return IsTypeFlagSet(t, nullableFlags)
+	}
+	for _, part := range t.AsUnionType().Types() {
+		if IsTypeFlagSet(part, nullableFlags) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsPossiblyFalsy checks if any union constituent of the type could be falsy.
 func IsPossiblyFalsy(t *checker.Type) bool {
-	return Some(UnionTypeParts(t), func(part *checker.Type) bool {
-		return isConstituentPossiblyFalsy(part)
-	})
+	if !IsUnionType(t) {
+		return t != nil && isConstituentPossiblyFalsy(t)
+	}
+	for _, part := range t.AsUnionType().Types() {
+		if isConstituentPossiblyFalsy(part) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsPossiblyTruthy checks if any union constituent of the type could be truthy.
 func IsPossiblyTruthy(t *checker.Type) bool {
-	return Some(UnionTypeParts(t), func(part *checker.Type) bool {
-		return isConstituentPossiblyTruthy(part)
-	})
+	if !IsUnionType(t) {
+		return t != nil && isConstituentPossiblyTruthy(t)
+	}
+	for _, part := range t.AsUnionType().Types() {
+		if isConstituentPossiblyTruthy(part) {
+			return true
+		}
+	}
+	return false
 }
 
 func GetCallSignatures(typeChecker *checker.Checker, t *checker.Type) []*checker.Signature {
@@ -532,9 +555,10 @@ func isJsxElementOrFragment(node *ast.Node) bool {
 }
 
 // IsNumberLiteralZeroOrNaN checks if a number literal type value is 0 or NaN.
-// tsgo stores number literal values as a named float64 type,
-// so we use ValueToString for reliable string conversion and then parse.
 func IsNumberLiteralZeroOrNaN(val interface{}) bool {
+	if n, ok := val.(jsnum.Number); ok {
+		return n == 0 || n.IsNaN()
+	}
 	s := checker.ValueToString(val)
 	if s == "0" || s == "-0" || s == "NaN" {
 		return true
@@ -544,6 +568,13 @@ func IsNumberLiteralZeroOrNaN(val interface{}) bool {
 		return false
 	}
 	return f == 0 || math.IsNaN(f)
+}
+
+func isBigIntLiteralZero(val interface{}) bool {
+	if bi, ok := val.(jsnum.PseudoBigInt); ok {
+		return len(bi.Base10Value) == 0 || (!bi.Negative && bi.Base10Value == "0")
+	}
+	return checker.ValueToString(val) == "0n"
 }
 
 func isConstituentPossiblyFalsy(t *checker.Type) bool {
@@ -585,7 +616,7 @@ func isConstituentPossiblyFalsy(t *checker.Type) bool {
 		return true
 	}
 	if flags&checker.TypeFlagsBigIntLiteral != 0 {
-		return checker.ValueToString(t.AsLiteralType().Value()) == "0n"
+		return isBigIntLiteralZero(t.AsLiteralType().Value())
 	}
 	if flags&checker.TypeFlagsBigInt != 0 {
 		return true
@@ -641,7 +672,7 @@ func isConstituentPossiblyTruthy(t *checker.Type) bool {
 		return true
 	}
 	if flags&checker.TypeFlagsBigIntLiteral != 0 {
-		return checker.ValueToString(t.AsLiteralType().Value()) != "0n"
+		return !isBigIntLiteralZero(t.AsLiteralType().Value())
 	}
 	if flags&checker.TypeFlagsBigInt != 0 {
 		return true

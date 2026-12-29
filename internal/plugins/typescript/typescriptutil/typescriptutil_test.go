@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -698,6 +700,137 @@ func TestIsUndefinedLiteral(t *testing.T) {
 			}
 			if IsUndefinedLiteral(ctx, nil) {
 				t.Error("IsUndefinedLiteral(nil) = true, want false")
+			}
+		})
+	}
+}
+
+func TestHasLocalTypeOrValueDeclarationBoundMatchesUnbound(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		code    string
+		target  string
+		wantLoc bool
+	}{
+		{
+			name:    "top-level type alias shadows global",
+			code:    `type Number = 0 | 1; type Ref = Number;`,
+			target:  "Number",
+			wantLoc: true,
+		},
+		{
+			name:    "top-level exported interface shadows global",
+			code:    `export interface Function { custom: true } type Ref = Function;`,
+			target:  "Function",
+			wantLoc: true,
+		},
+		{
+			name:    "export default interface shadows global",
+			code:    `export default interface Object { custom: true } type Ref = Object;`,
+			target:  "Object",
+			wantLoc: true,
+		},
+		{
+			name:    "function body direct type alias lives on parent FunctionLike locals",
+			code:    `function run() { type Number = 1; type Ref = Number; }`,
+			target:  "Number",
+			wantLoc: true,
+		},
+		{
+			name:    "function body direct interface lives on parent FunctionLike locals",
+			code:    `function run() { interface String {} type Ref = String; }`,
+			target:  "String",
+			wantLoc: true,
+		},
+		{
+			name:    "class static block direct type alias lives on parent static block locals",
+			code:    `class C { static { type Boolean = 1; type Ref = Boolean; } }`,
+			target:  "Boolean",
+			wantLoc: true,
+		},
+		{
+			name:    "nested block type alias",
+			code:    `function run() { { type Number = 1; type Ref = Number; } }`,
+			target:  "Number",
+			wantLoc: true,
+		},
+		{
+			name:    "namespace exported and local interface",
+			code:    `namespace N { export interface Number {} type Ref = Number; }`,
+			target:  "Number",
+			wantLoc: true,
+		},
+		{
+			name:    "unshadowed global type returns false",
+			code:    `export const x = 1; function run() { { type Other = string; type Ref = Number; } }`,
+			target:  "Number",
+			wantLoc: false,
+		},
+		{
+			name:    "sibling block type alias does not shadow outer reference",
+			code:    `function run() { { type Number = 1; } type Ref = Number; }`,
+			target:  "Number",
+			wantLoc: false,
+		},
+		{
+			name:    "merged namespace second block without type does not shadow",
+			code:    `namespace N { export interface Number {} } namespace N { type Ref = Number; }`,
+			target:  "Number",
+			wantLoc: false,
+		},
+	}
+
+	findTypeRefIdent := func(sf *ast.SourceFile, target string) *ast.Node {
+		var found *ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if found != nil {
+				return true
+			}
+			if n.Kind == ast.KindTypeReference {
+				tn := n.AsTypeReferenceNode().TypeName
+				if tn != nil && tn.Kind == ast.KindIdentifier && tn.AsIdentifier().Text == target {
+					found = tn
+					return true
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		sf.ForEachChild(visit)
+		return found
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			unboundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/type_shadow.ts",
+				PathKey:  "/type_shadow.ts",
+			}, tc.code, core.ScriptKindTS)
+			boundSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/type_shadow.ts",
+				PathKey:  "/type_shadow.ts",
+			}, tc.code, core.ScriptKindTS)
+			binder.BindSourceFile(boundSF)
+
+			unboundIdent := findTypeRefIdent(unboundSF, tc.target)
+			boundIdent := findTypeRefIdent(boundSF, tc.target)
+			if unboundIdent == nil || boundIdent == nil {
+				t.Fatalf("missing TypeReference %q", tc.target)
+			}
+
+			gotUnbound := hasLocalTypeOrValueDeclaration(unboundIdent, tc.target)
+			gotBound := hasLocalTypeOrValueDeclaration(boundIdent, tc.target)
+			if gotUnbound != tc.wantLoc || gotBound != tc.wantLoc {
+				t.Fatalf("hasLocalTypeOrValueDeclaration(%q): unbound=%v bound=%v want=%v",
+					tc.target, gotUnbound, gotBound, tc.wantLoc)
+			}
+			// Verify IsReferenceToGlobalIdentifier without TypeChecker agrees.
+			if got := IsReferenceToGlobalIdentifier(rule.RuleContext{SourceFile: boundSF}, boundIdent); got != !tc.wantLoc {
+				t.Fatalf("IsReferenceToGlobalIdentifier(%q) = %v, want %v", tc.target, got, !tc.wantLoc)
 			}
 		})
 	}
