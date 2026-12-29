@@ -1106,3 +1106,38 @@ func TestParameterPropertiesEditDemandAndSuppression(t *testing.T) {
 		t.Fatalf("line-disabled diagnostics = %d, want 0", len(lineDisabledDiagnostics))
 	}
 }
+
+func TestParameterPropertiesEnterOnlyListeners(t *testing.T) {
+	noCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_ctor.ts",
+		PathKey:  "/no_ctor.ts",
+	}, "class Foo { x: string = ''; }\n", core.ScriptKindTS)
+	for _, opts := range [][]any{
+		nil,
+		{map[string]interface{}{"prefer": "parameter-property"}},
+	} {
+		if listeners := ParameterPropertiesRule.Run(rule.RuleContext{SourceFile: noCtor}, opts); len(listeners) != 0 {
+			t.Fatalf("opts %v on file without constructor registered %d listeners, want 0", opts, len(listeners))
+		}
+	}
+
+	withCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_ctor.ts",
+		PathKey:  "/with_ctor.ts",
+	}, "class Foo { x: string; constructor(x: string) { this.x = x; } }\n", core.ScriptKindTS)
+	for _, opts := range [][]any{
+		nil,
+		{map[string]interface{}{"prefer": "parameter-property"}},
+	} {
+		listeners := ParameterPropertiesRule.Run(rule.RuleContext{SourceFile: withCtor}, opts)
+		if len(listeners) == 0 {
+			t.Fatalf("opts %v returned no listeners", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
+		}
+	}
+}

@@ -41,8 +41,10 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		var stack []classMembers
+		var classes []classMembers
+		var byClass map[*ast.Node]int
 		var sourceItems []sourceItem
 
 		getSourceItems := func() []sourceItem {
@@ -52,27 +54,24 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 			return sourceItems
 		}
 
-		pushClass := func(node *ast.Node) {
-			stack = append(stack, collectPrivateMembers(node))
-		}
-
-		popClass := func(_ *ast.Node) {
-			if len(stack) == 0 {
+		enterClass := func(node *ast.Node) {
+			info := collectPrivateMembers(node)
+			if len(info.order) == 0 {
 				return
 			}
-			current := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if len(current.order) > 0 {
-				reportUnusedMembers(ruleCtx, current, getSourceItems)
+			if byClass == nil {
+				byClass = make(map[*ast.Node]int, 4)
 			}
+			byClass[node] = len(classes)
+			classes = append(classes, info)
 		}
 
 		handlePrivateIdentifier := func(node *ast.Node) {
-			if isPrivateMemberDeclarationName(node) {
+			if len(byClass) == 0 || isPrivateMemberDeclarationName(node) {
 				return
 			}
 
-			member := findTrackedPrivateMember(stack, node)
+			member := findTrackedPrivateMember(classes, byClass, node)
 			if member == nil || member.isUsed {
 				return
 			}
@@ -93,11 +92,29 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 		}
 
 		return rule.RuleListeners{
-			ast.KindClassDeclaration:                      pushClass,
-			rule.ListenerOnExit(ast.KindClassDeclaration): popClass,
-			ast.KindClassExpression:                       pushClass,
-			rule.ListenerOnExit(ast.KindClassExpression):  popClass,
-			ast.KindPrivateIdentifier:                     handlePrivateIdentifier,
+			ast.KindClassDeclaration:  enterClass,
+			ast.KindClassExpression:   enterClass,
+			ast.KindPrivateIdentifier: handlePrivateIdentifier,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(classes) == 0 {
+					return
+				}
+				if len(classes) > 1 {
+					// Preserve exact class-exit (post-order) emission order for nested classes.
+					sort.Slice(classes, func(i, j int) bool {
+						a, b := classes[i].classNode, classes[j].classNode
+						if a.End() != b.End() {
+							return a.End() < b.End()
+						}
+						return a.Pos() > b.Pos()
+					})
+				}
+				for i := range classes {
+					reportUnusedMembers(ruleCtx, classes[i], getSourceItems)
+				}
+				classes = nil
+				byClass = nil
+			},
 		}
 	},
 }
@@ -152,25 +169,21 @@ func isPrivateMemberDeclarationName(node *ast.Node) bool {
 	}
 }
 
-func findTrackedPrivateMember(stack []classMembers, node *ast.Node) *privateMember {
-	if len(stack) == 0 {
-		return nil
-	}
+func findTrackedPrivateMember(classes []classMembers, byClass map[*ast.Node]int, node *ast.Node) *privateMember {
 	name := node.AsPrivateIdentifier().Text
-	stackIdx := len(stack) - 1
-	for child, parent := node, node.Parent; parent != nil && stackIdx >= 0; child, parent = parent, parent.Parent {
-		if parent != stack[stackIdx].classNode {
+	for child, parent := node, node.Parent; parent != nil; child, parent = parent, parent.Parent {
+		if parent.Kind != ast.KindClassDeclaration && parent.Kind != ast.KindClassExpression {
 			continue
 		}
-		classInfo := &stack[stackIdx]
-		stackIdx--
 		// Private members are scoped to the class body (ClassElement children),
 		// not to decorators, type parameters, or heritage clauses (`extends`).
 		if !ast.IsClassElement(child) {
 			continue
 		}
-		if member, ok := classInfo.members[name]; ok {
-			return member
+		if idx, ok := byClass[parent]; ok {
+			if member, exists := classes[idx].members[name]; exists {
+				return member
+			}
 		}
 	}
 	return nil
@@ -305,11 +318,15 @@ func leadingCommentsForMember(sourceFile *ast.SourceFile, member sourceItem, ite
 	}
 
 	commentsBefore := make([]sourceItem, 0)
-	for _, item := range items {
-		if !item.isComment {
-			continue
+	startIdx := sort.Search(len(items), func(i int) bool {
+		return items[i].start >= startAfter
+	})
+	for i := startIdx; i < len(items); i++ {
+		item := items[i]
+		if item.start >= member.start {
+			break
 		}
-		if item.start >= startAfter && item.end <= member.start {
+		if item.isComment && item.end <= member.start {
 			commentsBefore = append(commentsBefore, item)
 		}
 	}
@@ -340,11 +357,15 @@ func trailingCommentsForMember(sourceFile *ast.SourceFile, member sourceItem, it
 	}
 
 	trailingComments := make([]sourceItem, 0)
-	for _, item := range items {
-		if !item.isComment {
-			continue
+	startIdx := sort.Search(len(items), func(i int) bool {
+		return items[i].start >= member.end
+	})
+	for i := startIdx; i < len(items); i++ {
+		item := items[i]
+		if item.start >= endBefore {
+			break
 		}
-		if item.start >= member.end && item.end <= endBefore && itemStartLine(sourceFile, item) == itemEndLine(sourceFile, member) {
+		if item.isComment && item.end <= endBefore && itemStartLine(sourceFile, item) == itemEndLine(sourceFile, member) {
 			trailingComments = append(trailingComments, item)
 		}
 	}
@@ -474,23 +495,25 @@ func collectSourceItems(sourceFile *ast.SourceFile, sourceComments []*ast.Commen
 }
 
 func itemBefore(items []sourceItem, pos int, includeComments bool) (sourceItem, bool) {
-	var previous sourceItem
-	found := false
-	for _, item := range items {
-		if item.start >= pos {
-			break
-		}
+	idx := sort.Search(len(items), func(i int) bool {
+		return items[i].start >= pos
+	})
+	for i := idx - 1; i >= 0; i-- {
+		item := items[i]
 		if item.end <= pos && (includeComments || !item.isComment) {
-			previous = item
-			found = true
+			return item, true
 		}
 	}
-	return previous, found
+	return sourceItem{}, false
 }
 
 func itemAfter(items []sourceItem, pos int, includeComments bool) (sourceItem, bool) {
-	for _, item := range items {
-		if item.start >= pos && (includeComments || !item.isComment) {
+	idx := sort.Search(len(items), func(i int) bool {
+		return items[i].start >= pos
+	})
+	for i := idx; i < len(items); i++ {
+		item := items[i]
+		if includeComments || !item.isComment {
 			return item, true
 		}
 	}

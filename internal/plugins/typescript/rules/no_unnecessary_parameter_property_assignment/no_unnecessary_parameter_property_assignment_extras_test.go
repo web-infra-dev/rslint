@@ -25,7 +25,11 @@ package no_unnecessary_parameter_property_assignment
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -995,4 +999,32 @@ class Outer {
 
 		},
 	)
+}
+
+func TestNoUnnecessaryParameterPropertyAssignmentEnterOnlyListeners(t *testing.T) {
+	noCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_ctor.ts",
+		PathKey:  "/no_ctor.ts",
+	}, "class Foo { x = 1; }\n", core.ScriptKindTS)
+	if listeners := NoUnnecessaryParameterPropertyAssignmentRule.Run(rule.RuleContext{SourceFile: noCtor}, nil); len(listeners) != 0 {
+		t.Fatalf("file without constructor registered %d listeners, want 0", len(listeners))
+	}
+
+	withCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_ctor.ts",
+		PathKey:  "/with_ctor.ts",
+	}, "class Foo { constructor(public x: number) { this.x = x; } }\n", core.ScriptKindTS)
+	listeners := NoUnnecessaryParameterPropertyAssignmentRule.Run(rule.RuleContext{SourceFile: withCtor}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected class listeners")
+	}
+	if _, hasBin := listeners[ast.KindBinaryExpression]; hasBin {
+		t.Fatal("unexpectedly registered KindBinaryExpression listener")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

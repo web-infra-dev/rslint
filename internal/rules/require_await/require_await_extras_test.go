@@ -3,7 +3,11 @@ package require_await
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -34,6 +38,7 @@ func TestRequireAwaitExtras(t *testing.T) {
 			{Code: `async function outer() { class C { async [await key()]() { await work(); } } }`},
 			{Code: `async function outer() { const obj = { [await key()]() {} }; }`},
 			{Code: `async function outer() { class C { [await key()] = value; } }`},
+			{Code: `async function outer() { class C { @dec(await key()) method() {} } }`},
 
 			// ---- Dimension 4: for-await and await-using branch lock-ins ----
 			// Locks in upstream ForOfStatement arm: only awaited for-of marks the function.
@@ -309,4 +314,29 @@ func TestRequireAwaitExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestRequireAwaitEnterOnlyListeners(t *testing.T) {
+	noAsync := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "function f() { return 1; }\n", core.ScriptKindTS)
+	if listeners := RequireAwaitRule.Run(rule.RuleContext{SourceFile: noAsync}, nil); len(listeners) != 0 {
+		t.Fatalf("file without 'async' registered %d listeners, want 0", len(listeners))
+	}
+
+	withAsync := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/async.ts",
+		PathKey:  "/async.ts",
+	}, "async function f() { return 1; }\n", core.ScriptKindTS)
+	listeners := RequireAwaitRule.Run(rule.RuleContext{SourceFile: withAsync}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected async listeners")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

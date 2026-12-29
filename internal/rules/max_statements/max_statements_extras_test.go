@@ -3,7 +3,11 @@ package max_statements
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -418,4 +422,26 @@ function foo() {
 			},
 		},
 	)
+}
+
+func TestMaxStatementsEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/max_stmts.ts",
+		PathKey:  "/max_stmts.ts",
+	}, "function f() { a(); b(); }\n", core.ScriptKindTS)
+	for _, opts := range [][]any{
+		nil,
+		{1, map[string]interface{}{"ignoreTopLevelFunctions": true}},
+	} {
+		listeners := MaxStatementsRule.Run(rule.RuleContext{SourceFile: sf}, opts)
+		if len(listeners) == 0 {
+			t.Fatalf("opts %v returned no listeners", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
+		}
+	}
 }

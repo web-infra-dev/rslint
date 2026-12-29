@@ -449,8 +449,8 @@ func TestObjectShorthandLexicalScope(t *testing.T) {
 				},
 				Options: opts,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "expectedMethodShorthand", Line: 1, Column: 33},
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 10},
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 33},
 				},
 			},
 			// this in sibling arrow at the same scope — each arrow evaluated

@@ -4,7 +4,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1246,4 +1250,21 @@ func TestMaxNestedCallbacks(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestMaxNestedCallbacksEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/callbacks.ts",
+		PathKey:  "/callbacks.ts",
+	}, "foo(() => { bar(() => {}); });\n", core.ScriptKindTS)
+	listeners := MaxNestedCallbacksRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	if len(listeners) != 2 {
+		t.Fatalf("listeners = %d, want 2", len(listeners))
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

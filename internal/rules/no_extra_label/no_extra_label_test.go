@@ -3,7 +3,11 @@ package no_extra_label
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -625,4 +629,29 @@ func TestNoExtraLabelRule(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoExtraLabelEnterOnlyListeners(t *testing.T) {
+	noJump := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "A: while (true) { x(); }\n", core.ScriptKindTS)
+	if listeners := NoExtraLabelRule.Run(rule.RuleContext{SourceFile: noJump}, nil); len(listeners) != 0 {
+		t.Fatalf("file without break/continue registered %d listeners, want 0", len(listeners))
+	}
+
+	withBreak := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/label.ts",
+		PathKey:  "/label.ts",
+	}, "A: while (true) { break A; }\n", core.ScriptKindTS)
+	listeners := NoExtraLabelRule.Run(rule.RuleContext{SourceFile: withBreak}, nil)
+	if len(listeners) != 2 {
+		t.Fatalf("listeners = %d, want 2", len(listeners))
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

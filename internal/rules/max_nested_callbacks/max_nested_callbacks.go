@@ -20,13 +20,12 @@ var MaxNestedCallbacksRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
-		// `callbackStack` mirrors ESLint v10's stack of FunctionExpression /
-		// ArrowFunctionExpression nodes that sit as direct arguments of a
-		// CallExpression (or a NewExpression when `checkConstructorCallCallbacks`
-		// is enabled), excluding callee expressions. Non-callbacks return early
-		// without pushing or reporting, and `pop` only removes a node that was
-		// pushed.
-		var callbackStack []*ast.Node
+		// `depths` maps each callback FunctionExpression / ArrowFunction that
+		// sits as a direct argument of a CallExpression (or a NewExpression
+		// when `checkConstructorCallCallbacks` is enabled) to its nesting
+		// depth. Pre-order traversal guarantees enclosing callbacks are
+		// recorded before any nested callbacks inside them.
+		var depths map[*ast.Node]int
 
 		check := func(node *ast.Node) {
 			// tsgo preserves ParenthesizedExpression nodes that ESTree
@@ -36,22 +35,28 @@ var MaxNestedCallbacksRule = rule.Rule{
 			if !isCallbackParent(parent, node, opts.checkConstructorCallCallbacks) {
 				return
 			}
-			callbackStack = append(callbackStack, node)
-			if len(callbackStack) > opts.threshold {
-				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(len(callbackStack), opts.threshold))
+			depth := 1
+			if depths != nil {
+				for cur := parent; cur != nil; cur = cur.Parent {
+					if cur.Kind == ast.KindFunctionExpression || cur.Kind == ast.KindArrowFunction {
+						if parentDepth, ok := depths[cur]; ok {
+							depth = parentDepth + 1
+							break
+						}
+					}
+				}
+			} else {
+				depths = make(map[*ast.Node]int, 4)
 			}
-		}
-		pop := func(node *ast.Node) {
-			if len(callbackStack) > 0 && callbackStack[len(callbackStack)-1] == node {
-				callbackStack = callbackStack[:len(callbackStack)-1]
+			depths[node] = depth
+			if depth > opts.threshold {
+				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(depth, opts.threshold))
 			}
 		}
 
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      check,
-			rule.ListenerOnExit(ast.KindFunctionExpression): pop,
-			ast.KindArrowFunction:                           check,
-			rule.ListenerOnExit(ast.KindArrowFunction):      pop,
+			ast.KindFunctionExpression: check,
+			ast.KindArrowFunction:      check,
 		}
 	},
 }

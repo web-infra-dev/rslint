@@ -2,6 +2,7 @@ package explicit_function_return_type
 
 import (
 	_ "embed"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/typescriptutil"
@@ -77,12 +78,6 @@ func parseOptions(rawOpts []any) options {
 	return opts
 }
 
-type functionInfo struct {
-	needsReturnType      bool
-	hasReturn            bool
-	returnsOnlyFunctions bool
-}
-
 var ExplicitFunctionReturnTypeRule = rule.CreateRule(rule.Rule{
 	Name:   "explicit-function-return-type",
 	Schema: rule.NewSchema(schemaJSON),
@@ -98,27 +93,8 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			return parseOptions(rawOptions)
 		})
 	}
-	var functionStack []functionInfo
-
-	enterFunction := func(node *ast.Node) {
-		functionStack = append(functionStack, functionInfo{
-			needsReturnType: node.Body() != nil &&
-				utils.ESTreeType(node) == nil &&
-				node.Kind != ast.KindConstructor &&
-				node.Kind != ast.KindSetAccessor,
-			returnsOnlyFunctions: true,
-		})
-	}
-
-	popFunctionInfo := func() (functionInfo, bool) {
-		if len(functionStack) == 0 {
-			return functionInfo{}, false
-		}
-		last := len(functionStack) - 1
-		info := functionStack[last]
-		functionStack = functionStack[:last]
-		return info, true
-	}
+	isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
+	var pending []*ast.Node
 
 	report := func(node *ast.Node) {
 		loc := utils.GetFunctionHeadLoc(ctx.SourceFile, node)
@@ -126,16 +102,6 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			Id:          "missingReturnType",
 			Description: "Missing return type on function.",
 		})
-	}
-
-	// checkFunctionReturnType checks whether the function needs a return type,
-	// including the allowHigherOrderFunctions exemption.
-	// Returns true if the function is valid (no error should be reported).
-	checkFunctionReturnType := func(node *ast.Node, info functionInfo) bool {
-		if !info.needsReturnType {
-			return true
-		}
-		return opts.allowHigherOrderFunctions && doesImmediatelyReturnFunctionExpression(node, info)
 	}
 
 	isAllowedFunction := func(node *ast.Node) bool {
@@ -151,10 +117,16 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		return isNameAllowed(node, opts.allowedNames)
 	}
 
-	// exitFunctionExpression handles ArrowFunction and FunctionExpression exit
-	exitFunctionExpression := func(node *ast.Node) {
-		info, ok := popFunctionInfo()
-		if !ok {
+	recordIfMissing := func(node *ast.Node) {
+		if opts.allowHigherOrderFunctions && doesImmediatelyReturnFunctionExpression(node, isJSFile) {
+			return
+		}
+		pending = append(pending, node)
+	}
+
+	// checkFunctionExpression handles ArrowFunction and FunctionExpression
+	checkFunctionExpression := func(node *ast.Node) {
+		if node.Body() == nil || utils.ESTreeType(node) != nil {
 			return
 		}
 
@@ -183,32 +155,23 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			return
 		}
 
-		if !checkFunctionReturnType(node, info) {
-			report(node)
-		}
+		recordIfMissing(node)
 	}
 
-	// exitFunctionDeclaration handles FunctionDeclaration exit
-	exitFunctionDeclaration := func(node *ast.Node) {
-		info, ok := popFunctionInfo()
-		if !ok {
+	// checkFunctionDeclaration handles FunctionDeclaration
+	checkFunctionDeclaration := func(node *ast.Node) {
+		if node.Body() == nil || utils.ESTreeType(node) != nil {
 			return
 		}
 		if isAllowedFunction(node) {
 			return
 		}
-		if opts.allowTypedFunctionExpressions && utils.ESTreeType(node) != nil {
-			return
-		}
-		if !checkFunctionReturnType(node, info) {
-			report(node)
-		}
+		recordIfMissing(node)
 	}
 
-	// exitMethodOrAccessor handles MethodDeclaration and GetAccessor exit
-	exitMethodOrAccessor := func(node *ast.Node) {
-		info, ok := popFunctionInfo()
-		if !ok {
+	// checkMethodOrAccessor handles MethodDeclaration and GetAccessor
+	checkMethodOrAccessor := func(node *ast.Node) {
+		if node.Body() == nil || utils.ESTreeType(node) != nil {
 			return
 		}
 		if isAllowedFunction(node) {
@@ -216,7 +179,7 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		}
 
 		// In ESLint, object methods/getters are Property > FunctionExpression, so they go
-		// through exitFunctionExpression. In tsgo they are MethodDeclaration/GetAccessor
+		// through checkFunctionExpression. In tsgo they are MethodDeclaration/GetAccessor
 		// directly inside ObjectLiteralExpression. Apply the same expression-path checks.
 		if node.Parent != nil && node.Parent.Kind == ast.KindObjectLiteralExpression {
 			if opts.allowTypedFunctionExpressions &&
@@ -225,65 +188,86 @@ func run(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 			}
 		}
 
-		if !checkFunctionReturnType(node, info) {
-			report(node)
-		}
+		recordIfMissing(node)
 	}
 
-	// Constructors and setters never need return types — just pop the stack.
-	exitConstructorOrSetter := func(_ *ast.Node) {
-		popFunctionInfo()
-	}
-
-	listeners := rule.RuleListeners{
-		// Enter listeners - push to stack
-		ast.KindFunctionDeclaration: enterFunction,
-		ast.KindFunctionExpression:  enterFunction,
-		ast.KindArrowFunction:       enterFunction,
-		ast.KindMethodDeclaration:   enterFunction,
-		ast.KindGetAccessor:         enterFunction,
-		ast.KindConstructor:         enterFunction,
-		ast.KindSetAccessor:         enterFunction,
-
-		// Exit listeners
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunctionDeclaration,
-		rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunctionExpression,
-		rule.ListenerOnExit(ast.KindArrowFunction):       exitFunctionExpression,
-		rule.ListenerOnExit(ast.KindMethodDeclaration):   exitMethodOrAccessor,
-		rule.ListenerOnExit(ast.KindGetAccessor):         exitMethodOrAccessor,
-		rule.ListenerOnExit(ast.KindConstructor):         exitConstructorOrSetter,
-		rule.ListenerOnExit(ast.KindSetAccessor):         exitConstructorOrSetter,
-	}
-
-	if opts.allowHigherOrderFunctions {
-		listeners[ast.KindReturnStatement] = func(node *ast.Node) {
-			if len(functionStack) == 0 {
+	return rule.RuleListeners{
+		ast.KindFunctionDeclaration: checkFunctionDeclaration,
+		ast.KindFunctionExpression:  checkFunctionExpression,
+		ast.KindArrowFunction:       checkFunctionExpression,
+		ast.KindMethodDeclaration:   checkMethodOrAccessor,
+		ast.KindGetAccessor:         checkMethodOrAccessor,
+		rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+			if len(pending) == 0 {
 				return
 			}
-			info := &functionStack[len(functionStack)-1]
-			if !info.needsReturnType {
-				return
+			if len(pending) > 1 {
+				// Preserve exact post-order (exit-listener) emission order for nested functions.
+				sort.Slice(pending, func(i, j int) bool {
+					a, b := pending[i], pending[j]
+					if a.End() != b.End() {
+						return a.End() < b.End()
+					}
+					return a.Pos() > b.Pos()
+				})
 			}
-			info.hasReturn = true
-			if info.returnsOnlyFunctions {
-				argument := node.Expression()
-				info.returnsOnlyFunctions = argument != nil &&
-					typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(argument))
+			for _, node := range pending {
+				report(node)
 			}
-		}
+			pending = nil
+		},
 	}
-
-	return listeners
 }
 
-func doesImmediatelyReturnFunctionExpression(node *ast.Node, info functionInfo) bool {
-	if node.Kind == ast.KindArrowFunction {
-		body := node.AsArrowFunction().Body
-		if body != nil && body.Kind != ast.KindBlock {
-			return typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(body))
+func bodyReturnsOnlyFunctions(body *ast.Node, isJSFile bool) bool {
+	hasReturn := false
+	returnsNonFunction := false
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if returnsNonFunction || node == nil || utils.IsJSDocSyntaxNode(node) {
+			return returnsNonFunction
 		}
+		if isJSFile {
+			switch node.Kind {
+			case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+				if expr := utils.JSDocTypeCastExpression(node); expr != nil {
+					return visit(expr)
+				}
+			}
+		}
+		switch node.Kind {
+		case ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindArrowFunction,
+			ast.KindMethodDeclaration,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor,
+			ast.KindConstructor:
+			return false
+		case ast.KindReturnStatement:
+			hasReturn = true
+			argument := node.Expression()
+			if argument == nil || !typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(argument)) {
+				returnsNonFunction = true
+				return true
+			}
+			return false
+		}
+		return node.ForEachChild(visit)
 	}
-	return info.hasReturn && info.returnsOnlyFunctions
+	body.ForEachChild(visit)
+	return hasReturn && !returnsNonFunction
+}
+
+func doesImmediatelyReturnFunctionExpression(node *ast.Node, isJSFile bool) bool {
+	body := node.Body()
+	if body == nil {
+		return false
+	}
+	if node.Kind == ast.KindArrowFunction && body.Kind != ast.KindBlock {
+		return typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(body))
+	}
+	return bodyReturnsOnlyFunctions(body, isJSFile)
 }
 
 // isIIFE checks if a function node is the callee of an immediately invoked call expression.

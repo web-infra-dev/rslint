@@ -578,3 +578,28 @@ func TestNoUnusedPrivateClassMembersEditDemand(t *testing.T) {
 		}
 	}
 }
+
+func TestNoUnusedPrivateClassMembersEnterOnlyListeners(t *testing.T) {
+	noHash := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "class A { x = 1; }\n", core.ScriptKindTS)
+	if listeners := NoUnusedPrivateClassMembersRule.Run(rule.RuleContext{SourceFile: noHash}, nil); len(listeners) != 0 {
+		t.Fatalf("file without '#' registered %d listeners, want 0", len(listeners))
+	}
+
+	withPrivate := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/priv.ts",
+		PathKey:  "/priv.ts",
+	}, "class A { #x = 1; }\n", core.ScriptKindTS)
+	listeners := NoUnusedPrivateClassMembersRule.Run(rule.RuleContext{SourceFile: withPrivate}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected private-member listeners")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
+}

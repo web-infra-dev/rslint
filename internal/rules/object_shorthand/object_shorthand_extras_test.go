@@ -3,7 +3,11 @@ package object_shorthand
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -168,4 +172,35 @@ func TestObjectShorthandExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestObjectShorthandEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/object_shorthand.ts",
+		PathKey:  "/object_shorthand.ts",
+	}, `function outer() { return { foo: () => { return arguments; }, a: a, b() {} }; }`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sf}
+
+	optionSets := [][]any{
+		nil,
+		{"always"},
+		{"always", map[string]any{"avoidExplicitReturnArrows": true}},
+		{"methods", map[string]any{"avoidExplicitReturnArrows": true, "avoidQuotes": true}},
+		{"properties"},
+		{"never"},
+		{"consistent"},
+		{"consistent-as-needed"},
+	}
+	for _, opts := range optionSets {
+		listeners := ObjectShorthandRule.Run(ctx, opts)
+		if _, hasIdent := listeners[ast.KindIdentifier]; hasIdent {
+			t.Fatalf("opts %v unexpectedly registered KindIdentifier", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
+		}
+	}
 }

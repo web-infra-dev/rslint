@@ -3,7 +3,11 @@ package no_extra_bind
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -377,4 +381,29 @@ func TestNoExtraBindRule(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoExtraBindEnterOnlyListeners(t *testing.T) {
+	noBind := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const f = function() { return 1; };\n", core.ScriptKindTS)
+	if listeners := NoExtraBindRule.Run(rule.RuleContext{SourceFile: noBind}, nil); len(listeners) != 0 {
+		t.Fatalf("file without 'bind' registered %d listeners, want 0", len(listeners))
+	}
+
+	withBind := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/bind.ts",
+		PathKey:  "/bind.ts",
+	}, "const f = (function() { return 1; }).bind(this);\n", core.ScriptKindTS)
+	listeners := NoExtraBindRule.Run(rule.RuleContext{SourceFile: withBind}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected bind listeners")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

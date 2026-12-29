@@ -654,17 +654,35 @@ func hasMode(opts typeOpts, mode string) bool {
 	return opts.initialized == mode || opts.uninitialized == mode
 }
 
-func currentScope(key string, funcStack []funcScope, blockStack []blockScope) *funcScope {
-	if key == "var" {
-		if len(funcStack) == 0 {
-			return nil
+func findEnclosingVarScopeNode(node *ast.Node) *ast.Node {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindArrowFunction,
+			ast.KindMethodDeclaration,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor,
+			ast.KindConstructor,
+			ast.KindClassStaticBlockDeclaration:
+			return cur
 		}
-		return &funcStack[len(funcStack)-1]
 	}
-	if len(blockStack) == 0 {
-		return nil
+	return nil
+}
+
+func findEnclosingBlockScopeNode(node *ast.Node) *ast.Node {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		switch cur.Kind {
+		case ast.KindBlock,
+			ast.KindForStatement,
+			ast.KindForInStatement,
+			ast.KindForOfStatement,
+			ast.KindSwitchStatement:
+			return cur
+		}
 	}
-	return blockStack[len(blockStack)-1].get(key)
+	return nil
 }
 
 var OneVarRule = rule.Rule{
@@ -672,19 +690,46 @@ var OneVarRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		needsVarScope := hasMode(opts.var_, modeAlways)
-		needsBlockScope := hasMode(opts.let_, modeAlways) ||
-			hasMode(opts.const_, modeAlways) ||
-			hasMode(opts.using_, modeAlways) ||
-			hasMode(opts.awaitUsing, modeAlways)
 
-		var funcStack []funcScope
-		if needsVarScope {
-			funcStack = []funcScope{{}}
-		}
-		var blockStack []blockScope
-		if needsBlockScope {
-			blockStack = []blockScope{{}}
+		// Per-scope tracking maps are lazily populated only when `"always"`
+		// declarations are encountered. TypeScript `namespace N { ... }` and
+		// `declare module 'x' { ... }` use KindModuleBlock, which is
+		// intentionally omitted from both scope walks to match ESLint's
+		// one-var behavior (declarations inside share the enclosing scope).
+		var rootVarScope funcScope
+		var varScopes map[*ast.Node]*funcScope
+		var rootBlockScope blockScope
+		var blockScopes map[*ast.Node]*blockScope
+
+		getScope := func(node *ast.Node, key string) *funcScope {
+			if key == "var" {
+				owner := findEnclosingVarScopeNode(node)
+				if owner == nil {
+					return &rootVarScope
+				}
+				if varScopes == nil {
+					varScopes = make(map[*ast.Node]*funcScope, 8)
+				}
+				s := varScopes[owner]
+				if s == nil {
+					s = &funcScope{}
+					varScopes[owner] = s
+				}
+				return s
+			}
+			owner := findEnclosingBlockScopeNode(node)
+			if owner == nil {
+				return rootBlockScope.get(key)
+			}
+			if blockScopes == nil {
+				blockScopes = make(map[*ast.Node]*blockScope, 8)
+			}
+			b := blockScopes[owner]
+			if b == nil {
+				b = &blockScope{}
+				blockScopes[owner] = b
+			}
+			return b.get(key)
 		}
 
 		checkDeclList := func(node *ast.Node) {
@@ -786,7 +831,7 @@ var OneVarRule = rule.Rule{
 
 			// 3. always: scope already saw a same-kind statement.
 			if usesAlways {
-				scope := currentScope(key, funcStack, blockStack)
+				scope := getScope(node, key)
 				if scope != nil && !hasOnlyOneStatement(scope, typeOpts, stats, opts.separateRequires) {
 					view := viewCache.get()
 					reportRange := view.reportRange()
@@ -836,84 +881,8 @@ var OneVarRule = rule.Rule{
 			}
 		}
 
-		// "never" and "consecutive" are statement-local and do not need any
-		// function or block boundary bookkeeping.
-		if !needsVarScope && !needsBlockScope {
-			return rule.RuleListeners{
-				ast.KindVariableDeclarationList: checkDeclList,
-			}
+		return rule.RuleListeners{
+			ast.KindVariableDeclarationList: checkDeclList,
 		}
-
-		listenerCount := 1
-		if needsVarScope {
-			listenerCount += 16
-		}
-		if needsBlockScope {
-			listenerCount += 10
-		}
-		listeners := make(rule.RuleListeners, listenerCount)
-		listeners[ast.KindVariableDeclarationList] = checkDeclList
-
-		if needsVarScope {
-			// Every function body that can contain declarations is visited as a
-			// KindBlock below. Concise arrow bodies cannot contain declarations,
-			// so function boundaries only need to maintain the var scope.
-			startFunction := func(*ast.Node) {
-				funcStack = append(funcStack, funcScope{})
-			}
-			endFunction := func(*ast.Node) {
-				if len(funcStack) > 0 {
-					funcStack = funcStack[:len(funcStack)-1]
-				}
-			}
-
-			listeners[ast.KindFunctionDeclaration] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindFunctionDeclaration)] = endFunction
-			listeners[ast.KindFunctionExpression] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = endFunction
-			listeners[ast.KindArrowFunction] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindArrowFunction)] = endFunction
-			listeners[ast.KindMethodDeclaration] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindMethodDeclaration)] = endFunction
-			listeners[ast.KindGetAccessor] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindGetAccessor)] = endFunction
-			listeners[ast.KindSetAccessor] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindSetAccessor)] = endFunction
-			listeners[ast.KindConstructor] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindConstructor)] = endFunction
-			listeners[ast.KindClassStaticBlockDeclaration] = startFunction
-			listeners[rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration)] = endFunction
-		}
-
-		if needsBlockScope {
-			startBlock := func(*ast.Node) {
-				blockStack = append(blockStack, blockScope{})
-			}
-			endBlock := func(*ast.Node) {
-				if len(blockStack) > 0 {
-					blockStack = blockStack[:len(blockStack)-1]
-				}
-			}
-
-			listeners[ast.KindBlock] = startBlock
-			listeners[rule.ListenerOnExit(ast.KindBlock)] = endBlock
-			listeners[ast.KindForStatement] = startBlock
-			listeners[rule.ListenerOnExit(ast.KindForStatement)] = endBlock
-			listeners[ast.KindForInStatement] = startBlock
-			listeners[rule.ListenerOnExit(ast.KindForInStatement)] = endBlock
-			listeners[ast.KindForOfStatement] = startBlock
-			listeners[rule.ListenerOnExit(ast.KindForOfStatement)] = endBlock
-			listeners[ast.KindSwitchStatement] = startBlock
-			listeners[rule.ListenerOnExit(ast.KindSwitchStatement)] = endBlock
-		}
-
-		// NOTE: TypeScript `namespace N { ... }` and `declare module 'x' { ... }`
-		// have a TSModuleBlock body in the AST, but ESLint's one-var rule
-		// does NOT register any listener for it — declarations inside live
-		// in the enclosing function scope. Mirror upstream by NOT pushing
-		// a new scope on ModuleBlock entry. (Verified against ESLint v10.2.1
-		// on `namespace A { var a } namespace B { var a }` reports combine.)
-
-		return listeners
 	},
 }

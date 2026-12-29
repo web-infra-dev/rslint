@@ -149,20 +149,6 @@ func BuildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	sf := ctx.SourceFile
 
-	// Stack of `this`-validity flags, one per non-arrow function-like /
-	// class-member container currently on the visitor's path. Arrow functions
-	// inherit the surrounding frame and therefore do NOT push (lexical `this`).
-	var stack []bool
-
-	push := func(valid bool) {
-		stack = append(stack, valid)
-	}
-	pop := func() {
-		if n := len(stack); n > 0 {
-			stack = stack[:n-1]
-		}
-	}
-
 	msg := rule.RuleMessage{
 		Id:          "unexpectedThis",
 		Description: "Unexpected 'this'.",
@@ -184,63 +170,9 @@ func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 		return comments
 	}
 
-	pushFunction := func(node *ast.Node) {
-		if !hasFunctionBody(node) {
-			return
-		}
-		push(computeFunctionValid(node, sf, getComments, eo.CapIsConstructor, eo.IsStrict))
-	}
-	exitFunction := func(node *ast.Node) {
-		if hasFunctionBody(node) {
-			pop()
-		}
-	}
-
-	// enterMethodLike defers push past the computed key (if any). Applies
-	// to Method/Constructor/Get/Set. `this` inside a method/constructor/
-	// accessor always refers to the instance (or the class itself, for
-	// statics) regardless of strict mode, so no strict-mode gate is needed
-	// here — only the ES2015-class-is-always-strict outcome, applied
-	// unconditionally.
-	enterMethodLike := func(node *ast.Node) {
-		if !hasFunctionBody(node) || hasComputedKey(node) {
-			return
-		}
-		push(true)
-	}
-	exitMethodLike := func(node *ast.Node) {
-		if hasFunctionBody(node) {
-			pop()
-		}
-	}
-
-	// enterPropertyDeclaration defers the physical push past a computed key
-	// exactly like `enterMethodLike` — but only under
-	// `FieldFrameScopedToValue`.
-	// Core ESLint gives a class field's *value* position its own
-	// implicit-function code path (`PropertyDefinition#value` — see
-	// `isDefaultThisBinding`'s doc comment) but does NOT extend that
-	// treatment to the key: a computed key (`[this.foo]`) is evaluated at
-	// class-definition time in the *enclosing* scope, not the field's own
-	// context, so it must see whatever frame was already on the stack. A
-	// type annotation is visited after the key; enclosingFrameSkip therefore
-	// looks past this physical frame until the initializer begins. The
-	// wrapper's `PropertyDefinition()` / `AccessorProperty()` listeners push
-	// on entry unconditionally, so there the key is covered too.
-	enterPropertyDeclaration := func(node *ast.Node) {
-		if isAbstractPropertyDeclaration(node) {
-			return
-		}
-		if eo.FieldFrameScopedToValue && hasComputedKey(node) {
-			return
-		}
-		push(true)
-	}
-	exitPropertyDeclaration := func(node *ast.Node) {
-		if !isAbstractPropertyDeclaration(node) {
-			pop()
-		}
-	}
+	// Lazily memoize FunctionDeclaration / FunctionExpression validity only for
+	// functions that actually govern a `this` expression.
+	var fnValidCache map[*ast.Node]bool
 
 	reportThis := func(node *ast.Node) {
 		// typescript-go represents `this` in a JSX tag name as a ThisKeyword,
@@ -249,17 +181,24 @@ func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 		if utils.IsInJsxTagName(node) {
 			return
 		}
-		// A decorator's expression is evaluated at class-definition
-		// time, in the scope surrounding the class — so `this` inside
-		// one belongs to the enclosing frame, not the decorated
-		// member's. `enclosingFrameSkip` counts how many frames on the
-		// stack sit between `this` and the frame that governs it.
-		idx := len(stack) - 1 - enclosingFrameSkip(node, eo.FieldFrameScopedToValue)
+		frame := findGoverningFrame(node, eo.FieldFrameScopedToValue)
 		var valid bool
-		if idx < 0 {
+		if frame == nil {
 			valid = eo.TopLevelValid
+		} else if frame.Kind == ast.KindFunctionDeclaration || frame.Kind == ast.KindFunctionExpression {
+			var cached bool
+			valid, cached = fnValidCache[frame]
+			if !cached {
+				valid = computeFunctionValid(frame, sf, getComments, eo.CapIsConstructor, eo.IsStrict)
+				if fnValidCache == nil {
+					fnValidCache = make(map[*ast.Node]bool, 4)
+				}
+				fnValidCache[frame] = valid
+			}
 		} else {
-			valid = stack[idx]
+			// MethodDeclaration, Constructor, GetAccessor, SetAccessor,
+			// PropertyDeclaration, and ClassStaticBlockDeclaration always bind `this`.
+			valid = true
 		}
 		if !valid {
 			ctx.ReportNode(node, msg)
@@ -267,72 +206,6 @@ func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	}
 
 	return rule.RuleListeners{
-		// Non-arrow function-like containers with bodies — push a frame whose
-		// validity depends on strict mode, parameter shape, JSDoc, name, and
-		// surrounding context. Bodyless TypeScript declarations have no matching
-		// ESTree function listener and leave the enclosing frame active.
-		ast.KindFunctionDeclaration:                      pushFunction,
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-		ast.KindFunctionExpression:                       pushFunction,
-		rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunction,
-
-		// Class members with bodies (and equivalent object-literal accessors):
-		// `this` always refers to the class instance / static class object — VALID.
-		// Computed-key members defer the push to ComputedPropertyName:exit
-		// to mirror the upstream wrapper, whose `FunctionExpression`
-		// listener fires on the method's FE value (visited AFTER the key).
-		ast.KindMethodDeclaration:                      enterMethodLike,
-		rule.ListenerOnExit(ast.KindMethodDeclaration): exitMethodLike,
-		ast.KindConstructor:                            enterMethodLike,
-		rule.ListenerOnExit(ast.KindConstructor):       exitMethodLike,
-		ast.KindGetAccessor:                            enterMethodLike,
-		rule.ListenerOnExit(ast.KindGetAccessor):       exitMethodLike,
-		ast.KindSetAccessor:                            enterMethodLike,
-		rule.ListenerOnExit(ast.KindSetAccessor):       exitMethodLike,
-
-		// Class field (regular + `accessor` auto-accessor — tsgo collapses
-		// ESTree's PropertyDefinition / AccessorProperty onto this kind,
-		// distinguishing the latter via `ModifierFlagsAccessor`). Push on
-		// entry verbatim with upstream's `PropertyDefinition()` /
-		// `AccessorProperty()` listeners. Abstract properties map to a different
-		// ESTree node and therefore do not create this frame.
-		ast.KindPropertyDeclaration:                      enterPropertyDeclaration,
-		rule.ListenerOnExit(ast.KindPropertyDeclaration): exitPropertyDeclaration,
-
-		// Deferred push for computed-key method-likes and property
-		// declarations. Bodyless method-likes and abstract properties have no
-		// corresponding ESTree listener, so they neither push here nor pop at
-		// member exit.
-		rule.ListenerOnExit(ast.KindComputedPropertyName): func(node *ast.Node) {
-			parent := node.Parent
-			if parent == nil {
-				return
-			}
-			switch parent.Kind {
-			case ast.KindMethodDeclaration, ast.KindConstructor,
-				ast.KindGetAccessor, ast.KindSetAccessor:
-				if hasFunctionBody(parent) {
-					push(true)
-				}
-			case ast.KindPropertyDeclaration:
-				if isAbstractPropertyDeclaration(parent) {
-					return
-				}
-				// Already pushed on entry unless the field's frame is
-				// scoped to the initializer value.
-				if eo.FieldFrameScopedToValue {
-					push(true)
-				}
-			}
-		},
-
-		// Class static block: own `this` context bound to the class — VALID.
-		ast.KindClassStaticBlockDeclaration:                      func(*ast.Node) { push(true) },
-		rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration): func(*ast.Node) { pop() },
-
-		// Arrow function: lexical `this`. Intentionally NOT registered so
-		// the enclosing frame governs.
-
 		ast.KindThisKeyword: reportThis,
 		ast.KindTypeQuery: func(node *ast.Node) {
 			// typescript-estree represents the operand in `typeof this` as
@@ -1059,37 +932,18 @@ func isArrayFromMethod(node *ast.Node) bool {
 		strings.HasSuffix(receiver.AsIdentifier().Text, "Array")
 }
 
-// enclosingFrameSkip reports how many frames the `this` at `thisNode` must
-// look past on the validity stack before reaching the frame that governs
-// it. It walks the ancestor chain outward from `thisNode` until it meets
-// the construct whose frame is on top of the stack at visit time.
+// findGoverningFrame walks outward from `thisNode` to locate the enclosing
+// construct whose `this` binding governs `thisNode`, or returns nil when
+// top-level scope governs.
 //
-// A `@decorator(...)` expression is evaluated at class-evaluation time, in
-// the scope surrounding the class, so `this` inside one resolves to the
-// enclosing scope rather than to the decorated member. Our listeners push
-// the member's frame on entry, which happens before tsgo visits the
-// modifier list, so each such decorator hop costs one skip and the walk
-// resumes outside the member — a decorator nested inside another
-// decorator (`@dec(class I { @dec2(this) m(){} })`) therefore skips both.
-//
-// Constructs that have NOT pushed a frame at decorator-visit time are
-// walked past transparently and cost no skip:
-//   - Arrow functions, whose `this` is lexical.
-//   - A member reached through its own computed key: the push is deferred
-//     to `ComputedPropertyName:exit`, which runs after the key is visited.
-//
-// Everything else — a non-arrow function-like, a static block, or a member
-// reached through its body or initializer — owns the stack top, so the
-// walk stops there with whatever has been counted so far.
-//
-// A core class field's physical frame is already on the stack while tsgo
-// visits a non-computed field's type annotation (and after a computed key),
-// even though upstream's field-value frame is not logically active there.
-// That position costs one skip and remains transparent. A wrapper field takes
-// part in either kind of hop only when `FieldFrameScopedToValue` says so;
-// otherwise its whole-member frame governs and the walk stops there.
-func enclosingFrameSkip(thisNode *ast.Node, fieldFrameScopedToValue bool) int {
-	skip := 0
+// Decorators on a class or class member are evaluated at class-definition time
+// in the scope surrounding the class (except for non-abstract class fields
+// when `!fieldFrameScopedToValue`, where typescript-eslint's wrapper opens the
+// field frame on entry). Arrow functions are lexical and transparent. Computed
+// property names of methods/accessors/constructors — and, under
+// `fieldFrameScopedToValue`, everything on a class field outside its
+// initializer — are evaluated in the enclosing scope.
+func findGoverningFrame(thisNode *ast.Node, fieldFrameScopedToValue bool) *ast.Node {
 	prev, current := thisNode, thisNode.Parent
 	for current != nil {
 		switch current.Kind {
@@ -1101,19 +955,15 @@ func enclosingFrameSkip(thisNode *ast.Node, fieldFrameScopedToValue bool) int {
 				prev, current = member, member.Parent
 				continue
 			}
-			if member == nil || !isDecoratedClassMember(member) {
-				return skip
+			if member != nil && isDecoratedClassMember(member) {
+				if member.Kind == ast.KindPropertyDeclaration && !fieldFrameScopedToValue {
+					return member
+				}
+				// Resume outside the decorated member: further decorator hops
+				// (a nested class inside this decorator) skip their own members.
+				prev, current = member, member.Parent
+				continue
 			}
-			if member.Kind == ast.KindPropertyDeclaration && !fieldFrameScopedToValue {
-				return skip
-			}
-			if !hasComputedKey(member) {
-				skip++
-			}
-			// Resume outside the decorated member: further decorator hops
-			// (a nested class inside this decorator) add their own skips.
-			prev, current = member, member.Parent
-			continue
 		case ast.KindArrowFunction:
 			// Lexical `this` — keep walking up.
 		case ast.KindPropertyDeclaration:
@@ -1121,32 +971,30 @@ func enclosingFrameSkip(thisNode *ast.Node, fieldFrameScopedToValue bool) int {
 				break
 			}
 			if !fieldFrameScopedToValue {
-				return skip
+				return current
 			}
-			property := current.AsPropertyDeclaration()
-			if property != nil && property.Type == prev {
-				skip++
-				break
+			if property := current.AsPropertyDeclaration(); property != nil && property.Initializer == prev {
+				return current
 			}
-			fallthrough
 		case ast.KindMethodDeclaration, ast.KindConstructor,
 			ast.KindGetAccessor, ast.KindSetAccessor:
 			if !hasFunctionBody(current) {
 				break
 			}
 			if !hasComputedKey(current) || prev != ast.GetNameOfDeclaration(current) {
-				return skip
+				return current
 			}
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindClassStaticBlockDeclaration:
-			if ast.IsFunctionLike(current) && !hasFunctionBody(current) {
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+			if !hasFunctionBody(current) {
 				break
 			}
-			return skip
+			return current
+		case ast.KindClassStaticBlockDeclaration:
+			return current
 		}
 		prev, current = current, current.Parent
 	}
-	return skip
+	return nil
 }
 
 // isDecoratedClassMember reports whether `node` is one of the class
