@@ -83,6 +83,28 @@ function copyPacketBytes(bytes: Readonly<Uint8Array>): Uint8Array {
   ).slice();
 }
 
+function ownPacketBytes(
+  bytes: Readonly<Uint8Array>,
+  ownedReplies: boolean,
+): Readonly<Uint8Array> {
+  // When the transport guarantees every reply buffer is freshly allocated and
+  // exclusively owned (e.g. `napi_create_buffer` from SHM RPC or `MessagePort`
+  // replies in WorkerTypeServices), reuse standalone non-resizable ArrayBuffer
+  // packets zero-copy. Subarray views (RTB1 bundle slices, Node Buffer pool
+  // slabs), resizable ArrayBuffers, SharedArrayBuffer views, and untrusted
+  // caller transports are always copied.
+  if (
+    ownedReplies &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer &&
+    !('resizable' in bytes.buffer && bytes.buffer.resizable === true)
+  ) {
+    return bytes;
+  }
+  return copyPacketBytes(bytes);
+}
+
 type ObjectKind = 'type' | 'symbol' | 'signature';
 interface ObjectBrand {
   readonly kind: ObjectKind;
@@ -115,6 +137,12 @@ export interface TypeServiceClientOptions {
   readonly maxFactsBytes: number;
   readonly maxSyntaxBytes?: number;
   readonly maxSyntaxFactsBytes?: number;
+  /**
+   * Opt-in for transports that guarantee every returned standalone packet
+   * buffer is freshly allocated and never mutated or reused after return
+   * (e.g. `WorkerTypeServices`). Defaults to `false`, copying cached packets.
+   */
+  readonly ownedReplies?: boolean;
 }
 
 interface CancellationTokenLike {
@@ -129,7 +157,7 @@ interface CancellationTokenLike {
 export class TypeServiceClient {
   private closed = false;
   private readonly facts = new Map<string, TypePacketReader>();
-  private replyRecords: Map<string, Uint8Array> | undefined;
+  private replyRecords: Map<string, Readonly<Uint8Array>> | undefined;
   private cancellationToken: CancellationTokenLike | undefined;
   private readonly types = new WeakObjectCache<number, TypeView>();
   private readonly symbols = new WeakObjectCache<number, SymbolView>();
@@ -141,6 +169,7 @@ export class TypeServiceClient {
     ConditionalRootView
   >();
   private readonly maxFactsBytes: number;
+  private readonly ownedReplies: boolean;
   private readonly syntax: GenerationSyntaxViews;
   private readonly typeFactory: TypeFactory;
   private readonly viewHost: ViewHost;
@@ -185,6 +214,7 @@ export class TypeServiceClient {
       throw new Error('invalid syntax fact budget');
     }
     this.maxFactsBytes = options.maxFactsBytes;
+    this.ownedReplies = options.ownedReplies === true;
     const ensure = () => {
       this.ensure();
     };
@@ -1028,7 +1058,9 @@ export class TypeServiceClient {
     if (existing) return existing;
     const size = key.length * 2 + bytes.byteLength;
     if (size > this.maxFactsBytes) return new TypePacketReader(bytes);
-    const reader = new TypePacketReader(copyPacketBytes(bytes));
+    const reader = new TypePacketReader(
+      ownPacketBytes(bytes, this.ownedReplies),
+    );
     while (this.factBytes + size > this.maxFactsBytes) {
       const oldest = this.facts.entries().next().value;
       if (!oldest) break;

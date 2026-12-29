@@ -8,8 +8,22 @@ import { encodeBinaryTypeQuery } from '../src/languages/js/type-service-request-
 import { createPluginLintHostWithRpc } from '../src/eslint-plugin/host.js';
 import * as workerPoolMod from '../src/eslint-plugin/worker-pool.js';
 import { PluginTypeServices } from '../src/eslint-plugin/type-service-host.js';
+import {
+  HostTypeBridge,
+  recordReplyTransfers,
+} from '../src/eslint-plugin/type-service-bridge.js';
 import { WorkerTypeServices } from '../src/eslint-plugin/type-service-worker.js';
-import { MessageChannel, type MessagePort } from 'node:worker_threads';
+import {
+  BRIDGE_CONTROL_BYTES,
+  BRIDGE_WAKE_IDX,
+  type TypeServiceBridgeReplyEnvelope,
+  type TypeServiceWorkerResponse,
+} from '../src/eslint-plugin/plugin/type-service-protocol.js';
+import {
+  MessageChannel,
+  receiveMessageOnPort,
+  type MessagePort,
+} from 'node:worker_threads';
 import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
 import { TypeServiceClient } from '../src/languages/js/type-service.js';
 import type {
@@ -886,6 +900,188 @@ describe('encodeBinaryTypeQuery', () => {
       ),
     ).toBe(0);
 
+    // Empty session is rejected and repeated calls with the same session/dst
+    // reuse the cached writer and session bytes without corrupting output.
+    expect(
+      encodeBinaryTypeQuery(
+        dst,
+        '',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(0);
+    const repeatA = encodeBinaryTypeQuery(
+      dst,
+      'session-repeat',
+      { generation: 3, op: 'stringType', args: {} },
+      files,
+    );
+    const snapA = dst.slice(0, repeatA);
+    const repeatB = encodeBinaryTypeQuery(
+      dst,
+      'session-repeat',
+      { generation: 3, op: 'stringType', args: {} },
+      files,
+    );
+    expect(repeatB).toBe(repeatA);
+    expect(dst.slice(0, repeatB)).toEqual(snapA);
+
+    // Non-ASCII and long (> 256 byte) sessions encode accurately.
+    const utf8Session = '会话-αβ';
+    const utf8Len = encodeBinaryTypeQuery(
+      dst,
+      utf8Session,
+      { generation: 2, op: 'numberType', args: {} },
+      files,
+    );
+    expect(utf8Len).toBe(
+      2 + Buffer.byteLength(utf8Session, 'utf8') + 4 + 1 + 1,
+    );
+    const longSession = 's'.repeat(300);
+    const longLen = encodeBinaryTypeQuery(
+      dst,
+      longSession,
+      { generation: 2, op: 'numberType', args: {} },
+      files,
+    );
+    expect(longLen).toBe(2 + 300 + 4 + 1 + 1);
+
+    // Reentrant encoding (both to a distinct buffer and to the same buffer)
+    // does not alias the cached BinaryWriter's cursor position.
+    const innerDst = new Uint8Array(256);
+    let innerDistinctLen = 0;
+    let innerSameLen = 0;
+    const rawPayload = {
+      generation: 1,
+      op: 'stringLiteralType' as const,
+      args: { value: [65] },
+    };
+    const expectedOuterLen =
+      2 +
+      'outer'.length +
+      4 +
+      1 +
+      1 +
+      Buffer.byteLength(JSON.stringify(rawPayload), 'utf8');
+    const reentrantDistinct = {
+      ...rawPayload,
+      toJSON() {
+        innerDistinctLen = encodeBinaryTypeQuery(
+          innerDst,
+          'inner',
+          { generation: 9, op: 'void', args: {} },
+          files,
+        );
+        return rawPayload;
+      },
+    };
+    const outerDistinctLen = encodeBinaryTypeQuery(
+      dst,
+      'outer',
+      reentrantDistinct,
+      files,
+    );
+    expect(innerDistinctLen).toBe(2 + 5 + 4 + 1 + 1);
+    expect(innerDst[2 + 5 + 4 + 1]).toBe(15); // op 'void'
+    expect(outerDistinctLen).toBe(expectedOuterLen);
+    expect(dst[2 + 5 + 4 + 1]).toBe(255); // OP_RAW_JSON
+
+    const reentrantSame = {
+      ...rawPayload,
+      toJSON() {
+        innerSameLen = encodeBinaryTypeQuery(
+          dst,
+          'inner',
+          { generation: 9, op: 'void', args: {} },
+          files,
+        );
+        return rawPayload;
+      },
+    };
+    const outerSameLen = encodeBinaryTypeQuery(
+      dst,
+      'outer',
+      reentrantSame,
+      files,
+    );
+    expect(innerSameLen).toBe(2 + 5 + 4 + 1 + 1);
+    // Outer writer's pos stays isolated even when inner reentered on the same dst.
+    expect(outerSameLen).toBe(expectedOuterLen);
+
+    // Zero-length dst returns 0 cleanly without throwing.
+    expect(
+      encodeBinaryTypeQuery(
+        new Uint8Array(0),
+        's',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(0);
+
+    // An exception thrown mid-encode resets `inUse` so subsequent encodes on the same dst succeed.
+    expect(() =>
+      encodeBinaryTypeQuery(
+        dst,
+        's',
+        {
+          generation: 1,
+          op: 'stringLiteralType',
+          args: { value: [65] },
+          toJSON() {
+            throw new Error('boom in toJSON');
+          },
+        } as Parameters<typeof encodeBinaryTypeQuery>[2],
+        files,
+      ),
+    ).toThrow('boom in toJSON');
+    expect(
+      encodeBinaryTypeQuery(
+        dst,
+        's',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(2 + 1 + 4 + 1 + 1);
+
+    // Resizable ArrayBuffer bypasses writerCache so grow/shrink never uses stale DataView bounds.
+    type ResizableArrayBufferCtor = new (
+      byteLength: number,
+      options: { maxByteLength: number },
+    ) => ArrayBuffer & { resize(newByteLength: number): void };
+    const ResizableArrayBuffer =
+      ArrayBuffer as unknown as ResizableArrayBufferCtor;
+    const resizableBuf = new ResizableArrayBuffer(8, { maxByteLength: 256 });
+    const resizableView = new Uint8Array(resizableBuf);
+    // Initially too small (8 bytes < 9 needed for session "s" + void).
+    expect(
+      encodeBinaryTypeQuery(
+        resizableView,
+        's',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(0);
+    // Grow buffer: encode must now succeed.
+    resizableBuf.resize(64);
+    expect(
+      encodeBinaryTypeQuery(
+        resizableView,
+        's',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(9);
+    // Shrink buffer back below needed length: must cleanly return 0.
+    resizableBuf.resize(4);
+    expect(
+      encodeBinaryTypeQuery(
+        resizableView,
+        's',
+        { generation: 1, op: 'void', args: {} },
+        files,
+      ),
+    ).toBe(0);
+
     // Spot-check single-source-of-truth opcodes across checker, node, ID, and raw-JSON families.
     const expectOpCode = (
       query: Parameters<typeof encodeBinaryTypeQuery>[2],
@@ -1329,6 +1525,578 @@ describe('TypeServiceClient packet buffer detachment', () => {
       expect(ops).toEqual(['stringType', 'numberType']);
     } finally {
       client.close();
+    }
+  });
+
+  test('TypeServiceClient copies standalone buffers by default and reuses only non-resizable standalone ArrayBuffers when ownedReplies is true', () => {
+    const makeTypeRecord = (intrinsicName: string): Uint8Array => {
+      const buf = new Uint8Array(128);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x36535452, true); // "RTS6"
+      dv.setUint32(4, 5, true); // packetType
+      dv.setUint32(8, 64, true); // flags list offset
+      dv.setUint32(20, 92, true); // intrinsicName offset
+      dv.setUint32(64, 1, true);
+      dv.setUint32(68, 72, true);
+      const writeUtf16 = (off: number, s: string) => {
+        dv.setUint32(off, s.length, true);
+        for (let i = 0; i < s.length; i++) {
+          dv.setUint16(off + 4 + i * 2, s.charCodeAt(i), true);
+        }
+      };
+      writeUtf16(72, 'String');
+      writeUtf16(92, intrinsicName);
+      return buf;
+    };
+    const makeScalarHandle = (id: number): Uint8Array => {
+      const p = new Uint8Array(16);
+      const dv = new DataView(p.buffer);
+      dv.setUint32(0, 0x36535452, true);
+      dv.setUint32(4, 1, true); // uint32 handle
+      dv.setUint32(8, id, true);
+      return p;
+    };
+
+    // Default (ownedReplies omitted/false): reusable scratch standalone buffer MUST be copied.
+    const reusableScratch = makeScalarHandle(10);
+    const defaultClient = new TypeServiceClient(
+      TYPESCRIPT_COMPILER_DATA,
+      {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      },
+      (q) => {
+        if (q.op === 'stringType') return reusableScratch;
+        if (q.op === 'typeRecord' && q.args.id === 10) {
+          return makeTypeRecord('string');
+        }
+        throw new Error(`unexpected op: ${q.op}`);
+      },
+      () => undefined,
+      { maxFactsBytes: 64 * 1024 },
+    );
+    try {
+      expect(defaultClient.checker.getStringType().intrinsicName).toBe(
+        'string',
+      );
+      const defaultFacts = (
+        defaultClient as unknown as {
+          facts: Map<string, { bytes?: Buffer }>;
+        }
+      ).facts;
+      const firstReader = [...defaultFacts.values()][0];
+      expect(firstReader.bytes?.buffer).not.toBe(reusableScratch.buffer);
+      reusableScratch.fill(0);
+      expect(firstReader.bytes?.readUInt32LE(8)).toBe(10);
+    } finally {
+      defaultClient.close();
+    }
+
+    // Opt-in ownedReplies: true reuses standalone non-resizable ArrayBuffers while
+    // still copying subarray slices, SharedArrayBuffers, and resizable ArrayBuffers.
+    const standalone = makeScalarHandle(10);
+    const slab = new Uint8Array(64);
+    slab.set(makeScalarHandle(20), 16);
+    const subarrayPacket = slab.subarray(16, 32);
+    const sab = new SharedArrayBuffer(16);
+    const sabPacket = new Uint8Array(sab);
+    sabPacket.set(makeScalarHandle(30));
+    type ResizableArrayBufferCtor = new (
+      byteLength: number,
+      options: { maxByteLength: number },
+    ) => ArrayBuffer & { resize(newByteLength: number): void };
+    const ResizableArrayBuffer =
+      ArrayBuffer as unknown as ResizableArrayBufferCtor;
+    const resizableAb = new ResizableArrayBuffer(16, { maxByteLength: 64 });
+    const resizablePacket = new Uint8Array(resizableAb);
+    resizablePacket.set(makeScalarHandle(40));
+
+    const typeRec10 = makeTypeRecord('string');
+    const typeRecSlab = new Uint8Array(256);
+    typeRecSlab.set(makeTypeRecord('number'), 32);
+    const typeRec20 = typeRecSlab.subarray(32, 32 + 128);
+    const typeRecSab = new SharedArrayBuffer(128);
+    const typeRec30 = new Uint8Array(typeRecSab);
+    typeRec30.set(makeTypeRecord('boolean'));
+    const typeRec40 = makeTypeRecord('any');
+
+    const client = new TypeServiceClient(
+      TYPESCRIPT_COMPILER_DATA,
+      {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      },
+      (q) => {
+        if (q.op === 'stringType') return standalone;
+        if (q.op === 'numberType') return subarrayPacket;
+        if (q.op === 'booleanType') return sabPacket;
+        if (q.op === 'anyType') return resizablePacket;
+        if (q.op === 'typeRecord') {
+          if (q.args.id === 10) return typeRec10;
+          if (q.args.id === 20) return typeRec20;
+          if (q.args.id === 30) return typeRec30;
+          if (q.args.id === 40) return typeRec40;
+        }
+        throw new Error(`unexpected op: ${q.op}`);
+      },
+      () => undefined,
+      { maxFactsBytes: 64 * 1024, ownedReplies: true },
+    );
+
+    try {
+      expect(client.checker.getStringType().intrinsicName).toBe('string');
+      expect(client.checker.getNumberType().intrinsicName).toBe('number');
+      expect(client.checker.getBooleanType().intrinsicName).toBe('boolean');
+      expect(client.checker.getAnyType().intrinsicName).toBe('any');
+
+      const facts = (
+        client as unknown as {
+          facts: Map<string, { bytes?: Buffer }>;
+        }
+      ).facts;
+      const readers = [...facts.values()];
+      expect(readers).toHaveLength(8);
+      // Standalone non-resizable ArrayBuffer replies reuse the same ArrayBuffer (zero-copy).
+      expect(readers[0].bytes?.buffer).toBe(standalone.buffer);
+      expect(readers[1].bytes?.buffer).toBe(typeRec10.buffer);
+      // Subarray slices are copied into detached ArrayBuffers.
+      expect(readers[2].bytes?.buffer).not.toBe(slab.buffer);
+      expect(readers[2].bytes?.buffer.byteLength).toBe(16);
+      expect(readers[3].bytes?.buffer).not.toBe(typeRecSlab.buffer);
+      expect(readers[3].bytes?.buffer.byteLength).toBe(128);
+      // Full-size SharedArrayBuffer views are copied into private ArrayBuffers.
+      expect(readers[4].bytes?.buffer).toBeInstanceOf(ArrayBuffer);
+      expect(readers[4].bytes?.buffer).not.toBe(sab);
+      expect(readers[5].bytes?.buffer).toBeInstanceOf(ArrayBuffer);
+      expect(readers[5].bytes?.buffer).not.toBe(typeRecSab);
+      // Resizable ArrayBuffer views are copied into fixed detached ArrayBuffers.
+      expect(readers[6].bytes?.buffer).not.toBe(resizableAb);
+      expect(readers[6].bytes?.buffer.byteLength).toBe(16);
+
+      // Wiping slab, SAB, and resizing resizableAb does not corrupt cached readers.
+      slab.fill(0);
+      typeRecSlab.fill(0);
+      sabPacket.fill(0);
+      typeRec30.fill(0);
+      resizableAb.resize(0);
+      expect(readers[2].bytes?.readUInt32LE(8)).toBe(20);
+      expect(readers[4].bytes?.readUInt32LE(8)).toBe(30);
+      expect(readers[6].bytes?.readUInt32LE(8)).toBe(40);
+    } finally {
+      client.close();
+    }
+  });
+});
+
+describe('HostTypeBridge buffer transfer', () => {
+  test('transfers only explicitly marked host-owned projection/source ArrayBuffers without detaching public caller buffers, subarray views, SharedArrayBuffers, or cached packets', async () => {
+    const { port1: workerPort, port2: hostPort } = new MessageChannel();
+    const control = new SharedArrayBuffer(BRIDGE_CONTROL_BYTES);
+    const controlView = new Int32Array(control);
+    let nextReply!: () => TypeServiceWorkerResponse;
+    const activeTask = {
+      taskId: 1,
+      cancelled: false,
+      typeSession: 's-transfer',
+      typeServices: async () => nextReply(),
+    };
+    const bridge = HostTypeBridge.attach(
+      { kind: 'type-bridge', port: hostPort, control },
+      (taskId) => (taskId === activeTask.taskId ? activeTask : undefined),
+      () => undefined,
+    );
+    expect(bridge).toBeDefined();
+
+    const waitReply = async (
+      reqId: number,
+    ): Promise<TypeServiceBridgeReplyEnvelope> => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const raw = receiveMessageOnPort(workerPort);
+        if (raw) return raw.message as TypeServiceBridgeReplyEnvelope;
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      throw new Error(`timed out waiting for bridge reply ${reqId}`);
+    };
+
+    try {
+      // 1. Explicitly recorded host-owned projection.tree -> transferred (detached on host).
+      const ownedProj = new Uint8Array([1, 2, 3, 4]);
+      nextReply = () =>
+        recordReplyTransfers(
+          {
+            projection: {
+              origins: [],
+              reverse: {},
+              aliases: null,
+              tree: ownedProj,
+            },
+          },
+          [ownedProj],
+        );
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 1,
+        request: { session: 's-transfer', generation: 1, projection: '/a.ts' },
+      });
+      const r1 = await waitReply(1);
+      expect([...r1.result!.projection!.tree]).toEqual([1, 2, 3, 4]);
+      expect(ownedProj.buffer.byteLength).toBe(0);
+
+      // 2. Explicitly recorded host-owned source.tree -> transferred (detached on host).
+      const ownedSource = new Uint8Array([5, 6, 7]);
+      nextReply = () =>
+        recordReplyTransfers(
+          {
+            source: { fileName: '/b.ts', tree: ownedSource },
+          },
+          [ownedSource],
+        );
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 2,
+        request: { session: 's-transfer', generation: 1, source: '/b.ts' },
+      });
+      const r2 = await waitReply(2);
+      expect([...r2.result!.source!.tree!]).toEqual([5, 6, 7]);
+      expect(ownedSource.buffer.byteLength).toBe(0);
+
+      // 3. Unmarked standalone Uint8Array from a public/custom transport -> NOT detached.
+      const callerCached = new Uint8Array([11, 22, 33, 44]);
+      const publicHost = new PluginTypeServices();
+      const publicDescriptor = {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      };
+      const publicReply = await publicHost.query(
+        {
+          session: 's-public',
+          generation: 1,
+          open: true,
+          projection: '/cached.ts',
+        },
+        new AbortController().signal,
+        async (req) =>
+          req.open
+            ? { descriptor: publicDescriptor }
+            : {
+                projection: {
+                  origins: [],
+                  reverse: {},
+                  aliases: null,
+                  tree: callerCached,
+                },
+              },
+      );
+      nextReply = () => publicReply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 3,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/cached.ts',
+        },
+      });
+      const r3 = await waitReply(3);
+      expect([...r3.result!.projection!.tree]).toEqual([11, 22, 33, 44]);
+      // Caller's cached standalone Uint8Array remains intact and reusable!
+      expect(callerCached.buffer.byteLength).toBe(4);
+      expect([...callerCached]).toEqual([11, 22, 33, 44]);
+
+      // 4. Base64-decoded projection.tree from PluginTypeServices -> freshly minted & transferred.
+      const base64Reply = await publicHost.query(
+        {
+          session: 's-public',
+          generation: 1,
+          projection: '/b64.ts',
+        },
+        new AbortController().signal,
+        async () => ({
+          projection: {
+            origins: [],
+            reverse: {},
+            aliases: null,
+            tree: Buffer.from([71, 72, 73]).toString('base64'),
+          },
+        }),
+      );
+      const b64Tree = base64Reply.projection!.tree;
+      nextReply = () => base64Reply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 4,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/b64.ts',
+        },
+      });
+      const r4 = await waitReply(4);
+      expect([...r4.result!.projection!.tree]).toEqual([71, 72, 73]);
+      expect(b64Tree.buffer.byteLength).toBe(0);
+      publicHost.close();
+
+      // 5. Subarray projection.tree -> NOT transferred so sibling views on the slab stay intact.
+      const slab = new Uint8Array([9, 9, 10, 20, 30, 9]);
+      const slice = slab.subarray(2, 5);
+      nextReply = () => ({
+        projection: {
+          origins: [],
+          reverse: {},
+          aliases: null,
+          tree: slice,
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 5,
+        request: { session: 's-transfer', generation: 1, projection: '/c.ts' },
+      });
+      const r5 = await waitReply(5);
+      expect([...r5.result!.projection!.tree]).toEqual([10, 20, 30]);
+      expect(slab.buffer.byteLength).toBe(6);
+      expect([...slab]).toEqual([9, 9, 10, 20, 30, 9]);
+
+      // 6. SharedArrayBuffer-backed projection.tree -> safely cloned without DataCloneError.
+      const sab = new SharedArrayBuffer(4);
+      const sabTree = new Uint8Array(sab);
+      sabTree.set([41, 42, 43, 44]);
+      nextReply = () => ({
+        projection: {
+          origins: [],
+          reverse: {},
+          aliases: null,
+          tree: sabTree,
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 6,
+        request: { session: 's-transfer', generation: 1, projection: '/d.ts' },
+      });
+      const r6 = await waitReply(6);
+      expect([...r6.result!.projection!.tree]).toEqual([41, 42, 43, 44]);
+
+      // 7. Cached packets -> NEVER transferred (remain intact on host).
+      const cachedPacket = new Uint8Array([82, 84, 83, 54]);
+      nextReply = () => ({ packets: [cachedPacket] });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 7,
+        request: { session: 's-transfer', generation: 1, queries: [] },
+      });
+      const r7 = await waitReply(7);
+      expect([...r7.result!.packets![0]]).toEqual([82, 84, 83, 54]);
+      expect(cachedPacket.buffer.byteLength).toBe(4);
+      expect([...cachedPacket]).toEqual([82, 84, 83, 54]);
+
+      // 8. Native PluginTypeServices host replies (assumeTransportOwnedTrees=true)
+      //    record transfer lists at construction time for both projection and source trees.
+      const nativeHost = new PluginTypeServices();
+      const nativeDescriptor = {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      };
+      const nativeProjTree = new Uint8Array([61, 62, 63]);
+      const nativeProjReply = await nativeHost.query(
+        {
+          session: 's-native',
+          generation: 1,
+          open: true,
+          projection: '/native-proj.ts',
+        },
+        new AbortController().signal,
+        async (req) =>
+          req.open
+            ? { descriptor: nativeDescriptor }
+            : {
+                projection: {
+                  origins: [],
+                  reverse: {},
+                  aliases: null,
+                  tree: nativeProjTree,
+                },
+              },
+        true,
+      );
+      nextReply = () => nativeProjReply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 8,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/native-proj.ts',
+        },
+      });
+      const r8 = await waitReply(8);
+      expect([...r8.result!.projection!.tree]).toEqual([61, 62, 63]);
+      expect(nativeProjTree.buffer.byteLength).toBe(0);
+
+      const nativeSourceTree = new Uint8Array([64, 65]);
+      const nativeSourceReply = await nativeHost.query(
+        {
+          session: 's-native',
+          generation: 1,
+          source: '/native-src.ts',
+        },
+        new AbortController().signal,
+        async () => ({
+          source: { fileName: '/native-src.ts', tree: nativeSourceTree },
+        }),
+        true,
+      );
+      nextReply = () => nativeSourceReply;
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 9,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          source: '/native-src.ts',
+        },
+      });
+      const r9 = await waitReply(9);
+      expect([...r9.result!.source!.tree!]).toEqual([64, 65]);
+      expect(nativeSourceTree.buffer.byteLength).toBe(0);
+      nativeHost.close();
+
+      // 9. Custom transport replies with single-shot getters (trees.shift()):
+      //    HostTypeBridge must not inspect custom replies before postMessage,
+      //    so each getter runs exactly once and the worker receives [10, 20].
+      const sourceTrees: Array<Uint8Array | undefined> = [
+        new Uint8Array([10, 20]),
+      ];
+      let sourceGetterCalls = 0;
+      const wakeBeforeSingleShot = Atomics.load(controlView, BRIDGE_WAKE_IDX);
+      nextReply = () => ({
+        source: {
+          fileName: '/getter-once.ts',
+          get tree() {
+            sourceGetterCalls++;
+            return sourceTrees.shift();
+          },
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 10,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          source: '/getter-once.ts',
+        },
+      });
+      const r10 = await waitReply(10);
+      expect(sourceGetterCalls).toBe(1);
+      expect(r10.error).toBeUndefined();
+      expect([...r10.result!.source!.tree!]).toEqual([10, 20]);
+      expect(Atomics.load(controlView, BRIDGE_WAKE_IDX)).toBeGreaterThan(
+        wakeBeforeSingleShot,
+      );
+
+      const projectionTrees: Array<Uint8Array | undefined> = [
+        new Uint8Array([10, 20]),
+      ];
+      let projectionGetterCalls = 0;
+      nextReply = () => ({
+        projection: {
+          origins: [],
+          reverse: {},
+          aliases: null,
+          get tree() {
+            projectionGetterCalls++;
+            return projectionTrees.shift() as Uint8Array;
+          },
+        },
+      });
+      workerPort.postMessage({
+        taskId: 1,
+        reqId: 11,
+        request: {
+          session: 's-transfer',
+          generation: 1,
+          projection: '/getter-once-proj.ts',
+        },
+      });
+      const r11 = await waitReply(11);
+      expect(projectionGetterCalls).toBe(1);
+      expect(r11.error).toBeUndefined();
+      expect([...r11.result!.projection!.tree]).toEqual([10, 20]);
+
+      // 10. Custom transport reply whose getter throws Error('read failed'):
+      //     HostTypeBridge catches inside try, emits no unhandled rejection,
+      //     sends an error reply, wakes the worker cleanly, and stays usable.
+      const unhandledRejections: unknown[] = [];
+      const onUnhandledRejection = (reason: unknown) => {
+        unhandledRejections.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandledRejection);
+      try {
+        let throwingCalls = 0;
+        const wakeBeforeThrow = Atomics.load(controlView, BRIDGE_WAKE_IDX);
+        nextReply = () => ({
+          source: {
+            fileName: '/getter-throws.ts',
+            get tree(): Uint8Array {
+              throwingCalls++;
+              throw new Error('read failed');
+            },
+          },
+        });
+        workerPort.postMessage({
+          taskId: 1,
+          reqId: 12,
+          request: {
+            session: 's-transfer',
+            generation: 1,
+            source: '/getter-throws.ts',
+          },
+        });
+        const r12 = await waitReply(12);
+        // Wait a timer turn so any accidental unhandled rejection would surface.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(throwingCalls).toBe(1);
+        expect(unhandledRejections).toEqual([]);
+        expect(r12).toEqual({
+          reqId: 12,
+          error: { name: 'Error', message: 'read failed' },
+        });
+        expect(Atomics.load(controlView, BRIDGE_WAKE_IDX)).toBeGreaterThan(
+          wakeBeforeThrow,
+        );
+
+        // Subsequent request over the same bridge continues working normally.
+        nextReply = () => ({
+          source: { fileName: '/after-throw.ts', tree: new Uint8Array([99]) },
+        });
+        workerPort.postMessage({
+          taskId: 1,
+          reqId: 13,
+          request: {
+            session: 's-transfer',
+            generation: 1,
+            source: '/after-throw.ts',
+          },
+        });
+        const r13 = await waitReply(13);
+        expect(r13.error).toBeUndefined();
+        expect([...r13.result!.source!.tree!]).toEqual([99]);
+      } finally {
+        process.off('unhandledRejection', onUnhandledRejection);
+      }
+    } finally {
+      bridge?.close();
+      workerPort.close();
     }
   });
 });

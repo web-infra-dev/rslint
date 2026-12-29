@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'rstack/test';
+import { describe, expect, rs, test } from 'rstack/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -636,6 +636,235 @@ describe('ConfigModuleHost', () => {
       ).rejects.toThrow('unknown effective config id');
       expect(host.deleteSession('tx-known')).toBe(true);
       expect(host.deleteSession('tx-known')).toBe(false);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('skips redundant post-prepare verification when prepare is omitted and avoids re-parsing entries during activation unless accessed', async () => {
+    const root = createTempDir();
+    const cfg = candidate(root, 'perf-opt');
+    let readSourceCalls = 0;
+    const host = new ConfigModuleHost({
+      loadCached: async () => [
+        {
+          plugins: {
+            local: { rules: { ruleA: {}, ruleB: {} } },
+          },
+          rules: { 'local/ruleA': 'error' },
+        },
+      ],
+      readSource: async (configPath) => {
+        readSourceCalls++;
+        return fs.promises.readFile(configPath);
+      },
+    });
+
+    try {
+      await host.loadConfigs(request('tx-opt', [cfg]));
+      // #loadCandidate reads source twice (before + after module eval).
+      expect(readSourceCalls).toBe(2);
+
+      // 1. activateConfigs WITHOUT prepare: 1 fingerprint read, 0 JSON.parse calls.
+      readSourceCalls = 0;
+      const parseSpy = rs.spyOn(JSON, 'parse');
+      try {
+        const res = await host.activateConfigs({
+          protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+          transactionId: 'tx-opt',
+          effectiveConfigIds: ['perf-opt'],
+        });
+        expect(readSourceCalls).toBe(1);
+        expect(parseSpy).not.toHaveBeenCalled();
+        expect(res.eslintPluginEntries).toEqual([
+          { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+        ]);
+
+        // 2. activateConfigs WITH prepare that only reads pluginConfigs/eslintPluginEntries:
+        //    2 fingerprint reads (pre + post prepare), STILL 0 JSON.parse calls.
+        readSourceCalls = 0;
+        let seenPluginConfigs = 0;
+        await host.activateConfigs(
+          {
+            protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+            transactionId: 'tx-opt',
+            effectiveConfigIds: ['perf-opt'],
+          },
+          undefined,
+          async (plan) => {
+            seenPluginConfigs = plan.pluginConfigs.length;
+          },
+        );
+        expect(seenPluginConfigs).toBe(1);
+        expect(readSourceCalls).toBe(2);
+        expect(parseSpy).not.toHaveBeenCalled();
+
+        // 3. Reading plan.configs[0].entries lazily restores full entries with eslintPlugins
+        //    and isolates mutations across activations.
+        let capturedEntries: Record<string, unknown>[] | undefined;
+        await host.activateConfigs(
+          {
+            protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+            transactionId: 'tx-opt',
+            effectiveConfigIds: ['perf-opt'],
+          },
+          undefined,
+          async (plan) => {
+            capturedEntries = plan.configs[0].entries;
+            (
+              capturedEntries[0].eslintPlugins as Record<
+                string,
+                { ruleNames: string[] }
+              >
+            ).local.ruleNames.push('mutated');
+          },
+        );
+        expect(parseSpy).toHaveBeenCalledTimes(1);
+        expect(capturedEntries?.[0]).toMatchObject({
+          eslintPlugins: {
+            local: { ruleNames: ['ruleA', 'ruleB', 'mutated'] },
+          },
+        });
+        const afterMutation = await host.activateConfigs({
+          protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+          transactionId: 'tx-opt',
+          effectiveConfigIds: ['perf-opt'],
+        });
+        expect(afterMutation.eslintPluginEntries).toEqual([
+          { prefix: 'local', ruleNames: ['ruleA', 'ruleB'] },
+        ]);
+
+        // 4. Lazy EffectiveConfigModule.entries preserves Object.keys, spread,
+        //    JSON.stringify, repeated-read identity, Object.freeze, and Object.seal.
+        const { plan: plainPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const plainCfg = plainPlan.configs[0];
+        expect(Object.keys(plainCfg)).toEqual([
+          'id',
+          'configPath',
+          'configDirectory',
+          'entries',
+          'sourceFingerprint',
+        ]);
+        const spreadCopy = { ...plainCfg };
+        expect(spreadCopy.entries).toBe(plainCfg.entries);
+        expect(JSON.parse(JSON.stringify(plainCfg))).toEqual(spreadCopy);
+
+        const { plan: frozenPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const frozenCfg = Object.freeze(frozenPlan.configs[0]);
+        const frozenEntries1 = frozenCfg.entries;
+        const frozenEntries2 = frozenCfg.entries;
+        expect(frozenEntries1).toBe(frozenEntries2);
+        expect(frozenEntries1[0]).toMatchObject({
+          eslintPlugins: { local: { ruleNames: ['ruleA', 'ruleB'] } },
+        });
+        expect(() => {
+          frozenCfg.entries = [];
+        }).toThrow(TypeError);
+
+        const { plan: sealedPlan } = await activateWithPlan(host, 'tx-opt', [
+          'perf-opt',
+        ]);
+        const sealedCfg = Object.seal(sealedPlan.configs[0]);
+        expect(sealedCfg.entries[0]).toMatchObject({
+          rules: { 'local/ruleA': 'error' },
+        });
+        const replacement = [{ rules: { 'no-console': 'off' } }];
+        sealedCfg.entries = replacement;
+        expect(sealedCfg.entries).toBe(replacement);
+      } finally {
+        parseSpy.mockRestore();
+      }
+    } finally {
+      host.deleteSession('tx-opt');
+      await cleanupTempDir(root);
+    }
+  });
+
+  test('rejects pending activateConfigs without prepare when session is deleted or replaced mid-flight', async () => {
+    const root = createTempDir();
+    const cfg = candidate(root, 'a', 'rslint.config.mjs');
+    fs.writeFileSync(
+      cfg.configPath,
+      'export default [{ plugins: { demo: { rules: { example: {} } } } }];\n',
+    );
+
+    try {
+      // 1. Immediate deleteSession while activateConfigs (without prepare) is pending
+      //    using the default file loader.
+      const defaultHost = new ConfigModuleHost();
+      await defaultHost.loadConfigs(request('tx', [cfg]));
+      const pendingImmediate = defaultHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx',
+        effectiveConfigIds: ['a'],
+      });
+      expect(defaultHost.deleteSession('tx')).toBe(true);
+      await expect(pendingImmediate).rejects.toThrow(
+        'unknown transaction "tx"',
+      );
+
+      // 2. deleteSession while the single fingerprint read is actively in flight
+      //    still rejects after await and preserves the single fingerprint read.
+      let readStarted = deferred<void>();
+      let releaseRead = deferred<void>();
+      let pauseReads = false;
+      let readCount = 0;
+      const inflightHost = new ConfigModuleHost({
+        loadCached: async () => [
+          { plugins: { demo: { rules: { example: {} } } } },
+        ],
+        readSource: async (configPath) => {
+          readCount++;
+          if (pauseReads) {
+            readStarted.resolve();
+            await releaseRead.promise;
+          }
+          return fs.promises.readFile(configPath);
+        },
+      });
+      await inflightHost.loadConfigs(request('tx-inflight', [cfg]));
+      readCount = 0;
+      pauseReads = true;
+
+      const pendingInflight = inflightHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-inflight',
+        effectiveConfigIds: ['a'],
+      });
+      await readStarted.promise;
+      expect(inflightHost.deleteSession('tx-inflight')).toBe(true);
+      releaseRead.resolve();
+      await expect(pendingInflight).rejects.toThrow(
+        'unknown transaction "tx-inflight"',
+      );
+      expect(readCount).toBe(1);
+
+      // 3. Deleting and re-registering a new session with the same transactionId
+      //    while activation is in flight still rejects the superseded activation.
+      pauseReads = false;
+      await inflightHost.loadConfigs(request('tx-replaced', [cfg]));
+      readStarted = deferred<void>();
+      releaseRead = deferred<void>();
+      pauseReads = true;
+
+      const pendingReplaced = inflightHost.activateConfigs({
+        protocolVersion: CONFIG_DISCOVERY_PROTOCOL_VERSION,
+        transactionId: 'tx-replaced',
+        effectiveConfigIds: ['a'],
+      });
+      await readStarted.promise;
+      expect(inflightHost.deleteSession('tx-replaced')).toBe(true);
+      pauseReads = false;
+      await inflightHost.loadConfigs(request('tx-replaced', [cfg]));
+      releaseRead.resolve();
+      await expect(pendingReplaced).rejects.toThrow(
+        'unknown transaction "tx-replaced"',
+      );
+      inflightHost.deleteSession('tx-replaced');
     } finally {
       await cleanupTempDir(root);
     }

@@ -3,7 +3,6 @@ import path from 'node:path';
 import { fingerprintConfigSource } from './config-source.js';
 
 import {
-  collectPluginMeta,
   loadConfigFile,
   loadConfigFileFresh,
   normalizeConfig,
@@ -61,11 +60,17 @@ interface StoredCandidate {
   result: StoredLoadResult;
 }
 
+type EntryPluginMetaMap = Record<string, { ruleNames: string[] }>;
+
 interface StoredLoadedResult {
   id: string;
   status: 'loaded';
-  /** Full normalized snapshot; `cloneWireEntries` drops Node-only `eslintPlugins` at the wire boundary. */
-  entriesJSON: string;
+  /** Clean wire snapshot with Node-only `eslintPlugins` already removed. */
+  wireEntriesJSON: string;
+  /** Pre-extracted plugin metadata so activation avoids re-parsing config JSON. */
+  hasPlugins: boolean;
+  eslintPluginEntries: ConfigModuleEslintPluginEntry[];
+  eslintPluginsPerEntry?: ReadonlyArray<EntryPluginMetaMap | undefined>;
   sourceFingerprint: string;
 }
 
@@ -166,11 +171,29 @@ function clonePluginEntries(
   }));
 }
 
-function cloneWireEntries(entriesJSON: string): Record<string, unknown>[] {
-  const entries = cloneEntries(entriesJSON);
-  for (const entry of entries) {
-    if (Object.hasOwn(entry, 'eslintPlugins')) {
-      delete entry.eslintPlugins;
+function isEntryPluginMetaMap(value: unknown): value is EntryPluginMetaMap {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneEntryPluginMeta(meta: EntryPluginMetaMap): EntryPluginMetaMap {
+  const copy: EntryPluginMetaMap = {};
+  for (const [prefix, entry] of Object.entries(meta)) {
+    copy[prefix] = { ruleNames: [...entry.ruleNames] };
+  }
+  return copy;
+}
+
+function cloneFullEntries(
+  result: StoredLoadedResult,
+): Record<string, unknown>[] {
+  const entries = cloneEntries(result.wireEntriesJSON);
+  const perEntry = result.eslintPluginsPerEntry;
+  if (perEntry) {
+    for (let i = 0; i < entries.length; i++) {
+      const ep = perEntry[i];
+      if (ep !== undefined) {
+        entries[i].eslintPlugins = cloneEntryPluginMeta(ep);
+      }
     }
   }
   return entries;
@@ -181,7 +204,7 @@ function cloneStoredResult(result: StoredLoadResult): ConfigModuleLoadResult {
     return {
       id: result.id,
       status: 'loaded',
-      entries: cloneWireEntries(result.entriesJSON),
+      entries: cloneEntries(result.wireEntriesJSON),
     };
   }
   return {
@@ -290,6 +313,27 @@ export class ConfigModuleHost {
     });
   }
 
+  #requireSession(transactionId: string): ConfigModuleSession {
+    const session = this.#sessions.get(transactionId);
+    if (!session) {
+      throw protocolError(
+        `unknown transaction ${JSON.stringify(transactionId)}`,
+      );
+    }
+    return session;
+  }
+
+  #assertSessionActive(
+    transactionId: string,
+    session: ConfigModuleSession,
+  ): void {
+    if (this.#sessions.get(transactionId) !== session) {
+      throw protocolError(
+        `unknown transaction ${JSON.stringify(transactionId)}`,
+      );
+    }
+  }
+
   /**
    * Build plugin-host inputs for exactly the effective IDs selected by Go.
    * Sources are fingerprinted here before plugin-host preparation; the
@@ -297,33 +341,96 @@ export class ConfigModuleHost {
    */
   async #summarizeEffectiveConfigs(
     transactionId: string,
+    session: ConfigModuleSession,
     effectiveConfigIds: readonly string[],
     signal?: AbortSignal,
+    includeConfigs = true,
   ): Promise<ConfigModuleActivationPlan> {
-    const session = this.#sessions.get(transactionId);
-    if (!session) {
-      throw protocolError(
-        `unknown transaction ${JSON.stringify(transactionId)}`,
-      );
-    }
     return this.#enqueue(session, async () => {
       assertNotAborted(signal);
+      this.#assertSessionActive(transactionId, session);
       const stored = this.#effectiveCandidates(session, effectiveConfigIds);
       await this.#verifyFingerprints(stored, 'load', signal);
 
-      const configs = stored.map(({ candidate, result }) => ({
-        id: candidate.id,
-        configPath: candidate.configPath,
-        configDirectory: candidate.configDirectory,
-        entries: cloneEntries(result.entriesJSON),
-        sourceFingerprint: result.sourceFingerprint,
-      }));
-      const { eslintPluginEntries, pluginConfigs } = collectPluginMeta(configs);
+      const byPrefix = new Map<string, Set<string>>();
+      const pluginConfigs: ConfigModulePluginDescriptor[] = [];
+      for (const { candidate, result } of stored) {
+        if (result.hasPlugins) {
+          pluginConfigs.push({
+            configPath: candidate.configPath,
+            configDirectory: candidate.configDirectory,
+            sourceFingerprint: result.sourceFingerprint,
+          });
+          for (const { prefix, ruleNames } of result.eslintPluginEntries) {
+            const existing = byPrefix.get(prefix);
+            if (existing) {
+              for (const name of ruleNames) {
+                existing.add(name);
+              }
+            } else {
+              byPrefix.set(prefix, new Set(ruleNames));
+            }
+          }
+        }
+      }
+      const eslintPluginEntries = [...byPrefix.entries()].map(
+        ([prefix, ruleNames]) => ({ prefix, ruleNames: [...ruleNames] }),
+      );
+
+      const configs: EffectiveConfigModule[] = includeConfigs
+        ? stored.map(({ candidate, result }) => {
+            let materialized: Record<string, unknown>[] | undefined;
+            const cfg: EffectiveConfigModule = {
+              id: candidate.id,
+              configPath: candidate.configPath,
+              configDirectory: candidate.configDirectory,
+              get entries(): Record<string, unknown>[] {
+                if (materialized === undefined) {
+                  materialized = cloneFullEntries(result);
+                }
+                if (
+                  Object.getOwnPropertyDescriptor(cfg, 'entries')?.configurable
+                ) {
+                  Object.defineProperty(cfg, 'entries', {
+                    value: materialized,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                  });
+                }
+                return materialized;
+              },
+              set entries(value: Record<string, unknown>[]) {
+                if (
+                  Object.getOwnPropertyDescriptor(cfg, 'entries')?.configurable
+                ) {
+                  materialized = value;
+                  Object.defineProperty(cfg, 'entries', {
+                    value,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                  });
+                  return;
+                }
+                if (Object.isFrozen(cfg)) {
+                  throw new TypeError(
+                    "Cannot assign to read only property 'entries' of object",
+                  );
+                }
+                materialized = value;
+              },
+              sourceFingerprint: result.sourceFingerprint,
+            };
+            return cfg;
+          })
+        : [];
+
       return {
         transactionId,
         configs,
-        eslintPluginEntries: clonePluginEntries(eslintPluginEntries),
-        pluginConfigs: pluginConfigs.map((descriptor) => ({ ...descriptor })),
+        eslintPluginEntries,
+        pluginConfigs,
       };
     });
   }
@@ -331,9 +438,9 @@ export class ConfigModuleHost {
   /**
    * Protocol-facing activation transaction.
    *
-   * Plugin workers re-import plugin-bearing config modules. The optional
-   * prepare callback therefore runs between two source-fingerprint checks.
-   * A caller cannot publish the normalized activation until every effective
+   * Plugin workers re-import plugin-bearing config modules. When a prepare
+   * callback is supplied, it runs between two source-fingerprint checks so a
+   * caller cannot publish the normalized activation until every effective
    * source still matches the bytes from which that activation was derived.
    */
   async activateConfigs(
@@ -342,19 +449,25 @@ export class ConfigModuleHost {
     prepare?: (plan: ConfigModuleActivationPlan) => Promise<void>,
   ): Promise<ActivateConfigsResponse> {
     this.#validateActivationRequest(request);
+    const session = this.#requireSession(request.transactionId);
     const plan = await this.#summarizeEffectiveConfigs(
       request.transactionId,
+      session,
       request.effectiveConfigIds,
       signal,
+      prepare !== undefined,
     );
     const response: ActivateConfigsResponse = {
       transactionId: plan.transactionId,
       eslintPluginEntries: clonePluginEntries(plan.eslintPluginEntries),
     };
     assertNotAborted(signal);
-    await prepare?.(plan);
-    assertNotAborted(signal);
-    await this.#verifyEffectiveConfigs(request, signal);
+    this.#assertSessionActive(request.transactionId, session);
+    if (prepare !== undefined) {
+      await prepare(plan);
+      assertNotAborted(signal);
+      await this.#verifyEffectiveConfigs(request, session, signal);
+    }
     return response;
   }
 
@@ -365,23 +478,21 @@ export class ConfigModuleHost {
    */
   async #verifyEffectiveConfigs(
     request: ActivateConfigsRequest,
+    session: ConfigModuleSession,
     signal?: AbortSignal,
   ): Promise<void> {
     this.#validateActivationRequest(request);
-    const session = this.#sessions.get(request.transactionId);
-    if (!session) {
-      throw protocolError(
-        `unknown transaction ${JSON.stringify(request.transactionId)}`,
-      );
-    }
+    this.#assertSessionActive(request.transactionId, session);
     await this.#enqueue(session, async () => {
       assertNotAborted(signal);
+      this.#assertSessionActive(request.transactionId, session);
       const stored = this.#effectiveCandidates(
         session,
         request.effectiveConfigIds,
       );
       await this.#verifyFingerprints(stored, 'plugin-prepare', signal);
     });
+    this.#assertSessionActive(request.transactionId, session);
   }
 
   /** Drop all normalized module state for a committed or aborted transaction. */
@@ -582,11 +693,41 @@ export class ConfigModuleHost {
         : this.#loadCached(candidate.configPath));
       failureCode = 'invalid';
       const normalized = normalizeConfig(rawConfig);
-      // This is the cross-process serialization boundary. Keeping one canonical
-      // JSON snapshot evaluates getters / `toJSON()` once and isolates session
-      // state from caller mutations; `cloneWireEntries` drops Node-only
-      // `eslintPlugins` rule lists when building `loadConfigs` wire responses.
-      const entriesJSON = JSON.stringify(normalized);
+      // Extract Node-only plugin metadata once before stripping `eslintPlugins`
+      // from the canonical wire JSON snapshot. Serializing once evaluates any
+      // getters / `toJSON()` once and isolates session state from mutations.
+      let hasPlugins = false;
+      const byPrefix = new Map<string, Set<string>>();
+      let eslintPluginsPerEntry:
+        Array<EntryPluginMetaMap | undefined> | undefined;
+      for (let i = 0; i < normalized.length; i++) {
+        const entry = normalized[i];
+        if (Object.hasOwn(entry, 'eslintPlugins')) {
+          const ep = entry.eslintPlugins;
+          if (isEntryPluginMetaMap(ep)) {
+            eslintPluginsPerEntry ??= new Array<EntryPluginMetaMap | undefined>(
+              normalized.length,
+            );
+            eslintPluginsPerEntry[i] = cloneEntryPluginMeta(ep);
+            for (const [prefix, meta] of Object.entries(ep)) {
+              hasPlugins = true;
+              const existing = byPrefix.get(prefix);
+              if (existing) {
+                for (const name of meta.ruleNames) {
+                  existing.add(name);
+                }
+              } else {
+                byPrefix.set(prefix, new Set(meta.ruleNames));
+              }
+            }
+          }
+          delete entry.eslintPlugins;
+        }
+      }
+      const wireEntriesJSON = JSON.stringify(normalized);
+      const eslintPluginEntries = [...byPrefix.entries()].map(
+        ([prefix, ruleNames]) => ({ prefix, ruleNames: [...ruleNames] }),
+      );
       const afterFingerprint = await this.#fingerprint(candidate.configPath);
       if (sourceFingerprint !== afterFingerprint) {
         throw new ConfigSourceChangedError(candidate.configPath);
@@ -594,7 +735,10 @@ export class ConfigModuleHost {
       return {
         id: candidate.id,
         status: 'loaded',
-        entriesJSON,
+        wireEntriesJSON,
+        hasPlugins,
+        eslintPluginEntries,
+        eslintPluginsPerEntry,
         sourceFingerprint: afterFingerprint,
       };
     } catch (error) {

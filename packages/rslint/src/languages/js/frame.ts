@@ -13,12 +13,42 @@ const HEADER = 40;
 const MASK = 0x1fffffff;
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-// Structural fields use the canonical visitor order. Wire node IDs already
-// provide identity; materialization needs no second object-to-ID index.
-const CHILD_FIELDS = FRAME_SCHEMAS.map(([type, fields]) =>
-  (VISITOR_KEYS[type] ?? FRAME_FALLBACK_CHILD_KEYS[type]).map((key) =>
-    fields.indexOf(key),
-  ),
+// Structural child fields use the canonical visitor order. Precompute bitmasks
+// per schema so Pass 2 links `.parent` pointers directly while materializing
+// fields instead of performing a separate third AST walk.
+// Masks reserve bit `fields.length` for synthetic `regex`/`value` slots, so all
+// schemas must stay within 30 fields to fit a non-negative 31-bit JS bitmask.
+const CHILD_FIELD_MASKS = FRAME_SCHEMAS.map(([type, fields]) => {
+  if (fields.length > 30) {
+    throw new Error(
+      `ESTree frame schema ${type} has ${fields.length} fields (max 30 for bitmask encoding)`,
+    );
+  }
+  let mask = 0;
+  for (const key of VISITOR_KEYS[type] ?? FRAME_FALLBACK_CHILD_KEYS[type]) {
+    const index = fields.indexOf(key);
+    if (index >= 0) mask |= 1 << index;
+  }
+  return mask;
+});
+const VISIBLE_FIELD_MASKS = FRAME_SCHEMAS.map(([, fields]) => {
+  let mask = 0;
+  for (let index = 0; index < fields.length; index++) {
+    if (fields[index][0] !== '$') mask |= 1 << index;
+  }
+  return mask;
+});
+const LITERAL_TYPE_ID = FRAME_SCHEMAS.findIndex(([type]) => type === 'Literal');
+const LITERAL_REGEX_PATTERN_INDEX =
+  LITERAL_TYPE_ID >= 0
+    ? FRAME_SCHEMAS[LITERAL_TYPE_ID][1].indexOf('$regexPattern')
+    : -1;
+const LITERAL_REGEX_FLAGS_INDEX =
+  LITERAL_TYPE_ID >= 0
+    ? FRAME_SCHEMAS[LITERAL_TYPE_ID][1].indexOf('$regexFlags')
+    : -1;
+const TEMPLATE_ELEMENT_TYPE_ID = FRAME_SCHEMAS.findIndex(
+  ([type]) => type === 'TemplateElement',
 );
 
 type FrameNode = ESTreeNode & Record<string, unknown>;
@@ -26,38 +56,29 @@ type NodeConstructor = new (
   start: number,
   end: number,
   loc: SourceLocation,
-  view: DataView,
-  base: number,
+  mask: number,
 ) => FrameNode;
 
 // A constructor per schema lets the runtime reserve a node's property storage
 // together. Only fields present on the wire get slots; optional fields stay
 // absent. These constructors capture schema constants, never a frame or AST.
-function makeNodeConstructor(
+function makeFixedNodeConstructor(
   type: string,
-  fields: readonly string[],
-  fixed = false,
+  keys: readonly string[],
 ): NodeConstructor {
   function Node(
     this: FrameNode,
     start: number,
     end: number,
     loc: SourceLocation,
-    view: DataView,
-    base: number,
   ): void {
     this.type = type;
     this.start = start;
     this.end = end;
     this.range = [start, end];
     this.loc = loc;
-    for (let index = 0; index < fields.length; index++) {
-      if (
-        fixed ||
-        (fields[index][0] !== '$' &&
-          view.getInt32(base + index * 4, true) >>> 29 !== 7)
-      )
-        this[fields[index]] = undefined;
+    for (let index = 0; index < keys.length; index++) {
+      this[keys[index]] = undefined;
     }
   }
   // Plugins receive ordinary objects with the usual Object prototype.
@@ -65,8 +86,32 @@ function makeNodeConstructor(
   return Node as unknown as NodeConstructor;
 }
 
+function makeFallbackNodeConstructor(
+  type: string,
+  fields: readonly string[],
+): NodeConstructor {
+  function Node(
+    this: FrameNode,
+    start: number,
+    end: number,
+    loc: SourceLocation,
+    mask: number,
+  ): void {
+    this.type = type;
+    this.start = start;
+    this.end = end;
+    this.range = [start, end];
+    this.loc = loc;
+    for (let index = 0; index < fields.length; index++) {
+      if ((mask & (1 << index)) !== 0) this[fields[index]] = undefined;
+    }
+  }
+  Node.prototype = Object.prototype;
+  return Node as unknown as NodeConstructor;
+}
+
 const NODE_CONSTRUCTORS = FRAME_SCHEMAS.map(([type, fields]) =>
-  makeNodeConstructor(type, fields),
+  makeFallbackNodeConstructor(type, fields),
 );
 
 // Keep the instance layout stable when a schema has different present fields
@@ -78,41 +123,23 @@ const NODE_VARIANTS = FRAME_SCHEMAS.map(
   () => new Map<number, NodeConstructor>(),
 );
 
-function constructorFor(
-  typeID: number,
-  view: DataView,
-  base: number,
-): NodeConstructor {
-  const schema = FRAME_SCHEMAS[typeID];
-  const type = schema[0],
-    fields = schema[1];
-  let mask = 0;
-  for (let index = 0; index < fields.length; index++) {
-    if (
-      fields[index][0] !== '$' &&
-      view.getInt32(base + index * 4, true) >>> 29 !== 7
-    )
-      mask |= 1 << index;
-  }
-  const extra =
-    (type === 'Literal' &&
-      view.getInt32(base + fields.indexOf('$regexPattern') * 4, true) >>> 29 ===
-        3 &&
-      view.getInt32(base + fields.indexOf('$regexFlags') * 4, true) >>> 29 ===
-        3) ||
-    type === 'TemplateElement';
-  if (extra) mask |= 1 << fields.length;
+function resolveNodeConstructor(typeID: number, mask: number): NodeConstructor {
   const variants = NODE_VARIANTS[typeID];
   const cached = variants.get(mask);
   if (cached) return cached;
   if (variants.size === 8) return NODE_CONSTRUCTORS[typeID];
+  const schema = FRAME_SCHEMAS[typeID];
+  const type = schema[0],
+    fields = schema[1];
   const keys: string[] = [];
   for (let index = 0; index < fields.length; index++) {
-    if (mask & (1 << index)) keys.push(fields[index]);
+    if ((mask & (1 << index)) !== 0) keys.push(fields[index]);
   }
-  if (extra) keys.push(type === 'Literal' ? 'regex' : 'value');
+  if ((mask & (1 << fields.length)) !== 0) {
+    keys.push(typeID === LITERAL_TYPE_ID ? 'regex' : 'value');
+  }
   keys.push('parent');
-  const constructor = makeNodeConstructor(type, keys, true);
+  const constructor = makeFixedNodeConstructor(type, keys);
   variants.set(mask, constructor);
   return constructor;
 }
@@ -277,8 +304,32 @@ export function decodeFrame(
     ));
   }
   const lineStarts = buildLineStartOffsets(text);
-  const typeAt = (index: number): number =>
-    view.getUint16(types + index * 2, true);
+  const aligned = IS_LITTLE_ENDIAN && (bytes.byteOffset & 3) === 0;
+  const typesU16 = aligned
+    ? new Uint16Array(bytes.buffer, bytes.byteOffset + types, count)
+    : null;
+  const startsU32 = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + starts, count)
+    : null;
+  const endsU32 = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + ends, count)
+    : null;
+  const valueStartsU32 = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + valueStarts, count)
+    : null;
+  const valuesU32 = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + values, valueCount)
+    : null;
+  const listsU32 = aligned
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset + lists, listWords)
+    : null;
+  const commentsU32 = aligned
+    ? new Uint32Array(
+        bytes.buffer,
+        bytes.byteOffset + commentsOffset,
+        commentCount * 3,
+      )
+    : null;
   const nodes = new Array<FrameNode>(count + 1);
   const stringData = Buffer.from(
     bytes.buffer,
@@ -293,7 +344,7 @@ export function decodeFrame(
     let value: string;
     if (encoded < 0) {
       const length = ~encoded;
-      const start = source + u32(base + 4),
+      const start = source + view.getUint32(base + 4, true),
         end = start + length;
       // Decode source spans into owned strings, never slices of the full text
       // or views of transport bytes. Chunk boundaries stay on UTF-8 scalars.
@@ -335,76 +386,199 @@ export function decodeFrame(
     return value;
   };
   const lineCursor = createLineCursor(lineStarts);
-  for (let id = 1; id <= count; id++) {
-    poll(id);
-    const start = u32(starts + (id - 1) * 4),
-      end = u32(ends + (id - 1) * 4);
-    const base = values + u32(valueStarts + (id - 1) * 4) * 4;
-    const Constructor = constructorFor(typeAt(id - 1), view, base);
-    nodes[id] = new Constructor(
-      start,
-      end,
-      lineCursor.locFromRange(start, end),
-      view,
-      base,
-    );
-  }
-  const readValue = (encoded: number): unknown => {
-    const payload = encoded & MASK;
-    switch (encoded >>> 29) {
-      case 0:
-        return null;
-      case 1:
-        return nodes[payload];
-      case 2: {
-        const base = lists + payload * 4,
-          length = u32(base),
-          result = new Array<ESTreeNode | null>(length);
-        for (let i = 0; i < length; i++) {
-          poll(i);
-          const id = u32(base + 4 + i * 4);
-          result[i] = id === 0 ? null : nodes[id];
+  if (aligned) {
+    const typesArr = typesU16!;
+    const startsArr = startsU32!;
+    const endsArr = endsU32!;
+    const valueStartsArr = valueStartsU32!;
+    const valuesArr = valuesU32!;
+    for (let id = 1; id <= count; id++) {
+      poll(id);
+      const idx = id - 1;
+      const start = startsArr[idx],
+        end = endsArr[idx];
+      const typeID = typesArr[idx];
+      const baseWord = valueStartsArr[idx];
+      const fields = FRAME_SCHEMAS[typeID][1];
+      const visibleMask = VISIBLE_FIELD_MASKS[typeID];
+      let mask = 0;
+      for (let index = 0; index < fields.length; index++) {
+        if (
+          (visibleMask & (1 << index)) !== 0 &&
+          valuesArr[baseWord + index] >>> 29 !== 7
+        ) {
+          mask |= 1 << index;
         }
-        return result;
       }
-      case 3:
-        return readString(payload);
-      case 4:
-        return false;
-      case 5:
-        return true;
-      case 6:
-        return view.getFloat64(numbers + payload * 8, true);
-      default:
-        return undefined;
+      if (
+        (typeID === LITERAL_TYPE_ID &&
+          valuesArr[baseWord + LITERAL_REGEX_PATTERN_INDEX] >>> 29 === 3 &&
+          valuesArr[baseWord + LITERAL_REGEX_FLAGS_INDEX] >>> 29 === 3) ||
+        typeID === TEMPLATE_ELEMENT_TYPE_ID
+      ) {
+        mask |= 1 << fields.length;
+      }
+      const Constructor = resolveNodeConstructor(typeID, mask);
+      nodes[id] = new Constructor(
+        start,
+        end,
+        lineCursor.locFromRange(start, end),
+        mask,
+      );
     }
-  };
+  } else {
+    for (let id = 1; id <= count; id++) {
+      poll(id);
+      const idx = id - 1;
+      const start = view.getUint32(starts + idx * 4, true),
+        end = view.getUint32(ends + idx * 4, true);
+      const typeID = view.getUint16(types + idx * 2, true);
+      const base = values + view.getUint32(valueStarts + idx * 4, true) * 4;
+      const fields = FRAME_SCHEMAS[typeID][1];
+      const visibleMask = VISIBLE_FIELD_MASKS[typeID];
+      let mask = 0;
+      for (let index = 0; index < fields.length; index++) {
+        if (
+          (visibleMask & (1 << index)) !== 0 &&
+          view.getUint32(base + index * 4, true) >>> 29 !== 7
+        ) {
+          mask |= 1 << index;
+        }
+      }
+      if (
+        (typeID === LITERAL_TYPE_ID &&
+          view.getUint32(base + LITERAL_REGEX_PATTERN_INDEX * 4, true) >>>
+            29 ===
+            3 &&
+          view.getUint32(base + LITERAL_REGEX_FLAGS_INDEX * 4, true) >>> 29 ===
+            3) ||
+        typeID === TEMPLATE_ELEMENT_TYPE_ID
+      ) {
+        mask |= 1 << fields.length;
+      }
+      const Constructor = resolveNodeConstructor(typeID, mask);
+      nodes[id] = new Constructor(
+        start,
+        end,
+        lineCursor.locFromRange(start, end),
+        mask,
+      );
+    }
+  }
+  // Pass 2: materialize node fields and link `.parent` pointers directly from
+  // each schema's precomputed child-field bitmask.
   for (let id = 1; id <= count; id++) {
     poll(id);
-    const node = nodes[id],
-      fields = FRAME_SCHEMAS[typeAt(id - 1)][1],
-      base = u32(valueStarts + (id - 1) * 4);
+    const idx = id - 1;
+    const node = nodes[id];
+    const typeID = typesU16
+      ? typesU16[idx]
+      : view.getUint16(types + idx * 2, true);
+    const fields = FRAME_SCHEMAS[typeID][1];
+    const childMask = CHILD_FIELD_MASKS[typeID];
+    const visibleMask = VISIBLE_FIELD_MASKS[typeID];
+    const baseWord = valueStartsU32
+      ? valueStartsU32[idx]
+      : view.getUint32(valueStarts + idx * 4, true);
     let pattern: unknown, flags: unknown, cooked: unknown, raw: unknown;
     for (let i = 0; i < fields.length; i++) {
-      const value = readValue(view.getInt32(values + (base + i) * 4, true));
-      switch (fields[i]) {
-        case '$regexPattern':
-          pattern = value;
+      const encoded = valuesU32
+        ? valuesU32[baseWord + i]
+        : view.getUint32(values + (baseWord + i) * 4, true);
+      const tag = encoded >>> 29;
+      if (tag === 7) continue;
+      const payload = encoded & MASK;
+      const isChild = (childMask & (1 << i)) !== 0;
+      let value: unknown;
+      switch (tag) {
+        case 0:
+          value = null;
           break;
-        case '$regexFlags':
-          flags = value;
+        case 1: {
+          const child = nodes[payload];
+          if (isChild) child.parent = node;
+          value = child;
           break;
-        case '$cooked':
-          cooked = value;
+        }
+        case 2: {
+          if (listsU32) {
+            const length = listsU32[payload];
+            const result = new Array<ESTreeNode | null>(length);
+            const listStart = payload + 1;
+            if (isChild) {
+              for (let j = 0; j < length; j++) {
+                poll(j);
+                const childID = listsU32[listStart + j];
+                if (childID === 0) {
+                  result[j] = null;
+                } else {
+                  const child = nodes[childID];
+                  child.parent = node;
+                  result[j] = child;
+                }
+              }
+            } else {
+              for (let j = 0; j < length; j++) {
+                poll(j);
+                const childID = listsU32[listStart + j];
+                result[j] = childID === 0 ? null : nodes[childID];
+              }
+            }
+            value = result;
+          } else {
+            const listBase = lists + payload * 4;
+            const length = view.getUint32(listBase, true);
+            const result = new Array<ESTreeNode | null>(length);
+            if (isChild) {
+              for (let j = 0; j < length; j++) {
+                poll(j);
+                const childID = view.getUint32(listBase + 4 + j * 4, true);
+                if (childID === 0) {
+                  result[j] = null;
+                } else {
+                  const child = nodes[childID];
+                  child.parent = node;
+                  result[j] = child;
+                }
+              }
+            } else {
+              for (let j = 0; j < length; j++) {
+                poll(j);
+                const childID = view.getUint32(listBase + 4 + j * 4, true);
+                result[j] = childID === 0 ? null : nodes[childID];
+              }
+            }
+            value = result;
+          }
           break;
-        case '$raw':
-          raw = value;
+        }
+        case 3:
+          value = readString(payload);
           break;
-        default:
-          if (value !== undefined) node[fields[i]] = value;
+        case 4:
+          value = false;
+          break;
+        case 5:
+          value = true;
+          break;
+        case 6:
+          value = view.getFloat64(numbers + payload * 8, true);
+          break;
+      }
+      const fieldName = fields[i];
+      if ((visibleMask & (1 << i)) !== 0) {
+        node[fieldName] = value;
+      } else if (fieldName === '$regexPattern') {
+        pattern = value;
+      } else if (fieldName === '$regexFlags') {
+        flags = value;
+      } else if (fieldName === '$cooked') {
+        cooked = value;
+      } else if (fieldName === '$raw') {
+        raw = value;
       }
     }
-    if (node.type === 'Literal') {
+    if (typeID === LITERAL_TYPE_ID) {
       if (typeof pattern === 'string' && typeof flags === 'string') {
         node.regex = { pattern, flags };
         try {
@@ -414,44 +588,12 @@ export function decodeFrame(
         }
       }
       if (typeof node.bigint === 'string') node.value = BigInt(node.bigint);
-    } else if (node.type === 'TemplateElement') {
+    } else if (typeID === TEMPLATE_ELEMENT_TYPE_ID) {
       node.value = { cooked, raw };
     }
   }
-  // Link complete nodes in the canonical visitor order. ESLint sets
-  // `Program.parent = null` (Traverser starts at `_traverse(ast, null)`).
+  // ESLint sets `Program.parent = null` (Traverser starts at `_traverse(ast, null)`).
   nodes[root].parent = null;
-  const stack = [root];
-  let visited = 0;
-  while (stack.length) {
-    poll(visited++);
-    const id = stack.pop()!;
-    const node = nodes[id];
-    const base = u32(valueStarts + (id - 1) * 4);
-    // Walk the private schema index without a per-node iterator.
-    const childFields = CHILD_FIELDS[typeAt(id - 1)];
-    for (let childIndex = 0; childIndex < childFields.length; childIndex++) {
-      const field = childFields[childIndex];
-      const encoded = view.getInt32(values + (base + field) * 4, true),
-        tag = encoded >>> 29,
-        payload = encoded & MASK;
-      if (tag === 0 || tag === 7) continue;
-      if (tag === 1) {
-        nodes[payload].parent = node;
-        stack.push(payload);
-      } else if (tag === 2) {
-        const list = lists + payload * 4,
-          length = u32(list);
-        for (let index = 0; index < length; index++) {
-          poll(index);
-          const childID = u32(list + (index + 1) * 4);
-          if (childID === 0) continue;
-          nodes[childID].parent = node;
-          stack.push(childID);
-        }
-      }
-    }
-  }
   const tokenTypes = new Uint8Array(tokenCount),
     tokenStarts = new Uint32Array(tokenCount),
     tokenEnds = new Uint32Array(tokenCount);
@@ -476,17 +618,25 @@ export function decodeFrame(
   } else {
     for (let index = 0; index < tokenCount; index++) {
       poll(index);
-      tokenStarts[index] = u32(tokenStartsOffset + index * 4);
-      tokenEnds[index] = u32(tokenEndsOffset + index * 4);
+      tokenStarts[index] = view.getUint32(tokenStartsOffset + index * 4, true);
+      tokenEnds[index] = view.getUint32(tokenEndsOffset + index * 4, true);
     }
   }
   const comments: DecodedFrame['comments'] = [];
   for (let index = 0; index < commentCount; index++) {
     poll(index);
-    const base = commentsOffset + index * 12,
-      kind = u32(base),
-      start = u32(base + 4),
-      end = u32(base + 8);
+    let kind: number, start: number, end: number;
+    if (commentsU32) {
+      const cIdx = index * 3;
+      kind = commentsU32[cIdx];
+      start = commentsU32[cIdx + 1];
+      end = commentsU32[cIdx + 2];
+    } else {
+      const base = commentsOffset + index * 12;
+      kind = view.getUint32(base, true);
+      start = view.getUint32(base + 4, true);
+      end = view.getUint32(base + 8, true);
+    }
     const type = kind === 1 ? 'Block' : kind === 2 ? 'Shebang' : 'Line';
     const valueEnd =
       kind === 1 && end - start >= 4 && text.endsWith('*/', end)
