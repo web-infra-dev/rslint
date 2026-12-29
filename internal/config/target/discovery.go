@@ -3,6 +3,7 @@ package target
 import (
 	"path"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -275,6 +276,15 @@ func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lin
 		}
 		childFullPath := tspath.NormalizePath(tspath.CombinePaths(r.normalizedScanRoot, childPath))
 		childPhysical := tspath.CombinePaths(physicalDirectory, name)
+		if strings.IndexByte(name, '\\') >= 0 && r.allProjectedDirectoriesMatch(
+			childFullPath,
+			childPhysical,
+			func(directory rslintconfig.DirectoryIdentity) bool {
+				return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, r.scanRoot, r.useCaseSensitive)
+			},
+		) {
+			continue
+		}
 		if r.allProjectedDirectoriesMatch(childFullPath, childPhysical, r.targetMatcher.CanPruneDirectoryEntry) {
 			continue
 		}
@@ -405,8 +415,13 @@ func (r *lintWalkRoot) processFile(
 		emitProjection(fileProjections[0])
 		return
 	}
+	hasBackslash := strings.IndexByte(name, '\\') >= 0
 	for _, dirProj := range nonExcludedDirProjections {
-		emitProjection(tspath.NormalizePath(tspath.CombinePaths(dirProj, name)))
+		projection := tspath.NormalizePath(tspath.CombinePaths(dirProj, name))
+		if hasBackslash && rslintconfig.IsDefaultExcludedPath(projection, r.scanRoot, r.useCaseSensitive) {
+			continue
+		}
+		emitProjection(projection)
 	}
 }
 

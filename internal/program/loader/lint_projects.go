@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"maps"
 	"runtime"
 	"sync"
 
@@ -305,25 +306,32 @@ func (s *Session) preParseServiceConfigs(
 	type refExpansionGroup struct {
 		targets []int
 		refs    []string
+		visited map[tspath.PathKey]struct{}
 	}
-	expanded := make(map[tspath.PathKey]struct{})
-	markExpanded := func(refStr string, parsed *tsoptions.ParsedCommandLine) {
-		expanded[hostfs.PathKey(refStr, "", cs)] = struct{}{}
+	addVisited := func(visited map[tspath.PathKey]struct{}, refStr string, parsed *tsoptions.ParsedCommandLine) {
+		visited[hostfs.PathKey(refStr, "", cs)] = struct{}{}
 		if cfgName := parsed.ConfigName().AsString(); cfgName != "" {
-			expanded[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)] = struct{}{}
+			visited[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)] = struct{}{}
 		}
 	}
-	isExpanded := func(refStr string, parsed *tsoptions.ParsedCommandLine) bool {
-		if _, ok := expanded[hostfs.PathKey(refStr, "", cs)]; ok {
+	isVisited := func(visited map[tspath.PathKey]struct{}, refStr string, parsed *tsoptions.ParsedCommandLine) bool {
+		if _, ok := visited[hostfs.PathKey(refStr, "", cs)]; ok {
 			return true
 		}
 		if cfgName := parsed.ConfigName().AsString(); cfgName != "" {
-			if _, ok := expanded[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)]; ok {
+			if _, ok := visited[hostfs.PathKey(tspath.NormalizePath(cfgName), "", cs)]; ok {
 				return true
 			}
 		}
 		return false
 	}
+
+	// Track the furthest reference index already expanded per exact solution
+	// config spelling (separate from per-group cycle detection) so shared
+	// project references reached by multiple groups or waves expand any
+	// additional [prevMax+1..maxPos] references in parallel without re-probing
+	// already-covered prefixes or dropping case-distinct spellings.
+	expandedMaxIdx := make(map[string]int)
 
 	var frontier []refExpansionGroup
 	for _, cfgPath := range refOwnersOrder {
@@ -340,7 +348,15 @@ func (s *Session) preParseServiceConfigs(
 		if maxPos < 0 {
 			continue
 		}
-		markExpanded(cfgPath, parsed)
+		prevMax := -1
+		if v, ok := expandedMaxIdx[cfgPath]; ok {
+			prevMax = v
+		}
+		if maxPos > prevMax {
+			expandedMaxIdx[cfgPath] = maxPos
+		}
+		groupVisited := make(map[tspath.PathKey]struct{}, 2)
+		addVisited(groupVisited, cfgPath, parsed)
 		groupRefs := make([]string, 0, maxPos+1)
 		groupSeen := make(map[string]struct{}, maxPos+1)
 		for j := 0; j <= maxPos; j++ {
@@ -359,6 +375,9 @@ func (s *Session) preParseServiceConfigs(
 				groupRefs = append(groupRefs, refStr)
 				continue
 			}
+			if j <= prevMax {
+				continue
+			}
 			if !probeFS.FileExists(refPath) {
 				continue
 			}
@@ -370,6 +389,7 @@ func (s *Session) preParseServiceConfigs(
 			frontier = append(frontier, refExpansionGroup{
 				targets: needed,
 				refs:    groupRefs,
+				visited: groupVisited,
 			})
 		}
 	}
@@ -405,7 +425,7 @@ func (s *Session) preParseServiceConfigs(
 					directOwners = append(directOwners, res.parsed)
 				}
 				if hasRefs && (opts == nil || !opts.DisableReferencedProjectLoad.IsTrue()) {
-					if isExpanded(refStr, res.parsed) {
+					if isVisited(group.visited, refStr, res.parsed) {
 						continue
 					}
 					refKey := hostfs.PathKey(refStr, "", cs)
@@ -439,15 +459,29 @@ func (s *Session) preParseServiceConfigs(
 			nestedMaxPos := predictNestedSolutionMaxPositions(candidateParsed, serviceTargets, unresolved, cs)
 			var nextGroupRefs []string
 			nextGroupSeen := make(map[string]struct{})
+			var nextVisited map[tspath.PathKey]struct{}
 			for solIdx, sol := range candidateSolutions {
 				maxPos := nestedMaxPos[solIdx]
 				if maxPos < 0 {
 					continue
 				}
-				if isExpanded(sol.refStr, sol.parsed) {
+				if nextVisited == nil {
+					nextVisited = maps.Clone(group.visited)
+					if nextVisited == nil {
+						nextVisited = make(map[tspath.PathKey]struct{}, len(candidateSolutions)*2)
+					}
+				}
+				if isVisited(nextVisited, sol.refStr, sol.parsed) {
 					continue
 				}
-				markExpanded(sol.refStr, sol.parsed)
+				addVisited(nextVisited, sol.refStr, sol.parsed)
+				prevMax := -1
+				if v, ok := expandedMaxIdx[sol.refStr]; ok {
+					prevMax = v
+				}
+				if maxPos > prevMax {
+					expandedMaxIdx[sol.refStr] = maxPos
+				}
 				rawRefs := sol.parsed.ResolvedProjectReferencePaths()
 				for j := 0; j <= maxPos; j++ {
 					refPath := rawRefs[j]
@@ -465,6 +499,9 @@ func (s *Session) preParseServiceConfigs(
 						nextGroupRefs = append(nextGroupRefs, refStr)
 						continue
 					}
+					if j <= prevMax {
+						continue
+					}
 					if !probeFS.FileExists(refPath) {
 						continue
 					}
@@ -478,6 +515,7 @@ func (s *Session) preParseServiceConfigs(
 				nextFrontier = append(nextFrontier, refExpansionGroup{
 					targets: unresolved,
 					refs:    nextGroupRefs,
+					visited: nextVisited,
 				})
 			}
 		}

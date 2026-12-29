@@ -145,6 +145,93 @@ type AccessibleDirectoryEntriesFS interface {
 	GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries
 }
 
+// CachedAccessibleDirectoryEntriesFS is implemented by VFS wrappers that cache
+// directory listings and can report an already-cached listing without issuing
+// any underlying filesystem calls on cache miss.
+type CachedAccessibleDirectoryEntriesFS interface {
+	CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool)
+}
+
+// CachedAccessibleEntriesWithCompleteness returns an already-cached directory
+// listing for path from fsys without triggering a cold directory read. It
+// returns ok == false whenever no cached listing is available or when an
+// uncached overlay layer may supply virtual entries outside the cached listing.
+func CachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+		if cached, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
+			return cached.CachedAccessibleEntriesWithCompleteness(path)
+		}
+		if overlay, ok := fsys.(*OverlayVFS); ok {
+			if len(overlay.VirtualFiles) > 0 {
+				return AccessibleDirectoryEntries{}, false
+			}
+			fsys = overlay.fs
+			continue
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		return AccessibleDirectoryEntries{}, false
+	}
+	return AccessibleDirectoryEntries{}, false
+}
+
+// HasVirtualOverlayEntries reports whether fsys or any wrapped filesystem
+// contains an [OverlayVFS] with at least one virtual file entry.
+func HasVirtualOverlayEntries(fsys vfs.FS) bool {
+	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+		if checker, ok := fsys.(interface{ HasVirtualOverlayEntries() bool }); ok {
+			return checker.HasVirtualOverlayEntries()
+		}
+		switch current := fsys.(type) {
+		case *OverlayVFS:
+			if current == nil {
+				return false
+			}
+			if len(current.VirtualFiles) > 0 {
+				return true
+			}
+			fsys = current.fs
+			continue
+		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.base
+			continue
+		case *cachedBOMSourceFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		case *bomTrackingDiskFS:
+			if current == nil {
+				return false
+			}
+			fsys = current.FS
+			continue
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		if baseProvider, ok := fsys.(interface{ BaseFS() vfs.FS }); ok {
+			if next := baseProvider.BaseFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
 type directoryEntriesCompletenessFS interface {
 	directoryEntriesComplete(path tspath.RootedDirectoryPath, entries vfs.Entries) bool
 }

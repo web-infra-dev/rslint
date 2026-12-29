@@ -341,10 +341,10 @@ type ConfigProbeCursor struct {
 // config cache. Ordered Find calls remain the sole writers to authoritative
 // config hits and misses.
 type ConfigProber struct {
-	discovery *TypeScriptProjectDiscovery
-	fs        vfs.FS
-	entriesFS AccessibleDirectoryEntriesFS
-	slots     map[*dirEntry][2]probeSlotState
+	discovery        *TypeScriptProjectDiscovery
+	fs               vfs.FS
+	useCachedEntries bool
+	slots            map[*dirEntry][2]probeSlotState
 }
 
 // NewConfigProber returns a speculative config prober sharing d's directory
@@ -354,63 +354,38 @@ func (d *TypeScriptProjectDiscovery) NewConfigProber(probeFS vfs.FS) *ConfigProb
 	if probeFS == nil {
 		probeFS = d.fs
 	}
-	var entriesFS AccessibleDirectoryEntriesFS
-	if candidate, ok := probeFS.(AccessibleDirectoryEntriesFS); ok && !hasVirtualTSConfigFile(probeFS) {
-		entriesFS = candidate
-	}
 	return &ConfigProber{
-		discovery: d,
-		fs:        probeFS,
-		entriesFS: entriesFS,
-		slots:     make(map[*dirEntry][2]probeSlotState),
+		discovery:        d,
+		fs:               probeFS,
+		useCachedEntries: !HasVirtualOverlayEntries(probeFS) && supportsCachedDirectoryEntries(probeFS),
+		slots:            make(map[*dirEntry][2]probeSlotState),
 	}
 }
 
-// hasVirtualTSConfigFile reports whether any OverlayVFS layer in fsys overlays
-// a tsconfig.json or jsconfig.json file. When one is present, direct FileExists
-// probes remain necessary so realpath-aliased virtual configs are never missed
-// by a lexical directory listing.
-func hasVirtualTSConfigFile(fsys vfs.FS) bool {
-	for fsys != nil {
+func supportsCachedDirectoryEntries(fsys vfs.FS) bool {
+	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
 		switch current := fsys.(type) {
-		case *OverlayVFS:
-			if current == nil {
-				return false
-			}
-			for virtualPath := range current.VirtualFiles {
-				base := tspath.CaseInsensitive.Canonicalize(tspath.GetBaseFileName(virtualPath))
-				if base == typeScriptConfigFileNames[0] || base == typeScriptConfigFileNames[1] {
-					return true
-				}
-			}
-			fsys = current.fs
-			continue
 		case *bundledBOMSourceFS:
 			if current == nil {
 				return false
 			}
 			fsys = current.base
 			continue
-		case *cachedBOMSourceFS:
-			if current == nil {
+		case *OverlayVFS:
+			if current == nil || len(current.VirtualFiles) > 0 {
 				return false
 			}
-			fsys = current.FS
-			continue
-		case *bomTrackingDiskFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
+			fsys = current.fs
 			continue
 		}
+		if _, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
+			return true
+		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			next := provider.SourceSnapshotFS()
-			if next == nil || next == fsys {
-				return false
+			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
 			}
-			fsys = next
-			continue
 		}
 		return false
 	}
@@ -462,10 +437,9 @@ func (p *ConfigProber) dirSlotExists(dir *dirEntry, index int) (string, bool) {
 	case probeSlotExists:
 		return tspath.ResolvePath(dir.dir, typeScriptConfigFileNames[index]), true
 	}
-	if p.entriesFS != nil && states[0] == probeSlotUnknown && states[1] == probeSlotUnknown {
+	if p.useCachedEntries && states[0] == probeSlotUnknown && states[1] == probeSlotUnknown {
 		if rootedDir, ok := RootedDirectoryPath(dir.dir); ok {
-			entries := p.entriesFS.GetAccessibleEntriesWithCompleteness(rootedDir)
-			if entries.IsComplete() {
+			if entries, hit := CachedAccessibleEntriesWithCompleteness(p.fs, rootedDir); hit && entries.IsComplete() {
 				useCaseSensitive := VFSCaseSensitive(p.fs)
 				for i, cfgName := range typeScriptConfigFileNames {
 					if !hasConfigEntryName(entries.Files, entries.Symlinks, cfgName, useCaseSensitive) {

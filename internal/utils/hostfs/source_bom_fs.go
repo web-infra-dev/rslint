@@ -430,10 +430,11 @@ type cachedBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS                       = (*cachedBOMSourceFS)(nil)
-	_ utils.BOMSource              = (*cachedBOMSourceFS)(nil)
-	_ AccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
-	_ overlayManifestFS            = (*cachedBOMSourceFS)(nil)
+	_ vfs.FS                             = (*cachedBOMSourceFS)(nil)
+	_ utils.BOMSource                    = (*cachedBOMSourceFS)(nil)
+	_ AccessibleDirectoryEntriesFS       = (*cachedBOMSourceFS)(nil)
+	_ CachedAccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
+	_ overlayManifestFS                  = (*cachedBOMSourceFS)(nil)
 )
 
 func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
@@ -516,6 +517,17 @@ func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 	return actual
 }
 
+func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+	if f == nil {
+		return AccessibleDirectoryEntries{}, false
+	}
+	gen := f.metadata.Load()
+	if cached, ok := gen.entries.Load(path); ok {
+		return cached, true
+	}
+	return AccessibleDirectoryEntries{}, false
+}
+
 func (f *cachedBOMSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
 	defer f.reset(false)
 	return f.FS.WriteFile(path, data)
@@ -542,10 +554,11 @@ type bundledBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS                       = (*bundledBOMSourceFS)(nil)
-	_ utils.BOMSource              = (*bundledBOMSourceFS)(nil)
-	_ AccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
-	_ overlayManifestFS            = (*bundledBOMSourceFS)(nil)
+	_ vfs.FS                             = (*bundledBOMSourceFS)(nil)
+	_ utils.BOMSource                    = (*bundledBOMSourceFS)(nil)
+	_ AccessibleDirectoryEntriesFS       = (*bundledBOMSourceFS)(nil)
+	_ CachedAccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
+	_ overlayManifestFS                  = (*bundledBOMSourceFS)(nil)
 )
 
 func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
@@ -586,4 +599,11 @@ func (f *bundledBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.Ro
 		}
 	}
 	return getAccessibleEntriesComplete(f.base, path)
+}
+
+func (f *bundledBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+	if f == nil || bundled.IsBundled(path.AsString()) {
+		return AccessibleDirectoryEntries{}, false
+	}
+	return CachedAccessibleEntriesWithCompleteness(f.base, path)
 }
