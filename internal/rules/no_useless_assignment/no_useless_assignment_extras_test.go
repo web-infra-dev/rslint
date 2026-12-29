@@ -5280,6 +5280,80 @@ export function f1(c: boolean) {
 				{MessageId: "unnecessaryAssignment", Line: 11, Column: 7},
 			},
 		},
+		// Depth-limit boundary: a throwing class static block inside a depth-5
+		// nested block must not let outer frames resume onto unreachable reads.
+		{
+			Code: `function f(a: boolean, b: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    if (b) {
+      {
+        const C = class { static { throw new Error(); } };
+        use(C);
+      }
+      return x;
+    }
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(a: boolean, b: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    if (b) {
+      const C = class { static { throw new Error(); } };
+      use(C);
+      return x;
+    }
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		{
+			Code: `function f(a: boolean, b: boolean, c: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    const y = 2;
+    if (b) {
+      if (c) {
+        use(y);
+        const C = class { static { throw new Error(); } };
+        use(C);
+      } else {
+        return;
+      }
+      return x;
+    }
+  }
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unnecessaryAssignment", Line: 2, Column: 9}},
+		},
+		// Deeply nested functions with uncaptured and captured locals stay linear
+		// and preserve exact reporting.
+		{
+			Code: `function f0(sink: (...xs: unknown[]) => void) {
+  let v0 = 1;
+  function f1() {
+    const v1 = 1;
+    function f2() {
+      let v2 = 1;
+      function f3() {
+        sink(v1);
+      }
+      v2 = 2;
+      sink(v2, f3);
+    }
+    return f2;
+  }
+  v0 = 2;
+  sink(v0, f1);
+}`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unnecessaryAssignment", Line: 2, Column: 7},
+				{MessageId: "unnecessaryAssignment", Line: 6, Column: 11},
+			},
+		},
 	}
 
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUselessAssignmentRule, valid, invalid)
@@ -5602,6 +5676,19 @@ func BenchmarkNoUselessAssignmentNestedBlocksExportsAndCaptures(b *testing.B) {
 	b.Run("PropertyAndElementAssignments", func(b *testing.B) {
 		runNoUselessAssignmentBenchmark(b, "/prop_assign.ts", propAssign.String(), core.ScriptKindTS, false)
 	})
+
+	var deepNested strings.Builder
+	deepNested.WriteString("declare function sink(...xs: unknown[]): void;\n")
+	for i := range 32 {
+		fmt.Fprintf(&deepNested, "function f%d() {\n  const v%d = 1;\n", i, i)
+	}
+	deepNested.WriteString("  sink();\n")
+	for i := 31; i >= 0; i-- {
+		fmt.Fprintf(&deepNested, "  return f%d;\n}\n", i)
+	}
+	b.Run("DeeplyNestedFunctions", func(b *testing.B) {
+		runNoUselessAssignmentBenchmark(b, "/deep_nested.ts", deepNested.String(), core.ScriptKindTS, false)
+	})
 }
 
 // TestFastLivenessWalkerDifferentialParity compares the full fast-path + CFG
@@ -5710,6 +5797,89 @@ func TestFastLivenessWalkerDifferentialParity(t *testing.T) {
 		walk(sf.AsNode())
 		reportAssignmentsWithFastPath(&ctx, &collector, useFastPath)
 		return positions
+	}
+
+	// Explicit parity cases for depth-limit throwing static blocks (with and
+	// without braces around `const C` and `use(C)`) and deeply nested functions.
+	explicitCases := []struct {
+		name   string
+		source string
+	}{
+		{
+			name: "depth5 throwing static block with braces",
+			source: `export function f(a: boolean, b: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    if (b) {
+      {
+        const C = class { static { throw new Error(); } };
+        use(C);
+      }
+      return x;
+    }
+  }
+}`,
+		},
+		{
+			name: "depth5 throwing static block without braces",
+			source: `export function f(a: boolean, b: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    if (b) {
+      const C = class { static { throw new Error(); } };
+      use(C);
+      return x;
+    }
+  }
+}`,
+		},
+		{
+			name: "depth5 throwing static block inside if-else with outer frame paused",
+			source: `export function f(a: boolean, b: boolean, c: boolean, use: (v: unknown) => void) {
+  const x = 1;
+  if (a) {
+    const y = 2;
+    if (b) {
+      if (c) {
+        use(y);
+        const C = class { static { throw new Error(); } };
+        use(C);
+      } else {
+        return;
+      }
+      return x;
+    }
+  }
+}`,
+		},
+		{
+			name: "32-level deeply nested functions",
+			source: func() string {
+				var sb strings.Builder
+				sb.WriteString("declare function sink(...xs: unknown[]): void;\n")
+				for i := range 32 {
+					fmt.Fprintf(&sb, "function f%d() {\n  const v%d = 1;\n", i, i)
+				}
+				sb.WriteString("  sink();\n")
+				for i := 31; i >= 0; i-- {
+					fmt.Fprintf(&sb, "  return f%d;\n}\n", i)
+				}
+				return sb.String()
+			}(),
+		},
+	}
+	for _, tc := range explicitCases {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/parity.ts",
+			PathKey:  "/parity.ts",
+		}, tc.source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		gotFast := runMode(sf, true)
+		gotCFG := runMode(sf, false)
+		if !slices.Equal(gotFast, gotCFG) {
+			t.Fatalf("%s mismatch: fast=%v cfg=%v\n%s", tc.name, gotFast, gotCFG, tc.source)
+		}
 	}
 
 	for trial := range 400 {

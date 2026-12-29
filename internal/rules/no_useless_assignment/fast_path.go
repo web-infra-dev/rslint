@@ -84,8 +84,9 @@ type fastLivenessWalker struct {
 	exprReads            []exprRead
 	runSymbols           []*assignedSymbol
 	deferredClosures     []*ast.Node
+	scannedClosures      map[*ast.Node]bool
 	captureNames         map[string]struct{}
-	captureSymbols          map[*ast.Symbol]*assignedSymbol
+	captureSymbols       map[*ast.Symbol]*assignedSymbol
 }
 
 func runFastLiveness(ctx *rule.RuleContext, collector *assignments) {
@@ -196,6 +197,12 @@ func (w *fastLivenessWalker) enterChild() int {
 		w.frames[i].depth++
 	}
 	for w.minActiveFrame < len(w.frames) && w.frames[w.minActiveFrame].depth > maxChildScanDepth {
+		// Once an outer frame exceeds maxChildScanDepth, we stop checking whether
+		// deeper statements can complete normally on its behalf (for example, a
+		// throwing class static block in a nested block). Clear the frame so it
+		// falls back to CFG analysis instead of resuming past an unchecked subtree.
+		w.frames[w.minActiveFrame].active = 0
+		w.frames[w.minActiveFrame].singleActive = 0
 		w.minActiveFrame++
 	}
 	return savedMin
@@ -716,6 +723,9 @@ func (w *fastLivenessWalker) checkDeferredClosures() {
 		clear(w.captureNames)
 		clear(w.captureSymbols)
 	}
+	if w.scannedClosures == nil {
+		w.scannedClosures = make(map[*ast.Node]bool)
+	}
 	for _, s := range w.runSymbols[:remaining] {
 		w.captureSymbols[s.sym] = s
 		w.captureNames[s.sym.Name()] = struct{}{}
@@ -741,9 +751,23 @@ func (w *fastLivenessWalker) checkDeferredClosures() {
 			}
 			return false
 		}
+		// Never re-enter a nested closure root already scanned by an outer
+		// block's checkDeferredClosures so deeply nested functions stay O(N);
+		// any remaining captures are resolved in one shared pass by
+		// collectRemainingReads.
+		if cfg.IsRoot(n) {
+			if w.scannedClosures[n] {
+				return false
+			}
+			w.scannedClosures[n] = true
+		}
 		return visitPrunedChildren(n, visit)
 	}
 	for _, fn := range w.deferredClosures {
+		if w.scannedClosures[fn] {
+			continue
+		}
+		w.scannedClosures[fn] = true
 		fnName := fn.Name()
 		fn.ForEachChild(func(child *ast.Node) bool {
 			if child == fnName {
@@ -854,57 +878,73 @@ func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
 	}
 
 	visitedRoots := make(map[*ast.Node]bool, len(namesByRoot))
-	var activeSetsBuf [4]map[string]bool
-	activeSets := activeSetsBuf[:0]
+	activeNameCounts := make(map[string]int, len(c.bySymbol))
+	pushNames := func(names map[string]bool) {
+		for name := range names {
+			activeNameCounts[name]++
+		}
+	}
+	popNames := func(names map[string]bool) {
+		for name := range names {
+			if count := activeNameCounts[name] - 1; count > 0 {
+				activeNameCounts[name] = count
+			} else {
+				delete(activeNameCounts, name)
+			}
+		}
+	}
+	fileNames := namesByRoot[file]
+	fileNamesActive := false
 	inFileScan := false
+	activeDepth := 0
 
 	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		if n.Kind == ast.KindIdentifier {
-			text := n.Text()
-			start := 0
-			if inFileScan && fileRootRemaining == 0 {
-				start = 1
-			}
-			matched := false
-			for _, set := range activeSets[start:] {
-				if set[text] {
-					matched = true
-					break
-				}
-			}
-			if !matched || !isRead(n) {
+			if activeNameCounts[n.Text()] == 0 || !isRead(n) {
 				return false
 			}
 			if s := c.bySymbol[ctx.Refs.ResolveInFile(n)]; s != nil {
 				if !c.addRead(s, n) && s.root == file {
 					fileRootRemaining--
+					if fileRootRemaining == 0 && fileNamesActive {
+						popNames(fileNames)
+						fileNamesActive = false
+					}
 				}
 			}
 			if len(c.bySymbol) == 0 {
 				return true
 			}
-			return inFileScan && fileRootRemaining == 0 && len(activeSets) == 1
+			return inFileScan && fileRootRemaining == 0 && activeDepth == 1
 		}
 		if subNames := namesByRoot[n]; subNames != nil && !visitedRoots[n] {
 			visitedRoots[n] = true
-			activeSets = append(activeSets, subNames)
+			pushNames(subNames)
+			activeDepth++
 			stopped := visitPrunedChildren(n, visit)
-			activeSets = activeSets[:len(activeSets)-1]
+			activeDepth--
+			popNames(subNames)
 			if stopped || len(c.bySymbol) == 0 {
 				return true
 			}
-			return inFileScan && fileRootRemaining == 0 && len(activeSets) == 1
+			return inFileScan && fileRootRemaining == 0 && activeDepth == 1
 		}
 		return visitPrunedChildren(n, visit)
 	}
 
-	if fileNames := namesByRoot[file]; fileNames != nil {
+	if fileNames != nil {
 		visitedRoots[file] = true
 		inFileScan = true
-		activeSets = append(activeSets, fileNames)
+		fileNamesActive = true
+		activeDepth = 1
+		pushNames(fileNames)
 		file.ForEachChild(visit)
-		activeSets = activeSets[:0]
+		if fileNamesActive {
+			popNames(fileNames)
+			fileNamesActive = false
+		}
+		activeDepth = 0
 		inFileScan = false
 		if len(c.bySymbol) == 0 {
 			return
@@ -921,8 +961,11 @@ func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
 			continue
 		}
 		visitedRoots[root] = true
-		activeSets = append(activeSets[:0], rootNames)
+		pushNames(rootNames)
+		activeDepth = 1
 		root.ForEachChild(visit)
+		activeDepth = 0
+		popNames(rootNames)
 		if len(c.bySymbol) == 0 {
 			return
 		}
