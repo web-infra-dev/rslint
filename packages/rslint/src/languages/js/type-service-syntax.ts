@@ -362,68 +362,184 @@ const fieldAliases: Readonly<
   },
 };
 
-function syntaxFields(
-  raw: Readonly<Node>,
+interface StaticSyntaxFields {
+  /** Base static keys (deduplicated, without trailing `jsDoc`). */
+  readonly baseList: readonly string[];
+  /** Complete static keys (deduplicated, including `jsDoc` when static). */
+  readonly ownKeysList: readonly string[];
+  /** O(1) membership lookup for all static keys (including static `jsDoc`). */
+  readonly set: ReadonlySet<string>;
+  readonly hasStaticJsDoc: boolean;
+}
+
+const staticSyntaxFieldsCache = new WeakMap<
+  JsDocKinds,
+  Map<number, StaticSyntaxFields>
+>();
+
+const sharedWtf8Decoder = new Wtf8Decoder('utf-8', { ignoreBOM: true });
+
+function getStaticSyntaxFields(
+  kind: SyntaxKind,
   jsDocKinds: JsDocKinds,
   canExposeSymbol: boolean,
-): string[] {
-  const kind = publicSyntaxKind(raw);
+): StaticSyntaxFields {
+  let byKind = staticSyntaxFieldsCache.get(jsDocKinds);
+  if (!byKind) {
+    byKind = new Map();
+    staticSyntaxFieldsCache.set(jsDocKinds, byKind);
+  }
+  const cacheKey = (kind << 1) | (canExposeSymbol ? 1 : 0);
+  let cached = byKind.get(cacheKey);
+  if (cached) return cached;
+
   const aliases = fieldAliases[kind];
-  const fields = [
-    'pos',
-    'end',
-    'kind',
-    'flags',
-    'parent',
-    'original',
-    ...(scalarFields[kind] ?? []),
-  ];
+  const baseList: string[] = [];
+  const set = new Set<string>();
+  const add = (key: string) => {
+    if (!set.has(key)) {
+      set.add(key);
+      baseList.push(key);
+    }
+  };
+
+  add('pos');
+  add('end');
+  add('kind');
+  add('flags');
+  add('parent');
+  add('original');
+  const scalars = scalarFields[kind];
+  if (scalars) {
+    for (let i = 0; i < scalars.length; i++) add(scalars[i]);
+  }
   if (
     canExposeSymbol &&
     (declarationSymbolOwnFieldKinds.has(kind) ||
       expressionSymbolKinds.has(kind))
   ) {
-    fields.push('symbol');
+    add('symbol');
   }
-  for (const key of childProperties[kind] ?? []) {
-    if (key === undefined || aliases?.[key] === false) continue;
-    if (key === 'postfixToken') {
-      fields.push('questionToken');
-      if (
-        kind !== SyntaxKind.MethodSignature &&
-        kind !== SyntaxKind.PropertySignature
-      ) {
-        fields.push('exclamationToken');
+  const children = childProperties[kind];
+  if (children) {
+    for (let i = 0; i < children.length; i++) {
+      const key = children[i];
+      if (key === undefined || aliases?.[key] === false) continue;
+      if (key === 'postfixToken') {
+        add('questionToken');
+        if (
+          kind !== SyntaxKind.MethodSignature &&
+          kind !== SyntaxKind.PropertySignature
+        ) {
+          add('exclamationToken');
+        }
+        continue;
       }
-      continue;
+      add(key);
     }
-    fields.push(key);
   }
   if (aliases) {
     for (const key of Object.keys(aliases)) {
-      if (aliases[key] !== false) fields.push(key);
+      if (aliases[key] !== false) add(key);
     }
   }
   if (
     kind >= SyntaxKind.FirstLiteralToken &&
     kind <= SyntaxKind.LastTemplateToken
   ) {
-    fields.push('text');
+    add('text');
   }
   if (
     kind >= SyntaxKind.FirstTemplateToken &&
     kind <= SyntaxKind.LastTemplateToken
   ) {
-    fields.push('rawText', 'templateFlags');
-  }
-  for (const key of ['operator', 'token', 'keywordToken']) {
-    if (getProp(raw, key) !== undefined) fields.push(key);
+    add('rawText');
+    add('templateFlags');
   }
   const kindName = SyntaxKind[kind];
-  if ((kindName && jsDocKinds[kindName]) || raw.flags & NodeFlags.HasJSDoc) {
-    fields.push('jsDoc');
+  const hasStaticJsDoc = Boolean(kindName && jsDocKinds[kindName]);
+  const ownKeysList =
+    hasStaticJsDoc && !set.has('jsDoc') ? [...baseList, 'jsDoc'] : baseList;
+  if (hasStaticJsDoc) {
+    set.add('jsDoc');
   }
-  return fields;
+
+  cached = { baseList, ownKeysList, set, hasStaticJsDoc };
+  byKind.set(cacheKey, cached);
+  return cached;
+}
+
+function hasSyntaxField(
+  raw: Readonly<Node>,
+  key: PropertyKey,
+  jsDocKinds: JsDocKinds,
+  canExposeSymbol: boolean,
+): boolean {
+  if (typeof key !== 'string') return false;
+  const kind = publicSyntaxKind(raw);
+  if (getStaticSyntaxFields(kind, jsDocKinds, canExposeSymbol).set.has(key)) {
+    return true;
+  }
+  if (key === 'jsDoc') {
+    return (raw.flags & NodeFlags.HasJSDoc) !== 0;
+  }
+  if (key === 'operator' || key === 'token' || key === 'keywordToken') {
+    return getProp(raw, key) !== undefined;
+  }
+  return false;
+}
+
+function ownSyntaxKeys(
+  raw: Readonly<Node>,
+  target: object,
+  jsDocKinds: JsDocKinds,
+  canExposeSymbol: boolean,
+): (string | symbol)[] {
+  const kind = publicSyntaxKind(raw);
+  const stat = getStaticSyntaxFields(kind, jsDocKinds, canExposeSymbol);
+  const hasOperator = getProp(raw, 'operator') !== undefined;
+  const hasToken = getProp(raw, 'token') !== undefined;
+  const hasKeywordToken = getProp(raw, 'keywordToken') !== undefined;
+  const hasDynamicJsDoc =
+    !stat.hasStaticJsDoc && (raw.flags & NodeFlags.HasJSDoc) !== 0;
+  const targetKeys = Reflect.ownKeys(target);
+
+  if (
+    !hasOperator &&
+    !hasToken &&
+    !hasKeywordToken &&
+    !hasDynamicJsDoc &&
+    targetKeys.length === 0
+  ) {
+    return stat.ownKeysList.slice();
+  }
+
+  const out: (string | symbol)[] = stat.baseList.slice();
+  const seen = new Set<string | symbol>(stat.baseList);
+  if (hasOperator && !seen.has('operator')) {
+    seen.add('operator');
+    out.push('operator');
+  }
+  if (hasToken && !seen.has('token')) {
+    seen.add('token');
+    out.push('token');
+  }
+  if (hasKeywordToken && !seen.has('keywordToken')) {
+    seen.add('keywordToken');
+    out.push('keywordToken');
+  }
+  if ((stat.hasStaticJsDoc || hasDynamicJsDoc) && !seen.has('jsDoc')) {
+    seen.add('jsDoc');
+    out.push('jsDoc');
+  }
+  for (let i = 0; i < targetKeys.length; i++) {
+    const k = targetKeys[i];
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(k);
+    }
+  }
+  return out;
 }
 
 type ReadSyntax = (
@@ -514,7 +630,7 @@ function syntaxView(
       const node = load();
       if (key === 'assertHasRealPosition') return needsRealPosition(node);
       return (
-        syntaxFields(node, jsDocKinds, canExposeSymbol).includes(String(key)) ||
+        hasSyntaxField(node, key, jsDocKinds, canExposeSymbol) ||
         (key === 'text' &&
           (node.kind === SyntaxKind.Identifier ||
             node.kind === SyntaxKind.PrivateIdentifier)) ||
@@ -523,18 +639,13 @@ function syntaxView(
     },
     ownKeys(t) {
       ensure();
-      return [
-        ...new Set([
-          ...syntaxFields(load(), jsDocKinds, canExposeSymbol),
-          ...Reflect.ownKeys(t),
-        ]),
-      ];
+      return ownSyntaxKeys(load(), t, jsDocKinds, canExposeSymbol);
     },
     getOwnPropertyDescriptor(t, key) {
       ensure();
       return (
         Reflect.getOwnPropertyDescriptor(t, key) ??
-        (syntaxFields(load(), jsDocKinds, canExposeSymbol).includes(String(key))
+        (hasSyntaxField(load(), key, jsDocKinds, canExposeSymbol)
           ? {
               configurable: true,
               enumerable: true,
@@ -699,10 +810,7 @@ function assertHasRealPosition(
 }
 
 function readSubtree(tree: Readonly<Uint8Array>): RemoteNode {
-  const reader = new RemoteSourceFile(
-    tree,
-    new Wtf8Decoder('utf-8', { ignoreBOM: true }),
-  );
+  const reader = new RemoteSourceFile(tree, sharedWtf8Decoder);
   const root = new RemoteNode(
     reader.view,
     1,
@@ -1021,18 +1129,51 @@ export class GenerationSyntaxViews {
     tree: Readonly<Uint8Array>,
     expected?: Readonly<{ file: string; text: string }>,
   ): RemoteSourceFile {
-    const source = new RemoteSourceFile(
-      Uint8Array.from(tree),
-      new Wtf8Decoder('utf-8', { ignoreBOM: true }),
-    );
+    if (expected) {
+      const previous = this.cachedSource(expected.file);
+      if (previous) {
+        const sameBytes =
+          previous.fileName === expected.file &&
+          previous.text === expected.text &&
+          previous.view.byteLength === tree.byteLength &&
+          Buffer.from(
+            previous.view.buffer,
+            previous.view.byteOffset,
+            previous.view.byteLength,
+          ).equals(tree);
+        if (!sameBytes) {
+          // Validate incoming tree without copying its bytes before reusing cache.
+          const probe = new RemoteSourceFile(tree, sharedWtf8Decoder);
+          if (
+            probe.fileName !== expected.file ||
+            probe.text !== expected.text
+          ) {
+            throw new Error(
+              'type service projection belongs to a different source',
+            );
+          }
+        }
+        const active = this.activeSources.get(expected.file);
+        if (active) active.users++;
+        else {
+          this.activeSources.set(expected.file, {
+            source: previous,
+            users: 1,
+          });
+        }
+        return previous;
+      }
+    }
+    const ownedTree = new Uint8Array(tree);
+    const source = new RemoteSourceFile(ownedTree, sharedWtf8Decoder);
     if (
       expected &&
       (source.fileName !== expected.file || source.text !== expected.text)
     ) {
       throw new Error('type service projection belongs to a different source');
     }
-    const previous = this.cachedSource(source.fileName);
-    if (!previous) this.retain(source, tree.byteLength);
+    const previous = expected ? undefined : this.cachedSource(source.fileName);
+    if (!previous) this.retain(source, ownedTree.byteLength);
     const shared = previous ?? source;
     if (expected) {
       const active = this.activeSources.get(expected.file);
@@ -1816,6 +1957,7 @@ export class FileSyntaxViews {
     private readonly binding: FileBinding,
     private readonly ensureGeneration: () => void,
     private readonly state: { attached: boolean } = { attached: false },
+    private readonly ownedProjection = false,
   ) {}
 
   private ensure(): void {
@@ -1880,7 +2022,9 @@ export class FileSyntaxViews {
       const node = frame.nodes[Number(id)];
       if (node) this.forward.set(node, { firstTokenOf });
     }
-    this.reverse = { ...projection.reverse };
+    this.reverse = this.ownedProjection
+      ? projection.reverse
+      : { ...projection.reverse };
     for (const alias of projection.aliases ?? []) {
       this.aliases.set(alias.index, alias);
       if (this.sequenceMembers.has(alias.sequence)) continue;

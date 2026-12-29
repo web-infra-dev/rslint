@@ -846,13 +846,32 @@ const operationIDs = new Map(
   ].map((op, index) => [op, index + 1] as const),
 );
 
+const TYPE_RECORD_OP_ID = operationIDs.get('typeRecord') ?? 0;
+const SYMBOL_RECORD_OP_ID = operationIDs.get('symbolRecord') ?? 0;
+const SIGNATURE_RECORD_OP_ID = operationIDs.get('signatureRecord') ?? 0;
+
+export function recordQueryKey(
+  generation: number,
+  op: 'typeRecord' | 'symbolRecord' | 'signatureRecord',
+  id: number,
+): string {
+  const opId =
+    op === 'typeRecord'
+      ? TYPE_RECORD_OP_ID
+      : op === 'symbolRecord'
+        ? SYMBOL_RECORD_OP_ID
+        : SIGNATURE_RECORD_OP_ID;
+  return `${generation}:${opId}:${id}`;
+}
+
 export type ServiceRequest<K extends Operation = Operation> = {
   [P in K]: { readonly op: P; readonly args: QueryArguments[P] };
 }[K];
 export type ScalarRequest = ServiceRequest<ScalarOperation>;
 
 export function nameToUnits(name: string): number[] {
-  const units: number[] = [];
-  for (let i = 0; i < name.length; i++) units.push(name.charCodeAt(i));
+  const len = name.length;
+  const units = new Array<number>(len);
+  for (let i = 0; i < len; i++) units[i] = name.charCodeAt(i);
   return units;
 }

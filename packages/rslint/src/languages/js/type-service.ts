@@ -13,6 +13,7 @@ import {
 } from './type-service-syntax.js';
 import {
   DIRECT_RECORD_OPS,
+  recordQueryKey,
   typeQueryKey,
   isCacheableTypeQuery,
   nameToUnits,
@@ -38,7 +39,6 @@ import {
   createSignatureView,
   createSymbolView,
   createTypeView,
-  makeTypeFactory,
   memo,
   type CheckerView,
   type ConditionalRootView,
@@ -47,7 +47,6 @@ import {
   type ProgramView,
   type SignatureView,
   type SymbolView,
-  type TypeFactory,
   type TypeView,
   type ViewHost,
 } from './type-service-views.js';
@@ -76,11 +75,9 @@ function unsupported(surface: string): never {
 }
 
 function copyPacketBytes(bytes: Readonly<Uint8Array>): Uint8Array {
-  return new Uint8Array(
-    bytes.buffer,
-    bytes.byteOffset,
-    bytes.byteLength,
-  ).slice();
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
 }
 
 function ownPacketBytes(
@@ -171,7 +168,6 @@ export class TypeServiceClient {
   private readonly maxFactsBytes: number;
   private readonly ownedReplies: boolean;
   private readonly syntax: GenerationSyntaxViews;
-  private readonly typeFactory: TypeFactory;
   private readonly viewHost: ViewHost;
   private readonly files = new Set<WeakRef<FileSyntaxViews>>();
   private readonly fileRefs = new WeakMap<
@@ -812,8 +808,6 @@ export class TypeServiceClient {
       },
     };
 
-    this.typeFactory = makeTypeFactory(this.checker, typescript, ensure);
-
     this.viewHost = {
       typescript: this.typescript,
       checker: this.checker,
@@ -1046,10 +1040,29 @@ export class TypeServiceClient {
       }
       reader = this.ingest(query, transport(query, key, true), key);
     }
+    const beforeBytes = reader.retainedBytes;
     try {
       return read(reader);
     } finally {
-      if (this.facts.get(key) !== reader) reader.close();
+      if (this.facts.get(key) !== reader) {
+        reader.close();
+      } else {
+        const delta = reader.retainedBytes - beforeBytes;
+        if (delta > 0) {
+          this.factBytes += delta;
+          this.evictFacts();
+        }
+      }
+    }
+  }
+
+  private evictFacts(reserveBytes = 0): void {
+    while (this.factBytes + reserveBytes > this.maxFactsBytes) {
+      const oldest = this.facts.entries().next().value;
+      if (!oldest) break;
+      this.factBytes -= oldest[0].length * 2 + oldest[1].retainedBytes;
+      oldest[1].close();
+      this.facts.delete(oldest[0]);
     }
   }
 
@@ -1061,13 +1074,7 @@ export class TypeServiceClient {
     const reader = new TypePacketReader(
       ownPacketBytes(bytes, this.ownedReplies),
     );
-    while (this.factBytes + size > this.maxFactsBytes) {
-      const oldest = this.facts.entries().next().value;
-      if (!oldest) break;
-      this.factBytes -= oldest[0].length * 2 + oldest[1].retainedBytes;
-      oldest[1].close();
-      this.facts.delete(oldest[0]);
-    }
+    this.evictFacts(size);
     this.facts.set(key, reader);
     this.factBytes += size;
     return reader;
@@ -1081,11 +1088,7 @@ export class TypeServiceClient {
     const reply = typeReplyPackets(bytes);
     for (const record of reply.records) {
       if (!isPacketCacheable(record.packet)) continue;
-      const key = typeQueryKey({
-        generation: query.generation,
-        op: record.op,
-        args: { id: record.id },
-      });
+      const key = recordQueryKey(query.generation, record.op, record.id);
       const reader = this.store(key, record.packet);
       if (this.facts.get(key) !== reader) {
         reader.close();
@@ -1193,13 +1196,13 @@ export class TypeServiceClient {
 
   private type(id: number): TypeView | undefined {
     return this.intern(this.types, 'type', id, () =>
-      createTypeView(this.viewHost, this.typeFactory, id),
+      createTypeView(this.viewHost, id),
     );
   }
 
   private symbol(id: number, knownName?: string): SymbolView | undefined {
     const view = this.intern(this.symbols, 'symbol', id, (brand) =>
-      createSymbolView(this.viewHost, id, () => brand.knownName),
+      createSymbolView(this.viewHost, id, brand),
     );
     if (view && knownName !== undefined) {
       const brand = this.brands.get(view);
@@ -1227,6 +1230,7 @@ export class TypeServiceClient {
         this.ensure();
       },
       state,
+      this.ownedReplies,
     );
     const ref = new WeakRef(syntax);
     this.files.add(ref);

@@ -21,7 +21,13 @@
 import { describe, test, expect } from 'rstack/test';
 
 import { makeMinimalProgramFrame } from '../program-frame.js';
-import { makeFixer } from '../../../src/eslint-plugin/linter/fixer.js';
+import {
+  makeFixer,
+  SHARED_FIXER,
+} from '../../../src/eslint-plugin/linter/fixer.js';
+import { createRuleContext } from '../../../src/eslint-plugin/linter/context.js';
+import { applyOptionDefaults } from '../../../src/eslint-plugin/linter/options-defaults.js';
+import { createSourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
 import { lintFile } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
 import {
   buildLineStartOffsets,
@@ -93,6 +99,86 @@ describe('RuleFixer: guards against synthetic node without range', () => {
       range: [5, 5],
       text: '/* */',
     });
+  });
+
+  test('SHARED_FIXER is frozen and reused across makeFixer() calls', () => {
+    expect(Object.isFrozen(SHARED_FIXER)).toBe(true);
+    expect(makeFixer()).toBe(SHARED_FIXER);
+    expect(makeFixer()).toBe(makeFixer());
+    expect(() => {
+      (SHARED_FIXER as unknown as Record<string, unknown>).replaceText = null;
+    }).toThrow(TypeError);
+  });
+
+  test('createRuleContext lazily allocates diagnostics and clears cleanly on drain', () => {
+    const text = 'const x = 1;';
+    const ast = {
+      type: 'Program',
+      range: [0, text.length] as [number, number],
+      loc: {
+        start: { line: 1, column: 0 },
+        end: { line: 1, column: text.length },
+      },
+      start: 0,
+      end: text.length,
+    };
+    const sc = createSourceCode({
+      text,
+      ast,
+      scopeManagerFactory: () => ({}),
+    });
+    const ctx = createRuleContext({
+      ruleName: 'test/lazy',
+      filePath: '/tmp/a.js',
+      userOptions: [],
+      settings: {},
+      text,
+      sourceCode: sc,
+      collectFixes: false,
+      suggestionsMode: 'off',
+    });
+
+    // Clean file: drain returns empty array
+    expect(ctx._drainDiagnostics()).toEqual([]);
+
+    // Report once, drain once, verify second drain is empty and subsequent report works
+    ctx.report({ node: ast, message: 'first' });
+    const firstDrain = ctx._drainDiagnostics();
+    expect(firstDrain).toHaveLength(1);
+    expect(firstDrain[0].message).toBe('first');
+    expect(ctx._drainDiagnostics()).toEqual([]);
+
+    ctx.report({ node: ast, message: 'second' });
+    const secondDrain = ctx._drainDiagnostics();
+    expect(secondDrain).toHaveLength(1);
+    expect(secondDrain[0].message).toBe('second');
+    expect(firstDrain).toHaveLength(1);
+  });
+
+  test('applyOptionDefaults fast-paths empty and primitive-only option arrays while cloning object slots', () => {
+    const empty1 = applyOptionDefaults([], undefined);
+    const empty2 = applyOptionDefaults(undefined, undefined);
+    expect(empty1).toEqual([]);
+    expect(empty2).toEqual([]);
+    expect(empty1).not.toBe(empty2);
+
+    const primInput = ['always', 2, true, null, undefined] as const;
+    const primOut = applyOptionDefaults(primInput, [
+      { type: 'string', default: 'ignored' },
+    ]);
+    expect(primOut).toEqual(['always', 2, true, null, undefined]);
+    expect(primOut).not.toBe(primInput);
+
+    const nestedInput = [{ nested: { count: 1 } }];
+    const nestedOut = applyOptionDefaults(
+      nestedInput,
+      [{ type: 'object', properties: { flag: { default: true } } }],
+      undefined,
+      true,
+    ) as Array<{ nested: { count: number }; flag?: boolean }>;
+    expect(nestedOut).toEqual([{ nested: { count: 1 }, flag: true }]);
+    nestedOut[0].nested.count = 99;
+    expect(nestedInput[0].nested.count).toBe(1);
   });
 });
 

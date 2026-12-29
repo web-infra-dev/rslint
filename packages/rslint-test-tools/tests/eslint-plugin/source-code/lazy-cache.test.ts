@@ -209,6 +209,43 @@ describe('singular token queries share mutable objects with full streams', () =>
     );
     expect(lazy.getAllComments()[0]).toBe(fromLazy);
   });
+
+  test('zero-comment streamFor(true) and isSpaceBetween fast exits match full stream across all token/comment pairs', () => {
+    for (const text of [
+      'const a=1;let b = [foo,bar]; fn(a, b);',
+      'let _ = [aa,/*c*/bb]; const x = a /* d */ + b; /* lead */ foo(bar);',
+    ]) {
+      const lazy = makeSource(text);
+      const eager = makeSource(text);
+      const program = mkNode('Program', 0, text.length);
+      const eagerTokens = eager.getTokens(program, { includeComments: true });
+      const lazyTokens = lazy.getTokens(program, { includeComments: true });
+      expect(lazyTokens).toEqual(eagerTokens);
+
+      // Compare isSpaceBetween on fresh lazy & eager SourceCode against a direct
+      // mathematical oracle over the full tokens+comments stream across every pair.
+      const freshLazy = makeSource(text);
+      for (let i = 0; i < eagerTokens.length; i++) {
+        for (let j = 0; j < eagerTokens.length; j++) {
+          const a = eagerTokens[i] as unknown as ESTreeNode;
+          const b = eagerTokens[j] as unknown as ESTreeNode;
+          let expected = false;
+          if (a.range[1] <= b.range[0] || b.range[1] <= a.range[0]) {
+            const lo = Math.min(i, j);
+            const hi = Math.max(i, j);
+            for (let k = lo; k < hi; k++) {
+              if (eagerTokens[k].range[1] !== eagerTokens[k + 1].range[0]) {
+                expected = true;
+                break;
+              }
+            }
+          }
+          expect(freshLazy.isSpaceBetween(a, b)).toBe(expected);
+          expect(eager.isSpaceBetween(a, b)).toBe(expected);
+        }
+      }
+    }
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────

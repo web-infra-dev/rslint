@@ -25,7 +25,22 @@ import {
   type MessagePort,
 } from 'node:worker_threads';
 import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
-import { TypeServiceClient } from '../src/languages/js/type-service.js';
+import {
+  TypeServiceClient,
+  typeQueryKey,
+} from '../src/languages/js/type-service.js';
+import { recordQueryKey } from '../src/languages/js/type-service-protocol.js';
+import { TypePacketReader } from '../src/languages/js/type-service-codec.js';
+import { FileSyntaxViews } from '../src/languages/js/type-service-syntax.js';
+import type { DecodedFrame } from '../src/languages/js/frame.js';
+import type { ESTreeNode } from '../src/languages/js/types.js';
+import type { TypeServiceProjection } from '../src/languages/js/type-service-protocol.js';
+import {
+  createSignatureView,
+  createSymbolView,
+  createTypeView,
+  type ViewHost,
+} from '../src/languages/js/type-service-views.js';
 import type {
   TypeServiceHostRequest,
   TypeServiceHostResponse,
@@ -2098,5 +2113,450 @@ describe('HostTypeBridge buffer transfer', () => {
       bridge?.close();
       workerPort.close();
     }
+  });
+
+  test('TypeView, SymbolView, and SignatureView preserve descriptor/enumerability/in/prototype semantics with shared static getters', () => {
+    const typeFacts = new Map<number, ReturnType<ViewHost['typeFact']>>([
+      [
+        1,
+        {
+          flags: ['String'],
+          symbol: 0,
+          aliasSymbol: 0,
+          intrinsicName: 'string',
+          escapedName: undefined,
+          objectFlags: undefined,
+          value: undefined,
+          typeOperands: undefined,
+          target: 0,
+          aliasTypeArguments: undefined,
+          typeParameters: undefined,
+          tuple: undefined,
+        },
+      ],
+      [
+        2,
+        {
+          flags: ['Union'],
+          symbol: 0,
+          aliasSymbol: 0,
+          intrinsicName: undefined,
+          escapedName: undefined,
+          objectFlags: undefined,
+          value: undefined,
+          typeOperands: [1, 3],
+          target: 0,
+          aliasTypeArguments: undefined,
+          typeParameters: undefined,
+          tuple: undefined,
+        },
+      ],
+      [
+        3,
+        {
+          flags: ['StringLiteral'],
+          symbol: 0,
+          aliasSymbol: 0,
+          intrinsicName: undefined,
+          escapedName: undefined,
+          objectFlags: undefined,
+          value: 'hello',
+          typeOperands: undefined,
+          target: 0,
+          aliasTypeArguments: undefined,
+          typeParameters: undefined,
+          tuple: undefined,
+        },
+      ],
+      [
+        4,
+        {
+          flags: ['Object'],
+          symbol: 10,
+          aliasSymbol: 0,
+          intrinsicName: undefined,
+          escapedName: undefined,
+          objectFlags: ['Mapped'],
+          value: undefined,
+          typeOperands: undefined,
+          target: 0,
+          aliasTypeArguments: undefined,
+          typeParameters: undefined,
+          tuple: undefined,
+        },
+      ],
+    ]);
+
+    const views = new Map<number, ReturnType<typeof createTypeView>>();
+    const dummyChecker = {} as ViewHost['checker'];
+    const host: ViewHost = {
+      typescript: TYPESCRIPT_COMPILER_DATA,
+      checker: dummyChecker,
+      ensure: () => {},
+      withReplyRecords: (run) => run(),
+      query: (() => {
+        throw new Error('unexpected query');
+      }) as ViewHost['query'],
+      typeFact: (id) => typeFacts.get(id)!,
+      symbolFact: () => ({
+        name: 'sym',
+        escapedName: 'sym',
+        flags: 1,
+        checkFlags: undefined,
+        parent: 0,
+        declarations: undefined,
+        valueDeclaration: undefined,
+      }),
+      signatureFact: () => ({
+        parameters: [],
+        declaration: undefined,
+        typeParameters: undefined,
+        thisParameter: 0,
+        minArgumentCount: 0,
+      }),
+      type: (id) => views.get(id),
+      symbol: () => undefined,
+      signature: () => undefined,
+      typesFor: (ids) =>
+        ids.map((i) => views.get(i)!).filter((v) => v !== undefined),
+      symbolsFor: () => [],
+      indexInfo: () => {
+        throw new Error('unexpected indexInfo');
+      },
+      nodeRef: () => undefined,
+      sourceView: () => undefined,
+      diagnosticSourceView: () => undefined,
+      conditionalRootFor: (_node, create) => create(),
+    };
+
+    const strType = createTypeView(host, 1);
+    const litType = createTypeView(host, 3);
+    views.set(1, strType);
+    views.set(3, litType);
+    const unionType = createTypeView(host, 2);
+    const mappedType = createTypeView(host, 4);
+
+    // Exact own-property descriptor & enumerability semantics on TypeView
+    expect(Object.keys(strType)).toEqual([
+      'id',
+      'checker',
+      'flags',
+      'intrinsicName',
+    ]);
+    expect(Object.keys(unionType)).toEqual([
+      'id',
+      'checker',
+      'flags',
+      'aliasSymbol',
+      'aliasTypeArguments',
+      'types',
+    ]);
+    expect(Object.keys(litType)).toEqual([
+      'id',
+      'checker',
+      'flags',
+      'symbol',
+      'value',
+    ]);
+    expect(Object.keys(mappedType)).toEqual([
+      'id',
+      'checker',
+      'flags',
+      'objectFlags',
+      'symbol',
+      'aliasSymbol',
+      'aliasTypeArguments',
+      'typeParameter',
+      'constraintType',
+      'templateType',
+      'modifiersType',
+    ]);
+
+    expect('types' in unionType).toBe(true);
+    expect('types' in strType).toBe(false);
+    expect('typeParameter' in mappedType).toBe(true);
+    expect('typeParameter' in strType).toBe(false);
+    expect('value' in litType).toBe(true);
+    expect('value' in strType).toBe(false);
+    expect('typeArguments' in strType).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(strType, 'flags')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(strType, 'typeArguments')).toBe(
+      false,
+    );
+
+    expect(Object.getOwnPropertyDescriptor(strType, 'id')).toEqual({
+      value: 1,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    const strFlagsDesc = Object.getOwnPropertyDescriptor(strType, 'flags');
+    const unionFlagsDesc = Object.getOwnPropertyDescriptor(unionType, 'flags');
+    expect(strFlagsDesc?.enumerable).toBe(true);
+    expect(strFlagsDesc?.configurable).toBe(false);
+    expect(typeof strFlagsDesc?.get).toBe('function');
+    // Shared static getter descriptor across instances (no per-instance closure)
+    expect(strFlagsDesc?.get).toBe(unionFlagsDesc?.get);
+    expect(Object.getPrototypeOf(strType)).toBe(
+      Object.getPrototypeOf(unionType),
+    );
+    expect(Object.getOwnPropertyDescriptor(strType, 'typeArguments')).toBe(
+      undefined,
+    );
+    expect(unionType.types).toEqual([strType, litType]);
+    expect(litType.value).toBe('hello');
+
+    // Exact own-property descriptor & prototype semantics on SymbolView
+    const sym1 = createSymbolView(host, 10, { knownName: 'alpha' });
+    const sym2 = createSymbolView(host, 11, { knownName: 'beta' });
+    expect(Object.keys(sym1)).toEqual([
+      'id',
+      'name',
+      'escapedName',
+      'flags',
+      'parent',
+      'declarations',
+      'valueDeclaration',
+      'exports',
+      'members',
+      'links',
+    ]);
+    expect('name' in sym1).toBe(true);
+    expect('getName' in sym1).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(sym1, 'name')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(sym1, 'getName')).toBe(false);
+    const symNameDesc1 = Object.getOwnPropertyDescriptor(sym1, 'name');
+    const symNameDesc2 = Object.getOwnPropertyDescriptor(sym2, 'name');
+    expect(symNameDesc1?.enumerable).toBe(true);
+    expect(symNameDesc1?.get).toBe(symNameDesc2?.get);
+    expect(sym1.name).toBe('alpha');
+    expect(sym1.getName()).toBe('alpha');
+
+    // Exact own-property descriptor & prototype semantics on SignatureView
+    const sig1 = createSignatureView(host, 20);
+    const sig2 = createSignatureView(host, 21);
+    expect(Object.keys(sig1)).toEqual([
+      'id',
+      'parameters',
+      'declaration',
+      'typeParameters',
+      'thisParameter',
+      'minArgumentCount',
+    ]);
+    expect('parameters' in sig1).toBe(true);
+    expect('getReturnType' in sig1).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(sig1, 'parameters')).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(sig1, 'getReturnType')).toBe(
+      false,
+    );
+    const sigParamDesc1 = Object.getOwnPropertyDescriptor(sig1, 'parameters');
+    const sigParamDesc2 = Object.getOwnPropertyDescriptor(sig2, 'parameters');
+    expect(sigParamDesc1?.enumerable).toBe(true);
+    expect(sigParamDesc1?.get).toBe(sigParamDesc2?.get);
+    expect(sig1.parameters).toEqual([]);
+    expect(sig1.minArgumentCount).toBe(0);
+  });
+
+  test('TypePacketReader lazily allocates strings, accounts for them in retainedBytes/LRU eviction, and recordQueryKey matches typeQueryKey', () => {
+    for (const op of [
+      'typeRecord',
+      'symbolRecord',
+      'signatureRecord',
+    ] as const) {
+      expect(recordQueryKey(7, op, 12345)).toBe(
+        typeQueryKey({ generation: 7, op, args: { id: 12345 } }),
+      );
+    }
+
+    const makeStringPacket = (text: string): Uint8Array => {
+      const buf = new Uint8Array(16 + text.length * 2);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x36535452, true); // RTS6
+      dv.setUint32(4, 3, true); // kind 3 = string
+      dv.setUint32(8, 12, true); // string offset = 12
+      dv.setUint32(12, text.length, true);
+      for (let i = 0; i < text.length; i++) {
+        dv.setUint16(16 + i * 2, text.charCodeAt(i), true);
+      }
+      return buf;
+    };
+
+    const makeHandlePacket = (id: number): Uint8Array => {
+      const buf = new Uint8Array(16);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x36535452, true);
+      dv.setUint32(4, 1, true); // kind 1 = uint32
+      dv.setUint32(8, id, true);
+      return buf;
+    };
+
+    const makeTypeRecord = (intrinsicName: string): Uint8Array => {
+      const buf = new Uint8Array(128);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x36535452, true);
+      dv.setUint32(4, 5, true);
+      dv.setUint32(8, 64, true);
+      dv.setUint32(20, 92, true);
+      dv.setUint32(64, 1, true);
+      dv.setUint32(68, 72, true);
+      const writeUtf16 = (off: number, s: string) => {
+        dv.setUint32(off, s.length, true);
+        for (let i = 0; i < s.length; i++) {
+          dv.setUint16(off + 4 + i * 2, s.charCodeAt(i), true);
+        }
+      };
+      writeUtf16(72, 'String');
+      writeUtf16(92, intrinsicName);
+      return buf;
+    };
+
+    const intReader = new TypePacketReader(makeHandlePacket(42));
+    expect(intReader.retainedBytes).toBe(16);
+    expect(intReader.scalar('stringType')).toBe(42);
+    // Non-string packets never allocate or charge for decoded strings
+    expect(intReader.retainedBytes).toBe(16);
+    intReader.close();
+    expect(intReader.retainedBytes).toBe(0);
+
+    const payload = 'x'.repeat(200);
+    const strPacket = makeStringPacket(payload);
+    const strReader = new TypePacketReader(strPacket);
+    expect(strReader.retainedBytes).toBe(strPacket.byteLength);
+    expect(strReader.scalar('typeString')).toBe(payload);
+    expect(strReader.retainedBytes).toBeGreaterThan(strPacket.byteLength);
+    const afterFirstRead = strReader.retainedBytes;
+    // Cached repeat read does not double-count stringBytes
+    expect(strReader.scalar('typeString')).toBe(payload);
+    expect(strReader.retainedBytes).toBe(afterFirstRead);
+    strReader.close();
+    expect(strReader.retainedBytes).toBe(0);
+
+    // Tight budget: two string packets fit raw byteLength, but once their
+    // decoded strings are accounted for, the second evicts the first.
+    const longA = 'A'.repeat(250);
+    const longB = 'B'.repeat(250);
+    const pktA = makeStringPacket(longA);
+    const pktB = makeStringPacket(longB);
+    let typeStringCalls = 0;
+    const client = new TypeServiceClient(
+      TYPESCRIPT_COMPILER_DATA,
+      {
+        generation: 1,
+        currentDirectory: '/repo',
+        compilerOptions: {},
+        sources: [],
+      },
+      (q) => {
+        if (q.op === 'stringType') return makeHandlePacket(1);
+        if (q.op === 'numberType') return makeHandlePacket(2);
+        if (q.op === 'typeRecord') {
+          return makeTypeRecord(q.args.id === 1 ? 'string' : 'number');
+        }
+        if (q.op === 'typeString') {
+          typeStringCalls++;
+          return q.args.id === 1 ? pktA : pktB;
+        }
+        throw new Error(`unexpected op: ${q.op}`);
+      },
+      () => undefined,
+      // Raw pktA + pktB is ~1032 bytes, but each decoded string adds ~532 bytes
+      // so both together (~2100+ bytes) exceed 1500 bytes and must trigger LRU eviction.
+      { maxFactsBytes: 1500 },
+    );
+    try {
+      const t1 = client.checker.getStringType();
+      const t2 = client.checker.getNumberType();
+      expect(client.checker.typeToString(t1)).toBe(longA);
+      expect(client.checker.typeToString(t2)).toBe(longB);
+      expect(typeStringCalls).toBe(2);
+      // t1's string packet should have been evicted by t2's decoded string bytes
+      expect(client.checker.typeToString(t1)).toBe(longA);
+      expect(typeStringCalls).toBe(3);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('FileSyntaxViews clones projection.reverse by default and shares it without cloning when ownedProjection is true', () => {
+    const fakeTsNode = {};
+    const fakeEstreeNode: ESTreeNode = {
+      type: 'Identifier',
+      range: [0, 1],
+      loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 1 } },
+      start: 0,
+      end: 1,
+    };
+    const fakeRegistry = {
+      attach: () => undefined,
+      releaseFile: () => undefined,
+      sourceView: () => undefined,
+      locationOrUndefined: (n: object) =>
+        n === fakeTsNode ? { file: '/a.ts', index: 5 } : undefined,
+      nodeRef: () => fakeTsNode,
+      firstToken: () => undefined,
+    };
+    const frame = {
+      text: 'x',
+      hasBOM: false,
+      ast: fakeEstreeNode,
+      nodes: [undefined, fakeEstreeNode],
+      lineStarts: [0],
+      comments: [],
+      tokenTypes: new Uint8Array(0),
+      tokenStarts: new Uint32Array(0),
+      tokenEnds: new Uint32Array(0),
+    } as unknown as DecodedFrame;
+    const binding = { generation: 1, sourceFileName: '/a.ts' };
+
+    // 1. Default (ownedProjection = false): defensive copy isolates caller mutation
+    const callerReverse: Record<string, number> = { 5: 1 };
+    const defaultProj: TypeServiceProjection = {
+      sourceFileName: '/a.ts',
+      binding,
+      tree: new Uint8Array(0),
+      origins: [0, 5],
+      reverse: callerReverse,
+      aliases: null,
+    };
+    const unowned = new FileSyntaxViews(
+      fakeRegistry as never,
+      binding,
+      () => {},
+    );
+    unowned.attach(frame, defaultProj, '/a.ts');
+    delete callerReverse[5];
+    expect(unowned.tsNodeToESTreeNodeMap.get(fakeTsNode)).toBe(fakeEstreeNode);
+    unowned.close();
+
+    // 2. ownedProjection = true: avoids cloning projection.reverse
+    let ownKeysCalls = 0;
+    const ownedReverse = new Proxy<Record<string, number>>(
+      { 5: 1 },
+      {
+        ownKeys(target) {
+          ownKeysCalls++;
+          return Reflect.ownKeys(target);
+        },
+      },
+    );
+    const ownedProj: TypeServiceProjection = {
+      sourceFileName: '/a.ts',
+      binding,
+      tree: new Uint8Array(0),
+      origins: [0, 5],
+      reverse: ownedReverse,
+      aliases: null,
+    };
+    const owned = new FileSyntaxViews(
+      fakeRegistry as never,
+      binding,
+      () => {},
+      { attached: false },
+      true,
+    );
+    owned.attach(frame, ownedProj, '/a.ts');
+    expect(ownKeysCalls).toBe(0);
+    expect(owned.tsNodeToESTreeNodeMap.get(fakeTsNode)).toBe(fakeEstreeNode);
+    owned.close();
   });
 });

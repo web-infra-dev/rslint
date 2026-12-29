@@ -1,6 +1,7 @@
 import {
   DIRECT_RECORD_OPS,
   isCacheableTypeQuery,
+  recordQueryKey,
   typeQueryKey,
   type TypeServiceDescriptor,
   type TypeServiceQuery,
@@ -304,11 +305,11 @@ export class PluginTypeServices {
           allRecordsCacheable = false;
           continue;
         }
-        const recordKey = typeQueryKey({
-          generation: query.generation,
-          op: record.op,
-          args: { id: record.id },
-        });
+        const recordKey = recordQueryKey(
+          query.generation,
+          record.op,
+          record.id,
+        );
         // Skip warm supplemental records without copying or churning the LRU map.
         if (active.cache.has(recordKey)) continue;
         this.cachePacket(active, recordKey, record.packet);
