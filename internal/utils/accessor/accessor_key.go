@@ -2,6 +2,8 @@ package accessor
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -20,6 +22,35 @@ type Key struct {
 	Kind KeyKind
 	Text string
 	Expr *ast.Node
+}
+
+// StaticGroupKey is a comparable map key for static and private accessor keys
+// that matches KeysEqual semantics across JS and TS script kinds.
+type StaticGroupKey struct {
+	Kind KeyKind
+	Text string
+}
+
+// StaticGroupKey returns the map key for a static or private accessor key, or
+// (StaticGroupKey{}, false) for a dynamic computed key.
+func (k Key) StaticGroupKey(sourceFile *ast.SourceFile) (StaticGroupKey, bool) {
+	switch k.Kind {
+	case KeyStatic:
+		return StaticGroupKey{Kind: KeyStatic, Text: k.Text}, true
+	case KeyPrivate:
+		if k.Expr == nil || k.Expr.Kind != ast.KindPrivateIdentifier {
+			return StaticGroupKey{}, false
+		}
+		if sourceFile != nil && (sourceFile.ScriptKind == core.ScriptKindTS || sourceFile.ScriptKind == core.ScriptKindTSX) {
+			return StaticGroupKey{
+				Kind: KeyPrivate,
+				Text: scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, k.Expr, false),
+			}, true
+		}
+		return StaticGroupKey{Kind: KeyPrivate, Text: k.Expr.AsPrivateIdentifier().Text}, true
+	default:
+		return StaticGroupKey{}, false
+	}
 }
 
 func MakeKey(node *ast.Node) Key {

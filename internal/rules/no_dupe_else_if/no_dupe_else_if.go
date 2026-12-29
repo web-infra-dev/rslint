@@ -16,7 +16,12 @@ var NoDupeElseIfRule = rule.Rule{
 	Name:   "no-dupe-else-if",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sf := ctx.SourceFile
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "else") {
+			return nil
+		}
+		ruleCtx := ctx
+		sf := ruleCtx.SourceFile
+		var matrixCache map[*ast.Node][][]*ast.Node
 		return rule.RuleListeners{
 			ast.KindIfStatement: func(node *ast.Node) {
 				ifStmt := node.AsIfStatement()
@@ -46,6 +51,10 @@ var NoDupeElseIfRule = rule.Rule{
 					listToCheck[i] = toOrAndMatrix(c)
 				}
 
+				// Cache ancestor matrices only when another `else if` follows
+				// (so 2-branch if/else-if chains allocate no map).
+				hasNextElseIf := ifStmt.ElseStatement != nil && ifStmt.ElseStatement.Kind == ast.KindIfStatement
+
 				current := node
 				for current.Parent != nil && current.Parent.Kind == ast.KindIfStatement {
 					parent := current.Parent
@@ -58,7 +67,19 @@ var NoDupeElseIfRule = rule.Rule{
 						break
 					}
 
-					priorOrAnd := toOrAndMatrix(parentIf.Expression)
+					var priorOrAnd [][]*ast.Node
+					if matrixCache != nil {
+						priorOrAnd = matrixCache[parent]
+					}
+					if priorOrAnd == nil {
+						priorOrAnd = toOrAndMatrix(parentIf.Expression)
+						if hasNextElseIf {
+							if matrixCache == nil {
+								matrixCache = make(map[*ast.Node][][]*ast.Node)
+							}
+							matrixCache[parent] = priorOrAnd
+						}
+					}
 
 					// Cumulative filter: drop OR-operands already covered by
 					// any ancestor's OR-operand (i.e. an ancestor operand that
@@ -89,7 +110,7 @@ var NoDupeElseIfRule = rule.Rule{
 						if reportNode == nil || ast.NodeIsMissing(reportNode) {
 							reportNode = test
 						}
-						ctx.ReportNode(reportNode, rule.RuleMessage{
+						ruleCtx.ReportNode(reportNode, rule.RuleMessage{
 							Id:          "unexpected",
 							Description: "This branch can never execute. Its condition is a duplicate or covered by previous conditions in the if-else-if chain.",
 						})

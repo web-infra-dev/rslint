@@ -16,6 +16,16 @@ func TestPreferConstExtras(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			// Substring matches like "delete" / "palette" / "complete" do not trigger listeners.
 			{Code: `const palette = { complete: true }; delete palette.complete;`},
+			// Computed key read before destructuring write counts as readBeforeAssign.
+			{
+				Code:    `let a; ({[a]: a} = obj);`,
+				Options: []any{map[string]any{"ignoreReadBeforeAssign": true}},
+			},
+			// Pre-declaration write followed by post-declaration read still honors ignoreReadBeforeAssign.
+			{
+				Code:    `a = 1; let a; console.log(a);`,
+				Options: []any{map[string]any{"ignoreReadBeforeAssign": true}},
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			{

@@ -472,6 +472,30 @@ func TestNoConstAssignRule(t *testing.T) {
 					{MessageId: "const", Line: 1, Column: 19},
 				},
 			},
+
+			// Destructuring with nested defaults and computed-key writes
+			// reports all reassigned constants in source order.
+			{
+				Code: `const a = 0, b = 0; [a = 1, b] = [1, 2];`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "const", Line: 1, Column: 22},
+					{MessageId: "const", Line: 1, Column: 29},
+				},
+			},
+			{
+				Code: `const a = 0, b = 0; ({[a = 1]: b} = {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "const", Line: 1, Column: 24},
+					{MessageId: "const", Line: 1, Column: 32},
+				},
+			},
+			{
+				Code: `const a = 0, b = 0; ({a = (b = 1)} = {});`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "const", Line: 1, Column: 23},
+					{MessageId: "const", Line: 1, Column: 28},
+				},
+			},
 		},
 	)
 }

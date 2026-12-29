@@ -48,14 +48,69 @@ const (
 )
 
 type analysisContext struct {
-	allUsages          map[*ast.Symbol][]*ast.Node
-	writeRefs          map[*ast.Symbol][]*ast.Node
-	localExportTargets map[*ast.Symbol]bool
-	globalRefsByName   map[string][]*ast.Node
-	refIndex           *utils.ReferenceIndex
-	seenMergedSymbols  map[*ast.Symbol]bool
-	reporter           *diagnosticReporter
-	tokens             []utils.SourceToken
+	allUsages              map[*ast.Symbol][]*ast.Node
+	writeRefs              map[*ast.Symbol][]*ast.Node
+	localExportTargets     map[*ast.Symbol]bool
+	globalRefsByName       map[string][]*ast.Node
+	usageSymbolsByDeclRoot map[*ast.Node][]*ast.Symbol
+	seenMergedSymbols      map[*ast.Symbol]bool
+	reporter               *diagnosticReporter
+	tokens                 []utils.SourceToken
+}
+
+func (ac *analysisContext) usagesForDefinition(definition *ast.Node, name string) []*ast.Node {
+	if definition == nil {
+		return nil
+	}
+	if ac.usageSymbolsByDeclRoot == nil {
+		ac.usageSymbolsByDeclRoot = make(map[*ast.Node][]*ast.Symbol, len(ac.allUsages))
+		for usageSym := range ac.allUsages {
+			for _, decl := range usageSym.Declarations() {
+				if decl == nil {
+					continue
+				}
+				ac.usageSymbolsByDeclRoot[decl] = append(ac.usageSymbolsByDeclRoot[decl], usageSym)
+				if root := ast.GetRootDeclaration(decl); root != nil && root != decl {
+					ac.usageSymbolsByDeclRoot[root] = append(ac.usageSymbolsByDeclRoot[root], usageSym)
+				}
+			}
+		}
+	}
+	root := ast.GetRootDeclaration(definition)
+	symbols := ac.usageSymbolsByDeclRoot[definition]
+	var extraSymbols []*ast.Symbol
+	if root != nil && root != definition {
+		extraSymbols = ac.usageSymbolsByDeclRoot[root]
+	}
+	if len(symbols) == 0 && len(extraSymbols) == 0 {
+		return nil
+	}
+	var result []*ast.Node
+	var seen map[*ast.Symbol]bool
+	needDedup := len(symbols)+len(extraSymbols) > 1
+	appendSym := func(usageSym *ast.Symbol) {
+		if needDedup {
+			if seen == nil {
+				seen = make(map[*ast.Symbol]bool, len(symbols)+len(extraSymbols))
+			}
+			if seen[usageSym] {
+				return
+			}
+			seen[usageSym] = true
+		}
+		for _, ref := range ac.allUsages[usageSym] {
+			if ast.IsIdentifier(ref) && ref.Text() == name {
+				result = append(result, ref)
+			}
+		}
+	}
+	for _, usageSym := range symbols {
+		appendSym(usageSym)
+	}
+	for _, usageSym := range extraSymbols {
+		appendSym(usageSym)
+	}
+	return result
 }
 
 func (ac *analysisContext) ensureTokens(sourceFile *ast.SourceFile) {
@@ -406,12 +461,6 @@ func isDirectForInOfTarget(node *ast.Node, loop *ast.Node) bool {
 	return name != nil && ast.SkipParentheses(name) == node
 }
 
-// isUpdateTarget checks if the identifier is the operand of a prefix/postfix
-// increment or decrement (++x, x++, --x, x--).
-func isUpdateTarget(node *ast.Node) bool {
-	return updateExpressionForTarget(node) != nil
-}
-
 func updateExpressionForTarget(node *ast.Node) *ast.Node {
 	target := ast.GetAssignmentTarget(node)
 	if target == nil {
@@ -421,12 +470,6 @@ func updateExpressionForTarget(node *ast.Node) *ast.Node {
 		return target
 	}
 	return nil
-}
-
-// isCompoundAssignmentTarget checks if the identifier is the LHS of a compound
-// assignment, including logical assignments but excluding simple `=`.
-func isCompoundAssignmentTarget(node *ast.Node) bool {
-	return compoundAssignmentForTarget(node) != nil
 }
 
 func compoundAssignmentForTarget(node *ast.Node) *ast.Node {
@@ -1794,10 +1837,11 @@ func binderDeclarationSymbol(nameNode *ast.Node, definition *ast.Node) *ast.Symb
 	}
 	name := nameNode.Text()
 	for current := definition; current != nil; current = current.Parent {
-		if !ast.IsLocalsContainer(current) {
+		locals := current.Locals()
+		if locals == nil {
 			continue
 		}
-		if symbol := ast.GetLocals(current).Get(name); symbolOwnsDefinition(symbol, definition) {
+		if symbol := locals.Get(name); symbolOwnsDefinition(symbol, definition) {
 			return symbol
 		}
 	}
@@ -1818,18 +1862,10 @@ func symbolOwnsDefinition(symbol *ast.Symbol, definition *ast.Node) bool {
 	return false
 }
 
-func referenceIsInFunctionSignature(node *ast.Node, function *ast.Node) bool {
-	body := function.Body()
-	return body == nil || !ast.IsNodeDescendantOf(node, body)
-}
-
 // Computed names and decorators execute outside the method's parameter/body
 // environment. child is the ancestor immediately below function, so nested
 // functions inside those expressions still participate in the scope walk.
 func referenceIsOutsideFunctionScope(node, child, function *ast.Node) bool {
-	if !ast.IsFunctionLike(function) {
-		return false
-	}
 	if child == function.Name() || child.Kind == ast.KindDecorator {
 		return true
 	}
@@ -1973,36 +2009,90 @@ func binderReferenceSymbolWithMeaning(node *ast.Node, meaning ast.SymbolFlags) *
 // binderSymbolByName also resolves implicit references at authored JSX nodes,
 // without inserting synthetic identifiers into the source AST.
 func binderSymbolByName(node *ast.Node, name string, meaning ast.SymbolFlags) *ast.Symbol {
-	matchesMeaning := func(symbol *ast.Symbol) bool {
-		// Exported values have a local ExportValue marker and a separate export
-		// symbol carrying their declaration-space flags. Match both, but retain
-		// the local symbol used by declarations and the reference index.
-		return symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0
-	}
+	checkTypeParams := meaning&ast.SymbolFlagsTypeParameter != 0
 	for child, current := node, node.Parent; current != nil; child, current = current, current.Parent {
-		if referenceIsOutsideFunctionScope(node, child, current) {
-			continue
-		}
-		if symbol := enumMemberSymbol(current, name); matchesMeaning(symbol) {
-			return symbol
-		}
-		if symbol := typeParameterSymbol(current, name); matchesMeaning(symbol) {
-			return symbol
-		}
-		if ast.IsLocalsContainer(current) {
-			symbol := ast.GetLocals(current).Get(name)
-			if matchesMeaning(symbol) {
-				if ast.IsFunctionLike(current) && referenceIsInFunctionSignature(node, current) &&
-					!symbolIsVisibleInFunctionSignature(symbol, current) {
-					// Body declarations are outside the function signature's
-					// parameter/type environment. Keep searching outward.
-				} else {
+		switch current.Kind {
+		case ast.KindBlock, ast.KindSourceFile, ast.KindModuleDeclaration,
+			ast.KindCaseBlock, ast.KindForStatement, ast.KindForInStatement,
+			ast.KindForOfStatement, ast.KindCatchClause, ast.KindClassStaticBlockDeclaration,
+			ast.KindConditionalType, ast.KindMappedType:
+			if locals := current.Locals(); locals != nil {
+				if symbol := locals.Get(name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
 					return symbol
 				}
 			}
-		}
-		if symbol := namedExpressionSymbol(current, name); matchesMeaning(symbol) {
-			return symbol
+
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
+			ast.KindMethodDeclaration, ast.KindMethodSignature, ast.KindConstructor,
+			ast.KindGetAccessor, ast.KindSetAccessor, ast.KindCallSignature,
+			ast.KindConstructSignature, ast.KindFunctionType, ast.KindConstructorType,
+			ast.KindIndexSignature:
+			if referenceIsOutsideFunctionScope(node, child, current) {
+				continue
+			}
+			if checkTypeParams {
+				if symbol := typeParameterSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+			if locals := current.Locals(); locals != nil {
+				if symbol := locals.Get(name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					// Body declarations are outside the function signature's
+					// parameter/type environment. Keep searching outward when
+					// child is not the function body and the symbol is not
+					// declared in the signature.
+					body := current.Body()
+					if (body != nil && child == body) || symbolIsVisibleInFunctionSignature(symbol, current) {
+						return symbol
+					}
+				}
+			}
+			if current.Kind == ast.KindFunctionExpression {
+				if symbol := namedExpressionSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			if checkTypeParams {
+				if symbol := typeParameterSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+			if locals := current.Locals(); locals != nil {
+				if symbol := locals.Get(name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+			if current.Kind == ast.KindClassExpression {
+				if symbol := namedExpressionSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+
+		case ast.KindTypeAliasDeclaration:
+			if checkTypeParams {
+				if symbol := typeParameterSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+			if locals := current.Locals(); locals != nil {
+				if symbol := locals.Get(name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+
+		case ast.KindInterfaceDeclaration, ast.KindJSTypeAliasDeclaration, ast.KindJSDocTemplateTag:
+			if checkTypeParams {
+				if symbol := typeParameterSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+					return symbol
+				}
+			}
+
+		case ast.KindEnumDeclaration:
+			if symbol := enumMemberSymbol(current, name); symbol != nil && symbol.CombinedLocalAndExportSymbolFlags()&meaning != 0 {
+				return symbol
+			}
 		}
 	}
 	return nil
@@ -2079,15 +2169,126 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 		}
 	}
 
-	var walk func(*ast.Node)
-	walk = func(node *ast.Node) {
+	var walk func(*ast.Node) bool
+	walk = func(node *ast.Node) bool {
 		if node == nil {
-			return
+			return false
 		}
-		collectLocalExportTargets(refs, node, localExportTargets)
 		switch node.Kind {
+		case ast.KindIdentifier:
+			if !isNonReferenceIdentifier(node) {
+				sym := binderReferenceSymbol(node)
+				if globalRefsByName != nil {
+					name := node.Text()
+					if _, tracked := globalRefsByName[name]; tracked {
+						// For `module.exports = value`, tsgo synthesizes a file-local
+						// ModuleExports symbol whose only declaration is the SourceFile. ESLint's
+						// scope manager still resolves `module` to an authored global, so this
+						// synthetic symbol must not make an inline `/* global module */` look
+						// shadowed.
+						if sym == nil ||
+							sym.Flags()&ast.SymbolFlagsModuleExports != 0 ||
+							!utils.IsSymbolDeclaredInFile(sym, sf) {
+							globalRefsByName[name] = append(globalRefsByName[name], node)
+						}
+					}
+				}
+
+				// Classify simple assignments (write-only), compound assignments
+				// (read+write), and update targets (read+write) with one
+				// GetAssignmentTarget call per reference identifier.
+				if target := ast.GetAssignmentTarget(node); target != nil {
+					switch target.Kind {
+					case ast.KindBinaryExpression:
+						if bin := target.AsBinaryExpression(); bin != nil && bin.OperatorToken != nil {
+							op := bin.OperatorToken.Kind
+							if op == ast.KindEqualsToken {
+								if sym != nil {
+									writeRefs[sym] = append(writeRefs[sym], node)
+								}
+								return false
+							}
+							if ast.IsCompoundAssignment(op) && sym != nil {
+								writeRefs[sym] = append(writeRefs[sym], node)
+							}
+						}
+					case ast.KindForInStatement, ast.KindForOfStatement:
+						forStmt := target.AsForInOrOfStatement()
+						if forStmt == nil || forStmt.Statement == nil ||
+							!forInBodyStartsWithReturn(forStmt.Statement) || !isDirectForInOfTarget(node, target) {
+							if sym != nil {
+								writeRefs[sym] = append(writeRefs[sym], node)
+							}
+							return false
+						}
+					case ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression:
+						if sym != nil {
+							writeRefs[sym] = append(writeRefs[sym], node)
+						}
+					}
+				}
+				addUsage(sym, node)
+			}
+			return false
+
+		case ast.KindNumericLiteral,
+			ast.KindBigIntLiteral,
+			ast.KindStringLiteral,
+			ast.KindNoSubstitutionTemplateLiteral,
+			ast.KindRegularExpressionLiteral,
+			ast.KindPrivateIdentifier,
+			ast.KindTrueKeyword,
+			ast.KindFalseKeyword,
+			ast.KindNullKeyword,
+			ast.KindThisKeyword,
+			ast.KindSuperKeyword,
+			ast.KindJsxText,
+			ast.KindJsxTextAllWhiteSpaces,
+			ast.KindEmptyStatement,
+			ast.KindDebuggerStatement,
+			ast.KindEndOfFile,
+			ast.KindJSDoc:
+			return false
+
+		case ast.KindPropertyAccessExpression:
+			if pa := node.AsPropertyAccessExpression(); pa != nil {
+				walk(pa.Expression)
+			}
+			return false
+
+		case ast.KindPropertyAssignment:
+			if pa := node.AsPropertyAssignment(); pa != nil {
+				if mods := pa.Modifiers(); mods != nil {
+					for _, mod := range mods.Nodes {
+						walk(mod)
+					}
+				}
+				if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+					walk(name)
+				}
+				walk(pa.Type)
+				walk(pa.Initializer)
+			}
+			return false
+
+		case ast.KindQualifiedName:
+			if qn := node.AsQualifiedName(); qn != nil {
+				walk(qn.Left)
+			}
+			return false
+
+		case ast.KindJsxAttribute:
+			if attr := node.AsJsxAttribute(); attr != nil {
+				walk(attr.Initializer)
+			}
+			return false
+
+		case ast.KindExportDeclaration:
+			collectLocalExportTargets(refs, node, localExportTargets)
+
 		case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement:
 			markJsxFactoryUsed(node, jsxFactories.Factory)
+
 		case ast.KindJsxOpeningFragment:
 			markJsxFactoryUsed(node, jsxFactories.Factory)
 			if jsxFactories.Fragment != jsxFactories.Factory {
@@ -2095,51 +2296,8 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 			}
 		}
 
-		if ast.IsIdentifier(node) && !isNonReferenceIdentifier(node) {
-			sym := binderReferenceSymbol(node)
-			if globalRefsByName != nil {
-				name := node.Text()
-				if _, tracked := globalRefsByName[name]; tracked {
-					// For `module.exports = value`, tsgo synthesizes a file-local
-					// ModuleExports symbol whose only declaration is the SourceFile. ESLint's
-					// scope manager still resolves `module` to an authored global, so this
-					// synthetic symbol must not make an inline `/* global module */` look
-					// shadowed.
-					if sym == nil ||
-						sym.Flags()&ast.SymbolFlagsModuleExports != 0 ||
-						!utils.IsSymbolDeclaredInFile(sym, sf) {
-						globalRefsByName[name] = append(globalRefsByName[name], node)
-					}
-				}
-			}
-
-			// Track write-only references separately for report position.
-			// Simple assignments (=) are write-only and don't count as usage.
-			if isPartOfAssignment(node) {
-				if sym != nil {
-					writeRefs[sym] = append(writeRefs[sym], node)
-				}
-				node.ForEachChild(func(child *ast.Node) bool {
-					walk(child)
-					return false
-				})
-				return
-			}
-			// Compound assignments (+=, -=, etc.) and update expressions (++, --)
-			// are both read and write. Track as writeRef for report position,
-			// but don't return early — the node is still recorded as a usage below.
-			if isCompoundAssignmentTarget(node) || isUpdateTarget(node) {
-				if sym != nil {
-					writeRefs[sym] = append(writeRefs[sym], node)
-				}
-			}
-			addUsage(sym, node)
-		}
-
-		node.ForEachChild(func(child *ast.Node) bool {
-			walk(child)
-			return false
-		})
+		node.ForEachChild(walk)
+		return false
 	}
 	walk(sourceFile)
 }
@@ -2233,22 +2391,19 @@ func processVariable(ctx rule.RuleContext, nameNode *ast.Node, name string, defi
 			definition.Kind == ast.KindNamespaceImport ||
 			definition.Kind == ast.KindImportEqualsDeclaration)
 		// Binder edge cases (notably empty namespaces) can lose symbol identity.
-		// Reuse the shared name index, but accept a candidate only when the binder
-		// resolves it to this declaration. This also preserves
-		// the separate parameter-initializer environment of a function body.
-		if !exists && !isImportDef && !coreTypeOnlyParameter && ac.refIndex != nil {
-			ac.refIndex.ForEachReferenceByName(name, nil, func(ref *ast.Node) bool {
+		// Fall back to usages already collected in the single file walk that
+		// resolve to a symbol owning this declaration, avoiding a duplicate
+		// whole-file AST traversal while preserving parameter-initializer scopes.
+		if !exists && !isImportDef && !coreTypeOnlyParameter {
+			for _, ref := range ac.usagesForDefinition(definition, name) {
 				if coreModuleBoundary != nil && !ast.IsNodeDescendantOf(ref, coreModuleBoundary) {
-					return false
+					continue
 				}
-				if symbolOwnsDefinition(binderReferenceSymbol(ref), definition) &&
-					!isNonReferenceIdentifier(ref) && ref.Pos() != nameNode.Pos() && !isPartOfAssignment(ref) &&
-					!isInsideOwnDeclaration(ref, definition) {
+				if ref.Pos() != nameNode.Pos() && !isInsideOwnDeclaration(ref, definition) {
 					usageNodes = append(usageNodes, ref)
 					exists = true
 				}
-				return false
-			})
+			}
 		}
 		// For declaration merging (e.g., multiple interfaces with same name),
 		// collect all declarations so self-references in ANY declaration body
@@ -2413,12 +2568,13 @@ func newRule() rule.Rule {
 			if ctx.SourceFile == nil {
 				return nil
 			}
-			opts := parseOptionsForContext(ctx, options)
-			reporter := &diagnosticReporter{ctx: ctx}
+			ruleCtx := ctx
+			opts := parseOptionsForContext(ruleCtx, options)
+			reporter := &diagnosticReporter{ctx: ruleCtx}
 			var inlineGlobals []rule.InlineGlobal
 			var globalRefsByName map[string][]*ast.Node
 			if opts.Vars != "local" {
-				inlineGlobals = ctx.Globals.InlineDeclarations()
+				inlineGlobals = ruleCtx.Globals.InlineDeclarations()
 				for _, inlineGlobal := range inlineGlobals {
 					if !inlineGlobal.Access.IsDeclared() || len(inlineGlobal.NameRanges) == 0 {
 						continue
@@ -2435,22 +2591,18 @@ func newRule() rule.Rule {
 				writeRefs:          make(map[*ast.Symbol][]*ast.Node),
 				localExportTargets: make(map[*ast.Symbol]bool),
 				globalRefsByName:   globalRefsByName,
-				// ESLint core uses lexical scopes, so the binder-backed name index
-				// deliberately has no checker dependency. Project and gap files follow
-				// the same path.
-				refIndex:          utils.NewReferenceIndex(ctx.SourceFile, nil),
-				seenMergedSymbols: make(map[*ast.Symbol]bool),
-				reporter:          reporter,
+				seenMergedSymbols:  make(map[*ast.Symbol]bool),
+				reporter:           reporter,
 			}
 			collected := false
-			jsxFactories := scopeanalysis.ClassicJSXRuntimeWithReactSettings(ctx)
+			jsxFactories := scopeanalysis.ClassicJSXRuntimeWithReactSettings(ruleCtx)
 
 			seenWithoutBodyFuncSymbols := make(map[*ast.Symbol]bool)
 
 			ensureCollected := func(node *ast.Node) {
 				if !collected {
 					sourceFile := ast.GetSourceFileOfNode(node)
-					collectSymbolUsages(ctx.Refs, sourceFile.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, ac.globalRefsByName, jsxFactories)
+					collectSymbolUsages(ruleCtx.Refs, sourceFile.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, ac.globalRefsByName, jsxFactories)
 					collected = true
 				}
 			}
@@ -2467,7 +2619,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(definition)
-					processVariable(ctx, nameNode, identifier.Text, definition, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, definition, opts, ac)
 				} else if nameNode.Kind == ast.KindObjectBindingPattern || nameNode.Kind == ast.KindArrayBindingPattern {
 					nameNode.ForEachChild(func(child *ast.Node) bool {
 						if child.Kind == ast.KindBindingElement {
@@ -2526,7 +2678,7 @@ func newRule() rule.Rule {
 						}
 					}
 
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindModuleDeclaration: func(node *ast.Node) {
@@ -2565,7 +2717,7 @@ func newRule() rule.Rule {
 					}
 
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindClassDeclaration: func(node *ast.Node) {
@@ -2582,7 +2734,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindInterfaceDeclaration: func(node *ast.Node) {
@@ -2596,7 +2748,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindTypeAliasDeclaration: func(node *ast.Node) {
@@ -2610,7 +2762,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindEnumDeclaration: func(node *ast.Node) {
@@ -2624,7 +2776,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindParameter: func(node *ast.Node) {
@@ -2652,7 +2804,7 @@ func newRule() rule.Rule {
 					if nameNode := paramDecl.Name(); nameNode != nil {
 						if nameNode.Kind == ast.KindThisKeyword {
 							ensureCollected(node)
-							processVariable(ctx, nameNode, "this", node, opts, ac)
+							processVariable(ruleCtx, nameNode, "this", node, opts, ac)
 							return
 						}
 						processBindingName(nameNode, node)
@@ -2676,7 +2828,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindImportClause: func(node *ast.Node) {
@@ -2694,7 +2846,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindNamespaceImport: func(node *ast.Node) {
@@ -2712,7 +2864,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindImportEqualsDeclaration: func(node *ast.Node) {
@@ -2730,7 +2882,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindTypeParameter: func(node *ast.Node) {
@@ -2753,7 +2905,7 @@ func newRule() rule.Rule {
 						return
 					}
 					ensureCollected(node)
-					processVariable(ctx, nameNode, identifier.Text, node, opts, ac)
+					processVariable(ruleCtx, nameNode, identifier.Text, node, opts, ac)
 				},
 
 				ast.KindEnumMember: func(node *ast.Node) {
@@ -2763,17 +2915,17 @@ func newRule() rule.Rule {
 					}
 					nameNode := member.Name()
 					ensureCollected(node)
-					processVariable(ctx, nameNode, nameNode.Text(), node, opts, ac)
+					processVariable(ruleCtx, nameNode, nameNode.Text(), node, opts, ac)
 				},
 			}
 
 			if len(globalRefsByName) > 0 {
-				ensureCollected(ctx.SourceFile.AsNode())
+				ensureCollected(ruleCtx.SourceFile.AsNode())
 				for _, inlineGlobal := range inlineGlobals {
 					if !inlineGlobal.Access.IsDeclared() || len(inlineGlobal.NameRanges) == 0 {
 						continue
 					}
-					if hasInlineGlobalUse(ctx.SourceFile, ctx.Refs, inlineGlobal.Name, ac.globalRefsByName[inlineGlobal.Name]) {
+					if hasInlineGlobalUse(ruleCtx.SourceFile, ruleCtx.Refs, inlineGlobal.Name, ac.globalRefsByName[inlineGlobal.Name]) {
 						continue
 					}
 					reporter.reportRange(
@@ -2783,7 +2935,7 @@ func newRule() rule.Rule {
 				}
 			}
 
-			if ctx.SourceFile.EndOfFileToken == nil {
+			if ruleCtx.SourceFile.EndOfFileToken == nil {
 				reporter.flush(ac)
 			} else {
 				listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {

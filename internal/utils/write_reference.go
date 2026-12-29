@@ -116,6 +116,102 @@ func IsWriteReference(node *ast.Node) bool {
 	return false
 }
 
+// ForEachDirectWriteTarget invokes visit for every identifier inside target
+// that is directly written by an enclosing write-introducing AST node
+// (assignment BinaryExpression, ++/-- PrefixUnaryExpression or
+// PostfixUnaryExpression, or non-declaration ForInStatement/ForOfStatement),
+// matching IsWriteReference.
+//
+// Pass allowDestructuring=true for plain `=` assignments and non-declaration
+// for-in/for-of initializers, and false for compound assignments and ++/--
+// updates. Nested assignment expressions (such as destructuring defaults
+// `[a = 1] = arr`) are left to their own KindBinaryExpression callback so each
+// written identifier is visited once.
+func ForEachDirectWriteTarget(target *ast.Node, allowDestructuring bool, visit func(*ast.Node)) {
+	if target == nil {
+		return
+	}
+	switch target.Kind {
+	case ast.KindIdentifier:
+		visit(target)
+	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		return
+	case ast.KindParenthesizedExpression:
+		if paren := target.AsParenthesizedExpression(); paren != nil {
+			ForEachDirectWriteTarget(paren.Expression, allowDestructuring, visit)
+		}
+	case ast.KindAsExpression, ast.KindSatisfiesExpression:
+		// JSDoc type/satisfies casts remain transparent for destructuring
+		// containers; authored TypeScript assertions only unwrap simple
+		// targets, matching IsWriteReference / IsInDestructuringAssignment.
+		ForEachDirectWriteTarget(target.Expression(), allowDestructuring && IsJSDocTypeCastWrapper(target), visit)
+	case ast.KindTypeAssertionExpression, ast.KindNonNullExpression:
+		ForEachDirectWriteTarget(target.Expression(), false, visit)
+	case ast.KindArrayLiteralExpression:
+		if !allowDestructuring {
+			return
+		}
+		arr := target.AsArrayLiteralExpression()
+		if arr == nil || arr.Elements == nil {
+			return
+		}
+		for _, elem := range arr.Elements.Nodes {
+			ForEachDirectWriteTarget(elem, true, visit)
+		}
+	case ast.KindObjectLiteralExpression:
+		if !allowDestructuring {
+			return
+		}
+		obj := target.AsObjectLiteralExpression()
+		if obj == nil || obj.Properties == nil {
+			return
+		}
+		for _, prop := range obj.Properties.Nodes {
+			ForEachDirectWriteTarget(prop, true, visit)
+		}
+	case ast.KindShorthandPropertyAssignment:
+		if !allowDestructuring {
+			return
+		}
+		if shorthand := target.AsShorthandPropertyAssignment(); shorthand != nil {
+			if name := shorthand.Name(); name != nil && name.Kind == ast.KindIdentifier {
+				visit(name)
+			}
+		}
+	case ast.KindPropertyAssignment:
+		if !allowDestructuring {
+			return
+		}
+		if prop := target.AsPropertyAssignment(); prop != nil {
+			ForEachDirectWriteTarget(prop.Initializer, true, visit)
+		}
+	case ast.KindSpreadElement, ast.KindSpreadAssignment:
+		if !allowDestructuring {
+			return
+		}
+		ForEachDirectWriteTarget(target.Expression(), true, visit)
+	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		if !allowDestructuring || !IsBindingPatternInAssignment(target) {
+			return
+		}
+		bp := target.AsBindingPattern()
+		if bp == nil || bp.Elements == nil {
+			return
+		}
+		for _, elem := range bp.Elements.Nodes {
+			if elem.Kind == ast.KindBindingElement {
+				if be := elem.AsBindingElement(); be != nil {
+					ForEachDirectWriteTarget(be.Name(), false, visit)
+				}
+			}
+		}
+	case ast.KindBinaryExpression:
+		// Nested assignment expressions receive their own KindBinaryExpression
+		// callback during AST traversal.
+		return
+	}
+}
+
 // IsReadReference reports whether a reference-position identifier represents
 // a genuine runtime read of the value it resolves to. It excludes:
 //   - non-reference positions (property keys, declaration names, labels,

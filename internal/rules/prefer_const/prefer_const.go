@@ -38,17 +38,13 @@ func parseOptions(options []any) preferConstOptions {
 }
 
 // candidateInfo holds information about a single binding name candidate.
-type candidateRef uint32
 
 type candidateInfo struct {
-	nameNode                    *ast.Node
-	declNode                    *ast.Node
-	symbol                      *ast.Symbol
-	reportNode                  *ast.Node // node to report on (may differ from nameNode for uninitialized vars)
-	nextCandidateWithSameSymbol candidateRef
-	hasInitializer              bool
-	seenPostDeclarationWrite    bool
-	readBeforeFirstAssign       bool
+	nameNode       *ast.Node
+	declNode       *ast.Node
+	symbol         *ast.Symbol
+	reportNode     *ast.Node // node to report on (may differ from nameNode for uninitialized vars)
+	hasInitializer bool
 }
 
 type destructuringGroup struct {
@@ -64,16 +60,16 @@ type declarationListInfo struct {
 }
 
 type symbolInfo struct {
-	firstWrite    *ast.Node
-	candidateHead candidateRef // one-based candidate index; zero means no candidate
-	writeCount    uint8        // saturated at 2; the rule only distinguishes 0, 1, and multiple writes
+	firstWrite *ast.Node
+	writeCount uint8 // saturated at 2; the rule only distinguishes 0, 1, and multiple writes
 }
 
-// preferConstState derives the reference facts needed by this rule while the
-// linter performs its normal file traversal. Calling RefStore.References for
-// every binding would trigger a second whole-file walk that buckets all
-// reference-position identifiers, even though prefer-const only needs writes
-// and, for uninitialized bindings, reads before the first assignment.
+// preferConstState derives write counts from the five write-introducing AST
+// kinds during the linter's normal traversal, avoiding both a file-wide
+// KindIdentifier listener and RefStore's reverse-reference walk. For the rare
+// uninitialized `let` candidate whose single write is a standalone assignment
+// in the same block, read-before-assign is checked on demand with a range-
+// pruned scan of the containing block.
 type preferConstState struct {
 	ctx              *rule.RuleContext
 	opts             preferConstOptions
@@ -84,7 +80,6 @@ type preferConstState struct {
 	destructuringGroups []destructuringGroup
 	candidates          []candidateInfo
 	symbols             map[*ast.Symbol]symbolInfo
-	uninitializedNames  map[string]struct{}
 }
 
 // https://eslint.org/docs/latest/rules/prefer-const
@@ -108,7 +103,11 @@ var PreferConstRule = rule.Rule{
 
 		return rule.RuleListeners{
 			ast.KindVariableDeclarationList:        state.visitDeclarationList,
-			ast.KindIdentifier:                     state.visitIdentifier,
+			ast.KindBinaryExpression:               state.visitBinaryExpression,
+			ast.KindPrefixUnaryExpression:          state.visitPrefixUnaryExpression,
+			ast.KindPostfixUnaryExpression:         state.visitPostfixUnaryExpression,
+			ast.KindForInStatement:                 state.visitForInOrOfStatement,
+			ast.KindForOfStatement:                 state.visitForInOrOfStatement,
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) { state.finish() },
 		}
 	},
@@ -166,72 +165,83 @@ func (s *preferConstState) visitDeclarationList(node *ast.Node) {
 }
 
 func (s *preferConstState) addCandidate(nameNode, declNode *ast.Node, hasInitializer bool) {
-	symbol := utils.BindingNameSymbol(nameNode)
-	candidate := candidateInfo{
+	s.candidates = append(s.candidates, candidateInfo{
 		nameNode:       nameNode,
 		declNode:       declNode,
-		symbol:         symbol,
+		symbol:         utils.BindingNameSymbol(nameNode),
 		hasInitializer: hasInitializer,
-	}
-	if symbol != nil {
-		if s.symbols == nil {
-			s.symbols = make(map[*ast.Symbol]symbolInfo)
-		}
-		info := s.symbols[symbol]
-		candidate.nextCandidateWithSameSymbol = info.candidateHead
-		info.candidateHead = candidateRef(len(s.candidates) + 1)
-		s.symbols[symbol] = info
-		if !hasInitializer {
-			if s.uninitializedNames == nil {
-				s.uninitializedNames = make(map[string]struct{})
-			}
-			s.uninitializedNames[nameNode.Text()] = struct{}{}
-		}
-	}
-	s.candidates = append(s.candidates, candidate)
+	})
 }
 
-func (s *preferConstState) visitIdentifier(node *ast.Node) {
-	isWrite := utils.IsWriteReference(node)
-	if !isWrite {
-		if _, ok := s.uninitializedNames[node.Text()]; !ok {
-			return
-		}
-	}
-
-	symbol := s.ctx.Refs.Resolve(node)
+func (s *preferConstState) recordWrite(node *ast.Node) {
+	symbol := s.ctx.Refs.ResolveInFile(node)
 	if symbol == nil {
 		return
 	}
+	// Count writes for every in-file symbol, including writes that precede a
+	// let declaration and non-let targets that may share a destructuring write
+	// group with a candidate.
+	if s.symbols == nil {
+		s.symbols = make(map[*ast.Symbol]symbolInfo)
+	}
 	info := s.symbols[symbol]
-	if isWrite {
-		// Count writes for every symbol, including writes that precede a let
-		// declaration and non-let targets that may share a destructuring write
-		// group with a candidate.
-		if s.symbols == nil {
-			s.symbols = make(map[*ast.Symbol]symbolInfo)
-		}
-		if info.firstWrite == nil {
-			info.firstWrite = node
-		}
-		if info.writeCount < 2 {
-			info.writeCount++
-		}
-		s.symbols[symbol] = info
+	if info.firstWrite == nil || node.Pos() < info.firstWrite.Pos() {
+		info.firstWrite = node
 	}
+	if info.writeCount < 2 {
+		info.writeCount++
+	}
+	s.symbols[symbol] = info
+}
 
-	for head := info.candidateHead; head != 0; {
-		candidate := &s.candidates[int(head)-1]
-		head = candidate.nextCandidateWithSameSymbol
-		if candidate.hasInitializer || node.Pos() < candidate.declNode.Pos() {
-			continue
-		}
-		if isWrite {
-			candidate.seenPostDeclarationWrite = true
-		} else if !candidate.seenPostDeclarationWrite {
-			candidate.readBeforeFirstAssign = true
-		}
+func (s *preferConstState) visitWriteTarget(target *ast.Node, allowDestructuring bool) {
+	if target == nil {
+		return
 	}
+	if target.Kind == ast.KindIdentifier {
+		s.recordWrite(target)
+		return
+	}
+	if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
+		return
+	}
+	utils.ForEachDirectWriteTarget(target, allowDestructuring, s.recordWrite)
+}
+
+func (s *preferConstState) visitBinaryExpression(node *ast.Node) {
+	binary := node.AsBinaryExpression()
+	if binary == nil || binary.OperatorToken == nil {
+		return
+	}
+	op := binary.OperatorToken.Kind
+	if !ast.IsAssignmentOperator(op) {
+		return
+	}
+	s.visitWriteTarget(binary.Left, op == ast.KindEqualsToken)
+}
+
+func (s *preferConstState) visitPrefixUnaryExpression(node *ast.Node) {
+	prefix := node.AsPrefixUnaryExpression()
+	if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
+		return
+	}
+	s.visitWriteTarget(prefix.Operand, false)
+}
+
+func (s *preferConstState) visitPostfixUnaryExpression(node *ast.Node) {
+	postfix := node.AsPostfixUnaryExpression()
+	if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
+		return
+	}
+	s.visitWriteTarget(postfix.Operand, false)
+}
+
+func (s *preferConstState) visitForInOrOfStatement(node *ast.Node) {
+	stmt := node.AsForInOrOfStatement()
+	if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
+		return
+	}
+	s.visitWriteTarget(stmt.Initializer, true)
 }
 
 func (s *preferConstState) finish() {
@@ -334,14 +344,60 @@ func (s *preferConstState) shouldReport(candidate *candidateInfo) bool {
 		return false
 	}
 
-	writeNode := findWriteInSameBlock(info.firstWrite, candidate.declNode, s.ctx)
+	writeNode, declBlock := findWriteInSameBlock(info.firstWrite, candidate.declNode, s.ctx)
 	if writeNode == nil {
 		return false
 	}
-	if !candidate.readBeforeFirstAssign {
+	readBeforeFirstAssign := s.hasReadBeforeFirstAssign(candidate, writeNode, declBlock)
+	if !readBeforeFirstAssign {
 		candidate.reportNode = writeNode
 	}
-	return !s.opts.ignoreReadBeforeAssign || !candidate.readBeforeFirstAssign
+	return !s.opts.ignoreReadBeforeAssign || !readBeforeFirstAssign
+}
+
+// hasReadBeforeFirstAssign reports whether candidate's symbol is read at or
+// after its declaration and before its sole write (or anywhere after its
+// declaration when that sole write preceded the declaration). Because the
+// candidate is a `let` declared inside declBlock and writeNode is a direct
+// statement of declBlock, any such read lies within declBlock's lexical scope
+// inside the [minPos, maxPos) span.
+func (s *preferConstState) hasReadBeforeFirstAssign(candidate *candidateInfo, writeNode *ast.Node, declBlock *ast.Node) bool {
+	if declBlock == nil || candidate.symbol == nil {
+		return false
+	}
+	scopeNode := declBlock
+	if scopeNode.Kind == ast.KindCaseClause || scopeNode.Kind == ast.KindDefaultClause {
+		if scopeNode.Parent != nil {
+			scopeNode = scopeNode.Parent
+		}
+	}
+	name := candidate.nameNode.Text()
+	minPos := candidate.declNode.Pos()
+	hasMaxPos := writeNode.Pos() >= minPos
+	maxPos := writeNode.Pos()
+
+	found := false
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if found || n == nil {
+			return found
+		}
+		if n.End() < minPos || (hasMaxPos && n.Pos() >= maxPos) {
+			return false
+		}
+		if n.Kind == ast.KindIdentifier {
+			if n != writeNode && n.Pos() >= minPos && (!hasMaxPos || n.Pos() < maxPos) &&
+				n.AsIdentifier().Text == name &&
+				s.ctx.Refs.ResolveInFile(n) == candidate.symbol {
+				found = true
+				return true
+			}
+			return false
+		}
+		return n.ForEachChild(walk)
+	}
+	walk(scopeNode)
+	return found
 }
 
 // isInForStatement checks if a VariableDeclarationList is the initializer of a regular for statement.
@@ -402,34 +458,34 @@ func isDirectChildOfBlock(writeNode *ast.Node, declBlock *ast.Node) bool {
 // ESLint only suggests const for uninitialized variables when the write can be merged
 // into the declaration (i.e., same block level). Writes inside nested blocks (if, for,
 // try, function bodies, etc.) cannot be safely merged.
-func findWriteInSameBlock(writeNode *ast.Node, declNode *ast.Node, ctx *rule.RuleContext) *ast.Node {
+func findWriteInSameBlock(writeNode *ast.Node, declNode *ast.Node, ctx *rule.RuleContext) (*ast.Node, *ast.Node) {
 	declBlock := findContainingBlock(declNode)
 	if declBlock == nil || writeNode == nil {
-		return nil
+		return nil, nil
 	}
 
 	// The write must be a direct statement in the declaration's containing block.
 	// Writes inside nested blocks, control flow bodies (if/while/for without braces),
 	// labeled statements, etc. cannot be safely merged into the declaration.
 	if !isDirectChildOfBlock(writeNode, declBlock) {
-		return nil
+		return nil, nil
 	}
 
 	// ESLint only flags uninitialized variables when the write is a standalone
 	// assignment statement (ExpressionStatement > AssignmentExpression),
 	// not when embedded in conditions, chained assignments, or other expressions.
 	if !isStandaloneAssignment(writeNode) {
-		return nil
+		return nil, nil
 	}
 
 	// ESLint doesn't report variables in destructuring assignments that contain
 	// member expressions (obj.prop) or identifiers from a different block scope.
 	// Same-scope var/const targets don't suppress reporting (only suppress fix).
 	if hasNonReportableDestructuringTarget(writeNode, declNode, ctx) {
-		return nil
+		return nil, nil
 	}
 
-	return writeNode
+	return writeNode, declBlock
 }
 
 // allDestructuringWriteTargetsConst checks whether all identifier targets in the
@@ -450,11 +506,11 @@ func (s *preferConstState) allDestructuringWriteTargetsConst(writeNode *ast.Node
 		if !allConst {
 			return
 		}
-		// RefStore.Resolve handles shorthand property names the same as
+		// RefStore.ResolveInFile handles shorthand property names the same as
 		// plain identifiers (unlike checker.GetSymbolAtLocation, which
 		// resolves a shorthand name to the property symbol rather than the
 		// variable it reads/writes).
-		sym := s.ctx.Refs.Resolve(ident)
+		sym := s.ctx.Refs.ResolveInFile(ident)
 		if sym == nil {
 			return
 		}
@@ -495,7 +551,7 @@ func hasNonReportableDestructuringTarget(writeNode *ast.Node, declNode *ast.Node
 // function declarations, class declarations, etc.
 func hasNonReportableTarget(node *ast.Node, declBlock *ast.Node, ctx *rule.RuleContext) bool {
 	if node.Kind == ast.KindIdentifier {
-		sym := ctx.Refs.Resolve(node)
+		sym := ctx.Refs.ResolveInFile(node)
 		if sym == nil || len(sym.Declarations()) == 0 {
 			// Can't resolve — treat as non-reportable (conservative)
 			return true
@@ -514,7 +570,7 @@ func hasNonReportableTarget(node *ast.Node, declBlock *ast.Node, ctx *rule.RuleC
 			found = true
 			return true
 		case ast.KindIdentifier:
-			sym := ctx.Refs.Resolve(child)
+			sym := ctx.Refs.ResolveInFile(child)
 			if sym == nil || len(sym.Declarations()) == 0 {
 				found = true
 				return true
@@ -526,7 +582,7 @@ func hasNonReportableTarget(node *ast.Node, declBlock *ast.Node, ctx *rule.RuleC
 		case ast.KindShorthandPropertyAssignment:
 			shorthand := child.AsShorthandPropertyAssignment()
 			if shorthand != nil && shorthand.Name() != nil {
-				valSym := ctx.Refs.Resolve(shorthand.Name())
+				valSym := ctx.Refs.ResolveInFile(shorthand.Name())
 				if valSym == nil || len(valSym.Declarations()) == 0 {
 					found = true
 					return true

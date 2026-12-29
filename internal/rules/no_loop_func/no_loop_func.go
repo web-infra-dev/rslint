@@ -17,9 +17,16 @@ func BuildUnsafeRefsMessage(varNames string) rule.RuleMessage {
 	}
 }
 
+type loopSymbolKey struct {
+	loop *ast.Node
+	sym  *ast.Symbol
+}
+
 type RunState struct {
 	Ctx          rule.RuleContext
 	SkippedIIFEs map[*ast.Node]bool
+	refsBySymbol map[*ast.Symbol][]*ast.Node
+	safeCache    map[loopSymbolKey]bool
 }
 
 // NewRunState constructs a RunState ready for one source-file pass.
@@ -241,11 +248,19 @@ func isSymbolDeclaredInside(sym *ast.Symbol, funcNode *ast.Node) bool {
 		return false
 	}
 	nameNode := funcNode.Name()
+	funcPos := funcNode.Pos()
+	funcEnd := funcNode.End()
 	for _, decl := range sym.Declarations() {
 		if decl == funcNode || (nameNode != nil && decl == nameNode) {
 			continue
 		}
-		for n := decl; n != nil; n = n.Parent {
+		if utils.IsJSDocCommentSyntax(decl) {
+			continue
+		}
+		if decl.Pos() < funcPos || decl.End() > funcEnd {
+			continue
+		}
+		for n := decl.Parent; n != nil; n = n.Parent {
 			if n == funcNode {
 				return true
 			}
@@ -272,14 +287,30 @@ func IsWriteRef(node *ast.Node) bool {
 	return utils.IsVariableWriteReference(node)
 }
 
-// isSafe reports whether a through-reference `ref` to a symbol `sym` is safe
-// with respect to a loop node `loopNode`. Safe means: no write to `sym` can
-// modify the function's closed-over view of it during successive iterations.
-func (s *RunState) isSafeCore(loopNode *ast.Node, ref ReferenceEntry) bool {
-	sym := ref.symbol
+// IsSafe reports whether a through-reference to `sym` is safe with respect to
+// `loopNode`, memoizing the result per (loopNode, sym) on RunState. When
+// `allowUsingAsConst` is true (ESLint core), `using` and `await using` bindings
+// are treated as constant; when false (@typescript-eslint/no-loop-func), only
+// `const` is treated as constant.
+func (s *RunState) IsSafe(loopNode *ast.Node, sym *ast.Symbol, allowUsingAsConst bool) bool {
 	if sym == nil || len(sym.Declarations()) == 0 {
 		return true
 	}
+	key := loopSymbolKey{loop: loopNode, sym: sym}
+	if s.safeCache != nil {
+		if safe, ok := s.safeCache[key]; ok {
+			return safe
+		}
+	}
+	safe := s.computeSafe(loopNode, sym, allowUsingAsConst)
+	if s.safeCache == nil {
+		s.safeCache = make(map[loopSymbolKey]bool)
+	}
+	s.safeCache[key] = safe
+	return safe
+}
+
+func (s *RunState) computeSafe(loopNode *ast.Node, sym *ast.Symbol, allowUsingAsConst bool) bool {
 	decl := sym.Declarations()[0]
 
 	// Look up the enclosing VariableDeclarationList (for var/let/const/using).
@@ -287,7 +318,7 @@ func (s *RunState) isSafeCore(loopNode *ast.Node, ref ReferenceEntry) bool {
 	kind := GetVarDeclListKind(declList)
 
 	// Constant bindings never get rewritten, so they're safe.
-	if kind == "const" || kind == "using" || kind == "await using" {
+	if kind == "const" || (allowUsingAsConst && (kind == "using" || kind == "await using")) {
 		return true
 	}
 
@@ -366,6 +397,11 @@ func (s *RunState) references(sym *ast.Symbol) []*ast.Node {
 	if sym == nil {
 		return nil
 	}
+	if s.refsBySymbol != nil {
+		if cached, ok := s.refsBySymbol[sym]; ok {
+			return cached
+		}
+	}
 	refs := s.Ctx.Refs.References(sym)
 	var declNames []*ast.Node
 	for _, decl := range sym.Declarations() {
@@ -376,20 +412,27 @@ func (s *RunState) references(sym *ast.Symbol) []*ast.Node {
 			declNames = append(declNames, name)
 		}
 	}
-	if len(declNames) == 0 {
-		return refs
-	}
-	sort.Slice(declNames, func(i, j int) bool { return declNames[i].Pos() < declNames[j].Pos() })
-	merged := make([]*ast.Node, 0, len(refs)+len(declNames))
-	next := 0
-	for _, name := range declNames {
-		for next < len(refs) && refs[next].Pos() < name.Pos() {
-			merged = append(merged, refs[next])
-			next++
+	result := refs
+	if len(declNames) > 0 {
+		if len(declNames) > 1 {
+			sort.Slice(declNames, func(i, j int) bool { return declNames[i].Pos() < declNames[j].Pos() })
 		}
-		merged = append(merged, name)
+		merged := make([]*ast.Node, 0, len(refs)+len(declNames))
+		next := 0
+		for _, name := range declNames {
+			for next < len(refs) && refs[next].Pos() < name.Pos() {
+				merged = append(merged, refs[next])
+				next++
+			}
+			merged = append(merged, name)
+		}
+		result = append(merged, refs[next:]...)
 	}
-	return append(merged, refs[next:]...)
+	if s.refsBySymbol == nil {
+		s.refsBySymbol = make(map[*ast.Symbol][]*ast.Node)
+	}
+	s.refsBySymbol[sym] = result
+	return result
 }
 
 // checkForLoops processes a function-like node: if it is inside a loop and
@@ -428,7 +471,7 @@ func (s *RunState) checkForLoopsCore(node *ast.Node) {
 		}
 	}
 
-	seen := map[string]bool{}
+	var seen map[string]bool
 	var names []string
 	for _, r := range refs {
 		if r.symbol == nil {
@@ -437,8 +480,11 @@ func (s *RunState) checkForLoopsCore(node *ast.Node) {
 		if seen[r.name] {
 			continue
 		}
-		if s.isSafeCore(loopNode, r) {
+		if s.IsSafe(loopNode, r.symbol, true) {
 			continue
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
 		}
 		seen[r.name] = true
 		names = append(names, r.name)
@@ -461,8 +507,9 @@ var NoLoopFuncRule = rule.Rule{
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
 			return nil
 		}
+		ruleCtx := ctx
 		s := &RunState{
-			Ctx: ctx,
+			Ctx: ruleCtx,
 		}
 		check := func(node *ast.Node) {
 			s.checkForLoopsCore(node)

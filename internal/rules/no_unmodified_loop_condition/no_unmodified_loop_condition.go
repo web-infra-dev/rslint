@@ -247,21 +247,29 @@ func enclosingFunctionDeclaration(ref *ast.Node) *ast.Node {
 // condition, body, incrementor, and called-function path.
 func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
 	symbolRefs := refs.References(sym)
+	var externalBuf [8]*ast.Node
+	externalWrites := externalBuf[:0]
 	for _, ref := range symbolRefs {
-		if utils.IsWriteReference(ref) && nodeIsInLoopRange(ref, condition, body, incrementor) {
+		if !utils.IsWriteReference(ref) {
+			continue
+		}
+		if nodeIsInLoopRange(ref, condition, body, incrementor) {
 			return true
 		}
+		externalWrites = append(externalWrites, ref)
 	}
 	if isVarDeclarationWrittenInLoop(sym, condition, body, incrementor) {
 		return true
 	}
+	if len(externalWrites) == 0 {
+		return false
+	}
 
 	// A write outside the loop still counts when it belongs to a named
 	// FunctionDeclaration whose binding is referenced inside the loop.
-	for _, modifier := range symbolRefs {
-		if !utils.IsWriteReference(modifier) {
-			continue
-		}
+	var firstFuncSym *ast.Symbol
+	var checkedFuncSymbols map[*ast.Symbol]bool
+	for _, modifier := range externalWrites {
 		funcNode := enclosingFunctionDeclaration(modifier)
 		if funcNode == nil {
 			continue
@@ -269,6 +277,20 @@ func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node,
 		funcSym := funcNode.Symbol()
 		if funcSym == nil {
 			continue
+		}
+		if funcSym == firstFuncSym {
+			continue
+		}
+		if firstFuncSym == nil {
+			firstFuncSym = funcSym
+		} else {
+			if checkedFuncSymbols == nil {
+				checkedFuncSymbols = map[*ast.Symbol]bool{firstFuncSym: true}
+			}
+			if checkedFuncSymbols[funcSym] {
+				continue
+			}
+			checkedFuncSymbols[funcSym] = true
 		}
 		if isReferencedInLoop(refs, funcSym, condition, body, incrementor) {
 			return true
@@ -339,6 +361,10 @@ var NoUnmodifiedLoopConditionRule = rule.Rule{
 	Name:   "no-unmodified-loop-condition",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		return rule.RuleListeners{
 			ast.KindWhileStatement: func(node *ast.Node) {
@@ -346,21 +372,21 @@ var NoUnmodifiedLoopConditionRule = rule.Rule{
 				if whileStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, whileStmt.Expression, whileStmt.Statement, nil, opts)
+				checkLoopCondition(ruleCtx, whileStmt.Expression, whileStmt.Statement, nil, opts)
 			},
 			ast.KindDoStatement: func(node *ast.Node) {
 				doStmt := node.AsDoStatement()
 				if doStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, doStmt.Expression, doStmt.Statement, nil, opts)
+				checkLoopCondition(ruleCtx, doStmt.Expression, doStmt.Statement, nil, opts)
 			},
 			ast.KindForStatement: func(node *ast.Node) {
 				forStmt := node.AsForStatement()
 				if forStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, forStmt.Condition, forStmt.Statement, forStmt.Incrementor, opts)
+				checkLoopCondition(ruleCtx, forStmt.Condition, forStmt.Statement, forStmt.Incrementor, opts)
 			},
 		}
 	},

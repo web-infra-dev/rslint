@@ -9,64 +9,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// isSafe mirrors the upstream @typescript-eslint/no-loop-func `isSafe`.
-// Differs from the rslint core variant in two ways:
-//   - Only `const` is treated as a constant binding. `using` / `await using`
-//     are NOT (matches the ts-eslint plugin, which forks an older ESLint
-//     core that didn't yet recognize them).
-//   - Type-only references are filtered out earlier (in CollectThroughReferences),
-//     mirroring upstream's `reference.isTypeReference` short-circuit.
-func isSafe(s *core.RunState, loopNode *ast.Node, ref core.ReferenceEntry) bool {
-	sym := ref.Symbol()
-	if sym == nil || len(sym.Declarations()) == 0 {
-		return true
-	}
-	decl := sym.Declarations()[0]
-
-	declList := core.GetDeclListForSymbolDecl(decl)
-	kind := core.GetVarDeclListKind(declList)
-
-	if kind == "const" {
-		return true
-	}
-
-	sf := s.Ctx.SourceFile
-	loopRange := utils.TrimNodeTextRange(sf, loopNode)
-
-	if kind == "let" && declList != nil {
-		declRange := utils.TrimNodeTextRange(sf, declList)
-		if declRange.Pos() > loopRange.Pos() && declRange.End() < loopRange.End() {
-			return true
-		}
-	}
-
-	var excluded *ast.Node
-	if kind == "let" {
-		excluded = declList
-	}
-	top := s.GetTopLoopNode(loopNode, excluded)
-	border := utils.TrimNodeTextRange(sf, top).Pos()
-
-	varScope := utils.FindEnclosingScope(decl)
-
-	safe := true
-	s.ForEachReference(sym, func(refNode *ast.Node) bool {
-		if !core.IsWriteRef(refNode) {
-			return false
-		}
-		refScope := utils.FindEnclosingScope(refNode)
-		if refScope == varScope {
-			refPos := utils.TrimNodeTextRange(sf, refNode).Pos()
-			if refPos < border {
-				return false
-			}
-		}
-		safe = false
-		return true
-	})
-	return safe
-}
-
 // checkForLoops mirrors upstream's `checkForLoops`. Unlike the rslint core
 // variant, unsafe variable names are NOT deduplicated — repeated occurrences
 // of the same name appear repeatedly in the message, matching ts-eslint.
@@ -99,10 +41,13 @@ func checkForLoops(s *core.RunState, node *ast.Node) {
 
 	var names []string
 	for _, r := range refs {
-		if r.Symbol() == nil {
+		sym := r.Symbol()
+		if sym == nil {
 			continue
 		}
-		if isSafe(s, loopNode, r) {
+		// Only `const` is treated as a constant binding; `using` / `await using`
+		// are not, matching the ts-eslint plugin.
+		if s.IsSafe(loopNode, sym, false) {
 			continue
 		}
 		names = append(names, r.Name())
@@ -129,7 +74,11 @@ var NoLoopFuncRule = rule.CreateRule(rule.Rule{
 		if ctx.TypeChecker == nil {
 			return rule.RuleListeners{}
 		}
-		s := core.NewRunState(ctx)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+			return nil
+		}
+		ruleCtx := ctx
+		s := core.NewRunState(ruleCtx)
 		check := func(node *ast.Node) {
 			checkForLoops(s, node)
 		}

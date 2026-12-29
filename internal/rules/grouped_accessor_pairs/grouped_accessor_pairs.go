@@ -73,22 +73,54 @@ func reportPair(ctx rule.RuleContext, headLocator *utils.FunctionHeadRangeLocato
 }
 
 func checkList(ctx rule.RuleContext, headLocator *utils.FunctionHeadRangeLocator, members []*ast.Node, opts Options, include func(*ast.Node) bool) {
-	groups := make([]accessorGroup, 0)
+	var groups []accessorGroup
+	var staticIndex map[accessor.StaticGroupKey]int
+	var dynamicIndices []int
 	for index, member := range members {
 		if !include(member) || (member.Kind != ast.KindGetAccessor && member.Kind != ast.KindSetAccessor) {
 			continue
 		}
 		key := accessor.MakeKey(member)
 		groupIndex := -1
-		for index := range groups {
-			if accessor.KeysEqual(ctx.SourceFile, groups[index].key, key) {
-				groupIndex = index
-				break
+		if sk, ok := key.StaticGroupKey(ctx.SourceFile); ok {
+			if staticIndex != nil {
+				if idx, found := staticIndex[sk]; found {
+					groupIndex = idx
+				}
+			} else {
+				for i := range groups {
+					if accessor.KeysEqual(ctx.SourceFile, groups[i].key, key) {
+						groupIndex = i
+						break
+					}
+				}
 			}
-		}
-		if groupIndex < 0 {
-			groups = append(groups, accessorGroup{key: key})
-			groupIndex = len(groups) - 1
+			if groupIndex < 0 {
+				groupIndex = len(groups)
+				groups = append(groups, accessorGroup{key: key})
+				if staticIndex != nil {
+					staticIndex[sk] = groupIndex
+				} else if len(groups) >= 4 {
+					staticIndex = make(map[accessor.StaticGroupKey]int, len(groups)+4)
+					for i := range groups {
+						if prevKey, prevOK := groups[i].key.StaticGroupKey(ctx.SourceFile); prevOK {
+							staticIndex[prevKey] = i
+						}
+					}
+				}
+			}
+		} else {
+			for _, idx := range dynamicIndices {
+				if accessor.KeysEqual(ctx.SourceFile, groups[idx].key, key) {
+					groupIndex = idx
+					break
+				}
+			}
+			if groupIndex < 0 {
+				groupIndex = len(groups)
+				groups = append(groups, accessorGroup{key: key})
+				dynamicIndices = append(dynamicIndices, groupIndex)
+			}
 		}
 		if member.Kind == ast.KindGetAccessor {
 			if groups[groupIndex].getterCount == 0 {

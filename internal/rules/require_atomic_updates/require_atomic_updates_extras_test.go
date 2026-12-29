@@ -50,6 +50,14 @@ export async function x() { mutableFlag; await p; mutableFlag = mutableFlag + 1;
 					{MessageId: "nonAtomicUpdate"},
 				},
 			},
+			// Escape via an object property initializer arrow must still enter
+			// nested-function escape mode when PropertyAssignment is pruned.
+			{
+				Code: `async function x() { let value = 0; const obj = { fn: () => value }; value += await p; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "nonAtomicUpdate"},
+				},
+			},
 			// Branch lock-in: shorthand destructuring assignment targets
 			// resolve to the outer binding (the value symbol, not the property).
 			{
