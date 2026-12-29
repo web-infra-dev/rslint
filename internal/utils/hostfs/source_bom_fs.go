@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
@@ -178,8 +179,9 @@ type bomTrackingDiskFS struct {
 }
 
 var (
-	_ vfs.FS          = (*bomTrackingDiskFS)(nil)
-	_ utils.BOMSource = (*bomTrackingDiskFS)(nil)
+	_ vfs.FS                       = (*bomTrackingDiskFS)(nil)
+	_ utils.BOMSource              = (*bomTrackingDiskFS)(nil)
+	_ AccessibleDirectoryEntriesFS = (*bomTrackingDiskFS)(nil)
 )
 
 func newBOMTrackingDiskFS(
@@ -232,6 +234,13 @@ func (f *bomTrackingDiskFS) ReadSourceBOM(path string) (bool, error) {
 		}
 	}
 	return utils.ReadSourceBOM(f.FS, path)
+}
+
+func (f *bomTrackingDiskFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	if f == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	return getAccessibleEntriesComplete(f.FS, path)
 }
 
 // Writes and removals invalidate the tracked generation both before and after
@@ -367,16 +376,25 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 	return string(utf16.Decode(ints))
 }
 
+type cachedMetadataGeneration struct {
+	vfs     *cachedvfs.FS
+	entries collections.SyncMap[tspath.RootedDirectoryPath, AccessibleDirectoryEntries]
+}
+
 // Keep path and metadata entries separate. Chtimes can then release the old
 // metadata without changing the real paths used to resolve overlay buffers.
 // An in-flight lookup can only populate its original cache.
 type cachedBOMSourceFS struct {
 	vfs.FS
-	metadata atomic.Pointer[cachedvfs.FS]
+	metadata atomic.Pointer[cachedMetadataGeneration]
 	paths    atomic.Pointer[cachedvfs.FS]
 }
 
-var _ utils.BOMSource = (*cachedBOMSourceFS)(nil)
+var (
+	_ vfs.FS                       = (*cachedBOMSourceFS)(nil)
+	_ utils.BOMSource              = (*cachedBOMSourceFS)(nil)
+	_ AccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
+)
 
 func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
 	return CachedFS(NextSourceFS(f.FS))
@@ -393,7 +411,9 @@ func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
 	if !timestampsOnly {
 		f.paths.Store(cachedvfs.From(f.FS))
 	}
-	f.metadata.Store(cachedvfs.From(f.FS))
+	f.metadata.Store(&cachedMetadataGeneration{
+		vfs: cachedvfs.From(f.FS),
+	})
 }
 
 func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
@@ -405,19 +425,32 @@ func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 }
 
 func (f *cachedBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
-	return f.metadata.Load().Stat(path)
+	return f.metadata.Load().vfs.Stat(path)
 }
 
 func (f *cachedBOMSourceFS) FileExists(path tspath.RootedFilePath) bool {
-	return f.metadata.Load().FileExists(path)
+	return f.metadata.Load().vfs.FileExists(path)
 }
 
 func (f *cachedBOMSourceFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
-	return f.metadata.Load().DirectoryExists(path)
+	return f.metadata.Load().vfs.DirectoryExists(path)
 }
 
 func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
-	return f.metadata.Load().GetAccessibleEntries(path)
+	return f.GetAccessibleEntriesWithCompleteness(path).Entries
+}
+
+func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	if f == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	gen := f.metadata.Load()
+	if cached, ok := gen.entries.Load(path); ok {
+		return cached
+	}
+	result := getAccessibleEntriesComplete(f.FS, path)
+	actual, _ := gen.entries.LoadOrStore(path, result)
+	return actual
 }
 
 func (f *cachedBOMSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
@@ -446,8 +479,9 @@ type bundledBOMSourceFS struct {
 }
 
 var (
-	_ vfs.FS          = (*bundledBOMSourceFS)(nil)
-	_ utils.BOMSource = (*bundledBOMSourceFS)(nil)
+	_ vfs.FS                       = (*bundledBOMSourceFS)(nil)
+	_ utils.BOMSource              = (*bundledBOMSourceFS)(nil)
+	_ AccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
 )
 
 func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
@@ -467,4 +501,18 @@ func (f *bundledBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
 		return false, nil
 	}
 	return utils.ReadSourceBOM(f.base, path)
+}
+
+func (f *bundledBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries {
+	if f == nil {
+		return AccessibleDirectoryEntries{}
+	}
+	if bundled.IsBundled(path.AsString()) {
+		entries := f.GetAccessibleEntries(path)
+		return AccessibleDirectoryEntries{
+			Entries:  entries,
+			Complete: hasDirectoryEntries(entries),
+		}
+	}
+	return getAccessibleEntriesComplete(f.base, path)
 }

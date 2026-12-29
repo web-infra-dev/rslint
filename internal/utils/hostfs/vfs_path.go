@@ -172,7 +172,10 @@ func GetAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirecto
 }
 
 // DirectoryEntriesComplete reports whether pre-fetched entries for path from
-// fsys can be trusted as complete proof that unlisted names are absent.
+// fsys can be trusted as complete proof that unlisted names are absent without
+// performing a fresh directory read. It returns false conservatively whenever
+// completeness cannot be proven from pre-fetched entries alone; prefer
+// [GetAccessibleEntriesWithCompleteness] for atomic single-observation reads.
 func DirectoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entries vfs.Entries) bool {
 	return directoryEntriesComplete(fsys, path, entries)
 }
@@ -200,15 +203,24 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 		case *OverlayVFS:
 			return current.directoryEntriesComplete(path, entries)
 		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
 			if bundled.IsBundled(path.AsString()) {
 				return true
 			}
 			fsys = current.base
 			continue
 		case *cachedBOMSourceFS:
+			if current == nil {
+				return false
+			}
 			fsys = current.FS
 			continue
 		case *bomTrackingDiskFS:
+			if current == nil {
+				return false
+			}
 			fsys = current.FS
 			continue
 		}
@@ -223,8 +235,11 @@ func directoryEntriesComplete(fsys vfs.FS, path tspath.RootedDirectoryPath, entr
 			fsys = next
 			continue
 		}
-		if completer, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
-			return completer.GetAccessibleEntriesWithCompleteness(path).Complete
+		if _, ok := fsys.(AccessibleDirectoryEntriesFS); ok {
+			// Never re-read an AccessibleDirectoryEntriesFS to infer completeness
+			// for pre-fetched entries: a fresh observation could disagree with
+			// the listing already returned to the caller.
+			return false
 		}
 		return true
 	}
@@ -237,15 +252,24 @@ func mayHavePartialDirectoryEntries(fsys vfs.FS, path tspath.RootedDirectoryPath
 		case *OverlayVFS:
 			return true
 		case *bundledBOMSourceFS:
+			if current == nil {
+				return false
+			}
 			if bundled.IsBundled(path.AsString()) {
 				return false
 			}
 			fsys = current.base
 			continue
 		case *cachedBOMSourceFS:
+			if current == nil {
+				return false
+			}
 			fsys = current.FS
 			continue
 		case *bomTrackingDiskFS:
+			if current == nil {
+				return false
+			}
 			fsys = current.FS
 			continue
 		}

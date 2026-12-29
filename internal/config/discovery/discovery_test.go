@@ -4874,6 +4874,109 @@ func TestConfigDiscoveryEntriesOptimizationEdgeCases(t *testing.T) {
 			t.Fatalf("inaccessible config triggered failure: TargetConfigFailure=%v failures=%+v", catalog.TargetConfigFailure, catalog.Failures)
 		}
 	})
+
+	t.Run("bundled cached overlay uses single observation when execute-only directory becomes readable", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("execute-only directory permission test requires non-root Unix")
+		}
+		for _, indexed := range []bool{false, true} {
+			for _, restore := range []bool{false, true} {
+				name := "indexed=" + strconv.FormatBool(indexed) + "/restore=" + strconv.FormatBool(restore)
+				t.Run(name, func(t *testing.T) {
+					root := discoveryTempDir(t)
+					rootConfig := writeConfigCandidate(t, root, "rslint.config.js")
+					child := writeConfigCandidate(t, root, "pkg/rslint.config.js")
+					ignore := writeDiscoveryFixture(t, root, "pkg/.gitignore", "virtual.ts\n")
+					dir := tspath.GetDirectoryPath(child)
+					virtual := tspath.CombinePaths(dir, "virtual.ts")
+
+					nativeDir := filepath.FromSlash(dir)
+					if err := os.Chmod(nativeDir, 0o111); err != nil {
+						t.Fatalf("chmod 0111: %v", err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(nativeDir, 0o755) })
+					if _, err := os.ReadDir(nativeDir); !os.IsPermission(err) {
+						t.Skip("filesystem does not enforce execute-only directories")
+					}
+					for _, file := range []string{child, ignore} {
+						if _, err := os.ReadFile(filepath.FromSlash(file)); err != nil {
+							t.Fatalf("expected %q to remain readable by name: %v", file, err)
+						}
+					}
+
+					disk := &permissionFlippingDiskFS{FS: osvfs.FS(), dir: dir, restore: restore}
+					overlay := hostfs.NewTypedOverlayVFS(disk, map[string]string{virtual: "export {};"})
+					if indexed {
+						overlay = overlay.Snapshot()
+					}
+					fsys := hostfs.BundledFS(hostfs.CachedFS(overlay))
+					loader := newFixtureConfigLoader()
+					loader.configs[rootConfig] = namedConfig("root")
+					loader.configs[child] = namedConfig("pkg")
+
+					catalog, err := discoverTestAutomatic(context.Background(), fsys, loader, ConfigDiscoveryRequest{
+						CWD:            root,
+						ImplicitCWD:    true,
+						SingleThreaded: true,
+					})
+					if err != nil {
+						t.Fatalf("DiscoverAutomatic: %v", err)
+					}
+					if disk.chmodErr != nil {
+						t.Fatalf("chmod error = %v", disk.chmodErr)
+					}
+					if got := disk.reads.Load(); got != 1 {
+						t.Fatalf("disk listing reads during discovery = %d, want 1", got)
+					}
+					if !slices.Contains(requestedConfigPaths(loader), child) {
+						t.Fatalf("missed child config %q; requested=%v", child, requestedConfigPaths(loader))
+					}
+					if !catalog.GitPolicy.IgnoresFile(rslintconfig.FreezeFileIdentity(virtual, fsys)) {
+						t.Fatal("child .gitignore should exclude overlaid pkg/virtual.ts")
+					}
+
+					plan, err := target.Resolve(target.Request{
+						ConfigMap:      catalog.Configs,
+						OwnerScopes:    catalog.Scopes,
+						PathSpaces:     catalog.PathSpaces,
+						FS:             fsys,
+						Directories:    catalog.TargetDirectories,
+						GitPolicy:      catalog.GitPolicy,
+						SingleThreaded: true,
+					})
+					if err != nil {
+						t.Fatalf("target.Resolve: %v", err)
+					}
+					if got := disk.reads.Load(); got != 1 {
+						t.Fatalf("disk listing reads after target.Resolve = %d, want 1", got)
+					}
+					for _, file := range plan.Files {
+						if file.Path == virtual {
+							t.Fatalf("target.Resolve selected ignored overlay file %q", virtual)
+						}
+					}
+				})
+			}
+		}
+	})
+}
+
+type permissionFlippingDiskFS struct {
+	vfs.FS
+	dir      string
+	restore  bool
+	reads    atomic.Int64
+	chmodErr error
+}
+
+func (fs *permissionFlippingDiskFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	entries := fs.FS.GetAccessibleEntries(path)
+	if tspath.NormalizePath(path.AsString()) == fs.dir {
+		if fs.reads.Add(1) == 1 && fs.restore {
+			fs.chmodErr = os.Chmod(filepath.FromSlash(fs.dir), 0o755)
+		}
+	}
+	return entries
 }
 
 type diskCheckedConfigLoader struct {

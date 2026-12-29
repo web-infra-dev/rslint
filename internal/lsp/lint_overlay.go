@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -121,9 +122,12 @@ type frozenLintTargetOverlayFS struct {
 
 // Query caching must preserve the BOM supplied by the current source layer.
 type cachedLintQueryFS struct {
-	*cachedvfs.FS
+	vfs.FS
 	sourceFS vfs.FS
+	entries  collections.SyncMap[tspath.RootedDirectoryPath, hostfs.AccessibleDirectoryEntries]
 }
+
+var _ hostfs.AccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
 
 func newCachedLintQueryFS(sourceFS vfs.FS) *cachedLintQueryFS {
 	return &cachedLintQueryFS{FS: cachedvfs.From(sourceFS), sourceFS: sourceFS}
@@ -133,12 +137,17 @@ func (fs *cachedLintQueryFS) ReadSourceBOM(filePath string) (bool, error) {
 	return utils.ReadSourceBOM(fs.sourceFS, filePath)
 }
 
+func (fs *cachedLintQueryFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	return fs.GetAccessibleEntriesWithCompleteness(path).Entries
+}
+
 func (fs *cachedLintQueryFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
-	entries := fs.GetAccessibleEntries(path)
-	return hostfs.AccessibleDirectoryEntries{
-		Entries:  entries,
-		Complete: hostfs.DirectoryEntriesComplete(fs.sourceFS, path, entries),
+	if cached, ok := fs.entries.Load(path); ok {
+		return cached
 	}
+	result := hostfs.GetAccessibleEntriesWithCompleteness(fs.sourceFS, path)
+	actual, _ := fs.entries.LoadOrStore(path, result)
+	return actual
 }
 
 func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) vfs.FS {

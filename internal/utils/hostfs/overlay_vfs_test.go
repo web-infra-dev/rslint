@@ -8,8 +8,10 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -548,6 +550,34 @@ func (f *completenessForwardingFS) GetAccessibleEntriesWithCompleteness(path tsp
 	return GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
+type transitioningDirectoryEntriesFS struct {
+	vfs.FS
+	dir          string
+	restore      bool
+	reads        atomic.Int64
+	laterEntries vfs.Entries
+	dirExists    bool
+}
+
+func (f *transitioningDirectoryEntriesFS) CaseSensitivity() tspath.CaseSensitivity {
+	return tspath.CaseSensitive
+}
+
+func (f *transitioningDirectoryEntriesFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
+	return tspath.NormalizePath(path.AsString()) == f.dir && f.dirExists
+}
+
+func (f *transitioningDirectoryEntriesFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if tspath.NormalizePath(path.AsString()) != f.dir {
+		return vfs.Entries{}
+	}
+	read := f.reads.Add(1)
+	if f.restore && read > 1 {
+		return f.laterEntries
+	}
+	return vfs.Entries{}
+}
+
 func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 	t.Parallel()
 
@@ -772,6 +802,118 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 			if !slices.Equal(got.Files, []string{"virtual.ts"}) {
 				t.Fatalf("%T execute-only disk dir overlay files = %v, want [virtual.ts]", candidate, got.Files)
 			}
+		}
+	})
+
+	t.Run("cached overlay binds entries and completeness to one observation without retrying", func(t *testing.T) {
+		t.Parallel()
+
+		for _, indexed := range []bool{false, true} {
+			for _, restore := range []bool{false, true} {
+				for _, entriesFirst := range []bool{false, true} {
+					name := fmt.Sprintf("indexed=%v/restore=%v/entriesFirst=%v", indexed, restore, entriesFirst)
+					t.Run(name, func(t *testing.T) {
+						t.Parallel()
+						base := &transitioningDirectoryEntriesFS{
+							dir:          "/repo/pkg",
+							restore:      restore,
+							laterEntries: vfs.Entries{Files: []string{"disk.ts", ".gitignore"}},
+							dirExists:    true,
+						}
+						overlay := NewTypedOverlayVFS(base, map[string]string{
+							"/repo/pkg/virtual.ts": "export {};",
+						})
+						if indexed {
+							overlay = overlay.Snapshot()
+						}
+						wrapped := BundledFS(CachedFS(overlay))
+
+						if entriesFirst {
+							raw := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
+							if !slices.Equal(raw.Files, []string{"virtual.ts"}) {
+								t.Fatalf("initial GetAccessibleEntries = %+v, want [virtual.ts]", raw)
+							}
+						}
+
+						got := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						if got.Complete || got.IsComplete() {
+							t.Fatalf("first observation over unreadable base must stay incomplete: %+v", got)
+						}
+						if !slices.Equal(got.Files, []string{"virtual.ts"}) {
+							t.Fatalf("files = %v, want [virtual.ts]", got.Files)
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("underlying reads after first listing = %d, want 1", reads)
+						}
+
+						// Repeated reads through both entrypoints hit the same cached observation.
+						again := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						rawAgain := VFSGetAccessibleEntries(wrapped, "/repo/pkg")
+						if again.Complete || !slices.Equal(again.Files, []string{"virtual.ts"}) || !slices.Equal(rawAgain.Files, []string{"virtual.ts"}) {
+							t.Fatalf("cached repeat mismatch: withCompleteness=%+v raw=%+v", again, rawAgain)
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("underlying reads after cached repeats = %d, want 1", reads)
+						}
+
+						// DirectoryEntriesComplete never re-reads the base or wrapper.
+						rootedDir := tspath.RootedDirectoryPathFromAbsolute("/repo/pkg")
+						if DirectoryEntriesComplete(overlay, rootedDir, got.Entries) {
+							t.Fatal("DirectoryEntriesComplete must not re-read overlay base to mark stale entries complete")
+						}
+						if DirectoryEntriesComplete(&completenessForwardingFS{FS: overlay}, rootedDir, got.Entries) {
+							t.Fatal("DirectoryEntriesComplete must not re-read AccessibleDirectoryEntriesFS")
+						}
+						if reads := base.reads.Load(); reads != 1 {
+							t.Fatalf("DirectoryEntriesComplete caused extra base reads: %d, want 1", reads)
+						}
+
+						// Invalidating or advancing the cached view observes the new state cleanly.
+						next := NextSourceFS(wrapped)
+						nextGot := VFSGetAccessibleEntriesWithCompleteness(next, "/repo/pkg")
+						if restore {
+							if !nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{".gitignore", "disk.ts", "virtual.ts"}) {
+								t.Fatalf("NextSourceFS after restore = %+v", nextGot)
+							}
+						} else if nextGot.IsComplete() || !slices.Equal(nextGot.Files, []string{"virtual.ts"}) {
+							t.Fatalf("NextSourceFS without restore = %+v", nextGot)
+						}
+						if reads := base.reads.Load(); reads != 2 {
+							t.Fatalf("reads after NextSourceFS = %d, want 2", reads)
+						}
+
+						InvalidateSourceFS(wrapped, false)
+						refreshed := VFSGetAccessibleEntriesWithCompleteness(wrapped, "/repo/pkg")
+						if restore && !refreshed.IsComplete() {
+							t.Fatalf("InvalidateSourceFS did not refresh completeness: %+v", refreshed)
+						}
+						if reads := base.reads.Load(); reads != 3 {
+							t.Fatalf("reads after InvalidateSourceFS = %d, want 3", reads)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("bundled paths report completeness without consulting base", func(t *testing.T) {
+		t.Parallel()
+		if !bundled.Embedded {
+			t.Skip("requires embedded bundled libs")
+		}
+		base := &transitioningDirectoryEntriesFS{dir: "/repo/pkg"}
+		fsys := BundledFS(CachedFS(base))
+
+		libs := VFSGetAccessibleEntriesWithCompleteness(fsys, bundled.LibPath().AsString())
+		if !libs.IsComplete() || len(libs.Files) == 0 {
+			t.Fatalf("bundled libs completeness = %+v", libs)
+		}
+		missing := VFSGetAccessibleEntriesWithCompleteness(fsys, "bundled:///nonexistent")
+		if missing.Complete || missing.IsComplete() || len(missing.Files) != 0 || len(missing.Directories) != 0 {
+			t.Fatalf("bundled nonexistent completeness = %+v", missing)
+		}
+		if reads := base.reads.Load(); reads != 0 {
+			t.Fatalf("bundled queries consulted base %d times, want 0", reads)
 		}
 	})
 }
