@@ -118,12 +118,13 @@ func getCompiledOptions(ctx rule.RuleContext, rawOptions []any) *compiledOptions
 // call expression anywhere in its AST, including inside ambient declarations
 // (such as `declare class C extends lazy(() => import('./x')) {}`) where tsgo
 // clears SubtreeContainsDynamicImport on the erased wrapper while retaining
-// NodeFlagsPossiblyContainsDynamicImport on the SourceFile.
+// NodeFlagsPossiblyContainsDynamicImport on the SourceFile. Checking the parser
+// flag first avoids triggering tsgo's lazy full-AST SubtreeFacts() walk.
 func mayHaveImportCall(sourceFile *ast.SourceFile) bool {
-	if import_utils.MayHaveDynamicImport(sourceFile) {
+	if sourceFile != nil && sourceFile.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0 {
 		return true
 	}
-	return sourceFile.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0
+	return import_utils.MayHaveDynamicImport(sourceFile)
 }
 
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/dynamic-import-chunkname.js

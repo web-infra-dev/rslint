@@ -172,6 +172,55 @@ type indexParamLink struct {
 	next *indexParamLink
 }
 
+// enclosingIndexLookup resolves active tracked iterator index parameter names
+// lazily along strict CallExpression ancestors while memoizing shared ancestor
+// prefixes so deeply chained non-iterator calls stay O(N) across the file.
+type enclosingIndexLookup struct {
+	getIndexParam func(*ast.CallExpression) string
+	cache         map[*ast.Node]*indexParamLink
+	walkCount     int
+}
+
+func (l *enclosingIndexLookup) lookup(anchor *ast.Node) *indexParamLink {
+	res, _ := l.lookupCounted(anchor)
+	return res
+}
+
+func (l *enclosingIndexLookup) lookupCounted(anchor *ast.Node) (*indexParamLink, int) {
+	var walkBuf [32]*ast.Node
+	walkTrail := walkBuf[:0]
+	var base *indexParamLink
+	hops := 0
+	for p := anchor.Parent; p != nil; p = p.Parent {
+		hops++
+		if l.cache != nil {
+			if cached, ok := l.cache[p]; ok {
+				base = cached
+				break
+			}
+		}
+		walkTrail = append(walkTrail, p)
+	}
+	cacheNodes := l.cache != nil || l.walkCount > 0 || len(walkTrail) > 16
+	l.walkCount++
+	if cacheNodes && l.cache == nil && len(walkTrail) > 0 {
+		l.cache = make(map[*ast.Node]*indexParamLink, len(walkTrail))
+	}
+	cur := base
+	for i := len(walkTrail) - 1; i >= 0; i-- {
+		p := walkTrail[i]
+		if p.Kind == ast.KindCallExpression {
+			if name := l.getIndexParam(p.AsCallExpression()); name != "" {
+				cur = &indexParamLink{name: name, next: cur}
+			}
+		}
+		if cacheNodes {
+			l.cache[p] = cur
+		}
+	}
+	return cur, hops
+}
+
 var NoArrayIndexKeyRule = rule.Rule{
 	Name:   "react/no-array-index-key",
 	Schema: rule.EmptyArraySchema,
@@ -337,40 +386,8 @@ var NoArrayIndexKeyRule = rule.Rule{
 		// CallExpression enter and pops on CallExpression exit without
 		// shadowing across nested functions, the active name set at any node
 		// equals the names produced by its strict CallExpression ancestors.
-		var enclosingIndexCache map[*ast.Node]*indexParamLink
-		walkCount := 0
-		enclosingIndexParams := func(anchor *ast.Node) *indexParamLink {
-			var walkBuf [32]*ast.Node
-			walkTrail := walkBuf[:0]
-			var base *indexParamLink
-			for p := anchor.Parent; p != nil; p = p.Parent {
-				if enclosingIndexCache != nil {
-					if cached, ok := enclosingIndexCache[p]; ok {
-						base = cached
-						break
-					}
-				}
-				walkTrail = append(walkTrail, p)
-			}
-			cacheNodes := enclosingIndexCache != nil || walkCount > 0 || len(walkTrail) > 16
-			walkCount++
-			if cacheNodes && enclosingIndexCache == nil && len(walkTrail) > 0 {
-				enclosingIndexCache = make(map[*ast.Node]*indexParamLink, len(walkTrail))
-			}
-			cur := base
-			for i := len(walkTrail) - 1; i >= 0; i-- {
-				p := walkTrail[i]
-				if p.Kind == ast.KindCallExpression {
-					if name := getMapIndexParamName(p.AsCallExpression()); name != "" {
-						cur = &indexParamLink{name: name, next: cur}
-					}
-				}
-				if cacheNodes {
-					enclosingIndexCache[p] = cur
-				}
-			}
-			return cur
-		}
+		indexLookup := enclosingIndexLookup{getIndexParam: getMapIndexParamName}
+		enclosingIndexParams := indexLookup.lookup
 
 		report := func(node *ast.Node) {
 			ruleCtx.ReportNode(node, rule.RuleMessage{

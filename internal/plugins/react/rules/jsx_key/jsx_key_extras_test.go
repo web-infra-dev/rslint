@@ -1210,18 +1210,23 @@ func TestJsxKeyEnterOnlyAndListenerGating(t *testing.T) {
 func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
 	t.Parallel()
 
-	const chainLen = 2000
-	var b strings.Builder
-	b.WriteString("const a = React.Children.toArray([]")
-	for range chainLen {
-		b.WriteString(".concat(<Row key={id} />)")
+	buildChain := func(chainLen int) string {
+		var b strings.Builder
+		b.WriteString("const a = React.Children.toArray(items.map(x => <Row />)")
+		for range chainLen {
+			b.WriteString(".concat(<Row key={id} />)")
+		}
+		b.WriteString(");\nconst b = [<Row />];\n")
+		return b.String()
 	}
-	b.WriteString(");\nconst b = [<Row />];\n")
 
+	// Verify full rule execution exercises withinChildrenToArray on all 2,001
+	// inner calls (hasMapOrFrom is true via items.map), suppresses <Row /> inside
+	// Children.toArray, and still reports the trailing array literal outside it.
 	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/chained-to-array.tsx",
 		PathKey:  "/chained-to-array.tsx",
-	}, b.String(), core.ScriptKindTSX)
+	}, buildChain(2000), core.ScriptKindTSX)
 	var reported []string
 	ctx := (rule.RuleContext{SourceFile: sf}).WithDiagnosticConsumer(
 		JsxKeyRule.Name,
@@ -1245,5 +1250,53 @@ func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
 	walk(sf.AsNode())
 	if !slices.Equal(reported, []string{"missingArrayKey"}) {
 		t.Fatalf("reported = %v, want [missingArrayKey]", reported)
+	}
+
+	// Directly assert O(1) parent-hop cost on isNodeInsideCounted at N=200 and N=2000.
+	measureHops := func(chainLen int) (checkedCalls int, totalHops int) {
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained-hops.tsx",
+			PathKey:  "/chained-hops.tsx",
+		}, buildChain(chainLen), core.ScriptKindTSX)
+		var activeToArray *ast.Node
+		var visit ast.Visitor
+		visit = func(n *ast.Node) bool {
+			switch n.Kind {
+			case ast.KindCallExpression:
+				if isChildrenToArrayCall(n.AsCallExpression(), "React") {
+					activeToArray = n
+				} else if activeToArray != nil {
+					inside, hops := isNodeInsideCounted(n, activeToArray)
+					if !inside {
+						t.Fatalf("N=%d: expected inner call to be inside Children.toArray", chainLen)
+					}
+					checkedCalls++
+					totalHops += hops
+				}
+			case ast.KindArrayLiteralExpression:
+				if activeToArray != nil {
+					inside, hops := isNodeInsideCounted(n, activeToArray)
+					if inside {
+						t.Fatalf("N=%d: expected trailing array to be outside Children.toArray", chainLen)
+					}
+					totalHops += hops
+					activeToArray = nil
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		visit(file.AsNode())
+		return checkedCalls, totalHops
+	}
+
+	for _, n := range []int{200, 2000} {
+		checkedCalls, hops := measureHops(n)
+		if checkedCalls != n+1 {
+			t.Fatalf("N=%d: checkedCalls = %d, want %d", n, checkedCalls, n+1)
+		}
+		if hops != 0 {
+			t.Fatalf("N=%d: expected 0 parent-chain hops via O(1) span check, got %d", n, hops)
+		}
 	}
 }

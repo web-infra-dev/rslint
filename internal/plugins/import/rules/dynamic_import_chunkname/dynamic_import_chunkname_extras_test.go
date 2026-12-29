@@ -1690,14 +1690,60 @@ func TestDynamicImportChunknameListenerGating(t *testing.T) {
 		t.Fatalf("expected nil listeners for plain file, got %d", len(got))
 	}
 
-	// Runtime import() and ambient-context import() both register KindCallExpression.
+	// Runtime import(), ambient-context import(), and parse-error files all register KindCallExpression.
 	for _, code := range []string{
 		"export const load = () => import('./a');\n",
 		"declare class Page extends lazy(() => import('./home')) {}\n",
+		"const broken = ;\n",
 	} {
 		sf := parse("/dyn.ts", code)
 		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil); got[ast.KindCallExpression] == nil {
 			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+	}
+
+	// Checking the parser flag before MayHaveDynamicImport must not trigger lazy
+	// SubtreeFacts() computation on unrelated calls in files containing import().
+	hasComputedSubtreeFacts := func(call *ast.CallExpression) bool {
+		v := reflect.ValueOf(call).Elem().FieldByName("facts").FieldByName("v")
+		return ast.SubtreeFacts(v.Uint())&ast.SubtreeFactsComputed != 0
+	}
+	for _, code := range []string{
+		"type T = typeof import('./home');\nfoo();\n",
+		"import('./home');\nfoo();\n",
+		"declare class Page extends lazy(() => import('./home')) {}\nfoo();\n",
+	} {
+		sf := parse("/no-subtree-facts.ts", code)
+		var unrelatedCall *ast.CallExpression
+		var findFoo func(*ast.Node) bool
+		findFoo = func(n *ast.Node) bool {
+			if n.Kind == ast.KindCallExpression {
+				ce := n.AsCallExpression()
+				if ce.Expression != nil && ce.Expression.Kind == ast.KindIdentifier && ce.Expression.Text() == "foo" {
+					unrelatedCall = ce
+					return true
+				}
+			}
+			return n.ForEachChild(findFoo)
+		}
+		findFoo(sf.AsNode())
+		if unrelatedCall == nil {
+			t.Fatalf("failed to locate foo() call in %q", code)
+		}
+		if hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("freshly parsed foo() already had SubtreeFactsComputed for %q", code)
+		}
+		listeners := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+		if listeners[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+		if hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("DynamicImportChunknameRule.Run triggered lazy SubtreeFacts computation for %q", code)
+		}
+		// Sanity-check the probe: calling sf.SubtreeFacts() marks unrelatedCall.
+		_ = sf.SubtreeFacts()
+		if !hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("expected sf.SubtreeFacts() to mark foo() computed for %q", code)
 		}
 	}
 

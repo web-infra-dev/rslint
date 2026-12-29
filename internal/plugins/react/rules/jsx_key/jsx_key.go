@@ -366,31 +366,40 @@ var JsxKeyRule = rule.Rule{
 }
 
 // isNodeInside reports whether node is a strict descendant of ancestor.
-// Non-empty ranges strictly within or disjoint from ancestor resolve in O(1),
-// reserving parent-chain walks for ambiguous boundary/zero-length spans.
 func isNodeInside(node, ancestor *ast.Node) bool {
+	inside, _ := isNodeInsideCounted(node, ancestor)
+	return inside
+}
+
+// isNodeInsideCounted reports whether node is a strict descendant of ancestor
+// along with the number of parent-chain hops taken. Non-empty ranges strictly
+// within or disjoint from ancestor resolve in O(1) with zero parent hops,
+// reserving parent-chain walks for ambiguous boundary/zero-length spans.
+func isNodeInsideCounted(node, ancestor *ast.Node) (bool, int) {
 	if node == nil || ancestor == nil || node == ancestor {
-		return false
+		return false, 0
 	}
 	nodePos, nodeEnd := node.Pos(), node.End()
 	ancPos, ancEnd := ancestor.Pos(), ancestor.End()
 	if nodePos < nodeEnd {
 		if nodePos >= ancEnd || nodeEnd <= ancPos {
-			return false
+			return false, 0
 		}
 		if nodePos > ancPos && nodeEnd < ancEnd {
-			return true
+			return true, 0
 		}
 	}
+	hops := 0
 	for p := node.Parent; p != nil; p = p.Parent {
+		hops++
 		if p == ancestor {
-			return true
+			return true, hops
 		}
 		if p.Pos() < ancPos || p.End() > ancEnd {
-			return false
+			return false, hops
 		}
 	}
-	return false
+	return false, hops
 }
 
 // isJsxElementLike / isJsxNode shadow reactutil.IsJsxElementLike /

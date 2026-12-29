@@ -1227,4 +1227,56 @@ func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
 	if got := runRule(b.String()); got != chainLen {
 		t.Fatalf("chained .concat(<Row key={i} />) inside map reported %d diagnostics, want %d", got, chainLen)
 	}
+
+	// Directly assert O(N) parent-hop growth on enclosingIndexLookup at N=200 vs N=2000.
+	measureHops := func(n int) int {
+		var sb strings.Builder
+		sb.WriteString("const el = xs.map((x, i) => []")
+		for range n {
+			sb.WriteString(".concat(<Row key={i} />)")
+		}
+		sb.WriteString(");\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained-hops.tsx",
+			PathKey:  "/chained-hops.tsx",
+		}, sb.String(), core.ScriptKindTSX)
+		lookup := enclosingIndexLookup{
+			getIndexParam: func(call *ast.CallExpression) string {
+				if call.Expression != nil && call.Expression.Kind == ast.KindPropertyAccessExpression {
+					name := call.Expression.AsPropertyAccessExpression().Name()
+					if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "map" {
+						return "i"
+					}
+				}
+				return ""
+			},
+		}
+		totalHops := 0
+		attrs := 0
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindJsxAttribute {
+				head, hops := lookup.lookupCounted(node)
+				if head == nil || head.name != "i" {
+					t.Fatalf("N=%d: expected enclosing index param 'i', got %+v", n, head)
+				}
+				totalHops += hops
+				attrs++
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		if attrs != n {
+			t.Fatalf("N=%d: visited %d JsxAttribute nodes, want %d", n, attrs, n)
+		}
+		return totalHops
+	}
+
+	hops200 := measureHops(200)
+	hops2000 := measureHops(2000)
+	// Quadratic traversal would grow ~100x from N=200 to N=2000; memoized O(N) grows ~10x.
+	if hops2000 > hops200*12 {
+		t.Fatalf("enclosingIndexLookup parent hops grew super-linearly: N=200 took %d hops, N=2000 took %d hops", hops200, hops2000)
+	}
 }
