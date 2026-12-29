@@ -313,7 +313,7 @@ func (s *Session) preParseServiceConfigs(
 		if len(needed) <= 1 {
 			continue
 		}
-		maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, needed, cs, true)
+		maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, needed, cs)
 		if maxPos < 0 {
 			continue
 		}
@@ -380,12 +380,13 @@ func (s *Session) preParseServiceConfigs(
 		if len(unresolved) <= 1 {
 			continue
 		}
-		for _, sol := range nestedSolutions {
-			rawRefs := sol.ResolvedProjectReferencePaths()
-			maxPos := maxPredictedRefPosition(rawRefs, serviceTargets, unresolved, cs, false)
+		nestedMaxPos := predictNestedSolutionMaxPositions(nestedSolutions, serviceTargets, unresolved, cs)
+		for solIdx, sol := range nestedSolutions {
+			maxPos := nestedMaxPos[solIdx]
 			if maxPos < 0 {
 				continue
 			}
+			rawRefs := sol.ResolvedProjectReferencePaths()
 			for j := 0; j <= maxPos; j++ {
 				refPath := rawRefs[j]
 				refStr := refPath.AsString()
@@ -460,16 +461,13 @@ func filterUnresolvedTargets(
 // that any target in targetIndexes may need to scan. Building a map from each
 // reference's directory to its last index and walking each distinct target
 // directory upward runs in O(refs + distinctTargetDirs * depth) without
-// O(targets * refs) path-component splitting. When fallbackAll is true, targets
-// outside all reference directories fall back to scanning all references; when
-// false, unmatched targets are skipped (under-prediction is safe because
-// sequential Find parses any missed reference on demand).
+// O(targets * refs) path-component splitting. Targets outside all reference
+// directories fall back to scanning all references.
 func maxPredictedRefPosition(
 	rawRefs []tspath.RootedFilePath,
 	serviceTargets []serviceTargetEntry,
 	targetIndexes []int,
 	cs tspath.CaseSensitivity,
-	fallbackAll bool,
 ) int {
 	if len(rawRefs) == 0 || len(targetIndexes) == 0 {
 		return -1
@@ -503,16 +501,98 @@ func maxPredictedRefPosition(
 			cur = parent
 		}
 		if bestPos < 0 {
-			if fallbackAll {
-				return lastRefIdx
-			}
-			continue
+			return lastRefIdx
 		}
 		if bestPos > maxPos {
 			maxPos = bestPos
 			if maxPos == lastRefIdx {
 				return lastRefIdx
 			}
+		}
+	}
+	return maxPos
+}
+
+type nestedRefDirMatch struct {
+	solIdx int
+	pos    int
+}
+
+// predictNestedSolutionMaxPositions matches each distinct unresolved target to
+// the nested solution(s) owning its nearest ancestor reference directory and
+// returns the furthest reference index to pre-parse for each solution.
+// Solutions matched by fewer than two distinct targets return -1 so
+// single-target nested lookups stay lazy and preserve early-match read counts.
+func predictNestedSolutionMaxPositions(
+	nestedSolutions []*tsoptions.ParsedCommandLine,
+	serviceTargets []serviceTargetEntry,
+	targetIndexes []int,
+	cs tspath.CaseSensitivity,
+) []int {
+	maxPos := make([]int, len(nestedSolutions))
+	for i := range maxPos {
+		maxPos[i] = -1
+	}
+	if len(nestedSolutions) == 0 || len(targetIndexes) <= 1 {
+		return maxPos
+	}
+
+	refDirMatches := make(map[tspath.PathKey][]nestedRefDirMatch)
+	for solIdx, sol := range nestedSolutions {
+		for pos, ref := range sol.ResolvedProjectReferencePaths() {
+			dirKey := hostfs.PathKey(tspath.GetDirectoryPath(ref.AsString()), "", cs)
+			entries := refDirMatches[dirKey]
+			if n := len(entries); n > 0 && entries[n-1].solIdx == solIdx {
+				entries[n-1].pos = pos
+			} else {
+				refDirMatches[dirKey] = append(entries, nestedRefDirMatch{
+					solIdx: solIdx,
+					pos:    pos,
+				})
+			}
+		}
+	}
+	if len(refDirMatches) == 0 {
+		return maxPos
+	}
+
+	matchCount := make([]int, len(nestedSolutions))
+	dirMatches := make(map[string][]nestedRefDirMatch)
+	seenFiles := make(map[tspath.PathKey]struct{}, len(targetIndexes))
+	for _, targetIdx := range targetIndexes {
+		entry := &serviceTargets[targetIdx]
+		if _, dup := seenFiles[entry.fileKey]; dup {
+			continue
+		}
+		seenFiles[entry.fileKey] = struct{}{}
+
+		targetDir := tspath.GetDirectoryPath(entry.normPath)
+		matched, cached := dirMatches[targetDir]
+		if !cached {
+			for cur := targetDir; ; {
+				if entries, ok := refDirMatches[hostfs.PathKey(cur, "", cs)]; ok {
+					matched = entries
+					break
+				}
+				parent := tspath.GetDirectoryPath(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+			dirMatches[targetDir] = matched
+		}
+		for _, m := range matched {
+			matchCount[m.solIdx]++
+			if m.pos > maxPos[m.solIdx] {
+				maxPos[m.solIdx] = m.pos
+			}
+		}
+	}
+
+	for i, count := range matchCount {
+		if count <= 1 {
+			maxPos[i] = -1
 		}
 	}
 	return maxPos
