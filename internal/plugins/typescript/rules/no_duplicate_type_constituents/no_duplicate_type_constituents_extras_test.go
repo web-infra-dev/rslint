@@ -475,13 +475,34 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 		if !isSameTypeAstNode(sf, left, right) {
 			t.Fatalf("expected %s constituents to match via isSameTypeAstNode", stmt.Name().Text())
 		}
-		if hl, hr := hashTypeAstNode(sf, left), hashTypeAstNode(sf, right); hl != hr {
-			t.Fatalf("%s: hashTypeAstNode mismatch: %d != %d", stmt.Name().Text(), hl, hr)
+		memo := make(map[*ast.Node]uint64)
+		hl, hr := hashTypeAstNode(sf, left, nil), hashTypeAstNode(sf, right, nil)
+		if hl != hr {
+			t.Fatalf("%s: direct hashTypeAstNode mismatch: %d != %d", stmt.Name().Text(), hl, hr)
+		}
+		ml, mr := hashTypeAstNode(sf, left, memo), hashTypeAstNode(sf, right, memo)
+		if ml != hl || mr != hr {
+			t.Fatalf("%s: memoized hashTypeAstNode mismatch: (%d,%d) != (%d,%d)", stmt.Name().Text(), ml, mr, hl, hr)
 		}
 		checked++
 	}
 	if checked != 11 {
 		t.Fatalf("expected 11 parity pairs checked, got %d", checked)
+	}
+
+	// Verify memo short-circuiting: pre-seeding a child node's digest in memo
+	// must be observed by its parent without re-hashing the child subtree.
+	sentinelSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/memo_sentinel.ts",
+		PathKey:  "/memo_sentinel.ts",
+	}, "type S = { child: { leaf: number } };\n", core.ScriptKindTS)
+	rootLiteral := sentinelSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type
+	childProp := rootLiteral.AsTypeLiteralNode().Members.Nodes[0]
+	childLiteral := childProp.AsPropertySignatureDeclaration().Type
+	baseHash := hashTypeAstNode(sentinelSF, rootLiteral, nil)
+	seededMemo := map[*ast.Node]uint64{childLiteral: 0xdeadbeefcafebabe}
+	if seededHash := hashTypeAstNode(sentinelSF, rootLiteral, seededMemo); seededHash == baseHash {
+		t.Fatal("expected hashTypeAstNode to short-circuit on memoized child entry")
 	}
 
 	// File without '|' or '&' returns nil listeners immediately.
@@ -493,9 +514,58 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 		t.Fatalf("expected nil listeners for file without union/intersection operators, got %d", len(listeners))
 	}
 
-	// Large union of distinct anonymous object types plus a trailing duplicate,
-	// and deeply nested nullable object unions (`null | { child: null | { ... } }`)
-	// where each union has at most one structural constituent per AST kind.
+	// Verify structuralDedupState directly:
+	// - 1-2 candidates of the same kind compare directly via isSameTypeAstNode
+	//   with 0 hashing and 0 hash-map allocations;
+	// - 3rd candidate promotes to hash buckets backed by fileHashMemo;
+	// - spilling a promoted inline slot when another AST kind arrives preserves
+	//   the promoted hash buckets for subsequent candidates of the first kind.
+	kindTestSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/dedup_state.ts",
+		PathKey:  "/dedup_state.ts",
+	}, "type T = { a: 1 } | { a: 2 } | { a: 3 } | (() => void) | { a: 1 };\n", core.ScriptKindTS)
+	kindUnion := kindTestSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type.AsUnionTypeNode()
+	var unitMemo map[*ast.Node]uint64
+	dedup := structuralDedupState{fileHashMemo: &unitMemo}
+	nodes := kindUnion.Types.Nodes
+	// 1st TypeLiteral
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[0], nodes[0].Kind); dup != nil || hashed {
+		t.Fatalf("1st TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[0], nodes[0].Kind, h, hashed)
+	}
+	// 2nd distinct TypeLiteral: direct isSameTypeAstNode check, still no hashing
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[1], nodes[1].Kind); dup != nil || hashed {
+		t.Fatalf("2nd distinct TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[1], nodes[1].Kind, h, hashed)
+	}
+	if dedup.byHash != nil || unitMemo != nil {
+		t.Fatal("expected zero hashing and nil hash map for 2 distinct TypeLiterals")
+	}
+	// 3rd TypeLiteral: promotes inline slot to hash buckets
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[2], nodes[2].Kind); dup != nil || !hashed {
+		t.Fatalf("3rd TypeLiteral should promote and hash: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[2], nodes[2].Kind, h, hashed)
+	}
+	if dedup.byHash == nil || unitMemo == nil {
+		t.Fatal("expected hash map and file memo to be populated on 3rd TypeLiteral")
+	}
+	// FunctionType arrives after inline TypeLiteral was promoted: spills to byKind
+	if dup, h, hashed := dedup.findDuplicate(kindTestSF, nodes[3], nodes[3].Kind); dup != nil || hashed {
+		t.Fatalf("1st FunctionType unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
+	} else {
+		dedup.record(nodes[3], nodes[3].Kind, h, hashed)
+	}
+	// 4th TypeLiteral duplicates 1st TypeLiteral after spill
+	if dup, _, hashed := dedup.findDuplicate(kindTestSF, nodes[4], nodes[4].Kind); dup != nodes[0] || !hashed {
+		t.Fatalf("duplicate TypeLiteral after spill should match 1st: dup=%v hashed=%v", dup, hashed)
+	}
+
+	// Build flat 400-member union, depth-128 nested nullable union, depth-128
+	// 2-branch `{ error: string } | { data: ... }` union, and depth-128
+	// 3-branch `{ a: string } | { b: number } | { data: ... }` union.
 	var sb strings.Builder
 	sb.WriteString("export type BigStruct =\n")
 	for i := range 400 {
@@ -507,84 +577,92 @@ type Pair10 = (-1 | -2n | true | false | null | undefined | void | never | any |
 	uniqueCode := sb.String() + ";\n"
 	dupCode := sb.String() + " | { f0: number };\n"
 
-	var nested strings.Builder
-	nested.WriteString("export type Nested = ")
-	const nestedDepth = 120
-	for range nestedDepth {
-		nested.WriteString("null | { child: ")
+	buildNestedUnion := func(prefix, leaf string, depth int) string {
+		var b strings.Builder
+		b.WriteString("export type Nested = ")
+		for range depth {
+			b.WriteString(prefix)
+		}
+		b.WriteString(leaf)
+		for range depth {
+			b.WriteString(" }")
+		}
+		b.WriteString(";\n")
+		return b.String()
 	}
-	nested.WriteString("number")
-	for range nestedDepth {
-		nested.WriteString(" }")
-	}
-	nested.WriteString(";\n")
-	nestedUniqueCode := nested.String()
-	nestedDupCode := strings.Replace(nestedUniqueCode, "number", "null | { leaf: number } | { leaf: number }", 1)
 
-	// Verify structuralDedupState keeps single candidates per kind without hashing
-	// until a second candidate of the same kind arrives.
-	kindTestSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/dedup_state.ts",
-		PathKey:  "/dedup_state.ts",
-	}, "type T = { a: 1 } | (() => void) | { a: 1 };\n", core.ScriptKindTS)
-	kindUnion := kindTestSF.Statements.Nodes[0].AsTypeAliasDeclaration().Type.AsUnionTypeNode()
-	var dedup structuralDedupState
-	n0, n1, n2 := kindUnion.Types.Nodes[0], kindUnion.Types.Nodes[1], kindUnion.Types.Nodes[2]
-	if dup, h, hashed := dedup.findDuplicate(kindTestSF, n0, n0.Kind); dup != nil || hashed {
-		t.Fatalf("first TypeLiteral unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
-	} else {
-		dedup.record(n0, n0.Kind, h, hashed)
-	}
-	if dedup.byHash != nil {
-		t.Fatal("expected nil hash map after single structural candidate")
-	}
-	if dup, h, hashed := dedup.findDuplicate(kindTestSF, n1, n1.Kind); dup != nil || hashed {
-		t.Fatalf("first FunctionType unexpectedly matched or hashed: dup=%v hashed=%v", dup, hashed)
-	} else {
-		dedup.record(n1, n1.Kind, h, hashed)
-	}
-	if dedup.byHash != nil {
-		t.Fatal("expected nil hash map when all structural candidates have distinct AST kinds")
-	}
-	if dup, _, hashed := dedup.findDuplicate(kindTestSF, n2, n2.Kind); dup != n0 || !hashed {
-		t.Fatalf("second TypeLiteral should hash and match first: dup=%v hashed=%v", dup, hashed)
+	const nestedDepth = 128
+	nestedNullableUnique := buildNestedUnion("null | { child: ", "number", nestedDepth)
+	nestedNullableDup := buildNestedUnion("null | { child: ", "null | { leaf: number } | { leaf: number }", nestedDepth)
+	nested2BranchUnique := buildNestedUnion("{ error: string } | { data: ", "string", nestedDepth)
+	nested2BranchDup := buildNestedUnion("{ error: string } | { data: ", "{ a: number } | { a: number }", nestedDepth)
+	nested3BranchUnique := buildNestedUnion("{ a: string } | { b: number } | { data: ", "string", nestedDepth)
+	nested3BranchDup := buildNestedUnion("{ a: string } | { b: number } | { data: ", "{ a: number } | { b: string } | { a: number }", nestedDepth)
+
+	countAstNodes := func(root *ast.Node) int {
+		n := 0
+		var walk ast.Visitor
+		walk = func(node *ast.Node) bool {
+			n++
+			return node.ForEachChild(walk)
+		}
+		walk(root)
+		return n
 	}
 
 	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 	for _, tc := range []struct {
-		name string
-		code string
-		want int
+		name         string
+		code         string
+		wantDiags    int
+		expectNoMemo bool
+		expectLinear bool
 	}{
-		{"unique", uniqueCode, 0},
-		{"duplicate", dupCode, 1},
-		{"nested_nullable_unique", nestedUniqueCode, 0},
-		{"nested_nullable_duplicate", nestedDupCode, 1},
+		{name: "unique", code: uniqueCode, wantDiags: 0, expectLinear: true},
+		{name: "duplicate", code: dupCode, wantDiags: 1, expectLinear: true},
+		{name: "nested_nullable_unique", code: nestedNullableUnique, wantDiags: 0, expectNoMemo: true},
+		{name: "nested_nullable_duplicate", code: nestedNullableDup, wantDiags: 1, expectNoMemo: true},
+		{name: "nested_2branch_unique", code: nested2BranchUnique, wantDiags: 0, expectNoMemo: true},
+		{name: "nested_2branch_duplicate", code: nested2BranchDup, wantDiags: 1, expectNoMemo: true},
+		{name: "nested_3branch_unique", code: nested3BranchUnique, wantDiags: 0, expectLinear: true},
+		{name: "nested_3branch_duplicate", code: nested3BranchDup, wantDiags: 1, expectLinear: true},
 	} {
-		prog, testSF, err := helper.CreateTestProgram(tc.code, "big-struct-"+tc.name+".ts", "tsconfig.json")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var diagnostics []rule.RuleDiagnostic
-		linter.LintSingleFile(linter.LintSingleFileOptions{
-			Program: lintprogram.NewFromCompiler(prog),
-			File:    testSF.FileName().AsString(),
-			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-				return []rule.ConfiguredRule{{
-					Name:     NoDuplicateTypeConstituentsRule.Name,
-					Severity: rule.SeverityError,
-					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						return NoDuplicateTypeConstituentsRule.Run(ctx, nil)
-					},
-				}}
-			},
-			Consumer: rule.DiagnosticConsumer{
-				Demand: rule.EditDemandNone,
-				Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
-			},
+		t.Run(tc.name, func(t *testing.T) {
+			prog, testSF, err := helper.CreateTestProgram(tc.code, "struct-"+tc.name+".ts", "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diagnostics []rule.RuleDiagnostic
+			var fileHashMemo map[*ast.Node]uint64
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program: lintprogram.NewFromCompiler(prog),
+				File:    testSF.FileName().AsString(),
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     NoDuplicateTypeConstituentsRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return buildListenersWithHashMemo(ctx, true, true, &fileHashMemo)
+						},
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+				},
+			})
+			if len(diagnostics) != tc.wantDiags {
+				t.Fatalf("%s: got %d diagnostics, want %d", tc.name, len(diagnostics), tc.wantDiags)
+			}
+			if tc.expectNoMemo && fileHashMemo != nil {
+				t.Fatalf("%s: expected 0 hash visits (nil fileHashMemo), got %d memoized nodes", tc.name, len(fileHashMemo))
+			}
+			if tc.expectLinear {
+				totalNodes := countAstNodes(testSF.AsNode())
+				if len(fileHashMemo) == 0 || len(fileHashMemo) > totalNodes {
+					t.Fatalf("%s: expected 0 < memoized nodes (%d) <= total AST nodes (%d)", tc.name, len(fileHashMemo), totalNodes)
+				}
+			}
 		})
-		if len(diagnostics) != tc.want {
-			t.Fatalf("%s: got %d diagnostics, want %d", tc.name, len(diagnostics), tc.want)
-		}
 	}
 }

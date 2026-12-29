@@ -443,75 +443,79 @@ func isSameTypeAstNode(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
 const (
 	fnvOffset64 uint64 = 14695981039346656037
 	fnvPrime64  uint64 = 1099511628211
+	hashNilNode uint64 = 0x9e3779b97f4a7c15
 )
 
-type typeAstHasher struct {
-	sourceFile *ast.SourceFile
-	h          uint64
+func mixUint64(h, v uint64) uint64 {
+	h ^= v
+	h *= fnvPrime64
+	h ^= v >> 32
+	h *= fnvPrime64
+	return h
 }
 
-func (h *typeAstHasher) writeUint64(v uint64) {
-	h.h ^= v
-	h.h *= fnvPrime64
-	h.h ^= v >> 32
-	h.h *= fnvPrime64
-}
-
-func (h *typeAstHasher) writeBool(b bool) {
+func mixBool(h uint64, b bool) uint64 {
 	if b {
-		h.h ^= 1
+		h ^= 1
 	} else {
-		h.h ^= 0
+		h ^= 0
 	}
-	h.h *= fnvPrime64
+	return h * fnvPrime64
 }
 
-func (h *typeAstHasher) writeString(s string) {
-	h.writeUint64(uint64(len(s)))
+func mixString(h uint64, s string) uint64 {
+	h = mixUint64(h, uint64(len(s)))
 	for i := range len(s) {
-		h.h ^= uint64(s[i])
-		h.h *= fnvPrime64
+		h ^= uint64(s[i])
+		h *= fnvPrime64
 	}
+	return h
 }
 
-func (h *typeAstHasher) writeNodeList(list *ast.NodeList) {
+func mixNode(h uint64, sourceFile *ast.SourceFile, node *ast.Node, memo map[*ast.Node]uint64) uint64 {
+	return mixUint64(h, hashTypeAstNode(sourceFile, node, memo))
+}
+
+func mixNodeList(h uint64, sourceFile *ast.SourceFile, list *ast.NodeList, memo map[*ast.Node]uint64) uint64 {
 	if list == nil || len(list.Nodes) == 0 {
-		h.writeUint64(0)
-		return
+		return mixUint64(h, 0)
 	}
-	h.writeUint64(uint64(len(list.Nodes)))
+	h = mixUint64(h, uint64(len(list.Nodes)))
 	for _, node := range list.Nodes {
-		h.writeNode(node)
+		h = mixUint64(h, hashTypeAstNode(sourceFile, node, memo))
 	}
+	return h
 }
 
-func (h *typeAstHasher) writeModifierList(list *ast.ModifierList) {
+func mixModifierList(h uint64, sourceFile *ast.SourceFile, list *ast.ModifierList, memo map[*ast.Node]uint64) uint64 {
 	if list == nil || len(list.Nodes) == 0 {
-		h.writeUint64(0)
-		return
+		return mixUint64(h, 0)
 	}
-	h.writeUint64(uint64(len(list.Nodes)))
+	h = mixUint64(h, uint64(len(list.Nodes)))
 	for _, node := range list.Nodes {
-		h.writeNode(node)
+		h = mixUint64(h, hashTypeAstNode(sourceFile, node, memo))
 	}
+	return h
 }
 
-// hashTypeAstNode computes a canonical structural hash mirroring
-// isSameTypeAstNode so any two nodes for which isSameTypeAstNode returns true
-// are guaranteed to produce the same hash.
-func hashTypeAstNode(sourceFile *ast.SourceFile, node *ast.Node) uint64 {
-	hasher := typeAstHasher{sourceFile: sourceFile, h: fnvOffset64}
-	hasher.writeNode(node)
-	return hasher.h
-}
-
-func (h *typeAstHasher) writeNode(node *ast.Node) {
+// hashTypeAstNode computes a pure, compositional bottom-up structural hash
+// mirroring isSameTypeAstNode so any two nodes for which isSameTypeAstNode
+// returns true are guaranteed to produce the same hash. Because each node's
+// digest depends solely on its own canonical AST shape (never on parent or
+// sibling context), results can be safely memoized across all unions and
+// intersections in a file so every AST node is hashed at most once.
+func hashTypeAstNode(sourceFile *ast.SourceFile, node *ast.Node, memo map[*ast.Node]uint64) uint64 {
 	node = skipTypeAndExprParens(node)
 	if node == nil {
-		h.writeUint64(0)
-		return
+		return hashNilNode
 	}
-	h.writeUint64(1 + uint64(node.Kind))
+	if memo != nil {
+		if cached, ok := memo[node]; ok {
+			return cached
+		}
+	}
+
+	h := mixUint64(fnvOffset64, 1+uint64(node.Kind))
 
 	switch node.Kind {
 	case ast.KindAnyKeyword, ast.KindUnknownKeyword, ast.KindNumberKeyword,
@@ -522,253 +526,253 @@ func (h *typeAstHasher) writeNode(node *ast.Node) {
 		ast.KindFalseKeyword, ast.KindReadonlyKeyword, ast.KindPlusToken,
 		ast.KindMinusToken, ast.KindQuestionToken, ast.KindDotDotDotToken,
 		ast.KindAssertsKeyword:
-		return
 	case ast.KindIdentifier:
-		h.writeString(node.AsIdentifier().Text)
-		return
+		h = mixString(h, node.AsIdentifier().Text)
 	case ast.KindPrivateIdentifier:
-		h.writeString(node.AsPrivateIdentifier().Text)
-		return
+		h = mixString(h, node.AsPrivateIdentifier().Text)
 	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral,
 		ast.KindRegularExpressionLiteral, ast.KindNoSubstitutionTemplateLiteral,
 		ast.KindTemplateHead, ast.KindTemplateMiddle, ast.KindTemplateTail:
-		h.writeString(node.Text())
-		h.writeString(utils.TrimmedNodeText(h.sourceFile, node))
-		return
+		h = mixString(h, node.Text())
+		h = mixString(h, utils.TrimmedNodeText(sourceFile, node))
 	case ast.KindLiteralType:
-		h.writeNode(node.AsLiteralTypeNode().Literal)
-		return
+		h = mixNode(h, sourceFile, node.AsLiteralTypeNode().Literal, memo)
 	case ast.KindTypeLiteral:
-		h.writeNodeList(node.AsTypeLiteralNode().Members)
-		return
+		h = mixNodeList(h, sourceFile, node.AsTypeLiteralNode().Members, memo)
 	case ast.KindArrayType:
-		h.writeNode(node.AsArrayTypeNode().ElementType)
-		return
+		h = mixNode(h, sourceFile, node.AsArrayTypeNode().ElementType, memo)
 	case ast.KindTupleType:
-		h.writeNodeList(node.AsTupleTypeNode().Elements)
-		return
+		h = mixNodeList(h, sourceFile, node.AsTupleTypeNode().Elements, memo)
 	case ast.KindUnionType:
-		h.writeNodeList(node.AsUnionTypeNode().Types)
-		return
+		h = mixNodeList(h, sourceFile, node.AsUnionTypeNode().Types, memo)
 	case ast.KindIntersectionType:
-		h.writeNodeList(node.AsIntersectionTypeNode().Types)
-		return
+		h = mixNodeList(h, sourceFile, node.AsIntersectionTypeNode().Types, memo)
 	case ast.KindTypeReference:
 		r := node.AsTypeReferenceNode()
-		h.writeNode(r.TypeName)
-		h.writeNodeList(r.TypeArguments)
-		return
+		h = mixNode(h, sourceFile, r.TypeName, memo)
+		h = mixNodeList(h, sourceFile, r.TypeArguments, memo)
 	case ast.KindQualifiedName:
 		q := node.AsQualifiedName()
-		h.writeNode(q.Left)
-		h.writeNode(q.Right)
-		return
+		h = mixNode(h, sourceFile, q.Left, memo)
+		h = mixNode(h, sourceFile, q.Right, memo)
 	case ast.KindFunctionType:
 		f := node.AsFunctionTypeNode()
-		h.writeNodeList(f.TypeParameters)
-		h.writeNodeList(f.Parameters)
-		h.writeNode(f.Type)
-		return
+		h = mixNodeList(h, sourceFile, f.TypeParameters, memo)
+		h = mixNodeList(h, sourceFile, f.Parameters, memo)
+		h = mixNode(h, sourceFile, f.Type, memo)
 	case ast.KindConstructorType:
 		c := node.AsConstructorTypeNode()
-		h.writeModifierList(c.Modifiers())
-		h.writeNodeList(c.TypeParameters)
-		h.writeNodeList(c.Parameters)
-		h.writeNode(c.Type)
-		return
+		h = mixModifierList(h, sourceFile, c.Modifiers(), memo)
+		h = mixNodeList(h, sourceFile, c.TypeParameters, memo)
+		h = mixNodeList(h, sourceFile, c.Parameters, memo)
+		h = mixNode(h, sourceFile, c.Type, memo)
 	case ast.KindIndexedAccessType:
 		i := node.AsIndexedAccessTypeNode()
-		h.writeNode(i.ObjectType)
-		h.writeNode(i.IndexType)
-		return
+		h = mixNode(h, sourceFile, i.ObjectType, memo)
+		h = mixNode(h, sourceFile, i.IndexType, memo)
 	case ast.KindConditionalType:
 		c := node.AsConditionalTypeNode()
-		h.writeNode(c.CheckType)
-		h.writeNode(c.ExtendsType)
-		h.writeNode(c.TrueType)
-		h.writeNode(c.FalseType)
-		return
+		h = mixNode(h, sourceFile, c.CheckType, memo)
+		h = mixNode(h, sourceFile, c.ExtendsType, memo)
+		h = mixNode(h, sourceFile, c.TrueType, memo)
+		h = mixNode(h, sourceFile, c.FalseType, memo)
 	case ast.KindOptionalType:
-		h.writeNode(node.AsOptionalTypeNode().Type)
-		return
+		h = mixNode(h, sourceFile, node.AsOptionalTypeNode().Type, memo)
 	case ast.KindRestType:
-		h.writeNode(node.AsRestTypeNode().Type)
-		return
+		h = mixNode(h, sourceFile, node.AsRestTypeNode().Type, memo)
 	case ast.KindInferType:
-		h.writeNode(node.AsInferTypeNode().TypeParameter)
-		return
+		h = mixNode(h, sourceFile, node.AsInferTypeNode().TypeParameter, memo)
 	case ast.KindTypeQuery:
 		q := node.AsTypeQueryNode()
-		h.writeNode(q.ExprName)
-		h.writeNodeList(q.TypeArguments)
-		return
+		h = mixNode(h, sourceFile, q.ExprName, memo)
+		h = mixNodeList(h, sourceFile, q.TypeArguments, memo)
 	case ast.KindIndexSignature:
 		i := node.AsIndexSignatureDeclaration()
-		h.writeModifierList(i.Modifiers())
-		h.writeNodeList(i.Parameters)
-		h.writeNode(i.Type)
-		return
+		h = mixModifierList(h, sourceFile, i.Modifiers(), memo)
+		h = mixNodeList(h, sourceFile, i.Parameters, memo)
+		h = mixNode(h, sourceFile, i.Type, memo)
 	case ast.KindCallSignature:
 		c := node.AsCallSignatureDeclaration()
-		h.writeNodeList(c.TypeParameters)
-		h.writeNodeList(c.Parameters)
-		h.writeNode(c.Type)
-		return
+		h = mixNodeList(h, sourceFile, c.TypeParameters, memo)
+		h = mixNodeList(h, sourceFile, c.Parameters, memo)
+		h = mixNode(h, sourceFile, c.Type, memo)
 	case ast.KindConstructSignature:
 		c := node.AsConstructSignatureDeclaration()
-		h.writeNodeList(c.TypeParameters)
-		h.writeNodeList(c.Parameters)
-		h.writeNode(c.Type)
-		return
+		h = mixNodeList(h, sourceFile, c.TypeParameters, memo)
+		h = mixNodeList(h, sourceFile, c.Parameters, memo)
+		h = mixNode(h, sourceFile, c.Type, memo)
 	case ast.KindTemplateLiteralType:
 		t := node.AsTemplateLiteralTypeNode()
-		h.writeNode(t.Head)
-		h.writeNodeList(t.TemplateSpans)
-		return
+		h = mixNode(h, sourceFile, t.Head, memo)
+		h = mixNodeList(h, sourceFile, t.TemplateSpans, memo)
 	case ast.KindTemplateLiteralTypeSpan:
 		t := node.AsTemplateLiteralTypeSpan()
-		h.writeNode(t.Type)
-		h.writeNode(t.Literal)
-		return
+		h = mixNode(h, sourceFile, t.Type, memo)
+		h = mixNode(h, sourceFile, t.Literal, memo)
 	case ast.KindTypeOperator:
 		o := node.AsTypeOperatorNode()
-		h.writeUint64(uint64(o.Operator))
-		h.writeNode(o.Type)
-		return
+		h = mixUint64(h, uint64(o.Operator))
+		h = mixNode(h, sourceFile, o.Type, memo)
 	case ast.KindTypeParameter:
 		tp := node.AsTypeParameterDeclaration()
-		h.writeModifierList(tp.Modifiers())
-		h.writeNode(tp.Name())
-		h.writeNode(tp.Constraint)
-		h.writeNode(tp.DefaultType)
-		return
+		h = mixModifierList(h, sourceFile, tp.Modifiers(), memo)
+		h = mixNode(h, sourceFile, tp.Name(), memo)
+		h = mixNode(h, sourceFile, tp.Constraint, memo)
+		h = mixNode(h, sourceFile, tp.DefaultType, memo)
 	case ast.KindMappedType:
 		m := node.AsMappedTypeNode()
-		h.writeNode(m.ReadonlyToken)
-		h.writeNode(m.TypeParameter)
-		h.writeNode(m.NameType)
-		h.writeNode(m.QuestionToken)
-		h.writeNode(m.Type)
-		h.writeNodeList(m.Members)
-		return
+		h = mixNode(h, sourceFile, m.ReadonlyToken, memo)
+		h = mixNode(h, sourceFile, m.TypeParameter, memo)
+		h = mixNode(h, sourceFile, m.NameType, memo)
+		h = mixNode(h, sourceFile, m.QuestionToken, memo)
+		h = mixNode(h, sourceFile, m.Type, memo)
+		h = mixNodeList(h, sourceFile, m.Members, memo)
 	case ast.KindImportType:
 		i := node.AsImportTypeNode()
-		h.writeBool(i.IsTypeOf)
-		h.writeNode(i.Argument)
-		h.writeNode(i.Attributes)
-		h.writeNode(i.Qualifier)
-		h.writeNodeList(i.TypeArguments)
-		return
+		h = mixBool(h, i.IsTypeOf)
+		h = mixNode(h, sourceFile, i.Argument, memo)
+		h = mixNode(h, sourceFile, i.Attributes, memo)
+		h = mixNode(h, sourceFile, i.Qualifier, memo)
+		h = mixNodeList(h, sourceFile, i.TypeArguments, memo)
 	case ast.KindPropertySignature:
 		p := node.AsPropertySignatureDeclaration()
-		h.writeModifierList(p.Modifiers())
-		h.writeNode(p.Name())
-		h.writeNode(p.PostfixToken)
-		h.writeNode(p.Type)
-		h.writeNode(p.Initializer)
-		return
+		h = mixModifierList(h, sourceFile, p.Modifiers(), memo)
+		h = mixNode(h, sourceFile, p.Name(), memo)
+		h = mixNode(h, sourceFile, p.PostfixToken, memo)
+		h = mixNode(h, sourceFile, p.Type, memo)
+		h = mixNode(h, sourceFile, p.Initializer, memo)
 	case ast.KindMethodSignature:
 		m := node.AsMethodSignatureDeclaration()
-		h.writeModifierList(m.Modifiers())
-		h.writeNode(m.Name())
-		h.writeNode(m.PostfixToken)
-		h.writeNodeList(m.TypeParameters)
-		h.writeNodeList(m.Parameters)
-		h.writeNode(m.Type)
-		return
+		h = mixModifierList(h, sourceFile, m.Modifiers(), memo)
+		h = mixNode(h, sourceFile, m.Name(), memo)
+		h = mixNode(h, sourceFile, m.PostfixToken, memo)
+		h = mixNodeList(h, sourceFile, m.TypeParameters, memo)
+		h = mixNodeList(h, sourceFile, m.Parameters, memo)
+		h = mixNode(h, sourceFile, m.Type, memo)
 	case ast.KindParameter:
 		p := node.AsParameterDeclaration()
-		h.writeModifierList(p.Modifiers())
-		h.writeNode(p.DotDotDotToken)
-		h.writeNode(p.Name())
-		h.writeNode(p.QuestionToken)
-		h.writeNode(p.Type)
-		h.writeNode(p.Initializer)
-		return
+		h = mixModifierList(h, sourceFile, p.Modifiers(), memo)
+		h = mixNode(h, sourceFile, p.DotDotDotToken, memo)
+		h = mixNode(h, sourceFile, p.Name(), memo)
+		h = mixNode(h, sourceFile, p.QuestionToken, memo)
+		h = mixNode(h, sourceFile, p.Type, memo)
+		h = mixNode(h, sourceFile, p.Initializer, memo)
 	case ast.KindNamedTupleMember:
 		n := node.AsNamedTupleMember()
-		h.writeNode(n.DotDotDotToken)
-		h.writeNode(n.Name())
-		h.writeNode(n.QuestionToken)
-		h.writeNode(n.Type)
-		return
+		h = mixNode(h, sourceFile, n.DotDotDotToken, memo)
+		h = mixNode(h, sourceFile, n.Name(), memo)
+		h = mixNode(h, sourceFile, n.QuestionToken, memo)
+		h = mixNode(h, sourceFile, n.Type, memo)
 	case ast.KindTypePredicate:
 		p := node.AsTypePredicateNode()
-		h.writeNode(p.AssertsModifier)
-		h.writeNode(p.ParameterName)
-		h.writeNode(p.Type)
-		return
+		h = mixNode(h, sourceFile, p.AssertsModifier, memo)
+		h = mixNode(h, sourceFile, p.ParameterName, memo)
+		h = mixNode(h, sourceFile, p.Type, memo)
 	case ast.KindPrefixUnaryExpression:
 		p := node.AsPrefixUnaryExpression()
-		h.writeUint64(uint64(p.Operator))
-		h.writeNode(p.Operand)
-		return
+		h = mixUint64(h, uint64(p.Operator))
+		h = mixNode(h, sourceFile, p.Operand, memo)
 	case ast.KindPostfixUnaryExpression:
 		p := node.AsPostfixUnaryExpression()
-		h.writeUint64(uint64(p.Operator))
-		h.writeNode(p.Operand)
-		return
+		h = mixUint64(h, uint64(p.Operator))
+		h = mixNode(h, sourceFile, p.Operand, memo)
 	case ast.KindMetaProperty:
 		m := node.AsMetaProperty()
-		h.writeUint64(uint64(m.KeywordToken))
-		h.writeNode(m.Name())
-		return
+		h = mixUint64(h, uint64(m.KeywordToken))
+		h = mixNode(h, sourceFile, m.Name(), memo)
+	default:
+		var count uint64
+		node.ForEachChild(func(c *ast.Node) bool {
+			count++
+			h = mixNode(h, sourceFile, c, memo)
+			return false
+		})
+		h = mixUint64(h, count)
 	}
 
-	var count uint64
-	node.ForEachChild(func(c *ast.Node) bool {
-		count++
-		h.writeNode(c)
-		return false
-	})
-	h.writeUint64(count)
+	if memo != nil {
+		memo[node] = h
+	}
+	return h
+}
+
+type structuralKindSlot struct {
+	first    *ast.Node
+	second   *ast.Node
+	promoted bool
+}
+
+func (s structuralKindSlot) isEmpty() bool {
+	return s.first == nil && !s.promoted
 }
 
 // structuralDedupState tracks anonymous/structural type constituents within a
-// single union or intersection. The first structural candidate per ast.Kind is
-// stored without hashing so nested single-candidate unions (such as
-// `null | { child: null | { ... } }`) avoid re-hashing descendants
-// quadratically; hashTypeAstNode and the hash bucket map are only used once a
-// second structural candidate of the same ast.Kind appears.
+// single union or intersection. For 1-2 candidates of a given ast.Kind, it
+// compares directly with isSameTypeAstNode without hashing or allocating hash
+// maps (short-circuiting immediately on differing leading members in 2-branch
+// unions such as `{ error: string } | { data: ... }`). Once a third candidate
+// of the same ast.Kind arrives, it promotes that kind to hash buckets backed
+// by a per-file memo table so every AST node in the file is hashed at most
+// once.
 type structuralDedupState struct {
-	firstKind   ast.Kind
-	firstNode   *ast.Node
-	firstByKind map[ast.Kind]*ast.Node
-	byHash      map[uint64][]*ast.Node
+	fileHashMemo *map[*ast.Node]uint64
+	inlineKind   ast.Kind
+	inlineSlot   structuralKindSlot
+	byKind       map[ast.Kind]structuralKindSlot
+	byHash       map[uint64][]*ast.Node
+}
+
+func (s *structuralDedupState) ensureFileHashMemo() map[*ast.Node]uint64 {
+	if s.fileHashMemo == nil {
+		return nil
+	}
+	if *s.fileHashMemo == nil {
+		*s.fileHashMemo = make(map[*ast.Node]uint64, 16)
+	}
+	return *s.fileHashMemo
 }
 
 func (s *structuralDedupState) findDuplicate(sourceFile *ast.SourceFile, node *ast.Node, kind ast.Kind) (dup *ast.Node, hash uint64, hashed bool) {
-	if s.firstByKind == nil {
-		if s.firstNode == nil || s.firstKind != kind {
+	var slot structuralKindSlot
+	usingInline := s.byKind == nil
+	if usingInline {
+		if s.inlineSlot.isEmpty() || s.inlineKind != kind {
 			return nil, 0, false
 		}
-		first := s.firstNode
-		firstHash := hashTypeAstNode(sourceFile, first)
-		hash = hashTypeAstNode(sourceFile, node)
-		s.firstByKind = make(map[ast.Kind]*ast.Node, 2)
-		s.firstByKind[kind] = nil
-		s.byHash = make(map[uint64][]*ast.Node, 2)
-		s.byHash[firstHash] = append(s.byHash[firstHash], first)
-		s.firstNode = nil
-		if hash == firstHash && isSameTypeAstNode(sourceFile, first, node) {
-			return first, hash, true
+		slot = s.inlineSlot
+	} else {
+		var seen bool
+		slot, seen = s.byKind[kind]
+		if !seen {
+			return nil, 0, false
 		}
-		return nil, hash, true
 	}
 
-	prev, seen := s.firstByKind[kind]
-	if !seen {
+	if !slot.promoted && slot.second == nil {
+		if isSameTypeAstNode(sourceFile, slot.first, node) {
+			return slot.first, 0, false
+		}
 		return nil, 0, false
 	}
-	if prev != nil {
-		prevHash := hashTypeAstNode(sourceFile, prev)
-		s.firstByKind[kind] = nil
+
+	memo := s.ensureFileHashMemo()
+	if !slot.promoted {
 		if s.byHash == nil {
-			s.byHash = make(map[uint64][]*ast.Node, 2)
+			s.byHash = make(map[uint64][]*ast.Node, 4)
 		}
-		s.byHash[prevHash] = append(s.byHash[prevHash], prev)
+		h1 := hashTypeAstNode(sourceFile, slot.first, memo)
+		s.byHash[h1] = append(s.byHash[h1], slot.first)
+		h2 := hashTypeAstNode(sourceFile, slot.second, memo)
+		s.byHash[h2] = append(s.byHash[h2], slot.second)
+		promoted := structuralKindSlot{promoted: true}
+		if usingInline {
+			s.inlineSlot = promoted
+		} else {
+			s.byKind[kind] = promoted
+		}
 	}
-	hash = hashTypeAstNode(sourceFile, node)
+
+	hash = hashTypeAstNode(sourceFile, node, memo)
 	for _, existing := range s.byHash[hash] {
 		if isSameTypeAstNode(sourceFile, existing, node) {
 			return existing, hash, true
@@ -782,19 +786,29 @@ func (s *structuralDedupState) record(node *ast.Node, kind ast.Kind, hash uint64
 		s.byHash[hash] = append(s.byHash[hash], node)
 		return
 	}
-	if s.firstByKind == nil {
-		if s.firstNode == nil {
-			s.firstKind = kind
-			s.firstNode = node
+	if s.byKind == nil {
+		if s.inlineSlot.isEmpty() {
+			s.inlineKind = kind
+			s.inlineSlot = structuralKindSlot{first: node}
 			return
 		}
-		s.firstByKind = make(map[ast.Kind]*ast.Node, 2)
-		s.firstByKind[s.firstKind] = s.firstNode
-		s.firstByKind[kind] = node
-		s.firstNode = nil
+		if s.inlineKind == kind {
+			s.inlineSlot.second = node
+			return
+		}
+		s.byKind = make(map[ast.Kind]structuralKindSlot, 2)
+		s.byKind[s.inlineKind] = s.inlineSlot
+		s.byKind[kind] = structuralKindSlot{first: node}
+		s.inlineSlot = structuralKindSlot{}
 		return
 	}
-	s.firstByKind[kind] = node
+	slot := s.byKind[kind]
+	if slot.first == nil {
+		slot.first = node
+	} else {
+		slot.second = node
+	}
+	s.byKind[kind] = slot
 }
 
 var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
@@ -822,6 +836,11 @@ var NoDuplicateTypeConstituentsRule = rule.CreateRule(rule.Rule{
 })
 
 func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions bool) rule.RuleListeners {
+	var fileHashMemo map[*ast.Node]uint64
+	return buildListenersWithHashMemo(ctx, needIntersections, needUnions, &fileHashMemo)
+}
+
+func buildListenersWithHashMemo(ctx rule.RuleContext, needIntersections bool, needUnions bool, fileHashMemo *map[*ast.Node]uint64) rule.RuleListeners {
 
 	unwindedParentType := func(node *ast.Node, kind ast.Kind) *ast.Node {
 		for {
@@ -1091,7 +1110,7 @@ func buildListeners(ctx rule.RuleContext, needIntersections bool, needUnions boo
 		}
 
 		cachedTypeMap := make(map[*checker.Type]*ast.Node, len(types))
-		var structuralDedup structuralDedupState
+		structuralDedup := structuralDedupState{fileHashMemo: fileHashMemo}
 
 		for _, t := range types {
 			checkDuplicateRecursively(
