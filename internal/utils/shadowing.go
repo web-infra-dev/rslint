@@ -746,6 +746,13 @@ func getForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
 	return sf.GetOrComputeData(forLoopHoistedFuncsKey, computeForLoopHoistedFuncs)
 }
 
+// BlockHasForLoopHoistedFunc reports whether block contains an unbraced
+// FunctionDeclaration named name inside a non-block-scoped for/for-in/for-of
+// loop, reusing the per-SourceFile cached index from IsShadowed.
+func BlockHasForLoopHoistedFunc(sf *ast.SourceFile, block *ast.Node, name string) bool {
+	return getForLoopHoistedFuncs(sf).has(block, name)
+}
+
 func (idx forLoopHoistedFuncs) has(container *ast.Node, name string) bool {
 	if idx == nil {
 		return false

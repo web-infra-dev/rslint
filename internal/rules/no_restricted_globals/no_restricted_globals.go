@@ -268,12 +268,10 @@ type shadowCacheKey struct {
 // chains (e.g. left-associative sums), chained callbacks, and
 // many-scope/many-name files O(N).
 type shadowLookupCache struct {
-	sf                 *ast.SourceFile
-	bound              bool
-	forLoopFuncChecked bool
-	mayHaveForLoopFunc bool
-	anchorByNode       map[*ast.Node]*ast.Node
-	shadowByAnchor     map[shadowCacheKey]bool
+	sf             *ast.SourceFile
+	bound          bool
+	anchorByNode   map[*ast.Node]*ast.Node
+	shadowByAnchor map[shadowCacheKey]bool
 	// Instrumentation counters for tests; incremented only in enclosingAnchor / fallback.
 	anchorSteps   int
 	fallbackCalls int
@@ -284,16 +282,6 @@ func newShadowLookupCache(sf *ast.SourceFile) shadowLookupCache {
 		sf:    sf,
 		bound: sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0,
 	}
-}
-
-func (c *shadowLookupCache) fileMayHaveForLoopFunc() bool {
-	if !c.forLoopFuncChecked {
-		c.forLoopFuncChecked = true
-		c.mayHaveForLoopFunc = c.sf != nil &&
-			utils.SourceFileMayHaveIdentifier(c.sf, "for") &&
-			utils.SourceFileMayHaveIdentifier(c.sf, "function")
-	}
-	return c.mayHaveForLoopFunc
 }
 
 func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
@@ -342,7 +330,7 @@ func (c *shadowLookupCache) callbackDelegateOuter(cur *ast.Node, name string) *a
 		if parent.Parent == nil || (parent.Parent.Kind != ast.KindArrowFunction && parent.Parent.Kind != ast.KindFunctionExpression) {
 			return nil
 		}
-		if parent.Locals().Get(name) != nil || c.fileMayHaveForLoopFunc() {
+		if parent.Locals().Get(name) != nil || utils.BlockHasForLoopHoistedFunc(c.sf, parent, name) {
 			return nil
 		}
 		fn = parent.Parent

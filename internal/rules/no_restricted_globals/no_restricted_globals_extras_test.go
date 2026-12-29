@@ -845,4 +845,43 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 	if steps256 > steps128*2+32 {
 		t.Fatalf("chained callbacks anchorSteps grew super-linearly: 128=%d 256=%d", steps128, steps256)
 	}
+
+	// 4. An unrelated helper containing `function` and `for` must not disable
+	// block-body callback outer-scope reuse.
+	const helper = "function warmup(xs: number[]) { for (const x of xs) consume(x); }\n"
+	measureBlockCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount int) {
+		var b strings.Builder
+		b.WriteString(helper)
+		b.WriteString("Promise.resolve()")
+		for range n {
+			b.WriteString(".then(() => { return window.innerWidth; })")
+		}
+		b.WriteString(";\n")
+		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/block-callbacks.ts", PathKey: "/block-callbacks.ts"}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(cbFile)
+		cbCache := newShadowLookupCache(cbFile)
+		var walkCB func(*ast.Node) bool
+		walkCB = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
+				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+				if !cbCache.isShadowed(node, "window") {
+					unshadowedCount++
+				}
+			}
+			return node.ForEachChild(walkCB)
+		}
+		walkCB(cbFile.AsNode())
+		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount
+	}
+	blkSteps128, blkFallbacks128, blkCount128 := measureBlockCallbacks(128)
+	blkSteps256, blkFallbacks256, blkCount256 := measureBlockCallbacks(256)
+	if blkCount128 != 128 || blkCount256 != 256 {
+		t.Fatalf("block callbacks counts = (%d, %d), want (128, 256)", blkCount128, blkCount256)
+	}
+	if blkFallbacks128 != 1 || blkFallbacks256 != 1 {
+		t.Fatalf("expected 1 IsShadowedInFile fallback with unrelated for/function helper, got 128=%d 256=%d", blkFallbacks128, blkFallbacks256)
+	}
+	if blkSteps256 > blkSteps128*2+32 {
+		t.Fatalf("block callbacks anchorSteps grew super-linearly: 128=%d 256=%d", blkSteps128, blkSteps256)
+	}
 }
