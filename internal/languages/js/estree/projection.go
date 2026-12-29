@@ -50,31 +50,33 @@ type nodeRecord struct {
 	start, end, valueStart uint32
 }
 type estreeProjector struct {
-	ctx             context.Context
-	file            *ast.SourceFile
-	text            string
-	sourceType      string
-	isJS            bool
-	treeMode        bool
-	needTokens      bool
-	offsets         utf16Offsets
-	nodes           []nodeRecord
-	values, lists   []uint32
-	listScratch     []uint32
-	links           []nodeLink
-	emptyList       uint32
-	strings         []string
-	stringBytes     int
-	stringIDs       map[string]uint32
-	numbers         []float64
-	tokenCovers     []tokenCover
-	triviaStarts    map[int]int
-	lastTriviaPos   int
-	lastTriviaStart int
-	frameBytes      uint64
-	scan            scanner.Scanner
-	origin          *ast.Node
-	mapping         *originProjection
+	ctx              context.Context
+	file             *ast.SourceFile
+	text             string
+	sourceType       string
+	isJS             bool
+	treeMode         bool
+	needTokens       bool
+	offsets          utf16Offsets
+	nodes            []nodeRecord
+	values, lists    []uint32
+	listScratch      []uint32
+	links            []nodeLink
+	emptyList        uint32
+	strings          []string
+	stringSrcOffsets []uint32
+	stringBytes      int
+	stringIDs        map[string]uint32
+	numbers          []float64
+	tokenCovers      []tokenCover
+	triviaStarts     map[int]int
+	lastTriviaPos    int
+	lastTriviaStart  int
+	checkCount       uint32
+	frameBytes       uint64
+	scan             scanner.Scanner
+	origin           *ast.Node
+	mapping          *originProjection
 }
 
 // Options are syntax metadata already resolved by the linter.
@@ -89,6 +91,9 @@ type Options struct {
 
 // Keep the first reverse mapping reserved after its frame ID is reclaimed.
 const detachedChainReverse = ^uint32(0)
+
+// Sentinel cached in stringSrcOffsets for non-source strings encoded as UTF-16.
+const nonSourceStringOffset = ^uint32(0)
 
 // Builder reuses scratch for sequential projections. Build returns
 // independently owned bytes and clears every source-backed reference on return.
@@ -119,6 +124,7 @@ func (b *Builder) Reset() {
 		cap(b.p.offsets.entries) * int(unsafe.Sizeof(utf16Offset{})),
 		cap(b.p.links) * int(unsafe.Sizeof(nodeLink{})),
 		cap(b.p.listScratch) * 4,
+		cap(b.p.stringSrcOffsets) * 4,
 	}
 	total := 0
 	for _, size := range sizes {
@@ -156,6 +162,8 @@ func (b *Builder) Reset() {
 			b.p.links = nil
 		case 10:
 			b.p.listScratch = nil
+		case 11:
+			b.p.stringSrcOffsets = nil
 		}
 	}
 }
@@ -215,6 +223,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	p.needTokens = mapping == nil || !mapping.originsOnly
 	p.lastTriviaPos = -1
 	p.lastTriviaStart = 0
+	p.checkCount = 0
 	if options.SourceType == "commonjs" && !p.isJS {
 		p.sourceType = "script"
 	}
@@ -238,6 +247,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	p.listScratch = p.listScratch[:0]
 	p.emptyList = 0
 	p.strings = p.strings[:0]
+	p.stringSrcOffsets = p.stringSrcOffsets[:0]
 	p.stringBytes = 0
 	p.numbers = p.numbers[:0]
 	if p.stringIDs == nil {
@@ -268,6 +278,13 @@ func (p *estreeProjector) check() {
 	}
 }
 
+func (p *estreeProjector) maybeCheck() {
+	p.checkCount++
+	if p.checkCount&1023 == 0 {
+		p.check()
+	}
+}
+
 func (p *estreeProjector) clearSource() {
 	p.origin = nil
 	p.mapping = nil
@@ -286,11 +303,13 @@ func (p *estreeProjector) clearSource() {
 	}
 	clear(p.strings)
 	p.strings = p.strings[:0]
+	p.stringSrcOffsets = p.stringSrcOffsets[:0]
 	p.tokenCovers = p.tokenCovers[:0]
 	p.listScratch = p.listScratch[:0]
 	p.triviaStarts = nil
 	p.lastTriviaPos = -1
 	p.lastTriviaStart = 0
+	p.checkCount = 0
 	// Numeric caches and token state may contain source-backed strings.
 	// Reuse the scanner's storage, never state from a previous file.
 	p.scan = scanner.Scanner{}
@@ -344,13 +363,17 @@ func (p *estreeProjector) stringValue(value string) uint32 {
 	}
 	id := uint32(len(p.strings))
 	p.stringIDs[value] = id
+	srcOffset := nonSourceStringOffset
 	encodedSize := uint64(8)
-	if _, ok := p.sourceStringOffset(value); !ok {
+	if offset, ok := p.sourceStringOffset(value); ok {
+		srcOffset = uint32(offset)
+	} else {
 		encodedSize = (4 + uint64(ecmascript.StringCodeUnitCount(value))*2 + 3) &^ 3
 	}
 	p.reserve(encodedSize)
 	p.stringBytes += int(encodedSize)
 	p.strings = append(p.strings, value)
+	p.stringSrcOffsets = append(p.stringSrcOffsets, srcOffset)
 	return taggedValue(tagString, id)
 }
 
@@ -368,6 +391,9 @@ func (p *estreeProjector) sourceStringOffset(value string) (int, bool) {
 		return 0, false
 	}
 	offset := int(address - base)
+	if uint64(offset) >= uint64(nonSourceStringOffset) {
+		return 0, false
+	}
 	if p.text[offset:offset+len(value)] != value || !utf8.ValidString(value) {
 		return 0, false
 	}
@@ -377,19 +403,30 @@ func (p *estreeProjector) sourceStringOffset(value string) (int, bool) {
 // Encode straight into the final frame instead of retaining a second UTF-16
 // byte column. clearSource releases all staged string references on return.
 func (p *estreeProjector) encodeStrings(out []byte) {
-	for _, value := range p.strings {
-		if offset, ok := p.sourceStringOffset(value); ok {
-			p.check()
+	for i, value := range p.strings {
+		if srcOffset := p.stringSrcOffsets[i]; srcOffset != nonSourceStringOffset {
+			if i&1023 == 0 {
+				p.check()
+			}
 			binary.LittleEndian.PutUint32(out, ^uint32(len(value)))
-			binary.LittleEndian.PutUint32(out[4:], uint32(offset))
+			binary.LittleEndian.PutUint32(out[4:], srcOffset)
 			out = out[8:]
 			continue
 		}
 		cursor := 4
 		for index := 0; index < len(value); {
-			p.check()
+			if index > 0 || i&1023 == 0 {
+				p.check()
+			}
 			end := min(len(value), index+4096)
 			for index < end {
+				if b := value[index]; b < utf8.RuneSelf {
+					out[cursor+1] = 0
+					out[cursor] = b
+					cursor += 2
+					index++
+					continue
+				}
 				r, size := ecmascript.DecodeStringRune(value[index:])
 				if r > 0xFFFF {
 					high, low := utf16.EncodeRune(r)

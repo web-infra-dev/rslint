@@ -51,7 +51,7 @@ func (p *estreeProjector) recordOmittedTokenCovers(node *ast.Node) {
 		if child == nil || isJSDocCommentSyntax(child) {
 			return
 		}
-		p.check()
+		p.maybeCheck()
 		p.recordTokenCover(child, jsxName)
 		child.ForEachChild(func(grandchild *ast.Node) bool {
 			walk(grandchild, isOmittedJsxNameChild(child, grandchild, jsxName))
@@ -109,13 +109,17 @@ func scanTokensAndCommentsInto(
 		}
 		comments = append(comments, projectedComment{kind: 2, start: 0, end: offsets.At(len(shebang))})
 	}
+	scanned := 0
 	for kind := scan.Scan(); kind != ast.KindEndOfFile; kind = scan.Scan() {
 		if uint64(len(tokens))*9+uint64(len(comments))*12+18 > uint64(budget) {
 			panic(errors.New("ESTree token columns do not fit frame encoding"))
 		}
-		if err := ctx.Err(); err != nil {
-			panic(err)
+		if scanned&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				panic(err)
+			}
 		}
+		scanned++
 		start := scan.TokenStart()
 		end := scan.TokenEnd()
 		for coverIndex < len(covers) && covers[coverIndex].start <= uint32(start) {
@@ -290,7 +294,26 @@ func privateIdentTokenCode(isTypeScript bool) uint8 {
 	return tokenPrivateIdentifier
 }
 
+var tokenKindTable [2][ast.KindCount]uint8
+
+func init() {
+	for kind := range ast.KindCount {
+		tokenKindTable[0][kind] = computeTokenKind(kind, false)
+		tokenKindTable[1][kind] = computeTokenKind(kind, true)
+	}
+}
+
 func classifyTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
+	if uint(kind) < uint(ast.KindCount) {
+		if isTypeScript {
+			return tokenKindTable[1][kind]
+		}
+		return tokenKindTable[0][kind]
+	}
+	return computeTokenKind(kind, isTypeScript)
+}
+
+func computeTokenKind(kind ast.Kind, isTypeScript bool) uint8 {
 	switch kind {
 	case ast.KindIdentifier, ast.KindAwaitKeyword:
 		return identTokenCode(isTypeScript)

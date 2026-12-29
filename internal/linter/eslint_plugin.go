@@ -4,13 +4,15 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
+	"sync"
+	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -51,10 +53,27 @@ type EslintPluginLintFile struct {
 	Scope           *EslintPluginScope            `json:"scope,omitzero"`
 }
 
+type lazyRuleContextID struct {
+	batchKey string
+	once     sync.Once
+	value    string
+}
+
+func (l *lazyRuleContextID) get() string {
+	if l == nil || l.batchKey == "" {
+		return ""
+	}
+	l.once.Do(func() {
+		l.value = eslintPluginRuleContextID(l.batchKey)
+	})
+	return l.value
+}
+
 type EslintPluginLintRequest struct {
 	// The grouping key is private to the linter. Only the native attachment
 	// transport publishes its digest, leaving the editor protocol unchanged.
 	batchKey      string
+	ruleContextID *lazyRuleContextID
 	RuleContextID string `json:"ruleContextId,omitempty"`
 
 	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
@@ -67,12 +86,19 @@ type EslintPluginLintRequest struct {
 	CollectTiming       bool                              `json:"collectTiming,omitempty"`
 }
 
+func eslintPluginRuleContextID(batchKey string) string {
+	sum := sha256.Sum256([]byte(batchKey))
+	return hex.EncodeToString(sum[:])
+}
+
 // WithFrameAttachments moves the immutable binary frames into the existing IPC
 // attachment channel. LSP serializes the same frames inline as base64 instead.
 // It preserves the request and does not own storage or transport lifetimes.
 func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
-	if req.batchKey != "" {
-		req.RuleContextID = fmt.Sprintf("%x", sha256.Sum256([]byte(req.batchKey)))
+	if req.ruleContextID != nil {
+		req.RuleContextID = req.ruleContextID.get()
+	} else if req.batchKey != "" {
+		req.RuleContextID = eslintPluginRuleContextID(req.batchKey)
 	}
 	files := make([]EslintPluginLintFile, len(req.Files))
 	frames := make([][]byte, 0, len(req.Files))
@@ -211,6 +237,11 @@ type EslintPluginFileInput struct {
 	// Rules are the plugin rules (IsEslintPluginRule) configured for this
 	// file, carrying Name / Options / Severity.
 	Rules []rule.ConfiguredRule
+	// ruleSig caches the sorted rule signature and (configKey, cwd) batch
+	// identity for files built from a shared preparedRuleSet. It stores only
+	// rule names and Options slice headers (never RuleEnvironment, Run
+	// closures, or preparedRuleSet).
+	ruleSig *preparedPluginRuleSignature
 }
 
 // buildEslintPluginFileInput adds file-specific defaults and routing to an
@@ -256,10 +287,21 @@ func BuildEslintPluginFileInputs(
 	plan *LintPlan,
 	resolveConfig EslintPluginFileConfigResolver,
 ) []EslintPluginFileInput {
+	return buildEslintPluginFileInputs(plan, resolveConfig, true)
+}
+
+func buildEslintPluginFileInputs(
+	plan *LintPlan,
+	resolveConfig EslintPluginFileConfigResolver,
+	cacheRuleSigs bool,
+) []EslintPluginFileInput {
 	if plan == nil {
 		return nil
 	}
 	var inputs []EslintPluginFileInput
+	var firstRules *preparedRuleSet
+	firstIdx := -1
+	var ruleFirstIdx map[*preparedRuleSet]int
 	for _, programPlan := range plan.programs {
 		for _, filePlan := range programPlan.files {
 			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
@@ -279,6 +321,38 @@ func BuildEslintPluginFileInputs(
 				nil,
 				filePlan.file,
 			)
+			if cacheRuleSigs {
+				// Only allocate a shared preparedPluginRuleSignature once at least
+				// two files share the same preparedRuleSet; single-file plans never
+				// hit the cache.
+				if ruleFirstIdx == nil {
+					if firstIdx < 0 {
+						firstRules = filePlan.rules
+						firstIdx = len(inputs)
+					} else if filePlan.rules == firstRules {
+						sig := inputs[firstIdx].ruleSig
+						if sig == nil {
+							sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+							inputs[firstIdx].ruleSig = sig
+						}
+						input.ruleSig = sig
+					} else {
+						ruleFirstIdx = map[*preparedRuleSet]int{
+							firstRules:     firstIdx,
+							filePlan.rules: len(inputs),
+						}
+					}
+				} else if idx, seen := ruleFirstIdx[filePlan.rules]; seen {
+					sig := inputs[idx].ruleSig
+					if sig == nil {
+						sig = newPreparedPluginRuleSignature(filePlan.rules.plugins)
+						inputs[idx].ruleSig = sig
+					}
+					input.ruleSig = sig
+				} else {
+					ruleFirstIdx[filePlan.rules] = len(inputs)
+				}
+			}
 			input.TypeServicesEnabled = fileConfig.TypeServices
 			var programOpts *core.CompilerOptions
 			if programPlan.program != nil {
@@ -494,6 +568,10 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	parallelDispatch := cap(resources.slots) > 1
 	for _, g := range groupEslintPluginFiles(files) {
 		group, key := g.files, g.key
+		var ruleContextID *lazyRuleContextID
+		if len(group) > 1 && key != "" {
+			ruleContextID = &lazyRuleContextID{batchKey: key}
+		}
 		fileStart := nextFileSlot
 		fileEnd := fileStart + len(group)
 		nextFileSlot = fileEnd
@@ -525,7 +603,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 					}
 					items[k] = scheduledPluginFile{}
 				}
-				batches = append(batches, scheduledPluginBatch{key: key, files: bInputs, slots: bSlots, minSlot: minOrig})
+				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: bInputs, slots: bSlots, minSlot: minOrig})
 				start = end
 			}
 		} else {
@@ -535,7 +613,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 				for pos := start; pos < end; pos++ {
 					bSlots[pos-start] = fileStart + pos
 				}
-				batches = append(batches, scheduledPluginBatch{key: key, files: group[start:end], slots: bSlots, minSlot: fileStart + start})
+				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: group[start:end], slots: bSlots, minSlot: fileStart + start})
 			}
 		}
 		groupMetas = append(groupMetas, groupMeta{
@@ -787,10 +865,11 @@ func (b *pluginProjectionBuffers) allocate(size int) []byte {
 }
 
 type scheduledPluginBatch struct {
-	key     string
-	files   []EslintPluginFileInput
-	slots   []int
-	minSlot int
+	key           string
+	ruleContextID *lazyRuleContextID
+	files         []EslintPluginFileInput
+	slots         []int
+	minSlot       int
 }
 
 // dispatchOneBatch sends one batch's reverse request and rebuilds its
@@ -1014,12 +1093,16 @@ func dispatchOneBatchWithSlots(
 		if len(ready) == 0 {
 			releaseOutput()
 			if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+				for _, rem := range batch[offset:] {
+					onFailure.incomplete(rem)
+				}
 				return err
 			}
 			continue
 		}
 		req := buildEslintPluginRequest(ready, collectFixes, suggestionsMode, timing != nil)
 		req.batchKey = scheduled.key
+		req.ruleContextID = scheduled.ruleContextID
 		// Results use source/rule metadata. Drop their frame references and
 		// oversized scratch buffers before dispatch. Owned output remains borrowed
 		// until return; shared publication consumes the producer's byte access.
@@ -1040,6 +1123,12 @@ func dispatchOneBatchWithSlots(
 		releaseBuilder()
 		if dispatchErr != nil {
 			if err := applyEslintPluginResultsWithSlots(failed, failedSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+				for _, f := range ready {
+					onFailure.incomplete(f)
+				}
+				for _, f := range batch[offset:] {
+					onFailure.incomplete(f)
+				}
 				return err
 			}
 			for _, f := range ready {
@@ -1057,6 +1146,9 @@ func dispatchOneBatchWithSlots(
 			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
 				windowCanceledErr = err
 				continue
+			}
+			for _, rem := range batch[offset:] {
+				onFailure.incomplete(rem)
 			}
 			return err
 		}
@@ -1098,6 +1190,115 @@ type eslintPluginGroup struct {
 	files []EslintPluginFileInput
 }
 
+type pluginRuleEntryKey struct {
+	name       string
+	optionsPtr *any
+	optionsLen int
+}
+
+type pluginBatchCacheKey struct {
+	configKey string
+	cwd       string
+}
+
+// preparedPluginRuleSignature caches the sorted JSON rule-options signature
+// and (configKey, cwd) -> batchKey map for files originating from a shared
+// preparedRuleSet. It retains no preparedRuleSet, RuleEnvironment, Run
+// closures, or SourceFile references.
+type preparedPluginRuleSignature struct {
+	entries []pluginRuleEntryKey
+
+	sigOnce   sync.Once
+	rulesJSON []byte
+	sigFailed bool
+
+	batches sync.Map // pluginBatchCacheKey -> string
+}
+
+func newPreparedPluginRuleSignature(rules []rule.ConfiguredRule) *preparedPluginRuleSignature {
+	entries := make([]pluginRuleEntryKey, len(rules))
+	for i, r := range rules {
+		entries[i] = pluginRuleEntryKey{
+			name:       r.Name,
+			optionsPtr: unsafe.SliceData(r.Options),
+			optionsLen: len(r.Options),
+		}
+	}
+	return &preparedPluginRuleSignature{entries: entries}
+}
+
+func (s *preparedPluginRuleSignature) matches(rules []rule.ConfiguredRule) bool {
+	if s == nil || len(s.entries) != len(rules) {
+		return false
+	}
+	for i := range rules {
+		e := s.entries[i]
+		r := rules[i]
+		if r.Name != e.name || len(r.Options) != e.optionsLen || unsafe.SliceData(r.Options) != e.optionsPtr {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *preparedPluginRuleSignature) batchKey(configKey, cwd string, rules []rule.ConfiguredRule) (string, bool) {
+	cacheKey := pluginBatchCacheKey{configKey: configKey, cwd: cwd}
+	if cached, ok := s.batches.Load(cacheKey); ok {
+		return cached.(string), true //nolint:forcetypeassert // Private map stores only string.
+	}
+	s.sigOnce.Do(func() {
+		b, err := marshalEslintPluginRuleSig(rules)
+		if err != nil {
+			s.sigFailed = true
+			return
+		}
+		s.rulesJSON = b
+	})
+	if s.sigFailed {
+		return "", false
+	}
+	key, err := marshalEslintPluginBatchKey(configKey, cwd, s.rulesJSON)
+	if err != nil {
+		return "", false
+	}
+	actual, _ := s.batches.LoadOrStore(cacheKey, key)
+	return actual.(string), true //nolint:forcetypeassert // Private map stores only string.
+}
+
+type pluginRuleSigItem struct {
+	Name    string `json:"name"`
+	Options []any  `json:"options"`
+}
+
+func marshalEslintPluginRuleSig(rules []rule.ConfiguredRule) ([]byte, error) {
+	sig := make([]pluginRuleSigItem, len(rules))
+	sorted := true
+	for i, r := range rules {
+		sig[i] = pluginRuleSigItem{Name: r.Name, Options: r.Options}
+		if i > 0 && sig[i-1].Name > sig[i].Name {
+			sorted = false
+		}
+	}
+	if !sorted {
+		slices.SortFunc(sig, func(a, b pluginRuleSigItem) int {
+			return cmp.Compare(a.Name, b.Name)
+		})
+	}
+	return json.Marshal(sig)
+}
+
+func marshalEslintPluginBatchKey(configKey, cwd string, rulesJSON []byte) (string, error) {
+	b, err := json.Marshal(struct {
+		ConfigKey string          `json:"configKey"`
+		Cwd       string          `json:"cwd,omitempty"`
+		Rules     json.RawMessage `json:"rules"`
+	}{configKey, cwd, rulesJSON})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // groupEslintPluginFiles buckets files by (configKey + cwd + rule-config
 // signature). A batch shares a single `rules` map and request `cwd` on the wire, so every file
 // in it must agree on the configured rules' names AND options. Severity is
@@ -1106,10 +1307,47 @@ type eslintPluginGroup struct {
 // configuring the same rule at different severities produce a byte-identical
 // request and SHOULD share a batch rather than needlessly fragment the pool.
 func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
+	type sliceCacheKey struct {
+		configKey  string
+		cwd        string
+		rulesFirst *rule.ConfiguredRule
+		rulesLen   int
+	}
 	index := make(map[string]int)
+	var sliceCache map[sliceCacheKey]string
 	var groups []eslintPluginGroup
 	for _, f := range files {
-		key := eslintPluginBatchKey(f)
+		var key string
+		resolved := false
+		if f.ruleSig != nil && f.ruleSig.matches(f.Rules) {
+			if cachedKey, ok := f.ruleSig.batchKey(f.ConfigKey, f.Cwd, f.Rules); ok {
+				key = cachedKey
+				resolved = true
+			} else {
+				key = f.Path
+				resolved = true
+			}
+		}
+		if !resolved {
+			sk := sliceCacheKey{
+				configKey:  f.ConfigKey,
+				cwd:        f.Cwd,
+				rulesFirst: unsafe.SliceData(f.Rules),
+				rulesLen:   len(f.Rules),
+			}
+			if cached, ok := sliceCache[sk]; ok {
+				key = cached
+			} else {
+				var ok bool
+				key, ok = eslintPluginBatchKeyChecked(f)
+				if ok {
+					if sliceCache == nil {
+						sliceCache = make(map[sliceCacheKey]string)
+					}
+					sliceCache[sk] = key
+				}
+			}
+		}
 		i, ok := index[key]
 		if !ok {
 			i = len(groups)
@@ -1122,27 +1360,23 @@ func groupEslintPluginFiles(files []EslintPluginFileInput) []eslintPluginGroup {
 }
 
 func eslintPluginBatchKey(f EslintPluginFileInput) string {
-	type sigRule struct {
-		Name    string `json:"name"`
-		Options []any  `json:"options"`
-	}
-	sig := make([]sigRule, 0, len(f.Rules))
-	for _, r := range f.Rules {
-		sig = append(sig, sigRule{Name: r.Name, Options: r.Options})
-	}
-	sort.Slice(sig, func(i, j int) bool { return sig[i].Name < sig[j].Name })
-	b, err := json.Marshal(struct {
-		ConfigKey string    `json:"configKey"`
-		Cwd       string    `json:"cwd,omitempty"`
-		Rules     []sigRule `json:"rules"`
-	}{f.ConfigKey, f.Cwd, sig})
+	key, _ := eslintPluginBatchKeyChecked(f)
+	return key
+}
+
+func eslintPluginBatchKeyChecked(f EslintPluginFileInput) (string, bool) {
+	rulesJSON, err := marshalEslintPluginRuleSig(f.Rules)
 	if err != nil {
 		// A non-serializable option value would break
 		// the batch key. Fall back to a per-file key so the file lints in its own
 		// batch rather than silently mis-grouping with others.
-		return f.Path
+		return f.Path, false
 	}
-	return string(b)
+	key, err := marshalEslintPluginBatchKey(f.ConfigKey, f.Cwd, rulesJSON)
+	if err != nil {
+		return f.Path, false
+	}
+	return key, true
 }
 
 func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, suggestionsMode string, collectTiming bool) EslintPluginLintRequest {
@@ -1269,6 +1503,20 @@ func applyEslintPluginResultsWithSlots(
 			if end < start {
 				end = start
 			}
+			fixes, fixErr := rebuildEslintPluginFixes(d.Fixes, text, clamp)
+			if fixErr != nil {
+				for _, rem := range batch[idx:] {
+					onFailure.incomplete(rem)
+				}
+				return fmt.Errorf("eslint-plugin %q fix for %q: %w", d.RuleName, f.Path, fixErr)
+			}
+			suggestions, suggestionErr := rebuildEslintPluginSuggestions(d.Suggestions, text, clamp)
+			if suggestionErr != nil {
+				for _, rem := range batch[idx:] {
+					onFailure.incomplete(rem)
+				}
+				return fmt.Errorf("eslint-plugin %q suggestion for %q: %w", d.RuleName, f.Path, suggestionErr)
+			}
 			rd := rule.RuleDiagnostic{
 				RuleName:    d.RuleName,
 				Range:       core.NewTextRange(start, end),
@@ -1276,8 +1524,8 @@ func applyEslintPluginResultsWithSlots(
 				SourceFile:  tsf,
 				FilePath:    f.Path,
 				Severity:    sev,
-				FixesPtr:    rebuildEslintPluginFixes(d.Fixes, text, clamp),
-				Suggestions: rebuildEslintPluginSuggestions(d.Suggestions, text, clamp),
+				FixesPtr:    fixes,
+				Suggestions: suggestions,
 			}
 			if !known {
 				unknownRule = true
@@ -1353,18 +1601,23 @@ func NewEslintPluginErrorDiagnostic(path, ruleName, msg string) rule.RuleDiagnos
 	return makeEslintPluginErrorDiagnostic(path, newTextSourceFile(""), ruleName, msg)
 }
 
-func rebuildEslintPluginFixes(fixes []EslintPluginFix, source string, clamp func(int) int) *[]rule.RuleFix {
+//nolint:nilnil // Absent fixes are represented by a nil slice pointer.
+func rebuildEslintPluginFixes(fixes []EslintPluginFix, source string, clamp func(int) int) (*[]rule.RuleFix, error) {
 	if len(fixes) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]rule.RuleFix, 0, len(fixes))
 	for _, fx := range fixes {
-		out = append(out, rebuildEslintPluginFix(fx, source, clamp))
+		rebuilt, err := rebuildEslintPluginFix(fx, source, clamp)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rebuilt)
 	}
-	return &out
+	return &out, nil
 }
 
-func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) int) rule.RuleFix {
+func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) int) (rule.RuleFix, error) {
 	start := clamp(fix.Range[0])
 	end := max(start, clamp(fix.Range[1]))
 	var text string
@@ -1374,7 +1627,11 @@ func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) 
 		var builder strings.Builder
 		for _, part := range fix.Parts {
 			if part.SourceRange != nil {
-				builder.WriteString(source[part.SourceRange[0]:part.SourceRange[1]])
+				r := *part.SourceRange
+				if r[0] < 0 || r[1] < r[0] || r[1] > len(source) {
+					return rule.RuleFix{}, fmt.Errorf("malformed plugin fix sourceRange [%d,%d] for source length %d", r[0], r[1], len(source))
+				}
+				builder.WriteString(source[r[0]:r[1]])
 			} else {
 				builder.WriteString(part.Text)
 			}
@@ -1383,25 +1640,30 @@ func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) 
 	} else {
 		text = fix.Text
 	}
-	return rule.RuleFix{Text: text, Range: core.NewTextRange(start, end)}
+	return rule.RuleFix{Text: text, Range: core.NewTextRange(start, end)}, nil
 }
 
-func rebuildEslintPluginSuggestions(suggestions []EslintPluginSuggestion, source string, clamp func(int) int) *[]rule.RuleSuggestion {
+//nolint:nilnil // Absent suggestions are represented by a nil slice pointer.
+func rebuildEslintPluginSuggestions(suggestions []EslintPluginSuggestion, source string, clamp func(int) int) (*[]rule.RuleSuggestion, error) {
 	if len(suggestions) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]rule.RuleSuggestion, 0, len(suggestions))
 	for _, s := range suggestions {
-		fixes := []rule.RuleFix{}
+		fixes := make([]rule.RuleFix, 0, len(s.Fixes))
 		for _, fx := range s.Fixes {
-			fixes = append(fixes, rebuildEslintPluginFix(fx, source, clamp))
+			rebuilt, err := rebuildEslintPluginFix(fx, source, clamp)
+			if err != nil {
+				return nil, err
+			}
+			fixes = append(fixes, rebuilt)
 		}
 		out = append(out, rule.RuleSuggestion{
 			Message:  rule.RuleMessage{Id: s.MessageId, Description: s.Desc, Data: s.Data},
 			FixesArr: fixes,
 		})
 	}
-	return &out
+	return &out, nil
 }
 
 func (input *EslintPluginFileInput) pluginSourceType() string {

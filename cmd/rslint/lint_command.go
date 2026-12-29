@@ -579,7 +579,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 	demand := linter.ArtifactDemand{IncompleteRuleResults: baseline != nil}
 	if fix {
 		demand.Native = rule.EditDemandAutofix
-		demand.Plugin = rule.EditDemandAll
+		demand.Plugin = rule.EditDemandAutofix
 	}
 	observationPolicy := linter.ObservationPolicy{
 		Demand:        demand,
@@ -598,7 +598,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 				VerificationDemand: linter.ArtifactDemand{
 					IncompleteRuleResults: baseline != nil,
 					Native:                rule.EditDemandNone,
-					Plugin:                rule.EditDemandAll,
+					Plugin:                rule.EditDemandNone,
 				},
 			},
 			dispatch,

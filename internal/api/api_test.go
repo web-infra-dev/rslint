@@ -159,7 +159,7 @@ func (w *gatedAPIWriter) Write(p []byte) (int, error) {
 	w.calls++
 	call := w.calls
 	w.mu.Unlock()
-	if call == 2 {
+	if call == 1 {
 		close(w.bodyEntered)
 		<-w.releaseBody
 	}

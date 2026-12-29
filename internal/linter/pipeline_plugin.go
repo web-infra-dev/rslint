@@ -245,7 +245,7 @@ func materializePluginTask(
 	if generation.Plugin == nil {
 		return pluginTask{failure: policy.PluginFailure}, nil
 	}
-	inputs := BuildEslintPluginFileInputs(plan, generation.Plugin.ConfigForFile)
+	inputs := buildEslintPluginFileInputs(plan, generation.Plugin.ConfigForFile, !detached)
 	types, err := bindPluginTypeServices(ctx, plan, inputs)
 	if err != nil {
 		return pluginTask{}, err

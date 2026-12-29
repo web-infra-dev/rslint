@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -155,7 +158,19 @@ func EncodePacket(result Result) ([]byte, error) {
 	default:
 		return nil, errors.New("unsupported semantic fact")
 	}
-	w := packetWriter{data: make([]byte, 8+words*4), strings: make(map[string]uint32)}
+	var textASCIIPrefix, textUnitCount int
+	headerBytes := int(8 + words*4)
+	initialCap := headerBytes
+	switch fact := result.(type) {
+	case Text:
+		textASCIIPrefix, textUnitCount = utf16TextLayout(string(fact))
+		initialCap += 4 + textUnitCount*2
+	case Handles:
+		initialCap += 4 + len(fact)*4
+	case *EncodedTypeNode:
+		initialCap += len(fact.tree)
+	}
+	w := packetWriter{data: make([]byte, headerBytes, initialCap)}
 	copy(w.data, "RTS6")
 	w.put(4, kind)
 	switch fact := result.(type) {
@@ -166,7 +181,7 @@ func EncodePacket(result Result) ([]byte, error) {
 			w.put(8, 1)
 		}
 	case Text:
-		w.put(8, w.text(string(fact)))
+		w.put(8, w.textPrecomputed(string(fact), textASCIIPrefix, textUnitCount))
 	case Handles:
 		if fact == nil {
 			fact = Handles{}
@@ -230,8 +245,7 @@ func EncodePacket(result Result) ([]byte, error) {
 			w.data = binary.LittleEndian.AppendUint64(w.data, math.Float64bits(fact.Literal.Number))
 			w.put(28, offset)
 		case 3:
-			offset := uint32(len(w.data))
-			w.data = append(w.data, make([]byte, 8)...)
+			offset := w.alloc(8)
 			if fact.Literal.Negative {
 				w.put(offset, 1)
 			}
@@ -253,8 +267,7 @@ func EncodePacket(result Result) ([]byte, error) {
 		w.put(48, w.ids(fact.AliasTypeArguments))
 		w.put(52, w.ids(fact.TypeParameters))
 		if fact.Tuple != nil {
-			offset := uint32(len(w.data))
-			w.data = append(w.data, make([]byte, 8)...)
+			offset := w.alloc(8)
 			w.put(offset, fact.Tuple.CombinedFlags)
 			if fact.Tuple.Readonly {
 				w.put(offset+4, 1)
@@ -266,8 +279,7 @@ func EncodePacket(result Result) ([]byte, error) {
 		w.put(12, w.text(fact.EscapedName))
 		w.put(16, fact.Flags)
 		if fact.Declarations != nil {
-			offset := uint32(len(w.data))
-			w.data = append(w.data, make([]byte, 4+len(fact.Declarations)*8)...)
+			offset := w.alloc(4 + len(fact.Declarations)*8)
 			w.put(offset, uint32(len(fact.Declarations)))
 			for i, node := range fact.Declarations {
 				at := offset + 4 + uint32(i)*8
@@ -289,8 +301,7 @@ func EncodePacket(result Result) ([]byte, error) {
 	case SuggestionDiagnostics:
 		w.put(8, w.diagnostics(fact))
 	case NodeFacts:
-		offset := uint32(len(w.data))
-		w.data = append(w.data, make([]byte, 4+len(fact)*28)...)
+		offset := w.alloc(4 + len(fact)*28)
 		w.put(offset, uint32(len(fact)))
 		for i, node := range fact {
 			at := offset + 4 + uint32(i)*28
@@ -339,8 +350,7 @@ func EncodePacket(result Result) ([]byte, error) {
 	case DisplayParts:
 		w.put(8, w.displayParts(fact))
 	case JSDocTags:
-		offset := uint32(len(w.data))
-		w.data = append(w.data, make([]byte, 4+len(fact)*8)...)
+		offset := w.alloc(4 + len(fact)*8)
 		w.put(offset, uint32(len(fact)))
 		for i, tag := range fact {
 			at := offset + 4 + uint32(i)*8
@@ -360,9 +370,17 @@ type packetWriter struct {
 	strings map[string]uint32
 }
 
+func (w *packetWriter) alloc(n int) uint32 {
+	oldLen := len(w.data)
+	w.data = slices.Grow(w.data, n)
+	newLen := oldLen + n
+	clear(w.data[oldLen:newLen])
+	w.data = w.data[:newLen]
+	return uint32(oldLen)
+}
+
 func (w *packetWriter) namedSymbols(symbols NamedSymbols) uint32 {
-	offset := uint32(len(w.data))
-	w.data = append(w.data, make([]byte, 4+len(symbols)*8)...)
+	offset := w.alloc(4 + len(symbols)*8)
 	w.put(offset, uint32(len(symbols)))
 	for i, symbol := range symbols {
 		at := offset + 4 + uint32(i)*8
@@ -373,8 +391,7 @@ func (w *packetWriter) namedSymbols(symbols NamedSymbols) uint32 {
 }
 
 func (w *packetWriter) indexInfos(infos IndexInfos) uint32 {
-	offset := uint32(len(w.data))
-	w.data = append(w.data, make([]byte, 4+len(infos)*20)...)
+	offset := w.alloc(4 + len(infos)*20)
 	w.put(offset, uint32(len(infos)))
 	for i, info := range infos {
 		at := offset + 4 + uint32(i)*20
@@ -393,8 +410,7 @@ func (w *packetWriter) diagnostics(facts SuggestionDiagnostics) uint32 {
 	if len(facts) == 0 {
 		return 0
 	}
-	at := uint32(len(w.data))
-	w.data = append(w.data, make([]byte, 4+44*len(facts))...)
+	at := w.alloc(4 + 44*len(facts))
 	w.put(at, uint32(len(facts)))
 	for i, d := range facts {
 		pos := at + 4 + uint32(i)*44
@@ -428,17 +444,72 @@ func (w *packetWriter) diagnostics(facts SuggestionDiagnostics) uint32 {
 
 func (w *packetWriter) put(at, value uint32) { binary.LittleEndian.PutUint32(w.data[at:], value) }
 
-func (w *packetWriter) text(text string) uint32 {
-	if offset, ok := w.strings[text]; ok {
-		return offset
+func utf16TextLayout(s string) (asciiPrefix, unitCount int) {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return i, i + ecmascript.StringCodeUnitCount(s[i:])
+		}
 	}
-	offset := uint32(len(w.data))
-	units := ecmascript.StringCodeUnits(text)
-	w.data = binary.LittleEndian.AppendUint32(w.data, uint32(len(units)))
-	for _, unit := range units {
-		w.data = binary.LittleEndian.AppendUint16(w.data, unit)
+	return len(s), len(s)
+}
+
+func (w *packetWriter) text(text string) uint32 {
+	if w.strings != nil {
+		if offset, ok := w.strings[text]; ok {
+			return offset
+		}
+	}
+	asciiPrefix, unitCount := utf16TextLayout(text)
+	offset := w.textPrecomputed(text, asciiPrefix, unitCount)
+	if w.strings == nil {
+		w.strings = make(map[string]uint32, 4)
 	}
 	w.strings[text] = offset
+	return offset
+}
+
+// textPrecomputed appends a UTF-16LE string using a layout already measured by
+// utf16TextLayout. It does not update w.strings; callers encoding multi-string
+// packets go through text.
+func (w *packetWriter) textPrecomputed(text string, asciiPrefix, unitCount int) uint32 {
+	offset := uint32(len(w.data))
+	w.data = slices.Grow(w.data, 4+unitCount*2)
+	start := len(w.data)
+	w.data = w.data[:start+4+unitCount*2]
+	dst := w.data[start : start+4+unitCount*2]
+	binary.LittleEndian.PutUint32(dst, uint32(unitCount))
+	out := dst[4:]
+	if asciiPrefix > 0 {
+		asciiOut := out[:asciiPrefix*2]
+		asciiText := text[:asciiPrefix]
+		for i := range asciiPrefix {
+			asciiOut[i*2+1] = 0
+			asciiOut[i*2] = asciiText[i]
+		}
+	}
+	if asciiPrefix < len(text) {
+		pos := asciiPrefix * 2
+		for i := asciiPrefix; i < len(text); {
+			if text[i] < utf8.RuneSelf {
+				out[pos+1] = 0
+				out[pos] = text[i]
+				pos += 2
+				i++
+				continue
+			}
+			r, size := ecmascript.DecodeStringRune(text[i:])
+			if r > 0xFFFF {
+				high, low := utf16.EncodeRune(r)
+				binary.LittleEndian.PutUint16(out[pos:], uint16(high))
+				binary.LittleEndian.PutUint16(out[pos+2:], uint16(low))
+				pos += 4
+			} else {
+				binary.LittleEndian.PutUint16(out[pos:], uint16(r))
+				pos += 2
+			}
+			i += size
+		}
+	}
 	return offset
 }
 
@@ -447,6 +518,7 @@ func (w *packetWriter) ids(ids []uint32) uint32 {
 		return 0
 	}
 	offset := uint32(len(w.data))
+	w.data = slices.Grow(w.data, 4+len(ids)*4)
 	w.data = binary.LittleEndian.AppendUint32(w.data, uint32(len(ids)))
 	for _, id := range ids {
 		w.data = binary.LittleEndian.AppendUint32(w.data, id)
@@ -458,16 +530,14 @@ func (w *packetWriter) displayParts(parts DisplayParts) uint32 {
 	if parts == nil {
 		return 0
 	}
-	offset := uint32(len(w.data))
-	w.data = append(w.data, make([]byte, 4+len(parts)*12)...)
+	offset := w.alloc(4 + len(parts)*12)
 	w.put(offset, uint32(len(parts)))
 	for i, part := range parts {
 		at := offset + 4 + uint32(i)*12
 		w.put(at, w.text(part.Text))
 		w.put(at+4, w.text(part.Kind))
 		if target := part.Target; target != nil {
-			span := uint32(len(w.data))
-			w.data = append(w.data, make([]byte, 12)...)
+			span := w.alloc(12)
 			w.put(span, w.text(target.File))
 			w.put(span+4, target.Start)
 			w.put(span+8, target.Length)
@@ -492,8 +562,7 @@ func (w *packetWriter) node(node *NodeRef) uint32 {
 	if node == nil {
 		return 0
 	}
-	offset := uint32(len(w.data))
-	w.data = append(w.data, make([]byte, 8)...)
+	offset := w.alloc(8)
 	w.put(offset, w.text(node.File))
 	w.put(offset+4, node.Index)
 	return offset
@@ -510,8 +579,19 @@ func EncodeReply(result Result, records []Record) ([]byte, error) {
 	if uint64(len(packet)) > math.MaxUint32 || uint64(len(records)) > math.MaxUint32 {
 		return nil, errors.New("semantic reply exceeds packet limit")
 	}
-	data := make([]byte, 0, 12+len(records)*16+len(packet))
-	data = append(data, make([]byte, 12+len(records)*16)...)
+	headerLen := 12 + uint64(len(records))*16
+	totalSize := headerLen + uint64(len(packet))
+	if headerLen > math.MaxUint32 || totalSize > math.MaxUint32 {
+		return nil, errors.New("semantic reply exceeds packet limit")
+	}
+	for i := range records {
+		pktLen := uint64(len(records[i].packet))
+		if pktLen > math.MaxUint32 || totalSize+pktLen > math.MaxUint32 {
+			return nil, errors.New("semantic reply exceeds packet limit")
+		}
+		totalSize += pktLen
+	}
+	data := make([]byte, int(headerLen), int(totalSize))
 	copy(data, "RTB1")
 	binary.LittleEndian.PutUint32(data[4:], uint32(len(packet)))
 	binary.LittleEndian.PutUint32(data[8:], uint32(len(records)))

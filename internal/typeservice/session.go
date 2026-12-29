@@ -162,10 +162,16 @@ func (s *Session) getCachedRecord(tag uint8, id uint32) (cachedRecord, bool) {
 
 // putCachedRecord stores an immutable encoded record. Callers must hold lifeMu.RLock.
 func (s *Session) putCachedRecord(tag uint8, id uint32, packet []byte, subSymbols []uint32) {
-	if tag == 0 || id == 0 || len(packet) == 0 {
+	if tag == 0 || id == 0 || len(packet) == 0 || len(packet)+cap(subSymbols)*4+64 > maxRecordCacheGenBytes {
 		return
 	}
-	cost := len(packet) + len(subSymbols)*4 + 64
+	// Right-size large packets with substantial unused backing capacity before
+	// retaining them, and charge backing capacity so retained heap never exceeds
+	// the per-generation budget.
+	if cap(packet)-len(packet) > 1024 && cap(packet) > len(packet)+len(packet)/4 {
+		packet = bytes.Clone(packet)
+	}
+	cost := cap(packet) + cap(subSymbols)*4 + 64
 	if cost > maxRecordCacheGenBytes {
 		return
 	}

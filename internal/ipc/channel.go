@@ -167,7 +167,7 @@ var (
 func NewChannel(r io.Reader, w io.Writer) *Channel {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Channel{
-		reader:         bufio.NewReader(r),
+		reader:         bufio.NewReaderSize(r, 64*1024),
 		writer:         w,
 		pending:        make(map[int]chan *Message),
 		published:      make(map[publicationID][]MemoryBatch),
@@ -238,7 +238,7 @@ func (c *Channel) SendRequest(ctx context.Context, kind MessageKind, payload any
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	msg, err := NewMessage(kind, 0, payload)
+	msg, err := newCompactMessage(kind, 0, payload)
 	if err != nil {
 		return nil, err
 	}
@@ -272,11 +272,12 @@ func (c *Channel) SendRequest(ctx context.Context, kind MessageKind, payload any
 	// Encode before write admission. A local size/encoding failure has not
 	// exposed any batch to the peer, so its storage can be reused immediately
 	// and unrelated requests may continue on the same channel.
-	body, err := encodeFrame(msg)
+	framed, err := encodeFramedMessage(msg)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
+		framed.release()
 		if len(batches) != 0 {
 			memory.release(batches)
 		}
@@ -286,6 +287,7 @@ func (c *Channel) SendRequest(ctx context.Context, kind MessageKind, payload any
 	if c.closed {
 		err := c.closeErr
 		c.mu.Unlock()
+		framed.release()
 		if len(batches) != 0 {
 			memory.release(batches)
 		}
@@ -301,15 +303,17 @@ func (c *Channel) SendRequest(ctx context.Context, kind MessageKind, payload any
 	// Register pending BEFORE writing — a fast peer could respond before
 	// the resolver is in the map otherwise. A write failure cascade-closes
 	// (writeFrame), so the select below wakes via c.done.
-	if err := c.writePreparedFrame(msg, body, nil, false); err != nil {
+	writeErr := c.writePreparedFrame(msg, framed, nil, false)
+	framed.release()
+	if writeErr != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		delete(c.published, publicationID{id: id})
 		c.mu.Unlock()
-		if errors.Is(err, errWriteNotAdmitted) && len(batches) != 0 {
+		if errors.Is(writeErr, errWriteNotAdmitted) && len(batches) != 0 {
 			memory.release(batches)
 		}
-		return nil, err
+		return nil, writeErr
 	}
 
 	select {
@@ -344,7 +348,7 @@ func (c *Channel) SendNotification(kind MessageKind, payload any) error {
 		return err
 	}
 	c.mu.Unlock()
-	msg, err := NewMessage(kind, 0, payload)
+	msg, err := newCompactMessage(kind, 0, payload)
 	if err != nil {
 		return err
 	}
@@ -380,10 +384,10 @@ func (c *Channel) writeFrame(msg *Message) error {
 //   - a terminal response seals admission before its successful receipt is
 //     completed, so the waiter does not need to win a scheduling race to Close.
 func (c *Channel) writeFrameTracked(msg *Message, receipt *ResponseReceipt, terminal bool) error {
-	return c.writePreparedFrame(msg, nil, receipt, terminal)
+	return c.writePreparedFrame(msg, encodedFrame{}, receipt, terminal)
 }
 
-func (c *Channel) writePreparedFrame(msg *Message, body []byte, receipt *ResponseReceipt, terminal bool) error {
+func (c *Channel) writePreparedFrame(msg *Message, framed encodedFrame, receipt *ResponseReceipt, terminal bool) error {
 	c.writeMu.Lock()
 
 	if err := c.writeAdmissionError(); err != nil {
@@ -394,7 +398,7 @@ func (c *Channel) writePreparedFrame(msg *Message, body []byte, receipt *Respons
 		return err
 	}
 
-	err := c.writeFrameBytes(msg, body)
+	err := c.writeFrameBytes(msg, framed)
 	if err != nil {
 		c.sealWrites(err)
 	} else if terminal {
@@ -416,7 +420,7 @@ func (c *Channel) writePreparedFrame(msg *Message, body []byte, receipt *Respons
 	return err
 }
 
-func (c *Channel) writeFrameBytes(msg *Message, body []byte) (err error) {
+func (c *Channel) writeFrameBytes(msg *Message, framed encodedFrame) (err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("ipc: writer panicked: %v", recovered)
@@ -427,8 +431,11 @@ func (c *Channel) writeFrameBytes(msg *Message, body []byte) (err error) {
 			_ = dw.SetWriteDeadline(time.Now().Add(c.writeTimeout))
 		}
 	}
-	if body != nil {
-		return writeEncodedFrame(c.writer, body)
+	if framed.data != nil {
+		if err := writeExact(c.writer, framed.data); err != nil {
+			return fmt.Errorf("ipc: write frame: %w", err)
+		}
+		return nil
 	}
 	return WriteFrame(c.writer, msg)
 }
@@ -657,7 +664,7 @@ func (c *Channel) sendResponse(id int, payload any) {
 	msg, err := newResponseMessage(id, payload)
 	var memory *memoryPool
 	var batches []MemoryBatch
-	var body []byte
+	var framed encodedFrame
 	if err == nil {
 		for _, attachment := range attachments {
 			if attachment.output != nil {
@@ -671,9 +678,10 @@ func (c *Channel) sendResponse(id int, payload any) {
 		memory = c.memory
 		c.mu.Unlock()
 		batches = attach(msg, memory, attachments)
-		body, err = encodeFrame(msg)
+		framed, err = encodeFramedMessage(msg)
 	}
 	if err != nil {
+		framed.release()
 		if len(batches) != 0 {
 			memory.release(batches)
 		}
@@ -703,6 +711,7 @@ func (c *Channel) sendResponse(id int, payload any) {
 		}
 		c.mu.Unlock()
 		if closed || duplicate {
+			framed.release()
 			memory.release(batches)
 			if duplicate && !closed {
 				closeErr = errors.New("ipc: duplicate shared attachment response")
@@ -714,18 +723,20 @@ func (c *Channel) sendResponse(id int, payload any) {
 			return
 		}
 	}
-	if err := c.writePreparedFrame(msg, body, receipt, terminal); err != nil {
+	writeErr := c.writePreparedFrame(msg, framed, receipt, terminal)
+	framed.release()
+	if writeErr != nil {
 		if len(batches) != 0 {
 			c.mu.Lock()
 			delete(c.published, key)
 			c.mu.Unlock()
 		}
-		if errors.Is(err, errWriteNotAdmitted) {
+		if errors.Is(writeErr, errWriteNotAdmitted) {
 			if len(batches) != 0 {
 				memory.release(batches)
 			}
 		} else {
-			fmt.Fprintf(os.Stderr, "rslint: write response (id=%d): %v\n", id, err)
+			fmt.Fprintf(os.Stderr, "rslint: write response (id=%d): %v\n", id, writeErr)
 		}
 	}
 }
@@ -768,6 +779,7 @@ func (c *Channel) sendErrorFrame(id int, message string, terminal bool) error {
 	msg := &Message{Kind: KindError, ID: id}
 	if raw, err := marshalJSON(ErrorResponseData{Message: message}); err == nil {
 		msg.Data = raw
+		msg.compactData = raw
 	}
 	return c.writeFrameTracked(msg, nil, terminal)
 }
@@ -779,7 +791,7 @@ func newResponseMessage(id int, payload any) (msg *Message, err error) {
 			err = fmt.Errorf("ipc: marshal response payload panicked: %v", recovered)
 		}
 	}()
-	return NewMessage(KindResponse, id, payload)
+	return newCompactMessage(KindResponse, id, payload)
 }
 
 // closeWith shuts the channel down: marks closed, records the cause, cancels

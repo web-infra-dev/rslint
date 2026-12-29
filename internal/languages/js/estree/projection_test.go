@@ -333,16 +333,16 @@ func TestProjectionCancellationAndFailure(t *testing.T) {
 	if data, err := builder.Build(context.Background(), source("/file.ts", "const x = 1"), Options{SourceType: "commonjs", HasBOM: true}); err != nil || binary.LittleEndian.Uint32(data) != 1 {
 		t.Fatal("builder cannot recover after a failure")
 	}
-	for _, after := range []int{2, 50, 700} {
+	for _, after := range []int{2, 5, 12} {
 		ctx, cancel := context.WithCancel(context.Background())
 		ctx = &cancelOnProjectionCheck{Context: ctx, cancel: cancel, remaining: after}
-		file := source("/file.ts", strings.Repeat("const value = { key: 'text' };\n", 100))
+		file := source("/file.ts", strings.Repeat("const value = { key: 'text' };\n", 500))
 		data, err := builder.Build(ctx, file, Options{SourceType: "module"})
 		cancel()
 		if data != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("mid-projection cancellation at %d = %v/%v", after, data, err)
 		}
-		if builder.p.file != nil || builder.p.ctx != nil || builder.p.text != "" || len(builder.p.offsets.entries) != 0 || len(builder.p.stringIDs) != 0 || len(builder.p.tokenCovers) != 0 {
+		if builder.p.file != nil || builder.p.ctx != nil || builder.p.text != "" || len(builder.p.offsets.entries) != 0 || len(builder.p.stringIDs) != 0 || len(builder.p.tokenCovers) != 0 || len(builder.p.stringSrcOffsets) != 0 {
 			t.Fatal("canceled projection retained generation references")
 		}
 		assertClearedProjectionStrings(t, &builder)
@@ -746,7 +746,7 @@ func TestProjectionScratchResetDropsLargeBuffers(t *testing.T) {
 	saved := bytes.Clone(data)
 	builder.Reset()
 	retained := uintptr(0)
-	for _, buffer := range []any{builder.p.nodes, builder.p.values, builder.p.lists, builder.p.strings, builder.p.numbers, builder.tokens, builder.comments, builder.p.tokenCovers, builder.p.offsets.entries} {
+	for _, buffer := range []any{builder.p.nodes, builder.p.values, builder.p.lists, builder.p.strings, builder.p.stringSrcOffsets, builder.p.numbers, builder.tokens, builder.comments, builder.p.tokenCovers, builder.p.offsets.entries} {
 		value := reflect.ValueOf(buffer)
 		retained += uintptr(value.Cap()) * value.Type().Elem().Size()
 	}
@@ -836,4 +836,115 @@ func (ctx *cancelOnProjectionCheck) Err() error {
 		ctx.cancel()
 	}
 	return ctx.Context.Err()
+}
+
+func TestClassifyTokenKindTableEquivalence(t *testing.T) {
+	for _, isTS := range []bool{false, true} {
+		for kind := range ast.KindCount {
+			got := classifyTokenKind(kind, isTS)
+			want := computeTokenKind(kind, isTS)
+			if got != want {
+				t.Fatalf("classifyTokenKind(%v, ts=%v) = %d, want %d", kind, isTS, got, want)
+			}
+		}
+		for _, outOfRange := range []ast.Kind{-1, ast.KindCount, ast.KindCount + 100} {
+			if got, want := classifyTokenKind(outOfRange, isTS), computeTokenKind(outOfRange, isTS); got != want {
+				t.Fatalf("classifyTokenKind(%d, ts=%v) = %d, want %d", outOfRange, isTS, got, want)
+			}
+		}
+	}
+	for kind := ast.KindFirstContextualKeyword; kind <= ast.KindLastContextualKeyword; kind++ {
+		if !isContextualKeyword(kind) {
+			t.Errorf("contextual keyword %v is missing from isContextualKeyword", kind)
+		}
+		if got := classifyTokenKind(kind, false); got != tokenIdentifier {
+			t.Errorf("JS contextual keyword %v = %d, want tokenIdentifier (%d)", kind, got, tokenIdentifier)
+		}
+		if got := classifyTokenKind(kind, true); got != tokenIdentifierRaw {
+			t.Errorf("TS contextual keyword %v = %d, want tokenIdentifierRaw (%d)", kind, got, tokenIdentifierRaw)
+		}
+	}
+	for _, kind := range []ast.Kind{
+		ast.KindImplementsKeyword, ast.KindInterfaceKeyword, ast.KindPackageKeyword,
+		ast.KindPrivateKeyword, ast.KindProtectedKeyword, ast.KindPublicKeyword,
+		ast.KindEnumKeyword,
+	} {
+		if got := classifyTokenKind(kind, false); got != tokenIdentifier {
+			t.Errorf("JS reserved/enum keyword %v = %d, want tokenIdentifier", kind, got)
+		}
+		if got := classifyTokenKind(kind, true); got != tokenKeyword {
+			t.Errorf("TS reserved/enum keyword %v = %d, want tokenKeyword", kind, got)
+		}
+	}
+}
+
+func TestProjectionEncodeStringsCachedSourceOffsetsAndASCIIFastPath(t *testing.T) {
+	longASCII := strings.Repeat("abcdef0123456789", 300) // 4800 bytes (> 4096 chunk)
+	longMixed := strings.Repeat("x", 4094) + "é😀\xed\xa0\x80" + strings.Repeat("y", 100)
+	text := "prefix:" + "sourceASCII" + ":" + "source世界😀" + ":" + "\xff\xfe\xfd" + ":suffix"
+	srcASCII := text[7:18]
+	srcUnicode := text[19 : 19+len("source世界😀")]
+	srcInvalidUTF8 := text[19+len("source世界😀")+1 : 19+len("source世界😀")+4]
+
+	p := estreeProjector{ctx: context.Background(), text: text, stringIDs: make(map[string]uint32)}
+	inputs := []struct {
+		name     string
+		val      string
+		isSource bool
+		offset   uint32
+	}{
+		{"empty", "", false, nonSourceStringOffset},
+		{"shortASCII", "ab", false, nonSourceStringOffset},
+		{"clonedASCII", strings.Clone("clonedASCII"), false, nonSourceStringOffset},
+		{"srcASCII", srcASCII, true, 7},
+		{"srcUnicode", srcUnicode, true, 19},
+		{"srcInvalidUTF8", srcInvalidUTF8, false, nonSourceStringOffset},
+		{"longASCII", longASCII, false, nonSourceStringOffset},
+		{"longMixed", longMixed, false, nonSourceStringOffset},
+		{"loneSurrogates", "\xed\xa0\x80\xed\xb0\x80", false, nonSourceStringOffset},
+	}
+	for i, tc := range inputs {
+		id := p.stringValue(tc.val)
+		if id != taggedValue(tagString, uint32(i)) {
+			t.Fatalf("%s: id = %x, want %d", tc.name, id, i)
+		}
+		if got := p.stringSrcOffsets[i]; got != tc.offset {
+			t.Fatalf("%s: cached srcOffset = %d, want %d", tc.name, got, tc.offset)
+		}
+	}
+	data := bytes.Repeat([]byte{0xaa}, p.stringBytes)
+	p.encodeStrings(data)
+	cursor := 0
+	for _, tc := range inputs {
+		if tc.isSource {
+			gotLen := binary.LittleEndian.Uint32(data[cursor:])
+			gotOff := binary.LittleEndian.Uint32(data[cursor+4:])
+			if gotLen != ^uint32(len(tc.val)) || gotOff != tc.offset {
+				t.Fatalf("%s: encoded source span = (%x, %d), want (%x, %d)", tc.name, gotLen, gotOff, ^uint32(len(tc.val)), tc.offset)
+			}
+			cursor += 8
+			continue
+		}
+		wantUnits := ecmascript.StringCodeUnits(tc.val)
+		gotCount := binary.LittleEndian.Uint32(data[cursor:])
+		if int(gotCount) != len(wantUnits) {
+			t.Fatalf("%s: utf16 unit count = %d, want %d", tc.name, gotCount, len(wantUnits))
+		}
+		for idx, wantUnit := range wantUnits {
+			if gotUnit := binary.LittleEndian.Uint16(data[cursor+4+idx*2:]); gotUnit != wantUnit {
+				t.Fatalf("%s: unit[%d] = %04x, want %04x", tc.name, idx, gotUnit, wantUnit)
+			}
+		}
+		rawEnd := cursor + 4 + len(wantUnits)*2
+		alignedEnd := align4(rawEnd)
+		for pad := rawEnd; pad < alignedEnd; pad++ {
+			if data[pad] != 0 {
+				t.Fatalf("%s: alignment byte at %d not zeroed: %x", tc.name, pad, data[pad])
+			}
+		}
+		cursor = alignedEnd
+	}
+	if cursor != len(data) {
+		t.Fatalf("encoded %d bytes, expected %d", cursor, len(data))
+	}
 }

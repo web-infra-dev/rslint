@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -872,11 +875,11 @@ func TestWriteFrame_RejectsShortWrites(t *testing.T) {
 		failErr  error
 		want     error
 	}{
-		{"header partial nil", 1, func(n int) int { return n - 1 }, nil, io.ErrShortWrite},
-		{"header zero nil", 1, func(int) int { return 0 }, nil, io.ErrShortWrite},
-		{"body partial nil", 2, func(n int) int { return n - 1 }, nil, io.ErrShortWrite},
-		{"body zero nil", 2, func(int) int { return 0 }, nil, io.ErrShortWrite},
-		{"body full with error", 2, func(n int) int { return n }, writeBoom, writeBoom},
+		{"partial inside header", 1, func(int) int { return 2 }, nil, io.ErrShortWrite},
+		{"partial at header boundary", 1, func(int) int { return FrameHeaderSize }, nil, io.ErrShortWrite},
+		{"partial in body", 1, func(n int) int { return n - 1 }, nil, io.ErrShortWrite},
+		{"zero nil", 1, func(int) int { return 0 }, nil, io.ErrShortWrite},
+		{"full with error", 1, func(n int) int { return n }, writeBoom, writeBoom},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -889,8 +892,193 @@ func TestWriteFrame_RejectsShortWrites(t *testing.T) {
 			if !errors.Is(err, test.want) {
 				t.Fatalf("WriteFrame error = %v, want %v", err, test.want)
 			}
+			if writer.calls != 1 {
+				t.Fatalf("WriteFrame write calls = %d, want 1", writer.calls)
+			}
 		})
 	}
+}
+
+func TestWriteFrame_SingleWriteAndDirectEnvelopeParity(t *testing.T) {
+	// Drift guard: if any field is added to these envelope structs, update
+	// appendMessageJSON and these counts together.
+	if got := reflect.TypeFor[Message]().NumField(); got != 6 {
+		t.Fatalf("Message field count = %d, want 6; update appendMessageJSON", got)
+	}
+	if got := reflect.TypeFor[AttachmentData]().NumField(); got != 3 {
+		t.Fatalf("AttachmentData field count = %d, want 3; update appendMessageJSON", got)
+	}
+	if got := reflect.TypeFor[MemoryRange]().NumField(); got != 2 {
+		t.Fatalf("MemoryRange field count = %d, want 2; update appendMessageJSON", got)
+	}
+	if got := reflect.TypeFor[TransportMetadata]().NumField(); got != 4 {
+		t.Fatalf("TransportMetadata field count = %d, want 4; update appendMessageJSON", got)
+	}
+	if got := reflect.TypeFor[MemoryBatch]().NumField(); got != 3 {
+		t.Fatalf("MemoryBatch field count = %d, want 3; update appendMessageJSON", got)
+	}
+
+	emptyStr := ""
+	emptyBytes := []byte{}
+	rawBytes := []byte{0, 1, 255}
+	msgFromNew, err := newCompactMessage("pluginLint", 12, map[string]any{
+		"html": "<div>a & b</div>",
+		"list": []int{1, 2, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgFromNew.Attachments = []AttachmentData{
+		{Range: &MemoryRange{Offset: 0, Length: 1024}},
+		{Range: &MemoryRange{Offset: 1024, Length: 2048}},
+	}
+	msgFromNew.Transport = &TransportMetadata{
+		Batches: []MemoryBatch{{Slot: 2, Generation: 5, Length: 3072}},
+	}
+
+	cases := []struct {
+		name string
+		msg  *Message
+	}{
+		{"no data", &Message{Kind: KindExit, ID: 0}},
+		{"new message with shared range and transport", msgFromNew},
+		{"negative id and special kind html", &Message{Kind: MessageKind("a<b&c>d"), ID: -3}},
+		{"special kind quotes backslash ctrl unicode", &Message{Kind: MessageKind("k\"\\\n\t\x00世界\u2028\u2029\xff"), ID: 9}},
+		{"manual non-compact raw data", &Message{Kind: "raw", ID: 4, Data: json.RawMessage("  {\n  \"x\" : [ 1, 2 ], \"s\": \"<>&\" \n}  ")}},
+		{"manual null data", &Message{Kind: "nullData", ID: 5, Data: json.RawMessage("null")}},
+		{"inline attachments", &Message{
+			Kind: "inline",
+			ID:   6,
+			Attachments: []AttachmentData{
+				{Text: &emptyStr},
+				{Bytes: &emptyBytes},
+				{Bytes: &rawBytes},
+				{Range: &MemoryRange{Offset: 10, Length: 20}},
+			},
+		}},
+		{"transport released and response", &Message{
+			Kind: KindTransportRelease,
+			ID:   7,
+			Transport: &TransportMetadata{
+				Released: []MemoryBatch{{Slot: 0, Generation: 1, Length: 42}},
+				Response: true,
+			},
+		}},
+		{"transport empty struct", &Message{Kind: "emptyT", ID: 8, Transport: &TransportMetadata{}}},
+		{"transport with mapping", &Message{
+			Kind: "map",
+			ID:   9,
+			Transport: &TransportMetadata{
+				Mapping: &MemoryMapping{Version: 1, FD: 3, ProcessID: 99},
+			},
+		}},
+		{"oversized non-pooled frame", func() *Message {
+			m, err := NewMessage("big", 10, map[string]string{"blob": strings.Repeat("z", maxPooledFrameCap+4096)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return m
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantBody, err := marshalJSON(tc.msg)
+			if err != nil {
+				t.Fatalf("marshalJSON: %v", err)
+			}
+			var recorded [][]byte
+			writer := &recordingWriter{chunks: &recorded}
+			if err := WriteFrame(writer, tc.msg); err != nil {
+				t.Fatalf("WriteFrame: %v", err)
+			}
+			if len(recorded) != 1 {
+				t.Fatalf("WriteFrame made %d Write calls, want 1", len(recorded))
+			}
+			wire := recorded[0]
+			if len(wire) < FrameHeaderSize {
+				t.Fatalf("frame shorter than header: %d", len(wire))
+			}
+			gotLen := binary.LittleEndian.Uint32(wire[:FrameHeaderSize])
+			gotBody := wire[FrameHeaderSize:]
+			if int(gotLen) != len(gotBody) {
+				t.Fatalf("length prefix = %d, actual body len = %d", gotLen, len(gotBody))
+			}
+			if !bytes.Equal(gotBody, wantBody) {
+				t.Fatalf("encoded body mismatch:\ngot : %s\nwant: %s", gotBody, wantBody)
+			}
+			// Round-trip through ReadFrame.
+			decoded, err := ReadFrame(bufio.NewReader(bytes.NewReader(wire)))
+			if err != nil {
+				t.Fatalf("ReadFrame: %v", err)
+			}
+			if decoded.ID != tc.msg.ID {
+				t.Fatalf("decoded ID = %d, want %d", decoded.ID, tc.msg.ID)
+			}
+		})
+	}
+
+	// Malformed raw Data must fail just like encoding/json.
+	for _, bad := range []string{"{bad", "   ", `{"unterminated`} {
+		if err := WriteFrame(io.Discard, &Message{Kind: "bad", ID: 1, Data: json.RawMessage(bad)}); err == nil {
+			t.Fatalf("expected error for malformed Data %q", bad)
+		}
+	}
+	// Mutating Data in place on a caller-owned NewMessage must still be
+	// rejected rather than bypassing JSON validation via compactData.
+	mutated, err := NewMessage("mutated", 1, map[string]string{"ok": "123456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(mutated.Data, "INVALID")
+	if err := WriteFrame(io.Discard, mutated); err == nil {
+		t.Fatal("expected WriteFrame error after in-place mutation of NewMessage.Data")
+	}
+	if err := WriteFrame(io.Discard, nil); err == nil {
+		t.Fatal("expected error for nil Message")
+	}
+
+	// Verify NewChannel configures a 64 KiB read buffer.
+	ch := NewChannel(bytes.NewReader(nil), io.Discard)
+	if ch.reader.Size() != 64*1024 {
+		t.Fatalf("NewChannel reader buffer size = %d, want %d", ch.reader.Size(), 64*1024)
+	}
+
+	// Concurrent WriteFrame under -race exercises frameBufPool reuse safely.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 64 {
+				m, err := NewMessage("concurrent", id*100+i, map[string]int{"g": id, "i": i})
+				if err != nil {
+					t.Errorf("NewMessage: %v", err)
+					return
+				}
+				var buf bytes.Buffer
+				if err := WriteFrame(&buf, m); err != nil {
+					t.Errorf("WriteFrame: %v", err)
+					return
+				}
+				got, err := ReadFrame(bufio.NewReader(&buf))
+				if err != nil || got.ID != m.ID {
+					t.Errorf("ReadFrame: got=%+v err=%v", got, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+type recordingWriter struct {
+	chunks *[][]byte
+}
+
+func (w *recordingWriter) Write(p []byte) (int, error) {
+	*w.chunks = append(*w.chunks, bytes.Clone(p))
+	return len(p), nil
 }
 
 // TestNewMessage_NilContainerPayloadOmitted pins the wire-parity fix: a nil
@@ -970,7 +1158,7 @@ func (w *gatedFrameWriter) Write(p []byte) (int, error) {
 	w.calls++
 	call := w.calls
 	w.mu.Unlock()
-	if call == 2 {
+	if call == 1 {
 		close(w.bodyEntered)
 		<-w.releaseBody
 	}
@@ -1862,4 +2050,129 @@ func TestChannelRequestOutputRollbackAndClose(t *testing.T) {
 			t.Fatal("full mapping did not preserve owned output")
 		}
 	})
+}
+
+func TestEncodeFramedMessage_InlineBinaryAttachmentsParityAndAllocs(t *testing.T) {
+	emptyBytes := []byte{}
+	var nilBytes []byte
+	oneByte := []byte{0x00}
+	twoBytes := []byte{0x01, 0xff}
+	threeBytes := []byte{0x10, 0x20, 0x30}
+	fourBytes := []byte{'<', '>', '&', '"'}
+	fiveBytes := []byte{'\\', '\n', '\r', 0x00, 0xfe}
+	allByteValues := make([]byte, 256)
+	for i := range allByteValues {
+		allByteValues[i] = byte(i)
+	}
+	textVal := "inline text <&> 界"
+
+	cases := []struct {
+		name        string
+		attachments []AttachmentData
+	}{
+		{
+			name: "empty and nil byte slices",
+			attachments: []AttachmentData{
+				{Bytes: &emptyBytes},
+				{Bytes: &nilBytes},
+			},
+		},
+		{
+			name: "unaligned lengths and all byte values",
+			attachments: []AttachmentData{
+				{Bytes: &oneByte},
+				{Bytes: &twoBytes},
+				{Bytes: &threeBytes},
+				{Bytes: &fourBytes},
+				{Bytes: &fiveBytes},
+				{Bytes: &allByteValues},
+			},
+		},
+		{
+			name: "mixed inline text binary and range",
+			attachments: []AttachmentData{
+				{Text: &textVal},
+				{Bytes: &allByteValues},
+				{Range: &MemoryRange{Offset: 12, Length: 34}},
+				{Bytes: &emptyBytes},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := newCompactMessage("pluginLint", 42, map[string]any{"ok": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.Attachments = tc.attachments
+			wantBody, err := marshalJSON(msg)
+			if err != nil {
+				t.Fatalf("marshalJSON: %v", err)
+			}
+			framed, err := encodeFramedMessage(msg)
+			if err != nil {
+				t.Fatalf("encodeFramedMessage: %v", err)
+			}
+			defer framed.release()
+
+			gotLen := binary.LittleEndian.Uint32(framed.data[:FrameHeaderSize])
+			gotBody := framed.data[FrameHeaderSize:]
+			if int(gotLen) != len(gotBody) {
+				t.Fatalf("length prefix = %d, body len = %d", gotLen, len(gotBody))
+			}
+			if !bytes.Equal(gotBody, wantBody) {
+				t.Fatalf("encoded body mismatch:\ngot : %s\nwant: %s", gotBody, wantBody)
+			}
+		})
+	}
+
+	// Large inline binary window (32 x 64 KiB): verify exact byte-for-byte
+	// parity with marshalJSON, ReadFrame round-trip, and single-pass low allocs.
+	const count = 32
+	frames := make([]Attachment, count)
+	files := make([]map[string]any, count)
+	for i := range count {
+		frames[i] = Bytes(bytes.Repeat([]byte{byte(i), byte(i ^ 0x5a)}, 32<<10))
+		files[i] = map[string]any{"path": fmt.Sprintf("/src/file%02d.ts", i), "frameAttachment": i}
+	}
+	windowMsg, err := newCompactMessage("pluginLint", 99, map[string]any{"files": files})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attach(windowMsg, nil, frames)) != 0 {
+		t.Fatal("expected inline attachments when memory pool is nil")
+	}
+
+	wantBody, err := marshalJSON(windowMsg)
+	if err != nil {
+		t.Fatalf("marshalJSON window: %v", err)
+	}
+	framed, err := encodeFramedMessage(windowMsg)
+	if err != nil {
+		t.Fatalf("encodeFramedMessage window: %v", err)
+	}
+	if !bytes.Equal(framed.data[FrameHeaderSize:], wantBody) {
+		framed.release()
+		t.Fatal("large inline binary window did not match marshalJSON byte-for-byte")
+	}
+	decoded, err := ReadFrame(bufio.NewReader(bytes.NewReader(framed.data)))
+	framed.release()
+	if err != nil {
+		t.Fatalf("ReadFrame large inline window: %v", err)
+	}
+	if len(decoded.Attachments) != count || decoded.Attachments[0].Bytes == nil || len(*decoded.Attachments[0].Bytes) != 64<<10 {
+		t.Fatalf("unexpected decoded attachments count=%d", len(decoded.Attachments))
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		f, encErr := encodeFramedMessage(windowMsg)
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		f.release()
+	})
+	if allocs > 10 {
+		t.Fatalf("encodeFramedMessage(32x64KiB inline binary) allocs = %v, want <= 10", allocs)
+	}
 }
