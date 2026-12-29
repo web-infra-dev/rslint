@@ -2,6 +2,8 @@ package rule
 
 import (
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -67,5 +69,60 @@ func TestIsJavaScriptSourceExtension(t *testing.T) {
 		if got := isJavaScriptSourceExtension(test.fileName); got != test.want {
 			t.Errorf("isJavaScriptSourceExtension(%q) = %v, want %v", test.fileName, got, test.want)
 		}
+	}
+}
+
+type countingInlineExportedLoader struct {
+	calls        atomic.Int32
+	names        map[string]bool
+	declarations []InlineExported
+}
+
+func (l *countingInlineExportedLoader) LoadInlineExported() (map[string]bool, []InlineExported) {
+	l.calls.Add(1)
+	return l.names, l.declarations
+}
+
+func TestNewLazyExportedDefersAndLoadsOnceConcurrently(t *testing.T) {
+	t.Parallel()
+
+	if zero := NewLazyExported(nil); zero.Has("a") || zero.Declarations() != nil {
+		t.Fatal("NewLazyExported(nil) must return empty view")
+	}
+
+	declarations := []InlineExported{{
+		Name:       "exportedName",
+		NameRanges: []core.TextRange{core.NewTextRange(12, 24)},
+	}}
+	loader := &countingInlineExportedLoader{
+		names:        map[string]bool{"exportedName": true},
+		declarations: declarations,
+	}
+	exported := NewLazyExported(loader)
+	if calls := loader.calls.Load(); calls != 0 {
+		t.Fatalf("constructing lazy Exported triggered %d loader calls, want 0", calls)
+	}
+
+	copied := exported
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !copied.Has("exportedName") || copied.Has("other") {
+				t.Error("Has() returned unexpected result")
+			}
+			if got := copied.Declarations(); !reflect.DeepEqual(got, declarations) {
+				t.Errorf("Declarations() = %#v, want %#v", got, declarations)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if calls := loader.calls.Load(); calls != 1 {
+		t.Fatalf("inline exported loader called %d times, want 1", calls)
+	}
+	if exported.data.inlineLoader != nil {
+		t.Fatal("inlineLoader was not released after loading")
 	}
 }

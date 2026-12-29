@@ -121,6 +121,10 @@ func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collec
 	ctx := context.Background()
 	diags := prog.NoEmitDiagnostics(ctx)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
+	pathCache := newTypeCheckPathCache(prog)
+	relatedIdentityPath := func(file *ast.SourceFile) string {
+		return pathCache.pathID(file.FileName().AsString())
+	}
 
 	for _, d := range diags {
 		file := d.File()
@@ -144,13 +148,20 @@ func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collec
 		// not add an rslint-specific disable channel here on purpose:
 		// type-check is meant to be a transparent passthrough of tsc.
 
-		message := flattenDiagnosticMessage(d)
+		message, identityMessage := flattenDiagnosticMessages(d, relatedIdentityPath)
 		diagnostic := newTypeScriptDiagnostic(file, d, message)
 		if projectSources {
 			diagnostic.SourceFile = diagnosticTextSource(file)
 		}
+		loc := d.Loc()
 		collected = append(collected, collectedTypeCheckDiagnostic{
-			key:            typeCheckDedupeKeyForDiagnostic(prog, d),
+			key: typeCheckDedupeKey{
+				path:    pathCache.pathID(file.FileName().AsString()),
+				code:    d.Code(),
+				pos:     loc.Pos(),
+				end:     loc.End(),
+				message: identityMessage,
+			},
 			ruleDiagnostic: diagnostic,
 		})
 	}
@@ -165,6 +176,35 @@ type typeCheckDedupeKey struct {
 	message string
 }
 
+type typeCheckPathCache struct {
+	prog       *program.Program
+	currentDir tspath.RootedDirectoryPath
+	pathIDs    map[string]string
+}
+
+func newTypeCheckPathCache(prog *program.Program) *typeCheckPathCache {
+	var currentDir tspath.RootedDirectoryPath
+	if prog != nil {
+		currentDir, _ = hostfs.RootedDirectoryPath(prog.CurrentDirectory())
+	}
+	return &typeCheckPathCache{
+		prog:       prog,
+		currentDir: currentDir,
+	}
+}
+
+func (c *typeCheckPathCache) pathID(filePath string) string {
+	if cached, ok := c.pathIDs[filePath]; ok {
+		return cached
+	}
+	id := resolveTypeCheckFilesystemPathID(c.prog, c.currentDir, filePath)
+	if c.pathIDs == nil {
+		c.pathIDs = make(map[string]string)
+	}
+	c.pathIDs[filePath] = id
+	return id
+}
+
 func typeCheckDedupeKeyForDiagnostic(prog *program.Program, d *ast.Diagnostic) typeCheckDedupeKey {
 	loc := d.Loc()
 	return typeCheckDedupeKey{
@@ -177,11 +217,18 @@ func typeCheckDedupeKeyForDiagnostic(prog *program.Program, d *ast.Diagnostic) t
 }
 
 func typeCheckFilesystemPathID(prog *program.Program, filePath string) string {
+	var currentDir tspath.RootedDirectoryPath
+	if prog != nil {
+		currentDir, _ = hostfs.RootedDirectoryPath(prog.CurrentDirectory())
+	}
+	return resolveTypeCheckFilesystemPathID(prog, currentDir, filePath)
+}
+
+func resolveTypeCheckFilesystemPathID(prog *program.Program, currentDir tspath.RootedDirectoryPath, filePath string) string {
 	filePath = tspath.NormalizePath(filePath)
 	if prog == nil {
 		return filePath
 	}
-	currentDir, _ := hostfs.RootedDirectoryPath(prog.CurrentDirectory())
 	filePath = tspath.GetNormalizedAbsolutePath(filePath, currentDir)
 	if realPath := hostfs.VFSRealpath(prog.FS(), filePath); realPath != "" {
 		filePath = tspath.NormalizePath(realPath)
@@ -204,17 +251,86 @@ func flattenDiagnosticMessageForIdentity(prog *program.Program, d *ast.Diagnosti
 	})
 }
 
-func flattenDiagnosticMessageWithRelatedPath(d *ast.Diagnostic, relatedPath func(*ast.SourceFile) string) string {
+func flattenDiagnosticBase(d *ast.Diagnostic) string {
+	chains := d.MessageChain()
+	if len(chains) == 0 {
+		return d.String()
+	}
 	var b strings.Builder
 	b.WriteString(d.String())
-	for _, chain := range d.MessageChain() {
+	for _, chain := range chains {
 		flattenMessageChain(&b, chain, 1)
 	}
-	for _, related := range d.RelatedInformation() {
+	return b.String()
+}
+
+// flattenDiagnosticMessages builds both the display message and the
+// canonical-path identity message in one pass. When RelatedInformation contains
+// no file-attached entries (or every related file's canonical identity path
+// matches its display path), both return the same string with zero duplicate
+// formatting work.
+func flattenDiagnosticMessages(d *ast.Diagnostic, relatedIdentityPath func(*ast.SourceFile) string) (display string, identity string) {
+	base := flattenDiagnosticBase(d)
+	relatedInfo := d.RelatedInformation()
+	if len(relatedInfo) == 0 {
+		return base, base
+	}
+	var displayBuilder strings.Builder
+	var identityBuilder strings.Builder
+	hasFileRelated := false
+	diverged := false
+	for _, related := range relatedInfo {
+		relatedFile := related.File()
+		if relatedFile == nil {
+			continue
+		}
+		rawPath := relatedFile.FileName().AsString()
+		idPath := relatedIdentityPath(relatedFile)
+		line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(relatedFile, related.Pos())
+		text := related.String()
+		if !hasFileRelated {
+			hasFileRelated = true
+			displayBuilder.WriteString(base)
+		}
+		if !diverged && idPath != rawPath {
+			diverged = true
+			identityBuilder.WriteString(displayBuilder.String())
+		}
+		fmt.Fprintf(&displayBuilder, "\n  %s:%d: %s", rawPath, line+1, text)
+		if diverged {
+			fmt.Fprintf(&identityBuilder, "\n  %s:%d: %s", idPath, line+1, text)
+		}
+	}
+	if !hasFileRelated {
+		return base, base
+	}
+	display = displayBuilder.String()
+	if !diverged {
+		return display, display
+	}
+	return display, identityBuilder.String()
+}
+
+func flattenDiagnosticMessageWithRelatedPath(d *ast.Diagnostic, relatedPath func(*ast.SourceFile) string) string {
+	base := flattenDiagnosticBase(d)
+	relatedInfo := d.RelatedInformation()
+	if len(relatedInfo) == 0 {
+		return base
+	}
+	var b strings.Builder
+	hasFileRelated := false
+	for _, related := range relatedInfo {
 		if related.File() != nil {
+			if !hasFileRelated {
+				hasFileRelated = true
+				b.WriteString(base)
+			}
 			line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(related.File(), related.Pos())
 			fmt.Fprintf(&b, "\n  %s:%d: %s", relatedPath(related.File()), line+1, related.String())
 		}
+	}
+	if !hasFileRelated {
+		return base
 	}
 	return b.String()
 }

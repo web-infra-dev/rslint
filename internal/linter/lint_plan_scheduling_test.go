@@ -255,9 +255,10 @@ func TestCheckerFreeLintWorkerCountKeepsSmallSetsSerial(t *testing.T) {
 	}{
 		{files: 0, procs: 10, want: 0},
 		{files: 1, procs: 10, want: 1},
-		{files: 255, procs: 10, want: 1},
-		{files: 256, procs: 10, want: 2},
-		{files: 1119, procs: 10, want: 8},
+		{files: 63, procs: 10, want: 1},
+		{files: 64, procs: 10, want: 2},
+		{files: 128, procs: 10, want: 4},
+		{files: 255, procs: 10, want: 7},
 		{files: 10200, procs: 10, want: 10},
 	}
 	for _, test := range tests {
@@ -901,9 +902,11 @@ func TestDynamicProgramAdmissionReusesMixedPlan(t *testing.T) {
 			if err != nil || result == nil {
 				t.Fatalf("RunLinter: result=%v error=%v", result, err)
 			}
-			if result.LintedFileCount != 273 || calls.Load()-before != 264 ||
+			wantFiles := int32(len(plain.files) + 17)
+			wantCalls := int32(len(plain.files) + 8)
+			if result.LintedFileCount != wantFiles || calls.Load()-before != wantCalls ||
 				!reflect.DeepEqual(result.ExecutedRules, map[string]struct{}{"native/admission": {}, "plugin": {}}) {
-				t.Fatalf("reused plan: result=%+v native calls=%d", result, calls.Load()-before)
+				t.Fatalf("reused plan: result=%+v native calls=%d (want files=%d calls=%d)", result, calls.Load()-before, wantFiles, wantCalls)
 			}
 		}
 	}

@@ -327,13 +327,14 @@ func TestConcurrentPipelineJoinsNativeShardsBeforeReleaseOnPanic(t *testing.T) {
 	var resumeOnce sync.Once
 	unblock := func() { resumeOnce.Do(func() { close(resume) }) }
 	const marker = "native shard failed"
+	secondShardSuffix := fmt.Sprintf("/file-%03d.ts", minCheckerFreeFilesPerLintWorker)
 	run := func(ctx rule.RuleContext) rule.RuleListeners {
 		switch {
 		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-000.ts"):
 			<-waitStarted
 			close(panicTriggered)
 			panic(marker)
-		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), "/file-128.ts"):
+		case strings.HasSuffix(ctx.SourceFile.FileName().AsString(), secondShardSuffix):
 			close(waitStarted)
 			<-resume
 			if !program.FromContext(&ctx).IsValid() || ctx.SourceFile.Text() != "const value = 1;" {
@@ -533,6 +534,130 @@ func TestPipelinePublishesTextDiagnosticSources(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPipelineJoinedPluginLazyLineMap(t *testing.T) {
+	const repeatCount = 10_000
+	const lineText = "void 0;\n"
+	text := strings.Repeat(lineText, repeatCount)
+
+	t.Run("clean-plugin-skips-line-map", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		path := tspath.ResolvePath(root, "large.ts")
+		generation := pipelineTestGeneration(t, root, path, text, []rule.ConfiguredRule{
+			{Name: "plugin/check", IsEslintPluginRule: true, Severity: rule.SeverityError},
+		}, &EslintPluginFileConfig{})
+		sf := generation.Native.Programs[0].SourceFiles()[0]
+		ecmaLineMapField := reflect.ValueOf(sf).Elem().FieldByName("ecmaLineMap")
+		if !ecmaLineMapField.IsValid() {
+			t.Fatal("ast.SourceFile missing expected ecmaLineMap field")
+		}
+		if ecmaLineMapField.Len() != 0 {
+			t.Fatalf("precondition failed: SourceFile ecmaLineMap already populated (%d entries)", ecmaLineMapField.Len())
+		}
+
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{
+				FilePath: request.Files[0].Path,
+			}}}, nil
+		})
+		result, err := RunPipeline(context.Background(), NewLintRequest(
+			pipelineTestProvider(generation, nil),
+			ObservationPolicy{
+				Plugin: PluginConcurrentJoined,
+				Demand: ArtifactDemand{SourceFiles: true},
+			},
+			dispatch,
+		))
+		if err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		outcome, joined := result.Observation.JoinedPluginOutcome()
+		if !joined {
+			t.Fatal("joined plugin result is missing")
+		}
+		if len(outcome.Diagnostics) != 0 || len(result.Observation.Native.Diagnostics) != 0 {
+			t.Fatalf("unexpected diagnostics: native=%d plugin=%d",
+				len(result.Observation.Native.Diagnostics), len(outcome.Diagnostics))
+		}
+		if gotLen := reflect.ValueOf(sf).Elem().FieldByName("ecmaLineMap").Len(); gotLen != 0 {
+			t.Fatalf("clean joined plugin run eagerly populated SourceFile ecmaLineMap (%d entries)", gotLen)
+		}
+		projected, ok := diagnosticTextSource(sf).(*textSourceFile)
+		if !ok {
+			t.Fatalf("diagnosticTextSource type = %T, want *textSourceFile", diagnosticTextSource(sf))
+		}
+		if projected.lineMap != nil {
+			t.Fatalf("clean joined plugin run eagerly populated textSourceFile.lineMap (%d entries)", len(projected.lineMap))
+		}
+	})
+
+	t.Run("diagnostic-computes-line-map-without-retaining-ast", func(t *testing.T) {
+		root := tspath.NormalizePath(t.TempDir())
+		path := tspath.ResolvePath(root, "large.ts")
+		lastLineStart := len(text) - len(lineText)
+		lastLineEnd := lastLineStart + len("void 0")
+
+		var weakSource weak.Pointer[ast.SourceFile]
+		provider := GenerationProviderFunc(func(context.Context, SourceSnapshot) (Generation, ReleaseFunc, error) {
+			generation := pipelineTestGeneration(t, root, path, text, []rule.ConfiguredRule{
+				{Name: "plugin/check", IsEslintPluginRule: true, Severity: rule.SeverityError},
+			}, &EslintPluginFileConfig{})
+			weakSource = weak.Make(generation.Native.Programs[0].SourceFiles()[0])
+			return generation, nil, nil
+		})
+		dispatch := EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			return &EslintPluginLintResult{Results: []EslintPluginFileResult{{
+				FilePath: request.Files[0].Path,
+				Diagnostics: []EslintPluginDiagnostic{{
+					RuleName: "plugin/check",
+					Message:  "void",
+					StartPos: lastLineStart,
+					EndPos:   lastLineEnd,
+				}},
+			}}}, nil
+		})
+		result, err := RunPipeline(context.Background(), NewLintRequest(
+			provider,
+			ObservationPolicy{Plugin: PluginConcurrentJoined},
+			dispatch,
+		))
+		if err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		outcome, joined := result.Observation.JoinedPluginOutcome()
+		if !joined || len(outcome.Diagnostics) != 1 {
+			t.Fatalf("joined=%v diagnostics=%d, want true / 1", joined, len(outcome.Diagnostics))
+		}
+		diag := outcome.Diagnostics[0]
+		tsf, ok := diag.SourceFile.(*textSourceFile)
+		if !ok {
+			t.Fatalf("diagnostic SourceFile type = %T, want *textSourceFile", diag.SourceFile)
+		}
+		if tsf.lineMap != nil {
+			t.Fatalf("diagnostic SourceFile eagerly populated lineMap before position lookup (%d entries)", len(tsf.lineMap))
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for weakSource.Value() != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("diagnostic textSourceFile retained original *ast.SourceFile across GC")
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+
+		startLine, startCol := scanner.GetECMALineAndUTF16CharacterOfPosition(diag.SourceFile, lastLineStart)
+		endLine, endCol := scanner.GetECMALineAndUTF16CharacterOfPosition(diag.SourceFile, lastLineEnd)
+		if startLine != repeatCount-1 || startCol != 0 || endLine != repeatCount-1 || endCol != 6 {
+			t.Fatalf("position = (%d:%d)-(%d:%d), want (%d:0)-(%d:6)",
+				startLine, startCol, endLine, endCol, repeatCount-1, repeatCount-1)
+		}
+		if want := core.ComputeECMALineStarts(text); !slices.Equal(diag.SourceFile.ECMALineMap(), want) {
+			t.Fatal("lazy ECMALineMap() did not match ComputeECMALineStarts(text)")
+		}
+		runtime.KeepAlive(diag)
+	})
 }
 
 func TestDiagnosticSourceProjectionPreservesIdentityAndPositions(t *testing.T) {

@@ -35,7 +35,11 @@ type inlineGlobalName struct {
 // leaving the name's earlier inline setting — or the config or built-in
 // setting — in place.
 func ParseInlineGlobals(sourceFile *ast.SourceFile, comments *rule.CommentStore) (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
-	if sourceFile == nil || sourceFile.Text() == "" || !mayContainDirective(sourceFile.Text(), inlineGlobalsKeywords) {
+	return parseInlineGlobalsFrom(sourceFile, comments, 0)
+}
+
+func parseInlineGlobalsFrom(sourceFile *ast.SourceFile, comments *rule.CommentStore, searchStart int) (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	if sourceFile == nil || sourceFile.Text() == "" || !mayContainDirectiveFrom(sourceFile.Text(), searchStart, inlineGlobalsKeywords) {
 		return nil, nil
 	}
 

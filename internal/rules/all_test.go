@@ -20,4 +20,9 @@ func TestAllContainsEveryGoRuleExactlyOnce(t *testing.T) {
 			t.Errorf("rule catalog is missing %q", ruleImpl.Name)
 		}
 	}
+	for name := range builtInRulesRequiringOptions {
+		if _, ok := catalog[name]; !ok {
+			t.Errorf("builtInRulesRequiringOptions lists unknown rule %q", name)
+		}
+	}
 }

@@ -218,8 +218,31 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rules/yoda"
 )
 
+// builtInRulesRequiringOptions lists the exact built-in Go rules whose options
+// schema rejects an empty options array ([]). Every other built-in rule in
+// [All] is verified by TestAllRules_SchemaEmptyOptionsContract to compile and
+// accept empty options, allowing severity-only rule entries to skip schema
+// compilation at startup without JSON sniffing.
+var builtInRulesRequiringOptions = map[string]bool{
+	"import/enforce-node-protocol-usage": true,
+}
+
 var allRuleCatalog = sync.OnceValue(func() *ruleruntime.Catalog {
-	return ruleruntime.NewCatalog(allRules()...)
+	builtIn := allRules()
+	wrapped := make(map[*rule.Schema]*rule.Schema)
+	for i := range builtIn {
+		schema := builtIn[i].Schema
+		if schema == nil || schema.AllowsEmptyOptions() || builtInRulesRequiringOptions[builtIn[i].Name] {
+			continue
+		}
+		marked, ok := wrapped[schema]
+		if !ok {
+			marked = schema.WithAllowsEmptyOptions()
+			wrapped[schema] = marked
+		}
+		builtIn[i].Schema = marked
+	}
+	return ruleruntime.NewCatalog(builtIn...)
 })
 
 func allRules() []rule.Rule {

@@ -2,27 +2,84 @@ package ruleruntime
 
 import (
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
+
+var (
+	_ rule.InlineGlobalsLoader  = (*InlineDirectiveLoader)(nil)
+	_ rule.InlineExportedLoader = (*InlineDirectiveLoader)(nil)
+)
+
+// InlineDirectiveLoader lazily parses `/* global */` and `/* exported */`
+// directives for one source file. If no active rule queries inline globals or
+// exported names, the source text is never scanned at all; if both are queried,
+// the initial `/*` block-comment presence check is shared across them.
+type InlineDirectiveLoader struct {
+	sourceFile       *ast.SourceFile
+	comments         *rule.CommentStore
+	blockOnce        sync.Once
+	firstBlockOffset int
+}
+
+// NewInlineDirectiveLoader constructs a shared lazy loader for one source
+// file's inline global and exported directives.
+func NewInlineDirectiveLoader(sourceFile *ast.SourceFile, comments *rule.CommentStore) *InlineDirectiveLoader {
+	return &InlineDirectiveLoader{
+		sourceFile:       sourceFile,
+		comments:         comments,
+		firstBlockOffset: -1,
+	}
+}
+
+func (l *InlineDirectiveLoader) firstBlockCommentOffset() int {
+	if l == nil || l.sourceFile == nil {
+		return -1
+	}
+	l.blockOnce.Do(func() {
+		l.firstBlockOffset = strings.Index(l.sourceFile.Text(), "/*")
+	})
+	return l.firstBlockOffset
+}
+
+// LoadInlineGlobals parses `/* global */` directives for the file on demand.
+func (l *InlineDirectiveLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	offset := l.firstBlockCommentOffset()
+	if offset < 0 {
+		return nil, nil
+	}
+	return parseInlineGlobalsFrom(l.sourceFile, l.comments, offset)
+}
+
+// LoadInlineExported parses `/* exported */` directives for the file on demand.
+func (l *InlineDirectiveLoader) LoadInlineExported() (map[string]bool, []rule.InlineExported) {
+	offset := l.firstBlockCommentOffset()
+	if offset < 0 {
+		return nil, nil
+	}
+	return parseInlineExportedFrom(l.sourceFile, l.comments, offset)
+}
 
 // These helpers scan inline directive comments. Each directive owns its value
 // syntax, while descriptions and whitespace follow the same ECMAScript rules.
 
-// mayContainDirective reports whether text could contain a block comment whose
-// content starts with one of keywords. It is a cheap source-text scan that lets
-// a parser skip asking the shared comment store for the files that cannot carry
-// the directive at all; a false positive only costs the real parse.
-func mayContainDirective(text string, keywords []string) bool {
-	for searchStart := 0; searchStart < len(text); {
+// mayContainDirectiveFrom reports whether text[searchStart:] could contain a
+// block comment whose content starts with one of keywords. It is a cheap
+// source-text scan that lets a parser skip asking the shared comment store for
+// the files that cannot carry the directive at all; a false positive only costs
+// the real parse.
+func mayContainDirectiveFrom(text string, searchStart int, keywords []string) bool {
+	for searchStart < len(text) {
 		markerOffset := strings.Index(text[searchStart:], "/*")
 		if markerOffset < 0 {
 			return false
 		}
 
-		contentStart := searchStart + markerOffset + len("/*")
-		contentStart, _ = trimECMAScriptWhitespaceRange(text, contentStart, len(text))
+		contentStart := ecmascript.SkipLeadingWhitespace(text, searchStart+markerOffset+len("/*"), len(text))
 		for _, keyword := range keywords {
 			if !strings.HasPrefix(text[contentStart:], keyword) {
 				continue
@@ -31,8 +88,14 @@ func mayContainDirective(text string, keywords []string) bool {
 			if restStart == len(text) || strings.HasPrefix(text[restStart:], "*/") {
 				return true
 			}
+			if text[restStart] < utf8.RuneSelf {
+				if ecmascript.IsTriviaWhitespaceByte(text[restStart]) {
+					return true
+				}
+				continue
+			}
 			r, _ := utf8.DecodeRuneInString(text[restStart:])
-			if ecmascript.IsWhiteSpaceOrLineTerminator(r) {
+			if ecmascript.IsTriviaWhitespaceRune(r) {
 				return true
 			}
 		}

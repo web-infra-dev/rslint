@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1853,5 +1854,119 @@ getCallback()(eventName);
 				t.Fatalf("second RunLinter call reusing LintPlan dropped TypeScript(TS2322) in error.ts; got %+v", second)
 			}
 		})
+	}
+}
+
+type typeCheckCountingRealpathFS struct {
+	vfs.FS
+	realpathCalls atomic.Int32
+}
+
+func (fs *typeCheckCountingRealpathFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
+	fs.realpathCalls.Add(1)
+	return fs.FS.Realpath(filePath)
+}
+
+func TestFlattenDiagnosticMessagesParity(t *testing.T) {
+	program, paths := createTestProgramWithFiles(t, map[string]string{
+		"a.ts": "export const value = 1;\nexport const other = 2;\n",
+	})
+	sourceProgram := lintprogram.NewFromCompiler(program)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["a.ts"]))
+	if sourceFile == nil {
+		t.Fatal("expected a.ts source file")
+	}
+
+	newBase := func() *ast.Diagnostic {
+		return ast.NewDiagnostic(
+			sourceFile,
+			core.NewTextRange(0, 6),
+			diagnostics.Type_0_is_not_assignable_to_type_1,
+			"Source",
+			"Target",
+		)
+	}
+
+	plain := newBase()
+	withChain := newBase().AddMessageChain(ast.NewCompilerDiagnostic(
+		diagnostics.Property_0_is_missing_in_type_1_but_required_in_type_2,
+		"prop",
+		"Source",
+		"Target",
+	))
+	withFilelessRelated := newBase().AddRelatedInfo(ast.NewCompilerDiagnostic(
+		diagnostics.Property_0_is_missing_in_type_1_but_required_in_type_2,
+		"prop",
+		"Source",
+		"Target",
+	))
+	withRelated := newBase().AddRelatedInfo(ast.NewDiagnostic(
+		sourceFile,
+		core.NewTextRange(24, 30),
+		diagnostics.The_expected_type_comes_from_property_0_which_is_declared_here_on_type_1,
+		"prop",
+		"Target",
+	))
+
+	for _, tc := range []struct {
+		name           string
+		diag           *ast.Diagnostic
+		overrideIDPath string
+	}{
+		{name: "plain", diag: plain},
+		{name: "chain only", diag: withChain},
+		{name: "fileless related", diag: withFilelessRelated},
+		{name: "same-path related", diag: withRelated},
+		{name: "diverging-path related", diag: withRelated, overrideIDPath: "/canonical/alias/a.ts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idPathFn := func(file *ast.SourceFile) string {
+				if tc.overrideIDPath != "" {
+					return tc.overrideIDPath
+				}
+				return typeCheckFilesystemPathID(sourceProgram, file.FileName().AsString())
+			}
+			gotDisplay, gotIdentity := flattenDiagnosticMessages(tc.diag, idPathFn)
+			wantDisplay := flattenDiagnosticMessage(tc.diag)
+			wantIdentity := flattenDiagnosticMessageWithRelatedPath(tc.diag, idPathFn)
+			if gotDisplay != wantDisplay {
+				t.Errorf("display mismatch:\ngot:  %q\nwant: %q", gotDisplay, wantDisplay)
+			}
+			if gotIdentity != wantIdentity {
+				t.Errorf("identity mismatch:\ngot:  %q\nwant: %q", gotIdentity, wantIdentity)
+			}
+		})
+	}
+}
+
+func TestTypeCheckPathCacheDeduplicatesRealpathCalls(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	filePath := tspath.ResolvePath(dir, "errors.ts")
+	var src strings.Builder
+	for i := range 20 {
+		src.WriteString("export const v")
+		src.WriteByte('a' + byte(i))
+		src.WriteString(": number = 'bad';\n")
+	}
+	if err := os.WriteFile(filePath, []byte(src.String()), 0o644); err != nil {
+		t.Fatalf("write errors.ts: %v", err)
+	}
+
+	countingFS := &typeCheckCountingRealpathFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
+	host := hostfs.CreateCompilerHost(dir, countingFS)
+	prog, err := hostfs.CreateProgramFromOptionsLenient(true, &core.CompilerOptions{SkipLibCheck: core.TSTrue}, []string{filePath}, host)
+	if err != nil {
+		t.Fatalf("CreateProgramFromOptionsLenient: %v", err)
+	}
+	sourceProg := lintprogram.NewFromCompiler(prog)
+
+	// Reset counter after program creation so we count only typecheck path lookups.
+	countingFS.realpathCalls.Store(0)
+	collected := runTypeCheckForProgram(sourceProg, true)
+	if len(collected) < 20 {
+		t.Fatalf("collected %d diagnostics, want >= 20", len(collected))
+	}
+	if calls := countingFS.realpathCalls.Load(); calls != 1 {
+		t.Fatalf("VFS.Realpath called %d times across %d diagnostics in one file, want 1", calls, len(collected))
 	}
 }

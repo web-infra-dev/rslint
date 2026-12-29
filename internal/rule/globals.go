@@ -1,6 +1,10 @@
 package rule
 
-import "github.com/microsoft/TypeScript/tsc/shim/core"
+import (
+	"sync"
+
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+)
 
 // InlineGlobal describes one name declared by `/* global */` comments.
 // Access is the name's final inline setting after all comments are applied.
@@ -168,6 +172,13 @@ type Globals struct {
 	data *globalsData
 }
 
+// InlineGlobalsLoader lazily parses inline `/* global */` comments for one
+// file. It is invoked at most once per [Globals] view when a caller queries
+// inline-sensitive data.
+type InlineGlobalsLoader interface {
+	LoadInlineGlobals() (map[string]GlobalAccess, []InlineGlobal)
+}
+
 // globalsData is initialized once per file and shared by its rule contexts.
 type globalsData struct {
 	languageOptions    LanguageOptions
@@ -175,6 +186,21 @@ type globalsData struct {
 	configOverrides    map[string]GlobalAccess
 	inlineOverrides    map[string]GlobalAccess
 	inlineDeclarations []InlineGlobal
+	hasInlineLoader    bool
+	inlineOnce         sync.Once
+	inlineLoader       InlineGlobalsLoader
+}
+
+func (d *globalsData) ensureInline() {
+	if !d.hasInlineLoader {
+		return
+	}
+	d.inlineOnce.Do(func() {
+		if d.inlineLoader != nil {
+			d.inlineOverrides, d.inlineDeclarations = d.inlineLoader.LoadInlineGlobals()
+			d.inlineLoader = nil
+		}
+	})
 }
 
 // The zero-value view shares these defaults; no view writes to them.
@@ -203,6 +229,25 @@ func NewGlobals(
 		configOverrides:    configOverrides,
 		inlineOverrides:    inlineOverrides,
 		inlineDeclarations: inlineDeclarations,
+	}}
+}
+
+// NewLazyGlobals constructs a per-file globals view whose inline `/* global */`
+// comments are loaded lazily on the first inline-sensitive query (Override,
+// Access, InlineDeclarations, or ApplyTo). Edition and config-only queries do
+// not trigger the loader.
+func NewLazyGlobals(
+	languageOptions LanguageOptions,
+	init GlobalsInit,
+	configOverrides map[string]GlobalAccess,
+	inlineLoader InlineGlobalsLoader,
+) Globals {
+	return Globals{data: &globalsData{
+		languageOptions: languageOptions,
+		init:            init,
+		configOverrides: configOverrides,
+		hasInlineLoader: inlineLoader != nil,
+		inlineLoader:    inlineLoader,
 	}}
 }
 
@@ -248,6 +293,7 @@ func (g Globals) ConfigOverride(name string) GlobalAccess {
 // wins over languageOptions.globals. It excludes implicit language defaults.
 func (g Globals) Override(name string) GlobalAccess {
 	data := g.view()
+	data.ensureInline()
 	if access, ok := data.inlineOverrides[name]; ok {
 		return access
 	}
@@ -266,7 +312,9 @@ func (g Globals) ConfiguredAccess(name string) GlobalAccess {
 // Access returns the final effective access for name. Inline comments win over
 // languageOptions.globals, which wins over resolved language and edition defaults.
 func (g Globals) Access(name string) GlobalAccess {
-	if access, ok := g.view().inlineOverrides[name]; ok {
+	data := g.view()
+	data.ensureInline()
+	if access, ok := data.inlineOverrides[name]; ok {
 		return access
 	}
 	return g.ConfiguredAccess(name)
@@ -276,7 +324,9 @@ func (g Globals) Access(name string) GlobalAccess {
 // order, including repeated names and their source ranges. Treat it as
 // read-only.
 func (g Globals) InlineDeclarations() []InlineGlobal {
-	return g.view().inlineDeclarations
+	data := g.view()
+	data.ensureInline()
+	return data.inlineDeclarations
 }
 
 // ApplyTo applies this view to dst. Every known ECMAScript and resolved-language
@@ -284,6 +334,8 @@ func (g Globals) InlineDeclarations() []InlineGlobal {
 // a TypeScript default-library seed from reintroducing a disabled name.
 // Explicit config and inline settings are then applied in precedence order.
 func (g Globals) ApplyTo(dst map[string]bool) {
+	data := g.view()
+	data.ensureInline()
 	for name := range ecmaScriptGlobalIntroducedIn {
 		if g.Access(name).IsDeclared() {
 			dst[name] = true
@@ -298,7 +350,6 @@ func (g Globals) ApplyTo(dst map[string]bool) {
 			delete(dst, entry.name)
 		}
 	}
-	data := g.view()
 	for name := range data.configOverrides {
 		if g.Access(name).IsDeclared() {
 			dst[name] = true

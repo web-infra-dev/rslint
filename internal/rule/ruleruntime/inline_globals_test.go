@@ -3,6 +3,7 @@ package ruleruntime
 import (
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -295,4 +296,76 @@ func TestParseGlobalNameList(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInlineDirectiveLoaderLazyAndConcurrentParity(t *testing.T) {
+	t.Run("no block comments skips comment store", func(t *testing.T) {
+		source := "// line comment only\nconst x = 1;\n"
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/no-block.ts",
+			PathKey:  "/no-block.ts",
+		}, source, core.ScriptKindTS)
+		rawComments := newCommentStore(sf)
+		comments := rule.WrapCommentStore(rawComments)
+		loader := NewInlineDirectiveLoader(sf, comments)
+
+		if rawComments.scanned {
+			t.Fatal("NewInlineDirectiveLoader scanned comments eagerly")
+		}
+		if g, decls := loader.LoadInlineGlobals(); g != nil || decls != nil {
+			t.Fatalf("LoadInlineGlobals = (%#v, %#v), want nil", g, decls)
+		}
+		if e, decls := loader.LoadInlineExported(); e != nil || decls != nil {
+			t.Fatalf("LoadInlineExported = (%#v, %#v), want nil", e, decls)
+		}
+		if rawComments.scanned {
+			t.Fatal("file without block comments caused comment store scan")
+		}
+	})
+
+	t.Run("concurrent globals and exported loading matches eager parsers", func(t *testing.T) {
+		source := "/* license header */\n" +
+			"/* global\u00A0alpha:writable, beta */\n" +
+			"/* exported gamma, 'delta' -- note */\n" +
+			"const x = alpha + beta;\n"
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/both.ts",
+			PathKey:  "/both.ts",
+		}, source, core.ScriptKindTS)
+		comments := NewCommentStore(sf)
+		loader := NewInlineDirectiveLoader(sf, comments)
+		globals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader)
+		exported := rule.NewLazyExported(loader)
+
+		wantGlobals, wantGlobalDecls := ParseInlineGlobals(sf, NewCommentStore(sf))
+		wantExported, wantExportedDecls := ParseInlineExported(sf, NewCommentStore(sf))
+
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for name, wantAccess := range wantGlobals {
+					if got := globals.Override(name); got != wantAccess {
+						t.Errorf("Globals.Override(%q) = %v, want %v", name, got, wantAccess)
+					}
+				}
+				if got := globals.InlineDeclarations(); !reflect.DeepEqual(got, wantGlobalDecls) {
+					t.Errorf("Globals.InlineDeclarations() = %#v, want %#v", got, wantGlobalDecls)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for name := range wantExported {
+					if !exported.Has(name) {
+						t.Errorf("Exported.Has(%q) = false, want true", name)
+					}
+				}
+				if got := exported.Declarations(); !reflect.DeepEqual(got, wantExportedDecls) {
+					t.Errorf("Exported.Declarations() = %#v, want %#v", got, wantExportedDecls)
+				}
+			}()
+		}
+		wg.Wait()
+	})
 }

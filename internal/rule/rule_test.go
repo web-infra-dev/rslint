@@ -76,3 +76,46 @@ func TestListenerPhaseEncodingDisjointAndBounded(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemaAllowsEmptyOptions(t *testing.T) {
+	var nilSchema *Schema
+	if nilSchema.AllowsEmptyOptions() {
+		t.Fatal("nil Schema must not allow empty options")
+	}
+	if nilSchema.WithAllowsEmptyOptions() != nil {
+		t.Fatal("nil Schema.WithAllowsEmptyOptions must return nil")
+	}
+	if !EmptyArraySchema.AllowsEmptyOptions() {
+		t.Fatal("EmptyArraySchema must allow empty options")
+	}
+	if EmptyArraySchema.WithAllowsEmptyOptions() != EmptyArraySchema {
+		t.Fatal("EmptyArraySchema.WithAllowsEmptyOptions must return itself")
+	}
+
+	raw := []byte(`{"type":"array","maxItems":1}`)
+	strict := NewSchema(raw)
+	if strict.AllowsEmptyOptions() {
+		t.Fatal("NewSchema must default AllowsEmptyOptions to false")
+	}
+	marked := strict.WithAllowsEmptyOptions()
+	if marked == strict {
+		t.Fatal("WithAllowsEmptyOptions must return a distinct copy without mutating receiver")
+	}
+	if strict.AllowsEmptyOptions() {
+		t.Fatal("WithAllowsEmptyOptions mutated the original Schema")
+	}
+	if !marked.AllowsEmptyOptions() {
+		t.Fatal("WithAllowsEmptyOptions copy must report AllowsEmptyOptions=true")
+	}
+	if marked.WithAllowsEmptyOptions() != marked {
+		t.Fatal("WithAllowsEmptyOptions on already-marked schema must return itself")
+	}
+	if string(marked.RawJSON()) != string(raw) {
+		t.Fatalf("RawJSON = %q, want %q", marked.RawJSON(), raw)
+	}
+
+	explicit := NewSchemaAllowingEmptyOptions(raw)
+	if !explicit.AllowsEmptyOptions() {
+		t.Fatal("NewSchemaAllowingEmptyOptions must report AllowsEmptyOptions=true")
+	}
+}
