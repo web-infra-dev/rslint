@@ -32,10 +32,12 @@ var NoStringRefsRule = rule.Rule{
 		if !hasRef && !hasRefs {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		listeners := make(rule.RuleListeners, 2)
 		if hasRefs {
-			pragma := settings.EffectivePragma(ctx)
+			pragma := settings.EffectivePragma(ruleCtx)
 			createClass := settings.CreateClass
 			listeners[ast.KindPropertyAccessExpression] = func(node *ast.Node) {
 				prop := node.AsPropertyAccessExpression()
@@ -49,7 +51,7 @@ var NoStringRefsRule = rule.Rule{
 				if !reactutil.IsInsideReactComponent(node, pragma, createClass) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "thisRefsDeprecated",
 					Description: "Using this.refs is deprecated.",
 				})
@@ -58,7 +60,7 @@ var NoStringRefsRule = rule.Rule{
 
 		if hasRef {
 			reportStringRef := func(node *ast.Node) {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "stringInRefDeprecated",
 					Description: "Using string literals in ref attributes is deprecated.",
 				})

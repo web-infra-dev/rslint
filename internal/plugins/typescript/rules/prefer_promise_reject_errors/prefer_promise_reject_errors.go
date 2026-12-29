@@ -232,10 +232,19 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 			opts: getParsedOptions(ctx, options),
 		}
 		r.stack = r.stackBuf[:0]
+		// Executor tracking requires a `new` expression; `new` is a reserved
+		// keyword and cannot appear via escapes in valid syntax. Skipping the
+		// NewExpression enter/exit pair on files without `new` preserves the
+		// linter's enter-only simpleVisitor fast path.
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "new") {
+			return rule.RuleListeners{
+				ast.KindCallExpression: r.onCallExpression,
+			}
+		}
 		return rule.RuleListeners{
-			ast.KindNewExpression:                     r.onNewExpression,
+			ast.KindNewExpression:                      r.onNewExpression,
 			rule.ListenerOnExit(ast.KindNewExpression): r.onNewExpressionExit,
-			ast.KindCallExpression:                    r.onCallExpression,
+			ast.KindCallExpression:                     r.onCallExpression,
 		}
 	},
 })

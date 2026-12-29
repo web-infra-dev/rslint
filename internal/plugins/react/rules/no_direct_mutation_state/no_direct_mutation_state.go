@@ -89,14 +89,16 @@ var NoDirectMutationStateRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
 			return nil
 		}
-		settings := reactutil.GetReactSettings(ctx)
-		pragma := settings.EffectivePragma(ctx)
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		settings := reactutil.GetReactSettings(ruleCtx)
+		pragma := settings.EffectivePragma(ruleCtx)
 		createClass := settings.CreateClass
 		wrappers := settings.ComponentWrappers(pragma)
-		scopes := scopeAnalysis.For(ctx)
+		scopes := scopeAnalysis.For(ruleCtx)
 
 		report := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noDirectMutation",
 				Description: "Do not mutate state directly. Use setState().",
 			})

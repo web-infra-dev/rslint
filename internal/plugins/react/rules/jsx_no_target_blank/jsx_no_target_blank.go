@@ -491,8 +491,10 @@ var JsxNoTargetBlankRule = rule.Rule{
 			(!opts.warnOnSpreadAttributes || !strings.Contains(ctx.SourceFile.Text(), "...")) {
 			return nil
 		}
-		linkComponents := reactutil.ReadComponentsFromSettings(ctx.Settings, "linkComponents", "linkAttribute", "href", reactutil.DefaultLinkComponents())
-		formComponents := reactutil.ReadComponentsFromSettings(ctx.Settings, "formComponents", "formAttribute", "action", reactutil.DefaultFormComponents())
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		linkComponents := reactutil.ReadComponentsFromSettings(ruleCtx.Settings, "linkComponents", "linkAttribute", "href", reactutil.DefaultLinkComponents())
+		formComponents := reactutil.ReadComponentsFromSettings(ruleCtx.Settings, "formComponents", "formAttribute", "action", reactutil.DefaultFormComponents())
 
 		messageId := "noTargetBlankWithoutNoreferrer"
 		description := msgNoreferrer
@@ -536,7 +538,7 @@ var JsxNoTargetBlankRule = rule.Rule{
 				if targetIdx != -1 {
 					targetAttr = attrs[targetIdx]
 				}
-				if attributeValuePossiblyBlank(ctx.SourceFile, targetAttr) {
+				if attributeValuePossiblyBlank(ruleCtx.SourceFile, targetAttr) {
 					return true
 				}
 				return opts.warnOnSpreadAttributes && spreadIdx >= 0
@@ -545,11 +547,11 @@ var JsxNoTargetBlankRule = rule.Rule{
 			if isLink {
 				if shouldProceed() {
 					componentAttrs := linkComponents[name]
-					dangerous := hasExternalLink(ctx.SourceFile, attrs, componentAttrs, opts.warnOnSpreadAttributes, spreadIdx) ||
+					dangerous := hasExternalLink(ruleCtx.SourceFile, attrs, componentAttrs, opts.warnOnSpreadAttributes, spreadIdx) ||
 						(opts.enforceDynamicLinks == "always" && hasDynamicLink(attrs, componentAttrs))
-					if dangerous && !hasSecureRel(ctx.SourceFile, attrs, opts.allowReferrer, opts.warnOnSpreadAttributes, spreadIdx) {
-						reportWithOptionalFix(ctx, node, messageId, description,
-							buildRelFix(ctx.SourceFile, attrs, targetIdx, spreadIdx, relValue))
+					if dangerous && !hasSecureRel(ruleCtx.SourceFile, attrs, opts.allowReferrer, opts.warnOnSpreadAttributes, spreadIdx) {
+						reportWithOptionalFix(ruleCtx, node, messageId, description,
+							buildRelFix(ruleCtx.SourceFile, attrs, targetIdx, spreadIdx, relValue))
 						return
 					}
 				}
@@ -565,13 +567,13 @@ var JsxNoTargetBlankRule = rule.Rule{
 				if !shouldProceed() {
 					return
 				}
-				if hasSecureRel(ctx.SourceFile, attrs, false, false, -1) {
+				if hasSecureRel(ruleCtx.SourceFile, attrs, false, false, -1) {
 					return
 				}
 				formAttrs := formComponents[name]
-				if hasExternalLink(ctx.SourceFile, attrs, formAttrs, false, -1) ||
+				if hasExternalLink(ruleCtx.SourceFile, attrs, formAttrs, false, -1) ||
 					(opts.enforceDynamicLinks == "always" && hasDynamicLink(attrs, formAttrs)) {
-					reportWithOptionalFix(ctx, node, messageId, description, nil)
+					reportWithOptionalFix(ruleCtx, node, messageId, description, nil)
 				}
 			}
 		}

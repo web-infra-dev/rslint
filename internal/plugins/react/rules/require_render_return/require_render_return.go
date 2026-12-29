@@ -196,9 +196,11 @@ var RequireRenderReturnRule = rule.Rule{
 		if !hasClassComp && !hasCreateClass {
 			return nil
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		report := func(member *ast.Node) {
-			ctx.ReportNode(member, rule.RuleMessage{
+			ruleCtx.ReportNode(member, rule.RuleMessage{
 				Id:          "noRenderReturn",
 				Description: "Your render method should have a return statement",
 			})

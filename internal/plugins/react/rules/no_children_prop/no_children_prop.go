@@ -34,7 +34,9 @@ var NoChildrenPropRule = rule.Rule{
 		if !allowFunctions && !hasChildren {
 			return nil
 		}
-		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "createElement")
 
 		// Mirrors upstream `isFunction`: the value must be an arrow / non-arrow
 		// function literal AND the allowFunctions option must be on. We unwrap
@@ -63,14 +65,14 @@ var NoChildrenPropRule = rule.Rule{
 						return
 					}
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "nestChildren",
 					Description: msgNestChildren,
 				})
 			}
 		}
 		if hasCreateElement && (hasChildren || allowFunctions) {
-			isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
 			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
@@ -92,7 +94,7 @@ var NoChildrenPropRule = rule.Rule{
 					if childrenValue == nil || isAllowedFunction(childrenValue) {
 						return
 					}
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "passChildrenAsArgs",
 						Description: msgPassChildrenAsArgs,
 					})
@@ -100,7 +102,7 @@ var NoChildrenPropRule = rule.Rule{
 				}
 
 				if len(call.Arguments.Nodes) == 3 && isAllowedFunction(call.Arguments.Nodes[2]) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "passFunctionAsArgs",
 						Description: msgPassFunctionAsArgs,
 					})
@@ -120,7 +122,7 @@ var NoChildrenPropRule = rule.Rule{
 				if !isAllowedFunction(child.AsJsxExpression().Expression) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "nestFunction",
 					Description: msgNestFunction,
 				})

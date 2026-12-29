@@ -44,13 +44,15 @@ var NoFindDomNodeRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "findDOMNode") {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := ast.SkipParentheses(node.AsCallExpression().Expression)
 				if !matchesFindDOMNodeCallee(callee) {
 					return
 				}
-				ctx.ReportNode(callee, rule.RuleMessage{
+				ruleCtx.ReportNode(callee, rule.RuleMessage{
 					Id:          "noFindDOMNode",
 					Description: noFindDOMNodeMessage,
 				})

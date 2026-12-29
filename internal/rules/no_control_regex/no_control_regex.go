@@ -24,8 +24,10 @@ var NoControlRegexRule = rule.Rule{
 	Name:   "no-control-regex",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		mayCallRegExp := ctx.Globals.Access("RegExp").IsDeclared() &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp")
+		// Check source text before Globals.Access so files without RegExp
+		// do not trigger lazy inline global directive parsing.
+		mayCallRegExp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") &&
+			ctx.Globals.Access("RegExp").IsDeclared()
 		mayHaveRegexLiteral := ctx.SourceFile == nil || strings.IndexByte(ctx.SourceFile.Text(), '/') >= 0
 		if !mayCallRegExp && !mayHaveRegexLiteral {
 			return nil

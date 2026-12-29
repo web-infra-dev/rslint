@@ -34,6 +34,8 @@ var NoIsMountedRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "isMounted") {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -68,7 +70,7 @@ var NoIsMountedRule = rule.Rule{
 				if ast.FindAncestor(node.Parent, isPropertyOrMethodDefinition) == nil {
 					return
 				}
-				ctx.ReportNode(callee, rule.RuleMessage{
+				ruleCtx.ReportNode(callee, rule.RuleMessage{
 					Id:          "noIsMounted",
 					Description: "Do not use isMounted",
 				})

@@ -92,6 +92,9 @@ type stackEntry struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") {
+		return nil
+	}
 	var opts ruleOptions
 	if len(options) == 0 {
 		opts = defaultRuleOptions
@@ -100,6 +103,10 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			return parseOptions(options)
 		})
 	}
+	return buildListeners(ctx, opts)
+}
+
+func buildListeners(ctx rule.RuleContext, opts ruleOptions) rule.RuleListeners {
 	var stack []stackEntry
 	classDepth := 0
 
