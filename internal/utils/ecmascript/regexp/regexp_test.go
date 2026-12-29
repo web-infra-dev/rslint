@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dlclark/regexp2"
 )
 
 func TestNormalizeAnnexBEscapesForParser(t *testing.T) {
@@ -958,157 +960,6 @@ func TestCompileCaseInsensitiveBitmasks(t *testing.T) {
 	}
 }
 
-func TestBackendPoolSurvivesGCWithoutRecompile(t *testing.T) {
-	var cache patternCache
-	pattern, err := cache.compile(patternKey{source: `^(?<word>[a-z]+)-(\d+)$`, flags: "i"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	re := &RegExp{pattern: pattern}
-	if !re.Test("Hello-42") || !re.TestRunes([]rune("World-7")) {
-		t.Fatal("initial match failed")
-	}
-	if got, err := re.ReplaceFirst("Hello-42", "$2:$<word>"); err != nil || got != "42:Hello" {
-		t.Fatalf("initial ReplaceFirst = %q, %v", got, err)
-	}
-	if got := pattern.rebuildCount.Load(); got != 0 {
-		t.Fatalf("unexpected backend rebuilds before GC: %d", got)
-	}
-
-	for range 4 {
-		runtime.GC()
-		runtime.GC()
-		if !re.Test("Hello-42") || !re.TestRunes([]rune("World-7")) {
-			t.Fatal("post-GC match failed")
-		}
-		if got, err := re.ReplaceFirst("Hello-42", "$2:$<word>"); err != nil || got != "42:Hello" {
-			t.Fatalf("post-GC ReplaceFirst = %q, %v", got, err)
-		}
-	}
-	if got := pattern.rebuildCount.Load(); got != 0 {
-		t.Fatalf("backend pool rebuilt %d times after GC, want 0", got)
-	}
-
-	// Unwrap pins a private backend for handle 1; handle 2 lazily populates a
-	// replacement backend and retains it across subsequent GC cycles.
-	handle1 := &RegExp{pattern: pattern}
-	handle2 := &RegExp{pattern: pattern}
-	_ = handle1.Unwrap()
-	if !handle2.Test("Again-9") {
-		t.Fatal("handle2 match after handle1.Unwrap failed")
-	}
-	afterRefill := pattern.rebuildCount.Load()
-	for range 3 {
-		runtime.GC()
-		runtime.GC()
-		if !handle2.Test("Again-9") {
-			t.Fatal("handle2 post-GC match failed")
-		}
-	}
-	if got := pattern.rebuildCount.Load(); got != afterRefill {
-		t.Fatalf("handle2 rebuilt backend after GC: %d -> %d", afterRefill, got)
-	}
-}
-
-func TestBackendPoolConcurrentAndOverflowRace(t *testing.T) {
-	// Exercise both normal GOMAXPROCS-bounded slots and a 1-slot pool that
-	// forces overflow to sync.Pool under high concurrency with interleaved GC.
-	for _, limit := range []int{1, 4, maxRetainedBackends} {
-		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
-			pattern, err := compilePattern(patternKey{source: `^(?<prefix>item)-(\d+)$`, flags: "i"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			pattern.backends.limit = limit
-			shared := &RegExp{pattern: pattern}
-
-			var wg sync.WaitGroup
-			for worker := range 24 {
-				wg.Go(func() {
-					input := fmt.Sprintf("ITEM-%d", worker)
-					want := fmt.Sprintf("%d:ITEM", worker)
-					for i := range 80 {
-						if !shared.Test(input) || shared.Test("other") {
-							t.Errorf("worker %d iter %d Test failed", worker, i)
-						}
-						if !shared.TestRunes([]rune(input)) {
-							t.Errorf("worker %d iter %d TestRunes failed", worker, i)
-						}
-						if got, err := shared.ReplaceFirst(input, "$2:$<prefix>"); err != nil || got != want {
-							t.Errorf("worker %d iter %d ReplaceFirst = %q, %v; want %q", worker, i, got, err, want)
-						}
-						if worker == 0 && i%20 == 0 {
-							runtime.GC()
-						}
-					}
-				})
-			}
-			wg.Wait()
-
-			// After concurrent burst + GC, at least one backend stays retained.
-			runtime.GC()
-			runtime.GC()
-			before := pattern.rebuildCount.Load()
-			if !shared.Test("item-1") {
-				t.Fatal("post-burst match failed")
-			}
-			if got := pattern.rebuildCount.Load(); got != before {
-				t.Fatalf("rebuilt backend after concurrent burst + GC: %d -> %d", before, got)
-			}
-		})
-	}
-}
-
-func TestBackendPoolStealMigratesToHintSlot(t *testing.T) {
-	pattern, err := compilePattern(patternKey{source: `^migrate$`, flags: ""})
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := pattern.backends.slot0.Swap(nil)
-	if backend == nil {
-		t.Fatal("initial slot0 was empty")
-	}
-
-	pool := backendPool{limit: 4}
-	extra := &extraBackendSlots{}
-	pool.extra.Store(extra)
-
-	// Pin to one OS thread so perPSlotHint stays on the same P between placing
-	// the backend in another slot and stealing it in get(). Under -race,
-	// sync.Pool.Put drops ~25% of puts, in which case the next perPSlotHint()
-	// falls back to slotHintSeq.Load(); pick a slot distinct from both so get()
-	// deterministically steals instead of hitting directly.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	targetHint := perPSlotHint() % pool.limit
-	fallbackHint := int(slotHintSeq.Load()%maxRetainedBackends) % pool.limit
-	otherSlot := 0
-	for otherSlot == targetHint || otherSlot == fallbackHint {
-		otherSlot++
-	}
-	extra.slots[otherSlot].re.Store(backend)
-
-	got, returnedHint := pool.get()
-	if got != backend {
-		t.Fatalf("get() returned %p, want %p", got, backend)
-	}
-	if returnedHint == otherSlot || (returnedHint != targetHint && returnedHint != fallbackHint) {
-		t.Fatalf("get() returned hint %d, want %d or %d (stolen from %d)", returnedHint, targetHint, fallbackHint, otherSlot)
-	}
-	if extra.slots[otherSlot].re.Load() != nil {
-		t.Fatalf("stolen slot %d was not cleared", otherSlot)
-	}
-
-	pool.put(got, returnedHint)
-	if extra.slots[otherSlot].re.Load() != nil {
-		t.Fatalf("put() parked backend back in stolen slot %d instead of migrating", otherSlot)
-	}
-	if extra.slots[returnedHint].re.Load() != backend {
-		t.Fatalf("put() did not migrate backend to caller hint slot %d", returnedHint)
-	}
-}
-
 func BenchmarkValidateDistinctPatterns(b *testing.B) {
 	b.Run("serial", func(b *testing.B) {
 		b.ReportAllocs()
@@ -1130,131 +981,19 @@ func BenchmarkValidateDistinctPatterns(b *testing.B) {
 	})
 }
 
-func TestBackendPoolDiscardsLargeSubjects(t *testing.T) {
-	hasRetainedBackend := func(p *backendPool, target any) bool {
-		if p.slot0.Load() == target {
-			return true
-		}
-		if extra := p.extra.Load(); extra != nil {
-			for i := range extra.slots {
-				if extra.slots[i].re.Load() == target {
-					return true
-				}
-			}
-		}
-		return false
-	}
-
-	boundaryStr := strings.Repeat("a", maxRetainedBackendSubjectLen)
-	largeStr := strings.Repeat("a", maxRetainedBackendSubjectLen+1)
-	boundaryRunes := []rune(boundaryStr)
-	largeRunes := []rune(largeStr)
-
-	for _, tc := range []struct {
-		name string
-		run  func(t *testing.T, re *RegExp, large bool, boundary bool)
-	}{
-		{
-			name: "TestOrError",
-			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
-				t.Helper()
-				s := "a"
-				if boundary {
-					s = boundaryStr
-				} else if large {
-					s = largeStr
-				}
-				matched, err := re.TestOrError(s)
-				if err != nil || !matched {
-					t.Fatalf("TestOrError(len=%d) = (%v, %v), want (true, nil)", len(s), matched, err)
-				}
-			},
-		},
-		{
-			name: "TestRunes",
-			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
-				t.Helper()
-				runes := []rune("a")
-				if boundary {
-					runes = boundaryRunes
-				} else if large {
-					runes = largeRunes
-				}
-				if !re.TestRunes(runes) {
-					t.Fatalf("TestRunes(len=%d) = false, want true", len(runes))
-				}
-			},
-		},
-		{
-			name: "ReplaceFirst",
-			run: func(t *testing.T, re *RegExp, large bool, boundary bool) {
-				t.Helper()
-				s := "a"
-				if boundary {
-					s = boundaryStr
-				} else if large {
-					s = largeStr
-				}
-				got, err := re.ReplaceFirst(s, "b")
-				if err != nil || got != "b" {
-					t.Fatalf("ReplaceFirst(len=%d) = (%d bytes, %v), want (\"b\", nil)", len(s), len(got), err)
-				}
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pattern, err := compilePattern(patternKey{source: `^[a-z]+$`, flags: ""})
-			if err != nil {
-				t.Fatal(err)
-			}
-			re := &RegExp{pattern: pattern}
-			initialBackend := pattern.backends.slot0.Load()
-			if initialBackend == nil {
-				t.Fatal("initial slot0 was empty")
-			}
-
-			// Normal small and exact-boundary subjects reuse the pooled backend.
-			tc.run(t, re, false, false)
-			tc.run(t, re, false, true)
-			if got := pattern.rebuildCount.Load(); got != 0 {
-				t.Fatalf("unexpected rebuild for <= maxRetainedBackendSubjectLen: %d", got)
-			}
-			if !hasRetainedBackend(&pattern.backends, initialBackend) {
-				t.Fatal("backend was not retained after exact-boundary subject")
-			}
-
-			// Subject exceeding maxRetainedBackendSubjectLen must discard the backend.
-			tc.run(t, re, true, false)
-			if hasRetainedBackend(&pattern.backends, initialBackend) {
-				t.Fatal("large-subject backend was retained in atomic pool slots")
-			}
-
-			// Subsequent small match rebuilds a fresh backend and retains it across GC.
-			tc.run(t, re, false, false)
-			if got := pattern.rebuildCount.Load(); got != 1 {
-				t.Fatalf("rebuildCount after large-then-small = %d, want 1", got)
-			}
-			if hasRetainedBackend(&pattern.backends, initialBackend) {
-				t.Fatal("discarded large-subject backend reappeared in pool")
-			}
-			runtime.GC()
-			runtime.GC()
-			tc.run(t, re, false, false)
-			if got := pattern.rebuildCount.Load(); got != 1 {
-				t.Fatalf("fresh small-subject backend was not retained across GC: rebuildCount = %d, want 1", got)
-			}
-		})
-	}
-}
-
 func TestBackendPoolLargeThenSmallHeapRetention(t *testing.T) {
 	pattern, err := compilePattern(patternKey{source: `^([a-z])+$`, flags: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Give the isolated initial backend headroom under -race so the large match
-	// succeeds cleanly (proving discard happens due to subject length, not timeout).
-	pattern.backends.slot0.Load().MatchTimeout = 10 * time.Second
+	// Give backends headroom under -race so the large match succeeds cleanly
+	// rather than timing out (proving GC reclamation, not timeout discard).
+	_ = pattern.backends.Get()
+	pattern.backends.New = func() any {
+		re := regexp2.MustCompile(pattern.rewritten, pattern.options)
+		re.MatchTimeout = 10 * time.Second
+		return re
+	}
 	re := &RegExp{pattern: pattern}
 	if !re.Test("a") {
 		t.Fatal("initial small match failed")
@@ -1271,7 +1010,7 @@ func TestBackendPoolLargeThenSmallHeapRetention(t *testing.T) {
 
 	// Scope the large subject inside a helper so it is unreachable after return.
 	// 512 KiB of repeated single-char captures grows regexp2's runner buffers to
-	// ~44 MiB; discarding the backend after the match lets GC reclaim all of it.
+	// ~44 MiB; sync.Pool lets GC reclaim all idle backends and their buffers.
 	runLarge := func() {
 		large := strings.Repeat("a", 512<<10)
 		matched, matchErr := re.TestOrError(large)
@@ -1284,14 +1023,62 @@ func TestBackendPoolLargeThenSmallHeapRetention(t *testing.T) {
 	if !re.Test("a") {
 		t.Fatal("post-large small match failed")
 	}
-	if got := pattern.rebuildCount.Load(); got != 1 {
-		t.Fatalf("rebuildCount after large-then-small = %d, want 1", got)
-	}
 
 	after := readLiveHeap()
+	runtime.KeepAlive(pattern)
+	runtime.KeepAlive(re)
 	const maxAllowedRetained = 16 << 20
 	if after > before+maxAllowedRetained {
 		t.Fatalf("live heap grew from %d to %d (+%d bytes) after large-then-small match; backend buffers appear retained",
+			before, after, after-before)
+	}
+}
+
+func TestBackendPoolShortInputLargeRepetitionHeapRetention(t *testing.T) {
+	pattern, err := compilePattern(patternKey{source: `^(?:b|(a?){524288})$`, flags: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Give backends headroom under -race so the 524,288-iteration match succeeds
+	// cleanly rather than timing out.
+	_ = pattern.backends.Get()
+	pattern.backends.New = func() any {
+		re := regexp2.MustCompile(pattern.rewritten, pattern.options)
+		re.MatchTimeout = 10 * time.Second
+		return re
+	}
+	re := &RegExp{pattern: pattern}
+	if !re.Test("b") {
+		t.Fatal("initial small match failed")
+	}
+
+	readLiveHeap := func() uint64 {
+		runtime.GC()
+		runtime.GC()
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		return ms.HeapAlloc
+	}
+	before := readLiveHeap()
+
+	// A 1-byte match against a large mandatory repetition grows regexp2's
+	// backtracking and capture buffers to ~64 MiB. Keeping the pattern alive
+	// across GC verifies that sync.Pool reclaims those buffers without relying
+	// on subject-size or pattern-shape heuristics.
+	matched, matchErr := re.TestOrError("a")
+	if matchErr != nil || !matched {
+		t.Fatalf("short-input large-repetition match = (%v, %v), want (true, nil)", matched, matchErr)
+	}
+	if !re.Test("b") {
+		t.Fatal("post-repetition small match failed")
+	}
+
+	after := readLiveHeap()
+	runtime.KeepAlive(pattern)
+	runtime.KeepAlive(re)
+	const maxAllowedRetained = 16 << 20
+	if after > before+maxAllowedRetained {
+		t.Fatalf("live heap grew from %d to %d (+%d bytes) after short-input large-repetition match; backend buffers appear retained",
 			before, after, after-before)
 	}
 }
@@ -1359,35 +1146,24 @@ func TestBackendPoolDiscardsOnTimeout(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			timedOutBackend := pattern.backends.slot0.Load()
-			if timedOutBackend == nil {
-				t.Fatal("initial slot0 was empty")
+			// Drain initial backend and provide a short-timeout backend so the
+			// trigger always times out quickly (even if -race drops sync.Pool puts).
+			_ = pattern.backends.Get()
+			pattern.backends.New = func() any {
+				b := regexp2.MustCompile(pattern.rewritten, pattern.options)
+				b.MatchTimeout = time.Nanosecond
+				return b
 			}
-			timedOutBackend.MatchTimeout = time.Nanosecond
 
 			re := &RegExp{pattern: pattern}
 			tc.trigger(t, re)
-			if pattern.backends.slot0.Load() == timedOutBackend {
-				t.Fatal("timed-out backend was returned to slot0")
-			}
-			if extra := pattern.backends.extra.Load(); extra != nil {
-				for i := range extra.slots {
-					if extra.slots[i].re.Load() == timedOutBackend {
-						t.Fatalf("timed-out backend was returned to extra slot %d", i)
-					}
-				}
+			pattern.backends.New = nil
+			if got := pattern.backends.Get(); got != nil {
+				t.Fatalf("timed-out backend %p was returned to sync.Pool", got)
 			}
 
-			// Subsequent normal match rebuilds a fresh backend with default MatchTimeout
-			// and retains it for further small matches.
+			// Subsequent normal match compiles a fresh backend with default MatchTimeout.
 			tc.checkGood(t, re)
-			if got := pattern.rebuildCount.Load(); got != 1 {
-				t.Fatalf("rebuildCount after timeout recovery = %d, want 1", got)
-			}
-			tc.checkGood(t, re)
-			if got := pattern.rebuildCount.Load(); got != 1 {
-				t.Fatalf("rebuilt backend was not retained after timeout recovery: rebuildCount = %d, want 1", got)
-			}
 		})
 	}
 }

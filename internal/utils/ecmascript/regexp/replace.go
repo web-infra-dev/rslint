@@ -10,15 +10,15 @@ import "strings"
 // Matching uses the same engine semantics as TestOrError. A timeout returns the
 // unchanged input and an error, so callers can skip a transformation safely.
 func (r *RegExp) ReplaceFirst(input, replacement string) (string, error) {
-	re, pooled, hint := r.borrow()
+	re, pooled := r.borrow()
 	if re == nil {
 		return input, nil
 	}
 	captures := r.pattern.captures
 	runes := []rune(input)
 	match, err := re.FindRunesMatch(runes)
-	if r.shouldRetainBackend(pooled, len(input), err) {
-		defer r.pattern.backends.put(re, hint)
+	if pooled && err == nil {
+		defer r.pattern.backends.Put(re)
 	}
 	if err != nil || match == nil {
 		return input, err

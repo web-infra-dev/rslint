@@ -51,7 +51,6 @@ package regexp
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,142 +79,12 @@ type RegExp struct {
 	unwrapped atomic.Pointer[regexp2.Regexp]
 }
 
-const (
-	maxRetainedBackends = 16
-	// maxRetainedBackendSubjectLen bounds the subject size for which a
-	// borrowed regexp2 backend is returned to the pool. regexp2 retains grown
-	// backtracking and capture buffers on its internal runner for the lifetime
-	// of the backend, so discarding backends after large inputs or errors lets
-	// GC reclaim those buffers.
-	maxRetainedBackendSubjectLen = 64 * 1024
-)
-
-var (
-	slotHintSeq  atomic.Uint32
-	slotHintPool sync.Pool
-	slotHints    = [maxRetainedBackends]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-)
-
-func perPSlotHint() int {
-	if hp, ok := slotHintPool.Get().(*int); ok {
-		hint := *hp
-		slotHintPool.Put(hp)
-		return hint
-	}
-	idx := int((slotHintSeq.Add(1) - 1) % maxRetainedBackends)
-	slotHintPool.Put(&slotHints[idx])
-	return idx
-}
-
-type paddedBackendSlot struct {
-	re atomic.Pointer[regexp2.Regexp]
-	// Pad to 128 bytes to avoid cross-core false sharing on both 64-byte and
-	// 128-byte cache-line architectures.
-	_ [120]byte
-}
-
-type extraBackendSlots struct {
-	slots [maxRetainedBackends]paddedBackendSlot
-}
-
-// backendPool keeps a small bounded number of compiled regexp2 backends in
-// non-GC-cleared atomic slots so Go GC cycles do not discard compiled bytecode
-// on active patterns. Single-threaded patterns stay in slot0; concurrent demand
-// lazily allocates cache-line-padded slots up to limit and overflows to sync.Pool.
-type backendPool struct {
-	slot0    atomic.Pointer[regexp2.Regexp]
-	extra    atomic.Pointer[extraBackendSlots]
-	limit    int
-	overflow sync.Pool
-}
-
-func newBackendPool() backendPool {
-	return backendPool{limit: min(max(runtime.GOMAXPROCS(0), 1), maxRetainedBackends)}
-}
-
-func (p *backendPool) get() (*regexp2.Regexp, int) {
-	extra := p.extra.Load()
-	if extra == nil {
-		if p.slot0.Load() != nil {
-			if re := p.slot0.Swap(nil); re != nil {
-				return re, -1
-			}
-		}
-		if p.limit > 1 {
-			candidate := &extraBackendSlots{}
-			if p.extra.CompareAndSwap(nil, candidate) {
-				extra = candidate
-			} else {
-				extra = p.extra.Load()
-			}
-		} else {
-			re, _ := p.overflow.Get().(*regexp2.Regexp)
-			return re, -1
-		}
-	}
-
-	hint := perPSlotHint() % p.limit
-	if extra.slots[hint].re.Load() != nil {
-		if re := extra.slots[hint].re.Swap(nil); re != nil {
-			return re, hint
-		}
-	}
-	if re, _ := p.overflow.Get().(*regexp2.Regexp); re != nil {
-		return re, hint
-	}
-	if p.slot0.Load() != nil {
-		if re := p.slot0.Swap(nil); re != nil {
-			return re, hint
-		}
-	}
-	for offset := 1; offset < p.limit; offset++ {
-		idx := (hint + offset) % p.limit
-		if extra.slots[idx].re.Load() != nil {
-			if re := extra.slots[idx].re.Swap(nil); re != nil {
-				return re, hint
-			}
-		}
-	}
-	return nil, hint
-}
-
-func (p *backendPool) put(re *regexp2.Regexp, hint int) {
-	if re == nil {
-		return
-	}
-	extra := p.extra.Load()
-	if extra == nil {
-		if p.slot0.Load() == nil && p.slot0.CompareAndSwap(nil, re) {
-			return
-		}
-		if p.limit > 1 {
-			candidate := &extraBackendSlots{}
-			if p.extra.CompareAndSwap(nil, candidate) {
-				extra = candidate
-			} else {
-				extra = p.extra.Load()
-			}
-		} else {
-			p.overflow.Put(re)
-			return
-		}
-	}
-	if hint < 0 || hint >= p.limit {
-		hint = perPSlotHint() % p.limit
-	}
-	if extra.slots[hint].re.Load() == nil && extra.slots[hint].re.CompareAndSwap(nil, re) {
-		return
-	}
-	p.overflow.Put(re)
-}
-
 type compiledPattern struct {
-	key          patternKey
-	rewritten    string
-	options      regexp2.RegexOptions
-	captures     captureLayout
-	backends     backendPool
-	rebuildCount atomic.Int64
+	key       patternKey
+	rewritten string
+	options   regexp2.RegexOptions
+	captures  captureLayout
+	backends  sync.Pool
 }
 
 type flagSet struct {
@@ -301,14 +170,8 @@ func compilePattern(key patternKey) (*compiledPattern, error) {
 		return nil, err
 	}
 	re.MatchTimeout = MatchTimeout
-	pattern := &compiledPattern{
-		key:       key,
-		rewritten: rewritten,
-		options:   options,
-		captures:  captures,
-		backends:  newBackendPool(),
-	}
-	pattern.backends.slot0.Store(re)
+	pattern := &compiledPattern{key: key, rewritten: rewritten, options: options, captures: captures}
+	pattern.backends.Put(re)
 	return pattern, nil
 }
 
@@ -393,13 +256,13 @@ func (r *RegExp) Test(s string) bool {
 // first so Go's string-to-rune conversion does not replace surrogates with
 // U+FFFD.
 func (r *RegExp) TestRunes(runes []rune) bool {
-	re, pooled, hint := r.borrow()
+	re, pooled := r.borrow()
 	if re == nil {
 		return false
 	}
 	matched, err := re.MatchRunes(runes)
-	if r.shouldRetainBackend(pooled, len(runes), err) {
-		r.pattern.backends.put(re, hint)
+	if pooled && err == nil {
+		r.pattern.backends.Put(re)
 	}
 	return err == nil && matched
 }
@@ -418,37 +281,32 @@ func (r *RegExp) TestOrTimeout(s string) bool {
 // match ran into MatchTimeout", and that has somewhere other than a match to
 // send the second answer.
 func (r *RegExp) TestOrError(s string) (bool, error) {
-	re, pooled, hint := r.borrow()
+	re, pooled := r.borrow()
 	if re == nil {
 		return false, nil
 	}
 	matched, err := re.MatchString(s)
-	if r.shouldRetainBackend(pooled, len(s), err) {
-		r.pattern.backends.put(re, hint)
+	if pooled && err == nil {
+		r.pattern.backends.Put(re)
 	}
 	return matched, err
 }
 
-func (r *RegExp) shouldRetainBackend(pooled bool, subjectLen int, err error) bool {
-	return pooled && err == nil && subjectLen <= maxRetainedBackendSubjectLen
-}
-
-func (r *RegExp) borrow() (*regexp2.Regexp, bool, int) {
+func (r *RegExp) borrow() (*regexp2.Regexp, bool) {
 	if r == nil || r.pattern == nil {
-		return nil, false, -1
+		return nil, false
 	}
 	if re := r.unwrapped.Load(); re != nil {
-		return re, false, -1
+		return re, false
 	}
-	re, hint := r.pattern.backends.get()
+	re, _ := r.pattern.backends.Get().(*regexp2.Regexp)
 	if re == nil {
 		// Compile already validated this exact rewritten pattern and options.
 		// Each backend owns its runner cache; concurrent matches never share it.
-		r.pattern.rebuildCount.Add(1)
 		re = regexp2.MustCompile(r.pattern.rewritten, r.pattern.options)
 		re.MatchTimeout = MatchTimeout
 	}
-	return re, true, hint
+	return re, true
 }
 
 // Source returns the pattern as it was written, the way `RegExp.prototype
@@ -477,13 +335,13 @@ func (r *RegExp) String() string { return "/" + r.Source() + "/" + r.Flags() }
 // The returned backend belongs exclusively to this handle. Changes such as
 // setting MatchTimeout affect subsequent operations on this handle only.
 func (r *RegExp) Unwrap() *regexp2.Regexp {
-	re, pooled, hint := r.borrow()
+	re, pooled := r.borrow()
 	if !pooled {
 		return re
 	}
 	if r.unwrapped.CompareAndSwap(nil, re) {
 		return re
 	}
-	r.pattern.backends.put(re, hint)
+	r.pattern.backends.Put(re)
 	return r.unwrapped.Load()
 }
