@@ -355,7 +355,6 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		IncludeProgramRootIdentities: format == output.FormatDefault && mode != output.ModeLint,
 		OneShot:                      !fix,
 		RightSizeCheckerPools:        true,
-		LazyModuleResolution:         !fix,
 	}
 	pathSpaces := configCatalog.PathSpaces
 	if pathSpaces != nil {

@@ -59,6 +59,7 @@ type targetedProjectExecution struct {
 	singleThreaded     bool
 	useRightSizedPools bool
 	allowPoolShrink    bool
+	memCache           *lintprogram.MemoryLimitCache
 	slots              []targetedProjectSlot
 }
 
@@ -197,7 +198,7 @@ func (execution *targetedProjectExecution) build(index int) error {
 		}
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
 		if execution.useRightSizedPools {
-			poolFactory = lintprogram.NewRightSizedCheckerPoolFactory(0, nil, execution.allowPoolShrink)
+			poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(0, nil, execution.allowPoolShrink, execution.memCache)
 		}
 		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
 			execution.singleThreaded,
@@ -447,6 +448,9 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	useRightSizedPools := request.usesRightSizedCheckerPools()
 	execution.useRightSizedPools = useRightSizedPools
 	execution.allowPoolShrink = request.OneShot
+	if useRightSizedPools {
+		execution.memCache = &lintprogram.MemoryLimitCache{}
+	}
 	hasCachedOwners := fallback != nil && fallback.hasOwners
 	if hasCachedOwners {
 		groups = fallback.groups

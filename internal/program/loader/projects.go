@@ -60,12 +60,6 @@ type ProjectBuildRequest struct {
 	// rounds right-size checkers to active targets while keeping ShrinkToAnchor
 	// gated on OneShot / !planChanges).
 	RightSizeCheckerPools bool
-	// LazyModuleResolution defers per-file direct import resolution in root
-	// Programs until first query when the caller guarantees the Session's
-	// filesystem will not be mutated or invalidated while published root
-	// Programs remain alive (for example read-only CLI/API runs over frozen IO).
-	// RootUniverse batches always enable lazy module resolution automatically.
-	LazyModuleResolution bool
 }
 
 func (r ProjectBuildRequest) usesRightSizedCheckerPools() bool {
@@ -81,7 +75,6 @@ type ProjectSet struct {
 	configOrders          []configOrders
 	programRootIdentities []string
 	targetBinding         *projectTargetBinding
-	lazyModuleResolution  bool
 	// Missing entries use ordinary owner declarations. Present entries are an
 	// ordered candidate list; an empty list explicitly leaves a target unbound.
 	targetProjects map[target.File][]int
@@ -308,6 +301,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 	if parallel {
 		s.context.enableConcurrentProgramQueries()
 	}
+	var memCache lintprogram.MemoryLimitCache
 	poolFactoryForConfig := func(parsed *tsoptions.ParsedCommandLine) func(*compiler.Program) compiler.CheckerPool {
 		if !rightSizePools {
 			return nil
@@ -316,7 +310,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		if parsed != nil {
 			rootCount = len(parsed.FileNames())
 		}
-		return lintprogram.NewFullProgramRightSizedCheckerPoolFactory(rootCount, allowShrink)
+		return lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(rootCount, allowShrink, &memCache)
 	}
 	build := func(index int) {
 		spec := plan.specs[index]
@@ -450,7 +444,6 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 	if err != nil {
 		return ProjectSet{}, err
 	}
-	set.lazyModuleResolution = request.LazyModuleResolution
 	// Discovery also has a reusable negative result when no service project
 	// owns a target. The rejected configs are still inputs to that decision.
 	if canRecordReusable && (request.Scope == AllDeclared || (len(plan.specs) == 0 && len(plan.targetProjects) != 0)) {

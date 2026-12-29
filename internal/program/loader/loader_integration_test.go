@@ -6929,6 +6929,9 @@ func TestProgramLoadsRootFileCountAndSnapshotRelease(t *testing.T) {
 }
 
 func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
 	dir := tspath.NormalizePath(t.TempDir())
 	fixtureFiles := map[string]string{
 		"legacy.js": "export const legacy = 1;\n",
@@ -6991,8 +6994,12 @@ func TestOneShotOverlappingProjectsRightSizeBoundCheckerCount(t *testing.T) {
 	if len(set.Programs()) != 2 {
 		t.Fatalf("len(set.Programs()) = %d, want 2", len(set.Programs()))
 	}
-	if got := set.Programs()[0].ConfiguredCheckerCount(); got != 4 {
-		t.Fatalf("a.json ConfiguredCheckerCount = %d, want 4 for 64 bound targets", got)
+	wantA := lintprogram.PlannedCheckerCount(false, 64, 65, nil)
+	if wantA < 2 {
+		t.Fatalf("expected multi-checker plan for 64 targets, got %d", wantA)
+	}
+	if got := set.Programs()[0].ConfiguredCheckerCount(); got != wantA {
+		t.Fatalf("a.json ConfiguredCheckerCount = %d, want %d for 64 bound targets", got, wantA)
 	}
 	if got := set.Programs()[1].ConfiguredCheckerCount(); got != 1 {
 		t.Fatalf("b.json ConfiguredCheckerCount = %d, want 1 for 2 bound fallback targets (not inflated by 64 a.json targets)", got)
@@ -7320,6 +7327,14 @@ func BenchmarkFrozenFileSystemResolve(b *testing.B) {
 }
 
 func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+	wantLarge := lintprogram.PlannedCheckerCount(false, 64, 64, nil)
+	if wantLarge < 2 {
+		t.Fatalf("expected multi-checker plan for 64-root project, got %d", wantLarge)
+	}
+
 	dir := tspath.NormalizePath(t.TempDir())
 	files := map[string]string{
 		// Tiny project (4 roots): should use 1 checker instead of 4.
@@ -7473,8 +7488,8 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 			if loads[0].CheckerCount != 1 {
 				t.Fatalf("skipLint=%v: tiny PlannedCheckerCount = %d, want 1", skipLint, loads[0].CheckerCount)
 			}
-			if loads[1].CheckerCount != 4 {
-				t.Fatalf("skipLint=%v: large PlannedCheckerCount = %d, want 4", skipLint, loads[1].CheckerCount)
+			if loads[1].CheckerCount != wantLarge {
+				t.Fatalf("skipLint=%v: large PlannedCheckerCount = %d, want %d", skipLint, loads[1].CheckerCount, wantLarge)
 			}
 			loadedProgs := make([]*lintprogram.Program, 0, 2)
 			for idx, load := range loads {
@@ -7534,12 +7549,12 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if got := buildSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
 			t.Fatalf("BuildProjects app ConfiguredCheckerCount = %d, want 1", got)
 		}
-		if got := buildSet.Programs()[1].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want 4", got)
+		if got := buildSet.Programs()[1].ConfiguredCheckerCount(); got != wantLarge {
+			t.Fatalf("BuildProjects lib ConfiguredCheckerCount = %d, want %d", got, wantLarge)
 		}
 
 		// PlanLoads: RootFileCount keeps the 65-file scheduling estimate, while
-		// CheckerCount and the actual pool stay at 1 checker for app and 4 for lib.
+		// CheckerCount and the actual pool stay at 1 checker for app and wantLarge for lib.
 		planSession := NewSession(fsys)
 		loads, err := planSession.PlanLoads(req, dir, false)
 		if err != nil || len(loads) != 2 {
@@ -7551,10 +7566,10 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if loads[0].CheckerCount != 1 {
 			t.Fatalf("PlanLoads app PlannedCheckerCount = %d, want 1", loads[0].CheckerCount)
 		}
-		if loads[1].CheckerCount != 4 {
-			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want 4", loads[1].CheckerCount)
+		if loads[1].CheckerCount != wantLarge {
+			t.Fatalf("PlanLoads lib PlannedCheckerCount = %d, want %d", loads[1].CheckerCount, wantLarge)
 		}
-		wantCheckers := []int{1, 4}
+		wantCheckers := []int{1, wantLarge}
 		for i, load := range loads {
 			res, loadErr := load.Load()
 			if loadErr != nil || len(res.Programs) != 1 {
@@ -7629,8 +7644,8 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if err != nil || len(largeBinding.Programs) != 1 {
 			t.Fatalf("large LoadCLI: len=%d err=%v", len(largeBinding.Programs), err)
 		}
-		if got := largeBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("large post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		if got := largeBinding.Programs[0].ConfiguredCheckerCount(); got != wantLarge {
+			t.Fatalf("large post-LoadCLI ConfiguredCheckerCount = %d, want %d", got, wantLarge)
 		}
 
 		// Thin-root project (1 direct root transitively importing 64 local .ts files):
@@ -7671,15 +7686,15 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 		if err != nil || thinSet.Len() != 1 {
 			t.Fatalf("thin BuildProjects: len=%d err=%v", thinSet.Len(), err)
 		}
-		if got := thinSet.Programs()[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("thin pre-LoadCLI ConfiguredCheckerCount = %d, want 4 for 65 checked implementation files", got)
+		if got := thinSet.Programs()[0].ConfiguredCheckerCount(); got != wantLarge {
+			t.Fatalf("thin pre-LoadCLI ConfiguredCheckerCount = %d, want %d for 65 checked implementation files", got, wantLarge)
 		}
 		thinBinding, err := thinSession.LoadCLI(thinSet, thinPlan, dir, false)
 		if err != nil || len(thinBinding.Programs) != 1 {
 			t.Fatalf("thin LoadCLI: len=%d err=%v", len(thinBinding.Programs), err)
 		}
-		if got := thinBinding.Programs[0].ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want 4", got)
+		if got := thinBinding.Programs[0].ConfiguredCheckerCount(); got != wantLarge {
+			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want %d", got, wantLarge)
 		}
 	})
 }

@@ -1,6 +1,9 @@
 package program
 
 import (
+	"fmt"
+	"runtime"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -73,7 +76,7 @@ func TestIsDefaultCompilerCheckerPool(t *testing.T) {
 	if !isDefaultCompilerCheckerPool(defaultProgram.GetCheckerPool()) {
 		t.Fatalf("isDefaultCompilerCheckerPool(defaultProgram.GetCheckerPool()) = false (type %T), want true", defaultProgram.GetCheckerPool())
 	}
-	reclaimable := newReclaimableCheckerPool(defaultProgram, 1, nil, true)
+	reclaimable := newReclaimableCheckerPool(defaultProgram, 1, nil, true, nil)
 	if isDefaultCompilerCheckerPool(reclaimable) {
 		t.Fatal("isDefaultCompilerCheckerPool(reclaimableCheckerPool) = true, want false")
 	}
@@ -137,5 +140,87 @@ func TestPlannedCheckerCountResourceAwareScaling(t *testing.T) {
 				t.Fatalf("plannedCheckerCount = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCheckerPoolMemoryProbeAvoidanceAndGraphWeightCaching(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+	const gib = uint64(1) << 30
+	var probes atomic.Int64
+	prevLimit := checkerPoolMemoryLimit
+	checkerPoolMemoryLimit = func() sysmem.MemoryLimit {
+		probes.Add(1)
+		return sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}
+	}
+	t.Cleanup(func() { checkerPoolMemoryLimit = prevLimit })
+
+	// Predetermined cases must not probe sysmem.EffectiveMemoryLimit at all.
+	explicitThree := 3
+	if got := PlannedCheckerCount(true, 200, 5000, nil); got != 1 {
+		t.Fatalf("single-threaded = %d, want 1", got)
+	}
+	if got := PlannedCheckerCount(false, 200, 5000, &core.CompilerOptions{Checkers: &explicitThree}); got != 3 {
+		t.Fatalf("explicit checkers = %d, want 3", got)
+	}
+	if got := PlannedCheckerCount(false, 1, 5000, nil); got != 1 {
+		t.Fatalf("single target = %d, want 1", got)
+	}
+	if got := PlannedCheckerCount(false, 16, 4000, nil); got != 1 {
+		t.Fatalf("within one grain = %d, want 1", got)
+	}
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("predetermined PlannedCheckerCount calls probed memory %d times, want 0", got)
+	}
+
+	// Build a 40-file program and verify single-target pool creation + binding
+	// never probes memory or scans graphWeight, while multi-target sizing with
+	// a shared MemoryLimitCache probes at most once and caches graphWeight.
+	const root = "/pool-probe-cache"
+	entries := make(map[string]string, 40)
+	names := make([]string, 0, 40)
+	for i := range 40 {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		entries[p] = fmt.Sprintf("export const v%d = %d;\n", i, i)
+		names = append(names, p)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := &core.CompilerOptions{Module: core.ModuleKindESNext, NoLib: core.TSTrue}
+	raw, err := hostfs.CreateProgramFromOptionsLenient(false, opts, names, host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+
+	var sharedCache MemoryLimitCache
+	singlePool := NewRightSizedCheckerPoolFactoryWithMemoryCache(1, names[:1], true, &sharedCache)(raw).(*reclaimableCheckerPool)
+	if singlePool.CheckerCount() != 1 || singlePool.hasGraphWeight {
+		t.Fatalf("single-target pool count=%d hasGraphWeight=%v, want 1/false", singlePool.CheckerCount(), singlePool.hasGraphWeight)
+	}
+	singlePool.ConfigureBoundTargets(1, names[:1])
+	if got := probes.Load(); got != 0 {
+		t.Fatalf("single-target pool probed memory %d times, want 0", got)
+	}
+
+	// Multi-target pool + second pool sharing sharedCache + repeated
+	// ConfigureBoundTargets must probe EffectiveMemoryLimit exactly once total
+	// and reuse the cached graphWeight.
+	poolA := NewRightSizedCheckerPoolFactoryWithMemoryCache(len(names), names, true, &sharedCache)(raw).(*reclaimableCheckerPool)
+	if !poolA.hasGraphWeight || poolA.graphWeight <= 0 {
+		t.Fatalf("expected poolA to cache positive graphWeight, got has=%v weight=%d", poolA.hasGraphWeight, poolA.graphWeight)
+	}
+	savedWeight := poolA.graphWeight
+	poolA.ConfigureBoundTargets(len(names), names)
+	if poolA.graphWeight != savedWeight {
+		t.Fatalf("ConfigureBoundTargets changed cached graphWeight from %d to %d", savedWeight, poolA.graphWeight)
+	}
+	poolB := NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(len(names), true, &sharedCache)(raw).(*reclaimableCheckerPool)
+	poolB.ConfigureBoundTargets(len(names), names)
+	if got := PlannedCheckerCountWithMemoryCache(false, 64, 500, nil, &sharedCache); got != 4 {
+		t.Fatalf("PlannedCheckerCountWithMemoryCache = %d, want 4", got)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("shared MemoryLimitCache across pools/planning probed memory %d times, want 1", got)
 	}
 }

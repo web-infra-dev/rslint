@@ -33,6 +33,24 @@ const (
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
+// MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once
+// across multiple checker-pool sizing decisions in the same load or build.
+type MemoryLimitCache struct {
+	once  sync.Once
+	limit sysmem.MemoryLimit
+}
+
+// Get returns the cached effective memory limit, probing at most once.
+func (c *MemoryLimitCache) Get() sysmem.MemoryLimit {
+	if c == nil {
+		return checkerPoolMemoryLimit()
+	}
+	c.once.Do(func() {
+		c.limit = checkerPoolMemoryLimit()
+	})
+	return c.limit
+}
+
 // PlannedCheckerCount returns the checker-pool size for a TypeScript Program,
 // right-sizing by active target demand, CPU budget (GOMAXPROCS), and effective
 // memory ceiling (sysmem.EffectiveMemoryLimit) so constrained containers never
@@ -45,7 +63,20 @@ func PlannedCheckerCount(
 	fileCount int,
 	options *core.CompilerOptions,
 ) int {
-	return plannedCheckerCount(
+	return PlannedCheckerCountWithMemoryCache(singleThreaded, targetCount, fileCount, options, nil)
+}
+
+// PlannedCheckerCountWithMemoryCache is like PlannedCheckerCount, reusing cache
+// so a multi-project load probes sysmem.EffectiveMemoryLimit at most once (and
+// zero times when the checker count is predetermined).
+func PlannedCheckerCountWithMemoryCache(
+	singleThreaded bool,
+	targetCount int,
+	fileCount int,
+	options *core.CompilerOptions,
+	cache *MemoryLimitCache,
+) int {
+	return plannedCheckerCountLazy(
 		singleThreaded,
 		targetCount,
 		0,
@@ -53,7 +84,29 @@ func PlannedCheckerCount(
 		0,
 		options,
 		runtime.GOMAXPROCS(0),
-		checkerPoolMemoryLimit(),
+		cache.Get,
+	)
+}
+
+// PlannedCheckerCountForResources returns the checker-pool size using the
+// caller-supplied CPU and memory ceilings without probing host globals.
+func PlannedCheckerCountForResources(
+	singleThreaded bool,
+	targetCount int,
+	fileCount int,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	memLimit sysmem.MemoryLimit,
+) int {
+	return plannedCheckerCount(
+		singleThreaded,
+		targetCount,
+		0,
+		fileCount,
+		0,
+		options,
+		gomaxprocs,
+		memLimit,
 	)
 }
 
@@ -67,6 +120,28 @@ func plannedCheckerCount(
 	gomaxprocs int,
 	memLimit sysmem.MemoryLimit,
 ) int {
+	return plannedCheckerCountLazy(
+		singleThreaded,
+		targetCount,
+		targetWeight,
+		fileCount,
+		graphWeight,
+		options,
+		gomaxprocs,
+		func() sysmem.MemoryLimit { return memLimit },
+	)
+}
+
+func plannedCheckerCountLazy(
+	singleThreaded bool,
+	targetCount int,
+	targetWeight int64,
+	fileCount int,
+	graphWeight int64,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	resolveMemLimit func() sysmem.MemoryLimit,
+) int {
 	if singleThreaded {
 		return 1
 	}
@@ -75,11 +150,13 @@ func plannedCheckerCount(
 		return max(1, min(*options.Checkers, effectiveFiles, maxExplicitCheckers))
 	}
 	cpuCap := max(1, gomaxprocs)
+	if cpuCap <= 1 || effectiveFiles <= 1 || targetCount == 1 {
+		return 1
+	}
 	effectiveGraphUnits := int64(effectiveFiles)
 	if graphWeight > 0 {
 		effectiveGraphUnits = max(effectiveGraphUnits, graphWeight/checkerSyntaxWeightPerFileUnit)
 	}
-	memCap := maxCheckersForMemory(memLimit, effectiveGraphUnits)
 	grain := checkerTargetGrain(effectiveGraphUnits)
 
 	effectiveDemand := max(1, targetCount)
@@ -88,12 +165,22 @@ func plannedCheckerCount(
 			effectiveDemand = weightedTargets
 		}
 	}
-	maxAllowed := min(defaultMaxCheckers, cpuCap, memCap, effectiveFiles)
+	maxWithoutMem := min(defaultMaxCheckers, cpuCap, effectiveFiles)
 	if targetCount > 0 {
-		maxAllowed = min(maxAllowed, targetCount)
+		maxWithoutMem = min(maxWithoutMem, targetCount)
 	}
 	wanted := (effectiveDemand + grain - 1) / grain
-	return max(1, min(wanted, maxAllowed))
+	if wanted <= 1 || maxWithoutMem <= 1 {
+		return 1
+	}
+	var memLimit sysmem.MemoryLimit
+	if resolveMemLimit != nil {
+		memLimit = resolveMemLimit()
+	} else {
+		memLimit = checkerPoolMemoryLimit()
+	}
+	memCap := maxCheckersForMemory(memLimit, effectiveGraphUnits)
+	return max(1, min(wanted, maxWithoutMem, memCap))
 }
 
 func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64) int {
@@ -140,31 +227,60 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 // When allowShrink is false (for example on multi-round --fix builds),
 // ShrinkToAnchor is a no-op while checker allocation still scales to targets.
 func NewRightSizedCheckerPoolFactory(targetCount int, targetPaths []string, allowShrink bool) func(*compiler.Program) compiler.CheckerPool {
+	return NewRightSizedCheckerPoolFactoryWithMemoryCache(targetCount, targetPaths, allowShrink, nil)
+}
+
+// NewRightSizedCheckerPoolFactoryWithMemoryCache is like
+// NewRightSizedCheckerPoolFactory, sharing memCache across programs in the same
+// load or build.
+func NewRightSizedCheckerPoolFactoryWithMemoryCache(
+	targetCount int,
+	targetPaths []string,
+	allowShrink bool,
+	memCache *MemoryLimitCache,
+) func(*compiler.Program) compiler.CheckerPool {
 	copiedPaths := slices.Clone(targetPaths)
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		transferred := copiedPaths
 		copiedPaths = nil
 		files := raw.SourceFiles()
-		graphWeight := sumFileSyntaxWeight(files)
-		targetWeight := sumDirectTargetSyntaxWeight(raw, transferred)
-		count := plannedCheckerCount(
+		opts := raw.Options()
+		gomaxprocs := runtime.GOMAXPROCS(0)
+		var graphWeight int64
+		hasGraphWeight := false
+		var targetWeight int64
+		// Skip scanning the full source graph and resolving target weights when
+		// the checker count is already predetermined (single-threaded, explicit
+		// Checkers override, GOMAXPROCS<=1, or <=1 target file).
+		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && targetCount > 1 && len(files) > 1 {
+			graphWeight = sumFileSyntaxWeight(files)
+			hasGraphWeight = true
+			targetWeight = sumDirectTargetSyntaxWeight(raw, transferred)
+		}
+		if memCache == nil {
+			memCache = &MemoryLimitCache{}
+		}
+		count := plannedCheckerCountLazy(
 			raw.SingleThreaded(),
 			targetCount,
 			targetWeight,
 			len(files),
 			graphWeight,
-			raw.Options(),
-			runtime.GOMAXPROCS(0),
-			checkerPoolMemoryLimit(),
+			opts,
+			gomaxprocs,
+			memCache.Get,
 		)
-		return newReclaimableCheckerPool(raw, count, transferred, allowShrink)
+		pool := newReclaimableCheckerPool(raw, count, transferred, allowShrink, memCache)
+		pool.graphWeight = graphWeight
+		pool.hasGraphWeight = hasGraphWeight
+		return pool
 	}
 }
 
 // NewFullProgramReclaimableCheckerPoolFactory returns a CreateCheckerPool
 // callback for one-shot full-program checking (--type-check / --type-check-only).
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
-	return NewFullProgramRightSizedCheckerPoolFactory(minDemand, true)
+	return NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(minDemand, true, nil)
 }
 
 // NewFullProgramRightSizedCheckerPoolFactory returns a CreateCheckerPool
@@ -178,47 +294,65 @@ func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.P
 // semantic, declaration) so each file only contributes load to the passes that
 // process it.
 func NewFullProgramRightSizedCheckerPoolFactory(minDemand int, allowShrink bool) func(*compiler.Program) compiler.CheckerPool {
+	return NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(minDemand, allowShrink, nil)
+}
+
+// NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache is like
+// NewFullProgramRightSizedCheckerPoolFactory, sharing memCache across programs
+// in the same load or build.
+func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
+	minDemand int,
+	allowShrink bool,
+	memCache *MemoryLimitCache,
+) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
 		if cmd := raw.CommandLine(); cmd != nil {
 			demand = max(demand, len(cmd.FileNames()))
 		}
-		emitDeclarations := false
-		if opts := raw.Options(); opts != nil {
-			emitDeclarations = opts.GetEmitDeclarations()
-		}
+		opts := raw.Options()
+		emitDeclarations := opts != nil && opts.GetEmitDeclarations()
 		files := raw.SourceFiles()
+		gomaxprocs := runtime.GOMAXPROCS(0)
 		checkedFiles := 0
 		var checkedWeight int64
 		var graphWeight int64
-		for _, sf := range files {
-			if sf == nil {
-				continue
+		hasGraphWeight := false
+		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && len(files) > 1 {
+			hasGraphWeight = true
+			for _, sf := range files {
+				if sf == nil {
+					continue
+				}
+				w := fileSyntaxWeight(sf)
+				graphWeight += w
+				if !raw.IsSourceFileDefaultLibrary(sf.PathKey()) &&
+					(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
+					checkedFiles++
+					checkedWeight += w
+				}
 			}
-			w := fileSyntaxWeight(sf)
-			graphWeight += w
-			if !raw.IsSourceFileDefaultLibrary(sf.PathKey()) &&
-				(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
-				checkedFiles++
-				checkedWeight += w
-			}
+			demand = max(demand, checkedFiles)
 		}
-		demand = max(demand, checkedFiles)
-		count := plannedCheckerCount(
+		if memCache == nil {
+			memCache = &MemoryLimitCache{}
+		}
+		count := plannedCheckerCountLazy(
 			raw.SingleThreaded(),
 			demand,
 			checkedWeight,
 			len(files),
 			graphWeight,
-			raw.Options(),
-			runtime.GOMAXPROCS(0),
-			checkerPoolMemoryLimit(),
+			opts,
+			gomaxprocs,
+			memCache.Get,
 		)
-		pool := newReclaimableCheckerPool(raw, count, nil, allowShrink)
+		pool := newReclaimableCheckerPool(raw, count, nil, allowShrink, memCache)
 		pool.fullProgram = true
 		pool.minDemand = demand
 		pool.minDemandWeight = checkedWeight
 		pool.graphWeight = graphWeight
+		pool.hasGraphWeight = hasGraphWeight
 		return pool
 	}
 }
@@ -248,17 +382,29 @@ type reclaimableCheckerPool struct {
 	minDemand       int
 	minDemandWeight int64
 	graphWeight     int64
+	hasGraphWeight  bool
+	memCache        *MemoryLimitCache
 	targetPaths     []string
 	view            atomic.Pointer[checkerPoolView]
 }
 
 var _ compiler.CheckerPool = (*reclaimableCheckerPool)(nil)
 
-func newReclaimableCheckerPool(raw *compiler.Program, count int, targetPaths []string, allowShrink bool) *reclaimableCheckerPool {
+func newReclaimableCheckerPool(
+	raw *compiler.Program,
+	count int,
+	targetPaths []string,
+	allowShrink bool,
+	memCache *MemoryLimitCache,
+) *reclaimableCheckerPool {
+	if memCache == nil {
+		memCache = &MemoryLimitCache{}
+	}
 	return &reclaimableCheckerPool{
 		program:         raw,
 		configuredCount: max(1, count),
 		allowShrink:     allowShrink,
+		memCache:        memCache,
 		targetPaths:     targetPaths,
 	}
 }
@@ -270,24 +416,34 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 		return
 	}
 	files := p.program.SourceFiles()
-	if p.graphWeight == 0 && len(files) > 0 {
-		p.graphWeight = sumFileSyntaxWeight(files)
-	}
+	opts := p.program.Options()
+	gomaxprocs := runtime.GOMAXPROCS(0)
 	demand := targetCount
-	targetWeight := sumDirectTargetSyntaxWeight(p.program, targetPaths)
 	if p.fullProgram {
 		demand = max(demand, p.minDemand)
-		targetWeight = max(targetWeight, p.minDemandWeight)
 	}
-	p.configuredCount = max(1, plannedCheckerCount(
+	var targetWeight int64
+	if !p.program.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && demand > 1 && len(files) > 1 {
+		if !p.hasGraphWeight {
+			p.graphWeight = sumFileSyntaxWeight(files)
+			p.hasGraphWeight = true
+		}
+		targetWeight = sumDirectTargetSyntaxWeight(p.program, targetPaths)
+		if p.fullProgram {
+			targetWeight = max(targetWeight, p.minDemandWeight)
+		}
+	} else if p.fullProgram {
+		targetWeight = p.minDemandWeight
+	}
+	p.configuredCount = max(1, plannedCheckerCountLazy(
 		p.program.SingleThreaded(),
 		demand,
 		targetWeight,
 		len(files),
 		p.graphWeight,
-		p.program.Options(),
-		runtime.GOMAXPROCS(0),
-		checkerPoolMemoryLimit(),
+		opts,
+		gomaxprocs,
+		p.memCache.Get,
 	))
 	p.targetPaths = slices.Clone(targetPaths)
 }

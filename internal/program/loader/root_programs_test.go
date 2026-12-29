@@ -3115,79 +3115,93 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctAncestorManifests(t *testing.T) 
 		root + "/src/pkg/lower.js":     "export const side = 'lower';\n",
 		root + "/src/pkg/b.ts":         "import '#impl';\n",
 	}
-	names := make([]string, 0, unboundRootBatchSize+1)
-	names = append(names, root+"/src/Pkg/a.ts")
-	for i := range unboundRootBatchSize - 1 {
-		// Sort between src/Pkg/a.ts and src/pkg/b.ts in a neutral directory so
-		// batch 0 owns Pkg/a.ts and batch 1 owns pkg/b.ts without either batch
-		// containing both case spellings.
-		p := fmt.Sprintf("%s/src/mid/filler_%03d.ts", root, i)
-		virtualFiles[p] = "export {};\n"
-		names = append(names, p)
-	}
-	names = append(names, root+"/src/pkg/b.ts")
-
-	targets := make([]target.File, len(names))
-	policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
-	for i, name := range names {
-		tf := target.File{
-			PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
-			ConfigDirectory: root,
-		}
-		targets[i] = tf
-		policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
-	}
-	plan := target.Plan{Files: targets}
-
 	upperPath := root + "/src/Pkg/upper.js"
 	lowerPath := root + "/src/pkg/lower.js"
 
-	for _, reverse := range []bool{false, true} {
-		name := "batch0_then_batch1"
-		if reverse {
-			name = "batch1_then_batch0"
-		}
-		t.Run(name, func(t *testing.T) {
-			baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
-			overlay := hostfs.NewOverlayVFS(baseFS, virtualFiles)
-			session := NewOverlaySession(overlay)
-			loads, err := session.PlanLoads(ProjectBuildRequest{
-				Scope:          ActiveOwners,
-				Targets:        plan,
-				Policies:       policies,
-				OneShot:        true,
-				SingleThreaded: true,
-			}, root, false)
-			if err != nil || len(loads) != 2 {
-				t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+	for _, fillerLayout := range []struct {
+		name      string
+		fillerDir string
+	}{
+		// 191 fillers inside src/Pkg alongside src/Pkg/a.ts and src/pkg/b.ts:
+		// balanced batching must isolate conflicting ancestor spellings into
+		// separate batches instead of mixing src/Pkg and src/pkg into one batch.
+		{name: "pkg_fillers", fillerDir: root + "/src/Pkg"},
+		{name: "neutral_fillers", fillerDir: root + "/src/mid"},
+	} {
+		t.Run(fillerLayout.name, func(t *testing.T) {
+			caseFiles := make(map[string]string, len(virtualFiles)+unboundRootBatchSize)
+			for k, v := range virtualFiles {
+				caseFiles[k] = v
 			}
+			names := make([]string, 0, unboundRootBatchSize+1)
+			names = append(names, root+"/src/Pkg/a.ts")
+			for i := range unboundRootBatchSize - 1 {
+				p := fmt.Sprintf("%s/filler_%03d.ts", fillerLayout.fillerDir, i)
+				caseFiles[p] = "export {};\n"
+				names = append(names, p)
+			}
+			names = append(names, root+"/src/pkg/b.ts")
 
-			order := []int{0, 1}
-			if reverse {
-				order = []int{1, 0}
-			}
-			results := make([]LoadResult, 2)
-			for _, idx := range order {
-				res, loadErr := loads[idx].Load()
-				if loadErr != nil || len(res.Programs) != 1 {
-					t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+			targets := make([]target.File, len(names))
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, len(names))
+			for i, name := range names {
+				tf := target.File{
+					PathIdentity:    rslintconfig.PathIdentity{Path: name, CanonicalPath: name},
+					ConfigDirectory: root,
 				}
-				results[idx] = res
+				targets[i] = tf
+				policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
 			}
+			plan := target.Plan{Files: targets}
 
-			checkImport := func(prog *lintprogram.Program, filePath, want string) {
-				t.Helper()
-				sf := prog.GetSourceFile(filePath)
-				if sf == nil || len(sf.Imports()) != 1 {
-					t.Fatalf("missing source file or import for %s", filePath)
+			for _, reverse := range []bool{false, true} {
+				name := "batch0_then_batch1"
+				if reverse {
+					name = "batch1_then_batch0"
 				}
-				res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
-				if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
-					t.Fatalf("%s (#impl) = %+v, want %q", filePath, res, want)
-				}
+				t.Run(name, func(t *testing.T) {
+					baseFS := bundled.WrapFS(iovfs.From(fstest.MapFS{}, tspath.CaseInsensitive))
+					overlay := hostfs.NewOverlayVFS(baseFS, caseFiles)
+					session := NewOverlaySession(overlay)
+					loads, err := session.PlanLoads(ProjectBuildRequest{
+						Scope:          ActiveOwners,
+						Targets:        plan,
+						Policies:       policies,
+						OneShot:        true,
+						SingleThreaded: true,
+					}, root, false)
+					if err != nil || len(loads) != 2 {
+						t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+					}
+
+					order := []int{0, 1}
+					if reverse {
+						order = []int{1, 0}
+					}
+					results := make([]LoadResult, 2)
+					for _, idx := range order {
+						res, loadErr := loads[idx].Load()
+						if loadErr != nil || len(res.Programs) != 1 {
+							t.Fatalf("batch %d Load: programs=%d err=%v", idx, len(res.Programs), loadErr)
+						}
+						results[idx] = res
+					}
+
+					checkImport := func(prog *lintprogram.Program, filePath, want string) {
+						t.Helper()
+						sf := prog.GetSourceFile(filePath)
+						if sf == nil || len(sf.Imports()) != 1 {
+							t.Fatalf("missing source file or import for %s", filePath)
+						}
+						res := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+						if res == nil || !res.IsResolved() || res.ResolvedFileName.AsString() != want {
+							t.Fatalf("%s (#impl) = %+v, want %q", filePath, res, want)
+						}
+					}
+					checkImport(results[0].Programs[0], root+"/src/Pkg/a.ts", upperPath)
+					checkImport(results[1].Programs[0], root+"/src/pkg/b.ts", lowerPath)
+				})
 			}
-			checkImport(results[0].Programs[0], root+"/src/Pkg/a.ts", upperPath)
-			checkImport(results[1].Programs[0], root+"/src/pkg/b.ts", lowerPath)
 		})
 	}
 }
@@ -3605,7 +3619,7 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 	})
 }
 
-func TestBalancedUnboundBatchingLazyResolutionAndRightSizedFixPools(t *testing.T) {
+func TestBalancedUnboundBatchingAndRightSizedFixPools(t *testing.T) {
 	t.Run("partitionUnboundRootBatches distributes remainders evenly", func(t *testing.T) {
 		const dir = "/balanced-batches"
 		cases := []struct {
@@ -3643,88 +3657,67 @@ func TestBalancedUnboundBatchingLazyResolutionAndRightSizedFixPools(t *testing.T
 		}
 	})
 
-	t.Run("LazyModuleResolution skips eager probes and matches import rules bit-for-bit", func(t *testing.T) {
-		const totalFiles = unboundRootBatchSize + 2
-		dir := tspath.NormalizePath(t.TempDir())
-		diskFiles := make(map[string]string, totalFiles+4)
-		diskFiles["package.json"] = `{"name":"lazy-loader","version":"1.0.0","type":"module"}`
-		diskFiles["node_modules/dep-pkg/package.json"] = `{"name":"dep-pkg","version":"1.0.0","types":"index.d.ts"}`
-		diskFiles["node_modules/dep-pkg/index.d.ts"] = "export declare const dep: number;\n"
-		paths := make([]string, 0, totalFiles)
-		for i := range totalFiles {
-			rel := fmt.Sprintf("src/m_%03d.ts", i)
-			if i == 0 || i == totalFiles-1 {
-				diskFiles[rel] = fmt.Sprintf("import { dep } from 'dep-pkg';\nimport './m_%03d';\nexport const v = dep;\n", i)
-			} else {
-				diskFiles[rel] = "import { dep } from 'dep-pkg';\nexport const v = dep;\n"
+	t.Run("disk-backed streamed root loads preserve load-time package.json resolution after post-Load manifest edit", func(t *testing.T) {
+		for _, crossFile := range []bool{false, true} {
+			name := "source_only"
+			if crossFile {
+				name = "root_universe"
 			}
-			paths = append(paths, tspath.ResolvePath(dir, rel))
-		}
-		writeProgramTestFiles(t, dir, diskFiles)
-
-		baseFS := bundled.WrapFS(osvfs.FS())
-		targets := make([]target.File, len(paths))
-		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
-		for i, p := range paths {
-			tf := testLintTarget(baseFS, dir, p)
-			targets[i] = tf
-			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
-		}
-		plan := target.Plan{Files: targets}
-		selfImportRules := []rule.ConfiguredRule{{
-			Name:                 import_no_self_import.NoSelfImportRule.Name,
-			Severity:             rule.SeverityError,
-			RequiresCrossFileAST: import_no_self_import.NoSelfImportRule.RequiresCrossFileAST,
-			Run: func(ctx rule.RuleContext) rule.RuleListeners {
-				return import_no_self_import.NoSelfImportRule.Run(ctx, nil)
-			},
-		}}
-
-		// Eager baseline via LoadCLI.
-		eagerBinding, err := NewSession(baseFS).LoadCLI(ProjectSet{}, plan, dir, true)
-		if err != nil {
-			t.Fatalf("LoadCLI eager: %v", err)
-		}
-		wantDiags := canonicalizeDiagnostics(lintProgramsWithRules(t, eagerBinding.Programs, eagerBinding.TargetsByProgram, selfImportRules, true))
-		if len(wantDiags) != 2 {
-			t.Fatalf("want 2 self-import diagnostics, got %+v", wantDiags)
-		}
-
-		// Lazy PlanLoads: Load() must not probe node_modules before any import rule queries resolution.
-		countingFS := &loaderProbeCountingFS{FS: baseFS}
-		lazyLoads, err := NewSession(countingFS).PlanLoads(ProjectBuildRequest{
-			Scope:                ActiveOwners,
-			Targets:              plan,
-			Policies:             policies,
-			OneShot:              true,
-			LazyModuleResolution: true,
-			SingleThreaded:       true,
-		}, dir, false)
-		if err != nil || len(lazyLoads) != 2 {
-			t.Fatalf("PlanLoads(lazy): loads=%d err=%v", len(lazyLoads), err)
-		}
-		var gotDiags []canonicalDiagnostic
-		for idx, load := range lazyLoads {
-			countingFS.reset()
-			res, loadErr := load.Load()
-			if loadErr != nil || len(res.Programs) != 1 {
-				t.Fatalf("lazy batch %d Load: %v", idx, loadErr)
-			}
-			for _, probed := range countingFS.snapshot() {
-				if strings.Contains(probed, "node_modules") || strings.Contains(probed, "dep-pkg") {
-					t.Fatalf("lazy batch %d Load() eagerly probed %q", idx, probed)
+			t.Run(name, func(t *testing.T) {
+				const totalFiles = unboundRootBatchSize + 2
+				dir := tspath.NormalizePath(t.TempDir())
+				diskFiles := make(map[string]string, totalFiles+5)
+				diskFiles["package.json"] = `{"name":"pinned-loader","version":"1.0.0","type":"module"}`
+				diskFiles["node_modules/dep-pkg/package.json"] = `{"name":"dep-pkg","version":"1.0.0","main":"./v1.js"}`
+				diskFiles["node_modules/dep-pkg/v1.js"] = "export const dep = 1;\n"
+				diskFiles["node_modules/dep-pkg/v2.js"] = "export const dep = 2;\n"
+				paths := make([]string, 0, totalFiles)
+				for i := range totalFiles {
+					rel := fmt.Sprintf("src/m_%03d.ts", i)
+					diskFiles[rel] = "import { dep } from 'dep-pkg';\nexport const v = dep;\n"
+					paths = append(paths, tspath.ResolvePath(dir, rel))
 				}
-			}
-			gotDiags = append(gotDiags, canonicalizeDiagnostics(lintProgramsWithRules(t, res.Programs, res.TargetsByProgram, selfImportRules, true))...)
-		}
-		slices.SortFunc(gotDiags, func(a, b canonicalDiagnostic) int {
-			if c := cmp.Compare(a.FilePath, b.FilePath); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.Pos, b.Pos)
-		})
-		if !slices.Equal(gotDiags, wantDiags) {
-			t.Fatalf("lazy PlanLoads import/no-self-import diagnostics diverged:\ngot:  %+v\nwant: %+v", gotDiags, wantDiags)
+				writeProgramTestFiles(t, dir, diskFiles)
+
+				fsys := bundled.WrapFS(osvfs.FS())
+				targets := make([]target.File, len(paths))
+				policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+				for i, p := range paths {
+					tf := testLintTarget(fsys, dir, p)
+					targets[i] = tf
+					policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: crossFile}
+				}
+				loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+					Scope:          ActiveOwners,
+					Targets:        target.Plan{Files: targets},
+					Policies:       policies,
+					OneShot:        true,
+					SingleThreaded: true,
+				}, dir, false)
+				if err != nil || len(loads) != 2 {
+					t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+				}
+				res, err := loads[0].Load()
+				if err != nil || len(res.Programs) != 1 {
+					t.Fatalf("batch 0 Load: %v", err)
+				}
+				// Mutate dep-pkg/package.json on disk AFTER Load() returned; the
+				// published Program must keep its load-time v1.js resolution.
+				manifestPath := filepath.Join(filepath.FromSlash(dir), "node_modules", "dep-pkg", "package.json")
+				if err := os.WriteFile(manifestPath, []byte(`{"name":"dep-pkg","version":"1.0.0","main":"./v2.js"}`), 0o600); err != nil {
+					t.Fatalf("mutate dep-pkg/package.json: %v", err)
+				}
+				prog := res.Programs[0]
+				sf := prog.GetSourceFile(paths[0])
+				if sf == nil || len(sf.Imports()) != 1 {
+					t.Fatalf("missing source file or import for %s", paths[0])
+				}
+				resolved := prog.GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
+				want := fsys.Realpath(tspath.RootedPathFromAbsolute(tspath.ResolvePath(dir, "node_modules/dep-pkg/v1.js"))).AsString()
+				if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != want {
+					t.Fatalf("post-Load resolution = %+v, want load-time %q", resolved, want)
+				}
+			})
 		}
 	})
 
@@ -3831,12 +3824,16 @@ func TestBalancedUnboundBatchingLazyResolutionAndRightSizedFixPools(t *testing.T
 			t.Fatalf("BuildProjects(64 targets): len=%d err=%v", allSet.Len(), err)
 		}
 		prog := allSet.Programs()[0]
-		if got := prog.ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want 4", got)
+		wantAll := lintprogram.PlannedCheckerCount(false, len(paths), len(paths), nil)
+		if wantAll < 2 {
+			t.Fatalf("expected multi-checker plan for %d targets, got %d", len(paths), wantAll)
+		}
+		if got := prog.ConfiguredCheckerCount(); got != wantAll {
+			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want %d", got, wantAll)
 		}
 		prog.ShrinkCheckersAfterNative(prog.GetSourceFile(paths[0]))
-		if got := prog.ConfiguredCheckerCount(); got != 4 {
-			t.Fatalf("post-shrink non-OneShot ConfiguredCheckerCount = %d, want 4", got)
+		if got := prog.ConfiguredCheckerCount(); got != wantAll {
+			t.Fatalf("post-shrink non-OneShot ConfiguredCheckerCount = %d, want %d", got, wantAll)
 		}
 	})
 }

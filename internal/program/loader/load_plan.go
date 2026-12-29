@@ -213,6 +213,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	}
 	cacheBatchSnapshots := !request.OneShot || projectCount > 0
 	var specIndexByConfigPath map[tspath.PathKey]int
+	var memCache lintprogram.MemoryLimitCache
 	for _, owner := range order {
 		files := filesByProject[owner]
 		if owner < 0 {
@@ -301,7 +302,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								cwd,
 								request.SingleThreaded,
 								cacheBatchSnapshots,
-								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
 							return binding, err
@@ -328,7 +328,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
 					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
-						err = s.appendRootProgramsWithLazy(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded, request.LazyModuleResolution)
+						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}
@@ -373,15 +373,16 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				// project roots do not inflate the pool's minimum demand; the
 				// factory counts actual checked files in raw.SourceFiles().
 				demand = max(demand, directRoots)
-				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactory(demand, request.OneShot)
+				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(demand, request.OneShot, &memCache)
 			} else {
-				poolFactory = lintprogram.NewRightSizedCheckerPoolFactory(demand, reclaimableTargetPaths(files), request.OneShot)
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactoryWithMemoryCache(demand, reclaimableTargetPaths(files), request.OneShot, &memCache)
 			}
-			plannedCheckers = lintprogram.PlannedCheckerCount(
+			plannedCheckers = lintprogram.PlannedCheckerCountWithMemoryCache(
 				request.SingleThreaded,
 				demand,
 				rootFileCount,
 				parsed.CompilerOptions(),
+				&memCache,
 			)
 		}
 		var released atomic.Bool
@@ -743,21 +744,131 @@ func partitionUnboundRootBatches(
 	sort.Slice(sorted, func(left, right int) bool {
 		return sorted[left].Path < sorted[right].Path
 	})
-	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
-	baseSize := len(sorted) / batchCount
-	remainder := len(sorted) % batchCount
-	batches := make([][]target.File, 0, batchCount)
-	start := 0
-	for i := range batchCount {
-		size := baseSize
-		if i < remainder {
-			size++
+	// Isolate roots with distinct exact-case spellings of any shared
+	// case-folded ancestor directory before balanced batching so a single batch
+	// resolver's case-folded package.json cache never merges conflicting overlay
+	// manifests. Normal repos with no ancestor-case collisions take the single
+	// balanced-split fast path unchanged.
+	collisionFreeGroups := splitCaseCollidingAncestorGroups(sorted, cwd, cs)
+	batches := make([][]target.File, 0, len(collisionFreeGroups))
+	for _, group := range collisionFreeGroups {
+		batchCount := (len(group) + unboundRootBatchSize - 1) / unboundRootBatchSize
+		baseSize := len(group) / batchCount
+		remainder := len(group) % batchCount
+		start := 0
+		for i := range batchCount {
+			size := baseSize
+			if i < remainder {
+				size++
+			}
+			end := start + size
+			batches = append(batches, group[start:end:end])
+			start = end
 		}
-		end := start + size
-		batches = append(batches, sorted[start:end:end])
-		start = end
 	}
 	return batches, sorted
+}
+
+func splitCaseCollidingAncestorGroups(
+	sorted []target.File,
+	cwd string,
+	cs tspath.CaseSensitivity,
+) [][]target.File {
+	if cs.IsCaseSensitive() || len(sorted) < 2 {
+		return [][]target.File{sorted}
+	}
+	var cwdDir tspath.RootedDirectoryPath
+	if rootedCwd, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
+		cwdDir = tspath.RootedDirectoryPathFromPath(rootedCwd)
+	}
+	normalizePath := func(path string) string {
+		if cwdDir != "" {
+			return tspath.GetNormalizedAbsolutePath(path, cwdDir)
+		}
+		return tspath.ResolvePath(cwd, path)
+	}
+	seen := make(map[tspath.PathKey]string)
+	var collidingKeys map[tspath.PathKey]struct{}
+	for _, file := range sorted {
+		dir := tspath.GetDirectoryPath(normalizePath(file.Path))
+		for dir != "" {
+			key := hostfs.PathKey(dir, cwd, cs)
+			if prev, exists := seen[key]; exists {
+				if prev != dir {
+					if collidingKeys == nil {
+						collidingKeys = make(map[tspath.PathKey]struct{})
+					}
+					collidingKeys[key] = struct{}{}
+				} else {
+					break
+				}
+			} else {
+				seen[key] = dir
+			}
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == "" || parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if len(collidingKeys) == 0 {
+		return [][]target.File{sorted}
+	}
+	type ancestorConstraint struct {
+		key      tspath.PathKey
+		spelling string
+	}
+	type spellingGroup struct {
+		files     []target.File
+		spellings map[tspath.PathKey]string
+	}
+	var result []spellingGroup
+	var constraints []ancestorConstraint
+	for _, file := range sorted {
+		constraints = constraints[:0]
+		dir := tspath.GetDirectoryPath(normalizePath(file.Path))
+		for dir != "" {
+			key := hostfs.PathKey(dir, cwd, cs)
+			if _, collides := collidingKeys[key]; collides {
+				constraints = append(constraints, ancestorConstraint{key: key, spelling: dir})
+			}
+			parent := tspath.GetDirectoryPath(dir)
+			if parent == "" || parent == dir {
+				break
+			}
+			dir = parent
+		}
+		groupIndex := -1
+		for i := range result {
+			compatible := true
+			for _, c := range constraints {
+				if existing, ok := result[i].spellings[c.key]; ok && existing != c.spelling {
+					compatible = false
+					break
+				}
+			}
+			if compatible {
+				groupIndex = i
+				break
+			}
+		}
+		if groupIndex < 0 {
+			groupIndex = len(result)
+			result = append(result, spellingGroup{
+				spellings: make(map[tspath.PathKey]string, len(constraints)),
+			})
+		}
+		result[groupIndex].files = append(result[groupIndex].files, file)
+		for _, c := range constraints {
+			result[groupIndex].spellings[c.key] = c.spelling
+		}
+	}
+	groups := make([][]target.File, len(result))
+	for i := range result {
+		groups[i] = result[i].files
+	}
+	return groups
 }
 
 func buildKnownRootPaths(sorted []target.File, cwd string, cs tspath.CaseSensitivity) map[tspath.PathKey]string {
