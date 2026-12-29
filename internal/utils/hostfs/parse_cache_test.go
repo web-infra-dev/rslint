@@ -1622,3 +1622,91 @@ func TestParseCacheRetainOnlyKeepingBundled(t *testing.T) {
 		t.Fatal("RetainOnly(nil) unexpectedly kept bundled lib AST")
 	}
 }
+
+func TestParseCacheEvictSourceSnapshotsAndReadOnlyHost(t *testing.T) {
+	t.Setenv("RSLINT_DISABLE_PARSE_CACHE", "")
+
+	const (
+		fileA = "/virtual/evict-a.ts"
+		fileB = "/virtual/evict-b.ts"
+		fileC = "/virtual/evict-c.ts"
+	)
+	baseFS := newMemoryReadFS(map[string]string{
+		fileA: "export const a = 1;\n",
+		fileB: "export const b = 1;\n",
+		fileC: "export const c = 1;\n",
+	})
+	cache := NewParseCache()
+	reader := cache.SnapshotReader(baseFS)
+	if got, ok := reader(fileA); !ok || got != "export const a = 1;\n" {
+		t.Fatalf("initial read a = (%q, %v)", got, ok)
+	}
+	if got, ok := reader(fileB); !ok || got != "export const b = 1;\n" {
+		t.Fatalf("initial read b = (%q, %v)", got, ok)
+	}
+
+	// Read-only snapshot host reuses cached entries (a, b) with zero extra reads
+	// while reading uncached fileC directly without populating cache.
+	readOnlyHost := WithReadOnlySourceSnapshots(CreateCompilerHost("/virtual", baseFS), cache)
+	type textReader interface {
+		ReadSourceText(path tspath.RootedFilePath) (string, bool)
+	}
+	roReader := readOnlyHost.(textReader)
+	baseFS.set(fileA, "export const a = 2;\n")
+	baseFS.set(fileB, "export const b = 2;\n")
+	baseFS.set(fileC, "export const c = 2;\n")
+
+	if got, ok := roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(fileA)); !ok || got != "export const a = 1;\n" {
+		t.Fatalf("read-only host missed cached snapshot a: (%q, %v)", got, ok)
+	}
+	if got, ok := roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(fileC)); !ok || got != "export const c = 2;\n" {
+		t.Fatalf("read-only host read c = (%q, %v), want v2", got, ok)
+	}
+	baseFS.set(fileC, "export const c = 3;\n")
+	sfC := readOnlyHost.GetSourceFile(testParseOpts(fileC, ast.ExternalModuleIndicatorOptions{}))
+	if sfC == nil || sfC.Text() != "export const c = 3;\n" {
+		t.Fatalf("read-only host unexpectedly populated cache for c: got %v", sfC)
+	}
+
+	// Evicting only fileA causes fileA to observe v2 while fileB stays pinned at v1.
+	cache.EvictSourceSnapshots([]string{fileA}, true)
+	if got, ok := reader(fileA); !ok || got != "export const a = 2;\n" {
+		t.Fatalf("post-evict read a = (%q, %v), want v2", got, ok)
+	}
+	if got, ok := reader(fileB); !ok || got != "export const b = 1;\n" {
+		t.Fatalf("non-evicted read b = (%q, %v), want v1", got, ok)
+	}
+
+	// OverlaySources with includeBase=false leaves parent base snapshot intact,
+	// whereas includeBase=true evicts non-overlaid keys from the base generation.
+	overlay := NewTypedOverlayVFS(baseFS, map[string]string{
+		fileA: "export const a = 99;\n",
+	})
+	overlayView := cache.OverlaySources(overlay)
+	overlayView.EvictSourceSnapshots([]string{fileB}, false)
+	if got, ok := reader(fileB); !ok || got != "export const b = 1;\n" {
+		t.Fatalf("includeBase=false unexpectedly evicted parent base b: (%q, %v)", got, ok)
+	}
+	overlayView.EvictSourceSnapshots([]string{fileB}, true)
+	if got, ok := reader(fileB); !ok || got != "export const b = 2;\n" {
+		t.Fatalf("includeBase=true did not evict owned base b: (%q, %v)", got, ok)
+	}
+
+	// Concurrent reads and evictions stay race-free under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 50 {
+				_, _ = reader(fileA)
+				_, _ = roReader.ReadSourceText(tspath.RootedFilePathFromAbsolute(fileA))
+				_ = readOnlyHost.GetSourceFile(testParseOpts(fileA, ast.ExternalModuleIndicatorOptions{}))
+			}
+		})
+	}
+	wg.Go(func() {
+		for range 50 {
+			cache.EvictSourceSnapshots([]string{fileA}, true)
+		}
+	})
+	wg.Wait()
+}

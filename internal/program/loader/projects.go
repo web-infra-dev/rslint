@@ -16,6 +16,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
+const (
+	// maxConcurrentProjectProgramBuilds caps outer concurrent compiler.NewProgram
+	// fan-out so nested parse/bind work groups do not cause O(GOMAXPROCS^2)
+	// goroutine contention and peak AST heap spikes on high-core machines.
+	maxConcurrentProjectProgramBuilds = 4
+)
+
 type configOrders map[string]int
 
 // ProjectScope preserves the validation and checking ranges of CLI/API callers.
@@ -60,6 +67,13 @@ type ProjectBuildRequest struct {
 	// rounds right-size checkers to active targets while keeping ShrinkToAnchor
 	// gated on OneShot / !planChanges).
 	RightSizeCheckerPools bool
+	// LazyModuleResolution defers per-file direct import and string-literal
+	// module-augmentation resolution in source-only root Programs until first
+	// query. Callers must only enable this when the supplied filesystem view is
+	// immutable for the lifetime of the published Programs (matching
+	// lintprogram.RootOptions.LazyModuleResolution). Leave false (the default)
+	// to freeze module resolutions eagerly during Load().
+	LazyModuleResolution bool
 }
 
 func (r ProjectBuildRequest) usesRightSizedCheckerPools() bool {
@@ -296,12 +310,15 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
 	}
 	errs := make([]error, len(plan.specs))
-	workerCount := min(runtime.GOMAXPROCS(0), len(plan.specs))
+	workerCount := min(runtime.GOMAXPROCS(0), maxConcurrentProjectProgramBuilds, len(plan.specs))
 	parallel := !singleThreaded && workerCount > 1
 	if parallel {
 		s.context.enableConcurrentProgramQueries()
 	}
 	var memCache lintprogram.MemoryLimitCache
+	if !singleThreaded && len(plan.specs) > 1 {
+		memCache.SetConcurrentPrograms(len(plan.specs))
+	}
 	poolFactoryForConfig := func(parsed *tsoptions.ParsedCommandLine) func(*compiler.Program) compiler.CheckerPool {
 		if !rightSizePools {
 			return nil

@@ -794,9 +794,14 @@ func runLintRulesInProgramWithAutofix(
 		}
 		shards = append(shards, lintShard{checker: chk, files: tasks})
 	}
+	clear(checkerGroups)
 	opts.reservation.ready(len(shards))
 	wg := newLintWorkGroup(opts.SingleThreaded)
-	for _, shard := range shards {
+	for i := range shards {
+		shard := shards[i]
+		hasChecker := shard.checker != nil
+		shard.checker = nil
+		shards[i] = lintShard{}
 		wg.Queue(func() {
 			defer opts.reservation.done()
 			registeredListeners := newListenerRegistry()
@@ -832,11 +837,16 @@ func runLintRulesInProgramWithAutofix(
 				shardConsumer = shardBuf.consumer(consumer.Demand)
 				defer shardBuf.flush()
 			}
-			chk := shard.checker
-			if chk != nil {
+			var chk *checker.Checker
+			if hasChecker {
+				shardFile := filesToLint[shard.files[0]].file
 				var done func()
-				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, filesToLint[shard.files[0]].file)
-				defer done()
+				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
+				defer func() {
+					chk = nil
+					done()
+					sourceProgram.ReclaimNativeShardChecker(shardFile)
+				}()
 			}
 			for _, fileIndex := range shard.files {
 				lintFile(fileIndex, chk, registeredListeners, shardConsumer)

@@ -370,6 +370,33 @@ func (c *ParseCache) retainLiveSet(live map[*ast.SourceFile]struct{}, keepBundle
 	})
 }
 
+// EvictSourceSnapshots removes exact normalized file names from the current
+// source snapshot generation so one-shot multi-project loads can release
+// completed projects' raw source text for GC before the final load finishes.
+// When includeBase is true and the current generation delegates unchanged
+// files to an owned base generation, non-overlaid keys are evicted from the
+// base generation as well; callers sharing a parent Session's base generation
+// pass includeBase=false. Any subsequent lookup for an evicted file re-reads
+// cleanly from the underlying filesystem.
+func (c *ParseCache) EvictSourceSnapshots(fileNames []string, includeBase bool) {
+	if c == nil || len(fileNames) == 0 {
+		return
+	}
+	generation := c.currentSourceGeneration()
+	for _, fileName := range fileNames {
+		if fileName == "" {
+			continue
+		}
+		if generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
+			if includeBase {
+				generation.base.entries.Delete(fileName)
+			}
+			continue
+		}
+		generation.entries.Delete(fileName)
+	}
+}
+
 // InvalidateSourceSnapshots atomically installs an empty source generation.
 // Lookups that already captured the previous generation may finish against it;
 // subsequent lookups use the new generation. The AST cache is intentionally
@@ -433,8 +460,9 @@ func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
 // GetResolvedProjectReference) are delegated through interface embedding.
 type cachingCompilerHost struct {
 	compiler.CompilerHost
-	asts    *ParseCache
-	sources *ParseCache
+	asts            *ParseCache
+	sources         *ParseCache
+	readOnlySources bool
 }
 
 func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
@@ -447,6 +475,12 @@ func (h *cachingCompilerHost) GetCurrentDirectory() tspath.RootedDirectoryPath {
 func (h *cachingCompilerHost) ReadSourceText(path tspath.RootedFilePath) (string, bool) {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration()
+		if h.readOnlySources {
+			if snapshot, ok := h.sources.loadSourceSnapshot(generation, path); ok {
+				return snapshot.text, true
+			}
+			return h.FS().ReadFile(path)
+		}
 		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, path)
 		return snapshot.text, ok
 	}
@@ -486,6 +520,17 @@ func WithASTCache(host compiler.CompilerHost, cache *ParseCache) compiler.Compil
 // retaining parsed standalone ASTs in the Program-owned cache.
 func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {
 	return WithCompilerCaches(host, nil, cache)
+}
+
+// WithReadOnlySourceSnapshots reuses already-cached immutable source bytes
+// from cache without populating new entries into cache on miss, keeping
+// disjoint one-shot batches from pinning raw source text for the entire run
+// while still sharing snapshots for files already loaded by another unit.
+func WithReadOnlySourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {
+	if cache == nil || !cache.bindSourceSnapshotFS(host.FS()) {
+		return host
+	}
+	return &cachingCompilerHost{CompilerHost: host, sources: cache, readOnlySources: true}
 }
 
 // ReadSourceText lets construction preflight share the same immutable bytes
@@ -530,14 +575,23 @@ func (c *ParseCache) OverlaySources(overlay *OverlayVFS) *ParseCache {
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.sources != nil {
 		generation := h.sources.currentSourceGeneration() // I7: capture exactly one generation
-		snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
-		if !ok {
-			return nil // I1: failed reads are never published
+		if h.readOnlySources {
+			if snapshot, ok := h.sources.loadSourceSnapshot(generation, opts.FileName); ok {
+				if h.asts != nil {
+					return h.asts.acquireSnapshot(opts, snapshot)
+				}
+				return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
+			}
+		} else {
+			snapshot, ok := h.sources.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
+			if !ok {
+				return nil // I1: failed reads are never published
+			}
+			if h.asts != nil {
+				return h.asts.acquireSnapshot(opts, snapshot)
+			}
+			return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 		}
-		if h.asts != nil {
-			return h.asts.acquireSnapshot(opts, snapshot)
-		}
-		return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 	}
 
 	text, ok := h.FS().ReadFile(opts.FileName)
@@ -548,6 +602,22 @@ func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *as
 		return h.asts.acquire(opts, text)
 	}
 	return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+}
+
+func (c *ParseCache) loadSourceSnapshot(
+	generation *sourceSnapshotGeneration,
+	path tspath.RootedFilePath,
+) (sourceSnapshot, bool) {
+	fileName := path.AsString()
+	if generation.base != nil && !generation.overlay.HasVirtualFile(fileName) {
+		generation = generation.base
+	}
+	if value, ok := generation.entries.Load(fileName); ok {
+		if snapshot, ok := value.(sourceSnapshot); ok {
+			return snapshot, true
+		}
+	}
+	return sourceSnapshot{}, false
 }
 
 func (c *ParseCache) acquireSourceSnapshot(

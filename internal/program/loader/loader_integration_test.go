@@ -2325,7 +2325,7 @@ func TestBuildProjectsDeduplicatesSharedTsconfigAndRetainsOwners(t *testing.T) {
 func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	rootDir := t.TempDir()
 	const (
-		testGOMAXPROCS = 9 // Deliberately exceeds the former fixed worker limit.
+		testGOMAXPROCS = 9 // Exceeds maxConcurrentProjectProgramBuilds so the cap is exercised.
 		configCount    = testGOMAXPROCS + 3
 	)
 	previousGOMAXPROCS := runtime.GOMAXPROCS(testGOMAXPROCS)
@@ -2345,7 +2345,7 @@ func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	files["shared.ts"] = "export const shared = true;\n"
 	writeProgramTestFiles(t, rootDir, files)
 
-	expectedConcurrency := testGOMAXPROCS
+	expectedConcurrency := min(testGOMAXPROCS, maxConcurrentProjectProgramBuilds)
 	fsys := &blockingProgramConfigFS{
 		FS:         bundled.WrapFS(osvfs.FS()),
 		paths:      configPaths,
@@ -7701,4 +7701,164 @@ func TestAllDeclaredOneShotReclaimableCheckerPoolSizingAndDiagnosticParity(t *te
 			t.Fatalf("thin post-LoadCLI ConfiguredCheckerCount = %d, want %d", got, wantThin)
 		}
 	})
+}
+
+func TestPlanLoadsOneShotEvictsSingleOwnerSnapshotsAndPreservesShared(t *testing.T) {
+	dir := tspath.NormalizePath(t.TempDir())
+	const (
+		onlyAOriginal        = "export const onlyA = 1;\n"
+		onlyAEdited          = "export const onlyA = 2;\n"
+		sharedHelperOriginal = "export const helperVal = 10;\n"
+		sharedHelperEdited   = "export const helperVal = 20;\n"
+		onlyBOriginal        = "import { helperVal } from \"../common/helper\";\nexport const onlyB = helperVal;\n"
+		sharedOriginal       = "export const sharedVal = 1;\n"
+		sharedEdited         = "export const sharedVal = 2;\n"
+		refOriginal          = "export const refVal = 1;\n"
+		refEdited            = "export const refVal = 2;\n"
+		unboundOrig          = "export const unbound = 1;\n"
+		unboundEdited        = "export const unbound = 2;\n"
+	)
+	const unboundCount = unboundRootBatchSize + 2
+	diskFiles := map[string]string{
+		"a/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["only_a.ts","../shared.ts"]}`,
+		"a/only_a.ts":       `import { helperVal } from "../common/helper";` + "\n" + onlyAOriginal + "export const useHelper = helperVal;\n",
+		"common/helper.ts":  sharedHelperOriginal,
+		"b/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["only_b.ts","../shared.ts"]}`,
+		"b/only_b.ts":       onlyBOriginal,
+		"shared.ts":         sharedOriginal,
+		"ref/tsconfig.json": `{"compilerOptions":{"composite":true,"noLib":true},"files":["r.ts"]}`,
+		"ref/r.ts":          refOriginal,
+		"c/tsconfig.json":   `{"compilerOptions":{"noLib":true},"files":["c.ts"],"references":[{"path":"../ref"}]}`,
+		"c/c.ts":            `import { refVal } from "../ref/r"; export const c = refVal;`,
+	}
+	for i := range unboundCount {
+		diskFiles[fmt.Sprintf("unbound/u_%03d.ts", i)] = unboundOrig
+	}
+	writeProgramTestFiles(t, dir, diskFiles)
+
+	fsys := bundled.WrapFS(osvfs.FS())
+	onlyAPath := tspath.ResolvePath(dir, "a/only_a.ts")
+	sharedHelperPath := tspath.ResolvePath(dir, "common/helper.ts")
+	onlyBPath := tspath.ResolvePath(dir, "b/only_b.ts")
+	sharedPath := tspath.ResolvePath(dir, "shared.ts")
+	refPath := tspath.ResolvePath(dir, "ref/r.ts")
+	cPath := tspath.ResolvePath(dir, "c/c.ts")
+
+	declA := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"a/tsconfig.json"}}
+	declB := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"b/tsconfig.json"}}
+
+	targets := []target.File{
+		testLintTarget(fsys, dir, onlyAPath),
+		testLintTarget(fsys, dir, onlyBPath),
+		testLintTarget(fsys, dir, refPath),
+		testLintTarget(fsys, dir, cPath),
+	}
+	policies := map[target.File]rslintconfig.ProjectPolicy{
+		targets[0]: {ExplicitProject: declA},
+		targets[1]: {ExplicitProject: declB},
+		targets[2]: {ServiceRootDirectory: dir},
+		targets[3]: {ServiceRootDirectory: dir},
+	}
+	unboundPaths := make([]string, unboundCount)
+	for i := range unboundCount {
+		p := tspath.ResolvePath(dir, fmt.Sprintf("unbound/u_%03d.ts", i))
+		unboundPaths[i] = p
+		tf := testLintTarget(fsys, dir, p)
+		targets = append(targets, tf)
+		policies[tf] = rslintconfig.ProjectPolicy{}
+	}
+
+	session := NewSession(fsys)
+	loads, err := session.PlanLoads(ProjectBuildRequest{
+		Scope:          ActiveOwners,
+		Targets:        target.Plan{Files: targets},
+		Policies:       policies,
+		OneShot:        true,
+		SingleThreaded: true,
+	}, dir, false)
+	if err != nil || len(loads) != 6 {
+		t.Fatalf("PlanLoads: loads=%d (want 6: 4 projects + 2 unbound batches), err=%v", len(loads), err)
+	}
+
+	// 1. Load project A: single-owner root a/only_a.ts is evicted immediately
+	// from g.sources, while shared.ts (shared root) and common/helper.ts
+	// (undeclared transitive import shared with project B) stay pinned.
+	resA, err := loads[0].Load()
+	if err != nil || len(resA.Programs) != 1 {
+		t.Fatalf("load A: %v", err)
+	}
+	if err := os.WriteFile(filepath.FromSlash(onlyAPath), []byte(onlyAEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.FromSlash(sharedHelperPath), []byte(sharedHelperEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.FromSlash(sharedPath), []byte(sharedEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := session.ReadSnapshotFile(onlyAPath); !ok || got != onlyAEdited {
+		t.Fatalf("single-owner a/only_a.ts was not evicted after load A: got %q, want %q", got, onlyAEdited)
+	}
+	if got, ok := session.ReadSnapshotFile(sharedHelperPath); !ok || got != sharedHelperOriginal {
+		t.Fatalf("shared transitive common/helper.ts was prematurely evicted before load B: got %q, want %q", got, sharedHelperOriginal)
+	}
+	if got, ok := session.ReadSnapshotFile(sharedPath); !ok || got != sharedOriginal {
+		t.Fatalf("shared.ts was prematurely evicted before load B: got %q, want %q", got, sharedOriginal)
+	}
+
+	// 2. Load project B: observes frozen sharedOriginal and sharedHelperOriginal,
+	// then evicts shared.ts once its final owner finishes.
+	resB, err := loads[1].Load()
+	if err != nil || len(resB.Programs) != 1 {
+		t.Fatalf("load B: %v", err)
+	}
+	if sf := resB.Programs[0].GetSourceFile(sharedPath); sf == nil || sf.Text() != sharedOriginal {
+		t.Fatalf("load B did not observe frozen shared.ts snapshot: %v", sf)
+	}
+	if sf := resB.Programs[0].GetSourceFile(sharedHelperPath); sf == nil || sf.Text() != sharedHelperOriginal {
+		t.Fatalf("load B did not observe frozen common/helper.ts snapshot: %v", sf)
+	}
+	if got, ok := session.ReadSnapshotFile(sharedPath); !ok || got != sharedEdited {
+		t.Fatalf("shared.ts was not evicted after final owner load B: got %q, want %q", got, sharedEdited)
+	}
+
+	// 3. Load referenced project ref BEFORE project C: ref/r.ts stays pinned
+	// until referencing project C finishes loading, then is evicted.
+	resRef, err := loads[2].Load()
+	if err != nil || len(resRef.Programs) != 1 {
+		t.Fatalf("load ref: %v", err)
+	}
+	if err := os.WriteFile(filepath.FromSlash(refPath), []byte(refEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := session.ReadSnapshotFile(refPath); !ok || got != refOriginal {
+		t.Fatalf("referenced ref/r.ts was prematurely evicted before referencing load C: got %q, want %q", got, refOriginal)
+	}
+	resC, err := loads[3].Load()
+	if err != nil || len(resC.Programs) != 1 {
+		t.Fatalf("load C: %v", err)
+	}
+	if sf := resC.Programs[0].GetSourceFile(refPath); sf == nil || sf.Text() != refOriginal {
+		t.Fatalf("load C did not observe frozen ref/r.ts snapshot: %v", sf)
+	}
+	if got, ok := session.ReadSnapshotFile(refPath); !ok || got != refEdited {
+		t.Fatalf("referenced ref/r.ts was not evicted after referencing load C completed: got %q, want %q", got, refEdited)
+	}
+
+	// 4. Disjoint unbound batch in a mixed OneShot plan uses read-only snapshot
+	// access and does NOT populate g.sources with raw unbound file text.
+	resU0, err := loads[4].Load()
+	if err != nil || len(resU0.Programs) != 1 {
+		t.Fatalf("load unbound 0: %v", err)
+	}
+	firstUnbound := resU0.Programs[0].SourceFiles()[0].FileName().AsString()
+	if err := os.WriteFile(filepath.FromSlash(firstUnbound), []byte(unboundEdited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := session.ReadSnapshotFile(firstUnbound); !ok || got != unboundEdited {
+		t.Fatalf("mixed OneShot unbound batch unexpectedly pinned %q in g.sources: got %q, want %q", firstUnbound, got, unboundEdited)
+	}
+	if _, err := loads[5].Load(); err != nil {
+		t.Fatalf("load unbound 1: %v", err)
+	}
 }

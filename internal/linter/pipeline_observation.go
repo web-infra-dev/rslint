@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -165,7 +166,7 @@ func prepareObservation(
 				continue
 			}
 			hasLoadedPrograms = true
-			files := prog.FirstPartySourceFiles()
+			files := prog.NonDefaultLibrarySourceFiles()
 			if seenASTs == nil {
 				loadedASTs = files
 				break
@@ -178,6 +179,34 @@ func prepareObservation(
 			}
 		}
 		loadedWeightFiles = len(loadedASTs)
+	}
+	// On pure-native one-shot observations with no typed plugins, no fix
+	// planning, and no borrowed owner lease, allow reclaimable checker pools
+	// to release each completed checker shard immediately once its final file
+	// finishes linting. Any type-check pass on the same Program runs before
+	// native lint, and duplicate Program pointers in the same generation stay
+	// un-reclaimed until close so sibling tasks never contend.
+	if !planChanges && !lease.hasOwnerRelease() && !pluginWork.usesTypeCheckers() &&
+		autofixCache == nil && policy.Plugin != pluginProgressiveAfterNative {
+		switch len(generation.Native.Programs) {
+		case 0:
+		case 1:
+			if prog := generation.Native.Programs[0]; prog != nil {
+				prog.EnableNativeShardReclamation()
+			}
+		default:
+			counts := make(map[*program.Program]int, len(generation.Native.Programs))
+			for _, prog := range generation.Native.Programs {
+				if prog != nil {
+					counts[prog]++
+				}
+			}
+			for prog, n := range counts {
+				if n == 1 {
+					prog.EnableNativeShardReclamation()
+				}
+			}
+		}
 	}
 	actualCheckerCount := 0
 	allReclaimable := false
