@@ -80,15 +80,35 @@ type options struct {
 	types map[utils.JestFnType]struct{}
 }
 
+var defaultTypes = map[utils.JestFnType]struct{}{
+	utils.JestFnTypeHook:     {},
+	utils.JestFnTypeDescribe: {},
+	utils.JestFnTypeTest:     {},
+	utils.JestFnTypeExpect:   {},
+	utils.JestFnTypeJest:     {},
+	utils.JestFnTypeUnknown:  {},
+}
+
+var defaultOptions = options{types: defaultTypes}
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 func parseOptions(rawOptions []any) options {
 	if len(rawOptions) == 0 {
-		return options{types: defaultTypesSet()}
+		return defaultOptions
 	}
 
 	optsMap, _ := rawOptions[0].(map[string]interface{})
 	rawTypes, ok := optsMap["types"].([]interface{})
 	if !ok {
-		return options{types: defaultTypesSet()}
+		return defaultOptions
 	}
 
 	parsed := make(map[utils.JestFnType]struct{}, len(rawTypes))
@@ -103,14 +123,6 @@ func parseOptions(rawOptions []any) options {
 		}
 	}
 	return options{types: parsed}
-}
-
-func defaultTypesSet() map[utils.JestFnType]struct{} {
-	types := make(map[utils.JestFnType]struct{}, len(allJestFnTypes))
-	for _, kind := range allJestFnTypes {
-		types[kind] = struct{}{}
-	}
-	return types
 }
 
 func (o options) allows(kind utils.JestFnType) bool {
@@ -431,38 +443,48 @@ var PreferImportingJestGlobalsRule = rule.Rule{
 	Name:   "jest/prefer-importing-jest-globals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
-		opts := parseOptions(rawOptions)
-		names := newNameSet(4)
-		var reportingNode *ast.Node
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := analysis.ParseFnCall(node)
-				if jestFnCall == nil ||
-					jestFnCall.Head.Type == utils.JEST_IMPORT_MODE ||
-					!opts.allows(jestFnCall.Kind) {
-					return
-				}
-
-				names.add(jestFnCall.Name)
-				if reportingNode == nil {
-					reportingNode = jestFnCall.Head.Local.Node
-				}
-			},
-			rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
-				_ = node
-				if reportingNode == nil || len(names.order) == 0 {
-					return
-				}
-
-				// Snapshot order for the deferred fixer; collectExisting* mutates a copy.
-				collected := slices.Clone(names.order)
-				msg := buildPreferImportingJestGlobalMessage(names.joined())
-				ctx.ReportNodeWithDeferredFixes(reportingNode, msg, func() []rule.RuleFix {
-					return buildAutofix(ctx, collected)
-				})
-			},
+		opts := resolveOptions(ctx, rawOptions)
+		if len(opts.types) == 0 || !utils.MayContainJestCall(ctx) {
+			return nil
 		}
+		return runPreferImportingJestGlobals(ctx, opts)
 	},
+}
+
+func runPreferImportingJestGlobals(ctx rule.RuleContext, opts options) rule.RuleListeners {
+	analysis := utils.GetJestCallAnalysis(ctx)
+	var names *nameSet
+	var reportingNode *ast.Node
+
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			jestFnCall := analysis.ParseFnCall(node)
+			if jestFnCall == nil ||
+				jestFnCall.Head.Type == utils.JEST_IMPORT_MODE ||
+				!opts.allows(jestFnCall.Kind) {
+				return
+			}
+
+			if names == nil {
+				names = newNameSet(4)
+			}
+			names.add(jestFnCall.Name)
+			if reportingNode == nil {
+				reportingNode = jestFnCall.Head.Local.Node
+			}
+		},
+		rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+			_ = node
+			if reportingNode == nil || names == nil || len(names.order) == 0 {
+				return
+			}
+
+			// Snapshot order for the deferred fixer; collectExisting* mutates a copy.
+			collected := slices.Clone(names.order)
+			msg := buildPreferImportingJestGlobalMessage(names.joined())
+			ctx.ReportNodeWithDeferredFixes(reportingNode, msg, func() []rule.RuleFix {
+				return buildAutofix(ctx, collected)
+			})
+		},
+	}
 }

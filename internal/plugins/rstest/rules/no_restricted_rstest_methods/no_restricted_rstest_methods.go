@@ -19,7 +19,18 @@ type restriction struct {
 	HasMessage bool
 }
 
-func parseOptions(rawOptions []any) map[string]restriction {
+type parsedOptions map[string]restriction
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
+	if len(rawOptions) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		return parseOptions(rawOptions)
+	})
+}
+
+func parseOptions(rawOptions []any) parsedOptions {
 	if len(rawOptions) == 0 {
 		return nil
 	}
@@ -28,7 +39,7 @@ func parseOptions(rawOptions []any) map[string]restriction {
 		return nil
 	}
 
-	restricted := make(map[string]restriction, len(raw))
+	restricted := make(parsedOptions, len(raw))
 	for member, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[member] = restriction{}
@@ -70,60 +81,63 @@ var NoRestrictedRstestMethodsRule = rule.Rule{
 	Name:   "rstest/no-restricted-rstest-methods",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		restricted := parseOptions(options)
+		restricted := resolveOptions(ctx, options)
 		if len(restricted) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		return runNoRestrictedRstestMethods(ctx, restricted)
+	},
+}
 
-		report := func(memberNode *ast.Node, member string) {
-			entry := restricted[member]
-			if entry.HasMessage {
-				ctx.ReportNode(memberNode, restrictedMethodWithMessage(member, entry.Message))
+func runNoRestrictedRstestMethods(ctx rule.RuleContext, restricted parsedOptions) rule.RuleListeners {
+	report := func(memberNode *ast.Node, member string) {
+		entry := restricted[member]
+		if entry.HasMessage {
+			ctx.ReportNode(memberNode, restrictedMethodWithMessage(member, entry.Message))
+			return
+		}
+		ctx.ReportNode(memberNode, restrictedMethodMessage(member))
+	}
+
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			// The two kinds of member on the utilities object are reached
+			// in opposite ways, and which kind a name is cannot be known
+			// until the option object is read, so both are tried here.
+			if managed := rstestUtils.ParseRstestPluginManagedCall(node); managed != nil {
+				if _, ok := restricted[managed.Member]; !ok {
+					return
+				}
+				// The build hands the two members that resolve their
+				// receiver back to a local declaration, so a call on the
+				// file's own object is that object's, not Rstest's.
+				if managed.API.ResolvesReceiver &&
+					rstestUtils.ReceiverIsLocallyDeclared(ctx, managed.NamespaceNode) {
+					return
+				}
+				report(managed.MemberNode, managed.Member)
 				return
 			}
-			ctx.ReportNode(memberNode, restrictedMethodMessage(member))
-		}
 
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				// The two kinds of member on the utilities object are reached
-				// in opposite ways, and which kind a name is cannot be known
-				// until the option object is read, so both are tried here.
-				if managed := rstestUtils.ParseRstestPluginManagedCall(node); managed != nil {
-					if _, ok := restricted[managed.Member]; !ok {
-						return
-					}
-					// The build hands the two members that resolve their
-					// receiver back to a local declaration, so a call on the
-					// file's own object is that object's, not Rstest's.
-					if managed.API.ResolvesReceiver &&
-						rstestUtils.ReceiverIsLocallyDeclared(ctx, managed.NamespaceNode) {
-						return
-					}
-					report(managed.MemberNode, managed.Member)
-					return
-				}
-
-				memberNode, member, receiver := calledMember(node)
-				if memberNode == nil {
-					return
-				}
-				// A plugin-managed member that did not parse above is written
-				// in a shape the build does not rewrite, so the call reaches
-				// the stub that throws rather than the API being restricted.
-				if rstestUtils.IsPluginManagedAPI(member) {
-					return
-				}
-				if _, ok := restricted[member]; !ok {
-					return
-				}
-				if !rstestUtils.IsUtilitiesObject(ctx, receiver) {
-					return
-				}
-				report(memberNode, member)
-			},
-		}
-	},
+			memberNode, member, receiver := calledMember(node)
+			if memberNode == nil {
+				return
+			}
+			// A plugin-managed member that did not parse above is written
+			// in a shape the build does not rewrite, so the call reaches
+			// the stub that throws rather than the API being restricted.
+			if rstestUtils.IsPluginManagedAPI(member) {
+				return
+			}
+			if _, ok := restricted[member]; !ok {
+				return
+			}
+			if !rstestUtils.IsUtilitiesObject(ctx, receiver) {
+				return
+			}
+			report(memberNode, member)
+		},
+	}
 }
 
 // calledMember returns the member a call reaches its callee through, the name

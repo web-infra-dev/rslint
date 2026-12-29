@@ -37,7 +37,18 @@ func buildRestrictedJestMethodWithMessage(method string, message string) rule.Ru
 	}
 }
 
-func parseOptions(options []any) map[string]restrictedMethod {
+type parsedOptions map[string]restrictedMethod
+
+func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) parsedOptions {
 	if len(options) == 0 {
 		return nil
 	}
@@ -47,7 +58,7 @@ func parseOptions(options []any) map[string]restrictedMethod {
 		return nil
 	}
 
-	restricted := make(map[string]restrictedMethod, len(raw))
+	restricted := make(parsedOptions, len(raw))
 	for method, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[method] = restrictedMethod{}
@@ -96,40 +107,44 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 	Name:   "jest/no-restricted-jest-methods",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
-		restrictedMethods := parseOptions(options)
+		restrictedMethods := resolveOptions(ctx, options)
 		if len(restrictedMethods) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				if isNestedJestFnCall(node) {
-					return
-				}
-
-				jestFnCall := analysis.ParseFnCall(node)
-				if jestFnCall == nil || jestFnCall.Kind != jestUtils.JestFnTypeJest || len(jestFnCall.Members) == 0 {
-					return
-				}
-
-				method := jestFnCall.Members[0]
-				restriction, ok := restrictedMethods[method]
-				if !ok {
-					return
-				}
-
-				reportRange, ok := jestUtils.JestFnMemberEntriesRange(ctx.SourceFile, jestFnCall.MemberEntries)
-				if !ok {
-					return
-				}
-
-				if restriction.HasMsg {
-					ctx.ReportRange(reportRange, buildRestrictedJestMethodWithMessage(method, restriction.Message))
-				} else {
-					ctx.ReportRange(reportRange, buildRestrictedJestMethodMessage(method))
-				}
-			},
-		}
+		return runNoRestrictedJestMethods(ctx, restrictedMethods)
 	},
+}
+
+func runNoRestrictedJestMethods(ctx rule.RuleContext, restrictedMethods parsedOptions) rule.RuleListeners {
+	analysis := jestUtils.GetJestCallAnalysis(ctx)
+
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			if isNestedJestFnCall(node) {
+				return
+			}
+
+			jestFnCall := analysis.ParseFnCall(node)
+			if jestFnCall == nil || jestFnCall.Kind != jestUtils.JestFnTypeJest || len(jestFnCall.Members) == 0 {
+				return
+			}
+
+			method := jestFnCall.Members[0]
+			restriction, ok := restrictedMethods[method]
+			if !ok {
+				return
+			}
+
+			reportRange, ok := jestUtils.JestFnMemberEntriesRange(ctx.SourceFile, jestFnCall.MemberEntries)
+			if !ok {
+				return
+			}
+
+			if restriction.HasMsg {
+				ctx.ReportRange(reportRange, buildRestrictedJestMethodWithMessage(method, restriction.Message))
+			} else {
+				ctx.ReportRange(reportRange, buildRestrictedJestMethodMessage(method))
+			}
+		},
+	}
 }

@@ -41,59 +41,81 @@ func getMemberEntries(
 	throughTransparentExpressions bool,
 	matchRoot func(*ast.Node) (MemberEntry, bool),
 ) []MemberEntry {
-	if node == nil {
-		return nil
-	}
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return nil
-	}
-	if throughTransparentExpressions {
-		if expression, ok := internalUtils.TransparentExpression(node); ok {
-			return getMemberEntries(expression, true, matchRoot)
+	entries, _ := appendMemberEntries(node, throughTransparentExpressions, matchRoot, 0)
+	return entries
+}
+
+// appendMemberEntries walks down a call/member chain, counting member segments
+// in depth so the leaf allocates the result slice once at its exact final
+// capacity, eliminating O(depth²) reallocations during recursive unwind.
+// The second return reports whether any entry in the returned slice already
+// carries a Call or TaggedTemplate, avoiding an O(depth) scan on tags.
+func appendMemberEntries(
+	node *ast.Node,
+	throughTransparentExpressions bool,
+	matchRoot func(*ast.Node) (MemberEntry, bool),
+	depth int,
+) ([]MemberEntry, bool) {
+	for {
+		if node == nil {
+			return nil, false
 		}
+		node = ast.SkipParentheses(node)
+		if node == nil {
+			return nil, false
+		}
+		if throughTransparentExpressions {
+			if expression, ok := internalUtils.TransparentExpression(node); ok {
+				node = expression
+				continue
+			}
+		}
+		break
 	}
 	if matchRoot != nil {
 		if entry, ok := matchRoot(node); ok {
 			if entry.Name == "" || entry.Node == nil {
-				return nil
+				return nil, false
 			}
-			return []MemberEntry{entry}
+			entries := make([]MemberEntry, 1, depth+1)
+			entries[0] = entry
+			return entries, entry.Call != nil || entry.TaggedTemplate != nil
 		}
 	}
 	switch node.Kind {
 	case ast.KindIdentifier:
 		if matchRoot != nil {
-			return nil
+			return nil, false
 		}
 		text := node.AsIdentifier().Text
 		if text == "" {
-			return nil
+			return nil, false
 		}
-		return []MemberEntry{{
+		entries := make([]MemberEntry, 1, depth+1)
+		entries[0] = MemberEntry{
 			Name: text,
 			Node: node,
-		}}
+		}
+		return entries, false
 	case ast.KindPropertyAccessExpression:
 		property := node.AsPropertyAccessExpression()
-		left := getMemberEntries(property.Expression, throughTransparentExpressions, matchRoot)
-		if len(left) == 0 || (left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
-			return nil
-		}
 		nameNode := property.Name()
-		if name := propertyName(nameNode); name != "" {
-			return append(left, MemberEntry{
-				Name: name,
-				Node: nameNode,
-			})
+		name := propertyName(nameNode)
+		if name == "" {
+			return nil, false
 		}
-		return nil
+		left, hasCallOrTag := appendMemberEntries(property.Expression, throughTransparentExpressions, matchRoot, depth+1)
+		if len(left) == 0 || (left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
+			return nil, false
+		}
+		return append(left, MemberEntry{
+			Name: name,
+			Node: nameNode,
+		}), hasCallOrTag
 	case ast.KindElementAccessExpression:
 		element := node.AsElementAccessExpression()
-		left := getMemberEntries(element.Expression, throughTransparentExpressions, matchRoot)
-		if len(left) == 0 || element.ArgumentExpression == nil ||
-			(left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
-			return nil
+		if element.ArgumentExpression == nil {
+			return nil, false
 		}
 		var nameNode *ast.Node
 		if throughTransparentExpressions {
@@ -101,21 +123,26 @@ func getMemberEntries(
 		} else {
 			nameNode = ast.SkipParentheses(element.ArgumentExpression)
 		}
-		if name := elementAccessName(nameNode); name != "" {
-			return append(left, MemberEntry{
-				Name: name,
-				Node: nameNode,
-			})
+		name := elementAccessName(nameNode)
+		if name == "" {
+			return nil, false
 		}
-		return nil
+		left, hasCallOrTag := appendMemberEntries(element.Expression, throughTransparentExpressions, matchRoot, depth+1)
+		if len(left) == 0 || (left[len(left)-1].TaggedTemplate != nil && left[len(left)-1].Call != nil) {
+			return nil, false
+		}
+		return append(left, MemberEntry{
+			Name: name,
+			Node: nameNode,
+		}), hasCallOrTag
 	case ast.KindCallExpression:
-		entries := getMemberEntries(node.AsCallExpression().Expression, throughTransparentExpressions, matchRoot)
+		entries, _ := appendMemberEntries(node.AsCallExpression().Expression, throughTransparentExpressions, matchRoot, depth)
 		if len(entries) == 0 {
-			return nil
+			return nil, false
 		}
 		last := &entries[len(entries)-1]
 		if last.TaggedTemplate != nil && last.Call != nil {
-			return nil
+			return nil, false
 		}
 		// Record only the first CallExpression on this segment: either its
 		// direct call or the call on its tagged template (when
@@ -126,26 +153,21 @@ func getMemberEntries(
 		if last.Call == nil {
 			last.Call = node
 		}
-		return entries
+		return entries, true
 	case ast.KindTaggedTemplateExpression:
 		// Only a call-free, tag-free member chain may be invoked as a template
 		// tag (e.g. `expect`hello`.toHaveLength(1)` or `test.each`table`(...)`).
 		// Tagging the result of a prior call or tag (e.g.
 		// `expect(a > b)`foo`.toBe(true)` or `it.each`a``b`(...)`) invokes an
 		// opaque return value and breaks the chain.
-		entries := getMemberEntries(node.AsTaggedTemplateExpression().Tag, throughTransparentExpressions, matchRoot)
-		if len(entries) == 0 {
-			return nil
-		}
-		for _, entry := range entries {
-			if entry.Call != nil || entry.TaggedTemplate != nil {
-				return nil
-			}
+		entries, hasCallOrTag := appendMemberEntries(node.AsTaggedTemplateExpression().Tag, throughTransparentExpressions, matchRoot, depth)
+		if len(entries) == 0 || hasCallOrTag {
+			return nil, false
 		}
 		entries[len(entries)-1].TaggedTemplate = node
-		return entries
+		return entries, true
 	default:
-		return nil
+		return nil, false
 	}
 }
 

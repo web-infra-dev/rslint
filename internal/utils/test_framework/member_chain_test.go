@@ -2,6 +2,7 @@ package test_framework
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -445,5 +446,88 @@ func TestIsFunction(t *testing.T) {
 
 	if IsFunction(nil) {
 		t.Error("IsFunction(nil) should be false")
+	}
+}
+
+func TestGetMemberEntriesDeepChainAndAllocations(t *testing.T) {
+	const depth = 64
+	var sb strings.Builder
+	sb.WriteString("root")
+	want := make([]string, depth)
+	want[0] = "root"
+	for i := 1; i < depth; i++ {
+		if i%3 == 0 {
+			sb.WriteString(`["p`)
+			sb.WriteString(strings.Repeat("x", i%4+1))
+			sb.WriteString(`"]`)
+			want[i] = "p" + strings.Repeat("x", i%4+1)
+		} else {
+			name := "m" + strings.Repeat("y", i%3+1)
+			sb.WriteByte('.')
+			sb.WriteString(name)
+			want[i] = name
+		}
+	}
+	sb.WriteString("()")
+
+	_, call := parseFirstCall(t, sb.String())
+	entries := GetMemberEntries(call)
+	if len(entries) != depth {
+		t.Fatalf("len(entries) = %d, want %d", len(entries), depth)
+	}
+	for i, name := range want {
+		if entries[i].Name != name {
+			t.Fatalf("entries[%d].Name = %q, want %q", i, entries[i].Name, name)
+		}
+	}
+	if entries[depth-1].Call != call {
+		t.Fatalf("last entry Call = %v, want outer call", entries[depth-1].Call)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		if got := GetMemberEntries(call); len(got) != depth {
+			t.Fatalf("len = %d", len(got))
+		}
+	})
+	if allocs != 1 {
+		t.Fatalf("deep chain GetMemberEntries allocated %.0f times, want 1", allocs)
+	}
+
+	_, rejectedDynamic := parseFirstCall(t, "a.b.c.d.e.f.g.h[getKey()]()")
+	rejectedAllocs := testing.AllocsPerRun(50, func() {
+		if got := GetMemberEntries(rejectedDynamic); len(got) != 0 {
+			t.Fatalf("rejected chain returned %d entries", len(got))
+		}
+	})
+	if rejectedAllocs != 0 {
+		t.Fatalf("rejected dynamic key chain allocated %.0f times, want 0", rejectedAllocs)
+	}
+
+	_, rejectedTag := parseFirstCall(t, "a.b.c().d.e`tag`()")
+	if got := GetMemberEntries(rejectedTag); len(got) != 0 {
+		t.Fatalf("tagged template after prior call returned %#v, want nil", got)
+	}
+
+	// If matchRoot returns an entry with Call or TaggedTemplate already set,
+	// a subsequent tagged template must reject the chain just like a regular
+	// prior call/tag segment.
+	_, taggedAfterRoot := parseFirstCall(t, "root.each`table`('a', () => {})")
+	matchRootWithCall := func(node *ast.Node) (MemberEntry, bool) {
+		if node != nil && node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "root" {
+			return MemberEntry{Name: "root", Node: node, Call: node}, true
+		}
+		return MemberEntry{}, false
+	}
+	if got := GetMemberEntriesFromRoot(taggedAfterRoot, false, matchRootWithCall); len(got) != 0 {
+		t.Fatalf("matchRoot with pre-populated Call allowed tagged template: %#v", got)
+	}
+	matchRootWithTag := func(node *ast.Node) (MemberEntry, bool) {
+		if node != nil && node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "root" {
+			return MemberEntry{Name: "root", Node: node, TaggedTemplate: node}, true
+		}
+		return MemberEntry{}, false
+	}
+	if got := GetMemberEntriesFromRoot(taggedAfterRoot, false, matchRootWithTag); len(got) != 0 {
+		t.Fatalf("matchRoot with pre-populated TaggedTemplate allowed tagged template: %#v", got)
 	}
 }

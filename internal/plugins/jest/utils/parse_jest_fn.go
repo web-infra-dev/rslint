@@ -1,8 +1,6 @@
 package utils
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
@@ -29,40 +27,111 @@ const (
 	JestGlobalsModule                 = "@jest/globals"
 )
 
+func (analysis *JestCallAnalysis) ensureFastRejectState() {
+	if analysis.fastRejectOK {
+		return
+	}
+	analysis.fastRejectOK = true
+	analysis.hasJestGlobals = internalUtils.SourceFileMayHaveIdentifier(analysis.ctx.SourceFile, JestGlobalsModule)
+}
+
+func (analysis *JestCallAnalysis) hasGlobalAlias(name string) bool {
+	return len(analysis.globalAliases) > 0 && analysis.globalAliases[name] != ""
+}
+
+func (analysis *JestCallAnalysis) applyGlobalAlias(name string) string {
+	if name == "" || len(analysis.globalAliases) == 0 {
+		return name
+	}
+	if canon, ok := analysis.globalAliases[name]; ok {
+		return canon
+	}
+	return name
+}
+
+// peekJestFnCallRootIdentifier walks the left spine of a call/member chain
+// matching test_framework.GetMemberEntries(node) and returns the root
+// identifier name and node without allocating a MemberEntry slice.
+func peekJestFnCallRootIdentifier(node *ast.Node) (string, *ast.Node) {
+	cur := node
+	for cur != nil {
+		cur = ast.SkipParentheses(cur)
+		if cur == nil {
+			return "", nil
+		}
+		switch cur.Kind {
+		case ast.KindIdentifier:
+			text := cur.AsIdentifier().Text
+			if text == "" {
+				return "", nil
+			}
+			return text, cur
+		case ast.KindCallExpression:
+			cur = cur.AsCallExpression().Expression
+		case ast.KindPropertyAccessExpression:
+			cur = cur.AsPropertyAccessExpression().Expression
+		case ast.KindElementAccessExpression:
+			cur = cur.AsElementAccessExpression().Expression
+		case ast.KindTaggedTemplateExpression:
+			cur = cur.AsTaggedTemplateExpression().Tag
+		default:
+			return "", nil
+		}
+	}
+	return "", nil
+}
+
 func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jestCallParseResult {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return jestCallParseResult{}
 	}
-	ctx := analysis.ctx
 
-	memberEntries := GetJestFnMemberEntries(node)
-	if len(memberEntries) == 0 || memberEntries[0].Node == nil || memberEntries[0].Node.Kind != ast.KindIdentifier {
+	localName, localNode := peekJestFnCallRootIdentifier(node)
+	if localNode == nil {
 		return jestCallParseResult{}
 	}
 
-	localName := memberEntries[0].Name
-	members := make([]string, 0, len(memberEntries)-1)
-	for _, entry := range memberEntries[1:] {
-		members = append(members, entry.Name)
+	analysis.ensureFastRejectState()
+	if !analysis.hasJestGlobals && !JEST_METHOD_NAMES[localName] && !analysis.hasGlobalAlias(localName) {
+		return jestCallParseResult{}
 	}
 
 	callExpr := node.AsCallExpression()
-	if isEachFactoryCall(callExpr, members) || isInvalidTaggedTemplateCall(callExpr, members) {
-		return jestCallParseResult{
-			reason: analysis.rejectedExpectParseReason(node, localName, memberEntries),
-		}
-	}
-	if isInnerExpectCall(node, localName, members, ctx.Settings) {
+	// Fast path for inner expect(x) inside expect(x).toBe(y) before
+	// allocating member entries or touching ctx.Refs.
+	if ast.SkipParentheses(callExpr.Expression) == localNode &&
+		analysis.isInnerExpectCall(node, localName, nil) {
 		return jestCallParseResult{}
 	}
 
-	localNode := memberEntries[0].Node
 	name, originalNode, headType := analysis.resolveJestFunctionIdentifierReference(localName, localNode)
 	if name == "" {
 		return jestCallParseResult{}
 	}
-	name = ApplyGlobalJestAlias(name, ctx.Settings)
+	name = analysis.applyGlobalAlias(name)
 	if !JEST_METHOD_NAMES[name] {
+		return jestCallParseResult{}
+	}
+
+	memberEntries := GetJestFnMemberEntries(node)
+	if len(memberEntries) == 0 || memberEntries[0].Node != localNode {
+		return jestCallParseResult{}
+	}
+
+	var members []string
+	if len(memberEntries) > 1 {
+		members = make([]string, len(memberEntries)-1)
+		for i, entry := range memberEntries[1:] {
+			members[i] = entry.Name
+		}
+	}
+
+	if isEachFactoryCall(callExpr, members) || isInvalidTaggedTemplateCall(callExpr, members) {
+		return jestCallParseResult{
+			reason: rejectedExpectParseReasonWithName(node, name, memberEntries),
+		}
+	}
+	if analysis.isInnerExpectCall(node, localName, members) {
 		return jestCallParseResult{}
 	}
 
@@ -114,17 +183,16 @@ func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jest
 	return jestCallParseResult{parsed: parsed}
 }
 
-// rejectedExpectParseReason preserves valid-expect's diagnostics for syntax
-// shapes that cannot be successful Jest calls. The ordinary parser still
-// returns no parsed call for these shapes; only the reason-aware analysis
-// consumes this result.
-func (analysis *JestCallAnalysis) rejectedExpectParseReason(
+// rejectedExpectParseReasonWithName preserves valid-expect's diagnostics for
+// syntax shapes that cannot be successful Jest calls. The ordinary parser
+// still returns no parsed call for these shapes; only the reason-aware
+// analysis consumes this result.
+func rejectedExpectParseReasonWithName(
 	node *ast.Node,
-	localName string,
+	resolvedName string,
 	memberEntries []ParsedJestFnMemberEntry,
 ) string {
-	name, _, _ := analysis.resolveJestFunctionIdentifierReference(localName, memberEntries[0].Node)
-	if ApplyGlobalJestAlias(name, analysis.ctx.Settings) != "expect" {
+	if resolvedName != "expect" {
 		return ExpectParseReasonNone
 	}
 
@@ -191,14 +259,14 @@ func applyParsedExpectCall(parsed *ParsedJestFnCall) string {
 
 // isInnerExpectCall detects expect() calls embedded in a matcher chain
 // (e.g. expect(1) in expect(1).toBe(2)) before running type-checker resolution.
-func isInnerExpectCall(node *ast.Node, localName string, members []string, settings map[string]interface{}) bool {
+func (analysis *JestCallAnalysis) isInnerExpectCall(node *ast.Node, localName string, members []string) bool {
 	if len(members) > 0 || !IsMemberAccessNode(node.Parent) {
 		return false
 	}
 	if FindTopMostCallExpression(node) == node {
 		return false
 	}
-	name := ApplyGlobalJestAlias(localName, settings)
+	name := analysis.applyGlobalAlias(localName)
 	return GetJestKind(name) == JestFnTypeExpect
 }
 
@@ -388,13 +456,23 @@ func isOutermostJestCall(node *ast.Node, entries []ParsedJestFnMemberEntry) bool
 }
 
 func isValidJestCall(name string, members []string) bool {
-	chain := name
-	if len(members) > 0 {
-		chain += "." + strings.Join(members, ".")
+	if len(members) == 0 {
+		return VALID_JEST_FN_CALL_CHAINS[name]
 	}
-
-	_, ok := VALID_JEST_FN_CALL_CHAINS[chain]
-	return ok
+	var buf [64]byte
+	n := copy(buf[:], name)
+	if n < len(name) {
+		return false
+	}
+	for _, member := range members {
+		if n+1+len(member) > len(buf) {
+			return false
+		}
+		buf[n] = '.'
+		n++
+		n += copy(buf[n:], member)
+	}
+	return VALID_JEST_FN_CALL_CHAINS[string(buf[:n])]
 }
 
 func UnwrapBasicTypeAssertions(node *ast.Node) *ast.Node {

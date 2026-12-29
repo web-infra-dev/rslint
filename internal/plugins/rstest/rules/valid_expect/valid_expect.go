@@ -113,13 +113,24 @@ func buildAsyncDescriptorMessage(descriptor asyncDescriptor, alwaysAwait bool) r
 	return buildErrorAsyncMustBeAwaitedMessage(alwaysAwait)
 }
 
-func parseOptions(options []any) validExpectOptions {
-	out := validExpectOptions{
-		AlwaysAwait:   false,
-		AsyncMatchers: []string{"toReject", "toResolve"},
-		MinArgs:       1,
-		MaxArgs:       1,
+var defaultValidExpectOptions = validExpectOptions{
+	AlwaysAwait:   false,
+	AsyncMatchers: []string{"toReject", "toResolve"},
+	MinArgs:       1,
+	MaxArgs:       1,
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) validExpectOptions {
+	if len(options) == 0 {
+		return defaultValidExpectOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() validExpectOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) validExpectOptions {
+	out := defaultValidExpectOptions
 
 	if len(options) == 0 {
 		return out
@@ -132,12 +143,13 @@ func parseOptions(options []any) validExpectOptions {
 	out.MinArgs = readIntOption(m, "minArgs", out.MinArgs)
 	out.MaxArgs = readIntOption(m, "maxArgs", out.MaxArgs)
 	if raw, ok := m["asyncMatchers"].([]interface{}); ok {
-		out.AsyncMatchers = out.AsyncMatchers[:0]
+		matchers := make([]string, 0, len(raw))
 		for _, value := range raw {
 			if s, ok := value.(string); ok {
-				out.AsyncMatchers = append(out.AsyncMatchers, s)
+				matchers = append(matchers, s)
 			}
 		}
+		out.AsyncMatchers = matchers
 	}
 
 	return out
@@ -385,12 +397,11 @@ var ValidExpectRule = rule.Rule{
 	Name:   "rstest/valid-expect",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
-		asyncResolver := sharedValidExpect.NewAsyncAssertionResolver(ctx)
-		asyncResolver.DisableBuiltinToResolveReject()
-		arrayExceptions := map[string]bool{}
-		fnFixable := map[*ast.Node]bool{}
+		var asyncResolver *sharedValidExpect.AsyncAssertionResolver
+		var arrayExceptions map[string]bool
+		var fnFixable map[*ast.Node]bool
 		var descriptors []asyncDescriptor
 
 		return rule.RuleListeners{
@@ -436,6 +447,10 @@ var ValidExpectRule = rule.Rule{
 					return
 				}
 
+				if asyncResolver == nil {
+					asyncResolver = sharedValidExpect.NewAsyncAssertionResolver(ctx)
+					asyncResolver.DisableBuiltinToResolveReject()
+				}
 				reportNode, promiseWrapped, insideAssertionArray, shouldReport := asyncResolver.ResolveAsyncAssertionReportNode(
 					asyncAssertionExpression(parsed),
 					opts.AlwaysAwait,
@@ -446,6 +461,9 @@ var ValidExpectRule = rule.Rule{
 
 				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ctx.SourceFile, reportNode)
 				if shouldReport && !arrayExceptions[reportNodeKey] {
+					if arrayExceptions == nil {
+						arrayExceptions = map[string]bool{}
+					}
 					arrayExceptions[reportNodeKey] = true
 					descriptors = append(descriptors, asyncDescriptor{
 						node:           reportNode,
@@ -454,11 +472,20 @@ var ValidExpectRule = rule.Rule{
 				}
 
 				if insideAssertionArray {
+					if arrayExceptions == nil {
+						arrayExceptions = map[string]bool{}
+					}
 					arrayExceptions[reportNodeKey] = true
 				}
 			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
 				_ = node
+				if len(descriptors) == 0 {
+					return
+				}
+				if fnFixable == nil {
+					fnFixable = map[*ast.Node]bool{}
+				}
 				for _, descriptor := range descriptors {
 					reportAsyncDescriptor(ctx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
 				}

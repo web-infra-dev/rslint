@@ -26,18 +26,6 @@ var ValidExpectWithPromiseRule = rule.Rule{
 				return
 			}
 
-			// Without an argument, the subject type is the checker's error type,
-			// which is neither a Promise nor a thenable.
-			promise := false
-			if arguments := head.AsCallExpression().Arguments.Nodes; len(arguments) > 0 {
-				subject := arguments[0]
-				typ := ctx.TypeChecker.GetTypeAtLocation(subject)
-				// Unlike utils.IsPromiseLike, constructors of Promise subclasses
-				// also count, since their declared type extends Promise.
-				promise = typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, typ, "Promise") ||
-					(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, subject, typ))
-			}
-
 			var modifier *jestUtils.ParsedJestFnMemberEntry
 			for i := range parsed.ModifierEntries {
 				if parsed.ModifierEntries[i].Name != "not" {
@@ -45,6 +33,27 @@ var ValidExpectWithPromiseRule = rule.Rule{
 					break
 				}
 			}
+
+			// Without an argument, the subject type is the checker's error type,
+			// which is neither a Promise nor a thenable.
+			arguments := head.AsCallExpression().Arguments.Nodes
+			if len(arguments) == 0 {
+				if modifier != nil {
+					ctx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
+				}
+				return
+			}
+
+			subject := arguments[0]
+			if modifier == nil && shared.IsNonPromiseLiteral(subject, checkThenables) {
+				return
+			}
+
+			typ := ctx.TypeChecker.GetTypeAtLocation(subject)
+			// Unlike utils.IsPromiseLike, constructors of Promise subclasses
+			// also count, since their declared type extends Promise.
+			promise := typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, typ, "Promise") ||
+				(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, subject, typ))
 
 			if promise && modifier == nil {
 				ctx.ReportNode(node, shared.PoorlyExpectedPromiseMessage)

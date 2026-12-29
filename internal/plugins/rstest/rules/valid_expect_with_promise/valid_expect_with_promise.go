@@ -37,6 +37,14 @@ var ValidExpectWithPromiseRule = rule.Rule{
 			}
 			subject := arguments[0]
 			modifier := parsed.PromiseModifierEntry()
+			if modifier == nil {
+				if len(parsed.Matchers) == 0 {
+					return
+				}
+				if shared.IsNonPromiseLiteral(subject, checkThenables) && !hasChaiPropertySubjectTransform(parsed) {
+					return
+				}
+			}
 			typ := ctx.TypeChecker.GetTypeAtLocation(subject)
 			typ, poorlyExpected, known := analyzePromiseSubject(
 				ctx.TypeChecker, parsed, modifier, typ, func(typ *checker.Type) bool {
@@ -128,6 +136,15 @@ func analyzePromiseSubject(
 		}
 	}
 	return typ, false, modifier == nil
+}
+
+func hasChaiPropertySubjectTransform(parsed *rstestUtils.ParsedRstestExpectCall) bool {
+	for i := range parsed.MemberEntries {
+		if isChaiPropertySubjectTransform(&parsed.MemberEntries[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 func isChaiPropertySubjectTransform(entry *rstestUtils.ParsedRstestFnMemberEntry) bool {

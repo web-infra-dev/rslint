@@ -82,6 +82,16 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		{Code: `function f<T>(x: T) { expect(x).toBe(1); }`, Options: thenables},
 		{Code: `declare const x: unknown; expect(x).toBe(1);`, Options: thenables},
 		{Code: `declare const x: never; expect(x).toBe(1);`, Options: thenables},
+		// Syntactic non-promise primitive literals without promise modifiers.
+		{Code: `expect(1).toBe(1);`},
+		{Code: `expect(-1).toBe(-1);`},
+		{Code: `expect("hello").toBe("hello");`},
+		{Code: "declare const v: string; expect(`a${v}`).toBe('a');"},
+		{Code: `expect(true).toBe(true);`},
+		{Code: `expect(null).toBeNull();`},
+		{Code: `expect(void 0).toBeUndefined();`},
+		{Code: `expect(null).toBeNull();`, Options: thenables},
+		{Code: `expect(void 0).toBeUndefined();`, Options: thenables},
 	}
 	var invalid []rule_tester.InvalidTestCase
 	missing := []string{
@@ -110,6 +120,9 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		`declare const x: Promise<number> & { tag: string }; expect(x).toBe(1);`,
 		`function f<T extends Promise<number>>(x: T) { expect(x).toBe(1); }`,
 		`class Parent extends Promise<number> {} class Child extends Parent {} declare const x: Child; expect(x).toBe(1);`,
+		`expect(1 as unknown as Promise<number>).toBe(1);`,
+		`expect(null as unknown as Promise<null>).toBe(1);`,
+		`interface String { p: Promise<number> } expect("s").property("p").toEqual(1);`,
 	}
 	for _, code := range missing {
 		invalid = append(invalid, rule_tester.InvalidTestCase{Code: code, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "poorlyExpectedPromise", Message: "Subject is a promise so resolve or reject should be used"}}})
@@ -167,6 +180,7 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		`declare const x: { then<F extends () => void, R extends () => void>(a: F, b: R): unknown }; expect(x).toBe(1);`,
 		`declare const x: { then(a: (() => void) & { tag: string }, b: () => void): unknown }; expect(x).toBe(1);`,
 		`declare const x: { then(a: (() => void) & ((x: number) => void), b: () => void): unknown }; expect(x).toBe(1);`,
+		`interface Number { then(a: () => void, b: () => void): void } expect(1).toBe(1);`,
 	} {
 		invalid = append(invalid, rule_tester.InvalidTestCase{Code: code, Options: thenables, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "poorlyExpectedPromise"}}})
 	}
@@ -177,6 +191,8 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		rule_tester.InvalidTestCase{Code: `import.meta.rstest.expect(1)!.resolves.toBe(1);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve"}}},
 		rule_tester.InvalidTestCase{Code: `expect(1)["resolves"].toBe(1);`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve", Line: 1, Column: 11, EndLine: 1, EndColumn: 21}}},
 		rule_tester.InvalidTestCase{Code: "expect(1)[`rejects`].toBe(1);", Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve", Line: 1, Column: 11, EndLine: 1, EndColumn: 20}}},
+		rule_tester.InvalidTestCase{Code: `expect(null).resolves.toBeNull();`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve"}}},
+		rule_tester.InvalidTestCase{Code: `expect(void 0).rejects.toBeUndefined();`, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve"}}},
 		rule_tester.InvalidTestCase{Code: `declare const x: { then(a: () => void): unknown }; expect(x).resolves.toBe(1);`, Options: thenables, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unneededRejectResolve"}}},
 	)
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &ValidExpectWithPromiseRule, valid, invalid)

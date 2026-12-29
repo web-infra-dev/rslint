@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -54,67 +55,74 @@ var ConsistentRstestNamespaceRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		preferred := parseOptions(options)
 		disallowed := oppositeNamespace(preferred)
-		message := buildConsistentNamespaceMessage(preferred, disallowed)
-		file := &fileNamespaces{ctx: ctx, preferred: preferred, disallowed: disallowed}
-
-		// One namespace object can head several calls — `rs.mocked(fn)` and the
-		// `.mockReturnValue(value)` that follows it share the same identifier —
-		// so the identifier, not the call, is what gets reported once.
-		reportedRoots := map[*ast.Node]bool{}
-		reportInvocation := func(expression *ast.Node) {
-			root := namespaceInvocationRoot(expression)
-			if root == nil ||
-				root.AsIdentifier().Text != disallowed ||
-				reportedRoots[root] {
-				return
-			}
-			mode, ok := file.resolveNamespace(root)
-			if !ok {
-				return
-			}
-			reportedRoots[root] = true
-			ctx.ReportNodeWithDeferredFixes(root, message, func() []rule.RuleFix {
-				if !file.preferredNameFree() {
-					return nil
-				}
-				if mode == rstestUtils.RSTEST_IMPORT_MODE && !file.bindingRewritable() {
-					return nil
-				}
-				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, root, preferred)}
-			})
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, disallowed) {
+			return nil
 		}
-
-		return rule.RuleListeners{
-			ast.KindImportDeclaration: func(node *ast.Node) {
-				declaration := node.AsImportDeclaration()
-				specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
-				if !ok || !rstestUtils.IsRstestCoreImportModule(specifier) {
-					return
-				}
-				elements := namedImportElements(declaration)
-				for index, element := range elements {
-					if plainImportedName(element) != disallowed {
-						continue
-					}
-					ctx.ReportNodeWithDeferredFixes(element, message, func() []rule.RuleFix {
-						return file.importFixes(elements, index)
-					})
-				}
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				if call != nil {
-					reportInvocation(call.Expression)
-				}
-			},
-			ast.KindTaggedTemplateExpression: func(node *ast.Node) {
-				tagged := node.AsTaggedTemplateExpression()
-				if tagged != nil {
-					reportInvocation(tagged.Tag)
-				}
-			},
-		}
+		return runConsistentRstestNamespace(ctx, preferred, disallowed)
 	},
+}
+
+func runConsistentRstestNamespace(ctx rule.RuleContext, preferred, disallowed string) rule.RuleListeners {
+	message := buildConsistentNamespaceMessage(preferred, disallowed)
+	file := &fileNamespaces{ctx: ctx, preferred: preferred, disallowed: disallowed}
+
+	// One namespace object can head several calls — `rs.mocked(fn)` and the
+	// `.mockReturnValue(value)` that follows it share the same identifier —
+	// so the identifier, not the call, is what gets reported once.
+	reportedRoots := map[*ast.Node]bool{}
+	reportInvocation := func(expression *ast.Node) {
+		root := namespaceInvocationRoot(expression)
+		if root == nil ||
+			root.AsIdentifier().Text != disallowed ||
+			reportedRoots[root] {
+			return
+		}
+		mode, ok := file.resolveNamespace(root)
+		if !ok {
+			return
+		}
+		reportedRoots[root] = true
+		ctx.ReportNodeWithDeferredFixes(root, message, func() []rule.RuleFix {
+			if !file.preferredNameFree() {
+				return nil
+			}
+			if mode == rstestUtils.RSTEST_IMPORT_MODE && !file.bindingRewritable() {
+				return nil
+			}
+			return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, root, preferred)}
+		})
+	}
+
+	return rule.RuleListeners{
+		ast.KindImportDeclaration: func(node *ast.Node) {
+			declaration := node.AsImportDeclaration()
+			specifier, ok := testFramework.ImportDeclarationModuleSpecifier(declaration)
+			if !ok || !rstestUtils.IsRstestCoreImportModule(specifier) {
+				return
+			}
+			elements := namedImportElements(declaration)
+			for index, element := range elements {
+				if plainImportedName(element) != disallowed {
+					continue
+				}
+				ctx.ReportNodeWithDeferredFixes(element, message, func() []rule.RuleFix {
+					return file.importFixes(elements, index)
+				})
+			}
+		},
+		ast.KindCallExpression: func(node *ast.Node) {
+			call := node.AsCallExpression()
+			if call != nil {
+				reportInvocation(call.Expression)
+			}
+		},
+		ast.KindTaggedTemplateExpression: func(node *ast.Node) {
+			tagged := node.AsTaggedTemplateExpression()
+			if tagged != nil {
+				reportInvocation(tagged.Tag)
+			}
+		},
+	}
 }
 
 // namespaceInvocationRoot returns the identifier an invocation is headed by

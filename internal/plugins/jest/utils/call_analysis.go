@@ -46,6 +46,9 @@ type JestCallAnalysis struct {
 	registrationCallbacksOK bool
 	hookCallbacks           map[*ast.Node]bool
 	hookCallbacksOK         bool
+	fastRejectOK            bool
+	hasJestGlobals          bool
+	globalAliases           map[string]string
 }
 
 // GetJestCallAnalysis returns the analysis shared by every Jest rule
@@ -70,6 +73,7 @@ func GetJestCallAnalysis(ctx rule.RuleContext) *JestCallAnalysis {
 				ctx:           analysisCtx,
 				fnCalls:       map[*ast.Node]jestCallParseResult{},
 				callbackInfos: map[*ast.Node]jestCallbackInfo{},
+				globalAliases: globalJestAliasIndexForContext(ctx).aliasToCanon,
 			}
 		},
 	)
