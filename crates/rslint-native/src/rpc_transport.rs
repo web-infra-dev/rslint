@@ -3,8 +3,12 @@
 //!
 //! Design invariants:
 //! - Main thread owns `RpcChannel` (and the underlying SHM + OS doorbell).
-//! - Worker threads hold ONLY plain integer handles (`channelId`, `slot`, `epoch`)
-//!   and invoke stateless `rpc_call_sync(...)` — zero worker-isolate finalizers.
+//! - Worker threads receive plain integer handles (`channelId`, `slot`, `epoch`)
+//!   and either invoke stateless `rpc_call_sync(...)` or bind a worker-local
+//!   `RpcSlotClient` that pins `Arc<RpcChannelInner>` once per slot lease to
+//!   avoid per-call global registry lock, map lookup, and refcount traffic.
+//!   `RpcSlotClient::close()` detaches early, and its `Drop` only releases the
+//!   `Arc` (never closing the channel or blocking slot recycling).
 //! - Host-side `SlotHost::in_use` + `SlotHost::epoch` enforce exclusive ownership
 //!   before any shared-memory payload read/write, preventing UB even under
 //!   concurrent or stale `rpc_call_sync` invocations.
@@ -26,4 +30,6 @@ mod protocol;
 #[cfg(test)]
 mod tests;
 
-pub use napi_api::{rpc_abort_slot, rpc_acquire_slot, rpc_call_sync, rpc_release_slot, RpcChannel};
+pub use napi_api::{
+    rpc_abort_slot, rpc_acquire_slot, rpc_call_sync, rpc_release_slot, RpcChannel, RpcSlotClient,
+};

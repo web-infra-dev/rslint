@@ -1,5 +1,6 @@
 //! N-API exports and channel registry for the bidirectional shared-memory RPC
-//! transport (`RpcChannel`, slot lease functions, and stateless `rpc_call_sync`).
+//! transport (`RpcChannel`, `RpcSlotClient`, slot lease functions, and
+//! stateless `rpc_call_sync`).
 // cspell:words typedarray arraybuffer
 
 use napi::{Env, Error, JsValue, Result, Unknown};
@@ -27,6 +28,10 @@ fn channels() -> &'static RwLock<HashMap<u32, Arc<RpcChannelInner>>> {
 
 fn invalid() -> Error {
     Error::from_reason("invalid or closed RPC channel")
+}
+
+fn invalid_slot() -> Error {
+    Error::from_reason("invalid or stale RPC slot lease")
 }
 
 /// Owned by one Node IPC session on the main thread.
@@ -191,6 +196,242 @@ unsafe fn typed_array_raw(
     Ok((data.cast::<u8>(), len))
 }
 
+struct ValidatedCallArgs<'a> {
+    req_ptr: *const u8,
+    req_len: usize,
+    cancel_atomic: &'a AtomicI32,
+    status_atomic: &'a AtomicI32,
+}
+
+/// Validate TypedArray arguments and borrow shared cancel/status words for the
+/// duration of a synchronous N-API call.
+///
+/// # Safety
+/// The caller must ensure the returned references do not outlive the current
+/// synchronous N-API call (V8 roots all argument values for that duration).
+unsafe fn validate_call_args<'a>(
+    env: &'a Env,
+    req_buf: Unknown<'a>,
+    req_len: u32,
+    cancel_flag: Unknown<'a>,
+    status_out: Unknown<'a>,
+) -> Result<ValidatedCallArgs<'a>> {
+    let (req_ptr, req_cap) = typed_array_raw(
+        env.raw(),
+        req_buf.raw(),
+        napi::sys::TypedarrayType::uint8_array,
+        true,
+    )?;
+    let (cancel_ptr, cancel_len) = typed_array_raw(
+        env.raw(),
+        cancel_flag.raw(),
+        napi::sys::TypedarrayType::int32_array,
+        false,
+    )?;
+    let (status_ptr, status_len) = typed_array_raw(
+        env.raw(),
+        status_out.raw(),
+        napi::sys::TypedarrayType::int32_array,
+        false,
+    )?;
+
+    let req_len = req_len as usize;
+    let align = std::mem::align_of::<AtomicI32>();
+    if req_len > req_cap
+        || (req_len > 0 && req_ptr.is_null())
+        || cancel_len < 1
+        || cancel_ptr.is_null()
+        || !(cancel_ptr as usize).is_multiple_of(align)
+        || status_len < 1
+        || status_ptr.is_null()
+        || !(status_ptr as usize).is_multiple_of(align)
+    {
+        return Err(Error::from_reason("invalid RPC TypedArray arguments"));
+    }
+
+    // SAFETY: V8 roots all TypedArray arguments for the duration of this
+    // synchronous N-API call; access shared memory strictly via AtomicI32.
+    let cancel_atomic = AtomicI32::from_ptr(cancel_ptr.cast());
+    let status_atomic = AtomicI32::from_ptr(status_ptr.cast());
+
+    Ok(ValidatedCallArgs {
+        req_ptr,
+        req_len,
+        cancel_atomic,
+        status_atomic,
+    })
+}
+
+fn call_sync_validated<'a>(
+    env: &'a Env,
+    channel: Option<&Arc<RpcChannelInner>>,
+    slot: usize,
+    worker_epoch: u32,
+    args: ValidatedCallArgs<'a>,
+) -> Result<Unknown<'a>> {
+    let is_cancelled = || -> bool { args.cancel_atomic.load(Ordering::SeqCst) != 0 };
+
+    let Some(channel) = channel else {
+        let status = if is_cancelled() {
+            JS_STATUS_CANCELLED
+        } else {
+            JS_STATUS_UNAVAILABLE
+        };
+        args.status_atomic.store(status, Ordering::Release);
+        let mut null_val = ptr::null_mut();
+        napi::check_status!(
+            unsafe { napi::sys::napi_get_null(env.raw(), &mut null_val) },
+            "failed to create null"
+        )?;
+        return Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), null_val) });
+    };
+
+    let (status, maybe_buf) = channel.call_sync_napi(
+        env,
+        slot,
+        worker_epoch,
+        args.req_ptr,
+        args.req_len,
+        is_cancelled,
+    )?;
+    args.status_atomic.store(status, Ordering::Release);
+
+    let raw_val = match maybe_buf {
+        Some(v) => v,
+        None => {
+            let mut null_val = ptr::null_mut();
+            napi::check_status!(
+                unsafe { napi::sys::napi_get_null(env.raw(), &mut null_val) },
+                "failed to create null"
+            )?;
+            null_val
+        }
+    };
+    Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), raw_val) })
+}
+
+/// Worker-local handle bound to one `(RpcChannelInner, slot, worker_epoch)` lease.
+///
+/// Avoids acquiring the global `CHANNELS` `RwLock`, hashing `channel_id`, and
+/// bouncing `Arc<RpcChannelInner>`'s refcount across CPU cores on every query.
+/// Dropping or calling `close()` releases only this worker's `Arc` reference
+/// without closing the shared channel or mutating slot ownership.
+#[napi]
+pub struct RpcSlotClient {
+    inner: Option<Arc<RpcChannelInner>>,
+    slot: usize,
+    worker_epoch: u32,
+}
+
+#[napi]
+impl RpcSlotClient {
+    #[napi(constructor)]
+    pub fn new(channel_id: u32, slot: u32, worker_epoch: u32) -> Result<Self> {
+        let inner = lookup_channel(channel_id).ok_or_else(invalid)?;
+        if inner.is_unavailable() {
+            return Err(invalid());
+        }
+        let slot_idx = usize::try_from(slot).map_err(|_| invalid_slot())?;
+        if slot_idx >= inner.slot_count() || !inner.has_active_epoch(slot_idx, worker_epoch) {
+            return Err(invalid_slot());
+        }
+        Ok(Self {
+            inner: Some(inner),
+            slot: slot_idx,
+            worker_epoch,
+        })
+    }
+
+    #[napi]
+    pub fn slot(&self) -> u32 {
+        self.slot as u32
+    }
+
+    #[napi]
+    pub fn epoch(&self) -> u32 {
+        self.worker_epoch
+    }
+
+    /// Synchronous RPC call bound to this slot lease.
+    /// Preserves exact status/cancel/bounds/epoch/close parity with `rpc_call_sync`.
+    #[napi(catch_unwind, ts_return_type = "Buffer | null")]
+    pub fn call_sync<'a>(
+        &self,
+        env: &'a Env,
+        req_buf: Unknown<'a>,
+        req_len: u32,
+        cancel_flag: Unknown<'a>,
+        status_out: Unknown<'a>,
+    ) -> NativeResult<Unknown<'a>> {
+        NativeResult((|| {
+            let args =
+                unsafe { validate_call_args(env, req_buf, req_len, cancel_flag, status_out)? };
+            call_sync_validated(env, self.inner.as_ref(), self.slot, self.worker_epoch, args)
+        })())
+    }
+
+    /// Detach this client early, releasing its `Arc<RpcChannelInner>` reference
+    /// without affecting the underlying `RpcChannel` or other workers.
+    #[napi]
+    pub fn close(&mut self) {
+        self.inner = None;
+    }
+}
+
+#[cfg(test)]
+impl RpcSlotClient {
+    pub(super) fn call_sync_raw<F>(
+        &self,
+        req_ptr: *const u8,
+        req_len: usize,
+        is_cancelled: F,
+    ) -> (i32, Option<Vec<u8>>)
+    where
+        F: Fn() -> bool,
+    {
+        let Some(channel) = self.inner.as_ref() else {
+            return (
+                if is_cancelled() {
+                    JS_STATUS_CANCELLED
+                } else {
+                    JS_STATUS_UNAVAILABLE
+                },
+                None,
+            );
+        };
+        channel.call_sync_raw(self.slot, self.worker_epoch, req_ptr, req_len, is_cancelled)
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestChannelGuard {
+    id: u32,
+}
+
+#[cfg(test)]
+impl TestChannelGuard {
+    pub(super) fn register(inner: Arc<RpcChannelInner>) -> Self {
+        let mut reg = channels().write().unwrap_or_else(|e| e.into_inner());
+        let id = NEXT_CHANNEL_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("test channel id overflow");
+        reg.insert(id, inner);
+        Self { id }
+    }
+
+    pub(super) fn id(&self) -> u32 {
+        self.id
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestChannelGuard {
+    fn drop(&mut self) {
+        let mut reg = channels().write().unwrap_or_else(|e| e.into_inner());
+        reg.remove(&self.id);
+    }
+}
+
 /// Synchronous RPC call invoked directly from worker threads.
 /// Writes one of `JS_STATUS_*` into `status_out[0]` and returns `Buffer` for
 /// `OK`/`ERROR` payloads or `null` otherwise.
@@ -207,88 +448,8 @@ pub fn rpc_call_sync<'a>(
     status_out: Unknown<'a>,
 ) -> NativeResult<Unknown<'a>> {
     NativeResult((|| {
-        let (req_ptr, req_cap) = unsafe {
-            typed_array_raw(
-                env.raw(),
-                req_buf.raw(),
-                napi::sys::TypedarrayType::uint8_array,
-                true,
-            )?
-        };
-        let (cancel_ptr, cancel_len) = unsafe {
-            typed_array_raw(
-                env.raw(),
-                cancel_flag.raw(),
-                napi::sys::TypedarrayType::int32_array,
-                false,
-            )?
-        };
-        let (status_ptr, status_len) = unsafe {
-            typed_array_raw(
-                env.raw(),
-                status_out.raw(),
-                napi::sys::TypedarrayType::int32_array,
-                false,
-            )?
-        };
-
-        let req_len = req_len as usize;
-        let align = std::mem::align_of::<AtomicI32>();
-        if req_len > req_cap
-            || (req_len > 0 && req_ptr.is_null())
-            || cancel_len < 1
-            || cancel_ptr.is_null()
-            || !(cancel_ptr as usize).is_multiple_of(align)
-            || status_len < 1
-            || status_ptr.is_null()
-            || !(status_ptr as usize).is_multiple_of(align)
-        {
-            return Err(Error::from_reason("invalid RPC TypedArray arguments"));
-        }
-
-        // SAFETY: V8 roots all TypedArray arguments for the duration of this
-        // synchronous N-API call; access shared memory strictly via AtomicI32.
-        let cancel_atomic = unsafe { AtomicI32::from_ptr(cancel_ptr.cast()) };
-        let status_atomic = unsafe { AtomicI32::from_ptr(status_ptr.cast()) };
-
-        let is_cancelled = || -> bool { cancel_atomic.load(Ordering::SeqCst) != 0 };
-
-        let Some(channel) = lookup_channel(channel_id) else {
-            let status = if is_cancelled() {
-                JS_STATUS_CANCELLED
-            } else {
-                JS_STATUS_UNAVAILABLE
-            };
-            status_atomic.store(status, Ordering::Release);
-            let mut null_val = ptr::null_mut();
-            napi::check_status!(
-                unsafe { napi::sys::napi_get_null(env.raw(), &mut null_val) },
-                "failed to create null"
-            )?;
-            return Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), null_val) });
-        };
-
-        let (status, maybe_buf) = channel.call_sync_napi(
-            env,
-            slot as usize,
-            worker_epoch,
-            req_ptr,
-            req_len,
-            is_cancelled,
-        )?;
-        status_atomic.store(status, Ordering::Release);
-
-        let raw_val = match maybe_buf {
-            Some(v) => v,
-            None => {
-                let mut null_val = ptr::null_mut();
-                napi::check_status!(
-                    unsafe { napi::sys::napi_get_null(env.raw(), &mut null_val) },
-                    "failed to create null"
-                )?;
-                null_val
-            }
-        };
-        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), raw_val) })
+        let args = unsafe { validate_call_args(env, req_buf, req_len, cancel_flag, status_out)? };
+        let channel = lookup_channel(channel_id);
+        call_sync_validated(env, channel.as_ref(), slot as usize, worker_epoch, args)
     })())
 }

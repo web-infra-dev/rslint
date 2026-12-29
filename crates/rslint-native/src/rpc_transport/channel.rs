@@ -80,6 +80,20 @@ impl RpcChannelInner {
         unsafe { self.mapping.base().add(off) }
     }
 
+    #[inline]
+    pub(super) fn slot_count(&self) -> usize {
+        self.mapping.layout().slot_count
+    }
+
+    #[inline]
+    pub(super) fn has_active_epoch(&self, slot_idx: usize, worker_epoch: u32) -> bool {
+        worker_epoch != 0
+            && self
+                .slots
+                .get(slot_idx)
+                .is_some_and(|slot| slot.epoch.load(Ordering::Acquire) == worker_epoch)
+    }
+
     /// Acquire-ordered unavailability check for non-Dekker fast paths.
     pub(super) fn is_unavailable(&self) -> bool {
         self.is_unavailable_with(Ordering::Acquire)

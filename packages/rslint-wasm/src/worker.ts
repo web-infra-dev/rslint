@@ -22,6 +22,29 @@ export interface WorkerRuntimeDeps {
 }
 
 const encoder = new TextEncoder();
+const EMPTY_CHUNK = new Uint8Array(0);
+
+function normalizeVfsPath(filePath: string): string {
+  if (!filePath.startsWith('/')) {
+    return filePath;
+  }
+  if (!filePath.includes('//') && !filePath.includes('/.')) {
+    return filePath.length > 1 && filePath.endsWith('/')
+      ? filePath.slice(0, -1)
+      : filePath;
+  }
+  const parts = filePath.split('/');
+  const resolved: string[] = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      resolved.pop();
+    } else {
+      resolved.push(part);
+    }
+  }
+  return '/' + resolved.join('/');
+}
 
 /**
  * Decompress gzip data using DecompressionStream API
@@ -31,8 +54,12 @@ async function decompressGzip(
 ): Promise<ArrayBuffer> {
   const stream = new DecompressionStream('gzip');
   const writer = stream.writable.getWriter();
-  writer.write(compressedData);
-  writer.close();
+  const writePromise = Promise.all([
+    writer.write(new Uint8Array(compressedData)),
+    writer.close(),
+  ]);
+  // Prevent unhandled rejection if the reader fails first on corrupt gzip data.
+  writePromise.catch(() => undefined);
 
   const reader = stream.readable.getReader();
   const chunks: Uint8Array[] = [];
@@ -45,6 +72,8 @@ async function decompressGzip(
     totalLength += value.length;
   }
 
+  await writePromise;
+
   const result = new Uint8Array(totalLength);
   let offset = 0;
   for (const chunk of chunks) {
@@ -53,6 +82,54 @@ async function decompressGzip(
   }
 
   return result.buffer;
+}
+
+/**
+ * Fetch and instantiate a WebAssembly module, streaming `.wasm.gz` through
+ * `DecompressionStream('gzip')` directly into `WebAssembly.instantiateStreaming`
+ * when supported so startup avoids buffering multiple full copies in RAM.
+ */
+export async function instantiateWasmModule(
+  wasmURL: string,
+  importObject: WebAssembly.Imports,
+): Promise<WebAssembly.WebAssemblyInstantiatedSource> {
+  const response = await fetch(wasmURL);
+  if (response.ok === false) {
+    throw new Error(
+      `Failed to fetch WASM from ${wasmURL}: ${response.status} ${response.statusText}`,
+    );
+  }
+
+  if (wasmURL.endsWith('.gz')) {
+    if (
+      typeof WebAssembly.instantiateStreaming === 'function' &&
+      typeof Response === 'function' &&
+      typeof DecompressionStream === 'function' &&
+      response.body != null &&
+      typeof response.body.pipeThrough === 'function'
+    ) {
+      const decompressedResponse = new Response(
+        response.body.pipeThrough(new DecompressionStream('gzip')),
+        {
+          headers: { 'Content-Type': 'application/wasm' },
+        },
+      );
+      return WebAssembly.instantiateStreaming(
+        decompressedResponse,
+        importObject,
+      );
+    }
+    const compressedData = await response.arrayBuffer();
+    const wasmSource = await decompressGzip(compressedData);
+    return WebAssembly.instantiate(wasmSource, importObject);
+  }
+
+  if (typeof WebAssembly.instantiateStreaming === 'function') {
+    return WebAssembly.instantiateStreaming(response, importObject);
+  }
+
+  const wasmSource = await response.arrayBuffer();
+  return WebAssembly.instantiate(wasmSource, importObject);
 }
 
 /**
@@ -65,22 +142,8 @@ async function initializeRslint(wasmURL: string): Promise<void> {
     go.argv = ['rslint', '--api'];
     console.log('go', go.importObject);
 
-    let wasmSource: BufferSource | WebAssembly.Module;
-
-    // Check if the URL is a gzip file
-    if (wasmURL.endsWith('.gz')) {
-      const response = await fetch(wasmURL);
-      const compressedData = await response.arrayBuffer();
-      wasmSource = await decompressGzip(compressedData);
-      const result = await WebAssembly.instantiate(wasmSource, go.importObject);
-      go.run(result.instance);
-    } else {
-      const result = await WebAssembly.instantiateStreaming(
-        fetch(wasmURL),
-        go.importObject,
-      );
-      go.run(result.instance);
-    }
+    const result = await instantiateWasmModule(wasmURL, go.importObject);
+    go.run(result.instance);
 
     console.log('Rslint worker initialized');
   } catch (error) {
@@ -91,23 +154,31 @@ async function initializeRslint(wasmURL: string): Promise<void> {
 
 export function encodeMessage(message: any): Uint8Array {
   // Serialize to JSON
-  const json = JSON.stringify(message);
+  const json = JSON.stringify(message) ?? '';
 
-  // Encode JSON string as UTF-8
-  const jsonBytes = encoder.encode(json);
+  // Fast path: encode directly into a single [4-byte LE length | payload] buffer
+  // sized for ASCII payloads, avoiding the intermediate Uint8Array + copy.
+  const initial = new Uint8Array(4 + json.length);
+  let buffer = initial;
+  const first = encoder.encodeInto(json, initial.subarray(4));
+  let len = first.written;
 
-  // Allocate 4 bytes for length + payload
-  const buffer = new Uint8Array(4 + jsonBytes.length);
-  const len = jsonBytes.length;
+  if (first.read < json.length) {
+    // Non-ASCII characters expanded beyond 1 byte per UTF-16 code unit;
+    // every remaining UTF-16 code unit encodes to at most 3 UTF-8 bytes.
+    const remaining = json.slice(first.read);
+    const grown = new Uint8Array(4 + len + remaining.length * 3);
+    grown.set(initial.subarray(4, 4 + len), 4);
+    const rest = encoder.encodeInto(remaining, grown.subarray(4 + len));
+    len += rest.written;
+    buffer = grown.subarray(0, 4 + len);
+  }
 
   // Write length as little endian
   buffer[0] = len & 0xff;
   buffer[1] = (len >>> 8) & 0xff;
   buffer[2] = (len >>> 16) & 0xff;
   buffer[3] = (len >>> 24) & 0xff;
-
-  // Copy payload after the 4-byte header
-  buffer.set(jsonBytes, 4);
 
   return buffer;
 }
@@ -121,12 +192,14 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
   const initWasm = deps.initializeWasm ?? initializeRslint;
 
   let stdin: Uint8Array[] = [];
+  let stdinHead = 0;
   let resumeStdin: (() => void) | undefined;
   let stdinPos = 0;
   let stderr = '';
   const decoder = new TextDecoder();
   let servicePromise: Promise<void> | undefined;
   let innerFs: any;
+  let writtenFiles = new Map<string, string>();
 
   async function ensureServiceIsRunning(): Promise<void> {
     if (!servicePromise) {
@@ -158,14 +231,17 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
     // Config is delivered per-request over IPC (data.config → Go HandleLint),
     // never read from the VFS, so the default volume only seeds the source
     // file and its tsconfig.
-    innerFs = memfs.Volume.fromJSON({
+    const initialFiles: Record<string, string> = {
       '/tsconfig.json': JSON.stringify(tsconfig),
       '/index.ts': 'let a:any; a.b = 10',
-    });
+    };
+    innerFs = memfs.Volume.fromJSON(initialFiles);
+    writtenFiles = new Map(Object.entries(initialFiles));
     // Store inner_fs globally so callers inspecting the worker global can access it
     (globalThis as any).__rslint_inner_fs = innerFs;
 
     stdin = [];
+    stdinHead = 0;
     resumeStdin = undefined;
     stdinPos = 0;
     stderr = '';
@@ -243,19 +319,28 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
         return;
       }
 
-      if (stdin.length === 0) {
+      if (stdinHead === stdin.length) {
         resumeStdin = () =>
           fs.read(fd, buffer, offset, length, position, callback);
         return;
       }
 
-      const first = stdin[0];
+      const first = stdin[stdinHead];
       const count = Math.max(0, Math.min(length, first.length - stdinPos));
       buffer.set(first.subarray(stdinPos, stdinPos + count), offset);
       stdinPos += count;
       if (stdinPos === first.length) {
-        stdin.shift();
+        // Release the consumed buffer immediately while keeping the array packed.
+        stdin[stdinHead] = EMPTY_CHUNK;
+        stdinHead++;
         stdinPos = 0;
+        if (stdinHead === stdin.length) {
+          stdin.length = 0;
+          stdinHead = 0;
+        } else if (stdinHead >= 64 && stdinHead * 2 >= stdin.length) {
+          stdin = stdin.slice(stdinHead);
+          stdinHead = 0;
+        }
       }
       callback(null, count);
     };
@@ -292,9 +377,19 @@ export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
         if (innerFs) {
           for (const [path, content] of Object.entries(data.fileContents)) {
             if (typeof content === 'string') {
+              const key = normalizeVfsPath(path);
+              if (
+                writtenFiles.get(key) === content &&
+                (typeof innerFs.existsSync !== 'function' ||
+                  innerFs.existsSync(path))
+              ) {
+                continue;
+              }
               try {
                 innerFs.writeFileSync(path, content);
+                writtenFiles.set(key, content);
               } catch (e) {
+                writtenFiles.delete(key);
                 console.warn(`Failed to write ${path} to VFS:`, e);
               }
             }
