@@ -2433,9 +2433,9 @@ func (f *entriesProbeCountingFS) GetAccessibleEntriesWithCompleteness(path tspat
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
-func (f *entriesProbeCountingFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+func (f *entriesProbeCountingFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	f.cachedEntriesCalls++
-	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, path)
+	return probe.Lookup(f.FS, path)
 }
 
 func warmDirectoryEntriesTree(fsys vfs.FS, dir string) {

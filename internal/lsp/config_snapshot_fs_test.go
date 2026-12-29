@@ -151,10 +151,59 @@ func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
 	selfSnap := newConfigSnapshotFS(base)
 	selfSnap.FS = selfSnap
 
+	for _, candidate := range []vfs.FS{
+		newConfigSnapshotFS(plainOverlay),
+		newFrozenLintTargetOverlayFS(base, plainFiles, tgt),
+		newCachedLintQueryFS(plainOverlay),
+		newCachedLintTargetOverlayFS(base, plainFiles, tgt),
+		newLintTrackingFS(newFrozenLintTargetOverlayFS(base, plainFiles, tgt)),
+	} {
+		if !hostfs.HasVirtualOverlayEntries(candidate) {
+			t.Fatalf("HasVirtualOverlayEntries(%T) = false, want true", candidate)
+		}
+	}
+
+	for _, candidate := range []vfs.FS{
+		nilSnapshot,
+		nilFrozen,
+		nilCached,
+		nilTracking,
+		&lintTrackingFS{},
+		newConfigSnapshotFS(base),
+		newCachedLintQueryFS(base),
+		newLintTrackingFS(base),
+	} {
+		if hostfs.HasVirtualOverlayEntries(candidate) {
+			t.Fatalf("HasVirtualOverlayEntries(%T) = true, want false", candidate)
+		}
+	}
+
 	for _, candidate := range []vfs.FS{mixedBase, mixedSnap, selfSnap} {
 		if hostfs.HasOverlayPackageJSON(candidate) {
 			t.Fatalf("cyclic HasOverlayPackageJSON(%T) = true, want false", candidate)
 		}
+		if hostfs.HasVirtualOverlayEntries(candidate) {
+			t.Fatalf("cyclic HasVirtualOverlayEntries(%T) = true, want false", candidate)
+		}
+	}
+
+	// configSnapshotFS and cachedLintQueryFS serve already-cached listings without
+	// triggering cold reads and stay bounded on cycles.
+	dir, ok := hostfs.RootedDirectoryPath(tspath.NormalizePath(t.TempDir()))
+	if !ok {
+		t.Fatal("expected valid rooted temp dir")
+	}
+	cachedQuery := newCachedLintQueryFS(base)
+	snap := newConfigSnapshotFS(cachedQuery)
+	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(snap, dir); hit {
+		t.Fatal("cold configSnapshotFS(cachedLintQueryFS) must report cache miss")
+	}
+	_ = cachedQuery.GetAccessibleEntriesWithCompleteness(dir)
+	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(snap, dir); !hit {
+		t.Fatal("warm configSnapshotFS(cachedLintQueryFS) must report cache hit")
+	}
+	if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(selfSnap, dir); hit {
+		t.Fatal("cyclic configSnapshotFS must terminate and report cache miss")
 	}
 }
 

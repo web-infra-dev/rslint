@@ -4040,14 +4040,49 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		if hostfs.HasOverlayPackageJSON(nilCanonical) {
 			t.Fatal("nil canonicalPathVFS must report false")
 		}
+		if hostfs.HasVirtualOverlayEntries(nilCanonical) {
+			t.Fatal("nil canonicalPathVFS must report false for HasVirtualOverlayEntries")
+		}
 		if hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: plainOverlay}) {
 			t.Fatal("canonicalPathVFS without virtual package.json must report false")
+		}
+		if !hostfs.HasVirtualOverlayEntries(&canonicalPathVFS{FS: plainOverlay}) {
+			t.Fatal("canonicalPathVFS wrapping plain virtual overlay must report true for HasVirtualOverlayEntries")
 		}
 		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: pkgOverlay}) {
 			t.Fatal("canonicalPathVFS wrapping overlay package.json must report true")
 		}
 		if !hostfs.HasOverlayPackageJSON(&canonicalPathVFS{FS: hostfs.BundledFS(hostfs.CachedFS(pkgOverlay.Snapshot()))}) {
 			t.Fatal("canonicalPathVFS wrapping bundled cached overlay package.json must report true")
+		}
+		if hostfs.HasVirtualOverlayEntries(&canonicalPathVFS{FS: osvfs.FS()}) {
+			t.Fatal("canonicalPathVFS wrapping plain disk FS must report false for HasVirtualOverlayEntries")
+		}
+
+		// canonicalPathVFS forwards CachedAccessibleEntriesWithCompleteness to warmed
+		// cached layers without bypassing overlays or overflowing on cycles.
+		dir := tspath.NormalizePath(t.TempDir())
+		writeProgramTestFiles(t, dir, map[string]string{"index.ts": "export const x = 1;\n"})
+		rootedDir, ok := hostfs.RootedDirectoryPath(dir)
+		if !ok {
+			t.Fatalf("expected rooted directory path for %q", dir)
+		}
+		cachedDisk := hostfs.NewCachedDiskFS()
+		canonical := &canonicalPathVFS{FS: cachedDisk}
+		if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(canonical, rootedDir); hit {
+			t.Fatal("cold canonicalPathVFS must report cache miss")
+		}
+		_ = hostfs.GetAccessibleEntriesWithCompleteness(cachedDisk, rootedDir)
+		if entries, hit := hostfs.CachedAccessibleEntriesWithCompleteness(canonical, rootedDir); !hit || !entries.IsComplete() {
+			t.Fatalf("warm canonicalPathVFS: got hit=%v complete=%v, want true, true", hit, entries.IsComplete())
+		}
+		if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(&canonicalPathVFS{FS: plainOverlay}, rootedDir); hit {
+			t.Fatal("canonicalPathVFS over virtual overlay must report cache miss")
+		}
+		cyclicCanonical := &canonicalPathVFS{}
+		cyclicCanonical.FS = cyclicCanonical
+		if _, hit := hostfs.CachedAccessibleEntriesWithCompleteness(cyclicCanonical, rootedDir); hit {
+			t.Fatal("cyclic canonicalPathVFS must terminate and report cache miss")
 		}
 	})
 
@@ -4057,14 +4092,33 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		if hostfs.HasOverlayPackageJSON(nilScoped) {
 			t.Fatal("nil scopedOverrideVFS must report false")
 		}
+		if hostfs.HasVirtualOverlayEntries(nilScoped) {
+			t.Fatal("nil scopedOverrideVFS must report false for HasVirtualOverlayEntries")
+		}
 		if hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(osvfs.FS(), plainOverlay, nil, nil, nil, nil)) {
 			t.Fatal("scopedOverrideVFS without virtual package.json must report false")
+		}
+		if !hostfs.HasVirtualOverlayEntries(newScopedOverrideVFS(osvfs.FS(), plainOverlay, nil, nil, nil, nil)) {
+			t.Fatal("scopedOverrideVFS with plain baseOverlay must report true for HasVirtualOverlayEntries")
 		}
 		if !hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(osvfs.FS(), pkgOverlay, nil, nil, nil, nil)) {
 			t.Fatal("scopedOverrideVFS with package.json in baseOverlay must report true")
 		}
 		if !hostfs.HasOverlayPackageJSON(newScopedOverrideVFS(pkgOverlay, nil, nil, nil, nil, nil)) {
 			t.Fatal("scopedOverrideVFS with package.json in underlying FS must report true")
+		}
+		withOverrideFile := newScopedOverrideVFS(
+			osvfs.FS(),
+			nil,
+			nil,
+			nil,
+			map[string]selectedDirectBuffer{
+				"/repo/src/a.ts": {path: "/repo/src/a.ts", content: "export const a = 1;"},
+			},
+			nil,
+		)
+		if !hostfs.HasVirtualOverlayEntries(withOverrideFile) {
+			t.Fatal("scopedOverrideVFS with file in overrideView must report true for HasVirtualOverlayEntries")
 		}
 		withOverridePkg := newScopedOverrideVFS(
 			osvfs.FS(),
@@ -4083,6 +4137,9 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		cyclicScoped.FS = cyclicScoped
 		if hostfs.HasOverlayPackageJSON(cyclicScoped) {
 			t.Fatal("cyclic scopedOverrideVFS must return false")
+		}
+		if hostfs.HasVirtualOverlayEntries(cyclicScoped) {
+			t.Fatal("cyclic scopedOverrideVFS must return false for HasVirtualOverlayEntries")
 		}
 	})
 }

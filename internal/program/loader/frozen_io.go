@@ -256,14 +256,13 @@ func (f *frozenIdentityFS) HasCachedMetadata() bool {
 	return hostfs.HasCachedMetadata(f.FS)
 }
 
-var _ hostfs.OverlayManifestFS = (*frozenIdentityFS)(nil)
+var (
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*frozenIdentityFS)(nil)
+	_ hostfs.OverlayProbeFS                     = (*frozenIdentityFS)(nil)
+)
 
-func (f *frozenIdentityFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (f *frozenIdentityFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return f != nil && probe.Has(f.FS)
-}
-
-func (f *frozenIdentityFS) HasVirtualOverlayEntries() bool {
-	return f != nil && hostfs.HasVirtualOverlayEntries(f.FS)
 }
 
 func (f *frozenIdentityFS) NextSourceFS() vfs.FS {
@@ -300,11 +299,11 @@ func (f *frozenIdentityFS) GetAccessibleEntriesWithCompleteness(path tspath.Root
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
 }
 
-func (f *frozenIdentityFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+func (f *frozenIdentityFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	if f == nil {
 		return hostfs.AccessibleDirectoryEntries{}, false
 	}
-	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
+	return probe.Lookup(f.FS, f.ioDirPath(path))
 }
 
 func (f *frozenIdentityFS) Stat(path tspath.RootedPath) vfs.FileInfo {
@@ -679,14 +678,13 @@ func (f *frozenFileSystem) HasCachedMetadata() bool {
 	return hostfs.HasCachedMetadata(f.FS)
 }
 
-var _ hostfs.OverlayManifestFS = (*frozenFileSystem)(nil)
+var (
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*frozenFileSystem)(nil)
+	_ hostfs.OverlayProbeFS                     = (*frozenFileSystem)(nil)
+)
 
-func (f *frozenFileSystem) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (f *frozenFileSystem) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return f != nil && probe.Has(f.FS)
-}
-
-func (f *frozenFileSystem) HasVirtualOverlayEntries() bool {
-	return f != nil && hostfs.HasVirtualOverlayEntries(f.FS)
 }
 
 func (f *frozenFileSystem) NextSourceFS() vfs.FS {
@@ -723,11 +721,11 @@ func (f *frozenFileSystem) GetAccessibleEntriesWithCompleteness(path tspath.Root
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
 }
 
-func (f *frozenFileSystem) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+func (f *frozenFileSystem) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	if f == nil {
 		return hostfs.AccessibleDirectoryEntries{}, false
 	}
-	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, f.ioDirPath(path))
+	return probe.Lookup(f.FS, f.ioDirPath(path))
 }
 
 func (f *frozenFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {

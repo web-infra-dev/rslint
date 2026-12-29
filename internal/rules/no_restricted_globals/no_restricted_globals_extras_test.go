@@ -50,6 +50,22 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 				}},
 				Globals: map[string]any{"window": "readonly"},
 			},
+			// ---- Binder parity: `export import` lives only in container.Symbol().Exports(),
+			// never in container.Locals, so checkGlobalObject must respect it via utils.IsShadowed ----
+			{
+				Code: `namespace NS { export const X = { foo: 1 }; } export import window = NS.X; window.foo;`,
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			{
+				Code: `namespace Outer { namespace NS { export const X = { foo: 1 }; } export import window = NS.X; window.foo; }`,
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
 
 			// ---- Dimension 4: parenthesized / assertion-wrapped receiver ----
 			// ESLint's own astUtils.isSpecificMemberAccess / getStaticPropertyName
@@ -575,6 +591,28 @@ func TestNoRestrictedGlobalsLargeGlobalObjectsLazyLoading(t *testing.T) {
 	// File with no configured global-object references: zero inline global loads.
 	if diags, loads := runWithLazyGlobals(`const x = 1; bar.baz();`, inline); diags != 0 || loads != 0 {
 		t.Fatalf("unrelated file: got diags=%d loads=%d, want 0, 0", diags, loads)
+	}
+
+	// Parse-error files with a local global-object binding must still respect shadowing.
+	if diags, _ := runWithLazyGlobals(`function f(customGlobal5: any) { customGlobal5.foo(); if ( }`, inline); diags != 0 {
+		t.Fatalf("parse-error shadowed file: got diags=%d, want 0", diags)
+	}
+
+	// Rule registers only KindIdentifier (no FunctionExpression/ClassExpression or exit listeners).
+	sample := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/listeners.ts", PathKey: "/listeners.ts"}, `window.foo();`, core.ScriptKindTS)
+	binder.BindSourceFile(sample)
+	sampleCtx := (rule.RuleContext{
+		SourceFile: sample,
+		Globals: rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{
+			globals: map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly},
+		}),
+	}).WithFileCache(rule.NewFileCache())
+	sampleListeners := NoRestrictedGlobalsRule.Run(sampleCtx, []any{map[string]any{
+		"globals":           []any{"foo"},
+		"checkGlobalObject": true,
+	}})
+	if len(sampleListeners) != 1 || sampleListeners[ast.KindIdentifier] == nil {
+		t.Fatalf("expected only KindIdentifier listener, got %d listeners", len(sampleListeners))
 	}
 
 	// Property names matching configured global objects do not trigger global loads.

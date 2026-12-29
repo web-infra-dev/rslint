@@ -145,11 +145,25 @@ type AccessibleDirectoryEntriesFS interface {
 	GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) AccessibleDirectoryEntries
 }
 
+// CachedDirectoryEntriesProbe bounds unwrap depth when delegating
+// [CachedAccessibleDirectoryEntriesFS] lookups across VFS wrapper layers.
+type CachedDirectoryEntriesProbe struct {
+	depth int
+}
+
+// Lookup queries an already-cached directory listing for path from fsys while
+// advancing the shared unwrap depth bound.
+func (p CachedDirectoryEntriesProbe) Lookup(fsys vfs.FS, path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+	return cachedAccessibleEntriesWithCompleteness(fsys, path, p.depth+1)
+}
+
 // CachedAccessibleDirectoryEntriesFS is implemented by VFS wrappers that cache
-// directory listings and can report an already-cached listing without issuing
-// any underlying filesystem calls on cache miss.
+// directory listings (or forward lookups to a wrapped cache) and can report an
+// already-cached listing without issuing any underlying filesystem calls on
+// cache miss. Delegating wrappers should call probe.Lookup(child, path) so the
+// unwrap depth bound is preserved across layers.
 type CachedAccessibleDirectoryEntriesFS interface {
-	CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool)
+	CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool)
 }
 
 // CachedAccessibleEntriesWithCompleteness returns an already-cached directory
@@ -157,9 +171,13 @@ type CachedAccessibleDirectoryEntriesFS interface {
 // returns ok == false whenever no cached listing is available or when an
 // uncached overlay layer may supply virtual entries outside the cached listing.
 func CachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
-	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+	return cachedAccessibleEntriesWithCompleteness(fsys, path, 0)
+}
+
+func cachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDirectoryPath, depth int) (AccessibleDirectoryEntries, bool) {
+	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
 		if cached, ok := fsys.(CachedAccessibleDirectoryEntriesFS); ok {
-			return cached.CachedAccessibleEntriesWithCompleteness(path)
+			return cached.CachedAccessibleEntriesWithCompleteness(path, CachedDirectoryEntriesProbe{depth: depth})
 		}
 		if overlay, ok := fsys.(*OverlayVFS); ok {
 			if len(overlay.VirtualFiles) > 0 {
@@ -177,59 +195,6 @@ func CachedAccessibleEntriesWithCompleteness(fsys vfs.FS, path tspath.RootedDire
 		return AccessibleDirectoryEntries{}, false
 	}
 	return AccessibleDirectoryEntries{}, false
-}
-
-// HasVirtualOverlayEntries reports whether fsys or any wrapped filesystem
-// contains an [OverlayVFS] with at least one virtual file entry.
-func HasVirtualOverlayEntries(fsys vfs.FS) bool {
-	for depth := 0; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
-		if checker, ok := fsys.(interface{ HasVirtualOverlayEntries() bool }); ok {
-			return checker.HasVirtualOverlayEntries()
-		}
-		switch current := fsys.(type) {
-		case *OverlayVFS:
-			if current == nil {
-				return false
-			}
-			if len(current.VirtualFiles) > 0 {
-				return true
-			}
-			fsys = current.fs
-			continue
-		case *bundledBOMSourceFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.base
-			continue
-		case *cachedBOMSourceFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
-			continue
-		case *bomTrackingDiskFS:
-			if current == nil {
-				return false
-			}
-			fsys = current.FS
-			continue
-		}
-		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
-			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
-				fsys = next
-				continue
-			}
-		}
-		if baseProvider, ok := fsys.(interface{ BaseFS() vfs.FS }); ok {
-			if next := baseProvider.BaseFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
-				fsys = next
-				continue
-			}
-		}
-		return false
-	}
-	return false
 }
 
 type directoryEntriesCompletenessFS interface {

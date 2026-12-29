@@ -61,7 +61,7 @@ func getParsedOptions(ctx rule.RuleContext, options []any) PreferPromiseRejectEr
 }
 
 type candidateExecutor struct {
-	newExpr    *ast.Node
+	end        int
 	rejectName string
 }
 
@@ -96,6 +96,12 @@ func (r *ruleRunner) typeAtLocationIsLikePromise(node *ast.Node) bool {
 	return typeutil.IsPromiseConstructorLike(r.prog, r.ctx.TypeChecker, t) || typeutil.IsPromiseLike(r.prog, r.ctx.TypeChecker, t)
 }
 
+func (r *ruleRunner) pruneStack(pos int) {
+	for n := len(r.stack); n > 0 && r.stack[n-1].end <= pos; n-- {
+		r.stack = r.stack[:n-1]
+	}
+}
+
 func (r *ruleRunner) onNewExpression(node *ast.Node) {
 	newExpr := node.AsNewExpression()
 	if newExpr == nil || newExpr.Arguments == nil || len(newExpr.Arguments.Nodes) == 0 {
@@ -113,16 +119,11 @@ func (r *ruleRunner) onNewExpression(node *ast.Node) {
 	if rejectParam == nil || !ast.IsIdentifier(rejectParam.Name()) || rejectParam.Initializer != nil || rejectParam.DotDotDotToken != nil {
 		return
 	}
+	r.pruneStack(node.Pos())
 	r.stack = append(r.stack, candidateExecutor{
-		newExpr:    node,
+		end:        node.End(),
 		rejectName: rejectParam.Name().Text(),
 	})
-}
-
-func (r *ruleRunner) onNewExpressionExit(node *ast.Node) {
-	if n := len(r.stack); n > 0 && r.stack[n-1].newExpr == node {
-		r.stack = r.stack[:n-1]
-	}
 }
 
 func (r *ruleRunner) onCallExpression(node *ast.Node) {
@@ -151,6 +152,10 @@ func (r *ruleRunner) onCallExpression(node *ast.Node) {
 		}
 	case ast.KindIdentifier:
 		// reject(...)
+		if len(r.stack) == 0 {
+			return
+		}
+		r.pruneStack(node.Pos())
 		if len(r.stack) == 0 {
 			return
 		}
@@ -233,18 +238,16 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 		}
 		r.stack = r.stackBuf[:0]
 		// Executor tracking requires a `new` expression; `new` is a reserved
-		// keyword and cannot appear via escapes in valid syntax. Skipping the
-		// NewExpression enter/exit pair on files without `new` preserves the
-		// linter's enter-only simpleVisitor fast path.
+		// keyword and cannot appear via escapes in valid syntax. Skipping
+		// NewExpression on files without `new` avoids unused listener dispatch.
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "new") {
 			return rule.RuleListeners{
 				ast.KindCallExpression: r.onCallExpression,
 			}
 		}
 		return rule.RuleListeners{
-			ast.KindNewExpression:                      r.onNewExpression,
-			rule.ListenerOnExit(ast.KindNewExpression): r.onNewExpressionExit,
-			ast.KindCallExpression:                     r.onCallExpression,
+			ast.KindNewExpression:  r.onNewExpression,
+			ast.KindCallExpression: r.onCallExpression,
 		}
 	},
 })

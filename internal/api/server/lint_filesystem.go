@@ -22,11 +22,12 @@ type canonicalPathVFS struct {
 }
 
 var (
-	_ hostfs.AccessibleDirectoryEntriesFS = (*canonicalPathVFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*canonicalPathVFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS       = (*canonicalPathVFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*canonicalPathVFS)(nil)
+	_ hostfs.OverlayProbeFS                     = (*canonicalPathVFS)(nil)
 )
 
-func (fs *canonicalPathVFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (fs *canonicalPathVFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fs != nil && probe.Has(fs.FS)
 }
 
@@ -35,6 +36,13 @@ func (fs *canonicalPathVFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 		return hostfs.AccessibleDirectoryEntries{}
 	}
 	return hostfs.GetAccessibleEntriesWithCompleteness(fs.FS, path)
+}
+
+func (fs *canonicalPathVFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
+	if fs == nil {
+		return hostfs.AccessibleDirectoryEntries{}, false
+	}
+	return probe.Lookup(fs.FS, path)
 }
 
 func (fs *canonicalPathVFS) HasCachedMetadata() bool {
@@ -534,10 +542,10 @@ var (
 	_ vfs.FS                              = (*scopedOverrideVFS)(nil)
 	_ utils.BOMSource                     = (*scopedOverrideVFS)(nil)
 	_ hostfs.AccessibleDirectoryEntriesFS = (*scopedOverrideVFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*scopedOverrideVFS)(nil)
+	_ hostfs.OverlayProbeFS               = (*scopedOverrideVFS)(nil)
 )
 
-func (f *scopedOverrideVFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (f *scopedOverrideVFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return f != nil && (probe.Has(&f.overrideView) || probe.Has(f.baseOverlay) || probe.Has(f.FS))
 }
 

@@ -19,11 +19,12 @@ type configSnapshotFS struct {
 }
 
 var (
-	_ hostfs.AccessibleDirectoryEntriesFS = (*configSnapshotFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*configSnapshotFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS       = (*configSnapshotFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*configSnapshotFS)(nil)
+	_ hostfs.OverlayProbeFS                     = (*configSnapshotFS)(nil)
 )
 
-func (fsys *configSnapshotFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (fsys *configSnapshotFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fsys != nil && probe.Has(fsys.FS)
 }
 
@@ -32,6 +33,13 @@ func (fsys *configSnapshotFS) GetAccessibleEntriesWithCompleteness(path tspath.R
 		return hostfs.AccessibleDirectoryEntries{}
 	}
 	return hostfs.GetAccessibleEntriesWithCompleteness(fsys.FS, path)
+}
+
+func (fsys *configSnapshotFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
+	if fsys == nil {
+		return hostfs.AccessibleDirectoryEntries{}, false
+	}
+	return probe.Lookup(fsys.FS, path)
 }
 
 func newConfigSnapshotFS(fsys vfs.FS) *configSnapshotFS {

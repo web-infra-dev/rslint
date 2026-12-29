@@ -436,10 +436,10 @@ func TestPreferPromiseRejectErrorsSkipsNewListenersWithoutNew(t *testing.T) {
 		PathKey:  "/with-new.ts",
 	}, "new Promise((_, reject) => reject(5));", core.ScriptKindTS)
 	newListeners := PreferPromiseRejectErrorsRule.Run(rule.RuleContext{SourceFile: withNew}, nil)
-	if len(newListeners) != 3 ||
+	if len(newListeners) != 2 ||
 		newListeners[ast.KindCallExpression] == nil ||
 		newListeners[ast.KindNewExpression] == nil ||
-		newListeners[rule.ListenerOnExit(ast.KindNewExpression)] == nil {
-		t.Fatalf("expected call + new enter/exit listeners with new, got %d listeners", len(newListeners))
+		newListeners[rule.ListenerOnExit(ast.KindNewExpression)] != nil {
+		t.Fatalf("expected enter-only call + new listeners with new (no exit listeners), got %d listeners", len(newListeners))
 	}
 }

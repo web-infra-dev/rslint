@@ -657,11 +657,11 @@ type configDepTrackingFS struct {
 
 var (
 	_ hostfs.AccessibleDirectoryEntriesFS = (*configDepTrackingFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*configDepTrackingFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*speculativeConfigFS)(nil)
+	_ hostfs.OverlayProbeFS               = (*configDepTrackingFS)(nil)
+	_ hostfs.OverlayProbeFS               = (*speculativeConfigFS)(nil)
 )
 
-func (d *configDepTrackingFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (d *configDepTrackingFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return d != nil && (probe.Has(d.FS) || probe.Has(d.lookup))
 }
 

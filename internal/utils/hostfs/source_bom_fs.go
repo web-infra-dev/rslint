@@ -202,7 +202,7 @@ var (
 	_ vfs.FS                       = (*bomTrackingDiskFS)(nil)
 	_ utils.BOMSource              = (*bomTrackingDiskFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*bomTrackingDiskFS)(nil)
-	_ overlayManifestFS            = (*bomTrackingDiskFS)(nil)
+	_ overlayProbeFS               = (*bomTrackingDiskFS)(nil)
 )
 
 func newBOMTrackingDiskFS(
@@ -264,11 +264,11 @@ func (f *bomTrackingDiskFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 	return getAccessibleEntriesComplete(f.FS, path)
 }
 
-func (f *bomTrackingDiskFS) hasOverlayPackageJSON(depth int, state *overlayManifestProbeState) bool {
+func (f *bomTrackingDiskFS) probeOverlay(depth int, state *overlayProbeState) bool {
 	if f == nil {
 		return false
 	}
-	return hasOverlayPackageJSON(f.FS, depth+1, state)
+	return probeOverlay(f.FS, depth+1, state)
 }
 
 // Writes and removals invalidate the tracked generation both before and after
@@ -434,7 +434,7 @@ var (
 	_ utils.BOMSource                    = (*cachedBOMSourceFS)(nil)
 	_ AccessibleDirectoryEntriesFS       = (*cachedBOMSourceFS)(nil)
 	_ CachedAccessibleDirectoryEntriesFS = (*cachedBOMSourceFS)(nil)
-	_ overlayManifestFS                  = (*cachedBOMSourceFS)(nil)
+	_ overlayProbeFS                     = (*cachedBOMSourceFS)(nil)
 )
 
 func (f *cachedBOMSourceFS) NextSourceFS() vfs.FS {
@@ -448,11 +448,11 @@ func (f *cachedBOMSourceFS) InvalidateSourceFS(timestampsOnly bool) {
 
 func (f *cachedBOMSourceFS) HasCachedMetadata() bool { return true }
 
-func (f *cachedBOMSourceFS) hasOverlayPackageJSON(depth int, state *overlayManifestProbeState) bool {
+func (f *cachedBOMSourceFS) probeOverlay(depth int, state *overlayProbeState) bool {
 	if f == nil {
 		return false
 	}
-	return hasOverlayPackageJSON(f.FS, depth+1, state)
+	return probeOverlay(f.FS, depth+1, state)
 }
 
 func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
@@ -517,7 +517,7 @@ func (f *cachedBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.Roo
 	return actual
 }
 
-func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+func (f *cachedBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, _ CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool) {
 	if f == nil {
 		return AccessibleDirectoryEntries{}, false
 	}
@@ -558,7 +558,7 @@ var (
 	_ utils.BOMSource                    = (*bundledBOMSourceFS)(nil)
 	_ AccessibleDirectoryEntriesFS       = (*bundledBOMSourceFS)(nil)
 	_ CachedAccessibleDirectoryEntriesFS = (*bundledBOMSourceFS)(nil)
-	_ overlayManifestFS                  = (*bundledBOMSourceFS)(nil)
+	_ overlayProbeFS                     = (*bundledBOMSourceFS)(nil)
 )
 
 func (f *bundledBOMSourceFS) NextSourceFS() vfs.FS {
@@ -573,11 +573,11 @@ func (f *bundledBOMSourceFS) HasCachedMetadata() bool {
 	return HasCachedMetadata(f.base)
 }
 
-func (f *bundledBOMSourceFS) hasOverlayPackageJSON(depth int, state *overlayManifestProbeState) bool {
+func (f *bundledBOMSourceFS) probeOverlay(depth int, state *overlayProbeState) bool {
 	if f == nil {
 		return false
 	}
-	return hasOverlayPackageJSON(f.base, depth+1, state)
+	return probeOverlay(f.base, depth+1, state)
 }
 
 func (f *bundledBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
@@ -601,9 +601,9 @@ func (f *bundledBOMSourceFS) GetAccessibleEntriesWithCompleteness(path tspath.Ro
 	return getAccessibleEntriesComplete(f.base, path)
 }
 
-func (f *bundledBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (AccessibleDirectoryEntries, bool) {
+func (f *bundledBOMSourceFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe CachedDirectoryEntriesProbe) (AccessibleDirectoryEntries, bool) {
 	if f == nil || bundled.IsBundled(path.AsString()) {
 		return AccessibleDirectoryEntries{}, false
 	}
-	return CachedAccessibleEntriesWithCompleteness(f.base, path)
+	return probe.Lookup(f.base, path)
 }
