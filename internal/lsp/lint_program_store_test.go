@@ -3880,3 +3880,294 @@ func TestLintProgramStoreWatchedBrokenDeclarationSymlinkNonScriptTargetCreated(t
 		})
 	}
 }
+
+func TestLintProgramStoreWatchedExtendedConfigRechecksCandidateProjectPriority(t *testing.T) {
+	// parserOptions.project: ["./app/tsconfig.a.json", "./app/tsconfig.b.json"].
+	// When app/index.ts is owned by B while A's extended tsconfig.base initially
+	// excludes index.ts (whether A is only in projectMetadata or already resident
+	// for another file), updating tsconfig.base to include index.ts must trigger
+	// an open-document refresh so index.ts switches from B to A.
+	for _, aResident := range []bool{false, true} {
+		name := "candidate-metadata-only"
+		if aResident {
+			name = "candidate-resident"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			s := f.server
+			s.initialized = true
+			s.backgroundCtx = context.Background()
+			s.outgoingQueue = make(chan *lsproto.Message, 64)
+
+			const indexText = "export function f(s: string | null) { return s!; }\n"
+			const otherText = "export const other = 1;\n"
+			basePath := f.writeFile(t, "app/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":true},"files":["other.ts"]}`)
+			cfgA := f.writeFile(t, "app/tsconfig.a.json", `{"extends":"./tsconfig.base"}`)
+			cfgB := f.writeFile(t, "app/tsconfig.b.json", `{"compilerOptions":{"noLib":true,"strictNullChecks":false},"files":["index.ts"]}`)
+			otherA := f.writeFile(t, "app/other.ts", otherText)
+			indexA := f.writeFile(t, "app/index.ts", indexText)
+
+			cfgUnrelated := f.writeFile(t, "pkg-other/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexUnrelated := f.writeFile(t, "pkg-other/src/index.ts", "export const u = 1;\n")
+
+			uriIndex := documentURIFromPath(indexA)
+			uriOther := documentURIFromPath(otherA)
+			uriUnrelated := documentURIFromPath(indexUnrelated)
+			s.documents[uriIndex] = indexText
+			s.documents[uriUnrelated] = "export const u = 1;\n"
+			if aResident {
+				s.documents[uriOther] = otherText
+			}
+
+			installJSConfigsForTest(s, map[string]config.RslintConfig{
+				s.cwd: {
+					{
+						Files:           []string{"app/**/*.ts"},
+						Plugins:         []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./app/tsconfig.a.json", "./app/tsconfig.b.json"}}},
+						Rules:           config.Rules{"@typescript-eslint/no-unnecessary-type-assertion": "error"},
+					},
+					{
+						Files:           []string{"pkg-other/**/*.ts"},
+						LanguageOptions: &config.LanguageOptions{ParserOptions: &config.ParserOptions{Project: config.ProjectPaths{"./pkg-other/tsconfig.json"}}},
+						Rules:           config.Rules{"no-debugger": "error"},
+					},
+				},
+			})
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+
+			if aResident {
+				if err := s.pushDiagnostics(context.Background(), uriOther); err != nil {
+					t.Fatalf("initial pushDiagnostics(other.ts): %v", err)
+				}
+			}
+			if err := s.pushDiagnostics(context.Background(), uriIndex); err != nil {
+				t.Fatalf("initial pushDiagnostics(index.ts): %v", err)
+			}
+			if err := s.pushDiagnostics(context.Background(), uriUnrelated); err != nil {
+				t.Fatalf("initial pushDiagnostics(pkg-other): %v", err)
+			}
+
+			keyA := lintProgramLexicalPathID(cfgA, s.fs)
+			keyB := lintProgramLexicalPathID(cfgB, s.fs)
+			keyUnrelated := lintProgramLexicalPathID(cfgUnrelated, s.fs)
+			progUnrelated1 := f.store.programs[keyUnrelated].program
+
+			if f.store.documentPrograms[uriIndex] != keyB {
+				t.Fatalf("initial owner of index.ts = %q, want tsconfig.b.json (%q)", f.store.documentPrograms[uriIndex], keyB)
+			}
+			if len(s.diagnostics[uriIndex]) != 1 || s.diagnostics[uriIndex][0].RuleName != "@typescript-eslint/no-unnecessary-type-assertion" {
+				t.Fatalf("initial index.ts diagnostics under B (strictNullChecks=false) = %+v, want 1 no-unnecessary-type-assertion", s.diagnostics[uriIndex])
+			}
+			if !aResident && f.store.projectMetadata[cfgA] == nil {
+				t.Fatal("expected tsconfig.a.json cached in projectMetadata")
+			}
+
+			// Update tsconfig.base to include index.ts and send watched Changed.
+			f.writeFile(t, "app/tsconfig.base", `{"compilerOptions":{"noLib":true,"strictNullChecks":true},"files":["other.ts","index.ts"]}`)
+			genBefore := s.docGeneration[uriIndex]
+			select {
+			case <-s.refreshCh:
+			default:
+			}
+			if err := s.handleDidChangeWatchedFiles(context.Background(), &lsproto.DidChangeWatchedFilesParams{
+				Changes: []*lsproto.FileEvent{{
+					Uri:  documentURIFromPath(basePath),
+					Type: lsproto.FileChangeTypeChanged,
+				}},
+			}); err != nil {
+				t.Fatalf("handleDidChangeWatchedFiles(tsconfig.base): %v", err)
+			}
+
+			if s.docGeneration[uriIndex] == genBefore {
+				t.Fatal("updating candidate A's extended tsconfig.base did not invalidate open index.ts owned by B")
+			}
+			select {
+			case <-s.refreshCh:
+			default:
+				t.Fatal("updating candidate A's extended tsconfig.base did not signal RefreshDiagnostics")
+			}
+			if f.store.projectMetadata[cfgA] != nil {
+				t.Fatal("stale tsconfig.a.json metadata was retained after tsconfig.base changed")
+			}
+			if f.store.programs[keyUnrelated] == nil || f.store.programs[keyUnrelated].program != progUnrelated1 {
+				t.Fatal("updating app/tsconfig.base evicted unrelated pkg-other Program")
+			}
+
+			// Re-linting index.ts must switch ownership from B to A and clear the
+			// strictNullChecks=false diagnostic.
+			if err := s.pushDiagnostics(context.Background(), uriIndex); err != nil {
+				t.Fatalf("refreshed pushDiagnostics(index.ts): %v", err)
+			}
+			if f.store.documentPrograms[uriIndex] != keyA {
+				t.Fatalf("refreshed owner of index.ts = %q, want tsconfig.a.json (%q)", f.store.documentPrograms[uriIndex], keyA)
+			}
+			if len(s.diagnostics[uriIndex]) != 0 {
+				t.Fatalf("expected 0 diagnostics under A (strictNullChecks=true), got %+v", s.diagnostics[uriIndex])
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreWatchedSymlinkedRootTsconfigPhysicalTargetInvalidates(t *testing.T) {
+	for _, evicted := range []bool{false, true} {
+		name := "resident"
+		if evicted {
+			name = "evicted"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			if evicted {
+				f.store.maxPrograms = 1
+			}
+
+			templatePath := f.writeFile(t, "app/tsconfig.template", `{"compilerOptions":{"noLib":true,"strictNullChecks":false},"include":["src/**/*.ts"]}`)
+			cfgPath := tspath.ResolvePath(f.root, "app/tsconfig.json")
+			if err := os.Symlink("tsconfig.template", cfgPath); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			const indexText = "export const x: string = null;\n"
+			indexPath := f.writeFile(t, "app/src/index.ts", indexText)
+
+			cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b = 1;\n")
+
+			f.server.documents[documentURIFromPath(indexPath)] = indexText
+			f.server.documents[documentURIFromPath(indexB)] = "export const b = 1;\n"
+
+			prog1 := f.load(t, cfgPath, indexPath)
+			rootedIndex := tspath.RootedFilePathFromAbsolute(indexPath)
+			if diags := prog1.GetSemanticDiagnostics(context.Background(), prog1.GetSourceFile(rootedIndex)); len(diags) != 0 {
+				t.Fatalf("initial diagnostics = %v, want 0", diags)
+			}
+			_ = f.load(t, cfgB, indexB)
+
+			keyA := lintProgramLexicalPathID(cfgPath, f.server.fs)
+			if evicted {
+				if f.store.programs[keyA] != nil || f.store.evictedPrograms[keyA] == nil {
+					t.Fatal("expected app evicted into evictedPrograms")
+				}
+			} else if f.store.programs[keyA] == nil {
+				t.Fatal("expected app resident")
+			}
+
+			// Modify the non-JSON physical symlink target app/tsconfig.template.
+			f.writeFile(t, "app/tsconfig.template", `{"compilerOptions":{"noLib":true,"strictNullChecks":true},"include":["src/**/*.ts"]}`)
+			update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(templatePath),
+				Type: lsproto.FileChangeTypeChanged,
+			}})
+			if !update.fullRefresh {
+				t.Fatal("modifying physical symlink target app/tsconfig.template did not trigger fullRefresh")
+			}
+			if len(f.store.programs) != 0 || len(f.store.evictedPrograms) != 0 {
+				t.Fatal("modifying symlinked root tsconfig physical target retained stale Programs")
+			}
+
+			prog2 := f.load(t, cfgPath, indexPath)
+			foundNullError := false
+			for _, d := range prog2.GetSemanticDiagnostics(context.Background(), prog2.GetSourceFile(rootedIndex)) {
+				if d.Code() == 2322 {
+					foundNullError = true
+				}
+			}
+			if !foundNullError {
+				t.Fatal("reloaded app did not pick up strictNullChecks from updated app/tsconfig.template")
+			}
+		})
+	}
+}
+
+func TestLintProgramStoreWatchedDeletedDottedDirectoryContainingExtendedConfigInvalidates(t *testing.T) {
+	for _, mode := range []string{"resident", "evicted", "metadata"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newMultiProjectStoreFixture(t)
+			if mode == "evicted" {
+				f.store.maxPrograms = 1
+			}
+
+			f.writeFile(t, "config.v1/base.json", `{"compilerOptions":{"strictNullChecks":false}}`)
+			cfgA := f.writeFile(t, "app/tsconfig.json", `{"extends":"../config.v1/base.json","compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			const indexText = "export const x: string = null;\n"
+			indexA := f.writeFile(t, "app/src/index.ts", indexText)
+
+			cfgB := f.writeFile(t, "pkg-b/tsconfig.json", `{"compilerOptions":{"noLib":true},"include":["src/**/*.ts"]}`)
+			indexB := f.writeFile(t, "pkg-b/src/index.ts", "export const b = 1;\n")
+
+			uriA := documentURIFromPath(indexA)
+			uriB := documentURIFromPath(indexB)
+			f.server.documents[uriB] = "export const b = 1;\n"
+
+			hasNullError := func(prog *compiler.Program) bool {
+				rootedIndexA := tspath.RootedFilePathFromAbsolute(indexA)
+				for _, d := range prog.GetSemanticDiagnostics(context.Background(), prog.GetSourceFile(rootedIndexA)) {
+					if d.Code() == 2322 {
+						return true
+					}
+				}
+				return false
+			}
+
+			if mode == "metadata" {
+				_ = f.load(t, cfgB, indexB)
+				_, loadMeta, finalize := f.store.Request(
+					context.Background(),
+					uriA,
+					lspConfigTarget(indexA, f.root, f.server.fs),
+				)
+				if _, ok, err := loadMeta(cfgA); err != nil || !ok {
+					t.Fatalf("loadMetadata(app): ok=%v err=%v", ok, err)
+				}
+				finalize()
+				if f.store.projectMetadata[cfgA] == nil {
+					t.Fatal("expected app/tsconfig.json cached in projectMetadata")
+				}
+			} else {
+				f.server.documents[uriA] = indexText
+				progA1 := f.load(t, cfgA, indexA)
+				if hasNullError(progA1) {
+					t.Fatal("expected 0 TS2322 diagnostics while ../config.v1/base.json sets strictNullChecks=false")
+				}
+				_ = f.load(t, cfgB, indexB)
+			}
+
+			// Deleting an unrelated extensionless file (LICENSE) must not trigger invalidation.
+			licensePath := f.writeFile(t, "LICENSE", "MIT\n")
+			if err := os.Remove(licensePath); err != nil {
+				t.Fatal(err)
+			}
+			unrelatedUpdate := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(licensePath),
+				Type: lsproto.FileChangeTypeDeleted,
+			}})
+			if unrelatedUpdate.needsRefresh() {
+				t.Fatalf("deleting unrelated extensionless LICENSE unexpectedly triggered refresh: %+v", unrelatedUpdate)
+			}
+
+			// Delete the dotted directory config.v1 and send only the directory-level Deleted event.
+			configDir := tspath.ResolvePath(f.root, "config.v1")
+			if err := os.RemoveAll(configDir); err != nil {
+				t.Fatal(err)
+			}
+			update := f.store.didChangeWatchedFiles([]*lsproto.FileEvent{{
+				Uri:  documentURIFromPath(configDir),
+				Type: lsproto.FileChangeTypeDeleted,
+			}})
+			if !update.fullRefresh {
+				t.Fatalf("%s: deleting dotted directory config.v1 containing extended base.json did not trigger fullRefresh", mode)
+			}
+			if len(f.store.programs) != 0 || len(f.store.evictedPrograms) != 0 || len(f.store.projectMetadata) != 0 {
+				t.Fatalf("%s: deleting config.v1 retained stale store state", mode)
+			}
+
+			f.server.documents[uriA] = indexText
+			progA2 := f.load(t, cfgA, indexA)
+			if !hasNullError(progA2) {
+				t.Fatalf("%s: reloaded app did not report TS2322 after config.v1 was deleted", mode)
+			}
+		})
+	}
+}

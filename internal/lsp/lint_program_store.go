@@ -335,7 +335,7 @@ func (r *lintProgramRequest) metadata(
 		}
 	}
 
-	r.store.observedRootConfigs[configFileName] = struct{}{}
+	r.store.recordObservedRootConfig(configFileName, r.overlayFS)
 	metadata, retain, err := r.parseProjectMetadata(configFileName)
 	if err != nil {
 		return nil, err
@@ -878,7 +878,7 @@ func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programSt
 		return programStoreUpdate{}
 	}
 	filePath := tspath.NormalizePath(uriToPath(uri))
-	if !open || !isLintableScriptFile(uri) || s.isObservedRootConfig(filePath) {
+	if !open || !isLintableScriptFile(uri) || s.isObservedRootConfig(filePath, s.server.fs) {
 		s.Invalidate()
 		return programStoreUpdate{fullRefresh: true}
 	}
@@ -978,12 +978,12 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 		if !ok {
 			return fullInvalidate()
 		}
-		if s.isGlobalWatchConfigPath(filePath, string(change.Uri)) {
+		fsys := getBatchFS()
+		id := newEventPathIdentity(filePath, fsys)
+		if s.isGlobalWatchConfigPath(id, string(change.Uri)) {
 			return fullInvalidate()
 		}
 
-		fsys := getBatchFS()
-		id := newEventPathIdentity(filePath, fsys)
 		isScript := config.IsSupportedLintFile(filePath)
 
 		switch change.Type {
@@ -995,20 +995,23 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 				return fullInvalidate()
 			}
 			parentID := newEventPathIdentity(tspath.GetDirectoryPath(filePath), fsys)
-			evicted, weight := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, true, affectedProgramKeys)
+			evicted, weight, recheckPriority := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, true, affectedProgramKeys)
 			if evicted {
 				evictedAny = true
 				evictedWeight += weight
+			}
+			if recheckPriority {
+				update.fullRefresh = true
 			}
 			if hasUntrackedOpenDocs {
 				update.changedPaths = append(update.changedPaths, change.Uri)
 			}
 
 		case lsproto.FileChangeTypeDeleted:
-			baseName := tspath.GetBaseFileName(filePath)
-			// Deleted directories no longer exist on disk, so extensionless
-			// names or prefixes of any tracked path must invalidate conservatively.
-			if strings.LastIndexByte(baseName, '.') <= 0 || s.matchesTrackedDirectoryPrefix(id) {
+			// Deleted directories no longer exist on disk and may contain dots
+			// (e.g. config.v1). Check whether the deleted path matches or is a
+			// prefix of any tracked config, extended config, file, or directory.
+			if s.matchesTrackedDirectoryPrefix(id) {
 				return fullInvalidate()
 			}
 			parentID := newEventPathIdentity(tspath.GetDirectoryPath(filePath), fsys)
@@ -1028,10 +1031,13 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 				}
 				continue
 			}
-			evicted, weight := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, false, affectedProgramKeys)
+			evicted, weight, recheckPriority := s.invalidateAffectedForWatchedNonScriptEvent(id, parentID, fsys, false, affectedProgramKeys)
 			if evicted {
 				evictedAny = true
 				evictedWeight += weight
+			}
+			if recheckPriority {
+				update.fullRefresh = true
 			}
 			if hasUntrackedOpenDocs {
 				update.changedPaths = append(update.changedPaths, change.Uri)
@@ -1054,8 +1060,11 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 				continue
 			}
 			// Inherited `extends` configs (which may lack a .json extension,
-			// such as `./tsconfig.base`) invalidate their owning projects.
+			// such as `./tsconfig.base`) invalidate their owning projects and
+			// trigger an open-document refresh so candidate project priority is
+			// re-evaluated cleanly (while keeping unaffected Programs resident).
 			if evicted, weight, matched := s.invalidateAffectedForWatchedExtendedConfig(id, fsys, affectedProgramKeys); matched {
+				update.fullRefresh = true
 				if evicted {
 					evictedAny = true
 					evictedWeight += weight
@@ -1090,15 +1099,15 @@ func (s *lintProgramStore) didChangeWatchedFiles(
 	return update
 }
 
-func (s *lintProgramStore) isGlobalWatchConfigPath(filePath string, uri string) bool {
-	if s.isObservedRootConfig(filePath) || isTsConfigURI(uri) || isGitignoreURI(uri) || isGitMarkerURI(uri) {
+func (s *lintProgramStore) isGlobalWatchConfigPath(id *eventPathIdentity, uri string) bool {
+	if isTsConfigURI(uri) || isGitignoreURI(uri) || isGitMarkerURI(uri) {
 		return true
 	}
-	baseName := tspath.GetBaseFileName(filePath)
+	baseName := tspath.GetBaseFileName(id.fileName)
 	if strings.EqualFold(baseName, "package.json") || hasJSONConfigExtension(baseName) || isRslintConfigBaseName(baseName) {
 		return true
 	}
-	return false
+	return s.isObservedRootConfigIdentity(id)
 }
 
 func hasJSONConfigExtension(baseName string) bool {
@@ -1273,7 +1282,7 @@ func (s *lintProgramStore) invalidateAffectedForWatchedNonScriptEvent(
 	fsys vfs.FS,
 	isCreate bool,
 	affectedKeys map[lintProgramKey]struct{},
-) (evictedAny bool, evictedWeight int) {
+) (evictedAny bool, evictedWeight int, recheckPriority bool) {
 	for configFileName, metadata := range s.projectMetadata {
 		if metadata == nil {
 			continue
@@ -1285,14 +1294,20 @@ func (s *lintProgramStore) invalidateAffectedForWatchedNonScriptEvent(
 			metadata.Contains(id.fileName, id.canonical()) ||
 			commandLinePossiblyMatchesFileName(metadata.commandLine, id.fileName) {
 			delete(s.projectMetadata, configFileName)
+			recheckPriority = true
 		}
 	}
 	for configKey, state := range s.programs {
-		matched := s.stateMatchesWatchedPath(state, id) ||
+		extMatched := state.extendedConfigMatches(id)
+		matched := extMatched ||
+			s.stateMatchesWatchedPath(state, id) ||
 			state.seenDirMatches(parentID) ||
 			(isCreate && hasResolvedUnresolvedSymlink(state.unresolvedSymlinks, fsys))
 		if !matched {
 			continue
+		}
+		if extMatched {
+			recheckPriority = true
 		}
 		evictedAny = true
 		evictedWeight += state.programMemoryWeight()
@@ -1303,19 +1318,23 @@ func (s *lintProgramStore) invalidateAffectedForWatchedNonScriptEvent(
 		affectedKeys[configKey] = struct{}{}
 	}
 	for configKey, deps := range s.evictedPrograms {
-		matched := deps.matchesSourcePath(id) ||
+		extMatched := deps.matchesExtendedConfig(id)
+		matched := extMatched ||
+			deps.matchesSourcePath(id) ||
 			deps.matchesFailedLookup(id) ||
-			deps.matchesExtendedConfig(id) ||
 			deps.matchesSeenDir(parentID) ||
 			matchesCommandLines(deps.commandLines, id) ||
 			(isCreate && hasResolvedUnresolvedSymlink(deps.unresolvedSymlinks, fsys))
 		if !matched {
 			continue
 		}
+		if extMatched {
+			recheckPriority = true
+		}
 		delete(s.evictedPrograms, configKey)
 		affectedKeys[configKey] = struct{}{}
 	}
-	return evictedAny, evictedWeight
+	return evictedAny, evictedWeight, recheckPriority
 }
 
 func (s *lintProgramStore) matchesCachedProjectMetadata(id *eventPathIdentity, fsys vfs.FS) bool {
@@ -1408,55 +1427,176 @@ func (s *lintProgramStore) invalidateAffectedProgramsForWatchedScript(
 }
 
 func (s *lintProgramStore) matchesTrackedDirectoryPrefix(id *eventPathIdentity) bool {
-	lexPrefix := strings.TrimSuffix(string(id.lexicalID), "/") + "/"
-	physPrefix := strings.TrimSuffix(string(id.physical()), "/") + "/"
-	matchesKey := func(key tspath.PathKey) bool {
+	lexID := string(id.lexicalID)
+	lexPrefix := strings.TrimSuffix(lexID, "/") + "/"
+	physID := string(id.physical())
+	physPrefix := strings.TrimSuffix(physID, "/") + "/"
+	matchesUnderDir := func(key tspath.PathKey) bool {
 		k := string(key)
 		return strings.HasPrefix(k, lexPrefix) || (physPrefix != lexPrefix && strings.HasPrefix(k, physPrefix))
 	}
+	matchesDirOrUnder := func(key tspath.PathKey) bool {
+		if key == "" {
+			return false
+		}
+		k := string(key)
+		if k == lexID || strings.HasPrefix(k, lexPrefix) {
+			return true
+		}
+		return physID != lexID && (k == physID || strings.HasPrefix(k, physPrefix))
+	}
+	matchesPathUnderDir := func(path string) bool {
+		return path != "" && matchesUnderDir(lintProgramLexicalPathID(path, s.server.fs))
+	}
+	matchesRoot := func(root projectRootIdentity) bool {
+		if root.lexical != "" && matchesDirOrUnder(lintProgramLexicalPathID(root.lexical, s.server.fs)) {
+			return true
+		}
+		return root.canonical != "" && matchesDirOrUnder(lintProgramLexicalPathID(root.canonical, s.server.fs))
+	}
 	for configPath := range s.observedRootConfigs {
-		if matchesKey(lintProgramLexicalPathID(configPath, s.server.fs)) {
+		if matchesPathUnderDir(configPath) {
 			return true
 		}
 	}
-	for configPath := range s.projectMetadata {
-		if matchesKey(lintProgramLexicalPathID(configPath, s.server.fs)) {
+	for configPath, metadata := range s.projectMetadata {
+		if matchesPathUnderDir(configPath) {
 			return true
+		}
+		if metadata == nil {
+			continue
+		}
+		for key := range metadata.extendedConfigs {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		for key := range metadata.seenDirs {
+			if matchesDirOrUnder(key) {
+				return true
+			}
+		}
+		for key := range metadata.failedLookups {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		for key := range metadata.unresolvedSymlinks {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		if metadata.commandLine != nil {
+			for _, fileName := range metadata.commandLine.FileNames() {
+				if matchesPathUnderDir(fileName.AsString()) {
+					return true
+				}
+			}
 		}
 	}
 	for _, state := range s.programs {
+		if matchesRoot(state.root) {
+			return true
+		}
+		for _, cl := range state.commandLines {
+			if matchesRoot(cl.root) {
+				return true
+			}
+		}
+		for key := range state.extendedConfigs {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		for key := range state.seenDirs {
+			if matchesDirOrUnder(key) {
+				return true
+			}
+		}
 		for key := range state.seenFiles {
-			if matchesKey(key) {
+			if matchesUnderDir(key) {
 				return true
 			}
 		}
 		for key := range state.failedLookups {
-			if matchesKey(key) {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		for key := range state.unresolvedSymlinks {
+			if matchesUnderDir(key) {
 				return true
 			}
 		}
 		for key := range state.aliasedPhysicalKeys {
-			if matchesKey(key) {
+			if matchesUnderDir(key) {
 				return true
 			}
 		}
 		if state.program != nil {
 			for _, sf := range state.program.GetSourceFiles() {
-				if matchesKey(sf.PathKey()) {
+				if matchesUnderDir(sf.PathKey()) {
 					return true
 				}
 			}
 		}
 	}
 	for _, deps := range s.evictedPrograms {
+		if matchesRoot(deps.root) {
+			return true
+		}
+		for _, cl := range deps.commandLines {
+			if matchesRoot(cl.root) {
+				return true
+			}
+		}
+		for key := range deps.extendedConfigs {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+		for key := range deps.seenDirs {
+			if matchesDirOrUnder(key) {
+				return true
+			}
+		}
 		for key := range deps.sourcePaths {
-			if matchesKey(key) {
+			if matchesUnderDir(key) {
 				return true
 			}
 		}
 		for key := range deps.failedLookups {
-			if matchesKey(key) {
+			if matchesUnderDir(key) {
 				return true
+			}
+		}
+		for key := range deps.unresolvedSymlinks {
+			if matchesUnderDir(key) {
+				return true
+			}
+		}
+	}
+	if s.server != nil {
+		for _, lookups := range s.server.diagnosticInputs {
+			for _, fileName := range lookups.seenFiles {
+				if fileName == "" {
+					continue
+				}
+				if tspath.GetBaseFileName(fileName) == lintProgramDirectoryWatchName {
+					dir := tspath.GetDirectoryPath(tspath.NormalizePath(fileName))
+					if dir != "" && matchesDirOrUnder(lintProgramLexicalPathID(dir, s.server.fs)) {
+						return true
+					}
+					continue
+				}
+				if matchesPathUnderDir(fileName) {
+					return true
+				}
+			}
+			for _, fileName := range lookups.failedLookups {
+				if matchesPathUnderDir(fileName) {
+					return true
+				}
 			}
 		}
 	}
@@ -1509,14 +1649,44 @@ func (s *lintProgramStore) deleteProjectMetadata(configPath string) {
 	}
 }
 
-func (s *lintProgramStore) isObservedRootConfig(filePath string) bool {
+func (s *lintProgramStore) recordObservedRootConfig(configFileName string, lookupFS vfs.FS) {
+	normalized := tspath.NormalizePath(configFileName)
+	if normalized == "" {
+		return
+	}
+	s.observedRootConfigs[normalized] = struct{}{}
+	if lookupFS == nil {
+		lookupFS = s.server.fs
+	}
+	if tspath.IsRootedDiskPath(normalized) && lookupFS != nil {
+		if canonical := tspath.NormalizePath(config.FreezeFileIdentity(normalized, lookupFS).CanonicalPath); canonical != "" && canonical != normalized {
+			s.observedRootConfigs[canonical] = struct{}{}
+		}
+	}
+}
+
+func (s *lintProgramStore) isObservedRootConfig(filePath string, fsys vfs.FS) bool {
 	if len(s.observedRootConfigs) == 0 || filePath == "" {
 		return false
 	}
-	targetID := lintProgramLexicalPathID(filePath, s.server.fs)
+	return s.isObservedRootConfigIdentity(newEventPathIdentity(filePath, fsys))
+}
+
+func (s *lintProgramStore) isObservedRootConfigIdentity(id *eventPathIdentity) bool {
+	if len(s.observedRootConfigs) == 0 || id == nil {
+		return false
+	}
 	for configPath := range s.observedRootConfigs {
-		if lintProgramLexicalPathID(configPath, s.server.fs) == targetID {
+		if lintProgramLexicalPathID(configPath, s.server.fs) == id.lexicalID {
 			return true
+		}
+	}
+	physID := id.physical()
+	if physID != "" && physID != id.lexicalID {
+		for configPath := range s.observedRootConfigs {
+			if lintProgramLexicalPathID(configPath, s.server.fs) == physID {
+				return true
+			}
 		}
 	}
 	return false
@@ -1758,6 +1928,7 @@ func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.F
 			refRoot = newProjectRootIdentity(refDir, lookupFS, baseFS)
 		}
 		commandLines = append(commandLines, projectCommandLine{commandLine: parsed, root: refRoot})
+		s.extendedConfigs = addConfigPathKeys(parsed.ConfigFileName().AsString(), lookupFS, baseFS, s.extendedConfigs)
 		s.extendedConfigs = collectExtendedConfigKeys(parsed, lookupFS, baseFS, s.extendedConfigs)
 		return true
 	})
@@ -1888,7 +2059,15 @@ func (s *lintProgramStore) markContent(
 	invalidatePossibleNewSource bool,
 ) []lsproto.DocumentUri {
 	fileName = tspath.NormalizePath(fileName)
-	if !config.IsSupportedLintFile(fileName) || s.isObservedRootConfig(fileName) {
+	if !config.IsSupportedLintFile(fileName) {
+		s.Invalidate()
+		return nil
+	}
+	var fsys vfs.FS
+	if s.server.fs != nil {
+		fsys = cachedvfs.From(s.server.fs)
+	}
+	if s.isObservedRootConfig(fileName, fsys) {
 		s.Invalidate()
 		return nil
 	}
@@ -1896,6 +2075,7 @@ func (s *lintProgramStore) markContent(
 		fastOpenLookup:              invalidatePossibleNewSource,
 		invalidatePossibleNewSource: invalidatePossibleNewSource,
 		preserveContainedMetadata:   invalidatePossibleNewSource,
+		fs:                          fsys,
 	})
 }
 

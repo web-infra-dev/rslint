@@ -53,6 +53,32 @@ func rootedFilePathsToStrings(paths []tspath.RootedFilePath) []string {
 	return result
 }
 
+func addConfigPathKeys(
+	path string,
+	lookupFS vfs.FS,
+	baseFS vfs.FS,
+	dest map[tspath.PathKey]struct{},
+) map[tspath.PathKey]struct{} {
+	normalized := tspath.NormalizePath(path)
+	if normalized == "" {
+		return dest
+	}
+	if lookupFS == nil {
+		lookupFS = baseFS
+	}
+	if dest == nil {
+		dest = make(map[tspath.PathKey]struct{}, 2)
+	}
+	dest[lintProgramLexicalPathID(normalized, baseFS)] = struct{}{}
+	if tspath.IsRootedDiskPath(normalized) {
+		canonical := tspath.NormalizePath(config.FreezeFileIdentity(normalized, lookupFS).CanonicalPath)
+		if canonical != "" && canonical != normalized {
+			dest[lintProgramLexicalPathID(canonical, baseFS)] = struct{}{}
+		}
+	}
+	return dest
+}
+
 func collectExtendedConfigKeys(
 	commandLine *tsoptions.ParsedCommandLine,
 	lookupFS vfs.FS,
@@ -66,24 +92,11 @@ func collectExtendedConfigKeys(
 	if len(extended) == 0 {
 		return dest
 	}
-	if lookupFS == nil {
-		lookupFS = baseFS
-	}
 	if dest == nil {
 		dest = make(map[tspath.PathKey]struct{}, len(extended))
 	}
 	for _, extPath := range extended {
-		normalized := tspath.NormalizePath(extPath.AsString())
-		if normalized == "" {
-			continue
-		}
-		dest[lintProgramLexicalPathID(normalized, baseFS)] = struct{}{}
-		if tspath.IsRootedDiskPath(normalized) {
-			canonical := tspath.NormalizePath(config.FreezeFileIdentity(normalized, lookupFS).CanonicalPath)
-			if canonical != "" && canonical != normalized {
-				dest[lintProgramLexicalPathID(canonical, baseFS)] = struct{}{}
-			}
-		}
+		dest = addConfigPathKeys(extPath.AsString(), lookupFS, baseFS, dest)
 	}
 	return dest
 }
