@@ -21,6 +21,15 @@ func SkipAssertionsAndParens(node *ast.Node) *ast.Node {
 	return ast.SkipOuterExpressions(node, skipTransparentKinds)
 }
 
+// SkipParenthesesSafe unwraps nested ParenthesizedExpression nodes without
+// panicking on nil nodes or malformed empty parentheses whose Expression is nil.
+func SkipParenthesesSafe(node *ast.Node) *ast.Node {
+	for node != nil && node.Kind == ast.KindParenthesizedExpression {
+		node = node.AsParenthesizedExpression().Expression
+	}
+	return node
+}
+
 // TransparentExpression returns the wrapped expression for TypeScript syntax
 // that is erased and therefore preserves the JavaScript runtime value.
 // Parentheses are intentionally excluded because callers walking parent links

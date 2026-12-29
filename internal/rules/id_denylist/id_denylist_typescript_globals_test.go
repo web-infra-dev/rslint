@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func TestIdDenylistTypeScriptGlobalsAndConstructors(t *testing.T) {
@@ -100,9 +101,9 @@ func TestConstructorNameRangeHandlesEscapedKeywordToken(t *testing.T) {
 	if constructor == nil {
 		t.Fatal("parser did not retain the escaped constructor declaration")
 	}
-	nameRange, ok := constructorNameRange(file, constructor)
+	nameRange, ok := utils.ConstructorKeywordRange(file, constructor)
 	if !ok {
-		t.Fatal("constructorNameRange did not recognize the escaped keyword token")
+		t.Fatal("ConstructorKeywordRange did not recognize the escaped keyword token")
 	}
 	if got, want := source[nameRange.Pos():nameRange.End()], `constr\u0075ctor`; got != want {
 		t.Fatalf("constructor range text = %q, want %q", got, want)

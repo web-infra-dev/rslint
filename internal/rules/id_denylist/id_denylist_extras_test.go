@@ -15,6 +15,10 @@ package id_denylist
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -326,4 +330,126 @@ function foo(a: any) {}`, Options: deny("foo"), Errors: []rule_tester.InvalidTes
 			{Code: `const x = <Foo {...bar} />;`, Options: deny("Foo", "bar"), Tsx: true, Errors: []rule_tester.InvalidTestCaseError{restricted("bar", 1, 20)}},
 		},
 	)
+}
+
+func TestIdDenylistPreFilterAndListenerGating(t *testing.T) {
+	makeCtx := func(source string, optCache *rule.OptionCache) rule.RuleContext {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/denylist_gating.ts",
+			PathKey:  "/denylist_gating.ts",
+		}, source, core.ScriptKindTS)
+		return (rule.RuleContext{SourceFile: sf}).
+			WithFileCache(&rule.FileCache{Options: optCache}).
+			WithReporter("id-denylist", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	}
+
+	optCache := new(rule.OptionCache)
+
+	// When <= 8 denied names and none appear in the file, return no listeners.
+	if listeners := IdDenylistRule.Run(makeCtx(`const alpha = beta + gamma;`, optCache), deny("foo", "bar")); len(listeners) != 0 {
+		t.Fatalf("non-matching file registered %d listeners, want 0", len(listeners))
+	}
+
+	// Ordinary denied name omits KindConstructor and KindImportType.
+	ordinary := IdDenylistRule.Run(makeCtx(`const foo = 1;`, optCache), deny("foo"))
+	if _, hasCtor := ordinary[ast.KindConstructor]; hasCtor {
+		t.Fatal("ordinary deny list unexpectedly registered KindConstructor")
+	}
+	if _, hasImportType := ordinary[ast.KindImportType]; hasImportType {
+		t.Fatal("ordinary deny list unexpectedly registered KindImportType")
+	}
+
+	// Denying "constructor" registers KindConstructor but not KindImportType.
+	ctorListeners := IdDenylistRule.Run(makeCtx(`class C { constructor() {} }`, optCache), deny("constructor"))
+	if _, hasCtor := ctorListeners[ast.KindConstructor]; !hasCtor {
+		t.Fatal("deny(constructor) did not register KindConstructor")
+	}
+	if _, hasImportType := ctorListeners[ast.KindImportType]; hasImportType {
+		t.Fatal("deny(constructor) unexpectedly registered KindImportType")
+	}
+
+	// Denying "with" or "assert" registers KindImportType but not KindConstructor.
+	for _, kw := range []string{"with", "assert"} {
+		listeners := IdDenylistRule.Run(makeCtx(`type X = import("pkg", { `+kw+`: { type: "json" } }).A;`, optCache), deny(kw))
+		if _, hasImportType := listeners[ast.KindImportType]; !hasImportType {
+			t.Fatalf("deny(%q) did not register KindImportType", kw)
+		}
+		if _, hasCtor := listeners[ast.KindConstructor]; hasCtor {
+			t.Fatalf("deny(%q) unexpectedly registered KindConstructor", kw)
+		}
+	}
+
+	// Unicode escapes, non-ASCII, private identifiers, computed keys,
+	// escaped constructors, ImportType `assert`, and >8 denied names must all
+	// keep reporting accurately with the pre-filter enabled.
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&IdDenylistRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `const foobar = 1;`, Options: deny("foo")},
+			{Code: `const o = { ["foo"]: 1 };`, Options: deny("foo")},
+		},
+		[]rule_tester.InvalidTestCase{
+			{Code: `const f\u006fo = 1;`, Options: deny("foo"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restricted", Message: "Identifier 'foo' is restricted.", Line: 1, Column: 7, EndLine: 1, EndColumn: 15}}},
+			{Code: `const \u{66}oo = 1;`, Options: deny("foo"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restricted", Message: "Identifier 'foo' is restricted.", Line: 1, Column: 7, EndLine: 1, EndColumn: 15}}},
+			{Code: `const café = 1;`, Options: deny("café"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restricted", Message: "Identifier 'café' is restricted.", Line: 1, Column: 7, EndLine: 1, EndColumn: 11}}},
+			{Code: `const caf\u00e9 = 1;`, Options: deny("café"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restricted", Message: "Identifier 'café' is restricted.", Line: 1, Column: 7, EndLine: 1, EndColumn: 16}}},
+			{Code: `class C { #f\u006fo; }`, Options: deny("foo"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restrictedPrivate", Message: "Identifier '#foo' is restricted.", Line: 1, Column: 11, EndLine: 1, EndColumn: 20}}},
+			{Code: `const o = { [f\u006fo]: 1 };`, Options: deny("foo"), Errors: []rule_tester.InvalidTestCaseError{{MessageId: "restricted", Message: "Identifier 'foo' is restricted.", Line: 1, Column: 14, EndLine: 1, EndColumn: 22}}},
+			{Code: `const a9 = 1;`, Options: deny("a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"), Errors: []rule_tester.InvalidTestCaseError{restricted("a9", 1, 7)}},
+		},
+	)
+
+	// Verify escaped constructor and ImportType `assert` (which emit TS1260 /
+	// TS2880 under RuleTester) still pass the pre-filter and report accurately.
+	for _, tc := range []struct {
+		name     string
+		source   string
+		opts     []any
+		wantText string
+	}{
+		{
+			name:     "escaped_constructor",
+			source:   `class C { constr\u0075ctor() {} }`,
+			opts:     deny("constructor"),
+			wantText: `constr\u0075ctor`,
+		},
+		{
+			name:     "import_type_assert",
+			source:   `type X = import("pkg", { assert: { type: "json" } }).Ok;`,
+			opts:     deny("assert"),
+			wantText: `assert`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filePath := "/" + tc.name + ".ts"
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(filePath),
+				PathKey:  tspath.PathKey(filePath),
+			}, tc.source, core.ScriptKindTS)
+			var diags []rule.RuleDiagnostic
+			ctx := (rule.RuleContext{SourceFile: sf}).
+				WithFileCache(&rule.FileCache{Options: optCache}).
+				WithReporter("id-denylist", rule.SeverityError, func(d rule.RuleDiagnostic) {
+					diags = append(diags, d)
+				})
+			listeners := IdDenylistRule.Run(ctx, tc.opts)
+			var visit func(*ast.Node)
+			visit = func(n *ast.Node) {
+				if fn := listeners[n.Kind]; fn != nil {
+					fn(n)
+				}
+				n.ForEachChild(func(child *ast.Node) bool {
+					visit(child)
+					return false
+				})
+			}
+			visit(sf.AsNode())
+			if len(diags) != 1 || tc.source[diags[0].Range.Pos():diags[0].Range.End()] != tc.wantText {
+				t.Fatalf("diagnostics = %+v, want 1 diagnostic on %q", diags, tc.wantText)
+			}
+		})
+	}
 }

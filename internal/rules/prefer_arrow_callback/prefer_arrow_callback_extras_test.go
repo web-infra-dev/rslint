@@ -379,3 +379,60 @@ func TestPreferArrowCallbackEditDemand(t *testing.T) {
 		}
 	}
 }
+
+func TestPreferArrowCallbackGatingAndNilGuards(t *testing.T) {
+	noFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_fn.ts",
+		PathKey:  "/no_fn.ts",
+	}, `foo(() => 1); class C { bar() {} }`, core.ScriptKindTS)
+	noFnCtx := (rule.RuleContext{SourceFile: noFnSF}).WithReporter("prefer-arrow-callback", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	if listeners := PreferArrowCallbackRule.Run(noFnCtx, nil); len(listeners) != 0 {
+		t.Fatalf("file without function registered %d listeners, want 0", len(listeners))
+	}
+
+	withFnSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_fn.ts",
+		PathKey:  "/with_fn.ts",
+	}, `foo(function() {});`, core.ScriptKindTS)
+	withFnCtx := (rule.RuleContext{SourceFile: withFnSF}).WithReporter("prefer-arrow-callback", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	if listeners := PreferArrowCallbackRule.Run(withFnCtx, nil); len(listeners) == 0 {
+		t.Fatal("file with function registered 0 listeners")
+	}
+
+	// Nil argument in CallExpression.Arguments must not panic in callHasSingleThisArg.
+	factory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
+	callWithNilArg := factory.NewCallExpression(
+		factory.NewIdentifier("bind"),
+		nil,
+		nil,
+		factory.NewNodeList([]*ast.Node{nil}),
+		ast.NodeFlagsNone,
+	)
+	if callHasSingleThisArg(callWithNilArg) {
+		t.Fatal("callHasSingleThisArg(nil arg) = true, want false")
+	}
+
+	// ParenthesizedExpression wrapping nil Expression must not panic either.
+	emptyParen := factory.NewParenthesizedExpression(nil)
+	callWithNilParenArg := factory.NewCallExpression(
+		factory.NewIdentifier("bind"),
+		nil,
+		nil,
+		factory.NewNodeList([]*ast.Node{emptyParen}),
+		ast.NodeFlagsNone,
+	)
+	if callHasSingleThisArg(callWithNilParenArg) {
+		t.Fatal("callHasSingleThisArg(nil paren arg) = true, want false")
+	}
+
+	// bindMemberDirectlyWrapsNode with nil or empty-paren receiver must not panic.
+	fnExpr := factory.NewFunctionExpression(nil, nil, nil, nil, nil, nil, nil, nil)
+	memberWithNilExpr := factory.NewPropertyAccessExpression(nil, nil, factory.NewIdentifier("bind"), ast.NodeFlagsNone)
+	if bindMemberDirectlyWrapsNode(memberWithNilExpr, fnExpr) {
+		t.Fatal("bindMemberDirectlyWrapsNode(nil expr) = true, want false")
+	}
+	memberWithEmptyParen := factory.NewPropertyAccessExpression(emptyParen, nil, factory.NewIdentifier("bind"), ast.NodeFlagsNone)
+	if bindMemberDirectlyWrapsNode(memberWithEmptyParen, fnExpr) {
+		t.Fatal("bindMemberDirectlyWrapsNode(emptyParen) = true, want false")
+	}
+}

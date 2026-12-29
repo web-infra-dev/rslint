@@ -2,6 +2,7 @@ package func_style
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -19,194 +20,233 @@ var FuncStyleRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		enforceDeclarations := opts.style == "declaration"
+		needsDeclarationReport := enforceDeclarations || opts.namedExports == "declaration"
+		needsExpressionReport := !enforceDeclarations || opts.namedExports == "expression"
+		needsArrowStack := !opts.allowArrowFunctions && needsDeclarationReport
 
-		// Tracks, for each function-like node currently being visited, whether
-		// a direct `this`/`super` reference was seen inside it. Only an arrow
-		// function's own frame is ever read (an arrow bound to a variable that
-		// itself needs `this`/`super` can't become a declaration), but every
-		// function-like listener pushes/pops a frame so a nested function's
-		// usage doesn't leak into an enclosing arrow's frame.
-		var stack []bool
-
-		reportExpression := func(node *ast.Node) {
-			start := utils.FindFunctionKeywordPos(ctx.SourceFile, node)
-			ctx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
-				Id:          "expression",
-				Description: "Expected a function expression.",
-			})
+		// When arrow functions are allowed or declaration style can never be
+		// reported, nothing reads the `this`/`super` frame stack, so omit all
+		// stack-tracking, member, decorator, computed-name, and `this`/`super`
+		// listeners. Without any `function` keyword in the file, neither
+		// FunctionDeclaration nor FunctionExpression can appear either.
+		if !needsArrowStack {
+			if ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "function") {
+				return nil
+			}
+			return buildNonArrowListeners(ctx, opts, enforceDeclarations, needsDeclarationReport, needsExpressionReport)
 		}
 
-		reportDeclaration := func(declarator *ast.Node) {
-			ctx.ReportNode(declarator, rule.RuleMessage{
-				Id:          "declaration",
-				Description: "Expected a function declaration.",
-			})
-		}
+		return buildArrowStackListeners(ctx, opts, enforceDeclarations, needsExpressionReport)
+	},
+}
 
-		checkAssignedToVariable := func(node *ast.Node) {
-			// ESTree exposes neither source parentheses nor wrappers synthesized
-			// from JSDoc `@type`/`@satisfies` casts. Authored TypeScript
-			// assertions remain visible and intentionally stop this parent check.
-			declarator := utils.ESTreeParent(node)
-			if declarator == nil || declarator.Kind != ast.KindVariableDeclaration {
+func reportExpression(ctx *rule.RuleContext, node *ast.Node) {
+	start := utils.FindFunctionKeywordPos(ctx.SourceFile, node)
+	ctx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
+		Id:          "expression",
+		Description: "Expected a function expression.",
+	})
+}
+
+func reportDeclaration(ctx *rule.RuleContext, declarator *ast.Node) {
+	ctx.ReportNode(declarator, rule.RuleMessage{
+		Id:          "declaration",
+		Description: "Expected a function declaration.",
+	})
+}
+
+func checkAssignedToVariable(ctx *rule.RuleContext, opts funcStyleOptions, enforceDeclarations bool, node *ast.Node) {
+	// ESTree exposes neither source parentheses nor wrappers synthesized
+	// from JSDoc `@type`/`@satisfies` casts. Authored TypeScript
+	// assertions remain visible and intentionally stop this parent check.
+	declarator := utils.ESTreeParent(node)
+	if declarator == nil || declarator.Kind != ast.KindVariableDeclaration {
+		return
+	}
+	if declType := declarator.AsVariableDeclaration().Type; opts.allowTypeAnnotation &&
+		declType != nil && !utils.IsJSDocSyntaxNode(declType) {
+		return
+	}
+	isNamed := isNamedExportedDeclarator(declarator)
+
+	if enforceDeclarations && (opts.namedExports == "" || !isNamed) {
+		reportDeclaration(ctx, declarator)
+	}
+	if isNamed && opts.namedExports == "declaration" {
+		reportDeclaration(ctx, declarator)
+	}
+}
+
+func checkFunctionDeclaration(ctx *rule.RuleContext, opts funcStyleOptions, enforceDeclarations bool, node *ast.Node) {
+	if !enforceDeclarations && !isDefaultExport(node) &&
+		(opts.namedExports == "" || !isNamedExport(node)) &&
+		!isOverloadedFunction(node) {
+		reportExpression(ctx, node)
+	}
+	if isNamedExport(node) && opts.namedExports == "expression" && !isOverloadedFunction(node) {
+		reportExpression(ctx, node)
+	}
+}
+
+func buildNonArrowListeners(
+	ctx rule.RuleContext,
+	opts funcStyleOptions,
+	enforceDeclarations bool,
+	needsDeclarationReport bool,
+	needsExpressionReport bool,
+) rule.RuleListeners {
+	listeners := make(rule.RuleListeners, 2)
+	if needsExpressionReport {
+		listeners[ast.KindFunctionDeclaration] = func(node *ast.Node) {
+			if node.AsFunctionDeclaration().Body == nil {
 				return
 			}
-			if declType := declarator.AsVariableDeclaration().Type; opts.allowTypeAnnotation &&
-				declType != nil && !utils.IsJSDocSyntaxNode(declType) {
-				return
-			}
-			isNamed := isNamedExportedDeclarator(declarator)
-
-			if enforceDeclarations && (opts.namedExports == "" || !isNamed) {
-				reportDeclaration(declarator)
-			}
-			if isNamed && opts.namedExports == "declaration" {
-				reportDeclaration(declarator)
+			checkFunctionDeclaration(&ctx, opts, enforceDeclarations, node)
+		}
+	}
+	if needsDeclarationReport {
+		listeners[ast.KindFunctionExpression] = func(node *ast.Node) {
+			if node.Body() != nil {
+				checkAssignedToVariable(&ctx, opts, enforceDeclarations, node)
 			}
 		}
+	}
+	return listeners
+}
 
-		markThisOrSuper := func(node *ast.Node) {
-			if len(stack) > 0 {
-				stack[len(stack)-1] = true
-			}
+func buildArrowStackListeners(
+	ctx rule.RuleContext,
+	opts funcStyleOptions,
+	enforceDeclarations bool,
+	needsExpressionReport bool,
+) rule.RuleListeners {
+	// Tracks, for each function-like node currently being visited, whether
+	// a direct `this`/`super` reference was seen inside it. Only an arrow
+	// function's own frame is ever read (an arrow bound to a variable that
+	// itself needs `this`/`super` can't become a declaration), but every
+	// function-like listener pushes/pops a frame so a nested function's
+	// usage doesn't leak into an enclosing arrow's frame.
+	var stack []bool
+
+	markThisOrSuper := func(*ast.Node) {
+		if len(stack) > 0 {
+			stack[len(stack)-1] = true
 		}
-		markTypeQueryThis := func(node *ast.Node) {
-			for node.Parent != nil {
-				parent := node.Parent
-				switch parent.Kind {
-				case ast.KindTypeQuery:
-					markThisOrSuper(node)
-					return
-				case ast.KindQualifiedName:
-					if parent.AsQualifiedName().Left != node {
-						return
-					}
-				case ast.KindPropertyAccessExpression:
-					if parent.AsPropertyAccessExpression().Expression != node {
-						return
-					}
-				default:
-					return
-				}
-				node = parent
-			}
-		}
+	}
 
-		listeners := rule.RuleListeners{
-			ast.KindFunctionDeclaration: func(node *ast.Node) {
-				fd := node.AsFunctionDeclaration()
-				if fd.Body == nil {
-					// Overload signature or ambient `declare function`: ESLint
-					// parses these as TSDeclareFunction, a node kind with no
-					// listener attached, so upstream never visits them.
-					return
-				}
-				stack = append(stack, false)
-
-				if !enforceDeclarations && !isDefaultExport(node) &&
-					(opts.namedExports == "" || !isNamedExport(node)) &&
-					!isOverloadedFunction(node) {
-					reportExpression(node)
-				}
-				if isNamedExport(node) && opts.namedExports == "expression" && !isOverloadedFunction(node) {
-					reportExpression(node)
-				}
-			},
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): func(node *ast.Node) {
-				if node.AsFunctionDeclaration().Body == nil {
-					return
-				}
-				stack = stack[:len(stack)-1]
-			},
-
-			ast.KindThisKeyword:  markThisOrSuper,
-			ast.KindSuperKeyword: markThisOrSuper,
-			ast.KindIdentifier: func(node *ast.Node) {
-				// typescript-eslint exposes `this` in `typeof this` as a
-				// ThisExpression. tsgo instead uses an Identifier that may sit under
-				// the receiver side of a qualified-name/property-access chain.
-				if node.Text() == "this" {
-					markTypeQueryThis(node)
-				}
-			},
-		}
-
-		// ESTree has no MethodDefinition/Property-method node kind of its
-		// own: an object or class method's body lives on a FunctionExpression
-		// value, so upstream's FunctionExpression listener fires for it too,
-		// pushing a frame that isolates the method's own `this`/`super`
-		// binding from an enclosing arrow. tsgo instead parses these as their
-		// own dedicated kinds, never as KindFunctionExpression, so each needs
-		// the identical enter/exit treatment here or a `super`/`this` used
-		// only inside a nested method would wrongly mark an outer arrow's
-		// frame as needing `this`/`super`.
-		enterFunctionExpressionLike := func(node *ast.Node) {
-			if node.Body() == nil {
+	listeners := rule.RuleListeners{
+		ast.KindFunctionDeclaration: func(node *ast.Node) {
+			fd := node.AsFunctionDeclaration()
+			if fd.Body == nil {
+				// Overload signature or ambient `declare function`: ESLint
+				// parses these as TSDeclareFunction, a node kind with no
+				// listener attached, so upstream never visits them.
 				return
 			}
 			stack = append(stack, false)
-			checkAssignedToVariable(node)
-		}
-		exitFunctionExpressionLike := func(node *ast.Node) {
-			if node.Body() != nil {
-				stack = stack[:len(stack)-1]
+			if needsExpressionReport {
+				checkFunctionDeclaration(&ctx, opts, enforceDeclarations, node)
 			}
-		}
-		for _, kind := range []ast.Kind{
-			ast.KindFunctionExpression,
-			ast.KindMethodDeclaration,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor,
-			ast.KindConstructor,
-		} {
-			listeners[kind] = enterFunctionExpressionLike
-			listeners[rule.ListenerOnExit(kind)] = exitFunctionExpressionLike
-		}
-
-		// tsgo keeps a member's decorators and computed name inside the member
-		// node, so they are walked while its frame is open. ESTree hangs both
-		// off MethodDefinition/Property — siblings of the FunctionExpression
-		// that owns the `this`/`super` binding — so a reference written there
-		// belongs to the enclosing frame instead. Hide the member's frame while
-		// traversing that metadata so it is attributed the same way.
-		var hiddenFrames []bool
-		hideMemberFrame := func(node *ast.Node) {
-			if !isMemberMetadata(node) {
+		},
+		rule.ListenerOnExit(ast.KindFunctionDeclaration): func(node *ast.Node) {
+			if node.AsFunctionDeclaration().Body == nil {
 				return
 			}
-			n := len(stack) - 1
-			hiddenFrames = append(hiddenFrames, stack[n])
-			stack = stack[:n]
-		}
-		restoreMemberFrame := func(node *ast.Node) {
-			if !isMemberMetadata(node) {
-				return
-			}
-			n := len(hiddenFrames) - 1
-			stack = append(stack, hiddenFrames[n])
-			hiddenFrames = hiddenFrames[:n]
-		}
-		listeners[ast.KindDecorator] = hideMemberFrame
-		listeners[rule.ListenerOnExit(ast.KindDecorator)] = restoreMemberFrame
-		listeners[ast.KindComputedPropertyName] = hideMemberFrame
-		listeners[rule.ListenerOnExit(ast.KindComputedPropertyName)] = restoreMemberFrame
+			stack = stack[:len(stack)-1]
+		},
 
-		if !opts.allowArrowFunctions {
-			listeners[ast.KindArrowFunction] = func(node *ast.Node) {
-				stack = append(stack, false)
+		ast.KindThisKeyword:  markThisOrSuper,
+		ast.KindSuperKeyword: markThisOrSuper,
+		ast.KindTypeQuery: func(node *ast.Node) {
+			// typescript-eslint exposes `this` in `typeof this` as a
+			// ThisExpression. tsgo instead uses an Identifier or ThisType
+			// under TypeQuery, optionally inside a qualified-name or
+			// property-access chain.
+			if utils.TypeQueryThisRoot(node) != nil {
+				markThisOrSuper(node)
 			}
-			listeners[rule.ListenerOnExit(ast.KindArrowFunction)] = func(node *ast.Node) {
-				hasThisOrSuper := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if hasThisOrSuper {
-					return
-				}
-				checkAssignedToVariable(node)
-			}
-		}
+		},
+	}
 
-		return listeners
-	},
+	// ESTree has no MethodDefinition/Property-method node kind of its
+	// own: an object or class method's body lives on a FunctionExpression
+	// value, so upstream's FunctionExpression listener fires for it too,
+	// pushing a frame that isolates the method's own `this`/`super`
+	// binding from an enclosing arrow. tsgo instead parses these as their
+	// own dedicated kinds, never as KindFunctionExpression, so each needs
+	// the identical enter/exit treatment here or a `super`/`this` used
+	// only inside a nested method would wrongly mark an outer arrow's
+	// frame as needing `this`/`super`.
+	exitFunctionExpressionLike := func(node *ast.Node) {
+		if node.Body() != nil {
+			stack = stack[:len(stack)-1]
+		}
+	}
+	listeners[ast.KindFunctionExpression] = func(node *ast.Node) {
+		if node.Body() == nil {
+			return
+		}
+		stack = append(stack, false)
+		checkAssignedToVariable(&ctx, opts, enforceDeclarations, node)
+	}
+	listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitFunctionExpressionLike
+
+	enterMethodLike := func(node *ast.Node) {
+		if node.Body() != nil {
+			stack = append(stack, false)
+		}
+	}
+	for _, kind := range []ast.Kind{
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindConstructor,
+	} {
+		listeners[kind] = enterMethodLike
+		listeners[rule.ListenerOnExit(kind)] = exitFunctionExpressionLike
+	}
+
+	// tsgo keeps a member's decorators and computed name inside the member
+	// node, so they are walked while its frame is open. ESTree hangs both
+	// off MethodDefinition/Property — siblings of the FunctionExpression
+	// that owns the `this`/`super` binding — so a reference written there
+	// belongs to the enclosing frame instead. Hide the member's frame while
+	// traversing that metadata so it is attributed the same way.
+	var hiddenFrames []bool
+	hideMemberFrame := func(node *ast.Node) {
+		if !isMemberMetadata(node) {
+			return
+		}
+		n := len(stack) - 1
+		hiddenFrames = append(hiddenFrames, stack[n])
+		stack = stack[:n]
+	}
+	restoreMemberFrame := func(node *ast.Node) {
+		if !isMemberMetadata(node) {
+			return
+		}
+		n := len(hiddenFrames) - 1
+		stack = append(stack, hiddenFrames[n])
+		hiddenFrames = hiddenFrames[:n]
+	}
+	listeners[ast.KindDecorator] = hideMemberFrame
+	listeners[rule.ListenerOnExit(ast.KindDecorator)] = restoreMemberFrame
+	listeners[ast.KindComputedPropertyName] = hideMemberFrame
+	listeners[rule.ListenerOnExit(ast.KindComputedPropertyName)] = restoreMemberFrame
+
+	listeners[ast.KindArrowFunction] = func(node *ast.Node) {
+		stack = append(stack, false)
+	}
+	listeners[rule.ListenerOnExit(ast.KindArrowFunction)] = func(node *ast.Node) {
+		hasThisOrSuper := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if hasThisOrSuper {
+			return
+		}
+		checkAssignedToVariable(&ctx, opts, enforceDeclarations, node)
+	}
+
+	return listeners
 }
 
 type funcStyleOptions struct {

@@ -16,7 +16,11 @@ package class_methods_use_this
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -498,6 +502,65 @@ func TestClassMethodsUseThisExtras(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					missingThisAt("Expected 'this' to be used by class private method #foo.", 1, 11, 1, 15),
 					missingThisAt("Expected 'this' to be used by class method.", 1, 21, 1, 26),
+				},
+			},
+		},
+	)
+}
+
+func TestClassMethodsUseThisTypeQueryGatingAndOptionCache(t *testing.T) {
+	noClassSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_class.ts",
+		PathKey:  "/no_class.ts",
+	}, `export function add(a: number, b: number) { return a + b; }`, core.ScriptKindTS)
+	noClassCtx := (rule.RuleContext{SourceFile: noClassSF}).WithReporter("class-methods-use-this", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	if listeners := ClassMethodsUseThisRule.Run(noClassCtx, nil); len(listeners) != 0 {
+		t.Fatalf("file without class registered %d listeners, want 0", len(listeners))
+	}
+
+	withClassSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_class.ts",
+		PathKey:  "/with_class.ts",
+	}, `class C { foo = { bar: 1 }; m(x: typeof this.foo.bar) { return x; } }`, core.ScriptKindTS)
+	optCache := new(rule.OptionCache)
+	withClassCtx := (rule.RuleContext{SourceFile: withClassSF}).
+		WithFileCache(&rule.FileCache{Options: optCache}).
+		WithReporter("class-methods-use-this", rule.SeverityError, func(rule.RuleDiagnostic) {})
+	opts := coreOptions(map[string]interface{}{"exceptMethods": []interface{}{"render"}})
+	listeners := ClassMethodsUseThisRule.Run(withClassCtx, opts)
+	if _, hasIdent := listeners[ast.KindIdentifier]; hasIdent {
+		t.Fatal("unexpectedly registered KindIdentifier listener")
+	}
+	if _, hasThisType := listeners[ast.KindThisType]; hasThisType {
+		t.Fatal("unexpectedly registered KindThisType listener")
+	}
+	if _, hasTypeQuery := listeners[ast.KindTypeQuery]; !hasTypeQuery {
+		t.Fatal("did not register KindTypeQuery listener")
+	}
+	// Verify option cache returns the same exceptMethods across repeated lookups.
+	parsed1 := getOptions(withClassCtx, opts)
+	parsed2 := getOptions(withClassCtx, opts)
+	if _, ok := parsed1.exceptMethods["render"]; !ok {
+		t.Fatal("parsed1 missing render exception")
+	}
+	if _, ok := parsed2.exceptMethods["render"]; !ok {
+		t.Fatal("parsed2 missing render exception")
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&ClassMethodsUseThisRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `class C { foo = { bar: 1 }; m(x: typeof this.foo.bar) { return x; } }`},
+			{Code: `class C { foo = { bar: 1 }; m() { type T = typeof this.foo.bar; return 1 as unknown as T; } }`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `const obj = { this: { bar: 1 } }; class C { m() { type T = typeof obj.this.bar; return 1 as unknown as T; } }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					missingThisAt("Expected 'this' to be used by class method 'm'.", 1, 45, 1, 46),
 				},
 			},
 		},

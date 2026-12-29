@@ -140,6 +140,13 @@ func engineOptions(ctx rule.RuleContext, opts Options, honorES3JSDirectives bool
 // `this` parameter and `accessor` class fields that typescript-eslint's
 // wrapper was originally written to add on top of an older core rule.
 func BuildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		return nil
+	}
+	return buildListeners(ctx, eo)
+}
+
+func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	sf := ctx.SourceFile
 
 	// Stack of `this`-validity flags, one per non-arrow function-like /
@@ -311,44 +318,25 @@ func BuildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 		// the enclosing frame governs.
 
 		ast.KindThisKeyword: reportThis,
-		ast.KindThisType: func(node *ast.Node) {
+		ast.KindTypeQuery: func(node *ast.Node) {
 			// typescript-estree represents the operand in `typeof this` as
-			// ThisExpression, while tsgo uses ThisType. Ordinary `this` types
-			// remain TSThisType upstream and must not be treated as expressions.
-			if isTypeQueryRoot(node) {
-				reportThis(node)
-			}
-		},
-		ast.KindIdentifier: func(node *ast.Node) {
-			// In current tsgo parser shapes, the same authored operand may be
-			// represented as an Identifier beneath TypeQuery or at the left root
-			// of its qualified entity name.
-			if node.AsIdentifier().Text == "this" && isTypeQueryRoot(node) {
-				reportThis(node)
+			// ThisExpression, while tsgo uses ThisType or Identifier("this")
+			// under TypeQuery (optionally inside a QualifiedName/PropertyAccess
+			// chain). Ordinary `this` types remain TSThisType upstream and must
+			// not be treated as expressions.
+			if thisNode := utils.TypeQueryThisRoot(node); thisNode != nil {
+				reportThis(thisNode)
 			}
 		},
 	}
-}
-
-// isTypeQueryRoot reports whether node is the root entity of a TypeQuery,
-// either directly (`typeof this`) or through the left side of one or more
-// QualifiedNames (`typeof this.x.y`). A right-side name is merely a property
-// segment and must not be treated as the queried `this` expression.
-func isTypeQueryRoot(node *ast.Node) bool {
-	current := node
-	for current != nil && current.Parent != nil && current.Parent.Kind == ast.KindQualifiedName {
-		qualified := current.Parent.AsQualifiedName()
-		if qualified == nil || qualified.Left != current {
-			return false
-		}
-		current = current.Parent
-	}
-	return current != nil && current.Parent != nil && current.Parent.Kind == ast.KindTypeQuery
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		return nil
+	}
 	opts := ParseOptions(options)
-	return BuildListeners(ctx, CoreEngineOptions(ctx, opts))
+	return buildListeners(ctx, CoreEngineOptions(ctx, opts))
 }
 
 // computeFunctionValid produces the `this`-validity flag pushed when a
