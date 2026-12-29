@@ -25,17 +25,19 @@ import (
 )
 
 const (
-	headerSize          = 40
-	tagShift            = 29
-	payloadMask         = 1<<tagShift - 1
-	tagNull      uint32 = 0
-	tagNode      uint32 = 1
-	tagList      uint32 = 2
-	tagString    uint32 = 3
-	tagFalse     uint32 = 4
-	tagTrue      uint32 = 5
-	tagNumber    uint32 = 6
-	tagUndefined uint32 = 7
+	headerSize                      = 40
+	frameFlagHasBOM          uint32 = 1 << 0
+	frameFlagStrictPostOrder uint32 = 1 << 1
+	tagShift                        = 29
+	payloadMask                     = 1<<tagShift - 1
+	tagNull                  uint32 = 0
+	tagNode                  uint32 = 1
+	tagList                  uint32 = 2
+	tagString                uint32 = 3
+	tagFalse                 uint32 = 4
+	tagTrue                  uint32 = 5
+	tagNumber                uint32 = 6
+	tagUndefined             uint32 = 7
 )
 
 const (
@@ -712,23 +714,55 @@ func (p *estreeProjector) typeParameters(list *ast.NodeList, declaration bool) u
 	return nodeValue(p.addWithOrigin(typeID, origin, start, end, p.convertList(list.Nodes, false)))
 }
 
-func (p *estreeProjector) identifierWithAnnotation(name, typeNode *ast.Node) uint32 {
-	id := p.convert(name, true)
-	if typeNode == nil || id == 0 || isJSDocCommentSyntax(typeNode) {
-		return id
+// canHaveBindingExtras reports whether converting node in pattern position can
+// yield an ESTree node that owns `typeAnnotation` or `decorators` slots.
+func canHaveBindingExtras(node *ast.Node) bool {
+	for node != nil {
+		if expr := utils.JSDocTypeCastExpression(node); expr != nil {
+			node = expr
+			continue
+		}
+		if node.Kind == ast.KindParenthesizedExpression {
+			node = node.AsParenthesizedExpression().Expression
+			continue
+		}
+		break
 	}
-	if p.isJS {
-		p.recordOmittedTokenCovers(typeNode)
+	if node == nil || isJSDocCommentSyntax(node) {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindIdentifier, ast.KindObjectBindingPattern, ast.KindArrayBindingPattern,
+		ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression,
+		ast.KindSpreadElement, ast.KindSpreadAssignment, ast.KindBinaryExpression,
+		ast.KindParameter, ast.KindBindingElement:
+		return true
+	}
+	return false
+}
+
+func (p *estreeProjector) identifierWithAnnotation(name, typeNode *ast.Node) uint32 {
+	if name == nil || isJSDocCommentSyntax(name) {
+		return 0
+	}
+	// Evaluate the type annotation before converting the binding name so its
+	// node ID is strictly smaller than the owning pattern's ID (post-order).
+	annotation := undefinedValue()
+	if typeNode != nil && !isJSDocCommentSyntax(typeNode) {
+		if p.isJS {
+			p.recordOmittedTokenCovers(typeNode)
+		} else if canHaveBindingExtras(name) {
+			annotation = p.typeAnnotation(typeNode)
+		}
+	}
+	id := p.convert(name, true)
+	if id == 0 || annotation == undefinedValue() {
 		return id
 	}
 	record := p.nodes[id-1]
-	slot := fieldSlot[record.typeID][fieldTypeAnnotation]
-	if slot >= 0 {
-		annotation := p.typeAnnotation(typeNode)
+	if slot := fieldSlot[record.typeID][fieldTypeAnnotation]; slot >= 0 {
 		p.values[int(record.valueStart)+int(slot)] = annotation
-		if annotation != undefinedValue() {
-			p.nodes[id-1].end = p.offsets.At(typeNode.End())
-		}
+		p.nodes[id-1].end = p.offsets.At(typeNode.End())
 	}
 	return id
 }
@@ -770,40 +804,55 @@ func (o *utf16Offsets) reset(ctx context.Context, text string) {
 	o.entries = o.entries[:0]
 	o.delta = 0
 	o.asciiOnly = true
-	delta, checkAt := 0, 0
-	for index := 0; index < len(text); {
-		if index >= checkAt {
-			if err := ctx.Err(); err != nil {
-				panic(err)
+	n := len(text)
+	if n == 0 {
+		return
+	}
+	data := unsafe.Slice(unsafe.StringData(text), n)
+	delta := 0
+	for index := 0; index < n; {
+		if err := ctx.Err(); err != nil {
+			panic(err)
+		}
+		chunkEnd := min(n, index+4096)
+		chunk := data[:chunkEnd]
+		for index < chunkEnd {
+			// Skip pure-ASCII runs 8 bytes at a time via a 64-bit word high-bit test.
+			for index+8 <= len(chunk) {
+				if binary.NativeEndian.Uint64(chunk[index:index+8])&0x8080808080808080 != 0 {
+					break
+				}
+				index += 8
 			}
-			checkAt = index + 4096
+			for index < chunkEnd && chunk[index] < utf8.RuneSelf {
+				index++
+			}
+			if index >= chunkEnd {
+				break
+			}
+			o.asciiOnly = false
+			r, size := ecmascript.DecodeStringRune(text[index:])
+			units := 1
+			if r >= 0x10000 {
+				units = 2
+			}
+			index += size
+			step := size - units
+			if step == 0 {
+				continue
+			}
+			block := uint32(index) &^ 63
+			if len(o.entries) == 0 || o.entries[len(o.entries)-1].block != block {
+				o.entries = append(o.entries, utf16Offset{block: block, delta: uint32(delta)})
+			}
+			entry := &o.entries[len(o.entries)-1]
+			if step == 1 {
+				entry.one |= uint64(1) << (uint32(index) & 63)
+			} else {
+				entry.two |= uint64(1) << (uint32(index) & 63)
+			}
+			delta += step
 		}
-		if text[index] < utf8.RuneSelf {
-			index++
-			continue
-		}
-		o.asciiOnly = false
-		r, size := ecmascript.DecodeStringRune(text[index:])
-		units := 1
-		if r >= 0x10000 {
-			units = 2
-		}
-		index += size
-		step := size - units
-		if step == 0 {
-			continue
-		}
-		block := uint32(index) &^ 63
-		if len(o.entries) == 0 || o.entries[len(o.entries)-1].block != block {
-			o.entries = append(o.entries, utf16Offset{block: block, delta: uint32(delta)})
-		}
-		entry := &o.entries[len(o.entries)-1]
-		if step == 1 {
-			entry.one |= uint64(1) << (uint32(index) & 63)
-		} else {
-			entry.two |= uint64(1) << (uint32(index) & 63)
-		}
-		delta += step
 	}
 	o.delta = uint32(delta)
 }
@@ -845,6 +894,44 @@ func (o utf16Offsets) nonASCIIAt(offset int) uint32 {
 }
 func align4(n int) int { return (n + 3) &^ 3 }
 
+var isLittleEndian = binary.NativeEndian.Uint16([]byte{1, 0}) == 1
+
+const bulkCopyChunkWords = 65536
+
+func copyUint32SliceLE(dst []byte, src []uint32) {
+	if len(src) == 0 {
+		return
+	}
+	if isLittleEndian {
+		copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(src))), len(src)*4))
+		return
+	}
+	for index, value := range src {
+		binary.LittleEndian.PutUint32(dst[index*4:], value)
+	}
+}
+
+func copyFloat64SliceLE(dst []byte, src []float64) {
+	if len(src) == 0 {
+		return
+	}
+	if isLittleEndian {
+		copy(dst, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(src))), len(src)*8))
+		return
+	}
+	for index, value := range src {
+		binary.LittleEndian.PutUint64(dst[index*8:], math.Float64bits(value))
+	}
+}
+
+func (p *estreeProjector) encodeUint32Column(dst []byte, src []uint32) {
+	for offset := 0; offset < len(src); offset += bulkCopyChunkWords {
+		p.check()
+		end := min(len(src), offset+bulkCopyChunkWords)
+		copyUint32SliceLE(dst[offset*4:end*4], src[offset:end])
+	}
+}
+
 func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) []byte) ([]byte, error) {
 	p := &b.p
 	n := len(p.nodes)
@@ -878,9 +965,11 @@ func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) []byte) ([
 	put := func(offset int, value uint32) { binary.LittleEndian.PutUint32(out[offset:], value) }
 	// One private format shared by the matching Go and Node build. Counts
 	// locate the columns; the remaining bytes are the source text.
+	flags := frameFlagStrictPostOrder
 	if hasBOM {
-		put(0, 1)
+		flags |= frameFlagHasBOM
 	}
+	put(0, flags)
 	put(4, root)
 	put(8, uint32(n))
 	put(12, uint32(len(p.values)))
@@ -899,19 +988,10 @@ func (b *Builder) encode(root uint32, hasBOM bool, allocate func(int) []byte) ([
 		put(ends+index*4, node.end)
 		put(valueStarts+index*4, node.valueStart)
 	}
-	for index, value := range p.values {
-		if index&4095 == 0 {
-			p.check()
-		}
-		put(values+index*4, value)
-	}
-	for index, value := range p.lists {
-		put(lists+index*4, value)
-	}
+	p.encodeUint32Column(out[values:lists], p.values)
+	copyUint32SliceLE(out[lists:stringsOffset], p.lists)
 	p.encodeStrings(out[stringsOffset:numbers])
-	for index, value := range p.numbers {
-		binary.LittleEndian.PutUint64(out[numbers+index*8:], math.Float64bits(value))
-	}
+	copyFloat64SliceLE(out[numbers:tokenTypes], p.numbers)
 	for index, token := range b.tokens {
 		if index&1023 == 0 {
 			p.check()

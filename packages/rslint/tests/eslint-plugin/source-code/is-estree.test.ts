@@ -758,5 +758,49 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(withReuse.getLocFromIndex(c2Start)).toEqual(
       withoutReuse.getLocFromIndex(c2Start),
     );
+
+    // Compact Uint32Array `parsedCommentData` matches `parsedComments` across
+    // lazy comment materialization, directives, commentsExistBetween, and isSpaceBetween.
+    const commentData = new Uint32Array([
+      0,
+      c1Start,
+      c1Start + 5,
+      1,
+      dirStart,
+      dirEnd,
+      0,
+      c2Start,
+      text.length,
+    ]);
+    const fromData = createSourceCode({
+      text,
+      ast: mkSpanNode('Program', 0, text.length, {
+        sourceType: 'module',
+        body: [],
+      }),
+      scopeManagerFactory: () => ({}),
+      lineStarts: precomputed,
+      parsedTokens,
+      parsedCommentData: commentData,
+    });
+    const aTok = mkSpanNode('Identifier', idAStart, idAStart + 1);
+    const bTok = mkSpanNode('Identifier', idBStart, idBStart + 1);
+    // Query raw-data fast paths before materializing Comment[] objects.
+    expect(fromData.commentsExistBetween(aTok, bTok)).toBe(true);
+    expect(fromData.commentsExistBetween(aTok, bTok)).toBe(
+      withReuse.commentsExistBetween(aTok, bTok),
+    );
+    expect(fromData.isSpaceBetween(aTok, bTok)).toBe(
+      withReuse.isSpaceBetween(aTok, bTok),
+    );
+    expect(fromData.getDisableDirectives()).toEqual(
+      withReuse.getDisableDirectives(),
+    );
+    expect(fromData.getAllComments()).toEqual(withReuse.getAllComments());
+    // Re-query after materialization to confirm identical behavior.
+    expect(fromData.commentsExistBetween(aTok, bTok)).toBe(true);
+    expect(fromData.isSpaceBetween(aTok, bTok)).toBe(
+      withReuse.isSpaceBetween(aTok, bTok),
+    );
   });
 });

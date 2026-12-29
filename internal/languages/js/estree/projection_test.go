@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -330,7 +331,7 @@ func TestProjectionCancellationAndFailure(t *testing.T) {
 	if data, err := builder.Build(context.Background(), file, Options{SourceType: "module"}); data != nil || err == nil {
 		t.Fatal("unsupported syntax became a successful tree")
 	}
-	if data, err := builder.Build(context.Background(), source("/file.ts", "const x = 1"), Options{SourceType: "commonjs", HasBOM: true}); err != nil || binary.LittleEndian.Uint32(data) != 1 {
+	if data, err := builder.Build(context.Background(), source("/file.ts", "const x = 1"), Options{SourceType: "commonjs", HasBOM: true}); err != nil || binary.LittleEndian.Uint32(data) != frameFlagHasBOM|frameFlagStrictPostOrder {
 		t.Fatal("builder cannot recover after a failure")
 	}
 	for _, after := range []int{2, 5, 12} {
@@ -946,5 +947,416 @@ func TestProjectionEncodeStringsCachedSourceOffsetsAndASCIIFastPath(t *testing.T
 	}
 	if cursor != len(data) {
 		t.Fatalf("encoded %d bytes, expected %d", cursor, len(data))
+	}
+}
+
+func TestProjectionStrictPostOrderInvariant(t *testing.T) {
+	fixtures := []struct {
+		path string
+		opts Options
+		text string
+	}{
+		{
+			path: "/typed_bindings.ts",
+			opts: Options{SourceType: "module"},
+			text: `
+				const a: number = 1, { x, y: [z] }: { x: string; y: [boolean] } = obj;
+				let [p, , ...rest]: number[] = arr;
+				try { throw new Error(); } catch (e: unknown) { void e; }
+				function fn<T>(x?: T, y: string = 'hi', ...args: T[]): T { return x!; }
+				class C {
+					constructor(@d1 public a: number = 1, @d2 private readonly b?: string) {}
+					m(@d3 x: number, @d4 y: string = 'a', @d5 ...z: boolean[]) { return [x, y, z]; }
+					n(@d6 { k }: { k: number } = { k: 1 }, @d7 [v]: [number] = [2]) { return k + v; }
+				}
+				const arrow = (a: number, b?: string, ...c: number[]): number => a + c.length;
+				const chain = obj?.a?.b?.(1, 2)!.c;
+				const seq = (1, 2, 3, 4);
+				export default class D extends Base<string> implements I<number> {
+					accessor f: number = 1;
+				}
+			`,
+		},
+		{
+			path: "/jsx_tsx.tsx",
+			opts: Options{SourceType: "module"},
+			text: `
+				export function App({ title }: { title: string }) {
+					return <section data-testid="main" ns:attr='a&amp;b'>\n  hello {title}<this /><>frag</>\n</section>;
+				}
+			`,
+		},
+		{
+			path: "/js_mode.js",
+			opts: Options{SourceType: "module"},
+			text: `
+				'use strict';
+				export function f(a, b = 1, { c } = {}, [d] = [], ...rest) {
+					return [a, b, c, d, rest, a?.b?.(), (1, 2, 3)];
+				}
+			`,
+		},
+		{
+			path: "/js_ts_estree.js",
+			opts: Options{SourceType: "module", TSESTree: true},
+			text: `
+				export const f = (a, b = 1, ...rest) => ({ a, b, rest });
+			`,
+		},
+	}
+
+	var builder Builder
+	for _, tc := range fixtures {
+		t.Run(tc.path, func(t *testing.T) {
+			file := source(tc.path, tc.text)
+			data, err := builder.Build(context.Background(), file, tc.opts)
+			if err != nil {
+				t.Fatalf("Build failed: %v", err)
+			}
+			flags := binary.LittleEndian.Uint32(data[0:])
+			if flags&frameFlagStrictPostOrder == 0 {
+				t.Fatalf("header flags = %#x, missing frameFlagStrictPostOrder", flags)
+			}
+			root := binary.LittleEndian.Uint32(data[4:])
+			count := binary.LittleEndian.Uint32(data[8:])
+			valueCount := binary.LittleEndian.Uint32(data[12:])
+			listWords := binary.LittleEndian.Uint32(data[16:])
+			if root != count {
+				t.Fatalf("root = %d, want %d (last emitted node)", root, count)
+			}
+
+			typesOff := headerSize
+			startsOff := align4(typesOff + int(count)*2)
+			endsOff := startsOff + int(count)*4
+			valueStartsOff := endsOff + int(count)*4
+			valuesOff := valueStartsOff + int(count)*4
+			listsOff := valuesOff + int(valueCount)*4
+
+			for id := uint32(1); id <= count; id++ {
+				idx := int(id - 1)
+				typeID := TypeID(binary.LittleEndian.Uint16(data[typesOff+idx*2:]))
+				valStart := binary.LittleEndian.Uint32(data[valueStartsOff+idx*4:])
+				fieldCount := len(schemas[typeID].fields)
+				for f := range fieldCount {
+					word := binary.LittleEndian.Uint32(data[valuesOff+(int(valStart)+f)*4:])
+					tag := word >> tagShift
+					payload := word & payloadMask
+					switch tag {
+					case tagNode:
+						if payload == 0 || payload >= id {
+							t.Fatalf("node %d (%s) field %s references non-post-order child %d", id, typeID, schemas[typeID].fields[f], payload)
+						}
+					case tagList:
+						if payload >= listWords {
+							t.Fatalf("node %d (%s) list offset %d out of range %d", id, typeID, payload, listWords)
+						}
+						length := binary.LittleEndian.Uint32(data[listsOff+int(payload)*4:])
+						for j := range length {
+							childID := binary.LittleEndian.Uint32(data[listsOff+(int(payload)+1+int(j))*4:])
+							if childID != 0 && childID >= id {
+								t.Fatalf("node %d (%s) field %s[%d] references non-post-order child %d", id, typeID, schemas[typeID].fields[f], j, childID)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestTokenCoverPruningPreservesExactTokensAndComments(t *testing.T) {
+	// Reference unpruned cover collector matching the pre-optimization behavior.
+	collectUnprunedCovers := func(file *ast.SourceFile, isJS bool) []tokenCover {
+		var covers []tokenCover
+		text := file.Text()
+		var walk func(node *ast.Node, jsxName bool)
+		walk = func(node *ast.Node, jsxName bool) {
+			if node == nil || isJSDocCommentSyntax(node) {
+				return
+			}
+			var cover tokenCover
+			var start int
+			ok := true
+			cover.kind = node.Kind
+			cover.end = uint32(node.End())
+			switch node.Kind {
+			case ast.KindThisKeyword:
+				if !isJS || !jsxName {
+					ok = false
+				} else {
+					start = scanner.GetTokenPosOfNode(node, file, false)
+					cover.typeCode = tokenJSXIdentifier
+				}
+			case ast.KindGreaterThanEqualsToken, ast.KindGreaterThanGreaterThanToken,
+				ast.KindGreaterThanGreaterThanGreaterThanToken, ast.KindGreaterThanGreaterThanEqualsToken,
+				ast.KindGreaterThanGreaterThanGreaterThanEqualsToken:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = tokenPunctuator
+			case ast.KindJSDocAllType:
+				start = scanner.SkipTrivia(text, node.Pos())
+				if start < 0 || start >= node.End() || text[start] != '*' {
+					ok = false
+				} else {
+					cover.kind = ast.KindAsteriskToken
+					cover.end = uint32(start + 1)
+					cover.typeCode = tokenPunctuator
+				}
+			case ast.KindJSDocNullableType:
+				if operand := node.Type(); operand != nil && operand.Pos() == node.Pos() {
+					ok = false
+				} else {
+					start = scanner.SkipTrivia(text, node.Pos())
+					if start < 0 || start >= node.End() || text[start] != '?' {
+						ok = false
+					} else {
+						cover.kind = ast.KindQuestionToken
+						cover.end = uint32(start + 1)
+						cover.typeCode = tokenPunctuator
+					}
+				}
+			case ast.KindIdentifier:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = identTokenCode(!isJS)
+				if jsxName {
+					cover.typeCode = tokenJSXIdentifier
+					if !isJS && node.Parent != nil && node.Parent.Kind == ast.KindJsxNamespacedName {
+						cover.typeCode = tokenIdentifierRaw
+					}
+				}
+			case ast.KindPrivateIdentifier:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = privateIdentTokenCode(!isJS)
+			case ast.KindStringLiteral:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = tokenString
+				if node.Parent != nil && node.Parent.Kind == ast.KindJsxAttribute {
+					cover.typeCode = tokenJSXTextRaw
+				}
+			case ast.KindNumericLiteral, ast.KindBigIntLiteral:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = tokenNumeric
+			case ast.KindRegularExpressionLiteral:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = tokenRegexp
+			case ast.KindNoSubstitutionTemplateLiteral, ast.KindTemplateHead,
+				ast.KindTemplateMiddle, ast.KindTemplateTail:
+				start = scanner.GetTokenPosOfNode(node, file, false)
+				cover.typeCode = tokenTemplate
+			case ast.KindJsxText, ast.KindJsxTextAllWhiteSpaces:
+				start = node.Pos()
+				cover.typeCode = tokenJSXText
+				if !isJS {
+					cover.typeCode = tokenJSXTextRaw
+				}
+			default:
+				ok = false
+			}
+			if ok {
+				cover.start = uint32(start)
+				covers = append(covers, cover)
+			}
+			node.ForEachChild(func(child *ast.Node) bool {
+				walk(child, isOmittedJsxNameChild(node, child, jsxName))
+				return false
+			})
+		}
+		walk(file.AsNode(), false)
+		return covers
+	}
+
+	cases := []struct {
+		path string
+		opts Options
+		text string
+	}{
+		{
+			path: "/keywords.ts",
+			opts: Options{SourceType: "module"},
+			text: `#!/usr/bin/env node
+// line comment
+/* block comment */
+class C {
+  #priv = 123;
+  #\u0061 = 456n;
+  method() {
+    const foo = "bar", x = 'baz', f\u006fo = 1, i\u0066 = 2;
+    const obj = {
+      default: 1, if: 2, true: 3, false: 4, null: 5,
+      static: 6, let: 7, yield: 8, enum: 9, implements: 10,
+      interface: 11, private: 12, public: 13, protected: 14, package: 15,
+      async: 16, await: 17, type: 18, from: 19, of: 20, get: 21, set: 22,
+      i\u0066: 23, st\u0061tic: 24, t\u0079pe: 25,
+    };
+    const r = /a\/b/gi;
+    const t = ` + "`a${foo}b${x}c`" + `;
+    const shift = (1 >> 2) >= 0 && (1 >>> 1) === 0;
+    let g: Array<Array<number>> = [];
+    type Nullable = ??number;
+    type Wild = *;
+    function wild(p: *= 1) { return p; }
+    type Self = typeof this;
+    return [obj.default, obj.true, obj.null, obj.static, obj.enum, obj.type, this.#priv, r, t, shift, g];
+  }
+}
+`,
+		},
+		{
+			path: "/keywords.js",
+			opts: Options{SourceType: "module"},
+			text: `#!/usr/bin/env node
+// leading
+const obj = {
+  default: 1, if: 2, true: 3, false: 4, null: 5,
+  static: 6, let: 7, yield: 8, enum: 9, implements: 10,
+  async: 11, type: 12, st\u0061tic: 13, f\u006fo: 14,
+};
+class K { #x = 1n; m() { return this.#x + 42 + 'hello'; } }
+`,
+		},
+		{
+			path: "/jsx_mixed.tsx",
+			opts: Options{SourceType: "module"},
+			text: `
+const el = (
+  <MyComp.Sub data-foo="a\nb" ns:bar='c&amp;d' className="z">
+    leading text
+    {obj.default + 123 + 'str'}
+    <my-custom-el />
+    <this />
+    <>   </>
+  </MyComp.Sub>
+);
+`,
+		},
+		{
+			path: "/jsx_mixed.jsx",
+			opts: Options{SourceType: "module"},
+			text: `
+const el = <A data-x="1\n2" ns:y='3'>\n  text\n  <this />\n  {/* c */}\n  {foo.if}\n</A>;
+`,
+		},
+	}
+
+	var builder Builder
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			file := source(tc.path, tc.text)
+			if _, err := builder.Build(context.Background(), file, tc.opts); err != nil {
+				t.Fatalf("Build failed: %v", err)
+			}
+			gotTokens := slices.Clone(builder.tokens)
+			gotComments := slices.Clone(builder.comments)
+
+			isJS := (file.ScriptKind == core.ScriptKindJS || file.ScriptKind == core.ScriptKindJSX) && !tc.opts.TSESTree
+			var offsets utf16Offsets
+			offsets.reset(context.Background(), file.Text())
+			refCovers := collectUnprunedCovers(file, isJS)
+			wantTokens, wantComments := scanTokensAndCommentsInto(
+				context.Background(), scanner.NewScanner(), file, !isJS, offsets, refCovers, nil, nil, maxWireFrameSize,
+			)
+			if !slices.Equal(gotTokens, wantTokens) {
+				t.Fatalf("tokens diverged:\ngot  =%v\nwant =%v", gotTokens, wantTokens)
+			}
+			if !slices.Equal(gotComments, wantComments) {
+				t.Fatalf("comments diverged:\ngot  =%v\nwant =%v", gotComments, wantComments)
+			}
+		})
+	}
+
+	// Verify every scanner keyword satisfies the lowercase ASCII length>=2 guard
+	// used by coverForNode before calling scanner.StringToToken.
+	t.Run("all keywords satisfy lowercase guard", func(t *testing.T) {
+		for kind := ast.KindFirstKeyword; kind <= ast.KindLastKeyword; kind++ {
+			text := scanner.TokenToString(kind)
+			if text == "" {
+				continue
+			}
+			if len(text) < 2 || text[0] < 'a' || text[0] > 'z' {
+				t.Fatalf("keyword %v (%q) violates coverForNode lowercase ASCII length>=2 guard", kind, text)
+			}
+		}
+	})
+
+	// Verify ordinary identifiers, numbers, bigints, private identifiers, and
+	// non-JSX strings produce zero covers.
+	t.Run("ordinary syntax emits zero covers", func(t *testing.T) {
+		file := source("/plain.ts", `
+			class Foo {
+				#count = 42;
+				big = 99n;
+				label = "hello";
+				compute(value: number, async: string, type: boolean) {
+					const sum = this.#count + value;
+					return sum + label.length;
+				}
+			}
+		`)
+		p := estreeProjector{
+			ctx:        context.Background(),
+			file:       file,
+			text:       file.Text(),
+			sourceType: "module",
+			needTokens: true,
+			stringIDs:  make(map[string]uint32),
+		}
+		p.offsets.reset(context.Background(), p.text)
+		p.convert(file.AsNode(), false)
+		if len(p.tokenCovers) != 0 {
+			t.Fatalf("expected 0 tokenCovers for ordinary syntax, got %d: %+v", len(p.tokenCovers), p.tokenCovers)
+		}
+	})
+}
+
+func TestUTF16OffsetsWordScanBoundaries(t *testing.T) {
+	var offsets utf16Offsets
+	// Pure ASCII lengths around 8-byte word and 4096-byte chunk boundaries.
+	for _, length := range []int{0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4095, 4096, 4097, 8192, 8200} {
+		text := strings.Repeat("a", length)
+		offsets.reset(context.Background(), text)
+		if !offsets.asciiOnly || len(offsets.entries) != 0 || offsets.delta != 0 {
+			t.Fatalf("ASCII len=%d: asciiOnly=%v entries=%d delta=%d", length, offsets.asciiOnly, len(offsets.entries), offsets.delta)
+		}
+		if got := offsets.At(length); got != uint32(length) {
+			t.Fatalf("ASCII len=%d: At(%d)=%d", length, length, got)
+		}
+	}
+	// Non-ASCII scalars at every alignment modulo 8 and across the 4096-byte chunk boundary.
+	samples := []string{"é", "世", "😀", "\xed\xa0\x80", "\xff"}
+	for _, prefixLen := range []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 62, 63, 64, 65, 4092, 4093, 4094, 4095, 4096, 4097, 4098} {
+		for _, sample := range samples {
+			text := strings.Repeat("a", prefixLen) + sample + strings.Repeat("z", 19) + "😀"
+			offsets.reset(context.Background(), text)
+			if offsets.asciiOnly {
+				t.Fatalf("prefix=%d sample=%x wrongly marked asciiOnly", prefixLen, sample)
+			}
+			native := ast.ComputePositionMap(text)
+			// Check around prefixLen and end without O(N^2) scanning all 4096 prefix bytes.
+			probes := []int{0, max(0, prefixLen-2), prefixLen, prefixLen + len(sample), prefixLen + len(sample) + 1, len(text) - 4, len(text)}
+			for _, pos := range probes {
+				if got, want := offsets.At(pos), uint32(native.UTF8ToUTF16(pos)); got != want {
+					t.Fatalf("prefix=%d sample=%x pos=%d: got %d, want %d", prefixLen, sample, pos, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestBulkLittleEndianColumnCopy(t *testing.T) {
+	u32s := []uint32{0, 1, 0x12345678, 0xffffffff, 0x80000001}
+	gotU32 := make([]byte, len(u32s)*4)
+	copyUint32SliceLE(gotU32, u32s)
+	for i, v := range u32s {
+		if got := binary.LittleEndian.Uint32(gotU32[i*4:]); got != v {
+			t.Fatalf("u32[%d] = %#x, want %#x", i, got, v)
+		}
+	}
+
+	f64s := []float64{0, math.Copysign(0, -1), 1.5, -1e308, 1e-308, 42}
+	gotF64 := make([]byte, len(f64s)*8)
+	copyFloat64SliceLE(gotF64, f64s)
+	for i, v := range f64s {
+		if got := binary.LittleEndian.Uint64(gotF64[i*8:]); got != math.Float64bits(v) {
+			t.Fatalf("f64[%d] = %#x, want %#x", i, got, math.Float64bits(v))
+		}
 	}
 }

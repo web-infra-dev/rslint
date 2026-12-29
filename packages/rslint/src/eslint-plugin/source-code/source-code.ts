@@ -341,6 +341,14 @@ export interface SourceCodeBuildInput {
     end: number;
   }>;
   /**
+   * Compact Go-projected comment triples `[kind, start, end, ...]`
+   * (`kind`: `0 = Line`, `1 = Block`, `2 = Shebang`; UTF-16 offsets).
+   * Materializes `Comment[]` lazily on first comment API access and allows
+   * inline-directive scanning and span queries directly without allocating
+   * intermediate comment objects.
+   */
+  parsedCommentData?: Uint32Array;
+  /**
    * Owned Go-projected token columns with UTF-16 offsets. Queries materialize
    * ordinary token objects on demand; complete public arrays reuse these same
    * objects. When omitted, the token stream is empty.
@@ -473,6 +481,62 @@ function buildCommentsFromParsed(
   return out;
 }
 
+function buildCommentsFromData(
+  commentData: Uint32Array,
+  text: string,
+  lso: readonly number[],
+): Comment[] {
+  const count = (commentData.length / 3) | 0;
+  const out: Comment[] = [];
+  const cursor = createLineCursor(lso);
+  const hasProjectedShebang = count > 0 && commentData[0] === 2;
+  const hasShebang =
+    !hasProjectedShebang &&
+    text.charCodeAt(0) === 0x23 /* # */ &&
+    text.charCodeAt(1) === 0x21; /* ! */
+  for (let i = 0; i < count; i++) {
+    const base = i * 3;
+    const kind = commentData[base];
+    const start = commentData[base + 1];
+    const end = commentData[base + 2];
+    const isShebangEntry = hasShebang && i === 0 && start === 0;
+    const type: Comment['type'] = isShebangEntry
+      ? 'Shebang'
+      : kind === 1
+        ? 'Block'
+        : kind === 2
+          ? 'Shebang'
+          : 'Line';
+    const valueEnd =
+      kind === 1 && end - start >= 4 && text.endsWith('*/', end)
+        ? end - 2
+        : end;
+    out.push({
+      type,
+      value: text.slice(start + 2, valueEnd),
+      range: [start, end],
+      loc: cursor.locFromRange(start, end),
+    });
+  }
+  if (hasShebang && !(out.length > 0 && out[0].type === 'Shebang')) {
+    let end = text.length;
+    for (let k = 2; k < text.length; k++) {
+      const cc = text.charCodeAt(k);
+      if (cc === 0x0a || cc === 0x0d || cc === 0x2028 || cc === 0x2029) {
+        end = k;
+        break;
+      }
+    }
+    out.unshift({
+      type: 'Shebang',
+      value: text.slice(2, end),
+      range: [0, end],
+      loc: cursor.locFromRange(0, end),
+    });
+  }
+  return out;
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // Factory
 // ─────────────────────────────────────────────────────────────────────
@@ -529,14 +593,57 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   }> => {
     if (_parsedInlineDirectives != null) return _parsedInlineDirectives;
     const parsedComments = input.parsedComments;
-    if (!parsedComments || parsedComments.length === 0) {
+    if (parsedComments !== undefined) {
+      if (parsedComments.length === 0) {
+        _parsedInlineDirectives = [];
+        return _parsedInlineDirectives;
+      }
+      const hasShebang =
+        text.charCodeAt(0) === 0x23 /* # */ &&
+        text.charCodeAt(1) === 0x21; /* ! */
+      const hasLeadingShebangEntry =
+        hasShebang && parsedComments[0].start === 0;
+      const commentIndexOffset = hasShebang && !hasLeadingShebangEntry ? 1 : 0;
+      let cursor: LineCursor | null = null;
+      const entries: Array<{
+        readonly commentIndex: number;
+        readonly parsed: ParsedInlineDirective;
+        readonly startLine: number;
+        readonly startColumn: number;
+        readonly endLine: number;
+      }> = [];
+      // Parse directly from the immutable Go-projected comment offsets/values so
+      // plugin mutations to `getAllComments()` / `ast.comments` (before or after
+      // any directive query) cannot alter engine suppression boundaries, and
+      // files without directives never materialize `Comment` AST nodes.
+      for (let i = 0; i < parsedComments.length; i++) {
+        if (hasLeadingShebangEntry && i === 0) continue;
+        const c = parsedComments[i];
+        const parsed = parseInlineDirective(c.type, c.value);
+        if (parsed === null) continue;
+        cursor ??= createLineCursor(getLso());
+        const loc = cursor.locFromRange(c.start, c.end);
+        entries.push({
+          commentIndex: i + commentIndexOffset,
+          parsed,
+          startLine: loc.start.line,
+          startColumn: loc.start.column,
+          endLine: loc.end.line,
+        });
+      }
+      _parsedInlineDirectives = entries;
+      return entries;
+    }
+    const commentData = input.parsedCommentData;
+    if (!commentData || commentData.length === 0) {
       _parsedInlineDirectives = [];
       return _parsedInlineDirectives;
     }
+    const count = (commentData.length / 3) | 0;
     const hasShebang =
       text.charCodeAt(0) === 0x23 /* # */ &&
       text.charCodeAt(1) === 0x21; /* ! */
-    const hasLeadingShebangEntry = hasShebang && parsedComments[0].start === 0;
+    const hasLeadingShebangEntry = hasShebang && commentData[1] === 0;
     const commentIndexOffset = hasShebang && !hasLeadingShebangEntry ? 1 : 0;
     let cursor: LineCursor | null = null;
     const entries: Array<{
@@ -546,17 +653,25 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       readonly startColumn: number;
       readonly endLine: number;
     }> = [];
-    // Parse directly from the immutable Go-projected comment offsets/values so
-    // plugin mutations to `getAllComments()` / `ast.comments` (before or after
-    // any directive query) cannot alter engine suppression boundaries, and
-    // files without directives never materialize `Comment` AST nodes.
-    for (let i = 0; i < parsedComments.length; i++) {
+    for (let i = 0; i < count; i++) {
       if (hasLeadingShebangEntry && i === 0) continue;
-      const c = parsedComments[i];
-      const parsed = parseInlineDirective(c.type, c.value);
+      const base = i * 3;
+      const kind = commentData[base];
+      if (kind === 2) continue;
+      const start = commentData[base + 1];
+      const end = commentData[base + 2];
+      const type: Comment['type'] = kind === 1 ? 'Block' : 'Line';
+      const valueEnd =
+        kind === 1 && end - start >= 4 && text.endsWith('*/', end)
+          ? end - 2
+          : end;
+      const parsed = parseInlineDirective(
+        type,
+        text.slice(start + 2, valueEnd),
+      );
       if (parsed === null) continue;
       cursor ??= createLineCursor(getLso());
-      const loc = cursor.locFromRange(c.start, c.end);
+      const loc = cursor.locFromRange(start, end);
       entries.push({
         commentIndex: i + commentIndexOffset,
         parsed,
@@ -639,27 +754,67 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   };
 
   /**
-   * Comments come from the Go-projected compact comment list (`parsedComments`), built
-   * into ESLint-shape `Comment[]` on first access (`getAllComments`, `applyDisableDirectives`,
-   * rules like `ban-ts-comment`). When absent, the SourceCode simply has no comments.
+   * Comments come from the Go-projected compact comment data (`parsedCommentData`
+   * or `parsedComments`), built into ESLint-shape `Comment[]` on first access
+   * (`getAllComments`, `applyDisableDirectives`, rules like `ban-ts-comment`).
+   * When absent, the SourceCode simply has no comments.
    */
   const ensureComments = (): Comment[] => {
     if (_comments == null) {
       const pc = input.parsedComments;
-      if (
-        !pc ||
-        (pc.length === 0 &&
-          !(
-            text.charCodeAt(0) === 0x23 /* # */ &&
-            text.charCodeAt(1) === 0x21 /* ! */
-          ))
-      ) {
-        _comments = [];
+      const pcd = input.parsedCommentData;
+      const hasLeadingShebang =
+        text.charCodeAt(0) === 0x23 /* # */ &&
+        text.charCodeAt(1) === 0x21; /* ! */
+      if (pc !== undefined) {
+        _comments =
+          pc.length === 0 && !hasLeadingShebang
+            ? []
+            : buildCommentsFromParsed(pc, text, getLso());
+      } else if (pcd !== undefined) {
+        _comments =
+          pcd.length === 0 && !hasLeadingShebang
+            ? []
+            : buildCommentsFromData(pcd, text, getLso());
       } else {
-        _comments = buildCommentsFromParsed(pc, text, getLso());
+        _comments = [];
       }
     }
     return _comments;
+  };
+
+  // Query whether any comment lies completely within `[startOffset, endOffset]`
+  // without materializing `Comment[]` when backed by `parsedCommentData`.
+  const hasCommentBetweenRaw = (
+    startOffset: number,
+    endOffset: number,
+  ): boolean => {
+    if (_comments !== null || input.parsedCommentData === undefined) {
+      const comments = ensureComments();
+      const idx = spanIndexStartingAtOrAfter(comments, startOffset);
+      return idx >= 0 && comments[idx].range[1] <= endOffset;
+    }
+    const data = input.parsedCommentData;
+    const count = (data.length / 3) | 0;
+    if (
+      startOffset <= 0 &&
+      (count === 0 || (data[0] !== 2 && data[1] !== 0)) &&
+      text.charCodeAt(0) === 0x23 /* # */ &&
+      text.charCodeAt(1) === 0x21 /* ! */
+    ) {
+      const comments = ensureComments();
+      const idx = spanIndexStartingAtOrAfter(comments, startOffset);
+      return idx >= 0 && comments[idx].range[1] <= endOffset;
+    }
+    if (count === 0) return false;
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (data[mid * 3 + 1] < startOffset) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < count && data[lo * 3 + 2] <= endOffset;
   };
 
   // Queries need offsets and their candidate tokens, not the entire object
@@ -1498,12 +1653,9 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
 
     // ── spacing ──
     commentsExistBetween(left, right) {
-      const comments = ensureComments();
       // comments are sorted by range[0]. Binary search to the first
       // candidate, then O(1) check that it ends before `right`.
-      const idx = spanIndexStartingAtOrAfter(comments, left.range[1]);
-      if (idx < 0) return false;
-      return comments[idx].range[1] <= right.range[0];
+      return hasCommentBetweenRaw(left.range[1], right.range[0]);
     },
     isSpaceBetween(left, right) {
       // ESLint semantics: returns true iff there is ACTUAL WHITESPACE
@@ -1574,11 +1726,12 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
 
       // Fast exit 2: directly adjacent code tokens with no intervening comment
       // have only whitespace in `(startEnd, endStart)`.
-      if (lastIdx >= 0 && firstIdx === lastIdx + 1) {
-        const comments = ensureComments();
-        if (comments.length === 0) return true;
-        const cIdx = spanIndexStartingAtOrAfter(comments, startEnd);
-        if (cIdx < 0 || comments[cIdx].range[1] > endStart) return true;
+      if (
+        lastIdx >= 0 &&
+        firstIdx === lastIdx + 1 &&
+        !hasCommentBetweenRaw(startEnd, endStart)
+      ) {
+        return true;
       }
 
       const stream = streamFor(true);
