@@ -268,8 +268,11 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 // non-arrow function. ESLint only collects `arguments` references inside a
 // non-arrow function because Program scope has no implicit `arguments` binding.
 func hasEnclosingNonArrowFunction(node *ast.Node) bool {
-	for cur := node.Parent; cur != nil; cur = cur.Parent {
+	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		if isNonArrowFunction(cur) {
+			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
+				continue
+			}
 			return true
 		}
 	}
@@ -312,11 +315,19 @@ func isNonArrowFunction(node *ast.Node) bool {
 }
 
 func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
-	for cur := identifier.Parent; cur != nil; cur = cur.Parent {
+	for prev, cur := identifier, identifier.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		switch cur.Kind {
 		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
 			ast.KindMethodDeclaration, ast.KindGetAccessor,
-			ast.KindSetAccessor, ast.KindConstructor, ast.KindSourceFile:
+			ast.KindSetAccessor, ast.KindConstructor:
+			// Computed property names and decorators on a method/accessor are
+			// evaluated in the enclosing scope, not inside the member's own
+			// body, so continue past the member boundary.
+			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
+				continue
+			}
+			return false
+		case ast.KindSourceFile:
 			return false
 
 		case ast.KindBlock:

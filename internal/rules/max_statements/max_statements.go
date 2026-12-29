@@ -26,8 +26,48 @@ var MaxStatementsRule = rule.Rule{
 
 		var counts map[*ast.Node]int
 		var owners []*ast.Node
+		var ownerCache map[*ast.Node]*ast.Node
+		var ownerTrail []*ast.Node
 		topLevelCount := 0
 		headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
+
+		// findEnclosingScopeOwner returns the nearest enclosing body-bearing
+		// function or class static block that owns `node` (or nil at top level),
+		// skipping member decorators and computed property names because ESTree
+		// places them outside the member's FunctionExpression. Intermediate
+		// parent nodes are path-compressed into `ownerCache` so long `if / else if`
+		// chains stay O(N).
+		findEnclosingScopeOwner := func(node *ast.Node) *ast.Node {
+			ownerTrail = ownerTrail[:0]
+			var owner *ast.Node
+			for current := node.Parent; current != nil; {
+				if current.Kind == ast.KindClassStaticBlockDeclaration ||
+					(isTrackedFunctionKind(current.Kind) && current.Body() != nil) {
+					owner = current
+					break
+				}
+				if cached, ok := ownerCache[current]; ok {
+					owner = cached
+					break
+				}
+				ownerTrail = append(ownerTrail, current)
+				if (current.Kind == ast.KindDecorator || current.Kind == ast.KindComputedPropertyName) &&
+					isMemberMetadata(current) {
+					current = current.Parent.Parent
+					continue
+				}
+				current = current.Parent
+			}
+			if len(ownerTrail) > 0 {
+				if ownerCache == nil {
+					ownerCache = make(map[*ast.Node]*ast.Node, 16)
+				}
+				for _, n := range ownerTrail {
+					ownerCache[n] = owner
+				}
+			}
+			return owner
+		}
 
 		report := func(node *ast.Node, count int) {
 			if count <= opts.max {
@@ -156,28 +196,6 @@ func isTrackedFunctionKind(kind ast.Kind) bool {
 	default:
 		return false
 	}
-}
-
-// findEnclosingScopeOwner returns the nearest enclosing body-bearing function
-// or class static block that owns `node`, skipping member decorators and
-// computed property names because ESTree places them outside the member's
-// FunctionExpression.
-func findEnclosingScopeOwner(node *ast.Node) *ast.Node {
-	for current := node.Parent; current != nil; current = current.Parent {
-		if current.Kind == ast.KindDecorator || current.Kind == ast.KindComputedPropertyName {
-			if isMemberMetadata(current) {
-				current = current.Parent
-				continue
-			}
-		}
-		if current.Kind == ast.KindClassStaticBlockDeclaration {
-			return current
-		}
-		if isTrackedFunctionKind(current.Kind) && current.Body() != nil {
-			return current
-		}
-	}
-	return nil
 }
 
 // isClassMember reports whether node is one of the function-like kinds that

@@ -20,12 +20,12 @@ var MaxNestedCallbacksRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
-		// `depths` maps each callback FunctionExpression / ArrowFunction that
-		// sits as a direct argument of a CallExpression (or a NewExpression
-		// when `checkConstructorCallCallbacks` is enabled) to its nesting
-		// depth. Pre-order traversal guarantees enclosing callbacks are
-		// recorded before any nested callbacks inside them.
-		var depths map[*ast.Node]int
+		// `activeEnds` tracks the End() offsets of currently enclosing callback
+		// FunctionExpression / ArrowFunction nodes. Pre-order traversal visits
+		// nodes in source order, so popping any span with end <= node.Pos()
+		// maintains exact callback nesting depth in O(1) amortized time without
+		// exit listeners or parent walks.
+		var activeEnds []int
 
 		check := func(node *ast.Node) {
 			// tsgo preserves ParenthesizedExpression nodes that ESTree
@@ -35,20 +35,12 @@ var MaxNestedCallbacksRule = rule.Rule{
 			if !isCallbackParent(parent, node, opts.checkConstructorCallCallbacks) {
 				return
 			}
-			depth := 1
-			if depths != nil {
-				for cur := parent; cur != nil; cur = cur.Parent {
-					if cur.Kind == ast.KindFunctionExpression || cur.Kind == ast.KindArrowFunction {
-						if parentDepth, ok := depths[cur]; ok {
-							depth = parentDepth + 1
-							break
-						}
-					}
-				}
-			} else {
-				depths = make(map[*ast.Node]int, 4)
+			pos := node.Pos()
+			for len(activeEnds) > 0 && activeEnds[len(activeEnds)-1] <= pos {
+				activeEnds = activeEnds[:len(activeEnds)-1]
 			}
-			depths[node] = depth
+			activeEnds = append(activeEnds, node.End())
+			depth := len(activeEnds)
 			if depth > opts.threshold {
 				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(depth, opts.threshold))
 			}

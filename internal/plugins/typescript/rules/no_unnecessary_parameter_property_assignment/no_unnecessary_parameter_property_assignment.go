@@ -62,6 +62,40 @@ func constructorHasAnyParameterProperty(constructorNode *ast.Node) bool {
 	return false
 }
 
+func visitDecoratorsAndComputedName(node *ast.Node, visit ast.Visitor) {
+	if mods := node.Modifiers(); mods != nil {
+		for _, m := range mods.Nodes {
+			if m != nil && m.Kind == ast.KindDecorator {
+				visit(m)
+			}
+		}
+	}
+	if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+		visit(name)
+	}
+}
+
+func visitNestedClassOuterExpressions(classNode *ast.Node, includeMemberOuter bool, visit ast.Visitor) {
+	if mods := classNode.Modifiers(); mods != nil {
+		for _, m := range mods.Nodes {
+			if m != nil && m.Kind == ast.KindDecorator {
+				visit(m)
+			}
+		}
+	}
+	if clauses := utils.GetHeritageClauses(classNode); clauses != nil {
+		for _, clause := range clauses.Nodes {
+			visit(clause)
+		}
+	}
+	if !includeMemberOuter {
+		return
+	}
+	for _, member := range classNode.Members() {
+		visitDecoratorsAndComputedName(member, visit)
+	}
+}
+
 func scanConstructorAssignments(ctx rule.RuleContext, ctor *ast.Node, info *reportInfo, isJSFile bool) {
 	inArrowIIFE := false
 	var visit ast.Visitor
@@ -79,10 +113,17 @@ func scanConstructorAssignments(ctx rule.RuleContext, ctor *ast.Node, info *repo
 			}
 		}
 		switch node.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression,
-			ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindMethodDeclaration, ast.KindGetAccessor,
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			// Class decorators, heritage clauses (`extends`), and member
+			// decorators/computed names execute in the enclosing constructor
+			// while member bodies/initializers belong to the nested class.
+			visitNestedClassOuterExpressions(node, true, visit)
+			return false
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+			return false
+		case ast.KindMethodDeclaration, ast.KindGetAccessor,
 			ast.KindSetAccessor, ast.KindConstructor:
+			visitDecoratorsAndComputedName(node, visit)
 			return false
 		case ast.KindArrowFunction:
 			if inArrowIIFE || iifeCallOfArrow(node) == nil {
@@ -115,12 +156,15 @@ func scanConstructorAssignments(ctx rule.RuleContext, ctor *ast.Node, info *repo
 	}
 }
 
-func scanPropertyInitializerAssignments(prop *ast.Node, info *reportInfo, isJSFile bool) {
+func scanPropertyDeclarationAssignments(prop *ast.Node, info *reportInfo, isJSFile bool) {
 	propDecl := prop.AsPropertyDeclaration()
-	if propDecl == nil || propDecl.Initializer == nil {
+	if propDecl == nil {
 		return
 	}
-	topInit := ast.SkipParentheses(propDecl.Initializer)
+	var topInit *ast.Node
+	if propDecl.Initializer != nil {
+		topInit = ast.SkipParentheses(propDecl.Initializer)
+	}
 	inArrowIIFE := false
 	var visit ast.Visitor
 	visit = func(node *ast.Node) bool {
@@ -137,13 +181,17 @@ func scanPropertyInitializerAssignments(prop *ast.Node, info *reportInfo, isJSFi
 			}
 		}
 		switch node.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression,
-			ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindMethodDeclaration, ast.KindGetAccessor,
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			visitNestedClassOuterExpressions(node, false, visit)
+			return false
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
+			return false
+		case ast.KindMethodDeclaration, ast.KindGetAccessor,
 			ast.KindSetAccessor, ast.KindConstructor:
+			visitDecoratorsAndComputedName(node, visit)
 			return false
 		case ast.KindArrowFunction:
-			if inArrowIIFE || iifeCallOfArrow(node) != topInit {
+			if inArrowIIFE || topInit == nil || iifeCallOfArrow(node) != topInit {
 				return false
 			}
 			inArrowIIFE = true
@@ -161,7 +209,12 @@ func scanPropertyInitializerAssignments(prop *ast.Node, info *reportInfo, isJSFi
 		node.ForEachChild(visit)
 		return false
 	}
-	visit(propDecl.Initializer)
+	// Upstream's `PropertyDefinition AssignmentExpression` listener covers
+	// decorators, computed property names, and initializers on the field.
+	visitDecoratorsAndComputedName(prop, visit)
+	if propDecl.Initializer != nil {
+		visit(propDecl.Initializer)
+	}
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
@@ -204,7 +257,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 		for _, member := range members {
 			if member.Kind == ast.KindPropertyDeclaration {
-				scanPropertyInitializerAssignments(member, &info, isJSFile)
+				scanPropertyDeclarationAssignments(member, &info, isJSFile)
 			}
 		}
 

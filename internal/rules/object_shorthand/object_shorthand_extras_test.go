@@ -72,6 +72,13 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Code:    `function outer() { return { foo: () => { return { arguments }; } }; }`,
 				Options: avoidArrows,
 			},
+			// Computed method key referencing outer function's `arguments` (without
+			// a local block shadow) blocks arrow→method conversion.
+			{
+				Code:            `function f() { return { m: () => { return { [arguments[0]]() {} }; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -142,6 +149,17 @@ func TestObjectShorthandExtras(t *testing.T) {
 				Output:  []string{`function outer() { return { foo() { let arguments = 1; return arguments; } }; }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Block-scoped `const arguments` inside the arrow body shadows `arguments`
+			// inside a nested method's computed property name too.
+			{
+				Code:            `function f() { return { m: () => { const arguments = ["key"]; return { [arguments[0]]() {} }; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`function f() { return { m() { const arguments = ["key"]; return { [arguments[0]]() {} }; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 25},
 				},
 			},
 			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.

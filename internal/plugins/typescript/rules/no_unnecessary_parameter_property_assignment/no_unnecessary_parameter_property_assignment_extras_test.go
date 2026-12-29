@@ -483,6 +483,47 @@ class Foo {
   }
 }
     `},
+
+			// ---- Field decorator and computed field name assignments suppress
+			// the constructor report, matching upstream's whole-PropertyDefinition
+			// AssignmentExpression selector.
+			{
+				Code: `
+var x: number;
+declare function dec(value: number): PropertyDecorator;
+class C {
+  @dec(this.x = 1)
+  field = 0;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code: `
+declare function dec(value: number): PropertyDecorator;
+class C {
+  @dec(this.x = 1)
+  field!: number;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code: `
+class C {
+  [this.x = 1] = 0;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: NoSubstitutionTemplateLiteral as the computed
@@ -994,6 +1035,61 @@ class Outer {
       `,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssign", Line: 7, Column: 5},
+				},
+			},
+
+			// ---- Nested class `extends`, class decorator, and computed method
+			// key run in the outer constructor's scope and must still report.
+			{
+				Code: `
+class Base {}
+class C {
+  constructor(public B: typeof Base) {
+    class D extends (this.B = B) {}
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 22},
+				},
+			},
+			{
+				Code: `
+class Base {}
+class C {
+  constructor(public B: typeof Base) {
+    const D = class extends (this.B = B) {};
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 30},
+				},
+			},
+			{
+				Code: `
+declare function dec(value: number): ClassDecorator;
+class C {
+  constructor(public x: number) {
+    @dec(this.x = x)
+    class D {}
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 10},
+				},
+			},
+			{
+				Code: `
+class C {
+  constructor(public x: string) {
+    const o = { [this.x = x]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 18},
 				},
 			},
 

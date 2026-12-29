@@ -1,6 +1,8 @@
 package max_statements
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -444,4 +446,51 @@ func TestMaxStatementsEnterOnlyListeners(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestMaxStatementsLongIfElseIfChain(t *testing.T) {
+	const branches = 200
+	var chain strings.Builder
+	for i := range branches {
+		if i == 0 {
+			fmt.Fprintf(&chain, "if (c%d) { a(); }", i)
+		} else {
+			fmt.Fprintf(&chain, " else if (c%d) { a(); }", i)
+		}
+	}
+	inFunction := "function f() { " + chain.String() + " }"
+	topLevel := chain.String()
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&MaxStatementsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    inFunction,
+				Options: option(branches + 1),
+			},
+			{
+				Code:    topLevel,
+				Options: option(1),
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    inFunction,
+				Options: option(branches),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "exceed",
+						Message:   exceedMessage("Function 'f'", branches+1, branches),
+						Line:      1,
+						Column:    1,
+						EndLine:   1,
+						EndColumn: 11,
+					},
+				},
+			},
+		},
+	)
 }

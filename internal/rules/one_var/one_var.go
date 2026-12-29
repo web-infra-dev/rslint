@@ -654,35 +654,31 @@ func hasMode(opts typeOpts, mode string) bool {
 	return opts.initialized == mode || opts.uninitialized == mode
 }
 
-func findEnclosingVarScopeNode(node *ast.Node) *ast.Node {
-	for cur := node.Parent; cur != nil; cur = cur.Parent {
-		switch cur.Kind {
-		case ast.KindFunctionDeclaration,
-			ast.KindFunctionExpression,
-			ast.KindArrowFunction,
-			ast.KindMethodDeclaration,
-			ast.KindGetAccessor,
-			ast.KindSetAccessor,
-			ast.KindConstructor,
-			ast.KindClassStaticBlockDeclaration:
-			return cur
-		}
+func isVarScopeKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindConstructor,
+		ast.KindClassStaticBlockDeclaration:
+		return true
 	}
-	return nil
+	return false
 }
 
-func findEnclosingBlockScopeNode(node *ast.Node) *ast.Node {
-	for cur := node.Parent; cur != nil; cur = cur.Parent {
-		switch cur.Kind {
-		case ast.KindBlock,
-			ast.KindForStatement,
-			ast.KindForInStatement,
-			ast.KindForOfStatement,
-			ast.KindSwitchStatement:
-			return cur
-		}
+func isBlockScopeKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindBlock,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement,
+		ast.KindSwitchStatement:
+		return true
 	}
-	return nil
+	return false
 }
 
 var OneVarRule = rule.Rule{
@@ -696,14 +692,50 @@ var OneVarRule = rule.Rule{
 		// `declare module 'x' { ... }` use KindModuleBlock, which is
 		// intentionally omitted from both scope walks to match ESLint's
 		// one-var behavior (declarations inside share the enclosing scope).
+		// Intermediate parent nodes are path-compressed into owner caches so
+		// deep `if / else if` chains stay O(N).
 		var rootVarScope funcScope
 		var varScopes map[*ast.Node]*funcScope
+		var varOwnerCache map[*ast.Node]*ast.Node
 		var rootBlockScope blockScope
 		var blockScopes map[*ast.Node]*blockScope
+		var blockOwnerCache map[*ast.Node]*ast.Node
+		var ownerTrail []*ast.Node
+
+		findEnclosingScope := func(node *ast.Node, isScopeKind func(ast.Kind) bool, cache *map[*ast.Node]*ast.Node) *ast.Node {
+			cur := node.Parent
+			if cur != nil && cur.Kind == ast.KindVariableStatement {
+				cur = cur.Parent
+			}
+			ownerTrail = ownerTrail[:0]
+			var owner *ast.Node
+			c := *cache
+			for ; cur != nil; cur = cur.Parent {
+				if isScopeKind(cur.Kind) {
+					owner = cur
+					break
+				}
+				if cached, ok := c[cur]; ok {
+					owner = cached
+					break
+				}
+				ownerTrail = append(ownerTrail, cur)
+			}
+			if len(ownerTrail) > 0 {
+				if c == nil {
+					c = make(map[*ast.Node]*ast.Node, 16)
+					*cache = c
+				}
+				for _, n := range ownerTrail {
+					c[n] = owner
+				}
+			}
+			return owner
+		}
 
 		getScope := func(node *ast.Node, key string) *funcScope {
 			if key == "var" {
-				owner := findEnclosingVarScopeNode(node)
+				owner := findEnclosingScope(node, isVarScopeKind, &varOwnerCache)
 				if owner == nil {
 					return &rootVarScope
 				}
@@ -717,7 +749,7 @@ var OneVarRule = rule.Rule{
 				}
 				return s
 			}
-			owner := findEnclosingBlockScopeNode(node)
+			owner := findEnclosingScope(node, isBlockScopeKind, &blockOwnerCache)
 			if owner == nil {
 				return rootBlockScope.get(key)
 			}

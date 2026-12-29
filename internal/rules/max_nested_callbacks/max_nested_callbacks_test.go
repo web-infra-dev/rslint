@@ -1268,3 +1268,42 @@ func TestMaxNestedCallbacksEnterOnlyListeners(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxNestedCallbacksChainedCallbacksLinear(t *testing.T) {
+	const chainLen = 250
+	var validChain strings.Builder
+	validChain.WriteString("p")
+	for range chainLen {
+		validChain.WriteString(".then(() => {})")
+	}
+	validChain.WriteString(";")
+
+	var invalidChain strings.Builder
+	invalidChain.WriteString("p")
+	for range chainLen - 1 {
+		invalidChain.WriteString(".then(() => {})")
+	}
+	invalidChain.WriteString(".then(() => { inner(() => {}); });")
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&MaxNestedCallbacksRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    validChain.String(),
+				Options: 1,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    invalidChain.String(),
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1."},
+				},
+			},
+		},
+	)
+}
