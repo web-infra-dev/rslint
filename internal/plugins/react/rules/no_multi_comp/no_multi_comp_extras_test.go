@@ -71,6 +71,52 @@ func TestNoMultiCompAssignmentName(t *testing.T) {
 	})
 }
 
+func TestNoMultiCompIgnoreStatelessExtras(t *testing.T) {
+	ignoreStateless := []interface{}{map[string]interface{}{"ignoreStateless": true}}
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMultiCompRule, []rule_tester.ValidTestCase{
+		// Multiple stateless components (functions, arrows, memo/forwardRef wrappers, object shorthand methods)
+		// alongside a single class component stay valid when ignoreStateless is true.
+		{
+			Code: `
+				import React from 'react';
+				function One() { return <div />; }
+				const Two = () => <span />;
+				const Three = React.memo(() => <p />);
+				const Four = React.forwardRef((props, ref) => <div ref={ref} />);
+				const Views = { Five() { return <section />; } };
+				class OnlyClass extends React.Component { render() { return <main />; } }
+			`,
+			Tsx:     true,
+			Options: ignoreStateless,
+		},
+	}, []rule_tester.InvalidTestCase{
+		// Multiple stateless components do not interfere with reporting a second class component.
+		{
+			Code: `
+				import React from 'react';
+				const Stateless = React.memo(() => <div />);
+				class First extends React.Component { render() { return <div />; } }
+				class Second extends React.Component { render() { return <span />; } }
+			`,
+			Tsx:     true,
+			Options: ignoreStateless,
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: onlyOne, Line: 5}},
+		},
+		// Class component + createReactClass component reports the second stateful component while ignoring stateless ones.
+		{
+			Code: `
+				import React from 'react';
+				function HelperComp() { return <div />; }
+				class First extends React.Component { render() { return <div />; } }
+				const Second = createReactClass({ render() { return <span />; } });
+			`,
+			Tsx:     true,
+			Options: ignoreStateless,
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: onlyOne, Line: 5}},
+		},
+	})
+}
+
 func BenchmarkNoMultiCompSingleRuleWithHelpers(b *testing.B) {
 	for _, n := range []int{32, 256} {
 		var src strings.Builder

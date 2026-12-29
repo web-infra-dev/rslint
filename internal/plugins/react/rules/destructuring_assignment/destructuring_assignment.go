@@ -853,82 +853,120 @@ func buildSFCMatcher(
 	}
 }
 
+func isPlainIdentParam(p *ast.Node) bool {
+	if p == nil || p.Kind != ast.KindParameter {
+		return false
+	}
+	pd := p.AsParameterDeclaration()
+	if pd.DotDotDotToken != nil || pd.Initializer != nil {
+		return false
+	}
+	name := pd.Name()
+	return name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text != ""
+}
+
+func isDestructuredParam(p *ast.Node) bool {
+	if p == nil || p.Kind != ast.KindParameter {
+		return false
+	}
+	pd := p.AsParameterDeclaration()
+	if pd.DotDotDotToken != nil || pd.Initializer != nil {
+		return false
+	}
+	name := pd.Name()
+	return name != nil && name.Kind == ast.KindObjectBindingPattern
+}
+
+var defaultRuleOptions = ruleOptions{
+	configuration:          "always",
+	ignoreClassFields:      false,
+	destructureInSignature: "ignore",
+}
+
 // parseOptions handles both the array-wrapped shape the rule_tester emits
 // (`["always", {...}]`) and the bare-string / bare-object shapes the CLI
 // can deliver after `internal/config/config.go` unwraps a single-option
 // array. Defaults: `configuration="always"`, `ignoreClassFields=false`,
 // `destructureInSignature="ignore"` — matching upstream.
-func parseOptions(options []any) ruleOptions {
-	opts := ruleOptions{
-		configuration:          "always",
-		ignoreClassFields:      false,
-		destructureInSignature: "ignore",
+func parseOptions(ctx rule.RuleContext, options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultRuleOptions
 	}
-	if len(options) > 0 {
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		opts := defaultRuleOptions
 		if s, ok := options[0].(string); ok {
 			opts.configuration = s
 		}
-	}
-	if len(options) > 1 {
-		if m, ok := options[1].(map[string]interface{}); ok {
-			opts.ignoreClassFields, _ = m["ignoreClassFields"].(bool)
-			if v, ok := m["destructureInSignature"].(string); ok {
-				opts.destructureInSignature = v
+		if len(options) > 1 {
+			if m, ok := options[1].(map[string]interface{}); ok {
+				opts.ignoreClassFields, _ = m["ignoreClassFields"].(bool)
+				if v, ok := m["destructureInSignature"].(string); ok {
+					opts.destructureInSignature = v
+				}
 			}
 		}
-	}
-	return opts
+		return opts
+	})
 }
 
 var DestructuringAssignmentRule = rule.Rule{
 	Name:   "react/destructuring-assignment",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
-		scopes := scopeAnalysis.For(ctx)
-		stack := &sfcParamsStack{}
-		enteredSFCs := make([]bool, 0, 8)
-
-		reportUseDestruct := func(node *ast.Node, t string) {
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id:          "useDestructAssignment",
-				Description: "Must use destructuring " + t + " assignment",
-				Data:        map[string]string{"type": t},
-			})
+		opts := parseOptions(ctx, options)
+		if opts.configuration != "always" && opts.configuration != "never" {
+			return nil
 		}
+		return runDestructuringAssignment(ctx, opts)
+	},
+}
 
-		reportNoDestruct := func(node *ast.Node, t string) {
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id:          "noDestructAssignment",
-				Description: "Must never use destructuring " + t + " assignment",
-				Data:        map[string]string{"type": t},
-			})
-		}
+func runDestructuringAssignment(ctx rule.RuleContext, opts ruleOptions) rule.RuleListeners {
+	settings := reactutil.GetReactSettings(ctx)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
+	wrappers := settings.ComponentWrappers(pragma)
+	scopes := scopeAnalysis.For(ctx)
 
-		// handleStatelessComponent enters an SFC: push its params onto the
-		// stack so nested member-expression listeners can see the active
-		// `props` / `context` names, then in `never` mode emit the
-		// destructured-arg diagnostic.
-		handleStatelessComponent := func(node *ast.Node) {
-			isSFC := reactutil.IsStatelessReactComponentWithWrappers(node, pragma, nil, wrappers, scopes)
-			enteredSFCs = append(enteredSFCs, isSFC)
-			if !isSFC {
+	reportUseDestruct := func(node *ast.Node, t string) {
+		ctx.ReportNode(node, rule.RuleMessage{
+			Id:          "useDestructAssignment",
+			Description: "Must use destructuring " + t + " assignment",
+			Data:        map[string]string{"type": t},
+		})
+	}
+
+	reportNoDestruct := func(node *ast.Node, t string) {
+		ctx.ReportNode(node, rule.RuleMessage{
+			Id:          "noDestructAssignment",
+			Description: "Must never use destructuring " + t + " assignment",
+			Data:        map[string]string{"type": t},
+		})
+	}
+
+	if opts.configuration == "never" {
+		// In `never` mode, only an SFC with a destructured param at index 0
+		// or 1 can report from the function listener, and member accesses /
+		// QualifiedName / function exit listeners are completely inactive.
+		handleStatelessNever := func(node *ast.Node) {
+			if node.Kind == ast.KindMethodDeclaration && (node.Parent == nil || node.Parent.Kind != ast.KindObjectLiteralExpression) {
 				return
 			}
-			params := evalParams(reactutil.FunctionParameters(node), ctx.Refs, ctx.TypeChecker)
-			stack.push(params)
-			if opts.configuration != "never" {
+			rawParams := reactutil.FunctionParameters(node)
+			hasDestruct0 := len(rawParams) > 0 && isDestructuredParam(rawParams[0])
+			hasDestruct1 := !hasDestruct0 && len(rawParams) > 1 && isDestructuredParam(rawParams[1])
+			if !hasDestruct0 && !hasDestruct1 {
 				return
 			}
-			if len(params) > 0 && params[0].destructuring {
+			if !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, nil, wrappers, scopes) {
+				return
+			}
+			if hasDestruct0 {
 				ctx.ReportNode(node, rule.RuleMessage{
 					Id:          "noDestructPropsInSFCArg",
 					Description: "Must never use destructuring props assignment in SFC argument",
 				})
-			} else if len(params) > 1 && params[1].destructuring {
+			} else {
 				ctx.ReportNode(node, rule.RuleMessage{
 					Id:          "noDestructContextInSFCArg",
 					Description: "Must never use destructuring context assignment in SFC argument",
@@ -936,178 +974,11 @@ var DestructuringAssignmentRule = rule.Rule{
 			}
 		}
 
-		handleStatelessComponentExit := func(_ *ast.Node) {
-			if len(enteredSFCs) == 0 {
-				return
-			}
-			last := len(enteredSFCs) - 1
-			wasSFC := enteredSFCs[last]
-			enteredSFCs = enteredSFCs[:last]
-			if wasSFC {
-				stack.pop()
-			}
-		}
-
-		// matchesSFCParam returns true when the receiver Identifier `obj`
-		// (name-matched by the caller) actually refers to the SFC parameter
-		// recorded with `paramSymbol`. The closure is built ONCE based on
-		// whether binder-backed references or a TypeChecker are wired up:
-		//
-		//   - **RefStore present**: resolve local references through the
-		//     binder and compare the parameter's raw Symbol, with the checker
-		//     fallback retained if a binder Symbol is unavailable.
-		//
-		//   - **TypeChecker only**: closure compares checker Symbols. A
-		//     name-matching but scope-shadowed reference is correctly
-		//     rejected. `paramSymbol == nil` (Symbol resolution failed at
-		//     push time) still falls back to "accept" so the rule never
-		//     loses a legitimate report due to a transient resolver miss.
-		//
-		//   - **Neither**: name comparison alone gates the report, matching
-		//     upstream's name-only behavior.
-		matchesSFCParam := buildSFCMatcher(ctx.Refs, ctx.TypeChecker)
-
-		// handleSFCUsage reports `props.X` / `context.X` accesses on `always`
-		// mode. The receiver must be a bare Identifier matching the active
-		// `propsName` / `contextName`; `(props).x` is unwrapped via
-		// SkipParentheses (tsgo preserves what ESTree flattens).
-		// Optional-chain accesses (`props?.x`) do NOT trigger — upstream's
-		// `!node.optional` guard.
-		handleSFCUsage := func(node *ast.Node) {
-			propsName := stack.propsName()
-			contextName := stack.contextName()
-			if propsName == "" && contextName == "" {
-				return
-			}
-			var objNode *ast.Node
-			switch node.Kind {
-			case ast.KindPropertyAccessExpression:
-				objNode = node.AsPropertyAccessExpression().Expression
-			case ast.KindElementAccessExpression:
-				objNode = node.AsElementAccessExpression().Expression
-			default:
-				return
-			}
-			obj := ast.SkipParentheses(objNode)
-			if obj.Kind != ast.KindIdentifier {
-				return
-			}
-			objName := obj.AsIdentifier().Text
-			if isAssignmentLHS(node) || isOptionalMember(node) {
-				return
-			}
-
-			matched := false
-			if propsName != "" && objName == propsName {
-				paramSymbol, binderSymbol := stack.propsSymbol()
-				matched = matchesSFCParam(obj, paramSymbol, binderSymbol)
-			} else if contextName != "" && objName == contextName {
-				paramSymbol, binderSymbol := stack.contextSymbol()
-				matched = matchesSFCParam(obj, paramSymbol, binderSymbol)
-			}
-			if !matched {
-				return
-			}
-			reportUseDestruct(node, objName)
-		}
-
-		// handleClassUsage reports `this.props.X` / `this.state.X` /
-		// `this.context.X` accesses on `always` mode. The receiver chain must
-		// match exactly: outer member's object is itself a member with `this`
-		// as its receiver and one of the three known property names. Other
-		// `this.X.Y` shapes are left alone.
-		handleClassUsage := func(node *ast.Node) {
-			var objNode *ast.Node
-			switch node.Kind {
-			case ast.KindPropertyAccessExpression:
-				objNode = node.AsPropertyAccessExpression().Expression
-			case ast.KindElementAccessExpression:
-				objNode = node.AsElementAccessExpression().Expression
-			default:
-				return
-			}
-			obj := ast.SkipParentheses(objNode)
-			if obj.Kind != ast.KindPropertyAccessExpression {
-				return
-			}
-			inner := obj.AsPropertyAccessExpression()
-			if ast.SkipParentheses(inner.Expression).Kind != ast.KindThisKeyword {
-				return
-			}
-			name := reactutil.EsTreeName(inner.Name())
-			if name != "props" && name != "state" && name != "context" {
-				return
-			}
-			if isAssignmentLHS(node) {
-				return
-			}
-			if opts.configuration != "always" {
-				return
-			}
-			if opts.ignoreClassFields && isInClassProperty(node) {
-				return
-			}
-			if reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes) == nil {
-				return
-			}
-			reportUseDestruct(node, name)
-		}
-
-		memberExprListener := func(node *ast.Node) {
-			if opts.configuration != "always" {
-				return
-			}
-			if len(stack.queue) > 0 {
-				handleSFCUsage(node)
-			}
-			handleClassUsage(node)
-		}
-
 		return rule.RuleListeners{
-			// MethodDeclaration is included so object-literal shorthand
-			// methods (`{ Foo(props) {...} }`) participate in the SFC stack
-			// — ESTree wraps these as FunctionExpression, tsgo doesn't.
-			// `IsStatelessReactComponent`'s MethodDeclaration arm then
-			// classifies them when the parent is ObjectLiteralExpression and
-			// the key is a capitalized Identifier returning JSX.
-			ast.KindFunctionDeclaration:                      handleStatelessComponent,
-			ast.KindFunctionExpression:                       handleStatelessComponent,
-			ast.KindArrowFunction:                            handleStatelessComponent,
-			ast.KindMethodDeclaration:                        handleStatelessComponent,
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): handleStatelessComponentExit,
-			rule.ListenerOnExit(ast.KindFunctionExpression):  handleStatelessComponentExit,
-			rule.ListenerOnExit(ast.KindArrowFunction):       handleStatelessComponentExit,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):   handleStatelessComponentExit,
-
-			ast.KindPropertyAccessExpression: memberExprListener,
-			ast.KindElementAccessExpression:  memberExprListener,
-
-			// Upstream `TSQualifiedName` listener: report `typeof props.X` in
-			// SFC `always` mode. Only the leftmost QualifiedName in a chain
-			// matches (its `Left` is an Identifier); outer wrappers in
-			// `props.a.b` have a QualifiedName as `Left` and are skipped.
-			ast.KindQualifiedName: func(node *ast.Node) {
-				if opts.configuration != "always" {
-					return
-				}
-				qn := node.AsQualifiedName()
-				if qn.Left == nil || qn.Left.Kind != ast.KindIdentifier {
-					return
-				}
-				propsName := stack.propsName()
-				if propsName == "" || qn.Left.AsIdentifier().Text != propsName {
-					return
-				}
-				if !findEnclosingTypeQuery(node) {
-					return
-				}
-				reportUseDestruct(node, "props")
-			},
-
-			// Upstream `VariableDeclarator` listener: covers three reports:
-			//   - `never` mode SFC `const {a} = props|context`
-			//   - `never` mode class `const {a} = this.props|state|context`
-			//   - `always` + `destructureInSignature: 'always'` SFC props
+			ast.KindFunctionDeclaration: handleStatelessNever,
+			ast.KindFunctionExpression:  handleStatelessNever,
+			ast.KindArrowFunction:       handleStatelessNever,
+			ast.KindMethodDeclaration:   handleStatelessNever,
 			ast.KindVariableDeclaration: func(node *ast.Node) {
 				vd := node.AsVariableDeclaration()
 				if vd.Initializer == nil {
@@ -1118,98 +989,260 @@ var DestructuringAssignmentRule = rule.Rule{
 					return
 				}
 				init := ast.SkipParentheses(vd.Initializer)
-
-				var sfcType string
-				var classType string
 				switch init.Kind {
 				case ast.KindIdentifier:
 					nm := init.AsIdentifier().Text
 					if nm == "props" || nm == "context" {
-						sfcType = nm
+						// Mirror upstream's `components.get(getScope(context,
+						// node).block)`: enclosing-only semantics. An inner
+						// non-SFC helper of an outer SFC must stay silent.
+						if getEnclosingSFCComponent(node, pragma, wrappers, scopes) != nil {
+							reportNoDestruct(node, nm)
+						}
 					}
 				case ast.KindPropertyAccessExpression:
 					pa := init.AsPropertyAccessExpression()
 					if ast.SkipParentheses(pa.Expression).Kind == ast.KindThisKeyword {
 						propName := reactutil.EsTreeName(pa.Name())
-						if propName == "props" || propName == "context" || propName == "state" {
-							classType = propName
+						if (propName == "props" || propName == "context" || propName == "state") &&
+							(!opts.ignoreClassFields || !isParentClassProperty(node)) {
+							// Mirror upstream's scope-based class-or-SFC fallback.
+							// The stateless tail intentionally reports the legal but
+							// nonsensical `const {x} = this.props` inside an SFC.
+							if reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes) != nil {
+								reportNoDestruct(node, propName)
+							}
 						}
 					}
-				}
-
-				if opts.configuration == "never" {
-					if sfcType != "" {
-						// Mirror upstream's `components.get(getScope(context,
-						// node).block)`: enclosing-only semantics. An inner
-						// non-SFC helper of an outer SFC must stay silent.
-						if getEnclosingSFCComponent(node, pragma, wrappers, scopes) != nil {
-							reportNoDestruct(node, sfcType)
-						}
-					}
-					if classType != "" && (!opts.ignoreClassFields || !isParentClassProperty(node)) {
-						// Mirror upstream's scope-based class-or-SFC fallback.
-						// The stateless tail intentionally reports the legal but
-						// nonsensical `const {x} = this.props` inside an SFC.
-						if reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes) != nil {
-							reportNoDestruct(node, classType)
-						}
-					}
-					return
-				}
-				if opts.configuration != "always" {
-					return
-				}
-
-				if sfcType == "props" && opts.destructureInSignature == "always" {
-					// This is the only `always` branch that needs component
-					// detection for an object-binding declaration. Default
-					// `destructureInSignature: "ignore"` declarations skip
-					// this branch without repeating component classification.
-					sfcComp := getEnclosingSFCComponent(node, pragma, wrappers, scopes)
-					if sfcComp == nil {
-						return
-					}
-					params := reactutil.FunctionParameters(sfcComp)
-					if len(params) == 0 {
-						return
-					}
-					param := params[0]
-					if param == nil || param.Kind != ast.KindParameter {
-						return
-					}
-					pd := param.AsParameterDeclaration()
-					if pd.DotDotDotToken != nil {
-						return
-					}
-					paramName := pd.Name()
-					// SFC's first parameter must be an Identifier literally
-					// named `props` for this gate to apply. Mirrors upstream's
-					// `getScope(node).set.get('props')` lookup, which only
-					// succeeds when `props` is bound in the enclosing function
-					// scope. Without this guard, an SFC whose parameter is
-					// renamed (e.g. `function Foo(myProps)`) but whose body
-					// references an outer `props` would trigger an autofix
-					// that rewrites the parameter and silently changes the
-					// reference target.
-					if paramName == nil || paramName.Kind != ast.KindIdentifier ||
-						paramName.AsIdentifier().Text != "props" {
-						return
-					}
-					// Verify `init` is the sole reference to the `props`
-					// parameter across the entire function scope (parameters,
-					// return type, and body), excluding inner shadows.
-					if !isOnlyPropsRef(ctx, sfcComp, param, paramName, init) {
-						return
-					}
-
-					ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
-						Id:          "destructureInSignature",
-						Description: "Must destructure props in the function signature.",
-					}, func() []rule.RuleFix {
-						return buildDestructureInSignatureFixes(ctx, sfcComp, params, pd, paramName, node, vd, name)
-					})
 				}
 			},
 		}
-	},
+	}
+
+	// `always` mode.
+	stack := &sfcParamsStack{}
+	var stackNodes []*ast.Node
+
+	// handleStatelessComponent enters an SFC: in `always` mode, an entry on
+	// `stack` is only ever read when param 0 or param 1 is a plain
+	// identifier (non-rest, non-default). Gate component classification on
+	// that cheap param shape first to skip 0-arg callbacks and already-
+	// destructured components.
+	handleStatelessComponent := func(node *ast.Node) {
+		if node.Kind == ast.KindMethodDeclaration && (node.Parent == nil || node.Parent.Kind != ast.KindObjectLiteralExpression) {
+			return
+		}
+		rawParams := reactutil.FunctionParameters(node)
+		hasIdentParam := (len(rawParams) > 0 && isPlainIdentParam(rawParams[0])) ||
+			(len(rawParams) > 1 && isPlainIdentParam(rawParams[1]))
+		if !hasIdentParam {
+			return
+		}
+		if !reactutil.IsStatelessReactComponentWithWrappers(node, pragma, nil, wrappers, scopes) {
+			return
+		}
+		evalLen := min(len(rawParams), 2)
+		params := evalParams(rawParams[:evalLen], ctx.Refs, ctx.TypeChecker)
+		stack.push(params)
+		stackNodes = append(stackNodes, node)
+	}
+
+	handleStatelessComponentExit := func(node *ast.Node) {
+		if n := len(stackNodes); n > 0 && stackNodes[n-1] == node {
+			stackNodes = stackNodes[:n-1]
+			stack.pop()
+		}
+	}
+
+	// matchesSFCParam returns true when the receiver Identifier `obj`
+	// (name-matched by the caller) actually refers to the SFC parameter
+	// recorded with `paramSymbol`.
+	matchesSFCParam := buildSFCMatcher(ctx.Refs, ctx.TypeChecker)
+
+	// handleSFCUsage reports `props.X` / `context.X` accesses on `always`
+	// mode. The receiver must be a bare Identifier matching the active
+	// `propsName` / `contextName`; `(props).x` is unwrapped via
+	// SkipParentheses (tsgo preserves what ESTree flattens).
+	// Optional-chain accesses (`props?.x`) do NOT trigger — upstream's
+	// `!node.optional` guard.
+	handleSFCUsage := func(node *ast.Node) {
+		propsName := stack.propsName()
+		contextName := stack.contextName()
+		if propsName == "" && contextName == "" {
+			return
+		}
+		var objNode *ast.Node
+		switch node.Kind {
+		case ast.KindPropertyAccessExpression:
+			objNode = node.AsPropertyAccessExpression().Expression
+		case ast.KindElementAccessExpression:
+			objNode = node.AsElementAccessExpression().Expression
+		default:
+			return
+		}
+		obj := ast.SkipParentheses(objNode)
+		if obj.Kind != ast.KindIdentifier {
+			return
+		}
+		objName := obj.AsIdentifier().Text
+		if isAssignmentLHS(node) || isOptionalMember(node) {
+			return
+		}
+
+		matched := false
+		if propsName != "" && objName == propsName {
+			paramSymbol, binderSymbol := stack.propsSymbol()
+			matched = matchesSFCParam(obj, paramSymbol, binderSymbol)
+		} else if contextName != "" && objName == contextName {
+			paramSymbol, binderSymbol := stack.contextSymbol()
+			matched = matchesSFCParam(obj, paramSymbol, binderSymbol)
+		}
+		if !matched {
+			return
+		}
+		reportUseDestruct(node, objName)
+	}
+
+	// handleClassUsage reports `this.props.X` / `this.state.X` /
+	// `this.context.X` accesses on `always` mode. The receiver chain must
+	// match exactly: outer member's object is itself a member with `this`
+	// as its receiver and one of the three known property names. Other
+	// `this.X.Y` shapes are left alone.
+	handleClassUsage := func(node *ast.Node) {
+		var objNode *ast.Node
+		switch node.Kind {
+		case ast.KindPropertyAccessExpression:
+			objNode = node.AsPropertyAccessExpression().Expression
+		case ast.KindElementAccessExpression:
+			objNode = node.AsElementAccessExpression().Expression
+		default:
+			return
+		}
+		obj := ast.SkipParentheses(objNode)
+		if obj.Kind != ast.KindPropertyAccessExpression {
+			return
+		}
+		inner := obj.AsPropertyAccessExpression()
+		if ast.SkipParentheses(inner.Expression).Kind != ast.KindThisKeyword {
+			return
+		}
+		name := reactutil.EsTreeName(inner.Name())
+		if name != "props" && name != "state" && name != "context" {
+			return
+		}
+		if isAssignmentLHS(node) {
+			return
+		}
+		if opts.ignoreClassFields && isInClassProperty(node) {
+			return
+		}
+		if reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes) == nil {
+			return
+		}
+		reportUseDestruct(node, name)
+	}
+
+	memberExprListener := func(node *ast.Node) {
+		if len(stack.queue) > 0 {
+			handleSFCUsage(node)
+		}
+		handleClassUsage(node)
+	}
+
+	listeners := rule.RuleListeners{
+		// MethodDeclaration is included so object-literal shorthand
+		// methods (`{ Foo(props) {...} }`) participate in the SFC stack
+		// — ESTree wraps these as FunctionExpression, tsgo doesn't.
+		// `IsStatelessReactComponent`'s MethodDeclaration arm then
+		// classifies them when the parent is ObjectLiteralExpression and
+		// the key is a capitalized Identifier returning JSX.
+		ast.KindFunctionDeclaration:                      handleStatelessComponent,
+		ast.KindFunctionExpression:                       handleStatelessComponent,
+		ast.KindArrowFunction:                            handleStatelessComponent,
+		ast.KindMethodDeclaration:                        handleStatelessComponent,
+		rule.ListenerOnExit(ast.KindFunctionDeclaration): handleStatelessComponentExit,
+		rule.ListenerOnExit(ast.KindFunctionExpression):  handleStatelessComponentExit,
+		rule.ListenerOnExit(ast.KindArrowFunction):       handleStatelessComponentExit,
+		rule.ListenerOnExit(ast.KindMethodDeclaration):   handleStatelessComponentExit,
+
+		ast.KindPropertyAccessExpression: memberExprListener,
+		ast.KindElementAccessExpression:  memberExprListener,
+
+		// Upstream `TSQualifiedName` listener: report `typeof props.X` in
+		// SFC `always` mode. Only the leftmost QualifiedName in a chain
+		// matches (its `Left` is an Identifier); outer wrappers in
+		// `props.a.b` have a QualifiedName as `Left` and are skipped.
+		ast.KindQualifiedName: func(node *ast.Node) {
+			if len(stack.queue) == 0 {
+				return
+			}
+			qn := node.AsQualifiedName()
+			if qn.Left == nil || qn.Left.Kind != ast.KindIdentifier {
+				return
+			}
+			propsName := stack.propsName()
+			if propsName == "" || qn.Left.AsIdentifier().Text != propsName {
+				return
+			}
+			if !findEnclosingTypeQuery(node) {
+				return
+			}
+			reportUseDestruct(node, "props")
+		},
+	}
+
+	if opts.destructureInSignature == "always" {
+		listeners[ast.KindVariableDeclaration] = func(node *ast.Node) {
+			vd := node.AsVariableDeclaration()
+			if vd.Initializer == nil {
+				return
+			}
+			name := vd.Name()
+			if name == nil || name.Kind != ast.KindObjectBindingPattern {
+				return
+			}
+			init := ast.SkipParentheses(vd.Initializer)
+			if init.Kind != ast.KindIdentifier || init.AsIdentifier().Text != "props" {
+				return
+			}
+			sfcComp := getEnclosingSFCComponent(node, pragma, wrappers, scopes)
+			if sfcComp == nil {
+				return
+			}
+			params := reactutil.FunctionParameters(sfcComp)
+			if len(params) == 0 {
+				return
+			}
+			param := params[0]
+			if param == nil || param.Kind != ast.KindParameter {
+				return
+			}
+			pd := param.AsParameterDeclaration()
+			if pd.DotDotDotToken != nil {
+				return
+			}
+			paramName := pd.Name()
+			// SFC's first parameter must be an Identifier literally
+			// named `props` for this gate to apply.
+			if paramName == nil || paramName.Kind != ast.KindIdentifier ||
+				paramName.AsIdentifier().Text != "props" {
+				return
+			}
+			// Verify `init` is the sole reference to the `props`
+			// parameter across the entire function scope (parameters,
+			// return type, and body), excluding inner shadows.
+			if !isOnlyPropsRef(ctx, sfcComp, param, paramName, init) {
+				return
+			}
+
+			ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				Id:          "destructureInSignature",
+				Description: "Must destructure props in the function signature.",
+			}, func() []rule.RuleFix {
+				return buildDestructureInSignatureFixes(ctx, sfcComp, params, pd, paramName, node, vd, name)
+			})
+		}
+	}
+
+	return listeners
 }

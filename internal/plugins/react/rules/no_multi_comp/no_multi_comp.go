@@ -48,6 +48,46 @@ type componentEntry struct {
 	pos  int
 }
 
+// collectStatefulComponents mirrors collectComponents when `ignoreStateless` is
+// true: upstream's `isIgnored` discards every `Function*`-typed node (plus
+// object-literal shorthand methods/accessors) and every pragma-wrapper
+// CallExpression, so only ES6 classes extending React.Component and
+// createReactClass object literals survive. Keeping this in its own function
+// avoids extra closure/frame overhead on the default `ignoreStateless: false` path.
+func collectStatefulComponents(
+	sf *ast.SourceFile,
+	pragma, createClass string,
+) []componentEntry {
+	var entries []componentEntry
+	var visit ast.Visitor
+	visit = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		switch n.Kind {
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			if reactutil.ExtendsReactComponent(n, pragma) {
+				trimmed := utils.TrimNodeTextRange(sf, n)
+				entries = append(entries, componentEntry{node: n, pos: trimmed.Pos()})
+			}
+		case ast.KindObjectLiteralExpression:
+			if reactutil.IsCreateReactClassObjectArg(n, pragma, createClass) {
+				trimmed := utils.TrimNodeTextRange(sf, n)
+				entries = append(entries, componentEntry{node: n, pos: trimmed.Pos()})
+			}
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	sf.Node.ForEachChild(visit)
+	if len(entries) > 1 {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].pos < entries[j].pos
+		})
+	}
+	return entries
+}
+
 // collectComponents walks the source file once and returns every node the
 // upstream `Components.detect` pipeline would register at confidence ≥ 2,
 // deduplicated by node pointer and sorted by source position. Mirrors
@@ -204,57 +244,12 @@ func collectComponents(
 	}
 	sf.Node.ForEachChild(visit)
 
-	sort.SliceStable(entries, func(i, j int) bool {
-		return entries[i].pos < entries[j].pos
-	})
+	if len(entries) > 1 {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return entries[i].pos < entries[j].pos
+		})
+	}
 	return entries
-}
-
-// isStatelessKindForIgnore returns true for the upstream `isIgnored` filter:
-// a component is ignored under `ignoreStateless: true` when its registered
-// node is a `Function*`-typed AST node OR a pragma-wrapper CallExpression.
-//
-// Upstream check (`Components.js` `no-multi-comp.isIgnored`):
-//
-//	ignoreStateless && (
-//	  /Function/.test(component.node.type)
-//	  || utils.isPragmaComponentWrapper(component.node)
-//	)
-//
-// `/Function/.test` matches `FunctionDeclaration`, `FunctionExpression`,
-// and `ArrowFunctionExpression` (which all contain "Function" in their
-// ESTree type name). It does NOT match `MethodDefinition` or class shapes.
-//
-// AST-shape note: tsgo collapses ESTree's
-// `Property { method: true, value: FunctionExpression }` and
-// `Property { value: ArrowFunctionExpression }` shapes into a single
-// `MethodDeclaration` (or GetAccessor / SetAccessor) child of an
-// ObjectLiteralExpression. Upstream registers `Property.value` (a
-// FunctionExpression) as the component node, so `/Function/.test`
-// matches there. To preserve the SAME observable `ignoreStateless`
-// behavior in rslint, the object-literal method/accessor kinds we
-// register in `collectComponents` count as stateless here.
-//
-// For CallExpression nodes we trust the caller: every CallExpression we
-// added via `collectComponents` already passed the
-// `MatchesAnyComponentWrapperWithChecker` gate (and the
-// `WrapperWrapsKnownSiblingComponent` carve-out), so re-classifying it
-// here as a wrapper would be redundant.
-func isStatelessKindForIgnore(node *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression,
-		ast.KindArrowFunction,
-		ast.KindMethodDeclaration,
-		ast.KindGetAccessor,
-		ast.KindSetAccessor,
-		ast.KindCallExpression:
-		return true
-	}
-	return false
 }
 
 var NoMultiCompRule = rule.Rule{
@@ -263,36 +258,32 @@ var NoMultiCompRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 		settings := reactutil.GetReactSettings(ctx)
-		pragma := settings.EffectivePragma(ctx)
 		createClass := settings.CreateClass
-		wrappers := settings.ComponentWrappers(pragma)
-		scopes := scopeAnalysis.For(ctx)
-		siblings := reactutil.KnownSiblingComponentsFor(ctx)
 
-		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes, siblings)
-
-		kept := entries
+		var entries []componentEntry
 		if opts.IgnoreStateless {
-			filtered := kept[:0]
-			for _, e := range entries {
-				if isStatelessKindForIgnore(e.node) {
-					continue
-				}
-				filtered = append(filtered, e)
+			if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", createClass) {
+				return nil
 			}
-			kept = filtered
+			pragma := settings.EffectivePragma(ctx)
+			entries = collectStatefulComponents(ctx.SourceFile, pragma, createClass)
+		} else {
+			pragma := settings.EffectivePragma(ctx)
+			wrappers := settings.ComponentWrappers(pragma)
+			scopes := scopeAnalysis.For(ctx)
+			siblings := reactutil.KnownSiblingComponentsFor(ctx)
+			entries = collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes, siblings)
+		}
+		if len(entries) <= 1 {
+			return nil
 		}
 
-		if len(kept) <= 1 {
-			return rule.RuleListeners{}
-		}
-
-		for _, e := range kept[1:] {
+		for _, e := range entries[1:] {
 			ctx.ReportNode(e.node, rule.RuleMessage{
 				Id:          "onlyOneComponent",
 				Description: "Declare only one React component per file",
 			})
 		}
-		return rule.RuleListeners{}
+		return nil
 	},
 }

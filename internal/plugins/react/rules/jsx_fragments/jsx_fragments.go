@@ -2,10 +2,13 @@ package jsx_fragments
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed jsx_fragments.schema.json
@@ -20,90 +23,201 @@ var JsxFragmentsRule = rule.Rule{
 	Name:   "react/jsx-fragments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		mode := parseMode(options)
-		reactPragma := reactutil.GetReactPragmaFromContext(ctx)
-		fragmentPragma := reactutil.GetReactFragmentPragma(ctx.Settings)
+		if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX {
+			return nil
+		}
+		return runJsxFragments(ctx, options)
+	},
+}
+
+func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	mode := parseMode(options)
+	settings := reactutil.GetReactSettings(ctx)
+	reactVersionTooOld := settings.VersionLessThan(16, 2, 0)
+	reactPragma := settings.EffectivePragma(ctx)
+	fragmentPragma := settings.Fragment
+
+	reportVersionTooOld := func(node *ast.Node) {
+		ctx.ReportNode(node, rule.RuleMessage{
+			Id: "fragmentsNotSupported",
+			Description: "Fragments are only supported starting from React v16.2. " +
+				"Please disable the `react/jsx-fragments` rule in `eslint` settings or upgrade your version of React.",
+		})
+	}
+
+	// In element mode on React >= 16.2, only shorthand JSX fragments can
+	// report; standard JSX elements never need inspection or import scanning.
+	if !reactVersionTooOld && mode == modeElement {
 		openFragLong := "<" + reactPragma + "." + fragmentPragma + ">"
 		closeFragLong := "</" + reactPragma + "." + fragmentPragma + ">"
-		matcher := newFragmentMatcher(ctx, reactPragma, fragmentPragma)
+		preferPragmaMsg := rule.RuleMessage{
+			Id:          "preferPragma",
+			Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
+			Data: map[string]string{
+				"react":    reactPragma,
+				"fragment": fragmentPragma,
+			},
+		}
+		return rule.RuleListeners{
+			ast.KindJsxFragment: func(node *ast.Node) {
+				fragment := node.AsJsxFragment()
+				if fragment.OpeningFragment == nil || fragment.ClosingFragment == nil {
+					ctx.ReportNode(node, preferPragmaMsg)
+					return
+				}
+				ctx.ReportNodeWithFixes(node, preferPragmaMsg,
+					rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
+					rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
+				)
+			},
+		}
+	}
 
-		reportOnReactVersion := func(node *ast.Node) bool {
-			if !reactutil.ReactVersionLessThan(ctx.Settings, 16, 2, 0) {
+	matcher := newFragmentMatcher(ctx, reactPragma, fragmentPragma)
+	preferFragmentMsg := rule.RuleMessage{
+		Id:          "preferFragment",
+		Description: "Prefer fragment shorthand over " + reactPragma + "." + fragmentPragma,
+		Data: map[string]string{
+			"react":    reactPragma,
+			"fragment": fragmentPragma,
+		},
+	}
+
+	// Track variable bindings initialized to `<pragma>`, `<pragma>.<fragment>`,
+	// or `require('react')`. Deferring resolution to EndOfFile avoids running
+	// scope analysis (VariableDefinitionLookup.First) on unrelated JSX tags
+	// (including intrinsic HTML tags like <div> / <span>) and avoids buffering
+	// unmatched tags, while still handling hoisted/later declarations in exact
+	// source report order.
+	var candidateVarFragmentNames map[string]bool
+	var candidates []*ast.Node
+	sawUnmatchedIdent := false
+	hasHoistedVarAlias := false
+
+	onVariableDecl := func(node *ast.Node) {
+		vd := node.AsVariableDeclaration()
+		if vd.Initializer == nil || !matcher.initializerRefersToReactFragment(vd.Initializer) {
+			return
+		}
+		utils.CollectBindingNames(vd.Name(), func(_ *ast.Node, name string) {
+			if candidateVarFragmentNames == nil {
+				candidateVarFragmentNames = map[string]bool{}
+			}
+			if !candidateVarFragmentNames[name] {
+				candidateVarFragmentNames[name] = true
+				if sawUnmatchedIdent {
+					hasHoistedVarAlias = true
+				}
+			}
+		})
+	}
+
+	onStandardElement := func(node *ast.Node) {
+		opening := openingElement(node)
+		if opening == nil {
+			return
+		}
+		if !reactVersionTooOld && len(reactutil.GetJsxElementAttributes(opening)) > 0 {
+			return
+		}
+		if matcher.isConfirmedFragment(opening) {
+			if !hasHoistedVarAlias {
+				candidates = append(candidates, node)
+			}
+			return
+		}
+		tagName := reactutil.GetJsxTagName(opening)
+		if tagName != nil && tagName.Kind == ast.KindIdentifier {
+			if candidateVarFragmentNames[tagName.AsIdentifier().Text] {
+				if !hasHoistedVarAlias {
+					candidates = append(candidates, node)
+				}
+			} else {
+				sawUnmatchedIdent = true
+			}
+		}
+	}
+
+	reportStandardElement := func(node *ast.Node) {
+		if reactVersionTooOld {
+			reportVersionTooOld(node)
+			return
+		}
+		fixes := fixesToShort(ctx.SourceFile, node)
+		if len(fixes) == 0 {
+			ctx.ReportNode(node, preferFragmentMsg)
+			return
+		}
+		ctx.ReportNodeWithFixes(node, preferFragmentMsg, fixes...)
+	}
+
+	checkElement := func(node *ast.Node) {
+		opening := openingElement(node)
+		if opening == nil {
+			return
+		}
+		if !reactVersionTooOld && len(reactutil.GetJsxElementAttributes(opening)) > 0 {
+			return
+		}
+		if matcher.isConfirmedFragment(opening) {
+			reportStandardElement(node)
+			return
+		}
+		if len(candidateVarFragmentNames) == 0 {
+			return
+		}
+		tagName := reactutil.GetJsxTagName(opening)
+		if tagName != nil && tagName.Kind == ast.KindIdentifier &&
+			candidateVarFragmentNames[tagName.AsIdentifier().Text] &&
+			matcher.refersToReactFragment(tagName) {
+			reportStandardElement(node)
+		}
+	}
+
+	onEndOfFile := func(*ast.Node) {
+		if hasHoistedVarAlias {
+			var walk ast.Visitor
+			walk = func(n *ast.Node) bool {
+				if n == nil {
+					return false
+				}
+				switch n.Kind {
+				case ast.KindJsxFragment:
+					if reactVersionTooOld {
+						reportVersionTooOld(n)
+					}
+				case ast.KindJsxElement, ast.KindJsxSelfClosingElement:
+					checkElement(n)
+				}
+				n.ForEachChild(walk)
 				return false
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id: "fragmentsNotSupported",
-				Description: "Fragments are only supported starting from React v16.2. " +
-					"Please disable the `react/jsx-fragments` rule in `eslint` settings or upgrade your version of React.",
-			})
-			return true
+			ctx.SourceFile.AsNode().ForEachChild(walk)
+			return
 		}
+		for _, node := range candidates {
+			if node.Kind == ast.KindJsxFragment {
+				reportVersionTooOld(node)
+				continue
+			}
+			checkElement(node)
+		}
+	}
 
-		preferPragmaMsg := func() rule.RuleMessage {
-			return rule.RuleMessage{
-				Id:          "preferPragma",
-				Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
-				Data: map[string]string{
-					"react":    reactPragma,
-					"fragment": fragmentPragma,
-				},
+	listeners := rule.RuleListeners{
+		ast.KindVariableDeclaration:   onVariableDecl,
+		ast.KindJsxElement:            onStandardElement,
+		ast.KindJsxSelfClosingElement: onStandardElement,
+		ast.KindEndOfFile:             onEndOfFile,
+	}
+	if reactVersionTooOld {
+		listeners[ast.KindJsxFragment] = func(node *ast.Node) {
+			if !hasHoistedVarAlias {
+				candidates = append(candidates, node)
 			}
 		}
-
-		preferFragmentMsg := func() rule.RuleMessage {
-			return rule.RuleMessage{
-				Id:          "preferFragment",
-				Description: "Prefer fragment shorthand over " + reactPragma + "." + fragmentPragma,
-				Data: map[string]string{
-					"react":    reactPragma,
-					"fragment": fragmentPragma,
-				},
-			}
-		}
-
-		checkFragment := func(node *ast.Node) {
-			if reportOnReactVersion(node) {
-				return
-			}
-			if mode != modeElement {
-				return
-			}
-			fragment := node.AsJsxFragment()
-			if fragment.OpeningFragment == nil || fragment.ClosingFragment == nil {
-				ctx.ReportNode(node, preferPragmaMsg())
-				return
-			}
-			ctx.ReportNodeWithFixes(node, preferPragmaMsg(),
-				rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
-				rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
-			)
-		}
-
-		checkStandardElement := func(node *ast.Node) {
-			opening := openingElement(node)
-			if opening == nil || !matcher.isReactFragment(opening) {
-				return
-			}
-			if reportOnReactVersion(node) {
-				return
-			}
-			if mode != modeSyntax || len(reactutil.GetJsxElementAttributes(opening)) > 0 {
-				return
-			}
-			fixes := fixesToShort(ctx.SourceFile, node)
-			if len(fixes) == 0 {
-				ctx.ReportNode(node, preferFragmentMsg())
-				return
-			}
-			ctx.ReportNodeWithFixes(node, preferFragmentMsg(), fixes...)
-		}
-
-		return rule.RuleListeners{
-			ast.KindJsxFragment:           checkFragment,
-			ast.KindJsxElement:            checkStandardElement,
-			ast.KindJsxSelfClosingElement: checkStandardElement,
-		}
-	},
+	}
+	return listeners
 }
 
 func parseMode(options []any) string {
@@ -151,58 +265,82 @@ func fixesToShort(sourceFile *ast.SourceFile, node *ast.Node) []rule.RuleFix {
 }
 
 type fragmentMatcher struct {
-	reactPragma    string
-	fragmentPragma string
-	fragmentNames  map[string]bool
-	definitions    *reactutil.VariableDefinitionLookup
+	ctx                rule.RuleContext
+	reactPragma        string
+	fragmentPragma     string
+	fragmentHasDot     bool
+	dottedFragmentName string
+	fragmentNames      map[string]bool
+	definitions        *reactutil.VariableDefinitionLookup
 }
 
 func newFragmentMatcher(ctx rule.RuleContext, reactPragma, fragmentPragma string) *fragmentMatcher {
 	m := &fragmentMatcher{
+		ctx:            ctx,
 		reactPragma:    reactPragma,
 		fragmentPragma: fragmentPragma,
-		fragmentNames:  map[string]bool{reactPragma + "." + fragmentPragma: true},
-		definitions:    reactutil.NewVariableDefinitionLookup(ctx),
+		fragmentHasDot: strings.ContainsRune(fragmentPragma, '.'),
+	}
+	if m.fragmentHasDot {
+		m.dottedFragmentName = reactPragma + "." + fragmentPragma
 	}
 	// Mirrors upstream's file-level `fragmentNames` set. It deliberately
 	// tracks import aliases by text and not by scope, so a later shadowing
 	// binding with the same JSX tag name still matches the import path.
-	if ctx.SourceFile != nil {
-		m.collectImportFragmentNames(ctx.SourceFile.AsNode())
+	if ctx.SourceFile != nil && ctx.SourceFile.Statements != nil {
+		m.collectImportFragmentNames(ctx.SourceFile.Statements.Nodes)
 	}
 	return m
 }
 
-func (m *fragmentMatcher) isReactFragment(opening *ast.Node) bool {
-	elementName := reactutil.GetJsxElementTypeString(opening)
-	if m.fragmentNames[elementName] {
-		return true
-	}
-
-	// The fallback mirrors upstream's `refersToReactFragment` branch for bare
-	// JSX identifiers whose variable initializer points at the React fragment.
+func (m *fragmentMatcher) isConfirmedFragment(opening *ast.Node) bool {
 	tagName := reactutil.GetJsxTagName(opening)
-	if tagName == nil || tagName.Kind != ast.KindIdentifier {
+	if tagName == nil {
 		return false
 	}
-	return m.refersToReactFragment(tagName)
+	switch tagName.Kind {
+	case ast.KindIdentifier:
+		return m.fragmentNames[tagName.AsIdentifier().Text]
+	case ast.KindPropertyAccessExpression:
+		if m.fragmentHasDot {
+			return reactutil.GetJsxElementTypeString(tagName) == m.dottedFragmentName
+		}
+		pa := tagName.AsPropertyAccessExpression()
+		name := pa.Name()
+		if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != m.fragmentPragma {
+			return false
+		}
+		switch pa.Expression.Kind {
+		case ast.KindIdentifier:
+			return pa.Expression.AsIdentifier().Text == m.reactPragma
+		case ast.KindThisKeyword:
+			return m.reactPragma == "this"
+		}
+		return false
+	}
+	return false
 }
 
-func (m *fragmentMatcher) collectImportFragmentNames(root *ast.Node) {
-	var visit func(*ast.Node)
-	visit = func(node *ast.Node) {
-		if node == nil {
-			return
+func (m *fragmentMatcher) collectImportFragmentNames(statements []*ast.Node) {
+	for _, stmt := range statements {
+		if stmt == nil {
+			continue
 		}
-		if node.Kind == ast.KindImportDeclaration {
-			m.collectImportDeclaration(node)
+		switch stmt.Kind {
+		case ast.KindImportDeclaration:
+			m.collectImportDeclaration(stmt)
+		case ast.KindModuleDeclaration:
+			body := stmt.AsModuleDeclaration().Body
+			for body != nil && body.Kind == ast.KindModuleDeclaration {
+				body = body.AsModuleDeclaration().Body
+			}
+			if body != nil && body.Kind == ast.KindModuleBlock {
+				if block := body.AsModuleBlock(); block != nil && block.Statements != nil {
+					m.collectImportFragmentNames(block.Statements.Nodes)
+				}
+			}
 		}
-		node.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
-			return false
-		})
 	}
-	visit(root)
 }
 
 func (m *fragmentMatcher) collectImportDeclaration(node *ast.Node) {
@@ -232,6 +370,9 @@ func (m *fragmentMatcher) collectImportDeclaration(node *ast.Node) {
 		}
 		local := spec.Name()
 		if local != nil && local.Kind == ast.KindIdentifier {
+			if m.fragmentNames == nil {
+				m.fragmentNames = map[string]bool{}
+			}
 			m.fragmentNames[local.AsIdentifier().Text] = true
 		}
 	}
@@ -240,6 +381,9 @@ func (m *fragmentMatcher) collectImportDeclaration(node *ast.Node) {
 func (m *fragmentMatcher) refersToReactFragment(ident *ast.Node) bool {
 	if ident == nil {
 		return false
+	}
+	if m.definitions == nil {
+		m.definitions = reactutil.NewVariableDefinitionLookup(m.ctx)
 	}
 	definition := m.definitions.First(ident, ident.Text())
 	if definition == nil {

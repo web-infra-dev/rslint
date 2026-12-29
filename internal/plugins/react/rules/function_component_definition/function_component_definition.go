@@ -66,23 +66,27 @@ type options struct {
 	unnamed []string
 }
 
-func parseOptions(opts []any) options {
+var defaultOptions = options{
+	named:   []string{typeFunctionDeclaration},
+	unnamed: []string{typeFunctionExpression},
+}
+
+func parseOptions(ctx rule.RuleContext, opts []any) options {
 	// Upstream: `[].concat(configuration.namedComponents || 'function-declaration')`.
-	parsed := options{
-		named:   []string{typeFunctionDeclaration},
-		unnamed: []string{typeFunctionExpression},
-	}
 	if len(opts) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, opts, func() options {
+		parsed := defaultOptions
+		optsMap, _ := opts[0].(map[string]any)
+		if list, ok := readStringOrList(optsMap["namedComponents"]); ok {
+			parsed.named = list
+		}
+		if list, ok := readStringOrList(optsMap["unnamedComponents"]); ok {
+			parsed.unnamed = list
+		}
 		return parsed
-	}
-	optsMap, _ := opts[0].(map[string]any)
-	if list, ok := readStringOrList(optsMap["namedComponents"]); ok {
-		parsed.named = list
-	}
-	if list, ok := readStringOrList(optsMap["unnamedComponents"]); ok {
-		parsed.unnamed = list
-	}
-	return parsed
+	})
 }
 
 // readStringOrList mirrors JS's `[].concat(value)` coercion for the
@@ -111,9 +115,20 @@ var FunctionComponentDefinitionRule = rule.Rule{
 	Name:   "react/function-component-definition",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, opts []any) rule.RuleListeners {
-		cfg := parseOptions(opts)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		cfg := parseOptions(ctx, opts)
+
+		checkDecl := len(cfg.named) > 0 && !contains(cfg.named, typeFunctionDeclaration)
+		checkExpr := (len(cfg.named) > 0 && !contains(cfg.named, typeFunctionExpression)) ||
+			(len(cfg.unnamed) > 0 && !contains(cfg.unnamed, typeFunctionExpression))
+		checkArrow := (len(cfg.named) > 0 && !contains(cfg.named, typeArrowFunction)) ||
+			(len(cfg.unnamed) > 0 && !contains(cfg.unnamed, typeArrowFunction))
+		if !checkDecl && !checkExpr && !checkArrow {
+			return nil
+		}
+
+		settings := reactutil.GetReactSettings(ctx)
+		pragma := settings.EffectivePragma(ctx)
+		wrappers := settings.ComponentWrappers(pragma)
 
 		w := &walker{
 			ctx:      ctx,
@@ -123,14 +138,25 @@ var FunctionComponentDefinitionRule = rule.Rule{
 			scopes:   scopeAnalysis.For(ctx),
 			cfg:      cfg,
 		}
-		w.run()
-		return rule.RuleListeners{}
-	},
-}
 
-type functionPair struct {
-	node         *ast.Node
-	functionType string
+		listeners := make(rule.RuleListeners, 3)
+		if checkDecl {
+			listeners[ast.KindFunctionDeclaration] = func(node *ast.Node) {
+				w.validate(node, typeFunctionDeclaration)
+			}
+		}
+		if checkExpr {
+			listeners[ast.KindFunctionExpression] = func(node *ast.Node) {
+				w.validate(node, typeFunctionExpression)
+			}
+		}
+		if checkArrow {
+			listeners[ast.KindArrowFunction] = func(node *ast.Node) {
+				w.validate(node, typeArrowFunction)
+			}
+		}
+		return listeners
+	},
 }
 
 type walker struct {
@@ -141,45 +167,32 @@ type walker struct {
 	scopes   scopeAnalysis.Provider
 	cfg      options
 
-	pairs []functionPair
 	// hasES6OrJsx mirrors upstream's file-level flag: any ES module syntax or
 	// any JSX element, plus any `const` / `let` declaration, means the file is
 	// modern enough that a synthesized variable should use `const` instead of
-	// `var`.
+	// `var`. Computed lazily when a fix actually needs the file-level default.
+	es6Checked  bool
 	hasES6OrJsx bool
 }
 
-func (w *walker) run() {
-	w.collect(w.ctx.SourceFile.AsNode())
-	// Upstream defers every report to `Program:exit` so that `fileVarType` is
-	// final before any fix text is built.
-	for _, pair := range w.pairs {
-		w.validate(pair.node, pair.functionType)
+func (w *walker) computeHasES6OrJsx() bool {
+	if w.es6Checked {
+		return w.hasES6OrJsx
 	}
-}
-
-// collect walks the file once, mirroring upstream's listener set: the three
-// function listeners push `[node, functionType]` pairs, and the ES-module /
-// JSX / `const`-`let` listeners raise `hasES6OrJsx`.
-func (w *walker) collect(root *ast.Node) {
+	w.es6Checked = true
 	var visit ast.Visitor
 	visit = func(n *ast.Node) bool {
-		if n == nil {
-			return false
+		if n == nil || w.hasES6OrJsx {
+			return w.hasES6OrJsx
 		}
 		switch n.Kind {
-		case ast.KindFunctionDeclaration:
-			w.pairs = append(w.pairs, functionPair{n, typeFunctionDeclaration})
-		case ast.KindFunctionExpression:
-			w.pairs = append(w.pairs, functionPair{n, typeFunctionExpression})
-		case ast.KindArrowFunction:
-			w.pairs = append(w.pairs, functionPair{n, typeArrowFunction})
 		case ast.KindVariableDeclarationList:
 			// ESTree `VariableDeclaration.kind`; tsgo keeps the kind on the
 			// declaration list's node flags.
 			switch utils.GetVarDeclListKind(n) {
 			case "const", "let":
 				w.hasES6OrJsx = true
+				return true
 			}
 		case ast.KindImportDeclaration,
 			ast.KindExportDeclaration,
@@ -196,6 +209,7 @@ func (w *walker) collect(root *ast.Node) {
 			// ExportDeclaration covers both `export {x}` and `export * from`;
 			// ExportAssignment covers `export default <expr>` and `export =`.
 			w.hasES6OrJsx = true
+			return true
 		}
 		// ESTree hoists `export`/`export default` into wrapper nodes
 		// (ExportNamedDeclaration / ExportDefaultDeclaration) that upstream's
@@ -203,11 +217,12 @@ func (w *walker) collect(root *ast.Node) {
 		// itself, so the flag has to be read off the modifier list.
 		if hasExportModifier(n) {
 			w.hasES6OrJsx = true
+			return true
 		}
-		n.ForEachChild(visit)
-		return false
+		return n.ForEachChild(visit)
 	}
-	root.ForEachChild(visit)
+	w.ctx.SourceFile.AsNode().ForEachChild(visit)
+	return w.hasES6OrJsx
 }
 
 func hasExportModifier(n *ast.Node) bool {
@@ -223,40 +238,53 @@ func hasExportModifier(n *ast.Node) bool {
 	return false
 }
 
-// fileVarType mirrors upstream's `fileVarType`, resolved at `Program:exit`.
+// fileVarType mirrors upstream's `fileVarType`, resolved lazily when building a fix.
 func (w *walker) fileVarType() string {
-	if w.hasES6OrJsx {
+	if w.computeHasES6OrJsx() {
 		return "const"
 	}
 	return "var"
 }
 
 func (w *walker) validate(node *ast.Node, functionType string) {
-	if !reactutil.IsDetectedStatelessComponent(node, w.pragma, w.ctx.TypeChecker, w.wrappers, w.scopes) {
-		return
-	}
 	// Upstream `if (node.parent && node.parent.type === 'Property') return;`.
 	// Object-literal shorthand methods reach the same early return upstream
 	// through the FunctionExpression listener; in tsgo they are
-	// MethodDeclaration nodes, which `collect` never records at all.
+	// MethodDeclaration nodes, which are never registered.
 	if node.Parent != nil && node.Parent.Kind == ast.KindPropertyAssignment {
 		return
 	}
 
 	named := hasName(node)
-	// An explicitly configured empty list allows nothing, so upstream reaches
-	// `report({ messageId: config[0] })` with `config[0] === undefined` and
-	// ESLint aborts the whole lint run with "Missing `message` property in
-	// report() call". rslint has no equivalent of that crash; staying silent is
-	// the closest safe behavior and, unlike falling back to the default list,
-	// it never invents a diagnostic upstream would not have produced.
-	if named && len(w.cfg.named) > 0 && !contains(w.cfg.named, functionType) {
-		target := w.cfg.named[0]
-		w.report(node, target, namedFunctionTemplates[target], w.namedFixRange(node))
+	// Check whether this function form is already allowed before running the
+	// component classifier. An explicitly configured empty list allows nothing,
+	// so upstream reaches `report({ messageId: config[0] })` with
+	// `config[0] === undefined` and ESLint aborts the run. rslint stays silent
+	// instead of falling back to defaults.
+	var target string
+	var template string
+	if named {
+		if len(w.cfg.named) == 0 || contains(w.cfg.named, functionType) {
+			return
+		}
+		target = w.cfg.named[0]
+		template = namedFunctionTemplates[target]
+	} else {
+		if len(w.cfg.unnamed) == 0 || contains(w.cfg.unnamed, functionType) {
+			return
+		}
+		target = w.cfg.unnamed[0]
+		template = unnamedFunctionTemplates[target]
 	}
-	if !named && len(w.cfg.unnamed) > 0 && !contains(w.cfg.unnamed, functionType) {
-		target := w.cfg.unnamed[0]
-		w.report(node, target, unnamedFunctionTemplates[target], utils.TrimNodeTextRange(w.ctx.SourceFile, node))
+
+	if !reactutil.IsDetectedStatelessComponent(node, w.pragma, w.ctx.TypeChecker, w.wrappers, w.scopes) {
+		return
+	}
+
+	if named {
+		w.report(node, target, template, w.namedFixRange(node))
+	} else {
+		w.report(node, target, template, utils.TrimNodeTextRange(w.ctx.SourceFile, node))
 	}
 }
 
@@ -326,13 +354,14 @@ func (w *walker) buildFix(node *ast.Node, target, template string) (string, bool
 		return "", false
 	}
 
-	varType := w.fileVarType()
+	varType := ""
 	if node.Kind == ast.KindFunctionExpression || node.Kind == ast.KindArrowFunction {
 		if decl := declaratorParent(node); decl != nil && decl.Kind == ast.KindVariableDeclaration {
-			if kind := utils.GetVarDeclListKind(decl.Parent); kind != "" {
-				varType = kind
-			}
+			varType = utils.GetVarDeclListKind(decl.Parent)
 		}
+	}
+	if varType == "" {
+		varType = w.fileVarType()
 	}
 
 	body, ok := w.bodyText(node)

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
@@ -2274,6 +2275,53 @@ class C extends Component {}`, Tsx: true},
 			},
 		},
 
+		// ---- Non-React ClassExpression wrapping a nested React ClassDeclaration
+		// must still visit and report the inner React component. ----
+		{
+			Code: `
+        const Wrapper = class {
+          build() {
+            class Inner extends React.Component {}
+            return Inner;
+          }
+        };
+      `,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noShouldComponentUpdate", Line: 4, Column: 13},
+			},
+		},
+
+		// ---- createReactClass nested inside a non-React class method still reports. ----
+		{
+			Code: `
+        class Plain {
+          build() {
+            return createReactClass({
+              render() { return <div />; }
+            });
+          }
+        }
+      `,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noShouldComponentUpdate", Line: 4, Column: 37},
+			},
+		},
+
+		// ---- Configured custom createClass pragma without any `class` keyword still reports. ----
+		{
+			Code: `
+        const View = () => <div className="box" />;
+        const Legacy = myCreateClass({ render() { return <View />; } });
+      `,
+			Tsx:      true,
+			Settings: map[string]interface{}{"react": map[string]interface{}{"createClass": "myCreateClass"}},
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noShouldComponentUpdate", Line: 3, Column: 38},
+			},
+		},
+
 		// ---- TypeChecker-resolved cross-scope binding: `view` declared in
 		// outer method scope, referenced from `Outer` body. Without a
 		// TypeChecker, the local-block scan misses it; with the
@@ -2470,7 +2518,8 @@ class Disabled extends React.Component {}
 			},
 		})
 
-		_ = RequireOptimizationRule.Run(ctx, nil)
+		listeners := RequireOptimizationRule.Run(ctx, nil)
+		dispatchRuleListeners(sourceFile.AsNode(), listeners)
 		if len(diagnostics) != len(wantRanges) {
 			t.Fatalf("demand %d: expected %d diagnostics, got %#v", demand, len(wantRanges), diagnostics)
 		}
@@ -2584,8 +2633,29 @@ const ArrowComp = (p) => <div />;
 		}
 	}()
 
-	// The rule does its full walk inside Run() (single-pass collect-and-
-	// report) and returns an empty listener map. Calling Run() is enough
-	// to exercise every code path against the fixture.
-	_ = RequireOptimizationRule.Run(ctx, nil)
+	listeners := RequireOptimizationRule.Run(ctx, nil)
+	dispatchRuleListeners(sourceFile.AsNode(), listeners)
+}
+
+func dispatchRuleListeners(root *ast.Node, listeners rule.RuleListeners) {
+	if len(listeners) == 0 {
+		return
+	}
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil {
+			return
+		}
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+		if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+			fn(n)
+		}
+	}
+	walk(root)
 }

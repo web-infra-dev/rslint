@@ -7,13 +7,14 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed require_optimization.schema.json
 var schemaJSON []byte
 
-// Options mirrors upstream's schema:
+// ruleOptions mirrors upstream's schema:
 //
 //	[{
 //	  type: 'object',
@@ -25,24 +26,27 @@ var schemaJSON []byte
 //	  },
 //	  additionalProperties: false,
 //	}]
-type Options struct {
-	AllowDecorators []string
+type ruleOptions struct {
+	allowDecorators map[string]bool
 }
 
-func parseOptions(options []any) Options {
-	opts := Options{}
+func parseOptions(ctx rule.RuleContext, options []any) ruleOptions {
 	if len(options) == 0 {
-		return opts
+		return ruleOptions{}
 	}
-	optsMap, _ := options[0].(map[string]interface{})
-	if v, ok := optsMap["allowDecorators"].([]interface{}); ok {
-		for _, name := range v {
-			if s, ok := name.(string); ok {
-				opts.AllowDecorators = append(opts.AllowDecorators, s)
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		opts := ruleOptions{}
+		optsMap, _ := options[0].(map[string]interface{})
+		if v, ok := optsMap["allowDecorators"].([]interface{}); ok && len(v) > 0 {
+			opts.allowDecorators = make(map[string]bool, len(v))
+			for _, name := range v {
+				if s, ok := name.(string); ok {
+					opts.allowDecorators[s] = true
+				}
 			}
 		}
-	}
-	return opts
+		return opts
+	})
 }
 
 // hasPureRenderDecorator mirrors upstream's `hasPureRenderDecorator`: the
@@ -114,7 +118,7 @@ func hasPureRenderDecorator(classNode *ast.Node) bool {
 // `allowDecorators`. Decorators of any other shape (CallExpression,
 // PropertyAccess, etc.) do not match — matching upstream's `expression.name`
 // lookup, which is undefined on non-Identifier expressions.
-func hasCustomDecorator(classNode *ast.Node, allowDecorators []string) bool {
+func hasCustomDecorator(classNode *ast.Node, allowDecorators map[string]bool) bool {
 	if len(allowDecorators) == 0 {
 		return false
 	}
@@ -130,11 +134,8 @@ func hasCustomDecorator(classNode *ast.Node, allowDecorators []string) bool {
 		if expr == nil || expr.Kind != ast.KindIdentifier {
 			continue
 		}
-		name := expr.AsIdentifier().Text
-		for _, allow := range allowDecorators {
-			if name == allow {
-				return true
-			}
+		if allowDecorators[expr.AsIdentifier().Text] {
+			return true
 		}
 	}
 	return false
@@ -279,163 +280,189 @@ var RequireOptimizationRule = rule.Rule{
 	Name:   "react/require-optimization",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		scopes := scopeAnalysis.For(ctx)
-		opts := parseOptions(options)
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-
-		msg := rule.RuleMessage{
-			Id:          "noShouldComponentUpdate",
-			Description: "Component is not optimized. Please add a shouldComponentUpdate method.",
+		settings := reactutil.GetReactSettings(ctx)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "class", settings.CreateClass) {
+			return nil
 		}
+		return runRequireOptimization(ctx, settings, options)
+	},
+}
 
-		// isDetectedComponent reports whether `node` is a node that upstream's
-		// `Components.detect` would register and that this rule would report
-		// when missing SCU. Three categories:
-		//
-		//  - ClassDeclaration / ClassExpression extending React.Component
-		//  - ObjectLiteralExpression that's the arg of a createReactClass call
-		//  - Stateless functional component inside a ClassDeclaration's
-		//    method body. Top-level / module-level SFCs are NOT detected
-		//    here because upstream's `mark-SCU-as-declared(self)` always
-		//    silences them (`isFunctionInClass` returns false), so they'd
-		//    be a no-op. SFCs inside a ClassExpression's methods are also
-		//    excluded — upstream's `isFunctionInClass` only matches
-		//    `ClassDeclaration`.
-		//
-		// SFC classification is delegated to
-		// `reactutil.IsStatelessReactComponentWithChecker` which mirrors
-		// upstream's full `Components.detect` SFC heuristic (binding-name
-		// resolution across VariableDeclaration / PropertyAssignment /
-		// AssignmentExpression / wrapper calls, returns-JSX-via-binding
-		// resolution, anonymous-arrow handling, …). The TypeChecker-aware
-		// variant resolves Identifier returns through symbol→declaration;
-		// it falls back to a local-block scan when `ctx.TypeChecker` is
-		// nil.
-		//
-		// The component stack walk below visits each node once, so detection
-		// also runs once per node and needs no per-file memoization map.
-		isDetectedComponent := func(node *ast.Node) bool {
-			switch node.Kind {
-			case ast.KindClassDeclaration, ast.KindClassExpression:
-				return reactutil.ExtendsReactComponent(node, pragma)
-			case ast.KindObjectLiteralExpression:
-				return reactutil.IsCreateReactClassObjectArg(node, pragma, createClass)
-			case ast.KindFunctionDeclaration,
-				ast.KindFunctionExpression,
-				ast.KindArrowFunction:
-				if isInClassDeclarationMethodBody(node) {
-					return reactutil.IsStatelessReactComponentWithChecker(node, pragma, ctx.TypeChecker, scopes)
-				}
+func runRequireOptimization(ctx rule.RuleContext, settings *reactutil.ReactSettings, options []any) rule.RuleListeners {
+	opts := parseOptions(ctx, options)
+	pragma := settings.EffectivePragma(ctx)
+	createClass := settings.CreateClass
+	scopes := scopeAnalysis.For(ctx)
+
+	msg := rule.RuleMessage{
+		Id:          "noShouldComponentUpdate",
+		Description: "Component is not optimized. Please add a shouldComponentUpdate method.",
+	}
+
+	// isDetectedComponent reports whether `node` is a node that upstream's
+	// `Components.detect` would register and that this rule would report
+	// when missing SCU. Three categories:
+	//
+	//  - ClassDeclaration / ClassExpression extending React.Component
+	//  - ObjectLiteralExpression that's the arg of a createReactClass call
+	//  - Stateless functional component inside a ClassDeclaration's
+	//    method body. Top-level / module-level SFCs are NOT detected
+	//    here because upstream's `mark-SCU-as-declared(self)` always
+	//    silences them (`isFunctionInClass` returns false), so they'd
+	//    be a no-op. SFCs inside a ClassExpression's methods are also
+	//    excluded — upstream's `isFunctionInClass` only matches
+	//    `ClassDeclaration`.
+	isDetectedComponent := func(node *ast.Node) bool {
+		switch node.Kind {
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			return reactutil.ExtendsReactComponent(node, pragma)
+		case ast.KindObjectLiteralExpression:
+			return reactutil.IsCreateReactClassObjectArg(node, pragma, createClass)
+		case ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindArrowFunction:
+			if isInClassDeclarationMethodBody(node) {
+				return reactutil.IsStatelessReactComponentWithChecker(node, pragma, ctx.TypeChecker, scopes)
 			}
+		}
+		return false
+	}
+
+	// classSelfMarked covers upstream's `ClassDeclaration(node)` listener
+	// — it fires only on ClassDeclaration (NOT ClassExpression) and
+	// `mark-SCU-as-declared(node)` resolves to the class itself when the
+	// class is a detected component. So `extends PureComponent` /
+	// PureRender / custom-allow decorators silence the rule for
+	// ClassDeclaration only.
+	classSelfMarked := func(c *ast.Node) bool {
+		if c.Kind != ast.KindClassDeclaration {
 			return false
 		}
+		return hasPureRenderDecorator(c) ||
+			hasCustomDecorator(c, opts.allowDecorators) ||
+			reactutil.ExtendsReactPureComponent(c, pragma)
+	}
 
-		// classSelfMarked covers upstream's `ClassDeclaration(node)` listener
-		// — it fires only on ClassDeclaration (NOT ClassExpression) and
-		// `mark-SCU-as-declared(node)` resolves to the class itself when the
-		// class is a detected component. So `extends PureComponent` /
-		// PureRender / custom-allow decorators silence the rule for
-		// ClassDeclaration only.
-		classSelfMarked := func(c *ast.Node) bool {
-			if c.Kind != ast.KindClassDeclaration {
-				return false
-			}
-			return hasPureRenderDecorator(c) ||
-				hasCustomDecorator(c, opts.AllowDecorators) ||
-				reactutil.ExtendsReactPureComponent(c, pragma)
+	report := func(c *ast.Node) {
+		switch c.Kind {
+		case ast.KindClassDeclaration, ast.KindClassExpression:
+			// Class report anchors at `class` keyword (or
+			// abstract/decorator/declare-equivalent), trimming
+			// `export` / `default` modifiers.
+			start := reactutil.ClassKeywordStart(ctx.SourceFile.Text(), c)
+			ctx.ReportRange(core.NewTextRange(start, c.End()), msg)
+		default:
+			// ObjectLiteralExpression / FunctionDeclaration /
+			// FunctionExpression / ArrowFunction — anchor at
+			// the node's start (function keyword, `{`, or
+			// `(` for parenless arrow).
+			ctx.ReportNode(c, msg)
+		}
+	}
+
+	// Collect components and resolve markSCU ownership within each
+	// outermost class / createReactClass subtree. Files without any
+	// classes or createReactClass calls never trigger a subtree walk.
+	type componentState struct {
+		node   *ast.Node
+		marked bool
+	}
+	var components []componentState
+	var activeComponents []int
+
+	var collect func(*ast.Node)
+	collect = func(n *ast.Node) {
+		if n == nil {
+			return
 		}
 
-		report := func(c *ast.Node) {
-			switch c.Kind {
-			case ast.KindClassDeclaration, ast.KindClassExpression:
-				// Class report anchors at `class` keyword (or
-				// abstract/decorator/declare-equivalent), trimming
-				// `export` / `default` modifiers.
-				start := reactutil.ClassKeywordStart(ctx.SourceFile.Text(), c)
-				ctx.ReportRange(core.NewTextRange(start, c.End()), msg)
-			default:
-				// ObjectLiteralExpression / FunctionDeclaration /
-				// FunctionExpression / ArrowFunction — anchor at
-				// the node's start (function keyword, `{`, or
-				// `(` for parenless arrow).
-				ctx.ReportNode(c, msg)
-			}
-		}
-
-		// Collect components and resolve markSCU ownership in one pre-order
-		// traversal. A mark source always belongs to the innermost active
-		// detected component, which is equivalent to upstream walking parents
-		// until it reaches the nearest component. Pushing a nested component
-		// before inspecting its own mark sources makes it absorb those sources
-		// instead of leaking them to its outer component.
-		type componentState struct {
-			node   *ast.Node
-			marked bool
-		}
-		var components []componentState
-		var activeComponents []int
-
-		var collect func(*ast.Node)
-		collect = func(n *ast.Node) {
-			if n == nil {
-				return
-			}
-
-			componentIndex := -1
-			if isDetectedComponent(n) {
-				componentIndex = len(components)
-				components = append(components, componentState{
-					node:   n,
-					marked: classSelfMarked(n),
-				})
-				activeComponents = append(activeComponents, componentIndex)
-			}
-
-			if len(activeComponents) != 0 {
-				marksActiveComponent := false
-				switch n.Kind {
-				case ast.KindObjectLiteralExpression:
-					marksActiveComponent = objectDeclaresSCUOrMixin(n)
-				case ast.KindMethodDeclaration,
-					ast.KindGetAccessor,
-					ast.KindSetAccessor,
-					ast.KindConstructor:
-					marksActiveComponent = methodNameIsSCU(n)
-				case ast.KindClassDeclaration:
-					// A detected class is already the active component and
-					// classSelfMarked handled its own decorators. Only a
-					// non-component nested class can mark an outer component.
-					if componentIndex < 0 {
-						marksActiveComponent = hasPureRenderDecorator(n) ||
-							hasCustomDecorator(n, opts.AllowDecorators)
-					}
-				}
-				if marksActiveComponent {
-					activeIndex := activeComponents[len(activeComponents)-1]
-					components[activeIndex].marked = true
-				}
-			}
-
-			n.ForEachChild(func(c *ast.Node) bool {
-				collect(c)
-				return false
+		componentIndex := -1
+		if isDetectedComponent(n) {
+			componentIndex = len(components)
+			components = append(components, componentState{
+				node:   n,
+				marked: classSelfMarked(n),
 			})
+			activeComponents = append(activeComponents, componentIndex)
+		}
 
-			if componentIndex >= 0 {
-				activeComponents = activeComponents[:len(activeComponents)-1]
+		if len(activeComponents) != 0 {
+			marksActiveComponent := false
+			switch n.Kind {
+			case ast.KindObjectLiteralExpression:
+				marksActiveComponent = objectDeclaresSCUOrMixin(n)
+			case ast.KindMethodDeclaration,
+				ast.KindGetAccessor,
+				ast.KindSetAccessor,
+				ast.KindConstructor:
+				marksActiveComponent = methodNameIsSCU(n)
+			case ast.KindClassDeclaration:
+				// A detected class is already the active component and
+				// classSelfMarked handled its own decorators. Only a
+				// non-component nested class can mark an outer component.
+				if componentIndex < 0 {
+					marksActiveComponent = hasPureRenderDecorator(n) ||
+						hasCustomDecorator(n, opts.allowDecorators)
+				}
+			}
+			if marksActiveComponent {
+				activeIndex := activeComponents[len(activeComponents)-1]
+				components[activeIndex].marked = true
 			}
 		}
-		ctx.SourceFile.Node.ForEachChild(func(n *ast.Node) bool {
-			collect(n)
+
+		n.ForEachChild(func(c *ast.Node) bool {
+			collect(c)
 			return false
 		})
+
+		if componentIndex >= 0 {
+			activeComponents = activeComponents[:len(activeComponents)-1]
+		}
+	}
+
+	runSubtree := func(root *ast.Node) {
+		components = components[:0]
+		activeComponents = activeComponents[:0]
+		collect(root)
 		for _, component := range components {
 			if !component.marked {
 				report(component.node)
 			}
 		}
+	}
 
-		return rule.RuleListeners{}
-	},
+	var activeRoot *ast.Node
+	exitRoot := func(node *ast.Node) {
+		if activeRoot == node {
+			activeRoot = nil
+		}
+	}
+
+	return rule.RuleListeners{
+		ast.KindClassDeclaration: func(node *ast.Node) {
+			if activeRoot != nil {
+				return
+			}
+			activeRoot = node
+			runSubtree(node)
+		},
+		rule.ListenerOnExit(ast.KindClassDeclaration): exitRoot,
+		ast.KindClassExpression: func(node *ast.Node) {
+			if activeRoot != nil || !reactutil.ExtendsReactComponent(node, pragma) {
+				return
+			}
+			activeRoot = node
+			runSubtree(node)
+		},
+		rule.ListenerOnExit(ast.KindClassExpression): exitRoot,
+		ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			if activeRoot != nil || !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
+				return
+			}
+			activeRoot = node
+			runSubtree(node)
+		},
+		rule.ListenerOnExit(ast.KindObjectLiteralExpression): exitRoot,
+	}
 }

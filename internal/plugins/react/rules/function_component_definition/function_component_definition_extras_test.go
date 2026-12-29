@@ -130,6 +130,24 @@ func TestFunctionComponentDefinitionExtras(t *testing.T) {
 			Tsx:     true,
 			Options: named("function-declaration"),
 		},
+		// PropertyAssignment components (arrow & function expression) stay ignored
+		// under both arrow-function and function-expression unnamed configurations.
+		{
+			Code:    `const obj = { Foo: (props) => <div/>, Bar: function(props) { return <span/>; } };`,
+			Tsx:     true,
+			Options: []interface{}{map[string]interface{}{"namedComponents": "function-declaration", "unnamedComponents": "function-expression"}},
+		},
+		{
+			Code:    `const obj = { Foo: (props) => <div/>, Bar: function(props) { return <span/>; } };`,
+			Tsx:     true,
+			Options: []interface{}{map[string]interface{}{"namedComponents": "function-declaration", "unnamedComponents": "arrow-function"}},
+		},
+		// Allowing all forms skips every function listener cleanly.
+		{
+			Code:    `function A() { return <div/>; } const B = () => <div/>; const C = function() { return <div/>; };`,
+			Tsx:     true,
+			Options: []interface{}{map[string]interface{}{"namedComponents": []interface{}{"function-declaration", "function-expression", "arrow-function"}, "unnamedComponents": []interface{}{"function-expression", "arrow-function"}}},
+		},
 
 		// Locks in the default options: named components default to
 		// `function-declaration` and unnamed ones to `function-expression`.
@@ -378,6 +396,14 @@ func TestFunctionComponentDefinitionExtras(t *testing.T) {
 			Output:  []string{"let counter = 0;\nconst Hello = function(props) { return React.createElement('div'); }"},
 			Options: named("function-expression"),
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "function-expression", Line: 2, Column: 1, EndLine: 2, EndColumn: 61}},
+		},
+		// Lazy fileVarType still detects ES6 syntax (`const`) appearing AFTER the component.
+		{
+			Code:    "function Hello(props) { return React.createElement('div'); }\nconst trailing = 1;",
+			Tsx:     true,
+			Output:  []string{"const Hello = (props) => { return React.createElement('div'); }\nconst trailing = 1;"},
+			Options: named("arrow-function"),
+			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "arrow-function", Line: 1, Column: 1, EndLine: 1, EndColumn: 61}},
 		},
 
 		// Locks in upstream hasOneUnconstrainedTypeParam()'s `length === 1` arm:

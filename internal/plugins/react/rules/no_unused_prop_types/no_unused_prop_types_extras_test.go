@@ -83,6 +83,11 @@ func TestNoUnusedPropTypesExtras(t *testing.T) {
 			{Code: `function Hello({ name, ...rest }) { return <div>{rest.other}</div>; } Hello.propTypes = { name: PropTypes.string, other: PropTypes.string };`, Tsx: true},
 			// Locks in upstream reportUnusedPropType()'s `props === true` arm.
 			{Code: `class Hello extends React.Component { render() { return <div>{this.props.name}</div>; } } Hello.propTypes = { name: PropTypes.string, ...external };`, Tsx: true},
+			// Wildcard arrayOf / objectOf shape props accessed via map destructuring and dynamic indexing.
+			{Code: `function List(props) { return <div>{props.items.map(({ id }) => <span key={id}>{id}</span>)}</div>; } List.propTypes = { items: PropTypes.arrayOf(PropTypes.shape({ id: PropTypes.string })) };`, Options: map[string]any{"skipShapeProps": false}, Tsx: true},
+			{Code: `function Table(props) { const k = getKey(); return <div>{props.rows[k].label}</div>; } Table.propTypes = { rows: PropTypes.objectOf(PropTypes.shape({ label: PropTypes.string })) };`, Options: map[string]any{"skipShapeProps": false}, Tsx: true},
+			// Component with zero declared propTypes alongside sibling whose only propTypes come from an external assignment.
+			{Code: `function Plain() { return <div />; } function WithAssigned(props) { return <div>{props.used}</div>; } WithAssigned.propTypes = { used: PropTypes.string };`, Tsx: true},
 		}, []rule_tester.InvalidTestCase{
 			{Code: `import type { FC } from 'react'; type Props = { phantom: string }; const Foo: FC<Props> = () => <div />;`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'phantom' PropType is defined but prop is never used"}}},
 			{Code: `class Foo extends React.Component { static get propTypes() { return shared; } render() { return <div />; } } const shared = { unused: PropTypes.string };`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'unused' PropType is defined but prop is never used"}}},
@@ -168,6 +173,10 @@ func TestNoUnusedPropTypesExtras(t *testing.T) {
 			{Code: `const obj = {}; obj.Foo = function() { return <div />; }; obj.Foo.propTypes = { unused: PropTypes.string };`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'unused' PropType is defined but prop is never used"}}},
 			// bindActionCreators derives ReturnType props from explicit type arguments.
 			{Code: `type DispatchProps = ReturnType<typeof mapDispatchToProps>; const Component = ({ runtimeOnly }: DispatchProps) => <div>{runtimeOnly}</div>; const mapDispatchToProps = () => ({ ...bindActionCreators<{ typedOnly: () => void }>({ runtimeOnly: fn }, dispatch) });`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'typedOnly' PropType is defined but prop is never used"}}},
+			// Wildcard objectOf shape prop: used wildcard leaf passes while sibling unused leaf still reports.
+			{Code: `function Table(props) { const k = getKey(); return <div>{props.rows[k].used}</div>; } Table.propTypes = { rows: PropTypes.objectOf(PropTypes.shape({ used: PropTypes.string, unused: PropTypes.number })) };`, Options: map[string]any{"skipShapeProps": false}, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'rows.*.unused' PropType is defined but prop is never used"}}},
+			// External propTypes assignment on a component with no inline declarations must run before usage walking.
+			{Code: `function Plain() { return <div />; } function WithAssigned(props) { return <div>{props.used}</div>; } WithAssigned.propTypes = { used: PropTypes.string, unused: PropTypes.number };`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "unusedPropType", Message: "'unused' PropType is defined but prop is never used"}}},
 		},
 	)
 }
