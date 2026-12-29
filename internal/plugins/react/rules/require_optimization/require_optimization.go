@@ -432,22 +432,38 @@ func runRequireOptimization(ctx rule.RuleContext, settings *reactutil.ReactSetti
 		}
 	}
 
-	// Track the outermost processed root by span + ancestry instead of
-	// registering exit listeners, preserving the linter's enter-only traversal.
+	// Track the outermost processed root by span instead of registering exit
+	// listeners, preserving the linter's enter-only traversal without a
+	// per-node parent walk. Strictly contained nodes with valid spans are
+	// guaranteed descendants in tsgo's AST; only ambiguous/equal/synthetic spans
+	// fall back to walking parent pointers.
 	var activeRoot *ast.Node
 	isInsideActiveRoot := func(node *ast.Node) bool {
-		if activeRoot == nil {
+		if activeRoot == nil || node == nil || node == activeRoot {
 			return false
 		}
-		if node.Pos() >= activeRoot.Pos() && node.End() <= activeRoot.End() {
-			for p := node.Parent; p != nil; p = p.Parent {
-				if p == activeRoot {
-					return true
-				}
+		rootPos, rootEnd := activeRoot.Pos(), activeRoot.End()
+		nodePos, nodeEnd := node.Pos(), node.End()
+		if rootPos >= 0 && rootEnd > rootPos && nodePos >= 0 && nodeEnd > nodePos {
+			if nodeEnd <= rootPos || nodePos >= rootEnd {
+				activeRoot = nil
+				return false
 			}
+			if nodePos > rootPos && nodeEnd <= rootEnd {
+				return true
+			}
+		} else if nodePos < rootPos || nodeEnd > rootEnd {
+			activeRoot = nil
 			return false
 		}
-		activeRoot = nil
+		for p := node.Parent; p != nil; p = p.Parent {
+			if p == activeRoot {
+				return true
+			}
+		}
+		if nodePos >= rootEnd {
+			activeRoot = nil
+		}
 		return false
 	}
 

@@ -47,15 +47,9 @@ var nonCallableCandidateNames = [...]string{
 // Check source text before Globals.Access so files without any candidate
 // identifier never trigger lazy inline /* global */ directive parsing.
 func sourceMayUseDeclaredNonCallableGlobal(ctx rule.RuleContext) bool {
-	if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, nonCallableCandidateNames[:]...) {
-		return false
-	}
-	for _, name := range nonCallableCandidateNames {
-		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
-			return true
-		}
-	}
-	return false
+	return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, nonCallableCandidateNames[:], func(name string) bool {
+		return ctx.Globals.Access(name).IsDeclared()
+	})
 }
 
 type trackedCall struct {

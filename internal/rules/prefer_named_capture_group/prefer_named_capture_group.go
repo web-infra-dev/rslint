@@ -29,16 +29,9 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 		}
 		// Check source text before Globals.Access so files without any
 		// candidate root never trigger lazy inline /* global */ parsing.
-		hasDeclaredRegExpRoot := false
-		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, regexpRootCandidateNames[:]...) {
-			for _, name := range regexpRootCandidateNames {
-				if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
-					hasDeclaredRegExpRoot = true
-					break
-				}
-			}
-		}
-		if !hasDeclaredRegExpRoot {
+		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, regexpRootCandidateNames[:], func(name string) bool {
+			return ctx.Globals.Access(name).IsDeclared()
+		}) {
 			return listeners
 		}
 

@@ -114,6 +114,128 @@ func SourceFileMayHaveAnyIdentifier(sourceFile *ast.SourceFile, names ...string)
 	return mayContainEscaped(text, "", names, asciiMask, lastCharMask, hasNonASCII)
 }
 
+// SourceFileMayHaveMatchingIdentifier reports whether any name in names could
+// appear as an identifier in sourceFile AND satisfies match(name).
+//
+// Each name is scanned against sourceFile.Text() at most once on the verbatim
+// fast path, and match is invoked lazily only for names that may actually
+// appear in sourceFile (so callers such as lazy ctx.Globals checks never wake
+// inline directive parsing on non-matching files and never repeat text scans).
+func SourceFileMayHaveMatchingIdentifier(sourceFile *ast.SourceFile, names []string, match func(string) bool) bool {
+	if len(names) == 0 || match == nil {
+		return false
+	}
+	if len(names) == 1 {
+		return SourceFileMayHaveIdentifier(sourceFile, names[0]) && match(names[0])
+	}
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile || hasParseDiagnostics(sourceFile) {
+		for _, name := range names {
+			if match(name) {
+				return true
+			}
+		}
+		return false
+	}
+
+	text := sourceFile.Text()
+	var rejectedMask uint64
+	var rejectedExtra []bool
+	markRejected := func(i int) {
+		if i < 64 {
+			rejectedMask |= 1 << uint(i)
+			return
+		}
+		if rejectedExtra == nil {
+			rejectedExtra = make([]bool, len(names)-64)
+		}
+		rejectedExtra[i-64] = true
+	}
+	isRejected := func(i int) bool {
+		if i < 64 {
+			return rejectedMask&(1<<uint(i)) != 0
+		}
+		return rejectedExtra != nil && rejectedExtra[i-64]
+	}
+
+	for i, name := range names {
+		if hasValidVerbatimOccurrence(text, name) {
+			if match(name) {
+				return true
+			}
+			markRejected(i)
+		}
+	}
+
+	var asciiMask [2]uint64
+	var lastCharMask [2]uint64
+	hasNonASCII := false
+	hasCR := false
+	crChecked := false
+	hasJSDocSig := false
+	jsdocChecked := false
+	remaining := 0
+	for i, name := range names {
+		if isRejected(i) {
+			continue
+		}
+		if couldBeNormalizedNumericLiteral(text, name) {
+			if match(name) {
+				return true
+			}
+			markRejected(i)
+			continue
+		}
+		if strings.IndexByte(name, '\n') >= 0 {
+			if !crChecked {
+				hasCR = strings.IndexByte(text, '\r') >= 0
+				crChecked = true
+			}
+			if hasCR {
+				if match(name) {
+					return true
+				}
+				markRejected(i)
+				continue
+			}
+		}
+		if strings.IndexByte(name, '_') >= 0 {
+			if !jsdocChecked {
+				hasJSDocSig = hasJSDocSignatureTag(sourceFile, text)
+				jsdocChecked = true
+			}
+			if hasJSDocSig {
+				if match(name) {
+					return true
+				}
+				markRejected(i)
+				continue
+			}
+		}
+		addNameToMasks(name, &asciiMask, &lastCharMask, &hasNonASCII)
+		remaining++
+	}
+
+	if remaining == 0 || strings.IndexByte(text, '\\') < 0 {
+		return false
+	}
+	if !mayContainEscaped(text, "", names, asciiMask, lastCharMask, hasNonASCII) {
+		return false
+	}
+	for i, name := range names {
+		if isRejected(i) {
+			continue
+		}
+		var singleASCII [2]uint64
+		var singleLast [2]uint64
+		singleNonASCII := false
+		addNameToMasks(name, &singleASCII, &singleLast, &singleNonASCII)
+		if mayContainEscaped(text, name, nil, singleASCII, singleLast, singleNonASCII) && match(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // SourceTextMayContainEscapedIdentifier reports whether text (assumed to come
 // from a diagnostic-free JS/TS source file) contains any backslash escape
 // sequence or line continuation capable of producing any name in names inside

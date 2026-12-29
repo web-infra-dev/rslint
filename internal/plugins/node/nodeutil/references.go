@@ -63,15 +63,9 @@ func MayHaveModuleLoader(file *ast.SourceFile) bool {
 func MayHaveAnyDeclaredGlobal(ctx rule.RuleContext, names []string) bool {
 	const maxPreFilterNames = 10
 	if len(names) <= maxPreFilterNames {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names...) {
-			return false
-		}
-		for _, name := range names {
-			if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
-				return true
-			}
-		}
-		return false
+		return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, names, func(name string) bool {
+			return ctx.Globals.Access(name).IsDeclared()
+		})
 	}
 	var active [maxPreFilterNames]string
 	n := 0

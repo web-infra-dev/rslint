@@ -2675,3 +2675,29 @@ func TestRequireOptimizationHasNoExitListeners(t *testing.T) {
 		}
 	}
 }
+
+func TestRequireOptimizationDeepChainedObjectsAndSiblings(t *testing.T) {
+	// Deeply chained object literals inside a plain class must stay linear
+	// (no quadratic parent walk) while subsequent sibling React components
+	// outside the class are still detected and reported.
+	code := "class Plain { run() { return chain" + strings.Repeat(".step({})", 2000) + "; } }\n" +
+		"@dec({ a: 1 })\n" +
+		"class ComponentA extends React.Component { render() { return <div />; } }\n" +
+		"const ComponentB = createReactClass({ render() { return <span />; } });\n"
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/chained.tsx",
+		PathKey:  "/chained.tsx",
+	}, code, core.ScriptKindTSX)
+	var reported []int
+	ctx := (rule.RuleContext{
+		SourceFile: sf,
+		Settings:   map[string]interface{}{},
+	}).WithReporter(RequireOptimizationRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+		reported = append(reported, d.Range.Pos())
+	})
+	listeners := RequireOptimizationRule.Run(ctx, nil)
+	dispatchRuleListeners(sf.AsNode(), listeners)
+	if len(reported) != 2 {
+		t.Fatalf("reported %d diagnostics, want 2 (ComponentA and ComponentB): %v", len(reported), reported)
+	}
+}

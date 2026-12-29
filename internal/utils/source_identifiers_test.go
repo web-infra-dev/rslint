@@ -4,6 +4,7 @@ package utils
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -397,6 +398,104 @@ export function formatPath(lineNumber: number, globalThisRef: unknown) {
 	if allocs != 0 {
 		t.Fatalf("SourceFileMayHaveAnyIdentifier allocated %.0f times on cold SourceFile", allocs)
 	}
+}
+
+func TestSourceFileMayHaveMatchingIdentifier(t *testing.T) {
+	t.Run("non-matching file never invokes match and allocates nothing", func(t *testing.T) {
+		code := `
+export function formatPath(lineNumber: number, globalThisRef: unknown) {
+	const msg = "line\t" + lineNumber + "\n" + "C:\\Users\\docs\\file";
+	const re = /\d+\s+\w+/g;
+	return msg.replace(re, "");
+}
+`
+		names := []string{"RegExp", "global", "window", "self", "Promise", "document"}
+		cold := [2]*ast.SourceFile{
+			parseTestSourceFile(code, "/cold0.ts", core.ScriptKindTS),
+			parseTestSourceFile(code, "/cold1.ts", core.ScriptKindTS),
+		}
+		idx := 0
+		matchCalls := 0
+		var got bool
+		allocs := testing.AllocsPerRun(1, func() {
+			got = SourceFileMayHaveMatchingIdentifier(cold[idx], names, func(string) bool {
+				matchCalls++
+				return true
+			})
+			idx++
+		})
+		if got {
+			t.Fatal("expected false for non-matching file")
+		}
+		if matchCalls != 0 {
+			t.Fatalf("match called %d times on non-matching file, want 0", matchCalls)
+		}
+		if allocs != 0 {
+			t.Fatalf("SourceFileMayHaveMatchingIdentifier allocated %.0f times, want 0", allocs)
+		}
+	})
+
+	t.Run("defers match until verbatim hit and stops on first declared match", func(t *testing.T) {
+		code := "//" + strings.Repeat("x", 65536) + "\nwindow; globalThis; self;\n"
+		sf := parseTestSourceFile(code, "/long.ts", core.ScriptKindTS)
+		names := []string{"Math", "JSON", "window", "globalThis", "self"}
+		var checked []string
+		got := SourceFileMayHaveMatchingIdentifier(sf, names, func(name string) bool {
+			checked = append(checked, name)
+			return name == "globalThis"
+		})
+		if !got {
+			t.Fatal("expected true for declared globalThis")
+		}
+		if want := []string{"window", "globalThis"}; !slices.Equal(checked, want) {
+			t.Fatalf("match checked %v, want %v (must skip non-occurring Math/JSON and stop before self)", checked, want)
+		}
+	})
+
+	t.Run("rejected verbatim match is not re-checked on escape fallback", func(t *testing.T) {
+		code := "window; const escaped = M\\u0061th;\n"
+		sf := parseTestSourceFile(code, "/escaped.ts", core.ScriptKindTS)
+		names := []string{"window", "JSON", "Math", "Reflect"}
+		var checked []string
+		got := SourceFileMayHaveMatchingIdentifier(sf, names, func(name string) bool {
+			checked = append(checked, name)
+			return name == "Math"
+		})
+		if !got {
+			t.Fatal("expected true for unicode-escaped Math")
+		}
+		if want := []string{"window", "Math"}; !slices.Equal(checked, want) {
+			t.Fatalf("match checked %v, want %v", checked, want)
+		}
+	})
+
+	t.Run("parse diagnostics fall back conservatively to match", func(t *testing.T) {
+		sf := parseTestSourceFile("const = ;", "/broken.ts", core.ScriptKindTS)
+		var checked []string
+		got := SourceFileMayHaveMatchingIdentifier(sf, []string{"a", "b", "c"}, func(name string) bool {
+			checked = append(checked, name)
+			return name == "b"
+		})
+		if !got {
+			t.Fatal("expected true on parse diagnostics when match succeeds")
+		}
+		if want := []string{"a", "b"}; !slices.Equal(checked, want) {
+			t.Fatalf("match checked %v, want %v", checked, want)
+		}
+	})
+
+	t.Run("empty names, nil match, and nil sourceFile", func(t *testing.T) {
+		sf := parseTestSourceFile("Math;", "/ok.ts", core.ScriptKindTS)
+		if SourceFileMayHaveMatchingIdentifier(sf, nil, func(string) bool { return true }) {
+			t.Fatal("empty names returned true")
+		}
+		if SourceFileMayHaveMatchingIdentifier(sf, []string{"Math"}, nil) {
+			t.Fatal("nil match returned true")
+		}
+		if !SourceFileMayHaveMatchingIdentifier(nil, []string{"Math"}, func(name string) bool { return name == "Math" }) {
+			t.Fatal("nil sourceFile with matching predicate returned false")
+		}
+	})
 }
 
 func BenchmarkSourceFileMayHaveIdentifier_ColdMissWithEscapes(b *testing.B) {
