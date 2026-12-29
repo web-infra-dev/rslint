@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
@@ -1103,4 +1105,29 @@ Preact.Children.toArray(Array.from(xs,x=><X/>));`,
 				},
 			},
 		})
+}
+
+func TestJsxKeyGatesCallExitListenerOnToArray(t *testing.T) {
+	noToArray := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-to-array.tsx",
+		PathKey:  "/no-to-array.tsx",
+	}, "const el = xs.map((x) => <div key={x} />);\n", core.ScriptKindTSX)
+	noExitListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: noToArray}, nil)
+	if noExitListeners[rule.ListenerOnExit(ast.KindCallExpression)] != nil {
+		t.Fatal("unexpected CallExpression exit listener registered without toArray")
+	}
+
+	for _, code := range []string{
+		"React.Children.toArray(xs.map((x) => <div />));\n",
+		"React.Children.\\u0074\\u006fArray(xs.map((x) => <div />));\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/with-to-array.tsx",
+			PathKey:  "/with-to-array.tsx",
+		}, code, core.ScriptKindTSX)
+		withExitListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+		if withExitListeners[rule.ListenerOnExit(ast.KindCallExpression)] == nil {
+			t.Fatalf("expected CallExpression exit listener for %q", code)
+		}
+	}
 }

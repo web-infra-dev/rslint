@@ -80,7 +80,7 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		if len(ignored) > 0 {
 			units := ecmascript.StringCodeUnitRunes(source.Text())
 			for _, pattern := range ignored {
-				matched, err := pattern.Unwrap().MatchRunes(units)
+				matched, err := pattern.TestRunesWithErr(units)
 				// An ignore pattern that times out must not produce false positives.
 				if matched || err != nil {
 					return

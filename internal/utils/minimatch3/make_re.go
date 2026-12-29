@@ -3,7 +3,6 @@ package minimatch3
 import (
 	"strings"
 
-	"github.com/dlclark/regexp2"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 )
@@ -11,7 +10,7 @@ import (
 // RegexpMatcher matches the regexp produced by minimatch 3's makeRe API.
 // Unlike Match, each globstar retains the separators on both sides: a/**/b
 // does not match a/b, and repeated separators in the subject are significant.
-type RegexpMatcher struct{ re *regexp2.Regexp }
+type RegexpMatcher struct{ re *esregexp.RegExp }
 
 // MakeRe reuses the compiled glob parts. A nil result corresponds to upstream
 // returning false for an empty, commented or invalid pattern.
@@ -56,7 +55,7 @@ func (m *Matcher) MakeRe() *RegexpMatcher {
 	if err != nil {
 		return nil
 	}
-	return &RegexpMatcher{re: expression.Unwrap()}
+	return &RegexpMatcher{re: expression}
 }
 
 // Test compares UTF-16 code units, as an upstream regexp without /u does.
@@ -65,6 +64,5 @@ func (m *RegexpMatcher) Test(path string) bool {
 	if m == nil {
 		return false
 	}
-	matched, err := m.re.MatchRunes(ecmascript.StringCodeUnitRunes(path))
-	return err == nil && matched
+	return m.re.TestRunes(ecmascript.StringCodeUnitRunes(path))
 }

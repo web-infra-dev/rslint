@@ -39,3 +39,49 @@ func TestSourceMayUseDeclaredNonCallableGlobal(t *testing.T) {
 		})
 	}
 }
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestNoObjCallsSkipsLazyInlineGlobals(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* header */\nservice.method();\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	listeners := NoObjCallsRule.Run(rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+	}, nil)
+	if listeners != nil {
+		t.Fatalf("expected nil listeners on non-matching file, got %d", len(listeners))
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times, want 0", loader.calls)
+	}
+
+	withMath := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/math.ts",
+		PathKey:  "/math.ts",
+	}, "/* global Math: off */\nMath();\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"Math": rule.GlobalAccessOff},
+	}
+	offListeners := NoObjCallsRule.Run(rule.RuleContext{
+		SourceFile: withMath,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
+	}, nil)
+	if offListeners != nil {
+		t.Fatalf("expected nil listeners when inline global disables Math, got %d", len(offListeners))
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for Math file, want 1", offLoader.calls)
+	}
+}

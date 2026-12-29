@@ -2874,3 +2874,67 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 		}
 	})
 }
+
+func TestMaterializePluginTask_SharedEstreeBuilderPool(t *testing.T) {
+	srcA := "export function alpha(x: number) { return x + 1; }\n"
+	srcB := "export const beta = [1, 2, 3].map((v) => v * 2);\n"
+	sfA := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/a.ts", PathKey: "/repo/a.ts"}, srcA, core.ScriptKindTS)
+	sfB := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/repo/b.ts", PathKey: "/repo/b.ts"}, srcB, core.ScriptKindTS)
+	rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("example/rule", nil, rule.SeverityError)}, true)
+	plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
+		{file: sfA, rules: rs},
+		{file: sfB, rules: rs},
+	}}}}
+	gen := Generation{
+		Native: NativeGeneration{Cwd: "/repo", SingleThreaded: true},
+		Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
+		Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{ConfigKey: "/repo"} }},
+	}
+
+	// Build reference frames with a fresh Builder to verify byte-identical output.
+	var freshBuilder estree.Builder
+	wantA, err := freshBuilder.Build(t.Context(), sfA, estree.Options{SourceType: "module"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantB, err := freshBuilder.Build(t.Context(), sfB, estree.Options{SourceType: "module"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Joined materialization (detached=false) must not project frames or touch estreeBuilderPool.
+	joinedTask, err := materializePluginTask(t.Context(), plan, gen, SourceSnapshot{}, ObservationPolicy{}, false, false, make(pluginSourceReadSlots, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer joinedTask.closeTypes()
+	for i, in := range joinedTask.inputs {
+		if in.Frame != nil || in.SourceFile == nil {
+			t.Fatalf("joined input %d unexpected state: frame=%v sourceFile=%v", i, in.Frame != nil, in.SourceFile != nil)
+		}
+	}
+
+	// Concurrent detached materializations share estreeBuilderPool safely and match fresh builds.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 10 {
+				task, matErr := materializePluginTask(t.Context(), plan, gen, SourceSnapshot{}, ObservationPolicy{}, true, false, make(pluginSourceReadSlots, 1))
+				if matErr != nil {
+					t.Errorf("materializePluginTask(detached=true): %v", matErr)
+					return
+				}
+				task.closeTypes()
+				if len(task.inputs) != 2 || task.inputs[0].FrameError != "" || task.inputs[1].FrameError != "" {
+					t.Errorf("unexpected detached task inputs: %+v", task.inputs)
+					return
+				}
+				if !bytes.Equal(task.inputs[0].Frame, wantA) || !bytes.Equal(task.inputs[1].Frame, wantB) {
+					t.Errorf("pooled detached frames diverged from fresh Builder output")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

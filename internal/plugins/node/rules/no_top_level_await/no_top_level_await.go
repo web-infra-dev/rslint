@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/node/nodeutil"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
@@ -21,6 +22,9 @@ var NoTopLevelAwaitRule = rule.Rule{
 	Name:   "node/no-top-level-await",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+			return nil
+		}
 		var opts map[string]any
 		if len(options) > 0 {
 			opts, _ = options[0].(map[string]any)
@@ -48,6 +52,8 @@ var NoTopLevelAwaitRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		report := func(node *ast.Node) {
 			for child, parent := node, node.Parent; parent != nil; child, parent = parent, parent.Parent {
 				// ESTree keeps computed method names and member decorators
@@ -56,8 +62,8 @@ var NoTopLevelAwaitRule = rule.Rule{
 					return
 				}
 			}
-			start := scanner.GetTokenPosOfNode(node, ctx.SourceFile, false)
-			ctx.ReportRange(node.Loc.WithPos(start), rule.RuleMessage{
+			start := scanner.GetTokenPosOfNode(node, ruleCtx.SourceFile, false)
+			ruleCtx.ReportRange(node.Loc.WithPos(start), rule.RuleMessage{
 				Id:          "forbidden",
 				Description: "Top-level `await` is forbidden in published modules.",
 			})

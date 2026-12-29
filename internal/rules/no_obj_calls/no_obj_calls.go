@@ -44,16 +44,18 @@ var nonCallableCandidateNames = [...]string{
 }
 
 // Include declared global objects because a computed property can hide the built-in name.
+// Check source text before Globals.Access so files without any candidate
+// identifier never trigger lazy inline /* global */ directive parsing.
 func sourceMayUseDeclaredNonCallableGlobal(ctx rule.RuleContext) bool {
-	var names [len(nonCallableCandidateNames)]string
-	n := 0
+	if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, nonCallableCandidateNames[:]...) {
+		return false
+	}
 	for _, name := range nonCallableCandidateNames {
-		if ctx.Globals.Access(name).IsDeclared() {
-			names[n] = name
-			n++
+		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
+			return true
 		}
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+	return false
 }
 
 type trackedCall struct {
@@ -207,19 +209,21 @@ var NoObjCallsRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !sourceMayUseDeclaredNonCallableGlobal(ctx) {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		calls := collectCalls(ctx)
 		if len(calls) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				var lastRefName, lastRefGlobal string
 				var lastRefMessage rule.RuleMessage
 				for _, call := range calls {
-					reportCall(ctx, call.node, call.globalName, &lastRefName, &lastRefGlobal, &lastRefMessage)
+					reportCall(ruleCtx, call.node, call.globalName, &lastRefName, &lastRefGlobal, &lastRefMessage)
 				}
 			},
 		}

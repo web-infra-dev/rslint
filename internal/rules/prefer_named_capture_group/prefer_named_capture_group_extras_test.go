@@ -1027,3 +1027,52 @@ func TestPreferNamedCaptureGroupEditDemand(t *testing.T) {
 		t.Fatalf("unexpected suggestions: %#v", suggestions)
 	}
 }
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestPreferNamedCaptureGroupSkipsLazyInlineGlobals(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* header */\nconst re = /abc/;\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	listeners := PreferNamedCaptureGroupRule.Run(rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+	}, nil)
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times without RegExp roots, want 0", loader.calls)
+	}
+	if listeners[ast.KindRegularExpressionLiteral] == nil {
+		t.Fatal("expected RegularExpressionLiteral listener")
+	}
+	if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners without RegExp roots")
+	}
+
+	withRoot := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-root.ts",
+		PathKey:  "/with-root.ts",
+	}, "/* global RegExp: off */\nRegExp('(a)');\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"RegExp": rule.GlobalAccessOff},
+	}
+	offListeners := PreferNamedCaptureGroupRule.Run(rule.RuleContext{
+		SourceFile: withRoot,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
+	}, nil)
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times with RegExp, want 1", offLoader.calls)
+	}
+	if offListeners[ast.KindCallExpression] != nil || offListeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners when inline global disables RegExp")
+	}
+}

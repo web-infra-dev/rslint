@@ -104,9 +104,11 @@ var NoUnescapedEntitiesRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		entities := parseEntities(options)
 		if len(entities) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			// JsxText is the only AST node that represents literal text appearing
 			// as a direct child of a JsxElement/JsxFragment. String literals,
@@ -123,7 +125,7 @@ var NoUnescapedEntitiesRule = rule.Rule{
 				// Intentionally do not skip whitespace-only JsxText: a user may
 				// configure `forbid` to include a whitespace character, which
 				// ESLint would still flag.
-				source := ctx.SourceFile.Text()
+				source := ruleCtx.SourceFile.Text()
 				startPos, endPos := node.Pos(), node.End()
 				if startPos < 0 || endPos > len(source) || startPos >= endPos {
 					return
@@ -142,7 +144,7 @@ var NoUnescapedEntitiesRule = rule.Rule{
 						if !e.hasRune || e.charRune != r {
 							continue
 						}
-						reportEntity(ctx, e, runeStart, runeEnd)
+						reportEntity(ruleCtx, e, runeStart, runeEnd)
 					}
 					i += size
 				}

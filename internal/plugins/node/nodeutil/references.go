@@ -55,12 +55,24 @@ func MayHaveModuleLoader(file *ast.SourceFile) bool {
 }
 
 // MayHaveAnyDeclaredGlobal reports whether any declared global in names could
-// appear in ctx.SourceFile. Undeclared globals are skipped. For small declared
-// root sets it runs a zero-alloc text pre-filter; for larger sets it returns
-// true immediately so callers use Tracker's shared per-file globalNameIndex
+// appear in ctx.SourceFile. Undeclared globals are skipped. For small root sets
+// it runs a zero-alloc text pre-filter before querying ctx.Globals so lazy
+// inline `/* global */` directives are never parsed on non-matching files; for
+// larger sets it falls back to Tracker's shared per-file globalNameIndex
 // instead of linearly scanning the file once per name.
 func MayHaveAnyDeclaredGlobal(ctx rule.RuleContext, names []string) bool {
 	const maxPreFilterNames = 10
+	if len(names) <= maxPreFilterNames {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names...) {
+			return false
+		}
+		for _, name := range names {
+			if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
+				return true
+			}
+		}
+		return false
+	}
 	var active [maxPreFilterNames]string
 	n := 0
 	for _, name := range names {

@@ -104,6 +104,8 @@ var RequireYieldRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		stack := make([]stackFrame, 0, 8)
 
 		enter := func(node *ast.Node) {
@@ -118,8 +120,8 @@ var RequireYieldRule = rule.Rule{
 			top := stack[n-1]
 			stack = stack[:n-1]
 			if isGenerator(top.node) && !top.hasYield && utils.HasNonEmptyFunctionBody(top.node) {
-				ctx.ReportRange(
-					generatorHeadRange(ctx.SourceFile, top.node),
+				ruleCtx.ReportRange(
+					generatorHeadRange(ruleCtx.SourceFile, top.node),
 					missingYieldMessage,
 				)
 			}

@@ -7,12 +7,14 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
@@ -299,5 +301,65 @@ require("node:constants");
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestMayHaveAnyDeclaredGlobalSkipsLazyInlineGlobals(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "/* license header */\nexport const value = 1 + 2;\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	ctx := rule.RuleContext{
+		SourceFile: plain,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+	}
+	if MayHaveAnyDeclaredGlobal(ctx, moduleLoaderGlobalNames) {
+		t.Fatal("MayHaveAnyDeclaredGlobal unexpectedly matched plain file")
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times on non-matching file, want 0", loader.calls)
+	}
+
+	// File containing a candidate identifier must consult lazy globals and respect inline `:off`.
+	withRequire := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-require.ts",
+		PathKey:  "/with-require.ts",
+	}, "/* header */\nrequire('fs');\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"require": rule.GlobalAccessOff},
+	}
+	offCtx := rule.RuleContext{
+		SourceFile: withRequire,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.CommonJSGlobalsInit(), nil, offLoader),
+	}
+	if MayHaveAnyDeclaredGlobal(offCtx, moduleLoaderGlobalNames) {
+		t.Fatal("MayHaveAnyDeclaredGlobal matched when inline global disabled require")
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times on matching file, want 1", offLoader.calls)
+	}
+
+	// Declared candidate returns true.
+	declaredLoader := &countingInlineGlobalsLoader{}
+	declaredCtx := rule.RuleContext{
+		SourceFile: withRequire,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.CommonJSGlobalsInit(), nil, declaredLoader),
+	}
+	if !MayHaveAnyDeclaredGlobal(declaredCtx, moduleLoaderGlobalNames) {
+		t.Fatal("MayHaveAnyDeclaredGlobal missed declared require")
+	}
+	if declaredLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for declared require, want 1", declaredLoader.calls)
 	}
 }

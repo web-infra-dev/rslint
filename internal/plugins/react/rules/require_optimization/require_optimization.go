@@ -432,37 +432,46 @@ func runRequireOptimization(ctx rule.RuleContext, settings *reactutil.ReactSetti
 		}
 	}
 
+	// Track the outermost processed root by span + ancestry instead of
+	// registering exit listeners, preserving the linter's enter-only traversal.
 	var activeRoot *ast.Node
-	exitRoot := func(node *ast.Node) {
-		if activeRoot == node {
-			activeRoot = nil
+	isInsideActiveRoot := func(node *ast.Node) bool {
+		if activeRoot == nil {
+			return false
 		}
+		if node.Pos() >= activeRoot.Pos() && node.End() <= activeRoot.End() {
+			for p := node.Parent; p != nil; p = p.Parent {
+				if p == activeRoot {
+					return true
+				}
+			}
+			return false
+		}
+		activeRoot = nil
+		return false
 	}
 
 	return rule.RuleListeners{
 		ast.KindClassDeclaration: func(node *ast.Node) {
-			if activeRoot != nil {
+			if isInsideActiveRoot(node) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindClassDeclaration): exitRoot,
 		ast.KindClassExpression: func(node *ast.Node) {
-			if activeRoot != nil || !reactutil.ExtendsReactComponent(node, pragma) {
+			if isInsideActiveRoot(node) || !reactutil.ExtendsReactComponent(node, pragma) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindClassExpression): exitRoot,
 		ast.KindObjectLiteralExpression: func(node *ast.Node) {
-			if activeRoot != nil || !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
+			if isInsideActiveRoot(node) || !reactutil.IsCreateReactClassObjectArg(node, pragma, createClass) {
 				return
 			}
 			activeRoot = node
 			runSubtree(node)
 		},
-		rule.ListenerOnExit(ast.KindObjectLiteralExpression): exitRoot,
 	}
 }

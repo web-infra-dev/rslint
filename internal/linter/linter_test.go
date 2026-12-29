@@ -1143,6 +1143,7 @@ func TestListenerRegistryPhaseFlagsAndReset(t *testing.T) {
 	}{
 		{name: "enter", kind: ast.KindIdentifier, wantPattern: false, wantExit: false},
 		{name: "exit", kind: rule.ListenerOnExit(ast.KindIdentifier), wantPattern: false, wantExit: true},
+		{name: "exitEndOfFile", kind: rule.ListenerOnExit(ast.KindEndOfFile), wantPattern: false, wantExit: false},
 		{name: "allowPattern", kind: rule.ListenerOnAllowPattern(ast.KindIdentifier), wantPattern: true, wantExit: false},
 		{name: "allowPatternExit", kind: rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)), wantPattern: true, wantExit: true},
 		{name: "notAllowPattern", kind: rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression), wantPattern: true, wantExit: false},
@@ -1443,6 +1444,123 @@ func TestRunLinter_LazyGlobalsAndExportedInParallel(t *testing.T) {
 		}
 		if observedForeignExported[eName] {
 			t.Errorf("observedForeignExported[%q] = true, want false", eName)
+		}
+	}
+}
+
+func TestRunLinter_EndOfFileExitOrderAcrossTraversalModes(t *testing.T) {
+	files := map[string]string{
+		"code.ts":     "const a = 1; ({ b } = obj);",
+		"empty.ts":    "",
+		"comments.ts": "// only comments\n",
+	}
+	modes := []struct {
+		name           string
+		addIdentExit   bool
+		addPattern     bool
+		addPatternExit bool
+		wantIdentExits bool
+	}{
+		{name: "enter-only-with-eof-exit"},
+		{name: "enter-and-ident-exit", addIdentExit: true, wantIdentExits: true},
+		{name: "pattern-enter-only-with-eof-exit", addPattern: true},
+		{name: "pattern-and-exit", addPattern: true, addPatternExit: true, addIdentExit: true, wantIdentExits: true},
+	}
+
+	program, paths := createTestProgramWithFiles(t, files)
+	programs := wrapTestPrograms(program)
+	for _, fileName := range []string{"code.ts", "empty.ts", "comments.ts"} {
+		for _, mode := range modes {
+			t.Run(fileName+"/"+mode.name, func(t *testing.T) {
+				var events []string
+				var eofEnterNode, eofExitNode *ast.Node
+				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+					Programs:         programs,
+					TargetsByProgram: [][]string{{paths[fileName]}},
+					SingleThreaded:   true,
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{
+							{
+								Name:     "eof-order-first",
+								Severity: rule.SeverityError,
+								Run: func(rule.RuleContext) rule.RuleListeners {
+									listeners := rule.RuleListeners{
+										ast.KindIdentifier: func(node *ast.Node) {
+											events = append(events, "ident:enter:"+node.Text())
+										},
+										ast.KindEndOfFile: func(node *ast.Node) {
+											eofEnterNode = node
+											events = append(events, "eof:enter:1")
+										},
+										rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
+											eofExitNode = node
+											events = append(events, "eof:exit:1")
+										},
+									}
+									if mode.addIdentExit {
+										listeners[rule.ListenerOnExit(ast.KindIdentifier)] = func(node *ast.Node) {
+											events = append(events, "ident:exit:"+node.Text())
+										}
+									}
+									if mode.addPattern {
+										listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(node *ast.Node) {
+											events = append(events, "pattern:enter:"+node.Text())
+										}
+									}
+									if mode.addPatternExit {
+										listeners[rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier))] = func(node *ast.Node) {
+											events = append(events, "pattern:exit:"+node.Text())
+										}
+									}
+									return listeners
+								},
+							},
+							{
+								Name:     "eof-order-second",
+								Severity: rule.SeverityError,
+								Run: func(rule.RuleContext) rule.RuleListeners {
+									return rule.RuleListeners{
+										ast.KindEndOfFile: func(*ast.Node) {
+											events = append(events, "eof:enter:2")
+										},
+										rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+											events = append(events, "eof:exit:2")
+										},
+									}
+								},
+							},
+						}
+					},
+				})
+				if _, err := RunLinter(RunLinterOptions{SingleThreaded: true, LintPlan: plan}); err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths[fileName]))
+				if eofEnterNode != sf.EndOfFileToken || eofExitNode != sf.EndOfFileToken {
+					t.Fatalf("EOF listener nodes = (%p, %p), want EndOfFileToken %p", eofEnterNode, eofExitNode, sf.EndOfFileToken)
+				}
+				if len(events) < 4 {
+					t.Fatalf("events = %v, want at least 4 EOF enter/exit events", events)
+				}
+				eofTail := events[len(events)-4:]
+				wantTail := []string{"eof:enter:1", "eof:enter:2", "eof:exit:1", "eof:exit:2"}
+				if !reflect.DeepEqual(eofTail, wantTail) {
+					t.Fatalf("EOF tail = %v, want %v (all events: %v)", eofTail, wantTail, events)
+				}
+				// Ensure EOF exit listeners never fired more than once.
+				exit1Count, exit2Count := 0, 0
+				for _, ev := range events {
+					if ev == "eof:exit:1" {
+						exit1Count++
+					}
+					if ev == "eof:exit:2" {
+						exit2Count++
+					}
+				}
+				if exit1Count != 1 || exit2Count != 1 {
+					t.Fatalf("EOF exit counts = (%d, %d), want (1, 1); events = %v", exit1Count, exit2Count, events)
+				}
+			})
 		}
 	}
 }

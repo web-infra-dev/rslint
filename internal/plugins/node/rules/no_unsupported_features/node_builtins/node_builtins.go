@@ -396,6 +396,8 @@ var NodeBuiltinsRule = rule.Rule{
 		if compiled.isEmpty() {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		versionRaw := version.Raw()
 
 		type diagnostic struct {
@@ -439,7 +441,7 @@ var NodeBuiltinsRule = rule.Rule{
 		ensureSpecTracker := func() *referencetracker.SpecTracker[builtinSpecValue] {
 			if specTracker == nil {
 				if tracker == nil {
-					tracker = referencetracker.New(ctx)
+					tracker = referencetracker.New(ruleCtx)
 				}
 				specTracker = referencetracker.NewSpecTracker(tracker, onEvent)
 			}
@@ -449,9 +451,9 @@ var NodeBuiltinsRule = rule.Rule{
 		listeners := rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				if !compiled.modules.IsEmpty() {
-					nodeutil.TrackModuleSpecs(ctx, tracker, compiled.modules, onEvent)
+					nodeutil.TrackModuleSpecs(ruleCtx, tracker, compiled.modules, onEvent)
 				}
-				if compiled.globals != nil && nodeutil.MayHaveAnyDeclaredGlobal(ctx, compiled.globalPreFilter) {
+				if compiled.globals != nil && nodeutil.MayHaveAnyDeclaredGlobal(ruleCtx, compiled.globalPreFilter) {
 					ensureSpecTracker().TrackGlobals(compiled.globals)
 				}
 				slices.SortStableFunc(diagnostics, func(a, b diagnostic) int {
@@ -461,12 +463,12 @@ var NodeBuiltinsRule = rule.Rule{
 					return cmp.Compare(a.node.Pos(), b.node.Pos())
 				})
 				for _, diagnostic := range diagnostics {
-					ctx.ReportNode(diagnostic.node, diagnostic.message)
+					ruleCtx.ReportNode(diagnostic.node, diagnostic.message)
 				}
 			},
 		}
-		if compiled.importMeta != nil {
-			listeners[rule.ListenerOnExit(ast.KindMetaProperty)] = func(node *ast.Node) {
+		if compiled.importMeta != nil && ruleCtx.SourceFile.Flags&ast.NodeFlagsPossiblyContainsImportMeta != 0 {
+			listeners[ast.KindMetaProperty] = func(node *ast.Node) {
 				if ast.IsImportMeta(node) {
 					ensureSpecTracker().TrackExpression(node, compiled.importMeta, "import.meta")
 				}

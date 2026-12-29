@@ -48,6 +48,8 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, wrapperObjectTypeNames...) {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		// checkBannedTypes mirrors upstream's local `checkBannedTypes` —
 		// `node` is the inner TypeName identifier. The compiler also uses
 		// TypeReference for heritage entries, which must not receive the fix.
@@ -59,16 +61,16 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 			if _, banned := classNames[typeName]; !banned {
 				return
 			}
-			if !typescriptutil.IsReferenceToGlobalIdentifier(ctx, node) {
+			if !typescriptutil.IsReferenceToGlobalIdentifier(ruleCtx, node) {
 				return
 			}
 			preferred := ecmascript.StringToLowerCase(typeName)
 			msg := buildBannedClassTypeMessage(typeName, preferred)
 			if includeFix {
-				ctx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ctx.SourceFile, node, preferred))
+				ruleCtx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ruleCtx.SourceFile, node, preferred))
 				return
 			}
-			ctx.ReportNode(node, msg)
+			ruleCtx.ReportNode(node, msg)
 		}
 
 		return rule.RuleListeners{

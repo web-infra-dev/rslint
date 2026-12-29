@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
@@ -2658,4 +2660,18 @@ func dispatchRuleListeners(root *ast.Node, listeners rule.RuleListeners) {
 		}
 	}
 	walk(root)
+}
+
+func TestRequireOptimizationHasNoExitListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/comp.tsx",
+		PathKey:  "/comp.tsx",
+	}, "class A extends React.Component { render() { return <div />; } }\n", core.ScriptKindTSX)
+	listeners := RequireOptimizationRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 {
+			t.Fatalf("unexpected exit listener kind %d registered by require-optimization", kind)
+		}
+	}
 }

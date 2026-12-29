@@ -8,6 +8,8 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -2391,4 +2393,56 @@ func lintConstructorPatterns(t testing.TB, program *lintprogram.Program, file st
 		},
 	})
 	return got
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestNoUselessBackreferenceSkipsLazyInlineGlobals(t *testing.T) {
+	withoutRegExp := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regexp.ts",
+		PathKey:  "/no-regexp.ts",
+	}, "/* header */\nconst re = /\\1(a)/;\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	listeners := NoUselessBackreferenceRule.Run(rule.RuleContext{
+		SourceFile: withoutRegExp,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+	}, nil)
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times without RegExp, want 0", loader.calls)
+	}
+	if listeners[ast.KindRegularExpressionLiteral] == nil {
+		t.Fatal("expected RegularExpressionLiteral listener")
+	}
+	if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners without RegExp")
+	}
+
+	withRegExp := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-regexp.ts",
+		PathKey:  "/with-regexp.ts",
+	}, "/* global RegExp: off, globalThis: off */\nRegExp('\\\\1(a)');\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{
+			"RegExp":     rule.GlobalAccessOff,
+			"globalThis": rule.GlobalAccessOff,
+		},
+	}
+	offListeners := NoUselessBackreferenceRule.Run(rule.RuleContext{
+		SourceFile: withRegExp,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader),
+	}, nil)
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times with RegExp, want 1", offLoader.calls)
+	}
+	if offListeners[ast.KindCallExpression] != nil || offListeners[ast.KindNewExpression] != nil {
+		t.Fatal("unexpected call/new listeners when inline globals disable RegExp roots")
+	}
 }

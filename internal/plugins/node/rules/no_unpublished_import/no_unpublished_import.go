@@ -19,11 +19,6 @@ var NoUnpublishedImportRule = rule.Rule{
 	Name:   "node/no-unpublished-import",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		p, fileName := program.FromContext(&ctx), ctx.SourceFile.FileName().AsString()
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
 		if len(modules.Collect(ctx.SourceFile, modules.ESModuleReferences)) == 0 {
 			return nil
 		}
@@ -31,10 +26,17 @@ var NoUnpublishedImportRule = rule.Rule{
 		if publication == nil {
 			return nil
 		}
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		p, fileName := program.FromContext(&ruleCtx), ruleCtx.SourceFile.FileName().AsString()
+		var opts map[string]any
+		if len(options) > 0 {
+			opts, _ = options[0].(map[string]any)
+		}
 		ignoreTypeImport, _ := opts["ignoreTypeImport"].(bool)
 		var resolutionOptions [2]*moduleresolver.Options
 		var unpublished [2]map[string]bool
-		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
+		return nodeutil.VisitImports(ruleCtx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
 			name, resource := nodeutil.ImportModuleName(specifier)
 			if name != "" {
 				if !publication.IsUnpublishedDependency(name) {
@@ -48,7 +50,7 @@ var NoUnpublishedImportRule = rule.Rule{
 				ignored, checked := unpublished[index][resource]
 				if !checked {
 					if resolutionOptions[index] == nil {
-						resolution := nodeutil.ImportResolutionOptions(ctx, typeOnly, opts)
+						resolution := nodeutil.ImportResolutionOptions(ruleCtx, typeOnly, opts)
 						resolutionOptions[index] = &resolution
 						unpublished[index] = map[string]bool{}
 					}
@@ -63,7 +65,7 @@ var NoUnpublishedImportRule = rule.Rule{
 				}
 				name = specifier
 			}
-			ctx.ReportNode(source, rule.RuleMessage{
+			ruleCtx.ReportNode(source, rule.RuleMessage{
 				Id: "notPublished", Description: `"` + name + `" is not published.`,
 				Data: map[string]string{"name": name},
 			})

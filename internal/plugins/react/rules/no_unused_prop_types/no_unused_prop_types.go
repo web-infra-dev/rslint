@@ -1111,7 +1111,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 		typeDecls = append(typeDecls, node)
 	}
 
-	return rule.RuleListeners{
+	listeners := rule.RuleListeners{
 		ast.KindClassDeclaration:     onClass,
 		ast.KindClassExpression:      onClass,
 		ast.KindFunctionDeclaration:  onFunction,
@@ -1122,28 +1122,6 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 		ast.KindSetAccessor:          onMethodOrAccessor,
 		ast.KindTypeAliasDeclaration: onTypeDecl,
 		ast.KindInterfaceDeclaration: onTypeDecl,
-		ast.KindCallExpression: func(node *ast.Node) {
-			call := node.AsCallExpression()
-			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
-				return
-			}
-			if !reactutil.IsCreateClassCall(call, pragma, createClass) {
-				return
-			}
-			arg := unwrap(call.Arguments.Nodes[0])
-			if arg != nil && arg.Kind == ast.KindObjectLiteralExpression {
-				newComponent(arg)
-			}
-		},
-		ast.KindBinaryExpression: func(node *ast.Node) {
-			bin := node.AsBinaryExpression()
-			if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
-				return
-			}
-			if hasPropTypesSegment(bin.Left) {
-				propTypesAssignments = append(propTypesAssignments, node)
-			}
-		},
 		ast.KindEndOfFile: func(*ast.Node) {
 			if len(components) == 0 {
 				return
@@ -1247,6 +1225,43 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 			}
 		},
 	}
+
+	effectiveCreateClass := createClass
+	if effectiveCreateClass == "" {
+		effectiveCreateClass = reactutil.DefaultReactCreateClass
+	}
+	if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, effectiveCreateClass) {
+		listeners[ast.KindCallExpression] = func(node *ast.Node) {
+			call := node.AsCallExpression()
+			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+				return
+			}
+			if !reactutil.IsCreateClassCall(call, pragma, createClass) {
+				return
+			}
+			arg := unwrap(call.Arguments.Nodes[0])
+			if arg != nil && arg.Kind == ast.KindObjectLiteralExpression {
+				newComponent(arg)
+			}
+		}
+	}
+
+	// hasPropTypesSegment only matches PropertyAccessExpression segments named
+	// `propTypes` (never computed element access), so files without that
+	// identifier can skip registering a BinaryExpression listener.
+	if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") {
+		listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
+			bin := node.AsBinaryExpression()
+			if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {
+				return
+			}
+			if hasPropTypesSegment(bin.Left) {
+				propTypesAssignments = append(propTypesAssignments, node)
+			}
+		}
+	}
+
+	return listeners
 }
 
 var NoUnusedPropTypesRule = rule.Rule{

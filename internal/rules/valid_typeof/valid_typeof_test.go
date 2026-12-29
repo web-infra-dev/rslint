@@ -4,7 +4,11 @@ package valid_typeof
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -236,4 +240,66 @@ func TestValidTypeofRule(t *testing.T) {
 			},
 		},
 	)
+}
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestValidTypeofSkipsLazyInlineGlobalsForOtherIdentifiers(t *testing.T) {
+	run := func(code string, loader *countingInlineGlobalsLoader) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/test.ts",
+			PathKey:  "/test.ts",
+		}, code, core.ScriptKindTS)
+		reports := 0
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+		}).WithReporter(ValidTypeofRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			reports++
+		})
+		listeners := ValidTypeofRule.Run(ctx, nil)
+		var visit func(*ast.Node)
+		visit = func(n *ast.Node) {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(func(child *ast.Node) bool { visit(child); return false })
+		}
+		visit(sf.AsNode())
+		return reports
+	}
+
+	otherLoader := &countingInlineGlobalsLoader{}
+	if reports := run("/* header */\ntypeof x === expectedType;\n", otherLoader); reports != 0 {
+		t.Fatalf("reports = %d, want 0", reports)
+	}
+	if otherLoader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times for non-undefined identifier, want 0", otherLoader.calls)
+	}
+
+	shadowedLoader := &countingInlineGlobalsLoader{}
+	if reports := run("function f(undefined: string) { return typeof x === undefined; }\n", shadowedLoader); reports != 0 {
+		t.Fatalf("reports = %d, want 0", reports)
+	}
+	if shadowedLoader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times for shadowed undefined, want 0", shadowedLoader.calls)
+	}
+
+	undefOffLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"undefined": rule.GlobalAccessOff},
+	}
+	if reports := run("/* global undefined: off */\ntypeof x === undefined;\n", undefOffLoader); reports != 0 {
+		t.Fatalf("reports = %d, want 0 when undefined is off", reports)
+	}
+	if undefOffLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for global undefined, want 1", undefOffLoader.calls)
+	}
 }

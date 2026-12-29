@@ -1,6 +1,7 @@
 package minimatch3_test
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
@@ -82,4 +83,31 @@ func TestMakeRe(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMakeReNilZeroAndConcurrent(t *testing.T) {
+	var nilMatcher *minimatch3.RegexpMatcher
+	if nilMatcher.Test("a/b") {
+		t.Fatal("nil RegexpMatcher unexpectedly matched")
+	}
+	var zeroMatcher minimatch3.RegexpMatcher
+	if zeroMatcher.Test("a/b") {
+		t.Fatal("zero RegexpMatcher unexpectedly matched")
+	}
+
+	re := minimatch3.New("src/**/*.ts", minimatch3.Options{}).MakeRe()
+	if re == nil {
+		t.Fatal("MakeRe returned nil for valid glob")
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 50 {
+				if !re.Test("src/a/b.ts") || re.Test("src/b.ts") || re.Test("") {
+					t.Error("concurrent RegexpMatcher.Test returned unexpected result")
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

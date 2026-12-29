@@ -117,7 +117,7 @@ func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 		if phase >= 2 {
 			r.hasPatternListeners = true
 		}
-		if phase&1 != 0 {
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
 			r.hasExitListeners = true
 		}
 		pageIdx := idx >> listenerPageShift
@@ -620,6 +620,13 @@ func runLintRulesInProgramWithAutofix(
 					return false
 				}
 				file.Node.ForEachChild(childVisitor)
+			}
+			// Root-level EndOfFile exit listeners do not set hasExitListeners so
+			// enter-only AST traversal stays on the fast path; dispatch them once
+			// after ForEachChild (matching the exact order of full exit traversal,
+			// since EndOfFileToken is always the final leaf child of SourceFile).
+			if !hasExitListeners && file.EndOfFileToken != nil {
+				registeredListeners.run(rule.ListenerOnExit(ast.KindEndOfFile), file.EndOfFileToken)
 			}
 		}
 		if tracker != nil {

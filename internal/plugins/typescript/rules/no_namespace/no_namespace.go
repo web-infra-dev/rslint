@@ -74,6 +74,8 @@ var NoNamespaceRule = rule.CreateRule(rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindModuleDeclaration: func(node *ast.Node) {
 				moduleDecl := node.AsModuleDeclaration()
@@ -91,16 +93,16 @@ var NoNamespaceRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				if opts.AllowDeclarations && isDeclaredNamespace(node, ctx.SourceFile.IsDeclarationFile) {
+				if opts.AllowDeclarations && isDeclaredNamespace(node, ruleCtx.SourceFile.IsDeclarationFile) {
 					return
 				}
 
 				// ESTree represents `export` as a wrapper, outside the namespace.
-				start := scanner.SkipTrivia(ctx.SourceFile.Text(), node.Pos())
-				if token, ok := utils.TokenAtOrAfter(ctx.SourceFile, start); ok && token.Kind == ast.KindExportKeyword {
-					start = scanner.SkipTrivia(ctx.SourceFile.Text(), token.End)
+				start := scanner.SkipTrivia(ruleCtx.SourceFile.Text(), node.Pos())
+				if token, ok := utils.TokenAtOrAfter(ruleCtx.SourceFile, start); ok && token.Kind == ast.KindExportKeyword {
+					start = scanner.SkipTrivia(ruleCtx.SourceFile.Text(), token.End)
 				}
-				ctx.ReportRange(
+				ruleCtx.ReportRange(
 					node.Loc.WithPos(start),
 					noNamespaceMessage,
 				)

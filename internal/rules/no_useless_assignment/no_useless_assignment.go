@@ -27,31 +27,29 @@ var NoUselessAssignmentRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.Refs == nil {
-			return rule.RuleListeners{}
+			return nil
+		}
+		statements := ctx.SourceFile.Statements
+		if statements == nil || len(statements.Nodes) == 0 {
+			return nil
 		}
 
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		var collector assignments
 		collect := func(node *ast.Node) {
-			collectAssignmentNode(&ctx, node, &collector)
+			collectAssignmentNode(&ruleCtx, node, &collector)
 		}
 
-		listeners := rule.RuleListeners{
+		return rule.RuleListeners{
 			ast.KindVariableDeclaration:    collect,
 			ast.KindBinaryExpression:       collect,
 			ast.KindPrefixUnaryExpression:  collect,
 			ast.KindPostfixUnaryExpression: collect,
+			ast.KindEndOfFile: func(*ast.Node) {
+				reportAssignments(&ruleCtx, &collector)
+			},
 		}
-		statements := ctx.SourceFile.Statements
-		if statements == nil || len(statements.Nodes) == 0 {
-			return listeners
-		}
-		lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-		listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
-			if node == lastTopLevelNode {
-				reportAssignments(&ctx, &collector)
-			}
-		}
-		return listeners
 	},
 }
 

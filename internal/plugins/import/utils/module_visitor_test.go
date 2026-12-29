@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -111,6 +112,51 @@ import "keep";
 	}
 	if want := []string{"keep"}; !reflect.DeepEqual(sources, want) {
 		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+
+	// Shared CompiledIgnore patterns are safe for concurrent VisitModules runs.
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 20 {
+				var seen []string
+				ls := import_utils.VisitModules(func(source modules.Source) {
+					seen = append(seen, source.Specifier().Text())
+				}, import_utils.VisitModulesOptions{
+					ESModule:       true,
+					CompiledIgnore: compiled,
+				})
+				for _, statement := range file.Statements.Nodes {
+					ls[statement.Kind](statement)
+				}
+				if !reflect.DeepEqual(seen, []string{"skip-b", "keep"}) {
+					t.Errorf("concurrent VisitModules sources = %v, want [skip-b keep]", seen)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// A timed-out ignore pattern fails open (treats the import as ignored).
+	timedIgnore := import_utils.CompileModuleIgnorePatterns([]string{`^(?:(a+)+b|a+)$`})
+	if len(timedIgnore) != 1 {
+		t.Fatalf("expected 1 compiled pattern, got %d", len(timedIgnore))
+	}
+	timedIgnore[0].Unwrap().MatchTimeout = time.Nanosecond
+	longFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/timeout.ts", PathKey: "/timeout.ts"},
+		fmt.Sprintf(`import %q;`, strings.Repeat("a", 200)), core.ScriptKindTS)
+	var timedSeen []string
+	timedListeners := import_utils.VisitModules(func(source modules.Source) {
+		timedSeen = append(timedSeen, source.Specifier().Text())
+	}, import_utils.VisitModulesOptions{
+		ESModule:       true,
+		CompiledIgnore: timedIgnore,
+	})
+	for _, statement := range longFile.Statements.Nodes {
+		timedListeners[statement.Kind](statement)
+	}
+	if len(timedSeen) != 0 {
+		t.Fatalf("timed-out ignore pattern failed closed and reported %v", timedSeen)
 	}
 }
 

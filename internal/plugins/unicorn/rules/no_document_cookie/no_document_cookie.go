@@ -9,7 +9,10 @@ import (
 
 const messageID = "no-document-cookie"
 
-var globalObjectNames = [...]string{"globalThis", "window", "self", "global"}
+var (
+	globalObjectNames      = [...]string{"globalThis", "window", "self", "global"}
+	documentCandidateNames = [...]string{"document", "globalThis", "window", "self", "global"}
+)
 
 // NoDocumentCookieRule disallows assigning to document.cookie directly.
 //
@@ -22,13 +25,15 @@ var NoDocumentCookieRule = rule.Rule{
 			return nil
 		}
 
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				tracker := referencetracker.New(ctx)
+				tracker := referencetracker.New(ruleCtx)
 				document := &referencetracker.Trace{Properties: map[string]*referencetracker.Trace{
 					"cookie": {Read: func(node *ast.Node) {
 						if ast.IsAccessExpression(node) && isDirectAssignmentTarget(node) {
-							ctx.ReportNode(node, rule.RuleMessage{
+							ruleCtx.ReportNode(node, rule.RuleMessage{
 								Id:          messageID,
 								Description: "Do not use `document.cookie` directly.",
 							})
@@ -46,19 +51,17 @@ var NoDocumentCookieRule = rule.Rule{
 }
 
 func sourceMayReferenceDocument(ctx rule.RuleContext) bool {
-	var names [len(globalObjectNames) + 1]string
-	n := 0
-	if ctx.Globals.Access("document").IsDeclared() {
-		names[n] = "document"
-		n++
+	// Check source text before Globals.Access so files without any candidate
+	// identifier never trigger lazy inline /* global */ directive parsing.
+	if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, documentCandidateNames[:]...) {
+		return false
 	}
-	for _, name := range globalObjectNames {
-		if ctx.Globals.Access(name).IsDeclared() {
-			names[n] = name
-			n++
+	for _, name := range documentCandidateNames {
+		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
+			return true
 		}
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, names[:n]...)
+	return false
 }
 
 func isDirectAssignmentTarget(node *ast.Node) bool {
