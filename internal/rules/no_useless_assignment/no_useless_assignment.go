@@ -58,8 +58,8 @@ var NoUselessAssignmentRule = rule.Rule{
 type assignments struct {
 	states   core.Arena[assignedSymbol]
 	bySymbol map[*ast.Symbol]*assignedSymbol
+	order    []*assignedSymbol
 	byRoot   collections.OrderedMap[*ast.Node, []*assignedSymbol]
-	blocks   collections.OrderedSet[*ast.Node]
 }
 
 func (c *assignments) add(identifier, root, block *ast.Node, sym *ast.Symbol) {
@@ -70,15 +70,13 @@ func (c *assignments) add(identifier, root, block *ast.Node, sym *ast.Symbol) {
 	if c.bySymbol == nil {
 		c.bySymbol = make(map[*ast.Symbol]*assignedSymbol)
 	}
-	s := c.states.New()
-	s.sym, s.root, s.firstWrite = sym, root, identifier
-	c.bySymbol[sym] = s
 	if block == nil {
 		block = enclosingStatementBlock(identifier)
 	}
-	if block != nil {
-		c.blocks.Add(block)
-	}
+	s := c.states.New()
+	s.sym, s.root, s.block, s.firstWrite = sym, root, block, identifier
+	c.bySymbol[sym] = s
+	c.order = append(c.order, s)
 }
 
 func enclosingStatementBlock(node *ast.Node) *ast.Node {
@@ -98,16 +96,14 @@ func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments
 	if len(collector.bySymbol) == 0 {
 		return
 	}
-	if useFastPath {
-		walker := fastLivenessWalker{bySymbol: collector.bySymbol}
-		for block := range collector.blocks.Values() {
-			walker.run(block)
-		}
-	}
+	// Filter disqualified bindings before running fastLivenessWalker so
+	// exported module bindings and try-only writes never trigger dead walks
+	// (especially full SourceFile walks).
 	isModule := ast.IsExternalModule(ctx.SourceFile)
 	var exportedSymbols map[*ast.Symbol]bool
 	exportedCollected := false
-	for sym, s := range collector.bySymbol {
+	for _, s := range collector.order {
+		sym := s.sym
 		if s.allWritesInTryBlock() || isExportedGlobalBinding(ctx, sym) {
 			delete(collector.bySymbol, sym)
 			continue
@@ -128,6 +124,12 @@ func reportAssignmentsWithFastPath(ctx *rule.RuleContext, collector *assignments
 	}
 	if len(collector.bySymbol) == 0 {
 		return
+	}
+	if useFastPath {
+		runFastLiveness(ctx, collector)
+		if len(collector.bySymbol) == 0 {
+			return
+		}
 	}
 
 	jsx := scopeanalysis.ClassicJSXRuntimeWithReactSettings(*ctx)
@@ -161,13 +163,43 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *ass
 		if decl.Initializer == nil {
 			return
 		}
-		root := cfg.RootOf(node)
+		var root, block *ast.Node
+		if list := node.Parent; list != nil && list.Kind == ast.KindVariableDeclarationList {
+			if stmt := list.Parent; stmt != nil && stmt.Kind == ast.KindVariableStatement {
+				if parent := stmt.Parent; parent != nil {
+					switch parent.Kind {
+					case ast.KindSourceFile:
+						if ast.IsExternalModule(ctx.SourceFile) && ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
+							return
+						}
+						root, block = parent, parent
+					case ast.KindBlock:
+						block = parent
+						if grand := parent.Parent; grand != nil && cfg.IsRoot(grand) {
+							root = grand
+						} else {
+							root = cfg.RootOf(parent)
+						}
+					}
+				}
+			}
+		}
 		if root == nil {
+			root = cfg.RootOf(node)
+			if root == nil {
+				return
+			}
+			block = enclosingStatementBlock(node)
+		}
+		name := decl.Name()
+		if name != nil && name.Kind == ast.KindIdentifier {
+			if sym := node.Symbol(); sym != nil && len(sym.Declarations()) != 0 {
+				collector.add(name, root, block, sym)
+			}
 			return
 		}
 		// Every name in a destructuring declaration shares the same root and block.
-		block := enclosingStatementBlock(node)
-		walkTargetIdentifiers(decl.Name(), nil, func(id *ast.Node) {
+		walkTargetIdentifiers(name, nil, func(id *ast.Node) {
 			if sym := symbolOfTarget(ctx, id); sym != nil && len(sym.Declarations()) != 0 {
 				collector.add(id, root, block, sym)
 			}
@@ -189,21 +221,40 @@ func collectAssignmentNode(ctx *rule.RuleContext, node *ast.Node, collector *ass
 }
 
 func collectExpressionAssignment(ctx *rule.RuleContext, target *ast.Node, collector *assignments) {
-	walkTargetIdentifiers(target, nil, func(identifier *ast.Node) {
-		sym := symbolOfTarget(ctx, identifier)
-		if sym == nil {
+	if target == nil {
+		return
+	}
+	if target.Kind == ast.KindParenthesizedExpression {
+		target = ast.SkipParentheses(target)
+		if target == nil {
 			return
 		}
-		for _, decl := range sym.Declarations() {
-			if name := decl.Name(); name != nil {
-				root := cfg.RootOf(name)
-				if cfg.RunsSynchronouslyIn(identifier, root) {
-					collector.add(identifier, root, nil, sym)
-					return
-				}
+	}
+	switch target.Kind {
+	case ast.KindIdentifier:
+		recordExpressionWrite(ctx, target, collector)
+	case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
+		ast.KindArrayBindingPattern, ast.KindObjectBindingPattern:
+		walkTargetIdentifiers(target, nil, func(identifier *ast.Node) {
+			recordExpressionWrite(ctx, identifier, collector)
+		})
+	}
+}
+
+func recordExpressionWrite(ctx *rule.RuleContext, identifier *ast.Node, collector *assignments) {
+	sym := symbolOfTarget(ctx, identifier)
+	if sym == nil {
+		return
+	}
+	for _, decl := range sym.Declarations() {
+		if name := decl.Name(); name != nil {
+			root := cfg.RootOf(name)
+			if cfg.RunsSynchronouslyIn(identifier, root) {
+				collector.add(identifier, root, nil, sym)
+				return
 			}
 		}
-	})
+	}
 }
 
 // walkTargetIdentifiers uses the compiler's targets for both declarations and
@@ -235,7 +286,8 @@ func walkTargetIdentifiers(node *ast.Node, accept func(*ast.Node) bool, visit fu
 
 // symbolOfTarget resolves the variable an assignment target names. Declaration
 // names carry their symbol directly; every other target is a reference the
-// binder-backed index can resolve.
+// binder-backed index can resolve within this file (cross-file and lib.d.ts
+// globals can never satisfy cfg.RunsSynchronouslyIn).
 func symbolOfTarget(ctx *rule.RuleContext, identifier *ast.Node) *ast.Symbol {
 	parent := identifier.Parent
 	if parent != nil && parent.Name() == identifier {
@@ -244,7 +296,7 @@ func symbolOfTarget(ctx *rule.RuleContext, identifier *ast.Node) *ast.Symbol {
 			return parent.Symbol()
 		}
 	}
-	return ctx.Refs.Resolve(identifier)
+	return ctx.Refs.ResolveInFile(identifier)
 }
 
 func analyzeRoot(
@@ -342,7 +394,7 @@ func collectLocallyExportedSymbols(ctx *rule.RuleContext) map[*ast.Symbol]bool {
 			if local == nil || local.Kind != ast.KindIdentifier {
 				continue
 			}
-			sym := ctx.Refs.Resolve(local)
+			sym := ctx.Refs.ResolveInFile(local)
 			if sym == nil {
 				continue
 			}
