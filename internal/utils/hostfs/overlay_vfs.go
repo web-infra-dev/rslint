@@ -3,6 +3,7 @@ package hostfs
 import (
 	"io/fs"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +26,8 @@ type overlaySnapshotIndex struct {
 	// overlayQueryDirKey / trimOverlayDirKey) to its deduplicated, sorted
 	// direct virtual children. Every ancestor directory of every virtual file
 	// has an entry here, so key presence also answers DirectoryExists in O(1).
-	dirEntries map[string]overlayDirEntries
+	dirEntries     map[string]overlayDirEntries
+	hasPackageJSON bool
 }
 
 type OverlayVFS struct {
@@ -37,6 +39,7 @@ type OverlayVFS struct {
 var (
 	_ vfs.FS                       = (*OverlayVFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*OverlayVFS)(nil)
+	_ overlayManifestFS            = (*OverlayVFS)(nil)
 )
 
 // Snapshot pins the virtual entries for a reader's lifetime and builds an
@@ -311,7 +314,11 @@ func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotI
 		directories []string
 	}
 	builders := make(map[string]*dirBuilder)
+	hasPackageJSON := false
 	for virtualFilePath := range virtualFiles {
+		if !hasPackageJSON && isCaseInsensitivePackageJSONPath(virtualFilePath) {
+			hasPackageJSON = true
+		}
 		canonical := NormalizeAbsoluteDrive(virtualFilePath)
 		idx := strings.LastIndexByte(canonical, '/')
 		if idx < 0 {
@@ -363,7 +370,122 @@ func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotI
 			directories: b.directories,
 		}
 	}
-	return &overlaySnapshotIndex{dirEntries: dirEntries}
+	return &overlaySnapshotIndex{
+		dirEntries:     dirEntries,
+		hasPackageJSON: hasPackageJSON,
+	}
+}
+
+const maxOverlayUnwrapDepth = 32
+
+type overlayManifestFS interface {
+	hasOverlayPackageJSON(depth int) bool
+}
+
+// HasOverlayPackageJSON reports whether fsys or any wrapped filesystem
+// contains an [OverlayVFS] with a virtual package.json entry (matched
+// case-insensitively by basename). This unwraps caching, bundling, BOM,
+// snapshot-forwarding, and base-exposing layers without changing
+// [SourceSnapshotIdentity].
+func HasOverlayPackageJSON(fsys vfs.FS) bool {
+	return hasOverlayPackageJSON(fsys, 0)
+}
+
+func hasOverlayPackageJSON(fsys vfs.FS, depth int) bool {
+	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
+		if checker, ok := fsys.(interface{ HasOverlayPackageJSON() bool }); ok {
+			return checker.HasOverlayPackageJSON()
+		}
+		if checker, ok := fsys.(overlayManifestFS); ok {
+			return checker.hasOverlayPackageJSON(depth)
+		}
+		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
+			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		if baseProvider, ok := fsys.(interface{ BaseFS() vfs.FS }); ok {
+			if next := baseProvider.BaseFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
+				fsys = next
+				continue
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func (f *OverlayVFS) hasDirectOverlayPackageJSON() bool {
+	if f == nil || len(f.VirtualFiles) == 0 {
+		return false
+	}
+	if f.index != nil {
+		return f.index.hasPackageJSON
+	}
+	for virtualPath := range f.VirtualFiles {
+		if isCaseInsensitivePackageJSONPath(virtualPath) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *OverlayVFS) hasOverlayPackageJSON(depth int) bool {
+	if f == nil || depth >= maxOverlayUnwrapDepth {
+		return false
+	}
+	if f.hasDirectOverlayPackageJSON() {
+		return true
+	}
+	return hasOverlayPackageJSON(f.fs, depth+1)
+}
+
+func isCaseInsensitivePackageJSONPath(fileName string) bool {
+	if separator := strings.LastIndexAny(fileName, `/\`); separator >= 0 {
+		fileName = fileName[separator+1:]
+	}
+	const want = "package.json"
+	if len(fileName) != len(want) {
+		return false
+	}
+	for i := range len(want) {
+		c := fileName[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isNilFS(fsys vfs.FS) bool {
+	if fsys == nil {
+		return true
+	}
+	value := reflect.ValueOf(fsys)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+func sameComparableFS(left, right vfs.FS) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	leftVal, rightVal := reflect.ValueOf(left), reflect.ValueOf(right)
+	if leftVal.Type() != rightVal.Type() {
+		return false
+	}
+	if !leftVal.Comparable() || !rightVal.Comparable() {
+		return false
+	}
+	return left == right
 }
 
 // overlayQueryDirKey converts a queried directory path to the exact key stored

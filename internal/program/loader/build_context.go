@@ -46,19 +46,23 @@ type buildContext struct {
 // Sessions sharing disk snapshots also share invalidation. Source reads and
 // compiler hosts retain the generation they acquired before a rotation.
 type requestSources struct {
-	mu    sync.Mutex
-	epoch atomic.Uint64
-	root  *atomic.Pointer[sourceGeneration]
+	mu               sync.Mutex
+	epoch            atomic.Uint64
+	root             *atomic.Pointer[sourceGeneration]
+	writeStarts      atomic.Uint64
+	writeCompletions atomic.Uint64
 }
 
 type sourceGeneration struct {
 	*programSourceFS
-	input       vfs.FS
-	baseSources *hostfs.ParseCache
-	sources     *hostfs.ParseCache
-	read        func(string) (string, bool)
-	probe       *overlayProbe
-	epoch       uint64
+	input               vfs.FS
+	baseSources         *hostfs.ParseCache
+	sources             *hostfs.ParseCache
+	read                func(string) (string, bool)
+	probe               *overlayProbe
+	epoch               uint64
+	overlayManifestOnce sync.Once
+	overlayHasManifest  bool
 }
 
 func newBuildContext(fs vfs.FS) *buildContext {
@@ -228,9 +232,13 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hos
 		fs = overlay
 	}
 	g := &sourceGeneration{
-		input:           input,
-		programSourceFS: &programSourceFS{FS: fs, current: &c.current},
-		probe:           newOverlayProbe(overlay),
+		input: input,
+		programSourceFS: &programSourceFS{
+			FS:      fs,
+			current: &c.current,
+			request: c.request,
+		},
+		probe: newOverlayProbe(overlay),
 	}
 	if parent == nil {
 		g.baseSources = hostfs.NewParseCache()
@@ -265,6 +273,31 @@ func (g *sourceGeneration) fs() vfs.FS {
 	return g.FS
 }
 
+// hasCaseInsensitiveOverlayManifest memoizes whether this immutable generation
+// wraps any *hostfs.OverlayVFS containing a virtual package.json on a
+// case-insensitive filesystem, caching both true and false results once per
+// generation.
+func (g *sourceGeneration) hasCaseInsensitiveOverlayManifest(cs tspath.CaseSensitivity) bool {
+	if g == nil || cs.IsCaseSensitive() {
+		return false
+	}
+	g.overlayManifestOnce.Do(func() {
+		g.overlayHasManifest = hasCaseInsensitiveOverlayManifest(g.fs(), cs)
+	})
+	return g.overlayHasManifest
+}
+
+// tracksWrites reports whether writes through Session.FS() pass through
+// programSourceFS so shared batch resolvers observe write invalidations and
+// evict on overlapping writes.
+func (g *sourceGeneration) tracksWrites() bool {
+	if g.metadata != nil {
+		return true
+	}
+	_, managed := g.FS.(hostfs.SourceView)
+	return managed
+}
+
 func (g *sourceGeneration) compilerFS() vfs.FS {
 	if g.metadata != nil {
 		if parallel := g.metadata.parallelFS.Load(); parallel != nil {
@@ -293,25 +326,86 @@ func (c *buildContext) newCompilerHostWithCache(cwd string) compiler.CompilerHos
 	return hostfs.WithCompilerCaches(host, c.parseCache, sources)
 }
 
-func (c *buildContext) newTransientCompilerHost(cwd string) compiler.CompilerHost {
-	host, sources := c.compilerHost(cwd)
-	return hostfs.WithSourceSnapshots(host, sources)
-}
-
-func (c *buildContext) newCompilerHost(cwd string) compiler.CompilerHost {
-	host, _ := c.compilerHost(cwd)
-	return host
-}
-
 func (c *buildContext) compilerHost(cwd string) (compiler.CompilerHost, *hostfs.ParseCache) {
 	g := c.current.Load()
+	return c.compilerHostForGeneration(g, cwd), g.sources
+}
+
+func (c *buildContext) compilerHostForGeneration(g *sourceGeneration, cwd string) compiler.CompilerHost {
 	view := g.metadata
 	if view == nil {
 		host := compiler.NewCompilerHost(g.fs(), bundled.LibPath(), nil, nil, nil)
-		return hostfs.WithCurrentDirectory(host, cwd), g.sources
+		return hostfs.WithCurrentDirectory(host, cwd)
 	}
 	host := compiler.NewCompilerHost(g.compilerFS(), bundled.LibPath(), &view.extended, nil, nil)
-	return &programBuildCompilerHost{CompilerHost: hostfs.WithCurrentDirectory(host, cwd), view: view}, g.sources
+	return &programBuildCompilerHost{CompilerHost: hostfs.WithCurrentDirectory(host, cwd), view: view}
+}
+
+type batchResolverVersion struct {
+	epoch            uint64
+	writeStarts      uint64
+	writeCompletions uint64
+	writeEpoch       uint64
+	metaEpoch        uint64
+	baseMetaEpoch    uint64
+}
+
+func (v batchResolverVersion) writeInFlight() bool {
+	return v.writeStarts != v.writeCompletions
+}
+
+func (v batchResolverVersion) olderThan(other batchResolverVersion) bool {
+	if v.epoch != other.epoch {
+		return v.epoch < other.epoch
+	}
+	return v.writeStarts < other.writeStarts ||
+		v.writeCompletions < other.writeCompletions ||
+		v.writeEpoch < other.writeEpoch ||
+		v.metaEpoch < other.metaEpoch ||
+		v.baseMetaEpoch < other.baseMetaEpoch
+}
+
+func (v batchResolverVersion) mergeMax(other batchResolverVersion) batchResolverVersion {
+	if other.epoch > v.epoch {
+		return other
+	}
+	if other.epoch < v.epoch {
+		return v
+	}
+	return batchResolverVersion{
+		epoch:            v.epoch,
+		writeStarts:      max(v.writeStarts, other.writeStarts),
+		writeCompletions: max(v.writeCompletions, other.writeCompletions),
+		writeEpoch:       max(v.writeEpoch, other.writeEpoch),
+		metaEpoch:        max(v.metaEpoch, other.metaEpoch),
+		baseMetaEpoch:    max(v.baseMetaEpoch, other.baseMetaEpoch),
+	}
+}
+
+func (g *sourceGeneration) resolverVersion() batchResolverVersion {
+	var writeCompletions uint64
+	if g.request != nil {
+		// Read writeCompletions before epoch counters and writeStarts so
+		// writeCompletions == writeStarts == N guarantees all N writes have
+		// finished afterWrite(false) and write N+1 has not entered
+		// beginWrite() yet.
+		writeCompletions = g.request.writeCompletions.Load()
+	}
+	v := batchResolverVersion{
+		epoch:            g.epoch,
+		writeCompletions: writeCompletions,
+		writeEpoch:       g.writeInvalidations.Load(),
+	}
+	if g.metadata != nil {
+		v.metaEpoch = g.metadata.metadataInvalidations.Load()
+		if g.metadata.baseState != nil {
+			v.baseMetaEpoch = g.metadata.baseState.metadataInvalidations.Load()
+		}
+	}
+	if g.request != nil {
+		v.writeStarts = g.request.writeStarts.Load()
+	}
+	return v
 }
 
 // createProjectProgram creates a tsconfig-backed Program and preserves the
@@ -809,6 +903,7 @@ type programMetadataState struct {
 	configPaths              sync.Map // exact fileName -> struct{}
 	generation               atomic.Pointer[programMetadataGeneration]
 	extendedConfigGeneration atomic.Pointer[programExtendedConfigGeneration]
+	metadataInvalidations    atomic.Uint64
 }
 
 type programMetadataGeneration struct {
@@ -1080,9 +1175,24 @@ func (f *programMetadataState) readAndPublish(
 // compiler metadata caching is disabled. It holds no source text.
 type programSourceFS struct {
 	vfs.FS
-	current  *atomic.Pointer[sourceGeneration]
-	root     *atomic.Pointer[sourceGeneration] // original Session, for derived overlay views
-	metadata *programMetadataFS
+	current            *atomic.Pointer[sourceGeneration]
+	root               *atomic.Pointer[sourceGeneration] // original Session, for derived overlay views
+	request            *requestSources
+	metadata           *programMetadataFS
+	writeInvalidations atomic.Uint64
+}
+
+func (f *programSourceFS) beginWrite() {
+	if f.request != nil {
+		f.request.writeStarts.Add(1)
+	}
+}
+
+func (f *programSourceFS) endWrite(timestampsOnly bool) {
+	f.afterWrite(timestampsOnly)
+	if !timestampsOnly && f.request != nil {
+		f.request.writeCompletions.Add(1)
+	}
 }
 
 // An overlay may have been created on top of Session.FS(). Retire that
@@ -1094,12 +1204,18 @@ func (f *programSourceFS) NextSourceFS() vfs.FS {
 func (f *programSourceFS) InvalidateSourceFS(timestampsOnly bool) {
 	hostfs.InvalidateSourceFS(f.FS, timestampsOnly)
 	f.metadata.invalidate(timestampsOnly)
+	if !timestampsOnly {
+		f.writeInvalidations.Add(1)
+	}
 }
 
 // A published Program can outlive its own generation and the base Session
 // from which its overlay was derived. Notify both active readers of writes.
 func (f *programSourceFS) afterWrite(timestampsOnly bool) {
 	f.metadata.invalidate(timestampsOnly)
+	if !timestampsOnly {
+		f.writeInvalidations.Add(1)
+	}
 	if active := f.current.Load(); active.programSourceFS != f {
 		active.InvalidateSourceFS(timestampsOnly)
 	}
@@ -1131,26 +1247,31 @@ func (f *programMetadataFS) invalidate(timestampsOnly bool) {
 		f.probe.touchedPaths.Clear()
 		f.baseState.generation.Store(&programMetadataGeneration{})
 		f.baseState.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+		f.baseState.metadataInvalidations.Add(1)
 	}
 	f.generation.Store(&programMetadataGeneration{})
 	if parallel := f.parallelFS.Load(); parallel != nil {
 		parallel.invalidate()
 	}
 	f.extendedConfigGeneration.Store(&programExtendedConfigGeneration{})
+	f.metadataInvalidations.Add(1)
 }
 
 func (f *programSourceFS) WriteFile(path tspath.RootedFilePath, data string) error {
-	defer f.afterWrite(false)
+	f.beginWrite()
+	defer f.endWrite(false)
 	return f.FS.WriteFile(path, data)
 }
 
 func (f *programSourceFS) AppendFile(path tspath.RootedFilePath, data string) error {
-	defer f.afterWrite(false)
+	f.beginWrite()
+	defer f.endWrite(false)
 	return f.FS.AppendFile(path, data)
 }
 
 func (f *programSourceFS) Remove(path tspath.RootedPath) error {
-	defer f.afterWrite(false)
+	f.beginWrite()
+	defer f.endWrite(false)
 	return f.FS.Remove(path)
 }
 

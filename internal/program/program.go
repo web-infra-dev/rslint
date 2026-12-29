@@ -1172,6 +1172,11 @@ func (s *parsedBackend) nearestPackageJSONDirectory(directory string) string {
 	if !ok {
 		return ""
 	}
+	if s.sharedResolver {
+		// Detach from any caller AST's SourceFile.Text() before caching
+		// package directory keys inside a shared resolver's packageJsonInfoCache.
+		dir = tspath.RootedDirectoryPathFromNormalized(strings.Clone(dir.AsString()))
+	}
 	scope := s.resolver.GetPackageScopeForPath(dir)
 	if scope.Exists() {
 		return scope.PackageDirectory.AsDirectoryPath().AsString()
@@ -1206,17 +1211,31 @@ func (s *parsedBackend) resolvedModule(file ast.HasFileName, name string, mode c
 	if file == nil {
 		return nil
 	}
-	return s.resolvedModules[file.PathKey()][module.ModeAwareCacheKey{Name: name, Mode: mode}]
+	sf := s.sourcesByPath[file.PathKey()]
+	if sf == nil {
+		return nil
+	}
+	return s.resolvedModulesForFile(sf)[module.ModeAwareCacheKey{Name: name, Mode: mode}]
 }
 func (s *parsedBackend) resolveModuleName(name string, containingFile string, mode core.ResolutionMode, redirect module.ResolvedProjectReference) *module.ResolvedModule {
 	file, ok := tryToRootedFilePath(containingFile, s.currentDirectory)
 	if !ok {
 		return nil
 	}
-	if s.universe != nil {
+	if recorded := s.ensureRecordedModuleResolutions(); len(recorded) > 0 {
+		if resolved, ok := recorded[recordedModuleResolutionKey{
+			containingDirectory: file.Directory(),
+			moduleName:          name,
+			resolutionMode:      mode,
+			redirectConfigName:  redirectConfigName(redirect),
+		}]; ok {
+			return resolved
+		}
+	}
+	if s.sharedResolver {
 		// Detach both specifier and containing file strings from any caller
-		// AST's SourceFile.Text() before caching inside the shared
-		// RootUniverse resolver.
+		// AST's SourceFile.Text() before caching inside a shared resolver
+		// (RootUniverse or SharedResolver).
 		name = strings.Clone(name)
 		file = tspath.RootedFilePathFromNormalized(strings.Clone(file.AsString()))
 	}
@@ -1352,13 +1371,22 @@ func (s *parsedBackend) contentMapperResolution(redirect module.ResolvedProjectR
 	return s.contentMappers
 }
 func (s *parsedBackend) packageNamesBySourceFile(getSourceFile func(string) *ast.SourceFile) map[tspath.PathKey][]string {
-	return packageNamesFromResolutions(getSourceFile, s.resolvedModules, nil, nil, nil)
+	var all map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule]
+	for _, file := range s.files {
+		if modules := s.resolvedModulesForFile(file); len(modules) > 0 {
+			if all == nil {
+				all = make(map[tspath.PathKey]module.ModeAwareCache[*module.ResolvedModule], len(s.files))
+			}
+			all[file.PathKey()] = modules
+		}
+	}
+	return packageNamesFromResolutions(getSourceFile, all, nil, nil, nil)
 }
 func (s *parsedBackend) packageNames(getSourceFile func(string) *ast.SourceFile) (map[tspath.PathKey][]string, []PackageNameEntry) {
 	return s.packageNamesBySourceFile(getSourceFile), s.sourceFilePackageNames()
 }
 func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
-	if len(s.resolvedModules) == 0 {
+	if len(s.files) == 0 {
 		return nil
 	}
 	cs := tspath.CaseInsensitive
@@ -1366,15 +1394,22 @@ func (s *parsedBackend) sourceFilePackageNames() []PackageNameEntry {
 		cs = s.fs.CaseSensitivity()
 	}
 	var entries []PackageNameEntry
-	seen := make(map[tspath.PathKey]bool)
+	var seen map[tspath.PathKey]bool
 	for _, file := range s.files {
-		for _, imp := range file.Imports() {
+		imports := file.Imports()
+		if len(imports) == 0 {
+			continue
+		}
+		for _, imp := range imports {
 			mode := s.modeForUsageLocation(file, imp)
 			res := s.resolvedModule(file, imp.Text(), mode)
 			if res == nil || !res.IsResolved() || res.PackageId.Name == "" {
 				continue
 			}
 			path := cs.PathKey(res.ResolvedFileName.AsPath())
+			if seen == nil {
+				seen = make(map[tspath.PathKey]bool)
+			}
 			if !seen[path] {
 				seen[path] = true
 				entries = append(entries, PackageNameEntry{

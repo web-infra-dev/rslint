@@ -917,3 +917,164 @@ func TestVFSGetAccessibleEntriesWithCompleteness(t *testing.T) {
 		}
 	})
 }
+
+type baseOnlyFS struct {
+	vfs.FS
+	base vfs.FS
+}
+
+func (f *baseOnlyFS) BaseFS() vfs.FS { return f.base }
+
+type snapshotProviderFS struct {
+	vfs.FS
+	inner vfs.FS
+}
+
+func (f *snapshotProviderFS) SourceSnapshotFS() vfs.FS { return f.inner }
+
+type customManifestCheckFS struct {
+	vfs.FS
+	inner vfs.FS
+}
+
+func (f *customManifestCheckFS) HasOverlayPackageJSON() bool {
+	return HasOverlayPackageJSON(f.inner)
+}
+
+type selfReturningSnapshotFS struct {
+	vfs.FS
+}
+
+func (f *selfReturningSnapshotFS) SourceSnapshotFS() vfs.FS { return f }
+
+type selfReturningBaseFS struct {
+	vfs.FS
+}
+
+func (f *selfReturningBaseFS) BaseFS() vfs.FS { return f }
+
+type nonComparableSelfBaseFS struct {
+	vfs.FS
+	tags []string
+}
+
+func (f nonComparableSelfBaseFS) BaseFS() vfs.FS { return f }
+
+type embeddedOverlayWithoutSnapshotFS struct {
+	*OverlayVFS
+}
+
+func TestHasOverlayPackageJSON(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil and plain filesystems", func(t *testing.T) {
+		t.Parallel()
+		var (
+			nilOverlay *OverlayVFS
+			nilCached  *cachedBOMSourceFS
+			nilBundled *bundledBOMSourceFS
+			nilBOM     *bomTrackingDiskFS
+		)
+		for _, candidate := range []vfs.FS{
+			nil,
+			nilOverlay,
+			nilCached,
+			nilBundled,
+			nilBOM,
+			osvfs.FS(),
+			NewCachedDiskFS(),
+			&embeddedOverlayWithoutSnapshotFS{},
+		} {
+			if HasOverlayPackageJSON(candidate) {
+				t.Fatalf("HasOverlayPackageJSON(%T) = true, want false", candidate)
+			}
+		}
+	})
+
+	t.Run("matches package.json case-insensitively across wrappers", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name  string
+			files map[string]string
+			want  bool
+		}{
+			{name: "empty", files: map[string]string{}, want: false},
+			{name: "source_only", files: map[string]string{"/repo/src/a.ts": "export {};"}, want: false},
+			{name: "prefix_mismatch", files: map[string]string{"/repo/my-package.json": "{}"}, want: false},
+			{name: "directory_named_package_json", files: map[string]string{"/repo/package.json/index.ts": "export {};"}, want: false},
+			{name: "lowercase", files: map[string]string{"/repo/src/pkg/package.json": "{}"}, want: true},
+			{name: "mixed_case", files: map[string]string{"/repo/src/Pkg/Package.JSON": "{}"}, want: true},
+			{name: "windows_separator", files: map[string]string{`C:\repo\Pkg\PACKAGE.JSON`: "{}"}, want: true},
+			{name: "bare_name", files: map[string]string{"package.json": "{}"}, want: true},
+		}
+
+		for _, tc := range cases {
+			for _, indexed := range []bool{false, true} {
+				overlay := NewTypedOverlayVFS(osvfs.FS(), tc.files)
+				if indexed {
+					overlay = overlay.Snapshot()
+				}
+				candidates := []struct {
+					label string
+					fs    vfs.FS
+				}{
+					{"overlay", overlay},
+					{"cached", CachedFS(overlay)},
+					{"bundled", BundledFS(overlay)},
+					{"bundled_cached", BundledFS(CachedFS(overlay))},
+					{"bom_tracking", newBOMTrackingDiskFS(overlay, nil)},
+					{"embedded_overlay", &embeddedOverlayWithoutSnapshotFS{OverlayVFS: overlay}},
+					{"snapshot_provider", &snapshotProviderFS{FS: osvfs.FS(), inner: CachedFS(overlay)}},
+					{"base_provider", &baseOnlyFS{FS: osvfs.FS(), base: BundledFS(overlay)}},
+					{"custom_checker", &customManifestCheckFS{FS: osvfs.FS(), inner: BundledFS(CachedFS(overlay))}},
+				}
+				for _, candidate := range candidates {
+					if got := HasOverlayPackageJSON(candidate.fs); got != tc.want {
+						t.Fatalf("%s indexed=%v %s: HasOverlayPackageJSON = %v, want %v", tc.name, indexed, candidate.label, got, tc.want)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("nested overlay recurses into base and keeps SourceSnapshotIdentity separate", func(t *testing.T) {
+		t.Parallel()
+		inner := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/src/Pkg/package.json": `{"name":"upper"}`,
+		})
+		cachedInner := CachedFS(inner)
+		bundledInner := BundledFS(inner)
+		if SourceSnapshotIdentity(cachedInner) == inner {
+			t.Fatal("CachedFS must not expose underlying OverlayVFS through SourceSnapshotIdentity")
+		}
+		if SourceSnapshotIdentity(bundledInner) == inner {
+			t.Fatal("BundledFS must not expose underlying OverlayVFS through SourceSnapshotIdentity")
+		}
+		outer := NewTypedOverlayVFS(BundledFS(CachedFS(inner)), map[string]string{
+			"/repo/src/a.ts": "export {};",
+		})
+		for _, candidate := range []vfs.FS{outer, outer.Snapshot(), BundledFS(CachedFS(outer.Snapshot()))} {
+			if !HasOverlayPackageJSON(candidate) {
+				t.Fatalf("nested HasOverlayPackageJSON(%T) = false, want true", candidate)
+			}
+		}
+	})
+
+	t.Run("guards self-returning and cyclic wrappers without panicking", func(t *testing.T) {
+		t.Parallel()
+		cycleA := &baseOnlyFS{FS: osvfs.FS()}
+		cycleB := &baseOnlyFS{FS: osvfs.FS(), base: cycleA}
+		cycleA.base = cycleB
+
+		for _, candidate := range []vfs.FS{
+			&selfReturningSnapshotFS{FS: osvfs.FS()},
+			&selfReturningBaseFS{FS: osvfs.FS()},
+			nonComparableSelfBaseFS{FS: osvfs.FS(), tags: []string{"non-comparable"}},
+			cycleA,
+		} {
+			if HasOverlayPackageJSON(candidate) {
+				t.Fatalf("cyclic/self-returning HasOverlayPackageJSON(%T) = true, want false", candidate)
+			}
+		}
+	})
+}
