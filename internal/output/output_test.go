@@ -1932,3 +1932,99 @@ func BenchmarkRenderPreallocatedWriter(b *testing.B) {
 		}
 	}
 }
+
+func TestDefaultFormatterTrimSpaceASCIIAndUnicodeParity(t *testing.T) {
+	samples := []string{
+		"",
+		" ",
+		"\t\n\v\f\r ",
+		"   const x = 1;   \r\n",
+		"\t\v\fhello\f\v\t",
+		"\u0085\u00a0\u1680\u2000\u200a\u2028\u2029\u202f\u205f\u3000",
+		"\u00a0 \t\u3000const y = '中';\u2003 \u00a0\n",
+		" \xff leading invalid \x80 ",
+		"\xff",
+		"\xc2\xa0alpha\xe3\x80\x80",
+	}
+	for b := range 128 {
+		samples = append(samples, string([]byte{byte(b), 'x', byte(b)}))
+	}
+	for _, s := range samples {
+		wantLeft := strings.TrimLeftFunc(s, unicode.IsSpace)
+		if gotLeft := trimLeftSpace(s); gotLeft != wantLeft {
+			t.Fatalf("trimLeftSpace(%q) = %q, want %q", s, gotLeft, wantLeft)
+		}
+		wantRight := strings.TrimRightFunc(s, unicode.IsSpace)
+		if gotRight := trimRightSpace(s); gotRight != wantRight {
+			t.Fatalf("trimRightSpace(%q) = %q, want %q", s, gotRight, wantRight)
+		}
+	}
+
+	// Render default format frames with both ASCII and Unicode whitespace
+	// indentation (including multi-line diagnostics) to ensure code-frame parity.
+	for _, tc := range []struct {
+		name      string
+		text      string
+		startOff  int
+		endOff    int
+		startLine int
+		startCol  int
+		endLine   int
+		endCol    int
+		lineMap   []int
+		wantLine  string
+	}{
+		{
+			name:      "ascii indented multiline",
+			text:      "    const a = 1;\n      const b = 2;\n    const c = 3;\n",
+			startOff:  4,
+			endOff:    34,
+			startLine: 0,
+			startCol:  4,
+			endLine:   1,
+			endCol:    17,
+			lineMap:   []int{0, 17, 36, 53},
+			wantLine:  "  const b = 2;",
+		},
+		{
+			name:      "unicode nbsp and ideographic indentation",
+			text:      "\u00a0\u3000const a = 1;\n\u00a0\u3000  const b = 2;\n",
+			startOff:  len("\u00a0\u3000"),
+			endOff:    len("\u00a0\u3000const a = 1;\n\u00a0\u3000  const b"),
+			startLine: 0,
+			startCol:  2,
+			endLine:   1,
+			endCol:    11,
+			lineMap:   []int{0, len("\u00a0\u3000const a = 1;\n"), len("\u00a0\u3000const a = 1;\n\u00a0\u3000  const b = 2;\n")},
+			wantLine:  "  const b = 2;",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, err := NewDiagnosticSource(tc.text, tc.lineMap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := newTestReport([]Diagnostic{{
+				FilePath: "/repo/sample.ts",
+				RuleName: "test-rule",
+				Message:  "check indent",
+				Range:    TextRange{Start: tc.startOff, End: tc.endOff},
+				Start:    Position{Line: tc.startLine, Column: tc.startCol},
+				End:      Position{Line: tc.endLine, Column: tc.endCol},
+				Source:   source,
+				Severity: SeverityError,
+			}}, Summary{Files: 1, Rules: 1, Threads: 1})
+			var buf bytes.Buffer
+			if err := Render(&buf, report, Options{
+				Format:           FormatDefault,
+				CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+				CaseSensitivity:  tspath.CaseSensitive,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(buf.String(), tc.wantLine) {
+				t.Fatalf("rendered frame missing %q:\n%s", tc.wantLine, buf.String())
+			}
+		})
+	}
+}

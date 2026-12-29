@@ -172,6 +172,20 @@ func (index *OwnerIndex) Resolve(identity rslintconfig.PathIdentity) (string, bo
 	return directory, found
 }
 
+// ResolveDirectory resolves the nearest owner for non-symlink files inside
+// (lexicalDir, canonicalParent). Leaf symlinks whose canonical directory
+// diverges from canonicalParent fall back to Resolve.
+func (index *OwnerIndex) ResolveDirectory(lexicalDir string, canonicalParent string) (string, bool) {
+	if index == nil || index.index == nil {
+		return "", false
+	}
+	directory, found := index.index.nearestConfigForDirectory(lexicalDir, canonicalParent)
+	if found && index.ownersByEntry != nil {
+		return index.ownersByEntry[directory], true
+	}
+	return directory, found
+}
+
 // ChildOwnerDirectories returns direct lexical handoff boundaries below owner.
 func (index *OwnerIndex) ChildOwnerDirectories(owner string) []string {
 	if index == nil || index.index == nil {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type defaultFormatter struct {
@@ -359,7 +360,7 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 	indentSize := math.MaxInt
 	for line := codeboxStartLine; line <= codeboxEndLine && indentSize != 0; line++ {
 		raw := sourceLineText(text, lineMap, line)
-		if content := strings.TrimLeftFunc(raw, unicode.IsSpace); content != "" {
+		if content := trimLeftSpace(raw); content != "" {
 			indentSize = min(indentSize, len(raw)-len(content))
 		}
 	}
@@ -397,21 +398,27 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 		_, _ = w.WriteString(f.lineRight)
 		_, _ = w.WriteString("  ")
 
-		if content := strings.TrimRightFunc(sourceLineText(text, lineMap, line), unicode.IsSpace); content != "" {
+		if content := trimRightSpace(sourceLineText(text, lineMap, line)); content != "" {
 			// Cut only at a decoded character boundary. An invalid byte occupies
 			// one position, just as it does when scanning the indentation.
 			lineStart := int(lineMap[line])
 			lineTextStart := lineStart
-			for offset := range content {
-				if offset > indentSize {
-					break
+			if indentSize > 0 {
+				if indentSize < len(content) && content[indentSize] < utf8.RuneSelf {
+					lineTextStart = lineStart + indentSize
+				} else {
+					for offset := range content {
+						if offset > indentSize {
+							break
+						}
+						lineTextStart = lineStart + offset
+					}
 				}
-				lineTextStart = lineStart + offset
 			}
 			lineTextEnd := lineStart + len(content)
 			underlineStart := max(lineTextStart, diagnosticStart)
 			if diagnosticStartLine < line {
-				underlineStart = lineTextEnd - len(strings.TrimLeftFunc(content, unicode.IsSpace))
+				underlineStart = lineTextEnd - len(trimLeftSpace(content))
 			}
 			underlineEnd := min(lineTextEnd, diagnosticEnd)
 			if underlineStart < underlineEnd {
@@ -429,6 +436,50 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 	_, _ = w.WriteString(f.frameBottom)
 	_, _ = w.WriteString("\n\n")
 	return nil
+}
+
+// trimLeftSpace matches strings.TrimLeftFunc(s, unicode.IsSpace) with an inline
+// ASCII fast path for code-frame rendering.
+func trimLeftSpace(s string) string {
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b == ' ' || (b >= '\t' && b <= '\r') {
+				i++
+				continue
+			}
+			return s[i:]
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			return s[i:]
+		}
+		i += size
+	}
+	return ""
+}
+
+// trimRightSpace matches strings.TrimRightFunc(s, unicode.IsSpace) with an
+// inline ASCII fast path for code-frame rendering.
+func trimRightSpace(s string) string {
+	end := len(s)
+	for end > 0 {
+		b := s[end-1]
+		if b < utf8.RuneSelf {
+			if b == ' ' || (b >= '\t' && b <= '\r') {
+				end--
+				continue
+			}
+			return s[:end]
+		}
+		r, size := utf8.DecodeLastRuneInString(s[:end])
+		if !unicode.IsSpace(r) {
+			return s[:end]
+		}
+		end -= size
+	}
+	return ""
 }
 
 func sourceLineText(text string, lineMap []int32, line int) string {

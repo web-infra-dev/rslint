@@ -316,6 +316,63 @@ func (policy *GitPolicy) IgnoresFile(file PathIdentity) bool {
 	return policy.ignored(GitPath(file))
 }
 
+func isCleanGitDirectory(directory string) bool {
+	if directory == "" || strings.IndexByte(directory, '\\') >= 0 || strings.IndexByte(directory, '/') < 0 {
+		return false
+	}
+	check := directory
+	if strings.HasPrefix(check, "//") {
+		check = check[1:]
+	}
+	if strings.Contains(check, "//") ||
+		strings.Contains(directory, "/./") ||
+		strings.Contains(directory, "/../") ||
+		strings.HasPrefix(directory, "./") ||
+		strings.HasPrefix(directory, "../") ||
+		strings.HasSuffix(directory, "/.") ||
+		strings.HasSuffix(directory, "/..") ||
+		directory == "." || directory == ".." {
+		return false
+	}
+	if len(directory) > 1 && strings.HasSuffix(directory, "/") {
+		return len(directory) == tspath.GetRootLength(directory)
+	}
+	return true
+}
+
+func (policy *GitPolicy) directoryPlanForWalk(directory string) *gitDirectoryPlan {
+	if policy == nil || !isCleanGitDirectory(directory) {
+		return nil
+	}
+	return policy.directoryPlan(directory)
+}
+
+func (policy *GitPolicy) ignoredWithDirectoryPlan(physicalPath string, cachedDir string, cachedPlan *gitDirectoryPlan) bool {
+	if policy == nil {
+		return false
+	}
+	if cachedPlan != nil {
+		var baseName string
+		matched := false
+		if strings.HasSuffix(cachedDir, "/") {
+			if strings.HasPrefix(physicalPath, cachedDir) {
+				baseName = physicalPath[len(cachedDir):]
+				matched = true
+			}
+		} else if len(physicalPath) > len(cachedDir)+1 &&
+			physicalPath[len(cachedDir)] == '/' &&
+			strings.HasPrefix(physicalPath, cachedDir) {
+			baseName = physicalPath[len(cachedDir)+1:]
+			matched = true
+		}
+		if matched && baseName != "" && baseName != "." && baseName != ".." &&
+			strings.IndexByte(baseName, '/') < 0 && strings.IndexByte(baseName, '\\') < 0 {
+			return policy.ignoredWithPlan(physicalPath, baseName, cachedPlan)
+		}
+	}
+	return policy.ignored(physicalPath)
+}
+
 func (policy *GitPolicy) ignored(physicalPath string) bool {
 	if policy == nil {
 		return false
@@ -324,7 +381,10 @@ func (policy *GitPolicy) ignored(physicalPath string) bool {
 	if !ok {
 		return policy.ignoredUncached(physicalPath)
 	}
-	plan := policy.directoryPlan(directory)
+	return policy.ignoredWithPlan(physicalPath, baseName, policy.directoryPlan(directory))
+}
+
+func (policy *GitPolicy) ignoredWithPlan(physicalPath string, baseName string, plan *gitDirectoryPlan) bool {
 	if plan.fallback {
 		return policy.ignoredUncached(physicalPath)
 	}

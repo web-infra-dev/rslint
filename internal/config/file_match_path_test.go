@@ -930,7 +930,7 @@ func TestFileConfigResolverTargetMatchCompatibility(t *testing.T) {
 				if reused != test.reuse {
 					t.Fatalf("%s: reuse = %v, want %v", path, reused, test.reuse)
 				}
-				if reused && decision != resolver.targetResolver.resolveTarget(identity) {
+				if reused && decision != resolver.getTargetResolver().resolveTarget(identity) {
 					t.Fatalf("%s: reused decision differs from full matching", path)
 				}
 				assertTargetMatchResolution(t, resolver, identity, &match)
@@ -942,7 +942,7 @@ func TestFileConfigResolverTargetMatchCompatibility(t *testing.T) {
 func assertTargetMatchResolution(t testing.TB, resolver *FileConfigResolver, identity PathIdentity, match *TargetMatch) {
 	t.Helper()
 	got := resolver.ResolveTargetWithMatch(identity, match)
-	fresh := newFileConfigResolver(resolver.config, resolver.configDirectory, resolver.catalog, resolver.targetResolver)
+	fresh := newFileConfigResolver(resolver.config, resolver.configDirectory, resolver.catalog, resolver.getTargetResolver())
 	want := fresh.ResolveTarget(identity)
 	if got.GloballyIgnored != want.GloballyIgnored || !reflect.DeepEqual(got.MergedConfig, want.MergedConfig) ||
 		!reflect.DeepEqual(configuredRuleViews(got.EnabledRules), configuredRuleViews(want.EnabledRules)) {
@@ -1025,7 +1025,7 @@ func TestFileConfigResolverTargetMatchOverlayBitsets(t *testing.T) {
 					identity := PathIdentity{Path: path, CanonicalPath: path, CanonicalParentPath: path[:strings.LastIndex(path, "/")]}
 					match := matcher.MatchFile(identity)
 					decision, reused := resolver.reuseTargetMatch(identity, &match)
-					if !reused || decision != resolver.targetResolver.resolveTarget(identity) {
+					if !reused || decision != resolver.getTargetResolver().resolveTarget(identity) {
 						t.Fatalf("%s: bitset or selection changed", path)
 					}
 					assertTargetMatchResolution(t, resolver, identity, &match)
@@ -1160,7 +1160,7 @@ func FuzzTargetMatchReuse(f *testing.F) {
 		for _, path := range []string{"/repo/src/a.ts", "/repo/src/a.vue", "/repo/other/b.ts"} {
 			identity := PathIdentity{Path: path, CanonicalPath: path, CanonicalParentPath: path[:strings.LastIndex(path, "/")]}
 			match := matcher.MatchFile(identity)
-			if decision, reused := resolver.reuseTargetMatch(identity, &match); reused && decision != resolver.targetResolver.resolveTarget(identity) {
+			if decision, reused := resolver.reuseTargetMatch(identity, &match); reused && decision != resolver.getTargetResolver().resolveTarget(identity) {
 				t.Fatalf("%s: reused decision differs from full matching", path)
 			}
 			assertTargetMatchResolution(t, resolver, identity, &match)
@@ -1571,5 +1571,99 @@ func BenchmarkHasDefaultExcludedSegment(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		hasDefaultExcludedSegment("packages/core/src/components/Button/Button.tsx", true)
+	}
+}
+
+func TestFileConfigResolverLazyTargetResolver(t *testing.T) {
+	baseEntries := RslintConfig{
+		{Ignores: []string{"dist/**"}},
+		{Files: []string{"src/**/*.ts"}, Rules: Rules{"no-console": "error"}},
+	}
+	finalEntries := append(slices.Clone(baseEntries), ConfigEntry{
+		Rules: Rules{"no-console": "warn"},
+	})
+	spaces := NewPathSpaceSnapshot(map[string]RslintConfig{"/repo": baseEntries}, nil)
+	matcher, err := NewTargetMatcherWithPathSpaces(baseEntries, "/repo", nil, spaces, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver, err := NewFileConfigResolverWithPathSpaces(finalEntries, "/repo", nil, spaces, baseRuleCatalog(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolver.targetResolver != nil {
+		t.Fatal("NewFileConfigResolverWithPathSpaces eagerly initialized targetResolver")
+	}
+
+	identity := PathIdentity{
+		Path:                "/repo/src/a.ts",
+		CanonicalPath:       "/repo/src/a.ts",
+		CanonicalParentPath: "/repo/src",
+	}
+	match := matcher.MatchFile(identity)
+	resolved := resolver.ResolveTargetWithMatch(identity, &match)
+	if resolved.MergedConfig == nil || resolved.MergedConfig.Rules["no-console"].Level != "warn" {
+		t.Fatalf("reused match resolved unexpected config: %+v", resolved.MergedConfig)
+	}
+	if resolver.targetResolver != nil {
+		t.Fatal("compatible TargetMatch reuse unexpectedly initialized targetResolver")
+	}
+
+	// Concurrent misses (match == nil) must lazily initialize targetResolver
+	// exactly once and produce identical results to an eager resolver.
+	missIdentity := PathIdentity{
+		Path:                "/repo/src/b.ts",
+		CanonicalPath:       "/repo/src/b.ts",
+		CanonicalParentPath: "/repo/src",
+	}
+	var wg sync.WaitGroup
+	results := make([]ResolvedFileConfig, 8)
+	for i := range results {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = resolver.ResolveTargetWithMatch(missIdentity, nil)
+		}(i)
+	}
+	wg.Wait()
+	if resolver.targetResolver == nil {
+		t.Fatal("resolution miss did not lazily initialize targetResolver")
+	}
+	for i, got := range results {
+		if got.MergedConfig == nil || got.MergedConfig.Rules["no-console"].Level != "warn" {
+			t.Fatalf("worker %d resolved unexpected config: %+v", i, got.MergedConfig)
+		}
+	}
+}
+
+func TestDirectoryTargetMatcherParity(t *testing.T) {
+	entries := RslintConfig{
+		{Ignores: []string{"generated/**", "!generated/keep.ts"}},
+		{Files: []string{"**/*.ts"}, Rules: Rules{"no-console": "error"}},
+	}
+	spaces := NewPathSpaceSnapshot(map[string]RslintConfig{"/repo": entries}, nil)
+	matcher, err := NewTargetMatcherWithPathSpaces(entries, "/repo", nil, spaces, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, dir := range []string{"/repo/src", "/repo/generated"} {
+		for _, gitBlocked := range []bool{false, true} {
+			dirMatcher := matcher.ForDirectory(dir, gitBlocked)
+			candidates := []PathIdentity{
+				{Path: dir + "/a.ts", CanonicalPath: dir + "/a.ts", CanonicalParentPath: dir},
+				{Path: dir + "/keep.ts", CanonicalPath: dir + "/keep.ts", CanonicalParentPath: dir},
+				// Leaf symlink whose canonical path diverges from canonical parent.
+				{Path: dir + "/link.ts", CanonicalPath: "/other/real.ts", CanonicalParentPath: dir},
+			}
+			for _, id := range candidates {
+				got := dirMatcher.MatchFile(id)
+				want := matcher.MatchFileWithGitEntryBlock(id, gitBlocked)
+				if got.Selected() != want.Selected() || got.GloballyIgnored() != want.GloballyIgnored() ||
+					got.decision != want.decision {
+					t.Fatalf("dir=%q gitBlocked=%v id=%+v: got %+v, want %+v", dir, gitBlocked, id, got.decision, want.decision)
+				}
+			}
+		}
 	}
 }

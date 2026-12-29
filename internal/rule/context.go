@@ -316,7 +316,18 @@ func (ctx *RuleContext) reportNodeRange(node *ast.Node) core.TextRange {
 		))
 	}
 	ctx.validateReportRange(node.Loc)
-	return trimNodeTextRange(ctx.SourceFile, node)
+	trimmed := trimNodeTextRange(ctx.SourceFile, node)
+	if trimmed != node.Loc {
+		// trimNodeTextRange preserves node.End() and advances pos along
+		// token/rune boundaries within [node.Pos(), node.End()]. Re-validate
+		// only if endpoints moved unexpectedly or pos lands on a continuation byte.
+		pos, end := trimmed.Pos(), trimmed.End()
+		if pos < node.Pos() || end != node.End() || pos > end ||
+			(pos < end && !utf8.RuneStart(ctx.SourceFile.Text()[pos])) {
+			ctx.validateReportRange(trimmed)
+		}
+	}
+	return trimmed
 }
 
 // validateReportRange verifies that textRange is a valid, in-bounds,
@@ -414,6 +425,10 @@ func (ctx *RuleContext) emitRangeWithFixesAndSuggestions(
 // nil SourceFile while paying only one reporter check per diagnostic.
 func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage, fixes *[]RuleFix, suggestions *[]RuleSuggestion) {
 	ctx.validateReportRange(textRange)
+	ctx.reportValidatedRange(textRange, msg, fixes, suggestions)
+}
+
+func (ctx *RuleContext) reportValidatedRange(textRange core.TextRange, msg RuleMessage, fixes *[]RuleFix, suggestions *[]RuleSuggestion) {
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -428,6 +443,10 @@ func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage, f
 
 func (ctx *RuleContext) reportRangeWithDeferredFixes(textRange core.TextRange, msg RuleMessage, build func() []RuleFix) {
 	ctx.validateReportRange(textRange)
+	ctx.reportValidatedRangeWithDeferredFixes(textRange, msg, build)
+}
+
+func (ctx *RuleContext) reportValidatedRangeWithDeferredFixes(textRange core.TextRange, msg RuleMessage, build func() []RuleFix) {
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -444,6 +463,10 @@ func (ctx *RuleContext) reportRangeWithDeferredFixes(textRange core.TextRange, m
 
 func (ctx *RuleContext) reportRangeWithDeferredSuggestions(textRange core.TextRange, msg RuleMessage, build func() []RuleSuggestion) {
 	ctx.validateReportRange(textRange)
+	ctx.reportValidatedRangeWithDeferredSuggestions(textRange, msg, build)
+}
+
+func (ctx *RuleContext) reportValidatedRangeWithDeferredSuggestions(textRange core.TextRange, msg RuleMessage, build func() []RuleSuggestion) {
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -465,6 +488,15 @@ func (ctx *RuleContext) reportRangeWithDeferredFixesAndSuggestions(
 	buildSuggestions func() []RuleSuggestion,
 ) {
 	ctx.validateReportRange(textRange)
+	ctx.reportValidatedRangeWithDeferredFixesAndSuggestions(textRange, msg, buildFixes, buildSuggestions)
+}
+
+func (ctx *RuleContext) reportValidatedRangeWithDeferredFixesAndSuggestions(
+	textRange core.TextRange,
+	msg RuleMessage,
+	buildFixes func() []RuleFix,
+	buildSuggestions func() []RuleSuggestion,
+) {
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
@@ -550,17 +582,17 @@ func (ctx *RuleContext) ReportRangeWithDeferredFixesAndSuggestions(
 
 func (ctx *RuleContext) ReportNode(node *ast.Node, msg RuleMessage) {
 	ctx.requireReporter()
-	ctx.reportRange(ctx.reportNodeRange(node), msg, nil, nil)
+	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, nil, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithFixes(node *ast.Node, msg RuleMessage, fixes ...RuleFix) {
 	ctx.requireReporter()
-	ctx.reportRange(ctx.reportNodeRange(node), msg, &fixes, nil)
+	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, &fixes, nil)
 }
 
 func (ctx *RuleContext) ReportNodeWithSuggestions(node *ast.Node, msg RuleMessage, suggestions ...RuleSuggestion) {
 	ctx.requireReporter()
-	ctx.reportRange(ctx.reportNodeRange(node), msg, nil, &suggestions)
+	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, nil, &suggestions)
 }
 
 // ReportNodeWithDeferredFixes is the node-keyed twin of
@@ -570,7 +602,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixes(node *ast.Node, msg RuleMess
 	if build == nil {
 		panic("rule: deferred fixes require a builder")
 	}
-	ctx.reportRangeWithDeferredFixes(ctx.reportNodeRange(node), msg, build)
+	ctx.reportValidatedRangeWithDeferredFixes(ctx.reportNodeRange(node), msg, build)
 }
 
 // ReportNodeWithDeferredSuggestions is the node-keyed twin of
@@ -580,7 +612,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredSuggestions(node *ast.Node, msg Ru
 	if build == nil {
 		panic("rule: deferred suggestions require a builder")
 	}
-	ctx.reportRangeWithDeferredSuggestions(ctx.reportNodeRange(node), msg, build)
+	ctx.reportValidatedRangeWithDeferredSuggestions(ctx.reportNodeRange(node), msg, build)
 }
 
 // ReportNodeWithDeferredFixesAndSuggestions is the node-keyed twin of
@@ -598,7 +630,7 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 	if buildSuggestions == nil {
 		panic("rule: deferred suggestions require a builder")
 	}
-	ctx.reportRangeWithDeferredFixesAndSuggestions(
+	ctx.reportValidatedRangeWithDeferredFixesAndSuggestions(
 		ctx.reportNodeRange(node),
 		msg,
 		buildFixes,

@@ -60,11 +60,50 @@ func (r ObservationResult) CompleteDiagnostics() ([]rule.RuleDiagnostic, bool) {
 	if r.pluginKind == pluginObservationProgressive {
 		return nil, false
 	}
-	diagnostics := append([]rule.RuleDiagnostic(nil), r.Native.Diagnostics...)
+	total := len(r.Native.Diagnostics)
+	if r.pluginKind == pluginObservationJoined {
+		total += len(r.pluginOutcome.Diagnostics)
+	}
+	if total == 0 {
+		return nil, true
+	}
+	diagnostics := make([]rule.RuleDiagnostic, 0, total)
+	diagnostics = append(diagnostics, r.Native.Diagnostics...)
 	if r.pluginKind == pluginObservationJoined {
 		diagnostics = append(diagnostics, r.pluginOutcome.Diagnostics...)
 	}
 	return diagnostics, true
+}
+
+// TakeCompleteDiagnostics consumes and returns the combined diagnostics slice
+// when plugin production is complete, transferring ownership of the native or
+// plugin slice without cloning when only one side is non-empty. It clears
+// r.Native.Diagnostics and r.pluginOutcome.Diagnostics. The boolean is false
+// for a progressively presented baseline (leaving r unmodified).
+func (r *ObservationResult) TakeCompleteDiagnostics() ([]rule.RuleDiagnostic, bool) {
+	if r == nil || r.pluginKind == pluginObservationProgressive {
+		return nil, false
+	}
+	native := r.Native.Diagnostics
+	r.Native.Diagnostics = nil
+	var plugin []rule.RuleDiagnostic
+	if r.pluginKind == pluginObservationJoined {
+		plugin = r.pluginOutcome.Diagnostics
+		r.pluginOutcome.Diagnostics = nil
+	}
+	switch {
+	case len(native) == 0 && len(plugin) == 0:
+		return nil, true
+	case len(plugin) == 0:
+		return native, true
+	case len(native) == 0:
+		return plugin, true
+	default:
+		diagnostics := make([]rule.RuleDiagnostic, 0, len(native)+len(plugin))
+		diagnostics = append(diagnostics, native...)
+		diagnostics = append(diagnostics, plugin...)
+		return diagnostics, true
+	}
 }
 
 // JoinedPluginOutcome returns the structured result for joined plugin work.

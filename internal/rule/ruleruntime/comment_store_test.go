@@ -117,3 +117,49 @@ func TestMayContainDisableDirective(t *testing.T) {
 		})
 	}
 }
+
+func TestNewFileRuntimeBundlesStoresAndPreservesLazyBehavior(t *testing.T) {
+	source := "/* global myGlobal:writable */\n/* exported myExport */\n// eslint-disable-next-line no-alert\nalert(myGlobal);\n"
+	sf := parseCommentStoreSource(t, source)
+	opts := &core.CompilerOptions{}
+	env := &rule.RuleEnvironment{
+		Globals: map[string]rule.GlobalAccess{"cfgGlobal": rule.GlobalAccessReadonly},
+	}
+	var optionCache rule.OptionCache
+
+	rt, _, globals, exported := NewFileRuntime(sf, nil, opts, nil, "/repo", env, &optionCache)
+	if rt.comments.scanned {
+		t.Fatal("NewFileRuntime eagerly scanned comments")
+	}
+	if got := globals.Access("myGlobal"); got != rule.GlobalAccessWritable {
+		t.Fatalf("globals.Access(myGlobal) = %v, want writable", got)
+	}
+	if got := globals.Access("cfgGlobal"); got != rule.GlobalAccessReadonly {
+		t.Fatalf("globals.Access(cfgGlobal) = %v, want readonly", got)
+	}
+	if !exported.Has("myExport") {
+		t.Fatal("exported.Has(myExport) = false, want true")
+	}
+	if !rt.DisableManager().IsRuleDisabled("no-alert", strings.LastIndex(source, "alert")) {
+		t.Fatal("DisableManager did not apply eslint-disable-next-line")
+	}
+	if rt.BOM().Value() {
+		t.Fatal("BOM().Value() = true with nil fs, want false")
+	}
+	if rt.FileCache().Options != &optionCache {
+		t.Fatal("FileCache did not retain OptionCache pointer")
+	}
+
+	// Verify bundled allocation count (1 FileRuntime heap object; language defaults
+	// use static/stack state).
+	plainSF := parseCommentStoreSource(t, "const x = 1;\n")
+	allocs := testing.AllocsPerRun(50, func() {
+		bundled, _, _, _ := NewFileRuntime(plainSF, nil, opts, nil, "/repo", env, &optionCache)
+		if bundled.Comments() == nil || bundled.Refs() == nil {
+			t.Fatal("missing bundled handles")
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("NewFileRuntime allocated %v times per file, want <= 1", allocs)
+	}
+}

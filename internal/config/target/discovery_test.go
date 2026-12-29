@@ -3291,3 +3291,57 @@ func TestDiscoverLintTargets_LiteralBackslashParentTraversalDoesNotEscapeRequest
 		assert.DeepEqual(t, got, wantFiles)
 	}
 }
+
+func TestDiscoveryHoistedOwnerAndLeafSymlinkFallback(t *testing.T) {
+	base := setupDiscoveryContentFixture(t, map[string]string{
+		"repo/src/a.ts":              "export const a = 1;\n",
+		"repo/src/b.ts":              "export const b = 2;\n",
+		"repo/packages/app/index.ts": "export const app = 1;\n",
+		"outside/shared-root.ts":     "export const sharedRoot = 1;\n",
+		"outside/shared-app.ts":      "export const sharedApp = 1;\n",
+	})
+	root := tspath.ResolvePath(base, "repo")
+	// Create leaf symlinks inside both configs whose canonical directories
+	// diverge from their containing canonical parent directories.
+	if err := os.Symlink(filepath.Join(base, "outside", "shared-root.ts"), filepath.Join(root, "src", "linked-shared.ts")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(base, "outside", "shared-app.ts"), filepath.Join(root, "packages", "app", "linked-app.ts")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	appDir := tspath.ResolvePath(root, "packages/app")
+	configMap := map[string]rslintconfig.RslintConfig{
+		root:   {{Files: []string{"**/*.ts"}}},
+		appDir: {{Files: []string{"**/*.ts"}}},
+	}
+
+	directories := rslintconfig.ResolveDirectoryIdentities([]string{root}, osvfs.FS())
+	for _, singleThreaded := range []bool{true, false} {
+		plan, err := Resolve(withTestGitPolicy(Request{
+			ConfigMap:      configMap,
+			FS:             osvfs.FS(),
+			Directories:    directories,
+			SingleThreaded: singleThreaded,
+		}))
+		if err != nil {
+			t.Fatalf("singleThreaded=%v Resolve: %v", singleThreaded, err)
+		}
+		gotOwners := make(map[string]string, len(plan.Files))
+		for _, file := range plan.Files {
+			if file.Match() == nil {
+				t.Fatalf("singleThreaded=%v file %q missing slab-allocated TargetMatch", singleThreaded, file.Path)
+			}
+			rel := tspath.GetRelativePathFromDirectory(root, file.Path, tspath.CaseSensitive)
+			gotOwners[rel] = file.ConfigDirectory
+		}
+		wantOwners := map[string]string{
+			"src/a.ts":                   root,
+			"src/b.ts":                   root,
+			"src/linked-shared.ts":       root,
+			"packages/app/index.ts":      appDir,
+			"packages/app/linked-app.ts": appDir,
+		}
+		assert.DeepEqual(t, gotOwners, wantOwners)
+	}
+}

@@ -270,13 +270,75 @@ func mergeObservationUnits(parts []observationUnitExecution, index int) (observa
 		combined = parts[0]
 	} else {
 		combined.native.lint = &LintResult{ExecutedRules: make(map[string]struct{})}
+		var (
+			totalRoots         int
+			totalSyntactic     int
+			totalDiagnostics   int
+			totalTypeGroups    int
+			totalFiles         int
+			nonEmptySyntactic  int
+			nonEmptyDiags      int
+			nonEmptyTypeGroups int
+			lastSyntacticIdx   int
+			lastDiagsIdx       int
+			lastTypeGroupsIdx  int
+		)
+		for i := range parts {
+			part := &parts[i]
+			totalRoots += len(part.programRootIdentities)
+			if n := len(part.native.syntacticDiagnostics); n > 0 {
+				totalSyntactic += n
+				nonEmptySyntactic++
+				lastSyntacticIdx = i
+			}
+			if n := len(part.native.diagnostics); n > 0 {
+				totalDiagnostics += n
+				nonEmptyDiags++
+				lastDiagsIdx = i
+			}
+			if n := len(part.native.typeDiagnostics); n > 0 {
+				totalTypeGroups += n
+				nonEmptyTypeGroups++
+				lastTypeGroupsIdx = i
+			}
+			totalFiles += len(part.native.files)
+		}
+		if totalRoots > 0 {
+			combined.programRootIdentities = make([]string, 0, totalRoots)
+		}
+		if nonEmptySyntactic == 1 {
+			combined.native.syntacticDiagnostics = parts[lastSyntacticIdx].native.syntacticDiagnostics
+		} else if totalSyntactic > 0 {
+			combined.native.syntacticDiagnostics = make([]rule.RuleDiagnostic, 0, totalSyntactic)
+		}
+		if nonEmptyDiags == 1 {
+			combined.native.diagnostics = parts[lastDiagsIdx].native.diagnostics
+		} else if totalDiagnostics > 0 {
+			combined.native.diagnostics = make([]rule.RuleDiagnostic, 0, totalDiagnostics)
+		}
+		if nonEmptyTypeGroups == 1 {
+			combined.native.typeDiagnostics = parts[lastTypeGroupsIdx].native.typeDiagnostics
+		} else if totalTypeGroups > 0 {
+			combined.native.typeDiagnostics = make([][]collectedTypeCheckDiagnostic, 0, totalTypeGroups)
+		}
+		if totalFiles > 0 {
+			combined.native.files = make([]LintedFile, 0, totalFiles)
+		}
+
 		var plugins []EslintPluginDispatchOutcome
-		for _, part := range parts {
+		for i := range parts {
+			part := &parts[i]
 			combined.programRootIdentities = append(combined.programRootIdentities, part.programRootIdentities...)
-			native := part.native
-			combined.native.syntacticDiagnostics = append(combined.native.syntacticDiagnostics, native.syntacticDiagnostics...)
-			combined.native.diagnostics = append(combined.native.diagnostics, native.diagnostics...)
-			combined.native.typeDiagnostics = append(combined.native.typeDiagnostics, native.typeDiagnostics...)
+			native := &part.native
+			if nonEmptySyntactic > 1 {
+				combined.native.syntacticDiagnostics = append(combined.native.syntacticDiagnostics, native.syntacticDiagnostics...)
+			}
+			if nonEmptyDiags > 1 {
+				combined.native.diagnostics = append(combined.native.diagnostics, native.diagnostics...)
+			}
+			if nonEmptyTypeGroups > 1 {
+				combined.native.typeDiagnostics = append(combined.native.typeDiagnostics, native.typeDiagnostics...)
+			}
 			combined.native.files = append(combined.native.files, native.files...)
 			combined.native.hasTargetSyntaxErrors = combined.native.hasTargetSyntaxErrors || native.hasTargetSyntaxErrors
 			if native.lint != nil {
@@ -327,7 +389,14 @@ func mergeObservationUnits(parts []observationUnitExecution, index int) (observa
 	native := combined.native
 	diagnostics := native.diagnostics
 	if len(native.syntacticDiagnostics) > 0 {
-		diagnostics = append(native.syntacticDiagnostics, diagnostics...)
+		if len(diagnostics) == 0 {
+			diagnostics = native.syntacticDiagnostics
+		} else {
+			merged := make([]rule.RuleDiagnostic, 0, len(native.syntacticDiagnostics)+len(diagnostics))
+			merged = append(merged, native.syntacticDiagnostics...)
+			merged = append(merged, diagnostics...)
+			diagnostics = merged
+		}
 	}
 	// All groups retain load/Program order and their original physical keys.
 	// Construct a public result only after syntax/native/type ordering and

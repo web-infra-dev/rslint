@@ -103,6 +103,44 @@ func (matcher TargetMatcher) MatchFileWithGitEntryBlock(target PathIdentity, git
 	}
 }
 
+// DirectoryTargetMatcher reuses per-directory Git directory-plan and
+// global-ignore directory-block lookups across files discovered in one physical
+// directory. It belongs to a single walk call and is not safe for concurrent use.
+type DirectoryTargetMatcher struct {
+	matcher         TargetMatcher
+	gitEntryBlocked bool
+	cache           directoryMatchCache
+}
+
+// ForDirectory prepares a per-directory matcher that hoists Git directory
+// planning and global-ignore directory-block lookups across files inside
+// canonicalParent.
+func (matcher TargetMatcher) ForDirectory(canonicalParent string, gitEntryBlocked bool) DirectoryTargetMatcher {
+	d := DirectoryTargetMatcher{
+		matcher:         matcher,
+		gitEntryBlocked: gitEntryBlocked,
+	}
+	if matcher.resolver != nil && !gitEntryBlocked && matcher.resolver.gitPolicy != nil && canonicalParent != "" {
+		if plan := matcher.resolver.gitPolicy.directoryPlanForWalk(canonicalParent); plan != nil {
+			d.cache.gitDir = canonicalParent
+			d.cache.gitPlan = plan
+		}
+	}
+	return d
+}
+
+// MatchFile evaluates target selection using the hoisted directory state.
+func (d *DirectoryTargetMatcher) MatchFile(target PathIdentity) TargetMatch {
+	if d.matcher.resolver == nil {
+		return TargetMatch{}
+	}
+	return TargetMatch{
+		target:   target,
+		source:   d.matcher.source,
+		decision: d.matcher.resolver.resolveTargetWithCache(target, d.gitEntryBlocked, &d.cache),
+	}
+}
+
 // GitEntryBlocked retains the current scan route's outer admission gate. A
 // negation admitting a nested Git root can reset that gate; a possible leaf
 // exception only keeps traversal open. Compute this once per directory.

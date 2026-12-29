@@ -238,3 +238,56 @@ func (s *RefStore) HasNonGlobalProgramScope() bool {
 	}
 	return s.backend.HasNonGlobalProgramScope()
 }
+
+// FileState bundles the per-file rule-package handles and lazy view storage
+// into one embeddable struct so the linter allocates all per-file runtime state
+// in a single heap object.
+type FileState struct {
+	Comments       CommentStore
+	DisableManager DisableManager
+	Refs           RefStore
+	BOM            SourceBOM
+	FileCache      FileCache
+	globals        globalsData
+	exported       exportedData
+}
+
+// Init wires backends and immutable per-file inputs into s and returns the
+// Globals and Exported views backed by s. Callers must call Init at most once
+// before any handle or view is accessed.
+func (s *FileState) Init(
+	comments CommentStoreBackend,
+	disableManager DisableManagerBackend,
+	refs RefStoreBackend,
+	bom SourceBOMBackend,
+	cwd string,
+	environment *RuleEnvironment,
+	options *OptionCache,
+	languageOptions LanguageOptions,
+	globalsInit GlobalsInit,
+	configGlobals map[string]GlobalAccess,
+	inlineGlobals InlineGlobalsLoader,
+	inlineExported InlineExportedLoader,
+) (Globals, Exported) {
+	s.Comments.backend = comments
+	s.DisableManager.backend = disableManager
+	s.Refs.backend = refs
+	s.BOM.backend = bom
+	s.FileCache.processCurrentDirectory = cwd
+	s.FileCache.environment = environment
+	s.FileCache.Options = options
+
+	s.globals.languageOptions = languageOptions
+	s.globals.init = globalsInit
+	s.globals.configOverrides = configGlobals
+	s.globals.hasInlineLoader = inlineGlobals != nil
+	s.globals.inlineLoader = inlineGlobals
+
+	var exported Exported
+	if inlineExported != nil {
+		s.exported.hasInlineLoader = true
+		s.exported.inlineLoader = inlineExported
+		exported = Exported{data: &s.exported}
+	}
+	return Globals{data: &s.globals}, exported
+}

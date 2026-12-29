@@ -124,6 +124,20 @@ func (resolver *Resolver) WithSourceMappings(
 	return &bound
 }
 
+// WithFrozenSourceMappings binds an immutable, already-normalized source
+// mapping (whose keys are config.ExactPathID values covering both lexical and
+// canonical paths and whose target fields are normalized) without cloning or
+// re-normalizing the map. Callers must not mutate mapping after passing it.
+func (resolver *Resolver) WithFrozenSourceMappings(
+	mapping map[string]target.File,
+	fsys vfs.FS,
+) *Resolver {
+	bound := *resolver
+	bound.targetsBySourcePath = mapping
+	bound.fsys = fsys
+	return &bound
+}
+
 // ResolveTarget evaluates an already-selected target under its frozen owner.
 // The boolean reports owner availability; a nil merged config is a valid miss.
 func (resolver *Resolver) ResolveTarget(file target.File) (config.ResolvedFileConfig, bool) {
@@ -263,7 +277,11 @@ func normalizeSourceTargetMappings(
 	if len(mapping) == 0 {
 		return mapping
 	}
-	normalized := make(map[string]target.File, len(mapping)*2)
+	initialCap := len(mapping)
+	if !canonicalKeysPresent {
+		initialCap *= 2
+	}
+	normalized := make(map[string]target.File, initialCap)
 	for sourcePath, lintTarget := range mapping {
 		lintTarget.Path = tspath.NormalizePath(lintTarget.Path)
 		lintTarget.CanonicalPath = tspath.NormalizePath(lintTarget.CanonicalPath)

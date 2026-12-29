@@ -656,3 +656,83 @@ func TestOwnerIndex_SingleConfigFallback(t *testing.T) {
 		t.Error("Expected nil for file outside config dir")
 	}
 }
+
+func TestOwnerIndexResolveDirectoryParity(t *testing.T) {
+	fs := &configPathSpaceFS{
+		caseSensitive: false,
+		realPaths: map[string]string{
+			"/repo/Project":          "/repo/Project",
+			"/repo/project":          "/repo/Project",
+			"/repo/Project/packages": "/repo/Project/packages",
+			"/repo/alias":            "/repo/Project/packages/app",
+		},
+	}
+	configMap := map[string]rslintconfig.RslintConfig{
+		"/repo/Project":              {{Rules: rslintconfig.Rules{"root": "error"}}},
+		"/repo/Project/packages/app": {{Rules: rslintconfig.Rules{"app": "error"}}},
+	}
+	index := NewOwnerIndex(configMap, fs)
+
+	cases := []struct {
+		name            string
+		lexicalDir      string
+		canonicalParent string
+		wantOwner       string
+		wantOK          bool
+	}{
+		{
+			name:            "root child dir",
+			lexicalDir:      "/repo/Project/src",
+			canonicalParent: "/repo/Project/src",
+			wantOwner:       "/repo/Project",
+			wantOK:          true,
+		},
+		{
+			name:            "nested config dir",
+			lexicalDir:      "/repo/Project/packages/app/src",
+			canonicalParent: "/repo/Project/packages/app/src",
+			wantOwner:       "/repo/Project/packages/app",
+			wantOK:          true,
+		},
+		{
+			name:            "native-case alias",
+			lexicalDir:      "/repo/project/src",
+			canonicalParent: "/repo/Project/src",
+			wantOwner:       "/repo/Project",
+			wantOK:          true,
+		},
+		{
+			name:            "physical parent fallback",
+			lexicalDir:      "/outside/link/src",
+			canonicalParent: "/repo/Project/packages/app/src",
+			wantOwner:       "/repo/Project/packages/app",
+			wantOK:          true,
+		},
+		{
+			name:            "outside every config",
+			lexicalDir:      "/unrelated/dir",
+			canonicalParent: "/unrelated/dir",
+			wantOwner:       "",
+			wantOK:          false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotDir, gotOK := index.ResolveDirectory(tc.lexicalDir, tc.canonicalParent)
+			if gotDir != tc.wantOwner || gotOK != tc.wantOK {
+				t.Fatalf("ResolveDirectory(%q, %q) = (%q, %v), want (%q, %v)",
+					tc.lexicalDir, tc.canonicalParent, gotDir, gotOK, tc.wantOwner, tc.wantOK)
+			}
+			// Must agree with Resolve for any non-symlink file in that directory.
+			wantDir, wantFileOK := index.Resolve(rslintconfig.PathIdentity{
+				Path:                tc.lexicalDir + "/file.ts",
+				CanonicalPath:       tc.canonicalParent + "/file.ts",
+				CanonicalParentPath: tc.canonicalParent,
+			})
+			if gotDir != wantDir || gotOK != wantFileOK {
+				t.Fatalf("ResolveDirectory disagreed with Resolve: dir=(%q,%v) file=(%q,%v)",
+					gotDir, gotOK, wantDir, wantFileOK)
+			}
+		})
+	}
+}

@@ -217,3 +217,78 @@ func TestPublishOnceCacheConcurrentStructKeysAndZeroAllocLoad(t *testing.T) {
 		t.Fatalf("publishOnceCache.load miss allocated %v times per run, want 0", allocs)
 	}
 }
+
+func TestPublishOnceCacheConcurrentPanicReplayAndZeroAllocHit(t *testing.T) {
+	var cache publishOnceCache[string, int]
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panicValue := &struct{ msg string }{"boom"}
+
+	const waiters = 8
+	var wg sync.WaitGroup
+	recoveredCh := make(chan any, waiters+1)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() { recoveredCh <- recover() }()
+		cache.getOrInit("panic-key", func() int {
+			calls.Add(1)
+			close(started)
+			<-release
+			panic(panicValue)
+		})
+	}()
+	<-started
+
+	for range waiters {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { recoveredCh <- recover() }()
+			cache.getOrInit("panic-key", func() int {
+				calls.Add(1)
+				return 1
+			})
+		}()
+	}
+
+	close(release)
+	wg.Wait()
+	close(recoveredCh)
+
+	for r := range recoveredCh {
+		if r != panicValue {
+			t.Fatalf("recovered %#v, want original panic value %#v", r, panicValue)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("initializer calls = %d, want 1", got)
+	}
+
+	// Verify panic(nil) is captured and replayed cleanly (Go 1.21+ PanicNilError).
+	triggerPanic := func(v any) int { panic(v) }
+	for attempt := range 2 {
+		var r any
+		func() {
+			defer func() { r = recover() }()
+			cache.getOrInit("panic-nil", func() int { return triggerPanic(nil) })
+		}()
+		if r == nil {
+			t.Fatalf("attempt %d: expected non-nil PanicNilError recovery", attempt)
+		}
+	}
+
+	// Verify warm getOrInit hit allocates 0 times.
+	if got := cache.getOrInit("warm", func() int { return 7 }); got != 7 {
+		t.Fatalf("warm init = %d, want 7", got)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if got := cache.getOrInit("warm", func() int { return -1 }); got != 7 {
+			t.Fatalf("warm hit = %d, want 7", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("publishOnceCache.getOrInit hit allocated %v times per run, want 0", allocs)
+	}
+}

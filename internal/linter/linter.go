@@ -127,6 +127,90 @@ const (
 
 type listenerPage [listenerPageSize][]func(node *ast.Node)
 
+// astWalker holds pre-bound specialized traversal methods for non-pattern AST
+// walks, avoiding both per-file closure allocations and per-node JS/TS or
+// exit-listener branches.
+type astWalker struct {
+	listeners  *listenerRegistry
+	tsEnter    ast.Visitor
+	jsEnter    ast.Visitor
+	tsWithExit ast.Visitor
+	jsWithExit ast.Visitor
+}
+
+func (w *astWalker) init(listeners *listenerRegistry) {
+	w.listeners = listeners
+	w.tsEnter = w.visitTS
+	w.jsEnter = w.visitJS
+	w.tsWithExit = w.visitTSWithExit
+	w.jsWithExit = w.visitJSWithExit
+}
+
+func (w *astWalker) visitTS(node *ast.Node) bool {
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	w.listeners.run(node.Kind, node)
+	node.ForEachChild(w.tsEnter)
+	return false
+}
+
+func (w *astWalker) visitJS(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+			return w.visitJS(expression)
+		}
+	}
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	w.listeners.run(node.Kind, node)
+	node.ForEachChild(w.jsEnter)
+	return false
+}
+
+func (w *astWalker) visitTSWithExit(node *ast.Node) bool {
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	w.listeners.run(node.Kind, node)
+	node.ForEachChild(w.tsWithExit)
+	w.listeners.run(rule.ListenerOnExit(node.Kind), node)
+	return false
+}
+
+func (w *astWalker) visitJSWithExit(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+			return w.visitJSWithExit(expression)
+		}
+	}
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	w.listeners.run(node.Kind, node)
+	node.ForEachChild(w.jsWithExit)
+	w.listeners.run(rule.ListenerOnExit(node.Kind), node)
+	return false
+}
+
+func (w *astWalker) walkSimple(file *ast.SourceFile, isJSFile bool, hasExitListeners bool) {
+	var visitor ast.Visitor
+	switch {
+	case !isJSFile && !hasExitListeners:
+		visitor = w.tsEnter
+	case isJSFile && !hasExitListeners:
+		visitor = w.jsEnter
+	case !isJSFile:
+		visitor = w.tsWithExit
+	default:
+		visitor = w.jsWithExit
+	}
+	file.Node.ForEachChild(visitor)
+}
+
 type listenerRegistry struct {
 	mask                [listenerMaskWords]uint64
 	pages               [listenerPageCount]*listenerPage
@@ -136,10 +220,13 @@ type listenerRegistry struct {
 	activeWords         [listenerMaskWords]uint8
 	hasPatternListeners bool
 	hasExitListeners    bool
+	walker              astWalker
 }
 
 func newListenerRegistry() *listenerRegistry {
-	return &listenerRegistry{}
+	r := &listenerRegistry{}
+	r.walker.init(r)
+	return r
 }
 
 func (r *listenerRegistry) isEmpty() bool {
@@ -353,55 +440,36 @@ func runLintRulesInProgramWithAutofix(
 			ruleDurations = make([]time.Duration, len(rules))
 		}
 
-		// One lazy store is shared by directives, inline globals, and every
-		// comment-aware rule in this file. Most files never materialize it.
-		comments := ruleruntime.NewCommentStore(file)
-
-		// Directive parsing is itself lazy and only runs when a rule reports.
-		disableManager := ruleruntime.NewDisableManager(file, comments)
-
-		// Inline `/* global */` and `/* exported */` directives are parsed lazily
-		// on first access and share the initial `/*` check, so files whose active
-		// rules never inspect them avoid scanning the source text completely.
-		inlineDirectives := ruleruntime.NewInlineDirectiveLoader(file, comments)
+		// Bundle all per-file lazy runtime stores (comments, disable directives,
+		// inline directives, reference index, BOM, file cache, globals, exported)
+		// into one allocation. Most files never materialize any of them.
 		var environment rule.RuleEnvironment
 		if filePlan.rules.environment != nil {
 			environment = *filePlan.rules.environment
 		}
-
-		// Resolve immutable language initialization once per file. Globals and
-		// RefStore receive their own concrete data and never inspect the current
-		// selection input (the file extension) themselves.
-		globalsInit, refsInit, languageOptions := ruleruntime.ResolveLanguageDefaults(file.FileName().AsString(), environment.LanguageOptions)
-
-		fileChecker := chk
-
-		// One lazy reference index shared by every rule in this file; most
-		// files never materialize it. fileChecker is passed as a fallback for
-		// identifiers the binder scope walk can't resolve (declared outside
-		// this file); nil there just disables the fallback.
-		refs := ruleruntime.NewRefStore(file, sourceProgram.Options(), fileChecker, refsInit)
-
-		// One lazy byte-order-mark answer shared by every rule in this file.
-		// The mark is gone from the text by the time the file is parsed, so
-		// answering means going back to whatever produced that text; a file no
-		// rule asks about never does.
-		sourceBOM := ruleruntime.NewSourceBOMForFile(sourceProgram.FS(), file)
-		fileCache := rule.NewFileCacheWithEnvironment(opts.Cwd, filePlan.rules.environment)
-		fileCache.Options = &filePlan.rules.options
+		fileRuntime, languageOptions, globals, exported := ruleruntime.NewFileRuntime(
+			file,
+			sourceProgram.FS(),
+			sourceProgram.Options(),
+			chk,
+			opts.Cwd,
+			filePlan.rules.environment,
+			&filePlan.rules.options,
+		)
+		sourceBOM := fileRuntime.BOM()
 		baseContext := program.BindContext(rule.RuleContext{
 			SourceFile:          file,
 			Settings:            environment.Settings,
 			LanguageOptions:     languageOptions,
-			Globals:             rule.NewLazyGlobals(languageOptions, globalsInit, environment.Globals, inlineDirectives),
-			Exported:            rule.NewLazyExported(inlineDirectives),
-			Comments:            comments,
-			Refs:                refs,
+			Globals:             globals,
+			Exported:            exported,
+			Comments:            fileRuntime.Comments(),
+			Refs:                fileRuntime.Refs(),
 			BOM:                 sourceBOM,
-			TypeChecker:         fileChecker,
-			DisableManager:      disableManager,
+			TypeChecker:         chk,
+			DisableManager:      fileRuntime.DisableManager(),
 			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
-		}, fileProgram).WithFileCache(fileCache)
+		}, fileProgram).WithFileCache(fileRuntime.FileCache())
 
 		for ruleIndex, r := range rules {
 			ctx := baseContext
@@ -453,46 +521,7 @@ func runLintRulesInProgramWithAutofix(
 			isJSFile := ast.IsSourceFileJS(file)
 			hasExitListeners := registeredListeners.hasExitListeners
 			if !registeredListeners.hasPatternListeners {
-				var simpleVisitor ast.Visitor
-				if hasExitListeners {
-					simpleVisitor = func(node *ast.Node) bool {
-						if isJSFile {
-							switch node.Kind {
-							case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-								if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-									simpleVisitor(expression)
-									return false
-								}
-							}
-						}
-						if utils.IsJSDocSyntaxNode(node) {
-							return false
-						}
-						registeredListeners.run(node.Kind, node)
-						node.ForEachChild(simpleVisitor)
-						registeredListeners.run(rule.ListenerOnExit(node.Kind), node)
-						return false
-					}
-				} else {
-					simpleVisitor = func(node *ast.Node) bool {
-						if isJSFile {
-							switch node.Kind {
-							case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-								if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-									simpleVisitor(expression)
-									return false
-								}
-							}
-						}
-						if utils.IsJSDocSyntaxNode(node) {
-							return false
-						}
-						registeredListeners.run(node.Kind, node)
-						node.ForEachChild(simpleVisitor)
-						return false
-					}
-				}
-				file.Node.ForEachChild(simpleVisitor)
+				registeredListeners.walker.walkSimple(file, isJSFile, hasExitListeners)
 			} else {
 				var childVisitor ast.Visitor
 				var patternVisitor func(node *ast.Node)

@@ -469,7 +469,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 		var fileConfigResolver *configLint.Resolver
 		var rulesForFile linter.RuleHandler
 		if !typeCheckOnly {
-			fileConfigResolver = configResolver.WithSourceMappings(binding.LintTargetBySourcePath, generationFS, true)
+			fileConfigResolver = configResolver.WithFrozenSourceMappings(binding.LintTargetBySourcePath, generationFS)
 			rulesForFile = func(sourceFile *ast.SourceFile) []rule.ConfiguredRule {
 				return fileConfigResolver.EnabledRulesForSourcePath(sourceFile.FileName().AsString())
 			}
@@ -644,7 +644,11 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 				return abortRun(reason, fmt.Sprintf("error %s: %v", operation, err))
 			}
 			var complete bool
-			allDiags, complete = pipelineResult.Observation.CompleteDiagnostics()
+			if !fix {
+				allDiags, complete = pipelineResult.Observation.TakeCompleteDiagnostics()
+			} else {
+				allDiags, complete = pipelineResult.Observation.CompleteDiagnostics()
+			}
 			if !complete {
 				const reason = "CLI lint returned an incomplete observation"
 				return abortRun(reason, "error running linter: "+reason)
@@ -697,10 +701,12 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			}
 		}
 
-		if preferredCallerPaths == nil {
-			preferredCallerPaths = targetPlan.PreferredCallerPaths()
+		if hasTypeScriptDiagnostics(allDiags) {
+			if preferredCallerPaths == nil {
+				preferredCallerPaths = targetPlan.PreferredCallerPaths()
+			}
+			allDiags = deduplicateTypeScriptDiagnostics(allDiags, fs, preferredCallerPaths)
 		}
-		allDiags = deduplicateTypeScriptDiagnostics(allDiags, fs, preferredCallerPaths)
 
 		// Paths have already been remapped into the caller-visible target space.
 		// Sort the completed set before rendering; same-start diagnostics retain
@@ -718,6 +724,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			MaxWarnings:        maxWarnings,
 			Failed:             suppression.failed(),
 			IncludeSource:      format == output.FormatDefault,
+			Quiet:              quiet,
 			ConsumeDiagnostics: true,
 		})
 		if err != nil {
