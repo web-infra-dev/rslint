@@ -500,6 +500,38 @@ func TestEncodePacketPreSizedRecordTypesNoOverAlloc(t *testing.T) {
 		},
 	}
 
+	// Repeated long property names (e.g. 128 union members sharing one 4 KiB name)
+	// must deduplicate in the size estimate just as packetWriter.text interns them.
+	longName := strings.Repeat("p", 4096)
+	repeatedSingle := make(NamedSymbols, 128)
+	for i := range repeatedSingle {
+		repeatedSingle[i] = NamedSymbol{ID: uint32(i + 1), Name: longName}
+	}
+	cases = append(cases, struct {
+		name   string
+		result Result
+	}{
+		name:   "NamedSymbols 128 entries sharing 4KiB name",
+		result: repeatedSingle,
+	})
+
+	// > 8 distinct long names repeated across 128 entries exercises the map-spill dedup path.
+	distinctLongNames := make([]string, 10)
+	for i := range distinctLongNames {
+		distinctLongNames[i] = strings.Repeat(string(rune('a'+i)), 2048)
+	}
+	repeatedMulti := make(NamedSymbols, 128)
+	for i := range repeatedMulti {
+		repeatedMulti[i] = NamedSymbol{ID: uint32(i + 1), Name: distinctLongNames[i%len(distinctLongNames)]}
+	}
+	cases = append(cases, struct {
+		name   string
+		result Result
+	}{
+		name:   "OptionalNamedSymbols 128 entries across 10 repeated 2KiB names",
+		result: OptionalNamedSymbols{Present: true, Symbols: repeatedMulti},
+	})
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pkt, err := EncodePacket(tc.result)

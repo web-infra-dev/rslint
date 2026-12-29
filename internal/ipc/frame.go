@@ -213,6 +213,11 @@ func marshalJSON(v any) ([]byte, error) {
 	if n := len(b); n > 0 && b[n-1] == '\n' {
 		b = b[:n-1]
 	}
+	if p.buf.Cap() > maxPooledFrameCap {
+		// Oversized buffers are discarded rather than returned to jsonEncoderPool,
+		// so transfer ownership directly without cloning.
+		return b[:len(b):len(b)], nil
+	}
 	// Copy exact bytes before returning the pooled buffer so the caller owns
 	// an independent slice with no aliasing or excess capacity.
 	out := bytes.Clone(b)

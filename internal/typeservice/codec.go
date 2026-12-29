@@ -555,7 +555,37 @@ func estimateSignatureFactBytes(fact *SignatureFact) int {
 
 func estimateNamedSymbolsBytes(symbols NamedSymbols) int {
 	n := 4 + len(symbols)*8
+	var seenInline [8]string
+	seenLen := 0
+	var seen map[string]struct{}
 	for _, sym := range symbols {
+		if seen != nil {
+			if _, ok := seen[sym.Name]; ok {
+				continue
+			}
+			seen[sym.Name] = struct{}{}
+		} else {
+			dup := false
+			for i := range seenLen {
+				if seenInline[i] == sym.Name {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if seenLen < len(seenInline) {
+				seenInline[seenLen] = sym.Name
+				seenLen++
+			} else {
+				seen = make(map[string]struct{}, len(symbols))
+				for _, name := range seenInline {
+					seen[name] = struct{}{}
+				}
+				seen[sym.Name] = struct{}{}
+			}
+		}
 		n += utf16EncodedSize(sym.Name)
 	}
 	return n

@@ -2197,14 +2197,46 @@ func TestMarshalJSONPooledEncoderSafetyAndParity(t *testing.T) {
 		t.Fatal("expected error marshaling channel")
 	}
 
-	// Oversized payload (> maxPooledFrameCap) must succeed without pinning huge buffers.
-	huge := map[string]string{"blob": strings.Repeat("a", maxPooledFrameCap+4096)}
-	hugeBytes, err := marshalJSON(huge)
+	// Oversized payload (> maxPooledFrameCap) must succeed without pinning huge
+	// buffers in the pool or redundantly cloning the discarded buffer.
+	hugePayload := struct {
+		Blob string `json:"blob"`
+	}{Blob: "<tag>&" + strings.Repeat("a", maxPooledFrameCap+4096)}
+	wantHuge := `{"blob":"` + hugePayload.Blob + `"}`
+	hugeBytes, err := marshalJSON(&hugePayload)
 	if err != nil {
 		t.Fatalf("huge marshalJSON: %v", err)
 	}
-	if len(hugeBytes) < maxPooledFrameCap+4096 {
-		t.Fatalf("unexpected huge len = %d", len(hugeBytes))
+	if string(hugeBytes) != wantHuge {
+		t.Fatalf("huge marshalJSON output mismatch (len=%d, want=%d)", len(hugeBytes), len(wantHuge))
+	}
+	if cap(hugeBytes) != len(hugeBytes) {
+		t.Fatalf("huge marshalJSON cap=%d, want len=%d", cap(hugeBytes), len(hugeBytes))
+	}
+	// Scribbling the returned oversized slice must not affect subsequent encodes.
+	clear(hugeBytes)
+	afterHuge, err := marshalJSON(map[string]string{"ok": "1"})
+	if err != nil || string(afterHuge) != `{"ok":"1"}` {
+		t.Fatalf("post-huge marshalJSON = %q, err=%v", afterHuge, err)
+	}
+	// Direct transfer avoids the redundant bytes.Clone allocation on oversized buffers.
+	rawEncodeAllocs := testing.AllocsPerRun(5, func() {
+		var buf bytes.Buffer
+		buf.Grow(4096)
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if encErr := enc.Encode(&hugePayload); encErr != nil {
+			t.Fatal(encErr)
+		}
+	})
+	pooledHugeAllocs := testing.AllocsPerRun(5, func() {
+		got, encErr := marshalJSON(&hugePayload)
+		if encErr != nil || len(got) != len(wantHuge) {
+			t.Fatalf("oversized marshalJSON: err=%v len=%d", encErr, len(got))
+		}
+	})
+	if pooledHugeAllocs > rawEncodeAllocs {
+		t.Fatalf("oversized marshalJSON allocs = %v, want <= raw json.Encoder allocs (%v) with no redundant clone", pooledHugeAllocs, rawEncodeAllocs)
 	}
 
 	// Concurrent stress test under -race verifies zero aliasing across goroutines.
