@@ -49,88 +49,158 @@ type discoveryWalkStats struct {
 	directoriesPruned  int
 }
 
-func (coordinator *discoveryCoordinator) walkDirectories(roots []discoveryWalkNode, discoverConfigs bool) error {
-	queue := append([]discoveryWalkNode(nil), roots...)
-	for len(queue) > 0 {
-		if err := coordinator.ctx.Err(); err != nil {
-			return err
-		}
-		sort.Slice(queue, func(i, j int) bool { return queue[i].directory < queue[j].directory })
-		for _, node := range queue {
-			if _, exists := coordinator.physicalDirectories[node.directory]; !exists {
-				coordinator.physicalDirectories[node.directory] = node.canonicalDirectory
-			}
-		}
-		var next []discoveryWalkNode
-		var suspended []suspendedDiscoveryNode
-		var candidates []configCandidate
-		results := coordinator.processWalkFrontier(queue, discoverConfigs)
-		// Results are indexed by the already-sorted frontier. Merging on this
-		// goroutine keeps catalog state, stats, and loader batches deterministic
-		// regardless of worker completion order.
-		for index, result := range results {
-			if result.err != nil {
-				return result.err
-			}
-			coordinator.walkStats.directoriesVisited += result.directoriesVisited
-			coordinator.walkStats.directoriesPruned += result.directoriesPruned
-			if result.configFailed {
-				coordinator.targetConfigFailure = true
-			}
-			for _, file := range result.files {
-				coordinator.reachableFiles[file] = true
-			}
-			if result.candidateToAdopt != nil {
-				if err := coordinator.adoptCandidate(result.candidateToAdopt, false); err != nil {
-					return err
-				}
-				candidate := result.candidateToAdopt.candidate
-				coordinator.draft.addDirectory(candidate.directory, rslintconfig.DirectoryIdentity{
-					LexicalPath: candidate.directory, CanonicalPath: candidate.physicalDirectory,
-				}, queue[index].recursive)
-			}
-			next = append(next, result.children...)
-			if result.pending != nil {
-				suspended = append(suspended, *result.pending)
-				candidates = append(candidates, result.pending.candidate)
-			}
-		}
-		if len(candidates) > 0 {
-			if err := coordinator.modules.loadCandidates(candidates); err != nil {
-				return err
-			}
-			for _, item := range suspended {
-				state := coordinator.modules.state(item.candidate.path)
-				if state != nil && state.failure == nil {
-					if err := coordinator.adoptCandidate(state, false); err != nil {
-						return err
-					}
-					coordinator.draft.addDirectory(state.candidate.directory, rslintconfig.DirectoryIdentity{
-						LexicalPath: state.candidate.directory, CanonicalPath: state.candidate.physicalDirectory,
-					}, item.node.recursive)
-					item.node.ownerDir = state.candidate.directory
-					item.node.ownerPath = state.candidate.path
-					item.node.ignoreMatcher = state.ignoreMatcher
-					item.node.configFailed = false
-					item.node.ignoreBlockChecked = false
-				} else if state != nil && state.failure != nil {
-					item.node.configFailed = true
-					item.node.ignoreBlockChecked = true
-				}
-				next = append(next, item.node)
-			}
-		}
-		// Overlapping requested roots are intentionally independent routes. The
-		// same lexical directory can carry inherited Git state on one route and
-		// explicit-root reachability on another, so directory-only deduplication
-		// would be incorrect.
-		queue = next
-	}
-	return nil
+type visitedDirectory struct {
+	directory string
+	canonical string
 }
 
-func (coordinator *discoveryCoordinator) processWalkFrontier(nodes []discoveryWalkNode, discoverConfigs bool) []discoveryWalkResult {
-	results := make([]discoveryWalkResult, len(nodes))
+type adoptedConfigCandidate struct {
+	state     *configLoadState
+	directory string
+	recursive bool
+}
+
+type discoveryWorkerState struct {
+	visitedDirs        []visitedDirectory
+	adopted            []adoptedConfigCandidate
+	suspended          []suspendedDiscoveryNode
+	files              []string
+	directoriesVisited int
+	directoriesPruned  int
+	configFailed       bool
+	err                error
+}
+
+// discoveryWalkPool is a persistent fixed-size worker pool that processes
+// directory trees wave by wave without spawning or tearing down goroutines per
+// depth. Workers descend freely across subdirectories and only pause a subtree
+// when an unloaded config candidate is discovered; once every reachable node in
+// the wave finishes, the coordinator deterministically merges state, loads all
+// suspended candidates in one batch, and feeds the resumed nodes into the next
+// wave on the same workers.
+type discoveryWalkPool struct {
+	mu       sync.Mutex
+	workCond *sync.Cond
+	doneCond *sync.Cond
+	queue    []discoveryWalkNode
+	pending  int
+	closed   bool
+	workers  int
+	wg       sync.WaitGroup
+}
+
+func newDiscoveryWalkPool(workers int) *discoveryWalkPool {
+	if workers < 1 {
+		workers = 1
+	}
+	p := &discoveryWalkPool{workers: workers}
+	p.workCond = sync.NewCond(&p.mu)
+	p.doneCond = sync.NewCond(&p.mu)
+	return p
+}
+
+func (p *discoveryWalkPool) start(runNode func(workerID int, node discoveryWalkNode) []discoveryWalkNode) {
+	if p.workers <= 1 {
+		return
+	}
+	p.wg.Add(p.workers)
+	for workerID := range p.workers {
+		go func(id int) {
+			defer p.wg.Done()
+			for {
+				p.mu.Lock()
+				for len(p.queue) == 0 && !p.closed {
+					p.workCond.Wait()
+				}
+				if p.closed {
+					p.mu.Unlock()
+					return
+				}
+				n := len(p.queue) - 1
+				node := p.queue[n]
+				p.queue[n] = discoveryWalkNode{}
+				p.queue = p.queue[:n]
+				p.mu.Unlock()
+
+				children := runNode(id, node)
+
+				p.mu.Lock()
+				if len(children) > 0 {
+					p.queue = append(p.queue, children...)
+					p.pending += len(children)
+				}
+				p.pending--
+				if p.pending == 0 {
+					p.doneCond.Signal()
+				} else if len(children) > 0 {
+					if len(children) == 1 {
+						p.workCond.Signal()
+					} else {
+						p.workCond.Broadcast()
+					}
+				}
+				p.mu.Unlock()
+			}
+		}(workerID)
+	}
+}
+
+func (p *discoveryWalkPool) runWave(
+	nodes []discoveryWalkNode,
+	runNode func(workerID int, node discoveryWalkNode) []discoveryWalkNode,
+) {
+	if len(nodes) == 0 {
+		return
+	}
+	if p.workers <= 1 {
+		stack := make([]discoveryWalkNode, 0, len(nodes))
+		for i := len(nodes) - 1; i >= 0; i-- {
+			stack = append(stack, nodes[i])
+		}
+		for len(stack) > 0 {
+			n := len(stack) - 1
+			node := stack[n]
+			stack[n] = discoveryWalkNode{}
+			stack = stack[:n]
+			children := runNode(0, node)
+			for i := len(children) - 1; i >= 0; i-- {
+				stack = append(stack, children[i])
+			}
+		}
+		return
+	}
+	p.mu.Lock()
+	for i := len(nodes) - 1; i >= 0; i-- {
+		p.queue = append(p.queue, nodes[i])
+	}
+	p.pending += len(nodes)
+	if len(nodes) == 1 {
+		p.workCond.Signal()
+	} else {
+		p.workCond.Broadcast()
+	}
+	for p.pending > 0 {
+		p.doneCond.Wait()
+	}
+	p.mu.Unlock()
+}
+
+func (p *discoveryWalkPool) close() {
+	if p.workers <= 1 {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	p.workCond.Broadcast()
+	p.mu.Unlock()
+	p.wg.Wait()
+}
+
+func (coordinator *discoveryCoordinator) walkDirectories(roots []discoveryWalkNode, discoverConfigs bool) error {
+	if len(roots) == 0 {
+		return nil
+	}
+
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 2 {
 		workers = 2
@@ -138,33 +208,174 @@ func (coordinator *discoveryCoordinator) processWalkFrontier(nodes []discoveryWa
 	if coordinator.request.SingleThreaded {
 		workers = 1
 	}
-	if workers > len(nodes) {
-		workers = len(nodes)
-	}
-	if workers <= 1 {
-		for index, node := range nodes {
-			results[index] = coordinator.processWalkNode(node, discoverConfigs)
+
+	workerStates := make([]discoveryWorkerState, workers)
+	runNode := func(workerID int, node discoveryWalkNode) []discoveryWalkNode {
+		st := &workerStates[workerID]
+		st.visitedDirs = append(st.visitedDirs, visitedDirectory{
+			directory: node.directory,
+			canonical: node.canonicalDirectory,
+		})
+		result := coordinator.processWalkNode(node, discoverConfigs)
+		if result.err != nil {
+			if st.err == nil {
+				st.err = result.err
+			}
+			return nil
 		}
-		return results
+		st.directoriesVisited += result.directoriesVisited
+		st.directoriesPruned += result.directoriesPruned
+		if result.configFailed {
+			st.configFailed = true
+		}
+		if len(result.files) > 0 {
+			st.files = append(st.files, result.files...)
+		}
+		if result.candidateToAdopt != nil {
+			st.adopted = append(st.adopted, adoptedConfigCandidate{
+				state:     result.candidateToAdopt,
+				directory: node.directory,
+				recursive: node.recursive,
+			})
+		}
+		if result.pending != nil {
+			st.suspended = append(st.suspended, *result.pending)
+			return nil
+		}
+		return result.children
 	}
 
-	jobs := make(chan int)
-	var waitGroup sync.WaitGroup
-	waitGroup.Add(workers)
-	for range workers {
-		go func() {
-			defer waitGroup.Done()
-			for index := range jobs {
-				results[index] = coordinator.processWalkNode(nodes[index], discoverConfigs)
+	pool := newDiscoveryWalkPool(workers)
+	pool.start(runNode)
+	defer pool.close()
+
+	wave := append([]discoveryWalkNode(nil), roots...)
+	sort.Slice(wave, func(i, j int) bool { return wave[i].directory < wave[j].directory })
+
+	for len(wave) > 0 {
+		if err := coordinator.ctx.Err(); err != nil {
+			return err
+		}
+		pool.runWave(wave, runNode)
+
+		var firstErr error
+		var adopted []adoptedConfigCandidate
+		var suspended []suspendedDiscoveryNode
+		newPhysical := make(map[string]string)
+
+		for i := range workerStates {
+			st := &workerStates[i]
+			if st.err != nil && firstErr == nil {
+				firstErr = st.err
 			}
-		}()
+			for _, visited := range st.visitedDirs {
+				if _, exists := coordinator.physicalDirectories[visited.directory]; !exists {
+					if prev, seen := newPhysical[visited.directory]; !seen || visited.canonical < prev {
+						newPhysical[visited.directory] = visited.canonical
+					}
+				}
+			}
+			coordinator.walkStats.directoriesVisited += st.directoriesVisited
+			coordinator.walkStats.directoriesPruned += st.directoriesPruned
+			if st.configFailed {
+				coordinator.targetConfigFailure = true
+			}
+			for _, file := range st.files {
+				coordinator.reachableFiles[file] = true
+			}
+			adopted = append(adopted, st.adopted...)
+			suspended = append(suspended, st.suspended...)
+
+			st.visitedDirs = st.visitedDirs[:0]
+			st.adopted = st.adopted[:0]
+			st.suspended = st.suspended[:0]
+			st.files = st.files[:0]
+			st.directoriesVisited = 0
+			st.directoriesPruned = 0
+			st.configFailed = false
+			st.err = nil
+		}
+		for dir, canonical := range newPhysical {
+			coordinator.physicalDirectories[dir] = canonical
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+
+		if len(adopted) > 1 {
+			sort.Slice(adopted, func(i, j int) bool {
+				if adopted[i].directory != adopted[j].directory {
+					return adopted[i].directory < adopted[j].directory
+				}
+				if adopted[i].state.candidate.path != adopted[j].state.candidate.path {
+					return adopted[i].state.candidate.path < adopted[j].state.candidate.path
+				}
+				return !adopted[i].recursive && adopted[j].recursive
+			})
+		}
+		for _, item := range adopted {
+			if err := coordinator.adoptCandidate(item.state, false); err != nil {
+				return err
+			}
+			candidate := item.state.candidate
+			coordinator.draft.addDirectory(candidate.directory, rslintconfig.DirectoryIdentity{
+				LexicalPath: candidate.directory, CanonicalPath: candidate.physicalDirectory,
+			}, item.recursive)
+		}
+
+		if len(suspended) == 0 {
+			return nil
+		}
+
+		// Sort suspended nodes deterministically so module-loader batch ordering
+		// and catalog adoption remain independent of worker completion order.
+		if len(suspended) > 1 {
+			sort.Slice(suspended, func(i, j int) bool {
+				if suspended[i].node.directory != suspended[j].node.directory {
+					return suspended[i].node.directory < suspended[j].node.directory
+				}
+				if suspended[i].candidate.path != suspended[j].candidate.path {
+					return suspended[i].candidate.path < suspended[j].candidate.path
+				}
+				return !suspended[i].node.recursive && suspended[j].node.recursive
+			})
+		}
+		candidates := make([]configCandidate, len(suspended))
+		for i, item := range suspended {
+			candidates[i] = item.candidate
+		}
+		if err := coordinator.modules.loadCandidates(candidates); err != nil {
+			return err
+		}
+
+		// Overlapping requested roots are intentionally independent routes. The
+		// same lexical directory can carry inherited Git state on one route and
+		// explicit-root reachability on another, so directory-only deduplication
+		// would be incorrect.
+		next := make([]discoveryWalkNode, 0, len(suspended))
+		for _, item := range suspended {
+			state := coordinator.modules.state(item.candidate.path)
+			if state != nil && state.failure == nil {
+				if err := coordinator.adoptCandidate(state, false); err != nil {
+					return err
+				}
+				coordinator.draft.addDirectory(state.candidate.directory, rslintconfig.DirectoryIdentity{
+					LexicalPath: state.candidate.directory, CanonicalPath: state.candidate.physicalDirectory,
+				}, item.node.recursive)
+				item.node.ownerDir = state.candidate.directory
+				item.node.ownerPath = state.candidate.path
+				item.node.ignoreMatcher = state.ignoreMatcher
+				item.node.configFailed = false
+				item.node.ignoreBlockChecked = false
+			} else if state != nil && state.failure != nil {
+				item.node.configFailed = true
+				item.node.ignoreBlockChecked = true
+			}
+			next = append(next, item.node)
+		}
+		wave = next
 	}
-	for index := range nodes {
-		jobs <- index
-	}
-	close(jobs)
-	waitGroup.Wait()
-	return results
+	return nil
 }
 
 func (coordinator *discoveryCoordinator) processWalkNode(node discoveryWalkNode, discoverConfigs bool) discoveryWalkResult {

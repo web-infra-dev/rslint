@@ -3076,3 +3076,111 @@ func goroutineID() int {
 	}
 	return id
 }
+
+type multiConfigConcurrencyFS struct {
+	vfs.FS
+	watched map[string]struct{}
+	release chan struct{}
+	once    sync.Once
+
+	mu        sync.Mutex
+	active    int
+	maxActive int
+}
+
+func (f *multiConfigConcurrencyFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	if _, ok := f.watched[tspath.NormalizePath(path.AsString())]; !ok {
+		return f.FS.GetAccessibleEntries(path)
+	}
+	f.mu.Lock()
+	f.active++
+	if f.active > f.maxActive {
+		f.maxActive = f.active
+	}
+	if f.active == len(f.watched) {
+		f.once.Do(func() { close(f.release) })
+	}
+	f.mu.Unlock()
+
+	select {
+	case <-f.release:
+	case <-time.After(2 * time.Second):
+	}
+	entries := f.FS.GetAccessibleEntries(path)
+
+	f.mu.Lock()
+	f.active--
+	f.mu.Unlock()
+	return entries
+}
+
+func TestDiscoverLintTargetsMultiConfig_ParallelSharedPoolDeterminism(t *testing.T) {
+	files := map[string]string{
+		".git":                   "",
+		".gitignore":             "ignored-by-git/\n",
+		"root/index.ts":          "export const root = 1;\n",
+		"root/README.md":         "# ignored non-lint file\n",
+		"ignored-by-git/skip.ts": "export const skip = 0;\n",
+	}
+	const numPackages = 8
+	for i := range numPackages {
+		pkg := "packages/pkg-" + strconvI(i)
+		files[pkg+"/src/a.ts"] = "export const a = 1;\n"
+		files[pkg+"/src/nested/b.tsx"] = "export const b = 2;\n"
+		files[pkg+"/src/nested/meta.json"] = "{}\n"
+		files[pkg+"/dist/drop.ts"] = "export const drop = 3;\n"
+		files[pkg+"/node_modules/dep/index.ts"] = "export const dep = 4;\n"
+	}
+	root := setupDiscoveryContentFixture(t, files)
+
+	configMap := map[string]rslintconfig.RslintConfig{
+		root: {
+			{Ignores: []string{"**/dist/**"}},
+			{Files: []string{"**/*.ts", "**/*.tsx"}, Rules: rslintconfig.Rules{"no-debugger": "error"}},
+		},
+	}
+	allowDirs := []string{root}
+	watched := make(map[string]struct{}, 2)
+	for i := range numPackages {
+		pkgDir := tspath.ResolvePath(root, "packages/pkg-"+strconvI(i))
+		configMap[pkgDir] = rslintconfig.RslintConfig{
+			{Ignores: []string{"dist/**"}},
+			{Files: []string{"src/**/*.ts", "src/**/*.tsx"}, Rules: rslintconfig.Rules{"no-console": "warn"}},
+		}
+		if i < 2 {
+			// Include overlapping child roots to exercise multi-root dedup determinism.
+			allowDirs = append(allowDirs, tspath.ResolvePath(pkgDir, "src"))
+			watched[pkgDir] = struct{}{}
+		}
+	}
+
+	explicit := []string{tspath.ResolvePath(root, "packages/pkg-0/src/a.ts")}
+	serial := discoverLintTargetsMultiConfig(configMap, nil, osvfs.FS(), explicit, allowDirs, true)
+	assert.Equal(t, len(serial), 1+numPackages*2)
+
+	// Verify shared walkPool walks distinct config roots concurrently.
+	probeFS := &multiConfigConcurrencyFS{
+		FS:      osvfs.FS(),
+		watched: watched,
+		release: make(chan struct{}),
+	}
+	concurrent := discoverLintTargetsMultiConfig(configMap, nil, probeFS, explicit, allowDirs, false)
+	assert.DeepEqual(t, concurrent, serial, cmpopts.IgnoreFields(File{}, "match"))
+	probeFS.mu.Lock()
+	peak := probeFS.maxActive
+	probeFS.mu.Unlock()
+	if peak < 2 {
+		t.Fatalf("shared multi-config walkPool peak concurrency across configs = %d, want >= 2", peak)
+	}
+
+	// Verify repeated parallel runs match serial output deterministically.
+	for attempt := range 8 {
+		got := discoverLintTargetsMultiConfig(configMap, nil, osvfs.FS(), explicit, allowDirs, false)
+		assert.DeepEqual(t, got, serial, cmpopts.IgnoreFields(File{}, "match"))
+		for j := 1; j < len(got); j++ {
+			if got[j-1].Path >= got[j].Path {
+				t.Fatalf("attempt %d not strictly sorted at %d: %q >= %q", attempt, j, got[j-1].Path, got[j].Path)
+			}
+		}
+	}
+}

@@ -1,10 +1,13 @@
 package target
 
-import "sync"
+import (
+	"runtime"
+	"sync"
+)
 
-// walkPool is a fixed-size worker pool with an unbounded internal LIFO queue,
-// used by lint-target discovery to walk directory trees with a bounded number of
-// live goroutines. Properties:
+// workerWalkPool is a fixed-size worker pool with an unbounded internal LIFO
+// queue, used by lint-target discovery to walk directory trees with a bounded
+// number of live goroutines. Properties:
 //
 //   - At most `workers` goroutines exist concurrently.
 //   - submitMany never blocks (queue grows as needed; total memory ~ peak
@@ -14,99 +17,129 @@ import "sync"
 //     idle and the queue is empty.
 //
 // workers=1 degenerates to an effectively serial DFS-style traversal (LIFO
-// pops the most recently submitted dir); the only goroutine is the worker
+// pops the most recently submitted item); the only goroutine is the worker
 // itself. This is what --singleThreaded relies on.
-type walkPool struct {
+type workerWalkPool[T any] struct {
 	mu      sync.Mutex
 	cond    *sync.Cond
-	queue   []string
+	queue   []T
 	idle    int
 	workers int
 	done    bool
 }
 
-func newWalkPool(workers int) *walkPool {
+func newWorkerWalkPool[T any](workers int) *workerWalkPool[T] {
 	if workers < 1 {
 		workers = 1
 	}
-	p := &walkPool{workers: workers}
+	p := &workerWalkPool[T]{workers: workers}
 	p.cond = sync.NewCond(&p.mu)
 	return p
 }
 
-// submitMany appends dirs to the queue and wakes idle workers. Safe to call
+// submitMany appends items to the queue and wakes idle workers. Safe to call
 // from any goroutine.
-func (p *walkPool) submitMany(dirs []string) {
-	if len(dirs) == 0 {
+func (p *workerWalkPool[T]) submitMany(items []T) {
+	if len(items) == 0 {
 		return
 	}
 	p.mu.Lock()
-	p.queue = append(p.queue, dirs...)
+	p.queue = append(p.queue, items...)
 	p.mu.Unlock()
-	if len(dirs) == 1 {
+	if len(items) == 1 {
 		p.cond.Signal()
 	} else {
 		p.cond.Broadcast()
 	}
 }
 
-// take pops a job from the queue, blocking if empty. Returns ("", false)
+// take pops a job from the queue, blocking if empty. Returns (zero, false)
 // only when the queue is empty AND every worker is simultaneously idle —
 // which means no more work will ever appear.
-func (p *walkPool) take() (string, bool) {
+func (p *workerWalkPool[T]) take() (T, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
 		if len(p.queue) > 0 {
 			n := len(p.queue) - 1
-			dir := p.queue[n]
+			item := p.queue[n]
+			var zero T
+			p.queue[n] = zero
 			p.queue = p.queue[:n]
-			return dir, true
+			return item, true
 		}
 		p.idle++
 		if p.idle == p.workers {
 			p.done = true
 			p.cond.Broadcast()
-			return "", false
+			var zero T
+			return zero, false
 		}
 		p.cond.Wait()
 		if p.done {
-			return "", false
+			var zero T
+			return zero, false
 		}
 		p.idle--
 	}
 }
 
-// run drives the worker pool. Each worker pulls jobs and calls work(dir),
-// which returns the child directories to enqueue. Returns when all reachable
-// work is processed.
+// run drives the worker pool. Each worker pulls jobs and calls
+// work(workerID, item), which returns the child jobs to enqueue. Returns when
+// all reachable work is processed.
 //
 // When workers == 1, runs the loop on the calling goroutine directly — no
 // goroutines are spawned at all. This is what --singleThreaded relies on:
 // callers can rely on the Go side spawning no extra goroutines.
-func (p *walkPool) run(work func(string) []string) {
+func (p *workerWalkPool[T]) run(work func(workerID int, item T) []T) {
 	if p.workers == 1 {
 		for {
-			dir, ok := p.take()
+			item, ok := p.take()
 			if !ok {
 				return
 			}
-			p.submitMany(work(dir))
+			p.submitMany(work(0, item))
 		}
 	}
 	var wg sync.WaitGroup
-	for range p.workers {
+	for workerID := range p.workers {
 		wg.Add(1)
-		go func() {
+		go func(id int) {
 			defer wg.Done()
 			for {
-				dir, ok := p.take()
+				item, ok := p.take()
 				if !ok {
 					return
 				}
-				p.submitMany(work(dir))
+				p.submitMany(work(id, item))
 			}
-		}()
+		}(workerID)
 	}
 	wg.Wait()
+}
+
+func targetWalkWorkers(singleThreaded bool) int {
+	if singleThreaded {
+		return 1
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 2 {
+		return 2
+	}
+	return workers
+}
+
+// walkPool specializes workerWalkPool for string directory paths.
+type walkPool struct {
+	*workerWalkPool[string]
+}
+
+func newWalkPool(workers int) *walkPool {
+	return &walkPool{workerWalkPool: newWorkerWalkPool[string](workers)}
+}
+
+func (p *walkPool) run(work func(string) []string) {
+	p.workerWalkPool.run(func(_ int, dir string) []string {
+		return work(dir)
+	})
 }

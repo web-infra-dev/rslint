@@ -2405,3 +2405,125 @@ func BenchmarkTypeScriptProjectDiscoveryFind(b *testing.B) {
 		})
 	}
 }
+
+type entriesProbeCountingFS struct {
+	vfs.FS
+	fileExistsCalls  int
+	entriesCalls     int
+	fileExistsByPath map[string]int
+}
+
+func (f *entriesProbeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	f.fileExistsCalls++
+	if f.fileExistsByPath == nil {
+		f.fileExistsByPath = make(map[string]int)
+	}
+	f.fileExistsByPath[path.AsString()]++
+	return f.FS.FileExists(path)
+}
+
+func (f *entriesProbeCountingFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	f.entriesCalls++
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
+}
+
+func TestConfigProberUsesAccessibleDirectoryEntriesToSkipNegativeProbes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("skips negative FileExists across config-free subdirectories", func(t *testing.T) {
+		t.Parallel()
+
+		root := tspath.NormalizePath(t.TempDir())
+		files := map[string]string{
+			"tsconfig.json":           `{"compilerOptions":{"noLib":true}}`,
+			"js-pkg/jsconfig.json":    `{"compilerOptions":{"noLib":true}}`,
+			"js-pkg/src/nested/js.js": "export const j = 1;\n",
+		}
+		targetFiles := []string{
+			tspath.ResolvePath(root, "js-pkg/src/nested/js.js"),
+		}
+		for i := range 20 {
+			rel := fmt.Sprintf("packages/sub-%02d/deep/leaf/index.ts", i)
+			files[rel] = "export const v = 1;\n"
+			targetFiles = append(targetFiles, tspath.ResolvePath(root, rel))
+		}
+		writeDiscoveryFiles(t, root, files)
+
+		counter := &entriesProbeCountingFS{FS: hostfs.NewCachedDiskFS()}
+		host := newRecordingHost(counter)
+		d := hostfs.NewTypeScriptProjectDiscovery(counter, host.host().ParseConfig)
+		prober := d.NewConfigProber(counter)
+
+		rootCfg := tspath.ResolvePath(root, "tsconfig.json")
+		jsCfg := tspath.ResolvePath(root, "js-pkg/jsconfig.json")
+		for i, targetPath := range targetFiles {
+			cursor := prober.Start(targetPath, root)
+			got := prober.Next(&cursor)
+			want := rootCfg
+			if i == 0 {
+				want = jsCfg
+			}
+			if got != want {
+				t.Fatalf("target %q: Next = %q, want %q", targetPath, got, want)
+			}
+		}
+
+		// Only the two directories actually listing tsconfig.json / jsconfig.json
+		// should trigger FileExists confirmation calls; none of the 60+ config-free
+		// subdirectories should call FileExists.
+		if counter.fileExistsCalls != 2 {
+			t.Fatalf("FileExists calls = %d, want 2 (only listed configs); calls=%v",
+				counter.fileExistsCalls, counter.fileExistsByPath)
+		}
+		if counter.entriesCalls == 0 {
+			t.Fatal("expected GetAccessibleEntriesWithCompleteness to be used")
+		}
+	})
+
+	t.Run("overlay with virtual tsconfig behind realpath alias falls back to FileExists", func(t *testing.T) {
+		t.Parallel()
+
+		const root = "/workspace"
+		baseMap := fstest.MapFS{
+			"workspace/tsconfig.json":     &fstest.MapFile{Data: []byte(`{"compilerOptions":{"noLib":true}}`)},
+			"workspace/alias/src/app.ts":  &fstest.MapFile{Data: []byte("export const a = 1;\n")},
+			"workspace/alias/sibling.txt": &fstest.MapFile{Data: []byte("non-empty dir\n")},
+		}
+		baseFS := hostfs.CachedFS(iovfs.From(baseMap, tspath.CaseSensitive))
+		aliasCfg := root + "/alias/tsconfig.json"
+		realCfg := root + "/real/tsconfig.json"
+		aliasedBase := &realpathOverrideFS{
+			FS: baseFS,
+			realPaths: map[string]string{
+				aliasCfg: realCfg,
+			},
+		}
+		overlay := hostfs.NewTypedOverlayVFS(aliasedBase, map[string]string{
+			realCfg: `{"compilerOptions":{"noLib":true},"files":["src/app.ts"]}`,
+		})
+		host := newRecordingHost(overlay)
+		d := hostfs.NewTypeScriptProjectDiscovery(overlay, host.host().ParseConfig)
+		prober := d.NewConfigProber(overlay)
+
+		cursor := prober.Start(root+"/alias/src/app.ts", root)
+		if got := prober.Next(&cursor); got != aliasCfg {
+			t.Fatalf("aliased virtual tsconfig Next = %q, want %q", got, aliasCfg)
+		}
+	})
+}
+
+type realpathOverrideFS struct {
+	vfs.FS
+	realPaths map[string]string
+}
+
+func (f *realpathOverrideFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if mapped, ok := f.realPaths[path.AsString()]; ok {
+		return tspath.RootedPathFromAbsolute(mapped)
+	}
+	return f.FS.Realpath(path)
+}
+
+func (f *realpathOverrideFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
+	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
+}

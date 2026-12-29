@@ -2,15 +2,488 @@ package target
 
 import (
 	"path"
-	"runtime"
 	"sort"
-	"sync"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
+
+type lintWalkRoot struct {
+	order                int
+	configDir            string
+	scanRoot             string
+	normalizedScanRoot   string
+	resolvedAllowDirs    []rslintconfig.DirectoryIdentity
+	directWalkRoot       rslintconfig.DirectoryIdentity
+	gitWalkRoot          rslintconfig.DirectoryIdentity
+	directWalkProjection bool
+	targetMatcher        rslintconfig.TargetMatcher
+	allowFileSet         map[string]*explicitLintTarget
+	stopWalkDirs         []string
+	useCaseSensitive     bool
+	fsys                 vfs.FS
+	pathSpaces           *rslintconfig.PathSpaceSnapshot
+
+	ownerIndex             *OwnerIndex
+	assignedExplicitOwners map[tspath.PathKey]string
+}
+
+type lintWalkJob struct {
+	root     *lintWalkRoot
+	walkPath string
+}
+
+type walkedTarget struct {
+	order int
+	file  File
+}
+
+func exactPathComparisonKey(filePath string) string {
+	return hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
+}
+
+func normalizeDiscoveredTarget(target File, configDir string) File {
+	target.Path = tspath.NormalizePath(target.Path)
+	if target.CanonicalPath == "" {
+		target.CanonicalPath = target.Path
+	} else {
+		target.CanonicalPath = tspath.NormalizePath(target.CanonicalPath)
+	}
+	if target.CanonicalParentPath == "" {
+		target.CanonicalParentPath = tspath.GetDirectoryPath(target.CanonicalPath)
+	} else {
+		target.CanonicalParentPath = tspath.NormalizePath(target.CanonicalParentPath)
+	}
+	target.ConfigDirectory = configDir
+	return target
+}
+
+func buildAllowFileSet(explicitFiles []*explicitLintTarget) map[string]*explicitLintTarget {
+	if explicitFiles == nil {
+		return nil
+	}
+	allowFileSet := make(map[string]*explicitLintTarget, len(explicitFiles))
+	for _, explicitFile := range explicitFiles {
+		if explicitFile == nil {
+			continue
+		}
+		key := exactPathComparisonKey(explicitFile.target.Path)
+		if _, exists := allowFileSet[key]; !exists {
+			allowFileSet[key] = explicitFile
+		}
+	}
+	return allowFileSet
+}
+
+func collectExplicitTargets(
+	explicitFiles []*explicitLintTarget,
+	configDir string,
+	scanRoot string,
+	useCaseSensitive bool,
+	targetMatcher rslintconfig.TargetMatcher,
+) []File {
+	if len(explicitFiles) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(explicitFiles))
+	targets := make([]File, 0, len(explicitFiles))
+	for _, explicitFile := range explicitFiles {
+		if explicitFile == nil {
+			continue
+		}
+		key := exactPathComparisonKey(explicitFile.target.Path)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if explicitFile.selectedBy(configDir, scanRoot, useCaseSensitive, targetMatcher) {
+			targets = append(targets, normalizeDiscoveredTarget(explicitFile.target, configDir))
+		}
+	}
+	return targets
+}
+
+func prepareLintWalkRoot(
+	order int,
+	configDir string,
+	scanRoot string,
+	fsys vfs.FS,
+	targetMatcher rslintconfig.TargetMatcher,
+	allowFileSet map[string]*explicitLintTarget,
+	allowDirs []rslintconfig.DirectoryIdentity,
+	stopDirs []string,
+	useCaseSensitive bool,
+	pathSpaces *rslintconfig.PathSpaceSnapshot,
+	ownerIndex *OwnerIndex,
+	assignedExplicitOwners map[tspath.PathKey]string,
+) []lintWalkJob {
+	if scanRoot == "" {
+		scanRoot = configDir
+	}
+	directWalkRoot := frozenWalkRoot(scanRoot, allowDirs, pathSpaces)
+	gitWalkRoot := directWalkRoot
+	if len(allowDirs) == 1 {
+		gitWalkRoot = allowDirs[0]
+	}
+	directWalkProjection := allowDirs == nil
+	if len(allowDirs) == 1 &&
+		rslintconfig.ExactPathID(allowDirs[0].LexicalPath) == rslintconfig.ExactPathID(scanRoot) {
+		directWalkRoot = allowDirs[0]
+		directWalkProjection = true
+	}
+
+	normalizedScanRoot := normalizeWalkPath(scanRoot)
+	root := &lintWalkRoot{
+		order:                  order,
+		configDir:              configDir,
+		scanRoot:               scanRoot,
+		normalizedScanRoot:     normalizedScanRoot,
+		resolvedAllowDirs:      allowDirs,
+		directWalkRoot:         directWalkRoot,
+		gitWalkRoot:            gitWalkRoot,
+		directWalkProjection:   directWalkProjection,
+		targetMatcher:          targetMatcher,
+		allowFileSet:           allowFileSet,
+		stopWalkDirs:           normalizeStopWalkDirs(normalizedScanRoot, stopDirs, useCaseSensitive),
+		useCaseSensitive:       useCaseSensitive,
+		fsys:                   fsys,
+		pathSpaces:             pathSpaces,
+		ownerIndex:             ownerIndex,
+		assignedExplicitOwners: assignedExplicitOwners,
+	}
+
+	walkRoots := discoverWalkRoots(directWalkRoot, allowDirs)
+	walkRoots = filterInitialWalkRoots(
+		walkRoots,
+		func(walkPath string) bool {
+			fullPath := tspath.NormalizePath(tspath.CombinePaths(root.normalizedScanRoot, walkPath))
+			return root.allProjectedDirectoriesMatch(
+				fullPath, root.physicalWalkPath(walkPath, fullPath),
+				func(directory rslintconfig.DirectoryIdentity) bool {
+					return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, root.scanRoot, root.useCaseSensitive)
+				},
+			)
+		},
+		func(walkPath string) bool {
+			fullPath := tspath.NormalizePath(tspath.CombinePaths(root.normalizedScanRoot, walkPath))
+			return root.allProjectedDirectoriesMatch(
+				fullPath, root.physicalWalkPath(walkPath, fullPath),
+				root.targetMatcher.CanPruneDirectory,
+			)
+		},
+		root.stopWalkDirs,
+		useCaseSensitive,
+	)
+	if len(walkRoots) == 0 {
+		return nil
+	}
+	jobs := make([]lintWalkJob, len(walkRoots))
+	for i, walkPath := range walkRoots {
+		jobs[i] = lintWalkJob{root: root, walkPath: walkPath}
+	}
+	return jobs
+}
+
+func (r *lintWalkRoot) physicalWalkPath(walkPath string, fullPath string) string {
+	for current := fullPath; current != ""; current = tspath.GetDirectoryPath(current) {
+		if rslintconfig.ExactPathID(current) == rslintconfig.ExactPathID(r.directWalkRoot.LexicalPath) {
+			break
+		}
+		if physical, frozen := r.pathSpaces.PhysicalDirectory(current); frozen {
+			relative, within := rslintconfig.RelativePathWithinConfigRoot(fullPath, current, true)
+			if within {
+				return tspath.ResolvePath(physical, relative)
+			}
+		}
+		if parent := tspath.GetDirectoryPath(current); parent == current {
+			break
+		}
+	}
+	return tspath.ResolvePath(r.directWalkRoot.CanonicalPath, walkPath)
+}
+
+func (r *lintWalkRoot) allProjectedDirectoriesMatch(
+	fullPath string,
+	physicalPath string,
+	predicate func(rslintconfig.DirectoryIdentity) bool,
+) bool {
+	if r.directWalkProjection {
+		return predicate(rslintconfig.DirectoryIdentity{LexicalPath: fullPath, CanonicalPath: physicalPath})
+	}
+	projections := projectPathThroughRequestedDirectories(
+		fullPath, physicalPath, r.resolvedAllowDirs, r.useCaseSensitive,
+	)
+	if len(projections) == 0 {
+		return false
+	}
+	for _, projection := range projections {
+		if !predicate(rslintconfig.DirectoryIdentity{LexicalPath: projection, CanonicalPath: physicalPath}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lintWalkJob {
+	dirFullPath := tspath.NormalizePath(tspath.CombinePaths(r.normalizedScanRoot, walkPath))
+	physicalDirectory := r.physicalWalkPath(walkPath, dirFullPath)
+
+	var directProjBuf [1]string
+	var dirProjections []string
+	if r.directWalkProjection {
+		directProjBuf[0] = dirFullPath
+		dirProjections = directProjBuf[:]
+	} else {
+		dirProjections = projectPathThroughRequestedDirectories(
+			dirFullPath, physicalDirectory, r.resolvedAllowDirs, r.useCaseSensitive,
+		)
+	}
+
+	gitEntryBlocked := false
+	if len(dirProjections) > 0 {
+		gitEntryBlocked = true
+		for _, projection := range dirProjections {
+			if !r.targetMatcher.GitEntryBlocked(
+				rslintconfig.DirectoryIdentity{LexicalPath: projection, CanonicalPath: physicalDirectory},
+				r.gitWalkRoot,
+			) {
+				gitEntryBlocked = false
+				break
+			}
+		}
+	}
+
+	if r.fsys == nil {
+		return nil
+	}
+	accessible := hostfs.VFSGetAccessibleEntries(r.fsys, physicalDirectory)
+
+	var childJobs []lintWalkJob
+	parentRealPath := ""
+	for _, name := range accessible.Directories {
+		if rslintconfig.IsDefaultExcludedDirectoryName(name, r.useCaseSensitive) {
+			continue
+		}
+		childPath := path.Join(walkPath, name)
+		if isStoppedWalkPath(childPath, r.stopWalkDirs, r.useCaseSensitive) {
+			continue
+		}
+		if isSymlinkLintDirectory(r.fsys, physicalDirectory, name, accessible.Symlinks, &parentRealPath, r.useCaseSensitive) {
+			continue
+		}
+		childFullPath := tspath.NormalizePath(tspath.CombinePaths(r.normalizedScanRoot, childPath))
+		childPhysical := tspath.CombinePaths(physicalDirectory, name)
+		if r.allProjectedDirectoriesMatch(childFullPath, childPhysical, r.targetMatcher.CanPruneDirectoryEntry) {
+			continue
+		}
+		childJobs = append(childJobs, lintWalkJob{root: r, walkPath: childPath})
+	}
+
+	if len(accessible.Files) == 0 {
+		return childJobs
+	}
+
+	// Hoist directory-level default-exclusion checks out of the per-file loop.
+	var nonExcludedDirProjections []string
+	if len(dirProjections) == 1 {
+		if !rslintconfig.IsDefaultExcludedPath(dirProjections[0], r.scanRoot, r.useCaseSensitive) {
+			nonExcludedDirProjections = dirProjections
+		}
+	} else if len(dirProjections) > 1 {
+		for _, projection := range dirProjections {
+			if !rslintconfig.IsDefaultExcludedPath(projection, r.scanRoot, r.useCaseSensitive) {
+				nonExcludedDirProjections = append(nonExcludedDirProjections, projection)
+			}
+		}
+	}
+
+	if len(nonExcludedDirProjections) == 0 && (len(dirProjections) > 0 || r.allowFileSet == nil) {
+		return childJobs
+	}
+
+	// A leaf symlink changes the file identity, never its containing directory.
+	canonicalParentPath := tspath.NormalizePath(physicalDirectory)
+	if len(canonicalParentPath) > tspath.GetRootLength(canonicalParentPath) {
+		canonicalParentPath = tspath.RemoveTrailingDirectorySeparator(canonicalParentPath)
+	}
+
+	for _, name := range accessible.Files {
+		if !rslintconfig.IsSupportedLintFile(name) {
+			continue
+		}
+		if rslintconfig.IsDefaultExcludedDirectoryName(name, r.useCaseSensitive) {
+			continue
+		}
+		needsRealpath := accessible.Symlinks == nil
+		if !needsRealpath {
+			_, needsRealpath = accessible.Symlinks[name]
+		}
+		r.processFile(
+			name,
+			dirFullPath,
+			physicalDirectory,
+			canonicalParentPath,
+			nonExcludedDirProjections,
+			len(dirProjections) == 0,
+			needsRealpath,
+			gitEntryBlocked,
+			out,
+		)
+	}
+
+	return childJobs
+}
+
+func (r *lintWalkRoot) processFile(
+	name string,
+	dirFullPath string,
+	physicalDirectory string,
+	canonicalParentPath string,
+	nonExcludedDirProjections []string,
+	noDirProjections bool,
+	needsRealpath bool,
+	gitEntryBlocked bool,
+	out *[]walkedTarget,
+) {
+	var fallbackBuf [1]string
+	var fileProjections []string
+	if noDirProjections {
+		fullPath := tspath.NormalizePath(tspath.CombinePaths(dirFullPath, name))
+		if _, ok := r.allowFileSet[exactPathComparisonKey(fullPath)]; !ok {
+			return
+		}
+		if rslintconfig.IsDefaultExcludedPath(fullPath, r.scanRoot, r.useCaseSensitive) {
+			return
+		}
+		fallbackBuf[0] = fullPath
+		fileProjections = fallbackBuf[:]
+	}
+
+	physicalPath := tspath.CombinePaths(physicalDirectory, name)
+	canonicalPath := physicalPath
+	if needsRealpath && r.fsys != nil {
+		if resolved := hostfs.VFSRealpath(r.fsys, physicalPath); resolved != "" {
+			canonicalPath = resolved
+		}
+	}
+	canonicalPath = tspath.NormalizePath(canonicalPath)
+
+	emitProjection := func(projection string) {
+		target := File{
+			PathIdentity: rslintconfig.PathIdentity{
+				Path:                projection,
+				CanonicalPath:       canonicalPath,
+				CanonicalParentPath: canonicalParentPath,
+			},
+			ConfigDirectory: r.configDir,
+		}
+		match := r.targetMatcher.MatchFileWithGitEntryBlock(target.Identity(), gitEntryBlocked)
+		if !match.Selected() || match.GloballyIgnored() {
+			return
+		}
+		if r.ownerIndex != nil {
+			targetID := hostfs.PathKey(target.Path, "", tspath.CaseSensitive)
+			if assignedOwner, assigned := r.assignedExplicitOwners[targetID]; assigned {
+				if assignedOwner != r.configDir {
+					return
+				}
+			} else {
+				ownerDir, _ := r.ownerIndex.Resolve(target.Identity())
+				if ownerDir != r.configDir {
+					return
+				}
+			}
+		}
+		target.match = new(rslintconfig.TargetMatch)
+		*target.match = match
+		*out = append(*out, walkedTarget{order: r.order, file: target})
+	}
+
+	if noDirProjections {
+		emitProjection(fileProjections[0])
+		return
+	}
+	for _, dirProj := range nonExcludedDirProjections {
+		emitProjection(tspath.NormalizePath(tspath.CombinePaths(dirProj, name)))
+	}
+}
+
+func executeLintWalkJobs(jobs []lintWalkJob, singleThreaded bool) [][]walkedTarget {
+	if len(jobs) == 0 {
+		return nil
+	}
+	workers := targetWalkWorkers(singleThreaded)
+	pool := newWorkerWalkPool[lintWalkJob](workers)
+	workerTargets := make([][]walkedTarget, workers)
+
+	// Submit in reverse so LIFO pops root 0 first when workers == 1.
+	initial := make([]lintWalkJob, len(jobs))
+	for i, job := range jobs {
+		initial[len(jobs)-1-i] = job
+	}
+	pool.submitMany(initial)
+	pool.run(func(workerID int, job lintWalkJob) []lintWalkJob {
+		return job.root.walkDirectory(job.walkPath, &workerTargets[workerID])
+	})
+	return workerTargets
+}
+
+func mergeLintTargets(
+	explicit []File,
+	workerBatches [][]walkedTarget,
+	returnNilWhenEmpty bool,
+) []File {
+	total := len(explicit)
+	for _, batch := range workerBatches {
+		total += len(batch)
+	}
+	if total == 0 {
+		if returnNilWhenEmpty {
+			return nil
+		}
+		return []File{}
+	}
+
+	seen := make(map[tspath.PathKey]int, total)
+	result := make([]File, 0, total)
+	winnerOrder := make([]int, 0, total)
+
+	// Explicit targets establish their frozen identity before any overlapping
+	// directory walk can discover the same lexical path.
+	for _, target := range explicit {
+		key := hostfs.PathKey(target.Path, "", tspath.CaseSensitive)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = len(result)
+		result = append(result, target)
+		winnerOrder = append(winnerOrder, -1)
+	}
+
+	for _, batch := range workerBatches {
+		for _, item := range batch {
+			key := hostfs.PathKey(item.file.Path, "", tspath.CaseSensitive)
+			if idx, exists := seen[key]; exists {
+				if item.order < winnerOrder[idx] ||
+					(item.order == winnerOrder[idx] && item.file.Path < result[idx].Path) {
+					result[idx] = item.file
+					winnerOrder[idx] = item.order
+				}
+				continue
+			}
+			seen[key] = len(result)
+			result = append(result, item.file)
+			winnerOrder = append(winnerOrder, item.order)
+		}
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Path < result[j].Path
+	})
+	return result
+}
 
 func discoverLintTargetsWithPreparedFiles(
 	config rslintconfig.RslintConfig,
@@ -29,338 +502,50 @@ func discoverLintTargetsWithPreparedFiles(
 	if scanRoot == "" {
 		scanRoot = configDir
 	}
-	if allowDirs == nil {
-		return discoverLintTargetsWithinRoot(
-			config, configDir, scanRoot, fsys, explicitFiles, nil, stopDirs, singleThreaded, pathSpaces, gitPolicy,
-		)
-	}
-
-	targets := []File{}
-	if explicitFiles != nil {
-		targets = discoverLintTargetsWithinRoot(
-			config, configDir, scanRoot, fsys, explicitFiles, nil, stopDirs, singleThreaded, pathSpaces, gitPolicy,
-		)
-	}
-	if len(allowDirs) == 0 {
-		return targets
-	}
-
 	useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
 	targetMatcher := mustTargetMatcher(config, configDir, fsys, pathSpaces, gitPolicy)
-	for _, root := range allowDirs {
+
+	var explicitTargets []File
+	if explicitFiles != nil {
+		explicitTargets = collectExplicitTargets(explicitFiles, configDir, scanRoot, useCaseSensitive, targetMatcher)
+		if allowDirs == nil {
+			return mergeLintTargets(explicitTargets, nil, false)
+		}
+	}
+
+	if allowDirs == nil {
+		jobs := prepareLintWalkRoot(
+			0, configDir, scanRoot, fsys, targetMatcher, nil, nil,
+			stopDirs, useCaseSensitive, pathSpaces, nil, nil,
+		)
+		return mergeLintTargets(explicitTargets, executeLintWalkJobs(jobs, singleThreaded), false)
+	}
+	if len(allowDirs) == 0 {
+		return mergeLintTargets(explicitTargets, nil, false)
+	}
+
+	var allJobs []lintWalkJob
+	for rootOrder, root := range allowDirs {
 		if rslintconfig.IsDefaultExcludedPath(root.LexicalPath, scanRoot, useCaseSensitive) ||
 			targetMatcher.CanPruneDirectory(root) {
 			continue
 		}
-		targets = append(targets, discoverLintTargetsWithinRoot(
-			config,
+		jobs := prepareLintWalkRoot(
+			rootOrder,
 			configDir,
-			root.LexicalPath,
+			tspath.NormalizePath(root.LexicalPath),
 			fsys,
+			targetMatcher,
 			nil,
 			[]rslintconfig.DirectoryIdentity{root},
 			stopDirs,
-			singleThreaded,
+			useCaseSensitive,
 			pathSpaces,
-			gitPolicy,
-		)...)
-	}
-
-	seen := make(map[string]struct{}, len(targets))
-	deduplicated := targets[:0]
-	for _, target := range targets {
-		key := rslintconfig.ExactPathID(target.Path)
-		if _, exists := seen[key]; exists {
-			continue
-		}
-		seen[key] = struct{}{}
-		deduplicated = append(deduplicated, target)
-	}
-	sort.Slice(deduplicated, func(i, j int) bool {
-		return deduplicated[i].Path < deduplicated[j].Path
-	})
-	return deduplicated
-}
-
-func discoverLintTargetsWithinRoot(
-	config rslintconfig.RslintConfig,
-	configDir string,
-	scanRoot string,
-	fsys vfs.FS,
-	explicitFiles []*explicitLintTarget,
-	allowDirs []rslintconfig.DirectoryIdentity,
-	stopDirs []string,
-	singleThreaded bool,
-	pathSpaces *rslintconfig.PathSpaceSnapshot,
-	gitPolicy *rslintconfig.GitPolicy,
-) []File {
-	useCaseSensitive := hostfs.VFSCaseSensitive(fsys)
-	comparisonKey := func(filePath string) string {
-		return hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
-	}
-	configDir = tspath.NormalizePath(configDir)
-	scanRoot = tspath.NormalizePath(scanRoot)
-	if scanRoot == "" {
-		scanRoot = configDir
-	}
-
-	resolvedAllowDirs := allowDirs
-	directWalkRoot := frozenWalkRoot(scanRoot, allowDirs, pathSpaces)
-	gitWalkRoot := directWalkRoot
-	if len(allowDirs) == 1 {
-		gitWalkRoot = allowDirs[0]
-	}
-	directWalkProjection := allowDirs == nil
-	if len(resolvedAllowDirs) == 1 &&
-		rslintconfig.ExactPathID(resolvedAllowDirs[0].LexicalPath) == rslintconfig.ExactPathID(scanRoot) {
-		directWalkRoot = resolvedAllowDirs[0]
-		directWalkProjection = true
-	}
-
-	targetMatcher := mustTargetMatcher(config, configDir, fsys, pathSpaces, gitPolicy)
-
-	var allowFileSet map[string]*explicitLintTarget
-	if explicitFiles != nil {
-		allowFileSet = make(map[string]*explicitLintTarget, len(explicitFiles))
-		for _, explicitFile := range explicitFiles {
-			if explicitFile == nil {
-				continue
-			}
-			key := comparisonKey(explicitFile.target.Path)
-			if _, exists := allowFileSet[key]; !exists {
-				allowFileSet[key] = explicitFile
-			}
-		}
-	}
-
-	targetFiles := []File{}
-	seenTargets := make(map[string]struct{})
-	addTarget := func(target File) {
-		target.Path = tspath.NormalizePath(target.Path)
-		if target.CanonicalPath == "" {
-			target.CanonicalPath = target.Path
-		} else {
-			target.CanonicalPath = tspath.NormalizePath(target.CanonicalPath)
-		}
-		if target.CanonicalParentPath == "" {
-			target.CanonicalParentPath = tspath.GetDirectoryPath(target.CanonicalPath)
-		} else {
-			target.CanonicalParentPath = tspath.NormalizePath(target.CanonicalParentPath)
-		}
-		key := comparisonKey(target.Path)
-		if _, seen := seenTargets[key]; seen {
-			return
-		}
-		seenTargets[key] = struct{}{}
-		target.ConfigDirectory = configDir
-		targetFiles = append(targetFiles, target)
-	}
-
-	addExplicitTargets := func() {
-		for _, explicitFile := range allowFileSet {
-			if explicitFile.selectedBy(
-				configDir,
-				scanRoot,
-				useCaseSensitive,
-				targetMatcher,
-			) {
-				addTarget(explicitFile.target)
-			}
-		}
-	}
-
-	// Literal targets establish their frozen identity before any overlapping
-	// directory walk can discover the same lexical path with a later filesystem
-	// observation. The file-only case then returns immediately (lint-staged).
-	if allowFileSet != nil {
-		addExplicitTargets()
-		if allowDirs == nil {
-			sort.Slice(targetFiles, func(i, j int) bool { return targetFiles[i].Path < targetFiles[j].Path })
-			return targetFiles
-		}
-	}
-
-	normalizedScanRoot := normalizeWalkPath(scanRoot)
-	physicalWalkPath := func(walkPath string) string {
-		fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
-		for current := fullPath; current != ""; current = tspath.GetDirectoryPath(current) {
-			if rslintconfig.ExactPathID(current) == rslintconfig.ExactPathID(directWalkRoot.LexicalPath) {
-				break
-			}
-			if physical, frozen := pathSpaces.PhysicalDirectory(current); frozen {
-				relative, within := rslintconfig.RelativePathWithinConfigRoot(fullPath, current, true)
-				if within {
-					return tspath.ResolvePath(physical, relative)
-				}
-			}
-			if parent := tspath.GetDirectoryPath(current); parent == current {
-				break
-			}
-		}
-		return tspath.ResolvePath(directWalkRoot.CanonicalPath, walkPath)
-	}
-
-	var (
-		targetMu  sync.Mutex
-		dirIgnore sync.Map // map[string]bool — pattern check cache
-	)
-
-	stopWalkDirs := normalizeStopWalkDirs(normalizedScanRoot, stopDirs, useCaseSensitive)
-
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 2 {
-		workers = 2
-	}
-	if singleThreaded {
-		workers = 1
-	}
-
-	pathProjectionsForWalk := func(fullPath, physicalPath string) []string {
-		if directWalkProjection {
-			return []string{fullPath}
-		}
-		return projectPathThroughRequestedDirectories(
-			fullPath, physicalPath, resolvedAllowDirs, useCaseSensitive,
+			nil,
+			nil,
 		)
-	}
-	allProjectedDirectoriesMatch := func(
-		fullPath, physicalPath string,
-		predicate func(rslintconfig.DirectoryIdentity) bool,
-	) bool {
-		if directWalkProjection {
-			return predicate(rslintconfig.DirectoryIdentity{LexicalPath: fullPath, CanonicalPath: physicalPath})
-		}
-		projections := pathProjectionsForWalk(fullPath, physicalPath)
-		if len(projections) == 0 {
-			return false
-		}
-		for _, projection := range projections {
-			if !predicate(rslintconfig.DirectoryIdentity{LexicalPath: projection, CanonicalPath: physicalPath}) {
-				return false
-			}
-		}
-		return true
+		allJobs = append(allJobs, jobs...)
 	}
 
-	processFile := func(walkPath, physicalPath string, needsRealpath, gitEntryBlocked bool) {
-		fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
-		projections := pathProjectionsForWalk(fullPath, physicalPath)
-		if len(projections) == 0 {
-			if allowFileSet == nil {
-				return
-			}
-			if _, ok := allowFileSet[comparisonKey(fullPath)]; !ok {
-				return
-			}
-			projections = []string{fullPath}
-		}
-		canonicalPath := physicalPath
-		if needsRealpath && fsys != nil {
-			if resolved := hostfs.VFSRealpath(fsys, physicalPath); resolved != "" {
-				canonicalPath = resolved
-			}
-		}
-		// A leaf symlink changes the file identity, never its containing directory.
-		canonicalParentPath := tspath.GetDirectoryPath(physicalPath)
-		for _, projection := range projections {
-			if rslintconfig.IsDefaultExcludedPath(projection, scanRoot, useCaseSensitive) {
-				continue
-			}
-			target := File{
-				PathIdentity: rslintconfig.PathIdentity{
-					Path:                projection,
-					CanonicalPath:       canonicalPath,
-					CanonicalParentPath: canonicalParentPath,
-				},
-				ConfigDirectory: configDir,
-			}
-			if !rslintconfig.IsSupportedLintFile(target.Path) {
-				continue
-			}
-			match := targetMatcher.MatchFileWithGitEntryBlock(target.Identity(), gitEntryBlocked)
-			if !match.Selected() || match.GloballyIgnored() {
-				continue
-			}
-			target.match = new(rslintconfig.TargetMatch)
-			*target.match = match
-
-			targetMu.Lock()
-			addTarget(target)
-			targetMu.Unlock()
-		}
-	}
-
-	work := func(walkPath string) []string {
-		physicalDirectory := physicalWalkPath(walkPath)
-		gitEntryBlocked := allProjectedDirectoriesMatch(
-			tspath.CombinePaths(normalizedScanRoot, walkPath), physicalDirectory,
-			func(directory rslintconfig.DirectoryIdentity) bool {
-				return targetMatcher.GitEntryBlocked(directory, gitWalkRoot)
-			},
-		)
-		entries := readLintDirectory(fsys, physicalDirectory)
-
-		var childDirs []string
-		for _, e := range entries {
-			name := e.name
-			if e.directory {
-				if rslintconfig.IsDefaultExcludedDirectoryName(name, useCaseSensitive) {
-					continue
-				}
-				childPath := path.Join(walkPath, name)
-				if isStoppedWalkPath(childPath, stopWalkDirs, useCaseSensitive) {
-					continue
-				}
-				if cached, ok := dirIgnore.Load(childPath); ok {
-					blocked, _ := cached.(bool)
-					if blocked {
-						continue
-					}
-				} else {
-					childFullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, childPath))
-					blocked := allProjectedDirectoriesMatch(
-						childFullPath, tspath.CombinePaths(physicalDirectory, name),
-						targetMatcher.CanPruneDirectoryEntry,
-					)
-					dirIgnore.Store(childPath, blocked)
-					if blocked {
-						continue
-					}
-				}
-				childDirs = append(childDirs, childPath)
-			} else {
-				processFile(path.Join(walkPath, name), tspath.CombinePaths(physicalDirectory, name), e.needsRealpath, gitEntryBlocked)
-			}
-		}
-		return childDirs
-	}
-
-	pool := newWalkPool(workers)
-	walkRoots := discoverWalkRoots(directWalkRoot, allowDirs)
-	walkRoots = filterInitialWalkRoots(
-		walkRoots,
-		func(walkPath string) bool {
-			fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
-			return allProjectedDirectoriesMatch(
-				fullPath, physicalWalkPath(walkPath),
-				func(directory rslintconfig.DirectoryIdentity) bool {
-					return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, scanRoot, useCaseSensitive)
-				},
-			)
-		},
-		func(walkPath string) bool {
-			fullPath := tspath.NormalizePath(tspath.CombinePaths(normalizedScanRoot, walkPath))
-			return allProjectedDirectoriesMatch(
-				fullPath, physicalWalkPath(walkPath),
-				targetMatcher.CanPruneDirectory,
-			)
-		},
-		stopWalkDirs,
-		useCaseSensitive,
-	)
-	pool.submitMany(walkRoots)
-	pool.run(work)
-
-	sort.Slice(targetFiles, func(i, j int) bool { return targetFiles[i].Path < targetFiles[j].Path })
-	return targetFiles
+	return mergeLintTargets(explicitTargets, executeLintWalkJobs(allJobs, singleThreaded), false)
 }

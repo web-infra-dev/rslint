@@ -63,11 +63,12 @@ func (matcher GlobalIgnoreMatcher) ReopensDirectoryNode(directory string, canoni
 // It does not authorize loading a hidden config module or reading hidden Git
 // sources; those retain their separate directory-node and raw cursor gates.
 func (matcher GlobalIgnoreMatcher) MayReopenGitDescendants(directory string, canonicalDirectory string) bool {
-	if matcher.resolver == nil || matcher.BlocksDirectory(directory, canonicalDirectory) {
+	if matcher.resolver == nil || len(matcher.resolver.globalEntryIndexes) == 0 || matcher.BlocksDirectory(directory, canonicalDirectory) {
 		return false
 	}
 	resolver := matcher.resolver
-	target, matches := resolver.resolvePathSpaces(directory, canonicalDirectory, true)
+	var matchBuf [4]configTargetMatch
+	target, matches := resolver.resolvePathSpacesInto(directory, canonicalDirectory, true, matchBuf[:0])
 	for _, index := range resolver.globalEntryIndexes {
 		entry := resolver.entries[index]
 		if entry.configArrayBaseIndex >= 0 {
@@ -104,7 +105,8 @@ func (matcher GlobalIgnoreMatcher) IgnoresFile(file PathIdentity) bool {
 	if matcher.resolver == nil {
 		return false
 	}
-	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParent(file.Path, file.CanonicalPath, file.CanonicalParentPath, false)
+	var matchBuf [4]configTargetMatch
+	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParentInto(file.Path, file.CanonicalPath, file.CanonicalParentPath, false, matchBuf[:0])
 	return matcher.resolver.globallyIgnores(target, matches, false)
 }
 
@@ -114,7 +116,8 @@ func (matcher GlobalIgnoreMatcher) ReopensGitignoredFile(file PathIdentity) bool
 	if matcher.resolver == nil {
 		return false
 	}
-	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParent(file.Path, file.CanonicalPath, file.CanonicalParentPath, false)
+	var matchBuf [4]configTargetMatch
+	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParentInto(file.Path, file.CanonicalPath, file.CanonicalParentPath, false, matchBuf[:0])
 	return !matcher.resolver.globallyIgnores(target, matches, true)
 }
 

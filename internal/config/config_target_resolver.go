@@ -413,11 +413,13 @@ func (resolver *configTargetResolver) resolveTarget(
 }
 
 func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered PathIdentity, gitEntryBlocked bool) configTargetDecision {
-	target, matches := resolver.resolvePathSpacesWithCanonicalParent(
+	var matchBuf [4]configTargetMatch
+	target, matches := resolver.resolvePathSpacesWithCanonicalParentInto(
 		discovered.Path,
 		discovered.CanonicalPath,
 		discovered.CanonicalParentPath,
 		false,
+		matchBuf[:0],
 	)
 
 	decision := configTargetDecision{selected: isDefaultLintFile(target.path)}
@@ -467,24 +469,27 @@ func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered 
 	return decision
 }
 
-func (resolver *configTargetResolver) resolvePathSpaces(
+func (resolver *configTargetResolver) resolvePathSpacesInto(
 	path string,
 	canonicalPath string,
 	directory bool,
+	buf []configTargetMatch,
 ) (configTargetIdentity, []configTargetMatch) {
-	return resolver.resolvePathSpacesWithCanonicalParent(
+	return resolver.resolvePathSpacesWithCanonicalParentInto(
 		path,
 		canonicalPath,
 		"",
 		directory,
+		buf,
 	)
 }
 
-func (resolver *configTargetResolver) resolvePathSpacesWithCanonicalParent(
+func (resolver *configTargetResolver) resolvePathSpacesWithCanonicalParentInto(
 	path string,
 	canonicalPath string,
 	canonicalParentPath string,
 	directory bool,
+	buf []configTargetMatch,
 ) (configTargetIdentity, []configTargetMatch) {
 	path = tspath.NormalizePath(path)
 	if canonicalPath != "" {
@@ -497,7 +502,12 @@ func (resolver *configTargetResolver) resolvePathSpacesWithCanonicalParent(
 	if canonicalParentPath != "" {
 		canonicalParentPath = tspath.NormalizePath(canonicalParentPath)
 	}
-	matches := make([]configTargetMatch, len(resolver.bases))
+	var matches []configTargetMatch
+	if len(resolver.bases) <= cap(buf) {
+		matches = buf[:len(resolver.bases)]
+	} else {
+		matches = make([]configTargetMatch, len(resolver.bases))
+	}
 	for index, base := range resolver.bases {
 		matchPath, matchDirectory := resolveConfigPathSpaceWithCanonicalParent(
 			path,
@@ -595,6 +605,9 @@ func (resolver *configTargetResolver) globallyIgnores(
 	gitEntryBlocked bool,
 ) bool {
 	ignored := gitEntryBlocked || resolver.gitPolicy.ignored(target.gitPath)
+	if len(resolver.globalEntryIndexes) == 0 {
+		return ignored
+	}
 	if resolver.hasAbsoluteDirectoryBlock(target, matches, true) {
 		return true
 	}
@@ -627,7 +640,11 @@ func (match *configTargetMatch) applyIgnorePatternGroups(
 }
 
 func (resolver *configTargetResolver) blocksDirectory(path string, canonicalPath string) bool {
-	target, matches := resolver.resolvePathSpaces(path, canonicalPath, true)
+	if len(resolver.globalEntryIndexes) == 0 {
+		return false
+	}
+	var matchBuf [4]configTargetMatch
+	target, matches := resolver.resolvePathSpacesInto(path, canonicalPath, true, matchBuf[:0])
 	return resolver.hasAbsoluteDirectoryBlock(target, matches, false)
 }
 
@@ -636,14 +653,23 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlock(
 	matches []configTargetMatch,
 	fileTarget bool,
 ) bool {
+	if len(resolver.globalEntryIndexes) == 0 {
+		return false
+	}
 	if fileTarget {
 		target.path = tspath.GetDirectoryPath(target.path)
 		target.gitPath = ""
 		if target.canonicalMatchPath != "" {
 			target.canonicalMatchPath = tspath.GetDirectoryPath(target.canonicalMatchPath)
 		}
+		if blocked, ok := resolver.directoryBlocks.load(target); ok {
+			return blocked
+		}
+		// Copy matches only on the cold cache-miss path so the caller's
+		// stack-backed slice does not escape on every file lookup.
+		matchesCopy := append([]configTargetMatch(nil), matches...)
 		return resolver.directoryBlocks.getOrInit(target, func() bool {
-			return resolver.hasAbsoluteDirectoryBlockForDirectory(matches, true)
+			return resolver.hasAbsoluteDirectoryBlockForDirectory(matchesCopy, true)
 		})
 	}
 	return resolver.hasAbsoluteDirectoryBlockForDirectory(matches, false)
@@ -707,7 +733,8 @@ func (resolver *configTargetResolver) canPruneDirectory(path string, canonicalPa
 }
 
 func (resolver *configTargetResolver) canPruneDirectoryWithEntry(path string, canonicalPath string, entering bool) bool {
-	target, matches := resolver.resolvePathSpaces(path, canonicalPath, true)
+	var matchBuf [4]configTargetMatch
+	target, matches := resolver.resolvePathSpacesInto(path, canonicalPath, true, matchBuf[:0])
 	fileLevelCovered, negationCanReach := resolver.gitPolicy.directoryCoverage(target.gitPath)
 	if entering && resolver.gitPolicy.blocksDirectoryEntry(target.gitPath) {
 		fileLevelCovered, negationCanReach = true, false
@@ -776,7 +803,11 @@ func targetPathForPatternGroup(
 }
 
 func (resolver *configTargetResolver) reopensDirectory(path string, canonicalPath string) bool {
-	_, matches := resolver.resolvePathSpaces(path, canonicalPath, true)
+	if len(resolver.globalEntryIndexes) == 0 {
+		return false
+	}
+	var matchBuf [4]configTargetMatch
+	_, matches := resolver.resolvePathSpacesInto(path, canonicalPath, true, matchBuf[:0])
 	reopened := false
 	for _, entryIndex := range resolver.globalEntryIndexes {
 		entry := resolver.entries[entryIndex]

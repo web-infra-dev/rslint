@@ -816,6 +816,9 @@ func (matcher *directoryBlockMatcher) blocksFileDirectory(filePath string) bool 
 		return false
 	}
 	lexicalDirectory := tspath.GetDirectoryPath(filePath)
+	if blocked, ok := matcher.results.load(lexicalDirectory); ok {
+		return blocked
+	}
 	return matcher.results.getOrInit(lexicalDirectory, func() bool {
 		return isDirBlockedByIgnores(filePath, matcher.patterns, matcher.cwd)
 	})
@@ -827,6 +830,18 @@ func normalizePath(filePath, cwd string) string {
 }
 
 func normalizePathWithCaseSensitivity(filePath, cwd string, useCaseSensitive bool) string {
+	if tspath.IsRootedDiskPath(filePath) && tspath.IsRootedDiskPath(cwd) &&
+		!tspath.IsDynamicFileName(filePath) && !tspath.IsDynamicFileName(cwd) {
+		if rootedDir, ok := tspath.TryRootedPathFromNormalized(cwd); ok {
+			if rootedFile, ok := tspath.TryRootedPathFromNormalized(filePath); ok {
+				if rel, ok := tspath.CaseSensitive.RelativePathWithinDirectory(tspath.RootedDirectoryPath(rootedDir), rootedFile); ok {
+					if relStr := rel.AsString(); tspath.GetEncodedRootLength(relStr) == 0 {
+						return relStr
+					}
+				}
+			}
+		}
+	}
 	var currentDir tspath.RootedDirectoryPath
 	if dir, ok := tspath.TryRootedPathFromAbsolute(cwd); ok {
 		currentDir = tspath.RootedDirectoryPath(dir)

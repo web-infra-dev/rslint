@@ -206,6 +206,9 @@ func (r *FileConfigResolver) resolutionForTarget(
 		canonicalPath:       tspath.NormalizePath(target.CanonicalPath),
 		canonicalParentPath: tspath.NormalizePath(target.CanonicalParentPath),
 	}
+	if resolution, ok := r.filePlans.load(key); ok {
+		return resolution
+	}
 	return r.filePlans.getOrInit(key, func() *configTargetResolution {
 		identity := PathIdentity{
 			Path:                key.path,
@@ -223,6 +226,10 @@ func (r *FileConfigResolver) resolutionForTarget(
 			return resolution
 		}
 
+		if plan, ok := r.shapePlans.load(decision.key); ok {
+			resolution.plan = plan
+			return resolution
+		}
 		resolution.plan = r.shapePlans.getOrInit(decision.key, func() *effectiveConfigPlan {
 			mergedConfig := r.config.mergeConfigEntries(decision.key, r.configDirectory)
 			return &effectiveConfigPlan{

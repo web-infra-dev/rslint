@@ -70,9 +70,29 @@ func HasCachedMetadata(fsys vfs.FS) bool {
 
 // CachedFS caches a request's filesystem observations while preserving BOMs.
 func CachedFS(base vfs.FS) vfs.FS {
-	f := &cachedBOMSourceFS{FS: base}
+	f := &cachedBOMSourceFS{
+		FS:        base,
+		unifyStat: isOSBackedStatFS(base),
+	}
 	f.reset(false)
 	return f
+}
+
+// isOSBackedStatFS reports whether base delegates Stat, FileExists, and
+// DirectoryExists directly to osvfs.FS() (where FileExists and DirectoryExists
+// derive strictly from Stat), allowing all three to share one cached Stat
+// outcome without altering custom VFS overrides.
+func isOSBackedStatFS(base vfs.FS) bool {
+	if base == nil {
+		return false
+	}
+	if base == osvfs.FS() {
+		return true
+	}
+	if tracker, ok := base.(*bomTrackingDiskFS); ok {
+		return tracker != nil && tracker.FS == osvfs.FS()
+	}
+	return false
 }
 
 // BundledFS wraps base with [bundled.WrapFS] while preserving [BOMSource].
@@ -386,7 +406,17 @@ func decodeUTF16(b []byte, order binary.ByteOrder) string {
 
 type cachedMetadataGeneration struct {
 	vfs     *cachedvfs.FS
+	stats   collections.SyncMap[tspath.RootedPath, vfs.FileInfo]
 	entries collections.SyncMap[tspath.RootedDirectoryPath, AccessibleDirectoryEntries]
+}
+
+func (g *cachedMetadataGeneration) stat(base vfs.FS, path tspath.RootedPath) vfs.FileInfo {
+	if info, ok := g.stats.Load(path); ok {
+		return info
+	}
+	info := base.Stat(path)
+	actual, _ := g.stats.LoadOrStore(path, info)
+	return actual
 }
 
 // Keep path and metadata entries separate. Chtimes can then release the old
@@ -394,8 +424,9 @@ type cachedMetadataGeneration struct {
 // An in-flight lookup can only populate its original cache.
 type cachedBOMSourceFS struct {
 	vfs.FS
-	metadata atomic.Pointer[cachedMetadataGeneration]
-	paths    atomic.Pointer[cachedvfs.FS]
+	unifyStat bool
+	metadata  atomic.Pointer[cachedMetadataGeneration]
+	paths     atomic.Pointer[cachedvfs.FS]
 }
 
 var (
@@ -427,9 +458,11 @@ func (f *cachedBOMSourceFS) reset(timestampsOnly bool) {
 	if !timestampsOnly {
 		f.paths.Store(cachedvfs.From(f.FS))
 	}
-	f.metadata.Store(&cachedMetadataGeneration{
-		vfs: cachedvfs.From(f.FS),
-	})
+	gen := &cachedMetadataGeneration{}
+	if !f.unifyStat {
+		gen.vfs = cachedvfs.From(f.FS)
+	}
+	f.metadata.Store(gen)
 }
 
 func (f *cachedBOMSourceFS) ReadSourceBOM(path string) (bool, error) {
@@ -441,15 +474,29 @@ func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 }
 
 func (f *cachedBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
-	return f.metadata.Load().vfs.Stat(path)
+	gen := f.metadata.Load()
+	if f.unifyStat {
+		return gen.stat(f.FS, path)
+	}
+	return gen.vfs.Stat(path)
 }
 
 func (f *cachedBOMSourceFS) FileExists(path tspath.RootedFilePath) bool {
-	return f.metadata.Load().vfs.FileExists(path)
+	gen := f.metadata.Load()
+	if f.unifyStat {
+		info := gen.stat(f.FS, path.AsPath())
+		return info != nil && !info.IsDir()
+	}
+	return gen.vfs.FileExists(path)
 }
 
 func (f *cachedBOMSourceFS) DirectoryExists(path tspath.RootedDirectoryPath) bool {
-	return f.metadata.Load().vfs.DirectoryExists(path)
+	gen := f.metadata.Load()
+	if f.unifyStat {
+		info := gen.stat(f.FS, path.AsPath())
+		return info != nil && info.IsDir()
+	}
+	return gen.vfs.DirectoryExists(path)
 }
 
 func (f *cachedBOMSourceFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
