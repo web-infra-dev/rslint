@@ -1622,6 +1622,64 @@ function wrapper() {
 					{MessageId: "preferReadonly", Line: 9, Column: 5},
 				},
 			},
+			// Single-member optional enum and non-widening literal optional field do not widen
+			// under strictNullChecks: false, so no redundant annotation is emitted.
+			{
+				Code: `
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  #state? = Single.Only;
+  private status? = Single.Only;
+  #zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+					{MessageId: "preferReadonly", Line: 6, Column: 3},
+					{MessageId: "preferReadonly", Line: 7, Column: 3},
+				},
+				Output: []string{`
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  readonly #state? = Single.Only;
+  private readonly status? = Single.Only;
+  readonly #zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+  }
+}
+`},
+			},
+			// Unimported external module enum under strictNullChecks: false skips autofix cleanly.
+			{
+				Code: `
+declare const ns: typeof import('./mixed-enums-decl');
+class Box {
+  #state? = ns.Enum.A;
+  private status? = ns.Enum.A;
+
+  constructor() {
+    this.#state = ns.Enum.B;
+    this.status = ns.Enum.B;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+				},
+			},
 		})
 	})
 
@@ -1926,6 +1984,8 @@ class Box {
 	})
 
 	// strict: true + exactOptionalPropertyTypes: true.
+	// Optional properties must NOT get an explicit `| undefined`, so `'prop' in this`
+	// narrowing continues to guarantee the non-missing value type.
 	t.Run("exactOptionalPropertyTypes", func(t *testing.T) {
 		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.exactOptionalPropertyTypes.json", t, &PreferReadonlyRule, nil, []rule_tester.InvalidTestCase{
 			{
@@ -1933,15 +1993,29 @@ class Box {
 enum Status { Pending, Ready }
 class Box {
   #count? = 0;
+  private count? = 0;
   private total? = 0n;
   #state? = Status.Pending;
   private status? = Status.Pending;
 
   constructor() {
     this.#count = 1;
+    this.count = 1;
     this.total = 1n;
     this.#state = Status.Ready;
     this.status = Status.Ready;
+  }
+
+  readCount(): number {
+    return 'count' in this ? this.count : 0;
+  }
+
+  readTotal(): bigint {
+    return 'total' in this ? this.total : 0n;
+  }
+
+  read(): Status {
+    return 'status' in this ? this.status : Status.Pending;
   }
 }
 `,
@@ -1950,23 +2024,142 @@ class Box {
 					{MessageId: "preferReadonly", Line: 5, Column: 3},
 					{MessageId: "preferReadonly", Line: 6, Column: 3},
 					{MessageId: "preferReadonly", Line: 7, Column: 3},
+					{MessageId: "preferReadonly", Line: 8, Column: 3},
 				},
 				Output: []string{`
 enum Status { Pending, Ready }
 class Box {
-  readonly #count?: number | undefined = 0;
-  private readonly total?: bigint | undefined = 0n;
-  readonly #state?: Status | undefined = Status.Pending;
-  private readonly status?: Status | undefined = Status.Pending;
+  readonly #count?: number = 0;
+  private readonly count?: number = 0;
+  private readonly total?: bigint = 0n;
+  readonly #state?: Status = Status.Pending;
+  private readonly status?: Status = Status.Pending;
 
   constructor() {
     this.#count = 1;
+    this.count = 1;
     this.total = 1n;
     this.#state = Status.Ready;
     this.status = Status.Ready;
   }
+
+  readCount(): number {
+    return 'count' in this ? this.count : 0;
+  }
+
+  readTotal(): bigint {
+    return 'total' in this ? this.total : 0n;
+  }
+
+  read(): Status {
+    return 'status' in this ? this.status : Status.Pending;
+  }
 }
 `},
+			},
+			// Single-member optional enum and non-widening literal optional field do not widen
+			// under exactOptionalPropertyTypes: true, so no redundant annotation is emitted.
+			{
+				Code: `
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  #state? = Single.Only;
+  private status? = Single.Only;
+  #zero? = zero;
+  private zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+    this.zero = 0;
+  }
+
+  readStatus(): Single {
+    return 'status' in this ? this.status : Single.Only;
+  }
+
+  readZero(): 0 {
+    return 'zero' in this ? this.zero : 0;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+					{MessageId: "preferReadonly", Line: 6, Column: 3},
+					{MessageId: "preferReadonly", Line: 7, Column: 3},
+					{MessageId: "preferReadonly", Line: 8, Column: 3},
+				},
+				Output: []string{`
+enum Single { Only }
+const zero = 0 as const;
+class Box {
+  readonly #state? = Single.Only;
+  private readonly status? = Single.Only;
+  readonly #zero? = zero;
+  private readonly zero? = zero;
+
+  constructor() {
+    this.#state = Single.Only;
+    this.status = Single.Only;
+    this.#zero = 0;
+    this.zero = 0;
+  }
+
+  readStatus(): Single {
+    return 'status' in this ? this.status : Single.Only;
+  }
+
+  readZero(): 0 {
+    return 'zero' in this ? this.zero : 0;
+  }
+}
+`},
+			},
+			// Shadowed optional enum under exactOptionalPropertyTypes: true skips autofix cleanly.
+			{
+				Code: `
+export enum Status { Pending, Ready }
+const pending = Status.Pending;
+const ready = Status.Ready;
+function wrapper() {
+  type Status = string;
+  class Box {
+    #state? = pending;
+    private status? = pending;
+
+    constructor() {
+      this.#state = ready;
+      this.status = ready;
+    }
+  }
+  return [Box, "" as Status];
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 8, Column: 5},
+					{MessageId: "preferReadonly", Line: 9, Column: 5},
+				},
+			},
+			// Unimported external module enum under exactOptionalPropertyTypes: true skips autofix cleanly.
+			{
+				Code: `
+declare const ns: typeof import('./mixed-enums-decl');
+class Box {
+  #state? = ns.Enum.A;
+  private status? = ns.Enum.A;
+
+  constructor() {
+    this.#state = ns.Enum.B;
+    this.status = ns.Enum.B;
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferReadonly", Line: 4, Column: 3},
+					{MessageId: "preferReadonly", Line: 5, Column: 3},
+				},
 			},
 		})
 	})

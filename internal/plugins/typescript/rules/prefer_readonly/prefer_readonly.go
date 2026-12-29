@@ -783,7 +783,18 @@ func buildFixes(ctx rule.RuleContext, cs *classScope, node *ast.Node, nameNode *
 			(nameNode.Kind == ast.KindIdentifier || nameNode.Kind == ast.KindPrivateIdentifier) {
 			identName := nameNode.Text()
 			if cs.memberHasConstructorModifications(identName) {
-				violatingType := ctx.TypeChecker.GetTypeAtLocation(node)
+				var violatingType *checker.Type
+				if postfix := node.PostfixToken(); postfix != nil && postfix.Kind == ast.KindQuestionToken {
+					// Match TypeScript's declaration emitter: exclude the implicit
+					// missing type on optional properties so exactOptionalPropertyTypes
+					// emits `: T` rather than an explicit `: T | undefined`.
+					if sym := ctx.TypeChecker.GetSymbolAtLocation(nameNode); sym != nil {
+						violatingType = ctx.TypeChecker.GetNonMissingTypeOfSymbol(sym)
+					}
+				}
+				if violatingType == nil {
+					violatingType = ctx.TypeChecker.GetTypeAtLocation(node)
+				}
 				initializerType := ctx.TypeChecker.GetTypeAtLocation(initializer)
 
 				if violatingType != nil && initializerType != nil &&
