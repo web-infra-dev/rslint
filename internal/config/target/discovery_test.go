@@ -3243,3 +3243,51 @@ func TestDiscoverLintTargets_LiteralBackslashExcludedEntryNames(t *testing.T) {
 		assert.DeepEqual(t, got, wantFiles)
 	}
 }
+
+func TestDiscoverLintTargets_LiteralBackslashParentTraversalDoesNotEscapeRequestedDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("literal backslash filenames are not valid on Windows")
+	}
+
+	root := osvfs.FS().Realpath(tspath.RootedPathFromAbsolute(tspath.NormalizePath(t.TempDir()))).AsString()
+	srcDir := filepath.Join(root, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir %q: %v", srcDir, err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "outside.ts"), []byte("export const outside = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write outside.ts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "keep.ts"), []byte("export const keep = 1;\n"), 0o644); err != nil {
+		t.Fatalf("write src/keep.ts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, `..\outside.ts`), []byte("export const escape = 2;\n"), 0o644); err != nil {
+		t.Fatalf("write src/..\\outside.ts: %v", err)
+	}
+
+	normRoot := tspath.NormalizePath(root)
+	normSrc := tspath.ResolvePath(normRoot, "src")
+	wantFiles := []string{tspath.ResolvePath(normRoot, "src/keep.ts")}
+	config := rslintconfig.RslintConfig{
+		{Files: []string{"**/*.ts"}, Rules: rslintconfig.Rules{"no-debugger": "error"}},
+	}
+
+	for _, singleThreaded := range []bool{true, false} {
+		directories := rslintconfig.ResolveDirectoryIdentities([]string{normSrc}, osvfs.FS())
+		plan, err := Resolve(withTestGitPolicy(Request{
+			Config:          config,
+			ConfigDirectory: normRoot,
+			ScanRoot:        normRoot,
+			FS:              osvfs.FS(),
+			Directories:     directories,
+			SingleThreaded:  singleThreaded,
+		}))
+		if err != nil {
+			t.Fatalf("singleThreaded=%v Resolve: %v", singleThreaded, err)
+		}
+		got := make([]string, len(plan.Files))
+		for i, file := range plan.Files {
+			got[i] = file.Path
+		}
+		assert.DeepEqual(t, got, wantFiles)
+	}
+}

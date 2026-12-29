@@ -45,6 +45,21 @@ func exactPathComparisonKey(filePath string) string {
 	return hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
 }
 
+func isDirectNormalizedChild(dir, normalizedChild string, useCaseSensitive bool) bool {
+	normalizedDir := tspath.NormalizePath(dir)
+	if len(normalizedDir) > tspath.GetRootLength(normalizedDir) {
+		normalizedDir = tspath.RemoveTrailingDirectorySeparator(normalizedDir)
+	}
+	parent := tspath.GetDirectoryPath(normalizedChild)
+	if len(parent) > tspath.GetRootLength(parent) {
+		parent = tspath.RemoveTrailingDirectorySeparator(parent)
+	}
+	if useCaseSensitive {
+		return parent == normalizedDir
+	}
+	return tspath.CaseInsensitive.Canonicalize(parent) == tspath.CaseInsensitive.Canonicalize(normalizedDir)
+}
+
 func normalizeDiscoveredTarget(target File, configDir string) File {
 	target.Path = tspath.NormalizePath(target.Path)
 	if target.CanonicalPath == "" {
@@ -276,13 +291,14 @@ func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lin
 		}
 		childFullPath := tspath.NormalizePath(tspath.CombinePaths(r.normalizedScanRoot, childPath))
 		childPhysical := tspath.CombinePaths(physicalDirectory, name)
-		if strings.IndexByte(name, '\\') >= 0 && r.allProjectedDirectoriesMatch(
-			childFullPath,
-			childPhysical,
-			func(directory rslintconfig.DirectoryIdentity) bool {
-				return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, r.scanRoot, r.useCaseSensitive)
-			},
-		) {
+		if strings.IndexByte(name, '\\') >= 0 && (!isDirectNormalizedChild(dirFullPath, childFullPath, r.useCaseSensitive) ||
+			r.allProjectedDirectoriesMatch(
+				childFullPath,
+				childPhysical,
+				func(directory rslintconfig.DirectoryIdentity) bool {
+					return rslintconfig.IsDefaultExcludedPath(directory.LexicalPath, r.scanRoot, r.useCaseSensitive)
+				},
+			)) {
 			continue
 		}
 		if r.allProjectedDirectoriesMatch(childFullPath, childPhysical, r.targetMatcher.CanPruneDirectoryEntry) {
@@ -361,6 +377,9 @@ func (r *lintWalkRoot) processFile(
 	var fileProjections []string
 	if noDirProjections {
 		fullPath := tspath.NormalizePath(tspath.CombinePaths(dirFullPath, name))
+		if strings.IndexByte(name, '\\') >= 0 && !isDirectNormalizedChild(dirFullPath, fullPath, r.useCaseSensitive) {
+			return
+		}
 		if _, ok := r.allowFileSet[exactPathComparisonKey(fullPath)]; !ok {
 			return
 		}
@@ -418,7 +437,8 @@ func (r *lintWalkRoot) processFile(
 	hasBackslash := strings.IndexByte(name, '\\') >= 0
 	for _, dirProj := range nonExcludedDirProjections {
 		projection := tspath.NormalizePath(tspath.CombinePaths(dirProj, name))
-		if hasBackslash && rslintconfig.IsDefaultExcludedPath(projection, r.scanRoot, r.useCaseSensitive) {
+		if hasBackslash && (!isDirectNormalizedChild(dirProj, projection, r.useCaseSensitive) ||
+			rslintconfig.IsDefaultExcludedPath(projection, r.scanRoot, r.useCaseSensitive)) {
 			continue
 		}
 		emitProjection(projection)
