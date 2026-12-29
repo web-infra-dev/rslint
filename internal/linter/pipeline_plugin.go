@@ -534,10 +534,6 @@ func cloneDetachedPluginRules(source []rule.ConfiguredRule) ([]rule.ConfiguredRu
 	return rules, nil
 }
 
-func detachPluginInput(input EslintPluginFileInput) (EslintPluginFileInput, error) {
-	return detachPluginInputWithCache(input, nil)
-}
-
 func detachPluginInputWithCache(
 	input EslintPluginFileInput,
 	rulesCache map[detachedRuleSliceKey][]rule.ConfiguredRule,
