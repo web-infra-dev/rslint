@@ -2,6 +2,7 @@ package no_extra_boolean_cast
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -355,6 +356,14 @@ var NoExtraBooleanCastRule = rule.Rule{
 	Name:   "no-extra-boolean-cast",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, ruleOptions []any) rule.RuleListeners {
+		mayHaveNegation := ctx.SourceFile == nil || strings.IndexByte(ctx.SourceFile.Text(), '!') >= 0
+		mayHaveBoolean := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Boolean")
+		if !mayHaveNegation && !mayHaveBoolean {
+			return nil
+		}
+
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		opts := parseOptions(ruleOptions)
 
 		negationMsg := rule.RuleMessage{
@@ -366,9 +375,10 @@ var NoExtraBooleanCastRule = rule.Rule{
 			Description: "Redundant Boolean call.",
 		}
 
-		return rule.RuleListeners{
+		listeners := make(rule.RuleListeners, 2)
+		if mayHaveNegation {
 			// Detect !!expr (double negation) in a flagged context.
-			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
+			listeners[ast.KindPrefixUnaryExpression] = func(node *ast.Node) {
 				prefix := node.AsPrefixUnaryExpression()
 				if prefix == nil || prefix.Operator != ast.KindExclamationToken {
 					return
@@ -383,11 +393,13 @@ var NoExtraBooleanCastRule = rule.Rule{
 				if !isInFlaggedContext(node, opts) {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(node, negationMsg, func() []rule.RuleFix {
-					return buildNegationFix(ctx, node)
+				ruleCtx.ReportNodeWithDeferredFixes(node, negationMsg, func() []rule.RuleFix {
+					return buildNegationFix(ruleCtx, node)
 				})
-			},
+			}
+		}
 
+		if mayHaveBoolean {
 			// Detect Boolean(expr) in a flagged context.
 			//
 			// `new Boolean(...)` is intentionally NOT listened to here —
@@ -397,17 +409,19 @@ var NoExtraBooleanCastRule = rule.Rule{
 			// `isBooleanFunctionOrConstructorCall` is still used when
 			// determining whether an inner expression is in a boolean
 			// context (argument to `new Boolean(...)`).
-			ast.KindCallExpression: func(node *ast.Node) {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				if !isBooleanFunctionOrConstructorCall(node) {
 					return
 				}
 				if !isInFlaggedContext(node, opts) {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(node, callMsg, func() []rule.RuleFix {
-					return buildCallFix(ctx, node)
+				ruleCtx.ReportNodeWithDeferredFixes(node, callMsg, func() []rule.RuleFix {
+					return buildCallFix(ruleCtx, node)
 				})
-			},
+			}
 		}
+
+		return listeners
 	},
 }

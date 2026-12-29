@@ -27,65 +27,77 @@ var NoUselessEscapeRule = rule.Rule{
 	Name:   "no-useless-escape",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		allowed := parseAllowRegexCharacters(options)
+		// Every escape sequence begins with a literal '\' byte in source text.
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '\\') < 0 {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		allowed := parseAllowRegexCharacters(ruleCtx, options)
 
 		return rule.RuleListeners{
 			ast.KindStringLiteral: func(node *ast.Node) {
 				if isInJsxLiteralContext(node) {
 					return
 				}
-				checkStringLiteral(ctx, node)
+				checkStringLiteral(ruleCtx, node)
 			},
 			ast.KindNoSubstitutionTemplateLiteral: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateHead: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateMiddle: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindTemplateTail: func(node *ast.Node) {
 				if isInsideTaggedTemplate(node) {
 					return
 				}
-				checkTemplateElement(ctx, node)
+				checkTemplateElement(ruleCtx, node)
 			},
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
-				validateRegExp(ctx, node, allowed)
+				validateRegExp(ruleCtx, node, allowed)
 			},
 		}
 	},
 }
 
-func parseAllowRegexCharacters(options []any) map[string]bool {
+// allowRegexCharacters is a distinct named type for rule.CachedByOptions
+// type-isolation across rules sharing an OptionCache.
+type allowRegexCharacters map[string]bool
+
+func parseAllowRegexCharacters(ctx rule.RuleContext, options []any) allowRegexCharacters {
 	if len(options) == 0 {
 		return nil
 	}
-	m, _ := options[0].(map[string]any)
-	arr, ok := m["allowRegexCharacters"].([]interface{})
-	if !ok {
-		return nil
-	}
-	var out map[string]bool
-	for _, v := range arr {
-		if s, ok := v.(string); ok {
-			if out == nil {
-				out = make(map[string]bool, len(arr))
-			}
-			out[s] = true
+	return rule.CachedByOptions(ctx, options, func() allowRegexCharacters {
+		m, _ := options[0].(map[string]any)
+		arr, ok := m["allowRegexCharacters"].([]interface{})
+		if !ok {
+			return nil
 		}
-	}
-	return out
+		var out allowRegexCharacters
+		for _, v := range arr {
+			if s, ok := v.(string); ok {
+				if out == nil {
+					out = make(allowRegexCharacters, len(arr))
+				}
+				out[s] = true
+			}
+		}
+		return out
+	})
 }
 
 // isLineContinuation reports whether the rune begins a LineTerminatorSequence
@@ -203,27 +215,48 @@ func isDirectiveBlockContainer(node *ast.Node) bool {
 	return false
 }
 
-// rawTextAndStart returns the raw source text of `node` (delimiters included)
-// and its source offset after leading trivia. Computing both together avoids
-// running SkipTrivia twice for every literal. Reparser-transformed literals
-// need the scanner helper's synthesized quotes, so keep its existing behavior
-// on that rare path.
-func rawTextAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int) {
+// rawTextWithBackslashAndStart returns the raw literal text (delimiters
+// included) and its source offset after leading trivia only when the literal
+// contains a '\' byte. Scanning node.Pos()..node.End() with strings.IndexByte
+// before scanner.SkipTrivia skips backslash-free literals, and saving the match
+// index avoids re-scanning when the backslash already lies past leading trivia.
+// Reparser-transformed literals need the scanner helper's synthesized quotes,
+// so keep its existing behavior on that rare path.
+func rawTextWithBackslashAndStart(sourceFile *ast.SourceFile, node *ast.Node) (string, int, bool) {
 	if ast.NodeIsMissing(node) {
-		return "", node.Pos()
+		return "", node.Pos(), false
 	}
 	sourceText := sourceFile.Text()
-	rawStart := scanner.SkipTrivia(sourceText, node.Pos())
-	if node.Flags&ast.NodeFlagsReparserTransformedLiteral != 0 {
-		return scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false), rawStart
+	pos, end := node.Pos(), node.End()
+	if pos < 0 || end > len(sourceText) || pos >= end {
+		return "", pos, false
 	}
-	return sourceText[rawStart:node.End()], rawStart
+	rel := strings.IndexByte(sourceText[pos:end], '\\')
+	if rel < 0 {
+		return "", pos, false
+	}
+	rawStart := scanner.SkipTrivia(sourceText, pos)
+	if rawStart >= end {
+		return "", rawStart, false
+	}
+	if node.Flags&ast.NodeFlagsReparserTransformedLiteral != 0 {
+		raw := scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false)
+		if strings.IndexByte(raw, '\\') < 0 {
+			return "", rawStart, false
+		}
+		return raw, rawStart, true
+	}
+	raw := sourceText[rawStart:end]
+	if pos+rel < rawStart && strings.IndexByte(raw, '\\') < 0 {
+		return "", rawStart, false
+	}
+	return raw, rawStart, true
 }
 
 // checkStringLiteral scans a `'…'` / `"…"` literal for useless escapes.
 func checkStringLiteral(ctx rule.RuleContext, node *ast.Node) {
-	raw, rawStart := rawTextAndStart(ctx.SourceFile, node)
-	if len(raw) < 2 {
+	raw, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok || len(raw) < 2 {
 		return
 	}
 	quote := raw[0]
@@ -256,7 +289,10 @@ func checkStringLiteral(ctx rule.RuleContext, node *ast.Node) {
 // Template literals are never directives, so the suggestion message is always
 // the standard `removeEscape`.
 func checkTemplateElement(ctx rule.RuleContext, node *ast.Node) {
-	raw, rawStart := rawTextAndStart(ctx.SourceFile, node)
+	raw, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok {
+		return
+	}
 	scanLiteralEscapes(raw, func(escapeIdx int, escapedRune rune, escapedRuneSize int) {
 		// `\`` is the template quote escape — always valid.
 		if escapedRune == '`' {
@@ -310,10 +346,11 @@ func isValidStringEscapeRune(r rune) bool {
 func scanLiteralEscapes(raw string, cb func(escapeIdx int, escapedRune rune, escapedRuneSize int)) {
 	i := 0
 	for i < len(raw) {
-		if raw[i] != '\\' {
-			i++
-			continue
+		rel := strings.IndexByte(raw[i:], '\\')
+		if rel < 0 {
+			return
 		}
+		i += rel
 		if i+1 >= len(raw) {
 			return
 		}
@@ -476,10 +513,13 @@ var (
 // answered from the byte-level position alone (immediate enclosing class,
 // negate flag, presence of `--`/`&&` in that class). The pre-scan in
 // preScanClass populates the frame metadata before we reach inner content.
-func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed map[string]bool) {
-	text, rawStart := rawTextAndStart(ctx.SourceFile, node)
+func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed allowRegexCharacters) {
+	text, rawStart, ok := rawTextWithBackslashAndStart(ctx.SourceFile, node)
+	if !ok {
+		return
+	}
 	pattern, flagsStr := utils.ExtractRegexPatternAndFlags(text)
-	if pattern == "" {
+	if pattern == "" || strings.IndexByte(pattern, '\\') < 0 {
 		return
 	}
 	flags := regexputil.ParseRegexFlags(flagsStr)
@@ -637,7 +677,7 @@ func handleRegexIdentityEscape(
 	escapedSize int,
 	stack []regexClassFrame,
 	flags regexputil.RegexFlags,
-	allowed map[string]bool,
+	allowed allowRegexCharacters,
 ) {
 	if escapedSize == 0 {
 		return

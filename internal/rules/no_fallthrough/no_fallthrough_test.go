@@ -4,7 +4,11 @@ package no_fallthrough
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -18,6 +22,10 @@ func TestNoFallthroughRule(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			// Break exits the case
 			{Code: `switch(foo) { case 0: a(); break; case 1: b(); }`},
+			// Unused fallthrough comment is ignored when reportUnusedFallthroughComment is false (default)
+			{Code: `switch(foo) { case 0: a(); break; /* falls through */ case 1: b(); }`},
+			{Code: `switch(foo) { case 0: a(); break; /* falls through */ case 1: b(); }`, Options: []any{map[string]any{"reportUnusedFallthroughComment": false}}},
+			{Code: "switch(foo) { case 0: { a(); break; /* falls through */ } case 1: b(); }", Options: []any{map[string]any{"reportUnusedFallthroughComment": false}}},
 			// Empty case (no statements), allowed
 			{Code: `switch(foo) { case 0: case 1: a(); break; }`},
 			// Comment suppresses warning (various patterns matching /falls?\s?through/i)
@@ -475,5 +483,28 @@ func TestNoFallthroughCommentPatternSchema(t *testing.T) {
 	valid := []any{map[string]any{"commentPattern": "(?<=a)b"}}
 	if err := ruleschema.Validate(NoFallthroughRule.Schema, valid); err != nil {
 		t.Errorf("expected a valid commentPattern regex to pass schema validation, got: %v", err)
+	}
+}
+
+func TestNoFallthroughCommentPatternCaching(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/cache.ts",
+		PathKey:  "/cache.ts",
+	}, "switch (x) { case 1: a(); break; case 2: b(); }", core.ScriptKindTS)
+	fileCache := &rule.FileCache{Options: new(rule.OptionCache)}
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(fileCache)
+
+	optsA := []any{map[string]any{"commentPattern": `break[\s\w]*omitted`}}
+	optsB := []any{map[string]any{"commentPattern": `intentional`, "reportUnusedFallthroughComment": true}}
+
+	firstA := parseOptions(ctx, optsA)
+	secondA := parseOptions(ctx, optsA)
+	firstB := parseOptions(ctx, optsB)
+
+	if firstA.commentPattern != secondA.commentPattern {
+		t.Fatal("expected cached commentPattern RegExp pointer to be reused")
+	}
+	if firstA.commentPattern == firstB.commentPattern || !firstB.reportUnusedFallthroughComment {
+		t.Fatal("expected distinct option slices to resolve independently")
 	}
 }

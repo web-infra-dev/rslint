@@ -35,36 +35,41 @@ type noFallthroughOptions struct {
 	reportUnusedFallthroughComment bool
 }
 
-func parseOptions(options []any) noFallthroughOptions {
-	opts := noFallthroughOptions{
-		commentPattern:                 defaultFallthroughPattern,
-		allowEmptyCase:                 false,
-		reportUnusedFallthroughComment: false,
-	}
+func parseOptions(ctx rule.RuleContext, options []any) noFallthroughOptions {
 	if len(options) == 0 {
-		return opts
-	}
-
-	m, _ := options[0].(map[string]any)
-	// Upstream builds `new RegExp(commentPattern, "u")`, so a configured
-	// pattern is case-sensitive even though the default one is not. An
-	// invalid pattern throws there while loading the rule; rslint's
-	// equivalent fail-fast surface is config validation, where the schema's
-	// `format: "regex"` on commentPattern rejects the config before linting
-	// starts - so the compile-error branch here is only defensive.
-	if pattern, ok := m["commentPattern"].(string); ok && pattern != "" {
-		if compiled, err := esregexp.Compile(pattern, "u"); err == nil {
-			opts.commentPattern = compiled
+		return noFallthroughOptions{
+			commentPattern: defaultFallthroughPattern,
 		}
 	}
-	if allow, ok := m["allowEmptyCase"].(bool); ok {
-		opts.allowEmptyCase = allow
-	}
-	if report, ok := m["reportUnusedFallthroughComment"].(bool); ok {
-		opts.reportUnusedFallthroughComment = report
-	}
 
-	return opts
+	return rule.CachedByOptions(ctx, options, func() noFallthroughOptions {
+		opts := noFallthroughOptions{
+			commentPattern:                 defaultFallthroughPattern,
+			allowEmptyCase:                 false,
+			reportUnusedFallthroughComment: false,
+		}
+
+		m, _ := options[0].(map[string]any)
+		// Upstream builds `new RegExp(commentPattern, "u")`, so a configured
+		// pattern is case-sensitive even though the default one is not. An
+		// invalid pattern throws there while loading the rule; rslint's
+		// equivalent fail-fast surface is config validation, where the schema's
+		// `format: "regex"` on commentPattern rejects the config before linting
+		// starts - so the compile-error branch here is only defensive.
+		if pattern, ok := m["commentPattern"].(string); ok && pattern != "" {
+			if compiled, err := esregexp.Compile(pattern, "u"); err == nil {
+				opts.commentPattern = compiled
+			}
+		}
+		if allow, ok := m["allowEmptyCase"].(bool); ok {
+			opts.allowEmptyCase = allow
+		}
+		if report, ok := m["reportUnusedFallthroughComment"].(bool); ok {
+			opts.reportUnusedFallthroughComment = report
+		}
+
+		return opts
+	})
 }
 
 // https://eslint.org/docs/latest/rules/no-fallthrough
@@ -72,7 +77,7 @@ var NoFallthroughRule = rule.Rule{
 	Name:   "no-fallthrough",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := parseOptions(ctx, options)
 
 		return rule.RuleListeners{
 			ast.KindSwitchStatement: func(node *ast.Node) {
@@ -124,6 +129,12 @@ var NoFallthroughRule = rule.Rule{
 						isFallthrough = false
 					}
 
+					// Only scan comments when control flow can fall through, or when
+					// unused fallthrough comments must be reported.
+					if !isFallthrough && !opts.reportUnusedFallthroughComment {
+						continue
+					}
+
 					if !commentsLoaded {
 						comments = ctx.Comments.All()
 						commentsLoaded = true
@@ -133,7 +144,7 @@ var NoFallthroughRule = rule.Rule{
 					commentRange, hasComment := findFallthroughComment(ctx.SourceFile, sourceText, comments, statements.Nodes, nextClause, opts.commentPattern)
 
 					if !isFallthrough {
-						if opts.reportUnusedFallthroughComment && hasComment {
+						if hasComment {
 							ctx.ReportRange(commentRange, rule.RuleMessage{
 								Id:          "unusedFallthroughComment",
 								Description: "Found a comment that would permit fallthrough, but case cannot fall through.",

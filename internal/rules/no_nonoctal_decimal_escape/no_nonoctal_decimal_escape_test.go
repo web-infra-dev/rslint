@@ -1357,3 +1357,31 @@ func summarizeDiagnostics(diags []rule.RuleDiagnostic) string {
 	}
 	return strings.Join(parts, " | ")
 }
+
+func TestNoNonoctalDecimalEscapeFilePreFilter(t *testing.T) {
+	noMatchCases := []string{
+		`const s = "hello world";`,
+		`const s = "escaped \\n \\t \\r \\\\";`,
+		`const s = "line1\nline2\t\u0038\x39\0";`,
+		`const s = "trailing\\";`,
+	}
+	for _, code := range noMatchCases {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/pre-filter.ts",
+			PathKey:  "/pre-filter.ts",
+		}, code, core.ScriptKindTS)
+		if listeners := NoNonoctalDecimalEscapeRule.Run(rule.RuleContext{SourceFile: sf}, nil); listeners != nil {
+			t.Fatalf("code %q returned %d listeners, want nil", code, len(listeners))
+		}
+	}
+
+	for _, code := range []string{`const s = '\8';`, `const s = '\\\9';`, `const el = <div a="\8" />;`} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/pre-filter.tsx",
+			PathKey:  "/pre-filter.tsx",
+		}, code, core.ScriptKindTSX)
+		if listeners := NoNonoctalDecimalEscapeRule.Run(rule.RuleContext{SourceFile: sf}, nil); len(listeners) == 0 {
+			t.Fatalf("code %q unexpectedly returned nil listeners", code)
+		}
+	}
+}

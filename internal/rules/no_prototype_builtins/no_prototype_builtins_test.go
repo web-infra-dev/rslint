@@ -1,11 +1,15 @@
-// cspell:ignore Enumerabl
+// cspell:ignore Enumerabl rototype
 
 package no_prototype_builtins
 
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -351,6 +355,119 @@ func TestNoPrototypeBuiltinsRule(t *testing.T) {
 					},
 				},
 			},
+			// Unicode/hex/identity/line-continuation escapes in identifiers, strings, and templates
+			{
+				Code: `foo.has\u004fwnProperty('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo.is\u{50}rototypeOf(bar)`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.isPrototypeOf.call(foo, bar)`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo["has\u004fwnProperty"]('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo["has\x4fwnProperty"]('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo["has\OwnProperty"]('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: "foo[\"has\\\nOwnProperty\"]('bar')",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: "foo[`has\\x4fwnProperty`]('bar')",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.hasOwnProperty.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo["propertyIsEnumerabl\x65"]('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "prototypeBuildIn",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{MessageId: "callObjectPrototype", Output: `Object.prototype.propertyIsEnumerable.call(foo, 'bar')`},
+						},
+					},
+				},
+			},
+			{
+				Code: `foo?.["has\x4fwnProperty"]('bar')`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "prototypeBuildIn"},
+				},
+			},
 		},
 	)
+}
+
+func TestNoPrototypeBuiltinsPreFilter(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "obj.get('a'); obj.set('b', 1);", core.ScriptKindTS)
+	if listeners := NoPrototypeBuiltinsRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("file without prototype builtins returned %d listeners, want nil", len(listeners))
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `foo["has\x4fwnProperty"]('bar');`, core.ScriptKindTS)
+	if listeners := NoPrototypeBuiltinsRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) == 0 {
+		t.Fatal("expected listener for hex-escaped hasOwnProperty")
+	}
 }

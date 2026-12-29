@@ -1,6 +1,8 @@
 package no_constant_binary_expression
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -263,6 +265,92 @@ func TestNoConstantBinaryExpressionExtrasCallsAndBuiltins(t *testing.T) {
 				Code: `BigInt(x) === false;`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "constantBinaryOperand", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+				},
+			},
+		},
+	)
+}
+
+func buildLogicalChainCode(op string, terms int) string {
+	var sb strings.Builder
+	sb.WriteString("const r = ")
+	for i := range terms {
+		if i > 0 {
+			sb.WriteString(" ")
+			sb.WriteString(op)
+			sb.WriteString(" ")
+		}
+		fmt.Fprintf(&sb, "a%d", i)
+	}
+	sb.WriteString(";")
+	return sb.String()
+}
+
+func TestNoConstantBinaryExpressionExtrasLogicalChains(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoConstantBinaryExpressionRule,
+		[]rule_tester.ValidTestCase{
+			{Code: buildLogicalChainCode("||", 500)},
+			{Code: buildLogicalChainCode("&&", 500)},
+			{Code: buildLogicalChainCode("??", 200)},
+			{Code: `(a && false) === true;`},
+			{Code: `(a || true) === true;`},
+			{Code: `a && true && b;`},
+			{Code: `a || false || b;`},
+			{Code: `a = b + c * d - e / f;`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `true || a || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 5},
+				},
+			},
+			{
+				Code: `a || true || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 10},
+				},
+			},
+			{
+				Code: `false && a && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 6},
+				},
+			},
+			{
+				Code: `a && false && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 11},
+				},
+			},
+			{
+				Code: `a && 0.0 && b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 9},
+				},
+			},
+			{
+				Code: `a || "nonempty" || b;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 16},
+				},
+			},
+			{
+				Code: `(false && a) === true;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 2, EndLine: 1, EndColumn: 7},
+				},
+			},
+			{
+				Code: `a && (b && false) && c;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "constantShortCircuit", Line: 1, Column: 1, EndLine: 1, EndColumn: 18},
 				},
 			},
 		},

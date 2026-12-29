@@ -1,9 +1,14 @@
+// cspell:ignore appl npply pply
 package prefer_spread
 
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -71,6 +76,9 @@ func TestPreferSpreadRule(t *testing.T) {
 			{Code: `foo.apply(null, ([1, 2]));`},
 			// Nested parens + internal trivia — still an ArrayLiteral
 			{Code: "foo.apply(null, (([\n/* x */\n])));"},
+			// Arity other than 2 must not report
+			{Code: `foo.apply(null);`},
+			{Code: `foo.apply(null, args, extra);`},
 		},
 		// Invalid cases - ported from ESLint
 		[]rule_tester.InvalidTestCase{
@@ -336,6 +344,67 @@ func TestPreferSpreadRule(t *testing.T) {
 					{MessageId: "preferSpread", Line: 1, Column: 1},
 				},
 			},
+			// Unicode/hex/identity/line-continuation escapes for "apply"
+			{
+				Code: `foo.\u0061pply(undefined, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\x61pply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["appl\x79"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\u0061pply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: `foo["\apply"](null, args);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: "foo[\"a\\\npply\"](null, args);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
+			{
+				Code: "foo[`\\x61pply`](null, args);",
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "preferSpread", Line: 1, Column: 1},
+				},
+			},
 		},
 	)
+}
+
+func TestPreferSpreadPreFilter(t *testing.T) {
+	plain := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "foo.call(null, 1, 2); bar(3, 4);", core.ScriptKindTS)
+	if listeners := PreferSpreadRule.Run(rule.RuleContext{SourceFile: plain}, nil); listeners != nil {
+		t.Fatalf("file without apply returned %d listeners, want nil", len(listeners))
+	}
+
+	escaped := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/escaped.ts",
+		PathKey:  "/escaped.ts",
+	}, `foo["\x61pply"](null, args);`, core.ScriptKindTS)
+	if listeners := PreferSpreadRule.Run(rule.RuleContext{SourceFile: escaped}, nil); len(listeners) == 0 {
+		t.Fatal("expected listener for hex-escaped apply")
+	}
 }
