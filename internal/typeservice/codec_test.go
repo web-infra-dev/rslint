@@ -224,6 +224,25 @@ func TestEncodePacketZeroStringLazyMapAndAllVariants(t *testing.T) {
 	}); allocs != 1 {
 		t.Fatalf("EncodePacket(Handles) allocs = %v, want 1", allocs)
 	}
+	// Scalar Text packets precompute UTF-16 layout once and write directly without an intern map.
+	var asciiTextResult Result = Text("string | number")
+	if allocs := testing.AllocsPerRun(100, func() {
+		pkt, err := EncodePacket(asciiTextResult)
+		if err != nil || len(pkt) != 16+len("string | number")*2 {
+			t.Fatalf("ASCII Text packet: len=%d err=%v", len(pkt), err)
+		}
+	}); allocs != 1 {
+		t.Fatalf("EncodePacket(Text ASCII) allocs = %v, want 1", allocs)
+	}
+	var unicodeTextResult Result = Text("prefix:界😀")
+	if allocs := testing.AllocsPerRun(100, func() {
+		pkt, err := EncodePacket(unicodeTextResult)
+		if err != nil || len(pkt) != 16+10*2 {
+			t.Fatalf("Unicode Text packet: len=%d err=%v", len(pkt), err)
+		}
+	}); allocs != 1 {
+		t.Fatalf("EncodePacket(Text Unicode) allocs = %v, want 1", allocs)
+	}
 
 	// Exercise every alloc() helper path and verify exact encoded values.
 	nodeText := "hello 😀"
@@ -366,8 +385,47 @@ func TestEncodePacketLargeUnicodeDoesNotOverAllocate(t *testing.T) {
 			if !bytes.Equal(textPkt[textOff:textOff+uint32(len(wantText))], wantText) {
 				t.Fatalf("Text packet bytes diverged from reference encoding")
 			}
-			if cap(textPkt) > len(textPkt)+len(textPkt)/4 {
-				t.Fatalf("Text packet over-allocated: len=%d cap=%d", len(textPkt), cap(textPkt))
+			if cap(textPkt) != cap(make([]byte, len(textPkt))) {
+				t.Fatalf("Text packet capacity mismatch: len=%d cap=%d wantCap=%d", len(textPkt), cap(textPkt), cap(make([]byte, len(textPkt))))
+			}
+		})
+	}
+}
+
+func TestUtf16TextLayoutAndScalarTextPacket(t *testing.T) {
+	cases := []struct {
+		name       string
+		text       string
+		wantPrefix int
+	}{
+		{"empty", "", 0},
+		{"ascii", "WidgetProps", len("WidgetProps")},
+		{"cjk_start", "世界", 0},
+		{"ascii_prefix_cjk", "abc世界x", 3},
+		{"astral", "a😀b𝄞c", 1},
+		{"lone_surrogate", "x\xed\xa0\x80y", 1},
+		{"invalid_utf8", "ok\xff\xfe", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantUnits := len(ecmascript.StringCodeUnits(tc.text))
+			gotPrefix, gotUnits := utf16TextLayout(tc.text)
+			if gotPrefix != tc.wantPrefix || gotUnits != wantUnits {
+				t.Fatalf("utf16TextLayout(%q) = (%d, %d), want (%d, %d)", tc.text, gotPrefix, gotUnits, tc.wantPrefix, wantUnits)
+			}
+			pkt, err := EncodePacket(Text(tc.text))
+			if err != nil {
+				t.Fatalf("EncodePacket(Text): %v", err)
+			}
+			wantText := referenceEncodeText(tc.text)
+			if len(pkt) != 12+len(wantText) {
+				t.Fatalf("len(pkt) = %d, want %d", len(pkt), 12+len(wantText))
+			}
+			if cap(pkt) != cap(make([]byte, len(pkt))) {
+				t.Fatalf("cap(pkt) = %d, want %d", cap(pkt), cap(make([]byte, len(pkt))))
+			}
+			if !bytes.Equal(pkt[12:], wantText) {
+				t.Fatalf("pkt text bytes = %x, want %x", pkt[12:], wantText)
 			}
 		})
 	}

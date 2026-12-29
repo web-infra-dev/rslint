@@ -158,11 +158,13 @@ func EncodePacket(result Result) ([]byte, error) {
 	default:
 		return nil, errors.New("unsupported semantic fact")
 	}
+	var textASCIIPrefix, textUnitCount int
 	headerBytes := int(8 + words*4)
 	initialCap := headerBytes
 	switch fact := result.(type) {
 	case Text:
-		initialCap += 4 + utf16CodeUnitCount(string(fact))*2
+		textASCIIPrefix, textUnitCount = utf16TextLayout(string(fact))
+		initialCap += 4 + textUnitCount*2
 	case Handles:
 		initialCap += 4 + len(fact)*4
 	case *EncodedTypeNode:
@@ -179,7 +181,7 @@ func EncodePacket(result Result) ([]byte, error) {
 			w.put(8, 1)
 		}
 	case Text:
-		w.put(8, w.text(string(fact)))
+		w.put(8, w.textPrecomputed(string(fact), textASCIIPrefix, textUnitCount))
 	case Handles:
 		if fact == nil {
 			fact = Handles{}
@@ -442,13 +444,13 @@ func (w *packetWriter) diagnostics(facts SuggestionDiagnostics) uint32 {
 
 func (w *packetWriter) put(at, value uint32) { binary.LittleEndian.PutUint32(w.data[at:], value) }
 
-func utf16CodeUnitCount(s string) int {
+func utf16TextLayout(s string) (asciiPrefix, unitCount int) {
 	for i := range len(s) {
 		if s[i] >= utf8.RuneSelf {
-			return i + ecmascript.StringCodeUnitCount(s[i:])
+			return i, i + ecmascript.StringCodeUnitCount(s[i:])
 		}
 	}
-	return len(s)
+	return len(s), len(s)
 }
 
 func (w *packetWriter) text(text string) uint32 {
@@ -457,40 +459,37 @@ func (w *packetWriter) text(text string) uint32 {
 			return offset
 		}
 	}
+	asciiPrefix, unitCount := utf16TextLayout(text)
+	offset := w.textPrecomputed(text, asciiPrefix, unitCount)
+	if w.strings == nil {
+		w.strings = make(map[string]uint32, 4)
+	}
+	w.strings[text] = offset
+	return offset
+}
+
+// textPrecomputed appends a UTF-16LE string using a layout already measured by
+// utf16TextLayout. It does not update w.strings; callers encoding multi-string
+// packets go through text.
+func (w *packetWriter) textPrecomputed(text string, asciiPrefix, unitCount int) uint32 {
 	offset := uint32(len(w.data))
-	firstNonASCII := -1
-	for i := range len(text) {
-		if text[i] >= utf8.RuneSelf {
-			firstNonASCII = i
-			break
+	w.data = slices.Grow(w.data, 4+unitCount*2)
+	start := len(w.data)
+	w.data = w.data[:start+4+unitCount*2]
+	dst := w.data[start : start+4+unitCount*2]
+	binary.LittleEndian.PutUint32(dst, uint32(unitCount))
+	out := dst[4:]
+	if asciiPrefix > 0 {
+		asciiOut := out[:asciiPrefix*2]
+		asciiText := text[:asciiPrefix]
+		for i := range asciiPrefix {
+			asciiOut[i*2+1] = 0
+			asciiOut[i*2] = asciiText[i]
 		}
 	}
-	if firstNonASCII < 0 {
-		n := len(text)
-		w.data = slices.Grow(w.data, 4+n*2)
-		start := len(w.data)
-		w.data = w.data[:start+4+n*2]
-		dst := w.data[start : start+4+n*2]
-		binary.LittleEndian.PutUint32(dst, uint32(n))
-		out := dst[4:]
-		for i := range n {
-			out[i*2+1] = 0
-			out[i*2] = text[i]
-		}
-	} else {
-		unitCount := firstNonASCII + ecmascript.StringCodeUnitCount(text[firstNonASCII:])
-		w.data = slices.Grow(w.data, 4+unitCount*2)
-		start := len(w.data)
-		w.data = w.data[:start+4+unitCount*2]
-		dst := w.data[start : start+4+unitCount*2]
-		binary.LittleEndian.PutUint32(dst, uint32(unitCount))
-		out := dst[4:]
-		for i := range firstNonASCII {
-			out[i*2+1] = 0
-			out[i*2] = text[i]
-		}
-		pos := firstNonASCII * 2
-		for i := firstNonASCII; i < len(text); {
+	if asciiPrefix < len(text) {
+		pos := asciiPrefix * 2
+		for i := asciiPrefix; i < len(text); {
 			if text[i] < utf8.RuneSelf {
 				out[pos+1] = 0
 				out[pos] = text[i]
@@ -511,10 +510,6 @@ func (w *packetWriter) text(text string) uint32 {
 			i += size
 		}
 	}
-	if w.strings == nil {
-		w.strings = make(map[string]uint32, 4)
-	}
-	w.strings[text] = offset
 	return offset
 }
 
