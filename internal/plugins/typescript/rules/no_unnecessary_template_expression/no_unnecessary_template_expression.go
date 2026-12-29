@@ -2,6 +2,7 @@ package no_unnecessary_template_expression
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -138,22 +139,71 @@ func canonicalizeRegularExpressionFlags(text string) string {
 
 func templateHeadRawText(sourceFile *ast.SourceFile, node *ast.TemplateHeadNode) string {
 	textRange := utils.TrimNodeTextRange(sourceFile, node)
-	if textRange.Pos()+1 > textRange.End()-2 {
+	sourceText := sourceFile.Text()
+	if textRange.Pos() < 0 || textRange.End() > len(sourceText) || textRange.Pos()+1 > textRange.End()-2 {
 		return ""
 	}
-	return sourceFile.Text()[textRange.Pos()+1 : textRange.End()-2]
+	return sourceText[textRange.Pos()+1 : textRange.End()-2]
 }
 
 func templateLiteralRawText(sourceFile *ast.SourceFile, node *ast.TemplateMiddleOrTail) string {
 	textRange := utils.TrimNodeTextRange(sourceFile, node)
+	sourceText := sourceFile.Text()
 	endOffset := 1
 	if node.Kind == ast.KindTemplateMiddle {
 		endOffset = 2
 	}
-	if textRange.Pos()+1 > textRange.End()-endOffset {
+	if textRange.Pos() < 0 || textRange.End() > len(sourceText) || textRange.Pos()+1 > textRange.End()-endOffset {
 		return ""
 	}
-	return sourceFile.Text()[textRange.Pos()+1 : textRange.End()-endOffset]
+	return sourceText[textRange.Pos()+1 : textRange.End()-endOffset]
+}
+
+// interpolationDelimiterRange locates the actual `${` and `}` bytes enclosing
+// a template span, returning false for malformed or unterminated spans.
+func interpolationDelimiterRange(sourceFile *ast.SourceFile, prevQuasiEnd int, nextQuasiLiteral *ast.TemplateMiddleOrTail) (core.TextRange, bool) {
+	sourceText := sourceFile.Text()
+	openPos := prevQuasiEnd - 2
+	if openPos < 0 || prevQuasiEnd > len(sourceText) || sourceText[openPos] != '$' || sourceText[openPos+1] != '{' {
+		return core.TextRange{}, false
+	}
+	closePos := utils.TrimNodeTextRange(sourceFile, nextQuasiLiteral).Pos()
+	if closePos < prevQuasiEnd || closePos >= len(sourceText) || sourceText[closePos] != '}' {
+		return core.TextRange{}, false
+	}
+	return core.NewTextRange(openPos, closePos+1), true
+}
+
+// singleInterpolationReportRange computes the report range for a trivial
+// single-expression template by stepping 2 runes before and 1 rune after
+// expressionRange (matching ESTree's UTF-16 offset behavior without splitting
+// multi-byte UTF-8 whitespace such as U+3000 or U+00A0), clamped to delimRange.
+func singleInterpolationReportRange(sourceText string, expressionRange, delimRange core.TextRange) core.TextRange {
+	start := expressionRange.Pos()
+	for range 2 {
+		if start <= delimRange.Pos() {
+			start = delimRange.Pos()
+			break
+		}
+		_, size := utf8.DecodeLastRuneInString(sourceText[:start])
+		if size <= 0 || start-size < delimRange.Pos() {
+			start = delimRange.Pos()
+			break
+		}
+		start -= size
+	}
+	end := expressionRange.End()
+	if end < delimRange.End() {
+		_, size := utf8.DecodeRuneInString(sourceText[end:])
+		if size > 0 && end+size <= delimRange.End() {
+			end += size
+		} else {
+			end = delimRange.End()
+		}
+	} else {
+		end = delimRange.End()
+	}
+	return core.NewTextRange(start, end)
 }
 
 func interpolationFixes(sourceFile *ast.SourceFile, interpolation *ast.Node, nextCharacterIsOpeningCurlyBrace bool) ([]rule.RuleFix, bool, bool) {
@@ -167,7 +217,7 @@ func interpolationFixes(sourceFile *ast.SourceFile, interpolation *ast.Node, nex
 	switch node.Kind {
 	case ast.KindStringLiteral:
 		raw := sourceText[textRange.Pos():textRange.End()]
-		if len(raw) < 2 {
+		if len(raw) < 2 || (raw[0] != '\'' && raw[0] != '"') || raw[len(raw)-1] != raw[0] {
 			return nil, nextCharacterIsOpeningCurlyBrace, false
 		}
 		replacement := escapeTemplateMetacharacters(raw[1 : len(raw)-1])
@@ -180,6 +230,9 @@ func interpolationFixes(sourceFile *ast.SourceFile, interpolation *ast.Node, nex
 		return []rule.RuleFix{rule.RuleFixReplaceRange(textRange, replacement)}, nextCharacterIsOpeningCurlyBrace, true
 
 	case ast.KindNoSubstitutionTemplateLiteral:
+		if textRange.End()-textRange.Pos() < 2 || sourceText[textRange.Pos()] != '`' || sourceText[textRange.End()-1] != '`' {
+			return nil, nextCharacterIsOpeningCurlyBrace, false
+		}
 		rawText := sourceText[textRange.Pos()+1 : textRange.End()-1]
 		fixes := []rule.RuleFix{
 			rule.RuleFixRemoveRange(core.NewTextRange(textRange.Pos(), textRange.Pos()+1)),
@@ -194,14 +247,19 @@ func interpolationFixes(sourceFile *ast.SourceFile, interpolation *ast.Node, nex
 		return fixes, nextCharacterIsOpeningCurlyBrace, true
 
 	case ast.KindTemplateExpression:
+		if textRange.End()-textRange.Pos() < 2 || sourceText[textRange.Pos()] != '`' || sourceText[textRange.End()-1] != '`' {
+			return nil, nextCharacterIsOpeningCurlyBrace, false
+		}
 		template := node.AsTemplateExpression()
 		fixes := []rule.RuleFix{
 			rule.RuleFixRemoveRange(core.NewTextRange(textRange.Pos(), textRange.Pos()+1)),
 			rule.RuleFixRemoveRange(core.NewTextRange(textRange.End()-1, textRange.End())),
 		}
-		lastSpan := template.TemplateSpans.Nodes[len(template.TemplateSpans.Nodes)-1].AsTemplateSpan()
-		if nextCharacterIsOpeningCurlyBrace && endsWithUnescapedDollarSign(templateLiteralRawText(sourceFile, lastSpan.Literal)) {
-			fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(textRange.End()-2, textRange.End()-2), "\\"))
+		if template.TemplateSpans != nil && len(template.TemplateSpans.Nodes) > 0 {
+			lastSpan := template.TemplateSpans.Nodes[len(template.TemplateSpans.Nodes)-1].AsTemplateSpan()
+			if nextCharacterIsOpeningCurlyBrace && endsWithUnescapedDollarSign(templateLiteralRawText(sourceFile, lastSpan.Literal)) {
+				fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(textRange.End()-2, textRange.End()-2), "\\"))
+			}
 		}
 		return fixes, nextCharacterIsOpeningCurlyBrace, true
 	}
@@ -233,14 +291,23 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		reportSingleInterpolation := func(templateNode *ast.Node, spanExpr *ast.Node) {
+		reportSingleInterpolation := func(templateNode *ast.Node, head *ast.TemplateHeadNode, spanExpr *ast.Node, spanLiteral *ast.TemplateMiddleOrTail) {
+			delimRange, ok := interpolationDelimiterRange(ctx.SourceFile, head.End(), spanLiteral)
+			if !ok {
+				return
+			}
 			logicalExpression := skipESTreeTransparentParentheses(spanExpr)
 			expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, logicalExpression)
+			if expressionRange.Pos() < delimRange.Pos()+2 || expressionRange.End() > delimRange.End()-1 || expressionRange.Pos() > expressionRange.End() {
+				return
+			}
+			sourceText := ctx.SourceFile.Text()
+			reportRange := singleInterpolationReportRange(sourceText, expressionRange, delimRange)
 			ctx.ReportRangeWithDeferredFixes(
-				core.NewTextRange(expressionRange.Pos()-2, expressionRange.End()+1),
+				reportRange,
 				buildNoUnnecessaryTemplateExpressionMessage(),
 				func() []rule.RuleFix {
-					replacement := ctx.SourceFile.Text()[expressionRange.Pos():expressionRange.End()]
+					replacement := sourceText[expressionRange.Pos():expressionRange.End()]
 					if !utils.IsStrongPrecedenceNode(logicalExpression) && typescriptutil.IsWeakPrecedenceParent(templateNode) {
 						replacement = "(" + replacement + ")"
 					}
@@ -250,31 +317,30 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 		}
 
 		isUnnecessaryValueInterpolation := func(expression *ast.Node, prevQuasiEnd int, nextQuasiLiteral *ast.TemplateMiddleOrTail) bool {
-			if utils.HasCommentsInRange(ctx.SourceFile, core.NewTextRange(prevQuasiEnd, nextQuasiLiteral.Pos())) || utils.HasCommentsInRange(ctx.SourceFile, core.NewTextRange(nextQuasiLiteral.Pos(), utils.TrimNodeTextRange(ctx.SourceFile, nextQuasiLiteral).Pos())) {
-				return false
-			}
-
 			if ast.IsLiteralTypeNode(expression) {
 				expression = expression.AsLiteralTypeNode().Literal
 			}
 
-			if isFixableIdentifier(expression) {
-				return true
-			}
+			if !isFixableIdentifier(expression) {
+				if ast.IsStringLiteralLike(expression) {
+					var raw string
+					if nextQuasiLiteral.Kind == ast.KindTemplateMiddle {
+						raw = nextQuasiLiteral.AsTemplateMiddle().RawText
+					} else {
+						raw = nextQuasiLiteral.AsTemplateTail().RawText
+					}
 
-			if ast.IsStringLiteralLike(expression) {
-				var raw string
-				if nextQuasiLiteral.Kind == ast.KindTemplateMiddle {
-					raw = nextQuasiLiteral.AsTemplateMiddle().RawText
-				} else {
-					raw = nextQuasiLiteral.AsTemplateTail().RawText
+					// allow trailing whitespace literal
+					if startsWithNewline(raw) && isWhitespace(expression.Text()) {
+						return false
+					}
+				} else if !isAnyLiteral(expression) && !ast.IsTemplateExpression(expression) {
+					return false
 				}
-
-				// allow trailing whitespace literal
-				return !startsWithNewline(raw) || !isWhitespace(expression.Text())
 			}
 
-			return isAnyLiteral(expression) || ast.IsTemplateExpression(expression)
+			return !utils.HasCommentsInRange(ctx.SourceFile, core.NewTextRange(prevQuasiEnd, nextQuasiLiteral.Pos())) &&
+				!utils.HasCommentsInRange(ctx.SourceFile, core.NewTextRange(nextQuasiLiteral.Pos(), utils.TrimNodeTextRange(ctx.SourceFile, nextQuasiLiteral).Pos()))
 		}
 
 		isTrivialInterpolation := func(templateSpans *ast.NodeList, head *ast.TemplateHeadNode, firstSpanLiteral *ast.Node) bool {
@@ -296,7 +362,7 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 		}
 
 		checkTemplateSpans := func(templateSpans *ast.NodeList, head *ast.TemplateHeadNode) {
-			infos := make([]interpolationInfo, 0, len(templateSpans.Nodes))
+			var infos []interpolationInfo
 			for i := range len(templateSpans.Nodes) {
 				span := templateSpans.Nodes[i]
 				var prevQuasiEnd int
@@ -338,7 +404,10 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 			nextCharacterIsOpeningCurlyBrace := false
 			for i := len(infos) - 1; i >= 0; i-- {
 				info := infos[i]
-				reportRange := core.NewTextRange(info.previousQuasiEnd-2, utils.TrimNodeTextRange(ctx.SourceFile, info.literal).Pos()+1)
+				reportRange, ok := interpolationDelimiterRange(ctx.SourceFile, info.previousQuasiEnd, info.literal)
+				if !ok {
+					continue
+				}
 				ctx.ReportRangeWithDeferredFixes(reportRange, buildNoUnnecessaryTemplateExpressionMessage(), func() []rule.RuleFix {
 					nextQuasiRawText := templateLiteralRawText(ctx.SourceFile, info.literal)
 					if nextQuasiRawText != "" {
@@ -352,6 +421,9 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 					}
 
 					expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, info.expression)
+					if expressionRange.Pos() < reportRange.Pos() || expressionRange.End() > reportRange.End() || expressionRange.Pos() > expressionRange.End() {
+						return nil
+					}
 					fixes := []rule.RuleFix{
 						rule.RuleFixRemoveRange(core.NewTextRange(reportRange.Pos(), expressionRange.Pos())),
 						rule.RuleFixRemoveRange(core.NewTextRange(expressionRange.End(), reportRange.End())),
@@ -382,13 +454,16 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 				}
 
 				expr := node.AsTemplateExpression()
+				if expr == nil || expr.TemplateSpans == nil || len(expr.TemplateSpans.Nodes) == 0 {
+					return
+				}
 				firstSpan := expr.TemplateSpans.Nodes[0].AsTemplateSpan()
 
 				if isTrivialInterpolation(expr.TemplateSpans, expr.Head, firstSpan.Literal) {
 					constraintType, _ := utils.GetConstraintInfo(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(firstSpan.Expression))
 
 					if constraintType != nil && isUnderlyingTypeString(constraintType) {
-						reportSingleInterpolation(node, firstSpan.Expression)
+						reportSingleInterpolation(node, expr.Head, firstSpan.Expression, firstSpan.Literal)
 						return
 					}
 				}
@@ -397,13 +472,16 @@ var NoUnnecessaryTemplateExpressionRule = rule.CreateRule(rule.Rule{
 			},
 			ast.KindTemplateLiteralType: func(node *ast.Node) {
 				expr := node.AsTemplateLiteralTypeNode()
+				if expr == nil || expr.TemplateSpans == nil || len(expr.TemplateSpans.Nodes) == 0 {
+					return
+				}
 				firstSpan := expr.TemplateSpans.Nodes[0].AsTemplateLiteralTypeSpan()
 
 				if isTrivialInterpolation(expr.TemplateSpans, expr.Head, firstSpan.Literal) {
 					constraintType, isTypeParameter := utils.GetConstraintInfo(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(firstSpan.Type))
 
 					if constraintType != nil && !isTypeParameter && isUnderlyingTypeString(constraintType) && !isEnumMemberType(constraintType) {
-						reportSingleInterpolation(node, firstSpan.Type)
+						reportSingleInterpolation(node, expr.Head, firstSpan.Type, firstSpan.Literal)
 						return
 					}
 				}

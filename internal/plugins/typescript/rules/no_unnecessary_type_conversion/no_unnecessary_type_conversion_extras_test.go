@@ -1311,3 +1311,50 @@ func TestNoUnnecessaryTypeConversionEditDemand(t *testing.T) {
 		}
 	}
 }
+
+func TestNoUnnecessaryTypeConversionShadowAndSpreadExtras(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryTypeConversionRule, []rule_tester.ValidTestCase{
+		{Code: `const Boolean = (x: boolean) => x; Boolean(true); export {};`},
+		{Code: `const Number = (x: number) => x; Number(1); export {};`},
+		{Code: `const BigInt = (x: bigint) => x; BigInt(1n); export {};`},
+		{Code: `declare const bools: boolean[]; Boolean(...bools);`},
+		{Code: `declare const val: number; Boolean(val); String(val); BigInt(val);`},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code: `Boolean(true);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `true;`},
+					{MessageId: "suggestSatisfies", Output: `true satisfies boolean;`},
+				},
+			}},
+		},
+		{
+			Code: `Number(1);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `1;`},
+					{MessageId: "suggestSatisfies", Output: `1 satisfies number;`},
+				},
+			}},
+		},
+		{
+			Code: `BigInt(1n);`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "unnecessaryTypeConversion",
+				Line:      1,
+				Column:    1,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+					{MessageId: "suggestRemove", Output: `1n;`},
+					{MessageId: "suggestSatisfies", Output: `1n satisfies bigint;`},
+				},
+			}},
+		},
+	})
+}

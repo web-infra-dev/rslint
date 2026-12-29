@@ -9,11 +9,14 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 func TestNoUnnecessaryTemplateExpressionExtras(t *testing.T) {
@@ -200,4 +203,143 @@ func TestNoUnnecessaryTemplateExpressionEditDemand(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNoUnnecessaryTemplateExpressionCommentsAndNonLiterals(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryTemplateExpressionRule, []rule_tester.ValidTestCase{
+		{Code: "declare const a: number; declare const b: boolean; const s = `prefix-${a}-${b}-suffix`;"},
+		{Code: "declare const a: number; const s = `a ${/* keep */ a} b`;"},
+		{Code: "const s = `a ${/* keep */ 'x'} b`;"},
+		{Code: "const s = `a ${'x' /* keep */} b`;"},
+		{Code: "type T = `a ${/* keep */ 'x'} b`;"},
+	}, []rule_tester.InvalidTestCase{
+		{
+			Code:   "const s = `a ${'x'} b`;",
+			Output: []string{"const s = `a x b`;"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+		// Multi-byte UTF-8 ECMAScript whitespace (U+3000 ideographic space, U+00A0 NBSP)
+		// adjacent to a single interpolation must not split a UTF-8 rune when computing report ranges.
+		{
+			Code:   "const s = `${\"a\"\u3000}`;",
+			Output: []string{"const s = \"a\";"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+		{
+			Code:   "const s = `${\u3000\"a\"}`;",
+			Output: []string{"const s = \"a\";"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+		{
+			Code:   "const s = `${\"a\"\u00a0}`;",
+			Output: []string{"const s = \"a\";"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+		{
+			Code:   "const s = `${\u00a0\"a\"}`;",
+			Output: []string{"const s = \"a\";"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+		{
+			Code:   "type T = `${\"a\"\u3000}`;",
+			Output: []string{"type T = \"a\";"},
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "noUnnecessaryTemplateExpression"}},
+		},
+	})
+}
+
+func createLenientTestProgram(t *testing.T, code, fileName string) (*compiler.Program, *ast.SourceFile) {
+	t.Helper()
+	root := fixtures.GetRootDir()
+	resolvedPath := tspath.ResolvePath(root.Dir, fileName)
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{resolvedPath: code})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	prog, err := hostfs.CreateProgramLenient(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootedFile, _ := tspath.TryRootedFilePathFromAbsolute(resolvedPath)
+	sourceFile := prog.GetSourceFile(rootedFile)
+	if sourceFile == nil {
+		t.Fatalf("missing source file %q", resolvedPath)
+	}
+	return prog, sourceFile
+}
+
+func TestNoUnnecessaryTemplateExpressionMalformedTemplatesNoPanic(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "unterminated single interpolation at EOF", code: "const s = `${\"\""},
+		{name: "unterminated prefixed interpolation at EOF", code: "const s = `a${\"\""},
+		{name: "unterminated 1-byte inner backtick", code: "const s = `a${`"},
+		{name: "unterminated inner backtick with multibyte text", code: "const s = `a${`\u3000"},
+		{name: "unterminated inner string literal", code: "const s = `a${\"bc"},
+		{name: "unterminated template literal type at EOF", code: "type T = `${\"\""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			prog, sourceFile := createLenientTestProgram(t, tc.code, "malformed.ts")
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program:     lintprogram.NewFromCompiler(prog),
+				File:        sourceFile.FileName().AsString(),
+				HasTypeInfo: true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{{
+						Name:     NoUnnecessaryTemplateExpressionRule.Name,
+						Severity: rule.SeverityError,
+						Run: func(ctx rule.RuleContext) rule.RuleListeners {
+							return NoUnnecessaryTemplateExpressionRule.Run(ctx, nil)
+						},
+					}}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandAll,
+					Report: func(d rule.RuleDiagnostic) {
+						diagnostics = append(diagnostics, d)
+					},
+				},
+			})
+			if len(diagnostics) != 0 {
+				t.Fatalf("got %d diagnostics for malformed template %q, want 0", len(diagnostics), tc.code)
+			}
+		})
+	}
+
+	// Directly exercise interpolationFixes on a 1-byte unterminated NoSubstitutionTemplateLiteral.
+	t.Run("interpolationFixes 1-byte inner backtick", func(t *testing.T) {
+		t.Parallel()
+
+		_, sourceFile := createLenientTestProgram(t, "const s = `a${`", "inner-backtick.ts")
+		var inner *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if n == nil || inner != nil {
+				return
+			}
+			if n.Kind == ast.KindNoSubstitutionTemplateLiteral {
+				inner = n
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return inner != nil
+			})
+		}
+		walk(sourceFile.AsNode())
+		if inner == nil {
+			t.Fatal("expected inner NoSubstitutionTemplateLiteral node")
+		}
+		fixes, _, ok := interpolationFixes(sourceFile, inner, false)
+		if ok || fixes != nil {
+			t.Fatalf("interpolationFixes = (%v, %v), want (nil, false)", fixes, ok)
+		}
+	})
 }

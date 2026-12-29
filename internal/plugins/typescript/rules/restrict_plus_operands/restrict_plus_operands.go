@@ -112,49 +112,32 @@ func parseOptions(options []any) RestrictPlusOperandsOptions {
 	return opts
 }
 
-var RestrictPlusOperandsRule = rule.CreateRule(rule.Rule{
-	Name:             "restrict-plus-operands",
-	Schema:           rule.NewSchema(schemaJSON),
-	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+type compiledOptions struct {
+	opts         RestrictPlusOperandsOptions
+	invalidFlags checker.TypeFlags
+	stringLike   string
+}
+
+var defaultCompiledOptions = compiledOptions{
+	opts: RestrictPlusOperandsOptions{
+		AllowAny:             true,
+		AllowBoolean:         true,
+		AllowNullish:         true,
+		AllowNumberAndString: true,
+		AllowRegExp:          true,
+	},
+	invalidFlags: checker.TypeFlagsESSymbolLike |
+		checker.TypeFlagsNever |
+		checker.TypeFlagsUnknown,
+	stringLike: "string, allowing a string + any of: `any`, `boolean`, `null`, `RegExp`, `undefined`",
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledOptions {
 		opts := parseOptions(options)
-
-		var stringLikes [5]string
-		stringLikeCount := 0
-		if opts.AllowAny {
-			stringLikes[stringLikeCount] = "`any`"
-			stringLikeCount++
-		}
-		if opts.AllowBoolean {
-			stringLikes[stringLikeCount] = "`boolean`"
-			stringLikeCount++
-		}
-		if opts.AllowNullish {
-			stringLikes[stringLikeCount] = "`null`"
-			stringLikeCount++
-		}
-		if opts.AllowRegExp {
-			stringLikes[stringLikeCount] = "`RegExp`"
-			stringLikeCount++
-		}
-		if opts.AllowNullish {
-			stringLikes[stringLikeCount] = "`undefined`"
-			stringLikeCount++
-		}
-		var stringLike string
-		switch stringLikeCount {
-		case 0:
-			stringLike = "string"
-		case 1:
-			stringLike = "string, allowing a string + " + stringLikes[0]
-		default:
-			stringLike = "string, allowing a string + any of: " + strings.Join(stringLikes[:stringLikeCount], ", ")
-		}
-
-		getTypeConstrained := func(node *ast.Node) *checker.Type {
-			return checker.Checker_getBaseTypeOfLiteralType(ctx.TypeChecker, utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node))
-		}
-
 		invalidFlags := checker.TypeFlagsESSymbolLike |
 			checker.TypeFlagsNever |
 			checker.TypeFlagsUnknown
@@ -167,103 +150,186 @@ var RestrictPlusOperandsRule = rule.CreateRule(rule.Rule{
 		if !opts.AllowNullish {
 			invalidFlags |= checker.TypeFlagsNullable
 		}
-
-		checkInvalidPlusOperand := func(baseNode *ast.Node, baseType, otherType *checker.Type) (checker.TypeFlags, bool) {
-			if !utils.IsUnionType(baseType) {
-				flags := checker.Type_flags(baseType)
-				if flags&invalidFlags != 0 {
-					ctx.ReportNode(baseNode, buildInvalidMessage(stringLike, ctx.TypeChecker.TypeToString(baseType)))
-					return flags, true
-				}
-				if typeName, invalid := invalidObjectOperandType(
-					ctx.TypeChecker,
-					baseType,
-					otherType,
-					opts.AllowAny,
-					opts.AllowRegExp,
-				); invalid {
-					ctx.ReportNode(baseNode, buildInvalidMessage(stringLike, typeName))
-					return flags, true
-				}
-				return flags, false
-			}
-
-			parts := baseType.Types()
-			var flags checker.TypeFlags
-			for _, part := range parts {
-				flags |= checker.Type_flags(part)
-			}
-			if flags&invalidFlags != 0 {
-				ctx.ReportNode(baseNode, buildInvalidMessage(stringLike, ctx.TypeChecker.TypeToString(baseType)))
-				return flags, true
-			}
-
-			reported := false
-			for _, part := range parts {
-				if typeName, invalid := invalidObjectOperandType(
-					ctx.TypeChecker,
-					part,
-					otherType,
-					opts.AllowAny,
-					opts.AllowRegExp,
-				); invalid {
-					ctx.ReportNode(baseNode, buildInvalidMessage(stringLike, typeName))
-					reported = true
-				}
-			}
-			return flags, reported
+		return compiledOptions{
+			opts:         opts,
+			invalidFlags: invalidFlags,
+			stringLike:   formatStringLike(opts),
 		}
+	})
+}
 
-		checkPlusOperands := func(
-			node *ast.BinaryExpression,
+func formatStringLike(opts RestrictPlusOperandsOptions) string {
+	var stringLikes [5]string
+	stringLikeCount := 0
+	if opts.AllowAny {
+		stringLikes[stringLikeCount] = "`any`"
+		stringLikeCount++
+	}
+	if opts.AllowBoolean {
+		stringLikes[stringLikeCount] = "`boolean`"
+		stringLikeCount++
+	}
+	if opts.AllowNullish {
+		stringLikes[stringLikeCount] = "`null`"
+		stringLikeCount++
+	}
+	if opts.AllowRegExp {
+		stringLikes[stringLikeCount] = "`RegExp`"
+		stringLikeCount++
+	}
+	if opts.AllowNullish {
+		stringLikes[stringLikeCount] = "`undefined`"
+		stringLikeCount++
+	}
+	switch stringLikeCount {
+	case 0:
+		return "string"
+	case 1:
+		return "string, allowing a string + " + stringLikes[0]
+	default:
+		return "string, allowing a string + any of: " + strings.Join(stringLikes[:stringLikeCount], ", ")
+	}
+}
+
+const (
+	plusLiteralUnknown uint8 = iota
+	plusLiteralNumber
+	plusLiteralString
+	plusLiteralBigInt
+)
+
+func literalPlusKind(node *ast.Node) uint8 {
+	if node == nil {
+		return plusLiteralUnknown
+	}
+	if node.Kind == ast.KindParenthesizedExpression {
+		node = ast.SkipParentheses(node)
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral:
+		return plusLiteralNumber
+	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
+		return plusLiteralString
+	case ast.KindBigIntLiteral:
+		return plusLiteralBigInt
+	default:
+		return plusLiteralUnknown
+	}
+}
+
+func getTypeConstrained(typeChecker *checker.Checker, node *ast.Node) *checker.Type {
+	return checker.Checker_getBaseTypeOfLiteralType(typeChecker, utils.GetConstrainedTypeAtLocation(typeChecker, node))
+}
+
+func checkInvalidPlusOperand(
+	ctx rule.RuleContext,
+	compiled compiledOptions,
+	baseNode *ast.Node,
+	baseType, otherType *checker.Type,
+) (checker.TypeFlags, bool) {
+	if !utils.IsUnionType(baseType) {
+		flags := checker.Type_flags(baseType)
+		if flags&compiled.invalidFlags != 0 {
+			ctx.ReportNode(baseNode, buildInvalidMessage(compiled.stringLike, ctx.TypeChecker.TypeToString(baseType)))
+			return flags, true
+		}
+		if typeName, invalid := invalidObjectOperandType(
+			ctx.TypeChecker,
+			baseType,
+			otherType,
+			compiled.opts.AllowAny,
+			compiled.opts.AllowRegExp,
+		); invalid {
+			ctx.ReportNode(baseNode, buildInvalidMessage(compiled.stringLike, typeName))
+			return flags, true
+		}
+		return flags, false
+	}
+
+	parts := baseType.Types()
+	var flags checker.TypeFlags
+	for _, part := range parts {
+		flags |= checker.Type_flags(part)
+	}
+	if flags&compiled.invalidFlags != 0 {
+		ctx.ReportNode(baseNode, buildInvalidMessage(compiled.stringLike, ctx.TypeChecker.TypeToString(baseType)))
+		return flags, true
+	}
+
+	reported := false
+	for _, part := range parts {
+		if typeName, invalid := invalidObjectOperandType(
+			ctx.TypeChecker,
+			part,
+			otherType,
+			compiled.opts.AllowAny,
+			compiled.opts.AllowRegExp,
+		); invalid {
+			ctx.ReportNode(baseNode, buildInvalidMessage(compiled.stringLike, typeName))
+			reported = true
+		}
+	}
+	return flags, reported
+}
+
+func checkPlusOperands(ctx rule.RuleContext, compiled compiledOptions, node *ast.BinaryExpression) {
+	if leftLit := literalPlusKind(node.Left); leftLit != plusLiteralUnknown && leftLit == literalPlusKind(node.Right) {
+		return
+	}
+
+	leftType := getTypeConstrained(ctx.TypeChecker, node.Left)
+	rightType := getTypeConstrained(ctx.TypeChecker, node.Right)
+
+	if leftType == rightType &&
+		utils.IsTypeFlagSet(
+			leftType,
+			checker.TypeFlagsBigIntLike|
+				checker.TypeFlagsNumberLike|
+				checker.TypeFlagsStringLike,
 		) {
-			leftType := getTypeConstrained(node.Left)
-			rightType := getTypeConstrained(node.Right)
+		return
+	}
 
-			if leftType == rightType &&
-				utils.IsTypeFlagSet(
-					leftType,
-					checker.TypeFlagsBigIntLike|
-						checker.TypeFlagsNumberLike|
-						checker.TypeFlagsStringLike,
-				) {
-				return
-			}
+	leftNode := node.Left
+	if leftNode.Kind == ast.KindParenthesizedExpression {
+		leftNode = ast.SkipParentheses(leftNode)
+	}
+	rightNode := node.Right
+	if rightNode.Kind == ast.KindParenthesizedExpression {
+		rightNode = ast.SkipParentheses(rightNode)
+	}
+	leftTypeFlags, leftInvalid := checkInvalidPlusOperand(ctx, compiled, leftNode, leftType, rightType)
+	rightTypeFlags, rightInvalid := checkInvalidPlusOperand(ctx, compiled, rightNode, rightType, leftType)
+	if leftInvalid || rightInvalid {
+		return
+	}
 
-			leftNode := node.Left
-			if leftNode.Kind == ast.KindParenthesizedExpression {
-				leftNode = ast.SkipParentheses(leftNode)
-			}
-			rightNode := node.Right
-			if rightNode.Kind == ast.KindParenthesizedExpression {
-				rightNode = ast.SkipParentheses(rightNode)
-			}
-			leftTypeFlags, leftInvalid := checkInvalidPlusOperand(leftNode, leftType, rightType)
-			rightTypeFlags, rightInvalid := checkInvalidPlusOperand(rightNode, rightType, leftType)
-			if leftInvalid || rightInvalid {
-				return
-			}
+	if !compiled.opts.AllowNumberAndString &&
+		(leftTypeFlags&checker.TypeFlagsStringLike != 0 &&
+			rightTypeFlags&(checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) != 0 ||
+			rightTypeFlags&checker.TypeFlagsStringLike != 0 &&
+				leftTypeFlags&(checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) != 0) {
+		ctx.ReportNode(&node.Node, buildMismatchedMessage(compiled.stringLike, ctx.TypeChecker.TypeToString(leftType), ctx.TypeChecker.TypeToString(rightType)))
+		return
+	}
 
-			if !opts.AllowNumberAndString &&
-				(leftTypeFlags&checker.TypeFlagsStringLike != 0 &&
-					rightTypeFlags&(checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) != 0 ||
-					rightTypeFlags&checker.TypeFlagsStringLike != 0 &&
-						leftTypeFlags&(checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) != 0) {
-				ctx.ReportNode(&node.Node, buildMismatchedMessage(stringLike, ctx.TypeChecker.TypeToString(leftType), ctx.TypeChecker.TypeToString(rightType)))
-				return
-			}
+	if leftTypeFlags&checker.TypeFlagsNumberLike != 0 && rightTypeFlags&checker.TypeFlagsBigIntLike != 0 ||
+		rightTypeFlags&checker.TypeFlagsNumberLike != 0 && leftTypeFlags&checker.TypeFlagsBigIntLike != 0 {
+		ctx.ReportNode(&node.Node, buildBigintAndNumberMessage(ctx.TypeChecker.TypeToString(leftType), ctx.TypeChecker.TypeToString(rightType)))
+	}
+}
 
-			if leftTypeFlags&checker.TypeFlagsNumberLike != 0 && rightTypeFlags&checker.TypeFlagsBigIntLike != 0 ||
-				rightTypeFlags&checker.TypeFlagsNumberLike != 0 && leftTypeFlags&checker.TypeFlagsBigIntLike != 0 {
-				ctx.ReportNode(&node.Node, buildBigintAndNumberMessage(ctx.TypeChecker.TypeToString(leftType), ctx.TypeChecker.TypeToString(rightType)))
-			}
-		}
-
+var RestrictPlusOperandsRule = rule.CreateRule(rule.Rule{
+	Name:             "restrict-plus-operands",
+	Schema:           rule.NewSchema(schemaJSON),
+	RequiresTypeInfo: true,
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		compiled := getCompiledOptions(ctx, options)
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				expr := node.AsBinaryExpression()
-				if expr.OperatorToken.Kind == ast.KindPlusToken || (!opts.SkipCompoundAssignments && expr.OperatorToken.Kind == ast.KindPlusEqualsToken) {
-					checkPlusOperands(expr)
+				if expr.OperatorToken.Kind == ast.KindPlusToken || (!compiled.opts.SkipCompoundAssignments && expr.OperatorToken.Kind == ast.KindPlusEqualsToken) {
+					checkPlusOperands(ctx, compiled, expr)
 				}
 			},
 		}

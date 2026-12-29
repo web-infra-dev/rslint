@@ -25,7 +25,15 @@ var NoUnsafeUnaryMinusRule = rule.CreateRule(rule.Rule{
 			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
 				expr := node.AsPrefixUnaryExpression()
 
-				if expr.Operator != ast.KindMinusToken {
+				if expr.Operator != ast.KindMinusToken || expr.Operand == nil {
+					return
+				}
+
+				operand := expr.Operand
+				if operand.Kind == ast.KindParenthesizedExpression {
+					operand = ast.SkipParentheses(operand)
+				}
+				if operand.Kind == ast.KindNumericLiteral || operand.Kind == ast.KindBigIntLiteral {
 					return
 				}
 

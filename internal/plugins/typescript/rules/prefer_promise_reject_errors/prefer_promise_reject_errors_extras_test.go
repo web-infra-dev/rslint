@@ -332,3 +332,84 @@ Promise.reject(err);
 		},
 	})
 }
+
+func TestPreferPromiseRejectErrorsNestedAndComputed(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferPromiseRejectErrorsRule, []rule_tester.ValidTestCase{
+		// Aliased reject parameter is not flagged (matches upstream).
+		{Code: `new Promise((resolve, reject) => { const alias = reject; alias(5); });`},
+		// Non-Promise nested constructor shadows outer reject parameter.
+		{Code: `
+class Custom {
+  constructor(fn: (a: unknown, b: (x: unknown) => void) => void) {}
+}
+new Promise((resolve, reject) => {
+  new Custom((a, reject) => {
+    reject(5);
+  });
+  resolve(1);
+});
+`},
+		// Non-reject computed and property accesses on Promise.
+		{Code: `Promise['resolve'](5);`},
+		{Code: `const key = 'resolve'; Promise[key](5);`},
+		{Code: `Promise.all([]);`},
+	}, []rule_tester.InvalidTestCase{
+		// Nested Promise executors calling both outer and inner reject functions.
+		{
+			Code: `
+new Promise((res1, rej1) => {
+  new Promise((res2, rej2) => {
+    rej1(5);
+    rej2(6);
+  });
+  rej1(7);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "rejectAnError", Line: 4, Column: 5},
+				{MessageId: "rejectAnError", Line: 5, Column: 5},
+				{MessageId: "rejectAnError", Line: 7, Column: 3},
+			},
+		},
+		// Nested Promise executors with identical reject parameter names.
+		{
+			Code: `
+new Promise((res1, reject) => {
+  new Promise((res2, reject) => {
+    reject(5);
+  });
+  reject(6);
+});
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "rejectAnError", Line: 4, Column: 5},
+				{MessageId: "rejectAnError", Line: 6, Column: 3},
+			},
+		},
+		// Parenthesized executor function.
+		{
+			Code:   `new Promise(((resolve, reject) => { reject(5); }));`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 37}},
+		},
+		// Reject called inside a later parameter default expression.
+		{
+			Code:   `new Promise(function(resolve, reject, extra = reject(5)) {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 47}},
+		},
+		// Computed element access on Promise.
+		{
+			Code:   `Promise['reject'](5);`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 1}},
+		},
+		{
+			Code:   `const key = 'reject'; Promise[key](5);`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 23}},
+		},
+		// Unicode-escaped reject parameter and call.
+		{
+			// cspell:ignore ject
+			Code:   `new Promise((resolve, r\u0065ject) => { \u0072eject(5); });`,
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 41}},
+		},
+	})
+}

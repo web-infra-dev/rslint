@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -76,6 +77,64 @@ func TestUseUnknownInCatchCallbackVariableComputedKeys(t *testing.T) {
 				{MessageId: "addUnknownTypeAnnotationSuggestion", Output: "const method = 'catch'; Promise.resolve()[method!]((error: unknown) => {});"},
 			}},
 		}},
+		// Sloppy script/commonjs mode: a later `var` initializer unconditionally determines
+		// the computed key even when an earlier block function shares the same name.
+		{
+			Code: `function demo(flag: boolean) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch' as const;
+  return Promise.resolve()[method](err => console.log(err));
+}`,
+			LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      6,
+				Column:    36,
+				EndLine:   6,
+				EndColumn: 39,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "addUnknownTypeAnnotationSuggestion",
+					Output: `function demo(flag: boolean) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch' as const;
+  return Promise.resolve()[method]((err: unknown) => console.log(err));
+}`,
+				}},
+			}},
+		},
+		{
+			Code: `function demo(flag) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch';
+  return Promise.resolve()[method](err => console.log(err));
+}`,
+			LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Message:   "Prefer the safe `: unknown` for a `catch` callback variable.",
+				Line:      6,
+				Column:    36,
+				EndLine:   6,
+				EndColumn: 39,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "addUnknownTypeAnnotationSuggestion",
+					Output: `function demo(flag) {
+  if (flag) {
+    function method() {}
+  }
+  var method = 'catch';
+  return Promise.resolve()[method]((err: unknown) => console.log(err));
+}`,
+				}},
+			}},
+		},
 	})
 }
 
@@ -252,6 +311,74 @@ func TestUseUnknownInCatchCallbackVariableEmptyTupleRest(t *testing.T) {
 				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
 					MessageId: "addUnknownTypeAnnotationSuggestion",
 					Output:    "Promise.reject('fail').catch(function (this: void, err: unknown) {});",
+				}},
+			}},
+		},
+	})
+}
+
+func TestUseUnknownInCatchCallbackVariableCallbackShapes(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &UseUnknownInCatchCallbackVariableRule, []rule_tester.ValidTestCase{
+		// Conditional / logical / comma / parenthesized expressions with only valid or non-inline handlers.
+		{Code: `declare const cond: boolean; Promise.resolve().catch(cond ? () => {} : (e: unknown) => {});`},
+		{Code: `declare const cond: boolean; declare const h1: (e: any) => void; declare const h2: (e: any) => void; Promise.resolve().catch(cond ? h1 : h2);`},
+		{Code: `Promise.resolve().catch(((e: Error) => {}, (e: unknown) => {}));`},
+		{Code: `Promise.resolve().catch(((e: unknown) => {}));`},
+		{Code: `Promise.resolve().catch((e?: unknown) => {});`},
+		{Code: `Promise.resolve().catch((e: unknown = 1) => {});`},
+		{Code: `Promise.resolve().then(() => {}, function (this: void, e: unknown) {});`},
+		// Computed key with zero args or non-handler args.
+		{Code: `declare const obj: Record<string, (...a: any[]) => void>; declare const key: string; obj[key](); obj[key](1, 2);`},
+	}, []rule_tester.InvalidTestCase{
+		// Conditional with one valid unknown branch and one invalid Error branch.
+		{
+			Code: `declare const cond: boolean; Promise.resolve().catch(cond ? (e: unknown) => {} : (e: Error) => {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    83,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `declare const cond: boolean; Promise.resolve().catch(cond ? (e: unknown) => {} : (e: unknown) => {});`,
+				}},
+			}},
+		},
+		// Parenthesized inline arrow.
+		{
+			Code: `Promise.resolve().catch((((e: Error) => {})));`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    28,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((((e: unknown) => {})));`,
+				}},
+			}},
+		},
+		// Comma expression whose RHS is an inline handler.
+		{
+			Code: `Promise.resolve().catch((0, (e: Error) => {}));`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    30,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((0, (e: unknown) => {}));`,
+				}},
+			}},
+		},
+		// Rest parameter explicitly typed as `unknown` (not `[unknown]`) must still report.
+		{
+			Code: `Promise.resolve().catch((...args: unknown) => {});`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "useUnknown",
+				Line:      1,
+				Column:    26,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "wrongRestTypeAnnotationSuggestion",
+					Output:    `Promise.resolve().catch((...args: [unknown]) => {});`,
 				}},
 			}},
 		},
