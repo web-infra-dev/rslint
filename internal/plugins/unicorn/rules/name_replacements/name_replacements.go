@@ -115,15 +115,11 @@ var NameReplacementsRule = rule.Rule{
 		}
 
 		if state.manager != nil {
-			statements := ctx.SourceFile.Statements.Nodes
-			if len(statements) == 0 {
+			if len(ctx.SourceFile.Statements.Nodes) == 0 {
 				state.checkVariables()
 			} else {
-				last := statements[len(statements)-1]
-				listeners[rule.ListenerOnExit(last.Kind)] = func(node *ast.Node) {
-					if node == last {
-						state.checkVariables()
-					}
+				listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
+					state.checkVariables()
 				}
 			}
 		}

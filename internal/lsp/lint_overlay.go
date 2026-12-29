@@ -122,10 +122,10 @@ type frozenLintTargetOverlayFS struct {
 
 var (
 	_ hostfs.AccessibleDirectoryEntriesFS = (*frozenLintTargetOverlayFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*frozenLintTargetOverlayFS)(nil)
+	_ hostfs.OverlayProbeFS               = (*frozenLintTargetOverlayFS)(nil)
 )
 
-func (fs *frozenLintTargetOverlayFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (fs *frozenLintTargetOverlayFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fs != nil && probe.Has(fs.FS)
 }
 
@@ -137,11 +137,12 @@ type cachedLintQueryFS struct {
 }
 
 var (
-	_ hostfs.AccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*cachedLintQueryFS)(nil)
+	_ hostfs.AccessibleDirectoryEntriesFS       = (*cachedLintQueryFS)(nil)
+	_ hostfs.CachedAccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
+	_ hostfs.OverlayProbeFS                     = (*cachedLintQueryFS)(nil)
 )
 
-func (fs *cachedLintQueryFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (fs *cachedLintQueryFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fs != nil && probe.Has(fs.sourceFS)
 }
 
@@ -164,6 +165,16 @@ func (fs *cachedLintQueryFS) GetAccessibleEntriesWithCompleteness(path tspath.Ro
 	result := hostfs.GetAccessibleEntriesWithCompleteness(fs.sourceFS, path)
 	actual, _ := fs.entries.LoadOrStore(path, result)
 	return actual
+}
+
+func (fs *cachedLintQueryFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
+	if fs == nil {
+		return hostfs.AccessibleDirectoryEntries{}, false
+	}
+	if cached, ok := fs.entries.Load(path); ok {
+		return cached, true
+	}
+	return probe.Lookup(fs.sourceFS, path)
 }
 
 func newCachedLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target target.File) vfs.FS {

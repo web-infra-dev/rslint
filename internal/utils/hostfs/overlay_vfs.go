@@ -39,7 +39,7 @@ type OverlayVFS struct {
 var (
 	_ vfs.FS                       = (*OverlayVFS)(nil)
 	_ AccessibleDirectoryEntriesFS = (*OverlayVFS)(nil)
-	_ overlayManifestFS            = (*OverlayVFS)(nil)
+	_ overlayProbeFS               = (*OverlayVFS)(nil)
 )
 
 // Snapshot pins the virtual entries for a reader's lifetime and builds an
@@ -381,7 +381,15 @@ const (
 	maxOverlayUnwrapSteps = 128
 )
 
-type overlayManifestProbeState struct {
+type overlayProbeMode uint8
+
+const (
+	overlayProbePackageJSON overlayProbeMode = iota
+	overlayProbeVirtualEntries
+)
+
+type overlayProbeState struct {
+	mode          overlayProbeMode
 	steps         int
 	hitDepthLimit bool
 	first         vfs.FS
@@ -389,7 +397,7 @@ type overlayManifestProbeState struct {
 	seen          map[vfs.FS]int
 }
 
-func (s *overlayManifestProbeState) visit(fsys vfs.FS, depth int) bool {
+func (s *overlayProbeState) visit(fsys vfs.FS, depth int) bool {
 	if s == nil {
 		return true
 	}
@@ -420,40 +428,39 @@ func (s *overlayManifestProbeState) visit(fsys vfs.FS, depth int) bool {
 	return true
 }
 
-// OverlayManifestProbe tracks unwrap depth, visited comparable wrappers, and
-// total traversal steps while checking whether a filesystem or any wrapped
-// layer contains an [OverlayVFS] with a virtual package.json entry.
-// Implementers of [OverlayManifestFS] should delegate child lookups to
-// p.Has(child) so shared DAG layers are visited once and cycles or deep
-// wrapper chains stay strictly bounded.
-type OverlayManifestProbe struct {
+// OverlayProbe tracks unwrap depth, visited comparable wrappers, and total
+// traversal steps while checking whether a filesystem or any wrapped layer
+// contains an [OverlayVFS] matching the active query (such as any virtual
+// entry or a virtual package.json). Implementers of [OverlayProbeFS] should
+// delegate child lookups to p.Has(child) so shared DAG layers are visited once
+// and cycles or deep wrapper chains stay strictly bounded.
+type OverlayProbe struct {
 	depth int
-	state *overlayManifestProbeState
+	state *overlayProbeState
 }
 
-// Has reports whether fsys or any wrapped filesystem contains a virtual
-// package.json entry while advancing the shared depth, visited set, and step
-// bounds.
-func (p OverlayManifestProbe) Has(fsys vfs.FS) bool {
+// Has reports whether fsys or any wrapped filesystem satisfies the active
+// overlay probe while advancing the shared depth, visited set, and step bounds.
+func (p OverlayProbe) Has(fsys vfs.FS) bool {
 	state := p.state
 	if state == nil {
-		state = &overlayManifestProbeState{}
+		state = &overlayProbeState{}
 	}
-	return hasOverlayPackageJSON(fsys, p.depth+1, state)
+	return probeOverlay(fsys, p.depth+1, state)
 }
 
-// OverlayManifestFS is implemented by VFS wrappers that know whether they or
-// an underlying filesystem contain an [OverlayVFS] with a virtual
-// package.json entry. Wrappers that delegate to another [vfs.FS] without
-// exposing it via [SourceSnapshotFSProvider] or BaseFS should implement this
-// interface and delegate child checks to probe.Has(child) so the unwrap depth
-// bound is preserved across layers.
-type OverlayManifestFS interface {
-	HasOverlayPackageJSON(probe OverlayManifestProbe) bool
+// OverlayProbeFS is implemented by VFS wrappers that forward overlay queries
+// to underlying filesystems. Wrappers that delegate to another [vfs.FS]
+// without exposing it via [SourceSnapshotFSProvider] or BaseFS should
+// implement this interface and delegate child checks to probe.Has(child) so
+// both [HasOverlayPackageJSON] and [HasVirtualOverlayEntries] traverse the
+// wrapper with shared depth, visited-set, and step bounds.
+type OverlayProbeFS interface {
+	ProbeOverlay(probe OverlayProbe) bool
 }
 
-type overlayManifestFS interface {
-	hasOverlayPackageJSON(depth int, state *overlayManifestProbeState) bool
+type overlayProbeFS interface {
+	probeOverlay(depth int, state *overlayProbeState) bool
 }
 
 // HasOverlayPackageJSON reports whether fsys or any wrapped filesystem
@@ -462,11 +469,18 @@ type overlayManifestFS interface {
 // snapshot-forwarding, and base-exposing layers without changing
 // [SourceSnapshotIdentity].
 func HasOverlayPackageJSON(fsys vfs.FS) bool {
-	var state overlayManifestProbeState
-	return hasOverlayPackageJSON(fsys, 0, &state)
+	state := overlayProbeState{mode: overlayProbePackageJSON}
+	return probeOverlay(fsys, 0, &state)
 }
 
-func hasOverlayPackageJSON(fsys vfs.FS, depth int, state *overlayManifestProbeState) bool {
+// HasVirtualOverlayEntries reports whether fsys or any wrapped filesystem
+// contains an [OverlayVFS] with at least one virtual file entry.
+func HasVirtualOverlayEntries(fsys vfs.FS) bool {
+	state := overlayProbeState{mode: overlayProbeVirtualEntries}
+	return probeOverlay(fsys, 0, &state)
+}
+
+func probeOverlay(fsys vfs.FS, depth int, state *overlayProbeState) bool {
 	for ; !isNilFS(fsys); depth++ {
 		if depth >= maxOverlayUnwrapDepth {
 			if state != nil {
@@ -477,11 +491,11 @@ func hasOverlayPackageJSON(fsys vfs.FS, depth int, state *overlayManifestProbeSt
 		if !state.visit(fsys, depth) {
 			return false
 		}
-		if checker, ok := fsys.(OverlayManifestFS); ok {
-			return checker.HasOverlayPackageJSON(OverlayManifestProbe{depth: depth, state: state})
+		if checker, ok := fsys.(OverlayProbeFS); ok {
+			return checker.ProbeOverlay(OverlayProbe{depth: depth, state: state})
 		}
-		if checker, ok := fsys.(overlayManifestFS); ok {
-			return checker.hasOverlayPackageJSON(depth, state)
+		if checker, ok := fsys.(overlayProbeFS); ok {
+			return checker.probeOverlay(depth, state)
 		}
 		if provider, ok := fsys.(SourceSnapshotFSProvider); ok {
 			if next := provider.SourceSnapshotFS(); !isNilFS(next) && !sameComparableFS(next, fsys) {
@@ -515,14 +529,18 @@ func (f *OverlayVFS) hasDirectOverlayPackageJSON() bool {
 	return false
 }
 
-func (f *OverlayVFS) hasOverlayPackageJSON(depth int, state *overlayManifestProbeState) bool {
+func (f *OverlayVFS) probeOverlay(depth int, state *overlayProbeState) bool {
 	if f == nil || depth >= maxOverlayUnwrapDepth {
 		return false
 	}
-	if f.hasDirectOverlayPackageJSON() {
+	if state != nil && state.mode == overlayProbeVirtualEntries {
+		if len(f.VirtualFiles) > 0 {
+			return true
+		}
+	} else if f.hasDirectOverlayPackageJSON() {
 		return true
 	}
-	return hasOverlayPackageJSON(f.fs, depth+1, state)
+	return probeOverlay(f.fs, depth+1, state)
 }
 
 func isCaseInsensitivePackageJSONPath(fileName string) bool {

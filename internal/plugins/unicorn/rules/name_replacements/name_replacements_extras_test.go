@@ -194,3 +194,25 @@ func TestNameReplacementsEditDemand(t *testing.T) {
 		})
 	}
 }
+
+func TestNameReplacementsUsesOnlyEOFExitListener(t *testing.T) {
+	_, sourceFile, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(
+		"const err = 1; const obj = { prop: err };",
+		"eof-listener.ts",
+		"tsconfig.json",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := (rule.RuleContext{SourceFile: sourceFile}).WithFileCache(rule.NewFileCache())
+	listeners := name_replacements.NameReplacementsRule.Run(ctx, nil)
+	if listeners[rule.ListenerOnExit(ast.KindEndOfFile)] == nil {
+		t.Fatal("expected ListenerOnExit(KindEndOfFile) to be registered")
+	}
+	for kind := range listeners {
+		phase := kind / rule.ListenerPhaseStride
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("unexpected non-EOF exit listener %v", kind)
+		}
+	}
+}

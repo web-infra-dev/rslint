@@ -27,10 +27,10 @@ type lintTrackingFS struct {
 
 var (
 	_ hostfs.AccessibleDirectoryEntriesFS = (*lintTrackingFS)(nil)
-	_ hostfs.OverlayManifestFS            = (*lintTrackingFS)(nil)
+	_ hostfs.OverlayProbeFS               = (*lintTrackingFS)(nil)
 )
 
-func (fs *lintTrackingFS) HasOverlayPackageJSON(probe hostfs.OverlayManifestProbe) bool {
+func (fs *lintTrackingFS) ProbeOverlay(probe hostfs.OverlayProbe) bool {
 	return fs != nil && fs.FS != nil && probe.Has(fs.Inner)
 }
 

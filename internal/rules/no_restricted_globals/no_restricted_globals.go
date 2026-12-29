@@ -33,10 +33,6 @@ const (
 	// Zero value means declaration has not been checked yet (large-set lazy path).
 	bindingDeclChecked sourceBindingState = 1 << iota
 	bindingDeclared
-	// Local-shadowing state (whether computeLocalsBindings found a local value
-	// binding for name anywhere in the file).
-	bindingLocalsChecked
-	bindingLocalPresent
 )
 
 // parsedConfig holds immutable rule configuration shared across files via
@@ -159,25 +155,17 @@ func sourceMayUseRestrictedGlobal(
 	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
 }
 
-type namedExprSpan struct {
-	pos int
-	end int
-}
-
-// globalObjectTracker holds per-file declaration and shadowing state for
-// configured global objects (e.g. window, self, globalThis). On small candidate
-// sets it is allocated only when at least one configured global object may
-// appear and is declared; on large sets it resolves ctx.Globals.Access lazily
-// on the first matching identifier reference.
+// globalObjectTracker holds per-file declaration state for configured global
+// objects (e.g. window, self, globalThis). On small candidate sets it is
+// allocated only when at least one configured global object may appear and is
+// declared; on large sets it resolves ctx.Globals.Access lazily on the first
+// matching identifier reference.
 type globalObjectTracker struct {
-	sourceFile        *ast.SourceFile
 	globals           rule.Globals
 	globalObjects     map[string]int
 	globalObjectNames []string
 	stateBuf          [maxTextScanNames]sourceBindingState
 	bindingStates     []sourceBindingState
-	namedExprSpans    map[string][]namedExprSpan
-	localsChecked     bool
 }
 
 func newGlobalObjectTracker(
@@ -186,7 +174,6 @@ func newGlobalObjectTracker(
 	initialStates []sourceBindingState,
 ) *globalObjectTracker {
 	tracker := &globalObjectTracker{
-		sourceFile:        ctx.SourceFile,
 		globals:           ctx.Globals,
 		globalObjects:     cfg.globalObjects,
 		globalObjectNames: cfg.globalObjectNames,
@@ -231,57 +218,168 @@ func (t *globalObjectTracker) isDeclared(name string, idx int) bool {
 	return s&bindingDeclared != 0
 }
 
-func (t *globalObjectTracker) recordNamedExpr(node *ast.Node) {
-	exprName := node.Name()
-	if exprName == nil || exprName.Kind != ast.KindIdentifier {
-		return
+// isPrevChildIndependentScope reports whether utils.IsShadowed starting from
+// any direct child of scope depends solely on (scope, name) and never inspects
+// which direct child was entered from.
+func isPrevChildIndependentScope(scope *ast.Node) bool {
+	if scope == nil {
+		return false
 	}
-	name := exprName.AsIdentifier().Text
-	idx, ok := t.globalObjects[name]
-	if !ok || t.isKnownUndeclared(idx) {
-		return
+	switch scope.Kind {
+	case ast.KindSourceFile,
+		ast.KindBlock,
+		ast.KindModuleBlock,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindCaseBlock,
+		ast.KindCatchClause,
+		ast.KindEnumDeclaration,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement:
+		return true
+	default:
+		return false
 	}
-	if t.namedExprSpans == nil {
-		t.namedExprSpans = make(map[string][]namedExprSpan, 1)
-	}
-	spans := t.namedExprSpans[name]
-	pos := node.Pos()
-	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
-		spans = spans[:len(spans)-1]
-	}
-	t.namedExprSpans[name] = append(spans, namedExprSpan{pos: pos, end: node.End()})
 }
 
-func (t *globalObjectTracker) hasEnclosingNamedExpr(node *ast.Node, name string) bool {
-	if len(t.namedExprSpans) == 0 {
-		return false
+// isScopeRelevantParent reports whether node is inspected by utils.IsShadowed
+// during its parent walk. Any ancestor outside this set is a pure expression
+// or statement node that utils.IsShadowed skips without side effects.
+func isScopeRelevantParent(node *ast.Node) bool {
+	if isPrevChildIndependentScope(node) {
+		return true
 	}
-	spans := t.namedExprSpans[name]
-	if len(spans) == 0 {
-		return false
+	switch node.Kind {
+	case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindParameter:
+		return true
+	default:
+		return ast.IsFunctionLikeDeclaration(node)
 	}
-	pos := node.Pos()
-	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
-		spans = spans[:len(spans)-1]
-	}
-	t.namedExprSpans[name] = spans
-	if len(spans) == 0 {
-		return false
-	}
-	top := spans[len(spans)-1]
-	return top.pos <= pos && node.End() <= top.end
 }
 
-func (t *globalObjectTracker) isUnshadowed(node *ast.Node, name string, idx int) bool {
-	if t.hasEnclosingNamedExpr(node, name) {
-		return !utils.IsShadowed(node, name)
+type shadowCacheKey struct {
+	anchor *ast.Node
+	name   string
+}
+
+// shadowLookupCache path-compresses chains of non-scope expression/statement
+// ancestors up to the nearest scope-relevant parent and memoizes
+// utils.IsShadowedInFile per (scope anchor, name), keeping deep expression
+// chains (e.g. left-associative sums), chained callbacks, and
+// many-scope/many-name files O(N).
+type shadowLookupCache struct {
+	sf             *ast.SourceFile
+	bound          bool
+	anchorByNode   map[*ast.Node]*ast.Node
+	shadowByAnchor map[shadowCacheKey]bool
+	// Instrumentation counters for tests; incremented only in enclosingAnchor / fallback.
+	anchorSteps   int
+	fallbackCalls int
+}
+
+func newShadowLookupCache(sf *ast.SourceFile) shadowLookupCache {
+	return shadowLookupCache{
+		sf:    sf,
+		bound: sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0,
 	}
-	if !t.localsChecked {
-		t.localsChecked = true
-		computeLocalsBindings(t.sourceFile, t.globalObjects, t.globalObjectNames, t.ensureBindingStates())
+}
+
+func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
+	var pathBuf [8]*ast.Node
+	path := pathBuf[:0]
+	cur := node
+	for cur.Parent != nil && !isScopeRelevantParent(cur.Parent) {
+		if c.anchorByNode != nil {
+			if cached, ok := c.anchorByNode[cur]; ok {
+				cur = cached
+				break
+			}
+		}
+		c.anchorSteps++
+		path = append(path, cur)
+		cur = cur.Parent
 	}
-	s := t.bindingStates[idx]
-	return (s&bindingLocalsChecked != 0 && s&bindingLocalPresent == 0) || !utils.IsShadowed(node, name)
+	if len(path) > 0 {
+		if c.anchorByNode == nil {
+			c.anchorByNode = make(map[*ast.Node]*ast.Node, max(8, len(path)))
+		}
+		for _, visited := range path {
+			c.anchorByNode[visited] = cur
+		}
+	}
+	return cur
+}
+
+// callbackDelegateOuter reports an enclosing ArrowFunction or FunctionExpression
+// whose own local bindings and name cannot shadow name and whose outer parent
+// does not depend on crossedScope (i.e. not a Decorator, Parameter, or
+// ClassExpression), allowing the lookup to reuse the path-compressed outer
+// scope cache instead of re-walking chained outer calls.
+func (c *shadowLookupCache) callbackDelegateOuter(cur *ast.Node, name string) *ast.Node {
+	if !c.bound || cur == nil || cur.Parent == nil {
+		return nil
+	}
+	parent := cur.Parent
+	var fn *ast.Node
+	switch parent.Kind {
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		fn = parent
+	case ast.KindBlock:
+		// Body block of an arrow or function expression: its locals live on fn
+		// (unless a non-block-scoped for-loop hoists an unbraced function decl).
+		if parent.Parent == nil || (parent.Parent.Kind != ast.KindArrowFunction && parent.Parent.Kind != ast.KindFunctionExpression) {
+			return nil
+		}
+		if parent.Locals().Get(name) != nil || utils.BlockHasForLoopHoistedFunc(c.sf, parent, name) {
+			return nil
+		}
+		fn = parent.Parent
+	default:
+		return nil
+	}
+	if fn.Kind == ast.KindFunctionExpression {
+		if n := fn.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
+			return nil
+		}
+	}
+	if utils.BoundContainerMayHaveBinding(fn, name) {
+		return nil
+	}
+	outerAnchor := c.enclosingAnchor(fn)
+	if outerAnchor.Kind == ast.KindDecorator || outerAnchor.Parent == nil {
+		return nil
+	}
+	outerParent := outerAnchor.Parent
+	if isPrevChildIndependentScope(outerParent) ||
+		((outerParent.Kind == ast.KindArrowFunction || outerParent.Kind == ast.KindFunctionExpression) && outerAnchor.Kind != ast.KindParameter) {
+		return fn
+	}
+	return nil
+}
+
+func (c *shadowLookupCache) isShadowed(node *ast.Node, name string) bool {
+	cur := c.enclosingAnchor(node)
+	cacheAnchor := cur
+	if isPrevChildIndependentScope(cur.Parent) {
+		cacheAnchor = cur.Parent
+	}
+	key := shadowCacheKey{anchor: cacheAnchor, name: name}
+	if c.shadowByAnchor != nil {
+		if shadowed, ok := c.shadowByAnchor[key]; ok {
+			return shadowed
+		}
+	} else {
+		c.shadowByAnchor = make(map[shadowCacheKey]bool, 4)
+	}
+	if outer := c.callbackDelegateOuter(cur, name); outer != nil {
+		shadowed := c.isShadowed(outer, name)
+		c.shadowByAnchor[key] = shadowed
+		return shadowed
+	}
+	c.fallbackCalls++
+	shadowed := utils.IsShadowedInFile(c.sf, cur, name)
+	c.shadowByAnchor[key] = shadowed
+	return shadowed
 }
 
 func buildListeners(
@@ -305,52 +403,61 @@ func buildListeners(
 	}
 
 	var tracker *globalObjectTracker
-	listenerCap := 1
 	if needTracker {
 		tracker = newGlobalObjectTracker(ctx, cfg, initialStates)
-		listenerCap = 3
 	}
+	shadowCache := newShadowLookupCache(ctx.SourceFile)
 
-	listeners := make(rule.RuleListeners, listenerCap)
-	listeners[ast.KindIdentifier] = func(node *ast.Node) {
-		name := node.AsIdentifier().Text
-		entry, restricted := cfg.restrictedGlobals[name]
-		globalIdx := -1
-		if tracker != nil {
-			if idx, ok := tracker.globalObjects[name]; ok && !tracker.isKnownUndeclared(idx) {
-				globalIdx = idx
+	return rule.RuleListeners{
+		ast.KindIdentifier: func(node *ast.Node) {
+			name := node.AsIdentifier().Text
+			entry, restricted := cfg.restrictedGlobals[name]
+			globalIdx := -1
+			if tracker != nil {
+				if idx, ok := tracker.globalObjects[name]; ok && !tracker.isKnownUndeclared(idx) {
+					globalIdx = idx
+				}
 			}
-		}
-		if !restricted && globalIdx < 0 {
-			return
-		}
-		if shouldSkip(node) {
-			return
-		}
+			if !restricted && globalIdx < 0 {
+				return
+			}
+			if shouldSkip(node) {
+				return
+			}
 
-		// Direct reference to a restricted global identifier. ESLint's own
-		// "declared elsewhere" and "through" branches only require that the
-		// reference resolves to global scope, never that the name is a
-		// recognized global — so a configured global (even one set to
-		// `off`) can't suppress this rule, and "not locally shadowed" is
-		// the only check needed here.
-		if restricted && !isInTypeContext(node) && !utils.IsShadowed(node, name) {
-			report(node, name, entry)
-		}
+			shadowedChecked := false
+			shadowed := false
+			checkShadowed := func() bool {
+				if !shadowedChecked {
+					shadowed = shadowCache.isShadowed(node, name)
+					shadowedChecked = true
+				}
+				return shadowed
+			}
 
-		// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
-		if globalIdx >= 0 && tracker.isDeclared(name, globalIdx) && tracker.isUnshadowed(node, name, globalIdx) {
-			checkGlobalObjectAccess(node, name, cfg.restrictedGlobals, report)
-		}
+			// Direct reference to a restricted global identifier. ESLint's own
+			// "declared elsewhere" and "through" branches only require that the
+			// reference resolves to global scope, never that the name is a
+			// recognized global — so a configured global (even one set to
+			// `off`) can't suppress this rule, and "not locally shadowed" is
+			// the only check needed here.
+			if restricted && !isInTypeContext(node) && !checkShadowed() {
+				report(node, name, entry)
+			}
+
+			// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
+			// Match the accessed property against restrictedGlobals before
+			// checking declarations or walking scopes so unrestricted member
+			// accesses (e.g. `window.innerWidth`) do zero scope work.
+			if globalIdx >= 0 {
+				if propNode, propName, propEntry, ok := resolveRestrictedGlobalObjectAccess(node, name, cfg.restrictedGlobals); ok &&
+					tracker.isDeclared(name, globalIdx) &&
+					!checkShadowed() {
+					report(propNode, propName, propEntry)
+				}
+			}
+		},
 	}
-
-	if tracker != nil {
-		recordNamedExpr := tracker.recordNamedExpr
-		listeners[ast.KindFunctionExpression] = recordNamedExpr
-		listeners[ast.KindClassExpression] = recordNamedExpr
-	}
-
-	return listeners
 }
 
 var NoRestrictedGlobalsRule = rule.Rule{
@@ -396,73 +503,17 @@ var NoRestrictedGlobalsRule = rule.Rule{
 	},
 }
 
-// computeLocalsBindings walks the binder's LocalsContainer chain once for all
-// non-undeclared global objects to mark which ones have no local value binding
-// anywhere in sourceFile. Named FunctionExpression/ClassExpression bindings
-// are tracked lazily by source span on enter, avoiding any extra full-file
-// AST walk or exit listeners.
-func computeLocalsBindings(
-	sourceFile *ast.SourceFile,
-	globalObjects map[string]int,
-	globalObjectNames []string,
-	bindingStates []sourceBindingState,
-) {
-	if sourceFile == nil || !sourceFile.IsBound() {
-		for idx, state := range bindingStates {
-			if state&bindingDeclChecked == 0 || state&bindingDeclared != 0 {
-				bindingStates[idx] = state | bindingLocalsChecked | bindingLocalPresent
-			}
-		}
-		return
-	}
-	for idx, state := range bindingStates {
-		if state&bindingDeclChecked == 0 || state&bindingDeclared != 0 {
-			bindingStates[idx] = state | bindingLocalsChecked
-		}
-	}
-	for container := sourceFile.AsNode(); container != nil; {
-		data := container.LocalsContainerData()
-		if data == nil {
-			for idx, state := range bindingStates {
-				if state&bindingLocalsChecked != 0 {
-					bindingStates[idx] = state | bindingLocalPresent
-				}
-			}
-			return
-		}
-		if data.Locals.Len() != 0 {
-			if data.Locals.Len() < len(globalObjectNames) {
-				for i := range data.Locals.Len() {
-					name := data.Locals.KeyAt(i)
-					idx, ok := globalObjects[name]
-					if !ok || bindingStates[idx]&bindingLocalsChecked == 0 || bindingStates[idx]&bindingLocalPresent != 0 {
-						continue
-					}
-					if utils.IsValueSymbolDeclaredInFile(data.Locals.SymbolAt(i), sourceFile) {
-						bindingStates[idx] |= bindingLocalPresent
-					}
-				}
-			} else {
-				for idx, name := range globalObjectNames {
-					if bindingStates[idx]&bindingLocalsChecked != 0 &&
-						bindingStates[idx]&bindingLocalPresent == 0 &&
-						utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
-						bindingStates[idx] |= bindingLocalPresent
-					}
-				}
-			}
-		}
-		container = data.NextContainer
-	}
-}
-
-// checkGlobalObjectAccess walks up a chain of member accesses rooted at a
-// global-object identifier (e.g. `window` in `window.window.foo()`, which
-// tsgo represents as nested PropertyAccessExpressions), skipping repeated
-// self-access hops, and reports the final accessed property if its name is
-// restricted. Mirrors ESLint's `astUtils.getVariableByName` + reference walk
-// in the rule's `Program:exit` handler.
-func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, restrictedGlobals map[string]globalEntry, report func(*ast.Node, string, globalEntry)) {
+// resolveRestrictedGlobalObjectAccess walks up a chain of member accesses
+// rooted at a global-object identifier (e.g. `window` in `window.window.foo()`,
+// which tsgo represents as nested PropertyAccessExpressions), skipping repeated
+// self-access hops, and returns the accessed property node and entry if its
+// static name is restricted. Mirrors ESLint's `astUtils.getVariableByName` +
+// reference walk in the rule's `Program:exit` handler.
+func resolveRestrictedGlobalObjectAccess(
+	node *ast.Node,
+	globalObjectName string,
+	restrictedGlobals map[string]globalEntry,
+) (*ast.Node, string, globalEntry, bool) {
 	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
 	for utils.IsSpecificMemberAccess(parent, "", globalObjectName) ||
 		(utils.IsHeritageQualifiedName(parent) && parent.AsQualifiedName().Right.Text() == globalObjectName) {
@@ -471,11 +522,13 @@ func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, restricted
 
 	propName, propNode, ok := staticMemberProperty(parent)
 	if !ok {
-		return
+		return nil, "", globalEntry{}, false
 	}
-	if entry, restricted := restrictedGlobals[propName]; restricted {
-		report(propNode, propName, entry)
+	entry, restricted := restrictedGlobals[propName]
+	if !restricted {
+		return nil, "", globalEntry{}, false
 	}
+	return propNode, propName, entry, true
 }
 
 // staticMemberProperty extracts the statically-known property name and its

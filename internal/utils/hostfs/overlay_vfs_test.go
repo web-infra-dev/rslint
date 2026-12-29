@@ -937,9 +937,9 @@ type customManifestCheckFS struct {
 	inner vfs.FS
 }
 
-var _ OverlayManifestFS = (*customManifestCheckFS)(nil)
+var _ OverlayProbeFS = (*customManifestCheckFS)(nil)
 
-func (f *customManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+func (f *customManifestCheckFS) ProbeOverlay(probe OverlayProbe) bool {
 	return probe.Has(f.inner)
 }
 
@@ -949,9 +949,9 @@ type branchingManifestCheckFS struct {
 	right vfs.FS
 }
 
-var _ OverlayManifestFS = (*branchingManifestCheckFS)(nil)
+var _ OverlayProbeFS = (*branchingManifestCheckFS)(nil)
 
-func (f *branchingManifestCheckFS) HasOverlayPackageJSON(probe OverlayManifestProbe) bool {
+func (f *branchingManifestCheckFS) ProbeOverlay(probe OverlayProbe) bool {
 	return probe.Has(f.left) || probe.Has(f.right)
 }
 
@@ -1114,7 +1114,7 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 			}
 		}
 
-		// Depth bound applies across OverlayManifestFS hops as well.
+		// Depth bound applies across OverlayProbeFS hops as well.
 		var deep vfs.FS = NewTypedOverlayVFS(osvfs.FS(), map[string]string{
 			"/repo/package.json": "{}",
 		})
@@ -1122,7 +1122,7 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
 		}
 		if HasOverlayPackageJSON(deep) {
-			t.Fatal("deep OverlayManifestFS chain beyond maxOverlayUnwrapDepth must stop and return false")
+			t.Fatal("deep OverlayProbeFS chain beyond maxOverlayUnwrapDepth must stop and return false")
 		}
 	})
 
@@ -1186,6 +1186,108 @@ func TestHasOverlayPackageJSON(t *testing.T) {
 		shortFirst := &branchingManifestCheckFS{FS: osvfs.FS(), left: shortPath, right: longPath}
 		if !HasOverlayPackageJSON(shortFirst) {
 			t.Fatal("short-path-first must find virtual package.json on shared wrapper")
+		}
+	})
+}
+
+type cyclicCachedEntriesFS struct {
+	vfs.FS
+	next vfs.FS
+}
+
+var _ CachedAccessibleDirectoryEntriesFS = (*cyclicCachedEntriesFS)(nil)
+
+func (f *cyclicCachedEntriesFS) CachedAccessibleEntriesWithCompleteness(
+	path tspath.RootedDirectoryPath,
+	probe CachedDirectoryEntriesProbe,
+) (AccessibleDirectoryEntries, bool) {
+	return probe.Lookup(f.next, path)
+}
+
+func TestHasVirtualOverlayEntries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil, plain, and empty overlays return false", func(t *testing.T) {
+		t.Parallel()
+		var (
+			nilOverlay *OverlayVFS
+			nilCached  *cachedBOMSourceFS
+			nilBundled *bundledBOMSourceFS
+			nilBOM     *bomTrackingDiskFS
+		)
+		emptyOverlay := NewTypedOverlayVFS(osvfs.FS(), nil)
+		for _, candidate := range []vfs.FS{
+			nil,
+			nilOverlay,
+			nilCached,
+			nilBundled,
+			nilBOM,
+			osvfs.FS(),
+			NewCachedDiskFS(),
+			emptyOverlay,
+			emptyOverlay.Snapshot(),
+			&customManifestCheckFS{FS: osvfs.FS(), inner: emptyOverlay},
+		} {
+			if HasVirtualOverlayEntries(candidate) {
+				t.Fatalf("HasVirtualOverlayEntries(%T) = true, want false", candidate)
+			}
+		}
+	})
+
+	t.Run("detects non-package virtual files across wrappers and DAGs", func(t *testing.T) {
+		t.Parallel()
+		plainOverlay := NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+			"/repo/src/index.ts": "export {};",
+		})
+		for _, candidate := range []vfs.FS{
+			plainOverlay,
+			plainOverlay.Snapshot(),
+			CachedFS(plainOverlay),
+			BundledFS(CachedFS(plainOverlay.Snapshot())),
+			&customManifestCheckFS{FS: osvfs.FS(), inner: plainOverlay},
+			&branchingManifestCheckFS{FS: osvfs.FS(), left: osvfs.FS(), right: plainOverlay},
+			&embeddedOverlayWithoutSnapshotFS{OverlayVFS: plainOverlay},
+		} {
+			if !HasVirtualOverlayEntries(candidate) {
+				t.Fatalf("HasVirtualOverlayEntries(%T) = false, want true", candidate)
+			}
+		}
+
+		// Cycles and deep chains stay strictly bounded.
+		selfCycle := &customManifestCheckFS{FS: osvfs.FS()}
+		selfCycle.inner = selfCycle
+		if HasVirtualOverlayEntries(selfCycle) {
+			t.Fatal("self-cyclic OverlayProbeFS must return false")
+		}
+
+		var deep vfs.FS = plainOverlay
+		for range maxOverlayUnwrapDepth {
+			deep = &customManifestCheckFS{FS: osvfs.FS(), inner: deep}
+		}
+		if HasVirtualOverlayEntries(deep) {
+			t.Fatal("deep OverlayProbeFS chain beyond maxOverlayUnwrapDepth must return false")
+		}
+
+		// Shared DAG wrappers are deduplicated and revisit depth-cut nodes on shorter paths.
+		shared := osvfs.FS()
+		for range 10 {
+			shared = &branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: shared}
+		}
+		if !HasVirtualOverlayEntries(&branchingManifestCheckFS{FS: osvfs.FS(), left: shared, right: plainOverlay}) {
+			t.Fatal("shared DAG must still reach outer virtual overlay")
+		}
+	})
+
+	t.Run("CachedAccessibleEntriesWithCompleteness terminates on cyclic wrappers", func(t *testing.T) {
+		t.Parallel()
+		cyclic := &cyclicCachedEntriesFS{FS: osvfs.FS()}
+		cyclic.next = cyclic
+		dir, ok := RootedDirectoryPath(tspath.NormalizePath(t.TempDir()))
+		if !ok {
+			t.Fatal("expected valid rooted temp dir")
+		}
+		if _, hit := CachedAccessibleEntriesWithCompleteness(cyclic, dir); hit {
+			t.Fatal("cyclic CachedAccessibleDirectoryEntriesFS must return false")
 		}
 	})
 }

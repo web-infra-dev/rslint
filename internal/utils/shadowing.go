@@ -663,6 +663,12 @@ func IsShadowed(node *ast.Node, name string) bool {
 	return isShadowed(node, name, nil)
 }
 
+// IsShadowedInFile is like IsShadowed when the caller already holds the
+// enclosing SourceFile, avoiding an initial parent walk to locate it.
+func IsShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string) bool {
+	return isShadowedInFile(sf, node, name, nil)
+}
+
 // BoundContainerMayHaveBinding reports whether a bound binder container
 // (SourceFile, ModuleDeclaration, FunctionLike, ClassStaticBlockDeclaration,
 // Block, CaseBlock, etc.) has a symbol table entry that could correspond to a
@@ -738,6 +744,13 @@ func getForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
 		return nil
 	}
 	return sf.GetOrComputeData(forLoopHoistedFuncsKey, computeForLoopHoistedFuncs)
+}
+
+// BlockHasForLoopHoistedFunc reports whether block contains an unbraced
+// FunctionDeclaration named name inside a non-block-scoped for/for-in/for-of
+// loop, reusing the per-SourceFile cached index from IsShadowed.
+func BlockHasForLoopHoistedFunc(sf *ast.SourceFile, block *ast.Node, name string) bool {
+	return getForLoopHoistedFuncs(sf).has(block, name)
 }
 
 func (idx forLoopHoistedFuncs) has(container *ast.Node, name string) bool {
@@ -880,7 +893,16 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 	if node == nil {
 		return false
 	}
-	sf := ast.GetSourceFileOfNode(node)
+	return isShadowedInFile(ast.GetSourceFileOfNode(node), node, name, scans)
+}
+
+func isShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string, scans *shadowScanCache) bool {
+	if node == nil {
+		return false
+	}
+	if sf == nil {
+		sf = ast.GetSourceFileOfNode(node)
+	}
 	bound := sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0
 	var varContainer *ast.Node
 	var varContainerChecked bool
@@ -1295,10 +1317,10 @@ func hasShadowingDeclarationInStatements(statements []*ast.Node, name string, in
 		case ast.KindModuleDeclaration:
 			// `namespace X {}` / `module X {}` introduce a value binding when
 			// named by an identifier. Skip ambient modules (`declare module "x"`),
-			// which use a string literal name and don't bind a variable, and
-			// dotted names, which bind none of their segments.
+			// global-scope augmentations (`declare global { ... }`), and dotted
+			// names, none of which bind a local variable.
 			modDecl := stmt.AsModuleDeclaration()
-			if modDecl != nil && modDecl.Name() != nil && !IsQualifiedNamespaceSegment(stmt) &&
+			if modDecl != nil && modDecl.Name() != nil && !ast.IsGlobalScopeAugmentation(stmt) && !IsQualifiedNamespaceSegment(stmt) &&
 				modDecl.Name().Kind == ast.KindIdentifier && modDecl.Name().Text() == name {
 				return true
 			}
@@ -1351,11 +1373,11 @@ func HasLocalDeclarationInStatements(statements []*ast.Node, name string) bool {
 			}
 
 		case ast.KindModuleDeclaration:
-			// Ambient module (`declare module "x"`) uses a string-literal name
-			// and doesn't bind a variable — only identifier-named namespaces
-			// do, and a dotted name binds none of its segments.
+			// Ambient module (`declare module "x"`), global-scope augmentation
+			// (`declare global { ... }`), and dotted names do not bind a local
+			// variable — only identifier-named namespaces do.
 			modDecl := stmt.AsModuleDeclaration()
-			if modDecl != nil && modDecl.Name() != nil && !IsQualifiedNamespaceSegment(stmt) &&
+			if modDecl != nil && modDecl.Name() != nil && !ast.IsGlobalScopeAugmentation(stmt) && !IsQualifiedNamespaceSegment(stmt) &&
 				modDecl.Name().Kind == ast.KindIdentifier && modDecl.Name().Text() == name {
 				return true
 			}

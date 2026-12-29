@@ -50,6 +50,36 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 				}},
 				Globals: map[string]any{"window": "readonly"},
 			},
+			// ---- Binder parity: `export import` lives only in container.Symbol().Exports(),
+			// never in container.Locals, so checkGlobalObject must respect it via utils.IsShadowed ----
+			{
+				Code: `namespace NS { export const X = { foo: 1 }; } export import window = NS.X; window.foo;`,
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			{
+				Code: `namespace Outer { namespace NS { export const X = { foo: 1 }; } export import window = NS.X; window.foo; }`,
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			{
+				Code: "export {};\ndeclare global { interface Window { x: string } }\nconst global = { foo: 1 };\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true, "globalObjects": []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+			},
+			{
+				Code: "namespace global { export const foo = 1; }\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true, "globalObjects": []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+			},
 
 			// ---- Dimension 4: parenthesized / assertion-wrapped receiver ----
 			// ESLint's own astUtils.isSpecificMemberAccess / getStaticPropertyName
@@ -506,6 +536,19 @@ window.foo();`,
 					{MessageId: "defaultMessage", Line: 8, Column: 8, EndLine: 8, EndColumn: 11},
 				},
 			},
+			// Global-scope augmentation (`declare global { ... }`) does not shadow `global`.
+			{
+				Code: "export {};\ndeclare global { interface Window { x: string } }\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+					"globalObjects":     []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 3, Column: 8, EndLine: 3, EndColumn: 11},
+				},
+			},
 		},
 	)
 }
@@ -577,9 +620,36 @@ func TestNoRestrictedGlobalsLargeGlobalObjectsLazyLoading(t *testing.T) {
 		t.Fatalf("unrelated file: got diags=%d loads=%d, want 0, 0", diags, loads)
 	}
 
+	// Parse-error files with a local global-object binding must still respect shadowing.
+	if diags, _ := runWithLazyGlobals(`function f(customGlobal5: any) { customGlobal5.foo(); if ( }`, inline); diags != 0 {
+		t.Fatalf("parse-error shadowed file: got diags=%d, want 0", diags)
+	}
+
+	// Rule registers only KindIdentifier (no FunctionExpression/ClassExpression or exit listeners).
+	sample := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/listeners.ts", PathKey: "/listeners.ts"}, `window.foo();`, core.ScriptKindTS)
+	binder.BindSourceFile(sample)
+	sampleCtx := (rule.RuleContext{
+		SourceFile: sample,
+		Globals: rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{
+			globals: map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly},
+		}),
+	}).WithFileCache(rule.NewFileCache())
+	sampleListeners := NoRestrictedGlobalsRule.Run(sampleCtx, []any{map[string]any{
+		"globals":           []any{"foo"},
+		"checkGlobalObject": true,
+	}})
+	if len(sampleListeners) != 1 || sampleListeners[ast.KindIdentifier] == nil {
+		t.Fatalf("expected only KindIdentifier listener, got %d listeners", len(sampleListeners))
+	}
+
 	// Property names matching configured global objects do not trigger global loads.
 	if diags, loads := runWithLazyGlobals(`const obj = { customGlobal5: 1 }; obj.customGlobal5;`, inline); diags != 0 || loads != 0 {
 		t.Fatalf("property-name collision: got diags=%d loads=%d, want 0, 0", diags, loads)
+	}
+
+	// Unrestricted member accesses on configured global objects skip global loads and scope walks.
+	if diags, loads := runWithLazyGlobals(`customGlobal5.bar() + customGlobal5.baz();`, inline); diags != 0 || loads != 0 {
+		t.Fatalf("unrestricted member access: got diags=%d loads=%d, want 0, 0", diags, loads)
 	}
 
 	// Declared vs off custom global objects resolve lazily on first identifier hit,
@@ -620,4 +690,198 @@ customGlobal8.foo();
 			},
 		},
 	)
+}
+
+func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
+	t.Parallel()
+
+	// 1. Named function expression outside a 512-term left-associative sum must
+	// not trigger quadratic parent walks or suppress diagnostics.
+	const sumTerms = 512
+	var sumBuilder strings.Builder
+	sumBuilder.WriteString("const w = function window() {};\nconst total = ")
+	for i := range sumTerms {
+		if i > 0 {
+			sumBuilder.WriteString(" + ")
+		}
+		sumBuilder.WriteString("window.innerWidth")
+	}
+	sumBuilder.WriteString(";\n")
+	sumSource := sumBuilder.String()
+
+	sumFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/sum.ts", PathKey: "/sum.ts"}, sumSource, core.ScriptKindTS)
+	binder.BindSourceFile(sumFile)
+
+	cache := newShadowLookupCache(sumFile)
+	var windowNodes []*ast.Node
+	var collect func(*ast.Node) bool
+	collect = func(n *ast.Node) bool {
+		if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == "window" && n.Parent != nil && n.Parent.Kind == ast.KindPropertyAccessExpression {
+			windowNodes = append(windowNodes, n)
+		}
+		return n.ForEachChild(collect)
+	}
+	collect(sumFile.AsNode())
+	if len(windowNodes) != sumTerms {
+		t.Fatalf("collected %d window receivers, want %d", len(windowNodes), sumTerms)
+	}
+	for _, n := range windowNodes {
+		if cache.isShadowed(n, "window") {
+			t.Fatal("window receiver outside named function expression must not be shadowed")
+		}
+	}
+	if len(cache.shadowByAnchor) != 1 {
+		t.Fatalf("expected 1 cached scope entry across all %d terms, got %d", sumTerms, len(cache.shadowByAnchor))
+	}
+
+	// End-to-end rule run reports all 512 restricted accesses.
+	sumDiags := 0
+	sumCtx := (rule.RuleContext{
+		SourceFile: sumFile,
+		Globals: rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{
+			globals: map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly},
+		}),
+	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		sumDiags++
+	})
+	sumListeners := NoRestrictedGlobalsRule.Run(sumCtx, []any{map[string]any{
+		"globals":           []any{"innerWidth"},
+		"checkGlobalObject": true,
+	}})
+	var runWalk func(*ast.Node) bool
+	runWalk = func(n *ast.Node) bool {
+		if fn := sumListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(runWalk)
+	}
+	runWalk(sumFile.AsNode())
+	if sumDiags != sumTerms {
+		t.Fatalf("sum fixture diagnostics = %d, want %d", sumDiags, sumTerms)
+	}
+
+	// 2. Many functions with distinct locally shadowed restricted names stay local (no file-wide scans).
+	const fnCount = 512
+	var fnBuilder strings.Builder
+	restrictedNames := make([]any, fnCount)
+	for i := range fnCount {
+		name := fmt.Sprintf("g%d", i)
+		restrictedNames[i] = name
+		fmt.Fprintf(&fnBuilder, "function f%d(%s: number) { return %s; }\n", i, name, name)
+	}
+	fnFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/fns.ts", PathKey: "/fns.ts"}, fnBuilder.String(), core.ScriptKindTS)
+	binder.BindSourceFile(fnFile)
+	fnDiags := 0
+	fnCtx := (rule.RuleContext{
+		SourceFile: fnFile,
+		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, nil),
+	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		fnDiags++
+	})
+	fnListeners := NoRestrictedGlobalsRule.Run(fnCtx, restrictedNames)
+	var walkFns func(*ast.Node) bool
+	walkFns = func(n *ast.Node) bool {
+		if fn := fnListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		return n.ForEachChild(walkFns)
+	}
+	walkFns(fnFile.AsNode())
+	if fnDiags != 0 {
+		t.Fatalf("distinct shadowed functions diagnostics = %d, want 0", fnDiags)
+	}
+
+	// 3. Chained callbacks (`Promise.resolve().then(() => window.innerWidth)...`)
+	// including a shadowed `(window) => window.innerWidth` callback and a
+	// block-body callback must stay strictly linear in parent steps and
+	// fallback calls while preserving exact diagnostics.
+	measureCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount, shadowedCount int) {
+		var b strings.Builder
+		b.WriteString("Promise.resolve()")
+		for i := range n {
+			switch i {
+			case n / 2:
+				b.WriteString(".then((window) => window.innerWidth)")
+			case n/2 + 1:
+				b.WriteString(".then(() => { return window.innerWidth; })")
+			default:
+				b.WriteString(".then(() => window.innerWidth)")
+			}
+		}
+		b.WriteString(";\n")
+		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/callbacks.ts", PathKey: "/callbacks.ts"}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(cbFile)
+		cbCache := newShadowLookupCache(cbFile)
+		var walkCB func(*ast.Node) bool
+		walkCB = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
+				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+				if cbCache.isShadowed(node, "window") {
+					shadowedCount++
+				} else {
+					unshadowedCount++
+				}
+			}
+			return node.ForEachChild(walkCB)
+		}
+		walkCB(cbFile.AsNode())
+		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount, shadowedCount
+	}
+
+	steps128, fallbacks128, unshadowed128, shadowed128 := measureCallbacks(128)
+	steps256, fallbacks256, unshadowed256, shadowed256 := measureCallbacks(256)
+	if shadowed128 != 1 || unshadowed128 != 127 {
+		t.Fatalf("128 callbacks: got shadowed=%d unshadowed=%d, want 1, 127", shadowed128, unshadowed128)
+	}
+	if shadowed256 != 1 || unshadowed256 != 255 {
+		t.Fatalf("256 callbacks: got shadowed=%d unshadowed=%d, want 1, 255", shadowed256, unshadowed256)
+	}
+	// Only 2 fallback IsShadowedInFile calls regardless of chain length:
+	// 1 for the outer SourceFile scope + 1 for the single shadowed callback.
+	if fallbacks128 != 2 || fallbacks256 != 2 {
+		t.Fatalf("expected 2 IsShadowedInFile fallback calls (outer + shadowed), got 128=%d 256=%d", fallbacks128, fallbacks256)
+	}
+	// Strictly linear scaling: doubling N from 128 to 256 must increase anchorSteps by ~2x, never ~4x.
+	if steps256 > steps128*2+32 {
+		t.Fatalf("chained callbacks anchorSteps grew super-linearly: 128=%d 256=%d", steps128, steps256)
+	}
+
+	// 4. An unrelated helper containing `function` and `for` must not disable
+	// block-body callback outer-scope reuse.
+	const helper = "function warmup(xs: number[]) { for (const x of xs) consume(x); }\n"
+	measureBlockCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount int) {
+		var b strings.Builder
+		b.WriteString(helper)
+		b.WriteString("Promise.resolve()")
+		for range n {
+			b.WriteString(".then(() => { return window.innerWidth; })")
+		}
+		b.WriteString(";\n")
+		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/block-callbacks.ts", PathKey: "/block-callbacks.ts"}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(cbFile)
+		cbCache := newShadowLookupCache(cbFile)
+		var walkCB func(*ast.Node) bool
+		walkCB = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
+				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+				if !cbCache.isShadowed(node, "window") {
+					unshadowedCount++
+				}
+			}
+			return node.ForEachChild(walkCB)
+		}
+		walkCB(cbFile.AsNode())
+		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount
+	}
+	blkSteps128, blkFallbacks128, blkCount128 := measureBlockCallbacks(128)
+	blkSteps256, blkFallbacks256, blkCount256 := measureBlockCallbacks(256)
+	if blkCount128 != 128 || blkCount256 != 256 {
+		t.Fatalf("block callbacks counts = (%d, %d), want (128, 256)", blkCount128, blkCount256)
+	}
+	if blkFallbacks128 != 1 || blkFallbacks256 != 1 {
+		t.Fatalf("expected 1 IsShadowedInFile fallback with unrelated for/function helper, got 128=%d 256=%d", blkFallbacks128, blkFallbacks256)
+	}
+	if blkSteps256 > blkSteps128*2+32 {
+		t.Fatalf("block callbacks anchorSteps grew super-linearly: 128=%d 256=%d", blkSteps128, blkSteps256)
+	}
 }

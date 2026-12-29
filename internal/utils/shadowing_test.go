@@ -1335,3 +1335,55 @@ func TestIsShadowedCachedForLoopIndexAmortizedOnLargeFile(t *testing.T) {
 		t.Fatalf("repeated IsShadowed on bound 1,000-statement file allocated %.1f objects/op, want 0", allocs)
 	}
 }
+
+func TestIsShadowedGlobalScopeAugmentation(t *testing.T) {
+	t.Parallel()
+
+	findIdent := func(t *testing.T, sf *ast.SourceFile, targetLine int, text string) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == text {
+				line := strings.Count(sf.Text()[:n.End()], "\n") + 1
+				if line == targetLine {
+					found = n
+					return true
+				}
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		if found == nil {
+			t.Fatalf("identifier %q on line %d not found", text, targetLine)
+		}
+		return found
+	}
+
+	// `declare global { ... }` is a global-scope augmentation, not a local `global` binding.
+	augSource := "export {};\ndeclare global { interface Window { x: string } }\nglobal.foo;\n"
+	for _, bind := range []bool{false, true} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/aug.ts", PathKey: "/aug.ts"}, augSource, core.ScriptKindTS)
+		if bind {
+			binder.BindSourceFile(sf)
+		}
+		ident := findIdent(t, sf, 3, "global")
+		if utils.IsShadowed(ident, "global") {
+			t.Fatalf("bind=%v: declare global must not shadow global", bind)
+		}
+	}
+
+	// Ordinary `namespace global` and `const global` still shadow `global`.
+	for _, code := range []string{
+		"namespace global { export const foo = 1; }\nglobal.foo;\n",
+		"export {};\nconst global = { foo: 1 };\nglobal.foo;\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/shadow.ts", PathKey: "/shadow.ts"}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		line := strings.Count(code, "\n")
+		ident := findIdent(t, sf, line, "global")
+		if !utils.IsShadowed(ident, "global") {
+			t.Fatalf("expected %q to shadow global", code)
+		}
+	}
+}

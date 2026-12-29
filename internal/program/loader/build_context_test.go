@@ -4418,6 +4418,33 @@ func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
 		t.Fatal("stacked configDepTrackingFS DAG must not exhaust step budget before reaching outer lookup")
 	}
 
+	for _, tc := range []struct {
+		name string
+		fs   vfs.FS
+	}{
+		{
+			name: "configDepTrackingFS_plain_overlay",
+			fs:   &configDepTrackingFS{FS: plainOverlay, lookup: osvfs.FS(), configDependencies: &configDependencies{}},
+		},
+		{
+			name: "configDepTrackingFS_plain_overlay_in_lookup",
+			fs:   &configDepTrackingFS{FS: osvfs.FS(), lookup: plainOverlay, configDependencies: &configDependencies{}},
+		},
+		{
+			name: "speculativeConfigFS_plain_overlay",
+			fs: &speculativeConfigFS{
+				configDepTrackingFS: &configDepTrackingFS{FS: plainOverlay, lookup: osvfs.FS(), configDependencies: &configDependencies{}},
+			},
+		},
+	} {
+		if !hostfs.HasVirtualOverlayEntries(tc.fs) {
+			t.Fatalf("%s: HasVirtualOverlayEntries = false, want true", tc.name)
+		}
+	}
+	if hostfs.HasVirtualOverlayEntries(&configDepTrackingFS{FS: osvfs.FS(), lookup: osvfs.FS(), configDependencies: &configDependencies{}}) {
+		t.Fatal("configDepTrackingFS over plain disk must report false for HasVirtualOverlayEntries")
+	}
+
 	// Self-cyclic multi-child configDepTrackingFS must stay bounded by both
 	// depth and total step count.
 	cyclicDep := &configDepTrackingFS{configDependencies: &configDependencies{}}
@@ -4425,5 +4452,8 @@ func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
 	cyclicDep.lookup = cyclicDep
 	if hostfs.HasOverlayPackageJSON(cyclicDep) {
 		t.Fatal("cyclic configDepTrackingFS must return false")
+	}
+	if hostfs.HasVirtualOverlayEntries(cyclicDep) {
+		t.Fatal("cyclic configDepTrackingFS must return false for HasVirtualOverlayEntries")
 	}
 }

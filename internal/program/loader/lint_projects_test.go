@@ -369,9 +369,11 @@ func (f *phase1EntriesCountingFS) GetAccessibleEntriesWithCompleteness(path tspa
 	return hostfs.GetAccessibleEntriesWithCompleteness(f.FS, path)
 }
 
-func (f *phase1EntriesCountingFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) (hostfs.AccessibleDirectoryEntries, bool) {
+var _ hostfs.CachedAccessibleDirectoryEntriesFS = (*phase1EntriesCountingFS)(nil)
+
+func (f *phase1EntriesCountingFS) CachedAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath, probe hostfs.CachedDirectoryEntriesProbe) (hostfs.AccessibleDirectoryEntries, bool) {
 	f.cachedEntriesCalls.Add(1)
-	return hostfs.CachedAccessibleEntriesWithCompleteness(f.FS, path)
+	return probe.Lookup(f.FS, path)
 }
 
 func warmLoaderDirTree(fsys vfs.FS, dir string) {
