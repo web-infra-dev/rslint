@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -120,8 +121,13 @@ var DynamicImportChunknameRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getCompiledOptions(ctx, rawOptions)
 		if opts.chunkSubstrRegex == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
+		if !import_utils.MayHaveDynamicImport(ctx.SourceFile) &&
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.importFunctions...) {
+			return nil
+		}
+		ruleCtx := ctx
 		chunkSubstrRegex := opts.chunkSubstrRegex
 		chunkSubstrFormat := opts.chunkSubstrFormat
 
@@ -129,31 +135,31 @@ var DynamicImportChunknameRule = rule.Rule{
 			if arg == nil {
 				return
 			}
-			comments := leadingComments(ctx, arg)
+			comments := leadingComments(ruleCtx, arg)
 
 			if len(comments) == 0 && !opts.allowEmpty {
-				ctx.ReportNode(node, rule.RuleMessage{Description: noLeadingCommentMessage})
+				ruleCtx.ReportNode(node, rule.RuleMessage{Description: noLeadingCommentMessage})
 				return
 			}
 
-			text := ctx.SourceFile.Text()
+			text := ruleCtx.SourceFile.Text()
 			isChunknamePresent := false
 			isEagerModePresent := false
 
 			for _, comment := range comments {
 				if comment.Kind != ast.KindMultiLineCommentTrivia {
-					ctx.ReportNode(node, rule.RuleMessage{Description: nonBlockCommentMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: nonBlockCommentMessage})
 					return
 				}
 				value := utils.CommentValue(text, comment)
 
 				if !paddedCommentRegex.Test(value) {
-					ctx.ReportNode(node, rule.RuleMessage{Description: noPaddingMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: noPaddingMessage})
 					return
 				}
 				// Webpack evaluates the comment as an object literal body.
 				if !isValidWebpackCommentBody(value) || !commentStyleRegex.Test(value) {
-					ctx.ReportNode(node, rule.RuleMessage{Description: invalidSyntaxMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: invalidSyntaxMessage})
 					return
 				}
 				if eagerModeRegex.Test(value) {
@@ -165,7 +171,7 @@ var DynamicImportChunknameRule = rule.Rule{
 			}
 
 			if isChunknamePresent && isEagerModePresent {
-				ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Description: eagerModeMessage}, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Description: eagerModeMessage}, func() []rule.RuleSuggestion {
 					return []rule.RuleSuggestion{
 						{
 							Message:  rule.RuleMessage{Description: "Remove webpackChunkName"},
@@ -180,7 +186,7 @@ var DynamicImportChunknameRule = rule.Rule{
 			}
 
 			if !isChunknamePresent && !opts.allowEmpty && !isEagerModePresent {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Description: "dynamic imports require a leading comment in the form /*" + chunkSubstrFormat + "*/",
 				})
 			}

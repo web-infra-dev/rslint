@@ -3,7 +3,13 @@ package no_array_index_key
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1038,5 +1044,129 @@ foo.map((bar, i) => {
 				{MessageId: "noArrayIndex", Line: 4, Column: 18},
 			},
 		},
+
+		// ---- Chained iterators preserve exact ancestor scope parity ----
+		{
+			Code: `foo.map((a, i) => <Foo key={j} />).map((b, j) => <Bar key={b.id} />)`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noArrayIndex", Line: 1, Column: 29},
+			},
+		},
 	})
+}
+
+func TestNoArrayIndexKeyEnterOnlyAndListenerGating(t *testing.T) {
+	t.Parallel()
+
+	// Files without "key" return nil listeners.
+	noKey := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-key.tsx",
+		PathKey:  "/no-key.tsx",
+	}, "foo.map((bar, i) => <Foo id={i} />);\n", core.ScriptKindTSX)
+	if got := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: noKey}, nil); got != nil {
+		t.Fatalf("expected nil listeners without key identifier, got %d", len(got))
+	}
+
+	// Non-JSX .ts files with "key" but no createElement/cloneElement/react return nil.
+	plainTS := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const obj = { key: 1 };\n", core.ScriptKindTS)
+	if got := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: plainTS}, nil); got != nil {
+		t.Fatalf("expected nil listeners for plain .ts file, got %d", len(got))
+	}
+
+	// JSX-only files without createElement/cloneElement/react register only KindJsxAttribute (no exit listeners).
+	jsxOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/jsx-only.tsx",
+		PathKey:  "/jsx-only.tsx",
+	}, "foo.map((bar, i) => <Foo key={i} />);\n", core.ScriptKindTSX)
+	jsxOnlyListeners := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: jsxOnly}, nil)
+	for kind := range jsxOnlyListeners {
+		if kind >= rule.ListenerPhaseStride {
+			t.Fatalf("unexpected non-enter listener registered: %v", kind)
+		}
+	}
+	if jsxOnlyListeners[ast.KindJsxAttribute] == nil || jsxOnlyListeners[ast.KindCallExpression] != nil {
+		t.Fatalf("expected only KindJsxAttribute listener, got %v", jsxOnlyListeners)
+	}
+
+	// Files with cloneElement / react register enter-only listeners (no ListenerOnExit).
+	withClone := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-clone.tsx",
+		PathKey:  "/with-clone.tsx",
+	}, "import { cloneElement } from 'react';\nfoo.map((bar, i) => cloneElement(c, { key: i }));\n", core.ScriptKindTSX)
+	withCloneListeners := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: withClone}, nil)
+	for kind := range withCloneListeners {
+		if kind >= rule.ListenerPhaseStride {
+			t.Fatalf("unexpected non-enter listener registered: %v", kind)
+		}
+	}
+	if withCloneListeners[ast.KindCallExpression] == nil {
+		t.Fatal("expected KindCallExpression listener when react import is present")
+	}
+
+	// Without TypeChecker, ctx.Refs resolves shadowed imports accurately, and
+	// without Refs or TypeChecker, top-level ImportDeclaration scan still works.
+	shadowedCode := `import { cloneElement } from 'react';
+foo.map((item, i) => {
+  const cloneElement = (...args: any[]) => args;
+  return cloneElement(item, { key: i });
+});
+`
+	shadowedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/shadowed.tsx",
+		PathKey:  "/shadowed.tsx",
+	}, shadowedCode, core.ScriptKindTSX)
+	binder.BindSourceFile(shadowedSF)
+	var shadowedIdent *ast.Node
+	var findCallee func(*ast.Node) bool
+	findCallee = func(n *ast.Node) bool {
+		if n.Kind == ast.KindCallExpression {
+			ce := n.AsCallExpression().Expression
+			if ce != nil && ce.Kind == ast.KindIdentifier && ce.AsIdentifier().Text == "cloneElement" {
+				shadowedIdent = ce
+				return true
+			}
+		}
+		return n.ForEachChild(findCallee)
+	}
+	findCallee(shadowedSF.AsNode())
+	if shadowedIdent == nil {
+		t.Fatal("failed to locate cloneElement call identifier")
+	}
+	_, refsInit, _ := ruleruntime.ResolveLanguageDefaults(shadowedSF.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+	refsCtx := rule.RuleContext{
+		SourceFile: shadowedSF,
+		Refs:       ruleruntime.NewRefStore(shadowedSF, &core.CompilerOptions{}, nil, refsInit),
+	}
+	if isImportSpecifierFromReact(refsCtx, shadowedIdent) {
+		t.Fatal("expected shadowed cloneElement to resolve to local binding without TypeChecker")
+	}
+
+	// Direct unshadowed import without Refs or TypeChecker uses top-level statement check.
+	unshadowedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/unshadowed.tsx",
+		PathKey:  "/unshadowed.tsx",
+	}, "import { cloneElement } from 'react';\nfoo.map((item, i) => cloneElement(item, { key: i }));\n", core.ScriptKindTSX)
+	var directIdent *ast.Node
+	var findDirect func(*ast.Node) bool
+	findDirect = func(n *ast.Node) bool {
+		if n.Kind == ast.KindCallExpression {
+			ce := n.AsCallExpression().Expression
+			if ce != nil && ce.Kind == ast.KindIdentifier && ce.AsIdentifier().Text == "cloneElement" {
+				directIdent = ce
+				return true
+			}
+		}
+		return n.ForEachChild(findDirect)
+	}
+	findDirect(unshadowedSF.AsNode())
+	if directIdent == nil {
+		t.Fatal("failed to locate direct cloneElement call identifier")
+	}
+	if !isImportSpecifierFromReact(rule.RuleContext{SourceFile: unshadowedSF}, directIdent) {
+		t.Fatal("expected top-level react ImportSpecifier fallback to match")
+	}
 }

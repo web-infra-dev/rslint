@@ -27,6 +27,10 @@ var NoMixedRequiresRule = rule.Rule{
 	Name:   "node/no-mixed-requires",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+			return nil
+		}
+		ruleCtx := ctx
 		grouping, allowCall := false, false
 		if len(options) > 0 {
 			switch option := options[0].(type) {
@@ -75,19 +79,19 @@ var NoMixedRequiresRule = rule.Rule{
 				}
 				// ESTree includes a statement's semicolon, but excludes export modifiers
 				// and the separator after a for-loop initializer.
-				textRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
+				textRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				if node.Parent.Kind == ast.KindVariableStatement {
 					textRange = textRange.WithEnd(node.Parent.End())
 					if modifiers := node.Parent.Modifiers(); modifiers != nil {
 						for _, modifier := range modifiers.Nodes {
 							if modifier.Kind == ast.KindDeclareKeyword {
-								textRange = textRange.WithPos(utils.TrimNodeTextRange(ctx.SourceFile, modifier).Pos())
+								textRange = textRange.WithPos(utils.TrimNodeTextRange(ruleCtx.SourceFile, modifier).Pos())
 								break
 							}
 						}
 					}
 				}
-				ctx.ReportRange(textRange, message)
+				ruleCtx.ReportRange(textRange, message)
 			},
 		}
 	},

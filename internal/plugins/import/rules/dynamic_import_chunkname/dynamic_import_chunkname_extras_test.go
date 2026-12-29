@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/dynamic_import_chunkname"
@@ -1669,4 +1670,48 @@ func TestDynamicImportChunknameEvaluationDifference(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestDynamicImportChunknameListenerGating(t *testing.T) {
+	t.Parallel()
+
+	parse := func(name, code string) *ast.SourceFile {
+		return parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePath(name),
+			PathKey:  tspath.PathKey(name),
+		}, code, core.ScriptKindTS)
+	}
+
+	// Plain files and type-only import() queries return nil listeners under default options.
+	for _, code := range []string{
+		"export const value = foo('a');\n",
+		"export type T = import('./a').Foo;\n",
+	} {
+		sf := parse("/no-dyn.ts", code)
+		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil); got != nil {
+			t.Fatalf("expected nil listeners for %q, got %d", code, len(got))
+		}
+	}
+
+	// Runtime import() registers KindCallExpression.
+	runtimeDyn := parse("/dyn.ts", "export const load = () => import('./a');\n")
+	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: runtimeDyn}, nil); got[ast.KindCallExpression] == nil {
+		t.Fatal("expected KindCallExpression listener for runtime dynamic import")
+	}
+
+	// Custom importFunctions gate on identifier presence (including unicode escapes).
+	opts := []any{map[string]any{"importFunctions": []any{"dynamicImport"}}}
+	noFn := parse("/no-fn.ts", "export const load = () => other('./a');\n")
+	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: noFn}, opts); got != nil {
+		t.Fatalf("expected nil listeners when custom importFunction is absent, got %d", len(got))
+	}
+	for _, code := range []string{
+		"dynamicImport('./a');\n",
+		"dyn\\u0061micImport('./a');\n",
+	} {
+		sf := parse("/with-fn.ts", code)
+		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, opts); got[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+	}
 }

@@ -18,13 +18,31 @@ var NoDeprecatedRule = rule.Rule{
 	RequiresCrossFileAST: true,
 	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		deprecated := make(map[string]*import_utils.Deprecation)
-		namespaces := make(map[string]*import_utils.ExportMap)
+		var deprecated map[string]*import_utils.Deprecation
+		var namespaces map[string]*import_utils.ExportMap
 		type report struct {
 			node        *ast.Node
 			deprecation *import_utils.Deprecation
 		}
-		imports := make(map[*ast.Node][]report)
+		var imports map[*ast.Node][]report
+		addDeprecated := func(name string, dep *import_utils.Deprecation) {
+			if deprecated == nil {
+				deprecated = make(map[string]*import_utils.Deprecation)
+			}
+			deprecated[name] = dep
+		}
+		addNamespace := func(name string, ns *import_utils.ExportMap) {
+			if namespaces == nil {
+				namespaces = make(map[string]*import_utils.ExportMap)
+			}
+			namespaces[name] = ns
+		}
+		addImportReport := func(stmt *ast.Node, item report) {
+			if imports == nil {
+				imports = make(map[*ast.Node][]report)
+			}
+			imports[stmt] = append(imports[stmt], item)
+		}
 		// Seed before walking references, including those before the import.
 		for _, stmt := range ctx.SourceFile.Statements.Nodes {
 			if !ast.IsImportDeclarationOrJSImportDeclaration(stmt) {
@@ -36,7 +54,7 @@ var NoDeprecatedRule = rule.Rule{
 				continue
 			}
 			if dep := exports.Deprecation(ctx); dep != nil {
-				imports[stmt] = append(imports[stmt], report{stmt, dep})
+				addImportReport(stmt, report{stmt, dep})
 			}
 			if decl.ImportClause == nil {
 				continue
@@ -46,8 +64,8 @@ var NoDeprecatedRule = rule.Rule{
 				meta := exports.Get(imported)
 				if meta == nil && imported == "default" {
 					if dep := exports.DefaultDeprecation(ctx); dep != nil {
-						deprecated[local.Text()] = dep
-						imports[stmt] = append(imports[stmt], report{specifier, dep})
+						addDeprecated(local.Text(), dep)
+						addImportReport(stmt, report{specifier, dep})
 					}
 					return
 				}
@@ -55,11 +73,11 @@ var NoDeprecatedRule = rule.Rule{
 					return
 				}
 				if meta.Namespace != nil {
-					namespaces[local.Text()] = meta.Namespace
+					addNamespace(local.Text(), meta.Namespace)
 				}
 				if dep := meta.Deprecation(ctx); dep != nil {
-					deprecated[local.Text()] = dep
-					imports[stmt] = append(imports[stmt], report{specifier, dep})
+					addDeprecated(local.Text(), dep)
+					addImportReport(stmt, report{specifier, dep})
 				}
 			}
 			if clause.Name() != nil {
@@ -71,7 +89,7 @@ var NoDeprecatedRule = rule.Rule{
 			switch clause.NamedBindings.Kind {
 			case ast.KindNamespaceImport:
 				if exports.Size() != 0 {
-					namespaces[clause.NamedBindings.Name().Text()] = exports
+					addNamespace(clause.NamedBindings.Name().Text(), exports)
 				}
 			case ast.KindNamedImports:
 				for _, spec := range clause.NamedBindings.AsNamedImports().Elements.Nodes {
@@ -86,6 +104,21 @@ var NoDeprecatedRule = rule.Rule{
 				}
 			}
 		}
+		if len(deprecated) == 0 && len(namespaces) == 0 && len(imports) == 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		checkImport := func(node *ast.Node) {
+			for _, item := range imports[node] {
+				ruleCtx.ReportNode(item.node, message(item.deprecation))
+			}
+		}
+		if len(deprecated) == 0 && len(namespaces) == 0 {
+			return rule.RuleListeners{
+				ast.KindImportDeclaration:   checkImport,
+				ast.KindJSImportDeclaration: checkImport,
+			}
+		}
 		names := make(map[string]struct{}, len(deprecated)+len(namespaces))
 		for name := range deprecated {
 			names[name] = struct{}{}
@@ -93,10 +126,7 @@ var NoDeprecatedRule = rule.Rule{
 		for name := range namespaces {
 			names[name] = struct{}{}
 		}
-		if len(names) == 0 && len(imports) == 0 {
-			return nil
-		}
-		scopes := scopeanalysis.References(ctx, names)
+		scopes := scopeanalysis.References(ruleCtx, names)
 		references := make(map[*ast.Node]*scope.Reference)
 		for _, current := range scopes.Scopes {
 			for _, reference := range current.References {
@@ -116,14 +146,9 @@ var NoDeprecatedRule = rule.Rule{
 			resolved := reference.Resolved()
 			return resolved != nil && resolved.Scope == scopes.Global
 		}
-		checkImport := func(node *ast.Node) {
-			for _, item := range imports[node] {
-				ctx.ReportNode(item.node, message(item.deprecation))
-			}
-		}
 		// Member listeners precede receiver identifiers. Emit at the property
 		// visit so a deprecated namespace receiver still reports before its member.
-		memberDeprecations := make(map[*ast.Node][]*import_utils.Deprecation)
+		var memberDeprecations map[*ast.Node][]*import_utils.Deprecation
 		checkMember := func(node *ast.Node) {
 			if utils.IsInJsxTagName(node) {
 				return
@@ -150,7 +175,10 @@ var NoDeprecatedRule = rule.Rule{
 				if meta == nil {
 					return
 				}
-				if dep := meta.Deprecation(ctx); dep != nil {
+				if dep := meta.Deprecation(ruleCtx); dep != nil {
+					if memberDeprecations == nil {
+						memberDeprecations = make(map[*ast.Node][]*import_utils.Deprecation)
+					}
 					memberDeprecations[property] = append(memberDeprecations[property], dep)
 				}
 				namespace = meta.Namespace
@@ -161,7 +189,7 @@ var NoDeprecatedRule = rule.Rule{
 			ast.KindJSImportDeclaration: checkImport,
 			ast.KindIdentifier: func(node *ast.Node) {
 				for _, dep := range memberDeprecations[node] {
-					ctx.ReportNode(node, message(dep))
+					ruleCtx.ReportNode(node, message(dep))
 				}
 				dep := deprecated[node.Text()]
 				if dep == nil || utils.IsInJsxTagName(node) || utils.IsJSDocSyntaxNode(node) {
@@ -180,12 +208,12 @@ var NoDeprecatedRule = rule.Rule{
 					return
 				}
 				if moduleScope(node) {
-					ctx.ReportNode(node, message(dep))
+					ruleCtx.ReportNode(node, message(dep))
 				}
 			},
 			ast.KindPrivateIdentifier: func(node *ast.Node) {
 				for _, dep := range memberDeprecations[node] {
-					ctx.ReportNode(node, message(dep))
+					ruleCtx.ReportNode(node, message(dep))
 				}
 			},
 			ast.KindPropertyAccessExpression: checkMember,

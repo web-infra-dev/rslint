@@ -363,3 +363,134 @@ func TestMayHaveAnyDeclaredGlobalSkipsLazyInlineGlobals(t *testing.T) {
 		t.Fatalf("LoadInlineGlobals called %d times for declared require, want 1", declaredLoader.calls)
 	}
 }
+
+func TestPerFileModuleLoaderAndRequireTargetCaches(t *testing.T) {
+	t.Parallel()
+
+	root := packageRoot(t)
+	code := `
+const buf = require("buffer");
+const resolved = require.resolve("loader!./local");
+const m = process.getBuiltinModule("node:fs");
+let p = require;
+p = p("module");
+p.createRequire();
+buf.Buffer;
+m.readFile;
+`
+	raw, file, err := rule_tester.NewProgramHelper(root).CreateTestProgram(code, "src/cache.js", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	globalsInit, refsInit, lang := ruleruntime.ResolveLanguageDefaults(file.FileName().AsString(), rule.LanguageOptions{SourceType: "script"})
+	cjsGlobals := rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+		"require":    utils.GlobalAccessReadonly,
+		"process":    utils.GlobalAccessReadonly,
+		"globalThis": utils.GlobalAccessReadonly,
+	}, nil, nil)
+	offGlobals := rule.NewGlobals(lang, globalsInit, map[string]utils.GlobalAccess{
+		"require":    utils.GlobalAccessOff,
+		"process":    utils.GlobalAccessOff,
+		"global":     utils.GlobalAccessOff,
+		"globalThis": utils.GlobalAccessOff,
+		"self":       utils.GlobalAccessOff,
+		"window":     utils.GlobalAccessOff,
+	}, nil, nil)
+
+	fc := rule.NewFileCache()
+	refs := ruleruntime.NewRefStore(file, &core.CompilerOptions{}, nil, refsInit)
+	ctx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile:      file,
+		LanguageOptions: lang,
+		Globals:         cjsGlobals,
+		Refs:            refs,
+	}, p).WithFileCache(fc)
+
+	// 1. Module loader calls are cached per (FileCache, Globals) and reused across specs.
+	firstCalls := collectModuleLoaderCalls(ctx)
+	secondCalls := collectModuleLoaderCalls(ctx)
+	if firstCalls == nil || firstCalls != secondCalls {
+		t.Fatalf("expected cached *cachedModuleLoaderCalls reuse, got %p vs %p", firstCalls, secondCalls)
+	}
+	if len(firstCalls.calls) != 3 {
+		t.Fatalf("expected 3 cached module loader calls, got %d", len(firstCalls.calls))
+	}
+
+	// Non-matching spec produces zero events and does not mis-trigger.
+	dnsSpec := NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"dns": {Events: referencetracker.EventRead, Value: "dns"},
+	})
+	var dnsEvents int
+	TrackModuleSpecs(ctx, nil, dnsSpec, func(referencetracker.Event[string]) {
+		dnsEvents++
+	})
+	if dnsEvents != 0 {
+		t.Fatalf("non-matching dns spec emitted %d events, want 0", dnsEvents)
+	}
+
+	// Matching specs (including node: alias and cycle-guarded alias reassignment) match exact parity.
+	mixedSpec := NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+		"buffer": {
+			Properties: map[string]*referencetracker.TraceSpec[string]{
+				"Buffer": {Events: referencetracker.EventRead, Value: "Buffer"},
+			},
+		},
+		"fs": {
+			Properties: map[string]*referencetracker.TraceSpec[string]{
+				"readFile": {Events: referencetracker.EventRead, Value: "readFile"},
+			},
+		},
+		"module": {
+			Properties: map[string]*referencetracker.TraceSpec[string]{
+				"createRequire": {Events: referencetracker.EventRead | referencetracker.EventCall, Value: "createRequire"},
+			},
+		},
+	})
+	var gotEvents []string
+	TrackModuleSpecs(ctx, nil, mixedSpec, func(ev referencetracker.Event[string]) {
+		gotEvents = append(gotEvents, strings.Join(ev.Path, ".")+":"+ev.Value)
+	})
+	wantEvents := []string{"fs.readFile:readFile", "buffer.Buffer:Buffer"}
+	if !reflect.DeepEqual(gotEvents, wantEvents) {
+		t.Fatalf("TrackModuleSpecs events = %q, want %q", gotEvents, wantEvents)
+	}
+
+	// Distinct Globals view on the same FileCache does not inherit the cached calls.
+	offCtx := ctx
+	offCtx.Globals = offGlobals
+	if offCalls := collectModuleLoaderCalls(offCtx); offCalls != nil {
+		t.Fatalf("expected nil loader calls when globals are disabled, got %+v", offCalls)
+	}
+
+	// 2. CollectRequireTargets is cached per (FileCache, Globals) and matches uncached output.
+	targets1 := CollectRequireTargets(ctx)
+	targets2 := CollectRequireTargets(ctx)
+	if len(targets1) != 3 || len(targets2) != 3 {
+		t.Fatalf("expected 3 require targets, got %d and %d", len(targets1), len(targets2))
+	}
+	if &targets1[0] != &targets2[0] {
+		t.Fatal("expected CollectRequireTargets to reuse cached slice on FileCache hit")
+	}
+	wantNames := []string{"buffer", "loader", "module"}
+	for i, wantName := range wantNames {
+		if targets1[i].Name != wantName {
+			t.Fatalf("target[%d].Name = %q, want %q", i, targets1[i].Name, wantName)
+		}
+	}
+	if offTargets := CollectRequireTargets(offCtx); len(offTargets) != 0 {
+		t.Fatalf("expected 0 require targets when globals are disabled, got %d", len(offTargets))
+	}
+
+	// Nil FileCache computes identical results without caching.
+	uncachedCtx := lintprogram.BindContext(rule.RuleContext{
+		SourceFile:      file,
+		LanguageOptions: lang,
+		Globals:         cjsGlobals,
+		Refs:            refs,
+	}, p)
+	uncachedTargets := CollectRequireTargets(uncachedCtx)
+	if !reflect.DeepEqual(uncachedTargets, targets1) {
+		t.Fatalf("nil-FileCache CollectRequireTargets mismatch: got %+v, want %+v", uncachedTargets, targets1)
+	}
+}

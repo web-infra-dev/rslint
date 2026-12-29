@@ -333,10 +333,67 @@ func (m *ModuleTraceSpec[T]) lookup(name string) (*moduleSpecEntry[T], string) {
 	return nil, ""
 }
 
+var sharedModuleLoaderSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
+	"require": {Events: referencetracker.EventCall},
+	"process": {
+		Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+			"getBuiltinModule": {Events: referencetracker.EventCall},
+		},
+	},
+})
+
+type moduleLoaderCall struct {
+	node *ast.Node
+	name string
+}
+
+type cachedModuleLoaderCalls struct {
+	calls  []moduleLoaderCall
+	byNode map[*ast.Node]string
+}
+
+type moduleLoaderCallsKey struct {
+	globals rule.Globals
+}
+
+func collectModuleLoaderCalls(ctx rule.RuleContext) *cachedModuleLoaderCalls {
+	return rule.CachedByFile(ctx, moduleLoaderCallsKey{globals: ctx.Globals}, func() *cachedModuleLoaderCalls {
+		if !MayHaveAnyDeclaredGlobal(ctx, moduleLoaderGlobalNames) {
+			return nil
+		}
+		var calls []moduleLoaderCall
+		var byNode map[*ast.Node]string
+		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[struct{}]) {
+			if byNode != nil {
+				if _, seen := byNode[ev.Node]; seen {
+					return
+				}
+			}
+			args := ev.Node.AsCallExpression().Arguments
+			if args == nil || len(args.Nodes) == 0 {
+				return
+			}
+			name, ok := constantStringArg(ctx, args.Nodes[0])
+			if !ok {
+				return
+			}
+			if byNode == nil {
+				byNode = make(map[*ast.Node]string)
+			}
+			byNode[ev.Node] = name
+			calls = append(calls, moduleLoaderCall{node: ev.Node, name: name})
+		}).TrackGlobals(sharedModuleLoaderSpec)
+		if len(calls) == 0 {
+			return nil
+		}
+		return &cachedModuleLoaderCalls{calls: calls, byNode: byNode}
+	})
+}
+
 // TrackModuleSpecs follows CommonJS require, process.getBuiltinModule, and
 // legacy ESM import/export statements against an immutable ModuleTraceSpec.
 // If tracker is nil, a file-scoped referencetracker.Tracker is created lazily
-// only when the file contains a module loader or matching ESM import binding.
+// only when the file contains a matching module loader or ESM import binding.
 func TrackModuleSpecs[T any](
 	ctx rule.RuleContext,
 	tracker *referencetracker.Tracker,
@@ -349,6 +406,7 @@ func TrackModuleSpecs[T any](
 	var st *referencetracker.SpecTracker[T]
 	inModuleExpr := 0
 	var pathBuf [2]string
+	var loaderCalls *cachedModuleLoaderCalls
 
 	ensureSpecTracker := func() *referencetracker.SpecTracker[T] {
 		if st != nil {
@@ -367,11 +425,17 @@ func TrackModuleSpecs[T any](
 			// Depth 0 events originate strictly from spec.loaderSpec (require /
 			// process.getBuiltinModule calls). Track the returned module on the
 			// same SpecTracker so loader aliases stay on the cycle guard stack.
-			args := ev.Node.AsCallExpression().Arguments
-			if args == nil || len(args.Nodes) == 0 {
-				return
+			var name string
+			var ok bool
+			if loaderCalls != nil {
+				name, ok = loaderCalls.byNode[ev.Node]
+			} else {
+				args := ev.Node.AsCallExpression().Arguments
+				if args == nil || len(args.Nodes) == 0 {
+					return
+				}
+				name, ok = constantStringArg(ctx, args.Nodes[0])
 			}
-			name, ok := constantStringArg(ctx, args.Nodes[0])
 			if !ok {
 				return
 			}
@@ -395,8 +459,17 @@ func TrackModuleSpecs[T any](
 		return st
 	}
 
-	if MayHaveAnyDeclaredGlobal(ctx, moduleLoaderGlobalNames) {
-		ensureSpecTracker().TrackGlobals(spec.loaderSpec)
+	if loaderCalls = collectModuleLoaderCalls(ctx); loaderCalls != nil {
+		hasMatch := false
+		for _, call := range loaderCalls.calls {
+			if entry, _ := spec.lookup(call.name); entry != nil {
+				hasMatch = true
+				break
+			}
+		}
+		if hasMatch {
+			ensureSpecTracker().TrackGlobals(spec.loaderSpec)
+		}
 	}
 
 	inModuleExpr = 1

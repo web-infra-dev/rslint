@@ -44,10 +44,10 @@ type VisitModulesOptions struct {
 	SourceFile *ast.SourceFile
 }
 
-// mayHaveDynamicImport reports whether sourceFile may contain a runtime
+// MayHaveDynamicImport reports whether sourceFile may contain a runtime
 // `import(...)` call expression using tsgo's parser-computed flags, falling
 // back conservatively when sourceFile is nil or has parse diagnostics.
-func mayHaveDynamicImport(sourceFile *ast.SourceFile) bool {
+func MayHaveDynamicImport(sourceFile *ast.SourceFile) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
@@ -176,7 +176,7 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		// There is not `ImportExpression` in TypeScript
 	}
 
-	mayHaveImportCall := options.ESModule && (options.SourceFile == nil || mayHaveDynamicImport(options.SourceFile))
+	mayHaveImportCall := options.ESModule && (options.SourceFile == nil || MayHaveDynamicImport(options.SourceFile))
 	mayHaveCommon := options.Commonjs && (options.SourceFile == nil || utils.SourceFileMayHaveIdentifier(options.SourceFile, "require"))
 	mayHaveAMD := options.AMD && (options.SourceFile == nil || utils.SourceFileMayHaveAnyIdentifier(options.SourceFile, "require", "define"))
 

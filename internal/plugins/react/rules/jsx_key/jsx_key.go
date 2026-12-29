@@ -2,8 +2,10 @@ package jsx_key
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -34,60 +36,84 @@ var JsxKeyRule = rule.Rule{
 	Name:   "react/jsx-key",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX || strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
-		reactPragma := reactutil.GetReactPragmaFromContext(ctx)
-		fragmentPragma := reactutil.GetReactFragmentPragma(ctx.Settings)
 
-		missingIterKeyUsePragDesc := `Missing "key" prop for element in iterator. Shorthand fragment syntax does not support providing keys. Use ` + reactPragma + `.` + fragmentPragma + ` instead`
-		missingArrayKeyUsePragDesc := `Missing "key" prop for element in array. Shorthand fragment syntax does not support providing keys. Use ` + reactPragma + `.` + fragmentPragma + ` instead`
+		// isChildrenToArrayCall only matches `Children.toArray(...)` or
+		// `<pragma>.Children.toArray(...)`, so files missing either identifier
+		// can never enter Children.toArray.
+		hasChildrenToArray := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "toArray") &&
+			utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "Children")
+		hasMapOrFrom := utils.SourceFileMayHaveAnyIdentifier(ruleCtx.SourceFile, "map", "from")
 
-		// isWithinChildrenToArray mirrors eslint-plugin-react's flag of the
-		// same name: a plain boolean flipped on enter / off on exit of a
-		// `<pragma>.Children.toArray(...)` or `Children.toArray(...)` call.
-		//
-		// Intentionally a boolean, not a depth counter — upstream's
-		// implementation has an observable quirk for nested Children.toArray:
-		// an inner call's exit resets the flag even while the outer call
-		// still encloses the code. Real input
+		var reactPragma string
+		var missingIterKeyUsePragDesc string
+		var missingArrayKeyUsePragDesc string
+		if hasChildrenToArray || opts.checkFragmentShorthand {
+			reactPragma = reactutil.GetReactPragmaFromContext(ruleCtx)
+		}
+		if opts.checkFragmentShorthand {
+			fragmentPragma := reactutil.GetReactFragmentPragma(ruleCtx.Settings)
+			missingIterKeyUsePragDesc = `Missing "key" prop for element in iterator. Shorthand fragment syntax does not support providing keys. Use ` + reactPragma + `.` + fragmentPragma + ` instead`
+			missingArrayKeyUsePragDesc = `Missing "key" prop for element in array. Shorthand fragment syntax does not support providing keys. Use ` + reactPragma + `.` + fragmentPragma + ` instead`
+		}
+
+		// activeToArray tracks the most recently entered `<pragma>.Children.toArray(...)`
+		// or `Children.toArray(...)` call without requiring a CallExpression exit
+		// listener. A non-nil activeToArray mirrors eslint-plugin-react's
+		// `isWithinChildrenToArray = true`. Once traversal visits any node outside
+		// activeToArray, activeToArray is cleared (mirroring the inner call's exit
+		// clobbering the boolean flag even inside an enclosing Children.toArray):
 		//   React.Children.toArray([React.Children.toArray(a), xs.map(x=><A/>)])
-		// reports `missingIterKey` on `<A/>` under ESLint, because the inner
-		// exit clobbered the flag before `xs.map` was visited. A depth counter
-		// would silently diverge here; mirroring the boolean keeps 1:1 parity
-		// with eslint-plugin-react.
-		isWithinChildrenToArray := false
+		// reports `missingIterKey` on `<A/>` under ESLint because the inner exit
+		// cleared the flag before `xs.map` was visited.
+		var activeToArray *ast.Node
+		withinChildrenToArray := func(node *ast.Node) bool {
+			if activeToArray == nil {
+				return false
+			}
+			if isNodeInside(node, activeToArray) {
+				return true
+			}
+			activeToArray = nil
+			return false
+		}
 
 		reportMissingIterKey := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "missingIterKey",
 				Description: `Missing "key" prop for element in iterator`,
 			})
 		}
 		reportMissingIterKeyUsePrag := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "missingIterKeyUsePrag",
 				Description: missingIterKeyUsePragDesc,
 			})
 		}
 		reportMissingArrayKey := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "missingArrayKey",
 				Description: `Missing "key" prop for element in array`,
 			})
 		}
 		reportMissingArrayKeyUsePrag := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "missingArrayKeyUsePrag",
 				Description: missingArrayKeyUsePragDesc,
 			})
 		}
 		reportKeyBeforeSpread := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "keyBeforeSpread",
 				Description: "`key` prop must be placed before any `{...spread}, to avoid conflicting with React\u2019s new JSX transform: https://reactjs.org/blog/2020/09/22/introducing-the-new-jsx-transform.html`",
 			})
 		}
 		reportNonUniqueKeys := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "nonUniqueKeys",
 				Description: "`key` prop must be unique",
 			})
@@ -210,6 +236,18 @@ var JsxKeyRule = rule.Rule{
 			if len(elements) == 0 {
 				return
 			}
+			if !opts.warnOnDuplicates && !opts.checkKeyMustBeforeSpread {
+				if !inArray {
+					return
+				}
+				for _, el := range elements {
+					el = ast.SkipParentheses(el)
+					if isJsxElementLike(el) && !hasKeyAttribute(getJsxAttributeProps(el)) {
+						reportMissingArrayKey(el)
+					}
+				}
+				return
+			}
 			var jsxEls []*ast.Node
 			for _, el := range elements {
 				// ESTree omits parentheses; inspect the JSX itself while keeping
@@ -242,7 +280,7 @@ var JsxKeyRule = rule.Rule{
 				}
 				for _, k := range keyAttrs {
 					if opts.warnOnDuplicates {
-						text := keyValueText(ctx.SourceFile, k)
+						text := keyValueText(ruleCtx.SourceFile, k)
 						keyCounts[text]++
 						keyedAttrs = append(keyedAttrs, keyedAttr{attr: k, text: text})
 					}
@@ -261,19 +299,26 @@ var JsxKeyRule = rule.Rule{
 			}
 		}
 
-		// isChildrenToArrayCall only matches `.toArray(...)` property accesses,
-		// so files without a `toArray` identifier never enter Children.toArray
-		// and can omit the CallExpression exit listener to keep simpleVisitor.
-		hasToArray := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toArray")
-
 		listeners := rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				if hasToArray && isChildrenToArrayCall(call, reactPragma) {
-					isWithinChildrenToArray = true
+			ast.KindArrayLiteralExpression: func(node *ast.Node) {
+				if withinChildrenToArray(node) {
 					return
 				}
-				if isWithinChildrenToArray {
+				arr := node.AsArrayLiteralExpression()
+				if arr.Elements == nil {
+					return
+				}
+				processArrayLikeSiblings(arr.Elements.Nodes, node, true)
+			},
+		}
+		if hasChildrenToArray || hasMapOrFrom {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
+				call := node.AsCallExpression()
+				if hasChildrenToArray && isChildrenToArrayCall(call, reactPragma) {
+					activeToArray = node
+					return
+				}
+				if !hasMapOrFrom || withinChildrenToArray(node) {
 					return
 				}
 				switch calleePropertyName(call) {
@@ -288,19 +333,11 @@ var JsxKeyRule = rule.Rule{
 					}
 					processMapOrFromCallback(call.Arguments.Nodes[1])
 				}
-			},
-			ast.KindArrayLiteralExpression: func(node *ast.Node) {
-				if isWithinChildrenToArray {
-					return
-				}
-				arr := node.AsArrayLiteralExpression()
-				if arr.Elements == nil {
-					return
-				}
-				processArrayLikeSiblings(arr.Elements.Nodes, node, true)
-			},
-			ast.KindJsxElement: func(node *ast.Node) {
-				if isWithinChildrenToArray {
+			}
+		}
+		if opts.warnOnDuplicates || opts.checkKeyMustBeforeSpread {
+			listeners[ast.KindJsxElement] = func(node *ast.Node) {
+				if withinChildrenToArray(node) {
 					return
 				}
 				jsxEl := node.AsJsxElement()
@@ -308,9 +345,11 @@ var JsxKeyRule = rule.Rule{
 					return
 				}
 				processArrayLikeSiblings(jsxEl.Children.Nodes, node, false)
-			},
-			ast.KindJsxFragment: func(node *ast.Node) {
-				if isWithinChildrenToArray || !opts.checkFragmentShorthand {
+			}
+		}
+		if opts.checkFragmentShorthand {
+			listeners[ast.KindJsxFragment] = func(node *ast.Node) {
+				if withinChildrenToArray(node) {
 					return
 				}
 				parent := node.Parent
@@ -320,17 +359,29 @@ var JsxKeyRule = rule.Rule{
 				if parent != nil && ast.IsArrayLiteralExpression(parent) {
 					reportMissingArrayKeyUsePrag(node)
 				}
-			},
-		}
-		if hasToArray {
-			listeners[rule.ListenerOnExit(ast.KindCallExpression)] = func(node *ast.Node) {
-				if isChildrenToArrayCall(node.AsCallExpression(), reactPragma) {
-					isWithinChildrenToArray = false
-				}
 			}
 		}
 		return listeners
 	},
+}
+
+// isNodeInside reports whether node is a strict descendant of ancestor.
+func isNodeInside(node, ancestor *ast.Node) bool {
+	if node == nil || ancestor == nil {
+		return false
+	}
+	if node.Pos() >= ancestor.End() && node.Pos() < node.End() {
+		return false
+	}
+	for p := node.Parent; p != nil; p = p.Parent {
+		if p == ancestor {
+			return true
+		}
+		if p.Pos() < ancestor.Pos() || p.End() > ancestor.End() {
+			return false
+		}
+	}
+	return false
 }
 
 // isJsxElementLike / isJsxNode shadow reactutil.IsJsxElementLike /
@@ -390,7 +441,16 @@ func getKeyAttributes(attrs []*ast.Node) []*ast.Node {
 }
 
 func hasKeyAttribute(attrs []*ast.Node) bool {
-	return len(getKeyAttributes(attrs)) > 0
+	for _, a := range attrs {
+		if !ast.IsJsxAttribute(a) {
+			continue
+		}
+		name := a.AsJsxAttribute().Name()
+		if ast.IsIdentifier(name) && name.AsIdentifier().Text == "key" {
+			return true
+		}
+	}
+	return false
 }
 
 // isKeyAfterSpread reports whether a `key` JsxAttribute appears after a

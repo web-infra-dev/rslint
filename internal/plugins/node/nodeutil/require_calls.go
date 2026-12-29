@@ -26,16 +26,18 @@ var (
 	})
 )
 
+var requireGlobalNames = []string{"require", "global", "globalThis", "self", "window"}
+
 // MayHaveRequire uses a zero-alloc identifier pre-filter to skip files that cannot
 // reference require, including through a computed property on a global object.
 func MayHaveRequire(file *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveAnyIdentifier(file, "require", "global", "globalThis", "self", "window")
+	return utils.SourceFileMayHaveAnyIdentifier(file, requireGlobalNames...)
 }
 
 // CollectRequireCalls returns require() and require.resolve() calls, following
 // aliases and destructuring. Separate alias paths can return duplicate calls.
 func CollectRequireCalls(ctx rule.RuleContext) []*ast.Node {
-	if !MayHaveRequire(ctx.SourceFile) {
+	if !MayHaveAnyDeclaredGlobal(ctx, requireGlobalNames) {
 		return nil
 	}
 	var calls []*ast.Node
@@ -51,28 +53,38 @@ type RequireTarget struct {
 	Name string
 }
 
+type requireTargetsCacheKey struct {
+	globals rule.Globals
+}
+
 // CollectRequireTargets keeps calls in source order and removes loader parameters.
 // Like upstream getStringIfConstant without a scope, it does not follow argument identifiers.
+// The returned slice is shared per file via FileCache and must not be mutated by callers.
 func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
-	calls := CollectRequireCalls(ctx)
-	slices.SortStableFunc(calls, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
-	var targets []RequireTarget
-	for _, call := range calls {
-		args := call.Arguments()
-		if len(args) == 0 {
-			continue
+	return rule.CachedByFile(ctx, requireTargetsCacheKey{globals: ctx.Globals}, func() []RequireTarget {
+		calls := CollectRequireCalls(ctx)
+		if len(calls) == 0 {
+			return nil
 		}
-		source := utils.ESTreeRuntimeExpression(args[0])
-		name, ok := utils.GetStaticExpressionValue(utils.SkipAssertionsAndParens(source))
-		if !ok {
-			name, ok = rulectx.WithoutScope(ctx).EvalToString(source)
+		slices.SortStableFunc(calls, func(a, b *ast.Node) int { return cmp.Compare(a.Pos(), b.Pos()) })
+		var targets []RequireTarget
+		for _, call := range calls {
+			args := call.Arguments()
+			if len(args) == 0 {
+				continue
+			}
+			source := utils.ESTreeRuntimeExpression(args[0])
+			name, ok := utils.GetStaticExpressionValue(utils.SkipAssertionsAndParens(source))
+			if !ok {
+				name, ok = rulectx.WithoutScope(ctx).EvalToString(source)
+			}
+			if ok {
+				name, _, _ = strings.Cut(name, "!")
+				targets = append(targets, RequireTarget{Node: source, Name: name})
+			}
 		}
-		if ok {
-			name, _, _ = strings.Cut(name, "!")
-			targets = append(targets, RequireTarget{Node: source, Name: name})
-		}
-	}
-	return targets
+		return targets
+	})
 }
 
 // CollectModulePropertyReads follows CommonJS module-object aliases to reads

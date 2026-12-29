@@ -35,11 +35,17 @@ func (value resolverSettingMarshaler) MarshalJSON() ([]byte, error) {
 
 type countingFS struct {
 	vfs.FS
-	fileChecks   atomic.Int64
-	dirChecks    atomic.Int64
-	readCount    atomic.Int64
-	depPkgChecks atomic.Int64
-	srcTSChecks  atomic.Int64
+	fileChecks    atomic.Int64
+	dirChecks     atomic.Int64
+	readCount     atomic.Int64
+	realpathCalls atomic.Int64
+	depPkgChecks  atomic.Int64
+	srcTSChecks   atomic.Int64
+}
+
+func (f *countingFS) Realpath(p tspath.RootedPath) tspath.RootedPath {
+	f.realpathCalls.Add(1)
+	return f.FS.Realpath(p)
 }
 
 func (f *countingFS) FileExists(p tspath.RootedFilePath) bool {
@@ -3213,4 +3219,208 @@ func TestSettingsForEnvironmentCache(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestImportResolverPerFileCacheAndExternalReadTracker(t *testing.T) {
+	t.Parallel()
+
+	root := tspath.NormalizePath(t.TempDir())
+	entryPath := tspath.ResolvePath(root, "src/index.ts")
+	depPath := tspath.ResolvePath(root, "src/dep.ts")
+	dualESM := tspath.ResolvePath(root, "node_modules/dual/esm.mjs")
+	dualCJS := tspath.ResolvePath(root, "node_modules/dual/cjs.cjs")
+
+	overlay := hostfs.NewOverlayVFS(osvfs.FS(), map[string]string{
+		tspath.ResolvePath(root, "tsconfig.json"): `{
+			"compilerOptions": {
+				"module": "nodenext",
+				"moduleResolution": "nodenext"
+			},
+			"include": ["src/**/*.ts"]
+		}`,
+		tspath.ResolvePath(root, "package.json"): `{"type":"module"}`,
+		entryPath: strings.Join([]string{
+			`import "./dep";`,
+			`import "dual";`,
+			`import "fs";`,
+			`import "virtual:core";`,
+			`const c = require("dual");`,
+			`export { c };`,
+		}, "\n") + "\n",
+		depPath: `export const dep = 1;`,
+		tspath.ResolvePath(root, "node_modules/dual/package.json"): `{
+			"name": "dual",
+			"exports": {
+				".": {
+					"import": "./esm.mjs",
+					"require": "./cjs.cjs"
+				}
+			}
+		}`,
+		dualESM: `export const mode = "esm";`,
+		dualCJS: `module.exports = { mode: "cjs" };`,
+	})
+	fs := &countingFS{FS: overlay}
+	host := hostfs.CreateCompilerHost(root, fs)
+	rawProg, err := hostfs.CreateProgram(true, fs, root, "tsconfig.json", host)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	baseProg := program.NewFromCompiler(rawProg)
+	sf := baseProg.GetSourceFile(entryPath)
+	if sf == nil {
+		t.Fatalf("missing source file %s", entryPath)
+	}
+	refs := modules.Collect(sf, modules.ESModuleReferences|modules.CommonJSReferences)
+	var depSrc, dualESMSrc, dualCJSSrc, fsSrc, coreSrc modules.Source
+	for _, ref := range refs {
+		spec := ref.Specifier()
+		if spec == nil {
+			continue
+		}
+		switch {
+		case spec.Text() == "./dep":
+			depSrc = ref
+		case spec.Text() == "dual" && ref.Kind() == modules.ModuleReferenceImport:
+			dualESMSrc = ref
+		case spec.Text() == "dual" && ref.Kind() == modules.ModuleReferenceRequire:
+			dualCJSSrc = ref
+		case spec.Text() == "fs":
+			fsSrc = ref
+		case spec.Text() == "virtual:core":
+			coreSrc = ref
+		}
+	}
+	if depSrc.Specifier() == nil || dualESMSrc.Specifier() == nil || dualCJSSrc.Specifier() == nil || fsSrc.Specifier() == nil || coreSrc.Specifier() == nil {
+		t.Fatalf("failed to collect expected syntax references from %s", entryPath)
+	}
+
+	settings := map[string]any{
+		"import/core-modules": []any{"virtual:core"},
+		"import/resolver": map[string]any{
+			"node":       map[string]any{"preserveSymlinks": false},
+			"typescript": map[string]any{},
+		},
+	}
+	env := &rule.RuleEnvironment{Settings: settings}
+	fc := rule.NewFileCacheWithEnvironment(root, env)
+
+	// 1. Core modules and Node builtins must not mark ExternalReadTracker.
+	var builtinTracker program.ExternalReadTracker
+	builtinCtx := program.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   settings,
+	}, baseProg.WithExternalReadTracker(&builtinTracker)).WithFileCache(fc)
+	builtinResolver := NewImportResolver(builtinCtx)
+	if path, ok, errMsg := builtinResolver.Resolve(coreSrc); !ok || path != "" || errMsg != "" {
+		t.Fatalf("Resolve(virtual:core) = (%q, %v, %q), want (\"\", true, \"\")", path, ok, errMsg)
+	}
+	if path, ok, errMsg := builtinResolver.Resolve(fsSrc); !ok || path != "" || errMsg != "" {
+		t.Fatalf("Resolve(fs) = (%q, %v, %q), want (\"\", true, \"\")", path, ok, errMsg)
+	}
+	if builtinTracker.ObservedExternalFS() {
+		t.Fatal("resolving core module / builtin unexpectedly marked ObservedExternalFS")
+	}
+
+	// 2. Per-file caching across distinct ImportResolver instances + realContainingFile deduplication.
+	var firstTracker program.ExternalReadTracker
+	ctx1 := program.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   settings,
+	}, baseProg.WithExternalReadTracker(&firstTracker)).WithFileCache(fc)
+
+	fs.realpathCalls.Store(0)
+	r1 := NewImportResolver(ctx1)
+	gotDep1, ok, errMsg := r1.Resolve(depSrc)
+	if !ok || errMsg != "" || gotDep1 != depPath {
+		t.Fatalf("r1.Resolve(./dep) = (%q, %v, %q), want (%q, true, \"\")", gotDep1, ok, errMsg, depPath)
+	}
+	if !firstTracker.ObservedProgram() || !firstTracker.ObservedExternalFS() {
+		t.Fatalf("first resolve must record Program & ExternalFS reads (prog=%v ext=%v)", firstTracker.ObservedProgram(), firstTracker.ObservedExternalFS())
+	}
+	realpathAfterFirst := fs.realpathCalls.Load()
+	if realpathAfterFirst == 0 {
+		t.Fatal("expected initial realContainingFile lookup to call Realpath")
+	}
+
+	// Second resolver instance on the same FileCache hits cache with zero VFS probes.
+	beforeFiles := fs.fileChecks.Load()
+	beforeDirs := fs.dirChecks.Load()
+	beforeReads := fs.readCount.Load()
+	beforeRealpath := fs.realpathCalls.Load()
+
+	r2 := NewImportResolver(ctx1)
+	gotDep2, ok, errMsg := r2.Resolve(depSrc)
+	if !ok || errMsg != "" || gotDep2 != depPath {
+		t.Fatalf("r2.Resolve(./dep) = (%q, %v, %q), want (%q, true, \"\")", gotDep2, ok, errMsg, depPath)
+	}
+	if fs.fileChecks.Load() != beforeFiles || fs.dirChecks.Load() != beforeDirs ||
+		fs.readCount.Load() != beforeReads || fs.realpathCalls.Load() != beforeRealpath {
+		t.Fatalf("cached Resolve(./dep) triggered unexpected VFS calls: file=%d dir=%d read=%d realpath=%d",
+			fs.fileChecks.Load()-beforeFiles, fs.dirChecks.Load()-beforeDirs,
+			fs.readCount.Load()-beforeReads, fs.realpathCalls.Load()-beforeRealpath)
+	}
+
+	// ResolveTypeScript caches per (prog, name, mode, hasLiteralSpec) and separates ESM vs CJS modes.
+	tsESM1, ok := ResolveTypeScript(ctx1, "dual", dualESMSrc)
+	if !ok || tsESM1 != dualESM {
+		t.Fatalf("ResolveTypeScript(dual, ESM) = (%q, %v), want (%q, true)", tsESM1, ok, dualESM)
+	}
+	tsCJS1, ok := ResolveTypeScript(ctx1, "dual", dualCJSSrc)
+	if !ok || tsCJS1 != dualCJS {
+		t.Fatalf("ResolveTypeScript(dual, CJS) = (%q, %v), want (%q, true)", tsCJS1, ok, dualCJS)
+	}
+	beforeFiles = fs.fileChecks.Load()
+	beforeDirs = fs.dirChecks.Load()
+	beforeReads = fs.readCount.Load()
+	beforeRealpath = fs.realpathCalls.Load()
+	tsESM2, ok := ResolveTypeScript(ctx1, "dual", dualESMSrc)
+	if !ok || tsESM2 != dualESM {
+		t.Fatalf("cached ResolveTypeScript(dual, ESM) = (%q, %v), want (%q, true)", tsESM2, ok, dualESM)
+	}
+	tsCJS2, ok := ResolveTypeScript(ctx1, "dual", dualCJSSrc)
+	if !ok || tsCJS2 != dualCJS {
+		t.Fatalf("cached ResolveTypeScript(dual, CJS) = (%q, %v), want (%q, true)", tsCJS2, ok, dualCJS)
+	}
+	if fs.fileChecks.Load() != beforeFiles || fs.dirChecks.Load() != beforeDirs ||
+		fs.readCount.Load() != beforeReads || fs.realpathCalls.Load() != beforeRealpath {
+		t.Fatalf("cached ResolveTypeScript triggered unexpected VFS calls: file=%d dir=%d read=%d realpath=%d",
+			fs.fileChecks.Load()-beforeFiles, fs.dirChecks.Load()-beforeDirs,
+			fs.readCount.Load()-beforeReads, fs.realpathCalls.Load()-beforeRealpath)
+	}
+
+	// ResolveNameWithFS / ResolveTypeScriptWithFS must bypass the unfiltered file cache.
+	hidingFS := &testCacheableHiddenFS{FS: overlay, key: "hide-dep", hidePath: depPath}
+	if hidden, ok, _ := r2.ResolveNameWithFS(hidingFS, "./dep", depSrc); ok || hidden != "" {
+		t.Fatalf("ResolveNameWithFS bypassed hidingFS: (%q, %v)", hidden, ok)
+	}
+	if hidden, ok := ResolveTypeScriptWithFS(ctx1, hidingFS, "./dep", depSrc); ok || hidden != "" {
+		t.Fatalf("ResolveTypeScriptWithFS bypassed hidingFS: (%q, %v)", hidden, ok)
+	}
+
+	// 3. Reusing the same FileCache with a distinct ExternalReadTracker still records reads.
+	var secondTracker program.ExternalReadTracker
+	ctx2 := program.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   settings,
+	}, baseProg.WithExternalReadTracker(&secondTracker)).WithFileCache(fc)
+	if got, ok, errMsg := NewImportResolver(ctx2).Resolve(depSrc); !ok || errMsg != "" || got != depPath {
+		t.Fatalf("ctx2 Resolve(./dep) = (%q, %v, %q), want (%q, true, \"\")", got, ok, errMsg, depPath)
+	}
+	if !secondTracker.ObservedProgram() || !secondTracker.ObservedExternalFS() {
+		t.Fatalf("distinct ExternalReadTracker must observe Program & ExternalFS reads (prog=%v ext=%v)",
+			secondTracker.ObservedProgram(), secondTracker.ObservedExternalFS())
+	}
+
+	// 4. Nil FileCache retains exact uncached behavior.
+	uncachedCtx := program.BindContext(rule.RuleContext{
+		SourceFile: sf,
+		Settings:   settings,
+	}, baseProg)
+	if got, ok, errMsg := NewImportResolver(uncachedCtx).Resolve(depSrc); !ok || errMsg != "" || got != depPath {
+		t.Fatalf("nil-FileCache Resolve(./dep) = (%q, %v, %q), want (%q, true, \"\")", got, ok, errMsg, depPath)
+	}
+	if got, ok := ResolveTypeScript(uncachedCtx, "dual", dualESMSrc); !ok || got != dualESM {
+		t.Fatalf("nil-FileCache ResolveTypeScript(dual, ESM) = (%q, %v), want (%q, true)", got, ok, dualESM)
+	}
 }

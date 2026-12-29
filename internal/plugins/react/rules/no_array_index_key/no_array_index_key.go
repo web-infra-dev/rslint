@@ -1,9 +1,13 @@
 package no_array_index_key
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const noArrayIndexMessage = "Do not use Array index in keys"
@@ -64,102 +68,126 @@ func isLogicalBinary(node *ast.Node) bool {
 //     accepts any react-imported name (e.g. `import { foo } from 'react'`
 //     also passes); this is an upstream quirk we mirror for 1:1 parity.
 //
-// Without a TypeChecker, falls back to a SourceFile-level scan for any
-// matching ImportDeclaration — strictly less precise than scope-based
-// resolution but sufficient for the canonical top-level patterns.
+// When neither Refs nor TypeChecker is attached (for example in direct unit
+// tests), falls back to scanning top-level ImportDeclarations in SourceFile.
 func isImportSpecifierFromReact(ctx rule.RuleContext, ident *ast.Node) bool {
 	if ident == nil || ident.Kind != ast.KindIdentifier {
 		return false
 	}
 
-	if ctx.TypeChecker != nil {
-		var symbol *ast.Symbol
-		if ctx.Refs != nil {
-			symbol = ctx.Refs.Resolve(ident)
-		} else {
-			symbol = ctx.TypeChecker.GetSymbolAtLocation(ident)
+	var symbol *ast.Symbol
+	if ctx.Refs != nil {
+		symbol = ctx.Refs.ResolveInFile(ident)
+	} else if ctx.TypeChecker != nil {
+		symbol = ctx.TypeChecker.GetSymbolAtLocation(ident)
+	} else {
+		sf := ctx.SourceFile
+		if sf == nil {
+			sf = ast.GetSourceFileOfNode(ident)
 		}
-		if symbol == nil {
+		if sf == nil || sf.Statements == nil {
 			return false
 		}
-		var decl *ast.Node
-		if symbol.ValueDeclaration() != nil {
-			decl = symbol.ValueDeclaration()
-		} else if len(symbol.Declarations()) > 0 {
-			decl = symbol.Declarations()[0]
-		}
-		if decl == nil || decl.Kind != ast.KindImportSpecifier {
-			return false
-		}
-		for p := decl.Parent; p != nil; p = p.Parent {
-			if p.Kind != ast.KindImportDeclaration {
+		name := ident.AsIdentifier().Text
+		for _, stmt := range sf.Statements.Nodes {
+			if stmt.Kind != ast.KindImportDeclaration {
 				continue
 			}
-			ms := p.AsImportDeclaration().ModuleSpecifier
-			return ms != nil && ms.Kind == ast.KindStringLiteral && ms.Text() == "react"
+			id := stmt.AsImportDeclaration()
+			if id.ModuleSpecifier == nil ||
+				id.ModuleSpecifier.Kind != ast.KindStringLiteral ||
+				id.ModuleSpecifier.Text() != "react" ||
+				id.ImportClause == nil {
+				continue
+			}
+			ic := id.ImportClause.AsImportClause()
+			if ic.NamedBindings == nil || ic.NamedBindings.Kind != ast.KindNamedImports {
+				continue
+			}
+			ni := ic.NamedBindings.AsNamedImports()
+			if ni.Elements == nil {
+				continue
+			}
+			for _, spec := range ni.Elements.Nodes {
+				local := spec.Name()
+				if local != nil && local.Kind == ast.KindIdentifier && local.AsIdentifier().Text == name {
+					return true
+				}
+			}
 		}
 		return false
 	}
 
-	sf := ast.GetSourceFileOfNode(ident)
-	if sf == nil {
+	if symbol == nil {
 		return false
 	}
-	name := ident.AsIdentifier().Text
-	found := false
-	var visit func(n *ast.Node)
-	visit = func(n *ast.Node) {
-		if found || n == nil {
-			return
-		}
-		if n.Kind == ast.KindImportDeclaration {
-			id := n.AsImportDeclaration()
-			if id.ModuleSpecifier != nil &&
-				id.ModuleSpecifier.Kind == ast.KindStringLiteral &&
-				id.ModuleSpecifier.Text() == "react" &&
-				id.ImportClause != nil {
-				ic := id.ImportClause.AsImportClause()
-				if ic.NamedBindings != nil && ic.NamedBindings.Kind == ast.KindNamedImports {
-					ni := ic.NamedBindings.AsNamedImports()
-					if ni.Elements != nil {
-						for _, spec := range ni.Elements.Nodes {
-							local := spec.Name()
-							if local != nil && local.Kind == ast.KindIdentifier && local.AsIdentifier().Text == name {
-								found = true
-								return
-							}
-						}
-					}
-				}
-			}
-		}
-		n.ForEachChild(func(child *ast.Node) bool {
-			visit(child)
-			return found
-		})
+	var decl *ast.Node
+	if symbol.ValueDeclaration() != nil {
+		decl = symbol.ValueDeclaration()
+	} else if len(symbol.Declarations()) > 0 {
+		decl = symbol.Declarations()[0]
 	}
-	visit(sf.AsNode())
-	return found
+	if decl == nil || decl.Kind != ast.KindImportSpecifier {
+		return false
+	}
+	for p := decl.Parent; p != nil; p = p.Parent {
+		if p.Kind != ast.KindImportDeclaration {
+			continue
+		}
+		ms := p.AsImportDeclaration().ModuleSpecifier
+		return ms != nil && ms.Kind == ast.KindStringLiteral && ms.Text() == "react"
+	}
+	return false
+}
+
+// exprMayUseArrayIndex reports whether node has a top-level expression shape
+// that checkPropValue inspects. Rejecting static literals, property accesses
+// (such as key={item.id}), optional calls, and logical binaries up front avoids
+// walking ancestor call expressions for non-matching keys.
+func exprMayUseArrayIndex(node *ast.Node) bool {
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindIdentifier, ast.KindTemplateExpression:
+		return true
+	case ast.KindBinaryExpression:
+		return !isLogicalBinary(node)
+	case ast.KindCallExpression:
+		return !ast.IsOptionalChain(node)
+	default:
+		return false
+	}
 }
 
 var NoArrayIndexKeyRule = rule.Rule{
 	Name:   "react/no-array-index-key",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "key") {
+			return nil
+		}
+		hasJSX := ctx.SourceFile == nil ||
+			(ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0)
+		hasCall := ctx.SourceFile == nil ||
+			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "createElement", "cloneElement", "react")
+		if !hasJSX && !hasCall {
+			return nil
+		}
+		ruleCtx := ctx
 
-		// indexParamNames is a stack of identifier names introduced as the
-		// index parameter of an enclosing tracked iterator callback. An
-		// identifier reference whose text matches any name on the stack is
-		// treated as the array index. Mirrors upstream's flat array — pushed
-		// on iterator-call enter, popped on exit. The stack is intentionally
-		// a flat name list (not a depth counter): nested iterators with the
-		// SAME index name (`foo.map((a,i)=>bar.map((c,i)=>...))`) push the
-		// name twice, and inner functions defined inside the callback do
-		// NOT shadow it — both behaviors mirror upstream byte-for-byte.
-		var indexParamNames []string
+		var pragma string
+		pragmaReady := false
+		getPragma := func() string {
+			if !pragmaReady {
+				pragma = reactutil.GetReactPragmaFromContext(ruleCtx)
+				pragmaReady = true
+			}
+			return pragma
+		}
 
-		isArrayIndex := func(node *ast.Node) bool {
+		isArrayIndex := func(node *ast.Node, indexParamNames []string) bool {
 			if node == nil {
 				return false
 			}
@@ -211,7 +239,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 			if obj.Kind == ast.KindPropertyAccessExpression {
 				inner := obj.AsPropertyAccessExpression()
 				innerObj := ast.SkipParentheses(inner.Expression)
-				return innerObj != nil && innerObj.Kind == ast.KindIdentifier && innerObj.AsIdentifier().Text == pragma
+				return innerObj != nil && innerObj.Kind == ast.KindIdentifier && innerObj.AsIdentifier().Text == getPragma()
 			}
 			return false
 		}
@@ -289,8 +317,27 @@ var NoArrayIndexKeyRule = rule.Rule{
 			return paramName.AsIdentifier().Text
 		}
 
+		// collectEnclosingIndexParams computes the active tracked iterator
+		// index parameter names lazily by walking strict CallExpression
+		// ancestors of anchor. Because isCreateCloneElement and
+		// getMapIndexParamName are mutually exclusive and upstream pushes on
+		// CallExpression enter and pops on CallExpression exit without
+		// shadowing across nested functions, the active name set at any node
+		// equals the names produced by its strict CallExpression ancestors.
+		collectEnclosingIndexParams := func(anchor *ast.Node, dst []string) []string {
+			for p := anchor.Parent; p != nil; p = p.Parent {
+				if p.Kind != ast.KindCallExpression {
+					continue
+				}
+				if name := getMapIndexParamName(p.AsCallExpression()); name != "" {
+					dst = append(dst, name)
+				}
+			}
+			return dst
+		}
+
 		report := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noArrayIndex",
 				Description: noArrayIndexMessage,
 			})
@@ -339,7 +386,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 		//   - `String(index)`          → report on the index argument
 		// All other shapes (ConditionalExpression, ObjectLiteral, function
 		// calls that aren't `String` / `.toString()`, etc.) are opaque.
-		checkPropValue := func(node *ast.Node) {
+		checkPropValue := func(node *ast.Node, indexParamNames []string) {
 			if node == nil {
 				return
 			}
@@ -348,7 +395,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 				return
 			}
 
-			if isArrayIndex(node) {
+			if isArrayIndex(node, indexParamNames) {
 				report(node)
 				return
 			}
@@ -360,7 +407,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 						if span.Kind != ast.KindTemplateSpan {
 							continue
 						}
-						if isArrayIndex(span.AsTemplateSpan().Expression) {
+						if isArrayIndex(span.AsTemplateSpan().Expression, indexParamNames) {
 							report(node)
 						}
 					}
@@ -375,7 +422,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 			// `key={foo || index}` valid, exactly as upstream leaves it.
 			if node.Kind == ast.KindBinaryExpression && !isLogicalBinary(node) {
 				for _, id := range collectIdentifiersFromBinary(node) {
-					if isArrayIndex(id) {
+					if isArrayIndex(id, indexParamNames) {
 						report(node)
 					}
 				}
@@ -404,7 +451,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 					}
 					pa := ce.AsPropertyAccessExpression()
 					prop := pa.Name()
-					if isArrayIndex(pa.Expression) && prop != nil && prop.Kind == ast.KindIdentifier && prop.AsIdentifier().Text == "toString" {
+					if isArrayIndex(pa.Expression, indexParamNames) && prop != nil && prop.Kind == ast.KindIdentifier && prop.AsIdentifier().Text == "toString" {
 						report(node)
 						return
 					}
@@ -413,7 +460,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 				if ce != nil && ce.Kind == ast.KindIdentifier && ce.AsIdentifier().Text == "String" {
 					if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 						firstArg := call.Arguments.Nodes[0]
-						if isArrayIndex(firstArg) {
+						if isArrayIndex(firstArg, indexParamNames) {
 							// Report on the unwrapped Identifier — ESTree
 							// flattens parens, so upstream's `node.arguments[0]`
 							// is the bare Identifier; tsgo preserves the
@@ -462,15 +509,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 			return keyName.Kind == ast.KindIdentifier && keyName.AsIdentifier().Text == "key"
 		}
 
-		checkObjectKeyProp := func(props *ast.Node) {
-			props = ast.SkipParentheses(props)
-			if props == nil || props.Kind != ast.KindObjectLiteralExpression {
-				return
-			}
-			obj := props.AsObjectLiteralExpression()
-			if obj.Properties == nil {
-				return
-			}
+		checkObjectKeyProp := func(obj *ast.ObjectLiteralExpression, indexParamNames []string) {
 			for _, prop := range obj.Properties.Nodes {
 				switch prop.Kind {
 				case ast.KindPropertyAssignment:
@@ -479,7 +518,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 						continue
 					}
 					if pa.Initializer != nil {
-						checkPropValue(pa.Initializer)
+						checkPropValue(pa.Initializer, indexParamNames)
 					}
 				case ast.KindShorthandPropertyAssignment:
 					// `{ key }` — both the property's name AND the
@@ -493,7 +532,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 					if !keyMatchesUpstreamIdentifier(nameNode) {
 						continue
 					}
-					checkPropValue(nameNode)
+					checkPropValue(nameNode, indexParamNames)
 				}
 			}
 		}
@@ -541,43 +580,64 @@ var NoArrayIndexKeyRule = rule.Rule{
 					return false
 				}
 				obj := ast.SkipParentheses(pa.Expression)
-				return obj != nil && obj.Kind == ast.KindIdentifier && obj.AsIdentifier().Text == pragma
+				return obj != nil && obj.Kind == ast.KindIdentifier && obj.AsIdentifier().Text == getPragma()
 			}
 
 			if callee.Kind == ast.KindIdentifier {
-				return isImportSpecifierFromReact(ctx, callee)
+				return isImportSpecifierFromReact(ruleCtx, callee)
 			}
 
 			return false
 		}
 
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 2)
+		if hasCall {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
-
-				if len(indexParamNames) > 0 &&
-					isCreateCloneElement(call.Expression) &&
-					call.Arguments != nil && len(call.Arguments.Nodes) > 1 {
-					checkObjectKeyProp(call.Arguments.Nodes[1])
+				if call.Arguments == nil || len(call.Arguments.Nodes) <= 1 {
 					return
 				}
-
-				if name := getMapIndexParamName(call); name != "" {
-					indexParamNames = append(indexParamNames, name)
+				props := ast.SkipParentheses(call.Arguments.Nodes[1])
+				if props == nil || props.Kind != ast.KindObjectLiteralExpression {
+					return
 				}
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				if name := getMapIndexParamName(node.AsCallExpression()); name != "" && len(indexParamNames) > 0 {
-					indexParamNames = indexParamNames[:len(indexParamNames)-1]
+				obj := props.AsObjectLiteralExpression()
+				if obj.Properties == nil || len(obj.Properties.Nodes) == 0 {
+					return
 				}
-			},
-			ast.KindJsxAttribute: func(node *ast.Node) {
+				hasCandidateKey := false
+				for _, prop := range obj.Properties.Nodes {
+					switch prop.Kind {
+					case ast.KindPropertyAssignment:
+						pa := prop.AsPropertyAssignment()
+						if keyMatchesUpstreamIdentifier(pa.Name()) && exprMayUseArrayIndex(pa.Initializer) {
+							hasCandidateKey = true
+						}
+					case ast.KindShorthandPropertyAssignment:
+						if keyMatchesUpstreamIdentifier(prop.AsShorthandPropertyAssignment().Name()) {
+							hasCandidateKey = true
+						}
+					}
+					if hasCandidateKey {
+						break
+					}
+				}
+				if !hasCandidateKey || !isCreateCloneElement(call.Expression) {
+					return
+				}
+				var indexBuf [8]string
+				indexParamNames := collectEnclosingIndexParams(node, indexBuf[:0])
+				if len(indexParamNames) == 0 {
+					return
+				}
+				checkObjectKeyProp(obj, indexParamNames)
+			}
+		}
+		if hasJSX {
+			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
 				attr := node.AsJsxAttribute()
 				name := attr.Name()
 				if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "key" {
-					return
-				}
-				if len(indexParamNames) == 0 {
 					return
 				}
 				init := attr.Initializer
@@ -585,11 +645,17 @@ var NoArrayIndexKeyRule = rule.Rule{
 					return
 				}
 				expr := init.AsJsxExpression().Expression
-				if expr == nil {
+				if !exprMayUseArrayIndex(expr) {
 					return
 				}
-				checkPropValue(expr)
-			},
+				var indexBuf [8]string
+				indexParamNames := collectEnclosingIndexParams(node, indexBuf[:0])
+				if len(indexParamNames) == 0 {
+					return
+				}
+				checkPropValue(expr, indexParamNames)
+			}
 		}
+		return listeners
 	},
 }
