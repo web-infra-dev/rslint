@@ -205,7 +205,7 @@ type publication struct {
 	hasFiles                           bool
 	ignore, includes, excludes         *gitignore.Matcher
 	ignoreText                         string
-	extendedIncludes, extendedExcludes []*minimatch3.Matcher
+	extendedIncludes, extendedExcludes []minimatch3.CompiledGlob
 }
 
 // IsUnpublished applies eslint-plugin-n publication policy, including files,
@@ -213,6 +213,10 @@ type publication struct {
 // pkg is the source's publishing package; absolute is the converted target.
 // Nested package metadata cannot change what the publishing package includes.
 func IsUnpublished(p *program.Program, pkg *packagejson.Package, absolute string) bool {
+	return isUnpublished(p, pkg, absolute, nil)
+}
+
+func isUnpublished(p *program.Program, pkg *packagejson.Package, absolute string, globCache *minimatch3.GlobMatcherCache) bool {
 	cs := p.FS().CaseSensitivity()
 	if !tspath.ContainsPath(pkg.Directory(), absolute, cs) {
 		return true
@@ -237,7 +241,11 @@ func IsUnpublished(p *program.Program, pkg *packagejson.Package, absolute string
 	if !published.hasFiles {
 		return false
 	}
-	matches := func(pattern *minimatch3.Matcher) bool { return pattern.Match(relative) }
+	if globCache == nil {
+		var local minimatch3.GlobMatcherCache
+		globCache = &local
+	}
+	matches := func(pattern minimatch3.CompiledGlob) bool { return globCache.Match(pattern, relative) }
 	included := published.includes.Match(relative) || slices.ContainsFunc(published.extendedIncludes, matches)
 	excluded := published.excludes.Match(relative) || slices.ContainsFunc(published.extendedExcludes, matches)
 	return !included || excluded
@@ -320,10 +328,10 @@ func compilePublication(p *program.Program, pkg *packagejson.Package) *publicati
 	// additionalExecutables entries do; only ignore file text is line-delimited.
 	published.includes = gitignore.NewMatcher(includes, false)
 	published.excludes = gitignore.NewMatcher(excludes, false)
-	compile := func(patterns []string) []*minimatch3.Matcher {
-		var result []*minimatch3.Matcher
+	compile := func(patterns []string) []minimatch3.CompiledGlob {
+		var result []minimatch3.CompiledGlob
 		for _, pattern := range patterns {
-			result = append(result, minimatch3.New(pattern, minimatch3.Options{Dot: true, NoCase: true, NoNegate: true, NoComment: true, PreserveWhitespace: true}))
+			result = append(result, minimatch3.CompileGlob(pattern, minimatch3.Options{Dot: true, NoCase: true, NoNegate: true, NoComment: true, PreserveWhitespace: true}))
 		}
 		return result
 	}

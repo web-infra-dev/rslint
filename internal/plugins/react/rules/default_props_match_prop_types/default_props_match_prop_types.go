@@ -3,6 +3,7 @@ package default_props_match_prop_types
 import (
 	_ "embed"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -167,54 +168,128 @@ func (a *analysis) runtimeProps(node *ast.Node, out map[string]bool) bool {
 	return opaque
 }
 
-func (a *analysis) typeProps(node *ast.Node, out map[string]bool, seen map[*ast.Node]bool) bool {
-	if node == nil || seen[node] {
-		return true
+func collectTypeMembers(members *ast.TypeElementList, target map[string]bool, opaque *bool) {
+	if members == nil {
+		return
 	}
-	seen[node] = true
-	defer delete(seen, node)
-	opaque := false
-	var members *ast.TypeElementList
+	for i := len(members.Nodes) - 1; i >= 0; i-- {
+		member := members.Nodes[i]
+		if member.Kind != ast.KindPropertySignature && member.Kind != ast.KindMethodSignature {
+			*opaque = true
+			continue
+		}
+		name, ok := propertyKey(member.Name())
+		if !ok {
+			*opaque = true
+			continue
+		}
+		if _, exists := target[name]; exists {
+			continue
+		}
+		if member.Kind == ast.KindPropertySignature {
+			target[name] = member.AsPropertySignatureDeclaration().QuestionToken() == nil
+		} else {
+			target[name] = member.AsMethodSignatureDeclaration().QuestionToken() == nil
+		}
+	}
+}
+
+func (a *analysis) typeProps(node *ast.Node, out map[string]bool) bool {
+	// Walk the type DAG right-to-left with first-write-only semantics into a
+	// single destination map. Because later (rightmost) properties override
+	// earlier ones, any node already completed at a higher-precedence position
+	// can be skipped in O(1), keeping both linear interface chains and diamond
+	// DAGs O(V + E) in time and O(V) in memory with zero intermediate map clones.
+	target := out
+	mergeIntoOut := len(out) > 0
+	if mergeIntoOut {
+		target = make(map[string]bool)
+	}
+	var opaque, defaultChildren bool
+	a.collectTypeProps(node, target, map[*ast.Node]int{}, map[*ast.Node]bool{}, 0, &opaque, &defaultChildren)
+	if mergeIntoOut {
+		for k, v := range target {
+			out[k] = v
+		}
+	}
+	if defaultChildren {
+		if _, declared := out["children"]; !declared {
+			out["children"] = false
+		}
+	}
+	return opaque
+}
+
+func (a *analysis) collectTypeProps(node *ast.Node, target map[string]bool, active map[*ast.Node]int, done map[*ast.Node]bool, stackDepth int, opaque *bool, defaultChildren *bool) (minCycle int) {
+	if node == nil {
+		*opaque = true
+		return math.MaxInt
+	}
+	if d, isActive := active[node]; isActive {
+		*opaque = true
+		return d
+	}
+	if done[node] {
+		return math.MaxInt
+	}
+	myDepth := stackDepth + 1
+	active[node] = myDepth
+	minCycle = math.MaxInt
+	defer func() {
+		delete(active, node)
+		if minCycle >= myDepth {
+			done[node] = true
+		}
+	}()
 	switch node.Kind {
 	case ast.KindTypeLiteral:
-		members = node.AsTypeLiteralNode().Members
+		collectTypeMembers(node.AsTypeLiteralNode().Members, target, opaque)
+		return math.MaxInt
 	case ast.KindInterfaceDeclaration:
 		decl := node.AsInterfaceDeclaration()
-		members = decl.Members
+		// Own members override heritage clauses, so visit own members first in reverse.
+		collectTypeMembers(decl.Members, target, opaque)
 		if decl.HeritageClauses != nil {
-			for _, clause := range decl.HeritageClauses.Nodes {
-				if clause.AsHeritageClause().Types != nil {
-					for _, typ := range clause.AsHeritageClause().Types.Nodes {
-						opaque = a.typeProps(typ, out, seen) || opaque
+			clauses := decl.HeritageClauses.Nodes
+			for i := len(clauses) - 1; i >= 0; i-- {
+				types := clauses[i].AsHeritageClause().Types
+				if types == nil {
+					continue
+				}
+				for j := len(types.Nodes) - 1; j >= 0; j-- {
+					if childCycle := a.collectTypeProps(types.Nodes[j], target, active, done, myDepth, opaque, defaultChildren); childCycle < minCycle {
+						minCycle = childCycle
 					}
 				}
 			}
 		}
+		return minCycle
 	case ast.KindTypeAliasDeclaration:
-		return a.typeProps(node.AsTypeAliasDeclaration().Type, out, seen)
+		return a.collectTypeProps(node.AsTypeAliasDeclaration().Type, target, active, done, myDepth, opaque, defaultChildren)
 	case ast.KindParenthesizedType:
-		return a.typeProps(node.AsParenthesizedTypeNode().Type, out, seen)
+		return a.collectTypeProps(node.AsParenthesizedTypeNode().Type, target, active, done, myDepth, opaque, defaultChildren)
 	case ast.KindIntersectionType:
-		for _, typ := range node.AsIntersectionTypeNode().Types.Nodes {
-			opaque = a.typeProps(typ, out, seen) || opaque
+		types := node.AsIntersectionTypeNode().Types.Nodes
+		for i := len(types) - 1; i >= 0; i-- {
+			if childCycle := a.collectTypeProps(types[i], target, active, done, myDepth, opaque, defaultChildren); childCycle < minCycle {
+				minCycle = childCycle
+			}
 		}
-		return opaque
+		return minCycle
 	case ast.KindTypeReference:
 		ref := node.AsTypeReferenceNode()
 		if props := reactutil.ReactGenericArgumentWithAmbient(ref.TypeName, ref.TypeArguments, a.ctx.Refs.Resolve); props != nil {
-			opaque = a.typeProps(props, out, seen)
-			if _, declared := out["children"]; !declared {
-				out["children"] = false
-			}
-			return opaque
+			*defaultChildren = true
+			return a.collectTypeProps(props, target, active, done, myDepth, opaque, defaultChildren)
 		}
 		if ref.TypeName == nil || ref.TypeName.Kind != ast.KindIdentifier {
-			return true
+			*opaque = true
+			return math.MaxInt
 		}
 		if ref.TypeName.Text() == "ReturnType" && ref.TypeArguments != nil && len(ref.TypeArguments.Nodes) == 1 {
 			arg := ref.TypeArguments.Nodes[0]
 			if arg.Kind == ast.KindFunctionType {
-				return a.typeProps(arg.AsFunctionTypeNode().Type, out, seen)
+				return a.collectTypeProps(arg.AsFunctionTypeNode().Type, target, active, done, myDepth, opaque, defaultChildren)
 			}
 			if arg.Kind == ast.KindTypeQuery {
 				fn := a.initializer(arg.AsTypeQueryNode().ExprName)
@@ -223,55 +298,56 @@ func (a *analysis) typeProps(node *ast.Node, out map[string]bool, seen map[*ast.
 					if body != nil && body.Kind == ast.KindBlock {
 						body = reactutil.LastReturnedExpressionInBody(body)
 					}
-					return a.runtimeProps(body, out)
+					localOut := map[string]bool{}
+					if a.runtimeProps(body, localOut) {
+						*opaque = true
+					}
+					for k, v := range localOut {
+						if _, exists := target[k]; !exists {
+							target[k] = v
+						}
+					}
+					return math.MaxInt
 				}
 			}
-			return true
+			*opaque = true
+			return math.MaxInt
 		}
-		return a.namedTypeProps(ref.TypeName, out, seen)
+		return a.collectNamedTypeProps(ref.TypeName, target, active, done, myDepth, opaque, defaultChildren)
 	case ast.KindExpressionWithTypeArguments:
-		return a.namedTypeProps(node.AsExpressionWithTypeArguments().Expression, out, seen)
+		return a.collectNamedTypeProps(node.AsExpressionWithTypeArguments().Expression, target, active, done, myDepth, opaque, defaultChildren)
 	default:
-		return true
+		*opaque = true
+		return math.MaxInt
 	}
-	if members == nil {
-		return opaque
-	}
-	for _, member := range members.Nodes {
-		if member.Kind != ast.KindPropertySignature && member.Kind != ast.KindMethodSignature {
-			opaque = true
-			continue
-		}
-		name, ok := propertyKey(member.Name())
-		if !ok {
-			opaque = true
-			continue
-		}
-		if member.Kind == ast.KindPropertySignature {
-			out[name] = member.AsPropertySignatureDeclaration().QuestionToken() == nil
-		} else {
-			out[name] = member.AsMethodSignatureDeclaration().QuestionToken() == nil
-		}
-	}
-	return opaque
 }
 
-func (a *analysis) namedTypeProps(name *ast.Node, out map[string]bool, seen map[*ast.Node]bool) bool {
+func (a *analysis) collectNamedTypeProps(name *ast.Node, target map[string]bool, active map[*ast.Node]int, done map[*ast.Node]bool, stackDepth int, opaque *bool, defaultChildren *bool) int {
 	if name == nil || name.Kind != ast.KindIdentifier {
-		return true
+		*opaque = true
+		return math.MaxInt
 	}
 	symbol := a.ctx.Refs.Resolve(name)
 	if symbol == nil || !utils.IsSymbolDeclaredInFile(symbol, a.ctx.SourceFile) {
-		return true
+		*opaque = true
+		return math.MaxInt
 	}
-	found, opaque := false, false
-	for _, decl := range symbol.Declarations() {
+	found := false
+	minCycle := math.MaxInt
+	decls := symbol.Declarations()
+	for i := len(decls) - 1; i >= 0; i-- {
+		decl := decls[i]
 		if decl.Kind == ast.KindTypeAliasDeclaration || decl.Kind == ast.KindInterfaceDeclaration {
 			found = true
-			opaque = a.typeProps(decl, out, seen) || opaque
+			if childCycle := a.collectTypeProps(decl, target, active, done, stackDepth, opaque, defaultChildren); childCycle < minCycle {
+				minCycle = childCycle
+			}
 		}
 	}
-	return !found || opaque
+	if !found {
+		*opaque = true
+	}
+	return minCycle
 }
 
 func (a *analysis) defaults(c *component, d declaration) {
@@ -475,7 +551,7 @@ var DefaultPropsMatchPropTypesRule = rule.Rule{
 						}
 					}
 					if d.typed {
-						c.openProps = a.typeProps(d.value, c.props, map[*ast.Node]bool{}) || c.openProps
+						c.openProps = a.typeProps(d.value, c.props) || c.openProps
 						continue
 					}
 					if d.name == "propTypes" {

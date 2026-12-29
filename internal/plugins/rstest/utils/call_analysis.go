@@ -75,16 +75,19 @@ type RstestCallAnalysis struct {
 	// callbackBindings memoizes the function a same-file callback binding
 	// denotes. Negative results are cached too: checking whether a binding is
 	// written requires asking the per-file reference index for every use.
-	callbackBindings        map[*ast.Symbol]rstestCallbackInfo
-	callbacks               RstestTestCallbacks
-	callbacksOK             bool
-	ownership               map[*ast.Node][]rstestCallbackRegistration
-	ownershipOK             bool
-	registrationCallbacks   map[*ast.Node]bool
-	registrationCallbacksOK bool
-	hookCallbacks           map[*ast.Node]bool
-	hookCallbacksOK         bool
-	hasTests                bool
+	callbackBindings           map[*ast.Symbol]rstestCallbackInfo
+	callbacks                  RstestTestCallbacks
+	callbacksOK                bool
+	ownership                  map[*ast.Node][]rstestCallbackRegistration
+	ownershipOK                bool
+	registrationCallbacks      map[*ast.Node]bool
+	registrationCallbacksOK    bool
+	hookCallbacks              map[*ast.Node]bool
+	hookCallbacksOK            bool
+	hasTests                   bool
+	indexed                    bool
+	mayContainRstest           bool
+	mayHaveExpectCustomization bool
 }
 
 type rstestCallAnalysisFileCacheKey struct{}
@@ -105,22 +108,20 @@ func GetRstestCallAnalysis(ctx rule.RuleContext) *RstestCallAnalysis {
 }
 
 func newRstestCallAnalysis(ctx rule.RuleContext) *RstestCallAnalysis {
-	analysis := &RstestCallAnalysis{
-		ctx:              ctx,
-		candidates:       cloneRstestCandidateSeeds(),
-		fnCalls:          map[*ast.Node]*ParsedRstestFnCall{},
-		expectCalls:      map[*ast.Node]*ParsedRstestExpectCall{},
-		isExpect:         map[*ast.Node]bool{},
-		expectRoots:      map[*ast.Symbol]rstestExpectRoot{},
-		isAssert:         map[*ast.Node]bool{},
-		assertRoots:      map[*ast.Symbol]rstestExpectRootKind{},
-		reboundSymbols:   map[*ast.Symbol]bool{},
-		functions:        map[string]rstestFunctionEntry{},
-		callbackInfos:    map[*ast.Node]rstestCallbackInfo{},
-		callbackBindings: map[*ast.Symbol]rstestCallbackInfo{},
+	return &RstestCallAnalysis{ctx: ctx}
+}
+
+func (analysis *RstestCallAnalysis) ensureIndexed() {
+	if analysis.indexed {
+		return
 	}
+	analysis.indexed = true
+	if analysis.ctx.SourceFile == nil || !MayContainRstestCall(analysis.ctx) {
+		return
+	}
+	analysis.mayContainRstest = true
+	analysis.candidates = cloneRstestCandidateSeeds()
 	analysis.indexSourceFile()
-	return analysis
 }
 
 // ParseFnCall parses any Rstest registration, reusing a cached result and
@@ -142,6 +143,9 @@ func (analysis *RstestCallAnalysis) parseFnCallCandidate(
 		return parsed
 	}
 	parsed := parseRstestFnCall(node, analysis)
+	if analysis.fnCalls == nil {
+		analysis.fnCalls = map[*ast.Node]*ParsedRstestFnCall{}
+	}
 	analysis.fnCalls[node] = parsed
 	return parsed
 }
@@ -177,6 +181,9 @@ func (analysis *RstestCallAnalysis) callbackInfo(node *ast.Node) rstestCallbackI
 		return info
 	}
 	info := resolveRstestTestCallback(analysis, node.AsCallExpression())
+	if analysis.callbackInfos == nil {
+		analysis.callbackInfos = map[*ast.Node]rstestCallbackInfo{}
+	}
 	analysis.callbackInfos[node] = info
 	return info
 }
@@ -206,6 +213,9 @@ func (analysis *RstestCallAnalysis) IsExpectCall(node *ast.Node) bool {
 		return result
 	}
 	result := isRstestExpectCall(node, analysis)
+	if analysis.isExpect == nil {
+		analysis.isExpect = map[*ast.Node]bool{}
+	}
 	analysis.isExpect[node] = result
 	return result
 }
@@ -225,7 +235,13 @@ func (analysis *RstestCallAnalysis) ParseExpectCall(
 		return parsed
 	}
 	parsed := parseRstestExpectCall(node, analysis)
+	if analysis.expectCalls == nil {
+		analysis.expectCalls = map[*ast.Node]*ParsedRstestExpectCall{}
+	}
 	analysis.expectCalls[node] = parsed
+	if analysis.isExpect == nil {
+		analysis.isExpect = map[*ast.Node]bool{}
+	}
 	analysis.isExpect[node] = parsed != nil
 	return parsed
 }
@@ -236,7 +252,7 @@ func (analysis *RstestCallAnalysis) ParseExpectCall(
 // boundaries.
 func (analysis *RstestCallAnalysis) ParseExpectCallThroughTransparentExpressions(node *ast.Node) *ParsedRstestExpectCall {
 	analysis.Callbacks()
-	if node == nil || node.Kind != ast.KindCallExpression {
+	if !analysis.mayContainRstest || node == nil || node.Kind != ast.KindCallExpression {
 		return nil
 	}
 	root := testFramework.ResolveFirstIdentifierThroughTransparentExpressions(node.AsCallExpression().Expression)
@@ -328,7 +344,20 @@ func (analysis *RstestCallAnalysis) collectExpectCustomization() {
 	if analysis.ctx.SourceFile == nil {
 		return
 	}
-	analysis.callbacksRef()
+	analysis.ensureIndexed()
+	if !analysis.mayContainRstest {
+		// Without any Rstest identifier or specifier, the only way this file
+		// can still reach Rstest's expect is a folded dynamic import such as
+		// `import('@rstest/' + 'core')`.
+		if !internalUtils.SourceFileMayHaveIdentifier(analysis.ctx.SourceFile, "import") {
+			return
+		}
+	} else {
+		callbacks := analysis.callbacksRef()
+		if !analysis.mayHaveExpectCustomization && len(callbacks.ContextParameters) == 0 {
+			return
+		}
+	}
 
 	var visit ast.Visitor
 	visit = func(node *ast.Node) bool {
@@ -947,7 +976,7 @@ func (analysis *RstestCallAnalysis) symbolIsRebound(symbol *ast.Symbol) bool {
 	if symbol == nil {
 		return false
 	}
-	if analysis != nil && analysis.reboundSymbols != nil {
+	if analysis != nil {
 		if rebound, cached := analysis.reboundSymbols[symbol]; cached {
 			return rebound
 		}
@@ -957,7 +986,10 @@ func (analysis *RstestCallAnalysis) symbolIsRebound(symbol *ast.Symbol) bool {
 		ctx = analysis.ctx
 	}
 	rebound := symbolIsRebound(symbol, ctx)
-	if analysis != nil && analysis.reboundSymbols != nil {
+	if analysis != nil {
+		if analysis.reboundSymbols == nil {
+			analysis.reboundSymbols = map[*ast.Symbol]bool{}
+		}
 		analysis.reboundSymbols[symbol] = rebound
 	}
 	return rebound
@@ -1823,6 +1855,7 @@ func (analysis *RstestCallAnalysis) evalPropertyNameKey(propName *ast.Node) (str
 }
 
 func (analysis *RstestCallAnalysis) HasImportMetaRstestWrites() bool {
+	analysis.ensureIndexed()
 	return analysis.hasImportMetaRstestWrites
 }
 
@@ -1834,7 +1867,12 @@ func (analysis *RstestCallAnalysis) Callbacks() RstestTestCallbacks {
 // runs as its callback, including one passed by name.
 func (analysis *RstestCallAnalysis) HookCallbacks() map[*ast.Node]bool {
 	if !analysis.hookCallbacksOK {
-		analysis.hookCallbacks = collectRstestHookCallbacks(analysis)
+		analysis.ensureIndexed()
+		if analysis.mayContainRstest {
+			analysis.hookCallbacks = collectRstestHookCallbacks(analysis)
+		} else {
+			analysis.hookCallbacks = map[*ast.Node]bool{}
+		}
 		analysis.hookCallbacksOK = true
 	}
 	return analysis.hookCallbacks
@@ -1842,6 +1880,7 @@ func (analysis *RstestCallAnalysis) HookCallbacks() map[*ast.Node]bool {
 
 func (analysis *RstestCallAnalysis) callbacksRef() *RstestTestCallbacks {
 	if !analysis.callbacksOK {
+		analysis.ensureIndexed()
 		if analysis.hasTests {
 			analysis.callbacks = collectRstestTestCallbacks(analysis)
 		} else {
@@ -1854,7 +1893,12 @@ func (analysis *RstestCallAnalysis) callbacksRef() *RstestTestCallbacks {
 
 func (analysis *RstestCallAnalysis) callbackOwnership() map[*ast.Node][]rstestCallbackRegistration {
 	if !analysis.ownershipOK {
-		analysis.ownership = collectRstestCallbackOwnership(analysis)
+		analysis.ensureIndexed()
+		if analysis.mayContainRstest {
+			analysis.ownership = collectRstestCallbackOwnership(analysis)
+		} else {
+			analysis.ownership = map[*ast.Node][]rstestCallbackRegistration{}
+		}
 		analysis.ownershipOK = true
 	}
 	return analysis.ownership
@@ -1882,6 +1926,10 @@ func (analysis *RstestCallAnalysis) isFnCallCandidate(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return false
 	}
+	analysis.ensureIndexed()
+	if !analysis.mayContainRstest {
+		return false
+	}
 	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
@@ -1892,6 +1940,10 @@ func (analysis *RstestCallAnalysis) isFnCallCandidate(node *ast.Node) bool {
 // registration at node.
 func (analysis *RstestCallAnalysis) isTestCandidate(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindCallExpression {
+		return false
+	}
+	analysis.ensureIndexed()
+	if !analysis.mayContainRstest {
 		return false
 	}
 	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
@@ -1906,6 +1958,10 @@ func (analysis *RstestCallAnalysis) isExpectCandidate(node *ast.Node) bool {
 	if node == nil || node.Kind != ast.KindCallExpression {
 		return false
 	}
+	analysis.ensureIndexed()
+	if !analysis.mayContainRstest {
+		return false
+	}
 	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
@@ -1914,6 +1970,9 @@ func (analysis *RstestCallAnalysis) isExpectCandidate(node *ast.Node) bool {
 
 func (analysis *RstestCallAnalysis) addExpectRootName(name string) {
 	if name != "" {
+		if analysis.candidates == nil {
+			analysis.candidates = cloneRstestCandidateSeeds()
+		}
 		analysis.candidates[name] |= rstestCandidateExpect
 	}
 }
@@ -1967,6 +2026,25 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 		}
 		if node.Kind == ast.KindIdentifier {
 			name := node.AsIdentifier().Text
+			if !analysis.mayHaveExpectCustomization {
+				switch name {
+				case "globalThis", "window", "global", "self":
+					if scope.IsReferenceIdentifier(node) || (node.Parent != nil && node.Parent.Kind == ast.KindExportSpecifier) {
+						analysis.mayHaveExpectCustomization = true
+					}
+				case "expect":
+					if scope.IsReferenceIdentifier(node) {
+						outer := internalUtils.OutermostTransparentExpression(node)
+						if outer == nil || outer.Parent == nil ||
+							outer.Parent.Kind != ast.KindCallExpression ||
+							outer.Parent.AsCallExpression().Expression != outer {
+							analysis.mayHaveExpectCustomization = true
+						}
+					} else if node.Parent != nil && node.Parent.Kind == ast.KindExportSpecifier {
+						analysis.mayHaveExpectCustomization = true
+					}
+				}
+			}
 			var written *bool
 			switch name {
 			case "expect":
@@ -1997,23 +2075,32 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 			analysis.recordFunction(node)
 		case ast.KindCallExpression:
 			analysis.calls = append(analysis.calls, node)
-		case ast.KindMetaProperty:
-			if !analysis.hasImportMetaRstestWrites && isImportMeta(node) {
-				reference := node
-				for reference.Parent != nil && internalUtils.SkipAssertionsAndParens(reference.Parent) == node {
-					reference = reference.Parent
+			if !analysis.mayHaveExpectCustomization {
+				callee := node.AsCallExpression().Expression
+				if (callee != nil && callee.Kind == ast.KindImportKeyword) || isRstestRequireCall(node) {
+					analysis.mayHaveExpectCustomization = true
 				}
-				access := reference.Parent
-				if access != nil && ast.IsAccessExpression(access) && access.Expression() == reference {
-					name, known := internalUtils.AccessExpressionStaticName(access)
-					if !known || name == "rstest" {
-						reference = access
-						for reference.Parent != nil && (internalUtils.SkipAssertionsAndParens(reference.Parent) == internalUtils.SkipAssertionsAndParens(reference) ||
-							(ast.IsAccessExpression(reference.Parent) && reference.Parent.Expression() == reference)) {
-							reference = reference.Parent
+			}
+		case ast.KindMetaProperty:
+			if isImportMeta(node) {
+				analysis.mayHaveExpectCustomization = true
+				if !analysis.hasImportMetaRstestWrites {
+					reference := node
+					for reference.Parent != nil && internalUtils.SkipAssertionsAndParens(reference.Parent) == node {
+						reference = reference.Parent
+					}
+					access := reference.Parent
+					if access != nil && ast.IsAccessExpression(access) && access.Expression() == reference {
+						name, known := internalUtils.AccessExpressionStaticName(access)
+						if !known || name == "rstest" {
+							reference = access
+							for reference.Parent != nil && (internalUtils.SkipAssertionsAndParens(reference.Parent) == internalUtils.SkipAssertionsAndParens(reference) ||
+								(ast.IsAccessExpression(reference.Parent) && reference.Parent.Expression() == reference)) {
+								reference = reference.Parent
+							}
+							analysis.hasImportMetaRstestWrites = internalUtils.IsWriteReference(reference) ||
+								(reference.Parent != nil && reference.Parent.Kind == ast.KindDeleteExpression)
 						}
-						analysis.hasImportMetaRstestWrites = internalUtils.IsWriteReference(reference) ||
-							(reference.Parent != nil && reference.Parent.Kind == ast.KindDeleteExpression)
 					}
 				}
 			}
@@ -2023,14 +2110,36 @@ func (analysis *RstestCallAnalysis) indexSourceFile() {
 	}
 	visit(analysis.ctx.SourceFile.AsNode())
 
-	for changed := true; changed; {
-		changed = false
+	// Propagate candidate bitmasks across const-alias chains in O(A) time
+	// using a work queue over reverse alias edges. Because rstestCandidateKind
+	// has only 4 bits, each edge is traversed at most 4 times even on cycles.
+	if len(aliases) > 0 {
+		dependents := make(map[string][]string, len(aliases))
+		queue := make([]string, 0, len(aliases))
+		inQueue := make(map[string]bool, len(aliases))
 		for _, alias := range aliases {
-			kind := analysis.candidates[alias.localName] |
-				analysis.candidates[alias.rootName]
-			if kind != analysis.candidates[alias.localName] {
-				analysis.candidates[alias.localName] = kind
-				changed = true
+			if alias.localName == alias.rootName {
+				continue
+			}
+			dependents[alias.rootName] = append(dependents[alias.rootName], alias.localName)
+			if analysis.candidates[alias.rootName] != 0 && !inQueue[alias.rootName] {
+				inQueue[alias.rootName] = true
+				queue = append(queue, alias.rootName)
+			}
+		}
+		for head := 0; head < len(queue); head++ {
+			rootName := queue[head]
+			inQueue[rootName] = false
+			rootKind := analysis.candidates[rootName]
+			for _, localName := range dependents[rootName] {
+				nextKind := analysis.candidates[localName] | rootKind
+				if nextKind != analysis.candidates[localName] {
+					analysis.candidates[localName] = nextKind
+					if !inQueue[localName] && len(dependents[localName]) > 0 {
+						inQueue[localName] = true
+						queue = append(queue, localName)
+					}
+				}
 			}
 		}
 	}
@@ -2061,6 +2170,7 @@ func (analysis *RstestCallAnalysis) collectImportCandidates(
 		namespace := clause.NamedBindings.AsNamespaceImport()
 		if namespace != nil && namespace.Name() != nil {
 			analysis.candidates[namespace.Name().Text()] |= rstestCandidateAll
+			analysis.mayHaveExpectCustomization = true
 		}
 	case ast.KindNamedImports:
 		named := clause.NamedBindings.AsNamedImports()
@@ -2072,12 +2182,16 @@ func (analysis *RstestCallAnalysis) collectImportCandidates(
 			if specifier == nil || specifier.IsTypeOnly || specifier.Name() == nil {
 				continue
 			}
-			importedName := specifier.Name().Text()
+			localName := specifier.Name().Text()
+			importedName := localName
 			if specifier.PropertyName != nil {
 				importedName = specifier.PropertyName.Text()
 			}
-			analysis.candidates[specifier.Name().Text()] |=
+			analysis.candidates[localName] |=
 				rstestImportedCandidateKind(importedName)
+			if importedName == "expect" && localName != "expect" {
+				analysis.mayHaveExpectCustomization = true
+			}
 		}
 	}
 }
@@ -2092,6 +2206,7 @@ func (analysis *RstestCallAnalysis) collectImportEqualsCandidates(node *ast.Node
 	}
 	if testFramework.IsImportEqualsOfModules(node, RstestAllImportModules) {
 		analysis.candidates[declaration.Name().Text()] |= rstestCandidateAll
+		analysis.mayHaveExpectCustomization = true
 	}
 }
 
@@ -2198,6 +2313,9 @@ func (analysis *RstestCallAnalysis) recordFunction(node *ast.Node) {
 	}
 	if function == nil {
 		return
+	}
+	if analysis.functions == nil {
+		analysis.functions = map[string]rstestFunctionEntry{}
 	}
 	entry, seen := analysis.functions[name]
 	if !seen {

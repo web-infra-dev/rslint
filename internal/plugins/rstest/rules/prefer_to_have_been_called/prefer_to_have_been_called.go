@@ -9,7 +9,8 @@ import (
 )
 
 var PreferToHaveBeenCalledRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-to-have-been-called",
+	Name:   "rstest/prefer-to-have-been-called",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) func(*ast.Node) []shared.Assertion {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return func(node *ast.Node) []shared.Assertion {

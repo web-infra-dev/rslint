@@ -264,6 +264,9 @@ var ValidExpectRule = rule.Rule{
 	Name:   "jest/valid-expect",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.MayContainJestExpect(ctx) {
+			return nil
+		}
 		opts := resolveOptions(ctx, options)
 		analysis := utils.GetJestCallAnalysis(ctx)
 		var asyncResolver *sharedValidExpect.AsyncAssertionResolver

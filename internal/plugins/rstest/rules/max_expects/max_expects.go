@@ -27,7 +27,8 @@ func isCountedExpectCall(parsed *rstestUtils.ParsedRstestExpectCall) bool {
 }
 
 var MaxExpectsRule = shared.NewRule(shared.Config{
-	Name: "rstest/max-expects",
+	Name:   "rstest/max-expects",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

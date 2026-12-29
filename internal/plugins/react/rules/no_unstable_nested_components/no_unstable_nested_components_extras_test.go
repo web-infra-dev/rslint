@@ -249,7 +249,7 @@ func TestNoUnstableNestedComponentsOptionCache(t *testing.T) {
 	ctx2 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
 	first := getOptions(ctx1, opts)
 	second := getOptions(ctx2, opts)
-	if first.propNamePattern == nil || first.propNamePattern != second.propNamePattern {
+	if !first.propNamePattern.Cached() || first.propNamePattern != second.propNamePattern {
 		t.Fatal("expected CachedByOptions to reuse compiled propNamePattern matcher")
 	}
 }

@@ -101,6 +101,7 @@ type Config struct {
 	CoveringHooks []string
 	// DisallowHasAssertions enables the disallowHasAssertions option.
 	DisallowHasAssertions bool
+	MayRun                func(ctx rule.RuleContext) bool
 	Prepare               func(ctx rule.RuleContext) Runtime
 }
 
@@ -199,6 +200,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(config.Schema),
 		Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			opts := parseOptions(rawOptions, config)
 			runtime := config.Prepare(ctx)
 

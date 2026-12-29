@@ -8,7 +8,8 @@ import (
 )
 
 var NoConditionalInTestRule = shared.NewRule(shared.Config{
-	Name: "jest/no-conditional-in-test",
+	Name:   "jest/no-conditional-in-test",
+	MayRun: jestUtils.MayContainJestTest,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

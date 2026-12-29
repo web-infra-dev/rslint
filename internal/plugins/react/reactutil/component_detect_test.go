@@ -1,6 +1,7 @@
 package reactutil
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -281,5 +282,63 @@ func TestFunctionReturnsOnlyNullStatementSubtrees(t *testing.T) {
 				t.Fatalf("functionReturnsOnlyNull(%q) = %v, want %v", tc.code, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestReactGenericArgumentNilSourceFileAndCachedImports(t *testing.T) {
+	t.Parallel()
+
+	// Detached nodes (nil Parent / nil SourceFile) must not panic.
+	detachedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/detached.tsx",
+		PathKey:  "/detached.tsx",
+	}, `type T = React.FC<{ a: string }>;`, core.ScriptKindTSX)
+	var typeRef *ast.Node
+	utils.VisitDescendants(detachedSF.AsNode(), func(node *ast.Node) bool {
+		if typeRef == nil && node.Kind == ast.KindTypeReference {
+			typeRef = node
+			return false
+		}
+		return true
+	})
+	if typeRef == nil {
+		t.Fatal("TypeReference not found")
+	}
+	typeName := typeRef.AsTypeReferenceNode().TypeName
+	typeArgs := typeRef.AsTypeReferenceNode().TypeArguments
+	typeName.Parent = nil
+	if got := ReactGenericArgument(typeName, typeArgs, func(*ast.Node) *ast.Symbol { return nil }); got != nil {
+		t.Fatalf("ReactGenericArgument on detached node = %v, want nil", got)
+	}
+	if got := ReactGenericArgumentWithAmbient(typeName, typeArgs, func(*ast.Node) *ast.Symbol { return nil }); got != typeArgs.Nodes[0] {
+		t.Fatalf("ReactGenericArgumentWithAmbient on detached ambient React.FC = %v, want first type arg", got)
+	}
+
+	// Large statement list with cached React imports resolves repeatedly without rescanning all statements.
+	var sb strings.Builder
+	sb.WriteString("import React, { FC as MyFC } from 'react';\n")
+	for range 500 {
+		sb.WriteString("const x = 1;\n")
+	}
+	sb.WriteString("type A = React.FC<{ a: string }>;\ntype B = MyFC<{ b: number }>;\n")
+	largeSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/large.tsx",
+		PathKey:  "/large.tsx",
+	}, sb.String(), core.ScriptKindTSX)
+	var refs []*ast.Node
+	utils.VisitDescendants(largeSF.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindTypeReference {
+			refs = append(refs, node)
+		}
+		return true
+	})
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 type references, got %d", len(refs))
+	}
+	for i, ref := range refs {
+		tr := ref.AsTypeReferenceNode()
+		if got := ReactGenericArgument(tr.TypeName, tr.TypeArguments, func(*ast.Node) *ast.Symbol { return nil }); got != tr.TypeArguments.Nodes[0] {
+			t.Fatalf("ref[%d]: ReactGenericArgument = %v, want first type arg", i, got)
+		}
 	}
 }

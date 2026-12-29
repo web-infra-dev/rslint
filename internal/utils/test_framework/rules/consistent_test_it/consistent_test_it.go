@@ -15,6 +15,7 @@ var schemaJSON []byte
 // Config configures a consistent-test-it rule for one test framework.
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 }
 
@@ -56,6 +57,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			outside, inside := ParseOptions(options)
 			runtime := config.Prepare(ctx)
 			depth := 0

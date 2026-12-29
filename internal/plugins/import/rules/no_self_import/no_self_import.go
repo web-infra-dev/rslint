@@ -15,8 +15,9 @@ var NoSelfImportRule = rule.Rule{
 		return utils.VisitModules(func(source modules.Source) {
 			isImportingSelf(ctx, source)
 		}, utils.VisitModulesOptions{
-			Commonjs: true,
-			ESModule: true,
+			Commonjs:   true,
+			ESModule:   true,
+			SourceFile: ctx.SourceFile,
 		})
 	},
 }

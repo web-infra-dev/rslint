@@ -19,7 +19,8 @@ func isCountedExpectCall(jestFnCall *utils.ParsedJestFnCall) bool {
 }
 
 var MaxExpectsRule = shared.NewRule(shared.Config{
-	Name: "jest/max-expects",
+	Name:   "jest/max-expects",
+	MayRun: utils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -1,7 +1,11 @@
 package consistent_date_clone
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -47,10 +51,14 @@ var ConsistentDateCloneRule = rule.Rule{
 		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
+		type pendingClone struct {
+			node        *ast.Node
+			reportRange core.TextRange
+			getTimeCall unicornutil.DotMethodCall
+		}
+		var pending []pendingClone
 		return rule.RuleListeners{
-			// Exit order reports a nested clone before its enclosing clone, matching
-			// the source-ordered diagnostics exposed by ESLint.
-			rule.ListenerOnExit(ast.KindNewExpression): func(node *ast.Node) {
+			ast.KindNewExpression: func(node *ast.Node) {
 				if !isSingleArgumentDateConstruction(node) {
 					return
 				}
@@ -66,9 +74,29 @@ var ConsistentDateCloneRule = rule.Rule{
 
 				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, getTimeCall.Property).
 					WithEnd(getTimeCall.Call.End())
-				ruleCtx.ReportRangeWithDeferredFixes(reportRange, unnecessaryGetTimeMessage, func() []rule.RuleFix {
-					return unicornutil.RemoveMethodCallFixes(getTimeCall)
-				})
+				pending = append(pending, pendingClone{node: node, reportRange: reportRange, getTimeCall: getTimeCall})
+			},
+			// Emit in post-order so a nested clone reports before its enclosing
+			// clone, matching ESLint's source-ordered diagnostics without
+			// enabling exit dispatch on every AST node.
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				if len(pending) > 1 {
+					slices.SortFunc(pending, func(a, b pendingClone) int {
+						if d := cmp.Compare(a.node.End(), b.node.End()); d != 0 {
+							return d
+						}
+						return cmp.Compare(b.node.Pos(), a.node.Pos())
+					})
+				}
+				for _, item := range pending {
+					getTimeCall := item.getTimeCall
+					ruleCtx.ReportRangeWithDeferredFixes(item.reportRange, unnecessaryGetTimeMessage, func() []rule.RuleFix {
+						return unicornutil.RemoveMethodCallFixes(getTimeCall)
+					})
+				}
 			},
 		}
 	},

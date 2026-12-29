@@ -301,7 +301,10 @@ func hasCommentOutside(source *ast.SourceFile, comments []*ast.CommentRange, spa
 }
 
 var PreferSpyOnRule = sharedPreferSpyOn.NewRule(sharedPreferSpyOn.Config{
-	Name:                 "rstest/prefer-spy-on",
+	Name: "rstest/prefer-spy-on",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return rstestUtils.MayContainRstestUtilities(ctx) && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fn")
+	},
 	Message:              buildUseRsSpyOnMessage(),
 	PlainAssignmentOnly:  true,
 	UnwrapTypeAssertions: true,

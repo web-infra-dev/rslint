@@ -70,6 +70,15 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if !utils.SourceFileMayHaveAnyIdentifier(
+				ctx.SourceFile,
+				implementationMethod,
+				implementationMethod+"Once",
+				returnValueMethod,
+				returnValueMethod+"Once",
+			) {
+				return nil
+			}
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					arguments := node.Arguments()

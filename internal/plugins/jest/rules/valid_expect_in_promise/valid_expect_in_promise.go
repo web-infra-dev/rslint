@@ -11,7 +11,10 @@ import (
 )
 
 var ValidExpectInPromiseRule = shared.NewRule(shared.Config{
-	Name:               "jest/valid-expect-in-promise",
+	Name: "jest/valid-expect-in-promise",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return jestUtils.MayContainJestTest(ctx) && jestUtils.MayContainJestExpect(ctx)
+	},
 	MessageDescription: "This promise should either be returned or awaited to ensure the expects in its chain are called",
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)

@@ -154,6 +154,7 @@ func isUnshadowedSpecialIdentifier(ctx rule.RuleContext, node *ast.Node, _ strin
 
 var PreferToBeRule = shared.NewRule(shared.Config{
 	Name:    "rstest/prefer-to-be",
+	MayRun:  rstestUtils.MayContainRstestExpect,
 	Message: message,
 	// NOTE: Unlike @vitest/eslint-plugin, locally shadowed `undefined` and
 	// `NaN` are values chosen by the author, not the built-ins named by the

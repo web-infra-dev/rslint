@@ -10,6 +10,7 @@ import (
 
 var PreferSnapshotHintRule = shared.NewRule(shared.Config{
 	Name:                   "rstest/prefer-snapshot-hint",
+	MayRun:                 utils.MayContainRstestExpect,
 	AllowInterpolatedHints: true,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetRstestCallAnalysis(ctx)

@@ -8,9 +8,83 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+type booleanTypeAliasCacheKey struct{}
+type booleanCallableDeclCacheKey struct{}
+
+type builtinReceiverGroup uint8
+
+const (
+	builtinGroupRegExp builtinReceiverGroup = iota + 1
+	builtinGroupHasMap
+	builtinGroupSet
+	builtinGroupWeakSet
+	builtinGroupDelete
+)
+
+var (
+	builtinNamesRegExp  = []string{"RegExp"}
+	builtinNamesHasMap  = []string{"Map", "ReadonlyMap", "WeakMap", "URLSearchParams", "Headers", "FormData"}
+	builtinNamesSet     = []string{"Set", "ReadonlySet"}
+	builtinNamesWeakSet = []string{"WeakSet"}
+	builtinNamesDelete  = []string{"Map", "Set", "WeakMap", "WeakSet"}
+)
+
+func builtinGroupNames(group builtinReceiverGroup) []string {
+	switch group {
+	case builtinGroupRegExp:
+		return builtinNamesRegExp
+	case builtinGroupHasMap:
+		return builtinNamesHasMap
+	case builtinGroupSet:
+		return builtinNamesSet
+	case builtinGroupWeakSet:
+		return builtinNamesWeakSet
+	case builtinGroupDelete:
+		return builtinNamesDelete
+	default:
+		return nil
+	}
+}
+
+type builtinDeclCacheKey struct {
+	decl  *ast.Node
+	group builtinReceiverGroup
+}
+
+type builtinAnnotationCacheKey struct{}
+type builtinReceiverCacheKey struct{}
+
+func booleanTypeAliasCache(ctx rule.RuleContext) map[*ast.Node]bool {
+	return rule.CachedByFile(ctx, booleanTypeAliasCacheKey{}, func() map[*ast.Node]bool {
+		return make(map[*ast.Node]bool)
+	})
+}
+
+func booleanCallableDeclCache(ctx rule.RuleContext) map[*ast.Node]bool {
+	return rule.CachedByFile(ctx, booleanCallableDeclCacheKey{}, func() map[*ast.Node]bool {
+		return make(map[*ast.Node]bool)
+	})
+}
+
+func builtinAnnotationCache(ctx rule.RuleContext) map[builtinDeclCacheKey]bool {
+	return rule.CachedByFile(ctx, builtinAnnotationCacheKey{}, func() map[builtinDeclCacheKey]bool {
+		return make(map[builtinDeclCacheKey]bool)
+	})
+}
+
+func builtinReceiverCache(ctx rule.RuleContext) map[builtinDeclCacheKey]bool {
+	return rule.CachedByFile(ctx, builtinReceiverCacheKey{}, func() map[builtinDeclCacheKey]bool {
+		return make(map[builtinDeclCacheKey]bool)
+	})
+}
+
 // These are source-level proofs used even when no TypeScript project is enabled.
 // Reference resolution and JSDoc parsing remain with RefStore and unicornutil.
 func booleanAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool) bool {
+	return booleanAnnotationMemo(ctx, node, visiting, nil)
+}
+
+func booleanAnnotationMemo(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, cache map[*ast.Node]bool) bool {
 	if node == nil || visiting[node] {
 		return false
 	}
@@ -24,10 +98,10 @@ func booleanAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.N
 	case ast.KindTypePredicate:
 		return node.AsTypePredicateNode().AssertsModifier == nil
 	case ast.KindParenthesizedType, ast.KindJSDocNonNullableType:
-		return booleanAnnotation(ctx, node.Type(), visiting)
+		return booleanAnnotationMemo(ctx, node.Type(), visiting, cache)
 	case ast.KindUnionType:
 		for _, part := range node.AsUnionTypeNode().Types.Nodes {
-			if !booleanAnnotation(ctx, part, visiting) {
+			if !booleanAnnotationMemo(ctx, part, visiting, cache) {
 				return false
 			}
 		}
@@ -58,7 +132,7 @@ func booleanAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.N
 					continue
 				}
 			}
-			if !booleanAnnotation(ctx, part, visiting) {
+			if !booleanAnnotationMemo(ctx, part, visiting, cache) {
 				return false
 			}
 			found = true
@@ -66,13 +140,30 @@ func booleanAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.N
 		return found
 	case ast.KindTypeReference:
 		if declaration := typeReferenceDeclaration(ctx, node); declaration != nil && declaration.Kind == ast.KindTypeAliasDeclaration {
-			return booleanAnnotation(ctx, declaration.Type(), visiting)
+			if cache == nil {
+				cache = booleanTypeAliasCache(ctx)
+			}
+			if result, ok := cache[declaration]; ok {
+				return result
+			}
+			if visiting[declaration] {
+				return false
+			}
+			visiting[declaration] = true
+			result := booleanAnnotationMemo(ctx, declaration.Type(), visiting, cache)
+			delete(visiting, declaration)
+			cache[declaration] = result
+			return result
 		}
 	}
 	return false
 }
 
 func booleanCallableAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool) bool {
+	return booleanCallableAnnotationMemo(ctx, node, visiting, nil, nil)
+}
+
+func booleanCallableAnnotationMemo(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, callableCache, typeCache map[*ast.Node]bool) bool {
 	if node == nil || visiting[node] {
 		return false
 	}
@@ -80,23 +171,38 @@ func booleanCallableAnnotation(ctx rule.RuleContext, node *ast.Node, visiting ma
 	defer delete(visiting, node)
 	switch node.Kind {
 	case ast.KindParenthesizedType, ast.KindJSDocNonNullableType:
-		return booleanCallableAnnotation(ctx, node.Type(), visiting)
+		return booleanCallableAnnotationMemo(ctx, node.Type(), visiting, callableCache, typeCache)
 	case ast.KindFunctionType:
-		return booleanAnnotation(ctx, node.Type(), visiting)
+		return booleanAnnotationMemo(ctx, node.Type(), visiting, typeCache)
 	case ast.KindUnionType:
 		for _, part := range node.AsUnionTypeNode().Types.Nodes {
-			if !booleanCallableAnnotation(ctx, part, visiting) {
+			if !booleanCallableAnnotationMemo(ctx, part, visiting, callableCache, typeCache) {
 				return false
 			}
 		}
 		return true
 	case ast.KindTypeReference:
 		if declaration := typeReferenceDeclaration(ctx, node); declaration != nil {
-			if declaration.Kind == ast.KindTypeAliasDeclaration {
-				return booleanCallableAnnotation(ctx, declaration.Type(), visiting)
-			}
-			if declaration.Kind == ast.KindInterfaceDeclaration {
-				return booleanCallableAnnotation(ctx, declaration, visiting)
+			if declaration.Kind == ast.KindTypeAliasDeclaration || declaration.Kind == ast.KindInterfaceDeclaration {
+				if callableCache == nil {
+					callableCache = booleanCallableDeclCache(ctx)
+				}
+				if result, ok := callableCache[declaration]; ok {
+					return result
+				}
+				if visiting[declaration] {
+					return false
+				}
+				var result bool
+				if declaration.Kind == ast.KindTypeAliasDeclaration {
+					visiting[declaration] = true
+					result = booleanCallableAnnotationMemo(ctx, declaration.Type(), visiting, callableCache, typeCache)
+					delete(visiting, declaration)
+				} else {
+					result = booleanCallableAnnotationMemo(ctx, declaration, visiting, callableCache, typeCache)
+				}
+				callableCache[declaration] = result
+				return result
 			}
 		}
 	case ast.KindTypeLiteral, ast.KindInterfaceDeclaration:
@@ -104,7 +210,7 @@ func booleanCallableAnnotation(ctx rule.RuleContext, node *ast.Node, visiting ma
 		for _, member := range node.Members() {
 			if member.Kind == ast.KindCallSignature {
 				found = true
-				if !booleanAnnotation(ctx, member.Type(), visiting) {
+				if !booleanAnnotationMemo(ctx, member.Type(), visiting, typeCache) {
 					return false
 				}
 			}
@@ -129,6 +235,9 @@ func typeReferenceDeclaration(ctx rule.RuleContext, node *ast.Node) *ast.Node {
 type callableWritesCacheKey struct{}
 
 func callableHasWrites(ctx rule.RuleContext, symbol *ast.Symbol) bool {
+	if ctx.Refs == nil || symbol == nil {
+		return false
+	}
 	writes := rule.CachedByFile(ctx, callableWritesCacheKey{}, func() map[*ast.Symbol]bool {
 		return make(map[*ast.Symbol]bool)
 	})
@@ -227,13 +336,13 @@ func (a *BooleanAnalyzer) booleanCall(node *ast.Node, visiting map[*ast.Node]boo
 		case "test":
 			return regexpReceiver(ctx, receiver, visiting)
 		case "has":
-			return builtinReceiver(ctx, receiver, visiting, "Map", "ReadonlyMap", "WeakMap", "URLSearchParams", "Headers", "FormData") ||
-				builtinReceiver(ctx, receiver, visiting, "Set", "ReadonlySet") ||
-				builtinReceiver(ctx, receiver, visiting, "WeakSet")
+			return builtinReceiver(ctx, receiver, visiting, builtinGroupHasMap) ||
+				builtinReceiver(ctx, receiver, visiting, builtinGroupSet) ||
+				builtinReceiver(ctx, receiver, visiting, builtinGroupWeakSet)
 		case "delete":
-			return builtinReceiver(ctx, receiver, visiting, "Map", "Set", "WeakMap", "WeakSet")
+			return builtinReceiver(ctx, receiver, visiting, builtinGroupDelete)
 		case "isDisjointFrom", "isSubsetOf", "isSupersetOf":
-			return builtinReceiver(ctx, receiver, visiting, "Set", "ReadonlySet")
+			return builtinReceiver(ctx, receiver, visiting, builtinGroupSet)
 		}
 		return false
 	}
@@ -336,7 +445,7 @@ func (a *BooleanAnalyzer) isGlobal(node *ast.Node) bool {
 }
 
 func regexpReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool) bool {
-	return builtinReceiver(ctx, node, visiting, "RegExp")
+	return builtinReceiver(ctx, node, visiting, builtinGroupRegExp)
 }
 
 func stableFunctionDeclaration(ctx rule.RuleContext, declaration *ast.Node) bool {
@@ -360,15 +469,20 @@ func sourceFunction(ctx rule.RuleContext, declaration *ast.Node) *ast.Node {
 	return nil
 }
 
-func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, names ...string) bool {
+func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, group builtinReceiverGroup) bool {
+	return builtinReceiverMemo(ctx, node, visiting, group, nil, nil)
+}
+
+func builtinReceiverMemo(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, group builtinReceiverGroup, recvCache, annCache map[builtinDeclCacheKey]bool) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil || visiting[node] {
 		return false
 	}
 	visiting[node] = true
 	defer delete(visiting, node)
+	names := builtinGroupNames(group)
 	if node.Kind == ast.KindRegularExpressionLiteral {
-		return slices.Contains(names, "RegExp")
+		return group == builtinGroupRegExp
 	}
 	if node.Kind == ast.KindNewExpression {
 		callee := utils.ESTreeRuntimeExpression(node.Expression())
@@ -378,14 +492,30 @@ func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Nod
 	if ast.IsIdentifier(node) && ctx.Refs != nil {
 		if symbol := ctx.Refs.ResolveInFile(node); symbol != nil && len(symbol.Declarations()) == 1 {
 			declaration := symbol.Declarations()[0]
-			var optional bool
-			annotation, optional = booleanValueAnnotation(ctx, declaration)
-			if optional {
+			if recvCache == nil {
+				recvCache = builtinReceiverCache(ctx)
+			}
+			key := builtinDeclCacheKey{decl: declaration, group: group}
+			if result, ok := recvCache[key]; ok {
+				return result
+			}
+			if visiting[declaration] {
 				return false
 			}
-			if annotation == nil && declaration.Kind == ast.KindVariableDeclaration && ast.IsVarConst(declaration.Parent) {
-				return builtinReceiver(ctx, declaration.Initializer(), visiting, names...)
+			visiting[declaration] = true
+			var result bool
+			var optional bool
+			annotation, optional = booleanValueAnnotation(ctx, declaration)
+			if !optional {
+				if annotation == nil && declaration.Kind == ast.KindVariableDeclaration && ast.IsVarConst(declaration.Parent) {
+					result = builtinReceiverMemo(ctx, declaration.Initializer(), visiting, group, recvCache, annCache)
+				} else {
+					result = builtinAnnotationMemo(ctx, annotation, visiting, group, names, annCache)
+				}
 			}
+			delete(visiting, declaration)
+			recvCache[key] = result
+			return result
 		}
 	} else if node.Kind == ast.KindCallExpression && !ast.IsOptionalChain(node) && ctx.Refs != nil {
 		callee := utils.ESTreeCallCallee(node.Expression())
@@ -398,10 +528,10 @@ func builtinReceiver(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Nod
 			}
 		}
 	}
-	return builtinAnnotation(ctx, annotation, visiting, names)
+	return builtinAnnotationMemo(ctx, annotation, visiting, group, names, annCache)
 }
 
-func builtinAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, names []string) bool {
+func builtinAnnotationMemo(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.Node]bool, group builtinReceiverGroup, names []string, cache map[builtinDeclCacheKey]bool) bool {
 	if node == nil || visiting[node] {
 		return false
 	}
@@ -409,17 +539,34 @@ func builtinAnnotation(ctx rule.RuleContext, node *ast.Node, visiting map[*ast.N
 	defer delete(visiting, node)
 	switch node.Kind {
 	case ast.KindParenthesizedType, ast.KindJSDocNonNullableType:
-		return builtinAnnotation(ctx, node.Type(), visiting, names)
+		return builtinAnnotationMemo(ctx, node.Type(), visiting, group, names, cache)
 	case ast.KindUnionType:
 		for _, part := range node.AsUnionTypeNode().Types.Nodes {
-			if !builtinAnnotation(ctx, part, visiting, names) {
+			if !builtinAnnotationMemo(ctx, part, visiting, group, names, cache) {
 				return false
 			}
 		}
 		return true
 	case ast.KindTypeReference:
 		if declaration := typeReferenceDeclaration(ctx, node); declaration != nil {
-			return declaration.Kind == ast.KindTypeAliasDeclaration && builtinAnnotation(ctx, declaration.Type(), visiting, names)
+			if declaration.Kind != ast.KindTypeAliasDeclaration {
+				return false
+			}
+			if cache == nil {
+				cache = builtinAnnotationCache(ctx)
+			}
+			key := builtinDeclCacheKey{decl: declaration, group: group}
+			if result, ok := cache[key]; ok {
+				return result
+			}
+			if visiting[declaration] {
+				return false
+			}
+			visiting[declaration] = true
+			result := builtinAnnotationMemo(ctx, declaration.Type(), visiting, group, names, cache)
+			delete(visiting, declaration)
+			cache[key] = result
+			return result
 		}
 		name := node.AsTypeReferenceNode().TypeName
 		return ast.IsIdentifier(name) && slices.Contains(names, name.Text())

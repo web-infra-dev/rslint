@@ -8,7 +8,8 @@ import (
 )
 
 var MaxNestedDescribeRule = shared.NewRule(shared.Config{
-	Name: "jest/max-nested-describe",
+	Name:   "jest/max-nested-describe",
+	MayRun: jestUtils.MayContainJestDescribe,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -8,7 +8,8 @@ import (
 )
 
 var RequireToThrowMessageRule = shared.NewRule(shared.Config{
-	Name: "rstest/require-to-throw-message",
+	Name:   "rstest/require-to-throw-message",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

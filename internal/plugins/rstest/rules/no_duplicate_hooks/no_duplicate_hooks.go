@@ -8,7 +8,8 @@ import (
 )
 
 var NoDuplicateHooksRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-duplicate-hooks",
+	Name:   "rstest/no-duplicate-hooks",
+	MayRun: rstestUtils.MayContainRstestHook,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -117,6 +117,7 @@ func hasParenthesizedOptionalChainBoundary(entries []jestUtils.ParsedJestFnMembe
 
 var PreferToBeRule = shared.NewRule(shared.Config{
 	Name:                   "jest/prefer-to-be",
+	MayRun:                 jestUtils.MayContainJestExpect,
 	AllowFractionalNumbers: true,
 	Message:                message,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {

@@ -1,6 +1,9 @@
 package unicornutil
 
 import (
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1575,6 +1578,177 @@ func TestHasGlobalObjectPropertyWriteCachesNegativeScan(t *testing.T) {
 		t.Cleanup(func() {
 			if ran != 1 {
 				t.Fatalf("expected 1 call expression, saw %d", ran)
+			}
+		})
+	})
+}
+
+func TestUnicornUtilNilRefsSafety(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/nil-refs.ts",
+		PathKey:  "/nil-refs.ts",
+	}, `
+const b: boolean = true;
+const fn = (): boolean => true;
+const arr = [1, 2];
+function* gen() { yield 1; }
+const it = gen();
+const big: bigint = 1n;
+check(b, fn(), arr, it, big, BigInt(1));
+`, core.ScriptKindTS)
+
+	ctx := rule.RuleContext{SourceFile: sf}
+	var call *ast.Node
+	utils.VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if call == nil && node.Kind == ast.KindCallExpression &&
+			node.Expression().Kind == ast.KindIdentifier && node.Expression().Text() == "check" {
+			call = node
+			return false
+		}
+		return true
+	})
+	if call == nil {
+		t.Fatal("check(...) call not found")
+	}
+	args := call.Arguments()
+	analyzer := NewBooleanAnalyzer(&ctx)
+	for _, arg := range args {
+		_ = analyzer.IsExpression(arg)
+		_ = IsIteratorExpression(&ctx, arg)
+		_ = MayContainIteratorType(&ctx, arg)
+		_ = IsBigInt(&ctx, nil, arg)
+		_ = IsBigInt(nil, nil, arg)
+	}
+}
+
+func TestUnicornUtilDiamondDAGLinearTime(t *testing.T) {
+	const depth = 35
+
+	buildTypeDiamond := func(base, expr string) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "type T0 = %s;\n", base)
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&sb, "type T%d = T%d | T%d;\n", i, i-1, i-1)
+		}
+		sb.WriteString(expr)
+		return sb.String()
+	}
+
+	t.Run("boolean_source type and callable and builtin diamonds", func(t *testing.T) {
+		var ran atomic.Int64
+		testRule := rule.Rule{
+			Name: "test/boolean-diamond",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				analyzer := NewBooleanAnalyzer(&ctx)
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" {
+							return
+						}
+						ran.Add(1)
+						if !analyzer.IsExpression(node.Arguments()[0]) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "expected-bool", Description: "expected expression to be proven boolean"})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{
+				{Code: buildTypeDiamond("boolean", fmt.Sprintf("declare const x: T%d; check(x);", depth)), FileName: "bool-type.ts"},
+				{Code: buildTypeDiamond("() => boolean", fmt.Sprintf("declare const f: T%d; check(f());", depth)), FileName: "bool-callable.ts"},
+				{Code: buildTypeDiamond("Set<number>", fmt.Sprintf("declare const s: T%d; check(s.has(1));", depth)), FileName: "bool-builtin.ts"},
+			}, nil)
+		t.Cleanup(func() {
+			if got := ran.Load(); got < 3 {
+				t.Fatalf("expected at least 3 checks, ran %d", got)
+			}
+		})
+	})
+
+	t.Run("iterator and iterator_type const diamonds", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString("declare const cond: boolean;\nfunction* gen() { yield 1; }\nconst g0 = gen();\n")
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&sb, "const g%d = cond ? g%d : g%d;\n", i, i-1, i-1)
+		}
+		fmt.Fprintf(&sb, "check(g%d);\n", depth)
+
+		var ran atomic.Int64
+		testRule := rule.Rule{
+			Name: "test/iterator-diamond",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" {
+							return
+						}
+						ran.Add(1)
+						arg := node.Arguments()[0]
+						if !IsIteratorExpression(&ctx, arg) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "expected-iter", Description: "expected iterator expression"})
+						}
+						if !MayContainIteratorType(&ctx, arg) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "expected-iter-type", Description: "expected iterator type"})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{{Code: sb.String(), FileName: "iter-diamond.ts"}}, nil)
+		t.Cleanup(func() {
+			if got := ran.Load(); got < 1 {
+				t.Fatalf("expected at least 1 check, ran %d", got)
+			}
+		})
+	})
+
+	t.Run("bigint type, generic, const diamonds and cycle", func(t *testing.T) {
+		var genericSB strings.Builder
+		genericSB.WriteString("type Dup<T> = T | T;\ntype G0 = bigint;\n")
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&genericSB, "type G%d = Dup<G%d>;\n", i, i-1)
+		}
+		fmt.Fprintf(&genericSB, "declare const y: G%d; check(y);\n", depth)
+
+		var constSB strings.Builder
+		constSB.WriteString("declare const cond: boolean;\nconst c0 = 1n;\n")
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&constSB, "const c%d = cond ? c%d : c%d;\n", i, i-1, i-1)
+		}
+		fmt.Fprintf(&constSB, "check(c%d);\n", depth)
+
+		var ran atomic.Int64
+		testRule := rule.Rule{
+			Name: "test/bigint-diamond",
+			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+				evaluator := staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator.GlobalAccess = ctx.Globals.Access
+				return rule.RuleListeners{
+					ast.KindCallExpression: func(node *ast.Node) {
+						if !ast.IsIdentifier(node.Expression()) || node.Expression().Text() != "check" {
+							return
+						}
+						ran.Add(1)
+						if !IsBigInt(&ctx, evaluator, node.Arguments()[0]) {
+							ctx.ReportNode(node, rule.RuleMessage{Id: "expected-bigint", Description: "expected bigint expression"})
+						}
+					},
+				}
+			},
+		}
+		rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &testRule,
+			[]rule_tester.ValidTestCase{
+				{Code: buildTypeDiamond("bigint", fmt.Sprintf("declare const x: T%d; check(x);", depth)), FileName: "bigint-type.ts"},
+				{Code: genericSB.String(), FileName: "bigint-generic.ts"},
+				{Code: constSB.String(), FileName: "bigint-const.ts"},
+				{Code: "type Loop = Loop | bigint; declare const z: Loop; check(z);", FileName: "bigint-cycle.ts"},
+			}, nil)
+		t.Cleanup(func() {
+			if got := ran.Load(); got < 4 {
+				t.Fatalf("expected at least 4 checks, ran %d", got)
 			}
 		})
 	})

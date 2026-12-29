@@ -9,7 +9,8 @@ import (
 )
 
 var NoAliasMethodsRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-alias-methods",
+	Name:   "rstest/no-alias-methods",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) *testFramework.MemberEntry {

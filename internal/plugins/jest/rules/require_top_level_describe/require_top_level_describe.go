@@ -8,7 +8,8 @@ import (
 )
 
 var RequireTopLevelDescribeRule = shared.NewRule(shared.Config{
-	Name: "jest/require-top-level-describe",
+	Name:   "jest/require-top-level-describe",
+	MayRun: utils.MayContainJestCall,
 	Messages: shared.Messages{
 		UnexpectedTestCase: "All test cases must be wrapped in a describe block.",
 		UnexpectedHook:     "All hooks must be wrapped in a describe block.",

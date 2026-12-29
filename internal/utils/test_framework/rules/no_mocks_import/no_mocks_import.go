@@ -12,12 +12,28 @@ import (
 
 const mocksDirName = "__mocks__"
 
+func sourceMayContainMocksImport(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return true
+	}
+	text := sourceFile.Text()
+	// `__mocks__` appears inside string-literal paths (possibly preceded by an
+	// escaped path separator such as `\x2f` or `\u002f`), not as a JS identifier.
+	return strings.Contains(text, mocksDirName) || strings.IndexByte(text, '\\') >= 0
+}
+
 // NewRule creates a no-mocks-import rule for a test framework.
 func NewRule(name string, mockFunction string) rule.Rule {
 	return rule.Rule{
 		Name:   name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if !sourceMayContainMocksImport(ctx.SourceFile) {
+				return nil
+			}
 			return rule.RuleListeners{
 				ast.KindImportDeclaration: func(node *ast.Node) {
 					specifier, ok := testFramework.ImportDeclarationModuleSpecifier(node.AsImportDeclaration())

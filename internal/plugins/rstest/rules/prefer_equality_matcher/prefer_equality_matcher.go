@@ -10,7 +10,8 @@ import (
 )
 
 var PreferEqualityMatcherRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-equality-matcher",
+	Name:   "rstest/prefer-equality-matcher",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -9,7 +9,8 @@ import (
 )
 
 var PreferLowercaseTitleRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-lowercase-title",
+	Name:   "rstest/prefer-lowercase-title",
+	MayRun: rstestUtils.MayContainRstestBlock,
 	DescribeAliases: []string{
 		"describe",
 	},

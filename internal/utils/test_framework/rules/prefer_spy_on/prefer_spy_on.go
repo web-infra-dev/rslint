@@ -33,6 +33,7 @@ type Config struct {
 	// UnwrapTypeAssertions lets the right-hand side chain pass through
 	// TypeScript assertions, which do not change the runtime value.
 	UnwrapTypeAssertions bool
+	MayRun               func(ctx rule.RuleContext) bool
 	// Prepare returns a matcher that reports whether a call is the
 	// framework's mock factory call, and the object it is called on.
 	Prepare func(ctx rule.RuleContext) func(call *ast.Node) (*ast.Node, bool)
@@ -47,6 +48,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			isFnCall := config.Prepare(ctx)
 			return rule.RuleListeners{
 				ast.KindBinaryExpression: func(node *ast.Node) {

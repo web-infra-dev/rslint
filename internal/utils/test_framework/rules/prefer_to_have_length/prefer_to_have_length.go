@@ -30,6 +30,7 @@ type Match struct {
 
 type Config struct {
 	Name                string
+	MayRun              func(rule.RuleContext) bool
 	Prepare             func(rule.RuleContext) Runtime
 	ParseLengthAccessor func(*ast.Node) (*ast.Node, testFramework.MemberEntry, bool)
 	BuildFixes          func(rule.RuleContext, Match) []rule.RuleFix
@@ -74,6 +75,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			parseLengthAccessor := config.ParseLengthAccessor
 			if parseLengthAccessor == nil {

@@ -11,6 +11,7 @@ import (
 // framework adapter. The annotation contract and edits are framework-neutral.
 type Config struct {
 	Name       string
+	MayRun     func(rule.RuleContext) bool
 	Candidates func(rule.RuleContext) func(*ast.Node) bool
 	Unwrap     func(*ast.Node) *ast.Node
 	// CanFixCallee proves that the call reaches a framework binding whose
@@ -27,6 +28,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			candidate := config.Candidates(ctx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {

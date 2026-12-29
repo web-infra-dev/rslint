@@ -49,11 +49,11 @@ const (
 // both upstream and us, so we accept and discard it.
 type options struct {
 	allowAsProps    bool
-	propNamePattern *minimatch3.Matcher
+	propNamePattern minimatch3.CompiledGlob
 }
 
 var (
-	defaultPropNamePattern = minimatch3.New("render*", minimatch3.Options{})
+	defaultPropNamePattern = minimatch3.CompileGlob("render*", minimatch3.Options{})
 	defaultOptions         = options{propNamePattern: defaultPropNamePattern}
 )
 
@@ -65,7 +65,7 @@ func parseOptions(raw []any) options {
 	optsMap, _ := raw[0].(map[string]interface{})
 	opts.allowAsProps, _ = optsMap["allowAsProps"].(bool)
 	if v, ok := optsMap["propNamePattern"].(string); ok && v != "" && v != "render*" {
-		opts.propNamePattern = minimatch3.New(v, minimatch3.Options{})
+		opts.propNamePattern = minimatch3.CompileGlob(v, minimatch3.Options{})
 	}
 	return opts
 }
@@ -98,6 +98,7 @@ type componentEnv struct {
 	scopes         scopeAnalysis.Provider
 	siblings       *reactutil.KnownSiblingComponents
 	componentStack []*ast.Node
+	globCache      minimatch3.GlobMatcherCache
 }
 
 // isDetectedComponent is a thin env-aware adapter over
@@ -270,11 +271,11 @@ func hasAncestorJsxAttributeWithExpression(node *ast.Node) bool {
 // expression, or a JSX attribute whose name matches the glob / equals
 // `children`. Wrapper-transparent at every parent-walk site so paren / TS
 // wrappers (which ESTree flattens but tsgo preserves) don't break alignment.
-func isComponentInRenderProp(node *ast.Node, propNamePattern *minimatch3.Matcher) bool {
+func isComponentInRenderProp(node *ast.Node, propNamePattern minimatch3.CompiledGlob, globCache *minimatch3.GlobMatcherCache) bool {
 	// Direct value of a PropertyAssignment / shorthand method whose key
 	// matches the pattern.
 	if key := objectPropertyKey(node); key != nil {
-		if propNamePattern.Match(key.AsIdentifier().Text) {
+		if globCache.Match(propNamePattern, key.AsIdentifier().Text) {
 			return true
 		}
 	}
@@ -303,7 +304,7 @@ func isComponentInRenderProp(node *ast.Node, propNamePattern *minimatch3.Matcher
 		return false
 	}
 	propName := nameNode.AsIdentifier().Text
-	if propNamePattern.Match(propName) {
+	if globCache.Match(propNamePattern, propName) {
 		return true
 	}
 	return propName == "children"
@@ -372,7 +373,7 @@ func isReturnStatementOfHook(node *ast.Node) bool {
 // `{ render: ((props) => <Row/>) }` has arrow.Parent = ParenExpr in tsgo
 // but arrow.parent = PropertyAssignment in ESTree. Walk up through
 // wrappers so the skip behavior aligns with upstream byte-for-byte.
-func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern *minimatch3.Matcher) bool {
+func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern minimatch3.CompiledGlob, globCache *minimatch3.GlobMatcherCache) bool {
 	parent := reactutil.SkipExpressionWrappersUp(node)
 	if parent == nil || parent.Kind != ast.KindPropertyAssignment {
 		return false
@@ -381,7 +382,7 @@ func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern *minimatch3.M
 	if name == nil || name.Kind != ast.KindIdentifier {
 		return false
 	}
-	return propNamePattern.Match(name.AsIdentifier().Text)
+	return globCache.Match(propNamePattern, name.AsIdentifier().Text)
 }
 
 // isStatelessComponentReturningNull mirrors upstream's sibling check: the
@@ -638,7 +639,7 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 
 			// Allow components in render-prop positions (and, when
 			// configured, everywhere a prop hosts one).
-			if isDeclaredInsideProps && (opts.allowAsProps || isComponentInRenderProp(node, opts.propNamePattern)) {
+			if isDeclaredInsideProps && (opts.allowAsProps || isComponentInRenderProp(node, opts.propNamePattern, &env.globCache)) {
 				return
 			}
 			// Skip nodes produced by Array#map callbacks. tsgo preserves
@@ -653,7 +654,7 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 			if isReturnStatementOfHook(node) {
 				return
 			}
-			if isDirectValueOfRenderProperty(node, opts.propNamePattern) {
+			if isDirectValueOfRenderProperty(node, opts.propNamePattern, &env.globCache) {
 				return
 			}
 			if isStatelessComponentReturningNull(node, env, isComponent) {

@@ -134,7 +134,8 @@ func endsAtOnlyMatcher(parsed *rstestUtils.ParsedRstestExpectCall) bool {
 }
 
 var PreferToContainRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-to-contain",
+	Name:   "rstest/prefer-to-contain",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) *shared.ExpectCall {

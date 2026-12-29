@@ -9,6 +9,9 @@ import (
 
 var PreferHooksOnTopRule = shared.NewRule(shared.Config{
 	Name: "jest/prefer-hooks-on-top",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return jestUtils.MayContainJestHook(ctx) && jestUtils.MayContainJestTest(ctx)
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -12,6 +12,7 @@ import (
 
 var ValidExpectInPromiseRule = shared.NewRule(shared.Config{
 	Name:               "rstest/valid-expect-in-promise",
+	MayRun:             rstestUtils.MayContainRstestTest,
 	MessageDescription: "This promise should either be returned or awaited to ensure the assertions in its chain are called",
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)

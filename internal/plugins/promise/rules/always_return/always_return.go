@@ -1,6 +1,7 @@
 package always_return
 
 import (
+	"cmp"
 	_ "embed"
 	"slices"
 
@@ -203,28 +204,44 @@ var AlwaysReturnRule = rule.Rule{
 		}
 		ruleCtx := ctx
 		opts := getOptions(ruleCtx, options)
+		var matches []*ast.Node
+		collect := func(node *ast.Node) {
+			if shouldReportFunction(opts, node) {
+				matches = append(matches, node)
+			}
+		}
 		return rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindFunctionExpression): func(node *ast.Node) {
-				checkFunction(ruleCtx, opts, node)
-			},
-			rule.ListenerOnExit(ast.KindArrowFunction): func(node *ast.Node) {
-				checkFunction(ruleCtx, opts, node)
+			ast.KindFunctionExpression: collect,
+			ast.KindArrowFunction:      collect,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(matches) == 0 {
+					return
+				}
+				if len(matches) > 1 {
+					slices.SortFunc(matches, func(a, b *ast.Node) int {
+						if d := cmp.Compare(a.End(), b.End()); d != 0 {
+							return d
+						}
+						return cmp.Compare(b.Pos(), a.Pos())
+					})
+				}
+				for _, node := range matches {
+					ruleCtx.ReportNode(node, buildThenShouldReturnOrThrowMessage())
+				}
 			},
 		}
 	},
 }
 
-func checkFunction(ctx rule.RuleContext, opts Options, node *ast.Node) {
+func shouldReportFunction(opts Options, node *ast.Node) bool {
 	if !isInlineThenFunctionExpression(node) {
-		return
+		return false
 	}
 	if opts.IgnoreLastCallback && isLastCallback(node) {
-		return
+		return false
 	}
 	if hasIgnoredAssignment(node.Body(), opts.IgnoreAssignmentVariable) && isLastCallback(node) {
-		return
+		return false
 	}
-	if !bodyAlwaysReturnsOrThrows(node) {
-		ctx.ReportNode(node, buildThenShouldReturnOrThrowMessage())
-	}
+	return !bodyAlwaysReturnsOrThrows(node)
 }

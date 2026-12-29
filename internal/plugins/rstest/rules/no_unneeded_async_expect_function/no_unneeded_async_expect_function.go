@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_unneeded_async_expect_function"
 )
 
@@ -41,6 +42,9 @@ func buildSuggestions(ctx rule.RuleContext, match shared.Match) []rule.RuleSugge
 
 var NoUnneededAsyncExpectFunctionRule = shared.NewRule(shared.Config{
 	Name: "rstest/no-unneeded-async-expect-function",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return rstestUtils.MayContainRstestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async")
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{ParseExpect: func(node *ast.Node) *ast.Node {

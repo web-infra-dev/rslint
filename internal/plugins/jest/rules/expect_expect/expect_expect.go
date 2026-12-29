@@ -16,6 +16,7 @@ func isTodoTestCall(jestFn *utils.ParsedJestFnCall) bool {
 
 var ExpectExpectRule = shared.NewRule(shared.Config{
 	Name:                       "jest/expect-expect",
+	MayRun:                     utils.MayContainJestTest,
 	DefaultAssertFunctionNames: []string{"expect"},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)

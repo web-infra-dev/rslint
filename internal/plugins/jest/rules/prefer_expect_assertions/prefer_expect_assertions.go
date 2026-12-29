@@ -13,6 +13,7 @@ import (
 // `test_done`, after every afterEach hook of the test has run.
 var PreferExpectAssertionsRule = shared.NewRule(shared.Config{
 	Name:          "jest/prefer-expect-assertions",
+	MayRun:        func(ctx rule.RuleContext) bool { return jest.MayContainJestTest(ctx) || jest.MayContainJestExpect(ctx) },
 	Schema:        shared.Schema,
 	CoveringHooks: []string{"beforeEach", "afterEach"},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {

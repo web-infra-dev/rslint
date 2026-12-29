@@ -37,11 +37,18 @@ func (analysis *RstestCallAnalysis) IsAssertCall(node *ast.Node) bool {
 		return result
 	}
 	result := analysis.resolveAssertCall(node)
+	if analysis.isAssert == nil {
+		analysis.isAssert = map[*ast.Node]bool{}
+	}
 	analysis.isAssert[node] = result
 	return result
 }
 
 func (analysis *RstestCallAnalysis) isAssertCandidate(node *ast.Node) bool {
+	analysis.ensureIndexed()
+	if !analysis.mayContainRstest {
+		return false
+	}
 	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
@@ -71,6 +78,9 @@ func (analysis *RstestCallAnalysis) resolveAssertCall(node *ast.Node) bool {
 	rootKind, ok := analysis.assertRoots[symbol]
 	if !ok {
 		rootKind = classifyRstestAssertRoot(localName, root, symbol, analysis)
+		if analysis.assertRoots == nil {
+			analysis.assertRoots = map[*ast.Symbol]rstestExpectRootKind{}
+		}
 		analysis.assertRoots[symbol] = rootKind
 	}
 	switch rootKind {

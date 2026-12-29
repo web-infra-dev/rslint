@@ -8,7 +8,8 @@ import (
 )
 
 var PreferHooksInOrderRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-hooks-in-order",
+	Name:   "jest/prefer-hooks-in-order",
+	MayRun: jestUtils.MayContainJestHook,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

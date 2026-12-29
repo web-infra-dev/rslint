@@ -25,6 +25,7 @@ type Runtime struct {
 
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 }
 
@@ -57,6 +58,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {

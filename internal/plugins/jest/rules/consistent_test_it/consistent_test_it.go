@@ -12,7 +12,8 @@ import (
 )
 
 var ConsistentTestItRule = shared.NewRule(shared.Config{
-	Name: "jest/consistent-test-it",
+	Name:   "jest/consistent-test-it",
+	MayRun: jestUtils.MayContainJestTest,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

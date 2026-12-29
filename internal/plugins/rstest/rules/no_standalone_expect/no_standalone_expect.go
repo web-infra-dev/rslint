@@ -30,6 +30,7 @@ func isStaticExpectCall(parsed *rstestUtils.ParsedRstestExpectCall) bool {
 
 var NoStandaloneExpectRule = shared.NewRule(shared.Config{
 	Name:   "rstest/no-standalone-expect",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Schema: rule.NewSchema(schemaJSON),
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)

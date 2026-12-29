@@ -38,6 +38,23 @@ type VisitModulesOptions struct {
 	ESModule       bool
 	Ignore         []string
 	CompiledIgnore []*esregexp.RegExp
+	// SourceFile, when provided, allows VisitModules to skip registering
+	// ast.KindCallExpression when the file cannot contain dynamic import(),
+	// require(), or define() calls.
+	SourceFile *ast.SourceFile
+}
+
+// mayHaveDynamicImport reports whether sourceFile may contain a runtime
+// `import(...)` call expression using tsgo's parser-computed flags, falling
+// back conservatively when sourceFile is nil or has parse diagnostics.
+func mayHaveDynamicImport(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return true
+	}
+	return hasRuntimeDynamicImport(sourceFile)
 }
 
 // CompileModuleIgnorePatterns compiles moduleVisitor ignore regexps once so
@@ -159,19 +176,34 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		// There is not `ImportExpression` in TypeScript
 	}
 
-	if options.ESModule && !options.Commonjs && !options.AMD {
+	mayHaveImportCall := options.ESModule && (options.SourceFile == nil || mayHaveDynamicImport(options.SourceFile))
+	mayHaveCommon := options.Commonjs && (options.SourceFile == nil || utils.SourceFileMayHaveIdentifier(options.SourceFile, "require"))
+	mayHaveAMD := options.AMD && (options.SourceFile == nil || utils.SourceFileMayHaveAnyIdentifier(options.SourceFile, "require", "define"))
+
+	switch {
+	case !mayHaveImportCall && !mayHaveCommon && !mayHaveAMD:
+		// No CallExpression in this file can produce a dynamic import, require, or AMD reference.
+	case mayHaveImportCall && !mayHaveCommon && !mayHaveAMD:
 		visitors[ast.KindCallExpression] = checkImportCall
-	} else if options.ESModule || options.Commonjs || options.AMD {
+	case !mayHaveImportCall && mayHaveCommon && !mayHaveAMD:
 		visitors[ast.KindCallExpression] = func(node *ast.Node) {
-			if options.ESModule {
+			checkCommon(node.AsCallExpression())
+		}
+	case !mayHaveImportCall && !mayHaveCommon && mayHaveAMD:
+		visitors[ast.KindCallExpression] = func(node *ast.Node) {
+			checkAMD(node.AsCallExpression())
+		}
+	default:
+		visitors[ast.KindCallExpression] = func(node *ast.Node) {
+			if mayHaveImportCall {
 				checkImportCall(node)
 			}
-			if options.Commonjs || options.AMD {
+			if mayHaveCommon || mayHaveAMD {
 				call := node.AsCallExpression()
-				if options.Commonjs {
+				if mayHaveCommon {
 					checkCommon(call)
 				}
-				if options.AMD {
+				if mayHaveAMD {
 					checkAMD(call)
 				}
 			}

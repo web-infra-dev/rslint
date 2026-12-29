@@ -258,6 +258,9 @@ func resolveRstestCallbackArgument(analysis *RstestCallAnalysis, argument *ast.N
 		return info
 	}
 	info := resolveRstestCallbackBinding(analysis, symbol, name)
+	if analysis.callbackBindings == nil {
+		analysis.callbackBindings = map[*ast.Symbol]rstestCallbackInfo{}
+	}
 	analysis.callbackBindings[symbol] = info
 	return info
 }

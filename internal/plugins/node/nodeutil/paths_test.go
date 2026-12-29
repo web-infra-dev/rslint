@@ -2,6 +2,7 @@
 package nodeutil
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
@@ -404,4 +406,65 @@ func TestConvertPathForContextCaching(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestPublicationCheckReusesOversizedGlobCachePerFile(t *testing.T) {
+	base := packageRoot(t)
+	root := base
+	root.FS = hostfs.NewOverlayVFS(root.FS, map[string]string{
+		tspath.ResolvePath(root.Dir, "pkg/package.json"): `{"files":["lib/{1..65}.js"]}`,
+	})
+	raw, sf, err := rule_tester.NewProgramHelper(root).CreateTestProgram("export {};", "pkg/lib/1.js", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := lintprogram.NewFromCompiler(raw)
+	ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: sf}, p)
+
+	// Warm package publication metadata in the Program cache first so the
+	// assertion isolates per-file PublicationCheck glob compilation.
+	if warm := NewPublicationCheck(ctx, nil); warm == nil {
+		t.Fatal("expected NewPublicationCheck to succeed for published file")
+	}
+
+	compiles, cleanup := minimatch3.WithGlobCompileCounterForTest()
+	defer cleanup()
+
+	before := compiles()
+	check := NewPublicationCheck(ctx, nil)
+	if check == nil {
+		t.Fatal("expected NewPublicationCheck to succeed")
+	}
+	for i := 2; i <= 33; i++ {
+		target := tspath.ResolvePath(root.Dir, fmt.Sprintf("pkg/lib/%d.js", i))
+		if check.IsUnpublishedFile(target) {
+			t.Fatalf("lib/%d.js reported unpublished, want published", i)
+		}
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("oversized glob compiled %d times across NewPublicationCheck + 32 targets, want 1", delta)
+	}
+
+	// Non-matching targets also reuse the fallback `/**` pattern within the same file check.
+	if !check.IsUnpublishedFile(tspath.ResolvePath(root.Dir, "pkg/lib/66.js")) {
+		t.Fatal("lib/66.js reported published, want unpublished")
+	}
+	afterMiss := compiles()
+	if !check.IsUnpublishedFile(tspath.ResolvePath(root.Dir, "pkg/lib/67.js")) {
+		t.Fatal("lib/67.js reported published, want unpublished")
+	}
+	if compiles() != afterMiss {
+		t.Fatalf("second non-matching target recompiled oversized glob (%d -> %d)", afterMiss, compiles())
+	}
+
+	// A separate PublicationCheck (next file) compiles on its own rather than
+	// retaining the oversized matcher across files.
+	beforeSecondFile := compiles()
+	check2 := NewPublicationCheck(ctx, nil)
+	if check2 == nil {
+		t.Fatal("expected second NewPublicationCheck to succeed")
+	}
+	if delta := compiles() - beforeSecondFile; delta != 1 {
+		t.Fatalf("second file PublicationCheck compiled %d times, want 1", delta)
+	}
 }

@@ -10,7 +10,8 @@ import (
 )
 
 var PreferComparisonMatcherRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-comparison-matcher",
+	Name:   "jest/prefer-comparison-matcher",
+	MayRun: jestUtils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) func(*ast.Node) *shared.ExpectCall {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return func(node *ast.Node) *shared.ExpectCall {

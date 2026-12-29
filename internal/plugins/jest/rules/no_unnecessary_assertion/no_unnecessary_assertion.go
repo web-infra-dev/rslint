@@ -40,7 +40,8 @@ func canBe(subjectType *checker.Type, desired checker.TypeFlags) bool {
 }
 
 var NoUnnecessaryAssertionRule = shared.NewRule(shared.Config{
-	Name: "jest/no-unnecessary-assertion",
+	Name:   "jest/no-unnecessary-assertion",
+	MayRun: jestUtils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{Check: func(node *ast.Node) *shared.Assertion {

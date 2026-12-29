@@ -8,7 +8,8 @@ import (
 )
 
 var NoConditionalExpectRule = shared.NewRule(shared.Config{
-	Name: "jest/no-conditional-expect",
+	Name:   "jest/no-conditional-expect",
+	MayRun: jestUtils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		callbacks := analysis.Callbacks()

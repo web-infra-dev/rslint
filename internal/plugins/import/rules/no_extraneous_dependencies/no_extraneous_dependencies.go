@@ -270,7 +270,7 @@ var NoExtraneousDependenciesRule = rule.Rule{
 				message = fmt.Sprintf("'%s' should be listed in the project's dependencies, not optionalDependencies.", realName)
 			}
 			ctx.ReportNode(source.Declaration(), rule.RuleMessage{Description: message})
-		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true})
+		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true, SourceFile: ctx.SourceFile})
 	},
 }
 

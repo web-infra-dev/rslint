@@ -4,12 +4,13 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/prefer_lowercase_title"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
+	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/prefer_lowercase_title"
 )
 
 var PreferLowercaseTitleRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-lowercase-title",
+	Name:   "jest/prefer-lowercase-title",
+	MayRun: jestUtils.MayContainJestBlock,
 	DescribeAliases: []string{
 		"describe", "fdescribe", "xdescribe", "context",
 	},

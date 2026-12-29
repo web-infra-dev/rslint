@@ -9,6 +9,9 @@ import (
 
 var PreferHooksOnTopRule = shared.NewRule(shared.Config{
 	Name: "rstest/prefer-hooks-on-top",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return rstestUtils.MayContainRstestHook(ctx) && rstestUtils.MayContainRstestTest(ctx)
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

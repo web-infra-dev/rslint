@@ -22,6 +22,7 @@ type Config struct {
 	DescribeAliases []string
 	TestAliases     []string
 	ItAliases       []string
+	MayRun          func(rule.RuleContext) bool
 	Prepare         func(rule.RuleContext) Runtime
 }
 
@@ -110,17 +111,29 @@ func resolveOptions(options []any, cfg Config) resolvedOptions {
 	return o
 }
 
+func cachedResolveOptions(ctx rule.RuleContext, options []any, cfg Config) resolvedOptions {
+	if len(options) == 0 {
+		return resolvedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() resolvedOptions {
+		return resolveOptions(options, cfg)
+	})
+}
+
 // NewRule creates a prefer-lowercase-title rule for a test framework.
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Skip {
-				return rule.RuleListeners{}
+				return nil
 			}
-			opts := resolveOptions(options, config)
+			opts := cachedResolveOptions(ctx, options, config)
 			var numberOfDescribeBlocks int
 
 			return rule.RuleListeners{

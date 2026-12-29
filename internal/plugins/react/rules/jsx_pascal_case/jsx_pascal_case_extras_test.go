@@ -43,10 +43,10 @@ func TestJsxPascalCaseRuleMinimatchPatterns(t *testing.T) {
 
 func TestIgnoreCheckMinimatchOptions(t *testing.T) {
 	cfg := parseOptions([]any{map[string]interface{}{"ignore": []interface{}{"a/**/c", "#literal"}}})
-	if ignoreCheck(cfg.ignore, "a/c") {
+	if ignoreCheck(cfg.ignore, "a/c", nil) {
 		t.Error("ignore must disable globstar, as upstream's noglobstar option does")
 	}
-	if !ignoreCheck(cfg.ignore, "#literal") {
+	if !ignoreCheck(cfg.ignore, "#literal", nil) {
 		t.Error("an exact ignore entry must match even when minimatch treats it as a comment")
 	}
 }
@@ -59,7 +59,7 @@ func TestJsxPascalCaseOptionCache(t *testing.T) {
 	ctx2 := (rule.RuleContext{}).WithFileCache(&rule.FileCache{Options: cache})
 	first := getOptions(ctx1, opts)
 	second := getOptions(ctx2, opts)
-	if len(first.ignore) != 1 || first.ignore[0].matcher != second.ignore[0].matcher {
+	if len(first.ignore) != 1 || !first.ignore[0].matcher.Cached() || first.ignore[0].matcher != second.ignore[0].matcher {
 		t.Fatal("expected CachedByOptions to reuse compiled ignore matchers across files")
 	}
 }

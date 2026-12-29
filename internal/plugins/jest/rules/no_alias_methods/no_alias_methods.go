@@ -9,7 +9,8 @@ import (
 )
 
 var NoAliasMethodsRule = shared.NewRule(shared.Config{
-	Name: "jest/no-alias-methods",
+	Name:   "jest/no-alias-methods",
+	MayRun: utils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) *testFramework.MemberEntry {

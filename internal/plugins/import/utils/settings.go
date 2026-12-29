@@ -3,9 +3,12 @@ package utils
 import (
 	"io/fs"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -83,21 +86,91 @@ type ModuleSettings struct {
 	allowedExportExts  []string
 }
 
-// settingsKey identifies one compiled ModuleSettings in the source cache.
+// settingsKey identifies one compiled ModuleSettings in the Program fallback cache.
 type settingsKey struct {
 	settings string
 }
 
+type moduleSettingsFileKey struct {
+	env *rule.RuleEnvironment
+}
+
+var (
+	defaultModuleSettings  = compileModuleSettings(nil)
+	moduleSettingsEnvCache sync.Map // weak.Pointer[rule.RuleEnvironment] -> *ModuleSettings
+	moduleSettingsKeys     = [...]string{
+		"import/ignore",
+		"import/docstyle",
+		"import/external-module-folders",
+		"import/extensions",
+		"import/core-modules",
+		"import/internal-regex",
+	}
+)
+
+func hasRelevantModuleSettings(settings map[string]interface{}) bool {
+	if len(settings) == 0 {
+		return false
+	}
+	for _, key := range moduleSettingsKeys {
+		if _, ok := settings[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // SettingsFor returns the compiled `import/` settings of this rule
-// configuration, compiling them on the first rule of the run that asks for
-// them. Only the cache key is derived per call; compiling the settings —
-// notably their regexps — happens inside the build, once per Program and key.
+// configuration:
+//   - When ctx.Settings is empty or contains no relevant `import/` keys, returns
+//     the shared read-only default singleton with zero allocations.
+//   - When ctx has a bound [rule.RuleEnvironment] with non-nil Settings, caches
+//     the compiled *ModuleSettings across files by weak environment identity
+//     (with [runtime.AddCleanup] GC eviction) and per-file in [rule.FileCache],
+//     without observing Program.
+//   - For manually constructed contexts without a bound environment, falls back
+//     to [program.CachedByProgram] keyed by the serialized `import/` settings.
 func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
+	if len(ctx.Settings) == 0 {
+		return defaultModuleSettings
+	}
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		return rule.CachedByFile(ctx, moduleSettingsFileKey{env: env}, func() *ModuleSettings {
+			return cachedModuleSettingsForEnv(env)
+		})
+	}
+	if !hasRelevantModuleSettings(ctx.Settings) {
+		return defaultModuleSettings
+	}
 	key := compiledModuleSettingsCacheKey(ctx.Settings)
 	settings := ctx.Settings
 	return program.CachedByProgram(ctx, settingsKey{settings: key}, func() *ModuleSettings {
 		return compileModuleSettings(settings)
 	})
+}
+
+func cachedModuleSettingsForEnv(env *rule.RuleEnvironment) *ModuleSettings {
+	key := weak.Make(env)
+	if stored, ok := moduleSettingsEnvCache.Load(key); ok {
+		if cached, ok := stored.(*ModuleSettings); ok {
+			return cached
+		}
+	}
+	var compiled *ModuleSettings
+	if !hasRelevantModuleSettings(env.Settings) {
+		compiled = defaultModuleSettings
+	} else {
+		compiled = compileModuleSettings(env.Settings)
+	}
+	if stored, loaded := moduleSettingsEnvCache.LoadOrStore(key, compiled); loaded {
+		if existing, ok := stored.(*ModuleSettings); ok {
+			return existing
+		}
+	}
+	runtime.AddCleanup(env, func(dead weak.Pointer[rule.RuleEnvironment]) {
+		moduleSettingsEnvCache.Delete(dead)
+	}, key)
+	return compiled
 }
 
 // compileModuleSettings compiles the `import/` settings that decide which
@@ -128,6 +201,10 @@ func compileModuleSettings(settings map[string]interface{}) *ModuleSettings {
 			compiled.internalRegex = expression
 		}
 	}
+	compiled.externalFolders = compiled.externalFolders[:len(compiled.externalFolders):len(compiled.externalFolders)]
+	compiled.docStyles = compiled.docStyles[:len(compiled.docStyles):len(compiled.docStyles)]
+	compiled.allowedExportExts = compiled.allowedExportExts[:len(compiled.allowedExportExts):len(compiled.allowedExportExts)]
+	compiled.ignore = compiled.ignore[:len(compiled.ignore):len(compiled.ignore)]
 	return compiled
 }
 

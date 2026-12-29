@@ -32,6 +32,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 )
 
 //go:embed control_has_associated_label.schema.json
@@ -80,17 +81,47 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type parsedOptions struct {
+	options
+	controlPatterns   []minimatch3.CompiledGlob
+	newIgnoreElements []string
+}
+
+var defaultParsedOptions = buildParsedOptions(options{depth: defaultDepth})
+
+func buildParsedOptions(opts options) parsedOptions {
+	// Upstream `newIgnoreElements = new Set([].concat(ignoreElements,
+	// ignoreList))` where `ignoreList = ['link']`. The `link` entry is
+	// applied unconditionally — there is no way to opt out via config.
+	newIgnoreElements := make([]string, 0, len(opts.ignoreElements)+1)
+	newIgnoreElements = append(newIgnoreElements, opts.ignoreElements...)
+	newIgnoreElements = append(newIgnoreElements, "link")
+	return parsedOptions{
+		options:           opts,
+		controlPatterns:   jsxa11yutil.CompileMinimatchPatterns(opts.controlComponents),
+		newIgnoreElements: newIgnoreElements,
+	}
+}
+
+func getParsedOptions(ctx rule.RuleContext, rawOptions []any) *parsedOptions {
+	if len(rawOptions) == 0 {
+		return &defaultParsedOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() *parsedOptions {
+		parsed := buildParsedOptions(parseOptions(rawOptions))
+		return &parsed
+	})
+}
+
 var ControlHasAssociatedLabelRule = rule.Rule{
 	Name:   "jsx-a11y/control-has-associated-label",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		controlPatterns := jsxa11yutil.CompileMinimatchPatterns(opts.controlComponents)
-		// Upstream `newIgnoreElements = new Set([].concat(ignoreElements,
-		// ignoreList))` where `ignoreList = ['link']`. The `link` entry is
-		// applied unconditionally — there is no way to opt out via config.
-		newIgnoreElements := append([]string{}, opts.ignoreElements...)
-		newIgnoreElements = append(newIgnoreElements, "link")
+		parsed := getParsedOptions(ctx, rawOptions)
+		opts := parsed.options
+		controlPatterns := parsed.controlPatterns
+		newIgnoreElements := parsed.newIgnoreElements
+		var globCache minimatch3.GlobMatcherCache
 
 		getElementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
 
@@ -143,7 +174,7 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 				return
 			}
 
-			if jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType) {
+			if jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType, &globCache) {
 				return
 			}
 

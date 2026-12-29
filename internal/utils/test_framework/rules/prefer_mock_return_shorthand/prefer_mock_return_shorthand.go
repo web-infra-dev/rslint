@@ -10,6 +10,7 @@ package prefer_mock_return_shorthand
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	"github.com/web-infra-dev/rslint/internal/utils/test_framework/mock_shorthand"
 )
@@ -58,6 +59,13 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if !utils.SourceFileMayHaveAnyIdentifier(
+				ctx.SourceFile,
+				implementationMethod,
+				implementationMethod+"Once",
+			) {
+				return nil
+			}
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					arguments := node.Arguments()

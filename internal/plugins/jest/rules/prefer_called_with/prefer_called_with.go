@@ -8,7 +8,8 @@ import (
 )
 
 var PreferCalledWithRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-called-with",
+	Name:   "jest/prefer-called-with",
+	MayRun: jestUtils.MayContainJestExpect,
 	Replacements: map[string]string{
 		"toBeCalled":       "toBeCalledWith",
 		"toHaveBeenCalled": "toHaveBeenCalledWith",

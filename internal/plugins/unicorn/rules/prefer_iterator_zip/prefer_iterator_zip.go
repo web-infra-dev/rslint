@@ -1,6 +1,7 @@
 package prefer_iterator_zip
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -17,9 +18,39 @@ var PreferIteratorZipRule = rule.Rule{
 	Name:   "unicorn/" + ruleName,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		return rule.RuleListeners{rule.ListenerOnExit(ast.KindForStatement): func(node *ast.Node) {
-			checkLoop(ctx, node)
-		}}
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "let") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+			return nil
+		}
+		ruleCtx := ctx
+		var loops []*ast.Node
+		return rule.RuleListeners{
+			ast.KindForStatement: func(node *ast.Node) {
+				loop := node.AsForStatement()
+				if loop.Statement == nil || !ast.IsBlock(loop.Statement) || loop.Initializer == nil ||
+					!ast.IsVariableDeclarationList(loop.Initializer) || !ast.IsLet(loop.Initializer) {
+					return
+				}
+				loops = append(loops, node)
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(loops) == 0 {
+					return
+				}
+				if len(loops) > 1 {
+					slices.SortFunc(loops, func(a, b *ast.Node) int {
+						if d := cmp.Compare(a.End(), b.End()); d != 0 {
+							return d
+						}
+						return cmp.Compare(b.Pos(), a.Pos())
+					})
+				}
+				for _, node := range loops {
+					checkLoop(ruleCtx, node)
+				}
+			},
+		}
 	},
 }
 

@@ -20,6 +20,7 @@ type Runtime struct {
 
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 	// HasOptionsOverload marks frameworks whose test API accepts a
 	// `(description, options, fn?)` overload. For those, a two-argument call
@@ -61,9 +62,12 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Skip {
-				return rule.RuleListeners{}
+				return nil
 			}
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {

@@ -76,6 +76,7 @@ type Runtime struct {
 
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 }
 
@@ -104,6 +105,9 @@ func NewRule(config Config) rule.Rule {
 				ctx.ReportRange(core.NewTextRange(0, 0), noStrictNullCheckMessage())
 			}
 
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {

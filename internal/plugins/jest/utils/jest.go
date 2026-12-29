@@ -77,6 +77,27 @@ var jestBlockGlobalNames = [...]string{
 	"xtest",
 }
 
+var jestTestGlobalNames = [...]string{
+	"fit",
+	"it",
+	"test",
+	"xit",
+	"xtest",
+}
+
+var jestDescribeGlobalNames = [...]string{
+	"describe",
+	"fdescribe",
+	"xdescribe",
+}
+
+var jestHookGlobalNames = [...]string{
+	"afterAll",
+	"afterEach",
+	"beforeAll",
+	"beforeEach",
+}
+
 var EQUALITY_METHOD_NAMES = map[string]bool{
 	"toBe":          true,
 	"toEqual":       true,
@@ -306,9 +327,14 @@ func globalJestAliases(settings map[string]interface{}) map[string]interface{} {
 }
 
 type jestGlobalAliasIndex struct {
-	aliasToCanon map[string]string
-	allAliases   []string
-	blockAliases []string
+	aliasToCanon    map[string]string
+	allAliases      []string
+	blockAliases    []string
+	testAliases     []string
+	describeAliases []string
+	hookAliases     []string
+	expectAliases   []string
+	jestAliases     []string
 }
 
 type jestGlobalAliasIndexKey struct {
@@ -330,7 +356,6 @@ func buildGlobalJestAliasIndex(settings map[string]interface{}) jestGlobalAliasI
 			continue
 		}
 		kind := GetJestKind(canonStr)
-		isBlock := kind == JestFnTypeDescribe || kind == JestFnTypeTest
 		for _, a := range list {
 			alias, ok := a.(string)
 			if !ok || alias == "" {
@@ -341,8 +366,19 @@ func buildGlobalJestAliasIndex(settings map[string]interface{}) jestGlobalAliasI
 			}
 			idx.aliasToCanon[alias] = canonStr
 			idx.allAliases = append(idx.allAliases, alias)
-			if isBlock {
+			switch kind {
+			case JestFnTypeDescribe:
 				idx.blockAliases = append(idx.blockAliases, alias)
+				idx.describeAliases = append(idx.describeAliases, alias)
+			case JestFnTypeTest:
+				idx.blockAliases = append(idx.blockAliases, alias)
+				idx.testAliases = append(idx.testAliases, alias)
+			case JestFnTypeHook:
+				idx.hookAliases = append(idx.hookAliases, alias)
+			case JestFnTypeExpect:
+				idx.expectAliases = append(idx.expectAliases, alias)
+			case JestFnTypeJest:
+				idx.jestAliases = append(idx.jestAliases, alias)
 			}
 		}
 	}
@@ -361,22 +397,28 @@ func globalJestAliasIndexForContext(ctx rule.RuleContext) jestGlobalAliasIndex {
 	return buildGlobalJestAliasIndex(ctx.Settings)
 }
 
-// MayContainJestCall reports whether ctx.SourceFile may contain any Jest API
-// call (via default globals, configured settings.jest.globalAliases, or
-// imports/requires from "@jest/globals"). Returning false guarantees that
-// ParseFnCall returns nil for every call in the file.
-func MayContainJestCall(ctx rule.RuleContext) bool {
+func mayContainJestWithAliases(ctx rule.RuleContext, globals []string, aliases func(jestGlobalAliasIndex) []string) bool {
 	if ctx.SourceFile == nil {
 		return true
 	}
-	if internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestGlobalNames[:]...) {
+	if internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, globals...) {
 		return true
 	}
 	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
 		return true
 	}
-	aliases := globalJestAliasIndexForContext(ctx).allAliases
-	return len(aliases) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, aliases...)
+	extra := aliases(globalJestAliasIndexForContext(ctx))
+	return len(extra) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, extra...)
+}
+
+// MayContainJestCall reports whether ctx.SourceFile may contain any Jest API
+// call (via default globals, configured settings.jest.globalAliases, or
+// imports/requires from "@jest/globals"). Returning false guarantees that
+// ParseFnCall returns nil for every call in the file.
+func MayContainJestCall(ctx rule.RuleContext) bool {
+	return mayContainJestWithAliases(ctx, jestGlobalNames[:], func(idx jestGlobalAliasIndex) []string {
+		return idx.allAliases
+	})
 }
 
 // MayContainJestBlock reports whether ctx.SourceFile may contain a Jest
@@ -385,17 +427,63 @@ func MayContainJestCall(ctx rule.RuleContext) bool {
 // Returning false guarantees no call in the file parses as JestFnTypeDescribe
 // or JestFnTypeTest.
 func MayContainJestBlock(ctx rule.RuleContext) bool {
+	return mayContainJestWithAliases(ctx, jestBlockGlobalNames[:], func(idx jestGlobalAliasIndex) []string {
+		return idx.blockAliases
+	})
+}
+
+// MayContainJestTest reports whether ctx.SourceFile may contain a Jest test
+// block (it/test/fit/xit/xtest, configured globalAliases, or "@jest/globals").
+func MayContainJestTest(ctx rule.RuleContext) bool {
+	return mayContainJestWithAliases(ctx, jestTestGlobalNames[:], func(idx jestGlobalAliasIndex) []string {
+		return idx.testAliases
+	})
+}
+
+// MayContainJestDescribe reports whether ctx.SourceFile may contain a Jest
+// describe block (describe/fdescribe/xdescribe, configured globalAliases, or
+// "@jest/globals").
+func MayContainJestDescribe(ctx rule.RuleContext) bool {
+	return mayContainJestWithAliases(ctx, jestDescribeGlobalNames[:], func(idx jestGlobalAliasIndex) []string {
+		return idx.describeAliases
+	})
+}
+
+// MayContainJestHook reports whether ctx.SourceFile may contain a Jest
+// lifecycle hook (beforeAll/beforeEach/afterEach/afterAll, configured
+// globalAliases, or "@jest/globals").
+func MayContainJestHook(ctx rule.RuleContext) bool {
+	return mayContainJestWithAliases(ctx, jestHookGlobalNames[:], func(idx jestGlobalAliasIndex) []string {
+		return idx.hookAliases
+	})
+}
+
+// MayContainJestExpect reports whether ctx.SourceFile may contain a Jest
+// expect call (expect, configured globalAliases, or "@jest/globals").
+func MayContainJestExpect(ctx rule.RuleContext) bool {
 	if ctx.SourceFile == nil {
 		return true
 	}
-	if internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestBlockGlobalNames[:]...) {
+	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "expect") ||
+		internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
 		return true
 	}
-	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
+	extra := globalJestAliasIndexForContext(ctx).expectAliases
+	return len(extra) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, extra...)
+}
+
+// MayContainJestUtilities reports whether ctx.SourceFile may reference Jest's
+// `jest` utilities object (jest, configured globalAliases, or "@jest/globals").
+func MayContainJestUtilities(ctx rule.RuleContext) bool {
+	if ctx.SourceFile == nil {
 		return true
 	}
-	aliases := globalJestAliasIndexForContext(ctx).blockAliases
-	return len(aliases) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, aliases...)
+	if internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "jest") ||
+		internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, JestGlobalsModule) {
+		return true
+	}
+	extra := globalJestAliasIndexForContext(ctx).jestAliases
+	return len(extra) > 0 && internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, extra...)
 }
 
 // hookGlobalAliases returns the names settings.jest.globalAliases maps to a

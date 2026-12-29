@@ -111,6 +111,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 
 var PreferToHaveLengthRule = shared.NewRule(shared.Config{
 	Name:                "jest/prefer-to-have-length",
+	MayRun:              jestUtils.MayContainJestExpect,
 	ParseLengthAccessor: parseLengthAccessor,
 	BuildFixes:          buildFixes,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {

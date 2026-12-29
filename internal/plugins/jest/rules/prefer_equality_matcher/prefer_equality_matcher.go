@@ -10,7 +10,8 @@ import (
 )
 
 var PreferEqualityMatcherRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-equality-matcher",
+	Name:   "jest/prefer-equality-matcher",
+	MayRun: jestUtils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

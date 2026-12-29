@@ -30,6 +30,9 @@ var PreferRegexpTestRule = rule.Rule{
 	Name:   "unicorn/prefer-regexp-test",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "exec", "match", "search") {
+			return nil
+		}
 		autofix := regexpAutofix{refs: ctx.Refs}
 		var types *expressionTypes
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {

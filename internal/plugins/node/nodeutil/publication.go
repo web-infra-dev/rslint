@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
 )
 
@@ -18,6 +19,7 @@ type PublicationCheck struct {
 	converter pathConverter
 	cwd       string
 	allowed   []string
+	globCache minimatch3.GlobMatcherCache
 }
 
 // NewPublicationCheck returns nil when the source is unpublished, belongs to an
@@ -41,7 +43,7 @@ func NewPublicationCheck(ctx rule.RuleContext, rawOptions []any) *PublicationChe
 	}
 	check := &PublicationCheck{program: p, pkg: pkg, converter: resolvePathConverter(ctx, rawOptions, options), cwd: cwd}
 	converted, ok := check.relativePath(fileName)
-	if !ok || IsUnpublished(p, pkg, tspath.ResolvePath(pkg.Directory(), converted)) {
+	if !ok || isUnpublished(p, pkg, tspath.ResolvePath(pkg.Directory(), converted), &check.globCache) {
 		return nil
 	}
 	check.allowed = StringListSetting("allowModules", options, ctx.Settings)
@@ -61,7 +63,7 @@ func (check *PublicationCheck) relativePath(target string) (string, bool) {
 // IsUnpublishedFile checks a resolved or lexical target in the source package.
 func (check *PublicationCheck) IsUnpublishedFile(target string) bool {
 	relative, ok := check.relativePath(target)
-	return ok && relative != "" && IsUnpublished(check.program, check.pkg, tspath.ResolvePath(check.pkg.Directory(), relative))
+	return ok && relative != "" && isUnpublished(check.program, check.pkg, tspath.ResolvePath(check.pkg.Directory(), relative), &check.globCache)
 }
 
 // IsUnpublishedDependency checks this package's own development dependencies.

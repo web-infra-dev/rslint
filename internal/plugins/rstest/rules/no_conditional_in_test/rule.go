@@ -8,7 +8,8 @@ import (
 )
 
 var NoConditionalInTestRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-conditional-in-test",
+	Name:   "rstest/no-conditional-in-test",
+	MayRun: rstestUtils.MayContainRstestTest,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

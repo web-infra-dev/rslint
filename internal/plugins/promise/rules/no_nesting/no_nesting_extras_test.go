@@ -6,6 +6,7 @@
 package no_nesting_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/fixtures"
@@ -223,6 +224,37 @@ func TestNoNestingExtras(t *testing.T) {
 			{
 				Code:   `doThing().then(function() { return foo.then(function() { use(arguments) }) })`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidNesting", Line: 1}},
+			},
+		},
+	)
+}
+
+func TestNoNestingFlatChainAndCallbackExpiry(t *testing.T) {
+	flatChain := "p" + strings.Repeat(".then(step)", 1024)
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&no_nesting.NoNestingRule,
+		[]rule_tester.ValidTestCase{
+			// Long flat promise chain stays O(N) with no false positives.
+			{Code: flatChain},
+			// Finished sibling callbacks expire before evaluating following chained or sibling arguments.
+			{Code: `p.then(() => {}).then(q.then(x))`},
+			{Code: `p.then(() => a, q.then(x))`},
+			// Outer callback remains active after an inner nested callback finishes.
+			{Code: `p.then(a => { q.then(b => use(a, b)); s.then(d => use(a, d)); })`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Expiring a finished inner callback restores the enclosing outer callback.
+			{
+				Code: `p.then(a => { q.then(b => { r.then(c => c); }); s.then(d => d); })`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "avoidNesting", Line: 1},
+					{MessageId: "avoidNesting", Line: 1},
+					{MessageId: "avoidNesting", Line: 1},
+				},
 			},
 		},
 	)

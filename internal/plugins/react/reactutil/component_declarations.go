@@ -84,6 +84,77 @@ func ReactGenericArgumentWithAmbient(name *ast.Node, arguments *ast.NodeList, re
 	return reactGenericArgumentAtIndex(reactImportedName(name, resolve, true), arguments)
 }
 
+type reactImportEntry struct {
+	nameNode    *ast.Node
+	localName   string
+	imported    string
+	isNamespace bool
+}
+
+var reactImportsKey = ast.NewSourceFileDataKey[[]reactImportEntry]()
+
+func collectReactImports(sourceFile *ast.SourceFile) []reactImportEntry {
+	if sourceFile == nil || sourceFile.Statements == nil {
+		return nil
+	}
+	var entries []reactImportEntry
+	for _, statement := range sourceFile.Statements.Nodes {
+		if statement == nil || statement.Kind != ast.KindImportDeclaration {
+			continue
+		}
+		declaration := statement.AsImportDeclaration()
+		if declaration.ModuleSpecifier == nil || !ast.IsStringLiteral(declaration.ModuleSpecifier) ||
+			declaration.ModuleSpecifier.Text() != "react" || declaration.ImportClause == nil {
+			continue
+		}
+		clause := declaration.ImportClause.AsImportClause()
+		if clause.Name() != nil {
+			entries = append(entries, reactImportEntry{
+				nameNode:    clause.Name(),
+				localName:   clause.Name().Text(),
+				isNamespace: true,
+			})
+		}
+		if bindings := clause.NamedBindings; bindings != nil {
+			switch bindings.Kind {
+			case ast.KindNamespaceImport:
+				if bindings.Name() != nil {
+					entries = append(entries, reactImportEntry{
+						nameNode:    bindings.Name(),
+						localName:   bindings.Name().Text(),
+						isNamespace: true,
+					})
+				}
+			case ast.KindNamedImports:
+				elements := bindings.AsNamedImports().Elements
+				if elements == nil {
+					continue
+				}
+				for _, element := range elements.Nodes {
+					if element == nil {
+						continue
+					}
+					specifier := element.AsImportSpecifier()
+					if specifier.Name() == nil {
+						continue
+					}
+					localName := specifier.Name().Text()
+					imported := localName
+					if specifier.PropertyName != nil {
+						imported = specifier.PropertyName.Text()
+					}
+					entries = append(entries, reactImportEntry{
+						nameNode:  specifier.Name(),
+						localName: localName,
+						imported:  imported,
+					})
+				}
+			}
+		}
+	}
+	return entries
+}
+
 // reactImportedName returns the exported React name referenced by an imported
 // identifier or namespace/default member expression.
 func reactImportedName(name *ast.Node, resolve func(*ast.Node) *ast.Symbol, allowAmbient bool) string {
@@ -99,7 +170,7 @@ func reactImportedName(name *ast.Node, resolve func(*ast.Node) *ast.Symbol, allo
 		root = name.AsPropertyAccessExpression().Expression
 		member = componentPropertyName(name.AsPropertyAccessExpression().Name())
 	}
-	if root.Kind != ast.KindIdentifier {
+	if root == nil || root.Kind != ast.KindIdentifier {
 		return ""
 	}
 	binding := resolve(root)
@@ -109,34 +180,31 @@ func reactImportedName(name *ast.Node, resolve func(*ast.Node) *ast.Symbol, allo
 		(binding == nil || sourceFile != nil && !utils.IsSymbolDeclaredInFile(binding, sourceFile)) {
 		return member
 	}
+	if sourceFile == nil {
+		return ""
+	}
+	entries := sourceFile.GetOrComputeData(reactImportsKey, collectReactImports)
+	if len(entries) == 0 {
+		return ""
+	}
+	rootText := root.Text()
 	imported := ""
-	for _, statement := range ast.GetSourceFileOfNode(name).Statements.Nodes {
-		if statement.Kind != ast.KindImportDeclaration {
-			continue
-		}
-		declaration := statement.AsImportDeclaration()
-		if declaration.ModuleSpecifier == nil || !ast.IsStringLiteral(declaration.ModuleSpecifier) ||
-			declaration.ModuleSpecifier.Text() != "react" || declaration.ImportClause == nil {
-			continue
-		}
-		clause := declaration.ImportClause.AsImportClause()
+	for _, entry := range entries {
 		if member != "" {
-			if clause.Name() != nil && (utils.BindingNameSymbol(clause.Name()) == binding || binding == nil && clause.Name().Text() == root.Text()) {
+			if !entry.isNamespace {
+				continue
+			}
+			if (binding != nil && utils.BindingNameSymbol(entry.nameNode) == binding) ||
+				(binding == nil && entry.localName == rootText) {
 				imported = member
 			}
-			if bindings := clause.NamedBindings; bindings != nil && bindings.Kind == ast.KindNamespaceImport &&
-				(utils.BindingNameSymbol(bindings.Name()) == binding || binding == nil && bindings.Name().Text() == root.Text()) {
-				imported = member
+		} else {
+			if entry.isNamespace {
+				continue
 			}
-		} else if bindings := clause.NamedBindings; bindings != nil && bindings.Kind == ast.KindNamedImports {
-			for _, element := range bindings.AsNamedImports().Elements.Nodes {
-				specifier := element.AsImportSpecifier()
-				if utils.BindingNameSymbol(specifier.Name()) == binding || binding == nil && specifier.Name().Text() == root.Text() {
-					imported = root.Text()
-					if specifier.PropertyName != nil {
-						imported = specifier.PropertyName.Text()
-					}
-				}
+			if (binding != nil && utils.BindingNameSymbol(entry.nameNode) == binding) ||
+				(binding == nil && entry.localName == rootText) {
+				imported = entry.imported
 			}
 		}
 	}

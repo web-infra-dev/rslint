@@ -94,6 +94,7 @@ func buildFixes(ctx rule.RuleContext, match shared.Match) []rule.RuleFix {
 
 var PreferToHaveLengthRule = shared.NewRule(shared.Config{
 	Name:       "rstest/prefer-to-have-length",
+	MayRun:     rstestUtils.MayContainRstestExpect,
 	BuildFixes: buildFixes,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)

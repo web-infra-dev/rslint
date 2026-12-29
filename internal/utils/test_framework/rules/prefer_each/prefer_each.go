@@ -12,6 +12,7 @@ type Runtime struct {
 
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 	// SingleTestFn names the API recommended when a loop registers exactly one
 	// test, given the parsed call's canonical Name. Frameworks differ in which
@@ -87,6 +88,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			recommend := func(pending []registration) string {
 				if len(pending) == 1 && pending[0].kind == testFramework.FnKindTest {

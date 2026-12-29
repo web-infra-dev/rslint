@@ -46,7 +46,7 @@ var MaxDependenciesRule = rule.Rule{
 				identity := source.Specifier().Text() + "\x00" + source.Attributes().Key()
 				dependencies[identity] = struct{}{}
 			}
-		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true})
+		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true, SourceFile: ctx.SourceFile})
 		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(_ *ast.Node) {
 			// A negative max with no module source crashes upstream. There is no
 			// dependency to report in that case, so leave such files unreported.

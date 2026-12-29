@@ -397,6 +397,9 @@ var ValidExpectRule = rule.Rule{
 	Name:   "rstest/valid-expect",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !rstestUtils.MayContainRstestExpect(ctx) {
+			return nil
+		}
 		opts := resolveOptions(ctx, options)
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		var asyncResolver *sharedValidExpect.AsyncAssertionResolver

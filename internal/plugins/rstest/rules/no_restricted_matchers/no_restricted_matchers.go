@@ -8,7 +8,8 @@ import (
 )
 
 var NoRestrictedMatchersRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-restricted-matchers",
+	Name:   "rstest/no-restricted-matchers",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Modifiers: map[string]bool{
 		"not":      true,
 		"rejects":  true,

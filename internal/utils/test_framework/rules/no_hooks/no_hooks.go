@@ -21,6 +21,7 @@ type Runtime struct {
 type Config struct {
 	Name             string
 	RequiresTypeInfo bool
+	MayRun           func(rule.RuleContext) bool
 	Prepare          func(rule.RuleContext) Runtime
 }
 
@@ -65,17 +66,29 @@ func parseOptions(options []any) Options {
 	return opts
 }
 
+func resolveOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return Options{}
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
+}
+
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:             config.Name,
 		RequiresTypeInfo: config.RequiresTypeInfo,
 		Schema:           rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Skip {
-				return rule.RuleListeners{}
+				return nil
 			}
-			opts := parseOptions(options)
+			opts := resolveOptions(ctx, options)
 
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {

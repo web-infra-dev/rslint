@@ -8,7 +8,8 @@ import (
 )
 
 var PreferHooksInOrderRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-hooks-in-order",
+	Name:   "rstest/prefer-hooks-in-order",
+	MayRun: rstestUtils.MayContainRstestHook,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

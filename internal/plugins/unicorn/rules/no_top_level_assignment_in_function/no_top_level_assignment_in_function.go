@@ -2,6 +2,8 @@
 package no_top_level_assignment_in_function
 
 import (
+	"math"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -57,21 +59,17 @@ var NoTopLevelAssignmentInFunctionRule = rule.Rule{
 				c.checkForInOrOf(node)
 			}
 		}
-		visitExit := func(node *ast.Node) {
-			if len(c.pending) > 0 {
-				c.flushPendingBefore(node.End())
-			}
-		}
-
 		return rule.RuleListeners{
-			ast.KindBinaryExpression:                      visitEnter,
-			ast.KindPrefixUnaryExpression:                 visitEnter,
-			ast.KindPostfixUnaryExpression:                visitEnter,
-			ast.KindForInStatement:                        visitEnter,
-			ast.KindForOfStatement:                        visitEnter,
-			rule.ListenerOnExit(ast.KindBinaryExpression): visitExit,
-			rule.ListenerOnExit(ast.KindForInStatement):   visitExit,
-			rule.ListenerOnExit(ast.KindForOfStatement):   visitExit,
+			ast.KindBinaryExpression:       visitEnter,
+			ast.KindPrefixUnaryExpression:  visitEnter,
+			ast.KindPostfixUnaryExpression: visitEnter,
+			ast.KindForInStatement:         visitEnter,
+			ast.KindForOfStatement:         visitEnter,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(c.pending) > 0 {
+					c.flushPendingBefore(math.MaxInt)
+				}
+			},
 		}
 	},
 }
