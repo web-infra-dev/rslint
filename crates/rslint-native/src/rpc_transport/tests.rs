@@ -2,6 +2,9 @@
 // cspell:words nonoverlapping DONTWAIT
 
 use super::channel::RpcChannelInner;
+use super::napi_api::{
+    lookup_channel, rpc_abort_slot, rpc_acquire_slot, rpc_release_slot, RpcChannel,
+};
 use super::platform;
 use super::protocol::{
     Layout, RpcConfiguration, GLOBAL_MAGIC_OFFSET, JS_STATUS_CANCELLED, JS_STATUS_FALLBACK,
@@ -340,5 +343,152 @@ fn release_invalidates_epoch_and_rejects_truncated_or_empty_chunks() {
     assert_eq!(st, JS_STATUS_FALLBACK);
     assert!(reply.is_none());
 
+    inner.close();
+}
+
+#[test]
+fn concurrent_channel_lookups_and_lifecycle_mutations() {
+    use std::sync::Barrier;
+
+    let mut primary = RpcChannel::new().unwrap();
+    primary.configure(test_config(), None, None, None).unwrap();
+    let primary_id = primary.channel_id().unwrap();
+
+    let lookup_threads = 8;
+    let iterations = 250;
+    let start = Arc::new(Barrier::new(lookup_threads + 1));
+
+    let mut handles = Vec::with_capacity(lookup_threads);
+    for _ in 0..lookup_threads {
+        let start = Arc::clone(&start);
+        handles.push(thread::spawn(move || {
+            start.wait();
+            for _ in 0..iterations {
+                let found = lookup_channel(primary_id);
+                assert!(found.is_some());
+                if let Some(lease) = rpc_acquire_slot(primary_id) {
+                    rpc_abort_slot(primary_id, lease.slot);
+                    rpc_release_slot(primary_id, lease.slot);
+                }
+            }
+        }));
+    }
+
+    // Concurrently register and close independent channels while readers take shared locks.
+    start.wait();
+    for _ in 0..16 {
+        let mut temp = RpcChannel::new().unwrap();
+        temp.configure(test_config(), None, None, None).unwrap();
+        let temp_id = temp.channel_id().unwrap();
+        assert_ne!(temp_id, primary_id);
+        assert!(lookup_channel(temp_id).is_some());
+        temp.close();
+        assert!(lookup_channel(temp_id).is_none());
+    }
+
+    for handle in handles {
+        handle.join().unwrap();
+    }
+
+    primary.close();
+    assert!(lookup_channel(primary_id).is_none());
+    assert!(rpc_acquire_slot(primary_id).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn large_multi_chunk_replies_preserve_all_bytes() {
+    use std::os::fd::AsRawFd;
+
+    let (backing, child_sock) = platform::Mapping::test_take_child_doorbell_backing().unwrap();
+    let layout = Layout::new(test_config()).unwrap();
+    let mapping = backing.configure(layout, None).unwrap();
+    let inner = Arc::new(RpcChannelInner::new(mapping));
+
+    let lease = inner.acquire_slot().unwrap();
+    let payloads: Vec<Vec<u8>> = vec![
+        // >64 KiB with partial final chunk (33 * 4096 + 3 = 135,171 bytes).
+        (0..135_171usize)
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect(),
+        // Exact multiple of slot_size >64 KiB (32 * 4096 = 131,072 bytes).
+        (0..131_072usize)
+            .map(|i| ((i * 13 + 5) % 251) as u8)
+            .collect(),
+    ];
+
+    let srv = Arc::clone(&inner);
+    let expected_server = payloads.clone();
+    let child_fd = child_sock.as_raw_fd();
+    let server_thread = thread::spawn(move || {
+        for payload in &expected_server {
+            loop {
+                if srv
+                    .slot_word(0, SLOT_STATE_OFF)
+                    .compare_exchange(
+                        STATE_REQ_READY,
+                        STATE_IN_FLIGHT,
+                        Ordering::SeqCst,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+                thread::yield_now();
+            }
+            let seq = srv.slot_word(0, SLOT_REQ_SEQ_OFF).load(Ordering::Acquire);
+            let mut off = 0usize;
+            while off < payload.len() {
+                let n = (payload.len() - off).min(layout.slot_size);
+                unsafe {
+                    ptr::copy_nonoverlapping(payload.as_ptr().add(off), srv.slot_payload_ptr(0), n);
+                }
+                off += n;
+                srv.slot_word(0, SLOT_RESP_SEQ_OFF)
+                    .store(seq, Ordering::Relaxed);
+                srv.slot_word(0, SLOT_RESP_LEN_OFF)
+                    .store(n as u32, Ordering::Relaxed);
+                srv.slot_word(0, SLOT_TOTAL_RESP_LEN_OFF)
+                    .store(payload.len() as u32, Ordering::Relaxed);
+                srv.slot_word(0, SLOT_RESP_STATUS_OFF)
+                    .store(WIRE_STATUS_OK, Ordering::Relaxed);
+                let next_state = if off < payload.len() {
+                    STATE_RESP_CHUNK
+                } else {
+                    STATE_RESP_READY
+                };
+                srv.slot_word(0, SLOT_STATE_OFF)
+                    .store(next_state, Ordering::SeqCst);
+                if srv
+                    .slot_word(0, SLOT_CLIENT_SLEEPING_OFF)
+                    .load(Ordering::SeqCst)
+                    != 0
+                {
+                    let b: u8 = 1;
+                    unsafe {
+                        libc::send(child_fd, (&raw const b).cast(), 1, libc::MSG_DONTWAIT);
+                    }
+                }
+                if next_state == STATE_RESP_CHUNK {
+                    while srv.slot_word(0, SLOT_STATE_OFF).load(Ordering::SeqCst)
+                        == STATE_RESP_CHUNK
+                    {
+                        thread::yield_now();
+                    }
+                }
+            }
+        }
+        drop(child_sock);
+    });
+
+    let req = b"chunked";
+    for expected in &payloads {
+        let (st, reply) = inner.call_sync_raw(0, lease.epoch, req.as_ptr(), req.len(), || false);
+        assert_eq!(st, JS_STATUS_OK);
+        assert_eq!(reply.as_deref(), Some(expected.as_slice()));
+    }
+
+    server_thread.join().unwrap();
     inner.close();
 }
