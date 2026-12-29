@@ -26,7 +26,7 @@ type options struct {
 	eventHandlerPropPrefix string
 	checkLocalVariables    bool
 	checkInlineFunction    bool
-	ignoreComponentNames   []*minimatch3.Matcher
+	ignoreComponentNames   []minimatch3.CompiledGlob
 
 	// nil when the corresponding prefix is disabled (`false`); upstream's
 	// `EVENT_HANDLER_REGEX` / `PROP_EVENT_HANDLER_REGEX` are also `null` in
@@ -78,7 +78,7 @@ func parseOptions(raw []any) options {
 		if v, ok := m["ignoreComponentNames"].([]interface{}); ok {
 			for _, p := range v {
 				if s, ok := p.(string); ok {
-					opts.ignoreComponentNames = append(opts.ignoreComponentNames, minimatch3.New(s, minimatch3.Options{}))
+					opts.ignoreComponentNames = append(opts.ignoreComponentNames, minimatch3.CompileGlob(s, minimatch3.Options{}))
 				}
 			}
 		}
@@ -224,6 +224,7 @@ var JsxHandlerNamesRule = rule.Rule{
 		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
+		var globCache minimatch3.GlobMatcherCache
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -235,7 +236,7 @@ var JsxHandlerNamesRule = rule.Rule{
 				parent := reactutil.GetJsxParentElement(node)
 				componentName := reactutil.GetJsxElementTypeString(parent)
 				for _, pattern := range opts.ignoreComponentNames {
-					if pattern.Match(componentName) {
+					if globCache.Match(pattern, componentName) {
 						return
 					}
 				}

@@ -42,6 +42,7 @@ type Match struct {
 type Config struct {
 	Name string
 
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 	Message func(Kind) rule.RuleMessage
 	// BuildFixes is called only when autofixes are requested. Returning nil
@@ -177,6 +178,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			// A matcher call can be reached from more than one call expression
 			// in its own chain: the `.then()` of

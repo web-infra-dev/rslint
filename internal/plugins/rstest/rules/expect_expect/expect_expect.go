@@ -23,7 +23,8 @@ func sourceMayContainRstestAssertion(sourceFile *ast.SourceFile) bool {
 }
 
 var ExpectExpectRule = shared.NewRule(shared.Config{
-	Name: "rstest/expect-expect",
+	Name:   "rstest/expect-expect",
+	MayRun: rstestUtils.MayContainRstestTest,
 	// Rstest ships both `expect` and `assert` (chai) as globals
 	// (packages/core/src/utils/constants.ts globalApiList), so the default
 	// asserting functions match eslint-plugin-vitest rather than jest.

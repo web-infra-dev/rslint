@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -18,6 +19,9 @@ func NewRule(name string, mockFunction string) rule.Rule {
 		Name:   name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, mocksDirName) {
+				return nil
+			}
 			return rule.RuleListeners{
 				ast.KindImportDeclaration: func(node *ast.Node) {
 					specifier, ok := testFramework.ImportDeclarationModuleSpecifier(node.AsImportDeclaration())

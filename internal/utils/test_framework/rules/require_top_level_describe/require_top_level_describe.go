@@ -45,6 +45,7 @@ type Runtime struct {
 type Config struct {
 	Name     string
 	Messages Messages
+	MayRun   func(rule.RuleContext) bool
 	Prepare  func(rule.RuleContext) Runtime
 }
 
@@ -97,9 +98,12 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Parse == nil {
-				return rule.RuleListeners{}
+				return nil
 			}
 			opts := parseOptions(rawOptions)
 			describes := make([]describeFrame, 0, 4)

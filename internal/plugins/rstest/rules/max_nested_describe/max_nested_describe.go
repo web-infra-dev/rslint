@@ -9,7 +9,8 @@ import (
 )
 
 var MaxNestedDescribeRule = shared.NewRule(shared.Config{
-	Name: "rstest/max-nested-describe",
+	Name:   "rstest/max-nested-describe",
+	MayRun: rstestUtils.MayContainRstestDescribe,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		depth := rstestUtils.GetRstestDescribeDepth(ctx, analysis)

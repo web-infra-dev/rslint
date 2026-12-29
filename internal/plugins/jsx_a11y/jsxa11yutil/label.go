@@ -110,19 +110,20 @@ func IsReactComponentName(name string) bool {
 	return ecmascript.StringToUpperCase(first) == first
 }
 
-// CompileMinimatchPatterns compiles component-name patterns once for a rule.
-func CompileMinimatchPatterns(patterns []string) []*minimatch3.Matcher {
-	matchers := make([]*minimatch3.Matcher, 0, len(patterns))
+// CompileMinimatchPatterns compiles component-name patterns once for a rule,
+// bounding cached state via minimatch3.CompileGlob.
+func CompileMinimatchPatterns(patterns []string) []minimatch3.CompiledGlob {
+	matchers := make([]minimatch3.CompiledGlob, 0, len(patterns))
 	for _, pattern := range patterns {
-		matchers = append(matchers, minimatch3.New(pattern, minimatch3.Options{}))
+		matchers = append(matchers, minimatch3.CompileGlob(pattern, minimatch3.Options{}))
 	}
 	return matchers
 }
 
 // AnyMinimatch mirrors patterns.some((p) => minimatch(name, p)).
-func AnyMinimatch(name string, patterns []*minimatch3.Matcher) bool {
+func AnyMinimatch(name string, patterns []minimatch3.CompiledGlob, cache *minimatch3.GlobMatcherCache) bool {
 	for _, pattern := range patterns {
-		if pattern.Match(name) {
+		if cache.Match(pattern, name) {
 			return true
 		}
 	}
@@ -378,7 +379,7 @@ func exprHasNonWhitespaceText(node *ast.Node, depth int, inStringConcat bool) bo
 // caller passes `depth=0` for the root. Children of a JsxFragment are
 // recursed into transparently — upstream's switch has no JSXFragment case
 // for the label-text branches, but the children loop walks fragments.
-func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes []string, controlComponents []*minimatch3.Matcher, getElementType func(*ast.Node) string) bool {
+func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes []string, controlComponents []minimatch3.CompiledGlob, getElementType func(*ast.Node) string, globCache *minimatch3.GlobMatcherCache) bool {
 	if node == nil {
 		return false
 	}
@@ -437,7 +438,7 @@ func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes
 	// `indexOf`. Mirror both there.
 	if opening != nil && JsxElementHasNoChildren(node) {
 		name := getElementType(opening)
-		if IsReactComponentName(name) && !AnyMinimatch(name, controlComponents) {
+		if IsReactComponentName(name) && !AnyMinimatch(name, controlComponents, globCache) {
 			return true
 		}
 	}
@@ -447,7 +448,7 @@ func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes
 	// here — the switch in `checkElement` has no case for them, but the
 	// `node.children` loop still walks them).
 	for _, child := range reactutil.GetJsxChildren(node) {
-		if MayHaveAccessibleLabel(child, depth+1, maxDepth, labelAttributes, controlComponents, getElementType) {
+		if MayHaveAccessibleLabel(child, depth+1, maxDepth, labelAttributes, controlComponents, getElementType, globCache) {
 			return true
 		}
 	}
@@ -481,11 +482,11 @@ func MayHaveAccessibleLabel(node *ast.Node, depth, maxDepth int, labelAttributes
 // Used by `label-has-associated-control` to detect a nested form control
 // (`input`, `meter`, `output`, `progress`, `select`, `textarea`, plus any
 // user-configured `controlComponents`) inside a `<label>`.
-func MayContainChildComponent(root *ast.Node, componentName *minimatch3.Matcher, maxDepth int, getElementType func(*ast.Node) string) bool {
-	return mayContainChildComponentWalk(root, componentName, 1, maxDepth, getElementType)
+func MayContainChildComponent(root *ast.Node, componentName minimatch3.CompiledGlob, maxDepth int, getElementType func(*ast.Node) string, globCache *minimatch3.GlobMatcherCache) bool {
+	return mayContainChildComponentWalk(root, componentName, 1, maxDepth, getElementType, globCache)
 }
 
-func mayContainChildComponentWalk(node *ast.Node, componentName *minimatch3.Matcher, depth, maxDepth int, getElementType func(*ast.Node) string) bool {
+func mayContainChildComponentWalk(node *ast.Node, componentName minimatch3.CompiledGlob, depth, maxDepth int, getElementType func(*ast.Node) string, globCache *minimatch3.GlobMatcherCache) bool {
 	if node == nil {
 		return false
 	}
@@ -516,15 +517,15 @@ func mayContainChildComponentWalk(node *ast.Node, componentName *minimatch3.Matc
 		switch child.Kind {
 		case ast.KindJsxElement:
 			opening := child.AsJsxElement().OpeningElement
-			if opening != nil && componentName.Match(getElementType(opening)) {
+			if opening != nil && globCache.Match(componentName, getElementType(opening)) {
 				return true
 			}
 		case ast.KindJsxSelfClosingElement:
-			if componentName.Match(getElementType(child)) {
+			if globCache.Match(componentName, getElementType(child)) {
 				return true
 			}
 		}
-		if mayContainChildComponentWalk(child, componentName, depth+1, maxDepth, getElementType) {
+		if mayContainChildComponentWalk(child, componentName, depth+1, maxDepth, getElementType, globCache) {
 			return true
 		}
 	}

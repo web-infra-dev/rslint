@@ -8,7 +8,8 @@ import (
 )
 
 var NoDuplicateHooksRule = shared.NewRule(shared.Config{
-	Name: "jest/no-duplicate-hooks",
+	Name:   "jest/no-duplicate-hooks",
+	MayRun: utils.MayContainJestHook,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

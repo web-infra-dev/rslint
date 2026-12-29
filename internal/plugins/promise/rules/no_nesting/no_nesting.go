@@ -130,31 +130,21 @@ var NoNestingRule = rule.Rule{
 			return nil
 		}
 		ruleCtx := ctx
-		// Stack of promise-callback function nodes, closest last.
-		callbackStack := []*ast.Node{}
-
-		onEnter := func(node *ast.Node) {
-			if isPromiseCallback(node) {
-				callbackStack = append(callbackStack, node)
-			}
-		}
-		onExit := func(node *ast.Node) {
-			if isPromiseCallback(node) && len(callbackStack) > 0 {
-				callbackStack = callbackStack[:len(callbackStack)-1]
-			}
-		}
-
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      onEnter,
-			ast.KindArrowFunction:                           onEnter,
-			rule.ListenerOnExit(ast.KindFunctionExpression): onExit,
-			rule.ListenerOnExit(ast.KindArrowFunction):      onExit,
-
 			ast.KindCallExpression: func(node *ast.Node) {
-				if !isThenOrCatchCall(node) || len(callbackStack) == 0 {
+				if !isThenOrCatchCall(node) {
 					return
 				}
-				closestCallback := callbackStack[len(callbackStack)-1]
+				var closestCallback *ast.Node
+				for curr := node.Parent; curr != nil; curr = curr.Parent {
+					if isPromiseCallback(curr) {
+						closestCallback = curr
+						break
+					}
+				}
+				if closestCallback == nil {
+					return
+				}
 				if argsContainRef(node, closestCallback) {
 					return
 				}

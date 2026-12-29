@@ -39,7 +39,8 @@ type Runtime struct {
 }
 
 type Config struct {
-	Name string
+	Name   string
+	MayRun func(ctx rule.RuleContext) bool
 	// Prepare creates the framework adapter once per file.
 	Prepare func(ctx rule.RuleContext) Runtime
 }
@@ -95,9 +96,12 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Skip || runtime.IsTestCall == nil {
-				return rule.RuleListeners{}
+				return nil
 			}
 			opts := parseOptions(rawOptions)
 			// The scope is the registration call, so every argument of the call

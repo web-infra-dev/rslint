@@ -9,7 +9,8 @@ import (
 )
 
 var PreferToHaveBeenCalledRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-to-have-been-called",
+	Name:   "jest/prefer-to-have-been-called",
+	MayRun: jestUtils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) func(*ast.Node) []shared.Assertion {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return func(node *ast.Node) []shared.Assertion {

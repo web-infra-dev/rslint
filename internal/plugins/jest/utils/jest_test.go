@@ -7,7 +7,9 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -75,6 +77,53 @@ func TestJestVersionPackageLookup(t *testing.T) {
 			t.Fatalf("GetJestVersion(empty) = %q, want %q", got, DefaultJestVersion)
 		}
 	})
+}
+
+func TestMayContainJestKindPredicates(t *testing.T) {
+	t.Parallel()
+	makeCtx := func(code string, settings map[string]interface{}) rule.RuleContext {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/a.ts", PathKey: "/a.ts"}, code, core.ScriptKindTS)
+		return rule.RuleContext{SourceFile: sf, Settings: settings}
+	}
+
+	plain := makeCtx(`export const x = 1;`, nil)
+	if MayContainJestCall(plain) || MayContainJestBlock(plain) || MayContainJestTest(plain) ||
+		MayContainJestDescribe(plain) || MayContainJestHook(plain) || MayContainJestExpect(plain) ||
+		MayContainJestUtilities(plain) {
+		t.Fatal("plain file unexpectedly matched a Jest gate")
+	}
+
+	settings := map[string]interface{}{
+		"jest": map[string]interface{}{
+			"globalAliases": map[string]interface{}{
+				"describe":   []interface{}{"context"},
+				"it":         []interface{}{"spec"},
+				"beforeEach": []interface{}{"setup"},
+				"expect":     []interface{}{"assertThat"},
+				"jest":       []interface{}{"runner"},
+			},
+		},
+	}
+	if !MayContainJestDescribe(makeCtx(`context('a', () => {});`, settings)) {
+		t.Fatal("expected describe alias to pass MayContainJestDescribe")
+	}
+	if !MayContainJestTest(makeCtx(`spec('a', () => {});`, settings)) {
+		t.Fatal("expected test alias to pass MayContainJestTest")
+	}
+	if !MayContainJestHook(makeCtx(`setup(() => {});`, settings)) {
+		t.Fatal("expected hook alias to pass MayContainJestHook")
+	}
+	if !MayContainJestExpect(makeCtx(`assertThat(1).toBe(1);`, settings)) {
+		t.Fatal("expected expect alias to pass MayContainJestExpect")
+	}
+	if !MayContainJestUtilities(makeCtx(`runner.fn();`, settings)) {
+		t.Fatal("expected jest alias to pass MayContainJestUtilities")
+	}
+
+	imported := makeCtx(`import { test as myCase } from '@jest/globals'; myCase('x', () => {});`, nil)
+	if !MayContainJestTest(imported) || !MayContainJestDescribe(imported) || !MayContainJestExpect(imported) || !MayContainJestHook(imported) || !MayContainJestUtilities(imported) {
+		t.Fatal("@jest/globals import must pass all Jest gates")
+	}
 }
 
 func BenchmarkReadJestVersionFromPackageJson(b *testing.B) {

@@ -38,12 +38,21 @@ func UnwrapIteratorExpression(node *ast.Node) *ast.Node {
 	return ast.SkipOuterExpressions(node, ast.OEKParentheses|ast.OEKAssertions|ast.OEKExpressionsWithTypeArguments)
 }
 
+type iteratorConstCacheKey struct{}
+type syncGeneratorCacheKey struct{}
+
+type iteratorExprState struct {
+	visited  map[*ast.Symbol]struct{}
+	hitCycle bool
+}
+
 // IsIteratorExpression reports whether the expression produces a known iterator.
 func IsIteratorExpression(ctx *rule.RuleContext, expression *ast.Node) bool {
 	if ctx == nil {
 		return false
 	}
-	return isIteratorExpression(ctx, expression, nil)
+	var state iteratorExprState
+	return isIteratorExpression(ctx, expression, &state)
 }
 
 // MatchLazyIteratorHelperCall matches a lazy helper called on a known iterator.
@@ -65,7 +74,7 @@ func IsLazyIteratorHelperCall(ctx *rule.RuleContext, node *ast.Node) bool {
 	return ok
 }
 
-func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited map[*ast.Symbol]struct{}) bool {
+func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, state *iteratorExprState) bool {
 	node := UnwrapIteratorExpression(expression)
 	if node == nil {
 		return false
@@ -73,21 +82,46 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 
 	switch node.Kind {
 	case ast.KindCallExpression:
-		if isIteratorCall(ctx, node, visited) {
+		if isIteratorCall(ctx, node, state) {
 			return true
 		}
 	case ast.KindIdentifier:
-		symbol := ctx.Refs.ResolveInFile(node)
+		var symbol *ast.Symbol
+		if ctx.Refs != nil {
+			symbol = ctx.Refs.ResolveInFile(node)
+		}
 		if value := constUnannotatedInitializerOfSymbol(symbol); value != nil {
-			if visited != nil {
-				if _, seen := visited[symbol]; seen {
+			constCache := rule.CachedByFile(*ctx, iteratorConstCacheKey{}, func() map[*ast.Symbol]bool {
+				return make(map[*ast.Symbol]bool)
+			})
+			if cached, ok := constCache[symbol]; ok {
+				if cached {
+					return true
+				}
+				if node == expression {
+					return isKnownIteratorIdentifierType(ctx, expression, symbol, false)
+				}
+				return isKnownIteratorType(ctx, expression)
+			}
+			if state.visited != nil {
+				if _, seen := state.visited[symbol]; seen {
+					state.hitCycle = true
 					return false
 				}
 			} else {
-				visited = make(map[*ast.Symbol]struct{}, 4)
+				state.visited = make(map[*ast.Symbol]struct{}, 4)
 			}
-			visited[symbol] = struct{}{}
-			if isIteratorExpression(ctx, value, visited) && bindingIsUnchanged(ctx, symbol) {
+			state.visited[symbol] = struct{}{}
+			prevHit := state.hitCycle
+			state.hitCycle = false
+			isIter := isIteratorExpression(ctx, value, state) && bindingIsUnchanged(ctx, symbol)
+			childHit := state.hitCycle
+			state.hitCycle = prevHit || childHit
+			delete(state.visited, symbol)
+			if !childHit {
+				constCache[symbol] = isIter
+			}
+			if isIter {
 				return true
 			}
 			if node == expression {
@@ -100,7 +134,7 @@ func isIteratorExpression(ctx *rule.RuleContext, expression *ast.Node, visited m
 	return isKnownIteratorType(ctx, expression)
 }
 
-func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {
+func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, state *iteratorExprState) bool {
 	call, ok := MatchDotMethodCall(node, iteratorMethodCall)
 	if ok {
 		args := node.Arguments()
@@ -114,12 +148,12 @@ func isIteratorCall(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symb
 			return len(args) == 0 || (len(args) == 1 && args[0].Kind != ast.KindSpreadElement)
 		}
 		return len(args) > 0 && matchesMethodName(method, lazyIteratorHelperCall) &&
-			isIteratorExpression(ctx, call.Object, visited)
+			isIteratorExpression(ctx, call.Object, state)
 	}
 	if ast.IsOptionalChainRoot(node) {
 		return false
 	}
-	return isSynchronousGenerator(ctx, node.Expression(), visited)
+	return isSynchronousGenerator(ctx, node.Expression(), state)
 }
 
 func isGlobalIterator(ctx *rule.RuleContext, node *ast.Node) bool {
@@ -139,7 +173,7 @@ func isGlobalIterator(ctx *rule.RuleContext, node *ast.Node) bool {
 
 func isGlobalName(ctx *rule.RuleContext, node *ast.Node, name string) bool {
 	return node != nil && node.Kind == ast.KindIdentifier && node.Text() == name &&
-		ctx.Globals.Access(name).IsDeclared() && ctx.Refs.IsGlobalReference(node)
+		ctx.Globals.Access(name).IsDeclared() && ctx.Refs != nil && ctx.Refs.IsGlobalReference(node)
 }
 
 // singleAuthoredDeclaration returns symbol's unique authored declaration,
@@ -192,6 +226,9 @@ func constUnannotatedInitializerOfSymbol(symbol *ast.Symbol) *ast.Node {
 type unchangedBindingCacheKey struct{}
 
 func bindingIsUnchanged(ctx *rule.RuleContext, symbol *ast.Symbol) bool {
+	if ctx.Refs == nil || symbol == nil {
+		return false
+	}
 	// Several loop headers can share one binding with many references.
 	cache := rule.CachedByFile(*ctx, unchangedBindingCacheKey{}, func() map[*ast.Symbol]bool {
 		return make(map[*ast.Symbol]bool)
@@ -209,7 +246,7 @@ func isSynchronousGeneratorFunction(node *ast.Node) bool {
 	return body != nil && body.AsteriskToken != nil && !ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync)
 }
 
-func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*ast.Symbol]struct{}) bool {
+func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, state *iteratorExprState) bool {
 	node = UnwrapIteratorExpression(node)
 	if node == nil {
 		return false
@@ -218,6 +255,9 @@ func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*
 	case ast.KindFunctionDeclaration, ast.KindFunctionExpression:
 		return isSynchronousGeneratorFunction(node)
 	case ast.KindIdentifier:
+		if ctx.Refs == nil {
+			return false
+		}
 		symbol := ctx.Refs.ResolveInFile(node)
 		decl := singleAuthoredDeclaration(symbol)
 		if decl == nil {
@@ -231,15 +271,31 @@ func isSynchronousGenerator(ctx *rule.RuleContext, node *ast.Node, visited map[*
 			if value == nil {
 				return false
 			}
-			if visited != nil {
-				if _, seen := visited[symbol]; seen {
+			genCache := rule.CachedByFile(*ctx, syncGeneratorCacheKey{}, func() map[*ast.Symbol]bool {
+				return make(map[*ast.Symbol]bool)
+			})
+			if cached, ok := genCache[symbol]; ok {
+				return cached
+			}
+			if state.visited != nil {
+				if _, seen := state.visited[symbol]; seen {
+					state.hitCycle = true
 					return false
 				}
 			} else {
-				visited = make(map[*ast.Symbol]struct{}, 4)
+				state.visited = make(map[*ast.Symbol]struct{}, 4)
 			}
-			visited[symbol] = struct{}{}
-			return isSynchronousGenerator(ctx, value, visited) && bindingIsUnchanged(ctx, symbol)
+			state.visited[symbol] = struct{}{}
+			prevHit := state.hitCycle
+			state.hitCycle = false
+			isGen := isSynchronousGenerator(ctx, value, state) && bindingIsUnchanged(ctx, symbol)
+			childHit := state.hitCycle
+			state.hitCycle = prevHit || childHit
+			delete(state.visited, symbol)
+			if !childHit {
+				genCache[symbol] = isGen
+			}
+			return isGen
 		}
 	}
 	return false

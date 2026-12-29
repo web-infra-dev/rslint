@@ -140,7 +140,10 @@ func isJestFnCall(_ rule.RuleContext) func(*ast.Node) (*ast.Node, bool) {
 }
 
 var PreferSpyOnRule = sharedPreferSpyOn.NewRule(sharedPreferSpyOn.Config{
-	Name:    "jest/prefer-spy-on",
+	Name: "jest/prefer-spy-on",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "jest") && rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fn")
+	},
 	Message: buildUseJestSpyOnMessage(),
 	Prepare: isJestFnCall,
 	Fix:     buildSpyOnFixes,

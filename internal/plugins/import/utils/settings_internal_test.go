@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"weak"
@@ -3160,4 +3161,56 @@ func TestPlatformRelativePath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSettingsForEnvironmentCache(t *testing.T) {
+	t.Parallel()
+
+	// Empty or unrelated settings return the read-only default singleton.
+	if got := SettingsFor(rule.RuleContext{}); got != defaultModuleSettings {
+		t.Fatal("empty settings did not return defaultModuleSettings singleton")
+	}
+	unrelatedEnv := &rule.RuleEnvironment{Settings: map[string]interface{}{"react": map[string]interface{}{"version": "18"}}}
+	unrelatedCtx := rule.RuleContext{Settings: unrelatedEnv.Settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", unrelatedEnv))
+	if got := SettingsFor(unrelatedCtx); got != defaultModuleSettings {
+		t.Fatal("non-import settings did not return defaultModuleSettings singleton")
+	}
+
+	// Bound RuleEnvironment reuses one compiled *ModuleSettings across files and goroutines.
+	env1 := &rule.RuleEnvironment{Settings: map[string]interface{}{
+		"import/internal-regex": "^@app/",
+		"import/core-modules":   []interface{}{"virtual:mod"},
+	}}
+	env2 := &rule.RuleEnvironment{Settings: map[string]interface{}{
+		"import/internal-regex": "^@other/",
+	}}
+
+	ctx1a := rule.RuleContext{Settings: env1.Settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env1))
+	ctx1b := rule.RuleContext{Settings: env1.Settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env1))
+	ctx2 := rule.RuleContext{Settings: env2.Settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env2))
+
+	first := SettingsFor(ctx1a)
+	if !first.IsInternalSpecifier("@app/x") || !first.IsConfiguredCoreModule("virtual:mod") {
+		t.Fatal("compiled settings did not preserve import/internal-regex and import/core-modules")
+	}
+	if second := SettingsFor(ctx1b); second != first {
+		t.Fatal("same RuleEnvironment across files did not reuse *ModuleSettings")
+	}
+	other := SettingsFor(ctx2)
+	if other == first || !other.IsInternalSpecifier("@other/x") || other.IsInternalSpecifier("@app/x") {
+		t.Fatal("different RuleEnvironments must not share *ModuleSettings")
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 16 {
+				c := rule.RuleContext{Settings: env1.Settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env1))
+				if got := SettingsFor(c); got != first {
+					t.Errorf("concurrent SettingsFor returned different pointer")
+				}
+			}
+		})
+	}
+	wg.Wait()
 }

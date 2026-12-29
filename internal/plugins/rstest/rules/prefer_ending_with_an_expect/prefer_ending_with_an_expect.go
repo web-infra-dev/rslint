@@ -129,7 +129,8 @@ func chainHeadCall(node *ast.Node) *ast.Node {
 }
 
 var PreferEndingWithAnExpectRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-ending-with-an-expect",
+	Name:   "rstest/prefer-ending-with-an-expect",
+	MayRun: rstestUtils.MayContainRstestTest,
 	// Rstest ships both `expect` and `assert` (chai) as globals
 	// (packages/core/src/utils/constants.ts globalApiList), so the default
 	// asserting functions match rstest/expect-expect rather than jest.

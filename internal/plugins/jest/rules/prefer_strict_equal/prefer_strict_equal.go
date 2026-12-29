@@ -8,7 +8,8 @@ import (
 )
 
 var PreferStrictEqualRule = shared.NewRule(shared.Config{
-	Name: "jest/prefer-strict-equal",
+	Name:   "jest/prefer-strict-equal",
+	MayRun: utils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) *shared.ExpectCall {

@@ -14,10 +14,10 @@ func sourceMayContainConditionalRstestExpect(sourceFile *ast.SourceFile) bool {
 
 var NoConditionalExpectRule = shared.NewRule(shared.Config{
 	Name: "rstest/no-conditional-expect",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return sourceMayContainConditionalRstestExpect(ctx.SourceFile)
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
-		if !sourceMayContainConditionalRstestExpect(ctx.SourceFile) {
-			return shared.Runtime{Skip: true}
-		}
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{
 			TestCallbackFunctions: analysis.Callbacks().Functions,

@@ -29,12 +29,13 @@ var PreferModernMathApisRule = rule.Rule{
 		if !hasLog && !hasSqrt {
 			return nil
 		}
+		ruleCtx := ctx
 		listeners := rule.RuleListeners{}
 		if hasLog {
-			listeners[ast.KindBinaryExpression] = func(node *ast.Node) { checkLog(ctx, node) }
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) { checkLog(ruleCtx, node) }
 		}
 		if hasSqrt {
-			listeners[ast.KindCallExpression] = func(node *ast.Node) { checkSqrt(&ctx, node) }
+			listeners[ast.KindCallExpression] = func(node *ast.Node) { checkSqrt(&ruleCtx, node) }
 		}
 		return listeners
 	},

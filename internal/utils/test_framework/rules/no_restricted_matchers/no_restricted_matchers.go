@@ -24,6 +24,7 @@ type Runtime struct {
 
 type Config struct {
 	Name      string
+	MayRun    func(rule.RuleContext) bool
 	Prepare   func(rule.RuleContext) Runtime
 	Modifiers map[string]bool
 }
@@ -124,6 +125,9 @@ func NewRule(config Config) rule.Rule {
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			restrictions := resolveOptions(ctx, options)
 			if len(restrictions) == 0 {
+				return nil
+			}
+			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
 			return runNoRestrictedMatchers(ctx, config, restrictions)

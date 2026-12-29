@@ -17,20 +17,24 @@ var BetterDomTraversingRule = rule.Rule{
 	Name:   "unicorn/better-dom-traversing",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "childNodes", "children", "parentElement", "querySelector") {
+		hasChild := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "childNodes", "children")
+		hasParent := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parentElement")
+		hasSelector := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "querySelector")
+		if !hasChild && !hasParent && !hasSelector {
 			return nil
 		}
+		ruleCtx := ctx
 		listeners := rule.RuleListeners{}
-		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "childNodes", "children") {
-			listeners[ast.KindElementAccessExpression] = func(node *ast.Node) { checkIndexedChild(&ctx, node) }
+		if hasChild {
+			listeners[ast.KindElementAccessExpression] = func(node *ast.Node) { checkIndexedChild(&ruleCtx, node) }
 		}
-		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parentElement") {
-			checkParent := func(node *ast.Node) { checkParentChain(&ctx, node) }
+		if hasParent {
+			checkParent := func(node *ast.Node) { checkParentChain(&ruleCtx, node) }
 			listeners[ast.KindPropertyAccessExpression] = checkParent
 			listeners[ast.KindQualifiedName] = checkParent
 		}
-		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "querySelector") {
-			listeners[ast.KindCallExpression] = func(node *ast.Node) { checkSelectorChain(&ctx, node) }
+		if hasSelector {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) { checkSelectorChain(&ruleCtx, node) }
 		}
 		return listeners
 	},

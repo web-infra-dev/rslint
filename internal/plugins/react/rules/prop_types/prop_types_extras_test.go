@@ -124,3 +124,70 @@ func TestPropTypesRuleExtras(t *testing.T) {
 			{Code: `const A = {}; A.X = props => <div>{props.outer}</div>; A.X.propTypes = { outer: PropTypes.string }; { const A = {}; A.X = props => <div>{props.outer}</div>; A.X.propTypes = { inner: PropTypes.string }; }`, Tsx: true, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'outer' is missing in props validation`}}},
 		})
 }
+
+func TestPropTypesDiamondDAGAndCopyOnWrite(t *testing.T) {
+	const depth = 35
+
+	var tsDiamond strings.Builder
+	tsDiamond.WriteString("type T0 = { name: string };\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&tsDiamond, "type T%d = T%d & T%d;\n", i, i-1, i-1)
+	}
+
+	var ifaceDiamond strings.Builder
+	ifaceDiamond.WriteString("interface I0 { name: string }\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&ifaceDiamond, "interface I%d extends I%d, I%d {}\n", i, i-1, i-1)
+	}
+
+	var oneOfDiamond strings.Builder
+	oneOfDiamond.WriteString("const V0 = PropTypes.shape({ name: PropTypes.string });\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&oneOfDiamond, "const V%d = PropTypes.oneOfType([V%d, V%d]);\n", i, i-1, i-1)
+	}
+
+	var shapeDiamond strings.Builder
+	shapeDiamond.WriteString("const S0 = PropTypes.shape({ name: PropTypes.string });\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&shapeDiamond, "const S%d = PropTypes.shape({ left: S%d, right: S%d });\n", i, i-1, i-1)
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PropTypesRule,
+		[]rule_tester.ValidTestCase{
+			{Code: tsDiamond.String() + fmt.Sprintf("function C(props: T%d) { return <div>{props.name}</div>; }", depth), Tsx: true},
+			{Code: ifaceDiamond.String() + fmt.Sprintf("function C(props: I%d) { return <div>{props.name}</div>; }", depth), Tsx: true},
+			{Code: oneOfDiamond.String() + fmt.Sprintf("function C(props) { return <div>{props.user.name}</div>; } C.propTypes = { user: V%d };", depth), Tsx: true},
+			{Code: shapeDiamond.String() + fmt.Sprintf("function C(props) { return <div>{props.tree.left.right}</div>; } C.propTypes = { tree: S%d };", depth), Tsx: true},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   tsDiamond.String() + fmt.Sprintf("function C(props: T%d) { return <div>{props.missing}</div>; }", depth),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}},
+			},
+			{
+				Code:   ifaceDiamond.String() + fmt.Sprintf("function C(props: I%d) { return <div>{props.missing}</div>; }", depth),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'missing' is missing in props validation`}},
+			},
+			{
+				Code:   oneOfDiamond.String() + fmt.Sprintf("function C(props) { return <div>{props.user.missing}</div>; } C.propTypes = { user: V%d };", depth),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'user.missing' is missing in props validation`}},
+			},
+			{
+				Code:   shapeDiamond.String() + fmt.Sprintf("function C(props) { return <div>{props.tree.missing}</div>; } C.propTypes = { tree: S%d };", depth),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'tree.missing' is missing in props validation`}},
+			},
+			// Copy-on-write isolation: React.FC<Shared> adds implicit children only to A, never mutating Shared for B.
+			{
+				Code: `import React from 'react';
+type Shared = { name: string };
+const A: React.FC<Shared> = props => <div>{props.name}{props.children}</div>;
+function B(props: Shared) { return <div>{props.name}{props.children}</div>; }`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingPropType", Message: `'children' is missing in props validation`}},
+			},
+		})
+}

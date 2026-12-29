@@ -10,7 +10,8 @@ import (
 )
 
 var NoIdenticalTitleRule = shared.NewRule(shared.Config{
-	Name: "jest/no-identical-title",
+	Name:   "jest/no-identical-title",
+	MayRun: jestUtils.MayContainJestBlock,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

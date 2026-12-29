@@ -29,7 +29,7 @@ type pascalCaseOptions struct {
 // compiledPattern preserves the exact-name shortcut alongside minimatch.
 type compiledPattern struct {
 	raw     string
-	matcher *minimatch3.Matcher
+	matcher minimatch3.CompiledGlob
 }
 
 func parseOptions(opts []any) pascalCaseOptions {
@@ -44,7 +44,7 @@ func parseOptions(opts []any) pascalCaseOptions {
 	if raw, ok := optsMap["ignore"].([]interface{}); ok {
 		for _, entry := range raw {
 			if s, ok := entry.(string); ok {
-				cfg.ignore = append(cfg.ignore, compiledPattern{raw: s, matcher: minimatch3.New(s, minimatch3.Options{NoGlobStar: true})})
+				cfg.ignore = append(cfg.ignore, compiledPattern{raw: s, matcher: minimatch3.CompileGlob(s, minimatch3.Options{NoGlobStar: true})})
 			}
 		}
 	}
@@ -145,12 +145,12 @@ func testAllCaps(name string) bool {
 	return testUpperCase(last) || testDigit(last)
 }
 
-func ignoreCheck(patterns []compiledPattern, name string) bool {
+func ignoreCheck(patterns []compiledPattern, name string, globCache *minimatch3.GlobMatcherCache) bool {
 	for _, p := range patterns {
 		if name == p.raw {
 			return true
 		}
-		if p.matcher.Match(name) {
+		if globCache.Match(p.matcher, name) {
 			return true
 		}
 	}
@@ -173,6 +173,7 @@ var JsxPascalCaseRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := getOptions(ctx, options)
+		var globCache minimatch3.GlobMatcherCache
 
 		check := func(element *ast.Node) {
 			if reactutil.IsDOMComponent(element) {
@@ -201,7 +202,7 @@ var JsxPascalCaseRule = rule.Rule{
 				if len([]rune(splitName)) == 1 {
 					return
 				}
-				isIgnored := ignoreCheck(cfg.ignore, splitName)
+				isIgnored := ignoreCheck(cfg.ignore, splitName, &globCache)
 
 				checkName := splitName
 				if cfg.allowLeadingUnderscore && strings.HasPrefix(splitName, "_") {

@@ -19,7 +19,10 @@ var schemaJSON []byte
 // when the test callback settles, before any afterEach hook runs, so an
 // afterEach or beforeAll hook cannot set a requirement for the test.
 var PreferExpectAssertionsRule = shared.NewRule(shared.Config{
-	Name:                  "rstest/prefer-expect-assertions",
+	Name: "rstest/prefer-expect-assertions",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return rstest.MayContainRstestTest(ctx) || rstest.MayContainRstestExpect(ctx)
+	},
 	Schema:                schemaJSON,
 	CoveringHooks:         []string{"beforeEach"},
 	DisallowHasAssertions: true,

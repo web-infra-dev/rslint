@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_disabled_tests"
 )
@@ -52,6 +53,9 @@ func isPendingCall(node *ast.Node, ctx rule.RuleContext) bool {
 
 var NoDisabledTestsRule = shared.NewRule(shared.Config{
 	Name: "jest/no-disabled-tests",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return utils.MayContainJestBlock(ctx) || internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "pending")
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -35,6 +35,7 @@ type Runtime struct {
 type Config struct {
 	Name    string
 	Message rule.RuleMessage
+	MayRun  func(ctx rule.RuleContext) bool
 	// Prepare creates the framework adapter once per file.
 	Prepare func(ctx rule.RuleContext) Runtime
 }
@@ -105,6 +106,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			checked := map[*ast.Node]bool{}
 

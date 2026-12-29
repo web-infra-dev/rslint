@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	shared "github.com/web-infra-dev/rslint/internal/utils/test_framework/rules/no_unneeded_async_expect_function"
 )
 
@@ -16,6 +17,9 @@ func hasPromiseExpectModifier(jestFnCall *jestUtils.ParsedJestFnCall) bool {
 
 var NoUnneededAsyncExpectFunctionRule = shared.NewRule(shared.Config{
 	Name: "jest/no-unneeded-async-expect-function",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return jestUtils.MayContainJestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async")
+	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{ParseExpect: func(node *ast.Node) *ast.Node {

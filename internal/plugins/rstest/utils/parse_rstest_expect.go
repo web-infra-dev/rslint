@@ -697,6 +697,9 @@ func rstestExpectRootMatch(
 			symbol,
 			analysis,
 		)
+		if analysis.expectRoots == nil {
+			analysis.expectRoots = map[*ast.Symbol]rstestExpectRoot{}
+		}
 		analysis.expectRoots[symbol] = rootInfo
 	}
 	switch rootInfo.Kind {

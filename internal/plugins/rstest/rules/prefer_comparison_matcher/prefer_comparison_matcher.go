@@ -10,7 +10,8 @@ import (
 )
 
 var PreferComparisonMatcherRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-comparison-matcher",
+	Name:   "rstest/prefer-comparison-matcher",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	// !(a > b) is not a <= b when either operand is NaN.
 	PreserveNegation: true,
 	// Numeric matchers reject coercion, which cannot be ruled out without type information.

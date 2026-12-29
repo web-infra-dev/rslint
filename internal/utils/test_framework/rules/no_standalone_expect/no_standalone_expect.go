@@ -86,6 +86,7 @@ type Runtime struct {
 type Config struct {
 	Name    string
 	Schema  *rule.Schema
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 }
 
@@ -201,17 +202,29 @@ func getTestScopeRange(node *ast.Node) (int, int, bool) {
 	return 0, 0, false
 }
 
+func resolveAdditionalTestBlockFunctions(ctx rule.RuleContext, rawOptions []any) map[string]struct{} {
+	if len(rawOptions) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() map[string]struct{} {
+		return parseAdditionalTestBlockFunctions(rawOptions)
+	})
+}
+
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: config.Schema,
 		Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			if runtime.Skip {
-				return rule.RuleListeners{}
+				return nil
 			}
 
-			additionalTestBlockFunctions := parseAdditionalTestBlockFunctions(rawOptions)
+			additionalTestBlockFunctions := resolveAdditionalTestBlockFunctions(ctx, rawOptions)
 			scopeStack := make([]scopeEntry, 0, 8)
 
 			isCustomTestBlockFunction := func(node *ast.Node) bool {

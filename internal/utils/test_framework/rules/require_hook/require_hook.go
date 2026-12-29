@@ -251,12 +251,21 @@ func describeCallbackArg(args []*ast.Node, allowOptionsBeforeCallback bool) *ast
 	return second
 }
 
+func resolveOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return Options{}
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
+}
+
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			opts := parseOptions(options)
+			opts := resolveOptions(ctx, options)
 			runtime := config.Prepare(ctx)
 
 			// Statements are checked where the traversal reaches them rather

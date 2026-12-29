@@ -8,7 +8,8 @@ import (
 )
 
 var NoDisabledTestsRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-disabled-tests",
+	Name:   "rstest/no-disabled-tests",
+	MayRun: rstestUtils.MayContainRstestBlock,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -168,4 +169,86 @@ func ResolveRstestFunctionReference(
 	ctx rule.RuleContext,
 ) (string, *ast.Node, RstestImportMode) {
 	return ResolveFunctionReferenceForModules(node, localName, localNode, ctx, RstestCoreImportModules)
+}
+
+var (
+	rstestCallNames = [...]string{
+		"test", "it", "describe",
+		"beforeAll", "beforeEach", "afterEach", "afterAll",
+		"expect", "assert",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestFnCallNames = [...]string{
+		"test", "it", "describe",
+		"beforeAll", "beforeEach", "afterEach", "afterAll",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestBlockNames = [...]string{
+		"test", "it", "describe",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestTestNames = [...]string{
+		"test", "it",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestDescribeNames = [...]string{
+		"describe", "test",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestExpectNames = [...]string{
+		"expect", "test", "it",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
+	}
+	rstestUtilitiesNames = [...]string{
+		"rs", "rstest",
+		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule,
+	}
+)
+
+// MayContainRstestCall reports whether ctx.SourceFile may contain any Rstest
+// registration, hook, expect, or assert call.
+func MayContainRstestCall(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestCallNames[:]...)
+}
+
+// MayContainRstestFnCall reports whether ctx.SourceFile may contain any Rstest
+// test, describe, or hook registration call.
+func MayContainRstestFnCall(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestFnCallNames[:]...)
+}
+
+// MayContainRstestBlock reports whether ctx.SourceFile may contain an Rstest
+// test or describe block.
+func MayContainRstestBlock(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestBlockNames[:]...)
+}
+
+// MayContainRstestTest reports whether ctx.SourceFile may contain an Rstest
+// test registration.
+func MayContainRstestTest(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestTestNames[:]...)
+}
+
+// MayContainRstestDescribe reports whether ctx.SourceFile may contain an Rstest
+// describe registration (including Playwright `test.describe`).
+func MayContainRstestDescribe(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestDescribeNames[:]...)
+}
+
+// MayContainRstestHook reports whether ctx.SourceFile may contain an Rstest
+// lifecycle hook registration.
+func MayContainRstestHook(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || testFramework.SourceFileMentionsHook(ctx.SourceFile)
+}
+
+// MayContainRstestExpect reports whether ctx.SourceFile may contain an Rstest
+// expect call (including test-context `ctx.expect`).
+func MayContainRstestExpect(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestExpectNames[:]...)
+}
+
+// MayContainRstestUtilities reports whether ctx.SourceFile may reference
+// Rstest's `rs` / `rstest` utilities object.
+func MayContainRstestUtilities(ctx rule.RuleContext) bool {
+	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestUtilitiesNames[:]...)
 }

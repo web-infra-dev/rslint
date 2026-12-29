@@ -8,7 +8,8 @@ import (
 )
 
 var RequireToThrowMessageRule = shared.NewRule(shared.Config{
-	Name: "jest/require-to-throw-message",
+	Name:   "jest/require-to-throw-message",
+	MayRun: utils.MayContainJestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)
 		return shared.Runtime{

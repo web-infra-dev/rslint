@@ -21,17 +21,83 @@ var (
 )
 
 type handlerTiming struct {
-	suspended map[*ast.Node]bool
-	loops     map[*ast.Node]bool
+	// firstSuspension caches the earliest post-order suspension node
+	// (await, yield, or `for await`) whose enclosing execution context is the
+	// key handler, or nil when none exists.
+	firstSuspension map[*ast.Node]*ast.Node
+	loops           map[*ast.Node]bool
 }
 
-func (timing *handlerTiming) markSuspended(node *ast.Node) {
-	if handler, _ := enclosingExecutionContext(node); handler != nil {
-		if timing.suspended == nil {
-			timing.suspended = make(map[*ast.Node]bool)
-		}
-		timing.suspended[handler] = true
+func (timing *handlerTiming) hasSuspensionBefore(node, handler *ast.Node) bool {
+	if handler == nil {
+		return false
 	}
+	first, known := timing.firstSuspension[handler]
+	if !known {
+		first = findFirstSuspensionInHandler(handler)
+		if timing.firstSuspension == nil {
+			timing.firstSuspension = make(map[*ast.Node]*ast.Node)
+		}
+		timing.firstSuspension[handler] = first
+	}
+	return nodeExitsBefore(first, node, handler)
+}
+
+func findFirstSuspensionInHandler(handler *ast.Node) *ast.Node {
+	var found *ast.Node
+	var walk func(node *ast.Node) bool
+	walk = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if ast.IsFunctionLikeDeclaration(node) || ast.IsPropertyDeclaration(node) {
+			if node.ForEachChild(func(child *ast.Node) bool {
+				return !startsExecutionContext(node, child) && walk(child)
+			}) {
+				return true
+			}
+		} else if node.ForEachChild(walk) {
+			return true
+		}
+		switch node.Kind {
+		case ast.KindAwaitExpression, ast.KindYieldExpression:
+			found = node
+			return true
+		case ast.KindForOfStatement:
+			if isAsyncIteration(node) {
+				found = node
+				return true
+			}
+		}
+		return false
+	}
+	if ast.IsFunctionLikeDeclaration(handler) || ast.IsPropertyDeclaration(handler) {
+		handler.ForEachChild(func(child *ast.Node) bool {
+			return startsExecutionContext(handler, child) && walk(child)
+		})
+	} else {
+		walk(handler)
+	}
+	return found
+}
+
+// nodeExitsBefore reports whether AST node a exits strictly before b in a
+// post-order traversal of stop.
+func nodeExitsBefore(a, b, stop *ast.Node) bool {
+	if a == nil || b == nil || a == b {
+		return false
+	}
+	for curr := b.Parent; curr != nil && curr != stop; curr = curr.Parent {
+		if curr == a {
+			return false
+		}
+	}
+	for curr := a.Parent; curr != nil && curr != stop; curr = curr.Parent {
+		if curr == b {
+			return true
+		}
+	}
+	return a.Pos() < b.Pos()
 }
 
 func (timing *handlerTiming) lateCall(node, handler *ast.Node) rule.RuleMessage {
@@ -46,7 +112,7 @@ func (timing *handlerTiming) lateCall(node, handler *ast.Node) rule.RuleMessage 
 		}
 		return rule.RuleMessage{}
 	}
-	if timing.suspended[handler] || flags&ast.FunctionFlagsAsync != 0 && timing.isInsideSuspendingLoop(node, handler) {
+	if timing.hasSuspensionBefore(node, handler) || flags&ast.FunctionFlagsAsync != 0 && timing.isInsideSuspendingLoop(node, handler) {
 		return afterSuspension
 	}
 	return rule.RuleMessage{}

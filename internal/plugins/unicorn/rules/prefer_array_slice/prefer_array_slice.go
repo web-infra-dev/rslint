@@ -2,6 +2,9 @@
 package prefer_array_slice
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -52,13 +55,31 @@ var PreferArraySliceRule = rule.Rule{
 			return nil
 		}
 
+		ruleCtx := ctx
+		var spliceAccesses []*ast.Node
 		return rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindPropertyAccessExpression): func(node *ast.Node) {
+			ast.KindPropertyAccessExpression: func(node *ast.Node) {
 				name := node.AsPropertyAccessExpression().Name()
 				if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "splice" {
 					return
 				}
-				checkSpliceAccess(ctx, node)
+				spliceAccesses = append(spliceAccesses, node)
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(spliceAccesses) == 0 {
+					return
+				}
+				if len(spliceAccesses) > 1 {
+					slices.SortFunc(spliceAccesses, func(a, b *ast.Node) int {
+						if d := cmp.Compare(a.End(), b.End()); d != 0 {
+							return d
+						}
+						return cmp.Compare(b.Pos(), a.Pos())
+					})
+				}
+				for _, node := range spliceAccesses {
+					checkSpliceAccess(ruleCtx, node)
+				}
 			},
 		}
 	},

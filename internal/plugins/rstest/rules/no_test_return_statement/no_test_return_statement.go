@@ -12,7 +12,8 @@ import (
 // itself. The message therefore states the convention without claiming the
 // test is broken.
 var NoTestReturnStatementRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-test-return-statement",
+	Name:   "rstest/no-test-return-statement",
+	MayRun: rstestUtils.MayContainRstestTest,
 	Message: rule.RuleMessage{
 		Id:          "noTestReturnStatement",
 		Description: "Return statements are not allowed in tests",

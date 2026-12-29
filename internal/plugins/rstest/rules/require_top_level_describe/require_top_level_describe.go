@@ -8,7 +8,8 @@ import (
 )
 
 var RequireTopLevelDescribeRule = shared.NewRule(shared.Config{
-	Name: "rstest/require-top-level-describe",
+	Name:   "rstest/require-top-level-describe",
+	MayRun: rstestUtils.MayContainRstestFnCall,
 	Messages: shared.Messages{
 		UnexpectedTestCase: "All test cases must be wrapped in a describe block",
 		UnexpectedHook:     "All hooks must be wrapped in a describe block",

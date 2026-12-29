@@ -12,6 +12,9 @@ import (
 // Source: eslint-plugin-jest v29.16.6, no-untyped-mock-factory.
 var NoUntypedMockFactoryRule = shared.NewRule(shared.Config{
 	Name: "jest/no-untyped-mock-factory",
+	MayRun: func(ctx rule.RuleContext) bool {
+		return jestUtils.MayContainJestUtilities(ctx) && utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "mock", "doMock")
+	},
 	CanFixCallee: func(ctx rule.RuleContext, node *ast.Node) bool {
 		parsed := jestUtils.GetJestCallAnalysis(ctx).ParseFnCall(node)
 		if parsed == nil || parsed.Head.Local.Node == nil || ctx.Refs == nil {

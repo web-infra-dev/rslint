@@ -8,7 +8,8 @@ import (
 )
 
 var NoIdenticalTitleRule = shared.NewRule(shared.Config{
-	Name: "rstest/no-identical-title",
+	Name:   "rstest/no-identical-title",
+	MayRun: rstestUtils.MayContainRstestBlock,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{

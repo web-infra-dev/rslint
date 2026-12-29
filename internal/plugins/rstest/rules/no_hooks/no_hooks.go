@@ -9,6 +9,7 @@ import (
 
 var NoHooksRule = shared.NewRule(shared.Config{
 	Name:             "rstest/no-hooks",
+	MayRun:           rstestUtils.MayContainRstestHook,
 	RequiresTypeInfo: true,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)

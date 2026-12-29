@@ -1,7 +1,10 @@
 package utils
 
 import (
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
@@ -187,5 +190,94 @@ func TestGetRstestCallAnalysisSharesFileScopedStaticEvaluator(t *testing.T) {
 	}
 	if analysis.ctx.Globals.Access("String").IsDeclared() {
 		t.Fatal("analysis dropped configured Globals")
+	}
+}
+
+func TestRstestCallAnalysisIsLazyAndSkipsNonRstestFiles(t *testing.T) {
+	t.Parallel()
+
+	testSF := parseAnalysisCacheFixture()
+	analysis := GetRstestCallAnalysis(rule.RuleContext{SourceFile: testSF}.WithFileCache(rule.NewFileCache()))
+	if analysis.indexed || analysis.candidates != nil || analysis.fnCalls != nil || analysis.expectCalls != nil {
+		t.Fatal("GetRstestCallAnalysis eagerly indexed or allocated maps before first query")
+	}
+
+	plainSF := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/plain.ts", PathKey: "/plain.ts"},
+		`export function add(a: number, b: number) { return a + b; } add(1, 2);`,
+		core.ScriptKindTS,
+	)
+	plain := GetRstestCallAnalysis(rule.RuleContext{SourceFile: plainSF}.WithFileCache(rule.NewFileCache()))
+	var call *ast.Node
+	var walk func(*ast.Node) bool
+	walk = func(node *ast.Node) bool {
+		if call == nil && node.Kind == ast.KindCallExpression {
+			call = node
+			return true
+		}
+		return node.ForEachChild(walk)
+	}
+	plainSF.AsNode().ForEachChild(walk)
+	if call == nil {
+		t.Fatal("expected add(1, 2) call")
+	}
+	if plain.ParseFnCall(call) != nil || plain.IsExpectCall(call) || plain.IsAssertCall(call) {
+		t.Fatal("non-rstest file unexpectedly matched Rstest API")
+	}
+	if plain.mayContainRstest || plain.candidates != nil || plain.fnCalls != nil || plain.calls != nil {
+		t.Fatal("non-rstest file unexpectedly ran source-file indexing")
+	}
+}
+
+func TestRstestCallAnalysisAliasPropagationLinearTime(t *testing.T) {
+	t.Parallel()
+
+	const n = 2000
+	var sb strings.Builder
+	sb.WriteString("import { test as rootTest, expect as rootExpect } from '@rstest/core';\n")
+	// Reverse order: a0 -> a1 -> ... -> a{n-1} -> rootTest/rootExpect.
+	for i := range n - 1 {
+		fmt.Fprintf(&sb, "const t%d = t%d;\nconst e%d = e%d;\n", i, i+1, i, i+1)
+	}
+	fmt.Fprintf(&sb, "const t%d = rootTest;\nconst e%d = rootExpect;\n", n-1, n-1)
+
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/alias-chain.test.ts", PathKey: "/alias-chain.test.ts"},
+		sb.String(),
+		core.ScriptKindTS,
+	)
+	start := time.Now()
+	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sf})
+	analysis.ensureIndexed()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("alias propagation took %v; expected O(A) time", elapsed)
+	}
+	if analysis.candidates["t0"]&rstestCandidateTest == 0 {
+		t.Fatal("t0 did not receive rstestCandidateTest")
+	}
+	if analysis.candidates["e0"]&rstestCandidateExpect == 0 {
+		t.Fatal("e0 did not receive rstestCandidateExpect")
+	}
+}
+
+func TestRstestExpectCustomizationFastSkipsPlainTestFile(t *testing.T) {
+	t.Parallel()
+
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/standard.test.ts", PathKey: "/standard.test.ts"},
+		`import { describe, expect, it } from '@rstest/core';
+describe('math', () => {
+  it('adds', () => {
+    expect(1 + 1).toBe(2);
+  });
+});`,
+		core.ScriptKindTS,
+	)
+	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sf})
+	if analysis.IsExpectMatcherOverridden("toBe") || analysis.HasCustomEqualityTesters() {
+		t.Fatal("standard test file unexpectedly reported expect customization")
+	}
+	if analysis.mayHaveExpectCustomization {
+		t.Fatal("standard test file with direct expect() calls should not trigger full expect customization scan")
 	}
 }

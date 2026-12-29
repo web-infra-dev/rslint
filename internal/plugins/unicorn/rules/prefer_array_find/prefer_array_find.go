@@ -2,7 +2,9 @@
 package prefer_array_find
 
 import (
+	"cmp"
 	_ "embed"
+	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
@@ -112,14 +114,36 @@ var PreferArrayFindRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "filter") {
 			return nil
 		}
+		ruleCtx := ctx
 		checkFromLast := parseCheckFromLast(options)
 
-		// Listening on exit of PropertyAccessExpression rejects every non-`.filter`
-		// access in one identifier check and visits every `.filter` token in strict
-		// source order (matching ESLint's diagnostic ordering even in nested calls).
+		// Collect `.filter` property accesses on enter and emit in post-order at
+		// EOF, preserving ESLint's exact diagnostic ordering without registering
+		// a non-EOF exit listener on every AST node.
+		var filterAccesses []*ast.Node
 		return rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindPropertyAccessExpression): func(node *ast.Node) {
-				checkFilterAccess(ctx, node, checkFromLast)
+			ast.KindPropertyAccessExpression: func(node *ast.Node) {
+				name := node.AsPropertyAccessExpression().Name()
+				if name == nil || name.Kind != ast.KindIdentifier || name.AsIdentifier().Text != "filter" {
+					return
+				}
+				filterAccesses = append(filterAccesses, node)
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(filterAccesses) == 0 {
+					return
+				}
+				if len(filterAccesses) > 1 {
+					slices.SortFunc(filterAccesses, func(a, b *ast.Node) int {
+						if d := cmp.Compare(a.End(), b.End()); d != 0 {
+							return d
+						}
+						return cmp.Compare(b.Pos(), a.Pos())
+					})
+				}
+				for _, node := range filterAccesses {
+					checkFilterAccess(ruleCtx, node, checkFromLast)
+				}
 			},
 		}
 	},

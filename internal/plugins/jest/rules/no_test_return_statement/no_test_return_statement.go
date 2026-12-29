@@ -51,7 +51,8 @@ func jestTestCallback(
 }
 
 var NoTestReturnStatementRule = shared.NewRule(shared.Config{
-	Name: "jest/no-test-return-statement",
+	Name:   "jest/no-test-return-statement",
+	MayRun: jestUtils.MayContainJestTest,
 	Message: rule.RuleMessage{
 		Id:          "noReturnValue",
 		Description: "Jest tests should not return a value",

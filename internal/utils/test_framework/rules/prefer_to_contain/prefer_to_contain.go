@@ -35,6 +35,7 @@ type Match struct {
 type Config struct {
 	Name string
 
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 	// IgnoreMatch applies framework-specific semantic exclusions after the
 	// syntax has been recognized.
@@ -205,6 +206,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.EmptyArraySchema,
 		Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			runtime := config.Prepare(ctx)
 			fixBuilder := config.BuildFixes
 			if fixBuilder == nil {

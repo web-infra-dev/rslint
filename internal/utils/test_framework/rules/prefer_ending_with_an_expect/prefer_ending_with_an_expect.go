@@ -72,6 +72,9 @@ type Config struct {
 	// assertFunctionNames option. jest uses ["expect"]; rstest uses
 	// ["expect", "assert"].
 	DefaultAssertFunctionNames []string
+	// MayRun is an optional sound pre-filter consulted only when no custom
+	// additionalTestBlockFunctions are configured.
+	MayRun func(ctx rule.RuleContext) bool
 	// Prepare creates the framework adapter once per file.
 	Prepare func(ctx rule.RuleContext) Runtime
 }
@@ -139,10 +142,13 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			runtime := config.Prepare(ctx)
 			resolved := testFramework.ResolveAssertionFunctionOptions(ctx, options, defaultMatcher)
 			matcher := resolved.Matcher
 			additional := resolved.AdditionalTestBlockSet
+			if len(additional) == 0 && config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
+			runtime := config.Prepare(ctx)
 
 			isTestBlock := func(node *ast.Node, call *ast.CallExpression) bool {
 				if runtime.ClassifyTest != nil {

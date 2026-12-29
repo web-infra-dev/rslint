@@ -1,6 +1,8 @@
 package default_props_match_prop_types
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -285,4 +287,77 @@ LocalApp.defaultProps = LocalDefaults;`,
 	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "requiredHasDefault" || diagnostics[0].Message.Data["name"] != "localProp" {
 		t.Fatalf("diagnostics = %+v, want single localProp requiredHasDefault diagnostic", diagnostics)
 	}
+}
+
+func TestDefaultPropsMatchPropTypesDiamondDAGAndOrderParity(t *testing.T) {
+	const depth = 35
+	var diamond strings.Builder
+	diamond.WriteString("type T0 = { req: string };\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&diamond, "type T%d = T%d & T%d;\n", i, i-1, i-1)
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &DefaultPropsMatchPropTypesRule,
+		[]rule_tester.ValidTestCase{
+			// Left-to-right intersection override: Req & Opt makes `a` optional.
+			{
+				Code: `type Req = { a: string };
+type Opt = { a?: string };
+function C(props: Req & Opt) { return <div />; }
+C.defaultProps = { a: 'ok' };`,
+				Tsx: true,
+			},
+			// Default children added by React.FC<{}> stays optional when placed on the right of `{ children: string } & ...`?
+			// Wait: verify exact parity — React.FC<{}> adds optional `children` only if not already set!
+			{
+				Code: `import React from 'react';
+type EmptyFC = React.FC<{}>;
+function C(props: EmptyFC & { a?: string }) { return <div />; }
+C.defaultProps = { children: 'ok', a: 'ok' };`,
+				Tsx: true,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:   diamond.String() + fmt.Sprintf("function C(props: T%d) { return <div />; }\nC.defaultProps = { req: 'x' };", depth),
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "req" defined for isRequired propType.`}},
+			},
+			// Left-to-right intersection override: Opt & Req makes `a` required.
+			{
+				Code: `type Req = { a: string };
+type Opt = { a?: string };
+function C(props: Opt & Req) { return <div />; }
+C.defaultProps = { a: 'x' };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "a" defined for isRequired propType.`}},
+			},
+			// Reusing cached Req on both sides: Req & Opt & Req makes `a` required again.
+			{
+				Code: `type Req = { a: string };
+type Opt = { a?: string };
+function C(props: Req & Opt & Req) { return <div />; }
+C.defaultProps = { a: 'x' };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "a" defined for isRequired propType.`}},
+			},
+			// `{ children: string } & React.FC<{}>`: `children` is already required, React.FC must NOT overwrite it as optional.
+			{
+				Code: `import React from 'react';
+type EmptyFC = React.FC<{}>;
+function C(props: { children: string } & EmptyFC) { return <div />; }
+C.defaultProps = { children: 'x' };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "children" defined for isRequired propType.`}},
+			},
+			// `React.FC<{}> & { children: string }`: explicit required `children` overwrites React.FC's optional children.
+			{
+				Code: `import React from 'react';
+type EmptyFC = React.FC<{}>;
+function C(props: EmptyFC & { children: string }) { return <div />; }
+C.defaultProps = { children: 'x' };`,
+				Tsx:    true,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "requiredHasDefault", Message: `defaultProp "children" defined for isRequired propType.`}},
+			},
+		})
 }

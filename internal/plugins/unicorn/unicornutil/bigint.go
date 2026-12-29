@@ -1,9 +1,7 @@
 package unicornutil
 
 import (
-	"maps"
 	"math/big"
-	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -15,29 +13,51 @@ import (
 // IsBigInt recognizes BigInt expressions using available types, authored syntax,
 // and side-effect-free static values.
 func IsBigInt(ctx *rule.RuleContext, evaluator *staticeval.StaticStringEvaluator, node *ast.Node) bool {
-	if node == nil {
+	if ctx == nil || node == nil {
 		return false
 	}
 	if utils.IsESTreeLiteralKind(node.Kind) || node.Kind == ast.KindNoSubstitutionTemplateLiteral {
 		return ast.IsBigIntLiteral(node)
 	}
-	if ctx.TypeChecker != nil && typeIncludesBigInt(utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)) {
+	if ctx.TypeChecker != nil && typeIncludesBigInt(utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node), nil) {
 		return true
 	}
-	if bigIntFromSyntax(ctx, node, make(map[*ast.Node]bigIntAnnotationClass)) {
+	walk := newBigIntWalk(ctx)
+	if walk.fromSyntax(node) {
 		return true
+	}
+	if evaluator == nil {
+		return false
 	}
 	value, ok := evaluator.EvalValueIfNoSideEffects(node)
 	_, isBigInt := value.(*big.Int)
 	return ok && isBigInt && !HasJSDocTypeReference(*ctx, node, make(map[*ast.Symbol]bool))
 }
 
-func typeIncludesBigInt(value *checker.Type) bool {
+func typeIncludesBigInt(value *checker.Type, visited map[*checker.Type]struct{}) bool {
+	if value == nil {
+		return false
+	}
 	if utils.IsTypeFlagSet(value, checker.TypeFlagsBigIntLike) {
 		return true
 	}
-	return (utils.IsUnionType(value) || utils.IsIntersectionType(value)) &&
-		slices.ContainsFunc(value.Types(), typeIncludesBigInt)
+	if !utils.IsUnionType(value) && !utils.IsIntersectionType(value) {
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[value]; seen {
+			return false
+		}
+	} else {
+		visited = make(map[*checker.Type]struct{}, 4)
+	}
+	visited[value] = struct{}{}
+	for _, member := range value.Types() {
+		if typeIncludesBigInt(member, visited) {
+			return true
+		}
+	}
+	return false
 }
 
 type bigIntAnnotationClass uint8
@@ -48,9 +68,43 @@ const (
 	annotationAny
 )
 
+type bigIntDeclCacheKey struct{}
+
+type bigIntAliasInstance struct {
+	declaration *ast.Node
+	arguments   string
+}
+
+type bigIntWalk struct {
+	ctx             *rule.RuleContext
+	bindings        map[*ast.Node]bigIntAnnotationClass
+	active          map[*ast.Node]bool
+	fileCache       map[*ast.Node]bigIntAnnotationClass
+	instances       map[bigIntAliasInstance]bigIntAnnotationClass
+	activeInstances map[bigIntAliasInstance]bool
+	calls           map[*ast.Symbol]bool
+	hitCycle        bool
+}
+
+func newBigIntWalk(ctx *rule.RuleContext) *bigIntWalk {
+	return &bigIntWalk{
+		ctx: ctx,
+		fileCache: rule.CachedByFile(*ctx, bigIntDeclCacheKey{}, func() map[*ast.Node]bigIntAnnotationClass {
+			return make(map[*ast.Node]bigIntAnnotationClass)
+		}),
+	}
+}
+
+func (walk *bigIntWalk) ensureMaps() {
+	if walk.bindings == nil {
+		walk.bindings = make(map[*ast.Node]bigIntAnnotationClass, 4)
+		walk.active = make(map[*ast.Node]bool, 4)
+	}
+}
+
 // Type information is optional. Recognize BigInt from the operand's syntax
 // and authored annotations even in a project-free file.
-func bigIntFromSyntax(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.Node]bigIntAnnotationClass) bool {
+func (walk *bigIntWalk) fromSyntax(node *ast.Node) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil {
 		return false
@@ -60,82 +114,100 @@ func bigIntFromSyntax(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.N
 		return true
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
 		annotation := node.Type()
-		return classifyBigIntAnnotation(ctx, annotation, bindings) == annotationBigInt ||
+		return walk.classify(annotation) == annotationBigInt ||
 			((annotation.Kind == ast.KindAnyKeyword || annotation.Kind == ast.KindUnknownKeyword) &&
-				bigIntFromSyntax(ctx, node.Expression(), bindings))
+				walk.fromSyntax(node.Expression()))
 	case ast.KindSatisfiesExpression:
-		return classifyBigIntAnnotation(ctx, node.Type(), bindings) == annotationBigInt ||
-			bigIntFromSyntax(ctx, node.Expression(), bindings)
+		return walk.classify(node.Type()) == annotationBigInt ||
+			walk.fromSyntax(node.Expression())
 	case ast.KindNonNullExpression:
-		return bigIntFromSyntax(ctx, node.Expression(), bindings)
+		return walk.fromSyntax(node.Expression())
 	case ast.KindIdentifier:
-		symbol := ctx.Refs.ResolveInFile(node)
+		if walk.ctx.Refs == nil {
+			return false
+		}
+		symbol := walk.ctx.Refs.ResolveInFile(node)
 		if symbol == nil || len(symbol.Declarations()) != 1 {
 			return false
 		}
 		declaration := symbol.Declarations()[0]
-		if result, ok := bindings[declaration]; ok {
+		if result, ok := walk.fileCache[declaration]; ok {
 			return result == annotationBigInt
 		}
-		annotation, _ := ValueTypeAnnotation(*ctx, declaration)
+		if result, ok := walk.bindings[declaration]; ok {
+			if walk.active[declaration] {
+				walk.hitCycle = true
+			}
+			return result == annotationBigInt
+		}
+		walk.ensureMaps()
+		annotation, _ := ValueTypeAnnotation(*walk.ctx, declaration)
 		if annotation != nil {
-			return classifyBigIntAnnotation(ctx, annotation, bindings) == annotationBigInt
+			walk.bindings[declaration] = annotationOther
+			walk.active[declaration] = true
+			prevHit := walk.hitCycle
+			walk.hitCycle = false
+			res := walk.classify(annotation)
+			childHit := walk.hitCycle
+			walk.hitCycle = prevHit || childHit
+			walk.active[declaration] = false
+			walk.bindings[declaration] = res
+			if !childHit {
+				walk.fileCache[declaration] = res
+			}
+			return res == annotationBigInt
 		}
 		if declaration.Kind != ast.KindVariableDeclaration || !ast.IsVarConst(declaration) {
 			return false
 		}
 		// Break cycles and reuse the result for repeated aliases in this operand.
-		bindings[declaration] = annotationOther
-		if bigIntFromSyntax(ctx, declaration.Initializer(), bindings) {
-			bindings[declaration] = annotationBigInt
-			return true
+		walk.bindings[declaration] = annotationOther
+		walk.active[declaration] = true
+		prevHit := walk.hitCycle
+		walk.hitCycle = false
+		isBigInt := walk.fromSyntax(declaration.Initializer())
+		childHit := walk.hitCycle
+		walk.hitCycle = prevHit || childHit
+		walk.active[declaration] = false
+		res := annotationOther
+		if isBigInt {
+			res = annotationBigInt
 		}
-		return false
+		walk.bindings[declaration] = res
+		if !childHit {
+			walk.fileCache[declaration] = res
+		}
+		return isBigInt
 	case ast.KindCallExpression:
-		return bigIntCall(ctx, node, bindings)
+		return walk.bigIntCall(node)
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
-		return bigIntFromSyntax(ctx, conditional.WhenTrue, bindings) || bigIntFromSyntax(ctx, conditional.WhenFalse, bindings)
+		return walk.fromSyntax(conditional.WhenTrue) || walk.fromSyntax(conditional.WhenFalse)
 	case ast.KindPrefixUnaryExpression:
 		unary := node.AsPrefixUnaryExpression()
 		switch unary.Operator {
 		case ast.KindMinusToken, ast.KindTildeToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
-			return bigIntFromSyntax(ctx, unary.Operand, bindings)
+			return walk.fromSyntax(unary.Operand)
 		}
 	case ast.KindPostfixUnaryExpression:
-		return bigIntFromSyntax(ctx, node.AsPostfixUnaryExpression().Operand, bindings)
+		return walk.fromSyntax(node.AsPostfixUnaryExpression().Operand)
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		switch binary.OperatorToken.Kind {
 		case ast.KindCommaToken, ast.KindEqualsToken:
-			return bigIntFromSyntax(ctx, binary.Right, bindings)
+			return walk.fromSyntax(binary.Right)
 		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			return bigIntFromSyntax(ctx, binary.Left, bindings) || bigIntFromSyntax(ctx, binary.Right, bindings)
+			return walk.fromSyntax(binary.Left) || walk.fromSyntax(binary.Right)
 		case ast.KindPlusToken, ast.KindMinusToken, ast.KindAsteriskToken, ast.KindSlashToken, ast.KindPercentToken,
 			ast.KindAsteriskAsteriskToken, ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
 			ast.KindBarToken, ast.KindCaretToken, ast.KindAmpersandToken:
-			return bigIntFromSyntax(ctx, binary.Left, bindings) && bigIntFromSyntax(ctx, binary.Right, bindings)
+			return walk.fromSyntax(binary.Left) && walk.fromSyntax(binary.Right)
 		}
 	}
 	return false
 }
 
-type bigIntAliasInstance struct {
-	declaration *ast.Node
-	arguments   string
-}
-
-type bigIntAnnotationWalk struct {
-	ctx       *rule.RuleContext
-	instances map[bigIntAliasInstance]bigIntAnnotationClass
-}
-
-func classifyBigIntAnnotation(ctx *rule.RuleContext, annotation *ast.Node, bindings map[*ast.Node]bigIntAnnotationClass) bigIntAnnotationClass {
-	walk := bigIntAnnotationWalk{ctx: ctx}
-	return walk.classify(annotation, bindings)
-}
-
-func (walk *bigIntAnnotationWalk) classify(annotation *ast.Node, bindings map[*ast.Node]bigIntAnnotationClass) bigIntAnnotationClass {
+func (walk *bigIntWalk) classify(annotation *ast.Node) bigIntAnnotationClass {
 	if annotation == nil {
 		return annotationOther
 	}
@@ -156,9 +228,9 @@ func (walk *bigIntAnnotationWalk) classify(annotation *ast.Node, bindings map[*a
 		}
 		return annotationOther
 	case ast.KindJSDocNullableType, ast.KindJSDocNonNullableType, ast.KindJSDocOptionalType:
-		return walk.classify(annotation.Type(), bindings)
+		return walk.classify(annotation.Type())
 	case ast.KindTypeReference:
-		return walk.classifyReference(annotation, bindings)
+		return walk.classifyReference(annotation)
 	case ast.KindUnionType:
 		parts = annotation.AsUnionTypeNode().Types.Nodes
 	case ast.KindIntersectionType:
@@ -171,7 +243,7 @@ func (walk *bigIntAnnotationWalk) classify(annotation *ast.Node, bindings map[*a
 	// An unknown member contributes no evidence and is neutral in an intersection.
 	result := annotationOther
 	for _, part := range parts {
-		switch walk.classify(part, bindings) {
+		switch walk.classify(part) {
 		case annotationAny:
 			return annotationAny
 		case annotationBigInt:
@@ -181,7 +253,16 @@ func (walk *bigIntAnnotationWalk) classify(annotation *ast.Node, bindings map[*a
 	return result
 }
 
-func (walk *bigIntAnnotationWalk) classifyReference(reference *ast.Node, bindings map[*ast.Node]bigIntAnnotationClass) bigIntAnnotationClass {
+type savedBigIntBinding struct {
+	node    *ast.Node
+	value   bigIntAnnotationClass
+	existed bool
+}
+
+func (walk *bigIntWalk) classifyReference(reference *ast.Node) bigIntAnnotationClass {
+	if walk.ctx.Refs == nil {
+		return annotationOther
+	}
 	symbol := walk.ctx.Refs.ResolveInFileWithMeaning(reference.AsTypeReferenceNode().TypeName, ast.SymbolFlagsType)
 	if symbol == nil {
 		return annotationOther
@@ -199,7 +280,10 @@ func (walk *bigIntAnnotationWalk) classifyReference(reference *ast.Node, binding
 		}
 		referencedType = declaration.AsTypeParameterDeclaration().Constraint
 	}
-	if result, ok := bindings[declaration]; ok {
+	if result, ok := walk.bindings[declaration]; ok {
+		if walk.active[declaration] {
+			walk.hitCycle = true
+		}
 		return result
 	}
 	// A generic alias's unbound parameter has no concrete type argument.
@@ -213,32 +297,63 @@ func (walk *bigIntAnnotationWalk) classifyReference(reference *ast.Node, binding
 		arguments := reference.TypeArguments()
 		classes := make([]byte, min(len(arguments), len(parameters)))
 		for i := range classes {
-			classes[i] = byte(walk.classify(arguments[i], bindings))
+			classes[i] = byte(walk.classify(arguments[i]))
 		}
 		key := bigIntAliasInstance{declaration: declaration, arguments: string(classes)}
 		if result, ok := walk.instances[key]; ok {
+			if walk.activeInstances[key] {
+				walk.hitCycle = true
+			}
 			return result
 		}
 		if walk.instances == nil {
 			walk.instances = make(map[bigIntAliasInstance]bigIntAnnotationClass)
+			walk.activeInstances = make(map[bigIntAliasInstance]bool)
 		}
+		walk.ensureMaps()
 		// A default can resolve another instance of this alias with explicit arguments.
 		walk.instances[key] = annotationOther
-		instance := maps.Clone(bindings)
+		walk.activeInstances[key] = true
+		// Save and restore only this alias's own type parameters instead of
+		// cloning the entire bindings map on every instantiation.
+		saved := make([]savedBigIntBinding, len(parameters))
 		for i, parameter := range parameters {
+			prev, existed := walk.bindings[parameter]
+			saved[i] = savedBigIntBinding{node: parameter, value: prev, existed: existed}
 			if i < len(classes) {
-				instance[parameter] = bigIntAnnotationClass(classes[i])
+				walk.bindings[parameter] = bigIntAnnotationClass(classes[i])
 			} else {
-				instance[parameter] = walk.classify(parameter.AsTypeParameterDeclaration().DefaultType, instance)
+				walk.bindings[parameter] = walk.classify(parameter.AsTypeParameterDeclaration().DefaultType)
 			}
 		}
-		result := walk.classify(referencedType, instance)
+		result := walk.classify(referencedType)
+		walk.activeInstances[key] = false
+		for _, entry := range saved {
+			if entry.existed {
+				walk.bindings[entry.node] = entry.value
+			} else {
+				delete(walk.bindings, entry.node)
+			}
+		}
 		walk.instances[key] = result
 		return result
 	}
-	bindings[declaration] = annotationOther
-	result := walk.classify(referencedType, bindings)
-	bindings[declaration] = result
+	if result, ok := walk.fileCache[declaration]; ok {
+		return result
+	}
+	walk.ensureMaps()
+	walk.bindings[declaration] = annotationOther
+	walk.active[declaration] = true
+	prevHit := walk.hitCycle
+	walk.hitCycle = false
+	result := walk.classify(referencedType)
+	childHit := walk.hitCycle
+	walk.hitCycle = prevHit || childHit
+	walk.active[declaration] = false
+	walk.bindings[declaration] = result
+	if !childHit {
+		walk.fileCache[declaration] = result
+	}
 	return result
 }
 
@@ -248,7 +363,8 @@ func isGlobalBigInt(ctx *rule.RuleContext, node *ast.Node) bool {
 		ctx.Globals.Access("BigInt").IsDeclared() && IsGlobalReference(*ctx, node)
 }
 
-func bigIntCall(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.Node]bigIntAnnotationClass) bool {
+func (walk *bigIntWalk) bigIntCall(node *ast.Node) bool {
+	ctx := walk.ctx
 	if ast.IsOptionalChain(node) {
 		return false
 	}
@@ -261,9 +377,15 @@ func bigIntCall(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.Node]bi
 	}); ok && isGlobalBigInt(ctx, call.Object) {
 		return true
 	}
+	if ctx.Refs == nil {
+		return false
+	}
 	symbol := ctx.Refs.ResolveInFile(callee)
 	if symbol == nil || len(symbol.Declarations()) != 1 {
 		return false
+	}
+	if cached, ok := walk.calls[symbol]; ok {
+		return cached
 	}
 	declaration := symbol.Declarations()[0]
 	var function *ast.Node
@@ -298,6 +420,10 @@ func bigIntCall(ctx *rule.RuleContext, node *ast.Node, bindings map[*ast.Node]bi
 			annotation = CallableReturnTypeAnnotation(*ctx, function)
 		}
 	}
-	return classifyBigIntAnnotation(ctx, annotation, bindings) == annotationBigInt &&
-		!slices.ContainsFunc(ctx.Refs.References(symbol), utils.IsWriteReference)
+	res := walk.classify(annotation) == annotationBigInt && !callableHasWrites(*ctx, symbol)
+	if walk.calls == nil {
+		walk.calls = make(map[*ast.Symbol]bool, 4)
+	}
+	walk.calls[symbol] = res
+	return res
 }

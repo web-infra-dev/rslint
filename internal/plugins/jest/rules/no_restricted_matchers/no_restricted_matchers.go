@@ -9,6 +9,7 @@ import (
 
 var NoRestrictedMatchersRule = shared.NewRule(shared.Config{
 	Name:      "jest/no-restricted-matchers",
+	MayRun:    jestUtils.MayContainJestExpect,
 	Modifiers: jestUtils.EXPECT_MODIFIER_NAMES,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)

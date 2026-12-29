@@ -38,6 +38,94 @@ type VisitModulesOptions struct {
 	ESModule       bool
 	Ignore         []string
 	CompiledIgnore []*esregexp.RegExp
+	// SourceFile, when provided, allows VisitModules to skip registering
+	// ast.KindCallExpression when the file cannot contain dynamic import(),
+	// require(), or define() calls.
+	SourceFile *ast.SourceFile
+}
+
+func isASCIIIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+// sourceFileMayHaveDynamicImport is a sound, zero-allocation pre-filter for
+// whether sourceFile may contain a dynamic `import(...)` CallExpression whose
+// Expression is ast.KindImportKeyword.
+//
+// In diagnostic-free JS/TS, the `import` keyword cannot contain Unicode
+// escapes, so the literal token "import" must appear at non-ASCII-identifier
+// boundaries and be followed (after optional whitespace/comments) by '('.
+// Non-ASCII bytes between "import" and '(' are treated conservatively in case
+// they are Unicode whitespace or line separators.
+func sourceFileMayHaveDynamicImport(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	if len(sourceFile.Diagnostics()) != 0 || len(sourceFile.JSDocDiagnostics()) != 0 {
+		return true
+	}
+	text := sourceFile.Text()
+	const keyword = "import"
+	for offset := 0; offset < len(text); {
+		rel := strings.Index(text[offset:], keyword)
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		end := idx + len(keyword)
+		offset = end
+		if idx > 0 && isASCIIIdentByte(text[idx-1]) {
+			continue
+		}
+		if end < len(text) && isASCIIIdentByte(text[end]) {
+			continue
+		}
+		// Advance past whitespace and comments after `import`.
+		i := end
+		for i < len(text) {
+			b := text[i]
+			switch b {
+			case ' ', '\t', '\r', '\n', '\v', '\f':
+				i++
+				continue
+			case '/':
+				if i+1 < len(text) && text[i+1] == '/' {
+					i += 2
+					for i < len(text) {
+						c := text[i]
+						if c == '\n' || c == '\r' {
+							i++
+							break
+						}
+						if c >= 0x80 {
+							// Could be U+2028/U+2029 line terminator.
+							return true
+						}
+						i++
+					}
+					continue
+				}
+				if i+1 < len(text) && text[i+1] == '*' {
+					closeRel := strings.Index(text[i+2:], "*/")
+					if closeRel < 0 {
+						return true
+					}
+					i = i + 2 + closeRel + 2
+					continue
+				}
+			default:
+				if b >= 0x80 {
+					// Could be Unicode whitespace (e.g. NBSP, BOM, U+2028).
+					return true
+				}
+			}
+			break
+		}
+		if i < len(text) && text[i] == '(' {
+			return true
+		}
+	}
+	return false
 }
 
 // CompileModuleIgnorePatterns compiles moduleVisitor ignore regexps once so
@@ -159,19 +247,34 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		// There is not `ImportExpression` in TypeScript
 	}
 
-	if options.ESModule && !options.Commonjs && !options.AMD {
+	mayHaveImportCall := options.ESModule && (options.SourceFile == nil || sourceFileMayHaveDynamicImport(options.SourceFile))
+	mayHaveCommon := options.Commonjs && (options.SourceFile == nil || utils.SourceFileMayHaveIdentifier(options.SourceFile, "require"))
+	mayHaveAMD := options.AMD && (options.SourceFile == nil || utils.SourceFileMayHaveAnyIdentifier(options.SourceFile, "require", "define"))
+
+	switch {
+	case !mayHaveImportCall && !mayHaveCommon && !mayHaveAMD:
+		// No CallExpression in this file can produce a dynamic import, require, or AMD reference.
+	case mayHaveImportCall && !mayHaveCommon && !mayHaveAMD:
 		visitors[ast.KindCallExpression] = checkImportCall
-	} else if options.ESModule || options.Commonjs || options.AMD {
+	case !mayHaveImportCall && mayHaveCommon && !mayHaveAMD:
 		visitors[ast.KindCallExpression] = func(node *ast.Node) {
-			if options.ESModule {
+			checkCommon(node.AsCallExpression())
+		}
+	case !mayHaveImportCall && !mayHaveCommon && mayHaveAMD:
+		visitors[ast.KindCallExpression] = func(node *ast.Node) {
+			checkAMD(node.AsCallExpression())
+		}
+	default:
+		visitors[ast.KindCallExpression] = func(node *ast.Node) {
+			if mayHaveImportCall {
 				checkImportCall(node)
 			}
-			if options.Commonjs || options.AMD {
+			if mayHaveCommon || mayHaveAMD {
 				call := node.AsCallExpression()
-				if options.Commonjs {
+				if mayHaveCommon {
 					checkCommon(call)
 				}
-				if options.AMD {
+				if mayHaveAMD {
 					checkAMD(call)
 				}
 			}

@@ -62,25 +62,26 @@ var PreferNumberPropertiesRule = rule.Rule{
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, trackedNamesForOptions(opts)...) {
 			return nil
 		}
+		ruleCtx := ctx
 
 		report := func(ref globalReference) {
 			if isLeftHandSide(ref.node) {
 				return
 			}
 
-			textRange := utils.TrimNodeTextRange(ctx.SourceFile, ref.node)
+			textRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, ref.node)
 			msg := buildErrorMessage(ref.property, ref.description)
 			if isSafeGlobalProperty(ref.name) {
-				ctx.ReportRangeWithDeferredFixes(textRange, msg, func() []rule.RuleFix {
-					return buildFixes(ctx.SourceFile, ref, textRange)
+				ruleCtx.ReportRangeWithDeferredFixes(textRange, msg, func() []rule.RuleFix {
+					return buildFixes(ruleCtx.SourceFile, ref, textRange)
 				})
 				return
 			}
 
-			ctx.ReportRangeWithDeferredSuggestions(textRange, msg, func() []rule.RuleSuggestion {
+			ruleCtx.ReportRangeWithDeferredSuggestions(textRange, msg, func() []rule.RuleSuggestion {
 				return []rule.RuleSuggestion{{
 					Message:  buildSuggestionMessage(ref.property, ref.description),
-					FixesArr: buildFixes(ctx.SourceFile, ref, textRange),
+					FixesArr: buildFixes(ruleCtx.SourceFile, ref, textRange),
 				}}
 			})
 		}
@@ -89,16 +90,18 @@ var PreferNumberPropertiesRule = rule.Rule{
 			ast.KindIdentifier: func(node *ast.Node) {
 				name := node.AsIdentifier().Text
 				if !isTrackedGlobalName(name) || !enabled(name, opts) ||
-					!ctx.Globals.Access(name).IsDeclared() ||
-					utils.IsNonReferenceIdentifier(node) || isShadowed(&ctx, node, name) {
+					!ruleCtx.Globals.Access(name).IsDeclared() ||
+					utils.IsNonReferenceIdentifier(node) || isShadowed(&ruleCtx, node, name) {
 					return
 				}
 				report(referenceFromNode(node, name))
 			},
 		}
-		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, globalObjectNames...) {
+		if utils.SourceFileMayHaveMatchingIdentifier(ruleCtx.SourceFile, globalObjectNames, func(name string) bool {
+			return ruleCtx.Globals.Access(name).IsDeclared()
+		}) {
 			checkMember := func(node *ast.Node) {
-				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
+				if ref, ok := globalMemberReference(&ruleCtx, node, opts); ok {
 					report(ref)
 				}
 			}

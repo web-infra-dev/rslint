@@ -14,6 +14,7 @@ var schemaJSON []byte
 
 var NoStandaloneExpectRule = shared.NewRule(shared.Config{
 	Name:   "jest/no-standalone-expect",
+	MayRun: utils.MayContainJestExpect,
 	Schema: rule.NewSchema(schemaJSON),
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)

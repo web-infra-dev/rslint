@@ -23,6 +23,7 @@ func jestCallbackArgument(call *ast.CallExpression) *ast.Node {
 
 var PreferEndingWithAnExpectRule = shared.NewRule(shared.Config{
 	Name:                       "jest/prefer-ending-with-an-expect",
+	MayRun:                     jestUtils.MayContainJestTest,
 	DefaultAssertFunctionNames: []string{"expect"},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := jestUtils.GetJestCallAnalysis(ctx)

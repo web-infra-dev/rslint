@@ -25,6 +25,7 @@ type Runtime struct {
 
 type Config struct {
 	Name    string
+	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
 	// Rstest accepts interpolated strings as hints, since they are always strings.
 	AllowInterpolatedHints bool
@@ -56,6 +57,9 @@ func NewRule(config Config) rule.Rule {
 		Name:   config.Name,
 		Schema: schema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if config.MayRun != nil && !config.MayRun(ctx) {
+				return nil
+			}
 			always := len(options) > 0 && options[0] == "always"
 			runtime := config.Prepare(ctx)
 			type groupState struct {

@@ -8,7 +8,8 @@ import (
 )
 
 var PreferStrictEqualRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-strict-equal",
+	Name:   "rstest/prefer-strict-equal",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		return shared.Runtime{Parse: func(node *ast.Node) *shared.ExpectCall {

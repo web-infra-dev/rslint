@@ -8,7 +8,8 @@ import (
 )
 
 var PreferCalledWithRule = shared.NewRule(shared.Config{
-	Name: "rstest/prefer-called-with",
+	Name:   "rstest/prefer-called-with",
+	MayRun: rstestUtils.MayContainRstestExpect,
 	Replacements: map[string]string{
 		"toBeCalled":           "toBeCalledWith",
 		"toHaveBeenCalled":     "toHaveBeenCalledWith",

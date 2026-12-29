@@ -22,11 +22,12 @@ const msgPropIsForbidden = `Prop "{{prop}}" is forbidden on Components`
 // entries are looked up by exact string equality first.
 type forbidEntry struct {
 	key                 string
-	pattern             *minimatch3.Matcher
+	hasPattern          bool
+	pattern             minimatch3.CompiledGlob
 	allowList           []string
-	allowPatternList    []*minimatch3.Matcher
+	allowPatternList    []minimatch3.CompiledGlob
 	disallowList        []string
-	disallowPatternList []*minimatch3.Matcher
+	disallowPatternList []minimatch3.CompiledGlob
 	message             string
 }
 
@@ -80,7 +81,8 @@ func parseOptions(options []any) *forbidConfig {
 			}
 			e := &forbidEntry{key: key}
 			if propPattern != "" {
-				e.pattern = minimatch3.New(key, minimatch3.Options{})
+				e.hasPattern = true
+				e.pattern = minimatch3.CompileGlob(key, minimatch3.Options{})
 			}
 			if l, ok := v["allowedFor"].([]interface{}); ok {
 				e.allowList = stringSlice(l)
@@ -134,25 +136,25 @@ func stringSlice(raw []interface{}) []string {
 	return out
 }
 
-func patternSlice(raw []interface{}) []*minimatch3.Matcher {
-	patterns := make([]*minimatch3.Matcher, 0, len(raw))
+func patternSlice(raw []interface{}) []minimatch3.CompiledGlob {
+	patterns := make([]minimatch3.CompiledGlob, 0, len(raw))
 	for _, pattern := range stringSlice(raw) {
-		patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}))
+		patterns = append(patterns, minimatch3.CompileGlob(pattern, minimatch3.Options{}))
 	}
 	return patterns
 }
 
 // getPropOptions mirrors upstream `getPropOptions`: direct string-key lookup
 // wins; otherwise the first pattern entry whose key matches the prop wins.
-func (c *forbidConfig) getPropOptions(prop string) *forbidEntry {
+func (c *forbidConfig) getPropOptions(prop string, globCache *minimatch3.GlobMatcherCache) *forbidEntry {
 	if e, ok := c.byKey[prop]; ok {
 		return e
 	}
 	for _, e := range c.ordered {
-		if e.pattern == nil {
+		if !e.hasPattern {
 			continue
 		}
-		if e.pattern.Match(prop) {
+		if globCache.Match(e.pattern, prop) {
 			return e
 		}
 	}
@@ -162,8 +164,8 @@ func (c *forbidConfig) getPropOptions(prop string) *forbidEntry {
 // isForbidden mirrors upstream `isForbidden`. The disallow path takes
 // precedence when at least one disallow list is configured; otherwise the
 // allow path applies.
-func (c *forbidConfig) isForbidden(prop, tag string) (forbidden bool, opts *forbidEntry) {
-	opts = c.getPropOptions(prop)
+func (c *forbidConfig) isForbidden(prop, tag string, globCache *minimatch3.GlobMatcherCache) (forbidden bool, opts *forbidEntry) {
+	opts = c.getPropOptions(prop, globCache)
 	if opts == nil {
 		return false, nil
 	}
@@ -175,7 +177,7 @@ func (c *forbidConfig) isForbidden(prop, tag string) (forbidden bool, opts *forb
 		tagForbidden = slices.Contains(opts.disallowList, tag)
 		if !tagForbidden {
 			for _, p := range opts.disallowPatternList {
-				if p.Match(tag) {
+				if globCache.Match(p, tag) {
 					tagForbidden = true
 					break
 				}
@@ -189,7 +191,7 @@ func (c *forbidConfig) isForbidden(prop, tag string) (forbidden bool, opts *forb
 		} else {
 			tagForbidden = true
 			for _, p := range opts.allowPatternList {
-				if p.Match(tag) {
+				if globCache.Match(p, tag) {
 					tagForbidden = false
 					break
 				}
@@ -317,6 +319,7 @@ var ForbidComponentPropsRule = rule.Rule{
 		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
+		var globCache minimatch3.GlobMatcherCache
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
 				parent := reactutil.GetJsxParentElement(node)
@@ -338,7 +341,7 @@ var ForbidComponentPropsRule = rule.Rule{
 				if prop == "" {
 					return
 				}
-				forbidden, opts := cfg.isForbidden(prop, shape.tag)
+				forbidden, opts := cfg.isForbidden(prop, shape.tag, &globCache)
 				if !forbidden {
 					return
 				}

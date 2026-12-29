@@ -412,3 +412,114 @@ const wrapped = (/** @type {any} */ (jsdocIdent));
 		}
 	}
 }
+
+func TestVisitModulesCallExpressionGating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("omits CallExpression on pure ESM file", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/esm.ts", PathKey: "/esm.ts"}, `
+import a from "./a";
+import type { T } from "./t";
+export * from "./b";
+const meta = import.meta.url;
+const important = compute(1, 2);
+`, core.ScriptKindTS)
+		var visited []string
+		listeners := import_utils.VisitModules(func(source modules.Source) {
+			visited = append(visited, source.Specifier().Text())
+		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: true, AMD: true, SourceFile: sf})
+		if listeners[ast.KindCallExpression] != nil {
+			t.Fatal("expected VisitModules to omit KindCallExpression on pure ESM file")
+		}
+		var walk func(*ast.Node)
+		walk = func(node *ast.Node) {
+			if listener := listeners[node.Kind]; listener != nil {
+				listener(node)
+			}
+			node.ForEachChild(func(child *ast.Node) bool { walk(child); return false })
+		}
+		walk(sf.AsNode())
+		if want := []string{"./a", "./t", "./b"}; !reflect.DeepEqual(visited, want) {
+			t.Fatalf("visited = %v, want %v", visited, want)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		code string
+		opts import_utils.VisitModulesOptions
+		want []string
+	}{
+		{
+			name: "dynamic import direct",
+			code: `import("./dyn");`,
+			opts: import_utils.VisitModulesOptions{ESModule: true},
+			want: []string{"./dyn"},
+		},
+		{
+			name: "dynamic import with block comment",
+			code: `import /* chunk */ ("./commented");`,
+			opts: import_utils.VisitModulesOptions{ESModule: true},
+			want: []string{"./commented"},
+		},
+		{
+			name: "dynamic import with line comment",
+			code: "import // chunk\n(\"./line\");",
+			opts: import_utils.VisitModulesOptions{ESModule: true},
+			want: []string{"./line"},
+		},
+		{
+			name: "dynamic import with unicode nbsp",
+			code: "import\u00a0(\"./nbsp\");",
+			opts: import_utils.VisitModulesOptions{ESModule: true},
+			want: []string{"./nbsp"},
+		},
+		{
+			name: "commonjs require",
+			code: `const x = require("./cjs");`,
+			opts: import_utils.VisitModulesOptions{ESModule: true, Commonjs: true},
+			want: []string{"./cjs"},
+		},
+		{
+			name: "amd define",
+			code: `define(["./amd"], cb);`,
+			opts: import_utils.VisitModulesOptions{ESModule: true, AMD: true},
+			want: []string{"./amd"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/case.ts", PathKey: "/case.ts"}, tc.code, core.ScriptKindTS)
+			opts := tc.opts
+			opts.SourceFile = sf
+			var visited []string
+			listeners := import_utils.VisitModules(func(source modules.Source) {
+				visited = append(visited, source.Specifier().Text())
+			}, opts)
+			if listeners[ast.KindCallExpression] == nil {
+				t.Fatalf("expected KindCallExpression listener for %q", tc.code)
+			}
+			var walk func(*ast.Node)
+			walk = func(node *ast.Node) {
+				if listener := listeners[node.Kind]; listener != nil {
+					listener(node)
+				}
+				node.ForEachChild(func(child *ast.Node) bool { walk(child); return false })
+			}
+			walk(sf.AsNode())
+			if !reflect.DeepEqual(visited, tc.want) {
+				t.Fatalf("visited = %v, want %v", visited, tc.want)
+			}
+		})
+	}
+
+	t.Run("keeps CallExpression on syntax diagnostics", func(t *testing.T) {
+		t.Parallel()
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/broken.ts", PathKey: "/broken.ts"}, `const x = (`, core.ScriptKindTS)
+		listeners := import_utils.VisitModules(func(modules.Source) {}, import_utils.VisitModulesOptions{ESModule: true, SourceFile: sf})
+		if listeners[ast.KindCallExpression] == nil {
+			t.Fatal("expected KindCallExpression to remain registered when file has parse diagnostics")
+		}
+	})
+}

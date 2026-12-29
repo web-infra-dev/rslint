@@ -302,15 +302,15 @@ func TestEntityDecodingAcrossExtractors(t *testing.T) {
 	// `<button aria-label="&nbsp;" />` trims to empty → false.
 	elemType := func(n *ast.Node) string { return reactutil.GetJsxElementTypeString(n) }
 	root, _ := parseFirstJsxRoot(t, `<button>&nbsp;</button>`)
-	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error(`MayHaveAccessibleLabel(<button>&nbsp;</button>) = true, want false`)
 	}
 	root, _ = parseFirstJsxRoot(t, `<button>&amp;</button>`)
-	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error(`MayHaveAccessibleLabel(<button>&amp;</button>) = false, want true`)
 	}
 	root, _ = parseFirstJsxRoot(t, `<button aria-label="&nbsp;" />`)
-	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error(`MayHaveAccessibleLabel(<button aria-label="&nbsp;" />) = true, want false`)
 	}
 }
@@ -424,22 +424,22 @@ func TestJsxSpreadChildNotExpressionContainer(t *testing.T) {
 
 	// MayHaveAccessibleLabel
 	root, _ = parseFirstJsxRoot(t, `<button>{...children}</button>`)
-	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error(`MayHaveAccessibleLabel(<button>{...children}</button>) = true, want false`)
 	}
 	root, _ = parseFirstJsxRoot(t, `<button>{children}</button>`)
-	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error(`MayHaveAccessibleLabel(<button>{children}</button>) = false, want true`)
 	}
 
 	// MayContainChildComponent
 	inputMatcher := CompileMinimatchPatterns([]string{"input"})[0]
 	root, _ = parseFirstJsxRoot(t, `<label>{...children}</label>`)
-	if MayContainChildComponent(root, inputMatcher, 2, elemType) {
+	if MayContainChildComponent(root, inputMatcher, 2, elemType, nil) {
 		t.Error(`MayContainChildComponent(<label>{...children}</label>) = true, want false`)
 	}
 	root, _ = parseFirstJsxRoot(t, `<label>{children}</label>`)
-	if !MayContainChildComponent(root, inputMatcher, 2, elemType) {
+	if !MayContainChildComponent(root, inputMatcher, 2, elemType, nil) {
 		t.Error(`MayContainChildComponent(<label>{children}</label>) = false, want true`)
 	}
 }
@@ -1063,17 +1063,17 @@ func TestStaticEvalInInstanceofBigIntAndWrappers(t *testing.T) {
 	elemType := func(n *ast.Node) string { return reactutil.GetJsxElementTypeString(n) }
 	labelWithText := `<button aria-label={"` + strings.Repeat(" ", 4096) + `" + "Save"} />`
 	root, _ := parseFirstJsxRoot(t, labelWithText)
-	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error("MayHaveAccessibleLabel(4KB spaces + Save) = false, want true")
 	}
 	labelWithZero := `<button aria-label={"` + strings.Repeat(" ", 4096) + `" + 0} />`
 	root, _ = parseFirstJsxRoot(t, labelWithZero)
-	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if !MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error("MayHaveAccessibleLabel(4KB spaces + 0) = false, want true")
 	}
 	labelSpacesOnly := `<button aria-label={"` + strings.Repeat(" ", 4096) + `" + "` + strings.Repeat(" ", 1000) + `"} />`
 	root, _ = parseFirstJsxRoot(t, labelSpacesOnly)
-	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType) {
+	if MayHaveAccessibleLabel(root, 0, 2, nil, nil, elemType, nil) {
 		t.Error("MayHaveAccessibleLabel(5KB spaces only) = true, want false")
 	}
 }

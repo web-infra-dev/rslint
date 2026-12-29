@@ -28,6 +28,7 @@ const assertedEach = (importedTest as typeof importedTest).each([1, 2]);`,
 		core.ScriptKindTS,
 	)
 	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sourceFile})
+	analysis.ensureIndexed()
 	for _, name := range []string{"importedTest", "testAlias", "testCase", "reqNs", "reqNsVar", "assertedExtend", "assertedEach"} {
 		if analysis.candidates[name]&rstestCandidateFn == 0 {
 			t.Errorf("registration candidate %q was not propagated", name)
@@ -135,6 +136,7 @@ func TestRstestCallAnalysisCallbacksSkipFilesWithoutTests(t *testing.T) {
 		core.ScriptKindTS,
 	)
 	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sourceFile})
+	analysis.ensureIndexed()
 	if analysis.hasTests {
 		t.Fatal("expect-only file unexpectedly has a test candidate")
 	}
@@ -159,6 +161,7 @@ func TestRstestCallAnalysisCallbacksRemainTestOnly(t *testing.T) {
 		core.ScriptKindTS,
 	)
 	analysis := newRstestCallAnalysis(rule.RuleContext{SourceFile: sourceFile})
+	analysis.ensureIndexed()
 	if analysis.hasTests {
 		t.Fatal("describe-only file unexpectedly has a test candidate")
 	}

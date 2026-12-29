@@ -14,7 +14,8 @@ import (
 // dependencies of call fixes, not standalone violations: unused imports and
 // references outside registrations do not express a test naming convention.
 var ConsistentTestItRule = shared.NewRule(shared.Config{
-	Name: "rstest/consistent-test-it",
+	Name:   "rstest/consistent-test-it",
+	MayRun: rstestUtils.MayContainRstestTest,
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
 		scan := &shadowScan{shadowed: utils.NewShadowCache(ctx.SourceFile)}

@@ -158,8 +158,8 @@ func parseOptions(raw []any) options {
 
 type parsedOptions struct {
 	options
-	labelPatterns   []*minimatch3.Matcher
-	controlPatterns []*minimatch3.Matcher
+	labelPatterns   []minimatch3.CompiledGlob
+	controlPatterns []minimatch3.CompiledGlob
 }
 
 var defaultParsedOptions = buildParsedOptions(options{
@@ -214,6 +214,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 		opts := parsed.options
 		labelPatterns := parsed.labelPatterns
 		controlPatterns := parsed.controlPatterns
+		var globCache minimatch3.GlobMatcherCache
 
 		// `htmlForAttributes = settings['jsx-a11y']?.attributes?.for ?? ['htmlFor']`.
 		// Keep settings outside CachedByOptions because options cache is keyed
@@ -235,7 +236,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// supports glob entries like `*Label` or `????Label`). The
 			// builtin `'label'` is also passed through minimatch, which
 			// for a plain lowercase string degenerates to exact equality.
-			if !jsxa11yutil.AnyMinimatch(tag, labelPatterns) {
+			if !jsxa11yutil.AnyMinimatch(tag, labelPatterns, &globCache) {
 				return
 			}
 
@@ -257,7 +258,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// override therefore bails before the first child.
 			hasNestedControl := false
 			for _, name := range controlPatterns {
-				if jsxa11yutil.MayContainChildComponent(elementNode, name, opts.depth, getElementType) {
+				if jsxa11yutil.MayContainChildComponent(elementNode, name, opts.depth, getElementType, &globCache) {
 					hasNestedControl = true
 					break
 				}
@@ -269,7 +270,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// the root (depth=0); a `recursionDepth=0` user override
 			// inspects only the root node and any of its labelling props,
 			// without descending.
-			hasAccessibleLabel := jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType)
+			hasAccessibleLabel := jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType, &globCache)
 
 			if !hasAccessibleLabel {
 				ctx.ReportNode(opening, rule.RuleMessage{

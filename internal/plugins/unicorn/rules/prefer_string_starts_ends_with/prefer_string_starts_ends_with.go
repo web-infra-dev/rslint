@@ -34,14 +34,20 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Name:   "unicorn/prefer-string-starts-ends-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		hasTest := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "test")
+		hasIndexOrSlice := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "indexOf", "slice")
+		if !hasTest && !hasIndexOrSlice {
+			return nil
+		}
 		one, two := 1, 2
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
 				Method: method, MinimumArguments: minimum, MaximumArguments: maximum, RejectSpreadElement: true,
 			})
 		}
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
+		listeners := rule.RuleListeners{}
+		if hasTest {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call, ok := match(node, "test", &one, &one)
 				if !ok {
 					return
@@ -164,8 +170,10 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					}
 					return suggestions
 				})
-			},
-			ast.KindBinaryExpression: func(node *ast.Node) {
+			}
+		}
+		if hasIndexOrSlice {
+			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				binary := node.AsBinaryExpression()
 				operator := binary.OperatorToken.Kind
 				if !ast.IsEqualityOperator(operator) {
@@ -251,8 +259,9 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 				} else {
 					ctx.ReportNodeWithDeferredFixes(node, message(id), fix)
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }
 
