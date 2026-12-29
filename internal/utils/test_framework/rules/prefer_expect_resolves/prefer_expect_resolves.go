@@ -121,22 +121,63 @@ func promiseType(ctx rule.RuleContext, subject *ast.Node, strict bool) (known, p
 	return true, true
 }
 
+func markVisitedType(t, prev *checker.Type, visited map[*checker.Type]struct{}) map[*checker.Type]struct{} {
+	if visited != nil {
+		visited[t] = struct{}{}
+		return visited
+	}
+	if prev == nil {
+		return nil
+	}
+	v := make(map[*checker.Type]struct{}, 4)
+	v[prev] = struct{}{}
+	v[t] = struct{}{}
+	return v
+}
+
 func strictThenableType(typeChecker *checker.Checker, node *ast.Node, typ *checker.Type) bool {
+	return strictThenableTypeVisited(typeChecker, node, typ, nil, nil)
+}
+
+func strictThenableTypeVisited(typeChecker *checker.Checker, node *ast.Node, typ, prev *checker.Type, visited map[*checker.Type]struct{}) bool {
+	if typ == nil || typ == prev {
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[typ]; seen {
+			return false
+		}
+	}
 	if utils.IsTypeParameter(typ) {
 		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, typ)
-		return constraint != nil && strictThenableType(typeChecker, node, constraint)
+		if constraint == nil {
+			return false
+		}
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
+		return strictThenableTypeVisited(typeChecker, node, constraint, typ, nextVisited)
 	}
 	if utils.IsUnionType(typ) {
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
 		for _, part := range utils.UnionTypeParts(typ) {
-			if !strictThenableType(typeChecker, node, part) {
+			if !strictThenableTypeVisited(typeChecker, node, part, typ, nextVisited) {
 				return false
 			}
 		}
 		return true
 	}
 	if utils.IsIntersectionType(typ) {
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
 		for _, part := range utils.IntersectionTypeParts(typ) {
-			if strictThenableType(typeChecker, node, part) {
+			if strictThenableTypeVisited(typeChecker, node, part, typ, nextVisited) {
 				return true
 			}
 		}

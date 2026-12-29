@@ -67,11 +67,27 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 	if _, seen := state.symbols[symbol]; seen {
 		return b.BuildShallowSymbolInfo(symbol)
 	}
-	if state.symbols == nil {
-		state.symbols = make(map[*ast.Symbol]struct{})
+
+	members := symbol.Members()
+	exports := symbol.Exports()
+	childEntries := members.Len() + exports.Len()
+	isRoot := state.symbolVisits == 0 && depth == maxInspectDepth
+	if childEntries > 0 && !isRoot {
+		if state.symbolVisits+state.symbolReserved >= maxInspectSymbols ||
+			state.symbolEntries+childEntries > maxInspectSymbolEntries {
+			return b.BuildShallowSymbolInfo(symbol)
+		}
 	}
-	state.symbols[symbol] = struct{}{}
-	defer delete(state.symbols, symbol)
+
+	if childEntries > 0 {
+		state.symbolVisits++
+		state.symbolEntries += childEntries
+		if state.symbols == nil {
+			state.symbols = make(map[*ast.Symbol]struct{})
+		}
+		state.symbols[symbol] = struct{}{}
+		defer delete(state.symbols, symbol)
+	}
 
 	info := &SymbolInfo{
 		Id:             uint64(ast.GetSymbolId(symbol)),
@@ -115,19 +131,50 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 		info.ValueDeclaration = b.BuildShallowNodeInfo(symbol.ValueDeclaration())
 	}
 
-	// Members (full for detailed info)
-	if members := symbol.Members(); members.Len() > 0 {
-		info.Members = make([]*SymbolInfo, 0, members.Len())
+	if childEntries == 0 {
+		return info
+	}
+
+	childDepth := depth - 1
+	directCount := 0
+	if childDepth > 0 && state.symbolVisits+state.symbolReserved < maxInspectSymbols {
 		for _, member := range members.All() {
-			info.Members = append(info.Members, b.buildSymbolInfo(member, state, depth-1))
+			if state.canVisitSymbol(member, childDepth) {
+				directCount++
+			}
+		}
+		for _, exp := range exports.All() {
+			if state.canVisitSymbol(exp, childDepth) {
+				directCount++
+			}
 		}
 	}
 
-	// Exports (full for detailed info)
-	if exports := symbol.Exports(); exports.Len() > 0 {
+	reserved := state.reserveSymbolVisits(directCount)
+	defer func() {
+		state.symbolReserved -= reserved
+	}()
+	buildChild := func(child *ast.Symbol) *SymbolInfo {
+		if reserved > 0 && state.canVisitSymbol(child, childDepth) {
+			reserved--
+			state.symbolReserved--
+		}
+		return b.buildSymbolInfo(child, state, childDepth)
+	}
+
+	// Members (full for detailed info, degrading to shallow when capped)
+	if members.Len() > 0 {
+		info.Members = make([]*SymbolInfo, 0, members.Len())
+		for _, member := range members.All() {
+			info.Members = append(info.Members, buildChild(member))
+		}
+	}
+
+	// Exports (full for detailed info, degrading to shallow when capped)
+	if exports.Len() > 0 {
 		info.Exports = make([]*SymbolInfo, 0, exports.Len())
 		for _, exp := range exports.All() {
-			info.Exports = append(info.Exports, b.buildSymbolInfo(exp, state, depth-1))
+			info.Exports = append(info.Exports, buildChild(exp))
 		}
 	}
 

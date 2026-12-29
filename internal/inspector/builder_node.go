@@ -83,9 +83,10 @@ func (b *Builder) buildLocals(node *ast.Node, info *NodeInfo) {
 		return
 	}
 
+	state := &inspectState{}
 	info.Locals = make([]*SymbolInfo, 0, locals.Len())
 	for _, symbol := range locals.All() {
-		if symbolInfo := b.BuildSymbolInfo(symbol); symbolInfo != nil {
+		if symbolInfo := b.buildSymbolInfo(symbol, state, maxInspectDepth-1); symbolInfo != nil {
 			info.Locals = append(info.Locals, symbolInfo)
 		}
 	}

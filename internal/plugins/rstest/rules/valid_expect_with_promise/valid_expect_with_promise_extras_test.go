@@ -80,6 +80,9 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		{Code: `declare const x: { then(a: () => void): unknown; then(a: string, b: () => void): unknown }; expect(x).toBe(1);`, Options: thenables},
 		{Code: customPromiseDeclaration + ` declare const x: CustomPromise<string> | number; expect(x).toBe(1);`, Options: thenables},
 		{Code: `function f<T>(x: T) { expect(x).toBe(1); }`, Options: thenables},
+		{Code: `function f<T extends U | PromiseLike<number>, U extends T | PromiseLike<number>>(x: T) { expect(x).toBe(1); }`, Options: thenables},
+		{Code: `function f<T extends U | PromiseLike<number>, U extends V | PromiseLike<number>, V extends T | PromiseLike<number>>(x: T) { expect(x).toBe(1); }`, Options: thenables},
+		{Code: `function f<T extends U & PromiseLike<number>, U extends T & PromiseLike<number>>(x: T) { expect(x).toBe(1); }`, Options: thenables},
 		{Code: `declare const x: unknown; expect(x).toBe(1);`, Options: thenables},
 		{Code: `declare const x: never; expect(x).toBe(1);`, Options: thenables},
 		// Syntactic non-promise primitive literals without promise modifiers.
@@ -181,6 +184,8 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 		`declare const x: { then(a: (() => void) & { tag: string }, b: () => void): unknown }; expect(x).toBe(1);`,
 		`declare const x: { then(a: (() => void) & ((x: number) => void), b: () => void): unknown }; expect(x).toBe(1);`,
 		`interface Number { then(a: () => void, b: () => void): void } expect(1).toBe(1);`,
+		`function f<T extends U & PromiseLike<number>, U extends T & PromiseLike<number>>(x: T & PromiseLike<number>) { expect(x).toBe(1); }`,
+		`function f<C extends PromiseLike<number>, A extends C, B extends C, T extends A | B>(x: T) { expect(x).toBe(1); }`,
 	} {
 		invalid = append(invalid, rule_tester.InvalidTestCase{Code: code, Options: thenables, Errors: []rule_tester.InvalidTestCaseError{{MessageId: "poorlyExpectedPromise"}}})
 	}

@@ -160,50 +160,74 @@ func IterateRegexCharacterClasses(pattern string, flags RegexFlags, cb func(star
 	return true
 }
 
-// iterateClassFromLBracket recursively scans a character class starting at
-// pattern[start] (which must be `[`). Invokes cb for the class (and, under v
-// flag, for any nested classes). Returns the index just past `]`, or ok=false
-// on malformed input.
+// iterateClassFromLBracket scans a character class starting at pattern[start]
+// (which must be `[`) in a single linear pass. Invokes cb for the class (and,
+// under v flag, for any nested classes in post-order: innermost first). Returns
+// the index just past `]`, or ok=false on malformed input without invoking cb
+// for any class inside the malformed outermost class.
 func iterateClassFromLBracket(pattern string, start int, flags RegexFlags, cb func(start, end int)) (int, bool) {
-	end, ok := ClassEnd(pattern, start, flags)
-	if !ok {
+	if !flags.UnicodeSets {
+		end, ok := ClassEnd(pattern, start, flags)
+		if !ok {
+			return start, false
+		}
+		cb(start, end)
+		return end, true
+	}
+	if start >= len(pattern) || pattern[start] != '[' {
 		return start, false
 	}
-	// Recurse into nested classes first (under v flag), then invoke cb on
-	// the outermost.
-	if flags.UnicodeSets {
-		i := start + 1
-		if i < end-1 && pattern[i] == '^' {
+
+	var stackBuf [16]int
+	stack := append(stackBuf[:0], start)
+	var completedBuf [16][2]int
+	completed := completedBuf[:0]
+
+	i := start + 1
+	if i < len(pattern) && pattern[i] == '^' {
+		i++
+	}
+	for i < len(pattern) {
+		c := pattern[i]
+		switch c {
+		case '\\':
+			step, ok := SkipPatternEscape(pattern, i, flags)
+			if !ok {
+				return start, false
+			}
+			i += step
+		case '[':
+			stack = append(stack, i)
 			i++
-		}
-		for i < end-1 {
-			c := pattern[i]
-			if c == '\\' {
-				step, ok := SkipPatternEscape(pattern, i, flags)
-				if !ok {
-					return start, false
-				}
-				i += step
-				continue
+			if i < len(pattern) && pattern[i] == '^' {
+				i++
 			}
-			if c == '[' {
-				nestedEnd, ok := iterateClassFromLBracket(pattern, i, flags, cb)
-				if !ok {
-					return start, false
+		case ']':
+			open := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			i++
+			if len(stack) == 0 {
+				for _, span := range completed {
+					cb(span[0], span[1])
 				}
-				i = nestedEnd
-				continue
+				cb(open, i)
+				return i, true
 			}
-			_, w := utf8.DecodeRuneInString(pattern[i:])
-			if w == 0 {
+			completed = append(completed, [2]int{open, i})
+		default:
+			if c < utf8.RuneSelf {
 				i++
 			} else {
-				i += w
+				_, w := utf8.DecodeRuneInString(pattern[i:])
+				if w == 0 {
+					i++
+				} else {
+					i += w
+				}
 			}
 		}
 	}
-	cb(start, end)
-	return end, true
+	return start, false
 }
 
 // ClassEnd returns the byte index just past the matching `]` for a class

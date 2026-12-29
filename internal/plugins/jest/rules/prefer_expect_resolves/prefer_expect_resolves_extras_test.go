@@ -90,5 +90,72 @@ func TestPreferExpectResolvesExtras(t *testing.T) {
 				{MessageId: "expectResolves", Line: 1, Column: 34, EndColumn: 41},
 			},
 		},
+		{
+			// Mutually cyclic union constraints terminate cleanly without stack
+			// overflow (circular constraint resolves to nil, matching unconstrained T).
+			Code: `
+        async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T) {
+          expect(await p).toBe(1);
+        }
+      `,
+			Output: []string{`
+        async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T) {
+          await expect(p).resolves.toBe(1);
+        }
+      `},
+			TSConfig: "tsconfig.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 3, Column: 18, EndColumn: 25},
+			},
+		},
+		{
+			// Union containing a circularly constrained type parameter exercises
+			// strictThenableType directly and disables autofix cleanly.
+			Code: `
+        async function f<T extends U | Promise<number>, U extends T | Promise<number>>(p: T | Promise<number>) {
+          expect(await p).toBe(1);
+        }
+      `,
+			TSConfig: "tsconfig.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 3, Column: 18, EndColumn: 25},
+			},
+		},
+		{
+			// Intersection containing a circularly constrained type parameter and
+			// Promise<number> resolves as strictly thenable and emits the autofix.
+			Code: `
+        async function f<T extends U & Promise<number>, U extends T & Promise<number>>(p: T & Promise<number>) {
+          expect(await p).toBe(1);
+        }
+      `,
+			Output: []string{`
+        async function f<T extends U & Promise<number>, U extends T & Promise<number>>(p: T & Promise<number>) {
+          await expect(p).resolves.toBe(1);
+        }
+      `},
+			TSConfig: "tsconfig.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 3, Column: 18, EndColumn: 25},
+			},
+		},
+		{
+			// Non-cyclic diamond DAG of Promise constraints must still resolve as
+			// strictly thenable and emit the autofix.
+			Code: `
+        async function f<C extends Promise<number>, A extends C, B extends C, T extends A | B>(p: T) {
+          expect(await p).toBe(1);
+        }
+      `,
+			Output: []string{`
+        async function f<C extends Promise<number>, A extends C, B extends C, T extends A | B>(p: T) {
+          await expect(p).resolves.toBe(1);
+        }
+      `},
+			TSConfig: "tsconfig.json",
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "expectResolves", Line: 3, Column: 18, EndColumn: 25},
+			},
+		},
 	})
 }

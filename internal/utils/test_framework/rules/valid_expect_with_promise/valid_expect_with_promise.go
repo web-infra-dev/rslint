@@ -85,19 +85,70 @@ func IsNonPromiseLiteral(node *ast.Node, checkThenables bool) bool {
 	return false
 }
 
+func markVisitedType(t, prev *checker.Type, visited map[*checker.Type]struct{}) map[*checker.Type]struct{} {
+	if visited != nil {
+		visited[t] = struct{}{}
+		return visited
+	}
+	if prev == nil {
+		return nil
+	}
+	v := make(map[*checker.Type]struct{}, 4)
+	v[prev] = struct{}{}
+	v[t] = struct{}{}
+	return v
+}
+
 // IsStrictThenable reports whether typ has a `then` method accepting both a
 // fulfillment and a rejection callback. A single-callback chainable is
 // deliberately excluded, unlike utils.IsThenableType.
 func IsStrictThenable(typeChecker *checker.Checker, node *ast.Node, typ *checker.Type) bool {
+	return isStrictThenableVisited(typeChecker, node, typ, nil, nil)
+}
+
+func isStrictThenableVisited(typeChecker *checker.Checker, node *ast.Node, typ, prev *checker.Type, visited map[*checker.Type]struct{}) bool {
+	if typ == nil || typ == prev {
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[typ]; seen {
+			return false
+		}
+	}
 	if utils.IsIntersectionType(typ) {
-		return slices.ContainsFunc(typ.Types(), func(part *checker.Type) bool { return IsStrictThenable(typeChecker, node, part) })
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
+		for _, part := range typ.Types() {
+			if isStrictThenableVisited(typeChecker, node, part, typ, nextVisited) {
+				return true
+			}
+		}
+		return false
 	}
 	if utils.IsUnionType(typ) {
-		return utils.Every(typ.Types(), func(part *checker.Type) bool { return IsStrictThenable(typeChecker, node, part) })
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
+		for _, part := range typ.Types() {
+			if !isStrictThenableVisited(typeChecker, node, part, typ, nextVisited) {
+				return false
+			}
+		}
+		return true
 	}
 	if utils.IsTypeParameter(typ) {
 		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, typ)
-		return constraint != nil && IsStrictThenable(typeChecker, node, constraint)
+		if constraint == nil {
+			return false
+		}
+		nextVisited := markVisitedType(typ, prev, visited)
+		if visited != nil {
+			defer delete(visited, typ)
+		}
+		return isStrictThenableVisited(typeChecker, node, constraint, typ, nextVisited)
 	}
 	then := checker.Checker_getPropertyOfType(typeChecker, typ, "then")
 	if then == nil {

@@ -532,7 +532,11 @@ func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed allowRegexChar
 		return
 	}
 
-	var stack []regexClassFrame
+	var stackBuf [16]regexClassFrame
+	stack := stackBuf[:0]
+	var framesBuf [16]regexClassFrame
+	frames := framesBuf[:0]
+	frameCursor := 0
 	i := 0
 	for i < len(pattern) {
 		c := pattern[i]
@@ -546,7 +550,24 @@ func validateRegExp(ctx rule.RuleContext, node *ast.Node, allowed allowRegexChar
 		case c == '[' && (len(stack) == 0 || flags.UnicodeSets):
 			// Open a new class frame at depth 0 always; nested `[` only nests
 			// under v-mode. In non-v mode an inner `[` is a literal character.
-			frame := preScanClass(pattern, i, flags)
+			var frame regexClassFrame
+			if !flags.UnicodeSets {
+				frame = preScanClass(pattern, i, flags)
+			} else if len(stack) == 0 {
+				frames = preScanClassTree(pattern, i, flags, frames[:0])
+				frame = frames[0]
+				frameCursor = 1
+			} else {
+				for frameCursor < len(frames) && frames[frameCursor].start < i {
+					frameCursor++
+				}
+				if frameCursor < len(frames) && frames[frameCursor].start == i {
+					frame = frames[frameCursor]
+					frameCursor++
+				} else {
+					frame = preScanClass(pattern, i, flags)
+				}
+			}
 			stack = append(stack, frame)
 			i++
 			if frame.negate {
@@ -805,6 +826,65 @@ func preScanClass(pattern string, start int, flags regexputil.RegexFlags) regexC
 		}
 	}
 	return frame
+}
+
+// preScanClassTree walks an outermost v-mode `[...]` opening at pattern[start]
+// in a single linear pass, appending a regexClassFrame for the outermost class
+// and every nested class in left-to-right pre-order (matching the order
+// validateRegExp encounters `[` tokens). This avoids O(D^2) rescanning on
+// deeply nested v-mode classes.
+func preScanClassTree(pattern string, start int, flags regexputil.RegexFlags, dst []regexClassFrame) []regexClassFrame {
+	rootIdx := len(dst)
+	rootNegate := start+1 < len(pattern) && pattern[start+1] == '^'
+	dst = append(dst, regexClassFrame{start: start, end: len(pattern), negate: rootNegate})
+
+	var openBuf [16]int
+	open := append(openBuf[:0], rootIdx)
+
+	i := start + 1
+	if rootNegate {
+		i++
+	}
+	for i < len(pattern) {
+		c := pattern[i]
+		switch {
+		case c == '\\':
+			// Special case: `\q{…}` body can contain a literal `]`. Skip the
+			// whole `\q{…}` here so we don't mis-close the class.
+			if flags.UnicodeSets && i+2 < len(pattern) && pattern[i+1] == 'q' && pattern[i+2] == '{' {
+				if rel := strings.IndexByte(pattern[i+3:], '}'); rel >= 0 {
+					i += 3 + rel + 1
+					continue
+				}
+			}
+			adv, _, _, _ := readRegexEscape(pattern, i, flags, true)
+			i += adv
+		case c == '[' && flags.UnicodeSets:
+			frameIdx := len(dst)
+			negate := i+1 < len(pattern) && pattern[i+1] == '^'
+			dst = append(dst, regexClassFrame{start: i, end: len(pattern), negate: negate})
+			open = append(open, frameIdx)
+			i++
+			if negate {
+				i++
+			}
+		case c == ']':
+			topIdx := open[len(open)-1]
+			open = open[:len(open)-1]
+			i++
+			dst[topIdx].end = i
+			if len(open) == 0 {
+				return dst
+			}
+		case flags.UnicodeSets && (c == '-' || c == '&') &&
+			i+1 < len(pattern) && pattern[i+1] == c:
+			dst[open[len(open)-1]].hasSetOp = true
+			i += 2
+		default:
+			i++
+		}
+	}
+	return dst
 }
 
 // patternParses returns false for patterns that should be skipped by the rule

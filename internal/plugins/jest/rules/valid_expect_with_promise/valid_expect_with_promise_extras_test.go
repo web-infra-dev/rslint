@@ -72,6 +72,10 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 			{Code: `declare const p: { then(...a: Array<() => void>): void }; expect(p).toBe(1)`, Options: checkThenables},
 			{Code: `declare const p: { then(a: () => void, b: string): void }; expect(p).toBe(1)`, Options: checkThenables},
 			{Code: `declare const p: { then(a: Function, b: Function): void }; expect(p).toBe(1)`, Options: checkThenables},
+			// Locks in IsStrictThenable() cycle guard on mutually cyclic constraints
+			{Code: `function f<T extends U | PromiseLike<number>, U extends T | PromiseLike<number>>(v: T) { expect(v).toBe(1) }`, Options: checkThenables},
+			{Code: `function f<T extends U | PromiseLike<number>, U extends V | PromiseLike<number>, V extends T | PromiseLike<number>>(v: T) { expect(v).toBe(1) }`, Options: checkThenables},
+			{Code: `function f<T extends U & PromiseLike<number>, U extends T & PromiseLike<number>>(v: T) { expect(v).toBe(1) }`, Options: checkThenables},
 			// ---- Dimension 4: a non-null assertion inside the chain is not a Jest call ----
 			{Code: `expect(Promise.resolve())!.toBe(1)`},
 			// ---- Dimension 4: computed promise modifier on a promise ----
@@ -119,6 +123,10 @@ func TestValidExpectWithPromiseExtras(t *testing.T) {
 			{Code: `declare const p: PromiseLike<number> & { x: 1 }; expect(p).toBe(1)`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 50, 1, 67)}},
 			{Code: `function f<T extends PromiseLike<number>>(v: T) { expect(v).toBe(1) }`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 51, 1, 68)}},
 			{Code: `function f<U extends PromiseLike<number>, T extends U>(v: T) { expect(v).toBe(1) }`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 64, 1, 81)}},
+			// Locks in IsStrictThenable() cycle guard on cyclic intersection and diamond DAG constraints
+			{Code: `function f<T extends U & PromiseLike<number>, U extends T & PromiseLike<number>>(v: T & PromiseLike<number>) { expect(v).toBe(1) }`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 112, 1, 129)}},
+			{Code: `function f<C extends PromiseLike<number>, A extends C, B extends C, T extends A | B>(v: T) { expect(v).toBe(1) }`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 94, 1, 111)}},
+			{Code: `function f<T extends U | PromiseLike<number>, U extends T | PromiseLike<number>>(v: T) { expect(v).resolves.toBe(1) }`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{unneeded("resolves", 1, 100, 1, 108)}},
 			// Locks in isThenableType(): object literals, optional `then`, overloaded `then`, and nullable callbacks
 			{Code: `expect({ then(a: () => void, b: () => void) {} }).toBe(1)`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 1, 1, 58)}},
 			{Code: `declare const p: { then?(a: () => void, b: () => void): void }; expect(p).toBe(1)`, Options: checkThenables, Errors: []rule_tester.InvalidTestCaseError{poorly(1, 65, 1, 82)}},

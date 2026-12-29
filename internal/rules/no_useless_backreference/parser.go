@@ -76,7 +76,7 @@ func parsePattern(pattern string, flags regexputil.RegexFlags) (root *rxNode, ba
 	}
 
 	root = p.newNode(rxNode{kind: nkPattern})
-	if !p.parseAlternatives(root, false) {
+	if !p.parseBody(root) {
 		return nil, nil, false
 	}
 	if p.pos != len(pattern) {
@@ -127,68 +127,81 @@ func (p *rxParser) newNode(node rxNode) *rxNode {
 	return result
 }
 
-// parseAlternatives consumes alternatives separated by `|`, ending at either
-// `)` (when expectClose) or end-of-input.
-func (p *rxParser) parseAlternatives(parent *rxNode, expectClose bool) bool {
-	alt := p.newNode(rxNode{kind: nkAlternative, parent: parent})
-
-	for p.pos < len(p.pattern) {
-		c := p.pattern[p.pos]
-		if c == ')' {
-			return expectClose
-		}
-		if c == '|' {
-			p.pos++
-			alt = p.newNode(rxNode{kind: nkAlternative, parent: parent})
-			continue
-		}
-		if !p.parseTerm(alt) {
-			return false
-		}
-	}
-
-	return !expectClose
+type rxParseFrame struct {
+	parent *rxNode
+	alt    *rxNode
 }
 
-func (p *rxParser) parseTerm(parent *rxNode) bool {
-	c := p.pattern[p.pos]
-	switch c {
-	case '(':
-		if !p.parseGroup(parent) {
+// parseBody parses the full pattern body iteratively using an explicit frame
+// stack so deeply nested groups `((((...))))` never overflow the Go call stack.
+func (p *rxParser) parseBody(root *rxNode) bool {
+	var stackBuf [16]rxParseFrame
+	stack := append(stackBuf[:0], rxParseFrame{
+		parent: root,
+		alt:    p.newNode(rxNode{kind: nkAlternative, parent: root}),
+	})
+
+	for p.pos < len(p.pattern) {
+		frame := &stack[len(stack)-1]
+		c := p.pattern[p.pos]
+		switch c {
+		case ')':
+			if len(stack) == 1 {
+				return false
+			}
+			p.pos++ // consume ')'
+			node := frame.parent
+			node.end = p.pos
+			node.raw = p.pattern[node.start:node.end]
+			stack = stack[:len(stack)-1]
+			p.skipQuantifier()
+		case '|':
+			p.pos++
+			frame.alt = p.newNode(rxNode{kind: nkAlternative, parent: frame.parent})
+		case '(':
+			node, ok := p.openGroup(frame.alt)
+			if !ok {
+				return false
+			}
+			stack = append(stack, rxParseFrame{
+				parent: node,
+				alt:    p.newNode(rxNode{kind: nkAlternative, parent: node}),
+			})
+		case '[':
+			end, ok := regexputil.ClassEnd(p.pattern, p.pos, p.flags)
+			if !ok {
+				return false
+			}
+			p.pos = end
+			p.skipQuantifier()
+		case '\\':
+			if !p.parseEscape(frame.alt) {
+				return false
+			}
+			p.skipQuantifier()
+		case '*', '+', '?':
+			// Standalone quantifier without an operand — invalid, so skip the regex.
 			return false
+		case '{':
+			// Under u/v mode, a standalone `{` (one not part of a `{n}`/`{n,m}`
+			// quantifier and not following a target) is a syntax error in
+			// regexpp's strict parser. Skip the regex.
+			if p.flags.UV() {
+				return false
+			}
+			p.pos++
+			p.skipQuantifier()
+		default:
+			_, w := utf8.DecodeRuneInString(p.pattern[p.pos:])
+			if w == 0 {
+				return false
+			}
+			p.pos += w
+			p.skipQuantifier()
 		}
-	case '[':
-		end, ok := regexputil.ClassEnd(p.pattern, p.pos, p.flags)
-		if !ok {
-			return false
-		}
-		p.pos = end
-	case '\\':
-		if !p.parseEscape(parent) {
-			return false
-		}
-	case '*', '+', '?':
-		// Standalone quantifier without an operand — invalid, but for
-		// robustness against patterns that fail to parse cleanly we just
-		// consume it. (Top-level `parsePattern` rejects on remaining errors.)
-		return false
-	case '{':
-		// Under u/v mode, a standalone `{` (one not part of a `{n}`/`{n,m}`
-		// quantifier and not following a target) is a syntax error in
-		// regexpp's strict parser. Skip the regex.
-		if p.flags.UV() {
-			return false
-		}
-		p.pos++
-	default:
-		_, w := utf8.DecodeRuneInString(p.pattern[p.pos:])
-		if w == 0 {
-			return false
-		}
-		p.pos += w
 	}
-	p.skipQuantifier()
-	return true
+
+	return len(stack) == 1
 }
 
 func (p *rxParser) skipQuantifier() {
@@ -229,7 +242,7 @@ func (p *rxParser) skipQuantifier() {
 	}
 }
 
-func (p *rxParser) parseGroup(parent *rxNode) bool {
+func (p *rxParser) openGroup(parent *rxNode) (*rxNode, bool) {
 	start := p.pos
 	p.pos++ // consume '('
 
@@ -237,7 +250,7 @@ func (p *rxParser) parseGroup(parent *rxNode) bool {
 
 	if p.pos < len(p.pattern) && p.pattern[p.pos] == '?' {
 		if p.pos+1 >= len(p.pattern) {
-			return false
+			return nil, false
 		}
 		c := p.pattern[p.pos+1]
 		switch c {
@@ -252,7 +265,7 @@ func (p *rxParser) parseGroup(parent *rxNode) bool {
 			node = p.newNode(rxNode{kind: nkLookaround, start: start, parent: parent, isAhead: true, negate: true})
 		case '<':
 			if p.pos+2 >= len(p.pattern) {
-				return false
+				return nil, false
 			}
 			switch p.pattern[p.pos+2] {
 			case '=':
@@ -269,7 +282,7 @@ func (p *rxParser) parseGroup(parent *rxNode) bool {
 					nameEnd++
 				}
 				if nameEnd >= len(p.pattern) || nameEnd == p.pos {
-					return false
+					return nil, false
 				}
 				name := p.pattern[p.pos:nameEnd]
 				p.pos = nameEnd + 1
@@ -280,7 +293,7 @@ func (p *rxParser) parseGroup(parent *rxNode) bool {
 				p.namedGroups[name] = append(p.namedGroups[name], node)
 			}
 		default:
-			return false
+			return nil, false
 		}
 	} else {
 		p.numberedGroups = append(p.numberedGroups, nil)
@@ -289,17 +302,7 @@ func (p *rxParser) parseGroup(parent *rxNode) bool {
 		p.numberedGroups[num-1] = node
 	}
 
-	if !p.parseAlternatives(node, true) {
-		return false
-	}
-	if p.pos >= len(p.pattern) || p.pattern[p.pos] != ')' {
-		return false
-	}
-	p.pos++ // consume ')'
-
-	node.end = p.pos
-	node.raw = p.pattern[node.start:node.end]
-	return true
+	return node, true
 }
 
 // parseEscape handles a `\`-prefixed sequence at p.pos. Identifies backrefs;
