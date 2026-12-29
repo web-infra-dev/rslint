@@ -641,6 +641,43 @@ class Box<T extends Box<T>> {
   }
 }
 `},
+		// Constructor write to an instance field through `other?: T & Box<T>` where
+		// `T extends typeof Box` is NOT a `this` initialization and would fail with TS2540.
+		{Code: `
+class Box<T extends typeof Box> {
+  private value: number = 0;
+
+  constructor(other?: T & Box<T>) {
+    if (other) other.value = 1;
+  }
+}
+
+const mixed = Object.assign(Box, new Box<typeof Box>());
+new Box<typeof Box>(mixed);
+`},
+		// Constructor write to an instance field through `other?: T & Box<T>` where
+		// `T extends Box<T>` is also NOT a `this` initialization and would fail with TS2540.
+		{Code: `
+class Box<T extends Box<T>> {
+  private value: number = 0;
+
+  constructor(other?: T & Box<T>) {
+    if (other) other.value = 1;
+  }
+}
+`},
+		// Deleting a private property in a constructor cannot be marked `readonly` (TS2704).
+		{Code: `
+class Box<T extends typeof Box> {
+  private label?: string = 'new';
+
+  constructor(isT: (x: unknown) => x is T) {
+    if (isT(this)) {
+      delete this.label;
+    }
+  }
+}
+`},
 		// Method write to a static field on `this` narrowed to `this & T` (`T extends Box<T> & typeof Box`).
 		{Code: `
 class Box<T extends Box<T> & typeof Box> {
@@ -656,6 +693,63 @@ class Box<T extends Box<T> & typeof Box> {
 }
 `},
 	}, []rule_tester.InvalidTestCase{
+		// Control case: direct `this.value = 1` inside a constructor still permits `readonly`
+		// even alongside a generic parameter `T extends typeof Box`.
+		{
+			Code: `
+class Box<T extends typeof Box> {
+  private value: number = 0;
+
+  constructor(other?: T & Box<T>) {
+    this.value = 1;
+    void other;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box<T extends typeof Box> {
+  private readonly value: number = 0;
+
+  constructor(other?: T & Box<T>) {
+    this.value = 1;
+    void other;
+  }
+}
+`},
+		},
+		// Control case: `this.value = 1` and `(this).value = 1` in a plain constructor
+		// still permit/suggest `readonly`.
+		{
+			Code: `
+class Box {
+  private a: number = 0;
+  private b: number = 0;
+
+  constructor() {
+    this.a = 1;
+    (this).b = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly a: number = 0;
+  private readonly b: number = 0;
+
+  constructor() {
+    this.a = 1;
+    (this).b = 1;
+  }
+}
+`},
+		},
 		// Intersection `Box & typeof Box` writing instance `value` must NOT mark
 		// an unwritten static field as modified.
 		{

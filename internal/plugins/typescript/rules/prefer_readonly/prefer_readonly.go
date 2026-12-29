@@ -176,16 +176,20 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 	relation := cs.getTypeToClassRelation(modifierType)
 
 	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
-		if cs.memberVariableWithConstructorModifications == nil {
-			cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+		isDirectThis := propAccess.Expression != nil && propAccess.Expression.Kind == ast.KindThisKeyword
+		isDelete := propAccess.AsNode().Parent != nil && propAccess.AsNode().Parent.Kind == ast.KindDeleteExpression
+		if !isDelete && (isDirectThis || !typeContainsNonThisTypeParameter(modifierType)) {
+			if cs.memberVariableWithConstructorModifications == nil {
+				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableWithConstructorModifications.Add(name)
+			if !isDirectThis &&
+				cs.privateModifiableStatics[name] != nil &&
+				(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name)) {
+				cs.addVariableModificationByPropertySymbol(propAccess, name, false, true)
+			}
+			return
 		}
-		cs.memberVariableWithConstructorModifications.Add(name)
-		if cs.privateModifiableStatics[name] != nil &&
-			(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name)) &&
-			(propAccess.Expression == nil || propAccess.Expression.Kind != ast.KindThisKeyword) {
-			cs.addVariableModificationByPropertySymbol(propAccess, name, false, true)
-		}
-		return
 	}
 
 	if relation == relationInstance || relation == relationClassAndInstance {
@@ -225,7 +229,9 @@ func (cs *classScope) addVariableModificationByPropertySymbol(
 		return
 	}
 	if checkInstance && symbolHasDeclaration(propSym, cs.privateModifiableMembers[name]) {
-		if cs.constructorScopeDepth == directlyInsideConstructor &&
+		isDelete := propAccess.AsNode().Parent != nil && propAccess.AsNode().Parent.Kind == ast.KindDeleteExpression
+		if !isDelete &&
+			cs.constructorScopeDepth == directlyInsideConstructor &&
 			propAccess.Expression != nil &&
 			propAccess.Expression.Kind == ast.KindThisKeyword {
 			if cs.memberVariableWithConstructorModifications == nil {
@@ -245,6 +251,49 @@ func (cs *classScope) addVariableModificationByPropertySymbol(
 		}
 		cs.staticVariableModifications.Add(name)
 	}
+}
+
+func typeContainsNonThisTypeParameter(t *checker.Type) bool {
+	return typeContainsNonThisTypeParameterVisited(t, nil, nil)
+}
+
+func typeContainsNonThisTypeParameterVisited(t, prev *checker.Type, visited map[*checker.Type]struct{}) bool {
+	if t == nil || t == prev {
+		return false
+	}
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return false
+		}
+	}
+	if t.Flags()&checker.TypeFlagsTypeParameter != 0 {
+		return !t.AsTypeParameter().IsThisType()
+	}
+	if utils.IsIntersectionType(t) {
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		for _, subType := range utils.IntersectionTypeParts(t) {
+			if typeContainsNonThisTypeParameterVisited(subType, t, nextVisited) {
+				return true
+			}
+		}
+		return false
+	}
+	if utils.IsUnionType(t) {
+		nextVisited := markVisitedType(t, prev, visited)
+		if visited != nil {
+			defer delete(visited, t)
+		}
+		for _, subType := range utils.UnionTypeParts(t) {
+			if typeContainsNonThisTypeParameterVisited(subType, t, nextVisited) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 func symbolHasDeclaration(sym *ast.Symbol, decl *ast.Node) bool {
