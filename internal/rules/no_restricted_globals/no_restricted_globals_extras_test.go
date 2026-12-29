@@ -66,6 +66,20 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 				}},
 				Globals: map[string]any{"window": "readonly"},
 			},
+			{
+				Code: "export {};\ndeclare global { interface Window { x: string } }\nconst global = { foo: 1 };\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true, "globalObjects": []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+			},
+			{
+				Code: "namespace global { export const foo = 1; }\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true, "globalObjects": []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+			},
 
 			// ---- Dimension 4: parenthesized / assertion-wrapped receiver ----
 			// ESLint's own astUtils.isSpecificMemberAccess / getStaticPropertyName
@@ -522,6 +536,19 @@ window.foo();`,
 					{MessageId: "defaultMessage", Line: 8, Column: 8, EndLine: 8, EndColumn: 11},
 				},
 			},
+			// Global-scope augmentation (`declare global { ... }`) does not shadow `global`.
+			{
+				Code: "export {};\ndeclare global { interface Window { x: string } }\nglobal.foo;",
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+					"globalObjects":     []interface{}{"global"},
+				}},
+				Globals: map[string]any{"global": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 3, Column: 8, EndLine: 3, EndColumn: 11},
+				},
+			},
 		},
 	)
 }
@@ -618,6 +645,11 @@ func TestNoRestrictedGlobalsLargeGlobalObjectsLazyLoading(t *testing.T) {
 	// Property names matching configured global objects do not trigger global loads.
 	if diags, loads := runWithLazyGlobals(`const obj = { customGlobal5: 1 }; obj.customGlobal5;`, inline); diags != 0 || loads != 0 {
 		t.Fatalf("property-name collision: got diags=%d loads=%d, want 0, 0", diags, loads)
+	}
+
+	// Unrestricted member accesses on configured global objects skip global loads and scope walks.
+	if diags, loads := runWithLazyGlobals(`customGlobal5.bar() + customGlobal5.baz();`, inline); diags != 0 || loads != 0 {
+		t.Fatalf("unrestricted member access: got diags=%d loads=%d, want 0, 0", diags, loads)
 	}
 
 	// Declared vs off custom global objects resolve lazily on first identifier hit,

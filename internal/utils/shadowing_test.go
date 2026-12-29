@@ -1335,3 +1335,81 @@ func TestIsShadowedCachedForLoopIndexAmortizedOnLargeFile(t *testing.T) {
 		t.Fatalf("repeated IsShadowed on bound 1,000-statement file allocated %.1f objects/op, want 0", allocs)
 	}
 }
+
+func TestIsShadowedGlobalScopeAugmentationAndFileBindingProbe(t *testing.T) {
+	t.Parallel()
+
+	findIdent := func(t *testing.T, sf *ast.SourceFile, targetLine int, text string) *ast.Node {
+		t.Helper()
+		var found *ast.Node
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == text {
+				line := strings.Count(sf.Text()[:n.End()], "\n") + 1
+				if line == targetLine {
+					found = n
+					return true
+				}
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		if found == nil {
+			t.Fatalf("identifier %q on line %d not found", text, targetLine)
+		}
+		return found
+	}
+
+	// `declare global { ... }` is a global-scope augmentation, not a local `global` binding.
+	augSource := "export {};\ndeclare global { interface Window { x: string } }\nglobal.foo;\n"
+	for _, bind := range []bool{false, true} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/aug.ts", PathKey: "/aug.ts"}, augSource, core.ScriptKindTS)
+		if bind {
+			binder.BindSourceFile(sf)
+		}
+		ident := findIdent(t, sf, 3, "global")
+		if utils.IsShadowed(ident, "global") {
+			t.Fatalf("bind=%v: declare global must not shadow global", bind)
+		}
+	}
+
+	// Ordinary `namespace global` and `const global` still shadow `global`.
+	for _, code := range []string{
+		"namespace global { export const foo = 1; }\nglobal.foo;\n",
+		"export {};\nconst global = { foo: 1 };\nglobal.foo;\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/shadow.ts", PathKey: "/shadow.ts"}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		line := strings.Count(code, "\n")
+		ident := findIdent(t, sf, line, "global")
+		if !utils.IsShadowed(ident, "global") {
+			t.Fatalf("expected %q to shadow global", code)
+		}
+	}
+
+	// SourceFileMayHaveShadowingBinding: false when truly absent, true for all
+	// binding forms (locals, export import, named FunctionExpression, named
+	// ClassExpression, parse diagnostics, and unbound files).
+	for _, tc := range []struct {
+		name string
+		code string
+		bind bool
+		want bool
+	}{
+		{name: "plain_unshadowed", code: "const x = window.foo + window.foo;", bind: true, want: false},
+		{name: "unrelated_class_unshadowed", code: "class Other { m() { return window.foo; } }", bind: true, want: false},
+		{name: "unbound_conservative", code: "const x = window.foo;", bind: false, want: true},
+		{name: "parse_error_conservative", code: "function f(window: any) { window.foo(); if ( }", bind: true, want: true},
+		{name: "export_import", code: "namespace NS { export const X = 1; } export import window = NS.X;", bind: true, want: true},
+		{name: "named_func_expr", code: "const f = function window() { return window.foo; };", bind: true, want: true},
+		{name: "named_class_expr", code: "const C = class window { m() { return window.foo; } };", bind: true, want: true},
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/probe.ts", PathKey: "/probe.ts"}, tc.code, core.ScriptKindTS)
+		if tc.bind {
+			binder.BindSourceFile(sf)
+		}
+		if got := utils.SourceFileMayHaveShadowingBinding(sf, "window"); got != tc.want {
+			t.Fatalf("%s: SourceFileMayHaveShadowingBinding = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

@@ -242,6 +242,19 @@ func buildListeners(
 	if needTracker {
 		tracker = newGlobalObjectTracker(ctx, cfg, initialStates)
 	}
+	var fileMayShadow map[string]bool
+	nameMayShadow := func(name string) bool {
+		if fileMayShadow != nil {
+			if may, ok := fileMayShadow[name]; ok {
+				return may
+			}
+		} else {
+			fileMayShadow = make(map[string]bool, 4)
+		}
+		may := utils.SourceFileMayHaveShadowingBinding(ctx.SourceFile, name)
+		fileMayShadow[name] = may
+		return may
+	}
 
 	return rule.RuleListeners{
 		ast.KindIdentifier: func(node *ast.Node) {
@@ -264,7 +277,9 @@ func buildListeners(
 			shadowed := false
 			checkShadowed := func() bool {
 				if !shadowedChecked {
-					shadowed = utils.IsShadowed(node, name)
+					if nameMayShadow(name) {
+						shadowed = utils.IsShadowed(node, name)
+					}
 					shadowedChecked = true
 				}
 				return shadowed
@@ -281,8 +296,15 @@ func buildListeners(
 			}
 
 			// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
-			if globalIdx >= 0 && tracker.isDeclared(name, globalIdx) && !checkShadowed() {
-				checkGlobalObjectAccess(node, name, cfg.restrictedGlobals, report)
+			// Match the accessed property against restrictedGlobals before
+			// checking declarations or walking scopes so unrestricted member
+			// accesses (e.g. `window.innerWidth`) do zero scope work.
+			if globalIdx >= 0 {
+				if propNode, propName, propEntry, ok := resolveRestrictedGlobalObjectAccess(node, name, cfg.restrictedGlobals); ok &&
+					tracker.isDeclared(name, globalIdx) &&
+					!checkShadowed() {
+					report(propNode, propName, propEntry)
+				}
 			}
 		},
 	}
@@ -331,13 +353,17 @@ var NoRestrictedGlobalsRule = rule.Rule{
 	},
 }
 
-// checkGlobalObjectAccess walks up a chain of member accesses rooted at a
-// global-object identifier (e.g. `window` in `window.window.foo()`, which
-// tsgo represents as nested PropertyAccessExpressions), skipping repeated
-// self-access hops, and reports the final accessed property if its name is
-// restricted. Mirrors ESLint's `astUtils.getVariableByName` + reference walk
-// in the rule's `Program:exit` handler.
-func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, restrictedGlobals map[string]globalEntry, report func(*ast.Node, string, globalEntry)) {
+// resolveRestrictedGlobalObjectAccess walks up a chain of member accesses
+// rooted at a global-object identifier (e.g. `window` in `window.window.foo()`,
+// which tsgo represents as nested PropertyAccessExpressions), skipping repeated
+// self-access hops, and returns the accessed property node and entry if its
+// static name is restricted. Mirrors ESLint's `astUtils.getVariableByName` +
+// reference walk in the rule's `Program:exit` handler.
+func resolveRestrictedGlobalObjectAccess(
+	node *ast.Node,
+	globalObjectName string,
+	restrictedGlobals map[string]globalEntry,
+) (*ast.Node, string, globalEntry, bool) {
 	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
 	for utils.IsSpecificMemberAccess(parent, "", globalObjectName) ||
 		(utils.IsHeritageQualifiedName(parent) && parent.AsQualifiedName().Right.Text() == globalObjectName) {
@@ -346,11 +372,13 @@ func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, restricted
 
 	propName, propNode, ok := staticMemberProperty(parent)
 	if !ok {
-		return
+		return nil, "", globalEntry{}, false
 	}
-	if entry, restricted := restrictedGlobals[propName]; restricted {
-		report(propNode, propName, entry)
+	entry, restricted := restrictedGlobals[propName]
+	if !restricted {
+		return nil, "", globalEntry{}, false
 	}
+	return propNode, propName, entry, true
 }
 
 // staticMemberProperty extracts the statically-known property name and its

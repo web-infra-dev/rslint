@@ -701,6 +701,74 @@ func BoundContainerMayHaveBinding(container *ast.Node, name string) bool {
 	return false
 }
 
+// SourceFileMayHaveShadowingBinding conservatively reports whether any scope
+// anywhere in sf may introduce a local shadowing binding for name.
+//
+// When it returns false, utils.IsShadowed(node, name) is guaranteed to be false
+// for every node in sf, allowing callers with repeated references in deep
+// expression trees to avoid redundant parent climbs. On parse diagnostics,
+// unbound files, or any candidate container/expression binding, it returns true
+// so callers fall back to exact utils.IsShadowed(node, name).
+func SourceFileMayHaveShadowingBinding(sf *ast.SourceFile, name string) bool {
+	if sf == nil || !sf.IsBound() || len(sf.Diagnostics()) != 0 {
+		return true
+	}
+	for container := sf.AsNode(); container != nil; {
+		data := container.LocalsContainerData()
+		if data == nil {
+			return true
+		}
+		if BoundContainerMayHaveBinding(container, name) {
+			return true
+		}
+		if container.Kind == ast.KindFunctionExpression {
+			if n := container.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
+				return true
+			}
+		}
+		container = data.NextContainer
+	}
+	if classExprs := getNamedClassExprNames(sf); classExprs != nil {
+		if _, ok := classExprs[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+type namedClassExprNames map[string]struct{}
+
+var namedClassExprNamesKey = ast.NewSourceFileDataKey[namedClassExprNames]()
+
+func getNamedClassExprNames(sf *ast.SourceFile) namedClassExprNames {
+	if sf == nil {
+		return nil
+	}
+	return sf.GetOrComputeData(namedClassExprNamesKey, computeNamedClassExprNames)
+}
+
+func computeNamedClassExprNames(sf *ast.SourceFile) namedClassExprNames {
+	if sf == nil || !SourceFileMayHaveIdentifier(sf, "class") {
+		return nil
+	}
+	var names namedClassExprNames
+	var walk ast.Visitor
+	walk = func(node *ast.Node) bool {
+		if node.Kind == ast.KindClassExpression {
+			if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
+				if names == nil {
+					names = make(namedClassExprNames, 1)
+				}
+				names[n.AsIdentifier().Text] = struct{}{}
+			}
+		}
+		node.ForEachChild(walk)
+		return false
+	}
+	walk(sf.AsNode())
+	return names
+}
+
 // enclosingVarContainer returns the nearest enclosing binder variable-environment
 // container (FunctionLike, ClassStaticBlockDeclaration, ModuleDeclaration, or
 // SourceFile) for node, or nil if a non-locals container intervenes.
@@ -1295,10 +1363,10 @@ func hasShadowingDeclarationInStatements(statements []*ast.Node, name string, in
 		case ast.KindModuleDeclaration:
 			// `namespace X {}` / `module X {}` introduce a value binding when
 			// named by an identifier. Skip ambient modules (`declare module "x"`),
-			// which use a string literal name and don't bind a variable, and
-			// dotted names, which bind none of their segments.
+			// global-scope augmentations (`declare global { ... }`), and dotted
+			// names, none of which bind a local variable.
 			modDecl := stmt.AsModuleDeclaration()
-			if modDecl != nil && modDecl.Name() != nil && !IsQualifiedNamespaceSegment(stmt) &&
+			if modDecl != nil && modDecl.Name() != nil && !ast.IsGlobalScopeAugmentation(stmt) && !IsQualifiedNamespaceSegment(stmt) &&
 				modDecl.Name().Kind == ast.KindIdentifier && modDecl.Name().Text() == name {
 				return true
 			}
@@ -1351,11 +1419,11 @@ func HasLocalDeclarationInStatements(statements []*ast.Node, name string) bool {
 			}
 
 		case ast.KindModuleDeclaration:
-			// Ambient module (`declare module "x"`) uses a string-literal name
-			// and doesn't bind a variable — only identifier-named namespaces
-			// do, and a dotted name binds none of its segments.
+			// Ambient module (`declare module "x"`), global-scope augmentation
+			// (`declare global { ... }`), and dotted names do not bind a local
+			// variable — only identifier-named namespaces do.
 			modDecl := stmt.AsModuleDeclaration()
-			if modDecl != nil && modDecl.Name() != nil && !IsQualifiedNamespaceSegment(stmt) &&
+			if modDecl != nil && modDecl.Name() != nil && !ast.IsGlobalScopeAugmentation(stmt) && !IsQualifiedNamespaceSegment(stmt) &&
 				modDecl.Name().Kind == ast.KindIdentifier && modDecl.Name().Text() == name {
 				return true
 			}

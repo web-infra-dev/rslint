@@ -210,7 +210,8 @@ func TestNameReplacementsUsesOnlyEOFExitListener(t *testing.T) {
 		t.Fatal("expected ListenerOnExit(KindEndOfFile) to be registered")
 	}
 	for kind := range listeners {
-		if kind&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+		phase := kind / rule.ListenerPhaseStride
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
 			t.Fatalf("unexpected non-EOF exit listener %v", kind)
 		}
 	}
