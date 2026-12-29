@@ -19,7 +19,7 @@ var schemaJSON []byte
 
 type compiledOptions struct {
 	forbid   bool
-	patterns []*minimatch3.RegexpMatcher
+	patterns []import_utils.CompiledGlobRe
 }
 
 var defaultOptions = &compiledOptions{}
@@ -36,11 +36,11 @@ func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
 			key = "forbid"
 		}
 		rawPatterns := utils.ToStringSlice(opts[key])
-		var patterns []*minimatch3.RegexpMatcher
+		var patterns []import_utils.CompiledGlobRe
 		if len(rawPatterns) > 0 {
-			patterns = make([]*minimatch3.RegexpMatcher, 0, len(rawPatterns))
+			patterns = make([]import_utils.CompiledGlobRe, 0, len(rawPatterns))
 			for _, pattern := range rawPatterns {
-				patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}).MakeRe())
+				patterns = append(patterns, import_utils.CompileGlobRe(pattern, minimatch3.Options{}))
 			}
 		}
 		return &compiledOptions{
@@ -58,9 +58,10 @@ var NoInternalModulesRule = rule.Rule{
 		compiled := getCompiledOptions(ctx, options)
 		forbid := compiled.forbid
 		patterns := compiled.patterns
+		var globCache import_utils.GlobMatcherCache
 		matches := func(path string) bool {
 			for _, pattern := range patterns {
-				if pattern.Test(path) {
+				if globCache.TestRe(pattern, path) {
 					return true
 				}
 			}

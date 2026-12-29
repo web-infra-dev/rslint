@@ -67,13 +67,15 @@ func MakeNoMethodSetStateRule(cfg NoMethodSetStateConfig) rule.Rule {
 		Schema: sharedSchema,
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if cfg.ShouldBeNoop != nil && cfg.ShouldBeNoop(ctx.Settings) {
-				return rule.RuleListeners{}
+				return nil
 			}
 			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") {
 				return nil
 			}
+			// Copy after early exits so ctx does not escape on the fast path.
+			ruleCtx := ctx
 			disallowInFunc := parseDisallowInFunc(options)
-			checkUnsafe := cfg.ShouldCheckUnsafe != nil && cfg.ShouldCheckUnsafe(ctx.Settings)
+			checkUnsafe := cfg.ShouldCheckUnsafe != nil && cfg.ShouldCheckUnsafe(ruleCtx.Settings)
 			unsafeName := "UNSAFE_" + cfg.MethodName
 			description := "Do not use setState in " + cfg.MethodName
 			unsafeDescription := "Do not use setState in " + unsafeName
@@ -128,7 +130,7 @@ func MakeNoMethodSetStateRule(cfg NoMethodSetStateConfig) rule.Rule {
 						if unsafe {
 							desc = unsafeDescription
 						}
-						ctx.ReportNode(callee, rule.RuleMessage{
+						ruleCtx.ReportNode(callee, rule.RuleMessage{
 							Id:          "noSetState",
 							Description: desc,
 						})

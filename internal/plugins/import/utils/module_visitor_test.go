@@ -207,6 +207,90 @@ func TestGlobMatcherCacheReusesUncachedPatterns(t *testing.T) {
 	}
 }
 
+func TestCompileGlobReAdmissionCapAndCacheReuse(t *testing.T) {
+	compiles, cleanup := import_utils.WithGlobCompileCounterForTest()
+	defer cleanup()
+
+	normal := import_utils.CompileGlobRe("app/**/**", minimatch3.Options{})
+	if !normal.Cached() {
+		t.Fatal("expected normal glob to retain compiled RegexpMatcher")
+	}
+	empty := import_utils.CompileGlobRe("", minimatch3.Options{})
+	comment := import_utils.CompileGlobRe("#comment", minimatch3.Options{})
+	if !empty.Cached() || !comment.Cached() {
+		t.Fatal("expected empty and comment patterns to remain cached as non-matching")
+	}
+	oversized := import_utils.CompileGlobRe("@pkg/{01..80}", minimatch3.Options{})
+	if oversized.Cached() {
+		t.Fatal("expected @pkg/{01..80} to exceed shared cache admission cap")
+	}
+	longPattern := strings.Repeat("a/", 2100) + "*.ts"
+	oversizedBytes := import_utils.CompileGlobRe(longPattern, minimatch3.Options{})
+	if oversizedBytes.Cached() {
+		t.Fatal("expected >4KiB pattern to exceed shared cache admission cap")
+	}
+	longComment := "#" + strings.Repeat("x", 5000)
+	oversizedComment := import_utils.CompileGlobRe(longComment, minimatch3.Options{})
+	if oversizedComment.Cached() {
+		t.Fatal("expected >4KiB comment pattern to exceed shared cache admission cap")
+	}
+
+	// Cached globs (including non-matching empty/comment patterns) preserve
+	// MakeRe semantics and never recompile through GlobMatcherCache.
+	var fileCache1 import_utils.GlobMatcherCache
+	before := compiles()
+	if fileCache1.TestRe(normal, "app/a") || !fileCache1.TestRe(normal, "app/a/b") {
+		t.Fatal("normal CompiledGlobRe did not preserve MakeRe globstar semantics")
+	}
+	if fileCache1.TestRe(empty, "") || fileCache1.TestRe(comment, "#comment") {
+		t.Fatal("empty/comment CompiledGlobRe unexpectedly matched")
+	}
+	if delta := compiles() - before; delta != 0 {
+		t.Fatalf("cached CompiledGlobRe compiled %d times through GlobMatcherCache, want 0", delta)
+	}
+
+	// Uncached oversized glob compiles once across 100 tests in one file cache.
+	before = compiles()
+	for i := 1; i <= 100; i++ {
+		got := fileCache1.TestRe(oversized, fmt.Sprintf("@pkg/%02d", i))
+		want := i <= 80
+		if got != want {
+			t.Fatalf("TestRe(@pkg/%02d) = %v, want %v", i, got, want)
+		}
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("oversized CompiledGlobRe compiled %d times across 100 tests in one cache, want 1", delta)
+	}
+
+	// An oversized non-matching pattern caches its nil RegexpMatcher per file.
+	before = compiles()
+	if fileCache1.TestRe(oversizedComment, "a") || fileCache1.TestRe(oversizedComment, "b") {
+		t.Fatal("oversized comment pattern unexpectedly matched")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("oversized comment CompiledGlobRe compiled %d times in one cache, want 1", delta)
+	}
+
+	// A second per-file cache compiles oversized globs independently.
+	var fileCache2 import_utils.GlobMatcherCache
+	before = compiles()
+	if !fileCache2.TestRe(oversized, "@pkg/42") || fileCache2.TestRe(oversized, "@pkg/81") {
+		t.Fatal("second GlobMatcherCache returned wrong TestRe result")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("second per-file cache compiled %d times, want 1", delta)
+	}
+
+	before = compiles()
+	longPrefix := strings.Repeat("a/", 2100)
+	if !fileCache2.TestRe(oversizedBytes, longPrefix+"one.ts") || !fileCache2.TestRe(oversizedBytes, longPrefix+"two.ts") {
+		t.Fatal("byte-oversized CompiledGlobRe missed matching path")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("byte-oversized CompiledGlobRe compiled %d times across 2 tests, want 1", delta)
+	}
+}
+
 func TestEncodeStringSliceKeyUnambiguous(t *testing.T) {
 	slices := [][]string{
 		nil,

@@ -315,6 +315,8 @@ var ForbidComponentPropsRule = rule.Rule{
 		if len(cfg.ordered) == 0 {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
 				parent := reactutil.GetJsxParentElement(node)
@@ -341,12 +343,12 @@ var ForbidComponentPropsRule = rule.Rule{
 					return
 				}
 				if opts != nil && opts.message != "" {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Description: opts.message,
 					})
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "propIsForbidden",
 					Description: strings.ReplaceAll(msgPropIsForbidden, "{{prop}}", prop),
 					Data:        map[string]string{"prop": prop},

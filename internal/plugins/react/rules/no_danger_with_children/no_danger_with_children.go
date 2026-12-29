@@ -48,7 +48,9 @@ var NoDangerWithChildrenRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "dangerouslySetInnerHTML") {
 			return nil
 		}
-		scopes := scopeAnalysis.For(ctx)
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		scopes := scopeAnalysis.For(ruleCtx)
 
 		// resolveObjectLiteralInit walks an Identifier back to its
 		// VariableDeclaration (via the TypeChecker when available, falling back
@@ -57,7 +59,7 @@ var NoDangerWithChildrenRule = rule.Rule{
 		// `variable.defs[0].node.init` lookup. Parentheses are transparent
 		// on the initializer (tsgo preserves them; ESTree flattens them).
 		resolveObjectLiteralInit := func(ident *ast.Node) *ast.ObjectLiteralExpression {
-			init := reactutil.ResolveIdentifierInitializer(ident, ctx.TypeChecker, scopes)
+			init := reactutil.ResolveIdentifierInitializer(ident, ruleCtx.TypeChecker, scopes)
 			if init == nil {
 				return nil
 			}
@@ -226,7 +228,7 @@ var NoDangerWithChildrenRule = rule.Rule{
 				return
 			}
 			if findJsxAttr(elementForAttrs, "dangerouslySetInnerHTML") {
-				ctx.ReportNode(reportNode, rule.RuleMessage{
+				ruleCtx.ReportNode(reportNode, rule.RuleMessage{
 					Id:          "dangerWithChildren",
 					Description: dangerWithChildrenMessage,
 				})
@@ -265,7 +267,7 @@ var NoDangerWithChildrenRule = rule.Rule{
 					hasChildren = findObjectPropByName(obj, "children", seen)
 				}
 				if hasChildren {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "dangerWithChildren",
 						Description: dangerWithChildrenMessage,
 					})

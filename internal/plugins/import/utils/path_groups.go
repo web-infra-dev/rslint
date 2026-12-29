@@ -47,6 +47,10 @@ func compileMinimatch(pattern string, options minimatch3.Options) *minimatch3.Ma
 	return minimatch3.New(pattern, options)
 }
 
+func withinGlobCacheCap(m *minimatch3.Matcher) bool {
+	return m.ExpansionCount() <= maxCachedGlobExpansions && m.CompiledPartCount() <= maxCachedGlobParts
+}
+
 // CompileGlob compiles pattern into a CompiledGlob, retaining the compiled
 // matcher only when it stays within the admission limits.
 func CompileGlob(pattern string, options minimatch3.Options) CompiledGlob {
@@ -55,7 +59,7 @@ func CompileGlob(pattern string, options minimatch3.Options) CompiledGlob {
 		return g
 	}
 	m := compileMinimatch(pattern, options)
-	if m.ExpansionCount() > maxCachedGlobExpansions || m.CompiledPartCount() > maxCachedGlobParts {
+	if !withinGlobCacheCap(m) {
 		return g
 	}
 	g.matcher = m
@@ -75,19 +79,63 @@ func (g CompiledGlob) Cached() bool {
 	return g.matcher != nil
 }
 
+// CompiledGlobRe holds a glob pattern together with a pre-compiled
+// minimatch3.RegexpMatcher (MakeRe API) when the pattern stays within the
+// cache admission cap. Patterns exceeding the cap compile on demand with
+// identical MakeRe semantics.
+type CompiledGlobRe struct {
+	pattern string
+	options minimatch3.Options
+	re      *minimatch3.RegexpMatcher
+	cached  bool
+}
+
+// CompileGlobRe compiles pattern via minimatch3's MakeRe API, retaining the
+// compiled RegexpMatcher only when it stays within the admission limits.
+func CompileGlobRe(pattern string, options minimatch3.Options) CompiledGlobRe {
+	g := CompiledGlobRe{pattern: pattern, options: options}
+	if len(pattern) > maxCachedGlobBytes {
+		return g
+	}
+	m := compileMinimatch(pattern, options)
+	if !withinGlobCacheCap(m) {
+		return g
+	}
+	g.re = m.MakeRe()
+	g.cached = true
+	return g
+}
+
+// Test reports whether path matches g using MakeRe semantics.
+func (g CompiledGlobRe) Test(path string) bool {
+	if g.cached {
+		return g.re.Test(path)
+	}
+	return compileMinimatch(g.pattern, g.options).MakeRe().Test(path)
+}
+
+// Cached reports whether g stayed within the admission cap (retaining either a
+// pre-compiled RegexpMatcher or the cached non-matching state for empty,
+// commented, or invalid patterns).
+func (g CompiledGlobRe) Cached() bool {
+	return g.cached
+}
+
 type globCacheKey struct {
 	pattern string
 	options minimatch3.Options
 }
 
 // GlobMatcherCache lazily compiles and reuses matchers for uncached
-// CompiledGlob values within a single file's rule execution. Because callers
-// own the cache in per-file state, oversized matchers are compiled at most
-// once per file and released once linting that file finishes.
+// CompiledGlob and CompiledGlobRe values within a single file's rule
+// execution. Because callers own the cache in per-file state, oversized
+// matchers are compiled at most once per file and released once linting that
+// file finishes.
 // The zero value is ready for use and allocates nothing when all globs hit
 // their pre-compiled matcher.
 type GlobMatcherCache struct {
 	matchers map[globCacheKey]*minimatch3.Matcher
+	regexps  map[globCacheKey]*minimatch3.RegexpMatcher
 }
 
 // Match reports whether path matches g, lazily caching matchers for uncached
@@ -109,6 +157,27 @@ func (c *GlobMatcherCache) Match(g CompiledGlob, path string) bool {
 		c.matchers[key] = m
 	}
 	return m.Match(path)
+}
+
+// TestRe reports whether path matches g using MakeRe semantics, lazily caching
+// uncached RegexpMatcher values in c for the lifetime of the cache.
+func (c *GlobMatcherCache) TestRe(g CompiledGlobRe, path string) bool {
+	if g.cached {
+		return g.re.Test(path)
+	}
+	if c == nil {
+		return g.Test(path)
+	}
+	key := globCacheKey{pattern: g.pattern, options: g.options}
+	re, ok := c.regexps[key]
+	if !ok {
+		re = compileMinimatch(g.pattern, g.options).MakeRe()
+		if c.regexps == nil {
+			c.regexps = make(map[globCacheKey]*minimatch3.RegexpMatcher, 4)
+		}
+		c.regexps[key] = re
+	}
+	return re.Test(path)
 }
 
 // EncodeStringSliceKey encodes values into an unambiguous length-prefixed

@@ -83,7 +83,9 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 			return nil
 		}
 
-		opts := getParsedOptions(ctx, options)
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		opts := getParsedOptions(ruleCtx, options)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -103,11 +105,11 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 				// Ignore user-land bindings named require. Resolve follows the
 				// binder's lexical scope chain, while the declaration-in-file check
 				// keeps ambient/config globals classified as the CommonJS require.
-				if symbol := ctx.Refs.Resolve(requireIdentifier); utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile) {
+				if symbol := ruleCtx.Refs.Resolve(requireIdentifier); utils.IsValueSymbolDeclaredInFile(symbol, ruleCtx.SourceFile) {
 					return
 				}
 
-				ctx.ReportNode(node, noRequireImportsMessage)
+				ruleCtx.ReportNode(node, noRequireImportsMessage)
 			},
 
 			ast.KindExternalModuleReference: func(node *ast.Node) {
@@ -125,7 +127,7 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				ctx.ReportNode(node, noRequireImportsMessage)
+				ruleCtx.ReportNode(node, noRequireImportsMessage)
 			},
 		}
 	},

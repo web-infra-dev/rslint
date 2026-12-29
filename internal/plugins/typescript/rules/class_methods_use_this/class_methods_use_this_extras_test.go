@@ -13,7 +13,11 @@ package class_methods_use_this
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1232,6 +1236,36 @@ function outer() {
 					},
 				},
 			},
+			// ---- Locks in: anonymous class expression with no space after `class`
+			// must not be bypassed by the pre-filter. ----
+			{
+				Code: `const C = (class{ foo() {} });`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "missingThis",
+						Message:   "Expected 'this' to be used by class method 'foo'.",
+						Line:      1, Column: 19,
+					},
+				},
+			},
 		},
 	)
+}
+
+func TestClassMethodsUseThisSkipsListenersWithoutClass(t *testing.T) {
+	noClass := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-class.ts",
+		PathKey:  "/no-class.ts",
+	}, "const classic = { foo() { return 1; } }; function bar() { return classic; }", core.ScriptKindTS)
+	if listeners := ClassMethodsUseThisRule.Run(rule.RuleContext{SourceFile: noClass}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners on file without class keyword, got %d", len(listeners))
+	}
+
+	withClass := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-class.ts",
+		PathKey:  "/with-class.ts",
+	}, "const C = (class{ foo() {} });", core.ScriptKindTS)
+	if listeners := ClassMethodsUseThisRule.Run(rule.RuleContext{SourceFile: withClass}, nil); len(listeners) == 0 {
+		t.Fatal("expected non-empty listeners on file containing class expression")
+	}
 }

@@ -32,8 +32,10 @@ var NoInvalidRegexpRule = rule.Rule{
 	Name:   "no-invalid-regexp",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !ctx.Globals.Access("RegExp").IsDeclared() ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
+		// Check source text before Globals.Access so files without RegExp
+		// do not trigger lazy inline global directive parsing.
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") ||
+			!ctx.Globals.Access("RegExp").IsDeclared() {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

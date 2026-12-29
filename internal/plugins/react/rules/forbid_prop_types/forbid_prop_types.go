@@ -93,7 +93,9 @@ var ForbidPropTypesRule = rule.Rule{
 		if !hasRelevantProp && !hasShape {
 			return nil
 		}
-		propWrappers := reactutil.GetReactSettings(ctx).PropWrappers
+		// Copy after early exits so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		propWrappers := reactutil.GetReactSettings(ruleCtx).PropWrappers
 
 		// Per-file import tracking. Mirrors upstream's three module-state
 		// variables verbatim — see the upstream `ImportDeclaration` handler
@@ -126,7 +128,7 @@ var ForbidPropTypesRule = rule.Rule{
 							if init.Kind == ast.KindObjectLiteralExpression {
 								scope := utils.FindEnclosingScope(n)
 								if scope == nil {
-									scope = ctx.SourceFile.AsNode()
+									scope = ruleCtx.SourceFile.AsNode()
 								}
 								inner, ok := scopeBindings[scope]
 								if !ok {
@@ -148,7 +150,7 @@ var ForbidPropTypesRule = rule.Rule{
 				n.ForEachChild(preWalk)
 				return false
 			}
-			ctx.SourceFile.Node.ForEachChild(preWalk)
+			ruleCtx.SourceFile.Node.ForEachChild(preWalk)
 		}
 
 		// resolveIdentifier walks the scope chain from `ident` upward and
@@ -170,7 +172,7 @@ var ForbidPropTypesRule = rule.Rule{
 			// Fallback: the source-file scope is keyed under the
 			// SourceFile node; if we walked past it via the parent chain
 			// (scope.Parent == nil for SourceFile), check it explicitly.
-			if inner, ok := scopeBindings[ctx.SourceFile.AsNode()]; ok {
+			if inner, ok := scopeBindings[ruleCtx.SourceFile.AsNode()]; ok {
 				if init, ok := inner[name]; ok {
 					return init
 				}
@@ -183,7 +185,7 @@ var ForbidPropTypesRule = rule.Rule{
 		}
 
 		report := func(reportNode *ast.Node, target string) {
-			ctx.ReportNode(reportNode, rule.RuleMessage{
+			ruleCtx.ReportNode(reportNode, rule.RuleMessage{
 				Id:          "forbiddenPropType",
 				Description: strings.ReplaceAll(msgForbiddenPropType, "{{target}}", target),
 				Data:        map[string]string{"target": target},

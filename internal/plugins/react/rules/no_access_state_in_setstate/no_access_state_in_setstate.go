@@ -310,8 +310,10 @@ var NoAccessStateInSetstateRule = rule.Rule{
 			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
 			return nil
 		}
-		settings := reactutil.GetReactSettings(ctx)
-		pragma := settings.EffectivePragma(ctx)
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		settings := reactutil.GetReactSettings(ruleCtx)
+		pragma := settings.EffectivePragma(ruleCtx)
 		createClass := settings.CreateClass
 
 		// Upstream `no-access-state-in-setstate` calls
@@ -324,7 +326,7 @@ var NoAccessStateInSetstateRule = rule.Rule{
 		}
 
 		report := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "useCallback",
 				Description: "Use callback in setState when referencing the previous state.",
 			})
@@ -364,10 +366,10 @@ var NoAccessStateInSetstateRule = rule.Rule{
 		// available, or nil otherwise. Centralized so every call site
 		// consistently nil-guards on `ctx.TypeChecker`.
 		symbolAt := func(node *ast.Node) *ast.Symbol {
-			if ctx.TypeChecker == nil || node == nil {
+			if ruleCtx.TypeChecker == nil || node == nil {
 				return nil
 			}
-			return ctx.TypeChecker.GetSymbolAtLocation(node)
+			return ruleCtx.TypeChecker.GetSymbolAtLocation(node)
 		}
 
 		return rule.RuleListeners{
@@ -493,7 +495,7 @@ var NoAccessStateInSetstateRule = rule.Rule{
 						// block-scope manager); fall back to function-scope + name
 						// when either side lacks a symbol (no TypeChecker, or the
 						// use site doesn't resolve — e.g. undeclared identifier).
-						useSymbol = utils.GetReferenceSymbol(node, ctx.TypeChecker)
+						useSymbol = utils.GetReferenceSymbol(node, ruleCtx.TypeChecker)
 						symbolResolved = true
 					}
 					for _, v := range vars {

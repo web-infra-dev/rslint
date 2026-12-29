@@ -3,8 +3,12 @@ package prefer_promise_reject_errors
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -412,4 +416,30 @@ new Promise((res1, reject) => {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "rejectAnError", Line: 1, Column: 41}},
 		},
 	})
+}
+
+func TestPreferPromiseRejectErrorsSkipsNewListenersWithoutNew(t *testing.T) {
+	withoutNew := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-new.ts",
+		PathKey:  "/no-new.ts",
+	}, "Promise.reject(5); const renew = 1;", core.ScriptKindTS)
+	listeners := PreferPromiseRejectErrorsRule.Run(rule.RuleContext{SourceFile: withoutNew}, nil)
+	if len(listeners) != 1 || listeners[ast.KindCallExpression] == nil {
+		t.Fatalf("expected only KindCallExpression listener without new, got %d listeners", len(listeners))
+	}
+	if listeners[ast.KindNewExpression] != nil || listeners[rule.ListenerOnExit(ast.KindNewExpression)] != nil {
+		t.Fatal("unexpected NewExpression enter/exit listeners on file without new")
+	}
+
+	withNew := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-new.ts",
+		PathKey:  "/with-new.ts",
+	}, "new Promise((_, reject) => reject(5));", core.ScriptKindTS)
+	newListeners := PreferPromiseRejectErrorsRule.Run(rule.RuleContext{SourceFile: withNew}, nil)
+	if len(newListeners) != 3 ||
+		newListeners[ast.KindCallExpression] == nil ||
+		newListeners[ast.KindNewExpression] == nil ||
+		newListeners[rule.ListenerOnExit(ast.KindNewExpression)] == nil {
+		t.Fatalf("expected call + new enter/exit listeners with new, got %d listeners", len(newListeners))
+	}
 }

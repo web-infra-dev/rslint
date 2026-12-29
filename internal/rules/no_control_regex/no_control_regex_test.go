@@ -684,3 +684,82 @@ func TestNoControlRegexPreFilter(t *testing.T) {
 		t.Fatal("expected call/new listeners for unicode-escaped RegExp")
 	}
 }
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestNoControlRegexSkipsLazyInlineGlobalsWithoutRegExp(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		code              string
+		wantRegexListener bool
+	}{
+		{
+			name: "plain file without slash or RegExp",
+			code: "const x = foo(1) + bar(2);\n",
+		},
+		{
+			name:              "block comment without RegExp",
+			code:              "/* license header */\nconst x = foo(1) + bar(2);\n",
+			wantRegexListener: true,
+		},
+		{
+			name:              "regex literal file with block comment",
+			code:              "/* license header */\nconst re = /abc/;\n",
+			wantRegexListener: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/no-regexp.ts",
+				PathKey:  "/no-regexp.ts",
+			}, tc.code, core.ScriptKindTS)
+			loader := &countingInlineGlobalsLoader{}
+			globals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader)
+			listeners := NoControlRegexRule.Run(rule.RuleContext{
+				SourceFile: sf,
+				Globals:    globals,
+			}, nil)
+			if loader.calls != 0 {
+				t.Fatalf("LoadInlineGlobals called %d times, want 0", loader.calls)
+			}
+			if tc.wantRegexListener {
+				if listeners[ast.KindRegularExpressionLiteral] == nil {
+					t.Fatal("expected RegularExpressionLiteral listener")
+				}
+				if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+					t.Fatal("unexpected call/new listeners without RegExp")
+				}
+			} else if listeners != nil {
+				t.Fatalf("expected nil listeners, got %d", len(listeners))
+			}
+		})
+	}
+
+	// File containing RegExp must still consult lazy inline globals.
+	withRegExp := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-regexp.ts",
+		PathKey:  "/with-regexp.ts",
+	}, "/* global RegExp: off */\nRegExp('x');\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"RegExp": rule.GlobalAccessOff},
+	}
+	globals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader)
+	listeners := NoControlRegexRule.Run(rule.RuleContext{
+		SourceFile: withRegExp,
+		Globals:    globals,
+	}, nil)
+	if loader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for file with RegExp, want 1", loader.calls)
+	}
+	if listeners[ast.KindCallExpression] != nil || listeners[ast.KindNewExpression] != nil {
+		t.Fatal("expected call/new listeners skipped when inline global disables RegExp")
+	}
+}

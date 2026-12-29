@@ -222,6 +222,8 @@ var JsxHandlerNamesRule = rule.Rule{
 		if opts.eventHandlerRegex == nil && opts.propEventHandlerRegex == nil {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -323,7 +325,7 @@ var JsxHandlerNamesRule = rule.Rule{
 
 				var propValue string
 				if textNode != nil {
-					propValue = stripWhitespace(utils.TrimmedNodeText(ctx.SourceFile, textNode))
+					propValue = stripWhitespace(utils.TrimmedNodeText(ruleCtx.SourceFile, textNode))
 					propValue = stripThisOrBindBase(propValue)
 				}
 
@@ -336,7 +338,7 @@ var JsxHandlerNamesRule = rule.Rule{
 						"propKey":       propKey,
 						"handlerPrefix": opts.eventHandlerPrefix,
 					}
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "badHandlerName",
 						Description: reactutil.ApplyData(msgBadHandlerName, data),
 						Data:        data,
@@ -346,7 +348,7 @@ var JsxHandlerNamesRule = rule.Rule{
 						"propValue":         propValue,
 						"handlerPropPrefix": opts.eventHandlerPropPrefix,
 					}
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "badPropKey",
 						Description: reactutil.ApplyData(msgBadPropKey, data),
 						Data:        data,

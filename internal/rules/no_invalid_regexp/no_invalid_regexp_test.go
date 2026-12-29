@@ -692,3 +692,62 @@ func TestNoInvalidRegexpPreFilter(t *testing.T) {
 		t.Fatalf("file with escaped RegExp returned %d listeners, want 2", len(listeners))
 	}
 }
+
+type countingInlineGlobalsLoader struct {
+	calls     int
+	overrides map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.calls++
+	return l.overrides, nil
+}
+
+func TestNoInvalidRegexpSkipsLazyInlineGlobalsWithoutRegExp(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regexp.ts",
+		PathKey:  "/no-regexp.ts",
+	}, "/* license header */\nconst x = foo(1, 2);\n", core.ScriptKindTS)
+	loader := &countingInlineGlobalsLoader{}
+	globals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader)
+	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{
+		SourceFile: sf,
+		Globals:    globals,
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners, got %d", len(listeners))
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times, want 0", loader.calls)
+	}
+
+	// File containing RegExp must still consult lazy inline globals.
+	withRegExp := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-regexp.ts",
+		PathKey:  "/with-regexp.ts",
+	}, "/* global RegExp: off */\nRegExp('[');\n", core.ScriptKindTS)
+	offLoader := &countingInlineGlobalsLoader{
+		overrides: map[string]rule.GlobalAccess{"RegExp": rule.GlobalAccessOff},
+	}
+	offGlobals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, offLoader)
+	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{
+		SourceFile: withRegExp,
+		Globals:    offGlobals,
+	}, nil); listeners != nil {
+		t.Fatalf("expected nil listeners when RegExp global is off, got %d", len(listeners))
+	}
+	if offLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for file with RegExp, want 1", offLoader.calls)
+	}
+
+	onLoader := &countingInlineGlobalsLoader{}
+	onGlobals := rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, onLoader)
+	if listeners := NoInvalidRegexpRule.Run(rule.RuleContext{
+		SourceFile: withRegExp,
+		Globals:    onGlobals,
+	}, nil); len(listeners) != 2 {
+		t.Fatalf("expected 2 listeners when RegExp global is active, got %d", len(listeners))
+	}
+	if onLoader.calls != 1 {
+		t.Fatalf("LoadInlineGlobals called %d times for active RegExp, want 1", onLoader.calls)
+	}
+}

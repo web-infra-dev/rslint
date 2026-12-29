@@ -339,12 +339,14 @@ var NoDeprecatedRule = rule.Rule{
 		if !hasLifecycle && !hasDeprecatedAPI {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		// A `@jsx` annotation in the source wins over
 		// `settings.react.pragma`, matching upstream's
 		// `pragmaUtil.getFromContext`.
-		settings := reactutil.GetReactSettings(ctx)
-		pragma := settings.EffectivePragma(ctx)
+		settings := reactutil.GetReactSettings(ruleCtx)
+		pragma := settings.EffectivePragma(ruleCtx)
 		createClass := settings.CreateClass
 		usesDefaultPragma := pragma == reactutil.DefaultReactPragma
 		deprecated := defaultDeprecated
@@ -361,7 +363,7 @@ var NoDeprecatedRule = rule.Rule{
 			if description == "" {
 				description = formatMessage(methodName, d)
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "deprecated",
 				Description: description,
 			})

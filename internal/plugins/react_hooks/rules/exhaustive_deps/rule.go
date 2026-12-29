@@ -124,9 +124,11 @@ var ExhaustiveDepsRule = rule.Rule{
 		) {
 			return nil
 		}
-		caches := &runCaches{ctx: &ctx}
-		reporter := newSuggestionReporter(&ctx, opts.EnableDangerousAutofixThisMayCauseInfiniteLoops)
-		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) { visitCall(&ctx, opts, caches, node, reporter) }}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
+		caches := &runCaches{ctx: &ruleCtx}
+		reporter := newSuggestionReporter(&ruleCtx, opts.EnableDangerousAutofixThisMayCauseInfiniteLoops)
+		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) { visitCall(&ruleCtx, opts, caches, node, reporter) }}
 	},
 }
 

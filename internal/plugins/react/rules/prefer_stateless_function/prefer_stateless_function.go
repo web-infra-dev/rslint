@@ -974,6 +974,8 @@ var PreferStatelessFunctionRule = rule.Rule{
 		if !hasClassComp && !hasES5Comp {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		// React >= 15 lets stateless components return null. Default version
 		// is "latest" (see reactutil.ParseReactVersion), so allowNull defaults
@@ -988,9 +990,9 @@ var PreferStatelessFunctionRule = rule.Rule{
 		// identifier name — covers the common unaliased pattern.
 		// Gate the full-file AST walk on the presence of `childContextTypes`.
 		var externalCCT externalCCT
-		hasExternalCCTInFile := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "childContextTypes")
+		hasExternalCCTInFile := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "childContextTypes")
 		if hasExternalCCTInFile {
-			externalCCT = collectExternalChildContextTypes(ctx.SourceFile, ctx.TypeChecker)
+			externalCCT = collectExternalChildContextTypes(ruleCtx.SourceFile, ruleCtx.TypeChecker)
 		}
 
 		// hasExternalCCT bridges the two indices: it returns true when an
@@ -1001,8 +1003,8 @@ var PreferStatelessFunctionRule = rule.Rule{
 			if !hasExternalCCTInFile {
 				return false
 			}
-			if ctx.TypeChecker != nil {
-				if sym := componentBindingSymbol(ctx.TypeChecker, componentNode); sym != nil {
+			if ruleCtx.TypeChecker != nil {
+				if sym := componentBindingSymbol(ruleCtx.TypeChecker, componentNode); sym != nil {
 					return externalCCT.hasSymbol(sym)
 				}
 				// TypeChecker available but binding has no symbol — fall
@@ -1035,8 +1037,8 @@ var PreferStatelessFunctionRule = rule.Rule{
 					// tsgo inlines `export` into the ClassDeclaration's modifier
 					// list, so we trim it back out to match upstream's report
 					// position.
-					start := reactutil.ClassKeywordStart(ctx.SourceFile.Text(), node)
-					ctx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
+					start := reactutil.ClassKeywordStart(ruleCtx.SourceFile.Text(), node)
+					ruleCtx.ReportRange(core.NewTextRange(start, node.End()), rule.RuleMessage{
 						Id:          "componentShouldBePure",
 						Description: "Component should be written as a pure function",
 					})
@@ -1063,7 +1065,7 @@ var PreferStatelessFunctionRule = rule.Rule{
 					flags.hasChildContextTypes = true
 				}
 				if shouldReport(flags) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "componentShouldBePure",
 						Description: "Component should be written as a pure function",
 					})
