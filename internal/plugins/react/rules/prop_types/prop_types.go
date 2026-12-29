@@ -3,8 +3,6 @@ package prop_types
 import (
 	_ "embed"
 	"fmt"
-	"maps"
-	"math"
 	"slices"
 	"strings"
 
@@ -23,10 +21,9 @@ type options struct {
 	skipUndeclared           bool
 }
 type propType struct {
-	children                   map[string]propType
-	union                      []propType
-	unionSource                *ast.Node
-	any, open, invalid, shared bool
+	children           map[string]propType
+	union              []propType
+	any, open, invalid bool
 }
 type use struct {
 	node  *ast.Node
@@ -71,6 +68,11 @@ func opaqueDeclaration() propDeclaration {
 	return propDeclaration{props: map[string]propType{}, opaque: true}
 }
 
+func mergeDeclaration(dst *propDeclaration, src propDeclaration) {
+	mergeDeclared(dst.props, src.props)
+	dst.opaque = dst.opaque || src.opaque
+}
+
 func applyDeclared(c *component, declared propDeclaration, replaceOpacity bool) {
 	if c == nil {
 		return
@@ -79,10 +81,6 @@ func applyDeclared(c *component, declared propDeclaration, replaceOpacity bool) 
 		c.ignoreValidation = declared.opaque
 	} else if declared.opaque {
 		c.ignoreValidation = true
-	}
-	if len(c.declared) == 0 && declared.props != nil {
-		c.declared = declared.props
-		return
 	}
 	// Complete declarations accumulate distinct top-level props, but a later
 	// declaration replaces the validator for the same prop as a whole. In
@@ -134,43 +132,17 @@ func parseOptions(raw []any) options {
 
 func unwrap(n *ast.Node) *ast.Node { return reactutil.SkipExpressionWrappers(n) }
 
-type validatorCacheKey struct {
-	node                *ast.Node
-	nested              bool
-	hasCustomValidators bool
+func propMap(n *ast.Node, customValidators []string, resolve initializerResolver) (map[string]propType, bool) {
+	return propMapSeen(n, customValidators, map[*ast.Node]bool{}, 0, resolve)
 }
 
-type validatorCache map[validatorCacheKey]propType
-
-// markShared flags a cached validator's children map tree for copy-on-write
-// isolation before it is stored in validatorCache or returned to callers.
-// Already-shared subtrees are skipped in O(1) so diamond DAGs stay linear.
-func markShared(pt propType) propType {
-	if pt.children == nil || pt.shared {
-		return pt
-	}
-	for k, child := range pt.children {
-		if child.children != nil && !child.shared {
-			pt.children[k] = markShared(child)
-		}
-	}
-	pt.shared = true
-	return pt
-}
-
-func propMap(n *ast.Node, customValidators []string, resolve initializerResolver, cache validatorCache) (map[string]propType, bool) {
-	m, ok, _ := propMapSeen(n, customValidators, map[*ast.Node]int{}, 0, 0, resolve, cache)
-	return m, ok
-}
-
-func propMapSeen(n *ast.Node, customValidators []string, seen map[*ast.Node]int, stackDepth, compositeDepth int, resolve initializerResolver, cache validatorCache) (map[string]propType, bool, int) {
+func propMapSeen(n *ast.Node, customValidators []string, seen map[*ast.Node]bool, compositeDepth int, resolve initializerResolver) (map[string]propType, bool) {
 	n = unwrap(n)
 	if n == nil {
-		return nil, false, math.MaxInt
+		return nil, false
 	}
 	if n.Kind == ast.KindObjectLiteralExpression {
 		out := map[string]propType{}
-		minCycle := math.MaxInt
 		for _, p := range n.AsObjectLiteralExpression().Properties.Nodes {
 			if p == nil {
 				continue
@@ -198,81 +170,54 @@ func propMapSeen(n *ast.Node, customValidators []string, seen map[*ast.Node]int,
 			if k == "" {
 				continue
 			}
-			validator, childCycle := validatorTypeSeen(value, customValidators, seen, stackDepth, compositeDepth, resolve, cache)
-			if childCycle < minCycle {
-				minCycle = childCycle
-			}
+			validator := validatorTypeSeen(value, customValidators, seen, compositeDepth, resolve)
 			if validator.invalid {
 				out["__INVALID_VALIDATOR__"] = validator
 				continue
 			}
 			out[k] = validator
 		}
-		return out, true, minCycle
+		return out, true
 	}
-	return nil, false, math.MaxInt
+	return nil, false
 }
 
-func validatorType(n *ast.Node, customValidators []string, resolve initializerResolver, cache validatorCache) propType {
-	pt, _ := validatorTypeSeen(n, customValidators, map[*ast.Node]int{}, 0, 0, resolve, cache)
-	return pt
+func validatorType(n *ast.Node, customValidators []string, resolve initializerResolver) propType {
+	return validatorTypeSeen(n, customValidators, map[*ast.Node]bool{}, 0, resolve)
 }
 
-func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Node]int, stackDepth, compositeDepth int, resolve initializerResolver, cache validatorCache) (propType, int) {
+func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Node]bool, compositeDepth int, resolve initializerResolver) propType {
 	n = unwrap(n)
 	if n == nil {
-		return propType{any: true}, math.MaxInt
+		return propType{any: true}
 	}
 	if n.Kind == ast.KindIdentifier {
+		if seen[n] {
+			if compositeDepth == 0 {
+				// Plain alias cycles still declare the containing prop upstream.
+				// Structured recursive validators fail the whole validator instead.
+				return propType{open: true}
+			}
+			return propType{invalid: true}
+		}
+		seen[n] = true
+		defer delete(seen, n)
 		var initializer *ast.Node
 		if resolve != nil {
 			initializer, _ = resolve(n)
 		}
-		if initializer != nil && unwrap(initializer) != n {
-			key := validatorCacheKey{
-				node:                initializer,
-				nested:              compositeDepth > 0,
-				hasCustomValidators: len(customValidators) > 0,
-			}
-			if cache != nil {
-				if cached, ok := cache[key]; ok {
-					return cached, math.MaxInt
-				}
-			}
-			if d, active := seen[initializer]; active {
-				if compositeDepth == 0 {
-					// Plain alias cycles still declare the containing prop upstream.
-					// Structured recursive validators fail the whole validator instead.
-					return propType{open: true}, d
-				}
-				return propType{invalid: true}, d
-			}
-			myDepth := stackDepth + 1
-			seen[initializer] = myDepth
-			pt, minCycle := validatorTypeSeen(initializer, customValidators, seen, myDepth, compositeDepth, resolve, cache)
-			delete(seen, initializer)
-			if minCycle >= myDepth && cache != nil {
-				pt = markShared(pt)
-				cache[key] = pt
-				if minCycle == math.MaxInt {
-					cache[validatorCacheKey{
-						node:                initializer,
-						nested:              !key.nested,
-						hasCustomValidators: key.hasCustomValidators,
-					}] = pt
-				}
-			}
-			return pt, minCycle
+		if initializer != nil && initializer != n {
+			return validatorTypeSeen(initializer, customValidators, seen, compositeDepth, resolve)
 		}
-		return propType{open: true}, math.MaxInt
+		return propType{open: true}
 	}
 	if n.Kind == ast.KindPropertyAccessExpression && reactutil.StaticPropertyName(n.AsPropertyAccessExpression().Name()) == "isRequired" {
-		return validatorTypeSeen(n.AsPropertyAccessExpression().Expression, customValidators, seen, stackDepth, compositeDepth, resolve, cache)
+		return validatorTypeSeen(n.AsPropertyAccessExpression().Expression, customValidators, seen, compositeDepth, resolve)
 	}
 	if n.Kind != ast.KindCallExpression {
 		// Primitive and broad validators (for example PropTypes.object and
 		// PropTypes.string) validate any property read beneath the prop.
-		return propType{open: true}, math.MaxInt
+		return propType{open: true}
 	}
 	call := n.AsCallExpression()
 	callee := unwrap(call.Expression)
@@ -280,54 +225,48 @@ func validatorTypeSeen(n *ast.Node, customValidators []string, seen map[*ast.Nod
 	if callee != nil && callee.Kind == ast.KindPropertyAccessExpression {
 		name = reactutil.StaticPropertyName(callee.AsPropertyAccessExpression().Name())
 		if object := unwrap(callee.AsPropertyAccessExpression().Expression); object != nil && object.Kind == ast.KindIdentifier && slices.Contains(customValidators, object.AsIdentifier().Text) {
-			return propType{open: true}, math.MaxInt
+			return propType{open: true}
 		}
 	}
 	if name == "shape" || name == "exact" {
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
-			if m, ok, minCycle := propMapSeen(call.Arguments.Nodes[0], customValidators, seen, stackDepth, compositeDepth+1, resolve, cache); ok {
+			if m, ok := propMapSeen(call.Arguments.Nodes[0], customValidators, seen, compositeDepth+1, resolve); ok {
 				if m["__INVALID_VALIDATOR__"].invalid {
-					return propType{invalid: true}, minCycle
+					return propType{invalid: true}
 				}
-				return propType{children: m}, minCycle
+				return propType{children: m}
 			}
 		}
 	}
 	if name == "objectOf" || name == "arrayOf" {
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
-			pt, minCycle := validatorTypeSeen(call.Arguments.Nodes[0], customValidators, seen, stackDepth, compositeDepth+1, resolve, cache)
-			return propType{children: map[string]propType{"__ANY_KEY__": pt}}, minCycle
+			return propType{children: map[string]propType{"__ANY_KEY__": validatorTypeSeen(call.Arguments.Nodes[0], customValidators, seen, compositeDepth+1, resolve)}}
 		}
 	}
 	if name == "oneOfType" && call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 		argument := unwrap(call.Arguments.Nodes[0])
 		if argument != nil && argument.Kind == ast.KindArrayLiteralExpression {
 			var union []propType
-			minCycle := math.MaxInt
 			for _, candidate := range argument.AsArrayLiteralExpression().Elements.Nodes {
 				if candidate != nil && candidate.Kind != ast.KindOmittedExpression {
-					pt, childCycle := validatorTypeSeen(candidate, customValidators, seen, stackDepth, compositeDepth+1, resolve, cache)
-					if childCycle < minCycle {
-						minCycle = childCycle
-					}
-					union = append(union, pt)
+					union = append(union, validatorTypeSeen(candidate, customValidators, seen, compositeDepth+1, resolve))
 				}
 			}
 			if len(union) > 0 {
-				return propType{union: union, unionSource: n}, minCycle
+				return propType{union: union}
 			}
 		}
 	}
 	// Calls whose structure this port does not model (instanceOf, oneOf, or a
 	// dynamic shape argument) are broad validators upstream.
-	return propType{open: true}, math.MaxInt
+	return propType{open: true}
 }
 
-func declared(n *ast.Node, customValidators []string, propWrappers []reactutil.PropWrapperEntry, resolve initializerResolver, cache validatorCache) (propDeclaration, bool) {
-	return declaredSeen(n, customValidators, propWrappers, map[*ast.Node]bool{}, resolve, cache)
+func declared(n *ast.Node, customValidators []string, propWrappers []reactutil.PropWrapperEntry, resolve initializerResolver) (propDeclaration, bool) {
+	return declaredSeen(n, customValidators, propWrappers, map[*ast.Node]bool{}, resolve)
 }
 
-func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactutil.PropWrapperEntry, seen map[*ast.Node]bool, resolve initializerResolver, cache validatorCache) (propDeclaration, bool) {
+func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactutil.PropWrapperEntry, seen map[*ast.Node]bool, resolve initializerResolver) (propDeclaration, bool) {
 	n = unwrap(n)
 	if n == nil {
 		// A propTypes class field without an initializer is still a declaration,
@@ -346,7 +285,7 @@ func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactut
 			initializer, found = resolve(n)
 		}
 		if initializer != nil && initializer != n {
-			return declaredSeen(initializer, customValidators, propWrappers, seen, resolve, cache)
+			return declaredSeen(initializer, customValidators, propWrappers, seen, resolve)
 		}
 		if found {
 			return concreteDeclaration(map[string]propType{}), true
@@ -356,7 +295,7 @@ func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactut
 	if n.Kind == ast.KindCallExpression && reactutil.IsPropWrapperCall(n, propWrappers) {
 		call := n.AsCallExpression()
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
-			return declaredSeen(call.Arguments.Nodes[0], customValidators, propWrappers, seen, resolve, cache)
+			return declaredSeen(call.Arguments.Nodes[0], customValidators, propWrappers, seen, resolve)
 		}
 	}
 	if n.Kind == ast.KindPropertyAccessExpression {
@@ -368,7 +307,7 @@ func declaredSeen(n *ast.Node, customValidators []string, propWrappers []reactut
 		// Runtime spreads make this declaration opaque for its own component,
 		// but must not install an any-key validator that can satisfy a nested
 		// component through ancestor lookup.
-		props, ok := propMap(n, customValidators, resolve, cache)
+		props, ok := propMap(n, customValidators, resolve)
 		declaration := concreteDeclaration(props)
 		for _, property := range n.AsObjectLiteralExpression().Properties.Nodes {
 			if property != nil && property.Kind == ast.KindSpreadAssignment {
@@ -436,53 +375,20 @@ func typeDeclarationScope(n *ast.Node) *ast.Node {
 	return nil
 }
 
-func collectDeclaredTypeMembers(members *ast.TypeElementList, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, target map[string]propType) {
-	if members == nil {
-		return
-	}
-	for i := len(members.Nodes) - 1; i >= 0; i-- {
-		member := members.Nodes[i]
-		if member == nil {
-			continue
-		}
-		switch member.Kind {
-		case ast.KindPropertySignature:
-			property := member.AsPropertySignatureDeclaration()
-			if property != nil {
-				if name := reactutil.StaticPropertyName(property.Name()); name != "" {
-					if property.Type != nil {
-						target[name] = propTypeFromType(property.Type.AsNode(), aliases, aliasesBySymbol)
-					} else {
-						// TypeScript permits a property signature without an annotation.
-						// It is still a declared prop, but its nested shape is unknown.
-						target[name] = propType{open: true}
-					}
-				}
-			}
-		case ast.KindMethodSignature:
-			if name := reactutil.StaticPropertyName(member.AsMethodSignatureDeclaration().Name()); name != "" {
-				target[name] = propType{open: true}
-			}
-		}
-	}
-}
-
-func collectReturnTypeObjectDeclaration(object *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, active map[*ast.Node]int, done map[*ast.Node]bool, stackDepth int, resolve initializerResolver, vCache validatorCache, target map[string]propType, opaque *bool) (bool, int) {
-	props, ok := propMap(object, nil, resolve, vCache)
+func returnTypeObjectDeclaration(object *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, seen map[*ast.Node]bool, resolve initializerResolver) (propDeclaration, bool) {
+	props, ok := propMap(object, nil, resolve)
 	if !ok {
-		return false, math.MaxInt
+		return propDeclaration{}, false
 	}
-	minCycle := math.MaxInt
-	properties := object.AsObjectLiteralExpression().Properties.Nodes
-	for i := len(properties) - 1; i >= 0; i-- {
-		property := properties[i]
+	result := concreteDeclaration(props)
+	for _, property := range object.AsObjectLiteralExpression().Properties.Nodes {
 		if property == nil || property.Kind != ast.KindSpreadAssignment {
 			continue
 		}
 		// ReturnType keeps statically known generic spread properties, while
 		// the spread still makes its owning component opaque. Keeping those two
 		// facts separate prevents opacity from satisfying nested components.
-		*opaque = true
+		result.opaque = true
 		expression := unwrap(property.AsSpreadAssignment().Expression)
 		if expression == nil || expression.Kind != ast.KindCallExpression {
 			continue
@@ -491,38 +397,28 @@ func collectReturnTypeObjectDeclaration(object *ast.Node, aliases map[string][]*
 		if typeArguments == nil {
 			continue
 		}
-		for j := len(typeArguments.Nodes) - 1; j >= 0; j-- {
-			_, childCycle := collectDeclaredType(typeArguments.Nodes[j], aliases, aliasesBySymbol, active, done, stackDepth, resolve, vCache, target, opaque)
-			if childCycle < minCycle {
-				minCycle = childCycle
+		for _, argument := range typeArguments.Nodes {
+			if declaration, ok := declaredType(argument, aliases, aliasesBySymbol, seen, resolve); ok {
+				mergeDeclaration(&result, declaration)
 			}
 		}
 	}
-	// Upstream replaces ReturnType keys by last-wins order while explicit
-	// TypeScript property signatures take precedence over ReturnType shapes.
-	// Keeping the first write during right-to-left traversal preserves both
-	// without recursively merging or cloning nested shape maps.
-	for name, val := range props {
-		if _, exists := target[name]; !exists {
-			target[name] = val
-		}
-	}
-	return true, minCycle
+	return result, true
 }
 
-func collectReturnTypeDeclaration(query *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, active map[*ast.Node]int, done map[*ast.Node]bool, stackDepth int, resolve initializerResolver, vCache validatorCache, target map[string]propType, opaque *bool) (bool, int) {
+func returnTypeDeclaration(query *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, seen map[*ast.Node]bool, resolve initializerResolver) (propDeclaration, bool) {
 	if query == nil {
-		return false, math.MaxInt
+		return propDeclaration{}, false
 	}
 	if query.Kind == ast.KindFunctionType {
-		return collectDeclaredType(query.AsFunctionTypeNode().Type.AsNode(), aliases, aliasesBySymbol, active, done, stackDepth, resolve, vCache, target, opaque)
+		return declaredType(query.AsFunctionTypeNode().Type.AsNode(), aliases, aliasesBySymbol, seen, resolve)
 	}
 	if query.Kind != ast.KindTypeQuery {
-		return false, math.MaxInt
+		return propDeclaration{}, false
 	}
 	expr := query.AsTypeQueryNode().ExprName
 	if expr == nil || expr.Kind != ast.KindIdentifier {
-		return false, math.MaxInt
+		return propDeclaration{}, false
 	}
 	var initializer *ast.Node
 	var found bool
@@ -530,118 +426,65 @@ func collectReturnTypeDeclaration(query *ast.Node, aliases map[string][]*ast.Nod
 		initializer, found = resolve(expr)
 	}
 	if initializer == nil {
-		return found, math.MaxInt
+		if found {
+			return concreteDeclaration(map[string]propType{}), true
+		}
+		return propDeclaration{}, false
 	}
 	initializer = unwrap(initializer)
 	if initializer == nil || (initializer.Kind != ast.KindArrowFunction && initializer.Kind != ast.KindFunctionExpression) {
-		return found, math.MaxInt
+		if found {
+			return concreteDeclaration(map[string]propType{}), true
+		}
+		return propDeclaration{}, false
 	}
 	body := unwrap(initializer.Body())
 	if body != nil && body.Kind == ast.KindBlock {
 		block := body.AsBlock()
 		if block == nil || block.Statements == nil {
-			return true, math.MaxInt
+			return concreteDeclaration(map[string]propType{}), true
 		}
 		body = unwrap(reactutil.LastReturnedExpression(block.Statements.Nodes))
 	}
 	if body == nil {
-		return true, math.MaxInt
+		return concreteDeclaration(map[string]propType{}), true
 	}
 	if body.Kind == ast.KindObjectLiteralExpression {
-		return collectReturnTypeObjectDeclaration(body, aliases, aliasesBySymbol, active, done, stackDepth, resolve, vCache, target, opaque)
+		return returnTypeObjectDeclaration(body, aliases, aliasesBySymbol, seen, resolve)
 	}
 	if body.Kind == ast.KindCallExpression {
 		typeArguments := body.AsCallExpression().TypeArguments
 		if typeArguments == nil || len(typeArguments.Nodes) == 0 {
-			return false, math.MaxInt
+			return propDeclaration{}, false
 		}
-		minCycle := math.MaxInt
-		for i := len(typeArguments.Nodes) - 1; i >= 0; i-- {
-			_, childCycle := collectDeclaredType(typeArguments.Nodes[i], aliases, aliasesBySymbol, active, done, stackDepth, resolve, vCache, target, opaque)
-			if childCycle < minCycle {
-				minCycle = childCycle
+		declared := concreteDeclaration(map[string]propType{})
+		for _, argument := range typeArguments.Nodes {
+			if argumentDeclaration, ok := declaredType(argument, aliases, aliasesBySymbol, seen, resolve); ok {
+				mergeDeclaration(&declared, argumentDeclaration)
 			}
 		}
-		return true, minCycle
+		return declared, true
 	}
-	return true, math.MaxInt
+	return concreteDeclaration(map[string]propType{}), true
 }
 
-func resolveDeclaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, resolve initializerResolver, vCache validatorCache) (propDeclaration, bool) {
-	// Walk the type DAG right-to-left with first-write-only semantics into a
-	// single destination map. Completed higher-precedence nodes are skipped in
-	// O(1), keeping both linear intersection chains and diamond DAGs O(V + E)
-	// time and O(V) memory without retaining cloned ancestor maps.
-	props := map[string]propType{}
-	var opaque bool
-	ok, _ := collectDeclaredType(n, aliases, aliasesBySymbol, map[*ast.Node]int{}, map[*ast.Node]bool{}, 0, resolve, vCache, props, &opaque)
-	if !ok {
+func declaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, seen map[*ast.Node]bool, resolve initializerResolver) (propDeclaration, bool) {
+	if n == nil {
 		return propDeclaration{}, false
 	}
-	return propDeclaration{props: props, opaque: opaque}, true
-}
-
-func collectDeclaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, active map[*ast.Node]int, done map[*ast.Node]bool, stackDepth int, resolve initializerResolver, vCache validatorCache, target map[string]propType, opaque *bool) (ok bool, minCycle int) {
-	if n == nil {
-		return false, math.MaxInt
+	if seen[n] {
+		return opaqueDeclaration(), true
 	}
-	if d, isActive := active[n]; isActive {
-		*opaque = true
-		return true, d
-	}
-	if cachedOK, isDone := done[n]; isDone {
-		return cachedOK, math.MaxInt
-	}
-	myDepth := stackDepth + 1
-	active[n] = myDepth
-	minCycle = math.MaxInt
-	defer func() {
-		delete(active, n)
-		if minCycle >= myDepth {
-			done[n] = ok
-		}
-	}()
+	seen[n] = true
+	defer delete(seen, n)
+	var members *ast.TypeElementList
 	switch n.Kind {
 	case ast.KindTypeLiteral:
-		collectDeclaredTypeMembers(n.AsTypeLiteralNode().Members, aliases, aliasesBySymbol, target)
-		return true, math.MaxInt
+		members = n.AsTypeLiteralNode().Members
 	case ast.KindInterfaceDeclaration:
-		decl := n.AsInterfaceDeclaration()
-		if decl.HeritageClauses != nil {
-			clauses := decl.HeritageClauses.Nodes
-			for i := len(clauses) - 1; i >= 0; i-- {
-				clause := clauses[i]
-				if clause == nil || clause.Kind != ast.KindHeritageClause {
-					continue
-				}
-				heritages := clause.AsHeritageClause().Types.Nodes
-				for j := len(heritages) - 1; j >= 0; j-- {
-					heritage := heritages[j]
-					if heritage != nil && heritage.Kind == ast.KindTypeReference {
-						entry := heritage.AsTypeReferenceNode()
-						var baseOK bool
-						var childCycle int
-						if name := reactutil.EntityNameRightmost(entry.TypeName); name != nil && name.AsIdentifier().Text == "ReturnType" && entry.TypeArguments != nil && len(entry.TypeArguments.Nodes) == 1 {
-							baseOK, childCycle = collectReturnTypeDeclaration(entry.TypeArguments.Nodes[0], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-						} else {
-							baseOK, childCycle = collectDeclaredType(entry.TypeName, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-						}
-						if childCycle < minCycle {
-							minCycle = childCycle
-						}
-						if !baseOK {
-							// Imported base interfaces such as React.HTMLAttributes are
-							// intentionally opaque, so their additional props are valid.
-							*opaque = true
-						}
-					}
-				}
-			}
-		}
-		collectDeclaredTypeMembers(decl.Members, aliases, aliasesBySymbol, target)
-		return true, minCycle
+		members = n.AsInterfaceDeclaration().Members
 	case ast.KindTypeAliasDeclaration:
-		return collectDeclaredType(n.AsTypeAliasDeclaration().Type, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+		return declaredType(n.AsTypeAliasDeclaration().Type, aliases, aliasesBySymbol, seen, resolve)
 	case ast.KindTypeReference:
 		ref := n.AsTypeReferenceNode()
 		if propsType := reactutil.ReactGenericArgument(ref.TypeName, ref.TypeArguments, func(node *ast.Node) *ast.Symbol {
@@ -650,27 +493,20 @@ func collectDeclaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesByS
 			}
 			return node.Symbol()
 		}); propsType != nil {
-			prevChildren, hadChildren := target["children"]
-			target["children"] = propType{open: true}
-			childOK, childCycle := collectDeclaredType(propsType, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-			if !childOK {
-				if hadChildren {
-					target["children"] = prevChildren
-				} else {
-					delete(target, "children")
-				}
+			declared, ok := declaredType(propsType, aliases, aliasesBySymbol, seen, resolve)
+			if ok {
+				declared.props["children"] = propType{open: true}
 			}
-			return childOK, childCycle
+			return declared, ok
 		}
 		// Non-React qualified references are external/opaque upstream. In
 		// particular, Models.Props must not fall back to a visible local Props.
 		if ref.TypeName != nil && ref.TypeName.Kind == ast.KindQualifiedName {
-			*opaque = true
-			return true, math.MaxInt
+			return opaqueDeclaration(), true
 		}
 		if ref.TypeName != nil && reactutil.EntityNameRightmost(ref.TypeName) != nil && reactutil.EntityNameRightmost(ref.TypeName).AsIdentifier().Text == "ReturnType" && ref.TypeArguments != nil && len(ref.TypeArguments.Nodes) == 1 {
-			if rtOK, childCycle := collectReturnTypeDeclaration(ref.TypeArguments.Nodes[0], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque); rtOK {
-				return true, childCycle
+			if declared, ok := returnTypeDeclaration(ref.TypeArguments.Nodes[0], aliases, aliasesBySymbol, seen, resolve); ok {
+				return declared, true
 			}
 		}
 		name := reactutil.EntityNameRightmost(n.AsTypeReferenceNode().TypeName)
@@ -685,80 +521,132 @@ func collectDeclaredType(n *ast.Node, aliases map[string][]*ast.Node, aliasesByS
 				}
 			}
 			if len(interfaces) > 1 {
-				for i := len(interfaces) - 1; i >= 0; i-- {
-					_, childCycle := collectDeclaredType(interfaces[i], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-					if childCycle < minCycle {
-						minCycle = childCycle
+				merged := concreteDeclaration(map[string]propType{})
+				for _, candidate := range interfaces {
+					if members, ok := declaredType(candidate, aliases, aliasesBySymbol, seen, resolve); ok {
+						mergeDeclaration(&merged, members)
 					}
 				}
-				return true, minCycle
+				return merged, true
 			}
 			if len(visible) == 1 {
-				return collectDeclaredType(visible[0], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+				return declaredType(visible[0], aliases, aliasesBySymbol, seen, resolve)
 			}
 			if symbol := name.Symbol(); symbol != nil {
 				if declaration := aliasesBySymbol[symbol]; declaration != nil {
-					return collectDeclaredType(declaration, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+					return declaredType(declaration, aliases, aliasesBySymbol, seen, resolve)
 				}
 			}
 			if declaration := visibleTypeAlias(n, aliases[name.AsIdentifier().Text]); declaration != nil {
-				return collectDeclaredType(declaration, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+				return declaredType(declaration, aliases, aliasesBySymbol, seen, resolve)
 			}
 		}
 		// Imported or otherwise unresolved annotations are opaque upstream and
 		// must not be treated as if no declaration were present.
-		*opaque = true
-		return true, math.MaxInt
+		return opaqueDeclaration(), true
 	case ast.KindIdentifier:
 		if symbol := n.Symbol(); symbol != nil {
 			if declaration := aliasesBySymbol[symbol]; declaration != nil {
-				return collectDeclaredType(declaration, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+				return declaredType(declaration, aliases, aliasesBySymbol, seen, resolve)
 			}
 		}
 		if declaration := visibleTypeAlias(n, aliases[n.AsIdentifier().Text]); declaration != nil {
-			return collectDeclaredType(declaration, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+			return declaredType(declaration, aliases, aliasesBySymbol, seen, resolve)
 		}
-		*opaque = true
-		return true, math.MaxInt
+		return opaqueDeclaration(), true
 	case ast.KindParenthesizedType:
-		return collectDeclaredType(n.AsParenthesizedTypeNode().Type, aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
+		return declaredType(n.AsParenthesizedTypeNode().Type, aliases, aliasesBySymbol, seen, resolve)
 	case ast.KindIntersectionType:
-		parts := n.AsIntersectionTypeNode().Types.Nodes
+		declared := concreteDeclaration(map[string]propType{})
 		found := false
-		for i := len(parts) - 1; i >= 0; i-- {
-			partOK, childCycle := collectDeclaredType(parts[i], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-			if childCycle < minCycle {
-				minCycle = childCycle
-			}
-			if partOK {
+		for _, part := range n.AsIntersectionTypeNode().Types.Nodes {
+			if members, ok := declaredType(part, aliases, aliasesBySymbol, seen, resolve); ok {
+				mergeDeclaration(&declared, members)
 				found = true
 			}
 		}
-		return found, minCycle
+		return declared, found
 	case ast.KindUnionType:
 		// A property present in any member of a union is a declared prop. This
 		// is deliberately merged like an intersection: prop-types only decides
 		// whether a read has a declaration, not which discriminated branch is
 		// active at runtime.
-		parts := n.AsUnionTypeNode().Types.Nodes
+		declared := concreteDeclaration(map[string]propType{})
 		found := false
-		for i := len(parts) - 1; i >= 0; i-- {
-			partOK, childCycle := collectDeclaredType(parts[i], aliases, aliasesBySymbol, active, done, myDepth, resolve, vCache, target, opaque)
-			if childCycle < minCycle {
-				minCycle = childCycle
-			}
-			if partOK {
+		for _, part := range n.AsUnionTypeNode().Types.Nodes {
+			if members, ok := declaredType(part, aliases, aliasesBySymbol, seen, resolve); ok {
+				mergeDeclaration(&declared, members)
 				found = true
 			}
 		}
-		return found, minCycle
+		return declared, found
 	default:
-		*opaque = true
-		return true, math.MaxInt
+		return opaqueDeclaration(), true
 	}
+	if members == nil {
+		return concreteDeclaration(map[string]propType{}), true
+	}
+	declared := map[string]propType{}
+	for _, member := range members.Nodes {
+		if member == nil {
+			continue
+		}
+		switch member.Kind {
+		case ast.KindPropertySignature:
+			property := member.AsPropertySignatureDeclaration()
+			if property != nil {
+				if name := reactutil.StaticPropertyName(property.Name()); name != "" {
+					if property.Type != nil {
+						declared[name] = propTypeFromType(property.Type.AsNode(), aliases, aliasesBySymbol, seen)
+					} else {
+						// TypeScript permits a property signature without an annotation.
+						// It is still a declared prop, but its nested shape is unknown.
+						declared[name] = propType{open: true}
+					}
+				}
+			}
+		case ast.KindMethodSignature:
+			if name := reactutil.StaticPropertyName(member.AsMethodSignatureDeclaration().Name()); name != "" {
+				declared[name] = propType{open: true}
+			}
+		}
+	}
+	if n.Kind == ast.KindInterfaceDeclaration {
+		heritageClauses := n.AsInterfaceDeclaration().HeritageClauses
+		if heritageClauses == nil {
+			return concreteDeclaration(declared), true
+		}
+		result := concreteDeclaration(declared)
+		for _, clause := range heritageClauses.Nodes {
+			if clause == nil || clause.Kind != ast.KindHeritageClause {
+				continue
+			}
+			for _, heritage := range clause.AsHeritageClause().Types.Nodes {
+				if heritage != nil && heritage.Kind == ast.KindTypeReference {
+					entry := heritage.AsTypeReferenceNode()
+					var base propDeclaration
+					var ok bool
+					if name := reactutil.EntityNameRightmost(entry.TypeName); name != nil && name.AsIdentifier().Text == "ReturnType" && entry.TypeArguments != nil && len(entry.TypeArguments.Nodes) == 1 {
+						base, ok = returnTypeDeclaration(entry.TypeArguments.Nodes[0], aliases, aliasesBySymbol, seen, resolve)
+					} else {
+						base, ok = declaredType(entry.TypeName, aliases, aliasesBySymbol, seen, resolve)
+					}
+					if ok {
+						mergeDeclaration(&result, base)
+					} else {
+						// Imported base interfaces such as React.HTMLAttributes are
+						// intentionally opaque, so their additional props are valid.
+						mergeDeclaration(&result, opaqueDeclaration())
+					}
+				}
+			}
+		}
+		return result, true
+	}
+	return concreteDeclaration(declared), true
 }
 
-func propTypeFromType(n *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node) propType {
+func propTypeFromType(n *ast.Node, aliases map[string][]*ast.Node, aliasesBySymbol map[*ast.Symbol]*ast.Node, seen map[*ast.Node]bool) propType {
 	// Upstream validates TypeScript props at the declared property boundary only.
 	return propType{open: true}
 }
@@ -859,21 +747,21 @@ func setDeclaredExisting(m map[string]propType, names []string, value propType) 
 		// declaration is the useful, non-crashing interpretation.
 		return true
 	}
-	// Copy-on-write only once when the shape map is still shared with vCache;
-	// subsequent sibling assignments mutate the component-owned map in O(1).
-	target := p.children
-	if p.shared {
-		target = maps.Clone(p.children)
-	}
-	if !setDeclaredExisting(target, names[1:], value) {
+	if !setDeclaredExisting(p.children, names[1:], value) {
 		return false
 	}
-	if p.shared {
-		p.children = target
-		p.shared = false
-		m[names[0]] = p
-	}
+	m[names[0]] = p
 	return true
+}
+
+func mergeDeclared(dst, src map[string]propType) {
+	for name, value := range src {
+		if old, ok := dst[name]; ok && old.children != nil && value.children != nil {
+			mergeDeclared(old.children, value.children)
+			value.children = old.children
+		}
+		dst[name] = value
+	}
 }
 
 func addDestructured(c *component, pattern *ast.Node, prefix []string, aliases map[*ast.Symbol]propAlias, recordIntermediate bool) {
@@ -1257,16 +1145,7 @@ func isAssignmentTarget(n *ast.Node) bool {
 	return false
 }
 
-type unionCheckKey struct {
-	source       *ast.Node
-	remainingLen int
-}
-
 func isDeclared(m map[string]propType, names []string) bool {
-	return isDeclaredVisited(m, names, nil)
-}
-
-func isDeclaredVisited(m map[string]propType, names []string, visited map[unionCheckKey]struct{}) bool {
 	if len(names) == 0 {
 		return true
 	}
@@ -1277,38 +1156,25 @@ func isDeclaredVisited(m map[string]propType, names []string, visited map[unionC
 	if !ok {
 		return names[0] == "__COMPUTED_PROP__"
 	}
-	return propTypeDeclares(p, names[1:], visited)
+	return propTypeDeclares(p, names[1:])
 }
 
-func propTypeDeclares(p propType, remaining []string, visited map[unionCheckKey]struct{}) bool {
+func propTypeDeclares(p propType, remaining []string) bool {
 	if p.invalid {
 		return false
 	}
 	if len(remaining) == 0 || p.any || p.open {
 		return true
 	}
-	if len(p.union) > 0 {
-		if p.unionSource != nil {
-			key := unionCheckKey{source: p.unionSource, remainingLen: len(remaining)}
-			if visited != nil {
-				if _, seen := visited[key]; seen {
-					return false
-				}
-			} else {
-				visited = make(map[unionCheckKey]struct{}, 4)
-			}
-			visited[key] = struct{}{}
-		}
-		for _, candidate := range p.union {
-			if propTypeDeclares(candidate, remaining, visited) {
-				return true
-			}
+	for _, candidate := range p.union {
+		if propTypeDeclares(candidate, remaining) {
+			return true
 		}
 	}
 	if p.children == nil {
 		return false
 	}
-	return isDeclaredVisited(p.children, remaining, visited)
+	return isDeclared(p.children, remaining)
 }
 
 func reportName(names []string) string {
@@ -1363,7 +1229,6 @@ var PropTypesRule = rule.Rule{
 		var byComponentKey map[componentKey]*component
 		var aliases map[*ast.Symbol]propAlias
 		var declarationEvents []componentDeclarationEvent
-		vCache := validatorCache{}
 		queueDeclaration := func(source *ast.Node, c *component, declaration propDeclaration, replaceOpacity, final bool) {
 			if source != nil && c != nil {
 				declarationEvents = append(declarationEvents, componentDeclarationEvent{
@@ -1372,7 +1237,7 @@ var PropTypesRule = rule.Rule{
 			}
 		}
 		queueRuntimeDeclaration := func(source *ast.Node, c *component, expression *ast.Node) {
-			declaration, ok := declared(expression, o.customValidators, propWrappers, resolveInitializer, vCache)
+			declaration, ok := declared(expression, o.customValidators, propWrappers, resolveInitializer)
 			if !ok {
 				declaration = opaqueDeclaration()
 			}
@@ -1423,7 +1288,7 @@ var PropTypesRule = rule.Rule{
 			} else {
 				declarationEvents = append(declarationEvents, componentDeclarationEvent{
 					source: assignment, component: c, propNames: propNames,
-					validator: validatorType(binary.Right, o.customValidators, resolveInitializer, vCache),
+					validator: validatorType(binary.Right, o.customValidators, resolveInitializer),
 				})
 			}
 		}
@@ -1672,7 +1537,7 @@ var PropTypesRule = rule.Rule{
 				resolvedEvents := declarationEvents[:0]
 				for _, event := range declarationEvents {
 					if event.typeNode != nil {
-						declaration, ok := resolveDeclaredType(event.typeNode, typeAliases, typeAliasesBySymbol, resolveInitializer, vCache)
+						declaration, ok := declaredType(event.typeNode, typeAliases, typeAliasesBySymbol, map[*ast.Node]bool{}, resolveInitializer)
 						if !ok {
 							if !event.declaration.opaque {
 								continue
