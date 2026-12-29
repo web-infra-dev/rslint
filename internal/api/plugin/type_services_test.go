@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"strings"
@@ -114,8 +115,8 @@ func TestEncodeTypeServiceWireResponseInlineAndAttachments(t *testing.T) {
 			Source:     &linter.EslintPluginTypeSource{FileName: "/a.json", Path: "/a.json", LanguageVersion: core.ScriptTargetES2015, Tree: srcTree},
 		})
 		frame := roundTripIPCResponse(t, encoded)
-		if len(frame.Attachments) != 3 {
-			t.Fatalf("attachments = %d, want 3", len(frame.Attachments))
+		if len(frame.Attachments) != 4 {
+			t.Fatalf("attachments = %d, want 4", len(frame.Attachments))
 		}
 		var wire typeServiceWireResponse
 		if err := frame.Decode(&wire); err != nil {
@@ -129,30 +130,30 @@ func TestEncodeTypeServiceWireResponseInlineAndAttachments(t *testing.T) {
 		if !ok {
 			t.Fatalf("projection JSON object missing: %+v", rawWire)
 		}
-		originsJSON, ok := projJSON["origins"].([]any)
-		if !ok || len(originsJSON) != 2 || originsJSON[0] != float64(7) || originsJSON[1] != float64(11) {
-			t.Fatalf("projection.origins = %#v, want [7 11]", projJSON["origins"])
+		if projJSON["treeAttachment"] != float64(0) || projJSON["originsAttachment"] != float64(1) {
+			t.Fatalf("projection attachments JSON = %+v, want treeAttachment=0 originsAttachment=1", projJSON)
 		}
-		reverseJSON, ok := projJSON["reverse"].(map[string]any)
-		if !ok || reverseJSON["11"] != float64(1) {
-			t.Fatalf("projection.reverse = %#v, want {\"11\": 1}", projJSON["reverse"])
-		}
-		if _, hasTree := projJSON["tree"]; hasTree {
-			t.Fatalf("projection JSON unexpectedly included inline tree: %+v", projJSON)
-		}
-		if _, hasWrapper := projJSON["EslintPluginTypeProjectionMeta"]; hasWrapper {
-			t.Fatalf("projection JSON wrapped embedded meta struct: %+v", projJSON)
+		for _, forbidden := range []string{"tree", "origins", "reverse", "firstTokens", "aliases", "sequenceMembers", "chainAliases", "EslintPluginTypeProjectionMeta"} {
+			if _, exists := projJSON[forbidden]; exists {
+				t.Fatalf("projection JSON unexpectedly included %q: %+v", forbidden, projJSON)
+			}
 		}
 		if wire.Descriptor == nil || wire.Descriptor.Generation != 3 {
 			t.Fatalf("descriptor = %+v, want generation 3", wire.Descriptor)
 		}
-		if wire.Projection == nil || wire.Projection.TreeAttachment != 0 || frame.Attachments[0].Bytes == nil || !bytes.Equal(*frame.Attachments[0].Bytes, projTree) {
+		if wire.Projection == nil || wire.Projection.TreeAttachment != 0 || wire.Projection.OriginsAttachment != 1 ||
+			frame.Attachments[0].Bytes == nil || !bytes.Equal(*frame.Attachments[0].Bytes, projTree) ||
+			frame.Attachments[1].Bytes == nil {
 			t.Fatalf("projection attachment mismatch: %+v", wire.Projection)
 		}
-		if len(wire.Packets) != 0 || len(wire.PacketAttachments) != 1 || wire.PacketAttachments[0] != 1 || frame.Attachments[1].Bytes == nil || !bytes.Equal(*frame.Attachments[1].Bytes, large) {
+		originsBytes := *frame.Attachments[1].Bytes
+		if len(originsBytes) < 32 || binary.LittleEndian.Uint32(originsBytes[0:4]) != 0x314F5452 {
+			t.Fatalf("origins attachment missing RTO1 magic: len=%d", len(originsBytes))
+		}
+		if len(wire.Packets) != 0 || len(wire.PacketAttachments) != 1 || wire.PacketAttachments[0] != 2 || frame.Attachments[2].Bytes == nil || !bytes.Equal(*frame.Attachments[2].Bytes, large) {
 			t.Fatalf("packet attachment mismatch: %+v", wire.PacketAttachments)
 		}
-		if wire.Source == nil || wire.Source.LanguageVersion != core.ScriptTargetES2015 || wire.Source.TreeAttachment == nil || *wire.Source.TreeAttachment != 2 || frame.Attachments[2].Bytes == nil || !bytes.Equal(*frame.Attachments[2].Bytes, srcTree) {
+		if wire.Source == nil || wire.Source.LanguageVersion != core.ScriptTargetES2015 || wire.Source.TreeAttachment == nil || *wire.Source.TreeAttachment != 3 || frame.Attachments[3].Bytes == nil || !bytes.Equal(*frame.Attachments[3].Bytes, srcTree) {
 			t.Fatalf("source attachment mismatch: %+v", wire.Source)
 		}
 	})

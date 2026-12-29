@@ -8,7 +8,13 @@ import {
 import {
   applyDeclaredGlobals,
   makeScopeManagerFactory,
+  markInternedGlobals,
 } from '../../../src/languages/js/scope-factory.js';
+import {
+  buildPreparedOptionsTemplate,
+  clonePlainJson,
+  isPlainJson,
+} from '../../../src/eslint-plugin/linter/options-defaults.js';
 import { decodeFrame } from '../../../src/languages/js/frame.js';
 
 describe('Global bindings and prepared rule isolation', () => {
@@ -660,5 +666,165 @@ describe('Global bindings and prepared rule isolation', () => {
 
     expect(first.diagnostics.map((d) => d.message)).toEqual(['true']);
     expect(second.diagnostics.map((d) => d.message)).toEqual(['false']);
+  });
+
+  test('markInternedGlobals caches pre-merged globals by (ecmaVersion, commonjs, ref) while isolating inlineGlobals', () => {
+    const interned: Record<string, 'readonly' | 'writable' | 'off'> = {
+      InternedOne: 'readonly',
+      InternedWrite: 'writable',
+      Array: 'off',
+    };
+    markInternedGlobals(interned);
+
+    const src = 'const x = 1;';
+    const decoded = decodeFrame(
+      makeMinimalProgramFrame(Buffer.from(src, 'utf8'), src.length),
+    );
+    const run = (
+      ecmaVersion: number,
+      sourceType: 'module' | 'commonjs',
+      inlineGlobals?: Record<
+        string,
+        { value: 'readonly' | 'writable' | 'off' }
+      >,
+    ) => {
+      const sm = makeScopeManagerFactory(decoded.ast, {
+        filePath: sourceType === 'commonjs' ? 'a.cjs' : 'a.mjs',
+        sourceType,
+        ecmaVersion,
+        useTsScope: false,
+      })() as { globalScope: { set: Map<string, { writeable?: boolean }> } };
+      applyDeclaredGlobals(sm, {
+        ecmaVersion,
+        sourceType,
+        globals: interned,
+        inlineGlobals,
+      });
+      return sm.globalScope.set;
+    };
+
+    const s1 = run(2024, 'module');
+    const s2 = run(2024, 'module');
+    expect(s1.has('InternedOne')).toBe(true);
+    expect(s1.get('InternedWrite')?.writeable).toBe(true);
+    expect(s1.has('Array')).toBe(false);
+    expect(s1.has('require')).toBe(false);
+    expect(s2.has('InternedOne')).toBe(true);
+
+    // Distinct edition / sourceType gets its own cached entry.
+    const cjs = run(2024, 'commonjs');
+    expect(cjs.has('require')).toBe(true);
+    expect(cjs.has('InternedOne')).toBe(true);
+    const es5 = run(5, 'module');
+    expect(es5.has('Promise')).toBe(false);
+    expect(es5.has('InternedOne')).toBe(true);
+
+    // Per-file inlineGlobals never mutates the cached config table.
+    const withInline = run(2024, 'module', {
+      InlineOnly: { value: 'readonly' },
+      InternedOne: { value: 'off' },
+    });
+    expect(withInline.has('InlineOnly')).toBe(true);
+    expect(withInline.has('InternedOne')).toBe(false);
+
+    const afterInline = run(2024, 'module');
+    expect(afterInline.has('InlineOnly')).toBe(false);
+    expect(afterInline.has('InternedOne')).toBe(true);
+  });
+
+  test('PreparedRuleSlot caches plain-JSON optionsTemplate for frozen rules and falls back for non-plain/deep/cyclic defaults', () => {
+    const frozenPlainRule = Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([Object.freeze({ checkNaN: true })]),
+        schema: Object.freeze([
+          Object.freeze({
+            type: 'object',
+            properties: Object.freeze({
+              checkNaN: Object.freeze({ type: 'boolean', default: false }),
+              allow: Object.freeze({
+                type: 'array',
+                default: Object.freeze(['a', 'b']),
+              }),
+            }),
+          }),
+        ]),
+      }),
+      create(ctx: {
+        options: Array<{ checkNaN: boolean; allow: string[]; extra?: boolean }>;
+        report: (d: {
+          loc: { line: number; column: number };
+          message: string;
+        }) => void;
+      }) {
+        const opt = ctx.options[0];
+        const snapshot = `${opt.checkNaN}|${opt.allow.join(',')}|${String(opt.extra)}`;
+        // Mutating file-local options must not affect subsequent files.
+        opt.allow.push('mutated');
+        opt.checkNaN = false;
+        ctx.report({ loc: { line: 1, column: 0 }, message: snapshot });
+        return {};
+      },
+    });
+
+    const prepared = prepareLintContext(
+      {
+        cwd: '/workspace',
+        rules: {
+          'test/frozen-plain': { options: [{ extra: true }] },
+        },
+      },
+      { plugins: [], rules: new Map([['test/frozen-plain', frozenPlainRule]]) },
+    );
+    const slot0 = prepared.ruleSlots[0];
+    expect(slot0.kind).toBe('resolved');
+    if (slot0.kind === 'resolved') {
+      expect(slot0.optionsTemplate).toEqual([
+        { checkNaN: true, extra: true, allow: ['a', 'b'] },
+      ]);
+    }
+
+    const frame = makeMinimalProgramFrame(
+      Buffer.from('const x = 1;', 'utf8'),
+      12,
+    );
+    const r1 = lintFileWithContext(
+      { filePath: 'a.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      prepared,
+    );
+    const r2 = lintFileWithContext(
+      { filePath: 'b.js', frame, collectFixes: false, suggestionsMode: 'off' },
+      prepared,
+    );
+    expect(r1.diagnostics[0].message).toBe('true|a,b|true');
+    expect(r2.diagnostics[0].message).toBe('true|a,b|true');
+
+    // Non-plain / proxy / getter / RegExp / function / cycle / deep (>32) rejection.
+    expect(isPlainJson({ a: [1, 'x', true, null] })).toBe(true);
+    expect(isPlainJson({ re: /abc/ })).toBe(false);
+    expect(isPlainJson({ fn: () => {} })).toBe(false);
+    expect(isPlainJson(new Proxy({}, {}))).toBe(false);
+    const getterObj = {};
+    Object.defineProperty(getterObj, 'x', { get: () => 1, enumerable: true });
+    expect(isPlainJson(getterObj)).toBe(false);
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(isPlainJson(cyclic)).toBe(false);
+    let deep: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i++) deep = { child: deep };
+    expect(isPlainJson(deep)).toBe(false);
+
+    const nullProto = Object.assign(Object.create(null), { k: [1, 2] });
+    const clonedNullProto = clonePlainJson(nullProto);
+    expect(Object.getPrototypeOf(clonedNullProto)).toBeNull();
+    expect(clonedNullProto.k).toEqual([1, 2]);
+    expect(clonedNullProto.k).not.toBe(nullProto.k);
+
+    const regexpRule = Object.freeze({
+      meta: Object.freeze({
+        defaultOptions: Object.freeze([Object.freeze({ re: /foo/ })]),
+      }),
+      create: () => ({}),
+    });
+    expect(buildPreparedOptionsTemplate(regexpRule, [], true)).toBeUndefined();
   });
 });

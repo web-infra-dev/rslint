@@ -137,10 +137,25 @@ function extractProjection(
     throw new Error('missing type service projection');
   }
   if (!projection) return undefined;
-  const { tree: rawTree, ...rest } = projection;
+  const {
+    tree: rawTree,
+    originsBinary: rawOriginsBinary,
+    ...rest
+  } = projection;
   const tree = treeBytes(rawTree, assumeTransportOwned);
   if (tree.transferable) {
     transfers.push(tree.bytes);
+  }
+  if (rawOriginsBinary !== undefined) {
+    const originsBinary = treeBytes(rawOriginsBinary, assumeTransportOwned);
+    if (originsBinary.transferable) {
+      transfers.push(originsBinary.bytes);
+    }
+    return {
+      ...rest,
+      tree: tree.bytes,
+      originsBinary: originsBinary.bytes,
+    };
   }
   return {
     ...rest,

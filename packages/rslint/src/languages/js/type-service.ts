@@ -1,7 +1,11 @@
 import type { TypeServiceCompilerData } from './type-service-compiler-data.js';
 import type { DecodedFrame } from './frame.js';
 import type { ESTreeNode } from './types.js';
-import { WeakObjectCache } from './type-service-cache.js';
+import {
+  SharedByteBudget,
+  WeakObjectCache,
+  type ByteBudgetParticipant,
+} from './type-service-cache.js';
 import {
   isPacketCacheable,
   typeReplyPackets,
@@ -51,6 +55,7 @@ import {
   type ViewHost,
 } from './type-service-views.js';
 
+export { SharedByteBudget } from './type-service-cache.js';
 export { typeQueryKey } from './type-service-protocol.js';
 export type {
   TypeServiceDescriptor,
@@ -140,6 +145,10 @@ export interface TypeServiceClientOptions {
    * (e.g. `WorkerTypeServices`). Defaults to `false`, copying cached packets.
    */
   readonly ownedReplies?: boolean;
+  /** Optional worker-wide aggregate byte cap for cross-file syntax caches. */
+  readonly sharedSyntaxBudget?: SharedByteBudget;
+  /** Optional worker-wide aggregate byte cap for semantic fact caches. */
+  readonly sharedFactsBudget?: SharedByteBudget;
 }
 
 interface CancellationTokenLike {
@@ -167,6 +176,10 @@ export class TypeServiceClient {
   >();
   private readonly maxFactsBytes: number;
   private readonly ownedReplies: boolean;
+  private readonly sharedFactsBudget: SharedByteBudget | undefined;
+  private readonly factsBudgetParticipant: ByteBudgetParticipant = {
+    evictOldest: () => this.evictOldestFact(),
+  };
   private readonly syntax: GenerationSyntaxViews;
   private readonly viewHost: ViewHost;
   private readonly files = new Set<WeakRef<FileSyntaxViews>>();
@@ -196,7 +209,7 @@ export class TypeServiceClient {
     syntax: SyntaxSource,
     options: TypeServiceClientOptions,
   ) {
-    const maxSyntaxBytes = options.maxSyntaxBytes ?? 16 << 20;
+    const maxSyntaxBytes = options.maxSyntaxBytes ?? 4 << 20;
     const maxSyntaxFactsBytes = options.maxSyntaxFactsBytes ?? 1 << 20;
     if (
       !Number.isSafeInteger(options.maxFactsBytes) ||
@@ -211,6 +224,7 @@ export class TypeServiceClient {
     }
     this.maxFactsBytes = options.maxFactsBytes;
     this.ownedReplies = options.ownedReplies === true;
+    this.sharedFactsBudget = options.sharedFactsBudget;
     const ensure = () => {
       this.ensure();
     };
@@ -227,6 +241,8 @@ export class TypeServiceClient {
       maxSyntaxFactsBytes,
       (node) =>
         this.symbol(this.query({ op: 'declarationSymbol', args: { node } })),
+      this.ownedReplies,
+      options.sharedSyntaxBudget,
     );
 
     const errorType = () => this.query({ op: 'errorType', args: {} });
@@ -939,6 +955,10 @@ export class TypeServiceClient {
 
   close(): void {
     this.closed = true;
+    this.sharedFactsBudget?.unregister(
+      this.factsBudgetParticipant,
+      this.factBytes,
+    );
     for (const reader of this.facts.values()) reader.close();
     this.facts.clear();
     this.replyRecords = undefined;
@@ -1027,6 +1047,7 @@ export class TypeServiceClient {
     if (reader) {
       this.facts.delete(key);
       this.facts.set(key, reader);
+      this.sharedFactsBudget?.touch(this.factsBudgetParticipant);
     } else {
       const transientBytes = this.replyRecords?.get(key);
       if (transientBytes) {
@@ -1050,19 +1071,28 @@ export class TypeServiceClient {
         const delta = reader.retainedBytes - beforeBytes;
         if (delta > 0) {
           this.factBytes += delta;
+          this.sharedFactsBudget?.add(this.factsBudgetParticipant, delta);
           this.evictFacts();
+          this.sharedFactsBudget?.reserve(this.factsBudgetParticipant, 0);
         }
       }
     }
   }
 
+  private evictOldestFact(): number {
+    const oldest = this.facts.entries().next().value;
+    if (!oldest) return 0;
+    const freed = oldest[0].length * 2 + oldest[1].retainedBytes;
+    this.factBytes -= freed;
+    this.sharedFactsBudget?.release(freed);
+    oldest[1].close();
+    this.facts.delete(oldest[0]);
+    return freed;
+  }
+
   private evictFacts(reserveBytes = 0): void {
     while (this.factBytes + reserveBytes > this.maxFactsBytes) {
-      const oldest = this.facts.entries().next().value;
-      if (!oldest) break;
-      this.factBytes -= oldest[0].length * 2 + oldest[1].retainedBytes;
-      oldest[1].close();
-      this.facts.delete(oldest[0]);
+      if (this.evictOldestFact() === 0) break;
     }
   }
 
@@ -1070,13 +1100,26 @@ export class TypeServiceClient {
     const existing = this.facts.get(key);
     if (existing) return existing;
     const size = key.length * 2 + bytes.byteLength;
-    if (size > this.maxFactsBytes) return new TypePacketReader(bytes);
+    if (
+      size > this.maxFactsBytes ||
+      (this.sharedFactsBudget !== undefined &&
+        size > this.sharedFactsBudget.maxBytes)
+    ) {
+      return new TypePacketReader(bytes);
+    }
     const reader = new TypePacketReader(
       ownPacketBytes(bytes, this.ownedReplies),
     );
     this.evictFacts(size);
+    if (
+      this.sharedFactsBudget !== undefined &&
+      !this.sharedFactsBudget.reserve(this.factsBudgetParticipant, size)
+    ) {
+      return reader;
+    }
     this.facts.set(key, reader);
     this.factBytes += size;
+    this.sharedFactsBudget?.add(this.factsBudgetParticipant, size);
     return reader;
   }
 

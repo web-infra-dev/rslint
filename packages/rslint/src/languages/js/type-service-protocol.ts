@@ -78,14 +78,16 @@ export interface TypeServiceProjection {
   readonly sourceFileName: string;
   readonly binding: FileBinding;
   readonly tree: Uint8Array;
-  readonly origins: readonly number[];
+  readonly origins?: readonly number[] | Uint32Array;
   readonly firstTokens?: Readonly<Record<number, number>>;
-  readonly reverse: Readonly<Record<string, number>>;
-  readonly aliases: readonly SequenceAlias[] | null;
+  readonly reverse?: Readonly<Record<string, number>>;
+  readonly aliases?: readonly SequenceAlias[] | null;
   /** Original frame IDs shared by all aliases of a flattened sequence. */
   readonly sequenceMembers?: Readonly<Record<number, readonly number[]>>;
   /** Optional chain prefixes removed from the ordinary frame. */
   readonly chainAliases?: readonly ChainAlias[];
+  /** Compact little-endian binary origin tables ("RTO1") from native IPC attachment. */
+  readonly originsBinary?: Uint8Array;
 }
 
 export type SyntaxSource = (

@@ -38,7 +38,15 @@ import {
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
 
 const require = createRequire(import.meta.url);
-const esquery = require('esquery') as { parse: (s: string) => object };
+const esquery = require('esquery') as {
+  parse: (s: string) => object;
+  matches: (
+    node: object,
+    selector: object,
+    ancestry: readonly object[],
+    options?: object,
+  ) => boolean;
+};
 
 test('reports each distinct selector failure once per owner and visit', () => {
   const ast = {
@@ -1281,5 +1289,287 @@ describe('ESQUERY_OPTIONS, alwaysMatches, and usesAncestry classification', () =
     visit(fooProgram, second);
     expect(directMatches).toBe(1);
     expect(nestedMatches).toBe(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Differential tests: fast-path predicates vs canonical esquery.matches
+// + amortized cancelFlag behavior
+// ─────────────────────────────────────────────────────────────────────
+
+describe('ESQuery fast-path predicates — differential parity with esquery.matches', () => {
+  const ESQ_OPTS = { visitorKeys: VISITOR_KEYS, fallback: getVisitorKeys };
+
+  // Rich synthetic AST exercising strings, booleans, numbers, null, undefined,
+  // stringified bools/numbers ("true"/"0"/"null"), nested paths, custom
+  // toString(), missing properties, and parent-child pairs.
+  const customStrObj = { toString: () => 'customTarget' };
+  const richAst = {
+    type: 'Program',
+    sourceType: 'module',
+    body: [
+      {
+        type: 'ExpressionStatement',
+        expression: {
+          type: 'CallExpression',
+          optional: false,
+          callee: {
+            type: 'MemberExpression',
+            computed: false,
+            object: { type: 'Identifier', name: 'console' },
+            property: { type: 'Identifier', name: 'log' },
+          },
+          arguments: [
+            { type: 'Literal', value: true, raw: 'true' },
+            { type: 'Literal', value: false, raw: 'false' },
+            { type: 'Literal', value: 'true', raw: '"true"' },
+            { type: 'Literal', value: 0, raw: '0' },
+            { type: 'Literal', value: -0, raw: '-0' },
+            { type: 'Literal', value: '0', raw: '"0"' },
+            { type: 'Literal', value: 42, raw: '42' },
+            { type: 'Literal', value: null, raw: 'null' },
+            { type: 'Literal', value: 'null', raw: '"null"' },
+            { type: 'Literal', value: undefined, raw: 'undefined' },
+            { type: 'Literal', value: 'undefined', raw: '"undefined"' },
+            { type: 'Literal', value: '', raw: '""' },
+            { type: 'Identifier', name: customStrObj },
+          ],
+        },
+      },
+      {
+        type: 'ExpressionStatement',
+        expression: {
+          type: 'CallExpression',
+          optional: true,
+          callee: {
+            type: 'MemberExpression',
+            computed: true,
+            object: null,
+            property: { type: 'Identifier', name: 'prop' },
+          },
+          arguments: [],
+        },
+      },
+      {
+        type: 'VariableDeclaration',
+        kind: 'const',
+        declarations: [
+          {
+            type: 'VariableDeclarator',
+            id: { type: 'Identifier', name: 'x' },
+            init: {
+              type: 'BinaryExpression',
+              operator: '+',
+              left: { type: 'Literal', value: 1 },
+              right: { type: 'Literal', value: 2 },
+            },
+          },
+        ],
+      },
+    ],
+  } as unknown as ESTreeNode;
+
+  // Collect every (node, reversedAncestry) visited by DFS for direct differential checks.
+  function collectAllNodes(
+    root: ESTreeNode,
+  ): Array<{ id: number; node: ESTreeNode; revAncestry: ESTreeNode[] }> {
+    const out: Array<{
+      id: number;
+      node: ESTreeNode;
+      revAncestry: ESTreeNode[];
+    }> = [];
+    const stack: ESTreeNode[] = [];
+    const walk = (n: ESTreeNode) => {
+      out.push({ id: out.length, node: n, revAncestry: [...stack].reverse() });
+      const keys = VISITOR_KEYS[n.type] ?? getVisitorKeys(n);
+      stack.push(n);
+      for (const k of keys) {
+        const v = n[k];
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            if (item && typeof item === 'object' && (item as ESTreeNode).type) {
+              walk(item as ESTreeNode);
+            }
+          }
+        } else if (v && typeof v === 'object' && (v as ESTreeNode).type) {
+          walk(v as ESTreeNode);
+        }
+      }
+      stack.pop();
+    };
+    walk(root);
+    return out;
+  }
+
+  const allNodes = collectAllNodes(richAst);
+  const nodeIds = new WeakMap<ESTreeNode, number>(
+    allNodes.map(({ id, node }) => [node, id]),
+  );
+
+  const fastSelectors = [
+    'Identifier[name="console"]',
+    'Identifier[name="customTarget"]',
+    'Identifier[name!="console"]',
+    'CallExpression[callee.object.name="console"]',
+    'CallExpression[callee.object.name="null"]',
+    'CallExpression[callee.object.name="undefined"]',
+    'CallExpression[callee.computed=true]',
+    'CallExpression[callee.computed=false]',
+    'CallExpression[optional=true]',
+    'CallExpression[optional=false]',
+    'CallExpression[optional!=true]',
+    'CallExpression[optional]',
+    'CallExpression[callee.object]',
+    'CallExpression[callee.object.name]',
+    'CallExpression[arguments.length=0]',
+    'Literal[value=true]',
+    'Literal[value=false]',
+    'Literal[value=0]',
+    'Literal[value=42]',
+    'Literal[value=null]',
+    'Literal[value="undefined"]',
+    'Literal[value=""]',
+    'Literal[value]',
+    'Literal[value!=null]',
+    'VariableDeclaration[kind="const"]',
+    'BinaryExpression[operator="+"][left.value=1]',
+    '[optional=true]',
+    '[callee.object.name="console"]',
+    'MemberExpression > Identifier',
+    'CallExpression > MemberExpression',
+    'CallExpression[optional=false] > MemberExpression[computed=false]',
+    'CallExpression[optional=true] > MemberExpression[computed=true]',
+    'Program > ExpressionStatement',
+    'Program > VariableDeclaration[kind="const"]',
+    '* > Identifier[name="x"]',
+    'ExpressionStatement > *',
+    'program > ExpressionStatement',
+    'BinaryExpression > Literal[value=1]',
+  ];
+
+  test('every fast-path selector compiles to fastMatch and matches exact same nodes as esquery.matches', () => {
+    for (const sel of fastSelectors) {
+      const parsed = esquery.parse(sel);
+      const expectedIds = allNodes
+        .filter(({ node, revAncestry }) =>
+          esquery.matches(node, parsed, revAncestry, ESQ_OPTS),
+        )
+        .map(({ id }) => id);
+
+      const actualIds: number[] = [];
+      const merged = mergeListeners([
+        {
+          ruleName: 'diff-probe',
+          listeners: {
+            [sel]: (node) => {
+              actualIds.push(nodeIds.get(node)!);
+            },
+          },
+        },
+      ]);
+      const entry = merged.esqueryList.enter[0] as unknown as {
+        fastMatch: unknown;
+      };
+      expect(entry.fastMatch, `expected fastMatch for ${sel}`).toBeTypeOf(
+        'function',
+      );
+      visit(richAst, merged);
+      expect(actualIds, `mismatch for selector: ${sel}`).toEqual(expectedIds);
+    }
+  });
+
+  test('non-fast selectors fall back cleanly to esquery.matches (fastMatch === null)', () => {
+    const fallbackSelectors = [
+      'Program > ExpressionStatement > CallExpression',
+      'Program Identifier',
+      'ExpressionStatement + VariableDeclaration',
+      'CallExpression > Identifier.callee',
+      'Identifier[name=/^log$/]',
+      'Literal[value>10]',
+      'Identifier:not([name="x"])',
+      ':statement',
+      '!CallExpression > MemberExpression',
+    ];
+    for (const sel of fallbackSelectors) {
+      const parsed = esquery.parse(sel);
+      const expectedIds = allNodes
+        .filter(({ node, revAncestry }) =>
+          esquery.matches(node, parsed, revAncestry, ESQ_OPTS),
+        )
+        .map(({ id }) => id);
+      const actualIds: number[] = [];
+      const merged = mergeListeners([
+        {
+          ruleName: 'fallback-probe',
+          listeners: {
+            [sel]: (node) => {
+              actualIds.push(nodeIds.get(node)!);
+            },
+          },
+        },
+      ]);
+      const entry = merged.esqueryList.enter[0] as unknown as {
+        fastMatch: unknown;
+      };
+      expect(entry.fastMatch, `expected fallback for ${sel}`).toBeNull();
+      visit(richAst, merged);
+      expect(actualIds, `mismatch for fallback selector: ${sel}`).toEqual(
+        expectedIds,
+      );
+    }
+  });
+});
+
+describe('visit — amortized cancelFlag polling', () => {
+  test('pre-cancelled flag bails immediately at visitedNodes === 0 without firing listeners', () => {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(flag, 0, 1);
+    let fired = 0;
+    const ast = {
+      type: 'Program',
+      body: [
+        {
+          type: 'ExpressionStatement',
+          expression: { type: 'Identifier', name: 'a' },
+        },
+      ],
+    } as unknown as ESTreeNode;
+    const res = visit(
+      ast,
+      mergeListeners([
+        { ruleName: 'c', listeners: { Program: () => fired++ } },
+      ]),
+      { cancelFlag: flag },
+    );
+    expect(res).toEqual({ cancelled: true, visitedNodes: 0 });
+    expect(fired).toBe(0);
+  });
+
+  test('mid-visit cancellation stops traversal at the next 256-node checkpoint', () => {
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    const body = Array.from({ length: 400 }, (_, i) => ({
+      type: 'ExpressionStatement',
+      expression: { type: 'Identifier', name: `n${i}` },
+    }));
+    const ast = { type: 'Program', body } as unknown as ESTreeNode;
+    let seen = 0;
+    const res = visit(
+      ast,
+      mergeListeners([
+        {
+          ruleName: 'c',
+          listeners: {
+            Identifier() {
+              seen++;
+              if (seen === 5) Atomics.store(flag, 0, 1);
+            },
+          },
+        },
+      ]),
+      { cancelFlag: flag },
+    );
+    expect(res.cancelled).toBe(true);
+    expect(res.visitedNodes).toBe(256);
+    expect(seen).toBeLessThan(400);
   });
 });

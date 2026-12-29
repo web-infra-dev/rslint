@@ -1,6 +1,7 @@
 import { projectFrame } from '../languages/js/project-frame.js';
 import { describe, test, expect } from 'rstack/test';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { fingerprintConfigSource } from '../../../rslint/src/config/config-source.js';
 import os from 'node:os';
 import path from 'node:path';
 import { finished } from 'node:stream/promises';
@@ -371,6 +372,118 @@ export default [{ plugins: { r4: p } }];
         // ran on the happy path; this also covers an early throw before it.
         await pool.shutdown();
         await cleanupTempDir(fxDir);
+      }
+    });
+
+    test('multi-config expansion workers lazily load only dispatched configs while keeping warmup eager and fingerprint checks intact', async () => {
+      const root = await mkdtemp(path.join(os.tmpdir(), 'rslint-lazy-expand-'));
+      const dirA = path.join(root, 'pkgA');
+      const dirB = path.join(root, 'pkgB');
+      const logA = path.join(root, 'loads-a.txt');
+      const logB = path.join(root, 'loads-b.txt');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(dirA);
+      mkdirSync(dirB);
+      const cfgA = path.join(dirA, 'rslint.config.mjs');
+      const cfgB = path.join(dirB, 'rslint.config.mjs');
+
+      await writeFile(
+        cfgA,
+        `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(logA)}, '1\\n');
+export default [{
+  plugins: {
+    pa: {
+      rules: {
+        flag: {
+          create(ctx) {
+            return {
+              Program(node) {
+                ctx.report({ node, message: 'from-A' });
+              },
+            };
+          },
+        },
+      },
+    },
+  },
+}];
+`,
+        'utf8',
+      );
+      await writeFile(
+        cfgB,
+        `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(logB)}, '1\\n');
+export default [{
+  plugins: {
+    pb: {
+      rules: {
+        flag: {
+          create(ctx) {
+            return {
+              Program(node) {
+                ctx.report({ node, message: 'from-B' });
+              },
+            };
+          },
+        },
+      },
+    },
+  },
+}];
+`,
+        'utf8',
+      );
+      const fpA = fingerprintConfigSource(await readFile(cfgA));
+      const fpB = fingerprintConfigSource(await readFile(cfgB));
+
+      const pool = new WorkerPool({
+        configs: [
+          { configPath: cfgA, configDirectory: dirA, sourceFingerprint: fpA },
+          { configPath: cfgB, configDirectory: dirB, sourceFingerprint: fpB },
+        ],
+        workerCount: 3,
+        warmupWorkerCount: 1,
+      });
+      try {
+        await pool.init();
+        // Warmup worker #0 eagerly loaded BOTH configs.
+        const initLoadsA = (await readFile(logA, 'utf8'))
+          .trim()
+          .split('\n').length;
+        const initLoadsB = (await readFile(logB, 'utf8'))
+          .trim()
+          .split('\n').length;
+        expect(initLoadsA).toBe(1);
+        expect(initLoadsB).toBe(1);
+
+        // Dispatch enough cfgA tasks to spawn expansion workers #1 and #2.
+        const frame = projectFrame('a.ts', 'const a = 1;');
+        const results = await pool.lintBatch(
+          Array.from({ length: 12 }, (_, i) => ({
+            filePath: `a${i}.ts`,
+            frame,
+            rules: { 'pa/flag': { options: [] } },
+            collectFixes: false,
+            suggestionsMode: 'off' as const,
+            configKey: dirA,
+          })),
+        );
+        await Promise.all([...(pool as any).startingWorkers]);
+        expect((pool as any).workers).toHaveLength(3);
+        for (const r of results) {
+          expect(r.parseError).toBeUndefined();
+          expect(r.diagnostics[0]?.message).toBe('from-A');
+        }
+        // Expansion workers must NEVER have imported unused cfgB!
+        const afterLoadsB = (await readFile(logB, 'utf8'))
+          .trim()
+          .split('\n').length;
+        expect(afterLoadsB).toBe(1);
+      } finally {
+        await pool.shutdown();
+        await cleanupTempDir(root);
       }
     });
   },

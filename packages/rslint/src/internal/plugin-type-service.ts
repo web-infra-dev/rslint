@@ -7,7 +7,15 @@ import type {
 export interface NativeTypeServiceResponse {
   status?: 'closed' | 'cancelled';
   descriptor?: TypeServiceHostResponse['descriptor'];
-  projection?: TypeServiceProjectionData & { treeAttachment: number };
+  projection?:
+    | (TypeServiceProjectionData & {
+        treeAttachment: number;
+        originsAttachment?: undefined;
+      })
+    | {
+        treeAttachment: number;
+        originsAttachment: number;
+      };
   packets?: readonly string[];
   packetAttachments?: number[];
   source?: {
@@ -49,11 +57,21 @@ export function resolveTypeServiceReply(
   const { projection } = data;
   let resolvedProjection: TypeServiceHostResponse['projection'];
   if (projection) {
-    const { treeAttachment, ...originTables } = projection;
-    resolvedProjection = {
-      ...originTables,
-      tree: readBinaryAttachment(attachments, treeAttachment),
-    };
+    if (projection.originsAttachment !== undefined) {
+      resolvedProjection = {
+        tree: readBinaryAttachment(attachments, projection.treeAttachment),
+        originsBinary: readBinaryAttachment(
+          attachments,
+          projection.originsAttachment,
+        ),
+      };
+    } else {
+      const { treeAttachment, ...originTables } = projection;
+      resolvedProjection = {
+        ...originTables,
+        tree: readBinaryAttachment(attachments, treeAttachment),
+      };
+    }
   }
   let packets: TypeServiceHostResponse['packets'];
   if (data.packetAttachments !== undefined) {

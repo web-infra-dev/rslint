@@ -26,12 +26,16 @@ import {
 } from 'node:worker_threads';
 import { resolveTypeServiceReply } from '../src/internal/plugin-type-service.js';
 import {
+  SharedByteBudget,
   TypeServiceClient,
   typeQueryKey,
 } from '../src/languages/js/type-service.js';
 import { recordQueryKey } from '../src/languages/js/type-service-protocol.js';
 import { TypePacketReader } from '../src/languages/js/type-service-codec.js';
-import { FileSyntaxViews } from '../src/languages/js/type-service-syntax.js';
+import {
+  FileSyntaxViews,
+  GenerationSyntaxViews,
+} from '../src/languages/js/type-service-syntax.js';
 import type { DecodedFrame } from '../src/languages/js/frame.js';
 import type { ESTreeNode } from '../src/languages/js/types.js';
 import type { TypeServiceProjection } from '../src/languages/js/type-service-protocol.js';
@@ -2558,5 +2562,338 @@ describe('HostTypeBridge buffer transfer', () => {
     expect(ownKeysCalls).toBe(0);
     expect(owned.tsNodeToESTreeNodeMap.get(fakeTsNode)).toBe(fakeEstreeNode);
     owned.close();
+  });
+
+  test('binary RTO1 origins attachment resolves, transfers zero-copy, decodes dense/sparse/aliases, and populates lazy Map forward views', async () => {
+    function buildRto1(opts: {
+      denseReverse: boolean;
+      origins: number[];
+      reverseEntries: Array<[number, number]>;
+      firstTokens?: Array<[number, number]>;
+      aliases?: Array<[number, number, number, number, number]>;
+      seqMembers?: Array<[number, number[]]>;
+      chainAliases?: Array<[number, number, number, number, number]>;
+    }): Uint8Array {
+      const firstTokens = opts.firstTokens ?? [];
+      const aliases = opts.aliases ?? [];
+      const seqMembers = opts.seqMembers ?? [];
+      const chainAliases = opts.chainAliases ?? [];
+      let reverseWords = opts.reverseEntries.length * 2;
+      let reverseCount = opts.reverseEntries.length;
+      if (opts.denseReverse) {
+        const maxKey = opts.reverseEntries.reduce(
+          (m, [k]) => Math.max(m, k),
+          -1,
+        );
+        reverseCount = maxKey + 1;
+        reverseWords = reverseCount;
+      }
+      const seqWords = seqMembers.reduce((s, [, m]) => s + 2 + m.length, 0);
+      const totalWords =
+        8 +
+        opts.origins.length +
+        reverseWords +
+        firstTokens.length * 2 +
+        aliases.length * 5 +
+        seqWords +
+        chainAliases.length * 5;
+      const out = new Uint8Array(totalWords * 4);
+      const dv = new DataView(out.buffer);
+      const put = (idx: number, val: number) =>
+        dv.setUint32(idx * 4, val, true);
+      put(0, 0x314f5452); // "RTO1"
+      put(1, opts.denseReverse ? 1 : 0);
+      put(2, opts.origins.length);
+      put(3, reverseCount);
+      put(4, firstTokens.length);
+      put(5, aliases.length);
+      put(6, seqMembers.length);
+      put(7, chainAliases.length);
+      let pos = 8;
+      for (const v of opts.origins) put(pos++, v);
+      if (opts.denseReverse) {
+        for (const [k, v] of opts.reverseEntries) put(pos + k, v);
+        pos += reverseWords;
+      } else {
+        for (const [k, v] of opts.reverseEntries) {
+          put(pos++, k);
+          put(pos++, v);
+        }
+      }
+      for (const [k, v] of firstTokens) {
+        put(pos++, k);
+        put(pos++, v);
+      }
+      for (const a of aliases) {
+        for (const v of a) put(pos++, v);
+      }
+      for (const [seqId, members] of seqMembers) {
+        put(pos++, seqId);
+        put(pos++, members.length);
+        for (const m of members) put(pos++, m);
+      }
+      for (const c of chainAliases) {
+        for (const v of c) put(pos++, v);
+      }
+      return out;
+    }
+
+    // 1. resolveTypeServiceReply reads originsAttachment alongside treeAttachment.
+    const treeBuf = Buffer.from([1, 2, 3, 4]);
+    const originsBuf = buildRto1({
+      denseReverse: true,
+      origins: [0, 5, 0],
+      reverseEntries: [[5, 1]],
+      firstTokens: [[2, 7]],
+      aliases: [[20, 1, 1, 0, 1]],
+      seqMembers: [[1, [1]]],
+      chainAliases: [[30, 31, 1, 0, 1]],
+    });
+    const resolved = resolveTypeServiceReply({
+      kind: 'response',
+      id: 1,
+      data: {
+        projection: { treeAttachment: 0, originsAttachment: 1 },
+      },
+      attachments: [treeBuf, originsBuf],
+    });
+    expect(resolved.projection?.tree).toEqual(treeBuf);
+    expect(resolved.projection?.originsBinary).toEqual(Buffer.from(originsBuf));
+
+    // 2. PluginTypeServices transfers BOTH tree and originsBinary over MessagePort.
+    const host = new PluginTypeServices();
+    const replyTree = new Uint8Array([9, 8, 7]);
+    const replyOrigins = new Uint8Array(originsBuf);
+    const workerReply = await host.query(
+      { session: 'bin-1', generation: 1, open: true, projection: '/a.ts' },
+      new AbortController().signal,
+      async (req) => {
+        if (req.open) {
+          return {
+            descriptor: {
+              generation: 1,
+              currentDirectory: '/',
+              compilerOptions: {},
+              languageVersion: ts.ScriptTarget.LatestStandard,
+              sources: [],
+            },
+          };
+        }
+        return {
+          projection: { tree: replyTree, originsBinary: replyOrigins },
+        };
+      },
+      true,
+    );
+    expect(workerReply.projection?.tree).toBe(replyTree);
+    expect(workerReply.projection?.originsBinary).toBe(replyOrigins);
+    host.close();
+
+    // 3. FileSyntaxViews decodes dense & sparse RTO1, lazily populates Map forward,
+    //    and clears it on close().
+    const tsNode5 = {};
+    const tsToken7 = {};
+    const tsNode20 = {};
+    const tsNode30 = {};
+    const tsNode31 = {};
+    const n1: ESTreeNode = {
+      type: 'Identifier',
+      range: [0, 1],
+      loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 1 } },
+      start: 0,
+      end: 1,
+    };
+    const n2: ESTreeNode = {
+      type: 'Identifier',
+      range: [1, 2],
+      loc: { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } },
+      start: 1,
+      end: 2,
+    };
+    const fakeRegistry = {
+      attach: () => undefined,
+      releaseFile: () => undefined,
+      sourceView: () => undefined,
+      locationOrUndefined: (n: object) => {
+        if (n === tsNode5) return { file: '/a.ts', index: 5 };
+        if (n === tsNode20) return { file: '/a.ts', index: 20 };
+        if (n === tsNode30) return { file: '/a.ts', index: 30 };
+        return undefined;
+      },
+      nodeRef: ({ index }: { file: string; index: number }) =>
+        index === 5 ? tsNode5 : index === 31 ? tsNode31 : undefined,
+      firstToken: ({ index }: { file: string; index: number }) =>
+        index === 7 ? tsToken7 : undefined,
+    };
+    const frame = {
+      text: 'xy',
+      hasBOM: false,
+      ast: n1,
+      nodes: [undefined, n1, n2],
+      lineStarts: [0],
+      comments: [],
+      tokenTypes: new Uint8Array(0),
+      tokenStarts: new Uint32Array(0),
+      tokenEnds: new Uint32Array(0),
+    } as unknown as DecodedFrame;
+    const binding = { generation: 1, sourceFileName: '/a.ts' };
+
+    const view = new FileSyntaxViews(
+      fakeRegistry as never,
+      binding,
+      () => undefined,
+      { attached: false },
+      true,
+    );
+    const ownedBinary = new Uint8Array(originsBuf);
+    view.attach(
+      frame,
+      {
+        sourceFileName: '/a.ts',
+        binding,
+        tree: new Uint8Array(0),
+        originsBinary: ownedBinary,
+      },
+      '/a.ts',
+    );
+    const internal = view as unknown as {
+      forward?: Map<ESTreeNode, number>;
+      reverseDense?: Uint32Array;
+    };
+    // Forward Map is not eagerly constructed until esTreeNodeToTSNodeMap is used.
+    expect(internal.forward).toBeUndefined();
+    // Dense reverse shares the owned binary buffer zero-copy.
+    expect(internal.reverseDense?.buffer).toBe(ownedBinary.buffer);
+
+    expect(view.tsNodeToESTreeNodeMap.has(tsNode5)).toBe(true);
+    expect(view.tsNodeToESTreeNodeMap.get(tsNode5)).toBe(n1);
+    const seqAlias = view.tsNodeToESTreeNodeMap.get(tsNode20);
+    expect(seqAlias?.type).toBe('SequenceExpression');
+    const chainAlias = view.tsNodeToESTreeNodeMap.get(tsNode30);
+    expect(chainAlias?.type).toBe('ChainExpression');
+    expect(internal.forward).toBeUndefined();
+
+    // Accessing esTreeNodeToTSNodeMap lazily builds a Map (not WeakMap) including
+    // direct origins, firstTokens, and previously materialized aliases.
+    expect(view.esTreeNodeToTSNodeMap.get(n1)).toBe(tsNode5);
+    expect(internal.forward).toBeInstanceOf(Map);
+    expect(view.esTreeNodeToTSNodeMap.get(n2)).toBe(tsToken7);
+    expect(view.esTreeNodeToTSNodeMap.get(chainAlias!)).toBe(tsNode31);
+    view.close();
+    expect(internal.forward).toBeUndefined();
+
+    // Sparse reverse mode + invalid binary rejection.
+    const sparseBinary = buildRto1({
+      denseReverse: false,
+      origins: [0, 5, 0],
+      reverseEntries: [
+        [5, 1],
+        [999999, 0],
+      ],
+    });
+    const sparseView = new FileSyntaxViews(
+      fakeRegistry as never,
+      binding,
+      () => undefined,
+      { attached: false },
+      false,
+    );
+    sparseView.attach(
+      frame,
+      {
+        sourceFileName: '/a.ts',
+        binding,
+        tree: new Uint8Array(0),
+        originsBinary: sparseBinary,
+      },
+      '/a.ts',
+    );
+    expect(sparseView.tsNodeToESTreeNodeMap.get(tsNode5)).toBe(n1);
+    sparseView.close();
+
+    const badView = new FileSyntaxViews(
+      fakeRegistry as never,
+      binding,
+      () => undefined,
+    );
+    expect(() =>
+      badView.attach(
+        frame,
+        {
+          sourceFileName: '/a.ts',
+          binding,
+          tree: new Uint8Array(0),
+          originsBinary: new Uint8Array([1, 2, 3, 4]),
+        },
+        '/a.ts',
+      ),
+    ).toThrow(/stale or incompatible projection origins/);
+  });
+
+  test('SharedByteBudget evicts LRU sibling sessions before self and releases bytes on close', () => {
+    const budget = new SharedByteBudget(100);
+    const evicted: string[] = [];
+    let aBytes = 60;
+    let bBytes = 30;
+    const pA = {
+      evictOldest() {
+        if (aBytes === 0) return 0;
+        const freed = Math.min(30, aBytes);
+        aBytes -= freed;
+        budget.release(freed);
+        evicted.push(`A:${freed}`);
+        return freed;
+      },
+    };
+    const pB = {
+      evictOldest() {
+        if (bBytes === 0) return 0;
+        const freed = Math.min(30, bBytes);
+        bBytes -= freed;
+        budget.release(freed);
+        evicted.push(`B:${freed}`);
+        return freed;
+      },
+    };
+
+    expect(budget.reserve(pA, 60)).toBe(true);
+    budget.add(pA, 60);
+    expect(budget.reserve(pB, 30)).toBe(true);
+    budget.add(pB, 30);
+    expect(budget.bytes).toBe(90);
+
+    // Reserving 35 more for B must evict LRU sibling A before B.
+    expect(budget.reserve(pB, 35)).toBe(true);
+    budget.add(pB, 35);
+    bBytes += 35;
+    expect(evicted).toEqual(['A:30']);
+    expect(budget.bytes).toBe(95);
+
+    budget.unregister(pA, aBytes);
+    budget.unregister(pB, bBytes);
+    expect(budget.bytes).toBe(0);
+
+    // Verify GenerationSyntaxViews constructor accepts ownedReplies & sharedSyntaxBudget
+    // and unregisters cleanly on close.
+    const syntax = new GenerationSyntaxViews(
+      TYPESCRIPT_COMPILER_DATA,
+      {
+        generation: 1,
+        currentDirectory: '/',
+        compilerOptions: {},
+        languageVersion: ts.ScriptTarget.LatestStandard,
+        sources: [],
+      },
+      undefined,
+      () => [],
+      () => undefined,
+      4 << 20,
+      1 << 20,
+      () => undefined,
+      true,
+      budget,
+    );
+    syntax.close();
+    expect(budget.bytes).toBe(0);
   });
 });

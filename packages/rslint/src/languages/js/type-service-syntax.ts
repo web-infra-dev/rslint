@@ -10,7 +10,11 @@ import {
 } from '@rslint/api';
 import type ts from 'typescript';
 import type { TypeServiceCompilerData } from './type-service-compiler-data.js';
-import { WeakObjectCache } from './type-service-cache.js';
+import {
+  WeakObjectCache,
+  type ByteBudgetParticipant,
+  type SharedByteBudget,
+} from './type-service-cache.js';
 import {
   type FileBinding,
   type GeneratedSyntax,
@@ -36,6 +40,192 @@ type SyntaxRef = NodeRef | SyntheticRef;
 
 function getProp(target: object, key: PropertyKey): unknown {
   return Reflect.get(target, key);
+}
+
+const BINARY_ORIGINS_MAGIC = 0x314f5452; // "RTO1"
+const BINARY_ORIGINS_FLAG_DENSE_REVERSE = 1 << 0;
+const BINARY_ORIGINS_HEADER_WORDS = 8;
+const HOST_IS_LITTLE_ENDIAN =
+  new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+function isOwnedStandaloneArrayBuffer(
+  bytes: Readonly<Uint8Array>,
+): bytes is Uint8Array<ArrayBuffer> {
+  return (
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer &&
+    !('resizable' in bytes.buffer && bytes.buffer.resizable === true)
+  );
+}
+
+function ownSyntaxBytes(
+  bytes: Readonly<Uint8Array>,
+  ownedReplies: boolean,
+): Uint8Array {
+  if (ownedReplies && isOwnedStandaloneArrayBuffer(bytes)) {
+    return new Uint8Array(bytes.buffer);
+  }
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
+}
+
+interface DecodedBinaryOrigins {
+  readonly origins: Uint32Array;
+  readonly reverseDense?: Uint32Array;
+  readonly reverseMap?: Map<number, number>;
+  readonly firstTokens?: Uint32Array;
+  readonly aliases: readonly SequenceAlias[];
+  readonly sequenceMembers: ReadonlyMap<number, readonly number[]>;
+  readonly chainAliases: readonly ChainAlias[];
+}
+
+function decodeBinaryOrigins(
+  raw: Readonly<Uint8Array>,
+  ownedProjection: boolean,
+): DecodedBinaryOrigins {
+  if (
+    raw.byteLength < BINARY_ORIGINS_HEADER_WORDS * 4 ||
+    (raw.byteLength & 3) !== 0
+  ) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const totalWords = raw.byteLength >>> 2;
+  let words: Uint32Array;
+  if (
+    HOST_IS_LITTLE_ENDIAN &&
+    ownedProjection &&
+    isOwnedStandaloneArrayBuffer(raw)
+  ) {
+    words = new Uint32Array(raw.buffer, 0, totalWords);
+  } else if (HOST_IS_LITTLE_ENDIAN) {
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(raw);
+    words = new Uint32Array(copy.buffer, 0, totalWords);
+  } else {
+    const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    words = new Uint32Array(totalWords);
+    for (let i = 0; i < totalWords; i++) {
+      words[i] = dv.getUint32(i * 4, true);
+    }
+  }
+
+  if (words[0] !== BINARY_ORIGINS_MAGIC) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const flags = words[1];
+  if ((flags & ~BINARY_ORIGINS_FLAG_DENSE_REVERSE) !== 0) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const denseReverse = (flags & BINARY_ORIGINS_FLAG_DENSE_REVERSE) !== 0;
+  const originsLen = words[2];
+  const reverseCount = words[3];
+  const firstTokensCount = words[4];
+  const aliasesCount = words[5];
+  const seqMembersGroups = words[6];
+  const chainAliasesCount = words[7];
+
+  let pos = BINARY_ORIGINS_HEADER_WORDS;
+  if (pos + originsLen > totalWords) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const origins = words.subarray(pos, pos + originsLen);
+  pos += originsLen;
+
+  let reverseDense: Uint32Array | undefined;
+  let reverseMap: Map<number, number> | undefined;
+  if (denseReverse) {
+    if (pos + reverseCount > totalWords) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    reverseDense = words.subarray(pos, pos + reverseCount);
+    pos += reverseCount;
+  } else {
+    const reverseWords = reverseCount * 2;
+    if (pos + reverseWords > totalWords) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    reverseMap = new Map<number, number>();
+    for (let i = 0; i < reverseCount; i++) {
+      reverseMap.set(words[pos], words[pos + 1]);
+      pos += 2;
+    }
+  }
+
+  const firstTokenWords = firstTokensCount * 2;
+  if (pos + firstTokenWords > totalWords) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const firstTokens =
+    firstTokensCount > 0
+      ? words.subarray(pos, pos + firstTokenWords)
+      : undefined;
+  pos += firstTokenWords;
+
+  const aliasWords = aliasesCount * 5;
+  if (pos + aliasWords > totalWords) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const aliases: SequenceAlias[] = [];
+  for (let i = 0; i < aliasesCount; i++) {
+    aliases.push({
+      index: words[pos],
+      sequence: words[pos + 1],
+      count: words[pos + 2],
+      start: words[pos + 3],
+      end: words[pos + 4],
+    });
+    pos += 5;
+  }
+
+  const sequenceMembers = new Map<number, readonly number[]>();
+  for (let g = 0; g < seqMembersGroups; g++) {
+    if (pos + 2 > totalWords) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    const seqId = words[pos];
+    const count = words[pos + 1];
+    pos += 2;
+    if (pos + count > totalWords) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    const members = new Array<number>(count);
+    for (let j = 0; j < count; j++) {
+      members[j] = words[pos + j];
+    }
+    pos += count;
+    sequenceMembers.set(seqId, members);
+  }
+
+  const chainWords = chainAliasesCount * 5;
+  if (pos + chainWords > totalWords) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  const chainAliases: ChainAlias[] = [];
+  for (let i = 0; i < chainAliasesCount; i++) {
+    chainAliases.push({
+      index: words[pos],
+      origin: words[pos + 1],
+      expression: words[pos + 2],
+      start: words[pos + 3],
+      end: words[pos + 4],
+    });
+    pos += 5;
+  }
+
+  if (pos !== totalWords) {
+    throw new Error('stale or incompatible projection origins');
+  }
+  return {
+    origins,
+    reverseDense,
+    reverseMap,
+    firstTokens,
+    aliases,
+    sequenceMembers,
+    chainAliases,
+  };
 }
 
 function isObject(value: unknown): value is object {
@@ -862,6 +1052,9 @@ export class GenerationSyntaxViews {
   private packageNameMap: Map<string, string> | undefined;
   private sourceBytes = 0;
   private summaryBytes = 0;
+  private readonly syntaxBudgetParticipant: ByteBudgetParticipant = {
+    evictOldest: () => this.evictOldestSource(),
+  };
 
   constructor(
     private readonly typescript: Pick<
@@ -881,6 +1074,8 @@ export class GenerationSyntaxViews {
     private readonly readDeclarationSymbol: (
       node: NodeRef,
     ) => object | undefined,
+    private readonly ownedReplies = false,
+    private readonly sharedSyntaxBudget?: SharedByteBudget,
   ) {
     for (const [index, source] of descriptor.sources.entries()) {
       this.sourceOrdinals.set(source.fileName, index + 1);
@@ -1103,26 +1298,46 @@ export class GenerationSyntaxViews {
     if (entry) {
       this.sources.delete(file);
       this.sources.set(file, entry);
+      this.sharedSyntaxBudget?.touch(this.syntaxBudgetParticipant);
       return entry.source;
     }
     const oversized = this.oversizedSource;
     return oversized?.key === file ? oversized.source.deref() : undefined;
   }
 
+  private evictOldestSource(): number {
+    const oldest = this.sources.entries().next().value;
+    if (!oldest) return 0;
+    this.sources.delete(oldest[0]);
+    const freed = oldest[1].bytes;
+    this.sourceBytes -= freed;
+    this.sharedSyntaxBudget?.release(freed);
+    return freed;
+  }
+
   private retain(source: RemoteSourceFile, bytes: number): void {
     const key = source.fileName;
-    if (bytes > this.maxSourceBytes) {
+    if (
+      bytes > this.maxSourceBytes ||
+      (this.sharedSyntaxBudget !== undefined &&
+        bytes > this.sharedSyntaxBudget.maxBytes)
+    ) {
       this.oversizedSource = { key, source: new WeakRef(source) };
       return;
     }
     while (this.sourceBytes + bytes > this.maxSourceBytes) {
-      const oldest = this.sources.entries().next().value;
-      if (!oldest) break;
-      this.sources.delete(oldest[0]);
-      this.sourceBytes -= oldest[1].bytes;
+      if (this.evictOldestSource() === 0) break;
+    }
+    if (
+      this.sharedSyntaxBudget !== undefined &&
+      !this.sharedSyntaxBudget.reserve(this.syntaxBudgetParticipant, bytes)
+    ) {
+      this.oversizedSource = { key, source: new WeakRef(source) };
+      return;
     }
     this.sources.set(key, { source, bytes });
     this.sourceBytes += bytes;
+    this.sharedSyntaxBudget?.add(this.syntaxBudgetParticipant, bytes);
   }
 
   attach(
@@ -1164,7 +1379,7 @@ export class GenerationSyntaxViews {
         return previous;
       }
     }
-    const ownedTree = new Uint8Array(tree);
+    const ownedTree = ownSyntaxBytes(tree, this.ownedReplies);
     const source = new RemoteSourceFile(ownedTree, sharedWtf8Decoder);
     if (
       expected &&
@@ -1172,15 +1387,18 @@ export class GenerationSyntaxViews {
     ) {
       throw new Error('type service projection belongs to a different source');
     }
-    const previous = expected ? undefined : this.cachedSource(source.fileName);
-    if (!previous) this.retain(source, ownedTree.byteLength);
-    const shared = previous ?? source;
     if (expected) {
+      // Linted target files stay only in activeSources (released immediately on
+      // releaseFile/close) so the cross-file `sources` LRU is never polluted by
+      // one-shot lint targets.
       const active = this.activeSources.get(expected.file);
       if (active) active.users++;
-      else this.activeSources.set(expected.file, { source: shared, users: 1 });
+      else this.activeSources.set(expected.file, { source, users: 1 });
+      return source;
     }
-    return shared;
+    const previous = this.cachedSource(source.fileName);
+    if (!previous) this.retain(source, ownedTree.byteLength);
+    return previous ?? source;
   }
 
   releaseFile(file: string): void {
@@ -1929,6 +2147,10 @@ export class GenerationSyntaxViews {
     this.children = new WeakMap();
     this.activeSources.clear();
     this.oversizedSource = undefined;
+    this.sharedSyntaxBudget?.unregister(
+      this.syntaxBudgetParticipant,
+      this.sourceBytes,
+    );
     this.sources.clear();
     this.diagnosticMetadata.clear();
     this.summaries.clear();
@@ -1941,13 +2163,21 @@ export class GenerationSyntaxViews {
 /** Per-file ESTree mappings share the generation's canonical native objects. */
 export class FileSyntaxViews {
   private closed = false;
-  private forward = new WeakMap<
-    ESTreeNode,
-    number | { readonly firstTokenOf: number }
-  >();
-  private reverse?: Readonly<Record<string, number>>;
+  // Positive values are direct TS node indices; negative values encode
+  // `-(firstTokenOf + 1)` to avoid per-node wrapper objects. Populated lazily
+  // on first `esTreeNodeToTSNodeMap` access and cleared in `close()`.
+  private forward?: Map<ESTreeNode, number>;
+  private pendingOrigins?: readonly number[] | Uint32Array;
+  private pendingFirstTokensPacked?: Uint32Array;
+  private pendingFirstTokensEntries?: readonly (readonly [number, number])[];
+  private reverseDense?: Uint32Array;
+  private reverseMap?: Map<number, number>;
+  private reverseRecord?: Readonly<Record<string, number>>;
   private readonly aliases = new Map<number, SequenceAlias | ChainAlias>();
-  private readonly materializedAliases = new Map<number, ESTreeNode>();
+  private readonly materializedAliases = new Map<
+    number,
+    { readonly alias: ESTreeNode; readonly origin: number }
+  >();
   private nodes: DecodedFrame['nodes'] | undefined;
   private lineStarts: number[] = [];
   private readonly sequenceMembers = new Map<number, readonly ESTreeNode[]>();
@@ -1965,11 +2195,82 @@ export class FileSyntaxViews {
     if (this.closed) throw new Error('file type services are closed');
   }
 
+  private ensureForward(): Map<ESTreeNode, number> {
+    if (this.forward !== undefined) return this.forward;
+    const map = new Map<ESTreeNode, number>();
+    const nodes = this.nodes;
+    const origins = this.pendingOrigins;
+    if (nodes && origins) {
+      for (let id = 1; id < nodes.length; id++) {
+        const index = origins[id];
+        const node = nodes[id];
+        if (index && node) map.set(node, index);
+      }
+    }
+    const packed = this.pendingFirstTokensPacked;
+    if (nodes && packed) {
+      for (let i = 0; i < packed.length; i += 2) {
+        const node = nodes[packed[i]];
+        if (node) map.set(node, -(packed[i + 1] + 1));
+      }
+    }
+    const entries = this.pendingFirstTokensEntries;
+    if (nodes && entries) {
+      for (const [id, firstTokenOf] of entries) {
+        const node = nodes[id];
+        if (node) map.set(node, -(firstTokenOf + 1));
+      }
+    }
+    for (const { alias, origin } of this.materializedAliases.values()) {
+      if (origin) map.set(alias, origin);
+    }
+    this.pendingOrigins = undefined;
+    this.pendingFirstTokensPacked = undefined;
+    this.pendingFirstTokensEntries = undefined;
+    this.forward = map;
+    return map;
+  }
+
+  private lookupReverse(index: number): number | undefined {
+    if (this.reverseDense !== undefined) {
+      const id =
+        index >= 0 && index < this.reverseDense.length
+          ? this.reverseDense[index]
+          : 0;
+      return id !== 0 ? id : undefined;
+    }
+    if (this.reverseMap !== undefined) {
+      return this.reverseMap.get(index);
+    }
+    return this.reverseRecord?.[index];
+  }
+
+  private hasReverse(index: number): boolean {
+    if (this.reverseDense !== undefined) {
+      return (
+        index >= 0 &&
+        index < this.reverseDense.length &&
+        this.reverseDense[index] !== 0
+      );
+    }
+    if (this.reverseMap !== undefined) {
+      return this.reverseMap.has(index);
+    }
+    return this.reverseRecord?.[index] !== undefined;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.forward = new WeakMap();
-    this.reverse = undefined;
+    this.forward?.clear();
+    this.forward = undefined;
+    this.pendingOrigins = undefined;
+    this.pendingFirstTokensPacked = undefined;
+    this.pendingFirstTokensEntries = undefined;
+    this.reverseDense = undefined;
+    this.reverseMap?.clear();
+    this.reverseMap = undefined;
+    this.reverseRecord = undefined;
     this.aliases.clear();
     this.materializedAliases.clear();
     this.sequenceMembers.clear();
@@ -1989,10 +2290,19 @@ export class FileSyntaxViews {
     this.ensure();
     if (this.state.attached)
       throw new Error('file type services already attached');
-    if (
-      projection.binding.generation !== this.binding.generation ||
-      projection.origins.length !== frame.nodes.length
-    ) {
+    if (projection.binding.generation !== this.binding.generation) {
+      throw new Error('stale or incompatible projection origins');
+    }
+
+    const binary =
+      projection.originsBinary !== undefined
+        ? decodeBinaryOrigins(projection.originsBinary, this.ownedProjection)
+        : undefined;
+    const origins = binary ? binary.origins : projection.origins;
+    if (!origins || origins.length !== frame.nodes.length) {
+      throw new Error('stale or incompatible projection origins');
+    }
+    if (!binary && projection.reverse === undefined) {
       throw new Error('stale or incompatible projection origins');
     }
     if (
@@ -2011,18 +2321,51 @@ export class FileSyntaxViews {
     this.state.attached = true;
     this.nodes = frame.nodes;
     this.lineStarts = frame.lineStarts;
-    for (let id = 1; id < frame.nodes.length; id++) {
-      const index = projection.origins[id];
-      const node = frame.nodes[id];
-      if (index && node) this.forward.set(node, index);
+
+    if (binary) {
+      this.pendingOrigins = binary.origins;
+      this.pendingFirstTokensPacked = binary.firstTokens;
+      this.reverseDense = binary.reverseDense;
+      this.reverseMap = binary.reverseMap;
+      for (const alias of binary.aliases) {
+        this.aliases.set(alias.index, alias);
+        if (this.sequenceMembers.has(alias.sequence)) continue;
+        const memberIds = binary.sequenceMembers.get(alias.sequence);
+        if (memberIds) {
+          const resolved: ESTreeNode[] = [];
+          for (const id of memberIds) {
+            const item = frame.nodes[id];
+            if (item) resolved.push(item);
+          }
+          this.sequenceMembers.set(alias.sequence, resolved);
+        } else {
+          const seqNode = frame.nodes[alias.sequence];
+          const expressions = seqNode
+            ? getProp(seqNode, 'expressions')
+            : undefined;
+          if (Array.isArray(expressions)) {
+            this.sequenceMembers.set(
+              alias.sequence,
+              (expressions as readonly ESTreeNode[]).slice(),
+            );
+          }
+        }
+      }
+      for (const alias of binary.chainAliases) {
+        this.aliases.set(alias.index, alias);
+      }
+      return;
     }
-    for (const [id, firstTokenOf] of Object.entries(
-      projection.firstTokens ?? {},
-    )) {
-      const node = frame.nodes[Number(id)];
-      if (node) this.forward.set(node, { firstTokenOf });
+
+    this.pendingOrigins = this.ownedProjection ? origins : origins.slice();
+    if (projection.firstTokens) {
+      const entries: Array<readonly [number, number]> = [];
+      for (const [id, firstTokenOf] of Object.entries(projection.firstTokens)) {
+        entries.push([Number(id), firstTokenOf]);
+      }
+      if (entries.length > 0) this.pendingFirstTokensEntries = entries;
     }
-    this.reverse = this.ownedProjection
+    this.reverseRecord = this.ownedProjection
       ? projection.reverse
       : { ...projection.reverse };
     for (const alias of projection.aliases ?? []) {
@@ -2057,16 +2400,16 @@ export class FileSyntaxViews {
   readonly esTreeNodeToTSNodeMap = {
     get: (node: Readonly<ESTreeNode>): object | undefined => {
       this.ensure();
-      const origin = this.forward.get(node);
+      const origin = this.ensureForward().get(node);
       if (origin === undefined) return undefined;
       const file = this.binding.sourceFileName;
-      return typeof origin === 'number'
+      return origin > 0
         ? this.registry.nodeRef({ file, index: origin })
-        : this.registry.firstToken({ file, index: origin.firstTokenOf });
+        : this.registry.firstToken({ file, index: -origin - 1 });
     },
     has: (node: Readonly<ESTreeNode>): boolean => {
       this.ensure();
-      return this.forward.has(node);
+      return this.ensureForward().has(node);
     },
   };
 
@@ -2076,7 +2419,7 @@ export class FileSyntaxViews {
       const ref = this.registry.locationOrUndefined(node);
       if (ref?.file !== this.binding.sourceFileName) return undefined;
       const index = ref.index;
-      const id = this.reverse?.[index];
+      const id = this.lookupReverse(index);
       if (id) return this.nodes?.[id];
       const info = this.aliases.get(index);
       if (!info) return undefined;
@@ -2085,7 +2428,7 @@ export class FileSyntaxViews {
       // frame ID. Negative keys keep those IDs distinct from native indices.
       const key = chain ? -info.expression : index;
       const old = this.materializedAliases.get(key);
-      if (old) return old;
+      if (old) return old.alias;
       const position: Pick<ESTreeNode, 'range' | 'loc'> = {
         range: [info.start, info.end],
         loc: {
@@ -2112,8 +2455,8 @@ export class FileSyntaxViews {
             ),
           };
       const origin = chain ? info.origin : index;
-      this.materializedAliases.set(key, alias);
-      if (origin) this.forward.set(alias, origin);
+      this.materializedAliases.set(key, { alias, origin });
+      if (origin && this.forward !== undefined) this.forward.set(alias, origin);
       return alias;
     },
     has: (node: object): boolean => {
@@ -2121,7 +2464,7 @@ export class FileSyntaxViews {
       const ref = this.registry.locationOrUndefined(node);
       if (ref?.file !== this.binding.sourceFileName) return false;
       const index = ref.index;
-      return this.reverse?.[index] !== undefined || this.aliases.has(index);
+      return this.hasReverse(index) || this.aliases.has(index);
     },
   };
 }

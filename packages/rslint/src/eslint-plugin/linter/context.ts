@@ -102,6 +102,10 @@ export interface CreateContextOptions {
   userOptions: readonly unknown[];
   /** A native Worker plan reuses the same JSON user options across files. */
   sharedJsonOptions?: boolean;
+  /** True when `userOptions` was already verified pure plain JSON at prepare time. */
+  plainUserOptions?: boolean;
+  /** Freshly-cloned options pre-computed from a verified plain-JSON template. */
+  precomputedOptions?: unknown[];
   /** rule.meta.schema for default-filling user options. */
   schema?: RuleSchema;
   /**
@@ -220,12 +224,15 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
   const { ruleName, filePath, settings, text, collectFixes, suggestionsMode } =
     opts;
   const messages = opts.messages ?? {};
-  const finalOptions = applyOptionDefaults(
-    opts.userOptions,
-    opts.schema,
-    opts.defaultOptions,
-    opts.sharedJsonOptions,
-  );
+  const finalOptions =
+    opts.precomputedOptions ??
+    applyOptionDefaults(
+      opts.userOptions,
+      opts.schema,
+      opts.defaultOptions,
+      opts.sharedJsonOptions,
+      opts.plainUserOptions,
+    );
 
   // lintFile builds one SourceCode per file (carrying the Go-projected token/comment
   // streams) and passes the same instance to every rule's createRuleContext, so the lazy

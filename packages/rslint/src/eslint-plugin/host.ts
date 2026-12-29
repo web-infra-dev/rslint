@@ -20,6 +20,7 @@ import {
   buildPluginLintResult,
   type EslintPluginLintRequest,
   type EslintPluginLintResult,
+  type NativeEslintPluginLintRequest,
 } from './plugin/plugin-lint-protocol.js';
 import type { ConfigDescriptor } from './types.js';
 import type { ByteInput, RpcHostChannel } from '../native/types.js';
@@ -90,7 +91,7 @@ export async function createPluginLintHostWithRpc(
   return createHost('native', configs, onLog, singleThreaded, rpcChannel);
 }
 
-type NativeLintRequest = EslintPluginLintRequest & { ruleContextId?: string };
+type NativeLintRequest = NativeEslintPluginLintRequest;
 
 async function createHost(
   source: 'public' | 'native',

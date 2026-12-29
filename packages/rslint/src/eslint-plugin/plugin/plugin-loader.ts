@@ -216,6 +216,39 @@ export async function loadPluginsFromConfigFile(
 }
 
 /**
+ * Verify Node version and `sourceFingerprint`s for every config without
+ * importing any module. Used by lazy expansion workers so modified configs
+ * fail fast at startup before the worker is adopted into the pool.
+ */
+export async function verifyConfigFingerprints(
+  configs: readonly ConfigDescriptor[],
+): Promise<void> {
+  ensureNodeVersion();
+  await Promise.all(
+    configs.map(async (cfg) => {
+      if (cfg.sourceFingerprint === undefined) return;
+      let source: Buffer;
+      try {
+        source = await readFile(cfg.configPath);
+      } catch (err) {
+        throw new PluginLoaderError(
+          cfg.configPath,
+          `failed to read config file ${cfg.configPath}: ${
+            (err as Error)?.message ?? String(err)
+          }`,
+        );
+      }
+      if (fingerprintConfigSource(source) !== cfg.sourceFingerprint) {
+        throw new PluginLoaderError(
+          cfg.configPath,
+          `plugin config changed since activation: ${cfg.configPath}`,
+        );
+      }
+    }),
+  );
+}
+
+/**
  * Import every config in `configs` and return a map keyed by each
  * config's directory. This is the worker-side entry point for the new
  * config-loads-in-worker flow: each worker calls this once at init,

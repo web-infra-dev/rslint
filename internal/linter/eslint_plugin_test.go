@@ -3220,3 +3220,286 @@ func TestDetachPluginInputMemoizesSharedRuleOptions(t *testing.T) {
 		t.Fatalf("detached rule options shared mutable state with original options: %#v", gotNested)
 	}
 }
+
+func decodeBinaryOriginsForTest(t *testing.T, raw []byte) (estree.OriginTables, bool) {
+	t.Helper()
+	if len(raw) < binaryOriginsHeaderWords*4 || len(raw)%4 != 0 {
+		t.Fatalf("invalid binary origins byte length %d", len(raw))
+	}
+	word := func(idx int) uint32 {
+		return binary.LittleEndian.Uint32(raw[idx*4:])
+	}
+	if magic := word(0); magic != binaryOriginsMagic {
+		t.Fatalf("magic = 0x%x, want 0x%x", magic, binaryOriginsMagic)
+	}
+	flags := word(1)
+	dense := (flags & binaryOriginsFlagDenseRev) != 0
+	originsLen := int(word(2))
+	reverseCount := int(word(3))
+	firstTokensCount := int(word(4))
+	aliasesCount := int(word(5))
+	seqGroups := int(word(6))
+	chainCount := int(word(7))
+
+	pos := binaryOriginsHeaderWords
+	var out estree.OriginTables
+	if originsLen > 0 {
+		out.Origins = make([]uint32, originsLen)
+		for i := range originsLen {
+			out.Origins[i] = word(pos)
+			pos++
+		}
+	}
+	out.Reverse = make(map[uint32]uint32)
+	if dense {
+		for k := range reverseCount {
+			if v := word(pos); v != 0 {
+				out.Reverse[uint32(k)] = v
+			}
+			pos++
+		}
+	} else {
+		for range reverseCount {
+			k, v := word(pos), word(pos+1)
+			out.Reverse[k] = v
+			pos += 2
+		}
+	}
+	if firstTokensCount > 0 {
+		out.FirstTokens = make(map[uint32]uint32, firstTokensCount)
+		for range firstTokensCount {
+			out.FirstTokens[word(pos)] = word(pos + 1)
+			pos += 2
+		}
+	}
+	if aliasesCount > 0 {
+		out.Aliases = make([]estree.SequenceAlias, aliasesCount)
+		for i := range aliasesCount {
+			out.Aliases[i] = estree.SequenceAlias{
+				Index:    word(pos),
+				Sequence: word(pos + 1),
+				Count:    word(pos + 2),
+				Start:    word(pos + 3),
+				End:      word(pos + 4),
+			}
+			pos += 5
+		}
+	}
+	if seqGroups > 0 {
+		out.SequenceMembers = make(map[uint32][]uint32, seqGroups)
+		for range seqGroups {
+			seqID := word(pos)
+			memberCount := int(word(pos + 1))
+			pos += 2
+			members := make([]uint32, memberCount)
+			for j := range memberCount {
+				members[j] = word(pos)
+				pos++
+			}
+			out.SequenceMembers[seqID] = members
+		}
+	}
+	if chainCount > 0 {
+		out.ChainAliases = make([]estree.ChainAlias, chainCount)
+		for i := range chainCount {
+			out.ChainAliases[i] = estree.ChainAlias{
+				Index:      word(pos),
+				Origin:     word(pos + 1),
+				Expression: word(pos + 2),
+				Start:      word(pos + 3),
+				End:        word(pos + 4),
+			}
+			pos += 5
+		}
+	}
+	if pos*4 != len(raw) {
+		t.Fatalf("consumed %d bytes, total %d", pos*4, len(raw))
+	}
+	return out, dense
+}
+
+func TestOriginTablesBinaryEncoding(t *testing.T) {
+	t.Run("dense reverse and all sections round-trip", func(t *testing.T) {
+		meta := EslintPluginTypeProjectionMeta{
+			OriginTables: estree.OriginTables{
+				Origins:     []uint32{0, 1, 5, 9, 12},
+				FirstTokens: map[uint32]uint32{2: 5, 4: 12},
+				Reverse:     map[uint32]uint32{1: 1, 5: 2, 9: 3, 12: 4},
+				Aliases: []estree.SequenceAlias{
+					{Index: 20, Sequence: 3, Count: 2, Start: 10, End: 25},
+				},
+				SequenceMembers: map[uint32][]uint32{
+					3: {100, 101, 102},
+				},
+				ChainAliases: []estree.ChainAlias{
+					{Index: 30, Origin: 31, Expression: 4, Start: 5, End: 18},
+				},
+			},
+		}
+		encoded := meta.EncodeBinaryOrigins()
+		got, dense := decodeBinaryOriginsForTest(t, encoded)
+		if !dense {
+			t.Fatal("expected dense reverse encoding for compact node indices")
+		}
+		if !reflect.DeepEqual(got, meta.OriginTables) {
+			t.Fatalf("decoded = %#v, want %#v", got, meta.OriginTables)
+		}
+
+		// Public JSON EslintPluginTypeProjection remains intact for LSP.
+		projJSON, err := json.Marshal(EslintPluginTypeProjection{
+			EslintPluginTypeProjectionMeta: meta,
+			Tree:                           []byte{1, 2},
+		})
+		if err != nil {
+			t.Fatalf("marshal LSP projection: %v", err)
+		}
+		var roundTrip EslintPluginTypeProjection
+		if err := json.Unmarshal(projJSON, &roundTrip); err != nil {
+			t.Fatalf("unmarshal LSP projection: %v", err)
+		}
+		if !reflect.DeepEqual(roundTrip.OriginTables, meta.OriginTables) {
+			t.Fatalf("JSON projection round-trip mismatch: %#v", roundTrip.OriginTables)
+		}
+	})
+
+	t.Run("sparse reverse falls back to pair encoding without huge allocation", func(t *testing.T) {
+		meta := EslintPluginTypeProjectionMeta{
+			OriginTables: estree.OriginTables{
+				Origins: []uint32{0, 10},
+				Reverse: map[uint32]uint32{9_000_000: 1},
+			},
+		}
+		encoded := meta.EncodeBinaryOrigins()
+		got, dense := decodeBinaryOriginsForTest(t, encoded)
+		if dense {
+			t.Fatal("expected pair encoding for sparse reverse keys")
+		}
+		if len(encoded) != (binaryOriginsHeaderWords+2+2)*4 {
+			t.Fatalf("unexpected sparse encoded byte size: %d", len(encoded))
+		}
+		if !reflect.DeepEqual(got, meta.OriginTables) {
+			t.Fatalf("decoded = %#v, want %#v", got, meta.OriginTables)
+		}
+	})
+
+	t.Run("reverse entry with zero value uses pair encoding", func(t *testing.T) {
+		meta := EslintPluginTypeProjectionMeta{
+			OriginTables: estree.OriginTables{
+				Origins: []uint32{0, 1},
+				Reverse: map[uint32]uint32{1: 0, 2: 1},
+			},
+		}
+		encoded := meta.EncodeBinaryOrigins()
+		got, dense := decodeBinaryOriginsForTest(t, encoded)
+		if dense {
+			t.Fatal("expected pair encoding when reverse contains zero value")
+		}
+		if !reflect.DeepEqual(got, meta.OriginTables) {
+			t.Fatalf("decoded = %#v, want %#v", got, meta.OriginTables)
+		}
+	})
+
+	t.Run("empty origin tables encode cleanly", func(t *testing.T) {
+		var meta EslintPluginTypeProjectionMeta
+		encoded := meta.EncodeBinaryOrigins()
+		if len(encoded) != binaryOriginsHeaderWords*4 {
+			t.Fatalf("empty encoded len = %d, want %d", len(encoded), binaryOriginsHeaderWords*4)
+		}
+		got, dense := decodeBinaryOriginsForTest(t, encoded)
+		if !dense || len(got.Origins) != 0 || len(got.Reverse) != 0 {
+			t.Fatalf("unexpected empty decode: dense=%v %#v", dense, got)
+		}
+	})
+}
+
+func TestEslintPluginWire_DeduplicatesSharedMaps(t *testing.T) {
+	compilerProgram, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
+		"a.ts":  "export const a = 1;",
+		"b.ts":  "export const b = 2;",
+		"c.cjs": "exports.c = 3;",
+	}, `{"allowJs":true}`)
+	program := lintprogram.NewFromCompiler(compilerProgram)
+	rules := []rule.ConfiguredRule{pluginRule("external/rule", nil, rule.SeverityError)}
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{program},
+		TargetsByProgram: [][]string{{paths["a.ts"], paths["b.ts"], paths["c.cjs"]}},
+		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return rules },
+	})
+	sharedLang := map[string]any{"globals": map[string]any{"window": "readonly", "console": "readonly"}}
+	sharedSettings := map[string]any{"react": map[string]any{"version": "19"}}
+	uniqueSettings := map[string]any{"react": map[string]any{"version": "18"}}
+
+	inputs := BuildEslintPluginFileInputs(plan, func(p string) EslintPluginFileConfig {
+		settings := sharedSettings
+		if p == paths["c.cjs"] {
+			settings = uniqueSettings
+		}
+		return EslintPluginFileConfig{
+			ConfigKey:       "/repo",
+			LanguageOptions: sharedLang,
+			Settings:        settings,
+		}
+	})
+	if len(inputs) != 3 {
+		t.Fatalf("inputs len = %d, want 3", len(inputs))
+	}
+	// a.ts and b.ts share the memoized effective LanguageOptions map pointer; c.cjs gets commonjs.
+	if reflect.ValueOf(inputs[0].LanguageOptions).Pointer() != reflect.ValueOf(inputs[1].LanguageOptions).Pointer() {
+		t.Fatal("expected a.ts and b.ts to share memoized effective LanguageOptions map")
+	}
+	if inputs[2].LanguageOptions["sourceType"] != "commonjs" {
+		t.Fatalf("c.cjs sourceType = %v, want commonjs", inputs[2].LanguageOptions["sourceType"])
+	}
+
+	for i := range inputs {
+		inputs[i].Frame = []byte{byte(i + 1)}
+	}
+	req := buildEslintPluginRequest(inputs, false, SuggestionsModeOff, false)
+	// Public/LSP request before WithFrameAttachments keeps inline fields and omits tables.
+	if len(req.LanguageOptionsTable) != 0 || len(req.SettingsTable) != 0 {
+		t.Fatal("inline request unexpectedly contained deduplication tables")
+	}
+	for i, f := range req.Files {
+		if f.LanguageOptions == nil || f.LanguageOptionsIndex != nil || f.Settings == nil || f.SettingsIndex != nil {
+			t.Fatalf("inline file %d unexpectedly used table indices: %+v", i, f)
+		}
+	}
+
+	// Native attachment path deduplicates shared maps + emits stable IDs, concurrently safe.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			wire, frames := req.WithFrameAttachments()
+			if len(frames) != 3 {
+				t.Errorf("frames = %d, want 3", len(frames))
+				return
+			}
+			if len(wire.LanguageOptionsTable) != 1 || len(wire.LanguageOptionsIDs) != 1 || wire.LanguageOptionsIDs[0] == "" {
+				t.Errorf("LanguageOptionsTable=%d IDs=%v, want 1 entry with ID", len(wire.LanguageOptionsTable), wire.LanguageOptionsIDs)
+			}
+			if len(wire.SettingsTable) != 1 || len(wire.SettingsIDs) != 1 || wire.SettingsIDs[0] == "" {
+				t.Errorf("SettingsTable=%d IDs=%v, want 1 entry with ID", len(wire.SettingsTable), wire.SettingsIDs)
+			}
+			// Files 0 and 1 reference table index 0; file 2 keeps unique commonjs lang + unique settings inline.
+			for _, idx := range []int{0, 1} {
+				f := wire.Files[idx]
+				if f.LanguageOptions != nil || f.LanguageOptionsIndex == nil || *f.LanguageOptionsIndex != 0 {
+					t.Errorf("file %d languageOptions not indexed: %+v", idx, f)
+				}
+				if f.Settings != nil || f.SettingsIndex == nil || *f.SettingsIndex != 0 {
+					t.Errorf("file %d settings not indexed: %+v", idx, f)
+				}
+			}
+			f2 := wire.Files[2]
+			if f2.LanguageOptions == nil || f2.LanguageOptionsIndex != nil {
+				t.Errorf("unique file 2 languageOptions unexpectedly indexed: %+v", f2)
+			}
+			if f2.Settings == nil || f2.SettingsIndex != nil {
+				t.Errorf("unique file 2 settings unexpectedly indexed: %+v", f2)
+			}
+		}()
+	}
+	wg.Wait()
+}

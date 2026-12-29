@@ -6,7 +6,11 @@ import {
   type ResolvedEslintPluginLintRequest,
 } from '../../../src/eslint-plugin/plugin/plugin-lint-protocol.js';
 import type { LintFileResult } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
-import { resolvePluginAttachments } from '../../../src/eslint-plugin/plugin/attachments.js';
+import {
+  getInternedEnvKey,
+  resolvePluginAttachments,
+} from '../../../src/eslint-plugin/plugin/attachments.js';
+import type { NativeEslintPluginLintRequest } from '../../../src/eslint-plugin/plugin/plugin-lint-protocol.js';
 
 describe('binary plugin frame boundary', () => {
   test('resolves owned bytes and capabilities without decoding either', () => {
@@ -29,6 +33,65 @@ describe('binary plugin frame boundary', () => {
     expect(resolved.files[3].frame).toEqual(Buffer.from([0]));
     expect(resolved.files[4].frame).toEqual(Buffer.from([0, 0]));
     expect(req.files[0].frameAttachment).toBe(0);
+  });
+
+  test('resolves deduplicated languageOptionsTable and settingsTable indices and rejects out-of-bounds indices', () => {
+    const sharedLang = { ecmaVersion: 2024, sourceType: 'module' };
+    const sharedSettings = { react: { version: '19' } };
+    const inlineSettings = { react: { version: '18' } };
+    const req: NativeEslintPluginLintRequest = {
+      collectFixes: false,
+      languageOptionsTable: [sharedLang],
+      languageOptionsIds: ['lang-hash-1'],
+      settingsTable: [sharedSettings],
+      settingsIds: ['settings-hash-1'],
+      files: [
+        {
+          path: 'a.ts',
+          frameAttachment: 0,
+          languageOptionsIndex: 0,
+          settingsIndex: 0,
+        },
+        {
+          path: 'b.ts',
+          frameAttachment: 0,
+          languageOptionsIndex: 0,
+          settings: inlineSettings,
+        },
+      ],
+    };
+    const resolved = resolvePluginAttachments(req, [new Uint8Array([1])]);
+    expect(resolved.files[0].languageOptions).toBe(sharedLang);
+    expect(resolved.files[1].languageOptions).toBe(sharedLang);
+    expect(resolved.files[0].settings).toBe(sharedSettings);
+    expect(resolved.files[1].settings).toBe(inlineSettings);
+    expect(getInternedEnvKey(sharedLang)).toBe('l:lang-hash-1');
+    expect(getInternedEnvKey(sharedSettings)).toBe('s:settings-hash-1');
+    expect(getInternedEnvKey(inlineSettings)).toBeUndefined();
+
+    expect(() =>
+      resolvePluginAttachments(
+        {
+          collectFixes: false,
+          languageOptionsTable: [sharedLang],
+          files: [
+            { path: 'bad.ts', frameAttachment: 0, languageOptionsIndex: 1 },
+          ],
+        },
+        [new Uint8Array([1])],
+      ),
+    ).toThrow(/invalid plugin languageOptions table index/);
+
+    expect(() =>
+      resolvePluginAttachments(
+        {
+          collectFixes: false,
+          settingsTable: [sharedSettings],
+          files: [{ path: 'bad.ts', frameAttachment: 0, settingsIndex: -1 }],
+        },
+        [new Uint8Array([1])],
+      ),
+    ).toThrow(/invalid plugin settings table index/);
   });
 });
 

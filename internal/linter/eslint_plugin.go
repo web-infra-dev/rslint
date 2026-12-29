@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -43,14 +44,40 @@ type EslintPluginRuleConfig struct {
 type EslintPluginScope = scopeanalysis.PluginScope
 
 type EslintPluginLintFile struct {
-	Path            string                        `json:"path"`
-	Frame           []byte                        `json:"frame,omitempty"`
-	FrameAttachment *uint32                       `json:"frameAttachment,omitempty"`
-	ConfigKey       string                        `json:"configKey"`
-	LanguageOptions map[string]any                `json:"languageOptions,omitempty"`
-	Settings        map[string]any                `json:"settings,omitempty"`
-	TypeServices    *EslintPluginFileTypeServices `json:"typeServices,omitempty"`
-	Scope           *EslintPluginScope            `json:"scope,omitzero"`
+	Path                 string                        `json:"path"`
+	Frame                []byte                        `json:"frame,omitempty"`
+	FrameAttachment      *uint32                       `json:"frameAttachment,omitempty"`
+	ConfigKey            string                        `json:"configKey"`
+	LanguageOptions      map[string]any                `json:"languageOptions,omitempty"`
+	LanguageOptionsIndex *uint32                       `json:"languageOptionsIndex,omitempty"`
+	Settings             map[string]any                `json:"settings,omitempty"`
+	SettingsIndex        *uint32                       `json:"settingsIndex,omitempty"`
+	TypeServices         *EslintPluginFileTypeServices `json:"typeServices,omitempty"`
+	Scope                *EslintPluginScope            `json:"scope,omitzero"`
+
+	languageOptionsID *lazyJSONMapID
+	settingsID        *lazyJSONMapID
+}
+
+type lazyJSONMapID struct {
+	value map[string]any
+	once  sync.Once
+	id    string
+}
+
+func (l *lazyJSONMapID) get() string {
+	if l == nil || len(l.value) == 0 {
+		return ""
+	}
+	l.once.Do(func() {
+		raw, err := json.Marshal(l.value)
+		if err != nil {
+			return
+		}
+		sum := sha256.Sum256(raw)
+		l.id = hex.EncodeToString(sum[:16])
+	})
+	return l.id
 }
 
 type lazyRuleContextID struct {
@@ -71,10 +98,15 @@ func (l *lazyRuleContextID) get() string {
 
 type EslintPluginLintRequest struct {
 	// The grouping key is private to the linter. Only the native attachment
-	// transport publishes its digest, leaving the editor protocol unchanged.
-	batchKey      string
-	ruleContextID *lazyRuleContextID
-	RuleContextID string `json:"ruleContextId,omitempty"`
+	// transport publishes its digest and deduplicated option tables, leaving
+	// the editor protocol unchanged.
+	batchKey             string
+	ruleContextID        *lazyRuleContextID
+	RuleContextID        string           `json:"ruleContextId,omitempty"`
+	LanguageOptionsTable []map[string]any `json:"languageOptionsTable,omitempty"`
+	LanguageOptionsIDs   []string         `json:"languageOptionsIds,omitempty"`
+	SettingsTable        []map[string]any `json:"settingsTable,omitempty"`
+	SettingsIDs          []string         `json:"settingsIds,omitempty"`
 
 	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
 	Generation          string                            `json:"generation,omitempty"`
@@ -91,8 +123,125 @@ func eslintPluginRuleContextID(batchKey string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func deduplicatePluginFileMaps(
+	files []EslintPluginLintFile,
+	getMap func(*EslintPluginLintFile) (map[string]any, *lazyJSONMapID),
+	setRef func(*EslintPluginLintFile, *uint32),
+) ([]map[string]any, []string) {
+	if len(files) == 0 {
+		return nil, nil
+	}
+	type mapEntry struct {
+		count int
+		id    *lazyJSONMapID
+		value map[string]any
+	}
+	var counts map[uintptr]*mapEntry
+	var firstPtr uintptr
+	var firstEntry mapEntry
+	hasCandidate := false
+
+	for i := range files {
+		m, lazyID := getMap(&files[i])
+		if len(m) == 0 {
+			continue
+		}
+		ptr := reflect.ValueOf(m).Pointer()
+		if ptr == 0 {
+			continue
+		}
+		if counts == nil {
+			if firstPtr == 0 {
+				firstPtr = ptr
+				firstEntry = mapEntry{count: 1, id: lazyID, value: m}
+				if lazyID != nil {
+					hasCandidate = true
+				}
+			} else if ptr == firstPtr {
+				firstEntry.count++
+				if firstEntry.id == nil && lazyID != nil {
+					firstEntry.id = lazyID
+				}
+				hasCandidate = true
+			} else {
+				counts = map[uintptr]*mapEntry{
+					firstPtr: &firstEntry,
+					ptr:      {count: 1, id: lazyID, value: m},
+				}
+				if lazyID != nil {
+					hasCandidate = true
+				}
+			}
+		} else if existing := counts[ptr]; existing != nil {
+			existing.count++
+			if existing.id == nil && lazyID != nil {
+				existing.id = lazyID
+			}
+			hasCandidate = true
+		} else {
+			counts[ptr] = &mapEntry{count: 1, id: lazyID, value: m}
+			if lazyID != nil {
+				hasCandidate = true
+			}
+		}
+	}
+	if !hasCandidate {
+		return nil, nil
+	}
+
+	var table []map[string]any
+	var ids []string
+	hasAnyID := false
+	var ptrToIndex map[uintptr]uint32
+	for i := range files {
+		m, _ := getMap(&files[i])
+		if len(m) == 0 {
+			continue
+		}
+		ptr := reflect.ValueOf(m).Pointer()
+		if ptr == 0 {
+			continue
+		}
+		var entry *mapEntry
+		if counts == nil {
+			if ptr == firstPtr {
+				entry = &firstEntry
+			}
+		} else {
+			entry = counts[ptr]
+		}
+		if entry == nil || (entry.count < 2 && entry.id == nil) {
+			continue
+		}
+		idx, ok := ptrToIndex[ptr]
+		if !ok {
+			if ptrToIndex == nil {
+				ptrToIndex = make(map[uintptr]uint32, 4)
+			}
+			idx = uint32(len(table))
+			ptrToIndex[ptr] = idx
+			table = append(table, entry.value)
+			idStr := entry.id.get()
+			if idStr != "" {
+				hasAnyID = true
+			}
+			ids = append(ids, idStr)
+		}
+		idxCopy := idx
+		setRef(&files[i], &idxCopy)
+	}
+	if len(table) == 0 {
+		return nil, nil
+	}
+	if !hasAnyID {
+		return table, nil
+	}
+	return table, ids
+}
+
 // WithFrameAttachments moves the immutable binary frames into the existing IPC
-// attachment channel. LSP serializes the same frames inline as base64 instead.
+// attachment channel and deduplicates shared per-file option/settings maps into
+// batch-level tables. LSP serializes the same frames and maps inline instead.
 // It preserves the request and does not own storage or transport lifetimes.
 func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
 	if req.ruleContextID != nil {
@@ -109,6 +258,26 @@ func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintReque
 		files[i].Frame = nil
 		files[i].FrameAttachment = &index
 	}
+	req.LanguageOptionsTable, req.LanguageOptionsIDs = deduplicatePluginFileMaps(
+		files,
+		func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
+			return f.LanguageOptions, f.languageOptionsID
+		},
+		func(f *EslintPluginLintFile, idx *uint32) {
+			f.LanguageOptions = nil
+			f.LanguageOptionsIndex = idx
+		},
+	)
+	req.SettingsTable, req.SettingsIDs = deduplicatePluginFileMaps(
+		files,
+		func(f *EslintPluginLintFile) (map[string]any, *lazyJSONMapID) {
+			return f.Settings, f.settingsID
+		},
+		func(f *EslintPluginLintFile, idx *uint32) {
+			f.Settings = nil
+			f.SettingsIndex = idx
+		},
+	)
 	req.Files = files
 	return req, frames
 }
@@ -241,19 +410,47 @@ type EslintPluginFileInput struct {
 	// identity for files built from a shared preparedRuleSet. It stores only
 	// rule names and Options slice headers (never RuleEnvironment, Run
 	// closures, or preparedRuleSet).
-	ruleSig *preparedPluginRuleSignature
+	ruleSig           *preparedPluginRuleSignature
+	languageOptionsID *lazyJSONMapID
+	settingsID        *lazyJSONMapID
+}
+
+type effectiveLanguageOptionsKey struct {
+	rawPtr      uintptr
+	ecmaVersion int
+	sourceType  string
+}
+
+type memoizedLanguageOptions struct {
+	value    map[string]any
+	firstIdx int
+	lazyID   *lazyJSONMapID
+}
+
+type memoizedSettings struct {
+	firstIdx int
+	lazyID   *lazyJSONMapID
+}
+
+func buildEffectiveLanguageOptions(languageOptions map[string]any, ecmaVersion int, sourceType string) map[string]any {
+	effectiveLanguageOptions := make(map[string]any, len(languageOptions)+2)
+	for name, value := range languageOptions {
+		effectiveLanguageOptions[name] = value
+	}
+	effectiveLanguageOptions["ecmaVersion"] = ecmaVersion
+	effectiveLanguageOptions["sourceType"] = sourceType
+	return effectiveLanguageOptions
 }
 
 // buildEslintPluginFileInput adds file-specific defaults and routing to an
 // already prepared plugin projection. It never selects or copies rules.
 func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleSet, languageOptions, settings map[string]any, text *string, sourceFile *ast.SourceFile) EslintPluginFileInput {
 	_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, rules.pluginLanguageOptions)
-	effectiveLanguageOptions := make(map[string]any, len(languageOptions)+2)
-	for name, value := range languageOptions {
-		effectiveLanguageOptions[name] = value
-	}
-	effectiveLanguageOptions["ecmaVersion"] = normalizedLanguageOptions.EffectiveECMAVersion()
-	effectiveLanguageOptions["sourceType"] = normalizedLanguageOptions.EffectiveSourceType()
+	effectiveLanguageOptions := buildEffectiveLanguageOptions(
+		languageOptions,
+		normalizedLanguageOptions.EffectiveECMAVersion(),
+		normalizedLanguageOptions.EffectiveSourceType(),
+	)
 	return EslintPluginFileInput{
 		Path:            filePath,
 		Text:            text,
@@ -302,6 +499,8 @@ func buildEslintPluginFileInputs(
 	var firstRules *preparedRuleSet
 	firstIdx := -1
 	var ruleFirstIdx map[*preparedRuleSet]int
+	var effectiveLangCache map[effectiveLanguageOptionsKey]*memoizedLanguageOptions
+	var settingsIDCache map[uintptr]*memoizedSettings
 	for _, programPlan := range plan.programs {
 		for _, filePlan := range programPlan.files {
 			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
@@ -312,15 +511,64 @@ func buildEslintPluginFileInputs(
 			if resolveConfig != nil {
 				fileConfig = resolveConfig(filePath)
 			}
-			input := buildEslintPluginFileInput(
-				filePath,
-				fileConfig.ConfigKey,
-				filePlan.rules,
-				fileConfig.LanguageOptions,
-				fileConfig.Settings,
-				nil,
-				filePlan.file,
-			)
+			_, _, normalizedLanguageOptions := ruleruntime.ResolveLanguageDefaults(filePath, filePlan.rules.pluginLanguageOptions)
+			ecmaVersion := normalizedLanguageOptions.EffectiveECMAVersion()
+			sourceType := normalizedLanguageOptions.EffectiveSourceType()
+			rawLangPtr := reflect.ValueOf(fileConfig.LanguageOptions).Pointer()
+			langKey := effectiveLanguageOptionsKey{
+				rawPtr:      rawLangPtr,
+				ecmaVersion: ecmaVersion,
+				sourceType:  sourceType,
+			}
+			var effectiveLangOpts map[string]any
+			var langID *lazyJSONMapID
+			if cached := effectiveLangCache[langKey]; cached != nil {
+				effectiveLangOpts = cached.value
+				if cached.lazyID == nil {
+					cached.lazyID = &lazyJSONMapID{value: cached.value}
+					inputs[cached.firstIdx].languageOptionsID = cached.lazyID
+				}
+				langID = cached.lazyID
+			} else {
+				effectiveLangOpts = buildEffectiveLanguageOptions(fileConfig.LanguageOptions, ecmaVersion, sourceType)
+				if effectiveLangCache == nil {
+					effectiveLangCache = make(map[effectiveLanguageOptionsKey]*memoizedLanguageOptions, 4)
+				}
+				effectiveLangCache[langKey] = &memoizedLanguageOptions{
+					value:    effectiveLangOpts,
+					firstIdx: len(inputs),
+				}
+			}
+
+			var settingsID *lazyJSONMapID
+			if len(fileConfig.Settings) > 0 {
+				settingsPtr := reflect.ValueOf(fileConfig.Settings).Pointer()
+				if settingsPtr != 0 {
+					if cached := settingsIDCache[settingsPtr]; cached != nil {
+						if cached.lazyID == nil {
+							cached.lazyID = &lazyJSONMapID{value: fileConfig.Settings}
+							inputs[cached.firstIdx].settingsID = cached.lazyID
+						}
+						settingsID = cached.lazyID
+					} else {
+						if settingsIDCache == nil {
+							settingsIDCache = make(map[uintptr]*memoizedSettings, 4)
+						}
+						settingsIDCache[settingsPtr] = &memoizedSettings{firstIdx: len(inputs)}
+					}
+				}
+			}
+
+			input := EslintPluginFileInput{
+				Path:              filePath,
+				SourceFile:        filePlan.file,
+				ConfigKey:         fileConfig.ConfigKey,
+				LanguageOptions:   effectiveLangOpts,
+				Settings:          fileConfig.Settings,
+				Rules:             filePlan.rules.plugins,
+				languageOptionsID: langID,
+				settingsID:        settingsID,
+			}
 			if cacheRuleSigs {
 				// Only allocate a shared preparedPluginRuleSignature once at least
 				// two files share the same preparedRuleSet; single-file plans never
@@ -1408,13 +1656,15 @@ func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, 
 	wireFiles := make([]EslintPluginLintFile, 0, len(batch))
 	for _, f := range batch {
 		wireFiles = append(wireFiles, EslintPluginLintFile{
-			Path:            f.Path,
-			Frame:           f.Frame[:len(f.Frame):len(f.Frame)],
-			ConfigKey:       f.ConfigKey,
-			LanguageOptions: f.LanguageOptions,
-			Settings:        f.Settings,
-			TypeServices:    f.TypeServices,
-			Scope:           f.Scope,
+			Path:              f.Path,
+			Frame:             f.Frame[:len(f.Frame):len(f.Frame)],
+			ConfigKey:         f.ConfigKey,
+			LanguageOptions:   f.LanguageOptions,
+			Settings:          f.Settings,
+			TypeServices:      f.TypeServices,
+			Scope:             f.Scope,
+			languageOptionsID: f.languageOptionsID,
+			settingsID:        f.settingsID,
 		})
 	}
 	return EslintPluginLintRequest{

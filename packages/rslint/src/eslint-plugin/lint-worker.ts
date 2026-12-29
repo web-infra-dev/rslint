@@ -28,12 +28,16 @@ import { parentPort, workerData } from 'node:worker_threads';
 import {
   lintFileWithContext,
   prepareLintContext,
+  type CompactFileLintInput,
   type LintFileResult,
   type LintContext,
   type PreparedLintContext,
 } from './linter/ecma-language-plugin.js';
+import type { LanguageOptions } from './linter/context.js';
+import { clonePlainJsonOrStructured } from './linter/options-defaults.js';
 import {
   loadPluginsFromConfigs,
+  verifyConfigFingerprints,
   type LoadedPlugins,
 } from './plugin/plugin-loader.js';
 import { viewForSlot } from './cancel-flag.js';
@@ -45,6 +49,7 @@ import {
   FrameCancelled,
   checkFrameCancellation,
 } from '../languages/js/frame.js';
+import { markInternedGlobals } from '../languages/js/scope-factory.js';
 
 // ─── Worker bootstrap data ──────────────────────────────────────────────
 
@@ -58,6 +63,11 @@ interface WorkerInitData {
    * pick the right `LoadedPlugins` per task.
    */
   configs: ConfigDescriptor[];
+  /**
+   * When true (multi-config expansion workers), verify fingerprints on init
+   * and lazily import each `configDirectory` only when a task selects it.
+   */
+  lazyConfigs?: boolean;
   /** Optional leased shared-memory RPC slot for direct Worker↔Go type queries. */
   rpc?: WorkerRpcDescriptor;
 }
@@ -114,12 +124,35 @@ if (!parentPort) {
 // the config file's own location (Node's ESM resolver walks
 // node_modules from the config file's directory), so monorepos with
 // independent plugin installs per sub-package route correctly.
-let loadedPluginsByDir: Map<string, LoadedPlugins>;
+let loadedPluginsByDir: Map<string, LoadedPlugins> = new Map();
+let pendingConfigsByDir: Map<string, ConfigDescriptor[]> | undefined;
+let declaredConfigKeys: string[] = [];
 
 const init = async () => {
   const data = workerData as WorkerInitData;
+  const seenKeys = new Set<string>();
+  declaredConfigKeys = [];
+  for (const cfg of data.configs) {
+    if (!seenKeys.has(cfg.configDirectory)) {
+      seenKeys.add(cfg.configDirectory);
+      declaredConfigKeys.push(cfg.configDirectory);
+    }
+  }
   try {
-    loadedPluginsByDir = await loadPluginsFromConfigs(data.configs);
+    if (data.lazyConfigs) {
+      await verifyConfigFingerprints(data.configs);
+      const pending = new Map<string, ConfigDescriptor[]>();
+      for (const cfg of data.configs) {
+        const list = pending.get(cfg.configDirectory);
+        if (list) list.push(cfg);
+        else pending.set(cfg.configDirectory, [cfg]);
+      }
+      pendingConfigsByDir = pending;
+      loadedPluginsByDir = new Map();
+    } else {
+      loadedPluginsByDir = await loadPluginsFromConfigs(data.configs);
+      pendingConfigsByDir = undefined;
+    }
   } catch (err) {
     sendInitError((err as Error)?.message ?? String(err));
     return;
@@ -154,14 +187,42 @@ let closing = false;
 // Go groups files by rule configuration. Keep only the current plan and
 // select it synchronously before awaiting type services for an individual file.
 let activePlan:
-  { id: string; value: PreparedLintContext | WorkerRuleSeed } | undefined;
+  | {
+      id: string;
+      configKey: string;
+      value: PreparedLintContext | WorkerRuleSeed;
+    }
+  | undefined;
+
+// Bounded per-worker tables of interned languageOptions & settings sent once
+// per unique Go config map on native compact tasks.
+const internedLanguageOptions: Array<LanguageOptions | undefined> = [];
+const internedSettings: Array<Record<string, unknown> | undefined> = [];
 
 function selectPlugins(configKey?: string): LoadedPlugins | string {
   const key = configKey ?? '';
   return (
     loadedPluginsByDir.get(key) ??
-    `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; known: [${Array.from(loadedPluginsByDir.keys()).join(', ')}]`
+    `worker: configKey ${JSON.stringify(key)} not declared in workerData.configs[]; known: [${declaredConfigKeys.join(', ')}]`
   );
+}
+
+async function ensureConfigLoaded(
+  configKey: string | undefined,
+  cancelFlag: Int32Array | undefined,
+): Promise<void> {
+  if (configKey === undefined || pendingConfigsByDir === undefined) return;
+  if (loadedPluginsByDir.has(configKey)) return;
+  const descriptors = pendingConfigsByDir.get(configKey);
+  if (descriptors === undefined) return;
+  checkFrameCancellation(cancelFlag);
+  const loaded = await loadPluginsFromConfigs(descriptors);
+  checkFrameCancellation(cancelFlag);
+  if (closing) throw new FrameCancelled();
+  for (const [dir, plugins] of loaded) {
+    loadedPluginsByDir.set(dir, plugins);
+  }
+  pendingConfigsByDir.delete(configKey);
 }
 
 function resolveContext(msg: WorkerTask): LintContext | string {
@@ -174,10 +235,7 @@ function resolveContext(msg: WorkerTask): LintContext | string {
       ? selected
       : { seed: { cwd, rules }, loadedPlugins: selected };
   }
-  const { contextId, registerContext } = msg;
-  // Publish the new seed before preparation. If it throws, the next
-  // compact task retries this seed and never runs the previous rules.
-  if (registerContext) activePlan = { id: contextId, value: registerContext };
+  const { contextId } = msg;
   if (activePlan?.id !== contextId)
     return `worker: contextId ${contextId} not registered`;
   const current = activePlan.value;
@@ -211,6 +269,8 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
   if (msg.kind === 'shutdown') {
     closing = true;
     activePlan = undefined;
+    internedLanguageOptions.length = 0;
+    internedSettings.length = 0;
     typeServices?.close();
     // Use `parentPort.close()` instead of `process.exit(0)`. Per Node
     // docs, `MessagePort.close()` delivers any already-queued
@@ -237,9 +297,46 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
       cancelFlag = viewForSlot(data.cancelSab, msg.cancelSlot);
     }
 
+    // Apply slot registrations synchronously before any cancellation/await so
+    // the worker's interned tables stay strictly in lockstep with the pool.
+    if (msg.contextId !== undefined) {
+      if (msg.registerContext !== undefined) {
+        activePlan = {
+          id: msg.contextId,
+          configKey: msg.registerContext.configKey ?? '',
+          value: msg.registerContext,
+        };
+      }
+      if (
+        msg.languageOptionsId !== undefined &&
+        msg.registerLanguageOptions !== undefined
+      ) {
+        internedLanguageOptions[msg.languageOptionsId] =
+          msg.registerLanguageOptions;
+        const globals = msg.registerLanguageOptions.globals;
+        if (
+          globals !== undefined &&
+          globals !== null &&
+          typeof globals === 'object'
+        ) {
+          markInternedGlobals(globals);
+        }
+      }
+      if (msg.settingsId !== undefined && msg.registerSettings !== undefined) {
+        internedSettings[msg.settingsId] = msg.registerSettings;
+      }
+    }
+
     let result: LintFileResult;
     let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
     try {
+      const neededConfigKey =
+        msg.contextId === undefined
+          ? (msg.request.configKey ?? '')
+          : activePlan?.id === msg.contextId
+            ? activePlan.configKey
+            : undefined;
+      await ensureConfigLoaded(neededConfigKey, cancelFlag);
       const context = resolveContext(msg);
       if (typeof context === 'string') {
         result = {
@@ -251,28 +348,65 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
           parseError: context,
         };
       } else {
-        if (msg.request.typeServices) {
-          checkFrameCancellation(cancelFlag);
-          if (!typeServices) {
-            const { WorkerTypeServices } =
-              await import('./type-service-worker.js');
+        let languageOptions = msg.request.languageOptions;
+        let settings = msg.request.settings;
+        let internError: string | undefined;
+        if (msg.contextId !== undefined) {
+          if (msg.languageOptionsId !== undefined) {
+            const shared = internedLanguageOptions[msg.languageOptionsId];
+            if (shared === undefined) {
+              internError = `worker: languageOptionsId ${msg.languageOptionsId} not registered`;
+            } else {
+              // Shallow 1-level copy per file preserves shared globals ref for
+              // scope-factory caching without freezing `globals` or leaking
+              // top-level per-file mutations across files.
+              languageOptions = { ...shared };
+            }
+          }
+          if (internError === undefined && msg.settingsId !== undefined) {
+            const shared = internedSettings[msg.settingsId];
+            if (shared === undefined) {
+              internError = `worker: settingsId ${msg.settingsId} not registered`;
+            } else {
+              settings = clonePlainJsonOrStructured(shared);
+            }
+          }
+        }
+        if (internError !== undefined) {
+          result = {
+            filePath: msg.request.filePath,
+            diagnostics: [],
+            fixes: [],
+            suggestionsCount: 0,
+            cancelled: false,
+            parseError: internError,
+          };
+        } else {
+          if (msg.request.typeServices) {
+            checkFrameCancellation(cancelFlag);
+            if (!typeServices) {
+              const { WorkerTypeServices } =
+                await import('./type-service-worker.js');
+              checkFrameCancellation(cancelFlag);
+              if (closing) throw new FrameCancelled();
+              typeServices = new WorkerTypeServices(parentPort!, workerRpc);
+            }
             checkFrameCancellation(cancelFlag);
             if (closing) throw new FrameCancelled();
-            typeServices = new WorkerTypeServices(parentPort!, workerRpc);
+            fileTypes = typeServices.file(
+              msg.request.typeServices,
+              msg.taskId,
+              cancelFlag,
+            );
           }
-          checkFrameCancellation(cancelFlag);
-          if (closing) throw new FrameCancelled();
-          fileTypes = typeServices.file(
-            msg.request.typeServices,
-            msg.taskId,
-            cancelFlag,
-          );
+          const fileInput: CompactFileLintInput =
+            languageOptions !== msg.request.languageOptions ||
+            settings !== msg.request.settings ||
+            cancelFlag !== undefined
+              ? { ...msg.request, languageOptions, settings, cancelFlag }
+              : msg.request;
+          result = lintFileWithContext(fileInput, context, fileTypes?.services);
         }
-        result = lintFileWithContext(
-          { ...msg.request, cancelFlag },
-          context,
-          fileTypes?.services,
-        );
       }
     } catch (err) {
       // The runner captures expected errors internally; this catch

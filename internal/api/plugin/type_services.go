@@ -11,8 +11,8 @@ import (
 )
 
 type typeServiceProjectionAttachment struct {
-	linter.EslintPluginTypeProjectionMeta
-	TreeAttachment int `json:"treeAttachment"`
+	TreeAttachment    int `json:"treeAttachment"`
+	OriginsAttachment int `json:"originsAttachment"`
 }
 
 type typeServiceSourceAttachment struct {
@@ -77,11 +77,14 @@ func encodeTypeServiceWireResponse(result *linter.EslintPluginTypeResult) any {
 	var attachments []ipc.Attachment
 	wire := typeServiceWireResponse{Descriptor: result.Descriptor}
 	if projection := result.Projection; projection != nil {
-		wire.Projection = &typeServiceProjectionAttachment{
-			EslintPluginTypeProjectionMeta: projection.EslintPluginTypeProjectionMeta,
-			TreeAttachment:                 len(attachments),
-		}
+		treeIdx := len(attachments)
 		attachments = append(attachments, ipc.Bytes(projection.Tree))
+		originsIdx := len(attachments)
+		attachments = append(attachments, ipc.Bytes(projection.EncodeBinaryOrigins()))
+		wire.Projection = &typeServiceProjectionAttachment{
+			TreeAttachment:    treeIdx,
+			OriginsAttachment: originsIdx,
+		}
 	}
 	if len(result.Packets) > 0 {
 		totalPacketBytes := 0
