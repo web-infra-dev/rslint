@@ -2043,3 +2043,149 @@ export function exercise(s: string, n: number, item: Item): number {
 		}
 	}
 }
+
+func TestNoUnsafeArgumentSyntacticAndTypeRefFastPaths(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// Safe TypeReferences, tuple spreads of safe TypeReferences, pure scalar/object/function args,
+		// and contextual-typing / sibling generic inference preservation.
+		{
+			Code: `
+declare const anyVal: any;
+declare let num: number;
+declare const obj: { a?: number };
+declare const safeMap: Map<string, number[]>;
+declare const safeTuple: [Set<string>, number[]];
+declare function acceptMany(...args: unknown[]): void;
+declare function acceptTyped(a: Set<string>, b: number[], c: Map<string, number[]>): void;
+declare function useString(s: string): void;
+declare function useBool(b: boolean): void;
+declare function pair<T>(a: T, b: (x: T) => void): void;
+declare function runObj(o: { f(p: { ad: { id: string } }): void }): void;
+declare function runProp(o: { f: (p: { ad: { id: string } }) => void }): void;
+
+acceptMany(
+  anyVal === 1,
+  !anyVal,
+  typeof anyVal,
+  delete obj.a,
+  +anyVal,
+  -anyVal,
+  ~anyVal,
+  ++num,
+  num++,
+  void anyVal,
+  /foo/g,
+  () => { num++; },
+  { a: 1, b: { c: anyVal } },
+);
+acceptTyped(...safeTuple, safeMap);
+
+// Sibling generic inference must still work when an earlier argument uses a syntactic fast path.
+pair(anyVal === 1, (b) => {
+  useBool(b);
+});
+pair({ id: 'a' }, (v) => {
+  useString(v.id);
+});
+pair(() => { num++; }, (fn) => {
+  fn();
+});
+
+// Context-sensitive methods and arrow properties inside object literals must NOT be skipped.
+runObj({
+  f({ ad = {} }) {
+    useString(ad.id);
+  },
+});
+runProp({
+  f: ({ ad = {} }) => {
+    useString(ad.id);
+  },
+});
+`,
+		},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Parameter cursor stays aligned after skipped fast-path args, and generic inference
+		// from an earlier skipped arg still types later unsafe args accurately.
+		{
+			Code: `
+declare const anyVal: any;
+declare function pairNoInfer<T>(a: T, b: NoInfer<T>): void;
+declare function takeTyped(a: boolean, b: RegExp, c: () => void, d: { x: number }, e: string): void;
+declare function takeMap(m: Map<string, number[]>): void;
+declare function takeTuple(a: Set<string>, b: number[]): void;
+declare const unsafeMap: Map<string, any[]>;
+declare const unsafeTuple: [Set<any>, number[]];
+
+pairNoInfer(anyVal === 1, anyVal);
+takeTyped(anyVal === 1, /foo/, () => {}, { x: 1 }, anyVal);
+takeMap(unsafeMap);
+takeTuple(...unsafeTuple);
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "unsafeArgument",
+					Message:   "Unsafe argument of type `any` assigned to a parameter of type `boolean`.",
+					Line:      10,
+				},
+				{
+					MessageId: "unsafeArgument",
+					Message:   "Unsafe argument of type `any` assigned to a parameter of type `string`.",
+					Line:      11,
+				},
+				{
+					MessageId: "unsafeArgument",
+					Message:   "Unsafe argument of type `Map<string, any[]>` assigned to a parameter of type `Map<string, number[]>`.",
+					Line:      12,
+				},
+				{
+					MessageId: "unsafeTupleSpread",
+					Line:      13,
+				},
+			},
+		},
+		// TemplateExpression TS2590, binary `+`, and spread object literals must NOT be skipped.
+		{
+			Code: `
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+declare const anyVal: any;
+declare function takeTpl(s: ` + "`${string}_`" + `): void;
+declare function takeNum(n: number): void;
+declare function takeObj(o: { a: number }): void;
+
+takeTpl(` + "`${d}${d}${d}${d}${d}_`" + `);
+takeNum(anyVal + 1);
+takeObj({ ...anyVal });
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Line: 9},
+				{MessageId: "unsafeArgument", Line: 10},
+				{MessageId: "unsafeArgument", Line: 11},
+			},
+		},
+		// JS JSDoc casts must NOT be skipped.
+		{
+			FileName: "jsdoc-fast-paths.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+/** @param {string} s */
+function take(s) {}
+take(/** @type {any} */ (1 === 1));
+take(/** @type {any} */ ({ a: 1 }));
+take(/** @type {any} */ (/foo/));
+take(/** @type {any} */ (() => {}));
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeArgument", Line: 4},
+				{MessageId: "unsafeArgument", Line: 5},
+				{MessageId: "unsafeArgument", Line: 6},
+				{MessageId: "unsafeArgument", Line: 7},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeArgumentRule, valid, invalid)
+}

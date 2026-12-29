@@ -55,6 +55,18 @@ func buildUnsafeReturnThisMessage(t string) rule.RuleMessage {
 	}
 }
 
+func isSingleDeclNonContextualFunction(fn *ast.Node) bool {
+	if (fn.Kind != ast.KindFunctionDeclaration && fn.Kind != ast.KindMethodDeclaration) ||
+		ast.IsInJSFile(fn) ||
+		fn.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+		return false
+	}
+	sym := fn.Symbol()
+	return sym != nil &&
+		len(sym.Declarations()) == 1 &&
+		sym.Flags()&(ast.SymbolFlagsAccessor|ast.SymbolFlagsVariable|ast.SymbolFlagsProperty) == 0
+}
+
 var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-return",
 	Schema:           rule.EmptyArraySchema,
@@ -66,11 +78,25 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
+		globalThenChecked := false
+		globalThenPresent := false
+		globalObjectOrRegExpHasThen := func() bool {
+			if !globalThenChecked {
+				globalThenChecked = true
+				globalThenPresent = checker.Checker_getPropertyOfType(
+					ctx.TypeChecker,
+					checker.Checker_globalRegExpType(ctx.TypeChecker),
+					"then",
+				) != nil
+			}
+			return globalThenPresent
+		}
+
 		checkReturn := func(
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
 		) {
-			if utils.IsGuaranteedSafeLiteral(ast.SkipParentheses(returnNode)) {
+			if utils.IsPurePrimitiveExpression(returnNode) {
 				return
 			}
 
@@ -79,8 +105,39 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
 			isAsync := ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync)
+			if !isAsync {
+				if utils.IsPureScalarExpression(returnNode) ||
+					utils.IsContextFreeSideEffectFreeFunction(returnNode) ||
+					utils.IsSideEffectFreeObjectLiteral(returnNode, false) {
+					return
+				}
+			} else if unwrapped := utils.SkipParensAndConstAssertionsSafe(returnNode); unwrapped != nil &&
+				!ast.IsInJSFile(unwrapped) && unwrapped.Parent != nil && ast.IsInExpressionContext(unwrapped) {
+				switch unwrapped.Kind {
+				case ast.KindRegularExpressionLiteral:
+					if !globalObjectOrRegExpHasThen() {
+						return
+					}
+				case ast.KindObjectLiteralExpression:
+					if utils.IsSideEffectFreeObjectLiteral(returnNode, true) && !globalObjectOrRegExpHasThen() {
+						return
+					}
+				}
+			}
+
+			if isSingleDeclNonContextualFunction(functionNode) {
+				if retType := functionNode.Type(); retType != nil {
+					if (retType.Kind == ast.KindAnyKeyword || retType.Kind == ast.KindUnknownKeyword) &&
+						utils.HasNoContextualTargets(returnNode) {
+						return
+					}
+				} else if !ast.IsObjectLiteralMethod(functionNode) && utils.IsSideEffectFreeTemplateExpression(returnNode) {
+					return
+				}
+			}
+
+			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
 
 			var anyType utils.DiscriminatedAnyType
 			needAsyncDiscriminate := false
@@ -88,10 +145,20 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				anyType = utils.DiscriminatedAnyTypeAny
 			} else if utils.IsTypeFlagSet(returnNodeType, checker.TypeFlagsPrimitive|checker.TypeFlagsUnknown|checker.TypeFlagsNever) {
 				return
-			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
-				anyType = utils.DiscriminatedAnyTypeAnyArray
+			} else if checker.Checker_isArrayType(ctx.TypeChecker, returnNodeType) {
+				typeArgs := checker.Checker_getTypeArguments(ctx.TypeChecker, returnNodeType)
+				if len(typeArgs) > 0 && utils.IsTypeAnyType(typeArgs[0]) {
+					anyType = utils.DiscriminatedAnyTypeAnyArray
+				} else if !isAsync {
+					if len(typeArgs) == 0 || !utils.TypeReferenceMayContainAny(ctx.TypeChecker, typeArgs[0]) {
+						return
+					}
+					anyType = utils.DiscriminatedAnyTypeSafe
+				} else {
+					needAsyncDiscriminate = true
+				}
 			} else if !isAsync {
-				if !utils.IsTypeReference(returnNodeType) {
+				if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, returnNodeType) {
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -154,7 +221,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.IsTypeReference(returnNodeType) {
+				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.TypeReferenceMayContainAny(ctx.TypeChecker, returnNodeType) {
 					return
 				}
 			}

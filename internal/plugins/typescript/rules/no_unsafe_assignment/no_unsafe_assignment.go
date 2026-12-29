@@ -95,55 +95,6 @@ func destructureReportRange(sourceFile *ast.SourceFile, receiverNode *ast.Node, 
 	return core.NewTextRange(receiverRange.Pos(), utils.TrimNodeTextRange(sourceFile, defaultValue).End())
 }
 
-func skipParensAndConstAssertions(node *ast.Node) *ast.Node {
-	for node != nil {
-		if node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return nil
-		}
-		if node.Kind == ast.KindParenthesizedExpression || ast.IsConstAssertion(node) {
-			node = node.Expression()
-			continue
-		}
-		return node
-	}
-	return nil
-}
-
-// isPureSafeSender reports whether evaluating node via Checker.GetTypeAtLocation
-// is syntactically guaranteed to:
-//  1. yield a type that is neither `any` (TypeFlagsAny, including errorType) nor
-//     a TypeReference (ObjectFlagsReference), even with strictNullChecks disabled;
-//  2. perform no checker side effects observable by subsequent GetTypeAtLocation
-//     queries (e.g. contextual parameter/binding-element typing, call/signature
-//     resolution, or checking child expressions).
-//
-// Only use this in non-destructuring sender positions, where checkAssignment
-// (and array spread checking) can report only on `any` or `TypeReference`
-// sender types.
-func isPureSafeSender(node *ast.Node) bool {
-	for {
-		node = skipParensAndConstAssertions(node)
-		if node == nil {
-			return false
-		}
-		if utils.IsGuaranteedSafeLiteral(node) {
-			return true
-		}
-		switch node.Kind {
-		case ast.KindVoidExpression:
-			return ast.IsInExpressionContext(node)
-		case ast.KindPrefixUnaryExpression:
-			prefix := node.AsPrefixUnaryExpression()
-			switch prefix.Operator {
-			case ast.KindPlusToken, ast.KindMinusToken, ast.KindTildeToken, ast.KindExclamationToken:
-				node = prefix.Operand
-				continue
-			}
-		}
-		return false
-	}
-}
-
 func hasSpreadAssignment(obj *ast.Node) bool {
 	props := obj.AsObjectLiteralExpression().Properties
 	if props == nil {
@@ -158,50 +109,51 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 }
 
 // isSafeNonDestructuringSender reports whether node can be skipped in a
-// non-destructuring sender position. Pure scalar senders and non-spread object
-// literals (including `as const` wrappers) can never evaluate to `any` or a
-// TypeReference; inner properties and context-sensitive methods are checked by
-// the ObjectLiteralExpression listener.
+// non-destructuring sender position. Pure scalar senders, context-free
+// side-effect-free functions, and non-spread object literals (including
+// `as const` wrappers) can never evaluate to `any` or a TypeReference; inner
+// properties and context-sensitive methods are checked by the
+// ObjectLiteralExpression listener.
 func isSafeNonDestructuringSender(node *ast.Node) bool {
-	if isPureSafeSender(node) {
+	if utils.IsPureScalarExpression(node) || utils.IsContextFreeSideEffectFreeFunction(node) {
 		return true
 	}
-	obj := skipParensAndConstAssertions(node)
+	obj := utils.SkipParensAndConstAssertionsSafe(node)
 	return obj != nil && obj.Kind == ast.KindObjectLiteralExpression && !hasSpreadAssignment(obj)
 }
 
-// isSideEffectFreeFunction reports whether node is a (possibly parenthesized)
-// arrow function or function expression whose signature has no context-sensitive
-// parameters, destructuring parameters, or parameter initializers.
-//
-// Only use this in declaration initializers that cannot provide a contextual
-// type (unannotated non-JS VariableDeclaration or non-static
-// PropertyDeclaration), where Checker.GetTypeAtLocation(node) cannot trigger
-// contextual parameter typing, contextual return-body checking, or
-// parameter-initializer checking, and always returns an anonymous function
-// type (never `any` or a TypeReference).
-func isSideEffectFreeFunction(node *ast.Node) bool {
-	if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+func isAnnotatedUnknownDeclaration(decl *ast.Node) bool {
+	if decl == nil || decl.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 || ast.IsInJSFile(decl) {
 		return false
 	}
-	if node.Kind == ast.KindParenthesizedExpression {
-		node = ast.SkipParentheses(node)
-		if node == nil || node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
-			return false
-		}
-	}
-	if node.Kind != ast.KindArrowFunction && node.Kind != ast.KindFunctionExpression {
+	typeNode := decl.Type()
+	if typeNode == nil || typeNode.Kind != ast.KindUnknownKeyword {
 		return false
 	}
-	if ast.HasContextSensitiveParameters(node) {
+	sym := decl.Symbol()
+	return sym != nil && len(sym.Declarations()) == 1
+}
+
+func isSingleDeclObjectLiteralMethod(prop *ast.Node) bool {
+	if prop.Kind != ast.KindMethodDeclaration || ast.IsInJSFile(prop) ||
+		prop.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 		return false
 	}
-	for _, param := range node.Parameters() {
-		if !ast.IsIdentifier(param.Name()) || param.Type() == nil || param.Initializer() != nil {
-			return false
-		}
+	sym := prop.Symbol()
+	return sym != nil &&
+		len(sym.Declarations()) == 1 &&
+		sym.Flags()&ast.SymbolFlagsMethod != 0 &&
+		sym.Flags()&(ast.SymbolFlagsAccessor|ast.SymbolFlagsVariable|ast.SymbolFlagsProperty) == 0
+}
+
+func isSingleDeclUnannotatedObjectProperty(prop *ast.Node) bool {
+	if (!ast.IsPropertyAssignment(prop) && !ast.IsShorthandPropertyAssignment(prop)) ||
+		prop.Type() != nil || ast.IsInJSFile(prop) ||
+		prop.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
+		return false
 	}
-	return true
+	sym := prop.Symbol()
+	return sym != nil && len(sym.Declarations()) == 1
 }
 
 // enclosingContextSensitiveFunction returns the enclosing function expression
@@ -237,6 +189,8 @@ type comparisonType uint8
 const (
 	/** Do no assignment comparison */
 	comparisonTypeNone comparisonType = iota
+	/** Do no assignment comparison and receiver is proven not to be `unknown` */
+	comparisonTypeNoReceiver
 	/** Use the receiver's type for comparison */
 	comparisonTypeBasic
 	/** Use the sender's contextual type for comparison */
@@ -858,16 +812,18 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			senderType *checker.Type,
 		) bool {
 			if utils.IsTypeAnyType(senderType) {
-				// handle cases when we assign any ==> unknown.
-				var receiverType *checker.Type
-				if compType == comparisonTypeContextual {
-					receiverType = utils.GetContextualType(ctx.TypeChecker, receiverNode)
-				}
-				if receiverType == nil {
-					receiverType = ctx.TypeChecker.GetTypeAtLocation(receiverNode)
-				}
-				if utils.IsTypeUnknownType(receiverType) {
-					return false
+				if compType != comparisonTypeNoReceiver {
+					// handle cases when we assign any ==> unknown.
+					var receiverType *checker.Type
+					if compType == comparisonTypeContextual {
+						receiverType = utils.GetContextualType(ctx.TypeChecker, receiverNode)
+					}
+					if receiverType == nil {
+						receiverType = ctx.TypeChecker.GetTypeAtLocation(receiverNode)
+					}
+					if utils.IsTypeUnknownType(receiverType) {
+						return false
+					}
 				}
 
 				if !isNoImplicitThis {
@@ -883,13 +839,13 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 				return true
 			}
 
-			if compType == comparisonTypeNone {
+			if compType == comparisonTypeNone || compType == comparisonTypeNoReceiver {
 				return false
 			}
 			// Beyond direct any (handled above), IsUnsafeAssignment can only
-			// report through matching generic type-reference arguments. Avoid
-			// resolving the receiver for the much more common scalar path.
-			if !utils.IsTypeReference(senderType) {
+			// report through matching generic type-reference arguments containing
+			// any. Avoid resolving the receiver when senderType cannot reach any.
+			if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, senderType) {
 				return false
 			}
 			var receiverType *checker.Type
@@ -975,13 +931,18 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 		}
 
 		canSkipDeclarationInitializer := func(init *ast.Node, decl *ast.Node) bool {
-			if isSafeNonDestructuringSender(init) {
+			if isSafeNonDestructuringSender(init) || isAnnotatedUnknownDeclaration(decl) {
 				return true
 			}
-			return decl.Type() == nil &&
-				!ast.IsInJSFile(init) &&
-				(decl.Kind != ast.KindPropertyDeclaration || !ast.IsStatic(decl)) &&
-				isSideEffectFreeFunction(init)
+			if decl.Type() != nil || ast.IsInJSFile(init) ||
+				(decl.Kind == ast.KindPropertyDeclaration && ast.IsStatic(decl)) {
+				return false
+			}
+			if utils.IsSideEffectFreeFunction(init) || utils.IsSideEffectFreeTemplateExpression(init) {
+				return true
+			}
+			arr := utils.SkipParensAndConstAssertionsSafe(init)
+			return arr != nil && arr.Kind == ast.KindArrayLiteralExpression
 		}
 
 		var assignmentPatterns utils.AssignmentPatternCache
@@ -1060,6 +1021,15 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				checkedContextForMethods := false
+				objContextualLoaded := false
+				var objContextualType *checker.Type
+				getObjContextualType := func() *checker.Type {
+					if !objContextualLoaded {
+						objContextualLoaded = true
+						objContextualType = checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone)
+					}
+					return objContextualType
+				}
 				for _, prop := range node.AsObjectLiteralExpression().Properties.Nodes {
 					var init *ast.Node
 					if ast.IsPropertyAssignment(prop) {
@@ -1077,10 +1047,15 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						// parameters inside a contextually typed object literal, check
 						// the containing object once so contextual parameter types are
 						// assigned before visiting the method body.
-						if prop.Kind == ast.KindMethodDeclaration && !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
-							checkedContextForMethods = true
-							if checker.Checker_getContextualType(ctx.TypeChecker, node, checker.ContextFlagsNone) != nil {
-								typeResolver.typeAtLocation(node)
+						if prop.Kind == ast.KindMethodDeclaration {
+							if !checkedContextForMethods && ast.HasContextSensitiveParameters(prop) {
+								checkedContextForMethods = true
+								if getObjContextualType() != nil {
+									typeResolver.typeAtLocation(node)
+								}
+							}
+							if isSingleDeclObjectLiteralMethod(prop) {
+								continue
 							}
 						}
 						// ESTree represents object accessors and methods as Property nodes
@@ -1094,13 +1069,21 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 					init = ast.SkipParentheses(init)
+					senderType := typeResolver.typeAtLocation(init)
+
+					compType := comparisonTypeContextual
+					if utils.TypeReferenceMayContainAny(ctx.TypeChecker, senderType) &&
+						isSingleDeclUnannotatedObjectProperty(prop) &&
+						getObjContextualType() == nil {
+						compType = comparisonTypeNoReceiver
+					}
 
 					checkAssignment(
 						prop.Name(),
 						init,
 						prop,
-						comparisonTypeContextual,
-						typeResolver.typeAtLocation(init),
+						compType,
+						senderType,
 					)
 				}
 			},

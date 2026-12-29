@@ -458,3 +458,260 @@ const mustBeNumber: number = "bad";
 		})
 	}
 }
+
+func TestNoUnsafeReturnSyntacticAndTypeRefFastPaths(t *testing.T) {
+	valid := []rule_tester.ValidTestCase{
+		// Safe TypeReferences (including inlined Array<T>), explicit `: any` / `: unknown`
+		// on non-contextual functions/methods, and verified syntactic fast paths (sync & async).
+		{
+			Code: `
+declare const anyVal: any;
+declare let num: number;
+declare const obj: { a?: number };
+declare const strArr: string[];
+declare const setArr: Set<string>[];
+declare const safeMap: Map<string, number[]>;
+declare function run<T>(cb: (p: { ad: { id: string } }) => T): T;
+
+function syncFastPaths(): unknown {
+  if (num > 0) return anyVal === 1;
+  if (num > 1) return !anyVal;
+  if (num > 2) return typeof anyVal;
+  if (num > 3) return delete obj.a;
+  if (num > 4) return +anyVal;
+  if (num > 5) return -anyVal;
+  if (num > 6) return ~anyVal;
+  if (num > 7) return ++num;
+  if (num > 8) return num++;
+  if (num > 9) return void anyVal;
+  if (num > 10) return /foo/g;
+  if (num > 11) return () => {};
+  if (num > 12) return { a: 1, b: anyVal };
+  return anyVal;
+}
+
+function syncArrayAndMap() {
+  if (num > 0) return strArr;
+  if (num > 1) return setArr;
+  if (num > 2) return safeMap;
+  return ` + "`hi ${anyVal}`" + `;
+}
+
+function explicitAny(): any {
+  return anyVal;
+}
+
+function explicitUnknownContextual(): unknown {
+  return run(({ ad = {} }) => {
+    return ad.id;
+  });
+}
+
+class Holder {
+  mAny(): any {
+    return anyVal;
+  }
+  mUnknown(): unknown {
+    return anyVal;
+  }
+  mTpl() {
+    return ` + "`hi ${anyVal}`" + `;
+  }
+}
+
+async function asyncFastPaths() {
+  if (num > 0) return anyVal === 1;
+  if (num > 1) return !anyVal;
+  if (num > 2) return delete obj.a;
+  if (num > 3) return +anyVal;
+  if (num > 4) return void anyVal;
+  if (num > 5) return /foo/g;
+  if (num > 6) return { a: 1, nested: { then: anyVal } };
+  if (num > 7) return strArr;
+  if (num > 8) return safeMap;
+  if (num > 9) return Promise.resolve(safeMap);
+  return ` + "`hi ${anyVal}`" + `;
+}
+`,
+		},
+	}
+
+	invalid := []rule_tester.InvalidTestCase{
+		// Overloaded function/method with `: any` implementation must NOT skip overload checking.
+		{
+			Code: `
+declare const anyVal: any;
+function overloaded(x: number): string;
+function overloaded(x: number): any {
+  return anyVal;
+}
+class C {
+  m(x: number): string;
+  m(x: number): any {
+    return anyVal;
+  }
+  get prop(): any {
+    return anyVal;
+  }
+  get propUnknown(): unknown {
+    return anyVal;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 5},
+				{MessageId: "unsafeReturn", Line: 10},
+				{MessageId: "unsafeReturn", Line: 13},
+				{MessageId: "unsafeReturn", Line: 16},
+			},
+		},
+		// Contextually typed arrow function with `: any` annotation still reports against contextual return type.
+		{
+			Code: `
+declare const anyVal: any;
+const f: () => string = (): any => anyVal;
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 3},
+			},
+		},
+		// Nested unsafe generic inside Array<T> and Map<K, V> (sync & async) still report.
+		{
+			Code: `
+declare const setAnyArr: Set<any>[];
+declare const mapAnyArr: Map<string, any[]>;
+function f1(): Set<string>[] {
+  return setAnyArr;
+}
+function f2(): Map<string, number[]> {
+  return mapAnyArr;
+}
+async function f3(): Promise<Map<string, number[]>> {
+  return Promise.resolve(mapAnyArr);
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturnAssignment", Line: 5},
+				{MessageId: "unsafeReturnAssignment", Line: 8},
+				{MessageId: "unsafeReturnAssignment", Line: 11},
+			},
+		},
+		// Async object literals with own "then" property (identifier, shorthand, string, computed) must still report.
+		{
+			Code: `
+declare const then: (cb: (v: any) => void) => void;
+async function a1() {
+  return { then };
+}
+async function a2() {
+  return { then: then };
+}
+async function a3() {
+  return { "then": then };
+}
+async function a4() {
+  return { ["then"]: then };
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 4},
+				{MessageId: "unsafeReturn", Line: 7},
+				{MessageId: "unsafeReturn", Line: 10},
+				{MessageId: "unsafeReturn", Line: 13},
+			},
+		},
+		// Global Object/RegExp/Function `then` augmentation must disable the async non-primitive fast paths.
+		{
+			Code: `
+declare global {
+  interface Object {
+    then(cb: (v: any) => void): void;
+  }
+}
+async function aObj() {
+  return { a: 1 };
+}
+async function aRegExp() {
+  return /foo/;
+}
+export {};
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 8},
+				{MessageId: "unsafeReturn", Line: 11},
+			},
+		},
+		{
+			Code: `
+declare global {
+  interface CallableFunction {
+    then(cb: (v: any) => void): void;
+  }
+}
+async function aFn() {
+  return () => {};
+}
+export {};
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 8},
+			},
+		},
+		// Object-literal method without explicit return annotation CAN be contextually typed -> TS2590 TemplateExpression.
+		{
+			Code: `
+type Digit = '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9';
+declare const d: Digit;
+const obj: { m(): ` + "`${string}_`" + ` } = {
+  m() {
+    return ` + "`${d}${d}${d}${d}${d}_`" + `;
+  },
+};
+function annotated(): ` + "`${string}_`" + ` {
+  return ` + "`${d}${d}${d}${d}${d}_`" + `;
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 6},
+				{MessageId: "unsafeReturn", Line: 10},
+			},
+		},
+		// Inside `with` statement, `: unknown` and scalar expressions still evaluate to errorType and report.
+		{
+			TSConfig: "tsconfig.unstrict.json",
+			Code: `
+function f(o: any) {
+  with (o) {
+    function inner(): unknown {
+      return 1 === 1;
+    }
+    return { a: 1 };
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 5},
+				{MessageId: "unsafeReturn", Line: 7},
+			},
+		},
+		// JS JSDoc `@type {any}` casts on scalar/object returns must never be skipped.
+		{
+			FileName: "jsdoc-fast-paths.js",
+			TSConfig: "tsconfig.allowJs.json",
+			Code: `
+function f(x) {
+  if (x) return /** @type {any} */ (x === 1);
+  if (x > 1) return /** @type {any} */ ({ a: 1 });
+  return /** @type {any} */ (/foo/);
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "unsafeReturn", Line: 3},
+				{MessageId: "unsafeReturn", Line: 4},
+				{MessageId: "unsafeReturn", Line: 5},
+			},
+		},
+	}
+
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnsafeReturnRule, valid, invalid)
+}
