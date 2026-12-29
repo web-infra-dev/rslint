@@ -264,11 +264,36 @@ type shadowCacheKey struct {
 
 // shadowLookupCache path-compresses chains of non-scope expression/statement
 // ancestors up to the nearest scope-relevant parent and memoizes
-// utils.IsShadowed per (scope anchor, name), keeping both deep expression
-// chains (e.g. left-associative sums) and many-scope/many-name files O(N).
+// utils.IsShadowedInFile per (scope anchor, name), keeping deep expression
+// chains (e.g. left-associative sums), chained callbacks, and
+// many-scope/many-name files O(N).
 type shadowLookupCache struct {
-	anchorByNode   map[*ast.Node]*ast.Node
-	shadowByAnchor map[shadowCacheKey]bool
+	sf                 *ast.SourceFile
+	bound              bool
+	forLoopFuncChecked bool
+	mayHaveForLoopFunc bool
+	anchorByNode       map[*ast.Node]*ast.Node
+	shadowByAnchor     map[shadowCacheKey]bool
+	// Instrumentation counters for tests; incremented only in enclosingAnchor / fallback.
+	anchorSteps   int
+	fallbackCalls int
+}
+
+func newShadowLookupCache(sf *ast.SourceFile) shadowLookupCache {
+	return shadowLookupCache{
+		sf:    sf,
+		bound: sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0,
+	}
+}
+
+func (c *shadowLookupCache) fileMayHaveForLoopFunc() bool {
+	if !c.forLoopFuncChecked {
+		c.forLoopFuncChecked = true
+		c.mayHaveForLoopFunc = c.sf != nil &&
+			utils.SourceFileMayHaveIdentifier(c.sf, "for") &&
+			utils.SourceFileMayHaveIdentifier(c.sf, "function")
+	}
+	return c.mayHaveForLoopFunc
 }
 
 func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
@@ -282,6 +307,7 @@ func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
 				break
 			}
 		}
+		c.anchorSteps++
 		path = append(path, cur)
 		cur = cur.Parent
 	}
@@ -294,6 +320,53 @@ func (c *shadowLookupCache) enclosingAnchor(node *ast.Node) *ast.Node {
 		}
 	}
 	return cur
+}
+
+// callbackDelegateOuter reports an enclosing ArrowFunction or FunctionExpression
+// whose own local bindings and name cannot shadow name and whose outer parent
+// does not depend on crossedScope (i.e. not a Decorator, Parameter, or
+// ClassExpression), allowing the lookup to reuse the path-compressed outer
+// scope cache instead of re-walking chained outer calls.
+func (c *shadowLookupCache) callbackDelegateOuter(cur *ast.Node, name string) *ast.Node {
+	if !c.bound || cur == nil || cur.Parent == nil {
+		return nil
+	}
+	parent := cur.Parent
+	var fn *ast.Node
+	switch parent.Kind {
+	case ast.KindArrowFunction, ast.KindFunctionExpression:
+		fn = parent
+	case ast.KindBlock:
+		// Body block of an arrow or function expression: its locals live on fn
+		// (unless a non-block-scoped for-loop hoists an unbraced function decl).
+		if parent.Parent == nil || (parent.Parent.Kind != ast.KindArrowFunction && parent.Parent.Kind != ast.KindFunctionExpression) {
+			return nil
+		}
+		if parent.Locals().Get(name) != nil || c.fileMayHaveForLoopFunc() {
+			return nil
+		}
+		fn = parent.Parent
+	default:
+		return nil
+	}
+	if fn.Kind == ast.KindFunctionExpression {
+		if n := fn.Name(); n != nil && n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == name {
+			return nil
+		}
+	}
+	if utils.BoundContainerMayHaveBinding(fn, name) {
+		return nil
+	}
+	outerAnchor := c.enclosingAnchor(fn)
+	if outerAnchor.Kind == ast.KindDecorator || outerAnchor.Parent == nil {
+		return nil
+	}
+	outerParent := outerAnchor.Parent
+	if isPrevChildIndependentScope(outerParent) ||
+		((outerParent.Kind == ast.KindArrowFunction || outerParent.Kind == ast.KindFunctionExpression) && outerAnchor.Kind != ast.KindParameter) {
+		return fn
+	}
+	return nil
 }
 
 func (c *shadowLookupCache) isShadowed(node *ast.Node, name string) bool {
@@ -310,7 +383,13 @@ func (c *shadowLookupCache) isShadowed(node *ast.Node, name string) bool {
 	} else {
 		c.shadowByAnchor = make(map[shadowCacheKey]bool, 4)
 	}
-	shadowed := utils.IsShadowed(cur, name)
+	if outer := c.callbackDelegateOuter(cur, name); outer != nil {
+		shadowed := c.isShadowed(outer, name)
+		c.shadowByAnchor[key] = shadowed
+		return shadowed
+	}
+	c.fallbackCalls++
+	shadowed := utils.IsShadowedInFile(c.sf, cur, name)
 	c.shadowByAnchor[key] = shadowed
 	return shadowed
 }
@@ -339,7 +418,7 @@ func buildListeners(
 	if needTracker {
 		tracker = newGlobalObjectTracker(ctx, cfg, initialStates)
 	}
-	var shadowCache shadowLookupCache
+	shadowCache := newShadowLookupCache(ctx.SourceFile)
 
 	return rule.RuleListeners{
 		ast.KindIdentifier: func(node *ast.Node) {

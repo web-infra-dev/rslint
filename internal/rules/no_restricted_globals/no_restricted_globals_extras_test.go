@@ -712,7 +712,7 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 	sumFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/sum.ts", PathKey: "/sum.ts"}, sumSource, core.ScriptKindTS)
 	binder.BindSourceFile(sumFile)
 
-	var cache shadowLookupCache
+	cache := newShadowLookupCache(sumFile)
 	var windowNodes []*ast.Node
 	var collect func(*ast.Node) bool
 	collect = func(n *ast.Node) bool {
@@ -789,5 +789,60 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 	walkFns(fnFile.AsNode())
 	if fnDiags != 0 {
 		t.Fatalf("distinct shadowed functions diagnostics = %d, want 0", fnDiags)
+	}
+
+	// 3. Chained callbacks (`Promise.resolve().then(() => window.innerWidth)...`)
+	// including a shadowed `(window) => window.innerWidth` callback and a
+	// block-body callback must stay strictly linear in parent steps and
+	// fallback calls while preserving exact diagnostics.
+	measureCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount, shadowedCount int) {
+		var b strings.Builder
+		b.WriteString("Promise.resolve()")
+		for i := range n {
+			switch i {
+			case n / 2:
+				b.WriteString(".then((window) => window.innerWidth)")
+			case n/2 + 1:
+				b.WriteString(".then(() => { return window.innerWidth; })")
+			default:
+				b.WriteString(".then(() => window.innerWidth)")
+			}
+		}
+		b.WriteString(";\n")
+		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/callbacks.ts", PathKey: "/callbacks.ts"}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(cbFile)
+		cbCache := newShadowLookupCache(cbFile)
+		var walkCB func(*ast.Node) bool
+		walkCB = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
+				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+				if cbCache.isShadowed(node, "window") {
+					shadowedCount++
+				} else {
+					unshadowedCount++
+				}
+			}
+			return node.ForEachChild(walkCB)
+		}
+		walkCB(cbFile.AsNode())
+		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount, shadowedCount
+	}
+
+	steps128, fallbacks128, unshadowed128, shadowed128 := measureCallbacks(128)
+	steps256, fallbacks256, unshadowed256, shadowed256 := measureCallbacks(256)
+	if shadowed128 != 1 || unshadowed128 != 127 {
+		t.Fatalf("128 callbacks: got shadowed=%d unshadowed=%d, want 1, 127", shadowed128, unshadowed128)
+	}
+	if shadowed256 != 1 || unshadowed256 != 255 {
+		t.Fatalf("256 callbacks: got shadowed=%d unshadowed=%d, want 1, 255", shadowed256, unshadowed256)
+	}
+	// Only 2 fallback IsShadowedInFile calls regardless of chain length:
+	// 1 for the outer SourceFile scope + 1 for the single shadowed callback.
+	if fallbacks128 != 2 || fallbacks256 != 2 {
+		t.Fatalf("expected 2 IsShadowedInFile fallback calls (outer + shadowed), got 128=%d 256=%d", fallbacks128, fallbacks256)
+	}
+	// Strictly linear scaling: doubling N from 128 to 256 must increase anchorSteps by ~2x, never ~4x.
+	if steps256 > steps128*2+32 {
+		t.Fatalf("chained callbacks anchorSteps grew super-linearly: 128=%d 256=%d", steps128, steps256)
 	}
 }

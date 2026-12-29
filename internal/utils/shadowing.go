@@ -663,6 +663,12 @@ func IsShadowed(node *ast.Node, name string) bool {
 	return isShadowed(node, name, nil)
 }
 
+// IsShadowedInFile is like IsShadowed when the caller already holds the
+// enclosing SourceFile, avoiding an initial parent walk to locate it.
+func IsShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string) bool {
+	return isShadowedInFile(sf, node, name, nil)
+}
+
 // BoundContainerMayHaveBinding reports whether a bound binder container
 // (SourceFile, ModuleDeclaration, FunctionLike, ClassStaticBlockDeclaration,
 // Block, CaseBlock, etc.) has a symbol table entry that could correspond to a
@@ -880,7 +886,16 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 	if node == nil {
 		return false
 	}
-	sf := ast.GetSourceFileOfNode(node)
+	return isShadowedInFile(ast.GetSourceFileOfNode(node), node, name, scans)
+}
+
+func isShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string, scans *shadowScanCache) bool {
+	if node == nil {
+		return false
+	}
+	if sf == nil {
+		sf = ast.GetSourceFileOfNode(node)
+	}
 	bound := sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0
 	var varContainer *ast.Node
 	var varContainerChecked bool
