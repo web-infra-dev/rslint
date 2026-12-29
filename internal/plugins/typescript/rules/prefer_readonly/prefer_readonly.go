@@ -175,6 +175,11 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 
 	relation := cs.getTypeToClassRelation(modifierType)
 
+	if relation == relationNone {
+		cs.addVariableModificationByPropertySymbol(propAccess, name)
+		return
+	}
+
 	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
 		if cs.memberVariableWithConstructorModifications == nil {
 			cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
@@ -195,6 +200,49 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 		}
 		cs.staticVariableModifications.Add(name)
 	}
+}
+
+func (cs *classScope) addVariableModificationByPropertySymbol(propAccess *ast.PropertyAccessExpression, name string) {
+	propSym := cs.checker.GetSymbolAtLocation(propAccess.AsNode())
+	if propSym == nil {
+		return
+	}
+	if symbolHasDeclaration(propSym, cs.privateModifiableMembers[name]) {
+		if cs.constructorScopeDepth == directlyInsideConstructor &&
+			propAccess.Expression != nil &&
+			propAccess.Expression.Kind == ast.KindThisKeyword {
+			if cs.memberVariableWithConstructorModifications == nil {
+				cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableWithConstructorModifications.Add(name)
+		} else {
+			if cs.memberVariableModifications == nil {
+				cs.memberVariableModifications = utils.NewSetWithSizeHint[string](4)
+			}
+			cs.memberVariableModifications.Add(name)
+		}
+	}
+	if symbolHasDeclaration(propSym, cs.privateModifiableStatics[name]) {
+		if cs.staticVariableModifications == nil {
+			cs.staticVariableModifications = utils.NewSetWithSizeHint[string](4)
+		}
+		cs.staticVariableModifications.Add(name)
+	}
+}
+
+func symbolHasDeclaration(sym *ast.Symbol, decl *ast.Node) bool {
+	if sym == nil || decl == nil {
+		return false
+	}
+	if sym.ValueDeclaration() == decl {
+		return true
+	}
+	for _, d := range sym.Declarations() {
+		if d == decl {
+			return true
+		}
+	}
+	return false
 }
 
 func (cs *classScope) enterConstructor() {

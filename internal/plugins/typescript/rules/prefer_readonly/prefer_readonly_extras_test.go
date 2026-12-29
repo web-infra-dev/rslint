@@ -439,3 +439,355 @@ class CyclicBox<T extends U & typeof CyclicBox, U extends T> {
 		},
 	})
 }
+
+func TestPreferReadonlyConstrainedTypeParameters(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &PreferReadonlyRule, []rule_tester.ValidTestCase{
+		// Type parameter sharing the class name constrained to `this`.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<Box extends this>(other: Box) {
+    other.value = 1;
+  }
+}
+`},
+		// Type parameter constrained to `this` with a distinct name.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<T extends this>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		// Type parameter constrained to the enclosing class.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<T extends Box>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		// Write through a constrained type parameter inside a constructor is NOT a
+		// `this` initialization and would fail with TS2540 if marked `readonly`.
+		{Code: `
+class Box<T extends Box<T>> {
+  private value = 0;
+
+  constructor(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		// Static write through a type parameter constrained to `typeof Box`.
+		{Code: `
+class Box {
+  private static staticValue = 0;
+
+  set<T extends typeof Box>(other: T) {
+    other.staticValue = 1;
+  }
+}
+`},
+		// Static write through a type parameter constrained to `typeof Box` inside a constructor.
+		{Code: `
+class Box<T extends typeof Box> {
+  private static staticValue = 0;
+
+  constructor(other: T) {
+    other.staticValue = 1;
+  }
+}
+`},
+		// ES private fields (instance and static) written through constrained type parameters.
+		{Code: `
+class Box {
+  #value = 0;
+  static #staticValue = 0;
+
+  set<T extends this>(other: T) {
+    other.#value = 1;
+  }
+
+  setStatic<T extends typeof Box>(other: T) {
+    other.#staticValue = 1;
+  }
+}
+`},
+		// Constructor parameter property written through constrained type parameters.
+		{Code: `
+class Box {
+  constructor(private value: number) {}
+
+  set<T extends this>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		// Generic class instantiation preserves underlying property declaration identity.
+		{Code: `
+class Box<U> {
+  private value: U;
+
+  constructor(value: U) {
+    this.value = value;
+  }
+
+  set<T extends Box<U>>(other: T, next: U) {
+    other.value = next;
+  }
+}
+`},
+		// Type parameter constrained to a subclass inheriting the private field.
+		{Code: `
+class Base {
+  private value = 0;
+
+  set<T extends Derived>(other: T) {
+    other.value = 1;
+  }
+}
+class Derived extends Base {}
+`},
+		// Union of constrained type parameters resolving to the same private field.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<T extends this, U extends Box>(other: T | U) {
+    other.value = 1;
+  }
+}
+`},
+		// Compound assignment, increment, delete, and destructuring through constrained type parameters.
+		{Code: `
+class Box {
+  private a = 0;
+  private b = 0;
+  private c?: number = 0;
+  private d = 0;
+
+  set<T extends Box>(other: T, src: { d: number }) {
+    other.a += 1;
+    other.b++;
+    delete other.c;
+    ({ d: other.d } = src);
+  }
+}
+`},
+		// Type parameter constrained to `this & typeof Box` modifying both instance and static fields.
+		{Code: `
+class Box {
+  private value = 0;
+  private static staticValue = 0;
+
+  set<T extends this & typeof Box>(other: T) {
+    other.value = 1;
+    other.staticValue = 1;
+  }
+}
+`},
+	}, []rule_tester.InvalidTestCase{
+		// Static write through `<T extends typeof Box>` must NOT falsely mark a
+		// same-named instance private field as modified.
+		{
+			Code: `
+class Box {
+  private staticValue = 0;
+  private static staticValue = 0;
+
+  set<T extends typeof Box>(other: T) {
+    other.staticValue = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly staticValue = 0;
+  private static staticValue = 0;
+
+  set<T extends typeof Box>(other: T) {
+    other.staticValue = 1;
+  }
+}
+`},
+		},
+		// Instance write through `<T extends Box>` must NOT falsely mark a
+		// same-named static private field as modified.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static value = 0;
+
+  set<T extends Box>(other: T) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private value = 0;
+  private static readonly value = 0;
+
+  set<T extends Box>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Unrelated object literal type parameter with matching field name must still flag `readonly`.
+		{
+			Code: `
+class Box {
+  private value = 0;
+
+  set<T extends { value: number }>(other: T) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly value = 0;
+
+  set<T extends { value: number }>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Unrelated class type parameter with matching field name must still flag `readonly`.
+		{
+			Code: `
+class Other {
+  value = 0;
+}
+class Box {
+  private value = 0;
+
+  set<T extends Other>(other: T) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 6, Column: 3},
+			},
+			Output: []string{`
+class Other {
+  value = 0;
+}
+class Box {
+  private readonly value = 0;
+
+  set<T extends Other>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Outer/inner shadowed classes: writing to the outer class's field inside
+		// the inner class resolves to Outer.value, so Inner.value is still flagged.
+		{
+			Code: `
+class Outer {
+  private value = 0;
+
+  makeInner() {
+    this.value = 1;
+    const outerSelf = this;
+    return class Inner {
+      private value = 0;
+
+      mutate() {
+        outerSelf.value = 2;
+      }
+    };
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 9, Column: 7},
+			},
+			Output: []string{`
+class Outer {
+  private value = 0;
+
+  makeInner() {
+    this.value = 1;
+    const outerSelf = this;
+    return class Inner {
+      private readonly value = 0;
+
+      mutate() {
+        outerSelf.value = 2;
+      }
+    };
+  }
+}
+`},
+		},
+		// Read-only access through a constrained type parameter does not modify the field.
+		{
+			Code: `
+class Box {
+  private value = 0;
+
+  get<T extends Box>(other: T) {
+    return other.value;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly value = 0;
+
+  get<T extends Box>(other: T) {
+    return other.value;
+  }
+}
+`},
+		},
+		// Unmodified constructor parameter property when an unrelated generic object writes `.value`.
+		{
+			Code: `
+class Box {
+  constructor(private value: number) {}
+
+  set<T extends { value: number }>(other: T) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 15},
+			},
+			Output: []string{`
+class Box {
+  constructor(private readonly value: number) {}
+
+  set<T extends { value: number }>(other: T) {
+    other.value = 1;
+  }
+}
+`},
+		},
+	})
+}

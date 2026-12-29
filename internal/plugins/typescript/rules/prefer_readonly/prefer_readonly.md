@@ -58,6 +58,10 @@ When set to `true`, only checks members that are assigned an arrow function expr
 }
 ```
 
+## Differences from upstream
+
+- Writes through receivers typed as constrained type parameters (such as `set<T extends this>(other: T) { other.value = 1; }`, `set<T extends Box>(other: T) { other.value = 1; }`, or `set<T extends typeof Box>(other: T) { other.staticValue = 1; }`) are recognized as modifications when the accessed property symbol resolves directly to the class's private member declaration. Upstream only recognizes a type parameter when its name happens to match the enclosing class name (`set<Box extends this>`), and otherwise suggests adding `readonly` even though the resulting assignment fails TypeScript type checking (`TS2540`).
+
 ## Original Documentation
 
 - [typescript-eslint: prefer-readonly](https://typescript-eslint.io/rules/prefer-readonly)
