@@ -2057,12 +2057,16 @@ func findFirstNodeOfKind(t *testing.T, sourceFile *ast.SourceFile, kind ast.Kind
 }
 
 type countingReferenceResolver struct {
-	inner StaticReferenceResolver
-	calls int
+	inner     StaticReferenceResolver
+	calls     int
+	onResolve func(*ast.Node)
 }
 
 func (c *countingReferenceResolver) Resolve(node *ast.Node) *ast.Symbol {
 	c.calls++
+	if c.onResolve != nil {
+		c.onResolve(node)
+	}
 	return c.inner.Resolve(node)
 }
 
@@ -2601,18 +2605,49 @@ func TestPrimitiveConstantsRejectsMemberAccessAndLiteralCodeUnits(t *testing.T) 
 			uniqueSrc.WriteString(strconv.Itoa(i))
 			uniqueSrc.WriteString("\";\n")
 		}
+		for i := range n {
+			uniqueSrc.WriteString("p")
+			uniqueSrc.WriteString(strconv.Itoa(i))
+			uniqueSrc.WriteString(";\n")
+		}
 		uniqueSource := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/unique.js", PathKey: "/unique.js"}, uniqueSrc.String(), core.ScriptKindJS)
 		binder.BindSourceFile(uniqueSource)
-		uniqueResolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: uniqueSource.Locals}}
+		prefixLookups := 0
+		uniqueResolver := &countingReferenceResolver{
+			inner: &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: uniqueSource.Locals}},
+			onResolve: func(node *ast.Node) {
+				if node != nil && ast.IsIdentifier(node) && node.Text() == "prefix" {
+					prefixLookups++
+				}
+			},
+		}
 		uniqueEval := NewStaticStringEvaluatorWithPrimitiveConstants(nil, uniqueSource, uniqueResolver)
 
+		// Evaluate references to every derived constant twice on the same
+		// evaluator: both passes must resolve p0..p2047 and walk back to
+		// prefix's initializer, proving no per-symbol cache retains the 2,048
+		// concatenated strings across references.
 		stmts := uniqueSource.Statements.Nodes
-		for i := range n {
-			init := stmts[i+1].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
-			got, ok := uniqueEval.Eval(init)
-			want := prefix + strconv.Itoa(i)
-			if !ok || got != want {
-				t.Fatalf("Eval(p%d) = (len=%d, %v), want (len=%d, true)", i, len(got), ok, len(want))
+		if len(stmts) != 1+2*n {
+			t.Fatalf("len(stmts) = %d, want %d", len(stmts), 1+2*n)
+		}
+		for pass := 1; pass <= 2; pass++ {
+			for i := range n {
+				ref := stmts[1+n+i].AsExpressionStatement().Expression
+				got, ok := uniqueEval.EvalValue(ref)
+				want := prefix + strconv.Itoa(i)
+				gotStr, isStr := got.(string)
+				if !ok || !isStr || gotStr != want {
+					t.Fatalf("pass %d: EvalValue(p%d) = (%T len=%d, %v), want (string len=%d, true)", pass, i, got, len(gotStr), ok, len(want))
+				}
+			}
+			wantPrefixLookups := pass * n
+			if prefixLookups != wantPrefixLookups {
+				t.Fatalf("pass %d: prefix lookups = %d, want %d", pass, prefixLookups, wantPrefixLookups)
+			}
+			wantTotalLookups := pass * 2 * n
+			if uniqueResolver.calls != wantTotalLookups {
+				t.Fatalf("pass %d: total resolver calls = %d, want %d", pass, uniqueResolver.calls, wantTotalLookups)
 			}
 		}
 
