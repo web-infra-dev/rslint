@@ -23,9 +23,23 @@ func (state *staticEvaluationState) optionalChainShortCircuits(node *ast.Node, s
 func (state *staticEvaluationState) computeOptionalChainShortCircuit(node *ast.Node, staticEvaluator *StaticStringEvaluator) bool {
 	var input *ast.Node
 	switch node.Kind {
-	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+	case ast.KindPropertyAccessExpression:
+		if staticEvaluator.primitiveConstantsOnly {
+			if name := node.AsPropertyAccessExpression().Name(); name != nil && name.Kind == ast.KindPrivateIdentifier {
+				return false
+			}
+		}
+		input = utils.AccessExpressionObject(node)
+	case ast.KindElementAccessExpression:
+		if staticEvaluator.requirePureEvaluation &&
+			!staticEvaluator.evalCoercionOperand(node.AsElementAccessExpression().ArgumentExpression).ok {
+			return false
+		}
 		input = utils.AccessExpressionObject(node)
 	case ast.KindCallExpression:
+		if staticEvaluator.primitiveConstantsOnly {
+			return false
+		}
 		input = node.AsCallExpression().Expression
 	case ast.KindNonNullExpression:
 		input = node.AsNonNullExpression().Expression

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
@@ -77,7 +78,7 @@ func TestPureLiteralKeyEvaluation(t *testing.T) {
 		{`x = "a"`, "", false},
 		{`(x = 1, "a")`, "", false},
 		{`((+key, "f") + "oo")`, "", false},
-		{`null?.foo`, "", false},
+		{`null?.foo`, "undefined", true},
 		{`["a"]`, "", false},
 		// Fresh literal own data property reads
 		{`["assign"][0]`, "assign", true},
@@ -93,14 +94,44 @@ func TestPureLiteralKeyEvaluation(t *testing.T) {
 		{`"assign"[0]`, "a", true},
 		{`["a", "b"].length`, "2", true},
 		{`"abc".length`, "3", true},
+		// Optional reads on proven non-null fresh literals with own data properties
+		{`({ method: "assign" })?.method`, "assign", true},
+		{`({ m: "assign" })?.m`, "assign", true},
+		{`["assign"]?.[0]`, "assign", true},
+		{`({ a: { b: "assign" } })?.a?.b`, "assign", true},
+		{`({ a: { b: "assign" } })?.a.b`, "assign", true},
+		{`[["assign"]]?.[0]?.[0]`, "assign", true},
+		{`({ method: "assign" })?.["meth" + "od"]`, "assign", true},
+		{`[, "assign"]?.[1]`, "assign", true},
+		{`"assign"?.[0]`, "a", true},
+		{`["a", "b"]?.length`, "2", true},
+		{`"abc"?.length`, "3", true},
+		// Optional chains on proven pure nullish receivers short-circuit to undefined
+		{`(null)?.m`, "undefined", true},
+		{`(null)?.m ?? "assign"`, "assign", true},
+		{`(void 0)?.m`, "undefined", true},
+		{`(void 0)?.m ?? "assign"`, "assign", true},
+		{`(void 0)?.["m"] ?? "assign"`, "assign", true},
+		{`null?.a?.b ?? "assign"`, "assign", true},
+		{`null?.a.b ?? "assign"`, "assign", true},
+		{`({ m: null })?.m?.n`, "undefined", true},
+		{`({ m: null })?.m?.n ?? "assign"`, "assign", true},
+		{`({ m: void 0 })?.m?.n ?? "assign"`, "assign", true},
+		{`((null)?.m)?.n ?? "assign"`, "assign", true},
+		{`"😀".length`, "2", true},
+		{`"😀"[0] + "😀"[1]`, "😀", true},
 		// Impure literal subexpressions, getters/setters/methods, spreads, and prototype reads must stay rejected
 		{`({ get method() { sideEffect(); return "assign"; } }).method`, "", false},
+		{`({ get m() { return "assign"; } })?.m`, "", false},
 		{`({ set method(v) {}, method: "assign" }).method`, "", false},
 		{`({ fn() {}, method: "assign" }).method`, "", false},
 		{`[sideEffect(), "assign"][1]`, "", false},
+		{`[sideEffect(), "assign"]?.[1]`, "", false},
 		{`["assign", sideEffect()][0]`, "", false},
 		{`({ a: sideEffect(), method: "assign" }).method`, "", false},
+		{`({ m: sideEffect(), n: "assign" })?.n`, "", false},
 		{`({ method: "assign", a: sideEffect() }).method`, "", false},
+		{`({ n: "assign", m: sideEffect() })?.n`, "", false},
 		{`({ [sideEffect()]: 1, method: "assign" }).method`, "", false},
 		{`({ __proto__: { a: sideEffect() }, method: "assign" }).method`, "", false},
 		{`({ __proto__: proto, method: "assign" }).method`, "", false},
@@ -108,26 +139,41 @@ func TestPureLiteralKeyEvaluation(t *testing.T) {
 		{`({ ...{ a: sideEffect() }, method: "assign" }).method`, "", false},
 		{`[...["assign"]][0]`, "", false},
 		{`({}).toString`, "", false},
+		{`({})?.toString`, "", false},
 		{`({}).missing`, "", false},
+		{`({})?.missing`, "", false},
 		{`({}).missing ?? "assign"`, "", false},
+		{`({})?.missing ?? "assign"`, "", false},
 		{`({ __proto__: { method: "assign" } }).method`, "", false},
+		{`({ __proto__: { m: "assign" } })?.m`, "", false},
 		{`({ __proto__: "assign" }).__proto__`, "", false},
 		{`({ __proto__: null }).missing`, "", false},
 		{`[][0]`, "", false},
 		{`[][0] ?? "assign"`, "", false},
 		{`[, "assign"][0]`, "", false},
+		{`([, "assign"])?.[0]`, "", false},
 		{`[, "assign"][0] ?? "assign"`, "", false},
+		{`([, "assign"])?.[0] ?? "assign"`, "", false},
 		{`["assign"][1]`, "", false},
 		{`["assign"].toString`, "", false},
 		{`"a"[1]`, "", false},
+		{`"a"?.[1]`, "", false},
 		{`"a".toString`, "", false},
 		{`/a/.source`, "", false},
 		{`["assign"][[0]]`, "", false},
 		{`({ "[object Object]": "assign" })[{}]`, "", false},
 		{`({ "/a/": "assign" })[/a/]`, "", false},
-		{`({ method: "assign" })?.method`, "", false},
-		{`["assign"]?.[0]`, "", false},
+		{`(undefined)?.m`, "", false},
+		{`(undefined)?.m ?? "assign"`, "", false},
+		{`sideEffect()?.m ?? "assign"`, "", false},
+		{`null?.[sideEffect()] ?? "assign"`, "", false},
+		{`null?.[await 0] ?? "assign"`, "", false},
+		{`null?.().m ?? "assign"`, "", false},
+		{`((null)?.m).n ?? "assign"`, "", false},
+		{`(() => "assign")?.()`, "", false},
+		{`({ fn() { return "assign"; } })?.fn?.()`, "", false},
 		{`(true ? ["assign"] : [sideEffect()])[0]`, "", false},
+		{`(true ? { m: "assign" } : [sideEffect()])?.m`, "", false},
 		{`([["assign"]])[0]`, "", false},
 	} {
 		t.Run(test.key, func(t *testing.T) {
@@ -2412,6 +2458,293 @@ func TestStaticStringEvaluatorPrimitiveConstantsAndRegExpGuards(t *testing.T) {
 					assert.Equal(t, flags, tc.wantFlags)
 				}
 			})
+		}
+	})
+}
+
+func TestPrimitiveConstantsOptionalMemberAccess(t *testing.T) {
+	code := `
+const o = { m: "assign" };
+const n = null;
+const u = undefined;
+const s = "assign";
+const okObj = ({ m: "assign" })?.m;
+const okArr = ["assign"]?.[0];
+const okStr = "assign"?.[0];
+const okDirectObj = ({ m: "assign" }).m;
+const okDirectArr = ["assign"][0];
+const okDirectStr = "assign"[0];
+const okArrLen = ["a", "b"]?.length;
+const okStrLen = "abc"?.length;
+const okNullFallback = (null)?.m ?? "assign";
+const okVoidFallback = (void 0)?.["m"] ?? "assign";
+const okChainFallback = null?.a?.b ?? "assign";
+const okNestedNullFallback = ({ m: null })?.m?.n ?? "assign";
+const okNestedVoidFallback = ({ m: void 0 })?.m?.n ?? "assign";
+const nullShortCircuit = (null)?.m;
+const voidShortCircuit = (void 0)?.m;
+const nestedNullShortCircuit = ({ m: null })?.m?.n;
+const shortCircuitImpureKey = null?.[sideEffect()] ?? "assign";
+const badUndefinedFallback = (undefined)?.m ?? "assign";
+const badConstNullFallback = n?.m ?? "assign";
+const badConstUndefinedFallback = u?.m ?? "assign";
+const badScopedStr = s?.[0];
+const badScopedObj = o?.m;
+const badGetter = ({ get m() { return "assign"; } })?.m;
+const badSideEffect = ({ m: sideEffect(), n: "assign" })?.n;
+const badReceiverSideEffect = sideEffect()?.m ?? "assign";
+const badInherited = ({})?.toString;
+const badMissing = ({})?.missing;
+const badProto = ({ __proto__: { m: "assign" } })?.m;
+const badHole = ([, "assign"])?.[0];
+const badSpread = [...["assign"]]?.[0];
+const badOptionalCall = (() => "assign")?.();
+const badChainedCall = null?.().m ?? "assign";
+const badThrownChain = ((null)?.m).n ?? "assign";
+const badPrivate = null?.#priv ?? "assign";
+`
+	source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/optional.ts", PathKey: "/optional.ts"}, code, core.ScriptKindTS)
+	binder.BindSourceFile(source)
+
+	for _, mode := range []struct {
+		name      string
+		pure      bool
+		evaluator *StaticStringEvaluator
+	}{
+		{"literal-keys", false, NewStaticStringEvaluatorForLiteralKeys()},
+		{"pure-literal-keys", true, NewStaticStringEvaluatorForPureLiteralKeys()},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			shortCircuitImpureWant := "assign"
+			if mode.pure {
+				shortCircuitImpureWant = ""
+			}
+			for _, tc := range []struct {
+				name  string
+				want  string
+				known bool
+			}{
+				{"okObj", "assign", true},
+				{"okArr", "assign", true},
+				{"okStr", "a", true},
+				{"okDirectObj", "assign", true},
+				{"okDirectArr", "assign", true},
+				{"okDirectStr", "a", true},
+				{"okNullFallback", "assign", true},
+				{"okVoidFallback", "assign", true},
+				{"okChainFallback", "assign", true},
+				{"okNestedNullFallback", "assign", true},
+				{"okNestedVoidFallback", "assign", true},
+				{"nullShortCircuit", "", false},
+				{"voidShortCircuit", "", false},
+				{"nestedNullShortCircuit", "", false},
+				{"shortCircuitImpureKey", shortCircuitImpureWant, !mode.pure},
+				{"badUndefinedFallback", "", false},
+				{"badConstNullFallback", "", false},
+				{"badConstUndefinedFallback", "", false},
+				{"badScopedStr", "", false},
+				{"badScopedObj", "", false},
+				{"badGetter", "", false},
+				{"badSideEffect", "", false},
+				{"badReceiverSideEffect", "", false},
+				{"badInherited", "", false},
+				{"badMissing", "", false},
+				{"badProto", "", false},
+				{"badHole", "", false},
+				{"badSpread", "", false},
+				{"badOptionalCall", "", false},
+				{"badChainedCall", "", false},
+				{"badThrownChain", "", false},
+				{"badPrivate", "", false},
+			} {
+				got, ok := mode.evaluator.Eval(findVariableInitializer(t, source, tc.name))
+				if ok != tc.known || got != tc.want {
+					t.Errorf("Eval(%s) = (%q, %v), want (%q, %v)", tc.name, got, ok, tc.want, tc.known)
+				}
+			}
+
+			for _, tc := range []struct {
+				name string
+				want staticNumberValue
+			}{
+				{"okArrLen", 2},
+				{"okStrLen", 3},
+			} {
+				val, ok := mode.evaluator.EvalValue(findVariableInitializer(t, source, tc.name))
+				if !ok || val != tc.want {
+					t.Errorf("EvalValue(%s) = (%v, %v), want (%v, true)", tc.name, val, ok, tc.want)
+				}
+			}
+
+			for _, name := range []string{"nullShortCircuit", "voidShortCircuit", "nestedNullShortCircuit"} {
+				val, ok := mode.evaluator.EvalValue(findVariableInitializer(t, source, name))
+				if !ok || !staticValueUndefined(val) {
+					t.Errorf("EvalValue(%s) = (%v, %v), want (undefined, true)", name, val, ok)
+				}
+			}
+		})
+	}
+}
+
+func TestPrimitiveConstantsRejectsMemberAccessAndLiteralCodeUnits(t *testing.T) {
+	t.Run("primitive constants evaluator rejects member reads and optional chains without caching strings", func(t *testing.T) {
+		const n = 2048
+		prefix := strings.Repeat("a", n)
+		var uniqueSrc strings.Builder
+		uniqueSrc.WriteString("const prefix = \"")
+		uniqueSrc.WriteString(prefix)
+		uniqueSrc.WriteString("\";\n")
+		for i := range n {
+			uniqueSrc.WriteString("const p")
+			uniqueSrc.WriteString(strconv.Itoa(i))
+			uniqueSrc.WriteString(" = prefix + \"")
+			uniqueSrc.WriteString(strconv.Itoa(i))
+			uniqueSrc.WriteString("\";\n")
+		}
+		uniqueSource := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/unique.js", PathKey: "/unique.js"}, uniqueSrc.String(), core.ScriptKindJS)
+		binder.BindSourceFile(uniqueSource)
+		uniqueResolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: uniqueSource.Locals}}
+		uniqueEval := NewStaticStringEvaluatorWithPrimitiveConstants(nil, uniqueSource, uniqueResolver)
+
+		stmts := uniqueSource.Statements.Nodes
+		for i := range n {
+			init := stmts[i+1].AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0].AsVariableDeclaration().Initializer
+			got, ok := uniqueEval.Eval(init)
+			want := prefix + strconv.Itoa(i)
+			if !ok || got != want {
+				t.Fatalf("Eval(p%d) = (len=%d, %v), want (len=%d, true)", i, len(got), ok, len(want))
+			}
+		}
+
+		// Member accesses and optional chains (including local string constants
+		// with indirect suffixes) are rejected immediately in O(1) without
+		// evaluating or concatenating the receiver.
+		lettersCode := `
+const digit = "7";
+const suffix = digit;
+const letters = "` + strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 79)[:n-1] + `" + suffix;
+const idx = letters[0];
+const len = letters.length;
+const optIdx = letters?.[0];
+const optLen = letters?.length;
+const litArr = ["assign"][0];
+const litObj = ({ m: "assign" }).m;
+const litOptObj = ({ m: "assign" })?.m;
+const nullOpt = (null)?.m;
+const nullFallback = (null)?.m ?? "assign";
+const voidFallback = (void 0)?.["m"] ?? "assign";
+`
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/member_reject.js", PathKey: "/member_reject.js"}, lettersCode, core.ScriptKindJS)
+		binder.BindSourceFile(source)
+		resolver := &staticEvaluatorTestResolver{resolver: binder.NameResolver{Globals: source.Locals}}
+		eval := NewStaticStringEvaluatorWithPrimitiveConstants(nil, source, resolver)
+
+		for _, name := range []string{
+			"idx", "len", "optIdx", "optLen",
+			"litArr", "litObj", "litOptObj",
+			"nullOpt", "nullFallback", "voidFallback",
+		} {
+			node := findVariableInitializer(t, source, name)
+			if got, ok := eval.Eval(node); ok {
+				t.Errorf("Eval(%s) = (%q, true), want unknown", name, got)
+			}
+			if got, ok := eval.EvalValue(node); ok {
+				t.Errorf("EvalValue(%s) = (%v, true), want unknown", name, got)
+			}
+		}
+
+		// Rejecting letters?.[0] must not evaluate or allocate the concatenated string.
+		optIdxNode := findVariableInitializer(t, source, "optIdx")
+		allocs := testing.AllocsPerRun(50, func() {
+			if _, ok := eval.EvalValue(optIdxNode); ok {
+				t.Fatal("expected unknown for letters?.[0]")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("EvalValue(letters?.[0]) allocs = %v, want 0", allocs)
+		}
+	})
+
+	t.Run("zero-alloc staticStringCodeUnitAt handles ASCII, BMP, surrogate pairs, and lone surrogates", func(t *testing.T) {
+		code := `
+const u0 = "a\u00e9😀\uD83Dz"[0];
+const u1 = "a\u00e9😀\uD83Dz"[1];
+const u2 = "a\u00e9😀\uD83Dz"[2];
+const u3 = "a\u00e9😀\uD83Dz"[3];
+const u4 = "a\u00e9😀\uD83Dz"[4];
+const u5 = "a\u00e9😀\uD83Dz"[5];
+const u6 = "a\u00e9😀\uD83Dz"[6];
+const length = "a\u00e9😀\uD83Dz".length;
+const combined = "a\u00e9😀\uD83Dz"[2] + "a\u00e9😀\uD83Dz"[3];
+`
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/code_units.js", PathKey: "/code_units.js"}, code, core.ScriptKindJS)
+		sample := findVariableInitializer(t, source, "u0").AsElementAccessExpression().Expression.AsStringLiteral().Text
+		wantUnits := ecmascript.StringCodeUnits(sample)
+		if len(wantUnits) != 6 {
+			t.Fatalf("len(wantUnits) = %d, want 6", len(wantUnits))
+		}
+
+		for _, eval := range []*StaticStringEvaluator{
+			NewStaticStringEvaluatorForLiteralKeys(),
+			NewStaticStringEvaluatorForPureLiteralKeys(),
+		} {
+			for i := range wantUnits {
+				name := "u" + strconv.Itoa(i)
+				got, ok := eval.Eval(findVariableInitializer(t, source, name))
+				want := ecmascript.StringFromCodeUnits(wantUnits[i : i+1])
+				if !ok || got != want {
+					t.Errorf("Eval(%s) = (%x, %v), want (%x, true)", name, got, ok, want)
+				}
+			}
+			if val, ok := eval.EvalValue(findVariableInitializer(t, source, "u6")); ok {
+				t.Errorf("EvalValue(u6) = (%v, true), want unknown", val)
+			}
+			if val, ok := eval.EvalValue(findVariableInitializer(t, source, "length")); !ok || val != staticNumberValue(len(wantUnits)) {
+				t.Errorf("EvalValue(length) = (%v, %v), want (%d, true)", val, ok, len(wantUnits))
+			}
+			if got, ok := eval.Eval(findVariableInitializer(t, source, "combined")); !ok || got != "😀" {
+				t.Errorf("Eval(combined) = (%q, %v), want (\"😀\", true)", got, ok)
+			}
+		}
+
+		// Direct staticStringCodeUnitAt checks including negative/out-of-bounds
+		// and invalid UTF-8 fallback.
+		if _, ok := staticStringCodeUnitAt(sample, -1); ok {
+			t.Fatal("negative index should fail")
+		}
+		if _, ok := staticStringCodeUnitAt(sample, len(wantUnits)); ok {
+			t.Fatal("out-of-bounds index should fail")
+		}
+		if got, ok := staticStringCodeUnitAt("\xff", 0); !ok || got != string(utf8.RuneError) {
+			t.Fatalf("invalid UTF-8 byte = (%q, %v), want (%q, true)", got, ok, string(utf8.RuneError))
+		}
+
+		// Indexing ASCII, BMP, and lone-surrogate slices allocates 0 times.
+		longASCII := strings.Repeat("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 79)[:2048]
+		if allocs := testing.AllocsPerRun(50, func() {
+			got, ok := staticStringCodeUnitAt(longASCII, 2047)
+			if !ok || got != longASCII[2047:2048] {
+				t.Fatalf("staticStringCodeUnitAt(ASCII) = (%q, %v)", got, ok)
+			}
+		}); allocs != 0 {
+			t.Fatalf("staticStringCodeUnitAt(ASCII) allocs = %v, want 0", allocs)
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			got, ok := staticStringCodeUnitAt(sample, 1)
+			if !ok || got != "\u00e9" {
+				t.Fatalf("staticStringCodeUnitAt(BMP) = (%q, %v)", got, ok)
+			}
+		}); allocs != 0 {
+			t.Fatalf("staticStringCodeUnitAt(BMP) allocs = %v, want 0", allocs)
+		}
+		wantLone := ecmascript.StringFromCodeUnits(wantUnits[4:5])
+		if allocs := testing.AllocsPerRun(50, func() {
+			got, ok := staticStringCodeUnitAt(sample, 4)
+			if !ok || got != wantLone {
+				t.Fatalf("staticStringCodeUnitAt(lone surrogate) = (%x, %v)", got, ok)
+			}
+		}); allocs != 0 {
+			t.Fatalf("staticStringCodeUnitAt(lone surrogate) allocs = %v, want 0", allocs)
 		}
 	})
 }

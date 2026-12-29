@@ -1,19 +1,21 @@
 package staticeval
 
 import (
-	"github.com/web-infra-dev/rslint/internal/utils"
 	"math"
 	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/evaluator"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -34,6 +36,7 @@ type StaticStringEvaluator struct {
 	referenceResolver      StaticReferenceResolver
 	evaluator              evaluator.Evaluator
 	primitiveConstantsOnly bool
+	allowLiteralOwnMembers bool
 	requirePureEvaluation  bool
 	resolveIdentifiers     bool
 	resolving              map[*ast.Symbol]bool
@@ -96,6 +99,7 @@ func (e *StaticStringEvaluator) fresh() *StaticStringEvaluator {
 	view.GlobalAccess = e.GlobalAccess
 	view.HasBlockFunctionCopy = e.HasBlockFunctionCopy
 	view.primitiveConstantsOnly = e.primitiveConstantsOnly
+	view.allowLiteralOwnMembers = e.allowLiteralOwnMembers
 	view.requirePureEvaluation = e.requirePureEvaluation
 	view.resolveIdentifiers = e.resolveIdentifiers
 	return view
@@ -137,6 +141,7 @@ func NewStaticStringEvaluatorWithoutScope() *StaticStringEvaluator {
 func NewStaticStringEvaluatorForLiteralKeys() *StaticStringEvaluator {
 	e := NewStaticStringEvaluatorWithoutScope()
 	e.primitiveConstantsOnly = true
+	e.allowLiteralOwnMembers = true
 	return e
 }
 
@@ -667,12 +672,19 @@ func (staticEvaluator *StaticStringEvaluator) EvalStringValue(node *ast.Node) (s
 }
 
 func (staticEvaluator *StaticStringEvaluator) evalUncachedValue(node *ast.Node) staticEvalResult {
-	// Calls, tagged templates, and optional chains can invoke arbitrary code or
-	// short-circuit unevaluated operands; access expressions under
-	// primitiveConstantsOnly are restricted to own data properties in
-	// evalMemberAccess.
-	if staticEvaluator.primitiveConstantsOnly && (ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node) || ast.IsOptionalChain(node)) {
-		return staticEvalResult{}
+	// A call or property read can yield an arbitrary value. Even a fresh
+	// literal can inherit a property, and global constructors are writable.
+	// Literal-key evaluators (allowLiteralOwnMembers) narrow this to allow own
+	// data property reads and pure nullish optional member short-circuits on
+	// fresh literals.
+	if staticEvaluator.primitiveConstantsOnly {
+		if !staticEvaluator.allowLiteralOwnMembers {
+			if ast.IsAccessExpression(node) || ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node) || ast.IsOptionalChain(node) {
+				return staticEvalResult{}
+			}
+		} else if ast.IsCallExpression(node) || ast.IsTaggedTemplateExpression(node) {
+			return staticEvalResult{}
+		}
 	}
 	if staticEvaluator.evaluation.optionalChainShortCircuits(node, staticEvaluator) {
 		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
@@ -1764,7 +1776,7 @@ func (staticEvaluator *StaticStringEvaluator) evalArrayLiteralValue(node *ast.No
 		return staticArrayValue{}, false
 	}
 	if slices.ContainsFunc(array.Elements.Nodes, ast.IsSpreadElement) {
-		if staticEvaluator.requirePureEvaluation || (staticEvaluator.primitiveConstantsOnly && staticEvaluator.sourceFile == nil) {
+		if staticEvaluator.requirePureEvaluation || staticEvaluator.allowLiteralOwnMembers {
 			return staticArrayValue{}, false
 		}
 		values, ok := staticEvaluator.evalElementValues(array.Elements.Nodes)
@@ -2017,11 +2029,11 @@ func staticOwnMemberValue(object any, key string) staticEvalResult {
 		if !ok {
 			return staticEvalResult{}
 		}
-		units := ecmascript.StringCodeUnits(str)
-		if index >= len(units) {
+		unit, ok := staticStringCodeUnitAt(str, index)
+		if !ok {
 			return staticEvalResult{}
 		}
-		return staticEvalResult{value: ecmascript.StringFromCodeUnits(units[index : index+1]), ok: true}
+		return staticEvalResult{value: unit, ok: true}
 	}
 	return staticEvalResult{}
 }
@@ -2146,11 +2158,63 @@ func staticStringMemberValue(s string, key string) staticEvalResult {
 		}
 		return staticEvalResult{}
 	}
-	units := ecmascript.StringCodeUnits(s)
-	if index >= len(units) {
+	unit, ok := staticStringCodeUnitAt(s, index)
+	if !ok {
 		return staticEvalResult{value: staticUndefinedValue{}, ok: true}
 	}
-	return staticEvalResult{value: ecmascript.StringFromCodeUnits(units[index : index+1]), ok: true}
+	return staticEvalResult{value: unit, ok: true}
+}
+
+// staticStringCodeUnitAt returns the index-th UTF-16 code unit of s without
+// allocating a full []uint16 slice.
+func staticStringCodeUnitAt(s string, index int) (string, bool) {
+	if index < 0 || index >= len(s) {
+		return "", false
+	}
+	unitIndex := 0
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			if unitIndex == index {
+				return s[i : i+1], true
+			}
+			unitIndex++
+			i++
+			continue
+		}
+		r, size := ecmascript.DecodeStringRune(s[i:])
+		if r > 0xFFFF {
+			if unitIndex == index || unitIndex+1 == index {
+				high, low := utf16.EncodeRune(r)
+				if unitIndex == index {
+					return stringFromCodeUnit(uint16(high)), true
+				}
+				return stringFromCodeUnit(uint16(low)), true
+			}
+			unitIndex += 2
+		} else {
+			if unitIndex == index {
+				if r == utf8.RuneError && size == 1 {
+					return string(utf8.RuneError), true
+				}
+				return s[i : i+size], true
+			}
+			unitIndex++
+		}
+		i += size
+	}
+	return "", false
+}
+
+func stringFromCodeUnit(unit uint16) string {
+	if unit >= 0xD800 && unit <= 0xDFFF {
+		buf := [3]byte{
+			byte(0xE0 | unit>>12),
+			byte(0x80 | unit>>6&0x3F),
+			byte(0x80 | unit&0x3F),
+		}
+		return string(buf[:])
+	}
+	return string(rune(unit))
 }
 
 func staticObjectOwnProperty(object *staticObjectValue, key string) (any, bool) {

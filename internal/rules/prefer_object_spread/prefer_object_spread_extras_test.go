@@ -81,6 +81,23 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			{Code: `const copy = Object[({ __proto__: { method: "assign" } }).method]({}, source);`},
 			{Code: `const copy = Object[({ __proto__: { a: sideEffect() }, method: "assign" }).method]({}, source);`},
 			{Code: `const copy = Object[["assign"][[0]]]({}, source);`},
+			// ---- Optional-chain computed keys still reject getters, side effects,
+			// inherited properties, array holes, non-matching nullish results,
+			// optional calls, and scoped variables ----
+			{Code: `const copy = Object[({ get m() { return "assign"; } })?.m]({}, source);`},
+			{Code: `const copy = Object[({ m: sideEffect(), n: "assign" })?.n]({}, source);`},
+			{Code: `const copy = Object[sideEffect()?.m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[null?.[sideEffect()] ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[({})?.toString]({}, source);`},
+			{Code: `const copy = Object[([, "assign"])?.[0]]({}, source);`},
+			{Code: `const copy = Object[(null)?.m]({}, source);`},
+			{Code: `const copy = Object[(undefined)?.m]({}, source);`},
+			{Code: `const copy = Object[(undefined)?.m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[(() => "assign")?.()]({}, source);`},
+			{Code: `const copy = Object[null?.().m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[((null)?.m).n ?? "assign"]({}, source);`},
+			{Code: `const o = { m: "assign" }; const copy = Object[o?.m]({}, source);`},
+			{Code: `const x = null; const copy = Object[x?.m ?? "assign"]({}, source);`},
 
 			// ---- Alias tracking: a computed destructured property name that
 			// cannot be statically folded must not match ----
@@ -404,6 +421,41 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Output: []string{`const copy = { ...source};`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
 			},
+			{
+				Code:   `const copy = Object[({m:"assign"})?.m]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[["assign"]?.[0]]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(null)?.m ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(void 0)?.m ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(void 0)?.["m"] ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[null?.a?.b ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[({ m: null })?.m?.n ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
 
 			// ---- Alias tracking: `Object` receiver reached through a
 			// multi-hop alias chain (P -> O -> Object) ----
@@ -434,6 +486,16 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Code:   `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = merge({}, source);`,
 				Output: []string{`const { [ ({method:"assign"}).method ]: merge } = Object; const copy = { ...source};`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 72}},
+			},
+			{
+				Code:   `const { [ ({m:"assign"})?.m ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ({m:"assign"})?.m ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 63}},
+			},
+			{
+				Code:   `const { [ ["assign"]?.[0] ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ["assign"]?.[0] ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 61}},
 			},
 
 			// ---- Global-object entries: window / self / global alongside the
@@ -835,6 +897,99 @@ const { [ ({ get method() { sideEffect(); return 'assign'; } }).method ]: merge 
 const copy = merge({}, source);
 `,
 		},
+		{
+			name: "optional-getter-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ get m() { return 'assign'; } })?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-property-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ m: sideEffect(), n: 'assign' })?.n]({}, source);
+`,
+		},
+		{
+			name: "optional-inherited-property",
+			code: `
+const source = { x: 1 };
+const copy = Object[({})?.toString]({}, source);
+`,
+		},
+		{
+			name: "optional-array-hole",
+			code: `
+const source = { x: 1 };
+const copy = Object[([, 'assign'])?.[0]]({}, source);
+`,
+		},
+		{
+			name: "optional-null-receiver",
+			code: `
+const source = { x: 1 };
+const copy = Object[(null)?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-undefined-receiver",
+			code: `
+const source = { x: 1 };
+const copy = Object[(undefined)?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-call",
+			code: `
+const source = { x: 1 };
+const copy = Object[(() => 'assign')?.()]({}, source);
+`,
+		},
+		{
+			name: "optional-scoped-var",
+			code: `
+const source = { x: 1 };
+const o = { m: 'assign' };
+const copy = Object[o?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-scoped-null-fallback",
+			code: `
+const source = { x: 1 };
+const x = null;
+const copy = Object[x?.m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-receiver-side-effect-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[sideEffect()?.m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-element-key-side-effect-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[null?.[sideEffect()] ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-call-chain-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[null?.().m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-undefined-identifier-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[(undefined)?.m ?? 'assign']({}, source);
+`,
+		},
 	}
 
 	for _, tc := range safeCases {
@@ -868,6 +1023,36 @@ const copy = merge({}, source);
 		{
 			name:       "pure-object-property-computed-key",
 			code:       `const copy = Object[({method:"assign"}).method]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-object-property-computed-key",
+			code:       `const copy = Object[({m:"assign"})?.m]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-array-element-computed-key",
+			code:       `const copy = Object[["assign"]?.[0]]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-null-fallback-computed-key",
+			code:       `const copy = Object[(null)?.m ?? "assign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-void-fallback-computed-key",
+			code:       `const copy = Object[(void 0)?.["m"] ?? "assign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-nested-null-chain-fallback-computed-key",
+			code:       `const copy = Object[null?.a?.b ?? "assign"]({}, source);`,
 			wantFixed:  `const copy = { ...source};`,
 			wantColumn: 14,
 		},
