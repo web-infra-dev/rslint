@@ -133,38 +133,45 @@ func typeAccessor(member *ast.Node) bool {
 	return member.Kind == ast.KindGetAccessor || member.Kind == ast.KindSetAccessor
 }
 
+func buildGroupedAccessorPairsListeners(ctx rule.RuleContext, opts Options) rule.RuleListeners {
+	headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
+	listeners := rule.RuleListeners{
+		ast.KindObjectLiteralExpression: func(node *ast.Node) {
+			object := node.AsObjectLiteralExpression()
+			if object != nil && object.Properties != nil {
+				checkList(ctx, headLocator, object.Properties.Nodes, opts, typeAccessor)
+			}
+		},
+		ast.KindClassDeclaration: func(node *ast.Node) {
+			members := utils.ESTreeMembers(node.Members())
+			checkList(ctx, headLocator, members, opts, func(member *ast.Node) bool {
+				return concreteAccessor(member) && !ast.IsStatic(member)
+			})
+			checkList(ctx, headLocator, members, opts, func(member *ast.Node) bool {
+				return concreteAccessor(member) && ast.IsStatic(member)
+			})
+		},
+	}
+	listeners[ast.KindClassExpression] = listeners[ast.KindClassDeclaration]
+	if opts.EnforceForTSTypes {
+		listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
+			checkList(ctx, headLocator, node.Members(), opts, typeAccessor)
+		}
+		listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
+			checkList(ctx, headLocator, node.Members(), opts, typeAccessor)
+		}
+	}
+	return listeners
+}
+
 var GroupedAccessorPairsRule = rule.Rule{
 	Name:   "grouped-accessor-pairs",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
-		listeners := rule.RuleListeners{
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				object := node.AsObjectLiteralExpression()
-				if object != nil && object.Properties != nil {
-					checkList(ctx, headLocator, object.Properties.Nodes, opts, typeAccessor)
-				}
-			},
-			ast.KindClassDeclaration: func(node *ast.Node) {
-				members := utils.ESTreeMembers(node.Members())
-				checkList(ctx, headLocator, members, opts, func(member *ast.Node) bool {
-					return concreteAccessor(member) && !ast.IsStatic(member)
-				})
-				checkList(ctx, headLocator, members, opts, func(member *ast.Node) bool {
-					return concreteAccessor(member) && ast.IsStatic(member)
-				})
-			},
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "set") {
+			return nil
 		}
-		listeners[ast.KindClassExpression] = listeners[ast.KindClassDeclaration]
-		if opts.EnforceForTSTypes {
-			listeners[ast.KindInterfaceDeclaration] = func(node *ast.Node) {
-				checkList(ctx, headLocator, node.Members(), opts, typeAccessor)
-			}
-			listeners[ast.KindTypeLiteral] = func(node *ast.Node) {
-				checkList(ctx, headLocator, node.Members(), opts, typeAccessor)
-			}
-		}
-		return listeners
+		return buildGroupedAccessorPairsListeners(ctx, parseOptions(options))
 	},
 }

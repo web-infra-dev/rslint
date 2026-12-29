@@ -2,7 +2,6 @@ package constructor_super
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
 // Facts describe the value on successful evaluation; they never skip effects.
@@ -208,10 +207,7 @@ func (a *analyzer) propertyKey(n *ast.Node) (string, bool) {
 	if n.Kind == ast.KindIdentifier || n.Kind == ast.KindStringLiteral {
 		return n.Text(), true
 	}
-	if a.truth == nil {
-		a.truth = staticeval.NewStaticStringEvaluatorWithoutScope()
-	}
-	return a.truth.EvalPropertyName(n)
+	return a.truthEvaluator().EvalPropertyName(n)
 }
 
 // Assignment patterns prepare a scalar reference before getting the element

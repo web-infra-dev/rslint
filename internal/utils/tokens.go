@@ -1028,15 +1028,22 @@ func CanTokenTextsBeAdjacent(left string, right string) bool {
 	// keyword, or digit (while still allowing `.`, `?.`, and `...` before
 	// identifiers).
 	if (leftIsIdentPart && rightRune == '/' && startsWithRegularExpressionLiteral(right)) ||
-		(leftRune == '/' && rightIsIdentPart && endsWithRegularExpressionLiteral(left)) ||
 		(endsWithTrailingDecimalPoint(left) && rightIsIdentPart) {
 		return false
 	}
 	if (leftRune == '+' && rightRune == '+') || (leftRune == '-' && rightRune == '-') {
 		return false
 	}
-	if leftRune == '/' && (rightRune == '/' || rightRune == '*') {
-		return false
+	if leftRune == '/' {
+		if rightIsIdentPart {
+			return !endsWithRegularExpressionLiteral(left)
+		}
+		// Only a `/` punctuator can merge with a following `/` or `*` into a
+		// comment delimiter; the closing `/` of a regex literal already ends
+		// its token (e.g. `/a/**b` is exponentiation, not `/*`).
+		if rightRune == '/' || rightRune == '*' {
+			return endsWithRegularExpressionLiteral(left)
+		}
 	}
 	return true
 }

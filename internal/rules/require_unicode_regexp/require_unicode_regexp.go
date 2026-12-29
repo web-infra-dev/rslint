@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 //go:embed require_unicode_regexp.schema.json
@@ -208,7 +209,7 @@ var RequireUnicodeRegexpRule = rule.Rule{
 		var evaluator *staticeval.StaticStringEvaluator
 		getEvaluator := func() *staticeval.StaticStringEvaluator {
 			if evaluator == nil {
-				evaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
+				evaluator = rulectx.For(ctx)
 			}
 			return evaluator
 		}

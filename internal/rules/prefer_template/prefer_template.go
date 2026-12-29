@@ -10,59 +10,70 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+type preferTemplateState struct {
+	ctx rule.RuleContext
+	// Tracks concat chains already reported, keyed by the top binary
+	// expression's position, so nested literals don't double-report.
+	reported map[int]bool
+}
+
+func (s *preferTemplateState) checkForStringConcat(node *ast.Node) {
+	if !utils.IsStringLiteralOrTemplate(node) {
+		return
+	}
+	// Walk past the paren wrapper (if any) to find the logical parent.
+	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
+	if !utils.IsPlusBinaryExpression(parent) {
+		return
+	}
+	top := getTopConcatBinaryExpression(parent)
+	if s.reported[top.Pos()] {
+		return
+	}
+	if s.reported == nil {
+		s.reported = map[int]bool{}
+	}
+	s.reported[top.Pos()] = true
+
+	if !hasNonStringLiteral(top) {
+		return
+	}
+
+	msg := rule.RuleMessage{
+		Id:          "unexpectedStringConcatenation",
+		Description: "Unexpected string concatenation.",
+	}
+
+	ctx := s.ctx
+	ctx.ReportNodeWithDeferredFixes(top, msg, func() []rule.RuleFix {
+		// Octal / non-octal-decimal escape sequences can't be represented
+		// in a template literal, so skip the autofix in that case.
+		if hasOctalOrNonOctalDecimalEscape(ctx.SourceFile, top) {
+			return nil
+		}
+
+		prefix := ""
+		if utils.NeedsSemicolonBefore(ctx.SourceFile, top, "`") {
+			prefix = ";"
+		}
+		fixed := prefix + toTemplateLiteral(ctx.SourceFile, top, "", "")
+		return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, top, fixed)}
+	})
+}
+
 // https://eslint.org/docs/latest/rules/prefer-template
 var PreferTemplateRule = rule.Rule{
 	Name:   "prefer-template",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Tracks concat chains already reported, keyed by the top binary
-		// expression's position, so nested literals don't double-report.
-		reported := map[int]bool{}
-
-		checkForStringConcat := func(node *ast.Node) {
-			if !utils.IsStringLiteralOrTemplate(node) {
-				return
-			}
-			// Walk past the paren wrapper (if any) to find the logical parent.
-			parent := ast.WalkUpParenthesizedExpressions(node.Parent)
-			if !utils.IsPlusBinaryExpression(parent) {
-				return
-			}
-			top := getTopConcatBinaryExpression(parent)
-			if reported[top.Pos()] {
-				return
-			}
-			reported[top.Pos()] = true
-
-			if !hasNonStringLiteral(top) {
-				return
-			}
-
-			msg := rule.RuleMessage{
-				Id:          "unexpectedStringConcatenation",
-				Description: "Unexpected string concatenation.",
-			}
-
-			ctx.ReportNodeWithDeferredFixes(top, msg, func() []rule.RuleFix {
-				// Octal / non-octal-decimal escape sequences can't be represented
-				// in a template literal, so skip the autofix in that case.
-				if hasOctalOrNonOctalDecimalEscape(ctx.SourceFile, top) {
-					return nil
-				}
-
-				prefix := ""
-				if utils.NeedsSemicolonBefore(ctx.SourceFile, top, "`") {
-					prefix = ";"
-				}
-				fixed := prefix + toTemplateLiteral(ctx.SourceFile, top, "", "")
-				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, top, fixed)}
-			})
+		if !strings.ContainsRune(ctx.SourceFile.Text(), '+') {
+			return nil
 		}
-
+		state := &preferTemplateState{ctx: ctx}
 		return rule.RuleListeners{
-			ast.KindStringLiteral:                 checkForStringConcat,
-			ast.KindNoSubstitutionTemplateLiteral: checkForStringConcat,
-			ast.KindTemplateExpression:            checkForStringConcat,
+			ast.KindStringLiteral:                 state.checkForStringConcat,
+			ast.KindNoSubstitutionTemplateLiteral: state.checkForStringConcat,
+			ast.KindTemplateExpression:            state.checkForStringConcat,
 		}
 	},
 }
@@ -107,13 +118,20 @@ func hasNonStringLiteral(node *ast.Node) bool {
 // literal produces output that begins with a `${...}` interpolation. When
 // true, the preceding operand can "absorb" extra text into that interpolation.
 func startsWithTemplateCurly(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
 	case ast.KindBinaryExpression:
 		return startsWithTemplateCurly(node.AsBinaryExpression().Left)
 	case ast.KindTemplateExpression:
+		head := node.AsTemplateExpression().Head
 		// Head is empty iff the template starts directly with `${`.
-		return node.AsTemplateExpression().Head.Text() == ""
+		return head != nil && head.Text() == ""
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		return false
 	}
@@ -124,15 +142,27 @@ func startsWithTemplateCurly(node *ast.Node) bool {
 // endsWithTemplateCurly reports whether converting node to a template literal
 // produces output that ends with a `${...}` interpolation.
 func endsWithTemplateCurly(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
 	case ast.KindBinaryExpression:
+		// Intentionally mirrors ESLint's lib/rules/prefer-template.js, which
+		// delegates to startsWithTemplateCurly(node.right) and is locked in by
+		// upstream test `'a' + ('b' + 'c' + 'd' + (e + 'f') + 'g' +'h' + 'i') + j`.
 		return startsWithTemplateCurly(node.AsBinaryExpression().Right)
 	case ast.KindTemplateExpression:
-		spans := node.AsTemplateExpression().TemplateSpans.Nodes
-		lastSpan := spans[len(spans)-1].AsTemplateSpan()
+		templateSpans := node.AsTemplateExpression().TemplateSpans
+		if templateSpans == nil || len(templateSpans.Nodes) == 0 {
+			return false
+		}
+		lastSpan := templateSpans.Nodes[len(templateSpans.Nodes)-1].AsTemplateSpan()
 		// A trailing `${...}` leaves the final tail quasi empty.
-		return lastSpan.Literal.Text() == ""
+		return lastSpan != nil && lastSpan.Literal != nil && lastSpan.Literal.Text() == ""
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
 		return false
 	}

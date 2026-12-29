@@ -284,6 +284,57 @@ func TestPreferRegexLiteralsExtras(t *testing.T) {
 					}},
 				}},
 			},
+			// Leading keyword adjacency when callee is parenthesized.
+			{
+				Code: "function f() { return(RegExp)('foo'); }",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedRegExp",
+					Line:      1,
+					Column:    22,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceWithLiteral",
+						Output:    "function f() { return /foo/; }",
+					}},
+				}},
+			},
+			// Regex closing slash followed by exponentiation/division does not start a comment.
+			{
+				Code: "a/RegExp('foo')**b",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedRegExp",
+					Line:      1,
+					Column:    3,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceWithLiteral",
+						Output:    "a/ /foo/**b",
+					}},
+				}},
+			},
+			{
+				Code: "a/RegExp('foo', 'g')in b",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedRegExp",
+					Line:      1,
+					Column:    3,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceWithLiteral",
+						Output:    "a/ /foo/g in b",
+					}},
+				}},
+			},
+			// Unicode-escaped RegExp identifier still passes the pre-filter gate.
+			{
+				Code: `new \u0052egExp('a');`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "unexpectedRegExp",
+					Line:      1,
+					Column:    1,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceWithLiteral",
+						Output:    "/a/;",
+					}},
+				}},
+			},
 
 			// Unicode 16/17 scripts are accepted starting in ES2023 (matching regexpp/ESLint 10),
 			// so ES2022 must report without offering an unparsable regex literal suggestion.
@@ -393,5 +444,17 @@ func TestPreferRegexLiteralsEditDemand(t *testing.T) {
 		suggestions[0].Message.Id != "replaceWithLiteral" ||
 		len(suggestions[0].Fixes()) != 1 {
 		t.Fatalf("unexpected suggestions: %#v", suggestions)
+	}
+}
+
+func TestPreferRegexLiteralsListenerGate(t *testing.T) {
+	t.Parallel()
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-regexp.ts",
+		PathKey:  "/no-regexp.ts",
+	}, "const x = foo(1) + new Bar(2);", core.ScriptKindTS)
+	if listeners := PreferRegexLiteralsRule.Run(rule.RuleContext{SourceFile: sf}, nil); len(listeners) != 0 {
+		t.Fatalf("without 'RegExp': expected 0 listeners, got %d", len(listeners))
 	}
 }

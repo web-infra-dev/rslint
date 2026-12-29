@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/accessor"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 )
 
@@ -115,98 +116,8 @@ func reportGetterReturn(ctx rule.RuleContext, funcNode *ast.Node, opts Options) 
 	ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, funcNode), message)
 }
 
-// isGlobalReference checks the effective global scope rather than TypeScript's
-// default libraries, so Reflect follows ecmaVersion and authored overrides.
-func isGlobalReference(node *ast.Node, ctx rule.RuleContext) bool {
-	if node == nil || node.Kind != ast.KindIdentifier {
-		return false
-	}
-	name := node.AsIdentifier().Text
-	if !ctx.Globals.Access(name).IsDeclared() {
-		return false
-	}
-	if ctx.Refs != nil {
-		if symbol := ctx.Refs.Resolve(node); symbol != nil {
-			return !utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile)
-		}
-	}
-	return !utils.IsShadowed(node, name)
-}
-
-// matchGlobalMethodCall checks for an unshadowed global object method call.
-// It accepts dot/bracket access, optional chaining, and parentheses, matching
-// ESLint's isSpecificMemberAccess and SourceCode#isGlobalReference checks.
-func matchGlobalMethodCall(callNode *ast.Node, ctx rule.RuleContext, objectName, methodName string) bool {
-	callee := ast.SkipParentheses(callNode.Expression())
-	if callee == nil {
-		return false
-	}
-
-	var object *ast.Node
-	var name string
-	switch callee.Kind {
-	case ast.KindPropertyAccessExpression:
-		object = callee.Expression()
-		if property := callee.Name(); property != nil && property.Kind == ast.KindIdentifier {
-			name = property.AsIdentifier().Text
-		}
-	case ast.KindElementAccessExpression:
-		object = callee.Expression()
-		argument := ast.SkipParentheses(callee.AsElementAccessExpression().ArgumentExpression)
-		if value, ok := utils.GetStaticExpressionValue(argument); ok {
-			name = value
-		}
-	default:
-		return false
-	}
-
-	object = ast.SkipParentheses(object)
-	return name == methodName && object != nil && object.Kind == ast.KindIdentifier &&
-		object.AsIdentifier().Text == objectName && isGlobalReference(object, ctx)
-}
-
-func isPropertyDescriptor(node *ast.Node, ctx rule.RuleContext) bool {
-	if node == nil || node.Kind != ast.KindObjectLiteralExpression {
-		return false
-	}
-
-	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
-	if parent == nil {
-		return false
-	}
-
-	// Direct descriptor: the third argument of Object.defineProperty or
-	// Reflect.defineProperty.
-	if parent.Kind == ast.KindCallExpression {
-		args := parent.Arguments()
-		if len(args) >= 3 && ast.SkipParentheses(args[2]) == node &&
-			(matchGlobalMethodCall(parent, ctx, "Object", "defineProperty") ||
-				matchGlobalMethodCall(parent, ctx, "Reflect", "defineProperty")) {
-			return true
-		}
-	}
-
-	// Nested descriptor: a property value in the second argument of
-	// Object.create or Object.defineProperties.
-	if parent.Kind != ast.KindPropertyAssignment || ast.SkipParentheses(parent.Initializer()) != node {
-		return false
-	}
-	properties := ast.WalkUpParenthesizedExpressions(parent.Parent)
-	if properties == nil || properties.Kind != ast.KindObjectLiteralExpression {
-		return false
-	}
-	call := ast.WalkUpParenthesizedExpressions(properties.Parent)
-	if call == nil || call.Kind != ast.KindCallExpression {
-		return false
-	}
-	args := call.Arguments()
-	return len(args) >= 2 && ast.SkipParentheses(args[1]) == properties &&
-		(matchGlobalMethodCall(call, ctx, "Object", "create") ||
-			matchGlobalMethodCall(call, ctx, "Object", "defineProperties"))
-}
-
 func checkPropertyDescriptor(ctx rule.RuleContext, node *ast.Node, opts Options) {
-	if !isPropertyDescriptor(node, ctx) {
+	if !accessor.IsPropertyDescriptor(ctx, node, true) {
 		return
 	}
 
@@ -222,7 +133,7 @@ func checkPropertyDescriptor(ctx rule.RuleContext, node *ast.Node, opts Options)
 		var getter *ast.Node
 		switch property.Kind {
 		case ast.KindPropertyAssignment:
-			getter = ast.SkipParentheses(property.Initializer())
+			getter = utils.ESTreeRuntimeExpression(property.Initializer())
 			if getter == nil || (getter.Kind != ast.KindFunctionExpression && getter.Kind != ast.KindArrowFunction) {
 				continue
 			}
@@ -235,19 +146,28 @@ func checkPropertyDescriptor(ctx rule.RuleContext, node *ast.Node, opts Options)
 	}
 }
 
+func buildGetterReturnListeners(ctx rule.RuleContext, opts Options) rule.RuleListeners {
+	listeners := rule.RuleListeners{
+		ast.KindGetAccessor: func(node *ast.Node) {
+			reportGetterReturn(ctx, node, opts)
+		},
+	}
+	if accessor.MayHavePropertyDescriptorCall(ctx.SourceFile) {
+		listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
+			checkPropertyDescriptor(ctx, node, opts)
+		}
+	}
+	return listeners
+}
+
 // GetterReturnRule enforces return statements in getters.
 var GetterReturnRule = rule.Rule{
 	Name:   "getter-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
-		return rule.RuleListeners{
-			ast.KindGetAccessor: func(node *ast.Node) {
-				reportGetterReturn(ctx, node, opts)
-			},
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				checkPropertyDescriptor(ctx, node, opts)
-			},
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") {
+			return nil
 		}
+		return buildGetterReturnListeners(ctx, parseOptions(options))
 	},
 }

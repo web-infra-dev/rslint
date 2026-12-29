@@ -70,8 +70,12 @@ func propertyStaticName(nameNode *ast.Node) (string, bool) {
 		return name, true
 	}
 	if nameNode.Kind == ast.KindComputedPropertyName {
-		expr := ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
-		if expr.Kind == ast.KindIdentifier {
+		rawExpr := nameNode.AsComputedPropertyName().Expression
+		if rawExpr == nil {
+			return "", false
+		}
+		expr := ast.SkipParentheses(rawExpr)
+		if expr != nil && expr.Kind == ast.KindIdentifier {
 			return expr.AsIdentifier().Text, true
 		}
 	}
@@ -83,7 +87,11 @@ func propertyStaticName(nameNode *ast.Node) (string, bool) {
 // key node itself when not computed.
 func keyReportNode(nameNode *ast.Node) *ast.Node {
 	if nameNode.Kind == ast.KindComputedPropertyName {
-		return ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
+		if rawExpr := nameNode.AsComputedPropertyName().Expression; rawExpr != nil {
+			if expr := ast.SkipParentheses(rawExpr); expr != nil {
+				return expr
+			}
+		}
 	}
 	return nameNode
 }
