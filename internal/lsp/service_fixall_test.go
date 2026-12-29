@@ -19,6 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
@@ -825,39 +826,47 @@ func TestHandleCodeAction_OverlappingDiagnosticSkipsProjectGlobsAndReusesLSPDiag
 type fixAllReadAndRealpathRecordingFS struct {
 	vfs.FS
 	mu        sync.Mutex
-	reads     map[string]int
-	realpaths []string
+	reads     map[tspath.PathKey]int
+	realpaths []tspath.PathKey
+}
+
+func (f *fixAllReadAndRealpathRecordingFS) pathKey(path string) tspath.PathKey {
+	return lintProgramLexicalPathID(path, f.FS)
 }
 
 func (f *fixAllReadAndRealpathRecordingFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	key := f.pathKey(path.AsString())
 	f.mu.Lock()
 	if f.reads == nil {
-		f.reads = make(map[string]int)
+		f.reads = make(map[tspath.PathKey]int)
 	}
-	f.reads[tspath.NormalizePath(path.AsString())]++
+	f.reads[key]++
 	f.mu.Unlock()
 	return f.FS.ReadFile(path)
 }
 
 func (f *fixAllReadAndRealpathRecordingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	key := f.pathKey(path.AsString())
 	f.mu.Lock()
-	f.realpaths = append(f.realpaths, tspath.NormalizePath(path.AsString()))
+	f.realpaths = append(f.realpaths, key)
 	f.mu.Unlock()
 	return f.FS.Realpath(path)
 }
 
 func (f *fixAllReadAndRealpathRecordingFS) countRead(path string) int {
+	key := f.pathKey(path)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.reads[tspath.NormalizePath(path)]
+	return f.reads[key]
 }
 
 func (f *fixAllReadAndRealpathRecordingFS) countBase(base string) int {
+	caseSensitive := hostfs.VFSCaseSensitivity(f.FS).IsCaseSensitive()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	total := 0
 	for p, n := range f.reads {
-		if tspath.GetBaseFileName(p) == base {
+		if pathStringsEqual(tspath.GetBaseFileName(string(p)), base, caseSensitive) {
 			total += n
 		}
 	}
@@ -865,15 +874,19 @@ func (f *fixAllReadAndRealpathRecordingFS) countBase(base string) int {
 }
 
 func (f *fixAllReadAndRealpathRecordingFS) realpathsUnder(dirs ...string) []string {
+	dirKeys := make([]string, len(dirs))
+	for i, dir := range dirs {
+		dirKeys[i] = string(f.pathKey(dir))
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var matched []string
 	for _, p := range f.realpaths {
-		for _, dir := range dirs {
-			norm := tspath.NormalizePath(dir)
+		ps := string(p)
+		for _, norm := range dirKeys {
 			prefix := strings.TrimSuffix(norm, "/") + "/"
-			if strings.HasPrefix(p, prefix) || p == norm {
-				matched = append(matched, p)
+			if strings.HasPrefix(ps, prefix) || ps == norm {
+				matched = append(matched, ps)
 				break
 			}
 		}
@@ -1202,6 +1215,140 @@ func TestHandleFixAllCodeActionReusesParseCacheAndReuseProgramSafely(t *testing.
 		}
 		if pkgARealpaths := recFS.realpathsUnder(pkgALex, pkgACanon); len(pkgARealpaths) != 0 {
 			t.Fatalf("fixAll for pkg-b performed %d Realpath calls under unrelated pkg-a: %v", len(pkgARealpaths), pkgARealpaths)
+		}
+	})
+
+	t.Run("rewriting dynamic import string or template literal invalidates ReuseProgram and cascades typed autofix", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			initial string
+			want    string
+		}{
+			{
+				name:    "NoSubstitutionTemplateLiteral",
+				initial: "export async function run() {\n  const mod = await import(`./old`);\n  const out: string = mod.value as string;\n  return out;\n}\n",
+				want:    "export async function run() {\n  const mod = await import(`./new`);\n  const out: string = mod.value;\n  return out;\n}\n",
+			},
+			{
+				name:    "StringLiteral",
+				initial: "export async function run() {\n  const mod = await import('./old');\n  const out: string = mod.value as string;\n  return out;\n}\n",
+				want:    "export async function run() {\n  const mod = await import('./new');\n  const out: string = mod.value;\n  return out;\n}\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				impFixture := newLintProgramStoreFixture(t, tc.initial)
+				srcDir := tspath.GetDirectoryPath(impFixture.sourcePath)
+				if err := os.WriteFile(
+					impFixture.configPath,
+					[]byte(`{"compilerOptions":{"target":"es2020","lib":["es2020"],"types":[],"module":"esnext","moduleResolution":"bundler"},"include":["src/**/*.ts"]}`),
+					0o644,
+				); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tspath.ResolvePath(srcDir, "old.ts"), []byte("export const value: unknown = 'old';\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(tspath.ResolvePath(srcDir, "new.ts"), []byte("export const value: string = 'new';\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				srv := impFixture.server
+				srv.outgoingQueue = make(chan *lsproto.Message, 16)
+				srv.lintPrograms = impFixture.store
+				srv.initialized = true
+				srv.backgroundCtx = context.Background()
+				installJSConfigsForTest(srv, map[string]config.RslintConfig{
+					tspath.NormalizePath(srv.cwd): {{
+						Plugins: []string{"@typescript-eslint"},
+						LanguageOptions: &config.LanguageOptions{
+							ParserOptions: &config.ParserOptions{
+								Project: config.ProjectPaths{"./tsconfig.json"},
+							},
+						},
+						Rules: config.Rules{
+							"@typescript-eslint/no-unnecessary-type-assertion": "error",
+						},
+					}},
+				})
+
+				// Inject a Round-0 native autofix rule rewriting `./old` -> `./new`
+				// while running the production acquireSpeculativeGeneration pipeline
+				// alongside @typescript-eslint/no-unnecessary-type-assertion.
+				rewriteRule := rule.ConfiguredRule{
+					Name:     "test/rewrite-dynamic-import",
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						check := func(node *ast.Node) {
+							if node.Text() != "./old" {
+								return
+							}
+							raw := ctx.SourceFile.Text()[node.Pos():node.End()]
+							offset := strings.Index(raw, "./old")
+							if offset < 0 {
+								return
+							}
+							r := core.NewTextRange(node.Pos()+offset, node.Pos()+offset+len("./old"))
+							ctx.ReportRangeWithFixes(r, rule.RuleMessage{
+								Id:          "rewrite",
+								Description: "Rewrite ./old to ./new",
+							}, rule.RuleFixReplaceRange(r, "./new"))
+						}
+						return rule.RuleListeners{
+							ast.KindStringLiteral:                 check,
+							ast.KindNoSubstitutionTemplateLiteral: check,
+						}
+					},
+				}
+				srv.speculativeGeneration = func(
+					ctx context.Context,
+					content string,
+					snapshot documentLintSnapshot,
+					environment speculativeLintEnvironment,
+				) (linter.Generation, linter.ReleaseFunc, error) {
+					gen, release, err := acquireSpeculativeGeneration(ctx, content, snapshot, environment)
+					if err != nil {
+						return gen, release, err
+					}
+					origRules := gen.Native.RulesForFile
+					gen.Native.RulesForFile = func(sf *ast.SourceFile) []rule.ConfiguredRule {
+						return append(append([]rule.ConfiguredRule(nil), origRules(sf)...), rewriteRule)
+					}
+					return gen, release, nil
+				}
+
+				resp, err := srv.handleFixAllCodeAction(context.Background(), impFixture.sourceURI)
+				if err != nil {
+					t.Fatalf("handleFixAllCodeAction(%s): %v", tc.name, err)
+				}
+				actions := resp.CommandOrCodeActionArray
+				if actions == nil || len(*actions) != 1 || (*actions)[0].CodeAction == nil || (*actions)[0].CodeAction.Edit == nil {
+					t.Fatalf("%s: expected 1 fixAll action, got %+v", tc.name, actions)
+				}
+				edits := (*(*actions)[0].CodeAction.Edit.Changes)[impFixture.sourceURI]
+				if len(edits) != 1 || edits[0].NewText != tc.want {
+					t.Fatalf("%s: fixAll NewText =\n%s\nwant:\n%s", tc.name, edits[0].NewText, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("recording FS normalizes Windows drive and case on case-insensitive filesystems", func(t *testing.T) {
+		ciFS := &fixAllReadAndRealpathRecordingFS{
+			FS: &configBoundaryIdentityFS{
+				FS:            &mockFS{files: map[string]bool{}},
+				caseSensitive: false,
+			},
+		}
+		_, _ = ciFS.ReadFile(tspath.RootedFilePath("c:/Users/runner/tsconfig.json"))
+		if got := ciFS.countRead(`C:\Users\Runner\tsconfig.json`); got != 1 {
+			t.Fatalf("countRead(Windows drive/case mismatch) = %d, want 1", got)
+		}
+		if got := ciFS.countBase("TSCONFIG.JSON"); got != 1 {
+			t.Fatalf("countBase(case mismatch) = %d, want 1", got)
+		}
+		_ = ciFS.Realpath(tspath.RootedPath("c:/users/runner/pkg-a/src/file.ts"))
+		if matched := ciFS.realpathsUnder(`C:\Users\Runner\Pkg-A`); len(matched) != 1 {
+			t.Fatalf("realpathsUnder(Windows drive/case mismatch) = %v, want 1 match", matched)
 		}
 	})
 }
