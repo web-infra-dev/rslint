@@ -4353,6 +4353,148 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			t.Fatalf("tiny default-lib ConfiguredCheckerCount = %d, want 1", got)
 		}
 	})
+
+	t.Run("full-program pool balances bound lint targets independently of checked libs and ts-nocheck", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			skipLibCheck bool
+			noCheckFirst bool
+			wantSemCount int
+		}{
+			{
+				name:         "default library checks enabled",
+				skipLibCheck: false,
+				noCheckFirst: false,
+				wantSemCount: 5,
+			},
+			{
+				name:         "skipLibCheck with ts-nocheck on first 63 files",
+				skipLibCheck: true,
+				noCheckFirst: true,
+				wantSemCount: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const targetRoot = "/reclaimable-full-program-bound-targets"
+				targetFiles := make(map[string]string, 64)
+				targetNames := make([]string, 0, 64)
+				for i := range 64 {
+					name := tspath.ResolvePath(targetRoot, fmt.Sprintf("mod_%02d.ts", i))
+					targetNames = append(targetNames, name)
+					var src string
+					if i == 63 || (!tc.noCheckFirst && i%16 == 0) {
+						src = fmt.Sprintf("export const value%02d: number = \"%02d\";\n", i, i)
+					} else {
+						src = fmt.Sprintf("export const value%02d: number = %d;\n", i, 1000+i)
+					}
+					if tc.noCheckFirst && i != 63 {
+						src = "// @ts-nocheck\n" + src
+					}
+					targetFiles[name] = src
+				}
+				targetFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), targetFiles)
+				targetHost := hostfs.CreateCompilerHost(targetRoot, targetFS)
+				targetOpts := &core.CompilerOptions{
+					Strict: core.TSTrue,
+					Module: core.ModuleKindESNext,
+					Target: core.ScriptTargetES2022,
+				}
+				if tc.skipLibCheck {
+					targetOpts.SkipLibCheck = core.TSTrue
+				}
+
+				baseTargetCfg := testParsedCommandLine(targetOpts, targetNames, targetHost)
+				baseTargetRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseTargetCfg, targetHost, false, nil)
+				if err != nil {
+					t.Fatalf("baseline CreateProgram: %v", err)
+				}
+				baseTargetProg := lintprogram.NewFromCompiler(baseTargetRaw)
+
+				fullTargetCfg := testParsedCommandLine(targetOpts, targetNames, targetHost)
+				fullTargetRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					fullTargetCfg,
+					targetHost,
+					false,
+					lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(targetNames)),
+				)
+				if err != nil {
+					t.Fatalf("full-program CreateProgram: %v", err)
+				}
+				fullTargetProg := lintprogram.NewFromCompiler(fullTargetRaw)
+				fullTargetProg.ConfigureReclaimableTargets(len(targetNames), targetNames)
+				if got := fullTargetProg.ConfiguredCheckerCount(); got != 4 {
+					t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+				}
+
+				wantSem := diagSigs(baseTargetProg.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil))
+				gotSem := diagSigs(fullTargetProg.CompilerQueries().Diagnostics(ctx, lintprogram.SemanticDiagnostics, nil))
+				if len(wantSem) != tc.wantSemCount {
+					t.Fatalf("baseline SemanticDiagnostics count = %d (%v), want %d", len(wantSem), wantSem, tc.wantSemCount)
+				}
+				if !slices.Equal(gotSem, wantSem) {
+					t.Fatalf("SemanticDiagnostics mismatch:\ngot:  %v\nwant: %v", gotSem, wantSem)
+				}
+
+				targetSet := make(map[string]struct{}, len(targetNames))
+				targetCounts := make(map[*checker.Checker]int, 4)
+				assignedChecker := make(map[*ast.SourceFile]*checker.Checker, len(targetNames))
+				for _, name := range targetNames {
+					targetSet[name] = struct{}{}
+					sf := fullTargetProg.GetSourceFile(name)
+					if sf == nil {
+						t.Fatalf("missing source file %q", name)
+					}
+					c, done := fullTargetProg.TypeCheckerForFileExclusive(ctx, sf)
+					targetCounts[c]++
+					assignedChecker[sf] = c
+					done()
+				}
+				groups := make([]int, 0, len(targetCounts))
+				for _, count := range targetCounts {
+					groups = append(groups, count)
+				}
+				slices.Sort(groups)
+				t.Logf("bound target distribution across checkers = %v", groups)
+				if !slices.Equal(groups, []int{16, 16, 16, 16}) {
+					t.Fatalf("bound target checker distribution = %v, want [16 16 16 16]", groups)
+				}
+				for sf, wantChecker := range assignedChecker {
+					c, done := fullTargetProg.TypeCheckerForFileExclusive(ctx, sf)
+					done()
+					if c != wantChecker {
+						t.Fatalf("checker assignment for %q was not stable across queries", sf.FileName())
+					}
+				}
+
+				if !tc.skipLibCheck {
+					libCounts := make(map[*checker.Checker]int, 4)
+					libFiles := 0
+					for _, sf := range fullTargetProg.SourceFiles() {
+						if _, isTarget := targetSet[sf.FileName().AsString()]; isTarget {
+							continue
+						}
+						libFiles++
+						c, done := fullTargetProg.TypeCheckerForFileExclusive(ctx, sf)
+						libCounts[c]++
+						done()
+					}
+					if libFiles == 0 {
+						t.Fatal("fixture expected bundled default lib files in SourceFiles")
+					}
+					libGroups := make([]int, 0, len(libCounts))
+					for _, count := range libCounts {
+						libGroups = append(libGroups, count)
+					}
+					slices.Sort(libGroups)
+					t.Logf("default lib distribution across checkers (%d files) = %v", libFiles, libGroups)
+					if len(libCounts) != 4 {
+						t.Fatalf("bundled default lib files used %d of 4 checkers (%v), want all 4 active", len(libCounts), libGroups)
+					}
+				}
+			})
+		}
+	})
 }
 
 type countingExternalGlobalPool struct {

@@ -5860,3 +5860,178 @@ func testLinterParsedCommandLine(options *core.CompilerOptions, fileNames []stri
 	}
 	return tsoptions.NewParsedCommandLine(options, rooted, nil, cwd, host.FS().CaseSensitivity())
 }
+
+func TestRunLinterFullProgramPoolDistributesNativeRulesAcrossAllCheckers(t *testing.T) {
+	const root = "/full-program-native-checker-distribution"
+	for _, tc := range []struct {
+		name               string
+		skipLibCheck       bool
+		noCheckFirst       bool
+		wantTypeCheckCount int
+	}{
+		{
+			name:               "default library checks enabled",
+			skipLibCheck:       false,
+			noCheckFirst:       false,
+			wantTypeCheckCount: 5,
+		},
+		{
+			name:               "skipLibCheck with ts-nocheck on first 63 files",
+			skipLibCheck:       true,
+			noCheckFirst:       true,
+			wantTypeCheckCount: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := make(map[string]string, 64)
+			names := make([]string, 0, 64)
+			for i := range 64 {
+				name := tspath.ResolvePath(root, fmt.Sprintf("mod_%02d.ts", i))
+				var src string
+				if i == 63 || (!tc.noCheckFirst && i%16 == 0) {
+					src = fmt.Sprintf("export const value%02d: number = \"%02d\";\n", i, i)
+				} else {
+					src = fmt.Sprintf("export const value%02d: number = %d;\n", i, 1000+i)
+				}
+				if tc.noCheckFirst && i != 63 {
+					src = "// @ts-nocheck\n" + src
+				}
+				entries[name] = src
+				names = append(names, name)
+			}
+
+			runCase := func(useFullProgramPool bool) (groups []int, diags []string, linted int, configured int) {
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+				host := hostfs.CreateCompilerHost(root, fsys)
+				opts := &core.CompilerOptions{
+					Strict: core.TSTrue,
+					Module: core.ModuleKindESNext,
+					Target: core.ScriptTargetES2022,
+				}
+				if tc.skipLibCheck {
+					opts.SkipLibCheck = core.TSTrue
+				}
+				cfg := testLinterParsedCommandLine(opts, names, host)
+				var factory func(*compiler.Program) compiler.CheckerPool
+				if useFullProgramPool {
+					factory = program.NewFullProgramReclaimableCheckerPoolFactory(len(names))
+				}
+				raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+				if err != nil {
+					t.Fatalf("CreateProgramFromParsedConfigLenientWithCheckerPool: %v", err)
+				}
+				prog := program.NewOwnedFromCompilers([]*compiler.Program{raw})[0]
+				if useFullProgramPool {
+					prog.ConfigureReclaimableTargets(len(names), names)
+					configured = prog.ConfiguredCheckerCount()
+				}
+
+				var mu sync.Mutex
+				counts := make(map[*checker.Checker]int, 4)
+				seenCheckerByFile := make(map[*ast.SourceFile]*checker.Checker, len(names))
+				ruleList := []rule.ConfiguredRule{{
+					Name:             "native/typed-probe",
+					RequiresTypeInfo: true,
+					Severity:         rule.SeverityError,
+					Run: func(rc rule.RuleContext) rule.RuleListeners {
+						mu.Lock()
+						counts[rc.TypeChecker]++
+						seenCheckerByFile[rc.SourceFile] = rc.TypeChecker
+						mu.Unlock()
+						return rule.RuleListeners{
+							ast.KindVariableDeclaration: func(node *ast.Node) {
+								if rc.TypeChecker == nil {
+									t.Errorf("missing TypeChecker for %q", rc.SourceFile.FileName())
+									return
+								}
+								decl := node.AsVariableDeclaration()
+								if decl == nil || decl.Initializer == nil {
+									return
+								}
+								if ty := rc.TypeChecker.GetTypeAtLocation(decl.Initializer); ty != nil {
+									rc.ReportNode(node, rule.RuleMessage{
+										Id:          "probe",
+										Description: rc.TypeChecker.TypeToString(ty),
+									})
+								}
+							},
+						}
+					},
+				}}
+				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+					Programs:         []*program.Program{prog},
+					TargetsByProgram: [][]string{names},
+					GetRulesForFile:  func(_ *ast.SourceFile) []rule.ConfiguredRule { return ruleList },
+				})
+
+				var diagMu sync.Mutex
+				var collected []string
+				res, err := RunLinter(RunLinterOptions{
+					TypeCheck: true,
+					LintPlan:  plan,
+					Consumer: rule.DiagnosticConsumer{
+						Report: func(d rule.RuleDiagnostic) {
+							diagMu.Lock()
+							collected = append(collected, fmt.Sprintf(
+								"%d|%s|%s|%d:%d|%s|%s",
+								d.Origin, d.FilePath, d.RuleName, d.Range.Pos(), d.Range.End(), d.Message.Id, d.Message.Description,
+							))
+							diagMu.Unlock()
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("RunLinter: %v", err)
+				}
+				slices.Sort(collected)
+
+				if useFullProgramPool {
+					ctx := t.Context()
+					for sf, lintChecker := range seenCheckerByFile {
+						poolChecker, release := prog.TypeCheckerForFile(ctx, sf)
+						release()
+						if poolChecker != lintChecker {
+							t.Fatalf("checker assignment for %q changed between type-check and native lint", sf.FileName())
+						}
+					}
+				}
+
+				total := 0
+				for c, n := range counts {
+					if c == nil {
+						t.Fatal("native rule received nil TypeChecker")
+					}
+					groups = append(groups, n)
+					total += n
+				}
+				if total != len(names) {
+					t.Fatalf("got %d native rule invocations, want %d", total, len(names))
+				}
+				slices.Sort(groups)
+				return groups, collected, int(res.LintedFileCount), configured
+			}
+
+			baseGroups, baseDiags, baseLinted, _ := runCase(false)
+			fullGroups, fullDiags, fullLinted, configured := runCase(true)
+			t.Logf("baseline groups=%v full-program configured=%d groups=%v linted=%d diags=%d",
+				baseGroups, configured, fullGroups, fullLinted, len(fullDiags))
+
+			if configured != 4 {
+				t.Fatalf("ConfiguredCheckerCount = %d, want 4", configured)
+			}
+			if fullLinted != 64 || baseLinted != 64 {
+				t.Fatalf("LintedFileCount full=%d base=%d, want 64", fullLinted, baseLinted)
+			}
+			if !slices.Equal(fullGroups, []int{16, 16, 16, 16}) {
+				t.Fatalf("full-program native rule calls per checker = %v, want [16 16 16 16]", fullGroups)
+			}
+			if !slices.Equal(fullDiags, baseDiags) {
+				t.Fatalf("diagnostics mismatch between full-program pool (%d) and baseline (%d)", len(fullDiags), len(baseDiags))
+			}
+			wantTotalDiags := 64 + tc.wantTypeCheckCount
+			if len(fullDiags) != wantTotalDiags {
+				t.Fatalf("got %d total diagnostics (64 native + %d type-check), want %d", len(fullDiags), len(fullDiags)-64, wantTotalDiags)
+			}
+		})
+	}
+}

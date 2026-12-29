@@ -71,9 +71,11 @@ func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) fun
 // callback for one-shot full-program checking (--type-check / --type-check-only).
 // Demand is floored at max(minDemand, directRoots, checkedFirstPartyFiles)
 // so checker count scales accurately for both tiny subprojects and thin-root
-// projects with many transitive implementation or checked declaration files,
-// while leaving targetPaths empty so all files requiring semantic checking
-// partition evenly across all checker slots.
+// projects with many transitive implementation or checked declaration files.
+// Bound lint targets configured via ConfigureBoundTargets are partitioned
+// independently across all checker slots alongside any remaining semantically
+// checked files; when no lint targets are bound (e.g. --type-check-only), all
+// semantically checked files partition evenly across all slots.
 func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.Program) compiler.CheckerPool {
 	return func(raw *compiler.Program) compiler.CheckerPool {
 		demand := max(0, minDemand)
@@ -144,10 +146,8 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 		return
 	}
 	demand := targetCount
-	paths := targetPaths
 	if p.fullProgram {
 		demand = max(demand, p.minDemand)
-		paths = nil
 	}
 	p.configuredCount = max(1, PlannedCheckerCount(
 		p.program.SingleThreaded(),
@@ -155,7 +155,7 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 		len(p.program.SourceFiles()),
 		p.program.Options(),
 	))
-	p.targetPaths = slices.Clone(paths)
+	p.targetPaths = slices.Clone(targetPaths)
 }
 
 func (p *reclaimableCheckerPool) CheckerCount() int {
@@ -381,57 +381,26 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 
 	var fileAssociations map[*ast.SourceFile]int
 	if checkerCount > 1 && len(files) > 0 {
-		var isTarget func(*ast.SourceFile) bool
-		if len(p.targetPaths) > 0 {
-			cwd := p.program.GetCurrentDirectory()
-			fsys := p.program.Host().FS()
-			caseSensitivity := tspath.CaseSensitive
-			if fsys != nil {
-				caseSensitivity = fsys.CaseSensitivity()
-			}
-			targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
-			var unmatched []string
-			for _, rawPath := range p.targetPaths {
-				if rawPath == "" {
-					continue
-				}
-				rooted, ok := tryToRootedPath(rawPath, cwd)
-				if !ok {
-					unmatched = append(unmatched, tspath.GetNormalizedAbsolutePath(rawPath, cwd))
-					continue
-				}
-				if sf := p.program.GetSourceFileByPath(caseSensitivity.PathKey(rooted)); sf != nil {
-					targetFiles[sf] = struct{}{}
-				} else {
-					unmatched = append(unmatched, rooted.AsString())
-				}
-			}
-			if len(unmatched) > 0 && fsys != nil {
-				sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
-				for _, sf := range files {
-					cid := rootFileCanonicalPathID(sf.FileName().AsString(), fsys, caseSensitivity)
-					if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
-						sourceByCanonical[cid] = sf
-					}
-				}
-				for _, normalized := range unmatched {
-					if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitivity)]; sf != nil {
-						targetFiles[sf] = struct{}{}
-					}
-				}
-			}
+		targetFiles := p.resolveTargetSourceFiles(files)
+		if p.fullProgram {
+			fileAssociations = partitionFullProgramFilesBySyntaxWeight(
+				files,
+				checkerCount,
+				targetFiles,
+				func(sf *ast.SourceFile) bool {
+					return sf != nil && !p.program.SkipTypeChecking(sf, false)
+				},
+			)
+		} else {
+			var isTarget func(*ast.SourceFile) bool
 			if len(targetFiles) > 0 {
 				isTarget = func(sf *ast.SourceFile) bool {
 					_, ok := targetFiles[sf]
 					return ok
 				}
 			}
-		} else if p.fullProgram {
-			isTarget = func(sf *ast.SourceFile) bool {
-				return sf != nil && !p.program.SkipTypeChecking(sf, false)
-			}
+			fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
 		}
-		fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
 	}
 	p.targetPaths = nil
 	v := &checkerPoolView{
@@ -442,8 +411,124 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 	return v
 }
 
+func (p *reclaimableCheckerPool) resolveTargetSourceFiles(files []*ast.SourceFile) map[*ast.SourceFile]struct{} {
+	if len(p.targetPaths) == 0 {
+		return nil
+	}
+	cwd := p.program.GetCurrentDirectory()
+	fsys := p.program.Host().FS()
+	caseSensitivity := tspath.CaseSensitive
+	if fsys != nil {
+		caseSensitivity = fsys.CaseSensitivity()
+	}
+	targetFiles := make(map[*ast.SourceFile]struct{}, len(p.targetPaths))
+	var unmatched []string
+	for _, rawPath := range p.targetPaths {
+		if rawPath == "" {
+			continue
+		}
+		rooted, ok := tryToRootedPath(rawPath, cwd)
+		if !ok {
+			unmatched = append(unmatched, tspath.GetNormalizedAbsolutePath(rawPath, cwd))
+			continue
+		}
+		if sf := p.program.GetSourceFileByPath(caseSensitivity.PathKey(rooted)); sf != nil {
+			targetFiles[sf] = struct{}{}
+		} else {
+			unmatched = append(unmatched, rooted.AsString())
+		}
+	}
+	if len(unmatched) > 0 && fsys != nil {
+		sourceByCanonical := make(map[string]*ast.SourceFile, len(files))
+		for _, sf := range files {
+			cid := rootFileCanonicalPathID(sf.FileName().AsString(), fsys, caseSensitivity)
+			if existing := sourceByCanonical[cid]; existing == nil || sf.FileName() < existing.FileName() {
+				sourceByCanonical[cid] = sf
+			}
+		}
+		for _, normalized := range unmatched {
+			if sf := sourceByCanonical[rootFileCanonicalPathID(normalized, fsys, caseSensitivity)]; sf != nil {
+				targetFiles[sf] = struct{}{}
+			}
+		}
+	}
+	return targetFiles
+}
+
 func fileSyntaxWeight(file *ast.SourceFile) int64 {
 	return int64(max(1, file.NodeCount+len(file.Text())/syntaxTextWeightDivisor))
+}
+
+func partitionFullProgramFilesBySyntaxWeight(
+	files []*ast.SourceFile,
+	checkerCount int,
+	targetFiles map[*ast.SourceFile]struct{},
+	isChecked func(*ast.SourceFile) bool,
+) map[*ast.SourceFile]int {
+	var (
+		targetBucket  []*ast.SourceFile
+		targetWeight  int64
+		checkedBucket []*ast.SourceFile
+		checkedWeight int64
+	)
+	if len(targetFiles) > 0 {
+		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
+	}
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		if len(targetFiles) > 0 {
+			if _, ok := targetFiles[file]; ok {
+				targetBucket = append(targetBucket, file)
+				targetWeight += fileSyntaxWeight(file)
+				continue
+			}
+		}
+		if isChecked != nil && isChecked(file) {
+			checkedBucket = append(checkedBucket, file)
+			checkedWeight += fileSyntaxWeight(file)
+		}
+	}
+	if len(targetBucket) == 0 && len(checkedBucket) == 0 {
+		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
+	}
+	associations := make(map[*ast.SourceFile]int, len(targetBucket)+len(checkedBucket))
+	if len(targetBucket) > 0 {
+		assignWeightedBucket(associations, targetBucket, targetWeight, checkerCount, false)
+	}
+	if len(checkedBucket) > 0 {
+		assignWeightedBucket(associations, checkedBucket, checkedWeight, checkerCount, len(targetBucket) > 0)
+	}
+	return associations
+}
+
+func assignWeightedBucket(
+	associations map[*ast.SourceFile]int,
+	files []*ast.SourceFile,
+	remainingWeight int64,
+	checkerCount int,
+	reverseSlots bool,
+) {
+	if remainingWeight <= 0 || len(files) == 0 {
+		return
+	}
+	slot := 0
+	var slotWeight int64
+	for _, file := range files {
+		assignedSlot := slot
+		if reverseSlots {
+			assignedSlot = checkerCount - 1 - slot
+		}
+		associations[file] = assignedSlot
+		slotWeight += fileSyntaxWeight(file)
+		remainingSlots := int64(checkerCount - slot)
+		if remainingSlots > 1 && slotWeight*remainingSlots >= remainingWeight {
+			remainingWeight -= slotWeight
+			slotWeight = 0
+			slot++
+		}
+	}
 }
 
 func partitionFilesBySyntaxWeight(
