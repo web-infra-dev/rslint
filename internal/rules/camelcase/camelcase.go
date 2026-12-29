@@ -24,24 +24,38 @@ var CamelcaseRule = rule.Rule{
 	Name:   "camelcase",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := parseOptions(ctx, options)
 		state := camelcaseState{
-			ctx:      ctx,
-			opts:     opts,
-			reported: make(map[int]struct{}),
+			ctx:  ctx,
+			opts: opts,
 		}
 
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
-				state.identifiers = append(state.identifiers, node)
-			},
-			ast.KindPrivateIdentifier: func(node *ast.Node) {
-				state.privateIdentifiers = append(state.privateIdentifiers, node)
+				state.identifierCount++
+				if !opts.isGoodName(node.AsIdentifier().Text) {
+					state.badIdentifiers = append(state.badIdentifiers, node)
+				}
 			},
 			rule.ListenerOnExit(ast.KindEndOfFile): func(_ *ast.Node) {
+				if len(state.badIdentifiers) == 0 && len(state.badPrivateIdentifiers) == 0 {
+					return
+				}
 				state.checkFile()
 			},
 		}
+		if opts.properties {
+			listeners[ast.KindPrivateIdentifier] = func(node *ast.Node) {
+				if !isPrivatePropertyName(node) {
+					return
+				}
+				name := strings.TrimPrefix(node.AsPrivateIdentifier().Text, "#")
+				if !opts.isGoodName(name) {
+					state.badPrivateIdentifiers = append(state.badPrivateIdentifiers, node)
+				}
+			}
+		}
+		return listeners
 	},
 }
 
@@ -54,46 +68,53 @@ type camelcaseOptions struct {
 	allowedPatterns     []*esregexp.RegExp
 }
 
-func parseOptions(options []any) camelcaseOptions {
-	opts := camelcaseOptions{properties: true}
+var defaultOptions = camelcaseOptions{properties: true}
+
+func parseOptions(ctx rule.RuleContext, options []any) camelcaseOptions {
 	if len(options) == 0 {
-		return opts
+		return defaultOptions
 	}
-	m, _ := options[0].(map[string]any)
-	if m == nil {
-		return opts
-	}
-	if value, ok := m["ignoreDestructuring"].(bool); ok {
-		opts.ignoreDestructuring = value
-	}
-	if value, ok := m["ignoreGlobals"].(bool); ok {
-		opts.ignoreGlobals = value
-	}
-	if value, ok := m["ignoreImports"].(bool); ok {
-		opts.ignoreImports = value
-	}
-	if value, ok := m["properties"].(string); ok {
-		opts.properties = value != "never"
-	}
-	if allow, ok := m["allow"].([]any); ok {
-		opts.allowedNames = make(map[string]struct{}, len(allow))
-		for _, raw := range allow {
-			pattern, ok := raw.(string)
-			if !ok {
-				continue
-			}
-			opts.allowedNames[pattern] = struct{}{}
-			if re, err := esregexp.Compile(pattern, "u"); err == nil {
-				opts.allowedPatterns = append(opts.allowedPatterns, re)
+	return rule.CachedByOptions(ctx, options, func() camelcaseOptions {
+		opts := camelcaseOptions{properties: true}
+		m, _ := options[0].(map[string]any)
+		if m == nil {
+			return opts
+		}
+		if value, ok := m["ignoreDestructuring"].(bool); ok {
+			opts.ignoreDestructuring = value
+		}
+		if value, ok := m["ignoreGlobals"].(bool); ok {
+			opts.ignoreGlobals = value
+		}
+		if value, ok := m["ignoreImports"].(bool); ok {
+			opts.ignoreImports = value
+		}
+		if value, ok := m["properties"].(string); ok {
+			opts.properties = value != "never"
+		}
+		if allow, ok := m["allow"].([]any); ok {
+			opts.allowedNames = make(map[string]struct{}, len(allow))
+			for _, raw := range allow {
+				pattern, ok := raw.(string)
+				if !ok {
+					continue
+				}
+				opts.allowedNames[pattern] = struct{}{}
+				if re, err := esregexp.Compile(pattern, "u"); err == nil {
+					opts.allowedPatterns = append(opts.allowedPatterns, re)
+				}
 			}
 		}
-	}
-	return opts
+		return opts
+	})
 }
 
 func (o camelcaseOptions) isGoodName(name string) bool {
+	if strings.IndexByte(name, '_') < 0 {
+		return true
+	}
 	body := strings.Trim(name, "_")
-	if !strings.Contains(body, "_") || body == ecmascript.StringToUpperCase(body) {
+	if strings.IndexByte(body, '_') < 0 || body == ecmascript.StringToUpperCase(body) {
 		return true
 	}
 	if _, ok := o.allowedNames[name]; ok {
@@ -116,11 +137,12 @@ const (
 )
 
 type camelcaseState struct {
-	ctx                rule.RuleContext
-	opts               camelcaseOptions
-	identifiers        []*ast.Node
-	privateIdentifiers []*ast.Node
-	reported           map[int]struct{}
+	ctx                   rule.RuleContext
+	opts                  camelcaseOptions
+	identifierCount       int
+	badIdentifiers        []*ast.Node
+	badPrivateIdentifiers []*ast.Node
+	reported              map[int]struct{}
 }
 
 type bindingCandidate struct {
@@ -141,14 +163,10 @@ type bindingGroup struct {
 }
 
 func (s *camelcaseState) checkFile() {
-	badIdentifiers := make([]*ast.Node, 0)
-	candidates := make([]bindingCandidate, 0)
+	badIdentifiers := s.badIdentifiers
+	var candidates []bindingCandidate
 	needsScopeAnalysis := false
-	for _, identifier := range s.identifiers {
-		if s.opts.isGoodName(identifier.AsIdentifier().Text) {
-			continue
-		}
-		badIdentifiers = append(badIdentifiers, identifier)
+	for _, identifier := range badIdentifiers {
 		kind := runtimeBindingKind(identifier)
 		if kind != bindingNone {
 			needsScopeAnalysis = true
@@ -158,9 +176,9 @@ func (s *camelcaseState) checkFile() {
 		}
 	}
 
-	badReferences := make(map[*ast.Node]struct{})
-	bindingReports := make(map[*ast.Node]string)
-	initializationReports := make(map[*ast.Node]string)
+	var badReferences map[*ast.Node]struct{}
+	var bindingReports map[*ast.Node]string
+	var initializationReports map[*ast.Node]string
 	var resolvedReferences map[*ast.Node]*scope.Reference
 	var manager *scope.Manager
 	if needsScopeAnalysis {
@@ -171,7 +189,7 @@ func (s *camelcaseState) checkFile() {
 		analysisOptions := scope.Options{CollectReferences: true}
 		// Filtering pays for sparse violations. On dense files, collecting every
 		// reference avoids building an equally large name set and its map lookups.
-		if len(badIdentifiers)*2 < len(s.identifiers) {
+		if len(badIdentifiers)*2 < s.identifierCount {
 			referenceNames := make(map[string]struct{}, len(badIdentifiers))
 			for _, identifier := range badIdentifiers {
 				referenceNames[identifier.AsIdentifier().Text] = struct{}{}
@@ -189,6 +207,9 @@ func (s *camelcaseState) checkFile() {
 		}
 	}
 	if len(candidates) != 0 {
+		badReferences = make(map[*ast.Node]struct{})
+		bindingReports = make(map[*ast.Node]string)
+		initializationReports = make(map[*ast.Node]string)
 		s.checkBindings(manager, candidates, badReferences, bindingReports, initializationReports)
 	}
 
@@ -266,16 +287,9 @@ func (s *camelcaseState) checkFile() {
 		s.reportReference(identifier, name)
 	}
 
-	if s.opts.properties {
-		for _, identifier := range s.privateIdentifiers {
-			if !isPrivatePropertyName(identifier) {
-				continue
-			}
-			name := strings.TrimPrefix(identifier.AsPrivateIdentifier().Text, "#")
-			if !s.opts.isGoodName(name) {
-				s.report(identifier, name, true)
-			}
-		}
+	for _, identifier := range s.badPrivateIdentifiers {
+		name := strings.TrimPrefix(identifier.AsPrivateIdentifier().Text, "#")
+		s.report(identifier, name, true)
 	}
 }
 
@@ -442,6 +456,9 @@ func (s *camelcaseState) reportBinding(node *ast.Node, name string) {
 	if _, exists := s.reported[node.Pos()]; exists {
 		return
 	}
+	if s.reported == nil {
+		s.reported = make(map[int]struct{})
+	}
 	s.reported[node.Pos()] = struct{}{}
 	s.ctx.ReportRange(utils.GetESTreeBindingIdentifierRange(s.ctx.SourceFile, node), camelcaseMessage(name, false))
 }
@@ -480,6 +497,9 @@ func (s *camelcaseState) shouldReportReference(node *ast.Node) bool {
 func (s *camelcaseState) report(node *ast.Node, name string, private bool) {
 	if _, exists := s.reported[node.Pos()]; exists {
 		return
+	}
+	if s.reported == nil {
+		s.reported = make(map[int]struct{})
 	}
 	s.reported[node.Pos()] = struct{}{}
 	s.ctx.ReportNode(node, camelcaseMessage(name, private))

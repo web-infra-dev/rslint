@@ -688,10 +688,12 @@ func TestSourceMayUseNaN(t *testing.T) {
 		want bool
 	}{
 		{name: "unrelated source", code: `value === other`, want: false},
+		{name: "Number without NaN", code: `Number(value) === 0`, want: false},
 		{name: "global identifier", code: `value === NaN`, want: true},
 		{name: "escaped identifier", code: `value === N\u0061N`, want: true},
 		{name: "computed Number property", code: `value === Number["NaN"]`, want: true},
-		{name: "string only", code: `value === "NaN"`, want: false},
+		{name: "computed Number hex escape", code: `value === Number["\x4eaN"]`, want: true},
+		{name: "computed Number template literal", code: "value === Number[`NaN`]", want: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{

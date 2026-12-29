@@ -28,260 +28,360 @@ type sourceBindingState uint8
 
 const (
 	sourceBindingUnchecked sourceBindingState = iota
+	sourceBindingUndeclared
 	sourceBindingAbsent
 	sourceBindingPresent
 )
 
-type options struct {
+// parsedConfig holds immutable rule configuration shared across files via
+// rule.CachedByOptions. Per-file global declaration and shadowing states live
+// separately inside each Run invocation.
+type parsedConfig struct {
 	restrictedGlobals map[string]globalEntry
 	checkGlobalObject bool
-	globalObjects     map[string]sourceBindingState
+	globalObjects     map[string]int
+	globalObjectNames []string
 }
 
-func parseOptions(optionsList []any) options {
-	isGlobalsObject := false
-	var globalsObjectMap map[string]interface{}
-	if len(optionsList) > 0 {
+func parseOptions(ctx rule.RuleContext, optionsList []any) parsedConfig {
+	if len(optionsList) == 0 {
+		return parsedConfig{}
+	}
+	return rule.CachedByOptions(ctx, optionsList, func() parsedConfig {
+		isGlobalsObject := false
+		var globalsObjectMap map[string]interface{}
 		if m, ok := optionsList[0].(map[string]interface{}); ok {
 			if _, has := m["globals"]; has {
 				isGlobalsObject = true
 				globalsObjectMap = m
 			}
 		}
-	}
 
-	var rawGlobals []interface{}
-	checkGlobalObject := false
-	var userGlobalObjects []string
-	if isGlobalsObject {
-		if g, ok := globalsObjectMap["globals"].([]interface{}); ok {
-			rawGlobals = g
+		var rawGlobals []interface{}
+		checkGlobalObject := false
+		var userGlobalObjects []string
+		if isGlobalsObject {
+			if g, ok := globalsObjectMap["globals"].([]interface{}); ok {
+				rawGlobals = g
+			}
+			if b, ok := globalsObjectMap["checkGlobalObject"].(bool); ok {
+				checkGlobalObject = b
+			}
+			if list, ok := globalsObjectMap["globalObjects"].([]interface{}); ok {
+				for _, item := range list {
+					if s, ok := item.(string); ok {
+						userGlobalObjects = append(userGlobalObjects, s)
+					}
+				}
+			}
+		} else {
+			rawGlobals = optionsList
 		}
-		if b, ok := globalsObjectMap["checkGlobalObject"].(bool); ok {
-			checkGlobalObject = b
-		}
-		if list, ok := globalsObjectMap["globalObjects"].([]interface{}); ok {
-			for _, item := range list {
-				if s, ok := item.(string); ok {
-					userGlobalObjects = append(userGlobalObjects, s)
+
+		restrictedGlobals := make(map[string]globalEntry, len(rawGlobals))
+		for _, item := range rawGlobals {
+			switch v := item.(type) {
+			case string:
+				if v == "" {
+					continue
+				}
+				restrictedGlobals[v] = globalEntry{}
+			case map[string]interface{}:
+				name, _ := v["name"].(string)
+				if name == "" {
+					continue
+				}
+				if msg, ok := v["message"].(string); ok {
+					restrictedGlobals[name] = globalEntry{hasMessage: true, message: msg}
+				} else {
+					restrictedGlobals[name] = globalEntry{}
 				}
 			}
 		}
-	} else {
-		rawGlobals = optionsList
-	}
 
-	restrictedGlobals := make(map[string]globalEntry, len(rawGlobals))
-	for _, item := range rawGlobals {
-		switch v := item.(type) {
-		case string:
-			if v == "" {
-				continue
+		var globalObjects map[string]int
+		var globalObjectNames []string
+		if checkGlobalObject {
+			capHint := len(defaultGlobalObjects) + len(userGlobalObjects)
+			globalObjects = make(map[string]int, capHint)
+			globalObjectNames = make([]string, 0, capHint)
+			addGlobalObject := func(name string) {
+				if _, exists := globalObjects[name]; exists {
+					return
+				}
+				globalObjects[name] = len(globalObjectNames)
+				globalObjectNames = append(globalObjectNames, name)
 			}
-			restrictedGlobals[v] = globalEntry{}
-		case map[string]interface{}:
-			name, _ := v["name"].(string)
-			if name == "" {
-				continue
+			for _, name := range defaultGlobalObjects {
+				addGlobalObject(name)
 			}
-			if msg, ok := v["message"].(string); ok {
-				restrictedGlobals[name] = globalEntry{hasMessage: true, message: msg}
-			} else {
-				restrictedGlobals[name] = globalEntry{}
+			for _, name := range userGlobalObjects {
+				addGlobalObject(name)
 			}
 		}
-	}
 
-	var globalObjects map[string]sourceBindingState
-	if checkGlobalObject {
-		globalObjects = make(map[string]sourceBindingState, len(defaultGlobalObjects)+len(userGlobalObjects))
-		for _, name := range defaultGlobalObjects {
-			globalObjects[name] = sourceBindingUnchecked
+		return parsedConfig{
+			restrictedGlobals: restrictedGlobals,
+			checkGlobalObject: checkGlobalObject,
+			globalObjects:     globalObjects,
+			globalObjectNames: globalObjectNames,
 		}
-		for _, name := range userGlobalObjects {
-			globalObjects[name] = sourceBindingUnchecked
-		}
-	}
-
-	return options{
-		restrictedGlobals: restrictedGlobals,
-		checkGlobalObject: checkGlobalObject,
-		globalObjects:     globalObjects,
-	}
+	})
 }
 
 // sourceMayUseRestrictedGlobal cheaply skips files that cannot reference any
-// configured restricted global or declared global object. Small candidate sets
-// use a single batched SourceFileMayHaveAnyIdentifier call (zero allocs);
-// large sets (e.g. confusing-browser-globals) do a single early-exiting AST
-// identifier walk instead of O(K * |text|) substring passes.
-func sourceMayUseRestrictedGlobal(sourceFile *ast.SourceFile, opts options) bool {
+// configured restricted global or declared global object when the candidate
+// set is small enough for a zero-allocation batched text scan. Large sets
+// (e.g. confusing-browser-globals) skip any synchronous full-file AST pre-walk
+// and rely directly on the shared linter identifier pass.
+func sourceMayUseRestrictedGlobal(
+	sourceFile *ast.SourceFile,
+	cfg parsedConfig,
+	bindingStates []sourceBindingState,
+	activeGlobalObjectCount int,
+) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
 	const maxTextScanNames = 8
-	total := len(opts.restrictedGlobals)
-	if opts.checkGlobalObject {
-		total += len(opts.globalObjects)
+	total := len(cfg.restrictedGlobals) + activeGlobalObjectCount
+	if total > maxTextScanNames {
+		return true
 	}
-	if total <= maxTextScanNames {
-		var buf [maxTextScanNames]string
-		n := 0
-		for name := range opts.restrictedGlobals {
-			buf[n] = name
-			n++
-		}
-		if opts.checkGlobalObject {
-			for name := range opts.globalObjects {
+	var buf [maxTextScanNames]string
+	n := 0
+	for name := range cfg.restrictedGlobals {
+		buf[n] = name
+		n++
+	}
+	if activeGlobalObjectCount > 0 {
+		for idx, name := range cfg.globalObjectNames {
+			if bindingStates[idx] != sourceBindingUndeclared {
 				buf[n] = name
 				n++
 			}
 		}
-		return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
+	}
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
+}
+
+// globalObjectTracker holds per-file shadowing state for active global objects
+// (e.g. window, self, globalThis). It is allocated only when checkGlobalObject
+// is enabled and at least one configured global object is declared in the file.
+type globalObjectTracker struct {
+	sourceFile           *ast.SourceFile
+	globalObjects        map[string]int
+	globalObjectNames    []string
+	stateBuf             [4]sourceBindingState
+	depthBuf             [4]int
+	bindingStates        []sourceBindingState
+	namedExprShadowDepth []int
+	localsChecked        bool
+}
+
+func newGlobalObjectTracker(
+	sourceFile *ast.SourceFile,
+	cfg parsedConfig,
+	initialStates []sourceBindingState,
+) *globalObjectTracker {
+	tracker := &globalObjectTracker{
+		sourceFile:        sourceFile,
+		globalObjects:     cfg.globalObjects,
+		globalObjectNames: cfg.globalObjectNames,
+	}
+	n := len(cfg.globalObjectNames)
+	if n <= len(tracker.stateBuf) {
+		tracker.bindingStates = tracker.stateBuf[:n]
+		tracker.namedExprShadowDepth = tracker.depthBuf[:n]
+	} else {
+		tracker.bindingStates = make([]sourceBindingState, n)
+		tracker.namedExprShadowDepth = make([]int, n)
+	}
+	copy(tracker.bindingStates, initialStates)
+	return tracker
+}
+
+func (t *globalObjectTracker) enterNamedExpr(node *ast.Node) {
+	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
+		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
+			t.namedExprShadowDepth[idx]++
+		}
+	}
+}
+
+func (t *globalObjectTracker) exitNamedExpr(node *ast.Node) {
+	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
+		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
+			t.namedExprShadowDepth[idx]--
+		}
+	}
+}
+
+func (t *globalObjectTracker) isUnshadowed(node *ast.Node, name string, idx int) bool {
+	if t.namedExprShadowDepth[idx] > 0 {
+		return !utils.IsShadowed(node, name)
+	}
+	if !t.localsChecked {
+		t.localsChecked = true
+		computeLocalsBindings(t.sourceFile, t.globalObjectNames, t.bindingStates)
+	}
+	return t.bindingStates[idx] == sourceBindingAbsent || !utils.IsShadowed(node, name)
+}
+
+func buildListeners(
+	ctx rule.RuleContext,
+	cfg parsedConfig,
+	initialStates []sourceBindingState,
+	activeGlobalObjectCount int,
+) rule.RuleListeners {
+	report := func(node *ast.Node, name string, entry globalEntry) {
+		if entry.hasMessage {
+			ctx.ReportNode(node, rule.RuleMessage{
+				Id:          "customMessage",
+				Description: fmt.Sprintf("Unexpected use of '%s'. %s", name, entry.message),
+			})
+		} else {
+			ctx.ReportNode(node, rule.RuleMessage{
+				Id:          "defaultMessage",
+				Description: fmt.Sprintf("Unexpected use of '%s'.", name),
+			})
+		}
 	}
 
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier {
-			name := node.AsIdentifier().Text
-			if _, ok := opts.restrictedGlobals[name]; ok {
-				return true
-			}
-			if opts.checkGlobalObject {
-				if _, ok := opts.globalObjects[name]; ok {
-					return true
-				}
+	var tracker *globalObjectTracker
+	if activeGlobalObjectCount > 0 {
+		tracker = newGlobalObjectTracker(ctx.SourceFile, cfg, initialStates)
+	}
+
+	listenerCap := 1
+	if tracker != nil {
+		listenerCap = 5
+	}
+	listeners := make(rule.RuleListeners, listenerCap)
+	listeners[ast.KindIdentifier] = func(node *ast.Node) {
+		name := node.AsIdentifier().Text
+		entry, restricted := cfg.restrictedGlobals[name]
+		globalIdx := -1
+		if tracker != nil {
+			if idx, ok := tracker.globalObjects[name]; ok && tracker.bindingStates[idx] != sourceBindingUndeclared {
+				globalIdx = idx
 			}
 		}
-		return node.ForEachChild(visit)
+		if !restricted && globalIdx < 0 {
+			return
+		}
+		if shouldSkip(node) {
+			return
+		}
+
+		// Direct reference to a restricted global identifier. ESLint's own
+		// "declared elsewhere" and "through" branches only require that the
+		// reference resolves to global scope, never that the name is a
+		// recognized global — so a configured global (even one set to
+		// `off`) can't suppress this rule, and "not locally shadowed" is
+		// the only check needed here.
+		if restricted && !isInTypeContext(node) && !utils.IsShadowed(node, name) {
+			report(node, name, entry)
+		}
+
+		// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
+		if globalIdx >= 0 && tracker.isUnshadowed(node, name, globalIdx) {
+			checkGlobalObjectAccess(node, name, cfg.restrictedGlobals, report)
+		}
 	}
-	return visit(sourceFile.AsNode())
+
+	if tracker != nil {
+		enterNamedExpr := tracker.enterNamedExpr
+		exitNamedExpr := tracker.exitNamedExpr
+		listeners[ast.KindFunctionExpression] = enterNamedExpr
+		listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitNamedExpr
+		listeners[ast.KindClassExpression] = enterNamedExpr
+		listeners[rule.ListenerOnExit(ast.KindClassExpression)] = exitNamedExpr
+	}
+
+	return listeners
 }
 
 var NoRestrictedGlobalsRule = rule.Rule{
 	Name:   "no-restricted-globals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		cfg := parseOptions(ctx, options)
 
 		// If no globals are restricted, there's nothing to check.
-		if len(opts.restrictedGlobals) == 0 {
-			return nil
-		}
-		if opts.checkGlobalObject {
-			for name := range opts.globalObjects {
-				if !ctx.Globals.Access(name).IsDeclared() {
-					delete(opts.globalObjects, name)
-				}
-			}
-		}
-		if !sourceMayUseRestrictedGlobal(ctx.SourceFile, opts) {
+		if len(cfg.restrictedGlobals) == 0 {
 			return nil
 		}
 
-		report := func(node *ast.Node, name string, entry globalEntry) {
-			if entry.hasMessage {
-				ctx.ReportNode(node, rule.RuleMessage{
-					Id:          "customMessage",
-					Description: fmt.Sprintf("Unexpected use of '%s'. %s", name, entry.message),
-				})
+		var stateBuf [4]sourceBindingState
+		var bindingStates []sourceBindingState
+		activeGlobalObjectCount := 0
+		if cfg.checkGlobalObject && len(cfg.globalObjectNames) > 0 {
+			if len(cfg.globalObjectNames) <= len(stateBuf) {
+				bindingStates = stateBuf[:len(cfg.globalObjectNames)]
 			} else {
-				ctx.ReportNode(node, rule.RuleMessage{
-					Id:          "defaultMessage",
-					Description: fmt.Sprintf("Unexpected use of '%s'.", name),
-				})
+				bindingStates = make([]sourceBindingState, len(cfg.globalObjectNames))
+			}
+			for idx, name := range cfg.globalObjectNames {
+				if ctx.Globals.Access(name).IsDeclared() {
+					activeGlobalObjectCount++
+				} else {
+					bindingStates[idx] = sourceBindingUndeclared
+				}
 			}
 		}
 
-		return rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				if shouldSkip(node) {
-					return
-				}
-				name := node.Text()
-				entry, restricted := opts.restrictedGlobals[name]
-
-				// Direct reference to a restricted global identifier. ESLint's own
-				// "declared elsewhere" and "through" branches only require that the
-				// reference resolves to global scope, never that the name is a
-				// recognized global — so a configured global (even one set to
-				// `off`) can't suppress this rule, and "not locally shadowed" is
-				// the only check needed here.
-				if restricted && !isInTypeContext(node) && !utils.IsShadowed(node, name) {
-					report(node, name, entry)
-				}
-
-				// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
-				if opts.checkGlobalObject {
-					if binding, globalObject := opts.globalObjects[name]; globalObject &&
-						isUnshadowedGlobalObject(opts.globalObjects, ctx.SourceFile, node, name, binding) {
-						checkGlobalObjectAccess(node, name, opts, report)
-					}
-				}
-			},
+		if !sourceMayUseRestrictedGlobal(ctx.SourceFile, cfg, bindingStates, activeGlobalObjectCount) {
+			return nil
 		}
+
+		return buildListeners(ctx, cfg, bindingStates, activeGlobalObjectCount)
 	},
 }
 
-func isUnshadowedGlobalObject(
-	globalObjects map[string]sourceBindingState,
+// computeLocalsBindings walks the binder's LocalsContainer chain once for all
+// active global objects to mark which ones have no local value binding
+// anywhere in sourceFile. Named FunctionExpression/ClassExpression bindings
+// are tracked separately by the rule's own enter/exit listeners, avoiding any
+// extra full-file AST walk.
+func computeLocalsBindings(
 	sourceFile *ast.SourceFile,
-	node *ast.Node,
-	name string,
-	binding sourceBindingState,
-) bool {
-	if binding == sourceBindingUnchecked {
-		if sourceHasValueBinding(sourceFile, name) {
-			binding = sourceBindingPresent
-		} else {
-			binding = sourceBindingAbsent
-		}
-		globalObjects[name] = binding
-	}
-	return binding == sourceBindingAbsent || !utils.IsShadowed(node, name)
-}
-
-// sourceHasValueBinding reports whether any lexical scope in sourceFile
-// declares name in the value namespace. The binder links locals containers in
-// source order, so a miss proves that no reference in the file can shadow the
-// configured global object. Files without binder metadata conservatively fall
-// back to the exact per-reference shadowing check.
-func sourceHasValueBinding(sourceFile *ast.SourceFile, name string) bool {
+	globalObjectNames []string,
+	bindingStates []sourceBindingState,
+) {
 	if sourceFile == nil || !sourceFile.IsBound() {
-		return true
+		for idx, state := range bindingStates {
+			if state == sourceBindingUnchecked {
+				bindingStates[idx] = sourceBindingPresent
+			}
+		}
+		return
+	}
+	for idx, state := range bindingStates {
+		if state == sourceBindingUnchecked {
+			bindingStates[idx] = sourceBindingAbsent
+		}
 	}
 	for container := sourceFile.AsNode(); container != nil; {
 		data := container.LocalsContainerData()
 		if data == nil {
-			return true
+			for idx, state := range bindingStates {
+				if state == sourceBindingAbsent {
+					bindingStates[idx] = sourceBindingPresent
+				}
+			}
+			return
 		}
-		if data.Locals.Len() != 0 &&
-			utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
-			return true
-		}
-		if (container.Kind == ast.KindFunctionExpression || container.Kind == ast.KindClassExpression) &&
-			container.Name() != nil && container.Name().Text() == name {
-			return true
+		if data.Locals.Len() != 0 {
+			for idx, name := range globalObjectNames {
+				if bindingStates[idx] == sourceBindingAbsent &&
+					utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
+					bindingStates[idx] = sourceBindingPresent
+				}
+			}
 		}
 		container = data.NextContainer
 	}
-	return sourceHasNamedExpressionBinding(sourceFile, name)
-}
-
-func sourceHasNamedExpressionBinding(sourceFile *ast.SourceFile, name string) bool {
-	found := false
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if (node.Kind == ast.KindFunctionExpression || node.Kind == ast.KindClassExpression) &&
-			node.Name() != nil && node.Name().Text() == name {
-			found = true
-			return true
-		}
-		node.ForEachChild(visit)
-		return found
-	}
-	sourceFile.AsNode().ForEachChild(visit)
-	return found
 }
 
 // checkGlobalObjectAccess walks up a chain of member accesses rooted at a
@@ -290,7 +390,7 @@ func sourceHasNamedExpressionBinding(sourceFile *ast.SourceFile, name string) bo
 // self-access hops, and reports the final accessed property if its name is
 // restricted. Mirrors ESLint's `astUtils.getVariableByName` + reference walk
 // in the rule's `Program:exit` handler.
-func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, opts options, report func(*ast.Node, string, globalEntry)) {
+func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, restrictedGlobals map[string]globalEntry, report func(*ast.Node, string, globalEntry)) {
 	parent := ast.WalkUpParenthesizedExpressions(node.Parent)
 	for utils.IsSpecificMemberAccess(parent, "", globalObjectName) ||
 		(utils.IsHeritageQualifiedName(parent) && parent.AsQualifiedName().Right.Text() == globalObjectName) {
@@ -301,7 +401,7 @@ func checkGlobalObjectAccess(node *ast.Node, globalObjectName string, opts optio
 	if !ok {
 		return
 	}
-	if entry, restricted := opts.restrictedGlobals[propName]; restricted {
+	if entry, restricted := restrictedGlobals[propName]; restricted {
 		report(propNode, propName, entry)
 	}
 }

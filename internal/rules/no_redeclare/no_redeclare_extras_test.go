@@ -557,6 +557,31 @@ func TestNoRedeclareExtras(t *testing.T) {
 			// Export and type-only import wrappers must not hide their declarations.
 			invalidRedeclared("export default function initialize() {} function initialize() {}", "initialize", 1, 50),
 			invalidRedeclared("import type {Model} from './types'; type Model = {};", "Model", 1, 42),
+
+			// Listener-based traversal preserves preorder scope reporting across
+			// program, class static blocks, for-let loops, and nested blocks.
+			{
+				Code: `class C {
+  static { var s; var s; }
+}
+for (let i = 0; i < 1; i++) {
+  { let b; let b; }
+}
+var top;
+var top;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					redeclaredError("top", 8, 5),
+					redeclaredError("s", 2, 23),
+					redeclaredError("b", 5, 16),
+				},
+			},
+			// `for (var ...)` hoists to the enclosing function/program scope while `for (let ...)` owns its loop scope.
+			{
+				Code: `function f() { for (var x = 0; x < 1; x++) {} var x; }`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					redeclaredError("x", 1, 51),
+				},
+			},
 		},
 	)
 }

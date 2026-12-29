@@ -5,11 +5,14 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // TestPreferObjectSpreadExtras locks in branches and edge shapes that the
@@ -33,6 +36,10 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 		[]rule_tester.ValidTestCase{
 			// ---- Dimension 4: numeric-literal key does not match "assign" ----
 			{Code: `Object[0]({}, foo)`},
+			// ---- Pre-filter / fast-path lock-in: ordinary calls passing object literals with unrelated globals ----
+			{Code: `const href = window.location; foo({ a: 1 }, b); obj.bar({ a: 1 }); Object.keys({ a: 1 });`},
+			{Code: `const fn = (x) => x; fn({ a: 1 });`},
+			{Code: `const Object = { assign: () => ({}) }; Object.assign({}, foo);`},
 
 			// ---- Branch lock-in: "Object" shadowed by a function parameter ----
 			{Code: `function f(Object) { return Object.assign({}, a); }`},
@@ -55,6 +62,42 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			// ---- Member-name evaluation: a computed member name that cannot
 			// be statically folded must not match ----
 			{Code: `Object["as" + sign]({}, foo)`},
+			// ---- Upstream ReferenceTracker resolves computed keys without a
+			// variable scope ----
+			{Code: `const key = "assign"; Object[key]({}, foo);`},
+			{Code: `const opts = { method: "assign" }; function setMethod(o) { o.method = "is"; } setMethod(opts); const equal = Object[opts.method]({}, source);`},
+			{Code: `let calls = 0; const key = "assign"; const copy = Object[(calls++, key)]({}, source);`},
+			// ---- Pure literal-key evaluation also rejects side-effecting
+			// subexpressions, getters, and prototype reads in computed keys so
+			// autofixing the callee cannot drop side effects or trust prototypes ----
+			{Code: `let calls = 0; const copy = Object[(calls++, "assign")]({}, source);`},
+			{Code: `let key; const copy = Object[key = "assign"]({}, source);`},
+			{Code: `const copy = Object[({ get method() { sideEffect(); return "assign"; } }).method]({}, source);`},
+			{Code: `const copy = Object[([sideEffect(), "assign"])[1]]({}, source);`},
+			{Code: `const copy = Object[({ a: sideEffect(), method: "assign" }).method]({}, source);`},
+			{Code: `const copy = Object[({}).toString]({}, source);`},
+			{Code: `const copy = Object[({}).missing ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[([, "assign"][0]) ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[({ __proto__: { method: "assign" } }).method]({}, source);`},
+			{Code: `const copy = Object[({ __proto__: { a: sideEffect() }, method: "assign" }).method]({}, source);`},
+			{Code: `const copy = Object[["assign"][[0]]]({}, source);`},
+			// ---- Optional-chain computed keys still reject getters, side effects,
+			// inherited properties, array holes, non-matching nullish results,
+			// optional calls, and scoped variables ----
+			{Code: `const copy = Object[({ get m() { return "assign"; } })?.m]({}, source);`},
+			{Code: `const copy = Object[({ m: sideEffect(), n: "assign" })?.n]({}, source);`},
+			{Code: `const copy = Object[sideEffect()?.m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[null?.[sideEffect()] ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[({})?.toString]({}, source);`},
+			{Code: `const copy = Object[([, "assign"])?.[0]]({}, source);`},
+			{Code: `const copy = Object[(null)?.m]({}, source);`},
+			{Code: `const copy = Object[(undefined)?.m]({}, source);`},
+			{Code: `const copy = Object[(undefined)?.m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[(() => "assign")?.()]({}, source);`},
+			{Code: `const copy = Object[null?.().m ?? "assign"]({}, source);`},
+			{Code: `const copy = Object[((null)?.m).n ?? "assign"]({}, source);`},
+			{Code: `const o = { m: "assign" }; const copy = Object[o?.m]({}, source);`},
+			{Code: `const x = null; const copy = Object[x?.m ?? "assign"]({}, source);`},
 
 			// ---- Alias tracking: a computed destructured property name that
 			// cannot be statically folded must not match ----
@@ -233,6 +276,25 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Output: []string{`const props = { ...defaultProps, ...this.props};`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 15}},
 			},
+			// ---- Pre-filter soundness: unicode-escaped global identifiers must not be skipped ----
+			{
+				// cspell:disable-next-line
+				Code:   `\u004fbject.assign({}, foo);`,
+				Output: []string{`({ ...foo});`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				Code:   `global\u0054his.Object.assign({}, foo);`,
+				Output: []string{`({ ...foo});`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				// cspell:disable-next-line
+				Code:    `const w = win\u0064ow; w["Obje" + "ct"]["as" + "sign"]({}, foo);`,
+				Globals: map[string]any{"window": "readonly"},
+				Output:  []string{`const w = win\u0064ow; ({ ...foo});`},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 24}},
+			},
 
 			// ---- Real-user: Object.assign nested as a call argument (legacy
 			// React setState pattern), exercising the "parent is a
@@ -341,12 +403,58 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 			},
 
 			// ---- Member-name evaluation: computed member name folded by the
-			// static string evaluator (`"as" + "sign"`), like ESLint's
-			// getStaticValue-based ReferenceTracker ----
+			// static string evaluator (`"as" + "sign"` and pure fresh literal
+			// own data property reads), like ESLint's getStaticValue-based
+			// ReferenceTracker ----
 			{
 				Code:   `Object["as" + "sign"]({}, foo)`,
 				Output: []string{`({ ...foo})`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 1}},
+			},
+			{
+				Code:   `const copy = Object[["assign"][0]]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[({method:"assign"}).method]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[({m:"assign"})?.m]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[["assign"]?.[0]]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(null)?.m ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(void 0)?.m ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[(void 0)?.["m"] ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[null?.a?.b ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
+			},
+			{
+				Code:   `const copy = Object[({ m: null })?.m?.n ?? "assign"]({}, source);`,
+				Output: []string{`const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 14}},
 			},
 
 			// ---- Alias tracking: `Object` receiver reached through a
@@ -368,6 +476,26 @@ func TestPreferObjectSpreadExtras(t *testing.T) {
 				Code:   `const { ["as" + "sign"]: b } = Object; b({}, foo)`,
 				Output: []string{`const { ["as" + "sign"]: b } = Object; ({ ...foo})`},
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 40}},
+			},
+			{
+				Code:   `const { [ ["assign"][0] ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ["assign"][0] ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 59}},
+			},
+			{
+				Code:   `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ({method:"assign"}).method ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 72}},
+			},
+			{
+				Code:   `const { [ ({m:"assign"})?.m ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ({m:"assign"})?.m ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 63}},
+			},
+			{
+				Code:   `const { [ ["assign"]?.[0] ]: merge } = Object; const copy = merge({}, source);`,
+				Output: []string{`const { [ ["assign"]?.[0] ]: merge } = Object; const copy = { ...source};`},
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "useSpreadMessage", Line: 1, Column: 61}},
 			},
 
 			// ---- Global-object entries: window / self / global alongside the
@@ -604,5 +732,362 @@ func TestPreferObjectSpreadEditDemand(t *testing.T) {
 		if diagnostic.Suggestions != nil {
 			t.Fatal("autofix-only rule materialized suggestions")
 		}
+	}
+}
+
+func TestPreferObjectSpreadSourceOnlyComputedKeys(t *testing.T) {
+	t.Parallel()
+
+	lintSourceOnly := func(t *testing.T, fileName, code string) []rule.RuleDiagnostic {
+		t.Helper()
+
+		root := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(root.Dir, fileName)
+		fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+		host := hostfs.CreateCompilerHost(root.Dir, fs)
+		prog, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+			RootFileNames:   []string{filePath},
+			CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue, Module: core.ModuleKindESNext},
+			Host:            host,
+			SingleThreaded:  true,
+		})
+		if err != nil {
+			t.Fatalf("NewFromRoots failed: %v", err)
+		}
+		if prog.CanProvideTypeChecker(prog.SourceFiles()[0]) {
+			t.Fatal("expected a source-only Program with no TypeChecker")
+		}
+
+		var sawRuleRun bool
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     prog,
+			File:        filePath,
+			HasTypeInfo: false,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     PreferObjectSpreadRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						sawRuleRun = true
+						if ctx.TypeChecker != nil {
+							t.Error("expected nil TypeChecker in source-only mode")
+						}
+						if ctx.Refs == nil {
+							t.Error("expected populated ctx.Refs in source-only mode")
+						}
+						return PreferObjectSpreadRule.Run(ctx, nil)
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: rule.EditDemandAll,
+				Report: func(diagnostic rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, diagnostic)
+				},
+			},
+		})
+		if !sawRuleRun {
+			t.Fatal("rule did not run")
+		}
+		return diagnostics
+	}
+
+	safeCases := []struct {
+		name string
+		code string
+	}{
+		{
+			name: "mutated-object-property",
+			code: `
+const source = { x: 1 };
+const opts = { method: 'assign' };
+function setMethod(o) { o.method = 'is'; }
+setMethod(opts);
+const equal = Object[opts.method]({}, source);
+`,
+		},
+		{
+			name: "sequence-with-local-key",
+			code: `
+const source = { x: 1 };
+let calls = 0;
+const key = 'assign';
+const copy = Object[(calls++, key)]({}, source);
+`,
+		},
+		{
+			name: "sequence-with-literal-rhs",
+			code: `
+const source = { x: 1 };
+let calls = 0;
+const copy = Object[(calls++, 'assign')]({}, source);
+`,
+		},
+		{
+			name: "local-const-key",
+			code: `
+const source = { x: 1 };
+const key = 'assign';
+const copy = Object[key]({}, source);
+`,
+		},
+		{
+			name: "assignment-key",
+			code: `
+const source = { x: 1 };
+let key;
+const copy = Object[key = 'assign']({}, source);
+`,
+		},
+		{
+			name: "getter-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ get method() { sideEffect(); return 'assign'; } }).method]({}, source);
+`,
+		},
+		{
+			name: "array-element-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[([sideEffect(), 'assign'])[1]]({}, source);
+`,
+		},
+		{
+			name: "object-property-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ a: sideEffect(), method: 'assign' }).method]({}, source);
+`,
+		},
+		{
+			name: "object-proto-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ __proto__: { a: sideEffect() }, method: 'assign' }).method]({}, source);
+`,
+		},
+		{
+			name: "prototype-property-read",
+			code: `
+const source = { x: 1 };
+const copy = Object[({}).toString]({}, source);
+`,
+		},
+		{
+			name: "missing-prototype-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[({}).missing ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "array-hole-prototype-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[([, 'assign'][0]) ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "destructured-getter-side-effect",
+			code: `
+const source = { x: 1 };
+const { [ ({ get method() { sideEffect(); return 'assign'; } }).method ]: merge } = Object;
+const copy = merge({}, source);
+`,
+		},
+		{
+			name: "optional-getter-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ get m() { return 'assign'; } })?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-property-side-effect",
+			code: `
+const source = { x: 1 };
+const copy = Object[({ m: sideEffect(), n: 'assign' })?.n]({}, source);
+`,
+		},
+		{
+			name: "optional-inherited-property",
+			code: `
+const source = { x: 1 };
+const copy = Object[({})?.toString]({}, source);
+`,
+		},
+		{
+			name: "optional-array-hole",
+			code: `
+const source = { x: 1 };
+const copy = Object[([, 'assign'])?.[0]]({}, source);
+`,
+		},
+		{
+			name: "optional-null-receiver",
+			code: `
+const source = { x: 1 };
+const copy = Object[(null)?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-undefined-receiver",
+			code: `
+const source = { x: 1 };
+const copy = Object[(undefined)?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-call",
+			code: `
+const source = { x: 1 };
+const copy = Object[(() => 'assign')?.()]({}, source);
+`,
+		},
+		{
+			name: "optional-scoped-var",
+			code: `
+const source = { x: 1 };
+const o = { m: 'assign' };
+const copy = Object[o?.m]({}, source);
+`,
+		},
+		{
+			name: "optional-scoped-null-fallback",
+			code: `
+const source = { x: 1 };
+const x = null;
+const copy = Object[x?.m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-receiver-side-effect-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[sideEffect()?.m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-element-key-side-effect-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[null?.[sideEffect()] ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-call-chain-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[null?.().m ?? 'assign']({}, source);
+`,
+		},
+		{
+			name: "optional-undefined-identifier-fallback",
+			code: `
+const source = { x: 1 };
+const copy = Object[(undefined)?.m ?? 'assign']({}, source);
+`,
+		},
+	}
+
+	for _, tc := range safeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			diagnostics := lintSourceOnly(t, tc.name+".js", tc.code)
+			if len(diagnostics) != 0 {
+				t.Fatalf("expected 0 diagnostics and 0 autofixes, got %#v", diagnostics)
+			}
+		})
+	}
+
+	positiveCases := []struct {
+		name       string
+		code       string
+		wantFixed  string
+		wantColumn int
+	}{
+		{
+			name:       "pure-literal-computed-key",
+			code:       `const copy = Object["as" + "sign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-array-element-computed-key",
+			code:       `const copy = Object[["assign"][0]]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-object-property-computed-key",
+			code:       `const copy = Object[({method:"assign"}).method]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-object-property-computed-key",
+			code:       `const copy = Object[({m:"assign"})?.m]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-array-element-computed-key",
+			code:       `const copy = Object[["assign"]?.[0]]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-null-fallback-computed-key",
+			code:       `const copy = Object[(null)?.m ?? "assign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-void-fallback-computed-key",
+			code:       `const copy = Object[(void 0)?.["m"] ?? "assign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-optional-nested-null-chain-fallback-computed-key",
+			code:       `const copy = Object[null?.a?.b ?? "assign"]({}, source);`,
+			wantFixed:  `const copy = { ...source};`,
+			wantColumn: 14,
+		},
+		{
+			name:       "pure-destructured-array-element-key",
+			code:       `const { [ ["assign"][0] ]: merge } = Object; const copy = merge({}, source);`,
+			wantFixed:  `const { [ ["assign"][0] ]: merge } = Object; const copy = { ...source};`,
+			wantColumn: 59,
+		},
+		{
+			name:       "pure-destructured-object-property-key",
+			code:       `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = merge({}, source);`,
+			wantFixed:  `const { [ ({method:"assign"}).method ]: merge } = Object; const copy = { ...source};`,
+			wantColumn: 72,
+		},
+	}
+
+	for _, tc := range positiveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			diagnostics := lintSourceOnly(t, tc.name+".js", tc.code)
+			if len(diagnostics) != 1 || diagnostics[0].Message.Id != "useSpreadMessage" {
+				t.Fatalf("diagnostics = %#v, want 1 useSpreadMessage", diagnostics)
+			}
+			gotColumn := diagnostics[0].Range.Pos() + 1
+			if gotColumn != tc.wantColumn {
+				t.Errorf("column = %d, want %d", gotColumn, tc.wantColumn)
+			}
+			if diagnostics[0].FixesPtr == nil || len(*diagnostics[0].FixesPtr) == 0 {
+				t.Fatal("expected autofix for pure literal computed key")
+			}
+			fixed, _, applied := linter.ApplyRuleFixes(tc.code, diagnostics)
+			if !applied || fixed != tc.wantFixed {
+				t.Errorf("fixed = (%q, applied=%v), want (%q, applied=true)", fixed, applied, tc.wantFixed)
+			}
+		})
 	}
 }

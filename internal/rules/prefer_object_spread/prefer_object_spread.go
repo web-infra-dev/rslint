@@ -125,9 +125,19 @@ type symbolWrite struct {
 type objectTracker struct {
 	ctx            rule.RuleContext
 	evaluator      *staticeval.StaticStringEvaluator
-	globals        *globalWrites
+	globals        globalWrites
 	writesComputed bool
 	symbolWrites   map[*ast.Symbol][]symbolWrite
+}
+
+func (t *objectTracker) staticEvaluator() *staticeval.StaticStringEvaluator {
+	if t.evaluator == nil {
+		// Mirror upstream ESLint's ReferenceTracker (no variable scope) and
+		// require pure literal evaluation so autofixing the callee never trusts
+		// mutated object properties or deletes side-effecting key operands.
+		t.evaluator = staticeval.NewStaticStringEvaluatorForPureLiteralKeys()
+	}
+	return t.evaluator
 }
 
 // localBindingSymbol resolves an identifier to the local variable symbol it
@@ -244,8 +254,8 @@ func (t *objectTracker) valueOf(node *ast.Node, visited map[*ast.Node]bool) trac
 		}
 		return t.valueOfLocal(node, visited)
 	case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
-		name, ok := memberAccessName(node, t.evaluator)
-		if !ok {
+		name, ok := t.memberAccessName(node)
+		if !ok || (name != "Object" && name != "assign") {
 			return valueUnknown
 		}
 		return memberOf(t.valueOf(utils.AccessExpressionObject(node), visited), name)
@@ -316,7 +326,7 @@ func (t *objectTracker) destructuredValue(binding *ast.Node, visited map[*ast.No
 		if propertyName == nil {
 			propertyName = element.Name()
 		}
-		name, ok := bindingPropertyName(propertyName, t.evaluator)
+		name, ok := t.bindingPropertyName(propertyName)
 		if !ok {
 			return valueUnknown
 		}
@@ -359,10 +369,13 @@ func memberOf(value trackedValue, name string) trackedValue {
 }
 
 // memberAccessName returns the statically-known member name of a dot or
-// computed member access. Computed names go through the full static string
-// evaluator, so folded forms like `Object["as" + "sign"]` resolve — mirroring
-// ESLint's ReferenceTracker, which resolves member names via getStaticValue.
-func memberAccessName(node *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, bool) {
+// computed member access. Computed names go through the pure literal-key
+// static evaluator (without variable scope and rejecting side-effecting
+// subexpressions or prototype reads), so pure folded forms like
+// `Object["as" + "sign"]`, `Object[["assign"][0]]`, and
+// `Object[({method: "assign"}).method]` resolve while local bindings,
+// side-effecting keys, and prototype lookups do not.
+func (t *objectTracker) memberAccessName(node *ast.Node) (string, bool) {
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:
 		name := node.AsPropertyAccessExpression().Name()
@@ -370,7 +383,7 @@ func memberAccessName(node *ast.Node, evaluator *staticeval.StaticStringEvaluato
 			return name.AsIdentifier().Text, true
 		}
 	case ast.KindElementAccessExpression:
-		return evaluator.Eval(node.AsElementAccessExpression().ArgumentExpression)
+		return t.staticEvaluator().Eval(node.AsElementAccessExpression().ArgumentExpression)
 	}
 	return "", false
 }
@@ -379,7 +392,7 @@ func memberAccessName(node *ast.Node, evaluator *staticeval.StaticStringEvaluato
 // — an identifier (`{assign}`), a string literal (`{"assign": a}`), or a
 // computed name whose expression statically evaluates (`{["as" + "sign"]:
 // a}`). Mirrors ESLint's getPropertyName over destructuring patterns.
-func bindingPropertyName(propertyName *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, bool) {
+func (t *objectTracker) bindingPropertyName(propertyName *ast.Node) (string, bool) {
 	if propertyName == nil {
 		return "", false
 	}
@@ -389,7 +402,7 @@ func bindingPropertyName(propertyName *ast.Node, evaluator *staticeval.StaticStr
 	case ast.KindStringLiteral:
 		return propertyName.AsStringLiteral().Text, true
 	case ast.KindComputedPropertyName:
-		return evaluator.Eval(propertyName.AsComputedPropertyName().Expression)
+		return t.staticEvaluator().Eval(propertyName.AsComputedPropertyName().Expression)
 	}
 	return "", false
 }
@@ -404,7 +417,21 @@ func bindingPropertyName(propertyName *ast.Node, evaluator *staticeval.StaticStr
 // property-name forms, or through a trailing comma-operator sequence around
 // any of the above; parentheses and TS assertions are transparent throughout.
 func (t *objectTracker) isObjectAssignCallee(callee *ast.Node) bool {
-	return t.valueOf(callee, map[*ast.Node]bool{}) == valueObjectAssign
+	node := unwrapValue(callee)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		name := node.AsPropertyAccessExpression().Name()
+		if name == nil || !ast.IsIdentifier(name) || name.AsIdentifier().Text != "assign" {
+			return false
+		}
+	case ast.KindIdentifier, ast.KindElementAccessExpression:
+	default:
+		return false
+	}
+	return t.valueOf(node, map[*ast.Node]bool{}) == valueObjectAssign
 }
 
 // hasArraySpread reports whether any of the call's own arguments is a spread
@@ -730,47 +757,53 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, args []*ast.Node) []rule.R
 	return fixes
 }
 
+func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
+	tracker := &objectTracker{
+		ctx:     ctx,
+		globals: globalWrites{sourceFile: ctx.SourceFile},
+	}
+	return rule.RuleListeners{
+		ast.KindCallExpression: func(node *ast.Node) {
+			call := node.AsCallExpression()
+			if call.Arguments == nil || len(call.Arguments.Nodes) < 1 {
+				return
+			}
+
+			args := call.Arguments.Nodes
+			firstArg := ast.SkipParentheses(args[0])
+			if firstArg == nil || firstArg.Kind != ast.KindObjectLiteralExpression {
+				return
+			}
+			if hasArraySpread(args) {
+				return
+			}
+			if len(args) > 1 && hasArgumentsWithAccessors(args) {
+				return
+			}
+			if !tracker.isObjectAssignCallee(call.Expression) {
+				return
+			}
+
+			msg := buildUseSpreadMessage()
+			if len(args) == 1 {
+				msg = buildUseLiteralMessage()
+			}
+
+			tracker.ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+				return buildFixes(tracker.ctx, node, args)
+			})
+		},
+	}
+}
+
 // https://eslint.org/docs/latest/rules/prefer-object-spread
 var PreferObjectSpreadRule = rule.Rule{
 	Name:   "prefer-object-spread",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		tracker := &objectTracker{
-			ctx:       ctx,
-			evaluator: staticeval.NewStaticStringEvaluatorWithSourceFile(ctx.TypeChecker, ctx.SourceFile),
-			globals:   &globalWrites{sourceFile: ctx.SourceFile},
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Object", "globalThis", "window", "self", "global") {
+			return nil
 		}
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				call := node.AsCallExpression()
-				if call.Arguments == nil || len(call.Arguments.Nodes) < 1 {
-					return
-				}
-				if !tracker.isObjectAssignCallee(call.Expression) {
-					return
-				}
-
-				args := call.Arguments.Nodes
-				firstArg := ast.SkipParentheses(args[0])
-				if firstArg == nil || firstArg.Kind != ast.KindObjectLiteralExpression {
-					return
-				}
-				if hasArraySpread(args) {
-					return
-				}
-				if len(args) > 1 && hasArgumentsWithAccessors(args) {
-					return
-				}
-
-				msg := buildUseSpreadMessage()
-				if len(args) == 1 {
-					msg = buildUseLiteralMessage()
-				}
-
-				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
-					return buildFixes(ctx, node, args)
-				})
-			},
-		}
+		return buildListeners(ctx)
 	},
 }

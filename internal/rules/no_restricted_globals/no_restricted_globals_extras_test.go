@@ -3,7 +3,12 @@ package no_restricted_globals
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -31,6 +36,13 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 			},
 			{
 				Code: `const C = class window { method() { return window.foo; } };`,
+				Options: []interface{}{map[string]interface{}{
+					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			{
+				Code: `const C = class window extends window.foo { m() { return window.foo; } };`,
 				Options: []interface{}{map[string]interface{}{
 					"globals": []interface{}{"foo"}, "checkGlobalObject": true,
 				}},
@@ -310,6 +322,113 @@ window.foo();`,
 				Globals: map[string]any{"window": "readonly"},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "defaultMessage", Line: 1, Column: 8, EndLine: 1, EndColumn: 28}},
 			},
+
+			// ---- >8 restricted globals (bypasses small-set text pre-filter) +
+			// named FunctionExpression / ClassExpression depth tracking ----
+			{
+				Code: `const f = function window() { window.g9(); };
+const C = class window { m() { window.g9(); } };
+window.g9();
+g10;`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 3, Column: 8, EndLine: 3, EndColumn: 10},
+					{MessageId: "defaultMessage", Line: 4, Column: 1, EndLine: 4, EndColumn: 4},
+				},
+			},
+			// ---- Nested named FunctionExpression depth tracking: depth increments
+			// and decrements cleanly across nested same-named expressions so a
+			// trailing global reference still reports ----
+			{
+				Code: `const f = function window() {
+  window.foo();
+  const inner = function window() { window.foo(); };
+  window.foo();
+  return inner;
+};
+window.foo();`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 7, Column: 8, EndLine: 7, EndColumn: 11},
+				},
+			},
+			// ---- Scope created inside a named ClassExpression's decorator sits
+			// outside the class's inner name scope, so window.foo there still reports ----
+			{
+				Code: `const C = (@dec(() => window.foo) class window { m() { return window.foo; } });`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 1, Column: 30, EndLine: 1, EndColumn: 33},
+				},
+			},
 		},
 	)
+}
+
+// TestNoRestrictedGlobalsOptionsCachePerFileIsolation verifies that caching
+// parsedConfig via rule.CachedByOptions does not leak per-file global
+// declarations (e.g. window enabled in file A, off in file B) across runs.
+func TestNoRestrictedGlobalsOptionsCachePerFileIsolation(t *testing.T) {
+	t.Parallel()
+
+	source := `window.foo();`
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/cache.ts", PathKey: "/cache.ts"}, source, core.ScriptKindTS)
+	binder.BindSourceFile(file)
+
+	opts := []any{map[string]any{
+		"globals":           []any{"foo"},
+		"checkGlobalObject": true,
+	}}
+	var optCache rule.OptionCache
+
+	runWithWindow := func(access rule.GlobalAccess) int {
+		fileCache := rule.NewFileCache()
+		fileCache.Options = &optCache
+		count := 0
+		ctx := (rule.RuleContext{
+			SourceFile: file,
+			Globals:    rule.NewGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, map[string]rule.GlobalAccess{"window": access}, nil, nil),
+		}).WithFileCache(fileCache).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			count++
+		})
+		listeners := NoRestrictedGlobalsRule.Run(ctx, opts)
+		if len(listeners) == 0 {
+			return count
+		}
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		walk(file.AsNode())
+		return count
+	}
+
+	if got := runWithWindow(rule.GlobalAccessReadonly); got != 1 {
+		t.Fatalf("with window readonly: got %d diagnostics, want 1", got)
+	}
+	if got := runWithWindow(rule.GlobalAccessOff); got != 0 {
+		t.Fatalf("with window off: got %d diagnostics, want 0", got)
+	}
+	if got := runWithWindow(rule.GlobalAccessReadonly); got != 1 {
+		t.Fatalf("with window readonly again: got %d diagnostics, want 1", got)
+	}
 }

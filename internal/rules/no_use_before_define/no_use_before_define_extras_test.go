@@ -593,6 +593,22 @@ const B = 1;
 				Options: map[string]any{"ignoreTypeReferences": false},
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "usedBeforeDefined", Line: 1, Column: 18}},
 			},
+			// ---- Deterministic source-order reporting when multiple references across nested scopes violate ----
+			{
+				Code: `const first = () => laterA;
+function outer() {
+  const inner = () => laterB;
+  return laterC + inner();
+}
+const laterC = 1;
+const laterB = 2;
+const laterA = 3;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "usedBeforeDefined", Line: 1, Column: 21},
+					{MessageId: "usedBeforeDefined", Line: 3, Column: 23},
+					{MessageId: "usedBeforeDefined", Line: 4, Column: 10},
+				},
+			},
 		},
 	)
 }
