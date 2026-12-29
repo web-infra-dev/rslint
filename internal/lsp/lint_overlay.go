@@ -120,6 +120,15 @@ type frozenLintTargetOverlayFS struct {
 	canonicalPath   string
 }
 
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*frozenLintTargetOverlayFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*frozenLintTargetOverlayFS)(nil)
+)
+
+func (fs *frozenLintTargetOverlayFS) HasOverlayPackageJSON() bool {
+	return fs != nil && hostfs.HasOverlayPackageJSON(fs.FS)
+}
+
 // Query caching must preserve the BOM supplied by the current source layer.
 type cachedLintQueryFS struct {
 	vfs.FS
@@ -127,7 +136,14 @@ type cachedLintQueryFS struct {
 	entries  collections.SyncMap[tspath.RootedDirectoryPath, hostfs.AccessibleDirectoryEntries]
 }
 
-var _ hostfs.AccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*cachedLintQueryFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*cachedLintQueryFS)(nil)
+)
+
+func (fs *cachedLintQueryFS) HasOverlayPackageJSON() bool {
+	return fs != nil && hostfs.HasOverlayPackageJSON(fs.sourceFS)
+}
 
 func newCachedLintQueryFS(sourceFS vfs.FS) *cachedLintQueryFS {
 	return &cachedLintQueryFS{FS: cachedvfs.From(sourceFS), sourceFS: sourceFS}

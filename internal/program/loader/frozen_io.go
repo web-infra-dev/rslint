@@ -256,6 +256,8 @@ func (f *frozenIdentityFS) HasCachedMetadata() bool {
 	return hostfs.HasCachedMetadata(f.FS)
 }
 
+var _ hostfs.OverlayManifestFS = (*frozenIdentityFS)(nil)
+
 func (f *frozenIdentityFS) HasOverlayPackageJSON() bool {
 	return f != nil && hostfs.HasOverlayPackageJSON(f.FS)
 }
@@ -665,6 +667,8 @@ func (f *frozenFileSystem) ioRootedPath(path tspath.RootedPath) tspath.RootedPat
 func (f *frozenFileSystem) HasCachedMetadata() bool {
 	return hostfs.HasCachedMetadata(f.FS)
 }
+
+var _ hostfs.OverlayManifestFS = (*frozenFileSystem)(nil)
 
 func (f *frozenFileSystem) HasOverlayPackageJSON() bool {
 	return f != nil && hostfs.HasOverlayPackageJSON(f.FS)

@@ -42,9 +42,8 @@ func isNodeShebang(shebang, executable string) bool {
 	for {
 		previous := shebang
 		for _, expression := range []*esregexp.RegExp{envFlags, envVars} {
-			match, _ := expression.Unwrap().FindStringMatch(shebang)
-			if match != nil {
-				shebang = shebang[len(match.String()):]
+			if match, ok, _ := expression.FindString(shebang); ok {
+				shebang = shebang[len(match):]
 			}
 		}
 		if previous == shebang {

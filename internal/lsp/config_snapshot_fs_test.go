@@ -83,3 +83,62 @@ func TestCachedLintTargetOverlayFSSingleObservationCompleteness(t *testing.T) {
 		t.Fatalf("base reads = %d, want 1", reads)
 	}
 }
+
+func TestLSPVFSWrappersPropagateHasOverlayPackageJSON(t *testing.T) {
+	t.Parallel()
+
+	base := &mockFS{}
+	tgt := target.File{
+		Path:          "/repo/pkg/index.ts",
+		CanonicalPath: "/repo/pkg/index.ts",
+	}
+	plainFiles := map[string]string{
+		"/repo/pkg/index.ts": "export {};",
+	}
+	pkgFiles := map[string]string{
+		"/repo/pkg/index.ts":     "export {};",
+		"/repo/pkg/package.json": `{"name":"pkg"}`,
+	}
+
+	plainOverlay := hostfs.NewOverlayVFS(base, plainFiles)
+	pkgOverlay := hostfs.NewOverlayVFS(base, pkgFiles)
+
+	var (
+		nilSnapshot *configSnapshotFS
+		nilFrozen   *frozenLintTargetOverlayFS
+		nilCached   *cachedLintQueryFS
+		nilTracking *lintTrackingFS
+	)
+	for _, candidate := range []vfs.FS{
+		nilSnapshot,
+		nilFrozen,
+		nilCached,
+		nilTracking,
+		&lintTrackingFS{},
+		newConfigSnapshotFS(plainOverlay),
+		newFrozenLintTargetOverlayFS(base, plainFiles, tgt),
+		newCachedLintQueryFS(plainOverlay),
+		newCachedLintTargetOverlayFS(base, plainFiles, tgt),
+		newLintTrackingFS(newFrozenLintTargetOverlayFS(base, plainFiles, tgt)),
+	} {
+		if hostfs.HasOverlayPackageJSON(candidate) {
+			t.Fatalf("HasOverlayPackageJSON(%T) = true, want false", candidate)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		fs   vfs.FS
+	}{
+		{"configSnapshotFS", newConfigSnapshotFS(pkgOverlay)},
+		{"frozenLintTargetOverlayFS", newFrozenLintTargetOverlayFS(base, pkgFiles, tgt)},
+		{"cachedLintQueryFS", newCachedLintQueryFS(pkgOverlay)},
+		{"cachedLintTargetOverlayFS", newCachedLintTargetOverlayFS(base, pkgFiles, tgt)},
+		{"lintTrackingFS", newLintTrackingFS(newFrozenLintTargetOverlayFS(base, pkgFiles, tgt))},
+		{"nested_stack", newConfigSnapshotFS(newLintTrackingFS(newCachedLintTargetOverlayFS(base, pkgFiles, tgt)))},
+	} {
+		if !hostfs.HasOverlayPackageJSON(tc.fs) {
+			t.Fatalf("%s: HasOverlayPackageJSON = false, want true", tc.name)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1211,6 +1212,40 @@ func TestBackendPoolDiscardsOnTimeout(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "FindString",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, ok, err := re.FindString(subject)
+				if err == nil || ok || got != "" {
+					t.Fatalf("FindString timeout = (%q, %v, %v), want (\"\", false, non-nil err)", got, ok, err)
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, ok, err := re.FindString("ab")
+				if err != nil || !ok || got != "ab" {
+					t.Fatalf("post-timeout FindString(\"ab\") = (%q, %v, %v), want (\"ab\", true, nil)", got, ok, err)
+				}
+			},
+		},
+		{
+			name: "FindStringSubmatch",
+			trigger: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.FindStringSubmatch(subject)
+				if err == nil || got != nil {
+					t.Fatalf("FindStringSubmatch timeout = (%v, %v), want (nil, non-nil err)", got, err)
+				}
+			},
+			checkGood: func(t *testing.T, re *RegExp) {
+				t.Helper()
+				got, err := re.FindStringSubmatch("ab")
+				if err != nil || !slices.Equal(got, []string{"ab", "a"}) {
+					t.Fatalf("post-timeout FindStringSubmatch(\"ab\") = (%v, %v), want ([ab a], nil)", got, err)
+				}
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pattern, err := compilePattern(patternKey{source: `^(a+)+b$`, flags: ""})
@@ -1236,5 +1271,87 @@ func TestBackendPoolDiscardsOnTimeout(t *testing.T) {
 			// Subsequent normal match compiles a fresh backend with default MatchTimeout.
 			tc.checkGood(t, re)
 		})
+	}
+}
+
+func TestFindStringSubmatch(t *testing.T) {
+	t.Parallel()
+
+	// Nil and zero-value handles behave safely without panicking.
+	for _, empty := range []*RegExp{nil, {}} {
+		if s, ok, err := empty.FindString("abc"); s != "" || ok || err != nil {
+			t.Fatalf("empty FindString = (%q, %v, %v), want (\"\", false, nil)", s, ok, err)
+		}
+		if m, err := empty.FindStringSubmatch("abc"); m != nil || err != nil {
+			t.Fatalf("empty FindStringSubmatch = (%v, %v), want (nil, nil)", m, err)
+		}
+	}
+
+	// Mixed named and unnamed captures preserve JavaScript left-to-right numbering.
+	re := MustCompile(`(?<dir>src)/(\w+)(?:\.(\w+))?`, "")
+	gotStr, ok, err := re.FindString("prefix src/cli.ts suffix")
+	if err != nil || !ok || gotStr != "src/cli.ts" {
+		t.Fatalf("FindString = (%q, %v, %v), want (\"src/cli.ts\", true, nil)", gotStr, ok, err)
+	}
+	gotSub, err := re.FindStringSubmatch("prefix src/cli.ts suffix")
+	if err != nil || !slices.Equal(gotSub, []string{"src/cli.ts", "src", "cli", "ts"}) {
+		t.Fatalf("FindStringSubmatch = (%q, %v), want [src/cli.ts src cli ts]", gotSub, err)
+	}
+	gotOptional, err := re.FindStringSubmatch("src/cli")
+	if err != nil || !slices.Equal(gotOptional, []string{"src/cli", "src", "cli", ""}) {
+		t.Fatalf("FindStringSubmatch(optional) = (%q, %v), want [src/cli src cli \"\"]", gotOptional, err)
+	}
+	if s, matched, noErr := re.FindString("unmatched"); noErr != nil || matched || s != "" {
+		t.Fatalf("FindString(no match) = (%q, %v, %v), want (\"\", false, nil)", s, matched, noErr)
+	}
+	if m, noErr := re.FindStringSubmatch("unmatched"); noErr != nil || m != nil {
+		t.Fatalf("FindStringSubmatch(no match) = (%v, %v), want (nil, nil)", m, noErr)
+	}
+	if re.unwrapped.Load() != nil {
+		t.Fatal("FindString/FindStringSubmatch must not pin unwrapped backend")
+	}
+
+	// Empty match distinguishes (\"\", true, nil) / []string{\"\"} from no match.
+	emptyRe := MustCompile(`^`, "")
+	if s, matched, emptyErr := emptyRe.FindString("abc"); emptyErr != nil || !matched || s != "" {
+		t.Fatalf("empty match FindString = (%q, %v, %v), want (\"\", true, nil)", s, matched, emptyErr)
+	}
+	if m, emptyErr := emptyRe.FindStringSubmatch("abc"); emptyErr != nil || !slices.Equal(m, []string{""}) {
+		t.Fatalf("empty match FindStringSubmatch = (%q, %v), want [\"\"]", m, emptyErr)
+	}
+}
+
+func TestFindStringSubmatchConcurrent(t *testing.T) {
+	t.Parallel()
+
+	re := MustCompile(`(?<prefix>worker)-(\d+)(?::(\w+))?`, "i")
+	var wg sync.WaitGroup
+	for worker := range 24 {
+		wg.Go(func() {
+			input := fmt.Sprintf("HEAD WORKER-%d:ok TAIL", worker)
+			wantFull := fmt.Sprintf("WORKER-%d:ok", worker)
+			wantNum := strconv.Itoa(worker)
+			for range 100 {
+				gotStr, ok, err := re.FindString(input)
+				if err != nil || !ok || gotStr != wantFull {
+					t.Errorf("concurrent FindString(%q) = (%q, %v, %v), want (%q, true, nil)", input, gotStr, ok, err, wantFull)
+					return
+				}
+				gotSub, err := re.FindStringSubmatch(input)
+				if err != nil || !slices.Equal(gotSub, []string{wantFull, "WORKER", wantNum, "ok"}) {
+					t.Errorf("concurrent FindStringSubmatch(%q) = (%q, %v)", input, gotSub, err)
+					return
+				}
+				if miss, err := re.FindStringSubmatch("unrelated"); err != nil || miss != nil {
+					t.Errorf("concurrent miss = (%v, %v), want (nil, nil)", miss, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	if re.unwrapped.Load() != nil {
+		t.Fatal("concurrent FindString/FindStringSubmatch pinned unwrapped backend")
 	}
 }

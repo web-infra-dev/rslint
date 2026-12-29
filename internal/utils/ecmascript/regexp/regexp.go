@@ -300,6 +300,52 @@ func (r *RegExp) TestOrError(s string) (bool, error) {
 	return matched, err
 }
 
+// FindString returns the first matched substring in s and reports whether a
+// match was found. A timeout returns ("", false, err) and discards the
+// borrowed backend instead of returning it to the pool.
+func (r *RegExp) FindString(s string) (string, bool, error) {
+	re, pooled := r.borrow()
+	if re == nil {
+		return "", false, nil
+	}
+	match, err := re.FindStringMatch(s)
+	if pooled && err == nil {
+		defer r.pattern.backends.Put(re)
+	}
+	if err != nil || match == nil {
+		return "", false, err
+	}
+	return match.String(), true, nil
+}
+
+// FindStringSubmatch returns the first match in s and its JavaScript-numbered
+// capture groups (index 0 is the full match, 1..N follow opening parentheses
+// including named groups), or nil if there is no match. Unmatched optional
+// groups yield the empty string. A timeout returns (nil, err) and discards the
+// borrowed backend instead of returning it to the pool.
+func (r *RegExp) FindStringSubmatch(s string) ([]string, error) {
+	re, pooled := r.borrow()
+	if re == nil {
+		return nil, nil
+	}
+	match, err := re.FindStringMatch(s)
+	if pooled && err == nil {
+		defer r.pattern.backends.Put(re)
+	}
+	if err != nil || match == nil {
+		return nil, err
+	}
+	captures := r.pattern.captures
+	result := make([]string, captures.count+1)
+	result[0] = match.String()
+	for i := 1; i <= captures.count; i++ {
+		if group := match.GroupByNumber(captures.number(i)); group != nil {
+			result[i] = group.String()
+		}
+	}
+	return result, nil
+}
+
 func (r *RegExp) borrow() (*regexp2.Regexp, bool) {
 	if r == nil || r.pattern == nil {
 		return nil, false

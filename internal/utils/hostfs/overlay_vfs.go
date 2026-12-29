@@ -378,6 +378,15 @@ func buildOverlaySnapshotIndex(virtualFiles map[string]string) *overlaySnapshotI
 
 const maxOverlayUnwrapDepth = 32
 
+// OverlayManifestFS is implemented by VFS wrappers that know whether they or
+// an underlying filesystem contain an [OverlayVFS] with a virtual
+// package.json entry. Wrappers that delegate to another [vfs.FS] without
+// exposing it via [SourceSnapshotFSProvider] or BaseFS should implement this
+// interface and delegate to [HasOverlayPackageJSON].
+type OverlayManifestFS interface {
+	HasOverlayPackageJSON() bool
+}
+
 type overlayManifestFS interface {
 	hasOverlayPackageJSON(depth int) bool
 }
@@ -393,7 +402,7 @@ func HasOverlayPackageJSON(fsys vfs.FS) bool {
 
 func hasOverlayPackageJSON(fsys vfs.FS, depth int) bool {
 	for ; !isNilFS(fsys) && depth < maxOverlayUnwrapDepth; depth++ {
-		if checker, ok := fsys.(interface{ HasOverlayPackageJSON() bool }); ok {
+		if checker, ok := fsys.(OverlayManifestFS); ok {
 			return checker.HasOverlayPackageJSON()
 		}
 		if checker, ok := fsys.(overlayManifestFS); ok {

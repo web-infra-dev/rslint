@@ -21,7 +21,14 @@ type canonicalPathVFS struct {
 	canonicalPaths map[string]string
 }
 
-var _ hostfs.AccessibleDirectoryEntriesFS = (*canonicalPathVFS)(nil)
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*canonicalPathVFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*canonicalPathVFS)(nil)
+)
+
+func (fs *canonicalPathVFS) HasOverlayPackageJSON() bool {
+	return fs != nil && hostfs.HasOverlayPackageJSON(fs.FS)
+}
 
 func (fs *canonicalPathVFS) GetAccessibleEntriesWithCompleteness(path tspath.RootedDirectoryPath) hostfs.AccessibleDirectoryEntries {
 	if fs == nil || fs.FS == nil {
@@ -527,7 +534,12 @@ var (
 	_ vfs.FS                              = (*scopedOverrideVFS)(nil)
 	_ utils.BOMSource                     = (*scopedOverrideVFS)(nil)
 	_ hostfs.AccessibleDirectoryEntriesFS = (*scopedOverrideVFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*scopedOverrideVFS)(nil)
 )
+
+func (f *scopedOverrideVFS) HasOverlayPackageJSON() bool {
+	return f != nil && (hostfs.HasOverlayPackageJSON(&f.overrideView) || hostfs.HasOverlayPackageJSON(f.baseOverlay) || hostfs.HasOverlayPackageJSON(f.FS))
+}
 
 func newScopedOverrideVFS(
 	rawFS vfs.FS,

@@ -4345,3 +4345,56 @@ func TestPredictNestedSolutionMaxPositions(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigDepTrackingFSHasOverlayPackageJSON(t *testing.T) {
+	t.Parallel()
+
+	pkgOverlay := hostfs.NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+		"/repo/pkg/package.json": `{"name":"pkg"}`,
+	})
+	plainOverlay := hostfs.NewTypedOverlayVFS(osvfs.FS(), map[string]string{
+		"/repo/src/index.ts": "export {};",
+	})
+
+	var (
+		nilTracker     *configDepTrackingFS
+		nilSpeculative *speculativeConfigFS
+	)
+	for _, candidate := range []vfs.FS{
+		nilTracker,
+		nilSpeculative,
+		&speculativeConfigFS{},
+		&configDepTrackingFS{FS: plainOverlay, lookup: plainOverlay, configDependencies: &configDependencies{}},
+		&speculativeConfigFS{
+			configDepTrackingFS: &configDepTrackingFS{FS: plainOverlay, lookup: plainOverlay, configDependencies: &configDependencies{}},
+		},
+	} {
+		if hostfs.HasOverlayPackageJSON(candidate) {
+			t.Fatalf("HasOverlayPackageJSON(%T) = true, want false", candidate)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		fs   vfs.FS
+	}{
+		{
+			name: "configDepTrackingFS_in_FS",
+			fs:   &configDepTrackingFS{FS: pkgOverlay, lookup: plainOverlay, configDependencies: &configDependencies{}},
+		},
+		{
+			name: "configDepTrackingFS_in_lookup",
+			fs:   &configDepTrackingFS{FS: plainOverlay, lookup: pkgOverlay, configDependencies: &configDependencies{}},
+		},
+		{
+			name: "speculativeConfigFS_via_embedded",
+			fs: &speculativeConfigFS{
+				configDepTrackingFS: &configDepTrackingFS{FS: pkgOverlay.Snapshot(), lookup: plainOverlay, configDependencies: &configDependencies{}},
+			},
+		},
+	} {
+		if !hostfs.HasOverlayPackageJSON(tc.fs) {
+			t.Fatalf("%s: HasOverlayPackageJSON = false, want true", tc.name)
+		}
+	}
+}

@@ -1047,4 +1047,82 @@ function validOptional(h) {
 	// Malformed synthetic comments must not panic when parsing yields no statements.
 	_ = parseCallableJSDoc("/** */", nil)
 	_ = parseCallableJSDoc("/** unclosed", nil)
+
+	// Exercise boolean_annotation.go's closureCallableAnnotation and synthetic parse guards.
+	boolFilePath := tspath.ResolvePath(root.Dir, "jsdoc-boolean-closure-comment-closer.js")
+	boolCode := `
+/** @type {function(): boolean} */
+const validBoolFn = () => true;
+void validBoolFn;
+
+/** @param {function(): boolean} validParam */
+function useValidParam(validParam) {
+	return validParam();
+}
+
+/** @type {function(): boolean */
+const unclosedTypeFn = () => ({});
+void unclosedTypeFn;
+
+/** @param {function(*=/): boolean} closingParam */
+function useClosingParam(closingParam) {
+	return closingParam();
+}
+`
+	boolFS := hostfs.NewOverlayVFS(root.FS, map[string]string{boolFilePath: boolCode})
+	boolProgram, err := hostfs.CreateProgram(true, boolFS, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, boolFS))
+	assert.NilError(t, err)
+	boolSF := boolProgram.GetSourceFile(tspath.RootedFilePathFromAbsolute(boolFilePath))
+	assert.Assert(t, boolSF != nil)
+	boolCtx := rule.RuleContext{
+		SourceFile: boolSF,
+		Refs:       ruleruntime.NewRefStore(boolSF, boolProgram.Options(), nil, ruleruntime.RefStoreInit{}),
+	}
+
+	var validVarDecl, unclosedVarDecl, validParamDecl, closingParamDecl *ast.Node
+	var collectBool func(*ast.Node) bool
+	collectBool = func(node *ast.Node) bool {
+		if node == nil {
+			return false
+		}
+		if ast.IsVariableDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			switch node.Name().Text() {
+			case "validBoolFn":
+				validVarDecl = node
+			case "unclosedTypeFn":
+				unclosedVarDecl = node
+			}
+		}
+		if ast.IsParameterDeclaration(node) && node.Name() != nil && ast.IsIdentifier(node.Name()) {
+			switch node.Name().Text() {
+			case "validParam":
+				validParamDecl = node
+			case "closingParam":
+				closingParamDecl = node
+			}
+		}
+		return node.ForEachChild(collectBool)
+	}
+	collectBool(boolSF.AsNode())
+	assert.Assert(t, validVarDecl != nil && unclosedVarDecl != nil && validParamDecl != nil && closingParamDecl != nil)
+
+	adaptedVar, _ := booleanValueAnnotation(boolCtx, validVarDecl)
+	assert.Assert(t, adaptedVar != nil && adaptedVar.Kind == ast.KindFunctionType)
+	adaptedParam, _ := booleanValueAnnotation(boolCtx, validParamDecl)
+	assert.Assert(t, adaptedParam != nil && adaptedParam.Kind == ast.KindFunctionType)
+
+	// Unclosed JSDoc, comment-closer text, and nil SourceFile must not panic.
+	_, _ = booleanValueAnnotation(boolCtx, unclosedVarDecl)
+	_, _ = booleanValueAnnotation(boolCtx, closingParamDecl)
+	if got, _ := closureCallableAnnotation(rule.RuleContext{}, validVarDecl); got != nil {
+		t.Fatal("nil SourceFile must return nil annotation")
+	}
+	for _, malformed := range []string{"boolean */ ; /*", "boolean */", "*/ class C {}"} {
+		if got := parseClosureCallableReturnType(malformed, validVarDecl); got != nil {
+			t.Fatalf("parseClosureCallableReturnType(%q) = %v, want nil", malformed, got)
+		}
+	}
+	if got := parseClosureCallableReturnType("boolean", validVarDecl); got == nil || got.Kind != ast.KindFunctionType || got.Parent != validVarDecl {
+		t.Fatalf("parseClosureCallableReturnType(\"boolean\") = %v, want valid FunctionType bound to declaration", got)
+	}
 }

@@ -937,6 +937,8 @@ type customManifestCheckFS struct {
 	inner vfs.FS
 }
 
+var _ OverlayManifestFS = (*customManifestCheckFS)(nil)
+
 func (f *customManifestCheckFS) HasOverlayPackageJSON() bool {
 	return HasOverlayPackageJSON(f.inner)
 }

@@ -25,6 +25,15 @@ type lintTrackingFS struct {
 	failedLookups *collections.SyncSet[string]
 }
 
+var (
+	_ hostfs.AccessibleDirectoryEntriesFS = (*lintTrackingFS)(nil)
+	_ hostfs.OverlayManifestFS            = (*lintTrackingFS)(nil)
+)
+
+func (fs *lintTrackingFS) HasOverlayPackageJSON() bool {
+	return fs != nil && fs.FS != nil && hostfs.HasOverlayPackageJSON(fs.Inner)
+}
+
 type lintProgramLookups struct {
 	seenFiles     []string
 	failedLookups []string
