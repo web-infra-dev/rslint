@@ -511,7 +511,9 @@ type weightedSourceFile struct {
 //  1. bound lint targets (targetBucket) -> min lint weight, updating lint plus
 //     semantic and/or declaration weights if the file participates in those passes
 //  2. semantically checked declaration-eligible files (checkedDeclBucket) ->
-//     min declaration weight (tie-breaking on semantic weight), updating both
+//     min projected combined two-pass peak load (max semantic + max declaration,
+//     tie-breaking on projected slot peak, then declaration and semantic weights),
+//     updating both
 //  3. semantically checked non-declaration files (checkedOtherBucket) ->
 //     min semantic weight, updating semantic weight only
 //  4. remaining declaration-eligible files that skip semantic checks, such as
@@ -590,7 +592,7 @@ func partitionFullProgramFilesBySyntaxWeight(
 		}
 	}
 	for _, item := range sortFilesBySyntaxWeight(checkedDeclBucket) {
-		slot := minWeightSlot(declWeights, semanticWeights)
+		slot := minCombinedPeakSlot(semanticWeights, declWeights, item.weight)
 		associations[item.file] = slot
 		semanticWeights[slot] += item.weight
 		declWeights[slot] += item.weight
@@ -627,6 +629,41 @@ func minWeightSlot(primary, secondary []int64) int {
 		if primary[slot] < primary[bestSlot] ||
 			(primary[slot] == primary[bestSlot] && secondary != nil && secondary[slot] < secondary[bestSlot]) {
 			bestSlot = slot
+		}
+	}
+	return bestSlot
+}
+
+// minCombinedPeakSlot chooses the slot minimizing the exact projected
+// sequential two-pass peak load (max_i semanticWeights[i] + max_i declWeights[i])
+// after placing a file of weight that participates in both the semantic and
+// declaration passes. Ties break on the candidate slot's projected peak load
+// max(semanticWeights[s]+weight, declWeights[s]+weight), then current
+// declaration weight, then current semantic weight, then lowest slot index.
+func minCombinedPeakSlot(semanticWeights, declWeights []int64, weight int64) int {
+	if len(semanticWeights) <= 1 || len(declWeights) != len(semanticWeights) {
+		return 0
+	}
+	curSemPeak := slices.Max(semanticWeights)
+	curDeclPeak := slices.Max(declWeights)
+
+	bestSlot := 0
+	bestCombinedPeak := max(curSemPeak, semanticWeights[0]+weight) + max(curDeclPeak, declWeights[0]+weight)
+	bestSlotPeak := max(semanticWeights[0]+weight, declWeights[0]+weight)
+	for slot := 1; slot < len(semanticWeights); slot++ {
+		nextSem := semanticWeights[slot] + weight
+		nextDecl := declWeights[slot] + weight
+		combinedPeak := max(curSemPeak, nextSem) + max(curDeclPeak, nextDecl)
+		slotPeak := max(nextSem, nextDecl)
+		if cmp.Or(
+			cmp.Compare(combinedPeak, bestCombinedPeak),
+			cmp.Compare(slotPeak, bestSlotPeak),
+			cmp.Compare(declWeights[slot], declWeights[bestSlot]),
+			cmp.Compare(semanticWeights[slot], semanticWeights[bestSlot]),
+		) < 0 {
+			bestSlot = slot
+			bestCombinedPeak = combinedPeak
+			bestSlotPeak = slotPeak
 		}
 	}
 	return bestSlot

@@ -4867,6 +4867,132 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		}
 	})
 
+	t.Run("full-program pool separates bound large declaration file and unbound large implementation file under declaration emit", func(t *testing.T) {
+		const mixedLargeRoot = "/reclaimable-bound-dts-and-large-ts"
+		for _, tc := range []struct {
+			name          string
+			declaration   bool
+			withErrors    bool
+			wantDiagCount int
+		}{
+			{name: "clean/declaration-true", declaration: true, withErrors: false, wantDiagCount: 0},
+			{name: "clean/declaration-false", declaration: false, withErrors: false, wantDiagCount: 0},
+			{name: "ts2304/declaration-true", declaration: true, withErrors: true, wantDiagCount: 400},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				entries := make(map[string]string, 32)
+				roots := make([]string, 0, 32)
+				typeName := "number"
+				if tc.withErrors {
+					typeName = "MissingType"
+				}
+				var defs, impl strings.Builder
+				for i := range 200 {
+					fmt.Fprintf(&defs, "export declare const v%d: %s;\n", i, typeName)
+					fmt.Fprintf(&impl, "export const v%d: %s = %d;\n", i, typeName, i)
+				}
+				typesPath := tspath.ResolvePath(mixedLargeRoot, "types.d.ts")
+				largePath := tspath.ResolvePath(mixedLargeRoot, "large.ts")
+				entries[typesPath] = defs.String()
+				entries[largePath] = impl.String()
+				roots = append(roots, typesPath, largePath)
+				var small00Path string
+				for i := range 30 {
+					p := tspath.ResolvePath(mixedLargeRoot, fmt.Sprintf("small_%02d.ts", i))
+					if i == 0 {
+						small00Path = p
+					}
+					entries[p] = "export const s = 1;\n"
+					roots = append(roots, p)
+				}
+				slices.Sort(roots)
+
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+				host := hostfs.CreateCompilerHost(mixedLargeRoot, fsys)
+				opts := &core.CompilerOptions{
+					Strict:              core.TSTrue,
+					Target:              core.ScriptTargetES2022,
+					Module:              core.ModuleKindESNext,
+					SkipDefaultLibCheck: core.TSTrue,
+				}
+				if tc.declaration {
+					opts.Declaration = core.TSTrue
+				}
+
+				baseCfg := testParsedCommandLine(opts, roots, host)
+				baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+				if err != nil {
+					t.Fatalf("baseline CreateProgram: %v", err)
+				}
+				baseProg := lintprogram.NewFromCompiler(baseRaw)
+
+				fullCfg := testParsedCommandLine(opts, roots, host)
+				fullRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+					false,
+					fullCfg,
+					host,
+					false,
+					lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots)),
+				)
+				if err != nil {
+					t.Fatalf("full-program CreateProgram: %v", err)
+				}
+				fullProg := lintprogram.NewFromCompiler(fullRaw)
+				boundTargets := []string{typesPath, small00Path}
+				fullProg.ConfigureReclaimableTargets(len(boundTargets), boundTargets)
+				if got := fullProg.ConfiguredCheckerCount(); got != 2 {
+					t.Fatalf("ConfiguredCheckerCount = %d, want 2", got)
+				}
+
+				wantDiags := baseProg.NoEmitDiagnostics(ctx)
+				gotDiags := fullProg.NoEmitDiagnostics(ctx)
+				if len(gotDiags) != tc.wantDiagCount {
+					t.Fatalf("NoEmitDiagnostics count = %d, want %d", len(gotDiags), tc.wantDiagCount)
+				}
+				if !slices.Equal(diagSigs(gotDiags), diagSigs(wantDiags)) {
+					t.Fatalf("NoEmitDiagnostics mismatch:\ngot:  %v\nwant: %v", diagSigs(gotDiags), diagSigs(wantDiags))
+				}
+
+				typesSF := fullProg.GetSourceFile(typesPath)
+				largeSF := fullProg.GetSourceFile(largePath)
+				if typesSF == nil || largeSF == nil {
+					t.Fatalf("missing source files types=%v large=%v", typesSF, largeSF)
+				}
+				typesChecker, releaseTypes := fullProg.TypeCheckerForFile(ctx, typesSF)
+				releaseTypes()
+				largeChecker, releaseLarge := fullProg.TypeCheckerForFile(ctx, largeSF)
+				releaseLarge()
+				if typesChecker == largeChecker {
+					t.Fatal("types.d.ts and large.ts were assigned to the same checker; want distinct checkers")
+				}
+
+				semWeights := make(map[*checker.Checker]int, 2)
+				checkedInputs := 0
+				for _, sf := range fullProg.SourceFiles() {
+					if fullRaw.SkipTypeChecking(sf, false) {
+						continue
+					}
+					checkedInputs++
+					c, release := fullProg.TypeCheckerForFile(ctx, sf)
+					semWeights[c] += max(1, sf.NodeCount+len(sf.Text())/100)
+					release()
+				}
+				if checkedInputs != 32 {
+					t.Fatalf("semantically checked inputs = %d, want 32", checkedInputs)
+				}
+				weights := make([]int, 0, len(semWeights))
+				for _, w := range semWeights {
+					weights = append(weights, w)
+				}
+				slices.Sort(weights)
+				t.Logf("semantic weights across checkers = %v", weights)
+				if len(weights) != 2 || weights[1]-weights[0] > 32 {
+					t.Fatalf("semantic weights across checkers = %v, want balanced split across both checkers", weights)
+				}
+			})
+		}
+	})
+
 	t.Run("LPT balances skewed file sizes identically across root orders", func(t *testing.T) {
 		const skewRoot = "/reclaimable-skewed-lpt"
 		skewEntries := make(map[string]string, 64)
