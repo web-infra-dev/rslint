@@ -188,6 +188,9 @@ type floatingPromisesState struct {
 	opts NoFloatingPromisesOptions
 	prog *program.Program
 
+	// Lazy per-file memoization of typeutil.IsPromiseLike keyed by *checker.Type.
+	promiseLikeCache map[*checker.Type]bool
+
 	// Lazy per-file bitmasks probing whether global primitive, Object, or
 	// callable Function interfaces have been augmented to extend Promise or
 	// declare a `then` property (only probed on demand; zero maps or locks).
@@ -197,6 +200,19 @@ type floatingPromisesState struct {
 	objHasThen  bool
 	fnChecked   bool
 	fnHasThen   bool
+}
+
+func (s *floatingPromisesState) isPromiseLike(t *checker.Type) bool {
+	if s.promiseLikeCache != nil {
+		if cached, ok := s.promiseLikeCache[t]; ok {
+			return cached
+		}
+	} else {
+		s.promiseLikeCache = make(map[*checker.Type]bool, 8)
+	}
+	res := typeutil.IsPromiseLike(s.getProgram(), s.ctx.TypeChecker, t)
+	s.promiseLikeCache[t] = res
+	return res
 }
 
 func (s *floatingPromisesState) getProgram() *program.Program {
@@ -250,7 +266,7 @@ func (s *floatingPromisesState) probePrimitive(kind primitiveKind) bool {
 	var apparent *checker.Type
 	if typeutil.SymbolMayHaveBaseTypes(tc.GetGlobalSymbol(name, ast.SymbolFlagsType, nil)) {
 		apparent = checker.Checker_getApparentType(tc, primType)
-		if apparent != nil && typeutil.IsPromiseLike(s.getProgram(), tc, apparent) {
+		if apparent != nil && s.isPromiseLike(apparent) {
 			return true
 		}
 	}
@@ -370,8 +386,9 @@ func (s *floatingPromisesState) canSkipCallbackCall(calleeType *checker.Type) bo
 			}
 			continue
 		}
-		return len(sigs) == 1 && len(sig.TypeParameters()) != 0 && sig.Target() == nil &&
-			s.isNonPromiseInterface(result)
+		if !s.isNonPromiseInterface(result) {
+			return false
+		}
 	}
 	return len(sigs) != 0
 }
@@ -385,11 +402,14 @@ func (s *floatingPromisesState) isNonPromiseInterface(result *ast.TypeNode) bool
 	// Resolve just that symbol, leaving type arguments and aliases to TypeScript.
 	tc := s.ctx.TypeChecker
 	symbol := tc.GetSymbolAtLocation(result.AsTypeReferenceNode().TypeName)
-	if symbol == nil || symbol.Flags()&ast.SymbolFlagsInterface == 0 || typeutil.SymbolMayHaveBaseTypes(symbol) {
+	if symbol == nil ||
+		symbol.Flags()&ast.SymbolFlagsInterface == 0 ||
+		symbol.Flags()&ast.SymbolFlagsTypeAlias != 0 ||
+		typeutil.SymbolMayHaveBaseTypes(symbol) {
 		return false
 	}
 	declared := tc.GetDeclaredTypeOfSymbol(symbol)
-	return !tc.IsArrayType(declared) && !typeutil.IsPromiseLike(s.getProgram(), tc, declared)
+	return !tc.IsArrayType(declared) && !s.isPromiseLike(declared)
 }
 
 func (s *floatingPromisesState) canSkipBinary(op ast.Kind) bool {
@@ -523,7 +543,7 @@ func (s *floatingPromisesState) isPromiseLikeWithApparent(node *ast.Node, t *che
 			continue
 		}
 		hasCandidate = true
-		if typeutil.IsPromiseLike(s.getProgram(), s.ctx.TypeChecker, typePart) {
+		if s.isPromiseLike(typePart) {
 			return true
 		}
 	}
@@ -533,10 +553,14 @@ func (s *floatingPromisesState) isPromiseLikeWithApparent(node *ast.Node, t *che
 		return false
 	}
 
-	// Modified from tsutils.isThenable() to only consider thenables which can be
-	// rejected/caught via a second parameter. Original source (MIT licensed):
-	//
-	//   https://github.com/ajafff/tsutils/blob/49d0d31050b44b81e918eae4fbaf1dfe7b7286af/util/type.ts#L95-L125
+	return s.hasThenablePart(node, typeParts)
+}
+
+// Modified from tsutils.isThenable() to only consider thenables which can be
+// rejected/caught via a second parameter. Original source (MIT licensed):
+//
+//	https://github.com/ajafff/tsutils/blob/49d0d31050b44b81e918eae4fbaf1dfe7b7286af/util/type.ts#L95-L125
+func (s *floatingPromisesState) hasThenablePart(node *ast.Node, typeParts []*checker.Type) bool {
 	for _, typePart := range typeParts {
 		if typePart == nil || s.isSafeNonPromiseFlags(checker.Type_flags(typePart)) {
 			continue
@@ -747,6 +771,65 @@ func (s *floatingPromisesState) isUnhandledPromise(
 
 		if !s.isPromiseLikeWithApparent(node, nodeType, apparent) {
 			return false, false, false
+		}
+	} else if flags == checker.TypeFlagsUnion {
+		isAwait := ast.IsAwaitExpression(node)
+		allowSafeChecked := false
+		allowSafeMatched := false
+		foundPromise := false
+		hasCandidate := false
+		typeParts := nodeType.Types()
+		for _, typePart := range typeParts {
+			if typePart == nil {
+				continue
+			}
+			partFlags := checker.Type_flags(typePart)
+			if s.isSafeNonPromiseFlags(partFlags) {
+				continue
+			}
+			if partFlags&checker.TypeFlagsObject != 0 {
+				objFlags := checker.Type_objectFlags(typePart)
+				if objFlags&checker.ObjectFlagsMapped != 0 {
+					if s.isApparentPromiseArray(node, apparentType(s.ctx.TypeChecker, typePart)) {
+						return true, false, true
+					}
+				} else if objFlags&checker.ObjectFlagsReference != 0 {
+					if s.isApparentPromiseArray(node, typePart) {
+						return true, false, true
+					}
+				}
+			} else if partFlags&(checker.TypeFlagsInstantiable|checker.TypeFlagsIntersection) != 0 {
+				if s.isApparentPromiseArray(node, apparentType(s.ctx.TypeChecker, typePart)) {
+					return true, false, true
+				}
+			}
+			if isAwait || allowSafeMatched {
+				continue
+			}
+			if !allowSafeChecked && len(s.opts.AllowForKnownSafePromises) > 0 {
+				allowSafeChecked = true
+				if typeutil.TypeMatchesSomeSpecifier(
+					nodeType,
+					s.opts.AllowForKnownSafePromises,
+					nil,
+					s.getProgram(),
+				) {
+					allowSafeMatched = true
+					continue
+				}
+			}
+			hasCandidate = true
+			if !foundPromise && s.isPromiseLike(typePart) {
+				foundPromise = true
+			}
+		}
+		if isAwait || allowSafeMatched {
+			return false, false, false
+		}
+		if !foundPromise {
+			if !s.opts.CheckThenables || !hasCandidate || !s.hasThenablePart(node, typeParts) {
+				return false, false, false
+			}
 		}
 	} else {
 		if s.isPromiseArray(node, nodeType) {

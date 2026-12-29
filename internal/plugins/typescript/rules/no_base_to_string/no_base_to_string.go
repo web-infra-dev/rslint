@@ -212,10 +212,11 @@ func parseOptions(options []any) NoBaseToStringOptions {
 }
 
 type baseToStringChecker struct {
-	ctx                rule.RuleContext
-	prog               *program.Program
-	opts               NoBaseToStringOptions
-	safePrimitiveFlags checker.TypeFlags
+	ctx                  rule.RuleContext
+	prog                 *program.Program
+	opts                 NoBaseToStringOptions
+	safePrimitiveFlags   checker.TypeFlags
+	objectCertaintyCache map[*checker.Type]usefulness
 }
 
 type safePrimitiveFlagsCacheKey struct{}
@@ -472,14 +473,24 @@ func hasOwnToStringOrPrimitiveMethod(prog *program.Program, tc *checker.Checker,
 }
 
 func (c *baseToStringChecker) collectObjectToStringCertainty(t *checker.Type) usefulness {
+	if c.objectCertaintyCache != nil {
+		if cached, ok := c.objectCertaintyCache[t]; ok {
+			return cached
+		}
+	}
+	var res usefulness
 	if !hasOwnToStringOrPrimitiveMethod(c.prog, c.ctx.TypeChecker, t) {
-		return usefulnessNever
+		res = usefulnessNever
+	} else if c.opts.CheckUnknown && utils.IsTypeUnknownType(t) {
+		res = usefulnessSometimes
+	} else {
+		res = usefulnessAlways
 	}
-
-	if c.opts.CheckUnknown && utils.IsTypeUnknownType(t) {
-		return usefulnessSometimes
+	if c.objectCertaintyCache == nil {
+		c.objectCertaintyCache = make(map[*checker.Type]usefulness, 8)
 	}
-	return usefulnessAlways
+	c.objectCertaintyCache[t] = res
+	return res
 }
 
 func isObjectInterfaceMember(decl *ast.Node) bool {
@@ -545,10 +556,42 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 				if expr.OperatorToken.Kind != ast.KindPlusToken && expr.OperatorToken.Kind != ast.KindPlusEqualsToken {
 					return
 				}
+				rightIsKnownString := false
+				rightIsStringLit := false
+				if node.Flags&ast.NodeFlagsInWithStatement == 0 && !ast.IsInJSFile(node) {
+					left := ast.SkipParentheses(expr.Left)
+					right := ast.SkipParentheses(expr.Right)
+					leftIsLit := utils.IsESTreeLiteralKind(left.Kind)
+					rightIsLit := utils.IsESTreeLiteralKind(right.Kind)
+					// A non-string literal can never make `+` string concatenation
+					// on its own, and checkExpression ignores ESTree literals anyway.
+					if (leftIsLit && left.Kind != ast.KindStringLiteral) ||
+						(rightIsLit && right.Kind != ast.KindStringLiteral) ||
+						(leftIsLit && rightIsLit) {
+						return
+					}
+					if left.Kind == ast.KindStringLiteral ||
+						left.Kind == ast.KindNoSubstitutionTemplateLiteral ||
+						left.Kind == ast.KindTemplateExpression {
+						c.checkExpression(expr.Right, nil)
+						return
+					}
+					rightIsStringLit = right.Kind == ast.KindStringLiteral
+					rightIsKnownString = rightIsStringLit ||
+						right.Kind == ast.KindNoSubstitutionTemplateLiteral ||
+						right.Kind == ast.KindTemplateExpression
+				}
 				leftType := ctx.TypeChecker.GetTypeAtLocation(expr.Left)
 				if utils.IsStringTypeName(ctx.TypeChecker, leftType) {
+					if rightIsStringLit || (rightIsKnownString && c.safePrimitiveFlags&checker.TypeFlagsStringLike != 0) {
+						return
+					}
 					c.checkExpression(expr.Right, nil)
 				} else if expr.Left.Kind != ast.KindPrivateIdentifier {
+					if rightIsKnownString {
+						c.checkExpression(expr.Left, leftType)
+						return
+					}
 					rightType := ctx.TypeChecker.GetTypeAtLocation(expr.Right)
 					if utils.IsStringTypeName(ctx.TypeChecker, rightType) {
 						c.checkExpression(expr.Left, leftType)

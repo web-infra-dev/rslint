@@ -152,6 +152,35 @@ func TestNoConfusingVoidExpressionOptionsAndFastPathParity(t *testing.T) {
 			Code:    "function f(): void { const g = () => console.log('a'); return console.log('b'); }",
 			Options: map[string]any{"ignoreArrowShorthand": true, "ignoreVoidReturningFunctions": true},
 		},
+		// Explicit non-void return type annotations across allowlisted forms.
+		{
+			Code: `
+interface Box<T> { value: T }
+class Item {}
+declare function fStr(): string;
+declare function fNum(): number;
+declare function fArr<T>(cb: () => T): T[];
+declare function fTuple<T>(cb: () => T): [T, string];
+declare function fObj<T>(cb: () => T): { v: T };
+declare function fFn(): () => void;
+declare function fTpl<T extends string>(x: T): ` + "`id_${T}`" + `;
+declare function fLit(): 'ok';
+declare function fNull(): null;
+declare function fBox<T>(cb: () => T): Box<T>;
+declare function fItem(): Item;
+const a = fStr();
+const b = fNum();
+const c = fArr(() => 1);
+const d = fTuple(() => 1);
+const e = fObj(() => 1);
+const g = fFn();
+const h = fTpl('a');
+const i = fLit();
+const j = fNull();
+const k = fBox(() => 1);
+const l = fItem();
+`,
+		},
 	}, []rule_tester.InvalidTestCase{
 		// ignoreArrowShorthand must NOT suppress return statements, assignments, or default parameters.
 		{
@@ -206,6 +235,37 @@ func TestNoConfusingVoidExpressionOptionsAndFastPathParity(t *testing.T) {
 		{
 			Code:   "declare const ok: boolean; function f() { return ok ? console.log('a') : 1; }",
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExprReturnLast"}},
+		},
+		// Non-void call pre-check must NOT skip type aliases, conditional types,
+		// indexed accesses, assertion predicates, overloads with a void branch,
+		// or optional chains on undefined.
+		{
+			Code:   "type MyVoid = void; declare function f(): MyVoid; const x = f();",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "declare function f<T>(x: T): T extends number ? void : string; const x = f(1);",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "interface Rec { v: void } declare function f(): Rec['v']; const x = f();",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "declare function assertOk(x: unknown): asserts x; const x = assertOk(1);",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "declare function ov(x: number): string; declare function ov(x: string): void; const x = ov('a');",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "declare const obj: { f(): void }; const x = obj?.f();",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
+		},
+		{
+			Code:   "class Base { constructor() {} } class Sub extends Base { constructor() { const x = super(); } }",
+			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "invalidVoidExpr"}},
 		},
 	})
 }

@@ -19,6 +19,16 @@ import (
 
 func TestNoUnnecessaryTypeParametersExtras(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoUnnecessaryTypeParametersRule, []rule_tester.ValidTestCase{
+		{Code: `
+// Multi-type-parameter function types resolved in a single signature AST scan,
+// including same-name type and value parameters whose symbols merge both declarations.
+type Pack = <T0, T1, T2>(x0: T0, x1: T1, x2: T2) => [T0, T1, T2];
+type PackSameName = <T0, T1, T2>(T0: T0, T1: T1, T2: T2) => [T0, T1, T2];
+type SingleSameNameValid = <T0>(T0: T0) => T0;
+type CrossRef = <T0 extends T1, T1>(x: T0, y: T1) => T0;
+interface Box<V> { v: V }
+type SelfRef = <T extends Box<T>, U>(x: T, y: U) => U;
+`},
 		// ---- Dimension 1: AST node types ----
 		{Code: `
 // Async function: T used in param and (via await) the resolved return type.
@@ -1675,6 +1685,98 @@ declare function seeded(x: typeof seed[]): void;`,
 					Output:    `function bare(x: unknown) {}`,
 				}},
 			}},
+		},
+
+		// ---- Multi-type-parameter single-pass AST scan: unused, single-use, and self-constraint ----
+		{
+			Code: `type PackMixed = <T0, T1, T2, T3>(x0: T0, x1: T1) => T0;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T1 is used only once in the function signature.",
+					Line:      1,
+					Column:    23,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type PackMixed = <T0, T2, T3>(x0: T0, x1: unknown) => T0;`,
+					}},
+				},
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T2 is never used in the function signature.",
+					Line:      1,
+					Column:    27,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type PackMixed = <T0, T1, T3>(x0: T0, x1: T1) => T0;`,
+					}},
+				},
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T3 is never used in the function signature.",
+					Line:      1,
+					Column:    31,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type PackMixed = <T0, T1, T2>(x0: T0, x1: T1) => T0;`,
+					}},
+				},
+			},
+		},
+		{
+			Code: `type Shadowed = <T, U>(cb: <T>(x: T) => T, y: U) => U;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T is never used in the function signature.",
+					Line:      1,
+					Column:    18,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type Shadowed = <U>(cb: <T>(x: T) => T, y: U) => U;`,
+					}},
+				},
+			},
+		},
+		{
+			Code: `type SingleSameNameInvalid = <T0>(T0: T0) => void;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T0 is used only once in the function signature.",
+					Line:      1,
+					Column:    31,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type SingleSameNameInvalid = (T0: unknown) => void;`,
+					}},
+				},
+			},
+		},
+		{
+			Code: `type MultiSameNameMixed = <T0, T1, T2>(T0: T0, T1: T1) => T0;`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T1 is used only once in the function signature.",
+					Line:      1,
+					Column:    32,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type MultiSameNameMixed = <T0, T2>(T0: T0, T1: unknown) => T0;`,
+					}},
+				},
+				{
+					MessageId: "sole",
+					Message:   "Type parameter T2 is never used in the function signature.",
+					Line:      1,
+					Column:    36,
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "replaceUsagesWithConstraint",
+						Output:    `type MultiSameNameMixed = <T0, T1>(T0: T0, T1: T1) => T0;`,
+					}},
+				},
+			},
 		},
 	})
 }

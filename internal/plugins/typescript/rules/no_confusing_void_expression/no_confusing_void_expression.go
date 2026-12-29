@@ -69,6 +69,15 @@ type NoConfusingVoidExpressionOptions struct {
 	IgnoreVoidReturningFunctions bool
 }
 
+func resolveOptions(ctx rule.RuleContext, options []any) NoConfusingVoidExpressionOptions {
+	if len(options) == 0 {
+		return NoConfusingVoidExpressionOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() NoConfusingVoidExpressionOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) NoConfusingVoidExpressionOptions {
 	opts := NoConfusingVoidExpressionOptions{}
 	if len(options) == 0 {
@@ -156,12 +165,100 @@ func returnStatementText(file *ast.SourceFile, statement *ast.Node) string {
 	return text
 }
 
+// isNonVoidReturnTypeNode reports whether an explicit return type annotation
+// can never instantiate to TypeFlagsVoidLike (`void` or `undefined`), even
+// after generic substitution or base-constraint resolution. Type parameters,
+// type aliases, unions, intersections, indexed access, conditional types, and
+// type predicates are deliberately excluded.
+func isNonVoidReturnTypeNode(tc *checker.Checker, typeNode *ast.TypeNode) bool {
+	if typeNode == nil || ast.NodeIsSynthesized(typeNode) {
+		return false
+	}
+	typeNode = ast.SkipTypeParentheses(typeNode)
+	if typeNode == nil {
+		return false
+	}
+	switch typeNode.Kind {
+	case ast.KindArrayType,
+		ast.KindTupleType,
+		ast.KindTypeLiteral,
+		ast.KindFunctionType,
+		ast.KindConstructorType,
+		ast.KindTemplateLiteralType,
+		ast.KindLiteralType,
+		ast.KindStringKeyword,
+		ast.KindNumberKeyword,
+		ast.KindBooleanKeyword,
+		ast.KindBigIntKeyword,
+		ast.KindSymbolKeyword,
+		ast.KindObjectKeyword,
+		ast.KindNullKeyword,
+		ast.KindNeverKeyword,
+		ast.KindAnyKeyword,
+		ast.KindUnknownKeyword:
+		return true
+	case ast.KindTypeReference:
+		symbol := tc.GetSymbolAtLocation(typeNode.AsTypeReferenceNode().TypeName)
+		if symbol == nil {
+			return false
+		}
+		if symbol.Flags() == ast.SymbolFlagsAlias {
+			symbol = tc.GetAliasedSymbol(symbol)
+			if symbol == nil {
+				return false
+			}
+		}
+		return symbol.Flags()&(ast.SymbolFlagsInterface|ast.SymbolFlagsClass) != 0 &&
+			symbol.Flags()&(ast.SymbolFlagsTypeAlias|ast.SymbolFlagsTypeParameter|ast.SymbolFlagsAlias) == 0
+	}
+	return false
+}
+
+// isGuaranteedNonVoidCall avoids full call-expression checking (argument
+// checking, callback contextual typing, generic inference) when every call
+// signature on a non-mapped object callee has an explicit return type
+// annotation that can never instantiate to void or undefined.
+func isGuaranteedNonVoidCall(tc *checker.Checker, node *ast.Node) bool {
+	if node.Kind != ast.KindCallExpression ||
+		node.Flags&(ast.NodeFlagsOptionalChain|ast.NodeFlagsInWithStatement) != 0 ||
+		ast.IsInJSFile(node) {
+		return false
+	}
+	callExpr := node.AsCallExpression()
+	if callExpr.QuestionDotToken != nil {
+		return false
+	}
+	callee := callExpr.Expression
+	if callee == nil || callee.Kind == ast.KindSuperKeyword || callee.Kind == ast.KindImportKeyword || !ast.IsExpressionNode(callee) {
+		return false
+	}
+	calleeType := tc.GetTypeAtLocation(callee)
+	if calleeType == nil || !utils.IsObjectType(calleeType) ||
+		calleeType.ObjectFlags()&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped) != 0 {
+		return false
+	}
+	sigs := tc.GetSignaturesOfType(calleeType, checker.SignatureKindCall)
+	if len(sigs) == 0 {
+		return false
+	}
+	for _, sig := range sigs {
+		decl := sig.Declaration()
+		if decl == nil || ast.NodeIsSynthesized(decl) || ast.IsInJSFile(decl) {
+			return false
+		}
+		if !isNonVoidReturnTypeNode(tc, decl.Type()) {
+			return false
+		}
+	}
+	return true
+}
+
 var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 	Name:             "no-confusing-void-expression",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 
 		canFix := func(node *ast.Node) bool {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)
@@ -310,6 +407,10 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 						}
 					}
 				}
+			}
+
+			if isGuaranteedNonVoidCall(ctx.TypeChecker, node) {
+				return
 			}
 
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node)

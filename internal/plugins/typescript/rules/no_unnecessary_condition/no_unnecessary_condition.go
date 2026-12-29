@@ -268,6 +268,19 @@ type ruleOptions struct {
 	checkTypePredicates                                    bool
 }
 
+var defaultRuleOptions = ruleOptions{
+	allowConstantLoopConditions: loopConditionNever,
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultRuleOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		return parseOptions(options)
+	})
+}
+
 func parseOptions(options []any) ruleOptions {
 	opts := ruleOptions{
 		allowConstantLoopConditions: loopConditionNever,
@@ -341,7 +354,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 		tc := ctx.TypeChecker
 
 		compilerOptions := program.FromContext(&ctx).Options()
@@ -390,6 +403,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 		// but the next read runs the getter, which can still return any value of
 		// its declared type. Optional chains are excluded so the `undefined`
 		// introduced by the chain is preserved.
+		var accessorReadTypeCache map[*ast.Symbol]*checker.Type
 		accessorReadType := func(node *ast.Node) *checker.Type {
 			node = ast.SkipParentheses(node)
 			if !ast.IsAccessExpression(node) || node.Flags&ast.NodeFlagsOptionalChain != 0 {
@@ -408,12 +422,20 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			if symbol == nil || symbol.Flags()&ast.SymbolFlagsGetAccessor == 0 || symbol.Flags()&ast.SymbolFlagsSetAccessor == 0 {
 				return nil
 			}
+			if cached, ok := accessorReadTypeCache[symbol]; ok {
+				return cached
+			}
+			var result *checker.Type
 			readType := checker.Checker_getTypeOfSymbol(tc, symbol)
 			writeType := checker.Checker_getWriteTypeOfSymbol(tc, symbol)
-			if readType == nil || writeType == nil || checker.Checker_isTypeAssignableTo(tc, readType, writeType) {
-				return nil
+			if readType != nil && writeType != nil && !checker.Checker_isTypeAssignableTo(tc, readType, writeType) {
+				result = readType
 			}
-			return readType
+			if accessorReadTypeCache == nil {
+				accessorReadTypeCache = make(map[*ast.Symbol]*checker.Type, 4)
+			}
+			accessorReadTypeCache[symbol] = result
+			return result
 		}
 
 		// getConditionType returns the constrained type used to judge a
@@ -491,6 +513,13 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					}
 					return
 				}
+			}
+
+			// Comparisons, relational operators, `instanceof`, `in`, and `delete`
+			// unconditionally evaluate to `boolean` (both truthy and falsy) in
+			// TypeScript; literal comparisons are reported by KindBinaryExpression.
+			if isAlwaysBooleanCondition(expression) {
+				return
 			}
 
 			t := getConditionType(expression)
@@ -1139,6 +1168,30 @@ func isNullablePropertyType(tc *checker.Checker, objType *checker.Type, property
 	return utils.Some(indexInfos, func(info *checker.IndexInfo) bool {
 		return utils.GetTypeName(tc, info.KeyType()) == typeName
 	})
+}
+
+// isAlwaysBooleanCondition reports whether expr unconditionally evaluates to
+// `boolean` (neither always truthy nor always falsy) in TypeScript's checker.
+// Calls inside `with` statements and JS files (where JSDoc type assertions can
+// override an expression's type) are excluded.
+func isAlwaysBooleanCondition(expr *ast.Node) bool {
+	if expr == nil || expr.Flags&ast.NodeFlagsInWithStatement != 0 || ast.IsInJSFile(expr) {
+		return false
+	}
+	switch expr.Kind {
+	case ast.KindDeleteExpression:
+		return true
+	case ast.KindBinaryExpression:
+		switch expr.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindInstanceOfKeyword, ast.KindInKeyword:
+			return true
+		}
+	}
+	return false
 }
 
 // isSyntacticallyNonNullish reports whether expr's TypeScript type under

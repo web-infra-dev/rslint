@@ -505,6 +505,40 @@ function run<A extends GuardFn | null, B extends GuardFn | undefined>(
 			wantPredKind:    checker.TypePredicateKindIdentifier,
 			wantPredHasType: true,
 		},
+		{
+			name: "composite union signature with false-returning left branch and type-guard right branch",
+			code: `
+declare const fn: ((x: string | number) => false) | ((x: string | number) => x is string);
+declare const v: string | number;
+fn(v);
+`,
+			wantPredArgText: "v",
+			wantPredKind:    checker.TypePredicateKindIdentifier,
+			wantPredHasType: true,
+		},
+		{
+			name: "inferred body type predicate without explicit return type annotation",
+			code: `
+function isStr(x: string | number) {
+  return typeof x === 'string';
+}
+declare const v: string | number;
+isStr(v);
+`,
+			wantPredArgText: "v",
+			wantPredKind:    checker.TypePredicateKindIdentifier,
+			wantPredHasType: true,
+		},
+		{
+			name: "explicitly annotated non-predicate function",
+			code: `
+function isStr(x: string | number): boolean {
+  return typeof x === 'string';
+}
+declare const v: string | number;
+isStr(v);
+`,
+		},
 	}
 
 	for _, tc := range tests {

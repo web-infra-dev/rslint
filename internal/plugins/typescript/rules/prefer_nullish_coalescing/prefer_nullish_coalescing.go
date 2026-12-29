@@ -792,9 +792,75 @@ func (p *pendingReports) flush() {
 	p.reports = nil
 }
 
+// isSyntacticallyNonNullable reports whether expr can never evaluate to a
+// nullable type (`null`, `undefined`, `void`, `any`, or `unknown`) in
+// TypeScript. Expressions inside `with` statements or JS files (where JSDoc
+// type assertions can override expression types) are excluded.
+func isSyntacticallyNonNullable(container *ast.Node, expr *ast.Node) bool {
+	if container == nil || expr == nil || container.Flags&ast.NodeFlagsInWithStatement != 0 || ast.IsInJSFile(container) {
+		return false
+	}
+	expr = ast.SkipParentheses(expr)
+	if expr == nil {
+		return false
+	}
+	switch expr.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindRegularExpressionLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindTemplateExpression,
+		ast.KindTypeOfExpression,
+		ast.KindDeleteExpression,
+		ast.KindArrowFunction,
+		ast.KindFunctionExpression,
+		ast.KindClassExpression:
+		return true
+	case ast.KindPrefixUnaryExpression:
+		return expr.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
+	case ast.KindBinaryExpression:
+		switch expr.AsBinaryExpression().OperatorToken.Kind {
+		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken,
+			ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+			ast.KindInstanceOfKeyword, ast.KindInKeyword:
+			return true
+		}
+	case ast.KindObjectLiteralExpression:
+		props := expr.AsObjectLiteralExpression().Properties
+		if props != nil {
+			for _, prop := range props.Nodes {
+				if prop.Kind == ast.KindSpreadAssignment {
+					return false
+				}
+			}
+		}
+		return true
+	case ast.KindArrayLiteralExpression:
+		elems := expr.AsArrayLiteralExpression().Elements
+		if elems != nil {
+			for _, elem := range elems.Nodes {
+				if elem.Kind == ast.KindSpreadElement {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // reportPreferNullishOverOr handles `x || y` and `x ||= y`. They share one
 // BinaryExpression listener in tsgo.
 func reportPreferNullishOverOr(ctx rule.RuleContext, opts *Options, caches *evalCaches, pending *pendingReports, node *ast.Node, description, equals string) {
+	bin := node.AsBinaryExpression()
+	if isSyntacticallyNonNullable(node, bin.Left) {
+		return
+	}
 	if isTruthinessCheckContextIgnored(opts, caches, node) {
 		return
 	}
@@ -806,7 +872,6 @@ func reportPreferNullishOverOr(ctx rule.RuleContext, opts *Options, caches *eval
 			return
 		}
 	}
-	bin := node.AsBinaryExpression()
 	t := ctx.TypeChecker.GetTypeAtLocation(ast.SkipParentheses(bin.Left))
 	if !isTypeEligibleForPreferNullish(t, opts) {
 		return

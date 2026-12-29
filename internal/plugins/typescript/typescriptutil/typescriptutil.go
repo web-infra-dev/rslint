@@ -261,12 +261,68 @@ func resolveCallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpress
 	return callExpr.Arguments.Nodes[index], pred
 }
 
+func declMayHaveTypePredicate(decl *ast.Node) bool {
+	if decl == nil || ast.NodeIsSynthesized(decl) || ast.IsInJSFile(decl) {
+		return true
+	}
+	if data := decl.FunctionLikeData(); data != nil && data.FullSignature != nil {
+		return true
+	}
+	// TS 5.5 can infer type predicates from unannotated function bodies, so a
+	// missing return type annotation may still yield a type predicate.
+	typeNode := decl.Type()
+	return typeNode == nil || ast.IsTypePredicateNode(typeNode)
+}
+
+func signatureMayHaveTypePredicate(sig *checker.Signature) bool {
+	return declMayHaveTypePredicate(checker.Signature_declaration(sig))
+}
+
+// calleeNonCompositeCallSignatures returns candidate call signatures only when
+// the callee is known not to synthesize composite union signatures (which
+// copy left.declaration even when a later union constituent holds a type
+// predicate). Returns (nil, true) for any/unknown callees (no predicate
+// possible) and (nil, false) whenever composite signatures or `with`/`super`
+// require full signature resolution.
+func calleeNonCompositeCallSignatures(tc *checker.Checker, callExpr *ast.CallExpression) (sigs []*checker.Signature, checked bool) {
+	if callExpr.Expression.Kind == ast.KindSuperKeyword || callExpr.Expression.Flags&ast.NodeFlagsInWithStatement != 0 {
+		return nil, false
+	}
+	calleeType := tc.GetTypeAtLocation(callExpr.Expression)
+	if calleeType == nil || utils.IsTypeAnyType(calleeType) || utils.IsTypeUnknownType(calleeType) {
+		return nil, true
+	}
+	if checker.Type_flags(calleeType)&possiblyNullableCalleeFlags != 0 {
+		calleeType = tc.GetNonNullableType(calleeType)
+	}
+	apparent := tc.GetApparentType(calleeType)
+	if apparent == nil || !utils.IsObjectType(apparent) ||
+		apparent.ObjectFlags()&(checker.ObjectFlagsMapped|checker.ObjectFlagsReverseMapped) != 0 {
+		return nil, false
+	}
+	return utils.GetCallSignatures(tc, apparent), true
+}
+
 // CallPredicateArgument resolves an identifier predicate once and maps
 // its parameter to the call argument. A spread at or before the parameter
 // makes the correspondence ambiguous.
 func CallPredicateArgument(tc *checker.Checker, callExpr *ast.CallExpression) (*ast.Node, *checker.TypePredicate) {
 	if !hasPredicateCandidateArg(callExpr) {
 		return nil, nil
+	}
+	if callExpr.Expression.Flags&ast.NodeFlagsInWithStatement == 0 {
+		if callExpr.Expression.Kind == ast.KindIdentifier {
+			if sym := tc.GetSymbolAtLocation(callExpr.Expression); sym != nil && sym.Flags() == ast.SymbolFlagsFunction {
+				if decls := sym.Declarations(); len(decls) > 0 && !slices.ContainsFunc(decls, declMayHaveTypePredicate) {
+					return nil, nil
+				}
+			}
+		}
+		if sigs, checked := calleeNonCompositeCallSignatures(tc, callExpr); checked {
+			if !slices.ContainsFunc(sigs, signatureMayHaveTypePredicate) {
+				return nil, nil
+			}
+		}
 	}
 	return resolveCallPredicateArgument(tc, callExpr)
 }
