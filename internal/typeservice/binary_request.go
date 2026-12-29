@@ -21,103 +21,114 @@ const (
 	binaryOpRawJSON       byte   = 255
 )
 
-var (
-	binaryCheckerOps = map[byte]Operation{
-		1:  "errorType",
-		2:  "anyType",
-		3:  "unknownType",
-		4:  "stringType",
-		5:  "numberType",
-		6:  "booleanType",
-		7:  "bigIntType",
-		8:  "eSSymbolType",
-		9:  "nonPrimitiveType",
-		10: "neverType",
-		11: "nullType",
-		12: "undefinedType",
-		13: "trueType",
-		14: "falseType",
-		15: "void",
-		16: "ambientModules",
-	}
+type binaryOpKind uint8
 
-	binaryNodeOps = map[byte]Operation{
-		20: "type",
-		21: "fromTypeNode",
-		22: "context",
-		23: "symbol",
-		24: "declarationSymbol",
-		25: "signature",
-		26: "nodeRecord",
-		27: "shorthandValueSymbol",
-		28: "exportSpecifierLocalTargetSymbol",
-		29: "propertySymbolOfDestructuringAssignment",
-		30: "jsxIntrinsicTagNamesAt",
-		31: "constantValue",
-		32: "isOptionalParameter",
-		33: "isImplementationOfOverload",
-	}
-
-	binaryTypeIDOps = map[byte]Operation{
-		40: "constraint",
-		41: "apparent",
-		42: "baseLiteral",
-		43: "nonNullable",
-		44: "properties",
-		45: "augmentedPropertiesOfType",
-		46: "typeArguments",
-		47: "isArray",
-		48: "isArrayLike",
-		49: "isTuple",
-		50: "numberIndexType",
-		51: "stringIndexType",
-		52: "typeRecord",
-		53: "typeDetails",
-		54: "declaredIndexInfos",
-		55: "awaited",
-		56: "widened",
-		57: "baseTypes",
-		58: "defaultType",
-		59: "indexInfos",
-		60: "mappedFields",
-		61: "classThisType",
-		62: "isNullable",
-		63: "nonOptional",
-	}
-
-	binarySymbolIDOps = map[byte]Operation{
-		65: "rootSymbols",
-		66: "mergedSymbol",
-		67: "isArgumentsSymbol",
-		68: "isUndefinedSymbol",
-		69: "aliasedSymbol",
-		70: "immediateAliasedSymbol",
-		71: "isUnknownSymbol",
-		72: "exportsOfModule",
-		73: "exportSymbol",
-		74: "fullyQualifiedName",
-		75: "symbolMembers",
-		76: "symbolExports",
-		77: "declaredType",
-		78: "typeOfSymbol",
-		79: "symbolRecord",
-	}
-
-	binarySignatureIDOps = map[byte]Operation{
-		80: "returnType",
-		81: "signatureRecord",
-		82: "typePredicate",
-		83: "signatureDocumentation",
-		84: "signatureJSDocTags",
-	}
-
-	binaryPrintOps = map[byte]Operation{
-		120: "typeString",
-		121: "signatureString",
-		122: "symbolString",
-		123: "typeNode",
-	}
+const (
+	binaryOpInvalid binaryOpKind = iota
+	binaryOpChecker
+	binaryOpNode
+	binaryOpTypeID
+	binaryOpSymbolID
+	binaryOpSignatureID
+	binaryOpPrint
 )
+
+type binaryOpSpec struct {
+	kind binaryOpKind
+	op   Operation
+}
+
+var binaryOpTable = [256]binaryOpSpec{
+	// Checker ops (1..16)
+	1:  {binaryOpChecker, "errorType"},
+	2:  {binaryOpChecker, "anyType"},
+	3:  {binaryOpChecker, "unknownType"},
+	4:  {binaryOpChecker, "stringType"},
+	5:  {binaryOpChecker, "numberType"},
+	6:  {binaryOpChecker, "booleanType"},
+	7:  {binaryOpChecker, "bigIntType"},
+	8:  {binaryOpChecker, "eSSymbolType"},
+	9:  {binaryOpChecker, "nonPrimitiveType"},
+	10: {binaryOpChecker, "neverType"},
+	11: {binaryOpChecker, "nullType"},
+	12: {binaryOpChecker, "undefinedType"},
+	13: {binaryOpChecker, "trueType"},
+	14: {binaryOpChecker, "falseType"},
+	15: {binaryOpChecker, "void"},
+	16: {binaryOpChecker, "ambientModules"},
+
+	// Node ops (20..33)
+	20: {binaryOpNode, "type"},
+	21: {binaryOpNode, "fromTypeNode"},
+	22: {binaryOpNode, "context"},
+	23: {binaryOpNode, "symbol"},
+	24: {binaryOpNode, "declarationSymbol"},
+	25: {binaryOpNode, "signature"},
+	26: {binaryOpNode, "nodeRecord"},
+	27: {binaryOpNode, "shorthandValueSymbol"},
+	28: {binaryOpNode, "exportSpecifierLocalTargetSymbol"},
+	29: {binaryOpNode, "propertySymbolOfDestructuringAssignment"},
+	30: {binaryOpNode, "jsxIntrinsicTagNamesAt"},
+	31: {binaryOpNode, "constantValue"},
+	32: {binaryOpNode, "isOptionalParameter"},
+	33: {binaryOpNode, "isImplementationOfOverload"},
+
+	// Type ID ops (40..63)
+	40: {binaryOpTypeID, "constraint"},
+	41: {binaryOpTypeID, "apparent"},
+	42: {binaryOpTypeID, "baseLiteral"},
+	43: {binaryOpTypeID, "nonNullable"},
+	44: {binaryOpTypeID, "properties"},
+	45: {binaryOpTypeID, "augmentedPropertiesOfType"},
+	46: {binaryOpTypeID, "typeArguments"},
+	47: {binaryOpTypeID, "isArray"},
+	48: {binaryOpTypeID, "isArrayLike"},
+	49: {binaryOpTypeID, "isTuple"},
+	50: {binaryOpTypeID, "numberIndexType"},
+	51: {binaryOpTypeID, "stringIndexType"},
+	52: {binaryOpTypeID, "typeRecord"},
+	53: {binaryOpTypeID, "typeDetails"},
+	54: {binaryOpTypeID, "declaredIndexInfos"},
+	55: {binaryOpTypeID, "awaited"},
+	56: {binaryOpTypeID, "widened"},
+	57: {binaryOpTypeID, "baseTypes"},
+	58: {binaryOpTypeID, "defaultType"},
+	59: {binaryOpTypeID, "indexInfos"},
+	60: {binaryOpTypeID, "mappedFields"},
+	61: {binaryOpTypeID, "classThisType"},
+	62: {binaryOpTypeID, "isNullable"},
+	63: {binaryOpTypeID, "nonOptional"},
+
+	// Symbol ID ops (65..79)
+	65: {binaryOpSymbolID, "rootSymbols"},
+	66: {binaryOpSymbolID, "mergedSymbol"},
+	67: {binaryOpSymbolID, "isArgumentsSymbol"},
+	68: {binaryOpSymbolID, "isUndefinedSymbol"},
+	69: {binaryOpSymbolID, "aliasedSymbol"},
+	70: {binaryOpSymbolID, "immediateAliasedSymbol"},
+	71: {binaryOpSymbolID, "isUnknownSymbol"},
+	72: {binaryOpSymbolID, "exportsOfModule"},
+	73: {binaryOpSymbolID, "exportSymbol"},
+	74: {binaryOpSymbolID, "fullyQualifiedName"},
+	75: {binaryOpSymbolID, "symbolMembers"},
+	76: {binaryOpSymbolID, "symbolExports"},
+	77: {binaryOpSymbolID, "declaredType"},
+	78: {binaryOpSymbolID, "typeOfSymbol"},
+	79: {binaryOpSymbolID, "symbolRecord"},
+
+	// Signature ID ops (80..84)
+	80: {binaryOpSignatureID, "returnType"},
+	81: {binaryOpSignatureID, "signatureRecord"},
+	82: {binaryOpSignatureID, "typePredicate"},
+	83: {binaryOpSignatureID, "signatureDocumentation"},
+	84: {binaryOpSignatureID, "signatureJSDocTags"},
+
+	// Print ops (120..123)
+	120: {binaryOpPrint, "typeString"},
+	121: {binaryOpPrint, "signatureString"},
+	122: {binaryOpPrint, "symbolString"},
+	123: {binaryOpPrint, "typeNode"},
+}
 
 type binaryReader struct {
 	data []byte
@@ -243,7 +254,13 @@ func (r *binaryReader) name() (Name, error) {
 	if err != nil {
 		return "", err
 	}
-	units := make([]uint16, count)
+	var unitsBuf [16]uint16
+	var units []uint16
+	if count <= len(unitsBuf) {
+		units = unitsBuf[:count]
+	} else {
+		units = make([]uint16, count)
+	}
 	for i := range count {
 		units[i] = binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
 	}
@@ -322,35 +339,36 @@ func DecodeBinaryQuery(payload []byte) (DecodedBinaryQuery, error) {
 	}
 
 	var req Request
-	switch {
-	case binaryCheckerOps[opCode] != "":
-		req = &CheckerRequest{Op: binaryCheckerOps[opCode]}
-	case binaryNodeOps[opCode] != "":
+	spec := binaryOpTable[opCode]
+	switch spec.kind {
+	case binaryOpChecker:
+		req = &CheckerRequest{Op: spec.op}
+	case binaryOpNode:
 		node, fileIdx, err := r.nodeRef()
 		if err != nil {
 			return DecodedBinaryQuery{}, err
 		}
 		out.FileIdx = fileIdx
-		req = &NodeRequest{Op: binaryNodeOps[opCode], Node: node}
-	case binaryTypeIDOps[opCode] != "":
+		req = &NodeRequest{Op: spec.op, Node: node}
+	case binaryOpTypeID:
 		id, err := r.u32()
 		if err != nil {
 			return DecodedBinaryQuery{}, err
 		}
-		req = &TypeRequest{Op: binaryTypeIDOps[opCode], ID: id}
-	case binarySymbolIDOps[opCode] != "":
+		req = &TypeRequest{Op: spec.op, ID: id}
+	case binaryOpSymbolID:
 		id, err := r.u32()
 		if err != nil {
 			return DecodedBinaryQuery{}, err
 		}
-		req = &SymbolRequest{Op: binarySymbolIDOps[opCode], ID: id}
-	case binarySignatureIDOps[opCode] != "":
+		req = &SymbolRequest{Op: spec.op, ID: id}
+	case binaryOpSignatureID:
 		id, err := r.u32()
 		if err != nil {
 			return DecodedBinaryQuery{}, err
 		}
-		req = &SignatureRequest{Op: binarySignatureIDOps[opCode], ID: id}
-	case binaryPrintOps[opCode] != "":
+		req = &SignatureRequest{Op: spec.op, ID: id}
+	case binaryOpPrint:
 		id, err := r.u32()
 		if err != nil {
 			return DecodedBinaryQuery{}, err
@@ -384,7 +402,7 @@ func DecodeBinaryQuery(payload []byte) (DecodedBinaryQuery, error) {
 			nodePtr = &node
 		}
 		req = &PrintRequest{
-			Op:    binaryPrintOps[opCode],
+			Op:    spec.op,
 			ID:    id,
 			Node:  nodePtr,
 			Flags: flagsPtr,

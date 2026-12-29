@@ -80,13 +80,21 @@ impl RpcChannelInner {
         unsafe { self.mapping.base().add(off) }
     }
 
+    /// Acquire-ordered unavailability check for non-Dekker fast paths.
     pub(super) fn is_unavailable(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
-            || self.peer_closed.load(Ordering::SeqCst)
-            || self
-                .global_word(GLOBAL_SERVER_CLOSED_OFFSET)
-                .load(Ordering::SeqCst)
-                != 0
+        self.is_unavailable_with(Ordering::Acquire)
+    }
+
+    /// SeqCst-ordered unavailability check strictly for Dekker sleep/wake handshakes.
+    fn is_unavailable_seq_cst(&self) -> bool {
+        self.is_unavailable_with(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn is_unavailable_with(&self, order: Ordering) -> bool {
+        self.closed.load(order)
+            || self.peer_closed.load(order)
+            || self.global_word(GLOBAL_SERVER_CLOSED_OFFSET).load(order) != 0
     }
 
     fn wake_all_slots(&self) {
@@ -124,7 +132,7 @@ impl RpcChannelInner {
                                     || st == STATE_RESP_CHUNK
                                     || st == STATE_IDLE
                                     || st == STATE_ABANDONED
-                                    || cloned.is_unavailable()
+                                    || cloned.is_unavailable_seq_cst()
                                 {
                                     slot.wake();
                                 }
@@ -677,7 +685,7 @@ impl RpcChannelInner {
                 slot.waiting.store(false, Ordering::Release);
                 return WaitOutcome::Cancelled;
             }
-            if self.is_unavailable() {
+            if self.is_unavailable_seq_cst() {
                 sleeping_word.store(0, Ordering::Release);
                 slot.waiting.store(false, Ordering::Release);
                 return WaitOutcome::Unavailable;

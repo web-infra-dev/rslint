@@ -54,7 +54,7 @@ type Session struct {
 	checkMu          sync.Mutex
 	extraMu          sync.RWMutex
 	recordMu         sync.RWMutex
-	sentMu           sync.Mutex
+	sentMu           sync.RWMutex
 	poisoned         atomic.Bool
 	closed           bool
 	program          *program.Program

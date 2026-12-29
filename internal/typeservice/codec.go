@@ -167,6 +167,18 @@ func EncodePacket(result Result) ([]byte, error) {
 		initialCap += 4 + textUnitCount*2
 	case Handles:
 		initialCap += 4 + len(fact)*4
+	case *TypeFact:
+		initialCap += estimateTypeFactBytes(fact)
+	case *SymbolFact:
+		initialCap += estimateSymbolFactBytes(fact)
+	case *SignatureFact:
+		initialCap += estimateSignatureFactBytes(fact)
+	case NamedSymbols:
+		initialCap += estimateNamedSymbolsBytes(fact)
+	case OptionalNamedSymbols:
+		if fact.Present {
+			initialCap += estimateNamedSymbolsBytes(fact.Symbols)
+		}
 	case *EncodedTypeNode:
 		initialCap += len(fact.tree)
 	}
@@ -226,7 +238,11 @@ func EncodePacket(result Result) ([]byte, error) {
 		w.put(60, w.ids(fact.rootOuter))
 		w.put(64, w.ids(fact.rootArguments))
 	case *TypeFact:
-		flags := make([]uint32, 0, len(fact.Flags))
+		var flagBuf [8]uint32
+		flags := flagBuf[:0]
+		if len(fact.Flags) > len(flagBuf) {
+			flags = make([]uint32, 0, len(fact.Flags))
+		}
 		for _, flag := range fact.Flags {
 			flags = append(flags, w.text(flag))
 		}
@@ -257,11 +273,14 @@ func EncodePacket(result Result) ([]byte, error) {
 			w.put(36, w.text(fact.EscapedName))
 		}
 		if fact.ObjectFlags != nil {
-			flags := make([]uint32, 0, len(fact.ObjectFlags))
-			for _, flag := range fact.ObjectFlags {
-				flags = append(flags, w.text(flag))
+			objFlags := flagBuf[:0]
+			if len(fact.ObjectFlags) > len(flagBuf) {
+				objFlags = make([]uint32, 0, len(fact.ObjectFlags))
 			}
-			w.put(40, w.ids(flags))
+			for _, flag := range fact.ObjectFlags {
+				objFlags = append(objFlags, w.text(flag))
+			}
+			w.put(40, w.ids(objFlags))
 		}
 		w.put(44, fact.Target)
 		w.put(48, w.ids(fact.AliasTypeArguments))
@@ -451,6 +470,125 @@ func utf16TextLayout(s string) (asciiPrefix, unitCount int) {
 		}
 	}
 	return len(s), len(s)
+}
+
+func utf16EncodedSize(s string) int {
+	_, unitCount := utf16TextLayout(s)
+	return 4 + unitCount*2
+}
+
+func estimateTypeFactBytes(fact *TypeFact) int {
+	n := 4 + len(fact.Flags)*4
+	for _, flag := range fact.Flags {
+		n += 4 + len(flag)*2
+	}
+	if fact.IntrinsicName != "" {
+		n += utf16EncodedSize(fact.IntrinsicName)
+	}
+	switch fact.Literal.Kind {
+	case 1:
+		n += utf16EncodedSize(fact.Literal.Text)
+	case 2:
+		n += 8
+	case 3:
+		n += 8 + 4 + len(fact.Literal.Text)*2
+	}
+	if fact.TypeOperands != nil {
+		n += 4 + len(fact.TypeOperands)*4
+	}
+	if fact.EscapedName != "" {
+		n += utf16EncodedSize(fact.EscapedName)
+	}
+	if fact.ObjectFlags != nil {
+		n += 4 + len(fact.ObjectFlags)*4
+		for _, flag := range fact.ObjectFlags {
+			n += 4 + len(flag)*2
+		}
+	}
+	if fact.AliasTypeArguments != nil {
+		n += 4 + len(fact.AliasTypeArguments)*4
+	}
+	if fact.TypeParameters != nil {
+		n += 4 + len(fact.TypeParameters)*4
+	}
+	if fact.Tuple != nil {
+		n += 8
+	}
+	return n
+}
+
+func estimateSymbolFactBytes(fact *SymbolFact) int {
+	n := utf16EncodedSize(fact.Name)
+	if fact.EscapedName != fact.Name {
+		n += utf16EncodedSize(fact.EscapedName)
+	}
+	var firstDeclFile string
+	if fact.Declarations != nil {
+		n += 4 + len(fact.Declarations)*8
+		if len(fact.Declarations) > 0 {
+			firstDeclFile = fact.Declarations[0].File
+			if firstDeclFile != fact.Name && firstDeclFile != fact.EscapedName {
+				n += utf16EncodedSize(firstDeclFile)
+			}
+		}
+	}
+	if fact.ValueDeclaration != nil {
+		n += 8
+		vf := fact.ValueDeclaration.File
+		if vf != firstDeclFile && vf != fact.Name && vf != fact.EscapedName {
+			n += utf16EncodedSize(vf)
+		}
+	}
+	return n
+}
+
+func estimateSignatureFactBytes(fact *SignatureFact) int {
+	n := 4 + len(fact.Parameters)*4
+	if fact.Declaration != nil {
+		n += 8 + utf16EncodedSize(fact.Declaration.File)
+	}
+	if fact.TypeParameters != nil {
+		n += 4 + len(fact.TypeParameters)*4
+	}
+	return n
+}
+
+func estimateNamedSymbolsBytes(symbols NamedSymbols) int {
+	n := 4 + len(symbols)*8
+	var seenInline [8]string
+	seenLen := 0
+	var seen map[string]struct{}
+	for _, sym := range symbols {
+		if seen != nil {
+			if _, ok := seen[sym.Name]; ok {
+				continue
+			}
+			seen[sym.Name] = struct{}{}
+		} else {
+			dup := false
+			for i := range seenLen {
+				if seenInline[i] == sym.Name {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if seenLen < len(seenInline) {
+				seenInline[seenLen] = sym.Name
+				seenLen++
+			} else {
+				seen = make(map[string]struct{}, len(symbols))
+				for _, name := range seenInline {
+					seen[name] = struct{}{}
+				}
+				seen[sym.Name] = struct{}{}
+			}
+		}
+		n += utf16EncodedSize(sym.Name)
+	}
+	return n
 }
 
 func (w *packetWriter) text(text string) uint32 {

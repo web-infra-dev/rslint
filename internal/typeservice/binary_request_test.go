@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
@@ -428,4 +429,114 @@ func TestBinaryRequestRejectsInvalidBooleanFlagAndSlotPanicIsolation(t *testing.
 	}); err != nil {
 		t.Fatalf("follow-up query failed after isolated slot panics: %v", err)
 	}
+}
+
+func TestBinaryOpTableDispatchAndLargeBatchSlots(t *testing.T) {
+	// Verify unused gap opcodes fail cleanly and all table groups decode.
+	for _, invalidOp := range []byte{0, 17, 19, 34, 39, 64, 85, 89, 116, 119, 124, 254} {
+		payload := buildBinaryHeader("s", 1, false, invalidOp)
+		if _, err := DecodeBinaryQuery(payload); err == nil {
+			t.Fatalf("expected invalid opcode %d to be rejected", invalidOp)
+		}
+	}
+
+	// Verify long UTF-16 property name (> 16 code units) exercises heap fallback cleanly.
+	longUnits := make([]uint16, 24)
+	for i := range longUnits {
+		longUnits[i] = uint16('a' + i%26)
+	}
+	longUnits[0] = 0x4E2D // '中'
+	longPayload := buildBinaryHeader("s", 1, false, 100)
+	longPayload = binary.LittleEndian.AppendUint32(longPayload, 7)
+	longPayload = binary.LittleEndian.AppendUint32(longPayload, binaryNameUTF16Flag|uint32(len(longUnits)))
+	for _, u := range longUnits {
+		longPayload = binary.LittleEndian.AppendUint16(longPayload, u)
+	}
+	decoded, err := DecodeBinaryQuery(longPayload)
+	if err != nil {
+		t.Fatalf("decode long utf16 property: %v", err)
+	}
+	pr, ok := decoded.Query.Request.(*PropertyRequest)
+	if !ok || !strings.HasPrefix(string(pr.Name), "中") {
+		t.Fatalf("unexpected decoded long utf16 property: %#v", decoded.Query.Request)
+	}
+
+	// Verify > 16 slots batch (spill past stack buffers), > 4 supplemental
+	// records (spill past inline seen array), and concurrent sentMu RLock/Lock.
+	p, _, root := buildTestProgram(t, map[string]string{
+		"a.ts": "export interface Obj { a: number; b: string; c: boolean; d: bigint; e: symbol; f: null; }\nexport const obj: Obj = null!;\n",
+	}, []string{"a.ts"})
+	sf := p.GetSourceFile(tspath.ResolvePath(root, "a.ts"))
+	session, err := New(t.Context(), p, []*ast.SourceFile{sf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	desc, err := session.Descriptor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objIdx := findIdentifierIndex(t, sf, "obj")
+
+	// Resolve obj type handle first.
+	typeRes := session.QuerySlots(t.Context(), []SlotQuery{{
+		Slot:        0,
+		WorkerEpoch: 1,
+		FileIdx:     BinaryInlineFileSentinel,
+		Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: objIdx}}},
+	}})
+	if typeRes[0].Err != nil {
+		t.Fatalf("resolve obj type: %v", typeRes[0].Err)
+	}
+	// First 12 bytes after RTB1 header (12 + count*16) hold the Handle packet.
+	baseLen := binary.LittleEndian.Uint32(typeRes[0].Packet[4:8])
+	recCount := binary.LittleEndian.Uint32(typeRes[0].Packet[8:12])
+	baseOff := 12 + recCount*16
+	if baseLen != 12 {
+		t.Fatalf("expected 12-byte base Handle packet, got %d", baseLen)
+	}
+	objTypeID := binary.LittleEndian.Uint32(typeRes[0].Packet[baseOff+8 : baseOff+12])
+
+	// Query `properties` (6 property symbols -> spills inline 4-entry seen array into map).
+	propRes := session.QuerySlots(t.Context(), []SlotQuery{{
+		Slot:        1,
+		WorkerEpoch: 1,
+		FileIdx:     BinaryInlineFileSentinel,
+		Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &TypeRequest{Op: "properties", ID: objTypeID}},
+	}})
+	if propRes[0].Err != nil || string(propRes[0].Packet[:4]) != "RTB1" {
+		t.Fatalf("properties query failed: err=%v hdr=%q", propRes[0].Err, propRes[0].Packet[:min(4, len(propRes[0].Packet))])
+	}
+	if propRecCount := binary.LittleEndian.Uint32(propRes[0].Packet[8:12]); propRecCount != 6 {
+		t.Fatalf("expected 6 supplemental symbol records, got %d", propRecCount)
+	}
+
+	// Execute a 20-query batch (exceeding 16-slot stack cap) concurrently across goroutines.
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			batch := make([]SlotQuery, 20)
+			for i := range batch {
+				batch[i] = SlotQuery{
+					Slot:        (worker*5 + i) % 16,
+					WorkerEpoch: 1,
+					FileIdx:     BinaryInlineFileSentinel,
+					Query:       Query{Scope: Scope{Generation: desc.Generation}, Request: &NodeRequest{Op: "type", Node: NodeRef{File: sf.FileName().AsString(), Index: objIdx}}},
+				}
+			}
+			res := session.QuerySlots(t.Context(), batch)
+			if len(res) != len(batch) {
+				t.Errorf("len(res) = %d, want %d", len(res), len(batch))
+				return
+			}
+			for i, r := range res {
+				if r.Err != nil || len(r.Packet) == 0 {
+					t.Errorf("batch[%d] failed: err=%v len=%d", i, r.Err, len(r.Packet))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

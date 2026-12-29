@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -2937,4 +2939,138 @@ func TestMaterializePluginTask_SharedEstreeBuilderPool(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+type nonComparableContext struct {
+	context.Context
+	tags []string
+}
+
+func TestPluginTypeSessionLinkedContextCachingAndCancellation(t *testing.T) {
+	compilerProgram, paths := createTestProgramWithFiles(t, map[string]string{
+		"a.ts": "export const x: number = 1;\n",
+	})
+	prog := lintprogram.NewFromCompiler(compilerProgram)
+	plan, err := PrepareLintPlan(PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{prog},
+		TargetsByProgram: [][]string{{paths["a.ts"]}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{pluginRule("p/r", nil, rule.SeverityError)}
+		},
+	})
+	if err != nil {
+		t.Fatalf("PrepareLintPlan: %v", err)
+	}
+	inputs := BuildEslintPluginFileInputs(plan, func(string) EslintPluginFileConfig {
+		return EslintPluginFileConfig{TypeServices: true}
+	})
+	lease, err := bindPluginTypeServices(t.Context(), plan, inputs)
+	if err != nil {
+		t.Fatalf("bindPluginTypeServices: %v", err)
+	}
+	defer lease.close()
+
+	ts := inputs[0].TypeServices
+	voidReq := EslintPluginTypeRequest{
+		Session:    ts.Session,
+		Generation: ts.Binding.Generation,
+		Queries: []typeservice.Query{{
+			Scope:   ts.Binding.Scope,
+			Request: &typeservice.CheckerRequest{Op: "void"},
+		}},
+	}
+	var binPayload []byte
+	binPayload = binary.LittleEndian.AppendUint16(binPayload, uint16(len(ts.Session)))
+	binPayload = append(binPayload, ts.Session...)
+	binPayload = binary.LittleEndian.AppendUint32(binPayload, ts.Binding.Generation)
+	binPayload = append(binPayload, 0, 15) // flags=0, op=void
+
+	// Non-comparable context and struct wrappers around one (e.g. WithoutCancel)
+	// must never be cached or panic even when called repeatedly on an empty slot.
+	ncCtx := nonComparableContext{Context: context.Background(), tags: []string{"test"}}
+	if _, err := QueryEslintPluginTypes(ncCtx, voidReq); err != nil {
+		t.Fatalf("non-comparable QueryEslintPluginTypes: %v", err)
+	}
+	wrappedNC := context.WithoutCancel(ncCtx)
+	if _, err := QueryEslintPluginTypes(wrappedNC, voidReq); err != nil {
+		t.Fatalf("wrapped non-comparable QueryEslintPluginTypes (1): %v", err)
+	}
+	if _, err := QueryEslintPluginTypes(wrappedNC, voidReq); err != nil {
+		t.Fatalf("wrapped non-comparable QueryEslintPluginTypes (2): %v", err)
+	}
+
+	// 1. Long-lived query & batch contexts cache independently and propagate parent cancellation.
+	queryParent, cancelQuery := context.WithCancelCause(context.Background())
+	batchParent, cancelBatch := context.WithCancel(context.Background())
+	defer cancelQuery(nil)
+	defer cancelBatch()
+
+	if _, err := QueryEslintPluginTypes(queryParent, voidReq); err != nil {
+		t.Fatalf("first QueryEslintPluginTypes: %v", err)
+	}
+	if _, err := QueryEslintPluginTypes(queryParent, voidReq); err != nil {
+		t.Fatalf("cached QueryEslintPluginTypes: %v", err)
+	}
+	// Calling non-comparable / wrapped contexts after a pointer context is cached must also never panic.
+	if _, err := QueryEslintPluginTypes(ncCtx, voidReq); err != nil {
+		t.Fatalf("non-comparable QueryEslintPluginTypes after cache: %v", err)
+	}
+	if _, err := QueryEslintPluginTypes(wrappedNC, voidReq); err != nil {
+		t.Fatalf("wrapped non-comparable QueryEslintPluginTypes after cache: %v", err)
+	}
+
+	// Distinct batch request > 16 items exercises heap fallback + cached linkedBatch.
+	batchReqs := make([]EslintPluginSyncRequest, 20)
+	for i := range batchReqs {
+		batchReqs[i] = EslintPluginSyncRequest{Slot: i % 16, ReqSeq: uint32(i + 1), WorkerEpoch: 1, Payload: binPayload}
+	}
+	okCount := 0
+	QueryEslintPluginTypesBatch(batchParent, batchReqs, func(_ int, _ uint32, status uint32, body []byte) {
+		if status != EslintPluginSyncStatusOK || len(body) == 0 {
+			t.Errorf("unexpected batch reply: status=%d len=%d", status, len(body))
+			return
+		}
+		okCount++
+	})
+	if okCount != len(batchReqs) {
+		t.Fatalf("okCount = %d, want %d", okCount, len(batchReqs))
+	}
+
+	// Verify both slots populated on the session entry.
+	pluginTypeSessions.RLock()
+	entry := pluginTypeSessions.byID[ts.Session]
+	pluginTypeSessions.RUnlock()
+	if entry == nil || entry.linkedQuery.Load() == nil || entry.linkedBatch.Load() == nil {
+		t.Fatalf("expected both linkedQuery and linkedBatch cached on session")
+	}
+
+	// Parent cancellation propagates exact custom cause.
+	customCause := errors.New("parent rpc aborted")
+	cancelQuery(customCause)
+	if _, err := QueryEslintPluginTypes(queryParent, voidReq); !errors.Is(err, customCause) {
+		t.Fatalf("cancelled queryParent error = %v, want %v", err, customCause)
+	}
+	cancelBatch()
+	var cancelStatus uint32
+	QueryEslintPluginTypesBatch(batchParent, batchReqs[:1], func(_ int, _ uint32, status uint32, _ []byte) {
+		cancelStatus = status
+	})
+	if cancelStatus != EslintPluginSyncStatusCancelled {
+		t.Fatalf("cancelled batchParent status = %d, want %d", cancelStatus, EslintPluginSyncStatusCancelled)
+	}
+
+	// Distinct live context still works after cached parent was cancelled.
+	if _, err := QueryEslintPluginTypes(context.Background(), voidReq); err != nil {
+		t.Fatalf("fresh context after cached parent cancel: %v", err)
+	}
+
+	// Closing lease cancels entry and releases both cached linked contexts.
+	lease.close()
+	if entry.linkedQuery.Load() != nil || entry.linkedBatch.Load() != nil {
+		t.Fatalf("expected linked contexts released on lease.close()")
+	}
+	if _, err := QueryEslintPluginTypes(context.Background(), voidReq); !errors.Is(err, ErrPluginTypeSessionClosed) {
+		t.Fatalf("closed query error = %v, want ErrPluginTypeSessionClosed", err)
+	}
 }

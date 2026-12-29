@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -82,15 +84,99 @@ type EslintPluginTypeSource struct {
 	Tree            []byte            `json:"tree,omitempty"`
 }
 
+type linkedSessionCtx struct {
+	parent context.Context
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	stop   func() bool
+}
+
 type pluginTypeSession struct {
-	syntaxOnly bool
-	mu         sync.RWMutex
-	session    *typeservice.Session
-	generation uint32
-	descriptor func() (typeservice.Descriptor, error)
-	targets    map[string]pluginTypeTarget
-	ctx        context.Context
-	cancel     context.CancelFunc
+	syntaxOnly  bool
+	mu          sync.RWMutex
+	session     *typeservice.Session
+	generation  uint32
+	descriptor  func() (typeservice.Descriptor, error)
+	targets     map[string]pluginTypeTarget
+	ctx         context.Context
+	cancel      context.CancelFunc
+	linkedMu    sync.Mutex
+	linkedQuery atomic.Pointer[linkedSessionCtx]
+	linkedBatch atomic.Pointer[linkedSessionCtx]
+}
+
+// acquireQueryContext returns a context cancelled when either caller ctx or
+// entry.ctx cancels, caching the derived context per long-lived caller context
+// (JSON IPC and SHM-RPC each pass one stable channel context) to avoid
+// per-query WithCancelCause + AfterFunc allocations and mutexes.
+// Caller must hold entry.mu.RLock().
+func (e *pluginTypeSession) acquireQueryContext(ctx context.Context, batch bool) (context.Context, func()) {
+	if ctx.Err() != nil {
+		return ctx, nil
+	}
+	slot := &e.linkedQuery
+	if batch {
+		slot = &e.linkedBatch
+	}
+	if linked := slot.Load(); linked != nil {
+		// linked.parent is guaranteed to be a pointer context or empty stdlib
+		// Background/TODO context (checked before storing), so interface
+		// equality never panics even if ctx is non-comparable or wraps one
+		// (e.g. context.WithoutCancel).
+		if linked.parent == ctx {
+			return linked.ctx, nil
+		}
+		return newPerQueryContext(ctx, e.ctx)
+	}
+	if !isCacheableContext(ctx) {
+		return newPerQueryContext(ctx, e.ctx)
+	}
+	e.linkedMu.Lock()
+	linked := slot.Load()
+	if linked == nil {
+		qCtx, cancel := context.WithCancelCause(ctx)
+		stop := context.AfterFunc(e.ctx, func() { cancel(ErrPluginTypeSessionClosed) })
+		linked = &linkedSessionCtx{
+			parent: ctx,
+			ctx:    qCtx,
+			cancel: cancel,
+			stop:   stop,
+		}
+		slot.Store(linked)
+	}
+	e.linkedMu.Unlock()
+	if linked.parent == ctx {
+		return linked.ctx, nil
+	}
+	return newPerQueryContext(ctx, e.ctx)
+}
+
+func isCacheableContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if ctx == context.Background() || ctx == context.TODO() {
+		return true
+	}
+	return reflect.TypeOf(ctx).Kind() == reflect.Pointer
+}
+
+func newPerQueryContext(ctx, sessionCtx context.Context) (context.Context, func()) {
+	queryCtx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(sessionCtx, func() { cancel(ErrPluginTypeSessionClosed) })
+	return queryCtx, func() {
+		stop()
+		cancel(nil)
+	}
+}
+
+func (e *pluginTypeSession) releaseLinkedContexts() {
+	for _, slot := range [...]*atomic.Pointer[linkedSessionCtx]{&e.linkedQuery, &e.linkedBatch} {
+		if linked := slot.Swap(nil); linked != nil {
+			linked.stop()
+			linked.cancel(nil)
+		}
+	}
 }
 
 type pluginTypeTarget struct {
@@ -175,6 +261,7 @@ func (l *pluginTypeLease) close() {
 					entry.cancel()
 					entry.mu.Lock()
 					defer entry.mu.Unlock()
+					entry.releaseLinkedContexts()
 					if entry.session != nil {
 						entry.session.Close()
 					}
@@ -359,15 +446,15 @@ func QueryEslintPluginTypes(ctx context.Context, req EslintPluginTypeRequest) (r
 	if entry.ctx.Err() != nil {
 		return nil, ErrPluginTypeSessionClosed
 	}
-	queryCtx, cancel := context.WithCancelCause(ctx)
-	stop := context.AfterFunc(entry.ctx, func() { cancel(ErrPluginTypeSessionClosed) })
+	queryCtx, cleanup := entry.acquireQueryContext(ctx, false)
 	defer func() {
 		if abortErr := queryAbortErr(queryCtx, entry); abortErr != nil {
 			res = nil
 			err = abortErr
 		}
-		stop()
-		cancel(nil)
+		if cleanup != nil {
+			cleanup()
+		}
 	}()
 	if abortErr := queryAbortErr(queryCtx, entry); abortErr != nil {
 		return nil, abortErr
@@ -522,9 +609,11 @@ func QueryEslintPluginTypesBatch(ctx context.Context, reqs []EslintPluginSyncReq
 		raw     EslintPluginSyncRequest
 		decoded typeservice.DecodedBinaryQuery
 	}
+	const batchStackCap = 16
 	var groups map[string][]decodedItem
 	var firstSession string
-	var firstGroup []decodedItem
+	var firstGroupBuf [batchStackCap]decodedItem
+	firstGroup := firstGroupBuf[:0]
 
 	for _, req := range reqs {
 		if req.IsCancelled != nil && req.IsCancelled() {
@@ -545,7 +634,7 @@ func QueryEslintPluginTypesBatch(ctx context.Context, reqs []EslintPluginSyncReq
 		} else {
 			if groups == nil {
 				groups = make(map[string][]decodedItem, 2)
-				groups[firstSession] = firstGroup
+				groups[firstSession] = slices.Clone(firstGroup)
 				firstGroup = nil
 			}
 			groups[decoded.Session] = append(groups[decoded.Session], item)
@@ -572,12 +661,10 @@ func QueryEslintPluginTypesBatch(ctx context.Context, reqs []EslintPluginSyncReq
 			}
 			return
 		}
-		queryCtx, cancel := context.WithCancelCause(ctx)
-		stop := context.AfterFunc(entry.ctx, func() { cancel(ErrPluginTypeSessionClosed) })
-		defer func() {
-			stop()
-			cancel(nil)
-		}()
+		queryCtx, cleanup := entry.acquireQueryContext(ctx, true)
+		if cleanup != nil {
+			defer cleanup()
+		}
 
 		if abortErr := queryAbortErr(queryCtx, entry); abortErr != nil {
 			st := syncErrorStatus(abortErr)
@@ -594,8 +681,14 @@ func QueryEslintPluginTypesBatch(ctx context.Context, reqs []EslintPluginSyncReq
 			return
 		}
 
-		slotQueries := make([]typeservice.SlotQuery, 0, len(items))
-		slotIndices := make([]int, 0, len(items))
+		var slotQueriesBuf [batchStackCap]typeservice.SlotQuery
+		var slotIndicesBuf [batchStackCap]int
+		slotQueries := slotQueriesBuf[:0]
+		slotIndices := slotIndicesBuf[:0]
+		if len(items) > batchStackCap {
+			slotQueries = make([]typeservice.SlotQuery, 0, len(items))
+			slotIndices = make([]int, 0, len(items))
+		}
 		for idx, item := range items {
 			if item.decoded.Generation != entry.generation {
 				reply(item.raw.Slot, item.raw.ReqSeq, EslintPluginSyncStatusError, []byte("foreign type service query generation"))

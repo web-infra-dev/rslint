@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestChannelAttachmentsPreserveCompleteValues(t *testing.T) {
@@ -2175,4 +2176,104 @@ func TestEncodeFramedMessage_InlineBinaryAttachmentsParityAndAllocs(t *testing.T
 	if allocs > 10 {
 		t.Fatalf("encodeFramedMessage(32x64KiB inline binary) allocs = %v, want <= 10", allocs)
 	}
+}
+
+func TestMarshalJSONPooledEncoderSafetyAndParity(t *testing.T) {
+	// Preserves literal HTML characters (<, >, &) and returns independently owned slices.
+	first, err := marshalJSON(map[string]string{"expr": "Foo<Bar> && a > b"})
+	if err != nil {
+		t.Fatalf("first marshalJSON: %v", err)
+	}
+	wantFirst := `{"expr":"Foo<Bar> && a > b"}`
+	if string(first) != wantFirst {
+		t.Fatalf("first = %q, want %q", first, wantFirst)
+	}
+	// Mutating the returned slice must not affect subsequent pooled encodings.
+	for i := range first {
+		first[i] = 'X'
+	}
+
+	// Failed encode must not poison the pool.
+	if _, err := marshalJSON(make(chan int)); err == nil {
+		t.Fatal("expected error marshaling channel")
+	}
+
+	// Oversized payload (> maxPooledFrameCap) must succeed without pinning huge
+	// buffers in the pool or redundantly cloning the discarded buffer.
+	hugePayload := struct {
+		Blob string `json:"blob"`
+	}{Blob: "<tag>&" + strings.Repeat("a", maxPooledFrameCap+4096)}
+	wantHuge := `{"blob":"` + hugePayload.Blob + `"}`
+	hugeBytes, err := marshalJSON(&hugePayload)
+	if err != nil {
+		t.Fatalf("huge marshalJSON: %v", err)
+	}
+	if string(hugeBytes) != wantHuge {
+		t.Fatalf("huge marshalJSON output mismatch (len=%d, want=%d)", len(hugeBytes), len(wantHuge))
+	}
+	if cap(hugeBytes) != len(hugeBytes) {
+		t.Fatalf("huge marshalJSON cap=%d, want len=%d", cap(hugeBytes), len(hugeBytes))
+	}
+	// Scribbling the returned oversized slice must not affect subsequent encodes.
+	clear(hugeBytes)
+	afterHuge, err := marshalJSON(map[string]string{"ok": "1"})
+	if err != nil || string(afterHuge) != `{"ok":"1"}` {
+		t.Fatalf("post-huge marshalJSON = %q, err=%v", afterHuge, err)
+	}
+	// Verify deterministic buffer handoff contract via finishJSONEncoderBuffer:
+	// oversized buffers (> maxPooledFrameCap) transfer zero-copy without pooling,
+	// while normal buffers (<= maxPooledFrameCap) clone before returning to the pool.
+	oversizedEnc := getJSONEncoder()
+	if err := oversizedEnc.enc.Encode(&hugePayload); err != nil {
+		t.Fatalf("oversizedEnc.Encode: %v", err)
+	}
+	oversizedOrigPtr := unsafe.SliceData(oversizedEnc.buf.Bytes())
+	oversizedOut := finishJSONEncoderBuffer(oversizedEnc)
+	if unsafe.SliceData(oversizedOut) != oversizedOrigPtr {
+		t.Fatal("oversized buffer unexpectedly cloned instead of direct zero-copy handoff")
+	}
+	if cap(oversizedOut) != len(oversizedOut) || string(oversizedOut) != wantHuge {
+		t.Fatalf("oversized handoff mismatch: len=%d cap=%d wantLen=%d", len(oversizedOut), cap(oversizedOut), len(wantHuge))
+	}
+
+	smallEnc := getJSONEncoder()
+	if err := smallEnc.enc.Encode(map[string]string{"k": "v"}); err != nil {
+		t.Fatalf("smallEnc.Encode: %v", err)
+	}
+	smallOrigPtr := unsafe.SliceData(smallEnc.buf.Bytes())
+	smallOut := finishJSONEncoderBuffer(smallEnc)
+	if unsafe.SliceData(smallOut) == smallOrigPtr {
+		t.Fatal("pooled buffer unexpectedly aliased instead of cloned")
+	}
+	if string(smallOut) != `{"k":"v"}` {
+		t.Fatalf("smallOut = %q, want %q", smallOut, `{"k":"v"}`)
+	}
+
+	// Concurrent stress test under -race verifies zero aliasing across goroutines.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				want := fmt.Sprintf(`{"id":%d,"iter":%d,"text":"<tag>&"}`, id, i)
+				got, encErr := marshalJSON(struct {
+					ID   int    `json:"id"`
+					Iter int    `json:"iter"`
+					Text string `json:"text"`
+				}{ID: id, Iter: i, Text: "<tag>&"})
+				if encErr != nil {
+					t.Errorf("concurrent marshalJSON: %v", encErr)
+					return
+				}
+				if string(got) != want {
+					t.Errorf("got %q, want %q", got, want)
+					return
+				}
+				// Scribble returned buffer to detect any aliasing bug.
+				clear(got)
+			}
+		}(g)
+	}
+	wg.Wait()
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
@@ -75,6 +76,155 @@ func TestProjectLintDiagnosticsPreservesUTF16CoordinatesAndCounts(t *testing.T) 
 	if len(diagnostic.Suggestions) != 1 || len(diagnostic.Suggestions[0].Fixes) != 1 ||
 		diagnostic.Suggestions[0].Fixes[0].StartPos != 5 || diagnostic.Suggestions[0].Fixes[0].EndPos != 6 {
 		t.Fatalf("suggestions = %+v, want flat UTF-16 range [5,6)", diagnostic.Suggestions)
+	}
+}
+
+func TestProjectLintDiagnosticsCursorParityAcrossOrderingAndUnicode(t *testing.T) {
+	// Reference oracle computing coordinates directly without cursor reuse.
+	referenceProject := func(d rule.RuleDiagnostic) api.Diagnostic {
+		sl, sc := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+		el, ec := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.End())
+		out := api.Diagnostic{
+			RuleName:  d.RuleName,
+			MessageId: d.Message.Id,
+			Message:   d.Message.Description,
+			FilePath:  d.FilePath,
+			Range: api.Range{
+				Start: api.Position{Line: sl + 1, Column: int(sc) + 1},
+				End:   api.Position{Line: el + 1, Column: int(ec) + 1},
+			},
+			Severity: d.Severity.String(),
+		}
+		text := d.SourceFile.Text()
+		if d.FixesPtr != nil && len(*d.FixesPtr) > 0 {
+			out.Fixes = projectLintFixes(text, *d.FixesPtr)
+		}
+		if d.Suggestions != nil && len(*d.Suggestions) > 0 {
+			for _, s := range *d.Suggestions {
+				if pf := projectLintFixes(text, s.FixesArr); len(pf) > 0 {
+					out.Suggestions = append(out.Suggestions, api.Suggestion{
+						MessageId: s.Message.Id,
+						Message:   s.Message.Description,
+						Data:      s.Message.Data,
+						Fixes:     pf,
+					})
+				}
+			}
+		}
+		return out
+	}
+
+	// Build a multi-line file with ASCII, 2-byte UTF-8, 3-byte CJK, 4-byte emoji,
+	// CRLF, LF, CR, LS (U+2028), and PS (U+2029), plus a minified single-line file.
+	multiLineText := "const a = '😀';\r\n" +
+		"const café = '中文';\n" +
+		"const x = '😀中é';\r" +
+		"const y = 1;\u2028" +
+		"const z = '𝄞';\u2029" +
+		"export { a, café, x, y, z };"
+	var minifiedBuilder strings.Builder
+	minifiedOffsets := make([]int, 0, 60)
+	for i := range 60 {
+		switch i % 4 {
+		case 0:
+			minifiedBuilder.WriteString("/*😀*/")
+		case 1:
+			minifiedBuilder.WriteString("/*中文*/")
+		case 2:
+			minifiedBuilder.WriteString("/*café*/")
+		}
+		pos := minifiedBuilder.Len()
+		minifiedBuilder.WriteString("let v=1;")
+		minifiedOffsets = append(minifiedOffsets, pos)
+	}
+	minifiedText := minifiedBuilder.String()
+
+	sfMulti := diagnosticProjectionSource{text: multiLineText}
+	sfMinified := diagnosticProjectionSource{text: minifiedText}
+
+	// Collect all valid UTF-8 rune-start offsets in multiLineText.
+	var multiStarts []int
+	for i := range multiLineText {
+		multiStarts = append(multiStarts, i)
+	}
+	multiStarts = append(multiStarts, len(multiLineText))
+
+	var inputs []rule.RuleDiagnostic
+	// 1. Forward diagnostics across minified single-line file with fixes + top-of-file import suggestion.
+	for i, off := range minifiedOffsets {
+		fix := []rule.RuleFix{{Range: core.NewTextRange(off, off+3), Text: "const"}}
+		suggestions := []rule.RuleSuggestion{
+			{Message: rule.RuleMessage{Id: "top", Description: "insert top"}, FixesArr: []rule.RuleFix{{Range: core.NewTextRange(0, 0), Text: "// top\n"}}},
+			{Message: rule.RuleMessage{Id: "local", Description: "local edit"}, FixesArr: []rule.RuleFix{{Range: core.NewTextRange(off+4, off+5), Text: "w"}}},
+		}
+		inputs = append(inputs, rule.RuleDiagnostic{
+			RuleName:    fmt.Sprintf("r/min-%d", i),
+			Message:     rule.RuleMessage{Id: "m", Description: "d"},
+			FilePath:    "min.js",
+			SourceFile:  sfMinified,
+			Range:       core.NewTextRange(off, off+7),
+			Severity:    rule.SeverityError,
+			FixesPtr:    &fix,
+			Suggestions: &suggestions,
+		})
+	}
+	// 2. Unsorted (reverse + interleaved) diagnostics across multiLineText including BOM fix and multi-line span.
+	bomFix := []rule.RuleFix{{Range: core.NewTextRange(-1, 0), Text: ""}}
+	inputs = append(inputs, rule.RuleDiagnostic{
+		RuleName:   "r/bom",
+		Message:    rule.RuleMessage{Id: "bom", Description: "bom"},
+		FilePath:   "multi.ts",
+		SourceFile: sfMulti,
+		Range:      core.NewTextRange(0, len(multiLineText)),
+		Severity:   rule.SeverityWarning,
+		FixesPtr:   &bomFix,
+	})
+	for idx := len(multiStarts) - 2; idx >= 0; idx -= 3 {
+		start := multiStarts[idx]
+		end := multiStarts[min(idx+2, len(multiStarts)-1)]
+		fix := []rule.RuleFix{{Range: core.NewTextRange(start, end), Text: "X"}}
+		inputs = append(inputs, rule.RuleDiagnostic{
+			RuleName:   fmt.Sprintf("r/rev-%d", idx),
+			Message:    rule.RuleMessage{Id: "m", Description: "d"},
+			FilePath:   "multi.ts",
+			SourceFile: sfMulti,
+			Range:      core.NewTextRange(start, end),
+			Severity:   rule.SeverityError,
+			FixesPtr:   &fix,
+		})
+	}
+	// 3. Interleave back to sfMinified in reverse order and empty file.
+	for i := len(minifiedOffsets) - 1; i >= 0; i -= 5 {
+		off := minifiedOffsets[i]
+		fix := []rule.RuleFix{{Range: core.NewTextRange(off, off+3), Text: "var"}}
+		inputs = append(inputs, rule.RuleDiagnostic{
+			RuleName:   fmt.Sprintf("r/min-rev-%d", i),
+			Message:    rule.RuleMessage{Id: "m", Description: "d"},
+			FilePath:   "min.js",
+			SourceFile: sfMinified,
+			Range:      core.NewTextRange(off, off+8),
+			Severity:   rule.SeverityWarning,
+			FixesPtr:   &fix,
+		})
+	}
+	inputs = append(inputs, rule.RuleDiagnostic{
+		RuleName:   "r/empty",
+		Message:    rule.RuleMessage{Id: "e", Description: "empty"},
+		FilePath:   "empty.ts",
+		SourceFile: diagnosticProjectionSource{text: ""},
+		Range:      core.NewTextRange(0, 0),
+		Severity:   rule.SeverityWarning,
+	})
+
+	got := projectLintDiagnostics(inputs)
+	if len(got.diagnostics) != len(inputs) {
+		t.Fatalf("len(diagnostics) = %d, want %d", len(got.diagnostics), len(inputs))
+	}
+	for i, in := range inputs {
+		want := referenceProject(in)
+		if !reflect.DeepEqual(got.diagnostics[i], want) {
+			t.Fatalf("diagnostic[%d] (%s) diverged:\ngot : %+v\nwant: %+v", i, in.RuleName, got.diagnostics[i], want)
+		}
 	}
 }
 
