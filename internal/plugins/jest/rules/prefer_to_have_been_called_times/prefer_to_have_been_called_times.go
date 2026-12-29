@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func buildPreferMatcherMessage() rule.RuleMessage {
@@ -78,7 +79,14 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 	Name:   "jest/prefer-to-have-been-called-times",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		if !jestUtils.MayContainJestExpect(ctx) ||
+			!rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toHaveLength") ||
+			!rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "mock") ||
+			!rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "calls") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				jestFnCall := analysis.ParseExpectCall(node)
@@ -110,16 +118,16 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 				message := buildPreferMatcherMessage()
 
 				matcherFix, ok := jestUtils.ReplaceMemberNameFix(
-					ctx,
+					ruleCtx,
 					jestFnCall.MatcherEntry,
 					"toHaveBeenCalledTimes",
 				)
 				if !ok {
-					ctx.ReportNode(reportNode, message)
+					ruleCtx.ReportNode(reportNode, message)
 					return
 				}
 
-				ctx.ReportNodeWithFixes(
+				ruleCtx.ReportNodeWithFixes(
 					reportNode,
 					message,
 					rule.RuleFixRemoveRange(core.NewTextRange(inner.End(), unwrappedArg.End())),

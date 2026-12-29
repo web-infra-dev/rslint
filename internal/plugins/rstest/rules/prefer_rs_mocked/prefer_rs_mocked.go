@@ -19,6 +19,8 @@ var restrictedMockTypes = map[string]bool{
 	"MockInstance": true,
 }
 
+var restrictedMockTypeNames = []string{"Mock", "Mocked", "MockInstance"}
+
 func preferRsMockedMessage() rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "preferRsMocked",
@@ -468,18 +470,24 @@ var PreferRsMockedRule = rule.Rule{
 	Name:   "rstest/prefer-rs-mocked",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		file := &fileNamespaces{ctx: ctx}
+		if ctx.Refs == nil ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestUtils.RstestCoreImportModules...) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restrictedMockTypeNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		file := &fileNamespaces{ctx: ruleCtx}
 		return rule.RuleListeners{
 			ast.KindAsExpression: func(node *ast.Node) {
 				asExpression := node.AsAsExpression()
 				if asExpression != nil {
-					checkAssertion(ctx, file, node, asExpression.Type, asExpression.Expression)
+					checkAssertion(ruleCtx, file, node, asExpression.Type, asExpression.Expression)
 				}
 			},
 			ast.KindTypeAssertionExpression: func(node *ast.Node) {
 				typeAssertion := node.AsTypeAssertion()
 				if typeAssertion != nil {
-					checkAssertion(ctx, file, node, typeAssertion.Type, typeAssertion.Expression)
+					checkAssertion(ruleCtx, file, node, typeAssertion.Type, typeAssertion.Expression)
 				}
 			},
 		}

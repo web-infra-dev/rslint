@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -28,8 +29,13 @@ var NoFocusedTestsRule = rule.Rule{
 	Name:   "rstest/no-focused-tests",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
-		suggested := map[*ast.Node]bool{}
+		if !rstestUtils.MayContainRstestBlock(ctx) ||
+			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "only") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
+		var suggested map[*ast.Node]bool
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseFnCall(node)
@@ -45,7 +51,7 @@ var NoFocusedTestsRule = rule.Rule{
 				}
 
 				reportNode := focusedCallReportNode(node, parsed, focusEntries)
-				ctx.ReportNodeWithDeferredSuggestions(reportNode, buildErrorFocusedTestMessage(), func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(reportNode, buildErrorFocusedTestMessage(), func() []rule.RuleSuggestion {
 					hasUnsuggestedEntry := false
 					for _, entry := range focusEntries {
 						if entry.Node != nil && !suggested[entry.Node] {
@@ -57,9 +63,12 @@ var NoFocusedTestsRule = rule.Rule{
 						return nil
 					}
 
-					fixes, ok := removalFixes(focusEntries, ctx)
+					fixes, ok := removalFixes(focusEntries, ruleCtx)
 					if !ok {
 						return nil
+					}
+					if suggested == nil {
+						suggested = make(map[*ast.Node]bool)
 					}
 					for _, entry := range focusEntries {
 						if entry.Node != nil {

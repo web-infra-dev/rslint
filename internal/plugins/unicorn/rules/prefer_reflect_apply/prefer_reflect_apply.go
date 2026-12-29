@@ -1,6 +1,8 @@
 package prefer_reflect_apply
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -13,6 +15,8 @@ var message = rule.RuleMessage{
 	Description: "Prefer `Reflect.apply()` over `Function#apply()`.",
 }
 
+var reflectApplyReceivers = []string{"null", "this"}
+
 // PreferReflectApplyRule prefers Reflect.apply over Function#apply.
 //
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v75.0.0/rules/prefer-reflect-apply.js
@@ -20,10 +24,23 @@ var PreferReflectApplyRule = rule.Rule{
 	Name:   "unicorn/prefer-reflect-apply",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, reflectApplyReceivers...) {
+			return nil
+		}
+		hasBracket := strings.IndexByte(ctx.SourceFile.Text(), '[') >= 0
+		if !hasBracket && !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") {
+			return nil
+		}
+		hasApply := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "apply")
+		if !hasApply && !hasBracket {
+			return nil
+		}
+		hasCall := hasApply || utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "call")
+		ruleCtx := ctx
 		// Upstream deliberately does not resolve variables in computed keys.
 		accessName := func(node *ast.Node) (string, bool) {
 			if node.Kind == ast.KindElementAccessExpression {
-				return rulectx.WithoutScope(ctx).EvalAccessExpressionName(node)
+				return rulectx.WithoutScope(ruleCtx).EvalAccessExpressionName(node)
 			}
 			return utils.AccessExpressionStaticName(node)
 		}
@@ -34,6 +51,9 @@ var PreferReflectApplyRule = rule.Rule{
 				}
 				callee := utils.ESTreeCallCallee(node.Expression())
 				if !isMember(callee) || ast.IsOptionalChainRoot(callee) {
+					return
+				}
+				if !hasCall && callee.Kind != ast.KindElementAccessExpression {
 					return
 				}
 				object := utils.ESTreeRuntimeExpression(callee.Expression())
@@ -80,7 +100,7 @@ var PreferReflectApplyRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 					// A spread target can shift the runtime receiver/argument-list
 					// positions. Also avoid bare super and broken optional chains.
 					if target.Kind == ast.KindSpreadElement || target.Kind == ast.KindSuperKeyword || ast.IsOptionalChain(node) {
@@ -91,7 +111,7 @@ var PreferReflectApplyRule = rule.Rule{
 					// are retained by the replacement.
 					for _, member := range discardedMembers {
 						if member != nil && member.Kind == ast.KindElementAccessExpression {
-							evaluator := rulectx.WithoutScope(ctx)
+							evaluator := rulectx.WithoutScope(ruleCtx)
 							key := member.AsElementAccessExpression().ArgumentExpression
 							if hasImplicitKeyEffects(evaluator, key) {
 								return nil
@@ -101,15 +121,15 @@ var PreferReflectApplyRule = rule.Rule{
 							}
 						}
 					}
-					targetText := utils.TrimmedNodeText(ctx.SourceFile, target)
+					targetText := utils.TrimmedNodeText(ruleCtx.SourceFile, target)
 					// A sequence must stay one argument after moving into the call.
 					if utils.IsCommaOperator(target) {
 						targetText = "(" + targetText + ")"
 					}
 					text := "Reflect.apply(" + targetText + ", " +
-						utils.TrimmedNodeText(ctx.SourceFile, receiver) + ", " +
-						utils.TrimmedNodeText(ctx.SourceFile, argumentsList) + ")"
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, text)}
+						utils.TrimmedNodeText(ruleCtx.SourceFile, receiver) + ", " +
+						utils.TrimmedNodeText(ruleCtx.SourceFile, argumentsList) + ")"
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, text)}
 				})
 			},
 		}

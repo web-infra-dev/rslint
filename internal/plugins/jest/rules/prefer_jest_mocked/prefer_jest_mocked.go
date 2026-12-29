@@ -68,24 +68,31 @@ func checkJestMockAssertion(ctx rule.RuleContext, node *ast.Node, typeNode, expr
 	reportJestMockedAssertion(ctx, node, expression)
 }
 
+var jestMockTypeNames = []string{"Mock", "MockedFunction", "MockedClass", "MockedObject"}
+
 var PreferJestMockedRule = rule.Rule{
 	Name:   "jest/prefer-jest-mocked",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "jest") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jestMockTypeNames...) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindAsExpression: func(node *ast.Node) {
 				asExpression := node.AsAsExpression()
 				if asExpression == nil {
 					return
 				}
-				checkJestMockAssertion(ctx, node, asExpression.Type, asExpression.Expression)
+				checkJestMockAssertion(ruleCtx, node, asExpression.Type, asExpression.Expression)
 			},
 			ast.KindTypeAssertionExpression: func(node *ast.Node) {
 				typeAssertion := node.AsTypeAssertion()
 				if typeAssertion == nil {
 					return
 				}
-				checkJestMockAssertion(ctx, node, typeAssertion.Type, typeAssertion.Expression)
+				checkJestMockAssertion(ruleCtx, node, typeAssertion.Type, typeAssertion.Expression)
 			},
 		}
 	},

@@ -55,7 +55,11 @@ var PreferTodoRule = rule.Rule{
 	Name:   "rstest/prefer-todo",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestTest(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseFnCall(node)
@@ -83,7 +87,7 @@ var PreferTodoRule = rule.Rule{
 					return
 				}
 
-				callSite, ok := classifyCallSite(ctx, call, parsed)
+				callSite, ok := classifyCallSite(ruleCtx, call, parsed)
 				if !ok {
 					return
 				}
@@ -91,18 +95,18 @@ var PreferTodoRule = rule.Rule{
 				classification := classifyCallback(args)
 				switch classification.kind {
 				case callbackMissing:
-					ctx.ReportNodeWithDeferredFixes(node, messageUnimplementedTest(), func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(node, messageUnimplementedTest(), func() []rule.RuleFix {
 						if optionalCall || classification.reportOnly {
 							return nil
 						}
-						return buildFixes(ctx, call, callSite, classification)
+						return buildFixes(ruleCtx, call, callSite, classification)
 					})
 				case callbackInlineEmpty:
-					ctx.ReportNodeWithDeferredFixes(node, messageEmptyTest(), func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(node, messageEmptyTest(), func() []rule.RuleFix {
 						if optionalCall || classification.reportOnly {
 							return nil
 						}
-						return buildFixes(ctx, call, callSite, classification)
+						return buildFixes(ruleCtx, call, callSite, classification)
 					})
 				}
 			},

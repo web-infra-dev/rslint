@@ -21,28 +21,33 @@ var NoAwaitExpressionMemberRule = rule.Rule{
 	Name:   "unicorn/no-await-expression-member",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		check := func(node *ast.Node) {
-			object := node.Expression()
-			await := utils.ESTreeRuntimeExpression(object)
-			if await == nil || await.Kind != ast.KindAwaitExpression {
-				return
-			}
-
-			property := node.Name()
-			if node.Kind == ast.KindElementAccessExpression {
-				property = utils.ESTreeRuntimeExpression(node.AsElementAccessExpression().ArgumentExpression)
-			}
-			if property == nil {
-				return
-			}
-
-			ctx.ReportNodeWithDeferredFixes(property, message, func() []rule.RuleFix {
-				return destructuringFix(ctx, node, object, property)
-			})
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+			return nil
 		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
-			ast.KindPropertyAccessExpression: check,
-			ast.KindElementAccessExpression:  check,
+			ast.KindAwaitExpression: func(awaitNode *ast.Node) {
+				member := utils.ESTreeParent(awaitNode)
+				if member == nil || (member.Kind != ast.KindPropertyAccessExpression && member.Kind != ast.KindElementAccessExpression) {
+					return
+				}
+				object := member.Expression()
+				if utils.ESTreeRuntimeExpression(object) != awaitNode {
+					return
+				}
+
+				property := member.Name()
+				if member.Kind == ast.KindElementAccessExpression {
+					property = utils.ESTreeRuntimeExpression(member.AsElementAccessExpression().ArgumentExpression)
+				}
+				if property == nil {
+					return
+				}
+
+				ruleCtx.ReportNodeWithDeferredFixes(property, message, func() []rule.RuleFix {
+					return destructuringFix(ruleCtx, member, object, property)
+				})
+			},
 		}
 	},
 }

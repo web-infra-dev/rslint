@@ -2,6 +2,8 @@
 package no_array_sort_for_min_max
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -14,13 +16,24 @@ const (
 	typeScriptWrappers  = ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
 )
 
+var sortMethods = []string{"sort", "toSorted"}
+
 var NoArraySortForMinMaxRule = rule.Rule{
 	Name:   "unicorn/no-array-sort-for-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, sortMethods...) {
+			return nil
+		}
+		hasBracket := strings.IndexByte(ctx.SourceFile.Text(), '[') >= 0
+		hasAt := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "at")
+		if !hasBracket && !hasAt {
+			return nil
+		}
+		ruleCtx := ctx
 		oneArgument := 1
 		atOptions := unicornutil.DotMethodCallOptions{Method: "at", ArgumentsLength: &oneArgument, RejectSpreadElement: true}
-		sortOptions := unicornutil.DotMethodCallOptions{Methods: []string{"sort", "toSorted"}, ArgumentsLength: &oneArgument, RejectSpreadElement: true}
+		sortOptions := unicornutil.DotMethodCallOptions{Methods: sortMethods, ArgumentsLength: &oneArgument, RejectSpreadElement: true}
 		receiverOptions := unicornutil.ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
 		check := func(node, sorted *ast.Node, last bool) {
 			call, ok := unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(sorted), sortOptions)
@@ -29,18 +42,19 @@ var NoArraySortForMinMaxRule = rule.Rule{
 			}
 			direction := comparatorDirection(call.Call.Arguments()[0])
 			if direction == unordered ||
-				unicornutil.IsKnownNonIndexedCollectionWithOptions(ctx, call.Object, receiverOptions) ||
-				unicornutil.IsKnownBigIntTypedArray(ctx, call.Object) {
+				unicornutil.IsKnownNonIndexedCollectionWithOptions(ruleCtx, call.Object, receiverOptions) ||
+				unicornutil.IsKnownBigIntTypedArray(ruleCtx, call.Object) {
 				return
 			}
 			method, extreme := "min", "minimum"
 			if direction == ascending && last || direction == descending && !last {
 				method, extreme = "max", "maximum"
 			}
-			reportExtreme(ctx, node, utils.ESTreeRuntimeExpression(call.Object), method, extreme)
+			reportExtreme(ruleCtx, node, utils.ESTreeRuntimeExpression(call.Object), method, extreme)
 		}
-		return rule.RuleListeners{
-			ast.KindElementAccessExpression: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 2)
+		if hasBracket {
+			listeners[ast.KindElementAccessExpression] = func(node *ast.Node) {
 				if ast.IsOptionalChainRoot(node) {
 					return
 				}
@@ -48,8 +62,10 @@ var NoArraySortForMinMaxRule = rule.Rule{
 				if isNumericLiteral(index, "0") {
 					check(node, node.Expression(), false)
 				}
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+			}
+		}
+		if hasAt {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call, ok := unicornutil.MatchDotMethodCall(node, atOptions)
 				if !ok {
 					return
@@ -63,8 +79,9 @@ var NoArraySortForMinMaxRule = rule.Rule{
 						check(node, call.Object, true)
 					}
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }
 

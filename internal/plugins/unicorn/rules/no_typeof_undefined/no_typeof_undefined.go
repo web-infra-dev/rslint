@@ -42,20 +42,31 @@ var NoTypeofUndefinedRule = rule.Rule{
 	Name:   "unicorn/no-typeof-undefined",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "typeof") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "undefined") {
+			return nil
+		}
 		checkGlobals := checkGlobalVariables(rawOptions)
-		shadowCache := utils.NewShadowCache(ctx.SourceFile)
+		ruleCtx := ctx
+		var shadowCache *utils.ShadowCache
 
 		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) {
+			ast.KindTypeOfExpression: func(typeofNode *ast.Node) {
+				node := typeofNode.Parent
+				for node != nil && node.Kind == ast.KindParenthesizedExpression {
+					node = node.Parent
+				}
+				if node == nil || node.Kind != ast.KindBinaryExpression {
+					return
+				}
 				binary := node.AsBinaryExpression()
 				if binary == nil || binary.OperatorToken == nil || !isSupportedComparison(binary.OperatorToken.Kind) {
 					return
 				}
-
-				typeofNode := ast.SkipParentheses(binary.Left)
-				if typeofNode == nil || typeofNode.Kind != ast.KindTypeOfExpression {
+				if ast.SkipParentheses(binary.Left) != typeofNode {
 					return
 				}
+
 				undefinedString := ast.SkipParentheses(binary.Right)
 				if undefinedString == nil || undefinedString.Kind != ast.KindStringLiteral ||
 					undefinedString.AsStringLiteral().Text != "undefined" {
@@ -65,31 +76,34 @@ var NoTypeofUndefinedRule = rule.Rule{
 				valueNode := typeofNode.AsTypeOfExpression().Expression
 				runtimeValue := ast.SkipOuterExpressions(valueNode, ast.OEKParentheses|ast.OEKAssertions)
 				isGlobal := runtimeValue != nil && ast.IsIdentifier(runtimeValue) &&
-					ctx.Refs != nil && ctx.Refs.IsGlobalReference(runtimeValue)
+					ruleCtx.Refs != nil && ruleCtx.Refs.IsGlobalReference(runtimeValue)
 				if isGlobal && !checkGlobals {
 					return
 				}
 
 				// TypeOfExpression always owns the `typeof` token followed by its operand.
-				tokens := utils.TokensOfNode(ctx.SourceFile, typeofNode)
+				tokens := utils.TokensOfNode(ruleCtx.SourceFile, typeofNode)
 				typeofToken := tokens[0]
 				safetyChecked := false
 				safeReplacement := false
 				fixes := func() []rule.RuleFix {
 					if !safetyChecked {
-						safeReplacement = ctx.Globals.Access("undefined").IsDeclared() &&
+						if shadowCache == nil {
+							shadowCache = utils.NewShadowCache(ruleCtx.SourceFile)
+						}
+						safeReplacement = ruleCtx.Globals.Access("undefined").IsDeclared() &&
 							!shadowCache.IsShadowed(node, "undefined") &&
-							!isGlobalDocumentAll(ctx, runtimeValue)
+							!isGlobalDocumentAll(ruleCtx, runtimeValue)
 						safetyChecked = true
 					}
 					if !safeReplacement {
 						return nil
 					}
-					return buildFixes(ctx.SourceFile, node, typeofNode, undefinedString, binary.OperatorToken, typeofToken, tokens[1])
+					return buildFixes(ruleCtx.SourceFile, node, typeofNode, undefinedString, binary.OperatorToken, typeofToken, tokens[1])
 				}
 
 				if isGlobal {
-					ctx.ReportRangeWithDeferredSuggestions(typeofToken.Range(), errorMessage, func() []rule.RuleSuggestion {
+					ruleCtx.ReportRangeWithDeferredSuggestions(typeofToken.Range(), errorMessage, func() []rule.RuleSuggestion {
 						fixesArr := fixes()
 						if len(fixesArr) == 0 {
 							return nil
@@ -102,7 +116,7 @@ var NoTypeofUndefinedRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportRangeWithDeferredFixes(typeofToken.Range(), errorMessage, fixes)
+				ruleCtx.ReportRangeWithDeferredFixes(typeofToken.Range(), errorMessage, fixes)
 			},
 		}
 	},

@@ -14,8 +14,12 @@ var ValidExpectWithPromiseRule = rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           shared.Schema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !jestUtils.MayContainJestExpect(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		checkThenables := shared.ParseOptions(options).CheckThenables
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			parsed := analysis.ParseExpectCall(node)
 			if parsed == nil || parsed.Head.Local.Node == nil {
@@ -39,7 +43,7 @@ var ValidExpectWithPromiseRule = rule.Rule{
 			arguments := head.AsCallExpression().Arguments.Nodes
 			if len(arguments) == 0 {
 				if modifier != nil {
-					ctx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
+					ruleCtx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
 				}
 				return
 			}
@@ -49,18 +53,18 @@ var ValidExpectWithPromiseRule = rule.Rule{
 				return
 			}
 
-			typ := ctx.TypeChecker.GetTypeAtLocation(subject)
+			typ := ruleCtx.TypeChecker.GetTypeAtLocation(subject)
 			// Unlike utils.IsPromiseLike, constructors of Promise subclasses
 			// also count, since their declared type extends Promise.
-			promise := typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, typ, "Promise") ||
-				(checkThenables && shared.IsStrictThenable(ctx.TypeChecker, subject, typ))
+			promise := typeutil.IsBuiltinSymbolLike(program.FromContext(&ruleCtx), ruleCtx.TypeChecker, typ, "Promise") ||
+				(checkThenables && shared.IsStrictThenable(ruleCtx.TypeChecker, subject, typ))
 
 			if promise && modifier == nil {
-				ctx.ReportNode(node, shared.PoorlyExpectedPromiseMessage)
+				ruleCtx.ReportNode(node, shared.PoorlyExpectedPromiseMessage)
 				return
 			}
 			if !promise && modifier != nil {
-				ctx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
+				ruleCtx.ReportNode(modifier.Node, shared.UnneededRejectResolveMessage(modifier.Name))
 			}
 		}}
 	},

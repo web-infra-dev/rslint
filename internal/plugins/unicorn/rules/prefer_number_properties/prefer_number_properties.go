@@ -58,7 +58,7 @@ var PreferNumberPropertiesRule = rule.Rule{
 	Name:   "unicorn/prefer-number-properties",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		opts := resolveOptions(ctx, options)
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, trackedNamesForOptions(opts)...) {
 			return nil
 		}
@@ -113,11 +113,22 @@ var PreferNumberPropertiesRule = rule.Rule{
 	},
 }
 
-func parseOptions(options []any) preferNumberPropertiesOptions {
-	opts := preferNumberPropertiesOptions{
-		checkInfinity: false,
-		checkNaN:      true,
+var defaultOptions = preferNumberPropertiesOptions{
+	checkInfinity: false,
+	checkNaN:      true,
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) preferNumberPropertiesOptions {
+	if len(options) == 0 {
+		return defaultOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() preferNumberPropertiesOptions {
+		return parseOptions(options)
+	})
+}
+
+func parseOptions(options []any) preferNumberPropertiesOptions {
+	opts := defaultOptions
 	if len(options) == 0 {
 		return opts
 	}

@@ -19,6 +19,29 @@ const (
 	namespaceRstest = "rstest"
 )
 
+type parsedOptions struct {
+	preferred  string
+	disallowed string
+}
+
+var defaultOptions = parsedOptions{
+	preferred:  namespaceRs,
+	disallowed: namespaceRstest,
+}
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
+		preferred := parseOptions(rawOptions)
+		return parsedOptions{
+			preferred:  preferred,
+			disallowed: oppositeNamespace(preferred),
+		}
+	})
+}
+
 func parseOptions(rawOptions []any) string {
 	if len(rawOptions) == 0 {
 		return namespaceRs
@@ -53,12 +76,11 @@ var ConsistentRstestNamespaceRule = rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		preferred := parseOptions(options)
-		disallowed := oppositeNamespace(preferred)
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, disallowed) {
+		opts := resolveOptions(ctx, options)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, opts.disallowed) {
 			return nil
 		}
-		return runConsistentRstestNamespace(ctx, preferred, disallowed)
+		return runConsistentRstestNamespace(ctx, opts.preferred, opts.disallowed)
 	},
 }
 

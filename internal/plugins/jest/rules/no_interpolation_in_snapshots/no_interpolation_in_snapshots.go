@@ -1,10 +1,18 @@
 package no_interpolation_in_snapshots
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
+
+var inlineSnapshotMatchers = []string{
+	"toMatchInlineSnapshot",
+	"toThrowErrorMatchingInlineSnapshot",
+}
 
 func buildNoInterpolationMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -17,7 +25,13 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 	Name:   "jest/no-interpolation-in-snapshots",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
+		if !utils.MayContainJestExpect(ctx) ||
+			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, inlineSnapshotMatchers...) ||
+			(ctx.SourceFile != nil && !strings.Contains(ctx.SourceFile.Text(), "${")) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				jestFnCall := analysis.ParseExpectCall(node)
@@ -29,7 +43,7 @@ var NoInterpolationInSnapshotsRule = rule.Rule{
 
 				for _, arg := range node.Arguments() {
 					if arg := ast.SkipParentheses(arg); arg != nil && arg.Kind == ast.KindTemplateExpression {
-						ctx.ReportNode(arg, buildNoInterpolationMessage())
+						ruleCtx.ReportNode(arg, buildNoInterpolationMessage())
 					}
 				}
 			},

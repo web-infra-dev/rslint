@@ -64,6 +64,15 @@ type options struct {
 	minimumItems int
 }
 
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 func parseOptions(rawOptions []any) options {
 	opts := options{minimumItems: 0}
 	if len(rawOptions) == 0 {
@@ -101,7 +110,8 @@ var PreferSetHasRule = rule.Rule{
 		if ctx.Refs == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "includes") {
 			return nil
 		}
-		opts := parseOptions(rawOptions)
+		opts := resolveOptions(ctx, rawOptions)
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindVariableDeclaration: func(node *ast.Node) {
@@ -109,7 +119,7 @@ var PreferSetHasRule = rule.Rule{
 				if name == nil || !ast.IsIdentifier(name) {
 					return
 				}
-				checkIdentifier(ctx, opts, name)
+				checkIdentifier(ruleCtx, opts, name)
 			},
 		}
 	},

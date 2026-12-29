@@ -22,7 +22,11 @@ var NoTestPrefixesRule = rule.Rule{
 	Name:   "jest/no-test-prefixes",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := utils.GetJestCallAnalysis(ctx)
+		if !utils.MayContainJestBlock(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := utils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				jestFnCall := analysis.ParseFnCall(node)
@@ -53,7 +57,7 @@ var NoTestPrefixesRule = rule.Rule{
 				parts := []string{jestFnCall.Name[1:], modifier}
 				parts = append(parts, jestFnCall.Members...)
 				preferredName := strings.Join(parts, ".")
-				reportFix(callExpr.Expression, preferredName, ctx)
+				reportFix(callExpr.Expression, preferredName, ruleCtx)
 			},
 		}
 	},

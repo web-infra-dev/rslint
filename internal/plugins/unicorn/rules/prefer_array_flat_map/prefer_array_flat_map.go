@@ -62,10 +62,15 @@ var PreferArrayFlatMapRule = rule.Rule{
 	Name:   "unicorn/prefer-array-flat-map",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "map") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				flatCall, ok := matchDotMethodCall(node, "flat", true, true)
-				if !ok || !hasNoDepthOrRawDepthOne(ctx.SourceFile, node) {
+				if !ok || !hasNoDepthOrRawDepthOne(ruleCtx.SourceFile, node) {
 					return
 				}
 
@@ -78,11 +83,11 @@ var PreferArrayFlatMapRule = rule.Rule{
 					return
 				}
 
-				reportRange := utils.TrimNodeTextRange(ctx.SourceFile, mapCall.Property).WithEnd(node.End())
-				ctx.ReportRangeWithFixes(
+				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, mapCall.Property).WithEnd(node.End())
+				ruleCtx.ReportRangeWithFixes(
 					reportRange,
 					preferArrayFlatMapMessage,
-					buildFixes(ctx.SourceFile, flatCall, mapCall)...,
+					buildFixes(ruleCtx.SourceFile, flatCall, mapCall)...,
 				)
 			},
 		}

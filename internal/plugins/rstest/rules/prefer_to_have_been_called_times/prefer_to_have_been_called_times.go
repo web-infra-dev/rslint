@@ -12,7 +12,14 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 	Name:   "rstest/prefer-to-have-been-called-times",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toHaveLength") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "mock") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "calls") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseExpectCall(node)
@@ -43,7 +50,7 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 						continue
 					}
 					matcherCall := testFramework.InvokedAccessorCall(&matcher.Entry)
-					ctx.ReportNodeWithDeferredFixes(matcher.Entry.Node, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(matcher.Entry.Node, rule.RuleMessage{
 						Id: "preferMatcher", Description: "Prefer `toHaveBeenCalledTimes`",
 					}, func() []rule.RuleFix {
 						// Rewriting the factory argument changes the subject that the
@@ -57,13 +64,13 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 						if !isFixableRewrite(receiver, matcherCall, arguments.Nodes) {
 							return nil
 						}
-						nameRange, name, ok := testFramework.AccessorReplacement(ctx.SourceFile, matcher.Entry.Node, "toHaveBeenCalledTimes")
+						nameRange, name, ok := testFramework.AccessorReplacement(ruleCtx.SourceFile, matcher.Entry.Node, "toHaveBeenCalledTimes")
 						if !ok {
 							return nil
 						}
 						fixes := []rule.RuleFix{rule.RuleFixReplaceRange(nameRange, name)}
 						for _, key := range mockCalls {
-							ranges, ok := testFramework.RemoveAccessorEntryRanges(ctx.SourceFile, ctx.Comments.All(), &testFramework.MemberEntry{Node: key})
+							ranges, ok := testFramework.RemoveAccessorEntryRanges(ruleCtx.SourceFile, ruleCtx.Comments.All(), &testFramework.MemberEntry{Node: key})
 							if !ok {
 								return nil
 							}
@@ -78,8 +85,8 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 							if call.AsCallExpression().TypeArguments == nil {
 								continue
 							}
-							typeRange, ok := testFramework.CallTypeArgumentListRange(ctx.SourceFile, call)
-							if !ok || utils.HasCommentInSpan(ctx.Comments.All(), typeRange.Pos(), typeRange.End()) {
+							typeRange, ok := testFramework.CallTypeArgumentListRange(ruleCtx.SourceFile, call)
+							if !ok || utils.HasCommentInSpan(ruleCtx.Comments.All(), typeRange.Pos(), typeRange.End()) {
 								return nil
 							}
 							fixes = append(fixes, rule.RuleFixRemoveRange(typeRange))

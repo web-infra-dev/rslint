@@ -15,6 +15,8 @@ func identifierMessage(name string) rule.RuleMessage {
 	return rule.RuleMessage{Id: "error/identifier", Description: "Do not use \"" + name + "\".", Data: map[string]string{"name": name}}
 }
 
+var commonJSIdentifiers = []string{"exports", "require", "module", "__filename", "__dirname"}
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/rules/prefer-module.js
 var PreferModuleRule = rule.Rule{
 	Name:   "unicorn/prefer-module",
@@ -24,9 +26,17 @@ var PreferModuleRule = rule.Rule{
 		if strings.HasSuffix(filename, ".cjs") {
 			return nil
 		}
+		hasUseStrict := strings.Contains(ctx.SourceFile.Text(), "use strict")
+		hasReturn := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return")
+		hasCommonJS := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, commonJSIdentifiers...)
+		if !hasUseStrict && !hasReturn && !hasCommonJS {
+			return nil
+		}
+		ruleCtx := ctx
 		isMJS := strings.HasSuffix(filename, ".mjs")
-		return rule.RuleListeners{
-			ast.KindExpressionStatement: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasUseStrict {
+			listeners[ast.KindExpressionStatement] = func(node *ast.Node) {
 				// Espree does not mark static-block strings as directives, while
 				// typescript-eslint does. The shared helper also covers namespaces.
 				isDirective := utils.IsDirectivePrologueStatement(node)
@@ -37,23 +47,23 @@ var PreferModuleRule = rule.Rule{
 					return
 				}
 				// ESTree's directive value is the raw text between the quotes.
-				text := utils.TrimmedNodeText(ctx.SourceFile, node.Expression())
+				text := utils.TrimmedNodeText(ruleCtx.SourceFile, node.Expression())
 				if text != "\"use strict\"" && text != "'use strict'" {
 					return
 				}
 				message := rule.RuleMessage{Id: "error/use-strict-directive", Description: "Do not use \"use strict\" directive."}
 				fix := func() []rule.RuleFix {
-					if commentsInside(ctx, node) {
+					if commentsInside(ruleCtx, node) {
 						return nil
 					}
 					return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(
-						utils.TrimNodeTextRange(ctx.SourceFile, node).Pos(), spacesEnd(ctx.SourceFile, node.End()),
+						utils.TrimNodeTextRange(ruleCtx.SourceFile, node).Pos(), spacesEnd(ruleCtx.SourceFile, node.End()),
 					))}
 				}
 				if isMJS {
-					ctx.ReportNodeWithDeferredFixes(node, message, fix)
+					ruleCtx.ReportNodeWithDeferredFixes(node, message, fix)
 				} else {
-					ctx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
+					ruleCtx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
 						fixes := fix()
 						if len(fixes) == 0 {
 							return nil
@@ -61,16 +71,20 @@ var PreferModuleRule = rule.Rule{
 						return []rule.RuleSuggestion{{Message: rule.RuleMessage{Id: "suggestion/use-strict-directive", Description: "Remove \"use strict\" directive."}, FixesArr: fixes}}
 					})
 				}
-			},
-			ast.KindReturnStatement: func(node *ast.Node) {
+			}
+		}
+		if hasReturn {
+			listeners[ast.KindReturnStatement] = func(node *ast.Node) {
 				if ast.GetContainingFunction(node) == nil {
-					token, ok := utils.TokenAtOrAfter(ctx.SourceFile, node.Pos())
+					token, ok := utils.TokenAtOrAfter(ruleCtx.SourceFile, node.Pos())
 					if ok {
-						ctx.ReportRange(token.Range(), rule.RuleMessage{Id: "error/global-return", Description: "\"return\" should be used inside a function."})
+						ruleCtx.ReportRange(token.Range(), rule.RuleMessage{Id: "error/global-return", Description: "\"return\" should be used inside a function."})
 					}
 				}
-			},
-			ast.KindIdentifier: func(node *ast.Node) {
+			}
+		}
+		if hasCommonJS {
+			listeners[ast.KindIdentifier] = func(node *ast.Node) {
 				name := node.Text()
 				switch name {
 				case "exports", "require", "module", "__filename", "__dirname":
@@ -80,26 +94,27 @@ var PreferModuleRule = rule.Rule{
 				// JSX names are JSXIdentifier nodes in ESTree, including both
 				// parts of a namespace such as <module:exports />.
 				if utils.IsInJsxTagName(node) || ast.IsJsxNamespacedName(node.Parent) ||
-					!ctx.Globals.Access(name).IsDeclared() || !ctx.Refs.IsGlobalReference(node) {
+					!ruleCtx.Globals.Access(name).IsDeclared() || !ruleCtx.Refs.IsGlobalReference(node) {
 					return
 				}
-				ctx.ReportNodeWithDeferredSuggestions(node, identifierMessage(name), func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, identifierMessage(name), func() []rule.RuleSuggestion {
 					switch name {
 					case "__filename", "__dirname":
-						return pathSuggestions(ctx, node)
+						return pathSuggestions(ruleCtx, node)
 					case "require":
-						if fixes := importFixes(ctx, node); len(fixes) > 0 {
+						if fixes := importFixes(ruleCtx, node); len(fixes) > 0 {
 							return []rule.RuleSuggestion{{Message: rule.RuleMessage{Id: "suggestion/import", Description: "Switch to `import`."}, FixesArr: fixes}}
 						}
 					case "exports", "module":
-						if fixes := exportFixes(ctx, node); len(fixes) > 0 {
+						if fixes := exportFixes(ruleCtx, node); len(fixes) > 0 {
 							return []rule.RuleSuggestion{{Message: rule.RuleMessage{Id: "suggestion/export", Description: "Switch to `export`."}, FixesArr: fixes}}
 						}
 					}
 					return nil
 				})
-			},
+			}
 		}
+		return listeners
 	},
 }
 

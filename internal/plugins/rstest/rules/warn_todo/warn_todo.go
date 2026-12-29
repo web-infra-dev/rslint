@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func buildWarnTodoMessage() rule.RuleMessage {
@@ -17,7 +18,12 @@ var WarnTodoRule = rule.Rule{
 	Name:   "rstest/warn-todo",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestBlock(ctx) ||
+			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "todo") {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseFnCall(node)
@@ -32,7 +38,7 @@ var WarnTodoRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(todoReportNode(node, parsed), buildWarnTodoMessage())
+				ruleCtx.ReportNode(todoReportNode(node, parsed), buildWarnTodoMessage())
 			},
 		}
 	},

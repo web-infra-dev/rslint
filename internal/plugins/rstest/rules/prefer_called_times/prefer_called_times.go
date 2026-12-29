@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -30,7 +31,12 @@ var PreferCalledTimesRule = rule.Rule{
 	Name:   "rstest/prefer-called-times",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, calledOnceMatcher) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				matcher, matcherCall, ok := calledOnceMatcherEntry(analysis.ParseExpectCall(node))
@@ -38,9 +44,9 @@ var PreferCalledTimesRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(matcher.Node, preferCalledTimesMessage, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(matcher.Node, preferCalledTimesMessage, func() []rule.RuleFix {
 					nameRange, nameText, ok := testFramework.AccessorReplacement(
-						ctx.SourceFile,
+						ruleCtx.SourceFile,
 						matcher.Node,
 						calledTimesMatcher,
 					)
@@ -48,7 +54,7 @@ var PreferCalledTimesRule = rule.Rule{
 						return nil
 					}
 
-					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ctx.SourceFile, matcherCall)
+					argumentsRange, ok := rstestUtils.MatcherArgumentListRange(ruleCtx.SourceFile, matcherCall)
 					if !ok {
 						return nil
 					}

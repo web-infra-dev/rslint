@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_restricted_jest_methods.schema.json
@@ -37,11 +38,14 @@ func buildRestrictedJestMethodWithMessage(method string, message string) rule.Ru
 	}
 }
 
-type parsedOptions map[string]restrictedMethod
+type parsedOptions struct {
+	methods map[string]restrictedMethod
+	names   []string
+}
 
 func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
 	if len(options) == 0 {
-		return nil
+		return parsedOptions{}
 	}
 	return rule.CachedByOptions(ctx, options, func() parsedOptions {
 		return parseOptions(options)
@@ -50,18 +54,20 @@ func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
 
 func parseOptions(options []any) parsedOptions {
 	if len(options) == 0 {
-		return nil
+		return parsedOptions{}
 	}
 
 	raw, ok := options[0].(map[string]interface{})
 	if !ok {
-		return nil
+		return parsedOptions{}
 	}
 
-	restricted := make(parsedOptions, len(raw))
+	restricted := make(map[string]restrictedMethod, len(raw))
+	names := make([]string, 0, len(raw))
 	for method, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[method] = restrictedMethod{}
+			names = append(names, method)
 			continue
 		}
 
@@ -72,6 +78,7 @@ func parseOptions(options []any) parsedOptions {
 
 		if message == "" {
 			restricted[method] = restrictedMethod{}
+			names = append(names, method)
 			continue
 		}
 
@@ -79,9 +86,10 @@ func parseOptions(options []any) parsedOptions {
 			Message: message,
 			HasMsg:  true,
 		}
+		names = append(names, method)
 	}
 
-	return restricted
+	return parsedOptions{methods: restricted, names: names}
 }
 
 func isNestedJestFnCall(node *ast.Node) bool {
@@ -107,15 +115,19 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 	Name:   "jest/no-restricted-jest-methods",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		restrictedMethods := resolveOptions(ctx, options)
-		if len(restrictedMethods) == 0 {
+		if len(options) == 0 || !jestUtils.MayContainJestUtilities(ctx) {
 			return nil
 		}
-		return runNoRestrictedJestMethods(ctx, restrictedMethods)
+		restricted := resolveOptions(ctx, options)
+		if len(restricted.methods) == 0 ||
+			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
+			return nil
+		}
+		return runNoRestrictedJestMethods(ctx, restricted.methods)
 	},
 }
 
-func runNoRestrictedJestMethods(ctx rule.RuleContext, restrictedMethods parsedOptions) rule.RuleListeners {
+func runNoRestrictedJestMethods(ctx rule.RuleContext, restrictedMethods map[string]restrictedMethod) rule.RuleListeners {
 	analysis := jestUtils.GetJestCallAnalysis(ctx)
 
 	return rule.RuleListeners{

@@ -28,22 +28,43 @@ var iteratorMethods = []string{
 	"flatMap", "forEach", "map", "reduce", "reduceRight", "some",
 }
 
+type parsedOptions struct {
+	ignored []string
+}
+
+func resolveOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{ignored: defaultIgnoredCallees}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		object, ok := options[0].(map[string]any)
+		if !ok {
+			return parsedOptions{ignored: defaultIgnoredCallees}
+		}
+		names, ok := object["ignore"].([]any)
+		if !ok || len(names) == 0 {
+			return parsedOptions{ignored: defaultIgnoredCallees}
+		}
+		ignored := make([]string, len(defaultIgnoredCallees), len(defaultIgnoredCallees)+len(names))
+		copy(ignored, defaultIgnoredCallees)
+		for _, name := range names {
+			if name, ok := name.(string); ok {
+				ignored = append(ignored, name)
+			}
+		}
+		return parsedOptions{ignored: ignored}
+	})
+}
+
 var NoArrayCallbackReferenceRule = rule.Rule{
 	Name:   "unicorn/no-array-callback-reference",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		ignored := slices.Clone(defaultIgnoredCallees)
-		if len(options) > 0 {
-			if object, ok := options[0].(map[string]any); ok {
-				if names, ok := object["ignore"].([]any); ok {
-					for _, name := range names {
-						if name, ok := name.(string); ok {
-							ignored = append(ignored, name)
-						}
-					}
-				}
-			}
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, iteratorMethods...) {
+			return nil
 		}
+		ignored := resolveOptions(ctx, options).ignored
+		ruleCtx := ctx
 		minimum, maximum := 1, 2
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -79,12 +100,12 @@ var NoArrayCallbackReferenceRule = rule.Rule{
 					if ast.IsConditionalExpression(callback) {
 						collect(callback.AsConditionalExpression().WhenTrue)
 						collect(callback.AsConditionalExpression().WhenFalse)
-					} else if !ignoreCallback(ctx, callback, method) {
+					} else if !ignoreCallback(ruleCtx, callback, method) {
 						callbacks = append(callbacks, callback)
 					}
 				}
 				collect(node.Arguments()[0])
-				if len(callbacks) == 0 || unicornutil.IsKnownNonIndexedCollectionWithOptions(ctx, object, unicornutil.ArrayReceiverOptions{
+				if len(callbacks) == 0 || unicornutil.IsKnownNonIndexedCollectionWithOptions(ruleCtx, object, unicornutil.ArrayReceiverOptions{
 					AllowNullishInMixedUnion: true, CheckClassHeritage: true,
 					CheckClassSyntax: true, TreatMixedUnionAsNonTarget: true,
 				}) {
@@ -99,11 +120,11 @@ var NoArrayCallbackReferenceRule = rule.Rule{
 					}
 					message.Data = map[string]string{"name": name, "method": method}
 					if callback.Kind == ast.KindYieldExpression || callback.Kind == ast.KindAwaitExpression {
-						ctx.ReportNode(callback, message)
+						ruleCtx.ReportNode(callback, message)
 						continue
 					}
-					ctx.ReportNodeWithDeferredSuggestions(callback, message, func() []rule.RuleSuggestion {
-						return callbackSuggestions(ctx, callback, object, method, name)
+					ruleCtx.ReportNodeWithDeferredSuggestions(callback, message, func() []rule.RuleSuggestion {
+						return callbackSuggestions(ruleCtx, callback, object, method, name)
 					})
 				}
 			},
@@ -125,13 +146,23 @@ func ignoreCallback(ctx rule.RuleContext, node *ast.Node, method string) bool {
 		return false
 	}
 	name := node.Text()
-	if method == "map" && slices.Contains([]string{"String", "Number", "BigInt", "Boolean", "Symbol"}, name) {
-		return true
+	if method == "map" {
+		switch name {
+		case "String", "Number", "BigInt", "Boolean", "Symbol":
+			return true
+		}
 	}
-	if name == "Boolean" && slices.Contains([]string{"every", "filter", "find", "findLast", "findIndex", "findLastIndex", "some"}, method) {
-		return true
+	if name == "Boolean" {
+		switch method {
+		case "every", "filter", "find", "findLast", "findIndex", "findLastIndex", "some":
+			return true
+		}
 	}
-	return slices.Contains([]string{"every", "filter", "find", "findLast"}, method) && isTypePredicateCallback(ctx, node)
+	switch method {
+	case "every", "filter", "find", "findLast":
+		return isTypePredicateCallback(ctx, node)
+	}
+	return false
 }
 
 // Follow only const identifier aliases. A mutable binding or a factory result

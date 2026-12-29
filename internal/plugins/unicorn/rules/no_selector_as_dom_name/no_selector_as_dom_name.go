@@ -25,10 +25,16 @@ var selectorMessage = rule.RuleMessage{
 
 const runtimeWrappers = ast.OEKParentheses | ast.OEKAssertions | ast.OEKExpressionsWithTypeArguments
 
+var gateNames = []string{"classList", "getElementById", "getElementsByClassName"}
+
 var NoSelectorAsDomNameRule = rule.Rule{
 	Name:   "unicorn/no-selector-as-dom-name",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, gateNames...) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
 				Methods: methods, AllowOptionalCall: true, AllowOptionalMember: true,
@@ -49,8 +55,8 @@ var NoSelectorAsDomNameRule = rule.Rule{
 				if value == "" || (value[0] != '.' && value[0] != '#') {
 					continue
 				}
-				ctx.ReportNodeWithDeferredFixes(literal, selectorMessage, func() []rule.RuleFix {
-					return removeSelectorPrefix(ctx.SourceFile, literal, value, prefix)
+				ruleCtx.ReportNodeWithDeferredFixes(literal, selectorMessage, func() []rule.RuleFix {
+					return removeSelectorPrefix(ruleCtx.SourceFile, literal, value, prefix)
 				})
 			}
 		}}

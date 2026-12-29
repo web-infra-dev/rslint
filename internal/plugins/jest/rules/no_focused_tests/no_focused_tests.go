@@ -31,7 +31,11 @@ var NoFocusedTestsRule = rule.Rule{
 	Name:   "jest/no-focused-tests",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		if !jestUtils.MayContainJestBlock(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				jestFnCall := analysis.ParseFnCall(node)
@@ -52,21 +56,21 @@ var NoFocusedTestsRule = rule.Rule{
 						return
 					}
 
-					calleeRange := rslintUtils.TrimNodeTextRange(ctx.SourceFile, callee)
+					calleeRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, callee)
 					if jestFnCall.Head.Type == jestUtils.JEST_IMPORT_MODE && jestFnCall.Name != jestFnCall.Head.Local.Value {
 						reportNode := jestFnCall.Head.Local.Node
 						if reportNode == nil {
 							reportNode = callee
 						}
 
-						ctx.ReportNode(reportNode, buildErrorFocusedTestMessage())
+						ruleCtx.ReportNode(reportNode, buildErrorFocusedTestMessage())
 					} else {
 						reportNode := jestFnCall.Head.Local.Node
 						if reportNode == nil {
 							reportNode = callee
 						}
 
-						ctx.ReportNodeWithSuggestions(
+						ruleCtx.ReportNodeWithSuggestions(
 							reportNode,
 							buildErrorFocusedTestMessage(),
 							rule.RuleSuggestion{
@@ -83,13 +87,13 @@ var NoFocusedTestsRule = rule.Rule{
 					})
 					if idx >= 0 {
 						entry := jestFnCall.MemberEntries[idx]
-						removalFixes, ok := jestUtils.RemoveMemberAccessorFixes(ctx, &entry)
+						removalFixes, ok := jestUtils.RemoveMemberAccessorFixes(ruleCtx, &entry)
 						if !ok {
-							ctx.ReportNode(entry.Node, buildErrorFocusedTestMessage())
+							ruleCtx.ReportNode(entry.Node, buildErrorFocusedTestMessage())
 							return
 						}
 
-						ctx.ReportNodeWithSuggestions(
+						ruleCtx.ReportNodeWithSuggestions(
 							entry.Node,
 							buildErrorFocusedTestMessage(),
 							rule.RuleSuggestion{

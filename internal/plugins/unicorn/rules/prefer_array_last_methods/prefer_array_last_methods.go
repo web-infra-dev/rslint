@@ -21,14 +21,24 @@ var replacements = map[string]string{
 	"reduce":    "reduceRight",
 }
 
+var (
+	outerLastMethods = []string{"find", "findIndex", "indexOf", "reduce"}
+	reversingMethods = []string{"reverse", "toReversed"}
+)
+
 var PreferArrayLastMethodsRule = rule.Rule{
 	Name:   "unicorn/prefer-array-last-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, reversingMethods...) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, outerLastMethods...) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				outer, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Methods: []string{"find", "findIndex", "indexOf", "reduce"},
+					Methods: outerLastMethods,
 				})
 				if !ok {
 					return
@@ -37,7 +47,7 @@ var PreferArrayLastMethodsRule = rule.Rule{
 				reversingCall := utils.ESTreeRuntimeExpression(outer.Object)
 				zeroArguments := 0
 				inner, ok := unicornutil.MatchDotMethodCall(reversingCall, unicornutil.DotMethodCallOptions{
-					Methods:         []string{"reverse", "toReversed"},
+					Methods:         reversingMethods,
 					ArgumentsLength: &zeroArguments,
 				})
 				if !ok {
@@ -57,10 +67,10 @@ var PreferArrayLastMethodsRule = rule.Rule{
 					},
 				}
 
-				reportRange := utils.TrimNodeTextRange(ctx.SourceFile, outer.Property)
-				callRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-				ctx.ReportRangeWithDeferredSuggestions(reportRange, message, func() []rule.RuleSuggestion {
-					if utils.HasCommentInSpan(ctx.Comments.All(), callRange.Pos(), callRange.End()) {
+				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, outer.Property)
+				callRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
+				ruleCtx.ReportRangeWithDeferredSuggestions(reportRange, message, func() []rule.RuleSuggestion {
+					if utils.HasCommentInSpan(ruleCtx.Comments.All(), callRange.Pos(), callRange.End()) {
 						return nil
 					}
 					fixes := []rule.RuleFix{

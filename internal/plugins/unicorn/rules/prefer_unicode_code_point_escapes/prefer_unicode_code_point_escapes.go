@@ -28,6 +28,10 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 	Name:   "unicorn/prefer-unicode-code-point-escapes",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if strings.IndexByte(ctx.SourceFile.Text(), '\\') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
 		checkString := func(node *ast.Node) {
 			isTemplate := ast.IsTemplateLiteralKind(node.Kind)
 			if isTemplate {
@@ -44,20 +48,20 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 				raw = node.RawText()
 			case ast.KindNoSubstitutionTemplateLiteral:
 				// Unlike template heads and spans, these nodes do not store RawText.
-				raw = utils.TrimmedNodeText(ctx.SourceFile, node)
+				raw = utils.TrimmedNodeText(ruleCtx.SourceFile, node)
 				raw = raw[1 : len(raw)-1]
 			default:
-				raw = utils.TrimmedNodeText(ctx.SourceFile, node)
+				raw = utils.TrimmedNodeText(ruleCtx.SourceFile, node)
 			}
 			if !strings.ContainsRune(raw, '\\') || !scanEscapes(raw, false, false, nil) {
 				return
 			}
-			ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+			ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 				fixed := replaceEscapes(raw, false, false)
 				if isTemplate {
 					// Espree normalizes TemplateElement.value.raw line endings;
 					// typescript-eslint preserves them in TypeScript sources.
-					if ast.IsSourceFileJS(ctx.SourceFile) {
+					if ast.IsSourceFileJS(ruleCtx.SourceFile) {
 						fixed = strings.ReplaceAll(strings.ReplaceAll(fixed, "\r\n", "\n"), "\r", "\n")
 					}
 					end := node.End() - 1
@@ -67,7 +71,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 					contentRange := core.NewTextRange(end-len(raw), end)
 					return []rule.RuleFix{rule.RuleFixReplaceRange(contentRange, fixed)}
 				}
-				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, fixed)}
+				return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, fixed)}
 			})
 		}
 		return rule.RuleListeners{
@@ -77,7 +81,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 			ast.KindTemplateMiddle:                checkString,
 			ast.KindTemplateTail:                  checkString,
 			ast.KindRegularExpressionLiteral: func(node *ast.Node) {
-				raw := utils.TrimmedNodeText(ctx.SourceFile, node)
+				raw := utils.TrimmedNodeText(ruleCtx.SourceFile, node)
 				if !strings.ContainsRune(raw, '\\') {
 					return
 				}
@@ -88,16 +92,16 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 					return
 				}
 				if unicodeFlags.UV() {
-					ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 						fixed := replaceEscapes(pattern, true, unicodeFlags.UnicodeSets)
 						if !regexputil.IsValidRegexPattern(fixed, unicodeFlags) {
 							return nil
 						}
-						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "/"+fixed+"/"+flags)}
+						return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, "/"+fixed+"/"+flags)}
 					})
 					return
 				}
-				ctx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
 					fixed := replaceEscapes(pattern, true, false)
 					if !regexputil.IsValidRegexPattern(fixed, regexputil.RegexFlags{Unicode: true}) {
 						return nil
@@ -105,7 +109,7 @@ var PreferUnicodeCodePointEscapesRule = rule.Rule{
 					return []rule.RuleSuggestion{{
 						Message: suggestionMessage,
 						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplace(ctx.SourceFile, node, "/"+fixed+"/"+flags+"u"),
+							rule.RuleFixReplace(ruleCtx.SourceFile, node, "/"+fixed+"/"+flags+"u"),
 						},
 					}}
 				})

@@ -53,6 +53,12 @@ var NoAwaitInPromiseMethodsRule = rule.Rule{
 	Name:   "unicorn/no-await-in-promise-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, promiseMethods...) {
+			return nil
+		}
+		ruleCtx := ctx
 		oneArgument := 1
 
 		return rule.RuleListeners{
@@ -84,11 +90,11 @@ var NoAwaitInPromiseMethodsRule = rule.Rule{
 						continue
 					}
 
-					ctx.ReportNodeWithDeferredSuggestions(
+					ruleCtx.ReportNodeWithDeferredSuggestions(
 						element,
 						errorMessage(method),
 						func() []rule.RuleSuggestion {
-							return removeAwaitSuggestion(ctx.SourceFile, element)
+							return removeAwaitSuggestion(ruleCtx.SourceFile, element)
 						},
 					)
 				}

@@ -19,11 +19,14 @@ type restriction struct {
 	HasMessage bool
 }
 
-type parsedOptions map[string]restriction
+type parsedOptions struct {
+	methods map[string]restriction
+	names   []string
+}
 
 func resolveOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
 	if len(rawOptions) == 0 {
-		return nil
+		return parsedOptions{}
 	}
 	return rule.CachedByOptions(ctx, rawOptions, func() parsedOptions {
 		return parseOptions(rawOptions)
@@ -32,17 +35,19 @@ func resolveOptions(ctx rule.RuleContext, rawOptions []any) parsedOptions {
 
 func parseOptions(rawOptions []any) parsedOptions {
 	if len(rawOptions) == 0 {
-		return nil
+		return parsedOptions{}
 	}
 	raw, ok := rawOptions[0].(map[string]any)
 	if !ok {
-		return nil
+		return parsedOptions{}
 	}
 
-	restricted := make(parsedOptions, len(raw))
+	restricted := make(map[string]restriction, len(raw))
+	names := make([]string, 0, len(raw))
 	for member, rawMessage := range raw {
 		if rawMessage == nil {
 			restricted[member] = restriction{}
+			names = append(names, member)
 			continue
 		}
 		message, ok := rawMessage.(string)
@@ -51,11 +56,13 @@ func parseOptions(rawOptions []any) parsedOptions {
 		}
 		if message == "" {
 			restricted[member] = restriction{}
+			names = append(names, member)
 			continue
 		}
 		restricted[member] = restriction{Message: message, HasMessage: true}
+		names = append(names, member)
 	}
-	return restricted
+	return parsedOptions{methods: restricted, names: names}
 }
 
 func restrictedMethodMessage(member string) rule.RuleMessage {
@@ -81,15 +88,19 @@ var NoRestrictedRstestMethodsRule = rule.Rule{
 	Name:   "rstest/no-restricted-rstest-methods",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		restricted := resolveOptions(ctx, options)
-		if len(restricted) == 0 {
+		if len(options) == 0 || !rstestUtils.MayContainRstestUtilities(ctx) {
 			return nil
 		}
-		return runNoRestrictedRstestMethods(ctx, restricted)
+		restricted := resolveOptions(ctx, options)
+		if len(restricted.methods) == 0 ||
+			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restricted.names...) {
+			return nil
+		}
+		return runNoRestrictedRstestMethods(ctx, restricted.methods)
 	},
 }
 
-func runNoRestrictedRstestMethods(ctx rule.RuleContext, restricted parsedOptions) rule.RuleListeners {
+func runNoRestrictedRstestMethods(ctx rule.RuleContext, restricted map[string]restriction) rule.RuleListeners {
 	report := func(memberNode *ast.Node, member string) {
 		entry := restricted[member]
 		if entry.HasMessage {

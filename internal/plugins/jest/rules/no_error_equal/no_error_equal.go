@@ -5,15 +5,23 @@ import (
 	jestUtils "github.com/web-infra-dev/rslint/internal/plugins/jest/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	rslintUtils "github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/typeutil"
 )
+
+var errorEqualMatchers = []string{"toEqual", "toStrictEqual"}
 
 var NoErrorEqualRule = rule.Rule{
 	Name:             "jest/no-error-equal",
 	RequiresTypeInfo: true,
 	Schema:           rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		if !jestUtils.MayContainJestExpect(ctx) ||
+			!rslintUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, errorEqualMatchers...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseExpectCall(node)
@@ -40,11 +48,11 @@ var NoErrorEqualRule = rule.Rule{
 				}
 
 				argument := arguments.Nodes[0]
-				if !typeutil.IsBuiltinSymbolLike(program.FromContext(&ctx), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(argument), "Error") {
+				if !typeutil.IsBuiltinSymbolLike(program.FromContext(&ruleCtx), ruleCtx.TypeChecker, ruleCtx.TypeChecker.GetTypeAtLocation(argument), "Error") {
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "equalError",
 					Description: "Avoid using equality matchers to check errors",
 				})

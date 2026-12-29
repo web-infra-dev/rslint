@@ -15,6 +15,10 @@ var NoUnnecessaryAwaitRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-await",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+			return nil
+		}
+		ruleCtx := ctx
 		// The parser rejects bare top-level `await !value` in JS before this
 		// listener runs; see the documented limitation and skipped upstream case.
 		return rule.RuleListeners{
@@ -23,19 +27,19 @@ var NoUnnecessaryAwaitRule = rule.Rule{
 				if !notPromise(utils.SkipAssertionsAndParens(value)) {
 					return
 				}
-				start := scanner.GetTokenPosOfNode(node, ctx.SourceFile, false)
+				start := scanner.GetTokenPosOfNode(node, ruleCtx.SourceFile, false)
 				awaitRange := core.NewTextRange(start, start+len("await"))
 				message := rule.RuleMessage{
 					Id:          "no-unnecessary-await",
 					Description: "Do not `await` non-promise value.",
 				}
-				ctx.ReportRangeWithDeferredFixes(awaitRange, message, func() []rule.RuleFix {
+				ruleCtx.ReportRangeWithDeferredFixes(awaitRange, message, func() []rule.RuleFix {
 					// Removing await before a function/class can turn it into a
 					// declaration. Keep upstream's conservative exclusion.
 					if value.Kind == ast.KindFunctionExpression || value.Kind == ast.KindClassExpression || !isLastEvaluated(node) {
 						return nil
 					}
-					return removeAwait(ctx.SourceFile, node, value, awaitRange)
+					return removeAwait(ruleCtx.SourceFile, node, value, awaitRange)
 				})
 			},
 		}

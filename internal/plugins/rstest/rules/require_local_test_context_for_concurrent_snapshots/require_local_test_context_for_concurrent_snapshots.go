@@ -6,7 +6,17 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	rstestUtils "github.com/web-infra-dev/rslint/internal/plugins/rstest/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
+
+var snapshotMatcherNames = []string{
+	"matchSnapshot",
+	"toMatchSnapshot",
+	"toMatchInlineSnapshot",
+	"toThrowErrorMatchingSnapshot",
+	"toThrowErrorMatchingInlineSnapshot",
+	"toMatchFileSnapshot",
+}
 
 func isSnapshotMatcher(matcher rstestUtils.ParsedRstestExpectMatcher) bool {
 	return rstestUtils.RSTEST_SNAPSHOT_MATCHERS[matcher.Name]
@@ -28,10 +38,15 @@ var RequireLocalTestContextForConcurrentSnapshotsRule = rule.Rule{
 	RequiresTypeInfo: true,
 	Schema:           rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		if !rstestUtils.MayContainRstestExpect(ctx) ||
+			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, snapshotMatcherNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		// The ownership index behind this context is built on the first query,
 		// so obtaining it here costs nothing on files without snapshots.
-		concurrentContext := rstestUtils.GetRstestConcurrentContext(ctx, analysis)
+		concurrentContext := rstestUtils.GetRstestConcurrentContext(ruleCtx, analysis)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				// Chai permits several assertions in one chain, so every matcher
@@ -46,7 +61,7 @@ var RequireLocalTestContextForConcurrentSnapshotsRule = rule.Rule{
 					!concurrentContext.IsInConcurrentTest(node) {
 					return
 				}
-				ctx.ReportNode(parsed.Expression, requireLocalTestContextMessage())
+				ruleCtx.ReportNode(parsed.Expression, requireLocalTestContextMessage())
 			},
 		}
 	},

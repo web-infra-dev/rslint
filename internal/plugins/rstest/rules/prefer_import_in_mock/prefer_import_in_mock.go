@@ -39,12 +39,25 @@ func buildPreferImportMessage(path string) rule.RuleMessage {
 	}
 }
 
+var mockMethodNames = []string{"mock", "doMock"}
+
 type options struct {
 	Fixable bool
 }
 
+var defaultOptions = options{Fixable: true}
+
+func resolveOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
+}
+
 func parseOptions(rawOptions []any) options {
-	opts := options{Fixable: true}
+	opts := defaultOptions
 	if len(rawOptions) == 0 {
 		return opts
 	}
@@ -60,8 +73,13 @@ func parseOptions(rawOptions []any) options {
 var PreferImportInMockRule = rule.Rule{
 	Name:   "rstest/prefer-import-in-mock",
 	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !rstestUtils.MayContainRstestUtilities(ctx) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, mockMethodNames...) {
+			return nil
+		}
+		opts := resolveOptions(ctx, rawOptions)
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -73,22 +91,22 @@ var PreferImportInMockRule = rule.Rule{
 				// The path is reused as written rather than re-emitted from
 				// the parsed string value, so an escape sequence, a quote
 				// inside the path, and the project's quote style all survive.
-				pathText := utils.TrimmedNodeText(ctx.SourceFile, path)
+				pathText := utils.TrimmedNodeText(ruleCtx.SourceFile, path)
 				message := buildPreferImportMessage(pathText)
 				if !opts.Fixable {
-					ctx.ReportNode(argument, message)
+					ruleCtx.ReportNode(argument, message)
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(argument, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(argument, message, func() []rule.RuleFix {
 					// The whole argument is replaced, so a `('./dep')` loses
 					// its parentheses and a `'./dep' as string` loses an
 					// assertion that no longer describes a promise. A comment
 					// written in the space that goes would be deleted with it,
 					// so the diagnostic then stands without a fix.
-					argumentRange := utils.TrimNodeTextRange(ctx.SourceFile, argument)
-					pathRange := utils.TrimNodeTextRange(ctx.SourceFile, path)
-					if commentBetween(ctx, argumentRange, pathRange) {
+					argumentRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, argument)
+					pathRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, path)
+					if commentBetween(ruleCtx, argumentRange, pathRange) {
 						return nil
 					}
 					return []rule.RuleFix{
