@@ -103,11 +103,101 @@ describe('RuleFixer: guards against synthetic node without range', () => {
 
   test('SHARED_FIXER is frozen and reused across makeFixer() calls', () => {
     expect(Object.isFrozen(SHARED_FIXER)).toBe(true);
+    expect(Object.isFrozen(Object.getPrototypeOf(SHARED_FIXER))).toBe(true);
     expect(makeFixer()).toBe(SHARED_FIXER);
     expect(makeFixer()).toBe(makeFixer());
     expect(() => {
       (SHARED_FIXER as unknown as Record<string, unknown>).replaceText = null;
     }).toThrow(TypeError);
+    expect(() => {
+      (
+        Object.getPrototypeOf(SHARED_FIXER) as Record<string, unknown>
+      ).replaceText = null;
+    }).toThrow(TypeError);
+  });
+
+  test('Proxy wrapping SHARED_FIXER can override inherited methods in suggestions (ECMA-262 [[Get]] invariant)', () => {
+    const text = 'if (!a) { a = b; }';
+    const srcBytes = Buffer.from(text, 'utf8');
+    const rule = {
+      meta: { hasSuggestions: true },
+      create(ctx: {
+        report: (d: {
+          node: unknown;
+          message: string;
+          suggest: Array<{
+            desc: string;
+            fix: (f: ReturnType<typeof makeFixer>) => unknown;
+          }>;
+        }) => void;
+      }) {
+        return {
+          Program(node: unknown) {
+            const baseFix = (f: ReturnType<typeof makeFixer>) =>
+              f.insertTextBefore(node as never, ' ||= ');
+            ctx.report({
+              node,
+              message: 'use logical assignment',
+              suggest: [
+                {
+                  desc: 'Use ||= operator',
+                  fix: (f) => baseFix(f),
+                },
+                {
+                  desc: 'Use ??= operator',
+                  fix: (f) => {
+                    // Mirrors eslint-plugin-unicorn's logical-assignment-operators:
+                    // wraps fixer in a Proxy intercepting insertTextBefore.
+                    const proxied = new Proxy(f, {
+                      get(target, prop, receiver) {
+                        if (prop === 'insertTextBefore') {
+                          return (targetNode: never, inserted: string) =>
+                            target.insertTextBefore(
+                              targetNode,
+                              inserted.replace('||=', '??='),
+                            );
+                        }
+                        return Reflect.get(target, prop, receiver);
+                      },
+                    });
+                    return baseFix(proxied);
+                  },
+                },
+              ],
+            });
+          },
+        };
+      },
+    };
+
+    const res = lintFile(
+      {
+        filePath: 'logical-assignment.js',
+        frame: makeMinimalProgramFrame(srcBytes, text.length),
+        rules: { 'unicorn/logical-assignment-operators': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'eager',
+      },
+      {
+        plugins: [],
+        rules: new Map([['unicorn/logical-assignment-operators', rule]]),
+      },
+    );
+
+    expect(res.parseError).toBeUndefined();
+    expect(res.ruleErrors).toBeUndefined();
+    expect(res.diagnostics).toHaveLength(1);
+    expect(res.suggestionsCount).toBe(2);
+    expect(res.diagnostics[0].suggestions).toEqual([
+      {
+        desc: 'Use ||= operator',
+        fixes: [{ range: [0, 0], text: ' ||= ' }],
+      },
+      {
+        desc: 'Use ??= operator',
+        fixes: [{ range: [0, 0], text: ' ??= ' }],
+      },
+    ]);
   });
 
   test('createRuleContext lazily allocates diagnostics and clears cleanly on drain', () => {

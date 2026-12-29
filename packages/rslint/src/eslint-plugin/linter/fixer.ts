@@ -80,11 +80,14 @@ function assertNodeRange(node: HasRange | undefined, method: string): void {
 }
 
 /**
- * Shared frozen stateless fixer instance. All eight methods are pure and
- * independent of `this`, eliminating per-file × per-rule object and closure
- * allocations while preventing misbehaving plugins from mutating the fixer.
+ * Frozen prototype carrying the eight stateless fixer methods. Keeping the
+ * methods on a frozen prototype rather than as non-writable, non-configurable
+ * own properties on `SHARED_FIXER` matches upstream ESLint's class-based
+ * `RuleFixer` layout and preserves ECMA-262 `[[Get]]` Proxy invariants when
+ * plugins wrap `fixer` in a `Proxy` that intercepts methods (e.g.
+ * `eslint-plugin-unicorn`'s `logical-assignment-operators`).
  */
-export const SHARED_FIXER: Readonly<RuleFixer> = Object.freeze({
+const FIXER_PROTOTYPE: Readonly<RuleFixer> = Object.freeze({
   replaceText(node: HasRange, text: string): Fix {
     assertNodeRange(node, 'replaceText');
     return { range: copyRange(node.range), text };
@@ -122,6 +125,15 @@ export const SHARED_FIXER: Readonly<RuleFixer> = Object.freeze({
     return { range: copyRange(range), text: '' };
   },
 });
+
+/**
+ * Shared frozen stateless fixer instance. All eight methods are pure and
+ * independent of `this`, eliminating per-file × per-rule object and closure
+ * allocations while preventing misbehaving plugins from mutating the fixer.
+ */
+export const SHARED_FIXER: Readonly<RuleFixer> = Object.freeze(
+  Object.create(FIXER_PROTOTYPE) as RuleFixer,
+);
 
 export function makeFixer(): RuleFixer {
   return SHARED_FIXER;
