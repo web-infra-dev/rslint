@@ -73,16 +73,106 @@ func (s *Session) directRecords(ctx context.Context, c *checker.Checker, op Oper
 	return records, err
 }
 
+type directRecordCollector struct {
+	s           *Session
+	ctx         context.Context
+	c           *checker.Checker
+	slotBit     uint64
+	records     []Record
+	pending     []recordCacheKey
+	seenInline  [4]recordCacheKey
+	seenLen     int
+	seen        map[recordCacheKey]bool
+}
+
+func (col *directRecordCollector) add(kind Operation, id uint32) error {
+	if id == 0 {
+		return nil
+	}
+	tag := recordTag(kind)
+	if tag == 0 {
+		return nil
+	}
+	cacheKey := recordCacheKey{tag: tag, id: id}
+	if col.seen != nil {
+		if col.seen[cacheKey] {
+			return nil
+		}
+		col.seen[cacheKey] = true
+	} else {
+		for i := range col.seenLen {
+			if col.seenInline[i] == cacheKey {
+				return nil
+			}
+		}
+		if col.seenLen < len(col.seenInline) {
+			col.seenInline[col.seenLen] = cacheKey
+			col.seenLen++
+		} else {
+			col.seen = make(map[recordCacheKey]bool, 8)
+			for _, k := range col.seenInline {
+				col.seen[k] = true
+			}
+			col.seen[cacheKey] = true
+		}
+	}
+	if cached, ok := col.s.getCachedRecord(tag, id); ok {
+		if !col.s.isSentToSlot(cacheKey, col.slotBit) {
+			col.records = append(col.records, Record{Op: kind, ID: id, packet: cached.packet, cacheable: true})
+			if col.slotBit != 0 {
+				col.pending = append(col.pending, cacheKey)
+			}
+		}
+		for _, symID := range cached.subSymbols {
+			if err := col.add("symbolRecord", symID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var request Request
+	switch kind {
+	case "typeRecord":
+		request = &TypeRequest{Op: kind, ID: id}
+	case "symbolRecord":
+		request = &SymbolRequest{Op: kind, ID: id}
+	case "signatureRecord":
+		request = &SignatureRequest{Op: kind, ID: id}
+	}
+	fact, err := col.s.execute(col.ctx, col.c, request, nil)
+	if err != nil {
+		return err
+	}
+	cacheable := col.s.isCacheableRecord(tag, id)
+	col.records = append(col.records, Record{
+		Op:        kind,
+		ID:        id,
+		Fact:      fact,
+		cacheable: cacheable,
+	})
+	if col.slotBit != 0 && cacheable {
+		col.pending = append(col.pending, cacheKey)
+	}
+	for _, symID := range recordSubSymbols(fact) {
+		if err := col.add("symbolRecord", symID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Session) directRecordsForSlot(ctx context.Context, c *checker.Checker, op Operation, result Result, slotBit uint64) ([]Record, []recordCacheKey, error) {
 	kind := directRecordKind(op)
 	if kind == "" {
 		return nil, nil, nil
 	}
+	var singleID [1]uint32
 	var ids []uint32
 	switch value := result.(type) {
 	case Handle:
 		if value != 0 {
-			ids = []uint32{uint32(value)}
+			singleID[0] = uint32(value)
+			ids = singleID[:]
 		}
 	case Handles:
 		ids = value
@@ -105,80 +195,25 @@ func (s *Session) directRecordsForSlot(ctx context.Context, c *checker.Checker, 
 		}
 	case *TypePredicateFact:
 		if value != nil && value.Type != 0 {
-			ids = []uint32{value.Type}
+			singleID[0] = value.Type
+			ids = singleID[:]
 		}
 	}
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	var records []Record
-	var pending []recordCacheKey
-	seen := make(map[[2]uint32]bool)
-	var add func(Operation, uint32) error
-	add = func(kind Operation, id uint32) error {
-		if id == 0 {
-			return nil
-		}
-		tag := recordTag(kind)
-		if tag == 0 {
-			return nil
-		}
-		key := [2]uint32{uint32(tag), id}
-		if seen[key] {
-			return nil
-		}
-		seen[key] = true
-		cacheKey := recordCacheKey{tag: tag, id: id}
-		if cached, ok := s.getCachedRecord(tag, id); ok {
-			if !s.isSentToSlot(cacheKey, slotBit) {
-				records = append(records, Record{Op: kind, ID: id, packet: cached.packet, cacheable: true})
-				if slotBit != 0 {
-					pending = append(pending, cacheKey)
-				}
-			}
-			for _, symID := range cached.subSymbols {
-				if err := add("symbolRecord", symID); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		var request Request
-		switch kind {
-		case "typeRecord":
-			request = &TypeRequest{Op: kind, ID: id}
-		case "symbolRecord":
-			request = &SymbolRequest{Op: kind, ID: id}
-		case "signatureRecord":
-			request = &SignatureRequest{Op: kind, ID: id}
-		}
-		fact, err := s.execute(ctx, c, request, nil)
-		if err != nil {
-			return err
-		}
-		cacheable := s.isCacheableRecord(tag, id)
-		records = append(records, Record{
-			Op:        kind,
-			ID:        id,
-			Fact:      fact,
-			cacheable: cacheable,
-		})
-		if slotBit != 0 && cacheable {
-			pending = append(pending, cacheKey)
-		}
-		for _, symID := range recordSubSymbols(fact) {
-			if err := add("symbolRecord", symID); err != nil {
-				return err
-			}
-		}
-		return nil
+	col := directRecordCollector{
+		s:       s,
+		ctx:     ctx,
+		c:       c,
+		slotBit: slotBit,
 	}
 	for _, id := range ids {
-		if err := add(kind, id); err != nil {
+		if err := col.add(kind, id); err != nil {
 			return nil, nil, err
 		}
 	}
-	return records, pending, nil
+	return col.records, col.pending, nil
 }
 
 func (s *Session) execute(ctx context.Context, c *checker.Checker, request Request, native *ast.Node) (Result, error) {

@@ -247,8 +247,10 @@ impl MemoryArena {
             return Err(invalid());
         }
         let length = logical_length(&batches)?;
-        let mut seen = HashSet::new();
-        seen.try_reserve(batches.len()).map_err(|_| invalid())?;
+        // Fast path: Go's memory pool uses <= 64 slots, so a u64 bitmask avoids
+        // per-registration HashSet allocation; fall back lazily for slot >= 64.
+        let mut seen_mask: u64 = 0;
+        let mut seen_overflow: Option<HashSet<u32>> = None;
         let mut regions = Vec::new();
         regions
             .try_reserve_exact(batches.len())
@@ -258,11 +260,26 @@ impl MemoryArena {
             if batch.slot as usize >= layout.slot_count
                 || batch.length as usize > layout.slot_size
                 || batch.generation == 0
-                || !seen.insert(batch.slot)
-                || self
-                    .slots
-                    .get(&batch.slot)
-                    .is_some_and(|entry| entry.lease != 0 || batch.generation <= entry.generation)
+            {
+                return Err(invalid());
+            }
+            if batch.slot < 64 {
+                let bit = 1u64 << batch.slot;
+                if seen_mask & bit != 0 {
+                    return Err(invalid());
+                }
+                seen_mask |= bit;
+            } else {
+                let seen = seen_overflow.get_or_insert_with(HashSet::new);
+                seen.try_reserve(1).map_err(|_| invalid())?;
+                if !seen.insert(batch.slot) {
+                    return Err(invalid());
+                }
+            }
+            if self
+                .slots
+                .get(&batch.slot)
+                .is_some_and(|entry| entry.lease != 0 || batch.generation <= entry.generation)
             {
                 return Err(invalid());
             }
@@ -890,5 +907,42 @@ mod tests {
         }
         assert!(arena.release(pinned_lease));
         assert!(!readers().read().unwrap().contains_key(&pinned_lease));
+    }
+
+    #[test]
+    fn duplicate_slot_detection_covers_bitmask_and_overflow_slots() {
+        let config = MemoryConfiguration {
+            slot_count: 128,
+            slot_size: 16,
+            header_size: 128 * 16,
+            publication_stride: 16,
+            ..test_configuration()
+        };
+        let mut arena = MemoryArena::new().unwrap();
+        arena.configure(config).unwrap();
+
+        // Duplicate within u64 bitmask (slot 0 and slot 63).
+        assert!(arena
+            .register(vec![batch(0, 1, 0), batch(63, 1, 0), batch(63, 1, 0)])
+            .is_err());
+        assert!(arena.slots.is_empty());
+
+        // Duplicate in overflow HashSet path (slot >= 64).
+        assert!(arena
+            .register(vec![batch(63, 1, 0), batch(64, 1, 0), batch(64, 1, 0)])
+            .is_err());
+        assert!(arena.slots.is_empty());
+
+        // Valid mixed registration across bitmask boundary (0, 63, 64, 127).
+        let lease = arena
+            .register(vec![
+                batch(0, 1, 0),
+                batch(63, 1, 0),
+                batch(64, 1, 0),
+                batch(127, 1, 0),
+            ])
+            .unwrap();
+        assert_eq!(arena.slots.len(), 4);
+        assert!(arena.release(lease));
     }
 }

@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"unicode/utf8"
+	"unsafe"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
@@ -62,6 +66,7 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	var (
 		sourceCursor     lintReportSourceCursor
 		sourceCursorUsed *lintReportSourceCursor
+		posCursor        lintReportPositionCursor
 	)
 	if input.IncludeSource {
 		sourceCursorUsed = &sourceCursor
@@ -69,7 +74,7 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	counts := output.Counts{}
 	for index := range input.Diagnostics {
 		diagnostic := &input.Diagnostics[index]
-		projected, err := projectLintReportDiagnostic(diagnostic, sourceCursorUsed)
+		projected, err := projectLintReportDiagnostic(diagnostic, sourceCursorUsed, &posCursor)
 		if err != nil {
 			return output.Report{}, err
 		}
@@ -137,9 +142,87 @@ func (c *lintReportSourceCursor) resolve(
 	return projectedSource, nil
 }
 
+// lintReportPositionCursor caches the active file's line starts and a
+// monotonic per-line byte->UTF-16 column cursor across diagnostics in the same
+// file, eliminating redundant dual GetECMALineAndUTF16CharacterOfPosition scans
+// and quadratic rescanning on long/minified lines.
+type lintReportPositionCursor struct {
+	hasFile      bool
+	text         string
+	lineMap      []core.TextPos
+	lastLine     int
+	lineBytePos  int
+	lineUTF16Col int
+}
+
+func (c *lintReportPositionCursor) bind(sourceFile ast.SourceFileLike, text string) {
+	if c.hasFile && len(text) == len(c.text) && (len(text) == 0 || unsafe.StringData(text) == unsafe.StringData(c.text)) {
+		return
+	}
+	c.hasFile = true
+	c.text = text
+	c.lineMap = scanner.GetECMALineStarts(sourceFile)
+	c.lastLine = 0
+	if len(c.lineMap) > 0 {
+		c.lineBytePos = int(c.lineMap[0])
+	} else {
+		c.lineBytePos = 0
+	}
+	c.lineUTF16Col = 0
+}
+
+func (c *lintReportPositionCursor) lineAndUTF16Column(sourceFile ast.SourceFileLike, pos int) (int, int) {
+	lineMap := c.lineMap
+	n := len(lineMap)
+	if n == 0 || pos < 0 || pos > len(c.text) {
+		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, pos)
+		return line, int(col)
+	}
+	line := c.lastLine
+	switch {
+	case line < n && pos >= int(lineMap[line]) && (line+1 == n || pos < int(lineMap[line+1])):
+	case line+1 < n && pos >= int(lineMap[line+1]) && (line+2 == n || pos < int(lineMap[line+2])):
+		line++
+		c.lastLine = line
+		c.lineBytePos = int(lineMap[line])
+		c.lineUTF16Col = 0
+	default:
+		line = scanner.ComputeLineOfPosition(lineMap, pos)
+		if line < 0 || pos < int(lineMap[line]) {
+			l, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, pos)
+			return l, int(col)
+		}
+		if line != c.lastLine {
+			c.lastLine = line
+			c.lineBytePos = int(lineMap[line])
+			c.lineUTF16Col = 0
+		}
+	}
+	if pos == c.lineBytePos {
+		return line, c.lineUTF16Col
+	}
+	if pos < len(c.text) && !utf8.RuneStart(c.text[pos]) {
+		return line, int(core.UTF16Len(c.text[int(lineMap[line]):pos]))
+	}
+	if pos > c.lineBytePos {
+		c.lineUTF16Col += int(core.UTF16Len(c.text[c.lineBytePos:pos]))
+		c.lineBytePos = pos
+		return line, c.lineUTF16Col
+	}
+	lineStart := int(lineMap[line])
+	if c.lineBytePos-pos <= pos-lineStart {
+		c.lineUTF16Col -= int(core.UTF16Len(c.text[pos:c.lineBytePos]))
+	} else {
+		c.lineUTF16Col = int(core.UTF16Len(c.text[lineStart:pos]))
+	}
+	c.lineBytePos = pos
+	return line, c.lineUTF16Col
+}
+
 func projectLintReportDiagnostic(
 	diagnostic *rule.RuleDiagnostic,
 	sourceCursor *lintReportSourceCursor,
+	posCursor *lintReportPositionCursor,
 ) (output.Diagnostic, error) {
 	if diagnostic.SourceFile == nil {
 		return output.Diagnostic{}, fmt.Errorf(
@@ -169,8 +252,9 @@ func projectLintReportDiagnostic(
 			err,
 		)
 	}
-	startLine, startColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, start)
-	endLine, endColumn := scanner.GetECMALineAndUTF16CharacterOfPosition(diagnostic.SourceFile, end)
+	posCursor.bind(diagnostic.SourceFile, text)
+	startLine, startColumn := posCursor.lineAndUTF16Column(diagnostic.SourceFile, start)
+	endLine, endColumn := posCursor.lineAndUTF16Column(diagnostic.SourceFile, end)
 	var projectedSource *output.DiagnosticSource
 	if sourceCursor != nil {
 		projectedSource, err = sourceCursor.resolve(diagnostic, text)
@@ -183,8 +267,8 @@ func projectLintReportDiagnostic(
 		RuleName:     diagnostic.RuleName,
 		Message:      diagnostic.Message.Description,
 		Range:        output.TextRange{Start: start, End: end},
-		Start:        output.Position{Line: startLine, Column: int(startColumn)},
-		End:          output.Position{Line: endLine, Column: int(endColumn)},
+		Start:        output.Position{Line: startLine, Column: startColumn},
+		End:          output.Position{Line: endLine, Column: endColumn},
 		Source:       projectedSource,
 		Severity:     severity,
 		PreFormatted: diagnostic.PreFormatted,

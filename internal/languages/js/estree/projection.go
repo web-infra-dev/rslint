@@ -56,6 +56,7 @@ type estreeProjector struct {
 	sourceType       string
 	isJS             bool
 	treeMode         bool
+	originsOnly      bool
 	needTokens       bool
 	offsets          utf16Offsets
 	nodes            []nodeRecord
@@ -220,7 +221,8 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	p.sourceType = options.SourceType
 	p.mapping = mapping
 	p.treeMode = false
-	p.needTokens = mapping == nil || !mapping.originsOnly
+	p.originsOnly = mapping != nil && mapping.originsOnly
+	p.needTokens = !p.originsOnly
 	p.lastTriviaPos = -1
 	p.lastTriviaStart = 0
 	p.checkCount = 0
@@ -232,7 +234,15 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	}
 	// Reserve the maximum padding between columns before growing scratch.
 	p.frameBytes = headerSize + uint64(len(p.text)) + 6
-	p.offsets.reset(ctx, p.text)
+	if p.originsOnly {
+		// Defer UTF-16 offset indexing until after conversion: originsOnly only
+		// exposes UTF-16 offsets on SequenceAlias/ChainAlias entries.
+		p.offsets.entries = p.offsets.entries[:0]
+		p.offsets.delta = 0
+		p.offsets.asciiOnly = false
+	} else {
+		p.offsets.reset(ctx, p.text)
+	}
 	// The native node count is a sizing hint, not a limit on projected syntax.
 	// Reserve once per file instead of copying growing columns at every append.
 	nodeCapacity := min(file.NodeCount, maxInitialFrameBytes/14)
@@ -250,7 +260,7 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 	p.stringSrcOffsets = p.stringSrcOffsets[:0]
 	p.stringBytes = 0
 	p.numbers = p.numbers[:0]
-	if p.stringIDs == nil {
+	if !p.originsOnly && p.stringIDs == nil {
 		p.stringIDs = make(map[string]uint32)
 	}
 	p.tokenCovers = p.tokenCovers[:0]
@@ -261,6 +271,19 @@ func (b *Builder) build(ctx context.Context, file *ast.SourceFile, options Optio
 		}
 		p.check()
 		if mapping.originsOnly {
+			if len(mapping.Aliases) > 0 || len(mapping.ChainAliases) > 0 {
+				p.offsets.reset(ctx, p.text)
+				if len(p.offsets.entries) > 0 {
+					for i := range mapping.Aliases {
+						mapping.Aliases[i].Start = p.offsets.At(int(mapping.Aliases[i].Start))
+						mapping.Aliases[i].End = p.offsets.At(int(mapping.Aliases[i].End))
+					}
+					for i := range mapping.ChainAliases {
+						mapping.ChainAliases[i].Start = p.offsets.At(int(mapping.ChainAliases[i].Start))
+						mapping.ChainAliases[i].End = p.offsets.At(int(mapping.ChainAliases[i].End))
+					}
+				}
+			}
 			return nil, nil
 		}
 	}
@@ -293,9 +316,11 @@ func (p *estreeProjector) clearSource() {
 	p.sourceType = ""
 	p.ctx = nil
 	p.treeMode = false
+	p.originsOnly = false
 	p.needTokens = false
 	p.offsets.entries = p.offsets.entries[:0]
 	p.offsets.delta = 0
+	p.offsets.asciiOnly = false
 	indexSize := len(p.stringIDs)
 	clear(p.stringIDs)
 	if indexSize > 4096 {
@@ -353,6 +378,9 @@ func nullValue() uint32      { return taggedValue(tagNull, 0) }
 func undefinedValue() uint32 { return taggedValue(tagUndefined, 0) }
 
 func (p *estreeProjector) stringValue(value string) uint32 {
+	if p.originsOnly {
+		return taggedValue(tagString, 0)
+	}
 	if p.treeMode {
 		id := uint32(len(p.strings))
 		p.strings = append(p.strings, value)
@@ -394,7 +422,10 @@ func (p *estreeProjector) sourceStringOffset(value string) (int, bool) {
 	if uint64(offset) >= uint64(nonSourceStringOffset) {
 		return 0, false
 	}
-	if p.text[offset:offset+len(value)] != value || !utf8.ValidString(value) {
+	if p.text[offset:offset+len(value)] != value {
+		return 0, false
+	}
+	if !p.offsets.asciiOnly && !utf8.ValidString(value) {
 		return 0, false
 	}
 	return offset, true
@@ -448,6 +479,9 @@ func (p *estreeProjector) encodeStrings(out []byte) {
 }
 
 func (p *estreeProjector) numberValue(value float64) uint32 {
+	if p.originsOnly {
+		return taggedValue(tagNumber, 0)
+	}
 	if !p.treeMode {
 		p.reserve(8)
 	}
@@ -457,6 +491,9 @@ func (p *estreeProjector) numberValue(value float64) uint32 {
 }
 
 func (p *estreeProjector) listValue(ids []uint32) uint32 {
+	if p.originsOnly {
+		return taggedValue(tagList, 0)
+	}
 	if len(ids) == 0 && p.emptyList != 0 {
 		return p.emptyList
 	}
@@ -579,6 +616,9 @@ func (p *estreeProjector) rangeOf(node *ast.Node) (uint32, uint32) {
 }
 
 func (p *estreeProjector) addNode(typeID TypeID, node *ast.Node, values ...uint32) uint32 {
+	if p.originsOnly && typeID != typeChainExpression {
+		return p.addWithOrigin(typeID, node, 0, 0, values...)
+	}
 	start, end := p.rangeOf(node)
 	return p.addWithOrigin(typeID, node, start, end, values...)
 }
@@ -721,13 +761,15 @@ type utf16Offset struct {
 	one, two     uint64
 }
 type utf16Offsets struct {
-	entries []utf16Offset
-	delta   uint32
+	entries   []utf16Offset
+	delta     uint32
+	asciiOnly bool
 }
 
 func (o *utf16Offsets) reset(ctx context.Context, text string) {
 	o.entries = o.entries[:0]
 	o.delta = 0
+	o.asciiOnly = true
 	delta, checkAt := 0, 0
 	for index := 0; index < len(text); {
 		if index >= checkAt {
@@ -740,6 +782,7 @@ func (o *utf16Offsets) reset(ctx context.Context, text string) {
 			index++
 			continue
 		}
+		o.asciiOnly = false
 		r, size := ecmascript.DecodeStringRune(text[index:])
 		units := 1
 		if r >= 0x10000 {

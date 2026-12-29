@@ -2176,3 +2176,62 @@ func TestEncodeFramedMessage_InlineBinaryAttachmentsParityAndAllocs(t *testing.T
 		t.Fatalf("encodeFramedMessage(32x64KiB inline binary) allocs = %v, want <= 10", allocs)
 	}
 }
+
+func TestMarshalJSONPooledEncoderSafetyAndParity(t *testing.T) {
+	// Preserves literal HTML characters (<, >, &) and returns independently owned slices.
+	first, err := marshalJSON(map[string]string{"expr": "Foo<Bar> && a > b"})
+	if err != nil {
+		t.Fatalf("first marshalJSON: %v", err)
+	}
+	wantFirst := `{"expr":"Foo<Bar> && a > b"}`
+	if string(first) != wantFirst {
+		t.Fatalf("first = %q, want %q", first, wantFirst)
+	}
+	// Mutating the returned slice must not affect subsequent pooled encodings.
+	for i := range first {
+		first[i] = 'X'
+	}
+
+	// Failed encode must not poison the pool.
+	if _, err := marshalJSON(make(chan int)); err == nil {
+		t.Fatal("expected error marshaling channel")
+	}
+
+	// Oversized payload (> maxPooledFrameCap) must succeed without pinning huge buffers.
+	huge := map[string]string{"blob": strings.Repeat("a", maxPooledFrameCap+4096)}
+	hugeBytes, err := marshalJSON(huge)
+	if err != nil {
+		t.Fatalf("huge marshalJSON: %v", err)
+	}
+	if len(hugeBytes) < maxPooledFrameCap+4096 {
+		t.Fatalf("unexpected huge len = %d", len(hugeBytes))
+	}
+
+	// Concurrent stress test under -race verifies zero aliasing across goroutines.
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				want := fmt.Sprintf(`{"id":%d,"iter":%d,"text":"<tag>&"}`, id, i)
+				got, encErr := marshalJSON(struct {
+					ID   int    `json:"id"`
+					Iter int    `json:"iter"`
+					Text string `json:"text"`
+				}{ID: id, Iter: i, Text: "<tag>&"})
+				if encErr != nil {
+					t.Errorf("concurrent marshalJSON: %v", encErr)
+					return
+				}
+				if string(got) != want {
+					t.Errorf("got %q, want %q", got, want)
+					return
+				}
+				// Scribble returned buffer to detect any aliasing bug.
+				clear(got)
+			}
+		}(g)
+	}
+	wg.Wait()
+}

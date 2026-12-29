@@ -164,3 +164,69 @@ module.exports = { identity };
 		})
 	}
 }
+
+func TestProjectOriginsParityNonASCIIAndInvalidUTF8Source(t *testing.T) {
+	// Include 2-byte UTF-8, 3-byte CJK, 4-byte surrogate-pair emoji, and CRLF
+	// BEFORE and INSIDE SequenceExpression, ChainExpression, import.meta, new.target.
+	sourceText := "// café 中文 😀\r\n" +
+		"export function f(a: any) {\r\n" +
+		"\tconst label = \"😀中文é\";\r\n" +
+		"\tvoid import.meta;\r\n" +
+		"\tconst t = new.target;\r\n" +
+		"\tconst chain = (a as any)?.b?.[\"😀\"]?.c;\r\n" +
+		"\tconst seq = (\"😀\", \"中\", 3, 4);\r\n" +
+		"\treturn [label, t, chain, seq];\r\n" +
+		"}\r\n"
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test/non_ascii_origins.ts",
+		PathKey:  tspath.PathKey("/test/non_ascii_origins.ts"),
+	}, sourceText, core.ScriptKindTS)
+	table := encoder.GetNodeIndexTable(file)
+	opts := estree.Options{SourceType: "module"}
+
+	var builder estree.Builder
+	frame, withOrigins, err := builder.BuildWithOrigins(t.Context(), file, opts, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frame) == 0 {
+		t.Fatal("expected non-empty ESTree frame")
+	}
+	builder.Reset()
+
+	projectedOnly, err := builder.ProjectOrigins(t.Context(), file, opts, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(withOrigins, projectedOnly) {
+		t.Fatalf("non-ASCII ProjectOrigins diverged from BuildWithOrigins:\nwithOrigins  =%+v\nprojectedOnly=%+v", withOrigins, projectedOnly)
+	}
+	if len(projectedOnly.Aliases) == 0 || len(projectedOnly.ChainAliases) == 0 {
+		t.Fatalf("expected non-empty Aliases and ChainAliases, got aliases=%d chains=%d", len(projectedOnly.Aliases), len(projectedOnly.ChainAliases))
+	}
+
+	// Verify pure-ASCII vs invalid UTF-8 byte (0xFF) both project cleanly without
+	// skipping UTF-8 validation on invalid source slices.
+	invalidUTF8Src := "export const s = \"abc" + "\xff" + "def\";\n"
+	invalidFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/test/invalid_utf8.ts",
+		PathKey:  tspath.PathKey("/test/invalid_utf8.ts"),
+	}, invalidUTF8Src, core.ScriptKindTS)
+	invalidTable := encoder.GetNodeIndexTable(invalidFile)
+	builder.Reset()
+	invalidFrame, invalidWithOrigins, err := builder.BuildWithOrigins(t.Context(), invalidFile, opts, invalidTable)
+	if err != nil {
+		t.Fatalf("BuildWithOrigins(invalid UTF-8): %v", err)
+	}
+	if len(invalidFrame) == 0 {
+		t.Fatal("expected non-empty frame for invalid UTF-8 source")
+	}
+	builder.Reset()
+	invalidProjOnly, err := builder.ProjectOrigins(t.Context(), invalidFile, opts, invalidTable)
+	if err != nil {
+		t.Fatalf("ProjectOrigins(invalid UTF-8): %v", err)
+	}
+	if !reflect.DeepEqual(invalidWithOrigins, invalidProjOnly) {
+		t.Fatalf("invalid UTF-8 ProjectOrigins diverged")
+	}
+}

@@ -170,24 +170,68 @@ func isNilPayload(payload any) bool {
 	}
 }
 
+type pooledJSONEncoder struct {
+	buf bytes.Buffer
+	enc *json.Encoder
+}
+
+var jsonEncoderPool = sync.Pool{
+	New: func() any {
+		p := &pooledJSONEncoder{}
+		p.buf.Grow(4096)
+		p.enc = json.NewEncoder(&p.buf)
+		p.enc.SetEscapeHTML(false)
+		return p
+	},
+}
+
+func getJSONEncoder() *pooledJSONEncoder {
+	p := jsonEncoderPool.Get().(*pooledJSONEncoder) //nolint:forcetypeassert // Private pool stores only *pooledJSONEncoder.
+	p.buf.Reset()
+	return p
+}
+
+func putJSONEncoder(p *pooledJSONEncoder) {
+	if p.buf.Cap() <= maxPooledFrameCap {
+		p.buf.Reset()
+		jsonEncoderPool.Put(p)
+	}
+}
+
 // marshalJSON encodes v WITHOUT Go's default HTML escaping (`<` `>` `&` →
 // `<` …) so the bytes match Node's JSON.stringify, which emits those
 // characters literally. Lint diagnostics routinely contain `<`/`>`/`&` (JSX,
 // generics like `Foo<Bar>`, `&&`); escaping would diverge the wire from Node
 // and break byte-level frame compatibility.
 func marshalJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	p := getJSONEncoder()
+	if err := p.enc.Encode(v); err != nil {
 		return nil, err
 	}
 	// Encoder.Encode appends a trailing newline; drop it for framing.
-	b := buf.Bytes()
+	b := p.buf.Bytes()
 	if n := len(b); n > 0 && b[n-1] == '\n' {
 		b = b[:n-1]
 	}
-	return b, nil
+	// Copy exact bytes before returning the pooled buffer so the caller owns
+	// an independent slice with no aliasing or excess capacity.
+	out := bytes.Clone(b)
+	putJSONEncoder(p)
+	return out, nil
+}
+
+func appendMarshaledJSON(dst []byte, v any) ([]byte, error) {
+	p := getJSONEncoder()
+	if err := p.enc.Encode(v); err != nil {
+		return nil, err
+	}
+	b := p.buf.Bytes()
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
+	}
+	dst = append(dst, b...)
+	putJSONEncoder(p)
+	return dst, nil
 }
 
 // ReadFrame reads one length-prefixed frame from r and decodes its
@@ -312,11 +356,12 @@ func appendMessageJSON(dst []byte, msg *Message) ([]byte, error) {
 		if len(msg.Data) == len(msg.compactData) && unsafe.SliceData(msg.Data) == unsafe.SliceData(msg.compactData) {
 			dst = append(dst, msg.Data...)
 		} else {
-			var compact bytes.Buffer
-			if err := json.Compact(&compact, msg.Data); err != nil {
+			p := getJSONEncoder()
+			if err := json.Compact(&p.buf, msg.Data); err != nil {
 				return nil, err
 			}
-			dst = append(dst, compact.Bytes()...)
+			dst = append(dst, p.buf.Bytes()...)
+			putJSONEncoder(p)
 		}
 	}
 	if len(msg.Attachments) > 0 {
@@ -336,11 +381,10 @@ func appendMessageJSON(dst []byte, msg *Message) ([]byte, error) {
 				dst = base64.StdEncoding.AppendEncode(dst, *a.Bytes)
 				dst = append(dst, `"}`...)
 			} else {
-				encoded, err := marshalJSON(a)
+				dst, err = appendMarshaledJSON(dst, a)
 				if err != nil {
 					return nil, err
 				}
-				dst = append(dst, encoded...)
 			}
 		}
 		dst = append(dst, ']')
@@ -372,11 +416,10 @@ func appendMessageJSON(dst []byte, msg *Message) ([]byte, error) {
 			}
 			dst = append(dst, '}')
 		} else {
-			encoded, err := marshalJSON(t)
+			dst, err = appendMarshaledJSON(dst, t)
 			if err != nil {
 				return nil, err
 			}
-			dst = append(dst, encoded...)
 		}
 	}
 	dst = append(dst, '}')
@@ -387,11 +430,7 @@ func appendJSONString(dst []byte, s string) ([]byte, error) {
 	for i := range len(s) {
 		c := s[i]
 		if c < 0x20 || c >= 0x80 || c == '"' || c == '\\' {
-			encoded, err := marshalJSON(s)
-			if err != nil {
-				return nil, err
-			}
-			return append(dst, encoded...), nil
+			return appendMarshaledJSON(dst, s)
 		}
 	}
 	dst = append(dst, '"')

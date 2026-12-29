@@ -73,12 +73,35 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 		return out
 	}
 
+	const slotBatchStackCap = 16
 	p := s.program
-	natives := make([]*ast.Node, len(reqs))
-	results := make([]Result, len(reqs))
-	records := make([][]Record, len(reqs))
-	pendingSent := make([][]recordCacheKey, len(reqs))
-	topCacheable := make([]bool, len(reqs))
+	var (
+		nativesBuf      [slotBatchStackCap]*ast.Node
+		resultsBuf      [slotBatchStackCap]Result
+		recordsBuf      [slotBatchStackCap][]Record
+		pendingSentBuf  [slotBatchStackCap][]recordCacheKey
+		topCacheableBuf [slotBatchStackCap]bool
+	)
+	var (
+		natives      []*ast.Node
+		results      []Result
+		records      [][]Record
+		pendingSent  [][]recordCacheKey
+		topCacheable []bool
+	)
+	if len(reqs) <= slotBatchStackCap {
+		natives = nativesBuf[:len(reqs)]
+		results = resultsBuf[:len(reqs)]
+		records = recordsBuf[:len(reqs)]
+		pendingSent = pendingSentBuf[:len(reqs)]
+		topCacheable = topCacheableBuf[:len(reqs)]
+	} else {
+		natives = make([]*ast.Node, len(reqs))
+		results = make([]Result, len(reqs))
+		records = make([][]Record, len(reqs))
+		pendingSent = make([][]recordCacheKey, len(reqs))
+		topCacheable = make([]bool, len(reqs))
+	}
 	needChecker := false
 
 	for i, req := range reqs {
@@ -161,7 +184,8 @@ func (s *Session) QuerySlots(ctx context.Context, reqs []SlotQuery) (out []SlotR
 		epoch uint32
 		keys  []recordCacheKey
 	}
-	var commits []sentCommit
+	var commitsBuf [slotBatchStackCap]sentCommit
+	commits := commitsBuf[:0]
 
 	for i, req := range reqs {
 		if out[i].Err != nil || out[i].Packet != nil {
@@ -298,10 +322,10 @@ func (s *Session) isSentToSlot(key recordCacheKey, slotBit uint64) bool {
 	if slotBit == 0 {
 		return false
 	}
-	s.sentMu.Lock()
+	s.sentMu.RLock()
 	sent := (s.sentMask != nil && s.sentMask[key]&slotBit != 0) ||
 		(s.sentMaskPrev != nil && s.sentMaskPrev[key]&slotBit != 0)
-	s.sentMu.Unlock()
+	s.sentMu.RUnlock()
 	return sent
 }
 

@@ -430,3 +430,100 @@ func TestUtf16TextLayoutAndScalarTextPacket(t *testing.T) {
 		})
 	}
 }
+
+func TestEncodePacketPreSizedRecordTypesNoOverAlloc(t *testing.T) {
+	declA := NodeRef{File: "/workspace/src/中文😀.ts", Index: 12}
+	declB := NodeRef{File: "/workspace/src/other.ts", Index: 34}
+	cases := []struct {
+		name   string
+		result Result
+	}{
+		{
+			name: "TypeFact with flags, operands, objectFlags, tuple",
+			result: &TypeFact{
+				Flags:              []string{"Object", "StructuredType"},
+				Symbol:             7,
+				AliasSymbol:        9,
+				TypeOperands:       Handles{1, 2, 3},
+				ObjectFlags:        []string{"Reference", "Tuple"},
+				Target:             5,
+				AliasTypeArguments: Handles{11},
+				TypeParameters:     Handles{12, 13},
+				Tuple:              &TupleFact{CombinedFlags: 3, Readonly: true},
+			},
+		},
+		{
+			name: "SymbolFact same Name and EscapedName with declarations",
+			result: &SymbolFact{
+				Name:             "中文Widget😀",
+				EscapedName:      "中文Widget😀",
+				Flags:            uint32(ast.SymbolFlagsInterface),
+				Declarations:     []NodeRef{declA, {File: declA.File, Index: 15}},
+				ValueDeclaration: &declA,
+				Parent:           3,
+			},
+		},
+		{
+			name: "SymbolFact distinct Name and EscapedName",
+			result: &SymbolFact{
+				Name:             "__proto__",
+				EscapedName:      "___proto__",
+				Flags:            uint32(ast.SymbolFlagsProperty),
+				Declarations:     []NodeRef{declA},
+				ValueDeclaration: &declB,
+			},
+		},
+		{
+			name: "SignatureFact with declaration and typeParameters",
+			result: &SignatureFact{
+				Parameters:       Handles{1, 2, 3},
+				Declaration:      &declA,
+				TypeParameters:   Handles{10, 11},
+				ThisParameter:    4,
+				MinArgumentCount: 2,
+			},
+		},
+		{
+			name: "NamedSymbols with unicode names",
+			result: NamedSymbols{
+				{ID: 1, Name: "alpha"},
+				{ID: 2, Name: "中文属性"},
+				{ID: 3, Name: "emoji😀key"},
+			},
+		},
+		{
+			name: "OptionalNamedSymbols present",
+			result: OptionalNamedSymbols{
+				Present: true,
+				Symbols: NamedSymbols{{ID: 5, Name: "exportA"}, {ID: 6, Name: "exportB"}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt, err := EncodePacket(tc.result)
+			if err != nil {
+				t.Fatalf("EncodePacket(%s): %v", tc.name, err)
+			}
+			if cap(pkt) > len(pkt)+max(64, len(pkt)/4) {
+				t.Fatalf("%s over-allocated: len=%d cap=%d", tc.name, len(pkt), cap(pkt))
+			}
+		})
+	}
+
+	// SignatureFact without declaration requires zero string interning and a single buffer alloc.
+	sigNoDecl := Result(&SignatureFact{
+		Parameters:       Handles{1, 2},
+		TypeParameters:   Handles{3},
+		MinArgumentCount: 1,
+	})
+	if allocs := testing.AllocsPerRun(100, func() {
+		pkt, err := EncodePacket(sigNoDecl)
+		if err != nil || len(pkt) == 0 {
+			t.Fatalf("EncodePacket(SignatureFact): err=%v len=%d", err, len(pkt))
+		}
+	}); allocs != 1 {
+		t.Fatalf("EncodePacket(SignatureFact without decl) allocs = %v, want 1", allocs)
+	}
+}

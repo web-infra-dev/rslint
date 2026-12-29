@@ -15,6 +15,7 @@ import (
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	rslintconfig "github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
@@ -709,6 +710,71 @@ func TestAssembleLintReportSourceCacheCursorAndFallback(t *testing.T) {
 	for _, snippet := range []string{"const alpha = 1;", "const beta = 2;", "const gamma = 3;", "let delta = 4;"} {
 		if !strings.Contains(out, snippet) {
 			t.Fatalf("rendered default report missing %q:\n%s", snippet, out)
+		}
+	}
+}
+
+func TestAssembleLintReportPositionCursorParity(t *testing.T) {
+	sfMulti := &benchTextSourceFile{text: "😀a\r\n中é\nb\u2028𝄞c\u2029end"}
+	sfMin := &benchTextSourceFile{text: strings.Repeat("/*😀中*/let x=1;", 40)}
+
+	var diags []rule.RuleDiagnostic
+	// Forward on minified single line.
+	step := len("/*😀中*/let x=1;")
+	for i := range 40 {
+		off := i * step
+		diags = append(diags, rule.RuleDiagnostic{
+			RuleName:   "r",
+			SourceFile: sfMin,
+			FilePath:   "/repo/min.js",
+			Range:      core.NewTextRange(off+len("/*😀中*/"), off+step-1),
+			Message:    rule.RuleMessage{Id: "id", Description: "msg"},
+			Severity:   rule.SeverityWarning,
+		})
+	}
+	// Reverse & unsorted on multi-line Unicode/CRLF/LS/PS.
+	var starts []int
+	for i := range sfMulti.text {
+		starts = append(starts, i)
+	}
+	starts = append(starts, len(sfMulti.text))
+	for i := len(starts) - 2; i >= 0; i-- {
+		diags = append(diags, rule.RuleDiagnostic{
+			RuleName:   "r",
+			SourceFile: sfMulti,
+			FilePath:   "/repo/multi.ts",
+			Range:      core.NewTextRange(starts[i], starts[min(i+2, len(starts)-1)]),
+			Message:    rule.RuleMessage{Id: "id", Description: "msg"},
+			Severity:   rule.SeverityError,
+		})
+	}
+	// Switch back to minified in reverse.
+	for i := 39; i >= 0; i -= 4 {
+		off := i * step
+		diags = append(diags, rule.RuleDiagnostic{
+			RuleName:   "r",
+			SourceFile: sfMin,
+			FilePath:   "/repo/min.js",
+			Range:      core.NewTextRange(off, off+step),
+			Message:    rule.RuleMessage{Id: "id", Description: "msg"},
+			Severity:   rule.SeverityWarning,
+		})
+	}
+
+	var posCursor lintReportPositionCursor
+	for i := range diags {
+		d := &diags[i]
+		got, err := projectLintReportDiagnostic(d, nil, &posCursor)
+		if err != nil {
+			t.Fatalf("diag[%d]: %v", i, err)
+		}
+		wantSL, wantSC := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+		wantEL, wantEC := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.End())
+		if got.Start.Line != wantSL || got.Start.Column != int(wantSC) ||
+			got.End.Line != wantEL || got.End.Column != int(wantEC) {
+			t.Fatalf("diag[%d] pos = (%d:%d..%d:%d), want (%d:%d..%d:%d)",
+				i, got.Start.Line, got.Start.Column, got.End.Line, got.End.Column,
+				wantSL, wantSC, wantEL, wantEC)
 		}
 	}
 }
