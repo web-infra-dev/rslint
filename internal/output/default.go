@@ -18,10 +18,25 @@ type defaultFormatter struct {
 	messageBar, frameHeading, frameHeadingEnd string
 	lineLeft, lineRight, frameBottom          string
 
-	lastRule, ruleLabel string
+	numBuf      [24]byte
+	lastLineBuf [24]byte
 }
 
-const statusLabelWidth = 7
+const (
+	statusLabelWidth = 7
+	spaceChunk       = "                                                                "
+	dotChunk         = "................................................................"
+)
+
+func writeRepeated(w *bufio.Writer, chunk string, count int) {
+	for count > len(chunk) {
+		_, _ = w.WriteString(chunk)
+		count -= len(chunk)
+	}
+	if count > 0 {
+		_, _ = w.WriteString(chunk[:count])
+	}
+}
 
 // RenderStart writes the interactive lifecycle prefix for the default format.
 // Machine-readable formats intentionally remain diagnostics-only.
@@ -30,7 +45,7 @@ func RenderStart(dst io.Writer, mode Mode, options Options) error {
 		return nil
 	}
 	colors := newColorScheme(options.ColorEnabled)
-	return renderStatusLine(dst, "start", colors.StartText, startMessage(mode), "")
+	return renderStatusLine(dst, "start", colors.startText, startMessage(mode), "")
 }
 
 // RenderAbort writes a terminal status for a run that started but could not
@@ -42,19 +57,19 @@ func RenderAbort(dst io.Writer, mode Mode, startedAt time.Time, reason string, o
 	}
 	colors := newColorScheme(options.ColorEnabled)
 	message := fmt.Sprintf("%s failed in %s: %s", ongoingAction(mode), formatElapsed(time.Since(startedAt)), reason)
-	return renderStatusLine(dst, "error", colors.ErrorText, message, "")
+	return renderStatusLine(dst, "error", colors.errorText, message, "")
 }
 
 func (f *defaultFormatter) begin(w *bufio.Writer, _ Report, hasVisibleDiagnostics bool) error {
 	if !hasVisibleDiagnostics {
 		return nil
 	}
-	f.messageBar = f.colors.BorderText("│")
-	f.frameHeading = f.colors.BorderText("╭─┴──────────(")
-	f.frameHeadingEnd = f.colors.BorderText(")─────")
-	f.lineLeft = f.colors.BorderText("│ ")
-	f.lineRight = f.colors.BorderText(" │")
-	f.frameBottom = f.colors.BorderText("╰────────────────────────────────")
+	f.messageBar = f.colors.borderText.wrap("│")
+	f.frameHeading = f.colors.borderText.wrap("╭─┴──────────(")
+	f.frameHeadingEnd = f.colors.borderText.wrap(")─────")
+	f.lineLeft = f.colors.borderText.wrap("│ ")
+	f.lineRight = f.colors.borderText.wrap(" │")
+	f.frameBottom = f.colors.borderText.wrap("╰────────────────────────────────")
 	return w.WriteByte('\n')
 }
 
@@ -75,7 +90,7 @@ func (f *defaultFormatter) finish(w *bufio.Writer, report Report) error {
 func renderSummary(w *bufio.Writer, report Report, elapsed time.Duration, colors colorScheme) {
 	if report.outcome.Kind == OutcomePassed && report.summary.Files == 0 && report.counts.Errors == 0 && report.counts.Warnings == 0 {
 		message := fmt.Sprintf("%s in %s", emptyMessage(report.mode), formatElapsed(elapsed))
-		_ = renderStatusLine(w, "success", colors.SuccessText, message, "")
+		_ = renderStatusLine(w, "success", colors.successText, message, "")
 		return
 	}
 
@@ -89,11 +104,11 @@ func renderSummary(w *bufio.Writer, report Report, elapsed time.Duration, colors
 	}
 
 	var label, message string
-	var labelColor func(string, ...interface{}) string
+	var labelColor colorSpan
 	switch report.outcome.Kind {
 	case OutcomeDiagnosticsFailed:
 		label = "error"
-		labelColor = colors.ErrorText
+		labelColor = colors.errorText
 		message = fmt.Sprintf("%s failed with %s%s in %s",
 			subject,
 			findingSummary(report, colors),
@@ -102,26 +117,26 @@ func renderSummary(w *bufio.Writer, report Report, elapsed time.Duration, colors
 		)
 	case OutcomeWarningLimitExceeded:
 		label = "error"
-		labelColor = colors.ErrorText
+		labelColor = colors.errorText
 		message = fmt.Sprintf("%s failed%s in %s: %s %s exceeded the configured limit of %d",
 			subject,
 			fixes,
 			formatElapsed(elapsed),
-			colors.WarnText("%d", report.counts.Warnings),
+			colors.warnText.wrap(strconv.Itoa(report.counts.Warnings)),
 			pluralize(report.counts.Warnings, "warning", "warnings"),
 			report.outcome.WarningLimit,
 		)
 	case OutcomeFailed:
 		label = "error"
-		labelColor = colors.ErrorText
+		labelColor = colors.errorText
 		message = fmt.Sprintf("%s failed%s in %s", subject, fixes, formatElapsed(elapsed))
 	default:
 		label = "success"
-		labelColor = colors.SuccessText
+		labelColor = colors.successText
 		warningSummary := ""
 		if report.counts.Warnings > 0 {
 			warningSummary = fmt.Sprintf(" with %s %s",
-				colors.WarnText("%d", report.counts.Warnings),
+				colors.warnText.wrap(strconv.Itoa(report.counts.Warnings)),
 				pluralize(report.counts.Warnings, "warning", "warnings"),
 			)
 		}
@@ -133,22 +148,22 @@ func renderSummary(w *bufio.Writer, report Report, elapsed time.Duration, colors
 		)
 	}
 
-	_ = renderStatusLine(w, label, labelColor, message, colors.DimText("%s", summaryDetails(report)))
+	_ = renderStatusLine(w, label, labelColor, message, colors.dimText.wrap(summaryDetails(report)))
 }
 
 func renderStatusLine(
 	w io.Writer,
 	label string,
-	labelColor func(string, ...interface{}) string,
+	labelColor colorSpan,
 	message string,
 	details string,
 ) error {
 	padding := strings.Repeat(" ", statusLabelWidth-len(label)+1)
 	if details == "" {
-		_, err := fmt.Fprintf(w, "%s%s%s\n", labelColor("%s", label), padding, message)
+		_, err := fmt.Fprintf(w, "%s%s%s\n", labelColor.wrap(label), padding, message)
 		return err
 	}
-	_, err := fmt.Fprintf(w, "%s%s%s %s\n", labelColor("%s", label), padding, message, details)
+	_, err := fmt.Fprintf(w, "%s%s%s %s\n", labelColor.wrap(label), padding, message, details)
 	return err
 }
 
@@ -202,11 +217,11 @@ func findingSummary(report Report, colors colorScheme) string {
 		count int,
 		singular string,
 		plural string,
-		countColor func(string, ...interface{}) string,
+		countColor colorSpan,
 	) {
 		if count > 0 {
 			findings = append(findings, fmt.Sprintf("%s %s",
-				countColor("%d", count),
+				countColor.wrap(strconv.Itoa(count)),
 				pluralize(count, singular, plural),
 			))
 		}
@@ -214,14 +229,14 @@ func findingSummary(report Report, colors colorScheme) string {
 
 	switch report.mode {
 	case ModeLintAndTypeCheck:
-		appendFinding(report.counts.LintErrors, "lint error", "lint errors", colors.ErrorText)
-		appendFinding(report.counts.TypeErrors, "TypeScript error", "TypeScript errors", colors.ErrorText)
+		appendFinding(report.counts.LintErrors, "lint error", "lint errors", colors.errorText)
+		appendFinding(report.counts.TypeErrors, "TypeScript error", "TypeScript errors", colors.errorText)
 	case ModeTypeCheckOnly:
-		appendFinding(report.counts.TypeErrors, "TypeScript error", "TypeScript errors", colors.ErrorText)
+		appendFinding(report.counts.TypeErrors, "TypeScript error", "TypeScript errors", colors.errorText)
 	default:
-		appendFinding(report.counts.Errors, "error", "errors", colors.ErrorText)
+		appendFinding(report.counts.Errors, "error", "errors", colors.errorText)
 	}
-	appendFinding(report.counts.Warnings, "warning", "warnings", colors.WarnText)
+	appendFinding(report.counts.Warnings, "warning", "warnings", colors.warnText)
 
 	switch len(findings) {
 	case 0:
@@ -278,91 +293,111 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 	codeboxStartLine := max(diagnosticStartLine-1, 0)
 	codeboxEndLine := min(diagnosticEndLine+1, len(lineMap)-1)
 
-	w.WriteByte(' ')
-	if f.ruleLabel == "" || f.lastRule != diagnostic.RuleName {
-		f.lastRule = diagnostic.RuleName
-		f.ruleLabel = colors.RuleName(" %s ", diagnostic.RuleName)
+	_ = w.WriteByte(' ')
+	if colors.ruleName.prefix != "" {
+		_, _ = w.WriteString(colors.ruleName.prefix)
 	}
-	w.WriteString(f.ruleLabel)
-	w.WriteString(" — ")
+	_ = w.WriteByte(' ')
+	_, _ = w.WriteString(diagnostic.RuleName)
+	_ = w.WriteByte(' ')
+	if colors.ruleName.suffix != "" {
+		_, _ = w.WriteString(colors.ruleName.suffix)
+	}
+	_, _ = w.WriteString(" — ")
 
-	severityColor := colors.WarnText
+	severitySpan := colors.warnText
 	if diagnostic.Severity == SeverityError {
-		severityColor = colors.ErrorText
+		severitySpan = colors.errorText
 	}
-	w.WriteString(severityColor("[%s] ", diagnostic.Severity.String()))
+	if severitySpan.prefix != "" {
+		_, _ = w.WriteString(severitySpan.prefix)
+	}
+	_ = w.WriteByte('[')
+	_, _ = w.WriteString(diagnostic.Severity.String())
+	_, _ = w.WriteString("] ")
+	if severitySpan.suffix != "" {
+		_, _ = w.WriteString(severitySpan.suffix)
+	}
 
-	messageLineStart := 0
-	for i, char := range diagnostic.Message {
-		if char == '\n' {
-			w.WriteString(diagnostic.Message[messageLineStart : i+1])
-			messageLineStart = i + 1
-			if diagnostic.PreFormatted {
-				w.WriteString("  ")
-			} else {
-				w.WriteString("    ")
-				w.WriteString(f.messageBar)
-				w.WriteString(strings.Repeat(" ", len(diagnostic.RuleName)+1))
-			}
+	remaining := diagnostic.Message
+	for {
+		nl := strings.IndexByte(remaining, '\n')
+		if nl < 0 {
+			_, _ = w.WriteString(remaining)
+			break
+		}
+		_, _ = w.WriteString(remaining[:nl+1])
+		remaining = remaining[nl+1:]
+		if diagnostic.PreFormatted {
+			_, _ = w.WriteString("  ")
+		} else {
+			_, _ = w.WriteString("    ")
+			_, _ = w.WriteString(f.messageBar)
+			writeRepeated(w, spaceChunk, len(diagnostic.RuleName)+1)
 		}
 	}
-	if messageLineStart <= len(diagnostic.Message) {
-		w.WriteString(diagnostic.Message[messageLineStart:])
-	}
 
-	w.WriteString("\n  ")
-	w.WriteString(f.frameHeading)
-	w.WriteByte(' ')
-	location := relativePath + ":" + strconv.Itoa(diagnosticStartLine+1) + ":" + strconv.Itoa(diagnosticStartColumn+1)
-	w.WriteString(colors.textSpan(colors.FileName, location))
-	w.WriteByte(' ')
-	w.WriteString(f.frameHeadingEnd)
-	w.WriteByte('\n')
+	_, _ = w.WriteString("\n  ")
+	_, _ = w.WriteString(f.frameHeading)
+	_ = w.WriteByte(' ')
+	if colors.fileName.prefix != "" {
+		_, _ = w.WriteString(colors.fileName.prefix)
+	}
+	_, _ = w.WriteString(relativePath)
+	_ = w.WriteByte(':')
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnosticStartLine+1), 10))
+	_ = w.WriteByte(':')
+	_, _ = w.Write(strconv.AppendInt(f.numBuf[:0], int64(diagnosticStartColumn+1), 10))
+	if colors.fileName.suffix != "" {
+		_, _ = w.WriteString(colors.fileName.suffix)
+	}
+	_ = w.WriteByte(' ')
+	_, _ = w.WriteString(f.frameHeadingEnd)
+	_ = w.WriteByte('\n')
 
 	// Use the same source boundaries as the projected diagnostic positions.
-	lineText := func(line int) string {
-		if line+1 < len(lineMap) {
-			return text[lineMap[line]:lineMap[line+1]]
-		}
-		return text[lineMap[line]:]
-	}
 	indentSize := math.MaxInt
 	for line := codeboxStartLine; line <= codeboxEndLine && indentSize != 0; line++ {
-		raw := lineText(line)
+		raw := sourceLineText(text, lineMap, line)
 		if content := strings.TrimLeftFunc(raw, unicode.IsSpace); content != "" {
 			indentSize = min(indentSize, len(raw)-len(content))
 		}
 	}
-	lastLineNumber := strconv.Itoa(codeboxEndLine + 1)
+	lastLineNumber := strconv.AppendInt(f.lastLineBuf[:0], int64(codeboxEndLine+1), 10)
 	shouldFold := codeboxEndLine-codeboxStartLine >= 4
 
 	for line := codeboxStartLine; line <= codeboxEndLine; line++ {
 		if shouldFold && codeboxStartLine+1 < line && line < codeboxEndLine-1 {
-			w.WriteString("  ")
-			w.WriteString(f.lineLeft)
-			foldDots := strings.Repeat(".", len(lastLineNumber))
-			w.WriteString(colors.textSpan(colors.DimText, foldDots))
-			w.WriteString(f.lineRight)
-			w.WriteByte('\n')
+			_, _ = w.WriteString("  ")
+			_, _ = w.WriteString(f.lineLeft)
+			if colors.dimText.prefix != "" {
+				_, _ = w.WriteString(colors.dimText.prefix)
+			}
+			writeRepeated(w, dotChunk, len(lastLineNumber))
+			if colors.dimText.suffix != "" {
+				_, _ = w.WriteString(colors.dimText.suffix)
+			}
+			_, _ = w.WriteString(f.lineRight)
+			_ = w.WriteByte('\n')
 
 			line = codeboxEndLine - 1
 		}
 
-		w.WriteString("  ")
-		w.WriteString(f.lineLeft)
+		_, _ = w.WriteString("  ")
+		_, _ = w.WriteString(f.lineLeft)
 		if line == codeboxEndLine {
-			w.WriteString(colors.textSpan(colors.DimText, lastLineNumber))
+			colors.dimText.writeBytes(w, lastLineNumber)
 		} else {
-			number := strconv.Itoa(line + 1)
+			number := strconv.AppendInt(f.numBuf[:0], int64(line+1), 10)
 			if len(number) < len(lastLineNumber) {
-				w.WriteByte(' ')
+				_ = w.WriteByte(' ')
 			}
-			w.WriteString(colors.textSpan(colors.DimText, number))
+			colors.dimText.writeBytes(w, number)
 		}
-		w.WriteString(f.lineRight)
-		w.WriteString("  ")
+		_, _ = w.WriteString(f.lineRight)
+		_, _ = w.WriteString("  ")
 
-		if content := strings.TrimRightFunc(lineText(line), unicode.IsSpace); content != "" {
+		if content := strings.TrimRightFunc(sourceLineText(text, lineMap, line), unicode.IsSpace); content != "" {
 			// Cut only at a decoded character boundary. An invalid byte occupies
 			// one position, just as it does when scanning the indentation.
 			lineStart := int(lineMap[line])
@@ -380,18 +415,25 @@ func (f *defaultFormatter) diagnostic(w *bufio.Writer, diagnostic *Diagnostic, r
 			}
 			underlineEnd := min(lineTextEnd, diagnosticEnd)
 			if underlineStart < underlineEnd {
-				w.WriteString(text[lineTextStart:underlineStart])
-				w.WriteString(colors.textSpan(severityColor, text[underlineStart:underlineEnd]))
-				w.WriteString(text[underlineEnd:lineTextEnd])
+				_, _ = w.WriteString(text[lineTextStart:underlineStart])
+				severitySpan.writeString(w, text[underlineStart:underlineEnd])
+				_, _ = w.WriteString(text[underlineEnd:lineTextEnd])
 			} else {
-				w.WriteString(text[lineTextStart:lineTextEnd])
+				_, _ = w.WriteString(text[lineTextStart:lineTextEnd])
 			}
 		}
 
-		w.WriteByte('\n')
+		_ = w.WriteByte('\n')
 	}
-	w.WriteString("  ")
-	w.WriteString(f.frameBottom)
-	w.WriteString("\n\n")
+	_, _ = w.WriteString("  ")
+	_, _ = w.WriteString(f.frameBottom)
+	_, _ = w.WriteString("\n\n")
 	return nil
+}
+
+func sourceLineText(text string, lineMap []int32, line int) string {
+	if line+1 < len(lineMap) {
+		return text[lineMap[line]:lineMap[line+1]]
+	}
+	return text[lineMap[line]:]
 }

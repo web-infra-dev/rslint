@@ -47,21 +47,89 @@ type FileResult struct {
 	Incomplete   bool // Plugin results are incomplete. Completed native rules remain usable.
 }
 
+const smallRuleSetThreshold = 4
+
 type checkedFile struct {
 	key             string
 	counts          map[string]int
 	skippedRules    []string
+	skippedSet      map[string]struct{}
 	preserveEntries bool
+}
+
+type ruleSliceKey struct {
+	// A typed pointer keeps the backing array alive for the duration of Apply.
+	// Exact start and length distinguish immutable slice ranges.
+	first  *string
+	length int
+}
+
+// ruleSetCache caches read-only rule sets for the duration of one Apply call so
+// files sharing an immutable SkippedRules slice build at most one lookup map.
+// Returned maps must never be mutated.
+type ruleSetCache struct {
+	sets map[ruleSliceKey]map[string]struct{}
+}
+
+func (c *ruleSetCache) get(rules []string) map[string]struct{} {
+	if len(rules) == 0 {
+		return nil
+	}
+	key := ruleSliceKey{first: &rules[0], length: len(rules)}
+	if set, ok := c.sets[key]; ok {
+		return set
+	}
+	set := newRuleSet(rules)
+	if c.sets == nil {
+		c.sets = make(map[ruleSliceKey]map[string]struct{})
+	}
+	c.sets[key] = set
+	return set
+}
+
+func newRuleSet(rules []string) map[string]struct{} {
+	if len(rules) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(rules))
+	for _, ruleName := range rules {
+		set[ruleName] = struct{}{}
+	}
+	return set
+}
+
+func (f *checkedFile) isSkipped(ruleName string, cache *ruleSetCache) bool {
+	if len(f.skippedRules) == 0 {
+		return false
+	}
+	if len(f.skippedRules) <= smallRuleSetThreshold {
+		return slices.Contains(f.skippedRules, ruleName)
+	}
+	if f.skippedSet == nil {
+		f.skippedSet = cache.get(f.skippedRules)
+	}
+	_, ok := f.skippedSet[ruleName]
+	return ok
 }
 
 // Apply checks the final lint results against the baseline, updating counts in
 // record or prune mode. Results include all observed targets, including clean
 // files and files whose syntax or config prevented checking their rules.
 func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []rule.RuleDiagnostic) ([]rule.RuleDiagnostic, bool, error) {
+	visible, unused, _, err := f.apply(ctx, results, diagnostics)
+	return visible, unused, err
+}
+
+func (f *File) apply(ctx context.Context, results []FileResult, diagnostics []rule.RuleDiagnostic) ([]rule.RuleDiagnostic, bool, int, error) {
 	if f.options.Mode == Check && len(f.entries) == 0 {
-		return diagnostics, false, nil
+		return diagnostics, false, 0, nil
 	}
-	files := make(map[string]*checkedFile)
+	filesCap := len(results)
+	if f.options.Mode == Check && len(f.entries) < filesCap {
+		filesCap = len(f.entries)
+	}
+	files := make(map[string]*checkedFile, filesCap)
+	var skippedSets ruleSetCache
 	// Named recording needs only the selected rule's result. Updating the
 	// entire file requires a complete file result.
 	recordNamedRules := f.options.Mode == Record && f.options.Rules != nil
@@ -90,7 +158,7 @@ func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []ru
 	}
 	for _, diagnostic := range diagnostics {
 		file := files[diagnostic.FilePath]
-		if file == nil || !eligible(diagnostic) || slices.Contains(file.skippedRules, diagnostic.RuleName) {
+		if file == nil || !eligible(diagnostic) || file.isSkipped(diagnostic.RuleName, &skippedSets) {
 			continue
 		}
 		if file.counts == nil {
@@ -105,18 +173,22 @@ func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []ru
 			if f.options.Mode == Record {
 				return f.record(latest, files)
 			}
-			return f.prune(latest, files, uncheckedKeys)
+			return f.prune(latest, files, uncheckedKeys, &skippedSets)
 		})
 		if err != nil {
-			return diagnostics, false, err
+			return diagnostics, false, len(skippedSets.sets), err
 		}
 	}
 
 	unused := false
-	for _, file := range files {
-		for id, recorded := range f.entries[file.key] {
-			if file.counts[id] < recorded.Count && !slices.Contains(file.skippedRules, id) {
-				unused = true
+	if len(f.entries) > 0 {
+	unusedCheck:
+		for _, file := range files {
+			for id, recorded := range f.entries[file.key] {
+				if file.counts[id] < recorded.Count && !file.isSkipped(id, &skippedSets) {
+					unused = true
+					break unusedCheck
+				}
 			}
 		}
 	}
@@ -128,7 +200,7 @@ func (f *File) Apply(ctx context.Context, results []FileResult, diagnostics []ru
 		count := file.counts[diagnostic.RuleName]
 		return count != 0 && count <= f.entries[file.key][diagnostic.RuleName].Count
 	})
-	return visible, unused, nil
+	return visible, unused, len(skippedSets.sets), nil
 }
 
 func eligible(d rule.RuleDiagnostic) bool {
@@ -136,14 +208,28 @@ func eligible(d rule.RuleDiagnostic) bool {
 }
 
 func (f *File) record(data entries, files map[string]*checkedFile) bool {
+	if f.options.Rules != nil && len(f.options.Rules) == 0 {
+		return false
+	}
+	var selectedRules map[string]struct{}
+	useSelectedSet := len(f.options.Rules) > smallRuleSetThreshold
 	changed := false
 	for _, file := range files {
-		if file.preserveEntries {
+		if file.preserveEntries || len(file.counts) == 0 {
 			continue
 		}
+		if useSelectedSet && selectedRules == nil {
+			selectedRules = newRuleSet(f.options.Rules)
+		}
 		for id, count := range file.counts {
-			if f.options.Rules != nil && !slices.Contains(f.options.Rules, id) {
-				continue
+			if len(f.options.Rules) > 0 {
+				if useSelectedSet {
+					if _, ok := selectedRules[id]; !ok {
+						continue
+					}
+				} else if !slices.Contains(f.options.Rules, id) {
+					continue
+				}
 			}
 			previous := data[file.key][id]
 			if previous.Count == count && len(previous.Extra) == 0 {
@@ -159,10 +245,13 @@ func (f *File) record(data entries, files map[string]*checkedFile) bool {
 	return changed
 }
 
-func (f *File) prune(data entries, files map[string]*checkedFile, uncheckedKeys []string) bool {
+func (f *File) prune(data entries, files map[string]*checkedFile, uncheckedKeys []string, skippedSets *ruleSetCache) bool {
+	if len(data) == 0 {
+		return false
+	}
 	changed := false
 	// Check the disk only for entries outside the final lint observation.
-	observed := make(map[string]bool)
+	observed := make(map[string]bool, min(len(data), len(uncheckedKeys)+len(files)))
 	for _, key := range uncheckedKeys {
 		if data[key] != nil {
 			observed[key] = true
@@ -179,7 +268,7 @@ func (f *File) prune(data entries, files map[string]*checkedFile, uncheckedKeys 
 		}
 		for id, recorded := range rules {
 			count := file.counts[id]
-			if count >= recorded.Count || slices.Contains(file.skippedRules, id) {
+			if count >= recorded.Count || file.isSkipped(id, skippedSets) {
 				continue
 			}
 			changed = true

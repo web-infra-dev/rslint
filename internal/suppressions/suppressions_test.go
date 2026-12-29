@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 
@@ -218,27 +220,150 @@ func TestFileKeyUsesNativeRelativePaths(t *testing.T) {
 func TestNormalizeDriveKeys(t *testing.T) {
 	owner := json.RawMessage(`"team"`)
 	ticket := json.RawMessage(`123`)
-	data := entries{
-		"D:/Other.js": {"x": {Count: 1}},
-		"D:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner}},
-			"y": {Count: 1},
-		},
-		"d:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"ticket": ticket}},
-			"z": {Count: 1},
+	for range 50 {
+		data := entries{
+			"C:/Alpha.js": {"a": {Count: 1}},
+			"D:/Other.js": {"x": {Count: 1}},
+			"E:/Beta.js":  {"b": {Count: 3}},
+			"e:/Beta.js":  {"b": {Count: 3, Extra: map[string]json.RawMessage{"note": json.RawMessage(`"kept"`)}}},
+			"D:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner}},
+				"y": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"d:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"ticket": ticket}},
+				"z": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"relative/kept.js": {"r": {Count: 1}},
+		}
+		assert.NilError(t, normalizeDriveKeys(data))
+		assert.DeepEqual(t, data, entries{
+			"c:/Alpha.js": {"a": {Count: 1}},
+			"d:/Other.js": {"x": {Count: 1}},
+			"e:/Beta.js":  {"b": {Count: 3, Extra: map[string]json.RawMessage{"note": json.RawMessage(`"kept"`)}}},
+			"d:/File.js": {
+				"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner, "ticket": ticket}},
+				"y": {Count: 1},
+				"z": {Count: 1},
+				"w": {Count: 4, Extra: map[string]json.RawMessage{"same": owner}},
+			},
+			"relative/kept.js": {"r": {Count: 1}},
+		})
+		// Calling again on already-canonical keys is a no-op.
+		assert.NilError(t, normalizeDriveKeys(data))
+	}
+
+	// Deterministic error order across multiple files and multiple rules.
+	for range 20 {
+		conflict := entries{
+			"E:/Later.js": {"z": {Count: 1}},
+			"e:/Later.js": {"z": {Count: 2}},
+			"D:/First.js": {"b": {Count: 1}, "a": {Count: 1}},
+			"d:/First.js": {"b": {Count: 2}, "a": {Count: 2}},
+		}
+		err := normalizeDriveKeys(conflict)
+		assert.ErrorContains(t, err, `conflicting counts for rule "a" in "D:/First.js" and "d:/First.js"`)
+	}
+
+	// Conflicting extra field values are reported deterministically by field name.
+	for range 20 {
+		extraConflict := entries{
+			"D:/File.js": {"x": {Count: 2, Extra: map[string]json.RawMessage{
+				"zeta":  json.RawMessage(`"a"`),
+				"owner": json.RawMessage(`"a"`),
+				"alpha": json.RawMessage(`"a"`),
+			}}},
+			"d:/File.js": {"x": {Count: 2, Extra: map[string]json.RawMessage{
+				"zeta":  json.RawMessage(`"b"`),
+				"owner": json.RawMessage(`"b"`),
+				"alpha": json.RawMessage(`"b"`),
+			}}},
+		}
+		assert.ErrorContains(t, normalizeDriveKeys(extraConflict), `conflicting field "alpha" for rule "x" in "D:/File.js" and "d:/File.js"`)
+	}
+}
+
+func TestApplyUnusedEarlyExitAndRuleSets(t *testing.T) {
+	cwd := tempWorkingDirectory(t)
+	aPath := filepath.ToSlash(filepath.Join(cwd, "a.ts"))
+	bPath := filepath.ToSlash(filepath.Join(cwd, "b.ts"))
+	assert.NilError(t, os.WriteFile(filepath.Join(cwd, "a.ts"), nil, 0o644))
+	assert.NilError(t, os.WriteFile(filepath.Join(cwd, "b.ts"), nil, 0o644))
+
+	// Check mode: skipped rules do not count toward suppression or unused flags,
+	// while non-skipped reduced counts trigger unused=true.
+	skipped := make([]string, 64)
+	baseRules := make(map[string]entry, 66)
+	for i := range skipped {
+		id := fmt.Sprintf("plugin/skip-%02d", i)
+		skipped[i] = id
+		baseRules[id] = entry{Count: 2}
+	}
+	baseRules["kept"] = entry{Count: 1}
+	baseRules["stale"] = entry{Count: 2}
+
+	checkFile := &File{
+		cwd:     cwd,
+		options: Options{Mode: Check},
+		entries: entries{
+			"a.ts": baseRules,
+			"b.ts": {"kept": {Count: 1}},
 		},
 	}
-	assert.NilError(t, normalizeDriveKeys(data))
-	assert.DeepEqual(t, data, entries{
-		"d:/Other.js": {"x": {Count: 1}},
-		"d:/File.js": {
-			"x": {Count: 2, Extra: map[string]json.RawMessage{"owner": owner, "ticket": ticket}},
-			"y": {Count: 1}, "z": {Count: 1},
-		},
+	results := []FileResult{
+		{Path: aPath, SkippedRules: skipped},
+		{Path: bPath},
+	}
+	// Diagnostics for skipped rules remain visible; kept is suppressed; stale has 1 < 2 -> unused=true.
+	diags := []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: skipped[63], Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "kept", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "stale", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: bPath, RuleName: "kept", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	}
+	visible, unused, err := checkFile.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, unused)
+	assert.Equal(t, len(visible), 1)
+	assert.Equal(t, visible[0].RuleName, skipped[63])
+
+	// When all non-skipped rules match recorded counts, unused must be false even if skipped rules have 0 diagnostics.
+	diags = append(diags, rule.RuleDiagnostic{
+		FilePath: aPath, RuleName: "stale", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint,
 	})
-	data["D:/File.js"] = map[string]entry{"x": {Count: 1}}
-	assert.ErrorContains(t, normalizeDriveKeys(data), `conflicting counts for rule "x"`)
+	visible, unused, err = checkFile.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, !unused)
+	assert.Equal(t, len(visible), 1)
+
+	// Record mode: empty non-nil Rules slice records nothing; non-empty Rules slice records only selected rules.
+	baselinePath := filepath.Join(cwd, DefaultFilename)
+	assert.NilError(t, os.WriteFile(baselinePath, []byte(`{"a.ts":{"existing":{"count":1}}}`), 0o644))
+
+	emptySel, err := Open(cwd, Options{Mode: Record, Rules: []string{}})
+	assert.NilError(t, err)
+	_, _, err = emptySel.Apply(t.Context(), []FileResult{{Path: aPath}}, []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: "r1", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, emptySel.entries, entries{"a.ts": {"existing": {Count: 1}}})
+
+	selectedRules := make([]string, 64)
+	for i := range selectedRules {
+		selectedRules[i] = fmt.Sprintf("sel-%02d", i)
+	}
+	subsetSel, err := Open(cwd, Options{Mode: Record, Rules: selectedRules})
+	assert.NilError(t, err)
+	_, _, err = subsetSel.Apply(t.Context(), []FileResult{{Path: aPath}}, []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: "sel-63", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "unselected", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	})
+	assert.NilError(t, err)
+	assert.DeepEqual(t, subsetSel.entries, entries{
+		"a.ts": {"existing": {Count: 1}, "sel-63": {Count: 1}},
+	})
 }
 
 func makeDirectoryLink(t *testing.T, destination, link string) {
@@ -606,4 +731,252 @@ func TestUpdateDoesNotTouchCallerNamedLockFile(t *testing.T) {
 	dirEntries, err := os.ReadDir(cwd)
 	assert.NilError(t, err)
 	assert.Equal(t, len(dirEntries), 2)
+}
+
+func raceDetectorEnabled() bool {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, setting := range info.Settings {
+		if setting.Key == "-race" {
+			return setting.Value == "true"
+		}
+	}
+	return false
+}
+
+func TestApplyLazyAndSharedSkippedRuleSets(t *testing.T) {
+	// 1. White-box check: ruleSetCache reuses one read-only set for identical
+	// slice ranges and keeps distinct lengths, offsets, and concatenated
+	// file-specific plugin failures completely separate.
+	shared := make([]string, 50)
+	for i := range shared {
+		shared[i] = fmt.Sprintf("plugin/skipped-rule-%02d", i)
+	}
+	pluginFailed := slices.Concat(shared, []string{"plugin/failed-only-on-c"})
+
+	var cache ruleSetCache
+	fileA := &checkedFile{skippedRules: shared}
+	fileB := &checkedFile{skippedRules: shared}
+	filePrefix := &checkedFile{skippedRules: shared[:10]}
+	fileOffset := &checkedFile{skippedRules: shared[10:20]}
+	fileWithPluginFailure := &checkedFile{skippedRules: pluginFailed}
+	fileSmall := &checkedFile{skippedRules: []string{"plugin/tiny-1", "plugin/tiny-2"}}
+
+	assert.Assert(t, fileA.isSkipped(shared[49], &cache))
+	assert.Assert(t, !fileA.isSkipped("plugin/failed-only-on-c", &cache))
+	assert.Assert(t, fileB.isSkipped(shared[0], &cache))
+	assert.Assert(t, fileA.skippedSet != nil && fileB.skippedSet != nil)
+	assert.Equal(t, len(cache.sets), 1)
+
+	// Same backing pointer with a shorter length must not alias the full slice.
+	assert.Assert(t, filePrefix.isSkipped(shared[9], &cache))
+	assert.Assert(t, !filePrefix.isSkipped(shared[10], &cache))
+	assert.Equal(t, len(cache.sets), 2)
+
+	// Different starting offset with the same length must not alias the prefix.
+	assert.Assert(t, !fileOffset.isSkipped(shared[9], &cache))
+	assert.Assert(t, fileOffset.isSkipped(shared[10], &cache))
+	assert.Equal(t, len(cache.sets), 3)
+
+	// File-specific plugin failure stays isolated from files sharing `shared`.
+	assert.Assert(t, fileWithPluginFailure.isSkipped("plugin/failed-only-on-c", &cache))
+	assert.Assert(t, fileWithPluginFailure.isSkipped(shared[49], &cache))
+	assert.Assert(t, !fileA.isSkipped("plugin/failed-only-on-c", &cache))
+	assert.Assert(t, !fileB.isSkipped("plugin/failed-only-on-c", &cache))
+	assert.Equal(t, len(cache.sets), 4)
+
+	// Small skipped slices avoid map allocations altogether.
+	assert.Assert(t, fileSmall.isSkipped("plugin/tiny-2", &cache))
+	assert.Assert(t, !fileSmall.isSkipped(shared[0], &cache))
+	assert.Assert(t, fileSmall.skippedSet == nil)
+	assert.Equal(t, len(cache.sets), 4)
+
+	// 2. End-to-end correctness across Check, Record, and Prune when multiple
+	// files share a skipped-rule slice and one file also has a plugin failure.
+	cwd := tempWorkingDirectory(t)
+	aPath := filepath.ToSlash(filepath.Join(cwd, "a.ts"))
+	bPath := filepath.ToSlash(filepath.Join(cwd, "b.ts"))
+	cPath := filepath.ToSlash(filepath.Join(cwd, "c.ts"))
+	for _, name := range []string{"a.ts", "b.ts", "c.ts"} {
+		assert.NilError(t, os.WriteFile(filepath.Join(cwd, name), nil, 0o644))
+	}
+	baselinePath := filepath.Join(cwd, DefaultFilename)
+	initial := fmt.Sprintf(`{
+		"a.ts":{%q:{"count":2},"plugin/failed-only-on-c":{"count":1},"active":{"count":1}},
+		"b.ts":{%q:{"count":1},"active":{"count":1}},
+		"c.ts":{%q:{"count":1},"plugin/failed-only-on-c":{"count":1},"active":{"count":1}}
+	}`, shared[49], shared[0], shared[25])
+	assert.NilError(t, os.WriteFile(baselinePath, []byte(initial), 0o644))
+
+	results := []FileResult{
+		{Path: aPath, SkippedRules: shared},
+		{Path: bPath, SkippedRules: shared},
+		{Path: cPath, SkippedRules: pluginFailed},
+	}
+	diags := []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: "active", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: bPath, RuleName: "active", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: cPath, RuleName: "active", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		// Diagnostic for a file-specific plugin-failed rule remains visible on c.ts.
+		{FilePath: cPath, RuleName: "plugin/failed-only-on-c", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	}
+
+	// Check: a.ts has 0 errors for "plugin/failed-only-on-c" (not skipped on a.ts),
+	// so unused must be true even though c.ts skips it.
+	checker, err := Open(cwd, Options{Mode: Check})
+	assert.NilError(t, err)
+	visible, unused, err := checker.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, unused)
+	assert.Equal(t, len(visible), 1)
+	assert.Equal(t, visible[0].FilePath, cPath)
+	assert.Equal(t, visible[0].RuleName, "plugin/failed-only-on-c")
+
+	// Prune: removes unused "plugin/failed-only-on-c" from a.ts while preserving
+	// all shared skipped rules and preserving "plugin/failed-only-on-c" on c.ts.
+	pruner, err := Open(cwd, Options{Mode: Prune})
+	assert.NilError(t, err)
+	visible, unused, err = pruner.Apply(t.Context(), results, append([]rule.RuleDiagnostic(nil), diags...))
+	assert.NilError(t, err)
+	assert.Assert(t, !unused)
+	assert.Equal(t, len(visible), 1)
+	assert.DeepEqual(t, pruner.entries, entries{
+		"a.ts": {shared[49]: {Count: 2}, "active": {Count: 1}},
+		"b.ts": {shared[0]: {Count: 1}, "active": {Count: 1}},
+		"c.ts": {shared[25]: {Count: 1}, "plugin/failed-only-on-c": {Count: 1}, "active": {Count: 1}},
+	})
+
+	// Record: skipped rules (shared and file-specific) are not recorded; non-skipped rules are.
+	recorder, err := Open(cwd, Options{Mode: Record})
+	assert.NilError(t, err)
+	recordDiags := []rule.RuleDiagnostic{
+		{FilePath: aPath, RuleName: shared[49], Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: aPath, RuleName: "plugin/failed-only-on-c", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+		{FilePath: cPath, RuleName: "plugin/failed-only-on-c", Severity: rule.SeverityError, Origin: rule.DiagnosticOriginLint},
+	}
+	visible, _, err = recorder.Apply(t.Context(), results, recordDiags)
+	assert.NilError(t, err)
+	// a.ts records "plugin/failed-only-on-c" (not skipped on a.ts), while shared[49]
+	// on a.ts and "plugin/failed-only-on-c" on c.ts remain visible and unrecorded.
+	assert.Equal(t, len(visible), 2)
+	assert.Equal(t, recorder.entries["a.ts"]["plugin/failed-only-on-c"].Count, 1)
+	assert.Equal(t, recorder.entries["a.ts"][shared[49]].Count, 2)
+	assert.Equal(t, recorder.entries["c.ts"]["plugin/failed-only-on-c"].Count, 1)
+
+	// 3. Lazy-construction and sharing regression checks:
+	// (a) Clean files with 50 shared skipped rules and an empty baseline build
+	//     zero skipped-rule sets (checked deterministically even under -race)
+	//     and perform no per-file rule-set allocations in Record and Prune modes.
+	// (b) Check mode across many files sharing 50 skipped rules builds the
+	//     lookup map exactly once instead of once per file.
+	const cleanCount = 500
+	emptyDir := tempWorkingDirectory(t)
+	assert.NilError(t, os.WriteFile(filepath.Join(emptyDir, DefaultFilename), []byte("{}\n"), 0o644))
+	noSkipResults := make([]FileResult, cleanCount)
+	sharedSkipResults := make([]FileResult, cleanCount)
+	for i := range cleanCount {
+		path := filepath.ToSlash(filepath.Join(emptyDir, fmt.Sprintf("file-%04d.ts", i)))
+		noSkipResults[i] = FileResult{Path: path}
+		sharedSkipResults[i] = FileResult{Path: path, SkippedRules: shared}
+	}
+	for _, mode := range []Mode{Record, Prune} {
+		f, err := Open(emptyDir, Options{Mode: mode})
+		assert.NilError(t, err)
+		cleanVisible, cleanUnused, cleanBuiltSets, err := f.apply(t.Context(), sharedSkipResults, nil)
+		assert.NilError(t, err)
+		assert.Equal(t, len(cleanVisible), 0)
+		assert.Assert(t, !cleanUnused)
+		assert.Equal(t, len(f.entries), 0)
+		assert.Equal(t, cleanBuiltSets, 0)
+
+		if !raceDetectorEnabled() {
+			// Warm up the no-skip path as well before measuring.
+			_, _, err = f.Apply(t.Context(), noSkipResults, nil)
+			assert.NilError(t, err)
+			allocsNoSkip := testing.AllocsPerRun(20, func() {
+				v, u, applyErr := f.Apply(t.Context(), noSkipResults, nil)
+				if applyErr != nil || u || len(v) != 0 || len(f.entries) != 0 {
+					t.Fatalf("mode %v no-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(v), len(f.entries), u, applyErr)
+				}
+			})
+			allocsSharedSkip := testing.AllocsPerRun(20, func() {
+				v, u, applyErr := f.Apply(t.Context(), sharedSkipResults, nil)
+				if applyErr != nil || u || len(v) != 0 || len(f.entries) != 0 {
+					t.Fatalf("mode %v shared-skip Apply failed: visible=%d entries=%d unused=%v err=%v", mode, len(v), len(f.entries), u, applyErr)
+				}
+			})
+			// Without lazy skipped-rule sets, 500 files × 50 rules adds ~1500+
+			// allocations. Allow a small constant margin for disk I/O and
+			// json.Unmarshal sync.Pool jitter across runs.
+			if extra := allocsSharedSkip - allocsNoSkip; extra > 5 {
+				t.Fatalf("mode %v clean files allocated %.1f allocs with 50 shared skipped rules vs %.1f with 0 skipped rules (extra %.1f > 5); expected no per-file rule-set allocations",
+					mode, allocsSharedSkip, allocsNoSkip, extra)
+			}
+		}
+	}
+
+	// In Check mode with lookups across 200 files sharing the same 50-rule slice,
+	// sharing the cached set builds exactly one lookup map and adds only a
+	// constant number of allocations (1 rule set + 1 cache map), not O(fileCount).
+	const checkCount = 200
+	checkBase := make(entries, checkCount)
+	checkNoSkip := make([]FileResult, checkCount)
+	checkSharedSkip := make([]FileResult, checkCount)
+	checkDiags := make([]rule.RuleDiagnostic, checkCount)
+	for i := range checkCount {
+		rel := fmt.Sprintf("src/file-%04d.ts", i)
+		abs := "/repo/" + rel
+		checkNoSkip[i] = FileResult{Path: abs}
+		checkSharedSkip[i] = FileResult{Path: abs, SkippedRules: shared}
+		checkBase[rel] = map[string]entry{"active": {Count: 1}}
+		checkDiags[i] = rule.RuleDiagnostic{
+			FilePath: abs,
+			RuleName: "active",
+			Severity: rule.SeverityError,
+			Origin:   rule.DiagnosticOriginLint,
+		}
+	}
+	checkFile := &File{
+		cwd:     "/repo",
+		options: Options{Mode: Check},
+		entries: checkBase,
+	}
+	scratch := make([]rule.RuleDiagnostic, len(checkDiags))
+	copy(scratch, checkDiags)
+	visible, unused, builtSets, err := checkFile.apply(t.Context(), checkNoSkip, scratch)
+	assert.NilError(t, err)
+	assert.Equal(t, len(visible), 0)
+	assert.Assert(t, !unused)
+	assert.Equal(t, builtSets, 0)
+
+	copy(scratch, checkDiags)
+	visible, unused, builtSets, err = checkFile.apply(t.Context(), checkSharedSkip, scratch)
+	assert.NilError(t, err)
+	assert.Equal(t, len(visible), 0)
+	assert.Assert(t, !unused)
+	assert.Equal(t, builtSets, 1)
+
+	if !raceDetectorEnabled() {
+		allocsCheckNoSkip := testing.AllocsPerRun(20, func() {
+			copy(scratch, checkDiags)
+			v, u, applyErr := checkFile.Apply(t.Context(), checkNoSkip, scratch)
+			if applyErr != nil || u || len(v) != 0 {
+				t.Fatalf("check no-skip Apply failed: visible=%d unused=%v err=%v", len(v), u, applyErr)
+			}
+		})
+		allocsCheckShared := testing.AllocsPerRun(20, func() {
+			copy(scratch, checkDiags)
+			v, u, applyErr := checkFile.Apply(t.Context(), checkSharedSkip, scratch)
+			if applyErr != nil || u || len(v) != 0 {
+				t.Fatalf("check shared-skip Apply failed: visible=%d unused=%v err=%v", len(v), u, applyErr)
+			}
+		})
+		// Without sharing, 200 files × 50 rules adds ~800 allocations; sharing builds 1 set + 1 cache map (< 15 allocs).
+		if extra := allocsCheckShared - allocsCheckNoSkip; extra > 15 {
+			t.Fatalf("Check mode across %d files sharing 50 skipped rules added %.1f extra allocations (want <= 15 for one shared set)",
+				checkCount, extra)
+		}
+	}
 }

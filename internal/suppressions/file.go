@@ -2,15 +2,18 @@ package suppressions
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
@@ -131,14 +134,31 @@ func decodeEntries(content []byte, path string) (entries, error) {
 	return data, nil
 }
 
+type driveKeyRename struct {
+	oldKey string
+	newKey string
+}
+
 func normalizeDriveKeys(data entries) error {
-	for file, rules := range data {
+	var renames []driveKeyRename
+	for file := range data {
 		key := hostfs.NormalizeAbsoluteDrive(file)
-		if key == file {
-			continue
+		if key != file {
+			renames = append(renames, driveKeyRename{oldKey: file, newKey: key})
 		}
+	}
+	if len(renames) == 0 {
+		return nil
+	}
+	slices.SortFunc(renames, func(a, b driveKeyRename) int {
+		return cmp.Compare(a.oldKey, b.oldKey)
+	})
+	for _, rename := range renames {
+		file, key := rename.oldKey, rename.newKey
+		rules := data[file]
 		if existing := data[key]; existing != nil {
-			for id, value := range rules {
+			for _, id := range slices.Sorted(maps.Keys(rules)) {
+				value := rules[id]
 				if prior, ok := existing[id]; ok {
 					if prior.Count != value.Count {
 						return fmt.Errorf("conflicting counts for rule %q in %q and %q", id, file, key)
@@ -146,11 +166,8 @@ func normalizeDriveKeys(data entries) error {
 					if len(value.Extra) == 0 {
 						continue
 					}
-					for name, field := range prior.Extra {
-						if other, ok := value.Extra[name]; ok && !bytes.Equal(field, other) {
-							return fmt.Errorf("conflicting field %q for rule %q in %q and %q", name, id, file, key)
-						}
-						value.Extra[name] = field
+					if err := mergeExtraFields(prior.Extra, value.Extra, id, file, key); err != nil {
+						return err
 					}
 				}
 				existing[id] = value
@@ -159,6 +176,30 @@ func normalizeDriveKeys(data entries) error {
 			data[key] = rules
 		}
 		delete(data, file)
+	}
+	return nil
+}
+
+func mergeExtraFields(priorExtra, valueExtra map[string]json.RawMessage, id, file, key string) error {
+	merge := func(name string, field json.RawMessage) error {
+		if other, ok := valueExtra[name]; ok && !bytes.Equal(field, other) {
+			return fmt.Errorf("conflicting field %q for rule %q in %q and %q", name, id, file, key)
+		}
+		valueExtra[name] = field
+		return nil
+	}
+	if len(priorExtra) <= 1 {
+		for name, field := range priorExtra {
+			if err := merge(name, field); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(priorExtra)) {
+		if err := merge(name, priorExtra[name]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
