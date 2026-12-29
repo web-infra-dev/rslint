@@ -1462,21 +1462,26 @@ func isUnsafeAssignmentWorker(
 	return nil, nil, false
 }
 
-const maxTypeReferenceAnyDepth = 3
+const (
+	maxTypeReferenceAnyDepth  = 3
+	maxTypeReferenceAnyVisits = 64
+)
 
 // TypeReferenceMayContainAny reports whether t is `any` or a TypeReference
 // that may contain `any` in a generic type-argument position inspected by
 // IsUnsafeAssignment.
 //
 // It returns false only when t is guaranteed not to reach `any` through nested
-// non-deferred TypeReference arguments within maxTypeReferenceAnyDepth levels.
-// Deferred TypeReferences and deeper nesting conservatively return true so
-// callers never trigger deferred type instantiation (TS2589) or unbounded walks.
+// non-deferred TypeReference arguments within maxTypeReferenceAnyDepth levels
+// and maxTypeReferenceAnyVisits total visits. Deferred TypeReferences, deeper
+// nesting, and wide/fanout references conservatively return true so callers
+// never trigger deferred type instantiation (TS2589) or exponential walks.
 func TypeReferenceMayContainAny(tc *checker.Checker, t *checker.Type) bool {
-	return typeReferenceMayContainAnyWorker(tc, t, 0)
+	budget := maxTypeReferenceAnyVisits
+	return typeReferenceMayContainAnyWorker(tc, t, 0, &budget)
 }
 
-func typeReferenceMayContainAnyWorker(tc *checker.Checker, t *checker.Type, depth int) bool {
+func typeReferenceMayContainAnyWorker(tc *checker.Checker, t *checker.Type, depth int, budget *int) bool {
 	if t == nil {
 		return false
 	}
@@ -1486,11 +1491,20 @@ func typeReferenceMayContainAnyWorker(tc *checker.Checker, t *checker.Type, dept
 	if !IsTypeReference(t) {
 		return false
 	}
-	if depth >= maxTypeReferenceAnyDepth || !checker.IsNonDeferredTypeReference(t) {
+	if *budget <= 0 || depth >= maxTypeReferenceAnyDepth || !checker.IsNonDeferredTypeReference(t) {
 		return true
 	}
-	for _, arg := range checker.Checker_getTypeArguments(tc, t) {
-		if typeReferenceMayContainAnyWorker(tc, arg, depth+1) {
+	*budget--
+	typeArgs := checker.Checker_getTypeArguments(tc, t)
+	if len(typeArgs) > *budget {
+		return true
+	}
+	for _, arg := range typeArgs {
+		if *budget <= 0 {
+			return true
+		}
+		*budget--
+		if typeReferenceMayContainAnyWorker(tc, arg, depth+1, budget) {
 			return true
 		}
 	}

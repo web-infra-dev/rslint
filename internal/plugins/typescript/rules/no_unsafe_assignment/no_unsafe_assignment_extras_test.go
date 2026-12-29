@@ -1147,6 +1147,37 @@ const s = ` + "`${d}${d}${d}${d}${d}_`" + ` as const;
 				{MessageId: "anyAssignment", Line: 4},
 			},
 		},
+		// Const-asserted (`as const` / `<const>`) array literals with spreads can overflow
+		// TS2800 (tuple too large to represent) to `errorType` (`TypeFlagsAny`).
+		{
+			Code: `
+type Tuple10<T> = [T, T, T, T, T, T, T, T, T, T];
+type Tuple100<T> = [
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+];
+type Tuple1000<T> = [
+  ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>,
+  ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>, ...Tuple100<T>,
+];
+type Tuple5000<T> = [
+  ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>, ...Tuple1000<T>,
+];
+declare const items: Tuple5000<number>;
+const pair = [...items, ...items] as const;
+const pairAngle = <const>[...items, ...items];
+class Lists {
+  pair = [...items, ...items] as const;
+  pairAngle = <const>[...items, ...items];
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 15},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 16},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 18},
+				{MessageId: "anyAssignment", Message: "Unsafe assignment of an error typed value.", Line: 19},
+			},
+		},
 		// JSDoc casts in JS files must never be skipped for any of the new syntactic forms.
 		{
 			FileName: "jsdoc-fast-paths.js",

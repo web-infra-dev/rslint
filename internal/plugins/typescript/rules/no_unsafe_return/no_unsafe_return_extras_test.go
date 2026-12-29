@@ -537,10 +537,12 @@ async function asyncFastPaths() {
 	}
 
 	invalid := []rule_tester.InvalidTestCase{
-		// Overloaded function/method with `: any` implementation must NOT skip overload checking.
+		// Overloaded function/method with `: any` implementation must NOT skip overload checking,
+		// including computed property method overloads (`[key]` and `[Symbol.iterator]`).
 		{
 			Code: `
 declare const anyVal: any;
+const key = 'compute';
 function overloaded(x: number): string;
 function overloaded(x: number): any {
   return anyVal;
@@ -550,6 +552,14 @@ class C {
   m(x: number): any {
     return anyVal;
   }
+  [key](input: string): number;
+  [key](input: string): any {
+    return anyVal;
+  }
+  [Symbol.iterator](): Iterator<number>;
+  [Symbol.iterator](): any {
+    return anyVal;
+  }
   get prop(): any {
     return anyVal;
   }
@@ -557,12 +567,26 @@ class C {
     return anyVal;
   }
 }
+class D {
+  [key](input: string): number;
+  [key](input: string): unknown {
+    return anyVal;
+  }
+  [Symbol.iterator](): Iterator<number>;
+  [Symbol.iterator](): unknown {
+    return anyVal;
+  }
+}
 `,
 			Errors: []rule_tester.InvalidTestCaseError{
-				{MessageId: "unsafeReturn", Line: 5},
-				{MessageId: "unsafeReturn", Line: 10},
-				{MessageId: "unsafeReturn", Line: 13},
-				{MessageId: "unsafeReturn", Line: 16},
+				{MessageId: "unsafeReturn", Line: 6},
+				{MessageId: "unsafeReturn", Line: 11},
+				{MessageId: "unsafeReturn", Line: 15},
+				{MessageId: "unsafeReturn", Line: 19},
+				{MessageId: "unsafeReturn", Line: 22},
+				{MessageId: "unsafeReturn", Line: 25},
+				{MessageId: "unsafeReturn", Line: 31},
+				{MessageId: "unsafeReturn", Line: 35},
 			},
 		},
 		// Contextually typed arrow function with `: any` annotation still reports against contextual return type.

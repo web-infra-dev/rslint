@@ -108,6 +108,15 @@ func hasSpreadAssignment(obj *ast.Node) bool {
 	return false
 }
 
+func hasSpreadElement(arr *ast.Node) bool {
+	for _, elem := range arr.Elements() {
+		if elem.Kind == ast.KindSpreadElement {
+			return true
+		}
+	}
+	return false
+}
+
 // isSafeNonDestructuringSender reports whether node can be skipped in a
 // non-destructuring sender position. Pure scalar senders, context-free
 // side-effect-free functions, and non-spread object literals (including
@@ -941,8 +950,19 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			if utils.IsSideEffectFreeFunction(init) || utils.IsSideEffectFreeTemplateExpression(init) {
 				return true
 			}
-			arr := utils.SkipParensAndConstAssertionsSafe(init)
-			return arr != nil && arr.Kind == ast.KindArrayLiteralExpression
+			// Unannotated non-const array literals always evaluate to Array<T>.
+			// Under `as const` / `<const>`, spreads can overflow tuple size (TS2800)
+			// to `errorType` (`TypeFlagsAny`), so only skip spread-free const arrays.
+			if arr := utils.SkipParensSafe(init); arr != nil {
+				if arr.Kind == ast.KindArrayLiteralExpression {
+					return true
+				}
+				if constArr := utils.SkipParensAndConstAssertionsSafe(arr); constArr != nil &&
+					constArr.Kind == ast.KindArrayLiteralExpression {
+					return !hasSpreadElement(constArr)
+				}
+			}
+			return false
 		}
 
 		var assignmentPatterns utils.AssignmentPatternCache

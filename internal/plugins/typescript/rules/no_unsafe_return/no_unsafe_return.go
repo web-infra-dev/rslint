@@ -61,6 +61,11 @@ func isSingleDeclNonContextualFunction(fn *ast.Node) bool {
 		fn.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) != 0 {
 		return false
 	}
+	// Computed method names can have overloads merged lazily by the checker
+	// even when the binder symbol on the implementation has a single declaration.
+	if fn.Kind == ast.KindMethodDeclaration && (fn.Name() == nil || ast.IsComputedPropertyName(fn.Name())) {
+		return false
+	}
 	sym := fn.Symbol()
 	return sym != nil &&
 		len(sym.Declarations()) == 1 &&

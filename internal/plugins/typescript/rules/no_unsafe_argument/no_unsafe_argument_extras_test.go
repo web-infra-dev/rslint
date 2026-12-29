@@ -2102,6 +2102,19 @@ runProp({
     useString(ad.id);
   },
 });
+
+// High-fanout nested TypeReferences must bail via the visit budget without exponential traversal.
+type Tuple10<T> = [T, T, T, T, T, T, T, T, T, T];
+type Many<T> = [
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+];
+declare function makeMany<T>(x: T): Many<T>;
+declare function acceptWideMany(x: Many<Many<Many<number>>>): void;
+declare function acceptUnknown(x: unknown): void;
+const many3 = makeMany(makeMany(makeMany(1)));
+acceptWideMany(many3);
+acceptUnknown(many3);
 `,
 		},
 	}

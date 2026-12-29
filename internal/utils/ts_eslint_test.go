@@ -2071,6 +2071,15 @@ const vInferredArraySafe = ["a", "b"];
 const vInferredArrayAny = [vAny];
 const vInferredDepth3Arr = [[vStringArr]];
 const vInferredDepth4Safe = [[[vStringArr]]];
+type Tuple10<T> = [T, T, T, T, T, T, T, T, T, T];
+type Many<T> = [
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+  ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>, ...Tuple10<T>,
+];
+declare function makeTen<T>(x: T): Tuple10<T>;
+declare function makeMany<T>(x: T): Many<T>;
+const vWideTen3 = makeTen(makeTen(makeTen(1)));
+const vWideMany3 = makeMany(makeMany(makeMany(1)));
 `
 	sf, tc, done := compileTestProgramForTypes(t, code)
 	defer done()
@@ -2122,6 +2131,9 @@ const vInferredDepth4Safe = [[[vStringArr]]];
 		{"vInferredDepth3Arr", false},
 		// 4 nested non-deferred Array TypeReferences exceed maxTypeReferenceAnyDepth (3).
 		{"vInferredDepth4Safe", true},
+		// High-fanout nested TypeReferences hit maxTypeReferenceAnyVisits and bail conservatively.
+		{"vWideTen3", true},
+		{"vWideMany3", true},
 	}
 
 	for _, tcCase := range cases {
