@@ -47,70 +47,68 @@ const (
 	variableTypeVariable         variableType = "variable"
 )
 
+type declRootNameKey struct {
+	root *ast.Node
+	name string
+}
+
 type analysisContext struct {
-	allUsages              map[*ast.Symbol][]*ast.Node
-	writeRefs              map[*ast.Symbol][]*ast.Node
-	localExportTargets     map[*ast.Symbol]bool
-	globalRefsByName       map[string][]*ast.Node
-	usageSymbolsByDeclRoot map[*ast.Node][]*ast.Symbol
-	seenMergedSymbols      map[*ast.Symbol]bool
-	reporter               *diagnosticReporter
-	tokens                 []utils.SourceToken
+	allUsages               map[*ast.Symbol][]*ast.Node
+	writeRefs               map[*ast.Symbol][]*ast.Node
+	localExportTargets      map[*ast.Symbol]bool
+	globalRefsByName        map[string][]*ast.Node
+	usagesByDeclRootAndName map[declRootNameKey][]*ast.Node
+	seenMergedSymbols       map[*ast.Symbol]bool
+	reporter                *diagnosticReporter
+	tokens                  []utils.SourceToken
 }
 
 func (ac *analysisContext) usagesForDefinition(definition *ast.Node, name string) []*ast.Node {
 	if definition == nil {
 		return nil
 	}
-	if ac.usageSymbolsByDeclRoot == nil {
-		ac.usageSymbolsByDeclRoot = make(map[*ast.Node][]*ast.Symbol, len(ac.allUsages))
-		for usageSym := range ac.allUsages {
-			for _, decl := range usageSym.Declarations() {
+	if ac.usagesByDeclRootAndName == nil {
+		ac.usagesByDeclRootAndName = make(map[declRootNameKey][]*ast.Node, len(ac.allUsages))
+		for usageSym, nodes := range ac.allUsages {
+			decls := usageSym.Declarations()
+			if len(decls) == 0 || len(nodes) == 0 {
+				continue
+			}
+			if len(decls) == 1 {
+				if decl := decls[0]; decl != nil {
+					root := ast.GetRootDeclaration(decl)
+					for _, ref := range nodes {
+						if ast.IsIdentifier(ref) {
+							key := declRootNameKey{root: root, name: ref.Text()}
+							ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], ref)
+						}
+					}
+				}
+				continue
+			}
+			seenRoots := make(map[*ast.Node]struct{}, len(decls))
+			for _, decl := range decls {
 				if decl == nil {
 					continue
 				}
-				ac.usageSymbolsByDeclRoot[decl] = append(ac.usageSymbolsByDeclRoot[decl], usageSym)
-				if root := ast.GetRootDeclaration(decl); root != nil && root != decl {
-					ac.usageSymbolsByDeclRoot[root] = append(ac.usageSymbolsByDeclRoot[root], usageSym)
+				root := ast.GetRootDeclaration(decl)
+				if _, dup := seenRoots[root]; dup {
+					continue
+				}
+				seenRoots[root] = struct{}{}
+				for _, ref := range nodes {
+					if ast.IsIdentifier(ref) {
+						key := declRootNameKey{root: root, name: ref.Text()}
+						ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], ref)
+					}
 				}
 			}
 		}
 	}
-	root := ast.GetRootDeclaration(definition)
-	symbols := ac.usageSymbolsByDeclRoot[definition]
-	var extraSymbols []*ast.Symbol
-	if root != nil && root != definition {
-		extraSymbols = ac.usageSymbolsByDeclRoot[root]
-	}
-	if len(symbols) == 0 && len(extraSymbols) == 0 {
-		return nil
-	}
-	var result []*ast.Node
-	var seen map[*ast.Symbol]bool
-	needDedup := len(symbols)+len(extraSymbols) > 1
-	appendSym := func(usageSym *ast.Symbol) {
-		if needDedup {
-			if seen == nil {
-				seen = make(map[*ast.Symbol]bool, len(symbols)+len(extraSymbols))
-			}
-			if seen[usageSym] {
-				return
-			}
-			seen[usageSym] = true
-		}
-		for _, ref := range ac.allUsages[usageSym] {
-			if ast.IsIdentifier(ref) && ref.Text() == name {
-				result = append(result, ref)
-			}
-		}
-	}
-	for _, usageSym := range symbols {
-		appendSym(usageSym)
-	}
-	for _, usageSym := range extraSymbols {
-		appendSym(usageSym)
-	}
-	return result
+	return ac.usagesByDeclRootAndName[declRootNameKey{
+		root: ast.GetRootDeclaration(definition),
+		name: name,
+	}]
 }
 
 func (ac *analysisContext) ensureTokens(sourceFile *ast.SourceFile) {

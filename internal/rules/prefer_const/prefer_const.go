@@ -40,11 +40,13 @@ func parseOptions(options []any) preferConstOptions {
 // candidateInfo holds information about a single binding name candidate.
 
 type candidateInfo struct {
-	nameNode       *ast.Node
-	declNode       *ast.Node
-	symbol         *ast.Symbol
-	reportNode     *ast.Node // node to report on (may differ from nameNode for uninitialized vars)
-	hasInitializer bool
+	nameNode              *ast.Node
+	declNode              *ast.Node
+	symbol                *ast.Symbol
+	singleWriteNode       *ast.Node // populated for uninitialized single-write same-block candidates
+	reportNode            *ast.Node // node to report on (may differ from nameNode for uninitialized vars)
+	hasInitializer        bool
+	readBeforeFirstAssign bool
 }
 
 type destructuringGroup struct {
@@ -245,12 +247,233 @@ func (s *preferConstState) visitForInOrOfStatement(node *ast.Node) {
 }
 
 func (s *preferConstState) finish() {
+	s.resolveUninitializedReads()
 	// Declaration lists and destructuring groups are appended in the same AST
 	// traversal order, so a single cursor can consume each sparse group once.
 	destructuringGroupIndex := 0
 	for i := range s.declarationLists {
 		s.finishDeclarationList(&s.declarationLists[i], &destructuringGroupIndex)
 	}
+}
+
+type pendingReadCheck struct {
+	candidateIndex int
+	symbol         *ast.Symbol
+	writeNode      *ast.Node
+	minPos         int
+	maxPos         int
+	hasMaxPos      bool
+	resolved       bool
+}
+
+// resolveUninitializedReads finds all uninitialized `let` candidates whose sole
+// write is a standalone assignment in the same block, and resolves their
+// read-before-assign status in a single shared AST walk so blocks (or nested
+// blocks) with many uninitialized variables are scanned once rather than once
+// per candidate.
+func (s *preferConstState) resolveUninitializedReads() {
+	var pending []pendingReadCheck
+	var singleScopeNode *ast.Node
+	sameScope := true
+	globalMinPos := 0
+	globalMaxPos := 0
+	hasGlobalMaxPos := true
+
+	for i := range s.candidates {
+		candidate := &s.candidates[i]
+		if candidate.hasInitializer || candidate.symbol == nil {
+			continue
+		}
+		if s.ctx.IsExportedGlobalBinding(candidate.symbol, candidate.nameNode.Text()) {
+			continue
+		}
+		info := s.symbols[candidate.symbol]
+		if info.writeCount != 1 {
+			continue
+		}
+		writeNode, declBlock := findWriteInSameBlock(info.firstWrite, candidate.declNode, s.ctx)
+		if writeNode == nil || declBlock == nil {
+			continue
+		}
+		candidate.singleWriteNode = writeNode
+
+		scopeNode := declBlock
+		if scopeNode.Kind == ast.KindCaseClause || scopeNode.Kind == ast.KindDefaultClause {
+			if scopeNode.Parent != nil {
+				scopeNode = scopeNode.Parent
+			}
+		}
+		minPos := candidate.declNode.Pos()
+		maxPos := writeNode.Pos()
+		hasMaxPos := maxPos >= minPos
+
+		if len(pending) == 0 {
+			singleScopeNode = scopeNode
+			globalMinPos = minPos
+			globalMaxPos = maxPos
+			hasGlobalMaxPos = hasMaxPos
+		} else {
+			if scopeNode != singleScopeNode {
+				sameScope = false
+			}
+			if minPos < globalMinPos {
+				globalMinPos = minPos
+			}
+			if !hasMaxPos {
+				hasGlobalMaxPos = false
+			} else if hasGlobalMaxPos && maxPos > globalMaxPos {
+				globalMaxPos = maxPos
+			}
+		}
+		pending = append(pending, pendingReadCheck{
+			candidateIndex: i,
+			symbol:         candidate.symbol,
+			writeNode:      writeNode,
+			minPos:         minPos,
+			maxPos:         maxPos,
+			hasMaxPos:      hasMaxPos,
+		})
+	}
+
+	if len(pending) == 0 {
+		return
+	}
+
+	walkRoot := singleScopeNode
+	if !sameScope && s.ctx.SourceFile != nil {
+		walkRoot = s.ctx.SourceFile.AsNode()
+	}
+
+	// Fast path for a single candidate avoids allocating lookup maps.
+	if len(pending) == 1 {
+		c := &pending[0]
+		name := s.candidates[c.candidateIndex].nameNode.Text()
+		walkPrunedIdentifiers(walkRoot, c.minPos, c.hasMaxPos, c.maxPos, func(n *ast.Node) bool {
+			if n != c.writeNode && n.Pos() >= c.minPos && (!c.hasMaxPos || n.Pos() < c.maxPos) &&
+				n.AsIdentifier().Text == name &&
+				s.ctx.Refs.ResolveInFile(n) == c.symbol {
+				s.candidates[c.candidateIndex].readBeforeFirstAssign = true
+				return true
+			}
+			return false
+		})
+		return
+	}
+
+	names := make(map[string]struct{}, len(pending))
+	bySymbol := make(map[*ast.Symbol][]int, len(pending))
+	for i := range pending {
+		c := &pending[i]
+		names[s.candidates[c.candidateIndex].nameNode.Text()] = struct{}{}
+		bySymbol[c.symbol] = append(bySymbol[c.symbol], i)
+	}
+
+	remaining := len(pending)
+	walkPrunedIdentifiers(walkRoot, globalMinPos, hasGlobalMaxPos, globalMaxPos, func(n *ast.Node) bool {
+		if _, ok := names[n.AsIdentifier().Text]; !ok {
+			return false
+		}
+		sym := s.ctx.Refs.ResolveInFile(n)
+		if sym == nil {
+			return false
+		}
+		indices := bySymbol[sym]
+		if len(indices) == 0 {
+			return false
+		}
+		pos := n.Pos()
+		for _, idx := range indices {
+			c := &pending[idx]
+			if c.resolved {
+				continue
+			}
+			if n != c.writeNode && pos >= c.minPos && (!c.hasMaxPos || pos < c.maxPos) {
+				s.candidates[c.candidateIndex].readBeforeFirstAssign = true
+				c.resolved = true
+				remaining--
+			}
+		}
+		return remaining == 0
+	})
+}
+
+// walkPrunedIdentifiers walks reference-capable identifiers under root within
+// [minPos, maxPos) (or [minPos, +∞) when hasMaxPos is false), pruning
+// non-reference subtrees and stopping early when visitIdent returns true.
+func walkPrunedIdentifiers(root *ast.Node, minPos int, hasMaxPos bool, maxPos int, visitIdent func(*ast.Node) bool) {
+	stopped := false
+	var walk func(*ast.Node) bool
+	walk = func(n *ast.Node) bool {
+		if stopped || n == nil {
+			return stopped
+		}
+		if n.End() < minPos || (hasMaxPos && n.Pos() >= maxPos) {
+			return false
+		}
+		switch n.Kind {
+		case ast.KindIdentifier:
+			if visitIdent(n) {
+				stopped = true
+				return true
+			}
+			return false
+		case ast.KindNumericLiteral,
+			ast.KindBigIntLiteral,
+			ast.KindStringLiteral,
+			ast.KindNoSubstitutionTemplateLiteral,
+			ast.KindRegularExpressionLiteral,
+			ast.KindPrivateIdentifier,
+			ast.KindTrueKeyword,
+			ast.KindFalseKeyword,
+			ast.KindNullKeyword,
+			ast.KindThisKeyword,
+			ast.KindSuperKeyword,
+			ast.KindJsxText,
+			ast.KindJsxTextAllWhiteSpaces,
+			ast.KindEmptyStatement,
+			ast.KindDebuggerStatement,
+			ast.KindEndOfFile,
+			ast.KindJSDoc:
+			return false
+		case ast.KindPropertyAccessExpression:
+			if pa := n.AsPropertyAccessExpression(); pa != nil {
+				return walk(pa.Expression)
+			}
+			return false
+		case ast.KindPropertyAssignment:
+			if pa := n.AsPropertyAssignment(); pa != nil {
+				if mods := pa.Modifiers(); mods != nil {
+					for _, mod := range mods.Nodes {
+						if walk(mod) {
+							return true
+						}
+					}
+				}
+				if propName := pa.Name(); propName != nil && propName.Kind == ast.KindComputedPropertyName {
+					if walk(propName) {
+						return true
+					}
+				}
+				if walk(pa.Type) {
+					return true
+				}
+				return walk(pa.Initializer)
+			}
+			return false
+		case ast.KindQualifiedName:
+			if qn := n.AsQualifiedName(); qn != nil {
+				return walk(qn.Left)
+			}
+			return false
+		case ast.KindJsxAttribute:
+			if attr := n.AsJsxAttribute(); attr != nil {
+				return walk(attr.Initializer)
+			}
+			return false
+		}
+		return n.ForEachChild(walk)
+	}
+	walk(root)
 }
 
 func (s *preferConstState) finishDeclarationList(list *declarationListInfo, destructuringGroupIndex *int) {
@@ -330,74 +553,25 @@ func (s *preferConstState) shouldReport(candidate *candidateInfo) bool {
 	if candidate.symbol == nil {
 		return false
 	}
-	// A global listed by `/* exported */` is shared with separately loaded
-	// files, any of which may reassign it, so upstream declines to judge
-	// whether it could be `const`.
-	if s.ctx.IsExportedGlobalBinding(candidate.symbol, candidate.nameNode.Text()) {
-		return false
-	}
-	info := s.symbols[candidate.symbol]
 	if candidate.hasInitializer {
-		return info.writeCount == 0
-	}
-	if info.writeCount != 1 {
-		return false
-	}
-
-	writeNode, declBlock := findWriteInSameBlock(info.firstWrite, candidate.declNode, s.ctx)
-	if writeNode == nil {
-		return false
-	}
-	readBeforeFirstAssign := s.hasReadBeforeFirstAssign(candidate, writeNode, declBlock)
-	if !readBeforeFirstAssign {
-		candidate.reportNode = writeNode
-	}
-	return !s.opts.ignoreReadBeforeAssign || !readBeforeFirstAssign
-}
-
-// hasReadBeforeFirstAssign reports whether candidate's symbol is read at or
-// after its declaration and before its sole write (or anywhere after its
-// declaration when that sole write preceded the declaration). Because the
-// candidate is a `let` declared inside declBlock and writeNode is a direct
-// statement of declBlock, any such read lies within declBlock's lexical scope
-// inside the [minPos, maxPos) span.
-func (s *preferConstState) hasReadBeforeFirstAssign(candidate *candidateInfo, writeNode *ast.Node, declBlock *ast.Node) bool {
-	if declBlock == nil || candidate.symbol == nil {
-		return false
-	}
-	scopeNode := declBlock
-	if scopeNode.Kind == ast.KindCaseClause || scopeNode.Kind == ast.KindDefaultClause {
-		if scopeNode.Parent != nil {
-			scopeNode = scopeNode.Parent
-		}
-	}
-	name := candidate.nameNode.Text()
-	minPos := candidate.declNode.Pos()
-	hasMaxPos := writeNode.Pos() >= minPos
-	maxPos := writeNode.Pos()
-
-	found := false
-	var walk func(*ast.Node) bool
-	walk = func(n *ast.Node) bool {
-		if found || n == nil {
-			return found
-		}
-		if n.End() < minPos || (hasMaxPos && n.Pos() >= maxPos) {
+		// A global listed by `/* exported */` is shared with separately loaded
+		// files, any of which may reassign it, so upstream declines to judge
+		// whether it could be `const`.
+		if s.ctx.IsExportedGlobalBinding(candidate.symbol, candidate.nameNode.Text()) {
 			return false
 		}
-		if n.Kind == ast.KindIdentifier {
-			if n != writeNode && n.Pos() >= minPos && (!hasMaxPos || n.Pos() < maxPos) &&
-				n.AsIdentifier().Text == name &&
-				s.ctx.Refs.ResolveInFile(n) == candidate.symbol {
-				found = true
-				return true
-			}
-			return false
-		}
-		return n.ForEachChild(walk)
+		return s.symbols[candidate.symbol].writeCount == 0
 	}
-	walk(scopeNode)
-	return found
+	// Uninitialized candidates were already filtered for exported globals,
+	// writeCount == 1, and same-block standalone writes in
+	// resolveUninitializedReads.
+	if candidate.singleWriteNode == nil {
+		return false
+	}
+	if !candidate.readBeforeFirstAssign {
+		candidate.reportNode = candidate.singleWriteNode
+	}
+	return !s.opts.ignoreReadBeforeAssign || !candidate.readBeforeFirstAssign
 }
 
 // isInForStatement checks if a VariableDeclarationList is the initializer of a regular for statement.

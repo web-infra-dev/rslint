@@ -4,6 +4,7 @@
 package no_unused_vars
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -841,4 +842,55 @@ func TestEnumMemberNameMatchesTSBinder(t *testing.T) {
 			t.Errorf("enumMemberName(%q) = (%q, %v), want (%q, %v)", tc.code, got, ok, tc.want, tc.wantOK)
 		}
 	}
+}
+
+func TestNoUnusedVarsLargeDestructuringFallback(t *testing.T) {
+	const count = 256
+	var bindings []string
+	var uses []string
+	for i := range count {
+		bindings = append(bindings, fmt.Sprintf("v%d", i), fmt.Sprintf("_v%d", i))
+		uses = append(uses, fmt.Sprintf("v%d", i))
+	}
+	validCode := fmt.Sprintf(
+		"const { %s } = source;\nuse(%s);\n",
+		strings.Join(bindings, ", "),
+		strings.Join(uses, ", "),
+	)
+	invalidCode := fmt.Sprintf(
+		"const { %s, extraUnused } = source;\nuse(%s);\n",
+		strings.Join(bindings, ", "),
+		strings.Join(uses, ", "),
+	)
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    validCode,
+				Options: []any{map[string]any{"varsIgnorePattern": "^_"}},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    invalidCode,
+				Options: []any{map[string]any{"varsIgnorePattern": "^_"}},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "unusedVar",
+						Message:   "'extraUnused' is assigned a value but never used. Allowed unused vars must match /^_/u.",
+						Suggestions: []rule_tester.InvalidTestCaseSuggestion{
+							{
+								MessageId: "removeVar",
+								Output:    validCode,
+							},
+						},
+					},
+				},
+			},
+		},
+	)
 }

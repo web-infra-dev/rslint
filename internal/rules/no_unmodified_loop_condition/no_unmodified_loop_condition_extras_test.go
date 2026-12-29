@@ -4,6 +4,7 @@
 package no_unmodified_loop_condition
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -402,6 +403,48 @@ func TestNoUnmodifiedLoopConditionExtras(t *testing.T) {
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "loopConditionNotModified", Line: 1, Column: 24},
 				},
+			},
+		},
+	)
+}
+
+func TestNoUnmodifiedLoopConditionManySharedLoops(t *testing.T) {
+	const count = 256
+	manyDirectLoops := "let i = 0;\n" + strings.Repeat("for (i = 0; i < 10; i++) {}\n", count)
+	manyDirectPlusUnmodified := manyDirectLoops + "for (i = 0; i < 10; ) {}\n"
+	manyExternalFuncLoops := "let x = 0;\nfunction inc() { x++; x += 1; }\n" +
+		strings.Repeat("while (x < 10) { inc(); }\n", count)
+	manyExternalFuncUncalled := "let x = 0;\nfunction inc() { x++; x += 1; }\n" +
+		strings.Repeat("while (x < 10) {}\n", 8)
+
+	var uncalledErrors []rule_tester.InvalidTestCaseError
+	for i := range 8 {
+		uncalledErrors = append(uncalledErrors, rule_tester.InvalidTestCaseError{
+			MessageId: "loopConditionNotModified",
+			Line:      3 + i,
+			Column:    8,
+		})
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnmodifiedLoopConditionRule,
+		[]rule_tester.ValidTestCase{
+			{Code: manyDirectLoops},
+			{Code: manyExternalFuncLoops},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: manyDirectPlusUnmodified,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "loopConditionNotModified", Line: count + 2, Column: 13},
+				},
+			},
+			{
+				Code:   manyExternalFuncUncalled,
+				Errors: uncalledErrors,
 			},
 		},
 	)
