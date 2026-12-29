@@ -2,6 +2,7 @@ package no_unused_labels
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -9,12 +10,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
-
-type labelScope struct {
-	label string
-	used  bool
-	upper *labelScope
-}
 
 func buildUnusedMessage(name string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -88,69 +83,108 @@ func isFixable(ctx rule.RuleContext, node *ast.Node) bool {
 	return !isPotentialDirectiveLabel(node)
 }
 
+type trackedLabel struct {
+	node *ast.Node
+	end  int
+	used bool
+}
+
 // https://eslint.org/docs/latest/rules/no-unused-labels
 var NoUnusedLabelsRule = rule.Rule{
 	Name:   "no-unused-labels",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var scopeInfo *labelScope
+		var allLabels []trackedLabel
+		var activeByName map[string][]int
 
-		enterLabeledScope := func(node *ast.Node) {
+		markAsUsed := func(pos int, labelNode *ast.Node) {
+			if labelNode == nil || len(activeByName) == 0 {
+				return
+			}
+			name := labelNode.Text()
+			stack := activeByName[name]
+			if len(stack) == 0 {
+				return
+			}
+			for len(stack) > 0 && allLabels[stack[len(stack)-1]].end <= pos {
+				stack = stack[:len(stack)-1]
+			}
+			activeByName[name] = stack
+			if len(stack) == 0 {
+				return
+			}
+			allLabels[stack[len(stack)-1]].used = true
+		}
+
+		reportUnused := func(node *ast.Node) {
 			ls := node.AsLabeledStatement()
-			scopeInfo = &labelScope{
-				label: ls.Label.Text(),
-				used:  false,
-				upper: scopeInfo,
-			}
-		}
-
-		exitLabeledScope := func(node *ast.Node) {
-			if scopeInfo == nil {
-				return
-			}
-
-			current := scopeInfo
-			if !current.used {
-				msg := buildUnusedMessage(current.label)
-				if isFixable(ctx, node) {
-					ls := node.AsLabeledStatement()
-					start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-					end := scanner.SkipTrivia(ctx.SourceFile.Text(), ls.Statement.Pos())
-					ctx.ReportNodeWithFixes(
-						ls.Label,
-						msg,
-						rule.RuleFixRemoveRange(core.NewTextRange(start, end)),
-					)
-				} else {
-					ctx.ReportNode(node.AsLabeledStatement().Label, msg)
-				}
-			}
-
-			scopeInfo = current.upper
-		}
-
-		markAsUsed := func(labelNode *ast.Node) {
-			if labelNode == nil {
-				return
-			}
-
-			label := labelNode.Text()
-			for info := scopeInfo; info != nil; info = info.upper {
-				if info.label == label {
-					info.used = true
-					return
-				}
+			msg := buildUnusedMessage(ls.Label.Text())
+			if isFixable(ctx, node) {
+				start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+				end := scanner.SkipTrivia(ctx.SourceFile.Text(), ls.Statement.Pos())
+				ctx.ReportNodeWithFixes(
+					ls.Label,
+					msg,
+					rule.RuleFixRemoveRange(core.NewTextRange(start, end)),
+				)
+			} else {
+				ctx.ReportNode(ls.Label, msg)
 			}
 		}
 
 		return rule.RuleListeners{
-			ast.KindLabeledStatement:                      enterLabeledScope,
-			rule.ListenerOnExit(ast.KindLabeledStatement): exitLabeledScope,
+			ast.KindLabeledStatement: func(node *ast.Node) {
+				ls := node.AsLabeledStatement()
+				if ls == nil || ls.Label == nil {
+					return
+				}
+				name := ls.Label.Text()
+				pos := node.Pos()
+				if activeByName == nil {
+					activeByName = make(map[string][]int, 4)
+				}
+				stack := activeByName[name]
+				for len(stack) > 0 && allLabels[stack[len(stack)-1]].end <= pos {
+					stack = stack[:len(stack)-1]
+				}
+				idx := len(allLabels)
+				allLabels = append(allLabels, trackedLabel{
+					node: node,
+					end:  node.End(),
+				})
+				activeByName[name] = append(stack, idx)
+			},
 			ast.KindBreakStatement: func(node *ast.Node) {
-				markAsUsed(node.AsBreakStatement().Label)
+				markAsUsed(node.Pos(), node.AsBreakStatement().Label)
 			},
 			ast.KindContinueStatement: func(node *ast.Node) {
-				markAsUsed(node.AsContinueStatement().Label)
+				markAsUsed(node.Pos(), node.AsContinueStatement().Label)
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(allLabels) == 0 {
+					return
+				}
+				var unused []*ast.Node
+				for i := range allLabels {
+					if !allLabels[i].used {
+						unused = append(unused, allLabels[i].node)
+					}
+				}
+				if len(unused) > 1 {
+					// Preserve exact post-order (inner before outer) matching exit-listener order.
+					sort.Slice(unused, func(i, j int) bool {
+						a, b := unused[i], unused[j]
+						if a.End() != b.End() {
+							return a.End() < b.End()
+						}
+						return a.Pos() > b.Pos()
+					})
+				}
+				for _, node := range unused {
+					reportUnused(node)
+				}
+				allLabels = nil
+				activeByName = nil
 			},
 		}
 	},

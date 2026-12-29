@@ -1,6 +1,8 @@
 package no_restricted_globals
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -431,4 +433,191 @@ func TestNoRestrictedGlobalsOptionsCachePerFileIsolation(t *testing.T) {
 	if got := runWithWindow(rule.GlobalAccessReadonly); got != 1 {
 		t.Fatalf("with window readonly again: got %d diagnostics, want 1", got)
 	}
+}
+
+func TestNoRestrictedGlobalsLongExpressionAndNestedNamedExprSpans(t *testing.T) {
+	terms := make([]string, 256)
+	for i := range terms {
+		terms[i] = "window.innerWidth"
+	}
+	longValid := "const total = " + strings.Join(terms, " + ") + ";"
+	longInvalid := longValid + "\nwindow.foo();"
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoRestrictedGlobalsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code: longValid,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+			// Nested named FunctionExpressions with the same name as a global object:
+			// both inner and outer references remain shadowed.
+			{
+				Code: `const f = function window() {
+  const g = function window() {
+    window.foo();
+  };
+  window.foo();
+  return g;
+};`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: longInvalid,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 2, Column: 8, EndLine: 2, EndColumn: 11},
+				},
+			},
+			// After nested named FunctionExpression / ClassExpression spans expire,
+			// subsequent references resolve to the global object again.
+			{
+				Code: `const f = function window() {
+  const g = class window {
+    m() { window.foo(); }
+  };
+  window.foo();
+  return g;
+};
+window.foo();`,
+				Options: []interface{}{map[string]interface{}{
+					"globals":           []interface{}{"foo"},
+					"checkGlobalObject": true,
+				}},
+				Globals: map[string]any{"window": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 8, Column: 8, EndLine: 8, EndColumn: 11},
+				},
+			},
+		},
+	)
+}
+
+type countingInlineGlobalsLoader struct {
+	loads   int
+	globals map[string]rule.GlobalAccess
+}
+
+func (l *countingInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+	l.loads++
+	return l.globals, nil
+}
+
+// TestNoRestrictedGlobalsLargeGlobalObjectsLazyLoading verifies that large
+// globalObjects lists (>8 names) skip upfront full-file scans and eager
+// ctx.Globals.Access calls, resolving global declarations lazily only on
+// matching identifier references while preserving full behavioral parity.
+func TestNoRestrictedGlobalsLargeGlobalObjectsLazyLoading(t *testing.T) {
+	const customCount = 36
+	customGlobalObjects := make([]any, customCount)
+	for i := range customCount {
+		customGlobalObjects[i] = fmt.Sprintf("customGlobal%d", i)
+	}
+	opts := []any{map[string]any{
+		"globals":           []any{"foo"},
+		"checkGlobalObject": true,
+		"globalObjects":     customGlobalObjects,
+	}}
+
+	runWithLazyGlobals := func(source string, inline map[string]rule.GlobalAccess) (int, int) {
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/lazy.ts", PathKey: "/lazy.ts"}, source, core.ScriptKindTS)
+		binder.BindSourceFile(file)
+		loader := &countingInlineGlobalsLoader{globals: inline}
+		diagnostics := 0
+		ctx := (rule.RuleContext{
+			SourceFile: file,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, loader),
+		}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			diagnostics++
+		})
+		listeners := NoRestrictedGlobalsRule.Run(ctx, opts)
+		if len(listeners) == 0 {
+			return diagnostics, loader.loads
+		}
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+			return false
+		}
+		walk(file.AsNode())
+		return diagnostics, loader.loads
+	}
+
+	inline := map[string]rule.GlobalAccess{
+		"customGlobal5": rule.GlobalAccessReadonly,
+		"customGlobal6": rule.GlobalAccessOff,
+		"customGlobal7": rule.GlobalAccessReadonly,
+	}
+
+	// File with no configured global-object references: zero inline global loads.
+	if diags, loads := runWithLazyGlobals(`const x = 1; bar.baz();`, inline); diags != 0 || loads != 0 {
+		t.Fatalf("unrelated file: got diags=%d loads=%d, want 0, 0", diags, loads)
+	}
+
+	// Property names matching configured global objects do not trigger global loads.
+	if diags, loads := runWithLazyGlobals(`const obj = { customGlobal5: 1 }; obj.customGlobal5;`, inline); diags != 0 || loads != 0 {
+		t.Fatalf("property-name collision: got diags=%d loads=%d, want 0, 0", diags, loads)
+	}
+
+	// Declared vs off custom global objects resolve lazily on first identifier hit,
+	// and subsequent declared global objects preserve locals-binding results.
+	code := `
+function f(customGlobal5: any) { customGlobal5.foo(); }
+const g = function customGlobal7() { customGlobal7.foo(); };
+customGlobal5.foo();
+customGlobal6.foo();
+customGlobal7.foo();
+customGlobal8.foo();
+`
+	if diags, loads := runWithLazyGlobals(code, inline); diags != 2 || loads != 1 {
+		t.Fatalf("large custom globalObjects parity: got diags=%d loads=%d, want 2, 1", diags, loads)
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoRestrictedGlobalsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    `customGlobal6.foo(); customGlobal8.foo();`,
+				Options: opts,
+				Globals: map[string]any{"customGlobal5": "readonly", "customGlobal6": "off"},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    code,
+				Options: opts,
+				Globals: map[string]any{"customGlobal5": "readonly", "customGlobal6": "off", "customGlobal7": "readonly"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Line: 4, Column: 15, EndLine: 4, EndColumn: 18},
+					{MessageId: "defaultMessage", Line: 6, Column: 15, EndLine: 6, EndColumn: 18},
+				},
+			},
+		},
+	)
 }

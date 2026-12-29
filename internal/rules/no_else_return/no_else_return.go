@@ -2,6 +2,7 @@ package no_else_return
 
 import (
 	_ "embed"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -33,6 +34,11 @@ var unexpectedMessage = rule.RuleMessage{
 	Description: "Unnecessary 'else' after 'return'.",
 }
 
+type pendingElseReturn struct {
+	ifNode   *ast.Node
+	elseNode *ast.Node
+}
+
 // https://eslint.org/docs/latest/rules/no-else-return
 var NoElseReturnRule = rule.Rule{
 	Name:   "no-else-return",
@@ -43,14 +49,37 @@ var NoElseReturnRule = rule.Rule{
 		}
 		ruleCtx := ctx
 		opts := parseOptions(ruleOptions)
-		check := checkIfWithoutElse
+		findElse := findUnnecessaryElseWithoutElseIf
 		if !opts.allowElseIf {
-			check = checkIfWithElse
+			findElse = findUnnecessaryElseWithElseIf
 		}
+		var pending []pendingElseReturn
 
 		return rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindIfStatement): func(node *ast.Node) {
-				check(ruleCtx, node)
+			ast.KindIfStatement: func(node *ast.Node) {
+				if elseNode := findElse(node); elseNode != nil {
+					pending = append(pending, pendingElseReturn{ifNode: node, elseNode: elseNode})
+				}
+			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				if len(pending) > 1 {
+					// Preserve exact IfStatement post-order so nested diagnostics and
+					// overlapping autofix passes match IfStatement:exit order.
+					sort.Slice(pending, func(i, j int) bool {
+						a, b := pending[i].ifNode, pending[j].ifNode
+						if a.End() != b.End() {
+							return a.End() < b.End()
+						}
+						return a.Pos() > b.Pos()
+					})
+				}
+				for _, item := range pending {
+					displayReport(ruleCtx, item.elseNode)
+				}
+				pending = nil
 			},
 		}
 	},
@@ -113,40 +142,39 @@ func alwaysReturns(node *ast.Node) bool {
 	return checkForReturnOrIf(node)
 }
 
-func checkIfWithoutElse(ctx rule.RuleContext, node *ast.Node) {
+func findUnnecessaryElseWithoutElseIf(node *ast.Node) *ast.Node {
 	if !isStatementListParent(node.Parent) {
-		return
+		return nil
 	}
 
 	var alternate *ast.Node
 	for current := node; current != nil && current.Kind == ast.KindIfStatement; {
 		ifStmt := current.AsIfStatement()
 		if ifStmt == nil || ifStmt.ElseStatement == nil {
-			return
+			return nil
 		}
 		if !alwaysReturns(ifStmt.ThenStatement) {
-			return
+			return nil
 		}
 		alternate = ifStmt.ElseStatement
 		current = ifStmt.ElseStatement
 	}
 
-	if alternate != nil {
-		displayReport(ctx, alternate)
-	}
+	return alternate
 }
 
-func checkIfWithElse(ctx rule.RuleContext, node *ast.Node) {
+func findUnnecessaryElseWithElseIf(node *ast.Node) *ast.Node {
 	if !isStatementListParent(node.Parent) {
-		return
+		return nil
 	}
 	ifStmt := node.AsIfStatement()
 	if ifStmt == nil || ifStmt.ElseStatement == nil {
-		return
+		return nil
 	}
 	if alwaysReturns(ifStmt.ThenStatement) {
-		displayReport(ctx, ifStmt.ElseStatement)
+		return ifStmt.ElseStatement
 	}
+	return nil
 }
 
 func displayReport(ctx rule.RuleContext, elseNode *ast.Node) {

@@ -978,9 +978,13 @@ var ObjectShorthandRule = rule.Rule{
 		}
 
 		if applyToMethods || applyToProps {
-			// Property-level checks on exit so that descendant-tracking for
-			// lexical identifiers inside arrow values is complete.
-			listeners[rule.ListenerOnExit(ast.KindPropertyAssignment)] = handleProperty
+			if lexical != nil {
+				// Property-level checks on exit so that descendant-tracking for
+				// lexical identifiers inside arrow values is complete.
+				listeners[rule.ListenerOnExit(ast.KindPropertyAssignment)] = handleProperty
+			} else {
+				listeners[ast.KindPropertyAssignment] = handleProperty
+			}
 		}
 
 		if applyNever {

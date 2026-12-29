@@ -1,6 +1,9 @@
 package no_unnecessary_array_flat_depth
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
@@ -110,6 +113,12 @@ func isSafeStaticPassThroughValue(
 	return safe
 }
 
+type pendingFlatDepthReport struct {
+	pos         int
+	depth       *ast.Node
+	rawArgument *ast.Node
+}
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v74.0.0/docs/rules/no-unnecessary-array-flat-depth.md
 var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-array-flat-depth",
@@ -119,10 +128,9 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 			return nil
 		}
 		oneArgument := 1
+		var pending []pendingFlatDepthReport
 		return rule.RuleListeners{
-			// Exit order keeps nested diagnostics in source order, matching ESLint's
-			// sorted public output while preserving ordinary sibling order.
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
+			ast.KindCallExpression: func(node *ast.Node) {
 				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
 					Method:              "flat",
 					ArgumentsLength:     &oneArgument,
@@ -143,9 +151,31 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredFixes(depth, unnecessaryDepthMessage, func() []rule.RuleFix {
-					return removeDepthArgumentFix(ctx.SourceFile, rawArgument)
+				pending = append(pending, pendingFlatDepthReport{
+					pos:         utils.TrimNodeTextRange(ctx.SourceFile, depth).Pos(),
+					depth:       depth,
+					rawArgument: rawArgument,
 				})
+			},
+			// Sort buffered reports by source position on EOF so nested chains
+			// (e.g. `arr.flat(1).flat(1)`) match ESLint's sorted public output
+			// without forcing full AST exit-listener traversal.
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				if len(pending) > 1 {
+					slices.SortStableFunc(pending, func(a, b pendingFlatDepthReport) int {
+						return cmp.Compare(a.pos, b.pos)
+					})
+				}
+				for _, report := range pending {
+					rawArgument := report.rawArgument
+					ctx.ReportNodeWithDeferredFixes(report.depth, unnecessaryDepthMessage, func() []rule.RuleFix {
+						return removeDepthArgumentFix(ctx.SourceFile, rawArgument)
+					})
+				}
+				pending = nil
 			},
 		}
 	},

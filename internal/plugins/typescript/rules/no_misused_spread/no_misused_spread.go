@@ -639,24 +639,28 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
+		var assignmentPatterns utils.AssignmentPatternCache
+
 		return rule.RuleListeners{
-			rule.ListenerOnNotAllowPattern(ast.KindSpreadElement): func(node *ast.Node) {
+			ast.KindSpreadElement: func(node *ast.Node) {
 				parent := node.Parent
 				if parent == nil {
 					return
 				}
 				switch parent.Kind {
 				case ast.KindArrayLiteralExpression:
-					checkArrayOrCallSpread(node)
+					if !assignmentPatterns.IsInAssignmentPattern(node) {
+						checkArrayOrCallSpread(node)
+					}
 				case ast.KindCallExpression:
 					if node != parent.Expression() {
 						checkArrayOrCallSpread(node)
 					}
 				}
 			},
-			rule.ListenerOnNotAllowPattern(ast.KindSpreadAssignment): func(node *ast.Node) {
+			ast.KindSpreadAssignment: func(node *ast.Node) {
 				parent := node.Parent
-				if parent != nil && parent.Kind == ast.KindObjectLiteralExpression {
+				if parent != nil && parent.Kind == ast.KindObjectLiteralExpression && !assignmentPatterns.IsInAssignmentPattern(node) {
 					checkObjectSpread(node, node.AsSpreadAssignment().Expression)
 				}
 			},

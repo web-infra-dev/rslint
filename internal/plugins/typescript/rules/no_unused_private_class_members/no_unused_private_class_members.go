@@ -3,6 +3,7 @@ package no_unused_private_class_members
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -75,6 +76,12 @@ var NoUnusedPrivateClassMembersRule = rule.CreateRule(rule.Rule{
 	Name:   "no-unused-private-class-members",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") ||
+			(ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 &&
+				!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "private")) {
+			return nil
+		}
+
 		// Root scope corresponds to upstream's IntermediateScope-for-Program:
 		// no `this` binding.
 		root := &thisScope{}

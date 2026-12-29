@@ -404,6 +404,9 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
+			return nil
+		}
 		var scopes []scopeInfo
 
 		enterFunction := func(node *ast.Node) {

@@ -1,6 +1,8 @@
 package no_lone_blocks
 
 import (
+	"sort"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -11,7 +13,7 @@ var NoLoneBlocksRule = rule.Rule{
 	Name:   "no-lone-blocks",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var loneBlocks []*ast.Node
+		var redundantBlocks []*ast.Node
 
 		report := func(node *ast.Node) {
 			parent := node.Parent
@@ -27,74 +29,77 @@ var NoLoneBlocksRule = rule.Rule{
 			})
 		}
 
-		isLoneBlock := func(node *ast.Node) bool {
+		isRedundantBlock := func(node *ast.Node) bool {
 			parent := node.Parent
 			if parent == nil {
 				return false
 			}
 			switch parent.Kind {
-			case ast.KindBlock, ast.KindSourceFile:
-				return true
+			case ast.KindBlock:
+				if parentBlock := parent.AsBlock(); parentBlock != nil && parentBlock.Statements != nil && len(parentBlock.Statements.Nodes) == 1 {
+					return true
+				}
+			case ast.KindSourceFile:
 			case ast.KindCaseClause, ast.KindDefaultClause:
 				clause := parent.CaseOrDefaultClauseData()
 				if clause == nil || clause.Statements == nil {
 					return false
 				}
 				statements := clause.Statements.Nodes
-				return len(statements) != 1 || statements[0] != node
+				if len(statements) == 1 && statements[0] == node {
+					return false
+				}
+			default:
+				return false
 			}
-			return false
-		}
 
-		markLoneBlock := func(node *ast.Node) {
-			if len(loneBlocks) == 0 {
-				return
+			block := node.AsBlock()
+			if block == nil || block.Statements == nil {
+				return true
 			}
-			if loneBlocks[len(loneBlocks)-1] == node.Parent {
-				loneBlocks = loneBlocks[:len(loneBlocks)-1]
+			for _, stmt := range block.Statements.Nodes {
+				switch stmt.Kind {
+				case ast.KindVariableStatement:
+					// let, const, using, and await using are block-scoped.
+					if varStmt := stmt.AsVariableStatement(); varStmt != nil && varStmt.DeclarationList != nil &&
+						varStmt.DeclarationList.Flags&ast.NodeFlagsBlockScoped != 0 {
+						return false
+					}
+				case ast.KindFunctionDeclaration:
+					if utils.IsInStrictModeWithSourceType(stmt, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
+						return false
+					}
+				case ast.KindClassDeclaration:
+					return false
+				}
 			}
+			return true
 		}
 
 		return rule.RuleListeners{
 			ast.KindBlock: func(node *ast.Node) {
-				if isLoneBlock(node) {
-					loneBlocks = append(loneBlocks, node)
+				if isRedundantBlock(node) {
+					redundantBlocks = append(redundantBlocks, node)
 				}
 			},
-			rule.ListenerOnExit(ast.KindBlock): func(node *ast.Node) {
-				if len(loneBlocks) > 0 && loneBlocks[len(loneBlocks)-1] == node {
-					loneBlocks = loneBlocks[:len(loneBlocks)-1]
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(redundantBlocks) == 0 {
+					return
+				}
+				if len(redundantBlocks) > 1 {
+					// Preserve exact post-order (inner before outer) matching exit-listener order.
+					sort.Slice(redundantBlocks, func(i, j int) bool {
+						a, b := redundantBlocks[i], redundantBlocks[j]
+						if a.End() != b.End() {
+							return a.End() < b.End()
+						}
+						return a.Pos() > b.Pos()
+					})
+				}
+				for _, node := range redundantBlocks {
 					report(node)
-					return
 				}
-				parent := node.Parent
-				if parent == nil {
-					return
-				}
-				if parent.Kind == ast.KindBlock {
-					parentBlock := parent.AsBlock()
-					if parentBlock != nil && parentBlock.Statements != nil && len(parentBlock.Statements.Nodes) == 1 {
-						report(node)
-					}
-				}
-			},
-			ast.KindVariableStatement: func(node *ast.Node) {
-				varStmt := node.AsVariableStatement()
-				if varStmt == nil || varStmt.DeclarationList == nil {
-					return
-				}
-				// let, const, using, and await using are block-scoped.
-				if varStmt.DeclarationList.Flags&ast.NodeFlagsBlockScoped != 0 {
-					markLoneBlock(node)
-				}
-			},
-			ast.KindFunctionDeclaration: func(node *ast.Node) {
-				if utils.IsInStrictModeWithSourceType(node, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
-					markLoneBlock(node)
-				}
-			},
-			ast.KindClassDeclaration: func(node *ast.Node) {
-				markLoneBlock(node)
+				redundantBlocks = nil
 			},
 		}
 	},

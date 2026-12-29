@@ -39,10 +39,11 @@ type unifyResult struct {
 }
 
 type overloadAnalyzer struct {
-	ctx      rule.RuleContext
-	options  unifiedSignaturesOptions
-	comments []*ast.CommentRange
-	tokens   *scanner.Scanner
+	ctx            rule.RuleContext
+	options        unifiedSignaturesOptions
+	comments       []*ast.CommentRange
+	commentsLoaded bool
+	tokens         *scanner.Scanner
 }
 
 var UnifiedSignaturesRule = rule.CreateRule(rule.Rule{
@@ -50,16 +51,13 @@ var UnifiedSignaturesRule = rule.CreateRule(rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		a := &overloadAnalyzer{ctx: ctx, options: parseOptions(options)}
-		if a.options.ignoreOverloadsWithDifferentJSDoc && ctx.Comments != nil {
-			a.comments = ctx.Comments.All()
-		}
 		a.checkScope(&ctx.SourceFile.Node)
 		checkScope := func(node *ast.Node) { a.checkScope(node) }
 		return rule.RuleListeners{
-			rule.ListenerOnExit(ast.KindClassDeclaration):     checkScope,
-			rule.ListenerOnExit(ast.KindInterfaceDeclaration): checkScope,
-			rule.ListenerOnExit(ast.KindModuleBlock):          checkScope,
-			rule.ListenerOnExit(ast.KindTypeLiteral):          checkScope,
+			ast.KindClassDeclaration:     checkScope,
+			ast.KindInterfaceDeclaration: checkScope,
+			ast.KindModuleBlock:          checkScope,
+			ast.KindTypeLiteral:          checkScope,
 		}
 	},
 })
@@ -120,6 +118,11 @@ func (a *overloadAnalyzer) checkScope(scope *ast.Node) {
 	}
 	if maxGroupSize < 2 {
 		return
+	}
+
+	if a.options.ignoreOverloadsWithDifferentJSDoc && !a.commentsLoaded && a.ctx.Comments != nil {
+		a.comments = a.ctx.Comments.All()
+		a.commentsLoaded = true
 	}
 
 	var outerTypeParamNames map[string]struct{}

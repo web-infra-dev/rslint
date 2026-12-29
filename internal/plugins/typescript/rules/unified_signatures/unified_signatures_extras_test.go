@@ -710,12 +710,12 @@ func BenchmarkUnifiedSignaturesColdNoOverloads(b *testing.B) {
 	})
 	ctx := rule.RuleContext{SourceFile: sf}
 	listeners := UnifiedSignaturesRule.Run(ctx, nil)
-	onExit := listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)]
+	onEnter := listeners[ast.KindInterfaceDeclaration]
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		onExit(iface)
+		onEnter(iface)
 	}
 }
 
@@ -744,7 +744,7 @@ func BenchmarkUnifiedSignatures40OverloadsJSDoc(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		listeners := UnifiedSignaturesRule.Run(ctx, opts)
-		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+		listeners[ast.KindInterfaceDeclaration](iface)
 	}
 }
 
@@ -773,6 +773,6 @@ func BenchmarkUnifiedSignatures60DistinctReturnTypes(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		listeners := UnifiedSignaturesRule.Run(ctx, nil)
-		listeners[rule.ListenerOnExit(ast.KindInterfaceDeclaration)](iface)
+		listeners[ast.KindInterfaceDeclaration](iface)
 	}
 }

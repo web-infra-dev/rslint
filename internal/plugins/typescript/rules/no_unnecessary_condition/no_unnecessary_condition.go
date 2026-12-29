@@ -935,11 +935,13 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		// A case block owns one discriminant. Keep the enclosing one
-		// while visiting a nested switch, in native diagnostic order.
+		// A case block owns one discriminant. Cache it per active case block on
+		// enter of CaseClause without a CaseBlock exit listener, popping finished
+		// sibling or nested switches by source span to preserve native order.
 		type switchOperand struct {
-			condType *checker.Type
-			static   staticValue
+			caseBlock *ast.Node
+			condType  *checker.Type
+			static    staticValue
 		}
 		var switches []switchOperand
 
@@ -1002,19 +1004,25 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 					checkOptionalChain(node, "")
 				}
 			},
-			ast.KindCaseBlock: func(*ast.Node) {
-				switches = append(switches, switchOperand{})
-			},
-			rule.ListenerOnExit(ast.KindCaseBlock): func(*ast.Node) {
-				switches = switches[:len(switches)-1]
-			},
 			ast.KindCaseClause: func(node *ast.Node) {
-				operand := &switches[len(switches)-1]
-				if operand.condType == nil {
-					expression := node.Parent.Parent.AsSwitchStatement().Expression
-					operand.condType = getConditionType(expression)
-					operand.static = toStaticValue(operand.condType)
+				caseBlock := node.Parent
+				for len(switches) > 0 && switches[len(switches)-1].caseBlock != caseBlock {
+					if switches[len(switches)-1].caseBlock.End() <= node.Pos() {
+						switches = switches[:len(switches)-1]
+					} else {
+						break
+					}
 				}
+				if len(switches) == 0 || switches[len(switches)-1].caseBlock != caseBlock {
+					expression := caseBlock.Parent.AsSwitchStatement().Expression
+					condType := getConditionType(expression)
+					switches = append(switches, switchOperand{
+						caseBlock: caseBlock,
+						condType:  condType,
+						static:    toStaticValue(condType),
+					})
+				}
+				operand := &switches[len(switches)-1]
 				expr := node.AsCaseClause().Expression
 				checkBoolExpressionWithLeftType(expr, operand.condType, operand.static, expr, "===")
 			},

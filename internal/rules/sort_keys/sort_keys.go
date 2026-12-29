@@ -198,27 +198,10 @@ func hasBlankLineBetween(sf *ast.SourceFile, comments []*ast.CommentRange, start
 	return containsBlankLine(text[pos:end])
 }
 
-// objectState tracks sort progress for one ObjectLiteralExpression. Pushed on
-// enter and popped on exit so nested object literals get independent state,
-// exactly like upstream's stack of { upper, prevNode, prevName, ... } frames.
-type objectState struct {
-	isPattern     bool
-	prevNode      *ast.Node
-	prevName      string
-	hasPrevName   bool
-	prevBlankLine bool
-	numKeys       int
-}
-
-// isObjectLiteralMember reports whether node is a direct member of an
-// ObjectLiteralExpression. PropertyAssignment / ShorthandPropertyAssignment
-// only ever appear there, but MethodDeclaration / GetAccessor / SetAccessor
-// are shared with class bodies, so the parent must be checked before treating
-// a visit as an object-literal property (mirrors upstream's
-// `node.parent.type === "ObjectExpression"` / "ObjectPattern" guards, which
-// exist for the same reason ESTree's single Property node type needs them).
-func isObjectLiteralMember(node *ast.Node) bool {
-	return node.Parent != nil && node.Parent.Kind == ast.KindObjectLiteralExpression
+type pendingSortKeyDiagnostic struct {
+	pos     int
+	node    *ast.Node
+	message rule.RuleMessage
 }
 
 // https://eslint.org/docs/latest/rules/sort-keys
@@ -227,86 +210,109 @@ var SortKeysRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		var stack []*objectState
-
-		handleProperty := func(prop *ast.Node) {
-			if !isObjectLiteralMember(prop) || len(stack) == 0 {
-				return
-			}
-			st := stack[len(stack)-1]
-			// A destructuring assignment target is an ObjectPattern of its own
-			// in ESTree, which upstream returns early on; tsgo spells it with
-			// the same ObjectLiteralExpression it uses for a value, so the
-			// distinction is drawn here instead.
-			if st.isPattern {
-				return
-			}
-
-			nameNode := prop.Name()
-			if nameNode == nil {
-				return
-			}
-
-			computed := nameNode.Kind == ast.KindComputedPropertyName
-			if opts.IgnoreComputedKeys && computed {
-				st.hasPrevName = false
-				return
-			}
-
-			oldPrevName, oldHasPrevName := st.prevName, st.hasPrevName
-			thisName, thisOk := propertyStaticName(nameNode)
-
-			// Nothing below reads a blank line unless the option asking about
-			// one is on, and the scan for one has the whole file's comment
-			// list to materialize first, so it waits to be asked.
-			isBlankLineBetweenNodes := false
-			if opts.AllowLineSeparatedGroups {
-				isBlankLineBetweenNodes = st.prevBlankLine
-				if st.prevNode != nil && hasBlankLineBetween(ctx.SourceFile, ctx.Comments.All(), st.prevNode.End(), utils.TrimNodeTextRange(ctx.SourceFile, prop).Pos()) {
-					isBlankLineBetweenNodes = true
-				}
-				st.prevNode = prop
-			}
-
-			if thisOk {
-				st.prevName, st.hasPrevName = thisName, true
-			}
-
-			if isBlankLineBetweenNodes {
-				st.prevBlankLine = !thisOk
-				return
-			}
-
-			if !oldHasPrevName || !thisOk || st.numKeys < opts.MinKeys {
-				return
-			}
-
-			if !isValidOrder(oldPrevName, thisName, opts) {
-				ctx.ReportNode(keyReportNode(nameNode), buildMessage(opts, thisName, oldPrevName))
-			}
-		}
+		var pending []pendingSortKeyDiagnostic
 
 		return rule.RuleListeners{
 			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				numKeys := 0
-				if objLit := node.AsObjectLiteralExpression(); objLit != nil && objLit.Properties != nil {
-					numKeys = len(objLit.Properties.Nodes)
+				objLit := node.AsObjectLiteralExpression()
+				if objLit == nil || objLit.Properties == nil {
+					return
 				}
-				stack = append(stack, &objectState{numKeys: numKeys, isPattern: ast.IsAssignmentTarget(node)})
-			},
-			rule.ListenerOnExit(ast.KindObjectLiteralExpression): func(node *ast.Node) {
-				stack = stack[:len(stack)-1]
-			},
-			ast.KindSpreadAssignment: func(node *ast.Node) {
-				if isObjectLiteralMember(node) && len(stack) > 0 {
-					stack[len(stack)-1].hasPrevName = false
+				props := objLit.Properties.Nodes
+				if len(props) < 2 || len(props) < opts.MinKeys {
+					return
+				}
+				// A destructuring assignment target is an ObjectPattern of its own
+				// in ESTree, which upstream returns early on; tsgo spells it with
+				// the same ObjectLiteralExpression it uses for a value, so the
+				// distinction is drawn here instead.
+				if ast.IsAssignmentTarget(node) {
+					return
+				}
+
+				var (
+					prevNode      *ast.Node
+					prevName      string
+					hasPrevName   bool
+					prevBlankLine bool
+				)
+				for _, prop := range props {
+					switch prop.Kind {
+					case ast.KindSpreadAssignment:
+						hasPrevName = false
+						continue
+					case ast.KindPropertyAssignment,
+						ast.KindShorthandPropertyAssignment,
+						ast.KindMethodDeclaration,
+						ast.KindGetAccessor,
+						ast.KindSetAccessor:
+					default:
+						continue
+					}
+
+					nameNode := prop.Name()
+					if nameNode == nil {
+						continue
+					}
+
+					computed := nameNode.Kind == ast.KindComputedPropertyName
+					if opts.IgnoreComputedKeys && computed {
+						hasPrevName = false
+						continue
+					}
+
+					oldPrevName, oldHasPrevName := prevName, hasPrevName
+					thisName, thisOk := propertyStaticName(nameNode)
+
+					// Nothing below reads a blank line unless the option asking about
+					// one is on, and the scan for one has the whole file's comment
+					// list to materialize first, so it waits to be asked.
+					isBlankLineBetweenNodes := false
+					if opts.AllowLineSeparatedGroups {
+						isBlankLineBetweenNodes = prevBlankLine
+						if prevNode != nil && hasBlankLineBetween(ctx.SourceFile, ctx.Comments.All(), prevNode.End(), utils.TrimNodeTextRange(ctx.SourceFile, prop).Pos()) {
+							isBlankLineBetweenNodes = true
+						}
+						prevNode = prop
+					}
+
+					if thisOk {
+						prevName, hasPrevName = thisName, true
+					}
+
+					if isBlankLineBetweenNodes {
+						prevBlankLine = !thisOk
+						continue
+					}
+
+					if !oldHasPrevName || !thisOk {
+						continue
+					}
+
+					if !isValidOrder(oldPrevName, thisName, opts) {
+						reportNode := keyReportNode(nameNode)
+						pending = append(pending, pendingSortKeyDiagnostic{
+							pos:     utils.TrimNodeTextRange(ctx.SourceFile, reportNode).Pos(),
+							node:    reportNode,
+							message: buildMessage(opts, thisName, oldPrevName),
+						})
+					}
 				}
 			},
-			ast.KindPropertyAssignment:          handleProperty,
-			ast.KindShorthandPropertyAssignment: handleProperty,
-			ast.KindMethodDeclaration:           handleProperty,
-			ast.KindGetAccessor:                 handleProperty,
-			ast.KindSetAccessor:                 handleProperty,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				if len(pending) > 1 {
+					sort.SliceStable(pending, func(i, j int) bool {
+						return pending[i].pos < pending[j].pos
+					})
+				}
+				for _, d := range pending {
+					ctx.ReportNode(d.node, d.message)
+				}
+				pending = nil
+			},
 		}
 	},
 }

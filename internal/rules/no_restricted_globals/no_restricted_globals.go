@@ -24,13 +24,19 @@ type globalEntry struct {
 	message    string
 }
 
+const maxTextScanNames = 8
+
 type sourceBindingState uint8
 
 const (
-	sourceBindingUnchecked sourceBindingState = iota
-	sourceBindingUndeclared
-	sourceBindingAbsent
-	sourceBindingPresent
+	// Declaration state (whether ctx.Globals.Access(name).IsDeclared() is true).
+	// Zero value means declaration has not been checked yet (large-set lazy path).
+	bindingDeclChecked sourceBindingState = 1 << iota
+	bindingDeclared
+	// Local-shadowing state (whether computeLocalsBindings found a local value
+	// binding for name anywhere in the file).
+	bindingLocalsChecked
+	bindingLocalPresent
 )
 
 // parsedConfig holds immutable rule configuration shared across files via
@@ -130,109 +136,159 @@ func parseOptions(ctx rule.RuleContext, optionsList []any) parsedConfig {
 }
 
 // sourceMayUseRestrictedGlobal cheaply skips files that cannot reference any
-// configured restricted global or declared global object when the candidate
-// set is small enough for a zero-allocation batched text scan. Large sets
-// (e.g. confusing-browser-globals) skip any synchronous full-file AST pre-walk
-// and rely directly on the shared linter identifier pass.
+// configured restricted global when the candidate set is small enough for a
+// zero-allocation batched text scan. Large sets (e.g. confusing-browser-globals
+// or many custom globalObjects) skip upfront full-file scans and rely directly
+// on the shared linter identifier pass.
 func sourceMayUseRestrictedGlobal(
 	sourceFile *ast.SourceFile,
-	cfg parsedConfig,
-	bindingStates []sourceBindingState,
-	activeGlobalObjectCount int,
+	restrictedGlobals map[string]globalEntry,
 ) bool {
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
-	const maxTextScanNames = 8
-	total := len(cfg.restrictedGlobals) + activeGlobalObjectCount
-	if total > maxTextScanNames {
+	if len(restrictedGlobals) > maxTextScanNames {
 		return true
 	}
 	var buf [maxTextScanNames]string
 	n := 0
-	for name := range cfg.restrictedGlobals {
+	for name := range restrictedGlobals {
 		buf[n] = name
 		n++
-	}
-	if activeGlobalObjectCount > 0 {
-		for idx, name := range cfg.globalObjectNames {
-			if bindingStates[idx] != sourceBindingUndeclared {
-				buf[n] = name
-				n++
-			}
-		}
 	}
 	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
 }
 
-// globalObjectTracker holds per-file shadowing state for active global objects
-// (e.g. window, self, globalThis). It is allocated only when checkGlobalObject
-// is enabled and at least one configured global object is declared in the file.
+type namedExprSpan struct {
+	pos int
+	end int
+}
+
+// globalObjectTracker holds per-file declaration and shadowing state for
+// configured global objects (e.g. window, self, globalThis). On small candidate
+// sets it is allocated only when at least one configured global object may
+// appear and is declared; on large sets it resolves ctx.Globals.Access lazily
+// on the first matching identifier reference.
 type globalObjectTracker struct {
-	sourceFile           *ast.SourceFile
-	globalObjects        map[string]int
-	globalObjectNames    []string
-	stateBuf             [4]sourceBindingState
-	depthBuf             [4]int
-	bindingStates        []sourceBindingState
-	namedExprShadowDepth []int
-	localsChecked        bool
+	sourceFile        *ast.SourceFile
+	globals           rule.Globals
+	globalObjects     map[string]int
+	globalObjectNames []string
+	stateBuf          [maxTextScanNames]sourceBindingState
+	bindingStates     []sourceBindingState
+	namedExprSpans    map[string][]namedExprSpan
+	localsChecked     bool
 }
 
 func newGlobalObjectTracker(
-	sourceFile *ast.SourceFile,
+	ctx rule.RuleContext,
 	cfg parsedConfig,
 	initialStates []sourceBindingState,
 ) *globalObjectTracker {
 	tracker := &globalObjectTracker{
-		sourceFile:        sourceFile,
+		sourceFile:        ctx.SourceFile,
+		globals:           ctx.Globals,
 		globalObjects:     cfg.globalObjects,
 		globalObjectNames: cfg.globalObjectNames,
 	}
-	n := len(cfg.globalObjectNames)
-	if n <= len(tracker.stateBuf) {
-		tracker.bindingStates = tracker.stateBuf[:n]
-		tracker.namedExprShadowDepth = tracker.depthBuf[:n]
-	} else {
-		tracker.bindingStates = make([]sourceBindingState, n)
-		tracker.namedExprShadowDepth = make([]int, n)
+	if len(initialStates) > 0 {
+		states := tracker.ensureBindingStates()
+		copy(states, initialStates)
 	}
-	copy(tracker.bindingStates, initialStates)
 	return tracker
 }
 
-func (t *globalObjectTracker) enterNamedExpr(node *ast.Node) {
-	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
-		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
-			t.namedExprShadowDepth[idx]++
+func (t *globalObjectTracker) ensureBindingStates() []sourceBindingState {
+	if t.bindingStates == nil {
+		n := len(t.globalObjectNames)
+		if n <= len(t.stateBuf) {
+			t.bindingStates = t.stateBuf[:n]
+		} else {
+			t.bindingStates = make([]sourceBindingState, n)
 		}
 	}
+	return t.bindingStates
 }
 
-func (t *globalObjectTracker) exitNamedExpr(node *ast.Node) {
-	if exprName := node.Name(); exprName != nil && exprName.Kind == ast.KindIdentifier {
-		if idx, ok := t.globalObjects[exprName.AsIdentifier().Text]; ok {
-			t.namedExprShadowDepth[idx]--
-		}
+func (t *globalObjectTracker) isKnownUndeclared(idx int) bool {
+	if t.bindingStates == nil {
+		return false
 	}
+	s := t.bindingStates[idx]
+	return s&bindingDeclChecked != 0 && s&bindingDeclared == 0
+}
+
+func (t *globalObjectTracker) isDeclared(name string, idx int) bool {
+	states := t.ensureBindingStates()
+	s := states[idx]
+	if s&bindingDeclChecked == 0 {
+		s |= bindingDeclChecked
+		if t.globals.Access(name).IsDeclared() {
+			s |= bindingDeclared
+		}
+		states[idx] = s
+	}
+	return s&bindingDeclared != 0
+}
+
+func (t *globalObjectTracker) recordNamedExpr(node *ast.Node) {
+	exprName := node.Name()
+	if exprName == nil || exprName.Kind != ast.KindIdentifier {
+		return
+	}
+	name := exprName.AsIdentifier().Text
+	idx, ok := t.globalObjects[name]
+	if !ok || t.isKnownUndeclared(idx) {
+		return
+	}
+	if t.namedExprSpans == nil {
+		t.namedExprSpans = make(map[string][]namedExprSpan, 1)
+	}
+	spans := t.namedExprSpans[name]
+	pos := node.Pos()
+	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
+		spans = spans[:len(spans)-1]
+	}
+	t.namedExprSpans[name] = append(spans, namedExprSpan{pos: pos, end: node.End()})
+}
+
+func (t *globalObjectTracker) hasEnclosingNamedExpr(node *ast.Node, name string) bool {
+	if len(t.namedExprSpans) == 0 {
+		return false
+	}
+	spans := t.namedExprSpans[name]
+	if len(spans) == 0 {
+		return false
+	}
+	pos := node.Pos()
+	for len(spans) > 0 && spans[len(spans)-1].end <= pos {
+		spans = spans[:len(spans)-1]
+	}
+	t.namedExprSpans[name] = spans
+	if len(spans) == 0 {
+		return false
+	}
+	top := spans[len(spans)-1]
+	return top.pos <= pos && node.End() <= top.end
 }
 
 func (t *globalObjectTracker) isUnshadowed(node *ast.Node, name string, idx int) bool {
-	if t.namedExprShadowDepth[idx] > 0 {
+	if t.hasEnclosingNamedExpr(node, name) {
 		return !utils.IsShadowed(node, name)
 	}
 	if !t.localsChecked {
 		t.localsChecked = true
-		computeLocalsBindings(t.sourceFile, t.globalObjectNames, t.bindingStates)
+		computeLocalsBindings(t.sourceFile, t.globalObjects, t.globalObjectNames, t.ensureBindingStates())
 	}
-	return t.bindingStates[idx] == sourceBindingAbsent || !utils.IsShadowed(node, name)
+	s := t.bindingStates[idx]
+	return (s&bindingLocalsChecked != 0 && s&bindingLocalPresent == 0) || !utils.IsShadowed(node, name)
 }
 
 func buildListeners(
 	ctx rule.RuleContext,
 	cfg parsedConfig,
 	initialStates []sourceBindingState,
-	activeGlobalObjectCount int,
+	needTracker bool,
 ) rule.RuleListeners {
 	report := func(node *ast.Node, name string, entry globalEntry) {
 		if entry.hasMessage {
@@ -249,21 +305,19 @@ func buildListeners(
 	}
 
 	var tracker *globalObjectTracker
-	if activeGlobalObjectCount > 0 {
-		tracker = newGlobalObjectTracker(ctx.SourceFile, cfg, initialStates)
+	listenerCap := 1
+	if needTracker {
+		tracker = newGlobalObjectTracker(ctx, cfg, initialStates)
+		listenerCap = 3
 	}
 
-	listenerCap := 1
-	if tracker != nil {
-		listenerCap = 5
-	}
 	listeners := make(rule.RuleListeners, listenerCap)
 	listeners[ast.KindIdentifier] = func(node *ast.Node) {
 		name := node.AsIdentifier().Text
 		entry, restricted := cfg.restrictedGlobals[name]
 		globalIdx := -1
 		if tracker != nil {
-			if idx, ok := tracker.globalObjects[name]; ok && tracker.bindingStates[idx] != sourceBindingUndeclared {
+			if idx, ok := tracker.globalObjects[name]; ok && !tracker.isKnownUndeclared(idx) {
 				globalIdx = idx
 			}
 		}
@@ -285,18 +339,15 @@ func buildListeners(
 		}
 
 		// checkGlobalObject: `window.foo`, `self['foo']`, `globalThis.foo`, ...
-		if globalIdx >= 0 && tracker.isUnshadowed(node, name, globalIdx) {
+		if globalIdx >= 0 && tracker.isDeclared(name, globalIdx) && tracker.isUnshadowed(node, name, globalIdx) {
 			checkGlobalObjectAccess(node, name, cfg.restrictedGlobals, report)
 		}
 	}
 
 	if tracker != nil {
-		enterNamedExpr := tracker.enterNamedExpr
-		exitNamedExpr := tracker.exitNamedExpr
-		listeners[ast.KindFunctionExpression] = enterNamedExpr
-		listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitNamedExpr
-		listeners[ast.KindClassExpression] = enterNamedExpr
-		listeners[rule.ListenerOnExit(ast.KindClassExpression)] = exitNamedExpr
+		recordNamedExpr := tracker.recordNamedExpr
+		listeners[ast.KindFunctionExpression] = recordNamedExpr
+		listeners[ast.KindClassExpression] = recordNamedExpr
 	}
 
 	return listeners
@@ -313,70 +364,91 @@ var NoRestrictedGlobalsRule = rule.Rule{
 			return nil
 		}
 
-		var stateBuf [4]sourceBindingState
-		var bindingStates []sourceBindingState
-		activeGlobalObjectCount := 0
+		var stateBuf [maxTextScanNames]sourceBindingState
+		var initialStates []sourceBindingState
+		needTracker := false
+		canScanUpfront := len(cfg.restrictedGlobals)+len(cfg.globalObjectNames) <= maxTextScanNames
+
 		if cfg.checkGlobalObject && len(cfg.globalObjectNames) > 0 {
-			if len(cfg.globalObjectNames) <= len(stateBuf) {
-				bindingStates = stateBuf[:len(cfg.globalObjectNames)]
-			} else {
-				bindingStates = make([]sourceBindingState, len(cfg.globalObjectNames))
-			}
-			for idx, name := range cfg.globalObjectNames {
-				if ctx.Globals.Access(name).IsDeclared() {
-					activeGlobalObjectCount++
-				} else {
-					bindingStates[idx] = sourceBindingUndeclared
+			if canScanUpfront {
+				initialStates = stateBuf[:len(cfg.globalObjectNames)]
+				for idx, name := range cfg.globalObjectNames {
+					if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
+						initialStates[idx] = bindingDeclChecked | bindingDeclared
+						needTracker = true
+					} else {
+						initialStates[idx] = bindingDeclChecked
+					}
 				}
+			} else {
+				// Exceeds the upfront scan cap: avoid per-name full-file scans
+				// and eager ctx.Globals.Access calls; resolve declarations
+				// lazily when matching identifiers are visited.
+				needTracker = true
 			}
 		}
 
-		if !sourceMayUseRestrictedGlobal(ctx.SourceFile, cfg, bindingStates, activeGlobalObjectCount) {
+		if canScanUpfront && !needTracker && !sourceMayUseRestrictedGlobal(ctx.SourceFile, cfg.restrictedGlobals) {
 			return nil
 		}
 
-		return buildListeners(ctx, cfg, bindingStates, activeGlobalObjectCount)
+		return buildListeners(ctx, cfg, initialStates, needTracker)
 	},
 }
 
 // computeLocalsBindings walks the binder's LocalsContainer chain once for all
-// active global objects to mark which ones have no local value binding
+// non-undeclared global objects to mark which ones have no local value binding
 // anywhere in sourceFile. Named FunctionExpression/ClassExpression bindings
-// are tracked separately by the rule's own enter/exit listeners, avoiding any
-// extra full-file AST walk.
+// are tracked lazily by source span on enter, avoiding any extra full-file
+// AST walk or exit listeners.
 func computeLocalsBindings(
 	sourceFile *ast.SourceFile,
+	globalObjects map[string]int,
 	globalObjectNames []string,
 	bindingStates []sourceBindingState,
 ) {
 	if sourceFile == nil || !sourceFile.IsBound() {
 		for idx, state := range bindingStates {
-			if state == sourceBindingUnchecked {
-				bindingStates[idx] = sourceBindingPresent
+			if state&bindingDeclChecked == 0 || state&bindingDeclared != 0 {
+				bindingStates[idx] = state | bindingLocalsChecked | bindingLocalPresent
 			}
 		}
 		return
 	}
 	for idx, state := range bindingStates {
-		if state == sourceBindingUnchecked {
-			bindingStates[idx] = sourceBindingAbsent
+		if state&bindingDeclChecked == 0 || state&bindingDeclared != 0 {
+			bindingStates[idx] = state | bindingLocalsChecked
 		}
 	}
 	for container := sourceFile.AsNode(); container != nil; {
 		data := container.LocalsContainerData()
 		if data == nil {
 			for idx, state := range bindingStates {
-				if state == sourceBindingAbsent {
-					bindingStates[idx] = sourceBindingPresent
+				if state&bindingLocalsChecked != 0 {
+					bindingStates[idx] = state | bindingLocalPresent
 				}
 			}
 			return
 		}
 		if data.Locals.Len() != 0 {
-			for idx, name := range globalObjectNames {
-				if bindingStates[idx] == sourceBindingAbsent &&
-					utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
-					bindingStates[idx] = sourceBindingPresent
+			if data.Locals.Len() < len(globalObjectNames) {
+				for i := range data.Locals.Len() {
+					name := data.Locals.KeyAt(i)
+					idx, ok := globalObjects[name]
+					if !ok || bindingStates[idx]&bindingLocalsChecked == 0 || bindingStates[idx]&bindingLocalPresent != 0 {
+						continue
+					}
+					if utils.IsValueSymbolDeclaredInFile(data.Locals.SymbolAt(i), sourceFile) {
+						bindingStates[idx] |= bindingLocalPresent
+					}
+				}
+			} else {
+				for idx, name := range globalObjectNames {
+					if bindingStates[idx]&bindingLocalsChecked != 0 &&
+						bindingStates[idx]&bindingLocalPresent == 0 &&
+						utils.IsValueSymbolDeclaredInFile(data.Locals.Get(name), sourceFile) {
+						bindingStates[idx] |= bindingLocalPresent
+					}
 				}
 			}
 		}
