@@ -198,31 +198,18 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 	}
 	syntacticDiagnostics := work.diagnostics
 	work.diagnostics = nil
-	var diagnostics []rule.RuleDiagnostic
-	var collector *diagnosticCollector
-	var singleThreadDetacher diagnosticSourceDetacher
-	consumer := rule.DiagnosticConsumer{Demand: work.demand}
-	if work.execution.options.SingleThreaded {
-		if work.preserveSourceIdentity {
-			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-				diagnostics = append(diagnostics, diagnostic)
-			}
-		} else {
-			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-				diagnostic.SourceFile = singleThreadDetacher.detach(diagnostic.SourceFile)
-				diagnostics = append(diagnostics, diagnostic)
-			}
-		}
-	} else {
-		collector = &diagnosticCollector{detachSource: !work.preserveSourceIdentity}
-		work.execution.options.diagnosticCollector = collector
-		consumer.Report = collector.reportSingle
+	// Route both single-threaded and parallel execution through
+	// diagnosticCollector so every shard's shardDiagnosticBuffer caches
+	// source detachment per file and clears its AST reference on flush()
+	// immediately when each Program finishes.
+	collector := &diagnosticCollector{detachSource: !work.preserveSourceIdentity}
+	work.execution.options.diagnosticCollector = collector
+	consumer := rule.DiagnosticConsumer{
+		Demand: work.demand,
+		Report: collector.reportSingle,
 	}
 	lintResult, typeDiagnostics := work.execution.run(consumer)
-	singleThreadDetacher.reset()
-	if collector != nil {
-		diagnostics = collector.take()
-	}
+	diagnostics := collector.take()
 
 	for _, group := range [][]rule.RuleDiagnostic{syntacticDiagnostics, diagnostics} {
 		for index := range group {

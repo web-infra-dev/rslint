@@ -127,11 +127,10 @@ const (
 
 type listenerPage [listenerPageSize][]func(node *ast.Node)
 
-// astWalker holds pre-bound specialized traversal methods for non-pattern AST
+// astWalker holds pre-bound specialized traversal visitors for non-pattern AST
 // walks, avoiding both per-file closure allocations and per-node JS/TS or
 // exit-listener branches.
 type astWalker struct {
-	listeners  *listenerRegistry
 	tsEnter    ast.Visitor
 	jsEnter    ast.Visitor
 	tsWithExit ast.Visitor
@@ -139,61 +138,10 @@ type astWalker struct {
 }
 
 func (w *astWalker) init(listeners *listenerRegistry) {
-	w.listeners = listeners
-	w.tsEnter = w.visitTS
-	w.jsEnter = w.visitJS
-	w.tsWithExit = w.visitTSWithExit
-	w.jsWithExit = w.visitJSWithExit
-}
-
-func (w *astWalker) visitTS(node *ast.Node) bool {
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	w.listeners.run(node.Kind, node)
-	node.ForEachChild(w.tsEnter)
-	return false
-}
-
-func (w *astWalker) visitJS(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-			return w.visitJS(expression)
-		}
-	}
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	w.listeners.run(node.Kind, node)
-	node.ForEachChild(w.jsEnter)
-	return false
-}
-
-func (w *astWalker) visitTSWithExit(node *ast.Node) bool {
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	w.listeners.run(node.Kind, node)
-	node.ForEachChild(w.tsWithExit)
-	w.listeners.run(rule.ListenerOnExit(node.Kind), node)
-	return false
-}
-
-func (w *astWalker) visitJSWithExit(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-			return w.visitJSWithExit(expression)
-		}
-	}
-	if utils.IsJSDocSyntaxNode(node) {
-		return false
-	}
-	w.listeners.run(node.Kind, node)
-	node.ForEachChild(w.jsWithExit)
-	w.listeners.run(rule.ListenerOnExit(node.Kind), node)
-	return false
+	w.tsEnter = listeners.visitTS
+	w.jsEnter = listeners.visitJS
+	w.tsWithExit = listeners.visitTSWithExit
+	w.jsWithExit = listeners.visitJSWithExit
 }
 
 func (w *astWalker) walkSimple(file *ast.SourceFile, isJSFile bool, hasExitListeners bool) {
@@ -211,16 +159,66 @@ func (w *astWalker) walkSimple(file *ast.SourceFile, isJSFile bool, hasExitListe
 	file.Node.ForEachChild(visitor)
 }
 
+func (r *listenerRegistry) visitTS(node *ast.Node) bool {
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	r.run(node.Kind, node)
+	node.ForEachChild(r.walker.tsEnter)
+	return false
+}
+
+func (r *listenerRegistry) visitJS(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+			return r.visitJS(expression)
+		}
+	}
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	r.run(node.Kind, node)
+	node.ForEachChild(r.walker.jsEnter)
+	return false
+}
+
+func (r *listenerRegistry) visitTSWithExit(node *ast.Node) bool {
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	r.run(node.Kind, node)
+	node.ForEachChild(r.walker.tsWithExit)
+	r.run(rule.ListenerOnExit(node.Kind), node)
+	return false
+}
+
+func (r *listenerRegistry) visitJSWithExit(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+		if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+			return r.visitJSWithExit(expression)
+		}
+	}
+	if utils.IsJSDocSyntaxNode(node) {
+		return false
+	}
+	r.run(node.Kind, node)
+	node.ForEachChild(r.walker.jsWithExit)
+	r.run(rule.ListenerOnExit(node.Kind), node)
+	return false
+}
+
 type listenerRegistry struct {
 	mask                [listenerMaskWords]uint64
 	pages               [listenerPageCount]*listenerPage
 	overflow            map[ast.Kind][]func(node *ast.Node)
 	overflowKinds       []ast.Kind
-	activeWordsLen      int
+	walker              astWalker
 	activeWords         [listenerMaskWords]uint8
+	activeWordsLen      uint16
 	hasPatternListeners bool
 	hasExitListeners    bool
-	walker              astWalker
 }
 
 func newListenerRegistry() *listenerRegistry {
