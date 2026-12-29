@@ -70,13 +70,17 @@ var PreferPromiseRejectErrorsRule = rule.Rule{
 	Name:   "prefer-promise-reject-errors",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callee := ast.SkipParentheses(node.AsCallExpression().Expression)
 				if utils.IsSpecificMemberAccess(callee, "Promise", "reject") &&
-					isEffectiveGlobalIdentifier(ctx, ast.SkipParentheses(utils.AccessExpressionObject(callee)), "Promise") {
-					checkRejectCall(ctx, node, opts.AllowEmptyReject)
+					isEffectiveGlobalIdentifier(ruleCtx, ast.SkipParentheses(utils.AccessExpressionObject(callee)), "Promise") {
+					checkRejectCall(ruleCtx, node, opts.AllowEmptyReject)
 				}
 			},
 			ast.KindNewExpression: func(node *ast.Node) {
@@ -87,7 +91,7 @@ var PreferPromiseRejectErrorsRule = rule.Rule{
 				// are NOT unwrapped: ESLint's identifier check fails on them, so
 				// `new (Promise as any)(...)` is not recognized as a Promise constructor.
 				callee := ast.SkipParentheses(node.AsNewExpression().Expression)
-				if !isEffectiveGlobalIdentifier(ctx, callee, "Promise") {
+				if !isEffectiveGlobalIdentifier(ruleCtx, callee, "Promise") {
 					return
 				}
 				args := node.Arguments()
@@ -119,8 +123,8 @@ var PreferPromiseRejectErrorsRule = rule.Rule{
 				}
 				name := rejectName.AsIdentifier().Text
 
-				findRejectReferences(ctx, executor, name, func(call *ast.Node) {
-					checkRejectCall(ctx, call, opts.AllowEmptyReject)
+				findRejectReferences(ruleCtx, executor, name, func(call *ast.Node) {
+					checkRejectCall(ruleCtx, call, opts.AllowEmptyReject)
 				})
 			},
 		}

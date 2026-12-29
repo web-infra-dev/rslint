@@ -77,28 +77,27 @@ type ReturnChecks struct {
 // may ignore a bare return or classify a precisely undefined expression as an
 // unspecified value without mutating the AST used by other rules.
 func NewListeners(ctx rule.RuleContext, rawOptions []any, checks ReturnChecks) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+		return nil
+	}
+	ruleCtx := ctx
+	returnChecks := checks
 	opts := parseOptions(rawOptions)
 
 	// Every diagnostic depends on the code path a `return` belongs to, so
 	// collect the returns first and judge them once the file is walked.
 	var returns []*ast.Node
-	listeners := rule.RuleListeners{
+	return rule.RuleListeners{
 		ast.KindReturnStatement: func(node *ast.Node) {
 			returns = append(returns, node)
 		},
+		rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+			if len(returns) == 0 {
+				return
+			}
+			report(&ruleCtx, returns, opts, returnChecks)
+		},
 	}
-
-	statements := ctx.SourceFile.Statements
-	if statements == nil || len(statements.Nodes) == 0 {
-		return listeners
-	}
-	lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-	listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
-		if node == lastTopLevelNode {
-			report(&ctx, returns, opts, checks)
-		}
-	}
-	return listeners
 }
 
 // diagnostic is one pending report. ESLint emits the per-`return` reports while
@@ -110,18 +109,20 @@ type diagnostic struct {
 	message   rule.RuleMessage
 }
 
-// codePathInfo mirrors ESLint's `funcInfo`: the first `return` reached in a code
-// path decides whether every later one in it must also carry a value.
-type codePathInfo struct {
-	seenReturn     bool
+// codePathEntry mirrors ESLint's `funcInfo`: the first `return` reached in a
+// code path decides whether every later one in it must also carry a value.
+type codePathEntry struct {
+	root           *ast.Node
 	hasReturnValue bool
 	name           string
-	build          func(string) rule.RuleMessage
 }
 
 func report(ctx *rule.RuleContext, returns []*ast.Node, opts options, checks ReturnChecks) {
-	infos := make(map[*ast.Node]*codePathInfo)
-	var rootOrder []*ast.Node
+	if len(returns) == 0 {
+		return
+	}
+	var entryByRoot map[*ast.Node]int
+	var entries []codePathEntry
 	var diagnostics []diagnostic
 
 	// The returns arrive in source order, which is the order ESLint's traversal
@@ -135,49 +136,57 @@ func report(ctx *rule.RuleContext, returns []*ast.Node, opts options, checks Ret
 		if checks.SkipReturn != nil && checks.SkipReturn(root, node) {
 			continue
 		}
-		info := infos[root]
-		if info == nil {
-			info = &codePathInfo{}
-			infos[root] = info
-			rootOrder = append(rootOrder, root)
-		}
 
 		hasReturnValue := returnsValue(node, opts, checks)
-		if !info.seenReturn {
-			info.seenReturn = true
-			info.hasReturnValue = hasReturnValue
-			info.name = inconsistentReturnName(root)
-			if hasReturnValue {
-				info.build = buildMissingReturnValueMessage
-			} else {
-				info.build = buildUnexpectedReturnValueMessage
+		idx, exists := entryByRoot[root]
+		if !exists {
+			if entryByRoot == nil {
+				entryByRoot = make(map[*ast.Node]int)
 			}
+			entryByRoot[root] = len(entries)
+			entries = append(entries, codePathEntry{
+				root:           root,
+				hasReturnValue: hasReturnValue,
+			})
 			continue
 		}
-		if info.hasReturnValue != hasReturnValue {
+		entry := &entries[idx]
+		if entry.hasReturnValue != hasReturnValue {
+			if entry.name == "" {
+				entry.name = inconsistentReturnName(root)
+			}
+			var msg rule.RuleMessage
+			if entry.hasReturnValue {
+				msg = buildMissingReturnValueMessage(entry.name)
+			} else {
+				msg = buildUnexpectedReturnValueMessage(entry.name)
+			}
 			diagnostics = append(diagnostics, diagnostic{
 				textRange: utils.TrimNodeTextRange(ctx.SourceFile, node),
-				message:   info.build(info.name),
+				message:   msg,
 			})
 		}
 	}
 
-	for _, root := range rootOrder {
-		if !infos[root].hasReturnValue || allowsImplicitReturn(root) {
+	for i := range entries {
+		entry := &entries[i]
+		if !entry.hasReturnValue || allowsImplicitReturn(entry.root) {
 			continue
 		}
-		if !cfg.Build(root, cfg.Hooks[struct{}]{}).EndReachable {
+		if !cfg.Build(entry.root, cfg.Hooks[struct{}]{}).EndReachable {
 			continue
 		}
 		diagnostics = append(diagnostics, diagnostic{
-			textRange: implicitReturnRange(ctx.SourceFile, root),
-			message:   buildMissingReturnMessage(implicitReturnName(root)),
+			textRange: implicitReturnRange(ctx.SourceFile, entry.root),
+			message:   buildMissingReturnMessage(implicitReturnName(entry.root)),
 		})
 	}
 
-	slices.SortStableFunc(diagnostics, func(a, b diagnostic) int {
-		return a.textRange.Pos() - b.textRange.Pos()
-	})
+	if len(diagnostics) > 1 {
+		slices.SortStableFunc(diagnostics, func(a, b diagnostic) int {
+			return a.textRange.Pos() - b.textRange.Pos()
+		})
+	}
 	for _, d := range diagnostics {
 		ctx.ReportRange(d.textRange, d.message)
 	}

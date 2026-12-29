@@ -8,7 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// scopeInfo tracks nested breakable / labeled scopes as a linked-list stack.
+// scopeInfo tracks nested breakable / labeled scopes on a flat slice stack.
 // A scope is pushed for every breakable statement (loops + switch) and for
 // every LabeledStatement whose body is NOT itself a breakable statement
 // (labeled breakables fold their label into the breakable's scope — matching
@@ -16,7 +16,6 @@ import (
 type scopeInfo struct {
 	label     string // "" when the breakable has no enclosing label
 	breakable bool
-	upper     *scopeInfo
 }
 
 // hasBreakableBody mirrors astUtils.isBreakableStatement in ESLint:
@@ -36,23 +35,28 @@ var NoExtraLabelRule = rule.Rule{
 	Name:   "no-extra-label",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var scope *scopeInfo
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "break", "continue") {
+			return nil
+		}
+		ruleCtx := ctx
+		var stack []scopeInfo
 
 		enterBreakable := func(node *ast.Node) {
 			label := ""
 			if parent := node.Parent; parent != nil && parent.Kind == ast.KindLabeledStatement {
-				label = parent.AsLabeledStatement().Label.Text()
+				if lbl := parent.AsLabeledStatement().Label; lbl != nil {
+					label = lbl.Text()
+				}
 			}
-			scope = &scopeInfo{
+			stack = append(stack, scopeInfo{
 				label:     label,
 				breakable: true,
-				upper:     scope,
-			}
+			})
 		}
 
 		exitBreakable := func(node *ast.Node) {
-			if scope != nil {
-				scope = scope.upper
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
 		}
 
@@ -61,11 +65,14 @@ var NoExtraLabelRule = rule.Rule{
 			if hasBreakableBody(ls.Statement) {
 				return
 			}
-			scope = &scopeInfo{
-				label:     ls.Label.Text(),
-				breakable: false,
-				upper:     scope,
+			label := ""
+			if ls.Label != nil {
+				label = ls.Label.Text()
 			}
+			stack = append(stack, scopeInfo{
+				label:     label,
+				breakable: false,
+			})
 		}
 
 		exitLabeled := func(node *ast.Node) {
@@ -73,8 +80,8 @@ var NoExtraLabelRule = rule.Rule{
 			if hasBreakableBody(ls.Statement) {
 				return
 			}
-			if scope != nil {
-				scope = scope.upper
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
 			}
 		}
 
@@ -84,7 +91,8 @@ var NoExtraLabelRule = rule.Rule{
 			}
 			targetName := labelNode.Text()
 
-			for info := scope; info != nil; info = info.upper {
+			for i := len(stack) - 1; i >= 0; i-- {
+				info := stack[i]
 				if info.breakable || info.label == targetName {
 					if info.breakable && info.label == targetName {
 						msg := rule.RuleMessage{
@@ -94,21 +102,21 @@ var NoExtraLabelRule = rule.Rule{
 
 						// End of the `break` / `continue` keyword (scanner
 						// skips leading trivia on node.Pos()).
-						firstTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
+						firstTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, node.Pos())
 						keywordEnd := firstTokenRange.End()
 
 						// First non-trivia position of the label identifier.
-						sourceText := ctx.SourceFile.Text()
+						sourceText := ruleCtx.SourceFile.Text()
 						labelTrimmedStart := scanner.SkipTrivia(sourceText, labelNode.Pos())
 
 						// Suppress the autofix if there is a comment between
 						// the keyword and the label (matching ESLint's
 						// commentsExistBetween guard).
-						if utils.HasCommentsInRange(ctx.SourceFile, core.NewTextRange(keywordEnd, labelTrimmedStart)) {
-							ctx.ReportNode(labelNode, msg)
+						if utils.HasCommentsInRange(ruleCtx.SourceFile, core.NewTextRange(keywordEnd, labelTrimmedStart)) {
+							ruleCtx.ReportNode(labelNode, msg)
 						} else {
 							fix := rule.RuleFixRemoveRange(core.NewTextRange(keywordEnd, labelNode.End()))
-							ctx.ReportNodeWithFixes(labelNode, msg, fix)
+							ruleCtx.ReportNodeWithFixes(labelNode, msg, fix)
 						}
 					}
 					return

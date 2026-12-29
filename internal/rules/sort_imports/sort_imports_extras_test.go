@@ -20,6 +20,9 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -124,5 +127,72 @@ func TestSortImportsEditDemand(t *testing.T) {
 	}
 	if autofix.FixesPtr == nil || !reflect.DeepEqual(autofix.FixesPtr, all.FixesPtr) {
 		t.Fatal("autofix and all-edits demands did not produce the same fix")
+	}
+}
+
+func TestSortImportsMalformedSyntaxNoPanic(t *testing.T) {
+	for _, code := range []string{
+		`import * as from 'x';`,
+		"import * as from 'x';\nimport a from 'a';",
+		"import * as b from 'b';\nimport * as from 'x';",
+	} {
+		sf := parser.ParseSourceFile(
+			ast.SourceFileParseOptions{FileName: "/malformed.ts", PathKey: "/malformed.ts"},
+			code,
+			core.ScriptKindTS,
+		)
+		binder.BindSourceFile(sf)
+		ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(SortImportsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {})
+		listeners := SortImportsRule.Run(ctx, nil)
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(sf.AsNode())
+	}
+
+	// Also verify nil NamespaceImport.Name() directly via synthetic AST.
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/synthetic.ts", PathKey: "/synthetic.ts"},
+		"import * as ns from 'x';",
+		core.ScriptKindTS,
+	)
+	ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(SortImportsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+		t.Fatal("unexpected diagnostic for nil NamespaceImport name")
+	})
+	listeners := SortImportsRule.Run(ctx, nil)
+	factory := &ast.NodeFactory{}
+	ns := factory.NewNamespaceImport(nil)
+	clause := factory.NewImportClause(ast.KindUnknown, nil, ns)
+	decl := factory.NewImportDeclaration(nil, clause, factory.NewStringLiteral("x", ast.TokenFlagsNone), nil)
+	listeners[ast.KindImportDeclaration](decl)
+}
+
+func TestSortImportsOptionCacheAndSkip(t *testing.T) {
+	sfNoImports := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/no-imports.ts", PathKey: "/no-imports.ts"},
+		"export const value = 1;",
+		core.ScriptKindTS,
+	)
+	ctxNoImports := (rule.RuleContext{SourceFile: sfNoImports}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	if listeners := SortImportsRule.Run(ctxNoImports, nil); listeners != nil {
+		t.Fatal("expected nil listeners when file has no import keyword")
+	}
+
+	sfWithImport := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/with-import.ts", PathKey: "/with-import.ts"},
+		"import a from 'a';",
+		core.ScriptKindTS,
+	)
+	opts := []any{map[string]any{"ignoreDeclarationSort": true, "ignoreMemberSort": true}}
+	ctxWithImport := (rule.RuleContext{SourceFile: sfWithImport}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	if listeners := SortImportsRule.Run(ctxWithImport, opts); listeners != nil {
+		t.Fatal("expected nil listeners when both declaration and member sort are ignored")
 	}
 }

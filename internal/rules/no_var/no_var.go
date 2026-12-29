@@ -16,6 +16,10 @@ var NoVarRule = rule.Rule{
 	Name:   "no-var",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindVariableDeclarationList: func(node *ast.Node) {
 				// BlockScoped = Let | Const | Using | AwaitUsing
@@ -34,11 +38,11 @@ var NoVarRule = rule.Rule{
 					Description: "Unexpected var, use let or const instead.",
 				}
 
-				ctx.ReportRangeWithDeferredFixes(noVarReportRange(node, ctx.SourceFile), msg, func() []rule.RuleFix {
-					if !canFix(node, &ctx) {
+				ruleCtx.ReportRangeWithDeferredFixes(noVarReportRange(node, ruleCtx.SourceFile), msg, func() []rule.RuleFix {
+					if !canFix(node, &ruleCtx) {
 						return nil
 					}
-					varRange := utils.GetVarKeywordRange(node, ctx.SourceFile)
+					varRange := utils.GetVarKeywordRange(node, ruleCtx.SourceFile)
 					return []rule.RuleFix{rule.RuleFixReplaceRange(varRange, "let")}
 				})
 			},

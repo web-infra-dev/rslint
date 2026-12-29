@@ -39,7 +39,7 @@ func sortableName(declaration *ast.Node, ignoreCase bool) string {
 }
 
 func identifierDeclarations(list *ast.VariableDeclarationList) []*ast.Node {
-	if list == nil || list.Declarations == nil {
+	if list == nil || list.Declarations == nil || len(list.Declarations.Nodes) < 2 {
 		return nil
 	}
 	declarations := make([]*ast.Node, 0, len(list.Declarations.Nodes))

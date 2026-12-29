@@ -460,7 +460,12 @@ var PreserveCaughtErrorRule = rule.Rule{
 	Name:   "preserve-caught-error",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := getOptions(ctx, options)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "catch") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "throw") {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 
 		return rule.RuleListeners{
 			ast.KindThrowStatement: func(node *ast.Node) {
@@ -472,7 +477,7 @@ var PreserveCaughtErrorRule = rule.Rule{
 				if parentCatch == nil {
 					return
 				}
-				info, ok := classifyThrownError(ctx, ast.SkipParentheses(throwStatement.Expression), opts)
+				info, ok := classifyThrownError(ruleCtx, ast.SkipParentheses(throwStatement.Expression), opts)
 				if !ok {
 					return
 				}
@@ -481,12 +486,12 @@ var PreserveCaughtErrorRule = rule.Rule{
 				if param != nil && param.Name().Kind != ast.KindIdentifier {
 					// Destructuring the caught error at the parameter level
 					// loses everything the pattern doesn't name.
-					ctx.ReportNode(parentCatch, messagePartiallyLostError())
+					ruleCtx.ReportNode(parentCatch, messagePartiallyLostError())
 					return
 				}
 				if param == nil {
 					if opts.RequireCatchParameter {
-						ctx.ReportNode(node, messageMissingCatchErrorParam())
+						ruleCtx.ReportNode(node, messageMissingCatchErrorParam())
 					}
 					return
 				}
@@ -497,7 +502,7 @@ var PreserveCaughtErrorRule = rule.Rule{
 				case causeUnknown:
 					return
 				case causeMissing:
-					ctx.ReportNodeWithDeferredSuggestions(node, messageMissingCause(), func() []rule.RuleSuggestion {
+					ruleCtx.ReportNodeWithDeferredSuggestions(node, messageMissingCause(), func() []rule.RuleSuggestion {
 						return suggestIncludeCause(buildMissingCauseFixes(info, caughtName))
 					})
 					return
@@ -505,19 +510,19 @@ var PreserveCaughtErrorRule = rule.Rule{
 
 				if cause.value == nil || cause.value.Kind != ast.KindIdentifier ||
 					cause.value.AsIdentifier().Text != caughtName {
-					ctx.ReportRangeWithDeferredSuggestions(causeReportRange(ctx, cause), messageIncorrectCause(), func() []rule.RuleSuggestion {
+					ruleCtx.ReportRangeWithDeferredSuggestions(causeReportRange(ruleCtx, cause), messageIncorrectCause(), func() []rule.RuleSuggestion {
 						if cause.multipleDefinitions {
 							// With several `cause` definitions a suggestion
 							// would be more confusing than helpful.
 							return nil
 						}
-						return suggestIncludeCause(buildIncorrectCauseFixes(ctx, cause, caughtName))
+						return suggestIncludeCause(buildIncorrectCauseFixes(ruleCtx, cause, caughtName))
 					})
 					return
 				}
 
-				if isCaughtErrorShadowed(ctx, cause.value, param) {
-					ctx.ReportNode(node, messageCaughtErrorShadowed())
+				if isCaughtErrorShadowed(ruleCtx, cause.value, param) {
+					ruleCtx.ReportNode(node, messageCaughtErrorShadowed())
 				}
 			},
 		}

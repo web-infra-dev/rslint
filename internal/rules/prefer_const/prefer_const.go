@@ -2,7 +2,6 @@ package prefer_const
 
 import (
 	_ "embed"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -93,17 +92,15 @@ var PreferConstRule = rule.Rule{
 	Name:   "prefer-const",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sourceText := ctx.SourceFile.Text()
-		// A real let declaration necessarily contains this exact byte sequence.
-		// False positives (for example in comments) only take the normal path;
-		// false negatives are impossible, so this is safe as an early exit.
-		if !strings.Contains(sourceText, "let") {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "let") {
 			return nil
 		}
+		ruleCtx := ctx
+		sourceText := ruleCtx.SourceFile.Text()
 
 		opts := parseOptions(options)
 		state := preferConstState{
-			ctx:              &ctx,
+			ctx:              &ruleCtx,
 			opts:             opts,
 			destructuringAll: opts.destructuring == "all",
 			sourceText:       sourceText,

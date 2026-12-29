@@ -22,35 +22,47 @@ var NoUselessReturnRule = rule.Rule{
 	Name:   "no-useless-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+			return nil
+		}
+
+		ruleCtx := ctx
 		// Only the code paths that hold a bare return need a graph.
 		var rootOrder []*ast.Node
-		seen := make(map[*ast.Node]bool)
+		var seen map[*ast.Node]bool
 
-		listeners := rule.RuleListeners{
+		return rule.RuleListeners{
 			ast.KindReturnStatement: func(node *ast.Node) {
 				if node.AsReturnStatement().Expression != nil {
 					return
 				}
 				root := cfg.RootOf(node)
-				if root == nil || seen[root] {
+				if root == nil {
+					return
+				}
+				if seen == nil {
+					if len(rootOrder) == 0 {
+						rootOrder = append(rootOrder, root)
+						return
+					}
+					if rootOrder[0] == root {
+						return
+					}
+					seen = map[*ast.Node]bool{rootOrder[0]: true}
+				}
+				if seen[root] {
 					return
 				}
 				seen[root] = true
 				rootOrder = append(rootOrder, root)
 			},
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(rootOrder) == 0 {
+					return
+				}
+				reportUselessReturns(&ruleCtx, rootOrder)
+			},
 		}
-
-		statements := ctx.SourceFile.Statements
-		if statements == nil || len(statements.Nodes) == 0 {
-			return listeners
-		}
-		lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-		listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
-			if node == lastTopLevelNode {
-				reportUselessReturns(&ctx, rootOrder)
-			}
-		}
-		return listeners
 	},
 }
 

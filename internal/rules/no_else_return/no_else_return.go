@@ -38,6 +38,10 @@ var NoElseReturnRule = rule.Rule{
 	Name:   "no-else-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, ruleOptions []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "else") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(ruleOptions)
 		check := checkIfWithoutElse
 		if !opts.allowElseIf {
@@ -46,7 +50,7 @@ var NoElseReturnRule = rule.Rule{
 
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindIfStatement): func(node *ast.Node) {
-				check(ctx, node)
+				check(ruleCtx, node)
 			},
 		}
 	},
@@ -114,24 +118,22 @@ func checkIfWithoutElse(ctx rule.RuleContext, node *ast.Node) {
 		return
 	}
 
-	thenStatements := []*ast.Node{}
 	var alternate *ast.Node
 	for current := node; current != nil && current.Kind == ast.KindIfStatement; {
 		ifStmt := current.AsIfStatement()
 		if ifStmt == nil || ifStmt.ElseStatement == nil {
 			return
 		}
-		thenStatements = append(thenStatements, ifStmt.ThenStatement)
+		if !alwaysReturns(ifStmt.ThenStatement) {
+			return
+		}
 		alternate = ifStmt.ElseStatement
 		current = ifStmt.ElseStatement
 	}
 
-	for _, thenStatement := range thenStatements {
-		if !alwaysReturns(thenStatement) {
-			return
-		}
+	if alternate != nil {
+		displayReport(ctx, alternate)
 	}
-	displayReport(ctx, alternate)
 }
 
 func checkIfWithElse(ctx rule.RuleContext, node *ast.Node) {

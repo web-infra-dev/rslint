@@ -3,6 +3,7 @@ package no_unsafe_finally
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // buildUnsafeUsageMessage creates the diagnostic message for unsafe finally usage
@@ -68,26 +69,30 @@ var NoUnsafeFinallyRule = rule.Rule{
 	Name:   "no-unsafe-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "finally") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindReturnStatement: func(node *ast.Node) {
 				if isInFinally(node, isReturnThrowSentinel, nil) {
-					ctx.ReportNode(node, buildUnsafeUsageMessage("ReturnStatement"))
+					ruleCtx.ReportNode(node, buildUnsafeUsageMessage("ReturnStatement"))
 				}
 			},
 			ast.KindThrowStatement: func(node *ast.Node) {
 				if isInFinally(node, isReturnThrowSentinel, nil) {
-					ctx.ReportNode(node, buildUnsafeUsageMessage("ThrowStatement"))
+					ruleCtx.ReportNode(node, buildUnsafeUsageMessage("ThrowStatement"))
 				}
 			},
 			ast.KindBreakStatement: func(node *ast.Node) {
 				breakStmt := node.AsBreakStatement()
 				if breakStmt.Label != nil {
 					if isInFinally(node, isReturnThrowSentinel, breakStmt.Label) {
-						ctx.ReportNode(node, buildUnsafeUsageMessage("BreakStatement"))
+						ruleCtx.ReportNode(node, buildUnsafeUsageMessage("BreakStatement"))
 					}
 				} else {
 					if isInFinally(node, isBreakSentinel, nil) {
-						ctx.ReportNode(node, buildUnsafeUsageMessage("BreakStatement"))
+						ruleCtx.ReportNode(node, buildUnsafeUsageMessage("BreakStatement"))
 					}
 				}
 			},
@@ -95,11 +100,11 @@ var NoUnsafeFinallyRule = rule.Rule{
 				continueStmt := node.AsContinueStatement()
 				if continueStmt.Label != nil {
 					if isInFinally(node, isReturnThrowSentinel, continueStmt.Label) {
-						ctx.ReportNode(node, buildUnsafeUsageMessage("ContinueStatement"))
+						ruleCtx.ReportNode(node, buildUnsafeUsageMessage("ContinueStatement"))
 					}
 				} else {
 					if isInFinally(node, isContinueSentinel, nil) {
-						ctx.ReportNode(node, buildUnsafeUsageMessage("ContinueStatement"))
+						ruleCtx.ReportNode(node, buildUnsafeUsageMessage("ContinueStatement"))
 					}
 				}
 			},

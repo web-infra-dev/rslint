@@ -43,7 +43,11 @@ var NoImpliedEvalRule = rule.Rule{
 	Name:   "no-implied-eval",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		sctx := newStrCtx(ctx)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, evalLikeFunctions...) {
+			return nil
+		}
+		ruleCtx := ctx
+		sctx := newStrCtx(ruleCtx)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -65,7 +69,7 @@ var NoImpliedEvalRule = rule.Rule{
 					if !slices.Contains(evalLikeFunctions, name) {
 						return
 					}
-					if !ctx.Globals.Access(name).IsDeclared() {
+					if !ruleCtx.Globals.Access(name).IsDeclared() {
 						return
 					}
 					if utils.IsShadowed(callee, name) {
@@ -78,7 +82,7 @@ var NoImpliedEvalRule = rule.Rule{
 					if !ok || !slices.Contains(evalLikeFunctions, name) {
 						return
 					}
-					if !isGlobalCandidateChain(utils.AccessExpressionObject(callee), ctx.Globals) {
+					if !isGlobalCandidateChain(utils.AccessExpressionObject(callee), ruleCtx.Globals) {
 						return
 					}
 					calleeName = name
@@ -97,9 +101,9 @@ var NoImpliedEvalRule = rule.Rule{
 				}
 
 				if calleeName == "execScript" {
-					ctx.ReportNode(node, buildExecScriptMessage())
+					ruleCtx.ReportNode(node, buildExecScriptMessage())
 				} else {
-					ctx.ReportNode(node, buildImpliedEvalMessage())
+					ruleCtx.ReportNode(node, buildImpliedEvalMessage())
 				}
 			},
 		}

@@ -3,6 +3,7 @@ package no_unused_private_class_members
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -37,12 +38,16 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 	Name:   "no-unused-private-class-members",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var stack []*classMembers
+		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '#') < 0 {
+			return nil
+		}
+		ruleCtx := ctx
+		var stack []classMembers
 		var sourceItems []sourceItem
 
 		getSourceItems := func() []sourceItem {
 			if sourceItems == nil {
-				sourceItems = collectSourceItems(ctx.SourceFile, ctx.Comments.All())
+				sourceItems = collectSourceItems(ruleCtx.SourceFile, ruleCtx.Comments.All())
 			}
 			return sourceItems
 		}
@@ -57,7 +62,9 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 			}
 			current := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			reportUnusedMembers(ctx, current, getSourceItems)
+			if len(current.order) > 0 {
+				reportUnusedMembers(ruleCtx, current, getSourceItems)
+			}
 		}
 
 		handlePrivateIdentifier := func(node *ast.Node) {
@@ -95,10 +102,9 @@ var NoUnusedPrivateClassMembersRule = rule.Rule{
 	},
 }
 
-func collectPrivateMembers(classNode *ast.Node) *classMembers {
-	result := &classMembers{
+func collectPrivateMembers(classNode *ast.Node) classMembers {
+	result := classMembers{
 		classNode: classNode,
-		members:   map[string]*privateMember{},
 	}
 
 	for _, memberNode := range classNode.Members() {
@@ -112,6 +118,9 @@ func collectPrivateMembers(classNode *ast.Node) *classMembers {
 				continue
 			}
 			name := nameNode.AsPrivateIdentifier().Text
+			if result.members == nil {
+				result.members = make(map[string]*privateMember)
+			}
 			if _, exists := result.members[name]; !exists {
 				result.order = append(result.order, name)
 			}
@@ -143,7 +152,7 @@ func isPrivateMemberDeclarationName(node *ast.Node) bool {
 	}
 }
 
-func findTrackedPrivateMember(stack []*classMembers, node *ast.Node) *privateMember {
+func findTrackedPrivateMember(stack []classMembers, node *ast.Node) *privateMember {
 	if len(stack) == 0 {
 		return nil
 	}
@@ -153,7 +162,7 @@ func findTrackedPrivateMember(stack []*classMembers, node *ast.Node) *privateMem
 		if parent != stack[stackIdx].classNode {
 			continue
 		}
-		classInfo := stack[stackIdx]
+		classInfo := &stack[stackIdx]
 		stackIdx--
 		// Private members are scoped to the class body (ClassElement children),
 		// not to decorators, type parameters, or heritage clauses (`extends`).
@@ -197,7 +206,7 @@ func isExpressionStatementParent(parent *ast.Node) bool {
 	return parent != nil && parent.Kind == ast.KindExpressionStatement
 }
 
-func reportUnusedMembers(ctx rule.RuleContext, classInfo *classMembers, getItems func() []sourceItem) {
+func reportUnusedMembers(ctx rule.RuleContext, classInfo classMembers, getItems func() []sourceItem) {
 	for _, name := range classInfo.order {
 		member := classInfo.members[name]
 		if member == nil || member.isUsed {

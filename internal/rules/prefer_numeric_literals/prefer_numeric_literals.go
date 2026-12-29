@@ -36,6 +36,10 @@ var PreferNumericLiteralsRule = rule.Rule{
 	Name:   "prefer-numeric-literals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parseInt") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
@@ -64,13 +68,13 @@ var PreferNumericLiteralsRule = rule.Rule{
 					return
 				}
 
-				functionName := utils.TrimmedNodeText(ctx.SourceFile, ast.SkipParentheses(call.Expression))
+				functionName := utils.TrimmedNodeText(ruleCtx.SourceFile, ast.SkipParentheses(call.Expression))
 				msg := useLiteralMessage(radixInfo.system, functionName)
-				if fix := numericLiteralFix(ctx, node, str, radixInfo); fix != nil {
-					ctx.ReportNodeWithFixes(node, msg, *fix)
+				if fix := numericLiteralFix(ruleCtx, node, str, radixInfo); fix != nil {
+					ruleCtx.ReportNodeWithFixes(node, msg, *fix)
 					return
 				}
-				ctx.ReportNode(node, msg)
+				ruleCtx.ReportNode(node, msg)
 			},
 		}
 	},

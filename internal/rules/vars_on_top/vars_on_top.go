@@ -1,8 +1,10 @@
 package vars_on_top
 
-import "github.com/microsoft/TypeScript/tsc/shim/ast"
-
-import "github.com/web-infra-dev/rslint/internal/rule"
+import (
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
+)
 
 var varsOnTopMessage = rule.RuleMessage{
 	Id:          "top",
@@ -14,6 +16,10 @@ var VarsOnTopRule = rule.Rule{
 	Name:   "vars-on-top",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindVariableDeclarationList: func(node *ast.Node) {
 				if node == nil || node.Flags&ast.NodeFlagsBlockScoped != 0 {
@@ -26,7 +32,7 @@ var VarsOnTopRule = rule.Rule{
 				}
 
 				if !isAtTopOfAllowedScope(statement) {
-					ctx.ReportNode(statement, varsOnTopMessage)
+					ruleCtx.ReportNode(statement, varsOnTopMessage)
 				}
 			},
 		}

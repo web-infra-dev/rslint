@@ -8,7 +8,12 @@ package consistent_this
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -891,6 +896,106 @@ func TestConsistentThisExtras(t *testing.T) {
 					{MessageId: "unexpectedAlias", Line: 1, Column: 13, EndLine: 1, EndColumn: 24},
 				},
 			},
+
+			// ---- Unicode-escaped alias must not be bypassed by pre-filter ----
+			{
+				Code:    `var \u0073elf = 1;`,
+				Options: []any{"self"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "aliasNotAssignedToThis", Line: 1, Column: 5, EndLine: 1, EndColumn: 18},
+				},
+			},
+
+			// ---- More than 8 aliases bypasses gate and still checks every alias ----
+			{
+				Code:    `var a9 = 1;`,
+				Options: []any{"a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "aliasNotAssignedToThis", Line: 1, Column: 5, EndLine: 1, EndColumn: 11},
+				},
+			},
 		},
 	)
+}
+
+func TestConsistentThisMalformedSyntaxNoPanic(t *testing.T) {
+	for _, code := range []string{
+		`var self = ();`,
+		`var self; self = ();`,
+		`var self; () = this;`,
+		`var self; (() as any) = this;`,
+		`var self; (()!) = this;`,
+	} {
+		sf := parser.ParseSourceFile(
+			ast.SourceFileParseOptions{FileName: "/malformed.ts", PathKey: "/malformed.ts"},
+			code,
+			core.ScriptKindTS,
+		)
+		binder.BindSourceFile(sf)
+		ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(ConsistentThisRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {})
+		listeners := ConsistentThisRule.Run(ctx, []any{"self"})
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+			if fn := listeners[rule.ListenerOnExit(n.Kind)]; fn != nil {
+				fn(n)
+			}
+		}
+		walk(sf.AsNode())
+	}
+
+	// Directly exercise nil-deref guards on isVisitedPatternTarget and synthetic
+	// empty-parenthesis RHS nodes.
+	if isVisitedPatternTarget(nil) {
+		t.Fatal("expected isVisitedPatternTarget(nil) == false")
+	}
+	factory := &ast.NodeFactory{}
+	emptyParen := factory.NewParenthesizedExpression(nil)
+	if isVisitedPatternTarget(emptyParen) {
+		t.Fatal("expected isVisitedPatternTarget(emptyParen) == false")
+	}
+	nonNullEmpty := factory.NewNonNullExpression(emptyParen, ast.NodeFlagsNone)
+	if isVisitedPatternTarget(nonNullEmpty) {
+		t.Fatal("expected isVisitedPatternTarget(nonNullEmpty) == false")
+	}
+
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/synthetic.ts", PathKey: "/synthetic.ts"},
+		"var self = this;",
+		core.ScriptKindTS,
+	)
+	ctx := (rule.RuleContext{SourceFile: sf}).WithReporter(ConsistentThisRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {})
+	listeners := ConsistentThisRule.Run(ctx, []any{"self"})
+	nilRightAssign := factory.NewBinaryExpression(
+		nil,
+		factory.NewIdentifier("self"),
+		nil,
+		factory.NewToken(ast.KindEqualsToken),
+		emptyParen,
+	)
+	listeners[ast.KindBinaryExpression](nilRightAssign)
+}
+
+func TestConsistentThisOptionCache(t *testing.T) {
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/cache.ts", PathKey: "/cache.ts"},
+		"var x = 1;",
+		core.ScriptKindTS,
+	)
+	opts := []any{"self", "vm"}
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(&rule.FileCache{Options: &rule.OptionCache{}})
+	first := getOptions(ctx, opts)
+	second := getOptions(ctx, opts)
+	if len(first.aliases) != 2 || len(second.aliases) != 2 || len(first.gateNames) != 3 {
+		t.Fatalf("unexpected cached options: first=%+v second=%+v", first, second)
+	}
+	if listeners := ConsistentThisRule.Run(ctx, opts); listeners != nil {
+		t.Fatal("expected nil listeners when neither this nor configured aliases appear")
+	}
 }

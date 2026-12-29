@@ -18,6 +18,10 @@ var NoNewNativeNonconstructorRule = rule.Rule{
 	Name:   "no-new-native-nonconstructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Symbol", "BigInt") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				newExpr := node.AsNewExpression()
@@ -39,11 +43,11 @@ var NoNewNativeNonconstructorRule = rule.Rule{
 				// entry un-declares the builtin, so it no longer resolves to a
 				// known global — ESLint's `globalScope.set.get(name)` would be
 				// undefined and the rule stays silent.
-				if !ctx.Globals.Access(name).IsDeclared() {
+				if !ruleCtx.Globals.Access(name).IsDeclared() {
 					return
 				}
 
-				ctx.ReportNode(callee, rule.RuleMessage{
+				ruleCtx.ReportNode(callee, rule.RuleMessage{
 					Id:          "noNewNonconstructor",
 					Description: fmt.Sprintf("`%s` cannot be called as a constructor.", name),
 				})

@@ -10,6 +10,10 @@ var NoNewObjectRule = rule.Rule{
 	Name:   "no-new-object",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Object") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				callee := node.Expression()
@@ -30,7 +34,7 @@ var NoNewObjectRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "preferLiteral",
 					Description: "The object literal notation {} is preferable.",
 				})

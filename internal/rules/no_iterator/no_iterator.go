@@ -11,8 +11,12 @@ var NoIteratorRule = rule.Rule{
 	Name:   "no-iterator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "__iterator__") {
+			return nil
+		}
+		ruleCtx := ctx
 		report := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noIterator",
 				Description: "Reserved name '__iterator__'.",
 			})

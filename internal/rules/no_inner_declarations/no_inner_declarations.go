@@ -50,11 +50,19 @@ var NoInnerDeclarationsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
-		allowBlockScopedFunctions := opts.blockScopedFunctions == "allow" &&
-			ctx.LanguageOptions.EffectiveECMAVersion() >= 2015
+		checkFunctions := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "function")
+		checkVars := opts.both && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var")
+		if !checkFunctions && !checkVars {
+			return nil
+		}
 
-		listeners := rule.RuleListeners{
-			ast.KindFunctionDeclaration: func(node *ast.Node) {
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if checkFunctions {
+			allowBlockScopedFunctions := opts.blockScopedFunctions == "allow" &&
+				ruleCtx.LanguageOptions.EffectiveECMAVersion() >= 2015
+
+			listeners[ast.KindFunctionDeclaration] = func(node *ast.Node) {
 				// @typescript-eslint/parser represents overload and ambient
 				// signatures as TSDeclareFunction, which the upstream
 				// FunctionDeclaration listener never receives. tsgo represents
@@ -62,14 +70,14 @@ var NoInnerDeclarationsRule = rule.Rule{
 				if node.Body() == nil {
 					return
 				}
-				if allowBlockScopedFunctions && utils.IsInStrictModeWithSourceType(node, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
+				if allowBlockScopedFunctions && utils.IsInStrictModeWithSourceType(node, ruleCtx.SourceFile, ruleCtx.LanguageOptions.EffectiveSourceType()) {
 					return
 				}
-				check(node, functionDeclaration, &ctx)
-			},
+				check(node, functionDeclaration, &ruleCtx)
+			}
 		}
 
-		if opts.both {
+		if checkVars {
 			listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
 				if !utils.IsVarKeyword(node) {
 					return
@@ -86,7 +94,7 @@ var NoInnerDeclarationsRule = rule.Rule{
 					reportNode = node.Parent
 				}
 
-				check(reportNode, variableDeclaration, &ctx)
+				check(reportNode, variableDeclaration, &ruleCtx)
 			}
 		}
 

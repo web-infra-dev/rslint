@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // isThisInComputedPropertyName checks whether a ThisKeyword node is inside a
@@ -61,6 +62,10 @@ var NoExtraBindRule = rule.Rule{
 	Name:   "no-extra-bind",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "bind") {
+			return nil
+		}
+		ruleCtx := ctx
 		type scopeInfo struct {
 			match     *bindMatch
 			thisFound bool
@@ -176,7 +181,7 @@ var NoExtraBindRule = rule.Rule{
 
 			// Find the actual '.' or '[' token, skipping any comments between
 			// the object expression and the member-access operator.
-			sourceText := ctx.SourceFile.Text()
+			sourceText := ruleCtx.SourceFile.Text()
 			tokenStart := scanner.SkipTrivia(sourceText, keepExpr.End())
 
 			// Range 1: remove the member-access part (.bind / ['bind'] / [`bind`])
@@ -188,9 +193,9 @@ var NoExtraBindRule = rule.Rule{
 
 		report := func(m *bindMatch) {
 			if fixes := buildFixes(m); len(fixes) > 0 {
-				ctx.ReportNodeWithFixes(m.callNode, msg, fixes...)
+				ruleCtx.ReportNodeWithFixes(m.callNode, msg, fixes...)
 			} else {
-				ctx.ReportNode(m.callNode, msg)
+				ruleCtx.ReportNode(m.callNode, msg)
 			}
 		}
 

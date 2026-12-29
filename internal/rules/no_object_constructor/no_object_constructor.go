@@ -93,6 +93,10 @@ var NoObjectConstructorRule = rule.Rule{
 	Name:   "no-object-constructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Object") {
+			return nil
+		}
+		ruleCtx := ctx
 		check := func(node *ast.Node) {
 			callee, args := calleeAndArguments(node)
 			if callee == nil {
@@ -132,7 +136,7 @@ var NoObjectConstructorRule = rule.Rule{
 			// parameters — and for declarations inside a namespace body, none
 			// of which utils.IsShadowed models. Resolving the name in every
 			// declaration space at the call site covers them.
-			if ctx.Refs != nil && ctx.Refs.IsNameDefinedInFileWithMeaning(
+			if ruleCtx.Refs != nil && ruleCtx.Refs.IsNameDefinedInFileWithMeaning(
 				callee,
 				"Object",
 				ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias,
@@ -143,12 +147,12 @@ var NoObjectConstructorRule = rule.Rule{
 			// entry un-declares the builtin, so `Object` no longer resolves to
 			// a known global — ESLint's `getVariableByName` would return
 			// undefined and the rule stays silent.
-			if !ctx.Globals.Access("Object").IsDeclared() {
+			if !ruleCtx.Globals.Access("Object").IsDeclared() {
 				return
 			}
 
-			ctx.ReportNodeWithDeferredSuggestions(node, preferLiteralMessage(), func() []rule.RuleSuggestion {
-				return []rule.RuleSuggestion{buildSuggestion(ctx, node)}
+			ruleCtx.ReportNodeWithDeferredSuggestions(node, preferLiteralMessage(), func() []rule.RuleSuggestion {
+				return []rule.RuleSuggestion{buildSuggestion(ruleCtx, node)}
 			})
 		}
 

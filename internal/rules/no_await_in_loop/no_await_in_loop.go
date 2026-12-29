@@ -3,6 +3,7 @@ package no_await_in_loop
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 func buildUnexpectedAwaitMessage() rule.RuleMessage {
@@ -53,6 +54,11 @@ var NoAwaitInLoopRule = rule.Rule{
 	Name:   "no-await-in-loop",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+			return nil
+		}
+		ruleCtx := ctx
 		validate := func(awaitNode *ast.Node) {
 			switch awaitNode.Kind {
 			case ast.KindForOfStatement:
@@ -76,7 +82,7 @@ var NoAwaitInLoopRule = rule.Rule{
 					if awaitNode.Kind == ast.KindVariableDeclarationList && awaitNode.Parent.Kind == ast.KindVariableStatement {
 						reportNode = awaitNode.Parent
 					}
-					ctx.ReportNode(reportNode, buildUnexpectedAwaitMessage())
+					ruleCtx.ReportNode(reportNode, buildUnexpectedAwaitMessage())
 					return
 				}
 			}

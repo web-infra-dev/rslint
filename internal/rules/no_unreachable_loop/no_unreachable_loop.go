@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 )
 
@@ -30,6 +31,11 @@ var NoUnreachableLoopRule = rule.Rule{
 			return nil
 		}
 
+		if !sourceFileMayHaveActiveLoopKeyword(ctx.SourceFile, opts.ignored) {
+			return nil
+		}
+
+		ruleCtx := ctx
 		collector := loopRootCollector{options: opts}
 		collect := collector.collectLoop
 
@@ -51,18 +57,35 @@ var NoUnreachableLoopRule = rule.Rule{
 			}
 		}
 
-		statements := ctx.SourceFile.Statements
-		if statements == nil || len(statements.Nodes) == 0 {
-			return listeners
-		}
-		lastTopLevelNode := statements.Nodes[len(statements.Nodes)-1]
-		listeners[rule.ListenerOnExit(lastTopLevelNode.Kind)] = func(node *ast.Node) {
-			if node == lastTopLevelNode {
-				reportLoops(&ctx, collector.rootOrder, opts)
+		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
+			if len(collector.rootOrder) == 0 {
+				return
 			}
+			reportLoops(&ruleCtx, collector.rootOrder, opts)
 		}
 		return listeners
 	},
+}
+
+func sourceFileMayHaveActiveLoopKeyword(sourceFile *ast.SourceFile, ignored loopKindSet) bool {
+	if ignored == 0 {
+		return utils.SourceFileMayHaveAnyIdentifier(sourceFile, "for", "while", "do")
+	}
+	var keywords [3]string
+	n := 0
+	if ignored&(loopKindFor|loopKindForIn|loopKindForOf) != (loopKindFor | loopKindForIn | loopKindForOf) {
+		keywords[n] = "for"
+		n++
+	}
+	if ignored&loopKindWhile == 0 {
+		keywords[n] = "while"
+		n++
+	}
+	if ignored&loopKindDoWhile == 0 {
+		keywords[n] = "do"
+		n++
+	}
+	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, keywords[:n]...)
 }
 
 // loopRootCollector deduplicates code path roots supplied by loop listeners.

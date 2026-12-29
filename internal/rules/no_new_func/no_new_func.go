@@ -18,6 +18,10 @@ var NoNewFuncRule = rule.Rule{
 	Name:   "no-new-func",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Function") {
+			return nil
+		}
+		ruleCtx := ctx
 		analysisReady := false
 		globalFunctionHasDefinitions := false
 		var localFunctionReferences map[*ast.Node]struct{}
@@ -29,12 +33,12 @@ var NoNewFuncRule = rule.Rule{
 			// entry un-declares the builtin, so `Function` no longer resolves
 			// to a known global — ESLint's `globalScope.set.get("Function")`
 			// would be undefined and the rule stays silent.
-			if !ctx.Globals.Access("Function").IsDeclared() {
+			if !ruleCtx.Globals.Access("Function").IsDeclared() {
 				return false
 			}
 			if !analysisReady {
 				analysisReady = true
-				manager := scopeAnalysis.References(ctx, map[string]struct{}{"Function": {}})
+				manager := scopeAnalysis.References(ruleCtx, map[string]struct{}{"Function": {}})
 				globalFunctionHasDefinitions = len(manager.Global.Declarations("Function")) != 0
 				for _, reference := range manager.References {
 					if reference.Resolved() != nil {
@@ -47,7 +51,7 @@ var NoNewFuncRule = rule.Rule{
 			}
 			// In a module, authored declarations live in the module scope and do
 			// not add definitions to ESLint's outer global Function variable.
-			if ctx.LanguageOptions.EffectiveSourceType() != "module" && globalFunctionHasDefinitions {
+			if ruleCtx.LanguageOptions.EffectiveSourceType() != "module" && globalFunctionHasDefinitions {
 				return false
 			}
 			_, local := localFunctionReferences[id]
@@ -75,7 +79,7 @@ var NoNewFuncRule = rule.Rule{
 				if !isGlobalFunction(unwrapped) {
 					return
 				}
-				ctx.ReportNode(node, msg)
+				ruleCtx.ReportNode(node, msg)
 				return
 			}
 
@@ -103,7 +107,7 @@ var NoNewFuncRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNode(node, msg)
+			ruleCtx.ReportNode(node, msg)
 		}
 
 		return rule.RuleListeners{

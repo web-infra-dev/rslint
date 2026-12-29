@@ -97,16 +97,20 @@ var RadixRule = rule.Rule{
 	Name:   "radix",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parseInt") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if call == nil {
 					return
 				}
-				if !utils.IsGlobalParseIntCallee(call.Expression, ctx.Globals.Override) {
+				if !utils.IsGlobalParseIntCallee(call.Expression, ruleCtx.Globals.Override) {
 					return
 				}
-				checkArguments(ctx, node, call)
+				checkArguments(ruleCtx, node, call)
 			},
 		}
 	},

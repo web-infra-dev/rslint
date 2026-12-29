@@ -13,6 +13,11 @@ var NoDupeClassMembersRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		checkClass := func(node *ast.Node) {
+			members := node.Members()
+			if len(members) < 2 {
+				return
+			}
+
 			type memberState struct {
 				init bool
 				get  bool
@@ -22,9 +27,9 @@ var NoDupeClassMembersRule = rule.Rule{
 				nonStatic memberState
 				static    memberState
 			}
-			stateMap := make(map[string]*stateEntry)
+			var stateMap map[string]stateEntry
 
-			for _, member := range node.Members() {
+			for _, member := range members {
 				// Skip non-static constructors. In TypeScript-Go's AST, both the
 				// constructor keyword and string-literal 'constructor'() parse as
 				// KindConstructor. ESLint skips both (kind="constructor"). Static
@@ -72,14 +77,10 @@ var NoDupeClassMembersRule = rule.Rule{
 					continue
 				}
 
-				// "$" prefix avoids collisions with built-in map keys.
-				key := "$" + name
-				entry, ok := stateMap[key]
-				if !ok {
-					entry = &stateEntry{}
-					stateMap[key] = entry
+				if stateMap == nil {
+					stateMap = make(map[string]stateEntry, len(members))
 				}
-
+				entry := stateMap[name]
 				state := &entry.nonStatic
 				if ast.IsStatic(member) {
 					state = &entry.static
@@ -97,6 +98,7 @@ var NoDupeClassMembersRule = rule.Rule{
 					isDuplicate = state.init || state.get || state.set
 					state.init = true
 				}
+				stateMap[name] = entry
 
 				if isDuplicate {
 					reportNode := nameNode

@@ -12,6 +12,10 @@ var NoEqNullRule = rule.Rule{
 	Name:   "no-eq-null",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "null") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindBinaryExpression: func(node *ast.Node) {
 				binary := node.AsBinaryExpression()
@@ -24,7 +28,7 @@ var NoEqNullRule = rule.Rule{
 				}
 
 				if utils.IsNullLiteral(binary.Left) || utils.IsNullLiteral(binary.Right) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "unexpected",
 						Description: "Use '===' to compare with null.",
 					})

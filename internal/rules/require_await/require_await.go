@@ -103,6 +103,10 @@ var RequireAwaitRule = rule.Rule{
 	Name:   "require-await",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
+			return nil
+		}
+		ruleCtx := ctx
 		stack := make([]scopeFrame, 0, 8)
 
 		enterFunction := func(node *ast.Node) {
@@ -125,7 +129,7 @@ var RequireAwaitRule = rule.Rule{
 				return
 			}
 
-			reportMissingAwait(ctx, node)
+			reportMissingAwait(ruleCtx, node)
 		}
 
 		markAwaitAt := func(node *ast.Node) {
