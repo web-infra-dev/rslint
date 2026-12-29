@@ -3,6 +3,7 @@ package prefer_array_flat
 import (
 	_ "embed"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -399,6 +400,38 @@ func buildFixes(node *ast.Node, match flattenMatch, ctx rule.RuleContext) []rule
 	return append(fixes, unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, node)...)
 }
 
+type flatOptions struct {
+	functions []flattenFunction
+	gateNames []string
+}
+
+var defaultFlatOptions = flatOptions{
+	functions: lodashFlattenFunctions,
+	gateNames: []string{"flatMap", "reduce", "concat", "flatten"},
+}
+
+func getFlatOptions(ctx rule.RuleContext, options []any) flatOptions {
+	if len(options) == 0 {
+		return defaultFlatOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() flatOptions {
+		functions := parseFunctions(options)
+		if len(functions) == len(lodashFlattenFunctions) {
+			return defaultFlatOptions
+		}
+		gateNames := slices.Clone(defaultFlatOptions.gateNames)
+		for _, function := range functions {
+			if function.leaf != "" && !slices.Contains(gateNames, function.leaf) {
+				gateNames = append(gateNames, function.leaf)
+			}
+		}
+		return flatOptions{
+			functions: functions,
+			gateNames: gateNames,
+		}
+	})
+}
+
 func parseFunctions(options []any) []flattenFunction {
 	var configured []string
 	if len(options) > 0 {
@@ -426,7 +459,11 @@ var PreferArrayFlatRule = rule.Rule{
 	Name:   "unicorn/prefer-array-flat",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		functions := parseFunctions(options)
+		opts := getFlatOptions(ctx, options)
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+			return nil
+		}
+		functions := opts.functions
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if match, ok := matchArrayFlatMap(node, ctx); ok {

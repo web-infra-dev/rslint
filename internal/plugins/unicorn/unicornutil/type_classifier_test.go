@@ -885,6 +885,79 @@ with ({ NaN: custom }) {
 	}
 }
 
+func TestClassifyTypeCyclicHeritageAndTypeParameters(t *testing.T) {
+	root := fixtures.GetRootDir()
+	filePath := tspath.ResolvePath(root.Dir, "type-classifier-cycles.ts")
+	code := `
+export {};
+interface CycA extends CycB {}
+interface CycB extends CycA {}
+class ClsA extends ClsB {}
+class ClsB extends ClsA {}
+interface GenA<T> extends GenB<T[]> {}
+interface GenB<T> extends GenA<T[]> {}
+interface CycToString extends CycA, String {}
+declare const ifaceCycle: CycA;
+declare const classCycle: ClsA;
+declare const genericCycle: GenA<number>;
+declare const cycleWithTarget: CycToString;
+function mutualParams<T extends U, U extends T>(mutualVal: T) { return mutualVal; }
+function selfParam<T extends T>(selfVal: T) { return selfVal; }
+function unionCycle<T extends U | string, U extends T | number>(unionVal: T) { return unionVal; }
+function booleanCycle<T extends U, U extends T>(boolVal: T) { return boolVal; }
+void ifaceCycle;
+void classCycle;
+void genericCycle;
+void cycleWithTarget;
+`
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{filePath: code})
+	program, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", hostfs.CreateCompilerHost(root.Dir, fs))
+	assert.NilError(t, err)
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+	assert.Assert(t, sourceFile != nil)
+	typeChecker, done := program.GetTypeChecker(t.Context())
+	defer done()
+
+	ctx := rule.RuleContext{
+		SourceFile:  sourceFile,
+		TypeChecker: typeChecker,
+		Refs:        ruleruntime.NewRefStore(sourceFile, program.Options(), typeChecker, ruleruntime.RefStoreInit{}),
+	}
+	options := TypeClassifierOptions{
+		TargetTypeNames: utils.NewSetFromItems("String"),
+		IsTargetType: func(t *checker.Type) bool {
+			return utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike)
+		},
+		HeritageSymbolFlags: ast.SymbolFlagsClass | ast.SymbolFlagsInterface,
+	}
+
+	for _, test := range []struct {
+		name string
+		want TypeClass
+	}{
+		{name: "ifaceCycle", want: TypeNonTarget},
+		{name: "classCycle", want: TypeNonTarget},
+		{name: "genericCycle", want: TypeNonTarget},
+		{name: "cycleWithTarget", want: TypeTarget},
+		{name: "mutualVal", want: TypeUnknown},
+		{name: "selfVal", want: TypeUnknown},
+		{name: "unionVal", want: TypeUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node := findReferenceIdentifier(t, sourceFile, test.name)
+			got := ClassifyType(ctx, typeChecker.GetTypeAtLocation(node), options)
+			if got != test.want {
+				t.Fatalf("ClassifyType(%s) = %v, want %v", test.name, got, test.want)
+			}
+			// Exercise string and boolean classifiers on the same cyclic types.
+			_ = IsKnownNonString(ctx, node)
+			_ = isBooleanType(ctx, typeChecker.GetTypeAtLocation(node))
+		})
+	}
+	boolNode := findReferenceIdentifier(t, sourceFile, "boolVal")
+	assert.Assert(t, !isBooleanType(ctx, typeChecker.GetTypeAtLocation(boolNode)))
+}
+
 func findReferenceIdentifier(t *testing.T, sourceFile *ast.SourceFile, name string) *ast.Node {
 	t.Helper()
 	var found *ast.Node

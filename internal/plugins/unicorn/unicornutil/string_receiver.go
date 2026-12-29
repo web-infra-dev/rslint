@@ -535,28 +535,38 @@ func isSyntacticStringCall(node *ast.Node) bool {
 
 func classifyStringType(ctx rule.RuleContext, node *ast.Node) TypeClass {
 	t := ctx.TypeChecker.GetTypeAtLocation(node)
-	return classifyStringCheckerType(ctx, t)
+	return classifyStringCheckerType(ctx, t, nil)
 }
 
-func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass {
+func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) TypeClass {
 	if t == nil || utils.IsTypeAnyType(t) || utils.IsTypeUnknownType(t) || utils.IsIntrinsicErrorType(t) {
 		return TypeUnknown
+	}
+	if visited != nil {
+		if _, seen := visited[t]; seen {
+			return TypeUnknown
+		}
 	}
 	if utils.IsTypeFlagSet(t, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
 		return TypeNonTarget
 	}
 	if utils.IsTypeParameter(t) {
 		constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
-		if constraint == nil {
+		if constraint == nil || constraint == t {
 			return TypeUnknown
 		}
-		return classifyStringCheckerType(ctx, constraint)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[t] = struct{}{}
+		defer delete(visited, t)
+		return classifyStringCheckerType(ctx, constraint, visited)
 	}
 	if utils.IsUnionType(t) {
 		parts := utils.UnionTypeParts(t)
 		classes := make([]TypeClass, 0, len(parts))
 		for _, part := range parts {
-			classes = append(classes, classifyStringCheckerType(ctx, part))
+			classes = append(classes, classifyStringCheckerType(ctx, part, visited))
 		}
 		return combineTypeClassUnion(classes)
 	}
@@ -564,7 +574,7 @@ func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass 
 		parts := utils.IntersectionTypeParts(t)
 		classes := make([]TypeClass, 0, len(parts))
 		for _, part := range parts {
-			classes = append(classes, classifyStringCheckerType(ctx, part))
+			classes = append(classes, classifyStringCheckerType(ctx, part, visited))
 		}
 		return combineStringIntersection(classes)
 	}
@@ -580,9 +590,14 @@ func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass 
 
 	constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, t)
 	if constraint != nil && constraint != t {
-		return classifyStringCheckerType(ctx, constraint)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[t] = struct{}{}
+		defer delete(visited, t)
+		return classifyStringCheckerType(ctx, constraint, visited)
 	}
-	if stringTypeHasTargetBase(ctx, t) {
+	if stringTypeHasTargetBase(ctx, t, visited) {
 		return TypeTarget
 	}
 	if utils.IsIntrinsicType(t) {
@@ -596,7 +611,7 @@ func classifyStringCheckerType(ctx rule.RuleContext, t *checker.Type) TypeClass 
 	return TypeNonTarget
 }
 
-func stringTypeHasTargetBase(ctx rule.RuleContext, t *checker.Type) bool {
+func stringTypeHasTargetBase(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) bool {
 	symbol := checker.Type_symbol(t)
 	if symbol == nil || symbol.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) == 0 {
 		return false
@@ -605,8 +620,22 @@ func stringTypeHasTargetBase(ctx rule.RuleContext, t *checker.Type) bool {
 	if declared == nil {
 		return false
 	}
-	for _, base := range checker.Checker_getBaseTypes(ctx.TypeChecker, declared) {
-		if classifyStringCheckerType(ctx, base) == TypeTarget {
+	if visited != nil {
+		if _, seen := visited[declared]; seen {
+			return false
+		}
+	}
+	bases := checker.Checker_getBaseTypes(ctx.TypeChecker, declared)
+	if len(bases) == 0 {
+		return false
+	}
+	if visited == nil {
+		visited = make(map[*checker.Type]struct{}, 4)
+	}
+	visited[declared] = struct{}{}
+	defer delete(visited, declared)
+	for _, base := range bases {
+		if classifyStringCheckerType(ctx, base, visited) == TypeTarget {
 			return true
 		}
 	}

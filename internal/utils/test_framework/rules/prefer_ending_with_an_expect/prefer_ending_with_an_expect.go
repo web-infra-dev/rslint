@@ -18,11 +18,9 @@ package prefer_ending_with_an_expect
 
 import (
 	_ "embed"
-	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -114,7 +112,7 @@ func lastFunctionStatement(fn *ast.Node) *ast.Node {
 func isAssertionCall(
 	node *ast.Node,
 	runtime Runtime,
-	patterns []*esregexp.RegExp,
+	matcher testFramework.AssertMatcher,
 ) bool {
 	if node == nil {
 		return false
@@ -128,24 +126,23 @@ func isAssertionCall(
 	if node.Kind != ast.KindCallExpression {
 		return runtime.IsPropertyAssertion != nil && runtime.IsPropertyAssertion(node)
 	}
-	if testFramework.MatchesAssertName(
-		testFramework.CalleeChainName(node.AsCallExpression().Expression),
-		patterns,
-	) {
+	callee := node.AsCallExpression().Expression
+	if matcher.MayMatchCallee(callee) && matcher.Matches(testFramework.CalleeChainName(callee)) {
 		return true
 	}
 	return runtime.IsAssertion != nil && runtime.IsAssertion(node)
 }
 
 func NewRule(config Config) rule.Rule {
+	defaultMatcher := testFramework.CompileAssertMatcher(config.DefaultAssertFunctionNames)
 	return rule.Rule{
 		Name:   config.Name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			runtime := config.Prepare(ctx)
-			parsedOptions := testFramework.ParseAssertionFunctionOptions(options, config.DefaultAssertFunctionNames)
-			patterns := testFramework.CompileAssertPatterns(parsedOptions.AssertFunctionNames)
-			additional := parsedOptions.AdditionalTestBlockFunctions
+			resolved := testFramework.ResolveAssertionFunctionOptions(ctx, options, defaultMatcher)
+			matcher := resolved.Matcher
+			additional := resolved.AdditionalTestBlockSet
 
 			isTestBlock := func(node *ast.Node, call *ast.CallExpression) bool {
 				if runtime.ClassifyTest != nil {
@@ -162,7 +159,11 @@ func NewRule(config Config) rule.Rule {
 				// no minLength, so a configured "" would otherwise turn each of
 				// those ordinary calls into a reported test block.
 				name := testFramework.CalleeChainName(call.Expression)
-				return name != "" && slices.Contains(additional, name)
+				if name == "" {
+					return false
+				}
+				_, ok := additional[name]
+				return ok
 			}
 
 			return rule.RuleListeners{
@@ -173,7 +174,7 @@ func NewRule(config Config) rule.Rule {
 					}
 					callback := runtime.Callback(call)
 					if callback == nil ||
-						isAssertionCall(lastFunctionStatement(callback), runtime, patterns) {
+						isAssertionCall(lastFunctionStatement(callback), runtime, matcher) {
 						return
 					}
 					ctx.ReportNode(call.Expression, buildMustEndWithExpectMessage())

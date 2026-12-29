@@ -204,6 +204,11 @@ func TestPreferNumberPropertiesExtras(t *testing.T) {
 					expected("NaN", "NaN", 1, 56, 1, 91),
 				},
 			},
+			// ---- Escaped identifiers, string keys, line continuations, and overflowed numeric keys bypass fast gate ----
+			fixed(`p\u0061rseInt(value);`, `Number.parseInt(value);`, "parseInt", "parseInt", 1, 1, 1, 14),
+			fixed(`globalThis["\x4eaN"];`, `Number.NaN;`, "NaN", "NaN", 1, 1, 1, 21),
+			fixed("globalThis[\"Na\\\nN\"];", `Number.NaN;`, "NaN", "NaN", 1, 1, 2, 4),
+			fixedWithOptions(`globalThis[1e400];`, `Number.POSITIVE_INFINITY;`, "Infinity", "POSITIVE_INFINITY", map[string]interface{}{"checkInfinity": true}, 1, 1, 1, 18),
 		},
 	)
 }

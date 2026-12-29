@@ -260,13 +260,15 @@ func (analysis *asymmetricMatcherAnalysis) collectionMayContainInvokingMatcher(n
 }
 
 func (analysis *asymmetricMatcherAnalysis) sampleMayInvokeReceived(node *ast.Node) bool {
+	node = utils.SkipAssertionsAndParens(node)
+	if node == nil || analysis.visitingValues[node] {
+		return false
+	}
 	if analysis.valueMayInvokeReceived(node) {
 		return true
 	}
-	node = utils.SkipAssertionsAndParens(node)
-	if node == nil {
-		return false
-	}
+	analysis.visitingValues[node] = true
+	defer delete(analysis.visitingValues, node)
 	if node.Kind == ast.KindCallExpression {
 		parsed := analysis.expect.ParseExpectCall(node)
 		if parsed != nil && parsed.Entry == rstestUtils.RstestExpectEntryStatic &&

@@ -6,7 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
-	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 const messageID = "no-unnecessary-array-flat-depth"
@@ -25,14 +25,6 @@ func removeDepthArgumentFix(sourceFile *ast.SourceFile, argument *ast.Node) []ru
 	return []rule.RuleFix{rule.RuleFixRemoveRange(removalRange)}
 }
 
-type staticPassThroughEvaluatorCacheKey struct{}
-
-func staticPassThroughEvaluator(ctx rule.RuleContext) *staticeval.StaticStringEvaluator {
-	return rule.CachedByFile(ctx, staticPassThroughEvaluatorCacheKey{}, func() *staticeval.StaticStringEvaluator {
-		return staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, ctx.Refs)
-	})
-}
-
 func shouldSkipFlatReceiver(ctx rule.RuleContext, receiver *ast.Node) bool {
 	// For source-only JavaScript, Unicorn leaves CallExpression receivers unknown.
 	// The exception does not cover safe Object pass-through calls, whose static
@@ -43,7 +35,7 @@ func shouldSkipFlatReceiver(ctx rule.RuleContext, receiver *ast.Node) bool {
 		if !isPassThrough || !isSafeStaticPassThroughValue(ctx, argument, map[*ast.Symbol]bool{}) {
 			return false
 		}
-		isArray, known := staticPassThroughEvaluator(ctx).EvalArrayValue(runtimeReceiver)
+		isArray, known := rulectx.For(ctx).EvalArrayValue(runtimeReceiver)
 		return known && !isArray
 	}
 	return unicornutil.ShouldSkipKnownNonArrayReceiver(ctx, receiver)
@@ -123,6 +115,9 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-array-flat-depth",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") {
+			return nil
+		}
 		oneArgument := 1
 		return rule.RuleListeners{
 			// Exit order keeps nested diagnostics in source order, matching ESLint's

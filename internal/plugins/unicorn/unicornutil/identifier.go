@@ -5,6 +5,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 // PlainParameterIdentifier returns the identifier declared by a parameter
@@ -42,13 +43,19 @@ func IsSameIdentifier(left *ast.Node, right *ast.Node) bool {
 // Unicorn additionally equates e.g. object["a" + "b"] with object.ab.
 // All non-member comparisons retain the shared helper's literal semantics.
 func IsSameReference(left, right *ast.Node) bool {
-	return isSameReference(left, right, false, nil, nil)
+	return isSameReference(nil, left, right, false, nil, nil)
+}
+
+// IsSameReferenceWithContext matches IsSameReference while reusing the file's
+// shared rulectx.WithoutScope evaluator for compound computed keys.
+func IsSameReferenceWithContext(ctx rule.RuleContext, left, right *ast.Node) bool {
+	return isSameReference(&ctx, left, right, false, nil, nil)
 }
 
 // IsSameBoundReference extends IsSameReference by also checking that matching
 // identifier references resolve to the same binding in ctx.Refs.
 func IsSameBoundReference(ctx rule.RuleContext, left, right *ast.Node) bool {
-	return isSameReference(left, right, false, nil, func(l, r *ast.Node) bool {
+	return isSameReference(&ctx, left, right, false, nil, func(l, r *ast.Node) bool {
 		if ctx.Refs == nil {
 			return l.Text() == r.Text()
 		}
@@ -64,16 +71,23 @@ func IsSameBoundReference(ctx rule.RuleContext, left, right *ast.Node) bool {
 // IsSameComparisonOperand additionally normalizes computed TypeScript keys and
 // static string literals, matching Unicorn's comparison.isSame operation.
 func IsSameComparisonOperand(left, right *ast.Node) bool {
-	return isSameReference(left, right, true, nil, nil)
+	return isSameReference(nil, left, right, true, nil, nil)
+}
+
+// IsSameComparisonOperandWithContext matches IsSameComparisonOperand while
+// reusing the file's shared rulectx.WithoutScope evaluator for compound keys.
+func IsSameComparisonOperandWithContext(ctx rule.RuleContext, left, right *ast.Node) bool {
+	return isSameReference(&ctx, left, right, true, nil, nil)
 }
 
 // IsSameComparisonOperandWithKeyEvaluator lets a rule supply its own static
 // evaluation for computed keys while retaining Unicorn's reference comparison.
 func IsSameComparisonOperandWithKeyEvaluator(left, right *ast.Node, evaluateKey func(*ast.Node) (string, bool)) bool {
-	return isSameReference(left, right, true, evaluateKey, nil)
+	return isSameReference(nil, left, right, true, evaluateKey, nil)
 }
 
 func isSameReference(
+	ctx *rule.RuleContext,
 	left, right *ast.Node,
 	comparison bool,
 	evaluateKey func(*ast.Node) (string, bool),
@@ -97,11 +111,11 @@ func isSameReference(
 		}
 		return utils.IsSameReference(left, right, true)
 	}
-	if !isSameReference(left.Expression(), right.Expression(), comparison, evaluateKey, sameIdentifier) {
+	if !isSameReference(ctx, left.Expression(), right.Expression(), comparison, evaluateKey, sameIdentifier) {
 		return false
 	}
-	if name, known := referencePropertyName(left, comparison, evaluateKey); known {
-		other, known := referencePropertyName(right, comparison, evaluateKey)
+	if name, known := referencePropertyName(ctx, left, comparison, evaluateKey); known {
+		other, known := referencePropertyName(ctx, right, comparison, evaluateKey)
 		return known && name == other
 	}
 	if left.Kind != right.Kind {
@@ -109,10 +123,10 @@ func isSameReference(
 	}
 	_, leftKey := utils.MemberExpressionParts(left)
 	_, rightKey := utils.MemberExpressionParts(right)
-	return isSameReference(leftKey, rightKey, comparison, evaluateKey, sameIdentifier)
+	return isSameReference(ctx, leftKey, rightKey, comparison, evaluateKey, sameIdentifier)
 }
 
-func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*ast.Node) (string, bool)) (string, bool) {
+func referencePropertyName(ctx *rule.RuleContext, node *ast.Node, comparison bool, evaluateKey func(*ast.Node) (string, bool)) (string, bool) {
 	if node.Kind == ast.KindPropertyAccessExpression {
 		return utils.AccessExpressionStaticName(node)
 	}
@@ -139,6 +153,9 @@ func referencePropertyName(node *ast.Node, comparison bool, evaluateKey func(*as
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
 		ast.KindNullKeyword, ast.KindTrueKeyword, ast.KindFalseKeyword:
 		return utils.GetStaticExpressionValue(key)
+	}
+	if ctx != nil {
+		return rulectx.WithoutScope(*ctx).EvalToString(key)
 	}
 	return staticeval.NewStaticStringEvaluatorWithoutScope().EvalToString(key)
 }

@@ -59,6 +59,11 @@ re.compile('x', 'g');
 if ('x'.match(re)) {}
 ```
 
+Receivers whose type cannot be resolved due to a recursive type cycle, as well
+as mixed string-or-other receivers in typed TypeScript files that are not
+narrowed to `string` at the call site, receive suggestions instead of automatic
+fixes so custom `match()` or `search()` methods are not silently replaced.
+
 ## Original documentation
 
 - [eslint-plugin-unicorn: prefer-regexp-test](https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v79.0.0/docs/rules/prefer-regexp-test.md)

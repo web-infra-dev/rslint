@@ -155,6 +155,10 @@ class Foo {
 			{
 				Code: "class C { method() { function foo(x: typeof this.bar): void; function foo(x: any) {} } }",
 			},
+			// `this` on the right side of a QualifiedName in a TypeQuery is a property name, not the `this` root.
+			{
+				Code: "declare const foo: { this: number }; type T = typeof foo.this;",
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 1: Async and generator functions outside class ----
@@ -250,6 +254,22 @@ function validator(this: TrackedModel) {
 			invalidCase("declare class C { method(this: C): typeof this.foo; }", 2),
 			invalidCase("interface I { method(this: C): typeof this.foo; }", 2),
 			invalidCase("type T = { method(this: C): typeof this.foo; };", 2),
+			// Deeply nested QualifiedName and nested TypeQuery arguments preserve exact node reporting and order.
+			invalidCase("type T = typeof this.a.b.c;"),
+			invalidCase("type T = typeof this<typeof this>;", 1, 2),
+			{
+				Code: `type T = typeof \u0074his;`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "no-this-outside-of-class",
+						Message:   "Do not use `this` outside of classes.",
+						Line:      1,
+						Column:    17,
+						EndLine:   1,
+						EndColumn: 26,
+					},
+				},
+			},
 		},
 	)
 }

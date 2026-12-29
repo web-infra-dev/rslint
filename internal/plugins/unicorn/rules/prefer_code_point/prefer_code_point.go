@@ -32,8 +32,12 @@ var PreferCodePointRule = rule.Rule{
 	Name:   "unicorn/prefer-code-point",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "charCodeAt", "fromCharCode") {
+			return nil
+		}
+		listeners := rule.RuleListeners{}
+		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "charCodeAt") {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				// `isMethodCall(..., {method: 'charCodeAt', optionalCall: false})`:
 				// an optional member (`string?.charCodeAt(...)`) still matches,
 				// while an optional call (`string.charCodeAt?.(...)`) does not.
@@ -59,8 +63,11 @@ var PreferCodePointRule = rule.Rule{
 						},
 					}}
 				})
-			},
-			ast.KindPropertyAccessExpression: func(node *ast.Node) {
+			}
+		}
+		if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fromCharCode") &&
+			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "String") {
+			listeners[ast.KindPropertyAccessExpression] = func(node *ast.Node) {
 				target, ok := matchStringFromCharCode(node)
 				if !ok {
 					return
@@ -74,8 +81,12 @@ var PreferCodePointRule = rule.Rule{
 						},
 					}}
 				})
-			},
+			}
 		}
+		if len(listeners) == 0 {
+			return nil
+		}
+		return listeners
 	},
 }
 

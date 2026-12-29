@@ -48,6 +48,9 @@ var PreferArrayIndexOfRule = rule.Rule{
 	Name:   "unicorn/prefer-array-index-of",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "findIndex", "findLastIndex") {
+			return nil
+		}
 		argumentCount := 1
 		options := unicornutil.DotMethodCallOptions{
 			Methods:             []string{"findIndex", "findLastIndex"},

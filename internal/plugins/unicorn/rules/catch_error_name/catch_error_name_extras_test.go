@@ -154,6 +154,54 @@ func TestCatchErrorNameExtras(t *testing.T) {
 			invalid("promise.then(ok => ok, (bad, fallback = bad) => { const error = 1; return fallback; });", "promise.then(ok => ok, (error_, fallback = error_) => { const error = 1; return fallback; });", "bad", "error_"),
 			// Nested block declarations do not collide when the parameter is only referenced in a parameter default.
 			invalid("promise.catch((bad, fallback = bad) => { { const error = 1; } return fallback; });", "promise.catch((error, fallback = error) => { { const error = 1; } return fallback; });", "bad", "error"),
+			// Unicode-escaped promise method names must bypass the fast file gate and still report.
+			invalid(`promise.c\u0061tch(bad => use(bad))`, `promise.c\u0061tch(error => use(error))`, "bad", "error"),
+			invalid(`promise.t\u0068en(ok => ok, bad => use(bad))`, `promise.t\u0068en(ok => ok, error => use(error))`, "bad", "error"),
+			// Chained promise handlers and interleaved catch clauses must preserve source order.
+			{
+				Code:   "promise.catch(a => use(a)).catch(b => use(b))",
+				Output: []string{"promise.catch(error => use(error)).catch(error => use(error))"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "catch-error-name",
+						Message:   "The catch parameter `a` should be named `error`.",
+						Line:      1,
+						Column:    15,
+						EndLine:   1,
+						EndColumn: 16,
+					},
+					{
+						MessageId: "catch-error-name",
+						Message:   "The catch parameter `b` should be named `error`.",
+						Line:      1,
+						Column:    34,
+						EndLine:   1,
+						EndColumn: 35,
+					},
+				},
+			},
+			{
+				Code:   "promise.then(ok => { try {} catch (x) {} }, b => use(b))",
+				Output: []string{"promise.then(ok => { try {} catch (error) {} }, error => use(error))"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "catch-error-name",
+						Message:   "The catch parameter `x` should be named `error`.",
+						Line:      1,
+						Column:    36,
+						EndLine:   1,
+						EndColumn: 37,
+					},
+					{
+						MessageId: "catch-error-name",
+						Message:   "The catch parameter `b` should be named `error`.",
+						Line:      1,
+						Column:    45,
+						EndLine:   1,
+						EndColumn: 46,
+					},
+				},
+			},
 		},
 	)
 }

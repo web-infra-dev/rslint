@@ -162,12 +162,21 @@ func (a *BooleanAnalyzer) isBoolean(node *ast.Node, visiting map[*ast.Node]bool)
 }
 
 func isBooleanType(ctx rule.RuleContext, value *checker.Type) bool {
+	return isBooleanTypeVisited(ctx, value, nil)
+}
+
+func isBooleanTypeVisited(ctx rule.RuleContext, value *checker.Type, visited map[*checker.Type]struct{}) bool {
 	if value == nil {
 		return false
 	}
+	if visited != nil {
+		if _, seen := visited[value]; seen {
+			return false
+		}
+	}
 	if utils.IsUnionType(value) {
 		for _, part := range utils.UnionTypeParts(value) {
-			if !isBooleanType(ctx, part) {
+			if !isBooleanTypeVisited(ctx, part, visited) {
 				return false
 			}
 		}
@@ -177,7 +186,12 @@ func isBooleanType(ctx rule.RuleContext, value *checker.Type) bool {
 		return true
 	}
 	if constraint := checker.Checker_getBaseConstraintOfType(ctx.TypeChecker, value); constraint != nil && constraint != value {
-		return isBooleanType(ctx, constraint)
+		if visited == nil {
+			visited = make(map[*checker.Type]struct{}, 4)
+		}
+		visited[value] = struct{}{}
+		defer delete(visited, value)
+		return isBooleanTypeVisited(ctx, constraint, visited)
 	}
 	return false
 }

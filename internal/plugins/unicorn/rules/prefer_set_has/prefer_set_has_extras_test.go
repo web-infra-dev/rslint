@@ -395,6 +395,13 @@ func TestPreferSetHasExtras(t *testing.T) {
 				Output: []string{"const foo = new Set([Number.NaN, 1]);\nfoo.forEach(x => log(x));\nfunction f() { return foo.has(1); }"},
 				Errors: []rule_tester.InvalidTestCaseError{errorAt("foo", 1, 7)},
 			},
+			// Unicode-escaped `.includes()` must bypass the fast file gate and still report.
+			{
+				// cspell:disable-next-line
+				Code:   "const foo = ['a', 'b'];\nfoo.in\\u0063ludes('a');\nfoo.in\\u0063ludes('b');",
+				Output: []string{"const foo = new Set(['a', 'b']);\nfoo.has('a');\nfoo.has('b');"},
+				Errors: []rule_tester.InvalidTestCaseError{errorAt("foo", 1, 7)},
+			},
 			{
 				Code:   "const foo = [Math.PI, 1];\nfoo.forEach(x => log(x));\nfunction f() { return foo.includes(1); }",
 				Output: []string{"const foo = new Set([Math.PI, 1]);\nfoo.forEach(x => log(x));\nfunction f() { return foo.has(1); }"},

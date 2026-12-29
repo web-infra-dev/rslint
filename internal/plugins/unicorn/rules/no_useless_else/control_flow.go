@@ -6,6 +6,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
+	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
 
 type exitAnalysis struct {
@@ -55,8 +56,9 @@ func (a *exitAnalysis) analyze(root *ast.Node) map[*ast.Node]bool {
 
 func (a *exitAnalysis) evaluator() *staticeval.StaticStringEvaluator {
 	if a.values == nil {
-		a.values = staticeval.NewStaticStringEvaluatorWithReferenceResolver(nil, a.ctx.SourceFile, a.ctx.Refs)
-		a.values.GlobalAccess = a.ctx.Globals.Access
+		untyped := *a.ctx
+		untyped.TypeChecker = nil
+		a.values = rulectx.For(untyped)
 	}
 	return a.values
 }

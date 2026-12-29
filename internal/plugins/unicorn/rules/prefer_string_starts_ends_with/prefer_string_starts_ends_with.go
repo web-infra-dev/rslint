@@ -35,17 +35,6 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		one, two := 1, 2
-		var autofixVetoEvaluator *staticeval.StaticStringEvaluator
-		getAutofixVetoEvaluator := func() *staticeval.StaticStringEvaluator {
-			if autofixVetoEvaluator == nil {
-				var refResolver staticeval.StaticReferenceResolver
-				if ctx.Refs != nil {
-					refResolver = ctx.Refs
-				}
-				autofixVetoEvaluator = staticeval.NewStaticStringEvaluatorWithReferenceResolver(ctx.TypeChecker, ctx.SourceFile, refResolver)
-			}
-			return autofixVetoEvaluator
-		}
 		match := func(node *ast.Node, method string, minimum, maximum *int) (unicornutil.DotMethodCall, bool) {
 			return unicornutil.MatchDotMethodCall(utils.ESTreeRuntimeExpression(node), unicornutil.DotMethodCallOptions{
 				Method: method, MinimumArguments: minimum, MaximumArguments: maximum, RejectSpreadElement: true,
@@ -131,10 +120,10 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					evalTarget()
 					if !knownString && !knownNonString && rulectxUnknown {
 						// When lint globals (e.g. `/* global NaN:off */`) prevent the
-						// shared evaluator from folding a constant non-string, use a
-						// lazy evaluator with GlobalAccess == nil solely to veto unsafe
-						// direct autofixes (never to mark knownString or drop suggestions).
-						if value, ok := getAutofixVetoEvaluator().EvalValueIfNoSideEffects(target); ok {
+						// shared evaluator from folding a constant non-string, use the
+						// shared no-globals evaluator solely to veto unsafe direct
+						// autofixes (never to mark knownString or drop suggestions).
+						if value, ok := rulectx.ForWithoutGlobals(ctx).EvalValueIfNoSideEffects(target); ok {
 							if _, isStr := value.(string); !isStr {
 								knownNonString = true
 							}
@@ -211,7 +200,7 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 					if !unicornutil.IsString(ctx, search, evaluator) {
 						return
 					}
-					method, removedEvaluation = sliceMethod(call.Call.Arguments(), search, evaluator)
+					method, removedEvaluation = sliceMethod(ctx, call.Call.Arguments(), search, evaluator)
 					if method == "" {
 						return
 					}
@@ -332,17 +321,17 @@ func numericLiteral(node *ast.Node) (jsnum.Number, bool) {
 	return value, true
 }
 
-func matchingLength(node, search *ast.Node) bool {
+func matchingLength(ctx rule.RuleContext, node, search *ast.Node) bool {
 	node = utils.ESTreeRuntimeExpression(node)
 	return node.Kind == ast.KindPropertyAccessExpression && !ast.IsOptionalChain(node) &&
 		node.Name().Kind == ast.KindIdentifier && node.Name().Text() == "length" &&
-		unicornutil.IsSameReference(node.Expression(), search)
+		unicornutil.IsSameReferenceWithContext(ctx, node.Expression(), search)
 }
 
 // The second result is the expression evaluated only by a removed length
 // bound. Checking the receiver, rather than its intrinsic string length, keeps
 // plain identifier bounds fixable without dropping getter evaluations.
-func sliceMethod(args []*ast.Node, search *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, *ast.Node) {
+func sliceMethod(ctx rule.RuleContext, args []*ast.Node, search *ast.Node, evaluator *staticeval.StaticStringEvaluator) (string, *ast.Node) {
 	value, known := evaluator.EvalValueIfNoSideEffects(search)
 	text, stringValue := value.(string)
 	length := jsnum.Number(ecmascript.StringCodeUnitCount(text))
@@ -351,7 +340,7 @@ func sliceMethod(args []*ast.Node, search *ast.Node, evaluator *staticeval.Stati
 		if known && stringValue && numeric && bound == length {
 			return "startsWith", nil
 		}
-		if matchingLength(args[1], search) {
+		if matchingLength(ctx, args[1], search) {
 			return "startsWith", utils.ESTreeRuntimeExpression(args[1]).Expression()
 		}
 	}
@@ -361,7 +350,7 @@ func sliceMethod(args []*ast.Node, search *ast.Node, evaluator *staticeval.Stati
 		if numeric && bound == -length {
 			return "endsWith", nil
 		}
-		if first.Kind == ast.KindPrefixUnaryExpression && first.AsPrefixUnaryExpression().Operator == ast.KindMinusToken && matchingLength(first.AsPrefixUnaryExpression().Operand, search) {
+		if first.Kind == ast.KindPrefixUnaryExpression && first.AsPrefixUnaryExpression().Operator == ast.KindMinusToken && matchingLength(ctx, first.AsPrefixUnaryExpression().Operand, search) {
 			return "endsWith", utils.ESTreeRuntimeExpression(first.AsPrefixUnaryExpression().Operand).Expression()
 		}
 	}

@@ -24,6 +24,9 @@ var ExplicitLengthCheckRule = rule.Rule{
 	Name:   "unicorn/explicit-length-check",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "length", "size") {
+			return nil
+		}
 		nonZeroOperator := ast.KindGreaterThanToken
 		if len(options) > 0 {
 			if option, ok := options[0].(map[string]any); ok && option["non-zero"] == "not-equal" {
@@ -664,7 +667,7 @@ func isGuarded(ctx rule.RuleContext, node, length *ast.Node) bool {
 		if operand.Kind == ast.KindPropertyAccessExpression && !ast.IsOptionalChain(operand) && ast.IsIdentifier(operand.Name()) {
 			switch operand.Name().Text() {
 			case "depth", "height", "width":
-				return unicornutil.IsSameReference(operand.Expression(), length.Expression())
+				return unicornutil.IsSameReferenceWithContext(ctx, operand.Expression(), length.Expression())
 			}
 		}
 		if node != length {
@@ -686,7 +689,7 @@ func isGuarded(ctx rule.RuleContext, node, length *ast.Node) bool {
 		if !isLengthOrSize(member) {
 			member = utils.SkipAssertionsAndParens(binary.Right)
 		}
-		if !isLengthOrSize(member) || !unicornutil.IsSameReference(member, length) {
+		if !isLengthOrSize(member) || !unicornutil.IsSameReferenceWithContext(ctx, member, length) {
 			return false
 		}
 		check, zero := lengthComparison(member, true)
