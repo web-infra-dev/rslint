@@ -123,7 +123,7 @@ var braceShortcut = boundMatching(regexp2.MustCompile(`\{(?:(?!\{)`+nonTerminato
 
 // neverMatches stands in for a pattern part that failed to compile, looking for
 // a character past the end of the string.
-var neverMatches = regexp2.MustCompile(`\z.`, regexp2.None)
+var neverMatches = boundMatching(regexp2.MustCompile(`\z.`, regexp2.None))
 
 // affixStarPlaceholder marks a wildcard patternPart handled by affixStar so
 // Literal() and MakeRe() treat it as a non-literal part with part.source
@@ -504,8 +504,7 @@ func (m *Matcher) parsePartWithOptions(pattern string, allowDots bool, allowEmpt
 		// An invalid regular expression can't match anything through Match.
 		// Upstream returns /$./ without an _src field here, so makeRe joins
 		// this part as an empty source instead of recompiling the invalid one.
-		re = neverMatches
-		source = ""
+		return patternPart{re: neverMatches}, true
 	}
 	return patternPart{re: boundMatching(re), source: source}, true
 }

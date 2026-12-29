@@ -8,39 +8,48 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+var (
+	captureStackTraceArgCount    = 2
+	captureStackTraceCallOptions = unicornutil.DotMethodCallOptions{
+		Method: "captureStackTrace", ArgumentsLength: &captureStackTraceArgCount, RejectSpreadElement: true, AllowOptionalCall: true,
+	}
+)
+
 var NoUselessErrorCaptureStackTraceRule = rule.Rule{
 	Name:   "unicorn/no-useless-error-capture-stack-trace",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		argumentCount := 2
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "captureStackTrace") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method: "captureStackTrace", ArgumentsLength: &argumentCount, RejectSpreadElement: true, AllowOptionalCall: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, captureStackTraceCallOptions)
 				if !ok {
 					return
 				}
 				object := utils.ESTreeRuntimeExpression(call.Object)
-				if !ast.IsIdentifier(object) || object.Text() != "Error" || !ctx.Globals.Access("Error").IsDeclared() || !ctx.Refs.IsGlobalReference(object) {
+				if !ast.IsIdentifier(object) || object.Text() != "Error" || !ruleCtx.Globals.Access("Error").IsDeclared() || !ruleCtx.Refs.IsGlobalReference(object) {
 					return
 				}
 				class := constructorClass(node)
-				if class == nil || !extendsBuiltinError(ctx, class) {
+				if class == nil || !extendsBuiltinError(ruleCtx, class) {
 					return
 				}
 				args := node.Arguments()
-				if utils.ESTreeRuntimeExpression(args[0]).Kind != ast.KindThisKeyword || !isClassReference(ctx, utils.ESTreeRuntimeExpression(args[1]), class) {
+				if utils.ESTreeRuntimeExpression(args[0]).Kind != ast.KindThisKeyword || !isClassReference(ruleCtx, utils.ESTreeRuntimeExpression(args[1]), class) {
 					return
 				}
-				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id: "no-useless-error-capture-stack-trace/error", Description: "Unnecessary `Error.captureStackTrace(…)` call.",
 				}, func() []rule.RuleFix {
 					statement := utils.ESTreeParent(node)
 					if statement == nil || !ast.IsExpressionStatement(statement) || statement.Parent == nil || statement.Parent.Kind != ast.KindBlock {
 						return nil
 					}
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, statement, "")}
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, statement, "")}
 				})
 			},
 		}

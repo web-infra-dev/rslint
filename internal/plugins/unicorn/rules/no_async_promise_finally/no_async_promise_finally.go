@@ -1,6 +1,8 @@
 package no_async_promise_finally
 
 import (
+	"strings"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -22,8 +24,25 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 	Name:   "unicorn/no-async-promise-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasFinally := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "finally")
+		if !hasFinally && ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '[') < 0 {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
+				arguments := node.Arguments()
+				if len(arguments) == 0 || arguments[0] == nil ||
+					arguments[0].Kind == ast.KindSpreadElement {
+					return
+				}
+
+				callback := arguments[0]
+				if !couldBeAsyncFinallyCallback(callback) {
+					return
+				}
+
 				call := node.AsCallExpression()
 				callee := utils.ESTreeRuntimeExpression(call.Expression)
 				if callee == nil || !ast.IsAccessExpression(callee) {
@@ -33,8 +52,11 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 				var propertyName string
 				var ok bool
 				if callee.Kind == ast.KindElementAccessExpression {
-					propertyName, ok = rulectx.For(ctx).EvalAccessExpressionName(callee)
+					propertyName, ok = rulectx.For(ruleCtx).EvalAccessExpressionName(callee)
 				} else {
+					if !hasFinally {
+						return
+					}
 					propertyName, ok = utils.AccessExpressionStaticName(callee)
 				}
 				if !ok || propertyName != "finally" {
@@ -42,25 +64,26 @@ var NoAsyncPromiseFinallyRule = rule.Rule{
 				}
 
 				receiver := utils.ESTreeRuntimeExpression(utils.AccessExpressionObject(callee))
-				if receiver == nil || isDefinitelyNonPromiseReceiver(ctx, receiver) {
+				if receiver == nil || !isAsyncFinallyCallback(ruleCtx, callback) {
 					return
 				}
 
-				arguments := node.Arguments()
-				if len(arguments) == 0 || arguments[0] == nil ||
-					arguments[0].Kind == ast.KindSpreadElement {
+				if isDefinitelyNonPromiseReceiver(ruleCtx, receiver) {
 					return
 				}
 
-				callback := arguments[0]
-				if !isAsyncFinallyCallback(ctx, callback) {
-					return
-				}
-
-				ctx.ReportNode(utils.ESTreeRuntimeExpression(callback), message)
+				ruleCtx.ReportNode(utils.ESTreeRuntimeExpression(callback), message)
 			},
 		}
 	},
+}
+
+func couldBeAsyncFinallyCallback(node *ast.Node) bool {
+	node = utils.SkipAssertionsAndParens(node)
+	if node == nil {
+		return false
+	}
+	return ast.IsIdentifier(node) || isAsyncNonGeneratorFunction(node)
 }
 
 func isAsyncFinallyCallback(ctx rule.RuleContext, node *ast.Node) bool {

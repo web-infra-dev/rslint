@@ -31,35 +31,47 @@ var NoMutableExportsRule = rule.Rule{
 			})
 		}
 
-		// resolveVarDeclListBySymbol uses TypeChecker to resolve an identifier to
-		// its VariableDeclarationList. SkipAlias is needed because export specifier
-		// names resolve to alias symbols pointing at the specifier itself.
-		resolveVarDeclListBySymbol := func(identNode *ast.Node) *ast.Node {
-			if ctx.TypeChecker == nil {
-				return nil
-			}
-			sym := ctx.TypeChecker.GetSymbolAtLocation(identNode)
+		// findLocalVarDeclList returns the VariableDeclarationList for any local
+		// variable declaration (including destructured BindingElements) belonging
+		// to sym in ctx.SourceFile.
+		findLocalVarDeclList := func(sym *ast.Symbol) *ast.Node {
 			if sym == nil {
-				return nil
-			}
-			resolved := ctx.TypeChecker.SkipAlias(sym)
-			if resolved == nil || len(resolved.Declarations()) == 0 {
 				return nil
 			}
 			// Iterate all declarations to handle declaration merging
 			// (e.g., var Foo + namespace Foo — Declarations[0] may not be the var).
-			// Only inspect bindings declared in the current file; SkipAlias may follow
-			// imports or globals (e.g. `export default Object;` -> lib.es5.d.ts) into
+			// Only inspect bindings declared in the current file; global or script
+			// symbols (e.g. `export default Object;` -> lib.es5.d.ts) live in
 			// foreign source files, which upstream never reports.
-			for _, decl := range resolved.Declarations() {
-				if ast.IsVariableDeclaration(decl) && ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
-					declList := decl.Parent
-					if declList != nil && ast.IsVariableDeclarationList(declList) {
-						return declList
-					}
+			for _, decl := range sym.Declarations() {
+				if ast.GetSourceFileOfNode(decl) != ctx.SourceFile {
+					continue
+				}
+				if declList := utils.GetDeclListForSymbolDecl(decl); declList != nil {
+					return declList
 				}
 			}
 			return nil
+		}
+
+		// resolveVarDeclListBySymbol uses TypeChecker to resolve a local export
+		// reference to its local VariableDeclarationList without following import
+		// aliases across modules (which could re-enter this file through a
+		// re-export cycle). GetReferenceSymbol resolves export specifiers directly
+		// to the local binding (handling local let/var merged with a type import
+		// or `import Foo = NS.Foo`) and stops at import-only bindings.
+		// The second return value reports whether TypeChecker resolved the symbol
+		// to concrete declarations (including non-variable, import-only, or foreign
+		// ones), so the caller can skip the linear fallback walk.
+		resolveVarDeclListBySymbol := func(identNode *ast.Node) (*ast.Node, bool) {
+			if ctx.TypeChecker == nil {
+				return nil, false
+			}
+			sym := utils.GetReferenceSymbol(identNode, ctx.TypeChecker)
+			if sym == nil || len(sym.Declarations()) == 0 {
+				return nil, false
+			}
+			return findLocalVarDeclList(sym), true
 		}
 
 		// findVarDeclListByWalk is the fallback when TypeChecker is unavailable.
@@ -101,7 +113,7 @@ var NoMutableExportsRule = rule.Rule{
 		// findVarDeclarationList resolves an identifier to its VariableDeclarationList.
 		// TypeChecker when available, otherwise top-level AST walk as fallback.
 		findVarDeclarationList := func(identNode *ast.Node) *ast.Node {
-			if declList := resolveVarDeclListBySymbol(identNode); declList != nil {
+			if declList, resolved := resolveVarDeclListBySymbol(identNode); resolved {
 				return declList
 			}
 			if identNode.Kind == ast.KindIdentifier {

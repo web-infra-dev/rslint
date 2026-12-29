@@ -7,30 +7,38 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+var (
+	minPushArguments = 1
+	pushMethodOpts   = unicornutil.DotMethodCallOptions{
+		Methods:             []string{"push", "unshift"},
+		MinimumArguments:    &minPushArguments,
+		AllowOptionalCall:   true,
+		AllowOptionalMember: true,
+	}
+	pushReceiverOpts = unicornutil.ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
+)
+
 var NoReturnArrayPushRule = rule.Rule{
 	Name:   "unicorn/no-return-array-push",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		minimumArguments := 1
-		methodOptions := unicornutil.DotMethodCallOptions{
-			Methods:             []string{"push", "unshift"},
-			MinimumArguments:    &minimumArguments,
-			AllowOptionalCall:   true,
-			AllowOptionalMember: true,
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "push", "unshift") {
+			return nil
 		}
-		receiverOptions := unicornutil.ArrayReceiverOptions{CheckArrayProducers: true, ReadJSDoc: true}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, methodOptions)
+				call, ok := unicornutil.MatchDotMethodCall(node, pushMethodOpts)
 				if !ok || isDiscardedOrChained(node) {
 					return
 				}
 				method := call.Property.Text()
 				if method == "push" && isIgnoredPushReceiver(call.Object) &&
-					!unicornutil.IsArrayWithOptions(ctx, call.Object, receiverOptions) {
+					!unicornutil.IsArrayWithOptions(ruleCtx, call.Object, pushReceiverOpts) {
 					return
 				}
-				if unicornutil.IsKnownNonIndexedCollectionWithOptions(ctx, call.Object, receiverOptions) {
+				if unicornutil.IsKnownNonIndexedCollectionWithOptions(ruleCtx, call.Object, pushReceiverOpts) {
 					return
 				}
 
@@ -41,12 +49,12 @@ var NoReturnArrayPushRule = rule.Rule{
 				statement := utils.ESTreeParent(node)
 				// An optional call has a ChainExpression between it and return in ESTree.
 				if !ast.IsOptionalChain(node) && statement != nil && ast.IsReturnStatement(statement) && ast.IsBlock(statement.Parent) {
-					ctx.ReportNodeWithDeferredSuggestions(call.Property, message, func() []rule.RuleSuggestion {
-						return separateReturn(ctx, statement, node, method)
+					ruleCtx.ReportNodeWithDeferredSuggestions(call.Property, message, func() []rule.RuleSuggestion {
+						return separateReturn(ruleCtx, statement, node, method)
 					})
 					return
 				}
-				ctx.ReportNode(call.Property, message)
+				ruleCtx.ReportNode(call.Property, message)
 			},
 		}
 	},

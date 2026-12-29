@@ -28,8 +28,13 @@ func TestNoAsyncPromiseFinallyExtras(t *testing.T) {
 			validTS("function foo(object: {finally(handler: () => void): void} | {finally(handler: () => Promise<void>): void}) { object.finally(async () => {}); }"),
 			valid("const method = getMethod(); promise[method](async () => {});"),
 			valid("const cleanup = object.cleanup; promise.finally(cleanup);"),
+			validTS("function foo(promise: Promise<string>) { const cleanup = () => {}; promise.finally(cleanup); promise.finally(() => {}); }"),
 		},
 		[]rule_tester.InvalidTestCase{
+			// Computed static expression and escaped `finally` must not be bypassed by file gate.
+			// cspell:ignore inally
+			invalid(`promise["fin" + "ally"](async () => {});`, "async () => {}"),
+			invalid(`promise.\u0066inally(async () => {});`, "async () => {}"),
 			invalid("const run = async function cleanup() { promise.finally(cleanup); };", "cleanup"),
 			invalid("promise.finally((async () => {}));", "async () => {}"),
 			invalid("const cleanup = async () => {}; promise.finally((cleanup));", "cleanup"),

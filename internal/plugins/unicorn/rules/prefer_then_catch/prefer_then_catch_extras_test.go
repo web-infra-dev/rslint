@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	prefer_then_catch "github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_then_catch"
@@ -130,6 +131,18 @@ func TestPreferThenCatchExtras(t *testing.T) {
 				`promise.then(onFulfilled, (/* keep */ onRejected));`,
 				`promise.then(onFulfilled).catch((/* keep */ onRejected));`,
 			),
+			// ---- Escaped `then` identifier must not be bypassed by file gate ----
+			{
+				Code:     `promise.\u0074hen(onFulfilled, onRejected);`,
+				FileName: "file.mjs",
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "prefer-then-catch",
+					Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+						MessageId: "prefer-then-catch/suggestion",
+						Output:    `promise.\u0074hen(onFulfilled).catch(onRejected);`,
+					}},
+				}},
+			},
 		},
 	)
 }
@@ -282,6 +295,59 @@ func TestPreferThenCatchEditDemand(t *testing.T) {
 		t.Fatal("suggestion artifacts differ between suggestion-only and all demand")
 	}
 	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*allSuggestions)[0]})
+	if output != "promise.then(onFulfilled).catch(onRejected);\n" {
+		t.Fatalf("suggestion output = %q, want %q", output, "promise.then(onFulfilled).catch(onRejected);\n")
+	}
+}
+
+// TestPreferThenCatchTypeCheckerPanicRecovery verifies that when the TypeChecker
+// panics inside canThenResultCatch, the deferred recovery returns true so the
+// rule still reports the diagnostic and suggestion (matching upstream's
+// try/catch fallback in eslint-plugin-unicorn v74.0.0).
+func TestPreferThenCatchTypeCheckerPanicRecovery(t *testing.T) {
+	t.Parallel()
+
+	const source = "promise.then(onFulfilled, onRejected);\n"
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	prog, sourceFile, err := helper.CreateTestProgram(source, "checker-panic.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatalf("failed to create program: %v", err)
+	}
+
+	var got []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(prog),
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     prefer_then_catch.PreferThenCatchRule.Name,
+				Severity: rule.SeverityError,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					// An uninitialized Checker panics on GetTypeAtLocation, exercising
+					// canThenResultCatch's recover() path end-to-end.
+					ctx.TypeChecker = new(checker.Checker)
+					return prefer_then_catch.PreferThenCatchRule.Run(ctx, nil)
+				},
+			}}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandAll,
+			Report: func(diagnostic rule.RuleDiagnostic) {
+				got = append(got, diagnostic)
+			},
+		},
+	})
+	if len(got) != 1 {
+		t.Fatalf("diagnostics = %d, want 1 after TypeChecker panic recovery", len(got))
+	}
+	if got[0].Message.Id != messageID {
+		t.Fatalf("message id = %q, want %q", got[0].Message.Id, messageID)
+	}
+	if got[0].Suggestions == nil || len(*got[0].Suggestions) != 1 {
+		t.Fatalf("suggestions = %+v, want 1 suggestion", got[0].Suggestions)
+	}
+	output, _, _ := linter.ApplyRuleFixes(source, []rule.RuleSuggestion{(*got[0].Suggestions)[0]})
 	if output != "promise.then(onFulfilled).catch(onRejected);\n" {
 		t.Fatalf("suggestion output = %q, want %q", output, "promise.then(onFulfilled).catch(onRejected);\n")
 	}

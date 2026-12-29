@@ -20,6 +20,15 @@ func preferOptionsMessage(value, replacement string) rule.RuleMessage {
 	}
 }
 
+var (
+	addEventListenerArgCount    = 3
+	addEventListenerCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "addEventListener",
+		ArgumentsLength:     &addEventListenerArgCount,
+		RejectSpreadElement: true,
+	}
+)
+
 // PreferAddEventListenerOptionsRule prefers the options-object form of
 // addEventListener over its legacy boolean useCapture argument.
 //
@@ -28,14 +37,14 @@ var PreferAddEventListenerOptionsRule = rule.Rule{
 	Name:   "unicorn/prefer-add-event-listener-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		argumentCount := 3
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "addEventListener") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "addEventListener",
-					ArgumentsLength:     &argumentCount,
-					RejectSpreadElement: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, addEventListenerCallOptions)
 				if !ok {
 					return
 				}
@@ -58,8 +67,8 @@ var PreferAddEventListenerOptionsRule = rule.Rule{
 				}
 
 				replacement := "{capture: " + value + "}"
-				ctx.ReportNodeWithDeferredFixes(option, preferOptionsMessage(value, replacement), func() []rule.RuleFix {
-					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, option, replacement)}
+				ruleCtx.ReportNodeWithDeferredFixes(option, preferOptionsMessage(value, replacement), func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, option, replacement)}
 				})
 			},
 		}

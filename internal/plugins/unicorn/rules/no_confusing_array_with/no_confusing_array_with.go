@@ -5,6 +5,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -40,6 +41,11 @@ var NoConfusingArrayWithRule = rule.Rule{
 	Name:   "unicorn/no-confusing-array-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "with") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call, ok := unicornutil.MatchDotMethodCall(node, withCallOptions)
@@ -48,11 +54,11 @@ var NoConfusingArrayWithRule = rule.Rule{
 				}
 
 				message := confusingIndexMessage(call.Call.Arguments()[0], call.Object)
-				if message == nil || unicornutil.ShouldSkipKnownNonArrayReceiverWithOptions(ctx, call.Object, arrayReceiverOptions) {
+				if message == nil || unicornutil.ShouldSkipKnownNonArrayReceiverWithOptions(ruleCtx, call.Object, arrayReceiverOptions) {
 					return
 				}
 
-				ctx.ReportNode(call.Property, *message)
+				ruleCtx.ReportNode(call.Property, *message)
 			},
 		}
 	},

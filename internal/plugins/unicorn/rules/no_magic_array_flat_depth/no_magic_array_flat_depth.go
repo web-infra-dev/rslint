@@ -9,10 +9,18 @@ import (
 
 const messageID = "no-magic-array-flat-depth"
 
-var message = rule.RuleMessage{
-	Id:          messageID,
-	Description: "Magic number as depth is not allowed.",
-}
+var (
+	message = rule.RuleMessage{
+		Id:          messageID,
+		Description: "Magic number as depth is not allowed.",
+	}
+	flatArgCount    = 1
+	flatCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "flat",
+		ArgumentsLength:     &flatArgCount,
+		AllowOptionalMember: true,
+	}
+)
 
 // NoMagicArrayFlatDepthRule flags `Array#flat(<numeric literal>)` calls where
 // the depth argument is any numeric literal other than `1` (the default). A
@@ -25,13 +33,14 @@ var NoMagicArrayFlatDepthRule = rule.Rule{
 	Name:   "unicorn/no-magic-array-flat-depth",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "flat",
-					ArgumentsLength:     &[]int{1}[0],
-					AllowOptionalMember: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, flatCallOptions)
 				if !ok {
 					return
 				}
@@ -58,7 +67,7 @@ var NoMagicArrayFlatDepthRule = rule.Rule{
 				// of context upstream wants to preserve. Upstream checks
 				// `commentsExistBetween(openingParenthesisToken, closingParenthesisToken)`,
 				// which covers both sides of the depth argument.
-				if hasCommentBetweenParens(ctx, call.Call) {
+				if hasCommentBetweenParens(ruleCtx, call.Call) {
 					return
 				}
 
@@ -68,13 +77,13 @@ var NoMagicArrayFlatDepthRule = rule.Rule{
 				// reportable, but receivers like `new Set()` are skipped, and
 				// directly-visible mismatches like `"x".flat(2)` or
 				// `({flat(){}}).flat(2)` are always reported.
-				if unicornutil.ShouldSkipKnownNonArrayReceiverWithOptions(ctx, call.Object, unicornutil.ArrayReceiverOptions{
+				if unicornutil.ShouldSkipKnownNonArrayReceiverWithOptions(ruleCtx, call.Object, unicornutil.ArrayReceiverOptions{
 					ConstOnlyBindings: true,
 				}) {
 					return
 				}
 
-				ctx.ReportNode(depth, message)
+				ruleCtx.ReportNode(depth, message)
 			},
 		}
 	},

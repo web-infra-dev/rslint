@@ -10,20 +10,29 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
+var (
+	oneArgument            = 1
+	postMessageCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "postMessage",
+		ArgumentsLength:     &oneArgument,
+		RejectSpreadElement: true,
+		AllowOptionalMember: true,
+	}
+)
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v74.0.0/rules/require-post-message-target-origin.js
 var RequirePostMessageTargetOriginRule = rule.Rule{
 	Name:   "unicorn/require-post-message-target-origin",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		oneArgument := 1
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "postMessage") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "postMessage",
-					ArgumentsLength:     &oneArgument,
-					RejectSpreadElement: true,
-					AllowOptionalMember: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, postMessageCallOptions)
 				if !ok {
 					return
 				}
@@ -31,7 +40,7 @@ var RequirePostMessageTargetOriginRule = rule.Rule{
 				// Scan only the suffix after the argument. This preserves comments
 				// and parentheses without re-scanning regex or template literals.
 				start := node.Arguments()[0].End()
-				s := scanner.GetScannerForSourceFile(ctx.SourceFile, start)
+				s := scanner.GetScannerForSourceFile(ruleCtx.SourceFile, start)
 				trailingComma := s.Token() == ast.KindCommaToken
 				if trailingComma {
 					start = s.TokenEnd()
@@ -41,7 +50,7 @@ var RequirePostMessageTargetOriginRule = rule.Rule{
 					return
 				}
 				closing := s.TokenRange()
-				ctx.ReportRangeWithDeferredSuggestions(core.NewTextRange(start, closing.End()), rule.RuleMessage{
+				ruleCtx.ReportRangeWithDeferredSuggestions(core.NewTextRange(start, closing.End()), rule.RuleMessage{
 					Id:          "error",
 					Description: "Missing the `targetOrigin` argument.",
 				}, func() []rule.RuleSuggestion {

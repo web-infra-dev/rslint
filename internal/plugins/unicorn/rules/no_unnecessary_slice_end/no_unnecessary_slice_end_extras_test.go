@@ -3,6 +3,9 @@
 package no_unnecessary_slice_end_test
 
 import (
+	"reflect"
+	"testing"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
@@ -10,8 +13,6 @@ import (
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
-	"reflect"
-	"testing"
 )
 
 func TestNoUnnecessarySliceEndExtras(t *testing.T) {
@@ -31,7 +32,14 @@ func TestNoUnnecessarySliceEndExtras(t *testing.T) {
 		{Code: "function f(Number) { return a.slice(1, Number.POSITIVE_INFINITY); }", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
 		{Code: "a.slice(1, Infinity);", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly", "Infinity": "off"}},
 		{Code: "function f(a: Set<number>) { return a.slice(1, Infinity); }", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}},
+		// Non-candidate 2nd arguments return before type-checker queries.
+		{Code: "function f(a: number[], end: number) { return a.slice(0, end); }", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
+		{Code: "function f(s: string) { return s.slice(0, 5); }", FileName: "case.ts", LanguageOptions: rule.LanguageOptions{SourceType: "module"}},
 	}, []rule_tester.InvalidTestCase{
+		// Escaped `slice` identifier must not be bypassed by file gate.
+		{Code: `const x = a.\u0073lice(1, Infinity);`, FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}, Output: []string{`const x = a.\u0073lice(1);`}, Errors: []rule_tester.InvalidTestCaseError{
+			{MessageId: "no-unnecessary-slice-end", Message: "Passing `Infinity` as the `end` argument is unnecessary.", Line: 1, Column: 27, EndLine: 1, EndColumn: 35, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
+		}},
 		{Code: "const x = a.slice(1, (a.length));", FileName: "case.js", LanguageOptions: rule.LanguageOptions{SourceType: "module"}, Globals: map[string]any{"window": "readonly", "global": "readonly", "self": "readonly"}, Output: []string{"const x = a.slice(1);"}, Errors: []rule_tester.InvalidTestCaseError{
 			{MessageId: "no-unnecessary-slice-end", Message: "Passing `a.length` as the `end` argument is unnecessary.", Line: 1, Column: 23, EndLine: 1, EndColumn: 31, Suggestions: []rule_tester.InvalidTestCaseSuggestion{}},
 		}},

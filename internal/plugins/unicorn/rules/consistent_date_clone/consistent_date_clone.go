@@ -28,12 +28,25 @@ func isSingleArgumentDateConstruction(node *ast.Node) bool {
 	return callee != nil && ast.IsIdentifier(callee) && callee.AsIdentifier().Text == "Date"
 }
 
+var (
+	zeroArguments      = 0
+	getTimeCallOptions = unicornutil.DotMethodCallOptions{
+		Method:          "getTime",
+		ArgumentsLength: &zeroArguments,
+	}
+)
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v74.0.0/docs/rules/consistent-date-clone.md
 var ConsistentDateCloneRule = rule.Rule{
 	Name:   "unicorn/consistent-date-clone",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		zeroArguments := 0
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "getTime") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Date") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			// Exit order reports a nested clone before its enclosing clone, matching
 			// the source-ordered diagnostics exposed by ESLint.
@@ -46,17 +59,14 @@ var ConsistentDateCloneRule = rule.Rule{
 				if argument == nil || ast.IsOptionalChain(argument) {
 					return
 				}
-				getTimeCall, ok := unicornutil.MatchDotMethodCall(argument, unicornutil.DotMethodCallOptions{
-					Method:          "getTime",
-					ArgumentsLength: &zeroArguments,
-				})
+				getTimeCall, ok := unicornutil.MatchDotMethodCall(argument, getTimeCallOptions)
 				if !ok {
 					return
 				}
 
-				reportRange := utils.TrimNodeTextRange(ctx.SourceFile, getTimeCall.Property).
+				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, getTimeCall.Property).
 					WithEnd(getTimeCall.Call.End())
-				ctx.ReportRangeWithDeferredFixes(reportRange, unnecessaryGetTimeMessage, func() []rule.RuleFix {
+				ruleCtx.ReportRangeWithDeferredFixes(reportRange, unnecessaryGetTimeMessage, func() []rule.RuleFix {
 					return unicornutil.RemoveMethodCallFixes(getTimeCall)
 				})
 			},

@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/unicornutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const messageID = "require-number-to-fixed-digits-argument"
@@ -53,19 +54,28 @@ func callParenthesesRange(sourceFile *ast.SourceFile, node *ast.Node) (core.Text
 	return core.TextRange{}, core.TextRange{}, false
 }
 
+var (
+	zeroArguments      = 0
+	toFixedCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "toFixed",
+		ArgumentsLength:     &zeroArguments,
+		AllowOptionalMember: true,
+	}
+)
+
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/require-number-to-fixed-digits-argument.md
 var RequireNumberToFixedDigitsArgumentRule = rule.Rule{
 	Name:   "unicorn/require-number-to-fixed-digits-argument",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		zeroArguments := 0
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toFixed") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				call, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "toFixed",
-					ArgumentsLength:     &zeroArguments,
-					AllowOptionalMember: true,
-				})
+				call, ok := unicornutil.MatchDotMethodCall(node, toFixedCallOptions)
 				if !ok {
 					return
 				}
@@ -78,14 +88,14 @@ var RequireNumberToFixedDigitsArgumentRule = rule.Rule{
 					return
 				}
 
-				opening, closing, ok := callParenthesesRange(ctx.SourceFile, node)
+				opening, closing, ok := callParenthesesRange(ruleCtx.SourceFile, node)
 				if !ok {
 					return
 				}
 
 				reportRange := core.NewTextRange(opening.Pos(), closing.End())
 				insertRange := core.NewTextRange(closing.Pos(), closing.Pos())
-				ctx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithFixes(
 					reportRange,
 					missingDigitsMessage,
 					rule.RuleFixReplaceRange(insertRange, "0"),

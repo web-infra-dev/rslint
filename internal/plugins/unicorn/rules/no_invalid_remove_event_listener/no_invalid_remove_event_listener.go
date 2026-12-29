@@ -9,25 +9,36 @@ import (
 
 const messageID = "no-invalid-remove-event-listener"
 
-var invalidListenerMessage = rule.RuleMessage{
-	Id:          messageID,
-	Description: "The listener argument should be a function reference.",
-}
+var (
+	invalidListenerMessage = rule.RuleMessage{
+		Id:          messageID,
+		Description: "The listener argument should be a function reference.",
+	}
+	removeEventListenerMinArgs     = 2
+	removeEventListenerCallOptions = unicornutil.DotMethodCallOptions{
+		Method:              "removeEventListener",
+		MinimumArguments:    &removeEventListenerMinArgs,
+		AllowOptionalMember: true,
+	}
+	bindCallOptions = unicornutil.DotMethodCallOptions{
+		Method: "bind",
+	}
+)
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v73.0.0/docs/rules/no-invalid-remove-event-listener.md
 var NoInvalidRemoveEventListenerRule = rule.Rule{
 	Name:   "unicorn/no-invalid-remove-event-listener",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		minimumArguments := 2
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "removeEventListener") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				_, ok := unicornutil.MatchDotMethodCall(node, unicornutil.DotMethodCallOptions{
-					Method:              "removeEventListener",
-					MinimumArguments:    &minimumArguments,
-					AllowOptionalMember: true,
-				})
+				_, ok := unicornutil.MatchDotMethodCall(node, removeEventListenerCallOptions)
 				if !ok {
 					return
 				}
@@ -40,16 +51,14 @@ var NoInvalidRemoveEventListenerRule = rule.Rule{
 				listener := ast.SkipParentheses(arguments[1])
 				switch listener.Kind {
 				case ast.KindArrowFunction, ast.KindFunctionExpression:
-					ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, listener), invalidListenerMessage)
+					ruleCtx.ReportRange(utils.GetFunctionHeadLoc(ruleCtx.SourceFile, listener), invalidListenerMessage)
 				case ast.KindCallExpression:
 					if ast.IsOptionalChain(listener) {
 						return
 					}
-					bindCall, isBindCall := unicornutil.MatchDotMethodCall(listener, unicornutil.DotMethodCallOptions{
-						Method: "bind",
-					})
+					bindCall, isBindCall := unicornutil.MatchDotMethodCall(listener, bindCallOptions)
 					if isBindCall {
-						ctx.ReportNode(bindCall.Property, invalidListenerMessage)
+						ruleCtx.ReportNode(bindCall.Property, invalidListenerMessage)
 					}
 				}
 			},
