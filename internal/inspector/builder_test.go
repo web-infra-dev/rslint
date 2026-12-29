@@ -1257,5 +1257,90 @@ export const ref = g;
 		if overState.symbolEntries != maxInspectSymbolEntries || overState.symbolReserved != 0 {
 			t.Fatalf("over cap state: entries=%d reserved=%d", overState.symbolEntries, overState.symbolReserved)
 		}
+
+		// When the shared budget is already exhausted, an undeclared symbol with
+		// zero visible entries (only internal symbols) stays Truncated=false.
+		internalOnly := ast.NewSymbol()
+		internalOnly.SetName("InternalOnly")
+		internalOnly.SetFlags(ast.SymbolFlagsInterface)
+		internalChild := ast.NewSymbol()
+		internalChild.SetName("\xFEcall")
+		internalChild.SetFlags(ast.SymbolFlagsMethod)
+		internalOnly.SetMembers(ast.SymbolTableOf("\xFEcall", internalChild), &arena)
+
+		exhaustedState := &inspectState{symbolEntries: maxInspectSymbolEntries}
+		internalInfo := builder.buildSymbolInfo(internalOnly, exhaustedState, maxInspectDepth-1)
+		if internalInfo == nil || internalInfo.Truncated {
+			t.Fatalf("undeclared symbol with zero visible entries should keep Truncated=false, got %+v", internalInfo)
+		}
+		exhaustedOverInfo := builder.buildSymbolInfo(overSym, exhaustedState, maxInspectDepth-1)
+		if exhaustedOverInfo == nil || len(exhaustedOverInfo.Exports) != 0 || !exhaustedOverInfo.Truncated {
+			t.Fatalf("exhausted undeclared symbol with visible exports should return truncated stub, got %+v", exhaustedOverInfo)
+		}
+	})
+
+	t.Run("tuple of two typeof globalThis marks exhausted second stub as Truncated", func(t *testing.T) {
+		rootDir := fixtures.GetRootDir()
+		filePath := tspath.ResolvePath(rootDir.Dir, "global_this_tuple_inspector.ts")
+		code := `declare const pair: [typeof globalThis, typeof globalThis];
+export const ref = pair;
+`
+		fs := hostfs.NewOverlayVFS(rootDir.FS, map[string]string{filePath: code})
+		program, err := hostfs.CreateProgram(true, fs, rootDir.Dir, "tsconfig.json", hostfs.CreateCompilerHost(rootDir.Dir, fs))
+		if err != nil {
+			t.Fatalf("CreateProgram failed: %v", err)
+		}
+		sf := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(filePath))
+		if sf == nil {
+			t.Fatal("missing source file")
+		}
+		typeChecker, done := program.GetTypeChecker(t.Context())
+		defer done()
+
+		var pairIdent *ast.Node
+		var walk func(*ast.Node)
+		walk = func(n *ast.Node) {
+			if pairIdent != nil {
+				return
+			}
+			if ast.IsIdentifier(n) && n.Text() == "pair" && n.Parent != nil && ast.IsVariableDeclaration(n.Parent) && n.Parent.AsVariableDeclaration().Initializer == n {
+				pairIdent = n
+				return
+			}
+			n.ForEachChild(func(child *ast.Node) bool {
+				walk(child)
+				return false
+			})
+		}
+		walk(sf.AsNode())
+		if pairIdent == nil {
+			t.Fatal("missing pair reference")
+		}
+
+		b := NewBuilder(typeChecker, sf)
+		pairType := GetTypeAtNode(typeChecker, pairIdent)
+		state := &inspectState{}
+		info := b.buildTypeInfo(pairType, state, maxInspectDepth)
+		if info == nil || len(info.TypeArguments) != 2 {
+			t.Fatalf("expected tuple TypeInfo with 2 TypeArguments, got %+v", info)
+		}
+		if state.symbolEntries > maxInspectSymbolEntries || state.symbolReserved != 0 || state.reserved != 0 {
+			t.Fatalf("budget invariant violated: entries=%d symbolReserved=%d reserved=%d", state.symbolEntries, state.symbolReserved, state.reserved)
+		}
+
+		firstSym := info.TypeArguments[0].Symbol
+		secondSym := info.TypeArguments[1].Symbol
+		if firstSym == nil || secondSym == nil {
+			t.Fatalf("expected globalThis symbols on both tuple elements, got first=%+v second=%+v", firstSym, secondSym)
+		}
+		if len(firstSym.Exports) == 0 || len(firstSym.Exports) > maxInspectSymbolEntries {
+			t.Fatalf("expected bounded non-empty exports on first globalThis, got %d", len(firstSym.Exports))
+		}
+		// Standard lib.dom + ES libs exceed maxInspectSymbolEntries exports on
+		// globalThis, so the first tuple element exhausts the shared cap and
+		// the second element's undeclared stub must report Truncated=true.
+		if !secondSym.Truncated {
+			t.Fatalf("expected second globalThis symbol in tuple to have Truncated=true (entries=%d, firstExports=%d, secondExports=%d), got %+v", state.symbolEntries, len(firstSym.Exports), len(secondSym.Exports), secondSym)
+		}
 	})
 }

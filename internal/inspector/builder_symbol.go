@@ -52,6 +52,20 @@ func (b *Builder) BuildSymbolInfo(symbol *ast.Symbol) *SymbolInfo {
 	return b.buildSymbolInfo(symbol, &inspectState{}, maxInspectDepth)
 }
 
+func hasVisibleChildSymbol(members, exports ast.SymbolTable) bool {
+	for _, member := range members.All() {
+		if member != nil && !IsInternalSymbol(member) {
+			return true
+		}
+	}
+	for _, exp := range exports.All() {
+		if exp != nil && !IsInternalSymbol(exp) {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth int) *SymbolInfo {
 	if symbol == nil {
 		return nil
@@ -78,7 +92,11 @@ func (b *Builder) buildSymbolInfo(symbol *ast.Symbol, state *inspectState, depth
 	if childEntries > 0 {
 		if !isRoot {
 			if state.symbolVisits+state.symbolReserved >= maxInspectSymbols || remEntries <= 0 {
-				return b.BuildShallowSymbolInfo(symbol)
+				shallow := b.BuildShallowSymbolInfo(symbol)
+				if shallow != nil && !hasDecl && hasVisibleChildSymbol(members, exports) {
+					shallow.Truncated = true
+				}
+				return shallow
 			}
 			// Symbols with a declaration position can be lazy-fetched in full on
 			// demand, so degrade them to a shallow stub rather than returning a
