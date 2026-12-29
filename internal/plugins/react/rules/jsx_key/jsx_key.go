@@ -366,18 +366,27 @@ var JsxKeyRule = rule.Rule{
 }
 
 // isNodeInside reports whether node is a strict descendant of ancestor.
+// Non-empty ranges strictly within or disjoint from ancestor resolve in O(1),
+// reserving parent-chain walks for ambiguous boundary/zero-length spans.
 func isNodeInside(node, ancestor *ast.Node) bool {
-	if node == nil || ancestor == nil {
+	if node == nil || ancestor == nil || node == ancestor {
 		return false
 	}
-	if node.Pos() >= ancestor.End() && node.Pos() < node.End() {
-		return false
+	nodePos, nodeEnd := node.Pos(), node.End()
+	ancPos, ancEnd := ancestor.Pos(), ancestor.End()
+	if nodePos < nodeEnd {
+		if nodePos >= ancEnd || nodeEnd <= ancPos {
+			return false
+		}
+		if nodePos > ancPos && nodeEnd < ancEnd {
+			return true
+		}
 	}
 	for p := node.Parent; p != nil; p = p.Parent {
 		if p == ancestor {
 			return true
 		}
-		if p.Pos() < ancestor.Pos() || p.End() > ancestor.End() {
+		if p.Pos() < ancPos || p.End() > ancEnd {
 			return false
 		}
 	}

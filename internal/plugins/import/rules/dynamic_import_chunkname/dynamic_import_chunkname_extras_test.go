@@ -25,6 +25,8 @@ import (
 func TestDynamicImportChunknameExtras(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &dynamic_import_chunkname.DynamicImportChunknameRule,
 		[]rule_tester.ValidTestCase{
+			// Type-only typeof import(...) query is not a call expression and stays silent.
+			{Code: `type T = typeof import('./home')`},
 			// rspack prefix: every magic comment key accepts the rspack prefix
 			{Code: `import(
   /* rspackChunkName: "a" */
@@ -1682,21 +1684,21 @@ func TestDynamicImportChunknameListenerGating(t *testing.T) {
 		}, code, core.ScriptKindTS)
 	}
 
-	// Plain files and type-only import() queries return nil listeners under default options.
-	for _, code := range []string{
-		"export const value = foo('a');\n",
-		"export type T = import('./a').Foo;\n",
-	} {
-		sf := parse("/no-dyn.ts", code)
-		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil); got != nil {
-			t.Fatalf("expected nil listeners for %q, got %d", code, len(got))
-		}
+	// Plain files without import() return nil listeners under default options.
+	plain := parse("/no-dyn.ts", "export const value = foo('a');\n")
+	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: plain}, nil); got != nil {
+		t.Fatalf("expected nil listeners for plain file, got %d", len(got))
 	}
 
-	// Runtime import() registers KindCallExpression.
-	runtimeDyn := parse("/dyn.ts", "export const load = () => import('./a');\n")
-	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: runtimeDyn}, nil); got[ast.KindCallExpression] == nil {
-		t.Fatal("expected KindCallExpression listener for runtime dynamic import")
+	// Runtime import() and ambient-context import() both register KindCallExpression.
+	for _, code := range []string{
+		"export const load = () => import('./a');\n",
+		"declare class Page extends lazy(() => import('./home')) {}\n",
+	} {
+		sf := parse("/dyn.ts", code)
+		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil); got[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
 	}
 
 	// Custom importFunctions gate on identifier presence (including unicode escapes).
@@ -1714,4 +1716,23 @@ func TestDynamicImportChunknameListenerGating(t *testing.T) {
 			t.Fatalf("expected KindCallExpression listener for %q", code)
 		}
 	}
+}
+
+func TestDynamicImportChunknameAmbientDeclareClass(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &dynamic_import_chunkname.DynamicImportChunknameRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `type T = typeof import('./home')`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `declare class Page extends lazy(() => import('./home')) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						Message: "dynamic imports require a leading comment with the webpack chunkname",
+						Line:    1, Column: 39, EndLine: 1, EndColumn: 55,
+					},
+				},
+			},
+		},
+	)
 }

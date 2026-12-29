@@ -167,6 +167,7 @@ var importUtilsSingleFileFuncs = map[string]struct{}{
 	"IsNodeBuiltinSpecifier":        {},
 	"IsScopedModuleSpecifier":       {},
 	"LiteralModuleSource":           {},
+	"MayHaveDynamicImport":          {},
 	"MemberReceiverNames":           {},
 	"NewImportResolver":             {},
 	"NewPathGroupMatcher":           {},

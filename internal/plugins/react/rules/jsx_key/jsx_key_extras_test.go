@@ -2,6 +2,7 @@ package jsx_key
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -1203,5 +1204,46 @@ func TestJsxKeyEnterOnlyAndListenerGating(t *testing.T) {
 		if listeners[ast.KindCallExpression] == nil {
 			t.Fatalf("expected KindCallExpression listener for %q", code)
 		}
+	}
+}
+
+func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
+	t.Parallel()
+
+	const chainLen = 2000
+	var b strings.Builder
+	b.WriteString("const a = React.Children.toArray([]")
+	for range chainLen {
+		b.WriteString(".concat(<Row key={id} />)")
+	}
+	b.WriteString(");\nconst b = [<Row />];\n")
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/chained-to-array.tsx",
+		PathKey:  "/chained-to-array.tsx",
+	}, b.String(), core.ScriptKindTSX)
+	var reported []string
+	ctx := (rule.RuleContext{SourceFile: sf}).WithDiagnosticConsumer(
+		JsxKeyRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				reported = append(reported, d.Message.Id)
+			},
+		},
+	)
+	listeners := JsxKeyRule.Run(ctx, nil)
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(sf.AsNode())
+	if !slices.Equal(reported, []string{"missingArrayKey"}) {
+		t.Fatalf("reported = %v, want [missingArrayKey]", reported)
 	}
 }

@@ -1,6 +1,7 @@
 package no_array_index_key
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -19,6 +20,9 @@ func TestNoArrayIndexKeyRule(t *testing.T) {
 		{Code: `<Foo key="foo" />;`, Tsx: true},
 		{Code: `<Foo key={i} />;`, Tsx: true},
 		{Code: `<Foo key />;`, Tsx: true},
+		{Code: `<Item key={} />;`, Tsx: true},
+		{Code: `xs.map((x, i) => <Item key={/*TODO*/} />);`, Tsx: true},
+		{Code: `xs.map((x, i) => <Item key={} />);`, Tsx: true},
 		{Code: `<Foo key={` + "`" + `foo-${i}` + "`" + `} />;`, Tsx: true},
 		{Code: `<Foo key={'foo-' + i} />;`, Tsx: true},
 
@@ -1168,5 +1172,59 @@ foo.map((item, i) => {
 	}
 	if !isImportSpecifierFromReact(rule.RuleContext{SourceFile: unshadowedSF}, directIdent) {
 		t.Fatal("expected top-level react ImportSpecifier fallback to match")
+	}
+}
+
+func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
+	t.Parallel()
+
+	runRule := func(code string) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained.tsx",
+			PathKey:  "/chained.tsx",
+		}, code, core.ScriptKindTSX)
+		var count int
+		ctx := (rule.RuleContext{SourceFile: sf}).WithDiagnosticConsumer(
+			NoArrayIndexKeyRule.Name,
+			rule.SeverityError,
+			rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(rule.RuleDiagnostic) {
+					count++
+				},
+			},
+		)
+		listeners := NoArrayIndexKeyRule.Run(ctx, nil)
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			return false
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	const chainLen = 2000
+	var b strings.Builder
+	b.WriteString("const el = []")
+	for range chainLen {
+		b.WriteString(".concat(<Row key={id} />)")
+	}
+	b.WriteString(";\n")
+	if got := runRule(b.String()); got != 0 {
+		t.Fatalf("chained .concat(<Row key={id} />) outside map reported %d diagnostics, want 0", got)
+	}
+
+	b.Reset()
+	b.WriteString("const el = xs.map((x, i) => []")
+	for range chainLen {
+		b.WriteString(".concat(<Row key={i} />)")
+	}
+	b.WriteString(");\n")
+	if got := runRule(b.String()); got != chainLen {
+		t.Fatalf("chained .concat(<Row key={i} />) inside map reported %d diagnostics, want %d", got, chainLen)
 	}
 }

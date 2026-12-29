@@ -141,10 +141,13 @@ func isImportSpecifierFromReact(ctx rule.RuleContext, ident *ast.Node) bool {
 }
 
 // exprMayUseArrayIndex reports whether node has a top-level expression shape
-// that checkPropValue inspects. Rejecting static literals, property accesses
-// (such as key={item.id}), optional calls, and logical binaries up front avoids
-// walking ancestor call expressions for non-matching keys.
+// that checkPropValue inspects. Rejecting nil expressions, static literals,
+// property accesses (such as key={item.id}), optional calls, and logical
+// binaries up front avoids walking ancestor call expressions for non-matching keys.
 func exprMayUseArrayIndex(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	node = ast.SkipParentheses(node)
 	if node == nil {
 		return false
@@ -159,6 +162,14 @@ func exprMayUseArrayIndex(node *ast.Node) bool {
 	default:
 		return false
 	}
+}
+
+// indexParamLink is an immutable singly linked list node storing active tracked
+// iterator index parameter names from innermost to outermost CallExpression
+// ancestor so shared ancestor prefixes can be memoized without copying slices.
+type indexParamLink struct {
+	name string
+	next *indexParamLink
 }
 
 var NoArrayIndexKeyRule = rule.Rule{
@@ -187,8 +198,8 @@ var NoArrayIndexKeyRule = rule.Rule{
 			return pragma
 		}
 
-		isArrayIndex := func(node *ast.Node, indexParamNames []string) bool {
-			if node == nil {
+		isArrayIndex := func(node *ast.Node, indexParamNames *indexParamLink) bool {
+			if node == nil || indexParamNames == nil {
 				return false
 			}
 			node = ast.SkipParentheses(node)
@@ -196,8 +207,8 @@ var NoArrayIndexKeyRule = rule.Rule{
 				return false
 			}
 			name := node.AsIdentifier().Text
-			for _, n := range indexParamNames {
-				if n == name {
+			for cur := indexParamNames; cur != nil; cur = cur.next {
+				if cur.name == name {
 					return true
 				}
 			}
@@ -317,23 +328,48 @@ var NoArrayIndexKeyRule = rule.Rule{
 			return paramName.AsIdentifier().Text
 		}
 
-		// collectEnclosingIndexParams computes the active tracked iterator
-		// index parameter names lazily by walking strict CallExpression
-		// ancestors of anchor. Because isCreateCloneElement and
+		// enclosingIndexParams computes the active tracked iterator index
+		// parameter names lazily by walking strict CallExpression ancestors of
+		// anchor and memoizing shared ancestor prefixes so deeply chained
+		// non-iterator calls (such as repeated .concat(<Row key={id} />)) stay
+		// O(N) across the file. Because isCreateCloneElement and
 		// getMapIndexParamName are mutually exclusive and upstream pushes on
 		// CallExpression enter and pops on CallExpression exit without
 		// shadowing across nested functions, the active name set at any node
 		// equals the names produced by its strict CallExpression ancestors.
-		collectEnclosingIndexParams := func(anchor *ast.Node, dst []string) []string {
+		var enclosingIndexCache map[*ast.Node]*indexParamLink
+		walkCount := 0
+		enclosingIndexParams := func(anchor *ast.Node) *indexParamLink {
+			var walkBuf [32]*ast.Node
+			walkTrail := walkBuf[:0]
+			var base *indexParamLink
 			for p := anchor.Parent; p != nil; p = p.Parent {
-				if p.Kind != ast.KindCallExpression {
-					continue
+				if enclosingIndexCache != nil {
+					if cached, ok := enclosingIndexCache[p]; ok {
+						base = cached
+						break
+					}
 				}
-				if name := getMapIndexParamName(p.AsCallExpression()); name != "" {
-					dst = append(dst, name)
+				walkTrail = append(walkTrail, p)
+			}
+			cacheNodes := enclosingIndexCache != nil || walkCount > 0 || len(walkTrail) > 16
+			walkCount++
+			if cacheNodes && enclosingIndexCache == nil && len(walkTrail) > 0 {
+				enclosingIndexCache = make(map[*ast.Node]*indexParamLink, len(walkTrail))
+			}
+			cur := base
+			for i := len(walkTrail) - 1; i >= 0; i-- {
+				p := walkTrail[i]
+				if p.Kind == ast.KindCallExpression {
+					if name := getMapIndexParamName(p.AsCallExpression()); name != "" {
+						cur = &indexParamLink{name: name, next: cur}
+					}
+				}
+				if cacheNodes {
+					enclosingIndexCache[p] = cur
 				}
 			}
-			return dst
+			return cur
 		}
 
 		report := func(node *ast.Node) {
@@ -386,7 +422,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 		//   - `String(index)`          → report on the index argument
 		// All other shapes (ConditionalExpression, ObjectLiteral, function
 		// calls that aren't `String` / `.toString()`, etc.) are opaque.
-		checkPropValue := func(node *ast.Node, indexParamNames []string) {
+		checkPropValue := func(node *ast.Node, indexParamNames *indexParamLink) {
 			if node == nil {
 				return
 			}
@@ -509,7 +545,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 			return keyName.Kind == ast.KindIdentifier && keyName.AsIdentifier().Text == "key"
 		}
 
-		checkObjectKeyProp := func(obj *ast.ObjectLiteralExpression, indexParamNames []string) {
+		checkObjectKeyProp := func(obj *ast.ObjectLiteralExpression, indexParamNames *indexParamLink) {
 			for _, prop := range obj.Properties.Nodes {
 				switch prop.Kind {
 				case ast.KindPropertyAssignment:
@@ -625,9 +661,8 @@ var NoArrayIndexKeyRule = rule.Rule{
 				if !hasCandidateKey || !isCreateCloneElement(call.Expression) {
 					return
 				}
-				var indexBuf [8]string
-				indexParamNames := collectEnclosingIndexParams(node, indexBuf[:0])
-				if len(indexParamNames) == 0 {
+				indexParamNames := enclosingIndexParams(node)
+				if indexParamNames == nil {
 					return
 				}
 				checkObjectKeyProp(obj, indexParamNames)
@@ -648,9 +683,8 @@ var NoArrayIndexKeyRule = rule.Rule{
 				if !exprMayUseArrayIndex(expr) {
 					return
 				}
-				var indexBuf [8]string
-				indexParamNames := collectEnclosingIndexParams(node, indexBuf[:0])
-				if len(indexParamNames) == 0 {
+				indexParamNames := enclosingIndexParams(node)
+				if indexParamNames == nil {
 					return
 				}
 				checkPropValue(expr, indexParamNames)

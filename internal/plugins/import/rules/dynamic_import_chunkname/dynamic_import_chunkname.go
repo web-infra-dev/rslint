@@ -114,6 +114,18 @@ func getCompiledOptions(ctx rule.RuleContext, rawOptions []any) *compiledOptions
 	})
 }
 
+// mayHaveImportCall reports whether sourceFile may contain an `import(...)`
+// call expression anywhere in its AST, including inside ambient declarations
+// (such as `declare class C extends lazy(() => import('./x')) {}`) where tsgo
+// clears SubtreeContainsDynamicImport on the erased wrapper while retaining
+// NodeFlagsPossiblyContainsDynamicImport on the SourceFile.
+func mayHaveImportCall(sourceFile *ast.SourceFile) bool {
+	if import_utils.MayHaveDynamicImport(sourceFile) {
+		return true
+	}
+	return sourceFile.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0
+}
+
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/dynamic-import-chunkname.js
 var DynamicImportChunknameRule = rule.Rule{
 	Name:   "import/dynamic-import-chunkname",
@@ -123,7 +135,7 @@ var DynamicImportChunknameRule = rule.Rule{
 		if opts.chunkSubstrRegex == nil {
 			return nil
 		}
-		if !import_utils.MayHaveDynamicImport(ctx.SourceFile) &&
+		if !mayHaveImportCall(ctx.SourceFile) &&
 			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.importFunctions...) {
 			return nil
 		}
