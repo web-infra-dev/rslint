@@ -175,16 +175,16 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 
 	relation := cs.getTypeToClassRelation(modifierType)
 
-	if relation == relationNone {
-		cs.addVariableModificationByPropertySymbol(propAccess, name)
-		return
-	}
-
 	if relation == relationInstance && cs.constructorScopeDepth == directlyInsideConstructor {
 		if cs.memberVariableWithConstructorModifications == nil {
 			cs.memberVariableWithConstructorModifications = utils.NewSetWithSizeHint[string](4)
 		}
 		cs.memberVariableWithConstructorModifications.Add(name)
+		if cs.privateModifiableStatics[name] != nil &&
+			(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name)) &&
+			(propAccess.Expression == nil || propAccess.Expression.Kind != ast.KindThisKeyword) {
+			cs.addVariableModificationByPropertySymbol(propAccess, name, false, true)
+		}
 		return
 	}
 
@@ -200,14 +200,31 @@ func (cs *classScope) addVariableModification(propAccess *ast.PropertyAccessExpr
 		}
 		cs.staticVariableModifications.Add(name)
 	}
+
+	needsInstance := relation != relationInstance &&
+		relation != relationClassAndInstance &&
+		cs.privateModifiableMembers[name] != nil &&
+		(cs.memberVariableModifications == nil || !cs.memberVariableModifications.Has(name))
+	needsStatic := relation != relationClass &&
+		relation != relationClassAndInstance &&
+		cs.privateModifiableStatics[name] != nil &&
+		(cs.staticVariableModifications == nil || !cs.staticVariableModifications.Has(name))
+	if needsInstance || needsStatic {
+		cs.addVariableModificationByPropertySymbol(propAccess, name, needsInstance, needsStatic)
+	}
 }
 
-func (cs *classScope) addVariableModificationByPropertySymbol(propAccess *ast.PropertyAccessExpression, name string) {
+func (cs *classScope) addVariableModificationByPropertySymbol(
+	propAccess *ast.PropertyAccessExpression,
+	name string,
+	checkInstance bool,
+	checkStatic bool,
+) {
 	propSym := cs.checker.GetSymbolAtLocation(propAccess.AsNode())
 	if propSym == nil {
 		return
 	}
-	if symbolHasDeclaration(propSym, cs.privateModifiableMembers[name]) {
+	if checkInstance && symbolHasDeclaration(propSym, cs.privateModifiableMembers[name]) {
 		if cs.constructorScopeDepth == directlyInsideConstructor &&
 			propAccess.Expression != nil &&
 			propAccess.Expression.Kind == ast.KindThisKeyword {
@@ -222,7 +239,7 @@ func (cs *classScope) addVariableModificationByPropertySymbol(propAccess *ast.Pr
 			cs.memberVariableModifications.Add(name)
 		}
 	}
-	if symbolHasDeclaration(propSym, cs.privateModifiableStatics[name]) {
+	if checkStatic && symbolHasDeclaration(propSym, cs.privateModifiableStatics[name]) {
 		if cs.staticVariableModifications == nil {
 			cs.staticVariableModifications = utils.NewSetWithSizeHint[string](4)
 		}

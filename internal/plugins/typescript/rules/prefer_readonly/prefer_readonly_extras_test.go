@@ -591,7 +591,235 @@ class Box {
   }
 }
 `},
+		// Intersection of type parameter sharing class name with `typeof Box` writing instance field.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<Box extends this>(other: Box & typeof Box) {
+    other.value = 1;
+  }
+}
+`},
+		// Intersection of constrained type parameter with `typeof Box` writing instance field.
+		{Code: `
+class Box {
+  private value = 0;
+
+  set<T extends Box>(other: T & typeof Box) {
+    other.value = 1;
+  }
+}
+`},
+		// Intersection of constrained type parameter with `Box` writing static field.
+		{Code: `
+class Box {
+  private static value = 0;
+
+  set<T extends typeof Box>(other: T & Box) {
+    other.value = 1;
+  }
+}
+`},
+		// Constructor write to a static field through `T & Box<T>` where `T extends typeof Box`.
+		{Code: `
+class Box<T extends typeof Box> {
+  private static shared = 0;
+
+  constructor(other: T & Box<T>) {
+    other.shared = 1;
+  }
+}
+`},
+		// Constructor write to an instance field through `T & typeof Box` where `T extends Box<T>`.
+		{Code: `
+class Box<T extends Box<T>> {
+  private value = 0;
+
+  constructor(other: T & typeof Box) {
+    other.value = 1;
+  }
+}
+`},
+		// Method write to a static field on `this` narrowed to `this & T` (`T extends Box<T> & typeof Box`).
+		{Code: `
+class Box<T extends Box<T> & typeof Box> {
+  private value: number = 0;
+  private static shared: number = 0;
+
+  m(isT: (value: unknown) => value is T) {
+    if (isT(this)) {
+      this.value = 1;
+      this.shared = 1;
+    }
+  }
+}
+`},
 	}, []rule_tester.InvalidTestCase{
+		// Intersection `Box & typeof Box` writing instance `value` must NOT mark
+		// an unwritten static field as modified.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static other = 0;
+
+  set<Box extends this>(other: Box & typeof Box) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private value = 0;
+  private static readonly other = 0;
+
+  set<Box extends this>(other: Box & typeof Box) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Intersection `T & Box` (`T extends typeof Box`) writing static `value`
+		// must NOT mark an unwritten instance field as modified.
+		{
+			Code: `
+class Box {
+  private other = 0;
+  private static value = 0;
+
+  set<T extends typeof Box>(other: T & Box) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly other = 0;
+  private static value = 0;
+
+  set<T extends typeof Box>(other: T & Box) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Same-named instance and static `value`: intersection `Box & { tag: string }`
+		// (`Box extends this`) only writes instance `value`, so static `value` is still flagged.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static value = 0;
+
+  set<Box extends this>(other: Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private value = 0;
+  private static readonly value = 0;
+
+  set<Box extends this>(other: Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Same-named instance and static `value`: intersection `T & { tag: string }`
+		// (`T extends typeof Box`) only writes static `value`, so instance `value` is still flagged.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static value = 0;
+
+  set<T extends typeof Box>(other: T & { tag: string }) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly value = 0;
+  private static value = 0;
+
+  set<T extends typeof Box>(other: T & { tag: string }) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Same-named instance and static `value`: `typeof Box & { tag: string }`
+		// yields `relationClass` and triggers the instance symbol fallback, which
+		// must see only the static declaration and keep instance `value` flagged.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static value = 0;
+
+  set(other: typeof Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 3, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private readonly value = 0;
+  private static value = 0;
+
+  set(other: typeof Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`},
+		},
+		// Same-named instance and static `value`: `Box & { tag: string }`
+		// yields `relationInstance` and triggers the static symbol fallback, which
+		// must see only the instance declaration and keep static `value` flagged.
+		{
+			Code: `
+class Box {
+  private value = 0;
+  private static value = 0;
+
+  set(other: Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "preferReadonly", Line: 4, Column: 3},
+			},
+			Output: []string{`
+class Box {
+  private value = 0;
+  private static readonly value = 0;
+
+  set(other: Box & { tag: string }) {
+    other.value = 1;
+  }
+}
+`},
+		},
 		// Static write through `<T extends typeof Box>` must NOT falsely mark a
 		// same-named instance private field as modified.
 		{
