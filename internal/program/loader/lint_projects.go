@@ -518,6 +518,11 @@ type nestedRefDirMatch struct {
 	pos    int
 }
 
+type nestedRefDirGroup struct {
+	matches []nestedRefDirMatch
+	count   int
+}
+
 // predictNestedSolutionMaxPositions matches each distinct unresolved target to
 // the nested solution(s) owning its nearest ancestor reference directory and
 // returns the furthest reference index to pre-parse for each solution.
@@ -537,27 +542,38 @@ func predictNestedSolutionMaxPositions(
 		return maxPos
 	}
 
-	refDirMatches := make(map[tspath.PathKey][]nestedRefDirMatch)
+	refDirIndex := make(map[tspath.PathKey]int)
+	var refDirGroups []nestedRefDirGroup
 	for solIdx, sol := range nestedSolutions {
 		for pos, ref := range sol.ResolvedProjectReferencePaths() {
 			dirKey := hostfs.PathKey(tspath.GetDirectoryPath(ref.AsString()), "", cs)
-			entries := refDirMatches[dirKey]
+			idx, ok := refDirIndex[dirKey]
+			if !ok {
+				idx = len(refDirGroups)
+				refDirIndex[dirKey] = idx
+				refDirGroups = append(refDirGroups, nestedRefDirGroup{})
+			}
+			entries := refDirGroups[idx].matches
 			if n := len(entries); n > 0 && entries[n-1].solIdx == solIdx {
 				entries[n-1].pos = pos
 			} else {
-				refDirMatches[dirKey] = append(entries, nestedRefDirMatch{
+				refDirGroups[idx].matches = append(entries, nestedRefDirMatch{
 					solIdx: solIdx,
 					pos:    pos,
 				})
 			}
 		}
 	}
-	if len(refDirMatches) == 0 {
+	if len(refDirGroups) == 0 {
 		return maxPos
 	}
 
-	matchCount := make([]int, len(nestedSolutions))
-	dirMatches := make(map[string][]nestedRefDirMatch)
+	// Count distinct target files per matched reference directory (capped at 2,
+	// since we only need to distinguish 0, 1, and >=2 targets per solution) so
+	// each matched reference directory walks its solution list once instead of
+	// once per file.
+	dirToGroup := make(map[string]int)
+	var matchedGroups []int
 	seenFiles := make(map[tspath.PathKey]struct{}, len(targetIndexes))
 	for _, targetIdx := range targetIndexes {
 		entry := &serviceTargets[targetIdx]
@@ -567,11 +583,12 @@ func predictNestedSolutionMaxPositions(
 		seenFiles[entry.fileKey] = struct{}{}
 
 		targetDir := tspath.GetDirectoryPath(entry.normPath)
-		matched, cached := dirMatches[targetDir]
+		groupIdx, cached := dirToGroup[targetDir]
 		if !cached {
+			groupIdx = -1
 			for cur := targetDir; ; {
-				if entries, ok := refDirMatches[hostfs.PathKey(cur, "", cs)]; ok {
-					matched = entries
+				if idx, ok := refDirIndex[hostfs.PathKey(cur, "", cs)]; ok {
+					groupIdx = idx
 					break
 				}
 				parent := tspath.GetDirectoryPath(cur)
@@ -580,10 +597,28 @@ func predictNestedSolutionMaxPositions(
 				}
 				cur = parent
 			}
-			dirMatches[targetDir] = matched
+			dirToGroup[targetDir] = groupIdx
 		}
-		for _, m := range matched {
-			matchCount[m.solIdx]++
+		if groupIdx < 0 {
+			continue
+		}
+		group := &refDirGroups[groupIdx]
+		if group.count == 0 {
+			matchedGroups = append(matchedGroups, groupIdx)
+		}
+		if group.count < 2 {
+			group.count++
+		}
+	}
+	if len(matchedGroups) == 0 {
+		return maxPos
+	}
+
+	matchCount := make([]int, len(nestedSolutions))
+	for _, groupIdx := range matchedGroups {
+		group := &refDirGroups[groupIdx]
+		for _, m := range group.matches {
+			matchCount[m.solIdx] += group.count
 			if m.pos > maxPos[m.solIdx] {
 				maxPos[m.solIdx] = m.pos
 			}

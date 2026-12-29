@@ -4246,4 +4246,102 @@ func TestPredictNestedSolutionMaxPositions(t *testing.T) {
 			t.Fatalf("predictNestedSolutionMaxPositions(CI) = %v, want [-1 1]", got)
 		}
 	})
+
+	t.Run("shared-directory-across-120-package-solutions", func(t *testing.T) {
+		const numPackages = 120
+		const numSharedFiles = 120
+
+		pkgFiles := make(fstest.MapFS, numPackages)
+		for i := range numPackages {
+			relPath := fmt.Sprintf("pkg%03d/solution.json", i)
+			pkgFiles["workspace/"+relPath] = &fstest.MapFile{
+				Data: []byte(`{"files":[],"references":[{"path":"../shared/tsconfig.lib.json"},{"path":"./tsconfig.app.json"}]}`),
+			}
+		}
+		host := tsoptions.NewDefaultParseConfigHost(bundled.WrapFS(iovfs.From(pkgFiles, tspath.CaseSensitive)))
+		pkgSolutions := make([]*tsoptions.ParsedCommandLine, numPackages)
+		for i := range numPackages {
+			relPath := fmt.Sprintf("pkg%03d/solution.json", i)
+			parsed, _ := tsoptions.GetParsedCommandLineOfConfigFile(
+				tspath.RootedFilePathFromAbsolute(root+"/"+relPath),
+				&core.CompilerOptions{},
+				nil,
+				host,
+				nil,
+			)
+			if parsed == nil {
+				t.Fatalf("failed to parse solution %s", relPath)
+			}
+			pkgSolutions[i] = parsed
+		}
+
+		sharedTargets := make([]serviceTargetEntry, numSharedFiles)
+		targetIndexes := make([]int, numSharedFiles)
+		for i := range numSharedFiles {
+			sharedTargets[i] = makeTarget(tspath.CaseSensitive, fmt.Sprintf("%s/shared/file%03d.ts", root, i))
+			targetIndexes[i] = i
+		}
+
+		got := predictNestedSolutionMaxPositions(pkgSolutions, sharedTargets, targetIndexes, tspath.CaseSensitive)
+		want := make([]int, numPackages)
+		if !slices.Equal(got, want) {
+			t.Fatalf("predictNestedSolutionMaxPositions(120 shared) mismatch: got[0]=%d got[119]=%d, want all 0", got[0], got[numPackages-1])
+		}
+
+		// When one package also receives a target in its own directory (pos 1)
+		// after shared already reached >=2 targets (pos 0), maxPos must still
+		// advance to 1 for that package while all other packages remain at 0.
+		withAppTarget := append(slices.Clone(sharedTargets), makeTarget(tspath.CaseSensitive, root+"/pkg042/app.ts"))
+		withAppIndexes := append(slices.Clone(targetIndexes), numSharedFiles)
+		gotWithApp := predictNestedSolutionMaxPositions(pkgSolutions, withAppTarget, withAppIndexes, tspath.CaseSensitive)
+		wantWithApp := make([]int, numPackages)
+		wantWithApp[42] = 1
+		if !slices.Equal(gotWithApp, wantWithApp) {
+			t.Fatalf("predictNestedSolutionMaxPositions(120 shared + pkg042 app) got[0]=%d got[42]=%d, want 0 and 1", gotWithApp[0], gotWithApp[42])
+		}
+	})
+
+	t.Run("distinct-reference-directories-accumulate-count-and-max-position", func(t *testing.T) {
+		solMulti := parseSolution(
+			t,
+			tspath.CaseSensitive,
+			"multi/solution.json",
+			"./dirA/tsconfig.json",
+			"./dir1/tsconfig.json",
+			"./dir2/tsconfig.json",
+			"./dir3/tsconfig.json",
+			"./dir4/tsconfig.json",
+			"./dirB/tsconfig.json",
+		)
+		multiSolutions := []*tsoptions.ParsedCommandLine{solMulti}
+
+		// 1 file in dirA (pos 0) + 1 file in dirB (pos 5) => total 2 matches, maxPos = 5.
+		oneEach := []serviceTargetEntry{
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/a.ts"),
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirB/b.ts"),
+		}
+		if got := predictNestedSolutionMaxPositions(multiSolutions, oneEach, []int{0, 1}, tspath.CaseSensitive); !slices.Equal(got, []int{5}) {
+			t.Fatalf("predictNestedSolutionMaxPositions(1 in dirA + 1 in dirB) = %v, want [5]", got)
+		}
+
+		// 3 files in dirA (pos 0, capped at 2) + 1 file in dirB (pos 5) => maxPos still updates to 5.
+		manyInAAndOneInB := []serviceTargetEntry{
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/a1.ts"),
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/a2.ts"),
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/sub/a3.ts"),
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirB/b.ts"),
+		}
+		if got := predictNestedSolutionMaxPositions(multiSolutions, manyInAAndOneInB, []int{0, 1, 2, 3}, tspath.CaseSensitive); !slices.Equal(got, []int{5}) {
+			t.Fatalf("predictNestedSolutionMaxPositions(3 in dirA + 1 in dirB) = %v, want [5]", got)
+		}
+
+		// 2 files in different subdirectories under dirA share the same matched ref directory => count 2, maxPos = 0.
+		nestedSubdirectories := []serviceTargetEntry{
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/sub1/a.ts"),
+			makeTarget(tspath.CaseSensitive, root+"/multi/dirA/sub2/b.ts"),
+		}
+		if got := predictNestedSolutionMaxPositions(multiSolutions, nestedSubdirectories, []int{0, 1}, tspath.CaseSensitive); !slices.Equal(got, []int{0}) {
+			t.Fatalf("predictNestedSolutionMaxPositions(2 subdirectories under dirA) = %v, want [0]", got)
+		}
+	})
 }
