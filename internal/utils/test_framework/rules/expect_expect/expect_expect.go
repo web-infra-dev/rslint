@@ -209,7 +209,8 @@ func NewRule(config Config) rule.Rule {
 			if len(additionalTestBlockSet) == 0 && config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			var unchecked []*ast.Node
 			uncheckedByDecl := map[*ast.Node][]*ast.Node{}
 			uncheckedByName := map[string][]*ast.Node{}
@@ -289,7 +290,7 @@ func NewRule(config Config) rule.Rule {
 					for _, call := range unchecked {
 						ce := call.AsCallExpression()
 						if ce != nil && ce.Expression != nil {
-							ctx.ReportNode(ce.Expression, buildErrorNoAssertionsMessage())
+							ruleCtx.ReportNode(ce.Expression, buildErrorNoAssertionsMessage())
 						}
 					}
 				},

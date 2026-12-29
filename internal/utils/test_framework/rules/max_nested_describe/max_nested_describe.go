@@ -75,6 +75,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip || runtime.IsDescribeCall == nil {
 				return nil
 			}
+			ruleCtx := ctx
 			opts := parseOptions(rawOptions)
 			describes := make([]describeFrame, 0, defaultMax+1)
 
@@ -94,7 +95,7 @@ func NewRule(config Config) rule.Rule {
 					}
 					describes = append(describes, describeFrame{node: node, depth: depth})
 					if depth > opts.max {
-						ctx.ReportNode(node, exceededMaxDepthMessage(depth, opts.max))
+						ruleCtx.ReportNode(node, exceededMaxDepthMessage(depth, opts.max))
 					}
 				},
 				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {

@@ -203,8 +203,9 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
+			ruleCtx := ctx
 			opts := parseOptions(rawOptions, config)
-			runtime := config.Prepare(ctx)
+			runtime := config.Prepare(ruleCtx)
 
 			var (
 				tests         []*testEntry
@@ -239,7 +240,7 @@ func NewRule(config Config) rule.Rule {
 
 			finish := func() {
 				for _, hook := range namedHooks {
-					if function := resolveLocalFunction(ctx, hook.reference); function != nil {
+					if function := resolveLocalFunction(ruleCtx, hook.reference); function != nil {
 						hookCallbacks[function] = append(hookCallbacks[function], hook.call)
 					}
 				}
@@ -259,14 +260,14 @@ func NewRule(config Config) rule.Rule {
 					} else {
 						continue
 					}
-					reports = append(reports, checkStaticCall(&ctx, entry.static, opts)...)
+					reports = append(reports, checkStaticCall(&ruleCtx, entry.static, opts)...)
 				}
 
 				isDescribe := func(call *ast.Node) bool {
 					return runtime.Classify(call).Kind == RegistrationDescribe
 				}
-				hookSuites := newSuiteResolver(ctx, isDescribe, true)
-				testSuites := newSuiteResolver(ctx, isDescribe, false)
+				hookSuites := newSuiteResolver(ruleCtx, isDescribe, true)
+				testSuites := newSuiteResolver(ruleCtx, isDescribe, false)
 				covered := map[*ast.Node]bool{}
 				for _, hook := range coveringHooks {
 					for _, suite := range hookSuites.suitesOf(enclosingFunction(hook)) {
@@ -328,7 +329,7 @@ func NewRule(config Config) rule.Rule {
 					if test.satisfied || isCovered(test) || !shouldCheck(test, opts) {
 						continue
 					}
-					reports = append(reports, reportMissingAssertions(&ctx, runtime, test, opts))
+					reports = append(reports, reportMissingAssertions(&ruleCtx, runtime, test, opts))
 				}
 
 				slices.SortStableFunc(reports, func(a, b pendingReport) int { return a.pos - b.pos })

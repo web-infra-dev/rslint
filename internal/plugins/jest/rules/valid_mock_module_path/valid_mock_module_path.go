@@ -199,11 +199,12 @@ var ValidMockModulePathRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		sourceProgram := program.FromContext(&ctx)
 		if !sourceProgram.IsValid() || ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
-		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		ruleCtx := ctx
+		analysis := jestUtils.GetJestCallAnalysis(ruleCtx)
 		moduleFileExtensions := parseModuleFileExtensions(options)
-		fileName := ctx.SourceFile.FileName().AsString()
+		fileName := ruleCtx.SourceFile.FileName().AsString()
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -245,7 +246,7 @@ var ValidMockModulePathRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(node, buildInvalidMockModulePathMessage(utils.TrimmedNodeText(ctx.SourceFile, moduleName)))
+				ruleCtx.ReportNode(node, buildInvalidMockModulePathMessage(utils.TrimmedNodeText(ruleCtx.SourceFile, moduleName)))
 			},
 		}
 	},

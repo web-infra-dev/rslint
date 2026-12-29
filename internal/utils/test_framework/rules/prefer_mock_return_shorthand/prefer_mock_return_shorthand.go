@@ -66,6 +66,7 @@ func NewRule(config Config) rule.Rule {
 			) {
 				return nil
 			}
+			ruleCtx := ctx
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					arguments := node.Arguments()
@@ -87,22 +88,22 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					expression := mock_shorthand.SingleReturnExpression(callback)
-					if expression == nil || !mock_shorthand.IsEvaluatedOnceSafe(ctx, expression) ||
-						buildsRejectedPromise(ctx, expression) ||
+					if expression == nil || !mock_shorthand.IsEvaluatedOnceSafe(ruleCtx, expression) ||
+						buildsRejectedPromise(ruleCtx, expression) ||
 						mock_shorthand.ReadsCallSiteBinding(callback, expression) {
 						return
 					}
 
 					replacement := mock_shorthand.WithOnce(returnValueMethod, once)
-					ctx.ReportNodeWithDeferredFixes(accessor, useMockShorthandMessage(replacement), func() []rule.RuleFix {
-						accessorRange, accessorText, ok := testFramework.AccessorReplacement(ctx.SourceFile, accessor, replacement)
-						if !ok || mock_shorthand.DropsComment(ctx, callback, expression) ||
-							mock_shorthand.DropsCallbackScope(ctx, callback, expression) {
+					ruleCtx.ReportNodeWithDeferredFixes(accessor, useMockShorthandMessage(replacement), func() []rule.RuleFix {
+						accessorRange, accessorText, ok := testFramework.AccessorReplacement(ruleCtx.SourceFile, accessor, replacement)
+						if !ok || mock_shorthand.DropsComment(ruleCtx, callback, expression) ||
+							mock_shorthand.DropsCallbackScope(ruleCtx, callback, expression) {
 							return nil
 						}
 						return []rule.RuleFix{
 							rule.RuleFixReplaceRange(accessorRange, accessorText),
-							rule.RuleFixReplace(ctx.SourceFile, callback, mock_shorthand.ArgumentText(ctx, expression)),
+							rule.RuleFixReplace(ruleCtx.SourceFile, callback, mock_shorthand.ArgumentText(ruleCtx, expression)),
 						}
 					})
 				},

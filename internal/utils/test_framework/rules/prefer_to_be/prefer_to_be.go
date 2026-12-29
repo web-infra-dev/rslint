@@ -181,7 +181,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			// A matcher call can be reached from more than one call expression
 			// in its own chain: the `.then()` of
 			// `expect(p).resolves.toEqual(1).then(done)` resolves back to the
@@ -192,7 +193,7 @@ func NewRule(config Config) rule.Rule {
 					if runtime.Parse == nil || config.Message == nil {
 						return
 					}
-					matched, ok := match(ctx, runtime.Parse(node), config)
+					matched, ok := match(ruleCtx, runtime.Parse(node), config)
 					if !ok {
 						return
 					}
@@ -202,14 +203,14 @@ func NewRule(config Config) rule.Rule {
 					reported[matched.Expect.MatcherCall] = struct{}{}
 
 					message := config.Message(matched.Kind)
-					ctx.ReportNodeWithDeferredFixes(
+					ruleCtx.ReportNodeWithDeferredFixes(
 						matched.Expect.MatcherEntry.Node,
 						message,
 						func() []rule.RuleFix {
 							if config.BuildFixes == nil {
 								return nil
 							}
-							return config.BuildFixes(ctx, matched)
+							return config.BuildFixes(ruleCtx, matched)
 						},
 					)
 				},

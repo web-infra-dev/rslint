@@ -296,8 +296,9 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
+			ruleCtx := ctx
 			opts := parseOptions(options)
-			runtime := config.Prepare(ctx)
+			runtime := config.Prepare(ruleCtx)
 			var testCallbacks, hookCallbacks map[*ast.Node]bool
 			callbacksResolved := false
 
@@ -390,7 +391,7 @@ func NewRule(config Config) rule.Rule {
 					case CallAssertion:
 						count := stack.increment()
 						if count > opts.Max {
-							ctx.ReportNode(node, buildExceededMaxAssertionMessage(count, opts.Max))
+							ruleCtx.ReportNode(node, buildExceededMaxAssertionMessage(count, opts.Max))
 						}
 					}
 				},

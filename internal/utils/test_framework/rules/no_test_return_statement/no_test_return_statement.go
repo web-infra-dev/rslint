@@ -109,18 +109,19 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			checked := map[*ast.Node]bool{}
 
 			// onlyTestCallback reports whether every reference to the binding
 			// declared by declaration passes it as the callback of a test that
 			// resolves to function.
 			onlyTestCallback := func(declaration *ast.Node, function *ast.Node) bool {
-				if ctx.Refs == nil ||
+				if ruleCtx.Refs == nil ||
 					ast.GetCombinedModifierFlags(declaration)&(ast.ModifierFlagsExport|ast.ModifierFlagsDefault) != 0 {
 					return false
 				}
-				references := ctx.Refs.References(declaration.Symbol())
+				references := ruleCtx.Refs.References(declaration.Symbol())
 				if len(references) == 0 {
 					return false
 				}
@@ -149,7 +150,7 @@ func NewRule(config Config) rule.Rule {
 						}
 					}
 					if statement := firstDirectReturn(function); statement != nil {
-						ctx.ReportNode(statement, config.Message)
+						ruleCtx.ReportNode(statement, config.Message)
 					}
 				},
 			}

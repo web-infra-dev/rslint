@@ -223,8 +223,9 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
+			ruleCtx := ctx
 
-			additionalTestBlockFunctions := resolveAdditionalTestBlockFunctions(ctx, rawOptions)
+			additionalTestBlockFunctions := resolveAdditionalTestBlockFunctions(ruleCtx, rawOptions)
 			scopeStack := make([]scopeEntry, 0, 8)
 
 			isCustomTestBlockFunction := func(node *ast.Node) bool {
@@ -294,7 +295,7 @@ func NewRule(config Config) rule.Rule {
 							return
 						case AssertingExpectCall:
 							if parent := getContainingBlock(node); parent == "" || parent == blockTypeDescribe {
-								ctx.ReportNode(node, buildUnexpectedExpectMessage())
+								ruleCtx.ReportNode(node, buildUnexpectedExpectMessage())
 							}
 							return
 						}

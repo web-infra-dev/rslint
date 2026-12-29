@@ -1017,15 +1017,16 @@ var PreferCalledExactlyOnceWithRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		if !sourceMayContainMergePair(ctx.SourceFile) {
-			return rule.RuleListeners{}
+			return nil
 		}
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		ruleCtx := ctx
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		// The linter traverses SourceFile children but does not dispatch a
 		// SourceFile listener, so inspect the top-level statement list eagerly.
-		if ctx.SourceFile != nil {
-			checkBlock(ctx, analysis, ctx.SourceFile.AsNode())
+		if ruleCtx.SourceFile != nil {
+			checkBlock(ruleCtx, analysis, ruleCtx.SourceFile.AsNode())
 		}
-		check := func(node *ast.Node) { checkBlock(ctx, analysis, node) }
+		check := func(node *ast.Node) { checkBlock(ruleCtx, analysis, node) }
 		return rule.RuleListeners{
 			ast.KindBlock: check,
 		}

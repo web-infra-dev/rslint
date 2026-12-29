@@ -33,7 +33,8 @@ var PreferRegexpTestRule = rule.Rule{
 		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "exec", "match", "search") {
 			return nil
 		}
-		autofix := regexpAutofix{refs: ctx.Refs}
+		ruleCtx := ctx
+		autofix := regexpAutofix{refs: ruleCtx.Refs}
 		var types *expressionTypes
 		return rule.RuleListeners{ast.KindCallExpression: func(node *ast.Node) {
 			one := 1
@@ -48,8 +49,8 @@ var PreferRegexpTestRule = rule.Rule{
 			if (method == "search") != (search != nil) {
 				return
 			}
-			length := lengthCheck(ctx, node)
-			if length == nil && search == nil && (ast.IsOptionalChain(node) || !isBooleanContext(ctx, node)) {
+			length := lengthCheck(ruleCtx, node)
+			if length == nil && search == nil && (ast.IsOptionalChain(node) || !isBooleanContext(ruleCtx, node)) {
 				return
 			}
 			stringNode, regexpNode := utils.ESTreeRuntimeExpression(call.Object), utils.ESTreeRuntimeExpression(node.Arguments()[0])
@@ -62,9 +63,9 @@ var PreferRegexpTestRule = rule.Rule{
 				return
 			}
 			if types == nil {
-				evaluator := rulectx.For(ctx)
+				evaluator := rulectx.For(ruleCtx)
 				autofix.evaluator = evaluator
-				types = &expressionTypes{ctx: ctx, evaluator: evaluator, visiting: make(map[*ast.Symbol]bool)}
+				types = &expressionTypes{ctx: ruleCtx, evaluator: evaluator, visiting: make(map[*ast.Symbol]bool)}
 			}
 			stringType, stringCyclic := types.expression(stringNode)
 			regexpType, regexpCyclic := types.expression(regexpNode)
@@ -75,7 +76,7 @@ var PreferRegexpTestRule = rule.Rule{
 			receiverUnsafeFix := stringCyclic
 			if method == "exec" {
 				receiverUnsafeFix = regexpCyclic
-			} else if !receiverUnsafeFix && stringType == typeStringOrOther && ctx.TypeChecker != nil && !ast.IsSourceFileJS(ctx.SourceFile) {
+			} else if !receiverUnsafeFix && stringType == typeStringOrOther && ruleCtx.TypeChecker != nil && !ast.IsSourceFileJS(ruleCtx.SourceFile) {
 				if checkerKind, _ := types.checkerType(stringNode); checkerKind != typeString {
 					receiverUnsafeFix = true
 				}
@@ -83,17 +84,17 @@ var PreferRegexpTestRule = rule.Rule{
 			buildFix := func() []rule.RuleFix {
 				var fixes []rule.RuleFix
 				if method == "exec" {
-					fixes = []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, call.Property, "test")}
+					fixes = []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, call.Property, "test")}
 				} else {
-					fixes = swapReceiverFixes(ctx, call.Property, stringNode, regexpNode, negate)
+					fixes = swapReceiverFixes(ruleCtx, call.Property, stringNode, regexpNode, negate)
 				}
 				if length != nil {
-					for _, span := range length.removals(ctx) {
+					for _, span := range length.removals(ruleCtx) {
 						fixes = append(fixes, rule.RuleFixRemoveRange(span))
 					}
 				} else if search != nil {
 					if negate {
-						start := utils.TrimNodeTextRange(ctx.SourceFile, search).Pos()
+						start := utils.TrimNodeTextRange(ruleCtx.SourceFile, search).Pos()
 						fixes = append(fixes, rule.RuleFixReplaceRange(core.NewTextRange(start, start), "!"))
 					}
 					fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(parenthesizedEnd(node), search.End())))
@@ -102,19 +103,19 @@ var PreferRegexpTestRule = rule.Rule{
 			}
 			// Edit policy belongs to the rule. The evaluator only supplies a
 			// safe static RegExp value, without exposing its internal objects.
-			ctx.ReportNodeWithDeferredFixesAndSuggestions(report, message(id), func() []rule.RuleFix {
-				if length != nil || receiverUnsafeFix || !canRemoveSearchTail(ctx, node, search) || !autofix.canFix(regexpNode, search != nil) {
+			ruleCtx.ReportNodeWithDeferredFixesAndSuggestions(report, message(id), func() []rule.RuleFix {
+				if length != nil || receiverUnsafeFix || !canRemoveSearchTail(ruleCtx, node, search) || !autofix.canFix(regexpNode, search != nil) {
 					return nil
 				}
 				return buildFix()
 			}, func() []rule.RuleSuggestion {
 				if length != nil {
-					for _, span := range length.removals(ctx) {
-						if utils.HasCommentInSpan(ctx.Comments.All(), span.Pos(), span.End()) {
+					for _, span := range length.removals(ruleCtx) {
+						if utils.HasCommentInSpan(ruleCtx.Comments.All(), span.Pos(), span.End()) {
 							return nil
 						}
 					}
-				} else if !canRemoveSearchTail(ctx, node, search) || (!receiverUnsafeFix && autofix.canFix(regexpNode, search != nil)) {
+				} else if !canRemoveSearchTail(ruleCtx, node, search) || (!receiverUnsafeFix && autofix.canFix(regexpNode, search != nil)) {
 					return nil
 				}
 				return []rule.RuleSuggestion{{Message: message("suggestion"), FixesArr: buildFix()}}

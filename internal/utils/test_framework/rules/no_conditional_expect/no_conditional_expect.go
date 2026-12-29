@@ -114,6 +114,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
+			ruleCtx := ctx
 			testCaseDepth := 0
 			conditionalDepth := 0
 			promiseCatchDepth := 0
@@ -211,10 +212,10 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 					if inTestCase() && conditionalDepth > 0 {
-						ctx.ReportNode(node, buildConditionalExpectMessage())
+						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
 					}
 					if inPromiseCatch() {
-						ctx.ReportNode(node, buildConditionalExpectMessage())
+						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
 					}
 				},
 				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {

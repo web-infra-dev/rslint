@@ -62,7 +62,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			parse := config.Prepare(ctx)
+			ruleCtx := ctx
+			parse := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					expect := parse(node)
@@ -108,8 +109,8 @@ func NewRule(config Config) rule.Rule {
 						Data:        map[string]string{"preferredMatcher": preferred},
 					}
 					if config.Suggestions {
-						ctx.ReportNodeWithDeferredSuggestions(expect.MatcherEntry.Node, message, func() []rule.RuleSuggestion {
-							fixes := config.BuildFixes(ctx, match)
+						ruleCtx.ReportNodeWithDeferredSuggestions(expect.MatcherEntry.Node, message, func() []rule.RuleSuggestion {
+							fixes := config.BuildFixes(ruleCtx, match)
 							if len(fixes) == 0 {
 								return nil
 							}
@@ -119,8 +120,8 @@ func NewRule(config Config) rule.Rule {
 							}}
 						})
 					} else {
-						ctx.ReportNodeWithDeferredFixes(expect.MatcherEntry.Node, message, func() []rule.RuleFix {
-							return config.BuildFixes(ctx, match)
+						ruleCtx.ReportNodeWithDeferredFixes(expect.MatcherEntry.Node, message, func() []rule.RuleFix {
+							return config.BuildFixes(ruleCtx, match)
 						})
 					}
 				},

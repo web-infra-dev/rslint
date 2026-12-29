@@ -36,7 +36,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			hookContexts := []map[string]int{{}}
 			enteredDescribes := map[*ast.Node]bool{}
 
@@ -55,7 +56,7 @@ func NewRule(config Config) rule.Rule {
 					current := hookContexts[len(hookContexts)-1]
 					current[parsed.Name]++
 					if current[parsed.Name] > 1 {
-						ctx.ReportNode(node, duplicateHookMessage(parsed.Name))
+						ruleCtx.ReportNode(node, duplicateHookMessage(parsed.Name))
 					}
 				},
 				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {

@@ -44,7 +44,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if runtime.Parse == nil {
@@ -56,12 +57,12 @@ func NewRule(config Config) rule.Rule {
 					}
 
 					matcherNode := parsed.MatcherEntry.Node
-					ctx.ReportNodeWithDeferredSuggestions(
+					ruleCtx.ReportNodeWithDeferredSuggestions(
 						matcherNode,
 						useToStrictEqualMessage,
 						func() []rule.RuleSuggestion {
 							fixRange, fixText, ok := testFramework.AccessorReplacement(
-								ctx.SourceFile,
+								ruleCtx.SourceFile,
 								matcherNode,
 								strictMatcher,
 							)

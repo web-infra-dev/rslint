@@ -112,10 +112,11 @@ var ConsistentEachForRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		configured := parseOptions(options)
 		if len(configured) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		ruleCtx := ctx
 
-		analysis := rstestUtils.GetRstestCallAnalysis(ctx)
+		analysis := rstestUtils.GetRstestCallAnalysis(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				parsed := analysis.ParseFnCall(node)
@@ -134,7 +135,7 @@ var ConsistentEachForRule = rule.Rule{
 				if actual == preferred {
 					return
 				}
-				ctx.ReportNode(
+				ruleCtx.ReportNode(
 					reportNode(node, parsed, actual),
 					buildConsistentMethodMessage(name, preferred, actual),
 				)

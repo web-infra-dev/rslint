@@ -31,7 +31,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			candidate := config.Candidates(ctx)
+			ruleCtx := ctx
+			candidate := config.Candidates(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					call := node.AsCallExpression()
@@ -49,16 +50,16 @@ func NewRule(config Config) rule.Rule {
 					path := config.Unwrap(call.Arguments.Nodes[0])
 					moduleName := "./module-name"
 					if path != nil && path.Kind == ast.KindStringLiteral {
-						moduleName = utils.TrimmedNodeText(ctx.SourceFile, path)
+						moduleName = utils.TrimmedNodeText(ruleCtx.SourceFile, path)
 					}
 					message := rule.RuleMessage{
 						Id:          "addTypeParameterToModuleMock",
 						Description: "Add a type parameter to the mock factory such as `typeof import(" + moduleName + ")`",
 						Data:        map[string]string{"moduleName": moduleName},
 					}
-					ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+					ruleCtx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 						if path == nil || path.Kind != ast.KindStringLiteral ||
-							!canInsertTypeArgument(ctx, node, call, config.CanFixCallee) {
+							!canInsertTypeArgument(ruleCtx, node, call, config.CanFixCallee) {
 							return nil
 						}
 						// An optional call places its type arguments AFTER `?.`.

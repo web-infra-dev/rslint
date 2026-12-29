@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/unicorn/rules/prefer_regexp_test"
@@ -854,4 +856,23 @@ func TestPreferRegexpTestCyclicTypesAndMixedUnions(t *testing.T) {
 			{MessageId: "string-match", Message: "Prefer `RegExp#test(…)` over `String#match(…)`.", Line: 1, Column: 74, EndLine: 1, EndColumn: 93, Suggestions: []rule_tester.InvalidTestCaseSuggestion{{MessageId: "suggestion", Output: "type StrInter<T> = string & T; function f<T>(pattern: StrInter<T>) { if (pattern.test(text)) {} }"}}},
 		}},
 	})
+}
+
+func TestPreferRegexpTestZeroAllocsWhenSkippedByFileGate(t *testing.T) {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, `export const value = "hello"; export function greet(name: string) { return value + name; }`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sourceFile}.WithFileCache(rule.NewFileCache())
+	if listeners := prefer_regexp_test.PreferRegexpTestRule.Run(ctx, nil); len(listeners) != 0 {
+		t.Fatalf("plain file registered %d listeners, want 0", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if listeners := prefer_regexp_test.PreferRegexpTestRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("plain file registered %d listeners, want 0", len(listeners))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("skipped file PreferRegexpTestRule.Run allocated %.0f times, want 0", allocs)
+	}
 }

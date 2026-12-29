@@ -88,7 +88,8 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
-			opts := resolveOptions(ctx, options)
+			ruleCtx := ctx
+			opts := resolveOptions(ruleCtx, options)
 
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
@@ -99,7 +100,7 @@ func NewRule(config Config) rule.Rule {
 					if slices.Contains(opts.Allow, parsed.Name) {
 						return
 					}
-					ctx.ReportNode(node, buildUnexpectedHookMessage(parsed.Name))
+					ruleCtx.ReportNode(node, buildUnexpectedHookMessage(parsed.Name))
 				},
 			}
 		},

@@ -106,7 +106,7 @@ var NoAsyncMockFactoryRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !sourceMayContainMockFactory(ctx.SourceFile) {
-			return rule.RuleListeners{}
+			return nil
 		}
 		scan := &fileScan{ctx: ctx, shadowed: utils.NewShadowCache(ctx.SourceFile)}
 		return rule.RuleListeners{
@@ -126,7 +126,7 @@ var NoAsyncMockFactoryRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNodeWithDeferredSuggestions(
+				scan.ctx.ReportNodeWithDeferredSuggestions(
 					argument,
 					buildAsyncMockFactoryMessage(member),
 					func() []rule.RuleSuggestion { return scan.suggestions(factory) },

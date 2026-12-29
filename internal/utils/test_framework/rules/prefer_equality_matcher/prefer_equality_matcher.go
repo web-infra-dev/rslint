@@ -175,7 +175,8 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
-			runtime := config.Prepare(ctx)
+			ruleCtx := ctx
+			runtime := config.Prepare(ruleCtx)
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if runtime.Parse == nil || config.BuildFixes == nil {
@@ -209,7 +210,7 @@ func NewRule(config Config) rule.Rule {
 						return
 					}
 
-					ctx.ReportNodeWithDeferredSuggestions(
+					ruleCtx.ReportNodeWithDeferredSuggestions(
 						expectCall.MatcherEntry.Node,
 						buildUseEqualityMatcherMessage(),
 						func() []rule.RuleSuggestion {
@@ -222,15 +223,15 @@ func NewRule(config Config) rule.Rule {
 								Comparison:      comparison,
 								Left:            left,
 								Right:           right,
-								LeftText:        operandText(ctx.SourceFile, left),
-								RightText:       operandText(ctx.SourceFile, right),
+								LeftText:        operandText(ruleCtx.SourceFile, left),
+								RightText:       operandText(ruleCtx.SourceFile, right),
 								MatcherArgument: matcherArgument,
 								ShouldHaveNot:   shouldHaveNot,
 								ModifierText:    modifierText(expectCall.Modifiers, shouldHaveNot),
 							}
 							suggestions := make([]rule.RuleSuggestion, 0, len(equalityMatchers))
 							for _, equalityMatcher := range equalityMatchers {
-								fixes := config.BuildFixes(ctx, match, equalityMatcher)
+								fixes := config.BuildFixes(ruleCtx, match, equalityMatcher)
 								if len(fixes) == 0 {
 									return nil
 								}

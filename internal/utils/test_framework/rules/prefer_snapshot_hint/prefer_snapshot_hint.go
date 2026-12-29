@@ -60,8 +60,9 @@ func NewRule(config Config) rule.Rule {
 			if config.MayRun != nil && !config.MayRun(ctx) {
 				return nil
 			}
+			ruleCtx := ctx
 			always := len(options) > 0 && options[0] == "always"
-			runtime := config.Prepare(ctx)
+			runtime := config.Prepare(ruleCtx)
 			type groupState struct {
 				snapshots []Snapshot
 				depth     int
@@ -73,7 +74,7 @@ func NewRule(config Config) rule.Rule {
 				if always || len(snapshots) > 1 {
 					for _, snapshot := range snapshots {
 						if missingHint(snapshot, config.AllowInterpolatedHints) {
-							ctx.ReportNode(snapshot.Matcher, rule.RuleMessage{
+							ruleCtx.ReportNode(snapshot.Matcher, rule.RuleMessage{
 								Id:          "missingHint",
 								Description: "You should provide a hint for this snapshot",
 							})

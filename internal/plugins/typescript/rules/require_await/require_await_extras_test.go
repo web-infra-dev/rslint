@@ -875,3 +875,22 @@ func TestRequireAwaitRecoveryAST(t *testing.T) {
 		})
 	}
 }
+
+func TestRequireAwaitZeroAllocsWhenSkippedByFileGate(t *testing.T) {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/sync.ts",
+		PathKey:  "/sync.ts",
+	}, `export function sum(a: number, b: number) { return a + b; }`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sourceFile}.WithFileCache(rule.NewFileCache())
+	if listeners := RequireAwaitRule.Run(ctx, nil); len(listeners) != 0 {
+		t.Fatalf("sync-only file registered %d listeners, want 0", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if listeners := RequireAwaitRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("sync-only file registered %d listeners, want 0", len(listeners))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("skipped file RequireAwaitRule.Run allocated %.0f times, want 0", allocs)
+	}
+}

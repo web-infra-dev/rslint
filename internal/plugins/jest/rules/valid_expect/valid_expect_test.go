@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
@@ -5010,4 +5011,23 @@ func TestJestValidExpectBoundedUnionTraversal(t *testing.T) {
 			t.Fatalf("read %d raw union members; want exactly %d (no abort-cleanup re-scan)", rawReads, wantReads)
 		}
 	})
+}
+
+func TestValidExpectZeroAllocsWhenSkippedByFileGate(t *testing.T) {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/module.ts",
+		PathKey:  "/module.ts",
+	}, `export const value = 1; export function add(a: number, b: number) { return a + b; }`, core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: sourceFile}.WithFileCache(rule.NewFileCache())
+	if listeners := valid_expect.ValidExpectRule.Run(ctx, nil); len(listeners) != 0 {
+		t.Fatalf("non-expect file registered %d listeners, want 0", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if listeners := valid_expect.ValidExpectRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("non-expect file registered %d listeners, want 0", len(listeners))
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("skipped file ValidExpectRule.Run allocated %.0f times, want 0", allocs)
+	}
 }

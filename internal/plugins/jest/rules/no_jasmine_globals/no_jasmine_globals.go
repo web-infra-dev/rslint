@@ -170,6 +170,7 @@ var NoJasmineGlobalsRule = rule.Rule{
 		if !rslintutils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, jasmineGlobalNames...) {
 			return nil
 		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
@@ -183,62 +184,62 @@ var NoJasmineGlobalsRule = rule.Rule{
 					name := callee.AsIdentifier().Text
 					switch name {
 					case "spyOn", "spyOnProperty", "fail", "pending":
-						if isBindingResolved(callee, ctx) {
+						if isBindingResolved(callee, ruleCtx) {
 							return
 						}
 						switch name {
 						case "spyOn", "spyOnProperty":
-							ctx.ReportNode(node, buildIllegalGlobalMessage(name))
+							ruleCtx.ReportNode(node, buildIllegalGlobalMessage(name))
 						case "fail":
-							ctx.ReportNode(node, buildIllegalFailMessage())
+							ruleCtx.ReportNode(node, buildIllegalFailMessage())
 						case "pending":
-							ctx.ReportNode(node, buildIllegalPendingMessage())
+							ruleCtx.ReportNode(node, buildIllegalPendingMessage())
 						}
 					}
 					return
 				case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
 					chain, jasmineObj, tail, entryCount, ok := jasmineRootCallChain(callee)
-					if !ok || isBindingResolved(jasmineObj, ctx) {
+					if !ok || isBindingResolved(jasmineObj, ruleCtx) {
 						return
 					}
 
 					switch tail {
 					case "any", "anything", "arrayContaining", "objectContaining", "stringMatching":
 						if entryCount != 2 {
-							ctx.ReportNode(node, buildIllegalJasmineMessage())
+							ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 							return
 						}
-						ctx.ReportNodeWithFixes(
+						ruleCtx.ReportNodeWithFixes(
 							node,
 							buildIllegalMethodMessage(chain, "expect."+tail),
-							rule.RuleFixReplace(ctx.SourceFile, jasmineObj, "expect"),
+							rule.RuleFixReplace(ruleCtx.SourceFile, jasmineObj, "expect"),
 						)
 					case "addMatchers":
 						if entryCount != 2 {
-							ctx.ReportNode(node, buildIllegalJasmineMessage())
+							ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 							return
 						}
-						ctx.ReportNode(node, buildIllegalMethodMessage(chain, "expect.extend"))
+						ruleCtx.ReportNode(node, buildIllegalMethodMessage(chain, "expect.extend"))
 					case "createSpy":
 						if entryCount != 2 {
-							ctx.ReportNode(node, buildIllegalJasmineMessage())
+							ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 							return
 						}
-						ctx.ReportNode(node, buildIllegalMethodMessage(chain, "jest.fn"))
+						ruleCtx.ReportNode(node, buildIllegalMethodMessage(chain, "jest.fn"))
 					default:
-						ctx.ReportNode(node, buildIllegalJasmineMessage())
+						ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 					}
 				}
 			},
 			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				reportJasmineAssignedProperty(node, ctx)
+				reportJasmineAssignedProperty(node, ruleCtx)
 			},
 			ast.KindElementAccessExpression: func(node *ast.Node) {
-				reportJasmineAssignedProperty(node, ctx)
+				reportJasmineAssignedProperty(node, ruleCtx)
 			},
 			ast.KindIdentifier: func(node *ast.Node) {
 				if node.AsIdentifier().Text != "jasmine" || scope.InTypePosition(node) ||
-					ast.IsPartOfTypeQuery(node) || isBindingResolved(node, ctx) {
+					ast.IsPartOfTypeQuery(node) || isBindingResolved(node, ruleCtx) {
 					return
 				}
 
@@ -247,7 +248,7 @@ var NoJasmineGlobalsRule = rule.Rule{
 					return
 				}
 
-				ctx.ReportNode(node, buildIllegalJasmineMessage())
+				ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 			},
 		}
 	},

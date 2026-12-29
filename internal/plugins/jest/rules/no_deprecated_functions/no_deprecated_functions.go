@@ -68,8 +68,9 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		depMap := deprecatedFunctions(utils.JestVersionMajor(utils.GetJestVersion(ctx)))
 		if len(depMap) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
+		ruleCtx := ctx
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -112,10 +113,10 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 					replacementCallee = bracketStyleCalleeReplacement(replacement)
 				}
 
-				ctx.ReportNodeWithFixes(
+				ruleCtx.ReportNodeWithFixes(
 					callee,
 					buildErrorDeprecatedFunctionMessage(chain, replacement),
-					rule.RuleFixReplace(ctx.SourceFile, callee, replacementCallee),
+					rule.RuleFixReplace(ruleCtx.SourceFile, callee, replacementCallee),
 				)
 			},
 		}

@@ -103,6 +103,7 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip || runtime.IsTestCall == nil {
 				return nil
 			}
+			ruleCtx := ctx
 			opts := parseOptions(rawOptions)
 			// The scope is the registration call, so every argument of the call
 			// is inside the test. The counter, rather than a flag, keeps an
@@ -112,7 +113,7 @@ func NewRule(config Config) rule.Rule {
 
 			reportConditional := func(node *ast.Node) {
 				if testCallDepth > 0 {
-					ctx.ReportNode(node, buildConditionalInTestMessage())
+					ruleCtx.ReportNode(node, buildConditionalInTestMessage())
 				}
 			}
 
@@ -120,14 +121,14 @@ func NewRule(config Config) rule.Rule {
 				if testCallDepth > 0 &&
 					!opts.allowOptionalChaining &&
 					isOutermostOptionalChain(node) {
-					reportRange := internalUtils.TrimNodeTextRange(ctx.SourceFile, node)
+					reportRange := internalUtils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 					for parent := node.Parent; parent != nil &&
 						parent.Kind == ast.KindNonNullExpression &&
 						parent.AsNonNullExpression().Expression == node; parent = node.Parent {
 						node = parent
 						reportRange = reportRange.WithEnd(node.End())
 					}
-					ctx.ReportRange(reportRange, buildConditionalInTestMessage())
+					ruleCtx.ReportRange(reportRange, buildConditionalInTestMessage())
 				}
 			}
 

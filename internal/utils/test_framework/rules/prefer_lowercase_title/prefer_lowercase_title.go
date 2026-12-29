@@ -133,7 +133,8 @@ func NewRule(config Config) rule.Rule {
 			if runtime.Skip {
 				return nil
 			}
-			opts := cachedResolveOptions(ctx, options, config)
+			ruleCtx := ctx
+			opts := cachedResolveOptions(ruleCtx, options, config)
 			var numberOfDescribeBlocks int
 
 			return rule.RuleListeners{
@@ -201,13 +202,13 @@ func NewRule(config Config) rule.Rule {
 
 					lowercaseFirstChar := ecmascript.StringToLowerCase(firstChar)
 
-					ctx.ReportNodeWithDeferredFixes(inner, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(inner, rule.RuleMessage{
 						Id:          "unexpectedCase",
 						Description: fmt.Sprintf("`%s`s should begin with lowercase", parsed.Name),
 						Data:        map[string]string{"method": parsed.Name},
 					}, func() []rule.RuleFix {
-						r := internalUtils.TrimNodeTextRange(ctx.SourceFile, inner)
-						raw := ctx.SourceFile.Text()[r.Pos():r.End()]
+						r := internalUtils.TrimNodeTextRange(ruleCtx.SourceFile, inner)
+						raw := ruleCtx.SourceFile.Text()[r.Pos():r.End()]
 						units := internalUtils.ParseJSStringLiteralSource(raw)
 						if inner.Kind == ast.KindNoSubstitutionTemplateLiteral {
 							units = internalUtils.ParseJSTemplateLiteralSource(raw)
