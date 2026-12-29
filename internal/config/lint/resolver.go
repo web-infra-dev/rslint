@@ -6,8 +6,10 @@ package lint
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -214,15 +216,16 @@ type projectTargetConfig struct {
 
 func (resolver *Resolver) resolveProjectTargetConfigs(files []target.File, workers int) []projectTargetConfig {
 	configs := make([]projectTargetConfig, len(files))
-	chunkSize := (len(files) + workers - 1) / workers
+	var next atomic.Int64
+	var firstPanic atomic.Int64
+	firstPanic.Store(math.MaxInt64)
 	work := core.NewWorkGroup(0)
-	for start := 0; start < len(files); start += chunkSize {
-		end := min(start+chunkSize, len(files))
+	for range workers {
 		work.Queue(func() {
-			index := start
+			index := -1
 			completed := false
 			defer func() {
-				if completed {
+				if completed || index < 0 || index >= len(files) {
 					return
 				}
 				// Replay failures on the caller only when it reaches this file,
@@ -232,8 +235,17 @@ func (resolver *Resolver) resolveProjectTargetConfigs(files []target.File, worke
 					value = errors.New("file configuration worker exited without a panic value")
 				}
 				configs[index].panicValue = value
+				for prev := firstPanic.Load(); int64(index) < prev; prev = firstPanic.Load() {
+					if firstPanic.CompareAndSwap(prev, int64(index)) {
+						break
+					}
+				}
 			}()
-			for ; index < end; index++ {
+			for {
+				index = int(next.Add(1) - 1)
+				if index >= len(files) || int64(index) > firstPanic.Load() {
+					break
+				}
 				configs[index].resolved, configs[index].available = resolver.ResolveTarget(files[index])
 			}
 			completed = true

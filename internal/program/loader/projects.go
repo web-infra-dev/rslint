@@ -42,20 +42,34 @@ type ProjectBuildRequest struct {
 	// IncludeProgramRootIdentities freezes physical roots of diagnostic-capable
 	// Programs into the returned metadata without retaining their ASTs.
 	IncludeProgramRootIdentities bool
-	// OneShot opts into ephemeral per-batch source handling and reclaimable
-	// checker pools when the Session will not be reused for later builds.
-	// On purely source-only streamed plans (zero configured projects), without
-	// RequiresCrossFileAST rules completed batches release both ASTs and raw
-	// source text between batches; with RequiresCrossFileAST rules completed
-	// batches release parsed+bound ASTs between batches while sharing a
-	// RootUniverse raw-text snapshot that is released once the final batch
-	// completes. Configured projects use reclaimable checker pools sized to
-	// target/program demand and shrinkable to one anchor checker before plugins.
-	// Leave false (the default) for reusable Sessions so every file count
-	// populates the Session's source-snapshot generation until
-	// InvalidateSourceSnapshots. Mixed plans with configured projects still
-	// share Session source snapshots within the run.
+	// OneShot opts into ephemeral per-batch source handling and post-native
+	// ShrinkToAnchor checker reclamation when the Session will not be reused for
+	// later builds. On purely source-only streamed plans (zero configured
+	// projects), without RequiresCrossFileAST rules completed batches release
+	// both ASTs and raw source text between batches; with RequiresCrossFileAST
+	// rules completed batches release parsed+bound ASTs between batches while
+	// sharing a RootUniverse raw-text snapshot that is released once the final
+	// batch completes. Implies RightSizeCheckerPools. Leave false (the default)
+	// for reusable Sessions so every file count populates the Session's
+	// source-snapshot generation until InvalidateSourceSnapshots. Mixed plans
+	// with configured projects still share Session source snapshots within the
+	// run.
 	OneShot bool
+	// RightSizeCheckerPools creates right-sized checker pools scaled to target
+	// or full-program demand independently of OneShot (for example, so --fix
+	// rounds right-size checkers to active targets while keeping ShrinkToAnchor
+	// gated on OneShot / !planChanges).
+	RightSizeCheckerPools bool
+	// LazyModuleResolution defers per-file direct import resolution in root
+	// Programs until first query when the caller guarantees the Session's
+	// filesystem will not be mutated or invalidated while published root
+	// Programs remain alive (for example read-only CLI/API runs over frozen IO).
+	// RootUniverse batches always enable lazy module resolution automatically.
+	LazyModuleResolution bool
+}
+
+func (r ProjectBuildRequest) usesRightSizedCheckerPools() bool {
+	return r.OneShot || r.RightSizeCheckerPools
 }
 
 // ProjectSet is the stable, deduplicated set of configured project generations
@@ -67,6 +81,7 @@ type ProjectSet struct {
 	configOrders          []configOrders
 	programRootIdentities []string
 	targetBinding         *projectTargetBinding
+	lazyModuleResolution  bool
 	// Missing entries use ordinary owner declarations. Present entries are an
 	// ordered candidate list; an empty list explicitly leaves a target unbound.
 	targetProjects map[target.File][]int
@@ -269,10 +284,10 @@ func buildDeclaredProjectPlan(request ProjectBuildRequest, fsys vfs.FS) projectP
 }
 
 func (s *Session) executeProjectPlan(plan projectPlan, singleThreaded bool) (ProjectSet, error) {
-	return s.executeProjectPlanWithCache(&plan, singleThreaded, false, false)
+	return s.executeProjectPlanWithCache(&plan, singleThreaded, false, false, false)
 }
 
-func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, oneShot bool, recordParsed bool) (ProjectSet, error) {
+func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded bool, rightSizePools bool, allowShrink bool, recordParsed bool) (ProjectSet, error) {
 	if err := s.validate(); err != nil {
 		return ProjectSet{}, err
 	}
@@ -294,14 +309,14 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		s.context.enableConcurrentProgramQueries()
 	}
 	poolFactoryForConfig := func(parsed *tsoptions.ParsedCommandLine) func(*compiler.Program) compiler.CheckerPool {
-		if !oneShot {
+		if !rightSizePools {
 			return nil
 		}
 		rootCount := 0
 		if parsed != nil {
 			rootCount = len(parsed.FileNames())
 		}
-		return lintprogram.NewFullProgramReclaimableCheckerPoolFactory(rootCount)
+		return lintprogram.NewFullProgramRightSizedCheckerPoolFactory(rootCount, allowShrink)
 	}
 	build := func(index int) {
 		spec := plan.specs[index]
@@ -314,7 +329,7 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 			)
 			return
 		}
-		if parsedConfigs != nil || oneShot {
+		if parsedConfigs != nil || rightSizePools {
 			parsed, err := s.context.parsePlanConfig(spec.programCwd, spec.tsconfigPath, plan.configDeps)
 			if err != nil {
 				errs[index] = err
@@ -422,7 +437,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
-		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, request.OneShot, canRecordReusable)
+		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, request.usesRightSizedCheckerPools(), request.OneShot, canRecordReusable)
 		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
 			set.targetBinding = &projectTargetBinding{
 				targets: append([]target.File(nil), request.Targets.Files...),
@@ -435,6 +450,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 	if err != nil {
 		return ProjectSet{}, err
 	}
+	set.lazyModuleResolution = request.LazyModuleResolution
 	// Discovery also has a reusable negative result when no service project
 	// owns a target. The rejected configs are still inputs to that decision.
 	if canRecordReusable && (request.Scope == AllDeclared || (len(plan.specs) == 0 && len(plan.targetProjects) != 0)) {

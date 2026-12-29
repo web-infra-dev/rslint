@@ -1,11 +1,14 @@
 package linter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math/bits"
 	"runtime"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -55,20 +58,53 @@ type programRunOptions struct {
 }
 
 // Keep checker-free lint shards large enough to amortize their goroutine,
-// listener-registry, and shared-consumer overhead. Checker-capable Programs
-// retain their checker-defined shards and do not use this heuristic.
-const minCheckerFreeFilesPerLintWorker = 32
+// listener-registry, and shared-consumer overhead, scaling by BOTH file count
+// and total AST syntax weight so a handful of large JS/TS files are not
+// serialized onto a single core. Checker-capable Programs retain their
+// checker-defined shards and do not use this heuristic.
+const (
+	minCheckerFreeFilesPerLintWorker  = 32
+	minCheckerFreeWeightPerLintWorker = 16_000
+	checkerFreeTextWeightDivisor      = 100
+)
+
+func checkerFreeFileSyntaxWeight(file *ast.SourceFile) int64 {
+	if file == nil {
+		return 1
+	}
+	return int64(max(1, file.NodeCount+len(file.Text())/checkerFreeTextWeightDivisor))
+}
 
 func checkerFreeLintWorkerCount(fileCount int, maxWorkers int) int {
+	return checkerFreeLintWorkerCountByWeight(fileCount, 0, maxWorkers)
+}
+
+func checkerFreeLintWorkerCountByWeight(fileCount int, totalWeight int64, maxWorkers int) int {
 	if fileCount <= 0 || maxWorkers <= 0 {
 		return 0
 	}
-	return max(1, min(maxWorkers, fileCount/minCheckerFreeFilesPerLintWorker))
+	byFiles := fileCount / minCheckerFreeFilesPerLintWorker
+	byWeight := int(totalWeight / minCheckerFreeWeightPerLintWorker)
+	return max(1, min(maxWorkers, fileCount, max(byFiles, byWeight)))
+}
+
+type weightedLintTask struct {
+	fileIndex int
+	origPos   int
+	weight    int64
+}
+
+type checkerFreeStealPool struct {
+	ordered []weightedLintTask
+	next    atomic.Int64
+	perTask [][]rule.RuleDiagnostic
+	collect bool
 }
 
 type lintShard struct {
-	checker *checker.Checker
-	files   []int
+	checker   *checker.Checker
+	files     []int
+	stealPool *checkerFreeStealPool
 }
 
 type programLintResult struct {
@@ -714,26 +750,45 @@ func runLintRulesInProgramWithAutofix(
 	reusedBuf.flush()
 
 	shards := make([]lintShard, 0, len(checkerGroups))
+	var stealPools []*checkerFreeStealPool
 	for chk, tasks := range checkerGroups {
 		// A source generation with no checker capability has no checker-owned
-		// shard topology. Its files are independent, so split the nil-checker
-		// group.
+		// shard topology. Its files are independent, so sort by descending AST
+		// syntax weight and steal dynamically via atomic.Int64 to eliminate
+		// stragglers on skewed repos while preserving deterministic output order.
 		if chk == nil && checkerFreeGeneration && !opts.SingleThreaded && len(tasks) > 1 {
-			workerCount := checkerFreeLintWorkerCount(len(tasks), runtime.GOMAXPROCS(0))
+			ordered := make([]weightedLintTask, len(tasks))
+			var totalWeight int64
+			for origPos, fileIndex := range tasks {
+				w := checkerFreeFileSyntaxWeight(filesToLint[fileIndex].file)
+				ordered[origPos] = weightedLintTask{fileIndex: fileIndex, origPos: origPos, weight: w}
+				totalWeight += w
+			}
+			workerCount := checkerFreeLintWorkerCountByWeight(len(tasks), totalWeight, runtime.GOMAXPROCS(0))
 			if opts.checkerFreeWorkers > 0 {
-				workerCount = opts.reservation.claimShards(min(len(tasks), opts.checkerFreeWorkers))
+				desired := min(workerCount, opts.checkerFreeWorkers)
+				workerCount = opts.reservation.claimShards(min(len(tasks), desired))
 			}
 			if workerCount < 2 {
 				shards = append(shards, lintShard{files: tasks})
 				continue
 			}
-			chunkSize := (len(tasks) + workerCount - 1) / workerCount
-			for worker := range workerCount {
-				start := worker * chunkSize
-				end := min(start+chunkSize, len(tasks))
-				if start < end {
-					shards = append(shards, lintShard{files: tasks[start:end]})
+			slices.SortFunc(ordered, func(a, b weightedLintTask) int {
+				if c := cmp.Compare(b.weight, a.weight); c != 0 {
+					return c
 				}
+				return cmp.Compare(a.origPos, b.origPos)
+			})
+			pool := &checkerFreeStealPool{
+				ordered: ordered,
+				collect: opts.diagnosticCollector != nil,
+			}
+			if pool.collect {
+				pool.perTask = make([][]rule.RuleDiagnostic, len(tasks))
+			}
+			stealPools = append(stealPools, pool)
+			for range workerCount {
+				shards = append(shards, lintShard{stealPool: pool})
 			}
 			continue
 		}
@@ -744,6 +799,32 @@ func runLintRulesInProgramWithAutofix(
 	for _, shard := range shards {
 		wg.Queue(func() {
 			defer opts.reservation.done()
+			registeredListeners := newListenerRegistry()
+			if pool := shard.stealPool; pool != nil {
+				shardConsumer := consumer
+				var shardBuf shardDiagnosticBuffer
+				if pool.collect {
+					shardBuf.collector = opts.diagnosticCollector
+					shardConsumer = shardBuf.consumer(consumer.Demand)
+				}
+				for !wg.panics.aborted.Load() {
+					idx := int(pool.next.Add(1) - 1)
+					if idx >= len(pool.ordered) {
+						break
+					}
+					item := pool.ordered[idx]
+					if pool.collect {
+						start := len(shardBuf.batch)
+						lintFile(item.fileIndex, nil, registeredListeners, shardConsumer)
+						if end := len(shardBuf.batch); end > start {
+							pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
+						}
+					} else {
+						lintFile(item.fileIndex, nil, registeredListeners, shardConsumer)
+					}
+				}
+				return
+			}
 			shardConsumer := consumer
 			var shardBuf shardDiagnosticBuffer
 			if opts.diagnosticCollector != nil {
@@ -751,7 +832,6 @@ func runLintRulesInProgramWithAutofix(
 				shardConsumer = shardBuf.consumer(consumer.Demand)
 				defer shardBuf.flush()
 			}
-			registeredListeners := newListenerRegistry()
 			chk := shard.checker
 			if chk != nil {
 				var done func()
@@ -764,6 +844,23 @@ func runLintRulesInProgramWithAutofix(
 		})
 	}
 	wg.RunAndWait()
+	for _, pool := range stealPools {
+		if !pool.collect {
+			continue
+		}
+		totalDiags := 0
+		for _, diags := range pool.perTask {
+			totalDiags += len(diags)
+		}
+		if totalDiags == 0 {
+			continue
+		}
+		merged := make([]rule.RuleDiagnostic, 0, totalDiags)
+		for _, diags := range pool.perTask {
+			merged = append(merged, diags...)
+		}
+		opts.diagnosticCollector.appendBatch(merged)
+	}
 
 	return result
 }

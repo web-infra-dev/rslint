@@ -499,11 +499,13 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		projectConfigs = map[string]rslintconfig.RslintConfig{configDirectory: rslintConfig}
 	}
 	projectRequest := loader.ProjectBuildRequest{
-		Configs:  projectConfigs,
-		Targets:  targetPlan,
-		Policies: projectPolicies,
-		Scope:    loader.Targeted,
-		OneShot:  !req.Fix,
+		Configs:               projectConfigs,
+		Targets:               targetPlan,
+		Policies:              projectPolicies,
+		Scope:                 loader.Targeted,
+		OneShot:               !req.Fix,
+		RightSizeCheckerPools: true,
+		LazyModuleResolution:  !req.Fix,
 	}
 	// Keep exact request buffers above physical IO projection, including when
 	// callers supply different contents under two spellings of the same file.

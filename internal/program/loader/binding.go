@@ -737,6 +737,16 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
+	return s.appendRootProgramsWithLazy(binding, groups, currentDirectory, singleThreaded, false)
+}
+
+func (s *Session) appendRootProgramsWithLazy(
+	binding *LoadResult,
+	groups [][]target.File,
+	currentDirectory string,
+	singleThreaded bool,
+	lazyModuleResolution bool,
+) error {
 	cacheASTs := s.reuseASTsEnabled()
 	// Keep each case-collision group's resolver isolated so case-folded package
 	// scopes cannot leak between groups partitioned by groupUnboundTargets.
@@ -744,7 +754,7 @@ func (s *Session) appendRootPrograms(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, true, cacheASTs); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, true, cacheASTs, lazyModuleResolution); err != nil {
 			return err
 		}
 	}
@@ -772,6 +782,7 @@ func (s *Session) appendSortedRootGroup(
 	currentDirectory string,
 	singleThreaded bool,
 	cacheSnapshots bool,
+	lazyModuleResolution bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
 		binding,
@@ -783,6 +794,7 @@ func (s *Session) appendSortedRootGroup(
 		singleThreaded,
 		cacheSnapshots,
 		false,
+		lazyModuleResolution,
 	)
 }
 
@@ -796,6 +808,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	singleThreaded bool,
 	cacheSnapshots bool,
 	cacheASTs bool,
+	lazyModuleResolution bool,
 ) error {
 	rootFileNames := make([]string, len(group))
 	for index, target := range group {
@@ -814,19 +827,22 @@ func (s *Session) appendSortedRootGroupWithCache(
 		!gen.hasCaseInsensitiveOverlayManifest(hostfs.VFSCaseSensitivity(gen.fs())) {
 		sharedResolver = sharedResolvers.get(host, options, versionBefore)
 	}
-	// Resolve imports eagerly during batch construction so published Programs
-	// stay frozen after Load() returns. If a tracked Session.FS() write or
-	// InvalidateSourceSnapshots() overlaps construction, evict the shared
-	// resolver immediately so stale or mixed entries never leak into sibling
-	// batches; callers needing an immutable cross-file snapshot use RootUniverse.
+	// Defer direct import resolution whenever the batch is backed by an
+	// immutable RootUniverse snapshot or an explicit read-only caller opt-in;
+	// otherwise resolve eagerly during construction so published Programs stay
+	// pinned even if a reusable Session mutates its filesystem later. If a
+	// tracked Session.FS() write or InvalidateSourceSnapshots() overlaps
+	// construction, evict the shared resolver immediately so stale or mixed
+	// entries never leak into sibling batches.
 	rootProgram, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
-		RootFileNames:   rootFileNames,
-		Host:            host,
-		CompilerOptions: options,
-		SingleThreaded:  singleThreaded,
-		Universe:        universe,
-		SharedResolver:  sharedResolver,
-		KnownRootPaths:  knownRootPaths,
+		RootFileNames:        rootFileNames,
+		Host:                 host,
+		CompilerOptions:      options,
+		SingleThreaded:       singleThreaded,
+		Universe:             universe,
+		SharedResolver:       sharedResolver,
+		KnownRootPaths:       knownRootPaths,
+		LazyModuleResolution: universe != nil || lazyModuleResolution,
 	})
 	if sharedResolver != nil {
 		afterGen := s.refreshSnapshots()
@@ -874,7 +890,7 @@ func (s *Session) LoadCLI(
 			// backend shares source snapshots, not bound compiler AST objects.
 			s.retainCompilerPrograms(binding.compilerPrograms)
 		}
-		if err := s.appendRootPrograms(&binding, groups, currentDirectory, singleThreaded); err != nil {
+		if err := s.appendRootProgramsWithLazy(&binding, groups, currentDirectory, singleThreaded, set.lazyModuleResolution); err != nil {
 			return LoadResult{}, err
 		}
 		if s.reuseASTsEnabled() {

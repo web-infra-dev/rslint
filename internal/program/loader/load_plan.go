@@ -301,6 +301,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								cwd,
 								request.SingleThreaded,
 								cacheBatchSnapshots,
+								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
 							return binding, err
@@ -327,7 +328,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 					}
 					if !compilerRoots && allRootsSupportedByParser(files, hostfs.VFSCaseSensitivity(s.FS())) {
-						err = s.appendRootPrograms(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded)
+						err = s.appendRootProgramsWithLazy(&binding, groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())), cwd, request.SingleThreaded, request.LazyModuleResolution)
 					} else {
 						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
 					}
@@ -363,7 +364,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 		}
 		var plannedCheckers int
 		var poolFactory func(*compiler.Program) compiler.CheckerPool
-		if request.OneShot {
+		if request.usesRightSizedCheckerPools() {
 			demand := len(files)
 			if request.Scope == AllDeclared {
 				// Full-program --type-check / --type-check-only checks the whole
@@ -372,9 +373,9 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				// project roots do not inflate the pool's minimum demand; the
 				// factory counts actual checked files in raw.SourceFiles().
 				demand = max(demand, directRoots)
-				poolFactory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(demand)
+				poolFactory = lintprogram.NewFullProgramRightSizedCheckerPoolFactory(demand, request.OneShot)
 			} else {
-				poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(demand, reclaimableTargetPaths(files))
+				poolFactory = lintprogram.NewRightSizedCheckerPoolFactory(demand, reclaimableTargetPaths(files), request.OneShot)
 			}
 			plannedCheckers = lintprogram.PlannedCheckerCount(
 				request.SingleThreaded,
@@ -743,10 +744,18 @@ func partitionUnboundRootBatches(
 		return sorted[left].Path < sorted[right].Path
 	})
 	batchCount := (len(sorted) + unboundRootBatchSize - 1) / unboundRootBatchSize
+	baseSize := len(sorted) / batchCount
+	remainder := len(sorted) % batchCount
 	batches := make([][]target.File, 0, batchCount)
-	for start := 0; start < len(sorted); start += unboundRootBatchSize {
-		end := min(start+unboundRootBatchSize, len(sorted))
+	start := 0
+	for i := range batchCount {
+		size := baseSize
+		if i < remainder {
+			size++
+		}
+		end := start + size
 		batches = append(batches, sorted[start:end:end])
+		start = end
 	}
 	return batches, sorted
 }
@@ -970,14 +979,13 @@ func (s *Session) referencesLeaveRootsUnchanged(parsed *tsoptions.ParsedCommandL
 }
 
 const (
-	thinRootReferenceThreshold   = 4
 	thinRootMaxDirectRoots       = 32
 	maxPreLoadReferenceRootBoost = 250
 )
 
 // estimatedConfiguredRootCount computes a non-allocating-I/O static lower bound
-// on a thin-root project's source file count for LPT scheduling by summing root
-// files of referenced projects already parsed in slots (capped at
+// on a project's source file count for LPT scheduling by summing root files of
+// referenced projects already parsed in slots (capped at
 // maxPreLoadReferenceRootBoost so shared composite references do not serialize
 // independent subprojects before post-Acquire reconciliation).
 func estimatedConfiguredRootCount(
@@ -988,7 +996,7 @@ func estimatedConfiguredRootCount(
 	cs tspath.CaseSensitivity,
 ) int {
 	directRoots := len(parsed.FileNames())
-	if directRoots > thinRootReferenceThreshold || len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
+	if len(parsed.ProjectReferences()) == 0 || len(slots) == 0 {
 		return directRoots
 	}
 	visited := make([]bool, len(slots))

@@ -1098,8 +1098,8 @@ func TestPlanLoadsCrossFileStreamingReclaimsBatchASTsAndMatchesLoadCLI(t *testin
 		Policies: policies,
 		OneShot:  true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != totalFiles-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + %d), got loads=%d err=%v", totalFiles-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 100 || loads[1].TargetCount != 100 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (100 + 100), got loads=%d err=%v", len(loads), err)
 	}
 
 	var streamedCanon []canonicalDiagnostic
@@ -1693,8 +1693,8 @@ func TestPlanLoadsCrossFileDeletedRootResolvesCoherently(t *testing.T) {
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 3 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 3), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 98 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (98 + 97), got loads=%d err=%v", len(loads), err)
 	}
 
 	namedRules := []rule.ConfiguredRule{{
@@ -1783,8 +1783,8 @@ func TestPlanLoadsCrossFileCreatedShadowFilePreservesImportNamedError(t *testing
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 2 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 2), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 97), got loads=%d err=%v", len(loads), err)
 	}
 
 	namedRules := []rule.ConfiguredRule{{
@@ -2092,8 +2092,8 @@ func TestPlanLoadsCrossFileUnicodeAtomicSaveAfterSiblingAlias(t *testing.T) {
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 1 {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + 1), got loads=%d err=%v", len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 96 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 96), got loads=%d err=%v", len(loads), err)
 	}
 
 	b0, err := loads[0].Load()
@@ -2265,8 +2265,8 @@ func TestPlanLoadsStreamedNonUniverseSharedResolverAndGCReclamation(t *testing.T
 		OneShot:        true,
 		SingleThreaded: true,
 	}, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != totalFiles-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed batches (192 + %d), got loads=%d err=%v", totalFiles-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 100 || loads[1].TargetCount != 100 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed batches (100 + 100), got loads=%d err=%v", len(loads), err)
 	}
 
 	var streamedDiags []canonicalDiagnostic
@@ -3118,9 +3118,10 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctAncestorManifests(t *testing.T) 
 	names := make([]string, 0, unboundRootBatchSize+1)
 	names = append(names, root+"/src/Pkg/a.ts")
 	for i := range unboundRootBatchSize - 1 {
-		// Sort between src/Pkg/a.ts and src/pkg/b.ts so batch 0 owns Pkg/a.ts
-		// and batch 1 owns pkg/b.ts.
-		p := fmt.Sprintf("%s/src/Pkg/filler_%03d.ts", root, i)
+		// Sort between src/Pkg/a.ts and src/pkg/b.ts in a neutral directory so
+		// batch 0 owns Pkg/a.ts and batch 1 owns pkg/b.ts without either batch
+		// containing both case spellings.
+		p := fmt.Sprintf("%s/src/mid/filler_%03d.ts", root, i)
 		virtualFiles[p] = "export {};\n"
 		names = append(names, p)
 	}
@@ -3287,8 +3288,8 @@ func TestPlanLoadsCaseInsensitiveOverlayDistinctImportedPackageDirs(t *testing.T
 					OneShot:        true,
 					SingleThreaded: true,
 				}, root, false)
-				if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != 1 {
-					t.Fatalf("PlanLoads expected 2 streamed batches (192 + 1), got loads=%d err=%v", len(loads), err)
+				if err != nil || len(loads) != 2 || loads[0].TargetCount != 97 || loads[1].TargetCount != 96 {
+					t.Fatalf("PlanLoads expected 2 balanced streamed batches (97 + 96), got loads=%d err=%v", len(loads), err)
 				}
 
 				order := []int{0, 1}
@@ -3600,6 +3601,242 @@ func TestPlanLoadsOverlayManifestCheckCachedPerGeneration(t *testing.T) {
 		resolved := res.Programs[0].GetResolvedModuleFromModuleSpecifier(sf, sf.Imports()[0])
 		if resolved == nil || !resolved.IsResolved() || resolved.ResolvedFileName.AsString() != root+"/src/pkg/lower.js" {
 			t.Fatalf("z.ts resolved = %+v, want %q", resolved, root+"/src/pkg/lower.js")
+		}
+	})
+}
+
+func TestBalancedUnboundBatchingLazyResolutionAndRightSizedFixPools(t *testing.T) {
+	t.Run("partitionUnboundRootBatches distributes remainders evenly", func(t *testing.T) {
+		const dir = "/balanced-batches"
+		cases := []struct {
+			total int
+			want  []int
+		}{
+			{total: 193, want: []int{97, 96}},
+			{total: 384, want: []int{192, 192}},
+			{total: 385, want: []int{129, 128, 128}},
+			{total: 400, want: []int{134, 133, 133}},
+		}
+		for _, tc := range cases {
+			files := make([]target.File, tc.total)
+			policies := make(map[target.File]rslintconfig.ProjectPolicy, tc.total)
+			for i := range tc.total {
+				p := fmt.Sprintf("%s/f_%04d.ts", dir, i)
+				tf := target.File{
+					PathIdentity:    rslintconfig.PathIdentity{Path: p, CanonicalPath: p},
+					ConfigDirectory: dir,
+				}
+				files[i] = tf
+				policies[tf] = rslintconfig.ProjectPolicy{}
+			}
+			batches, sorted := partitionUnboundRootBatches(files, policies, dir, tspath.CaseSensitive)
+			if len(sorted) != tc.total {
+				t.Fatalf("total=%d: len(sorted)=%d", tc.total, len(sorted))
+			}
+			got := make([]int, len(batches))
+			for i, b := range batches {
+				got[i] = len(b)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("total=%d: batch sizes = %v, want %v", tc.total, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("LazyModuleResolution skips eager probes and matches import rules bit-for-bit", func(t *testing.T) {
+		const totalFiles = unboundRootBatchSize + 2
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := make(map[string]string, totalFiles+4)
+		diskFiles["package.json"] = `{"name":"lazy-loader","version":"1.0.0","type":"module"}`
+		diskFiles["node_modules/dep-pkg/package.json"] = `{"name":"dep-pkg","version":"1.0.0","types":"index.d.ts"}`
+		diskFiles["node_modules/dep-pkg/index.d.ts"] = "export declare const dep: number;\n"
+		paths := make([]string, 0, totalFiles)
+		for i := range totalFiles {
+			rel := fmt.Sprintf("src/m_%03d.ts", i)
+			if i == 0 || i == totalFiles-1 {
+				diskFiles[rel] = fmt.Sprintf("import { dep } from 'dep-pkg';\nimport './m_%03d';\nexport const v = dep;\n", i)
+			} else {
+				diskFiles[rel] = "import { dep } from 'dep-pkg';\nexport const v = dep;\n"
+			}
+			paths = append(paths, tspath.ResolvePath(dir, rel))
+		}
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		baseFS := bundled.WrapFS(osvfs.FS())
+		targets := make([]target.File, len(paths))
+		policies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for i, p := range paths {
+			tf := testLintTarget(baseFS, dir, p)
+			targets[i] = tf
+			policies[tf] = rslintconfig.ProjectPolicy{RequiresCrossFileAST: false}
+		}
+		plan := target.Plan{Files: targets}
+		selfImportRules := []rule.ConfiguredRule{{
+			Name:                 import_no_self_import.NoSelfImportRule.Name,
+			Severity:             rule.SeverityError,
+			RequiresCrossFileAST: import_no_self_import.NoSelfImportRule.RequiresCrossFileAST,
+			Run: func(ctx rule.RuleContext) rule.RuleListeners {
+				return import_no_self_import.NoSelfImportRule.Run(ctx, nil)
+			},
+		}}
+
+		// Eager baseline via LoadCLI.
+		eagerBinding, err := NewSession(baseFS).LoadCLI(ProjectSet{}, plan, dir, true)
+		if err != nil {
+			t.Fatalf("LoadCLI eager: %v", err)
+		}
+		wantDiags := canonicalizeDiagnostics(lintProgramsWithRules(t, eagerBinding.Programs, eagerBinding.TargetsByProgram, selfImportRules, true))
+		if len(wantDiags) != 2 {
+			t.Fatalf("want 2 self-import diagnostics, got %+v", wantDiags)
+		}
+
+		// Lazy PlanLoads: Load() must not probe node_modules before any import rule queries resolution.
+		countingFS := &loaderProbeCountingFS{FS: baseFS}
+		lazyLoads, err := NewSession(countingFS).PlanLoads(ProjectBuildRequest{
+			Scope:                ActiveOwners,
+			Targets:              plan,
+			Policies:             policies,
+			OneShot:              true,
+			LazyModuleResolution: true,
+			SingleThreaded:       true,
+		}, dir, false)
+		if err != nil || len(lazyLoads) != 2 {
+			t.Fatalf("PlanLoads(lazy): loads=%d err=%v", len(lazyLoads), err)
+		}
+		var gotDiags []canonicalDiagnostic
+		for idx, load := range lazyLoads {
+			countingFS.reset()
+			res, loadErr := load.Load()
+			if loadErr != nil || len(res.Programs) != 1 {
+				t.Fatalf("lazy batch %d Load: %v", idx, loadErr)
+			}
+			for _, probed := range countingFS.snapshot() {
+				if strings.Contains(probed, "node_modules") || strings.Contains(probed, "dep-pkg") {
+					t.Fatalf("lazy batch %d Load() eagerly probed %q", idx, probed)
+				}
+			}
+			gotDiags = append(gotDiags, canonicalizeDiagnostics(lintProgramsWithRules(t, res.Programs, res.TargetsByProgram, selfImportRules, true))...)
+		}
+		slices.SortFunc(gotDiags, func(a, b canonicalDiagnostic) int {
+			if c := cmp.Compare(a.FilePath, b.FilePath); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Pos, b.Pos)
+		})
+		if !slices.Equal(gotDiags, wantDiags) {
+			t.Fatalf("lazy PlanLoads import/no-self-import diagnostics diverged:\ngot:  %+v\nwant: %+v", gotDiags, wantDiags)
+		}
+	})
+
+	t.Run("entry-point project with more than 4 direct roots still gets reference-root estimation", func(t *testing.T) {
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := make(map[string]string, 80)
+		var appFiles, libFiles strings.Builder
+		for i := range 8 {
+			if i > 0 {
+				appFiles.WriteByte(',')
+			}
+			name := fmt.Sprintf("entry_%02d.ts", i)
+			fmt.Fprintf(&appFiles, "%q", name)
+			diskFiles["app/"+name] = fmt.Sprintf("export const e%d = %d;\n", i, i)
+		}
+		for i := range 64 {
+			if i > 0 {
+				libFiles.WriteByte(',')
+			}
+			name := fmt.Sprintf("lib_%02d.ts", i)
+			fmt.Fprintf(&libFiles, "%q", name)
+			diskFiles["lib/"+name] = fmt.Sprintf("export const l%d = %d;\n", i, i)
+		}
+		diskFiles["app/tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true},"files":[%s],"references":[{"path":"../lib"}]}`, appFiles.String())
+		diskFiles["lib/tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"composite":true,"strict":true,"noLib":true},"files":[%s]}`, libFiles.String())
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		cfg := rslintconfig.RslintConfig{{LanguageOptions: &rslintconfig.LanguageOptions{
+			ParserOptions: &rslintconfig.ParserOptions{Project: rslintconfig.ProjectPaths{
+				"app/tsconfig.json",
+				"lib/tsconfig.json",
+			}},
+		}}}
+		loads, err := NewSession(fsys).PlanLoads(ProjectBuildRequest{
+			Configs:         map[string]rslintconfig.RslintConfig{dir: cfg},
+			Scope:           AllDeclared,
+			SkipLintBinding: true,
+			OneShot:         true,
+		}, dir, false)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads: loads=%d err=%v", len(loads), err)
+		}
+		if loads[0].RootFileCount != 8+64 {
+			t.Fatalf("app RootFileCount = %d, want 72 (8 direct + 64 referenced)", loads[0].RootFileCount)
+		}
+	})
+
+	t.Run("RightSizeCheckerPools without OneShot right-sizes targets while gating ShrinkToAnchor", func(t *testing.T) {
+		previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+		t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+
+		dir := tspath.NormalizePath(t.TempDir())
+		diskFiles := make(map[string]string, 66)
+		var fileList strings.Builder
+		paths := make([]string, 0, 64)
+		for i := range 64 {
+			if i > 0 {
+				fileList.WriteByte(',')
+			}
+			name := fmt.Sprintf("m_%02d.ts", i)
+			fmt.Fprintf(&fileList, "%q", name)
+			diskFiles[name] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+			paths = append(paths, tspath.ResolvePath(dir, name))
+		}
+		diskFiles["tsconfig.json"] = fmt.Sprintf(`{"compilerOptions":{"strict":true,"noLib":true},"files":[%s]}`, fileList.String())
+		writeProgramTestFiles(t, dir, diskFiles)
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		decl := &rslintconfig.ProjectDeclaration{BaseDirectory: dir, Patterns: rslintconfig.ProjectPaths{"tsconfig.json"}}
+
+		// 1-target build with RightSizeCheckerPools: true, OneShot: false -> 1 checker.
+		oneTarget := testLintTarget(fsys, dir, paths[0])
+		oneSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: []target.File{oneTarget}},
+			Policies:              map[target.File]rslintconfig.ProjectPolicy{oneTarget: {ExplicitProject: decl}},
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || oneSet.Len() != 1 {
+			t.Fatalf("BuildProjects(1 target): len=%d err=%v", oneSet.Len(), err)
+		}
+		if got := oneSet.Programs()[0].ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("1-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want 1", got)
+		}
+
+		// 64-target build with RightSizeCheckerPools: true, OneShot: false -> 4 checkers and ShrinkCheckersAfterNative is a no-op.
+		allTargets := make([]target.File, len(paths))
+		allPolicies := make(map[target.File]rslintconfig.ProjectPolicy, len(paths))
+		for i, p := range paths {
+			tf := testLintTarget(fsys, dir, p)
+			allTargets[i] = tf
+			allPolicies[tf] = rslintconfig.ProjectPolicy{ExplicitProject: decl}
+		}
+		allSet, err := NewSession(fsys).BuildProjects(ProjectBuildRequest{
+			Scope:                 Targeted,
+			Targets:               target.Plan{Files: allTargets},
+			Policies:              allPolicies,
+			OneShot:               false,
+			RightSizeCheckerPools: true,
+		})
+		if err != nil || allSet.Len() != 1 {
+			t.Fatalf("BuildProjects(64 targets): len=%d err=%v", allSet.Len(), err)
+		}
+		prog := allSet.Programs()[0]
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("64-target RightSizeCheckerPools ConfiguredCheckerCount = %d, want 4", got)
+		}
+		prog.ShrinkCheckersAfterNative(prog.GetSourceFile(paths[0]))
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("post-shrink non-OneShot ConfiguredCheckerCount = %d, want 4", got)
 		}
 	})
 }

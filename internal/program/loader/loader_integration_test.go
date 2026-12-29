@@ -5568,10 +5568,10 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 	if err != nil || len(loads) != 3 {
 		t.Fatalf("pure source-only loads=%d (want 3), err=%v", len(loads), err)
 	}
-	if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 16 {
+	if loads[0].TargetCount != 134 || loads[1].TargetCount != 133 || loads[2].TargetCount != 133 {
 		t.Fatalf("unexpected batch sizes: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
 	}
-	if loads[0].RootFileCount != unboundRootBatchSize || loads[1].RootFileCount != unboundRootBatchSize || loads[2].RootFileCount != 16 {
+	if loads[0].RootFileCount != 134 || loads[1].RootFileCount != 133 || loads[2].RootFileCount != 133 {
 		t.Fatalf("unexpected batch RootFileCount: %d, %d, %d", loads[0].RootFileCount, loads[1].RootFileCount, loads[2].RootFileCount)
 	}
 	var streamedTargets []string
@@ -5632,7 +5632,7 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 	if err != nil || len(crossFileLoads) != 3 {
 		t.Fatalf("cross-file unbound streaming loads=%d (want 3), err=%v", len(crossFileLoads), err)
 	}
-	if crossFileLoads[0].TargetCount != unboundRootBatchSize || crossFileLoads[1].TargetCount != unboundRootBatchSize || crossFileLoads[2].TargetCount != 16 {
+	if crossFileLoads[0].TargetCount != 134 || crossFileLoads[1].TargetCount != 133 || crossFileLoads[2].TargetCount != 133 {
 		t.Fatalf("unexpected cross-file batch sizes: %d, %d, %d", crossFileLoads[0].TargetCount, crossFileLoads[1].TargetCount, crossFileLoads[2].TargetCount)
 	}
 	crossBatch0, err := crossFileLoads[0].Load()
@@ -5723,10 +5723,10 @@ func TestProgramLoadsStreamUnboundRootsWithSharedUniverse(t *testing.T) {
 		Policies: mixedPolicies,
 	}, dir, false)
 	if err != nil || len(mixedCrossFile) != 5 ||
-		mixedCrossFile[2].TargetCount != unboundRootBatchSize ||
-		mixedCrossFile[3].TargetCount != unboundRootBatchSize ||
-		mixedCrossFile[4].TargetCount != 16 {
-		t.Fatalf("mixed cross-file loads=%d (want 5 with 3 streamed unbound batches), err=%v", len(mixedCrossFile), err)
+		mixedCrossFile[2].TargetCount != 134 ||
+		mixedCrossFile[3].TargetCount != 133 ||
+		mixedCrossFile[4].TargetCount != 133 {
+		t.Fatalf("mixed cross-file loads=%d (want 5 with 3 balanced streamed unbound batches), err=%v", len(mixedCrossFile), err)
 	}
 }
 
@@ -5944,21 +5944,21 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			if err != nil || len(loads) != 3 {
 				t.Fatalf("loads=%d (want 3), err=%v", len(loads), err)
 			}
-			if loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != unboundRootBatchSize || loads[2].TargetCount != 1 {
+			if loads[0].TargetCount != 129 || loads[1].TargetCount != 128 || loads[2].TargetCount != 128 {
 				t.Fatalf("unexpected batch target counts: %d, %d, %d", loads[0].TargetCount, loads[1].TargetCount, loads[2].TargetCount)
 			}
 
 			completedASTs, completedTextBuffers := func() ([]weak.Pointer[ast.SourceFile], []weak.Pointer[byte]) {
-				astRefs := make([]weak.Pointer[ast.SourceFile], 0, unboundRootBatchSize*2)
-				textRefs := make([]weak.Pointer[byte], 0, unboundRootBatchSize*2)
+				astRefs := make([]weak.Pointer[ast.SourceFile], 0, loads[0].TargetCount+loads[1].TargetCount)
+				textRefs := make([]weak.Pointer[byte], 0, loads[0].TargetCount+loads[1].TargetCount)
 				for batchIdx := range 2 {
 					binding, loadErr := loads[batchIdx].Load()
 					if loadErr != nil || len(binding.Programs) != 1 {
 						t.Fatalf("batch %d load: %+v, err=%v", batchIdx, binding, loadErr)
 					}
 					sfs := binding.Programs[0].SourceFiles()
-					if len(sfs) != unboundRootBatchSize {
-						t.Fatalf("batch %d SourceFiles=%d, want %d", batchIdx, len(sfs), unboundRootBatchSize)
+					if len(sfs) != loads[batchIdx].TargetCount {
+						t.Fatalf("batch %d SourceFiles=%d, want %d", batchIdx, len(sfs), loads[batchIdx].TargetCount)
 					}
 					for _, sf := range sfs {
 						text := sf.Text()
@@ -6000,7 +6000,7 @@ func TestPureSourceOnlyStreamedBatchesReclaimSourceTextPerBatch(t *testing.T) {
 			}
 
 			finalBinding, err := loads[2].Load()
-			if err != nil || len(finalBinding.Programs) != 1 || len(finalBinding.Programs[0].SourceFiles()) != 1 {
+			if err != nil || len(finalBinding.Programs) != 1 || len(finalBinding.Programs[0].SourceFiles()) != loads[2].TargetCount {
 				t.Fatalf("final batch load: %+v, err=%v", finalBinding, err)
 			}
 			runtime.KeepAlive(session)
@@ -6799,8 +6799,8 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Scope:    ActiveOwners,
 	}
 	loads, err := pureSession.PlanLoads(pureReq, dir, false)
-	if err != nil || len(loads) != 2 || loads[0].TargetCount != unboundRootBatchSize || loads[1].TargetCount != len(filePaths)-unboundRootBatchSize {
-		t.Fatalf("PlanLoads expected 2 streamed unbound batches (192 + %d), got loads=%d err=%v", len(filePaths)-unboundRootBatchSize, len(loads), err)
+	if err != nil || len(loads) != 2 || loads[0].TargetCount != 98 || loads[1].TargetCount != 97 {
+		t.Fatalf("PlanLoads expected 2 balanced streamed unbound batches (98 + 97), got loads=%d (%d, %d) err=%v", len(loads), loads[0].TargetCount, loads[1].TargetCount, err)
 	}
 	batch0Binding, err := loads[0].Load()
 	if err != nil {
@@ -6854,8 +6854,8 @@ func TestCrossFileImportNamedOnlyOnImporterReachesExporterBeyondBatchBoundary(t 
 		Policies: mixedPolicies,
 		Scope:    ActiveOwners,
 	}, dir, false)
-	if err != nil || len(mixedLoads) != 4 || mixedLoads[2].TargetCount != unboundRootBatchSize || mixedLoads[3].TargetCount != len(filePaths)-unboundRootBatchSize {
-		t.Fatalf("mixedLoads=%d (want 4 with streamed unbound batches 192 + %d), err=%v", len(mixedLoads), len(filePaths)-unboundRootBatchSize, err)
+	if err != nil || len(mixedLoads) != 4 || mixedLoads[2].TargetCount != 98 || mixedLoads[3].TargetCount != 97 {
+		t.Fatalf("mixedLoads=%d (want 4 with balanced streamed unbound batches 98 + 97), err=%v", len(mixedLoads), err)
 	}
 	unboundBatch0Binding, err := mixedLoads[2].Load()
 	if err != nil {

@@ -3993,7 +3993,7 @@ func TestSingleFileAPINonFixUsesOneShotSingleCheckerPool(t *testing.T) {
 		}
 	})
 
-	t.Run("fix request keeps reusable non-one-shot pool", func(t *testing.T) {
+	t.Run("fix request right-sizes single-file pool without enabling ShrinkToAnchor", func(t *testing.T) {
 		var observed []*lintprogram.Program
 		h := &Handler{
 			onGenerationPrograms: func(programs []*lintprogram.Program) {
@@ -4014,8 +4014,11 @@ func TestSingleFileAPINonFixUsesOneShotSingleCheckerPool(t *testing.T) {
 			t.Fatal("expected at least 1 program for Fix=true")
 		}
 		for i, prog := range observed {
-			if prog.HasReclaimableCheckerPool() {
-				t.Fatalf("program[%d] unexpectedly used one-shot reclaimable pool when Fix=true", i)
+			if !prog.HasReclaimableCheckerPool() {
+				t.Fatalf("program[%d] expected right-sized checker pool when Fix=true", i)
+			}
+			if got := prog.ConfiguredCheckerCount(); got != 1 {
+				t.Fatalf("program[%d] Fix=true single-file ConfiguredCheckerCount = %d, want 1", i, got)
 			}
 		}
 	})

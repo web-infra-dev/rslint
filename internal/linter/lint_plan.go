@@ -1,11 +1,14 @@
 package linter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -172,24 +175,22 @@ func PrepareLintPlanContext(ctx context.Context, opts PrepareLintPlanOptions) (*
 		return plan, nil
 	}
 
+	type indexedSyntaxGroup struct {
+		refIndex int
+		group    syntacticDiagnosticGroup
+	}
 	workerCtx, cancelWorkers := context.WithCancel(ctx)
 	defer cancelWorkers()
-	chunkSize := (len(refs) + workerCount - 1) / workerCount
-	groupsByChunk := make([][]syntacticDiagnosticGroup, workerCount)
+	groupsByWorker := make([][]indexedSyntaxGroup, workerCount)
 	var (
+		nextRef    atomic.Int64
 		panicOnce  sync.Once
 		panicked   bool
 		panicValue any
 	)
 	work := core.NewWorkGroup(0)
 	for worker := range workerCount {
-		start := worker * chunkSize
-		end := min(start+chunkSize, len(refs))
-		if start >= end {
-			continue
-		}
-		chunkIndex := worker
-		chunk := refs[start:end]
+		workerIndex := worker
 		work.Queue(func() {
 			completed := false
 			defer func() {
@@ -206,17 +207,25 @@ func PrepareLintPlanContext(ctx context.Context, opts PrepareLintPlanOptions) (*
 					cancelWorkers()
 				})
 			}()
-			var groups []syntacticDiagnosticGroup
-			for _, ref := range chunk {
+			var groups []indexedSyntaxGroup
+			for workerCtx.Err() == nil {
+				refIndex := int(nextRef.Add(1) - 1)
+				if refIndex >= len(refs) {
+					break
+				}
+				ref := refs[refIndex]
 				diagnostics := resolve(workerCtx, ref)
 				if len(diagnostics) > 0 {
-					groups = append(groups, syntacticDiagnosticGroup{
-						programIndex: ref.programIndex,
-						diagnostics:  diagnostics,
+					groups = append(groups, indexedSyntaxGroup{
+						refIndex: refIndex,
+						group: syntacticDiagnosticGroup{
+							programIndex: ref.programIndex,
+							diagnostics:  diagnostics,
+						},
 					})
 				}
 			}
-			groupsByChunk[chunkIndex] = groups
+			groupsByWorker[workerIndex] = groups
 			completed = true
 		})
 	}
@@ -228,13 +237,20 @@ func PrepareLintPlanContext(ctx context.Context, opts PrepareLintPlanOptions) (*
 		return nil, err
 	}
 	groupCount := 0
-	for _, groups := range groupsByChunk {
+	for _, groups := range groupsByWorker {
 		groupCount += len(groups)
 	}
 	if groupCount > 0 {
-		plan.syntacticDiagnosticGroups = make([]syntacticDiagnosticGroup, 0, groupCount)
-		for _, groups := range groupsByChunk {
-			plan.syntacticDiagnosticGroups = append(plan.syntacticDiagnosticGroups, groups...)
+		ordered := make([]indexedSyntaxGroup, 0, groupCount)
+		for _, groups := range groupsByWorker {
+			ordered = append(ordered, groups...)
+		}
+		slices.SortFunc(ordered, func(a, b indexedSyntaxGroup) int {
+			return cmp.Compare(a.refIndex, b.refIndex)
+		})
+		plan.syntacticDiagnosticGroups = make([]syntacticDiagnosticGroup, groupCount)
+		for i, item := range ordered {
+			plan.syntacticDiagnosticGroups[i] = item.group
 		}
 	}
 	return plan, nil

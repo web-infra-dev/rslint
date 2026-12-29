@@ -312,6 +312,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 // The executor corrects this hint after discovering the actual associations.
 func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
 	capable, plain := 0, 0
+	var plainWeight int64
 	for _, file := range plan.files {
 		if file.rules == nil || len(file.rules.native) == 0 {
 			continue
@@ -320,10 +321,11 @@ func estimateProgramLintShards(plan *programLintPlan, maxWorkers int) int {
 			capable++
 		} else {
 			plain++
+			plainWeight += checkerFreeFileSyntaxWeight(file.file)
 		}
 	}
 	if capable == 0 {
-		return max(1, checkerFreeLintWorkerCount(plain, maxWorkers))
+		return max(1, checkerFreeLintWorkerCountByWeight(plain, plainWeight, maxWorkers))
 	}
 	shards := min(capable, programCheckerHint(plan.program))
 	if plain > 0 {
@@ -353,12 +355,12 @@ const (
 	// 16 checkers) without multiplying concurrent AST/checker heaps or GC churn.
 	maxAdmittedPrograms = 4
 
-	// maxConcurrentProgramBuilds bounds simultaneous pending Acquire() calls on
-	// thin-root units (GenerationLoad.ThinRoot) so post-Acquire weight
-	// reconciliation observes real transitive module graphs before later thin-root
-	// units are admitted, without throttling normal root-enumerated subprojects.
-	maxConcurrentProgramBuilds = 3
-	maxBackfillSkips           = 4
+	// thinRootBuildHeadroomUnit estimates the unmeasured transitive graph
+	// expansion headroom (in file-equivalent memory units) required per
+	// concurrent thin-root build before post-Acquire reconciliation observes
+	// real loaded source graphs.
+	thinRootBuildHeadroomUnit = 750
+	maxBackfillSkips          = 4
 
 	// maxDetachedPluginUnits bounds how many post-native downgraded units
 	// (syntax-only AST frames or single-anchor typed-plugin tails) may stay queued
@@ -629,13 +631,38 @@ func (a *programAdmission) runWithThinRoots(
 	panics.rethrow()
 }
 
+func maxConcurrentThinRootBuilds(memBudget int, maxPrograms int) int {
+	if maxPrograms <= 1 {
+		return 1
+	}
+	if memBudget <= 0 {
+		return maxPrograms
+	}
+	return max(1, min(maxPrograms, memBudget/thinRootBuildHeadroomUnit))
+}
+
 func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
-	needsBuildSlot := a.maxBuilding > 0 && thinRoot
-	return a.activeUnits == 0 || (a.shards < a.limit &&
-		a.programs < a.maxPrograms &&
-		(!needsBuildSlot || a.building < a.maxBuilding) &&
-		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		(a.memBudget <= 0 || a.memUsedLocked()+weight <= a.memBudget))
+	if a.activeUnits == 0 {
+		return true
+	}
+	if a.shards >= a.limit ||
+		a.programs >= a.maxPrograms ||
+		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
+		return false
+	}
+	memAfter := a.memUsedLocked() + weight
+	if a.memBudget > 0 && memAfter > a.memBudget {
+		return false
+	}
+	if a.maxBuilding > 0 && thinRoot {
+		if a.building >= a.maxBuilding {
+			return false
+		}
+		if a.building > 0 && a.memBudget > 0 && a.memBudget-memAfter < thinRootBuildHeadroomUnit {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {

@@ -595,6 +595,7 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 				bInputs := make([]EslintPluginFileInput, end-start)
 				bSlots := make([]int, end-start)
 				minOrig := items[start].slot
+				maxSize := items[start].size
 				for k := start; k < end; k++ {
 					bInputs[k-start] = items[k].input
 					bSlots[k-start] = items[k].slot
@@ -603,17 +604,21 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 					}
 					items[k] = scheduledPluginFile{}
 				}
-				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: bInputs, slots: bSlots, minSlot: minOrig})
+				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: bInputs, slots: bSlots, minSlot: minOrig, maxFileSize: maxSize})
 				start = end
 			}
 		} else {
 			for start := 0; start < len(group); start += pluginWindowFiles {
 				end := min(start+pluginWindowFiles, len(group))
 				bSlots := make([]int, end-start)
+				maxSize := 0
 				for pos := start; pos < end; pos++ {
 					bSlots[pos-start] = fileStart + pos
+					if sz := pluginInputSortBytes(group[pos]); sz > maxSize {
+						maxSize = sz
+					}
 				}
-				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: group[start:end], slots: bSlots, minSlot: fileStart + start})
+				batches = append(batches, scheduledPluginBatch{key: key, ruleContextID: ruleContextID, files: group[start:end], slots: bSlots, minSlot: fileStart + start, maxFileSize: maxSize})
 			}
 		}
 		groupMetas = append(groupMetas, groupMeta{
@@ -627,8 +632,23 @@ func (resources *pluginDispatchResources) dispatchWithSourceRelease(
 	clear(files)
 	batchErrs := make([]error, len(batches))
 
+	// Dispatch heaviest batches first globally across config groups so a giant
+	// file in a later rule group does not straggle at the tail; groupMetas and
+	// fileDiags slots reconstruct exact original group+file order after Wait.
+	dispatchOrder := make([]int, len(batches))
+	for i := range dispatchOrder {
+		dispatchOrder[i] = i
+	}
+	if parallelDispatch && len(dispatchOrder) > 1 {
+		slices.SortStableFunc(dispatchOrder, func(a, b int) int {
+			return cmp.Compare(batches[b].maxFileSize, batches[a].maxFileSize)
+		})
+	}
+
 	var g errgroup.Group
-	for i, scheduled := range batches {
+	for _, batchIdx := range dispatchOrder {
+		i := batchIdx
+		scheduled := batches[i]
 		batch := scheduled.files
 		select {
 		case resources.slots <- struct{}{}:
@@ -870,6 +890,7 @@ type scheduledPluginBatch struct {
 	files         []EslintPluginFileInput
 	slots         []int
 	minSlot       int
+	maxFileSize   int
 }
 
 // dispatchOneBatch sends one batch's reverse request and rebuilds its

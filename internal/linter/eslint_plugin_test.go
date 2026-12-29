@@ -3074,3 +3074,149 @@ func TestPluginTypeSessionLinkedContextCachingAndCancellation(t *testing.T) {
 		t.Fatalf("closed query error = %v, want ErrPluginTypeSessionClosed", err)
 	}
 }
+
+func TestDispatchEslintPlugin_GlobalCrossGroupLPTPreservesOutputOrder(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+
+	smallText := "const x = 1;\n"
+	giantText := strings.Repeat("export const giant = 1;\n", 10000) // ~240 KiB
+	var inputs []EslintPluginFileInput
+	for i := range 2 {
+		p := fmt.Sprintf("/repo/group0_%02d.ts", i)
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       p,
+			ConfigKey:  "/repo",
+			Text:       &smallText,
+			SourceFile: pluginSyntax(p, smallText),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/group0", nil, rule.SeverityError)},
+		})
+	}
+	for i := range 2 {
+		p := fmt.Sprintf("/repo/group1_%02d.ts", i)
+		inputs = append(inputs, EslintPluginFileInput{
+			Path:       p,
+			ConfigKey:  "/repo",
+			Text:       &smallText,
+			SourceFile: pluginSyntax(p, smallText),
+			Rules:      []rule.ConfiguredRule{pluginRule("plugin/group1", nil, rule.SeverityError)},
+		})
+	}
+	giantPath := "/repo/group2_giant.ts"
+	inputs = append(inputs, EslintPluginFileInput{
+		Path:       giantPath,
+		ConfigKey:  "/repo",
+		Text:       &giantText,
+		SourceFile: pluginSyntax(giantPath, giantText),
+		Rules:      []rule.ConfiguredRule{pluginRule("plugin/group2", nil, rule.SeverityError)},
+	})
+
+	// With slots=2 and 3 groups (group0 small, group1 small, group2 giant),
+	// global cross-group LPT dispatches group2_giant before waiting for slots
+	// to free up, so group2_giant must always be in the first wave of 2 batches.
+	var mu sync.Mutex
+	var firstWave []string
+	waveReady := make(chan struct{})
+	dispatch := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+		var waitWave bool
+		mu.Lock()
+		if len(firstWave) < 2 && len(req.Files) > 0 {
+			firstWave = append(firstWave, req.Files[0].Path)
+			waitWave = true
+			if len(firstWave) == 2 {
+				close(waveReady)
+			}
+		}
+		mu.Unlock()
+		if waitWave {
+			<-waveReady
+		}
+		var ruleName string
+		for name := range req.Rules {
+			ruleName = name
+			break
+		}
+		results := make([]EslintPluginFileResult, len(req.Files))
+		for i, f := range req.Files {
+			results[i] = EslintPluginFileResult{
+				FilePath: f.Path,
+				Diagnostics: []EslintPluginDiagnostic{{
+					RuleName: ruleName,
+					Message:  f.Path,
+					StartPos: 0,
+					EndPos:   5,
+				}},
+			}
+		}
+		return &EslintPluginLintResult{Results: results}, nil
+	})
+
+	var gotPaths []string
+	resources := &pluginDispatchResources{
+		slots:    make(chan struct{}, 2),
+		builders: make(chan *pluginProjectionBuffers, 2),
+	}
+	_, err := resources.dispatch(
+		t.Context(),
+		dispatch,
+		inputs,
+		false,
+		SuggestionsModeOff,
+		nil,
+		true,
+		func(d rule.RuleDiagnostic) { gotPaths = append(gotPaths, d.FilePath) },
+		nil,
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	if !slices.Contains(firstWave, giantPath) {
+		t.Fatalf("first wave dispatched %v, want giant group2 file %q in first wave", firstWave, giantPath)
+	}
+	wantPaths := []string{
+		"/repo/group0_00.ts",
+		"/repo/group0_01.ts",
+		"/repo/group1_00.ts",
+		"/repo/group1_01.ts",
+		giantPath,
+	}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("diagnostic output order = %v, want %v", gotPaths, wantPaths)
+	}
+}
+
+func TestDetachPluginInputMemoizesSharedRuleOptions(t *testing.T) {
+	sfA := pluginSyntax("/repo/a.ts", "export const a = 1;\n")
+	sfB := pluginSyntax("/repo/b.ts", "export const b = 2;\n")
+	origOpts := []any{map[string]any{"nested": []any{"x", "y"}}}
+	rs := prepareRuleSet([]rule.ConfiguredRule{pluginRule("p/r", origOpts, rule.SeverityError)}, true)
+	plan := &LintPlan{programs: []programLintPlan{{files: []lintFilePlan{
+		{file: sfA, rules: rs},
+		{file: sfB, rules: rs},
+	}}}}
+	gen := Generation{
+		Native: NativeGeneration{Cwd: "/repo", SingleThreaded: true},
+		Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
+		Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{ConfigKey: "/repo"} }},
+	}
+	task, err := materializePluginTask(t.Context(), plan, gen, SourceSnapshot{}, ObservationPolicy{}, true, false, make(pluginSourceReadSlots, 1))
+	if err != nil {
+		t.Fatalf("materializePluginTask: %v", err)
+	}
+	defer task.closeTypes()
+	if len(task.inputs) != 2 || len(task.inputs[0].Rules) != 1 || len(task.inputs[1].Rules) != 1 {
+		t.Fatalf("unexpected detached inputs: %+v", task.inputs)
+	}
+	// Both files sharing the preparedRuleSet should share the single memoized detached slice.
+	if &task.inputs[0].Rules[0] != &task.inputs[1].Rules[0] {
+		t.Fatal("expected files sharing preparedRuleSet to reuse one memoized detached rule slice")
+	}
+	// Mutating original options must not affect the detached cloned options.
+	origOpts[0].(map[string]any)["nested"] = "mutated"
+	gotNested := task.inputs[0].Rules[0].Options[0].(map[string]any)["nested"]
+	if _, ok := gotNested.([]any); !ok {
+		t.Fatalf("detached rule options shared mutable state with original options: %#v", gotNested)
+	}
+}
