@@ -53,7 +53,6 @@ internal/plugins/typescript/rules/prefer_return_this_type/prefer_return_this_typ
 internal/plugins/typescript/rules/prefer_string_starts_ends_with/prefer_string_starts_ends_with.go
 internal/plugins/typescript/rules/prefer_ts_expect_error/prefer_ts_expect_error.go
 internal/plugins/typescript/rules/promise_function_async/promise_function_async.go
-internal/plugins/typescript/rules/strict_boolean_expressions/strict_boolean_expressions.go
 internal/plugins/typescript/rules/use_unknown_in_catch_callback_variable/use_unknown_in_catch_callback_variable.go
 internal/plugins/unicorn/rules/empty_brace_spaces/empty_brace_spaces.go
 internal/plugins/unicorn/rules/no_instanceof_builtins/no_instanceof_builtins.go
