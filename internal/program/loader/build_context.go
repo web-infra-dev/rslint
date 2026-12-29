@@ -58,7 +58,6 @@ type sourceGeneration struct {
 	input               vfs.FS
 	baseSources         *hostfs.ParseCache
 	sources             *hostfs.ParseCache
-	ownsBaseSources     bool
 	read                func(string) (string, bool)
 	probe               *overlayProbe
 	epoch               uint64
@@ -243,7 +242,6 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hos
 	}
 	if parent == nil {
 		g.baseSources = hostfs.NewParseCache()
-		g.ownsBaseSources = true
 	} else {
 		g.root = c.request.root
 		g.baseSources = parent.baseSources

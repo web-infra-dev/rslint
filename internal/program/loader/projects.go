@@ -91,7 +91,8 @@ type ProjectSet struct {
 	targetBinding         *projectTargetBinding
 	// Missing entries use ordinary owner declarations. Present entries are an
 	// ordered candidate list; an empty list explicitly leaves a target unbound.
-	targetProjects map[target.File][]int
+	targetProjects       map[target.File][]int
+	lazyModuleResolution bool
 }
 
 // Programs returns the configured rslint Programs in stable project-plan order.
@@ -489,6 +490,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 			return ProjectSet{}, err
 		}
 	}
+	set.lazyModuleResolution = request.LazyModuleResolution
 	return set, nil
 }
 

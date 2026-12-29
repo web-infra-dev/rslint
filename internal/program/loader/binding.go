@@ -770,28 +770,17 @@ func (c *batchResolverCache) release() {
 	c.mu.Unlock()
 }
 
-type batchSnapshotMode uint8
-
-const (
-	batchSnapshotsNone batchSnapshotMode = iota
-	batchSnapshotsReadOnly
-	batchSnapshotsPopulate
-)
-
 func (s *Session) rootBatchCompilerHost(
 	cwd string,
-	snapshotMode batchSnapshotMode,
+	cacheBatchSnapshots bool,
 	cacheASTs bool,
 ) (*sourceGeneration, compiler.CompilerHost, batchResolverVersion, bool) {
 	g := s.refreshSnapshots()
 	host := s.context.compilerHostForGeneration(g, cwd)
-	switch {
-	case cacheASTs:
+	if cacheASTs {
 		host = hostfs.WithCompilerCaches(host, s.context.parseCache, g.sources)
-	case snapshotMode == batchSnapshotsPopulate:
+	} else if cacheBatchSnapshots {
 		host = hostfs.WithSourceSnapshots(host, g.sources)
-	case snapshotMode == batchSnapshotsReadOnly:
-		host = hostfs.WithReadOnlySourceSnapshots(host, g.sources)
 	}
 	return g, host, g.resolverVersion(), g.tracksWrites()
 }
@@ -802,7 +791,7 @@ func (s *Session) appendRootPrograms(
 	currentDirectory string,
 	singleThreaded bool,
 ) error {
-	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, batchSnapshotsPopulate, false)
+	return s.appendRootProgramsWithOptions(binding, groups, currentDirectory, singleThreaded, true, false)
 }
 
 func (s *Session) appendRootProgramsWithOptions(
@@ -810,7 +799,7 @@ func (s *Session) appendRootProgramsWithOptions(
 	groups [][]target.File,
 	currentDirectory string,
 	singleThreaded bool,
-	snapshotMode batchSnapshotMode,
+	cacheBatchSnapshots bool,
 	lazyModuleResolution bool,
 ) error {
 	cacheASTs := s.reuseASTsEnabled()
@@ -820,7 +809,7 @@ func (s *Session) appendRootProgramsWithOptions(
 		sort.Slice(group, func(left, right int) bool {
 			return group[left].Path < group[right].Path
 		})
-		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, snapshotMode, cacheASTs, lazyModuleResolution); err != nil {
+		if err := s.appendSortedRootGroupWithCache(binding, group, nil, nil, nil, currentDirectory, singleThreaded, cacheBatchSnapshots, cacheASTs, lazyModuleResolution); err != nil {
 			return err
 		}
 	}
@@ -828,13 +817,11 @@ func (s *Session) appendRootProgramsWithOptions(
 }
 
 // appendSortedRootGroup constructs one source-only root Program from an already
-// sorted, case-collision-free slice of targets. Reusable Sessions and non-OneShot
-// plans use batchSnapshotsPopulate so configured projects and root loads share
-// one immutable source-text snapshot per file without retaining bound ASTs. On
-// OneShot purely source-only streamed plans, batchSnapshotsNone reads directly
-// from the filesystem; on OneShot mixed plans with configured projects,
-// batchSnapshotsReadOnly reuses any snapshot already loaded by a configured
-// project without pinning disjoint unbound files in g.sources for the full run.
+// sorted, case-collision-free slice of targets. When cacheBatchSnapshots is
+// true (reusable Sessions or mixed plans with configured projects), raw source
+// bytes are shared through g.sources without retaining bound ASTs; on OneShot
+// purely source-only streamed plans, cacheBatchSnapshots is false so completed
+// batches release raw source text along with their ASTs.
 func (s *Session) appendSortedRootGroup(
 	binding *LoadResult,
 	group []target.File,
@@ -843,7 +830,7 @@ func (s *Session) appendSortedRootGroup(
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	snapshotMode batchSnapshotMode,
+	cacheBatchSnapshots bool,
 	lazyModuleResolution bool,
 ) error {
 	return s.appendSortedRootGroupWithCache(
@@ -854,7 +841,7 @@ func (s *Session) appendSortedRootGroup(
 		knownRootPaths,
 		currentDirectory,
 		singleThreaded,
-		snapshotMode,
+		cacheBatchSnapshots,
 		false,
 		lazyModuleResolution,
 	)
@@ -868,7 +855,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	knownRootPaths map[tspath.PathKey]string,
 	currentDirectory string,
 	singleThreaded bool,
-	snapshotMode batchSnapshotMode,
+	cacheBatchSnapshots bool,
 	cacheASTs bool,
 	lazyModuleResolution bool,
 ) error {
@@ -882,7 +869,7 @@ func (s *Session) appendSortedRootGroupWithCache(
 	var versionBefore batchResolverVersion
 	var tracksWrites bool
 	if universe == nil || cacheASTs {
-		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, snapshotMode, cacheASTs)
+		gen, host, versionBefore, tracksWrites = s.rootBatchCompilerHost(currentDirectory, cacheBatchSnapshots, cacheASTs)
 	}
 	var sharedResolver *lintprogram.SharedResolver
 	if universe == nil && sharedResolvers != nil && tracksWrites && !versionBefore.writeInFlight() &&
@@ -952,7 +939,7 @@ func (s *Session) LoadCLI(
 			// backend shares source snapshots, not bound compiler AST objects.
 			s.retainCompilerPrograms(binding.compilerPrograms)
 		}
-		if err := s.appendRootPrograms(&binding, groups, currentDirectory, singleThreaded); err != nil {
+		if err := s.appendRootProgramsWithOptions(&binding, groups, currentDirectory, singleThreaded, true, set.lazyModuleResolution); err != nil {
 			return LoadResult{}, err
 		}
 		if s.reuseASTsEnabled() {

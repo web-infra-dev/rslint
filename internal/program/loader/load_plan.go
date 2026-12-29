@@ -211,36 +211,11 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			s.ReleaseBuildCache()
 		}
 	}
-	unboundSnapshotMode := batchSnapshotsPopulate
-	if request.OneShot {
-		if projectCount > 0 {
-			unboundSnapshotMode = batchSnapshotsReadOnly
-		} else {
-			unboundSnapshotMode = batchSnapshotsNone
-		}
-	}
+	cacheBatchSnapshots := !request.OneShot || projectCount > 0
 	var specIndexByConfigPath map[tspath.PathKey]int
 	var memCache lintprogram.MemoryLimitCache
 	if !request.SingleThreaded && projectCount > 1 {
 		memCache.SetConcurrentPrograms(projectCount)
-	}
-	var snapshotTracker *oneShotSnapshotTracker
-	if request.OneShot && projectCount > 0 {
-		if planGen := s.refreshSnapshots(); planGen != nil && planGen.sources != nil {
-			specIndexByConfigPath = make(map[tspath.PathKey]int, len(plan.specs))
-			for idx, candidate := range plan.specs {
-				specIndexByConfigPath[hostfs.PathKey(candidate.tsconfigPath, "", cs)] = idx
-			}
-			snapshotTracker = newOneShotSnapshotTracker(
-				planGen.sources,
-				planGen.ownsBaseSources,
-				order,
-				filesByProject,
-				execution.slots,
-				specIndexByConfigPath,
-				cs,
-			)
-		}
 	}
 	for _, owner := range order {
 		files := filesByProject[owner]
@@ -285,7 +260,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 										} else {
 											sharedResolvers.release()
 										}
-										snapshotTracker.releaseProject(-1)
 									}
 									releaseWhenComplete()
 								}
@@ -301,11 +275,8 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								universeOnce.Do(func() {
 									g := s.refreshSnapshots()
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
-									switch unboundSnapshotMode {
-									case batchSnapshotsPopulate:
+									if cacheBatchSnapshots {
 										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
-									case batchSnapshotsReadOnly:
-										universeHost = hostfs.WithReadOnlySourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
 									built, universeErr = lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
@@ -333,7 +304,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
-								unboundSnapshotMode,
+								cacheBatchSnapshots,
 								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
@@ -352,7 +323,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				Load: func() (LoadResult, error) {
 					defer func() {
 						if !released.Swap(true) {
-							snapshotTracker.releaseProject(-1)
 							releaseWhenComplete()
 						}
 					}()
@@ -367,7 +337,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())),
 							cwd,
 							request.SingleThreaded,
-							unboundSnapshotMode,
+							cacheBatchSnapshots,
 							request.LazyModuleResolution,
 						)
 					} else {
@@ -426,7 +396,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				&memCache,
 			)
 		}
-		ownerID := owner
 		var released atomic.Bool
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
@@ -437,7 +406,6 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			Load: func() (LoadResult, error) {
 				defer func() {
 					if !released.Swap(true) {
-						snapshotTracker.releaseProject(ownerID)
 						releaseWhenComplete()
 					}
 				}()
@@ -1168,160 +1136,4 @@ func estimatedConfiguredRootCount(
 	}
 	walk(parsed)
 	return directRoots + min(maxPreLoadReferenceRootBoost, refRoots)
-}
-
-// oneShotSnapshotTracker bounds raw source-text snapshot lifetimes across
-// OneShot multi-project PlanLoads by evicting entries from g.sources as soon as
-// their owning project(s) and any projects referencing them have finished
-// loading, while preserving 100% snapshot coherence for files shared across
-// multiple planned projects or referenced via tsconfig project references.
-type oneShotSnapshotTracker struct {
-	sources           *hostfs.ParseCache
-	includeBase       bool
-	mu                sync.Mutex
-	rootRefCount      map[string]int
-	ownerRoots        map[int][]string
-	projectDependents map[int]int
-	projectRefs       map[int][]int
-	loaded            map[int]bool
-	deferredEvict     map[int][]string
-}
-
-func newOneShotSnapshotTracker(
-	sources *hostfs.ParseCache,
-	includeBase bool,
-	order []int,
-	filesByProject map[int][]target.File,
-	slots []targetedProjectSlot,
-	specIndexByConfigPath map[tspath.PathKey]int,
-	cs tspath.CaseSensitivity,
-) *oneShotSnapshotTracker {
-	tracker := &oneShotSnapshotTracker{
-		sources:           sources,
-		includeBase:       includeBase,
-		rootRefCount:      make(map[string]int),
-		ownerRoots:        make(map[int][]string, len(order)),
-		projectDependents: make(map[int]int),
-		projectRefs:       make(map[int][]int),
-		loaded:            make(map[int]bool, len(order)),
-		deferredEvict:     make(map[int][]string),
-	}
-	inOrder := make(map[int]struct{}, len(order))
-	for _, owner := range order {
-		if owner >= 0 {
-			inOrder[owner] = struct{}{}
-		}
-	}
-	for _, owner := range order {
-		seen := make(map[string]struct{})
-		var roots []string
-		addPath := func(raw string) {
-			if raw == "" {
-				return
-			}
-			rooted, ok := tspath.TryRootedFilePathFromAbsolute(raw)
-			if !ok {
-				return
-			}
-			key := rooted.AsString()
-			if _, dup := seen[key]; dup {
-				return
-			}
-			seen[key] = struct{}{}
-			roots = append(roots, key)
-			tracker.rootRefCount[key]++
-		}
-		for _, file := range filesByProject[owner] {
-			addPath(file.Path)
-		}
-		if owner >= 0 && owner < len(slots) && slots[owner].config != nil {
-			parsed := slots[owner].config
-			for _, name := range parsed.FileNames() {
-				key := name.AsString()
-				if key == "" {
-					continue
-				}
-				if _, dup := seen[key]; dup {
-					continue
-				}
-				seen[key] = struct{}{}
-				roots = append(roots, key)
-				tracker.rootRefCount[key]++
-			}
-			if len(parsed.ProjectReferences()) > 0 {
-				visited := make([]bool, len(slots))
-				visited[owner] = true
-				var walk func(*tsoptions.ParsedCommandLine)
-				walk = func(current *tsoptions.ParsedCommandLine) {
-					for _, refPath := range current.ResolvedProjectReferencePaths() {
-						refIdx, ok := specIndexByConfigPath[cs.PathKey(refPath.AsPath())]
-						if !ok || refIdx < 0 || refIdx >= len(slots) || visited[refIdx] {
-							continue
-						}
-						visited[refIdx] = true
-						if _, planned := inOrder[refIdx]; planned {
-							tracker.projectRefs[owner] = append(tracker.projectRefs[owner], refIdx)
-							tracker.projectDependents[refIdx]++
-						}
-						if refCfg := slots[refIdx].config; refCfg != nil && slots[refIdx].parseErr == nil && len(refCfg.ProjectReferences()) > 0 {
-							walk(refCfg)
-						}
-					}
-				}
-				walk(parsed)
-			}
-		}
-		tracker.ownerRoots[owner] = roots
-	}
-	return tracker
-}
-
-func (t *oneShotSnapshotTracker) releaseProject(owner int) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	roots := t.ownerRoots[owner]
-	delete(t.ownerRoots, owner)
-	t.loaded[owner] = true
-
-	var candidates []string
-	// Evict only declared root entries owned by finished projects; undeclared
-	// transitive imports (for example shared workspace helpers or external
-	// .d.ts files) stay pinned in g.sources until the plan completes so other
-	// projects importing them observe the same immutable snapshot.
-	for _, p := range roots {
-		if n := t.rootRefCount[p]; n <= 1 {
-			delete(t.rootRefCount, p)
-			candidates = append(candidates, p)
-		} else {
-			t.rootRefCount[p] = n - 1
-		}
-	}
-
-	var immediateEvict []string
-	if t.projectDependents[owner] > 0 {
-		if len(candidates) > 0 {
-			t.deferredEvict[owner] = candidates
-		}
-	} else {
-		immediateEvict = candidates
-	}
-	for _, refOwner := range t.projectRefs[owner] {
-		if t.projectDependents[refOwner] > 0 {
-			t.projectDependents[refOwner]--
-			if t.projectDependents[refOwner] == 0 && t.loaded[refOwner] {
-				if deferred := t.deferredEvict[refOwner]; len(deferred) > 0 {
-					immediateEvict = append(immediateEvict, deferred...)
-					delete(t.deferredEvict, refOwner)
-				}
-			}
-		}
-	}
-	delete(t.projectRefs, owner)
-	t.mu.Unlock()
-
-	if len(immediateEvict) > 0 {
-		t.sources.EvictSourceSnapshots(immediateEvict, t.includeBase)
-	}
 }

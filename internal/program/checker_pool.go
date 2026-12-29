@@ -427,9 +427,10 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 }
 
 type checkerSlot struct {
-	checker *checker.Checker
-	mu      sync.Mutex
-	unlock  func()
+	checker        *checker.Checker
+	retiredGlobals []*ast.Diagnostic
+	mu             sync.Mutex
+	unlock         func()
 }
 
 type checkerPoolView struct {
@@ -565,10 +566,10 @@ func (p *reclaimableCheckerPool) EnableNativeShardReclamation() {
 }
 
 // ReclaimShardChecker drops the checker associated with file when native shard
-// reclamation is enabled, allowing GC to reclaim completed shard checker heaps
-// immediately while slower shards or sibling Programs still run. Any later
-// GetChecker borrow on the same slot transparently materializes a fresh checker
-// under slot.mu.
+// reclamation is enabled, retiring its global diagnostics so completed shard
+// checker heaps become immediately GC-eligible while slower shards or sibling
+// Programs still run. Any later GetChecker borrow on the same slot
+// transparently materializes a fresh checker under slot.mu.
 func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 	if !p.allowShrink || !p.reclaimOnShardDone.Load() {
 		return
@@ -587,7 +588,14 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
-			slot.checker = nil
+			if slot.checker != nil {
+				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
+					slot.retiredGlobals = compiler.SortAndDeduplicateDiagnostics(
+						append(slot.retiredGlobals, globals...),
+					)
+				}
+				slot.checker = nil
+			}
 			slot.mu.Unlock()
 			return
 		}
@@ -610,11 +618,18 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 			}
 			continue
 		}
-		perChecker := make([][]*ast.Diagnostic, len(v.slots)+1)
-		perChecker[0] = v.retiredGlobals
-		for i, slot := range v.slots {
+		perChecker := make([][]*ast.Diagnostic, 0, len(v.slots)*2+1)
+		if len(v.retiredGlobals) > 0 {
+			perChecker = append(perChecker, v.retiredGlobals)
+		}
+		for _, slot := range v.slots {
+			if len(slot.retiredGlobals) > 0 {
+				perChecker = append(perChecker, slot.retiredGlobals)
+			}
 			if slot.checker != nil {
-				perChecker[i+1] = slot.checker.GetGlobalDiagnostics()
+				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
+					perChecker = append(perChecker, globals)
+				}
 			}
 		}
 		for i := len(v.slots) - 1; i >= 0; i-- {
@@ -736,8 +751,13 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	}
 	retired := slices.Clone(v.retiredGlobals)
 	for i, slot := range v.slots {
-		if i != anchorIdx && slot.checker != nil {
-			retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
+		if i != anchorIdx {
+			if len(slot.retiredGlobals) > 0 {
+				retired = append(retired, slot.retiredGlobals...)
+			}
+			if slot.checker != nil {
+				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
+			}
 		}
 	}
 	if len(retired) > 0 {
