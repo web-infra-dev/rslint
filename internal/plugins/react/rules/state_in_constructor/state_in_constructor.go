@@ -16,8 +16,13 @@ var StateInConstructorRule = rule.Rule{
 	Name:   "react/state-in-constructor",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") {
+			return nil
+		}
+		ruleCtx := ctx
 		never := len(options) > 0 && options[0] == "never"
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
 		inComponent := func(node *ast.Node) bool {
 			component := reactutil.EnclosingClass(node)
 			if component == nil {
@@ -40,7 +45,7 @@ var StateInConstructorRule = rule.Rule{
 						staticName, _ = utils.GetStaticPropertyName(name)
 					}
 					if staticName == "state" && inComponent(node) {
-						ctx.ReportNode(node, rule.RuleMessage{
+						ruleCtx.ReportNode(node, rule.RuleMessage{
 							Id:          "stateInitConstructor",
 							Description: "State initialization should be in a constructor",
 						})
@@ -66,7 +71,7 @@ var StateInConstructorRule = rule.Rule{
 				}
 				constructor := ast.GetThisContainer(object, false, false)
 				if ast.IsConstructorDeclaration(constructor) && !ast.HasStaticModifier(constructor) && inComponent(constructor) {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "stateInitClassProp",
 						Description: "State initialization should be in a class property",
 					})

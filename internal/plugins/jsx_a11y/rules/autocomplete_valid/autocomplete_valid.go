@@ -210,8 +210,12 @@ var AutocompleteValidRule = rule.Rule{
 	Name:   "jsx-a11y/autocomplete-valid",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		inputTypes := getParsedOptions(ctx, rawOptions).inputTypes
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		inputTypes := getParsedOptions(ruleCtx, rawOptions).inputTypes
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			elType := elemSettings.ElementType(node)
@@ -261,7 +265,7 @@ var AutocompleteValidRule = rule.Rule{
 			if isValidAutocomplete(autocompleteValue) {
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "autocompleteValid",
 				Description: failMessage,
 			})

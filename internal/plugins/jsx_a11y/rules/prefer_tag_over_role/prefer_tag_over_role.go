@@ -169,7 +169,11 @@ var PreferTagOverRoleRule = rule.Rule{
 	Name:   "jsx-a11y/prefer-tag-over-role",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 			roleAttr := jsxa11yutil.FindAttributeByName(attrs, "role")
@@ -195,7 +199,7 @@ var PreferTagOverRoleRule = rule.Rule{
 					return
 				}
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "preferTagOverRole",
 				Description: errorMessage(entry.formatted, role),
 			})

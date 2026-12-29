@@ -69,11 +69,24 @@ func message(id string) rule.RuleMessage {
 	return rule.RuleMessage{Id: id, Description: desc}
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var JsxNoBindRule = rule.Rule{
 	Name:   "react/jsx-no-bind",
 	Schema: rule.NewSchema(schemaJSON),
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 
 		// blockVariableNameSets tracks, per enclosing Block (keyed by node
 		// position), the names of const-bound variables and local function
@@ -144,7 +157,7 @@ var JsxNoBindRule = rule.Rule{
 			}
 			for _, violationType := range violationOrder {
 				if sets[violationType][name] {
-					ctx.ReportNode(attrNode, message(violationType))
+					ruleCtx.ReportNode(attrNode, message(violationType))
 					return true
 				}
 			}
@@ -240,7 +253,7 @@ var JsxNoBindRule = rule.Rule{
 					return
 				}
 				if violation := getNodeViolationType(expr); violation != "" {
-					ctx.ReportNode(node, message(violation))
+					ruleCtx.ReportNode(node, message(violation))
 				}
 			},
 		}

@@ -27,11 +27,22 @@ type ruleOptions struct {
 	ignoreAttributes bool
 }
 
+var defaultRuleOptions = ruleOptions{
+	validStrategies:  []string{strategyTernary, strategyCoerce},
+	ignoreAttributes: false,
+}
+
 func defaultOptions() ruleOptions {
-	return ruleOptions{
-		validStrategies:  []string{strategyTernary, strategyCoerce},
-		ignoreAttributes: false,
+	return defaultRuleOptions
+}
+
+func getOptions(ctx rule.RuleContext, options []any) ruleOptions {
+	if len(options) == 0 {
+		return defaultRuleOptions
 	}
+	return rule.CachedByOptions(ctx, options, func() ruleOptions {
+		return parseOptions(options)
+	})
 }
 
 func parseOptions(options []any) ruleOptions {
@@ -78,14 +89,18 @@ var JsxNoLeakedRenderRule = rule.Rule{
 	Name:   "react/jsx-no-leaked-render",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 		var fixStrategy string
 		if len(opts.validStrategies) > 0 {
 			fixStrategy = opts.validStrategies[0]
 		}
 		coerceAllowed := hasStrategy(opts.validStrategies, strategyCoerce)
 		ternaryAllowed := hasStrategy(opts.validStrategies, strategyTernary)
-		isReact18Plus := !reactutil.ReactVersionLessThan(ctx.Settings, 18, 0, 0)
+		isReact18Plus := !reactutil.ReactVersionLessThan(ruleCtx.Settings, 18, 0, 0)
 
 		return rule.RuleListeners{
 			ast.KindJsxExpression: func(node *ast.Node) {
@@ -104,7 +119,7 @@ var JsxNoLeakedRenderRule = rule.Rule{
 				if ast.IsBinaryExpression(inner) {
 					bin := inner.AsBinaryExpression()
 					if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindAmpersandAmpersandToken {
-						handleLogicalAnd(ctx, node, inner, bin, opts, coerceAllowed, isReact18Plus, fixStrategy)
+						handleLogicalAnd(ruleCtx, node, inner, bin, opts, coerceAllowed, isReact18Plus, fixStrategy)
 						return
 					}
 				}
@@ -112,7 +127,7 @@ var JsxNoLeakedRenderRule = rule.Rule{
 				// Conditional: matches upstream
 				// `JSXExpressionContainer > ConditionalExpression`.
 				if ast.IsConditionalExpression(inner) {
-					handleConditional(ctx, node, inner, opts, ternaryAllowed, fixStrategy)
+					handleConditional(ruleCtx, node, inner, opts, ternaryAllowed, fixStrategy)
 					return
 				}
 			},

@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
@@ -131,25 +132,34 @@ var NoAdjacentInlineElementsRule = rule.Rule{
 	Name:   "react/no-adjacent-inline-elements",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		scopes := scopeAnalysis.For(ctx)
-		return rule.RuleListeners{
-			ast.KindJsxElement: func(node *ast.Node) {
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 2)
+		if hasJSX {
+			listeners[ast.KindJsxElement] = func(node *ast.Node) {
 				jsx := node.AsJsxElement()
 				if jsx.Children == nil {
 					return
 				}
-				validate(ctx, node, jsx.Children.Nodes)
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+				validate(ruleCtx, node, jsx.Children.Nodes)
+			}
+		}
+		if hasCreateElement {
+			pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
+			scopes := scopeAnalysis.For(ruleCtx)
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				callee := ast.SkipParentheses(call.Expression)
-				if ctx.TypeChecker == nil && callee != nil && callee.Kind == ast.KindIdentifier {
+				if ruleCtx.TypeChecker == nil && callee != nil && callee.Kind == ast.KindIdentifier {
 					// The syntax-only import fallback cannot distinguish a bare
 					// createElement binding from a same-named local shadow.
 					return
 				}
-				if !reactutil.IsCreateElementCallWithChecker(call.Expression, pragma, ctx.TypeChecker, scopes) {
+				if !reactutil.IsCreateElementCallWithChecker(call.Expression, pragma, ruleCtx.TypeChecker, scopes) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) < 3 {
@@ -163,8 +173,9 @@ var NoAdjacentInlineElementsRule = rule.Rule{
 				if array.Elements == nil {
 					return
 				}
-				validate(ctx, node, array.Elements.Nodes)
-			},
+				validate(ruleCtx, node, array.Elements.Nodes)
+			}
 		}
+		return listeners
 	},
 }

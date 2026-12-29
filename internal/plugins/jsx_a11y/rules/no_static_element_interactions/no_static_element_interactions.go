@@ -100,7 +100,11 @@ var NoStaticElementInteractionsRule = rule.Rule{
 	Name:   "jsx-a11y/no-static-element-interactions",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := getOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 		handlerSet := &jsxa11yutil.DefaultStaticInteractionHandlerSet
 		if opts.HandlersProvided {
 			handlerSet = &opts.HandlerSet
@@ -108,7 +112,7 @@ var NoStaticElementInteractionsRule = rule.Rule{
 		if handlerSet.Len() == 0 {
 			return rule.RuleListeners{}
 		}
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -163,7 +167,7 @@ var NoStaticElementInteractionsRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noStaticElementInteractions",
 				Description: errorMessage,
 			})

@@ -218,6 +218,9 @@ var JsxHandlerNamesRule = rule.Rule{
 	Name:   "react/jsx-handler-names",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
 		opts := getOptions(ctx, options)
 		if opts.eventHandlerRegex == nil && opts.propEventHandlerRegex == nil {
 			return nil

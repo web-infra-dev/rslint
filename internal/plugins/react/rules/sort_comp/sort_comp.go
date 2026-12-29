@@ -547,28 +547,38 @@ var SortCompRule = rule.Rule{
 			// malformed pattern. Degrade to a no-op instead of panicking so one
 			// invalid config does not crash linting or emit false-positive
 			// ordering reports for members whose group failed to compile.
-			return rule.RuleListeners{}
+			return nil
 		}
+		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		hasES6 := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
+		hasES5 := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		if !hasES6 && !hasES5 {
+			return nil
+		}
+		ruleCtx := ctx
 		order := compiled.order
 		// Keep ctx.Settings outside CachedByOptions because options cache keys
 		// solely on rule options, not settings.
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
 		errors := map[int]*storedError{}
-		checkClass := func(node *ast.Node) {
-			if reactutil.ExtendsReactComponent(node, pragma) || reactutil.IsExplicitReactComponent(node) {
-				checkComponent(ctx, node, order, errors)
+		listeners := make(rule.RuleListeners, 4)
+		if hasES6 {
+			checkClass := func(node *ast.Node) {
+				if reactutil.ExtendsReactComponent(node, pragma) || reactutil.IsExplicitReactComponent(node) {
+					checkComponent(ruleCtx, node, order, errors)
+				}
+			}
+			listeners[ast.KindClassDeclaration] = checkClass
+			listeners[ast.KindClassExpression] = checkClass
+		}
+		if hasES5 {
+			listeners[ast.KindObjectLiteralExpression] = func(node *ast.Node) {
+				if isES5ComponentObject(node, pragma, createClass) {
+					checkComponent(ruleCtx, node, order, errors)
+				}
 			}
 		}
-		return rule.RuleListeners{
-			ast.KindClassDeclaration: checkClass,
-			ast.KindClassExpression:  checkClass,
-			ast.KindObjectLiteralExpression: func(node *ast.Node) {
-				if isES5ComponentObject(node, pragma, createClass) {
-					checkComponent(ctx, node, order, errors)
-				}
-			},
-			rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) { reportErrors(ctx, errors) },
-		}
+		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(node *ast.Node) { reportErrors(ruleCtx, errors) }
+		return listeners
 	},
 }

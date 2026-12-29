@@ -176,7 +176,11 @@ var RoleHasRequiredAriaPropsRule = rule.Rule{
 	Name:   "jsx-a11y/role-has-required-aria-props",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Step 1: name === 'role' (case-insensitive — mirrors
@@ -319,7 +323,7 @@ var RoleHasRequiredAriaPropsRule = rule.Rule{
 					if hasAll {
 						continue
 					}
-					ctx.ReportNode(attr, rule.RuleMessage{
+					ruleCtx.ReportNode(attr, rule.RuleMessage{
 						Id:          "role-has-required-aria-props",
 						Description: errorMessage(role, required),
 					})

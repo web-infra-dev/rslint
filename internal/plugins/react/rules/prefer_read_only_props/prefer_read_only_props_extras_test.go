@@ -88,6 +88,11 @@ func TestPreferReadOnlyPropsExtras(t *testing.T) {
 		{Code: `type Props = { name: string }; class Hello extends React.Component { public readonly props: Props; render() { return <div/>; } }`, Tsx: true},
 		{Code: `type Props = { '__proto__': string }; function Hello(props: Props) { return <div/>; }`, Tsx: true},
 		{Code: `interface A { readonly name: string } interface B extends A { name: string } class Hello extends React.Component<B> { render() { return <div/>; } }`, Tsx: true},
+		// Non-TypeReference variable annotations must not panic when React is imported.
+		{Code: `import React from "react"; const inc: (n: number) => number = n => n + 1;`, Tsx: true},
+		{Code: `import React from "react"; const handler: ((x: string) => void) | null = x => {};`, Tsx: true},
+		{Code: `import React from "react"; const callable: { (x: number): number } = x => x;`, Tsx: true},
+		{Code: `import React from "react"; const Comp: (props: { name: string }) => JSX.Element = (props) => <div>{props.name}</div>;`, Tsx: true},
 
 		// N/A: receiver/member access and element access — the rule inspects type
 		// declarations, not JavaScript expressions.

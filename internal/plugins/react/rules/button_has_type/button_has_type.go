@@ -41,17 +41,22 @@ var ButtonHasTypeRule = rule.Rule{
 	Name:   "react/button-has-type",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
+		ruleCtx := ctx
 		cfg := parseOptions(options)
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 
 		reportMissing := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "missingType",
 				Description: "Missing an explicit type attribute for button",
 			})
 		}
 		reportComplex := func(node *ast.Node) {
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "complexType",
 				Description: "The button type attribute must be specified by a static string or a trivial ternary expression",
 			})
@@ -67,12 +72,12 @@ var ButtonHasTypeRule = rule.Rule{
 				allowed, known = cfg.reset, true
 			}
 			if !known {
-				ctx.ReportNode(reportOn, rule.RuleMessage{
+				ruleCtx.ReportNode(reportOn, rule.RuleMessage{
 					Id:          "invalidValue",
 					Description: `"` + value + `" is an invalid value for button type attribute`,
 				})
 			} else if !allowed {
-				ctx.ReportNode(reportOn, rule.RuleMessage{
+				ruleCtx.ReportNode(reportOn, rule.RuleMessage{
 					Id:          "forbiddenValue",
 					Description: `"` + value + `" is an invalid value for button type attribute`,
 				})
@@ -133,20 +138,24 @@ var ButtonHasTypeRule = rule.Rule{
 			}
 		}
 
-		return rule.RuleListeners{
-			ast.KindJsxOpeningElement: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasJSX {
+			listeners[ast.KindJsxOpeningElement] = func(node *ast.Node) {
 				parent := node.Parent
 				if parent == nil || parent.Kind != ast.KindJsxElement {
 					return
 				}
 				opening := node.AsJsxOpeningElement()
 				checkJsxButton(parent, opening.TagName, opening.Attributes)
-			},
-			ast.KindJsxSelfClosingElement: func(node *ast.Node) {
+			}
+			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) {
 				self := node.AsJsxSelfClosingElement()
 				checkJsxButton(node, self.TagName, self.Attributes)
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+			}
+		}
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
 					return
@@ -174,8 +183,9 @@ var ButtonHasTypeRule = rule.Rule{
 					return
 				}
 				checkExpression(node, typeValue)
-			},
+			}
 		}
+		return listeners
 	},
 }
 

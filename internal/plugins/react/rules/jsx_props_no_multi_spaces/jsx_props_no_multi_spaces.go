@@ -16,8 +16,12 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 	Name:   "react/jsx-props-no-multi-spaces",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		text := ctx.SourceFile.Text()
-		lineStarts := ctx.SourceFile.ECMALineMap()
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		text := ruleCtx.SourceFile.Text()
+		lineStarts := ruleCtx.SourceFile.ECMALineMap()
 
 		check := func(node *ast.Node) {
 			var props []*ast.Node
@@ -28,7 +32,7 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 			case ast.KindJsxOpeningElement:
 				opening := node.AsJsxOpeningElement()
 				tagName = opening.TagName
-				tagNameEnd = getTagNameEnd(ctx, opening.TagName, opening.TypeArguments)
+				tagNameEnd = getTagNameEnd(ruleCtx, opening.TagName, opening.TypeArguments)
 				attrs := opening.Attributes.AsJsxAttributes()
 				if attrs.Properties != nil {
 					props = attrs.Properties.Nodes
@@ -36,7 +40,7 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 			case ast.KindJsxSelfClosingElement:
 				self := node.AsJsxSelfClosingElement()
 				tagName = self.TagName
-				tagNameEnd = getTagNameEnd(ctx, self.TagName, self.TypeArguments)
+				tagNameEnd = getTagNameEnd(ruleCtx, self.TagName, self.TypeArguments)
 				attrs := self.Attributes.AsJsxAttributes()
 				if attrs.Properties != nil {
 					props = attrs.Properties.Nodes
@@ -48,15 +52,15 @@ var JsxPropsNoMultiSpacesRule = rule.Rule{
 			}
 
 			// Check between tag name and first attribute
-			firstTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, props[0])
-			tagDisplayName := getTagDisplayName(ctx, tagName)
-			checkGap(ctx, text, lineStarts, tagNameEnd, firstTrimmed.Pos(), firstTrimmed.End(), props[0], tagDisplayName, getDisplayName(ctx, props[0]))
+			firstTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[0])
+			tagDisplayName := getTagDisplayName(ruleCtx, tagName)
+			checkGap(ruleCtx, text, lineStarts, tagNameEnd, firstTrimmed.Pos(), firstTrimmed.End(), props[0], tagDisplayName, getDisplayName(ruleCtx, props[0]))
 
 			// Check between consecutive attributes
 			for i := 1; i < len(props); i++ {
-				prevTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, props[i-1])
-				currTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, props[i])
-				checkGap(ctx, text, lineStarts, prevTrimmed.End(), currTrimmed.Pos(), currTrimmed.End(), props[i], getDisplayName(ctx, props[i-1]), getDisplayName(ctx, props[i]))
+				prevTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[i-1])
+				currTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, props[i])
+				checkGap(ruleCtx, text, lineStarts, prevTrimmed.End(), currTrimmed.Pos(), currTrimmed.End(), props[i], getDisplayName(ruleCtx, props[i-1]), getDisplayName(ruleCtx, props[i]))
 			}
 		}
 

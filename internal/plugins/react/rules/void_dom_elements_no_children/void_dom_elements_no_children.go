@@ -33,9 +33,16 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 	Name:   "react/void-dom-elements-no-children",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if !hasJSX && !hasCreateElement {
+			return nil
+		}
+		ruleCtx := ctx
+		listeners := make(rule.RuleListeners, 3)
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
 					return
@@ -55,7 +62,7 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 				}
 				// Check for third argument (children) first, before checking second arg type
 				if len(args.Nodes) >= 3 {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "noChildrenInVoidEl",
 						Description: "Void DOM element <" + elementName + " /> cannot receive children.",
 					})
@@ -75,7 +82,7 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 								if nameNode != nil && nameNode.Kind == ast.KindIdentifier {
 									propName := nameNode.AsIdentifier().Text
 									if propName == "children" || propName == "dangerouslySetInnerHTML" {
-										ctx.ReportNode(node, rule.RuleMessage{
+										ruleCtx.ReportNode(node, rule.RuleMessage{
 											Id:          "noChildrenInVoidEl",
 											Description: "Void DOM element <" + elementName + " /> cannot receive children.",
 										})
@@ -86,11 +93,13 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 						}
 					}
 				}
-			},
-			ast.KindJsxElement: func(node *ast.Node) {
+			}
+		}
+		if hasJSX {
+			listeners[ast.KindJsxElement] = func(node *ast.Node) {
 				jsxElement := node.AsJsxElement()
 				openingElement := jsxElement.OpeningElement.AsJsxOpeningElement()
-				tagName := getTagNameText(ctx.SourceFile, openingElement.TagName)
+				tagName := getTagNameText(ruleCtx.SourceFile, openingElement.TagName)
 
 				if !voidElements[tagName] {
 					return
@@ -100,15 +109,15 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 				hasChildrenAttr, hasDangerousAttr := hasChildrenOrDangerousJsxAttr(openingElement.Attributes)
 
 				if hasChildren || hasChildrenAttr || hasDangerousAttr {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "noChildrenInVoidEl",
 						Description: "Void DOM element <" + tagName + " /> cannot receive children.",
 					})
 				}
-			},
-			ast.KindJsxSelfClosingElement: func(node *ast.Node) {
+			}
+			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) {
 				selfClosing := node.AsJsxSelfClosingElement()
-				tagName := getTagNameText(ctx.SourceFile, selfClosing.TagName)
+				tagName := getTagNameText(ruleCtx.SourceFile, selfClosing.TagName)
 
 				if !voidElements[tagName] {
 					return
@@ -117,13 +126,14 @@ var VoidDomElementsNoChildrenRule = rule.Rule{
 				hasChildrenAttr, hasDangerousAttr := hasChildrenOrDangerousJsxAttr(selfClosing.Attributes)
 
 				if hasChildrenAttr || hasDangerousAttr {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "noChildrenInVoidEl",
 						Description: "Void DOM element <" + tagName + " /> cannot receive children.",
 					})
 				}
-			},
+			}
 		}
+		return listeners
 	},
 }
 

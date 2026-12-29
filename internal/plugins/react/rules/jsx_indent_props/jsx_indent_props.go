@@ -46,10 +46,14 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+			if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+				return nil
+			}
+			ruleCtx := ctx
 			indentType, indentSize, indentChar, indentIsFirst, ignoreTernaryOperator := parseOptions(options)
 
-			text := ctx.SourceFile.Text()
-			lineMap := ctx.SourceFile.ECMALineMap()
+			text := ruleCtx.SourceFile.Text()
+			lineMap := ruleCtx.SourceFile.ECMALineMap()
 
 			// firstNonWhitespaceCharOnLine returns the first non space / tab
 			// character on the line containing pos, or 0 if none.
@@ -76,7 +80,7 @@ func BuildRule(name string) rule.Rule {
 			// includes a `<` (i.e. the prop is on the same line as the
 			// element's opening `<`, or carries an inline JSX-literal value).
 			firstLineContainsBracket := func(node *ast.Node) bool {
-				trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+				trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				lineStart := reactutil.IndentLineStart(lineMap, trimmed.Pos())
 				end := trimmed.End()
 				for i := lineStart; i < end && i < len(text); i++ {
@@ -115,7 +119,7 @@ func BuildRule(name string) rule.Rule {
 					return
 				}
 
-				openingTrimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+				openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				openingStart := openingTrimmed.Pos()
 
 				// isUsingOperator: line containing the opening `<` starts
@@ -132,7 +136,7 @@ func BuildRule(name string) rule.Rule {
 					// ESLint's `loc.start.column`) instead of byte
 					// offset so multi-byte characters preceding the
 					// first prop don't inflate the expected indent.
-					propIndent = reactutil.NodeStartUTF16Column(ctx.SourceFile, props[0])
+					propIndent = reactutil.NodeStartUTF16Column(ruleCtx.SourceFile, props[0])
 				} else {
 					propIndent = elementIndent + indentSize
 				}
@@ -150,7 +154,7 @@ func BuildRule(name string) rule.Rule {
 					// tag's `?`/`:` line: that line both starts with the
 					// operator and contains `<`, and upstream keeps
 					// isUsingOperator set so the bump carries to the next prop.
-					propLead := firstNonWhitespaceCharOnLine(utils.TrimNodeTextRange(ctx.SourceFile, prop).Pos())
+					propLead := firstNonWhitespaceCharOnLine(utils.TrimNodeTextRange(ruleCtx.SourceFile, prop).Pos())
 					currentOperator := false
 					if propLead == '?' || propLead == ':' {
 						isUsingOperator = true
@@ -169,13 +173,13 @@ func BuildRule(name string) rule.Rule {
 						isUsingOperator = false
 					}
 
-					if !reactutil.IsNodeFirstInLine(ctx.SourceFile, prop) {
+					if !reactutil.IsNodeFirstInLine(ruleCtx.SourceFile, prop) {
 						continue
 					}
 
-					actualIndent := reactutil.NodeStartIndent(ctx.SourceFile, prop, indentChar)
+					actualIndent := reactutil.NodeStartIndent(ruleCtx.SourceFile, prop, indentChar)
 					if actualIndent != nestedIndent {
-						reactutil.ReportIndentReplaceLeading(ctx, prop, nestedIndent, actualIndent, indentChar, indentType)
+						reactutil.ReportIndentReplaceLeading(ruleCtx, prop, nestedIndent, actualIndent, indentChar, indentType)
 					}
 				}
 			}

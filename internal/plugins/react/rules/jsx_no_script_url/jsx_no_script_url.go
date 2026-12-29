@@ -24,11 +24,116 @@ var isJavaScriptProtocol = regexp.MustCompile(
 const noScriptURLMessage = "A future version of React will block javascript: URLs as a security precaution. " +
 	"Use event handlers instead if you can. If you need to generate unsafe HTML, try using dangerouslySetInnerHTML instead."
 
+type scriptURLOptions struct {
+	includeFromSettings bool
+	legacy              []legacyComponentSpec
+	staticConfig        reactutil.ComponentMap
+}
+
+type legacyComponentSpec struct {
+	name  string
+	props []string
+}
+
+func parseScriptURLOptions(options []any) scriptURLOptions {
+	if len(options) == 0 {
+		return scriptURLOptions{staticConfig: reactutil.DefaultLinkComponents()}
+	}
+	var legacyOptions []interface{}
+	includeFromSettings := false
+
+	readIncludeFromSettings := func(raw any) {
+		objOpt, _ := raw.(map[string]interface{})
+		includeFromSettings, _ = objOpt["includeFromSettings"].(bool)
+	}
+	if inner, ok := options[0].([]interface{}); ok {
+		legacyOptions = inner
+		if len(options) > 1 {
+			readIncludeFromSettings(options[1])
+		}
+	} else {
+		readIncludeFromSettings(options[0])
+	}
+
+	var legacy []legacyComponentSpec
+	for _, opt := range legacyOptions {
+		item, ok := opt.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		name, _ := item["name"].(string)
+		if name == "" {
+			continue
+		}
+		propsRaw, ok := item["props"].([]interface{})
+		if !ok {
+			continue
+		}
+		props := make([]string, 0, len(propsRaw))
+		for _, p := range propsRaw {
+			if s, ok := p.(string); ok {
+				props = append(props, s)
+			}
+		}
+		legacy = append(legacy, legacyComponentSpec{name: name, props: props})
+	}
+
+	res := scriptURLOptions{
+		includeFromSettings: includeFromSettings,
+		legacy:              legacy,
+	}
+	if !includeFromSettings {
+		res.staticConfig = mergeLegacyComponents(reactutil.DefaultLinkComponents(), legacy)
+	}
+	return res
+}
+
+func getScriptURLOptions(ctx rule.RuleContext, options []any) scriptURLOptions {
+	if len(options) == 0 {
+		return scriptURLOptions{staticConfig: reactutil.DefaultLinkComponents()}
+	}
+	return rule.CachedByOptions(ctx, options, func() scriptURLOptions {
+		return parseScriptURLOptions(options)
+	})
+}
+
+func resolveScriptURLConfig(opts scriptURLOptions, settings map[string]interface{}) reactutil.ComponentMap {
+	if opts.includeFromSettings {
+		base := reactutil.ReadComponentsFromSettings(
+			settings, "linkComponents", "linkAttribute", "href",
+			reactutil.DefaultLinkComponents())
+		return mergeLegacyComponents(base, opts.legacy)
+	}
+	return opts.staticConfig
+}
+
+func parseConfig(options []any, settings map[string]interface{}) reactutil.ComponentMap {
+	return resolveScriptURLConfig(parseScriptURLOptions(options), settings)
+}
+
+func mergeLegacyComponents(base reactutil.ComponentMap, legacy []legacyComponentSpec) reactutil.ComponentMap {
+	if len(legacy) == 0 {
+		return base
+	}
+	next := make(reactutil.ComponentMap, len(base)+len(legacy))
+	for k, v := range base {
+		next[k] = v
+	}
+	for _, spec := range legacy {
+		next[spec.name] = spec.props
+	}
+	return next
+}
+
 var JsxNoScriptUrlRule = rule.Rule{
 	Name:   "react/jsx-no-script-url",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		config := parseConfig(options, ctx.Settings)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		config := resolveScriptURLConfig(getScriptURLOptions(ruleCtx, options), ruleCtx.Settings)
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -38,7 +143,7 @@ var JsxNoScriptUrlRule = rule.Rule{
 				if !hasJavaScriptProtocol(node) {
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "noScriptURL",
 					Description: noScriptURLMessage,
 				})
@@ -106,77 +211,4 @@ func shouldVerifyProp(node *ast.Node, config reactutil.ComponentMap) bool {
 	return slices.Contains(props, attrName)
 }
 
-// parseConfig builds the component→props map from rule options and settings.
-//
-// Options format:
-//   - [] → default {"a": ["href"]}
-//   - [{includeFromSettings: true}] → merge settings
-//   - [[{name, props}, ...]] → legacy custom components
-//   - [[{name, props}, ...], {includeFromSettings: true}] → both
-func parseConfig(options []any, settings map[string]interface{}) reactutil.ComponentMap {
-	var legacyOptions []interface{}
-	includeFromSettings := false
 
-	readIncludeFromSettings := func(raw any) {
-		objOpt, _ := raw.(map[string]interface{})
-		includeFromSettings, _ = objOpt["includeFromSettings"].(bool)
-	}
-	if len(options) > 0 {
-		if inner, ok := options[0].([]interface{}); ok {
-			legacyOptions = inner
-			if len(options) > 1 {
-				readIncludeFromSettings(options[1])
-			}
-		} else {
-			readIncludeFromSettings(options[0])
-		}
-	}
-
-	// Start with defaults, optionally merging settings.
-	var config reactutil.ComponentMap
-	if includeFromSettings {
-		config = reactutil.ReadComponentsFromSettings(
-			settings, "linkComponents", "linkAttribute", "href",
-			reactutil.DefaultLinkComponents())
-	} else {
-		config = reactutil.DefaultLinkComponents()
-	}
-
-	// Merge legacy option components. Upstream uses config.set(name, props)
-	// which REPLACES the entry — if a legacy option redefines "a", the
-	// default ["href"] is dropped entirely. Copy-on-write before the first
-	// mutation because DefaultLinkComponents / ReadComponentsFromSettings
-	// may return a shared immutable map.
-	cloned := false
-	for _, opt := range legacyOptions {
-		item, ok := opt.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		name, _ := item["name"].(string)
-		if name == "" {
-			continue
-		}
-		propsRaw, ok := item["props"].([]interface{})
-		if !ok {
-			continue
-		}
-		var props []string
-		for _, p := range propsRaw {
-			if s, ok := p.(string); ok {
-				props = append(props, s)
-			}
-		}
-		if !cloned {
-			next := make(reactutil.ComponentMap, len(config)+len(legacyOptions))
-			for k, v := range config {
-				next[k] = v
-			}
-			config = next
-			cloned = true
-		}
-		config[name] = props
-	}
-
-	return config
-}

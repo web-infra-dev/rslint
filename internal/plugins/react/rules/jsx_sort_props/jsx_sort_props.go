@@ -21,12 +21,27 @@ var schemaJSON []byte
 
 var reservedProps = []string{"children", "dangerouslySetInnerHTML", "key", "ref"}
 
+var defaultOptions = options{multiline: "ignore", locale: "auto", reservedList: reservedProps}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 // JsxSortPropsRule enforces the configured ordering of JSX attributes.
 var JsxSortPropsRule = rule.Rule{
 	Name:   "react/jsx-sort-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 		nameComparer := propNameComparer{options: opts}
 		reported := map[*ast.Node]map[string]bool{}
 
@@ -147,8 +162,8 @@ var JsxSortPropsRule = rule.Rule{
 						continue
 					}
 				}
-				previousMultiline := isMultiline(ctx, memo)
-				currentMultiline := isMultiline(ctx, current)
+				previousMultiline := isMultiline(ruleCtx, memo)
+				currentMultiline := isMultiline(ruleCtx, current)
 				if opts.multiline == "first" {
 					if previousMultiline && !currentMultiline {
 						memo = current
@@ -175,15 +190,15 @@ var JsxSortPropsRule = rule.Rule{
 				memo = current
 			}
 			sort.SliceStable(pending, func(i, j int) bool {
-				left := utils.TrimNodeTextRange(ctx.SourceFile, pending[i].attr)
-				right := utils.TrimNodeTextRange(ctx.SourceFile, pending[j].attr)
+				left := utils.TrimNodeTextRange(ruleCtx.SourceFile, pending[i].attr)
+				right := utils.TrimNodeTextRange(ruleCtx.SourceFile, pending[j].attr)
 				return left.Pos() < right.Pos()
 			})
 			var fixes []rule.RuleFix
 			fixesBuilt := false
 			getFixes := func() []rule.RuleFix {
 				if !fixesBuilt {
-					fixes = buildFixes(ctx, element, &nameComparer, reserved)
+					fixes = buildFixes(ruleCtx, element, &nameComparer, reserved)
 					fixesBuilt = true
 				}
 				return fixes
@@ -195,10 +210,10 @@ var JsxSortPropsRule = rule.Rule{
 				}
 				message := rule.RuleMessage{Id: report.id, Description: report.description, Data: report.data}
 				if !report.fixable {
-					ctx.ReportNode(reportNode, message)
+					ruleCtx.ReportNode(reportNode, message)
 					continue
 				}
-				ctx.ReportNodeWithDeferredFixes(reportNode, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(reportNode, message, func() []rule.RuleFix {
 					return slices.Clone(getFixes())
 				})
 			}

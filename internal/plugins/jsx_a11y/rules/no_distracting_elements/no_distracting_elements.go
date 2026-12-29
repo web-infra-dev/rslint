@@ -17,6 +17,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -61,11 +62,26 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+var defaultOptions = options{elements: defaultElements}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var NoDistractingElementsRule = rule.Rule{
 	Name:   "jsx-a11y/no-distracting-elements",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 
 		// Empty element list — rule is effectively disabled for this run.
 		// Skip listener registration to avoid `GetElementType` + an empty
@@ -76,10 +92,10 @@ var NoDistractingElementsRule = rule.Rule{
 		// Observable behavior matches upstream's `find` over an empty
 		// array (always undefined → never reports).
 		if len(opts.elements) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			elementType := elemSettings.ElementType(node)
@@ -88,7 +104,7 @@ var NoDistractingElementsRule = rule.Rule{
 			// equality (`===`) is preserved by Go's `==` on string values.
 			for _, e := range opts.elements {
 				if elementType == e {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "distractingElement",
 						Description: errorMessage(e),
 					})

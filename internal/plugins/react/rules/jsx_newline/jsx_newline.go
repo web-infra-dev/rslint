@@ -22,6 +22,10 @@ var JsxNewlineRule = rule.Rule{
 	Name:   "react/jsx-newline",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		prevent, allowMultilines := false, false
 		if len(options) > 0 {
 			if configuration, ok := options[0].(map[string]any); ok {
@@ -29,13 +33,13 @@ var JsxNewlineRule = rule.Rule{
 				allowMultilines, _ = configuration["allowMultilines"].(bool)
 			}
 		}
-		text := ctx.SourceFile.Text()
-		lineMap := ctx.SourceFile.ECMALineMap()
+		text := ruleCtx.SourceFile.Text()
+		lineMap := ruleCtx.SourceFile.ECMALineMap()
 		isBlockComment := func(node *ast.Node) bool {
-			return node.Kind == ast.KindJsxExpression && strings.HasPrefix(utils.TrimmedNodeText(ctx.SourceFile, node), "{/*")
+			return node.Kind == ast.KindJsxExpression && strings.HasPrefix(utils.TrimmedNodeText(ruleCtx.SourceFile, node), "{/*")
 		}
 		isMultiline := func(node *ast.Node) bool {
-			range_ := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			range_ := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			return scanner.ComputeLineOfPosition(lineMap, range_.Pos()) != scanner.ComputeLineOfPosition(lineMap, range_.End())
 		}
 		check := func(parent *ast.Node) {
@@ -75,7 +79,7 @@ var JsxNewlineRule = rule.Rule{
 				} else if prevent {
 					message = rule.RuleMessage{Id: "prevent", Description: "JSX element should not start in a new line"}
 				}
-				ctx.ReportNodeWithDeferredFixes(sibling, message, func() []rule.RuleFix {
+				ruleCtx.ReportNodeWithDeferredFixes(sibling, message, func() []rule.RuleFix {
 					fixed := fixNewlines(raw, remove)
 					if fixed == raw {
 						return nil

@@ -142,11 +142,29 @@ func pairAttributeIsMissing(attrs []*ast.Node, pairName string) bool {
 	return jsxa11yutil.PropValueIsNullish(prop)
 }
 
+var defaultOptions = options{
+	HoverInHandlers:  defaultHoverInHandlers,
+	HoverOutHandlers: defaultHoverOutHandlers,
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var MouseEventsHaveKeyEventsRule = rule.Rule{
 	Name:   "jsx-a11y/mouse-events-have-key-events",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 
 		check := func(node *ast.Node) {
 			// Upstream reads `node.name.name` — the raw JSX tag identifier
@@ -164,7 +182,7 @@ var MouseEventsHaveKeyEventsRule = rule.Rule{
 
 			if hoverIn, hoverInProp := firstHoverHandlerWithValue(attrs, opts.HoverInHandlers); hoverInProp != nil {
 				if pairAttributeIsMissing(attrs, "onFocus") {
-					ctx.ReportNode(hoverInProp, rule.RuleMessage{
+					ruleCtx.ReportNode(hoverInProp, rule.RuleMessage{
 						Id:          "mouseOver",
 						Description: hoverIn + " must be accompanied by onFocus for accessibility.",
 					})
@@ -173,7 +191,7 @@ var MouseEventsHaveKeyEventsRule = rule.Rule{
 
 			if hoverOut, hoverOutProp := firstHoverHandlerWithValue(attrs, opts.HoverOutHandlers); hoverOutProp != nil {
 				if pairAttributeIsMissing(attrs, "onBlur") {
-					ctx.ReportNode(hoverOutProp, rule.RuleMessage{
+					ruleCtx.ReportNode(hoverOutProp, rule.RuleMessage{
 						Id:          "mouseOut",
 						Description: hoverOut + " must be accompanied by onBlur for accessibility.",
 					})

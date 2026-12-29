@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -68,10 +69,14 @@ var JsxCurlyNewlineRule = rule.Rule{
 	Name:   "react/jsx-curly-newline",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		option := parseOptions(rawOptions)
-		text := ctx.SourceFile.Text()
-		lineMap := ctx.SourceFile.ECMALineMap()
-		comments := ctx.Comments.All()
+		text := ruleCtx.SourceFile.Text()
+		lineMap := ruleCtx.SourceFile.ECMALineMap()
+		comments := ruleCtx.Comments.All()
 
 		return rule.RuleListeners{
 			ast.KindJsxExpression: func(node *ast.Node) {
@@ -79,7 +84,7 @@ var JsxCurlyNewlineRule = rule.Rule{
 				if expression == nil || expression.DotDotDotToken != nil {
 					return
 				}
-				trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+				trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 				openPos, closePos := trimmed.Pos(), trimmed.End()-1
 				if openPos < 0 || closePos <= openPos || closePos >= len(text) || text[openPos] != '{' || text[closePos] != '}' {
 					return
@@ -99,7 +104,7 @@ var JsxCurlyNewlineRule = rule.Rule{
 				spanStart, spanEnd := firstCode, lastCodeEnd
 				if expression.Expression != nil {
 					estreeExpression := ast.SkipParentheses(expression.Expression)
-					estreeRange := utils.TrimNodeTextRange(ctx.SourceFile, estreeExpression)
+					estreeRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, estreeExpression)
 					spanStart, spanEnd = estreeRange.Pos(), estreeRange.End()
 				}
 				needsNewlines := requiresNewlines(option, spanStart, spanEnd, lineMap, hasLeftNewline)
@@ -108,9 +113,9 @@ var JsxCurlyNewlineRule = rule.Rule{
 					range_ := core.NewTextRange(position, position+1)
 					message := rule.RuleMessage{Id: id, Description: description}
 					if fix == nil {
-						ctx.ReportRange(range_, message)
+						ruleCtx.ReportRange(range_, message)
 					} else {
-						ctx.ReportRangeWithFixes(range_, message, *fix)
+						ruleCtx.ReportRangeWithFixes(range_, message, *fix)
 					}
 				}
 

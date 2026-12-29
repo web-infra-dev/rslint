@@ -750,38 +750,58 @@ func handleTemplate(ctx rule.RuleContext, node *ast.Node, cfg *ruleConfig, renam
 	reportLiteralNode(ctx, node, defaultMessageId(isParentJSXElement, resolved), resolved, trimmedSource(ctx, node))
 }
 
+var defaultRuleConfig = ruleConfig{
+	base: elementConfig{
+		configType: configTypeElement,
+	},
+}
+
+func getConfig(ctx rule.RuleContext, options []any) *ruleConfig {
+	if len(options) == 0 {
+		return &defaultRuleConfig
+	}
+	return rule.CachedByOptions(ctx, options, func() *ruleConfig {
+		cfg := parseConfig(options)
+		return &cfg
+	})
+}
+
 var JsxNoLiteralsRule = rule.Rule{
 	Name:   "react/jsx-no-literals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		cfg := parseConfig(options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		cfg := getConfig(ruleCtx, options)
 		var renamedImports map[string]string
 		if cfg.hasElementOverrides() {
-			renamedImports = collectRenamedImports(ctx.SourceFile)
+			renamedImports = collectRenamedImports(ruleCtx.SourceFile)
 		}
 
 		stringLiterals, templates, attributes := cfg.listenerRequirements()
 		listeners := rule.RuleListeners{
 			ast.KindJsxText: func(node *ast.Node) {
-				handleJsxText(ctx, node, &cfg, renamedImports)
+				handleJsxText(ruleCtx, node, cfg, renamedImports)
 			},
 		}
 		if stringLiterals {
 			listeners[ast.KindStringLiteral] = func(node *ast.Node) {
-				handleStringLiteral(ctx, node, &cfg, renamedImports)
+				handleStringLiteral(ruleCtx, node, cfg, renamedImports)
 			}
 		}
 		if templates {
 			listeners[ast.KindNoSubstitutionTemplateLiteral] = func(node *ast.Node) {
-				handleTemplate(ctx, node, &cfg, renamedImports)
+				handleTemplate(ruleCtx, node, cfg, renamedImports)
 			}
 			listeners[ast.KindTemplateExpression] = func(node *ast.Node) {
-				handleTemplate(ctx, node, &cfg, renamedImports)
+				handleTemplate(ruleCtx, node, cfg, renamedImports)
 			}
 		}
 		if attributes {
 			listeners[ast.KindJsxAttribute] = func(node *ast.Node) {
-				handleJsxAttribute(ctx, node, &cfg, renamedImports)
+				handleJsxAttribute(ruleCtx, node, cfg, renamedImports)
 			}
 		}
 		return listeners

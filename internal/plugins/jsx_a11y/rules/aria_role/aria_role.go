@@ -99,14 +99,27 @@ func reportIfInvalid(ctx rule.RuleContext, attr *ast.Node, str string, allowed m
 	}
 }
 
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return options{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
 var AriaRoleRule = rule.Rule{
 	Name:   "jsx-a11y/aria-role",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 		var elemSettings jsxa11yutil.ElementTypeSettings
 		if opts.ignoreNonDOM {
-			elemSettings = jsxa11yutil.GetElementTypeSettings(ctx)
+			elemSettings = jsxa11yutil.GetElementTypeSettings(ruleCtx)
 		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -138,7 +151,7 @@ var AriaRoleRule = rule.Rule{
 				// the array shape here to keep observable behavior aligned
 				// with `<div role={[]} />` / `<div role={['x']} />`.
 				if arrStr, isArr := jsxa11yutil.LiteralPropArrayAsString(attr); isArr {
-					reportIfInvalid(ctx, attr, arrStr, opts.allowedInvalidRoles)
+					reportIfInvalid(ruleCtx, attr, arrStr, opts.allowedInvalidRoles)
 					return
 				}
 
@@ -162,7 +175,7 @@ var AriaRoleRule = rule.Rule{
 				// `\s+`), so any tab / newline embedded in the role value
 				// becomes part of a token and fails the lookup.
 				str := jsxa11yutil.AriaLiteralValueAsJSString(value)
-				reportIfInvalid(ctx, attr, str, opts.allowedInvalidRoles)
+				reportIfInvalid(ruleCtx, attr, str, opts.allowedInvalidRoles)
 			},
 		}
 	},

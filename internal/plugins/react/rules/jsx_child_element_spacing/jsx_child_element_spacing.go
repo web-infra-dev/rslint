@@ -113,9 +113,13 @@ var JsxChildElementSpacingRule = rule.Rule{
 	Name:   "react/jsx-child-element-spacing",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
-			ast.KindJsxElement:  func(node *ast.Node) { handleJSX(ctx, node) },
-			ast.KindJsxFragment: func(node *ast.Node) { handleJSX(ctx, node) },
+			ast.KindJsxElement:  func(node *ast.Node) { handleJSX(ruleCtx, node) },
+			ast.KindJsxFragment: func(node *ast.Node) { handleJSX(ruleCtx, node) },
 		}
 	},
 }

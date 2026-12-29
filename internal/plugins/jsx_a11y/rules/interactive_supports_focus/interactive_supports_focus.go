@@ -96,9 +96,13 @@ var InteractiveSupportsFocusRule = rule.Rule{
 	Name:   "jsx-a11y/interactive-supports-focus",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := getOptions(ctx, rawOptions)
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
-		sourceText := ctx.SourceFile.Text()
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
+		sourceText := ruleCtx.SourceFile.Text()
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -173,7 +177,7 @@ var InteractiveSupportsFocusRule = rule.Rule{
 			}
 
 			if slices.Contains(opts.Tabbable, role) {
-				ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithSuggestions(node, rule.RuleMessage{
 					Id:          "tabbable",
 					Description: fmt.Sprintf("Elements with the '%s' interactive role must be tabbable.", role),
 				}, tabIndexZeroSuggestion)
@@ -188,7 +192,7 @@ var InteractiveSupportsFocusRule = rule.Rule{
 				FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={-1}")},
 			}
 
-			ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{
+			ruleCtx.ReportNodeWithSuggestions(node, rule.RuleMessage{
 				Id:          "focusable",
 				Description: fmt.Sprintf("Elements with the '%s' interactive role must be focusable.", role),
 			}, tabIndexZeroSuggestion, tabIndexNegOneSuggestion)

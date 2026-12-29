@@ -84,11 +84,15 @@ var ImgRedundantAltRule = rule.Rule{
 	Name:   "jsx-a11y/img-redundant-alt",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		parsed := getParsedOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		parsed := getParsedOptions(ruleCtx, rawOptions)
 		typesToValidate := parsed.typesToValidate
 		redundantWords := parsed.redundantWords
 
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			nodeType := elemSettings.ElementType(node)
@@ -121,7 +125,7 @@ var ImgRedundantAltRule = rule.Rule{
 			}
 
 			if containsRedundantWord(value, redundantWords) {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "redundantAlt",
 					Description: errorMessage,
 				})

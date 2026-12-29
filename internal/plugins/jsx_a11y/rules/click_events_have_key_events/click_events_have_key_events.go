@@ -41,7 +41,11 @@ var ClickEventsHaveKeyEventsRule = rule.Rule{
 	Name:   "jsx-a11y/click-events-have-key-events",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -77,7 +81,7 @@ var ClickEventsHaveKeyEventsRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "clickEventsHaveKeyEvents",
 				Description: errorMessage,
 			})

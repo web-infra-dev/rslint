@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
@@ -49,8 +50,13 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 	Name:   "react/checked-requires-onchange-or-readonly",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
+		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "checked") {
+			return nil
+		}
+		ruleCtx := ctx
 		o := parseOptions(options)
-		isCreateElement := reactutil.NewCreateElementCallMatcher(ctx, scopeAnalysis.For(ctx))
 
 		// checkAndReport mirrors upstream's `checkAttributesAndReport`: report
 		// only when `checked` is present, then emit the exclusive-attribute and
@@ -61,7 +67,7 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 				return
 			}
 			if _, hasDefaultChecked := propSet["defaultChecked"]; !o.ignoreExclusiveCheckedAttribute && hasDefaultChecked {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "exclusiveCheckedAttribute",
 					Description: msgExclusiveCheckedAttribute,
 				})
@@ -69,30 +75,33 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 			_, hasOnChange := propSet["onChange"]
 			_, hasReadOnly := propSet["readOnly"]
 			if !o.ignoreMissingProperties && !hasOnChange && !hasReadOnly {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "missingProperty",
 					Description: msgMissingProperty,
 				})
 			}
 		}
 
-		// checkJsxElement handles the upstream `JSXOpeningElement` listener. In
-		// tsgo a self-closing `<input/>` is a JsxSelfClosingElement and a paired
-		// `<input></input>` produces a JsxOpeningElement, so both kinds route
-		// here. The element node itself is the report target, matching upstream's
-		// `report(..., { node })` on the JSXOpeningElement (whose loc is the
-		// opening tag, not the whole element).
-		checkJsxElement := func(node *ast.Node) {
-			if reactutil.GetJsxElementTypeString(node) != "input" {
-				return
+		listeners := make(rule.RuleListeners, 3)
+		if hasJSX {
+			// checkJsxElement handles the upstream `JSXOpeningElement` listener. In
+			// tsgo a self-closing `<input/>` is a JsxSelfClosingElement and a paired
+			// `<input></input>` produces a JsxOpeningElement, so both kinds route
+			// here. The element node itself is the report target, matching upstream's
+			// `report(..., { node })` on the JSXOpeningElement (whose loc is the
+			// opening tag, not the whole element).
+			checkJsxElement := func(node *ast.Node) {
+				if reactutil.GetJsxElementTypeString(node) != "input" {
+					return
+				}
+				checkAndReport(node, jsxPropSet(reactutil.GetJsxElementAttributes(node)))
 			}
-			checkAndReport(node, jsxPropSet(reactutil.GetJsxElementAttributes(node)))
+			listeners[ast.KindJsxOpeningElement] = checkJsxElement
+			listeners[ast.KindJsxSelfClosingElement] = checkJsxElement
 		}
-
-		return rule.RuleListeners{
-			ast.KindJsxOpeningElement:     checkJsxElement,
-			ast.KindJsxSelfClosingElement: checkJsxElement,
-			ast.KindCallExpression: func(node *ast.Node) {
+		if hasCreateElement {
+			isCreateElement := reactutil.NewCreateElementCallMatcher(ruleCtx, scopeAnalysis.For(ruleCtx))
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !isCreateElement(call.Expression) {
 					return
@@ -112,8 +121,9 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 					return
 				}
 				checkAndReport(node, objectPropSet(secondArg.AsObjectLiteralExpression()))
-			},
+			}
 		}
+		return listeners
 	},
 }
 

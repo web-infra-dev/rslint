@@ -158,16 +158,31 @@ func stringLiteralValue(attr *ast.Node) (string, bool) {
 	return "", false
 }
 
+var emptyForbidConfig = &forbidConfig{}
+
+func getOptions(ctx rule.RuleContext, options []any) *forbidConfig {
+	if len(options) == 0 {
+		return emptyForbidConfig
+	}
+	return rule.CachedByOptions(ctx, options, func() *forbidConfig {
+		return parseOptions(options)
+	})
+}
+
 var ForbidDomPropsRule = rule.Rule{
 	Name:   "react/forbid-dom-props",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		cfg := parseOptions(options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		cfg := getOptions(ruleCtx, options)
 		// Empty config short-circuits the whole listener — matches the
 		// no-options / `forbid: []` path where upstream's Map iteration
 		// finds nothing.
 		if len(cfg.byProp) == 0 {
-			return rule.RuleListeners{}
+			return nil
 		}
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -238,7 +253,7 @@ var ForbidDomPropsRule = rule.Rule{
 				// only the `propIsForbidden` / `propIsForbiddenWithValue`
 				// templates interpolate.
 				if e.message != "" {
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Description: e.message,
 						Data:        map[string]string{"prop": prop, "propValue": propValue},
 					})
@@ -247,14 +262,14 @@ var ForbidDomPropsRule = rule.Rule{
 				if e.hasDisallowedValues {
 					desc := strings.ReplaceAll(msgPropIsForbiddenWithValue, "{{prop}}", prop)
 					desc = strings.ReplaceAll(desc, "{{propValue}}", propValue)
-					ctx.ReportNode(node, rule.RuleMessage{
+					ruleCtx.ReportNode(node, rule.RuleMessage{
 						Id:          "propIsForbiddenWithValue",
 						Description: desc,
 						Data:        map[string]string{"prop": prop, "propValue": propValue},
 					})
 					return
 				}
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Id:          "propIsForbidden",
 					Description: strings.ReplaceAll(msgPropIsForbidden, "{{prop}}", prop),
 					Data:        map[string]string{"prop": prop, "propValue": propValue},

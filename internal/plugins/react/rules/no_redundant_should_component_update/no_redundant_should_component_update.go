@@ -4,6 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 // hasShouldComponentUpdate mirrors upstream's
@@ -52,7 +53,12 @@ var NoRedundantShouldComponentUpdateRule = rule.Rule{
 	Name:   "react/no-redundant-should-component-update",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "shouldComponentUpdate") ||
+			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "PureComponent") {
+			return nil
+		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
 
 		check := func(node *ast.Node) {
 			if !reactutil.ExtendsReactPureComponent(node, pragma) {
@@ -62,7 +68,7 @@ var NoRedundantShouldComponentUpdateRule = rule.Rule{
 				return
 			}
 			name := classDisplayName(node)
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noShouldCompUpdate",
 				Description: name + " does not need shouldComponentUpdate when extending React.PureComponent.",
 			})

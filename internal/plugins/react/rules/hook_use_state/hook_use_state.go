@@ -280,6 +280,10 @@ var HookUseStateRule = rule.Rule{
 	Name:   "react/hook-use-state",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "useState") {
+			return nil
+		}
+		ruleCtx := ctx
 		allowDestructuredState := false
 		if len(options) > 0 {
 			if option, ok := options[0].(map[string]any); ok {
@@ -299,8 +303,8 @@ var HookUseStateRule = rule.Rule{
 				// Collect every import once, including nested and later imports,
 				// without making it visible to the hook matcher before its visit.
 				// This keeps interleaved imports/calls from rebuilding the analysis.
-				if ctx.SourceFile != nil {
-					utils.VisitDescendants(ctx.SourceFile.AsNode(), func(node *ast.Node) bool {
+				if ruleCtx.SourceFile != nil {
+					utils.VisitDescendants(ruleCtx.SourceFile.AsNode(), func(node *ast.Node) bool {
 						if node.Kind != ast.KindImportDeclaration {
 							return true
 						}
@@ -314,7 +318,7 @@ var HookUseStateRule = rule.Rule{
 						return false
 					})
 				}
-				manager := scopeAnalysis.References(ctx, referenceNames)
+				manager := scopeAnalysis.References(ruleCtx, referenceNames)
 				referenceScopes = make(map[*ast.Node]*scope.Scope, len(manager.References))
 				for _, reference := range manager.References {
 					referenceScopes[reference.Identifier] = reference.From
@@ -350,7 +354,7 @@ var HookUseStateRule = rule.Rule{
 				// directly initialized by the variable declarator upstream.
 				callee := utils.ESTreeCallCallee(node.AsCallExpression().Expression)
 				if ast.IsOptionalChain(node) || ast.IsOptionalChain(callee) {
-					ctx.ReportNode(node, useStateErrorMessage())
+					ruleCtx.ReportNode(node, useStateErrorMessage())
 					return
 				}
 				parent := utils.ESTreeParent(node)
@@ -358,13 +362,13 @@ var HookUseStateRule = rule.Rule{
 					return
 				}
 				if parent == nil || parent.Kind != ast.KindVariableDeclaration {
-					ctx.ReportNode(node, useStateErrorMessage())
+					ruleCtx.ReportNode(node, useStateErrorMessage())
 					return
 				}
 				decl := parent.AsVariableDeclaration()
 				pattern := decl.Name()
 				if pattern == nil || pattern.Kind != ast.KindArrayBindingPattern {
-					ctx.ReportNode(node, useStateErrorMessage())
+					ruleCtx.ReportNode(node, useStateErrorMessage())
 					return
 				}
 				elements := pattern.AsBindingPattern().Elements.Nodes
@@ -387,16 +391,16 @@ var HookUseStateRule = rule.Rule{
 				}
 				// TSESTree includes the declaration's type annotation in the
 				// ArrayPattern range used by both reports and suggestions.
-				patternRange := utils.TrimNodeTextRange(ctx.SourceFile, pattern)
+				patternRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, pattern)
 				if annotation := utils.ESTreeType(parent); annotation != nil {
 					patternRange = patternRange.WithEnd(annotation.End())
 				}
 				if onlyDestructuredValue {
-					ctx.ReportRange(patternRange, destructuredStateErrorMessage())
+					ruleCtx.ReportRange(patternRange, destructuredStateErrorMessage())
 					return
 				}
 
-				ctx.ReportRangeWithDeferredSuggestions(patternRange, useStateErrorMessage(), func() []rule.RuleSuggestion {
+				ruleCtx.ReportRangeWithDeferredSuggestions(patternRange, useStateErrorMessage(), func() []rule.RuleSuggestion {
 					suggestions := make([]rule.RuleSuggestion, 0, 2)
 					if isPresentBinding(value) && len(elements) == 1 && node.AsCallExpression().Arguments != nil && len(node.AsCallExpression().Arguments.Nodes) == 1 {
 						argument := node.AsCallExpression().Arguments.Nodes[0]
@@ -426,7 +430,7 @@ var HookUseStateRule = rule.Rule{
 						}
 						fixes = append(fixes,
 							rule.RuleFixReplaceRange(patternRange, memoValueName),
-							rule.RuleFixReplace(ctx.SourceFile, node, memoName+"(() => "+utils.TrimmedNodeText(ctx.SourceFile, utils.ESTreeRuntimeExpression(argument))+
+							rule.RuleFixReplace(ruleCtx.SourceFile, node, memoName+"(() => "+utils.TrimmedNodeText(ruleCtx.SourceFile, utils.ESTreeRuntimeExpression(argument))+
 								", [])"),
 						)
 						suggestions = append(suggestions, rule.RuleSuggestion{Message: suggestMemoMessage(), FixesArr: fixes})

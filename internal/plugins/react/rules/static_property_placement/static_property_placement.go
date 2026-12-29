@@ -59,6 +59,31 @@ func parseOptions(raw []any) options {
 	return o
 }
 
+var defaultOptions = options{
+	defaultPosition: staticPublicField,
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) options {
+	if len(raw) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, raw, func() options {
+		return parseOptions(raw)
+	})
+}
+
+var staticPlacementCandidateNames = []string{
+	"childContextTypes",
+	"contextTypes",
+	"contextType",
+	"defaultProps",
+	"displayName",
+	"propTypes",
+	"getDefaultProps",
+	"props",
+	"context",
+}
+
 func (o options) position(name string) string {
 	if position, ok := o.overrides[name]; ok {
 		return position
@@ -395,8 +420,13 @@ var StaticPropertyPlacementRule = rule.Rule{
 	Name:   "react/static-property-placement",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		o := parseOptions(rawOptions)
-		resolver := componentResolver{ctx: ctx, pragma: reactutil.GetReactPragmaFromContext(ctx)}
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent") ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, staticPlacementCandidateNames...) {
+			return nil
+		}
+		ruleCtx := ctx
+		o := getOptions(ruleCtx, rawOptions)
+		resolver := componentResolver{ctx: ruleCtx, pragma: reactutil.GetReactPragmaFromContext(ruleCtx)}
 		checkClassMember := func(node *ast.Node) {
 			if !utils.IsPlainClassMember(node) {
 				return
@@ -414,7 +444,7 @@ var StaticPropertyPlacementRule = rule.Rule{
 				return
 			}
 			if resolver.isReactComponent(reactutil.EnclosingClass(node)) {
-				ctx.ReportNode(node, placementMessages[expected][name])
+				ruleCtx.ReportNode(node, placementMessages[expected][name])
 			}
 		}
 		checkAssignment := func(node *ast.Node) {
@@ -435,7 +465,7 @@ var StaticPropertyPlacementRule = rule.Rule{
 				return
 			}
 			if resolver.related(node) {
-				ctx.ReportNode(node, placementMessages[expected][name])
+				ruleCtx.ReportNode(node, placementMessages[expected][name])
 			}
 		}
 		return rule.RuleListeners{

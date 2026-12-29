@@ -152,6 +152,10 @@ var ForbidForeignPropTypesRule = rule.Rule{
 	Name:   "react/forbid-foreign-prop-types",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		msg := rule.RuleMessage{
 			Id:          "forbiddenPropType",
@@ -168,7 +172,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 				}
 				name := node.AsQualifiedName().Right
 				if name.Text() == "propTypes" && !isAllowedAssignment(node, opts.allowInPropTypes) {
-					ctx.ReportNode(name, msg)
+					ruleCtx.ReportNode(name, msg)
 				}
 			},
 
@@ -194,7 +198,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 				if isAllowedAssignment(node, opts.allowInPropTypes) {
 					return
 				}
-				ctx.ReportNode(name, msg)
+				ruleCtx.ReportNode(name, msg)
 			},
 
 			// Bracketed access `<expr>['propTypes']`. ESTree's
@@ -222,7 +226,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 				if isAllowedAssignment(node, opts.allowInPropTypes) {
 					return
 				}
-				ctx.ReportNode(arg, msg)
+				ruleCtx.ReportNode(arg, msg)
 			},
 
 			// Object destructuring in declaration form: `var { propTypes }
@@ -235,7 +239,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 					return
 				}
 				if match := findPropTypesKey(bp.Elements.Nodes); match != nil {
-					ctx.ReportNode(match, msg)
+					ruleCtx.ReportNode(match, msg)
 				}
 			},
 
@@ -261,7 +265,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 					return
 				}
 				if match := findPropTypesKey(obj.Properties.Nodes); match != nil {
-					ctx.ReportNode(match, msg)
+					ruleCtx.ReportNode(match, msg)
 				}
 			},
 		}

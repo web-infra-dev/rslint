@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -98,11 +99,27 @@ func parseEntities(options []any) []entity {
 	return result
 }
 
+type parsedEntities struct {
+	entities []entity
+}
+
+func getEntities(ctx rule.RuleContext, options []any) []entity {
+	if len(options) == 0 {
+		return defaultEntities
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedEntities {
+		return parsedEntities{entities: parseEntities(options)}
+	}).entities
+}
+
 var NoUnescapedEntitiesRule = rule.Rule{
 	Name:   "react/no-unescaped-entities",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		entities := parseEntities(options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		entities := getEntities(ctx, options)
 		if len(entities) == 0 {
 			return nil
 		}

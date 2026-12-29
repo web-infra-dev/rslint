@@ -905,8 +905,15 @@ var NoUnusedStateRule = rule.Rule{
 	Name:   "react/no-unused-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
+		hasES6 := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
+		hasES5 := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		if (!hasES6 && !hasES5) ||
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "state", "setState", "getInitialState") {
+			return nil
+		}
+		ruleCtx := ctx
+		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
 
 		processComponent := func(ci *classInfo) {
 			if ci.abandoned {
@@ -914,7 +921,7 @@ var NoUnusedStateRule = rule.Rule{
 			}
 			for _, field := range ci.stateFields {
 				if !ci.usedFields[field.name] {
-					ctx.ReportNode(field.node, rule.RuleMessage{
+					ruleCtx.ReportNode(field.node, rule.RuleMessage{
 						Id:          "unusedStateField",
 						Description: fmt.Sprintf("Unused state field: '%s'", field.name),
 					})
@@ -922,24 +929,21 @@ var NoUnusedStateRule = rule.Rule{
 			}
 		}
 
-		return rule.RuleListeners{
-			ast.KindClassDeclaration: func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasES6 {
+			checkClass := func(node *ast.Node) {
 				if !reactutil.ExtendsReactComponent(node, pragma) {
 					return
 				}
-				ci := newClassInfo(ctx.TypeChecker)
+				ci := newClassInfo(ruleCtx.TypeChecker)
 				walkES6Component(ci, node)
 				processComponent(ci)
-			},
-			ast.KindClassExpression: func(node *ast.Node) {
-				if !reactutil.ExtendsReactComponent(node, pragma) {
-					return
-				}
-				ci := newClassInfo(ctx.TypeChecker)
-				walkES6Component(ci, node)
-				processComponent(ci)
-			},
-			ast.KindCallExpression: func(node *ast.Node) {
+			}
+			listeners[ast.KindClassDeclaration] = checkClass
+			listeners[ast.KindClassExpression] = checkClass
+		}
+		if hasES5 {
+			listeners[ast.KindCallExpression] = func(node *ast.Node) {
 				call := node.AsCallExpression()
 				if !reactutil.IsCreateClassCall(call, pragma, createClass) {
 					return
@@ -951,10 +955,11 @@ var NoUnusedStateRule = rule.Rule{
 				if arg.Kind != ast.KindObjectLiteralExpression {
 					return
 				}
-				ci := newClassInfo(ctx.TypeChecker)
+				ci := newClassInfo(ruleCtx.TypeChecker)
 				walkES5Component(ci, arg)
 				processComponent(ci)
-			},
+			}
 		}
+		return listeners
 	},
 }

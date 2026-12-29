@@ -85,11 +85,15 @@ var NoNoninteractiveTabindexRule = rule.Rule{
 	Name:   "jsx-a11y/no-noninteractive-tabindex",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := getOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).
-		sourceText := ctx.SourceFile.Text()
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		sourceText := ruleCtx.SourceFile.Text()
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -155,7 +159,7 @@ var NoNoninteractiveTabindexRule = rule.Rule{
 			// nullLike arm therefore unconditionally reports (`0 >= 0` is
 			// true). The hasTabIndex arm compares the resolved number.
 			if (hasTabIndex && tabIndex >= 0) || nullLike {
-				ctx.ReportNode(tabIndexProp, rule.RuleMessage{
+				ruleCtx.ReportNode(tabIndexProp, rule.RuleMessage{
 					Id:          "noNoninteractiveTabindex",
 					Description: errorMessage,
 				})

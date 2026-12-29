@@ -113,8 +113,12 @@ var NoNoninteractiveElementToInteractiveRoleRule = rule.Rule{
 	Name:   "jsx-a11y/no-noninteractive-element-to-interactive-role",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := getOptions(ctx, rawOptions)
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions)
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -170,7 +174,7 @@ var NoNoninteractiveElementToInteractiveRoleRule = rule.Rule{
 				// FIRST occurrence's value.
 				if jsxa11yutil.IsNonInteractiveElement(elementType, attrs) &&
 					jsxa11yutil.IsInteractiveRole(elementType, attrs) {
-					ctx.ReportNode(attr, rule.RuleMessage{
+					ruleCtx.ReportNode(attr, rule.RuleMessage{
 						Id:          "noNoninteractiveElementToInteractiveRole",
 						Description: errorMessage,
 					})

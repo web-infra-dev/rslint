@@ -25,6 +25,10 @@ var NoAccessKeyRule = rule.Rule{
 	Name:   "jsx-a11y/no-access-key",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
 			accessKeyAttr := jsxa11yutil.FindAttributeByName(attrs, "accesskey")
@@ -43,7 +47,7 @@ var NoAccessKeyRule = rule.Rule{
 			if !jsxa11yutil.PropValueIsTruthy(accessKeyAttr) {
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noAccessKey",
 				Description: errorMessage,
 			})

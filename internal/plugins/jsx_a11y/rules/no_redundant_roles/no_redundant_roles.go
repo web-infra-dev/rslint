@@ -97,12 +97,29 @@ func parseOptions(raw []any) map[string][]string {
 	return out
 }
 
+type parsedOptions struct {
+	allowed map[string][]string
+}
+
+func getOptions(ctx rule.RuleContext, raw []any) parsedOptions {
+	if len(raw) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, raw, func() parsedOptions {
+		return parsedOptions{allowed: parseOptions(raw)}
+	})
+}
+
 var NoRedundantRolesRule = rule.Rule{
 	Name:   "jsx-a11y/no-redundant-roles",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		elemSettings := jsxa11yutil.GetElementTypeSettings(ctx)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, rawOptions).allowed
+		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)
 
 		check := func(node *ast.Node) {
 			attrs := reactutil.GetJsxElementAttributes(node)
@@ -148,7 +165,7 @@ var NoRedundantRolesRule = rule.Rule{
 				}
 			}
 
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "noRedundantRoles",
 				Description: errorMessage(elementType, ecmascript.StringToLowerCase(implicitRole)),
 			})

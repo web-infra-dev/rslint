@@ -240,56 +240,64 @@ func errorMessage(words []string) string {
 	)
 }
 
-type options struct {
-	// words is the active ambiguous-phrase list. Defaults to
-	// `defaultAmbiguousWords` when the option is absent or unparseable.
-	words []string
+type parsedOptions struct {
+	ambiguousWords map[string]struct{}
+	message        string
 }
 
-func parseOptions(raw []any) options {
-	opts := options{words: defaultAmbiguousWords}
+var defaultParsedOptions = buildParsedOptions(defaultAmbiguousWords)
+
+func buildParsedOptions(words []string) parsedOptions {
+	ambiguousWords := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		ambiguousWords[w] = struct{}{}
+	}
+	return parsedOptions{
+		ambiguousWords: ambiguousWords,
+		message:        errorMessage(words),
+	}
+}
+
+func getParsedOptions(ctx rule.RuleContext, raw []any) parsedOptions {
 	if len(raw) == 0 {
-		return opts
+		return defaultParsedOptions
 	}
-	m, _ := raw[0].(map[string]interface{})
-	// Upstream: `const { words = DEFAULT_AMBIGUOUS_WORDS } = options;`. The
-	// destructuring default only kicks in when `words` is `undefined`. An
-	// explicit `[]` REPLACES the defaults and disables the rule for that run
-	// (no phrase can ever match the empty Set). Mirror with a presence check
-	// — StringSliceOption returns nil for non-array values (keep defaults)
-	// and a (possibly empty) []string for any present array (use as-is).
-	if rawWords, ok := m["words"]; ok {
-		if w := jsxa11yutil.StringSliceOption(rawWords); w != nil {
-			opts.words = w
+	return rule.CachedByOptions(ctx, raw, func() parsedOptions {
+		m, _ := raw[0].(map[string]interface{})
+		// Upstream: `const { words = DEFAULT_AMBIGUOUS_WORDS } = options;`. The
+		// destructuring default only kicks in when `words` is `undefined`. An
+		// explicit `[]` REPLACES the defaults and disables the rule for that run
+		// (no phrase can ever match the empty Set). Mirror with a presence check
+		// — StringSliceOption returns nil for non-array values (keep defaults)
+		// and a (possibly empty) []string for any present array (use as-is).
+		if rawWords, ok := m["words"]; ok {
+			if w := jsxa11yutil.StringSliceOption(rawWords); w != nil {
+				return buildParsedOptions(w)
+			}
 		}
-	}
-	return opts
+		return defaultParsedOptions
+	})
 }
 
 var AnchorAmbiguousTextRule = rule.Rule{
 	Name:   "jsx-a11y/anchor-ambiguous-text",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-
-		// Pre-build the lookup set so each check is O(1) on the wordlist.
-		// Upstream uses `new Set(words)` for the same reason.
-		ambiguousWords := make(map[string]struct{}, len(opts.words))
-		for _, w := range opts.words {
-			ambiguousWords[w] = struct{}{}
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
 		}
+		ruleCtx := ctx
+		parsed := getParsedOptions(ruleCtx, rawOptions)
 
 		// Empty wordlist — the lookup can never hit. Skip the per-element
 		// elementType call entirely. Matches upstream's behavior for the
 		// `{ words: [] }` "disable" idiom but avoids the per-listener
 		// overhead on large files.
-		if len(ambiguousWords) == 0 {
-			return rule.RuleListeners{}
+		if len(parsed.ambiguousWords) == 0 {
+			return nil
 		}
 
-		message := errorMessage(opts.words)
-
-		elementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
+		elementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(node *ast.Node) {
 			// Upstream's `typesToValidate = ['a']` is a single literal — the
@@ -301,12 +309,12 @@ var AnchorAmbiguousTextRule = rule.Rule{
 				return
 			}
 			nodeText := getAccessibleChildText(jsxa11yutil.JsxAccessibleChildRoot(node), elementType)
-			if _, ok := ambiguousWords[nodeText]; !ok {
+			if _, ok := parsed.ambiguousWords[nodeText]; !ok {
 				return
 			}
-			ctx.ReportNode(node, rule.RuleMessage{
+			ruleCtx.ReportNode(node, rule.RuleMessage{
 				Id:          "anchorAmbiguousText",
-				Description: message,
+				Description: parsed.message,
 			})
 		}
 

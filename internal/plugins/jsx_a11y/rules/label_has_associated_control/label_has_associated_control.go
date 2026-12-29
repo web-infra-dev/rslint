@@ -210,7 +210,11 @@ var LabelHasAssociatedControlRule = rule.Rule{
 	Name:   "jsx-a11y/label-has-associated-control",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		parsed := getParsedOptions(ctx, rawOptions)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		parsed := getParsedOptions(ruleCtx, rawOptions)
 		opts := parsed.options
 		labelPatterns := parsed.labelPatterns
 		controlPatterns := parsed.controlPatterns
@@ -219,9 +223,9 @@ var LabelHasAssociatedControlRule = rule.Rule{
 		// `htmlForAttributes = settings['jsx-a11y']?.attributes?.for ?? ['htmlFor']`.
 		// Keep settings outside CachedByOptions because options cache is keyed
 		// solely on rule options, not ctx.Settings.
-		htmlForAttributes := resolveHtmlForAttributes(ctx.Settings)
+		htmlForAttributes := resolveHtmlForAttributes(ruleCtx.Settings)
 
-		getElementType := jsxa11yutil.GetElementTypeSettings(ctx).ElementType
+		getElementType := jsxa11yutil.GetElementTypeSettings(ruleCtx).ElementType
 
 		check := func(elementNode *ast.Node) {
 			opening, openingAttrs := jsxa11yutil.OpeningElementOf(elementNode)
@@ -273,7 +277,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			hasAccessibleLabel := jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType, &globCache)
 
 			if !hasAccessibleLabel {
-				ctx.ReportNode(opening, rule.RuleMessage{
+				ruleCtx.ReportNode(opening, rule.RuleMessage{
 					Id:          idAccessibleLabel,
 					Description: msgAccessibleLabel,
 				})
@@ -283,28 +287,28 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			switch opts.assert {
 			case idHtmlFor:
 				if !hasHtmlFor {
-					ctx.ReportNode(opening, rule.RuleMessage{
+					ruleCtx.ReportNode(opening, rule.RuleMessage{
 						Id:          idHtmlFor,
 						Description: msgHtmlFor,
 					})
 				}
 			case idNesting:
 				if !hasNestedControl {
-					ctx.ReportNode(opening, rule.RuleMessage{
+					ruleCtx.ReportNode(opening, rule.RuleMessage{
 						Id:          idNesting,
 						Description: msgNesting,
 					})
 				}
 			case idBoth:
 				if !hasHtmlFor || !hasNestedControl {
-					ctx.ReportNode(opening, rule.RuleMessage{
+					ruleCtx.ReportNode(opening, rule.RuleMessage{
 						Id:          idBoth,
 						Description: msgBoth,
 					})
 				}
 			case idEither:
 				if !hasHtmlFor && !hasNestedControl {
-					ctx.ReportNode(opening, rule.RuleMessage{
+					ruleCtx.ReportNode(opening, rule.RuleMessage{
 						Id:          idEither,
 						Description: msgEither,
 					})

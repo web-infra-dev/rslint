@@ -172,7 +172,11 @@ var JsxPascalCaseRule = rule.Rule{
 	Name:   "react/jsx-pascal-case",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		cfg := getOptions(ctx, options)
+		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			return nil
+		}
+		ruleCtx := ctx
+		cfg := getOptions(ruleCtx, options)
 		var globCache minimatch3.GlobMatcherCache
 
 		check := func(element *ast.Node) {
@@ -218,7 +222,7 @@ var JsxPascalCaseRule = rule.Rule{
 						msgId = "usePascalOrSnakeCase"
 						msg = msgUsePascalOrSnakeCase
 					}
-					ctx.ReportNode(element, rule.RuleMessage{
+					ruleCtx.ReportNode(element, rule.RuleMessage{
 						Id:          msgId,
 						Description: strings.ReplaceAll(msg, "{{name}}", splitName),
 					})
