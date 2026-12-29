@@ -63,10 +63,15 @@ var PreferRegexpTestRule = rule.Rule{
 				autofix.evaluator = evaluator
 				types = &expressionTypes{ctx: ctx, evaluator: evaluator, visiting: make(map[*ast.Symbol]bool)}
 			}
-			stringType, regexpType := types.expression(stringNode), types.expression(regexpNode)
+			stringType, stringCyclic := types.expression(stringNode)
+			regexpType, regexpCyclic := types.expression(regexpNode)
 			if stringType == typeOther || stringType == typeRegExp || stringType == typeRegExpOrOther ||
 				regexpType == typeOther || regexpType == typeString || regexpType == typeStringOrOther {
 				return
+			}
+			receiverCyclic := stringCyclic
+			if method == "exec" {
+				receiverCyclic = regexpCyclic
 			}
 			buildFix := func() []rule.RuleFix {
 				var fixes []rule.RuleFix
@@ -91,7 +96,7 @@ var PreferRegexpTestRule = rule.Rule{
 			// Edit policy belongs to the rule. The evaluator only supplies a
 			// safe static RegExp value, without exposing its internal objects.
 			ctx.ReportNodeWithDeferredFixesAndSuggestions(report, message(id), func() []rule.RuleFix {
-				if length != nil || !canRemoveSearchTail(ctx, node, search) || !autofix.canFix(regexpNode, search != nil) {
+				if length != nil || receiverCyclic || !canRemoveSearchTail(ctx, node, search) || !autofix.canFix(regexpNode, search != nil) {
 					return nil
 				}
 				return buildFix()
@@ -102,7 +107,7 @@ var PreferRegexpTestRule = rule.Rule{
 							return nil
 						}
 					}
-				} else if !canRemoveSearchTail(ctx, node, search) || autofix.canFix(regexpNode, search != nil) {
+				} else if !canRemoveSearchTail(ctx, node, search) || (!receiverCyclic && autofix.canFix(regexpNode, search != nil)) {
 					return nil
 				}
 				return []rule.RuleSuggestion{{Message: message("suggestion"), FixesArr: buildFix()}}

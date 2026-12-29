@@ -28,16 +28,16 @@ type expressionTypes struct {
 	visiting  map[*ast.Symbol]bool
 }
 
-func (types *expressionTypes) expression(node *ast.Node) expressionType {
+func (types *expressionTypes) expression(node *ast.Node) (expressionType, bool) {
 	node = utils.ESTreeRuntimeExpression(node)
 	if node == nil {
-		return typeUnknown
+		return typeUnknown, false
 	}
 	if node.Kind == ast.KindRegularExpressionLiteral || (node.Kind == ast.KindNewExpression && ast.IsIdentifier(utils.ESTreeCallCallee(node.Expression())) && utils.ESTreeCallCallee(node.Expression()).Text() == "RegExp") {
-		return typeRegExp
+		return typeRegExp, false
 	}
 	if unicornutil.IsString(types.ctx, node, types.evaluator) {
-		return typeString
+		return typeString, false
 	}
 	switch node.Kind {
 	case ast.KindIdentifier:
@@ -47,21 +47,27 @@ func (types *expressionTypes) expression(node *ast.Node) expressionType {
 				declaration := symbol.Declarations()[0]
 				if declaration.Kind == ast.KindParameter || declaration.Kind == ast.KindVariableDeclaration || declaration.Kind == ast.KindBindingElement {
 					if result := annotationType(declaration.Type()); result != typeUnknown {
-						return result
+						return result, false
 					}
 				}
 				if declaration.Kind == ast.KindVariableDeclaration && declaration.Parent != nil && ast.IsVariableDeclarationList(declaration.Parent) && ast.IsVarConst(declaration.Parent) && declaration.AsVariableDeclaration().Initializer != nil {
 					types.visiting[symbol] = true
 					defer delete(types.visiting, symbol)
-					return types.expression(declaration.AsVariableDeclaration().Initializer)
+					if result, cyclic := types.expression(declaration.AsVariableDeclaration().Initializer); result != typeUnknown || cyclic {
+						return result, cyclic
+					}
+					return types.checkerType(node)
 				}
 			}
 		}
 	case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
 		if result := annotationType(node.Type()); result != typeUnknown {
-			return result
+			return result, false
 		}
-		return types.expression(node.Expression())
+		if result, cyclic := types.expression(node.Expression()); result != typeUnknown || cyclic {
+			return result, cyclic
+		}
+		return types.checkerType(node)
 	case ast.KindNonNullExpression:
 		return types.expression(node.Expression())
 	case ast.KindBinaryExpression:
@@ -70,36 +76,42 @@ func (types *expressionTypes) expression(node *ast.Node) expressionType {
 		}
 	case ast.KindConditionalExpression:
 		conditional := node.AsConditionalExpression()
-		return combineTypes([]expressionType{types.expression(conditional.WhenTrue), types.expression(conditional.WhenFalse)}, false)
+		whenTrue, trueCyclic := types.expression(conditional.WhenTrue)
+		whenFalse, falseCyclic := types.expression(conditional.WhenFalse)
+		return combineTypes([]expressionType{whenTrue, whenFalse}, false), trueCyclic || falseCyclic
 	}
 	if value, known := types.evaluator.EvalValueIfNoSideEffects(node); known {
 		if _, text := value.(string); text {
-			return typeString
+			return typeString, false
 		}
 		if staticeval.IsPrimitiveStaticValue(value) {
 			text, convertible := types.evaluator.EvalToString(node)
 			if !convertible || text != "undefined" || node.Kind == ast.KindVoidExpression || (ast.IsIdentifier(node) && node.Text() == "undefined") {
-				return typeOther
+				return typeOther, false
 			}
 		}
 		if _, _, regex := types.evaluator.EvalRegExp(node); regex {
-			return typeRegExp
+			return typeRegExp, false
 		}
 	} else if types.evaluator.HasNonUndefinedValueIgnoringPropertyMutations(node) {
 		// A folded value behind a mutable member is evidence of an incompatible
 		// receiver, never evidence that moving it is safe.
-		return typeOther
+		return typeOther, false
 	}
 	switch node.Kind {
 	case ast.KindNullKeyword, ast.KindArrayLiteralExpression, ast.KindArrowFunction, ast.KindClassExpression, ast.KindFunctionExpression, ast.KindObjectLiteralExpression:
-		return typeOther
+		return typeOther, false
 	}
+	return types.checkerType(node)
+}
+
+func (types *expressionTypes) checkerType(node *ast.Node) (expressionType, bool) {
 	// JavaScript parser services do not supply project types upstream. Authored
 	// TS annotations were handled above; only TS files use the optional checker.
 	if types.ctx.TypeChecker != nil && !ast.IsSourceFileJS(types.ctx.SourceFile) {
-		return checkerType(types.ctx, types.ctx.TypeChecker.GetTypeAtLocation(node))
+		return classifyCheckerType(types.ctx, types.ctx.TypeChecker.GetTypeAtLocation(node), nil)
 	}
-	return typeUnknown
+	return typeUnknown, false
 }
 
 func annotationType(node *ast.Node) expressionType {
@@ -179,11 +191,6 @@ func combineTypes(types []expressionType, intersection bool) expressionType {
 		return typeRegExp
 	}
 	return typeOther
-}
-
-func checkerType(ctx rule.RuleContext, t *checker.Type) expressionType {
-	kind, _ := classifyCheckerType(ctx, t, nil)
-	return kind
 }
 
 func classifyCheckerType(ctx rule.RuleContext, t *checker.Type, visited map[*checker.Type]struct{}) (expressionType, bool) {
