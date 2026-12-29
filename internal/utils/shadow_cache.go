@@ -138,11 +138,14 @@ type shadowScanKey struct {
 type shadowScanCache map[shadowScanKey]bool
 
 // Only local declaration scans are cached; entry-dependent scope decisions stay in the walk.
-func (cache *shadowScanCache) check(node *ast.Node, name string, kind shadowScanKind) bool {
+func (cache *shadowScanCache) checkBound(node *ast.Node, name string, kind shadowScanKind, bound bool, mayBind bool) bool {
 	if kind == shadowScanParameters && len(node.Parameters()) == 0 {
 		return false
 	}
 	if kind == shadowScanHoistedVar && node.Kind != ast.KindBlock {
+		if bound && !mayBind {
+			return false
+		}
 		return HasHoistedVarDeclaration(node, name)
 	}
 	key := shadowScanKey{node: node, name: name, kind: kind}
@@ -151,7 +154,12 @@ func (cache *shadowScanCache) check(node *ast.Node, name string, kind shadowScan
 			return result
 		}
 	}
-	result := scanShadowDeclarations(node, name, kind)
+	var result bool
+	if bound && !mayBind {
+		result = scanBoundForLoopFallback(node, name, kind)
+	} else {
+		result = scanShadowDeclarations(node, name, kind)
+	}
 	if cache != nil {
 		if *cache == nil {
 			*cache = make(shadowScanCache)
@@ -159,6 +167,26 @@ func (cache *shadowScanCache) check(node *ast.Node, name string, kind shadowScan
 		(*cache)[key] = result
 	}
 	return result
+}
+
+func scanBoundForLoopFallback(node *ast.Node, name string, kind shadowScanKind) bool {
+	switch kind {
+	case shadowScanFile:
+		sf := node.AsSourceFile()
+		return sf != nil && sf.Statements != nil && hasHoistedFunctionThroughForLoopInStatements(sf.Statements.Nodes, name)
+	case shadowScanBlock:
+		block := node.AsBlock()
+		return block != nil && block.Statements != nil && hasHoistedFunctionThroughForLoopInStatements(block.Statements.Nodes, name)
+	case shadowScanCaseBlock:
+		return hasHoistedFunctionThroughForLoopInCaseBlock(node, name)
+	case shadowScanModuleBlock:
+		block := node.AsModuleBlock()
+		return block != nil && block.Statements != nil && hasHoistedFunctionThroughForLoopInStatements(block.Statements.Nodes, name)
+	case shadowScanHoistedVar, shadowScanParameters:
+		return false
+	default:
+		panic("unknown shadow scan kind")
+	}
 }
 
 func scanShadowDeclarations(node *ast.Node, name string, kind shadowScanKind) bool {

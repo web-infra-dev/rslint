@@ -521,15 +521,15 @@ func (f testInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAcce
 	return f()
 }
 
-func TestPreloadGlobalsPreFiltersAbsentNamesAndPreservesLazyGlobals(t *testing.T) {
+func TestPreloadGlobalsSinglePassAndPreservesLazyGlobals(t *testing.T) {
 	largeBatch := make([]string, 0, maxSelectiveBatchNames+16)
 	for i := range maxSelectiveBatchNames + 14 {
 		largeBatch = append(largeBatch, fmt.Sprintf("Builtin%d", i))
 	}
 	largeBatch = append(largeBatch, "Array", "globalThis")
 
-	t.Run("zero present names avoids AST scan and lazy global loading", func(t *testing.T) {
-		ctx := trackerContext(`const x = 1; const y = helper(x);`)
+	t.Run("large batch with zero present builtins indexes in one AST pass with zero lazy global loading", func(t *testing.T) {
+		ctx := trackerContext(`const big = "` + strings.Repeat("x", 1<<16) + `"; const y = helper(big);`)
 		loads := 0
 		ctx.Globals = rule.NewLazyGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, nil, testInlineGlobalsLoader(func() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
 			loads++
@@ -537,11 +537,8 @@ func TestPreloadGlobalsPreFiltersAbsentNamesAndPreservesLazyGlobals(t *testing.T
 		}))
 		tracker := New(ctx)
 		tracker.PreloadGlobals(largeBatch...)
-		if tracker.names.allIndexed {
-			t.Fatal("absent batch must not trigger indexAllRemaining")
-		}
-		if tracker.names.scans != 0 {
-			t.Fatalf("scans = %d, want 0", tracker.names.scans)
+		if !tracker.names.allIndexed || tracker.names.scans != 0 {
+			t.Fatalf("allIndexed = %v, scans = %d; want true, 0 (single full AST pass)", tracker.names.allIndexed, tracker.names.scans)
 		}
 		for _, name := range largeBatch {
 			if tracker.HasGlobalReferenceCandidates(name) {
@@ -553,21 +550,51 @@ func TestPreloadGlobalsPreFiltersAbsentNamesAndPreservesLazyGlobals(t *testing.T
 		}
 	})
 
-	t.Run("single present builtin uses selective scan instead of indexAllRemaining", func(t *testing.T) {
-		ctx := trackerContext(`const x = 1; const arr = Array(1, 2);`)
+	t.Run("small batch caches misses in one selective AST pass without waking lazy globals", func(t *testing.T) {
+		ctx := trackerContext(`const x = 1; const y = helper(x);`)
+		loads := 0
+		ctx.Globals = rule.NewLazyGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, nil, testInlineGlobalsLoader(func() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+			loads++
+			return nil, nil
+		}))
+		tracker := New(ctx)
+		tracker.PreloadGlobals("Array", "Map", "Set")
+		if tracker.names.allIndexed || tracker.names.scans != 1 {
+			t.Fatalf("allIndexed = %v, scans = %d; want false, 1", tracker.names.allIndexed, tracker.names.scans)
+		}
+		for _, name := range []string{"Array", "Map", "Set"} {
+			if tracker.HasGlobalReferenceCandidates(name) {
+				t.Fatalf("unexpected candidate for %q", name)
+			}
+		}
+		if loads != 0 {
+			t.Fatalf("inline globals loader invoked %d times, want 0", loads)
+		}
+	})
+
+	t.Run("single present builtin in large batch only wakes lazy globals for found name", func(t *testing.T) {
+		ctx := trackerContext(`const big = "` + strings.Repeat("a", 1<<16) + `"; const arr = Array(1, 2);`)
+		loads := 0
+		ctx.Globals = rule.NewLazyGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, nil, testInlineGlobalsLoader(func() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
+			loads++
+			return nil, nil
+		}))
 		tracker := New(ctx)
 		tracker.PreloadGlobals(largeBatch...)
-		if tracker.names.allIndexed {
-			t.Fatal("single present builtin out of large batch must not trigger indexAllRemaining")
+		if loads != 0 {
+			t.Fatalf("PreloadGlobals woke inline globals loader %d times, want 0", loads)
 		}
-		if tracker.names.scans != 1 {
-			t.Fatalf("scans = %d, want 1", tracker.names.scans)
+		if tracker.HasGlobalReferenceCandidates("Builtin0") {
+			t.Fatal("unexpected Builtin0 reference candidate")
+		}
+		if loads != 0 {
+			t.Fatalf("absent candidate lookup woke inline globals loader %d times, want 0", loads)
 		}
 		if !tracker.HasGlobalReferenceCandidates("Array") {
 			t.Fatal("expected Array reference candidate")
 		}
-		if tracker.HasGlobalReferenceCandidates("Builtin0") {
-			t.Fatal("unexpected Builtin0 reference candidate")
+		if loads != 1 {
+			t.Fatalf("present candidate lookup invoked inline globals loader %d times, want 1", loads)
 		}
 	})
 
@@ -575,9 +602,6 @@ func TestPreloadGlobalsPreFiltersAbsentNamesAndPreservesLazyGlobals(t *testing.T
 		ctx := trackerContext(`\u0041\u0072\u0072\u0061\u0079(1, 2);`)
 		tracker := New(ctx)
 		tracker.PreloadGlobals(largeBatch...)
-		if tracker.names.allIndexed {
-			t.Fatal("single escaped builtin must not trigger indexAllRemaining")
-		}
 		if !tracker.HasGlobalReferenceCandidates("Array") {
 			t.Fatal("expected escaped Array reference candidate")
 		}

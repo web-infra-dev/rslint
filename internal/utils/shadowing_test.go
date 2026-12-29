@@ -1083,6 +1083,47 @@ function f() {
 `,
 			names: []string{"valid", "missing", "f"},
 		},
+		{
+			name:       "unbraced function inside non-lexical for/for-in/for-of loops hoists in bound AST",
+			fileName:   "/for_hoist.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+for (var k of [1]) if (k) function topForOf() { return 42; }
+for (var m in obj) if (m) function topForIn() { return 42; }
+for (var i = 0; i < 1; i++) if (i === 0) function topForVar() { return 42; }
+for (; cond;) if (cond) function topForNoInit() { return 42; }
+for (var a of [1]) for (var b of [2]) if (b) function nestedForOf() { return 42; }
+if (cond) lbl: while (cond) do for (var c in obj) if (c) function deepControlFlow() {} while (false);
+for (let lk of [1]) if (lk) function letForOfNoHoist() {}
+for (const ck of [1]) if (ck) function constForOfNoHoist() {}
+for (var bk of [1]) { if (bk) function bracedForOfNoHoist() {} }
+for (var ok of [1]) for (let innerLet of [2]) if (innerLet) function innerLetNoHoist() {}
+
+function insideFn() {
+  for (var fk of [1]) if (fk) function parseInt() { return 42; }
+  for (var fa of [1]) for (var fb of [2]) if (fb) function nestedFnParseInt() { return 42; }
+  for (let flk of [1]) if (flk) function letFnNoHoist() {}
+  switch (x) {
+    case 1:
+      for (var sk of [1]) if (sk) function caseForOfFn() {}
+    case 2:
+      use(caseForOfFn);
+  }
+  return parseInt("10", 2) + nestedFnParseInt() + letFnNoHoist();
+}
+
+use(
+  topForOf, topForIn, topForVar, topForNoInit, nestedForOf, deepControlFlow,
+  letForOfNoHoist, constForOfNoHoist, bracedForOfNoHoist, innerLetNoHoist,
+  parseInt, missing
+);
+`,
+			names: []string{
+				"topForOf", "topForIn", "topForVar", "topForNoInit", "nestedForOf", "deepControlFlow",
+				"letForOfNoHoist", "constForOfNoHoist", "bracedForOfNoHoist", "innerLetNoHoist",
+				"parseInt", "nestedFnParseInt", "letFnNoHoist", "caseForOfFn", "missing",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1132,6 +1173,78 @@ function f() {
 							boundIDs[i].Text(), boundIDs[i].Pos(), name, got, want)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestIsShadowedForLoopHoistedFunctionExplicitAnswers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		code string
+		want bool
+	}{
+		{
+			name: "top-level for-of var with unbraced if function",
+			code: `for (var k of [1]) if (k) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "function body for-of var with unbraced if function",
+			code: `function run() { for (var k of [1]) if (k) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: true,
+		},
+		{
+			name: "nested unbraced for-of var loops with unbraced if function",
+			code: `function run() { for (var a of [1]) for (var b of [2]) if (b) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: true,
+		},
+		{
+			name: "for-in var with unbraced if function",
+			code: `for (var k in obj) if (k) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "classic for var with unbraced if function",
+			code: `for (var i = 0; i < 1; i++) if (i === 0) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "classic for without initializer and unbraced if function",
+			code: `for (; cond;) if (cond) function parseInt() { return 42; } parseInt("10", 2);`,
+			want: true,
+		},
+		{
+			name: "for-of let does NOT hoist function out of loop",
+			code: `function run() { for (let k of [1]) if (k) function parseInt() { return 42; } return parseInt("10", 2); }`,
+			want: false,
+		},
+		{
+			name: "for-of var with braced body does NOT hoist function out of block",
+			code: `function run() { for (var k of [1]) { if (k) function parseInt() { return 42; } } return parseInt("10", 2); }`,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/for_hoist_case.js",
+				PathKey:  "/for_hoist_case.js",
+			}, tt.code, core.ScriptKindJS)
+			binder.BindSourceFile(sf)
+
+			call := findNodeWithText(t, sf, `parseInt("10", 2)`)
+			callee := call.AsCallExpression().Expression
+			if got := utils.IsShadowed(callee, "parseInt"); got != tt.want {
+				t.Fatalf("IsShadowed(bound) = %v, want %v", got, tt.want)
+			}
+			cache := utils.NewShadowCache(sf)
+			if got := cache.IsShadowed(callee, "parseInt"); got != tt.want {
+				t.Fatalf("ShadowCache.IsShadowed(bound) = %v, want %v", got, tt.want)
 			}
 		})
 	}
