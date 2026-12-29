@@ -94,33 +94,6 @@ type NodeConstructor = new (
   mask: number,
 ) => FrameNode;
 
-// A constructor per schema lets the runtime reserve a node's property storage
-// together. Only fields present on the wire get slots; optional fields stay
-// absent. These constructors capture schema constants, never a frame or AST.
-function makeFixedNodeConstructor(
-  type: string,
-  keys: readonly string[],
-): NodeConstructor {
-  function Node(
-    this: FrameNode,
-    start: number,
-    end: number,
-    loc: SourceLocation,
-  ): void {
-    this.type = type;
-    this.start = start;
-    this.end = end;
-    this.range = [start, end];
-    this.loc = loc;
-    for (let index = 0; index < keys.length; index++) {
-      this[keys[index]] = undefined;
-    }
-  }
-  // Plugins receive ordinary objects with the usual Object prototype.
-  Node.prototype = Object.prototype;
-  return Node as unknown as NodeConstructor;
-}
-
 function makeFallbackNodeConstructor(
   type: string,
   fields: readonly string[],
@@ -145,39 +118,65 @@ function makeFallbackNodeConstructor(
   return Node as unknown as NodeConstructor;
 }
 
-const NODE_CONSTRUCTORS = FRAME_SCHEMAS.map(([type, fields]) =>
-  makeFallbackNodeConstructor(type, fields),
-);
+// Keep node-constructor caching and creation on module-level class prototype
+// methods so production bundlers cannot inline the `Node` constructor function
+// into `decodeFrame` (which would otherwise capture `decodeFrame`'s V8 closure
+// context and pin the first input frame buffer inside the cache forever).
+class NodeConstructorCache {
+  private readonly fallback: readonly NodeConstructor[] = FRAME_SCHEMAS.map(
+    ([type, fields]) => makeFallbackNodeConstructor(type, fields),
+  );
+  // Keep the instance layout stable when a schema has different present fields
+  // (for example JS and TS identifiers). Only schema keys are cached, never
+  // frame data. Unexpected combinations use the generic constructor after
+  // eight variants rather than growing a cache.
+  private readonly variants: ReadonlyArray<Map<number, NodeConstructor>> =
+    FRAME_SCHEMAS.map(() => new Map<number, NodeConstructor>());
 
-// Keep the instance layout stable when a schema has different present fields
-// (for example JS and TS identifiers). Sharing one constructor across those
-// shapes can retain unused in-object slots or move later fields out of line.
-// Only schema keys are cached, never frame data. Unexpected combinations use
-// the generic constructor after eight variants rather than growing a cache.
-const NODE_VARIANTS = FRAME_SCHEMAS.map(
-  () => new Map<number, NodeConstructor>(),
-);
+  private makeFixed(type: string, keys: readonly string[]): NodeConstructor {
+    function Node(
+      this: FrameNode,
+      start: number,
+      end: number,
+      loc: SourceLocation,
+    ): void {
+      this.type = type;
+      this.start = start;
+      this.end = end;
+      this.range = [start, end];
+      this.loc = loc;
+      for (let index = 0; index < keys.length; index++) {
+        this[keys[index]] = undefined;
+      }
+    }
+    // Plugins receive ordinary objects with the usual Object prototype.
+    Node.prototype = Object.prototype;
+    return Node as unknown as NodeConstructor;
+  }
 
-function resolveNodeConstructor(typeID: number, mask: number): NodeConstructor {
-  const variants = NODE_VARIANTS[typeID];
-  const cached = variants.get(mask);
-  if (cached) return cached;
-  if (variants.size === 8) return NODE_CONSTRUCTORS[typeID];
-  const schema = FRAME_SCHEMAS[typeID];
-  const type = schema[0],
-    fields = schema[1];
-  const keys: string[] = [];
-  for (let index = 0; index < fields.length; index++) {
-    if ((mask & (1 << index)) !== 0) keys.push(fields[index]);
+  resolve(typeID: number, mask: number): NodeConstructor {
+    const variants = this.variants[typeID];
+    const cached = variants.get(mask);
+    if (cached) return cached;
+    if (variants.size === 8) return this.fallback[typeID];
+    const schema = FRAME_SCHEMAS[typeID];
+    const type = schema[0],
+      fields = schema[1];
+    const keys: string[] = [];
+    for (let index = 0; index < fields.length; index++) {
+      if ((mask & (1 << index)) !== 0) keys.push(fields[index]);
+    }
+    if ((mask & (1 << fields.length)) !== 0) {
+      keys.push(typeID === LITERAL_TYPE_ID ? 'regex' : 'value');
+    }
+    keys.push('parent');
+    const constructor = this.makeFixed(type, keys);
+    variants.set(mask, constructor);
+    return constructor;
   }
-  if ((mask & (1 << fields.length)) !== 0) {
-    keys.push(typeID === LITERAL_TYPE_ID ? 'regex' : 'value');
-  }
-  keys.push('parent');
-  const constructor = makeFixedNodeConstructor(type, keys);
-  variants.set(mask, constructor);
-  return constructor;
 }
+
+const nodeConstructorCache = new NodeConstructorCache();
 
 export class FrameCancelled extends Error {}
 
@@ -237,40 +236,55 @@ function materializeFrameComments(
   return out;
 }
 
-// Build the returned DecodedFrame in an isolated module-level scope so V8's
-// closure context for the lazy `comments` getter captures only `commentData`,
-// `text`, and `cachedComments` — never `decodeFrame`'s input buffer or scratch.
-function createDecodedFrame(
-  ast: ESTreeNode,
-  nodes: ReadonlyArray<ESTreeNode | undefined>,
-  text: string,
-  utf16ToByte: number[] | undefined,
-  hasBOM: boolean,
-  lineStarts: number[],
-  tokenTypes: Uint8Array,
-  tokenStarts: Uint32Array,
-  tokenEnds: Uint32Array,
-  commentData: Uint32Array,
-): DecodedFrame {
-  let cachedComments: FrameComment[] | undefined;
-  return {
-    ast,
-    nodes,
-    text,
-    utf16ToByte,
-    hasBOM,
-    lineStarts,
-    tokenTypes,
-    tokenStarts,
-    tokenEnds,
-    commentData,
-    get comments(): FrameComment[] {
-      if (cachedComments === undefined) {
-        cachedComments = materializeFrameComments(commentData, text);
-      }
-      return cachedComments;
-    },
-  };
+// Implement DecodedFrame with a module-level prototype getter so production
+// bundlers cannot inline `get comments()` into `decodeFrame` and capture the
+// input ArrayBuffer or decoder scratch inside V8's closure context.
+class DecodedFrameImpl implements DecodedFrame {
+  ast: ESTreeNode;
+  nodes: ReadonlyArray<ESTreeNode | undefined>;
+  text: string;
+  utf16ToByte?: number[];
+  hasBOM: boolean;
+  lineStarts: number[];
+  tokenTypes: Uint8Array;
+  tokenStarts: Uint32Array;
+  tokenEnds: Uint32Array;
+  commentData: Uint32Array;
+  #cachedComments?: FrameComment[];
+
+  constructor(
+    ast: ESTreeNode,
+    nodes: ReadonlyArray<ESTreeNode | undefined>,
+    text: string,
+    utf16ToByte: number[] | undefined,
+    hasBOM: boolean,
+    lineStarts: number[],
+    tokenTypes: Uint8Array,
+    tokenStarts: Uint32Array,
+    tokenEnds: Uint32Array,
+    commentData: Uint32Array,
+  ) {
+    this.ast = ast;
+    this.nodes = nodes;
+    this.text = text;
+    this.utf16ToByte = utf16ToByte;
+    this.hasBOM = hasBOM;
+    this.lineStarts = lineStarts;
+    this.tokenTypes = tokenTypes;
+    this.tokenStarts = tokenStarts;
+    this.tokenEnds = tokenEnds;
+    this.commentData = commentData;
+  }
+
+  get comments(): FrameComment[] {
+    if (this.#cachedComments === undefined) {
+      this.#cachedComments = materializeFrameComments(
+        this.commentData,
+        this.text,
+      );
+    }
+    return this.#cachedComments;
+  }
 }
 
 function linkChild(child: FrameNode | null, parent: FrameNode): void {
@@ -682,7 +696,7 @@ export function decodeFrame(
         mask |= 1 << fields.length;
       }
     }
-    const Constructor = resolveNodeConstructor(typeID, mask);
+    const Constructor = nodeConstructorCache.resolve(typeID, mask);
     return new Constructor(start, end, loc, mask);
   };
   const populateNodeFields = (
@@ -1833,7 +1847,7 @@ export function decodeFrame(
     }
   }
   checkFrameCancellation(cancelFlag);
-  return createDecodedFrame(
+  return new DecodedFrameImpl(
     nodes[root],
     nodes,
     text,

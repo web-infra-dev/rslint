@@ -137,7 +137,8 @@ native.MemoryArena.prototype.register = function(batches) {
   const length = batches.reduce((total, batch) => total + batch.length, 0);
   const frame = native.readBytes({ lease, offset: 0, length });
   assert.equal(frame.subarray(frame.length - Buffer.byteLength(original.slice(1))).toString('utf8'), original.slice(1));
-  assert.equal(frame.readUInt32LE(0), 1);
+  assert.equal(frame.readUInt32LE(0) & 1, 1);
+  assert.equal(frame.readUInt32LE(0) & 2, 2);
   registered++;
   // Observe the real CLI registration after Go published its snapshot, before
   // the adapter sends the capability to the real worker. No transport is mocked.
@@ -634,26 +635,34 @@ export default [{ files: ['**/*.ts'], plugins: { pkg: lp }, rules: { 'pkg/no-nul
 import { setImmediate } from 'node:timers/promises';
 import { lintFile } from './eslint-plugin/index.js';
 let sourceCode;
+let decodedFrame;
 const languageOptions = { ecmaVersion: 2015 };
 const loaded = { rules: new Map([['keep/ast', {
   meta: { schema: [] },
-  create(context) { sourceCode = context.sourceCode; return {}; },
+  create(context) { if (!sourceCode) sourceCode = context.sourceCode; return {}; },
 }]]) };
-function run() {
+function run(captureDecoded) {
   const frame = Uint8Array.from(Buffer.from(${JSON.stringify(frame)}, 'base64'));
   const reference = new WeakRef(frame);
   const result = lintFile({filePath: 'a.js', frame, languageOptions,
     scope: { typescript: false },
     rules: {'keep/ast': {options: []}}, collectFixes: false,
-    suggestionsMode: 'off'}, loaded);
+    suggestionsMode: 'off'}, loaded, captureDecoded ? (decoded) => {
+    decodedFrame = decoded;
+    return {};
+  } : undefined);
   assert.equal(result.parseError, undefined);
   assert.equal(result.ruleErrors?.length ?? 0, 0);
   return reference;
 }
-const reference = run();
+const coldReference = run(false);
+const warmReference = run(true);
 // GC is exposed only in this isolated lifecycle regression process.
 for (let round = 0; round < 3; round++) { await setImmediate(); global.gc(); }
-assert.equal(reference.deref(), undefined, 'SourceCode retained the transport frame');
+assert.equal(coldReference.deref(), undefined, 'Cold-cache constructor retained the transport frame');
+assert.equal(warmReference.deref(), undefined, 'SourceCode or DecodedFrame retained the transport frame');
+assert.equal(decodedFrame.ast.type, 'Program');
+assert.deepEqual(decodedFrame.comments, []);
 assert.equal(sourceCode.getText(), ${JSON.stringify(text)});
 assert.equal(sourceCode.ast.body[0].declarations[0].init.value, 1);
 assert.equal(sourceCode.getTokens(sourceCode.ast).length, 5);
