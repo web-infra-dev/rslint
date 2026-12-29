@@ -20,8 +20,10 @@ type Options struct {
 	IgnoreAssignmentVariable []string
 }
 
+var defaultOptions = Options{IgnoreAssignmentVariable: []string{"globalThis"}}
+
 func parseOptions(options []any) Options {
-	opts := Options{IgnoreAssignmentVariable: []string{"globalThis"}}
+	opts := defaultOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -31,6 +33,15 @@ func parseOptions(options []any) Options {
 		opts.IgnoreAssignmentVariable = utils.ToStringSlice(raw)
 	}
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
 }
 
 func buildThenShouldReturnOrThrowMessage() rule.RuleMessage {
@@ -187,13 +198,17 @@ var AlwaysReturnRule = rule.Rule{
 	Name:   "promise/always-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !promiseutil.MayHaveThen(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindFunctionExpression): func(node *ast.Node) {
-				checkFunction(ctx, opts, node)
+				checkFunction(ruleCtx, opts, node)
 			},
 			rule.ListenerOnExit(ast.KindArrowFunction): func(node *ast.Node) {
-				checkFunction(ctx, opts, node)
+				checkFunction(ruleCtx, opts, node)
 			},
 		}
 	},

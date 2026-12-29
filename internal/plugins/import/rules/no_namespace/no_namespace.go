@@ -7,6 +7,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
@@ -17,22 +18,43 @@ import (
 //go:embed no_namespace.schema.json
 var schemaJSON []byte
 
+type ignoredPattern struct {
+	glob     import_utils.CompiledGlob
+	nonEmpty bool
+}
+
+type compiledIgnore []ignoredPattern
+
+func getIgnoredPatterns(ctx rule.RuleContext, options []any) compiledIgnore {
+	if len(options) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledIgnore {
+		option, _ := options[0].(map[string]any)
+		patterns, _ := option["ignore"].([]any)
+		if len(patterns) == 0 {
+			return nil
+		}
+		ignored := make(compiledIgnore, 0, len(patterns))
+		for _, pattern := range patterns {
+			glob, _ := pattern.(string)
+			ignored = append(ignored, ignoredPattern{
+				glob:     import_utils.CompileGlob(glob, minimatch3.Options{MatchBase: true}),
+				nonEmpty: pattern != "",
+			})
+		}
+		return ignored
+	})
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-namespace.js
 var NoNamespaceRule = rule.Rule{
 	Name:   "import/no-namespace",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var patterns []any
-		var ignored []*minimatch3.Matcher
-		if len(options) > 0 {
-			option, _ := options[0].(map[string]any)
-			patterns, _ = option["ignore"].([]any)
-			for _, pattern := range patterns {
-				glob, _ := pattern.(string)
-				ignored = append(ignored, minimatch3.New(glob, minimatch3.Options{MatchBase: true}))
-			}
-		}
-		generated := map[string]bool{}
+		ignored := getIgnoredPatterns(ctx, options)
+		var globCache import_utils.GlobMatcherCache
+		var generated map[string]bool
 		return rule.RuleListeners{
 			ast.KindNamespaceImport: func(node *ast.Node) {
 				// A deferred import must use a namespace binding, so there is
@@ -45,11 +67,11 @@ var NoNamespaceRule = rule.Rule{
 					return
 				}
 				source := importDecl.ModuleSpecifier.Text()
-				for index, pattern := range ignored {
-					if pattern.Match(source) {
+				for i := range ignored {
+					if globCache.Match(ignored[i].glob, source) {
 						// Array.find stops at an empty pattern too, but its
 						// empty-string result is falsy in the upstream condition.
-						if patterns[index] != "" {
+						if ignored[i].nonEmpty {
 							return
 						}
 						break
@@ -57,6 +79,9 @@ var NoNamespaceRule = rule.Rule{
 				}
 				// Upstream reports a literal message, without a message ID.
 				ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Description: "Unexpected namespace import."}, func() []rule.RuleFix {
+					if generated == nil {
+						generated = map[string]bool{}
+					}
 					return namespaceFixes(ctx, node, generated)
 				})
 			},

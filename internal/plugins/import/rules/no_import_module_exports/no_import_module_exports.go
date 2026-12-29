@@ -8,6 +8,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -20,37 +21,49 @@ var schemaJSON []byte
 
 const message = "Cannot use import declarations in modules that export using CommonJS (module.exports = 'foo' or exports.bar = 'hi')"
 
+type compiledExceptions []import_utils.CompiledGlob
+
+func getExceptions(ctx rule.RuleContext, options []any) compiledExceptions {
+	if len(options) == 0 {
+		return nil
+	}
+	return rule.CachedByOptions(ctx, options, func() compiledExceptions {
+		option, _ := options[0].(map[string]any)
+		patterns := utils.ToStringSlice(option["exceptions"])
+		if len(patterns) == 0 {
+			return nil
+		}
+		return compileExceptionMatchers(patterns, runtime.GOOS == "windows")
+	})
+}
+
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-import-module-exports.js
 var NoImportModuleExportsRule = rule.Rule{
 	Name:   "import/no-import-module-exports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "module", "exports") {
+			return nil
+		}
 		fileName := tspath.NormalizePath(ctx.SourceFile.FileName().AsString())
-		if program := program.FromContext(&ctx); program != nil {
-			fileName = tspath.ResolvePath(program.CurrentDirectory(), fileName)
+		if p := program.FromContext(&ctx); p != nil {
+			fileName = tspath.ResolvePath(p.CurrentDirectory(), fileName)
 		}
-		entryPoint := packageEntryPoint(ctx)
-		var exceptionPatterns []string
-		if len(options) > 0 {
-			if option, ok := options[0].(map[string]any); ok {
-				exceptionPatterns = utils.ToStringSlice(option["exceptions"])
+		exceptions := getExceptions(ctx, options)
+		for i := range exceptions {
+			if exceptions[i].Match(fileName) {
+				return nil
 			}
 		}
-		exceptions := compileExceptionMatchers(exceptionPatterns, runtime.GOOS == "windows")
-
-		isException := false
-		for _, exception := range exceptions {
-			if exception.Match(fileName) {
-				isException = true
-				break
-			}
+		if packageEntryPoint(ctx) == fileName {
+			return nil
 		}
 
-		disabled := isException || entryPoint == fileName
+		ruleCtx := ctx
 		var importDeclarations []*ast.Node
 		hasCommonJSExport := false
 		checkMember := func(node *ast.Node) {
-			if disabled || hasCommonJSExport {
+			if hasCommonJSExport {
 				return
 			}
 			if utils.IsInJsxTagName(node) {
@@ -65,15 +78,13 @@ var NoImportModuleExportsRule = rule.Rule{
 			if name != "module" && name != "exports" {
 				return
 			}
-			symbol := ctx.Refs.ResolveInFile(object)
+			symbol := ruleCtx.Refs.ResolveInFile(object)
 			hasCommonJSExport = symbol == nil || symbol.Flags()&ast.SymbolFlagsModuleExports != 0
 		}
 
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {
-				if !disabled {
-					importDeclarations = append(importDeclarations, node)
-				}
+				importDeclarations = append(importDeclarations, node)
 			},
 			ast.KindPropertyAccessExpression: checkMember,
 			ast.KindElementAccessExpression:  checkMember,
@@ -82,38 +93,46 @@ var NoImportModuleExportsRule = rule.Rule{
 					return
 				}
 				for _, declaration := range importDeclarations {
-					ctx.ReportNode(declaration, rule.RuleMessage{Description: message})
+					ruleCtx.ReportNode(declaration, rule.RuleMessage{Description: message})
 				}
 			},
 		}
 	},
 }
 
-func compileExceptionMatchers(patterns []string, windows bool) []*minimatch3.Matcher {
-	matchers := make([]*minimatch3.Matcher, 0, len(patterns))
+func compileExceptionMatchers(patterns []string, windows bool) []import_utils.CompiledGlob {
+	matchers := make([]import_utils.CompiledGlob, 0, len(patterns))
 	for _, pattern := range patterns {
 		if windows {
 			pattern = strings.ReplaceAll(pattern, `\`, "/")
 		}
-		matchers = append(matchers, minimatch3.New(pattern, minimatch3.Options{}))
+		matchers = append(matchers, import_utils.CompileGlob(pattern, minimatch3.Options{}))
 	}
 	return matchers
 }
 
+type packageEntryKey struct {
+	directory string
+	windows   bool
+}
+
 func packageEntryPoint(ctx rule.RuleContext) string {
-	program := program.FromContext(&ctx)
-	if program == nil || ctx.SourceFile == nil {
+	p := program.FromContext(&ctx)
+	if p == nil || ctx.SourceFile == nil {
 		return ""
 	}
-	pkg := packagejson.FindNearest(program, ctx.SourceFile.FileName().AsString())
+	pkg := packagejson.FindNearest(p, ctx.SourceFile.FileName().AsString())
 	if pkg == nil {
 		return ""
 	}
-	return resolveNodePackageEntry(program, pkg)
+	return resolveNodePackageEntry(p, pkg)
 }
 
-func resolveNodePackageEntry(program *program.Program, pkg *packagejson.Package) string {
-	return resolveNodePackageEntryForPlatform(program, pkg, runtime.GOOS == "windows")
+func resolveNodePackageEntry(p *program.Program, pkg *packagejson.Package) string {
+	windows := runtime.GOOS == "windows"
+	return program.CachedByUniverse(p, packageEntryKey{directory: pkg.Directory(), windows: windows}, func() string {
+		return resolveNodePackageEntryForPlatform(p, pkg, windows)
+	})
 }
 
 func resolveNodePackageEntryForPlatform(program *program.Program, pkg *packagejson.Package, windows bool) string {

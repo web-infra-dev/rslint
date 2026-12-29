@@ -33,20 +33,42 @@ func LiteralModuleSource(ref modules.Source) *ast.Node {
 }
 
 type VisitModulesOptions struct {
-	Commonjs bool
-	AMD      bool
-	ESModule bool
-	Ignore   []string
+	Commonjs       bool
+	AMD            bool
+	ESModule       bool
+	Ignore         []string
+	CompiledIgnore []*esregexp.RegExp
+}
+
+// CompileModuleIgnorePatterns compiles moduleVisitor ignore regexps once so
+// rules can cache them via rule.CachedByOptions across files.
+func CompileModuleIgnorePatterns(patterns []string) []*esregexp.RegExp {
+	if len(patterns) == 0 {
+		return nil
+	}
+	ignored := make([]*esregexp.RegExp, 0, len(patterns))
+	for _, pattern := range patterns {
+		// Rule schemas reject invalid user patterns before listeners are built.
+		if expression, err := esregexp.Compile(moduleIgnorePattern(pattern), ""); err == nil {
+			ignored = append(ignored, expression)
+		}
+	}
+	return ignored
 }
 
 // See https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/utils/moduleVisitor.js
 func VisitModules(visitor func(source modules.Source), options VisitModulesOptions) rule.RuleListeners {
 	visitors := rule.RuleListeners{}
-	ignored := make([]*esregexp.RegExp, 0, len(options.Ignore))
-	for _, pattern := range options.Ignore {
-		// Rule schemas reject invalid user patterns before listeners are built.
-		if expression, err := esregexp.Compile(moduleIgnorePattern(pattern), ""); err == nil {
-			ignored = append(ignored, expression)
+	ignored := options.CompiledIgnore
+	if len(options.Ignore) > 0 {
+		compiled := CompileModuleIgnorePatterns(options.Ignore)
+		if len(ignored) == 0 {
+			ignored = compiled
+		} else if len(compiled) > 0 {
+			combined := make([]*esregexp.RegExp, 0, len(ignored)+len(compiled))
+			combined = append(combined, ignored...)
+			combined = append(combined, compiled...)
+			ignored = combined
 		}
 	}
 
@@ -134,22 +156,24 @@ func VisitModules(visitor func(source modules.Source), options VisitModulesOptio
 		visitors[ast.KindJSImportDeclaration] = checkSource
 		visitors[ast.KindImportDeclaration] = checkSource
 		visitors[ast.KindExportDeclaration] = checkSource
-		visitors[ast.KindCallExpression] = checkImportCall
 		// There is not `ImportExpression` in TypeScript
 	}
 
-	if options.Commonjs || options.AMD {
-		currentCallExpression, ok := visitors[ast.KindCallExpression]
-
+	if options.ESModule && !options.Commonjs && !options.AMD {
+		visitors[ast.KindCallExpression] = checkImportCall
+	} else if options.ESModule || options.Commonjs || options.AMD {
 		visitors[ast.KindCallExpression] = func(node *ast.Node) {
-			if ok {
-				currentCallExpression(node)
+			if options.ESModule {
+				checkImportCall(node)
 			}
-			if options.Commonjs {
-				checkCommon(node.AsCallExpression())
-			}
-			if options.AMD {
-				checkAMD(node.AsCallExpression())
+			if options.Commonjs || options.AMD {
+				call := node.AsCallExpression()
+				if options.Commonjs {
+					checkCommon(call)
+				}
+				if options.AMD {
+					checkAMD(call)
+				}
 			}
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_return_wrap.schema.json
@@ -42,9 +43,8 @@ func buildRejectMessage() rule.RuleMessage {
 }
 
 func checkCallExpression(ctx rule.RuleContext, opts Options, callNode *ast.Node, reportNode *ast.Node) {
-	if !isInPromise(reportNode) {
-		return
-	}
+	// Verify callee is Promise.resolve or Promise.reject before walking parent
+	// chains in isInPromise on every return/arrow call expression.
 	// Bail on optional calls: Promise.resolve?.()
 	if callNode.AsCallExpression().QuestionDotToken != nil {
 		return
@@ -57,21 +57,25 @@ func checkCallExpression(ctx rule.RuleContext, opts Options, callNode *ast.Node,
 	if prop.QuestionDotToken != nil {
 		return
 	}
-	object := ast.SkipOuterExpressions(prop.Expression, skipTransparent)
-	if object == nil || !ast.IsIdentifier(object) || object.AsIdentifier().Text != "Promise" {
-		return
-	}
 	name := prop.Name()
 	if name == nil || !ast.IsIdentifier(name) {
 		return
 	}
-	switch name.AsIdentifier().Text {
-	case "resolve":
+	method := name.AsIdentifier().Text
+	if method != "resolve" && (method != "reject" || opts.AllowReject) {
+		return
+	}
+	object := ast.SkipOuterExpressions(prop.Expression, skipTransparent)
+	if object == nil || !ast.IsIdentifier(object) || object.AsIdentifier().Text != "Promise" {
+		return
+	}
+	if !isInPromise(reportNode) {
+		return
+	}
+	if method == "resolve" {
 		ctx.ReportNode(reportNode, buildResolveMessage())
-	case "reject":
-		if !opts.AllowReject {
-			ctx.ReportNode(reportNode, buildRejectMessage())
-		}
+	} else {
+		ctx.ReportNode(reportNode, buildRejectMessage())
 	}
 }
 
@@ -148,7 +152,18 @@ var NoReturnWrapRule = rule.Rule{
 	Name:   "promise/no-return-wrap",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHavePromise(ctx) {
+			return nil
+		}
 		opts := parseOptions(options)
+		if opts.AllowReject {
+			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "resolve") {
+				return nil
+			}
+		} else if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "resolve", "reject") {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindReturnStatement: func(node *ast.Node) {
 				arg := node.AsReturnStatement().Expression
@@ -158,11 +173,11 @@ var NoReturnWrapRule = rule.Rule{
 				if arg == nil || !ast.IsCallExpression(arg) {
 					return
 				}
-				checkCallExpression(ctx, opts, arg, node)
+				checkCallExpression(ruleCtx, opts, arg, node)
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				if isExpressionBodyArrowCall(node) {
-					checkCallExpression(ctx, opts, node, node)
+					checkCallExpression(ruleCtx, opts, node, node)
 				}
 			},
 		}

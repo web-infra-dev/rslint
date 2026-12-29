@@ -5,9 +5,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	target "github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_useless_path_segments"
 	"github.com/web-infra-dev/rslint/internal/program"
@@ -257,4 +259,76 @@ func TestNoUselessPathSegmentsRootDirs(t *testing.T) {
 		invalid = append(invalid, item)
 	}
 	rule_tester.RunRuleTester(pathRoot(t), "root-dirs/tsconfig.json", t, &target.NoUselessPathSegmentsRule, valid, invalid)
+}
+
+func TestNoUselessPathSegmentsExtensionKeyNoNulCollision(t *testing.T) {
+	const code = `import './lib/index.ts';`
+	const fixedCode = `import "./lib";`
+
+	type fileCase struct {
+		file       string
+		settings   map[string]any
+		wantReport bool
+	}
+	caseA := fileCase{
+		file:       "/nul-ext/a.ts",
+		settings:   map[string]any{"import/extensions": []any{".js", ".ts"}},
+		wantReport: true,
+	}
+	caseB := fileCase{
+		file:       "/nul-ext/b.ts",
+		settings:   map[string]any{"import/extensions": []any{".js\x00.ts"}},
+		wantReport: false,
+	}
+
+	opts := rule_tester.ResolveTestCaseOptions(t, &target.NoUselessPathSegmentsRule, map[string]any{"noUselessIndex": true})
+	for _, order := range []struct {
+		name  string
+		cases []fileCase
+	}{
+		{"A_then_B", []fileCase{caseA, caseB}},
+		{"B_then_A", []fileCase{caseB, caseA}},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+				"/nul-ext/a.ts":         code,
+				"/nul-ext/b.ts":         code,
+				"/nul-ext/lib/index.ts": `export const x = 1;`,
+			})
+			p, err := program.NewFromRoots(program.RootOptions{
+				Host:            hostfs.CreateCompilerHost("/nul-ext", fs),
+				CompilerOptions: program.SourceOnlyCompilerOptions(),
+				RootFileNames:   []string{"/nul-ext/a.ts", "/nul-ext/b.ts"},
+				SingleThreaded:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range order.cases {
+				var diags []rule.RuleDiagnostic
+				sf := p.GetSourceFile(tc.file)
+				ctx := program.BindContext(rule.RuleContext{SourceFile: sf, Settings: tc.settings}, p).
+					WithReporter(target.NoUselessPathSegmentsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+						diags = append(diags, d)
+					})
+				listeners := target.NoUselessPathSegmentsRule.Run(ctx, opts)
+				for _, stmt := range sf.Statements.Nodes {
+					if fn := listeners[stmt.Kind]; fn != nil {
+						fn(stmt)
+					}
+				}
+				if tc.wantReport {
+					if len(diags) != 1 {
+						t.Fatalf("%s: got %d diagnostics, want 1 (%+v)", tc.file, len(diags), diags)
+					}
+					output, _, fixed := linter.ApplyRuleFixes(code, diags)
+					if !fixed || output != fixedCode {
+						t.Fatalf("%s: fixed=(%v, %q), want (true, %q)", tc.file, fixed, output, fixedCode)
+					}
+				} else if len(diags) != 0 {
+					t.Fatalf("%s: unexpected diagnostics: %+v", tc.file, diags)
+				}
+			}
+		})
+	}
 }

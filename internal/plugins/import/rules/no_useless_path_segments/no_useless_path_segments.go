@@ -10,6 +10,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -20,17 +21,50 @@ import (
 //go:embed no_useless_path_segments.schema.json
 var schemaJSON []byte
 
+type parsedOptions struct {
+	commonjs       bool
+	noUselessIndex bool
+}
+
+func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
+	if len(options) == 0 {
+		return parsedOptions{}
+	}
+	return rule.CachedByOptions(ctx, options, func() parsedOptions {
+		option, _ := options[0].(map[string]any)
+		commonjs, _ := option["commonjs"].(bool)
+		noUselessIndex, _ := option["noUselessIndex"].(bool)
+		return parsedOptions{commonjs: commonjs, noUselessIndex: noUselessIndex}
+	})
+}
+
+var (
+	defaultFileExtensions = []string{".js", ".mjs", ".cjs"}
+	defaultIndexPattern   = esregexp.MustCompile(indexPatternSource(defaultFileExtensions), "")
+)
+
+type indexPatternKey string
+
+func indexMatcherForSettings(ctx rule.RuleContext) ([]string, *esregexp.RegExp) {
+	if ctx.Settings["import/extensions"] == nil && ctx.Settings["import/parsers"] == nil {
+		return defaultFileExtensions, defaultIndexPattern
+	}
+	extensions := import_utils.FileExtensions(ctx.Settings)
+	key := indexPatternKey(import_utils.EncodeStringSliceKey(extensions))
+	pattern := program.CachedByProgram(ctx, key, func() *esregexp.RegExp {
+		// Match the upstream pattern, including settings-authored regex syntax.
+		re, _ := esregexp.Compile(indexPatternSource(extensions), "")
+		return re
+	})
+	return extensions, pattern
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-useless-path-segments.js
 var NoUselessPathSegmentsRule = rule.Rule{
 	Name:   "import/no-useless-path-segments",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var commonjs, noUselessIndex bool
-		if len(options) > 0 {
-			option, _ := options[0].(map[string]any)
-			commonjs, _ = option["commonjs"].(bool)
-			noUselessIndex, _ = option["noUselessIndex"].(bool)
-		}
+		opts := getOptions(ctx, options)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false
 		resolve := func(name string, source modules.Source) (string, bool) {
@@ -69,17 +103,14 @@ var NoUselessPathSegmentsRule = rule.Rule{
 					return
 				}
 			}
-			if noUselessIndex && !indexPatternInitialized {
-				extensions = import_utils.FileExtensions(ctx.Settings)
-				// Match the upstream pattern, including settings-authored regex syntax.
-				indexPattern, _ = esregexp.Compile(indexPatternSource(extensions), "")
+			if opts.noUselessIndex && !indexPatternInitialized {
+				extensions, indexPattern = indexMatcherForSettings(ctx)
 				indexPatternInitialized = true
 			}
 			unnecessaryIndex := false
 			if indexPattern != nil {
-				matched, err := indexPattern.Unwrap().MatchRunes(ecmascript.StringCodeUnitRunes(importPath))
-				// A timeout cannot justify a diagnostic or an autofix.
-				unnecessaryIndex = err == nil && matched
+				// A timeout cannot justify a diagnostic or an autofix; TestRunes returns false on timeout.
+				unnecessaryIndex = indexPattern.TestRunes(ecmascript.StringCodeUnitRunes(importPath))
 			}
 			if unnecessaryIndex {
 				// Split preserves the written ./ and parent segments, as Node's
@@ -125,7 +156,7 @@ var NoUselessPathSegmentsRule = rule.Rule{
 					report(proposed)
 				}
 			}
-		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: commonjs})
+		}, import_utils.VisitModulesOptions{ESModule: true, Commonjs: opts.commonjs})
 	},
 }
 

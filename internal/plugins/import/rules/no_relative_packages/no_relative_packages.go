@@ -23,19 +23,39 @@ import (
 //go:embed no_relative_packages.schema.json
 var schemaJSON []byte
 
+type visitorOptions struct {
+	visit import_utils.VisitModulesOptions
+}
+
+var defaultVisitorOptions = visitorOptions{
+	visit: import_utils.VisitModulesOptions{
+		ESModule: true,
+	},
+}
+
+func getVisitorOptions(ctx rule.RuleContext, options []any) import_utils.VisitModulesOptions {
+	if len(options) == 0 {
+		return defaultVisitorOptions.visit
+	}
+	return rule.CachedByOptions(ctx, options, func() visitorOptions {
+		opts, _ := options[0].(map[string]any)
+		return visitorOptions{
+			visit: import_utils.VisitModulesOptions{
+				ESModule:       opts["esmodule"] != false,
+				Commonjs:       opts["commonjs"] == true,
+				AMD:            opts["amd"] == true,
+				CompiledIgnore: import_utils.CompileModuleIgnorePatterns(utils.ToStringSlice(opts["ignore"])),
+			},
+		}
+	}).visit
+}
+
 // https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-relative-packages.js
 var NoRelativePackagesRule = rule.Rule{
 	Name:   "import/no-relative-packages",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
-		visitorOptions := import_utils.VisitModulesOptions{
-			ESModule: opts["esmodule"] != false, Commonjs: opts["commonjs"] == true,
-			AMD: opts["amd"] == true, Ignore: utils.ToStringSlice(opts["ignore"]),
-		}
+		visitorOptions := getVisitorOptions(ctx, options)
 		settings := import_utils.SettingsFor(ctx)
 		var resolver *import_utils.ImportResolver
 		reportedResolverError := false

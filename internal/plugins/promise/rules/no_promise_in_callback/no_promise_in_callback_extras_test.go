@@ -3,6 +3,8 @@
 // return exemptions, and tsgo AST wrapper shapes.
 package no_promise_in_callback_test
 
+// cspell:ignore romise
+
 import (
 	"testing"
 
@@ -224,6 +226,15 @@ func TestNoPromiseInCallbackExtras(t *testing.T) {
 			},
 			{
 				Code:   `class X { set err(error) { audit().catch(log) } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			// ---- File-level gate soundness: Unicode escapes in err/Promise/then ----
+			{
+				Code:   `a(function(\u0065rr) { \u0050romise.resolve(\u0065rr) })`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
+			},
+			{
+				Code:   `a(function(\u0065rr) { doThing().\u0074hen(a) })`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "avoidPromiseInCallback", Message: avoidPromiseInCallbackMessage, Line: 1}},
 			},
 		},

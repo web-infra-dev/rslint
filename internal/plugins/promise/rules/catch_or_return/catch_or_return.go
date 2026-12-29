@@ -22,8 +22,10 @@ type Options struct {
 	TerminationMethod []string
 }
 
+var defaultOptions = Options{TerminationMethod: []string{"catch"}}
+
 func parseOptions(options []any) Options {
-	opts := Options{TerminationMethod: []string{"catch"}}
+	opts := defaultOptions
 	if len(options) == 0 {
 		return opts
 	}
@@ -40,6 +42,15 @@ func parseOptions(options []any) Options {
 		}
 	}
 	return opts
+}
+
+func getOptions(ctx rule.RuleContext, options []any) Options {
+	if len(options) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() Options {
+		return parseOptions(options)
+	})
 }
 
 func buildTerminationMessage(methods []string) rule.RuleMessage {
@@ -113,7 +124,11 @@ var CatchOrReturnRule = rule.Rule{
 	Name:   "promise/catch-or-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		if !promiseutil.MayHavePromiseLikeCall(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
+		opts := getOptions(ruleCtx, options)
 		return rule.RuleListeners{
 			ast.KindExpressionStatement: func(node *ast.Node) {
 				expr := ast.SkipOuterExpressions(node.AsExpressionStatement().Expression, skipTransparent)
@@ -126,7 +141,7 @@ var CatchOrReturnRule = rule.Rule{
 				if isAllowedPromiseTermination(expr, opts) {
 					return
 				}
-				ctx.ReportNode(node, buildTerminationMessage(opts.TerminationMethod))
+				ruleCtx.ReportNode(node, buildTerminationMessage(opts.TerminationMethod))
 			},
 		}
 	},

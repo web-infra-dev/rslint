@@ -7,11 +7,20 @@
 package no_restricted_paths_test
 
 import (
+	"sync"
 	"testing"
+	"testing/fstest"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs/iovfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/no_restricted_paths"
+	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 // zonesBare produces the single-object option shape a CLI config passes
@@ -498,4 +507,104 @@ func TestNoRestrictedPathsExtras(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoRestrictedPathsOptionCacheBasePathIsolationAndConcurrency(t *testing.T) {
+	files := map[string]string{
+		"/r1/client/a.ts":        `import "../server/secret";`,
+		"/r1/server/secret.ts":   `export const s = 1;`,
+		"/r2/client/a.ts":        `import "../server/secret";`,
+		"/r2/server/secret.ts":   `export const s = 2;`,
+		"/r1/client/42.entry.ts": `import "../server/secret";`,
+	}
+	fs := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost("/r1", fs),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		RootFileNames:   []string{"/r1/client/a.ts", "/r2/client/a.ts", "/r1/client/42.entry.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(file, cwd string, optCache *rule.OptionCache, opts []any) []rule.RuleDiagnostic {
+		sf := p.GetSourceFile(file)
+		var diags []rule.RuleDiagnostic
+		fc := rule.NewFileCacheWithEnvironment(cwd, &rule.RuleEnvironment{})
+		fc.Options = optCache
+		ctx := program.BindContext(rule.RuleContext{SourceFile: sf}, p).
+			WithReporter(no_restricted_paths.NoRestrictedPathsRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diags = append(diags, d)
+			}).
+			WithFileCache(fc)
+		listeners := no_restricted_paths.NoRestrictedPathsRule.Run(ctx, opts)
+		if len(listeners) == 0 {
+			return nil
+		}
+		var visit func(*ast.Node) bool
+		visit = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		return diags
+	}
+
+	optCache := &rule.OptionCache{}
+	opts := []any{map[string]any{
+		"zones": []any{
+			map[string]any{
+				"target": "./client/**/*.ts",
+				"from":   "./server/**/*.ts",
+			},
+		},
+	}}
+
+	// Under cwd=/r1, /r1/client/a.ts matches and reports; /r2/client/a.ts does not.
+	if diags := run("/r1/client/a.ts", "/r1", optCache, opts); len(diags) != 1 {
+		t.Fatalf("r1 under cwd=/r1 diagnostics = %+v, want 1", diags)
+	}
+	if diags := run("/r2/client/a.ts", "/r1", optCache, opts); len(diags) != 0 {
+		t.Fatalf("r2 under cwd=/r1 unexpected diagnostics: %+v", diags)
+	}
+	// Under cwd=/r2 with the exact same OptionCache and options slice, /r2 reports and /r1 does not.
+	if diags := run("/r2/client/a.ts", "/r2", optCache, opts); len(diags) != 1 {
+		t.Fatalf("r2 under cwd=/r2 diagnostics = %+v, want 1", diags)
+	}
+	if diags := run("/r1/client/a.ts", "/r2", optCache, opts); len(diags) != 0 {
+		t.Fatalf("r1 under cwd=/r2 unexpected diagnostics: %+v", diags)
+	}
+
+	// Concurrent access sharing one OptionCache must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 10 {
+				if diags := run("/r1/client/a.ts", "/r1", optCache, opts); len(diags) != 1 {
+					t.Errorf("concurrent r1 diagnostics = %+v, want 1", diags)
+				}
+				if diags := run("/r2/client/a.ts", "/r2", optCache, opts); len(diags) != 1 {
+					t.Errorf("concurrent r2 diagnostics = %+v, want 1", diags)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// Oversized brace expansion (>64) still reports accurately via CompiledGlob fallback.
+	oversizedOpts := []any{map[string]any{
+		"zones": []any{
+			map[string]any{
+				"target": "./client/{01..80}.entry.ts",
+				"from":   "./server/**/*.ts",
+			},
+		},
+	}}
+	if diags := run("/r1/client/42.entry.ts", "/r1", optCache, oversizedOpts); len(diags) != 1 {
+		t.Fatalf("oversized target glob diagnostics = %+v, want 1", diags)
+	}
 }

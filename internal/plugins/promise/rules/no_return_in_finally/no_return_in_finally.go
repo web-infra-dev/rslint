@@ -34,6 +34,10 @@ var NoReturnInFinallyRule = rule.Rule{
 	Name:   "promise/no-return-in-finally",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHaveFinally(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				if !promiseutil.IsMemberCall(node, "finally") {
@@ -53,7 +57,7 @@ var NoReturnInFinallyRule = rule.Rule{
 				for _, stmt := range body.AsBlock().Statements.Nodes {
 					if stmt.Kind == ast.KindReturnStatement {
 						callee := ast.SkipOuterExpressions(call.Expression, skipTransparent)
-						ctx.ReportNode(callee.AsPropertyAccessExpression().Name(), buildMessage())
+						ruleCtx.ReportNode(callee.AsPropertyAccessExpression().Name(), buildMessage())
 						return
 					}
 				}

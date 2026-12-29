@@ -4,6 +4,8 @@
 // them without breaking a named lock-in.
 package catch_or_return_test
 
+// cspell:ignore romise
+
 import (
 	"testing"
 
@@ -244,6 +246,19 @@ func TestCatchOrReturnExtras(t *testing.T) {
 			},
 			{
 				Code:   `class Task { #then(fn) { return this; } run(work) { this.#then(work); } }`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			// ---- File-level gate soundness: Unicode escapes must not be skipped ----
+			{
+				Code:   `frank().\u0074hen(go)`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `\u0050romise.resolve(frank)`,
+				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
+			},
+			{
+				Code:   `class Task { #\u0074hen(fn) { return this; } run(work) { this.#\u0074hen(work); } }`,
 				Errors: []rule_tester.InvalidTestCaseError{{MessageId: "terminationMethod", Message: catchMessage, Line: 1}},
 			},
 		},

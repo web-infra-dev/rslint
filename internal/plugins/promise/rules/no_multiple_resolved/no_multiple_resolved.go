@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -715,6 +716,10 @@ var NoMultipleResolvedRule = rule.Rule{
 	Name:   "promise/no-multiple-resolved",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHavePromise(ctx) {
+			return nil
+		}
+		lintCtx := ctx
 		reported := make(map[*ast.Node]bool)
 
 		return rule.RuleListeners{
@@ -727,7 +732,7 @@ var NoMultipleResolvedRule = rule.Rule{
 				// Collect resolver parameter names (always) and symbols (TS mode only).
 				resolverNames := make(map[string]bool)
 				var resolverSymbols map[*ast.Symbol]bool
-				if ctx.TypeChecker != nil {
+				if lintCtx.TypeChecker != nil {
 					resolverSymbols = make(map[*ast.Symbol]bool)
 				}
 				for _, param := range executor.Parameters() {
@@ -742,7 +747,7 @@ var NoMultipleResolvedRule = rule.Rule{
 					if nameNode != nil && ast.IsIdentifier(nameNode) {
 						resolverNames[nameNode.AsIdentifier().Text] = true
 						if resolverSymbols != nil {
-							if sym := ctx.TypeChecker.GetSymbolAtLocation(nameNode); sym != nil {
+							if sym := lintCtx.TypeChecker.GetSymbolAtLocation(nameNode); sym != nil {
 								resolverSymbols[sym] = true
 							}
 						}
@@ -755,7 +760,7 @@ var NoMultipleResolvedRule = rule.Rule{
 				rCtx := &ruleCtx{
 					resolverNames:   resolverNames,
 					resolverSymbols: resolverSymbols,
-					ctx:             ctx,
+					ctx:             lintCtx,
 					reported:        reported,
 				}
 				analyzeFunctionBody(executor, rCtx)

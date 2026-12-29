@@ -266,3 +266,49 @@ func TestNoUnassignedImportSyntaxRecovery(t *testing.T) {
 		t.Fatalf("got %d diagnostics for non-string module specifier, want 0: %+v", len(diagnostics), diagnostics)
 	}
 }
+
+func TestNoUnassignedImportOptionCacheCwdIsolation(t *testing.T) {
+	t.Parallel()
+	run := func(fileName, cwd string, optCache *rule.OptionCache, opts []any) []rule.RuleDiagnostic {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePath(fileName),
+			PathKey:  tspath.PathKey(fileName),
+		}, `import "./styles.css";`, core.ScriptKindTS)
+		var diagnostics []rule.RuleDiagnostic
+		fc := rule.NewFileCacheWithProcessCurrentDirectory(cwd)
+		fc.Options = optCache
+		ctx := (rule.RuleContext{SourceFile: sf}).
+			WithReporter(no_unassigned_import.NoUnassignedImportRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			}).
+			WithFileCache(fc)
+		listeners := no_unassigned_import.NoUnassignedImportRule.Run(ctx, opts)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return diagnostics
+	}
+
+	optCache := &rule.OptionCache{}
+	opts := []any{map[string]any{"allow": []any{"src/*.css"}}}
+
+	// Under cwd=/ws1, /ws1/src/styles.css matches cwd-joined allow glob; /ws2/src/styles.css does not.
+	if diags := run("/ws1/src/app.ts", "/ws1", optCache, opts); len(diags) != 0 {
+		t.Fatalf("ws1 under cwd=/ws1 unexpected diagnostics: %+v", diags)
+	}
+	if diags := run("/ws2/src/app.ts", "/ws1", optCache, opts); len(diags) != 1 {
+		t.Fatalf("ws2 under cwd=/ws1 diagnostics = %+v, want 1", diags)
+	}
+	// Switching cwd to /ws2 while sharing the same OptionCache and options slice must allow /ws2 and reject /ws1.
+	if diags := run("/ws2/src/app.ts", "/ws2", optCache, opts); len(diags) != 0 {
+		t.Fatalf("ws2 under cwd=/ws2 unexpected diagnostics: %+v", diags)
+	}
+	if diags := run("/ws1/src/app.ts", "/ws2", optCache, opts); len(diags) != 1 {
+		t.Fatalf("ws1 under cwd=/ws2 diagnostics = %+v, want 1", diags)
+	}
+}

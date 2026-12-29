@@ -1,13 +1,19 @@
 package utils_test
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -82,5 +88,197 @@ import "ok";
 	visit(file.AsNode())
 	if want := []string{"ok"}; !reflect.DeepEqual(sources, want) {
 		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+}
+
+func TestVisitModulesCompiledIgnore(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/visitor.ts", PathKey: "/visitor.ts"}, `
+import "skip-a";
+import "skip-b";
+import "keep";
+`, core.ScriptKindTS)
+	compiled := import_utils.CompileModuleIgnorePatterns([]string{"^skip-a$"})
+	var sources []string
+	listeners := import_utils.VisitModules(func(source modules.Source) {
+		sources = append(sources, source.Specifier().Text())
+	}, import_utils.VisitModulesOptions{
+		ESModule:       true,
+		CompiledIgnore: compiled,
+		Ignore:         []string{"^skip-b$"},
+	})
+	for _, statement := range file.Statements.Nodes {
+		listeners[statement.Kind](statement)
+	}
+	if want := []string{"keep"}; !reflect.DeepEqual(sources, want) {
+		t.Fatalf("sources = %v, want %v", sources, want)
+	}
+}
+
+func TestCompileGlobAdmissionCap(t *testing.T) {
+	normal := import_utils.CompileGlob("**/*.{test,spec}.ts", minimatch3.Options{})
+	if !normal.Cached() {
+		t.Fatal("expected normal glob to retain compiled matcher")
+	}
+	if !normal.Match("src/a.test.ts") || normal.Match("src/a.ts") {
+		t.Fatal("normal CompiledGlob returned wrong match result")
+	}
+
+	// Exceeds maxCachedGlobExpansions (64): must not pin matcher yet still match accurately.
+	oversizedExpansions := import_utils.CompileGlob("{01..80}.test.ts", minimatch3.Options{})
+	if oversizedExpansions.Cached() {
+		t.Fatal("expected oversized brace-expansion glob not to pin compiled matcher")
+	}
+	if !oversizedExpansions.Match("42.test.ts") || oversizedExpansions.Match("99.test.ts") {
+		t.Fatal("oversized CompiledGlob fallback returned wrong match result")
+	}
+
+	// Exceeds maxCachedGlobBytes (4 KiB): must not pin matcher yet still match accurately.
+	longPattern := strings.Repeat("a/", 2100) + "*.ts"
+	oversizedBytes := import_utils.CompileGlob(longPattern, minimatch3.Options{})
+	if oversizedBytes.Cached() {
+		t.Fatal("expected oversized byte-length glob not to pin compiled matcher")
+	}
+	if !oversizedBytes.Match(strings.Repeat("a/", 2100) + "file.ts") {
+		t.Fatal("oversized byte-length CompiledGlob fallback missed matching path")
+	}
+}
+
+func TestGlobMatcherCacheReusesUncachedPatterns(t *testing.T) {
+	compiles, cleanup := import_utils.WithGlobCompileCounterForTest()
+	defer cleanup()
+
+	normal := import_utils.CompileGlob("**/*.{test,spec}.ts", minimatch3.Options{})
+	if !normal.Cached() {
+		t.Fatal("expected normal glob to be cached")
+	}
+	oversized := import_utils.CompileGlob("@pkg/{01..80}", minimatch3.Options{})
+	if oversized.Cached() {
+		t.Fatal("expected @pkg/{01..80} to exceed shared cache admission cap")
+	}
+	longPattern := strings.Repeat("a/", 2100) + "*.ts"
+	oversizedBytes := import_utils.CompileGlob(longPattern, minimatch3.Options{})
+	if oversizedBytes.Cached() {
+		t.Fatal("expected >4KiB pattern to exceed shared cache admission cap")
+	}
+
+	// Cached globs must never compile through GlobMatcherCache.
+	var fileCache1 import_utils.GlobMatcherCache
+	before := compiles()
+	for i := range 20 {
+		if !fileCache1.Match(normal, fmt.Sprintf("src/f%d.test.ts", i)) {
+			t.Fatalf("normal glob missed src/f%d.test.ts", i)
+		}
+	}
+	if delta := compiles() - before; delta != 0 {
+		t.Fatalf("cached glob compiled %d times through GlobMatcherCache, want 0", delta)
+	}
+
+	// Uncached oversized glob compiles once across 100 matches in the same file cache.
+	before = compiles()
+	for i := 1; i <= 100; i++ {
+		got := fileCache1.Match(oversized, fmt.Sprintf("@pkg/%02d", i))
+		want := i <= 80
+		if got != want {
+			t.Fatalf("Match(@pkg/%02d) = %v, want %v", i, got, want)
+		}
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("oversized glob compiled %d times across 100 matches in one cache, want 1", delta)
+	}
+
+	// A second per-file cache compiles once on its own (oversized matcher is not pinned on CompiledGlob).
+	var fileCache2 import_utils.GlobMatcherCache
+	before = compiles()
+	if !fileCache2.Match(oversized, "@pkg/42") || fileCache2.Match(oversized, "@pkg/81") {
+		t.Fatal("second GlobMatcherCache returned wrong match result")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("second per-file cache compiled %d times, want 1", delta)
+	}
+
+	// Byte-oversized glob also compiles once per cache.
+	before = compiles()
+	longPrefix := strings.Repeat("a/", 2100)
+	if !fileCache2.Match(oversizedBytes, longPrefix+"one.ts") || !fileCache2.Match(oversizedBytes, longPrefix+"two.ts") {
+		t.Fatal("byte-oversized glob missed matching path")
+	}
+	if delta := compiles() - before; delta != 1 {
+		t.Fatalf("byte-oversized glob compiled %d times across 2 matches, want 1", delta)
+	}
+}
+
+func TestEncodeStringSliceKeyUnambiguous(t *testing.T) {
+	slices := [][]string{
+		nil,
+		{""},
+		{"", ""},
+		{".js", ".ts"},
+		{".js\x00.ts"},
+		{".js3:.ts"},
+		{"/project/shared", "/project/a", "/project/b"},
+		{"/project/shared", "/project/a\x00/project/b"},
+		{"a", "b:c"},
+		{"a3:b", "c"},
+	}
+	seen := make(map[string][]string, len(slices))
+	for _, s := range slices {
+		key := import_utils.EncodeStringSliceKey(s)
+		if prev, exists := seen[key]; exists {
+			t.Fatalf("EncodeStringSliceKey collision between %q and %q -> %q", prev, s, key)
+		}
+		seen[key] = s
+	}
+}
+
+func TestStringKeyCacheConcurrencyAndBound(t *testing.T) {
+	var cache import_utils.StringKeyCache[string]
+	var builds atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 32 {
+				key := fmt.Sprintf("/root-%d", i)
+				got := cache.GetOrBuild(key, func() string {
+					builds.Add(1)
+					return "val:" + key
+				})
+				if got != "val:"+key {
+					t.Errorf("GetOrBuild(%q) = %q, want %q", key, got, "val:"+key)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	// Repeated access to one hot key hits the atomic single-slot cache without rebuilding.
+	before := builds.Load()
+	for range 100 {
+		if got := cache.GetOrBuild("/hot", func() string {
+			builds.Add(1)
+			return "val:/hot"
+		}); got != "val:/hot" {
+			t.Fatalf("GetOrBuild(/hot) = %q", got)
+		}
+	}
+	if builds.Load()-before != 1 {
+		t.Fatalf("expected /hot to build once, built %d times", builds.Load()-before)
+	}
+}
+
+func TestMemberReceiverNames(t *testing.T) {
+	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/receivers.js", PathKey: "/receivers.js"}, `
+plain.prop;
+(paren).prop;
+elem["key"];
+const copy = initIdent;
+const wrapped = (/** @type {any} */ (jsdocIdent));
+(/** @type {any} */ (castMember)).method();
+`, core.ScriptKindJS)
+	ctx := (rule.RuleContext{SourceFile: file}).WithFileCache(rule.NewFileCache())
+	names := import_utils.MemberReceiverNames(ctx)
+	for _, want := range []string{"plain", "paren", "elem", "initIdent", "jsdocIdent", "castMember"} {
+		if !names[want] {
+			t.Errorf("MemberReceiverNames missing %q (got %v)", want, names)
+		}
 	}
 }

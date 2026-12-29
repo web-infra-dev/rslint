@@ -23,15 +23,40 @@ import (
 //go:embed no_absolute_path.schema.json
 var schemaJSON []byte
 
+type visitorOptions struct {
+	visit import_utils.VisitModulesOptions
+}
+
+var defaultVisitorOptions = visitorOptions{
+	visit: import_utils.VisitModulesOptions{
+		ESModule: true,
+		Commonjs: true,
+	},
+}
+
+func getVisitorOptions(ctx rule.RuleContext, options []any) import_utils.VisitModulesOptions {
+	if len(options) == 0 {
+		return defaultVisitorOptions.visit
+	}
+	return rule.CachedByOptions(ctx, options, func() visitorOptions {
+		opts, _ := options[0].(map[string]any)
+		return visitorOptions{
+			visit: import_utils.VisitModulesOptions{
+				ESModule:       opts["esmodule"] != false,
+				Commonjs:       opts["commonjs"] != false,
+				AMD:            opts["amd"] == true,
+				CompiledIgnore: import_utils.CompileModuleIgnorePatterns(utils.ToStringSlice(opts["ignore"])),
+			},
+		}
+	}).visit
+}
+
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/no-absolute-path.js
 var NoAbsolutePathRule = rule.Rule{
 	Name:   "import/no-absolute-path",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		var opts map[string]any
-		if len(options) > 0 {
-			opts, _ = options[0].(map[string]any)
-		}
+		visitOpts := getVisitorOptions(ctx, options)
 		var fromParts []string
 		var cwd string
 		return import_utils.VisitModules(func(source modules.Source) {
@@ -63,12 +88,7 @@ var NoAbsolutePathRule = rule.Rule{
 				}
 				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, source.Specifier(), text)}
 			})
-		}, import_utils.VisitModulesOptions{
-			ESModule: opts["esmodule"] != false,
-			Commonjs: opts["commonjs"] != false,
-			AMD:      opts["amd"] == true,
-			Ignore:   utils.ToStringSlice(opts["ignore"]),
-		})
+		}, visitOpts)
 	},
 }
 

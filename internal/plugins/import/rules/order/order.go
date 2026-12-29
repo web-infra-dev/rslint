@@ -22,7 +22,6 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
-	"github.com/web-infra-dev/rslint/internal/utils/minimatch3"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
@@ -73,10 +72,11 @@ type namedOptions struct {
 
 type pathGroup struct {
 	pattern     string
-	matcher     *minimatch3.Matcher
+	matcher     import_utils.CompiledGlob
 	group       string
 	positionRaw string // "before" | "after" | ""
 	position    float64
+	rank        float64
 }
 
 type ranks struct {
@@ -113,6 +113,17 @@ type options struct {
 	typeGroupInGroups   bool
 	isSortingTypesGroup bool
 	consolidating       bool
+}
+
+var defaultOptions = parseOptions(nil)
+
+func getOptions(ctx rule.RuleContext, rawOptions []any) options {
+	if len(rawOptions) == 0 {
+		return defaultOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() options {
+		return parseOptions(rawOptions)
+	})
 }
 
 // parseOptions consumes the normalized ESLint-style options tuple. A malformed
@@ -258,7 +269,7 @@ func parsePathGroups(raw []any) []pathGroup {
 		if s, ok := m["position"].(string); ok {
 			pg.positionRaw = s
 		}
-		pg.matcher = import_utils.NewPathGroupMatcher(pg.pattern, m["patternOptions"])
+		pg.matcher = import_utils.CompilePathGroupGlob(pg.pattern, m["patternOptions"])
 		out = append(out, pg)
 	}
 	return out
@@ -304,6 +315,9 @@ func buildRanks(groupsCfg []any, pathGroupsCfg []pathGroup) (ranks, error) {
 	}
 
 	pgs, maxPos := convertPathGroupsForRanks(pathGroupsCfg)
+	for i := range pgs {
+		pgs[i].rank = rankObject[pgs[i].group] + pgs[i].position/float64(maxPos)
+	}
 	return ranks{
 		groups:       rankObject,
 		omittedTypes: omitted,
@@ -760,7 +774,7 @@ func isExternalLookingName(name string) bool {
 	return isASCIIWord || import_utils.IsScopedModuleSpecifier(name)
 }
 
-func computeRank(entry *importEntry, opts options) float64 {
+func computeRank(entry *importEntry, opts options, globCache *import_utils.GlobMatcherCache) float64 {
 	r := opts.ranks
 	isTypeOnly := entry.importKind == "type"
 
@@ -780,7 +794,7 @@ func computeRank(entry *importEntry, opts options) float64 {
 
 	rank := math.NaN()
 	if !excluded && !excludedFromPathRank {
-		rank = computePathRank(r, entry.value)
+		rank = computePathRank(r, entry.value, globCache)
 	}
 
 	if math.IsNaN(rank) {
@@ -801,20 +815,14 @@ func computeRank(entry *importEntry, opts options) float64 {
 	return rank
 }
 
-func computePathRank(r ranks, path string) float64 {
-	for _, pg := range r.pathGroups {
-		if matchPathGroup(path, pg) {
-			return r.groups[pg.group] + pg.position/float64(r.maxPosition)
+func computePathRank(r ranks, path string, globCache *import_utils.GlobMatcherCache) float64 {
+	for i := range r.pathGroups {
+		pg := &r.pathGroups[i]
+		if globCache.Match(pg.matcher, path) {
+			return pg.rank
 		}
 	}
 	return math.NaN()
-}
-
-func matchPathGroup(path string, pg pathGroup) bool {
-	if pg.matcher != nil {
-		return pg.matcher.Match(path)
-	}
-	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,7 +2460,7 @@ var OrderRule = rule.Rule{
 	Name:   "import/order",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
+		opts := getOptions(ctx, rawOptions)
 		sf := ctx.SourceFile
 		if sf == nil {
 			return rule.RuleListeners{}
@@ -2517,11 +2525,12 @@ var OrderRule = rule.Rule{
 		}
 		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) {
 			var classifier *importClassifier
+			var globCache import_utils.GlobMatcherCache
 			for _, state := range collector.ordered {
 				if classifier == nil && len(state.imports) > 1 {
 					classifier = newImportClassifier(ctx)
 				}
-				finalizeBlock(reports, state, opts, source, classifier)
+				finalizeBlock(reports, state, opts, source, classifier, &globCache)
 			}
 			reports.flush(ctx)
 		}
@@ -2531,7 +2540,7 @@ var OrderRule = rule.Rule{
 
 // finalizeBlock runs newline, alphabetize, whole-item, and named checks for one
 // statement container in the rule's public diagnostic order.
-func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *sourceInfo, classifier *importClassifier) {
+func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *sourceInfo, classifier *importClassifier, globCache *import_utils.GlobMatcherCache) {
 	// A single module entry cannot participate in any whole-item diagnostic.
 	// Delay both resolution and rank construction until a block has a pair.
 	var imported []*importEntry
@@ -2541,7 +2550,7 @@ func finalizeBlock(reports *reportQueue, bs *blockState, opts options, source *s
 			if e.specifier != nil && (e.importKind != "type" || !opts.typeGroupInGroups || opts.isSortingTypesGroup) {
 				e.classifyType = classifier.classify(e.value, e.specifier)
 			}
-			r := computeRank(e, opts)
+			r := computeRank(e, opts, globCache)
 			if r == -1 {
 				continue
 			}

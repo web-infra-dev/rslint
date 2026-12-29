@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -37,6 +38,11 @@ var NoNewStaticsRule = rule.Rule{
 	Name:   "promise/no-new-statics",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHavePromise(ctx) ||
+			!promiseutil.MayHavePromiseStaticOrWithResolvers(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		return rule.RuleListeners{
 			ast.KindNewExpression: func(node *ast.Node) {
 				callee := ast.SkipOuterExpressions(node.AsNewExpression().Expression, skipTransparent)
@@ -63,13 +69,13 @@ var NoNewStaticsRule = rule.Rule{
 				//   new Promise.resolve()    → Promise.resolve()
 				//   new  Promise.resolve()   → Promise.resolve()
 				//   new/*c*/Promise.resolve() → /*c*/Promise.resolve()
-				start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+				start := utils.TrimNodeTextRange(ruleCtx.SourceFile, node).Pos()
 				end := start + 3 // len("new") == 3
-				src := ctx.SourceFile.Text()
+				src := ruleCtx.SourceFile.Text()
 				for end < len(src) && (src[end] == ' ' || src[end] == '\t' || src[end] == '\r' || src[end] == '\n') {
 					end++
 				}
-				ctx.ReportNodeWithFixes(node, buildMessage(methodName), rule.RuleFixRemoveRange(core.NewTextRange(start, end)))
+				ruleCtx.ReportNodeWithFixes(node, buildMessage(methodName), rule.RuleFixRemoveRange(core.NewTextRange(start, end)))
 			},
 		}
 	},

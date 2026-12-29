@@ -4,6 +4,7 @@ import (
 	_ "embed"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/plugins/promise/promiseutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
@@ -127,6 +128,10 @@ var PreferAwaitToThenRule = rule.Rule{
 	Name:   "promise/prefer-await-to-then",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !promiseutil.MayHaveThenCatchOrFinally(ctx) {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -156,7 +161,7 @@ var PreferAwaitToThenRule = rule.Rule{
 					isCypress(node) {
 					return
 				}
-				ctx.ReportNode(nameNode, preferAwaitToCallbackMessage)
+				ruleCtx.ReportNode(nameNode, preferAwaitToCallbackMessage)
 			},
 		}
 	},

@@ -77,20 +77,53 @@ func parseOptions(raw []any) options {
 	return opts
 }
 
+type compiledOptions struct {
+	importFunctions   []string
+	allowEmpty        bool
+	chunknameFormat   string
+	chunkSubstrRegex  *esregexp.RegExp
+	chunkSubstrFormat string
+}
+
+var defaultCompiledOptions = compileOptions(options{chunknameFormat: defaultChunknameFormat})
+
+func compileOptions(opts options) *compiledOptions {
+	// Upstream builds this regexp while creating the rule, so an invalid
+	// format fails the whole rule there. Without a usable pattern nothing
+	// can be matched here.
+	chunkSubstrRegex, err := esregexp.Compile(prefix+`ChunkName: ["']`+opts.chunknameFormat+`["'],? `, "")
+	if err != nil {
+		return &compiledOptions{}
+	}
+	return &compiledOptions{
+		importFunctions:   opts.importFunctions,
+		allowEmpty:        opts.allowEmpty,
+		chunknameFormat:   opts.chunknameFormat,
+		chunkSubstrRegex:  chunkSubstrRegex,
+		chunkSubstrFormat: `webpackChunkName: ["']` + opts.chunknameFormat + `["'],? `,
+	}
+}
+
+func getCompiledOptions(ctx rule.RuleContext, rawOptions []any) *compiledOptions {
+	if len(rawOptions) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, rawOptions, func() *compiledOptions {
+		return compileOptions(parseOptions(rawOptions))
+	})
+}
+
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/dynamic-import-chunkname.js
 var DynamicImportChunknameRule = rule.Rule{
 	Name:   "import/dynamic-import-chunkname",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		opts := parseOptions(rawOptions)
-		// Upstream builds this regexp while creating the rule, so an invalid
-		// format fails the whole rule there. Without a usable pattern nothing
-		// can be matched here.
-		chunkSubstrRegex, err := esregexp.Compile(prefix+`ChunkName: ["']`+opts.chunknameFormat+`["'],? `, "")
-		if err != nil {
+		opts := getCompiledOptions(ctx, rawOptions)
+		if opts.chunkSubstrRegex == nil {
 			return rule.RuleListeners{}
 		}
-		chunkSubstrFormat := `webpackChunkName: ["']` + opts.chunknameFormat + `["'],? `
+		chunkSubstrRegex := opts.chunkSubstrRegex
+		chunkSubstrFormat := opts.chunkSubstrFormat
 
 		run := func(node *ast.Node, arg *ast.Node) {
 			if arg == nil {
