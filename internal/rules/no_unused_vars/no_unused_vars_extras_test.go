@@ -9,12 +9,14 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func TestNoUnusedVarsExtras(t *testing.T) {
@@ -893,4 +895,67 @@ func TestNoUnusedVarsLargeDestructuringFallback(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoUnusedVarsRepeatedVarDeclFallbackLinearStorage(t *testing.T) {
+	const count = 1024
+	code := "export function run() {\n" +
+		strings.Repeat("  for (var i = 0; i < 10; i++) { work(); }\n", count) +
+		"}\n"
+
+	// Verify zero diagnostics on the exported function with 1,024 repeated `var i` declarations.
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnusedVarsRule,
+		[]rule_tester.ValidTestCase{
+			{Code: code},
+		},
+		nil,
+	)
+
+	// Verify the lazy fallback index shares one backing reference slice across
+	// all 1,024 `var i` declaration roots (O(D + R) storage, not O(D * R)).
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/repeated-var.ts",
+		PathKey:  "/repeated-var.ts",
+	}, code, core.ScriptKindTS)
+	binder.BindSourceFile(sf)
+
+	ac := &analysisContext{
+		allUsages:          make(map[*ast.Symbol][]*ast.Node),
+		writeRefs:          make(map[*ast.Symbol][]*ast.Node),
+		localExportTargets: make(map[*ast.Symbol]bool),
+		seenMergedSymbols:  make(map[*ast.Symbol]bool),
+	}
+	collectSymbolUsages(nil, sf.AsNode(), ac.allUsages, ac.writeRefs, ac.localExportTargets, nil, scopeanalysis.JSXRuntime{})
+
+	runDecl := sf.Statements.Nodes[0]
+	if got := ac.usagesForDefinition(runDecl, "run"); len(got) != 0 {
+		t.Fatalf("expected 0 fallback usages for run, got %d", len(got))
+	}
+
+	var iGroups [][]*ast.Node
+	for key, groups := range ac.usagesByDeclRootAndName {
+		if key.name != "i" {
+			continue
+		}
+		if len(groups) != 1 {
+			t.Fatalf("expected 1 shared group slice for key %+v, got %d", key, len(groups))
+		}
+		iGroups = append(iGroups, groups[0])
+	}
+	if len(iGroups) != count {
+		t.Fatalf("expected %d declaration-root entries for i, got %d", count, len(iGroups))
+	}
+	expectedBacking := &iGroups[0][0]
+	for idx, group := range iGroups {
+		if len(group) != 2*count {
+			t.Fatalf("group %d len = %d, want %d", idx, len(group), 2*count)
+		}
+		if &group[0] != expectedBacking {
+			t.Fatalf("group %d duplicated backing slice instead of sharing O(D + R) storage", idx)
+		}
+	}
 }

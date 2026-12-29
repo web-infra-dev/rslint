@@ -57,10 +57,99 @@ type analysisContext struct {
 	writeRefs               map[*ast.Symbol][]*ast.Node
 	localExportTargets      map[*ast.Symbol]bool
 	globalRefsByName        map[string][]*ast.Node
-	usagesByDeclRootAndName map[declRootNameKey][]*ast.Node
+	usagesByDeclRootAndName map[declRootNameKey][][]*ast.Node
 	seenMergedSymbols       map[*ast.Symbol]bool
 	reporter                *diagnosticReporter
 	tokens                  []utils.SourceToken
+}
+
+// buildUsagesByDeclRootAndName lazily indexes collected symbol usages by
+// (declRoot, identifierName) in O(D + R) time and space: each symbol's
+// identifier usages are grouped by name once, and every declaration root
+// owned by that symbol shares the same backing slice instead of duplicating R
+// references across D declarations.
+func (ac *analysisContext) buildUsagesByDeclRootAndName() {
+	ac.usagesByDeclRootAndName = make(map[declRootNameKey][][]*ast.Node, len(ac.allUsages))
+	for usageSym, nodes := range ac.allUsages {
+		decls := usageSym.Declarations()
+		if len(decls) == 0 || len(nodes) == 0 {
+			continue
+		}
+
+		// Fast path: all usages of usageSym are Identifiers sharing one name
+		// (e.g. repeated `var i` declarations sharing 2N references to `i`).
+		// Reuse `nodes` directly without allocating or copying references.
+		var singleName string
+		var byName map[string][]*ast.Node
+		singleFast := true
+		for i, ref := range nodes {
+			if !ast.IsIdentifier(ref) {
+				singleFast = false
+				if i > 0 {
+					byName = map[string][]*ast.Node{singleName: append([]*ast.Node(nil), nodes[:i]...)}
+				}
+				for _, rest := range nodes[i+1:] {
+					if ast.IsIdentifier(rest) {
+						if byName == nil {
+							byName = make(map[string][]*ast.Node)
+						}
+						restName := rest.Text()
+						byName[restName] = append(byName[restName], rest)
+					}
+				}
+				break
+			}
+			refName := ref.Text()
+			if i == 0 {
+				singleName = refName
+			} else if refName != singleName {
+				singleFast = false
+				byName = map[string][]*ast.Node{singleName: append([]*ast.Node(nil), nodes[:i]...)}
+				byName[refName] = append(byName[refName], ref)
+				for _, rest := range nodes[i+1:] {
+					if ast.IsIdentifier(rest) {
+						restName := rest.Text()
+						byName[restName] = append(byName[restName], rest)
+					}
+				}
+				break
+			}
+		}
+		if !singleFast && len(byName) == 0 {
+			continue
+		}
+
+		indexRoot := func(root *ast.Node) {
+			if singleFast {
+				key := declRootNameKey{root: root, name: singleName}
+				ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], nodes)
+				return
+			}
+			for refName, group := range byName {
+				key := declRootNameKey{root: root, name: refName}
+				ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], group)
+			}
+		}
+
+		if len(decls) == 1 {
+			if decl := decls[0]; decl != nil {
+				indexRoot(ast.GetRootDeclaration(decl))
+			}
+			continue
+		}
+		seenRoots := make(map[*ast.Node]struct{}, len(decls))
+		for _, decl := range decls {
+			if decl == nil {
+				continue
+			}
+			root := ast.GetRootDeclaration(decl)
+			if _, dup := seenRoots[root]; dup {
+				continue
+			}
+			seenRoots[root] = struct{}{}
+			indexRoot(root)
+		}
+	}
 }
 
 func (ac *analysisContext) usagesForDefinition(definition *ast.Node, name string) []*ast.Node {
@@ -68,47 +157,28 @@ func (ac *analysisContext) usagesForDefinition(definition *ast.Node, name string
 		return nil
 	}
 	if ac.usagesByDeclRootAndName == nil {
-		ac.usagesByDeclRootAndName = make(map[declRootNameKey][]*ast.Node, len(ac.allUsages))
-		for usageSym, nodes := range ac.allUsages {
-			decls := usageSym.Declarations()
-			if len(decls) == 0 || len(nodes) == 0 {
-				continue
-			}
-			if len(decls) == 1 {
-				if decl := decls[0]; decl != nil {
-					root := ast.GetRootDeclaration(decl)
-					for _, ref := range nodes {
-						if ast.IsIdentifier(ref) {
-							key := declRootNameKey{root: root, name: ref.Text()}
-							ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], ref)
-						}
-					}
-				}
-				continue
-			}
-			seenRoots := make(map[*ast.Node]struct{}, len(decls))
-			for _, decl := range decls {
-				if decl == nil {
-					continue
-				}
-				root := ast.GetRootDeclaration(decl)
-				if _, dup := seenRoots[root]; dup {
-					continue
-				}
-				seenRoots[root] = struct{}{}
-				for _, ref := range nodes {
-					if ast.IsIdentifier(ref) {
-						key := declRootNameKey{root: root, name: ref.Text()}
-						ac.usagesByDeclRootAndName[key] = append(ac.usagesByDeclRootAndName[key], ref)
-					}
-				}
-			}
-		}
+		ac.buildUsagesByDeclRootAndName()
 	}
-	return ac.usagesByDeclRootAndName[declRootNameKey{
+	groups := ac.usagesByDeclRootAndName[declRootNameKey{
 		root: ast.GetRootDeclaration(definition),
 		name: name,
 	}]
+	switch len(groups) {
+	case 0:
+		return nil
+	case 1:
+		return groups[0]
+	default:
+		total := 0
+		for _, group := range groups {
+			total += len(group)
+		}
+		result := make([]*ast.Node, 0, total)
+		for _, group := range groups {
+			result = append(result, group...)
+		}
+		return result
+	}
 }
 
 func (ac *analysisContext) ensureTokens(sourceFile *ast.SourceFile) {

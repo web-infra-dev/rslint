@@ -1,7 +1,9 @@
 package no_unmodified_loop_condition
 
 import (
+	"cmp"
 	_ "embed"
+	"slices"
 	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -234,10 +236,49 @@ func loopBounds(condition, body, incrementor *ast.Node) (minPos, maxEnd int) {
 	return minPos, maxEnd
 }
 
-// isReferencedInLoop reports whether sym has a reference in any part of the
-// loop, binary-searching the source-ordered reference list to [minPos, maxEnd].
-func isReferencedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+// sortedReferences returns sym's references ordered by non-decreasing Pos().
+// RefStore references are usually already in source order, in which case the
+// shared slice is reused directly without allocation. When JSDoc type casts
+// visit nodes out of source position order (for example visiting the cast
+// expression before the JSDoc type), a private copy is cloned and sorted once
+// per symbol without mutating the shared RefStore slice.
+func (s *loopConditionState) sortedReferences(refs *rule.RefStore, sym *ast.Symbol) []*ast.Node {
+	if s.sortedRefsBySymbol != nil {
+		if cached, ok := s.sortedRefsBySymbol[sym]; ok {
+			return cached
+		}
+	}
 	symbolRefs := refs.References(sym)
+	ordered := symbolRefs
+	if len(symbolRefs) > 1 {
+		isSorted := true
+		prevPos := symbolRefs[0].Pos()
+		for i := 1; i < len(symbolRefs); i++ {
+			pos := symbolRefs[i].Pos()
+			if pos < prevPos {
+				isSorted = false
+				break
+			}
+			prevPos = pos
+		}
+		if !isSorted {
+			ordered = slices.Clone(symbolRefs)
+			slices.SortStableFunc(ordered, func(a, b *ast.Node) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+		}
+	}
+	if s.sortedRefsBySymbol == nil {
+		s.sortedRefsBySymbol = make(map[*ast.Symbol][]*ast.Node)
+	}
+	s.sortedRefsBySymbol[sym] = ordered
+	return ordered
+}
+
+// isReferencedInLoop reports whether sym has a reference in any part of the
+// loop, binary-searching the Pos()-ordered reference list to [minPos, maxEnd].
+func (s *loopConditionState) isReferencedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+	symbolRefs := s.sortedReferences(refs, sym)
 	if len(symbolRefs) == 0 {
 		return false
 	}
@@ -272,10 +313,10 @@ func enclosingFunctionDeclaration(ref *ast.Node) *ast.Node {
 	return nil
 }
 
-// loopConditionState caches per-symbol modifying FunctionDeclaration symbols
-// across loops in one file, lazily populated only when a loop finds no direct
-// write inside its own range.
+// loopConditionState caches Pos()-ordered reference slices and per-symbol
+// modifying FunctionDeclaration symbols across loops in one file.
 type loopConditionState struct {
+	sortedRefsBySymbol     map[*ast.Symbol][]*ast.Node
 	modifyingFuncsBySymbol map[*ast.Symbol][]*ast.Symbol
 }
 
@@ -321,11 +362,12 @@ func (s *loopConditionState) modifyingFunctions(sym *ast.Symbol, symbolRefs []*a
 }
 
 // isModifiedInLoop checks for direct writes inside the loop range first via
-// binary search over the source-ordered reference list (zero allocations when
-// a direct write exists), and only falls back to inspecting enclosing
-// FunctionDeclarations when no direct write is found.
+// binary search over the Pos()-ordered reference list (zero allocations when
+// references are already sorted and a direct write exists), and only falls
+// back to inspecting enclosing FunctionDeclarations when no direct write is
+// found.
 func (s *loopConditionState) isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
-	symbolRefs := refs.References(sym)
+	symbolRefs := s.sortedReferences(refs, sym)
 	minPos, maxEnd := loopBounds(condition, body, incrementor)
 	start := sort.Search(len(symbolRefs), func(i int) bool {
 		return symbolRefs[i].Pos() >= minPos
@@ -347,7 +389,7 @@ func (s *loopConditionState) isModifiedInLoop(refs *rule.RefStore, sym *ast.Symb
 	// file is external to this loop. Check the deduplicated modifying
 	// FunctionDeclaration symbols for references inside this loop.
 	for _, funcSym := range s.modifyingFunctions(sym, symbolRefs) {
-		if isReferencedInLoop(refs, funcSym, condition, body, incrementor) {
+		if s.isReferencedInLoop(refs, funcSym, condition, body, incrementor) {
 			return true
 		}
 	}

@@ -449,3 +449,36 @@ func TestNoUnmodifiedLoopConditionManySharedLoops(t *testing.T) {
 		},
 	)
 }
+
+func TestNoUnmodifiedLoopConditionJSDocReferenceOrder(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.allow-js.json",
+		t,
+		&NoUnmodifiedLoopConditionRule,
+		[]rule_tester.ValidTestCase{
+			{
+				// JSDoc type casts can cause RefStore.References(i) to visit the
+				// cast expression before the JSDoc typeof reference, leaving
+				// references unsorted by Pos(). Direct writes must still be found.
+				FileName: "jsdoc-direct-write.js",
+				Code:     `let i = 0; const run = /** @type {(max: typeof i) => void} */ (max => { while (i < max) i++; }); run(5); console.log(i);`,
+			},
+			{
+				// Same unsorted-reference shape for the referenced modifying function.
+				FileName: "jsdoc-func-write.js",
+				Code:     `let i = 0; function inc() { i++; } const run = /** @type {typeof inc} */ (() => { while (i < 3) inc(); }); run();`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "jsdoc-unmodified.js",
+				Code:     `let i = 0; const run = /** @type {(max: typeof i) => void} */ (max => { while (i < max) {} }); run(5); console.log(i);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "loopConditionNotModified", Line: 1, Column: 80},
+					{MessageId: "loopConditionNotModified", Line: 1, Column: 84},
+				},
+			},
+		},
+	)
+}
