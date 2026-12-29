@@ -53,9 +53,30 @@ export function applyOptionDefaults(
   defaultOptions?: readonly unknown[],
   sharedJsonOptions = false,
 ): unknown[] {
-  const ua = userOptions
-    ? userOptions.map((value) => cloneDefault(value, sharedJsonOptions))
-    : [];
+  const hasDefaultOptions =
+    Array.isArray(defaultOptions) && defaultOptions.length > 0;
+  const userLen = userOptions ? userOptions.length : 0;
+
+  // Fast path: severity-only configs with no meta.defaultOptions never
+  // materialize positional slots (ajv only fills existing object slots).
+  if (userLen === 0 && !hasDefaultOptions) {
+    return [];
+  }
+
+  // Copy user options directly in a flat loop; only non-null object slots
+  // invoke structuredClone (primitive-only tuples bypass cloning and schema
+  // object-default filling completely).
+  const ua = new Array<unknown>(userLen);
+  let hasObjectSlot = false;
+  for (let i = 0; i < userLen; i++) {
+    const value = userOptions![i];
+    if (value !== null && typeof value === 'object') {
+      hasObjectSlot = true;
+      ua[i] = cloneDefault(value, sharedJsonOptions);
+    } else {
+      ua[i] = value;
+    }
+  }
 
   // ── Step 1: `rule.meta.defaultOptions` overlay ──
   // Deep-merge each entry under the user's value for the same positional
@@ -67,11 +88,15 @@ export function applyOptionDefaults(
   // `defaultOptions:[{checkInfinity:false,checkNaN:true}]`) — it's what
   // materializes `context.options[0]` for rules that destructure it
   // eagerly.
-  if (Array.isArray(defaultOptions)) {
+  if (hasDefaultOptions) {
     for (let i = 0; i < defaultOptions.length; i++) {
       const d = defaultOptions[i];
       if (d === undefined) continue;
-      ua[i] = mergeDefault(ua[i], d);
+      const merged = mergeDefault(ua[i], d);
+      if (merged !== null && typeof merged === 'object') {
+        hasObjectSlot = true;
+      }
+      ua[i] = merged;
     }
   }
 
@@ -81,9 +106,14 @@ export function applyOptionDefaults(
   // where the rule validator validates the already-merged options array
   // in place. Only fills INTO an object value at a slot that already
   // exists; never creates a slot (so a severity-only config stays []).
-  for (let i = 0; i < ua.length; i++) {
-    const slotSchema = schemaForSlot(schema, i);
-    if (slotSchema) fillSchemaPropertyDefaults(ua[i], slotSchema);
+  if (hasObjectSlot && schema != null) {
+    for (let i = 0; i < ua.length; i++) {
+      const slot = ua[i];
+      if (isPlainObject(slot)) {
+        const slotSchema = schemaForSlot(schema, i);
+        if (slotSchema) fillSchemaPropertyDefaults(slot, slotSchema);
+      }
+    }
   }
 
   return ua;

@@ -575,8 +575,8 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   // rules call comment-aware token APIs (`getTokenBefore`, etc.).
   let _mergedStream: readonly Token[] | null = null;
   // Nonnegative entries refer to code-token indices; negative entries refer
-  // to comments. This freezes merge order without constructing unseen tokens.
-  let _mergedIndices: number[] | null = null;
+  // to comments. Int32Array keeps merge order unboxed without constructing unseen tokens.
+  let _mergedIndices: Int32Array | null = null;
   // Cache for `text.split(LINE_TERMINATOR_RE)`. Matches ESLint v10
   // (`SourceCode#lines` is computed once in the constructor and shared).
   let _lines: string[] | null = null;
@@ -619,13 +619,19 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       }
       if (_mergedIndices) {
         const comments = ensureComments();
-        _mergedStream = comments.length
-          ? _mergedIndices.map((index) =>
+        if (comments.length > 0) {
+          const merged = new Array<Token>(_mergedIndices.length);
+          for (let k = 0; k < _mergedIndices.length; k++) {
+            const index = _mergedIndices[k];
+            merged[k] =
               index >= 0
-                ? _tokens![index]
-                : (comments[-index - 1] as unknown as Token),
-            )
-          : _tokens;
+                ? _tokens[index]
+                : (comments[-index - 1] as unknown as Token);
+          }
+          _mergedStream = merged;
+        } else {
+          _mergedStream = _tokens;
+        }
         _mergedIndices = null;
       }
     }
@@ -639,11 +645,21 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
    */
   const ensureComments = (): Comment[] => {
     if (_comments == null) {
-      _comments = input.parsedComments
-        ? buildCommentsFromParsed(input.parsedComments, text, getLso())
-        : [];
+      const pc = input.parsedComments;
+      if (
+        !pc ||
+        (pc.length === 0 &&
+          !(
+            text.charCodeAt(0) === 0x23 /* # */ &&
+            text.charCodeAt(1) === 0x21 /* ! */
+          ))
+      ) {
+        _comments = [];
+      } else {
+        _comments = buildCommentsFromParsed(pc, text, getLso());
+      }
     }
-    return _comments ?? [];
+    return _comments;
   };
 
   // Queries need offsets and their candidate tokens, not the entire object
@@ -677,23 +693,31 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       token;
     return token;
   };
-  const mergedIndices = (): number[] => {
+  const mergedIndices = (): Int32Array => {
     if (_mergedIndices) return _mergedIndices;
     const comments = ensureComments();
-    const indices = new Array<number>(tokenCount() + comments.length);
+    let indices = new Int32Array(tokenCount() + comments.length);
     let count = 0;
     let i = 0,
       j = 0;
+    const append = (value: number): void => {
+      if (count >= indices.length) {
+        const grown = new Int32Array(Math.max(16, indices.length * 2));
+        grown.set(indices);
+        indices = grown;
+      }
+      indices[count++] = value;
+    };
     while (i < tokenCount() && j < comments.length) {
-      if (tokenStart(i) <= comments[j].range[0]) indices[count++] = i++;
-      else indices[count++] = -++j;
+      if (tokenStart(i) <= comments[j].range[0]) append(i++);
+      else append(-++j);
     }
-    while (i < tokenCount()) indices[count++] = i++;
-    while (j < comments.length) indices[count++] = -++j;
+    while (i < tokenCount()) append(i++);
+    while (j < comments.length) append(-++j);
     // Range getters can change a public stream during the merge.
     // The initial length is a capacity hint; retain the actual merged size.
-    indices.length = count;
-    return (_mergedIndices = indices);
+    return (_mergedIndices =
+      count === indices.length ? indices : indices.subarray(0, count));
   };
   const streamCount = (include: boolean): number =>
     include ? (_mergedStream?.length ?? mergedIndices().length) : tokenCount();
@@ -816,7 +840,10 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
   };
   const streamFor = (include: boolean): typeof commentStream => {
     if (!include) return codeStream;
-    ensureComments();
+    const comments = ensureComments();
+    if (comments.length === 0 && _mergedStream == null) {
+      return codeStream;
+    }
     if (_mergedStream == null) {
       if (_tokens != null) fullStreamFor(true);
       else mergedIndices();
@@ -1487,58 +1514,93 @@ export function createSourceCode(input: SourceCodeBuildInput): SourceCode {
       // `lib/languages/js/source-code/source-code.js`):
       //
       //   1. Overlapping spans → false (nested, can't have space)
-      //   2. Walk the tokens-AND-comments stream from the last code
-      //      token of `left` to the first code token of `right`,
-      //      stepping one element at a time. A gap between any two
-      //      adjacent stream entries (`prev.range[1] !== next.range[0]`)
-      //      proves there's whitespace in the source. Otherwise the
-      //      span is solidly filled with tokens/comments — no space.
-      //
-      // The naive `right.range[0] > left.range[1]` from the previous
-      // implementation flagged `a/*x*/b` as "space" because it only
-      // checked range non-adjacency; ESLint returns false there since
-      // the comment sits flush against both sides. Real rules
-      // (spacing, formatting plugins) rely on the ESLint behavior.
+      //   2. Locate the last code token of `startNode` and first code token
+      //      of `endNode` directly via sparse indices (without allocating
+      //      options objects or materializing Token instances):
+      //      - If their boundaries touch (`startEnd === endStart`), no
+      //        whitespace can exist → O(1) false.
+      //      - If they are directly adjacent code tokens with no comment
+      //        between them, the non-empty gap is pure whitespace → O(1) true.
+      //   3. Otherwise walk the tokens-AND-comments stream from `startAnchor`
+      //      to `endAnchor`. A gap between any two adjacent stream entries
+      //      (`prevEnd !== nextStart`) proves there is whitespace.
       if (!(
         left.range[1] <= right.range[0] || right.range[1] <= left.range[0]
       )) {
         return false;
       }
-      const [startNode, endNode] =
-        left.range[1] <= right.range[0] ? [left, right] : [right, left];
-      const startAnchor =
-        sc.getLastToken(startNode) ?? (startNode as unknown as Token);
-      const endAnchor =
-        sc.getFirstToken(endNode) ?? (endNode as unknown as Token);
+      let startNode: ESTreeNode;
+      let endNode: ESTreeNode;
+      if (left.range[1] <= right.range[0]) {
+        startNode = left;
+        endNode = right;
+      } else {
+        startNode = right;
+        endNode = left;
+      }
+
+      // Resolve last code token inside `startNode` and first code token inside
+      // `endNode` directly from sparse token columns (falling back to the node
+      // itself, e.g. when the caller passed a Comment or synthetic token).
+      let lastIdx = -1;
+      let startStart = startNode.range[0];
+      let startEnd = startNode.range[1];
+      const codeLen = tokenCount();
+      if (codeLen > 0) {
+        const idxAfter = tokenIndexAtOrAfter(startEnd);
+        for (let k = idxAfter < 0 ? codeLen - 1 : idxAfter - 1; k >= 0; k--) {
+          if (tokenEnd(k) > startEnd) continue;
+          if (tokenStart(k) < startStart) break;
+          lastIdx = k;
+          startStart = tokenStart(k);
+          startEnd = tokenEnd(k);
+          break;
+        }
+      }
+
+      let firstIdx = -1;
+      let endStart = endNode.range[0];
+      const endEnd = endNode.range[1];
+      if (codeLen > 0) {
+        const idx = tokenIndexAtOrAfter(endStart);
+        if (idx >= 0 && tokenEnd(idx) <= endEnd) {
+          firstIdx = idx;
+          endStart = tokenStart(idx);
+        }
+      }
+
+      // Fast exit 1: touching boundaries cannot contain whitespace.
+      if (startEnd === endStart) return false;
+
+      // Fast exit 2: directly adjacent code tokens with no intervening comment
+      // have only whitespace in `(startEnd, endStart)`.
+      if (lastIdx >= 0 && firstIdx === lastIdx + 1) {
+        const comments = ensureComments();
+        if (comments.length === 0) return true;
+        const cIdx = spanIndexStartingAtOrAfter(comments, startEnd);
+        if (cIdx < 0 || comments[cIdx].range[1] > endStart) return true;
+      }
+
       const stream = streamFor(true);
-      // Locate startAnchor by binary search on its start offset; the
-      // identity check works because streamFor reuses the live
-      // token/comment objects without cloning (starts are unique, so a
-      // stream member is found exactly at its own index).
-      let i = stream.indexAtOrAfter(startAnchor.range[0]);
-      if (i < 0 || stream.at(i) !== startAnchor) {
-        // Fallback: if the anchor isn't a tokenizer-emitted object
-        // (e.g. the caller passed a raw Token literal we don't know
-        // about), binary-search to the last token whose start < the
-        // anchor's end — i.e. first index where range[0] >= anchor.end,
-        // minus one.
-        const after = stream.indexAtOrAfter(startAnchor.range[1]);
+      let i = stream.indexAtOrAfter(startStart);
+      if (
+        i < 0 ||
+        stream.startAt(i) !== startStart ||
+        stream.endAt(i) !== startEnd
+      ) {
+        // Fallback: if the anchor isn't a tokenizer-emitted entry (e.g. a
+        // caller-built synthetic token), binary-search to the last stream entry
+        // whose start < anchor.end.
+        const after = stream.indexAtOrAfter(startEnd);
         i = after < 0 ? stream.length - 1 : after - 1;
         if (i < 0) i = 0;
       }
-      while (i + 1 < stream.length) {
-        const cur = stream.at(i);
-        const next = stream.at(i + 1);
-        if (cur === endAnchor) break;
-        // Positional stop, in case `endAnchor` is not a stream member (the
-        // fallback branch above accepts a caller-built Token literal). The
-        // identity break fires at this same index when the anchor IS in the
-        // stream — starts are unique — so this only bounds the walk that
-        // would otherwise run to the end of the file.
-        if (cur.range[0] >= endAnchor.range[0]) break;
-        if (cur.range[1] !== next.range[0]) return true;
+      const streamLen = stream.length;
+      while (i + 1 < streamLen) {
+        if (stream.startAt(i) >= endStart) break;
+        if (stream.endAt(i) !== stream.startAt(i + 1)) return true;
         i++;
-        if (next === endAnchor) break;
+        if (stream.startAt(i) >= endStart) break;
       }
       return false;
     },

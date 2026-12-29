@@ -8,6 +8,7 @@ import type {
   ScalarRequest,
   SignatureFact,
   SymbolFact,
+  TypeDetailFact,
   TypeFact,
 } from './type-service-protocol.js';
 
@@ -323,11 +324,15 @@ export interface ViewHost {
   ): ConditionalRootView;
 }
 
+const UNSET = Symbol('unset');
+type Cached<T> = T | typeof UNSET;
+
 export function memo<T>(ensure: () => void, read: () => T): () => T {
-  let cached: { value: T } | undefined;
+  let cached: Cached<T> = UNSET;
   return () => {
     ensure();
-    return (cached ??= { value: read() }).value;
+    if (cached === UNSET) cached = read();
+    return cached;
   };
 }
 
@@ -417,18 +422,6 @@ function unsupportedFlag(name: string): never {
   throw new Error(`unsupported TypeScript operation: ${name}`);
 }
 
-function defineReadonlyGetter(
-  target: object,
-  key: string,
-  get: () => unknown,
-): void {
-  Object.defineProperty(target, key, {
-    get,
-    enumerable: true,
-    configurable: false,
-  });
-}
-
 function defineReadonlyValue(
   target: object,
   key: string,
@@ -442,391 +435,698 @@ function defineReadonlyValue(
   });
 }
 
-export type TypeFactory = (id: number) => TypeView;
-
-export function makeTypeFactory(
-  checker: Readonly<CheckerView>,
-  typescript: TypeServiceCompilerData,
-  ensure: () => void,
-): TypeFactory {
-  const { TypeFlags: tf, ObjectFlags: of } = typescript;
-  function cached<T>(read: (type: TypeView) => T) {
-    const values = new WeakMap<TypeView, { readonly value: T }>();
-    return function (this: TypeView): T {
-      ensure();
-      const entry = values.get(this);
-      if (entry) return entry.value;
-      const value = read(this);
-      values.set(this, { value });
-      return value;
-    };
-  }
-  const typeArguments = cached((t) =>
-    (t.objectFlags ?? 0) & of.Reference
-      ? Object.freeze(checker.getTypeArguments(t))
-      : undefined,
-  );
-  const getCallSignatures = cached((t) =>
-    Object.freeze(checker.getSignaturesOfType(t, 0)),
-  );
-  const getConstructSignatures = cached((t) =>
-    Object.freeze(checker.getSignaturesOfType(t, 1)),
-  );
-  const getProperties = cached((t) =>
-    Object.freeze(checker.getPropertiesOfType(t)),
-  );
-  const getApparentProperties = cached((t) =>
-    Object.freeze(checker.getAugmentedPropertiesOfType(t)),
-  );
-  const isNullableType = cached((t) => checker.isNullableType(t));
-  const getNonNullableType = cached((t) => checker.getNonNullableType(t));
-  const getNonOptionalType = cached((t) => checker.getNonOptionalType(t));
-  const getConstraint = cached((t) => checker.getBaseConstraintOfType(t));
-  const getDefault = cached((t) =>
-    t.isTypeParameter() ? checker.getDefaultFromTypeParameter(t) : undefined,
-  );
-  const getBaseTypes = cached((t) =>
-    t.isClassOrInterface() ? Object.freeze(checker.getBaseTypes(t)) : undefined,
-  );
-  const getStringIndexType = cached((t) => checker.getIndexTypeOfType(t, 0));
-  const getNumberIndexType = cached((t) => checker.getIndexTypeOfType(t, 1));
-
-  class TypeViewImpl implements TypeView {
-    declare readonly id: number;
-    declare readonly flags: number;
-    declare readonly checker: CheckerView;
-    declare readonly symbol?: SymbolView;
-    declare readonly objectFlags?: number;
-
-    constructor(id: number) {
-      defineReadonlyValue(this, 'id', id);
-    }
-    get typeArguments(): readonly TypeView[] | undefined {
-      return typeArguments.call(this);
-    }
-    getFlags() {
-      return this.flags;
-    }
-    getSymbol() {
-      return this.symbol;
-    }
-    isUnion() {
-      return !!(this.flags & tf.Union);
-    }
-    isIntersection() {
-      return !!(this.flags & tf.Intersection);
-    }
-    isUnionOrIntersection() {
-      return !!(this.flags & tf.UnionOrIntersection);
-    }
-    isLiteral() {
-      return !!(
-        this.flags &
-        (tf.StringLiteral | tf.NumberLiteral | tf.BigIntLiteral)
-      );
-    }
-    isStringLiteral() {
-      return !!(this.flags & tf.StringLiteral);
-    }
-    isNumberLiteral() {
-      return !!(this.flags & tf.NumberLiteral);
-    }
-    isTypeParameter() {
-      return !!(this.flags & tf.TypeParameter);
-    }
-    isClassOrInterface() {
-      return !!((this.objectFlags ?? 0) & of.ClassOrInterface);
-    }
-    isClass() {
-      return !!((this.objectFlags ?? 0) & of.Class);
-    }
-    isIndexType() {
-      return !!(this.flags & tf.Index);
-    }
-    getCallSignatures() {
-      return getCallSignatures.call(this);
-    }
-    getConstructSignatures() {
-      return getConstructSignatures.call(this);
-    }
-    getProperties() {
-      return getProperties.call(this).slice();
-    }
-    getApparentProperties() {
-      return getApparentProperties.call(this).slice();
-    }
-    getProperty(name: string) {
-      return checker.getPropertyOfType(this, name);
-    }
-    isNullableType() {
-      return isNullableType.call(this);
-    }
-    getNonNullableType() {
-      return getNonNullableType.call(this);
-    }
-    getNonOptionalType() {
-      return getNonOptionalType.call(this);
-    }
-    getConstraint() {
-      return getConstraint.call(this);
-    }
-    getDefault() {
-      return getDefault.call(this);
-    }
-    getBaseTypes() {
-      return getBaseTypes.call(this)?.slice();
-    }
-    getStringIndexType() {
-      return getStringIndexType.call(this);
-    }
-    getNumberIndexType() {
-      return getNumberIndexType.call(this);
-    }
-  }
-
-  return (id: number) => new TypeViewImpl(id);
+function readonlyGetterDescriptor<T>(
+  get: (this: T) => unknown,
+): PropertyDescriptor {
+  return {
+    get,
+    enumerable: true,
+    configurable: false,
+  };
 }
 
-const mappedFieldIndex = {
-  typeParameter: 0,
-  constraintType: 1,
-  templateType: 2,
-  modifiersType: 3,
-} as const;
+function configurableGetterDescriptor<T>(
+  get: (this: T) => unknown,
+): PropertyDescriptor {
+  return {
+    get,
+    enumerable: true,
+    configurable: true,
+  };
+}
 
 /**
- * Constructs a plain `TypeView` object with kind-appropriate own getters.
- * Avoids JS Proxy reflection traps while preserving accurate `in` checks
- * (such as `'typeParameter' in type` and `'types' in type`) and read-only
- * compiler fields.
+ * Fixed-shape `TypeView` implementation with kind-appropriate own getters via
+ * shared static `PropertyDescriptor`s and `#private` lazy slots. Avoids JS
+ * Proxy reflection traps, per-client `WeakMap`s, `{ value }` wrapper boxes,
+ * and per-instance getter/memo closures while preserving exact `in`,
+ * `Object.keys`, `hasOwnProperty`, and `Object.getOwnPropertyDescriptor`
+ * semantics.
  */
-export function createTypeView(
-  host: Readonly<ViewHost>,
-  createBase: TypeFactory,
-  id: number,
-): TypeView {
-  const ensure = () => {
-    host.ensure();
+class TypeViewImpl implements TypeView {
+  declare readonly id: number;
+  declare readonly checker: CheckerView;
+  declare readonly flags: number;
+  declare readonly symbol?: SymbolView;
+  declare readonly aliasSymbol?: SymbolView;
+  declare readonly intrinsicName?: string;
+  declare readonly escapedName?: string;
+  declare readonly objectFlags?: number;
+  declare readonly value?: TypeFact['value'];
+  declare readonly types?: readonly TypeView[];
+  declare readonly texts?: readonly string[];
+  declare readonly type?: TypeView;
+  declare readonly objectType?: TypeView;
+  declare readonly indexType?: TypeView;
+  declare readonly checkType?: TypeView;
+  declare readonly extendsType?: TypeView;
+  declare readonly root?: ConditionalRootView;
+  declare readonly target?: TypeView;
+  declare readonly aliasTypeArguments?: readonly TypeView[];
+  declare readonly typeParameters?: readonly TypeView[];
+  declare readonly outerTypeParameters?: readonly TypeView[];
+  declare readonly localTypeParameters?: readonly TypeView[];
+  declare readonly typeParameter?: TypeView;
+  declare readonly constraintType?: TypeView;
+  declare readonly templateType?: TypeView;
+  declare readonly modifiersType?: TypeView;
+  declare readonly thisType?: TypeView;
+  declare readonly declaredIndexInfos?: readonly IndexInfoView[];
+  declare readonly combinedFlags?: number;
+  declare readonly readonly?: boolean;
+  declare readonly elementFlags?: readonly number[];
+  declare readonly minLength?: number;
+  declare readonly fixedLength?: number;
+  declare readonly hasRestElement?: boolean;
+  declare readonly labeledElementDeclarations?: readonly (object | undefined)[];
+
+  readonly #host: Readonly<ViewHost>;
+  readonly #id: number;
+  readonly #flags: number;
+  readonly #objectFlags: number | undefined;
+  readonly #symbolId: number;
+  readonly #aliasId: number;
+  readonly #targetId: number;
+  readonly #intrinsicName: string | undefined;
+  readonly #escapedName: string | undefined;
+  readonly #literalValue: TypeFact['value'];
+  readonly #tuple: TypeFact['tuple'];
+  readonly #typeOperandIds: readonly number[] | undefined;
+  readonly #aliasTypeArgumentIds: readonly number[] | undefined;
+  readonly #typeParameterIds: readonly number[] | undefined;
+
+  // Lazy checker-backed caches (replaces 13 WeakMaps + { value } boxes)
+  #typeArguments: Cached<readonly TypeView[] | undefined> = UNSET;
+  #callSignatures: Cached<readonly SignatureView[]> = UNSET;
+  #constructSignatures: Cached<readonly SignatureView[]> = UNSET;
+  #properties: Cached<readonly SymbolView[]> = UNSET;
+  #apparentProperties: Cached<readonly SymbolView[]> = UNSET;
+  #isNullableType: Cached<boolean> = UNSET;
+  #nonNullableType: Cached<TypeView | undefined> = UNSET;
+  #nonOptionalType: Cached<TypeView | undefined> = UNSET;
+  #constraint: Cached<TypeView | undefined> = UNSET;
+  #defaultType: Cached<TypeView | undefined> = UNSET;
+  #baseTypes: Cached<readonly TypeView[] | undefined> = UNSET;
+  #stringIndexType: Cached<TypeView | undefined> = UNSET;
+  #numberIndexType: Cached<TypeView | undefined> = UNSET;
+
+  // Lazy fact/detail caches (replaces per-instance memo() closures)
+  #details: Cached<TypeDetailFact> = UNSET;
+  #symbol: Cached<SymbolView | undefined> = UNSET;
+  #aliasSymbol: Cached<SymbolView | undefined> = UNSET;
+  #target: Cached<TypeView | undefined> = UNSET;
+  #typeOperands: Cached<readonly TypeView[] | undefined> = UNSET;
+  #aliasTypeArguments: Cached<readonly TypeView[] | undefined> = UNSET;
+  #typeParameters: Cached<readonly TypeView[] | undefined> = UNSET;
+  #conditionalRoot: Cached<ConditionalRootView | undefined> = UNSET;
+  #thisType: Cached<TypeView | undefined> = UNSET;
+
+  static readonly #BASE_DESCRIPTORS: PropertyDescriptorMap = {
+    checker: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      return this.#host.checker;
+    }),
+    flags: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      return this.#flags;
+    }),
   };
-  const tf = host.typescript.TypeFlags;
-  const of = host.typescript.ObjectFlags;
 
-  const fact = host.typeFact(id);
-  const flagsValue = fact.flags.reduce((acc, name) => {
-    if (name === 'None') return acc;
-    const flag: unknown = Reflect.get(tf, name);
-    if (typeof flag !== 'number') unsupportedFlag(`TypeFlags.${name}`);
-    return acc | flag;
-  }, 0);
-
-  const objectFlagsValue = fact.objectFlags?.reduce((acc, name) => {
-    const flag: unknown = Reflect.get(of, name);
-    if (typeof flag !== 'number') unsupportedFlag(`ObjectFlags.${name}`);
-    return acc | flag;
-  }, 0);
-
-  const symbolId = fact.symbol;
-  const aliasId = fact.aliasSymbol;
-  const targetId = fact.target;
-  const intrinsicName = fact.intrinsicName;
-  const escapedName = fact.escapedName;
-  const literalRaw = fact.value;
-  const literalValue =
-    typeof literalRaw === 'object'
-      ? Object.freeze({ ...literalRaw })
-      : literalRaw;
-  const tuple = fact.tuple;
-  const typeOperandIds = fact.typeOperands;
-  const aliasTypeArgumentIds = fact.aliasTypeArguments;
-  const typeParameterIds = fact.typeParameters;
-
-  const hasFlag = (mask: number) => (flagsValue & mask) !== 0;
-  const hasObjectFlag = (mask: number) =>
-    ((objectFlagsValue ?? 0) & mask) !== 0;
-
-  const typeList = (ids: readonly number[] | undefined) =>
-    ids ? Object.freeze(host.typesFor(ids)) : undefined;
-
-  const details = memo(ensure, () =>
-    host.query({ op: 'typeDetails', args: { id } }),
+  static readonly #DESC_OBJECT_FLAGS = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      return this.#objectFlags;
+    },
   );
-  const symbol = memo(ensure, () => host.symbol(symbolId));
-  const aliasSymbol = memo(ensure, () => host.symbol(aliasId));
-  const target = memo(ensure, () => host.type(targetId));
-  const typeOperands = memo(ensure, () => typeList(typeOperandIds));
-  const aliasTypeArguments = memo(ensure, () => typeList(aliasTypeArgumentIds));
-  const typeParameters = memo(ensure, () => typeList(typeParameterIds));
-  const conditionalRoot = memo(ensure, () => {
-    const d = details();
-    const node = host.nodeRef(d.root);
-    if (!node) return undefined;
-    return host.conditionalRootFor(node, () => {
-      const checkType = host.type(d.rootCheck);
-      const extendsType = host.type(d.rootExtends);
-      if (!checkType || !extendsType) {
-        throw new Error('incomplete conditional root type');
+
+  static readonly #DESC_SYMBOL = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      if (this.#symbol === UNSET) {
+        this.#symbol = this.#host.symbol(this.#symbolId);
       }
-      return Object.freeze({
-        node,
-        checkType,
-        extendsType,
-        isDistributive: d.distributive,
-        inferTypeParameters: typeList(d.infer),
-        outerTypeParameters: typeList(d.rootOuter),
-        aliasSymbol: host.symbol(d.rootAlias),
-        aliasTypeArguments: typeList(d.rootArguments),
-      });
-    });
-  });
+      return this.#symbol;
+    },
+  );
 
-  const view = createBase(id);
-  defineReadonlyGetter(view, 'checker', () => {
-    ensure();
-    return host.checker;
-  });
-  defineReadonlyGetter(view, 'flags', () => {
-    ensure();
-    return flagsValue;
-  });
+  static readonly #ALIAS_DESCRIPTORS: PropertyDescriptorMap = {
+    aliasSymbol: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#aliasSymbol === UNSET) {
+        this.#aliasSymbol = this.#host.symbol(this.#aliasId);
+      }
+      return this.#aliasSymbol;
+    }),
+    aliasTypeArguments: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#aliasTypeArguments === UNSET) {
+        this.#aliasTypeArguments = this.#typeList(this.#aliasTypeArgumentIds);
+      }
+      return this.#aliasTypeArguments;
+    }),
+  };
 
-  if (objectFlagsValue !== undefined) {
-    defineReadonlyGetter(view, 'objectFlags', () => {
-      ensure();
-      return objectFlagsValue;
-    });
-  }
-  if (
-    hasFlag(
-      tf.Object |
-        tf.TypeParameter |
-        tf.StringLiteral |
-        tf.NumberLiteral |
-        tf.BigIntLiteral |
-        tf.StringMapping,
-    ) ||
-    symbolId !== 0
-  ) {
-    defineReadonlyGetter(view, 'symbol', symbol);
-  }
-  if (
-    aliasId !== 0 ||
-    hasFlag(tf.UnionOrIntersection | tf.Conditional | tf.IndexedAccess) ||
-    hasObjectFlag(of.Mapped | of.Instantiated)
-  ) {
-    defineReadonlyGetter(view, 'aliasSymbol', aliasSymbol);
-    defineReadonlyGetter(view, 'aliasTypeArguments', aliasTypeArguments);
-  }
-  if (intrinsicName !== undefined) {
-    defineReadonlyGetter(view, 'intrinsicName', () => {
-      ensure();
-      return intrinsicName;
-    });
-  }
-  if (escapedName !== undefined) {
-    defineReadonlyGetter(view, 'escapedName', () => {
-      ensure();
-      return escapedName;
-    });
-  }
-  if (literalValue !== undefined) {
-    defineReadonlyGetter(view, 'value', () => {
-      ensure();
-      return literalValue;
-    });
-  }
-  if (hasFlag(tf.UnionOrIntersection | tf.TemplateLiteral)) {
-    defineReadonlyGetter(view, 'types', typeOperands);
-  }
-  if (hasFlag(tf.TemplateLiteral)) {
-    defineReadonlyGetter(view, 'texts', () => {
-      const texts = details().texts;
+  static readonly #DESC_INTRINSIC_NAME = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      return this.#intrinsicName;
+    },
+  );
+
+  static readonly #DESC_ESCAPED_NAME = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      return this.#escapedName;
+    },
+  );
+
+  static readonly #DESC_VALUE = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      return this.#literalValue;
+    },
+  );
+
+  static readonly #DESC_TYPES = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      return this.#getTypeOperands();
+    },
+  );
+
+  static readonly #DESC_TEXTS = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      const texts = this.#getDetails().texts;
       return texts && Object.freeze(texts);
-    });
-  }
-  if (hasFlag(tf.Index | tf.StringMapping)) {
-    defineReadonlyGetter(view, 'type', () => typeOperands()?.[0]);
-  }
-  if (hasFlag(tf.IndexedAccess)) {
-    defineReadonlyGetter(view, 'objectType', () => typeOperands()?.[0]);
-    defineReadonlyGetter(view, 'indexType', () => typeOperands()?.[1]);
-  }
-  if (hasFlag(tf.Conditional)) {
-    defineReadonlyGetter(view, 'checkType', () => typeOperands()?.[0]);
-    defineReadonlyGetter(view, 'extendsType', () => typeOperands()?.[1]);
-    defineReadonlyGetter(view, 'root', conditionalRoot);
-  }
-  if (targetId !== 0) {
-    defineReadonlyGetter(view, 'target', target);
-  }
-  if (
-    hasObjectFlag(of.ClassOrInterface | of.Tuple) &&
-    (targetId === 0 || targetId === id)
-  ) {
-    const thisType = memo(ensure, () =>
-      host.withReplyRecords(() =>
-        host.type(host.query({ op: 'classThisType', args: { id } })),
-      ),
-    );
-    defineReadonlyGetter(view, 'typeParameters', typeParameters);
-    defineReadonlyGetter(view, 'outerTypeParameters', () =>
-      typeList(details().outer),
-    );
-    defineReadonlyGetter(view, 'localTypeParameters', () =>
-      typeList(details().local),
-    );
-    defineReadonlyGetter(view, 'thisType', thisType);
-    defineReadonlyGetter(view, 'declaredIndexInfos', () =>
-      host.withReplyRecords(() => {
-        const infos = host.query({ op: 'declaredIndexInfos', args: { id } });
-        return infos
-          ? Object.freeze(infos.map((info) => host.indexInfo(info)))
-          : undefined;
-      }),
-    );
-  }
-  if (tuple !== undefined) {
-    defineReadonlyGetter(view, 'combinedFlags', () => {
-      ensure();
-      return tuple.combinedFlags;
-    });
-    defineReadonlyGetter(view, 'readonly', () => {
-      ensure();
-      return tuple.readonly;
-    });
-    defineReadonlyGetter(view, 'elementFlags', () => {
-      const elements = details().elements;
-      return elements && Object.freeze(elements);
-    });
-    defineReadonlyGetter(view, 'minLength', () => details().minLength);
-    defineReadonlyGetter(view, 'fixedLength', () => details().fixedLength);
-    defineReadonlyGetter(view, 'hasRestElement', () =>
-      details().elements?.some((flags) => (flags & 12) !== 0),
-    );
-    defineReadonlyGetter(view, 'labeledElementDeclarations', () => {
-      const labels = details().labels;
-      return labels && Object.freeze(labels.map((ref) => host.nodeRef(ref)));
-    });
-  }
-  if (hasObjectFlag(of.Mapped)) {
-    const readMapped = (key: keyof typeof mappedFieldIndex) =>
-      host.withReplyRecords(() => {
-        const ids = host.query({ op: 'mappedFields', args: { id } });
-        return host.type(ids[mappedFieldIndex[key]] ?? 0);
+    },
+  );
+
+  static readonly #DESC_TYPE = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      return this.#getTypeOperands()?.[0];
+    },
+  );
+
+  static readonly #INDEXED_ACCESS_DESCRIPTORS: PropertyDescriptorMap = {
+    objectType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getTypeOperands()?.[0];
+    }),
+    indexType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getTypeOperands()?.[1];
+    }),
+  };
+
+  static readonly #CONDITIONAL_DESCRIPTORS: PropertyDescriptorMap = {
+    checkType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getTypeOperands()?.[0];
+    }),
+    extendsType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getTypeOperands()?.[1];
+    }),
+    root: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getConditionalRoot();
+    }),
+  };
+
+  static readonly #DESC_TARGET = readonlyGetterDescriptor<TypeViewImpl>(
+    function () {
+      this.#host.ensure();
+      if (this.#target === UNSET) {
+        this.#target = this.#host.type(this.#targetId);
+      }
+      return this.#target;
+    },
+  );
+
+  static readonly #CLASS_DESCRIPTORS: PropertyDescriptorMap = {
+    typeParameters: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#typeParameters === UNSET) {
+        this.#typeParameters = this.#typeList(this.#typeParameterIds);
+      }
+      return this.#typeParameters;
+    }),
+    outerTypeParameters: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#typeList(this.#getDetails().outer);
+    }),
+    localTypeParameters: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#typeList(this.#getDetails().local);
+    }),
+    thisType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#thisType === UNSET) {
+        this.#thisType = this.#host.withReplyRecords(() =>
+          this.#host.type(
+            this.#host.query({ op: 'classThisType', args: { id: this.#id } }),
+          ),
+        );
+      }
+      return this.#thisType;
+    }),
+    declaredIndexInfos: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#host.withReplyRecords(() => {
+        const infos = this.#host.query({
+          op: 'declaredIndexInfos',
+          args: { id: this.#id },
+        });
+        if (!infos) return undefined;
+        const out = new Array<IndexInfoView>(infos.length);
+        for (let i = 0; i < infos.length; i++) {
+          out[i] = this.#host.indexInfo(infos[i]);
+        }
+        return Object.freeze(out);
       });
-    defineReadonlyGetter(view, 'typeParameter', () =>
-      readMapped('typeParameter'),
-    );
-    defineReadonlyGetter(view, 'constraintType', () =>
-      readMapped('constraintType'),
-    );
-    defineReadonlyGetter(view, 'templateType', () =>
-      readMapped('templateType'),
-    );
-    defineReadonlyGetter(view, 'modifiersType', () =>
-      readMapped('modifiersType'),
+    }),
+  };
+
+  static readonly #TUPLE_DESCRIPTORS: PropertyDescriptorMap = {
+    combinedFlags: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      return this.#tuple!.combinedFlags;
+    }),
+    readonly: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      this.#host.ensure();
+      return this.#tuple!.readonly;
+    }),
+    elementFlags: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      const elements = this.#getDetails().elements;
+      return elements && Object.freeze(elements);
+    }),
+    minLength: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getDetails().minLength;
+    }),
+    fixedLength: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#getDetails().fixedLength;
+    }),
+    hasRestElement: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      const elements = this.#getDetails().elements;
+      if (!elements) return undefined;
+      for (let i = 0; i < elements.length; i++) {
+        if ((elements[i] & 12) !== 0) return true;
+      }
+      return false;
+    }),
+    labeledElementDeclarations: readonlyGetterDescriptor<TypeViewImpl>(
+      function () {
+        const labels = this.#getDetails().labels;
+        if (!labels) return undefined;
+        const out = new Array<object | undefined>(labels.length);
+        for (let i = 0; i < labels.length; i++) {
+          out[i] = this.#host.nodeRef(labels[i]);
+        }
+        return Object.freeze(out);
+      },
+    ),
+  };
+
+  static readonly #MAPPED_DESCRIPTORS: PropertyDescriptorMap = {
+    typeParameter: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#readMapped(0);
+    }),
+    constraintType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#readMapped(1);
+    }),
+    templateType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#readMapped(2);
+    }),
+    modifiersType: readonlyGetterDescriptor<TypeViewImpl>(function () {
+      return this.#readMapped(3);
+    }),
+  };
+
+  constructor(host: Readonly<ViewHost>, id: number) {
+    this.#host = host;
+    this.#id = id;
+    const tf = host.typescript.TypeFlags;
+    const of = host.typescript.ObjectFlags;
+
+    const fact = host.typeFact(id);
+    let flagsValue = 0;
+    for (let i = 0; i < fact.flags.length; i++) {
+      const name = fact.flags[i];
+      if (name === 'None') continue;
+      const flag: unknown = Reflect.get(tf, name);
+      if (typeof flag !== 'number') unsupportedFlag(`TypeFlags.${name}`);
+      flagsValue |= flag;
+    }
+
+    let objectFlagsValue: number | undefined;
+    if (fact.objectFlags !== undefined) {
+      let acc = 0;
+      for (let i = 0; i < fact.objectFlags.length; i++) {
+        const name = fact.objectFlags[i];
+        const flag: unknown = Reflect.get(of, name);
+        if (typeof flag !== 'number') unsupportedFlag(`ObjectFlags.${name}`);
+        acc |= flag;
+      }
+      objectFlagsValue = acc;
+    }
+
+    const literalRaw = fact.value;
+    this.#flags = flagsValue;
+    this.#objectFlags = objectFlagsValue;
+    this.#symbolId = fact.symbol;
+    this.#aliasId = fact.aliasSymbol;
+    this.#targetId = fact.target;
+    this.#intrinsicName = fact.intrinsicName;
+    this.#escapedName = fact.escapedName;
+    this.#literalValue =
+      typeof literalRaw === 'object'
+        ? Object.freeze({ ...literalRaw })
+        : literalRaw;
+    this.#tuple = fact.tuple;
+    this.#typeOperandIds = fact.typeOperands;
+    this.#aliasTypeArgumentIds = fact.aliasTypeArguments;
+    this.#typeParameterIds = fact.typeParameters;
+
+    defineReadonlyValue(this, 'id', id);
+    Object.defineProperties(this, TypeViewImpl.#BASE_DESCRIPTORS);
+
+    const objFlags = objectFlagsValue ?? 0;
+
+    if (objectFlagsValue !== undefined) {
+      Object.defineProperty(
+        this,
+        'objectFlags',
+        TypeViewImpl.#DESC_OBJECT_FLAGS,
+      );
+    }
+    if (
+      (flagsValue &
+        (tf.Object |
+          tf.TypeParameter |
+          tf.StringLiteral |
+          tf.NumberLiteral |
+          tf.BigIntLiteral |
+          tf.StringMapping)) !==
+        0 ||
+      fact.symbol !== 0
+    ) {
+      Object.defineProperty(this, 'symbol', TypeViewImpl.#DESC_SYMBOL);
+    }
+    if (
+      fact.aliasSymbol !== 0 ||
+      (flagsValue &
+        (tf.UnionOrIntersection | tf.Conditional | tf.IndexedAccess)) !==
+        0 ||
+      (objFlags & (of.Mapped | of.Instantiated)) !== 0
+    ) {
+      Object.defineProperties(this, TypeViewImpl.#ALIAS_DESCRIPTORS);
+    }
+    if (fact.intrinsicName !== undefined) {
+      Object.defineProperty(
+        this,
+        'intrinsicName',
+        TypeViewImpl.#DESC_INTRINSIC_NAME,
+      );
+    }
+    if (fact.escapedName !== undefined) {
+      Object.defineProperty(
+        this,
+        'escapedName',
+        TypeViewImpl.#DESC_ESCAPED_NAME,
+      );
+    }
+    if (this.#literalValue !== undefined) {
+      Object.defineProperty(this, 'value', TypeViewImpl.#DESC_VALUE);
+    }
+    if ((flagsValue & (tf.UnionOrIntersection | tf.TemplateLiteral)) !== 0) {
+      Object.defineProperty(this, 'types', TypeViewImpl.#DESC_TYPES);
+    }
+    if ((flagsValue & tf.TemplateLiteral) !== 0) {
+      Object.defineProperty(this, 'texts', TypeViewImpl.#DESC_TEXTS);
+    }
+    if ((flagsValue & (tf.Index | tf.StringMapping)) !== 0) {
+      Object.defineProperty(this, 'type', TypeViewImpl.#DESC_TYPE);
+    }
+    if ((flagsValue & tf.IndexedAccess) !== 0) {
+      Object.defineProperties(this, TypeViewImpl.#INDEXED_ACCESS_DESCRIPTORS);
+    }
+    if ((flagsValue & tf.Conditional) !== 0) {
+      Object.defineProperties(this, TypeViewImpl.#CONDITIONAL_DESCRIPTORS);
+    }
+    if (fact.target !== 0) {
+      Object.defineProperty(this, 'target', TypeViewImpl.#DESC_TARGET);
+    }
+    if (
+      (objFlags & (of.ClassOrInterface | of.Tuple)) !== 0 &&
+      (fact.target === 0 || fact.target === id)
+    ) {
+      Object.defineProperties(this, TypeViewImpl.#CLASS_DESCRIPTORS);
+    }
+    if (fact.tuple !== undefined) {
+      Object.defineProperties(this, TypeViewImpl.#TUPLE_DESCRIPTORS);
+    }
+    if ((objFlags & of.Mapped) !== 0) {
+      Object.defineProperties(this, TypeViewImpl.#MAPPED_DESCRIPTORS);
+    }
+  }
+
+  #typeList(
+    ids: readonly number[] | undefined,
+  ): readonly TypeView[] | undefined {
+    return ids ? Object.freeze(this.#host.typesFor(ids)) : undefined;
+  }
+
+  #getDetails(): TypeDetailFact {
+    this.#host.ensure();
+    if (this.#details === UNSET) {
+      this.#details = this.#host.query({
+        op: 'typeDetails',
+        args: { id: this.#id },
+      });
+    }
+    return this.#details;
+  }
+
+  #getTypeOperands(): readonly TypeView[] | undefined {
+    this.#host.ensure();
+    if (this.#typeOperands === UNSET) {
+      this.#typeOperands = this.#typeList(this.#typeOperandIds);
+    }
+    return this.#typeOperands;
+  }
+
+  #getConditionalRoot(): ConditionalRootView | undefined {
+    this.#host.ensure();
+    if (this.#conditionalRoot === UNSET) {
+      const d = this.#getDetails();
+      const node = this.#host.nodeRef(d.root);
+      this.#conditionalRoot = node
+        ? this.#host.conditionalRootFor(node, () => {
+            const checkType = this.#host.type(d.rootCheck);
+            const extendsType = this.#host.type(d.rootExtends);
+            if (!checkType || !extendsType) {
+              throw new Error('incomplete conditional root type');
+            }
+            return Object.freeze({
+              node,
+              checkType,
+              extendsType,
+              isDistributive: d.distributive,
+              inferTypeParameters: this.#typeList(d.infer),
+              outerTypeParameters: this.#typeList(d.rootOuter),
+              aliasSymbol: this.#host.symbol(d.rootAlias),
+              aliasTypeArguments: this.#typeList(d.rootArguments),
+            });
+          })
+        : undefined;
+    }
+    return this.#conditionalRoot;
+  }
+
+  #readMapped(index: 0 | 1 | 2 | 3): TypeView | undefined {
+    return this.#host.withReplyRecords(() => {
+      const ids = this.#host.query({
+        op: 'mappedFields',
+        args: { id: this.#id },
+      });
+      return this.#host.type(ids[index] ?? 0);
+    });
+  }
+
+  get typeArguments(): readonly TypeView[] | undefined {
+    this.#host.ensure();
+    if (this.#typeArguments === UNSET) {
+      this.#typeArguments =
+        (this.#objectFlags ?? 0) & this.#host.typescript.ObjectFlags.Reference
+          ? Object.freeze(this.#host.checker.getTypeArguments(this))
+          : undefined;
+    }
+    return this.#typeArguments;
+  }
+
+  getFlags(): number {
+    return this.flags;
+  }
+
+  getSymbol(): SymbolView | undefined {
+    return this.symbol;
+  }
+
+  isUnion(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.Union);
+  }
+
+  isIntersection(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.Intersection);
+  }
+
+  isUnionOrIntersection(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.UnionOrIntersection);
+  }
+
+  isLiteral(): boolean {
+    const tf = this.#host.typescript.TypeFlags;
+    return !!(
+      this.flags &
+      (tf.StringLiteral | tf.NumberLiteral | tf.BigIntLiteral)
     );
   }
-  return view;
+
+  isStringLiteral(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.StringLiteral);
+  }
+
+  isNumberLiteral(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.NumberLiteral);
+  }
+
+  isTypeParameter(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.TypeParameter);
+  }
+
+  isClassOrInterface(): boolean {
+    return !!(
+      (this.objectFlags ?? 0) &
+      this.#host.typescript.ObjectFlags.ClassOrInterface
+    );
+  }
+
+  isClass(): boolean {
+    return !!(
+      (this.objectFlags ?? 0) & this.#host.typescript.ObjectFlags.Class
+    );
+  }
+
+  isIndexType(): boolean {
+    return !!(this.flags & this.#host.typescript.TypeFlags.Index);
+  }
+
+  getCallSignatures(): readonly SignatureView[] {
+    this.#host.ensure();
+    if (this.#callSignatures === UNSET) {
+      this.#callSignatures = Object.freeze(
+        this.#host.checker.getSignaturesOfType(this, 0),
+      );
+    }
+    return this.#callSignatures;
+  }
+
+  getConstructSignatures(): readonly SignatureView[] {
+    this.#host.ensure();
+    if (this.#constructSignatures === UNSET) {
+      this.#constructSignatures = Object.freeze(
+        this.#host.checker.getSignaturesOfType(this, 1),
+      );
+    }
+    return this.#constructSignatures;
+  }
+
+  getProperties(): SymbolView[] {
+    this.#host.ensure();
+    if (this.#properties === UNSET) {
+      this.#properties = Object.freeze(
+        this.#host.checker.getPropertiesOfType(this),
+      );
+    }
+    return this.#properties.slice();
+  }
+
+  getApparentProperties(): SymbolView[] {
+    this.#host.ensure();
+    if (this.#apparentProperties === UNSET) {
+      this.#apparentProperties = Object.freeze(
+        this.#host.checker.getAugmentedPropertiesOfType(this),
+      );
+    }
+    return this.#apparentProperties.slice();
+  }
+
+  getProperty(name: string): SymbolView | undefined {
+    return this.#host.checker.getPropertyOfType(this, name);
+  }
+
+  isNullableType(): boolean {
+    this.#host.ensure();
+    if (this.#isNullableType === UNSET) {
+      this.#isNullableType = this.#host.checker.isNullableType(this);
+    }
+    return this.#isNullableType;
+  }
+
+  getNonNullableType(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#nonNullableType === UNSET) {
+      this.#nonNullableType = this.#host.checker.getNonNullableType(this);
+    }
+    return this.#nonNullableType;
+  }
+
+  getNonOptionalType(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#nonOptionalType === UNSET) {
+      this.#nonOptionalType = this.#host.checker.getNonOptionalType(this);
+    }
+    return this.#nonOptionalType;
+  }
+
+  getConstraint(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#constraint === UNSET) {
+      this.#constraint = this.#host.checker.getBaseConstraintOfType(this);
+    }
+    return this.#constraint;
+  }
+
+  getDefault(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#defaultType === UNSET) {
+      this.#defaultType = this.isTypeParameter()
+        ? this.#host.checker.getDefaultFromTypeParameter(this)
+        : undefined;
+    }
+    return this.#defaultType;
+  }
+
+  getBaseTypes(): TypeView[] | undefined {
+    this.#host.ensure();
+    if (this.#baseTypes === UNSET) {
+      this.#baseTypes = this.isClassOrInterface()
+        ? Object.freeze(this.#host.checker.getBaseTypes(this))
+        : undefined;
+    }
+    return this.#baseTypes?.slice();
+  }
+
+  getStringIndexType(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#stringIndexType === UNSET) {
+      this.#stringIndexType = this.#host.checker.getIndexTypeOfType(this, 0);
+    }
+    return this.#stringIndexType;
+  }
+
+  getNumberIndexType(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#numberIndexType === UNSET) {
+      this.#numberIndexType = this.#host.checker.getIndexTypeOfType(this, 1);
+    }
+    return this.#numberIndexType;
+  }
+}
+
+export function createTypeView(host: Readonly<ViewHost>, id: number): TypeView {
+  return new TypeViewImpl(host, id);
 }
 
 function freezeDisplayParts(
@@ -846,216 +1146,404 @@ function freezeJsDocTags(
   return Object.freeze(tags);
 }
 
-export function createSymbolView(
-  host: Readonly<ViewHost>,
-  id: number,
-  knownName: () => string | undefined,
-): SymbolView {
-  const ensure = () => {
-    host.ensure();
+class SymbolLinksViewImpl {
+  declare readonly checkFlags: number;
+  declare readonly type: TypeView | undefined;
+
+  readonly #host: Readonly<ViewHost>;
+  readonly #id: number;
+  readonly #checkFlags: number;
+
+  static readonly #OWN_DESCRIPTORS: PropertyDescriptorMap = {
+    checkFlags: configurableGetterDescriptor<SymbolLinksViewImpl>(function () {
+      this.#host.ensure();
+      return this.#checkFlags;
+    }),
+    type: configurableGetterDescriptor<SymbolLinksViewImpl>(function () {
+      return this.#host.withReplyRecords(() =>
+        this.#host.type(
+          this.#host.query({ op: 'typeOfSymbol', args: { id: this.#id } }),
+        ),
+      );
+    }),
   };
-  const fact = memo(ensure, () => host.symbolFact(id));
-  const name = memo(ensure, () => knownName() ?? fact().name);
-  const escapedName = memo(ensure, () => fact().escapedName);
-  const flags = memo(ensure, () => fact().flags);
-  const parent = memo(ensure, () => host.symbol(fact().parent));
-  const declarations = memo(ensure, () => {
-    const refs = fact().declarations;
-    if (!refs) return undefined;
-    const nodes: object[] = [];
-    for (const ref of refs) {
-      const node = host.nodeRef(ref);
-      if (node) nodes.push(node);
+
+  constructor(host: Readonly<ViewHost>, id: number, checkFlags: number) {
+    this.#host = host;
+    this.#id = id;
+    this.#checkFlags = checkFlags;
+    Object.defineProperties(this, SymbolLinksViewImpl.#OWN_DESCRIPTORS);
+  }
+}
+
+export type KnownNameSource =
+  { readonly knownName?: string } | (() => string | undefined);
+
+class SymbolViewImpl implements SymbolView {
+  readonly id: number;
+  declare readonly name: string;
+  declare readonly escapedName: string;
+  declare readonly flags: number;
+  declare readonly parent: SymbolView | undefined;
+  declare readonly declarations: readonly object[] | undefined;
+  declare readonly valueDeclaration: object | undefined;
+  declare readonly exports: ReadonlyMap<string, SymbolView> | undefined;
+  declare readonly members: ReadonlyMap<string, SymbolView> | undefined;
+  declare readonly links: SymbolView['links'];
+
+  readonly #host: Readonly<ViewHost>;
+  readonly #knownName: KnownNameSource;
+
+  #fact: Cached<SymbolFact> = UNSET;
+  #name: Cached<string> = UNSET;
+  #escapedName: Cached<string> = UNSET;
+  #flags: Cached<number> = UNSET;
+  #parent: Cached<SymbolView | undefined> = UNSET;
+  #declarations: Cached<readonly object[] | undefined> = UNSET;
+  #valueDeclaration: Cached<object | undefined> = UNSET;
+  // Cache separately by `withChecker` so calls with/without checker never poison
+  // each other, and freeze returned arrays so rules cannot mutate cached results.
+  #docWithChecker: readonly ts.SymbolDisplayPart[] | undefined = undefined;
+  #docWithoutChecker: readonly ts.SymbolDisplayPart[] | undefined = undefined;
+  #tagsWithChecker: readonly ts.JSDocTagInfo[] | undefined = undefined;
+  #tagsWithoutChecker: readonly ts.JSDocTagInfo[] | undefined = undefined;
+  #links: SymbolView['links'] = undefined;
+
+  static readonly #OWN_DESCRIPTORS: PropertyDescriptorMap = {
+    name: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.getName();
+    }),
+    escapedName: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.getEscapedName();
+    }),
+    flags: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.getFlags();
+    }),
+    parent: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#parent === UNSET) {
+        this.#parent = this.#host.symbol(this.#getFact().parent);
+      }
+      return this.#parent;
+    }),
+    declarations: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.getDeclarations();
+    }),
+    valueDeclaration: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#valueDeclaration === UNSET) {
+        this.#valueDeclaration = this.#host.nodeRef(
+          this.#getFact().valueDeclaration,
+        );
+      }
+      return this.#valueDeclaration;
+    }),
+    exports: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.#readTable('symbolExports');
+    }),
+    members: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      return this.#readTable('symbolMembers');
+    }),
+    links: configurableGetterDescriptor<SymbolViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#links) return this.#links;
+      const checkFlags = this.#getFact().checkFlags;
+      if (checkFlags === undefined) return undefined;
+      return (this.#links = new SymbolLinksViewImpl(
+        this.#host,
+        this.id,
+        checkFlags,
+      ));
+    }),
+  };
+
+  constructor(
+    host: Readonly<ViewHost>,
+    id: number,
+    knownName: KnownNameSource,
+  ) {
+    this.id = id;
+    this.#host = host;
+    this.#knownName = knownName;
+    Object.defineProperties(this, SymbolViewImpl.#OWN_DESCRIPTORS);
+  }
+
+  #getFact(): SymbolFact {
+    this.#host.ensure();
+    if (this.#fact === UNSET) {
+      this.#fact = this.#host.symbolFact(this.id);
     }
-    return Object.freeze(nodes);
-  });
-  const valueDeclaration = memo(ensure, () =>
-    host.nodeRef(fact().valueDeclaration),
-  );
-  const readTable = (
+    return this.#fact;
+  }
+
+  #readTable(
     op: 'symbolMembers' | 'symbolExports',
-  ): ReadonlyMap<string, SymbolView> | undefined => {
-    const entries = host.query({ op, args: { id } });
+  ): ReadonlyMap<string, SymbolView> | undefined {
+    const entries = this.#host.query({ op, args: { id: this.id } });
     if (!entries) return undefined;
     const map = new Map<string, SymbolView>();
     for (const entry of entries) {
-      const sym = host.symbol(entry.id);
+      const sym = this.#host.symbol(entry.id);
       if (sym) map.set(entry.name, sym);
     }
     return map;
-  };
-  const checkWithChecker = (
-    checker: CheckerView | null | undefined,
-  ): boolean => {
-    ensure();
-    if (checker != null && checker !== host.checker) {
+  }
+
+  #checkWithChecker(checker: CheckerView | null | undefined): boolean {
+    this.#host.ensure();
+    if (checker != null && checker !== this.#host.checker) {
       throw new Error('foreign type service checker');
     }
     return checker != null;
-  };
+  }
 
-  // Cache separately by `withChecker` so calls with/without checker never poison
-  // each other, and freeze returned arrays so rules cannot mutate cached results.
-  let docWithChecker: readonly ts.SymbolDisplayPart[] | undefined;
-  let docWithoutChecker: readonly ts.SymbolDisplayPart[] | undefined;
-  let tagsWithChecker: readonly ts.JSDocTagInfo[] | undefined;
-  let tagsWithoutChecker: readonly ts.JSDocTagInfo[] | undefined;
-  let links: SymbolView['links'];
+  getName(): string {
+    this.#host.ensure();
+    if (this.#name === UNSET) {
+      const known =
+        typeof this.#knownName === 'function'
+          ? this.#knownName()
+          : this.#knownName.knownName;
+      this.#name = known ?? this.#getFact().name;
+    }
+    return this.#name;
+  }
 
-  return {
-    id,
-    get name() {
-      return name();
-    },
-    get escapedName() {
-      return escapedName();
-    },
-    get flags() {
-      return flags();
-    },
-    get parent() {
-      return parent();
-    },
-    get declarations() {
-      return declarations();
-    },
-    get valueDeclaration() {
-      return valueDeclaration();
-    },
-    get exports() {
-      return readTable('symbolExports');
-    },
-    get members() {
-      return readTable('symbolMembers');
-    },
-    get links() {
-      ensure();
-      if (links) return links;
-      const checkFlags = fact().checkFlags;
-      if (checkFlags === undefined) return undefined;
-      return (links = {
-        get checkFlags() {
-          ensure();
-          return checkFlags;
-        },
-        get type() {
-          return host.withReplyRecords(() =>
-            host.type(host.query({ op: 'typeOfSymbol', args: { id } })),
-          );
-        },
-      });
-    },
-    getName: name,
-    getEscapedName: escapedName,
-    getFlags: flags,
-    getDeclarations: declarations,
-    getDocumentationComment: (checker) => {
-      const useChecker = checkWithChecker(checker);
-      if (useChecker) {
-        return (docWithChecker ??= freezeDisplayParts(
-          host.query({
-            op: 'symbolDocumentation',
-            args: { id, withChecker: true },
-          }),
-        ));
+  getEscapedName(): string {
+    this.#host.ensure();
+    if (this.#escapedName === UNSET) {
+      this.#escapedName = this.#getFact().escapedName;
+    }
+    return this.#escapedName;
+  }
+
+  getFlags(): number {
+    this.#host.ensure();
+    if (this.#flags === UNSET) {
+      this.#flags = this.#getFact().flags;
+    }
+    return this.#flags;
+  }
+
+  getDeclarations(): readonly object[] | undefined {
+    this.#host.ensure();
+    if (this.#declarations === UNSET) {
+      const refs = this.#getFact().declarations;
+      if (!refs) {
+        this.#declarations = undefined;
+      } else {
+        const nodes: object[] = [];
+        for (const ref of refs) {
+          const node = this.#host.nodeRef(ref);
+          if (node) nodes.push(node);
+        }
+        this.#declarations = Object.freeze(nodes);
       }
-      return (docWithoutChecker ??= freezeDisplayParts(
-        host.query({
+    }
+    return this.#declarations;
+  }
+
+  getDocumentationComment(
+    checker?: CheckerView,
+  ): readonly ts.SymbolDisplayPart[] {
+    const useChecker = this.#checkWithChecker(checker);
+    if (useChecker) {
+      return (this.#docWithChecker ??= freezeDisplayParts(
+        this.#host.query({
           op: 'symbolDocumentation',
-          args: { id, withChecker: false },
+          args: { id: this.id, withChecker: true },
         }),
       ));
-    },
-    getJsDocTags: (checker) => {
-      const useChecker = checkWithChecker(checker);
-      if (useChecker) {
-        return (tagsWithChecker ??= freezeJsDocTags(
-          host.query({
-            op: 'symbolJSDocTags',
-            args: { id, withChecker: true },
-          }),
-        ));
-      }
-      return (tagsWithoutChecker ??= freezeJsDocTags(
-        host.query({
+    }
+    return (this.#docWithoutChecker ??= freezeDisplayParts(
+      this.#host.query({
+        op: 'symbolDocumentation',
+        args: { id: this.id, withChecker: false },
+      }),
+    ));
+  }
+
+  getJsDocTags(checker?: CheckerView): readonly ts.JSDocTagInfo[] {
+    const useChecker = this.#checkWithChecker(checker);
+    if (useChecker) {
+      return (this.#tagsWithChecker ??= freezeJsDocTags(
+        this.#host.query({
           op: 'symbolJSDocTags',
-          args: { id, withChecker: false },
+          args: { id: this.id, withChecker: true },
         }),
       ));
-    },
+    }
+    return (this.#tagsWithoutChecker ??= freezeJsDocTags(
+      this.#host.query({
+        op: 'symbolJSDocTags',
+        args: { id: this.id, withChecker: false },
+      }),
+    ));
+  }
+}
+
+export function createSymbolView(
+  host: Readonly<ViewHost>,
+  id: number,
+  knownName: KnownNameSource,
+): SymbolView {
+  return new SymbolViewImpl(host, id, knownName);
+}
+
+class SignatureViewImpl implements SignatureView {
+  readonly id: number;
+  declare readonly parameters: readonly SymbolView[];
+  declare readonly declaration: object | undefined;
+  declare readonly typeParameters: readonly TypeView[] | undefined;
+  declare readonly thisParameter: SymbolView | undefined;
+  declare readonly minArgumentCount: number;
+
+  readonly #host: Readonly<ViewHost>;
+
+  #fact: Cached<SignatureFact> = UNSET;
+  #parameters: Cached<readonly SymbolView[]> = UNSET;
+  #declaration: Cached<object | undefined> = UNSET;
+  #typeParameters: Cached<readonly TypeView[] | undefined> = UNSET;
+  #thisParameter: Cached<SymbolView | undefined> = UNSET;
+  #minArgumentCount: Cached<number> = UNSET;
+  #returnType: Cached<TypeView | undefined> = UNSET;
+  #documentation: Cached<readonly ts.SymbolDisplayPart[]> = UNSET;
+  #jsDocTags: Cached<readonly ts.JSDocTagInfo[]> = UNSET;
+
+  static readonly #OWN_DESCRIPTORS: PropertyDescriptorMap = {
+    parameters: configurableGetterDescriptor<SignatureViewImpl>(function () {
+      return this.getParameters();
+    }),
+    declaration: configurableGetterDescriptor<SignatureViewImpl>(function () {
+      return this.getDeclaration();
+    }),
+    typeParameters: configurableGetterDescriptor<SignatureViewImpl>(
+      function () {
+        return this.getTypeParameters();
+      },
+    ),
+    thisParameter: configurableGetterDescriptor<SignatureViewImpl>(function () {
+      this.#host.ensure();
+      if (this.#thisParameter === UNSET) {
+        this.#thisParameter = this.#host.symbol(this.#getFact().thisParameter);
+      }
+      return this.#thisParameter;
+    }),
+    minArgumentCount: configurableGetterDescriptor<SignatureViewImpl>(
+      function () {
+        this.#host.ensure();
+        if (this.#minArgumentCount === UNSET) {
+          this.#minArgumentCount = this.#getFact().minArgumentCount;
+        }
+        return this.#minArgumentCount;
+      },
+    ),
   };
+
+  constructor(host: Readonly<ViewHost>, id: number) {
+    this.id = id;
+    this.#host = host;
+    Object.defineProperties(this, SignatureViewImpl.#OWN_DESCRIPTORS);
+  }
+
+  #getFact(): SignatureFact {
+    this.#host.ensure();
+    if (this.#fact === UNSET) {
+      this.#fact = this.#host.signatureFact(this.id);
+    }
+    return this.#fact;
+  }
+
+  getParameters(): readonly SymbolView[] {
+    this.#host.ensure();
+    if (this.#parameters === UNSET) {
+      this.#parameters = Object.freeze(
+        this.#host.symbolsFor(this.#getFact().parameters),
+      );
+    }
+    return this.#parameters;
+  }
+
+  getTypeParameters(): readonly TypeView[] | undefined {
+    this.#host.ensure();
+    if (this.#typeParameters === UNSET) {
+      const ids = this.#getFact().typeParameters;
+      this.#typeParameters = ids
+        ? Object.freeze(this.#host.typesFor(ids))
+        : undefined;
+    }
+    return this.#typeParameters;
+  }
+
+  getTypeParameterAtPosition(position: number): TypeView | undefined {
+    this.#host.ensure();
+    if (
+      typeof position !== 'number' ||
+      !Number.isInteger(position) ||
+      position < 0 ||
+      position > 0x7fffffff
+    ) {
+      throw new TypeError('invalid parameter position');
+    }
+    return this.#host.withReplyRecords(() =>
+      this.#host.type(
+        this.#host.query({
+          op: 'parameterType',
+          args: { id: this.id, position },
+        }),
+      ),
+    );
+  }
+
+  getDeclaration(): object | undefined {
+    this.#host.ensure();
+    if (this.#declaration === UNSET) {
+      this.#declaration = this.#host.nodeRef(this.#getFact().declaration);
+    }
+    return this.#declaration;
+  }
+
+  getReturnType(): TypeView | undefined {
+    this.#host.ensure();
+    if (this.#returnType === UNSET) {
+      this.#returnType = this.#host.withReplyRecords(() =>
+        this.#host.type(
+          this.#host.query({ op: 'returnType', args: { id: this.id } }),
+        ),
+      );
+    }
+    return this.#returnType;
+  }
+
+  getDocumentationComment(): readonly ts.SymbolDisplayPart[] {
+    this.#host.ensure();
+    if (this.#documentation === UNSET) {
+      this.#documentation = freezeDisplayParts(
+        this.#host.query({
+          op: 'signatureDocumentation',
+          args: { id: this.id },
+        }),
+      );
+    }
+    return this.#documentation;
+  }
+
+  getJsDocTags(): readonly ts.JSDocTagInfo[] {
+    this.#host.ensure();
+    if (this.#jsDocTags === UNSET) {
+      this.#jsDocTags = freezeJsDocTags(
+        this.#host.query({ op: 'signatureJSDocTags', args: { id: this.id } }),
+      );
+    }
+    return this.#jsDocTags;
+  }
 }
 
 export function createSignatureView(
   host: Readonly<ViewHost>,
   id: number,
 ): SignatureView {
-  const ensure = () => {
-    host.ensure();
-  };
-  const fact = memo(ensure, () => host.signatureFact(id));
-  const parameters = memo(ensure, () =>
-    Object.freeze(host.symbolsFor(fact().parameters)),
-  );
-  const declaration = memo(ensure, () => host.nodeRef(fact().declaration));
-  const typeParameters = memo(ensure, () => {
-    const ids = fact().typeParameters;
-    return ids ? Object.freeze(host.typesFor(ids)) : undefined;
-  });
-  const thisParameter = memo(ensure, () => host.symbol(fact().thisParameter));
-  const minArgumentCount = memo(ensure, () => fact().minArgumentCount);
-  const returnType = memo(ensure, () =>
-    host.withReplyRecords(() =>
-      host.type(host.query({ op: 'returnType', args: { id } })),
-    ),
-  );
-  const documentation = memo(ensure, () =>
-    freezeDisplayParts(
-      host.query({ op: 'signatureDocumentation', args: { id } }),
-    ),
-  );
-  const jsDocTags = memo(ensure, () =>
-    freezeJsDocTags(host.query({ op: 'signatureJSDocTags', args: { id } })),
-  );
-
-  return {
-    id,
-    get parameters() {
-      return parameters();
-    },
-    get declaration() {
-      return declaration();
-    },
-    get typeParameters() {
-      return typeParameters();
-    },
-    get thisParameter() {
-      return thisParameter();
-    },
-    get minArgumentCount() {
-      return minArgumentCount();
-    },
-    getParameters: parameters,
-    getTypeParameters: typeParameters,
-    getTypeParameterAtPosition: (position) => {
-      ensure();
-      if (
-        typeof position !== 'number' ||
-        !Number.isInteger(position) ||
-        position < 0 ||
-        position > 0x7fffffff
-      ) {
-        throw new TypeError('invalid parameter position');
-      }
-      return host.withReplyRecords(() =>
-        host.type(host.query({ op: 'parameterType', args: { id, position } })),
-      );
-    },
-    getDeclaration: declaration,
-    getReturnType: returnType,
-    getDocumentationComment: documentation,
-    getJsDocTags: jsDocTags,
-  };
+  return new SignatureViewImpl(host, id);
 }
 
 export function createIndexInfoView(

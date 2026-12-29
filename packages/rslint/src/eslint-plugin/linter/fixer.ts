@@ -79,37 +79,71 @@ function assertNodeRange(node: HasRange | undefined, method: string): void {
   }
 }
 
-export function makeFixer(): RuleFixer {
-  return {
-    replaceText: (node, text) => {
-      assertNodeRange(node, 'replaceText');
-      return { range: copyRange(node.range), text };
-    },
-    replaceTextRange: (range, text) => ({ range: copyRange(range), text }),
+/**
+ * Stateless `RuleFixer` implementation whose eight methods live on a frozen
+ * prototype rather than as non-writable, non-configurable own properties on
+ * `SHARED_FIXER`. This matches upstream ESLint's class-based `RuleFixer`
+ * layout and preserves ECMA-262 `[[Get]]` Proxy invariants when plugins wrap
+ * `fixer` in a `Proxy` that intercepts methods (e.g.
+ * `eslint-plugin-unicorn`'s `logical-assignment-operators`).
+ */
+class SharedFixer implements RuleFixer {
+  replaceText(node: HasRange, text: string): Fix {
+    assertNodeRange(node, 'replaceText');
+    return { range: copyRange(node.range), text };
+  }
 
-    insertTextBefore: (node, text) => {
-      assertNodeRange(node, 'insertTextBefore');
-      return { range: [node.range[0], node.range[0]], text };
-    },
-    insertTextBeforeRange: (range, text) => ({
+  replaceTextRange(range: [number, number], text: string): Fix {
+    return { range: copyRange(range), text };
+  }
+
+  insertTextBefore(node: HasRange, text: string): Fix {
+    assertNodeRange(node, 'insertTextBefore');
+    return { range: [node.range[0], node.range[0]], text };
+  }
+
+  insertTextBeforeRange(range: [number, number], text: string): Fix {
+    return {
       range: [range[0], range[0]],
       text,
-    }),
-    insertTextAfter: (node, text) => {
-      assertNodeRange(node, 'insertTextAfter');
-      return { range: [node.range[1], node.range[1]], text };
-    },
-    insertTextAfterRange: (range, text) => ({
+    };
+  }
+
+  insertTextAfter(node: HasRange, text: string): Fix {
+    assertNodeRange(node, 'insertTextAfter');
+    return { range: [node.range[1], node.range[1]], text };
+  }
+
+  insertTextAfterRange(range: [number, number], text: string): Fix {
+    return {
       range: [range[1], range[1]],
       text,
-    }),
+    };
+  }
 
-    remove: (node) => {
-      assertNodeRange(node, 'remove');
-      return { range: copyRange(node.range), text: '' };
-    },
-    removeRange: (range) => ({ range: copyRange(range), text: '' }),
-  };
+  remove(node: HasRange): Fix {
+    assertNodeRange(node, 'remove');
+    return { range: copyRange(node.range), text: '' };
+  }
+
+  removeRange(range: [number, number]): Fix {
+    return { range: copyRange(range), text: '' };
+  }
+}
+
+Object.freeze(SharedFixer.prototype);
+
+/**
+ * Shared frozen stateless fixer instance. All eight methods are pure and
+ * independent of `this`, eliminating per-file × per-rule object and closure
+ * allocations while preventing misbehaving plugins from mutating the fixer.
+ */
+export const SHARED_FIXER: Readonly<RuleFixer> = Object.freeze(
+  new SharedFixer(),
+);
+
+export function makeFixer(): RuleFixer {
+  return SHARED_FIXER;
 }
 
 /**

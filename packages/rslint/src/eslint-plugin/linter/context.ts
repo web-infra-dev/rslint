@@ -27,7 +27,7 @@
  * and diagnostics are imported directly from their owning modules.
  */
 
-import { makeFixer } from './fixer.js';
+import { SHARED_FIXER } from './fixer.js';
 import { applyOptionDefaults, type RuleSchema } from './options-defaults.js';
 import type { SourceCode } from '../source-code/source-code.js';
 import type { ESTreeNode, GlobalsConfig } from '../../languages/js/types.js';
@@ -233,8 +233,7 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
   // v10 it is always supplied — there is no token-less RuleContext.
   const sourceCode = opts.sourceCode;
 
-  const fixer = makeFixer();
-  const diagnostics: Diagnostic[] = [];
+  let diagnostics: Diagnostic[] | null = null;
 
   // Captured at construction so all callsites are stable references.
   const cwd = opts.cwd || process.cwd();
@@ -288,24 +287,24 @@ export function createRuleContext(opts: CreateContextOptions): RuleContext {
         descriptor,
         text,
         messages,
-        fixer,
+        fixer: SHARED_FIXER,
         collectFixes,
         suggestionsMode,
         lsoCache: opts.lsoCache,
       });
-      if (diag) diagnostics.push(diag);
+      if (diag) {
+        if (diagnostics === null) diagnostics = [diag];
+        else diagnostics.push(diag);
+      }
     },
 
-    // Returns a defensive copy AND clears the source. Multiple drains
-    // are not expected (lintFile calls each ctx exactly once after the
-    // visit), but if a future caller drains twice they'll correctly
-    // see "no more diagnostics" rather than getting the same array
-    // reference for the rest of the worker's lifetime. Splice with
-    // index 0 + delete-count = length empties the array in place
-    // without reallocation.
+    // Returns owned diagnostics and clears the collector. Clean files allocate
+    // no diagnostic array during rule execution; multiple drains return empty
+    // arrays without sharing mutable state with subsequent reports.
     _drainDiagnostics: () => {
-      const out = diagnostics.slice();
-      diagnostics.length = 0;
+      if (diagnostics === null) return [];
+      const out = diagnostics;
+      diagnostics = null;
       return out;
     },
   };

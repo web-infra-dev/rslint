@@ -1,7 +1,6 @@
 // @ts-nocheck
 import '../wasm_exec';
 import * as memfs from 'memfs';
-import { Buffer } from 'buffer';
 /// <reference lib="webworker" />
 
 /**
@@ -9,18 +8,20 @@ import { Buffer } from 'buffer';
  * This worker handles communication with the rslint binary or WASM implementation
  */
 
-declare interface IpcMessage {
-  id: number;
+export interface IpcMessage {
+  id?: number;
   kind: string;
   data: any;
 }
 
-// Global state for the worker
-let nextMessageId = 1;
-let pendingMessages = new Map<
-  number,
-  { resolve: (data: any) => void; reject: (error: Error) => void }
->();
+export interface WorkerRuntimeDeps {
+  postMessage: (message: any, transfer?: Transferable[]) => void;
+  fs: any;
+  process: any;
+  initializeWasm?: (wasmURL: string) => Promise<void>;
+}
+
+const encoder = new TextEncoder();
 
 /**
  * Decompress gzip data using DecompressionStream API
@@ -88,65 +89,66 @@ async function initializeRslint(wasmURL: string): Promise<void> {
   }
 }
 
-let stdin: any[] = [];
-let resumeStdin;
-let stdinPos = 0;
-let stderr = '';
-let decoder = new TextDecoder();
-let servicePromise: Promise<void> | undefined;
-async function ensureServiceIsRunning() {
-  if (!servicePromise) {
-    throw new Error('service is not running');
-  } else {
-    return await servicePromise;
-  }
-}
-
-function encodeMessage(message: any): Uint8Array {
+export function encodeMessage(message: any): Uint8Array {
   // Serialize to JSON
   const json = JSON.stringify(message);
 
   // Encode JSON string as UTF-8
-  const encoder = new TextEncoder();
   const jsonBytes = encoder.encode(json);
 
   // Allocate 4 bytes for length + payload
   const buffer = new Uint8Array(4 + jsonBytes.length);
-  const view = new DataView(buffer.buffer);
+  const len = jsonBytes.length;
 
   // Write length as little endian
-  view.setUint32(0, jsonBytes.length, true);
+  buffer[0] = len & 0xff;
+  buffer[1] = (len >>> 8) & 0xff;
+  buffer[2] = (len >>> 16) & 0xff;
+  buffer[3] = (len >>> 24) & 0xff;
 
   // Copy payload after the 4-byte header
   buffer.set(jsonBytes, 4);
 
   return buffer;
 }
-/**
- * Handle messages from the main thread
- */
-async function handleRequest(event: MessageEvent): Promise<void> {
-  const { id, kind, data } = event.data as IpcMessage;
 
-  /**
-   * Send a message to the rslint process
-   */
-  async function sendMessage(kind: string, data: any): Promise<any> {
-    return new Promise((resolve, reject) => {
-      const id = nextMessageId++;
-      const message: IpcMessage = { id, kind, data };
+export function createWorkerRuntime(deps: WorkerRuntimeDeps): {
+  handleRequest: (event: MessageEvent) => Promise<void>;
+  handleError: (error: ErrorEvent) => void;
+  getInnerFs: () => any;
+} {
+  const { postMessage, fs, process } = deps;
+  const initWasm = deps.initializeWasm ?? initializeRslint;
 
-      // Register promise callbacks
-      pendingMessages.set(id, { resolve, reject });
+  let stdin: Uint8Array[] = [];
+  let resumeStdin: (() => void) | undefined;
+  let stdinPos = 0;
+  let stderr = '';
+  const decoder = new TextDecoder();
+  let servicePromise: Promise<void> | undefined;
+  let innerFs: any;
 
-      // Write message length as 4 bytes in little endian
-      const buffer = encodeMessage(message);
-      stdin.push(buffer);
-      if (resumeStdin) resumeStdin();
-    });
+  async function ensureServiceIsRunning(): Promise<void> {
+    if (!servicePromise) {
+      throw new Error('service is not running');
+    }
+    return await servicePromise;
   }
 
-  async function handleInit() {
+  function enqueueStdin(message: IpcMessage): void {
+    const buffer = encodeMessage(message);
+    stdin.push(buffer);
+    // Clear resumeStdin before invoking so a subsequent queued message cannot
+    // re-trigger a completed read callback, while still allowing the resumed
+    // read (or its Go callback) to register a new waiter synchronously.
+    const resume = resumeStdin;
+    if (resume) {
+      resumeStdin = undefined;
+      resume();
+    }
+  }
+
+  async function handleInit(id: number | undefined, data: any): Promise<void> {
     const tsconfig = {
       compilerOptions: {
         strictNullChecks: true,
@@ -156,24 +158,32 @@ async function handleRequest(event: MessageEvent): Promise<void> {
     // Config is delivered per-request over IPC (data.config → Go HandleLint),
     // never read from the VFS, so the default volume only seeds the source
     // file and its tsconfig.
-    const inner_fs = memfs.Volume.fromJSON({
+    innerFs = memfs.Volume.fromJSON({
       '/tsconfig.json': JSON.stringify(tsconfig),
       '/index.ts': 'let a:any; a.b = 10',
     });
-    // Store inner_fs globally so we can write to it dynamically
-    (globalThis as any).__rslint_inner_fs = inner_fs;
-    let fs = globalThis.fs;
-    let process = globalThis.process;
+    // Store inner_fs globally so callers inspecting the worker global can access it
+    (globalThis as any).__rslint_inner_fs = innerFs;
+
+    stdin = [];
+    resumeStdin = undefined;
+    stdinPos = 0;
+    stderr = '';
+
     process.cwd = () => {
       return '/';
     };
 
-    fs.writeSync = (fd, buffer) => {
+    fs.writeSync = (fd: number, buffer: Uint8Array) => {
       if (fd === 1) {
-        self.postMessage(buffer);
+        // Go's wasm_exec passes a view over the entire WebAssembly.Memory.buffer.
+        // Copy only the written byte slice so postMessage never clones or transfers
+        // the whole WASM linear memory.
+        const copy = buffer.slice();
+        postMessage(copy, [copy.buffer]);
       } else if (fd === 2) {
-        stderr += decoder.decode(buffer);
-        let parts = stderr.split('\n');
+        stderr += decoder.decode(buffer, { stream: true });
+        const parts = stderr.split('\n');
         if (parts.length > 1) console.log(parts.slice(0, -1).join('\n'));
         stderr = parts[parts.length - 1];
       } else {
@@ -181,33 +191,33 @@ async function handleRequest(event: MessageEvent): Promise<void> {
       }
       return buffer.length;
     };
-    fs.stat = (path, callback) => {
-      inner_fs.stat(path, (err, data) => {
-        callback(err, data);
+    fs.stat = (path: any, callback: any) => {
+      innerFs.stat(path, (err: any, stat: any) => {
+        callback(err, stat);
       });
     };
-    fs.readFile = (path, callback) => {
-      inner_fs.readFile(path, (err, data) => {
-        callback(err, data);
+    fs.readFile = (path: any, callback: any) => {
+      innerFs.readFile(path, (err: any, content: any) => {
+        callback(err, content);
       });
     };
-    fs.readFileSync = (path, options) => {
-      inner_fs.readFileSync(path, options);
+    fs.readFileSync = (path: any, options: any) => {
+      return innerFs.readFileSync(path, options);
     };
-    fs.open = (path, flags, mode, callback) => {
-      inner_fs.open(path, flags, mode, (err, data) => {
-        callback(err, data);
+    fs.open = (path: any, flags: any, mode: any, callback: any) => {
+      innerFs.open(path, flags, mode, (err: any, fd: any) => {
+        callback(err, fd);
       });
     };
-    fs.openSync = (path, flags, mode) => {
-      inner_fs.openSync(path, flags, mode);
+    fs.openSync = (path: any, flags: any, mode: any) => {
+      return innerFs.openSync(path, flags, mode);
     };
-    fs.fstat = (path, callback) => {
-      inner_fs.fstat(path, callback);
+    fs.fstat = (fd: any, callback: any) => {
+      innerFs.fstat(fd, callback);
     };
-    fs.close = (fd, callback) => {
-      inner_fs.close(fd, (err, data) => {
-        callback(err, data);
+    fs.close = (fd: any, callback: any) => {
+      innerFs.close(fd, (err: any, res: any) => {
+        callback(err, res);
       });
     };
 
@@ -216,26 +226,21 @@ async function handleRequest(event: MessageEvent): Promise<void> {
       buffer: Uint8Array,
       offset: number,
       length: number,
-      position: null,
+      position: number | null,
       callback: (err: Error | null, count?: number) => void,
     ) => {
-      if (
-        fd !== 0 ||
-        offset !== 0 ||
-        length !== buffer.length ||
-        position !== null
-      ) {
-        // convert uint8array to buffer
-        inner_fs.read(
+      if (fd !== 0 || position !== null) {
+        innerFs.read(
           fd,
           buffer,
           offset,
           length,
           position as any,
-          (err, data, ...rest) => {
-            callback(err, data);
+          (err: Error | null, bytesRead?: number) => {
+            callback(err, bytesRead);
           },
         );
+        return;
       }
 
       if (stdin.length === 0) {
@@ -244,8 +249,8 @@ async function handleRequest(event: MessageEvent): Promise<void> {
         return;
       }
 
-      let first = stdin[0];
-      let count = Math.max(0, Math.min(length, first.length - stdinPos));
+      const first = stdin[0];
+      const count = Math.max(0, Math.min(length, first.length - stdinPos));
       buffer.set(first.subarray(stdinPos, stdinPos + count), offset);
       stdinPos += count;
       if (stdinPos === first.length) {
@@ -255,34 +260,40 @@ async function handleRequest(event: MessageEvent): Promise<void> {
       callback(null, count);
     };
 
-    await initializeRslint(data.wasmURL);
-    self.postMessage(
-      encodeMessage({
-        id,
-        kind: 'response',
-        data: {
-          status: 'ok',
-        },
-      }),
-    );
-    return;
+    await initWasm(data.wasmURL);
+    const ready = encodeMessage({
+      id,
+      kind: 'response',
+      data: {
+        status: 'ok',
+      },
+    });
+    postMessage(ready, [ready.buffer]);
   }
-  try {
-    // handle worker setup
-    if (kind == 'init') {
-      servicePromise = handleInit();
-      return;
-    } else {
+
+  /**
+   * Handle messages from the main thread
+   */
+  async function handleRequest(event: MessageEvent): Promise<void> {
+    const { id, kind, data } = event.data as IpcMessage;
+
+    try {
+      // handle worker setup
+      if (kind === 'init') {
+        servicePromise = handleInit(id, data);
+        await servicePromise;
+        return;
+      }
+
       await ensureServiceIsRunning();
 
       // Write any fileContents to the virtual filesystem before processing
       if (data && data.fileContents && typeof data.fileContents === 'object') {
-        const inner_fs = (globalThis as any).__rslint_inner_fs;
-        if (inner_fs) {
+        if (innerFs) {
           for (const [path, content] of Object.entries(data.fileContents)) {
             if (typeof content === 'string') {
               try {
-                inner_fs.writeFileSync(path, content);
+                innerFs.writeFileSync(path, content);
               } catch (e) {
                 console.warn(`Failed to write ${path} to VFS:`, e);
               }
@@ -291,43 +302,47 @@ async function handleRequest(event: MessageEvent): Promise<void> {
         }
       }
 
-      sendMessage(kind, data);
-    }
-  } catch (error) {
-    // Send error back to main thread
-    self.postMessage(
-      encodeMessage({
+      enqueueStdin({ id, kind, data });
+    } catch (error) {
+      // Send error back to main thread
+      const errBuf = encodeMessage({
         id,
         kind: 'error',
         data: {
           message: error instanceof Error ? error.message : String(error),
         },
-      }),
-    );
+      });
+      postMessage(errBuf, [errBuf.buffer]);
+    }
   }
+
+  /**
+   * Handle worker errors
+   */
+  function handleError(error: ErrorEvent): void {
+    console.error('Worker error:', error);
+  }
+
+  return {
+    handleRequest,
+    handleError,
+    getInnerFs: () => innerFs,
+  };
 }
 
-/**
- * Handle worker errors
- */
-function handleError(error: ErrorEvent): void {
-  console.error('Worker error:', error);
-
-  // Send error to main thread for all pending messages
-  for (const [id, pending] of pendingMessages) {
-    self.postMessage(
-      encodeMessage({
-        id,
-        kind: 'error',
-        data: {
-          message: `Worker error: ${error.message}`,
-        },
-      }),
-    );
-  }
-  pendingMessages.clear();
+// Set up event listeners when running inside a Web Worker
+if (
+  typeof self !== 'undefined' &&
+  typeof self.addEventListener === 'function'
+) {
+  const runtime = createWorkerRuntime({
+    postMessage: (message, transfer) =>
+      transfer
+        ? self.postMessage(message, transfer)
+        : self.postMessage(message),
+    fs: globalThis.fs,
+    process: globalThis.process,
+  });
+  self.addEventListener('message', runtime.handleRequest);
+  self.addEventListener('error', runtime.handleError);
 }
-
-// Set up event listeners
-self.addEventListener('message', handleRequest);
-self.addEventListener('error', handleError);

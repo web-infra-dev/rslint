@@ -19,6 +19,18 @@ const invalid = (): never => {
   throw new Error('invalid type service packet');
 };
 
+const EMPTY_RECORDS: readonly TypeReplyRecord[] = Object.freeze([]);
+
+function readUint32LE(bytes: Readonly<Uint8Array>, offset: number): number {
+  return (
+    (bytes[offset] |
+      (bytes[offset + 1] << 8) |
+      (bytes[offset + 2] << 16) |
+      (bytes[offset + 3] << 24)) >>>
+    0
+  );
+}
+
 export const isRecordBundle = (bytes: Readonly<Uint8Array>): boolean =>
   bytes.byteLength >= 12 &&
   bytes[0] === 0x52 &&
@@ -47,7 +59,8 @@ export const isPacketCacheable = (bytes: Readonly<Uint8Array>): boolean => {
  */
 export class TypePacketReader {
   private bytes: Buffer | undefined;
-  private readonly strings = new Map<number, string>();
+  private strings: Map<number, string> | undefined;
+  private stringBytes = 0;
   readonly kind: number;
 
   constructor(bytes: Readonly<Uint8Array>) {
@@ -57,12 +70,13 @@ export class TypePacketReader {
   }
 
   get retainedBytes(): number {
-    return this.bytes?.byteLength ?? 0;
+    return (this.bytes?.byteLength ?? 0) + this.stringBytes;
   }
 
   close(): void {
     this.bytes = undefined;
-    this.strings.clear();
+    this.strings = undefined;
+    this.stringBytes = 0;
   }
 
   private buf(): Buffer {
@@ -73,19 +87,27 @@ export class TypePacketReader {
   private word(offset: number): number {
     const bytes = this.buf();
     if (offset < 0 || offset + 4 > bytes.length) return invalid();
-    return bytes.readUInt32LE(offset);
+    return readUint32LE(bytes, offset);
   }
 
   private text(offset: number): string {
-    const old = this.strings.get(offset);
-    if (old !== undefined) return old;
+    let strings = this.strings;
+    if (strings) {
+      const old = strings.get(offset);
+      if (old !== undefined) return old;
+    }
     const bytes = this.buf();
     const size = this.word(offset);
     const start = offset + 4;
     const end = start + size * 2;
     if (end > bytes.length) return invalid();
     const value = bytes.toString('utf16le', start, end);
-    this.strings.set(offset, value);
+    if (!strings) {
+      strings = new Map<number, string>();
+      this.strings = strings;
+    }
+    strings.set(offset, value);
+    this.stringBytes += 32 + value.length * 2;
     return value;
   }
 
@@ -93,14 +115,45 @@ export class TypePacketReader {
     const bytes = this.buf();
     const size = this.word(offset);
     if (offset + 4 + size * 4 > bytes.length) return invalid();
-    return Array.from({ length: size }, (_, i) =>
-      this.word(offset + 4 + i * 4),
-    );
+    const out = new Array<number>(size);
+    for (let i = 0, pos = offset + 4; i < size; i++, pos += 4) {
+      out[i] = readUint32LE(bytes, pos);
+    }
+    return out;
+  }
+
+  private texts(offset: number): string[] {
+    const bytes = this.buf();
+    const size = this.word(offset);
+    if (offset + 4 + size * 4 > bytes.length) return invalid();
+    const out = new Array<string>(size);
+    for (let i = 0, pos = offset + 4; i < size; i++, pos += 4) {
+      out[i] = this.text(readUint32LE(bytes, pos));
+    }
+    return out;
   }
 
   private optionalIDs(at: number): number[] | undefined {
     const offset = this.word(at);
     return offset ? this.ids(offset) : undefined;
+  }
+
+  private optionalNodes(at: number): (NodeRef | undefined)[] | undefined {
+    const offset = this.word(at);
+    if (!offset) return undefined;
+    const bytes = this.buf();
+    const size = this.word(offset);
+    if (offset + 4 + size * 4 > bytes.length) return invalid();
+    const out = new Array<NodeRef | undefined>(size);
+    for (let i = 0, pos = offset + 4; i < size; i++, pos += 4) {
+      out[i] = this.node(readUint32LE(bytes, pos));
+    }
+    return out;
+  }
+
+  private optionalTexts(at: number): string[] | undefined {
+    const offset = this.word(at);
+    return offset ? this.texts(offset) : undefined;
   }
 
   private node(offset: number): NodeRef | undefined {
@@ -121,19 +174,20 @@ export class TypePacketReader {
     const at = this.word(8);
     const count = this.word(at);
     if (at + 4 + count * 28 > bytes.length) return invalid();
-    return Array.from({ length: count }, (_, i) => {
-      const pos = at + 4 + i * 28;
-      const text = this.word(pos + 20);
-      return {
-        node: this.requiredNode(this.word(pos)),
-        kind: this.text(this.word(pos + 4)),
-        flags: this.word(pos + 8),
-        moduleKeyword: this.word(pos + 24),
-        parent: this.node(this.word(pos + 12)),
-        name: this.node(this.word(pos + 16)),
+    const out = new Array<NodeFact>(count);
+    for (let i = 0, pos = at + 4; i < count; i++, pos += 28) {
+      const text = readUint32LE(bytes, pos + 20);
+      out[i] = {
+        node: this.requiredNode(readUint32LE(bytes, pos)),
+        kind: this.text(readUint32LE(bytes, pos + 4)),
+        flags: readUint32LE(bytes, pos + 8),
+        moduleKeyword: readUint32LE(bytes, pos + 24),
+        parent: this.node(readUint32LE(bytes, pos + 12)),
+        name: this.node(readUint32LE(bytes, pos + 16)),
         text: text ? this.text(text) : undefined,
       };
-    });
+    }
+    return out;
   }
 
   typeFact(): TypeFact {
@@ -162,14 +216,12 @@ export class TypePacketReader {
       return invalid();
     }
     return {
-      flags: this.ids(this.word(8)).map((offset) => this.text(offset)),
+      flags: this.texts(this.word(8)),
       symbol: this.word(12),
       aliasSymbol: this.word(16),
       intrinsicName: intrinsicAt ? this.text(intrinsicAt) : undefined,
       escapedName: escapedAt ? this.text(escapedAt) : undefined,
-      objectFlags: objectFlagsAt
-        ? this.ids(objectFlagsAt).map((offset) => this.text(offset))
-        : undefined,
+      objectFlags: objectFlagsAt ? this.texts(objectFlagsAt) : undefined,
       value,
       typeOperands: this.optionalIDs(32),
       target: this.word(44),
@@ -193,9 +245,10 @@ export class TypePacketReader {
       const bytes = this.buf();
       const size = this.word(declsAt);
       if (declsAt + 4 + size * 8 > bytes.length) return invalid();
-      declarations = Array.from({ length: size }, (_, i) =>
-        this.requiredNode(declsAt + 4 + i * 8),
-      );
+      declarations = new Array<NodeRef>(size);
+      for (let i = 0, pos = declsAt + 4; i < size; i++, pos += 8) {
+        declarations[i] = this.requiredNode(pos);
+      }
     }
     return {
       name: this.text(this.word(8)),
@@ -223,16 +276,17 @@ export class TypePacketReader {
     const bytes = this.buf();
     const count = this.word(at);
     if (at + 4 + count * 20 > bytes.length) return invalid();
-    return Array.from({ length: count }, (_, i) => {
-      const pos = at + 4 + i * 20;
-      return {
-        id: this.word(pos),
-        keyType: this.word(pos + 4),
-        type: this.word(pos + 8),
-        isReadonly: this.word(pos + 12) !== 0,
-        declaration: this.node(this.word(pos + 16)),
+    const out = new Array<IndexInfoFact>(count);
+    for (let i = 0, pos = at + 4; i < count; i++, pos += 20) {
+      out[i] = {
+        id: readUint32LE(bytes, pos),
+        keyType: readUint32LE(bytes, pos + 4),
+        type: readUint32LE(bytes, pos + 8),
+        isReadonly: readUint32LE(bytes, pos + 12) !== 0,
+        declaration: this.node(readUint32LE(bytes, pos + 16)),
       };
-    });
+    }
+    return out;
   }
 
   private typePredicate(): TypePredicateFact | undefined {
@@ -252,10 +306,14 @@ export class TypePacketReader {
     const bytes = this.buf();
     const count = this.word(at);
     if (at + 4 + count * 8 > bytes.length) return invalid();
-    return Array.from({ length: count }, (_, i) => {
-      const pos = at + 4 + i * 8;
-      return { id: this.word(pos), name: this.text(this.word(pos + 4)) };
-    });
+    const out = new Array<NamedSymbolFact>(count);
+    for (let i = 0, pos = at + 4; i < count; i++, pos += 8) {
+      out[i] = {
+        id: readUint32LE(bytes, pos),
+        name: this.text(readUint32LE(bytes, pos + 4)),
+      };
+    }
+    return out;
   }
 
   private displayParts(at: number): SymbolDisplayPart[] {
@@ -263,26 +321,30 @@ export class TypePacketReader {
     const bytes = this.buf();
     const count = this.word(at);
     if (at + 4 + count * 12 > bytes.length) return invalid();
-    return Array.from({ length: count }, (_, i) => {
-      const pos = at + 4 + i * 12;
+    const out = new Array<SymbolDisplayPart>(count);
+    for (let i = 0, pos = at + 4; i < count; i++, pos += 12) {
       const part = {
-        text: this.text(this.word(pos)),
-        kind: this.text(this.word(pos + 4)),
+        text: this.text(readUint32LE(bytes, pos)),
+        kind: this.text(readUint32LE(bytes, pos + 4)),
       };
-      const target = this.word(pos + 8);
-      return target
-        ? {
-            ...part,
-            target: {
-              fileName: this.text(this.word(target)),
-              textSpan: {
-                start: this.word(target + 4),
-                length: this.word(target + 8),
-              },
+      const target = readUint32LE(bytes, pos + 8);
+      if (target) {
+        const linkPart = {
+          ...part,
+          target: {
+            fileName: this.text(this.word(target)),
+            textSpan: {
+              start: this.word(target + 4),
+              length: this.word(target + 8),
             },
-          }
-        : part;
-    });
+          },
+        };
+        out[i] = linkPart;
+      } else {
+        out[i] = part;
+      }
+    }
+    return out;
   }
 
   private jsDocTags(): JSDocTagInfo[] {
@@ -290,14 +352,15 @@ export class TypePacketReader {
     const at = this.word(8);
     const count = this.word(at);
     if (at + 4 + count * 8 > bytes.length) return invalid();
-    return Array.from({ length: count }, (_, i) => {
-      const pos = at + 4 + i * 8;
-      const text = this.word(pos + 4);
-      return {
-        name: this.text(this.word(pos)),
+    const out = new Array<JSDocTagInfo>(count);
+    for (let i = 0, pos = at + 4; i < count; i++, pos += 8) {
+      const text = readUint32LE(bytes, pos + 4);
+      out[i] = {
+        name: this.text(readUint32LE(bytes, pos)),
         text: text ? this.displayParts(text) : undefined,
       };
-    });
+    }
+    return out;
   }
 
   private diagnostics(rootAt: number): readonly DiagnosticFact[] {
@@ -326,31 +389,30 @@ export class TypePacketReader {
       const count = this.word(at);
       const listEnd = at + 4 + count * 44;
       if (listEnd > bytes.length) return invalid();
-      const facts: MutableDiagnosticFact[] = [];
+      const facts = new Array<MutableDiagnosticFact>(count);
       const pending: PendingList[] = [];
-      for (let i = 0; i < count; i++) {
-        const pos = at + 4 + i * 44;
-        const file = this.word(pos);
-        const source = this.word(pos + 24);
-        const flags = this.word(pos + 28);
-        const chainAt = this.word(pos + 32);
-        const relatedAt = this.word(pos + 36);
-        const filePath = this.word(pos + 40);
+      for (let i = 0, pos = at + 4; i < count; i++, pos += 44) {
+        const file = readUint32LE(bytes, pos);
+        const source = readUint32LE(bytes, pos + 24);
+        const flags = readUint32LE(bytes, pos + 28);
+        const chainAt = readUint32LE(bytes, pos + 32);
+        const relatedAt = readUint32LE(bytes, pos + 36);
+        const filePath = readUint32LE(bytes, pos + 40);
         const fact: MutableDiagnosticFact = {
           fileName: file ? this.text(file) : undefined,
           filePath: filePath ? this.text(filePath) : undefined,
-          start: this.word(pos + 4),
-          length: this.word(pos + 8),
-          category: this.word(pos + 12),
-          code: this.word(pos + 16),
-          text: this.text(this.word(pos + 20)),
+          start: readUint32LE(bytes, pos + 4),
+          length: readUint32LE(bytes, pos + 8),
+          category: readUint32LE(bytes, pos + 12),
+          code: readUint32LE(bytes, pos + 16),
+          text: this.text(readUint32LE(bytes, pos + 20)),
           source: source ? this.text(source) : undefined,
           reportsDeprecated: flags & 1 ? true : undefined,
           reportsUnnecessary: flags & 2 ? true : undefined,
           chain: [],
           related: [],
         };
-        facts.push(fact);
+        facts[i] = fact;
         if (relatedAt) {
           pending.push({
             fact,
@@ -420,8 +482,8 @@ export class TypePacketReader {
         if (20 + len > bytes.length) return invalid();
         value = len
           ? {
-              tree: Uint8Array.from(bytes.subarray(20, 20 + len)),
-              origins: this.optionalIDs(12)?.map((offset) => this.node(offset)),
+              tree: new Uint8Array(bytes.subarray(20, 20 + len)),
+              origins: this.optionalNodes(12),
               emitFlags: this.optionalIDs(16),
             }
           : undefined;
@@ -446,29 +508,27 @@ export class TypePacketReader {
         break;
       }
       case 17:
-        value = this.ids(this.word(8)).map((at) => this.text(at));
+        value = this.texts(this.word(8));
         break;
       case 18: {
-        const list = (offset: number) =>
-          this.word(offset) ? this.ids(this.word(offset)) : undefined;
         const minPlusOne = this.word(20);
         const fixedPlusOne = this.word(24);
         value = {
-          outer: list(8),
-          local: list(12),
-          elements: list(16),
+          outer: this.optionalIDs(8),
+          local: this.optionalIDs(12),
+          elements: this.optionalIDs(16),
           minLength: minPlusOne ? minPlusOne - 1 : undefined,
           fixedLength: fixedPlusOne ? fixedPlusOne - 1 : undefined,
-          labels: list(28)?.map((at) => this.node(at)),
-          texts: list(32)?.map((at) => this.text(at)),
+          labels: this.optionalNodes(28),
+          texts: this.optionalTexts(32),
           root: this.node(this.word(36)),
           rootCheck: this.word(40),
           rootExtends: this.word(44),
           rootAlias: this.word(48),
           distributive: this.word(52) !== 0,
-          infer: list(56),
-          rootOuter: list(60),
-          rootArguments: list(64),
+          infer: this.optionalIDs(56),
+          rootOuter: this.optionalIDs(60),
+          rootArguments: this.optionalIDs(64),
         };
         break;
       }
@@ -502,21 +562,19 @@ export interface TypeReply {
 
 export function typeReplyPackets(bytes: Readonly<Uint8Array>): TypeReply {
   if (!isRecordBundle(bytes)) {
-    return { packet: bytes, records: [] };
+    return { packet: bytes, records: EMPTY_RECORDS };
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const packetLength = view.getUint32(4, true);
-  const count = view.getUint32(8, true);
+  const packetLength = readUint32LE(bytes, 4);
+  const count = readUint32LE(bytes, 8);
   const packetStart = 12 + count * 16;
   const packetEnd = packetStart + packetLength;
   if (packetEnd > bytes.byteLength) return invalid();
-  const records: TypeReplyRecord[] = [];
-  for (let i = 0; i < count; i++) {
-    const at = 12 + i * 16;
-    const tag = view.getUint32(at, true);
-    const id = view.getUint32(at + 4, true);
-    const offset = view.getUint32(at + 8, true);
-    const length = view.getUint32(at + 12, true);
+  const records = new Array<TypeReplyRecord>(count);
+  for (let i = 0, at = 12; i < count; i++, at += 16) {
+    const tag = readUint32LE(bytes, at);
+    const id = readUint32LE(bytes, at + 4);
+    const offset = readUint32LE(bytes, at + 8);
+    const length = readUint32LE(bytes, at + 12);
     if (offset < packetEnd || offset + length > bytes.byteLength) {
       return invalid();
     }
@@ -528,11 +586,11 @@ export function typeReplyPackets(bytes: Readonly<Uint8Array>): TypeReply {
           : tag === 3
             ? 'signatureRecord'
             : invalid();
-    records.push({
+    records[i] = {
       op,
       id,
       packet: bytes.subarray(offset, offset + length),
-    });
+    };
   }
   return {
     packet: bytes.subarray(packetStart, packetEnd),
