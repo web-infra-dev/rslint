@@ -11,7 +11,7 @@ pub use reader_worker_test::{
     wait_for_worker_read, worker_read_bytes,
 };
 pub use rpc_transport::{
-    rpc_abort_slot, rpc_acquire_slot, rpc_call_sync, rpc_release_slot, RpcChannel,
+    rpc_abort_slot, rpc_acquire_slot, rpc_call_sync, rpc_release_slot, RpcChannel, RpcSlotClient,
 };
 
 /// A terminated worker may reject N-API conversion with PendingException even

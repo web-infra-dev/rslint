@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, test } from 'rstack/test';
 import { BrowserRslintService } from '../src/browser.js';
-import { createWorkerRuntime, encodeMessage } from '../src/worker.js';
+import {
+  createWorkerRuntime,
+  encodeMessage,
+  instantiateWasmModule,
+} from '../src/worker.js';
 
 function decodeFrame(bytes: Uint8Array): unknown {
   const len =
@@ -295,6 +299,575 @@ describe('rslint-wasm worker runtime', () => {
     expect(posted[0].transfer).toEqual([postedBuf.buffer]);
     expect(Array.from(postedBuf)).toEqual(
       Array.from({ length: 16 }, (_, i) => 0xa0 + i),
+    );
+  });
+
+  test('encodeMessage single-buffer encodeInto handles ASCII, multi-byte UTF-8, and surrogate boundaries', () => {
+    // Pure ASCII takes the exact-sized single-buffer fast path with zero slack.
+    const asciiMsg = {
+      id: 1,
+      kind: 'lint',
+      data: { file: '/index.ts', text: 'const x = 42;' },
+    };
+    const asciiEncoded = encodeMessage(asciiMsg);
+    expect(asciiEncoded.byteLength).toBe(asciiEncoded.buffer.byteLength);
+    expect(decodeFrame(asciiEncoded)).toEqual(asciiMsg);
+
+    // Multi-byte UTF-8 cases including 2-byte, 3-byte, 4-byte emoji, and
+    // surrogate pairs landing right at the initial capacity boundary.
+    const encoder = new TextEncoder();
+    const cases: unknown[] = [
+      { id: 2, kind: 'lint', data: { text: '' } },
+      { id: 3, kind: 'lint', data: { text: 'café naïve résumé' } },
+      { id: 4, kind: 'lint', data: { text: '你好世界 🚀✨' } },
+      { text: 'a🚀' },
+      { text: 'ab🚀' },
+      { text: '🚀' + 'x'.repeat(256) },
+      { text: 'x'.repeat(256) + '🚀' },
+      { text: '中'.repeat(1024) + '🎉'.repeat(128) },
+    ];
+    for (const msg of cases) {
+      const encoded = encodeMessage(msg);
+      const expectedPayload = encoder.encode(JSON.stringify(msg));
+      expect(encoded.byteLength).toBe(4 + expectedPayload.byteLength);
+      const len =
+        (encoded[0] |
+          (encoded[1] << 8) |
+          (encoded[2] << 16) |
+          (encoded[3] << 24)) >>>
+        0;
+      expect(len).toBe(expectedPayload.byteLength);
+      expect(encoded.subarray(4)).toEqual(expectedPayload);
+      expect(decodeFrame(encoded)).toEqual(msg);
+    }
+  });
+
+  test('stdin head-index queue preserves FIFO order across compaction and partial reads', async () => {
+    const { fs, runtime } = setupRuntime();
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
+      }),
+    );
+
+    // Queue 160 messages to cross the 64-entry compaction threshold mid-drain.
+    const total = 160;
+    for (let i = 0; i < total; i++) {
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: { id: i + 1, kind: 'lint', data: { seq: i } },
+        }),
+      );
+    }
+
+    // Drain first 100 frames (triggers compaction while backlog remains),
+    // enqueue 20 more, then drain all remaining frames including 1-byte reads.
+    const firstBatch = readAllStdinFrames(fs, 100);
+    expect(firstBatch).toHaveLength(100);
+    for (let i = 0; i < 100; i++) {
+      expect(firstBatch[i]).toEqual({
+        id: i + 1,
+        kind: 'lint',
+        data: { seq: i },
+      });
+    }
+
+    for (let i = total; i < total + 20; i++) {
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: { id: i + 1, kind: 'lint', data: { seq: i } },
+        }),
+      );
+    }
+
+    // Read one frame byte-by-byte to verify stdinPos tracking with head index.
+    const header = new Uint8Array(4);
+    for (let b = 0; b < 4; b++) {
+      let nRead = 0;
+      fs.read(0, header, b, 1, null, (err: Error | null, n?: number) => {
+        expect(err).toBeNull();
+        nRead = n ?? 0;
+      });
+      expect(nRead).toBe(1);
+    }
+    const nextLen =
+      (header[0] | (header[1] << 8) | (header[2] << 16) | (header[3] << 24)) >>>
+      0;
+    const nextPayload = new Uint8Array(nextLen);
+    for (let b = 0; b < nextLen; b++) {
+      let nRead = 0;
+      fs.read(0, nextPayload, b, 1, null, (err: Error | null, n?: number) => {
+        expect(err).toBeNull();
+        nRead = n ?? 0;
+      });
+      expect(nRead).toBe(1);
+    }
+    expect(JSON.parse(new TextDecoder().decode(nextPayload))).toEqual({
+      id: 101,
+      kind: 'lint',
+      data: { seq: 100 },
+    });
+
+    const rest = readAllStdinFrames(fs, total + 20 - 101);
+    expect(rest).toHaveLength(79);
+    for (let i = 0; i < rest.length; i++) {
+      expect(rest[i]).toEqual({
+        id: 102 + i,
+        kind: 'lint',
+        data: { seq: 101 + i },
+      });
+    }
+
+    // After full drain, a new blocking read arms resumeStdin and wakes cleanly.
+    const wakeBuf = new Uint8Array(256);
+    let wakeBytes = 0;
+    fs.read(
+      0,
+      wakeBuf,
+      0,
+      wakeBuf.length,
+      null,
+      (err: Error | null, n?: number) => {
+        expect(err).toBeNull();
+        wakeBytes = n ?? 0;
+      },
+    );
+    expect(wakeBytes).toBe(0);
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: { id: 999, kind: 'lint', data: { afterDrain: true } },
+      }),
+    );
+    expect(decodeFrame(wakeBuf.subarray(0, wakeBytes))).toEqual({
+      id: 999,
+      kind: 'lint',
+      data: { afterDrain: true },
+    });
+  });
+
+  test('skips redundant memfs writes for unchanged content and invalidates on change, removal, and reset', async () => {
+    const { runtime } = setupRuntime();
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
+      }),
+    );
+
+    const innerFs = runtime.getInnerFs();
+    const writes: string[] = [];
+    const origWriteFileSync = innerFs.writeFileSync.bind(innerFs);
+    innerFs.writeFileSync = (filePath: string, content: string) => {
+      writes.push(filePath);
+      origWriteFileSync(filePath, content);
+    };
+
+    // Initial seeded files are already tracked, so matching content skips write.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 1,
+          kind: 'lint',
+          data: {
+            fileContents: {
+              '/index.ts': 'let a:any; a.b = 10',
+              '/extra.ts': 'export const v = 1;',
+            },
+          },
+        },
+      }),
+    );
+    expect(writes).toEqual(['/extra.ts']);
+
+    // Repeating exact same content skips both files.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 2,
+          kind: 'lint',
+          data: {
+            fileContents: {
+              '/index.ts': 'let a:any; a.b = 10',
+              '/extra.ts': 'export const v = 1;',
+            },
+          },
+        },
+      }),
+    );
+    expect(writes).toEqual(['/extra.ts']);
+
+    // Updating only one file writes only the changed path.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 3,
+          kind: 'lint',
+          data: {
+            fileContents: {
+              '/index.ts': 'let a:any; a.b = 20',
+              '/extra.ts': 'export const v = 1;',
+            },
+          },
+        },
+      }),
+    );
+    expect(writes).toEqual(['/extra.ts', '/index.ts']);
+    expect(innerFs.readFileSync('/index.ts', 'utf8')).toBe(
+      'let a:any; a.b = 20',
+    );
+
+    // Path alias writes (double slash, relative './', bare relative, and '..')
+    // resolve against '/' so reverting via the canonical absolute path is never
+    // skipped as a stale cache hit.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 4,
+          kind: 'lint',
+          data: { fileContents: { '//extra.ts': 'export const v = 2;' } },
+        },
+      }),
+    );
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 5,
+          kind: 'lint',
+          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
+        },
+      }),
+    );
+    expect(writes).toEqual([
+      '/extra.ts',
+      '/index.ts',
+      '//extra.ts',
+      '/extra.ts',
+    ]);
+    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
+      'export const v = 1;',
+    );
+
+    const origProcessCwd = process.cwd;
+    process.cwd = () => '/';
+    try {
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 51,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 52,
+            kind: 'lint',
+            data: { fileContents: { './dep.ts': 'v2' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v2');
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 53,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
+
+      // Bare relative path (no './' prefix) and parent traversal share the same key.
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 54,
+            kind: 'lint',
+            data: { fileContents: { 'dep.ts': 'v3' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v3');
+      const writesBeforeDedup = writes.length;
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 55,
+            kind: 'lint',
+            data: { fileContents: { '/a/../dep.ts': 'v3' } },
+          },
+        }),
+      );
+      expect(writes).toHaveLength(writesBeforeDedup);
+      await runtime.handleRequest(
+        new MessageEvent('message', {
+          data: {
+            id: 56,
+            kind: 'lint',
+            data: { fileContents: { '/dep.ts': 'v1' } },
+          },
+        }),
+      );
+      expect(innerFs.readFileSync('/dep.ts', 'utf8')).toBe('v1');
+    } finally {
+      process.cwd = origProcessCwd;
+    }
+
+    // External unlink invalidates cache so identical content is restored.
+    const writesBeforeUnlink = writes.length;
+    innerFs.unlinkSync('/extra.ts');
+    expect(innerFs.existsSync('/extra.ts')).toBe(false);
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 6,
+          kind: 'lint',
+          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
+        },
+      }),
+    );
+    expect(innerFs.existsSync('/extra.ts')).toBe(true);
+    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
+      'export const v = 1;',
+    );
+    expect(writes).toHaveLength(writesBeforeUnlink + 1);
+
+    // Volume reset invalidates cache so identical content is rewritten.
+    innerFs.reset();
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 7,
+          kind: 'lint',
+          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
+        },
+      }),
+    );
+    expect(innerFs.readFileSync('/extra.ts', 'utf8')).toBe(
+      'export const v = 1;',
+    );
+    expect(writes).toHaveLength(writesBeforeUnlink + 2);
+
+    // Re-init creates a fresh volume and resets the cache cleanly.
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: { kind: 'init', data: { wasmURL: 'mock.wasm' } },
+      }),
+    );
+    const freshFs = runtime.getInnerFs();
+    expect(freshFs).not.toBe(innerFs);
+    expect(freshFs.existsSync('/extra.ts')).toBe(false);
+    await runtime.handleRequest(
+      new MessageEvent('message', {
+        data: {
+          id: 8,
+          kind: 'lint',
+          data: { fileContents: { '/extra.ts': 'export const v = 1;' } },
+        },
+      }),
+    );
+    expect(freshFs.readFileSync('/extra.ts', 'utf8')).toBe(
+      'export const v = 1;',
+    );
+  });
+});
+
+describe('instantiateWasmModule', () => {
+  // Minimal valid empty WebAssembly module (magic "\0asm" + version 1).
+  const MINIMAL_WASM = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  ]);
+
+  const originalFetch = globalThis.fetch;
+  const originalInstantiateStreaming = WebAssembly.instantiateStreaming;
+
+  function setMockFetch(
+    impl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+  ): void {
+    Object.defineProperty(globalThis, 'fetch', {
+      value: impl,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  afterEach(() => {
+    Object.defineProperty(globalThis, 'fetch', {
+      value: originalFetch,
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: originalInstantiateStreaming,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  async function gzipBytes(
+    bytes: Uint8Array<ArrayBuffer>,
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    const stream = new CompressionStream('gzip');
+    const writer = stream.writable.getWriter();
+    const writePromise = Promise.all([writer.write(bytes), writer.close()]);
+    const reader = stream.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, off);
+      off += chunk.byteLength;
+    }
+    return out;
+  }
+
+  test('streams .wasm.gz directly into WebAssembly.instantiateStreaming without buffering arrayBuffer()', async () => {
+    const gzBytes = await gzipBytes(MINIMAL_WASM);
+    let arrayBufferCalled = false;
+    let seenContentType: string | null = null;
+    let streamingCalled = false;
+
+    setMockFetch(async () => {
+      await Promise.resolve();
+      const resp = new Response(gzBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/gzip' },
+      });
+      resp.arrayBuffer = async () => {
+        arrayBufferCalled = true;
+        await Promise.resolve();
+        throw new Error('arrayBuffer() must not be called on streaming path');
+      };
+      return resp;
+    });
+
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: async (
+        source: Response | PromiseLike<Response>,
+        importObject?: WebAssembly.Imports,
+      ) => {
+        streamingCalled = true;
+        const resolved = await source;
+        seenContentType = resolved.headers.get('Content-Type');
+        return originalInstantiateStreaming(resolved, importObject);
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const instantiated = await instantiateWasmModule('/rslint.wasm.gz', {});
+    expect(streamingCalled).toBe(true);
+    expect(arrayBufferCalled).toBe(false);
+    expect(seenContentType).toBe('application/wasm');
+    expect(instantiated.instance).toBeInstanceOf(WebAssembly.Instance);
+  });
+
+  test('falls back to decompressGzip when WebAssembly.instantiateStreaming is unavailable', async () => {
+    const gzBytes = await gzipBytes(MINIMAL_WASM);
+    setMockFetch(async () => {
+      await Promise.resolve();
+      return new Response(gzBytes, { status: 200 });
+    });
+
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    const instantiated = await instantiateWasmModule('/rslint.wasm.gz', {});
+    expect(instantiated.instance).toBeInstanceOf(WebAssembly.Instance);
+  });
+
+  test('falls back to decompressGzip when response.body is unavailable', async () => {
+    const gzBytes = await gzipBytes(MINIMAL_WASM);
+    let streamingCalled = false;
+    setMockFetch(async () => {
+      await Promise.resolve();
+      const resp = new Response(gzBytes, { status: 200 });
+      Object.defineProperty(resp, 'body', {
+        value: null,
+        configurable: true,
+      });
+      return resp;
+    });
+
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: async (
+        source: Response | PromiseLike<Response>,
+        importObject?: WebAssembly.Imports,
+      ) => {
+        streamingCalled = true;
+        const resolved = await source;
+        return originalInstantiateStreaming(resolved, importObject);
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const instantiated = await instantiateWasmModule('/rslint.wasm.gz', {});
+    expect(streamingCalled).toBe(false);
+    expect(instantiated.instance).toBeInstanceOf(WebAssembly.Instance);
+  });
+
+  test('supports plain .wasm streaming and fallback when instantiateStreaming is unavailable', async () => {
+    let streamingCalled = false;
+    setMockFetch(async () => {
+      await Promise.resolve();
+      return new Response(MINIMAL_WASM, {
+        status: 200,
+        headers: { 'Content-Type': 'application/wasm' },
+      });
+    });
+
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: async (
+        source: Response | PromiseLike<Response>,
+        importObject?: WebAssembly.Imports,
+      ) => {
+        streamingCalled = true;
+        const resolved = await source;
+        return originalInstantiateStreaming(resolved, importObject);
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    const streamed = await instantiateWasmModule('/rslint.wasm', {});
+    expect(streamingCalled).toBe(true);
+    expect(streamed.instance).toBeInstanceOf(WebAssembly.Instance);
+
+    Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    const buffered = await instantiateWasmModule('/rslint.wasm', {});
+    expect(buffered.instance).toBeInstanceOf(WebAssembly.Instance);
+  });
+
+  test('throws on non-ok HTTP status', async () => {
+    setMockFetch(async () => {
+      await Promise.resolve();
+      return new Response('Not Found', {
+        status: 404,
+        statusText: 'Not Found',
+      });
+    });
+
+    await expect(instantiateWasmModule('/missing.wasm.gz', {})).rejects.toThrow(
+      '404',
     );
   });
 });

@@ -43,10 +43,27 @@ export type {
 
 const require = createRequire(import.meta.url);
 
+export interface RpcSlotClient {
+  slot(): number;
+  epoch(): number;
+  callSync(
+    reqBuf: Uint8Array,
+    reqLen: number,
+    cancelFlag: Int32Array,
+    statusOut: Int32Array,
+  ): Buffer | null;
+  close(): void;
+}
+
 export interface NativeBinding {
   MemoryArena: new () => MemoryArena;
   readBytes(bytes: SharedBytes): Buffer;
   RpcChannel?: new () => RpcChannel;
+  RpcSlotClient?: new (
+    channelId: number,
+    slot: number,
+    workerEpoch: number,
+  ) => RpcSlotClient;
   rpcAcquireSlot?(
     this: void,
     channelId: number,
