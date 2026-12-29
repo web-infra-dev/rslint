@@ -90,8 +90,9 @@ func prepareNativeObservation(
 		work.diagnostics = plan.SyntacticDiagnostics(native.TypeCheck)
 	}
 	if !preserveSourceIdentity {
+		var detacher diagnosticSourceDetacher
 		for index := range work.diagnostics {
-			work.diagnostics[index].SourceFile = diagnosticTextSource(work.diagnostics[index].SourceFile)
+			work.diagnostics[index].SourceFile = detacher.detach(work.diagnostics[index].SourceFile)
 		}
 	}
 	return work, nil
@@ -149,11 +150,12 @@ func (c *diagnosticCollector) take() []rule.RuleDiagnostic {
 type shardDiagnosticBuffer struct {
 	collector *diagnosticCollector
 	batch     []rule.RuleDiagnostic
+	detacher  diagnosticSourceDetacher
 }
 
 func (b *shardDiagnosticBuffer) add(diagnostic rule.RuleDiagnostic) {
 	if b.collector.detachSource {
-		diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+		diagnostic.SourceFile = b.detacher.detach(diagnostic.SourceFile)
 	}
 	b.batch = append(b.batch, diagnostic)
 }
@@ -163,7 +165,7 @@ func (b *shardDiagnosticBuffer) report(diagnostic rule.RuleDiagnostic) {
 }
 
 func (b *shardDiagnosticBuffer) reportDetached(diagnostic rule.RuleDiagnostic) {
-	diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
+	diagnostic.SourceFile = b.detacher.detach(diagnostic.SourceFile)
 	b.batch = append(b.batch, diagnostic)
 }
 
@@ -179,6 +181,7 @@ func (b *shardDiagnosticBuffer) consumer(demand rule.EditDemand) rule.Diagnostic
 }
 
 func (b *shardDiagnosticBuffer) flush() {
+	b.detacher.reset()
 	if b.collector == nil || len(b.batch) == 0 {
 		return
 	}
@@ -195,29 +198,18 @@ func runNativeObservation(ctx context.Context, work *nativeObservationWork) (nat
 	}
 	syntacticDiagnostics := work.diagnostics
 	work.diagnostics = nil
-	var diagnostics []rule.RuleDiagnostic
-	var collector *diagnosticCollector
-	consumer := rule.DiagnosticConsumer{Demand: work.demand}
-	if work.execution.options.SingleThreaded {
-		if work.preserveSourceIdentity {
-			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-				diagnostics = append(diagnostics, diagnostic)
-			}
-		} else {
-			consumer.Report = func(diagnostic rule.RuleDiagnostic) {
-				diagnostic.SourceFile = diagnosticTextSource(diagnostic.SourceFile)
-				diagnostics = append(diagnostics, diagnostic)
-			}
-		}
-	} else {
-		collector = &diagnosticCollector{detachSource: !work.preserveSourceIdentity}
-		work.execution.options.diagnosticCollector = collector
-		consumer.Report = collector.reportSingle
+	// Route both single-threaded and parallel execution through
+	// diagnosticCollector so every shard's shardDiagnosticBuffer caches
+	// source detachment per file and clears its AST reference on flush()
+	// immediately when each Program finishes.
+	collector := &diagnosticCollector{detachSource: !work.preserveSourceIdentity}
+	work.execution.options.diagnosticCollector = collector
+	consumer := rule.DiagnosticConsumer{
+		Demand: work.demand,
+		Report: collector.reportSingle,
 	}
 	lintResult, typeDiagnostics := work.execution.run(consumer)
-	if collector != nil {
-		diagnostics = collector.take()
-	}
+	diagnostics := collector.take()
 
 	for _, group := range [][]rule.RuleDiagnostic{syntacticDiagnostics, diagnostics} {
 		for index := range group {

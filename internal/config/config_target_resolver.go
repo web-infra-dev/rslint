@@ -412,7 +412,23 @@ func (resolver *configTargetResolver) resolveTarget(
 	return resolver.resolveTargetWithGitEntryBlock(discovered, false)
 }
 
+type directoryMatchCache struct {
+	gitDir      string
+	gitPlan     *gitDirectoryPlan
+	hasDirBlock bool
+	dirBlockKey configTargetIdentity
+	dirBlocked  bool
+}
+
 func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered PathIdentity, gitEntryBlocked bool) configTargetDecision {
+	return resolver.resolveTargetWithCache(discovered, gitEntryBlocked, nil)
+}
+
+func (resolver *configTargetResolver) resolveTargetWithCache(
+	discovered PathIdentity,
+	gitEntryBlocked bool,
+	dirCache *directoryMatchCache,
+) configTargetDecision {
 	var matchBuf [4]configTargetMatch
 	target, matches := resolver.resolvePathSpacesWithCanonicalParentInto(
 		discovered.Path,
@@ -423,7 +439,7 @@ func (resolver *configTargetResolver) resolveTargetWithGitEntryBlock(discovered 
 	)
 
 	decision := configTargetDecision{selected: isDefaultLintFile(target.path)}
-	decision.globallyIgnored = resolver.globallyIgnores(target, matches, gitEntryBlocked)
+	decision.globallyIgnored = resolver.globallyIgnoresWithCache(target, matches, gitEntryBlocked, dirCache)
 	if decision.globallyIgnored {
 		return decision
 	}
@@ -604,11 +620,27 @@ func (resolver *configTargetResolver) globallyIgnores(
 	matches []configTargetMatch,
 	gitEntryBlocked bool,
 ) bool {
-	ignored := gitEntryBlocked || resolver.gitPolicy.ignored(target.gitPath)
+	return resolver.globallyIgnoresWithCache(target, matches, gitEntryBlocked, nil)
+}
+
+func (resolver *configTargetResolver) globallyIgnoresWithCache(
+	target configTargetIdentity,
+	matches []configTargetMatch,
+	gitEntryBlocked bool,
+	dirCache *directoryMatchCache,
+) bool {
+	var ignored bool
+	if gitEntryBlocked {
+		ignored = true
+	} else if dirCache != nil && dirCache.gitPlan != nil {
+		ignored = resolver.gitPolicy.ignoredWithDirectoryPlan(target.gitPath, dirCache.gitDir, dirCache.gitPlan)
+	} else {
+		ignored = resolver.gitPolicy.ignored(target.gitPath)
+	}
 	if len(resolver.globalEntryIndexes) == 0 {
 		return ignored
 	}
-	if resolver.hasAbsoluteDirectoryBlock(target, matches, true) {
+	if resolver.hasAbsoluteDirectoryBlockWithCache(target, matches, true, dirCache) {
 		return true
 	}
 	for _, entryIndex := range resolver.globalEntryIndexes {
@@ -653,6 +685,15 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlock(
 	matches []configTargetMatch,
 	fileTarget bool,
 ) bool {
+	return resolver.hasAbsoluteDirectoryBlockWithCache(target, matches, fileTarget, nil)
+}
+
+func (resolver *configTargetResolver) hasAbsoluteDirectoryBlockWithCache(
+	target configTargetIdentity,
+	matches []configTargetMatch,
+	fileTarget bool,
+	dirCache *directoryMatchCache,
+) bool {
 	if len(resolver.globalEntryIndexes) == 0 {
 		return false
 	}
@@ -662,15 +703,26 @@ func (resolver *configTargetResolver) hasAbsoluteDirectoryBlock(
 		if target.canonicalMatchPath != "" {
 			target.canonicalMatchPath = tspath.GetDirectoryPath(target.canonicalMatchPath)
 		}
-		if blocked, ok := resolver.directoryBlocks.load(target); ok {
-			return blocked
+		if dirCache != nil && dirCache.hasDirBlock && dirCache.dirBlockKey == target {
+			return dirCache.dirBlocked
 		}
-		// Copy matches only on the cold cache-miss path so the caller's
-		// stack-backed slice does not escape on every file lookup.
-		matchesCopy := append([]configTargetMatch(nil), matches...)
-		return resolver.directoryBlocks.getOrInit(target, func() bool {
-			return resolver.hasAbsoluteDirectoryBlockForDirectory(matchesCopy, true)
-		})
+		var blocked bool
+		if cached, ok := resolver.directoryBlocks.load(target); ok {
+			blocked = cached
+		} else {
+			// Copy matches only on the cold cache-miss path so the caller's
+			// stack-backed slice does not escape on every file lookup.
+			matchesCopy := append([]configTargetMatch(nil), matches...)
+			blocked = resolver.directoryBlocks.getOrInit(target, func() bool {
+				return resolver.hasAbsoluteDirectoryBlockForDirectory(matchesCopy, true)
+			})
+		}
+		if dirCache != nil {
+			dirCache.dirBlockKey = target
+			dirCache.dirBlocked = blocked
+			dirCache.hasDirBlock = true
+		}
+		return blocked
 	}
 	return resolver.hasAbsoluteDirectoryBlockForDirectory(matches, false)
 }

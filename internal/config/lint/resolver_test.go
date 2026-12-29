@@ -792,3 +792,46 @@ func TestResolveProjectTargetConfigsDynamicStealingDeterministicOrder(t *testing
 		}
 	}
 }
+
+func TestResolverWithFrozenSourceMappings(t *testing.T) {
+	entries := config.RslintConfig{{
+		Files: []string{"src/**/*.ts"},
+		Rules: config.Rules{"no-debugger": "error"},
+	}}
+	resolver := newBaseResolver(ResolverOptions{
+		ConfigsByOwner: map[string]config.RslintConfig{"/repo": entries},
+	})
+	file := target.File{
+		PathIdentity: config.PathIdentity{
+			Path:                "/repo/src/file.ts",
+			CanonicalPath:       "/physical/file.ts",
+			CanonicalParentPath: "/physical",
+		},
+		ConfigDirectory: "/repo",
+	}
+	frozen := map[string]target.File{
+		config.ExactPathID(file.Path):          file,
+		config.ExactPathID(file.CanonicalPath): file,
+	}
+
+	var bound *Resolver
+	allocs := testing.AllocsPerRun(50, func() {
+		bound = resolver.WithFrozenSourceMappings(frozen, nil)
+	})
+	if allocs > 1 {
+		t.Fatalf("WithFrozenSourceMappings allocated %v times, want <= 1 (no map clone)", allocs)
+	}
+	if _, ok := resolver.TargetForSourcePath("/physical/file.ts"); ok {
+		t.Fatal("WithFrozenSourceMappings mutated base resolver")
+	}
+	for _, queryPath := range []string{"/repo/src/file.ts", "/physical/file.ts"} {
+		gotTarget, ok := bound.TargetForSourcePath(queryPath)
+		if !ok || gotTarget != file {
+			t.Fatalf("TargetForSourcePath(%q) = (%+v, %v), want (%+v, true)", queryPath, gotTarget, ok, file)
+		}
+		owner, resolved, ok := bound.ResolveSourcePath(queryPath)
+		if !ok || owner != "/repo" || len(resolved.EnabledRules) != 1 || resolved.EnabledRules[0].Name != "no-debugger" {
+			t.Fatalf("ResolveSourcePath(%q) = (%q, %+v, %v)", queryPath, owner, resolved, ok)
+		}
+	}
+}

@@ -2526,6 +2526,100 @@ func TestDeduplicateTypeScriptDiagnosticsPrefersCallerTarget(t *testing.T) {
 	}
 }
 
+type countingRealpathFS struct {
+	vfs.FS
+	calls int
+}
+
+func (fs *countingRealpathFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	fs.calls++
+	return fs.FS.Realpath(path)
+}
+
+func TestDeduplicateTypeScriptDiagnosticsZeroTSFastPathAndCache(t *testing.T) {
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "z-real.ts")
+	aliasPath := filepath.Join(dir, "a-alias.ts")
+	if err := os.WriteFile(realPath, []byte("const x: number = 'a';\nconst y: number = 'b';\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realPath, aliasPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	t.Run("zero TS diagnostics fast path", func(t *testing.T) {
+		lintDiags := []rule.RuleDiagnostic{
+			{RuleName: "no-console", Origin: rule.DiagnosticOriginLint, FilePath: realPath},
+			{RuleName: "plugin-err", Origin: rule.DiagnosticOriginPluginFailure, FilePath: aliasPath},
+		}
+		if hasTypeScriptDiagnostics(lintDiags) {
+			t.Fatal("hasTypeScriptDiagnostics = true for lint-only diagnostics")
+		}
+		countingFS := &countingRealpathFS{FS: osvfs.FS()}
+		allocs := testing.AllocsPerRun(50, func() {
+			got := deduplicateTypeScriptDiagnostics(lintDiags, countingFS)
+			if len(got) != 2 || got[0].RuleName != "no-console" || got[1].RuleName != "plugin-err" {
+				t.Fatalf("unexpected lint-only result: %+v", got)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("zero-TS fast path allocated %v times, want 0", allocs)
+		}
+		if countingFS.calls != 0 {
+			t.Fatalf("zero-TS fast path called Realpath %d times, want 0", countingFS.calls)
+		}
+	})
+
+	t.Run("single TS diagnostic among lint diagnostics", func(t *testing.T) {
+		countingFS := &countingRealpathFS{FS: osvfs.FS()}
+		preferred := map[string]string{canonicalFilesystemPathID(realPath, osvfs.FS()): realPath}
+		diags := []rule.RuleDiagnostic{
+			{RuleName: "lint-before", Origin: rule.DiagnosticOriginLint, FilePath: aliasPath},
+			{RuleName: "TypeScript(TS2322)", Origin: rule.DiagnosticOriginTypeScript, FilePath: aliasPath, Range: core.NewTextRange(6, 7), Message: rule.RuleMessage{Description: "err"}},
+			{RuleName: "lint-after", Origin: rule.DiagnosticOriginLint, FilePath: realPath},
+		}
+		if !hasTypeScriptDiagnostics(diags) {
+			t.Fatal("hasTypeScriptDiagnostics = false when TS diagnostic is present")
+		}
+		got := deduplicateTypeScriptDiagnostics(diags, countingFS, preferred)
+		if len(got) != 3 || got[0].RuleName != "lint-before" || got[1].FilePath != realPath || got[2].RuleName != "lint-after" {
+			t.Fatalf("single-TS result = %+v", got)
+		}
+		if countingFS.calls != 1 {
+			t.Fatalf("single-TS path called Realpath %d times, want 1", countingFS.calls)
+		}
+	})
+
+	t.Run("multiple TS diagnostics cache Realpath per unique path and preserve lint order", func(t *testing.T) {
+		countingFS := &countingRealpathFS{FS: osvfs.FS()}
+		preferred := map[string]string{canonicalFilesystemPathID(realPath, osvfs.FS()): realPath}
+		diags := []rule.RuleDiagnostic{
+			{RuleName: "lint-0", Origin: rule.DiagnosticOriginLint, FilePath: realPath},
+			{RuleName: "TypeScript(TS2322)", Origin: rule.DiagnosticOriginTypeScript, FilePath: aliasPath, Range: core.NewTextRange(6, 7), Message: rule.RuleMessage{Description: "err1"}},
+			{RuleName: "TypeScript(TS2322)", Origin: rule.DiagnosticOriginTypeScript, FilePath: realPath, Range: core.NewTextRange(6, 7), Message: rule.RuleMessage{Description: "err1"}},
+			{RuleName: "lint-1", Origin: rule.DiagnosticOriginLint, FilePath: aliasPath},
+			{RuleName: "TypeScript(TS2322)", Origin: rule.DiagnosticOriginTypeScript, FilePath: aliasPath, Range: core.NewTextRange(29, 30), Message: rule.RuleMessage{Description: "err2"}},
+			{RuleName: "TypeScript(TS2322)", Origin: rule.DiagnosticOriginTypeScript, FilePath: realPath, Range: core.NewTextRange(29, 30), Message: rule.RuleMessage{Description: "err2"}},
+			{RuleName: "lint-2", Origin: rule.DiagnosticOriginLint, FilePath: realPath},
+		}
+		got := deduplicateTypeScriptDiagnostics(diags, countingFS, preferred)
+		if len(got) != 5 {
+			t.Fatalf("expected 5 diagnostics (3 lint + 2 unique TS), got %d: %+v", len(got), got)
+		}
+		if got[0].RuleName != "lint-0" ||
+			got[1].Origin != rule.DiagnosticOriginTypeScript || got[1].FilePath != realPath || got[1].Message.Description != "err1" ||
+			got[2].RuleName != "lint-1" ||
+			got[3].Origin != rule.DiagnosticOriginTypeScript || got[3].FilePath != realPath || got[3].Message.Description != "err2" ||
+			got[4].RuleName != "lint-2" {
+			t.Fatalf("unexpected deduped order/targets: %+v", got)
+		}
+		// 4 TS diagnostics across 2 unique paths -> at most 2 Realpath lookups.
+		if countingFS.calls != 2 {
+			t.Fatalf("Realpath calls = %d, want 2 (cached per unique FilePath)", countingFS.calls)
+		}
+	})
+}
+
 func TestCLIFinalChangeCommitterValidatesCompleteDeltaBeforeWriting(t *testing.T) {
 	directoryPath := t.TempDir()
 	filePath := filepath.Join(directoryPath, "untouched.ts")

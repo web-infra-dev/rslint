@@ -52,6 +52,7 @@ type lintReportInput struct {
 	MaxWarnings        int
 	Failed             bool
 	IncludeSource      bool
+	Quiet              bool
 	ConsumeDiagnostics bool
 }
 
@@ -74,7 +75,11 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	counts := output.Counts{}
 	for index := range input.Diagnostics {
 		diagnostic := &input.Diagnostics[index]
-		projected, err := projectLintReportDiagnostic(diagnostic, sourceCursorUsed, &posCursor)
+		diagSourceCursor := sourceCursorUsed
+		if input.Quiet && diagnostic.Severity != rule.SeverityError {
+			diagSourceCursor = nil
+		}
+		projected, err := projectLintReportDiagnostic(diagnostic, diagSourceCursor, &posCursor)
 		if err != nil {
 			return output.Report{}, err
 		}

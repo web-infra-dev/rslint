@@ -41,6 +41,27 @@ type walkedTarget struct {
 	file  File
 }
 
+const targetMatchSlabSize = 64
+
+type targetMatchSlab struct {
+	chunk []rslintconfig.TargetMatch
+}
+
+func (s *targetMatchSlab) alloc(match rslintconfig.TargetMatch) *rslintconfig.TargetMatch {
+	if s == nil {
+		ptr := new(rslintconfig.TargetMatch)
+		*ptr = match
+		return ptr
+	}
+	if len(s.chunk) == 0 {
+		s.chunk = make([]rslintconfig.TargetMatch, targetMatchSlabSize)
+	}
+	ptr := &s.chunk[0]
+	*ptr = match
+	s.chunk = s.chunk[1:]
+	return ptr
+}
+
 func exactPathComparisonKey(filePath string) string {
 	return hostfs.PathKey(tspath.NormalizePath(filePath), "", tspath.CaseSensitive).AsString()
 }
@@ -242,7 +263,7 @@ func (r *lintWalkRoot) allProjectedDirectoriesMatch(
 	return true
 }
 
-func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lintWalkJob {
+func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget, matchSlab *targetMatchSlab) []lintWalkJob {
 	dirFullPath := tspath.NormalizePath(tspath.CombinePaths(r.normalizedScanRoot, walkPath))
 	physicalDirectory := r.physicalWalkPath(walkPath, dirFullPath)
 
@@ -335,6 +356,25 @@ func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lin
 		canonicalParentPath = tspath.RemoveTrailingDirectorySeparator(canonicalParentPath)
 	}
 
+	// Hoist per-directory Git directory-plan and global-ignore directory-block
+	// lookups across every file in this directory.
+	dirMatcher := r.targetMatcher.ForDirectory(canonicalParentPath, gitEntryBlocked)
+
+	// Hoist owner resolution once per directory projection; leaf symlinks whose
+	// canonical directory diverges from canonicalParentPath fall back per file.
+	var singleDirOwner string
+	var multiDirOwners []string
+	if r.ownerIndex != nil && len(nonExcludedDirProjections) > 0 && canonicalParentPath != "" {
+		if len(nonExcludedDirProjections) == 1 {
+			singleDirOwner, _ = r.ownerIndex.ResolveDirectory(nonExcludedDirProjections[0], canonicalParentPath)
+		} else {
+			multiDirOwners = make([]string, len(nonExcludedDirProjections))
+			for i, projection := range nonExcludedDirProjections {
+				multiDirOwners[i], _ = r.ownerIndex.ResolveDirectory(projection, canonicalParentPath)
+			}
+		}
+	}
+
 	for _, name := range accessible.Files {
 		if !rslintconfig.IsSupportedLintFile(name) {
 			continue
@@ -354,7 +394,10 @@ func (r *lintWalkRoot) walkDirectory(walkPath string, out *[]walkedTarget) []lin
 			nonExcludedDirProjections,
 			len(dirProjections) == 0,
 			needsRealpath,
-			gitEntryBlocked,
+			&dirMatcher,
+			singleDirOwner,
+			multiDirOwners,
+			matchSlab,
 			out,
 		)
 	}
@@ -370,7 +413,10 @@ func (r *lintWalkRoot) processFile(
 	nonExcludedDirProjections []string,
 	noDirProjections bool,
 	needsRealpath bool,
-	gitEntryBlocked bool,
+	dirMatcher *rslintconfig.DirectoryTargetMatcher,
+	singleDirOwner string,
+	multiDirOwners []string,
+	matchSlab *targetMatchSlab,
 	out *[]walkedTarget,
 ) {
 	var fallbackBuf [1]string
@@ -398,8 +444,13 @@ func (r *lintWalkRoot) processFile(
 		}
 	}
 	canonicalPath = tspath.NormalizePath(canonicalPath)
+	isDivergentLeafSymlink := needsRealpath && canonicalParentPath != "" &&
+		tspath.GetDirectoryPath(canonicalPath) != canonicalParentPath
 
-	emitProjection := func(projection string) {
+	emitProjection := func(projection string, hoistedOwner string, useHoistedOwner bool) {
+		if r.ownerIndex != nil && len(r.assignedExplicitOwners) == 0 && useHoistedOwner && hoistedOwner != r.configDir {
+			return
+		}
 		target := File{
 			PathIdentity: rslintconfig.PathIdentity{
 				Path:                projection,
@@ -408,40 +459,52 @@ func (r *lintWalkRoot) processFile(
 			},
 			ConfigDirectory: r.configDir,
 		}
-		match := r.targetMatcher.MatchFileWithGitEntryBlock(target.Identity(), gitEntryBlocked)
+		match := dirMatcher.MatchFile(target.Identity())
 		if !match.Selected() || match.GloballyIgnored() {
 			return
 		}
 		if r.ownerIndex != nil {
-			targetID := hostfs.PathKey(target.Path, "", tspath.CaseSensitive)
-			if assignedOwner, assigned := r.assignedExplicitOwners[targetID]; assigned {
-				if assignedOwner != r.configDir {
-					return
+			resolvedByExplicit := false
+			if len(r.assignedExplicitOwners) > 0 {
+				targetID := hostfs.PathKey(target.Path, "", tspath.CaseSensitive)
+				if assignedOwner, assigned := r.assignedExplicitOwners[targetID]; assigned {
+					if assignedOwner != r.configDir {
+						return
+					}
+					resolvedByExplicit = true
 				}
-			} else {
-				ownerDir, _ := r.ownerIndex.Resolve(target.Identity())
+			}
+			if !resolvedByExplicit {
+				ownerDir := hoistedOwner
+				if !useHoistedOwner {
+					ownerDir, _ = r.ownerIndex.Resolve(target.Identity())
+				}
 				if ownerDir != r.configDir {
 					return
 				}
 			}
 		}
-		target.match = new(rslintconfig.TargetMatch)
-		*target.match = match
+		target.match = matchSlab.alloc(match)
 		*out = append(*out, walkedTarget{order: r.order, file: target})
 	}
 
 	if noDirProjections {
-		emitProjection(fileProjections[0])
+		emitProjection(fileProjections[0], "", false)
 		return
 	}
 	hasBackslash := strings.IndexByte(name, '\\') >= 0
-	for _, dirProj := range nonExcludedDirProjections {
+	canUseHoistedOwner := !hasBackslash && canonicalParentPath != "" && !isDivergentLeafSymlink
+	for i, dirProj := range nonExcludedDirProjections {
 		projection := tspath.NormalizePath(tspath.CombinePaths(dirProj, name))
 		if hasBackslash && (!isDirectNormalizedChild(dirProj, projection, r.useCaseSensitive) ||
 			rslintconfig.IsDefaultExcludedPath(projection, r.scanRoot, r.useCaseSensitive)) {
 			continue
 		}
-		emitProjection(projection)
+		hoistedOwner := singleDirOwner
+		if len(multiDirOwners) > 0 {
+			hoistedOwner = multiDirOwners[i]
+		}
+		emitProjection(projection, hoistedOwner, canUseHoistedOwner)
 	}
 }
 
@@ -452,6 +515,7 @@ func executeLintWalkJobs(jobs []lintWalkJob, singleThreaded bool) [][]walkedTarg
 	workers := targetWalkWorkers(singleThreaded)
 	pool := newWorkerWalkPool[lintWalkJob](workers)
 	workerTargets := make([][]walkedTarget, workers)
+	workerSlabs := make([]targetMatchSlab, workers)
 
 	// Submit in reverse so LIFO pops root 0 first when workers == 1.
 	initial := make([]lintWalkJob, len(jobs))
@@ -460,7 +524,7 @@ func executeLintWalkJobs(jobs []lintWalkJob, singleThreaded bool) [][]walkedTarg
 	}
 	pool.submitMany(initial)
 	pool.run(func(workerID int, job lintWalkJob) []lintWalkJob {
-		return job.root.walkDirectory(job.walkPath, &workerTargets[workerID])
+		return job.root.walkDirectory(job.walkPath, &workerTargets[workerID], &workerSlabs[workerID])
 	})
 	return workerTargets
 }

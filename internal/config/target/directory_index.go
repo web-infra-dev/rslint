@@ -175,6 +175,63 @@ func (index *configDirectoryIndex) nearestConfigForIdentity(
 	)
 }
 
+// nearestConfigForDirectory resolves the nearest owner for non-symlink files
+// directly inside (lexicalDirectory, canonicalParent). It matches
+// nearestConfigForIdentity for every file whose canonical directory equals
+// canonicalParent.
+func (index *configDirectoryIndex) nearestConfigForDirectory(
+	lexicalDirectory string,
+	canonicalParent string,
+) (string, bool) {
+	if index == nil {
+		return "", false
+	}
+	lexicalDirectory = tspath.NormalizePath(lexicalDirectory)
+	if len(lexicalDirectory) > tspath.GetRootLength(lexicalDirectory) {
+		lexicalDirectory = tspath.RemoveTrailingDirectorySeparator(lexicalDirectory)
+	}
+	canonicalParent = tspath.NormalizePath(canonicalParent)
+	if len(canonicalParent) > tspath.GetRootLength(canonicalParent) {
+		canonicalParent = tspath.RemoveTrailingDirectorySeparator(canonicalParent)
+	}
+	origCanonicalParent := canonicalParent
+	for current := lexicalDirectory; current != ""; {
+		if configKey, ok := index.configKeyByPath[rslintconfig.ExactPathID(current)]; ok {
+			return configKey, true
+		}
+		if canonicalParent != "" {
+			candidates := index.caseFoldedConfigKeys[hostfs.PathKey(current, "", tspath.CaseInsensitive)]
+			for _, configKey := range candidates {
+				if rslintconfig.ExactPathID(canonicalParent) ==
+					rslintconfig.ExactPathID(index.canonicalByKey[configKey]) {
+					return configKey, true
+				}
+			}
+		}
+
+		nextLexical := tspath.GetDirectoryPath(current)
+		if nextLexical == current {
+			break
+		}
+		current = nextLexical
+		if canonicalParent != "" {
+			nextCanonical := tspath.GetDirectoryPath(canonicalParent)
+			if nextCanonical == canonicalParent {
+				canonicalParent = ""
+			} else {
+				canonicalParent = nextCanonical
+			}
+		}
+	}
+	if origCanonicalParent == "" {
+		return "", false
+	}
+	return index.nearestConfigInPathSpace(
+		origCanonicalParent,
+		index.canonicalConfigKeyByPath,
+	)
+}
+
 func (index *configDirectoryIndex) configKeyForLexicalDirectory(
 	directory string,
 	fsys vfs.FS,

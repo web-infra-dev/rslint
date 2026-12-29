@@ -138,6 +138,93 @@ func TestAssembleLintReportProjectsCountsAndOutcomeOnce(t *testing.T) {
 	}
 }
 
+func TestAssembleLintReportQuietSkipsWarningSourceProjection(t *testing.T) {
+	sfWarn := &benchTextSourceFile{text: "const warnOnly = 1;\n"}
+	sfErr := &benchTextSourceFile{text: "const errOnly = 2;\n"}
+
+	diagnostics := []rule.RuleDiagnostic{
+		{
+			RuleName:   "warn-rule",
+			SourceFile: sfWarn,
+			FilePath:   "/repo/warn.ts",
+			Range:      core.NewTextRange(6, 14),
+			Message:    rule.RuleMessage{Id: "w", Description: "warning message"},
+			Severity:   rule.SeverityWarning,
+			Origin:     rule.DiagnosticOriginLint,
+		},
+		{
+			RuleName:   "err-rule",
+			SourceFile: sfErr,
+			FilePath:   "/repo/err.ts",
+			Range:      core.NewTextRange(6, 13),
+			Message:    rule.RuleMessage{Id: "e", Description: "error message"},
+			Severity:   rule.SeverityError,
+			Origin:     rule.DiagnosticOriginLint,
+		},
+	}
+
+	report, err := assembleLintReport(lintReportInput{
+		Mode:          output.ModeLint,
+		Diagnostics:   diagnostics,
+		Summary:       &output.Summary{Files: 2, Rules: 2, Threads: 1},
+		MaxWarnings:   0,
+		IncludeSource: true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := report.Counts(), (output.Counts{Errors: 1, LintErrors: 1, Warnings: 1}); got != want {
+		t.Fatalf("counts = %+v, want %+v", got, want)
+	}
+
+	var rendered bytes.Buffer
+	if err := output.Render(&rendered, report, output.Options{
+		Format:           output.FormatDefault,
+		CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+		CaseSensitivity:  tspath.CaseSensitive,
+		Quiet:            true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := rendered.String()
+	if !strings.Contains(out, "error message") || !strings.Contains(out, "const errOnly = 2;") {
+		t.Fatalf("quiet default report missing error code frame:\n%s", out)
+	}
+	if strings.Contains(out, "warning message") || strings.Contains(out, "const warnOnly = 1;") {
+		t.Fatalf("quiet default report rendered warning:\n%s", out)
+	}
+
+	// Verify warning-only quiet report preserves --max-warnings failure outcome
+	// while still avoiding DiagnosticSource retention for the skipped warning.
+	warnOnlyReport, err := assembleLintReport(lintReportInput{
+		Mode:          output.ModeLint,
+		Diagnostics:   diagnostics[:1],
+		Summary:       &output.Summary{Files: 1, Rules: 1, Threads: 1},
+		MaxWarnings:   0,
+		IncludeSource: true,
+		Quiet:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := warnOnlyReport.Outcome(); got.Kind != output.OutcomeWarningLimitExceeded {
+		t.Fatalf("quiet warning-only outcome = %+v, want OutcomeWarningLimitExceeded", got)
+	}
+	rendered.Reset()
+	if err := output.Render(&rendered, warnOnlyReport, output.Options{
+		Format:           output.FormatDefault,
+		CurrentDirectory: tspath.RootedDirectoryPathFromAbsolute("/repo"),
+		CaseSensitivity:  tspath.CaseSensitive,
+		Quiet:            true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rendered.String(), "1 warning exceeded the configured limit of 0") {
+		t.Fatalf("quiet warning-limit summary missing:\n%s", rendered.String())
+	}
+}
+
 func TestAssembleLintReportRejectsIncompleteDomainDiagnostic(t *testing.T) {
 	_, err := assembleLintReport(lintReportInput{
 		Mode: output.ModeLint,

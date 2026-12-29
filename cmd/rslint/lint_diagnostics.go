@@ -20,6 +20,15 @@ type typeScriptDiagnosticDedupeKey struct {
 	message  string
 }
 
+func hasTypeScriptDiagnostics(diags []rule.RuleDiagnostic) bool {
+	for i := range diags {
+		if diags[i].Origin == rule.DiagnosticOriginTypeScript {
+			return true
+		}
+	}
+	return false
+}
+
 // deduplicateTypeScriptDiagnostics joins the lint-target syntax path and the
 // program-wide type-check path. A file governed by a config without a tsconfig
 // can be parsed into a source-only rslint Program while also belonging to another
@@ -33,59 +42,89 @@ func deduplicateTypeScriptDiagnostics(
 	if len(diags) == 0 {
 		return diags
 	}
+	firstTS := -1
+	tsCount := 0
+	for i := range diags {
+		if diags[i].Origin == rule.DiagnosticOriginTypeScript {
+			if firstTS < 0 {
+				firstTS = i
+			}
+			tsCount++
+		}
+	}
+	if tsCount == 0 {
+		return diags
+	}
 	var callerTargetByCanonicalPath map[string]string
 	if len(preferredCallerTargets) > 0 {
 		callerTargetByCanonicalPath = preferredCallerTargets[0]
 	}
-	if len(diags) == 1 {
-		if diags[0].Origin == rule.DiagnosticOriginTypeScript {
-			canonicalID := canonicalFilesystemPathID(diags[0].FilePath, fsys)
-			if callerTarget := callerTargetByCanonicalPath[canonicalID]; callerTarget != "" {
-				diags[0].FilePath = callerTarget
-			}
+	if tsCount == 1 {
+		canonicalID := canonicalFilesystemPathID(diags[firstTS].FilePath, fsys)
+		if callerTarget := callerTargetByCanonicalPath[canonicalID]; callerTarget != "" {
+			diags[firstTS].FilePath = callerTarget
 		}
 		return diags
 	}
-	bestIndex := make(map[typeScriptDiagnosticDedupeKey]int)
-	keys := make([]typeScriptDiagnosticDedupeKey, len(diags))
-	for i, diagnostic := range diags {
+	canonicalPathCache := make(map[string]string)
+	canonicalIDFor := func(filePath string) string {
+		if id, ok := canonicalPathCache[filePath]; ok {
+			return id
+		}
+		id := canonicalFilesystemPathID(filePath, fsys)
+		canonicalPathCache[filePath] = id
+		return id
+	}
+	bestIndex := make(map[typeScriptDiagnosticDedupeKey]int, tsCount)
+	tsKeys := make([]typeScriptDiagnosticDedupeKey, 0, tsCount)
+	for i := firstTS; i < len(diags); i++ {
+		diagnostic := &diags[i]
 		if diagnostic.Origin != rule.DiagnosticOriginTypeScript {
 			continue
 		}
 		key := typeScriptDiagnosticDedupeKey{
-			path:     canonicalFilesystemPathID(diagnostic.FilePath, fsys),
+			path:     canonicalIDFor(diagnostic.FilePath),
 			ruleName: diagnostic.RuleName,
 			pos:      diagnostic.Range.Pos(),
 			end:      diagnostic.Range.End(),
 			message:  diagnostic.Message.Description,
 		}
-		keys[i] = key
+		tsKeys = append(tsKeys, key)
 		current, exists := bestIndex[key]
-		if !exists || preferTypeScriptDiagnostic(diagnostic, diags[current], callerTargetByCanonicalPath[key.path], fsys) {
+		if !exists || preferTypeScriptDiagnostic(diagnostic, &diags[current], callerTargetByCanonicalPath[key.path]) {
 			bestIndex[key] = i
 		}
 	}
 
-	result := diags[:0]
-	for i, diagnostic := range diags {
+	writeIdx := firstTS
+	tsIdx := 0
+	for i := firstTS; i < len(diags); i++ {
+		diagnostic := &diags[i]
 		if diagnostic.Origin != rule.DiagnosticOriginTypeScript {
-			result = append(result, diagnostic)
+			if writeIdx != i {
+				diags[writeIdx] = *diagnostic
+			}
+			writeIdx++
 			continue
 		}
-		key := keys[i]
+		key := tsKeys[tsIdx]
+		tsIdx++
 		if bestIndex[key] != i {
 			continue
 		}
 		if callerTarget := callerTargetByCanonicalPath[key.path]; callerTarget != "" {
 			diagnostic.FilePath = callerTarget
 		}
-		result = append(result, diagnostic)
+		if writeIdx != i {
+			diags[writeIdx] = *diagnostic
+		}
+		writeIdx++
 	}
-	clear(diags[len(result):])
-	return result
+	clear(diags[writeIdx:])
+	return diags[:writeIdx]
 }
 
-func preferTypeScriptDiagnostic(candidate rule.RuleDiagnostic, current rule.RuleDiagnostic, callerTarget string, fsys vfs.FS) bool {
+func preferTypeScriptDiagnostic(candidate *rule.RuleDiagnostic, current *rule.RuleDiagnostic, callerTarget string) bool {
 	if callerTarget != "" {
 		candidateIsCaller := rslintconfig.ExactPathID(candidate.FilePath) == rslintconfig.ExactPathID(callerTarget)
 		currentIsCaller := rslintconfig.ExactPathID(current.FilePath) == rslintconfig.ExactPathID(callerTarget)

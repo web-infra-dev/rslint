@@ -39,11 +39,45 @@ func newTextSourceFileFromSource(file *ast.SourceFile) *textSourceFile {
 var diagnosticTextKey = ast.NewSourceFileDataKey[*textSourceFile]()
 
 func diagnosticTextSource(source ast.SourceFileLike) ast.SourceFileLike {
+	if _, ok := source.(*textSourceFile); ok {
+		return source
+	}
 	file, ok := source.(*ast.SourceFile)
 	if !ok || file == nil {
 		return source
 	}
 	return file.GetOrComputeData(diagnosticTextKey, newTextSourceFileFromSource)
+}
+
+// diagnosticSourceDetacher caches the last converted (*ast.SourceFile ->
+// *textSourceFile) mapping across consecutive diagnostics from the same file,
+// avoiding per-diagnostic mutex acquisitions in SourceFile.GetOrComputeData.
+// Not safe for concurrent use; callers own one instance per serial shard/loop.
+type diagnosticSourceDetacher struct {
+	lastSource *ast.SourceFile
+	lastText   ast.SourceFileLike
+}
+
+func (d *diagnosticSourceDetacher) detach(source ast.SourceFileLike) ast.SourceFileLike {
+	if _, ok := source.(*textSourceFile); ok {
+		return source
+	}
+	file, ok := source.(*ast.SourceFile)
+	if !ok || file == nil {
+		return source
+	}
+	if file == d.lastSource {
+		return d.lastText
+	}
+	text := file.GetOrComputeData(diagnosticTextKey, newTextSourceFileFromSource)
+	d.lastSource = file
+	d.lastText = text
+	return text
+}
+
+func (d *diagnosticSourceDetacher) reset() {
+	d.lastSource = nil
+	d.lastText = nil
 }
 
 func (f *textSourceFile) Text() string { return f.text }

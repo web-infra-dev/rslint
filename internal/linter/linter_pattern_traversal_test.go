@@ -924,3 +924,245 @@ for ({ ...forInRest } in { ...forInTarget }) {}
 		t.Errorf("not-allow-pattern SpreadAssignment exit = %#v, want %#v", spreadAssignExit, wantAssign)
 	}
 }
+
+func TestSimpleVisitorASTWalkerJSTSAndExitParity(t *testing.T) {
+	t.Run("TS enter-only and exit", func(t *testing.T) {
+		source := `/** @type {number} */ const v = (x as number);`
+		var enterOnly []string
+		var eofExited bool
+		runPatternTraversalTestForFile(t, "input.ts", "{}", source, rule.RuleListeners{
+			ast.KindParenthesizedExpression: func(*ast.Node) { enterOnly = append(enterOnly, "paren") },
+			ast.KindAsExpression:            func(*ast.Node) { enterOnly = append(enterOnly, "as") },
+			ast.KindIdentifier:              func(n *ast.Node) { enterOnly = append(enterOnly, "id:"+n.AsIdentifier().Text) },
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				eofExited = true
+			},
+		})
+		wantEnter := []string{"id:v", "paren", "as", "id:x"}
+		if !reflect.DeepEqual(enterOnly, wantEnter) {
+			t.Fatalf("TS enter-only events = %#v, want %#v", enterOnly, wantEnter)
+		}
+		if !eofExited {
+			t.Fatal("TS enter-only did not dispatch EndOfFile exit listener")
+		}
+
+		var withExit []string
+		runPatternTraversalTestForFile(t, "input.ts", "{}", source, rule.RuleListeners{
+			ast.KindParenthesizedExpression:                     func(*ast.Node) { withExit = append(withExit, "paren:enter") },
+			rule.ListenerOnExit(ast.KindParenthesizedExpression): func(*ast.Node) { withExit = append(withExit, "paren:exit") },
+			ast.KindAsExpression:                                func(*ast.Node) { withExit = append(withExit, "as:enter") },
+			rule.ListenerOnExit(ast.KindAsExpression):            func(*ast.Node) { withExit = append(withExit, "as:exit") },
+			ast.KindIdentifier:                                  func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":enter") },
+			rule.ListenerOnExit(ast.KindIdentifier):              func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":exit") },
+		})
+		wantExit := []string{
+			"id:v:enter", "id:v:exit",
+			"paren:enter", "as:enter", "id:x:enter", "id:x:exit", "as:exit", "paren:exit",
+		}
+		if !reflect.DeepEqual(withExit, wantExit) {
+			t.Fatalf("TS with-exit events = %#v, want %#v", withExit, wantExit)
+		}
+	})
+
+	t.Run("JS enter-only and exit unwraps JSDoc type casts", func(t *testing.T) {
+		source := `const v = /** @type {number} */ (x);`
+		var enterOnly []string
+		runPatternTraversalTestForFile(t, "input.js", `{"allowJs":true,"checkJs":true}`, source, rule.RuleListeners{
+			ast.KindParenthesizedExpression: func(*ast.Node) { enterOnly = append(enterOnly, "paren") },
+			ast.KindIdentifier:              func(n *ast.Node) { enterOnly = append(enterOnly, "id:"+n.AsIdentifier().Text) },
+		})
+		wantEnter := []string{"id:v", "id:x"}
+		if !reflect.DeepEqual(enterOnly, wantEnter) {
+			t.Fatalf("JS enter-only events = %#v, want %#v", enterOnly, wantEnter)
+		}
+
+		var withExit []string
+		runPatternTraversalTestForFile(t, "input.js", `{"allowJs":true,"checkJs":true}`, source, rule.RuleListeners{
+			ast.KindParenthesizedExpression:                     func(*ast.Node) { withExit = append(withExit, "paren:enter") },
+			rule.ListenerOnExit(ast.KindParenthesizedExpression): func(*ast.Node) { withExit = append(withExit, "paren:exit") },
+			ast.KindIdentifier:                                  func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":enter") },
+			rule.ListenerOnExit(ast.KindIdentifier):              func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":exit") },
+		})
+		wantExit := []string{"id:v:enter", "id:v:exit", "id:x:enter", "id:x:exit"}
+		if !reflect.DeepEqual(withExit, wantExit) {
+			t.Fatalf("JS with-exit events = %#v, want %#v", withExit, wantExit)
+		}
+	})
+}
+
+func TestMergeObservationUnitsPreallocationAndSinglePartTransfer(t *testing.T) {
+	t.Run("single non-empty part among multiple parts transfers without copying", func(t *testing.T) {
+		diags := []rule.RuleDiagnostic{
+			{RuleName: "r1", FilePath: "/repo/a.ts"},
+			{RuleName: "r2", FilePath: "/repo/b.ts"},
+		}
+		parts := []observationUnitExecution{
+			{native: nativeObservationUnit{lint: &LintResult{LintedFileCount: 1}}},
+			{native: nativeObservationUnit{diagnostics: diags, lint: &LintResult{LintedFileCount: 2}}},
+			{native: nativeObservationUnit{lint: &LintResult{LintedFileCount: 3}}},
+		}
+		merged, err := mergeObservationUnits(parts, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(merged.observation.Native.Diagnostics) != 2 {
+			t.Fatalf("diagnostics len = %d, want 2", len(merged.observation.Native.Diagnostics))
+		}
+		if &merged.observation.Native.Diagnostics[0] != &diags[0] {
+			t.Fatal("single non-empty diagnostics slice was unnecessarily copied")
+		}
+		if merged.observation.Native.Lint.LintedFileCount != 6 {
+			t.Fatalf("LintedFileCount = %d, want 6", merged.observation.Native.Lint.LintedFileCount)
+		}
+	})
+
+	t.Run("multiple non-empty parts preserve syntax-before-native order", func(t *testing.T) {
+		parts := []observationUnitExecution{
+			{
+				native: nativeObservationUnit{
+					syntacticDiagnostics: []rule.RuleDiagnostic{{RuleName: "syn-1"}},
+					diagnostics:          []rule.RuleDiagnostic{{RuleName: "nat-1"}},
+					files:                []LintedFile{{Path: "/repo/a.ts"}},
+					lint:                 &LintResult{LintedFileCount: 1, ExecutedRules: map[string]struct{}{"r1": {}}},
+				},
+			},
+			{
+				native: nativeObservationUnit{
+					syntacticDiagnostics: []rule.RuleDiagnostic{{RuleName: "syn-2"}},
+					diagnostics:          []rule.RuleDiagnostic{{RuleName: "nat-2"}, {RuleName: "nat-3"}},
+					files:                []LintedFile{{Path: "/repo/b.ts"}},
+					lint:                 &LintResult{LintedFileCount: 1, ExecutedRules: map[string]struct{}{"r2": {}}},
+				},
+			},
+		}
+		merged, err := mergeObservationUnits(parts, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotNames []string
+		for _, d := range merged.observation.Native.Diagnostics {
+			gotNames = append(gotNames, d.RuleName)
+		}
+		wantNames := []string{"syn-1", "syn-2", "nat-1", "nat-2", "nat-3"}
+		if !reflect.DeepEqual(gotNames, wantNames) {
+			t.Fatalf("merged diagnostics = %v, want %v", gotNames, wantNames)
+		}
+		if len(merged.observation.Native.Files) != 2 {
+			t.Fatalf("merged files = %d, want 2", len(merged.observation.Native.Files))
+		}
+	})
+}
+
+func TestCompleteAndTakeCompleteDiagnostics(t *testing.T) {
+	t.Run("progressive returns false without mutating", func(t *testing.T) {
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: []rule.RuleDiagnostic{{RuleName: "n1"}}},
+			pluginKind: pluginObservationProgressive,
+		}
+		if got, ok := obs.CompleteDiagnostics(); ok || got != nil {
+			t.Fatalf("CompleteDiagnostics = (%v, %v), want (nil, false)", got, ok)
+		}
+		if got, ok := obs.TakeCompleteDiagnostics(); ok || got != nil {
+			t.Fatalf("TakeCompleteDiagnostics = (%v, %v), want (nil, false)", got, ok)
+		}
+		if len(obs.Native.Diagnostics) != 1 {
+			t.Fatal("TakeCompleteDiagnostics mutated progressive observation")
+		}
+	})
+
+	t.Run("empty returns nil slice", func(t *testing.T) {
+		obs := ObservationResult{pluginKind: pluginObservationJoined}
+		if got, ok := obs.CompleteDiagnostics(); !ok || got != nil {
+			t.Fatalf("CompleteDiagnostics = (%v, %v), want (nil, true)", got, ok)
+		}
+		if got, ok := obs.TakeCompleteDiagnostics(); !ok || got != nil {
+			t.Fatalf("TakeCompleteDiagnostics = (%v, %v), want (nil, true)", got, ok)
+		}
+	})
+
+	t.Run("native-only transfers without cloning", func(t *testing.T) {
+		native := []rule.RuleDiagnostic{{RuleName: "n1"}, {RuleName: "n2"}}
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: native},
+			pluginKind: pluginObservationNone,
+		}
+		cloned, ok := obs.CompleteDiagnostics()
+		if !ok || len(cloned) != 2 || &cloned[0] == &native[0] {
+			t.Fatal("CompleteDiagnostics must return a fresh slice")
+		}
+		taken, ok := obs.TakeCompleteDiagnostics()
+		if !ok || len(taken) != 2 || &taken[0] != &native[0] {
+			t.Fatal("TakeCompleteDiagnostics did not transfer native slice ownership")
+		}
+		if obs.Native.Diagnostics != nil {
+			t.Fatal("TakeCompleteDiagnostics did not clear Native.Diagnostics")
+		}
+	})
+
+	t.Run("native and plugin combined in order", func(t *testing.T) {
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: []rule.RuleDiagnostic{{RuleName: "n1"}}},
+			pluginKind: pluginObservationJoined,
+			pluginOutcome: EslintPluginDispatchOutcome{
+				Diagnostics: []rule.RuleDiagnostic{{RuleName: "p1"}, {RuleName: "p2"}},
+			},
+		}
+		cloned, ok := obs.CompleteDiagnostics()
+		if !ok || len(cloned) != 3 || cloned[0].RuleName != "n1" || cloned[1].RuleName != "p1" || cloned[2].RuleName != "p2" {
+			t.Fatalf("CompleteDiagnostics = %+v, %v", cloned, ok)
+		}
+		taken, ok := obs.TakeCompleteDiagnostics()
+		if !ok || len(taken) != 3 || taken[0].RuleName != "n1" || taken[1].RuleName != "p1" || taken[2].RuleName != "p2" {
+			t.Fatalf("TakeCompleteDiagnostics = %+v, %v", taken, ok)
+		}
+		if obs.Native.Diagnostics != nil || obs.pluginOutcome.Diagnostics != nil {
+			t.Fatal("TakeCompleteDiagnostics did not clear observation diagnostic slices")
+		}
+	})
+}
+
+func TestShardDiagnosticBufferCachesDetachedSource(t *testing.T) {
+	prog, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
+		"a.ts": "const a = 1;\n",
+		"b.ts": "const b = 2;\n",
+	}, "{}")
+	wrapped := wrapTestPrograms(prog)[0]
+	sfA := wrapped.GetSourceFile(tspath.NormalizePath(paths["a.ts"]))
+	sfB := wrapped.GetSourceFile(tspath.NormalizePath(paths["b.ts"]))
+
+	collector := &diagnosticCollector{detachSource: true}
+	buf := shardDiagnosticBuffer{collector: collector}
+	consumer := buf.consumer(rule.EditDemandNone)
+
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r1", SourceFile: sfA, FilePath: paths["a.ts"]})
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r2", SourceFile: sfA, FilePath: paths["a.ts"]})
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r3", SourceFile: sfB, FilePath: paths["b.ts"]})
+	if buf.detacher.lastSource != sfB {
+		t.Fatal("shardDiagnosticBuffer did not update lastSource cache on file switch")
+	}
+	buf.flush()
+	if buf.detacher.lastSource != nil || buf.detacher.lastText != nil {
+		t.Fatal("flush did not release cached AST SourceFile reference")
+	}
+
+	got := collector.take()
+	if len(got) != 3 {
+		t.Fatalf("collected diagnostics = %d, want 3", len(got))
+	}
+	tsA1, okA1 := got[0].SourceFile.(*textSourceFile)
+	tsA2, okA2 := got[1].SourceFile.(*textSourceFile)
+	tsB, okB := got[2].SourceFile.(*textSourceFile)
+	if !okA1 || !okA2 || !okB {
+		t.Fatalf("expected all buffered diagnostics to detach to *textSourceFile")
+	}
+	if tsA1 != tsA2 {
+		t.Fatal("consecutive diagnostics from same file did not reuse cached *textSourceFile")
+	}
+	if tsB == tsA1 || tsB.Text() != sfB.Text() {
+		t.Fatal("second file did not detach to its own *textSourceFile")
+	}
+	// Already-detached *textSourceFile returns itself via fast path.
+	if diagnosticTextSource(tsA1) != tsA1 {
+		t.Fatal("diagnosticTextSource did not return already-detached *textSourceFile verbatim")
+	}
+}

@@ -1,10 +1,13 @@
 package config
 
 import (
+	"sync"
+
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
 type effectiveConfigPlan struct {
@@ -37,11 +40,13 @@ type configTargetCacheKey struct {
 // It interns files with the same exact matched-entry shape for the resolver's
 // lifetime and is safe for concurrent use by native and plugin lint workers.
 type FileConfigResolver struct {
-	config          RslintConfig
-	configDirectory string
-	catalog         *ruleruntime.Catalog
-	targetResolver  *configTargetResolver
-	matchSource     *targetMatchSource
+	config             RslintConfig
+	configDirectory    string
+	catalog            *ruleruntime.Catalog
+	fsys               vfs.FS
+	targetResolverOnce sync.Once
+	targetResolver     *configTargetResolver
+	matchSource        *targetMatchSource
 
 	filePlans  publishOnceCache[configTargetCacheKey, *configTargetResolution]
 	shapePlans publishOnceCache[configMatchKey, *effectiveConfigPlan]
@@ -76,7 +81,9 @@ func NewFileConfigResolverWithFS(
 
 // NewFileConfigResolverWithPathSpaces evaluates config against an existing
 // path-space generation. It rejects an incomplete snapshot instead of silently
-// observing the filesystem again.
+// observing the filesystem again. Compilation of the fallback targetResolver
+// is deferred until the first resolution miss where a discovery TargetMatch
+// cannot be reused.
 func NewFileConfigResolverWithPathSpaces(
 	config RslintConfig,
 	configDirectory string,
@@ -85,24 +92,49 @@ func NewFileConfigResolverWithPathSpaces(
 	catalog *ruleruntime.Catalog,
 	gitPolicy *GitPolicy,
 ) (*FileConfigResolver, error) {
-	matcher, err := NewTargetMatcherWithPathSpaces(
-		config,
-		configDirectory,
-		fsys,
-		pathSpaces,
-		gitPolicy,
-	)
-	if err != nil {
+	if err := validateConfigPathSpaces(config, configDirectory, pathSpaces); err != nil {
 		return nil, err
 	}
 	resolver := newFileConfigResolver(
 		config,
 		configDirectory,
 		catalog,
-		matcher.resolver,
+		nil,
 	)
-	resolver.matchSource = matcher.source
+	resolver.fsys = fsys
+	resolver.matchSource = &targetMatchSource{
+		config:           config,
+		configDirectory:  normalizeAuthoredBase(configDirectory),
+		pathSpaces:       pathSpaces,
+		gitPolicy:        gitPolicy,
+		useCaseSensitive: hostfs.VFSCaseSensitive(fsys),
+		hasFS:            fsys != nil,
+	}
 	return resolver, nil
+}
+
+func (r *FileConfigResolver) getTargetResolver() *configTargetResolver {
+	r.targetResolverOnce.Do(func() {
+		if r.targetResolver != nil {
+			return
+		}
+		var frozenBases map[string]configTargetBase
+		var gitPolicy *GitPolicy
+		if r.matchSource != nil {
+			if r.matchSource.pathSpaces != nil {
+				frozenBases = r.matchSource.pathSpaces.bases
+			}
+			gitPolicy = r.matchSource.gitPolicy
+		}
+		r.targetResolver = newConfigTargetResolverWithBases(
+			r.config,
+			r.configDirectory,
+			r.fsys,
+			frozenBases,
+			gitPolicy,
+		)
+	})
+	return r.targetResolver
 }
 
 func newFileConfigResolver(
@@ -217,7 +249,7 @@ func (r *FileConfigResolver) resolutionForTarget(
 		}
 		decision, reused := r.reuseTargetMatch(identity, match)
 		if !reused {
-			decision = r.targetResolver.resolveTarget(identity)
+			decision = r.getTargetResolver().resolveTarget(identity)
 		}
 		resolution := &configTargetResolution{
 			globallyIgnored: decision.globallyIgnored,

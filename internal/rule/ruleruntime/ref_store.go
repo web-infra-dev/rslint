@@ -79,7 +79,7 @@ type RefStore struct {
 // disables both (Resolve then never falls back, and References behaves as if
 // every such symbol were never queried). init supplies only declaration-less
 // wrapper bindings and top-level scope facts resolved by the linter.
-func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *checker.Checker, init RefStoreInit) *rule.RefStore {
+func newBinderNameResolver(sourceFile *ast.SourceFile, options *core.CompilerOptions) binder.NameResolver {
 	resolver := binder.NameResolver{CompilerOptions: options}
 	if ast.IsGlobalSourceFile(sourceFile.AsNode()) {
 		// A script file's own top-level locals are never consulted by the
@@ -89,9 +89,13 @@ func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *
 		// resolves.
 		resolver.Globals = sourceFile.Locals
 	}
+	return resolver
+}
+
+func NewRefStore(sourceFile *ast.SourceFile, options *core.CompilerOptions, tc *checker.Checker, init RefStoreInit) *rule.RefStore {
 	return rule.WrapRefStore(&RefStore{
 		sourceFile: sourceFile,
-		resolver:   resolver,
+		resolver:   newBinderNameResolver(sourceFile, options),
 		tc:         tc,
 		init:       init,
 	})
