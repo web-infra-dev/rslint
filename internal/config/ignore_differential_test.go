@@ -129,11 +129,10 @@ func oldDecision(filePath string, patterns []string, cwd string) bool {
 		mainX_isFileIgnored(filePath, patterns, cwd)
 }
 
-// newDecision is the SAME composition on the structured pipeline.
+// newDecision exercises the production RslintConfig.IsFileIgnored entry point
+// (backed by configTargetResolver) against the same ignore pattern set.
 func newDecision(filePath string, patterns []string, cwd string) bool {
-	parsed := ParseIgnorePatterns(patterns)
-	return isDirBlockedByIgnores(filePath, parsed, cwd) ||
-		isFileIgnored(filePath, parsed, cwd)
+	return RslintConfig{{Ignores: patterns}}.IsFileIgnored(filePath, cwd)
 }
 
 // differentialCorpus pairs each ignore-pattern set with probe paths chosen so
@@ -230,6 +229,16 @@ func TestDifferential_OldEqualsNew(t *testing.T) {
 					c.name, rel, c.patterns, oldS, newS)
 			}
 		}
+	}
+}
+
+func TestIsFileIgnored_EmptyCwdNormalizesDotSlashPrefix(t *testing.T) {
+	// RslintConfig.IsFileIgnored routes through configTargetResolver, which
+	// normalizes "./dist/app.js" to "dist/app.js" even with an empty cwd
+	// (unlike the retired unnormalized isFileIgnoredSimple fallback).
+	cfg := RslintConfig{{Ignores: []string{"dist/**"}}}
+	if !cfg.IsFileIgnored("./dist/app.js", "") {
+		t.Fatal(`expected IsFileIgnored("./dist/app.js", "") to ignore under dist/**`)
 	}
 }
 
