@@ -41,6 +41,14 @@ runs:
             - '!.agents/skills/**'
           go:
             - '!{website,scripts,npm,crates,packages,.agents,.rstack,.vscode,tests}/**'
+          # Non-Go files under excluded directories that Go tests read directly
+          # (projection_test.go, session_test.go, internal/api/server/lint*_test.go).
+          # Keep each positive matcher in its own single-pattern filter because
+          # predicate-quantifier is 'every'.
+          go_test_protocol:
+            - 'packages/rslint/src/languages/js/{frame-schema,type-service-protocol}.ts'
+          go_test_fixtures:
+            - 'packages/rslint/fixtures/**'
           rust_crates:
             - 'crates/**'
             - '!**/*.md'
@@ -60,6 +68,8 @@ runs:
         CHANGED: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.changed == 'true' }}
         FILE_COUNT: ${{ steps.filter.outputs.all_count }}
         UNSUPPORTED_FILE_COUNT: ${{ steps.filter.outputs.unsupported_count }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        GO_EXTERNAL_INPUTS_CHANGED: ${{ steps.filter.outputs.go_test_protocol == 'true' || steps.filter.outputs.go_test_fixtures == 'true' }}
         RUST_CHANGED: ${{ steps.filter.outputs.rust_crates == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' }}
       run: |
         # paths-filter emits one JSON line; the quoted block preserves file names
@@ -70,9 +80,27 @@ runs:
         mode=full
         files=()
         branch="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
-        # Main, release, manual runs, and potentially truncated PR file lists stay full.
-        if [[ "$GITHUB_EVENT_NAME" == pull_request && "$branch" != chore/release-* &&
+        # Main stays full whenever any Go-relevant file changes, but applies the
+        # same non-Go path/doc skip rules as pull requests so pure docs, website,
+        # JS/TS package, or Rust merges do not trigger Go checks. Release branches,
+        # manual runs, empty/initial pushes, and potentially truncated file lists
+        # stay full.
+        is_pr=false
+        is_main_push=false
+        if [[ "$GITHUB_EVENT_NAME" == pull_request && "$branch" != chore/release-* ]]; then
+          is_pr=true
+        fi
+        if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main &&
+              -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+          is_main_push=true
+        fi
+        if [[ "$GO_EXTERNAL_INPUTS_CHANGED" == true ]]; then
+          echo 'Full Go tests required by external Go test inputs under packages/rslint.'
+        fi
+        if [[ "$GO_EXTERNAL_INPUTS_CHANGED" != true &&
+              ("$is_pr" == true || "$is_main_push" == true) &&
               "$UNSUPPORTED_FILE_COUNT" == 0 && "$FILE_COUNT" =~ ^[0-9]+$ && "$FILE_COUNT" -lt 3000 ]] &&
+           [[ "$is_main_push" != true || "$FILE_COUNT" -gt 0 ]] &&
            jq -r 'if type == "array" and all(.[]; type == "string" and (test("[\r\n]") | not)) then .[] else error("Invalid file list") end' \
              "$RUNNER_TEMP/go-changed-files.json" > "$RUNNER_TEMP/go-changed-files.txt"; then
           mode=skip
@@ -82,6 +110,11 @@ runs:
                 *.md|*.mdx|_meta.json|*/_meta.json|dictionary.txt|*/dictionary.txt) continue ;;
               esac
               echo "Full Go tests required by: $file"
+              mode=full
+              break
+            fi
+            if [[ "$is_main_push" == true ]]; then
+              echo "Full Go tests required on main by: $file"
               mode=full
               break
             fi
