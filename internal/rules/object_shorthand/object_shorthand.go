@@ -339,6 +339,7 @@ func classifyArgumentsRef(ctx rule.RuleContext, ref *scope.Reference) (blocksDia
 	// and @typescript-eslint/scope-manager resolve its operand in value space.
 	isRuntimeValueRef := ref.IsValueReference() && !isTypeQuery
 	isValueRef := isRuntimeValueRef || isTypeQuery
+	seenImplicitTypeQueryFn := false
 
 	for cur := ref.From; cur != nil; cur = cur.Parent {
 		decls := cur.Declarations("arguments")
@@ -390,6 +391,10 @@ func classifyArgumentsRef(ctx rule.RuleContext, ref *scope.Reference) (blocksDia
 				if !isTypeQuery {
 					return true, nil, nil
 				}
+				// Inside a non-arrow function, TypeScript already resolves
+				// `typeof arguments` to `IArguments`, so converting an inner
+				// arrow preserves the same type.
+				seenImplicitTypeQueryFn = true
 				// In @typescript-eslint/scope-manager, FunctionScope.isValidResolution
 				// rejects resolving a TypeQuery preceding `fn.body` to `fn`'s
 				// implicit `arguments`, and a function-local type-only `arguments`
@@ -418,10 +423,12 @@ func classifyArgumentsRef(ctx rule.RuleContext, ref *scope.Reference) (blocksDia
 	if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
 		return true, nil, nil
 	}
-	if isRuntimeValueRef {
-		// Unresolved (or CommonJS wrapper) runtime value reference: converting
-		// any enclosing arrow to a method would introduce an implicit
-		// `arguments` binding and change runtime behavior.
+	if isRuntimeValueRef || (isTypeQuery && !seenImplicitTypeQueryFn) {
+		// Unresolved (or CommonJS wrapper) runtime value reference, or a
+		// TypeQuery outside any non-arrow function (which may resolve to a
+		// `declare global` or ambient `.d.ts` `arguments` binding): converting
+		// an enclosing arrow to a method introduces `arguments: IArguments` and
+		// can change runtime behavior or type-checking.
 		return false, ctx.SourceFile.AsNode(), nil
 	}
 	return false, nil, nil

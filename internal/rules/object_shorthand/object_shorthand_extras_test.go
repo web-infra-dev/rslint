@@ -528,6 +528,26 @@ export class Controller {
 					{MessageId: "expectedMethodShorthand", Line: 4, Column: 12},
 				},
 			},
+			// TypeQuery referencing a `declare global` ambient `namespace arguments`
+			// outside any non-arrow function: keep ESLint's diagnostic while
+			// withholding the autofix (converting `key` to a method introduces
+			// `arguments: IArguments` and changes `typeof arguments.length` from
+			// `string` to `number`).
+			{
+				Code: `declare global {
+  namespace arguments { const length: string; }
+}
+declare function route(config: { key(): string }): any;
+export class Controller {
+  @route({ key: (): typeof arguments.length => { return "GET"; } })
+  index() {}
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 6, Column: 12},
+				},
+			},
 			// Function-local type-only `type arguments = string;` makes `make`'s
 			// `arguments` variable non-value in @typescript-eslint/scope-manager,
 			// so `keyof typeof arguments` does not bind to `make` and reports + autofixes.
