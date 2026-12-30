@@ -2124,73 +2124,22 @@ export class FileSyntaxViews {
       throw new Error('stale or incompatible projection origins');
     }
 
+    let decodedBinary: ReturnType<typeof decodeBinaryOrigins> | undefined;
     if ('originsBinary' in projection) {
-      const binary = decodeBinaryOrigins(
+      decodedBinary = decodeBinaryOrigins(
         projection.originsBinary,
         this.ownedProjection,
       );
-      if (binary.origins.length !== frame.nodes.length) {
+      if (decodedBinary.origins.length !== frame.nodes.length) {
         throw new Error('stale or incompatible projection origins');
       }
-      if (
-        projection.sourceFileName !== this.binding.sourceFileName ||
-        projection.binding.sourceFileName !== this.binding.sourceFileName ||
-        (sourceFileName !== this.binding.sourceFileName &&
-          this.registry.sourceView(sourceFileName) !==
-            this.registry.sourceView(this.binding.sourceFileName))
-      ) {
-        throw new Error(
-          'type service projection belongs to a different source',
-        );
-      }
-      this.registry.attach(projection.tree, {
-        file: this.binding.sourceFileName,
-        text: frame.text,
-      });
-      this.state.attached = true;
-      this.nodes = frame.nodes;
-      this.lineStarts = frame.lineStarts;
-      this.pendingOrigins = binary.origins;
-      this.pendingFirstTokensPacked = binary.firstTokens;
-      this.reverseDense = binary.reverseDense;
-      this.reverseMap = binary.reverseMap;
-      for (const alias of binary.aliases) {
-        this.aliases.set(alias.index, alias);
-        if (this.sequenceMembers.has(alias.sequence)) continue;
-        const memberIds = binary.sequenceMembers.get(alias.sequence);
-        if (memberIds) {
-          const resolved: ESTreeNode[] = [];
-          for (const id of memberIds) {
-            const item = frame.nodes[id];
-            if (item) resolved.push(item);
-          }
-          this.sequenceMembers.set(alias.sequence, resolved);
-        } else {
-          const seqNode = frame.nodes[alias.sequence];
-          const expressions = seqNode
-            ? getProp(seqNode, 'expressions')
-            : undefined;
-          if (Array.isArray(expressions)) {
-            this.sequenceMembers.set(
-              alias.sequence,
-              (expressions as readonly ESTreeNode[]).slice(),
-            );
-          }
-        }
-      }
-      for (const alias of binary.chainAliases) {
-        this.aliases.set(alias.index, alias);
-      }
-      return;
-    }
-
-    const origins = projection.origins;
-    if (
-      origins.length !== frame.nodes.length ||
+    } else if (
+      projection.origins.length !== frame.nodes.length ||
       projection.reverse === undefined
     ) {
       throw new Error('stale or incompatible projection origins');
     }
+
     if (
       projection.sourceFileName !== this.binding.sourceFileName ||
       projection.binding.sourceFileName !== this.binding.sourceFileName ||
@@ -2200,6 +2149,7 @@ export class FileSyntaxViews {
     ) {
       throw new Error('type service projection belongs to a different source');
     }
+
     this.registry.attach(projection.tree, {
       file: this.binding.sourceFileName,
       text: frame.text,
@@ -2208,25 +2158,50 @@ export class FileSyntaxViews {
     this.nodes = frame.nodes;
     this.lineStarts = frame.lineStarts;
 
-    this.pendingOrigins = this.ownedProjection
-      ? origins
-      : origins instanceof Uint32Array
-        ? new Uint32Array(origins)
-        : [...origins];
-    if (projection.firstTokens) {
-      const entries: Array<readonly [number, number]> = [];
-      for (const [id, firstTokenOf] of Object.entries(projection.firstTokens)) {
-        entries.push([Number(id), firstTokenOf]);
+    let aliases: readonly SequenceAlias[];
+    let chainAliases: readonly ChainAlias[];
+    const seqMemberMap = decodedBinary?.sequenceMembers;
+    const seqMemberRec =
+      'originsBinary' in projection ? undefined : projection.sequenceMembers;
+
+    if ('originsBinary' in projection) {
+      const binary = decodedBinary!;
+      this.pendingOrigins = binary.origins;
+      this.pendingFirstTokensPacked = binary.firstTokens;
+      this.reverseDense = binary.reverseDense;
+      this.reverseMap = binary.reverseMap;
+      aliases = binary.aliases;
+      chainAliases = binary.chainAliases;
+    } else {
+      const origins = projection.origins;
+      this.pendingOrigins = this.ownedProjection
+        ? origins
+        : origins instanceof Uint32Array
+          ? new Uint32Array(origins)
+          : [...origins];
+      if (projection.firstTokens) {
+        const entries: Array<readonly [number, number]> = [];
+        for (const [id, firstTokenOf] of Object.entries(
+          projection.firstTokens,
+        )) {
+          entries.push([Number(id), firstTokenOf]);
+        }
+        if (entries.length > 0) this.pendingFirstTokensEntries = entries;
       }
-      if (entries.length > 0) this.pendingFirstTokensEntries = entries;
+      this.reverseRecord = this.ownedProjection
+        ? projection.reverse
+        : { ...projection.reverse };
+      aliases = projection.aliases ?? [];
+      chainAliases = projection.chainAliases ?? [];
     }
-    this.reverseRecord = this.ownedProjection
-      ? projection.reverse
-      : { ...projection.reverse };
-    for (const alias of projection.aliases ?? []) {
+
+    for (const alias of aliases) {
       this.aliases.set(alias.index, alias);
       if (this.sequenceMembers.has(alias.sequence)) continue;
-      const memberIds = projection.sequenceMembers?.[alias.sequence];
+      const memberIds =
+        seqMemberMap !== undefined
+          ? seqMemberMap.get(alias.sequence)
+          : seqMemberRec?.[alias.sequence];
       if (memberIds) {
         const resolved: ESTreeNode[] = [];
         for (const id of memberIds) {
@@ -2247,7 +2222,7 @@ export class FileSyntaxViews {
         }
       }
     }
-    for (const alias of projection.chainAliases ?? []) {
+    for (const alias of chainAliases) {
       this.aliases.set(alias.index, alias);
     }
   }

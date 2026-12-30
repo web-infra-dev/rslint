@@ -39,11 +39,7 @@ import {
   makeScopeManagerFactory,
 } from '../../languages/js/scope-factory.js';
 import { mergeListeners, visit } from './listener-merge.js';
-import {
-  buildPreparedOptionsTemplate,
-  clonePlainJson,
-  isPlainJson,
-} from './options-defaults.js';
+import { isPlainJson } from './options-defaults.js';
 import {
   createRuleContext,
   type LanguageOptions,
@@ -195,16 +191,14 @@ type PreparedRuleSlot =
       readonly rule: RuleDefinitionLike;
       readonly config: RuleConfig;
       readonly plainUserOptions?: boolean;
-      readonly optionsTemplate?: readonly unknown[];
     };
 
 /**
  * Pre-resolved rule context state reusable across every file task sharing an
  * interned `(configKey, cwd, rules)` context. Eliminates per-file
  * `Object.entries(rules)`, `LoadedPlugins.rules` lookups, and `process.cwd()`
- * calls, and caches plain-JSON option templates when rule metadata is
- * provably immutable plain JSON (falling back to per-file `applyOptionDefaults`
- * for mutable, prototype-inherited, or identity-preserving defaults).
+ * calls, and records when user options are verified plain JSON for fast
+ * per-file cloning in `applyOptionDefaults`.
  */
 export interface PreparedLintContext {
   readonly cwd: string;
@@ -222,19 +216,12 @@ export function prepareLintContext(
       continue;
     }
     const userOptions = slot.config.options ?? [];
-    const plainUserOptions = isPlainJson(userOptions);
-    const optionsTemplate = buildPreparedOptionsTemplate(
-      slot.rule,
-      userOptions,
-      plainUserOptions,
-    );
     ruleSlots.push({
       kind: 'resolved',
       ruleName: slot.ruleName,
       rule: slot.rule,
       config: slot.config,
-      plainUserOptions,
-      optionsTemplate,
+      plainUserOptions: isPlainJson(userOptions),
     });
   }
   return {
@@ -552,10 +539,6 @@ function lintFileBody(
       continue;
     }
     const { rule: ruleAny, config } = slot;
-    const precomputedOptions =
-      slot.optionsTemplate !== undefined
-        ? (clonePlainJson(slot.optionsTemplate) as unknown[])
-        : undefined;
     const ctx = createRuleContext({
       ruleName,
       filePath: fileInput.filePath,
@@ -563,7 +546,6 @@ function lintFileBody(
       userOptions: config.options ?? [],
       sharedJsonOptions: prepared,
       plainUserOptions: slot.plainUserOptions,
-      precomputedOptions,
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,
       settings: fileInput.settings ?? {},

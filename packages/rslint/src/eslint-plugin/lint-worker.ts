@@ -49,10 +49,7 @@ import {
   FrameCancelled,
   checkFrameCancellation,
 } from '../languages/js/frame.js';
-import {
-  clonePlainGlobals,
-  markInternedGlobals,
-} from '../languages/js/scope-factory.js';
+import { clonePlainGlobals } from '../languages/js/scope-factory.js';
 
 // ─── Worker bootstrap data ──────────────────────────────────────────────
 
@@ -324,14 +321,6 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
       ) {
         internedLanguageOptions[msg.languageOptionsId] =
           msg.registerLanguageOptions;
-        const globals = msg.registerLanguageOptions.globals;
-        if (
-          globals !== undefined &&
-          globals !== null &&
-          typeof globals === 'object'
-        ) {
-          markInternedGlobals(globals);
-        }
       }
       if (msg.settingsId !== undefined && msg.registerSettings !== undefined) {
         internedSettings[msg.settingsId] = msg.registerSettings;

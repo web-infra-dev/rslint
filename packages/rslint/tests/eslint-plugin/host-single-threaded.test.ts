@@ -42,4 +42,27 @@ describe('createPluginLintHost — singleThreaded → workerCount wiring', () =>
     expect(calls[0].workerCount).toBeUndefined();
     await host.shutdown();
   });
+
+  test('respects WorkerPool.prototype.lintBatch spy instead of bypassing it', async () => {
+    const lintBatchSpy = rs
+      .spyOn(workerPoolMod.WorkerPool.prototype, 'lintBatch')
+      .mockResolvedValue([]);
+    const host = await createPluginLintHost([]);
+    try {
+      await host.lint({
+        files: [
+          {
+            path: '/repo/a.js',
+            frame: Buffer.alloc(0).toString('base64'),
+            configKey: '/repo',
+          },
+        ],
+        rules: {},
+        collectFixes: false,
+      });
+      expect(lintBatchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.shutdown();
+    }
+  });
 });
