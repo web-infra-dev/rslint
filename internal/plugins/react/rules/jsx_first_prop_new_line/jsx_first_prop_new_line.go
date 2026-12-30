@@ -22,8 +22,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
-	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
@@ -40,10 +38,11 @@ func BuildRule(name string) rule.Rule {
 		Name:   name,
 		Schema: rule.NewSchema(schemaJSON),
 		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-			if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+			if !utils.SourceFileMayHaveJSXInContext(ctx) {
 				return nil
 			}
 			ruleCtx := ctx
+			cursor := utils.LineCursorFor(ruleCtx)
 			// Default option
 			option := "multiline-multiprop"
 
@@ -81,18 +80,18 @@ func BuildRule(name string) rule.Rule {
 					return
 				}
 
-				lineMap := ruleCtx.SourceFile.ECMALineMap()
-				text := ruleCtx.SourceFile.Text()
+				sf := ruleCtx.SourceFile
+				text := sf.Text()
 				firstProp := props[0]
 
 				// Use the trimmed position for the opening element
-				openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, openingNode)
-				openingLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.Pos())
-				firstPropTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, firstProp)
-				firstPropLine := scanner.ComputeLineOfPosition(lineMap, firstPropTrimmed.Pos())
+				openingTrimmed := utils.TrimNodeTextRange(sf, openingNode)
+				openingLine := cursor.Line(sf, openingTrimmed.Pos())
+				firstPropTrimmed := utils.TrimNodeTextRange(sf, firstProp)
+				firstPropLine := cursor.Line(sf, firstPropTrimmed.Pos())
 
 				// Determine if element is multiline (opening tag start to opening tag end)
-				openingEndLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.End())
+				openingEndLine := cursor.Line(sf, openingTrimmed.End())
 				isMultiline := openingLine != openingEndLine
 
 				propOnNewLineMsg := rule.RuleMessage{
@@ -131,7 +130,7 @@ func BuildRule(name string) rule.Rule {
 					for wsStart > 0 && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t' || text[wsStart-1] == '\n' || text[wsStart-1] == '\r') {
 						wsStart--
 					}
-					if scanner.ComputeLineOfPosition(lineMap, wsStart) != openingLine {
+					if cursor.Line(sf, wsStart) != openingLine {
 						return nil
 					}
 					return []rule.RuleFix{{Text: " ", Range: core.NewTextRange(wsStart, propStart)}}

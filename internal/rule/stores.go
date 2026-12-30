@@ -1,6 +1,10 @@
 package rule
 
-import "github.com/microsoft/TypeScript/tsc/shim/ast"
+import (
+	"sort"
+
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+)
 
 // CommentStoreBackend provides the canonical, source-ordered comment list for
 // one linted source file. Implementations are expected to populate lazily.
@@ -31,6 +35,52 @@ func (s *CommentStore) All() []*ast.CommentRange {
 		return nil
 	}
 	return s.backend.All()
+}
+
+// InRange returns a read-only view of the comments overlapping the half-open
+// source span [start, end), matching utils.CommentsInSpan in O(log C) time.
+// Returns nil without materializing the backend comment list when s is nil or
+// start >= end.
+func (s *CommentStore) InRange(start, end int) []*ast.CommentRange {
+	if s == nil || s.backend == nil || start >= end {
+		return nil
+	}
+	comments := s.backend.All()
+	if len(comments) == 0 {
+		return nil
+	}
+	first := firstCommentOverlappingSpan(comments, start)
+	if first == len(comments) || comments[first].Pos() >= end {
+		return nil
+	}
+	last := first + sort.Search(len(comments)-first, func(i int) bool {
+		return comments[first+i].Pos() >= end
+	})
+	return comments[first:last]
+}
+
+// HasInRange reports whether any comment overlaps the half-open source span
+// [start, end), matching utils.HasCommentInSpan in O(log C) time. Returns
+// false without materializing the backend comment list when s is nil or
+// start >= end.
+func (s *CommentStore) HasInRange(start, end int) bool {
+	if s == nil || s.backend == nil || start >= end {
+		return false
+	}
+	comments := s.backend.All()
+	if len(comments) == 0 {
+		return false
+	}
+	first := firstCommentOverlappingSpan(comments, start)
+	return first < len(comments) && comments[first].Pos() < end
+}
+
+func firstCommentOverlappingSpan(comments []*ast.CommentRange, start int) int {
+	first := sort.Search(len(comments), func(i int) bool { return comments[i].Pos() >= start })
+	if first > 0 && comments[first-1].End() > start {
+		return first - 1
+	}
+	return first
 }
 
 // DisableManagerBackend tracks inline disable/enable directives for one source

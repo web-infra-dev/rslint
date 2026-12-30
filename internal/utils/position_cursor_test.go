@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func TestLineColumnCursorMatchesScanner(t *testing.T) {
@@ -65,4 +66,65 @@ func TestLineColumnCursorMatchesScanner(t *testing.T) {
 	// Nil Bind resets state without panicking and subsequent Bind works cleanly.
 	cursor.Bind(nil)
 	check("after-nil", unicodeFile, len(unicodeFile.Text()))
+
+	// Nil SourceFile queries return zero coordinates without panicking.
+	if l := cursor.Line(nil, 5); l != 0 {
+		t.Fatalf("Line(nil, 5) = %d, want 0", l)
+	}
+	if l, col := cursor.LineAndUTF16Column(nil, 5); l != 0 || col != 0 {
+		t.Fatalf("LineAndUTF16Column(nil, 5) = (%d,%d), want (0,0)", l, col)
+	}
+}
+
+func TestLineCursorForAndLineMethod(t *testing.T) {
+	t.Parallel()
+
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: tspath.RootedFilePath("/cursor_cache.ts"),
+		PathKey:  tspath.PathKey("/cursor_cache.ts"),
+	}, "const a = '😀';\nconst b = '你好';\r\nconst c = 1;\n", core.ScriptKindTS)
+
+	cache := rule.NewFileCache()
+	c1 := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(cache))
+	c2 := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(cache))
+	if c1 != c2 {
+		t.Fatal("expected LineCursorFor to share one cursor within a FileCache")
+	}
+
+	cOther := LineCursorFor((rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache()))
+	if cOther == c1 {
+		t.Fatal("expected separate FileCache instances not to share a cursor")
+	}
+
+	cUncached := LineCursorFor(rule.RuleContext{SourceFile: sf})
+	if cUncached == c1 {
+		t.Fatal("expected context without FileCache to return a fresh cursor")
+	}
+
+	// Interleave Line and LineAndUTF16Column in forward, reverse, and jump orders
+	// to verify Line preserves the cursor's UTF-16 invariant.
+	text := sf.Text()
+	lineMap := sf.ECMALineMap()
+	for pos := 0; pos <= len(text); pos++ {
+		if got, want := c1.Line(sf, pos), scanner.ComputeLineOfPosition(lineMap, pos); got != want {
+			t.Fatalf("fwd Line(%d) = %d, want %d", pos, got, want)
+		}
+		gotL, gotC := c1.LineAndUTF16Column(sf, pos)
+		wantL, wantC := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, pos)
+		if gotL != wantL || gotC != int(wantC) {
+			t.Fatalf("fwd interleaved LineAndUTF16Column(%d) = (%d,%d), want (%d,%d)", pos, gotL, gotC, wantL, wantC)
+		}
+	}
+	for pos := len(text); pos >= 0; pos-- {
+		if got, want := c1.Line(sf, pos), scanner.ComputeLineOfPosition(lineMap, pos); got != want {
+			t.Fatalf("rev Line(%d) = %d, want %d", pos, got, want)
+		}
+		if pos%3 == 0 {
+			gotL, gotC := c1.LineAndUTF16Column(sf, pos)
+			wantL, wantC := scanner.GetECMALineAndUTF16CharacterOfPosition(sf, pos)
+			if gotL != wantL || gotC != int(wantC) {
+				t.Fatalf("rev interleaved LineAndUTF16Column(%d) = (%d,%d), want (%d,%d)", pos, gotL, gotC, wantL, wantC)
+			}
+		}
+	}
 }

@@ -1,6 +1,8 @@
 package no_obj_calls
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -83,5 +85,37 @@ func TestNoObjCallsSkipsLazyInlineGlobals(t *testing.T) {
 	}
 	if offLoader.calls != 1 {
 		t.Fatalf("LoadInlineGlobals called %d times for Math file, want 1", offLoader.calls)
+	}
+
+	// Dense files with 4,096 distinct numbers or identifiers must not false-positive
+	// through the lexical pre-index and trigger whole-file reference tracking.
+	for _, tc := range []struct {
+		name   string
+		format string
+	}{
+		{name: "4096 distinct numbers", format: "emit(%d);\n"},
+		{name: "4096 distinct identifiers", format: "fn%d();\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb strings.Builder
+			for i := range 4096 {
+				fmt.Fprintf(&sb, tc.format, i)
+			}
+			dense := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/dense.ts",
+				PathKey:  "/dense.ts",
+			}, sb.String(), core.ScriptKindTS)
+			denseLoader := &countingInlineGlobalsLoader{}
+			denseListeners := NoObjCallsRule.Run((rule.RuleContext{
+				SourceFile: dense,
+				Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, denseLoader),
+			}).WithFileCache(rule.NewFileCache()), nil)
+			if denseListeners != nil {
+				t.Fatalf("expected nil listeners on %s file, got %d", tc.name, len(denseListeners))
+			}
+			if denseLoader.calls != 0 {
+				t.Fatalf("LoadInlineGlobals called %d times on %s file, want 0", denseLoader.calls, tc.name)
+			}
+		})
 	}
 }

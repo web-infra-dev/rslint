@@ -198,8 +198,7 @@ func buildIndexComparisonFixes(
 		}
 	}
 
-	allComments := ctx.Comments.All()
-	if wouldRemoveComments(allComments, nodeRange, targetRange, argRanges[:len(args)]) {
+	if wouldRemoveComments(ctx.Comments, nodeRange, targetRange, argRanges[:len(args)]) {
 		return nil
 	}
 
@@ -216,7 +215,7 @@ func buildIndexComparisonFixes(
 	var formattedArgs [2]string
 	extraLen := len(targetSource) + len(".includes()") + 4
 	for i, arg := range args {
-		formatted, ok := formatCallArgument(sf, allComments, arg, argRanges[i])
+		formatted, ok := formatCallArgument(sf, ctx.Comments, arg, argRanges[i])
 		if !ok {
 			return nil
 		}
@@ -256,12 +255,12 @@ func isValidTextRange(r core.TextRange, textLen int) bool {
 }
 
 func wouldRemoveComments(
-	allComments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	replacedRange core.TextRange,
 	targetRange core.TextRange,
 	argRanges []core.TextRange,
 ) bool {
-	for _, comment := range utils.CommentsInSpan(allComments, replacedRange.Pos(), replacedRange.End()) {
+	for _, comment := range comments.InRange(replacedRange.Pos(), replacedRange.End()) {
 		if containsComment(targetRange, comment) {
 			continue
 		}
@@ -288,7 +287,7 @@ func containsComment(outer core.TextRange, comment *ast.CommentRange) bool {
 // sequence expressions stay grouped as a single argument.
 func formatCallArgument(
 	sf *ast.SourceFile,
-	allComments []*ast.CommentRange,
+	comments *rule.CommentStore,
 	arg *ast.Node,
 	outerRange core.TextRange,
 ) (string, bool) {
@@ -299,8 +298,8 @@ func formatCallArgument(
 		if !isValidTextRange(innerRange, len(sourceText)) {
 			return "", false
 		}
-		if utils.HasCommentInSpan(allComments, outerRange.Pos(), innerRange.Pos()) ||
-			utils.HasCommentInSpan(allComments, innerRange.End(), outerRange.End()) {
+		if comments.HasInRange(outerRange.Pos(), innerRange.Pos()) ||
+			comments.HasInRange(innerRange.End(), outerRange.End()) {
 			return sourceText[outerRange.Pos():outerRange.End()], true
 		}
 		text := sourceText[innerRange.Pos():innerRange.End()]

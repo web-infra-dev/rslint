@@ -2,6 +2,7 @@ package prefer_math_min_max
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -80,11 +81,13 @@ func (a *operandAnalyzer) hasJSDocReference(node *ast.Node) bool {
 	if !a.checkedJSDocComment {
 		a.checkedJSDocComment = true
 		source := a.ctx.SourceFile.Text()
-		for _, comment := range a.ctx.Comments.All() {
-			if comment.Kind == ast.KindMultiLineCommentTrivia && comment.End()-comment.Pos() >= 5 &&
-				source[comment.Pos():comment.Pos()+3] == "/**" {
-				a.hasJSDocComments = true
-				break
+		if strings.Contains(source, "/**") {
+			for _, comment := range a.ctx.Comments.All() {
+				if comment.Kind == ast.KindMultiLineCommentTrivia && comment.End()-comment.Pos() >= 5 &&
+					source[comment.Pos():comment.Pos()+3] == "/**" {
+					a.hasJSDocComments = true
+					break
+				}
 			}
 		}
 	}

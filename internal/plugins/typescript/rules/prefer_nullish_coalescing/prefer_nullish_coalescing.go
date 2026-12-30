@@ -971,7 +971,7 @@ func preservedExpression(node *ast.Node) *ast.Node {
 // be retained. The diagnostic remains useful, but the user must rewrite it.
 func hasUnpreservedComments(ctx rule.RuleContext, node *ast.Node, kept ...core.TextRange) bool {
 	span := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	for _, comment := range ctx.Comments.All() {
+	for _, comment := range ctx.Comments.InRange(span.Pos(), span.End()) {
 		if comment.Pos() < span.Pos() {
 			continue
 		}
@@ -1091,21 +1091,20 @@ func reportPreferNullishOverIf(ctx rule.RuleContext, opts *Options, caches *eval
 			// a block, getCommentsAfter(expressionStatement). The ESTree
 			// assignment excludes its parentheses, so the comments before it start
 			// after the token that precedes the innermost one.
-			comments := ctx.Comments.All()
 			separator := " "
 			if isConsequentBlock {
 				separator = "\n"
 			}
 			before := core.NewTextRange(assignmentExprStripped.Pos(), scanner.SkipTrivia(ctx.SourceFile.Text(), assignmentExprStripped.Pos()))
 			after := core.NewTextRange(0, 0)
-			commentsBefore, _ := formatComments(ctx.SourceFile, comments, before.Pos(), before.End(), separator)
+			commentsBefore, _ := formatComments(ctx.SourceFile, ctx.Comments, before.Pos(), before.End(), separator)
 			commentsAfter := ""
 			endsWithLineComment := false
 			if isConsequentBlock {
 				exprStmt := is.ThenStatement.AsBlock().Statements.Nodes[0]
 				// The closing `}` is the token after the statement.
 				after = core.NewTextRange(exprStmt.End(), is.ThenStatement.End()-1)
-				commentsAfter, endsWithLineComment = formatComments(ctx.SourceFile, comments, after.Pos(), after.End(), "\n")
+				commentsAfter, endsWithLineComment = formatComments(ctx.SourceFile, ctx.Comments, after.Pos(), after.End(), "\n")
 			}
 
 			if hasUnpreservedComments(ctx, node, before, after, utils.TrimNodeTextRange(ctx.SourceFile, preservedExpression(leftAssignment)), utils.TrimNodeTextRange(ctx.SourceFile, preservedExpression(rightAssignment))) {
@@ -1137,11 +1136,11 @@ func reportPreferNullishOverIf(ctx rule.RuleContext, opts *Options, caches *eval
 // formatComments retains comments within [start, end), using separator after
 // block comments and a newline after line comments. The boolean identifies
 // a final line comment whose newline may be required by following code.
-func formatComments(sf *ast.SourceFile, comments []*ast.CommentRange, start, end int, separator string) (string, bool) {
+func formatComments(sf *ast.SourceFile, comments *rule.CommentStore, start, end int, separator string) (string, bool) {
 	endsWithLineComment := false
 	var out strings.Builder
 	text := sf.Text()
-	for _, comment := range comments {
+	for _, comment := range comments.InRange(start, end) {
 		if comment.Pos() < start {
 			continue
 		}

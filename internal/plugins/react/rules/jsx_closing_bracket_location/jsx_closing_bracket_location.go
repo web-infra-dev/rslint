@@ -7,7 +7,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -112,11 +111,12 @@ var JsxClosingBracketLocationRule = rule.Rule{
 	Name:   "react/jsx-closing-bracket-location",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
 		opts := parseOptions(options)
+		cursor := utils.LineCursorFor(ruleCtx)
 
 		check := func(node *ast.Node) {
 			var tagName *ast.Node
@@ -175,47 +175,56 @@ var JsxClosingBracketLocationRule = rule.Rule{
 				closingPos = slash
 			}
 
-			openingLine := scanner.ComputeLineOfPosition(lineStarts, openingPos)
+			sf := ruleCtx.SourceFile
+			openingLine, openingColumn := cursor.LineAndUTF16Column(sf, openingPos)
 			openingLineStart := int(lineStarts[openingLine])
-			openingColumn := reactutil.UTF16Length(text[openingLineStart:openingPos])
 
-			closingLine := scanner.ComputeLineOfPosition(lineStarts, closingPos)
+			tagTrimmed := utils.TrimNodeTextRange(sf, tagName)
+			tagLine := cursor.Line(sf, tagTrimmed.Pos())
+
+			var (
+				hasLastProp       bool
+				lastPropEnd       int
+				lastPropFirstLine int
+				lastPropLastLine  int
+				lastPropColumn    int
+			)
+			if len(attrs) > 0 {
+				lastProp := attrs[len(attrs)-1]
+				lpTrimmed := utils.TrimNodeTextRange(sf, lastProp)
+				lpStart := lpTrimmed.Pos()
+				lpEnd := lpTrimmed.End()
+				lpFirstLine, lpColumn := cursor.LineAndUTF16Column(sf, lpStart)
+				lpLastLine := cursor.Line(sf, lpEnd-1)
+				hasLastProp = true
+				lastPropEnd = lpEnd
+				lastPropFirstLine = lpFirstLine
+				lastPropLastLine = lpLastLine
+				lastPropColumn = lpColumn
+			}
+
+			closingLine, closingColumn := cursor.LineAndUTF16Column(sf, closingPos)
 			closingLineStart := int(lineStarts[closingLine])
-			closingColumn := reactutil.UTF16Length(text[closingLineStart:closingPos])
-
-			tagTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, tagName)
-			tagLine := scanner.ComputeLineOfPosition(lineStarts, tagTrimmed.Pos())
 
 			openingStartIndent := leadingWhitespace(text, openingLineStart)
 
 			info := tokenInfo{
-				openingPos:      openingPos,
-				openingLine:     openingLine,
-				openingColumn:   openingColumn,
-				closingPos:      closingPos,
-				closingLine:     closingLine,
-				closingColumn:   closingColumn,
-				tagLine:         tagLine,
-				openingStartCol: reactutil.UTF16Length(openingStartIndent),
-				openTab:         openingLineStart < len(text) && text[openingLineStart] == '\t',
-				closeTab:        closingLineStart < len(text) && text[closingLineStart] == '\t',
-				selfClosing:     selfClosing,
-			}
-
-			if len(attrs) > 0 {
-				lastProp := attrs[len(attrs)-1]
-				lpTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, lastProp)
-				lpStart := lpTrimmed.Pos()
-				lpEnd := lpTrimmed.End()
-				lpFirstLine := scanner.ComputeLineOfPosition(lineStarts, lpStart)
-				lpLastLine := scanner.ComputeLineOfPosition(lineStarts, lpEnd-1)
-				lpLineStart := int(lineStarts[lpFirstLine])
-				lpColumn := reactutil.UTF16Length(text[lpLineStart:lpStart])
-				info.hasLastProp = true
-				info.lastPropEnd = lpEnd
-				info.lastPropFirstLine = lpFirstLine
-				info.lastPropLastLine = lpLastLine
-				info.lastPropColumn = lpColumn
+				openingPos:        openingPos,
+				openingLine:       openingLine,
+				openingColumn:     openingColumn,
+				closingPos:        closingPos,
+				closingLine:       closingLine,
+				closingColumn:     closingColumn,
+				tagLine:           tagLine,
+				hasLastProp:       hasLastProp,
+				lastPropEnd:       lastPropEnd,
+				lastPropFirstLine: lastPropFirstLine,
+				lastPropLastLine:  lastPropLastLine,
+				lastPropColumn:    lastPropColumn,
+				openingStartCol:   reactutil.UTF16Length(openingStartIndent),
+				openTab:           openingLineStart < len(text) && text[openingLineStart] == '\t',
+				closeTab:          closingLineStart < len(text) && text[closingLineStart] == '\t',
+				selfClosing:       selfClosing,
 			}
 
 			expectedLocation, disabled := getExpectedLocation(info, opts)

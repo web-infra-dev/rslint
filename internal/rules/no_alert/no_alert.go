@@ -56,7 +56,7 @@ var NoAlertRule = rule.Rule{
 	Name:   "no-alert",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "alert", "confirm", "prompt") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "alert", "confirm", "prompt") {
 			return nil
 		}
 		ruleCtx := ctx

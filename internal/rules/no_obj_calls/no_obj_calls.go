@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
 var nonCallableGlobalNames = [...]string{
@@ -47,7 +48,7 @@ var nonCallableCandidateNames = [...]string{
 // Check source text before Globals.Access so files without any candidate
 // identifier never trigger lazy inline /* global */ directive parsing.
 func sourceMayUseDeclaredNonCallableGlobal(ctx rule.RuleContext) bool {
-	return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, nonCallableCandidateNames[:], func(name string) bool {
+	return sourceindex.For(ctx).MayHaveMatchingIdentifier(nonCallableCandidateNames[:], func(name string) bool {
 		return ctx.Globals.Access(name).IsDeclared()
 	})
 }

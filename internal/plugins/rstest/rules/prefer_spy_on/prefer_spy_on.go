@@ -178,9 +178,8 @@ func buildSpyOnFixes(ctx rule.RuleContext, target sharedPreferSpyOn.Target) []ru
 	if implementation != nil && keepsImplementation {
 		kept = append(kept, implementation)
 	}
-	comments := ctx.Comments.All()
 	for _, span := range removed {
-		if hasCommentOutside(source, comments, span, kept) {
+		if hasCommentOutside(source, ctx.Comments, span, kept) {
 			return nil
 		}
 	}
@@ -280,8 +279,8 @@ func chainsMockImplementation(fnCall *ast.Node) bool {
 
 // hasCommentOutside reports whether span holds a comment that is not inside
 // one of the kept nodes.
-func hasCommentOutside(source *ast.SourceFile, comments []*ast.CommentRange, span core.TextRange, kept []*ast.Node) bool {
-	for _, comment := range comments {
+func hasCommentOutside(source *ast.SourceFile, comments *rule.CommentStore, span core.TextRange, kept []*ast.Node) bool {
+	for _, comment := range comments.InRange(span.Pos(), span.End()) {
 		if comment.Pos() < span.Pos() || comment.End() > span.End() {
 			continue
 		}
@@ -303,7 +302,7 @@ func hasCommentOutside(source *ast.SourceFile, comments []*ast.CommentRange, spa
 var PreferSpyOnRule = sharedPreferSpyOn.NewRule(sharedPreferSpyOn.Config{
 	Name: "rstest/prefer-spy-on",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return rstestUtils.MayContainRstestUtilities(ctx) && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fn")
+		return rstestUtils.MayContainRstestUtilities(ctx) && utils.SourceFileMayHaveIdentifierInContext(ctx, "fn")
 	},
 	Message:              buildUseRsSpyOnMessage(),
 	PlainAssignmentOnly:  true,

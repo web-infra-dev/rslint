@@ -80,9 +80,8 @@ func argumentText(ctx *rule.RuleContext, operand *ast.Node, span core.TextRange)
 	expression := utils.ESTreeRuntimeExpression(operand)
 	if expression != operand {
 		inner := utils.TrimNodeTextRange(ctx.SourceFile, expression)
-		comments := ctx.Comments.All()
-		if utils.HasCommentInSpan(comments, span.Pos(), inner.Pos()) ||
-			utils.HasCommentInSpan(comments, inner.End(), span.End()) {
+		if ctx.Comments.HasInRange(span.Pos(), inner.Pos()) ||
+			ctx.Comments.HasInRange(inner.End(), span.End()) {
 			return source[span.Pos():span.End()]
 		}
 		span = inner

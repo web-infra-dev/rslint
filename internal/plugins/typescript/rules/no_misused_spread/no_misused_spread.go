@@ -2,8 +2,6 @@ package no_misused_spread
 
 import (
 	_ "embed"
-	"sort"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
@@ -495,12 +493,7 @@ func classifyObjectSpread(
 func mapSpreadNeedsCommentPreservation(ctx *rule.RuleContext, object, inner *ast.Node) bool {
 	objectRange := utils.TrimNodeTextRange(ctx.SourceFile, object)
 	innerRange := utils.TrimNodeTextRange(ctx.SourceFile, inner)
-	comments := ctx.Comments.All()
-	start := sort.Search(len(comments), func(i int) bool { return comments[i].End() > objectRange.Pos() })
-	for _, comment := range comments[start:] {
-		if comment.Pos() >= objectRange.End() {
-			break
-		}
+	for _, comment := range ctx.Comments.InRange(objectRange.Pos(), objectRange.End()) {
 		if comment.Pos() < innerRange.Pos() || comment.End() > innerRange.End() {
 			return true
 		}

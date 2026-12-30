@@ -373,7 +373,7 @@ func createFixes(ctx rule.RuleContext, member, conversion, set, property *ast.No
 }
 
 func hasCommentOutsideSet(ctx rule.RuleContext, conversion, set core.TextRange) bool {
-	for _, comment := range ctx.Comments.All() {
+	for _, comment := range ctx.Comments.InRange(conversion.Pos(), conversion.End()) {
 		if comment.Pos() < conversion.Pos() || comment.End() > conversion.End() {
 			continue
 		}

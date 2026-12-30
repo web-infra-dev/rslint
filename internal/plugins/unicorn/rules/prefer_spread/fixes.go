@@ -26,7 +26,7 @@ type concatArgument struct {
 
 type concatFixContext struct {
 	sf                    *ast.SourceFile
-	comments              []*ast.CommentRange
+	comments              *rule.CommentStore
 	call                  unicornutil.DotMethodCall
 	innerObj              *ast.Node
 	isArrayReceiver       bool
@@ -36,7 +36,7 @@ type concatFixContext struct {
 	needSemi              bool
 }
 
-func newConcatFixContext(sf *ast.SourceFile, comments []*ast.CommentRange, call unicornutil.DotMethodCall) concatFixContext {
+func newConcatFixContext(sf *ast.SourceFile, comments *rule.CommentStore, call unicornutil.DotMethodCall) concatFixContext {
 	innerObj := utils.ESTreeRuntimeExpression(call.Object)
 	isArrayReceiver := innerObj != nil && innerObj.Kind == ast.KindArrayLiteralExpression
 	fc := concatFixContext{
@@ -60,11 +60,8 @@ func trimmedRange(sf *ast.SourceFile, node *ast.Node) core.TextRange {
 	return core.NewTextRange(scanner.GetTokenPosOfNode(node, sf, false), node.End())
 }
 
-func wouldRemoveComments(comments []*ast.CommentRange, replaced core.TextRange, preserved ...core.TextRange) bool {
-	if len(comments) == 0 {
-		return false
-	}
-	for _, comment := range utils.CommentsInSpan(comments, replaced.Pos(), replaced.End()) {
+func wouldRemoveComments(comments *rule.CommentStore, replaced core.TextRange, preserved ...core.TextRange) bool {
+	for _, comment := range comments.InRange(replaced.Pos(), replaced.End()) {
 		if comment.Pos() < replaced.Pos() || comment.End() > replaced.End() {
 			continue
 		}
@@ -91,12 +88,12 @@ func hasArrayHoles(arrayLit *ast.Node) bool {
 	return false
 }
 
-func arrayLiteralTrailingComma(sf *ast.SourceFile, comments []*ast.CommentRange, arrayLit *ast.Node) (int, bool) {
+func arrayLiteralTrailingComma(sf *ast.SourceFile, comments *rule.CommentStore, arrayLit *ast.Node) (int, bool) {
 	if ast.IsEmptyArrayLiteral(arrayLit) {
 		return 0, false
 	}
 	arrayRange := trimmedRange(sf, arrayLit)
-	if !utils.HasCommentInSpan(comments, arrayRange.Pos()+1, arrayRange.End()-1) {
+	if !comments.HasInRange(arrayRange.Pos()+1, arrayRange.End()-1) {
 		end := ecmascript.SkipTrailingWhitespace(sf.Text(), arrayRange.Pos()+1, arrayRange.End()-1)
 		if end > arrayRange.Pos()+1 && sf.Text()[end-1] == ',' {
 			return end - 1, true
@@ -110,17 +107,17 @@ func arrayLiteralTrailingComma(sf *ast.SourceFile, comments []*ast.CommentRange,
 	return prev.Start, true
 }
 
-func isArrayLiteralOuterCommentsPreservable(sf *ast.SourceFile, comments []*ast.CommentRange, rawArg, innerArg *ast.Node) bool {
-	if rawArg == innerArg || hasArrayHoles(innerArg) || len(comments) == 0 {
+func isArrayLiteralOuterCommentsPreservable(sf *ast.SourceFile, comments *rule.CommentStore, rawArg, innerArg *ast.Node) bool {
+	if rawArg == innerArg || hasArrayHoles(innerArg) {
 		return false
 	}
 	rawRange := trimmedRange(sf, rawArg)
 	innerRange := trimmedRange(sf, innerArg)
-	return utils.HasCommentInSpan(comments, rawRange.Pos(), innerRange.Pos()) ||
-		utils.HasCommentInSpan(comments, innerRange.End(), rawRange.End())
+	return comments.HasInRange(rawRange.Pos(), innerRange.Pos()) ||
+		comments.HasInRange(innerRange.End(), rawRange.End())
 }
 
-func getArrayLiteralElementsText(sf *ast.SourceFile, comments []*ast.CommentRange, arrayLit *ast.Node, keepTrailingComma bool) string {
+func getArrayLiteralElementsText(sf *ast.SourceFile, comments *rule.CommentStore, arrayLit *ast.Node, keepTrailingComma bool) string {
 	arrayRange := trimmedRange(sf, arrayLit)
 	if !keepTrailingComma {
 		if commaStart, ok := arrayLiteralTrailingComma(sf, comments, arrayLit); ok {
@@ -195,7 +192,7 @@ func buildArrayFromEdit(ctx rule.RuleContext, callNode, firstArg *ast.Node) ([]r
 		preservedRange = trimmedRange(sf, firstArg)
 	}
 	callRange := trimmedRange(sf, callNode)
-	if wouldRemoveComments(ctx.Comments.All(), callRange, preservedRange) {
+	if wouldRemoveComments(ctx.Comments, callRange, preservedRange) {
 		return nil, nil
 	}
 
@@ -217,7 +214,7 @@ func buildMethodCallSpreadEdit(ctx rule.RuleContext, call unicornutil.DotMethodC
 	sf := ctx.SourceFile
 	callRange := trimmedRange(sf, call.Call)
 	objectRange := trimmedRange(sf, call.Object)
-	if wouldRemoveComments(ctx.Comments.All(), callRange, objectRange) {
+	if wouldRemoveComments(ctx.Comments, callRange, objectRange) {
 		return nil, nil
 	}
 
@@ -260,7 +257,7 @@ func getConcatFixableArguments(ctx rule.RuleContext, args []*ast.Node) []concatA
 	return result
 }
 
-func getConcatPreservedRanges(sf *ast.SourceFile, comments []*ast.CommentRange, call unicornutil.DotMethodCall, fixedCount int) []core.TextRange {
+func getConcatPreservedRanges(sf *ast.SourceFile, comments *rule.CommentStore, call unicornutil.DotMethodCall, fixedCount int) []core.TextRange {
 	args := call.Call.Arguments()
 	fixedArgs := args[:fixedCount]
 
@@ -438,7 +435,7 @@ func buildConcatFixes(fc *concatFixContext, fixable []concatArgument) []rule.Rul
 
 func buildConcatEdit(ctx rule.RuleContext, call unicornutil.DotMethodCall) ([]rule.RuleFix, []rule.RuleSuggestion) {
 	sf := ctx.SourceFile
-	comments := ctx.Comments.All()
+	comments := ctx.Comments
 	args := call.Call.Arguments()
 	eval := rulectx.For(ctx)
 
@@ -451,7 +448,8 @@ func buildConcatEdit(ctx rule.RuleContext, call unicornutil.DotMethodCall) ([]ru
 			return nil, nil
 		}
 		callRange := trimmedRange(sf, call.Call)
-		if len(comments) > 0 && wouldRemoveComments(comments, callRange, getConcatPreservedRanges(sf, comments, call, len(fixableArgs))...) {
+		if comments.HasInRange(callRange.Pos(), callRange.End()) &&
+			wouldRemoveComments(comments, callRange, getConcatPreservedRanges(sf, comments, call, len(fixableArgs))...) {
 			return nil, nil
 		}
 		fc := newConcatFixContext(sf, comments, call)
@@ -581,7 +579,7 @@ func buildForOfEdit(
 	replaceRange := core.NewTextRange(declRange.Pos(), loopNode.End())
 	iterableRange := trimmedRange(sf, iterableNode)
 
-	if wouldRemoveComments(ctx.Comments.All(), replaceRange, iterableRange) {
+	if wouldRemoveComments(ctx.Comments, replaceRange, iterableRange) {
 		return nil, nil
 	}
 

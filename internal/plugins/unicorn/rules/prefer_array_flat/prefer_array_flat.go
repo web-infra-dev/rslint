@@ -367,12 +367,11 @@ func isObviouslyNonArrayFlatMapReceiver(node *ast.Node, ctx rule.RuleContext) bo
 func canFix(node *ast.Node, array *ast.Node, ctx rule.RuleContext) bool {
 	nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 	arrayRange := utils.TrimNodeTextRange(ctx.SourceFile, utils.ESTreeRuntimeExpression(array))
-	comments := ctx.Comments.All()
 	// Upstream fixes only when every comment in the matched call belongs to the
 	// selected array expression. Since array is nested in node, check the two
 	// surrounding spans. Skip its parentheses because ESTree drops them.
-	return !utils.HasCommentInSpan(comments, nodeRange.Pos(), arrayRange.Pos()) &&
-		!utils.HasCommentInSpan(comments, arrayRange.End(), nodeRange.End())
+	return !ctx.Comments.HasInRange(nodeRange.Pos(), arrayRange.Pos()) &&
+		!ctx.Comments.HasInRange(arrayRange.End(), nodeRange.End())
 }
 
 func replacementText(sourceFile *ast.SourceFile, match flattenMatch) string {

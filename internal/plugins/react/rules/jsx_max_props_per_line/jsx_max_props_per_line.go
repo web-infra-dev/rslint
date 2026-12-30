@@ -6,7 +6,6 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -20,10 +19,11 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 	Name:   "react/jsx-max-props-per-line",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !utils.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
+		cursor := utils.LineCursorFor(ruleCtx)
 		// Defaults
 		singleLimit := 0 // 0 means "not explicitly set"
 		multiLimit := 0
@@ -86,12 +86,12 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 				return
 			}
 
-			lineMap := ruleCtx.SourceFile.ECMALineMap()
+			sf := ruleCtx.SourceFile
 
 			// Determine if the tag is single-line or multi-line
-			openingTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
-			firstLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.Pos())
-			lastLine := scanner.ComputeLineOfPosition(lineMap, openingTrimmed.End())
+			openingTrimmed := utils.TrimNodeTextRange(sf, node)
+			firstLine := cursor.Line(sf, openingTrimmed.Pos())
+			lastLine := cursor.Line(sf, openingTrimmed.End())
 			isSingleLine := firstLine == lastLine
 
 			var limit int
@@ -120,9 +120,9 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 
 			var groups []lineGroup
 			for _, prop := range props {
-				propTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, prop)
-				propStartLine := scanner.ComputeLineOfPosition(lineMap, propTrimmed.Pos())
-				propEndLine := scanner.ComputeLineOfPosition(lineMap, propTrimmed.End())
+				propTrimmed := utils.TrimNodeTextRange(sf, prop)
+				propStartLine := cursor.Line(sf, propTrimmed.Pos())
+				propEndLine := cursor.Line(sf, propTrimmed.End())
 				if len(groups) == 0 || groups[len(groups)-1].endLine != propStartLine {
 					groups = append(groups, lineGroup{endLine: propEndLine, props: []*ast.Node{prop}})
 				} else {

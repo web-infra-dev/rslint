@@ -199,7 +199,7 @@ var NoShadowRestrictedNamesRule = rule.Rule{
 		if opts.ReportGlobalThis {
 			candidates = restrictedNamesWithGlobalThis[:]
 		}
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, candidates...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, candidates...) {
 			return nil
 		}
 		return buildListeners(ctx, opts)

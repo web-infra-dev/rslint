@@ -154,20 +154,23 @@ func loopConditionText(ctx rule.RuleContext, test *ast.Node) string {
 }
 
 func hasUnpreservedComment(ctx rule.RuleContext, loop, body, first *ast.Node) bool {
-	comments := ctx.Comments.All()
-	if len(comments) == 0 {
+	if len(ctx.Comments.All()) == 0 {
 		return false
 	}
 	start := utils.TrimNodeTextRange(ctx.SourceFile, loop).Pos()
-	if utils.HasCommentInSpan(comments, start, first.End()) {
+	if ctx.Comments.HasInRange(start, first.End()) {
 		return true
 	}
-	preservedStart := trailingCommentEnd(ctx.SourceFile, comments, first.End())
 	end := loop.End()
-	if loop.Kind == ast.KindDoStatement {
-		end = trailingCommentEnd(ctx.SourceFile, comments, end)
+	if loop.Kind == ast.KindDoStatement && ctx.Comments.HasInRange(end, len(ctx.SourceFile.Text())) {
+		end = trailingCommentEnd(ctx.SourceFile, ctx.Comments, end)
 	}
-	for _, comment := range utils.CommentsInSpan(comments, first.End(), end) {
+	comments := ctx.Comments.InRange(first.End(), end)
+	if len(comments) == 0 {
+		return false
+	}
+	preservedStart := trailingCommentEnd(ctx.SourceFile, ctx.Comments, first.End())
+	for _, comment := range comments {
 		if comment.Pos() < preservedStart || comment.End() > body.End() {
 			return true
 		}
@@ -175,14 +178,14 @@ func hasUnpreservedComment(ctx rule.RuleContext, loop, body, first *ast.Node) bo
 	return false
 }
 
-func trailingCommentEnd(sourceFile *ast.SourceFile, comments []*ast.CommentRange, end int) int {
+func trailingCommentEnd(sourceFile *ast.SourceFile, comments *rule.CommentStore, end int) int {
 	next, ok := utils.TokenAtOrAfter(sourceFile, end)
 	limit := len(sourceFile.Text())
 	if ok {
 		limit = next.Start
 	}
 	last := end
-	for _, comment := range utils.CommentsInSpan(comments, end, limit) {
+	for _, comment := range comments.InRange(end, limit) {
 		if ecmascript.ContainsLineTerminator(sourceFile.Text(), end, comment.Pos()) {
 			break
 		}

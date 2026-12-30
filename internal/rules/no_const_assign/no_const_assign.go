@@ -40,7 +40,7 @@ var NoConstAssignRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Every constant variable declaration uses either the `const` or `using`
 		// keyword. Avoid registering listeners when neither can occur.
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "const", "using") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "const", "using") {
 			return nil
 		}
 		ruleCtx := ctx

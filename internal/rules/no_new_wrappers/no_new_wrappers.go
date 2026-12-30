@@ -19,7 +19,7 @@ var NoNewWrappersRule = rule.Rule{
 	Name:   "no-new-wrappers",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "String", "Number", "Boolean") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "String", "Number", "Boolean") {
 			return nil
 		}
 		ruleCtx := ctx

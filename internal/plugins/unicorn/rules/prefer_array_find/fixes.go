@@ -944,12 +944,8 @@ func outermostParenthesizedOrJSDoc(node *ast.Node) *ast.Node {
 }
 
 func hasCommentAfterFilterCall(ctx rule.RuleContext, filterCall, outerNode *ast.Node) bool {
-	comments := ctx.Comments.All()
-	if len(comments) == 0 {
-		return false
-	}
 	filterEnd := outermostParenthesizedOrJSDoc(filterCall).End()
-	return utils.HasCommentInSpan(comments, filterEnd, outerNode.End())
+	return ctx.Comments.HasInRange(filterEnd, outerNode.End())
 }
 
 func removeMemberExpressionPropertyFix(accessNode *ast.Node) rule.RuleFix {
@@ -965,11 +961,8 @@ func buildVarDeclDestructuringFixes(
 		return nil, false
 	}
 	patternRange := utils.TrimNodeTextRange(ctx.SourceFile, pattern)
-	if checkComments {
-		if comments := ctx.Comments.All(); len(comments) > 0 &&
-			utils.HasCommentInSpan(comments, patternRange.Pos(), patternRange.End()) {
-			return nil, false
-		}
+	if checkComments && ctx.Comments.HasInRange(patternRange.Pos(), patternRange.End()) {
+		return nil, false
 	}
 	elemName := bindingElem.AsBindingElement().Name()
 	elemRange := utils.TrimNodeTextRange(ctx.SourceFile, elemName)
@@ -996,11 +989,8 @@ func buildAssignmentDestructuringFixes(
 		return nil, false
 	}
 	patternRange := utils.TrimNodeTextRange(ctx.SourceFile, leftPattern)
-	if checkComments {
-		if comments := ctx.Comments.All(); len(comments) > 0 &&
-			utils.HasCommentInSpan(comments, patternRange.Pos(), patternRange.End()) {
-			return nil, false
-		}
+	if checkComments && ctx.Comments.HasInRange(patternRange.Pos(), patternRange.End()) {
+		return nil, false
 	}
 	elemRange := utils.TrimNodeTextRange(ctx.SourceFile, elem)
 
@@ -1074,18 +1064,16 @@ func buildVariableFixes(
 		}
 	}
 
-	if comments := ctx.Comments.All(); len(comments) > 0 {
-		for _, access := range zeroIndexNodes {
-			r := utils.TrimNodeTextRange(ctx.SourceFile, access)
-			if utils.HasCommentInSpan(comments, r.Pos(), r.End()) {
-				return nil
-			}
+	for _, access := range zeroIndexNodes {
+		r := utils.TrimNodeTextRange(ctx.SourceFile, access)
+		if ctx.Comments.HasInRange(r.Pos(), r.End()) {
+			return nil
 		}
-		for _, use := range destructuringUses {
-			r := utils.TrimNodeTextRange(ctx.SourceFile, use.node)
-			if utils.HasCommentInSpan(comments, r.Pos(), r.End()) {
-				return nil
-			}
+	}
+	for _, use := range destructuringUses {
+		r := utils.TrimNodeTextRange(ctx.SourceFile, use.node)
+		if ctx.Comments.HasInRange(r.Pos(), r.End()) {
+			return nil
 		}
 	}
 

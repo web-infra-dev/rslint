@@ -4,7 +4,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 	testFramework "github.com/web-infra-dev/rslint/internal/utils/test_framework"
 )
 
@@ -171,84 +171,165 @@ func ResolveRstestFunctionReference(
 	return ResolveFunctionReferenceForModules(node, localName, localNode, ctx, RstestCoreImportModules)
 }
 
-var (
-	rstestCallNames = [...]string{
-		"test", "it", "describe",
-		"beforeAll", "beforeEach", "afterEach", "afterAll",
-		"expect", "assert",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestFnCallNames = [...]string{
-		"test", "it", "describe",
-		"beforeAll", "beforeEach", "afterEach", "afterAll",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestBlockNames = [...]string{
-		"test", "it", "describe",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestTestNames = [...]string{
-		"test", "it",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestDescribeNames = [...]string{
-		"describe", "test",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestExpectNames = [...]string{
-		"expect", "test", "it",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule, "rstest",
-	}
-	rstestUtilitiesNames = [...]string{
-		"rs", "rstest",
-		RstestImportModule, RstackTestImportModule, RstestPlaywrightImportModule,
-	}
+type rstestSignalsKey struct{}
+
+const (
+	rstestSigTest uint8 = 1 << iota
+	rstestSigIt
+	rstestSigDescribe
+	rstestSigHooks
+	rstestSigExpect
+	rstestSigAssert
+	rstestSigRS
+	rstestSigModuleOrNS
 )
+
+type rstestSignals struct {
+	idx      *sourceindex.SourceTextIndex
+	computed uint8
+	present  uint8
+}
+
+var rstestModuleOrNSNames = [...]string{
+	RstestImportModule,
+	RstackTestImportModule,
+	RstestPlaywrightImportModule,
+	"rstest",
+}
+
+func rstestSignalsForFile(ctx rule.RuleContext) *rstestSignals {
+	return rule.CachedByFile(ctx, rstestSignalsKey{}, func() *rstestSignals {
+		return &rstestSignals{}
+	})
+}
+
+func (s *rstestSignals) index(ctx rule.RuleContext) *sourceindex.SourceTextIndex {
+	if s.idx == nil {
+		s.idx = sourceindex.For(ctx)
+	}
+	return s.idx
+}
+
+func (s *rstestSignals) hasOne(ctx rule.RuleContext, bit uint8, name string) bool {
+	if s.computed&bit == 0 {
+		if s.index(ctx).MayHaveIdentifier(name) {
+			s.present |= bit
+		}
+		s.computed |= bit
+	}
+	return s.present&bit != 0
+}
+
+func (s *rstestSignals) hasAny(ctx rule.RuleContext, bit uint8, names ...string) bool {
+	if s.computed&bit == 0 {
+		if s.index(ctx).MayHaveAnyIdentifier(names...) {
+			s.present |= bit
+		}
+		s.computed |= bit
+	}
+	return s.present&bit != 0
+}
+
+func (s *rstestSignals) hasModuleOrNS(ctx rule.RuleContext) bool {
+	return s.hasAny(ctx, rstestSigModuleOrNS, rstestModuleOrNSNames[:]...)
+}
 
 // MayContainRstestCall reports whether ctx.SourceFile may contain any Rstest
 // registration, hook, expect, or assert call.
 func MayContainRstestCall(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestCallNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasOne(ctx, rstestSigIt, "it") ||
+		s.hasOne(ctx, rstestSigDescribe, "describe") ||
+		s.hasAny(ctx, rstestSigHooks, testFramework.HooksOrder...) ||
+		s.hasOne(ctx, rstestSigExpect, "expect") ||
+		s.hasOne(ctx, rstestSigAssert, "assert") ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestFnCall reports whether ctx.SourceFile may contain any Rstest
 // test, describe, or hook registration call.
 func MayContainRstestFnCall(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestFnCallNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasOne(ctx, rstestSigIt, "it") ||
+		s.hasOne(ctx, rstestSigDescribe, "describe") ||
+		s.hasAny(ctx, rstestSigHooks, testFramework.HooksOrder...) ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestBlock reports whether ctx.SourceFile may contain an Rstest
 // test or describe block.
 func MayContainRstestBlock(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestBlockNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasOne(ctx, rstestSigIt, "it") ||
+		s.hasOne(ctx, rstestSigDescribe, "describe") ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestTest reports whether ctx.SourceFile may contain an Rstest
 // test registration.
 func MayContainRstestTest(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestTestNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasOne(ctx, rstestSigIt, "it") ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestDescribe reports whether ctx.SourceFile may contain an Rstest
 // describe registration (including Playwright `test.describe`).
 func MayContainRstestDescribe(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestDescribeNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigDescribe, "describe") ||
+		s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestHook reports whether ctx.SourceFile may contain an Rstest
 // lifecycle hook registration.
 func MayContainRstestHook(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || testFramework.SourceFileMentionsHook(ctx.SourceFile)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	return rstestSignalsForFile(ctx).hasAny(ctx, rstestSigHooks, testFramework.HooksOrder...)
 }
 
 // MayContainRstestExpect reports whether ctx.SourceFile may contain an Rstest
 // expect call (including test-context `ctx.expect`).
 func MayContainRstestExpect(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestExpectNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigExpect, "expect") ||
+		s.hasOne(ctx, rstestSigTest, "test") ||
+		s.hasOne(ctx, rstestSigIt, "it") ||
+		s.hasModuleOrNS(ctx)
 }
 
 // MayContainRstestUtilities reports whether ctx.SourceFile may reference
 // Rstest's `rs` / `rstest` utilities object.
 func MayContainRstestUtilities(ctx rule.RuleContext) bool {
-	return ctx.SourceFile == nil || internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestUtilitiesNames[:]...)
+	if ctx.SourceFile == nil {
+		return true
+	}
+	s := rstestSignalsForFile(ctx)
+	return s.hasOne(ctx, rstestSigRS, "rs") ||
+		s.hasModuleOrNS(ctx)
 }

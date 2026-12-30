@@ -458,7 +458,7 @@ var PreferExponentiationOperatorRule = rule.Rule{
 		// Pure text pre-filter only: defer ctx.Globals.Access to actual
 		// Math.pow calls so unrelated Math.* calls never wake inline
 		// /* global */ comment parsing.
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, preferExponentiationCandidateGlobals[:]...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, preferExponentiationCandidateGlobals[:]...) {
 			return nil
 		}
 		ruleCtx := ctx

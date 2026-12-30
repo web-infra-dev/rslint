@@ -221,14 +221,13 @@ func buildSuggestion(ctx rule.RuleContext, callExpression *ast.Node, rejectionHa
 		argsCloseParen = callExpression.End()
 	}
 
-	comments := ctx.Comments.All()
 	// The removal range also covers the handler, whose source is inserted into
 	// `.catch(...)`. Only comments in the separator before it or trailing
 	// between the handler and the closing paren would be discarded.
-	if utils.HasCommentInSpan(comments, removalRange.Pos(), handlerRange.Pos()) {
+	if ctx.Comments.HasInRange(removalRange.Pos(), handlerRange.Pos()) {
 		return nil
 	}
-	if utils.HasCommentInSpan(comments, handlerRange.End(), argsCloseParen) {
+	if ctx.Comments.HasInRange(handlerRange.End(), argsCloseParen) {
 		return nil
 	}
 

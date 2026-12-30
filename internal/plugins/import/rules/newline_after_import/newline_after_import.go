@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed newline_after_import.schema.json
@@ -64,9 +65,10 @@ var NewlineAfterImportRule = rule.Rule{
 			statements := sourceFile.Statements.Nodes
 			lineStarts := sourceFile.ECMALineMap()
 			text := sourceFile.Text()
+			cursor := utils.LineCursorFor(ctx)
 
-			checkImportDeclarations(ctx, statements, lineStarts, text, opts)
-			checkRequireCalls(ctx, statements, lineStarts, text, opts)
+			checkImportDeclarations(ctx, cursor, statements, lineStarts, text, opts)
+			checkRequireCalls(ctx, cursor, statements, lineStarts, text, opts)
 		}
 
 		return rule.RuleListeners{}
@@ -85,7 +87,7 @@ func isImportStatement(stmt *ast.Node) bool {
 	return false
 }
 
-func checkImportDeclarations(ctx rule.RuleContext, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
+func checkImportDeclarations(ctx rule.RuleContext, cursor *utils.LineColumnCursor, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
 	for i, stmt := range statements {
 		if !isImportStatement(stmt) {
 			continue
@@ -94,7 +96,7 @@ func checkImportDeclarations(ctx rule.RuleContext, statements []*ast.Node, lineS
 		// ESLint's checkImport checks considerComments before checking if nextNode
 		// exists, so a trailing comment after the last import can still trigger a report.
 		if opts.considerComments {
-			if checkCommentGap(ctx, stmt, stmt.End(), lineStarts, text, opts, "import") {
+			if checkCommentGap(ctx, cursor, stmt, stmt.End(), lineStarts, text, opts, "import") {
 				continue
 			}
 		}
@@ -109,7 +111,7 @@ func checkImportDeclarations(ctx rule.RuleContext, statements []*ast.Node, lineS
 			continue
 		}
 
-		checkForNewLine(ctx, stmt, nextStmt, lineStarts, text, opts, "import")
+		checkForNewLine(ctx, cursor, stmt, nextStmt, lineStarts, text, opts, "import")
 	}
 }
 
@@ -137,7 +139,7 @@ func findLastTopLevelRequire(node *ast.Node) *ast.Node {
 	return result
 }
 
-func checkRequireCalls(ctx rule.RuleContext, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
+func checkRequireCalls(ctx rule.RuleContext, cursor *utils.LineColumnCursor, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
 	for i, stmt := range statements {
 		requireCall := findLastTopLevelRequire(stmt)
 		if requireCall == nil {
@@ -152,7 +154,7 @@ func checkRequireCalls(ctx rule.RuleContext, statements []*ast.Node, lineStarts 
 		// For requires, ESLint uses the require CALL's end line for the comment search
 		// window, but the containing STATEMENT's end line for the gap calculation.
 		if opts.considerComments {
-			if checkCommentGap(ctx, stmt, requireCall.End(), lineStarts, text, opts, "require") {
+			if checkCommentGap(ctx, cursor, stmt, requireCall.End(), lineStarts, text, opts, "require") {
 				continue
 			}
 		}
@@ -161,17 +163,17 @@ func checkRequireCalls(ctx rule.RuleContext, statements []*ast.Node, lineStarts 
 			continue
 		}
 
-		checkForNewLine(ctx, stmt, nextStmt, lineStarts, text, opts, "require")
+		checkForNewLine(ctx, cursor, stmt, nextStmt, lineStarts, text, opts, "require")
 	}
 }
 
 // getReportPos returns the position used for diagnostic reporting, following ESLint's convention:
 //   - single-line node → trimmed start position (preserves original column)
 //   - multi-line node  → column 0 of the node's end line
-func getReportPos(node *ast.Node, text string, lineStarts []core.TextPos) int {
+func getReportPos(sf *ast.SourceFile, cursor *utils.LineColumnCursor, node *ast.Node, text string, lineStarts []core.TextPos) int {
 	trimmedPos := scanner.SkipTrivia(text, node.Pos())
-	startLine := scanner.ComputeLineOfPosition(lineStarts, trimmedPos)
-	endLine := scanner.ComputeLineOfPosition(lineStarts, node.End())
+	startLine := cursor.Line(sf, trimmedPos)
+	endLine := cursor.Line(sf, node.End())
 
 	if startLine == endLine {
 		return trimmedPos
@@ -180,16 +182,17 @@ func getReportPos(node *ast.Node, text string, lineStarts []core.TextPos) int {
 }
 
 // checkForNewLine reports when the gap between node and nextNode doesn't satisfy the count/exactCount options.
-func checkForNewLine(ctx rule.RuleContext, node, nextNode *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) {
-	nodeEndLine := scanner.ComputeLineOfPosition(lineStarts, node.End())
+func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node, nextNode *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) {
+	sf := ctx.SourceFile
+	nodeEndLine := cursor.Line(sf, node.End())
 	nextNodeStart := scanner.SkipTrivia(text, nextNode.Pos())
-	nextNodeStartLine := scanner.ComputeLineOfPosition(lineStarts, nextNodeStart)
+	nextNodeStartLine := cursor.Line(sf, nextNodeStart)
 
 	lineDiff := nextNodeStartLine - nodeEndLine
 	expectedDiff := opts.count + 1
 
 	if lineDiff < expectedDiff || (opts.exactCount && lineDiff != expectedDiff) {
-		pos := getReportPos(node, text, lineStarts)
+		pos := getReportPos(sf, cursor, node, text, lineStarts)
 		reportRange := core.NewTextRange(pos, pos)
 		msg := makeMessage(typ, opts.count)
 
@@ -220,28 +223,29 @@ func checkForNewLine(ctx rule.RuleContext, node, nextNode *ast.Node, lineStarts 
 // It checks trailing comments first (same line as the node), then leading comments
 // (on subsequent lines), because GetLeadingCommentRanges skips same-line comments
 // (collecting starts false until a newline is encountered).
-func checkCommentGap(ctx rule.RuleContext, node *ast.Node, windowAnchorEnd int, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) bool {
-	windowEndLine := scanner.ComputeLineOfPosition(lineStarts, windowAnchorEnd)
-	stmtEndLine := scanner.ComputeLineOfPosition(lineStarts, node.End())
+func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, windowAnchorEnd int, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) bool {
+	sf := ctx.SourceFile
+	windowEndLine := cursor.Line(sf, windowAnchorEnd)
+	stmtEndLine := cursor.Line(sf, node.End())
 
 	nodeFactory := &ast.NodeFactory{}
 
 	// Check trailing comments (same line as node end).
 	for commentRange := range scanner.GetTrailingCommentRanges(nodeFactory, text, node.End()) {
-		commentLine := scanner.ComputeLineOfPosition(lineStarts, commentRange.Pos())
+		commentLine := cursor.Line(sf, commentRange.Pos())
 		if commentLine >= windowEndLine && commentLine <= windowEndLine+opts.count+1 {
-			return handleCommentInGap(ctx, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
+			return handleCommentInGap(ctx, cursor, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
 		}
 	}
 
 	// Check leading comments (after the next newline).
 	for commentRange := range scanner.GetLeadingCommentRanges(nodeFactory, text, node.End()) {
-		commentLine := scanner.ComputeLineOfPosition(lineStarts, commentRange.Pos())
+		commentLine := cursor.Line(sf, commentRange.Pos())
 		if commentLine > windowEndLine+opts.count+1 {
 			break // past the search window
 		}
 		if commentLine >= windowEndLine {
-			return handleCommentInGap(ctx, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
+			return handleCommentInGap(ctx, cursor, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
 		}
 	}
 
@@ -250,12 +254,12 @@ func checkCommentGap(ctx rule.RuleContext, node *ast.Node, windowAnchorEnd int, 
 
 // handleCommentInGap reports when the gap between the statement end and the comment is too small.
 // Always returns true to indicate a comment was found.
-func handleCommentInGap(ctx rule.RuleContext, node *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string, commentLine, stmtEndLine int) bool {
+func handleCommentInGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string, commentLine, stmtEndLine int) bool {
 	lineDiff := commentLine - stmtEndLine
 	expectedDiff := opts.count + 1
 
 	if lineDiff < expectedDiff {
-		pos := getReportPos(node, text, lineStarts)
+		pos := getReportPos(ctx.SourceFile, cursor, node, text, lineStarts)
 		reportRange := core.NewTextRange(pos, pos)
 		msg := makeMessage(typ, opts.count)
 		ctx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {

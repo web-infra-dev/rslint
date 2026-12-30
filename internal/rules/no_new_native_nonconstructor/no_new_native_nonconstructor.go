@@ -18,7 +18,7 @@ var NoNewNativeNonconstructorRule = rule.Rule{
 	Name:   "no-new-native-nonconstructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Symbol", "BigInt") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Symbol", "BigInt") {
 			return nil
 		}
 		ruleCtx := ctx

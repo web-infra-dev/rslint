@@ -510,7 +510,7 @@ func findClosestJSDocInSpan(ctx rule.RuleContext, owner *ast.Node, docs []*ast.N
 	if end <= start {
 		return nil, "", false
 	}
-	comments := utils.CommentsInSpan(ctx.Comments.All(), start, end)
+	comments := ctx.Comments.InRange(start, end)
 	for i := len(comments) - 1; i >= 0; i-- {
 		comment := comments[i]
 		if comment.Pos() < start || comment.End() > end {
