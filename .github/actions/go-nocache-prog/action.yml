@@ -1,0 +1,49 @@
+name: Build read-only GOCACHEPROG
+description: Build a read-only GOCACHEPROG helper so single-invocation Go commands skip writing compiled archives to GOCACHE
+# cspell:ignore GOCACHE GOCACHEPROG nocache
+
+outputs:
+  path:
+    description: Path to the compiled GOCACHEPROG binary (quoted if it contains whitespace)
+    value: ${{ steps.build-unix.outputs.path || steps.build-windows.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build read-only GOCACHEPROG (Unix)
+      id: build-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CGO_ENABLED: 0
+        GOOS: ''
+        GOARCH: ''
+        GOFLAGS: ''
+        GOCACHEPROG: ''
+      run: |
+        bin="$RUNNER_TEMP/go-nocache-prog"
+        go build -ldflags="-s -w" -o "$bin" "$ACTION_PATH/main.go"
+        if [[ "$bin" == *[[:space:]]* ]]; then
+          echo "path=\"$bin\"" >> "$GITHUB_OUTPUT"
+        else
+          echo "path=$bin" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Build read-only GOCACHEPROG (Windows)
+      id: build-windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CGO_ENABLED: 0
+        GOOS: ''
+        GOARCH: ''
+        GOFLAGS: ''
+        GOCACHEPROG: ''
+      run: |
+        $bin = Join-Path $env:RUNNER_TEMP 'go-nocache-prog.exe'
+        go build -ldflags="-s -w" -o $bin (Join-Path $env:ACTION_PATH 'main.go')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $out = if ($bin -match '\s') { "`"$bin`"" } else { $bin }
+        "path=$out" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
