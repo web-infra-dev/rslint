@@ -1,7 +1,6 @@
 package program
 
 import (
-	"cmp"
 	"context"
 	"math"
 	"runtime"
@@ -28,11 +27,104 @@ const (
 	maxExplicitCheckers              = 256
 	syntaxTextWeightDivisor          = 100
 	checkerSyntaxWeightPerFileUnit   = 2_000
+	skewCapPeakLoadTolerancePct      = 5
 	checkerBaseMemoryBytes           = 32 << 20 // 32 MiB baseline per checker
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
-	checkerDefaultMemoryBytes     = 8 << 30
-	checkerConstrainedMemoryBytes = 4 << 30
+	checkerDefaultMemoryBytes        = 8 << 30
+	checkerConstrainedMemoryBytes    = 4 << 30
 )
+
+// topFileWeights tracks the top defaultMaxCheckers individual file weights
+// alongside total weight and file count in O(1) stack space with zero
+// allocations, enabling exact dominant-file LPT peak-load skew capping in
+// plannedCheckerCountLazy.
+type topFileWeights struct {
+	top   [defaultMaxCheckers]int64
+	total int64
+	count int
+}
+
+func (s *topFileWeights) add(weight int64) {
+	if weight <= 0 {
+		return
+	}
+	s.total += weight
+	s.count++
+	if weight <= s.top[defaultMaxCheckers-1] {
+		return
+	}
+	i := defaultMaxCheckers - 1
+	for i > 0 && weight > s.top[i-1] {
+		s.top[i] = s.top[i-1]
+		i--
+	}
+	s.top[i] = weight
+}
+
+// estimatedLPTPeakLoad returns the exact continuous water-fill lower bound on
+// Graham LPT peak load for placing stats.count files (total weight stats.total,
+// top weights descending in stats.top) across checkers bins:
+//
+//	M(c) = max(B_max(c), ceil(total / c))
+//
+// where B_max(c) is the exact LPT peak load of placing the top
+// min(count, len(top)) files onto c bins, and remaining weight water-fills
+// beneath B_max(c) before raising all c bins uniformly to ceil(total / c).
+func estimatedLPTPeakLoad(checkers int, stats topFileWeights) int64 {
+	if checkers <= 1 {
+		return stats.total
+	}
+	k := min(stats.count, len(stats.top))
+	var bins [defaultMaxCheckers]int64
+	for i := range k {
+		w := stats.top[i]
+		if w <= 0 {
+			break
+		}
+		if i < checkers {
+			bins[i] = w
+			continue
+		}
+		minIdx := 0
+		for j := 1; j < checkers; j++ {
+			if bins[j] < bins[minIdx] {
+				minIdx = j
+			}
+		}
+		bins[minIdx] += w
+	}
+	peak := bins[0]
+	for j := 1; j < checkers; j++ {
+		if bins[j] > peak {
+			peak = bins[j]
+		}
+	}
+	avgCeil := (stats.total + int64(checkers) - 1) / int64(checkers)
+	return max(peak, avgCeil)
+}
+
+// skewCappedCheckerCount returns the smallest checker count c in [1, wanted]
+// whose projected LPT peak load is within skewCapPeakLoadTolerancePct% of
+// wanted checkers, preventing skewed dominant-file workloads from spawning
+// idle checkers that pay extra heap for negligible (<5%) speedup.
+func skewCappedCheckerCount(wanted int, stats topFileWeights) int {
+	if wanted <= 1 || wanted > defaultMaxCheckers || stats.total <= 0 || stats.count <= 0 {
+		return wanted
+	}
+	wantedPeak := estimatedLPTPeakLoad(wanted, stats)
+	if wantedPeak <= 0 {
+		return wanted
+	}
+	tolerance := (wantedPeak/100)*skewCapPeakLoadTolerancePct +
+		((wantedPeak%100)*skewCapPeakLoadTolerancePct)/100
+	limit := wantedPeak + tolerance
+	for c := 1; c < wanted; c++ {
+		if estimatedLPTPeakLoad(c, stats) <= limit {
+			return c
+		}
+	}
+	return wanted
+}
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
@@ -125,6 +217,7 @@ func PlannedCheckerCountWithMemoryCache(
 		singleThreaded,
 		targetCount,
 		0,
+		topFileWeights{},
 		fileCount,
 		0,
 		options,
@@ -171,6 +264,7 @@ func PlannedCheckerCountForResourcesWithConcurrency(
 		singleThreaded,
 		targetCount,
 		0,
+		topFileWeights{},
 		fileCount,
 		0,
 		options,
@@ -190,10 +284,35 @@ func plannedCheckerCount(
 	gomaxprocs int,
 	memLimit sysmem.MemoryLimit,
 ) int {
+	return plannedCheckerCountWithSkew(
+		singleThreaded,
+		targetCount,
+		targetWeight,
+		topFileWeights{},
+		fileCount,
+		graphWeight,
+		options,
+		gomaxprocs,
+		memLimit,
+	)
+}
+
+func plannedCheckerCountWithSkew(
+	singleThreaded bool,
+	targetCount int,
+	targetWeight int64,
+	targetStats topFileWeights,
+	fileCount int,
+	graphWeight int64,
+	options *core.CompilerOptions,
+	gomaxprocs int,
+	memLimit sysmem.MemoryLimit,
+) int {
 	return plannedCheckerCountLazy(
 		singleThreaded,
 		targetCount,
 		targetWeight,
+		targetStats,
 		fileCount,
 		graphWeight,
 		options,
@@ -207,6 +326,7 @@ func plannedCheckerCountLazy(
 	singleThreaded bool,
 	targetCount int,
 	targetWeight int64,
+	targetStats topFileWeights,
 	fileCount int,
 	graphWeight int64,
 	options *core.CompilerOptions,
@@ -245,6 +365,10 @@ func plannedCheckerCountLazy(
 	if wanted <= 1 || maxWithoutMem <= 1 {
 		return 1
 	}
+	upper := skewCappedCheckerCount(min(wanted, maxWithoutMem), targetStats)
+	if upper <= 1 {
+		return 1
+	}
 	var memLimit sysmem.MemoryLimit
 	if resolveMemLimit != nil {
 		memLimit = resolveMemLimit()
@@ -256,7 +380,10 @@ func plannedCheckerCountLazy(
 		activePrograms = min(concurrentPrograms, MaxConcurrentProgramsForResources(memLimit, cpuCap))
 	}
 	memCap := maxCheckersForMemory(memLimit, effectiveGraphUnits, activePrograms)
-	return max(1, min(wanted, maxWithoutMem, memCap))
+	if memCap < upper {
+		return max(1, skewCappedCheckerCount(memCap, targetStats))
+	}
+	return max(1, upper)
 }
 
 func checkerEffectiveMemoryBytes(limit sysmem.MemoryLimit) uint64 {
@@ -366,17 +493,21 @@ func checkerTargetGrain(effectiveGraphUnits int64) int {
 }
 
 // NewReclaimableCheckerPoolFactory returns a CreateCheckerPool callback for
-// one-shot lint Programs that right-sizes checker count to targetCount and
-// target syntax weight, balances multi-checker slots across targetPaths via
-// deterministic Graham LPT, and supports post-native ShrinkToAnchor reclamation.
+// one-shot lint Programs that right-sizes checker count to targetCount, target
+// syntax weight, and dominant-file skew, partitions multi-checker slots across
+// targetPaths via weighted FENNEL import-graph locality (reducing to
+// deterministic Graham LPT when no import edges exist), lazily materializes
+// per-slot checkers on first borrow, and supports post-native ShrinkToAnchor
+// reclamation.
 func NewReclaimableCheckerPoolFactory(targetCount int, targetPaths []string) func(*compiler.Program) compiler.CheckerPool {
 	return NewRightSizedCheckerPoolFactory(targetCount, targetPaths, true)
 }
 
 // NewRightSizedCheckerPoolFactory returns a CreateCheckerPool callback that
-// right-sizes checker count to targetCount and active syntax weight.
-// When allowShrink is false (for example on multi-round --fix builds),
-// ShrinkToAnchor is a no-op while checker allocation still scales to targets.
+// right-sizes checker count to targetCount, active syntax weight, and
+// dominant-file skew. When allowShrink is false (for example on multi-round
+// --fix builds), ShrinkToAnchor is a no-op while checker allocation still
+// scales to targets and materializes each slot lazily on first access.
 func NewRightSizedCheckerPoolFactory(targetCount int, targetPaths []string, allowShrink bool) func(*compiler.Program) compiler.CheckerPool {
 	return NewRightSizedCheckerPoolFactoryWithMemoryCache(targetCount, targetPaths, allowShrink, nil)
 }
@@ -400,13 +531,14 @@ func NewRightSizedCheckerPoolFactoryWithMemoryCache(
 		var graphWeight int64
 		hasGraphWeight := false
 		var targetWeight int64
+		var targetStats topFileWeights
 		// Skip scanning the full source graph and resolving target weights when
 		// the checker count is already predetermined (single-threaded, explicit
 		// Checkers override, GOMAXPROCS<=1, or <=1 target file).
 		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && targetCount > 1 && len(files) > 1 {
 			graphWeight = sumFileSyntaxWeight(files)
 			hasGraphWeight = true
-			targetWeight = sumDirectTargetSyntaxWeight(raw, transferred)
+			targetWeight, targetStats = collectDirectTargetSyntaxWeight(raw, transferred, targetCount)
 		}
 		if memCache == nil {
 			memCache = &MemoryLimitCache{}
@@ -415,6 +547,7 @@ func NewRightSizedCheckerPoolFactoryWithMemoryCache(
 			raw.SingleThreaded(),
 			targetCount,
 			targetWeight,
+			targetStats,
 			len(files),
 			graphWeight,
 			opts,
@@ -439,13 +572,15 @@ func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.P
 // CreateCheckerPool callback for full-program checking (--type-check /
 // --type-check-only), sharing memCache across programs in the same load or
 // build. Demand is floored at max(minDemand, directRoots, checkedFiles) and
-// their syntax weight so checker count scales accurately for tiny subprojects,
-// giant-file projects, and thin-root projects with many transitive checked
-// files. Bound lint targets configured via ConfigureBoundTargets and remaining
-// semantically checked or declaration-eligible files are partitioned via
-// deterministic Graham LPT using separate per-phase weight vectors (lint,
-// semantic, declaration) so each file only contributes load to the passes that
-// process it.
+// their syntax weight (subject to dominant-file skew capping when all active
+// checked files are observed) so checker count scales accurately for tiny subprojects,
+// giant-file projects, skewed workloads, and thin-root projects with many
+// transitive checked files. Bound lint targets configured via
+// ConfigureBoundTargets and remaining semantically checked or declaration-
+// eligible files are partitioned via weighted FENNEL import-graph partitioning
+// using separate per-phase weight vectors (lint, semantic, declaration) so each
+// file only contributes load to the passes that process it while co-importing
+// clusters stay on the same checker.
 func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 	minDemand int,
 	allowShrink bool,
@@ -462,6 +597,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 		gomaxprocs := runtime.GOMAXPROCS(0)
 		checkedFiles := 0
 		var checkedWeight int64
+		var checkedStats topFileWeights
 		var graphWeight int64
 		hasGraphWeight := false
 		if !raw.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && len(files) > 1 {
@@ -476,9 +612,14 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 					(!raw.SkipTypeChecking(sf, false) || (emitDeclarations && isDeclarationDiagnosticEligible(raw, sf))) {
 					checkedFiles++
 					checkedWeight += w
+					checkedStats.add(w)
 				}
 			}
 			demand = max(demand, checkedFiles)
+		}
+		var effectiveStats topFileWeights
+		if checkedFiles >= demand && checkedStats.count > 0 {
+			effectiveStats = checkedStats
 		}
 		if memCache == nil {
 			memCache = &MemoryLimitCache{}
@@ -487,6 +628,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 			raw.SingleThreaded(),
 			demand,
 			checkedWeight,
+			effectiveStats,
 			len(files),
 			graphWeight,
 			opts,
@@ -498,6 +640,7 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 		pool.fullProgram = true
 		pool.minDemand = demand
 		pool.minDemandWeight = checkedWeight
+		pool.minDemandStats = effectiveStats
 		pool.graphWeight = graphWeight
 		pool.hasGraphWeight = hasGraphWeight
 		return pool
@@ -507,20 +650,23 @@ func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 type checkerSlot struct {
 	checker        *checker.Checker
 	retiredGlobals []*ast.Diagnostic
+	retired        bool
 	mu             sync.Mutex
 	unlock         func()
 }
 
 type checkerPoolView struct {
-	slots            []*checkerSlot
-	fileAssociations map[*ast.SourceFile]int
-	retiredGlobals   []*ast.Diagnostic
+	slots             []*checkerSlot
+	fileAssociations  map[*ast.SourceFile]int
+	retiredGlobals    []*ast.Diagnostic
+	hasGlobalBaseline bool
 }
 
 // reclaimableCheckerPool is a right-sized compiler.CheckerPool with zero-alloc
-// checker leases, deterministic Graham LPT syntax-weight partitioning across
-// selected lint targets, grouped program-wide diagnostic dispatch, and optional
-// post-native ShrinkToAnchor reclamation.
+// checker leases, lazy per-slot checker materialization, weighted FENNEL
+// import-graph partitioning across selected lint targets and full-program
+// passes, grouped program-wide diagnostic dispatch, and optional post-native
+// ShrinkToAnchor / per-shard reclamation.
 type reclaimableCheckerPool struct {
 	program            *compiler.Program
 	initMu             sync.Mutex
@@ -530,6 +676,7 @@ type reclaimableCheckerPool struct {
 	reclaimOnShardDone atomic.Bool
 	minDemand          int
 	minDemandWeight    int64
+	minDemandStats     topFileWeights
 	graphWeight        int64
 	hasGraphWeight     bool
 	memCache           *MemoryLimitCache
@@ -567,34 +714,46 @@ func (p *reclaimableCheckerPool) ConfigureBoundTargets(targetCount int, targetPa
 	files := p.program.SourceFiles()
 	opts := p.program.Options()
 	gomaxprocs := runtime.GOMAXPROCS(0)
-	demand := targetCount
-	if p.fullProgram {
-		demand = max(demand, p.minDemand)
-	}
 	var targetWeight int64
-	if !p.program.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && demand > 1 && len(files) > 1 {
-		if !p.hasGraphWeight {
+	var targetStats topFileWeights
+	if !p.program.SingleThreaded() && (opts == nil || opts.Checkers == nil) && gomaxprocs > 1 && len(files) > 1 {
+		needGraphWeight := targetCount > 1 || (p.fullProgram && p.minDemand > 1)
+		if needGraphWeight && !p.hasGraphWeight {
 			p.graphWeight = sumFileSyntaxWeight(files)
 			p.hasGraphWeight = true
 		}
-		targetWeight = sumDirectTargetSyntaxWeight(p.program, targetPaths)
-		if p.fullProgram {
-			targetWeight = max(targetWeight, p.minDemandWeight)
+		if targetCount > 1 {
+			targetWeight, targetStats = collectDirectTargetSyntaxWeight(p.program, targetPaths, targetCount)
 		}
-	} else if p.fullProgram {
-		targetWeight = p.minDemandWeight
 	}
-	p.configuredCount = max(1, plannedCheckerCountLazy(
+	boundCount := plannedCheckerCountLazy(
 		p.program.SingleThreaded(),
-		demand,
+		targetCount,
 		targetWeight,
+		targetStats,
 		len(files),
 		p.graphWeight,
 		opts,
 		gomaxprocs,
 		p.memCache.ConcurrentPrograms(),
 		p.memCache.Get,
-	))
+	)
+	if p.fullProgram {
+		fullCount := plannedCheckerCountLazy(
+			p.program.SingleThreaded(),
+			p.minDemand,
+			p.minDemandWeight,
+			p.minDemandStats,
+			len(files),
+			p.graphWeight,
+			opts,
+			gomaxprocs,
+			p.memCache.ConcurrentPrograms(),
+			p.memCache.Get,
+		)
+		boundCount = max(boundCount, fullCount)
+	}
+	p.configuredCount = max(1, boundCount)
 	p.targetPaths = slices.Clone(targetPaths)
 }
 
@@ -618,7 +777,7 @@ func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceF
 		}
 		idx := 0
 		if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
-			if mapped, ok := v.fileAssociations[file]; ok {
+			if mapped, ok := v.fileAssociations[file]; ok && mapped >= 0 && mapped < len(v.slots) {
 				idx = mapped
 			}
 		}
@@ -626,6 +785,9 @@ func (p *reclaimableCheckerPool) GetChecker(_ context.Context, file *ast.SourceF
 		slot.mu.Lock()
 		if p.view.Load() == v {
 			if slot.checker == nil {
+				// Ignore checker.NewChecker's returned internal mutex: EmitResolver
+				// locks &c.mu internally during GetDeclarationDiagnostics while
+				// newEmitHost holds the pool lease, so slot locks must be distinct.
 				slot.checker, _ = checker.NewChecker(p.program, nil)
 			}
 			return slot.checker, slot.unlock
@@ -675,6 +837,7 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) bool 
 					)
 				}
 				slot.checker = nil
+				slot.retired = true
 				reclaimed = true
 			}
 			slot.mu.Unlock()
@@ -698,6 +861,20 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 				v.slots[i].mu.Unlock()
 			}
 			continue
+		}
+		hasGlobalSource := v.hasGlobalBaseline || len(v.retiredGlobals) > 0
+		if !hasGlobalSource {
+			for _, slot := range v.slots {
+				if slot.checker != nil || slot.retired || len(slot.retiredGlobals) > 0 {
+					hasGlobalSource = true
+					break
+				}
+			}
+		}
+		if !hasGlobalSource && len(v.slots) > 0 {
+			// Lazily materialize a single slot to obtain program-wide initial
+			// global diagnostics without instantiating unused sibling slots.
+			v.slots[0].checker, _ = checker.NewChecker(p.program, nil)
 		}
 		perChecker := make([][]*ast.Diagnostic, 0, len(v.slots)*2+1)
 		if len(v.retiredGlobals) > 0 {
@@ -831,12 +1008,17 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 		}
 	}
 	retired := slices.Clone(v.retiredGlobals)
+	hasGlobalBaseline := v.hasGlobalBaseline
 	for i, slot := range v.slots {
 		if i != anchorIdx {
+			if slot.retired || len(slot.retiredGlobals) > 0 {
+				hasGlobalBaseline = true
+			}
 			if len(slot.retiredGlobals) > 0 {
 				retired = append(retired, slot.retiredGlobals...)
 			}
 			if slot.checker != nil {
+				hasGlobalBaseline = true
 				retired = append(retired, slot.checker.GetGlobalDiagnostics()...)
 			}
 		}
@@ -847,8 +1029,9 @@ func (p *reclaimableCheckerPool) ShrinkToAnchor(anchor *ast.SourceFile) {
 	p.configuredCount = 1
 	p.targetPaths = nil
 	p.view.Store(&checkerPoolView{
-		slots:          []*checkerSlot{v.slots[anchorIdx]},
-		retiredGlobals: retired,
+		slots:             []*checkerSlot{v.slots[anchorIdx]},
+		retiredGlobals:    retired,
+		hasGlobalBaseline: hasGlobalBaseline,
 	})
 	for i := len(v.slots) - 1; i >= 0; i-- {
 		v.slots[i].mu.Unlock()
@@ -868,26 +1051,19 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 		checkerCount = 1
 	}
 	slots := make([]*checkerSlot, checkerCount)
-	wg := core.NewWorkGroup(core.WorkGroupConcurrency(p.program.SingleThreaded() || checkerCount == 1))
 	for i := range checkerCount {
 		slot := &checkerSlot{}
 		slot.unlock = func() {
 			defer slot.mu.Unlock()
 			// A canceled tsgo checker is permanently tainted (subsequent
-			// checkNotCanceled calls panic), so replace it before releasing.
+			// checkNotCanceled calls panic), so clear it before releasing;
+			// the next GetChecker borrow lazily materializes a fresh checker.
 			if slot.checker != nil && slot.checker.WasCanceled() {
-				slot.checker, _ = checker.NewChecker(p.program, nil)
+				slot.checker = nil
 			}
 		}
 		slots[i] = slot
-		wg.Queue(func() {
-			// Ignore checker.NewChecker's returned internal mutex: EmitResolver
-			// locks &c.mu internally during GetDeclarationDiagnostics while
-			// newEmitHost holds the pool lease, so slot locks must be distinct.
-			slot.checker, _ = checker.NewChecker(p.program, nil)
-		})
 	}
-	wg.RunAndWait()
 
 	var fileAssociations map[*ast.SourceFile]int
 	if checkerCount > 1 && len(files) > 0 {
@@ -899,7 +1075,8 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 					return isDeclarationDiagnosticEligible(p.program, sf)
 				}
 			}
-			fileAssociations = partitionFullProgramFilesBySyntaxWeight(
+			fileAssociations = partitionFullProgramFilesWithFENNEL(
+				p.program,
 				files,
 				checkerCount,
 				targetFiles,
@@ -909,14 +1086,7 @@ func (p *reclaimableCheckerPool) initOrLoadView() *checkerPoolView {
 				isDeclarationEligible,
 			)
 		} else {
-			var isTarget func(*ast.SourceFile) bool
-			if len(targetFiles) > 0 {
-				isTarget = func(sf *ast.SourceFile) bool {
-					_, ok := targetFiles[sf]
-					return ok
-				}
-			}
-			fileAssociations = partitionFilesBySyntaxWeight(files, checkerCount, isTarget)
+			fileAssociations = partitionFilesWithFENNEL(p.program, files, checkerCount, targetFiles)
 		}
 	}
 	p.targetPaths = nil
@@ -986,12 +1156,15 @@ func sumFileSyntaxWeight(files []*ast.SourceFile) int64 {
 	return total
 }
 
-// sumDirectTargetSyntaxWeight sums syntax weight for targetPaths using only
-// direct SourceFile path lookups, avoiding canonical Realpath scans over
-// unselected program dependencies during pool sizing.
-func sumDirectTargetSyntaxWeight(raw *compiler.Program, targetPaths []string) int64 {
+// collectDirectTargetSyntaxWeight sums syntax weight and tracks the top
+// defaultMaxCheckers weights for targetPaths using only direct SourceFile path
+// lookups, avoiding canonical Realpath scans over unselected program
+// dependencies during pool sizing. Non-empty topFileWeights are returned only
+// when targetPaths accounts for all targetCount targets with zero unresolved
+// paths so partial/symlinked lookups never under-estimate unmeasured files.
+func collectDirectTargetSyntaxWeight(raw *compiler.Program, targetPaths []string, targetCount int) (int64, topFileWeights) {
 	if raw == nil || len(targetPaths) == 0 {
-		return 0
+		return 0, topFileWeights{}
 	}
 	cwd := raw.GetCurrentDirectory()
 	fsys := raw.Host().FS()
@@ -1004,16 +1177,22 @@ func sumDirectTargetSyntaxWeight(raw *compiler.Program, targetPaths []string) in
 		seen = make(map[*ast.SourceFile]struct{}, len(targetPaths))
 	}
 	var total int64
+	var stats topFileWeights
+	nonEmpty := 0
+	unmatched := 0
 	for _, rawPath := range targetPaths {
 		if rawPath == "" {
 			continue
 		}
+		nonEmpty++
 		rooted, ok := tryToRootedPath(rawPath, cwd)
 		if !ok {
+			unmatched++
 			continue
 		}
 		sf := raw.GetSourceFileByPath(caseSensitivity.PathKey(rooted))
 		if sf == nil {
+			unmatched++
 			continue
 		}
 		if seen != nil {
@@ -1022,9 +1201,14 @@ func sumDirectTargetSyntaxWeight(raw *compiler.Program, targetPaths []string) in
 			}
 			seen[sf] = struct{}{}
 		}
-		total += fileSyntaxWeight(sf)
+		w := fileSyntaxWeight(sf)
+		total += w
+		stats.add(w)
 	}
-	return total
+	if unmatched == 0 && nonEmpty >= targetCount && stats.count > 0 {
+		return total, stats
+	}
+	return total, topFileWeights{}
 }
 
 // isDeclarationDiagnosticEligible matches TypeScript's getDeclarationDiagnostics
@@ -1050,239 +1234,4 @@ func isDeclarationDiagnosticEligible(raw *compiler.Program, file *ast.SourceFile
 		sourcePath = canonical.PathKey()
 	}
 	return raw.GetProjectReferenceFromSource(sourcePath) == nil
-}
-
-type weightedSourceFile struct {
-	file          *ast.SourceFile
-	weight        int64
-	originalIndex int
-}
-
-// partitionFullProgramFilesBySyntaxWeight assigns full-program files across
-// checker slots via deterministic Graham LPT using separate per-phase weight
-// vectors (lint, semantic, declaration) so each file only counts toward the
-// passes that actually process it:
-//  1. bound lint targets (targetBucket) -> min lint weight, updating lint plus
-//     semantic and/or declaration weights if the file participates in those passes
-//  2. semantically checked declaration-eligible files (checkedDeclBucket) ->
-//     min projected combined two-pass peak load (max semantic + max declaration,
-//     tie-breaking on projected slot peak, then declaration and semantic weights),
-//     updating both
-//  3. semantically checked non-declaration files (checkedOtherBucket) ->
-//     min semantic weight, updating semantic weight only
-//  4. remaining declaration-eligible files that skip semantic checks, such as
-//     // @ts-nocheck sources (declarationBucket) -> min declaration weight,
-//     updating declaration weight only
-//
-// Keeping semantic and declaration weights orthogonal ensures heavy checked
-// libraries (bucket 3) cannot serialize declaration checks (buckets 2/4), and
-// unchecked declaration-only files (bucket 4) cannot serialize semantic checks
-// (bucket 3). When declaration emission is disabled (isDeclarationEligible == nil),
-// buckets 2 and 4 are empty and all remaining checked files balance in bucket 3.
-func partitionFullProgramFilesBySyntaxWeight(
-	files []*ast.SourceFile,
-	checkerCount int,
-	targetFiles map[*ast.SourceFile]struct{},
-	isChecked func(*ast.SourceFile) bool,
-	isDeclarationEligible func(*ast.SourceFile) bool,
-) map[*ast.SourceFile]int {
-	var (
-		targetBucket       []*ast.SourceFile
-		checkedDeclBucket  []*ast.SourceFile
-		checkedOtherBucket []*ast.SourceFile
-		declarationBucket  []*ast.SourceFile
-	)
-	if len(targetFiles) > 0 {
-		targetBucket = make([]*ast.SourceFile, 0, len(targetFiles))
-	}
-	for _, file := range files {
-		if file == nil {
-			continue
-		}
-		if len(targetFiles) > 0 {
-			if _, ok := targetFiles[file]; ok {
-				targetBucket = append(targetBucket, file)
-				continue
-			}
-		}
-		checked := isChecked != nil && isChecked(file)
-		declEligible := isDeclarationEligible != nil && isDeclarationEligible(file)
-		switch {
-		case checked && declEligible:
-			checkedDeclBucket = append(checkedDeclBucket, file)
-		case checked:
-			checkedOtherBucket = append(checkedOtherBucket, file)
-		case declEligible:
-			declarationBucket = append(declarationBucket, file)
-		}
-	}
-	totalAssigned := len(targetBucket) + len(checkedDeclBucket) + len(checkedOtherBucket) + len(declarationBucket)
-	if totalAssigned == 0 {
-		return partitionFilesBySyntaxWeight(files, checkerCount, nil)
-	}
-	associations := make(map[*ast.SourceFile]int, totalAssigned)
-	lintWeights := make([]int64, checkerCount)
-	semanticWeights := make([]int64, checkerCount)
-	declWeights := make([]int64, checkerCount)
-
-	for _, item := range sortFilesBySyntaxWeight(targetBucket) {
-		checked := isChecked != nil && isChecked(item.file)
-		declEligible := isDeclarationEligible != nil && isDeclarationEligible(item.file)
-		var tieBreak []int64
-		switch {
-		case checked:
-			tieBreak = semanticWeights
-		case declEligible:
-			tieBreak = declWeights
-		}
-		slot := minWeightSlot(lintWeights, tieBreak)
-		associations[item.file] = slot
-		lintWeights[slot] += item.weight
-		if checked {
-			semanticWeights[slot] += item.weight
-		}
-		if declEligible {
-			declWeights[slot] += item.weight
-		}
-	}
-	for _, item := range sortFilesBySyntaxWeight(checkedDeclBucket) {
-		slot := minCombinedPeakSlot(semanticWeights, declWeights, item.weight)
-		associations[item.file] = slot
-		semanticWeights[slot] += item.weight
-		declWeights[slot] += item.weight
-	}
-	assignWeightedBucket(associations, semanticWeights, checkedOtherBucket)
-	assignWeightedBucket(associations, declWeights, declarationBucket)
-	return associations
-}
-
-func sortFilesBySyntaxWeight(files []*ast.SourceFile) []weightedSourceFile {
-	if len(files) == 0 {
-		return nil
-	}
-	items := make([]weightedSourceFile, len(files))
-	for i, file := range files {
-		items[i] = weightedSourceFile{
-			file:          file,
-			weight:        fileSyntaxWeight(file),
-			originalIndex: i,
-		}
-	}
-	slices.SortFunc(items, func(a, b weightedSourceFile) int {
-		if c := cmp.Compare(b.weight, a.weight); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.originalIndex, b.originalIndex)
-	})
-	return items
-}
-
-func minWeightSlot(primary, secondary []int64) int {
-	bestSlot := 0
-	for slot := 1; slot < len(primary); slot++ {
-		if primary[slot] < primary[bestSlot] ||
-			(primary[slot] == primary[bestSlot] && secondary != nil && secondary[slot] < secondary[bestSlot]) {
-			bestSlot = slot
-		}
-	}
-	return bestSlot
-}
-
-// minCombinedPeakSlot chooses the slot minimizing the exact projected
-// sequential two-pass peak load (max_i semanticWeights[i] + max_i declWeights[i])
-// after placing a file of weight that participates in both the semantic and
-// declaration passes. Ties break on the candidate slot's projected peak load
-// max(semanticWeights[s]+weight, declWeights[s]+weight), then current
-// declaration weight, then current semantic weight, then lowest slot index.
-func minCombinedPeakSlot(semanticWeights, declWeights []int64, weight int64) int {
-	if len(semanticWeights) <= 1 || len(declWeights) != len(semanticWeights) {
-		return 0
-	}
-	curSemPeak := slices.Max(semanticWeights)
-	curDeclPeak := slices.Max(declWeights)
-
-	bestSlot := 0
-	bestCombinedPeak := max(curSemPeak, semanticWeights[0]+weight) + max(curDeclPeak, declWeights[0]+weight)
-	bestSlotPeak := max(semanticWeights[0]+weight, declWeights[0]+weight)
-	for slot := 1; slot < len(semanticWeights); slot++ {
-		nextSem := semanticWeights[slot] + weight
-		nextDecl := declWeights[slot] + weight
-		combinedPeak := max(curSemPeak, nextSem) + max(curDeclPeak, nextDecl)
-		slotPeak := max(nextSem, nextDecl)
-		if cmp.Or(
-			cmp.Compare(combinedPeak, bestCombinedPeak),
-			cmp.Compare(slotPeak, bestSlotPeak),
-			cmp.Compare(declWeights[slot], declWeights[bestSlot]),
-			cmp.Compare(semanticWeights[slot], semanticWeights[bestSlot]),
-		) < 0 {
-			bestSlot = slot
-			bestCombinedPeak = combinedPeak
-			bestSlotPeak = slotPeak
-		}
-	}
-	return bestSlot
-}
-
-// assignWeightedBucket assigns files to checker slots using deterministic
-// Longest Processing Time first (Graham LPT) greedy min-load scheduling,
-// accumulating assigned weights into slotWeights so subsequent buckets balance
-// combined load across all checkers.
-func assignWeightedBucket(
-	associations map[*ast.SourceFile]int,
-	slotWeights []int64,
-	files []*ast.SourceFile,
-) {
-	if len(files) == 0 || len(slotWeights) == 0 {
-		return
-	}
-	for _, item := range sortFilesBySyntaxWeight(files) {
-		slot := minWeightSlot(slotWeights, nil)
-		associations[item.file] = slot
-		slotWeights[slot] += item.weight
-	}
-}
-
-func partitionFilesBySyntaxWeight(
-	files []*ast.SourceFile,
-	checkerCount int,
-	isTarget func(*ast.SourceFile) bool,
-) map[*ast.SourceFile]int {
-	var (
-		primaryBucket []*ast.SourceFile
-		restBucket    []*ast.SourceFile
-	)
-	if isTarget != nil {
-		for _, file := range files {
-			if file == nil {
-				continue
-			}
-			if isTarget(file) {
-				primaryBucket = append(primaryBucket, file)
-			} else {
-				restBucket = append(restBucket, file)
-			}
-		}
-	}
-	if len(primaryBucket) == 0 {
-		restBucket = restBucket[:0]
-		for _, file := range files {
-			if file == nil {
-				continue
-			}
-			if !file.IsDeclarationFile {
-				primaryBucket = append(primaryBucket, file)
-			} else {
-				restBucket = append(restBucket, file)
-			}
-		}
-		if len(primaryBucket) == 0 {
-			primaryBucket = restBucket
-			restBucket = nil
-		}
-	}
-	associations := make(map[*ast.SourceFile]int, len(primaryBucket)+len(restBucket))
-	slotWeights := make([]int64, checkerCount)
-	assignWeightedBucket(associations, slotWeights, primaryBucket)
-	assignWeightedBucket(associations, slotWeights, restBucket)
-	return associations
 }

@@ -51,6 +51,33 @@ func HasInitializedReclaimableCheckersForTest(t *testing.T, raw *compiler.Progra
 	return pool.view.Load() != nil
 }
 
+// MaterializedReclaimableCheckerCountForTest returns the number of checker
+// slots in raw's reclaimableCheckerPool that currently hold a live
+// *checker.Checker instance without materializing any uninitialized slots.
+func MaterializedReclaimableCheckerCountForTest(t *testing.T, raw *compiler.Program) int {
+	t.Helper()
+	if raw == nil {
+		t.Fatal("expected non-nil *compiler.Program")
+	}
+	pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool)
+	if !ok || pool == nil {
+		t.Fatalf("expected *reclaimableCheckerPool, got %T", raw.GetCheckerPool())
+	}
+	v := pool.view.Load()
+	if v == nil {
+		return 0
+	}
+	count := 0
+	for _, slot := range v.slots {
+		slot.mu.Lock()
+		if slot.checker != nil {
+			count++
+		}
+		slot.mu.Unlock()
+	}
+	return count
+}
+
 func HasCachedResolvedModuleFileForTest(p *Program, fileName string) bool {
 	if !p.IsValid() {
 		return false
@@ -413,5 +440,228 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 	wantPer := uint64(checkerBaseMemoryBytes) + uint64(40)*uint64(checkerMemoryBytesPerGraphUnit)
 	if per, count := EstimatedCheckerMemoryBytes(typed); per != wantPer || count != defaultMaxCheckers {
 		t.Fatalf("EstimatedCheckerMemoryBytes(typed) = (%d, %d), want (%d, %d)", per, count, wantPer, defaultMaxCheckers)
+	}
+}
+
+func TestPlannedCheckerCountSkewCap(t *testing.T) {
+	const gib = uint64(1) << 30
+	mem16G := sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}
+	explicitFour := 4
+
+	makeStats := func(weights ...int64) topFileWeights {
+		var s topFileWeights
+		for _, w := range weights {
+			s.add(w)
+		}
+		return s
+	}
+	makeRepeatedStats := func(head []int64, tailCount int, tailWeight int64) topFileWeights {
+		var s topFileWeights
+		for _, w := range head {
+			s.add(w)
+		}
+		for range tailCount {
+			s.add(tailWeight)
+		}
+		return s
+	}
+
+	cases := []struct {
+		name       string
+		targets    int
+		stats      topFileWeights
+		files      int
+		opts       *core.CompilerOptions
+		gomaxprocs int
+		mem        sysmem.MemoryLimit
+		want       int
+	}{
+		{
+			name:       "balanced-64-files-keep-4",
+			targets:    64,
+			stats:      makeRepeatedStats(nil, 64, 100),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "1-giant-and-63-tiny-caps-at-2",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{2000}, 63, 10),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       2,
+		},
+		{
+			name:       "1-ultra-giant-over-95pct-caps-at-1",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{10000}, 63, 5),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       1,
+		},
+		{
+			name:       "1-giant-with-63-medium-keeps-4",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000}, 63, 40),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "1-giant-with-63-small-caps-at-3",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000}, 63, 20),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       3,
+		},
+		{
+			name:       "2-giants-and-62-tiny-caps-at-3",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000, 1000}, 62, 10),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       3,
+		},
+		{
+			name:       "2-giants-fitting-remainder-in-gap-caps-at-2",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000, 900}, 62, 1),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       2,
+		},
+		{
+			name:       "3-giants-and-61-medium-keeps-4",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000, 1000, 1000}, 61, 10),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "3-giants-and-61-tiny-within-tolerance-caps-at-3",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000, 1000, 1000}, 61, 1),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       3,
+		},
+		{
+			name:       "10-equal-giants-keep-4",
+			targets:    10,
+			stats:      makeRepeatedStats(nil, 10, 18000),
+			files:      500,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "1-giant-and-9-tiny-caps-at-1",
+			targets:    10,
+			stats:      makeRepeatedStats([]int64{180000}, 9, 10),
+			files:      500,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       1,
+		},
+		{
+			name:       "2-giants-and-8-tiny-caps-at-2",
+			targets:    10,
+			stats:      makeRepeatedStats([]int64{90000, 90000}, 8, 10),
+			files:      500,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       2,
+		},
+		{
+			name:       "4-giants-mem-capped-to-3-reduces-to-2",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{1000, 1000, 1000, 1000}, 60, 1),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        sysmem.MemoryLimit{Bytes: 512 << 20, Known: true}, // memCap=3 -> M(3)=2000 vs M(2)=2030 (1.5% <= 5%) -> 2
+			want:       2,
+		},
+		{
+			name:       "explicit-checkers-ignores-skew",
+			targets:    64,
+			stats:      makeRepeatedStats([]int64{10000}, 63, 5),
+			files:      64,
+			opts:       &core.CompilerOptions{Checkers: &explicitFour},
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "empty-stats-no-skew-cap",
+			targets:    64,
+			stats:      topFileWeights{},
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       4,
+		},
+		{
+			name:       "large-weights-overflow-safe",
+			targets:    64,
+			stats:      makeStats(math.MaxInt64/4, 100, 100, 100),
+			files:      64,
+			gomaxprocs: 8,
+			mem:        mem16G,
+			want:       1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := plannedCheckerCountWithSkew(
+				false,
+				tc.targets,
+				tc.stats.total,
+				tc.stats,
+				tc.files,
+				tc.stats.total,
+				tc.opts,
+				tc.gomaxprocs,
+				tc.mem,
+			)
+			if got != tc.want {
+				t.Fatalf("plannedCheckerCountWithSkew = %d, want %d (stats=%+v)", got, tc.want, tc.stats)
+			}
+		})
+	}
+
+	// When dominant-file skew caps upper down to 1, plannedCheckerCountLazy must
+	// return immediately without probing sysmem.EffectiveMemoryLimit.
+	var probes atomic.Int32
+	ultraSkew := makeRepeatedStats([]int64{10000}, 63, 5)
+	got := plannedCheckerCountLazy(
+		false,
+		64,
+		ultraSkew.total,
+		ultraSkew,
+		64,
+		ultraSkew.total,
+		nil,
+		8,
+		1,
+		func() sysmem.MemoryLimit {
+			probes.Add(1)
+			return mem16G
+		},
+	)
+	if got != 1 || probes.Load() != 0 {
+		t.Fatalf("ultra-skew plannedCheckerCountLazy = %d (probes=%d), want 1 (probes=0)", got, probes.Load())
 	}
 }

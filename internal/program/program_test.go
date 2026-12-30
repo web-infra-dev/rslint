@@ -2402,17 +2402,37 @@ func TestReclaimableCheckerPoolReplacesCanceledCheckerOnRelease(t *testing.T) {
 		t.Fatal("expected checker to record WasCanceled after canceled diagnostics call")
 	}
 	done1()
+	if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+		t.Fatalf("expected canceled checker to be lazily dropped on release, got %d materialized", got)
+	}
 
 	// Next lease MUST receive a fresh non-canceled checker and not panic on diagnostics.
 	c2, done2 := prog.TypeCheckerForFileExclusive(t.Context(), sf)
-	defer done2()
 	if c2 == c1 {
+		done2()
 		t.Fatal("expected reclaimableCheckerPool to replace canceled checker on release")
 	}
 	if c2.WasCanceled() {
+		done2()
 		t.Fatal("replacement checker unexpectedly marked WasCanceled")
 	}
 	_ = c2.GetSuggestionDiagnostics(t.Context(), sf)
+
+	// Re-cancel and verify GlobalDiagnostics after release cleanly materializes
+	// a fresh non-canceled checker instead of panicking or returning empty globals.
+	_ = c2.GetSuggestionDiagnostics(canceledCtx, sf)
+	if !c2.WasCanceled() {
+		done2()
+		t.Fatal("expected c2 to record WasCanceled")
+	}
+	done2()
+	if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+		t.Fatalf("expected second canceled checker to be lazily dropped, got %d materialized", got)
+	}
+	_ = prog.CompilerQueries().Diagnostics(t.Context(), lintprogram.GlobalDiagnostics, nil)
+	if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
+		t.Fatalf("expected GlobalDiagnostics after cancel release to materialize 1 fresh checker, got %d", got)
+	}
 }
 
 func TestProgramPackageNamesImmutableAcrossDiskManifestEdits(t *testing.T) {
@@ -5148,19 +5168,23 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 		}
 	})
 
-	t.Run("LPT balances skewed file sizes identically across root orders", func(t *testing.T) {
+	t.Run("LPT balances moderately skewed file sizes identically across root orders", func(t *testing.T) {
 		const skewRoot = "/reclaimable-skewed-lpt"
 		skewEntries := make(map[string]string, 64)
 		baseNames := make([]string, 0, 64)
+		var mediumSrc strings.Builder
+		for j := range 12 {
+			fmt.Fprintf(&mediumSrc, "export const value%d = %d;\n", j, j)
+		}
+		var largeSrc strings.Builder
+		for j := range 256 {
+			fmt.Fprintf(&largeSrc, "export const value%d = %d;\n", j, j)
+		}
 		for i := range 64 {
 			name := tspath.ResolvePath(skewRoot, fmt.Sprintf("mod_%02d.ts", i))
-			src := "export const value = 1;\n"
+			src := mediumSrc.String()
 			if i == 63 {
-				var b strings.Builder
-				for j := range 256 {
-					fmt.Fprintf(&b, "export const value%d = %d;\n", j, j)
-				}
-				src = b.String()
+				src = largeSrc.String()
 			}
 			skewEntries[name] = src
 			baseNames = append(baseNames, name)
@@ -5233,6 +5257,444 @@ func TestCompilerQueriesGlobalAndDeclarationDiagnosticsReclaimableParity(t *test
 			}
 		}
 	})
+
+	t.Run("Skew cap right-sizes dominant-file workloads identically across root orders", func(t *testing.T) {
+		const skewRoot = "/reclaimable-skew-cap"
+		skewEntries := make(map[string]string, 64)
+		baseNames := make([]string, 0, 64)
+		for i := range 64 {
+			name := tspath.ResolvePath(skewRoot, fmt.Sprintf("mod_%02d.ts", i))
+			src := "export const value = 1;\n"
+			if i == 63 {
+				var b strings.Builder
+				for j := range 256 {
+					fmt.Fprintf(&b, "export const value%d = %d;\n", j, j)
+				}
+				src = b.String()
+			}
+			skewEntries[name] = src
+			baseNames = append(baseNames, name)
+		}
+		makeOrder := func(order string) []string {
+			roots := slices.Clone(baseNames)
+			switch order {
+			case "large-last":
+				return roots
+			case "large-first":
+				slices.Reverse(roots)
+				return roots
+			case "large-middle":
+				large := roots[63]
+				copy(roots[33:], roots[32:63])
+				roots[32] = large
+				return roots
+			default:
+				t.Fatalf("unknown order %q", order)
+				return nil
+			}
+		}
+
+		for _, poolMode := range []string{"full-program", "targeted"} {
+			for _, order := range []string{"large-first", "large-middle", "large-last"} {
+				t.Run(poolMode+"/"+order, func(t *testing.T) {
+					roots := makeOrder(order)
+					skewFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), skewEntries)
+					skewHost := hostfs.CreateCompilerHost(skewRoot, skewFS)
+					skewOpts := &core.CompilerOptions{
+						Strict:       core.TSTrue,
+						Module:       core.ModuleKindESNext,
+						Target:       core.ScriptTargetES2022,
+						SkipLibCheck: core.TSTrue,
+					}
+					skewCfg := testParsedCommandLine(skewOpts, roots, skewHost)
+					var factory func(*compiler.Program) compiler.CheckerPool
+					if poolMode == "full-program" {
+						factory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots))
+					} else {
+						factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
+					}
+					skewRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, skewCfg, skewHost, false, factory)
+					if err != nil {
+						t.Fatalf("CreateProgram: %v", err)
+					}
+					skewProg := lintprogram.NewFromCompiler(skewRaw)
+					if poolMode == "full-program" {
+						skewProg.ConfigureReclaimableTargets(len(roots), roots)
+					}
+					// Total weight <= 2 * maxFileWeight, so 2 checkers already achieve the
+					// exact theoretical minimum peak load (maxFileWeight) without wasting
+					// 2 extra checker heaps.
+					if got := skewProg.ConfiguredCheckerCount(); got != 2 {
+						t.Fatalf("ConfiguredCheckerCount = %d, want 2", got)
+					}
+					counts := make(map[*checker.Checker]int, 2)
+					for _, name := range roots {
+						sf := skewProg.GetSourceFile(name)
+						c, release := skewProg.TypeCheckerForFile(ctx, sf)
+						counts[c]++
+						release()
+					}
+					groups := make([]int, 0, len(counts))
+					for _, count := range counts {
+						groups = append(groups, count)
+					}
+					slices.Sort(groups)
+					if !slices.Equal(groups, []int{1, 63}) {
+						t.Fatalf("%s %s distribution = %v, want [1 63]", poolMode, order, groups)
+					}
+				})
+			}
+		}
+
+		// Explicit compilerOptions.Checkers overrides dominant-file skew capping and
+		// still distributes the 63 small files evenly across the remaining 3 checkers.
+		four := 4
+		roots := makeOrder("large-last")
+		skewFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), skewEntries)
+		skewHost := hostfs.CreateCompilerHost(skewRoot, skewFS)
+		explicitCfg := testParsedCommandLine(&core.CompilerOptions{
+			Strict:       core.TSTrue,
+			Module:       core.ModuleKindESNext,
+			Target:       core.ScriptTargetES2022,
+			SkipLibCheck: core.TSTrue,
+			Checkers:     &four,
+		}, roots, skewHost)
+		explicitRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			explicitCfg,
+			skewHost,
+			false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram(explicit): %v", err)
+		}
+		explicitProg := lintprogram.NewFromCompiler(explicitRaw)
+		if got := explicitProg.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("explicit ConfiguredCheckerCount = %d, want 4", got)
+		}
+		counts := make(map[*checker.Checker]int, 4)
+		for _, name := range roots {
+			sf := explicitProg.GetSourceFile(name)
+			c, release := explicitProg.TypeCheckerForFile(ctx, sf)
+			counts[c]++
+			release()
+		}
+		groups := make([]int, 0, len(counts))
+		for _, count := range counts {
+			groups = append(groups, count)
+		}
+		slices.Sort(groups)
+		if !slices.Equal(groups, []int{1, 21, 21, 21}) {
+			t.Fatalf("explicit 4-checker skewed distribution = %v, want [1 21 21 21]", groups)
+		}
+	})
+}
+
+func TestReclaimableCheckerPoolLazySlotMaterialization(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+
+	const root = "/reclaimable-lazy-slots"
+	const fileCount = 64
+	files := make(map[string]string, fileCount)
+	names := make([]string, 0, fileCount)
+	for i := range fileCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+		names = append(names, p)
+		files[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+	}
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	four := 4
+	cfg := testParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+	ctx := t.Context()
+
+	t.Run("borrowing one file materializes only one of four slots", func(t *testing.T) {
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+		}
+		if lintprogram.HasInitializedReclaimableCheckersForTest(t, raw) {
+			t.Fatal("expected cold pool view to remain uninitialized before first borrow")
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("cold MaterializedReclaimableCheckerCountForTest = %d, want 0", got)
+		}
+
+		// Borrow one file -> only its single shard checker is materialized.
+		sf0 := prog.GetSourceFile(names[0])
+		c0, rel0 := prog.TypeCheckerForFileExclusive(ctx, sf0)
+		rel0()
+		if c0 == nil {
+			t.Fatal("expected non-nil checker on first borrow")
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
+			t.Fatalf("after 1 file borrow: materialized = %d, want 1", got)
+		}
+		if got := prog.ConfiguredCheckerCount(); got != 4 {
+			t.Fatalf("ConfiguredCheckerCount after 1 borrow = %d, want 4", got)
+		}
+
+		// Borrow a file mapped to a distinct shard -> exactly 2 materialized.
+		var secondChecker *checker.Checker
+		for _, name := range names[1:] {
+			sf := prog.GetSourceFile(name)
+			c, rel := prog.TypeCheckerForFileExclusive(ctx, sf)
+			rel()
+			if c != c0 {
+				secondChecker = c
+				break
+			}
+		}
+		if secondChecker == nil {
+			t.Fatal("expected at least one file mapped to a different checker shard")
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 2 {
+			t.Fatalf("after 2 distinct shard borrows: materialized = %d, want 2", got)
+		}
+	})
+
+	t.Run("cold GlobalDiagnostics materializes only one slot and stays zero after reclamation", func(t *testing.T) {
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+		prog.EnableNativeShardReclamation()
+
+		countTS2318 := func(diags []*ast.Diagnostic) int {
+			n := 0
+			for _, d := range diags {
+				if d != nil && d.Code() == 2318 {
+					n++
+				}
+			}
+			return n
+		}
+
+		before := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+		if got := countTS2318(before); got != 10 {
+			t.Fatalf("cold GlobalDiagnostics TS2318 count = %d, want 10", got)
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
+			t.Fatalf("cold GlobalDiagnostics materialized %d checkers, want 1", got)
+		}
+
+		// Reclaim slot 0 by finding a file assigned to slot 0 (which is the sole
+		// materialized checker) and reclaiming it.
+		var slot0SF *ast.SourceFile
+		for _, name := range names {
+			sf := prog.GetSourceFile(name)
+			if prog.ReclaimNativeShardChecker(sf) {
+				slot0SF = sf
+				break
+			}
+		}
+		if slot0SF == nil {
+			t.Fatal("failed to reclaim the lazily materialized slot 0 checker")
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("after reclaiming sole live slot: materialized = %d, want 0", got)
+		}
+
+		// GlobalDiagnostics after reclaiming all materialized slots must return
+		// retired globals without instantiating any new checker.
+		after := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+		if got := countTS2318(after); got != 10 {
+			t.Fatalf("post-reclaim GlobalDiagnostics TS2318 count = %d, want 10", got)
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("post-reclaim GlobalDiagnostics unexpectedly materialized %d checkers, want 0", got)
+		}
+	})
+
+	t.Run("ShrinkCheckersAfterNative on partially materialized pool retires live globals and stays lazy", func(t *testing.T) {
+		raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false, cfg, host, false,
+			lintprogram.NewReclaimableCheckerPoolFactory(len(names), names),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram: %v", err)
+		}
+		prog := lintprogram.NewFromCompiler(raw)
+
+		// Materialize only shard of names[0].
+		sf0 := prog.GetSourceFile(names[0])
+		c0, rel0 := prog.TypeCheckerForFileExclusive(ctx, sf0)
+		rel0()
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
+			t.Fatalf("materialized before shrink = %d, want 1", got)
+		}
+
+		// Pick an anchor mapped to a DIFFERENT shard without materializing it by
+		// checking names[1] (which under 4-slot balanced LPT lands on slot 1).
+		anchorSF := prog.GetSourceFile(names[1])
+		prog.ShrinkCheckersAfterNative(anchorSF)
+		if got := prog.ConfiguredCheckerCount(); got != 1 {
+			t.Fatalf("ConfiguredCheckerCount after shrink = %d, want 1", got)
+		}
+		// Anchor slot (slot 1) was never materialized, while slot 0 was dropped
+		// with its globals retired.
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("materialized after shrinking to cold anchor = %d, want 0", got)
+		}
+		globs := prog.CompilerQueries().Diagnostics(ctx, lintprogram.GlobalDiagnostics, nil)
+		ts2318 := 0
+		for _, d := range globs {
+			if d != nil && d.Code() == 2318 {
+				ts2318++
+			}
+		}
+		if ts2318 != 10 {
+			t.Fatalf("post-shrink GlobalDiagnostics TS2318 count = %d, want 10", ts2318)
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 0 {
+			t.Fatalf("post-shrink GlobalDiagnostics materialized %d checkers, want 0 (globals already retired)", got)
+		}
+
+		// Borrowing on the shrunk pool lazily materializes a fresh single checker.
+		cAfter, relAfter := prog.TypeCheckerForFileExclusive(ctx, sf0)
+		relAfter()
+		if cAfter == nil || cAfter == c0 {
+			t.Fatalf("post-shrink borrow returned %p (dropped slot0=%p), want fresh anchor checker", cAfter, c0)
+		}
+		if got := lintprogram.MaterializedReclaimableCheckerCountForTest(t, raw); got != 1 {
+			t.Fatalf("after post-shrink borrow: materialized = %d, want 1", got)
+		}
+	})
+}
+
+func TestReclaimableCheckerPoolFENNELLocalityParity(t *testing.T) {
+	previousGOMAXPROCS := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
+	lintprogram.SetCheckerPoolMemoryLimitForTest(t, sysmem.MemoryLimit{Bytes: 16 << 30, Known: true})
+
+	const root = "/reclaimable-fennel-locality-e2e"
+	const clusters = 4
+	const perCluster = 16
+	entries := make(map[string]string, clusters*perCluster)
+	roots := make([]string, 0, clusters*perCluster)
+	clusterPaths := make([][]string, clusters)
+	for cl := range clusters {
+		var barrel strings.Builder
+		for i := range perCluster - 1 {
+			p := tspath.ResolvePath(root, fmt.Sprintf("feat_%d/file_%02d.ts", cl, i))
+			var body strings.Builder
+			for prev := max(0, i-2); prev < i; prev++ {
+				fmt.Fprintf(&body, "import { fn_%d_%02d } from './file_%02d';\n", cl, prev, prev)
+			}
+			for line := range 6 + (perCluster - i) {
+				fmt.Fprintf(&body, "export const c%d_%02d_%d = %d;\n", cl, i, line, line)
+			}
+			// Inject one type error per cluster to verify diagnostic parity.
+			if i == perCluster-2 {
+				fmt.Fprintf(&body, "export const err_%d: string = %d;\n", cl, cl)
+			}
+			fmt.Fprintf(&body, "export function fn_%d_%02d(x: number): number { return x + %d", cl, i, i)
+			for prev := max(0, i-2); prev < i; prev++ {
+				fmt.Fprintf(&body, " + fn_%d_%02d(x)", cl, prev)
+			}
+			body.WriteString("; }\n")
+			entries[p] = body.String()
+			roots = append(roots, p)
+			clusterPaths[cl] = append(clusterPaths[cl], p)
+			fmt.Fprintf(&barrel, "export { fn_%d_%02d } from './file_%02d';\n", cl, i, i)
+		}
+		bp := tspath.ResolvePath(root, fmt.Sprintf("feat_%d/index.ts", cl))
+		entries[bp] = barrel.String()
+		roots = append(roots, bp)
+		clusterPaths[cl] = append(clusterPaths[cl], bp)
+	}
+
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	opts := &core.CompilerOptions{
+		Strict:       core.TSTrue,
+		Module:       core.ModuleKindESNext,
+		Target:       core.ScriptTargetES2022,
+		Declaration:  core.TSTrue,
+		SkipLibCheck: core.TSTrue,
+	}
+	ctx := t.Context()
+
+	baseCfg := testParsedCommandLine(opts, roots, host)
+	baseRaw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, baseCfg, host, false, nil)
+	if err != nil {
+		t.Fatalf("baseline CreateProgram: %v", err)
+	}
+	baseProg := lintprogram.NewFromCompiler(baseRaw)
+	wantDiags := baseProg.NoEmitDiagnostics(ctx)
+	if len(wantDiags) != clusters {
+		t.Fatalf("baseline NoEmitDiagnostics = %d, want %d", len(wantDiags), clusters)
+	}
+
+	for _, mode := range []string{"targeted", "full-program"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testParsedCommandLine(opts, roots, host)
+			var factory func(*compiler.Program) compiler.CheckerPool
+			if mode == "full-program" {
+				factory = lintprogram.NewFullProgramReclaimableCheckerPoolFactory(len(roots))
+			} else {
+				factory = lintprogram.NewReclaimableCheckerPoolFactory(len(roots), roots)
+			}
+			raw, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, factory)
+			if err != nil {
+				t.Fatalf("CreateProgram(%s): %v", mode, err)
+			}
+			prog := lintprogram.NewFromCompiler(raw)
+			if got := prog.ConfiguredCheckerCount(); got != 4 {
+				t.Fatalf("ConfiguredCheckerCount = %d, want 4", got)
+			}
+
+			gotDiags := prog.NoEmitDiagnostics(ctx)
+			if len(gotDiags) != len(wantDiags) {
+				t.Fatalf("NoEmitDiagnostics count = %d, want %d", len(gotDiags), len(wantDiags))
+			}
+
+			// Verify all 4 checkers are active and each cluster stays predominantly
+			// on a single checker (high locality + balanced load).
+			byChecker := make(map[*checker.Checker]int, 4)
+			sameClusterHits := 0
+			totalFiles := 0
+			for cl := range clusters {
+				clCounts := make(map[*checker.Checker]int, 4)
+				for _, p := range clusterPaths[cl] {
+					sf := prog.GetSourceFile(p)
+					c, rel := prog.TypeCheckerForFileExclusive(ctx, sf)
+					rel()
+					byChecker[c]++
+					clCounts[c]++
+					totalFiles++
+				}
+				maxInCluster := 0
+				for _, cnt := range clCounts {
+					if cnt > maxInCluster {
+						maxInCluster = cnt
+					}
+				}
+				sameClusterHits += maxInCluster
+			}
+			if len(byChecker) != 4 {
+				t.Fatalf("expected 4 active checkers, got %d", len(byChecker))
+			}
+			if sameClusterHits*100 < totalFiles*90 {
+				t.Fatalf("FENNEL cluster cohesion = %d/%d (%.1f%%), want >= 90%%",
+					sameClusterHits, totalFiles, float64(sameClusterHits)*100/float64(totalFiles))
+			}
+		})
+	}
 }
 
 type countingExternalGlobalPool struct {
