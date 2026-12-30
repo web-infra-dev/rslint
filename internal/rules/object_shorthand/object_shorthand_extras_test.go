@@ -174,6 +174,18 @@ function make() {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Control for function-local `type arguments = string;` removed:
+			// without the type-only declaration, `make`'s implicit `arguments`
+			// remains value-capable and binds `keyof typeof arguments`.
+			{
+				Code: `export function make() {
+  return {
+    create: () => { return { ["length" as keyof typeof arguments]() {} }; }
+  };
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -497,6 +509,45 @@ function make(options = {
 }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 2, Column: 3},
+				},
+			},
+			// TypeQuery referencing an explicit outer `declare namespace arguments`:
+			// keep ESLint's diagnostic while withholding the autofix (converting `key`
+			// to a method introduces `arguments: IArguments` and causes TS2339 on
+			// `typeof arguments.method`).
+			{
+				Code: `declare namespace arguments { const method: string; }
+declare function route(config: { key(): string }): any;
+export class Controller {
+  @route({ key: (): typeof arguments.method => { return "GET"; } })
+  index() {}
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 4, Column: 12},
+				},
+			},
+			// Function-local type-only `type arguments = string;` makes `make`'s
+			// `arguments` variable non-value in @typescript-eslint/scope-manager,
+			// so `keyof typeof arguments` does not bind to `make` and reports + autofixes.
+			{
+				Code: `export function make() {
+  type arguments = string;
+  return {
+    create: () => { return { ["length" as keyof typeof arguments]() {} }; }
+  };
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output: []string{`export function make() {
+  type arguments = string;
+  return {
+    create() { return { ["length" as keyof typeof arguments]() {} }; }
+  };
+}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 4, Column: 5},
 				},
 			},
 			// methodsIgnorePattern cached via OptionCache still filters matching names and flags others.

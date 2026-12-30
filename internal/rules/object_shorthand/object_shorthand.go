@@ -295,6 +295,28 @@ func nearestNonArrowFunctionBody(node *ast.Node) *ast.Node {
 	return nil
 }
 
+// nearestNonArrowFunctionBodyWithValueArguments returns the nearest enclosing
+// non-arrow function whose body encloses node AND whose `arguments` variable is
+// value-capable in @typescript-eslint/scope-manager (i.e. not shadowed solely
+// by a type-only `type arguments` / `interface arguments` / `<arguments>`
+// declaration in that function's locals).
+func nearestNonArrowFunctionBodyWithValueArguments(node *ast.Node) *ast.Node {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if isNonArrowFunction(cur) {
+			if body := cur.Body(); body != nil && node.Pos() >= body.Pos() && node.End() <= body.End() {
+				if locals := cur.Locals(); locals != nil {
+					if local := locals.Get("arguments"); local != nil &&
+						local.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) == 0 {
+						continue
+					}
+				}
+				return cur
+			}
+		}
+	}
+	return nil
+}
+
 // isArgumentsIdentifier reports whether the node is an Identifier whose
 // text is literally "arguments". The caller decides whether it is a real
 // reference (see classifyArgumentsReference).
@@ -514,10 +536,12 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		}
 		// In @typescript-eslint/scope-manager, FunctionScope.isValidResolution
 		// rejects resolving a TypeQuery preceding `fn.body` (e.g. in a default
-		// parameter initializer) to `fn`'s implicit `arguments`, falling through
-		// to any outer enclosing function body, non-module Program binding, or
-		// enabled global.
-		if nearestNonArrowFunctionBody(node) != nil {
+		// parameter initializer) to `fn`'s implicit `arguments`, and a
+		// function-local type-only `arguments` declaration makes `fn`'s
+		// `arguments` variable non-value (`isValueVariable == false`). Walk
+		// outward to any further enclosing function body with a value-capable
+		// `arguments`, or fall through to a non-module Program binding / global.
+		if nearestNonArrowFunctionBodyWithValueArguments(node) != nil {
 			return true, nil, nil
 		}
 		if !ctx.Refs.HasNonGlobalProgramScope() {
@@ -533,8 +557,13 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		}
 		return false, nil, nil
 	}
+	// For explicit authored bindings, both runtime value references and
+	// TypeQuery (`typeof arguments...`) resolve in value space: converting the
+	// arrow to a method introduces `arguments: IArguments` and breaks
+	// references to outer bindings (runtime shadowing or TS2339 on namespace
+	// members), so use `isValueRef` rather than `isRuntimeValueRef`.
 	if bindingScope == nil {
-		if isRuntimeValueRef {
+		if isValueRef {
 			return false, ctx.SourceFile.AsNode(), nil
 		}
 		return false, nil, nil
@@ -543,7 +572,7 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		if !ctx.Refs.HasNonGlobalProgramScope() {
 			return true, nil, nil
 		}
-		if isRuntimeValueRef {
+		if isValueRef {
 			return false, bindingScope, nil
 		}
 		return false, nil, nil
@@ -551,7 +580,7 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 	if isNonArrowFunction(bindingScope) {
 		return true, nil, nil
 	}
-	if !isRuntimeValueRef {
+	if !isValueRef {
 		return false, nil, nil
 	}
 	if isSafeLocalArgumentsBinding(sym) {
