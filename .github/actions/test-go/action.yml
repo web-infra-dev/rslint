@@ -70,14 +70,13 @@ runs:
       if: runner.os == 'Linux' && steps.selection.outputs.run-rule-contracts == 'true'
       shell: bash
       run: |
-        go test -gcflags=all=-dwarf=false '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
+        python3 .github/measure-io.py contracts go test -gcflags=all=-dwarf=false '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
           -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
 
     - name: Unit Test (Linux / Darwin)
       if: runner.os != 'Windows' && steps.selection.outputs.mode != 'skip'
       shell: bash
       run: |
-        if [[ "$RUNNER_OS" == Linux ]]; then export GOMAXPROCS=16; fi
         packages=()
         while IFS= read -r package || [[ -n "$package" ]]; do
           if [[ -n "$package" ]]; then packages+=("$package"); fi
@@ -93,7 +92,11 @@ runs:
           go_args+=(-vet=off)
         fi
         started_at=$(date +%s)
-        go test "${go_args[@]}" "${packages[@]}"
+        command_prefix=()
+        if [[ "$RUNNER_OS" == Linux ]]; then
+          command_prefix=(python3 .github/measure-io.py go-test)
+        fi
+        "${command_prefix[@]}" go test "${go_args[@]}" "${packages[@]}"
         echo "Go tests completed: targets=${#packages[@]}, elapsed_seconds=$(( $(date +%s) - started_at ))"
 
     - name: Unit Test (Windows)
@@ -103,8 +106,6 @@ runs:
         # Honor full-suite fallbacks from package selection.
         GO_TEST_MODE: ${{ steps.selection.outputs.mode }}
         ACTION_PATH: ${{ github.action_path }}
-        # Keep the existing default concurrency when runner quotas are unavailable.
-        GOMAXPROCS: 16
       run: |
         $targetsFile = Join-Path $env:RUNNER_TEMP 'go-test-packages.txt'
         $targets = @(Get-Content $targetsFile | Where-Object { $_.Trim() -ne '' })
@@ -118,7 +119,7 @@ runs:
         $packageParallelism = [int]$env:GOMAXPROCS
         $cpuLimit = 0
         if ([int]::TryParse($env:cpu_limit, [ref]$cpuLimit) -and $cpuLimit -gt 0) {
-          $packageParallelism = $cpuLimit
+          $packageParallelism = [Math]::Min($cpuLimit, $packageParallelism)
           $env:GOMAXPROCS = "$packageParallelism"
           $parallelArgs = @("-p=$packageParallelism")
         } elseif ($env:cpu_limit) {

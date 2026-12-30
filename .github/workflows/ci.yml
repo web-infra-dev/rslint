@@ -20,6 +20,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.ref_name != 'main' }}
 
+env:
+  GOMAXPROCS: 4
+
 jobs:
   changes:
     name: Detect changes
@@ -139,10 +142,10 @@ jobs:
 
       # Generate metadata required by the package build and downstream tests.
       - name: Dump rule schemas
-        run: go run ./tools/dump_rule_schemas > packages/rslint/rule-schemas.json
+        run: python3 .github/measure-io.py schemas go run ./tools/dump_rule_schemas > packages/rslint/rule-schemas.json
 
       - name: Build
-        run: pnpm run build
+        run: python3 .github/measure-io.py npm-build pnpm run build
 
       # `Build` already compiled every package behind ./cmd/rslint, and the
       # release addon was placed in its host platform package above. The Go
@@ -152,7 +155,7 @@ jobs:
         env:
           BINARY_SIZE_GO_VERSION: ${{ matrix.go-version }}
         run: |
-          go build -ldflags="-s -w" -o "${RUNNER_TEMP}/rslint-release" ./cmd/rslint
+          python3 .github/measure-io.py relink go build -ldflags="-s -w" -o "${RUNNER_TEMP}/rslint-release" ./cmd/rslint
           node scripts/binary-size.mjs record \
             "${RUNNER_TEMP}/rslint-release" \
             "npm/rslint/linux-x64-gnu/rslint.linux-x64-gnu.node" \
@@ -291,6 +294,7 @@ jobs:
           $goFlags = @('-gcflags=all=-dwarf=false')
           $cpuLimit = 0
           if ([int]::TryParse($env:cpu_limit, [ref]$cpuLimit) -and $cpuLimit -gt 0) {
+            $cpuLimit = [Math]::Min($cpuLimit, [int]$env:GOMAXPROCS)
             $env:GOMAXPROCS = "$cpuLimit"
             "GOMAXPROCS=$cpuLimit" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
             $goFlags += "-p=$cpuLimit"
@@ -347,7 +351,7 @@ jobs:
       - name: Build
         run: |
           pnpm --filter '@rslint/core' build:js
-          pnpm --filter '@rslint/wasm' build
+          python3 .github/measure-io.py wasm pnpm --filter '@rslint/wasm' build
   test-rust:
     name: Test Rust
     needs: changes
