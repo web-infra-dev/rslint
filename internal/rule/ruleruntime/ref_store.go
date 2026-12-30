@@ -165,7 +165,7 @@ func (s *RefStore) referencesInConfinedContainer(sym *ast.Symbol, container *ast
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
 		if n.Kind == ast.KindIdentifier {
-			if n.AsIdentifier().Text == name && scope.IsReferenceIdentifier(n) && s.resolveCandidateSymbol(n) == sym {
+			if n.AsIdentifier().Text == name && scope.IsReferenceIdentifierInFile(s.sourceFile, n) && s.resolveCandidateSymbol(n) == sym {
 				result = append(result, n)
 			}
 			return false
@@ -326,7 +326,7 @@ func sharesDeclaration(a, b *ast.Symbol) bool {
 // intrinsic JSX tags — see scope.IsReferenceIdentifier) and for names that don't
 // resolve to any symbol.
 func (s *RefStore) Resolve(node *ast.Node) *ast.Symbol {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return nil
 	}
 	return s.resolveReference(node, referenceMeaning(node))
@@ -342,7 +342,7 @@ func (s *RefStore) Resolve(node *ast.Node) *ast.Symbol {
 // symbol itself is returned so callers can still tell whether its declaration
 // belongs to the linted file.
 func (s *RefStore) ResolveTypeOrNamespace(node *ast.Node) *ast.Symbol {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return nil
 	}
 	semanticMeaning := scope.TypeScriptReferenceMeaning(node)
@@ -386,7 +386,7 @@ func (s *RefStore) resolveReference(node *ast.Node, meaning ast.SymbolFlags) *as
 // their answer must not change merely because rslint happened to construct a
 // TypeChecker for the file.
 func (s *RefStore) ResolveInFile(node *ast.Node) *ast.Symbol {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return nil
 	}
 	sym, _ := s.binderReferenceSymbol(node, referenceMeaning(node))
@@ -399,7 +399,7 @@ func (s *RefStore) ResolveInFile(node *ast.Node) *ast.Symbol {
 // independently be type-capable, value-capable, or both. Like ResolveInFile,
 // it never consults the TypeChecker or declarations outside this source file.
 func (s *RefStore) ResolveInFileWithMeaning(node *ast.Node, meaning ast.SymbolFlags) *ast.Symbol {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return nil
 	}
 	sym, _ := s.binderReferenceSymbol(node, meaning)
@@ -437,7 +437,7 @@ func (s *RefStore) HasImplicitWrapperBinding(name string) bool {
 // resolved file wrapper. It never consults the TypeChecker and does not
 // manufacture an ast.Symbol for an implicit binding.
 func (s *RefStore) IsDefinedInFile(node *ast.Node) bool {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return false
 	}
 	if sym, _ := s.binderReferenceSymbol(node, referenceMeaning(node)); sym != nil {
@@ -1165,7 +1165,7 @@ func hasAuthoredProgramDeclaration(symbol *ast.Symbol, sf *ast.SourceFile) bool 
 // IsGlobalReference is IsGlobalNameReference using the declaration-space
 // meaning implied by node's syntactic reference position.
 func (s *RefStore) IsGlobalReference(node *ast.Node) bool {
-	if s == nil || !scope.IsReferenceIdentifier(node) {
+	if s == nil || !scope.IsReferenceIdentifierInFile(s.sourceFile, node) {
 		return false
 	}
 	meaning := referenceMeaning(node)
@@ -1344,7 +1344,7 @@ func (s *RefStore) collectCandidates() {
 	s.refs = make(map[*ast.Symbol][]*ast.Node)
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
-		if scope.IsReferenceIdentifier(n) {
+		if scope.IsReferenceIdentifierInFile(s.sourceFile, n) {
 			text := n.AsIdentifier().Text
 			s.candidates[text] = append(s.candidates[text], n)
 		}

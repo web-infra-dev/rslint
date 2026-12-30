@@ -20,6 +20,13 @@ func IsReferenceIdentifier(id *ast.Node) bool {
 	return isReferenceIdentifier(id, nil)
 }
 
+// IsReferenceIdentifierInFile matches IsReferenceIdentifier while using
+// sourceFile's cached ImportType span index to avoid parent walks for
+// type-position identifiers when the caller already holds the owning file.
+func IsReferenceIdentifierInFile(sourceFile *ast.SourceFile, id *ast.Node) bool {
+	return isReferenceIdentifier(id, sourceFile)
+}
+
 func isReferenceIdentifier(id *ast.Node, sourceFile *ast.SourceFile) bool {
 	if id == nil || id.Kind != ast.KindIdentifier {
 		return false

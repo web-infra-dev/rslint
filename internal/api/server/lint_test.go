@@ -4143,3 +4143,155 @@ func TestOverlayManifestFSPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleLint_FrozenSourceMappingsAndTakeDiagnosticsPreserveOutput(t *testing.T) {
+	root := t.TempDir()
+	realPath := filepath.Join(root, "real.ts")
+	aliasPath := filepath.Join(root, "alias.ts")
+	const initialSource = "let value = 1;\nconsole.log(value);\n"
+	const fixedSource = "const value = 1;\nconsole.log(value);\n"
+
+	writeProgramTestFiles(t, root, map[string]string{
+		"real.ts":       initialSource,
+		"tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["real.ts"]}`,
+	})
+
+	t.Run("native_only_lint_and_fix", func(t *testing.T) {
+		cfg := json.RawMessage(`[{
+			"files": ["**/*.ts"],
+			"languageOptions": {"parserOptions": {"project": ["./tsconfig.json"]}},
+			"rules": {
+				"prefer-const": "error",
+				"no-console": "warn"
+			}
+		}]`)
+
+		lintResp, err := (&Handler{}).handleLint(context.Background(), api.LintRequest{
+			Files:            []string{aliasPath},
+			CanonicalFiles:   []string{realPath},
+			FileContents:     map[string]string{aliasPath: initialSource},
+			Config:           cfg,
+			ConfigDirectory:  root,
+			WorkingDirectory: root,
+			Fix:              false,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("Fix=false failed: %v", err)
+		}
+		if lintResp.ErrorCount != 1 || lintResp.WarningCount != 1 || lintResp.FixableErrorCount != 1 || lintResp.FixableWarningCount != 0 {
+			t.Fatalf("Fix=false counts = (err=%d warn=%d fixErr=%d fixWarn=%d), want (1, 1, 1, 0)",
+				lintResp.ErrorCount, lintResp.WarningCount, lintResp.FixableErrorCount, lintResp.FixableWarningCount)
+		}
+		if len(lintResp.Diagnostics) != 2 ||
+			lintResp.Diagnostics[0].RuleName != "prefer-const" || lintResp.Diagnostics[0].FilePath != "alias.ts" ||
+			lintResp.Diagnostics[1].RuleName != "no-console" || lintResp.Diagnostics[1].FilePath != "alias.ts" {
+			t.Fatalf("Fix=false diagnostics = %+v", lintResp.Diagnostics)
+		}
+		if !reflect.DeepEqual(lintResp.LintedFiles, []string{"alias.ts"}) {
+			t.Fatalf("Fix=false LintedFiles = %v, want [alias.ts]", lintResp.LintedFiles)
+		}
+		if lintResp.Output != nil {
+			t.Fatalf("Fix=false Output = %v, want nil", lintResp.Output)
+		}
+
+		fixResp, err := (&Handler{}).handleLint(context.Background(), api.LintRequest{
+			Files:            []string{aliasPath},
+			CanonicalFiles:   []string{realPath},
+			FileContents:     map[string]string{aliasPath: initialSource},
+			Config:           cfg,
+			ConfigDirectory:  root,
+			WorkingDirectory: root,
+			Fix:              true,
+		}, nil, nil)
+		if err != nil {
+			t.Fatalf("Fix=true failed: %v", err)
+		}
+		if fixResp.ErrorCount != 0 || fixResp.WarningCount != 1 || fixResp.FixableErrorCount != 0 {
+			t.Fatalf("Fix=true counts = (err=%d warn=%d fixErr=%d), want (0, 1, 0)",
+				fixResp.ErrorCount, fixResp.WarningCount, fixResp.FixableErrorCount)
+		}
+		if len(fixResp.Diagnostics) != 1 ||
+			fixResp.Diagnostics[0].RuleName != "no-console" || fixResp.Diagnostics[0].FilePath != "alias.ts" {
+			t.Fatalf("Fix=true diagnostics = %+v, want single no-console diagnostic on alias.ts", fixResp.Diagnostics)
+		}
+		if got := fixResp.Output["alias.ts"]; got != fixedSource {
+			t.Fatalf("Fix=true Output[alias.ts] = %q, want %q", got, fixedSource)
+		}
+		if !reflect.DeepEqual(fixResp.LintedFiles, []string{"alias.ts"}) {
+			t.Fatalf("Fix=true LintedFiles = %v, want [alias.ts]", fixResp.LintedFiles)
+		}
+	})
+
+	t.Run("native_and_plugin_joined_lint_and_fix", func(t *testing.T) {
+		cfg := json.RawMessage(`[{
+			"files": ["**/*.ts"],
+			"plugins": ["community"],
+			"languageOptions": {"parserOptions": {"project": ["./tsconfig.json"]}},
+			"rules": {
+				"prefer-const": "error",
+				"community/note": "warn"
+			}
+		}]`)
+		dispatch := linter.EslintPluginDispatchFunc(func(_ context.Context, request linter.EslintPluginLintRequest) (*linter.EslintPluginLintResult, error) {
+			results := make([]linter.EslintPluginFileResult, 0, len(request.Files))
+			for _, f := range request.Files {
+				results = append(results, linter.EslintPluginFileResult{
+					FilePath: f.Path,
+					Diagnostics: []linter.EslintPluginDiagnostic{{
+						RuleName: "community/note",
+						Message:  "plugin warning",
+						StartPos: 0,
+						EndPos:   3,
+					}},
+				})
+			}
+			return &linter.EslintPluginLintResult{Results: results}, nil
+		})
+		plugins := []api.EslintPluginEntry{{Prefix: "community", RuleNames: []string{"note"}}}
+
+		lintResp, err := (&Handler{}).handleLint(context.Background(), api.LintRequest{
+			Files:            []string{aliasPath},
+			CanonicalFiles:   []string{realPath},
+			FileContents:     map[string]string{aliasPath: initialSource},
+			Config:           cfg,
+			ConfigDirectory:  root,
+			WorkingDirectory: root,
+			EslintPlugins:    plugins,
+			Fix:              false,
+		}, dispatch, nil)
+		if err != nil {
+			t.Fatalf("joined Fix=false failed: %v", err)
+		}
+		if lintResp.ErrorCount != 1 || lintResp.WarningCount != 1 || len(lintResp.Diagnostics) != 2 {
+			t.Fatalf("joined Fix=false = (err=%d warn=%d diags=%+v), want 1 error + 1 plugin warning",
+				lintResp.ErrorCount, lintResp.WarningCount, lintResp.Diagnostics)
+		}
+		for _, diag := range lintResp.Diagnostics {
+			if diag.FilePath != "alias.ts" {
+				t.Fatalf("joined Fix=false diag FilePath = %q, want alias.ts", diag.FilePath)
+			}
+		}
+
+		fixResp, err := (&Handler{}).handleLint(context.Background(), api.LintRequest{
+			Files:            []string{aliasPath},
+			CanonicalFiles:   []string{realPath},
+			FileContents:     map[string]string{aliasPath: initialSource},
+			Config:           cfg,
+			ConfigDirectory:  root,
+			WorkingDirectory: root,
+			EslintPlugins:    plugins,
+			Fix:              true,
+		}, dispatch, nil)
+		if err != nil {
+			t.Fatalf("joined Fix=true failed: %v", err)
+		}
+		if fixResp.ErrorCount != 0 || fixResp.WarningCount != 1 || len(fixResp.Diagnostics) != 1 ||
+			fixResp.Diagnostics[0].RuleName != "community/note" || fixResp.Diagnostics[0].FilePath != "alias.ts" {
+			t.Fatalf("joined Fix=true = (err=%d warn=%d diags=%+v), want single plugin warning on alias.ts",
+				fixResp.ErrorCount, fixResp.WarningCount, fixResp.Diagnostics)
+		}
+		if got := fixResp.Output["alias.ts"]; got != fixedSource {
+			t.Fatalf("joined Fix=true Output[alias.ts] = %q, want %q", got, fixedSource)
+		}
+	})
+}

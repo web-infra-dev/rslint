@@ -635,7 +635,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		if h != nil && h.onGenerationPrograms != nil {
 			h.onGenerationPrograms(binding.Programs)
 		}
-		fileConfigResolver := configResolver.WithSourceMappings(binding.LintTargetBySourcePath, generationFS, true)
+		fileConfigResolver := configResolver.WithFrozenSourceMappings(binding.LintTargetBySourcePath, generationFS)
 		targetPathForSourcePath := func(sourcePath string) string {
 			if lintTarget, bound := fileConfigResolver.TargetForSourcePath(sourcePath); bound {
 				return lintTarget.Path
@@ -901,7 +901,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		}
 		return nil, fmt.Errorf("error running linter: %w", err)
 	}
-	diagnostics, complete := pipelineResult.Observation.CompleteDiagnostics()
+	diagnostics, complete := pipelineResult.Observation.TakeCompleteDiagnostics()
 	if !complete {
 		return nil, errors.New("error running linter: API lint returned an incomplete observation")
 	}

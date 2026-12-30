@@ -846,6 +846,123 @@ func TestIsReferenceIdentifierMatchesTypeScriptParserEdges(t *testing.T) {
 	}
 }
 
+func TestIsReferenceIdentifierInFileParity(t *testing.T) {
+	if IsReferenceIdentifierInFile(nil, nil) {
+		t.Fatal("IsReferenceIdentifierInFile(nil, nil) = true, want false")
+	}
+
+	t.Run("ImportType syntax edges", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			source     string
+			identifier string
+			want       bool
+		}{
+			{name: "import type argument", source: `type T = import(Missing).Box;`, identifier: "Missing", want: false},
+			{name: "import type attributes", source: `type T = import("pkg", { with: { type: Missing } }).Box;`, identifier: "Missing", want: false},
+			{name: "import type qualifier", source: `type T = typeof import("pkg").Missing;`, identifier: "Missing", want: false},
+			{name: "import type nested qualifier", source: `type T = import("pkg").Deep.Missing;`, identifier: "Missing", want: false},
+			{name: "import type type-argument", source: `type T = import("pkg").Box<Missing>;`, identifier: "Missing", want: true},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+					FileName: "/test.ts",
+					PathKey:  "/test.ts",
+				}, test.source, core.ScriptKindTS)
+				if IsReferenceIdentifierInFile(sf, nil) {
+					t.Fatal("IsReferenceIdentifierInFile(sf, nil) = true, want false")
+				}
+				ids := identifiersWithText(sf.AsNode(), test.identifier)
+				if len(ids) != 1 {
+					t.Fatalf("found %d %q identifiers, want 1", len(ids), test.identifier)
+				}
+				got := IsReferenceIdentifierInFile(sf, ids[0])
+				want := IsReferenceIdentifier(ids[0])
+				if got != test.want || got != want {
+					t.Errorf("IsReferenceIdentifierInFile(%q) = %t (IsReferenceIdentifier=%t), want %t", test.identifier, got, want, test.want)
+				}
+				if nilGot := IsReferenceIdentifierInFile(nil, ids[0]); nilGot != want {
+					t.Errorf("IsReferenceIdentifierInFile(nil, %q) = %t, want %t", test.identifier, nilGot, want)
+				}
+			})
+		}
+	})
+
+	t.Run("non-ImportType file parity", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/plain.tsx",
+			PathKey:  "/plain.tsx",
+		}, `
+import { Dep } from "./dep";
+type Alias<T> = { field: T; ref: Dep };
+const local = Dep.member;
+export { local as renamed };
+export const View = () => <Comp prop={local}><div /></Comp>;
+`, core.ScriptKindTSX)
+		checked := 0
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier {
+				checked++
+				got := IsReferenceIdentifierInFile(sf, node)
+				want := IsReferenceIdentifier(node)
+				if got != want {
+					t.Errorf("identifier %q at %d: IsReferenceIdentifierInFile=%t, IsReferenceIdentifier=%t",
+						node.Text(), node.Pos(), got, want)
+				}
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		if checked == 0 {
+			t.Fatal("expected at least one identifier")
+		}
+	})
+
+	t.Run("JSDoc import type parity", func(t *testing.T) {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jsdoc.js",
+			PathKey:  "/jsdoc.js",
+		}, `
+/** @type {import("pkg").Foo} */
+const a = 1;
+/** @type {import("pkg").Box<Bar>} */
+const b = a;
+`, core.ScriptKindJS)
+		sawFoo := false
+		sawBar := false
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindIdentifier {
+				got := IsReferenceIdentifierInFile(sf, node)
+				want := IsReferenceIdentifier(node)
+				if got != want {
+					t.Errorf("JSDoc/AST identifier %q at %d: IsReferenceIdentifierInFile=%t, IsReferenceIdentifier=%t",
+						node.Text(), node.Pos(), got, want)
+				}
+				switch node.Text() {
+				case "Foo":
+					sawFoo = true
+					if got {
+						t.Errorf("JSDoc ImportType qualifier Foo unexpectedly classified as a reference")
+					}
+				case "Bar":
+					sawBar = true
+					if !got {
+						t.Errorf("JSDoc ImportType type argument Bar unexpectedly excluded as a reference")
+					}
+				}
+			}
+			return ast.ForEachChildAndJSDoc(node, sf, visit)
+		}
+		ast.ForEachChildAndJSDoc(sf.AsNode(), sf, visit)
+		if !sawFoo || !sawBar {
+			t.Fatalf("expected to visit JSDoc identifiers Foo (%t) and Bar (%t)", sawFoo, sawBar)
+		}
+	})
+}
+
 func TestIsTypeScriptJsxThisReference(t *testing.T) {
 	tests := []struct {
 		name       string

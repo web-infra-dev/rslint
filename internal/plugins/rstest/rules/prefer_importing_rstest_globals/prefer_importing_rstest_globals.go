@@ -75,7 +75,7 @@ func classifyIdentifier(ctx rule.RuleContext, node *ast.Node) identifierUse {
 	if node == nil || node.Kind != ast.KindIdentifier || !rstestUtils.IsRstestGlobal(node.AsIdentifier().Text) {
 		return useIrrelevant
 	}
-	if !scope.IsReferenceIdentifier(node) || !internalUtils.IsReadReference(node) {
+	if !scope.IsReferenceIdentifierInFile(ctx.SourceFile, node) || !internalUtils.IsReadReference(node) {
 		return useIrrelevant
 	}
 	for parent := node.Parent; parent != nil; parent = parent.Parent {
