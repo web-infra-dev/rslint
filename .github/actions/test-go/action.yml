@@ -129,7 +129,9 @@ runs:
         # Windows linkers preload object files into private memory. Test
         # executables do not need DWARF, SSA optimizations, inlining, or symbol
         # tables; omitting them cuts compile time ~2x and archive size ~26%.
-        # Keep go vet enabled so Windows-only files stay vetted.
+        # Skip redundant go vet on platform-independent rule packages (covered
+        # by golangci-lint on Linux); keep go vet enabled on core/shim packages
+        # so Windows-only files stay vetted.
         $compilerArgs = @('-gcflags=all=-dwarf=false -N -l', '-ldflags=-s -w')
         $parallelArgs = @()
         $packageParallelism = [int]$env:GOMAXPROCS
@@ -196,7 +198,8 @@ runs:
             throw "Windows affected-run wave partition mismatch: rules=$($ruleWave.Count), core=$($coreWave.Count), total=$($targets.Count)"
           }
           if ($ruleWave.Count -eq 0 -or $coreWave.Count -eq 0) {
-            & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $targetsFile @compilerArgs @parallelArgs -count=1
+            $singleWaveArgs = if ($coreWave.Count -eq 0) { @('-vet=off') } else { @() }
+            & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $targetsFile @compilerArgs @parallelArgs @singleWaveArgs -count=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Write-Host "Go tests completed: mode=$env:GO_TEST_MODE, targets=$($targets.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $startedAt).TotalSeconds)"
             exit 0
@@ -211,7 +214,7 @@ runs:
         $exitCode = 0
         Write-Host "Running Windows Wave 1 (rules): $($ruleWave.Count) packages..."
         $wave1Start = [DateTime]::UtcNow
-        & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $wave1File @compilerArgs @parallelArgs -count=1
+        & $goToolsExe run $memoryBudgetMiB $packageParallelism test --targets-file $wave1File @compilerArgs @parallelArgs -vet=off -count=1
         if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE }
         Write-Host "Windows Wave 1 completed: packages=$($ruleWave.Count), elapsed_seconds=$([int]([DateTime]::UtcNow - $wave1Start).TotalSeconds), exit_code=$LASTEXITCODE"
 
