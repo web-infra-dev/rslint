@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed object_shorthand.schema.json
@@ -264,171 +265,189 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 	return o.methodsIgnorePattern.TestOrTimeout(name)
 }
 
-// lexicalTracker tracks which arrow functions in the current non-arrow lexical
-// scope reference `this`, `super`, `new.target`, or `arguments`. It is
-// allocated only when avoidExplicitReturnArrows is enabled for method checks.
-type lexicalTracker struct {
-	scopeBase                    []int
-	activeArrows                 []*ast.Node
-	arrowsWithLexicalIdentifiers map[*ast.Node]bool
-}
-
-func (t *lexicalTracker) enterScope(*ast.Node) {
-	t.scopeBase = append(t.scopeBase, len(t.activeArrows))
-}
-
-func (t *lexicalTracker) exitScope(*ast.Node) {
-	if len(t.scopeBase) > 0 {
-		t.scopeBase = t.scopeBase[:len(t.scopeBase)-1]
-	}
-}
-
-func (t *lexicalTracker) enterArrow(n *ast.Node) {
-	t.activeArrows = append(t.activeArrows, n)
-}
-
-func (t *lexicalTracker) exitArrow(*ast.Node) {
-	if len(t.activeArrows) > 0 {
-		t.activeArrows = t.activeArrows[:len(t.activeArrows)-1]
-	}
-}
-
-func (t *lexicalTracker) markCurrentLexical(*ast.Node) {
-	if len(t.scopeBase) == 0 {
-		return
-	}
-	base := t.scopeBase[len(t.scopeBase)-1]
-	if base >= len(t.activeArrows) {
-		return
-	}
-	if t.arrowsWithLexicalIdentifiers == nil {
-		t.arrowsWithLexicalIdentifiers = make(map[*ast.Node]bool)
-	}
-	for _, arrow := range t.activeArrows[base:] {
-		t.arrowsWithLexicalIdentifiers[arrow] = true
-	}
-}
-
-func (t *lexicalTracker) hasLexicalIdentifiers(arrow *ast.Node) bool {
-	return t != nil && t.arrowsWithLexicalIdentifiers[arrow]
+var argumentsNameSet = map[string]struct{}{
+	"arguments": {},
 }
 
 // isArgumentsIdentifier reports whether the node is an Identifier whose
-// text is literally "arguments". The caller decides whether it is a real
-// reference (see the lexical-scope check in the rule body).
+// text is literally "arguments". The caller resolves it via scopeanalysis.
 func isArgumentsIdentifier(node *ast.Node) bool {
 	return node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "arguments"
 }
 
-// isArgumentsShadowedInBlockScope reports whether a block-scoped declaration
-// named `arguments` sits in an enclosing block between the given identifier
-// and its nearest non-arrow function. When it does, ESLint's scope manager
-// resolves the identifier to that shadow instead of the function's implicit
-// `arguments`, so the reference is NOT collected as a lexical identifier
-// that blocks arrow→method conversion.
-//
-// The shadow forms we recognize mirror ESLint's scope manager:
-//   - `let` / `const` / `using arguments` at the top of an enclosing `Block`
-//   - `for (let|const arguments …)` / `for…in` / `for…of` iteration binding
-//   - `catch (arguments)` binding
-//
-// `var arguments` is NOT considered a shadow: ESLint hoists it to the
-// function scope where it merges with the implicit `arguments` variable, so
-// references still count as lexical identifiers.
-func isNonArrowFunction(node *ast.Node) bool {
-	if node == nil {
+func isNonArrowFunctionScope(s *scope.Scope) bool {
+	if s == nil {
 		return false
 	}
-	switch node.Kind {
-	case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-		ast.KindMethodDeclaration, ast.KindGetAccessor,
-		ast.KindSetAccessor, ast.KindConstructor:
+	if s.Kind == scope.KindFunctionExprName {
 		return true
 	}
-	return false
+	return s.Kind == scope.KindFunction && s.Block != nil && s.Block.Kind != ast.KindArrowFunction
 }
 
-func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
-	for cur := identifier.Parent; cur != nil; cur = cur.Parent {
-		switch cur.Kind {
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindMethodDeclaration, ast.KindGetAccessor,
-			ast.KindSetAccessor, ast.KindConstructor, ast.KindSourceFile:
-			return false
-
-		case ast.KindBlock:
-			// A non-arrow function's body block is the function scope itself,
-			// not a nested block scope: a top-level `let`/`const arguments`
-			// there shares the function scope's `arguments` binding in ESLint,
-			// and converting an inner arrow to a method would shadow it with
-			// the method's own `arguments`.
-			if isNonArrowFunction(cur.Parent) {
-				continue
-			}
-			block := cur.AsBlock()
-			if block == nil || block.Statements == nil {
-				continue
-			}
-			for _, stmt := range block.Statements.Nodes {
-				if stmt.Kind == ast.KindVariableStatement &&
-					declarationListDeclaresBlockScopedArguments(stmt.AsVariableStatement().DeclarationList) {
-					return true
-				}
-			}
-
-		case ast.KindForStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForStatement().Initializer) {
-				return true
-			}
-		case ast.KindForInStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForInOrOfStatement().Initializer) {
-				return true
-			}
-		case ast.KindForOfStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForInOrOfStatement().Initializer) {
-				return true
-			}
-
-		case ast.KindCatchClause:
-			cc := cur.AsCatchClause()
-			if cc == nil || cc.VariableDeclaration == nil {
-				continue
-			}
-			name := cc.VariableDeclaration.Name()
-			if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "arguments" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// declarationListDeclaresBlockScopedArguments reports whether a node that is
-// (or wraps) a VariableDeclarationList has a `let` / `const` / `using`
-// declarator named `arguments`. Accepts either a VariableDeclarationList node
-// directly (for `for` initializers) or nil (returns false).
-func declarationListDeclaresBlockScopedArguments(node *ast.Node) bool {
-	if node == nil || node.Kind != ast.KindVariableDeclarationList {
-		return false
-	}
-	if node.Flags&ast.NodeFlagsBlockScoped == 0 {
-		return false
-	}
-	list := node.AsVariableDeclarationList()
-	if list == nil || list.Declarations == nil {
-		return false
-	}
-	for _, decl := range list.Declarations.Nodes {
-		vd := decl.AsVariableDeclaration()
-		if vd == nil {
+// isSafeLocalArgumentsDecls reports whether every value declaration in decls is
+// a parameter or block-scoped lexical binding (let/const/using/catch/class)
+// that continues to shadow a method's implicit `arguments` when its owning
+// arrow is converted to a method. Function-scoped `var arguments` and
+// `function arguments()` do not qualify because converting the arrow to a
+// method merges them with or exposes the method's implicit `arguments` object.
+func isSafeLocalArgumentsDecls(decls []*scope.Variable) bool {
+	hasValue := false
+	for _, d := range decls {
+		if !d.Kind.DeclaresValue() {
 			continue
 		}
-		name := vd.Name()
-		if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "arguments" {
-			return true
+		hasValue = true
+		switch d.Kind {
+		case scope.DefParameter, scope.DefCatch, scope.DefClassName:
+		case scope.DefVariable:
+			list := ast.FindAncestorKind(d.DefNode, ast.KindVariableDeclarationList)
+			if list == nil || list.Flags&ast.NodeFlagsBlockScoped == 0 {
+				return false
+			}
+		default:
+			return false
 		}
 	}
-	return false
+	return hasValue
+}
+
+// classifyArgumentsRef classifies a scope-resolved `arguments` reference inside
+// an arrow function, returning:
+//   - blocksDiagnostic: true when the reference resolves to an `arguments`
+//     variable owned by ESLint's `Program` scope (global-scope binding or
+//     effective declared global) or by an enclosing non-arrow function scope
+//     (matching ESLint's `enterFunction` on Program / FunctionDeclaration /
+//     FunctionExpression, including type references and TypeQuery resolution in
+//     @typescript-eslint/scope-manager).
+//   - safeArgScope: when blocksDiagnostic is false and ref resolves in value
+//     space to a parameter or block-scoped lexical binding (or SourceFile for
+//     unresolved / module / wrapper `arguments`), the owning AST scope node.
+//     Autofix is safe only if safeArgScope lies inside (or equals) the candidate
+//     arrow being converted.
+//   - unsafeOwnScope: when blocksDiagnostic is false and ref resolves in value
+//     space to a non-shadowing local binding (`var arguments` or `function
+//     arguments()`), the owning variable-scope AST node. Autofix is unsafe both
+//     for that arrow itself and for any nested arrow inside it.
+func classifyArgumentsRef(ctx rule.RuleContext, ref *scope.Reference) (blocksDiagnostic bool, safeArgScope, unsafeOwnScope *ast.Node) {
+	if ref == nil || ref.Identifier == nil {
+		return false, nil, nil
+	}
+	pos := ref.Identifier.Pos()
+	isTypeQuery := ast.IsPartOfTypeQuery(ref.Identifier)
+	// TypeQuery (`typeof arguments`) is erased at runtime, while TypeScript
+	// and @typescript-eslint/scope-manager resolve its operand in value space.
+	isRuntimeValueRef := ref.IsValueReference() && !isTypeQuery
+	isValueRef := isRuntimeValueRef || isTypeQuery
+	seenImplicitTypeQueryFn := false
+
+	for cur := ref.From; cur != nil; cur = cur.Parent {
+		decls := cur.Declarations("arguments")
+		visible := decls
+		var body *ast.Node
+		if cur.Kind == scope.KindFunction && cur.Block != nil {
+			body = cur.Block.Body()
+			if body != nil && pos < body.Pos() && len(decls) > 0 {
+				var headerDecls []*scope.Variable
+				for _, d := range decls {
+					if d.ID != nil && d.ID.Pos() < body.Pos() {
+						headerDecls = append(headerDecls, d)
+					}
+				}
+				visible = headerDecls
+			}
+		}
+
+		hasValueDecl, hasTypeDecl := false, false
+		for _, d := range visible {
+			if d.Kind.DeclaresValue() {
+				hasValueDecl = true
+			}
+			if d.Kind.DeclaresType() {
+				hasTypeDecl = true
+			}
+		}
+
+		if isValueRef {
+			if hasValueDecl {
+				if cur.Kind == scope.KindGlobal {
+					if !ctx.Refs.HasNonGlobalProgramScope() {
+						return true, nil, nil
+					}
+					return false, cur.Block, nil
+				}
+				if isNonArrowFunctionScope(cur) {
+					return true, nil, nil
+				}
+				if isSafeLocalArgumentsDecls(visible) {
+					return false, cur.Block, nil
+				}
+				if vs := cur.VariableScope(); vs != nil && vs.Block != nil {
+					return false, nil, vs.Block
+				}
+				return false, nil, cur.Block
+			}
+			if isNonArrowFunctionScope(cur) && body != nil {
+				if !isTypeQuery {
+					return true, nil, nil
+				}
+				// Inside a non-arrow function, TypeScript already resolves
+				// `typeof arguments` to `IArguments`, so converting an inner
+				// arrow preserves the same type.
+				seenImplicitTypeQueryFn = true
+				// In @typescript-eslint/scope-manager, FunctionScope.isValidResolution
+				// rejects resolving a TypeQuery preceding `fn.body` to `fn`'s
+				// implicit `arguments`, and a function-local type-only `arguments`
+				// declaration makes `fn`'s `arguments` variable non-value.
+				if pos >= body.Pos() && len(decls) == 0 {
+					return true, nil, nil
+				}
+			}
+			continue
+		}
+
+		// Pure type reference (not a runtime value expression and not TypeQuery).
+		if hasTypeDecl {
+			if cur.Kind == scope.KindGlobal {
+				return !ctx.Refs.HasNonGlobalProgramScope(), nil, nil
+			}
+			return isNonArrowFunctionScope(cur), nil, nil
+		}
+		if isNonArrowFunctionScope(cur) && body != nil && pos >= body.Pos() {
+			// Inside a non-arrow function's body, @typescript-eslint/scope-manager's
+			// implicit `arguments` variable shadows outer type aliases.
+			return true, nil, nil
+		}
+	}
+
+	if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
+		return true, nil, nil
+	}
+	if isRuntimeValueRef || (isTypeQuery && !seenImplicitTypeQueryFn) {
+		// Unresolved (or CommonJS wrapper) runtime value reference, or a
+		// TypeQuery outside any non-arrow function (which may resolve to a
+		// `declare global` or ambient `.d.ts` `arguments` binding): converting
+		// an enclosing arrow to a method introduces `arguments: IArguments` and
+		// can change runtime behavior or type-checking.
+		return false, ctx.SourceFile.AsNode(), nil
+	}
+	return false, nil, nil
+}
+
+type lexicalInfo struct {
+	blocksDiagnostic  bool
+	outermostArgScope *ast.Node
+	unsafeOwnScope    *ast.Node
+}
+
+func pickOutermostScope(cur, candidate *ast.Node) *ast.Node {
+	if candidate == nil {
+		return cur
+	}
+	if cur == nil || candidate.Pos() < cur.Pos() || (candidate.Pos() == cur.Pos() && candidate.End() > cur.End()) {
+		return candidate
+	}
+	return cur
 }
 
 var ObjectShorthandRule = rule.Rule{
@@ -444,10 +463,96 @@ var ObjectShorthandRule = rule.Rule{
 		applyConsistent := opts.apply == modeConsistent
 		applyConsistentAsNeeded := opts.apply == modeConsistentAsNeeded
 		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
+		isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
+		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
+		var argRefsLoaded bool
+		var argRefsByNode map[*ast.Node]*scope.Reference
+		loadArgRef := func(node *ast.Node) *scope.Reference {
+			if !argRefsLoaded {
+				argRefsLoaded = true
+				if mgr := scopeanalysis.References(ctx, argumentsNameSet); mgr != nil && len(mgr.References) > 0 {
+					argRefsByNode = make(map[*ast.Node]*scope.Reference, len(mgr.References))
+					for _, ref := range mgr.References {
+						if ref.Identifier != nil && ref.Identifier.AsIdentifier().Text == "arguments" {
+							argRefsByNode[ref.Identifier] = ref
+						}
+					}
+				}
+			}
+			return argRefsByNode[node]
+		}
+		var lexicalMemo map[*ast.Node]lexicalInfo
 
-		var lexical *lexicalTracker
-		if trackLexical {
-			lexical = &lexicalTracker{scopeBase: make([]int, 1, 8)}
+		var analyzeArrowLexical func(arrow *ast.Node) lexicalInfo
+		analyzeArrowLexical = func(arrow *ast.Node) lexicalInfo {
+			if cached, ok := lexicalMemo[arrow]; ok {
+				return cached
+			}
+			var info lexicalInfo
+			var visit ast.Visitor
+			visit = func(node *ast.Node) bool {
+				if info.blocksDiagnostic || node == nil || utils.IsJSDocSyntaxNode(node) {
+					return info.blocksDiagnostic
+				}
+				if isJSFile {
+					switch node.Kind {
+					case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+						if expr := utils.JSDocTypeCastExpression(node); expr != nil {
+							return visit(expr)
+						}
+					}
+				}
+				switch node.Kind {
+				case ast.KindThisKeyword, ast.KindSuperKeyword:
+					info.blocksDiagnostic = true
+					return true
+				case ast.KindMetaProperty:
+					if mp := node.AsMetaProperty(); mp != nil && mp.KeywordToken == ast.KindNewKeyword {
+						info.blocksDiagnostic = true
+						return true
+					}
+				case ast.KindIdentifier:
+					if mayHaveArguments && isArgumentsIdentifier(node) {
+						blocks, safeScope, unsafeScope := classifyArgumentsRef(ctx, loadArgRef(node))
+						if blocks {
+							info.blocksDiagnostic = true
+							return true
+						}
+						info.outermostArgScope = pickOutermostScope(info.outermostArgScope, safeScope)
+						info.unsafeOwnScope = pickOutermostScope(info.unsafeOwnScope, unsafeScope)
+					}
+				case ast.KindArrowFunction:
+					sub := analyzeArrowLexical(node)
+					if sub.blocksDiagnostic {
+						info.blocksDiagnostic = true
+						return true
+					}
+					info.outermostArgScope = pickOutermostScope(info.outermostArgScope, sub.outermostArgScope)
+					info.unsafeOwnScope = pickOutermostScope(info.unsafeOwnScope, sub.unsafeOwnScope)
+					return false
+				case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
+					ast.KindMethodDeclaration, ast.KindGetAccessor,
+					ast.KindSetAccessor, ast.KindConstructor:
+					if mods := node.Modifiers(); mods != nil {
+						for _, m := range mods.Nodes {
+							if m != nil && m.Kind == ast.KindDecorator && visit(m) {
+								return true
+							}
+						}
+					}
+					if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+						return visit(name)
+					}
+					return false
+				}
+				return node.ForEachChild(visit)
+			}
+			arrow.ForEachChild(visit)
+			if lexicalMemo == nil {
+				lexicalMemo = make(map[*ast.Node]lexicalInfo, 4)
+			}
+			lexicalMemo[arrow] = info
+			return info
 		}
 
 		// Messages.
@@ -659,7 +764,8 @@ var ObjectShorthandRule = rule.Rule{
 			bodyText := strings.TrimLeft(sourceText[arrowTokenEnd:fnRange.End()], " \t")
 
 			// Wrap a single identifier parameter in parentheses: `x => …`.
-			if len(paramsText) == 0 || paramsText[0] != '(' {
+			// Generic arrows start with `<T>(...)`, which must not be wrapped.
+			if len(paramsText) == 0 || (paramsText[0] != '(' && paramsText[0] != '<') {
 				paramsText = "(" + paramsText + ")"
 			}
 
@@ -834,7 +940,22 @@ var ObjectShorthandRule = rule.Rule{
 				if !opts.avoidExplicitReturnArrows {
 					return
 				}
-				if lexical.hasLexicalIdentifiers(value) {
+				lex := analyzeArrowLexical(value)
+				if lex.blocksDiagnostic {
+					return
+				}
+				withholdFix := (lex.outermostArgScope != nil &&
+					(lex.outermostArgScope.Pos() < value.Pos() || lex.outermostArgScope.End() > value.End())) ||
+					(lex.unsafeOwnScope != nil &&
+						(lex.unsafeOwnScope == value ||
+							lex.unsafeOwnScope.Pos() < value.Pos() || lex.unsafeOwnScope.End() > value.End()))
+				if withholdFix {
+					// References an unresolved, outer, or non-shadowing (`var` /
+					// `function`) `arguments` value binding: keep the ESLint
+					// diagnostic while withholding the unsafe autofix because
+					// converting to a method introduces an implicit `arguments`
+					// binding that changes runtime semantics.
+					ctx.ReportNode(node, msgExpectedMethodShorthand)
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(node, msgExpectedMethodShorthand, func() []rule.RuleFix {
@@ -897,94 +1018,14 @@ var ObjectShorthandRule = rule.Rule{
 
 		// -------- Listeners --------
 
-		listenerCap := 4
-		if trackLexical {
-			listenerCap = 22
-		}
-		listeners := make(rule.RuleListeners, listenerCap)
+		listeners := make(rule.RuleListeners, 4)
 
-		if lexical != nil {
-			enterScope := lexical.enterScope
-			exitScope := lexical.exitScope
-			markCurrentLexical := lexical.markCurrentLexical
-
-			listeners[ast.KindFunctionDeclaration] = enterScope
-			listeners[rule.ListenerOnExit(ast.KindFunctionDeclaration)] = exitScope
-			listeners[ast.KindFunctionExpression] = enterScope
-			listeners[rule.ListenerOnExit(ast.KindFunctionExpression)] = exitScope
-			if applyNever || opts.avoidQuotes {
-				listeners[ast.KindMethodDeclaration] = func(n *ast.Node) {
-					lexical.enterScope(n)
-					// Also run the property-level check (only when inside an
-					// object literal) on enter: MethodDeclaration has no children
-					// whose traversal matters for this check.
-					handleProperty(n)
-				}
-			} else {
-				listeners[ast.KindMethodDeclaration] = enterScope
-			}
-			listeners[rule.ListenerOnExit(ast.KindMethodDeclaration)] = exitScope
-			listeners[ast.KindGetAccessor] = enterScope
-			listeners[rule.ListenerOnExit(ast.KindGetAccessor)] = exitScope
-			listeners[ast.KindSetAccessor] = enterScope
-			listeners[rule.ListenerOnExit(ast.KindSetAccessor)] = exitScope
-			listeners[ast.KindConstructor] = enterScope
-			listeners[rule.ListenerOnExit(ast.KindConstructor)] = exitScope
-
-			listeners[ast.KindArrowFunction] = lexical.enterArrow
-			listeners[rule.ListenerOnExit(ast.KindArrowFunction)] = lexical.exitArrow
-
-			listeners[ast.KindThisKeyword] = markCurrentLexical
-			listeners[ast.KindSuperKeyword] = markCurrentLexical
-			listeners[ast.KindMetaProperty] = func(n *ast.Node) {
-				// `new.target`
-				mp := n.AsMetaProperty()
-				if mp != nil && mp.KeywordToken == ast.KindNewKeyword {
-					lexical.markCurrentLexical(n)
-				}
-			}
-			if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments") {
-				listeners[ast.KindIdentifier] = func(n *ast.Node) {
-					if !isArgumentsIdentifier(n) {
-						return
-					}
-					// ESLint only collects `arguments` references seen inside a
-					// non-arrow function — the Program scope has no implicit
-					// `arguments` binding, so bare `arguments` at module / global
-					// level doesn't block arrow→method conversion. We approximate
-					// this with a depth check: scopeBase[0] is the seeded program
-					// scope, so depth > 1 means at least one enclosing function
-					// (FunctionDeclaration, FunctionExpression, MethodDeclaration,
-					// GetAccessor, SetAccessor, Constructor). Arrow functions do
-					// NOT push a new entry, so they are correctly transparent.
-					if len(lexical.scopeBase) <= 1 {
-						return
-					}
-					if !scope.IsReferenceIdentifier(n) {
-						return
-					}
-					// A block-scoped `let`/`const`/`using arguments` between the
-					// reference and the enclosing function hides the function's
-					// implicit `arguments` — ESLint resolves the reference to
-					// that shadow, so it doesn't count as a lexical identifier.
-					if isArgumentsShadowedInBlockScope(n) {
-						return
-					}
-					lexical.markCurrentLexical(n)
-				}
-			}
-		} else if applyNever || opts.avoidQuotes {
+		if applyNever || opts.avoidQuotes {
 			listeners[ast.KindMethodDeclaration] = handleProperty
 		}
 
 		if applyToMethods || applyToProps {
-			if lexical != nil {
-				// Property-level checks on exit so that descendant-tracking for
-				// lexical identifiers inside arrow values is complete.
-				listeners[rule.ListenerOnExit(ast.KindPropertyAssignment)] = handleProperty
-			} else {
-				listeners[ast.KindPropertyAssignment] = handleProperty
-			}
+			listeners[ast.KindPropertyAssignment] = handleProperty
 		}
 
 		if applyNever {

@@ -4,7 +4,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1242,6 +1246,62 @@ func TestMaxNestedCallbacks(t *testing.T) {
 				Options: map[string]interface{}{"max": 0, "checkConstructorCallCallbacks": true},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "exceed", Message: "Too many nested callbacks (1). Maximum allowed is 0.", Line: 1, Column: 9, EndLine: 1, EndColumn: 33},
+				},
+			},
+		},
+	)
+}
+
+func TestMaxNestedCallbacksEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/callbacks.ts",
+		PathKey:  "/callbacks.ts",
+	}, "foo(() => { bar(() => {}); });\n", core.ScriptKindTS)
+	listeners := MaxNestedCallbacksRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+	if len(listeners) != 2 {
+		t.Fatalf("listeners = %d, want 2", len(listeners))
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
+}
+
+func TestMaxNestedCallbacksChainedCallbacksLinear(t *testing.T) {
+	const chainLen = 250
+	var validChain strings.Builder
+	validChain.WriteString("p")
+	for range chainLen {
+		validChain.WriteString(".then(() => {})")
+	}
+	validChain.WriteString(";")
+
+	var invalidChain strings.Builder
+	invalidChain.WriteString("p")
+	for range chainLen - 1 {
+		invalidChain.WriteString(".then(() => {})")
+	}
+	invalidChain.WriteString(".then(() => { inner(() => {}); });")
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&MaxNestedCallbacksRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    validChain.String(),
+				Options: 1,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    invalidChain.String(),
+				Options: 1,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "exceed", Message: "Too many nested callbacks (2). Maximum allowed is 1."},
 				},
 			},
 		},

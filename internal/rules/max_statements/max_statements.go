@@ -3,6 +3,7 @@ package max_statements
 import (
 	_ "embed"
 	"fmt"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -23,18 +24,50 @@ var MaxStatementsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
-		// stack mirrors upstream's functionStack: one counter per open
-		// function-like / class-static-block code path, incremented by every
-		// nested KindBlock (ESTree BlockStatement) it directly or indirectly
-		// contains.
-		var stack []int
-
-		type topLevelEntry struct {
-			node  *ast.Node
-			count int
-		}
-		var topLevelFunctions []topLevelEntry
+		var counts map[*ast.Node]int
+		var owners []*ast.Node
+		var ownerCache map[*ast.Node]*ast.Node
+		var ownerTrail []*ast.Node
+		topLevelCount := 0
 		headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
+
+		// findEnclosingScopeOwner returns the nearest enclosing body-bearing
+		// function or class static block that owns `node` (or nil at top level),
+		// skipping member decorators and computed property names because ESTree
+		// places them outside the member's FunctionExpression. Intermediate
+		// parent nodes are path-compressed into `ownerCache` so long `if / else if`
+		// chains stay O(N).
+		findEnclosingScopeOwner := func(node *ast.Node) *ast.Node {
+			ownerTrail = ownerTrail[:0]
+			var owner *ast.Node
+			for current := node.Parent; current != nil; {
+				if current.Kind == ast.KindClassStaticBlockDeclaration ||
+					(isTrackedFunctionKind(current.Kind) && current.Body() != nil) {
+					owner = current
+					break
+				}
+				if cached, ok := ownerCache[current]; ok {
+					owner = cached
+					break
+				}
+				ownerTrail = append(ownerTrail, current)
+				if (current.Kind == ast.KindDecorator || current.Kind == ast.KindComputedPropertyName) &&
+					isMemberMetadata(current) {
+					current = current.Parent.Parent
+					continue
+				}
+				current = current.Parent
+			}
+			if len(ownerTrail) > 0 {
+				if ownerCache == nil {
+					ownerCache = make(map[*ast.Node]*ast.Node, 16)
+				}
+				for _, n := range ownerTrail {
+					ownerCache[n] = owner
+				}
+			}
+			return owner
+		}
 
 		report := func(node *ast.Node, count int) {
 			if count <= opts.max {
@@ -50,124 +83,119 @@ var MaxStatementsRule = rule.Rule{
 			})
 		}
 
-		// ESLint listens for FunctionDeclaration / FunctionExpression /
-		// ArrowFunctionExpression, which between them cover methods,
-		// constructors, getters, and setters through ESTree's MethodDefinition
-		// wrapper. tsgo represents those function-likes directly, so each kind
-		// is wired individually.
-		startFunc := func(node *ast.Node) {
-			// Overload signatures and abstract/declare members reach this
-			// listener with no body. ESLint never visits them as
-			// FunctionDeclaration/FunctionExpression (they parse as
-			// TSDeclareFunction / body-less MethodDefinition instead), so skip
-			// pushing a frame for parity — and skip popping it in endFunc.
-			if node.Body() == nil {
+		sortPostOrder := func(nodes []*ast.Node) {
+			if len(nodes) > 1 {
+				sort.Slice(nodes, func(i, j int) bool {
+					a, b := nodes[i], nodes[j]
+					if a.End() != b.End() {
+						return a.End() < b.End()
+					}
+					return a.Pos() > b.Pos()
+				})
+			}
+		}
+
+		// tsgo wraps a class static block's body in a real Block node (not
+		// flattened the way ESTree flattens StaticBlock.body), so attributing
+		// every KindBlock's direct statements to its nearest enclosing
+		// function/static-block owner reproduces upstream's countStatements
+		// without exit listeners.
+		countBlock := func(node *ast.Node) {
+			block := node.AsBlock()
+			if block == nil || block.Statements == nil || len(block.Statements.Nodes) == 0 {
 				return
 			}
-			stack = append(stack, 0)
-		}
-		endFunc := func(node *ast.Node) {
-			if node.Body() == nil {
+			owner := findEnclosingScopeOwner(node)
+			if owner == nil || owner.Kind == ast.KindClassStaticBlockDeclaration {
 				return
 			}
-			n := len(stack) - 1
-			count := stack[n]
-			stack = stack[:n]
-
-			if opts.ignoreTopLevelFunctions && len(stack) == 0 {
-				topLevelFunctions = append(topLevelFunctions, topLevelEntry{node, count})
-			} else {
-				report(node, count)
+			if counts == nil {
+				counts = make(map[*ast.Node]int, 8)
 			}
+			if _, seen := counts[owner]; !seen {
+				owners = append(owners, owner)
+			}
+			counts[owner] += len(block.Statements.Nodes)
 		}
 
-		// tsgo keeps a class member's decorators and computed name inside the
-		// member node, so ForEachChild walks them while the member's frame is
-		// open. ESTree hangs both off MethodDefinition — a sibling of the
-		// FunctionExpression this rule listens for — so a function written
-		// there is not nested in the member. Hide the member's frame while
-		// traversing that metadata so nesting depth, and with it the
-		// `ignoreTopLevelFunctions` bookkeeping, matches upstream.
-		var hiddenFrames []int
-		hideMemberFrame := func(node *ast.Node) {
-			if !isMemberMetadata(node) {
+		flush := func(*ast.Node) {
+			if len(owners) == 0 {
 				return
 			}
-			n := len(stack) - 1
-			hiddenFrames = append(hiddenFrames, stack[n])
-			stack = stack[:n]
-		}
-		restoreMemberFrame := func(node *ast.Node) {
-			if !isMemberMetadata(node) {
+			if !opts.ignoreTopLevelFunctions {
+				var violations []*ast.Node
+				for _, owner := range owners {
+					if counts[owner] > opts.max {
+						violations = append(violations, owner)
+					}
+				}
+				sortPostOrder(violations)
+				for _, owner := range violations {
+					report(owner, counts[owner])
+				}
 				return
 			}
-			n := len(hiddenFrames) - 1
-			stack = append(stack, hiddenFrames[n])
-			hiddenFrames = hiddenFrames[:n]
+
+			var nestedViolations []*ast.Node
+			var topLevelViolations []*ast.Node
+			for _, owner := range owners {
+				if counts[owner] <= opts.max {
+					continue
+				}
+				if findEnclosingScopeOwner(owner) == nil {
+					topLevelViolations = append(topLevelViolations, owner)
+				} else {
+					nestedViolations = append(nestedViolations, owner)
+				}
+			}
+			sortPostOrder(nestedViolations)
+			for _, owner := range nestedViolations {
+				report(owner, counts[owner])
+			}
+			if topLevelCount != 1 {
+				sortPostOrder(topLevelViolations)
+				for _, owner := range topLevelViolations {
+					report(owner, counts[owner])
+				}
+			}
 		}
 
-		// A class static block always has a body and never reports — it is
-		// tracked only so statements inside it do not leak into the enclosing
-		// function's count.
-		startStaticBlock := func(*ast.Node) {
-			stack = append(stack, 0)
+		listeners := rule.RuleListeners{
+			ast.KindBlock:                         countBlock,
+			rule.ListenerOnExit(ast.KindEndOfFile): flush,
 		}
-		endStaticBlock := func(*ast.Node) {
-			stack = stack[:len(stack)-1]
+		if opts.ignoreTopLevelFunctions {
+			countTopLevel := func(node *ast.Node) {
+				if node.Body() != nil && findEnclosingScopeOwner(node) == nil {
+					topLevelCount++
+				}
+			}
+			listeners[ast.KindFunctionDeclaration] = countTopLevel
+			listeners[ast.KindFunctionExpression] = countTopLevel
+			listeners[ast.KindArrowFunction] = countTopLevel
+			listeners[ast.KindMethodDeclaration] = countTopLevel
+			listeners[ast.KindGetAccessor] = countTopLevel
+			listeners[ast.KindSetAccessor] = countTopLevel
+			listeners[ast.KindConstructor] = countTopLevel
 		}
 
-		return rule.RuleListeners{
-			ast.KindFunctionDeclaration:                              startFunc,
-			rule.ListenerOnExit(ast.KindFunctionDeclaration):         endFunc,
-			ast.KindFunctionExpression:                               startFunc,
-			rule.ListenerOnExit(ast.KindFunctionExpression):          endFunc,
-			ast.KindArrowFunction:                                    startFunc,
-			rule.ListenerOnExit(ast.KindArrowFunction):               endFunc,
-			ast.KindMethodDeclaration:                                startFunc,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):           endFunc,
-			ast.KindGetAccessor:                                      startFunc,
-			rule.ListenerOnExit(ast.KindGetAccessor):                 endFunc,
-			ast.KindSetAccessor:                                      startFunc,
-			rule.ListenerOnExit(ast.KindSetAccessor):                 endFunc,
-			ast.KindConstructor:                                      startFunc,
-			rule.ListenerOnExit(ast.KindConstructor):                 endFunc,
-			ast.KindClassStaticBlockDeclaration:                      startStaticBlock,
-			rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration): endStaticBlock,
-
-			ast.KindDecorator:                                 hideMemberFrame,
-			rule.ListenerOnExit(ast.KindDecorator):            restoreMemberFrame,
-			ast.KindComputedPropertyName:                      hideMemberFrame,
-			rule.ListenerOnExit(ast.KindComputedPropertyName): restoreMemberFrame,
-
-			// tsgo wraps a class static block's body in a real Block node (not
-			// flattened the way ESTree flattens StaticBlock.body), so counting
-			// every KindBlock's direct statements uniformly reproduces
-			// upstream's countStatements without a StaticBlock special case.
-			ast.KindBlock: func(node *ast.Node) {
-				if len(stack) == 0 {
-					return
-				}
-				block := node.AsBlock()
-				if block == nil || block.Statements == nil {
-					return
-				}
-				stack[len(stack)-1] += len(block.Statements.Nodes)
-			},
-
-			// SourceFile.ForEachChild visits each statement followed by the
-			// EndOfFileToken — using its listener as the "Program:exit"
-			// equivalent guarantees every top-level function has been counted
-			// before we decide whether to report deferred entries.
-			ast.KindEndOfFile: func(*ast.Node) {
-				if len(topLevelFunctions) == 1 {
-					return
-				}
-				for _, entry := range topLevelFunctions {
-					report(entry.node, entry.count)
-				}
-			},
-		}
+		return listeners
 	},
+}
+
+func isTrackedFunctionKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindConstructor:
+		return true
+	default:
+		return false
+	}
 }
 
 // isClassMember reports whether node is one of the function-like kinds that

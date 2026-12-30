@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -143,6 +144,11 @@ func TestRequireYieldRule(t *testing.T) {
 			{Code: `function* foo() { class C { [yield 1]() { return 0; } } return 0; }`},
 			// Yield in class heritage expression.
 			{Code: `function* foo() { class C extends (yield 1) {} return 0; }`},
+			// Yield in nested method decorator belongs to outer generator.
+			{Code: `function* foo() { class C { @dec(yield 1) m() {} } return 0; }`},
+			// Yield in nested field decorator / computed key belongs to outer generator.
+			{Code: `function* foo() { class C { @dec(yield 1) x = 1; } return 0; }`},
+			{Code: `function* foo() { class C { [yield 1] = 1; } return 0; }`},
 			// Nested yield expression.
 			{Code: `function* foo() { yield yield 1; }`},
 		},
@@ -661,5 +667,30 @@ class A {
 				)
 			}
 		})
+	}
+}
+
+func TestRequireYieldEnterOnlyListeners(t *testing.T) {
+	noStar := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "function f() { return 1; }\n", core.ScriptKindTS)
+	if listeners := RequireYieldRule.Run(rule.RuleContext{SourceFile: noStar}, nil); len(listeners) != 0 {
+		t.Fatalf("file without '*' registered %d listeners, want 0", len(listeners))
+	}
+
+	withGen := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/gen.ts",
+		PathKey:  "/gen.ts",
+	}, "function* f() { yield 1; }\n", core.ScriptKindTS)
+	listeners := RequireYieldRule.Run(rule.RuleContext{SourceFile: withGen}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected generator listeners")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
 	}
 }

@@ -516,8 +516,9 @@ func TestFuncStyleTypeQueryAndListenerGating(t *testing.T) {
 		})
 	}
 
-	// Modes checking arrows must register KindTypeQuery and omit KindIdentifier,
-	// even on files with no `function` keyword.
+	// Modes checking arrows stay enter-only (no exit listeners, no TypeQuery,
+	// no Identifier, and no member/decorator stack listeners) while still
+	// handling `typeof this` inside arrow functions.
 	for _, opts := range [][]any{
 		{"declaration"},
 		{"expression", map[string]any{"overrides": map[string]any{"namedExports": "declaration"}}},
@@ -526,11 +527,17 @@ func TestFuncStyleTypeQueryAndListenerGating(t *testing.T) {
 		if _, hasIdent := listeners[ast.KindIdentifier]; hasIdent {
 			t.Fatalf("opts %v unexpectedly registered KindIdentifier", opts)
 		}
-		if _, hasTypeQuery := listeners[ast.KindTypeQuery]; !hasTypeQuery {
-			t.Fatalf("opts %v did not register KindTypeQuery", opts)
+		if _, hasTypeQuery := listeners[ast.KindTypeQuery]; hasTypeQuery {
+			t.Fatalf("opts %v unexpectedly registered KindTypeQuery", opts)
 		}
 		if _, hasArrow := listeners[ast.KindArrowFunction]; !hasArrow {
 			t.Fatalf("opts %v did not register KindArrowFunction", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
 		}
 	}
 

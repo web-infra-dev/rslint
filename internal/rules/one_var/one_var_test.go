@@ -2889,48 +2889,41 @@ func TestOneVarScopeModesOnlyRegisterRequiredBoundaryListeners(t *testing.T) {
 	t.Parallel()
 
 	for _, testCase := range []struct {
-		name            string
-		options         []any
-		wantListeners   int
-		requireFunction bool
-		requireBlock    bool
+		name    string
+		options []any
 	}{
 		{
 			name: "var scope only",
 			options: []any{map[string]interface{}{
 				"var": modeAlways,
 			}},
-			wantListeners:   17,
-			requireFunction: true,
 		},
 		{
 			name: "block scope only",
 			options: []any{map[string]interface{}{
 				"let": modeAlways,
 			}},
-			wantListeners: 11,
-			requireBlock:  true,
 		},
 		{
-			name:            "var and block scopes",
-			options:         []any{modeAlways},
-			wantListeners:   27,
-			requireFunction: true,
-			requireBlock:    true,
+			name:    "var and block scopes",
+			options: []any{modeAlways},
 		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
 			listeners := OneVarRule.Run(rule.RuleContext{}, testCase.options)
-			if len(listeners) != testCase.wantListeners {
-				t.Fatalf("listeners = %d, want %d", len(listeners), testCase.wantListeners)
+			if len(listeners) != 1 {
+				t.Fatalf("listeners = %d, want only VariableDeclarationList", len(listeners))
 			}
-			if got := listeners[ast.KindFunctionDeclaration] != nil; got != testCase.requireFunction {
-				t.Errorf("function listener present = %t, want %t", got, testCase.requireFunction)
+			if listeners[ast.KindVariableDeclarationList] == nil {
+				t.Fatal("VariableDeclarationList listener is missing")
 			}
-			if got := listeners[ast.KindBlock] != nil; got != testCase.requireBlock {
-				t.Errorf("block listener present = %t, want %t", got, testCase.requireBlock)
+			for kind := range listeners {
+				phase := uint(kind) / uint(rule.ListenerPhaseStride)
+				if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+					t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+				}
 			}
 		})
 	}

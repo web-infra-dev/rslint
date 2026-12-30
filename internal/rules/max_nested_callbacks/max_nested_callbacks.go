@@ -20,13 +20,12 @@ var MaxNestedCallbacksRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions(options)
 
-		// `callbackStack` mirrors ESLint v10's stack of FunctionExpression /
-		// ArrowFunctionExpression nodes that sit as direct arguments of a
-		// CallExpression (or a NewExpression when `checkConstructorCallCallbacks`
-		// is enabled), excluding callee expressions. Non-callbacks return early
-		// without pushing or reporting, and `pop` only removes a node that was
-		// pushed.
-		var callbackStack []*ast.Node
+		// `activeEnds` tracks the End() offsets of currently enclosing callback
+		// FunctionExpression / ArrowFunction nodes. Pre-order traversal visits
+		// nodes in source order, so popping any span with end <= node.Pos()
+		// maintains exact callback nesting depth in O(1) amortized time without
+		// exit listeners or parent walks.
+		var activeEnds []int
 
 		check := func(node *ast.Node) {
 			// tsgo preserves ParenthesizedExpression nodes that ESTree
@@ -36,22 +35,20 @@ var MaxNestedCallbacksRule = rule.Rule{
 			if !isCallbackParent(parent, node, opts.checkConstructorCallCallbacks) {
 				return
 			}
-			callbackStack = append(callbackStack, node)
-			if len(callbackStack) > opts.threshold {
-				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(len(callbackStack), opts.threshold))
+			pos := node.Pos()
+			for len(activeEnds) > 0 && activeEnds[len(activeEnds)-1] <= pos {
+				activeEnds = activeEnds[:len(activeEnds)-1]
 			}
-		}
-		pop := func(node *ast.Node) {
-			if len(callbackStack) > 0 && callbackStack[len(callbackStack)-1] == node {
-				callbackStack = callbackStack[:len(callbackStack)-1]
+			activeEnds = append(activeEnds, node.End())
+			depth := len(activeEnds)
+			if depth > opts.threshold {
+				ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildExceedMessage(depth, opts.threshold))
 			}
 		}
 
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      check,
-			rule.ListenerOnExit(ast.KindFunctionExpression): pop,
-			ast.KindArrowFunction:                           check,
-			rule.ListenerOnExit(ast.KindArrowFunction):      pop,
+			ast.KindFunctionExpression: check,
+			ast.KindArrowFunction:      check,
 		}
 	},
 }

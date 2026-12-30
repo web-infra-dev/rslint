@@ -210,33 +210,51 @@ func isClassBodyMember(node *ast.Node) bool {
 	return false
 }
 
-// isInClassBody matches ESLint's `classScopes.length > 0` check. It is true
-// when `node` is a descendant of some enclosing class body member. Functions
-// that appear in a class's decorators, heritage clause, or modifiers are
-// NOT considered in a class body (ESLint only pushes classScopes on
-// ClassBody, not ClassDeclaration).
-func isInClassBody(node *ast.Node) bool {
-	child, parent := node, node.Parent
-	for parent != nil {
-		if parent.Kind == ast.KindClassDeclaration || parent.Kind == ast.KindClassExpression {
-			if isClassBodyMember(child) {
-				return true
-			}
-			// Reached this class via a non-body slot (decorator / heritage /
-			// etc.) — keep walking; an outer class may still contain us.
-		}
-		child, parent = parent, parent.Parent
+func isTrackedFunctionKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor:
+		return true
 	}
 	return false
 }
 
-// buildFunctionModeListeners implements ESLint's "function" mode bookkeeping.
-// `scopes` tracks whether each enclosing function body is in strict mode
-// (self-declared or inherited from a strict parent). Class-body membership is
-// resolved per-visit via ancestor walking so that functions appearing in a
-// class's heritage / decorators are correctly treated as outside the class.
+// enclosingFunctionAndClass finds the nearest enclosing body-bearing function
+// and whether `node` sits inside any enclosing class body member (excluding
+// decorators, heritage clauses, and other non-body slots).
+func enclosingFunctionAndClass(node *ast.Node) (enclosingFn *ast.Node, inClass bool) {
+	child, parent := node, node.Parent
+	for parent != nil {
+		if enclosingFn == nil && isTrackedFunctionKind(parent.Kind) && parent.Body() != nil {
+			enclosingFn = parent
+			if inClass {
+				return enclosingFn, true
+			}
+		}
+		if !inClass && (parent.Kind == ast.KindClassDeclaration || parent.Kind == ast.KindClassExpression) {
+			if isClassBodyMember(child) {
+				inClass = true
+				if enclosingFn != nil {
+					return enclosingFn, true
+				}
+			}
+		}
+		child, parent = parent, parent.Parent
+	}
+	return enclosingFn, inClass
+}
+
+// buildFunctionModeListeners implements ESLint's "function" mode bookkeeping
+// without exit listeners. `strictFuncs` records body-bearing functions that
+// are in strict mode (self-declared or inherited from a strict parent);
+// pre-order traversal guarantees enclosing functions are visited first.
 func buildFunctionModeListeners(ctx rule.RuleContext) rule.RuleListeners {
-	var scopes []bool
+	var strictFuncs map[*ast.Node]bool
 
 	enterFunction := func(node *ast.Node) {
 		// Skip ambient / bodyless declarations (TypeScript `declare function`,
@@ -246,9 +264,9 @@ func buildFunctionModeListeners(ctx rule.RuleContext) rule.RuleListeners {
 			return
 		}
 		directives := getUseStrictDirectives(getFunctionBodyStatements(node))
-		isInClass := isInClassBody(node)
-		isParentGlobal := len(scopes) == 0 && !isInClass
-		isParentStrict := len(scopes) > 0 && scopes[len(scopes)-1]
+		enclosingFn, isInClass := enclosingFunctionAndClass(node)
+		isParentGlobal := enclosingFn == nil && !isInClass
+		isParentStrict := enclosingFn != nil && strictFuncs[enclosingFn]
 		isStrict := len(directives) > 0
 		simpleParams := utils.IsSimpleParameterList(node.Parameters())
 
@@ -288,33 +306,22 @@ func buildFunctionModeListeners(ctx rule.RuleContext) rule.RuleListeners {
 			}
 		}
 
-		scopes = append(scopes, isParentStrict || isStrict)
-	}
-
-	exitFunction := func(node *ast.Node) {
-		if node.Body() == nil {
-			return
-		}
-		if len(scopes) > 0 {
-			scopes = scopes[:len(scopes)-1]
+		if isParentStrict || isStrict {
+			if strictFuncs == nil {
+				strictFuncs = make(map[*ast.Node]bool, 4)
+			}
+			strictFuncs[node] = true
 		}
 	}
 
 	return rule.RuleListeners{
-		ast.KindFunctionDeclaration:                      enterFunction,
-		ast.KindFunctionExpression:                       enterFunction,
-		ast.KindArrowFunction:                            enterFunction,
-		ast.KindMethodDeclaration:                        enterFunction,
-		ast.KindConstructor:                              enterFunction,
-		ast.KindGetAccessor:                              enterFunction,
-		ast.KindSetAccessor:                              enterFunction,
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-		rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunction,
-		rule.ListenerOnExit(ast.KindArrowFunction):       exitFunction,
-		rule.ListenerOnExit(ast.KindMethodDeclaration):   exitFunction,
-		rule.ListenerOnExit(ast.KindConstructor):         exitFunction,
-		rule.ListenerOnExit(ast.KindGetAccessor):         exitFunction,
-		rule.ListenerOnExit(ast.KindSetAccessor):         exitFunction,
+		ast.KindFunctionDeclaration: enterFunction,
+		ast.KindFunctionExpression:  enterFunction,
+		ast.KindArrowFunction:       enterFunction,
+		ast.KindMethodDeclaration:   enterFunction,
+		ast.KindConstructor:         enterFunction,
+		ast.KindGetAccessor:         enterFunction,
+		ast.KindSetAccessor:         enterFunction,
 	}
 }
 

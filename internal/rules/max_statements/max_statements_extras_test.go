@@ -1,9 +1,15 @@
 package max_statements
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -415,6 +421,75 @@ function foo() {
 });`,
 				Options: optionsWithTopLevel(2, true),
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "exceed", Message: exceedMessage("Function", 3, 2), Line: 4, Column: 10, EndLine: 4, EndColumn: 19}},
+			},
+		},
+	)
+}
+
+func TestMaxStatementsEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/max_stmts.ts",
+		PathKey:  "/max_stmts.ts",
+	}, "function f() { a(); b(); }\n", core.ScriptKindTS)
+	for _, opts := range [][]any{
+		nil,
+		{1, map[string]interface{}{"ignoreTopLevelFunctions": true}},
+	} {
+		listeners := MaxStatementsRule.Run(rule.RuleContext{SourceFile: sf}, opts)
+		if len(listeners) == 0 {
+			t.Fatalf("opts %v returned no listeners", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
+		}
+	}
+}
+
+func TestMaxStatementsLongIfElseIfChain(t *testing.T) {
+	const branches = 200
+	var chain strings.Builder
+	for i := range branches {
+		if i == 0 {
+			fmt.Fprintf(&chain, "if (c%d) { a(); }", i)
+		} else {
+			fmt.Fprintf(&chain, " else if (c%d) { a(); }", i)
+		}
+	}
+	inFunction := "function f() { " + chain.String() + " }"
+	topLevel := chain.String()
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&MaxStatementsRule,
+		[]rule_tester.ValidTestCase{
+			{
+				Code:    inFunction,
+				Options: option(branches + 1),
+			},
+			{
+				Code:    topLevel,
+				Options: option(1),
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code:    inFunction,
+				Options: option(branches),
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId: "exceed",
+						Message:   exceedMessage("Function 'f'", branches+1, branches),
+						Line:      1,
+						Column:    1,
+						EndLine:   1,
+						EndColumn: 11,
+					},
+				},
 			},
 		},
 	)

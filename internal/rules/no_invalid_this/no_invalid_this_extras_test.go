@@ -882,3 +882,38 @@ func (s *countingCommentStore) All() []*ast.CommentRange {
 	s.reads++
 	return s.backend.All()
 }
+
+func TestNoInvalidThisEnterOnlyListeners(t *testing.T) {
+	noThis := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "export function f() { return 1; }\n", core.ScriptKindTS)
+	if listeners := NoInvalidThisRule.Run(rule.RuleContext{SourceFile: noThis}, nil); len(listeners) != 0 {
+		t.Fatalf("file without 'this' registered %d listeners, want 0", len(listeners))
+	}
+
+	withThis := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_this.ts",
+		PathKey:  "/with_this.ts",
+	}, "export function f() { return this; }\n", core.ScriptKindTS)
+	ctx := rule.RuleContext{SourceFile: withThis}
+	for _, eo := range []EngineOptions{
+		CoreEngineOptions(ctx, ParseOptions(nil)),
+		func() EngineOptions {
+			o := TypeScriptEngineOptions(ctx, ParseOptions(nil))
+			o.FieldFrameScopedToValue = false
+			return o
+		}(),
+	} {
+		listeners := BuildListeners(ctx, eo)
+		if len(listeners) != 2 {
+			t.Fatalf("listeners = %d, want 2", len(listeners))
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+			}
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed parameter_properties.schema.json
@@ -128,6 +129,11 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 	Name:   "parameter-properties",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "constructor") {
+			return nil
+		}
+		// Copy after early exit so ctx does not escape on the fast path.
+		ruleCtx := ctx
 		opts := parseOptions(rawOptions)
 
 		if opts.prefer == "class-property" {
@@ -163,14 +169,10 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 					}
 
 					paramName := nameNode.AsIdentifier().Text
-					ctx.ReportNode(node, buildPreferClassPropertyMessage(paramName))
+					ruleCtx.ReportNode(node, buildPreferClassPropertyMessage(paramName))
 				},
 			}
 		}
-
-		// "parameter-property" mode: use a stack to handle nested classes.
-		// Each map tracks {name → propertyNodes} for the current class scope.
-		var propertyNodesByNameStack []map[string]*propertyNodes
 
 		// typeAnnotationsMatch checks that both nodes either lack type annotations or
 		// have identical annotation text. ESLint compares getText(TSTypeAnnotation)
@@ -186,107 +188,72 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 				return propType == paramType
 			}
 
-			return scanner.GetSourceTextOfNodeFromSourceFile(ctx.SourceFile, propType, true) ==
-				scanner.GetSourceTextOfNodeFromSourceFile(ctx.SourceFile, paramType, true)
+			return scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, propType, true) ==
+				scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, paramType, true)
 		}
 
-		enterClass := func(node *ast.Node) {
-			var propertyNodesByName map[string]*propertyNodes
+		type pendingViolation struct {
+			classEnd int
+			classPos int
+			name     string
+			node     *ast.Node
+		}
+		var pending []pendingViolation
 
-			// Process class body members (equivalent to ClassBody visitor in ESLint)
+		checkClass := func(node *ast.Node) {
 			members := node.Members()
-			for _, member := range members {
-				if member.Kind != ast.KindPropertyDeclaration {
-					continue
-				}
-				propDecl := member.AsPropertyDeclaration()
-				if propDecl == nil {
-					continue
-				}
-				nameNode := propDecl.Name()
-				if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
-					continue
-				}
-				// Skip properties with initializers
-				if propDecl.Initializer != nil {
-					continue
-				}
-				// Skip if modifier is in allow list
-				if opts.allows(member) {
-					continue
-				}
-				if propertyNodesByName == nil {
-					propertyNodesByName = make(map[string]*propertyNodes)
-				}
-				name := nameNode.AsIdentifier().Text
-				nodes := propertyNodesByName[name]
-				if nodes == nil {
-					nodes = &propertyNodes{}
-					propertyNodesByName[name] = nodes
-				}
-				nodes.classProperty = member
-			}
-			propertyNodesByNameStack = append(propertyNodesByNameStack, propertyNodesByName)
-		}
-
-		exitClass := func(node *ast.Node) {
-			if len(propertyNodesByNameStack) == 0 {
+			if len(members) == 0 {
 				return
 			}
-			m := propertyNodesByNameStack[len(propertyNodesByNameStack)-1]
-			propertyNodesByNameStack = propertyNodesByNameStack[:len(propertyNodesByNameStack)-1]
 
-			// Collect violations and sort by source position so that
-			// diagnostics are emitted in deterministic document order
-			// (Go map iteration order is not guaranteed).
-			type violation struct {
-				name string
-				node *ast.Node
-			}
-			var violations []violation
-			for name, nodes := range m {
-				if nodes.classProperty != nil &&
-					nodes.constructorAssignment &&
-					nodes.constructorParameter != nil &&
-					typeAnnotationsMatch(nodes.classProperty, nodes.constructorParameter) {
-					violations = append(violations, violation{name, nodes.classProperty})
+			var propertyNodesByName map[string]*propertyNodes
+			hasConstructorWithBody := false
+			for _, member := range members {
+				switch member.Kind {
+				case ast.KindConstructor:
+					if ctor := member.AsConstructorDeclaration(); ctor != nil && ctor.Body != nil {
+						hasConstructorWithBody = true
+					}
+				case ast.KindPropertyDeclaration:
+					propDecl := member.AsPropertyDeclaration()
+					if propDecl == nil {
+						continue
+					}
+					nameNode := propDecl.Name()
+					if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
+						continue
+					}
+					// Skip properties with initializers
+					if propDecl.Initializer != nil {
+						continue
+					}
+					// Skip if modifier is in allow list
+					if opts.allows(member) {
+						continue
+					}
+					if propertyNodesByName == nil {
+						propertyNodesByName = make(map[string]*propertyNodes)
+					}
+					name := nameNode.AsIdentifier().Text
+					nodes := propertyNodesByName[name]
+					if nodes == nil {
+						nodes = &propertyNodes{}
+						propertyNodesByName[name] = nodes
+					}
+					nodes.classProperty = member
 				}
 			}
-			if len(violations) > 1 {
-				sort.Slice(violations, func(i, j int) bool {
-					return violations[i].node.Pos() < violations[j].node.Pos()
-				})
+			if !hasConstructorWithBody || len(propertyNodesByName) == 0 {
+				return
 			}
-			for _, v := range violations {
-				ctx.ReportNode(v.node, buildPreferParameterPropertyMessage(v.name))
-			}
-		}
 
-		listeners := rule.RuleListeners{
-			ast.KindClassDeclaration: func(node *ast.Node) {
-				enterClass(node)
-			},
-			rule.ListenerOnExit(ast.KindClassDeclaration): func(node *ast.Node) {
-				exitClass(node)
-			},
-			ast.KindClassExpression: func(node *ast.Node) {
-				enterClass(node)
-			},
-			rule.ListenerOnExit(ast.KindClassExpression): func(node *ast.Node) {
-				exitClass(node)
-			},
-			ast.KindConstructor: func(node *ast.Node) {
-				if len(propertyNodesByNameStack) == 0 {
-					return
+			for _, member := range members {
+				if member.Kind != ast.KindConstructor {
+					continue
 				}
-				propertyNodesByName := propertyNodesByNameStack[len(propertyNodesByNameStack)-1]
-				if len(propertyNodesByName) == 0 {
-					return
-				}
-
-				constructor := node.AsConstructorDeclaration()
+				constructor := member.AsConstructorDeclaration()
 				if constructor == nil {
-					return
+					continue
 				}
 
 				// Record plain constructor parameters (not parameter properties).
@@ -302,7 +269,7 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 					// Skip parameter properties (already have a modifier)
-					if ast.IsParameterPropertyDeclaration(param, node) {
+					if ast.IsParameterPropertyDeclaration(param, member) {
 						continue
 					}
 					paramDecl := param.AsParameterDeclaration()
@@ -329,7 +296,7 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 				// Scan leading statements of the form `this.X = Y` (where Y is an identifier).
 				// Stop at the first non-matching statement, matching ESLint's break behavior.
 				if constructor.Body == nil {
-					return
+					continue
 				}
 				statements := constructor.Body.Statements()
 				for _, stmt := range statements {
@@ -379,9 +346,50 @@ var ParameterPropertiesRule = rule.CreateRule(rule.Rule{
 						nodes.constructorAssignment = true
 					}
 				}
-			},
+			}
+
+			classEnd, classPos := node.End(), node.Pos()
+			for name, nodes := range propertyNodesByName {
+				if nodes.classProperty != nil &&
+					nodes.constructorAssignment &&
+					nodes.constructorParameter != nil &&
+					typeAnnotationsMatch(nodes.classProperty, nodes.constructorParameter) {
+					pending = append(pending, pendingViolation{
+						classEnd: classEnd,
+						classPos: classPos,
+						name:     name,
+						node:     nodes.classProperty,
+					})
+				}
+			}
 		}
 
-		return listeners
+		return rule.RuleListeners{
+			ast.KindClassDeclaration: checkClass,
+			ast.KindClassExpression:  checkClass,
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				if len(pending) > 1 {
+					// Preserve exact class-exit (post-order) emission order for
+					// nested classes, and document order within each class.
+					sort.Slice(pending, func(i, j int) bool {
+						a, b := pending[i], pending[j]
+						if a.classEnd != b.classEnd {
+							return a.classEnd < b.classEnd
+						}
+						if a.classPos != b.classPos {
+							return a.classPos > b.classPos
+						}
+						return a.node.Pos() < b.node.Pos()
+					})
+				}
+				for _, v := range pending {
+					ruleCtx.ReportNode(v.node, buildPreferParameterPropertyMessage(v.name))
+				}
+				pending = nil
+			},
+		}
 	},
 })

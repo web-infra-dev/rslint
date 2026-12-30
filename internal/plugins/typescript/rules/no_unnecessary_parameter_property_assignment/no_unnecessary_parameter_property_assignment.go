@@ -40,6 +40,8 @@ var NoUnnecessaryParameterPropertyAssignmentRule = rule.CreateRule(rule.Rule{
 //     assignments that survived the assignedBeforeUnnecessary gate; reported on
 //     ClassBody:exit unless suppressed by assignedBeforeConstructor.
 type reportInfo struct {
+	bodyStart                 int
+	end                       int
 	assignedBeforeConstructor map[string]bool
 	assignedBeforeUnnecessary map[string]bool
 	unnecessaryAssignments    []unnecessaryAssignment
@@ -50,35 +52,61 @@ type unnecessaryAssignment struct {
 	node *ast.Node
 }
 
+func classBodyStart(classNode *ast.Node) int {
+	var members *ast.NodeList
+	switch classNode.Kind {
+	case ast.KindClassDeclaration:
+		members = classNode.AsClassDeclaration().Members
+	case ast.KindClassExpression:
+		members = classNode.AsClassExpression().Members
+	}
+	if members != nil {
+		return members.Pos()
+	}
+	return classNode.Pos()
+}
+
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "constructor") {
+		return nil
+	}
+	// Copy after early exit so ctx does not escape on the fast path.
+	ruleCtx := ctx
+
+	// stack mirrors upstream's per-ClassBody frame stack using source-span
+	// bounds instead of class exit listeners: frames whose end <= pos are
+	// pruned lazily, and activeClass(pos) selects the innermost frame whose
+	// bodyStart <= pos (so class decorators and heritage clauses before `{`
+	// naturally see the enclosing class while members inside `{ ... }` see
+	// their own class).
 	var stack []reportInfo
-	// fileBuffer accumulates unsuppressed unnecessary assignments across all
-	// classes visited so far. The linter doesn't sort diagnostics, and visit
-	// order (inner class exit before outer class exit) doesn't match the
-	// expected source-position order — so we hold reports until the
-	// OUTERMOST class exit, sort by Pos, then emit. Reset after each flush
-	// so multiple sibling top-level classes don't bleed into each other.
 	var fileBuffer []unnecessaryAssignment
 
-	push := func() {
-		stack = append(stack, reportInfo{})
+	flushClass := func(info *reportInfo) {
+		for _, ua := range info.unnecessaryAssignments {
+			if info.assignedBeforeConstructor[ua.name] {
+				continue
+			}
+			fileBuffer = append(fileBuffer, ua)
+		}
 	}
 
-	pop := func() (reportInfo, bool) {
-		n := len(stack)
-		if n == 0 {
-			return reportInfo{}, false
+	pruneTo := func(pos int) {
+		for len(stack) > 0 && stack[len(stack)-1].end <= pos {
+			n := len(stack) - 1
+			flushClass(&stack[n])
+			stack = stack[:n]
 		}
-		top := stack[n-1]
-		stack = stack[:n-1]
-		return top, true
 	}
 
-	top := func() *reportInfo {
-		if len(stack) == 0 {
-			return nil
+	activeClass := func(pos int) *reportInfo {
+		pruneTo(pos)
+		for i := len(stack) - 1; i >= 0; i-- {
+			if pos >= stack[i].bodyStart {
+				return &stack[i]
+			}
 		}
-		return &stack[len(stack)-1]
+		return nil
 	}
 
 	msg := rule.RuleMessage{
@@ -86,40 +114,17 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		Description: "This assignment is unnecessary since it is already assigned by a parameter property.",
 	}
 
-	enterClass := func(*ast.Node) { push() }
-	exitClass := func(*ast.Node) {
-		info, ok := pop()
-		if !ok {
-			return
-		}
-		for _, ua := range info.unnecessaryAssignments {
-			if info.assignedBeforeConstructor[ua.name] {
-				continue
-			}
-			fileBuffer = append(fileBuffer, ua)
-		}
-		// Outermost class just exited — flush in source-position order.
-		// Sibling top-level classes flush independently, so reports for
-		// earlier classes are emitted before later ones (matching how
-		// ESLint sorts its diagnostics).
-		if len(stack) == 0 && len(fileBuffer) > 0 {
-			sort.SliceStable(fileBuffer, func(i, j int) bool {
-				return fileBuffer[i].node.Pos() < fileBuffer[j].node.Pos()
-			})
-			for _, ua := range fileBuffer {
-				ctx.ReportNode(ua.node, msg)
-			}
-			fileBuffer = fileBuffer[:0]
-		}
+	enterClass := func(node *ast.Node) {
+		pruneTo(node.Pos())
+		stack = append(stack, reportInfo{
+			bodyStart: classBodyStart(node),
+			end:       node.End(),
+		})
 	}
 
 	return rule.RuleListeners{
-		// tsgo doesn't have a separate ClassBody node — the class declaration /
-		// expression IS the body. Push/pop on the class node itself.
-		ast.KindClassDeclaration:                      enterClass,
-		rule.ListenerOnExit(ast.KindClassDeclaration): exitClass,
-		ast.KindClassExpression:                       enterClass,
-		rule.ListenerOnExit(ast.KindClassExpression):  exitClass,
+		ast.KindClassDeclaration: enterClass,
+		ast.KindClassExpression:  enterClass,
 
 		ast.KindBinaryExpression: func(node *ast.Node) {
 			bin := node.AsBinaryExpression()
@@ -130,14 +135,32 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if len(stack) == 0 {
 				return
 			}
-
-			leftName, ok := getPropertyName(bin.Left)
-			if !ok {
+			// ESTree models destructuring default values (`[this.name = name] = aliases`)
+			// as AssignmentPattern rather than AssignmentExpression, so upstream's
+			// AssignmentExpression listener never visits them.
+			if utils.IsDefaultValueInDestructuringAssignment(node) {
+				return
+			}
+			info := activeClass(node.Pos())
+			if info == nil {
 				return
 			}
 
+			left := ast.SkipParentheses(bin.Left)
+			if left == nil {
+				return
+			}
+			isIdentLeft := left.Kind == ast.KindIdentifier
+			var leftName string
+			if !isIdentLeft {
+				var ok bool
+				leftName, ok = getPropertyName(left)
+				if !ok {
+					return
+				}
+			}
+
 			funcNode := findParentFunction(node)
-			info := top()
 
 			// Constructor listener — mirrors upstream's
 			// `MethodDefinition[kind='constructor'] > FunctionExpression
@@ -150,7 +173,22 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 			if ctorFunc != nil && ctorFunc.Kind == ast.KindConstructor {
-				handleConstructor(ctx, info, bin, leftName, op, ctorFunc)
+				if isIdentLeft {
+					// A prior write to the parameter binding means a later
+					// `this.x = x` may copy a different value than the
+					// parameter property initialized.
+					if isReferenceFromParameter(ruleCtx, left) {
+						if info.assignedBeforeUnnecessary == nil {
+							info.assignedBeforeUnnecessary = map[string]bool{}
+						}
+						info.assignedBeforeUnnecessary[left.AsIdentifier().Text] = true
+					}
+					return
+				}
+				handleConstructor(ruleCtx, info, bin, leftName, op, ctorFunc)
+			}
+			if isIdentLeft {
+				return
 			}
 
 			// PropertyDefinition listener — mirrors upstream's
@@ -159,6 +197,26 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			// assignment (e.g. a nested class field initializer inside an
 			// outer constructor); we mirror that by running both arms here.
 			handlePropertyDef(info, funcNode, node, leftName)
+		},
+
+		rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+			for len(stack) > 0 {
+				n := len(stack) - 1
+				flushClass(&stack[n])
+				stack = stack[:n]
+			}
+			if len(fileBuffer) == 0 {
+				return
+			}
+			if len(fileBuffer) > 1 {
+				sort.SliceStable(fileBuffer, func(i, j int) bool {
+					return fileBuffer[i].node.Pos() < fileBuffer[j].node.Pos()
+				})
+			}
+			for _, ua := range fileBuffer {
+				ruleCtx.ReportNode(ua.node, msg)
+			}
+			fileBuffer = nil
 		},
 	}
 }
@@ -266,22 +324,16 @@ func isUnnecessaryOperator(op ast.Kind) bool {
 	return false
 }
 
-// getPropertyName extracts the property name from a `this.X` / `this[X]`
+// getPropertyName extracts the property name from a `this.X` / `this['X']`
 // access on the assignment's left-hand side. Returns ("", false) if `left`
 // is not a `this`-rooted member access or the property is not a statically
 // known name.
 //
 // Upstream's logic (verbatim):
 //
-//	if (node.property.type === Identifier) return node.property.name
+//	if (!node.computed && node.property.type === Identifier) return node.property.name
 //	if (node.computed) return getStaticStringValue(node.property)
 //	return null
-//
-// Note the first branch fires for BOTH `this.foo` (non-computed Identifier)
-// AND `this[foo]` (computed Identifier) — the same name string is returned
-// in both cases. We mirror that, including the case where a `this[ident]`
-// is treated as if it directly named `ident`; the downstream leftName ==
-// rightId.name + isReferenceFromParameter checks act as the safety net.
 func getPropertyName(left *ast.Node) (string, bool) {
 	left = ast.SkipParentheses(left)
 	if left == nil {
@@ -308,14 +360,11 @@ func getPropertyName(left *ast.Node) (string, bool) {
 		if receiver == nil || receiver.Kind != ast.KindThisKeyword {
 			return "", false
 		}
-		// Index argument is also paren-elided in ESTree, so unwrap before
-		// kind dispatch (`this[(foo)]` should behave like `this[foo]`).
+		// Computed bracket access requires a statically known string key
+		// (not a dynamic identifier like `this[key]`).
 		arg := ast.SkipParentheses(ea.ArgumentExpression)
 		if arg == nil {
 			return "", false
-		}
-		if arg.Kind == ast.KindIdentifier {
-			return arg.AsIdentifier().Text, true
 		}
 		if v := utils.GetStaticStringValue(arg); v != "" {
 			return v, true
@@ -341,7 +390,17 @@ func getPropertyName(left *ast.Node) (string, bool) {
 // past it to find any enclosing function. (None of the upstream tests
 // exercise this combination; we mirror the behavior for parity.)
 func findParentFunction(node *ast.Node) *ast.Node {
-	return ast.FindAncestor(node.Parent, ast.IsFunctionLikeDeclaration)
+	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
+		if ast.IsFunctionLikeDeclaration(cur) {
+			// In ESTree, a member's decorators and computed property name live
+			// on MethodDefinition/Property outside its FunctionExpression.
+			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
+				continue
+			}
+			return cur
+		}
+	}
+	return nil
 }
 
 // iifeCallOfArrow returns the CallExpression that immediately invokes

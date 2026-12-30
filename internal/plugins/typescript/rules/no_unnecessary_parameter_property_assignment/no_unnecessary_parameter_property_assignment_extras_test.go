@@ -25,7 +25,11 @@ package no_unnecessary_parameter_property_assignment
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -479,6 +483,103 @@ class Foo {
   }
 }
     `},
+
+			// ---- Field decorator and computed field name assignments suppress
+			// the constructor report, matching upstream's whole-PropertyDefinition
+			// AssignmentExpression selector.
+			{
+				Code: `
+var x: number;
+declare function dec(value: number): PropertyDecorator;
+class C {
+  @dec(this.x = 1)
+  field = 0;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code: `
+declare function dec(value: number): PropertyDecorator;
+class C {
+  @dec(this.x = 1)
+  field!: number;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			{
+				Code: `
+class C {
+  [this.x = 1] = 0;
+  constructor(public x: number) {
+    this.x = x;
+  }
+}
+    `,
+			},
+			// ---- Nested class inside a zero-parameter outer constructor:
+			// `snapshot = (this.x += 1)` sits inside Inner's ClassBody while
+			// its enclosing function is Outer's constructor, so upstream's
+			// constructor arm records `x` in Inner's assignedBeforeUnnecessary
+			// and suppresses Inner's `this.x = x`.
+			{
+				Code: `
+class Outer {
+  constructor() {
+    class Inner {
+      snapshot = (this.x += 1);
+      constructor(public x: number) {
+        this.x = x;
+      }
+    }
+  }
+}
+    `,
+			},
+			// ---- Parameter reassignment before `this.name = name` means the
+			// explicit assignment copies a transformed value, not the original
+			// parameter-property initializer.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    name = name.trim();
+    const handlers = { [this.name = name]() {} };
+  }
+}
+    `,
+			},
+			// ---- Dynamic bracket write `this[key] = key` writes to a runtime
+			// property key, not statically to `this.key`.
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this[key] = key]() {} };
+  }
+}
+    `,
+			},
+			// ---- Destructuring default value `[this.name = name] = aliases`
+			// is an ESTree AssignmentPattern (not AssignmentExpression), so it
+			// must not be reported as an unnecessary assignment.
+			{
+				Code: `
+class User {
+  constructor(public name: string, aliases: string[]) {
+    const handlers = { [([this.name = name] = aliases, this.name)]() {} };
+  }
+}
+    `,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: NoSubstitutionTemplateLiteral as the computed
@@ -993,6 +1094,183 @@ class Outer {
 				},
 			},
 
+			// ---- Nested class `extends`, class decorator, and computed method
+			// key run in the outer constructor's scope and must still report.
+			{
+				Code: `
+class Base {}
+class C {
+  constructor(public B: typeof Base) {
+    class D extends (this.B = B) {}
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 22},
+				},
+			},
+			{
+				Code: `
+class Base {}
+class C {
+  constructor(public B: typeof Base) {
+    const D = class extends (this.B = B) {};
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 30},
+				},
+			},
+			{
+				Code: `
+declare function dec(value: number): ClassDecorator;
+class C {
+  constructor(public x: number) {
+    @dec(this.x = x)
+    class D {}
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 10},
+				},
+			},
+			{
+				Code: `
+class C {
+  constructor(public x: string) {
+    const o = { [this.x = x]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 18},
+				},
+			},
+			// ---- Nested class member decorator sits inside Inner's ClassBody,
+			// so `this.x += 1` records `x` on Inner (suppressing Inner's
+			// `this.x = x`) without polluting Outer's `assignedBeforeUnnecessary`.
+			{
+				Code: `
+declare function dec(value: number): PropertyDecorator;
+class Outer {
+  constructor(public x: number) {
+    class Inner {
+      @dec(this.x += 1)
+      field = 0;
+      constructor(public x: number) {
+        this.x = x;
+      }
+    }
+    this.x = x;
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 12, Column: 5},
+				},
+			},
+			// ---- Positive control without parameter reassignment: still reports.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    const handlers = { [this.name = name]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 25},
+				},
+			},
+			// ---- Reassigning a block-shadowed local `let name` does NOT mark
+			// the outer constructor parameter as reassigned.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    {
+      let name = 'local';
+      name = name.trim();
+    }
+    this.name = name;
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 8, Column: 5},
+				},
+			},
+			// ---- Positive controls for static property names (`this.key` and
+			// `this["key"]`) alongside dynamic `this[key]`.
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this.key = key]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 25},
+				},
+			},
+			{
+				Code: `
+class Registry {
+  [name: string]: string;
+  constructor(public key: string) {
+    const handlers = { [this["key"] = key]() {} };
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 5, Column: 25},
+				},
+			},
+			// ---- Positive control for destructuring default guard: a regular
+			// assignment expression inside an array literal is NOT a
+			// destructuring default and must still report.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    const arr = [this.name = name];
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 18},
+				},
+			},
+
 		},
 	)
+}
+
+func TestNoUnnecessaryParameterPropertyAssignmentEnterOnlyListeners(t *testing.T) {
+	noCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no_ctor.ts",
+		PathKey:  "/no_ctor.ts",
+	}, "class Foo { x = 1; }\n", core.ScriptKindTS)
+	if listeners := NoUnnecessaryParameterPropertyAssignmentRule.Run(rule.RuleContext{SourceFile: noCtor}, nil); len(listeners) != 0 {
+		t.Fatalf("file without constructor registered %d listeners, want 0", len(listeners))
+	}
+
+	withCtor := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with_ctor.ts",
+		PathKey:  "/with_ctor.ts",
+	}, "class Foo { constructor(public x: number) { this.x = x; } }\n", core.ScriptKindTS)
+	listeners := NoUnnecessaryParameterPropertyAssignmentRule.Run(rule.RuleContext{SourceFile: withCtor}, nil)
+	if len(listeners) == 0 {
+		t.Fatal("expected class listeners")
+	}
+	for kind := range listeners {
+		phase := uint(kind) / uint(rule.ListenerPhaseStride)
+		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+			t.Fatalf("registered unexpected non-EOF exit listener kind %d", kind)
+		}
+	}
 }

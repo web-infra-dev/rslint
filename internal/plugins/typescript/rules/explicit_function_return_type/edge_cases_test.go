@@ -3,7 +3,11 @@ package explicit_function_return_type
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -154,4 +158,26 @@ function foo(): Foo {
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "missingReturnType", Line: 4, Column: 12}},
 		},
 	})
+}
+
+func TestExplicitFunctionReturnTypeEnterOnlyListeners(t *testing.T) {
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/return_type.ts",
+		PathKey:  "/return_type.ts",
+	}, "function f() { return () => 1; }\n", core.ScriptKindTS)
+	for _, opts := range [][]any{
+		nil,
+		{map[string]interface{}{"allowHigherOrderFunctions": false}},
+	} {
+		listeners := ExplicitFunctionReturnTypeRule.Run(rule.RuleContext{SourceFile: sf}, opts)
+		if len(listeners) == 0 {
+			t.Fatalf("opts %v returned no listeners", opts)
+		}
+		for kind := range listeners {
+			phase := uint(kind) / uint(rule.ListenerPhaseStride)
+			if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+				t.Fatalf("opts %v registered unexpected non-EOF exit listener kind %d", opts, kind)
+			}
+		}
+	}
 }

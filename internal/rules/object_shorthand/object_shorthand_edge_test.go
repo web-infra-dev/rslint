@@ -312,58 +312,53 @@ func TestObjectShorthandArgumentsScope(t *testing.T) {
 		},
 		[]rule_tester.InvalidTestCase{
 			// At module / program scope: NO enclosing function → `arguments`
-			// is just a (probably undefined) identifier, so it must NOT block
-			// conversion. This aligns with ESLint's scope handling.
+			// does not block the ESLint diagnostic, while autofix is withheld
+			// because converting to a method introduces an implicit `arguments`
+			// binding where `arguments` was previously unresolved.
 			{
 				Code:    `({ x: () => { arguments; } })`,
-				Output:  []string{`({ x() { arguments; } })`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `arguments` inside a nested block at module scope still not a
-			// lexical identifier.
+			// `arguments` inside a nested block at module scope still keeps the
+			// diagnostic without unsafe autofix.
 			{
 				Code:    `({ x: () => { { arguments; } } })`,
-				Output:  []string{`({ x() { { arguments; } } })`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
 
 			// Block-scoped `let arguments` inside a function shadows the
 			// function's implicit `arguments`. ESLint resolves the identifier
-			// to the shadow, so it doesn't count as lexical — arrow IS
-			// convertible.
+			// to the outer block shadow so the diagnostic still fires, while
+			// autofix is withheld because converting the arrow to a method
+			// would shadow the outer block's `arguments` with the method's own.
 			{
 				Code:    `function foo() { { let arguments = 1; ({ x: () => { arguments; } }) } }`,
-				Output:  []string{`function foo() { { let arguments = 1; ({ x() { arguments; } }) } }`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `const arguments` block shadow also disqualifies the reference.
+			// `const arguments` block shadow also keeps the diagnostic without unsafe autofix.
 			{
 				Code:    `function foo() { { const arguments = [1]; ({ x: () => { arguments[0]; } }) } }`,
-				Output:  []string{`function foo() { { const arguments = [1]; ({ x() { arguments[0]; } }) } }`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `for (let arguments of …)` iteration binding shadows.
+			// `for (let arguments of …)` iteration binding shadows (diagnostic, no unsafe autofix).
 			{
 				Code:    `function foo() { for (let arguments of arr) { ({ x: () => { arguments; } }) } }`,
-				Output:  []string{`function foo() { for (let arguments of arr) { ({ x() { arguments; } }) } }`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `for (let arguments = …; …; …)` C-style for loop shadow.
+			// `for (let arguments = …; …; …)` C-style for loop shadow (diagnostic, no unsafe autofix).
 			{
 				Code:    `function foo() { for (let arguments = 0; arguments < 3; arguments++) { ({ x: () => { arguments; } }) } }`,
-				Output:  []string{`function foo() { for (let arguments = 0; arguments < 3; arguments++) { ({ x() { arguments; } }) } }`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `catch (arguments)` parameter shadow.
+			// `catch (arguments)` parameter shadow (diagnostic, no unsafe autofix).
 			{
 				Code:    `function foo() { try {} catch (arguments) { ({ x: () => { arguments; } }) } }`,
-				Output:  []string{`function foo() { try {} catch (arguments) { ({ x() { arguments; } }) } }`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
@@ -449,8 +444,8 @@ func TestObjectShorthandLexicalScope(t *testing.T) {
 				},
 				Options: opts,
 				Errors: []rule_tester.InvalidTestCaseError{
-					{MessageId: "expectedMethodShorthand", Line: 1, Column: 33},
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 10},
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 33},
 				},
 			},
 			// this in sibling arrow at the same scope — each arrow evaluated

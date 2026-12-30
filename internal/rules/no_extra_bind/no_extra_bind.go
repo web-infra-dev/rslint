@@ -8,32 +8,42 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
-// isThisInComputedPropertyName checks whether a ThisKeyword node is inside a
-// ComputedPropertyName that belongs to a MethodDeclaration, GetAccessor,
-// SetAccessor, or Constructor. In that case, `this` is evaluated in the outer
-// scope, not the method's own `this` scope.
-//
-// Walk up the parent chain; stop at nodes that create their own `this` binding
-// (functions, methods, etc.) but NOT at ArrowFunction (arrows inherit `this`).
-func isThisInComputedPropertyName(node *ast.Node) bool {
-	for current := node.Parent; current != nil; current = current.Parent {
-		switch current.Kind {
-		case ast.KindComputedPropertyName:
-			if p := current.Parent; p != nil {
-				switch p.Kind {
-				case ast.KindMethodDeclaration, ast.KindGetAccessor,
-					ast.KindSetAccessor, ast.KindConstructor:
-					return true
+// functionUsesOwnThis reports whether fn references `this` in its own binding
+// scope (descending through arrow functions and computed property names of
+// nested methods/accessors/constructors, while stopping at nested non-arrow
+// functions that establish their own `this` binding).
+func functionUsesOwnThis(fn *ast.Node, isJSFile bool) bool {
+	found := false
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if found || node == nil || utils.IsJSDocSyntaxNode(node) {
+			return found
+		}
+		if isJSFile {
+			switch node.Kind {
+			case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
+				if expr := utils.JSDocTypeCastExpression(node); expr != nil {
+					return visit(expr)
 				}
 			}
+		}
+		switch node.Kind {
+		case ast.KindThisKeyword:
+			found = true
+			return true
+		case ast.KindFunctionExpression, ast.KindFunctionDeclaration:
 			return false
-		case ast.KindFunctionExpression, ast.KindFunctionDeclaration,
-			ast.KindMethodDeclaration, ast.KindGetAccessor,
+		case ast.KindMethodDeclaration, ast.KindGetAccessor,
 			ast.KindSetAccessor, ast.KindConstructor:
+			if name := node.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+				return visit(name)
+			}
 			return false
 		}
+		return node.ForEachChild(visit)
 	}
-	return false
+	fn.ForEachChild(visit)
+	return found
 }
 
 // isSideEffectFree returns true if the node is guaranteed to have no side effects.
@@ -65,14 +75,9 @@ var NoExtraBindRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "bind") {
 			return nil
 		}
+		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		type scopeInfo struct {
-			match     *bindMatch
-			thisFound bool
-			upper     *scopeInfo
-		}
-
-		var scope *scopeInfo
+		isJSFile := ast.IsSourceFileJS(ruleCtx.SourceFile)
 
 		// getBindMatch checks if funcNode is the callee of a .bind() call.
 		// Returns a bindMatch if so, otherwise nil.
@@ -199,67 +204,19 @@ var NoExtraBindRule = rule.Rule{
 			}
 		}
 
-		enterFunction := func(node *ast.Node) {
-			scope = &scopeInfo{
-				match:     getBindMatch(node),
-				thisFound: false,
-				upper:     scope,
-			}
-		}
-
-		exitFunction := func(node *ast.Node) {
-			if scope != nil {
-				if scope.match != nil && !scope.thisFound {
-					report(scope.match)
-				}
-				scope = scope.upper
-			}
-		}
-
-		enterThisScope := func(node *ast.Node) {
-			scope = &scopeInfo{
-				match:     nil,
-				thisFound: false,
-				upper:     scope,
-			}
-		}
-
-		exitThisScope := func(node *ast.Node) {
-			if scope != nil {
-				scope = scope.upper
+		checkBoundFunction := func(node *ast.Node) {
+			if m := getBindMatch(node); m != nil && !functionUsesOwnThis(node, isJSFile) {
+				report(m)
 			}
 		}
 
 		return rule.RuleListeners{
-			ast.KindFunctionExpression:                       enterFunction,
-			rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunction,
-			ast.KindFunctionDeclaration:                      enterFunction,
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-
-			ast.KindMethodDeclaration:                      enterThisScope,
-			rule.ListenerOnExit(ast.KindMethodDeclaration): exitThisScope,
-			ast.KindGetAccessor:                            enterThisScope,
-			rule.ListenerOnExit(ast.KindGetAccessor):       exitThisScope,
-			ast.KindSetAccessor:                            enterThisScope,
-			rule.ListenerOnExit(ast.KindSetAccessor):       exitThisScope,
-			ast.KindConstructor:                            enterThisScope,
-			rule.ListenerOnExit(ast.KindConstructor):       exitThisScope,
-
+			ast.KindFunctionExpression:  checkBoundFunction,
+			ast.KindFunctionDeclaration: checkBoundFunction,
 			ast.KindArrowFunction: func(node *ast.Node) {
 				if m := getBindMatch(node); m != nil {
 					report(m)
 				}
-			},
-
-			ast.KindThisKeyword: func(node *ast.Node) {
-				if scope == nil {
-					return
-				}
-				target := scope
-				if isThisInComputedPropertyName(node) && scope.upper != nil {
-					target = scope.upper
-				}
-				target.thisFound = true
 			},
 		}
 	},
