@@ -13,6 +13,18 @@ type LanguageOptions struct {
 	// value has ESLint's default module semantics; file-specific defaults are
 	// resolved before the options reach a RuleContext.
 	SourceType string `json:"sourceType"`
+	// JSXPragma is the optional `languageOptions.parserOptions.jsxPragma`
+	// factory identifier/entity name (for example "h"). When JSXPragmaSet is
+	// true and JSXPragma is empty, `jsxPragma: null` explicitly disables
+	// implicit classic JSX factory references (automatic runtime).
+	JSXPragma    string `json:"jsxPragma,omitempty"`
+	JSXPragmaSet bool   `json:"jsxPragmaSet,omitempty"`
+	// JSXFragmentName is the optional `languageOptions.parserOptions.jsxFragmentName`
+	// fragment factory name (for example "Fragment"). When JSXFragmentNameSet is
+	// true and JSXFragmentName is empty, `jsxFragmentName: null` explicitly
+	// disables implicit JSX fragment references.
+	JSXFragmentName    string `json:"jsxFragmentName,omitempty"`
+	JSXFragmentNameSet bool   `json:"jsxFragmentNameSet,omitempty"`
 }
 
 // IsValidSourceType reports whether value is one of ESLint's accepted source

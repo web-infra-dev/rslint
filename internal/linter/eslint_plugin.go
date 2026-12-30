@@ -229,8 +229,9 @@ type EslintPluginFileInput struct {
 	FrameError          string
 	ConfigKey           string
 	Cwd                 string
-	LanguageOptions     map[string]any
-	Settings            map[string]any
+	LanguageOptions           map[string]any
+	normalizedLanguageOptions rule.LanguageOptions
+	Settings                  map[string]any
 	TypeServicesEnabled bool
 	TypeServices        *EslintPluginFileTypeServices
 	Scope               *EslintPluginScope
@@ -259,8 +260,9 @@ func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleS
 		Text:            text,
 		SourceFile:      sourceFile,
 		ConfigKey:       configKey,
-		LanguageOptions: effectiveLanguageOptions,
-		Settings:        settings,
+		LanguageOptions:           effectiveLanguageOptions,
+		normalizedLanguageOptions: normalizedLanguageOptions,
+		Settings:                  settings,
 		Rules:           rules.plugins,
 	}
 }
@@ -358,7 +360,7 @@ func buildEslintPluginFileInputs(
 			if programPlan.program != nil {
 				programOpts = programPlan.program.Options()
 			}
-			input.Scope = scopeanalysis.ResolvePluginScope(programOpts, filePlan.file, false)
+			input.Scope = scopeanalysis.ResolvePluginScopeWithLanguageOptions(programOpts, filePlan.file, false, nil, input.normalizedLanguageOptions)
 			inputs = append(inputs, input)
 		}
 	}

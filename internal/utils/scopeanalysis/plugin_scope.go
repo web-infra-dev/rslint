@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tsoptions"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // PluginScope carries Go's pre-resolved scope-analysis options for third-party
@@ -86,6 +87,13 @@ func ResolvePluginScope(options *core.CompilerOptions, file *ast.SourceFile, typ
 // ResolvePluginScopeWithLibs is like ResolvePluginScope but reuses a
 // program-level scope-lib slice computed once per typed Program.
 func ResolvePluginScopeWithLibs(options *core.CompilerOptions, file *ast.SourceFile, typed bool, libs []string) *PluginScope {
+	return ResolvePluginScopeWithLanguageOptions(options, file, typed, libs, rule.LanguageOptions{})
+}
+
+// ResolvePluginScopeWithLanguageOptions is like ResolvePluginScopeWithLibs but
+// also honors `languageOptions.parserOptions.jsxPragma` and `jsxFragmentName`
+// when tsconfig leaves JSX unspecified.
+func ResolvePluginScopeWithLanguageOptions(options *core.CompilerOptions, file *ast.SourceFile, typed bool, libs []string, langOpts rule.LanguageOptions) *PluginScope {
 	if file == nil && !typed {
 		return nil
 	}
@@ -95,7 +103,7 @@ func ResolvePluginScopeWithLibs(options *core.CompilerOptions, file *ast.SourceF
 	}
 	scope := &PluginScope{TypeScript: true}
 	if file != nil && file.LanguageVariant == core.LanguageVariantJSX && !ast.IsJsonSourceFile(file) {
-		jsx := ResolveJSXRuntime(options, file)
+		jsx := resolveJSXRuntimeWithLanguageOptions(options, file, nil, langOpts, true, false)
 		if !jsx.Automatic {
 			if jsx.Factory != "" {
 				f := strings.Clone(jsx.Factory)
@@ -104,7 +112,7 @@ func ResolvePluginScopeWithLibs(options *core.CompilerOptions, file *ast.SourceF
 			if jsx.Fragment != "" {
 				frag := strings.Clone(jsx.Fragment)
 				scope.JSXFragment = &frag
-			} else if !typed && !jsx.Configured && !jsx.FactoryKnown && !jsx.FragmentKnown {
+			} else if !typed && !jsx.Configured && !jsx.FactoryKnown && !jsx.FragmentKnown && !langOpts.JSXFragmentNameSet {
 				// Syntax-only files without a tsconfig or JSX pragmas retain
 				// default Fragment handling for community ESLint plugins.
 				frag := "Fragment"

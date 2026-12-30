@@ -395,7 +395,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 					needsResolve := item.input.Scope == nil || !item.input.Scope.TypeScript ||
 						(item.file != nil && item.file.LanguageVariant == core.LanguageVariantJSX && (options == nil || options.ConfigFilePath == ""))
 					if needsResolve {
-						item.input.Scope = scopeanalysis.ResolvePluginScopeWithLibs(options, item.file, true, scopeLibs)
+						item.input.Scope = scopeanalysis.ResolvePluginScopeWithLanguageOptions(options, item.file, true, scopeLibs, item.input.normalizedLanguageOptions)
 					} else {
 						item.input.Scope.Lib = scopeLibs
 					}
