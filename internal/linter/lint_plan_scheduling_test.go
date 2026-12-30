@@ -2000,10 +2000,10 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 		{sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, constrainedProgramMemoryBudget, 2},
 		{sysmem.MemoryLimit{Bytes: 6 * gib, Known: true}, 3, defaultProgramMemoryBudget, 3},
 		{sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
-		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2333, 5},
-		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3300, 6},
-		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 4666, 8},
-		{sysmem.MemoryLimit{Bytes: 128 * gib, Known: true}, 18, 6600, 10},
+		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2333, 4},
+		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3300, 5},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 4666, 6},
+		{sysmem.MemoryLimit{Bytes: 128 * gib, Known: true}, 18, 6600, 8},
 	}
 	for _, tc := range cases {
 		gotBudget, gotProg := computeProgramSchedulingLimits(tc.limit, tc.procs)
@@ -2360,7 +2360,7 @@ func TestRunLinterScalesConcurrentProgramsOnHighResourceHost(t *testing.T) {
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
 
 	t.Run("typed-programs-scale-to-host-concurrency", func(t *testing.T) {
-		const wantConcurrency = 8
+		const wantConcurrency = 6
 		const programCount = wantConcurrency + 3
 		release := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
@@ -3109,4 +3109,287 @@ func TestNativeShardReclamationProgressivelyReleasesCheckerMemoryBudget(t *testi
 	if prog.ReclaimNativeShardChecker(sf) {
 		t.Fatal("expected ReclaimNativeShardChecker == false on non-reclaimable test Program")
 	}
+}
+
+func TestProgramAdmissionUniversalBuildCapAndCheckerWaiterBackpressure(t *testing.T) {
+	t.Run("maxTypedBuilding caps non-thinRoot typed Acquire builds at maxAdmittedPrograms until finishBuild", func(t *testing.T) {
+		fourBuilding := make(chan struct{})
+		releaseBuilds := make(chan struct{})
+		unblockBuilds := sync.OnceFunc(func() { close(releaseBuilds) })
+		fifthEntered := make(chan struct{}, 2)
+		releaseNative := make(chan struct{})
+		unblockNative := sync.OnceFunc(func() { close(releaseNative) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockBuilds()
+			unblockNative()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var buildingNow atomic.Int32
+		var signaled atomic.Bool
+		go func() {
+			defer close(finished)
+			admission := newProgramAdmissionWithBuildCap(16, 6, 4, 4666)
+			admission.runWithMetadata(
+				[]int{1, 1, 1, 1, 1, 1},
+				[]int{300, 300, 300, 300, 300, 300},
+				[]bool{false, false, false, false, false, false},
+				[]bool{false, false, false, false, false, false},
+				func(index int, reservation *programReservation) {
+					if index >= maxAdmittedPrograms {
+						fifthEntered <- struct{}{}
+						reservation.finishBuild(300)
+						return
+					}
+					if buildingNow.Add(1) == maxAdmittedPrograms && signaled.CompareAndSwap(false, true) {
+						close(fourBuilding)
+					}
+					<-releaseBuilds
+					reservation.finishBuild(300)
+					<-releaseNative
+				},
+			)
+		}()
+
+		select {
+		case <-fourBuilding:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first four non-thinRoot typed builds did not enter")
+		}
+		select {
+		case <-fifthEntered:
+			t.Fatal("fifth non-thinRoot typed build bypassed maxTypedBuilding=4 cap")
+		case <-time.After(30 * time.Millisecond):
+		}
+		// Finishing build phase releases build slots so units 4 and 5 enter while 0..3 stay in native lint.
+		unblockBuilds()
+		for range 2 {
+			select {
+			case <-fifthEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("remaining typed builds did not enter after finishBuild released build slots")
+			}
+		}
+		unblockNative()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+
+	t.Run("checkerWaiters applies 1-deep prefetch backpressure to typed admission and wakes on cancel or release", func(t *testing.T) {
+		const mib = uint64(1) << 20
+		admission := newProgramAdmissionWithCheckerBudget(16, 6, 4000, 512*mib)
+		admission.maxBuilding = 4
+		admission.maxActiveBuilding = maxAdmittedPrograms
+		admission.mu.Lock()
+		resA := admission.reserveLocked(1, 300, false, false)
+		resB := admission.reserveLocked(1, 300, false, false)
+		admission.mu.Unlock()
+		defer resB.close()
+		resA.finishBuild(300)
+		resB.finishBuild(300)
+
+		// resA saturates 400/512 MiB; resB blocks waiting for 200 MiB (checkerWaiters == 1).
+		if err := resA.acquireCheckerMemory(context.Background(), 400*mib, 400*mib); err != nil {
+			t.Fatalf("resA acquireCheckerMemory: %v", err)
+		}
+		ctxB, cancelB := context.WithCancel(context.Background())
+		bDone := make(chan error, 1)
+		go func() {
+			bDone <- resB.acquireCheckerMemory(ctxB, 200*mib, 200*mib)
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			admission.mu.Lock()
+			waiters := admission.checkerWaiters
+			admission.mu.Unlock()
+			if waiters == 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("resB did not register as checker waiter")
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		// With 1 typed waiter queued, typed admission is blocked while untyped batches still fit.
+		admission.mu.Lock()
+		typedFitsWhileWaiting := admission.canFitLocked(300, false, false)
+		untypedFitsWhileWaiting := admission.canFitLocked(100, false, true)
+		admission.mu.Unlock()
+		if typedFitsWhileWaiting {
+			t.Fatal("typed Program admitted despite active checkerWaiter backpressure")
+		}
+		if !untypedFitsWhileWaiting {
+			t.Fatal("untyped batch should not be blocked by typed checkerWaiter backpressure")
+		}
+
+		// Canceling waiter wakes admission immediately; if budget is full and a build is in flight,
+		// a second typed build is still gated (1-deep prefetch).
+		cancelB()
+		select {
+		case err := <-bDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("resB cancel err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("canceled checker waiter did not exit")
+		}
+		admission.mu.Lock()
+		typedFitsAfterCancel := admission.canFitLocked(300, false, false)
+		admission.mu.Unlock()
+		if !typedFitsAfterCancel {
+			t.Fatal("typed Program stayed blocked after waiter canceled and checkerMemUsed < budget")
+		}
+
+		// Saturate full 512 MiB budget and start 1 prefetch build: next typed build is blocked.
+		if err := resA.acquireCheckerMemory(context.Background(), 512*mib, 512*mib); err != nil {
+			t.Fatalf("resA expand acquireCheckerMemory: %v", err)
+		}
+		admission.mu.Lock()
+		resPrefetch := admission.reserveLocked(1, 300, false, false)
+		typedFitsSecondPrefetch := admission.canFitLocked(300, false, false)
+		admission.mu.Unlock()
+		if typedFitsSecondPrefetch {
+			t.Fatal("admitted second typed prefetch build while checker budget was saturated and one build was already in flight")
+		}
+		resPrefetch.close()
+		resA.close()
+	})
+}
+
+func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
+	const mib = uint64(1) << 20
+
+	t.Run("subtracts host baseline, bypasses sampling below pressure, ramps concurrency smoothly over [soft, hard], and guarantees forward progress", func(t *testing.T) {
+		var mu sync.Mutex
+		var sampleCalls atomic.Int32
+		curSample := heapSample{liveBytes: 500 * mib, gcCycles: 10}
+		sampler := func() heapSample {
+			sampleCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		setSample := func(live uint64, cycle uint64) {
+			mu.Lock()
+			curSample = heapSample{liveBytes: live, gcCycles: cycle}
+			mu.Unlock()
+		}
+
+		// Checker budget 1,000 MiB -> soft = 500 MiB, hard = 750 MiB, maxPrograms = 6.
+		// Pre-existing host baseline = 500 MiB must be subtracted out.
+		admission := newProgramAdmissionWithCheckerBudget(16, 6, 1000, 0)
+		admission.checkerMemBudget = 1000 * mib
+		admission.enableLiveHeapFeedback(500*mib, 750*mib, sampler, nil)
+		baselineCalls := sampleCalls.Load()
+
+		// Below static pressure (< 3/4 memBudget and < 1/4 checkerBudget), refresh skips runtime/metrics reads.
+		admission.mu.Lock()
+		resLight := admission.reserveLocked(1, 500, false, false)
+		admission.refreshLiveHeapLocked()
+		if got := sampleCalls.Load(); got != baselineCalls {
+			admission.mu.Unlock()
+			t.Fatalf("lightweight workload invoked sampler %d extra times, want 0", got-baselineCalls)
+		}
+		admission.mu.Unlock()
+		resLight.close()
+
+		// Occupy 1 unit holding >= memBudget*3/4 (800/1000) so live-heap sampling is active.
+		admission.mu.Lock()
+		res0 := admission.reserveLocked(1, 800, false, false)
+
+		// Baseline 500 MiB + 400 MiB incremental = 900 MiB total -> 400 MiB <= 500 MiB soft -> full 6.
+		setSample(900*mib, 11)
+		admission.refreshLiveHeapLocked()
+		if admission.effMaxPrograms != 6 {
+			admission.mu.Unlock()
+			t.Fatalf("below soft budget: effMaxPrograms = %d, want 6", admission.effMaxPrograms)
+		}
+
+		// Incremental live = 625 MiB (midpoint of [500, 750]) -> 1 + 5*125/250 = 3.
+		setSample(1125*mib, 12)
+		admission.refreshLiveHeapLocked()
+		if admission.effMaxPrograms != 3 {
+			admission.mu.Unlock()
+			t.Fatalf("midpoint of [soft, hard]: effMaxPrograms = %d, want 3", admission.effMaxPrograms)
+		}
+
+		// Incremental live = 800 MiB (>= 750 MiB hard) -> clamped to 1 (blocks 2nd concurrent unit).
+		setSample(1300*mib, 13)
+		admission.refreshLiveHeapLocked()
+		if admission.effMaxPrograms != 1 {
+			admission.mu.Unlock()
+			t.Fatalf("above hard budget: effMaxPrograms = %d, want 1", admission.effMaxPrograms)
+		}
+		if admission.canFitLocked(100, false, false) {
+			admission.mu.Unlock()
+			t.Fatal("admitted 2nd Program while incremental live heap exceeded hard budget")
+		}
+		admission.mu.Unlock()
+
+		// Closing sole unit resets activeUnits to 0; next unit is admitted unconditionally.
+		res0.close()
+		admission.mu.Lock()
+		fitsEmpty := admission.canFitLocked(100, false, false)
+		admission.mu.Unlock()
+		if !fitsEmpty {
+			t.Fatal("empty admission failed forward-progress guarantee after high live-heap wave")
+		}
+	})
+
+	t.Run("wave-drain GC runs outside lock only when heavy wave drains with pending work", func(t *testing.T) {
+		var mu sync.Mutex
+		curSample := heapSample{liveBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var drainCalls atomic.Int32
+		var drainRanWithoutLock atomic.Bool
+		var admission *programAdmission
+		drainGC := func() {
+			// Verify admission.mu is not held while drainGC runs.
+			if admission.mu.TryLock() {
+				drainRanWithoutLock.Store(true)
+				admission.mu.Unlock()
+			}
+			drainCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+
+		// Soft = 200 MiB, Hard = 300 MiB; memBudget = 1000 so three 800-weight waves (>= 3/4 budget) run serially.
+		admission = newProgramAdmissionWithCheckerBudget(8, 4, 1000, 0)
+		admission.checkerMemBudget = 400 * mib
+		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+		admission.run(
+			[]int{1, 1, 1},
+			[]int{800, 800, 800},
+			func(index int, _ *programReservation) {
+				mu.Lock()
+				switch index {
+				case 0:
+					// Heavy wave 0 pushes incremental live to 250 MiB (>= 200 MiB soft): must trigger 1 drain GC before wave 1.
+					curSample = heapSample{liveBytes: 350 * mib, gcCycles: curSample.gcCycles + 1}
+				case 1:
+					// Light wave 1 stays at 50 MiB (< 200 MiB soft): must NOT trigger drain GC before wave 2.
+					curSample = heapSample{liveBytes: 150 * mib, gcCycles: curSample.gcCycles + 1}
+				case 2:
+					// Final wave 2 is heavy (280 MiB), but no pending work remains: must NOT trigger drain GC at exit.
+					curSample = heapSample{liveBytes: 380 * mib, gcCycles: curSample.gcCycles + 1}
+				}
+				mu.Unlock()
+			},
+		)
+
+		if got := drainCalls.Load(); got != 1 {
+			t.Fatalf("drainGC calls = %d, want exactly 1 (only between heavy wave 0 and wave 1)", got)
+		}
+		if !drainRanWithoutLock.Load() {
+			t.Fatal("drainGC executed while admission.mu was held")
+		}
+	})
 }

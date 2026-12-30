@@ -30,27 +30,30 @@ const (
 	checkerSyntaxWeightPerFileUnit   = 2_000
 	checkerBaseMemoryBytes           = 32 << 20 // 32 MiB baseline per checker
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
-	checkerDefaultMemoryBytes        = 8 << 30
-	checkerConstrainedMemoryBytes    = 4 << 30
-	concurrentProgramSlotBudgetBytes = 512 << 20 // 512 MiB concurrent-budget slice per Program slot
+	checkerDefaultMemoryBytes     = 8 << 30
+	checkerConstrainedMemoryBytes = 4 << 30
 )
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
 // MaxConcurrentProgramsForResources returns the maximum number of resident
 // typed TypeScript Programs admitted concurrently for the given memory and CPU
-// limits. It derives directly from CheckerMemoryBudgetBytes in 512 MiB slices
-// (floored at 2 for constrained containers and bounded by gomaxprocs), so there
-// is no hardcoded upper tier while small right-sized packages can fill unused
-// cores without blowing up memory.
+// limits. Constrained containers (<= 4 GiB or unresolved cgroup limits) stay at
+// 2, standard 8 GiB / unknown hosts stay at 4, and higher-RAM hosts grow
+// smoothly as 4 * (M / 8 GiB)^(1/4) bounded by gomaxprocs with no hardcoded
+// upper tier—expanding concurrency on large multi-core servers without piling
+// redundant small Program ASTs in memory.
 func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
 	cpuCap := max(1, gomaxprocs)
 	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes) {
 		return min(cpuCap, constrainedMaxConcurrentPrograms)
 	}
-	budgetBytes := CheckerMemoryBudgetBytes(limit)
-	slots := int(budgetBytes / concurrentProgramSlotBudgetBytes)
-	return min(cpuCap, max(constrainedMaxConcurrentPrograms, slots))
+	if !limit.Known || limit.Bytes <= checkerDefaultMemoryBytes {
+		return min(cpuCap, defaultMaxConcurrentPrograms)
+	}
+	scale := math.Sqrt(math.Sqrt(float64(limit.Bytes) / float64(checkerDefaultMemoryBytes)))
+	slots := int(float64(defaultMaxConcurrentPrograms) * scale)
+	return min(cpuCap, max(defaultMaxConcurrentPrograms, slots))
 }
 
 // MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once

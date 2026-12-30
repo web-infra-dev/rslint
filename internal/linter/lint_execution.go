@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"sort"
 	"sync"
@@ -309,6 +310,9 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					totalShards > budget ||
 					totalWeight > memBudget ||
 					(checkerBudget > 0 && totalCheckerBytes > checkerBudget)
+				if totalCheckerBytes == 0 {
+					checkerBudget = 0
+				}
 			}
 			if !e.options.SingleThreaded && needsAdmission {
 				newProgramAdmissionWithCheckerBudget(
@@ -446,7 +450,7 @@ const (
 	// maxAdmittedPrograms is the baseline concurrent-Program cap for standard
 	// 8 GiB / unknown-memory hosts. computeProgramSchedulingLimits delegates to
 	// program.MaxConcurrentProgramsForResources to scale down to 2 on constrained
-	// containers (<= 4 GiB) and up to 12 on high-RAM multi-core hosts.
+	// containers (<= 4 GiB) and grow smoothly on higher-RAM multi-core hosts.
 	maxAdmittedPrograms = 4
 
 	// thinRootBuildHeadroomUnit estimates the unmeasured transitive graph
@@ -724,6 +728,39 @@ func (r liveASTRefs) retainedWeightEighths() int {
 	return 0
 }
 
+type heapSample struct {
+	liveBytes uint64
+	gcCycles  uint64
+}
+
+var (
+	hostHeapSample = readHostHeapSample
+	hostDrainGC    = runtime.GC
+)
+
+func readHostHeapSample() heapSample {
+	samples := [2]metrics.Sample{
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+	}
+	metrics.Read(samples[:])
+	var out heapSample
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		out.liveBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		out.gcCycles = samples[1].Value.Uint64()
+	}
+	return out
+}
+
+func satSubUint64(a, b uint64) uint64 {
+	if a <= b {
+		return 0
+	}
+	return a - b
+}
+
 type programAdmission struct {
 	mu                       sync.Mutex
 	cond                     *sync.Cond
@@ -732,14 +769,27 @@ type programAdmission struct {
 	maxPrograms              int
 	maxUntyped               int
 	maxBuilding              int
+	maxActiveBuilding        int
 	memBudget                int
 	checkerMemBudget         uint64
 	checkerMemUsed           uint64
+	checkerWaiters           int
+	liveHeapSoftBudget       uint64
+	liveHeapHardBudget       uint64
+	heapSampler              func() heapSample
+	drainGC                  func()
+	heapBaseline             uint64
+	trackedLive              uint64
+	lastGCCycle              uint64
+	effMaxPrograms           int
+	needsDrainGC             bool
 	shards                   int
 	programs                 int
 	untypedPrograms          int
 	untypedUnits             int
 	building                 int
+	activeBuilding           int
+	typedBuilding            int
 	activeUnits              int
 	privateMemUsed           int
 	programASTWeightEighths  int
@@ -765,6 +815,8 @@ type programReservation struct {
 	holdsProgram        bool                         // protected by admission.mu
 	untyped             bool                         // protected by admission.mu
 	building            bool                         // protected by admission.mu
+	activeBuilding      bool                         // protected by admission.mu
+	typedBuilding       bool                         // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
@@ -872,16 +924,128 @@ func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget 
 		maxUntyped:       min(maxProgs, maxAdmittedPrograms),
 		memBudget:        memBudget,
 		checkerMemBudget: checkerMemBudget,
+		effMaxPrograms:   maxProgs,
 		changed:          make(chan struct{}, 1),
 	}
 	admission.cond = sync.NewCond(&admission.mu)
+	if checkerMemBudget > 0 && hostHeapSample != nil {
+		admission.enableLiveHeapFeedback(
+			checkerMemBudget/2,
+			checkerMemBudget*3/4,
+			hostHeapSample,
+			hostDrainGC,
+		)
+	}
 	return admission
 }
 
+// enableLiveHeapFeedback attaches a closed-loop live-heap proportional
+// controller anchored to the process baseline at admission start. When
+// incremental Go live heap grows across [softBudget, hardBudget], effective
+// Program concurrency ramps smoothly from maxPrograms down to 1 so heavy
+// generic type-inference caches cannot stack unboundedly across siblings. Once
+// a heavy wave (>= softBudget) fully drains (activeUnits == 0) with more work
+// pending, acquireNext triggers one lock-free GC before admitting the next wave
+// so Go reuses freed spans instead of doubling peak RSS.
+func (a *programAdmission) enableLiveHeapFeedback(
+	softBudget uint64,
+	hardBudget uint64,
+	sampler func() heapSample,
+	drainGC func(),
+) {
+	if hardBudget == 0 || sampler == nil {
+		return
+	}
+	if softBudget > hardBudget {
+		softBudget = hardBudget
+	}
+	initial := sampler()
+	a.liveHeapSoftBudget = softBudget
+	a.liveHeapHardBudget = hardBudget
+	a.heapSampler = sampler
+	a.drainGC = drainGC
+	a.heapBaseline = initial.liveBytes
+	a.lastGCCycle = initial.gcCycles
+	a.trackedLive = 0
+	a.effMaxPrograms = a.maxPrograms
+}
+
+func (a *programAdmission) sampleLiveHeapLocked() uint64 {
+	s := a.heapSampler()
+	if s.gcCycles != a.lastGCCycle {
+		a.lastGCCycle = s.gcCycles
+		if s.liveBytes < a.heapBaseline {
+			a.heapBaseline = s.liveBytes
+		}
+		a.trackedLive = satSubUint64(s.liveBytes, a.heapBaseline)
+	}
+	return a.trackedLive
+}
+
+func (a *programAdmission) refreshLiveHeapLocked() uint64 {
+	if a.liveHeapHardBudget == 0 || a.heapSampler == nil || a.activeUnits == 0 {
+		a.effMaxPrograms = a.maxPrograms
+		return 0
+	}
+	// Skip runtime/metrics sampling on lightweight workloads whose static
+	// memory and checker reservations are well below pressure thresholds.
+	if a.trackedLive < a.liveHeapSoftBudget &&
+		(a.memBudget <= 0 || a.memUsedLocked() < a.memBudget*3/4) &&
+		(a.checkerMemBudget == 0 || a.checkerMemUsed < a.checkerMemBudget/4) {
+		a.effMaxPrograms = a.maxPrograms
+		return a.trackedLive
+	}
+	live := a.sampleLiveHeapLocked()
+	switch {
+	case live <= a.liveHeapSoftBudget:
+		a.effMaxPrograms = a.maxPrograms
+	case live >= a.liveHeapHardBudget:
+		a.effMaxPrograms = 1
+	default:
+		span := a.liveHeapHardBudget - a.liveHeapSoftBudget
+		rem := a.liveHeapHardBudget - live
+		scaled := 1 + int(uint64(a.maxPrograms-1)*rem/span)
+		a.effMaxPrograms = max(1, min(a.maxPrograms, scaled))
+	}
+	return live
+}
+
+func (a *programAdmission) onUnitReleasedLocked(prevMemUsed int, prevCheckerUsed uint64) {
+	if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
+		return
+	}
+	if a.activeUnits == 0 {
+		if a.trackedLive >= a.liveHeapSoftBudget ||
+			(a.memBudget > 0 && prevMemUsed >= a.memBudget*3/4) ||
+			(a.checkerMemBudget > 0 && prevCheckerUsed >= a.checkerMemBudget/4) {
+			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
+				a.needsDrainGC = true
+			}
+		}
+		a.trackedLive = 0
+		a.effMaxPrograms = a.maxPrograms
+	}
+}
+
 func newProgramAdmissionWithBuildCap(limit int, maxPrograms int, maxBuilding int, memBudget int) *programAdmission {
-	admission := newProgramAdmission(limit, maxPrograms, memBudget)
+	var checkerBudget uint64
+	if memBudget > 0 {
+		checkerBudget = program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+	}
+	return newProgramAdmissionWithBuildCapAndCheckerBudget(limit, maxPrograms, maxBuilding, memBudget, checkerBudget)
+}
+
+func newProgramAdmissionWithBuildCapAndCheckerBudget(
+	limit int,
+	maxPrograms int,
+	maxBuilding int,
+	memBudget int,
+	checkerMemBudget uint64,
+) *programAdmission {
+	admission := newProgramAdmissionWithCheckerBudget(limit, maxPrograms, memBudget, checkerMemBudget)
 	if maxBuilding > 0 {
 		admission.maxBuilding = maxBuilding
+		admission.maxActiveBuilding = min(admission.maxPrograms, maxAdmittedPrograms)
 	}
 	return admission
 }
@@ -992,8 +1156,12 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool)
 	if a.activeUnits == 0 {
 		return true
 	}
+	effMaxProgs := a.effMaxPrograms
+	if effMaxProgs <= 0 {
+		effMaxProgs = a.maxPrograms
+	}
 	if a.shards >= a.limit ||
-		a.programs >= a.maxPrograms ||
+		a.programs >= effMaxProgs ||
 		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
 		return false
 	}
@@ -1003,11 +1171,22 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool)
 			return false
 		}
 	}
+	// Backpressure from the checker memory gate to Program admission: once a
+	// typed Program is already waiting for checker memory (or the checker budget
+	// is already saturated while a prefetch build is in flight), stop admitting
+	// additional typed Programs so pre-built ASTs do not pile up asleep in RAM.
+	if !untyped && a.checkerMemBudget > 0 &&
+		(a.checkerWaiters > 0 || (a.checkerMemUsed >= a.checkerMemBudget && a.typedBuilding > 0)) {
+		return false
+	}
 	memAfter := a.memUsedLocked() + weight
 	if a.memBudget > 0 && memAfter > a.memBudget {
 		return false
 	}
-	if a.maxBuilding > 0 && thinRoot {
+	if a.maxActiveBuilding > 0 && a.activeBuilding >= a.maxActiveBuilding {
+		return false
+	}
+	if !untyped && a.maxBuilding > 0 && thinRoot {
 		if a.building >= a.maxBuilding {
 			return false
 		}
@@ -1021,29 +1200,40 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool)
 func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool, untyped bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
 	// larger than the shard or memory budget, guaranteeing forward progress.
-	tracksBuild := a.maxBuilding > 0 && thinRoot
+	tracksThinRootBuild := !untyped && a.maxBuilding > 0 && thinRoot
+	tracksActiveBuild := a.maxActiveBuilding > 0
+	tracksTypedBuild := !untyped && tracksActiveBuild
 	a.shards += estimate
 	a.programs++
 	if untyped {
 		a.untypedPrograms++
 		a.untypedUnits++
 	}
-	if tracksBuild {
+	if tracksThinRootBuild {
 		a.building++
+	}
+	if tracksActiveBuild {
+		a.activeBuilding++
+	}
+	if tracksTypedBuild {
+		a.typedBuilding++
 	}
 	a.activeUnits++
 	a.privateMemUsed += weight
 	return &programReservation{
-		admission:    a,
-		remaining:    estimate,
-		memWeight:    weight,
-		holdsProgram: true,
-		untyped:      untyped,
-		building:     tracksBuild,
+		admission:      a,
+		remaining:      estimate,
+		memWeight:      weight,
+		holdsProgram:   true,
+		untyped:        untyped,
+		building:       tracksThinRootBuild,
+		activeBuilding: tracksActiveBuild,
+		typedBuilding:  tracksTypedBuild,
 	}
 }
 
 func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
+	a.refreshLiveHeapLocked()
 	queue := *pending
 	head := queue[0]
 	if a.canFitLocked(head.weight, head.thinRoot, head.untyped) {
@@ -1055,10 +1245,14 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 	// batch cap (or when no active Program remains while an earlier oversized
 	// unit finishes its detached plugin tail) within head's bounded skip limit.
 	headOversized := a.memBudget > 0 && head.weight > a.memBudget
+	effMaxProgs := a.effMaxPrograms
+	if effMaxProgs <= 0 {
+		effMaxProgs = a.maxPrograms
+	}
 	if (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
-		a.programs < a.maxPrograms &&
+		a.programs < effMaxProgs &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits {
 		j := 1
 		if a.memBudget > 0 {
@@ -1081,6 +1275,20 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 
 func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
 	for {
+		a.mu.Lock()
+		doDrainGC := a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil
+		if doDrainGC {
+			a.needsDrainGC = false
+		}
+		a.mu.Unlock()
+		if doDrainGC {
+			a.drainGC()
+			a.mu.Lock()
+			if a.heapSampler != nil {
+				a.sampleLiveHeapLocked()
+			}
+			a.mu.Unlock()
+		}
 		a.mu.Lock()
 		index, res, ok := a.selectNextLocked(pending)
 		a.mu.Unlock()
@@ -1340,6 +1548,27 @@ func (r *programReservation) finishBuild(actualWeight int) {
 	r.finishBuildWithASTs(actualWeight, nil)
 }
 
+func (r *programReservation) releaseBuildSlotsLocked() bool {
+	a := r.admission
+	released := false
+	if r.building {
+		r.building = false
+		a.building--
+		released = true
+	}
+	if r.activeBuilding {
+		r.activeBuilding = false
+		a.activeBuilding--
+		released = true
+	}
+	if r.typedBuilding {
+		r.typedBuilding = false
+		a.typedBuilding--
+		released = true
+	}
+	return released
+}
+
 // finishBuildWithASTs reconciles a typed Program's full weight while tracking
 // its live non-default-library *ast.SourceFile pointers in admission's
 // reference-counted shared AST pool (7/8 of each file's weighted units in the
@@ -1355,12 +1584,7 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	prevTotal := a.memUsedLocked()
-	woke := false
-	if r.building {
-		r.building = false
-		a.building--
-		woke = true
-	}
+	woke := r.releaseBuildSlotsLocked()
 	if r.holdsProgram {
 		r.releaseProgramASTsLocked()
 		poolShare := 0
@@ -1425,6 +1649,7 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 			a.mu.Unlock()
 			return ctx.Err()
 		}
+		a.checkerWaiters++
 		var stopCancel func() bool
 		if ctx != nil && ctx.Done() != nil {
 			stopCancel = context.AfterFunc(ctx, func() {
@@ -1435,6 +1660,8 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 		}
 		for exceedsBudget() {
 			if ctx != nil && ctx.Err() != nil {
+				a.checkerWaiters--
+				a.notify()
 				a.mu.Unlock()
 				if stopCancel != nil {
 					stopCancel()
@@ -1443,11 +1670,13 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 			}
 			a.cond.Wait()
 		}
+		a.checkerWaiters--
 		a.checkerMemUsed += need
 		r.checkerMemBytes = totalBytes
 		if perCheckerBytes > 0 {
 			r.perCheckerBytes = perCheckerBytes
 		}
+		a.notify()
 		a.mu.Unlock()
 		if stopCancel != nil {
 			stopCancel()
@@ -1474,6 +1703,7 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 		r.perCheckerBytes = 0
 	}
 	r.admission.cond.Broadcast()
+	r.admission.notify()
 }
 
 func (r *programReservation) releaseReclaimedChecker() {
@@ -1521,10 +1751,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 	if !r.holdsProgram {
 		return
 	}
-	if r.building {
-		r.building = false
-		a.building--
-	}
+	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
@@ -1575,10 +1802,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	if !r.holdsProgram {
 		return
 	}
-	if r.building {
-		r.building = false
-		a.building--
-	}
+	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
@@ -1621,6 +1845,8 @@ func (r *programReservation) close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r.syntaxSessionClosed = true
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0
@@ -1631,16 +1857,14 @@ func (r *programReservation) close() {
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
 	r.releaseRetainedASTsLocked()
-	if r.building {
-		r.building = false
-		a.building--
-	}
+	r.releaseBuildSlotsLocked()
 	r.releaseProgramSlotLocked()
 	if r.untyped {
 		r.untyped = false
 		a.untypedUnits--
 	}
 	a.activeUnits--
+	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed)
 	a.notify()
 }
 

@@ -2326,7 +2326,7 @@ func TestBuildProjectsDeduplicatesSharedTsconfigAndRetainsOwners(t *testing.T) {
 func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	rootDir := t.TempDir()
 	const (
-		testGOMAXPROCS = 16 // Exceeds MaxConcurrentProgramsForResources max cap (12) so the cap is always exercised.
+		testGOMAXPROCS = 16 // Exceeds maxOuterProjectProgramBuilds (4) so the outer build cap is always exercised.
 		configCount    = testGOMAXPROCS + 4
 	)
 	previousGOMAXPROCS := runtime.GOMAXPROCS(testGOMAXPROCS)
