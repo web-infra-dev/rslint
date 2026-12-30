@@ -5,7 +5,7 @@
   "main": "dist/index.mjs",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build:wasm": "cross-env GOOS=js GOARCH=wasm go build -trimpath -gcflags=all=-dwarf=false -o rslint.wasm -ldflags=\"-s -w\" ../../cmd/rslint",
+    "build:wasm": "cross-env GOOS=js GOARCH=wasm go build -trimpath -o rslint.wasm -ldflags=\"-s -w\" ../../cmd/rslint",
     "build:wasm:gz": "node scripts/gzip-wasm.mjs",
     "build:js": "node scripts/build.mjs && tsgo -b tsconfig.json",
     "build": "pnpm run build:wasm && pnpm run build:wasm:gz && pnpm run build:js"
