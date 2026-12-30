@@ -663,12 +663,6 @@ func IsShadowed(node *ast.Node, name string) bool {
 	return isShadowed(node, name, nil)
 }
 
-// IsShadowedInFile is like IsShadowed when the caller already holds the
-// enclosing SourceFile, avoiding an initial parent walk to locate it.
-func IsShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string) bool {
-	return isShadowedInFile(sf, node, name, nil)
-}
-
 // BoundContainerMayHaveBinding reports whether a bound binder container
 // (SourceFile, ModuleDeclaration, FunctionLike, ClassStaticBlockDeclaration,
 // Block, CaseBlock, etc.) has a symbol table entry that could correspond to a
@@ -746,10 +740,10 @@ func getForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
 	return sf.GetOrComputeData(forLoopHoistedFuncsKey, computeForLoopHoistedFuncs)
 }
 
-// BlockHasForLoopHoistedFunc reports whether block contains an unbraced
+// blockHasForLoopHoistedFunc reports whether block contains an unbraced
 // FunctionDeclaration named name inside a non-block-scoped for/for-in/for-of
 // loop, reusing the per-SourceFile cached index from IsShadowed.
-func BlockHasForLoopHoistedFunc(sf *ast.SourceFile, block *ast.Node, name string) bool {
+func blockHasForLoopHoistedFunc(sf *ast.SourceFile, block *ast.Node, name string) bool {
 	return getForLoopHoistedFuncs(sf).has(block, name)
 }
 

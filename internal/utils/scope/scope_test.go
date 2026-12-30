@@ -2097,3 +2097,166 @@ const fn = () => {
 		}
 	})
 }
+
+func TestMayIntroduceScopeContract(t *testing.T) {
+	t.Parallel()
+
+	if MayIntroduceScope(nil) {
+		t.Fatal("MayIntroduceScope(nil) = true, want false")
+	}
+
+	tsFixture := `
+function fnDecl(a: number) { return a; }
+const fnExpr = function namedFn(x: number) { return x; };
+const arrow = (x: number) => x;
+const objLiteral = {
+  m(x: number) { return x; },
+  get g() { return 1; },
+  set s(v: number) {},
+};
+class DeclClass<T> {
+  field = 1;
+  constructor(x: T) {}
+  method(x: T) { return x; }
+  get prop() { return 1; }
+  set prop(v: number) {}
+  static { const s = 1; }
+}
+const ExprClass = class InnerClass<T> {
+  field = 2;
+};
+type FnType = (a: number) => void;
+type CtorType = new (a: number) => DeclClass<number>;
+interface GenericIface<T> {
+  (a: T): void;
+  new (a: number): object;
+  sig(a: T): void;
+}
+type GenericAlias<T> = T;
+type Mapped<T> = { [K in keyof T]: T[K] };
+type Cond<T> = T extends Array<infer U> ? U : never;
+enum Color { Red = 1 }
+namespace NS { export const x = 1; }
+declare global { var g: number; }
+{ const b = 1; }
+for (let i = 0; i < 1; i++) {}
+for (const k in objLiteral) {}
+for (const v of [1]) {}
+try {} catch (err) { const c = err; }
+switch (1) { case 1: const sc = 1; break; }
+`
+	jsFixture := `
+/**
+ * @template T
+ * @typedef {{ value: T }} Box
+ */
+with (obj) { const w = 1; }
+`
+
+	tsSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/contract.ts",
+		PathKey:  "/contract.ts",
+	}, tsFixture, core.ScriptKindTS)
+	jsSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/contract.js",
+		PathKey:  "/contract.js",
+	}, jsFixture, core.ScriptKindJS)
+
+	if MayIntroduceScope(tsSF.AsNode()) {
+		t.Fatal("MayIntroduceScope(SourceFile) = true, want false")
+	}
+
+	seenBlockKinds := make(map[ast.Kind]bool)
+	seenScopeKinds := make(map[Kind]bool)
+
+	checkManager := func(m *Manager) {
+		for _, s := range m.Scopes {
+			seenScopeKinds[s.Kind] = true
+			if s == m.Global {
+				continue
+			}
+			if s.Block == nil {
+				t.Fatalf("non-global scope %v has nil Block", s.Kind)
+			}
+			if s.Kind == KindClassFieldInitializer {
+				if s.Block.Parent == nil ||
+					s.Block.Parent.Kind != ast.KindPropertyDeclaration ||
+					s.Block.Parent.Initializer() != s.Block {
+					t.Fatalf("KindClassFieldInitializer block %v is not a PropertyDeclaration.Initializer()", s.Block.Kind)
+				}
+				if !MayIntroduceScope(s.Block.Parent) {
+					t.Fatalf("MayIntroduceScope(%v) = false for PropertyDeclaration owning field initializer", s.Block.Parent.Kind)
+				}
+				seenBlockKinds[s.Block.Parent.Kind] = true
+				continue
+			}
+			if !MayIntroduceScope(s.Block) {
+				t.Fatalf("pushed scope kind %v has Block kind %v not covered by MayIntroduceScope", s.Kind, s.Block.Kind)
+			}
+			seenBlockKinds[s.Block.Kind] = true
+		}
+	}
+
+	checkManager(Build(tsSF, Options{CollectReferences: true}))
+	checkManager(Build(jsSF, Options{CollectReferences: true, IncludeJSDoc: true}))
+
+	// Verify the fixture actually exercised every scope.Kind and every AST kind
+	// listed in MayIntroduceScope.
+	expectedScopeKinds := []Kind{
+		KindGlobal,
+		KindFunction,
+		KindFunctionType,
+		KindFunctionExprName,
+		KindBlock,
+		KindCatch,
+		KindClass,
+		KindModule,
+		KindType,
+		KindClassStaticBlock,
+		KindClassFieldInitializer,
+		KindWith,
+	}
+	for _, k := range expectedScopeKinds {
+		if !seenScopeKinds[k] {
+			t.Errorf("contract fixture did not exercise scope.Kind %v", k)
+		}
+	}
+
+	expectedBlockKinds := []ast.Kind{
+		ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindFunctionType,
+		ast.KindConstructorType,
+		ast.KindCallSignature,
+		ast.KindConstructSignature,
+		ast.KindMethodSignature,
+		ast.KindMappedType,
+		ast.KindConditionalType,
+		ast.KindClassDeclaration,
+		ast.KindClassExpression,
+		ast.KindPropertyDeclaration,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindJSTypeAliasDeclaration,
+		ast.KindEnumDeclaration,
+		ast.KindModuleDeclaration,
+		ast.KindBlock,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement,
+		ast.KindCatchClause,
+		ast.KindSwitchStatement,
+		ast.KindWithStatement,
+	}
+	for _, k := range expectedBlockKinds {
+		if !seenBlockKinds[k] {
+			t.Errorf("contract fixture did not exercise MayIntroduceScope kind %v", k)
+		}
+	}
+}

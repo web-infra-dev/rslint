@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 )
@@ -47,6 +48,10 @@ function h() { Promise; { var Promise; } }`,
 	// scope created inside its decorators.
 	`const k = class Promise { m() { return Promise; } };`,
 	`class Promise { m(@dec(() => Promise) x: number) { } }`,
+	`const k = (@dec(() => Promise) class Promise { m() { return Promise; } });`,
+	`const k = (@dec(() => (() => Promise)()) class Promise { m() { return Promise; } });`,
+	`const f = () => { for (;;) function Promise() {} return Promise; };`,
+	`const f = function Promise() { return () => Promise; };`,
 
 	// Namespace bodies, case blocks, catch clauses, enums, static blocks and
 	// the three `for` heads are all scopes IsShadowed inspects.
@@ -120,33 +125,44 @@ var shadowCacheNames = []string{"Promise", "undefined", "N", "C", "f", "a", "Pro
 // a rule would ask about — is what covers the scope and entry keying, since two
 // nodes that share a cache entry must genuinely share an answer.
 func TestShadowCacheMatchesIsShadowed(t *testing.T) {
-	for _, code := range shadowCacheCorpus {
-		t.Run(code, func(t *testing.T) {
-			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/test.ts",
-				PathKey:  "/test.ts",
-			}, code, core.ScriptKindTS)
+	for _, bound := range []bool{false, true} {
+		mode := "unbound"
+		if bound {
+			mode = "bound"
+		}
+		t.Run(mode, func(t *testing.T) {
+			for _, code := range shadowCacheCorpus {
+				t.Run(code, func(t *testing.T) {
+					sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+						FileName: "/test.ts",
+						PathKey:  "/test.ts",
+					}, code, core.ScriptKindTS)
+					if bound {
+						binder.BindSourceFile(sourceFile)
+					}
 
-			identifiers := collectIdentifierNodes(sourceFile.AsNode())
-			if len(identifiers) == 0 {
-				t.Fatal("corpus entry has no identifiers")
-			}
+					identifiers := collectIdentifierNodes(sourceFile.AsNode())
+					if len(identifiers) == 0 {
+						t.Fatal("corpus entry has no identifiers")
+					}
 
-			for _, name := range shadowCacheNames {
-				// One cache per name is not how a rule uses it, so share a
-				// single cache across every name as well.
-				cache := NewShadowCache(sourceFile)
-				for _, node := range identifiers {
-					want := IsShadowed(node, name)
-					// Ask twice: the first call fills the entry, the second has
-					// to read it back unchanged.
-					for attempt := range 2 {
-						if got := cache.IsShadowed(node, name); got != want {
-							t.Fatalf("cache.IsShadowed(%q at %d, attempt %d) = %v, IsShadowed = %v",
-								node.Text(), node.Pos(), attempt, got, want)
+					for _, name := range shadowCacheNames {
+						// One cache per name is not how a rule uses it, so share a
+						// single cache across every name as well.
+						cache := NewShadowCache(sourceFile)
+						for _, node := range identifiers {
+							want := IsShadowed(node, name)
+							// Ask twice: the first call fills the entry, the second has
+							// to read it back unchanged.
+							for attempt := range 2 {
+								if got := cache.IsShadowed(node, name); got != want {
+									t.Fatalf("cache.IsShadowed(%q at %d, attempt %d) = %v, IsShadowed = %v",
+										node.Text(), node.Pos(), attempt, got, want)
+								}
+							}
 						}
 					}
-				}
+				})
 			}
 		})
 	}
@@ -420,4 +436,170 @@ func collectIdentifierNodes(root *ast.Node) []*ast.Node {
 	}
 	root.ForEachChild(visit)
 	return identifiers
+}
+
+func TestShadowCachePathCompressionAndCallbackDelegation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("left-associative sum compresses anchor path to one outer scope entry", func(t *testing.T) {
+		t.Parallel()
+		const terms = 512
+		var b strings.Builder
+		b.WriteString("const w = function window() {};\nconst total = ")
+		for i := range terms {
+			if i > 0 {
+				b.WriteString(" + ")
+			}
+			b.WriteString("window.innerWidth")
+		}
+		b.WriteString(";\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/sum.ts",
+			PathKey:  "/sum.ts",
+		}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		cache := NewShadowCache(sf)
+		count := 0
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				count++
+				if cache.IsShadowed(id, "window") {
+					t.Fatal("window receiver outside named function expression must not be shadowed")
+				}
+			}
+		}
+		if count != terms {
+			t.Fatalf("visited %d window nodes, want %d", count, terms)
+		}
+		if len(cache.shadowed) != 1 {
+			t.Fatalf("shadowed entries = %d, want 1", len(cache.shadowed))
+		}
+	})
+
+	t.Run("chained callbacks delegate to outer scope cache and scale linearly", func(t *testing.T) {
+		t.Parallel()
+		measure := func(n int) (anchorEntries, unshadowed, shadowed int) {
+			var b strings.Builder
+			b.WriteString("Promise.resolve()")
+			for i := range n {
+				switch i {
+				case n / 2:
+					b.WriteString(".then((window) => window.innerWidth)")
+				case n/2 + 1:
+					b.WriteString(".then(() => { return window.innerWidth; })")
+				default:
+					b.WriteString(".then(() => window.innerWidth)")
+				}
+			}
+			b.WriteString(";\n")
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/callbacks.ts",
+				PathKey:  "/callbacks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			cache := NewShadowCache(sf)
+			var refs []*ast.Node
+			for _, id := range collectIdentifierNodes(sf.AsNode()) {
+				if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+					refs = append(refs, id)
+					if cache.IsShadowed(id, "window") {
+						shadowed++
+					} else {
+						unshadowed++
+					}
+				}
+			}
+			if len(refs) != n {
+				t.Fatalf("collected %d window refs, want %d", len(refs), n)
+			}
+			// Verify outer SourceFile delegation: flipping the SourceFile cache
+			// sentinel on a fresh cache after the first callback must propagate
+			// to every subsequent unshadowed callback.
+			sentinelCache := NewShadowCache(sf)
+			if sentinelCache.IsShadowed(refs[0], "window") {
+				t.Fatal("first callback must not be shadowed")
+			}
+			outerKey := shadowCacheKey{scope: sf.AsNode(), name: "window"}
+			if got, ok := sentinelCache.shadowed[outerKey]; !ok || got {
+				t.Fatalf("expected negative outer SourceFile cache entry, got (%v, %v)", got, ok)
+			}
+			sentinelCache.shadowed[outerKey] = true
+			if !sentinelCache.IsShadowed(refs[len(refs)-1], "window") {
+				t.Fatal("subsequent unshadowed callback did not delegate to outer SourceFile cache")
+			}
+			return len(cache.anchorByNode), unshadowed, shadowed
+		}
+
+		anchors128, unshadowed128, shadowed128 := measure(128)
+		anchors256, unshadowed256, shadowed256 := measure(256)
+		if shadowed128 != 1 || unshadowed128 != 127 {
+			t.Fatalf("128 callbacks: shadowed=%d unshadowed=%d, want 1, 127", shadowed128, unshadowed128)
+		}
+		if shadowed256 != 1 || unshadowed256 != 255 {
+			t.Fatalf("256 callbacks: shadowed=%d unshadowed=%d, want 1, 255", shadowed256, unshadowed256)
+		}
+		if anchors256 > anchors128*2+32 {
+			t.Fatalf("anchorByNode grew super-linearly: 128=%d 256=%d", anchors128, anchors256)
+		}
+	})
+
+	t.Run("block-body callbacks reuse outer scope despite unrelated for/function helper", func(t *testing.T) {
+		t.Parallel()
+		var b strings.Builder
+		b.WriteString("function warmup(xs: number[]) { for (const x of xs) consume(x); }\nPromise.resolve()")
+		for range 16 {
+			b.WriteString(".then(() => { return window.innerWidth; })")
+		}
+		b.WriteString(";\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/block-callbacks.ts",
+			PathKey:  "/block-callbacks.ts",
+		}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var refs []*ast.Node
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				refs = append(refs, id)
+			}
+		}
+		cache := NewShadowCache(sf)
+		if cache.IsShadowed(refs[0], "window") {
+			t.Fatal("first block callback must not be shadowed")
+		}
+		outerKey := shadowCacheKey{scope: sf.AsNode(), name: "window"}
+		if got, ok := cache.shadowed[outerKey]; !ok || got {
+			t.Fatalf("expected negative outer SourceFile cache entry, got (%v, %v)", got, ok)
+		}
+		cache.shadowed[outerKey] = true
+		if !cache.IsShadowed(refs[len(refs)-1], "window") {
+			t.Fatal("subsequent block-body callback did not delegate to outer SourceFile cache")
+		}
+	})
+
+	t.Run("block-body callback with for-loop hoisted function still reports shadowed", func(t *testing.T) {
+		t.Parallel()
+		code := `Promise.resolve().then(() => { for (;;) function window() {} return window.innerWidth; });`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/for-hoist.ts",
+			PathKey:  "/for-hoist.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		cache := NewShadowCache(sf)
+		checked := false
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				checked = true
+				if !cache.IsShadowed(id, "window") {
+					t.Fatal("for-loop hoisted function declaration must shadow window")
+				}
+			}
+		}
+		if !checked {
+			t.Fatal("missing window reference")
+		}
+	})
 }

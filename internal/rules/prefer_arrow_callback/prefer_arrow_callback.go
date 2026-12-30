@@ -9,7 +9,25 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
+
+var argumentsNameSet = map[string]struct{}{
+	"arguments": {},
+}
+
+func enclosingNonArrowFunctionScope(s *scope.Scope) *scope.Scope {
+	for current := s; current != nil; current = current.Parent {
+		if current.Kind == scope.KindFunction &&
+			current.Block != nil &&
+			current.Block.Kind != ast.KindArrowFunction &&
+			current.Block.Body() != nil {
+			return current
+		}
+	}
+	return nil
+}
 
 //go:embed prefer_arrow_callback.schema.json
 var schemaJSON []byte
@@ -111,11 +129,13 @@ func isValueIdentifier(node *ast.Node) bool {
 	return !utils.IsNonReferenceIdentifier(node)
 }
 
-// analyzeCallback inspects node's parameters and body in a single AST pass to
-// determine whether the callback references its own name, uses an unbound
-// `arguments` reference, or uses `this`/`super`/`new.target` in its own
-// function scope. File-level identifier pre-filters skip unused checks and
-// short-circuit as soon as a disqualifying feature is observed.
+// analyzeCallback inspects node's parameters and body in a single enter-only
+// AST pass to determine whether the callback references its own name, uses an
+// implicit `arguments` binding, or uses `this`/`super`/`new.target` in its own
+// function scope. File-level identifier pre-filters skip unused checks,
+// `arguments` resolution delegates lazily to scopeanalysis.References on the
+// first candidate identifier, and the walk short-circuits as soon as a
+// disqualifying feature is observed.
 func analyzeCallback(
 	ctx rule.RuleContext,
 	node *ast.Node,
@@ -125,6 +145,7 @@ func analyzeCallback(
 	mayHaveThis bool,
 	mayHaveSuper bool,
 	mayHaveNewTarget bool,
+	usesImplicitArguments func(*ast.Node) bool,
 ) (scopeInfo, bool) {
 	name := node.Name()
 	targetName := ""
@@ -140,39 +161,16 @@ func analyzeCallback(
 		return scopeInfo{}, false
 	}
 
-	hasArgsBinding := false
-	if checkArguments && ctx.TypeChecker == nil {
-		for _, param := range node.Parameters() {
-			if param == nil {
-				continue
-			}
-			utils.CollectBindingNames(param.Name(), func(_ *ast.Node, bindingName string) {
-				if bindingName == "arguments" {
-					hasArgsBinding = true
-				}
-			})
-			if hasArgsBinding {
-				checkArguments = false
-				break
-			}
-		}
-		if !checkName && !checkArguments && !checkThis && !checkSuper && !checkMeta {
-			return scopeInfo{}, false
-		}
-	}
-
 	var (
 		targetSymbol      *ast.Symbol
 		targetSymResolved bool
-		scope             scopeInfo
-		sawArgsRef        bool
+		sInfo             scopeInfo
 		disqualified      bool
 	)
 	disqualifyOnThis := opts.allowUnboundThis && !info.isLexicalThis
-	checkArgsBindingInBody := checkArguments && ctx.TypeChecker == nil
 
-	var walk func(n *ast.Node, inCurrentScope bool, checkBindings bool)
-	walk = func(n *ast.Node, inCurrentScope bool, checkBindings bool) {
+	var walk func(n *ast.Node, inCurrentScope bool)
+	walk = func(n *ast.Node, inCurrentScope bool) {
 		if n == nil || disqualified {
 			return
 		}
@@ -181,33 +179,29 @@ func analyzeCallback(
 		}
 
 		switch n.Kind {
-		case ast.KindFunctionDeclaration:
-			if checkBindings && !hasArgsBinding {
-				if declName := n.Name(); declName != nil && declName.Kind == ast.KindIdentifier && declName.AsIdentifier().Text == "arguments" {
-					hasArgsBinding = true
-					checkBindings = false
-				}
-			}
+		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindConstructor:
 			if !checkName {
 				return
 			}
 			inCurrentScope = false
-			checkBindings = false
-
-		case ast.KindFunctionExpression, ast.KindConstructor:
-			if !checkName {
-				return
-			}
-			inCurrentScope = false
-			checkBindings = false
 
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 			// Method bodies have their own `this`/`arguments`, but computed
-			// method names run in the containing scope and can still make an
-			// outer callback unsafe to convert.
+			// method names and decorators run in the containing scope and can
+			// still make an outer callback unsafe to convert.
 			methodName := n.Name()
 			if inCurrentScope {
-				walk(methodName, true, false)
+				if mods := n.Modifiers(); mods != nil {
+					for _, mod := range mods.Nodes {
+						if mod != nil && mod.Kind == ast.KindDecorator {
+							walk(mod, true)
+							if disqualified {
+								return
+							}
+						}
+					}
+				}
+				walk(methodName, true)
 				if disqualified {
 					return
 				}
@@ -216,33 +210,17 @@ func analyzeCallback(
 				return
 			}
 			n.ForEachChild(func(child *ast.Node) bool {
-				if child == methodName && inCurrentScope {
+				if inCurrentScope && (child == methodName || child.Kind == ast.KindDecorator) {
 					return false
 				}
-				walk(child, false, false)
+				walk(child, false)
 				return disqualified
 			})
 			return
 
-		case ast.KindVariableDeclaration:
-			if checkBindings && !hasArgsBinding {
-				utils.CollectBindingNames(n.AsVariableDeclaration().Name(), func(_ *ast.Node, bindingName string) {
-					if bindingName == "arguments" {
-						hasArgsBinding = true
-					}
-				})
-			}
-
-		case ast.KindClassDeclaration:
-			if checkBindings && !hasArgsBinding {
-				if declName := n.Name(); declName != nil && declName.Kind == ast.KindIdentifier && declName.AsIdentifier().Text == "arguments" {
-					hasArgsBinding = true
-				}
-			}
-
 		case ast.KindThisKeyword:
 			if inCurrentScope && checkThis {
-				scope.this = true
+				sInfo.this = true
 				if disqualifyOnThis {
 					disqualified = true
 				}
@@ -251,7 +229,7 @@ func analyzeCallback(
 
 		case ast.KindSuperKeyword:
 			if inCurrentScope && checkSuper {
-				scope.super = true
+				sInfo.super = true
 				disqualified = true
 			}
 			return
@@ -261,7 +239,7 @@ func analyzeCallback(
 				meta := n.AsMetaProperty()
 				metaName := meta.Name()
 				if meta.KeywordToken == ast.KindNewKeyword && metaName != nil && metaName.Text() == "target" {
-					scope.meta = true
+					sInfo.meta = true
 					disqualified = true
 				}
 			}
@@ -279,41 +257,34 @@ func analyzeCallback(
 					return
 				}
 			}
-			if inCurrentScope && checkArguments && !hasArgsBinding && text == "arguments" && isValueIdentifier(n) {
-				if ctx.TypeChecker != nil {
-					symbol := utils.GetReferenceSymbol(n, ctx.TypeChecker)
-					if symbol == nil || len(symbol.Declarations()) == 0 {
-						disqualified = true
-						return
-					}
-				} else {
-					sawArgsRef = true
+			if inCurrentScope && checkArguments && text == "arguments" && scope.IsReferenceIdentifierInFile(ctx.SourceFile, n) {
+				checkArguments = false
+				if usesImplicitArguments(node) {
+					disqualified = true
+					return
 				}
 			}
 			return
 		}
 
 		n.ForEachChild(func(child *ast.Node) bool {
-			walk(child, inCurrentScope, checkBindings)
+			walk(child, inCurrentScope)
 			return disqualified
 		})
 	}
 
 	for _, param := range node.Parameters() {
 		if param != nil {
-			walk(param, true, checkArgsBindingInBody)
+			walk(param, true)
 			if disqualified {
-				return scope, true
+				return sInfo, true
 			}
 		}
 	}
 	if body := node.Body(); body != nil {
-		walk(body, true, checkArgsBindingInBody)
+		walk(body, true)
 	}
-	if disqualified || (sawArgsRef && !hasArgsBinding) {
-		return scope, true
-	}
-	return scope, false
+	return sInfo, disqualified
 }
 
 func getCallForCallee(node *ast.Node) *ast.Node {
@@ -443,8 +414,8 @@ func bindMemberDirectlyWrapsNode(member, node *ast.Node) bool {
 	return utils.SkipParenthesesSafe(member.AsPropertyAccessExpression().Expression) == node
 }
 
-func buildFixes(ctx rule.RuleContext, node *ast.Node, scope scopeInfo, info callbackInfo) []rule.RuleFix {
-	if (!info.isLexicalThis && scope.this) || hasDuplicateParams(node.Parameters()) || firstParamName(node) == "this" {
+func buildFixes(ctx rule.RuleContext, node *ast.Node, sInfo scopeInfo, info callbackInfo) []rule.RuleFix {
+	if (!info.isLexicalThis && sInfo.this) || hasDuplicateParams(node.Parameters()) || firstParamName(node) == "this" {
 		return nil
 	}
 
@@ -581,6 +552,32 @@ func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 	mayHaveThis := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this")
 	mayHaveSuper := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "super")
 	mayHaveNewTarget := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "target")
+
+	var (
+		argsRefsLoaded     bool
+		callbacksUsingArgs map[*ast.Node]struct{}
+	)
+	usesImplicitArguments := func(fn *ast.Node) bool {
+		if !argsRefsLoaded {
+			argsRefsLoaded = true
+			if mgr := scopeanalysis.References(ctx, argumentsNameSet); mgr != nil {
+				for _, ref := range mgr.References {
+					if !ref.IsImplicitBinding() {
+						continue
+					}
+					if owner := enclosingNonArrowFunctionScope(ref.From); owner != nil && owner.Block != nil {
+						if callbacksUsingArgs == nil {
+							callbacksUsingArgs = make(map[*ast.Node]struct{})
+						}
+						callbacksUsingArgs[owner.Block] = struct{}{}
+					}
+				}
+			}
+		}
+		_, used := callbacksUsingArgs[fn]
+		return used
+	}
+
 	return rule.RuleListeners{
 		ast.KindFunctionExpression: func(node *ast.Node) {
 			if opts.allowNamedFunctions {
@@ -595,7 +592,7 @@ func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 			if !info.isCallback {
 				return
 			}
-			scope, disqualified := analyzeCallback(
+			sInfo, disqualified := analyzeCallback(
 				ctx,
 				node,
 				info,
@@ -604,6 +601,7 @@ func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 				mayHaveThis,
 				mayHaveSuper,
 				mayHaveNewTarget,
+				usesImplicitArguments,
 			)
 			if disqualified {
 				return
@@ -611,7 +609,7 @@ func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
 
 			msg := preferArrowCallbackMessage()
 			ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
-				return buildFixes(ctx, node, scope, info)
+				return buildFixes(ctx, node, sInfo, info)
 			})
 		},
 	}
