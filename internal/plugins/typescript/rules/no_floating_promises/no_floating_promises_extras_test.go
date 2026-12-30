@@ -1408,3 +1408,48 @@ arr;
 		},
 	}, nil)
 }
+
+func TestNoFloatingPromisesShardCacheOptionIsolation(t *testing.T) {
+	// Two files on the same checker shard with opposite checkThenables options
+	// must not share global primitive thenable probes when String is augmented
+	// with a then method.
+	root := fixtures.GetRootDir()
+	fileOff := tspath.ResolvePath(root.Dir, "off.ts")
+	fileOn := tspath.ResolvePath(root.Dir, "on.ts")
+	dts := tspath.ResolvePath(root.Dir, "augment.d.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		dts:     "interface String { then(a: () => void, b: () => void): void }\n",
+		fileOff: "'hello';\n",
+		fileOn:  "'world';\n",
+	})
+	raw, err := hostfs.CreateProgramFromOptionsLenient(true,
+		&core.CompilerOptions{Target: core.ScriptTargetES2020, Strict: core.TSTrue},
+		[]string{dts, fileOff, fileOn}, hostfs.CreateCompilerHost(root.Dir, fs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := program.NewFromCompiler(raw)
+	reported := map[string]int{}
+	testutil.LintProgram(t, testutil.LintProgramOptions{
+		Program: p,
+		Files:   []string{fileOff, fileOn},
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			checkThenables := sf.FileName().AsString() == fileOn
+			opts := []any{map[string]any{"checkThenables": checkThenables}}
+			return []rule.ConfiguredRule{{
+				Name:             NoFloatingPromisesRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return NoFloatingPromisesRule.Run(ctx, opts)
+				},
+			}}
+		},
+		OnDiagnostic: func(d rule.RuleDiagnostic) {
+			reported[d.FilePath]++
+		},
+	})
+	if reported[fileOff] != 0 || reported[fileOn] != 1 {
+		t.Fatalf("shard cache leaked checkThenables across files: off=%d (want 0), on=%d (want 1)", reported[fileOff], reported[fileOn])
+	}
+}

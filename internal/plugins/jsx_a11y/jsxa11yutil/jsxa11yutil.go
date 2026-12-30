@@ -926,9 +926,7 @@ type ElementTypeSettings struct {
 	components           map[string]interface{}
 }
 
-type polymorphicAllowListKey struct {
-	env *rule.RuleEnvironment
-}
+type polymorphicAllowListKey struct{}
 
 func buildPolymorphicAllowList(allowList []interface{}) map[string]struct{} {
 	set := make(map[string]struct{}, len(allowList))
@@ -945,7 +943,8 @@ func buildPolymorphicAllowList(allowList []interface{}) map[string]struct{} {
 // so absent/component-only/no-allowList settings allocate 0 bytes and do not
 // touch [rule.FileCache]. Only a non-empty `polymorphicAllowList` (when
 // `polymorphicPropName` is set) is indexed into a lookup set and cached once
-// per file in [rule.FileCache] when a [rule.RuleEnvironment] is bound.
+// per [rule.RuleEnvironment] via [rule.CachedByEnvironment] without observing
+// Program.
 func GetElementTypeSettings(ctx rule.RuleContext) ElementTypeSettings {
 	a11y := getJsxA11ySettings(ctx.Settings)
 	if len(a11y) == 0 {
@@ -962,9 +961,14 @@ func GetElementTypeSettings(ctx rule.RuleContext) ElementTypeSettings {
 		if allowList, ok := a11y["polymorphicAllowList"].([]interface{}); ok {
 			hasAllowList = true
 			if len(allowList) > 0 {
-				if env := ctx.Environment(); env != nil {
-					polymorphicAllowList = rule.CachedByFile(ctx, polymorphicAllowListKey{env: env}, func() map[string]struct{} {
-						return buildPolymorphicAllowList(allowList)
+				if env := ctx.Environment(); env != nil && env.Settings != nil {
+					polymorphicAllowList = rule.CachedByEnvironment(ctx, polymorphicAllowListKey{}, func() map[string]struct{} {
+						if envA11y := getJsxA11ySettings(env.Settings); len(envA11y) > 0 {
+							if envAllowList, ok := envA11y["polymorphicAllowList"].([]interface{}); ok && len(envAllowList) > 0 {
+								return buildPolymorphicAllowList(envAllowList)
+							}
+						}
+						return nil
 					})
 				} else {
 					polymorphicAllowList = buildPolymorphicAllowList(allowList)

@@ -3666,6 +3666,7 @@ void out;
 void el;
 `
 	var weakTC weak.Pointer[checker.Checker]
+	var weakCache weak.Pointer[noDeprecatedCheckerCache]
 	func() {
 		rootDir := fixtures.GetRootDir()
 		virtualFiles := map[string]string{
@@ -3681,6 +3682,7 @@ void el;
 		if sf == nil {
 			t.Fatal("failed to resolve main.tsx")
 		}
+		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
 		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 			Programs:         programs,
@@ -3692,7 +3694,10 @@ void el;
 					Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
 						weakTC = weak.Make(ctx.TypeChecker)
-						return NoDeprecatedRule.Run(ctx, nil)
+						listeners := NoDeprecatedRule.Run(ctx, nil)
+						capturedCache = getNoDeprecatedCheckerCache(ctx)
+						weakCache = weak.Make(capturedCache)
+						return listeners
 					},
 				}}
 			},
@@ -3709,20 +3714,19 @@ void el;
 		}
 
 		// Verify all four checker cache tables (including transient/mapped/
-		// instantiated symbols and JSX namespaces) were populated while tc is alive.
-		stored, ok := noDeprecatedCheckerCaches.Load(weakTC)
-		if !ok {
-			t.Fatal("expected checker cache entry to be present while checker is alive")
+		// instantiated symbols and JSX namespaces) were populated in the
+		// shard-owned CheckerCache.
+		if capturedCache == nil {
+			t.Fatal("expected shard-owned checker cache to be bound during lint")
 		}
-		cache := stored.(*noDeprecatedCheckerCache)
-		if len(cache.aliasDep) == 0 ||
-			len(cache.typeCallSigs) == 0 || len(cache.typeConstructSigs) == 0 ||
-			len(cache.jsxNamespaces) == 0 {
+		if len(capturedCache.aliasDep) == 0 ||
+			len(capturedCache.typeCallSigs) == 0 || len(capturedCache.typeConstructSigs) == 0 ||
+			len(capturedCache.jsxNamespaces) == 0 {
 			t.Fatalf("expected all 4 checker cache maps to be populated: aliasDep=%d typeCallSigs=%d typeConstructSigs=%d jsxNamespaces=%d",
-				len(cache.aliasDep), len(cache.typeCallSigs), len(cache.typeConstructSigs), len(cache.jsxNamespaces))
+				len(capturedCache.aliasDep), len(capturedCache.typeCallSigs), len(capturedCache.typeConstructSigs), len(capturedCache.jsxNamespaces))
 		}
 		hasTransientOrInstantiated := false
-		for sym := range cache.aliasDep {
+		for sym := range capturedCache.aliasDep {
 			if sym.CheckFlags()&(ast.CheckFlagsMapped|ast.CheckFlagsInstantiated|ast.CheckFlagsSynthetic) != 0 {
 				hasTransientOrInstantiated = true
 				break
@@ -3733,21 +3737,19 @@ void el;
 		}
 	}()
 
-	// Drop all strong references and verify GC collects the checker and fires
-	// runtime.AddCleanup to remove the sync.Map entry (no strong reference cycles).
+	// Drop all strong references and verify GC collects both the checker and
+	// the shard-owned cache (zero global maps or retention cycles).
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		runtime.GC()
 		runtime.Gosched()
-		if weakTC.Value() == nil {
-			if _, ok := noDeprecatedCheckerCaches.Load(weakTC); !ok {
-				return
-			}
+		if weakTC.Value() == nil && weakCache.Value() == nil {
+			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	_, stillPresent := noDeprecatedCheckerCaches.Load(weakTC)
-	t.Fatalf("checker cache leaked after GC: weakTC.Value()=%v, mapEntryPresent=%v", weakTC.Value() != nil, stillPresent)
+	t.Fatalf("checker or shard cache leaked after GC: weakTCAlive=%v, weakCacheAlive=%v",
+		weakTC.Value() != nil, weakCache.Value() != nil)
 }
 
 func TestNoDeprecatedHotPathOptimizations(t *testing.T) {
@@ -3782,7 +3784,7 @@ void result;
 		if sf == nil {
 			t.Fatal("failed to resolve main.ts")
 		}
-		var capturedTC *checker.Checker
+		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
 		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 			Programs:         programs,
@@ -3793,8 +3795,9 @@ void result;
 					Name:     "no-deprecated",
 					Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						capturedTC = ctx.TypeChecker
-						return NoDeprecatedRule.Run(ctx, nil)
+						listeners := NoDeprecatedRule.Run(ctx, nil)
+						capturedCache = getNoDeprecatedCheckerCache(ctx)
+						return listeners
 					},
 				}}
 			},
@@ -3815,9 +3818,11 @@ void result;
 		if diagCount != 0 {
 			t.Fatalf("expected 0 diagnostics, got %d", diagCount)
 		}
-		cache := getNoDeprecatedCheckerCache(capturedTC)
-		if len(cache.aliasDep) != 0 {
-			t.Fatalf("expected 0 aliasDep entries for undocumented local symbols, got %d", len(cache.aliasDep))
+		if capturedCache == nil {
+			t.Fatal("expected shard-owned checker cache to be bound")
+		}
+		if len(capturedCache.aliasDep) != 0 {
+			t.Fatalf("expected 0 aliasDep entries for undocumented local symbols, got %d", len(capturedCache.aliasDep))
 		}
 	})
 
@@ -4004,7 +4009,7 @@ void [a, b, c];
 		if sf == nil {
 			t.Fatal("failed to resolve main.ts")
 		}
-		var capturedTC *checker.Checker
+		var capturedCache *noDeprecatedCheckerCache
 		programs := []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)}
 		lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
 			Programs:         programs,
@@ -4015,8 +4020,9 @@ void [a, b, c];
 					Name:     "no-deprecated",
 					Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
-						capturedTC = ctx.TypeChecker
-						return NoDeprecatedRule.Run(ctx, nil)
+						listeners := NoDeprecatedRule.Run(ctx, nil)
+						capturedCache = getNoDeprecatedCheckerCache(ctx)
+						return listeners
 					},
 				}}
 			},
@@ -4037,8 +4043,7 @@ void [a, b, c];
 		if diagCount != 0 {
 			t.Fatalf("expected 0 diagnostics, got %d", diagCount)
 		}
-		cache := getNoDeprecatedCheckerCache(capturedTC)
-		if len(cache.typeCallSigs) == 0 {
+		if capturedCache == nil || len(capturedCache.typeCallSigs) == 0 {
 			t.Fatal("expected multi-overload direct calls to populate checkerCache.typeCallSigs instead of rescanning declarations per call")
 		}
 	})

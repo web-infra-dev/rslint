@@ -3,12 +3,9 @@ package utils
 import (
 	"io/fs"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/collections"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -91,14 +88,11 @@ type settingsKey struct {
 	settings string
 }
 
-type moduleSettingsFileKey struct {
-	env *rule.RuleEnvironment
-}
+type moduleSettingsEnvKey struct{}
 
 var (
-	defaultModuleSettings  = compileModuleSettings(nil)
-	moduleSettingsEnvCache sync.Map // weak.Pointer[rule.RuleEnvironment] -> *ModuleSettings
-	moduleSettingsKeys     = [...]string{
+	defaultModuleSettings = compileModuleSettings(nil)
+	moduleSettingsKeys    = [...]string{
 		"import/ignore",
 		"import/docstyle",
 		"import/external-module-folders",
@@ -125,9 +119,8 @@ func hasRelevantModuleSettings(settings map[string]interface{}) bool {
 //   - When ctx.Settings is empty or contains no relevant `import/` keys, returns
 //     the shared read-only default singleton with zero allocations.
 //   - When ctx has a bound [rule.RuleEnvironment] with non-nil Settings, caches
-//     the compiled *ModuleSettings across files by weak environment identity
-//     (with [runtime.AddCleanup] GC eviction) and per-file in [rule.FileCache],
-//     without observing Program.
+//     the compiled *ModuleSettings across files directly on the environment via
+//     [rule.CachedByEnvironment], without observing Program.
 //   - For manually constructed contexts without a bound environment, falls back
 //     to [program.CachedByProgram] keyed by the serialized `import/` settings.
 func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
@@ -135,8 +128,11 @@ func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
 		return defaultModuleSettings
 	}
 	if env := ctx.Environment(); env != nil && env.Settings != nil {
-		return rule.CachedByFile(ctx, moduleSettingsFileKey{env: env}, func() *ModuleSettings {
-			return cachedModuleSettingsForEnv(env)
+		return rule.CachedByEnvironment(ctx, moduleSettingsEnvKey{}, func() *ModuleSettings {
+			if !hasRelevantModuleSettings(env.Settings) {
+				return defaultModuleSettings
+			}
+			return compileModuleSettings(env.Settings)
 		})
 	}
 	if !hasRelevantModuleSettings(ctx.Settings) {
@@ -147,30 +143,6 @@ func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
 	return program.CachedByProgram(ctx, settingsKey{settings: key}, func() *ModuleSettings {
 		return compileModuleSettings(settings)
 	})
-}
-
-func cachedModuleSettingsForEnv(env *rule.RuleEnvironment) *ModuleSettings {
-	key := weak.Make(env)
-	if stored, ok := moduleSettingsEnvCache.Load(key); ok {
-		if cached, ok := stored.(*ModuleSettings); ok {
-			return cached
-		}
-	}
-	var compiled *ModuleSettings
-	if !hasRelevantModuleSettings(env.Settings) {
-		compiled = defaultModuleSettings
-	} else {
-		compiled = compileModuleSettings(env.Settings)
-	}
-	if stored, loaded := moduleSettingsEnvCache.LoadOrStore(key, compiled); loaded {
-		if existing, ok := stored.(*ModuleSettings); ok {
-			return existing
-		}
-	}
-	runtime.AddCleanup(env, func(dead weak.Pointer[rule.RuleEnvironment]) {
-		moduleSettingsEnvCache.Delete(dead)
-	}, key)
-	return compiled
 }
 
 // compileModuleSettings compiles the `import/` settings that decide which

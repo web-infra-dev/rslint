@@ -14,10 +14,7 @@
 package react_hooksutil
 
 import (
-	"runtime"
 	"strings"
-	"sync"
-	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -871,55 +868,21 @@ func IsInsideComponentOrHook(node *ast.Node) bool {
 	return false
 }
 
-type additionalHooksEnvKey struct {
-	env weak.Pointer[rule.RuleEnvironment]
-	key string
-}
-
-type additionalHooksFileKey struct {
-	env *rule.RuleEnvironment
-	key string
-}
-
-type cachedAdditionalHooksRegex struct {
-	re *esregexp.RegExp
-}
-
-var additionalHooksEnvCache sync.Map // additionalHooksEnvKey -> cachedAdditionalHooksRegex
+type additionalHooksEnvKey string
 
 // AdditionalHooksFromContext reads `settings['react-hooks'].<key>` and returns
-// its compiled regex, caching per immutable [rule.RuleEnvironment] (with weak
-// GC cleanup) and per file in [rule.FileCache] without observing Program.
+// its compiled regex, caching per immutable [rule.RuleEnvironment] via
+// [rule.CachedByEnvironment] without observing Program.
 func AdditionalHooksFromContext(ctx rule.RuleContext, key string) *esregexp.RegExp {
 	if len(ctx.Settings) == 0 {
 		return nil
 	}
 	if env := ctx.Environment(); env != nil && env.Settings != nil {
-		return rule.CachedByFile(ctx, additionalHooksFileKey{env: env, key: key}, func() *esregexp.RegExp {
-			return cachedAdditionalHooksForEnv(env, key)
+		return rule.CachedByEnvironment(ctx, additionalHooksEnvKey(key), func() *esregexp.RegExp {
+			return AdditionalHooksFromSettings(env.Settings, key)
 		})
 	}
 	return AdditionalHooksFromSettings(ctx.Settings, key)
-}
-
-func cachedAdditionalHooksForEnv(env *rule.RuleEnvironment, key string) *esregexp.RegExp {
-	envPtr := weak.Make(env)
-	cacheKey := additionalHooksEnvKey{env: envPtr, key: key}
-	if stored, ok := additionalHooksEnvCache.Load(cacheKey); ok {
-		if entry, ok := stored.(cachedAdditionalHooksRegex); ok {
-			return entry.re
-		}
-	}
-	entry := cachedAdditionalHooksRegex{re: AdditionalHooksFromSettings(env.Settings, key)}
-	if stored, loaded := additionalHooksEnvCache.LoadOrStore(cacheKey, entry); loaded {
-		if existing, ok := stored.(cachedAdditionalHooksRegex); ok {
-			return existing.re
-		}
-	}
-	runtime.AddCleanup(env, func(dead additionalHooksEnvKey) {
-		additionalHooksEnvCache.Delete(dead)
-	}, cacheKey)
-	return entry.re
 }
 
 // AdditionalHooksOption holds a compiled `additionalHooks` rule option parsed

@@ -271,7 +271,7 @@ func newNoUnsafeArgumentListeners(
 					for _, tupleType := range spreadTypeArguments {
 						index := argIndex
 						argIndex += 1
-						if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, tupleType) {
+						if !utils.TypeReferenceMayContainAnyCached(ctx, tupleType) {
 							continue
 						}
 						if isCalleeAny() {
@@ -317,7 +317,7 @@ func newNoUnsafeArgumentListeners(
 				}
 				reportNode := ast.SkipParentheses(argument)
 				argumentType := ctx.TypeChecker.GetTypeAtLocation(reportNode)
-				if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, argumentType) {
+				if !utils.TypeReferenceMayContainAnyCached(ctx, argumentType) {
 					continue
 				}
 				if isCalleeAny() {

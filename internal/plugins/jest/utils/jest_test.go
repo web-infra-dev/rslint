@@ -2,6 +2,7 @@ package utils
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -231,5 +232,46 @@ func BenchmarkReadJestVersionFromPackageJson(b *testing.B) {
 		if got := GetJestVersion(ctx); got != "^29.7.0" {
 			b.Fatal(got)
 		}
+	}
+}
+
+func TestGlobalJestAliasIndexEnvironmentCaching(t *testing.T) {
+	t.Parallel()
+
+	settings1 := map[string]any{
+		"jest": map[string]any{
+			"globalAliases": map[string]any{
+				"describe": []any{"context"},
+				"it":       []any{"specify"},
+			},
+		},
+	}
+	settings2 := map[string]any{
+		"jest": map[string]any{
+			"globalAliases": map[string]any{
+				"describe": []any{"suite"},
+			},
+		},
+	}
+	env1 := &rule.RuleEnvironment{Settings: settings1}
+	env2 := &rule.RuleEnvironment{Settings: settings2}
+
+	ctx1a := rule.RuleContext{Settings: settings1}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env1))
+	ctx1b := rule.RuleContext{Settings: settings1}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env1))
+	ctx2 := rule.RuleContext{Settings: settings2}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env2))
+
+	idx1a := globalJestAliasIndexForContext(ctx1a)
+	idx1b := globalJestAliasIndexForContext(ctx1b)
+	idx2 := globalJestAliasIndexForContext(ctx2)
+
+	if idx1a.aliasToCanon["context"] != "describe" || idx1a.aliasToCanon["specify"] != "it" {
+		t.Fatalf("unexpected env1 alias map: %#v", idx1a.aliasToCanon)
+	}
+	if reflect.ValueOf(idx1a.aliasToCanon).Pointer() != reflect.ValueOf(idx1b.aliasToCanon).Pointer() {
+		t.Fatal("globalJestAliasIndexForContext did not reuse alias index across files sharing RuleEnvironment")
+	}
+	if reflect.ValueOf(idx1a.aliasToCanon).Pointer() == reflect.ValueOf(idx2.aliasToCanon).Pointer() ||
+		idx2.aliasToCanon["suite"] != "describe" || idx2.aliasToCanon["context"] != "" {
+		t.Fatalf("distinct RuleEnvironments collided: %#v", idx2.aliasToCanon)
 	}
 }

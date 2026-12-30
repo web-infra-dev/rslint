@@ -1465,6 +1465,8 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			return info, true
 		}
 
+		checkerCache := ctx.CheckerCache()
+
 		var containsAnyCache map[*checker.Type]bool
 		containsAny := func(t *checker.Type) bool {
 			if t == nil {
@@ -1477,6 +1479,19 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if flags&checker.TypeFlagsStructuredType == 0 && checker.Type_alias(t) == nil &&
 				flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsUnknown) != 0 {
 				return false
+			}
+			if checkerCache != nil {
+				cf := checkerCache.TypeFlags(t)
+				if cf&rule.TypeFlagAssertContainsAnyKnown != 0 {
+					return cf&rule.TypeFlagAssertContainsAnyValue != 0
+				}
+				res := assertionTypeContainsAny(ctx.TypeChecker, t)
+				val := rule.TypeFlagAssertContainsAnyKnown
+				if res {
+					val |= rule.TypeFlagAssertContainsAnyValue
+				}
+				checkerCache.SetTypeFlags(t, rule.TypeFlagAssertContainsAnyKnown|rule.TypeFlagAssertContainsAnyValue, val)
+				return res
 			}
 			if containsAnyCache != nil {
 				if cached, ok := containsAnyCache[t]; ok {
@@ -1503,6 +1518,19 @@ var NoUnnecessaryTypeAssertionRule = rule.CreateRule(rule.Rule{
 			if flags&checker.TypeFlagsStructuredType == 0 && checker.Type_alias(t) == nil &&
 				flags&(checker.TypeFlagsVoid|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsNever|checker.TypeFlagsAny|checker.TypeFlagsUnknown) != 0 {
 				return false
+			}
+			if checkerCache != nil {
+				cf := checkerCache.TypeFlags(t)
+				if cf&rule.TypeFlagAssertContainsTypeVarKnown != 0 {
+					return cf&rule.TypeFlagAssertContainsTypeVarValue != 0
+				}
+				res := assertionTypeContainsTypeVariable(ctx.TypeChecker, t)
+				val := rule.TypeFlagAssertContainsTypeVarKnown
+				if res {
+					val |= rule.TypeFlagAssertContainsTypeVarValue
+				}
+				checkerCache.SetTypeFlags(t, rule.TypeFlagAssertContainsTypeVarKnown|rule.TypeFlagAssertContainsTypeVarValue, val)
+				return res
 			}
 			if containsTypeVarCache != nil {
 				if cached, ok := containsTypeVarCache[t]; ok {

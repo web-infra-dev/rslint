@@ -236,29 +236,60 @@ const (
 		checker.TypeFlagsNonPrimitive
 )
 
-// noMisusedPromisesChecker holds all per-file state so listeners share a single
-// allocation instead of allocating separate closure environments per helper.
-type noMisusedPromisesChecker struct {
-	ctx  rule.RuleContext
-	opts NoMisusedPromisesOptions
+type noMisusedPromisesSharedKey struct{}
 
+// noMisusedPromisesSharedCache holds shard-scoped, checker-invariant,
+// location-independent, and option-independent memo tables owned by one
+// exclusive *checker.Checker lease via [rule.CachedByChecker].
+type noMisusedPromisesSharedCache struct {
 	nonCallable    typescriptutil.NonCallableChecker
 	thenableProbed typescriptutil.GlobalKindMask
 	thenableResult typescriptutil.GlobalKindMask
 
-	checkedNodes map[*ast.Node]struct{}
-	// Per-file memoization of function-type classification (void vs thenable
-	// return). A lookup of a `then` symbol at a particular location can
-	// observe narrowing. Results without such a lookup are valid everywhere.
+	// Memoization of function-type classification (void vs thenable return).
+	// Entries are only stored when !nodeSensitive || !locationSensitive so
+	// control-flow-narrowed results never enter the cache.
 	typeClassCache map[*checker.Type]uint8
-	// Per-file memoization of types directly observed to have
-	// Checker_getPropertyOfType(tc, t, "then") == nil.
+	// Fallback when CheckerCache is nil (direct unit tests).
 	typeNoThen map[*checker.Type]struct{}
-	// Per-file memoization for non-generic, non-rest signatures: true means every
+	// Memoization for non-generic, non-rest signatures: true means every
 	// parameter has neither void nor thenable call signatures and is
 	// location-insensitive; false means the signature was already inspected and
 	// cannot use the fast skip.
 	sigAllNonFn map[*checker.Signature]bool
+}
+
+func (s *noMisusedPromisesSharedCache) setTypeClass(t *checker.Type, entry uint8) {
+	if s.typeClassCache == nil {
+		s.typeClassCache = make(map[*checker.Type]uint8, 32)
+	} else if len(s.typeClassCache) >= rule.CheckerCacheMaxEntries {
+		if _, exists := s.typeClassCache[t]; !exists {
+			clear(s.typeClassCache)
+		}
+	}
+	s.typeClassCache[t] = entry
+}
+
+func (s *noMisusedPromisesSharedCache) setSigAllNonFn(sig *checker.Signature, val bool) {
+	if s.sigAllNonFn == nil {
+		s.sigAllNonFn = make(map[*checker.Signature]bool, 32)
+	} else if len(s.sigAllNonFn) >= rule.CheckerCacheMaxEntries {
+		if _, exists := s.sigAllNonFn[sig]; !exists {
+			clear(s.sigAllNonFn)
+		}
+	}
+	s.sigAllNonFn[sig] = val
+}
+
+// noMisusedPromisesChecker holds all per-file state so listeners share a single
+// allocation instead of allocating separate closure environments per helper.
+type noMisusedPromisesChecker struct {
+	ctx          rule.RuleContext
+	opts         NoMisusedPromisesOptions
+	checkerCache *rule.CheckerCache
+	shared       *noMisusedPromisesSharedCache
+
+	checkedNodes map[*ast.Node]struct{}
 
 	// 1-entry cache for the enclosing ObjectLiteralExpression's contextual type.
 	lastObjLiteral        *ast.Node
@@ -280,13 +311,13 @@ func (c *noMisusedPromisesChecker) isNonCallableType(t *checker.Type) bool {
 	}
 	switch {
 	case flags&(checker.TypeFlagsString|checker.TypeFlagsStringLiteral) != 0:
-		return !c.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindString)
+		return !c.shared.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindString)
 	case flags&checker.TypeFlagsNumberLike != 0:
-		return !c.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindNumber)
+		return !c.shared.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindNumber)
 	case flags&checker.TypeFlagsBooleanLike != 0:
-		return !c.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindBoolean)
+		return !c.shared.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindBoolean)
 	case flags&checker.TypeFlagsBigIntLike != 0:
-		return !c.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindBigInt)
+		return !c.shared.nonCallable.IsGlobalCallable(c.ctx.TypeChecker, typescriptutil.GlobalKindBigInt)
 	}
 	return false
 }
@@ -309,27 +340,40 @@ func (c *noMisusedPromisesChecker) isNotThenableByFlags(t *checker.Type) bool {
 	return false
 }
 
-func (c *noMisusedPromisesChecker) markNoThen(t *checker.Type) {
-	if c.typeNoThen == nil {
-		c.typeNoThen = make(map[*checker.Type]struct{}, 16)
+func (c *noMisusedPromisesChecker) isTypeKnownNoThen(t *checker.Type) bool {
+	if c.checkerCache != nil {
+		flags := c.checkerCache.TypeFlags(t)
+		return flags&(rule.TypeFlagNoThenKnown|rule.TypeFlagNoThenValue) == (rule.TypeFlagNoThenKnown | rule.TypeFlagNoThenValue)
 	}
-	c.typeNoThen[t] = struct{}{}
+	_, ok := c.shared.typeNoThen[t]
+	return ok
+}
+
+func (c *noMisusedPromisesChecker) markNoThen(t *checker.Type) {
+	if c.checkerCache != nil {
+		c.checkerCache.SetTypeFlags(t, rule.TypeFlagNoThenKnown|rule.TypeFlagNoThenValue, rule.TypeFlagNoThenKnown|rule.TypeFlagNoThenValue)
+		return
+	}
+	if c.shared.typeNoThen == nil {
+		c.shared.typeNoThen = make(map[*checker.Type]struct{}, 16)
+	}
+	c.shared.typeNoThen[t] = struct{}{}
 }
 
 func (c *noMisusedPromisesChecker) isGlobalHasThen(kind typescriptutil.GlobalKindMask) bool {
-	if c.thenableProbed&kind != 0 {
-		return c.thenableResult&kind != 0
+	if c.shared.thenableProbed&kind != 0 {
+		return c.shared.thenableResult&kind != 0
 	}
-	c.thenableProbed |= kind
+	c.shared.thenableProbed |= kind
 	if t := typescriptutil.GlobalApparentType(c.ctx.TypeChecker, kind); t != nil && checker.Checker_getPropertyOfType(c.ctx.TypeChecker, t, "then") != nil {
-		c.thenableResult |= kind
+		c.shared.thenableResult |= kind
 		return true
 	}
 	return false
 }
 
 func (c *noMisusedPromisesChecker) isGuaranteedNonCallable(expr *ast.Node) bool {
-	return c.nonCallable.IsGuaranteedNonCallable(c.ctx.TypeChecker, expr)
+	return c.shared.nonCallable.IsGuaranteedNonCallable(c.ctx.TypeChecker, expr)
 }
 
 func (c *noMisusedPromisesChecker) isGuaranteedNotAlwaysThenable(expr *ast.Node) bool {
@@ -340,8 +384,8 @@ func (c *noMisusedPromisesChecker) isGuaranteedNotAlwaysThenable(expr *ast.Node)
 	if kinds == 0 {
 		return true
 	}
-	if c.thenableProbed&kinds == kinds {
-		return c.thenableResult&kinds == 0
+	if c.shared.thenableProbed&kinds == kinds {
+		return c.shared.thenableResult&kinds == 0
 	}
 	for bit := typescriptutil.GlobalKindMask(1); kinds != 0; bit <<= 1 {
 		if kinds&bit != 0 {
@@ -372,7 +416,7 @@ func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *che
 		return 0, false
 	}
 	nodeSensitive := isLocationSensitiveNode(node)
-	if cached, ok := c.typeClassCache[t]; ok && (cached&typeClassLocationSensitive == 0 || !nodeSensitive) {
+	if cached, ok := c.shared.typeClassCache[t]; ok && (cached&typeClassLocationSensitive == 0 || !nodeSensitive) {
 		return cached & (typeClassVoid | typeClassThenable), cached&typeClassLocationSensitive != 0
 	}
 
@@ -397,14 +441,11 @@ func (c *noMisusedPromisesChecker) classifyFunctionTypeEx(node *ast.Node, t *che
 
 done:
 	if !nodeSensitive || !locationSensitive {
-		if c.typeClassCache == nil {
-			c.typeClassCache = make(map[*checker.Type]uint8, 16)
-		}
 		entry := class
 		if locationSensitive {
 			entry |= typeClassLocationSensitive
 		}
-		c.typeClassCache[t] = entry
+		c.shared.setTypeClass(t, entry)
 	}
 	return class, locationSensitive
 }
@@ -482,7 +523,7 @@ func (c *noMisusedPromisesChecker) canSkipCallbackReference(node *ast.Node) bool
 		return true
 	}
 	t := tc.GetApparentType(rawType)
-	if class, ok := c.typeClassCache[t]; ok && class&typeClassLocationSensitive == 0 {
+	if class, ok := c.shared.typeClassCache[t]; ok && class&typeClassLocationSensitive == 0 {
 		return class&typeClassThenable == 0
 	}
 	return !utils.HasCallableConstituent(tc, t)
@@ -521,7 +562,7 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 		if c.isNotThenableByFlags(apparent) {
 			return false
 		}
-		if _, ok := c.typeNoThen[apparent]; ok {
+		if c.isTypeKnownNoThen(apparent) {
 			return false
 		}
 		thenProp := checker.Checker_getPropertyOfType(tc, apparent, "then")
@@ -538,7 +579,7 @@ func (c *noMisusedPromisesChecker) isAlwaysThenable(node *ast.Node) bool {
 		if c.isNotThenableByFlags(subType) {
 			return false
 		}
-		if _, ok := c.typeNoThen[subType]; ok {
+		if c.isTypeKnownNoThen(subType) {
 			return false
 		}
 	}
@@ -797,10 +838,10 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 		// parameters, this call site cannot trigger voidReturnArgument (unless
 		// a location-sensitive callee inside signature's declaration could narrow
 		// one of signature's own parameter symbols).
-		if canSkipContextual && len(subTypes) == 1 && c.sigAllNonFn != nil {
+		if canSkipContextual && len(subTypes) == 1 && c.shared.sigAllNonFn != nil {
 			allCachedNonFn := true
 			for _, signature := range signatures {
-				if !c.sigAllNonFn[signature] || (calleeSensitive && c.calleeMayNarrowSignatureParam(callee, signature)) {
+				if !c.shared.sigAllNonFn[signature] || (calleeSensitive && c.calleeMayNarrowSignatureParam(callee, signature)) {
 					allCachedNonFn = false
 					break
 				}
@@ -843,7 +884,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					minRestIndex = restIdx
 				}
 			}
-			_, sigChecked := c.sigAllNonFn[signature]
+			_, sigChecked := c.shared.sigAllNonFn[signature]
 			mayNarrowParam := calleeSensitive && c.calleeMayNarrowSignatureParam(callee, signature)
 			canCacheSigNonFn := !hasTypeParams && !sigHasRest && !sigChecked && !mayNarrowParam
 			var checkedParamMask uint64
@@ -944,10 +985,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 						}
 					}
 				}
-				if c.sigAllNonFn == nil {
-					c.sigAllNonFn = make(map[*checker.Signature]bool, 8)
-				}
-				c.sigAllNonFn[signature] = canCacheSigNonFn
+				c.shared.setSigAllNonFn(signature, canCacheSigNonFn)
 			}
 		}
 	}
@@ -1186,7 +1224,15 @@ var NoMisusedPromisesRule = rule.CreateRule(rule.Rule{
 		opts := rule.CachedByOptions(ctx, options, func() NoMisusedPromisesOptions {
 			return parseOptions(options)
 		})
-		c := &noMisusedPromisesChecker{ctx: ctx, opts: opts}
+		shared := rule.CachedByChecker(ctx, noMisusedPromisesSharedKey{}, func() *noMisusedPromisesSharedCache {
+			return &noMisusedPromisesSharedCache{}
+		})
+		c := &noMisusedPromisesChecker{
+			ctx:          ctx,
+			opts:         opts,
+			checkerCache: ctx.CheckerCache(),
+			shared:       shared,
+		}
 
 		listeners := rule.RuleListeners{}
 		if opts.ChecksConditionals || (opts.ChecksVoidReturn && opts.ChecksVoidReturnOpts.Variables) {

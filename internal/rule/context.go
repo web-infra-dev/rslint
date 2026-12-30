@@ -88,6 +88,7 @@ type RuleContext struct {
 	// from this one immutable generation.
 	program        ProgramBinding
 	TypeChecker    *checker.Checker
+	checkerCache   *CheckerCache
 	DisableManager *DisableManager
 	// TypeServicesEnabled reports whether this file is bound to an enabled
 	// TypeScript project (both config-level project admission and a checker-

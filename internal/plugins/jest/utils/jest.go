@@ -364,9 +364,7 @@ type jestGlobalAliasIndex struct {
 	jestAliases     jestAliasGroup
 }
 
-type jestGlobalAliasIndexKey struct {
-	env *rule.RuleEnvironment
-}
+type jestGlobalAliasIndexKey struct{}
 
 func buildGlobalJestAliasIndex(settings map[string]interface{}) jestGlobalAliasIndex {
 	ga := globalJestAliases(settings)
@@ -432,9 +430,9 @@ func globalJestAliasIndexForContext(ctx rule.RuleContext) jestGlobalAliasIndex {
 	if len(globalJestAliases(ctx.Settings)) == 0 {
 		return jestGlobalAliasIndex{}
 	}
-	if env := ctx.Environment(); env != nil {
-		return rule.CachedByFile(ctx, jestGlobalAliasIndexKey{env: env}, func() jestGlobalAliasIndex {
-			return buildGlobalJestAliasIndex(ctx.Settings)
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		return rule.CachedByEnvironment(ctx, jestGlobalAliasIndexKey{}, func() jestGlobalAliasIndex {
+			return buildGlobalJestAliasIndex(env.Settings)
 		})
 	}
 	return buildGlobalJestAliasIndex(ctx.Settings)

@@ -1,12 +1,6 @@
 package reactutil
 
-import (
-	"runtime"
-	"sync"
-	"weak"
-
-	"github.com/web-infra-dev/rslint/internal/rule"
-)
+import "github.com/web-infra-dev/rslint/internal/rule"
 
 type componentWrapperSpec struct {
 	Object                string
@@ -40,20 +34,15 @@ var defaultReactSettings = ReactSettings{
 	defaultPragmaWrappers: defaultReactComponentWrappers[:len(defaultReactComponentWrappers):len(defaultReactComponentWrappers)],
 }
 
-type reactSettingsFileKey struct {
-	env *rule.RuleEnvironment
-}
-
-var reactSettingsEnvCache sync.Map // weak.Pointer[rule.RuleEnvironment] -> *ReactSettings
+type reactSettingsEnvKey struct{}
 
 // GetReactSettings returns the parsed React plugin settings for ctx.
 //
 //   - When ctx.Settings is empty or contains no React-related keys, returns
 //     the shared read-only default singleton with zero allocations.
 //   - When ctx has a bound [rule.RuleEnvironment] with non-nil Settings,
-//     caches the parsed *ReactSettings across files by weak environment
-//     identity (with [runtime.AddCleanup] GC eviction) and per-file in
-//     [rule.FileCache], without touching Program.
+//     caches the parsed *ReactSettings across files directly on the
+//     environment via [rule.CachedByEnvironment], without touching Program.
 //   - For manually constructed contexts without a bound environment, parses
 //     ctx.Settings directly so mutable test maps never alias.
 func GetReactSettings(ctx rule.RuleContext) *ReactSettings {
@@ -61,30 +50,11 @@ func GetReactSettings(ctx rule.RuleContext) *ReactSettings {
 		return &defaultReactSettings
 	}
 	if env := ctx.Environment(); env != nil && env.Settings != nil {
-		return rule.CachedByFile(ctx, reactSettingsFileKey{env: env}, func() *ReactSettings {
-			return cachedReactSettingsForEnv(env)
+		return rule.CachedByEnvironment(ctx, reactSettingsEnvKey{}, func() *ReactSettings {
+			return parseReactSettings(env.Settings)
 		})
 	}
 	return parseReactSettings(ctx.Settings)
-}
-
-func cachedReactSettingsForEnv(env *rule.RuleEnvironment) *ReactSettings {
-	key := weak.Make(env)
-	if stored, ok := reactSettingsEnvCache.Load(key); ok {
-		if cached, ok := stored.(*ReactSettings); ok {
-			return cached
-		}
-	}
-	parsed := parseReactSettings(env.Settings)
-	if stored, loaded := reactSettingsEnvCache.LoadOrStore(key, parsed); loaded {
-		if existing, ok := stored.(*ReactSettings); ok {
-			return existing
-		}
-	}
-	runtime.AddCleanup(env, func(dead weak.Pointer[rule.RuleEnvironment]) {
-		reactSettingsEnvCache.Delete(dead)
-	}, key)
-	return parsed
 }
 
 func parseReactSettings(settings map[string]interface{}) *ReactSettings {
