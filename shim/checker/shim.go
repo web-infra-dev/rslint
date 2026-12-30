@@ -871,19 +871,21 @@ const JsxFlagsIntrinsicElement = checker.JsxFlagsIntrinsicElement
 const JsxFlagsIntrinsicIndexedElement = checker.JsxFlagsIntrinsicIndexedElement
 const JsxFlagsIntrinsicNamedElement = checker.JsxFlagsIntrinsicNamedElement
 const JsxFlagsNone = checker.JsxFlagsNone
-var JsxNames = checker.JsxNames
+//go:linkname JsxNames github.com/microsoft/TypeScript/tsc/internal/checker.JsxNames
+var JsxNames struct{JSX string; IntrinsicElements string; ElementClass string; ElementAttributesPropertyNameContainer string; ElementChildrenAttributeNameContainer string; Element string; ElementType string; IntrinsicAttributes string; IntrinsicClassAttributes string; LibraryManagedAttributes string}
 type JsxReferenceKind = checker.JsxReferenceKind
 const JsxReferenceKindComponent = checker.JsxReferenceKindComponent
 const JsxReferenceKindFunction = checker.JsxReferenceKindFunction
 const JsxReferenceKindMixed = checker.JsxReferenceKindMixed
-var LanguageFeatureMinimumTarget = checker.LanguageFeatureMinimumTarget
+//go:linkname LanguageFeatureMinimumTarget github.com/microsoft/TypeScript/tsc/internal/checker.LanguageFeatureMinimumTarget
+var LanguageFeatureMinimumTarget checker.LanguageFeatureMinimumTargetMap
 type LanguageFeatureMinimumTargetMap = checker.LanguageFeatureMinimumTargetMap
 type LateBoundLinks = checker.LateBoundLinks
 type LazyState = checker.LazyState
 type LiteralType = checker.LiteralType
 type extra_LiteralType struct {
   checker.TypeBase
-  value interface{}
+  value any
   freshType *checker.Type
   regularType *checker.Type
 }
@@ -1046,7 +1048,8 @@ const PredicateSemanticsNone = checker.PredicateSemanticsNone
 const PredicateSemanticsSometimes = checker.PredicateSemanticsSometimes
 type Program = checker.Program
 type PropertiesTypesKey = checker.PropertiesTypesKey
-var ReactNames = checker.ReactNames
+//go:linkname ReactNames github.com/microsoft/TypeScript/tsc/internal/checker.ReactNames
+var ReactNames struct{Fragment string}
 type RecursionFlags = checker.RecursionFlags
 const RecursionFlagsBoth = checker.RecursionFlagsBoth
 const RecursionFlagsNone = checker.RecursionFlagsNone
@@ -1121,11 +1124,16 @@ const SignatureFlagsIsUntypedSignatureInJSFile = checker.SignatureFlagsIsUntyped
 const SignatureFlagsNone = checker.SignatureFlagsNone
 const SignatureFlagsPropagatingFlags = checker.SignatureFlagsPropagatingFlags
 type SignatureId = checker.SignatureId
-var SignatureKeyBase = checker.SignatureKeyBase
-var SignatureKeyCanonical = checker.SignatureKeyCanonical
-var SignatureKeyErased = checker.SignatureKeyErased
-var SignatureKeyInner = checker.SignatureKeyInner
-var SignatureKeyOuter = checker.SignatureKeyOuter
+//go:linkname SignatureKeyBase github.com/microsoft/TypeScript/tsc/internal/checker.SignatureKeyBase
+var SignatureKeyBase checker.CacheHashKey
+//go:linkname SignatureKeyCanonical github.com/microsoft/TypeScript/tsc/internal/checker.SignatureKeyCanonical
+var SignatureKeyCanonical checker.CacheHashKey
+//go:linkname SignatureKeyErased github.com/microsoft/TypeScript/tsc/internal/checker.SignatureKeyErased
+var SignatureKeyErased checker.CacheHashKey
+//go:linkname SignatureKeyInner github.com/microsoft/TypeScript/tsc/internal/checker.SignatureKeyInner
+var SignatureKeyInner checker.CacheHashKey
+//go:linkname SignatureKeyOuter github.com/microsoft/TypeScript/tsc/internal/checker.SignatureKeyOuter
+var SignatureKeyOuter checker.CacheHashKey
 type SignatureKind = checker.SignatureKind
 const SignatureKindCall = checker.SignatureKindCall
 const SignatureKindConstruct = checker.SignatureKindConstruct

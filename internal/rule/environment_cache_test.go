@@ -21,6 +21,25 @@ func TestCachedByOptionsIdentity(t *testing.T) {
 	}
 }
 
+func TestCachedByOptionsNilInterfaceValue(t *testing.T) {
+	ctx := (RuleContext{}).WithFileCache(&FileCache{Options: new(OptionCache)})
+	type matcher interface{ match() bool }
+	options := []any{"none"}
+	calls := 0
+	for range 2 {
+		got := CachedByOptions(ctx, options, func() matcher {
+			calls++
+			return nil
+		})
+		if got != nil {
+			t.Fatalf("got %v, want nil", got)
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("build ran %d times for nil interface value, want 1", calls)
+	}
+}
+
 func TestCachedByOptionsConcurrentSharedBackingArray(t *testing.T) {
 	type parsed int
 	for round := range 32 {

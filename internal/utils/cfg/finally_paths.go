@@ -12,32 +12,32 @@ import (
 // Compute exits from inner to outer. A nested invocation contributes
 // only its summarized edges, so an outer walk never re-enters its body.
 // The original graph and its events are left intact for dataflow users.
-func projectFinalizers[E any](g *Graph[E], queue *distanceQueue) (*Graph[E], map[int][]pathEdge[E]) {
+func projectFinalizers(g *Graph, queue *distanceQueue) (*Graph, map[int][]pathEdge) {
 	if len(g.Finalizers) == 0 {
 		return g, nil
 	}
 	view := *g
-	view.Blocks = append([]*Block[E](nil), g.Blocks...)
+	view.Blocks = append([]*Block(nil), g.Blocks...)
 	view.FinalBlocks = nil
 	view.ThrownBlocks = nil
-	weights := make(map[int][]pathEdge[E])
+	weights := make(map[int][]pathEdge)
 	// Returns and throws from an unobserved invocation still contribute
 	// to the path count and shortest exit, but have no observable events.
-	terminal := func() *Block[E] {
-		block := &Block[E]{index: int32(len(view.Blocks)), Reachable: true}
+	terminal := func() *Block {
+		block := &Block{index: int32(len(view.Blocks)), Reachable: true}
 		view.Blocks = append(view.Blocks, block)
 		return block
 	}
 	returned, thrown := terminal(), terminal()
-	shortcuts := make(map[int][]pathEdge[E], 2*len(g.Finalizers))
+	shortcuts := make(map[int][]pathEdge, 2*len(g.Finalizers))
 	visits := make([]summaryVisit, len(view.Blocks))
 	for _, f := range g.Finalizers {
 		exits := summarizeFinally(f, shortcuts, returned, thrown, visits, queue, view.Blocks)
 		// ESLint groups abrupt completions in one segment. A catch's
 		// first implicit throw instead shares its fallthrough segment.
 		// Keep those joins local to this view, never the event graph.
-		var visible *Block[E]
-		for _, group := range [][2]*Block[E]{{f.normal, f.implicit}, {f.returned, f.thrown}} {
+		var visible *Block
+		for _, group := range [][2]*Block{{f.normal, f.implicit}, {f.returned, f.thrown}} {
 			first, second := group[0], group[1]
 			if first == nil {
 				first, second = second, nil
@@ -51,10 +51,10 @@ func projectFinalizers[E any](g *Graph[E], queue *distanceQueue) (*Graph[E], map
 				site.final = first.final || second.final
 				site.thrown = first.thrown || second.thrown
 				alias := *second
-				alias.Successors = []*Block[E]{first}
+				alias.Successors = []*Block{first}
 				alias.final, alias.thrown = false, false
 				view.Blocks[second.Index()] = &alias
-				weights[second.Index()] = []pathEdge[E]{{to: first, paths: 1}}
+				weights[second.Index()] = []pathEdge{{to: first, paths: 1}}
 			}
 			edges := resumePaths(exits, f.End, &site, returned, thrown)
 			shortcuts[first.Index()] = edges
@@ -82,10 +82,10 @@ func projectFinalizers[E any](g *Graph[E], queue *distanceQueue) (*Graph[E], map
 		// Call sites stand in for the first block of the body. Entering
 		// the visible body must not add a step to the shortest path.
 		call := *visible
-		call.Successors = []*Block[E]{f.Entry}
+		call.Successors = []*Block{f.Entry}
 		call.final, call.thrown = false, false
 		view.Blocks[call.Index()] = &call
-		weights[call.Index()] = []pathEdge[E]{{to: f.Entry, paths: 1}}
+		weights[call.Index()] = []pathEdge{{to: f.Entry, paths: 1}}
 		end := *f.End
 		end.Successors = visible.Successors
 		end.final, end.thrown = visible.final, visible.thrown
@@ -102,8 +102,8 @@ func projectFinalizers[E any](g *Graph[E], queue *distanceQueue) (*Graph[E], map
 	return &view, weights
 }
 
-type pathEdge[E any] struct {
-	to      *Block[E]
+type pathEdge struct {
+	to      *Block
 	length  int32
 	paths   uint8
 	barrier bool
@@ -113,8 +113,8 @@ type pathEdge[E any] struct {
 }
 
 // Only reaching the end without an override resumes the pending completion.
-func resumePaths[E any](exits []pathEdge[E], end, caller, returned, thrown *Block[E]) []pathEdge[E] {
-	var edges []pathEdge[E]
+func resumePaths(exits []pathEdge, end, caller, returned, thrown *Block) []pathEdge {
+	var edges []pathEdge
 	for _, exit := range exits {
 		if i := slices.Index(exit.retryAfter, end.Index()); i >= 0 {
 			// An exit through the end of the body depends on the caller.
@@ -163,9 +163,9 @@ type summaryVisit struct {
 // counts the shortest route, multiplicity distinguishes zero, one or many
 // non-throwing paths, and a switch barrier limits cycle marking. A yield,
 // for example, can be resumed but contributes zero final paths.
-func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], returned, thrown *Block[E], visits []summaryVisit, queue *distanceQueue, blocks []*Block[E]) []pathEdge[E] {
+func summarizeFinally(f Finalizer, calls map[int][]pathEdge, returned, thrown *Block, visits []summaryVisit, queue *distanceQueue, blocks []*Block) []pathEdge {
 	// A nested cleanup already has edges to all its exits.
-	successors := func(block *Block[E], visit func(pathEdge[E])) {
+	successors := func(block *Block, visit func(pathEdge)) {
 		if edges, ok := calls[block.Index()]; ok {
 			for _, next := range edges {
 				visit(next)
@@ -173,9 +173,9 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 			return
 		}
 		if block.thrown {
-			visit(pathEdge[E]{to: thrown})
+			visit(pathEdge{to: thrown})
 		} else if block.final {
-			visit(pathEdge[E]{to: returned, paths: 1})
+			visit(pathEdge{to: returned, paths: 1})
 		}
 		paths := uint8(1)
 		if block.final || block.thrown {
@@ -184,7 +184,7 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 		for i, next := range block.Successors {
 			if next.Reachable {
 				barrier := i < len(block.cycleBarrier) && block.cycleBarrier[i]
-				visit(pathEdge[E]{to: next, length: 1, paths: paths, barrier: barrier})
+				visit(pathEdge{to: next, length: 1, paths: paths, barrier: barrier})
 			}
 		}
 	}
@@ -207,7 +207,7 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 				targets = append(targets, index)
 				return
 			}
-			successors(block, func(next pathEdge[E]) { collect(next.to.Index()) })
+			successors(block, func(next pathEdge) { collect(next.to.Index()) })
 		}
 		for _, start := range starts {
 			collect(start)
@@ -222,9 +222,9 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 		index, barrier int
 	}
 	retries := make(map[route][][]int)
-	var exits []pathEdge[E]
-	var walk func(pathEdge[E])
-	walk = func(edge pathEdge[E]) {
+	var exits []pathEdge
+	var walk func(pathEdge)
+	walk = func(edge pathEdge) {
 		block := edge.to
 		state := &visits[block.Index()]
 		if state.active {
@@ -265,7 +265,7 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 			return
 		}
 		state.active = true
-		successors(block, func(next pathEdge[E]) {
+		successors(block, func(next pathEdge) {
 			next.paths = min(2, edge.paths*next.paths)
 			next.barrier = edge.barrier || next.barrier
 			if len(edge.retryAfter) != 0 {
@@ -278,7 +278,7 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 		})
 		state.active = false
 	}
-	walk(pathEdge[E]{to: f.Entry, paths: 1})
+	walk(pathEdge{to: f.Entry, paths: 1})
 
 	// Each block is internal to just one body. Exits can also belong
 	// to an enclosing body, so release those slots before the next walk.
@@ -287,7 +287,7 @@ func summarizeFinally[E any](f Finalizer[E], calls map[int][]pathEdge[E], return
 		label := queue.next()
 		block := blocks[label.block]
 		if block != f.End && f.Contains(block) {
-			successors(block, func(next pathEdge[E]) {
+			successors(block, func(next pathEdge) {
 				queue.offer(next.to.Index(), label.distance+next.length)
 			})
 		}

@@ -34,10 +34,12 @@ func ComputeECMALineStarts(text string) core.ECMALineStarts
 //go:linkname ComputeECMALineStartsSeq github.com/microsoft/TypeScript/tsc/internal/core.ComputeECMALineStartsSeq
 func ComputeECMALineStartsSeq(text string) iter.Seq[core.TextPos]
 type ECMALineStarts = core.ECMALineStarts
-var EmptyCompilerOptions = core.EmptyCompilerOptions
+//go:linkname EmptyCompilerOptions github.com/microsoft/TypeScript/tsc/internal/core.EmptyCompilerOptions
+var EmptyCompilerOptions *core.CompilerOptions
 //go:linkname EnsureScriptKindFromFileName github.com/microsoft/TypeScript/tsc/internal/core.EnsureScriptKindFromFileName
 func EnsureScriptKindFromFileName(fileName tspath.RootedFilePath) core.ScriptKind
-var ExclusivelyPrefixedNodeCoreModules = core.ExclusivelyPrefixedNodeCoreModules
+//go:linkname ExclusivelyPrefixedNodeCoreModules github.com/microsoft/TypeScript/tsc/internal/core.ExclusivelyPrefixedNodeCoreModules
+var ExclusivelyPrefixedNodeCoreModules map[string]bool
 //go:linkname GetCheckerLifetime github.com/microsoft/TypeScript/tsc/internal/core.GetCheckerLifetime
 func GetCheckerLifetime(ctx context.Context) core.CheckerLifetime
 //go:linkname GetDefaultExtensionForScriptKind github.com/microsoft/TypeScript/tsc/internal/core.GetDefaultExtensionForScriptKind
@@ -86,7 +88,8 @@ const ModuleKindNodeNext = core.ModuleKindNodeNext
 const ModuleKindNone = core.ModuleKindNone
 const ModuleKindPreserve = core.ModuleKindPreserve
 const ModuleKindSystem = core.ModuleKindSystem
-var ModuleKindToModuleResolutionKind = core.ModuleKindToModuleResolutionKind
+//go:linkname ModuleKindToModuleResolutionKind github.com/microsoft/TypeScript/tsc/internal/core.ModuleKindToModuleResolutionKind
+var ModuleKindToModuleResolutionKind map[core.ModuleKind]core.ModuleResolutionKind
 const ModuleKindUMD = core.ModuleKindUMD
 type ModuleResolutionKind = core.ModuleResolutionKind
 const ModuleResolutionKindBundler = core.ModuleResolutionKindBundler
@@ -107,7 +110,8 @@ func NewTextRange(pos int, end int) core.TextRange
 func NewThrottleGroup(ctx context.Context, semaphore chan struct{}) *core.ThrottleGroup
 //go:linkname NewWorkGroup github.com/microsoft/TypeScript/tsc/internal/core.NewWorkGroup
 func NewWorkGroup(concurrency int) core.WorkGroup
-var NodeCoreModules = core.NodeCoreModules
+//go:linkname NodeCoreModules github.com/microsoft/TypeScript/tsc/internal/core.NodeCoreModules
+var NodeCoreModules func() map[string]bool
 //go:linkname NonRelativeModuleNameForTypingCache github.com/microsoft/TypeScript/tsc/internal/core.NonRelativeModuleNameForTypingCache
 func NonRelativeModuleNameForTypingCache(moduleName string) string
 type PagedLinkStore[V any] = core.PagedLinkStore[V]
@@ -171,7 +175,8 @@ type UTF16Offset = core.UTF16Offset
 //go:linkname UndefinedTextRange github.com/microsoft/TypeScript/tsc/internal/core.UndefinedTextRange
 func UndefinedTextRange() core.TextRange
 type UnlimitedSemaphore = core.UnlimitedSemaphore
-var UnprefixedNodeCoreModules = core.UnprefixedNodeCoreModules
+//go:linkname UnprefixedNodeCoreModules github.com/microsoft/TypeScript/tsc/internal/core.UnprefixedNodeCoreModules
+var UnprefixedNodeCoreModules map[string]bool
 //go:linkname Version github.com/microsoft/TypeScript/tsc/internal/core.Version
 func Version() string
 //go:linkname VersionMajorMinor github.com/microsoft/TypeScript/tsc/internal/core.VersionMajorMinor

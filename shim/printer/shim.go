@@ -8,9 +8,11 @@ import "github.com/microsoft/TypeScript/tsc/internal/core"
 import "github.com/microsoft/TypeScript/tsc/internal/printer"
 import _ "unsafe"
 
-var AdvancedAsyncSuperHelper = printer.AdvancedAsyncSuperHelper
+//go:linkname AdvancedAsyncSuperHelper github.com/microsoft/TypeScript/tsc/internal/printer.AdvancedAsyncSuperHelper
+var AdvancedAsyncSuperHelper *printer.EmitHelper
 type AssignedNameOptions = printer.AssignedNameOptions
-var AsyncSuperHelper = printer.AsyncSuperHelper
+//go:linkname AsyncSuperHelper github.com/microsoft/TypeScript/tsc/internal/printer.AsyncSuperHelper
+var AsyncSuperHelper *printer.EmitHelper
 type AutoGenerateId = printer.AutoGenerateId
 type AutoGenerateInfo = printer.AutoGenerateInfo
 type AutoGenerateOptions = printer.AutoGenerateOptions

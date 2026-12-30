@@ -173,7 +173,7 @@ func report(ctx *rule.RuleContext, returns []*ast.Node, opts options, checks Ret
 		if !entry.hasReturnValue || allowsImplicitReturn(entry.root) {
 			continue
 		}
-		if !cfg.Build(entry.root, cfg.Hooks[struct{}]{}).EndReachable {
+		if !cfg.Build(entry.root, cfg.Hooks{}).EndReachable {
 			continue
 		}
 		diagnostics = append(diagnostics, diagnostic{

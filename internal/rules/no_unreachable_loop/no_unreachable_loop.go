@@ -165,8 +165,8 @@ func singleIterationLoops(root *ast.Node, opts ruleOptions) []*ast.Node {
 
 	var candidates []*ast.Node
 	repeats := make(map[*ast.Node]bool)
-	cfg.Build(root, cfg.Hooks[struct{}]{
-		Statement: func(b *cfg.Builder[struct{}], node *ast.Node) {
+	cfg.Build(root, cfg.Hooks{
+		Statement: func(b *cfg.Builder, node *ast.Node) {
 			if !b.Current().Reachable {
 				return
 			}
@@ -176,7 +176,7 @@ func singleIterationLoops(root *ast.Node, opts ruleOptions) []*ast.Node {
 			}
 			candidates = append(candidates, node)
 		},
-		Loop: func(b *cfg.Builder[struct{}], loop *ast.Node) {
+		Loop: func(b *cfg.Builder, loop *ast.Node) {
 			// Ignored loops are not candidates, so retaining their repeat edge
 			// is harmless and avoids another option lookup on this hot hook.
 			if !b.Current().Reachable {
@@ -191,14 +191,14 @@ func singleIterationLoops(root *ast.Node, opts ruleOptions) []*ast.Node {
 func singleIterationLoopsDefault(root *ast.Node) []*ast.Node {
 	var candidates []*ast.Node
 	repeats := make(map[*ast.Node]bool)
-	cfg.Build(root, cfg.Hooks[struct{}]{
-		Statement: func(b *cfg.Builder[struct{}], node *ast.Node) {
+	cfg.Build(root, cfg.Hooks{
+		Statement: func(b *cfg.Builder, node *ast.Node) {
 			if !b.Current().Reachable || !isLoop(node) {
 				return
 			}
 			candidates = append(candidates, node)
 		},
-		Loop: func(b *cfg.Builder[struct{}], loop *ast.Node) {
+		Loop: func(b *cfg.Builder, loop *ast.Node) {
 			if !b.Current().Reachable {
 				return
 			}

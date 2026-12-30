@@ -237,7 +237,7 @@ func checkCallback(ctx rule.RuleContext, fn *ast.Node, opts Options) {
 		}
 		return false
 	})
-	if method != "forEach" && cfg.Build(fn, cfg.Hooks[struct{}]{}).EndReachable {
+	if method != "forEach" && cfg.Build(fn, cfg.Hooks{}).EndReachable {
 		id := "expectedInside"
 		if hasReturn {
 			id = "expectedAtEnd"

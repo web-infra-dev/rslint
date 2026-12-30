@@ -809,7 +809,7 @@ func TestNodeBuiltinsIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 
 		compiled := getCompiledBuiltinSpecs(v8, false, []any{"fs.rm"})
 		callbacks := 0
-		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[builtinSpecValue]) {
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[*builtinSpecValue]) {
 			callbacks++
 		})
 		if callbacks != 0 {
@@ -840,7 +840,7 @@ func TestNodeBuiltinsIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 
 		compiled := getCompiledBuiltinSpecs(v012, false, []any{"Buffer.alloc"})
 		callbacks := 0
-		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[builtinSpecValue]) {
+		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[*builtinSpecValue]) {
 			callbacks++
 		}).TrackGlobals(compiled.globals)
 		if callbacks != 0 {
@@ -871,7 +871,7 @@ func TestNodeBuiltinsIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 
 		compiled := getCompiledBuiltinSpecs(v8, false, []any{"module.Module.createRequire"})
 		callbacks := 0
-		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[builtinSpecValue]) {
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[*builtinSpecValue]) {
 			callbacks++
 		})
 		if callbacks != 0 {

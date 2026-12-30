@@ -28,7 +28,8 @@ func TestVariableLivenessPaths(t *testing.T) {
 				sf := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/graph.ts", PathKey: "/graph.ts"}, source, core.ScriptKindTS)
 				// Use the builder to create blocks with their proper graph indices,
 				// then replace the edges and events for this dataflow-only test.
-				graph := Build(sf.AsNode(), Hooks[variableEvent]{})
+				graph := Build(sf.AsNode(), Hooks{})
+				var events BlockEvents[variableEvent]
 				byVariable := make([][]*bool, variables)
 				want := map[*bool]bool{new(bool): false} // no reachable site
 				for _, blk := range graph.Blocks {
@@ -54,17 +55,17 @@ func TestVariableLivenessPaths(t *testing.T) {
 							want[e.write] = true
 							*e.write = true
 						}
-						blk.Events = append(blk.Events, e)
+						events.Emit(blk, e)
 					}
 				}
 				for _, blk := range graph.Blocks {
-					for index, e := range blk.Events {
-						if e.write != nil && assignmentReachesRead(blk, index+1, e.variable) {
+					for index, e := range events.At(blk) {
+						if e.write != nil && assignmentReachesRead(&events, blk, index+1, e.variable) {
 							want[e.write] = false
 						}
 					}
 				}
-				solveWriteLiveness(graph, variables, nil)
+				solveWriteLiveness(graph, &events, variables, nil)
 				for node, wantDead := range want {
 					if *node != wantDead {
 						t.Fatalf("trial %d: dead=%v, want=%v", trial, *node, wantDead)
@@ -75,11 +76,11 @@ func TestVariableLivenessPaths(t *testing.T) {
 	}
 }
 
-func assignmentReachesRead(start *variableBlock, nextEvent int, variable int) bool {
-	visited := make(map[*variableBlock]bool)
-	var search func(*variableBlock, int) bool
-	search = func(blk *variableBlock, index int) bool {
-		for _, e := range blk.Events[index:] {
+func assignmentReachesRead(events *BlockEvents[variableEvent], start *Block, nextEvent int, variable int) bool {
+	visited := make(map[*Block]bool)
+	var search func(*Block, int) bool
+	search = func(blk *Block, index int) bool {
+		for _, e := range events.At(blk)[index:] {
 			if e.variable == variable {
 				return e.write == nil
 			}
@@ -372,7 +373,7 @@ func variableQueryFixture(t *testing.T, source string) (*ast.Node, map[*ast.Node
 		}
 	}
 	writes := make(map[*ast.Node]int)
-	Build(root, Hooks[struct{}]{Write: func(_ *Builder[struct{}], n *ast.Node) {
+	Build(root, Hooks{Write: func(_ *Builder, n *ast.Node) {
 		if _, seen := writes[n]; seen || n.Kind != ast.KindIdentifier || n.Text() != "v" {
 			return
 		}
@@ -712,9 +713,10 @@ func TestDeadWritesTryStraightLineBlockCount(t *testing.T) {
 	if fnRoot == nil {
 		t.Fatal("missing function root")
 	}
-	graph := Build(fnRoot, Hooks[variableEvent]{
-		Write: func(b *Builder[variableEvent], _ *ast.Node) {
-			b.Emit(variableEvent{variable: 0})
+	var events BlockEvents[variableEvent]
+	graph := Build(fnRoot, Hooks{
+		Write: func(b *Builder, _ *ast.Node) {
+			events.Emit(b.Current(), variableEvent{variable: 0})
 		},
 	})
 	if len(graph.Blocks) > 10 {
@@ -959,8 +961,8 @@ func TestDeadWritesSafeReadAndStaticInitializers(t *testing.T) {
 			t.Fatal("missing fixture nodes")
 		}
 		visits := 0
-		b := newBuilder(Hooks[variableEvent]{
-			Write: func(_ *Builder[variableEvent], n *ast.Node) {
+		b := newBuilder(Hooks{
+			Write: func(_ *Builder, n *ast.Node) {
 				if n == innerWrite {
 					visits++
 				}
@@ -1504,7 +1506,7 @@ func TestBuilderReusesWithoutScopeEvaluator(t *testing.T) {
 	binder.BindSourceFile(sf)
 	fn := sf.Statements.Nodes[0]
 
-	b := newBuilder(Hooks[struct{}]{}, nil)
+	b := newBuilder(Hooks{}, nil)
 	b.safeRead = func(*ast.Node) bool { return true }
 	b.build(fn)
 	if b.withoutScope == nil {

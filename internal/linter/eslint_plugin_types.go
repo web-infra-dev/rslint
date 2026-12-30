@@ -2,10 +2,10 @@ package linter
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"sync"
@@ -504,7 +504,7 @@ func bindPluginTypeServices(ctx context.Context, plan *LintPlan, inputs []Eslint
 			if !syntaxOnly {
 				scopeLibs = scopeanalysis.ResolveScopeLibs(options)
 			}
-			id := rand.Text()
+			id := fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64())
 			entry := &pluginTypeSession{
 				syntaxOnly: syntaxOnly,
 				session:    session,

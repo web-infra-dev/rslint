@@ -8,10 +8,10 @@ import "container/heap"
 //
 // All per-block state is indexed by Block.Index, so ordinary queries do not
 // allocate or hash block pointers.
-type PathAnalysis[E any] struct {
-	graph        *Graph[E]
+type PathAnalysis struct {
+	graph        *Graph
 	blocks       []pathBlockState
-	cyclePaths   *cyclePaths[E]
+	cyclePaths   *cyclePaths
 	shortestExit int
 	finalPaths   uint8
 	hasFinal     bool
@@ -36,9 +36,9 @@ const (
 )
 
 // AnalyzePaths computes reachability-derived path information for graph.
-func AnalyzePaths[E any](graph *Graph[E]) *PathAnalysis[E] {
+func AnalyzePaths(graph *Graph) *PathAnalysis {
 	if graph == nil || len(graph.Blocks) == 0 {
-		return &PathAnalysis[E]{}
+		return &PathAnalysis{}
 	}
 
 	var queue *distanceQueue
@@ -48,7 +48,7 @@ func AnalyzePaths[E any](graph *Graph[E]) *PathAnalysis[E] {
 	}
 	graph, edges := projectFinalizers(graph, queue)
 	blockCount := len(graph.Blocks)
-	analysis := &PathAnalysis[E]{
+	analysis := &PathAnalysis{
 		graph:  graph,
 		blocks: make([]pathBlockState, blockCount),
 	}
@@ -86,7 +86,7 @@ func AnalyzePaths[E any](graph *Graph[E]) *PathAnalysis[E] {
 }
 
 // IsCyclic reports whether block belongs to a reachable graph cycle.
-func (a *PathAnalysis[E]) IsCyclic(block *Block[E]) bool {
+func (a *PathAnalysis) IsCyclic(block *Block) bool {
 	if a == nil || block == nil || block.Index() >= len(a.blocks) {
 		return false
 	}
@@ -101,7 +101,7 @@ func (a *PathAnalysis[E]) IsCyclic(block *Block[E]) bool {
 // entry to a final block passes through block. It is true when the graph has no
 // non-throwing final path, matching the vacuous path-count comparison used by
 // ESLint consumers.
-func (a *PathAnalysis[E]) IsOnEveryFinalPath(block *Block[E]) bool {
+func (a *PathAnalysis) IsOnEveryFinalPath(block *Block) bool {
 	return a != nil && block != nil && block.Index() < len(a.blocks) && a.blocks[block.Index()].flags&pathOnEveryFinal != 0
 }
 
@@ -109,14 +109,14 @@ func (a *PathAnalysis[E]) IsOnEveryFinalPath(block *Block[E]) bool {
 // uncaught thrown segment. ESLint includes thrown segments in codePath's
 // finalSegments even though path counting deliberately assigns them zero
 // paths.
-func (a *PathAnalysis[E]) IsExit(block *Block[E]) bool {
+func (a *PathAnalysis) IsExit(block *Block) bool {
 	return a != nil && block != nil && block.Index() < len(a.blocks) && a.blocks[block.Index()].flags&pathExit != 0
 }
 
 // ShortestPathFromStart returns the number of blocks on the shortest path from
 // the graph entry to block. The second result is false for an unreachable or
 // unknown block.
-func (a *PathAnalysis[E]) ShortestPathFromStart(block *Block[E]) (int, bool) {
+func (a *PathAnalysis) ShortestPathFromStart(block *Block) (int, bool) {
 	if a == nil || block == nil || block.Index() >= len(a.blocks) {
 		return 0, false
 	}
@@ -126,7 +126,7 @@ func (a *PathAnalysis[E]) ShortestPathFromStart(block *Block[E]) (int, bool) {
 
 // ShortestExitPathFromStart returns the number of blocks on the shortest path
 // from the graph entry to any reachable final segment, thrown exits included.
-func (a *PathAnalysis[E]) ShortestExitPathFromStart() (int, bool) {
+func (a *PathAnalysis) ShortestExitPathFromStart() (int, bool) {
 	if a == nil || !a.hasExit {
 		return 0, false
 	}
@@ -137,11 +137,11 @@ func (a *PathAnalysis[E]) ShortestExitPathFromStart() (int, bool) {
 // final block. The count saturates at two because consumers asking about a
 // detached ESLint code-path segment only need to distinguish zero, one, and
 // multiple paths.
-func (a *PathAnalysis[E]) HasSingleFinalPath() bool {
+func (a *PathAnalysis) HasSingleFinalPath() bool {
 	return a != nil && a.finalPaths == 1
 }
 
-func (a *PathAnalysis[E]) countFinalPaths(index int, edges map[int][]pathEdge[E]) uint8 {
+func (a *PathAnalysis) countFinalPaths(index int, edges map[int][]pathEdge) uint8 {
 	state := &a.blocks[index]
 	if state.flags&pathCounting != 0 {
 		return 0
@@ -228,7 +228,7 @@ func (q *distanceQueue) offer(index int, distance int32) {
 	}
 }
 
-func (a *PathAnalysis[E]) findShortestPaths(graph *Graph[E], edges map[int][]pathEdge[E], queue *distanceQueue) {
+func (a *PathAnalysis) findShortestPaths(graph *Graph, edges map[int][]pathEdge, queue *distanceQueue) {
 	if queue == nil {
 		pending := a.cyclePaths.path[:1]
 		pending[0] = 0
@@ -279,7 +279,7 @@ func (a *PathAnalysis[E]) findShortestPaths(graph *Graph[E], edges map[int][]pat
 // and computes immediate dominators with the Cooper-Harvey-Kennedy algorithm.
 // The real blocks on the synthetic exit's dominator chain are exactly those on
 // every non-throwing final path.
-func (a *PathAnalysis[E]) findFinalPathDominators(graph *Graph[E]) {
+func (a *PathAnalysis) findFinalPathDominators(graph *Graph) {
 	blockCount := len(graph.Blocks)
 	if !a.hasFinal {
 		for index, block := range graph.Blocks {

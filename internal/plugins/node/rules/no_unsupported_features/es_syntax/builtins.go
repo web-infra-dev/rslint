@@ -15,7 +15,7 @@ func (c *syntaxChecker) checkBuiltins() {
 	if c.plan.builtinsSpec == nil || !nodeutil.MayHaveAnyDeclaredGlobal(c.ctx, c.plan.builtinsPreFilter) {
 		return
 	}
-	referencetracker.NewSpecTracker(referencetracker.New(c.ctx), func(ev referencetracker.Event[builtinSpecVal]) {
+	referencetracker.NewSpecTracker(referencetracker.New(c.ctx), func(ev referencetracker.Event[*builtinSpecVal]) {
 		switch ev.Kind {
 		case referencetracker.EventRead:
 			for _, idx := range ev.Value.readFeatures {

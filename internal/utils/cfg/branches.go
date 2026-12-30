@@ -21,7 +21,7 @@ type BranchAnalysis struct {
 	IfConsequent func(node *ast.Node, entered, fallsThrough bool)
 }
 
-func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
+func (b *Builder) possibleExpressionThrow(node *ast.Node) {
 	if !b.cur.Reachable || b.typeDepth > 0 || len(b.tryStack) == 0 {
 		return
 	}
@@ -40,7 +40,7 @@ func (b *Builder[E]) possibleExpressionThrow(node *ast.Node) {
 
 // AnalyzeIfBranches visits the if branches in one control-flow root.
 func AnalyzeIfBranches(root *ast.Node, analysis BranchAnalysis) {
-	b := newBuilder(Hooks[struct{}]{}, &analysis)
+	b := newBuilder(Hooks{}, &analysis)
 	b.visitRoot(root)
 }
 
@@ -48,12 +48,12 @@ func AnalyzeIfBranches(root *ast.Node, analysis BranchAnalysis) {
 // normally if entered. A jump to an enclosing statement leaves this region.
 func StatementFallsThrough(statement *ast.Node, analysis BranchAnalysis) bool {
 	analysis.IfConsequent = nil
-	b := newBuilder(Hooks[struct{}]{}, &analysis)
+	b := newBuilder(Hooks{}, &analysis)
 	b.statement(statement)
 	return b.cur.Reachable
 }
 
-func (b *Builder[E]) truthiness(node *ast.Node) (bool, bool) {
+func (b *Builder) truthiness(node *ast.Node) (bool, bool) {
 	if b.dataflow != nil {
 		return literalTruthiness(ast.SkipOuterExpressions(node, ast.OEKAll))
 	}
@@ -63,7 +63,7 @@ func (b *Builder[E]) truthiness(node *ast.Node) (bool, bool) {
 	return false, false
 }
 
-func (b *Builder[E]) logicalRightOperand(operator ast.Kind, left *ast.Node) (bool, bool) {
+func (b *Builder) logicalRightOperand(operator ast.Kind, left *ast.Node) (bool, bool) {
 	if operator == ast.KindQuestionQuestionToken {
 		if b.dataflow != nil {
 			left = ast.SkipOuterExpressions(left, ast.OEKAll)
@@ -81,7 +81,7 @@ func (b *Builder[E]) logicalRightOperand(operator ast.Kind, left *ast.Node) (boo
 // reachJump lets each finally between a jump and its destination run before
 // that destination becomes reachable. The callers' jump stack still owns
 // label resolution. A finally that exits abruptly replaces the pending jump.
-func (b *Builder[E]) reachJump(destination *Block[E], tryDepth int) {
+func (b *Builder) reachJump(destination *Block, tryDepth int) {
 	for i := len(b.tryStack) - 1; i >= tryDepth; i-- {
 		frame := b.tryStack[i]
 		if frame.hasFinally {
@@ -89,7 +89,7 @@ func (b *Builder[E]) reachJump(destination *Block[E], tryDepth int) {
 			if b.dataflow != nil {
 				site = b.newBlock()
 			}
-			frame.pendingJumps = append(frame.pendingJumps, pendingJump[E]{site, destination, tryDepth})
+			frame.pendingJumps = append(frame.pendingJumps, pendingJump{site, destination, tryDepth})
 			b.link(b.cur, site)
 			return
 		}

@@ -71,7 +71,7 @@ func eslintEndReachable(funcNode *ast.Node, body *ast.Node) bool {
 	case ast.KindReturnStatement, ast.KindThrowStatement:
 		return false
 	}
-	return cfg.Build(funcNode, cfg.Hooks[struct{}]{}).EndReachable
+	return cfg.Build(funcNode, cfg.Hooks{}).EndReachable
 }
 
 // reportGetterReturn mirrors ESLint's code-path checks for one getter. A bare

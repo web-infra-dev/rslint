@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -279,7 +279,7 @@ func (f *File) update(ctx context.Context, change func(entries) bool) error {
 }
 
 func writeBaselineAtomically(ctx context.Context, path string, data entries, preserveMode bool, mode fs.FileMode) error {
-	tempName := filepath.Join(filepath.Dir(path), ".rslint-suppressions-"+rand.Text()+".tmp")
+	tempName := filepath.Join(filepath.Dir(path), fmt.Sprintf(".rslint-suppressions-%016x%016x.tmp", rand.Uint64(), rand.Uint64()))
 	perm := fs.FileMode(0o666)
 	if preserveMode {
 		perm = 0o600

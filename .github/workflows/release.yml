@@ -143,7 +143,7 @@ jobs:
           cache-name: release-wasm
 
       - name: Build rslint WASM
-        run: GOOS=js GOARCH=wasm go build -o packages/rslint-wasm/rslint.wasm -ldflags="-s -w" ./cmd/rslint
+        run: GOOS=js GOARCH=wasm go build -trimpath -gcflags=all=-dwarf=false -o packages/rslint-wasm/rslint.wasm -ldflags="-s -w" ./cmd/rslint
 
       - name: Upload rslint WASM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -206,15 +206,15 @@ jobs:
         env:
           CGO_ENABLED: '0'
         run: |
-          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -v -gcflags=all=-dwarf=false -ldflags="-s -w" -o ${{ matrix.node_os }}-${{ matrix.node_arch }}-rslint ./cmd/rslint
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -v -trimpath -gcflags=all=-dwarf=false -ldflags="-s -w" -o ${{ matrix.node_os }}-${{ matrix.node_arch }}-rslint ./cmd/rslint
 
       # Generate platform-independent build metadata once on the host.
-      # Match CGO_ENABLED and -gcflags with Go Build rslint so the Go build cache is reused.
+      # Match CGO_ENABLED, -trimpath, and -gcflags with Go Build rslint so the Go build cache is reused.
       - name: Dump rule schemas
         if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}
         env:
           CGO_ENABLED: '0'
-        run: go run -gcflags=all=-dwarf=false ./tools/dump_rule_schemas > rule-schemas.json
+        run: go run -trimpath -gcflags=all=-dwarf=false ./tools/dump_rule_schemas > rule-schemas.json
 
       - name: Upload rule schemas
         if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}

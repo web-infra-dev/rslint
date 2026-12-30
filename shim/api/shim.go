@@ -55,8 +55,10 @@ type EmitOutputResponse = api.EmitOutputResponse
 type EmitParams = api.EmitParams
 type EmitResponse = api.EmitResponse
 type EnsurePrograms = api.EnsurePrograms
-var ErrClientError = api.ErrClientError
-var ErrInvalidRequest = api.ErrInvalidRequest
+//go:linkname ErrClientError github.com/microsoft/TypeScript/tsc/internal/api.ErrClientError
+var ErrClientError error
+//go:linkname ErrInvalidRequest github.com/microsoft/TypeScript/tsc/internal/api.ErrInvalidRequest
+var ErrInvalidRequest error
 type FileNotifications = api.FileNotifications
 type FormatNodeForInsertionParams = api.FormatNodeForInsertionParams
 type GetBaseTypeOfLiteralTypeParams = api.GetBaseTypeOfLiteralTypeParams

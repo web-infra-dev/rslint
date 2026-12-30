@@ -521,35 +521,36 @@ func (a *analyzer) resolveFunctionConsumption(
 		a.values = rulectx.ForPrimitiveConstants(a.ctx)
 	}
 	safety := scopeanalysis.NewIdentifierSafety(&a.ctx, function.function)
-	graph := cfg.BuildDataflow(function.function, cfg.Hooks[flowEvent]{
-		Expression: func(builder *cfg.Builder[flowEvent], node *ast.Node) {
+	var events cfg.BlockEvents[flowEvent]
+	graph := cfg.BuildDataflow(function.function, cfg.Hooks{
+		Expression: func(builder *cfg.Builder, node *ast.Node) {
 			if builder.Current().Reachable {
 				for _, group := range groupsByRoot[node] {
 					group.reachable = true
 				}
 			}
 		},
-		Read: func(builder *cfg.Builder[flowEvent], node *ast.Node) {
+		Read: func(builder *cfg.Builder, node *ast.Node) {
 			safe, aggregate := a.isSafeIdentifierUse(node, function.function)
 			if !safe {
 				return
 			}
 			if symbol := a.symbolOf(node); symbol != nil {
-				builder.Emit(flowEvent{
+				events.Emit(builder.Current(), flowEvent{
 					kind:      flowConsume,
 					symbol:    symbol,
 					aggregate: aggregate,
 				})
 			}
 		},
-		Write: func(builder *cfg.Builder[flowEvent], node *ast.Node) {
+		Write: func(builder *cfg.Builder, node *ast.Node) {
 			symbol := a.symbolOf(node)
 			if symbol == nil {
 				return
 			}
 			if boundGroups := groupsByTarget[node]; len(boundGroups) > 0 {
 				for index, group := range boundGroups {
-					builder.Emit(flowEvent{
+					events.Emit(builder.Current(), flowEvent{
 						kind:      flowBind,
 						symbol:    symbol,
 						candidate: group,
@@ -567,12 +568,12 @@ func (a *analyzer) resolveFunctionConsumption(
 				// already holds, so an earlier candidate can survive it.
 				return
 			}
-			builder.Emit(flowEvent{kind: flowOverwrite, symbol: symbol})
+			events.Emit(builder.Current(), flowEvent{kind: flowOverwrite, symbol: symbol})
 		},
-		Statement: func(builder *cfg.Builder[flowEvent], node *ast.Node) {
+		Statement: func(builder *cfg.Builder, node *ast.Node) {
 			if node.Kind == ast.KindThrowStatement &&
 				testFramework.AbruptCompletionPropagatesFailure(node, function.function) {
-				builder.Emit(flowEvent{kind: flowFailureExit})
+				events.Emit(builder.Current(), flowEvent{kind: flowFailureExit})
 			}
 		},
 	}, cfg.DataflowOptions{
@@ -583,7 +584,7 @@ func (a *analyzer) resolveFunctionConsumption(
 		Values:         a.values,
 	})
 
-	a.runDataflow(graph)
+	a.runDataflow(graph, &events)
 	for _, group := range groups {
 		if !group.reachable {
 			group.safe = true
@@ -1117,16 +1118,16 @@ func LeftMostCallExpression(node *ast.Node) *ast.Node {
 	return leftMost
 }
 
-func (a *analyzer) runDataflow(graph cfg.DataflowGraph[flowEvent]) {
+func (a *analyzer) runDataflow(graph cfg.DataflowGraph, events *cfg.BlockEvents[flowEvent]) {
 	// Tag a live chain with the innermost invocation in which it was
 	// generated. Call sites precede the blocks of the body, so a tag
 	// inside a body at its end means that some path bound the chain
 	// during this invocation. Loop-carried bindings enter as inputs.
-	type origins map[*chainGroup]*cfg.Block[flowEvent]
+	type origins map[*chainGroup]*cfg.Block
 	type state map[*ast.Symbol]origins
 	in := make([]state, len(graph.Blocks))
 	queued := make([]bool, len(graph.Blocks))
-	queue := []*cfg.Block[flowEvent]{graph.Blocks[0]}
+	queue := []*cfg.Block{graph.Blocks[0]}
 	in[0] = state{}
 	queued[0] = true
 
@@ -1151,13 +1152,13 @@ func (a *analyzer) runDataflow(graph cfg.DataflowGraph[flowEvent]) {
 		return result
 	}
 
-	enqueue := func(block *cfg.Block[flowEvent]) {
+	enqueue := func(block *cfg.Block) {
 		if !queued[block.Index()] {
 			queue = append(queue, block)
 			queued[block.Index()] = true
 		}
 	}
-	send := func(to *cfg.Block[flowEvent], current state) {
+	send := func(to *cfg.Block, current state) {
 		input := in[to.Index()]
 		if input == nil {
 			in[to.Index()] = clone(current)
@@ -1170,12 +1171,12 @@ func (a *analyzer) runDataflow(graph cfg.DataflowGraph[flowEvent]) {
 	// can therefore process the union of its inputs. At its exit, each
 	// caller gets its own surviving chains plus those bound in the body.
 	type cleanup struct {
-		cfg.Finalizer[flowEvent]
+		cfg.Finalizer
 		out state
 	}
-	var cleanups map[*cfg.Block[flowEvent]]*cleanup
+	var cleanups map[*cfg.Block]*cleanup
 	if len(graph.Finalizers) != 0 {
-		cleanups = make(map[*cfg.Block[flowEvent]]*cleanup, 3*len(graph.Finalizers))
+		cleanups = make(map[*cfg.Block]*cleanup, 3*len(graph.Finalizers))
 		for _, f := range graph.Finalizers {
 			c := &cleanup{Finalizer: f}
 			cleanups[f.End] = c
@@ -1193,7 +1194,7 @@ func (a *analyzer) runDataflow(graph cfg.DataflowGraph[flowEvent]) {
 			continue
 		}
 		current := clone(in[block.Index()])
-		for _, event := range block.Events {
+		for _, event := range events.At(block) {
 			switch event.kind {
 			case flowFailureExit:
 				current = state{}

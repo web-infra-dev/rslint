@@ -3,7 +3,7 @@ package cfg
 // Entering a closed component never reaches a normal exit, but can
 // mark blocks skipped when a previous search closed at a different
 // header. Without switch barriers only the first header is missing.
-func (p *cyclePaths[E]) reenter(index, root int) {
+func (p *cyclePaths) reenter(index, root int) {
 	if index == root || p.state[index].flags&cycleQueried != 0 {
 		return
 	}
@@ -33,7 +33,7 @@ func (p *cyclePaths[E]) reenter(index, root int) {
 
 // Share suffixes across entries. cycleQueried marks a proven cycle
 // up to its header. cycleReached records candidates for a later read.
-func (p *cyclePaths[E]) expand(index, stop, root int, flag uint16) {
+func (p *cyclePaths) expand(index, stop, root int, flag uint16) {
 	// Two clipped members with the same sole header cannot meet a
 	// different active frame. A path between them avoiding that header
 	// closes through the entry barrier, even if it has nested detours.
@@ -106,7 +106,7 @@ func (p *cyclePaths[E]) expand(index, stop, root int, flag uint16) {
 // Replay each entry at most once with the original ordered walk, and
 // only when a later read needs to observe its effects. The walk marks
 // every affected block together, regardless of the number of switches.
-func (p *cyclePaths[E]) marked(id int) bool {
+func (p *cyclePaths) marked(id int) bool {
 	if p.blocks[id].flags&pathCyclic != 0 {
 		return true
 	}

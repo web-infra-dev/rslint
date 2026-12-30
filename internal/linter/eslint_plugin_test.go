@@ -3,7 +3,6 @@ package linter
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -2565,7 +2564,7 @@ func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testi
 	}
 	for _, g := range groups {
 		wantKey := eslintPluginBatchKey(g.files[0])
-		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+		wantID := eslintPluginRuleContextID(wantKey)
 		if g.key != wantKey {
 			t.Fatalf("group key mismatch: got %q, want %q", g.key, wantKey)
 		}
@@ -2803,7 +2802,7 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 			}
 		}
 		wantKey := eslintPluginBatchKey(files[0])
-		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+		wantID := eslintPluginRuleContextID(wantKey)
 
 		// First dispatch inline (no WithFrameAttachments): shared lazy cell must stay uncomputed.
 		var (
@@ -2844,7 +2843,7 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 
 		// Calling WithFrameAttachments on window 0 computes the digest once and
 		// shares it with window 1 (even if batchKey on a copy differs, proving
-		// window 1 reads the cached value instead of recomputing SHA-256).
+		// window 1 reads the cached value instead of recomputing the digest).
 		wire0, frames0 := reqs[0].WithFrameAttachments()
 		if wire0.RuleContextID != wantID || len(frames0) == 0 {
 			t.Fatalf("window 0 WithFrameAttachments = (%q, %d frames), want %q", wire0.RuleContextID, len(frames0), wantID)

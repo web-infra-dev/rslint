@@ -10,8 +10,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
-var fsModuleSpec = func() *nodeutil.ModuleTraceSpec[string] {
-	properties := make(map[string]*referencetracker.TraceSpec[string], 30)
+var fsModuleSpec = func() *nodeutil.ModuleTraceSpec[*rule.RuleMessage] {
+	properties := make(map[string]*referencetracker.TraceSpec[*rule.RuleMessage], 30)
 	for _, name := range []string{
 		"access", "copyFile", "open", "rename", "truncate", "rmdir", "mkdir",
 		"readdir", "readlink", "symlink", "lstat", "stat", "link", "unlink",
@@ -19,12 +19,16 @@ var fsModuleSpec = func() *nodeutil.ModuleTraceSpec[string] {
 		"writeFile", "appendFile", "readFile", "cp", "glob", "lutimes", "opendir",
 		"rm", "statfs",
 	} {
-		properties[name] = &referencetracker.TraceSpec[string]{
+		msg := &rule.RuleMessage{
+			Id:          "preferPromises",
+			Description: "Use 'fs.promises." + name + "()' instead.",
+		}
+		properties[name] = &referencetracker.TraceSpec[*rule.RuleMessage]{
 			Events: referencetracker.EventCall,
-			Value:  name,
+			Value:  msg,
 		}
 	}
-	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[*rule.RuleMessage]{
 		"fs": {Properties: properties},
 	})
 }()
@@ -36,11 +40,11 @@ var PreferPromisesFSRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			type diagnostic struct {
-				node *ast.Node
-				name string
+				node    *ast.Node
+				message *rule.RuleMessage
 			}
 			var diagnostics []diagnostic
-			nodeutil.TrackModuleSpecs(ctx, nil, fsModuleSpec, func(ev referencetracker.Event[string]) {
+			nodeutil.TrackModuleSpecs(ctx, nil, fsModuleSpec, func(ev referencetracker.Event[*rule.RuleMessage]) {
 				diagnostics = append(diagnostics, diagnostic{ev.Node, ev.Value})
 			})
 			// Module loaders and ESM imports are traced in separate passes.
@@ -48,10 +52,7 @@ var PreferPromisesFSRule = rule.Rule{
 				return cmp.Compare(a.node.Pos(), b.node.Pos())
 			})
 			for _, diagnostic := range diagnostics {
-				ctx.ReportNode(diagnostic.node, rule.RuleMessage{
-					Id:          "preferPromises",
-					Description: "Use 'fs.promises." + diagnostic.name + "()' instead.",
-				})
+				ctx.ReportNode(diagnostic.node, *diagnostic.message)
 			}
 		}}
 	},

@@ -1,23 +1,48 @@
 package rule
 
-import "sync"
+import (
+	"reflect"
+	"sync"
+)
 
 // OptionCache belongs to one prepared rule set. Providers can reuse the
 // options backing arrays after releasing a plan, even with the same environment.
 type OptionCache struct {
-	entries sync.Map // optionSlot[T] or optionSpan[T] -> *optionEntry[T]
+	byType sync.Map // reflect.Type -> *sync.Map (*any or optionSpan -> *optionEntry)
 }
 
-type optionSlot[T any] *any
-type optionSpan[T any] struct {
+type optionSpan struct {
 	first  *any
 	length int
 }
 
-type optionEntry[T any] struct {
+type optionEntry struct {
 	length int
 	once   sync.Once
-	value  T
+	value  any
+}
+
+func (c *OptionCache) entryFor(typ reflect.Type, options []any) *optionEntry {
+	bucketVal, ok := c.byType.Load(typ)
+	if !ok {
+		bucketVal, _ = c.byType.LoadOrStore(typ, new(sync.Map))
+	}
+	bucket := bucketVal.(*sync.Map) //nolint:forcetypeassert // Only *sync.Map values are stored in byType.
+	slot := &options[0]
+	stored, ok := bucket.Load(slot)
+	if !ok {
+		stored, _ = bucket.LoadOrStore(slot, &optionEntry{length: len(options)})
+	}
+	entry := stored.(*optionEntry) //nolint:forcetypeassert // Only *optionEntry values are stored in bucket.
+	if entry.length != len(options) {
+		span := optionSpan{first: slot, length: len(options)}
+		stored, ok = bucket.Load(span)
+		if !ok {
+			stored, _ = bucket.LoadOrStore(span, &optionEntry{length: len(options)})
+		}
+		entry = stored.(*optionEntry) //nolint:forcetypeassert // Only *optionEntry values are stored in bucket.
+	}
+	return entry
 }
 
 // CachedByOptions shares values derived solely from immutable rule options.
@@ -33,21 +58,8 @@ func CachedByOptions[T any](ctx RuleContext, options []any, build func() T) T {
 	if len(options) == 0 || ctx.fileCache == nil || ctx.fileCache.Options == nil {
 		return build()
 	}
-	cache := &ctx.fileCache.Options.entries
-	slot := optionSlot[T](&options[0])
-	stored, ok := cache.Load(slot)
-	if !ok {
-		stored, _ = cache.LoadOrStore(slot, &optionEntry[T]{length: len(options)})
-	}
-	entry := stored.(*optionEntry[T]) //nolint:forcetypeassert // Both private key types include T.
-	if entry.length != len(options) {
-		span := optionSpan[T]{first: &options[0], length: len(options)}
-		stored, ok = cache.Load(span)
-		if !ok {
-			stored, _ = cache.LoadOrStore(span, &optionEntry[T]{length: len(options)})
-		}
-		entry = stored.(*optionEntry[T]) //nolint:forcetypeassert // Both private key types include T.
-	}
+	entry := ctx.fileCache.Options.entryFor(reflect.TypeFor[T](), options)
 	entry.once.Do(func() { entry.value = build() })
-	return entry.value
+	value, _ := entry.value.(T)
+	return value
 }

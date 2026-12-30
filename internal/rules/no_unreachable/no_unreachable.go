@@ -276,8 +276,8 @@ func (s *reachabilityState) ensureCFG(root *ast.Node) {
 		s.cfgRoots = make(map[*ast.Node]bool)
 	}
 	s.cfgRoots[root] = true
-	cfg.Build(root, cfg.Hooks[struct{}]{
-		Statement: func(builder *cfg.Builder[struct{}], statement *ast.Node) {
+	cfg.Build(root, cfg.Hooks{
+		Statement: func(builder *cfg.Builder, statement *ast.Node) {
 			if !builder.Current().Reachable {
 				return
 			}

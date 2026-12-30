@@ -961,7 +961,7 @@ func TestNoDeprecatedAPIIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 
 		compiled := getCompiledDeprecatedSpecs(nil, []any{"fs.exists"})
 		callbacks := 0
-		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[deprecatedSpecValue]) {
+		nodeutil.TrackModuleSpecs(ctx, nil, compiled.modules, func(referencetracker.Event[*deprecatedSpecValue]) {
 			callbacks++
 		})
 		if callbacks != 0 {
@@ -992,7 +992,7 @@ func TestNoDeprecatedAPIIgnoredConvergingAliasesZeroCallbacks(t *testing.T) {
 
 		compiled := getCompiledDeprecatedSpecs([]any{"Buffer()"}, nil)
 		callbacks := 0
-		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[deprecatedSpecValue]) {
+		referencetracker.NewSpecTracker(referencetracker.New(ctx), func(referencetracker.Event[*deprecatedSpecValue]) {
 			callbacks++
 		}).TrackGlobals(compiled.globals)
 		if callbacks != 0 {

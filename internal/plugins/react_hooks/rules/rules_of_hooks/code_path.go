@@ -11,8 +11,8 @@ import (
 // reasoning remains in internal/utils/cfg.
 type hookCodePath struct {
 	root      *ast.Node
-	paths     *cfg.PathAnalysis[struct{}]
-	locations map[*ast.Node]*cfg.Block[struct{}]
+	paths     *cfg.PathAnalysis
+	locations map[*ast.Node]*cfg.Block
 }
 
 type hookPathState struct {
@@ -23,9 +23,9 @@ type hookPathState struct {
 }
 
 func buildHookCodePath(root *ast.Node) *hookCodePath {
-	locations := make(map[*ast.Node]*cfg.Block[struct{}])
-	graph := cfg.Build(root, cfg.Hooks[struct{}]{
-		Expression: func(builder *cfg.Builder[struct{}], node *ast.Node) {
+	locations := make(map[*ast.Node]*cfg.Block)
+	graph := cfg.Build(root, cfg.Hooks{
+		Expression: func(builder *cfg.Builder, node *ast.Node) {
 			if node.Kind != ast.KindCallExpression {
 				return
 			}

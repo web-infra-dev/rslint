@@ -104,7 +104,7 @@ type event struct {
 	node *ast.Node
 }
 
-type block = cfg.Block[event]
+type block = cfg.Block
 
 // uselessReturns returns the bare returns in root that nothing runs after.
 //
@@ -115,17 +115,18 @@ type block = cfg.Block[event]
 // over a control-flow graph is whether any clearing statement stands in a block
 // the return's block leads to.
 func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
-	graph := cfg.Build(root, cfg.Hooks[event]{
-		Statement: func(b *cfg.Builder[event], node *ast.Node) {
+	var events cfg.BlockEvents[event]
+	graph := cfg.Build(root, cfg.Hooks{
+		Statement: func(b *cfg.Builder, node *ast.Node) {
 			if node.Kind != ast.KindReturnStatement {
 				if clears(ctx, node) {
-					b.Emit(event{kind: eventClear, node: node})
+					events.Emit(b.Current(), event{kind: eventClear, node: node})
 				}
 				return
 			}
 			if node.AsReturnStatement().Expression != nil {
 				// The value it leaves with is what the earlier returns skip.
-				b.Emit(event{kind: eventClear, node: node})
+				events.Emit(b.Current(), event{kind: eventClear, node: node})
 				return
 			}
 			// A `return` inside a loop leaves the loop, and one inside a
@@ -133,13 +134,14 @@ func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
 			// with, so neither is ever redundant. One control never reaches
 			// says nothing about the code around it.
 			if b.Current().Reachable && !isInLoop(node) && !isInFinally(node) {
-				b.Emit(event{kind: eventReturn, node: node})
+				events.Emit(b.Current(), event{kind: eventReturn, node: node})
 			}
 		},
 	})
 
 	w := walk{
 		root:        root,
+		events:      &events,
 		leftThrough: make([]bool, len(graph.Blocks)),
 		seen:        make([]int, len(graph.Blocks)),
 	}
@@ -156,7 +158,7 @@ func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
 	// A block that holds a bare return is one control left through, which is
 	// what lets the walk step from it into the code that no longer runs.
 	for _, blk := range graph.Blocks {
-		for _, e := range blk.Events {
+		for _, e := range events.At(blk) {
 			if e.kind == eventReturn {
 				w.leftThrough[blk.Index()] = true
 				break
@@ -166,7 +168,7 @@ func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
 
 	var reports []*ast.Node
 	for _, blk := range graph.Blocks {
-		for i, e := range blk.Events {
+		for i, e := range events.At(blk) {
 			if e.kind == eventReturn && !w.runsAfter(blk, i) {
 				reports = append(reports, e.node)
 			}
@@ -180,6 +182,7 @@ func uselessReturns(ctx *rule.RuleContext, root *ast.Node) []*ast.Node {
 // of its own, and frontier is refilled rather than reallocated.
 type walk struct {
 	root        *ast.Node
+	events      *cfg.BlockEvents[event]
 	leftThrough []bool
 	seen        []int
 	round       int
@@ -188,10 +191,11 @@ type walk struct {
 }
 
 // runsAfter reports whether a clearing statement stands anywhere the return
-// recorded at start.Events[index] leads to.
+// recorded at events.At(start)[index] leads to.
 func (w *walk) runsAfter(start *block, index int) bool {
-	shields := shieldsOf(start.Events[index].node, w.root)
-	if clearedBy(start.Events[index+1:], shields) {
+	startEvents := w.events.At(start)
+	shields := shieldsOf(startEvents[index].node, w.root)
+	if clearedBy(startEvents[index+1:], shields) {
 		return true
 	}
 
@@ -206,7 +210,7 @@ func (w *walk) runsAfter(start *block, index int) bool {
 			continue
 		}
 		w.seen[blk.Index()] = w.round
-		if clearedBy(blk.Events, shields) {
+		if clearedBy(w.events.At(blk), shields) {
 			return true
 		}
 		w.step(blk)

@@ -99,10 +99,10 @@ type builtinSpecValue struct {
 }
 
 type compiledBuiltinSpecs struct {
-	globals          *referencetracker.GlobalTraceSpec[builtinSpecValue]
+	globals          *referencetracker.GlobalTraceSpec[*builtinSpecValue]
 	globalPreFilter  []string
-	modules          *nodeutil.ModuleTraceSpec[builtinSpecValue]
-	importMeta       *referencetracker.TraceSpec[builtinSpecValue]
+	modules          *nodeutil.ModuleTraceSpec[*builtinSpecValue]
+	importMeta       *referencetracker.TraceSpec[*builtinSpecValue]
 	deepCycleIgnores map[string]struct{}
 }
 
@@ -227,13 +227,13 @@ func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignore
 	// Build unignored cyclic target subtrees when a depth-1 entry inside a
 	// cyclic namespace is ignored (so e.g. ignoring "module.Module.createRequire"
 	// suppresses depth-1 callbacks while preserving "module.Module.Module.createRequire").
-	var aliasCycleSpecs map[builtinAlias]*referencetracker.TraceSpec[builtinSpecValue]
+	var aliasCycleSpecs map[builtinAlias]*referencetracker.TraceSpec[*builtinSpecValue]
 	if len(ignored) > 0 {
 		for _, alias := range builtinAliases {
 			if subtreeHasFilteredEvent(alias.target, baseEvents, events) {
 				if cycleSpec := buildUnignoredCycleSpec(alias, baseEvents, baseValues); cycleSpec != nil {
 					if aliasCycleSpecs == nil {
-						aliasCycleSpecs = make(map[builtinAlias]*referencetracker.TraceSpec[builtinSpecValue])
+						aliasCycleSpecs = make(map[builtinAlias]*referencetracker.TraceSpec[*builtinSpecValue])
 					}
 					aliasCycleSpecs[alias] = cycleSpec
 				}
@@ -264,12 +264,28 @@ func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignore
 		}
 	}
 
-	specs := make([]*referencetracker.TraceSpec[builtinSpecValue], len(builtinNodes))
+	eventCount := 0
+	for i := range builtinNodes {
+		if active[i] && events[i] != 0 {
+			eventCount++
+		}
+	}
+	// Copy only active event values into a compact slice so the full temporary
+	// values table can be collected once compiledBuiltinSpecs is cached.
+	compactValues := make([]builtinSpecValue, eventCount)
+	nextValue := 0
+	specs := make([]*referencetracker.TraceSpec[*builtinSpecValue], len(builtinNodes))
 	for i := range builtinNodes {
 		if active[i] {
-			specs[i] = &referencetracker.TraceSpec[builtinSpecValue]{
+			var val *builtinSpecValue
+			if events[i] != 0 {
+				compactValues[nextValue] = values[i]
+				val = &compactValues[nextValue]
+				nextValue++
+			}
+			specs[i] = &referencetracker.TraceSpec[*builtinSpecValue]{
 				Events: events[i],
-				Value:  values[i],
+				Value:  val,
 			}
 		}
 	}
@@ -279,7 +295,7 @@ func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignore
 		}
 		parent := specs[builtinNodes[i].parent]
 		if parent.Properties == nil {
-			parent.Properties = make(map[string]*referencetracker.TraceSpec[builtinSpecValue])
+			parent.Properties = make(map[string]*referencetracker.TraceSpec[*builtinSpecValue])
 		}
 		parent.Properties[builtinTexts[builtinNodes[i].text]] = specs[i]
 	}
@@ -296,7 +312,7 @@ func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignore
 		}
 		parent := specs[alias.parent]
 		if parent.Properties == nil {
-			parent.Properties = make(map[string]*referencetracker.TraceSpec[builtinSpecValue])
+			parent.Properties = make(map[string]*referencetracker.TraceSpec[*builtinSpecValue])
 		}
 		parent.Properties[builtinTexts[alias.text]] = targetSpec
 	}
@@ -332,14 +348,27 @@ func subtreeHasFilteredEvent(root uint16, baseEvents, events []referencetracker.
 	return false
 }
 
-func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.EventKind, baseValues []builtinSpecValue) *referencetracker.TraceSpec[builtinSpecValue] {
-	var build func(uint16) *referencetracker.TraceSpec[builtinSpecValue]
-	build = func(idx uint16) *referencetracker.TraceSpec[builtinSpecValue] {
-		var props map[string]*referencetracker.TraceSpec[builtinSpecValue]
+func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.EventKind, baseValues []builtinSpecValue) *referencetracker.TraceSpec[*builtinSpecValue] {
+	var countEvents func(uint16) int
+	countEvents = func(idx uint16) int {
+		n := 0
+		if baseEvents[idx] != 0 {
+			n = 1
+		}
+		for _, child := range builtinNodeChildren[idx] {
+			n += countEvents(child)
+		}
+		return n
+	}
+	compactValues := make([]builtinSpecValue, countEvents(alias.target))
+	nextValue := 0
+	var build func(uint16) *referencetracker.TraceSpec[*builtinSpecValue]
+	build = func(idx uint16) *referencetracker.TraceSpec[*builtinSpecValue] {
+		var props map[string]*referencetracker.TraceSpec[*builtinSpecValue]
 		for _, child := range builtinNodeChildren[idx] {
 			if childSpec := build(child); childSpec != nil {
 				if props == nil {
-					props = make(map[string]*referencetracker.TraceSpec[builtinSpecValue])
+					props = make(map[string]*referencetracker.TraceSpec[*builtinSpecValue])
 				}
 				props[builtinTexts[builtinNodes[child].text]] = childSpec
 			}
@@ -347,9 +376,15 @@ func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.E
 		if baseEvents[idx] == 0 && len(props) == 0 {
 			return nil
 		}
-		return &referencetracker.TraceSpec[builtinSpecValue]{
+		var val *builtinSpecValue
+		if baseEvents[idx] != 0 {
+			compactValues[nextValue] = baseValues[idx]
+			val = &compactValues[nextValue]
+			nextValue++
+		}
+		return &referencetracker.TraceSpec[*builtinSpecValue]{
 			Events:     baseEvents[idx],
-			Value:      baseValues[idx],
+			Value:      val,
 			Properties: props,
 		}
 	}
@@ -359,7 +394,7 @@ func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.E
 	}
 	if alias.parent == alias.target {
 		if root.Properties == nil {
-			root.Properties = make(map[string]*referencetracker.TraceSpec[builtinSpecValue], 1)
+			root.Properties = make(map[string]*referencetracker.TraceSpec[*builtinSpecValue], 1)
 		}
 		root.Properties[builtinTexts[alias.text]] = root
 	}
@@ -392,7 +427,7 @@ var NodeBuiltinsRule = rule.Rule{
 			order   int
 		}
 		var diagnostics []diagnostic
-		onEvent := func(ev referencetracker.Event[builtinSpecValue]) {
+		onEvent := func(ev referencetracker.Event[*builtinSpecValue]) {
 			var avail builtinAvail
 			switch ev.Kind {
 			case referencetracker.EventRead:
@@ -423,8 +458,8 @@ var NodeBuiltinsRule = rule.Rule{
 		}
 
 		var tracker *referencetracker.Tracker
-		var specTracker *referencetracker.SpecTracker[builtinSpecValue]
-		ensureSpecTracker := func() *referencetracker.SpecTracker[builtinSpecValue] {
+		var specTracker *referencetracker.SpecTracker[*builtinSpecValue]
+		ensureSpecTracker := func() *referencetracker.SpecTracker[*builtinSpecValue] {
 			if specTracker == nil {
 				if tracker == nil {
 					tracker = referencetracker.New(ruleCtx)

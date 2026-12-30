@@ -37,9 +37,9 @@ type deprecatedSpecValue struct {
 }
 
 type compiledDeprecatedSpecs struct {
-	globals         *referencetracker.GlobalTraceSpec[deprecatedSpecValue]
+	globals         *referencetracker.GlobalTraceSpec[*deprecatedSpecValue]
 	globalPreFilter []string
-	modules         *nodeutil.ModuleTraceSpec[deprecatedSpecValue]
+	modules         *nodeutil.ModuleTraceSpec[*deprecatedSpecValue]
 }
 
 type deprecatedSpecsCacheKey struct {
@@ -101,8 +101,8 @@ func getCompiledDeprecatedSpecs(ignoreGlobalItems, ignoreModuleItems []any) *com
 }
 
 func compileDeprecatedSpecs(ignoredGlobals, ignoredModules map[string]struct{}) *compiledDeprecatedSpecs {
-	globals := map[string]*referencetracker.TraceSpec[deprecatedSpecValue]{}
-	modules := map[string]*referencetracker.TraceSpec[deprecatedSpecValue]{}
+	globals := map[string]*referencetracker.TraceSpec[*deprecatedSpecValue]{}
+	modules := map[string]*referencetracker.TraceSpec[*deprecatedSpecValue]{}
 
 	for order, entry := range deprecatedEntries {
 		ignored := ignoredModules
@@ -114,16 +114,19 @@ func compileDeprecatedSpecs(ignoredGlobals, ignoredModules map[string]struct{}) 
 		if _, skip := ignored[entry.name]; skip {
 			continue
 		}
-		var spec *referencetracker.TraceSpec[deprecatedSpecValue]
+		var spec *referencetracker.TraceSpec[*deprecatedSpecValue]
 		for _, part := range strings.Split(entry.api.path, ".") {
 			spec = traces[part]
 			if spec == nil {
-				spec = &referencetracker.TraceSpec[deprecatedSpecValue]{
-					Properties: map[string]*referencetracker.TraceSpec[deprecatedSpecValue]{},
+				spec = &referencetracker.TraceSpec[*deprecatedSpecValue]{
+					Properties: map[string]*referencetracker.TraceSpec[*deprecatedSpecValue]{},
 				}
 				traces[part] = spec
 			}
 			traces = spec.Properties
+		}
+		if spec.Value == nil {
+			spec.Value = &deprecatedSpecValue{}
 		}
 		idx := order + 1
 		switch entry.api.kind {
@@ -179,7 +182,7 @@ var NoDeprecatedAPIRule = rule.Rule{
 			}
 			var diagnostics []diagnostic
 
-			onEvent := func(ev referencetracker.Event[deprecatedSpecValue]) {
+			onEvent := func(ev referencetracker.Event[*deprecatedSpecValue]) {
 				var idx int
 				switch ev.Kind {
 				case referencetracker.EventRead:

@@ -38,15 +38,19 @@ const CompletionKindObjectPropertyDeclaration = ls.CompletionKindObjectPropertyD
 const CompletionKindPropertyAccess = ls.CompletionKindPropertyAccess
 const CompletionKindString = ls.CompletionKindString
 type CompletionList = ls.CompletionList
-var CompletionTriggerCharacters = ls.CompletionTriggerCharacters
+//go:linkname CompletionTriggerCharacters github.com/microsoft/TypeScript/tsc/internal/ls.CompletionTriggerCharacters
+var CompletionTriggerCharacters []string
 type CompletionsTriggerCharacter = ls.CompletionsTriggerCharacter
 type CrossProjectOrchestrator = ls.CrossProjectOrchestrator
 type DeclarationInfo = ls.DeclarationInfo
 type Definition = ls.Definition
 type DefinitionKind = ls.DefinitionKind
-var ErrNeedsAutoImports = ls.ErrNeedsAutoImports
-var ErrNoSourceFile = ls.ErrNoSourceFile
-var ErrNoTokenAtPosition = ls.ErrNoTokenAtPosition
+//go:linkname ErrNeedsAutoImports github.com/microsoft/TypeScript/tsc/internal/ls.ErrNeedsAutoImports
+var ErrNeedsAutoImports error
+//go:linkname ErrNoSourceFile github.com/microsoft/TypeScript/tsc/internal/ls.ErrNoSourceFile
+var ErrNoSourceFile error
+//go:linkname ErrNoTokenAtPosition github.com/microsoft/TypeScript/tsc/internal/ls.ErrNoTokenAtPosition
+var ErrNoTokenAtPosition error
 type ExportInfo = ls.ExportInfo
 type ExportKind = ls.ExportKind
 const ExportKindDefault = ls.ExportKindDefault
@@ -54,7 +58,8 @@ const ExportKindExportEquals = ls.ExportKindExportEquals
 const ExportKindModule = ls.ExportKindModule
 const ExportKindNamed = ls.ExportKindNamed
 const ExportKindUMD = ls.ExportKindUMD
-var FixClassIncorrectlyImplementsInterfaceProvider = ls.FixClassIncorrectlyImplementsInterfaceProvider
+//go:linkname FixClassIncorrectlyImplementsInterfaceProvider github.com/microsoft/TypeScript/tsc/internal/ls.FixClassIncorrectlyImplementsInterfaceProvider
+var FixClassIncorrectlyImplementsInterfaceProvider *ls.CodeFixProvider
 //go:linkname GetSymbolDocumentationComment github.com/microsoft/TypeScript/tsc/internal/ls.GetSymbolDocumentationComment
 func GetSymbolDocumentationComment(c *checker.Checker, symbol *ast.Symbol) string
 //go:linkname GetSymbolJSDocTags github.com/microsoft/TypeScript/tsc/internal/ls.GetSymbolJSDocTags
@@ -65,12 +70,14 @@ const ImpExpKindExport = ls.ImpExpKindExport
 const ImpExpKindImport = ls.ImpExpKindImport
 const ImpExpKindUnknown = ls.ImpExpKindUnknown
 type ImportExportSymbol = ls.ImportExportSymbol
-var ImportFixProvider = ls.ImportFixProvider
+//go:linkname ImportFixProvider github.com/microsoft/TypeScript/tsc/internal/ls.ImportFixProvider
+var ImportFixProvider *ls.CodeFixProvider
 type ImportTracker = ls.ImportTracker
 type ImportsResult = ls.ImportsResult
 //go:linkname IsInString github.com/microsoft/TypeScript/tsc/internal/ls.IsInString
 func IsInString(sourceFile *ast.SourceFile, position int, previousToken *ast.Node) bool
-var IsolatedDeclarationsFixProvider = ls.IsolatedDeclarationsFixProvider
+//go:linkname IsolatedDeclarationsFixProvider github.com/microsoft/TypeScript/tsc/internal/ls.IsolatedDeclarationsFixProvider
+var IsolatedDeclarationsFixProvider *ls.CodeFixProvider
 type JSDocTagInfo = ls.JSDocTagInfo
 type KeywordCompletionFilters = ls.KeywordCompletionFilters
 const KeywordCompletionFiltersAll = ls.KeywordCompletionFiltersAll
@@ -104,8 +111,10 @@ type ReferenceEntry = ls.ReferenceEntry
 type RenameInfo = ls.RenameInfo
 //go:linkname SemanticTokensLegend github.com/microsoft/TypeScript/tsc/internal/ls.SemanticTokensLegend
 func SemanticTokensLegend(clientCapabilities lsproto.ResolvedSemanticTokensClientCapabilities) *lsproto.SemanticTokensLegend
-var SignatureHelpRetriggerCharacters = ls.SignatureHelpRetriggerCharacters
-var SignatureHelpTriggerCharacters = ls.SignatureHelpTriggerCharacters
+//go:linkname SignatureHelpRetriggerCharacters github.com/microsoft/TypeScript/tsc/internal/ls.SignatureHelpRetriggerCharacters
+var SignatureHelpRetriggerCharacters []string
+//go:linkname SignatureHelpTriggerCharacters github.com/microsoft/TypeScript/tsc/internal/ls.SignatureHelpTriggerCharacters
+var SignatureHelpTriggerCharacters []string
 type SignatureUsage = ls.SignatureUsage
 //go:linkname SortBelow github.com/microsoft/TypeScript/tsc/internal/ls.SortBelow
 func SortBelow(original ls.SortText) ls.SortText

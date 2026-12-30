@@ -6,9 +6,9 @@ import "math"
 // countPathsFromStart/countPathsToEnd helpers. That order is observable: once
 // a shared successor is cached, a later switch clause may no longer walk the
 // back edge that marked an earlier clause as cyclic.
-type cyclePaths[E any] struct {
-	graph   *Graph[E]
-	edges   map[int][]pathEdge[E]
+type cyclePaths struct {
+	graph   *Graph
+	edges   map[int][]pathEdge
 	blocks  []pathBlockState
 	state   []cycleBlockState
 	path    []int
@@ -185,9 +185,9 @@ const (
 	cycleReturnsAcrossBarrier
 )
 
-func newCyclePaths[E any](graph *Graph[E], blocks []pathBlockState, edges map[int][]pathEdge[E]) *cyclePaths[E] {
+func newCyclePaths(graph *Graph, blocks []pathBlockState, edges map[int][]pathEdge) *cyclePaths {
 	blockCount := len(graph.Blocks)
-	paths := &cyclePaths[E]{
+	paths := &cyclePaths{
 		graph:  graph,
 		edges:  edges,
 		blocks: blocks,
@@ -207,7 +207,7 @@ func newCyclePaths[E any](graph *Graph[E], blocks []pathBlockState, edges map[in
 
 // A second traversal of a suffix under the same active header
 // must first pass through a join. Cache only those vertices.
-func (p *cyclePaths[E]) initMemo() {
+func (p *cyclePaths) initMemo() {
 	p.dead = make([]cycleMemo, len(p.state))
 	for _, b := range p.graph.Blocks {
 		if !b.Reachable {
@@ -227,7 +227,7 @@ func (p *cyclePaths[E]) initMemo() {
 
 // A clipped mark can only be released through a join reached
 // after the barrier. A shared prefix before it still crosses it.
-func (p *cyclePaths[E]) enter(index, depth int) {
+func (p *cyclePaths) enter(index, depth int) {
 	memo := &p.dead[index]
 	memo.visit = p.visits
 	if memo.cached != nil {
@@ -243,7 +243,7 @@ func (p *cyclePaths[E]) enter(index, depth int) {
 
 // Dependencies point from a completed search to an active ancestor.
 // Following them reaches either a cached normal exit or a closed loop.
-func (p *cyclePaths[E]) entry(index int) int {
+func (p *cyclePaths) entry(index int) int {
 	if p.dead == nil {
 		return index
 	}
@@ -255,13 +255,13 @@ func (p *cyclePaths[E]) entry(index int) int {
 	return index
 }
 
-func (b *Block[E]) crossesBarrier(edge int) bool {
+func (b *Block) crossesBarrier(edge int) bool {
 	return edge < len(b.cycleBarrier) && b.cycleBarrier[edge]
 }
 
 // A second route through a shared finally is only needed if the
 // first route failed. Both cycle walks must see the same successors.
-func (p *cyclePaths[E]) skipRetry(edges []pathEdge[E], i int) bool {
+func (p *cyclePaths) skipRetry(edges []pathEdge, i int) bool {
 	if edges == nil {
 		return false
 	}
@@ -273,7 +273,7 @@ func (p *cyclePaths[E]) skipRetry(edges []pathEdge[E], i int) bool {
 	return false
 }
 
-func (p *cyclePaths[E]) countToEnd(index int) bool {
+func (p *cyclePaths) countToEnd(index int) bool {
 	if flags := p.state[index].flags; flags&cycleToKnown != 0 {
 		return flags&cycleToEnd != 0
 	}
@@ -288,7 +288,7 @@ func (p *cyclePaths[E]) countToEnd(index int) bool {
 
 // count returns normal-exit reachability and the active ancestors reached
 // along this branch. The order is observable for successful paths.
-func (p *cyclePaths[E]) count(index, barrierStart int) (bool, deadPath) {
+func (p *cyclePaths) count(index, barrierStart int) (bool, deadPath) {
 	state := &p.state[index]
 	if active := state.activeAt; active >= 0 {
 		if p.dead == nil {
@@ -441,7 +441,7 @@ func (p *cyclePaths[E]) count(index, barrierStart int) (bool, deadPath) {
 
 // Cache a failed walk only at a join with another incoming path.
 // A back edge to the active header cannot consume the cached answer.
-func (p *cyclePaths[E]) remember(index int, result deadPath, header bool) {
+func (p *cyclePaths) remember(index int, result deadPath, header bool) {
 	memo := &p.dead[index]
 	incoming := memo.incoming
 	if header {
