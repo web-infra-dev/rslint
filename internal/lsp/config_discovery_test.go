@@ -2205,22 +2205,124 @@ func TestDocumentGitPolicyCoveredIgnoredAliasSuppressesCachedEdits(t *testing.T)
 		t.Fatalf("bad original snapshot: %+v", snap)
 	}
 	s.diagnostics[uri] = []rule.RuleDiagnostic{pluginDiag("debugger;", "no-debugger", "old target diagnostic", 0, 8)}
+	// Warm the code-action suppression cache before the directory symlink moves.
+	beforeActions, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{
+		TextDocument: lsproto.TextDocumentIdentifier{Uri: uri},
+		Range:        lsproto.Range{Start: lsproto.Position{}, End: lsproto.Position{Character: 8}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeActions.CommandOrCodeActionArray == nil || len(*beforeActions.CommandOrCodeActionArray) == 0 {
+		t.Fatal("expected quick-fix code actions before retargeting alias into ignored directory")
+	}
 	if err := os.Remove(alias); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(tspath.ResolvePath(root, "b"), alias); err != nil {
 		t.Fatal(err)
 	}
-	snap := s.documentLintSnapshot(uri)
-	if snap.unavailable || !snap.resolvedConfig.GloballyIgnored {
-		t.Fatalf("test requires covered ignored destination: %+v", snap)
-	}
+	// Do NOT send a watched-file event: handleCodeAction must still observe the
+	// retargeted physical path and suppress stale cached edits immediately.
 	actions, err := s.handleCodeAction(context.Background(), &lsproto.CodeActionParams{TextDocument: lsproto.TextDocumentIdentifier{Uri: uri}, Range: lsproto.Range{Start: lsproto.Position{}, End: lsproto.Position{Character: 8}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if actions.CommandOrCodeActionArray != nil && len(*actions.CommandOrCodeActionArray) != 0 {
 		t.Fatalf("ignored retargeted alias offered %d stale code actions", len(*actions.CommandOrCodeActionArray))
+	}
+	snap := s.documentLintSnapshot(uri)
+	if snap.unavailable || !snap.resolvedConfig.GloballyIgnored {
+		t.Fatalf("test requires covered ignored destination: %+v", snap)
+	}
+}
+
+func TestHandleDidChangeRefreshesCoverageWhenDirectorySymlinkRetargetsOutsideGitPolicy(t *testing.T) {
+	s, outgoing, root := newConfigRefreshTestServer(t)
+	writeConfigCandidate(t, root)
+	inDir := tspath.ResolvePath(root, "inside")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tspath.ResolvePath(inDir, "source.ts"), []byte("debugger;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	alias := tspath.ResolvePath(root, "alias")
+	if err := os.Symlink(inDir, alias); err != nil {
+		t.Skip(err)
+	}
+
+	external := tspath.NormalizePath(t.TempDir())
+	for name, content := range map[string]string{
+		".git":       "gitdir: elsewhere\n",
+		".gitignore": "source.ts\n",
+		"source.ts":  "debugger;\n",
+	} {
+		if err := os.WriteFile(tspath.ResolvePath(external, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	entries := config.RslintConfig{{Rules: config.Rules{"no-debugger": "error"}}}
+	initial := startConfigRefreshForTest(s, "initial")
+	load := nextConfigReverseRequest(t, outgoing, methodLoadConfigs)
+	_, response := loadedConfigResponse(t, load, entries)
+	respondToConfigReverseRequest(t, s, load, response, nil)
+	completeConfigWatchActivation(t, s, outgoing)
+	if result := awaitConfigRefreshResult(t, initial); result.err != nil {
+		t.Fatal(result.err)
+	}
+
+	uri := documentURIFromPath(tspath.ResolvePath(alias, "source.ts"))
+	if err := s.handleDidOpen(context.Background(), &lsproto.DidOpenTextDocumentParams{
+		TextDocument: &lsproto.TextDocumentItem{
+			Uri:        uri,
+			LanguageId: "typescript",
+			Version:    1,
+			Text:       "debugger;\n",
+		},
+	}); err != nil {
+		t.Fatalf("handleDidOpen: %v", err)
+	}
+	// Editing while alias still points to covered directory must not trigger refresh.
+	if err := s.handleDidChange(context.Background(), makeDidChangeParams(uri, 2, "debugger;\n// edit 1\n")); err != nil {
+		t.Fatalf("handleDidChange (covered): %v", err)
+	}
+	select {
+	case msg := <-outgoing:
+		t.Fatalf("unexpected reverse request for covered alias edit: %+v", msg)
+	default:
+	}
+
+	// Retarget alias outside the committed Git policy without a watcher event.
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, alias); err != nil {
+		t.Fatal(err)
+	}
+
+	changed := make(chan error, 1)
+	go func() {
+		changed <- s.handleDidChange(context.Background(), makeDidChangeParams(uri, 3, "debugger;\n// edit 2\n"))
+	}()
+	load = nextConfigReverseRequest(t, outgoing, methodLoadConfigs)
+	_, response = loadedConfigResponse(t, load, entries)
+	respondToConfigReverseRequest(t, s, load, response, nil)
+	completeConfigWatchActivation(t, s, outgoing)
+	if err := awaitConfigWatchEvent(t, changed); err != nil {
+		t.Fatalf("handleDidChange (retargeted): %v", err)
+	}
+	physicalExternal := lspGitDirectory(config.FreezeFileIdentity(tspath.ResolvePath(external, "source.ts"), s.fs))
+	if !s.gitPolicy.CoversDirectory(physicalExternal) {
+		t.Fatalf("retargeted external directory %q was not covered after didChange refresh", physicalExternal)
+	}
+	if gotDir := s.coveredOpenURIs[uri]; gotDir != physicalExternal {
+		t.Fatalf("coveredOpenURIs[%s] = %q, want %q", uri, gotDir, physicalExternal)
+	}
+	snap := s.documentLintSnapshot(uri)
+	if snap.unavailable || !snap.resolvedConfig.GloballyIgnored {
+		t.Fatalf("retargeted alias did not pick up external .gitignore after didChange: %+v", snap)
 	}
 }
 

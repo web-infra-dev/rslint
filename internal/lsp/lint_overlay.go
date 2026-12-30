@@ -201,14 +201,6 @@ func newFrozenLintTargetOverlayFS(baseFS vfs.FS, files map[string]string, target
 	}
 }
 
-// withBaseFS shares disk observations while preserving this Program's frozen
-// target identity and editor texts. The returned view belongs to one event.
-func (fs *frozenLintTargetOverlayFS) withBaseFS(baseFS vfs.FS) *frozenLintTargetOverlayFS {
-	view := *fs
-	view.FS = hostfs.NewOverlayVFS(baseFS, fs.overlayFiles)
-	return &view
-}
-
 func (fs *frozenLintTargetOverlayFS) Realpath(filePath tspath.RootedPath) tspath.RootedPath {
 	caseSensitive := fs.CaseSensitivity().IsCaseSensitive()
 	pathID := lspLexicalPathID(filePath.AsString(), caseSensitive)

@@ -31,8 +31,15 @@ func lintProgramGraphReusable(
 		return false
 	}
 	for index, oldImport := range oldImports {
+		newImport := newImports[index]
+		if oldImport.Kind != newImport.Kind {
+			return false
+		}
+		if ast.IsStringLiteralLike(oldImport) && oldImport.Text() != newImport.Text() {
+			return false
+		}
 		if oldProgram.GetModeForUsageLocation(oldFile, oldImport) !=
-			newProgram.GetModeForUsageLocation(newFile, newImports[index]) {
+			newProgram.GetModeForUsageLocation(newFile, newImport) {
 			return false
 		}
 	}
@@ -41,9 +48,16 @@ func lintProgramGraphReusable(
 		return false
 	}
 	for index, oldAugmentation := range oldFile.ModuleAugmentations {
-		if oldAugmentation.Kind == ast.KindStringLiteral &&
+		newAugmentation := newFile.ModuleAugmentations[index]
+		if oldAugmentation.Kind != newAugmentation.Kind {
+			return false
+		}
+		if ast.IsStringLiteralLike(oldAugmentation) && oldAugmentation.Text() != newAugmentation.Text() {
+			return false
+		}
+		if ast.IsStringLiteralLike(oldAugmentation) &&
 			oldProgram.GetModeForUsageLocation(oldFile, oldAugmentation) !=
-				newProgram.GetModeForUsageLocation(newFile, newFile.ModuleAugmentations[index]) {
+				newProgram.GetModeForUsageLocation(newFile, newAugmentation) {
 			return false
 		}
 	}

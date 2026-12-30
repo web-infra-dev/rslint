@@ -19,7 +19,6 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/config"
 	"github.com/web-infra-dev/rslint/internal/config/target"
-	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
@@ -86,7 +85,13 @@ func lspProgramMemoryWeight(p *compiler.Program) int {
 	if p == nil {
 		return lspProgramBaseWeight
 	}
-	return lspProgramBaseWeight + lintprogram.NewFromCompiler(p).NonDefaultLibrarySourceFileCount()
+	nonDefaultLibCount := 0
+	for _, sf := range p.GetSourceFiles() {
+		if sf == nil || !p.IsSourceFileDefaultLibrary(sf.PathKey()) {
+			nonDefaultLibCount++
+		}
+	}
+	return lspProgramBaseWeight + nonDefaultLibCount
 }
 
 func triggerProgramEvictionGCIfNeeded(evictedWeight int) {
@@ -822,30 +827,47 @@ func (s *lintProgramStore) DidOpen(
 	content string,
 	existedOnDisk bool,
 ) []lsproto.DocumentUri {
+	affected, _ := s.didOpenWithIdentity(uri, content, existedOnDisk)
+	return affected
+}
+
+func (s *lintProgramStore) didOpenWithIdentity(
+	uri lsproto.DocumentUri,
+	content string,
+	existedOnDisk bool,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	if !isDiskDocumentURI(uri) {
-		return nil
+		return nil, nil
 	}
 	filePath := uriToPath(uri)
 	if _, ok := lspTryRootedFilePath(filePath); !ok {
 		// Non-disk buffers cannot enter configured disk projects.
-		return nil
+		return nil, nil
 	}
 	if !existedOnDisk {
 		s.Invalidate()
-		return nil
+		return nil, nil
 	}
-	return s.markContent(filePath, content, true)
+	return s.markContentWithIdentity(filePath, content, true)
 }
 
 func (s *lintProgramStore) DidChange(uri lsproto.DocumentUri, content string) []lsproto.DocumentUri {
+	affected, _ := s.didChangeWithIdentity(uri, content)
+	return affected
+}
+
+func (s *lintProgramStore) didChangeWithIdentity(
+	uri lsproto.DocumentUri,
+	content string,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	if !isDiskDocumentURI(uri) {
-		return nil
+		return nil, nil
 	}
 	filePath := uriToPath(uri)
 	if _, ok := lspTryRootedFilePath(filePath); !ok {
-		return nil
+		return nil, nil
 	}
-	return s.markContent(filePath, content, false)
+	return s.markContentWithIdentity(filePath, content, false)
 }
 
 func (s *lintProgramStore) DidSave(uri lsproto.DocumentUri, open bool) programStoreUpdate {
@@ -1032,6 +1054,7 @@ type eventPathIdentity struct {
 	fileName          string
 	lexicalID         tspath.PathKey
 	canonicalResolved bool
+	identity          config.PathIdentity
 	canonicalPath     string
 	physicalID        tspath.PathKey
 }
@@ -1051,12 +1074,26 @@ func (id *eventPathIdentity) resolveCanonical() {
 	}
 	id.canonicalResolved = true
 	id.canonicalPath = id.fileName
+	id.identity = config.PathIdentity{
+		Path:                id.fileName,
+		CanonicalPath:       id.fileName,
+		CanonicalParentPath: tspath.GetDirectoryPath(id.fileName),
+	}
 	if id.fs != nil {
 		// An unsaved dependency can live beneath a directory alias even when
 		// its missing suffix cannot be resolved by disk Realpath.
-		id.canonicalPath = tspath.NormalizePath(config.FreezeFileIdentity(id.fileName, id.fs).CanonicalPath)
+		id.identity = config.FreezeFileIdentity(id.fileName, id.fs)
+		id.canonicalPath = tspath.NormalizePath(id.identity.CanonicalPath)
 	}
 	id.physicalID = lintProgramLexicalPathID(id.canonicalPath, id.fs)
+}
+
+func (id *eventPathIdentity) resolvedPathIdentity() *config.PathIdentity {
+	if !id.canonicalResolved {
+		return nil
+	}
+	identity := id.identity
+	return &identity
 }
 
 func (id *eventPathIdentity) canonical() string {
@@ -1234,7 +1271,6 @@ func (s *lintProgramState) recordProjectReferences(lookupFS vfs.FS, baseFS vfs.F
 }
 
 type contentUpdateOptions struct {
-	fastOpenLookup              bool
 	invalidatePossibleNewSource bool
 	includeUnchangedOwners      bool
 	preserveContainedMetadata   bool
@@ -1246,7 +1282,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	fileName string,
 	content string,
 	opts contentUpdateOptions,
-) []lsproto.DocumentUri {
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
 	fsys := opts.fs
 	if fsys == nil {
@@ -1313,14 +1349,7 @@ func (s *lintProgramStore) applyContentUpdate(
 				continue
 			}
 		}
-		var sourceFile *ast.SourceFile
-		if opts.fastOpenLookup {
-			sourceFile = s.sourceFileForOpen(state, id)
-		} else {
-			sourceFile = state.sources.SourceFileForPath(id.fileName, func() vfs.FS {
-				return state.overlayFS.withBaseFS(getDisk())
-			})
-		}
+		sourceFile := s.sourceFileForContentUpdate(state, id)
 		if sourceFile != nil {
 			if !identityKnown && !state.sourceIdentityMatchesUnaliased(sourceFile, id, fsys) {
 				evictProgram(!opts.invalidatePossibleNewSource)
@@ -1348,7 +1377,7 @@ func (s *lintProgramStore) applyContentUpdate(
 	// Report ownership affected by this update without making the Program store
 	// responsible for diagnostic scheduling or publication. Unowned documents
 	// have no resident graph with which to establish dependency membership.
-	return s.ownersForKeys(changed)
+	return s.ownersForKeys(changed), id.resolvedPathIdentity()
 }
 
 func (s *lintProgramStore) markContent(
@@ -1356,13 +1385,21 @@ func (s *lintProgramStore) markContent(
 	content string,
 	invalidatePossibleNewSource bool,
 ) []lsproto.DocumentUri {
+	affected, _ := s.markContentWithIdentity(fileName, content, invalidatePossibleNewSource)
+	return affected
+}
+
+func (s *lintProgramStore) markContentWithIdentity(
+	fileName string,
+	content string,
+	invalidatePossibleNewSource bool,
+) ([]lsproto.DocumentUri, *config.PathIdentity) {
 	fileName = tspath.NormalizePath(fileName)
 	if !config.IsSupportedLintFile(fileName) || s.isObservedRootConfig(fileName) {
 		s.Invalidate()
-		return nil
+		return nil, nil
 	}
 	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
-		fastOpenLookup:              invalidatePossibleNewSource,
 		invalidatePossibleNewSource: invalidatePossibleNewSource,
 		preserveContainedMetadata:   invalidatePossibleNewSource,
 	})
@@ -1374,25 +1411,51 @@ func (s *lintProgramStore) markSavedContent(
 	content string,
 	fsys vfs.FS,
 ) []lsproto.DocumentUri {
-	return s.applyContentUpdate(fileName, content, contentUpdateOptions{
+	affected, _ := s.applyContentUpdate(fileName, content, contentUpdateOptions{
 		includeUnchangedOwners: true,
 		ownerURI:               uri,
 		fs:                     fsys,
 	})
+	return affected
 }
 
-// sourceFileForOpen avoids a canonical source scan for every unrelated
-// Program when the editor opens a new target. Change and close events use the
-// complete shared lookup because they normally address an existing source.
-func (s *lintProgramStore) sourceFileForOpen(
+// sourceFileForContentUpdate resolves a document content event against one
+// resident Program in O(1) without falling back to a full-Program canonical
+// source scan across unrelated Programs. Any symlink-aliased or duplicate-
+// physical source in state is already recorded in state.aliasedPhysicalKeys
+// (checked before this helper), so unaliased sources are reachable via their
+// exact lexical, case-folded, root-projected, or canonical candidate paths.
+func (s *lintProgramStore) sourceFileForContentUpdate(
 	state *lintProgramState,
 	id *eventPathIdentity,
 ) *ast.SourceFile {
 	if sourceFile := state.sources.SourceFileForCandidate(id.fileName, ""); sourceFile != nil {
 		return sourceFile
 	}
+	if rooted, ok := tspath.TryRootedFilePathFromAbsolute(id.fileName); ok && state.program.GetSourceFile(rooted) != nil {
+		if sourceFile := state.sources.SourceFileForCandidate(id.fileName, id.canonical()); sourceFile != nil {
+			return sourceFile
+		}
+	}
+	if projected, _, ok := state.root.projectPath(id.fileName); ok && projected != id.fileName {
+		if sourceFile := state.sources.SourceFileForCandidate(projected, ""); sourceFile != nil {
+			return sourceFile
+		}
+		if rooted, ok := tspath.TryRootedFilePathFromAbsolute(projected); ok && state.program.GetSourceFile(rooted) != nil {
+			if sourceFile := state.sources.SourceFileForCandidate(projected, id.canonical()); sourceFile != nil {
+				return sourceFile
+			}
+		}
+	}
 	if canonical := id.canonical(); canonical != id.fileName {
-		return state.sources.SourceFileForCandidate(canonical, canonical)
+		if sourceFile := state.sources.SourceFileForCandidate(canonical, canonical); sourceFile != nil {
+			return sourceFile
+		}
+		if projected, _, ok := state.root.projectPath(canonical); ok && projected != id.fileName && projected != canonical {
+			if sourceFile := state.sources.SourceFileForCandidate(projected, canonical); sourceFile != nil {
+				return sourceFile
+			}
+		}
 	}
 	return nil
 }

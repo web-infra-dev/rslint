@@ -217,10 +217,12 @@ func loadDirectLintProject(
 // project snapshot. Root probing and Program construction share it, so a
 // config cannot be parsed twice or change meaning halfway through selection.
 type standaloneLintProjectRequest struct {
-	target   target.File
-	fs       vfs.FS
-	loadFS   func() vfs.FS
-	projects map[string]*lintProjectMetadata
+	target           target.File
+	fs               vfs.FS
+	loadFS           func() vfs.FS
+	projects         map[string]*lintProjectMetadata
+	sharedParseCache *hostfs.ParseCache
+	localParseCache  *hostfs.ParseCache
 }
 
 func newStandaloneLintProjectRequest(
@@ -274,12 +276,14 @@ func (request *standaloneLintProjectRequest) metadata(
 func (request *standaloneLintProjectRequest) program(
 	metadata *lintProjectMetadata,
 ) (*compiler.Program, *ast.SourceFile, error) {
+	host := hostfs.WithReadThroughASTCache(
+		hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
+		request.sharedParseCache,
+		request.localParseCache,
+	)
 	program, err := hostfs.CreateProgramFromParsedConfigLenientWithProjectReferences(
 		false, singleCheckerLintCommandLine(metadata.commandLine),
-		newLintProjectReferenceHost(
-			hostfs.CreateCompilerHost(tspath.GetDirectoryPath(metadata.configPath), request.filesystem()),
-			request.projects,
-		),
+		newLintProjectReferenceHost(host, request.projects),
 	)
 	if err != nil {
 		return nil, nil, err
@@ -305,7 +309,12 @@ func (request *standaloneLintProjectRequest) loadMetadata(
 }
 
 func (request *standaloneLintProjectRequest) fallback() (*compiler.Program, *ast.SourceFile, error) {
-	return createStandaloneFallbackProgram(request.target, request.filesystem())
+	return createStandaloneFallbackProgramWithCache(
+		request.target,
+		request.filesystem(),
+		request.sharedParseCache,
+		request.localParseCache,
+	)
 }
 
 func (request *standaloneLintProjectRequest) loaders() lintProjectLoaders {
@@ -391,7 +400,20 @@ func sourceFileForTarget(
 // configured project owns it. Both editor adapters supply the same overlay
 // used for project selection and mark this generation as lacking type info.
 func createStandaloneFallbackProgram(target target.File, fs vfs.FS) (*compiler.Program, *ast.SourceFile, error) {
-	host := hostfs.CreateCompilerHost(target.ConfigDirectory, fs)
+	return createStandaloneFallbackProgramWithCache(target, fs, nil, nil)
+}
+
+func createStandaloneFallbackProgramWithCache(
+	target target.File,
+	fs vfs.FS,
+	sharedParseCache *hostfs.ParseCache,
+	localParseCache *hostfs.ParseCache,
+) (*compiler.Program, *ast.SourceFile, error) {
+	host := hostfs.WithReadThroughASTCache(
+		hostfs.CreateCompilerHost(target.ConfigDirectory, fs),
+		sharedParseCache,
+		localParseCache,
+	)
 	program, err := hostfs.CreateProgramFromOptionsLenient(true, lintprogram.SourceOnlyCompilerOptions(), []string{target.Path}, host)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create fallback lint program: %w", err)

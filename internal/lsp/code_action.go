@@ -6,15 +6,34 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 
+	"github.com/web-infra-dev/rslint/internal/config"
+	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 )
+
+type codeActionSuppressionKey struct {
+	configGeneration      uint64
+	pluginGeneration      string
+	gitPolicy             *config.GitPolicy
+	jsOwnerIndex          *target.OwnerIndex
+	fallbackOwnerIndex    *target.OwnerIndex
+	configDiscoveryActive bool
+	unavailableCount      int
+}
+
+type cachedCodeActionSuppression struct {
+	canonicalPath       string
+	canonicalParentPath string
+	suppressed          bool
+}
 
 const codeActionKindSourceFixAllRslint = lsproto.CodeActionKind("source.fixAll.rslint")
 
@@ -28,7 +47,6 @@ func ruleFixToTextEdit(sourceFile ast.SourceFileLike, fix rule.RuleFix, editorHa
 	}
 }
 func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActionParams) (lsproto.CodeActionResponse, error) {
-	log.Printf("Handling codeAction: %+v,%+v", params, ctx)
 	uri := params.TextDocument.Uri
 
 	// Handle source.fixAll requests (triggered by editor.codeActionsOnSave)
@@ -53,10 +71,60 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 	}
 
 	var codeActions []lsproto.CommandOrCodeAction
-	editorHasBOM := strings.HasPrefix(s.documents[uri], utils.BOM)
+	docText, docOpen := s.documents[uri]
+	editorHasBOM := strings.HasPrefix(docText, utils.BOM)
+	strippedDocText := docText
+	bomBytes := 0
+	if editorHasBOM {
+		bomBytes = len(utils.BOM)
+		strippedDocText = docText[bomBytes:]
+	}
+	// Convert the requested LSP range to byte offsets once so non-overlapping
+	// diagnostics are skipped via integer comparisons instead of binary
+	// searches and UTF-16 scans per diagnostic.
+	var reqStart, reqEnd int
+	useByteOffsets := docOpen &&
+		lsproto.ComparePositions(params.Range.Start, params.Range.End) <= 0 &&
+		!hasECMAOnlyLineBreak(docText)
+	if useByteOffsets {
+		reqStart, reqEnd = singleEditOffsets(docText, params.Range.Start, params.Range.End)
+	}
 
+	var checkedTextData *byte
+	var checkedTextMatched bool
 	// Find diagnostics that overlap with the requested range
 	for _, ruleDiag := range ruleDiagnostics {
+		if useByteOffsets && ruleDiag.SourceFile != nil {
+			sfText := ruleDiag.SourceFile.Text()
+			textMatches := false
+			if len(sfText) == len(strippedDocText) {
+				if len(sfText) == 0 || unsafe.StringData(sfText) == unsafe.StringData(strippedDocText) {
+					textMatches = true
+				} else if data := unsafe.StringData(sfText); data == checkedTextData {
+					textMatches = checkedTextMatched
+				} else {
+					textMatches = sfText == strippedDocText
+					checkedTextData = data
+					checkedTextMatched = textMatches
+				}
+			}
+			if textMatches {
+				pos := ruleDiag.Range.Pos()
+				end := ruleDiag.Range.End()
+				if pos >= -1 && end >= pos && end <= len(strippedDocText) {
+					var diagStart, diagEnd int
+					if pos >= 0 {
+						diagStart = pos + bomBytes
+					}
+					if end >= 0 {
+						diagEnd = end + bomBytes
+					}
+					if diagEnd < reqStart || reqEnd < diagStart {
+						continue
+					}
+				}
+			}
+		}
 		// Check if diagnostic range overlaps with requested range
 		diagRange := lsproto.Range{
 			Start: sourcePositionToLSP(ruleDiag.SourceFile, ruleDiag.Range.Pos(), editorHasBOM),
@@ -98,23 +166,59 @@ func (s *Server) handleCodeAction(ctx context.Context, params *lsproto.CodeActio
 	}, nil
 }
 
+// hasECMAOnlyLineBreak reports whether text contains ECMAScript U+2028 or
+// U+2029 line terminators, which scanner.GetECMALineAndUTF16CharacterOfPosition
+// treats as line breaks while LSP's CR/LF/CRLF line map does not.
+func hasECMAOnlyLineBreak(text string) bool {
+	return strings.Contains(text, "\u2028") || strings.Contains(text, "\u2029")
+}
+
+func (s *Server) currentCodeActionSuppressionKey() codeActionSuppressionKey {
+	return codeActionSuppressionKey{
+		configGeneration:      s.configGeneration,
+		pluginGeneration:      s.eslintPluginConfigGeneration,
+		gitPolicy:             s.gitPolicy,
+		jsOwnerIndex:          s.jsConfigOwnerIndex,
+		fallbackOwnerIndex:    s.fallbackConfigOwnerIndex,
+		configDiscoveryActive: s.configDiscoveryActive,
+		unavailableCount:      len(s.jsUnavailableConfigs),
+	}
+}
+
 // isDocumentCodeActionSuppressed reports whether quick-fix code actions for
 // uri must be suppressed because the document's owning configuration is
 // unavailable (such as a broken config or uncovered moved alias) or
 // globally ignored. Unlike documentLintSnapshot, it skips workspace-boundary
 // discovery and tsconfig glob resolution because quick-fix dispatch consumes
-// cached diagnostics and never constructs a Program.
+// cached diagnostics and never constructs a Program. Results are cached per
+// (uri, configGeneration, resolved physical identity) so moved symlinks
+// into ignored or uncovered directories immediately bypass stale cache hits.
 func (s *Server) isDocumentCodeActionSuppressed(uri lsproto.DocumentUri) bool {
+	key := s.currentCodeActionSuppressionKey()
+	if s.codeActionSuppressedKey != key {
+		clear(s.codeActionSuppressed)
+		s.codeActionSuppressedKey = key
+	}
 	target := lspTargetIdentity(uriToPath(uri), s.fs)
+	if entry, cached := s.codeActionSuppressed[uri]; cached &&
+		entry.canonicalPath == target.CanonicalPath &&
+		entry.canonicalParentPath == target.CanonicalParentPath {
+		return entry.suppressed
+	}
 	selection := s.selectDocumentConfig(target)
-	if selection.unavailable || selection.resolved.GloballyIgnored {
-		return true
+	suppressed := selection.unavailable || selection.resolved.GloballyIgnored
+	if !suppressed && selection.configKey != "" {
+		_, suppressed = s.jsUnavailableConfigs[selection.configKey]
 	}
-	if selection.configKey != "" {
-		_, unavailable := s.jsUnavailableConfigs[selection.configKey]
-		return unavailable
+	if s.codeActionSuppressed == nil {
+		s.codeActionSuppressed = make(map[lsproto.DocumentUri]cachedCodeActionSuppression)
 	}
-	return false
+	s.codeActionSuppressed[uri] = cachedCodeActionSuppression{
+		canonicalPath:       target.CanonicalPath,
+		canonicalParentPath: target.CanonicalParentPath,
+		suppressed:          suppressed,
+	}
+	return suppressed
 }
 
 // isFixAllRequest returns true if the code action context requests source.fixAll actions.
