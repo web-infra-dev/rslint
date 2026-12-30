@@ -2,10 +2,10 @@ package no_implicit_globals
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
@@ -804,18 +804,22 @@ func withScriptDefaults[T rule_tester.ValidTestCase | rule_tester.InvalidTestCas
 }
 
 // TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite verifies that
-// pending destructuring reports flush once traversal leaves the destructuring
-// target span, so subsequent bare writes emit immediately in traversal order
-// (preceding no-undef at the same position) rather than deferring to EndOfFile.
+// pending destructuring reports flush before each bare write so bare writes
+// (both after a destructuring statement and nested inside computed keys or
+// default initializers) emit immediately in traversal order and precede
+// no-undef at the same position.
 func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name string
-		code string
+		name   string
+		code   string
+		target string
 	}{
-		{name: "bare then bare", code: "a = 1;\nb = 2;\n"},
-		{name: "destructuring then bare", code: "[a] = [1];\nb = 2;\n"},
+		{name: "bare then bare", code: "a = 1;\nb = 2;\n", target: "b = 2"},
+		{name: "destructuring then bare", code: "[a] = [1];\nb = 2;\n", target: "b = 2"},
+		{name: "computed key inside destructuring", code: `({[key = "x"]: value} = {x: 1});`, target: `key = "x"`},
+		{name: "default initializer inside destructuring", code: `let x; [a, x = (b = 1)] = [];`, target: "b = 1"},
 	}
 
 	env := &rule.RuleEnvironment{
@@ -824,6 +828,11 @@ func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+
+			targetPos := strings.Index(tc.code, tc.target)
+			if targetPos < 0 {
+				t.Fatalf("target %q not found in %q", tc.target, tc.code)
+			}
 
 			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
 			program, sourceFile, err := helper.CreateTestProgram(tc.code, "file.ts", "tsconfig.json")
@@ -865,16 +874,15 @@ func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
 			})
 
 			linter.StableSortDiagnosticsByFileAndStart(diagnostics)
-			var line2Rules []string
+			var rulesAtTarget []string
 			for _, d := range diagnostics {
-				line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
-				if line == 1 { // 0-based line 1 == source line 2 (`b = 2;`)
-					line2Rules = append(line2Rules, d.RuleName)
+				if d.Range.Pos() == targetPos {
+					rulesAtTarget = append(rulesAtTarget, d.RuleName)
 				}
 			}
 			want := []string{NoImplicitGlobalsRule.Name, no_undef.NoUndefRule.Name}
-			if !slices.Equal(line2Rules, want) {
-				t.Fatalf("line 2 diagnostic order = %v, want %v (all=%v)", line2Rules, want, diagnostics)
+			if !slices.Equal(rulesAtTarget, want) {
+				t.Fatalf("diagnostic order at %q (pos %d) = %v, want %v (all=%v)", tc.target, targetPos, rulesAtTarget, want, diagnostics)
 			}
 		})
 	}
