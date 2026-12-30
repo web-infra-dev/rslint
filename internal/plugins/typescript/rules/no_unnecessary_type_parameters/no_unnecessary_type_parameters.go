@@ -1924,6 +1924,60 @@ func (r astTypeParamRepeats) isRepeated(sym *ast.Symbol) bool {
 	return ok && r.states[idx].count >= 2
 }
 
+// walkDeclaringSignatureIdentifiers walks every Identifier inside container's
+// declaring signature (its type parameters, parameters and return type for
+// function-like containers, or heritage clauses for classes) whose position
+// does not exceed declaringSignatureEnd(container). For each identifier,
+// onIdent receives the identifier and the enclosing TypeParameterDeclaration
+// (or nil outside the type-parameter list). Returning true stops the walk
+// immediately and returns true.
+func walkDeclaringSignatureIdentifiers(
+	container *ast.Node,
+	skipTypeParam *ast.Node,
+	onIdent func(ident *ast.Node, activeTypeParam *ast.Node) bool,
+) bool {
+	cutoff := declaringSignatureEnd(container)
+	var activeTypeParam *ast.Node
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if n == nil || n.Pos() > cutoff {
+			return false
+		}
+		if n.Kind == ast.KindIdentifier {
+			return onIdent(n, activeTypeParam)
+		}
+		return n.ForEachChild(visit)
+	}
+
+	for _, tp := range container.TypeParameters() {
+		if tp == skipTypeParam {
+			continue
+		}
+		activeTypeParam = tp
+		if visit(tp) {
+			return true
+		}
+	}
+	activeTypeParam = nil
+	if !ast.IsClassLike(container) {
+		for _, param := range container.Parameters() {
+			if visit(param) {
+				return true
+			}
+		}
+		if returnType := container.Type(); returnType != nil && visit(returnType) {
+			return true
+		}
+	} else if clauses := utils.GetHeritageClauses(container); clauses != nil {
+		for _, clause := range clauses.Nodes {
+			if visit(clause) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // collectRepeatedTypeParametersInAST walks container's declaring signature
 // once and counts non-self references for every candidate type parameter up to
 // 2 (including the direct generic type-argument shortcut), keeping signatures
@@ -1963,69 +2017,36 @@ func collectRepeatedTypeParametersInAST(ctx rule.RuleContext, container *ast.Nod
 		return astTypeParamRepeats{}
 	}
 
-	cutoff := declaringSignatureEnd(container)
-	var activeTypeParam *ast.Node
-	var visit func(*ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if n == nil || n.Pos() > cutoff {
+	walkDeclaringSignatureIdentifiers(container, nil, func(n *ast.Node, activeTypeParam *ast.Node) bool {
+		if _, ok := candidateNames[n.AsIdentifier().Text]; !ok {
 			return false
 		}
-		if n.Kind == ast.KindIdentifier {
-			if _, ok := candidateNames[n.AsIdentifier().Text]; !ok {
-				return false
-			}
-			sym := ctx.Refs.ResolveInFile(n)
-			if sym == nil {
-				return false
-			}
-			idx, ok := symToIdx[sym]
-			if !ok {
-				return false
-			}
-			state := &states[idx]
-			// References inside a type parameter's own declaration (e.g. a
-			// self-referential constraint like `T extends Foo<T>`) don't count.
-			if state.decl == activeTypeParam || state.count >= 2 {
-				return false
-			}
-			if isDirectGenericTypeArgumentUsage(n) {
-				state.count = 2
-				pending--
-				return pending == 0
-			}
-			state.count++
-			if state.count >= 2 {
-				pending--
-				return pending == 0
-			}
+		sym := ctx.Refs.ResolveInFile(n)
+		if sym == nil {
 			return false
 		}
-		return n.ForEachChild(visit)
-	}
-
-	for _, tp := range container.TypeParameters() {
-		activeTypeParam = tp
-		if visit(tp) {
-			return astTypeParamRepeats{symToIdx: symToIdx, states: states}
+		idx, ok := symToIdx[sym]
+		if !ok {
+			return false
 		}
-	}
-	activeTypeParam = nil
-	if !ast.IsClassLike(container) {
-		for _, param := range container.Parameters() {
-			if visit(param) {
-				return astTypeParamRepeats{symToIdx: symToIdx, states: states}
-			}
+		state := &states[idx]
+		// References inside a type parameter's own declaration (e.g. a
+		// self-referential constraint like `T extends Foo<T>`) don't count.
+		if state.decl == activeTypeParam || state.count >= 2 {
+			return false
 		}
-		if returnType := container.Type(); returnType != nil {
-			visit(returnType)
+		if isDirectGenericTypeArgumentUsage(n) {
+			state.count = 2
+			pending--
+			return pending == 0
 		}
-	} else if clauses := utils.GetHeritageClauses(container); clauses != nil {
-		for _, clause := range clauses.Nodes {
-			if visit(clause) {
-				return astTypeParamRepeats{symToIdx: symToIdx, states: states}
-			}
+		state.count++
+		if state.count >= 2 {
+			pending--
+			return pending == 0
 		}
-	}
+		return false
+	})
 	return astTypeParamRepeats{symToIdx: symToIdx, states: states}
 }
 
@@ -2039,47 +2060,17 @@ func isTypeParameterRepeatedInAST(ctx rule.RuleContext, typeParamNode *ast.Node,
 		return false
 	}
 	name := sym.Name()
-	cutoff := declaringSignatureEnd(container)
 	total := 0
-	var visit func(*ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if n == nil || n.Pos() > cutoff {
+	return walkDeclaringSignatureIdentifiers(container, typeParamNode, func(n *ast.Node, _ *ast.Node) bool {
+		if n.AsIdentifier().Text != name || ctx.Refs.ResolveInFile(n) != sym {
 			return false
 		}
-		if n.Kind == ast.KindIdentifier {
-			if n.AsIdentifier().Text != name || ctx.Refs.ResolveInFile(n) != sym {
-				return false
-			}
-			if isDirectGenericTypeArgumentUsage(n) {
-				return true
-			}
-			total++
-			return total >= 2
-		}
-		return n.ForEachChild(visit)
-	}
-	for _, tp := range container.TypeParameters() {
-		if tp != typeParamNode && visit(tp) {
+		if isDirectGenericTypeArgumentUsage(n) {
 			return true
 		}
-	}
-	if !ast.IsClassLike(container) {
-		for _, param := range container.Parameters() {
-			if visit(param) {
-				return true
-			}
-		}
-		if returnType := container.Type(); returnType != nil && visit(returnType) {
-			return true
-		}
-	} else if clauses := utils.GetHeritageClauses(container); clauses != nil {
-		for _, clause := range clauses.Nodes {
-			if visit(clause) {
-				return true
-			}
-		}
-	}
-	return false
+		total++
+		return total >= 2
+	})
 }
 
 // declaringSignatureEnd returns the position past which a reference no

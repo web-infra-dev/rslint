@@ -334,72 +334,22 @@ var NoGlobalAssignRule = rule.Rule{
 			pending = append(pending, pendingGlobalReport{node: node, message: cache.message})
 		}
 
-		checkDeferred := func(node *ast.Node) {
-			checkNode(node, true, true)
-		}
-
-		checkTarget := func(target *ast.Node, allowDestructuring bool) {
-			if target == nil {
+		listeners := make(rule.RuleListeners, 6)
+		utils.AddDirectWriteTargetListeners(listeners, func(node *ast.Node, isBareTarget bool) {
+			checkNode(node, !isBareTarget, !isBareTarget)
+		})
+		listeners[ast.KindEndOfFile] = func(*ast.Node) {
+			if len(pending) == 0 {
 				return
 			}
-			if target.Kind == ast.KindIdentifier {
-				checkNode(target, false, false)
-				return
+			slices.SortStableFunc(pending, func(a, b pendingGlobalReport) int {
+				return cmp.Compare(a.node.Pos(), b.node.Pos())
+			})
+			for _, report := range pending {
+				ctx.ReportNode(report.node, report.message)
 			}
-			if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
-				return
-			}
-			utils.ForEachDirectWriteTarget(target, allowDestructuring, checkDeferred)
+			pending = nil
 		}
-
-		checkForInOf := func(node *ast.Node) {
-			stmt := node.AsForInOrOfStatement()
-			if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
-				return
-			}
-			checkTarget(stmt.Initializer, true)
-		}
-
-		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary == nil || binary.OperatorToken == nil {
-					return
-				}
-				op := binary.OperatorToken.Kind
-				if !ast.IsAssignmentOperator(op) {
-					return
-				}
-				checkTarget(binary.Left, op == ast.KindEqualsToken)
-			},
-			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
-				prefix := node.AsPrefixUnaryExpression()
-				if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
-					return
-				}
-				checkTarget(prefix.Operand, false)
-			},
-			ast.KindPostfixUnaryExpression: func(node *ast.Node) {
-				postfix := node.AsPostfixUnaryExpression()
-				if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
-					return
-				}
-				checkTarget(postfix.Operand, false)
-			},
-			ast.KindForInStatement: checkForInOf,
-			ast.KindForOfStatement: checkForInOf,
-			ast.KindEndOfFile: func(*ast.Node) {
-				if len(pending) == 0 {
-					return
-				}
-				slices.SortStableFunc(pending, func(a, b pendingGlobalReport) int {
-					return cmp.Compare(a.node.Pos(), b.node.Pos())
-				})
-				for _, report := range pending {
-					ctx.ReportNode(report.node, report.message)
-				}
-				pending = nil
-			},
-		}
+		return listeners
 	},
 }

@@ -1252,13 +1252,18 @@ func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
 		t.Fatalf("reported = %v, want [missingArrayKey]", reported)
 	}
 
-	// Directly assert O(1) parent-hop cost on isNodeInsideCounted at N=200 and N=2000.
-	measureHops := func(chainLen int) (checkedCalls int, totalHops int) {
+	// Directly assert O(1) range resolution on isNodeInside without walking
+	// Parent at N=200 and N=2000: detaching inner calls' Parent proves
+	// containment resolves purely by span, and temporarily pointing the
+	// disjoint trailing array's Parent at activeToArray proves a disjoint span
+	// rejects purely by range.
+	measureZeroParentWalk := func(chainLen int) int {
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
 			FileName: "/chained-hops.tsx",
 			PathKey:  "/chained-hops.tsx",
 		}, buildChain(chainLen), core.ScriptKindTSX)
 		var activeToArray *ast.Node
+		checkedCalls := 0
 		var visit ast.Visitor
 		visit = func(n *ast.Node) bool {
 			switch n.Kind {
@@ -1266,20 +1271,24 @@ func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
 				if isChildrenToArrayCall(n.AsCallExpression(), "React") {
 					activeToArray = n
 				} else if activeToArray != nil {
-					inside, hops := isNodeInsideCounted(n, activeToArray)
+					savedParent := n.Parent
+					n.Parent = nil
+					inside := isNodeInside(n, activeToArray)
+					n.Parent = savedParent
 					if !inside {
-						t.Fatalf("N=%d: expected inner call to be inside Children.toArray", chainLen)
+						t.Fatalf("N=%d: expected inner call to resolve inside Children.toArray without walking Parent", chainLen)
 					}
 					checkedCalls++
-					totalHops += hops
 				}
 			case ast.KindArrayLiteralExpression:
 				if activeToArray != nil {
-					inside, hops := isNodeInsideCounted(n, activeToArray)
+					savedParent := n.Parent
+					n.Parent = activeToArray
+					inside := isNodeInside(n, activeToArray)
+					n.Parent = savedParent
 					if inside {
-						t.Fatalf("N=%d: expected trailing array to be outside Children.toArray", chainLen)
+						t.Fatalf("N=%d: expected trailing array to resolve outside Children.toArray without walking Parent", chainLen)
 					}
-					totalHops += hops
 					activeToArray = nil
 				}
 			}
@@ -1287,16 +1296,13 @@ func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
 			return false
 		}
 		visit(file.AsNode())
-		return checkedCalls, totalHops
+		return checkedCalls
 	}
 
 	for _, n := range []int{200, 2000} {
-		checkedCalls, hops := measureHops(n)
+		checkedCalls := measureZeroParentWalk(n)
 		if checkedCalls != n+1 {
 			t.Fatalf("N=%d: checkedCalls = %d, want %d", n, checkedCalls, n+1)
-		}
-		if hops != 0 {
-			t.Fatalf("N=%d: expected 0 parent-chain hops via O(1) span check, got %d", n, hops)
 		}
 	}
 }

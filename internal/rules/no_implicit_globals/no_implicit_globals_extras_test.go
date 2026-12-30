@@ -1,11 +1,18 @@
 package no_implicit_globals
 
 import (
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/rules/no_undef"
 )
 
 // TestNoImplicitGlobalsExtras locks in branches and edge shapes that the
@@ -795,4 +802,158 @@ func withScriptDefaults[T rule_tester.ValidTestCase | rule_tester.InvalidTestCas
 		}
 	}
 	return cases
+}
+
+// TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite verifies that
+// pending destructuring reports flush before each bare write so bare writes
+// (both after a destructuring statement and nested inside computed keys or
+// default initializers) emit immediately in traversal order and precede
+// no-undef at the same position.
+func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		code   string
+		target string
+	}{
+		{name: "bare then bare", code: "a = 1;\nb = 2;\n", target: "b = 2"},
+		{name: "destructuring then bare", code: "[a] = [1];\nb = 2;\n", target: "b = 2"},
+		{name: "computed key inside destructuring", code: `({[key = "x"]: value} = {x: 1});`, target: `key = "x"`},
+		{name: "default initializer inside destructuring", code: `let x; [a, x = (b = 1)] = [];`, target: "b = 1"},
+		{name: "non-null direct target", code: "foo! = 1;\n", target: "foo! = 1"},
+	}
+
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			targetPos := strings.Index(tc.code, tc.target)
+			if targetPos < 0 {
+				t.Fatalf("target %q not found in %q", tc.target, tc.code)
+			}
+
+			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+			program, sourceFile, err := helper.CreateTestProgram(tc.code, "file.ts", "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program:     lintprogram.NewFromCompiler(program),
+				File:        sourceFile.FileName().AsString(),
+				HasTypeInfo: true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{
+						{
+							Name:        NoImplicitGlobalsRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								return NoImplicitGlobalsRule.Run(ctx, nil)
+							},
+						},
+						{
+							Name:        no_undef.NoUndefRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								return no_undef.NoUndefRule.Run(ctx, nil)
+							},
+						},
+					}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(d rule.RuleDiagnostic) {
+						diagnostics = append(diagnostics, d)
+					},
+				},
+			})
+
+			linter.StableSortDiagnosticsByFileAndStart(diagnostics)
+			var rulesAtTarget []string
+			for _, d := range diagnostics {
+				if d.Range.Pos() == targetPos {
+					rulesAtTarget = append(rulesAtTarget, d.RuleName)
+				}
+			}
+			want := []string{NoImplicitGlobalsRule.Name, no_undef.NoUndefRule.Name}
+			if !slices.Equal(rulesAtTarget, want) {
+				t.Fatalf("diagnostic order at %q (pos %d) = %v, want %v (all=%v)", tc.target, targetPos, rulesAtTarget, want, diagnostics)
+			}
+		})
+	}
+}
+
+// TestNoImplicitGlobalsLargeComputedKeyDestructuringOrder exercises a wide
+// destructuring assignment with 256 interleaved computed-key writes and
+// destructuring targets, asserting exact count and raw source-order emission.
+func TestNoImplicitGlobalsLargeComputedKeyDestructuringOrder(t *testing.T) {
+	t.Parallel()
+
+	const count = 256
+	var sb strings.Builder
+	sb.WriteString("({")
+	keyStarts := make([]int, count)
+	for i := range count {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('[')
+		keyStarts[i] = sb.Len()
+		fmt.Fprintf(&sb, "k%d = %d]: v%d", i, i, i)
+	}
+	sb.WriteString("} = {});\n")
+	code := sb.String()
+
+	helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+	program, sourceFile, err := helper.CreateTestProgram(code, "file.ts", "tsconfig.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+	}
+	var diagnostics []rule.RuleDiagnostic
+	linter.LintSingleFile(linter.LintSingleFileOptions{
+		Program:     lintprogram.NewFromCompiler(program),
+		File:        sourceFile.FileName().AsString(),
+		HasTypeInfo: true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{
+				{
+					Name:        NoImplicitGlobalsRule.Name,
+					Environment: env,
+					Severity:    rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						return NoImplicitGlobalsRule.Run(ctx, nil)
+					},
+				},
+			}
+		},
+		Consumer: rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		},
+	})
+
+	if len(diagnostics) != count*2 {
+		t.Fatalf("diagnostics = %d, want %d", len(diagnostics), count*2)
+	}
+	for i := range count {
+		if got := diagnostics[2*i].Range.Pos(); got != keyStarts[i] {
+			t.Fatalf("diag[%d] (k%d) pos = %d, want %d", 2*i, i, got, keyStarts[i])
+		}
+		if got := diagnostics[2*i+1].Range.Pos(); got != 1 {
+			t.Fatalf("diag[%d] (v%d) pos = %d, want 1", 2*i+1, i, got)
+		}
+	}
 }

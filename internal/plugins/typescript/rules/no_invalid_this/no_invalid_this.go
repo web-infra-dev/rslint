@@ -5,6 +5,7 @@ import (
 
 	"github.com/web-infra-dev/rslint/internal/rule"
 	no_invalid_this_core "github.com/web-infra-dev/rslint/internal/rules/no_invalid_this"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 //go:embed no_invalid_this.schema.json
@@ -37,6 +38,9 @@ var NoInvalidThisRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		return nil
+	}
 	opts := no_invalid_this_core.ParseOptions(options)
 	if ctx.LanguageOptions.SourceType == "" {
 		// The upstream TypeScript RuleTester defaults to module semantics.
@@ -45,5 +49,5 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	engineOptions := no_invalid_this_core.TypeScriptEngineOptions(ctx, opts)
 	engineOptions.FieldFrameScopedToValue = false
-	return no_invalid_this_core.BuildListeners(ctx, engineOptions)
+	return no_invalid_this_core.BuildListenersChecked(ctx, engineOptions)
 }

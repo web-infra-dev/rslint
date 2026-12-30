@@ -481,8 +481,14 @@ func IsArrayMethodCallWithPredicate(ctx rule.RuleContext, node *ast.CallExpressi
 	if node == nil || ctx.TypeChecker == nil {
 		return false
 	}
-	callee := utils.ESTreeCallCallee(node.Expression)
-	if callee == nil || !ast.IsAccessExpression(callee) {
+	return IsArrayMethodCalleeWithPredicate(ctx, utils.ESTreeCallCallee(node.Expression))
+}
+
+// IsArrayMethodCalleeWithPredicate checks an already-unwrapped call callee
+// (produced by utils.ESTreeCallCallee) for an array predicate method call,
+// letting callers that pre-filter non-access callees avoid unwrapping twice.
+func IsArrayMethodCalleeWithPredicate(ctx rule.RuleContext, callee *ast.Node) bool {
+	if ctx.TypeChecker == nil || callee == nil || !ast.IsAccessExpression(callee) {
 		return false
 	}
 

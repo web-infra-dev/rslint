@@ -234,15 +234,6 @@ const (
 		checker.TypeFlagsAny |
 		checker.TypeFlagsUnknown |
 		checker.TypeFlagsNonPrimitive
-
-	// Intrinsic types whose apparent type never resolves a `"then"` property.
-	// TypeFlagsUnknown and TypeFlagsNonPrimitive are excluded because their
-	// apparent type can be emptyObjectType, which inherits augmented Object.then.
-	neverThenableTypeFlags = checker.TypeFlagsVoid |
-		checker.TypeFlagsUndefined |
-		checker.TypeFlagsNull |
-		checker.TypeFlagsNever |
-		checker.TypeFlagsAny
 )
 
 // noMisusedPromisesChecker holds all per-file state so listeners share a single
@@ -302,7 +293,7 @@ func (c *noMisusedPromisesChecker) isNonCallableType(t *checker.Type) bool {
 
 func (c *noMisusedPromisesChecker) isNotThenableByFlags(t *checker.Type) bool {
 	flags := checker.Type_flags(t)
-	if flags&neverThenableTypeFlags != 0 {
+	if flags&utils.NeverThenableTypeFlags != 0 {
 		return true
 	}
 	switch {
@@ -457,21 +448,17 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 	if expr.Arguments == nil || len(expr.Arguments.Nodes) == 0 {
 		return
 	}
-	// Fast-reject direct non-member calls (e.g. foo(cb), super(), import())
-	// without entering IsArrayMethodCallWithPredicate or probing globals.
-	calleeKind := expr.Expression.Kind
-	if calleeKind != ast.KindPropertyAccessExpression &&
-		calleeKind != ast.KindElementAccessExpression &&
-		calleeKind != ast.KindParenthesizedExpression &&
-		calleeKind != ast.KindAsExpression &&
-		calleeKind != ast.KindSatisfiesExpression {
+	// Fast-reject non-member calls (e.g. foo(cb), super(), import())
+	// without entering IsArrayMethodCalleeWithPredicate or probing globals.
+	callee := utils.ESTreeCallCallee(expr.Expression)
+	if callee == nil || !ast.IsAccessExpression(callee) {
 		return
 	}
 	callback := expr.Arguments.Nodes[0]
 	if c.isGuaranteedNonCallable(callback) {
 		return
 	}
-	if !typescriptutil.IsArrayMethodCallWithPredicate(c.ctx, expr) {
+	if !typescriptutil.IsArrayMethodCalleeWithPredicate(c.ctx, callee) {
 		return
 	}
 	if c.returnsThenable(callback) {

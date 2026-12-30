@@ -6,13 +6,9 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"unicode/utf8"
-	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
-	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 
@@ -219,109 +215,24 @@ func (s *Server) refreshWatchedDiagnostics(update watchedFilesUpdate) {
 	}
 }
 
-// lspPositionCursor caches the active source file's line starts and a
-// monotonic per-line byte->UTF-16 column cursor across diagnostics in the same
-// file, avoiding redundant binary searches and quadratic UTF-16 scans on
-// long/minified lines.
-type lspPositionCursor struct {
-	hasFile      bool
-	text         string
-	lineMap      []core.TextPos
-	lastLine     int
-	lineBytePos  int
-	lineUTF16Col int
-}
-
-func (c *lspPositionCursor) bind(sourceFile ast.SourceFileLike) {
-	if sourceFile == nil {
-		c.hasFile = false
-		c.text = ""
-		c.lineMap = nil
-		return
-	}
-	text := sourceFile.Text()
-	if c.hasFile && len(text) == len(c.text) && (len(text) == 0 || unsafe.StringData(text) == unsafe.StringData(c.text)) {
-		return
-	}
-	c.hasFile = true
-	c.text = text
-	c.lineMap = scanner.GetECMALineStarts(sourceFile)
-	c.lastLine = 0
-	if len(c.lineMap) > 0 {
-		c.lineBytePos = int(c.lineMap[0])
-	} else {
-		c.lineBytePos = 0
-	}
-	c.lineUTF16Col = 0
-}
-
-func (c *lspPositionCursor) position(sourceFile ast.SourceFileLike, pos int, editorHasBOM bool) lsproto.Position {
+func sourcePositionToLSPWithCursor(cursor *utils.LineColumnCursor, sourceFile ast.SourceFileLike, pos int, editorHasBOM bool) lsproto.Position {
 	if pos == -1 {
 		return lsproto.Position{}
 	}
-	c.bind(sourceFile)
-	line, character := c.lineAndUTF16Column(sourceFile, pos)
+	line, character := cursor.LineAndUTF16Column(sourceFile, pos)
 	if editorHasBOM && line == 0 {
 		character++
 	}
 	return lsproto.Position{Line: uint32(line), Character: uint32(character)}
 }
 
-func (c *lspPositionCursor) lineAndUTF16Column(sourceFile ast.SourceFileLike, pos int) (int, int) {
-	lineMap := c.lineMap
-	n := len(lineMap)
-	if n == 0 || pos < 0 || pos > len(c.text) {
-		line, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, pos)
-		return line, int(col)
-	}
-	line := c.lastLine
-	switch {
-	case line < n && pos >= int(lineMap[line]) && (line+1 == n || pos < int(lineMap[line+1])):
-	case line+1 < n && pos >= int(lineMap[line+1]) && (line+2 == n || pos < int(lineMap[line+2])):
-		line++
-		c.lastLine = line
-		c.lineBytePos = int(lineMap[line])
-		c.lineUTF16Col = 0
-	default:
-		line = scanner.ComputeLineOfPosition(lineMap, pos)
-		if line < 0 || pos < int(lineMap[line]) {
-			l, col := scanner.GetECMALineAndUTF16CharacterOfPosition(sourceFile, pos)
-			return l, int(col)
-		}
-		if line != c.lastLine {
-			c.lastLine = line
-			c.lineBytePos = int(lineMap[line])
-			c.lineUTF16Col = 0
-		}
-	}
-	if pos == c.lineBytePos {
-		return line, c.lineUTF16Col
-	}
-	if pos < len(c.text) && !utf8.RuneStart(c.text[pos]) {
-		return line, int(core.UTF16Len(c.text[int(lineMap[line]):pos]))
-	}
-	if pos > c.lineBytePos {
-		c.lineUTF16Col += int(core.UTF16Len(c.text[c.lineBytePos:pos]))
-		c.lineBytePos = pos
-		return line, c.lineUTF16Col
-	}
-	lineStart := int(lineMap[line])
-	if c.lineBytePos-pos <= pos-lineStart {
-		c.lineUTF16Col -= int(core.UTF16Len(c.text[pos:c.lineBytePos]))
-	} else {
-		c.lineUTF16Col = int(core.UTF16Len(c.text[lineStart:pos]))
-	}
-	c.lineBytePos = pos
-	return line, c.lineUTF16Col
-}
-
 func convertRuleDiagnosticsToLSP(diagnostics []rule.RuleDiagnostic, editorHasBOM bool) []*lsproto.Diagnostic {
 	lspDiagnostics := make([]*lsproto.Diagnostic, 0, len(diagnostics))
-	var cursor lspPositionCursor
+	var cursor utils.LineColumnCursor
 	for _, diagnostic := range diagnostics {
 		lspDiagnostics = append(lspDiagnostics, convertRuleDiagnosticToLSPWithRange(diagnostic, lsproto.Range{
-			Start: cursor.position(diagnostic.SourceFile, diagnostic.Range.Pos(), editorHasBOM),
-			End:   cursor.position(diagnostic.SourceFile, diagnostic.Range.End(), editorHasBOM),
+			Start: sourcePositionToLSPWithCursor(&cursor, diagnostic.SourceFile, diagnostic.Range.Pos(), editorHasBOM),
+			End:   sourcePositionToLSPWithCursor(&cursor, diagnostic.SourceFile, diagnostic.Range.End(), editorHasBOM),
 		}))
 	}
 	return lspDiagnostics

@@ -51,88 +51,30 @@ var NoConstAssignRule = rule.Rule{
 		// source order with zero overhead on clean files and bare targets.
 		var pending []*ast.Node
 
-		checkDirect := func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 6)
+		utils.AddDirectWriteTargetListeners(listeners, func(node *ast.Node, isBareTarget bool) {
 			symbol := ruleCtx.Refs.ResolveInFile(node)
 			if !isConstantBindingSymbol(symbol, ruleCtx.SourceFile) {
 				return
 			}
-			if len(pending) == 0 {
+			if isBareTarget && len(pending) == 0 {
 				ruleCtx.ReportNode(node, buildConstMessage(node.Text()))
 				return
 			}
 			pending = append(pending, node)
-		}
-
-		checkDeferred := func(node *ast.Node) {
-			symbol := ruleCtx.Refs.ResolveInFile(node)
-			if !isConstantBindingSymbol(symbol, ruleCtx.SourceFile) {
+		})
+		listeners[ast.KindEndOfFile] = func(*ast.Node) {
+			if len(pending) == 0 {
 				return
 			}
-			pending = append(pending, node)
-		}
-
-		checkTarget := func(target *ast.Node, allowDestructuring bool) {
-			if target == nil {
-				return
+			slices.SortStableFunc(pending, func(a, b *ast.Node) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+			for _, node := range pending {
+				ruleCtx.ReportNode(node, buildConstMessage(node.Text()))
 			}
-			if target.Kind == ast.KindIdentifier {
-				checkDirect(target)
-				return
-			}
-			if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
-				return
-			}
-			utils.ForEachDirectWriteTarget(target, allowDestructuring, checkDeferred)
+			pending = nil
 		}
-
-		checkForInOf := func(node *ast.Node) {
-			stmt := node.AsForInOrOfStatement()
-			if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
-				return
-			}
-			checkTarget(stmt.Initializer, true)
-		}
-
-		return rule.RuleListeners{
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binary := node.AsBinaryExpression()
-				if binary == nil || binary.OperatorToken == nil {
-					return
-				}
-				op := binary.OperatorToken.Kind
-				if !ast.IsAssignmentOperator(op) {
-					return
-				}
-				checkTarget(binary.Left, op == ast.KindEqualsToken)
-			},
-			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
-				prefix := node.AsPrefixUnaryExpression()
-				if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
-					return
-				}
-				checkTarget(prefix.Operand, false)
-			},
-			ast.KindPostfixUnaryExpression: func(node *ast.Node) {
-				postfix := node.AsPostfixUnaryExpression()
-				if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
-					return
-				}
-				checkTarget(postfix.Operand, false)
-			},
-			ast.KindForInStatement: checkForInOf,
-			ast.KindForOfStatement: checkForInOf,
-			ast.KindEndOfFile: func(*ast.Node) {
-				if len(pending) == 0 {
-					return
-				}
-				slices.SortStableFunc(pending, func(a, b *ast.Node) int {
-					return cmp.Compare(a.Pos(), b.Pos())
-				})
-				for _, node := range pending {
-					ruleCtx.ReportNode(node, buildConstMessage(node.Text()))
-				}
-				pending = nil
-			},
-		}
+		return listeners
 	},
 }

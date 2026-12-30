@@ -195,7 +195,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if guardDecoratorMetadata {
 		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 	}
-	if ruleCtx.SourceFile != nil && ruleCtx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ruleCtx.SourceFile.Text(), '<') >= 0 {
+	if utils.SourceFileMayHaveJSX(ruleCtx.SourceFile) {
 		jsx := scopeanalysis.JSXRuntimeFor(ruleCtx)
 		if !jsx.Automatic {
 			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }

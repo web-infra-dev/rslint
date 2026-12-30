@@ -2299,58 +2299,6 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 			}
 			return false
 
-		case ast.KindNumericLiteral,
-			ast.KindBigIntLiteral,
-			ast.KindStringLiteral,
-			ast.KindNoSubstitutionTemplateLiteral,
-			ast.KindRegularExpressionLiteral,
-			ast.KindPrivateIdentifier,
-			ast.KindTrueKeyword,
-			ast.KindFalseKeyword,
-			ast.KindNullKeyword,
-			ast.KindThisKeyword,
-			ast.KindSuperKeyword,
-			ast.KindJsxText,
-			ast.KindJsxTextAllWhiteSpaces,
-			ast.KindEmptyStatement,
-			ast.KindDebuggerStatement,
-			ast.KindEndOfFile,
-			ast.KindJSDoc:
-			return false
-
-		case ast.KindPropertyAccessExpression:
-			if pa := node.AsPropertyAccessExpression(); pa != nil {
-				walk(pa.Expression)
-			}
-			return false
-
-		case ast.KindPropertyAssignment:
-			if pa := node.AsPropertyAssignment(); pa != nil {
-				if mods := pa.Modifiers(); mods != nil {
-					for _, mod := range mods.Nodes {
-						walk(mod)
-					}
-				}
-				if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-					walk(name)
-				}
-				walk(pa.Type)
-				walk(pa.Initializer)
-			}
-			return false
-
-		case ast.KindQualifiedName:
-			if qn := node.AsQualifiedName(); qn != nil {
-				walk(qn.Left)
-			}
-			return false
-
-		case ast.KindJsxAttribute:
-			if attr := node.AsJsxAttribute(); attr != nil {
-				walk(attr.Initializer)
-			}
-			return false
-
 		case ast.KindExportDeclaration:
 			collectLocalExportTargets(refs, node, localExportTargets)
 
@@ -2364,7 +2312,7 @@ func collectSymbolUsages(refs *rule.RefStore, sourceFile *ast.Node, usages map[*
 			}
 		}
 
-		node.ForEachChild(walk)
+		utils.VisitReferenceChildren(node, walk)
 		return false
 	}
 	walk(sourceFile)

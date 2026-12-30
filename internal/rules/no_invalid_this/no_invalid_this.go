@@ -143,10 +143,12 @@ func BuildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
 		return nil
 	}
-	return buildListeners(ctx, eo)
+	return BuildListenersChecked(ctx, eo)
 }
 
-func buildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
+// BuildListenersChecked builds the `this`-validity listeners assuming the
+// caller has already checked utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this").
+func BuildListenersChecked(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	sf := ctx.SourceFile
 
 	msg := rule.RuleMessage{
@@ -225,7 +227,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return nil
 	}
 	opts := ParseOptions(options)
-	return buildListeners(ctx, CoreEngineOptions(ctx, opts))
+	return BuildListenersChecked(ctx, CoreEngineOptions(ctx, opts))
 }
 
 // computeFunctionValid produces the `this`-validity flag pushed when a

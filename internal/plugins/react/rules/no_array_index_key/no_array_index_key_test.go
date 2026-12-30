@@ -1228,8 +1228,9 @@ func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
 		t.Fatalf("chained .concat(<Row key={i} />) inside map reported %d diagnostics, want %d", got, chainLen)
 	}
 
-	// Directly assert O(N) parent-hop growth on enclosingIndexLookup at N=200 vs N=2000.
-	measureHops := func(n int) int {
+	// Directly assert O(N) memoized growth on enclosingIndexLookup at N=200 vs
+	// N=2000 by counting getIndexParam probes across chained CallExpression ancestors.
+	measureProbes := func(n int) int {
 		var sb strings.Builder
 		sb.WriteString("const el = xs.map((x, i) => []")
 		for range n {
@@ -1240,8 +1241,10 @@ func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
 			FileName: "/chained-hops.tsx",
 			PathKey:  "/chained-hops.tsx",
 		}, sb.String(), core.ScriptKindTSX)
+		probes := 0
 		lookup := enclosingIndexLookup{
 			getIndexParam: func(call *ast.CallExpression) string {
+				probes++
 				if call.Expression != nil && call.Expression.Kind == ast.KindPropertyAccessExpression {
 					name := call.Expression.AsPropertyAccessExpression().Name()
 					if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "map" {
@@ -1251,16 +1254,14 @@ func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
 				return ""
 			},
 		}
-		totalHops := 0
 		attrs := 0
 		var visit ast.Visitor
 		visit = func(node *ast.Node) bool {
 			if node.Kind == ast.KindJsxAttribute {
-				head, hops := lookup.lookupCounted(node)
+				head := lookup.lookup(node)
 				if head == nil || head.name != "i" {
 					t.Fatalf("N=%d: expected enclosing index param 'i', got %+v", n, head)
 				}
-				totalHops += hops
 				attrs++
 			}
 			node.ForEachChild(visit)
@@ -1270,13 +1271,13 @@ func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
 		if attrs != n {
 			t.Fatalf("N=%d: visited %d JsxAttribute nodes, want %d", n, attrs, n)
 		}
-		return totalHops
+		return probes
 	}
 
-	hops200 := measureHops(200)
-	hops2000 := measureHops(2000)
+	probes200 := measureProbes(200)
+	probes2000 := measureProbes(2000)
 	// Quadratic traversal would grow ~100x from N=200 to N=2000; memoized O(N) grows ~10x.
-	if hops2000 > hops200*12 {
-		t.Fatalf("enclosingIndexLookup parent hops grew super-linearly: N=200 took %d hops, N=2000 took %d hops", hops200, hops2000)
+	if probes2000 > probes200*12 {
+		t.Fatalf("enclosingIndexLookup CallExpression probes grew super-linearly: N=200 took %d probes, N=2000 took %d probes", probes200, probes2000)
 	}
 }

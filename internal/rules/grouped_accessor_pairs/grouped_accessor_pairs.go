@@ -36,7 +36,6 @@ func parseOptions(options []any) Options {
 }
 
 type accessorGroup struct {
-	key         accessor.Key
 	getterIndex int
 	setterIndex int
 	getterCount int
@@ -73,71 +72,28 @@ func reportPair(ctx rule.RuleContext, headLocator *utils.FunctionHeadRangeLocato
 }
 
 func checkList(ctx rule.RuleContext, headLocator *utils.FunctionHeadRangeLocator, members []*ast.Node, opts Options, include func(*ast.Node) bool) {
-	var groups []accessorGroup
-	var staticIndex map[accessor.StaticGroupKey]int
-	var dynamicIndices []int
+	var grouper accessor.Grouper[accessorGroup]
 	for index, member := range members {
 		if !include(member) || (member.Kind != ast.KindGetAccessor && member.Kind != ast.KindSetAccessor) {
 			continue
 		}
-		key := accessor.MakeKey(member)
-		groupIndex := -1
-		if sk, ok := key.StaticGroupKey(ctx.SourceFile); ok {
-			if staticIndex != nil {
-				if idx, found := staticIndex[sk]; found {
-					groupIndex = idx
-				}
-			} else {
-				for i := range groups {
-					if accessor.KeysEqual(ctx.SourceFile, groups[i].key, key) {
-						groupIndex = i
-						break
-					}
-				}
-			}
-			if groupIndex < 0 {
-				groupIndex = len(groups)
-				groups = append(groups, accessorGroup{key: key})
-				if staticIndex != nil {
-					staticIndex[sk] = groupIndex
-				} else if len(groups) >= 4 {
-					staticIndex = make(map[accessor.StaticGroupKey]int, len(groups)+4)
-					for i := range groups {
-						if prevKey, prevOK := groups[i].key.StaticGroupKey(ctx.SourceFile); prevOK {
-							staticIndex[prevKey] = i
-						}
-					}
-				}
-			}
-		} else {
-			for _, idx := range dynamicIndices {
-				if accessor.KeysEqual(ctx.SourceFile, groups[idx].key, key) {
-					groupIndex = idx
-					break
-				}
-			}
-			if groupIndex < 0 {
-				groupIndex = len(groups)
-				groups = append(groups, accessorGroup{key: key})
-				dynamicIndices = append(dynamicIndices, groupIndex)
-			}
-		}
+		group := grouper.Group(ctx.SourceFile, accessor.MakeKey(member), false)
 		if member.Kind == ast.KindGetAccessor {
-			if groups[groupIndex].getterCount == 0 {
-				groups[groupIndex].getterIndex = index
+			if group.getterCount == 0 {
+				group.getterIndex = index
 			}
-			groups[groupIndex].getterCount++
+			group.getterCount++
 		} else {
-			if groups[groupIndex].setterCount == 0 {
-				groups[groupIndex].setterIndex = index
+			if group.setterCount == 0 {
+				group.setterIndex = index
 			}
-			groups[groupIndex].setterCount++
+			group.setterCount++
 		}
 	}
 
-	for _, group := range groups {
+	grouper.ForEach(func(group *accessorGroup) {
 		if group.getterCount != 1 || group.setterCount != 1 {
-			continue
+			return
 		}
 		getterIndex := group.getterIndex
 		setterIndex := group.setterIndex
@@ -147,13 +103,13 @@ func checkList(ctx rule.RuleContext, headLocator *utils.FunctionHeadRangeLocator
 		}
 		if latterIndex-formerIndex > 1 {
 			reportPair(ctx, headLocator, "notGrouped", members[formerIndex], members[latterIndex])
-			continue
+			return
 		}
 		if (opts.Order == "getBeforeSet" && getterIndex > setterIndex) ||
 			(opts.Order == "setBeforeGet" && setterIndex > getterIndex) {
 			reportPair(ctx, headLocator, "invalidOrder", members[formerIndex], members[latterIndex])
 		}
-	}
+	})
 }
 
 func concreteAccessor(member *ast.Node) bool {

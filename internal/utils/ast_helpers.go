@@ -11,6 +11,15 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 )
 
+// SourceFileMayHaveJSX reports whether sf can contain any JSX syntax node.
+//
+// Every tsgo JSX parse entry point requires both core.LanguageVariantJSX
+// (false for .ts/.mts/.cts/.d.ts files) and a '<' byte in the source text.
+// Returning false guarantees sf contains no JSX nodes without walking the AST.
+func SourceFileMayHaveJSX(sf *ast.SourceFile) bool {
+	return sf != nil && sf.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(sf.Text(), '<') >= 0
+}
+
 // skipTransparentKinds matches parentheses + TS type assertions.
 const skipTransparentKinds = ast.OEKParentheses | ast.OEKAssertions
 

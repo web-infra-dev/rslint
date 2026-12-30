@@ -1,21 +1,14 @@
 package reactutil
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
 // SourceFileMayHaveJSX reports whether sf can contain any JSX syntax node.
-//
-// Every tsgo JSX parse entry point requires both core.LanguageVariantJSX
-// (false for .ts/.mts/.cts/.d.ts files) and a '<' byte in the source text.
-// Returning false guarantees sf contains no JSX nodes without walking the AST.
 func SourceFileMayHaveJSX(sf *ast.SourceFile) bool {
-	return sf != nil && sf.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(sf.Text(), '<') >= 0
+	return utils.SourceFileMayHaveJSX(sf)
 }
 
 // GetJsxStringLiteralValue returns a direct JSX attribute string literal as
