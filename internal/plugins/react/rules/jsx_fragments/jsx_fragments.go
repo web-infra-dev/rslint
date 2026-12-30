@@ -48,30 +48,26 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// In element mode on React >= 16.2, only shorthand JSX fragments can
 	// report; standard JSX elements never need inspection or import scanning.
 	if !reactVersionTooOld && mode == modeElement {
-		var openFragLong, closeFragLong string
-		preferPragmaMsg := rule.RuleMessage{
-			Id:          "preferPragma",
-			Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
-			Data: map[string]string{
-				"react":    reactPragma,
-				"fragment": fragmentPragma,
-			},
-		}
 		return rule.RuleListeners{
 			ast.KindJsxFragment: func(node *ast.Node) {
+				preferPragmaMsg := rule.RuleMessage{
+					Id:          "preferPragma",
+					Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
+					Data: map[string]string{
+						"react":    reactPragma,
+						"fragment": fragmentPragma,
+					},
+				}
 				fragment := node.AsJsxFragment()
 				if fragment.OpeningFragment == nil || fragment.ClosingFragment == nil {
 					ctx.ReportNode(node, preferPragmaMsg)
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(node, preferPragmaMsg, func() []rule.RuleFix {
-					if openFragLong == "" {
-						openFragLong = "<" + reactPragma + "." + fragmentPragma + ">"
-						closeFragLong = "</" + reactPragma + "." + fragmentPragma + ">"
-					}
+					openTag, closeTag := elementFragmentTags(reactPragma, fragmentPragma)
 					return []rule.RuleFix{
-						rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
-						rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
+						rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openTag),
+						rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeTag),
 					}
 				})
 			},
@@ -220,6 +216,13 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 	return listeners
+}
+
+func elementFragmentTags(reactPragma, fragmentPragma string) (string, string) {
+	if reactPragma == "React" && fragmentPragma == "Fragment" {
+		return "<React.Fragment>", "</React.Fragment>"
+	}
+	return "<" + reactPragma + "." + fragmentPragma + ">", "</" + reactPragma + "." + fragmentPragma + ">"
 }
 
 func parseMode(options []any) string {
