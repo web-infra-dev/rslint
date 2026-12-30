@@ -2,6 +2,7 @@ package return_await
 
 import (
 	_ "embed"
+	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -73,10 +74,28 @@ func parseReturnAwaitOption(options []any) ReturnAwaitOption {
 	return ReturnAwaitOptionInTryCatch
 }
 
-type scopeInfo struct {
-	hasAsync   bool
-	hasUsing   bool
-	owningFunc *ast.Node
+func isFunctionScopeNode(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindArrowFunction,
+		ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor:
+		return true
+	default:
+		return false
+	}
+}
+
+func findEnclosingFunction(node *ast.Node) *ast.Node {
+	for p := node.Parent; p != nil; p = p.Parent {
+		if isFunctionScopeNode(p) {
+			return p
+		}
+	}
+	return nil
 }
 
 type primitiveKind uint8
@@ -257,26 +276,25 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async") {
 			return nil
 		}
+		hasReturn := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return")
+		hasArrow := ctx.SourceFile == nil ||
+			len(ctx.SourceFile.Diagnostics()) != 0 ||
+			strings.Contains(ctx.SourceFile.Text(), "=>")
+		if !hasReturn && !hasArrow {
+			return nil
+		}
 		ruleCtx := ctx
 		option := parseReturnAwaitOption(options)
 		sourceFile := ruleCtx.SourceFile
 
-		var scopes []scopeInfo
+		var funcsWithUsing map[*ast.Node]struct{}
 		var primChecked, primThenable uint8
 
-		enterFunction := func(node *ast.Node) {
-			scopes = append(scopes, scopeInfo{
-				hasAsync:   ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync),
-				owningFunc: node,
-			})
-		}
-		exitFunction := func(_ *ast.Node) {
-			scopes = scopes[:len(scopes)-1]
-		}
-
-		affectsExplicitResourceManagement := func(node *ast.Node) bool {
-			currentScope := scopes[len(scopes)-1]
-			if !currentScope.hasUsing || !ast.IsBlock(currentScope.owningFunc.Body()) {
+		affectsExplicitResourceManagement := func(node *ast.Node, owningFunc *ast.Node) bool {
+			if funcsWithUsing == nil || owningFunc == nil {
+				return false
+			}
+			if _, ok := funcsWithUsing[owningFunc]; !ok || !ast.IsBlock(owningFunc.Body()) {
 				return false
 			}
 
@@ -292,7 +310,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				if currentScope.owningFunc == declarationScope {
+				if owningFunc == declarationScope {
 					break
 				}
 			}
@@ -372,7 +390,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		test := func(node *ast.Node) {
+		test := func(node *ast.Node, owningFunc *ast.Node) {
 			isAwait := ast.IsAwaitExpression(node)
 
 			var affectsErrorHandling bool
@@ -387,7 +405,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 				}
 				switch option {
 				case ReturnAwaitOptionErrorHandlingCorrectnessOnly, ReturnAwaitOptionInTryCatch:
-					affectsErrorHandling = affectsExplicitErrorHandling(node) || affectsExplicitResourceManagement(node)
+					affectsErrorHandling = affectsExplicitErrorHandling(node) || affectsExplicitResourceManagement(node, owningFunc)
 					affectsErrorHandlingKnown = true
 					if !affectsErrorHandling {
 						return
@@ -417,7 +435,7 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 
 			// At this point it's definitely a thenable.
 			if !affectsErrorHandlingKnown {
-				affectsErrorHandling = affectsExplicitErrorHandling(node) || affectsExplicitResourceManagement(node)
+				affectsErrorHandling = affectsExplicitErrorHandling(node) || affectsExplicitResourceManagement(node, owningFunc)
 			}
 			useAutoFix := !affectsErrorHandling
 
@@ -457,58 +475,59 @@ var ReturnAwaitRule = rule.CreateRule(rule.Rule{
 			}
 		}
 
-		var testEachPossiblyReturnedNode func(node *ast.Node)
-		testEachPossiblyReturnedNode = func(node *ast.Node) {
+		var testEachPossiblyReturnedNode func(node *ast.Node, owningFunc *ast.Node)
+		testEachPossiblyReturnedNode = func(node *ast.Node, owningFunc *ast.Node) {
 			node = ast.SkipParentheses(node)
 			if node.Kind == ast.KindConditionalExpression {
 				expr := node.AsConditionalExpression()
-				testEachPossiblyReturnedNode(expr.WhenFalse)
-				testEachPossiblyReturnedNode(expr.WhenTrue)
+				testEachPossiblyReturnedNode(expr.WhenFalse, owningFunc)
+				testEachPossiblyReturnedNode(expr.WhenTrue, owningFunc)
 			} else {
-				test(node)
+				test(node, owningFunc)
 			}
 		}
 
-		return rule.RuleListeners{
-			ast.KindArrowFunction:       enterFunction,
-			ast.KindFunctionDeclaration: enterFunction,
-			ast.KindFunctionExpression:  enterFunction,
-			ast.KindMethodDeclaration:   enterFunction,
-			ast.KindConstructor:         enterFunction,
-			ast.KindGetAccessor:         enterFunction,
-			ast.KindSetAccessor:         enterFunction,
-
-			rule.ListenerOnExit(ast.KindArrowFunction): func(node *ast.Node) {
+		listeners := make(rule.RuleListeners, 3)
+		if hasArrow {
+			listeners[ast.KindArrowFunction] = func(node *ast.Node) {
+				if !ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync) {
+					return
+				}
 				body := node.Body()
 				// Expression-bodied arrows have no ReturnStatement listener to
 				// apply the async-function guard for us.
-				if scopes[len(scopes)-1].hasAsync && !ast.IsBlock(body) {
-					testEachPossiblyReturnedNode(body)
+				if body != nil && !ast.IsBlock(body) {
+					testEachPossiblyReturnedNode(body, node)
 				}
-
-				exitFunction(node)
-			},
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-			rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunction,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):   exitFunction,
-			rule.ListenerOnExit(ast.KindConstructor):         exitFunction,
-			rule.ListenerOnExit(ast.KindGetAccessor):         exitFunction,
-			rule.ListenerOnExit(ast.KindSetAccessor):         exitFunction,
-
-			ast.KindVariableDeclarationList: func(node *ast.Node) {
-				if len(scopes) > 0 && node.Flags&ast.NodeFlagsUsing != 0 {
-					scopes[len(scopes)-1].hasUsing = true
+			}
+		}
+		if hasReturn {
+			if utils.SourceFileMayHaveIdentifier(sourceFile, "using") {
+				listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
+					if node.Flags&ast.NodeFlagsUsing == 0 {
+						return
+					}
+					if owningFunc := findEnclosingFunction(node); owningFunc != nil && ast.HasSyntacticModifier(owningFunc, ast.ModifierFlagsAsync) {
+						if funcsWithUsing == nil {
+							funcsWithUsing = make(map[*ast.Node]struct{})
+						}
+						funcsWithUsing[owningFunc] = struct{}{}
+					}
 				}
-			},
-
-			ast.KindReturnStatement: func(node *ast.Node) {
+			}
+			listeners[ast.KindReturnStatement] = func(node *ast.Node) {
 				expr := node.AsReturnStatement().Expression
-				if len(scopes) == 0 || !scopes[len(scopes)-1].hasAsync || expr == nil {
+				if expr == nil {
 					return
 				}
-
-				testEachPossiblyReturnedNode(expr)
-			},
+				owningFunc := findEnclosingFunction(node)
+				if owningFunc == nil || !ast.HasSyntacticModifier(owningFunc, ast.ModifierFlagsAsync) {
+					return
+				}
+				testEachPossiblyReturnedNode(expr, owningFunc)
+			}
 		}
+
+		return listeners
 	},
 })

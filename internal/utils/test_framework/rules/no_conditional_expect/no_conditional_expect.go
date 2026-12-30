@@ -2,19 +2,21 @@
 // jest/no-conditional-expect and rstest/no-conditional-expect.
 //
 // Known deliberate divergences from eslint-plugin-jest's no-conditional-expect.
-// Both fix cases where upstream loses nesting state; do not "restore parity" by
-// turning either back into a bool.
+// Both fix cases where upstream loses nesting state via mutable booleans; we
+// preserve both fixes naturally by inspecting the `expect` call's ancestor
+// chain on enter without registering exit listeners:
 //
-//  1. Test-case tracking is a depth counter, not a bool. Upstream sets
-//     `inTestCase = true` and clears it on any test call's exit, so a nested
-//     test registration ends the enclosing one early.
-//  2. Promise-catch tracking is a depth counter, not a bool. Upstream clears
-//     `inPromiseCatch` when an inner `.catch` exits, so assertions later in an
-//     outer `.catch` body go unreported.
+//  1. Enclosing test cases are checked along the ancestor chain rather than a
+//     single bool. Upstream sets `inTestCase = true` and clears it on any test
+//     call's exit, so a nested test registration ends the enclosing one early.
+//  2. Enclosing `.catch(...)` calls are checked along the ancestor chain rather
+//     than a single bool. Upstream clears `inPromiseCatch` when an inner
+//     `.catch` exits, so assertions later in an outer `.catch` body go
+//     unreported.
 //
 // Behavior intentionally kept identical to upstream: an `expect` that is both
-// inside a conditional and inside a `.catch` is reported twice at the same
-// range, because the two checks are independent.
+// inside a conditional (within a test case) and inside a `.catch` is reported
+// twice at the same range, because the two checks are independent.
 package no_conditional_expect
 
 import (
@@ -97,11 +99,6 @@ func isConditionalNode(node *ast.Node) bool {
 	}
 }
 
-type callExpressionFrame struct {
-	isTest  bool
-	isCatch bool
-}
-
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
@@ -111,124 +108,52 @@ func NewRule(config Config) rule.Rule {
 				return nil
 			}
 			runtime := config.Prepare(ctx)
-			if runtime.Skip {
+			if runtime.Skip || runtime.IsExpectCall == nil {
 				return nil
 			}
 			ruleCtx := ctx
-			testCaseDepth := 0
-			conditionalDepth := 0
-			promiseCatchDepth := 0
-			var callExpressionFrames map[*ast.Node]callExpressionFrame
 
-			inTestCase := func() bool {
-				return testCaseDepth > 0
-			}
-
-			inPromiseCatch := func() bool {
-				return promiseCatchDepth > 0
-			}
-
-			enterTestCase := func() {
-				testCaseDepth++
-			}
-
-			exitTestCase := func() {
-				if testCaseDepth > 0 {
-					testCaseDepth--
-				}
-			}
-
-			enterConditional := func(node *ast.Node) {
-				if inTestCase() && isConditionalNode(node) {
-					conditionalDepth++
-				}
-			}
-
-			exitConditional := func(node *ast.Node) {
-				if inTestCase() && conditionalDepth > 0 && isConditionalNode(node) {
-					conditionalDepth--
-				}
-			}
-
-			enterTestCallbackFunction := func(node *ast.Node) {
-				if runtime.TestCallbackFunctions[node] {
-					enterTestCase()
-				}
-			}
-
-			exitTestCallbackFunction := func(node *ast.Node) {
-				if runtime.TestCallbackFunctions[node] {
-					exitTestCase()
+			isTestCaseNode := func(node *ast.Node) bool {
+				switch node.Kind {
+				case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction:
+					return runtime.TestCallbackFunctions[node]
+				case ast.KindCallExpression:
+					return runtime.IsTestCall != nil && runtime.IsTestCall(node)
+				default:
+					return false
 				}
 			}
 
 			return rule.RuleListeners{
-				ast.KindFunctionDeclaration:                      enterTestCallbackFunction,
-				rule.ListenerOnExit(ast.KindFunctionDeclaration): exitTestCallbackFunction,
-				ast.KindFunctionExpression:                       enterTestCallbackFunction,
-				rule.ListenerOnExit(ast.KindFunctionExpression):  exitTestCallbackFunction,
-				ast.KindArrowFunction:                            enterTestCallbackFunction,
-				rule.ListenerOnExit(ast.KindArrowFunction):       exitTestCallbackFunction,
-
-				ast.KindCatchClause:                                enterConditional,
-				rule.ListenerOnExit(ast.KindCatchClause):           exitConditional,
-				ast.KindIfStatement:                                enterConditional,
-				rule.ListenerOnExit(ast.KindIfStatement):           exitConditional,
-				ast.KindSwitchStatement:                            enterConditional,
-				rule.ListenerOnExit(ast.KindSwitchStatement):       exitConditional,
-				ast.KindConditionalExpression:                      enterConditional,
-				rule.ListenerOnExit(ast.KindConditionalExpression): exitConditional,
-				ast.KindBinaryExpression:                           enterConditional,
-				rule.ListenerOnExit(ast.KindBinaryExpression):      exitConditional,
-
 				ast.KindCallExpression: func(node *ast.Node) {
-					isTest := false
-					isCatch := isPromiseCatchCall(node)
-					if runtime.IsTestCall != nil {
-						isTest = runtime.IsTestCall(node)
-					}
-					if isTest || isCatch {
-						if callExpressionFrames == nil {
-							callExpressionFrames = make(map[*ast.Node]callExpressionFrame)
-						}
-						callExpressionFrames[node] = callExpressionFrame{
-							isTest:  isTest,
-							isCatch: isCatch,
-						}
-					}
-
-					if isTest {
-						enterTestCase()
-					}
-					if isCatch {
-						promiseCatchDepth++
-					}
-					checkExpect := isCatch ||
-						inPromiseCatch() ||
-						(inTestCase() && conditionalDepth > 0)
-					if !checkExpect ||
-						runtime.IsExpectCall == nil ||
-						!runtime.IsExpectCall(node) {
+					if !runtime.IsExpectCall(node) {
 						return
 					}
-					if inTestCase() && conditionalDepth > 0 {
+					inPromiseCatch := isPromiseCatchCall(node)
+					hasConditionalBelow := false
+					inConditionalTest := false
+					for p := node.Parent; p != nil; p = p.Parent {
+						if !inPromiseCatch && isPromiseCatchCall(p) {
+							inPromiseCatch = true
+						}
+						if !inConditionalTest {
+							if isTestCaseNode(p) {
+								if hasConditionalBelow {
+									inConditionalTest = true
+								}
+							} else if isConditionalNode(p) {
+								hasConditionalBelow = true
+							}
+						}
+						if inPromiseCatch && inConditionalTest {
+							break
+						}
+					}
+					if inConditionalTest {
 						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
 					}
-					if inPromiseCatch() {
+					if inPromiseCatch {
 						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
-					}
-				},
-				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-					frame := callExpressionFrame{}
-					if callExpressionFrames != nil {
-						frame = callExpressionFrames[node]
-						delete(callExpressionFrames, node)
-					}
-					if frame.isTest {
-						exitTestCase()
-					}
-					if frame.isCatch && promiseCatchDepth > 0 {
-						promiseCatchDepth--
 					}
 				},
 			}
