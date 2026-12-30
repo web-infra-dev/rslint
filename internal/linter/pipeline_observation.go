@@ -43,9 +43,10 @@ type preparedObservation struct {
 	hasLoadedPrograms       bool
 	loadedWeightFiles       int
 	actualCheckerCount      int
-	perExtraCheckerWeight   int
-	typedPluginCheckerBytes uint64
-	loadedASTs              []*ast.SourceFile
+	perExtraCheckerWeight      int
+	typedPluginCheckerBytes    uint64
+	typedPluginPerCheckerBytes uint64
+	loadedASTs                 []*ast.SourceFile
 	programRootIdentities   []string
 }
 
@@ -206,11 +207,13 @@ func prepareObservation(
 		actualCheckerCount = 0
 	}
 	var typedPluginCheckerBytes uint64
+	var typedPluginPerCheckerBytes uint64
 	if pluginWork.usesTypeCheckers() {
 		var seen map[*program.Program]struct{}
 		if len(generation.Native.Programs) > 1 {
 			seen = make(map[*program.Program]struct{}, len(generation.Native.Programs))
 		}
+		uniqueTypedCount := 0
 		for _, prog := range generation.Native.Programs {
 			if prog == nil {
 				continue
@@ -223,21 +226,28 @@ func prepareObservation(
 			}
 			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
 				typedPluginCheckerBytes += perChecker
+				uniqueTypedCount++
+				if uniqueTypedCount == 1 {
+					typedPluginPerCheckerBytes = perChecker
+				} else {
+					typedPluginPerCheckerBytes = 0
+				}
 			}
 		}
 	}
 	prepared := preparedObservation{
-		native:                  nativeWork,
-		plugin:                  pluginWork,
-		lease:                   lease,
-		reservation:             reservation,
-		targetSyntaxBlocked:     targetSyntaxBlocked,
-		hasLoadedPrograms:       hasLoadedPrograms,
-		loadedWeightFiles:       loadedWeightFiles,
-		actualCheckerCount:      actualCheckerCount,
-		typedPluginCheckerBytes: typedPluginCheckerBytes,
-		loadedASTs:              loadedASTs,
-		programRootIdentities:   generation.ProgramRootIdentities,
+		native:                     nativeWork,
+		plugin:                     pluginWork,
+		lease:                      lease,
+		reservation:                reservation,
+		targetSyntaxBlocked:        targetSyntaxBlocked,
+		hasLoadedPrograms:          hasLoadedPrograms,
+		loadedWeightFiles:          loadedWeightFiles,
+		actualCheckerCount:         actualCheckerCount,
+		typedPluginCheckerBytes:    typedPluginCheckerBytes,
+		typedPluginPerCheckerBytes: typedPluginPerCheckerBytes,
+		loadedASTs:                 loadedASTs,
+		programRootIdentities:      generation.ProgramRootIdentities,
 	}
 	if planChanges {
 		prepared.readFixText = generation.Target.ReadText
@@ -287,6 +297,7 @@ func executePreparedObservation(
 			canDowngradeAfterNative,
 			prepared.perExtraCheckerWeight,
 			prepared.typedPluginCheckerBytes,
+			prepared.typedPluginPerCheckerBytes,
 			policy.Demand.SourceFiles,
 			execution,
 		)
@@ -359,7 +370,7 @@ func executePreparedObservation(
 			return execution, nil
 		}
 		if pluginWork.usesTypeCheckers() && prepared.reservation != nil && prepared.typedPluginCheckerBytes > 0 {
-			if err := prepared.reservation.acquireCheckerMemory(ctx, prepared.typedPluginCheckerBytes, prepared.typedPluginCheckerBytes); err != nil {
+			if err := prepared.reservation.acquireCheckerMemory(ctx, prepared.typedPluginCheckerBytes, prepared.typedPluginPerCheckerBytes); err != nil {
 				return execution, joinContextError(err, ctx)
 			}
 		}
@@ -428,6 +439,7 @@ func executeConcurrentObservation(
 	canDowngradeAfterNative bool,
 	perExtraCheckerWeight int,
 	typedPluginCheckerBytes uint64,
+	typedPluginPerCheckerBytes uint64,
 	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
@@ -534,7 +546,7 @@ func executeConcurrentObservation(
 			}
 		}
 		if reservation != nil && typedPluginCheckerBytes > 0 {
-			if err := reservation.acquireCheckerMemory(ctx, typedPluginCheckerBytes, typedPluginCheckerBytes); err != nil {
+			if err := reservation.acquireCheckerMemory(ctx, typedPluginCheckerBytes, typedPluginPerCheckerBytes); err != nil {
 				return execution, joinContextError(err, ctx)
 			}
 		}

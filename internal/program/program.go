@@ -159,7 +159,7 @@ type typeBackend interface {
 	configureReclaimableTargets(targetCount int, targetPaths []string)
 	shrinkCheckersAfterNative(anchor *ast.SourceFile)
 	enableNativeShardReclamation()
-	reclaimNativeShardChecker(file *ast.SourceFile)
+	reclaimNativeShardChecker(file *ast.SourceFile) bool
 }
 
 type compilerBackend struct {
@@ -570,11 +570,13 @@ func (p *Program) EnableNativeShardReclamation() {
 }
 
 // ReclaimNativeShardChecker drops the checker associated with file when native
-// shard reclamation is enabled on p's reclaimable checker pool.
-func (p *Program) ReclaimNativeShardChecker(file *ast.SourceFile) {
+// shard reclamation is enabled on p's reclaimable checker pool, reporting
+// whether a live checker was actually reclaimed.
+func (p *Program) ReclaimNativeShardChecker(file *ast.SourceFile) bool {
 	if p.IsValid() && p.types != nil {
-		p.types.reclaimNativeShardChecker(file)
+		return p.types.reclaimNativeShardChecker(file)
 	}
+	return false
 }
 
 // NoEmitDiagnostics returns program-wide type diagnostics when this source
@@ -1237,10 +1239,11 @@ func (b *compilerBackend) enableNativeShardReclamation() {
 		pool.EnableNativeShardReclamation()
 	}
 }
-func (b *compilerBackend) reclaimNativeShardChecker(file *ast.SourceFile) {
+func (b *compilerBackend) reclaimNativeShardChecker(file *ast.SourceFile) bool {
 	if pool, ok := b.raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
-		pool.ReclaimShardChecker(file)
+		return pool.ReclaimShardChecker(file)
 	}
+	return false
 }
 
 func (s *parsedBackend) sourceFiles() []*ast.SourceFile { return s.files }

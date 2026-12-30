@@ -1476,6 +1476,18 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 	r.admission.cond.Broadcast()
 }
 
+func (r *programReservation) releaseReclaimedChecker() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if r.perCheckerBytes > 0 {
+		r.releaseCheckerMemoryBytesLocked(r.perCheckerBytes)
+	}
+	a.mu.Unlock()
+}
+
 func (r *programReservation) releaseAllCheckerMemory() {
 	if r == nil {
 		return

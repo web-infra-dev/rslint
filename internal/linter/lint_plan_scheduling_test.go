@@ -3063,3 +3063,50 @@ func TestProgramAdmissionCapsUntypedBatchesInMixedWorkload(t *testing.T) {
 	}
 	admission.mu.Unlock()
 }
+
+func TestNativeShardReclamationProgressivelyReleasesCheckerMemoryBudget(t *testing.T) {
+	const mib = uint64(1) << 20
+	admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, 512*mib)
+	admission.mu.Lock()
+	resA := admission.reserveLocked(4, 300, false, false)
+	resB := admission.reserveLocked(1, 200, false, false)
+	admission.mu.Unlock()
+	defer resA.close()
+	defer resB.close()
+
+	// Project A reserves 4 × 100 MiB = 400 MiB; Project B needs 200 MiB (400 + 200 > 512).
+	if err := resA.acquireCheckerMemory(context.Background(), 400*mib, 100*mib); err != nil {
+		t.Fatalf("resA acquireCheckerMemory: %v", err)
+	}
+	bAcquired := make(chan error, 1)
+	go func() {
+		bAcquired <- resB.acquireCheckerMemory(context.Background(), 200*mib, 200*mib)
+	}()
+	select {
+	case err := <-bAcquired:
+		t.Fatalf("resB entered before any shard of resA was reclaimed (err=%v)", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Reclaiming a completed native shard frees 100 MiB (400 -> 300 MiB), waking resB (300 + 200 <= 512).
+	resA.releaseReclaimedChecker()
+	select {
+	case err := <-bAcquired:
+		if err != nil {
+			t.Fatalf("resB acquireCheckerMemory after shard reclamation: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("resB did not wake after resA reclaimed a completed native shard checker")
+	}
+
+	// Verify ReclaimNativeShardChecker reports true only when a live checker slot is actually cleared.
+	prevProcs := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+	files := map[string]string{"a.ts": "export const a = 1;"}
+	cp, paths := createTestProgramWithFilesAndCompilerOptions(t, files, `{"noLib":true}`)
+	prog := wrapTestPrograms(cp)[0]
+	sf := prog.GetSourceFile(paths["a.ts"])
+	if prog.ReclaimNativeShardChecker(sf) {
+		t.Fatal("expected ReclaimNativeShardChecker == false on non-reclaimable test Program")
+	}
+}

@@ -643,16 +643,17 @@ func (p *reclaimableCheckerPool) EnableNativeShardReclamation() {
 // ReclaimShardChecker drops the checker associated with file when native shard
 // reclamation is enabled, retiring its global diagnostics so completed shard
 // checker heaps become immediately GC-eligible while slower shards or sibling
-// Programs still run. Any later GetChecker borrow on the same slot
-// transparently materializes a fresh checker under slot.mu.
-func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
+// Programs still run. It reports whether a live checker instance was actually
+// reclaimed. Any later GetChecker borrow on the same slot transparently
+// materializes a fresh checker under slot.mu.
+func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) bool {
 	if !p.allowShrink || !p.reclaimOnShardDone.Load() {
-		return
+		return false
 	}
 	for {
 		v := p.view.Load()
 		if v == nil || len(v.slots) == 0 {
-			return
+			return false
 		}
 		idx := 0
 		if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
@@ -663,6 +664,7 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
+			reclaimed := false
 			if slot.checker != nil {
 				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
 					slot.retiredGlobals = compiler.SortAndDeduplicateDiagnostics(
@@ -670,9 +672,10 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 					)
 				}
 				slot.checker = nil
+				reclaimed = true
 			}
 			slot.mu.Unlock()
-			return
+			return reclaimed
 		}
 		slot.mu.Unlock()
 	}
