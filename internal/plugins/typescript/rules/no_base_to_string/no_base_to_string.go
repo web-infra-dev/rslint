@@ -215,11 +215,13 @@ type baseToStringChecker struct {
 	ctx                  rule.RuleContext
 	prog                 *program.Program
 	opts                 NoBaseToStringOptions
+	checkerCache         *rule.CheckerCache
 	safePrimitiveFlags   checker.TypeFlags
 	objectCertaintyCache map[*checker.Type]usefulness
 }
 
 type safePrimitiveFlagsCacheKey struct{}
+type safePrimitiveFlagsCheckerKey struct{}
 
 // alwaysSafePrimitiveToStringFlags are types that always return usefulnessAlways
 // regardless of lib declarations: BooleanLike is explicitly exempted upstream,
@@ -473,6 +475,27 @@ func hasOwnToStringOrPrimitiveMethod(prog *program.Program, tc *checker.Checker,
 }
 
 func (c *baseToStringChecker) collectObjectToStringCertainty(t *checker.Type) usefulness {
+	if c.checkerCache != nil {
+		flags := c.checkerCache.TypeFlags(t)
+		var hasOwn bool
+		if flags&rule.TypeFlagHasOwnToStringKnown != 0 {
+			hasOwn = flags&rule.TypeFlagHasOwnToStringValue != 0
+		} else {
+			hasOwn = hasOwnToStringOrPrimitiveMethod(c.prog, c.ctx.TypeChecker, t)
+			val := rule.TypeFlagHasOwnToStringKnown
+			if hasOwn {
+				val |= rule.TypeFlagHasOwnToStringValue
+			}
+			c.checkerCache.SetTypeFlags(t, rule.TypeFlagHasOwnToStringKnown|rule.TypeFlagHasOwnToStringValue, val)
+		}
+		if !hasOwn {
+			return usefulnessNever
+		}
+		if c.opts.CheckUnknown && utils.IsTypeUnknownType(t) {
+			return usefulnessSometimes
+		}
+		return usefulnessAlways
+	}
 	if c.objectCertaintyCache != nil {
 		if cached, ok := c.objectCertaintyCache[t]; ok {
 			return cached
@@ -543,11 +566,15 @@ var NoBaseToStringRule = rule.CreateRule(rule.Rule{
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		prog := program.FromContext(&ctx)
+		safePrimitiveFlags := rule.CachedByChecker(ctx, safePrimitiveFlagsCheckerKey{}, func() checker.TypeFlags {
+			return resolveSafePrimitiveFlags(prog, ctx.TypeChecker)
+		})
 		c := &baseToStringChecker{
 			ctx:                ctx,
 			prog:               prog,
 			opts:               getOptions(ctx, options),
-			safePrimitiveFlags: resolveSafePrimitiveFlags(prog, ctx.TypeChecker),
+			checkerCache:       ctx.CheckerCache(),
+			safePrimitiveFlags: safePrimitiveFlags,
 		}
 
 		return rule.RuleListeners{

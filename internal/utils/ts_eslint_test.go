@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/cachedvfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -2192,6 +2193,40 @@ const vWideMany3 = makeMany(makeMany(makeMany(1)));
 	}
 	if !TypeReferenceMayContainAny(tc, pAny) {
 		t.Errorf("TypeReferenceMayContainAny(Promise<any>) = false, want true")
+	}
+
+	// Verify TypeReferenceMayContainAnyCached matches uncached results,
+	// populates CheckerCache type flags only for TypeReferences, and falls back
+	// cleanly when CheckerCache is nil.
+	cc := rule.NewCheckerCache(tc)
+	cachedCtx := rule.RuleContext{TypeChecker: tc}.WithCheckerCache(cc)
+	uncachedCtx := rule.RuleContext{TypeChecker: tc}
+	for _, tcCase := range cases {
+		typ := types[tcCase.name]
+		if got := TypeReferenceMayContainAnyCached(uncachedCtx, typ); got != tcCase.want {
+			t.Errorf("TypeReferenceMayContainAnyCached(nil cache, %s) = %v, want %v", tcCase.name, got, tcCase.want)
+		}
+		if got := TypeReferenceMayContainAnyCached(cachedCtx, typ); got != tcCase.want {
+			t.Errorf("TypeReferenceMayContainAnyCached(cold, %s) = %v, want %v", tcCase.name, got, tcCase.want)
+		}
+		if got := TypeReferenceMayContainAnyCached(cachedCtx, typ); got != tcCase.want {
+			t.Errorf("TypeReferenceMayContainAnyCached(warm, %s) = %v, want %v", tcCase.name, got, tcCase.want)
+		}
+	}
+	if cc.TypeFlags(types["vString"]) != 0 {
+		t.Fatal("non-TypeReference primitive polluted CheckerCache.TypeFlags")
+	}
+	if TypeReferenceMayContainAnyCached(cachedCtx, p1) {
+		t.Errorf("TypeReferenceMayContainAnyCached(Promise<string>) = true, want false")
+	}
+	if flags := cc.TypeFlags(p1); flags&rule.TypeFlagRefMayContainAnyKnown == 0 || flags&rule.TypeFlagRefMayContainAnyValue != 0 {
+		t.Fatalf("CheckerCache flags for Promise<string> = %#x, want Known=1 Value=0", flags)
+	}
+	if !TypeReferenceMayContainAnyCached(cachedCtx, pAny) {
+		t.Errorf("TypeReferenceMayContainAnyCached(Promise<any>) = false, want true")
+	}
+	if flags := cc.TypeFlags(pAny); flags&rule.TypeFlagRefMayContainAnyKnown == 0 || flags&rule.TypeFlagRefMayContainAnyValue == 0 {
+		t.Fatalf("CheckerCache flags for Promise<any> = %#x, want Known=1 Value=1", flags)
 	}
 
 	// Deferred recursive types (DeferredBox<Link>, Envelope<DeferredBox<Link>>,

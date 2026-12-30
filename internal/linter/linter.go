@@ -415,6 +415,7 @@ func runLintRulesInProgramWithAutofix(
 	lintFile := func(
 		fileIndex int,
 		chk *checker.Checker,
+		checkerCache *rule.CheckerCache,
 		registeredListeners *listenerRegistry,
 		shardConsumer rule.DiagnosticConsumer,
 	) {
@@ -441,9 +442,11 @@ func runLintRulesInProgramWithAutofix(
 		// Bundle all per-file lazy runtime stores (comments, disable directives,
 		// inline directives, reference index, BOM, file cache, globals, exported)
 		// into one allocation. Most files never materialize any of them.
-		var environment rule.RuleEnvironment
-		if filePlan.rules.environment != nil {
-			environment = *filePlan.rules.environment
+		var envSettings map[string]interface{}
+		var envTypeServicesEnabled bool
+		if env := filePlan.rules.environment; env != nil {
+			envSettings = env.Settings
+			envTypeServicesEnabled = env.TypeServicesEnabled
 		}
 		fileRuntime, languageOptions, globals, exported := ruleruntime.NewFileRuntime(
 			file,
@@ -457,7 +460,7 @@ func runLintRulesInProgramWithAutofix(
 		sourceBOM := fileRuntime.BOM()
 		baseContext := program.BindContext(rule.RuleContext{
 			SourceFile:          file,
-			Settings:            environment.Settings,
+			Settings:            envSettings,
 			LanguageOptions:     languageOptions,
 			Globals:             globals,
 			Exported:            exported,
@@ -466,8 +469,8 @@ func runLintRulesInProgramWithAutofix(
 			BOM:                 sourceBOM,
 			TypeChecker:         chk,
 			DisableManager:      fileRuntime.DisableManager(),
-			TypeServicesEnabled: environment.TypeServicesEnabled && filePlan.hasTypeChecker,
-		}, fileProgram).WithFileCache(fileRuntime.FileCache())
+			TypeServicesEnabled: envTypeServicesEnabled && filePlan.hasTypeChecker,
+		}, fileProgram).WithFileCache(fileRuntime.FileCache()).WithCheckerCache(checkerCache)
 
 		for ruleIndex, r := range rules {
 			ctx := baseContext
@@ -727,6 +730,7 @@ func runLintRulesInProgramWithAutofix(
 	checkerGroups := make(map[*checker.Checker][]int)
 	checkerFreeGeneration := true
 	reusedBuf := shardDiagnosticBuffer{collector: opts.diagnosticCollector}
+	var lastInitEnv *rule.RuleEnvironment
 	for fileIndex := range filesToLint {
 		filePlan := &filesToLint[fileIndex]
 		file := filePlan.file
@@ -737,6 +741,10 @@ func runLintRulesInProgramWithAutofix(
 			continue
 		}
 		rules := filePlan.rules
+		if rules.environment != nil && rules.environment != lastInitEnv {
+			rules.environment.InitCache()
+			lastInitEnv = rules.environment
+		}
 		if opts.CollectExecutedRules {
 			if result.executedRules == nil {
 				result.executedRules = make(map[string]struct{}, len(rules.all))
@@ -847,12 +855,12 @@ func runLintRulesInProgramWithAutofix(
 					item := pool.ordered[idx]
 					if pool.collect {
 						start := len(shardBuf.batch)
-						lintFile(item.fileIndex, nil, registeredListeners, shardConsumer)
+						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
 						if end := len(shardBuf.batch); end > start {
 							pool.perTask[item.origPos] = shardBuf.batch[start:end:end]
 						}
 					} else {
-						lintFile(item.fileIndex, nil, registeredListeners, shardConsumer)
+						lintFile(item.fileIndex, nil, nil, registeredListeners, shardConsumer)
 					}
 				}
 				return
@@ -865,18 +873,21 @@ func runLintRulesInProgramWithAutofix(
 				defer shardBuf.flush()
 			}
 			var chk *checker.Checker
+			var checkerCache *rule.CheckerCache
 			if hasChecker {
 				shardFile := filesToLint[shard.files[0]].file
 				var done func()
 				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shardFile)
+				checkerCache = rule.NewCheckerCache(chk)
 				defer func() {
+					checkerCache = nil
 					chk = nil
 					done()
 					sourceProgram.ReclaimNativeShardChecker(shardFile)
 				}()
 			}
 			for _, fileIndex := range shard.files {
-				lintFile(fileIndex, chk, registeredListeners, shardConsumer)
+				lintFile(fileIndex, chk, checkerCache, registeredListeners, shardConsumer)
 			}
 		})
 	}

@@ -1,5 +1,7 @@
 package rule
 
+import "unsafe"
+
 // ConfiguredRule is one enabled rule after configuration resolution. It is a
 // rule-framework value: config produces it and linter consumes it.
 type ConfiguredRule struct {
@@ -34,6 +36,24 @@ type RuleEnvironment struct {
 	// Paired with Program checker capability, it aligns native ESTree projection
 	// (such as `no-restricted-syntax`) with typed ESLint plugin execution.
 	TypeServicesEnabled bool
+
+	// cache lazily points to an *environmentCache owned by this RuleEnvironment.
+	// Stored as an unsafe.Pointer (rather than an embedded sync.Map or
+	// atomic.Pointer) so value copies of RuleEnvironment do not trip go vet
+	// lock-copying checks, while Go's GC traces the pointer and reclaims the
+	// cache automatically when the RuleEnvironment becomes unreachable.
+	cache unsafe.Pointer
+}
+
+// InitCache eagerly initializes the environment's backing cache pointer so
+// subsequent concurrent readers (including value copies of *RuleEnvironment)
+// observe a fixed, already-initialized pointer without mutating the struct.
+// Safe for concurrent calls and nil receivers.
+func (e *RuleEnvironment) InitCache() {
+	if e == nil {
+		return
+	}
+	e.ensureCache()
 }
 
 // FilterNonTypeAwareRules returns the entries that do not require a checker.

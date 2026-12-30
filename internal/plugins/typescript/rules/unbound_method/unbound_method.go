@@ -267,10 +267,92 @@ func (b *bindingPatternTypes) getInitType() *checker.Type {
 	return b.initType
 }
 
+type unboundMethodSharedKey struct{}
+
+type dangerousPropKey struct {
+	objectType *checker.Type
+	name       string
+}
+
+// unboundMethodSharedCache holds shard-scoped, checker-invariant memo tables
+// owned by one exclusive *checker.Checker lease via [rule.CachedByChecker].
+type unboundMethodSharedCache struct {
+	builtinSupported map[*checker.Type]bool
+	anyBuiltin       map[*checker.Type]bool
+	// dangerousProp[0] = ignoreStatic:false, dangerousProp[1] = ignoreStatic:true.
+	// Values: 0 = safe, 1 = dangerous (firstParamIsThis=false), 2 = dangerous (firstParamIsThis=true).
+	dangerousProp [2]map[dangerousPropKey]uint8
+}
+
+func (c *unboundMethodSharedCache) isBuiltinSupported(prog *program.Program, tc *checker.Checker, t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if cached, ok := c.builtinSupported[t]; ok {
+		return cached
+	}
+	res := typeutil.IsBuiltinSymbolLike(prog, tc, t, supportedGlobalTypes...)
+	if c.builtinSupported == nil {
+		c.builtinSupported = make(map[*checker.Type]bool, 32)
+	} else if len(c.builtinSupported) >= rule.CheckerCacheMaxEntries {
+		clear(c.builtinSupported)
+	}
+	c.builtinSupported[t] = res
+	return res
+}
+
+func (c *unboundMethodSharedCache) isAnyBuiltin(prog *program.Program, tc *checker.Checker, t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if cached, ok := c.anyBuiltin[t]; ok {
+		return cached
+	}
+	res := typeutil.IsAnyBuiltinSymbolLike(prog, tc, t)
+	if c.anyBuiltin == nil {
+		c.anyBuiltin = make(map[*checker.Type]bool, 32)
+	} else if len(c.anyBuiltin) >= rule.CheckerCacheMaxEntries {
+		clear(c.anyBuiltin)
+	}
+	c.anyBuiltin[t] = res
+	return res
+}
+
+func (c *unboundMethodSharedCache) getDangerousProp(ignoreStatic bool, objectType *checker.Type, name string) (uint8, bool) {
+	idx := 0
+	if ignoreStatic {
+		idx = 1
+	}
+	m := c.dangerousProp[idx]
+	if m == nil {
+		return 0, false
+	}
+	v, ok := m[dangerousPropKey{objectType: objectType, name: name}]
+	return v, ok
+}
+
+func (c *unboundMethodSharedCache) setDangerousProp(ignoreStatic bool, objectType *checker.Type, name string, val uint8) {
+	idx := 0
+	if ignoreStatic {
+		idx = 1
+	}
+	m := c.dangerousProp[idx]
+	if m == nil {
+		m = make(map[dangerousPropKey]uint8, 64)
+		c.dangerousProp[idx] = m
+	} else if len(m) >= rule.CheckerCacheMaxEntries {
+		clear(m)
+	}
+	m[dangerousPropKey{objectType: objectType, name: name}] = val
+}
+
 // CreateListeners lets adapters exempt member references without changing binding-pattern checks.
 func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node) bool) rule.RuleListeners {
 	opts := resolveOptions(ctx, options)
 	prog := program.FromContext(&ctx)
+	shared := rule.CachedByChecker(ctx, unboundMethodSharedKey{}, func() *unboundMethodSharedCache {
+		return &unboundMethodSharedCache{}
+	})
 
 	isNativelyBound := func(object *ast.Node, objectType *checker.Type, property *ast.Node) bool {
 		if object == nil || property == nil {
@@ -309,8 +391,8 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 		if objectType == nil {
 			objectType = ctx.TypeChecker.GetTypeAtLocation(object)
 		}
-		return typeutil.IsBuiltinSymbolLike(prog, ctx.TypeChecker, objectType, supportedGlobalTypes...) &&
-			typeutil.IsAnyBuiltinSymbolLike(prog, ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(property))
+		return shared.isBuiltinSupported(prog, ctx.TypeChecker, objectType) &&
+			shared.isAnyBuiltin(prog, ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(property))
 	}
 
 	findDangerousMethod := func(symbol *ast.Symbol) (bool, bool) {
@@ -341,17 +423,35 @@ func CreateListeners(ctx rule.RuleContext, options []any, exempt func(*ast.Node)
 		if objectType == nil {
 			return false, false
 		}
-		if objectType.Flags()&checker.TypeFlagsUnionOrIntersection == 0 {
-			return findDangerousMethod(checker.Checker_getPropertyOfType(ctx.TypeChecker, objectType, name))
+		if cached, ok := shared.getDangerousProp(opts.IgnoreStatic, objectType, name); ok {
+			return cached != 0, cached == 2
 		}
-		for _, unionPart := range utils.UnionTypeParts(objectType) {
-			for _, intersectionPart := range utils.IntersectionTypeParts(unionPart) {
-				if dangerous, firstParamIsThis := findDangerousMethod(checker.Checker_getPropertyOfType(ctx.TypeChecker, intersectionPart, name)); dangerous {
-					return true, firstParamIsThis
+		var dangerous, firstParamIsThis bool
+		if objectType.Flags()&checker.TypeFlagsUnionOrIntersection == 0 {
+			dangerous, firstParamIsThis = findDangerousMethod(checker.Checker_getPropertyOfType(ctx.TypeChecker, objectType, name))
+		} else {
+			for _, unionPart := range utils.UnionTypeParts(objectType) {
+				for _, intersectionPart := range utils.IntersectionTypeParts(unionPart) {
+					if d, f := findDangerousMethod(checker.Checker_getPropertyOfType(ctx.TypeChecker, intersectionPart, name)); d {
+						dangerous, firstParamIsThis = true, f
+						break
+					}
+				}
+				if dangerous {
+					break
 				}
 			}
 		}
-		return false, false
+		var encoded uint8
+		if dangerous {
+			if firstParamIsThis {
+				encoded = 2
+			} else {
+				encoded = 1
+			}
+		}
+		shared.setDangerousProp(opts.IgnoreStatic, objectType, name, encoded)
+		return dangerous, firstParamIsThis
 	}
 
 	checkBindingProperty := func(

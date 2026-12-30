@@ -311,3 +311,56 @@ export function exercise(cfg: Config, arr: number[]): number {
 		}
 	}
 }
+
+func TestUnboundMethodShardCacheIgnoreStaticIsolation(t *testing.T) {
+	// Two files on the same checker shard referencing the same static method
+	// with opposite ignoreStatic options must not collide in CheckerCache.
+	root := fixtures.GetRootDir()
+	sharedPath := tspath.ResolvePath(root.Dir, "shared_svc.ts")
+	strictPath := tspath.ResolvePath(root.Dir, "strict.ts")
+	ignoredPath := tspath.ResolvePath(root.Dir, "ignored.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		sharedPath:  "export class Svc { static run() {} }\n",
+		strictPath:  "import { Svc } from './shared_svc';\nconst f = Svc.run;\nvoid f;\n",
+		ignoredPath: "import { Svc } from './shared_svc';\nconst f = Svc.run;\nvoid f;\n",
+	})
+	host := hostfs.CreateCompilerHost(root.Dir, fs)
+	compilerProgram, err := hostfs.CreateProgram(true, fs, root.Dir, "tsconfig.json", host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lintPlan, err := linter.PrepareLintPlan(linter.PrepareLintPlanOptions{
+		Programs:         []*lintprogram.Program{lintprogram.NewFromCompiler(compilerProgram)},
+		TargetsByProgram: [][]string{{ignoredPath, strictPath}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+			ignoreStatic := sf.FileName().AsString() == ignoredPath
+			opts := []any{map[string]any{"ignoreStatic": ignoreStatic}}
+			return []rule.ConfiguredRule{{
+				Name:             UnboundMethodRule.Name,
+				Severity:         rule.SeverityError,
+				RequiresTypeInfo: true,
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					return UnboundMethodRule.Run(ctx, opts)
+				},
+			}}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := map[string]int{}
+	if _, err := linter.RunLinter(linter.RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+		Consumer: rule.DiagnosticConsumer{
+			Report: func(d rule.RuleDiagnostic) { reported[d.FilePath]++ },
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reported[ignoredPath] != 0 || reported[strictPath] != 1 {
+		t.Fatalf("shard cache leaked ignoreStatic across files: ignored=%d (want 0), strict=%d (want 1)",
+			reported[ignoredPath], reported[strictPath])
+	}
+}

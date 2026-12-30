@@ -13,6 +13,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 )
 
@@ -1479,6 +1480,39 @@ const (
 func TypeReferenceMayContainAny(tc *checker.Checker, t *checker.Type) bool {
 	budget := maxTypeReferenceAnyVisits
 	return typeReferenceMayContainAnyWorker(tc, t, 0, &budget)
+}
+
+// TypeReferenceMayContainAnyCached memoizes [TypeReferenceMayContainAny] in
+// ctx's shard-owned [rule.CheckerCache] bitmask table so repeated generic
+// type-reference checks across rules and files in the same checker shard avoid
+// redundant recursive walks. Falls back directly to [TypeReferenceMayContainAny]
+// when ctx has no bound CheckerCache.
+func TypeReferenceMayContainAnyCached(ctx rule.RuleContext, t *checker.Type) bool {
+	if t == nil {
+		return false
+	}
+	if IsTypeAnyType(t) {
+		return true
+	}
+	if !IsTypeReference(t) {
+		return false
+	}
+	cc := ctx.CheckerCache()
+	if cc != nil {
+		flags := cc.TypeFlags(t)
+		if flags&rule.TypeFlagRefMayContainAnyKnown != 0 {
+			return flags&rule.TypeFlagRefMayContainAnyValue != 0
+		}
+	}
+	res := TypeReferenceMayContainAny(ctx.TypeChecker, t)
+	if cc != nil {
+		val := rule.TypeFlagRefMayContainAnyKnown
+		if res {
+			val |= rule.TypeFlagRefMayContainAnyValue
+		}
+		cc.SetTypeFlags(t, rule.TypeFlagRefMayContainAnyKnown|rule.TypeFlagRefMayContainAnyValue, val)
+	}
+	return res
 }
 
 func typeReferenceMayContainAnyWorker(tc *checker.Checker, t *checker.Type, depth int, budget *int) bool {

@@ -183,17 +183,14 @@ func isAsyncIife(node *ast.ExpressionStatement) bool {
 	return ast.IsArrowFunction(callee) || ast.IsFunctionExpression(callee)
 }
 
-type floatingPromisesState struct {
-	ctx  rule.RuleContext
-	opts NoFloatingPromisesOptions
-	prog *program.Program
+type noFloatingPromisesCacheKey struct {
+	checkThenables bool
+}
 
-	// Lazy per-file memoization of typeutil.IsPromiseLike keyed by *checker.Type.
-	promiseLikeCache map[*checker.Type]bool
-
-	// Lazy per-file bitmasks probing whether global primitive, Object, or
-	// callable Function interfaces have been augmented to extend Promise or
-	// declare a `then` property (only probed on demand; zero maps or locks).
+// noFloatingPromisesCheckerCache holds shard-scoped global augmentation probe
+// bitmasks keyed by checkThenables so mixed configs within one shard stay
+// strictly isolated.
+type noFloatingPromisesCheckerCache struct {
 	primChecked uint8
 	primUnsafe  uint8
 	objChecked  bool
@@ -202,7 +199,31 @@ type floatingPromisesState struct {
 	fnHasThen   bool
 }
 
+type floatingPromisesState struct {
+	ctx          rule.RuleContext
+	opts         NoFloatingPromisesOptions
+	prog         *program.Program
+	checkerCache *rule.CheckerCache
+	shared       *noFloatingPromisesCheckerCache
+
+	// Fallback per-file memoization of typeutil.IsPromiseLike when CheckerCache is nil.
+	promiseLikeCache map[*checker.Type]bool
+}
+
 func (s *floatingPromisesState) isPromiseLike(t *checker.Type) bool {
+	if s.checkerCache != nil {
+		flags := s.checkerCache.TypeFlags(t)
+		if flags&rule.TypeFlagPromiseLikeKnown != 0 {
+			return flags&rule.TypeFlagPromiseLikeValue != 0
+		}
+		res := typeutil.IsPromiseLike(s.getProgram(), s.ctx.TypeChecker, t)
+		val := rule.TypeFlagPromiseLikeKnown
+		if res {
+			val |= rule.TypeFlagPromiseLikeValue
+		}
+		s.checkerCache.SetTypeFlags(t, rule.TypeFlagPromiseLikeKnown|rule.TypeFlagPromiseLikeValue, val)
+		return res
+	}
 	if s.promiseLikeCache != nil {
 		if cached, ok := s.promiseLikeCache[t]; ok {
 			return cached
@@ -224,13 +245,13 @@ func (s *floatingPromisesState) getProgram() *program.Program {
 
 func (s *floatingPromisesState) primitiveCanBePromise(kind primitiveKind) bool {
 	bit := uint8(1) << kind
-	if s.primChecked&bit != 0 {
-		return s.primUnsafe&bit != 0
+	if s.shared.primChecked&bit != 0 {
+		return s.shared.primUnsafe&bit != 0
 	}
 	unsafe := s.probePrimitive(kind)
-	s.primChecked |= bit
+	s.shared.primChecked |= bit
 	if unsafe {
-		s.primUnsafe |= bit
+		s.shared.primUnsafe |= bit
 	}
 	return unsafe
 }
@@ -285,34 +306,34 @@ func (s *floatingPromisesState) objectCanBeThenable() bool {
 	if !s.opts.CheckThenables {
 		return false
 	}
-	if s.objChecked {
-		return s.objHasThen
+	if s.shared.objChecked {
+		return s.shared.objHasThen
 	}
 	tc := s.ctx.TypeChecker
 	if tc == nil {
 		return true
 	}
-	s.objChecked = true
+	s.shared.objChecked = true
 	if emptyObj := checker.Checker_getApparentType(tc, tc.GetNonPrimitiveType()); emptyObj != nil {
-		s.objHasThen = checker.Checker_getPropertyOfType(tc, emptyObj, "then") != nil
+		s.shared.objHasThen = checker.Checker_getPropertyOfType(tc, emptyObj, "then") != nil
 	}
-	return s.objHasThen
+	return s.shared.objHasThen
 }
 
 func (s *floatingPromisesState) callableFunctionCanBeThenable() bool {
 	if !s.opts.CheckThenables {
 		return false
 	}
-	if s.fnChecked {
-		return s.fnHasThen
+	if s.shared.fnChecked {
+		return s.shared.fnHasThen
 	}
 	tc := s.ctx.TypeChecker
 	if tc == nil {
 		return true
 	}
-	s.fnChecked = true
+	s.shared.fnChecked = true
 	if s.objectCanBeThenable() {
-		s.fnHasThen = true
+		s.shared.fnHasThen = true
 		return true
 	}
 	for _, name := range [...]string{"CallableFunction", "Function"} {
@@ -320,7 +341,7 @@ func (s *floatingPromisesState) callableFunctionCanBeThenable() bool {
 			sym.Flags()&(ast.SymbolFlagsClass|ast.SymbolFlagsInterface) != 0 {
 			if declared := checker.Checker_getDeclaredTypeOfSymbol(tc, sym); declared != nil &&
 				checker.Checker_getPropertyOfType(tc, declared, "then") != nil {
-				s.fnHasThen = true
+				s.shared.fnHasThen = true
 				return true
 			}
 		}
@@ -990,9 +1011,14 @@ var NoFloatingPromisesRule = rule.CreateRule(rule.Rule{
 				return cachedOptions(parseOptions(options))
 			}))
 		}
+		shared := rule.CachedByChecker(ctx, noFloatingPromisesCacheKey{checkThenables: opts.CheckThenables}, func() *noFloatingPromisesCheckerCache {
+			return &noFloatingPromisesCheckerCache{}
+		})
 		state := &floatingPromisesState{
-			ctx:  ctx,
-			opts: opts,
+			ctx:          ctx,
+			opts:         opts,
+			checkerCache: ctx.CheckerCache(),
+			shared:       shared,
 		}
 		return rule.RuleListeners{
 			ast.KindExpressionStatement: state.checkExpressionStatement,

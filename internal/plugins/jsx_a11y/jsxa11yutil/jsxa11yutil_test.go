@@ -1660,12 +1660,17 @@ func TestGetElementTypeSettingsCachingAndParity(t *testing.T) {
 
 			first := GetElementTypeSettings(ctx)
 			second := GetElementTypeSettings(ctx)
+			otherFileCtx := rule.RuleContext{Settings: sc.settings}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+			acrossFiles := GetElementTypeSettings(otherFileCtx)
 			if sc.wantCachedAllowMap {
 				if len(first.polymorphicAllowList) == 0 {
 					t.Fatal("expected non-empty polymorphicAllowList")
 				}
 				if reflect.ValueOf(first.polymorphicAllowList).Pointer() != reflect.ValueOf(second.polymorphicAllowList).Pointer() {
 					t.Error("GetElementTypeSettings did not reuse cached polymorphicAllowList across calls on same FileCache")
+				}
+				if reflect.ValueOf(first.polymorphicAllowList).Pointer() != reflect.ValueOf(acrossFiles.polymorphicAllowList).Pointer() {
+					t.Error("GetElementTypeSettings did not reuse cached polymorphicAllowList across files sharing RuleEnvironment")
 				}
 			}
 			for _, snippet := range jsxSnippets {

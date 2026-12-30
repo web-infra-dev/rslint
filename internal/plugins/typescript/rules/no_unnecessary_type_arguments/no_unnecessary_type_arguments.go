@@ -31,6 +31,21 @@ type symbolTypeParamsKey struct {
 	inTypeContext bool
 }
 
+type typeParamsCacheKey struct{}
+
+type noUnnecessaryTypeArgsCache struct {
+	typeParams map[symbolTypeParamsKey][]*ast.Node
+}
+
+func (c *noUnnecessaryTypeArgsCache) set(key symbolTypeParamsKey, params []*ast.Node) {
+	if c.typeParams == nil {
+		c.typeParams = make(map[symbolTypeParamsKey][]*ast.Node, 16)
+	} else if len(c.typeParams) >= rule.CheckerCacheMaxEntries {
+		clear(c.typeParams)
+	}
+	c.typeParams[key] = params
+}
+
 var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unnecessary-type-arguments",
 	Schema:           rule.EmptyArraySchema,
@@ -44,7 +59,9 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 })
 
 func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
-	var typeParamsCache map[symbolTypeParamsKey][]*ast.Node
+	typeParamsCache := rule.CachedByChecker(ctx, typeParamsCacheKey{}, func() *noUnnecessaryTypeArgsCache {
+		return &noUnnecessaryTypeArgsCache{}
+	})
 
 	typeParametersFromDecl := func(symbol *ast.Symbol, decl *ast.Node) ([]*ast.Node, bool) {
 		if ast.IsTypeAliasDeclaration(decl) || ast.IsInterfaceDeclaration(decl) || ast.IsClassLike(decl) {
@@ -82,8 +99,8 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 
 		nodeInTypeContext := isInTypeContext(node)
 		cacheKey := symbolTypeParamsKey{symbol: symbol, inTypeContext: nodeInTypeContext}
-		if typeParamsCache != nil {
-			if cached, ok := typeParamsCache[cacheKey]; ok {
+		if typeParamsCache.typeParams != nil {
+			if cached, ok := typeParamsCache.typeParams[cacheKey]; ok {
 				return cached
 			}
 		}
@@ -117,10 +134,7 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 			}
 		}
 
-		if typeParamsCache == nil {
-			typeParamsCache = make(map[symbolTypeParamsKey][]*ast.Node, 8)
-		}
-		typeParamsCache[cacheKey] = params
+		typeParamsCache.set(cacheKey, params)
 		return params
 	}
 

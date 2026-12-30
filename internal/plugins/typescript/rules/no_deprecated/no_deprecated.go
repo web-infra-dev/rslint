@@ -3,11 +3,9 @@ package no_deprecated
 import (
 	_ "embed"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
-	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
@@ -29,7 +27,7 @@ const (
 	declarationReasonSearchWindowBytes = 512
 	maxAliasDeprecationDepth           = 64
 	maxPooledIndexedDeclarations       = 4096
-	maxCheckerCacheEntries             = 262144
+	maxCheckerCacheEntries             = rule.CheckerCacheMaxEntries
 )
 
 type noDeprecatedProgramCacheKey struct{}
@@ -99,11 +97,9 @@ type jsxNamespaceInfo struct {
 	intrinsicAttrsHasDeprecated bool
 }
 
-// noDeprecatedCheckerCache holds per-*checker.Checker lock-free memo tables.
-// Each *checker.Checker is exclusively owned by one goroutine during lintFile,
-// so plain Go maps are data-race-free. Entries never reference *checker.Checker
-// or *checker.Type (which embeds a *checker.Checker pointer), allowing GC to
-// collect retired checkers and trigger runtime.AddCleanup deletion.
+// noDeprecatedCheckerCache holds shard-owned lock-free memo tables for one
+// exclusive *checker.Checker lease via [rule.CachedByChecker]. When a shard
+// finishes and drops its CheckerCache, every map here is discarded with it.
 type noDeprecatedCheckerCache struct {
 	aliasDep          map[*ast.Symbol]depEntry
 	typeCallSigs      map[checker.TypeId]sigDepStatus
@@ -111,34 +107,20 @@ type noDeprecatedCheckerCache struct {
 	jsxNamespaces     map[*ast.Symbol]jsxNamespaceInfo
 }
 
-var noDeprecatedCheckerCaches sync.Map // weak.Pointer[checker.Checker] -> *noDeprecatedCheckerCache
+type noDeprecatedCheckerCacheKey struct{}
 
-func getNoDeprecatedCheckerCache(tc *checker.Checker) *noDeprecatedCheckerCache {
-	if tc == nil {
+func getNoDeprecatedCheckerCache(ctx rule.RuleContext) *noDeprecatedCheckerCache {
+	if ctx.TypeChecker == nil {
 		return nil
 	}
-	key := weak.Make(tc)
-	if stored, ok := noDeprecatedCheckerCaches.Load(key); ok {
-		if cache, ok := stored.(*noDeprecatedCheckerCache); ok {
-			return cache
+	return rule.CachedByChecker(ctx, noDeprecatedCheckerCacheKey{}, func() *noDeprecatedCheckerCache {
+		return &noDeprecatedCheckerCache{
+			aliasDep:          make(map[*ast.Symbol]depEntry, 64),
+			typeCallSigs:      make(map[checker.TypeId]sigDepStatus, 32),
+			typeConstructSigs: make(map[checker.TypeId]sigDepStatus, 16),
+			jsxNamespaces:     make(map[*ast.Symbol]jsxNamespaceInfo, 4),
 		}
-	}
-	cache := &noDeprecatedCheckerCache{
-		aliasDep:          make(map[*ast.Symbol]depEntry, 64),
-		typeCallSigs:      make(map[checker.TypeId]sigDepStatus, 32),
-		typeConstructSigs: make(map[checker.TypeId]sigDepStatus, 16),
-		jsxNamespaces:     make(map[*ast.Symbol]jsxNamespaceInfo, 4),
-	}
-	if stored, loaded := noDeprecatedCheckerCaches.LoadOrStore(key, cache); loaded {
-		if existing, ok := stored.(*noDeprecatedCheckerCache); ok {
-			return existing
-		}
-		return cache
-	}
-	runtime.AddCleanup(tc, func(dead weak.Pointer[checker.Checker]) {
-		noDeprecatedCheckerCaches.Delete(dead)
-	}, key)
-	return cache
+	})
 }
 
 func (c *noDeprecatedCheckerCache) setAliasDep(sym *ast.Symbol, entry depEntry) {
@@ -2740,7 +2722,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 			return parseAllowSpecifiers(options)
 		})
 		progCache := getNoDeprecatedProgramCache(&ctx)
-		checkerCache := getNoDeprecatedCheckerCache(ctx.TypeChecker)
+		checkerCache := getNoDeprecatedCheckerCache(ctx)
 		state := newSourceDeprecationStateWithCaches(ctx.TypeChecker, ctx.SourceFile, progCache, checkerCache)
 		lookupSourceDeprecation := state.lookup
 		lastCallLikeDeprecation := callLikeDeprecationInfo{}

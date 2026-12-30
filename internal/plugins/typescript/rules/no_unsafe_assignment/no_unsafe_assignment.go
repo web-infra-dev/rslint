@@ -854,7 +854,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 			// Beyond direct any (handled above), IsUnsafeAssignment can only
 			// report through matching generic type-reference arguments containing
 			// any. Avoid resolving the receiver when senderType cannot reach any.
-			if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, senderType) {
+			if !utils.TypeReferenceMayContainAnyCached(ctx, senderType) {
 				return false
 			}
 			var receiverType *checker.Type
@@ -1092,7 +1092,7 @@ var NoUnsafeAssignmentRule = rule.CreateRule(rule.Rule{
 					senderType := typeResolver.typeAtLocation(init)
 
 					compType := comparisonTypeContextual
-					if utils.TypeReferenceMayContainAny(ctx.TypeChecker, senderType) &&
+					if utils.TypeReferenceMayContainAnyCached(ctx, senderType) &&
 						isSingleDeclUnannotatedObjectProperty(prop) &&
 						getObjContextualType() == nil {
 						compType = comparisonTypeNoReceiver

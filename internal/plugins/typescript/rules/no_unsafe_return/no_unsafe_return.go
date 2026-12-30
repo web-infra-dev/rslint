@@ -72,6 +72,13 @@ func isSingleDeclNonContextualFunction(fn *ast.Node) bool {
 		sym.Flags()&(ast.SymbolFlagsAccessor|ast.SymbolFlagsVariable|ast.SymbolFlagsProperty) == 0
 }
 
+type globalThenProbeKey struct{}
+
+type globalThenProbe struct {
+	checked bool
+	present bool
+}
+
 var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-return",
 	Schema:           rule.EmptyArraySchema,
@@ -83,18 +90,22 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 		// handle the case where noImplicitThis is inherited from strict mode.
 		shouldCheckImplicitAnyThis := !utils.IsStrictCompilerOptionEnabled(compilerOptions, compilerOptions.NoImplicitThis)
 
-		globalThenChecked := false
-		globalThenPresent := false
+		var globalThen *globalThenProbe
 		globalObjectOrRegExpHasThen := func() bool {
-			if !globalThenChecked {
-				globalThenChecked = true
-				globalThenPresent = checker.Checker_getPropertyOfType(
+			if globalThen == nil {
+				globalThen = rule.CachedByChecker(ctx, globalThenProbeKey{}, func() *globalThenProbe {
+					return &globalThenProbe{}
+				})
+			}
+			if !globalThen.checked {
+				globalThen.checked = true
+				globalThen.present = checker.Checker_getPropertyOfType(
 					ctx.TypeChecker,
 					checker.Checker_globalRegExpType(ctx.TypeChecker),
 					"then",
 				) != nil
 			}
-			return globalThenPresent
+			return globalThen.present
 		}
 
 		checkReturn := func(
@@ -155,7 +166,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				if len(typeArgs) > 0 && utils.IsTypeAnyType(typeArgs[0]) {
 					anyType = utils.DiscriminatedAnyTypeAnyArray
 				} else if !isAsync {
-					if len(typeArgs) == 0 || !utils.TypeReferenceMayContainAny(ctx.TypeChecker, typeArgs[0]) {
+					if len(typeArgs) == 0 || !utils.TypeReferenceMayContainAnyCached(ctx, typeArgs[0]) {
 						return
 					}
 					anyType = utils.DiscriminatedAnyTypeSafe
@@ -163,7 +174,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 					needAsyncDiscriminate = true
 				}
 			} else if !isAsync {
-				if !utils.TypeReferenceMayContainAny(ctx.TypeChecker, returnNodeType) {
+				if !utils.TypeReferenceMayContainAnyCached(ctx, returnNodeType) {
 					return
 				}
 				// Defer DiscriminateAnyType until the function return type is confirmed to be a
@@ -226,7 +237,7 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 
 			if needAsyncDiscriminate {
 				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
-				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.TypeReferenceMayContainAny(ctx.TypeChecker, returnNodeType) {
+				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.TypeReferenceMayContainAnyCached(ctx, returnNodeType) {
 					return
 				}
 			}

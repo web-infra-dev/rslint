@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
@@ -83,6 +84,173 @@ func TestRunLinterSharesEnvironmentCacheAcrossFiles(t *testing.T) {
 	}
 	if builds.Load() != 1 {
 		t.Fatalf("environment preparation ran %d times across files and passes, want 1", builds.Load())
+	}
+}
+
+func TestRunLinterRuleCachedByEnvironmentConcurrentPrograms(t *testing.T) {
+	rawA, pathsA := createTestProgramWithFiles(t, map[string]string{
+		"a1.ts": "export const a1 = 1;", "a2.ts": "export const a2 = 2;",
+	})
+	rawB, pathsB := createTestProgramWithFiles(t, map[string]string{
+		"b1.ts": "export const b1 = 1;", "b2.ts": "export const b2 = 2;",
+	})
+	progA := program.NewFromCompiler(rawA)
+	progB := program.NewFromCompiler(rawB)
+	sharedEnv := &rule.RuleEnvironment{Settings: map[string]any{"shared": "yes"}}
+
+	type ruleEnvKey struct{}
+	type parsedEnv struct{ value string }
+	var builds atomic.Int32
+	var seenMu sync.Mutex
+	var seen []*parsedEnv
+
+	configured := []rule.ConfiguredRule{{
+		Name:        "test/rule-env-cache",
+		Environment: sharedEnv,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			got := rule.CachedByEnvironment(ctx, ruleEnvKey{}, func() *parsedEnv {
+				builds.Add(1)
+				return &parsedEnv{value: ctx.Settings["shared"].(string)}
+			})
+			seenMu.Lock()
+			seen = append(seen, got)
+			seenMu.Unlock()
+			return nil
+		},
+	}}
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs: []*program.Program{progA, progB},
+		TargetsByProgram: [][]string{
+			{pathsA["a1.ts"], pathsA["a2.ts"]},
+			{pathsB["b1.ts"], pathsB["b2.ts"]},
+		},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+	})
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan}); err != nil {
+		t.Fatal(err)
+	}
+	if builds.Load() != 1 {
+		t.Fatalf("rule.CachedByEnvironment built %d times across concurrent programs, want 1", builds.Load())
+	}
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 file observations, got %d", len(seen))
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] != seen[0] {
+			t.Fatalf("file %d saw distinct cached pointer", i)
+		}
+	}
+}
+
+func TestRunLinterShardCheckerCacheLifecycleAndReuse(t *testing.T) {
+	raw, paths := createTestProgramWithFiles(t, map[string]string{
+		"a.ts": "export const a: number = 1;",
+		"b.ts": "export const b: string = 'x';",
+	})
+	p := program.NewFromCompiler(raw)
+
+	type shardCacheKey struct{}
+	type shardPayload struct{ id int }
+
+	var passCaches []*rule.CheckerCache
+	var passPayloads []*shardPayload
+	var weakFirstCache weak.Pointer[rule.CheckerCache]
+	var builds int
+
+	configured := []rule.ConfiguredRule{{
+		Name:             "test/shard-checker-cache",
+		RequiresTypeInfo: true,
+		Run: func(ctx rule.RuleContext) rule.RuleListeners {
+			cc := ctx.CheckerCache()
+			if cc == nil {
+				t.Error("expected non-nil shard CheckerCache for typed file")
+				return nil
+			}
+			payload := rule.CachedByChecker(ctx, shardCacheKey{}, func() *shardPayload {
+				builds++
+				return &shardPayload{id: builds}
+			})
+			passCaches = append(passCaches, cc)
+			passPayloads = append(passPayloads, payload)
+			return nil
+		},
+	}}
+	plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{p},
+		TargetsByProgram: [][]string{{paths["a.ts"], paths["b.ts"]}},
+		SingleThreaded:   true,
+		GetRulesForFile:  func(*ast.SourceFile) []rule.ConfiguredRule { return configured },
+	})
+
+	// Pass 1: single-threaded run on one shard reuses one CheckerCache across both files.
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan, SingleThreaded: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(passCaches) != 2 || passCaches[0] != passCaches[1] {
+		t.Fatalf("files on same shard did not share one CheckerCache: len=%d same=%v", len(passCaches), len(passCaches) == 2 && passCaches[0] == passCaches[1])
+	}
+	if builds != 1 || passPayloads[0] != passPayloads[1] {
+		t.Fatalf("CachedByChecker did not reuse value across files in same shard: builds=%d", builds)
+	}
+	weakFirstCache = weak.Make(passCaches[0])
+	firstPayloadID := passPayloads[0].id
+	passCaches = nil
+	passPayloads = nil
+
+	// Pass 2: a fresh shard lease allocates a brand-new CheckerCache (zero cross-run retention).
+	if _, err := RunLinter(RunLinterOptions{LintPlan: plan, SingleThreaded: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(passCaches) != 2 || passCaches[0] != passCaches[1] {
+		t.Fatalf("pass 2 files did not share one CheckerCache")
+	}
+	if builds != 2 || passPayloads[0].id == firstPayloadID {
+		t.Fatalf("pass 2 unexpectedly reused pass 1 shard cache: builds=%d", builds)
+	}
+	passCaches = nil
+	passPayloads = nil
+
+	// Pass 1's CheckerCache must be collectible right after shard exit (even while Program is still live).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		runtime.Gosched()
+		if weakFirstCache.Value() == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if weakFirstCache.Value() != nil {
+		t.Fatal("first shard CheckerCache was retained after shard exit")
+	}
+
+	// Checker-free Program must receive nil CheckerCache.
+	root := tspath.NormalizePath(t.TempDir())
+	cfPath := tspath.ResolvePath(root, "plain.js")
+	cfProg := pipelineTestProgram(t, root, cfPath, "const x = 1;")
+	sawNil := false
+	cfPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         []*program.Program{cfProg},
+		TargetsByProgram: [][]string{{cfPath}},
+		SingleThreaded:   true,
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name: "test/no-checker-cache",
+				Run: func(ctx rule.RuleContext) rule.RuleListeners {
+					if ctx.CheckerCache() != nil {
+						t.Error("expected nil CheckerCache on checker-free file")
+					}
+					sawNil = true
+					return nil
+				},
+			}}
+		},
+	})
+	if _, err := RunLinter(RunLinterOptions{LintPlan: cfPlan, SingleThreaded: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !sawNil {
+		t.Fatal("checker-free rule did not execute")
 	}
 }
 

@@ -60,12 +60,15 @@ func isNullishOrAnyType(t *checker.Type) bool {
 	return utils.IsTypeFlagSet(t, checker.TypeFlagsVoidLike|checker.TypeFlagsUndefined|checker.TypeFlagsNull|checker.TypeFlagsAny|checker.TypeFlagsNever)
 }
 
+type strictVoidReturnNonCallableKey struct{}
+
 type strictVoidReturnChecker struct {
 	ctx                    rule.RuleContext
 	allowedReturnTypeFlags checker.TypeFlags
-	nonCallable            typescriptutil.NonCallableChecker
+	checkerCache           *rule.CheckerCache
+	nonCallable            *typescriptutil.NonCallableChecker
 
-	// Per-file memoization of isVoidReturningFunctionType (pure function of *checker.Type).
+	// Fallback per-file memoization of isVoidReturningFunctionType when CheckerCache is nil.
 	voidFnTypeCache map[*checker.Type]bool
 }
 
@@ -80,7 +83,12 @@ func (c *strictVoidReturnChecker) isVoidReturningFunctionType(t *checker.Type) b
 	if t == nil || checker.Type_flags(t)&neverCallableTypeFlags != 0 {
 		return false
 	}
-	if cached, ok := c.voidFnTypeCache[t]; ok {
+	if c.checkerCache != nil {
+		flags := c.checkerCache.TypeFlags(t)
+		if flags&rule.TypeFlagVoidFnKnown != 0 {
+			return flags&rule.TypeFlagVoidFnValue != 0
+		}
+	} else if cached, ok := c.voidFnTypeCache[t]; ok {
 		return cached
 	}
 	tc := c.ctx.TypeChecker
@@ -98,10 +106,18 @@ func (c *strictVoidReturnChecker) isVoidReturningFunctionType(t *checker.Type) b
 			break
 		}
 	}
-	if c.voidFnTypeCache == nil {
-		c.voidFnTypeCache = make(map[*checker.Type]bool, 16)
+	if c.checkerCache != nil {
+		val := rule.TypeFlagVoidFnKnown
+		if result {
+			val |= rule.TypeFlagVoidFnValue
+		}
+		c.checkerCache.SetTypeFlags(t, rule.TypeFlagVoidFnKnown|rule.TypeFlagVoidFnValue, val)
+	} else {
+		if c.voidFnTypeCache == nil {
+			c.voidFnTypeCache = make(map[*checker.Type]bool, 16)
+		}
+		c.voidFnTypeCache[t] = result
 	}
-	c.voidFnTypeCache[t] = result
 	return result
 }
 
@@ -462,9 +478,14 @@ var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 			allowedReturnTypeFlags |= checker.TypeFlagsAny
 		}
 
+		nonCallable := rule.CachedByChecker(ctx, strictVoidReturnNonCallableKey{}, func() *typescriptutil.NonCallableChecker {
+			return &typescriptutil.NonCallableChecker{}
+		})
 		c := &strictVoidReturnChecker{
 			ctx:                    ctx,
 			allowedReturnTypeFlags: allowedReturnTypeFlags,
+			checkerCache:           ctx.CheckerCache(),
+			nonCallable:            nonCallable,
 		}
 
 		// classMemberListener wraps a class-member callback with a parent-kind
