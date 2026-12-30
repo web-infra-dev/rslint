@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 )
 
@@ -37,9 +38,9 @@ func TestLazyMapBuildsOncePerKey(t *testing.T) {
 	}
 }
 
-// TestLazyMapSharesOneValueUnderRacingBuilds locks in that a race costs a
-// redundant build at worst and never a second published value: callers that
-// disagree would defeat the point of sharing derived state across a run.
+// TestLazyMapSharesOneValueUnderRacingBuilds locks in single-flight
+// initialization: concurrent callers for the same missing key run build at most
+// once and all receive the exact same published value.
 func TestLazyMapSharesOneValueUnderRacingBuilds(t *testing.T) {
 	t.Parallel()
 
@@ -64,9 +65,81 @@ func TestLazyMapSharesOneValueUnderRacingBuilds(t *testing.T) {
 	close(start)
 	group.Wait()
 
+	if got := counter.Load(); got != 1 {
+		t.Fatalf("build ran %d times under racing callers, want 1", got)
+	}
 	for i, value := range values {
 		if value != values[0] {
 			t.Fatalf("caller %d got a different value than caller 0", i)
 		}
+	}
+}
+
+func TestLazyMapConcurrentMultiKeyLockFreeReads(t *testing.T) {
+	t.Parallel()
+
+	const (
+		keys    = 32
+		workers = 32
+	)
+	var lazy utils.LazyMap[int, *int]
+	var builds [keys]atomic.Int32
+	first := make([]*int, keys)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			<-start
+			for round := range 4 {
+				for k := range keys {
+					got := lazy.Get(k, func() *int {
+						builds[k].Add(1)
+						v := k*10 + 1
+						return &v
+					})
+					if got == nil || *got != k*10+1 {
+						t.Errorf("round %d key %d = %v, want %d", round, k, got, k*10+1)
+					}
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for k := range keys {
+		if got := builds[k].Load(); got != 1 {
+			t.Fatalf("builds[%d] = %d, want 1", k, got)
+		}
+		first[k] = lazy.Get(k, func() *int {
+			t.Errorf("key %d rebuilt on warm hit", k)
+			return nil
+		})
+		if *first[k] != k*10+1 {
+			t.Fatalf("warm hit key %d = %d, want %d", k, *first[k], k*10+1)
+		}
+	}
+}
+
+func TestLazyMapWarmPathKeyHitZeroAllocs(t *testing.T) {
+	var lazy utils.LazyMap[tspath.PathKey, *int]
+	want := new(42)
+	key := tspath.PathKey(string([]byte("/repo/packages/example/src/index.ts")))
+	if got := lazy.Get(key, func() *int { return want }); got != want {
+		t.Fatalf("initial Get = %v, want %v", got, want)
+	}
+
+	build := func() *int {
+		t.Fatal("warm LazyMap.Get unexpectedly invoked build")
+		return nil
+	}
+	allocs := testing.AllocsPerRun(1000, func() {
+		if got := lazy.Get(key, build); got != want {
+			t.Fatalf("warm Get = %v, want %v", got, want)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm LazyMap[PathKey].Get allocated %.1f times/op, want 0", allocs)
 	}
 }

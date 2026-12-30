@@ -530,9 +530,12 @@ func TestExportSummariesDetachSourceFileAndText(t *testing.T) {
 	for _, m := range retainedMaps {
 		checkExportMap("exportMap", m, seenMaps)
 	}
-	for _, m := range retainedIndex.exportMaps {
-		checkExportMap("index.exportMap", m, seenMaps)
-	}
+	retainedIndex.exportMaps.Range(func(_, value any) bool {
+		if m, ok := value.(*ExportMap); ok {
+			checkExportMap("index.exportMap", m, seenMaps)
+		}
+		return true
+	})
 	for _, edges := range retainedEdges {
 		for _, edge := range edges {
 			assertDetached("edge.SpecifierText", edge.SpecifierText)

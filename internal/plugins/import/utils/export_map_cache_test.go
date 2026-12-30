@@ -1057,3 +1057,74 @@ func TestSourceFileHasExportRecordParity(t *testing.T) {
 		t.Fatalf("export = ns with syntheticDefault: HasDefaultExport = (%v, %v), want (true, true)", found, ok)
 	}
 }
+
+func TestModuleIndexConcurrentExportMapLockFreeReads(t *testing.T) {
+	t.Parallel()
+
+	root := fixtures.GetRootDir()
+	entryPath := tspath.ResolvePath(root.Dir, "conc-entry.ts")
+	barrelPath := tspath.ResolvePath(root.Dir, "conc-barrel.ts")
+	leafPath := tspath.ResolvePath(root.Dir, "conc-leaf.ts")
+	fs := hostfs.NewOverlayVFS(root.FS, map[string]string{
+		entryPath:  `import def, { alpha, renamed } from "./conc-barrel"; void [def, alpha, renamed];`,
+		barrelPath: `export const localOnly = 4; export { default, alpha, beta as renamed } from "./conc-leaf";`,
+		leafPath:   `export default 1; export const alpha = 2; export const beta = 3;`,
+	})
+	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{entryPath, barrelPath, leafPath},
+		Host:            hostfs.CreateCompilerHost(root.Dir, fs),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+	entry := p.GetSourceFile(entryPath)
+	spec := entry.Statements.Nodes[0].AsImportDeclaration().ModuleSpecifier
+	source := modules.SourceFromSpecifier(spec)
+
+	const workers = 32
+	maps := make([]*import_utils.ExportMap, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: entry}, p)
+			if !import_utils.MayHaveExport(ctx, source, "alpha") {
+				t.Errorf("worker %d: MayHaveExport(alpha) = false", i)
+			}
+			if found, ok := import_utils.HasDefaultExport(ctx, source); !ok || !found {
+				t.Errorf("worker %d: HasDefaultExport = (%v, %v)", i, found, ok)
+			}
+			if names := import_utils.GetLocalExportNames(ctx, source); len(names) != 1 || names[0] != "localOnly" {
+				t.Errorf("worker %d: GetLocalExportNames = %v, want [localOnly]", i, names)
+			}
+			em, ok := import_utils.GetExportMap(ctx, source)
+			if !ok || em == nil || !em.Has("alpha") || !em.Has("renamed") || !em.HasDefault() {
+				t.Errorf("worker %d: GetExportMap = (%v, %v)", i, em, ok)
+				return
+			}
+			maps[i] = em
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	// Warm subsequent call must return the cached ExportMap stored in ModuleIndex.
+	ctx := lintprogram.BindContext(rule.RuleContext{SourceFile: entry}, p)
+	warm, ok := import_utils.GetExportMap(ctx, source)
+	if !ok || warm == nil {
+		t.Fatalf("warm GetExportMap = (%v, %v)", warm, ok)
+	}
+	foundWarm := false
+	for _, em := range maps {
+		if em == warm {
+			foundWarm = true
+			break
+		}
+	}
+	if !foundWarm {
+		t.Fatal("warm GetExportMap did not match any published concurrent ExportMap")
+	}
+}

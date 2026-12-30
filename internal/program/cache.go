@@ -13,14 +13,17 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
 
+type derivedValueCache struct {
+	values sync.Map // any -> *derivedValue
+}
+
 // derivedCache belongs to one immutable source generation. Loader-assembled
 // and parser-backed Programs own their caches directly. Adapters for raw
 // generations reused across facade lifetimes share a cache through
 // compilerCaches. Cached values must not hold a strong reference to Program,
 // because that would keep a weak compiler key alive through its own value.
 type derivedCache struct {
-	mu             sync.Mutex
-	values         map[any]*derivedValue
+	values         derivedValueCache
 	universeFiles  sync.Map // universeFileCacheKey -> *derivedValue
 	isolatedDeclMu sync.RWMutex
 
@@ -88,7 +91,7 @@ func cacheForCompiler(raw *compiler.Program) *derivedCache {
 		}
 	}
 
-	cache := &derivedCache{values: make(map[any]*derivedValue)}
+	cache := &derivedCache{}
 	if stored, loaded := compilerCaches.LoadOrStore(key, cache); loaded {
 		if existing, ok := stored.(*derivedCache); ok {
 			return existing
@@ -108,6 +111,13 @@ func (p *Program) universeDerivedCache() *derivedCache {
 	return p.cache
 }
 
+func (p *Program) fsDerivedCache() *derivedValueCache {
+	if p.fsCache != nil {
+		return p.fsCache
+	}
+	return &p.universeDerivedCache().values
+}
+
 // Cached returns immutable data derived from p, building it once per key even
 // when rules on different files request it concurrently. Keys should use an
 // unexported named type owned by the consumer package.
@@ -119,20 +129,17 @@ func Cached[T any](p *Program, key any, build func() T) T {
 	if !p.IsValid() {
 		return build()
 	}
-	return cachedIn(p, p.cache, key, build)
+	return cachedIn(p, &p.cache.values, key, build)
 }
 
-func (cache *derivedCache) getOrCreate(key any) *derivedValue {
-	cache.mu.Lock()
-	if cache.values == nil {
-		cache.values = make(map[any]*derivedValue)
+func (cache *derivedValueCache) getOrCreate(key any) *derivedValue {
+	if stored, ok := cache.values.Load(key); ok {
+		entry, _ := stored.(*derivedValue)
+		return entry
 	}
-	entry := cache.values[key]
-	if entry == nil {
-		entry = &derivedValue{}
-		cache.values[key] = entry
-	}
-	cache.mu.Unlock()
+	candidate := &derivedValue{}
+	actual, _ := cache.values.LoadOrStore(key, candidate)
+	entry, _ := actual.(*derivedValue)
 	return entry
 }
 
@@ -152,7 +159,7 @@ func (p *Program) buildDerivedEntry(entry *derivedValue, build func() any) {
 	})
 }
 
-func cachedIn[T any](p *Program, cache *derivedCache, key any, build func() T) T {
+func cachedIn[T any](p *Program, cache *derivedValueCache, key any, build func() T) T {
 	if !p.IsValid() || cache == nil {
 		return build()
 	}
@@ -202,18 +209,28 @@ func CachedByUniverse[T any](p *Program, key any, build func() T) T {
 	if !p.IsValid() {
 		return build()
 	}
-	return cachedIn(p, p.universeDerivedCache(), key, build)
+	return cachedIn(p, &p.universeDerivedCache().values, key, build)
 }
 
-// CachedUniverseFile returns an immutable summary extracted once per (kind,
-// pathKey) for a file in p's source universe. Returns (zero, false) when p is
-// invalid or pathKey is not part of the universe.
+// CachedByFS shares immutable data derived purely from (p's VFS generation,
+// key) across sibling Programs sharing that immutable filesystem generation
+// (such as multi-tsconfig Programs returned by NewOwnedFromProjectPlan /
+// NewOwnedFromCompilers, streamed RootUniverse batches, or facades attached to
+// the same SharedFSCache via WithSharedFSCache).
 //
-// Cache hits take a lock-free sync.Map read without touching cache.mu or
-// looking up the SourceFile in the backend. For streamed batches sharing a
-// RootUniverse, an out-of-batch cache miss transiently parses pathKey from the
-// universe's immutable raw-text snapshot, extracts the detached summary, and
-// drops the transient AST immediately.
+// Callers must only use CachedByFS when the result depends strictly on the
+// immutable VFS contents and key, never on p.Options(), compiler state,
+// source-file membership, or CurrentDirectory (keys must already normalize
+// relative paths against CurrentDirectory and detach from AST buffers). Cached
+// values must not strongly reference p, its compiler generation,
+// *ast.SourceFile, *ast.Node, or strings slicing SourceFile.Text().
+func CachedByFS[T any](p *Program, key any, build func() T) T {
+	if !p.IsValid() {
+		return build()
+	}
+	return cachedIn(p, p.fsDerivedCache(), key, build)
+}
+
 func (p *Program) lookupUniverseFileEntry(kind any, pathKey tspath.PathKey) (*derivedValue, *ast.SourceFile, bool) {
 	cache := p.universeDerivedCache()
 	cacheKey := universeFileCacheKey{kind: kind, pathKey: pathKey}
@@ -258,6 +275,15 @@ func (p *Program) buildUniverseFileEntry(
 	})
 }
 
+// CachedUniverseFile returns an immutable summary extracted once per (kind,
+// pathKey) for a file in p's source universe. Returns (zero, false) when p is
+// invalid or pathKey is not part of the universe.
+//
+// Cache hits take a lock-free sync.Map read without looking up the SourceFile
+// in the backend. For streamed batches sharing a RootUniverse, an out-of-batch
+// cache miss transiently parses pathKey from the universe's immutable raw-text
+// snapshot, extracts the detached summary, and drops the transient AST
+// immediately.
 func CachedUniverseFile[T any](p *Program, kind any, pathKey tspath.PathKey, extract func(UniverseFileView) T) (T, bool) {
 	var zero T
 	if !p.IsValid() || pathKey == "" {

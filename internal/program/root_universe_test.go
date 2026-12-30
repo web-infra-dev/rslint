@@ -783,6 +783,34 @@ func TestRootUniverseExternalReadTrackerAndMissingTransientFile(t *testing.T) {
 		t.Fatal("CachedByUniverse hit on batch2 did not propagate external FS read")
 	}
 
+	// 3b. CachedByFS shares pure-FS entries across streamed RootUniverse batches
+	// and preserves ExternalReadTracker propagation for both pure and external reads.
+	type fsPureKey struct{}
+	type fsExtKey struct{}
+	var fsPureT1, fsPureT2 lintprogram.ExternalReadTracker
+	if got := lintprogram.CachedByFS(batch1.WithExternalReadTracker(&fsPureT1), fsPureKey{}, func() int { return 42 }); got != 42 || fsPureT1.ObservedExternalFS() {
+		t.Fatalf("pure CachedByFS on batch1: got=%d ext=%v", got, fsPureT1.ObservedExternalFS())
+	}
+	if got := lintprogram.CachedByFS(batch2.WithExternalReadTracker(&fsPureT2), fsPureKey{}, func() int {
+		t.Error("pure CachedByFS rebuilt on batch2")
+		return 0
+	}); got != 42 || fsPureT2.ObservedExternalFS() {
+		t.Fatalf("pure CachedByFS hit on batch2: got=%d ext=%v", got, fsPureT2.ObservedExternalFS())
+	}
+	var fsExtT1, fsExtT2 lintprogram.ExternalReadTracker
+	fsTracked1 := batch1.WithExternalReadTracker(&fsExtT1)
+	if !lintprogram.CachedByFS(fsTracked1, fsExtKey{}, func() bool {
+		return fsTracked1.FileExists(root + "/b.ts")
+	}) || !fsExtT1.ObservedExternalFS() {
+		t.Fatal("external CachedByFS miss on batch1 did not record external FS read")
+	}
+	if !lintprogram.CachedByFS(batch2.WithExternalReadTracker(&fsExtT2), fsExtKey{}, func() bool {
+		t.Error("external CachedByFS rebuilt on batch2")
+		return false
+	}) || !fsExtT2.ObservedExternalFS() {
+		t.Fatal("external CachedByFS hit on batch2 did not propagate external FS read")
+	}
+
 	// 4. Mid-run VFS edits and deletions after NewRootUniverse do not skew
 	// cross-batch queries or subsequent batch loads: every batch and transient
 	// query parses from the coherent upfront raw-text snapshot.

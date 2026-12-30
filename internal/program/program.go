@@ -31,7 +31,37 @@ type Program struct {
 	types           typeBackend
 	cache           *derivedCache
 	universeCache   *derivedCache
+	fsCache         *derivedValueCache
 	externalTracker *ExternalReadTracker
+}
+
+// SharedFSCache stores immutable pure-FS derived values shared across Programs
+// backed by the same immutable filesystem generation (for example, sibling
+// tsconfig projects or streamed batches from one load session).
+//
+// Its zero value is ready to use. Callers must only attach one SharedFSCache
+// to Programs observing the same immutable VFS generation; mutating the
+// underlying filesystem requires a new SharedFSCache.
+type SharedFSCache struct {
+	values derivedValueCache
+}
+
+// NewSharedFSCache creates an empty generation-scoped cache for pure-FS
+// derived queries via CachedByFS.
+func NewSharedFSCache() *SharedFSCache {
+	return &SharedFSCache{}
+}
+
+// WithSharedFSCache returns a shallow Program facade sharing p's source
+// generation, type services, derived cache, and universe cache while routing
+// pure-FS CachedByFS queries through cache.
+func (p *Program) WithSharedFSCache(cache *SharedFSCache) *Program {
+	if !p.IsValid() || cache == nil {
+		return p
+	}
+	view := *p
+	view.fsCache = &cache.values
+	return &view
 }
 
 // WithExternalReadTracker returns a shallow Program facade sharing p's source
@@ -225,13 +255,17 @@ func NewOwnedFromCompilers(rawPrograms []*compiler.Program) []*Program {
 func NewOwnedFromProjectPlan(rawPrograms []*compiler.Program, generation *byte) []*Program {
 	programs := make([]*Program, len(rawPrograms))
 	caches := make(map[*compiler.Program]*derivedCache, len(rawPrograms))
+	var fsCaches map[vfs.FS]*derivedValueCache
+	if len(rawPrograms) > 1 {
+		fsCaches = make(map[vfs.FS]*derivedValueCache, 1)
+	}
 	for index, raw := range rawPrograms {
 		if raw == nil {
 			continue
 		}
 		cache := caches[raw]
 		if cache == nil {
-			cache = &derivedCache{values: make(map[any]*derivedValue)}
+			cache = &derivedCache{}
 			if generation != nil {
 				config := raw.CommandLine()
 				if len(config.ProjectReferences()) == 0 && len(config.ContentMapperExtensions()) == 0 &&
@@ -241,8 +275,20 @@ func NewOwnedFromProjectPlan(rawPrograms []*compiler.Program, generation *byte) 
 			}
 			caches[raw] = cache
 		}
+		var fsCache *derivedValueCache
+		if fsCaches != nil {
+			if host := raw.Host(); !isNilInterface(host) {
+				if fsys := host.FS(); !isNilInterface(fsys) && isComparableValue(fsys) {
+					fsCache = fsCaches[fsys]
+					if fsCache == nil {
+						fsCache = &derivedValueCache{}
+						fsCaches[fsys] = fsCache
+					}
+				}
+			}
+		}
 		backend := &compilerBackend{raw: raw, cache: cache}
-		programs[index] = &Program{source: backend, types: backend, cache: cache}
+		programs[index] = &Program{source: backend, types: backend, cache: cache, fsCache: fsCache}
 	}
 	return programs
 }
