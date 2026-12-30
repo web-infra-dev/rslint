@@ -50,9 +50,8 @@ var PreferUnaryMinusRule = rule.Rule{
 				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
 					nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
 					operandRange := utils.TrimNodeTextRange(ctx.SourceFile, operand)
-					comments := ctx.Comments.All()
-					if utils.HasCommentInSpan(comments, nodeRange.Pos(), operandRange.Pos()) ||
-						utils.HasCommentInSpan(comments, operandRange.End(), nodeRange.End()) {
+					if ctx.Comments.HasInRange(nodeRange.Pos(), operandRange.Pos()) ||
+						ctx.Comments.HasInRange(operandRange.End(), nodeRange.End()) {
 						return nil
 					}
 

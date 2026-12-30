@@ -24,7 +24,7 @@ var NoUnsafeNegationRule = rule.Rule{
 		if ctx.SourceFile != nil && strings.IndexByte(ctx.SourceFile.Text(), '!') < 0 {
 			return nil
 		}
-		if !opts.enforceForOrderingRelations && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "in", "instanceof") {
+		if !opts.enforceForOrderingRelations && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "in", "instanceof") {
 			return nil
 		}
 		ruleCtx := ctx

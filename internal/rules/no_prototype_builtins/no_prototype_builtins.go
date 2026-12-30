@@ -64,9 +64,9 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// AccessExpressionStaticName resolves only identifiers, string literals,
 		// and no-substitution template literals for these three names;
-		// SourceFileMayHaveAnyIdentifier soundly covers verbatim and escaped forms.
-		if !utils.SourceFileMayHaveAnyIdentifier(
-			ctx.SourceFile,
+		// SourceFileMayHaveAnyIdentifierInContext soundly covers verbatim and escaped forms.
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(
+			ctx,
 			"hasOwnProperty",
 			"isPrototypeOf",
 			"propertyIsEnumerable",

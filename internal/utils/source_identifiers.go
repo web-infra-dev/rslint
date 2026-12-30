@@ -5,7 +5,33 @@ import (
 	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
+
+// SourceFileMayHaveIdentifierInContext is the file-cached equivalent of
+// [SourceFileMayHaveIdentifier], backed by [sourceindex.For].
+func SourceFileMayHaveIdentifierInContext(ctx rule.RuleContext, name string) bool {
+	return sourceindex.For(ctx).MayHaveIdentifier(name)
+}
+
+// SourceFileMayHaveAnyIdentifierInContext is the file-cached equivalent of
+// [SourceFileMayHaveAnyIdentifier], backed by [sourceindex.For].
+func SourceFileMayHaveAnyIdentifierInContext(ctx rule.RuleContext, names ...string) bool {
+	return sourceindex.For(ctx).MayHaveAnyIdentifier(names...)
+}
+
+// SourceFileMayHaveJSXInContext reports whether ctx.SourceFile may contain any
+// JSX syntax node, backed by [sourceindex.For]. Non-JSX language variants
+// return false before building a per-file index.
+func SourceFileMayHaveJSXInContext(ctx rule.RuleContext) bool {
+	sf := ctx.SourceFile
+	if sf == nil || sf.LanguageVariant != core.LanguageVariantJSX {
+		return false
+	}
+	return sourceindex.For(ctx).MayHaveJSX(sf)
+}
 
 var asciiIdentPartTable = func() [256]bool {
 	var t [256]bool

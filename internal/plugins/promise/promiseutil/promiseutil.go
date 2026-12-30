@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
 const skipTransparent = ast.OEKParentheses
@@ -126,9 +126,13 @@ const (
 	sigFinally
 	sigPromise
 	sigPromiseStatic
+	sigWithResolvers
 )
 
+var promiseStaticNames = [...]string{"all", "allSettled", "any", "race", "reject", "resolve"}
+
 type fileSignals struct {
+	idx      *sourceindex.SourceTextIndex
 	computed uint8
 	present  uint8
 }
@@ -139,9 +143,16 @@ func signalsForFile(ctx rule.RuleContext) *fileSignals {
 	})
 }
 
-func (s *fileSignals) hasIdent(sf *ast.SourceFile, bit uint8, name string) bool {
+func (s *fileSignals) index(ctx rule.RuleContext) *sourceindex.SourceTextIndex {
+	if s.idx == nil {
+		s.idx = sourceindex.For(ctx)
+	}
+	return s.idx
+}
+
+func (s *fileSignals) hasIdent(ctx rule.RuleContext, bit uint8, name string) bool {
 	if s.computed&bit == 0 {
-		if utils.SourceFileMayHaveIdentifier(sf, name) {
+		if s.index(ctx).MayHaveIdentifier(name) {
 			s.present |= bit
 		}
 		s.computed |= bit
@@ -149,9 +160,9 @@ func (s *fileSignals) hasIdent(sf *ast.SourceFile, bit uint8, name string) bool 
 	return s.present&bit != 0
 }
 
-func (s *fileSignals) hasPromiseStatic(sf *ast.SourceFile) bool {
+func (s *fileSignals) hasPromiseStatic(ctx rule.RuleContext) bool {
 	if s.computed&sigPromiseStatic == 0 {
-		if utils.SourceFileMayHaveAnyIdentifier(sf, "all", "allSettled", "any", "race", "reject", "resolve") {
+		if s.index(ctx).MayHaveAnyIdentifier(promiseStaticNames[:]...) {
 			s.present |= sigPromiseStatic
 		}
 		s.computed |= sigPromiseStatic
@@ -161,54 +172,53 @@ func (s *fileSignals) hasPromiseStatic(sf *ast.SourceFile) bool {
 
 // MayHaveThen is a per-file memoized, sound pre-filter for Identifier("then").
 func MayHaveThen(ctx rule.RuleContext) bool {
-	return signalsForFile(ctx).hasIdent(ctx.SourceFile, sigThen, "then")
+	return signalsForFile(ctx).hasIdent(ctx, sigThen, "then")
 }
 
 // MayHaveFinally is a per-file memoized, sound pre-filter for Identifier("finally").
 func MayHaveFinally(ctx rule.RuleContext) bool {
-	return signalsForFile(ctx).hasIdent(ctx.SourceFile, sigFinally, "finally")
+	return signalsForFile(ctx).hasIdent(ctx, sigFinally, "finally")
 }
 
 // MayHavePromise is a per-file memoized, sound pre-filter for Identifier("Promise").
 func MayHavePromise(ctx rule.RuleContext) bool {
-	return signalsForFile(ctx).hasIdent(ctx.SourceFile, sigPromise, "Promise")
+	return signalsForFile(ctx).hasIdent(ctx, sigPromise, "Promise")
 }
 
 // MayHaveThenOrCatch is a per-file memoized, sound pre-filter for
 // Identifier("then") or Identifier("catch").
 func MayHaveThenOrCatch(ctx rule.RuleContext) bool {
 	s := signalsForFile(ctx)
-	return s.hasIdent(ctx.SourceFile, sigThen, "then") ||
-		s.hasIdent(ctx.SourceFile, sigCatch, "catch")
+	return s.hasIdent(ctx, sigThen, "then") ||
+		s.hasIdent(ctx, sigCatch, "catch")
 }
 
 // MayHaveThenCatchOrFinally is a per-file memoized, sound pre-filter for
 // Identifier("then"), Identifier("catch"), or Identifier("finally").
 func MayHaveThenCatchOrFinally(ctx rule.RuleContext) bool {
 	s := signalsForFile(ctx)
-	return s.hasIdent(ctx.SourceFile, sigThen, "then") ||
-		s.hasIdent(ctx.SourceFile, sigCatch, "catch") ||
-		s.hasIdent(ctx.SourceFile, sigFinally, "finally")
+	return s.hasIdent(ctx, sigThen, "then") ||
+		s.hasIdent(ctx, sigCatch, "catch") ||
+		s.hasIdent(ctx, sigFinally, "finally")
 }
 
 // MayHavePromiseLikeCall is a per-file memoized, sound pre-filter for whether
 // ctx.SourceFile can contain any call satisfying IsPromiseLikeCall.
 func MayHavePromiseLikeCall(ctx rule.RuleContext) bool {
 	s := signalsForFile(ctx)
-	if s.hasIdent(ctx.SourceFile, sigThen, "then") ||
-		s.hasIdent(ctx.SourceFile, sigCatch, "catch") ||
-		s.hasIdent(ctx.SourceFile, sigFinally, "finally") {
+	if s.hasIdent(ctx, sigThen, "then") ||
+		s.hasIdent(ctx, sigCatch, "catch") ||
+		s.hasIdent(ctx, sigFinally, "finally") {
 		return true
 	}
-	return s.hasIdent(ctx.SourceFile, sigPromise, "Promise") && s.hasPromiseStatic(ctx.SourceFile)
+	return s.hasIdent(ctx, sigPromise, "Promise") && s.hasPromiseStatic(ctx)
 }
 
 // MayHavePromiseStaticOrWithResolvers is a per-file memoized, sound pre-filter
 // for Promise static methods including Promise.withResolvers.
 func MayHavePromiseStaticOrWithResolvers(ctx rule.RuleContext) bool {
 	s := signalsForFile(ctx)
-	return s.hasPromiseStatic(ctx.SourceFile) ||
-		utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "withResolvers")
+	return s.hasPromiseStatic(ctx) || s.hasIdent(ctx, sigWithResolvers, "withResolvers")
 }
 
 func IsPromiseStatic(name string) bool {

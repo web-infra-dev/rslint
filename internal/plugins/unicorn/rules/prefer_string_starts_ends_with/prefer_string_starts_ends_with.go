@@ -2,7 +2,6 @@ package prefer_string_starts_ends_with
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -370,13 +369,8 @@ func sliceMethod(ctx rule.RuleContext, args []*ast.Node, search *ast.Node, evalu
 func removesComments(ctx rule.RuleContext, node, target, search *ast.Node) bool {
 	ranges := []core.TextRange{utils.TrimNodeTextRange(ctx.SourceFile, utils.OutermostParenthesizedExpression(target)), utils.TrimNodeTextRange(ctx.SourceFile, utils.OutermostParenthesizedExpression(search))}
 	start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-	comments := ctx.Comments.All()
-	first := sort.Search(len(comments), func(index int) bool { return comments[index].Pos() >= start })
-	for _, comment := range comments[first:] {
-		if comment.Pos() >= node.End() {
-			break
-		}
-		if comment.End() > node.End() {
+	for _, comment := range ctx.Comments.InRange(start, node.End()) {
+		if comment.Pos() < start || comment.End() > node.End() {
 			continue
 		}
 		if (comment.Pos() < ranges[0].Pos() || comment.End() > ranges[0].End()) && (comment.Pos() < ranges[1].Pos() || comment.End() > ranges[1].End()) {

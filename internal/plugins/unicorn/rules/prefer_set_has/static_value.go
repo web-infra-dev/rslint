@@ -377,7 +377,7 @@ func hasCommentsOutsideNode(ctx rule.RuleContext, node *ast.Node, child *ast.Nod
 // callers whose "child" span is not a single node (the `<…>` type-argument
 // list, whose brackets are not part of any node's range).
 func hasCommentsOutsideRange(ctx rule.RuleContext, nodeStart, nodeEnd, childStart, childEnd int) bool {
-	for _, comment := range ctx.Comments.All() {
+	for _, comment := range ctx.Comments.InRange(nodeStart, nodeEnd) {
 		if comment.Pos() < nodeStart || comment.End() > nodeEnd {
 			continue
 		}

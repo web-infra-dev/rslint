@@ -112,9 +112,8 @@ func separateReturn(ctx rule.RuleContext, statement, call *ast.Node, method stri
 	source := ctx.SourceFile
 	statementRange := utils.TrimNodeTextRange(source, statement)
 	callRange := utils.TrimNodeTextRange(source, call)
-	comments := ctx.Comments.All()
-	if utils.HasCommentInSpan(comments, statementRange.Pos(), callRange.Pos()) ||
-		utils.HasCommentInSpan(comments, callRange.End(), statementRange.End()) {
+	if ctx.Comments.HasInRange(statementRange.Pos(), callRange.Pos()) ||
+		ctx.Comments.HasInRange(callRange.End(), statementRange.End()) {
 		return nil
 	}
 

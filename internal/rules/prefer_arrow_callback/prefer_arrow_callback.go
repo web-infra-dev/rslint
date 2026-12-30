@@ -11,6 +11,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 )
 
 var argumentsNameSet = map[string]struct{}{
@@ -539,19 +540,20 @@ var PreferArrowCallbackRule = rule.Rule{
 	Name:   "prefer-arrow-callback",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, raw []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "function") {
+		idx := sourceindex.For(ctx)
+		if !idx.MayHaveIdentifier("function") {
 			return nil
 		}
-		return buildListeners(ctx, raw)
+		return buildListeners(ctx, idx, raw)
 	},
 }
 
-func buildListeners(ctx rule.RuleContext, raw []any) rule.RuleListeners {
+func buildListeners(ctx rule.RuleContext, idx *sourceindex.SourceTextIndex, raw []any) rule.RuleListeners {
 	opts := parseOptions(raw)
-	mayHaveArguments := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
-	mayHaveThis := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this")
-	mayHaveSuper := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "super")
-	mayHaveNewTarget := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "target")
+	mayHaveArguments := idx.MayHaveIdentifier("arguments")
+	mayHaveThis := idx.MayHaveIdentifier("this")
+	mayHaveSuper := idx.MayHaveIdentifier("super")
+	mayHaveNewTarget := idx.MayHaveIdentifier("target")
 
 	var (
 		argsRefsLoaded     bool

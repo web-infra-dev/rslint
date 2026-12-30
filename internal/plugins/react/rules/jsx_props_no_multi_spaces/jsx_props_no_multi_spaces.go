@@ -110,9 +110,9 @@ func getDisplayName(ctx rule.RuleContext, node *ast.Node) string {
 // comment before the current attribute, and the current attribute. A comment is
 // one item regardless of newlines inside it, while any ECMAScript whitespace on
 // an otherwise empty intervening line still contributes to the location gap.
-func hasEmptyLines(lineStarts []core.TextPos, comments []*ast.CommentRange, startPos, endPos int) bool {
+func hasEmptyLines(lineStarts []core.TextPos, comments *rule.CommentStore, startPos, endPos int) bool {
 	previousEnd := startPos
-	for _, comment := range utils.CommentsInSpan(comments, startPos, endPos) {
+	for _, comment := range comments.InRange(startPos, endPos) {
 		if scanner.ComputeLineOfPosition(lineStarts, comment.Pos())-scanner.ComputeLineOfPosition(lineStarts, previousEnd) >= 2 {
 			return true
 		}
@@ -145,7 +145,7 @@ func checkGap(ctx rule.RuleContext, text string, lineStarts []core.TextPos, prev
 		}
 	} else {
 		// Different lines - comments bridge gaps, but empty lines around them do not.
-		if hasEmptyLines(lineStarts, ctx.Comments.All(), prevEnd, currStart) {
+		if hasEmptyLines(lineStarts, ctx.Comments, prevEnd, currStart) {
 			ctx.ReportNode(reportNode, rule.RuleMessage{
 				Id:          "noLineGap",
 				Description: fmt.Sprintf("Expected no line gap between \"%s\" and \"%s\"", prevName, currName),

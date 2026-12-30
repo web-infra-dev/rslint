@@ -595,14 +595,16 @@ func extendForwardOverSpace(text string, pos int) int {
 // that case the whitespace is left untouched so the comment keeps its own
 // line and doesn't swallow the following token. Mirrors upstream's
 // getStartWithSpaces, which special-cases a preceding Line comment token.
-func extendBackwardOverSpace(text string, comments []*ast.CommentRange, pos int) int {
+func extendBackwardOverSpace(text string, comments *rule.CommentStore, pos int) int {
 	boundary := ecmascript.SkipTrailingWhitespace(text, 0, pos)
 	if boundary == pos {
 		return pos
 	}
-	for _, c := range comments {
-		if c.End() == boundary && c.Kind == ast.KindSingleLineCommentTrivia {
-			return pos
+	if boundary > 0 {
+		for _, c := range comments.InRange(boundary-1, boundary) {
+			if c.End() == boundary && c.Kind == ast.KindSingleLineCommentTrivia {
+				return pos
+			}
 		}
 	}
 	return boundary
@@ -647,7 +649,7 @@ func parenChain(argNode *ast.Node, inner *ast.Node) []*ast.Node {
 // whitespace; every nested paren/brace layer is removed as a bare single
 // character, so whitespace strictly between two nested layers (or between
 // the innermost paren and the object's own brace) is left untouched.
-func buildObjectArgumentFixes(sf *ast.SourceFile, comments []*ast.CommentRange, argNode *ast.Node, inner *ast.Node) []rule.RuleFix {
+func buildObjectArgumentFixes(sf *ast.SourceFile, comments *rule.CommentStore, argNode *ast.Node, inner *ast.Node) []rule.RuleFix {
 	text := sf.Text()
 	chain := parenChain(argNode, inner)
 	outerRange := utils.TrimNodeTextRange(sf, chain[0])
@@ -721,7 +723,6 @@ func buildSpreadArgumentFixes(sf *ast.SourceFile, argNode *ast.Node) []rule.Rule
 func buildFixes(ctx rule.RuleContext, node *ast.Node, args []*ast.Node) []rule.RuleFix {
 	sf := ctx.SourceFile
 	call := node.AsCallExpression()
-	comments := ctx.Comments.All()
 
 	nodeRange := utils.TrimNodeTextRange(sf, node)
 	leftParenPos := findArgsOpenParenPos(sf, call)
@@ -748,7 +749,7 @@ func buildFixes(ctx rule.RuleContext, node *ast.Node, args []*ast.Node) []rule.R
 	for i, argNode := range args {
 		inner := ast.SkipParentheses(argNode)
 		if inner != nil && inner.Kind == ast.KindObjectLiteralExpression && (i == 0 || !hasProtoSetter(inner)) {
-			fixes = append(fixes, buildObjectArgumentFixes(sf, comments, argNode, inner)...)
+			fixes = append(fixes, buildObjectArgumentFixes(sf, ctx.Comments, argNode, inner)...)
 		} else {
 			fixes = append(fixes, buildSpreadArgumentFixes(sf, argNode)...)
 		}
@@ -812,7 +813,7 @@ var PreferObjectSpreadRule = rule.Rule{
 		// Pure text pre-filter only: defer ctx.Globals.Access to actual
 		// Object.assign calls so unrelated Object.* calls never wake inline
 		// /* global */ comment parsing.
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, preferObjectSpreadCandidateGlobals[:]...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, preferObjectSpreadCandidateGlobals[:]...) {
 			return nil
 		}
 		return buildListeners(ctx)

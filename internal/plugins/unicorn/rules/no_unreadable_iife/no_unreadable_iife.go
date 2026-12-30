@@ -28,7 +28,7 @@ var NoUnreadableIifeRule = rule.Rule{
 				}, func() []rule.RuleSuggestion {
 					expression := utils.ESTreeRuntimeExpression(body)
 					expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, expression)
-					for _, comment := range utils.CommentsInSpan(ctx.Comments.All(), bodyRange.Pos(), bodyRange.End()) {
+					for _, comment := range ctx.Comments.InRange(bodyRange.Pos(), bodyRange.End()) {
 						if comment.Pos() < expressionRange.Pos() || comment.End() > expressionRange.End() {
 							return nil
 						}

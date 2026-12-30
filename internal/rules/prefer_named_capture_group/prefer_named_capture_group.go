@@ -10,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/regexputil"
+	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval/rulectx"
 )
@@ -29,7 +30,7 @@ var PreferNamedCaptureGroupRule = rule.Rule{
 		}
 		// Check source text before Globals.Access so files without any
 		// candidate root never trigger lazy inline /* global */ parsing.
-		if !utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, regexpRootCandidateNames[:], func(name string) bool {
+		if !sourceindex.For(ctx).MayHaveMatchingIdentifier(regexpRootCandidateNames[:], func(name string) bool {
 			return ctx.Globals.Access(name).IsDeclared()
 		}) {
 			return listeners

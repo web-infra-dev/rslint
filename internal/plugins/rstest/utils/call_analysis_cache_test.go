@@ -1,5 +1,7 @@
 package utils
 
+// cspell:ignore escribe
+
 import (
 	"fmt"
 	"strings"
@@ -279,5 +281,175 @@ describe('math', () => {
 	}
 	if analysis.mayHaveExpectCustomization {
 		t.Fatal("standard test file with direct expect() calls should not trigger full expect customization scan")
+	}
+}
+
+func TestMayContainRstestSignalsMemoized(t *testing.T) {
+	t.Parallel()
+
+	// Nil SourceFile conservatively returns true for every gate.
+	nilCtx := rule.RuleContext{}
+	if !MayContainRstestCall(nilCtx) || !MayContainRstestFnCall(nilCtx) ||
+		!MayContainRstestBlock(nilCtx) || !MayContainRstestTest(nilCtx) ||
+		!MayContainRstestDescribe(nilCtx) || !MayContainRstestHook(nilCtx) ||
+		!MayContainRstestExpect(nilCtx) || !MayContainRstestUtilities(nilCtx) {
+		t.Fatal("expected nil SourceFile to conservatively return true for all MayContainRstest* gates")
+	}
+
+	tests := []struct {
+		name     string
+		code     string
+		call     bool
+		fnCall   bool
+		block    bool
+		test     bool
+		describe bool
+		hook     bool
+		expect   bool
+		utils    bool
+	}{
+		{
+			name: "plain code without rstest names",
+			code: `export function add(a: number, b: number) { return a + b; }`,
+		},
+		{
+			name:     "test only",
+			code:     `test("ok", () => {});`,
+			call:     true,
+			fnCall:   true,
+			block:    true,
+			test:     true,
+			describe: true, // Playwright test.describe
+			expect:   true, // test-context ctx.expect
+		},
+		{
+			name:   "it only",
+			code:   `it("ok", () => {});`,
+			call:   true,
+			fnCall: true,
+			block:  true,
+			test:   true,
+			expect: true,
+		},
+		{
+			name:     "describe only",
+			code:     `describe("suite", () => {});`,
+			call:     true,
+			fnCall:   true,
+			block:    true,
+			describe: true,
+		},
+		{
+			name:   "hook only",
+			code:   `beforeEach(() => {});`,
+			call:   true,
+			fnCall: true,
+			hook:   true,
+		},
+		{
+			name:   "expect only",
+			code:   `expect(1).toBe(1);`,
+			call:   true,
+			expect: true,
+		},
+		{
+			name: "assert only",
+			code: `assert(true);`,
+			call: true,
+		},
+		{
+			name:  "rs utilities only",
+			code:  `rs.fn();`,
+			utils: true,
+		},
+		{
+			name:     "rstack/test import unlocks module-backed gates",
+			code:     `import * as suite from "rstack/test";`,
+			call:     true,
+			fnCall:   true,
+			block:    true,
+			test:     true,
+			describe: true,
+			expect:   true,
+			utils:    true,
+		},
+		{
+			name:     "unicode-escaped describe",
+			code:     `\u0064escribe("escaped", () => {});`,
+			call:     true,
+			fnCall:   true,
+			block:    true,
+			describe: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(
+				ast.SourceFileParseOptions{FileName: "/signals.test.ts", PathKey: "/signals.test.ts"},
+				tc.code,
+				core.ScriptKindTS,
+			)
+			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+			for pass := range 2 {
+				if got := MayContainRstestCall(ctx); got != tc.call {
+					t.Errorf("pass %d: MayContainRstestCall = %v, want %v", pass, got, tc.call)
+				}
+				if got := MayContainRstestFnCall(ctx); got != tc.fnCall {
+					t.Errorf("pass %d: MayContainRstestFnCall = %v, want %v", pass, got, tc.fnCall)
+				}
+				if got := MayContainRstestBlock(ctx); got != tc.block {
+					t.Errorf("pass %d: MayContainRstestBlock = %v, want %v", pass, got, tc.block)
+				}
+				if got := MayContainRstestTest(ctx); got != tc.test {
+					t.Errorf("pass %d: MayContainRstestTest = %v, want %v", pass, got, tc.test)
+				}
+				if got := MayContainRstestDescribe(ctx); got != tc.describe {
+					t.Errorf("pass %d: MayContainRstestDescribe = %v, want %v", pass, got, tc.describe)
+				}
+				if got := MayContainRstestHook(ctx); got != tc.hook {
+					t.Errorf("pass %d: MayContainRstestHook = %v, want %v", pass, got, tc.hook)
+				}
+				if got := MayContainRstestExpect(ctx); got != tc.expect {
+					t.Errorf("pass %d: MayContainRstestExpect = %v, want %v", pass, got, tc.expect)
+				}
+				if got := MayContainRstestUtilities(ctx); got != tc.utils {
+					t.Errorf("pass %d: MayContainRstestUtilities = %v, want %v", pass, got, tc.utils)
+				}
+			}
+		})
+	}
+}
+
+func TestMayContainRstestRejectsDenseNumericAndIdentifierFiles(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		format string
+	}{
+		{name: "4096 distinct numeric literals", format: "emit(%d);\n"},
+		{name: "4096 distinct identifiers", format: "fn%d();\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var sb strings.Builder
+			for i := range 4096 {
+				fmt.Fprintf(&sb, tc.format, i)
+			}
+			sf := parser.ParseSourceFile(
+				ast.SourceFileParseOptions{FileName: "/dense.ts", PathKey: "/dense.ts"},
+				sb.String(),
+				core.ScriptKindTS,
+			)
+			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+			if MayContainRstestCall(ctx) || MayContainRstestFnCall(ctx) ||
+				MayContainRstestBlock(ctx) || MayContainRstestTest(ctx) ||
+				MayContainRstestDescribe(ctx) || MayContainRstestHook(ctx) ||
+				MayContainRstestExpect(ctx) || MayContainRstestUtilities(ctx) {
+				t.Fatalf("expected all MayContainRstest* gates to return false on %s file", tc.name)
+			}
+		})
 	}
 }

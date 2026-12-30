@@ -43,7 +43,7 @@ var NoImpliedEvalRule = rule.Rule{
 	Name:   "no-implied-eval",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, evalLikeFunctions...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, evalLikeFunctions...) {
 			return nil
 		}
 		ruleCtx := ctx
