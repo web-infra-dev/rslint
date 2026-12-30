@@ -5,6 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	internalUtils "github.com/web-infra-dev/rslint/internal/utils"
 )
 
@@ -329,6 +330,117 @@ func MemberEntriesRange(sourceFile *ast.SourceFile, entries []MemberEntry) (core
 	return core.NewTextRange(start.Pos(), entries[len(entries)-1].Node.End()), true
 }
 
+type chainRootMode uint8
+
+const (
+	chainRootDefault chainRootMode = iota
+	chainRootThroughTransparent
+	chainRootMemberOnly // no comma-expression descent; matches GetMemberEntries
+)
+
+type firstIdentifierCacheKey struct{}
+
+// FirstIdentifierCache memoizes chain-root identifier lookups per expression
+// node with path compression so classifying every link in a long chained
+// expression (`Promise.resolve().then(...).then(...)`) visits each link O(1)
+// times instead of O(n²).
+type FirstIdentifierCache struct {
+	roots            map[*ast.Node]*ast.Node
+	transparentRoots map[*ast.Node]*ast.Node
+	memberRoots      map[*ast.Node]*ast.Node
+}
+
+// GetFirstIdentifierCache returns the file-scoped FirstIdentifierCache shared
+// across rules via ctx's FileCache, or a fresh cache when ctx has no FileCache.
+func GetFirstIdentifierCache(ctx rule.RuleContext) *FirstIdentifierCache {
+	return rule.CachedByFile(ctx, firstIdentifierCacheKey{}, func() *FirstIdentifierCache {
+		return &FirstIdentifierCache{}
+	})
+}
+
+func (c *FirstIdentifierCache) mapForMode(mode chainRootMode) map[*ast.Node]*ast.Node {
+	if c == nil {
+		return nil
+	}
+	switch mode {
+	case chainRootThroughTransparent:
+		return c.transparentRoots
+	case chainRootMemberOnly:
+		return c.memberRoots
+	default:
+		return c.roots
+	}
+}
+
+func (c *FirstIdentifierCache) setMapForMode(mode chainRootMode, m map[*ast.Node]*ast.Node) {
+	switch mode {
+	case chainRootThroughTransparent:
+		c.transparentRoots = m
+	case chainRootMemberOnly:
+		c.memberRoots = m
+	default:
+		c.roots = m
+	}
+}
+
+// Resolve walks the effective callee of a call/member chain and caches visited
+// links in c with path compression.
+func (c *FirstIdentifierCache) Resolve(node *ast.Node) *ast.Node {
+	root, _ := resolveChainRootCounted(node, chainRootDefault, c, nil, nil)
+	return root
+}
+
+// ResolveThroughTransparentExpressions resolves the first identifier through
+// TypeScript's runtime-transparent expression wrappers and caches visited links.
+func (c *FirstIdentifierCache) ResolveThroughTransparentExpressions(node *ast.Node) *ast.Node {
+	root, _ := resolveChainRootCounted(node, chainRootThroughTransparent, c, nil, nil)
+	return root
+}
+
+// ResolveMemberChainRoot walks the left spine of a call/member chain without
+// descending into comma expressions (matching GetMemberEntries) and caches
+// visited links in c with path compression.
+func (c *FirstIdentifierCache) ResolveMemberChainRoot(node *ast.Node) *ast.Node {
+	root, _ := resolveChainRootCounted(node, chainRootMemberOnly, c, nil, nil)
+	return root
+}
+
+// ResolveFirstIdentifierLazy resolves the chain root like ResolveFirstIdentifier,
+// lazily attaching a file-scoped FirstIdentifierCache to *slot only when a
+// chained or deep expression benefits from memoization (zero allocations on
+// simple short calls).
+func ResolveFirstIdentifierLazy(slot **FirstIdentifierCache, ctx *rule.RuleContext, node *ast.Node) *ast.Node {
+	var cache *FirstIdentifierCache
+	if slot != nil {
+		cache = *slot
+	}
+	root, _ := resolveChainRootCounted(node, chainRootDefault, cache, slot, ctx)
+	return root
+}
+
+// ResolveFirstIdentifierThroughTransparentExpressionsLazy is the transparent-wrapper
+// counterpart of ResolveFirstIdentifierLazy.
+func ResolveFirstIdentifierThroughTransparentExpressionsLazy(slot **FirstIdentifierCache, ctx *rule.RuleContext, node *ast.Node) *ast.Node {
+	var cache *FirstIdentifierCache
+	if slot != nil {
+		cache = *slot
+	}
+	root, _ := resolveChainRootCounted(node, chainRootThroughTransparent, cache, slot, ctx)
+	return root
+}
+
+// ResolveMemberChainRootLazy resolves the member-chain root without comma
+// descent, lazily attaching a FirstIdentifierCache to *slot on chained or deep
+// expressions so simple non-chained calls allocate zero bytes.
+func ResolveMemberChainRootLazy(slot **FirstIdentifierCache, ctx *rule.RuleContext, node *ast.Node) *ast.Node {
+	var cache *FirstIdentifierCache
+	if slot != nil {
+		cache = *slot
+	}
+	root, _ := resolveChainRootCounted(node, chainRootMemberOnly, cache, slot, ctx)
+	return root
+}
+
 // ResolveFirstIdentifier walks the effective callee of a call/member chain and
 // returns its first identifier, if any. A comma expression contributes only
 // its right operand because that is the value JavaScript calls.
@@ -344,40 +456,143 @@ func ResolveFirstIdentifierThroughTransparentExpressions(node *ast.Node) *ast.No
 }
 
 func resolveFirstIdentifier(node *ast.Node, throughTransparentExpressions bool) *ast.Node {
-	if node == nil {
-		return nil
-	}
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return nil
-	}
+	mode := chainRootDefault
 	if throughTransparentExpressions {
-		if expression, ok := internalUtils.TransparentExpression(node); ok {
-			return resolveFirstIdentifier(expression, true)
+		mode = chainRootThroughTransparent
+	}
+	root, _ := resolveChainRootCounted(node, mode, nil, nil, nil)
+	return root
+}
+
+func resolveChainRootNext(node *ast.Node, mode chainRootMode) (next *ast.Node, root *ast.Node, done bool) {
+	switch node.Kind {
+	case ast.KindParenthesizedExpression:
+		return node.AsParenthesizedExpression().Expression, nil, false
+	case ast.KindIdentifier:
+		if node.AsIdentifier().Text == "" {
+			return nil, nil, true
+		}
+		return nil, node, true
+	case ast.KindCallExpression:
+		return node.AsCallExpression().Expression, nil, false
+	case ast.KindPropertyAccessExpression:
+		return node.AsPropertyAccessExpression().Expression, nil, false
+	case ast.KindElementAccessExpression:
+		return node.AsElementAccessExpression().Expression, nil, false
+	case ast.KindTaggedTemplateExpression:
+		return node.AsTaggedTemplateExpression().Tag, nil, false
+	case ast.KindBinaryExpression:
+		if mode != chainRootMemberOnly {
+			binary := node.AsBinaryExpression()
+			if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindCommaToken {
+				return binary.Right, nil, false
+			}
+		}
+		return nil, nil, true
+	default:
+		if mode == chainRootThroughTransparent {
+			if expression, ok := internalUtils.TransparentExpression(node); ok {
+				return expression, nil, false
+			}
+		}
+		return nil, nil, true
+	}
+}
+
+func resolveChainRootCounted(
+	node *ast.Node,
+	mode chainRootMode,
+	cache *FirstIdentifierCache,
+	slot **FirstIdentifierCache,
+	ctx *rule.RuleContext,
+) (*ast.Node, int) {
+	if node == nil {
+		return nil, 0
+	}
+	if cache == nil && slot == nil {
+		steps := 0
+		for cur := node; cur != nil; {
+			steps++
+			next, root, done := resolveChainRootNext(cur, mode)
+			if done {
+				return root, steps
+			}
+			cur = next
+		}
+		return nil, steps
+	}
+	if node.Kind == ast.KindIdentifier {
+		if node.AsIdentifier().Text == "" {
+			return nil, 1
+		}
+		return node, 1
+	}
+
+	cacheMap := cache.mapForMode(mode)
+	if cacheMap != nil {
+		if root, ok := cacheMap[node]; ok {
+			return root, 1
 		}
 	}
 
-	switch node.Kind {
-	case ast.KindIdentifier:
-		if node.AsIdentifier().Text == "" {
-			return nil
-		}
-		return node
-	case ast.KindCallExpression:
-		return resolveFirstIdentifier(node.AsCallExpression().Expression, throughTransparentExpressions)
-	case ast.KindPropertyAccessExpression:
-		return resolveFirstIdentifier(node.AsPropertyAccessExpression().Expression, throughTransparentExpressions)
-	case ast.KindElementAccessExpression:
-		return resolveFirstIdentifier(node.AsElementAccessExpression().Expression, throughTransparentExpressions)
-	case ast.KindTaggedTemplateExpression:
-		return resolveFirstIdentifier(node.AsTaggedTemplateExpression().Tag, throughTransparentExpressions)
-	case ast.KindBinaryExpression:
-		binary := node.AsBinaryExpression()
-		if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindCommaToken {
-			return resolveFirstIdentifier(binary.Right, throughTransparentExpressions)
-		}
-		return nil
-	default:
-		return nil
+	next, root, done := resolveChainRootNext(node, mode)
+	if done {
+		return root, 1
 	}
+	if next == nil {
+		return nil, 1
+	}
+	if next.Kind == ast.KindIdentifier {
+		if next.AsIdentifier().Text == "" {
+			return nil, 2
+		}
+		return next, 2
+	}
+
+	var stackBuf [8]*ast.Node
+	visited := append(stackBuf[:0], node)
+	sawChain := node.Kind == ast.KindCallExpression || node.Kind == ast.KindTaggedTemplateExpression
+	steps := 1
+	cur := next
+	for cur != nil {
+		steps++
+		if cacheMap != nil {
+			if cached, ok := cacheMap[cur]; ok {
+				root = cached
+				break
+			}
+		}
+		n, r, finished := resolveChainRootNext(cur, mode)
+		if finished {
+			root = r
+			break
+		}
+		if cur.Kind == ast.KindCallExpression || cur.Kind == ast.KindTaggedTemplateExpression {
+			sawChain = true
+		}
+		visited = append(visited, cur)
+		cur = n
+	}
+
+	if cacheMap != nil || ((cache != nil || slot != nil) && (sawChain || len(visited) >= 4)) {
+		if cache == nil && slot != nil {
+			if ctx != nil {
+				cache = GetFirstIdentifierCache(*ctx)
+			} else {
+				cache = &FirstIdentifierCache{}
+			}
+			*slot = cache
+			cacheMap = cache.mapForMode(mode)
+		}
+		if cache != nil {
+			if cacheMap == nil {
+				cacheMap = make(map[*ast.Node]*ast.Node, len(visited))
+				cache.setMapForMode(mode, cacheMap)
+			}
+			for _, link := range visited {
+				cacheMap[link] = root
+			}
+		}
+	}
+	return root, steps
 }

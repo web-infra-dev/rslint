@@ -894,3 +894,197 @@ func TestRequireAwaitZeroAllocsWhenSkippedByFileGate(t *testing.T) {
 		t.Fatalf("skipped file RequireAwaitRule.Run allocated %.0f times, want 0", allocs)
 	}
 }
+
+func TestRequireAwaitEnterOnlyAndListenerGating(t *testing.T) {
+	t.Parallel()
+
+	assertEnterOnly := func(t *testing.T, listeners rule.RuleListeners) {
+		t.Helper()
+		for kind := range listeners {
+			if kind >= rule.ListenerPhaseStride {
+				t.Fatalf("unexpected non-enter listener registered: %v", kind)
+			}
+		}
+	}
+
+	returnOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/return-only.ts",
+		PathKey:  "/return-only.ts",
+	}, "async function f() { return 1; }\n", core.ScriptKindTS)
+	returnListeners := RequireAwaitRule.Run(rule.RuleContext{SourceFile: returnOnly}, nil)
+	assertEnterOnly(t, returnListeners)
+	if returnListeners[ast.KindEndOfFile] == nil {
+		t.Fatal("expected KindEndOfFile enter listener")
+	}
+	if returnListeners[ast.KindReturnStatement] == nil {
+		t.Fatal("expected KindReturnStatement listener when return is present")
+	}
+	if returnListeners[ast.KindAwaitExpression] != nil ||
+		returnListeners[ast.KindForOfStatement] != nil ||
+		returnListeners[ast.KindVariableDeclarationList] != nil ||
+		returnListeners[ast.KindYieldExpression] != nil {
+		t.Fatal("unexpected await/for/using/yield listeners without matching keywords")
+	}
+
+	awaitOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/await-only.ts",
+		PathKey:  "/await-only.ts",
+	}, "async function f() { await Promise.resolve(); }\n", core.ScriptKindTS)
+	awaitListeners := RequireAwaitRule.Run(rule.RuleContext{SourceFile: awaitOnly}, nil)
+	assertEnterOnly(t, awaitListeners)
+	if awaitListeners[ast.KindAwaitExpression] == nil {
+		t.Fatal("expected KindAwaitExpression listener when await is present")
+	}
+	if awaitListeners[ast.KindForOfStatement] != nil ||
+		awaitListeners[ast.KindVariableDeclarationList] != nil ||
+		awaitListeners[ast.KindYieldExpression] != nil ||
+		awaitListeners[ast.KindReturnStatement] != nil {
+		t.Fatal("unexpected for/using/yield/return listeners without matching keywords")
+	}
+
+	full := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/full.ts",
+		PathKey:  "/full.ts",
+	}, "async function* f(xs: AsyncIterable<number>) { for await (const x of xs) { await using r = x as any; yield x; return 1; } }\n", core.ScriptKindTS)
+	fullListeners := RequireAwaitRule.Run(rule.RuleContext{SourceFile: full}, nil)
+	assertEnterOnly(t, fullListeners)
+	for _, want := range []ast.Kind{
+		ast.KindFunctionDeclaration,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindAwaitExpression,
+		ast.KindForOfStatement,
+		ast.KindVariableDeclarationList,
+		ast.KindYieldExpression,
+		ast.KindReturnStatement,
+		ast.KindEndOfFile,
+	} {
+		if fullListeners[want] == nil {
+			t.Fatalf("expected enter listener for %v", want)
+		}
+	}
+}
+
+func TestRequireAwaitEnterOnlyEdgeCases(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&RequireAwaitRule,
+		[]rule_tester.ValidTestCase{
+			// A non-thenable return followed later by an await in the same async
+			// function must remain valid without flagging on the earlier return.
+			{Code: `
+async function earlyReturnThenAwait(flag: boolean) {
+  if (flag) {
+    return 1;
+  }
+  await Promise.resolve();
+}
+`},
+			// Empty async function followed by a valid async sibling.
+			{Code: `
+async function empty() {}
+async function valid() {
+  await Promise.resolve();
+}
+`},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Sibling and nested async functions report in exact post-order
+			// (innermost before outer, earlier sibling tree before later sibling).
+			{
+				Code: `async function a() {
+  async function b() {
+    return 1;
+  }
+  return 2;
+}
+async function c() {
+  return 3;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId:   "missingAwait",
+						Message:     "Async function 'b' has no 'await' expression.",
+						Line:        2,
+						Column:      3,
+						Suggestions: requireAwaitSuggestion("async function a() {\n  async function b() {\n    return 1;\n  }\n  return 2;\n}\nasync function c() {\n  return 3;\n}", 1),
+					},
+					{
+						MessageId:   "missingAwait",
+						Message:     "Async function 'a' has no 'await' expression.",
+						Line:        1,
+						Column:      1,
+						Suggestions: requireAwaitSuggestion("async function a() {\n  async function b() {\n    return 1;\n  }\n  return 2;\n}\nasync function c() {\n  return 3;\n}", 0),
+					},
+					{
+						MessageId:   "missingAwait",
+						Message:     "Async function 'c' has no 'await' expression.",
+						Line:        7,
+						Column:      1,
+						Suggestions: requireAwaitSuggestion("async function a() {\n  async function b() {\n    return 1;\n  }\n  return 2;\n}\nasync function c() {\n  return 3;\n}", 2),
+					},
+				},
+			},
+			// A nested synchronous function returning a promise must not satisfy
+			// its enclosing async function.
+			{
+				Code: `async function outer() {
+  function syncInner() {
+    return Promise.resolve(1);
+  }
+  return 1;
+}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId: "missingAwait",
+					Message:   "Async function 'outer' has no 'await' expression.",
+					Line:      1,
+					Column:    1,
+					Suggestions: requireAwaitSuggestion(`async function outer() {
+  function syncInner() {
+    return Promise.resolve(1);
+  }
+  return 1;
+}`, 0),
+				}},
+			},
+			// Nested concise async arrows report inner before outer.
+			{
+				Code: `const outer = async () => (async () => 1);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						MessageId:   "missingAwait",
+						Message:     "Async arrow function has no 'await' expression.",
+						Line:        1,
+						Column:      37,
+						Suggestions: requireAwaitSuggestion(`const outer = async () => (async () => 1);`, 1),
+					},
+					{
+						MessageId:   "missingAwait",
+						Message:     "Async arrow function 'outer' has no 'await' expression.",
+						Line:        1,
+						Column:      24,
+						Suggestions: requireAwaitSuggestion(`const outer = async () => (async () => 1);`, 0),
+					},
+				},
+			},
+			// An async arrow in a default parameter of an empty async function
+			// must still be checked and reported.
+			{
+				Code: `async function empty(cb = async () => 1) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{{
+					MessageId:   "missingAwait",
+					Message:     "Async arrow function 'cb' has no 'await' expression.",
+					Line:        1,
+					Column:      36,
+					Suggestions: requireAwaitSuggestion(`async function empty(cb = async () => 1) {}`, 1),
+				}},
+			},
+		},
+	)
+}

@@ -382,9 +382,37 @@ func buildRemoveAsyncSuggestion(sourceFile *ast.SourceFile, node *ast.Node, isGe
 }
 
 type scopeInfo struct {
-	hasAwait      bool
-	isAsyncYield  bool
-	functionFlags ast.FunctionFlags
+	node           *ast.Node
+	functionFlags  ast.FunctionFlags
+	hasAwait       bool
+	pendingReturns []*ast.Node
+	pendingYields  []*ast.Node
+}
+
+// isNodeInside reports whether node is a strict descendant of ancestor.
+func isNodeInside(node, ancestor *ast.Node) bool {
+	if node == nil || ancestor == nil || node == ancestor {
+		return false
+	}
+	nodePos, nodeEnd := node.Pos(), node.End()
+	ancPos, ancEnd := ancestor.Pos(), ancestor.End()
+	if nodePos < nodeEnd {
+		if nodePos >= ancEnd || nodeEnd <= ancPos {
+			return false
+		}
+		if nodePos > ancPos && nodeEnd < ancEnd {
+			return true
+		}
+	}
+	for p := node.Parent; p != nil; p = p.Parent {
+		if p == ancestor {
+			return true
+		}
+		if p.Pos() < ancPos || p.End() > ancEnd {
+			return false
+		}
+	}
+	return false
 }
 
 func hasAsyncIterator(typeChecker *checker.Checker, t *checker.Type) bool {
@@ -410,119 +438,161 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 		ruleCtx := ctx
 		var scopes []scopeInfo
 
+		flushTopScope := func() {
+			last := len(scopes) - 1
+			scope := &scopes[last]
+			if scope.functionFlags&ast.FunctionFlagsAsync != 0 && !scope.hasAwait {
+				if ruleCtx.TypeChecker != nil {
+					for _, expr := range scope.pendingReturns {
+						if utils.IsThenableType(ruleCtx.TypeChecker, expr, ruleCtx.TypeChecker.GetTypeAtLocation(expr)) {
+							scope.hasAwait = true
+							break
+						}
+					}
+					if !scope.hasAwait && scope.node.Kind == ast.KindArrowFunction {
+						body := ast.SkipParentheses(scope.node.Body())
+						if body != nil &&
+							!ast.IsBlock(body) &&
+							!ast.IsAwaitExpression(body) &&
+							utils.IsThenableType(ruleCtx.TypeChecker, body, ruleCtx.TypeChecker.GetTypeAtLocation(body)) {
+							scope.hasAwait = true
+						}
+					}
+				}
+				if !scope.hasAwait {
+					isGenerator := scope.functionFlags&ast.FunctionFlagsGenerator != 0
+					isAsyncYield := false
+					if isGenerator && ruleCtx.TypeChecker != nil {
+						for _, yieldNode := range scope.pendingYields {
+							argument := yieldNode.Expression()
+							if yieldNode.AsYieldExpression().AsteriskToken == nil {
+								if utils.IsThenableType(ruleCtx.TypeChecker, argument, ruleCtx.TypeChecker.GetTypeAtLocation(argument)) {
+									isAsyncYield = true
+									break
+								}
+							} else if hasAsyncIterator(ruleCtx.TypeChecker, ruleCtx.TypeChecker.GetTypeAtLocation(argument)) {
+								isAsyncYield = true
+								break
+							}
+						}
+					}
+					if !isGenerator || !isAsyncYield {
+						node := scope.node
+						ruleCtx.ReportRangeWithDeferredSuggestions(
+							utils.GetFunctionHeadLoc(ruleCtx.SourceFile, node),
+							buildMissingAwaitMessage(node),
+							func() []rule.RuleSuggestion {
+								return buildRemoveAsyncSuggestion(ruleCtx.SourceFile, node, isGenerator)
+							},
+						)
+					}
+				}
+			}
+			scopes[last] = scopeInfo{}
+			scopes = scopes[:last]
+		}
+
+		pruneScopes := func(node *ast.Node) {
+			for len(scopes) > 0 && !isNodeInside(node, scopes[len(scopes)-1].node) {
+				flushTopScope()
+			}
+		}
+
 		enterFunction := func(node *ast.Node) {
-			scope := scopeInfo{
-				hasAwait:      false,
-				isAsyncYield:  false,
-				functionFlags: ast.FunctionFlagsNormal,
+			if len(scopes) > 0 {
+				pruneScopes(node)
 			}
-			if utils.HasNonEmptyFunctionBody(node) {
-				scope.functionFlags = ast.GetFunctionFlags(node)
+			flags := ast.GetFunctionFlags(node)
+			if len(scopes) == 0 && flags&ast.FunctionFlagsAsync == 0 {
+				return
 			}
-			scopes = append(scopes, scope)
+			if flags&ast.FunctionFlagsAsync != 0 && !utils.HasNonEmptyFunctionBody(node) {
+				flags = ast.FunctionFlagsNormal
+				if len(scopes) == 0 {
+					return
+				}
+			} else if flags&ast.FunctionFlagsAsync == 0 {
+				flags = ast.FunctionFlagsNormal
+			}
+			scopes = append(scopes, scopeInfo{
+				node:          node,
+				functionFlags: flags,
+			})
 		}
 
-		exitFunction := func(node *ast.Node) {
-			scope := &scopes[len(scopes)-1]
-			if scope.functionFlags&ast.FunctionFlagsAsync != 0 && !scope.hasAwait && (scope.functionFlags&ast.FunctionFlagsGenerator == 0 || !scope.isAsyncYield) {
-				isGenerator := scope.functionFlags&ast.FunctionFlagsGenerator != 0
-				ruleCtx.ReportRangeWithDeferredSuggestions(
-					utils.GetFunctionHeadLoc(ruleCtx.SourceFile, node),
-					buildMissingAwaitMessage(node),
-					func() []rule.RuleSuggestion {
-						return buildRemoveAsyncSuggestion(ruleCtx.SourceFile, node, isGenerator)
-					},
-				)
+		markAsHasAwait := func(node *ast.Node) {
+			if len(scopes) == 0 {
+				return
 			}
-
-			scopes = scopes[:len(scopes)-1]
-		}
-
-		markAsHasAwait := func() {
+			pruneScopes(node)
 			if len(scopes) != 0 {
 				scopes[len(scopes)-1].hasAwait = true
 			}
 		}
 
-		exitArrowFunction := func(node *ast.Node) {
-			scope := &scopes[len(scopes)-1]
-			if scope.functionFlags&ast.FunctionFlagsAsync != 0 && !scope.hasAwait {
-				body := ast.SkipParentheses(node.Body())
-				if !ast.IsBlock(body) &&
-					!ast.IsAwaitExpression(body) &&
-					utils.IsThenableType(ruleCtx.TypeChecker, body, ruleCtx.TypeChecker.GetTypeAtLocation(body)) {
-					scope.hasAwait = true
+		listeners := rule.RuleListeners{
+			// from isFunctionLikeDeclarationKind
+			ast.KindFunctionDeclaration: enterFunction,
+			ast.KindMethodDeclaration:   enterFunction,
+			ast.KindConstructor:         enterFunction,
+			ast.KindGetAccessor:         enterFunction,
+			ast.KindSetAccessor:         enterFunction,
+			ast.KindFunctionExpression:  enterFunction,
+			ast.KindArrowFunction:       enterFunction,
+			ast.KindEndOfFile: func(_ *ast.Node) {
+				for len(scopes) > 0 {
+					flushTopScope()
 				}
-			}
-			exitFunction(node)
+			},
 		}
 
-		return rule.RuleListeners{
-			// from isFunctionLikeDeclarationKind
-			ast.KindFunctionDeclaration:                      enterFunction,
-			rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-			ast.KindMethodDeclaration:                        enterFunction,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):   exitFunction,
-			ast.KindConstructor:                              enterFunction,
-			rule.ListenerOnExit(ast.KindConstructor):         exitFunction,
-			ast.KindGetAccessor:                              enterFunction,
-			rule.ListenerOnExit(ast.KindGetAccessor):         exitFunction,
-			ast.KindSetAccessor:                              enterFunction,
-			rule.ListenerOnExit(ast.KindSetAccessor):         exitFunction,
-			ast.KindFunctionExpression:                       enterFunction,
-			rule.ListenerOnExit(ast.KindFunctionExpression):  exitFunction,
-			ast.KindArrowFunction:                            enterFunction,
-			rule.ListenerOnExit(ast.KindArrowFunction):       exitArrowFunction,
+		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "await") {
+			listeners[ast.KindAwaitExpression] = markAsHasAwait
+			if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "for") {
+				listeners[ast.KindForOfStatement] = func(node *ast.Node) {
+					if len(scopes) != 0 && node.AsForInOrOfStatement().AwaitModifier != nil {
+						markAsHasAwait(node)
+					}
+				}
+			}
+			if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "using") {
+				listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
+					if len(scopes) != 0 && ast.IsVarAwaitUsing(node) {
+						markAsHasAwait(node)
+					}
+				}
+			}
+		}
 
-			ast.KindAwaitExpression: func(node *ast.Node) { markAsHasAwait() },
-			ast.KindForOfStatement: func(node *ast.Node) {
-				if node.AsForInOrOfStatement().AwaitModifier != nil {
-					markAsHasAwait()
+		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "yield") {
+			listeners[ast.KindYieldExpression] = func(node *ast.Node) {
+				if len(scopes) == 0 {
+					return
 				}
-			},
-			ast.KindVariableDeclarationList: func(node *ast.Node) {
-				if ast.IsVarAwaitUsing(node) {
-					markAsHasAwait()
-				}
-			},
-			/**
-			 * Mark `scopeInfo.isAsyncYield` to `true` if it
-			 *  1) delegates async generator function
-			 *    or
-			 *  2) yields thenable type
-			 */
-			rule.ListenerOnExit(ast.KindYieldExpression): func(node *ast.Node) {
+				pruneScopes(node)
 				if len(scopes) == 0 {
 					return
 				}
 				scope := &scopes[len(scopes)-1]
-				argument := node.Expression()
-				if scope.hasAwait ||
-					scope.isAsyncYield ||
-					scope.functionFlags&ast.FunctionFlagsAsyncGenerator != ast.FunctionFlagsAsyncGenerator ||
-					argument == nil {
+				if scope.hasAwait || scope.functionFlags&ast.FunctionFlagsAsyncGenerator != ast.FunctionFlagsAsyncGenerator {
 					return
 				}
-
-				if ast.IsLiteralExpression(argument) {
-					// ignoring this as for literals we don't need to check the definition
+				argument := node.Expression()
+				if argument == nil || ast.IsLiteralExpression(argument) {
+					// ignoring literals as we don't need to check the definition
 					// eg : async function* run() { yield* 1 }
 					return
 				}
+				scope.pendingYields = append(scope.pendingYields, node)
+			}
+		}
 
-				if node.AsYieldExpression().AsteriskToken == nil {
-					if utils.IsThenableType(ruleCtx.TypeChecker, argument, ruleCtx.TypeChecker.GetTypeAtLocation(argument)) {
-						scope.isAsyncYield = true
-					}
+		if utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "return") {
+			listeners[ast.KindReturnStatement] = func(node *ast.Node) {
+				if len(scopes) == 0 {
 					return
 				}
-
-				t := ruleCtx.TypeChecker.GetTypeAtLocation(argument)
-				if hasAsyncIterator(ruleCtx.TypeChecker, t) {
-					scope.isAsyncYield = true
-				}
-			},
-			rule.ListenerOnExit(ast.KindReturnStatement): func(node *ast.Node) {
+				pruneScopes(node)
 				if len(scopes) == 0 {
 					return
 				}
@@ -530,12 +600,12 @@ var RequireAwaitRule = rule.CreateRule(rule.Rule{
 				if scope.hasAwait || scope.functionFlags&ast.FunctionFlagsAsync == 0 {
 					return
 				}
-
-				expr := node.Expression()
-				if expr != nil && utils.IsThenableType(ruleCtx.TypeChecker, expr, ruleCtx.TypeChecker.GetTypeAtLocation(expr)) {
-					scope.hasAwait = true
+				if expr := node.Expression(); expr != nil {
+					scope.pendingReturns = append(scope.pendingReturns, expr)
 				}
-			},
+			}
 		}
+
+		return listeners
 	},
 })

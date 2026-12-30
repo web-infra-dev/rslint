@@ -3,7 +3,11 @@ package return_await
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -218,5 +222,141 @@ async function f() {
 			Output:  []string{"interface Number { then(cb: () => void): void }\nasync function f() { return await 42; }"},
 			Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "requiredPromiseAwait", Line: 2, Column: 29}},
 		},
+		// A return before `using` does not require await, while a return after
+		// `using` in the same async function does.
+		{
+			Code: `
+declare function getRes(): Disposable;
+async function f(cond: boolean) {
+  if (cond) {
+    return Promise.resolve(1);
+  }
+  using x = getRes();
+  return Promise.resolve(2);
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "requiredPromiseAwait",
+				Line:      8,
+				Column:    10,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "requiredPromiseAwaitSuggestion",
+					Output: `
+declare function getRes(): Disposable;
+async function f(cond: boolean) {
+  if (cond) {
+    return Promise.resolve(1);
+  }
+  using x = getRes();
+  return await Promise.resolve(2);
+}
+`,
+				}},
+			}},
+		},
+		// Concise async arrow inside try/catch is not governed by the outer try,
+		// while the outer function's own return still requires await.
+		{
+			Code: `
+async function outer() {
+  try {
+    const inner = async () => Promise.resolve(1);
+    const syncInner = () => {
+      return Promise.resolve(inner);
+    };
+    return Promise.resolve(syncInner);
+  } catch {}
+}
+`,
+			Errors: []rule_tester.InvalidTestCaseError{{
+				MessageId: "requiredPromiseAwait",
+				Line:      8,
+				Column:    12,
+				Suggestions: []rule_tester.InvalidTestCaseSuggestion{{
+					MessageId: "requiredPromiseAwaitSuggestion",
+					Output: `
+async function outer() {
+  try {
+    const inner = async () => Promise.resolve(1);
+    const syncInner = () => {
+      return Promise.resolve(inner);
+    };
+    return await Promise.resolve(syncInner);
+  } catch {}
+}
+`,
+				}},
+			}},
+		},
 	})
+}
+
+func TestReturnAwaitEnterOnlyAndListenerGating(t *testing.T) {
+	assertEnterOnly := func(t *testing.T, listeners rule.RuleListeners) {
+		t.Helper()
+		for kind := range listeners {
+			if kind >= rule.ListenerPhaseStride {
+				t.Fatalf("unexpected non-enter listener registered: %v", kind)
+			}
+		}
+	}
+
+	// Files without `async`, or with `async` but neither `return` nor `=>`, skip with 0 listeners.
+	for _, code := range []string{
+		"export function sum(a: number, b: number) { return a + b; }\n",
+		"export async function run() { await Promise.resolve(); }\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/skip.ts",
+			PathKey:  "/skip.ts",
+		}, code, core.ScriptKindTS)
+		ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache())
+		if listeners := ReturnAwaitRule.Run(ctx, nil); len(listeners) != 0 {
+			t.Fatalf("expected 0 listeners for %q, got %d", code, len(listeners))
+		}
+		allocs := testing.AllocsPerRun(50, func() {
+			if listeners := ReturnAwaitRule.Run(ctx, nil); len(listeners) != 0 {
+				t.Fatalf("expected 0 listeners for %q, got %d", code, len(listeners))
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("skipped file %q allocated %.0f times, want 0", code, allocs)
+		}
+	}
+
+	// Return-only async file registers only KindReturnStatement (no arrow/using/exit listeners).
+	returnOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/return-only.ts",
+		PathKey:  "/return-only.ts",
+	}, "async function f() { return Promise.resolve(1); }\n", core.ScriptKindTS)
+	returnListeners := ReturnAwaitRule.Run(rule.RuleContext{SourceFile: returnOnly}, nil)
+	assertEnterOnly(t, returnListeners)
+	if len(returnListeners) != 1 || returnListeners[ast.KindReturnStatement] == nil {
+		t.Fatalf("return-only listeners = %v, want only KindReturnStatement", returnListeners)
+	}
+
+	// Arrow-only async file registers only KindArrowFunction.
+	arrowOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/arrow-only.ts",
+		PathKey:  "/arrow-only.ts",
+	}, "const f = async () => Promise.resolve(1);\n", core.ScriptKindTS)
+	arrowListeners := ReturnAwaitRule.Run(rule.RuleContext{SourceFile: arrowOnly}, nil)
+	assertEnterOnly(t, arrowListeners)
+	if len(arrowListeners) != 1 || arrowListeners[ast.KindArrowFunction] == nil {
+		t.Fatalf("arrow-only listeners = %v, want only KindArrowFunction", arrowListeners)
+	}
+
+	// Async file with return, arrow, and using stays 100% enter-only with 3 listeners.
+	full := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/full.ts",
+		PathKey:  "/full.ts",
+	}, "const f = async () => { using x = res(); return Promise.resolve(x); };\n", core.ScriptKindTS)
+	fullListeners := ReturnAwaitRule.Run(rule.RuleContext{SourceFile: full}, nil)
+	assertEnterOnly(t, fullListeners)
+	if len(fullListeners) != 3 ||
+		fullListeners[ast.KindArrowFunction] == nil ||
+		fullListeners[ast.KindReturnStatement] == nil ||
+		fullListeners[ast.KindVariableDeclarationList] == nil {
+		t.Fatalf("full listeners = %v, want ArrowFunction, ReturnStatement, VariableDeclarationList", fullListeners)
+	}
 }

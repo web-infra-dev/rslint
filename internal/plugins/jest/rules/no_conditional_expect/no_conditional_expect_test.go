@@ -1,10 +1,15 @@
 package no_conditional_expect_test
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/no_conditional_expect"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -815,4 +820,53 @@ it("case", cb);`},
 			},
 		},
 	)
+}
+
+func TestJestNoConditionalExpectChainedPromiseLinear(t *testing.T) {
+	run := func(n int, conditional bool) (int, float64) {
+		step := `.then(() => expect(1).toBe(1))`
+		if conditional {
+			step = `.then(() => { if (ok) expect(1).toBe(1); })`
+		}
+		code := `test("batch", () => Promise.resolve()` + strings.Repeat(step, n) + `);`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jest-chain.ts",
+			PathKey:  "/jest-chain.ts",
+		}, code, core.ScriptKindTS)
+
+		diagCount := 0
+		allocs := testing.AllocsPerRun(2, func() {
+			diagCount = 0
+			ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache()).WithReporter(
+				no_conditional_expect.NoConditionalExpectRule.Name,
+				rule.SeverityError,
+				func(rule.RuleDiagnostic) { diagCount++ },
+			)
+			listeners := no_conditional_expect.NoConditionalExpectRule.Run(ctx, nil)
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if fn := listeners[node.Kind]; fn != nil {
+					fn(node)
+				}
+				return node.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+		})
+		return diagCount, allocs
+	}
+
+	for _, conditional := range []bool{false, true} {
+		d128, a128 := run(128, conditional)
+		d256, a256 := run(256, conditional)
+		want128, want256 := 0, 0
+		if conditional {
+			want128, want256 = 128, 256
+		}
+		if d128 != want128 || d256 != want256 {
+			t.Fatalf("conditional=%t diagnostics = (%d, %d), want (%d, %d)", conditional, d128, d256, want128, want256)
+		}
+		if a256 > a128*3 {
+			t.Fatalf("conditional=%t non-linear allocations: n=128 -> %.0f, n=256 -> %.0f", conditional, a128, a256)
+		}
+	}
 }

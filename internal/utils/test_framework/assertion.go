@@ -181,7 +181,20 @@ func (matcher AssertMatcher) MayMatchCallee(expr *ast.Node) bool {
 	if matcher.hasFallback {
 		return true
 	}
-	root := ResolveFirstIdentifier(expr)
+	return matcher.mayMatchCalleeRoot(ResolveFirstIdentifier(expr))
+}
+
+// MayMatchCalleeWithCache behaves like MayMatchCallee while resolving the
+// callee's first identifier through cache for O(1) amortized lookups on long
+// chained calls. A nil cache falls back to uncached zero-allocation lookup.
+func (matcher AssertMatcher) MayMatchCalleeWithCache(expr *ast.Node, cache *FirstIdentifierCache) bool {
+	if matcher.hasFallback {
+		return true
+	}
+	return matcher.mayMatchCalleeRoot(cache.Resolve(expr))
+}
+
+func (matcher AssertMatcher) mayMatchCalleeRoot(root *ast.Node) bool {
 	if root == nil || root.Kind != ast.KindIdentifier {
 		return true
 	}

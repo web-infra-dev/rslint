@@ -34,6 +34,7 @@ type jestSymbolRefCacheEntry struct {
 // responsibilities that do not belong here.
 type JestCallAnalysis struct {
 	ctx                     rule.RuleContext
+	firstIdentifiers        *testFramework.FirstIdentifierCache
 	fnCalls                 map[*ast.Node]jestCallParseResult
 	symbolRefs              map[*ast.Symbol]jestSymbolRefCacheEntry
 	calls                   []*ast.Node

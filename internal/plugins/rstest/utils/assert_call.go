@@ -49,7 +49,7 @@ func (analysis *RstestCallAnalysis) isAssertCandidate(node *ast.Node) bool {
 	if !analysis.mayContainRstest {
 		return false
 	}
-	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
+	root := analysis.resolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
 		analysis.candidates[root.AsIdentifier().Text]&rstestCandidateAssert != 0

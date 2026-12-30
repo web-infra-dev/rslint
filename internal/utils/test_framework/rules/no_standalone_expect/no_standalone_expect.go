@@ -2,24 +2,16 @@
 // jest/no-standalone-expect and rstest/no-standalone-expect.
 //
 // Upstream eslint-plugin-jest tracks the enclosing block with a stack of kinds
-// pushed on enter and popped on exit. rslint's listeners cannot consult a scope
-// object, so the stack stores source ranges instead and an assertion looks up
-// the innermost range containing it.
+// pushed on enter and popped on exit. Here we inspect each asserting `expect`
+// call's ancestor chain directly on `CallExpression` enter (no exit listeners),
+// finding the innermost enclosing test, template, block, or standalone arrow
+// whose covered source range contains the assertion.
 //
-// That substitution introduces a failure mode upstream does not have: a range
-// may be unavailable. Every scope the exit handler pops must therefore be
-// pushed on enter under the *same* predicate, falling back to a range derived
-// from the node itself when the preferred one cannot be found. Guarding the
-// push with an extra condition instead makes a nested registration without an
-// inline callback — `test.todo("x")`, `test("x", cb)`, a custom block
-// function — pop the enclosing test's scope, and every assertion after it in
-// that body is reported as standalone.
-//
-// Keeping the stack balanced and choosing what a scope covers are separate
-// decisions: an entry whose range is empty still balances the stack while
-// containing no assertion. Runtime.ArgumentsOutsideTestScope uses that to give
-// the frameworks different answers for an assertion handed to a registration
-// as an argument.
+// Runtime.ArgumentsOutsideTestScope controls what range a test registration
+// covers: keeping arguments inside the case spans the whole call, while
+// putting them outside narrows the covered range to the inline callback body
+// (so assertions in registration arguments or registrations without an inline
+// callback skip past that call to any enclosing scope).
 //
 // Known deliberate divergence from upstream: method, constructor and accessor
 // bodies count as `function` scopes, so an assertion inside a class method is
@@ -88,12 +80,6 @@ type Config struct {
 	Schema  *rule.Schema
 	MayRun  func(rule.RuleContext) bool
 	Prepare func(rule.RuleContext) Runtime
-}
-
-type scopeEntry struct {
-	kind  blockType
-	start int
-	end   int
 }
 
 func buildUnexpectedExpectMessage() rule.RuleMessage {
@@ -169,37 +155,28 @@ func isStandaloneArrow(node *ast.Node) bool {
 	return parent != nil && parent.Kind != ast.KindCallExpression
 }
 
-func getFunctionBodyRange(fn *ast.Node) (int, int, bool) {
-	fn = internalUtils.SkipAssertionsAndParens(fn)
-	if fn == nil {
-		return 0, 0, false
-	}
-
-	body := fn.Body()
-	if body == nil {
-		return 0, 0, false
-	}
-
-	return body.Pos(), body.End(), true
-}
-
-// getTestScopeRange returns the body of the callback a registration runs. The
-// search goes back to front because the callback is the last argument in
-// `(name, fn)` and `(name, options, fn)` alike, while `(name, fn, timeout)`
-// ends in a value with no body.
-func getTestScopeRange(node *ast.Node) (int, int, bool) {
+// getTestScopeBody returns the raw callback argument node and its body node
+// for a test registration. The search goes back to front because the callback
+// is the last argument in `(name, fn)` and `(name, options, fn)` alike, while
+// `(name, fn, timeout)` ends in a value with no body.
+func getTestScopeBody(node *ast.Node) (arg *ast.Node, body *ast.Node, ok bool) {
 	callExpr := node.AsCallExpression()
 	if callExpr == nil || callExpr.Arguments == nil {
-		return 0, 0, false
+		return nil, nil, false
 	}
 
 	for i := len(callExpr.Arguments.Nodes) - 1; i >= 0; i-- {
-		if start, end, ok := getFunctionBodyRange(callExpr.Arguments.Nodes[i]); ok {
-			return start, end, true
+		rawArg := callExpr.Arguments.Nodes[i]
+		fn := internalUtils.SkipAssertionsAndParens(rawArg)
+		if fn == nil {
+			continue
+		}
+		if b := fn.Body(); b != nil {
+			return rawArg, b, true
 		}
 	}
 
-	return 0, 0, false
+	return nil, nil, false
 }
 
 func resolveAdditionalTestBlockFunctions(ctx rule.RuleContext, rawOptions []any) map[string]struct{} {
@@ -220,13 +197,12 @@ func NewRule(config Config) rule.Rule {
 				return nil
 			}
 			runtime := config.Prepare(ctx)
-			if runtime.Skip {
+			if runtime.Skip || runtime.ClassifyExpectCall == nil {
 				return nil
 			}
 			ruleCtx := ctx
 
 			additionalTestBlockFunctions := resolveAdditionalTestBlockFunctions(ruleCtx, rawOptions)
-			scopeStack := make([]scopeEntry, 0, 8)
 
 			isCustomTestBlockFunction := func(node *ast.Node) bool {
 				if len(additionalTestBlockFunctions) == 0 {
@@ -253,116 +229,148 @@ func NewRule(config Config) rule.Rule {
 				return runtime.IsDescribeCall != nil && runtime.IsDescribeCall(node)
 			}
 
-			isTemplateFallbackCall := func(node *ast.Node) bool {
-				return !isTestBlockCall(node) && !isDescribeBlockCall(node) &&
-					calleeIsTaggedTemplateExpression(node)
-			}
-
-			currentScopeKind := func() blockType {
-				if len(scopeStack) == 0 {
-					return ""
+			type ancestorCallKind uint8
+			const (
+				ancestorCallNone ancestorCallKind = iota + 1
+				ancestorCallTest
+				ancestorCallTemplate
+			)
+			var ancestorCalls map[*ast.Node]ancestorCallKind
+			classifyAncestorCall := func(p *ast.Node) ancestorCallKind {
+				if ancestorCalls != nil {
+					if kind, ok := ancestorCalls[p]; ok {
+						return kind
+					}
 				}
-				return scopeStack[len(scopeStack)-1].kind
-			}
-
-			pushScope := func(kind blockType, start, end int) {
-				scopeStack = append(scopeStack, scopeEntry{kind: kind, start: start, end: end})
-			}
-
-			popScope := func(kind blockType) {
-				if len(scopeStack) == 0 || scopeStack[len(scopeStack)-1].kind != kind {
-					return
+				kind := ancestorCallNone
+				if isTestBlockCall(p) {
+					if runtime.ClassifyExpectCall(p) == NotExpectCall {
+						kind = ancestorCallTest
+					}
+				} else if calleeIsTaggedTemplateExpression(p) &&
+					!isDescribeBlockCall(p) &&
+					runtime.ClassifyExpectCall(p) == NotExpectCall {
+					// Only unrecognized tagged-template calls fall back to a
+					// generic template scope spanning the whole call. Recognized
+					// test registrations govern their own scope above, and
+					// recognized describe suites never hide assertions in
+					// concise callbacks or template arguments.
+					kind = ancestorCallTemplate
 				}
-				scopeStack = scopeStack[:len(scopeStack)-1]
+				if ancestorCalls == nil {
+					ancestorCalls = make(map[*ast.Node]ancestorCallKind)
+				}
+				ancestorCalls[p] = kind
+				return kind
 			}
+
+			// edgeCache memoizes the governing scope reached via the directed
+			// edge (child -> child.Parent). Keying by child captures exact
+			// child-position semantics (arrow body vs. parameter defaults, and
+			// registration arguments vs. callback body under
+			// ArgumentsOutsideTestScope) while ensuring every shared ancestor
+			// is classified at most once across all assertions in the file.
+			var edgeCache map[*ast.Node]blockType
+			var walkPath []*ast.Node
 
 			getContainingBlock := func(node *ast.Node) blockType {
 				pos := node.Pos()
-				for i := len(scopeStack) - 1; i >= 0; i-- {
-					scope := scopeStack[i]
-					if scope.start <= pos && pos < scope.end {
-						return scope.kind
+				walkPath = walkPath[:0]
+				allowCache := true
+				var outcome blockType
+
+				for child, p := node, node.Parent; p != nil; child, p = p, p.Parent {
+					if edgeCache != nil {
+						if cached, ok := edgeCache[child]; ok {
+							outcome = cached
+							break
+						}
+					}
+					walkPath = append(walkPath, child)
+
+					switch p.Kind {
+					case ast.KindCallExpression:
+						switch classifyAncestorCall(p) {
+						case ancestorCallTest:
+							// The scope spans the whole call unless the framework
+							// evaluates a registration's arguments outside the case it
+							// registers: narrowing it to the callback body leaves the
+							// name, options object, and callback-less registrations
+							// outside the test block.
+							if runtime.ArgumentsOutsideTestScope {
+								callbackArg, callbackBody, hasBody := getTestScopeBody(p)
+								if hasBody && callbackBody.Pos() <= pos && pos < callbackBody.End() {
+									outcome = blockTypeTest
+									// Exclude the intermediate callback/wrapper nodes strictly
+									// above callbackBody so parameter defaults of the same
+									// callback cannot reuse this body outcome.
+									bodyIdx := len(walkPath) - 1
+									for bodyIdx >= 0 && walkPath[bodyIdx] != callbackBody {
+										bodyIdx--
+									}
+									if bodyIdx >= 0 {
+										walkPath = walkPath[:bodyIdx+1]
+									} else {
+										allowCache = false
+									}
+									goto done
+								}
+								if hasBody && child == callbackArg {
+									// Assertion sits inside the callback argument outside its
+									// body (e.g. a parameter default); keep walking past p and
+									// skip caching the shared callback wrapper nodes.
+									allowCache = false
+								}
+							} else if p.Pos() <= pos && pos < p.End() {
+								outcome = blockTypeTest
+								goto done
+							}
+						case ancestorCallTemplate:
+							if p.Pos() <= pos && pos < p.End() {
+								outcome = blockTypeTemplate
+								goto done
+							}
+						}
+					case ast.KindBlock:
+						if kind := getBlockType(p, runtime.IsDescribeCall); kind != "" && p.Pos() <= pos && pos < p.End() {
+							outcome = kind
+							goto done
+						}
+					case ast.KindArrowFunction:
+						if !isStandaloneArrow(p) {
+							continue
+						}
+						if body := p.Body(); body != nil {
+							if child == body && body.Pos() <= pos && pos < body.End() {
+								outcome = blockTypeArrow
+								goto done
+							}
+						} else if p.Pos() <= pos && pos < p.End() {
+							outcome = blockTypeArrow
+							goto done
+						}
 					}
 				}
-				return ""
+
+			done:
+				if allowCache && len(walkPath) > 0 {
+					if edgeCache == nil {
+						edgeCache = make(map[*ast.Node]blockType, len(walkPath))
+					}
+					for _, n := range walkPath {
+						edgeCache[n] = outcome
+					}
+				}
+				return outcome
 			}
 
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
-					if runtime.ClassifyExpectCall != nil {
-						switch runtime.ClassifyExpectCall(node) {
-						case StaticExpectCall:
-							return
-						case AssertingExpectCall:
-							if parent := getContainingBlock(node); parent == "" || parent == blockTypeDescribe {
-								ruleCtx.ReportNode(node, buildUnexpectedExpectMessage())
-							}
-							return
-						}
-					}
-
-					if isTestBlockCall(node) {
-						// The scope spans the whole call unless the framework
-						// evaluates a registration's arguments outside the case it
-						// registers: narrowing it to the callback body leaves the
-						// name and the options object out of the test block. A
-						// registration with no inline callback still has to push
-						// either way, or the exit handler pops somebody else's
-						// scope; an empty range balances the stack while containing
-						// no assertion.
-						start, end := node.Pos(), node.End()
-						if runtime.ArgumentsOutsideTestScope {
-							if bodyStart, bodyEnd, ok := getTestScopeRange(node); ok {
-								start, end = bodyStart, bodyEnd
-							} else {
-								end = node.Pos()
-							}
-						}
-						pushScope(blockTypeTest, start, end)
-					} else if isTemplateFallbackCall(node) {
-						// Only unrecognized tagged-template calls fall back to a
-						// generic template scope spanning the whole call. Recognized
-						// test registrations already govern their own scope above
-						// (keeping ArgumentsOutsideTestScope intact), and recognized
-						// describe suites must never hide assertions in concise
-						// callbacks or template arguments.
-						pushScope(blockTypeTemplate, node.Pos(), node.End())
-					}
-				},
-				rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-					if runtime.ClassifyExpectCall != nil && runtime.ClassifyExpectCall(node) != NotExpectCall {
+					if runtime.ClassifyExpectCall(node) != AssertingExpectCall {
 						return
 					}
-					if isTestBlockCall(node) {
-						popScope(blockTypeTest)
-					} else if isTemplateFallbackCall(node) {
-						popScope(blockTypeTemplate)
-					}
-				},
-				ast.KindBlock: func(node *ast.Node) {
-					if kind := getBlockType(node, runtime.IsDescribeCall); kind != "" {
-						pushScope(kind, node.Pos(), node.End())
-					}
-				},
-				rule.ListenerOnExit(ast.KindBlock): func(node *ast.Node) {
-					kind := getBlockType(node, runtime.IsDescribeCall)
-					if kind != "" && currentScopeKind() == kind {
-						popScope(kind)
-					}
-				},
-				ast.KindArrowFunction: func(node *ast.Node) {
-					if !isStandaloneArrow(node) {
-						return
-					}
-					start, end, ok := getFunctionBodyRange(node)
-					if !ok {
-						start, end = node.Pos(), node.End()
-					}
-					pushScope(blockTypeArrow, start, end)
-				},
-				rule.ListenerOnExit(ast.KindArrowFunction): func(node *ast.Node) {
-					if isStandaloneArrow(node) && currentScopeKind() == blockTypeArrow {
-						popScope(blockTypeArrow)
+					if parent := getContainingBlock(node); parent == "" || parent == blockTypeDescribe {
+						ruleCtx.ReportNode(node, buildUnexpectedExpectMessage())
 					}
 				},
 			}

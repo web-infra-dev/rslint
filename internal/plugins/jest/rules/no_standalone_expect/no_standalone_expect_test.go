@@ -1,10 +1,15 @@
 package no_standalone_expect_test
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/jest/rules/no_standalone_expect"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -317,4 +322,43 @@ func TestNoStandaloneExpectRule(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestJestNoStandaloneExpectChainedPromiseLinear(t *testing.T) {
+	run := func(n int) (int, float64) {
+		code := `test("batch", () => Promise.resolve()` + strings.Repeat(`.then(() => expect(1).toBe(1))`, n) + `);`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/jest-standalone-chain.ts",
+			PathKey:  "/jest-standalone-chain.ts",
+		}, code, core.ScriptKindTS)
+
+		diagCount := 0
+		allocs := testing.AllocsPerRun(2, func() {
+			diagCount = 0
+			ctx := rule.RuleContext{SourceFile: sf}.WithFileCache(rule.NewFileCache()).WithReporter(
+				no_standalone_expect.NoStandaloneExpectRule.Name,
+				rule.SeverityError,
+				func(rule.RuleDiagnostic) { diagCount++ },
+			)
+			listeners := no_standalone_expect.NoStandaloneExpectRule.Run(ctx, nil)
+			var visit func(*ast.Node) bool
+			visit = func(node *ast.Node) bool {
+				if fn := listeners[node.Kind]; fn != nil {
+					fn(node)
+				}
+				return node.ForEachChild(visit)
+			}
+			sf.AsNode().ForEachChild(visit)
+		})
+		return diagCount, allocs
+	}
+
+	d128, a128 := run(128)
+	d256, a256 := run(256)
+	if d128 != 0 || d256 != 0 {
+		t.Fatalf("diagnostics = (%d, %d), want (0, 0)", d128, d256)
+	}
+	if a256 > a128*3 {
+		t.Fatalf("non-linear allocations: n=128 -> %.0f, n=256 -> %.0f", a128, a256)
+	}
 }

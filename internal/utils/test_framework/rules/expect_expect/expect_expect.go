@@ -211,6 +211,7 @@ func NewRule(config Config) rule.Rule {
 			}
 			ruleCtx := ctx
 			runtime := config.Prepare(ruleCtx)
+			firstIdentifiers := testFramework.GetFirstIdentifierCache(ruleCtx)
 			var unchecked []*ast.Node
 			uncheckedByDecl := map[*ast.Node][]*ast.Node{}
 			uncheckedByName := map[string][]*ast.Node{}
@@ -269,7 +270,7 @@ func NewRule(config Config) rule.Rule {
 					// whatever the framework can resolve; patterns run first because
 					// they answer the overwhelmingly common bare `expect(...)`
 					// without touching the framework analysis.
-					if calleeName == "" && matcher.MayMatchCallee(callExpr.Expression) {
+					if calleeName == "" && matcher.MayMatchCalleeWithCache(callExpr.Expression, firstIdentifiers) {
 						calleeName = testFramework.CalleeChainName(callExpr.Expression)
 					}
 					if !matcher.Matches(calleeName) &&
