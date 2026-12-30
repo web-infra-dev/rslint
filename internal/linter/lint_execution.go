@@ -1347,11 +1347,16 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 	}
 }
 
-// acquireCheckerMemory reserves up to totalBytes of process checker memory
-// before a unit instantiates TypeScript checkers. It is idempotent when the
-// reservation already holds at least totalBytes, always admits immediately when
-// no other unit holds checker memory (guaranteeing forward progress for a
-// single oversized project), and unblocks promptly on context cancellation.
+// acquireCheckerMemory reserves up to totalBytes of the concurrent checker
+// memory budget before a unit instantiates TypeScript checkers. It governs
+// concurrently executing work within this admission cycle (bounding total live
+// checker memory when Programs are released on unit completion, whereas phased
+// modes such as ProgramPhases / --fix --type-check retain prepared Programs
+// across phases so Phase-2 native lint reuses warmed checkers). It is
+// idempotent when the reservation already holds at least totalBytes, always
+// admits immediately when no other unit holds checker memory (guaranteeing
+// forward progress for a single oversized project), and unblocks promptly on
+// context cancellation.
 func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalBytes uint64, perCheckerBytes uint64) error {
 	if r == nil || totalBytes == 0 {
 		return nil

@@ -290,8 +290,12 @@ func estimatedPerCheckerBytes(effectiveGraphUnits int64) uint64 {
 	return uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
 }
 
-// CheckerMemoryBudgetBytes returns the process-wide checker memory budget
+// CheckerMemoryBudgetBytes returns the concurrent checker memory budget
 // (25% of effective physical/container memory) matching maxCheckersForMemory.
+// Admission controllers apply this budget to concurrently executing
+// checker-using work; callers that retain prepared Programs across phases
+// (such as phased autofix rounds) keep those retained pools outside the
+// completed phase's active reservation.
 func CheckerMemoryBudgetBytes(limit sysmem.MemoryLimit) uint64 {
 	return checkerEffectiveMemoryBytes(limit) / 4
 }

@@ -93,10 +93,11 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			// Serialize concurrent type-check execution and checker-pool
 			// initialization within checkerBudget. On --type-check-only runs,
 			// clearing req.Programs[progIndex] releases each finished Program
-			// before the next project starts. Under ProgramPhases (such as
-			// --fix --type-check), Phase-1 reservations still release when each
-			// project finishes type-checking so the phase barrier cannot
-			// deadlock while Phase-2 native lint retains prepared Programs.
+			// before the next project starts, bounding live checkers as well.
+			// Under ProgramPhases (such as --fix --type-check), Phase-1
+			// reservations release when each project finishes type-checking so
+			// the phase barrier cannot deadlock while LintPlan retains prepared
+			// Programs and their warmed checkers for Phase-2 native lint.
 			newProgramAdmissionWithCheckerBudget(
 				budget,
 				maxPrograms,
