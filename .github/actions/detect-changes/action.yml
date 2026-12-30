@@ -41,6 +41,14 @@ runs:
             - '!.agents/skills/**'
           go:
             - '!{website,scripts,npm,crates,packages,.agents,.rstack,.vscode,tests}/**'
+          # Non-Go files under excluded directories that Go tests read directly
+          # (projection_test.go, session_test.go, internal/api/server/lint*_test.go).
+          # Keep each positive matcher in its own single-pattern filter because
+          # predicate-quantifier is 'every'.
+          go_test_protocol:
+            - 'packages/rslint/src/languages/js/{frame-schema,type-service-protocol}.ts'
+          go_test_fixtures:
+            - 'packages/rslint/fixtures/**'
           rust_crates:
             - 'crates/**'
             - '!**/*.md'
@@ -61,6 +69,7 @@ runs:
         FILE_COUNT: ${{ steps.filter.outputs.all_count }}
         UNSUPPORTED_FILE_COUNT: ${{ steps.filter.outputs.unsupported_count }}
         PUSH_BEFORE: ${{ github.event.before }}
+        GO_EXTERNAL_INPUTS_CHANGED: ${{ steps.filter.outputs.go_test_protocol == 'true' || steps.filter.outputs.go_test_fixtures == 'true' }}
         RUST_CHANGED: ${{ steps.filter.outputs.rust_crates == 'true' || steps.filter.outputs.rust_workspace == 'true' || steps.filter.outputs.rust_setup == 'true' }}
       run: |
         # paths-filter emits one JSON line; the quoted block preserves file names
@@ -85,7 +94,11 @@ runs:
               -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]]; then
           is_main_push=true
         fi
-        if [[ ("$is_pr" == true || "$is_main_push" == true) &&
+        if [[ "$GO_EXTERNAL_INPUTS_CHANGED" == true ]]; then
+          echo 'Full Go tests required by external Go test inputs under packages/rslint.'
+        fi
+        if [[ "$GO_EXTERNAL_INPUTS_CHANGED" != true &&
+              ("$is_pr" == true || "$is_main_push" == true) &&
               "$UNSUPPORTED_FILE_COUNT" == 0 && "$FILE_COUNT" =~ ^[0-9]+$ && "$FILE_COUNT" -lt 3000 ]] &&
            [[ "$is_main_push" != true || "$FILE_COUNT" -gt 0 ]] &&
            jq -r 'if type == "array" and all(.[]; type == "string" and (test("[\r\n]") | not)) then .[] else error("Invalid file list") end' \

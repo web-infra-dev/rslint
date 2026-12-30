@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/bmatcuk/doublestar/v4"
 )
 
 const testModRoot = "/repo"
@@ -417,6 +422,310 @@ func TestSelectTestPackages(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func parseDetectChangesAction(t *testing.T) (filters map[string][]string, classifyScript string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	actionPath := filepath.Join(wd, "..", "detect-changes", "action.yml")
+	raw, err := os.ReadFile(actionPath)
+	if err != nil {
+		t.Fatalf("read detect-changes action: %v", err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+
+	filters = map[string][]string{}
+	inFilters := false
+	filtersIndent := 0
+	currentFilter := ""
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if !inFilters {
+			if trimmed == "filters: |" {
+				inFilters = true
+				filtersIndent = indent
+			}
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if indent <= filtersIndent {
+			break
+		}
+		if strings.HasSuffix(trimmed, ":") && !strings.HasPrefix(trimmed, "- ") {
+			currentFilter = strings.TrimSuffix(trimmed, ":")
+			continue
+		}
+		if strings.HasPrefix(trimmed, "- ") && currentFilter != "" {
+			pat := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+			pat = strings.Trim(pat, "'\"")
+			filters[currentFilter] = append(filters[currentFilter], pat)
+		}
+	}
+
+	runStart := -1
+	runIndent := 0
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "run: |" {
+			runStart = i + 1
+			runIndent = len(line) - len(strings.TrimLeft(line, " "))
+			break
+		}
+	}
+	if runStart < 0 {
+		t.Fatal("missing Classify changes run block in detect-changes/action.yml")
+	}
+	var scriptLines []string
+	bodyIndent := -1
+	for _, line := range lines[runStart:] {
+		if strings.TrimSpace(line) == "" {
+			scriptLines = append(scriptLines, "")
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " "))
+		if indent <= runIndent {
+			break
+		}
+		if bodyIndent < 0 {
+			bodyIndent = indent
+		}
+		if len(line) >= bodyIndent {
+			scriptLines = append(scriptLines, line[bodyIndent:])
+		} else {
+			scriptLines = append(scriptLines, strings.TrimLeft(line, " "))
+		}
+	}
+	return filters, strings.Join(scriptLines, "\n") + "\n"
+}
+
+func matchFilterEvery(t *testing.T, patterns []string, file string) bool {
+	t.Helper()
+	for _, pat := range patterns {
+		neg := strings.HasPrefix(pat, "!")
+		glob := strings.TrimPrefix(pat, "!")
+		matched, err := doublestar.Match(glob, file)
+		if err != nil {
+			t.Fatalf("match %q against %q: %v", pat, file, err)
+		}
+		if neg && matched {
+			return false
+		}
+		if !neg && !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func TestDetectChangesActionGoMode(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not available")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available")
+	}
+
+	filters, script := parseDetectChangesAction(t)
+	for _, name := range []string{"go", "go_test_protocol", "go_test_fixtures"} {
+		pats := filters[name]
+		if len(pats) != 1 {
+			t.Fatalf("filter %q has %d patterns (%v), want 1 (predicate-quantifier is every)", name, len(pats), pats)
+		}
+	}
+
+	const validBefore = "1111111111111111111111111111111111111111"
+	const zeroBefore = "0000000000000000000000000000000000000000"
+
+	tests := []struct {
+		name       string
+		event      string
+		ref        string
+		headRef    string
+		refName    string
+		pushBefore string
+		files      []string
+		wantMode   string
+	}{
+		{
+			name:       "main push changing only frame-schema.ts stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"packages/rslint/src/languages/js/frame-schema.ts"},
+			wantMode:   "full",
+		},
+		{
+			name:       "main push changing only type-service-protocol.ts stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"packages/rslint/src/languages/js/type-service-protocol.ts"},
+			wantMode:   "full",
+		},
+		{
+			name:       "main push changing only packages/rslint/fixtures stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"packages/rslint/fixtures/src/extra.ts"},
+			wantMode:   "full",
+		},
+		{
+			name:     "PR changing only frame-schema.ts stays full",
+			event:    "pull_request",
+			ref:      "refs/pull/1/merge",
+			headRef:  "feat/schema",
+			files:    []string{"packages/rslint/src/languages/js/frame-schema.ts"},
+			wantMode: "full",
+		},
+		{
+			name:     "PR changing only type-service-protocol.ts stays full",
+			event:    "pull_request",
+			ref:      "refs/pull/1/merge",
+			headRef:  "feat/protocol",
+			files:    []string{"packages/rslint/src/languages/js/type-service-protocol.ts"},
+			wantMode: "full",
+		},
+		{
+			name:     "PR changing only packages/rslint/fixtures stays full",
+			event:    "pull_request",
+			ref:      "refs/pull/1/merge",
+			headRef:  "feat/fixtures",
+			files:    []string{"packages/rslint/fixtures/src/extra.ts"},
+			wantMode: "full",
+		},
+		{
+			name:       "main push changing only unrelated package file skips Go",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"packages/rslint/src/cli.ts"},
+			wantMode:   "skip",
+		},
+		{
+			name:       "main push changing only docs and website skips Go",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"README.md", "website/docs/guide.md"},
+			wantMode:   "skip",
+		},
+		{
+			name:       "main push changing internal Go file stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      []string{"internal/rules/no_var/no_var.go"},
+			wantMode:   "full",
+		},
+		{
+			name:     "PR changing internal Go file stays affected",
+			event:    "pull_request",
+			ref:      "refs/pull/1/merge",
+			headRef:  "fix/no-var",
+			files:    []string{"internal/rules/no_var/no_var.go"},
+			wantMode: "affected",
+		},
+		{
+			name:       "main push with empty diff stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: validBefore,
+			files:      nil,
+			wantMode:   "full",
+		},
+		{
+			name:       "main push with zero before SHA stays full",
+			event:      "push",
+			ref:        "refs/heads/main",
+			refName:    "main",
+			pushBefore: zeroBefore,
+			files:      []string{"packages/rslint/src/cli.ts"},
+			wantMode:   "full",
+		},
+		{
+			name:     "release branch PR stays full",
+			event:    "pull_request",
+			ref:      "refs/pull/1/merge",
+			headRef:  "chore/release-1.0.0",
+			files:    []string{"packages/rslint/src/cli.ts"},
+			wantMode: "full",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			goFiles := []string{}
+			externalInputs := false
+			for _, file := range tc.files {
+				if matchFilterEvery(t, filters["go"], file) {
+					goFiles = append(goFiles, file)
+				}
+				if matchFilterEvery(t, filters["go_test_protocol"], file) ||
+					matchFilterEvery(t, filters["go_test_fixtures"], file) {
+					externalInputs = true
+				}
+			}
+			goFilesJSON, err := json.Marshal(goFiles)
+			if err != nil {
+				t.Fatalf("marshal go_files: %v", err)
+			}
+
+			tmp := t.TempDir()
+			ghOut := filepath.Join(tmp, "github_output")
+			rendered := strings.ReplaceAll(
+				script,
+				"${{ steps.filter.outputs.go_files || 'null' }}",
+				string(goFilesJSON),
+			)
+			// cspell:ignore pipefail
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", rendered)
+			cmd.Env = append(os.Environ(),
+				"RUNNER_TEMP="+tmp,
+				"GITHUB_OUTPUT="+ghOut,
+				"GITHUB_EVENT_NAME="+tc.event,
+				"GITHUB_REF="+tc.ref,
+				"GITHUB_HEAD_REF="+tc.headRef,
+				"GITHUB_REF_NAME="+tc.refName,
+				"PUSH_BEFORE="+tc.pushBefore,
+				"CHANGED=true",
+				"FILE_COUNT="+strconv.Itoa(len(tc.files)),
+				"UNSUPPORTED_FILE_COUNT=0",
+				"GO_EXTERNAL_INPUTS_CHANGED="+strconv.FormatBool(externalInputs),
+				"RUST_CHANGED=false",
+			)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("classify script failed: %v\n%s", err, output)
+			}
+
+			outBytes, err := os.ReadFile(ghOut)
+			if err != nil {
+				t.Fatalf("read GITHUB_OUTPUT: %v", err)
+			}
+			var gotMode string
+			for _, line := range strings.Split(string(outBytes), "\n") {
+				if val, ok := strings.CutPrefix(line, "mode="); ok {
+					gotMode = val
+				}
+			}
+			if gotMode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q\nscript output:\n%s", gotMode, tc.wantMode, output)
 			}
 		})
 	}
