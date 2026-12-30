@@ -206,3 +206,71 @@ func TestIsPropertyDescriptor(t *testing.T) {
 		t.Fatal("IsPropertyDescriptor(nil) = true, want false")
 	}
 }
+
+func TestStaticGroupKeyMatchesKeysEqual(t *testing.T) {
+	t.Parallel()
+
+	code := `class C {
+  get a() { return 1; }
+  set "a"(v) {}
+  get 1() { return 1; }
+  set "1"(v) {}
+  get #priv() { return 1; }
+  set #\u0070riv(v) {}
+  get #other() { return 1; }
+  get [dyn]() { return 1; }
+  set [dyn](v) {}
+  get [foo + bar]() { return 1; }
+}`
+
+	for _, tc := range []struct {
+		name string
+		sf   *ast.SourceFile
+	}{
+		{name: "TS", sf: parseBoundTS(code)},
+		{name: "JS", sf: parseBoundJS(code)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var accessors []*ast.Node
+			var visit func(*ast.Node)
+			visit = func(n *ast.Node) {
+				if n.Kind == ast.KindGetAccessor || n.Kind == ast.KindSetAccessor {
+					accessors = append(accessors, n)
+				}
+				n.ForEachChild(func(child *ast.Node) bool {
+					visit(child)
+					return false
+				})
+			}
+			visit(tc.sf.AsNode())
+			if len(accessors) != 10 {
+				t.Fatalf("expected 10 accessors, got %d", len(accessors))
+			}
+			keys := make([]Key, len(accessors))
+			for i, a := range accessors {
+				keys[i] = MakeKey(a)
+			}
+			for i := range keys {
+				ki, oki := keys[i].StaticGroupKey(tc.sf)
+				if keys[i].Kind == KeyDynamic && oki {
+					t.Errorf("dynamic key %d unexpectedly produced StaticGroupKey %+v", i, ki)
+				}
+				if keys[i].Kind != KeyDynamic && !oki {
+					t.Errorf("non-dynamic key %d (%+v) did not produce StaticGroupKey", i, keys[i])
+				}
+				for j := range keys {
+					kj, okj := keys[j].StaticGroupKey(tc.sf)
+					want := KeysEqual(tc.sf, keys[i], keys[j])
+					if oki && okj {
+						if got := (ki == kj); got != want {
+							t.Errorf("keys[%d] vs keys[%d]: StaticGroupKey equal=%v, KeysEqual=%v", i, j, got, want)
+						}
+					} else if oki != okj && want {
+						t.Errorf("keys[%d] vs keys[%d]: mismatched StaticGroupKey ok (%v vs %v) but KeysEqual=true", i, j, oki, okj)
+					}
+				}
+			}
+		})
+	}
+}

@@ -51,6 +51,12 @@ type sourceImports struct {
 	typeOnlyNamedImport *ast.Node
 }
 
+type pendingValueImport struct {
+	node       *ast.Node
+	specifiers []importSpecifier
+	imports    *sourceImports
+}
+
 func messageAvoidImportType() rule.RuleMessage {
 	return rule.RuleMessage{Id: "avoidImportType", Description: "Use an `import` instead of an `import type`."}
 }
@@ -121,11 +127,16 @@ func parseOptions(options []any) consistentTypeImportsOptions {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "import") {
+		return nil
+	}
+	ruleCtx := ctx
+
 	var opts consistentTypeImportsOptions
 	if len(options) == 0 {
 		opts = defaultConsistentTypeImportsOptions
 	} else {
-		opts = rule.CachedByOptions(ctx, options, func() consistentTypeImportsOptions {
+		opts = rule.CachedByOptions(ruleCtx, options, func() consistentTypeImportsOptions {
 			return parseOptions(options)
 		})
 	}
@@ -133,16 +144,16 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 	if opts.disallowTypeAnnotations {
 		listeners[ast.KindImportType] = func(node *ast.Node) {
-			reportRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
+			reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
 			if importType := node.AsImportTypeNode(); importType != nil && importType.IsTypeOf {
-				for _, token := range utils.TokensOfNode(ctx.SourceFile, node) {
+				for _, token := range utils.TokensOfNode(ruleCtx.SourceFile, node) {
 					if token.Kind == ast.KindImportKeyword {
 						reportRange = core.NewTextRange(token.Start, reportRange.End())
 						break
 					}
 				}
 			}
-			ctx.ReportRange(reportRange, messageNoImportTypeAnnotations())
+			ruleCtx.ReportRange(reportRange, messageNoImportTypeAnnotations())
 		}
 	}
 
@@ -152,8 +163,8 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if declaration == nil || declaration.ImportClause == nil || !declaration.ImportClause.IsTypeOnly() {
 				return
 			}
-			ctx.ReportNodeWithDeferredFixes(node, messageAvoidImportType(), func() []rule.RuleFix {
-				return removeTypeModifierFixes(ctx, node)
+			ruleCtx.ReportNodeWithDeferredFixes(node, messageAvoidImportType(), func() []rule.RuleFix {
+				return removeTypeModifierFixes(ruleCtx, node)
 			})
 		}
 		listeners[ast.KindImportSpecifier] = func(node *ast.Node) {
@@ -161,8 +172,8 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if specifier == nil || !specifier.IsTypeOnly {
 				return
 			}
-			ctx.ReportNodeWithDeferredFixes(node, messageAvoidImportType(), func() []rule.RuleFix {
-				return removeTypeModifierFixes(ctx, node)
+			ruleCtx.ReportNodeWithDeferredFixes(node, messageAvoidImportType(), func() []rule.RuleFix {
+				return removeTypeModifierFixes(ruleCtx, node)
 			})
 		}
 		return listeners
@@ -170,21 +181,22 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 
 	bySource := map[string]*sourceImports{}
 	orderedSources := []*sourceImports{}
+	var pendingValueImports []pendingValueImport
 	hasDecorator := false
 	var jsxSites []*ast.Node
 	var jsxFragmentSites []*ast.Node
 	hasJSX := false
 	hasJSXFragment := false
 	guardDecoratorMetadata := false
-	if program := lintprogram.FromContext(&ctx); program != nil && program.Options() != nil {
+	if program := lintprogram.FromContext(&ruleCtx); program != nil && program.Options() != nil {
 		compilerOptions := program.Options()
 		guardDecoratorMetadata = compilerOptions.ExperimentalDecorators.IsTrue() && compilerOptions.EmitDecoratorMetadata.IsTrue()
 	}
 	if guardDecoratorMetadata {
 		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 	}
-	if ctx.SourceFile != nil && ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0 {
-		jsx := scopeanalysis.JSXRuntimeFor(ctx)
+	if ruleCtx.SourceFile != nil && ruleCtx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ruleCtx.SourceFile.Text(), '<') >= 0 {
+		jsx := scopeanalysis.JSXRuntimeFor(ruleCtx)
 		if !jsx.Automatic {
 			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
 			listeners[ast.KindJsxSelfClosingElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }
@@ -197,7 +209,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			// JSX never needs local factory bindings and never withholds fixes.
 			// Only syntax-only files relying on `settings.react.runtime:
 			// "automatic"` still track presence booleans to guard autofixes.
-			compilerJSX := scopeanalysis.CompilerJSXRuntimeFor(ctx)
+			compilerJSX := scopeanalysis.CompilerJSXRuntimeFor(ruleCtx)
 			if !compilerJSX.Configured && !compilerJSX.Automatic {
 				listeners[ast.KindJsxElement] = func(*ast.Node) { hasJSX = true }
 				listeners[ast.KindJsxSelfClosingElement] = func(*ast.Node) { hasJSX = true }
@@ -231,45 +243,73 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if imports.typeOnlyNamedImport == nil && allNamedSpecifiers(specifiers) {
 				imports.typeOnlyNamedImport = node
 			}
+			// Already type-only; resolving references would only trigger
+			// RefStore candidate collection for a declaration that can never
+			// report under prefer: "type-imports".
+			return
 		}
 
-		report := &reportValueImport{node: node, allSpecifiers: specifiers}
+		hasCheckableSpecifier := false
 		for _, specifier := range specifiers {
-			if specifier.inlineType {
-				continue
-			}
-			references := referencesOfImportSpecifier(ctx, specifier)
-			if len(references) == 0 {
-				report.unusedSpecifiers = append(report.unusedSpecifiers, specifier)
-				continue
-			}
-			onlyTypes := true
-			for _, reference := range references {
-				if !isTypeOnlyReference(reference, declaration.ImportClause.IsTypeOnly()) {
-					onlyTypes = false
-					break
-				}
-			}
-			if onlyTypes {
-				report.typeSpecifiers = append(report.typeSpecifiers, specifier)
-			} else {
-				report.valueSpecifiers = append(report.valueSpecifiers, specifier)
+			if !specifier.inlineType {
+				hasCheckableSpecifier = true
+				break
 			}
 		}
-		if !declaration.ImportClause.IsTypeOnly() && len(report.typeSpecifiers) > 0 {
-			imports.reports = append(imports.reports, report)
+		if !hasCheckableSpecifier {
+			return
 		}
+		pendingValueImports = append(pendingValueImports, pendingValueImport{
+			node:       node,
+			specifiers: specifiers,
+			imports:    imports,
+		})
 	}
 
 	listeners[ast.KindEndOfFile] = func(*ast.Node) {
-		if hasDecorator {
+		if hasDecorator || len(pendingValueImports) == 0 {
 			return
 		}
-		usedJSXImports := resolveImplicitJSXImportIDs(ctx, orderedSources, jsxSites, jsxFragmentSites)
+
+		anyReports := false
+		for _, pending := range pendingValueImports {
+			report := &reportValueImport{node: pending.node, allSpecifiers: pending.specifiers}
+			for _, specifier := range pending.specifiers {
+				if specifier.inlineType {
+					continue
+				}
+				references := referencesOfImportSpecifier(ruleCtx, specifier)
+				if len(references) == 0 {
+					report.unusedSpecifiers = append(report.unusedSpecifiers, specifier)
+					continue
+				}
+				onlyTypes := true
+				for _, reference := range references {
+					if !isTypeOnlyReference(reference, false) {
+						onlyTypes = false
+						break
+					}
+				}
+				if onlyTypes {
+					report.typeSpecifiers = append(report.typeSpecifiers, specifier)
+				} else {
+					report.valueSpecifiers = append(report.valueSpecifiers, specifier)
+				}
+			}
+			if len(report.typeSpecifiers) > 0 {
+				pending.imports.reports = append(pending.imports.reports, report)
+				anyReports = true
+			}
+		}
+		if !anyReports {
+			return
+		}
+
+		usedJSXImports := resolveImplicitJSXImportIDs(ruleCtx, orderedSources, jsxSites, jsxFragmentSites)
 		var unconfiguredCompilerJSX scopeanalysis.JSXRuntime
 		guardUnconfiguredJSXFix := false
 		if hasJSX || len(jsxSites) > 0 {
-			unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ctx)
+			unconfiguredCompilerJSX = scopeanalysis.CompilerJSXRuntimeFor(ruleCtx)
 			guardUnconfiguredJSXFix = !unconfiguredCompilerJSX.Configured && !unconfiguredCompilerJSX.Automatic
 		}
 		withholdJSXFix := func(specifiers []importSpecifier) bool {
@@ -297,20 +337,20 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 						continue
 					}
 					if withholdJSXFix(report.typeSpecifiers) {
-						ctx.ReportNode(report.node, messageTypeOverValue())
+						ruleCtx.ReportNode(report.node, messageTypeOverValue())
 						continue
 					}
-					ctx.ReportNodeWithDeferredFixes(report.node, messageTypeOverValue(), func() []rule.RuleFix {
-						return fixesToTypeImport(ctx, opts.fixStyle, report, imports)
+					ruleCtx.ReportNodeWithDeferredFixes(report.node, messageTypeOverValue(), func() []rule.RuleFix {
+						return fixesToTypeImport(ruleCtx, opts.fixStyle, report, imports)
 					})
 					continue
 				}
 				if withholdJSXFix(report.typeSpecifiers) {
-					ctx.ReportNode(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers))
+					ruleCtx.ReportNode(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers))
 					continue
 				}
-				ctx.ReportNodeWithDeferredFixes(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers), func() []rule.RuleFix {
-					return fixesToTypeImport(ctx, opts.fixStyle, report, imports)
+				ruleCtx.ReportNodeWithDeferredFixes(report.node, messageSomeImportsAreOnlyTypes(report.typeSpecifiers), func() []rule.RuleFix {
+					return fixesToTypeImport(ruleCtx, opts.fixStyle, report, imports)
 				})
 			}
 		}

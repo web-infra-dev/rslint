@@ -111,6 +111,7 @@ type analyzer struct {
 	//                    class-static-block — they can be observed by a
 	//                    concurrent context, so writes to them are race-prone.
 	declaredInFunc   map[*ast.Symbol]bool
+	declaredNames    map[string]bool
 	parameterSymbols map[*ast.Symbol]bool
 	escapedSymbols   map[*ast.Symbol]bool
 
@@ -121,16 +122,78 @@ type analyzer struct {
 
 func newAnalyzer(ctx rule.RuleContext, funcNode *ast.Node, allowProperties bool) *analyzer {
 	a := &analyzer{
-		ctx:              ctx,
-		funcNode:         funcNode,
-		allowProperties:  allowProperties,
-		declaredInFunc:   make(map[*ast.Symbol]bool),
-		parameterSymbols: make(map[*ast.Symbol]bool),
-		escapedSymbols:   make(map[*ast.Symbol]bool),
+		ctx:             ctx,
+		funcNode:        funcNode,
+		allowProperties: allowProperties,
 	}
 	a.collectDeclarations()
 	a.collectEscapes()
 	return a
+}
+
+// hasSuspensionPoint reports whether funcNode's own parameter initializers or
+// body contain an await expression, yield expression, or for-await-of loop
+// without entering nested functions or classes. Functions without any
+// suspension point can never outdate a read or emit a diagnostic.
+func hasSuspensionPoint(funcNode *ast.Node) bool {
+	body := funcNode.Body()
+	if body == nil {
+		return false
+	}
+	found := false
+	var walk func(*ast.Node) bool
+	walk = func(node *ast.Node) bool {
+		if found || node == nil {
+			return found
+		}
+		switch node.Kind {
+		case ast.KindAwaitExpression, ast.KindYieldExpression:
+			found = true
+			return true
+		case ast.KindForOfStatement:
+			if stmt := node.AsForInOrOfStatement(); stmt != nil && stmt.AwaitModifier != nil {
+				found = true
+				return true
+			}
+		case ast.KindFunctionDeclaration,
+			ast.KindFunctionExpression,
+			ast.KindArrowFunction,
+			ast.KindMethodDeclaration,
+			ast.KindConstructor,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor,
+			ast.KindClassDeclaration,
+			ast.KindClassExpression,
+			ast.KindJSDoc:
+			return false
+		case ast.KindIdentifier,
+			ast.KindNumericLiteral,
+			ast.KindBigIntLiteral,
+			ast.KindStringLiteral,
+			ast.KindNoSubstitutionTemplateLiteral,
+			ast.KindRegularExpressionLiteral,
+			ast.KindPrivateIdentifier,
+			ast.KindTrueKeyword,
+			ast.KindFalseKeyword,
+			ast.KindNullKeyword,
+			ast.KindThisKeyword,
+			ast.KindSuperKeyword,
+			ast.KindJsxText,
+			ast.KindJsxTextAllWhiteSpaces,
+			ast.KindEmptyStatement,
+			ast.KindDebuggerStatement:
+			return false
+		}
+		return node.ForEachChild(walk)
+	}
+	for _, param := range funcNode.Parameters() {
+		if p := param.AsParameterDeclaration(); p != nil && p.Initializer != nil {
+			if walk(p.Initializer) {
+				return true
+			}
+		}
+	}
+	return walk(body)
 }
 
 // symbolOf returns the *ast.Symbol that the reference-position identifier
@@ -189,6 +252,24 @@ func (a *analyzer) collectDeclarations() {
 	}
 }
 
+func (a *analyzer) recordDeclaredSymbol(sym *ast.Symbol, name string, isParam bool) {
+	if sym == nil {
+		return
+	}
+	if a.declaredInFunc == nil {
+		a.declaredInFunc = make(map[*ast.Symbol]bool)
+		a.declaredNames = make(map[string]bool)
+	}
+	a.declaredInFunc[sym] = true
+	a.declaredNames[name] = true
+	if isParam {
+		if a.parameterSymbols == nil {
+			a.parameterSymbols = make(map[*ast.Symbol]bool)
+		}
+		a.parameterSymbols[sym] = true
+	}
+}
+
 // collectBindingSymbols walks a binding target (Identifier or
 // ObjectBindingPattern/ArrayBindingPattern) and registers each contained name's
 // symbol. isParam=true only when collecting parameters of funcNode itself.
@@ -196,19 +277,14 @@ func (a *analyzer) collectBindingSymbols(nameNode *ast.Node, isParam bool) {
 	if nameNode == nil {
 		return
 	}
-	utils.CollectBindingNames(nameNode, func(ident *ast.Node, _ string) {
+	utils.CollectBindingNames(nameNode, func(ident *ast.Node, name string) {
 		// A declaration name is not a reference position; its binder symbol
 		// lives on the owning declaration node (ParameterDeclaration,
 		// VariableDeclaration, or BindingElement).
 		if ident.Parent == nil {
 			return
 		}
-		if sym := ident.Parent.Symbol(); sym != nil {
-			a.declaredInFunc[sym] = true
-			if isParam {
-				a.parameterSymbols[sym] = true
-			}
-		}
+		a.recordDeclaredSymbol(ident.Parent.Symbol(), name, isParam)
 	})
 }
 
@@ -230,9 +306,7 @@ func (a *analyzer) collectDeclsIn(node *ast.Node) {
 		case ast.KindFunctionDeclaration, ast.KindClassDeclaration,
 			ast.KindEnumDeclaration, ast.KindModuleDeclaration:
 			if n := child.Name(); n != nil && n.Kind == ast.KindIdentifier {
-				if sym := child.Symbol(); sym != nil {
-					a.declaredInFunc[sym] = true
-				}
+				a.recordDeclaredSymbol(child.Symbol(), n.AsIdentifier().Text, false)
 			}
 		case ast.KindCatchClause:
 			cc := child.AsCatchClause()
@@ -255,29 +329,92 @@ func (a *analyzer) collectDeclsIn(node *ast.Node) {
 // symbol can be observed by the nested function's body, so race analysis must
 // treat it like a non-local variable.
 func (a *analyzer) collectEscapes() {
+	if len(a.declaredInFunc) == 0 {
+		return
+	}
 	a.walkForEscape(a.funcNode.Body(), false)
 }
 
 func (a *analyzer) walkForEscape(node *ast.Node, inNested bool) {
-	if node == nil {
+	if node == nil || len(a.escapedSymbols) == len(a.declaredInFunc) {
+		return
+	}
+	if !inNested && ast.IsFunctionLikeDeclaration(node) {
+		// Walk the full nested function-like subtree (body expression, block,
+		// parameter defaults, etc.) with inNested=true even when reached via a
+		// pruned parent such as PropertyAssignment.Initializer (`{ fn: () => x }`).
+		inNested = true
+	}
+
+	switch node.Kind {
+	case ast.KindIdentifier:
+		// Check this node if it's a reference identifier inside a nested
+		// function (arrow expression body, method body, static block, …).
+		if inNested && a.declaredNames[node.AsIdentifier().Text] && !utils.IsNonReferenceIdentifier(node) {
+			if sym := a.ctx.Refs.ResolveInFile(node); sym != nil && a.declaredInFunc[sym] {
+				if a.escapedSymbols == nil {
+					a.escapedSymbols = make(map[*ast.Symbol]bool)
+				}
+				a.escapedSymbols[sym] = true
+			}
+		}
+		return
+
+	case ast.KindNumericLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindRegularExpressionLiteral,
+		ast.KindPrivateIdentifier,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword,
+		ast.KindThisKeyword,
+		ast.KindSuperKeyword,
+		ast.KindJsxText,
+		ast.KindJsxTextAllWhiteSpaces,
+		ast.KindEmptyStatement,
+		ast.KindDebuggerStatement,
+		ast.KindJSDoc:
+		return
+
+	case ast.KindPropertyAccessExpression:
+		if pa := node.AsPropertyAccessExpression(); pa != nil {
+			a.walkForEscape(pa.Expression, inNested)
+		}
+		return
+
+	case ast.KindPropertyAssignment:
+		if pa := node.AsPropertyAssignment(); pa != nil {
+			if mods := pa.Modifiers(); mods != nil {
+				for _, mod := range mods.Nodes {
+					a.walkForEscape(mod, inNested)
+				}
+			}
+			if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
+				a.walkForEscape(name, inNested)
+			}
+			a.walkForEscape(pa.Type, inNested)
+			a.walkForEscape(pa.Initializer, inNested)
+		}
+		return
+
+	case ast.KindQualifiedName:
+		if qn := node.AsQualifiedName(); qn != nil {
+			a.walkForEscape(qn.Left, inNested)
+		}
+		return
+
+	case ast.KindJsxAttribute:
+		if attr := node.AsJsxAttribute(); attr != nil {
+			a.walkForEscape(attr.Initializer, inNested)
+		}
 		return
 	}
 
-	// Check this node if it's a value-reference identifier inside a nested
-	// function (arrow expression body, method body, static block, …).
-	if inNested && node.Kind == ast.KindIdentifier && !utils.IsNonReferenceIdentifier(node) {
-		if sym := a.symbolOf(node); sym != nil && a.declaredInFunc[sym] {
-			a.escapedSymbols[sym] = true
-		}
-	}
-
 	node.ForEachChild(func(child *ast.Node) bool {
-		if ast.IsFunctionLikeDeclaration(child) {
-			// Walk the full function-like subtree with inNested=true so
-			// every identifier inside (body expression, block, parameter
-			// defaults, etc.) is scanned.
-			a.walkForEscape(child, true)
-			return false
+		if len(a.escapedSymbols) == len(a.declaredInFunc) {
+			return true
 		}
 		a.walkForEscape(child, inNested)
 		return false
@@ -1156,6 +1293,9 @@ var RequireAtomicUpdatesRule = rule.Rule{
 		enterFunction := func(node *ast.Node) {
 			flags := ast.GetFunctionFlags(node)
 			if flags&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) == 0 {
+				return
+			}
+			if !hasSuspensionPoint(node) {
 				return
 			}
 			a := newAnalyzer(ruleCtx, node, allowProperties)

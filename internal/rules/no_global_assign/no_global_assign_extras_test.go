@@ -105,6 +105,11 @@ Object = 4; // eslint-disable-line no-global-assign`,
 			want:      []string{"Object", "Object"},
 			spellings: []string{`\u004f\u0062\u006a\u0065\u0063\u0074`, "Object"},
 		},
+		{
+			name: "destructuring with nested default and computed key preserves source order",
+			code: `[/*report*/Object = 1, /*report*/Array] = items; ({[/*report*/String = 1]: /*report*/Number} = obj);`,
+			want: []string{"Object", "Array", "String", "Number"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{

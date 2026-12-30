@@ -1,7 +1,9 @@
 package no_global_assign
 
 import (
+	"cmp"
 	_ "embed"
+	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -268,19 +270,19 @@ var NoGlobalAssignRule = rule.Rule{
 			return shadows.IsShadowed(node, name)
 		}
 
-		return rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				// Most identifiers are reads, declarations, or property names.
-				// Classify writes before consulting the configured global maps.
-				if !utils.IsWriteReference(node) {
-					return
-				}
+		type pendingGlobalReport struct {
+			node    *ast.Node
+			message rule.RuleMessage
+		}
+		var pending []pendingGlobalReport
 
-				name := node.Text()
-				if (len(opts.exceptions) > 0 && opts.exceptions[name]) || !isReadonlyGlobal(&ctx, name) {
-					return
-				}
+		checkNode := func(node *ast.Node, checkWrappers bool, deferReport bool) {
+			name := node.Text()
+			if (len(opts.exceptions) > 0 && opts.exceptions[name]) || !isReadonlyGlobal(&ctx, name) {
+				return
+			}
 
+			if checkWrappers {
 				if write := stackedTypeWrapperWriteExpression(node); write != nil &&
 					!isVisitedByEnclosingWritePattern(write) {
 					return
@@ -289,42 +291,114 @@ var NoGlobalAssignRule = rule.Rule{
 					!isVisitedByEnclosingWritePattern(write) {
 					return
 				}
+			}
 
-				// A real lexical declaration or a resolved implicit binding (notably
-				// CommonJS's wrapper-local `arguments`) shadows an effective global
-				// of the same name and is not governed by its readonly setting.
-				if ctx.Refs != nil && ctx.Refs.IsDefinedInFile(node) {
+			// A real lexical declaration or a resolved implicit binding (notably
+			// CommonJS's wrapper-local `arguments`) shadows an effective global
+			// of the same name and is not governed by its readonly setting.
+			if ctx.Refs != nil && ctx.Refs.IsDefinedInFile(node) {
+				return
+			}
+
+			if cache.name != name {
+				cache.name = name
+				cache.messageBuilt = false
+				if ctx.Refs != nil && ctx.TypeChecker != nil {
+					cache.globalSymbol = ctx.TypeChecker.GetGlobalSymbol(name, ast.SymbolFlagsValue, nil)
+				}
+			}
+
+			if ctx.Refs == nil || ctx.TypeChecker == nil || cache.globalSymbol == nil {
+				// Keep the syntax fallback's scope semantics, but share its name
+				// and declaration scans across writes in this file.
+				if isShadowed(node, name) {
 					return
 				}
-
-				if cache.name != name {
-					cache.name = name
-					cache.messageBuilt = false
-					if ctx.Refs != nil && ctx.TypeChecker != nil {
-						cache.globalSymbol = ctx.TypeChecker.GetGlobalSymbol(name, ast.SymbolFlagsValue, nil)
-					}
+			} else {
+				// Resolve uses the binder's scope walk first, so a local shadow
+				// produces its own symbol; only an unshadowed reference falls back
+				// to the checker global cached above.
+				if ctx.Refs.Resolve(node) != cache.globalSymbol {
+					return
 				}
+			}
 
-				if ctx.Refs == nil || ctx.TypeChecker == nil || cache.globalSymbol == nil {
-					// Keep the syntax fallback's scope semantics, but share its name
-					// and declaration scans across writes in this file.
-					if isShadowed(node, name) {
-						return
-					}
-				} else {
-					// Resolve uses the binder's scope walk first, so a local shadow
-					// produces its own symbol; only an unshadowed reference falls back
-					// to the checker global cached above.
-					if ctx.Refs.Resolve(node) != cache.globalSymbol {
-						return
-					}
-				}
-
-				if !cache.messageBuilt {
-					cache.message = buildGlobalShouldNotBeModifiedMessage(name)
-					cache.messageBuilt = true
-				}
+			if !cache.messageBuilt {
+				cache.message = buildGlobalShouldNotBeModifiedMessage(name)
+				cache.messageBuilt = true
+			}
+			if !deferReport && len(pending) == 0 {
 				ctx.ReportNode(node, cache.message)
+				return
+			}
+			pending = append(pending, pendingGlobalReport{node: node, message: cache.message})
+		}
+
+		checkDeferred := func(node *ast.Node) {
+			checkNode(node, true, true)
+		}
+
+		checkTarget := func(target *ast.Node, allowDestructuring bool) {
+			if target == nil {
+				return
+			}
+			if target.Kind == ast.KindIdentifier {
+				checkNode(target, false, false)
+				return
+			}
+			if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
+				return
+			}
+			utils.ForEachDirectWriteTarget(target, allowDestructuring, checkDeferred)
+		}
+
+		checkForInOf := func(node *ast.Node) {
+			stmt := node.AsForInOrOfStatement()
+			if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
+				return
+			}
+			checkTarget(stmt.Initializer, true)
+		}
+
+		return rule.RuleListeners{
+			ast.KindBinaryExpression: func(node *ast.Node) {
+				binary := node.AsBinaryExpression()
+				if binary == nil || binary.OperatorToken == nil {
+					return
+				}
+				op := binary.OperatorToken.Kind
+				if !ast.IsAssignmentOperator(op) {
+					return
+				}
+				checkTarget(binary.Left, op == ast.KindEqualsToken)
+			},
+			ast.KindPrefixUnaryExpression: func(node *ast.Node) {
+				prefix := node.AsPrefixUnaryExpression()
+				if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
+					return
+				}
+				checkTarget(prefix.Operand, false)
+			},
+			ast.KindPostfixUnaryExpression: func(node *ast.Node) {
+				postfix := node.AsPostfixUnaryExpression()
+				if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
+					return
+				}
+				checkTarget(postfix.Operand, false)
+			},
+			ast.KindForInStatement: checkForInOf,
+			ast.KindForOfStatement: checkForInOf,
+			ast.KindEndOfFile: func(*ast.Node) {
+				if len(pending) == 0 {
+					return
+				}
+				slices.SortStableFunc(pending, func(a, b pendingGlobalReport) int {
+					return cmp.Compare(a.node.Pos(), b.node.Pos())
+				})
+				for _, report := range pending {
+					ctx.ReportNode(report.node, report.message)
+				}
+				pending = nil
 			},
 		}
 	},

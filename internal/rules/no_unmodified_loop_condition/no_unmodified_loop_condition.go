@@ -1,7 +1,10 @@
 package no_unmodified_loop_condition
 
 import (
+	"cmp"
 	_ "embed"
+	"slices"
+	"sort"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -213,12 +216,81 @@ func isVarDeclarationWrittenInLoop(sym *ast.Symbol, condition *ast.Node, body *a
 	return false
 }
 
+func loopBounds(condition, body, incrementor *ast.Node) (minPos, maxEnd int) {
+	minPos = condition.Pos()
+	maxEnd = condition.End()
+	if body.Pos() < minPos {
+		minPos = body.Pos()
+	}
+	if body.End() > maxEnd {
+		maxEnd = body.End()
+	}
+	if incrementor != nil {
+		if incrementor.Pos() < minPos {
+			minPos = incrementor.Pos()
+		}
+		if incrementor.End() > maxEnd {
+			maxEnd = incrementor.End()
+		}
+	}
+	return minPos, maxEnd
+}
+
+// sortedReferences returns sym's references ordered by non-decreasing Pos().
+// RefStore references are usually already in source order, in which case the
+// shared slice is reused directly without allocation. When JSDoc type casts
+// visit nodes out of source position order (for example visiting the cast
+// expression before the JSDoc type), a private copy is cloned and sorted once
+// per symbol without mutating the shared RefStore slice.
+func (s *loopConditionState) sortedReferences(refs *rule.RefStore, sym *ast.Symbol) []*ast.Node {
+	if s.sortedRefsBySymbol != nil {
+		if cached, ok := s.sortedRefsBySymbol[sym]; ok {
+			return cached
+		}
+	}
+	symbolRefs := refs.References(sym)
+	ordered := symbolRefs
+	if len(symbolRefs) > 1 {
+		isSorted := true
+		prevPos := symbolRefs[0].Pos()
+		for i := 1; i < len(symbolRefs); i++ {
+			pos := symbolRefs[i].Pos()
+			if pos < prevPos {
+				isSorted = false
+				break
+			}
+			prevPos = pos
+		}
+		if !isSorted {
+			ordered = slices.Clone(symbolRefs)
+			slices.SortStableFunc(ordered, func(a, b *ast.Node) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+		}
+	}
+	if s.sortedRefsBySymbol == nil {
+		s.sortedRefsBySymbol = make(map[*ast.Symbol][]*ast.Node)
+	}
+	s.sortedRefsBySymbol[sym] = ordered
+	return ordered
+}
+
 // isReferencedInLoop reports whether sym has a reference in any part of the
-// loop. The caller always has exactly one function symbol, so accepting it
-// directly avoids constructing a single-element slice for every candidate
-// modifier.
-func isReferencedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
-	for _, ref := range refs.References(sym) {
+// loop, binary-searching the Pos()-ordered reference list to [minPos, maxEnd].
+func (s *loopConditionState) isReferencedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+	symbolRefs := s.sortedReferences(refs, sym)
+	if len(symbolRefs) == 0 {
+		return false
+	}
+	minPos, maxEnd := loopBounds(condition, body, incrementor)
+	start := sort.Search(len(symbolRefs), func(i int) bool {
+		return symbolRefs[i].Pos() >= minPos
+	})
+	for i := start; i < len(symbolRefs); i++ {
+		ref := symbolRefs[i]
+		if ref.Pos() > maxEnd {
+			break
+		}
 		if nodeIsInLoopRange(ref, condition, body, incrementor) {
 			return true
 		}
@@ -241,13 +313,70 @@ func enclosingFunctionDeclaration(ref *ast.Node) *ast.Node {
 	return nil
 }
 
-// isModifiedInLoop scans the symbol's shared whole-file reference list once
-// for direct writes before applying ESLint's secondary called-function check.
-// The previous implementation scanned the same list independently for the
-// condition, body, incrementor, and called-function path.
-func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
-	symbolRefs := refs.References(sym)
+// loopConditionState caches Pos()-ordered reference slices and per-symbol
+// modifying FunctionDeclaration symbols across loops in one file.
+type loopConditionState struct {
+	sortedRefsBySymbol     map[*ast.Symbol][]*ast.Node
+	modifyingFuncsBySymbol map[*ast.Symbol][]*ast.Symbol
+}
+
+func (s *loopConditionState) modifyingFunctions(sym *ast.Symbol, symbolRefs []*ast.Node) []*ast.Symbol {
+	if s.modifyingFuncsBySymbol != nil {
+		if cached, ok := s.modifyingFuncsBySymbol[sym]; ok {
+			return cached
+		}
+	}
+	var result []*ast.Symbol
+	var firstFuncSym *ast.Symbol
+	var seen map[*ast.Symbol]bool
 	for _, ref := range symbolRefs {
+		if !utils.IsWriteReference(ref) {
+			continue
+		}
+		funcNode := enclosingFunctionDeclaration(ref)
+		if funcNode == nil {
+			continue
+		}
+		funcSym := funcNode.Symbol()
+		if funcSym == nil || funcSym == firstFuncSym {
+			continue
+		}
+		if firstFuncSym == nil {
+			firstFuncSym = funcSym
+		} else {
+			if seen == nil {
+				seen = map[*ast.Symbol]bool{firstFuncSym: true}
+			}
+			if seen[funcSym] {
+				continue
+			}
+			seen[funcSym] = true
+		}
+		result = append(result, funcSym)
+	}
+	if s.modifyingFuncsBySymbol == nil {
+		s.modifyingFuncsBySymbol = make(map[*ast.Symbol][]*ast.Symbol)
+	}
+	s.modifyingFuncsBySymbol[sym] = result
+	return result
+}
+
+// isModifiedInLoop checks for direct writes inside the loop range first via
+// binary search over the Pos()-ordered reference list (zero allocations when
+// references are already sorted and a direct write exists), and only falls
+// back to inspecting enclosing FunctionDeclarations when no direct write is
+// found.
+func (s *loopConditionState) isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node, body *ast.Node, incrementor *ast.Node) bool {
+	symbolRefs := s.sortedReferences(refs, sym)
+	minPos, maxEnd := loopBounds(condition, body, incrementor)
+	start := sort.Search(len(symbolRefs), func(i int) bool {
+		return symbolRefs[i].Pos() >= minPos
+	})
+	for i := start; i < len(symbolRefs); i++ {
+		ref := symbolRefs[i]
+		if ref.Pos() > maxEnd {
+			break
+		}
 		if utils.IsWriteReference(ref) && nodeIsInLoopRange(ref, condition, body, incrementor) {
 			return true
 		}
@@ -256,21 +385,11 @@ func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node,
 		return true
 	}
 
-	// A write outside the loop still counts when it belongs to a named
-	// FunctionDeclaration whose binding is referenced inside the loop.
-	for _, modifier := range symbolRefs {
-		if !utils.IsWriteReference(modifier) {
-			continue
-		}
-		funcNode := enclosingFunctionDeclaration(modifier)
-		if funcNode == nil {
-			continue
-		}
-		funcSym := funcNode.Symbol()
-		if funcSym == nil {
-			continue
-		}
-		if isReferencedInLoop(refs, funcSym, condition, body, incrementor) {
+	// No direct write exists inside this loop, so every write to sym in the
+	// file is external to this loop. Check the deduplicated modifying
+	// FunctionDeclaration symbols for references inside this loop.
+	for _, funcSym := range s.modifyingFunctions(sym, symbolRefs) {
+		if s.isReferencedInLoop(refs, funcSym, condition, body, incrementor) {
 			return true
 		}
 	}
@@ -279,7 +398,7 @@ func isModifiedInLoop(refs *rule.RefStore, sym *ast.Symbol, condition *ast.Node,
 
 // checkLoopCondition checks identifiers in a loop condition and reports those
 // that are not modified in the condition, body, or incrementor.
-func checkLoopCondition(ctx rule.RuleContext, condition *ast.Node, body *ast.Node, incrementor *ast.Node, options ruleOptions) {
+func (s *loopConditionState) checkLoopCondition(ctx rule.RuleContext, condition *ast.Node, body *ast.Node, incrementor *ast.Node, options ruleOptions) {
 	if condition == nil || body == nil {
 		return
 	}
@@ -291,7 +410,7 @@ func checkLoopCondition(ctx rule.RuleContext, condition *ast.Node, body *ast.Nod
 	}
 	if len(idRefs) == 1 {
 		ref := idRefs[0]
-		if !isModifiedInLoop(refs, ref.symbol, condition, body, incrementor) {
+		if !s.isModifiedInLoop(refs, ref.symbol, condition, body, incrementor) {
 			ctx.ReportNode(ref.node, buildLoopConditionNotModifiedMessage(ref.node.Text()))
 		}
 		return
@@ -316,7 +435,7 @@ func checkLoopCondition(ctx rule.RuleContext, condition *ast.Node, body *ast.Nod
 		for _, ref := range group {
 			modified, checked := modifiedBySymbol[ref.symbol]
 			if !checked {
-				modified = isModifiedInLoop(refs, ref.symbol, condition, body, incrementor)
+				modified = s.isModifiedInLoop(refs, ref.symbol, condition, body, incrementor)
 				modifiedBySymbol[ref.symbol] = modified
 			}
 			if modified {
@@ -339,28 +458,33 @@ var NoUnmodifiedLoopConditionRule = rule.Rule{
 	Name:   "no-unmodified-loop-condition",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while") {
+			return nil
+		}
+		ruleCtx := ctx
 		opts := parseOptions(options)
+		state := &loopConditionState{}
 		return rule.RuleListeners{
 			ast.KindWhileStatement: func(node *ast.Node) {
 				whileStmt := node.AsWhileStatement()
 				if whileStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, whileStmt.Expression, whileStmt.Statement, nil, opts)
+				state.checkLoopCondition(ruleCtx, whileStmt.Expression, whileStmt.Statement, nil, opts)
 			},
 			ast.KindDoStatement: func(node *ast.Node) {
 				doStmt := node.AsDoStatement()
 				if doStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, doStmt.Expression, doStmt.Statement, nil, opts)
+				state.checkLoopCondition(ruleCtx, doStmt.Expression, doStmt.Statement, nil, opts)
 			},
 			ast.KindForStatement: func(node *ast.Node) {
 				forStmt := node.AsForStatement()
 				if forStmt == nil {
 					return
 				}
-				checkLoopCondition(ctx, forStmt.Condition, forStmt.Statement, forStmt.Incrementor, opts)
+				state.checkLoopCondition(ruleCtx, forStmt.Condition, forStmt.Statement, forStmt.Incrementor, opts)
 			},
 		}
 	},

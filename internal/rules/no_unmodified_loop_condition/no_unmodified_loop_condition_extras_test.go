@@ -4,6 +4,7 @@
 package no_unmodified_loop_condition
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
@@ -401,6 +402,81 @@ func TestNoUnmodifiedLoopConditionExtras(t *testing.T) {
 				Code: `function f(x) { while (x) { var x = 1; } }`,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "loopConditionNotModified", Line: 1, Column: 24},
+				},
+			},
+		},
+	)
+}
+
+func TestNoUnmodifiedLoopConditionManySharedLoops(t *testing.T) {
+	const count = 256
+	manyDirectLoops := "let i = 0;\n" + strings.Repeat("for (i = 0; i < 10; i++) {}\n", count)
+	manyDirectPlusUnmodified := manyDirectLoops + "for (i = 0; i < 10; ) {}\n"
+	manyExternalFuncLoops := "let x = 0;\nfunction inc() { x++; x += 1; }\n" +
+		strings.Repeat("while (x < 10) { inc(); }\n", count)
+	manyExternalFuncUncalled := "let x = 0;\nfunction inc() { x++; x += 1; }\n" +
+		strings.Repeat("while (x < 10) {}\n", 8)
+
+	var uncalledErrors []rule_tester.InvalidTestCaseError
+	for i := range 8 {
+		uncalledErrors = append(uncalledErrors, rule_tester.InvalidTestCaseError{
+			MessageId: "loopConditionNotModified",
+			Line:      3 + i,
+			Column:    8,
+		})
+	}
+
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.json",
+		t,
+		&NoUnmodifiedLoopConditionRule,
+		[]rule_tester.ValidTestCase{
+			{Code: manyDirectLoops},
+			{Code: manyExternalFuncLoops},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: manyDirectPlusUnmodified,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "loopConditionNotModified", Line: count + 2, Column: 13},
+				},
+			},
+			{
+				Code:   manyExternalFuncUncalled,
+				Errors: uncalledErrors,
+			},
+		},
+	)
+}
+
+func TestNoUnmodifiedLoopConditionJSDocReferenceOrder(t *testing.T) {
+	rule_tester.RunRuleTester(
+		fixtures.GetRootDir(),
+		"tsconfig.allow-js.json",
+		t,
+		&NoUnmodifiedLoopConditionRule,
+		[]rule_tester.ValidTestCase{
+			{
+				// JSDoc type casts can cause RefStore.References(i) to visit the
+				// cast expression before the JSDoc typeof reference, leaving
+				// references unsorted by Pos(). Direct writes must still be found.
+				FileName: "jsdoc-direct-write.js",
+				Code:     `let i = 0; const run = /** @type {(max: typeof i) => void} */ (max => { while (i < max) i++; }); run(5); console.log(i);`,
+			},
+			{
+				// Same unsorted-reference shape for the referenced modifying function.
+				FileName: "jsdoc-func-write.js",
+				Code:     `let i = 0; function inc() { i++; } const run = /** @type {typeof inc} */ (() => { while (i < 3) inc(); }); run();`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				FileName: "jsdoc-unmodified.js",
+				Code:     `let i = 0; const run = /** @type {(max: typeof i) => void} */ (max => { while (i < max) {} }); run(5); console.log(i);`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "loopConditionNotModified", Line: 1, Column: 80},
+					{MessageId: "loopConditionNotModified", Line: 1, Column: 84},
 				},
 			},
 		},

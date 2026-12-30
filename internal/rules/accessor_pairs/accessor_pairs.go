@@ -54,6 +54,11 @@ const (
 	containerType
 )
 
+type staticGroupKey struct {
+	key      accessor.StaticGroupKey
+	isStatic bool
+}
+
 // accessorGroup keeps the accessors belonging to one shared key. The key
 // helper preserves ESLint's distinct static, private, and dynamic classes.
 type accessorGroup struct {
@@ -68,7 +73,9 @@ type accessorGroup struct {
 // instance members with the same name are independent pairs, and grouping
 // by (name, isStatic) preserves source order of the final reports.
 func checkList(ctx rule.RuleContext, members []*ast.Node, opts Options, kind containerKind, distinguishStatic bool) {
-	var groups []*accessorGroup
+	var groups []accessorGroup
+	var staticIndex map[staticGroupKey]int
+	var dynamicIndices []int
 
 	for _, m := range members {
 		isGetter := m.Kind == ast.KindGetAccessor
@@ -78,25 +85,57 @@ func checkList(ctx rule.RuleContext, members []*ast.Node, opts Options, kind con
 		}
 		key := accessor.MakeKey(m)
 		isStatic := distinguishStatic && ast.IsStatic(m)
-		var group *accessorGroup
-		for _, g := range groups {
-			if g.isStatic == isStatic && accessor.KeysEqual(ctx.SourceFile, g.key, key) {
-				group = g
-				break
+		groupIndex := -1
+		if sk, ok := key.StaticGroupKey(ctx.SourceFile); ok {
+			mapKey := staticGroupKey{key: sk, isStatic: isStatic}
+			if staticIndex != nil {
+				if idx, found := staticIndex[mapKey]; found {
+					groupIndex = idx
+				}
+			} else {
+				for i := range groups {
+					if groups[i].isStatic == isStatic && accessor.KeysEqual(ctx.SourceFile, groups[i].key, key) {
+						groupIndex = i
+						break
+					}
+				}
+			}
+			if groupIndex < 0 {
+				groupIndex = len(groups)
+				groups = append(groups, accessorGroup{key: key, isStatic: isStatic})
+				if staticIndex != nil {
+					staticIndex[mapKey] = groupIndex
+				} else if len(groups) >= 4 {
+					staticIndex = make(map[staticGroupKey]int, len(groups)+4)
+					for i := range groups {
+						if prevKey, prevOK := groups[i].key.StaticGroupKey(ctx.SourceFile); prevOK {
+							staticIndex[staticGroupKey{key: prevKey, isStatic: groups[i].isStatic}] = i
+						}
+					}
+				}
+			}
+		} else {
+			for _, idx := range dynamicIndices {
+				if groups[idx].isStatic == isStatic && accessor.KeysEqual(ctx.SourceFile, groups[idx].key, key) {
+					groupIndex = idx
+					break
+				}
+			}
+			if groupIndex < 0 {
+				groupIndex = len(groups)
+				groups = append(groups, accessorGroup{key: key, isStatic: isStatic})
+				dynamicIndices = append(dynamicIndices, groupIndex)
 			}
 		}
-		if group == nil {
-			group = &accessorGroup{key: key, isStatic: isStatic}
-			groups = append(groups, group)
-		}
 		if isGetter {
-			group.getters = append(group.getters, m)
+			groups[groupIndex].getters = append(groups[groupIndex].getters, m)
 		} else {
-			group.setters = append(group.setters, m)
+			groups[groupIndex].setters = append(groups[groupIndex].setters, m)
 		}
 	}
 
-	for _, g := range groups {
+	for i := range groups {
+		g := &groups[i]
 		if opts.SetWithoutGet && len(g.setters) > 0 && len(g.getters) == 0 {
 			for _, s := range g.setters {
 				reportAccessor(ctx, s, kind, "Getter")

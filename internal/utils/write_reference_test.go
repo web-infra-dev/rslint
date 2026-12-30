@@ -529,3 +529,137 @@ const arr = [...xs];
 		}
 	}
 }
+
+func TestForEachDirectWriteTargetMatchesIsWriteReference(t *testing.T) {
+	tests := []struct {
+		name       string
+		fileName   string
+		scriptKind core.ScriptKind
+		code       string
+	}{
+		{
+			name:       "TypeScript assignments, updates, destructuring, defaults, assertions, and loops",
+			fileName:   "/direct-writes.ts",
+			scriptKind: core.ScriptKindTS,
+			code: `
+a = 1;
+b += 2;
+c ||= 3;
+d &&= 4;
+e ??= 5;
+++f;
+g--;
+obj.prop = 1;
+arr[idx = 2] = 3;
+(paren) = 1;
+(asTarget as any) = 1;
+(<any>taTarget) = 1;
+(satTarget satisfies any) = 1;
+nonNullTarget! = 1;
+((stacked as any)!) = 1;
+(asTarget2 as any) += 1;
+(updTarget as any)++;
+++(updTarget2!);
+[arrA, arrB = 1, arrC = (nestedDefault = 2), ...arrRest] = src;
+[arrAs as any, (arrNonNull!), ...arrRestAs as any] = src;
+([wrappedArr] as any) = src;
+[...([wrappedRestArr] as any)] = src;
+[(compoundInArr += 1), (updInArr++)] = src;
+({
+  shorthand,
+  shorthandDef = (shDefWrite = 1),
+  key: renamed,
+  [compKey = 1]: compTarget,
+  nested: [{ deepA = 1, deepB }, ...deepRest],
+  wrapped: (wrappedProp as any),
+  wrappedContainer: ([wrappedInner] as any),
+  ...objRest
+} = obj);
+for (loopIdent in items) {}
+for (loopIdent2 of items) {}
+for ([forArr, forDef = 1, ...forRest] of items) {}
+for ({ forShort, forKey: forVal, [forComp = 1]: forCompVal, ...forObjRest } in items) {}
+for (let declOnly of items) {}
+for (const [declDestruct = (declDefaultWrite = 1)] of items) {}
+const plainObj = { readProp: readVal, ...readSpread };
+const plainArr = [readElem, ...readArrSpread];
+[invalidCompound] += 1;
+({ invalidObjCompound } += 1);
+[invalidUpdate]++;
+`,
+		},
+		{
+			name:       "JavaScript JSDoc casts wrapping destructuring targets",
+			fileName:   "/direct-writes.js",
+			scriptKind: core.ScriptKindJS,
+			code: `
+(/** @type {any} */ ([jsdocArrTarget]) = [1]);
+[[/** @type {string} */ (jsdocNestedTarget)]] = rows;
+({ k: [/** @type {string} */ (jsdocPropTarget)] } = obj);
+([x = /** @satisfies {any} */ ([jsdocDefaultRead])] = arr);
+for (/** @type {any} */ ({ jsdocLoopTarget }) of rows) {}
+`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+
+			want := map[*ast.Node]int{}
+			VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+				if node.Kind == ast.KindIdentifier && IsWriteReference(node) {
+					want[node]++
+				}
+				return true
+			})
+
+			got := map[*ast.Node]int{}
+			record := func(ident *ast.Node) {
+				got[ident]++
+			}
+			VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+				switch node.Kind {
+				case ast.KindBinaryExpression:
+					bin := node.AsBinaryExpression()
+					if bin != nil && bin.OperatorToken != nil && ast.IsAssignmentOperator(bin.OperatorToken.Kind) {
+						ForEachDirectWriteTarget(bin.Left, bin.OperatorToken.Kind == ast.KindEqualsToken, record)
+					}
+				case ast.KindPrefixUnaryExpression:
+					prefix := node.AsPrefixUnaryExpression()
+					if prefix != nil && (prefix.Operator == ast.KindPlusPlusToken || prefix.Operator == ast.KindMinusMinusToken) {
+						ForEachDirectWriteTarget(prefix.Operand, false, record)
+					}
+				case ast.KindPostfixUnaryExpression:
+					postfix := node.AsPostfixUnaryExpression()
+					if postfix != nil && (postfix.Operator == ast.KindPlusPlusToken || postfix.Operator == ast.KindMinusMinusToken) {
+						ForEachDirectWriteTarget(postfix.Operand, false, record)
+					}
+				case ast.KindForInStatement, ast.KindForOfStatement:
+					stmt := node.AsForInOrOfStatement()
+					if stmt != nil && stmt.Initializer != nil && stmt.Initializer.Kind != ast.KindVariableDeclarationList {
+						ForEachDirectWriteTarget(stmt.Initializer, true, record)
+					}
+				}
+				return true
+			})
+
+			for node, count := range got {
+				if count != 1 {
+					t.Errorf("identifier %q at pos %d visited %d times, want 1", node.Text(), node.Pos(), count)
+				}
+				if want[node] == 0 {
+					t.Errorf("unexpected direct write target %q at pos %d (IsWriteReference=false)", node.Text(), node.Pos())
+				}
+			}
+			for node := range want {
+				if got[node] == 0 {
+					t.Errorf("missed write target %q at pos %d (IsWriteReference=true)", node.Text(), node.Pos())
+				}
+			}
+		})
+	}
+}
