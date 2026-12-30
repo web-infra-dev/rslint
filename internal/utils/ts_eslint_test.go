@@ -1629,6 +1629,12 @@ interface PlainObj {
 }
 
 declare const vNum: number;
+declare const vVoid: void;
+declare const vUndefined: undefined;
+declare const vNull: null;
+declare const vNever: never;
+declare const vAny: any;
+declare const vUnknown: unknown;
 declare const vPlain: PlainObj;
 declare const vPromise: Promise<number>;
 declare const vGood: GoodThenable;
@@ -1638,10 +1644,14 @@ declare const vUnionThenProp: UnionThenProperty;
 declare const vFake: FakeThenable;
 declare const vNonCallableThen: NonCallableThen;
 declare const vUnionGood: number | GoodThenable;
+declare const vUnionGoodNullish: GoodThenable | undefined | null;
+declare const vUnionPromiseVoid: Promise<number> | void;
 declare const vUnionFakeGood: FakeThenable | GoodThenable;
 declare const vUnionPlain: number | string | PlainObj;
+declare const vUnionNullishPlain: string | undefined | null;
 declare const vUnionFakeFirst: FakeThenable | number;
 declare const vUnionFakeLast: number | FakeThenable;
+declare const vUnionFakeUndefined: FakeThenable | undefined;
 declare const vCallable: () => void;
 declare const vOptCallable: (() => void) | undefined;
 declare const vNonCallableUnion: number | string;
@@ -1671,6 +1681,17 @@ declare const vNonCallableUnion: number | string;
 	}{
 		{"vNum", false, false, false},
 		{"vNum", true, false, true},
+		{"vVoid", false, false, false},
+		{"vVoid", true, false, true},
+		{"vUndefined", false, false, false},
+		{"vUndefined", true, false, true},
+		{"vNull", false, false, false},
+		{"vNull", true, false, true},
+		{"vNever", false, false, false},
+		{"vNever", true, false, true},
+		{"vAny", false, false, false},
+		{"vAny", true, false, true},
+		{"vUnknown", false, false, false},
 		{"vPlain", false, false, false},
 		{"vPromise", false, true, true},
 		{"vPromise", true, true, true},
@@ -1681,11 +1702,16 @@ declare const vNonCallableUnion: number | string;
 		{"vFake", false, false, true},
 		{"vNonCallableThen", false, false, true},
 		{"vUnionGood", false, true, true},
+		{"vUnionGoodNullish", false, true, true},
+		{"vUnionPromiseVoid", false, true, true},
 		{"vUnionFakeGood", false, true, true},
 		{"vUnionPlain", false, false, false},
 		{"vUnionPlain", true, false, true},
+		{"vUnionNullishPlain", false, false, false},
+		{"vUnionNullishPlain", true, false, true},
 		{"vUnionFakeFirst", false, false, true},
 		{"vUnionFakeLast", false, false, true},
+		{"vUnionFakeUndefined", false, false, true},
 	}
 
 	for _, tcCase := range thenableCases {

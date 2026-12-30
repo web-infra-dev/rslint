@@ -1655,3 +1655,305 @@ takeElem(asyncCb);
 		t.Fatalf("expected 0 diagnostics, got %d: %#v", len(diagnostics), diagnostics)
 	}
 }
+
+func TestNoMisusedPromisesArrayPredicateOrderingAndOptions(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedPromisesRule,
+		[]rule_tester.ValidTestCase{
+			// checksConditionals: false disables array predicate checking while keeping argument checks.
+			{
+				Code:    `[1, 2].filter(async () => true);`,
+				Options: map[string]any{"checksConditionals": false, "checksVoidReturn": true},
+			},
+			// checksVoidReturn: false disables argument checking while keeping array predicate checks.
+			{
+				Code: `
+declare function takeVoid(cb: () => void): void;
+takeVoid(async () => {});
+`,
+				Options: map[string]any{"checksConditionals": true, "checksVoidReturn": false},
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// checksConditionals: true with checksVoidReturn: false still runs array predicates on CallExpression.
+			{
+				Code:    `[1, 2].filter(async () => true);`,
+				Options: map[string]any{"checksConditionals": true, "checksVoidReturn": false},
+				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "predicate", Line: 1}},
+			},
+			// Chained array predicates preserve exact AST pre-order emission order
+			// (outer .some CallExpression before inner .filter CallExpression).
+			{
+				Code: `
+[1, 2]
+  .filter(async () => true)
+  .some(async () => false);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "predicate", Line: 4},
+					{MessageId: "predicate", Line: 3},
+				},
+			},
+			// Single call triggering both voidReturnArgument and predicate emits voidReturnArgument before predicate.
+			{
+				Code: `
+export {};
+declare global {
+  interface Array<T> {
+    filter(cb: () => void): T[];
+  }
+}
+[1, 2].filter(async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 8},
+					{MessageId: "predicate", Line: 8},
+				},
+			},
+		},
+	)
+}
+
+func TestNoMisusedPromisesSigAllNonFnOptionalRestAndLiterals(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &NoMisusedPromisesRule,
+		[]rule_tester.ValidTestCase{
+			// Clean non-generic signatures with literals, omitted optionals, rest arrays, and spreads.
+			{
+				Code: `
+declare function log(level: string, ...items: unknown[]): void;
+declare function fmt(a: string, b?: number, c?: boolean): void;
+declare const s: string;
+declare const n: number;
+declare const rest: string[];
+declare const asyncCb: () => Promise<void>;
+log("info", s);
+log("warn", s, n, asyncCb);
+log(s, ...rest);
+fmt("a", n);
+fmt(s);
+fmt(s, n, true);
+`,
+			},
+			// Conditional unions with nullish/primitive/plain-object constituents are not always thenable.
+			{
+				Code: `
+interface Plain { value: number }
+declare const pOrUndef: Promise<number> | undefined;
+declare const pOrNull: Promise<number> | null;
+declare const pOrStr: Promise<number> | string;
+declare const pOrPlain: Promise<number> | Plain;
+declare const flag: boolean;
+declare const count: number;
+declare const text: string;
+declare const big: bigint;
+declare const anyVal: any;
+declare const voidVal: void;
+if (pOrUndef) {}
+if (pOrUndef) {}
+if (pOrNull) {}
+if (pOrStr) {}
+if (pOrPlain) {}
+if (pOrPlain) {}
+if (flag) {}
+if (count) {}
+if (text) {}
+if (big) {}
+if (anyVal) {}
+if (voidVal) {}
+`,
+			},
+			// Unannotated object literals with multiple callable properties and methods.
+			{
+				Code: `
+declare const asyncCb: () => Promise<void>;
+const bag = {
+  a: asyncCb,
+  b: async () => {},
+  asyncCb,
+  async m1() {},
+  async m2() {},
+};
+void bag;
+`,
+			},
+		},
+		[]rule_tester.InvalidTestCase{
+			// Optional void callback: initial omitted/literal calls must NOT falsely cache sigAllNonFn.
+			{
+				Code: `
+declare function withOptVoid(tag: string, cb?: () => void): void;
+declare const s: string;
+withOptVoid(s);
+withOptVoid("lit");
+withOptVoid("lit", async () => {});
+withOptVoid(s, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 6},
+					{MessageId: "voidReturnArgument", Line: 7},
+				},
+			},
+			// Rest array of void callbacks: initial short call must NOT falsely cache sigAllNonFn.
+			{
+				Code: `
+declare function withRestVoid(tag: string, ...cbs: Array<() => void>): void;
+declare const s: string;
+withRestVoid(s);
+withRestVoid("lit", 1 as any);
+withRestVoid(s, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 6},
+				},
+			},
+			// Tuple rest containing a void callback: initial short call must NOT falsely cache sigAllNonFn.
+			{
+				Code: `
+declare function withTupleVoid(tag: string, ...rest: [number, () => void]): void;
+declare const s: string;
+withTupleVoid(s);
+withTupleVoid(s, 1, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 5},
+				},
+			},
+			// Leading void param skipped by literal on first call must still fire on second call.
+			{
+				Code: `
+declare function firstVoid(cb: () => void, tag: string): void;
+declare const s: string;
+firstVoid(1 as any, s);
+firstVoid(async () => {}, s);
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 5},
+				},
+			},
+			// Union where EVERY constituent is thenable still reports conditional.
+			{
+				Code: `
+interface CustomThenable {
+  then(onfulfilled: (v: number) => void): void;
+}
+declare const both: Promise<number> | CustomThenable;
+if (both) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditional", Line: 6},
+				},
+			},
+			// Global String.then augmentation is still caught in conditionals.
+			{
+				Code: `
+export {};
+declare global {
+  interface String {
+    then(cb: () => void): void;
+  }
+}
+declare const text: string;
+if (text) {}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditional", Line: 9},
+				},
+			},
+			// Generic T whose constraint expands to Promise | Record<string, string>
+			// must not cache typeNoThen[T] after checking x: T, because T itself inside
+			// y: T | Promise<string> resolves a synthetic union `then` property.
+			{
+				Code: `
+function check<T extends Promise<number> | Record<string, string>>(
+  x: T,
+  y: T | Promise<string>,
+) {
+  if (y) {}
+  if (x) {}
+  if (y) {}
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "conditional", Line: 6},
+					{MessageId: "conditional", Line: 8},
+				},
+			},
+			// Augmented ReadonlyArray<T> index 0 returning () => void must still report
+			// on repeated calls to rest-parameter functions (never cached in sigAllNonFn).
+			{
+				Code: `
+export {};
+declare global {
+  interface ReadonlyArray<T> {
+    0: T & (() => void);
+  }
+}
+declare function run(...items: readonly unknown[]): void;
+run(async () => {});
+run(async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 9},
+					{MessageId: "voidReturnArgument", Line: 10},
+				},
+			},
+			// Prior outside call with omitted optional arg must not cause sigAllNonFn to
+			// bypass control-flow narrowing of signature's own parameter inside its body.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+run(input);
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 7},
+				},
+			},
+			// Prior outside call with literal arg must not cause sigAllNonFn to bypass
+			// control-flow narrowing of signature's own parameter inside its body.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+run(input, false);
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 7},
+				},
+			},
+			// Reverse order: inside call before outside call must neither miss the
+			// narrowed call nor poison sigAllNonFn for later outside calls.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+run(input);
+function runVoid(value: string, cb?: (() => void) | string): void {
+  if (typeof cb === 'string') {
+    runVoid(value, cb);
+  }
+}
+runVoid(input, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 6},
+					{MessageId: "voidReturnArgument", Line: 15},
+				},
+			},
+		},
+	)
+}

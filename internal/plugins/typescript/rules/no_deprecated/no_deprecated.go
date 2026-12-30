@@ -214,9 +214,6 @@ type sourceDeprecationState struct {
 	progCache              *noDeprecatedProgramCache
 	checkerCache           *noDeprecatedCheckerCache
 	hasDeprecatedText      bool
-	hasFirstLookup         bool
-	firstLookupKey         sourceDeprecationLookupKey
-	firstLookupInfo        sourceDeprecationInfo
 	indexed                bool
 	declsByName            map[string][]*ast.Node
 	deprecatedDecls        map[*ast.Node]struct{}
@@ -727,6 +724,17 @@ func isDeclarationDeprecated(_ *checker.Checker, node *ast.Node) bool {
 	return isDeclarationDeprecatedWithCache(node, nil)
 }
 
+func declHasNoJSDocFlags(decl *ast.Node) bool {
+	if decl == nil || decl.Kind == ast.KindBindingElement {
+		return true
+	}
+	if decl.Flags&(ast.NodeFlagsHasJSDoc|ast.NodeFlagsPossiblyContainsDeprecatedTag) != 0 {
+		return false
+	}
+	secondary := secondaryJsdocNodeForDeclaration(decl)
+	return secondary == nil || secondary.Flags&(ast.NodeFlagsHasJSDoc|ast.NodeFlagsPossiblyContainsDeprecatedTag) == 0
+}
+
 func getJsDocDeprecationUncached(typeChecker *checker.Checker, symbol *ast.Symbol, state *sourceDeprecationState) (bool, string) {
 	if typeChecker == nil || symbol == nil {
 		return false, ""
@@ -743,19 +751,21 @@ func getJsDocDeprecationUncached(typeChecker *checker.Checker, symbol *ast.Symbo
 		}
 		return deprecatedReasonFromDeclaration(typeChecker, decl)
 	}
+	valueDecl := symbol.ValueDeclaration()
+	seenValueDecl := valueDecl == nil || valueDecl.Kind == ast.KindBindingElement
 	for _, decl := range symbol.Declarations() {
 		if decl == nil || decl.Kind == ast.KindBindingElement {
 			continue
+		}
+		if decl == valueDecl {
+			seenValueDecl = true
 		}
 		if isDeclDeprecated(decl) {
 			return true, declReason(decl)
 		}
 	}
-	if valueDecl := symbol.ValueDeclaration(); valueDecl != nil {
-		if valueDecl.Kind != ast.KindBindingElement &&
-			isDeclDeprecated(valueDecl) {
-			return true, declReason(valueDecl)
-		}
+	if !seenValueDecl && isDeclDeprecated(valueDecl) {
+		return true, declReason(valueDecl)
 	}
 	return false, ""
 }
@@ -764,20 +774,37 @@ func getJsDocDeprecation(typeChecker *checker.Checker, symbol *ast.Symbol, state
 	if typeChecker == nil || symbol == nil {
 		return false, ""
 	}
-	if state != nil && state.checkerCache != nil && symbol.Flags()&ast.SymbolFlagsAlias == 0 {
-		if entry, ok := state.checkerCache.aliasDep[symbol]; ok {
-			if entry.kind == depTarget {
-				return true, entry.reason
+	if symbol.Flags()&ast.SymbolFlagsAlias == 0 {
+		// Fast-reject non-alias symbols with 0 or 1 declarations carrying no
+		// JSDoc flags so ordinary locals/parameters/properties neither pay a
+		// map lookup nor pollute checkerCache.aliasDep.
+		decls := symbol.Declarations()
+		valueDecl := symbol.ValueDeclaration()
+		if len(decls) == 0 {
+			if declHasNoJSDocFlags(valueDecl) {
+				return false, ""
 			}
-			return false, ""
+		} else if len(decls) == 1 {
+			decl := decls[0]
+			if declHasNoJSDocFlags(decl) && (valueDecl == nil || valueDecl == decl || declHasNoJSDocFlags(valueDecl)) {
+				return false, ""
+			}
 		}
-		isDeprecated, reason := getJsDocDeprecationUncached(typeChecker, symbol, state)
-		if isDeprecated {
-			state.checkerCache.setAliasDep(symbol, depEntry{kind: depTarget, reason: reason})
-		} else {
-			state.checkerCache.setAliasDep(symbol, depEntry{kind: depNone})
+		if state != nil && state.checkerCache != nil {
+			if entry, ok := state.checkerCache.aliasDep[symbol]; ok {
+				if entry.kind == depTarget {
+					return true, entry.reason
+				}
+				return false, ""
+			}
+			isDeprecated, reason := getJsDocDeprecationUncached(typeChecker, symbol, state)
+			if isDeprecated {
+				state.checkerCache.setAliasDep(symbol, depEntry{kind: depTarget, reason: reason})
+			} else {
+				state.checkerCache.setAliasDep(symbol, depEntry{kind: depNone})
+			}
+			return isDeprecated, reason
 		}
-		return isDeprecated, reason
 	}
 	return getJsDocDeprecationUncached(typeChecker, symbol, state)
 }
@@ -1206,6 +1233,68 @@ func jsxTypeCandidateSigStatus(tc *checker.Checker, t *checker.Type, state *sour
 	return sigDepEmpty
 }
 
+// Type flags for which tsgo's GetNonNullableType can return a different type
+// than its input under strictNullChecks. Non-nullable object/primitive/never
+// types are returned unchanged.
+const possiblyNullableTypeFlags = checker.TypeFlagsUnionOrIntersection |
+	checker.TypeFlagsNullable |
+	checker.TypeFlagsVoid |
+	checker.TypeFlagsInstantiable |
+	checker.TypeFlagsUnknown
+
+func nonNullableType(tc *checker.Checker, t *checker.Type) *checker.Type {
+	if t == nil || checker.Type_flags(t)&possiblyNullableTypeFlags == 0 {
+		return t
+	}
+	return tc.GetNonNullableType(t)
+}
+
+func constrainedType(tc *checker.Checker, t *checker.Type) *checker.Type {
+	if t == nil {
+		return nil
+	}
+	if constraint := checker.Checker_getBaseConstraintOfType(tc, t); constraint != nil {
+		return constraint
+	}
+	return t
+}
+
+// isCleanDirectFunctionSymbol reports whether a direct non-`with` identifier
+// callee refers solely to a single-declaration, non-alias, non-merged
+// FunctionDeclaration symbol that is a non-deprecated TypeScript function
+// declaration. In tsgo's checkIdentifier, only Variable and Alias symbols
+// participate in control-flow narrowing, so a pure SymbolFlagsFunction symbol
+// always yields the signature of its own FunctionDeclaration. Multi-overload
+// functions are excluded so repeated calls reuse checkerCache.typeCallSigs in
+// O(1) instead of rescanning all overload declarations on every call.
+func isCleanDirectFunctionSymbol(tc *checker.Checker, symbol *ast.Symbol, state *sourceDeprecationState) bool {
+	if symbol == nil {
+		return false
+	}
+	if symbol.Flags()&ast.SymbolFlagsExportValue != 0 && symbol.ExportSymbol() != nil {
+		symbol = symbol.ExportSymbol()
+	}
+	merged := tc.GetMergedSymbol(symbol)
+	if merged == nil || merged.Flags() != ast.SymbolFlagsFunction {
+		return false
+	}
+	decls := merged.Declarations()
+	if len(decls) != 1 {
+		return false
+	}
+	decl := decls[0]
+	if decl == nil || decl.Kind != ast.KindFunctionDeclaration || ast.IsInJSFile(decl) {
+		return false
+	}
+	if data := decl.FunctionLikeData(); data != nil && data.FullSignature != nil {
+		return false
+	}
+	if state != nil {
+		return !state.isDeclarationDeprecated(decl)
+	}
+	return !isDeclarationDeprecated(tc, decl)
+}
+
 func getCallLikeDeprecation(ctx rule.RuleContext, callLikeNode *ast.Node, state *sourceDeprecationState) (bool, string, bool) {
 	if ctx.TypeChecker == nil || callLikeNode == nil || callLikeNode.Parent == nil {
 		return false, "", false
@@ -1273,11 +1362,12 @@ func getCallLikeDeprecation(ctx rule.RuleContext, callLikeNode *ast.Node, state 
 				return false, "", false
 			}
 		} else {
-			rawType := ctx.TypeChecker.GetTypeAtLocation(exprNode)
-			var calleeType *checker.Type
-			if rawType != nil {
-				calleeType = ctx.TypeChecker.GetNonNullableType(rawType)
+			if exprNode.Kind == ast.KindIdentifier &&
+				exprNode.Flags&ast.NodeFlagsInWithStatement == 0 &&
+				isCleanDirectFunctionSymbol(ctx.TypeChecker, symbol, state) {
+				return false, "", true
 			}
+			calleeType := nonNullableType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(exprNode))
 			callStatus := state.getTypeCallSigStatus(ctx.TypeChecker, calleeType)
 			switch callStatus {
 			case sigDepHasDeprecated, sigDepNoneMixed:
@@ -1296,11 +1386,7 @@ func getCallLikeDeprecation(ctx rule.RuleContext, callLikeNode *ast.Node, state 
 		}
 
 	case ast.KindTaggedTemplateExpression:
-		rawType := ctx.TypeChecker.GetTypeAtLocation(exprNode)
-		var calleeType *checker.Type
-		if rawType != nil {
-			calleeType = ctx.TypeChecker.GetNonNullableType(rawType)
-		}
+		calleeType := nonNullableType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(exprNode))
 		callStatus := state.getTypeCallSigStatus(ctx.TypeChecker, calleeType)
 		switch callStatus {
 		case sigDepHasDeprecated, sigDepNoneMixed:
@@ -1318,11 +1404,7 @@ func getCallLikeDeprecation(ctx rule.RuleContext, callLikeNode *ast.Node, state 
 		}
 
 	case ast.KindNewExpression:
-		rawType := ctx.TypeChecker.GetTypeAtLocation(exprNode)
-		var exprType *checker.Type
-		if rawType != nil {
-			exprType = ctx.TypeChecker.GetNonNullableType(rawType)
-		}
+		exprType := nonNullableType(ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(exprNode))
 		constructStatus := state.getTypeConstructSigStatus(ctx.TypeChecker, exprType)
 		switch constructStatus {
 		case sigDepHasDeprecated, sigDepNoneMixed:
@@ -1918,198 +2000,23 @@ func declarationNameNode(node *ast.Node) *ast.Node {
 	return node.Name()
 }
 
-func (s *sourceDeprecationState) streamLookup(
-	kind sourceDeprecationLookupKind,
-	targetName string,
-	argCount int,
-	matchArgCount bool,
-	propertyOnly bool,
-) (bool, string) {
-	if s == nil || s.typeChecker == nil || s.sourceFile == nil || !s.hasDeprecatedText || targetName == "" {
-		return false, ""
-	}
-	root := s.sourceFile.AsNode()
-
-	switch kind {
-	case sourceDeprecationAny:
-		found := false
-		reason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || (propertyOnly && !isPropertyLikeDeclaration(node)) {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			if !s.isDeclarationDeprecated(node) {
-				return false
-			}
-			found = true
-			if reason == "" {
-				reason = s.deprecatedReasonFromDeclaration(node)
-			}
-			return reason != ""
-		})
-		return found, reason
-
-	case sourceDeprecationVariable:
-		found := false
-		reason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || node.Kind != ast.KindVariableDeclaration {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			if !s.isDeclarationDeprecated(node) {
-				return false
-			}
-			found = true
-			if reason == "" {
-				reason = s.deprecatedReasonFromDeclaration(node)
-			}
-			return reason != ""
-		})
-		return found, reason
-
-	case sourceDeprecationStructuralProperty:
-		found := false
-		allDeprecated := true
-		reason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || (node.Kind != ast.KindPropertyAssignment &&
-				node.Kind != ast.KindPropertySignature &&
-				node.Kind != ast.KindPropertyDeclaration) {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			found = true
-			if !s.isDeclarationDeprecated(node) {
-				allDeprecated = false
-				return false
-			}
-			if reason == "" {
-				reason = s.deprecatedReasonFromDeclaration(node)
-			}
-			return reason != ""
-		})
-		return found && allDeprecated, reason
-
-	case sourceDeprecationMethod:
-		sigFound := false
-		sigAllDeprecated := true
-		sigReason := ""
-		bodyFound := false
-		bodyAllDeprecated := true
-		bodyReason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || (node.Kind != ast.KindMethodDeclaration && node.Kind != ast.KindMethodSignature) {
-				return false
-			}
-			if matchArgCount && len(node.Parameters()) != argCount {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			if node.Body() == nil {
-				sigFound = true
-				if !s.isDeclarationDeprecated(node) {
-					sigAllDeprecated = false
-				} else if sigReason == "" {
-					sigReason = s.deprecatedReasonFromDeclaration(node)
-				}
-			} else {
-				bodyFound = true
-				if !s.isDeclarationDeprecated(node) {
-					bodyAllDeprecated = false
-				} else if bodyReason == "" {
-					bodyReason = s.deprecatedReasonFromDeclaration(node)
-				}
-			}
-			return false
-		})
-		if sigFound {
-			return sigAllDeprecated, sigReason
-		}
-		return bodyFound && bodyAllDeprecated, bodyReason
-
-	case sourceDeprecationFunction:
-		sigFound := false
-		sigAllDeprecated := true
-		sigReason := ""
-		bodyFound := false
-		bodyAllDeprecated := true
-		bodyReason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || node.Kind != ast.KindFunctionDeclaration {
-				return false
-			}
-			if matchArgCount && len(node.Parameters()) != argCount {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			if node.Body() == nil {
-				sigFound = true
-				if !s.isDeclarationDeprecated(node) {
-					sigAllDeprecated = false
-				} else if sigReason == "" {
-					sigReason = s.deprecatedReasonFromDeclaration(node)
-				}
-			} else {
-				bodyFound = true
-				if !s.isDeclarationDeprecated(node) {
-					bodyAllDeprecated = false
-				} else if bodyReason == "" {
-					bodyReason = s.deprecatedReasonFromDeclaration(node)
-				}
-			}
-			return false
-		})
-		if sigFound {
-			return sigAllDeprecated, sigReason
-		}
-		return bodyFound && bodyAllDeprecated, bodyReason
-
-	case sourceDeprecationProperty:
-		found := false
-		allDeprecated := true
-		reason := ""
-		walkAst(root, func(node *ast.Node) bool {
-			if node == nil || !isPropertyLikeDeclaration(node) {
-				return false
-			}
-			nameNode := declarationNameNode(node)
-			if nameNode == nil || normalizeComparableName(nodeNameText(nameNode)) != targetName {
-				return false
-			}
-			found = true
-			if !s.isDeclarationDeprecated(node) {
-				allDeprecated = false
-				return false
-			}
-			if reason == "" {
-				reason = s.deprecatedReasonFromDeclaration(node)
-			}
-			return reason != ""
-		})
-		return found && allDeprecated, reason
-	}
-	return false, ""
-}
-
 func (s *sourceDeprecationState) ensureIndexed() {
 	s.ensureIndexedWithObserver(nil)
+}
+
+func (s *sourceDeprecationState) mayHaveSourceDeprecation(name string) bool {
+	if s == nil || s.typeChecker == nil || s.sourceFile == nil || !s.hasDeprecatedText || name == "" {
+		return false
+	}
+	if s.indexed && len(s.declsByName) == 0 {
+		return false
+	}
+	targetName := normalizeComparableName(name)
+	if targetName == "" {
+		return false
+	}
+	s.ensureIndexed()
+	return len(s.declsByName[targetName]) > 0
 }
 
 func comparableDeclarationName(nameNode *ast.Node) string {
@@ -2216,10 +2123,8 @@ func (s *sourceDeprecationState) deprecatedInfoByTargetName(targetName string, p
 	if !propertyOnly {
 		return s.lookup(sourceDeprecationAny, targetName, 0, false)
 	}
-	if s.indexed {
-		return s.deprecatedInfoFromNodes(s.declsByName[targetName], true)
-	}
-	return s.streamLookup(sourceDeprecationAny, targetName, 0, false, true)
+	s.ensureIndexed()
+	return s.deprecatedInfoFromNodes(s.declsByName[targetName], true)
 }
 
 func (s *sourceDeprecationState) deprecatedInfoFromNodes(nodes []*ast.Node, propertyOnly bool) (bool, string) {
@@ -2395,6 +2300,11 @@ func (s *sourceDeprecationState) lookup(kind sourceDeprecationLookupKind, name s
 	if targetName == "" {
 		return false, ""
 	}
+	s.ensureIndexed()
+	nodes := s.declsByName[targetName]
+	if len(nodes) == 0 {
+		return false, ""
+	}
 	if !matchArgCount {
 		argCount = 0
 	}
@@ -2404,26 +2314,10 @@ func (s *sourceDeprecationState) lookup(kind sourceDeprecationLookupKind, name s
 		argCount:      argCount,
 		matchArgCount: matchArgCount,
 	}
-	if !s.hasFirstLookup {
-		var info sourceDeprecationInfo
-		info.isDeprecated, info.reason = s.streamLookup(kind, targetName, argCount, matchArgCount, false)
-		s.hasFirstLookup = true
-		s.firstLookupKey = key
-		s.firstLookupInfo = info
-		return info.isDeprecated, info.reason
-	}
-	if s.firstLookupKey == key {
-		return s.firstLookupInfo.isDeprecated, s.firstLookupInfo.reason
-	}
 	if s.sourceDeprecationCache != nil {
 		if info, ok := s.sourceDeprecationCache[key]; ok {
 			return info.isDeprecated, info.reason
 		}
-	}
-	s.ensureIndexed()
-	nodes := s.declsByName[targetName]
-	if len(nodes) == 0 {
-		return false, ""
 	}
 	info := sourceDeprecationInfo{}
 	switch kind {
@@ -2550,7 +2444,7 @@ func propertyAccessShouldSkipSourceFallback(
 	if rawObjectType != nil && (utils.IsTypeAnyType(rawObjectType) || utils.IsTypeUnknownType(rawObjectType)) {
 		return true
 	}
-	objectType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, access.Expression)
+	objectType := constrainedType(ctx.TypeChecker, rawObjectType)
 	if objectType != nil && (utils.IsTypeAnyType(objectType) || utils.IsTypeUnknownType(objectType)) {
 		return true
 	}
@@ -2842,7 +2736,9 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 		if ctx.TypeChecker == nil || ctx.SourceFile == nil {
 			return rule.RuleListeners{}
 		}
-		allowSpecifiers := parseAllowSpecifiers(options)
+		allowSpecifiers := rule.CachedByOptions(ctx, options, func() []typeutil.TypeOrValueSpecifier {
+			return parseAllowSpecifiers(options)
+		})
 		progCache := getNoDeprecatedProgramCache(&ctx)
 		checkerCache := getNoDeprecatedCheckerCache(ctx.TypeChecker)
 		state := newSourceDeprecationStateWithCaches(ctx.TypeChecker, ctx.SourceFile, progCache, checkerCache)
@@ -2967,22 +2863,22 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 			}
 		}
 		isInsideImport := func(node *ast.Node) bool {
-			for current := node; current != nil; current = current.Parent {
-				kind := current.Kind
-				if kind == ast.KindImportDeclaration {
-					return true
-				}
-				if kind == ast.KindSourceFile ||
-					kind == ast.KindBlock ||
-					kind == ast.KindFunctionDeclaration ||
-					kind == ast.KindFunctionExpression ||
-					kind == ast.KindArrowFunction ||
-					kind == ast.KindClassDeclaration ||
-					kind == ast.KindClassExpression {
-					return false
-				}
+			parent := node.Parent
+			if parent == nil {
+				return false
 			}
-			return false
+			switch parent.Kind {
+			case ast.KindImportClause,
+				ast.KindNamespaceImport,
+				ast.KindImportSpecifier,
+				ast.KindImportDeclaration:
+				return true
+			case ast.KindImportAttribute:
+				return parent.Parent != nil && parent.Parent.Parent != nil &&
+					parent.Parent.Parent.Kind == ast.KindImportDeclaration
+			default:
+				return false
+			}
 		}
 		var reportedRanges map[core.TextRange]struct{}
 		claimRange := func(diagnosticRange core.TextRange) bool {
@@ -3018,7 +2914,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 					reason = ""
 				}
 			}
-			if !isDeprecated && !resolvedNonDeprecated && state.hasDeprecatedText {
+			if !isDeprecated && !resolvedNonDeprecated && state.mayHaveSourceDeprecation(name) {
 				resolvedNonDeprecated = hasResolvedNonDeprecatedTarget(ctx, node, state)
 				if !resolvedNonDeprecated {
 					if shouldUseDeprecatedVariableSourceFallback(node) {
@@ -3147,14 +3043,14 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 					return
 				}
 				rawObjectType := ctx.TypeChecker.GetTypeAtLocation(elementAccess.Expression)
-				objectType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, elementAccess.Expression)
+				objectType := constrainedType(ctx.TypeChecker, rawObjectType)
 				var propertySymbol *ast.Symbol
 				if objectType != nil {
 					propertySymbol = checker.Checker_getPropertyOfType(ctx.TypeChecker, objectType, propertyName)
 				}
 				isDeprecated := symbolIsDeprecated(ctx.TypeChecker, propertySymbol, state)
 				sourceDeprecated, sourceReason := false, ""
-				if !isDeprecated && propertySymbol == nil && state.hasDeprecatedText && objectType != nil && rawObjectType != nil &&
+				if !isDeprecated && propertySymbol == nil && state.mayHaveSourceDeprecation(propertyName) && objectType != nil && rawObjectType != nil &&
 					!utils.IsTypeAnyType(rawObjectType) && !utils.IsTypeUnknownType(rawObjectType) &&
 					!utils.IsTypeAnyType(objectType) && !utils.IsTypeUnknownType(objectType) &&
 					!objectTypeResolvesTargetForFallback(ctx.TypeChecker, objectType, propertyName, keyType) {
@@ -3193,7 +3089,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 				nameNode := access.Name()
 				isPrivate := nameNode.Kind == ast.KindPrivateIdentifier
 				name := getReportedNodeName(nameNode)
-				if !isPrivate && isInsideImport(nameNode) {
+				if !isPrivate && isInsideImport(node) {
 					return
 				}
 				// Skip reporting on the LHS of a CommonJS or JS property assignment
@@ -3262,7 +3158,7 @@ var NoDeprecatedRule = rule.CreateRule(rule.Rule{
 					if allowanceChecked && isAllowed(nameNode) {
 						return
 					}
-					if !isDeprecated && !resolvedNonDeprecated && state.hasDeprecatedText {
+					if !isDeprecated && !resolvedNonDeprecated && state.mayHaveSourceDeprecation(name) {
 						if !propertyAccessShouldSkipSourceFallback(ctx, access, name) &&
 							!hasResolvedNonDeprecatedTarget(ctx, nameNode, state) {
 							isDeprecated, reason = lookupSourceDeprecation(sourceDeprecationStructuralProperty, name, 0, false)
