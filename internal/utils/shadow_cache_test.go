@@ -709,4 +709,193 @@ func TestShadowCachePathCompressionAndCallbackDelegation(t *testing.T) {
 			t.Fatalf("shadowed cache grew super-linearly: 128=%d 256=%d", shadowed128, shadowed256)
 		}
 	})
+
+	countVarContainerSteps := func(block *ast.Node, cached map[*ast.Node]*ast.Node) int {
+		if _, ok := cached[block]; ok {
+			return 0
+		}
+		steps := 0
+		for cur := block.Parent; cur != nil; cur = cur.Parent {
+			steps++
+			if _, done := classifyVarContainer(cur); done {
+				return steps
+			}
+			if _, ok := cached[cur]; ok {
+				return steps
+			}
+		}
+		return steps
+	}
+
+	t.Run("long else-if chains path-compress enclosingVarContainer linearly", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int, reverse bool) (visits, varCacheEntries int) {
+			var b strings.Builder
+			b.WriteString("function unrelated(undefined: any) {}\n")
+			b.WriteString("function f(x: number | undefined, tag: number) {\n")
+			for i := range n {
+				switch i {
+				case 0:
+					fmt.Fprintf(&b, "  if (tag === %d) { return x === undefined ? %d : x; }\n", i, i)
+				case n / 2:
+					fmt.Fprintf(&b, "  else if (tag === %d) { const undefined = 1; return x === undefined ? %d : x; }\n", i, i)
+				default:
+					fmt.Fprintf(&b, "  else if (tag === %d) { return x === undefined ? %d : x; }\n", i, i)
+				}
+			}
+			b.WriteString("  return x;\n}\n")
+
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/else-if-chain.ts",
+				PathKey:  "/else-if-chain.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			fnDecl := sf.Statements.Nodes[1]
+			var refs []*ast.Node
+			var blocks []*ast.Node
+			for _, id := range collectIdentifierNodes(fnDecl) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindBlock {
+							blocks = append(blocks, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(blocks) != n {
+				t.Fatalf("collected %d refs / %d blocks, want %d", len(refs), len(blocks), n)
+			}
+
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for step := range n {
+				idx := step
+				if reverse {
+					idx = n - 1 - step
+				}
+				block := blocks[idx]
+				if block.Locals().Get("undefined") == nil {
+					visits += countVarContainerSteps(block, cache.varContainerByNode)
+				}
+				got := cache.IsShadowed(refs[idx], "undefined")
+				want := IsShadowed(refs[idx], "undefined")
+				if got != want {
+					t.Fatalf("branch %d (reverse=%v): cache.IsShadowed = %v, want %v", idx, reverse, got, want)
+				}
+				if got {
+					shadowedCount++
+				} else {
+					if container, ok := cache.varContainerByNode[block]; !ok || container != fnDecl {
+						t.Fatalf("branch %d block not cached to enclosing function: ok=%v", idx, ok)
+					}
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed branches = %d, want 1", shadowedCount)
+			}
+			return visits, len(cache.varContainerByNode)
+		}
+
+		for _, reverse := range []bool{false, true} {
+			visits128, entries128 := measure(128, reverse)
+			visits256, entries256 := measure(256, reverse)
+			if visits256 > visits128*3 {
+				t.Fatalf("else-if chain (reverse=%v) varContainer visits grew super-linearly: 128=%d 256=%d", reverse, visits128, visits256)
+			}
+			if entries256 > entries128*2+32 {
+				t.Fatalf("else-if chain (reverse=%v) varContainerByNode grew super-linearly: 128=%d 256=%d", reverse, entries128, entries256)
+			}
+		}
+	})
+
+	t.Run("deeply nested if blocks path-compress enclosingVarContainer linearly", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int, reverse bool) (visits, varCacheEntries int) {
+			var b strings.Builder
+			b.WriteString("function unrelated(undefined: any) {}\n")
+			b.WriteString("function f(x: number | undefined, cond: boolean) {\n")
+			for i := range n {
+				b.WriteString("if (cond) { ")
+				if i == n-1 {
+					b.WriteString("const undefined = 1; ")
+				}
+				fmt.Fprintf(&b, "if (x === undefined) { return %d; } ", i)
+			}
+			for range n {
+				b.WriteString("}")
+			}
+			b.WriteString("\nreturn x;\n}\n")
+
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/nested-if-blocks.ts",
+				PathKey:  "/nested-if-blocks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			fnDecl := sf.Statements.Nodes[1]
+			var refs []*ast.Node
+			var blocks []*ast.Node
+			for _, id := range collectIdentifierNodes(fnDecl) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindBlock {
+							blocks = append(blocks, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(blocks) != n {
+				t.Fatalf("collected %d refs / %d blocks, want %d", len(refs), len(blocks), n)
+			}
+
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for step := range n {
+				idx := step
+				if reverse {
+					idx = n - 1 - step
+				}
+				block := blocks[idx]
+				if block.Locals().Get("undefined") == nil {
+					visits += countVarContainerSteps(block, cache.varContainerByNode)
+				}
+				got := cache.IsShadowed(refs[idx], "undefined")
+				want := IsShadowed(refs[idx], "undefined")
+				if got != want {
+					t.Fatalf("nested if %d (reverse=%v): cache.IsShadowed = %v, want %v", idx, reverse, got, want)
+				}
+				if got {
+					shadowedCount++
+				} else {
+					if container, ok := cache.varContainerByNode[block]; !ok || container != fnDecl {
+						t.Fatalf("nested if %d block not cached to enclosing function: ok=%v", idx, ok)
+					}
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed nested blocks = %d, want 1", shadowedCount)
+			}
+			return visits, len(cache.varContainerByNode)
+		}
+
+		for _, reverse := range []bool{false, true} {
+			visits128, entries128 := measure(128, reverse)
+			visits256, entries256 := measure(256, reverse)
+			if visits256 > visits128*3 {
+				t.Fatalf("nested if blocks (reverse=%v) varContainer visits grew super-linearly: 128=%d 256=%d", reverse, visits128, visits256)
+			}
+			if entries256 > entries128*2+32 {
+				t.Fatalf("nested if blocks (reverse=%v) varContainerByNode grew super-linearly: 128=%d 256=%d", reverse, entries128, entries256)
+			}
+		}
+	})
 }

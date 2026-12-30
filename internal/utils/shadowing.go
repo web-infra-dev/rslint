@@ -701,22 +701,32 @@ func BoundContainerMayHaveBinding(container *ast.Node, name string) bool {
 	return false
 }
 
+// classifyVarContainer reports whether cur terminates an enclosingVarContainer
+// walk and, if so, what container it yields (cur for a variable-environment
+// container, nil for a non-locals barrier).
+func classifyVarContainer(cur *ast.Node) (container *ast.Node, done bool) {
+	switch cur.Kind {
+	case ast.KindSourceFile, ast.KindModuleDeclaration, ast.KindClassStaticBlockDeclaration:
+		return cur, true
+	case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindEnumDeclaration,
+		ast.KindInterfaceDeclaration, ast.KindObjectLiteralExpression, ast.KindTypeLiteral,
+		ast.KindJsxAttributes:
+		return nil, true
+	default:
+		if ast.IsFunctionLike(cur) {
+			return cur, true
+		}
+	}
+	return nil, false
+}
+
 // enclosingVarContainer returns the nearest enclosing binder variable-environment
 // container (FunctionLike, ClassStaticBlockDeclaration, ModuleDeclaration, or
 // SourceFile) for node, or nil if a non-locals container intervenes.
 func enclosingVarContainer(node *ast.Node) *ast.Node {
 	for cur := node.Parent; cur != nil; cur = cur.Parent {
-		switch cur.Kind {
-		case ast.KindSourceFile, ast.KindModuleDeclaration, ast.KindClassStaticBlockDeclaration:
-			return cur
-		case ast.KindClassDeclaration, ast.KindClassExpression, ast.KindEnumDeclaration,
-			ast.KindInterfaceDeclaration, ast.KindObjectLiteralExpression, ast.KindTypeLiteral,
-			ast.KindJsxAttributes:
-			return nil
-		default:
-			if ast.IsFunctionLike(cur) {
-				return cur
-			}
+		if container, done := classifyVarContainer(cur); done {
+			return container
 		}
 	}
 	return nil
@@ -890,11 +900,19 @@ type shadowWalkState struct {
 	sf                  *ast.SourceFile
 	bound               bool
 	scans               *shadowScanCache
+	cache               *ShadowCache
 	varContainer        *ast.Node
 	varContainerChecked bool
 	varContainerMayBind bool
 	forLoopFuncs        forLoopHoistedFuncs
 	forLoopFuncsLoaded  bool
+}
+
+func (st *shadowWalkState) findVarContainer(node *ast.Node) *ast.Node {
+	if st.cache != nil {
+		return st.cache.varContainerOf(node)
+	}
+	return enclosingVarContainer(node)
 }
 
 // checkScope evaluates whether current shadows name when entered through
@@ -926,7 +944,7 @@ func (st *shadowWalkState) checkScope(
 	case ast.KindBlock:
 		if st.bound && current.Locals().Get(name) == nil {
 			if !st.varContainerChecked {
-				st.varContainer = enclosingVarContainer(current)
+				st.varContainer = st.findVarContainer(current)
 				st.varContainerMayBind = BoundContainerMayHaveBinding(st.varContainer, name)
 				st.varContainerChecked = true
 			}
@@ -993,7 +1011,7 @@ func (st *shadowWalkState) checkScope(
 	case ast.KindCaseBlock:
 		if st.bound && current.Locals().Get(name) == nil {
 			if !st.varContainerChecked {
-				st.varContainer = enclosingVarContainer(current)
+				st.varContainer = st.findVarContainer(current)
 				st.varContainerMayBind = BoundContainerMayHaveBinding(st.varContainer, name)
 				st.varContainerChecked = true
 			}

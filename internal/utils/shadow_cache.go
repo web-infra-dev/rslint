@@ -10,12 +10,13 @@ import (
 // rules; ShadowCache is an older syntactic fallback for callers without
 // binder-backed reference resolution.
 type ShadowCache struct {
-	sourceFile   *ast.SourceFile
-	bound        bool
-	names        map[string]bool
-	anchorByNode map[*ast.Node]*ast.Node
-	shadowed     map[shadowCacheKey]bool
-	scans        shadowScanCache
+	sourceFile         *ast.SourceFile
+	bound              bool
+	names              map[string]bool
+	anchorByNode       map[*ast.Node]*ast.Node
+	varContainerByNode map[*ast.Node]*ast.Node
+	shadowed           map[shadowCacheKey]bool
+	scans              shadowScanCache
 }
 
 // shadowCacheKey identifies one scope-walk state: the scope node being
@@ -142,6 +143,7 @@ func (cache *ShadowCache) walkBound(node *ast.Node, name string) bool {
 		sf:    cache.sourceFile,
 		bound: true,
 		scans: &cache.scans,
+		cache: cache,
 	}
 	var pathBuf [8]shadowCacheKey
 	path := pathBuf[:0]
@@ -235,6 +237,44 @@ func (cache *ShadowCache) enclosingAnchor(node *ast.Node) *ast.Node {
 		}
 	}
 	return cur
+}
+
+// varContainerOf returns enclosingVarContainer(node), path-compressing every
+// intermediate non-container node in varContainerByNode so long `else if`
+// chains and deeply nested blocks resolve their enclosing variable container
+// in O(1) amortized time.
+func (cache *ShadowCache) varContainerOf(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
+	}
+	if cache.varContainerByNode != nil {
+		if cached, ok := cache.varContainerByNode[node]; ok {
+			return cached
+		}
+	}
+	var pathBuf [8]*ast.Node
+	path := append(pathBuf[:0], node)
+	var result *ast.Node
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if container, done := classifyVarContainer(cur); done {
+			result = container
+			break
+		}
+		if cache.varContainerByNode != nil {
+			if cached, ok := cache.varContainerByNode[cur]; ok {
+				result = cached
+				break
+			}
+		}
+		path = append(path, cur)
+	}
+	if cache.varContainerByNode == nil {
+		cache.varContainerByNode = make(map[*ast.Node]*ast.Node, max(8, len(path)))
+	}
+	for _, visited := range path {
+		cache.varContainerByNode[visited] = result
+	}
+	return result
 }
 
 type shadowScanKind uint8
