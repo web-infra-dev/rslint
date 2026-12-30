@@ -618,3 +618,69 @@ func TestFirstIdentifierCachePathCompressionLinear(t *testing.T) {
 		t.Fatal("expected GetFirstIdentifierCache to reuse cached instance per FileCache")
 	}
 }
+
+func TestResolveFirstIdentifierUncachedDeepChainZeroAllocs(t *testing.T) {
+	code := `test("batch", () => Promise.resolve()` + strings.Repeat(`.then(() => expect(1).toBe(1))`, 256) + `);`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/deep-chain.ts",
+		PathKey:  "/deep-chain.ts",
+	}, code, core.ScriptKindTS)
+
+	var outerThenExpr *ast.Node
+	var allCalls []*ast.Node
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindCallExpression {
+			allCalls = append(allCalls, node)
+			if outerThenExpr == nil {
+				expr := node.AsCallExpression().Expression
+				if expr.Kind == ast.KindPropertyAccessExpression && expr.AsPropertyAccessExpression().Name().Text() == "then" {
+					outerThenExpr = expr
+				}
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	sf.AsNode().ForEachChild(visit)
+	if outerThenExpr == nil {
+		t.Fatal("failed to locate outer .then() expression")
+	}
+
+	matcher := CompileAssertMatcher([]string{"expect"})
+
+	if allocs := testing.AllocsPerRun(10, func() {
+		root := ResolveFirstIdentifier(outerThenExpr)
+		if root == nil || root.AsIdentifier().Text != "Promise" {
+			t.Fatalf("ResolveFirstIdentifier = %v, want Promise", root)
+		}
+	}); allocs != 0 {
+		t.Fatalf("uncached deep ResolveFirstIdentifier allocated %.0f times, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(10, func() {
+		root := ResolveFirstIdentifierThroughTransparentExpressions(outerThenExpr)
+		if root == nil || root.AsIdentifier().Text != "Promise" {
+			t.Fatalf("ResolveFirstIdentifierThroughTransparentExpressions = %v, want Promise", root)
+		}
+	}); allocs != 0 {
+		t.Fatalf("uncached deep ResolveFirstIdentifierThroughTransparentExpressions allocated %.0f times, want 0", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(10, func() {
+		if matcher.MayMatchCallee(outerThenExpr) {
+			t.Fatal("expected Promise.resolve()...then() not to match expect")
+		}
+	}); allocs != 0 {
+		t.Fatalf("uncached deep MayMatchCallee allocated %.0f times, want 0", allocs)
+	}
+
+	// Verify cached MayMatchCalleeWithCache matches uncached MayMatchCallee across
+	// every call in the deep chain.
+	cache := GetFirstIdentifierCache(rule.RuleContext{}.WithFileCache(rule.NewFileCache()))
+	for _, call := range allCalls {
+		expr := call.AsCallExpression().Expression
+		if got, want := matcher.MayMatchCalleeWithCache(expr, cache), matcher.MayMatchCallee(expr); got != want {
+			t.Fatalf("MayMatchCalleeWithCache = %t, want %t", got, want)
+		}
+	}
+}

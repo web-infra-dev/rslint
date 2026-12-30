@@ -509,6 +509,18 @@ func resolveChainRootCounted(
 	if node == nil {
 		return nil, 0
 	}
+	if cache == nil && slot == nil {
+		steps := 0
+		for cur := node; cur != nil; {
+			steps++
+			next, root, done := resolveChainRootNext(cur, mode)
+			if done {
+				return root, steps
+			}
+			cur = next
+		}
+		return nil, steps
+	}
 	if node.Kind == ast.KindIdentifier {
 		if node.AsIdentifier().Text == "" {
 			return nil, 1
