@@ -9,6 +9,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
@@ -147,6 +148,28 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 			{
 				Code:    `export { foo as bar } from 'other';`,
 				Options: []interface{}{"foo"},
+			},
+
+			// ---- Branch lock-in: local export specifiers resolve in type/dual spaces ----
+			{
+				Code:    `type Event = { code: string }; export type { Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `interface Event { code: string } export { type Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `type Event = { code: string }; export { Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `interface Event { code: string } export { Event as MyEvent };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `const Event = 1; export { Event };`,
+				Options: []interface{}{"Event"},
 			},
 
 			// ---- Options coverage: bare (unwrapped) string, matching the CLI single-option shape ----
@@ -403,6 +426,37 @@ window.foo();`,
 				Globals: map[string]any{"window": "readonly"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "defaultMessage", Line: 1, Column: 30, EndLine: 1, EndColumn: 33},
+				},
+			},
+
+			// ---- Local export specifiers without a matching local declaration
+			// still report restricted globals (matching ESLint + ts-eslint) ----
+			{
+				Code:    `export type { Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 15, EndLine: 1, EndColumn: 20},
+				},
+			},
+			{
+				Code:    `export { type Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 15, EndLine: 1, EndColumn: 20},
+				},
+			},
+			{
+				Code:    `const Event = 1; export type { Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 32, EndLine: 1, EndColumn: 37},
+				},
+			},
+			{
+				Code:    `const Event = 1; export { type Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 32, EndLine: 1, EndColumn: 37},
 				},
 			},
 		},
@@ -695,6 +749,37 @@ customGlobal8.foo();
 func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 	t.Parallel()
 
+	runRule := func(fileName, source string, opts []any, globals map[string]rule.GlobalAccess) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePath(fileName),
+			PathKey:  tspath.PathKey(fileName),
+		}, source, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+		diags := 0
+		ctx := (rule.RuleContext{
+			SourceFile: sf,
+			Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{globals: globals}),
+		}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			diags++
+		})
+		listeners := NoRestrictedGlobalsRule.Run(ctx, opts)
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return diags
+	}
+
+	windowOpts := []any{map[string]any{
+		"globals":           []any{"innerWidth"},
+		"checkGlobalObject": true,
+	}}
+	windowGlobals := map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly}
+
 	// 1. Named function expression outside a 512-term left-associative sum must
 	// not trigger quadratic parent walks or suppress diagnostics.
 	const sumTerms = 512
@@ -707,57 +792,8 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 		sumBuilder.WriteString("window.innerWidth")
 	}
 	sumBuilder.WriteString(";\n")
-	sumSource := sumBuilder.String()
-
-	sumFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/sum.ts", PathKey: "/sum.ts"}, sumSource, core.ScriptKindTS)
-	binder.BindSourceFile(sumFile)
-
-	cache := newShadowLookupCache(sumFile)
-	var windowNodes []*ast.Node
-	var collect func(*ast.Node) bool
-	collect = func(n *ast.Node) bool {
-		if n.Kind == ast.KindIdentifier && n.AsIdentifier().Text == "window" && n.Parent != nil && n.Parent.Kind == ast.KindPropertyAccessExpression {
-			windowNodes = append(windowNodes, n)
-		}
-		return n.ForEachChild(collect)
-	}
-	collect(sumFile.AsNode())
-	if len(windowNodes) != sumTerms {
-		t.Fatalf("collected %d window receivers, want %d", len(windowNodes), sumTerms)
-	}
-	for _, n := range windowNodes {
-		if cache.isShadowed(n, "window") {
-			t.Fatal("window receiver outside named function expression must not be shadowed")
-		}
-	}
-	if len(cache.shadowByAnchor) != 1 {
-		t.Fatalf("expected 1 cached scope entry across all %d terms, got %d", sumTerms, len(cache.shadowByAnchor))
-	}
-
-	// End-to-end rule run reports all 512 restricted accesses.
-	sumDiags := 0
-	sumCtx := (rule.RuleContext{
-		SourceFile: sumFile,
-		Globals: rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, &countingInlineGlobalsLoader{
-			globals: map[string]rule.GlobalAccess{"window": rule.GlobalAccessReadonly},
-		}),
-	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
-		sumDiags++
-	})
-	sumListeners := NoRestrictedGlobalsRule.Run(sumCtx, []any{map[string]any{
-		"globals":           []any{"innerWidth"},
-		"checkGlobalObject": true,
-	}})
-	var runWalk func(*ast.Node) bool
-	runWalk = func(n *ast.Node) bool {
-		if fn := sumListeners[n.Kind]; fn != nil {
-			fn(n)
-		}
-		return n.ForEachChild(runWalk)
-	}
-	runWalk(sumFile.AsNode())
-	if sumDiags != sumTerms {
-		t.Fatalf("sum fixture diagnostics = %d, want %d", sumDiags, sumTerms)
+	if got := runRule("/sum.ts", sumBuilder.String(), windowOpts, windowGlobals); got != sumTerms {
+		t.Fatalf("sum fixture diagnostics = %d, want %d", got, sumTerms)
 	}
 
 	// 2. Many functions with distinct locally shadowed restricted names stay local (no file-wide scans).
@@ -769,119 +805,56 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 		restrictedNames[i] = name
 		fmt.Fprintf(&fnBuilder, "function f%d(%s: number) { return %s; }\n", i, name, name)
 	}
-	fnFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/fns.ts", PathKey: "/fns.ts"}, fnBuilder.String(), core.ScriptKindTS)
-	binder.BindSourceFile(fnFile)
-	fnDiags := 0
-	fnCtx := (rule.RuleContext{
-		SourceFile: fnFile,
-		Globals:    rule.NewLazyGlobals(rule.LanguageOptions{}, rule.GlobalsInit{}, nil, nil),
-	}).WithFileCache(rule.NewFileCache()).WithReporter(NoRestrictedGlobalsRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
-		fnDiags++
-	})
-	fnListeners := NoRestrictedGlobalsRule.Run(fnCtx, restrictedNames)
-	var walkFns func(*ast.Node) bool
-	walkFns = func(n *ast.Node) bool {
-		if fn := fnListeners[n.Kind]; fn != nil {
-			fn(n)
-		}
-		return n.ForEachChild(walkFns)
-	}
-	walkFns(fnFile.AsNode())
-	if fnDiags != 0 {
-		t.Fatalf("distinct shadowed functions diagnostics = %d, want 0", fnDiags)
+	if got := runRule("/fns.ts", fnBuilder.String(), restrictedNames, nil); got != 0 {
+		t.Fatalf("distinct shadowed functions diagnostics = %d, want 0", got)
 	}
 
 	// 3. Chained callbacks (`Promise.resolve().then(() => window.innerWidth)...`)
 	// including a shadowed `(window) => window.innerWidth` callback and a
-	// block-body callback must stay strictly linear in parent steps and
-	// fallback calls while preserving exact diagnostics.
-	measureCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount, shadowedCount int) {
-		var b strings.Builder
-		b.WriteString("Promise.resolve()")
-		for i := range n {
-			switch i {
-			case n / 2:
-				b.WriteString(".then((window) => window.innerWidth)")
-			case n/2 + 1:
-				b.WriteString(".then(() => { return window.innerWidth; })")
-			default:
-				b.WriteString(".then(() => window.innerWidth)")
-			}
+	// block-body callback preserve exact diagnostics while scaling linearly via
+	// utils.ShadowCache.
+	const chainLen = 256
+	var chainBuilder strings.Builder
+	chainBuilder.WriteString("Promise.resolve()")
+	for i := range chainLen {
+		switch i {
+		case chainLen / 2:
+			chainBuilder.WriteString(".then((window) => window.innerWidth)")
+		case chainLen/2 + 1:
+			chainBuilder.WriteString(".then(() => { return window.innerWidth; })")
+		default:
+			chainBuilder.WriteString(".then(() => window.innerWidth)")
 		}
-		b.WriteString(";\n")
-		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/callbacks.ts", PathKey: "/callbacks.ts"}, b.String(), core.ScriptKindTS)
-		binder.BindSourceFile(cbFile)
-		cbCache := newShadowLookupCache(cbFile)
-		var walkCB func(*ast.Node) bool
-		walkCB = func(node *ast.Node) bool {
-			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
-				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
-				if cbCache.isShadowed(node, "window") {
-					shadowedCount++
-				} else {
-					unshadowedCount++
-				}
-			}
-			return node.ForEachChild(walkCB)
-		}
-		walkCB(cbFile.AsNode())
-		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount, shadowedCount
+	}
+	chainBuilder.WriteString(";\n")
+	if got := runRule("/callbacks.ts", chainBuilder.String(), windowOpts, windowGlobals); got != chainLen-1 {
+		t.Fatalf("chained callbacks diagnostics = %d, want %d", got, chainLen-1)
 	}
 
-	steps128, fallbacks128, unshadowed128, shadowed128 := measureCallbacks(128)
-	steps256, fallbacks256, unshadowed256, shadowed256 := measureCallbacks(256)
-	if shadowed128 != 1 || unshadowed128 != 127 {
-		t.Fatalf("128 callbacks: got shadowed=%d unshadowed=%d, want 1, 127", shadowed128, unshadowed128)
+	// 4. An unrelated helper containing `function` and `for` must not regress
+	// block-body callback diagnostics or outer-scope reuse.
+	var blockBuilder strings.Builder
+	blockBuilder.WriteString("function warmup(xs: number[]) { for (const x of xs) consume(x); }\nPromise.resolve()")
+	for range chainLen {
+		blockBuilder.WriteString(".then(() => { return window.innerWidth; })")
 	}
-	if shadowed256 != 1 || unshadowed256 != 255 {
-		t.Fatalf("256 callbacks: got shadowed=%d unshadowed=%d, want 1, 255", shadowed256, unshadowed256)
-	}
-	// Only 2 fallback IsShadowedInFile calls regardless of chain length:
-	// 1 for the outer SourceFile scope + 1 for the single shadowed callback.
-	if fallbacks128 != 2 || fallbacks256 != 2 {
-		t.Fatalf("expected 2 IsShadowedInFile fallback calls (outer + shadowed), got 128=%d 256=%d", fallbacks128, fallbacks256)
-	}
-	// Strictly linear scaling: doubling N from 128 to 256 must increase anchorSteps by ~2x, never ~4x.
-	if steps256 > steps128*2+32 {
-		t.Fatalf("chained callbacks anchorSteps grew super-linearly: 128=%d 256=%d", steps128, steps256)
+	blockBuilder.WriteString(";\n")
+	if got := runRule("/block-callbacks.ts", blockBuilder.String(), windowOpts, windowGlobals); got != chainLen {
+		t.Fatalf("block callbacks diagnostics = %d, want %d", got, chainLen)
 	}
 
-	// 4. An unrelated helper containing `function` and `for` must not disable
-	// block-body callback outer-scope reuse.
-	const helper = "function warmup(xs: number[]) { for (const x of xs) consume(x); }\n"
-	measureBlockCallbacks := func(n int) (anchorSteps, fallbackCalls, unshadowedCount int) {
-		var b strings.Builder
-		b.WriteString(helper)
-		b.WriteString("Promise.resolve()")
-		for range n {
-			b.WriteString(".then(() => { return window.innerWidth; })")
-		}
-		b.WriteString(";\n")
-		cbFile := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/block-callbacks.ts", PathKey: "/block-callbacks.ts"}, b.String(), core.ScriptKindTS)
-		binder.BindSourceFile(cbFile)
-		cbCache := newShadowLookupCache(cbFile)
-		var walkCB func(*ast.Node) bool
-		walkCB = func(node *ast.Node) bool {
-			if node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "window" &&
-				node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
-				if !cbCache.isShadowed(node, "window") {
-					unshadowedCount++
-				}
-			}
-			return node.ForEachChild(walkCB)
-		}
-		walkCB(cbFile.AsNode())
-		return cbCache.anchorSteps, cbCache.fallbackCalls, unshadowedCount
+	// 5. Local export specifiers without ctx.Refs (and on parse-error files)
+	// still respect local type/interface declarations via scopeanalysis fallback.
+	if got := runRule("/export-type-valid.ts", `type Event = { code: string }; export type { Event };`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export type valid without RefStore: got %d diagnostics, want 0", got)
 	}
-	blkSteps128, blkFallbacks128, blkCount128 := measureBlockCallbacks(128)
-	blkSteps256, blkFallbacks256, blkCount256 := measureBlockCallbacks(256)
-	if blkCount128 != 128 || blkCount256 != 256 {
-		t.Fatalf("block callbacks counts = (%d, %d), want (128, 256)", blkCount128, blkCount256)
+	if got := runRule("/export-type-iface.ts", `interface Event { code: string } export { type Event };`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export { type Event } without RefStore: got %d diagnostics, want 0", got)
 	}
-	if blkFallbacks128 != 1 || blkFallbacks256 != 1 {
-		t.Fatalf("expected 1 IsShadowedInFile fallback with unrelated for/function helper, got 128=%d 256=%d", blkFallbacks128, blkFallbacks256)
+	if got := runRule("/export-type-parse-err.ts", `type Event = { code: string }; export type { Event }; if (`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export type parse-error file: got %d diagnostics, want 0", got)
 	}
-	if blkSteps256 > blkSteps128*2+32 {
-		t.Fatalf("block callbacks anchorSteps grew super-linearly: 128=%d 256=%d", blkSteps128, blkSteps256)
+	if got := runRule("/export-type-undeclared.ts", `export type { Event };`, []any{"Event"}, nil); got != 1 {
+		t.Fatalf("undeclared export type without RefStore: got %d diagnostics, want 1", got)
 	}
 }

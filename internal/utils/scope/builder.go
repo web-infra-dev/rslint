@@ -13,6 +13,50 @@ const (
 	maxRefChunkSize   = 64
 )
 
+// MayIntroduceScope reports whether node can own a nested scope entry in
+// Manager.Acquire's block index (matching every non-global scope pushed by
+// Build, including PropertyDeclaration whose initializer owns a
+// KindClassFieldInitializer scope).
+func MayIntroduceScope(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindFunctionDeclaration,
+		ast.KindFunctionExpression,
+		ast.KindArrowFunction,
+		ast.KindMethodDeclaration,
+		ast.KindConstructor,
+		ast.KindGetAccessor,
+		ast.KindSetAccessor,
+		ast.KindFunctionType,
+		ast.KindConstructorType,
+		ast.KindCallSignature,
+		ast.KindConstructSignature,
+		ast.KindMethodSignature,
+		ast.KindMappedType,
+		ast.KindConditionalType,
+		ast.KindClassDeclaration,
+		ast.KindClassExpression,
+		ast.KindPropertyDeclaration,
+		ast.KindClassStaticBlockDeclaration,
+		ast.KindInterfaceDeclaration,
+		ast.KindTypeAliasDeclaration,
+		ast.KindJSTypeAliasDeclaration,
+		ast.KindEnumDeclaration,
+		ast.KindModuleDeclaration,
+		ast.KindBlock,
+		ast.KindForStatement,
+		ast.KindForInStatement,
+		ast.KindForOfStatement,
+		ast.KindCatchClause,
+		ast.KindSwitchStatement,
+		ast.KindWithStatement:
+		return true
+	}
+	return false
+}
+
 // builder walks the AST twice per scope: a hoisting pass that records the
 // declarations belonging to the scope, then a visiting pass that descends into
 // the children which open nested scopes.

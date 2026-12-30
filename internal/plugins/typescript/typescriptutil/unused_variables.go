@@ -587,45 +587,6 @@ func markVariableByNameFromScope(start *scope.Scope, name string, collected *Col
 	}
 }
 
-// mayIntroduceScope reports whether node can own a nested scope entry in
-// manager.Acquire's block index (matching every scope pushed by scope.Build).
-func mayIntroduceScope(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindFunctionDeclaration,
-		ast.KindFunctionExpression,
-		ast.KindArrowFunction,
-		ast.KindMethodDeclaration,
-		ast.KindConstructor,
-		ast.KindGetAccessor,
-		ast.KindSetAccessor,
-		ast.KindFunctionType,
-		ast.KindConstructorType,
-		ast.KindCallSignature,
-		ast.KindConstructSignature,
-		ast.KindMethodSignature,
-		ast.KindMappedType,
-		ast.KindConditionalType,
-		ast.KindClassDeclaration,
-		ast.KindClassExpression,
-		ast.KindPropertyDeclaration,
-		ast.KindClassStaticBlockDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindJSTypeAliasDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration,
-		ast.KindBlock,
-		ast.KindForStatement,
-		ast.KindForInStatement,
-		ast.KindForOfStatement,
-		ast.KindCatchClause,
-		ast.KindSwitchStatement,
-		ast.KindWithStatement:
-		return true
-	}
-	return false
-}
-
 // markIdentifiersInPattern mirrors UnusedVarsVisitor's PatternVisitor traversal
 // over function type signature and setter parameters: every identifier in the
 // parameter subtree marks the nearest lexical binding with that name as used.
@@ -673,7 +634,7 @@ func markIdentifiersInPattern(
 			return false
 		}
 		prevScope := currentScope
-		if currentScope != nil && mayIntroduceScope(node) {
+		if currentScope != nil && scope.MayIntroduceScope(node) {
 			currentScope = nil
 		}
 		node.ForEachChild(visit)

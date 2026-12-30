@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 )
@@ -47,6 +48,12 @@ function h() { Promise; { var Promise; } }`,
 	// scope created inside its decorators.
 	`const k = class Promise { m() { return Promise; } };`,
 	`class Promise { m(@dec(() => Promise) x: number) { } }`,
+	`class C { m(@dec(Promise) x = Promise, @dec(() => Promise) y = (() => Promise)(), Promise: any) {} }`,
+	`const k = (@dec(() => Promise) class Promise { m() { return Promise; } });`,
+	`const k = (@dec(() => (() => Promise)()) class Promise { m() { return Promise; } });`,
+	`const k = (@dec(foo(Promise, () => Promise)) class Promise { m() { return Promise; } });`,
+	`const f = () => { for (;;) function Promise() {} return Promise; };`,
+	`const f = function Promise() { return () => Promise; };`,
 
 	// Namespace bodies, case blocks, catch clauses, enums, static blocks and
 	// the three `for` heads are all scopes IsShadowed inspects.
@@ -120,33 +127,44 @@ var shadowCacheNames = []string{"Promise", "undefined", "N", "C", "f", "a", "Pro
 // a rule would ask about — is what covers the scope and entry keying, since two
 // nodes that share a cache entry must genuinely share an answer.
 func TestShadowCacheMatchesIsShadowed(t *testing.T) {
-	for _, code := range shadowCacheCorpus {
-		t.Run(code, func(t *testing.T) {
-			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/test.ts",
-				PathKey:  "/test.ts",
-			}, code, core.ScriptKindTS)
+	for _, bound := range []bool{false, true} {
+		mode := "unbound"
+		if bound {
+			mode = "bound"
+		}
+		t.Run(mode, func(t *testing.T) {
+			for _, code := range shadowCacheCorpus {
+				t.Run(code, func(t *testing.T) {
+					sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+						FileName: "/test.ts",
+						PathKey:  "/test.ts",
+					}, code, core.ScriptKindTS)
+					if bound {
+						binder.BindSourceFile(sourceFile)
+					}
 
-			identifiers := collectIdentifierNodes(sourceFile.AsNode())
-			if len(identifiers) == 0 {
-				t.Fatal("corpus entry has no identifiers")
-			}
+					identifiers := collectIdentifierNodes(sourceFile.AsNode())
+					if len(identifiers) == 0 {
+						t.Fatal("corpus entry has no identifiers")
+					}
 
-			for _, name := range shadowCacheNames {
-				// One cache per name is not how a rule uses it, so share a
-				// single cache across every name as well.
-				cache := NewShadowCache(sourceFile)
-				for _, node := range identifiers {
-					want := IsShadowed(node, name)
-					// Ask twice: the first call fills the entry, the second has
-					// to read it back unchanged.
-					for attempt := range 2 {
-						if got := cache.IsShadowed(node, name); got != want {
-							t.Fatalf("cache.IsShadowed(%q at %d, attempt %d) = %v, IsShadowed = %v",
-								node.Text(), node.Pos(), attempt, got, want)
+					for _, name := range shadowCacheNames {
+						// One cache per name is not how a rule uses it, so share a
+						// single cache across every name as well.
+						cache := NewShadowCache(sourceFile)
+						for _, node := range identifiers {
+							want := IsShadowed(node, name)
+							// Ask twice: the first call fills the entry, the second has
+							// to read it back unchanged.
+							for attempt := range 2 {
+								if got := cache.IsShadowed(node, name); got != want {
+									t.Fatalf("cache.IsShadowed(%q at %d, attempt %d) = %v, IsShadowed = %v",
+										node.Text(), node.Pos(), attempt, got, want)
+								}
+							}
 						}
 					}
-				}
+				})
 			}
 		})
 	}
@@ -420,4 +438,464 @@ func collectIdentifierNodes(root *ast.Node) []*ast.Node {
 	}
 	root.ForEachChild(visit)
 	return identifiers
+}
+
+func TestShadowCachePathCompressionAndCallbackDelegation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("left-associative sum compresses anchor path to one outer scope entry", func(t *testing.T) {
+		t.Parallel()
+		const terms = 512
+		var b strings.Builder
+		b.WriteString("const w = function window() {};\nconst total = ")
+		for i := range terms {
+			if i > 0 {
+				b.WriteString(" + ")
+			}
+			b.WriteString("window.innerWidth")
+		}
+		b.WriteString(";\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/sum.ts",
+			PathKey:  "/sum.ts",
+		}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		cache := NewShadowCache(sf)
+		count := 0
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				count++
+				if cache.IsShadowed(id, "window") {
+					t.Fatal("window receiver outside named function expression must not be shadowed")
+				}
+			}
+		}
+		if count != terms {
+			t.Fatalf("visited %d window nodes, want %d", count, terms)
+		}
+		if len(cache.shadowed) != 1 {
+			t.Fatalf("shadowed entries = %d, want 1", len(cache.shadowed))
+		}
+	})
+
+	t.Run("chained callbacks delegate to outer scope cache and scale linearly", func(t *testing.T) {
+		t.Parallel()
+		measure := func(n int) (anchorEntries, unshadowed, shadowed int) {
+			var b strings.Builder
+			b.WriteString("Promise.resolve()")
+			for i := range n {
+				switch i {
+				case n / 2:
+					b.WriteString(".then((window) => window.innerWidth)")
+				case n/2 + 1:
+					b.WriteString(".then(() => { return window.innerWidth; })")
+				default:
+					b.WriteString(".then(() => window.innerWidth)")
+				}
+			}
+			b.WriteString(";\n")
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/callbacks.ts",
+				PathKey:  "/callbacks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			cache := NewShadowCache(sf)
+			var refs []*ast.Node
+			for _, id := range collectIdentifierNodes(sf.AsNode()) {
+				if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+					refs = append(refs, id)
+					if cache.IsShadowed(id, "window") {
+						shadowed++
+					} else {
+						unshadowed++
+					}
+				}
+			}
+			if len(refs) != n {
+				t.Fatalf("collected %d window refs, want %d", len(refs), n)
+			}
+			// Verify outer SourceFile delegation: flipping the SourceFile cache
+			// sentinel on a fresh cache after the first callback must propagate
+			// to every subsequent unshadowed callback.
+			sentinelCache := NewShadowCache(sf)
+			if sentinelCache.IsShadowed(refs[0], "window") {
+				t.Fatal("first callback must not be shadowed")
+			}
+			outerKey := shadowCacheKey{scope: sf.AsNode(), name: "window"}
+			if got, ok := sentinelCache.shadowed[outerKey]; !ok || got {
+				t.Fatalf("expected negative outer SourceFile cache entry, got (%v, %v)", got, ok)
+			}
+			sentinelCache.shadowed[outerKey] = true
+			if !sentinelCache.IsShadowed(refs[len(refs)-1], "window") {
+				t.Fatal("subsequent unshadowed callback did not delegate to outer SourceFile cache")
+			}
+			return len(cache.anchorByNode), unshadowed, shadowed
+		}
+
+		anchors128, unshadowed128, shadowed128 := measure(128)
+		anchors256, unshadowed256, shadowed256 := measure(256)
+		if shadowed128 != 1 || unshadowed128 != 127 {
+			t.Fatalf("128 callbacks: shadowed=%d unshadowed=%d, want 1, 127", shadowed128, unshadowed128)
+		}
+		if shadowed256 != 1 || unshadowed256 != 255 {
+			t.Fatalf("256 callbacks: shadowed=%d unshadowed=%d, want 1, 255", shadowed256, unshadowed256)
+		}
+		if anchors256 > anchors128*2+32 {
+			t.Fatalf("anchorByNode grew super-linearly: 128=%d 256=%d", anchors128, anchors256)
+		}
+	})
+
+	t.Run("block-body callbacks reuse outer scope despite unrelated for/function helper", func(t *testing.T) {
+		t.Parallel()
+		var b strings.Builder
+		b.WriteString("function warmup(xs: number[]) { for (const x of xs) consume(x); }\nPromise.resolve()")
+		for range 16 {
+			b.WriteString(".then(() => { return window.innerWidth; })")
+		}
+		b.WriteString(";\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/block-callbacks.ts",
+			PathKey:  "/block-callbacks.ts",
+		}, b.String(), core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		var refs []*ast.Node
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				refs = append(refs, id)
+			}
+		}
+		cache := NewShadowCache(sf)
+		if cache.IsShadowed(refs[0], "window") {
+			t.Fatal("first block callback must not be shadowed")
+		}
+		outerKey := shadowCacheKey{scope: sf.AsNode(), name: "window"}
+		if got, ok := cache.shadowed[outerKey]; !ok || got {
+			t.Fatalf("expected negative outer SourceFile cache entry, got (%v, %v)", got, ok)
+		}
+		cache.shadowed[outerKey] = true
+		if !cache.IsShadowed(refs[len(refs)-1], "window") {
+			t.Fatal("subsequent block-body callback did not delegate to outer SourceFile cache")
+		}
+	})
+
+	t.Run("block-body callback with for-loop hoisted function still reports shadowed", func(t *testing.T) {
+		t.Parallel()
+		code := `Promise.resolve().then(() => { for (;;) function window() {} return window.innerWidth; });`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/for-hoist.ts",
+			PathKey:  "/for-hoist.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(sf)
+
+		cache := NewShadowCache(sf)
+		checked := false
+		for _, id := range collectIdentifierNodes(sf.AsNode()) {
+			if id.Text() == "window" && id.Parent != nil && id.Parent.Kind == ast.KindPropertyAccessExpression {
+				checked = true
+				if !cache.IsShadowed(id, "window") {
+					t.Fatal("for-loop hoisted function declaration must shadow window")
+				}
+			}
+		}
+		if !checked {
+			t.Fatal("missing window reference")
+		}
+	})
+
+	t.Run("nested blocks inside chained .then callbacks scale linearly without quadratic parent walks", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int) (anchorEntries, shadowedEntries int) {
+			var b strings.Builder
+			b.WriteString("function run(p: Promise<number | undefined>, enabled: boolean) {\n  return p")
+			for i := range n {
+				if i == n/2 {
+					b.WriteString("\n    .then(undefined => { if (enabled) { return undefined === undefined ? 0 : undefined; } return undefined; })")
+				} else {
+					b.WriteString("\n    .then(x => { if (enabled) { return x === undefined ? 0 : x; } return x; })")
+				}
+			}
+			b.WriteString(";\n}\n")
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/chained-nested-blocks.ts",
+				PathKey:  "/chained-nested-blocks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			var refs []*ast.Node
+			var arrows []*ast.Node
+			for _, id := range collectIdentifierNodes(sf.AsNode()) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindArrowFunction {
+							arrows = append(arrows, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(arrows) != n {
+				t.Fatalf("collected %d refs / %d arrows, want %d", len(refs), len(arrows), n)
+			}
+
+			// Exact parity with IsShadowed across both forward and reverse traversal orders.
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for i, ref := range refs {
+				got := cache.IsShadowed(ref, "undefined")
+				want := IsShadowed(ref, "undefined")
+				if got != want {
+					t.Fatalf("callback %d: cache.IsShadowed = %v, want %v", i, got, want)
+				}
+				if got {
+					shadowedCount++
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed callbacks = %d, want 1", shadowedCount)
+			}
+
+			revCache := NewShadowCache(sf)
+			for i := len(refs) - 1; i >= 0; i-- {
+				if got, want := revCache.IsShadowed(refs[i], "undefined"), IsShadowed(refs[i], "undefined"); got != want {
+					t.Fatalf("reverse callback %d: cache.IsShadowed = %v, want %v", i, got, want)
+				}
+			}
+
+			// Deterministic O(1)-amortized proof: after querying only the first
+			// callback, every chained `.then(...)` CallExpression is already
+			// path-compressed to the enclosing run() body block, AND flipping
+			// the memoized outer block entry propagates to every remaining
+			// unshadowed callback (proving none re-walked outer scopes).
+			runBody := sf.Statements.Nodes[0].Body()
+			probeCache := NewShadowCache(sf)
+			if probeCache.IsShadowed(refs[0], "undefined") {
+				t.Fatal("first callback must not be shadowed")
+			}
+			for i, arrow := range arrows {
+				anchor, ok := probeCache.anchorByNode[arrow.Parent]
+				if !ok || anchor.Parent != runBody {
+					t.Fatalf("callback %d call expression not path-compressed to run() body after first query: ok=%v", i, ok)
+				}
+			}
+			outerKey := shadowCacheKey{scope: runBody, name: "undefined", crossedScope: true}
+			if got, ok := probeCache.shadowed[outerKey]; !ok || got {
+				t.Fatalf("expected negative memoized run() body entry, got (%v, %v)", got, ok)
+			}
+			probeCache.shadowed[outerKey] = true
+			for i := 1; i < len(refs); i++ {
+				if i == n/2 {
+					continue
+				}
+				if !probeCache.IsShadowed(refs[i], "undefined") {
+					t.Fatalf("callback %d did not reuse memoized run() body entry", i)
+				}
+			}
+
+			return len(cache.anchorByNode), len(cache.shadowed)
+		}
+
+		anchors128, shadowed128 := measure(128)
+		anchors256, shadowed256 := measure(256)
+		if anchors256 > anchors128*2+32 {
+			t.Fatalf("anchorByNode grew super-linearly: 128=%d 256=%d", anchors128, anchors256)
+		}
+		if shadowed256 > shadowed128*2+32 {
+			t.Fatalf("shadowed cache grew super-linearly: 128=%d 256=%d", shadowed128, shadowed256)
+		}
+	})
+
+	countVarContainerSteps := func(block *ast.Node, cached map[*ast.Node]*ast.Node) int {
+		if _, ok := cached[block]; ok {
+			return 0
+		}
+		steps := 0
+		for cur := block.Parent; cur != nil; cur = cur.Parent {
+			steps++
+			if _, done := classifyVarContainer(cur); done {
+				return steps
+			}
+			if _, ok := cached[cur]; ok {
+				return steps
+			}
+		}
+		return steps
+	}
+
+	t.Run("long else-if chains path-compress enclosingVarContainer linearly", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int, reverse bool) (visits, varCacheEntries int) {
+			var b strings.Builder
+			b.WriteString("function unrelated(undefined: any) {}\n")
+			b.WriteString("function f(x: number | undefined, tag: number) {\n")
+			for i := range n {
+				switch i {
+				case 0:
+					fmt.Fprintf(&b, "  if (tag === %d) { return x === undefined ? %d : x; }\n", i, i)
+				case n / 2:
+					fmt.Fprintf(&b, "  else if (tag === %d) { const undefined = 1; return x === undefined ? %d : x; }\n", i, i)
+				default:
+					fmt.Fprintf(&b, "  else if (tag === %d) { return x === undefined ? %d : x; }\n", i, i)
+				}
+			}
+			b.WriteString("  return x;\n}\n")
+
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/else-if-chain.ts",
+				PathKey:  "/else-if-chain.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			fnDecl := sf.Statements.Nodes[1]
+			var refs []*ast.Node
+			var blocks []*ast.Node
+			for _, id := range collectIdentifierNodes(fnDecl) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindBlock {
+							blocks = append(blocks, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(blocks) != n {
+				t.Fatalf("collected %d refs / %d blocks, want %d", len(refs), len(blocks), n)
+			}
+
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for step := range n {
+				idx := step
+				if reverse {
+					idx = n - 1 - step
+				}
+				block := blocks[idx]
+				if block.Locals().Get("undefined") == nil {
+					visits += countVarContainerSteps(block, cache.varContainerByNode)
+				}
+				got := cache.IsShadowed(refs[idx], "undefined")
+				want := IsShadowed(refs[idx], "undefined")
+				if got != want {
+					t.Fatalf("branch %d (reverse=%v): cache.IsShadowed = %v, want %v", idx, reverse, got, want)
+				}
+				if got {
+					shadowedCount++
+				} else {
+					if container, ok := cache.varContainerByNode[block]; !ok || container != fnDecl {
+						t.Fatalf("branch %d block not cached to enclosing function: ok=%v", idx, ok)
+					}
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed branches = %d, want 1", shadowedCount)
+			}
+			return visits, len(cache.varContainerByNode)
+		}
+
+		for _, reverse := range []bool{false, true} {
+			visits128, entries128 := measure(128, reverse)
+			visits256, entries256 := measure(256, reverse)
+			if visits256 > visits128*3 {
+				t.Fatalf("else-if chain (reverse=%v) varContainer visits grew super-linearly: 128=%d 256=%d", reverse, visits128, visits256)
+			}
+			if entries256 > entries128*2+32 {
+				t.Fatalf("else-if chain (reverse=%v) varContainerByNode grew super-linearly: 128=%d 256=%d", reverse, entries128, entries256)
+			}
+		}
+	})
+
+	t.Run("deeply nested if blocks path-compress enclosingVarContainer linearly", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int, reverse bool) (visits, varCacheEntries int) {
+			var b strings.Builder
+			b.WriteString("function unrelated(undefined: any) {}\n")
+			b.WriteString("function f(x: number | undefined, cond: boolean) {\n")
+			for i := range n {
+				b.WriteString("if (cond) { ")
+				if i == n-1 {
+					b.WriteString("const undefined = 1; ")
+				}
+				fmt.Fprintf(&b, "if (x === undefined) { return %d; } ", i)
+			}
+			for range n {
+				b.WriteString("}")
+			}
+			b.WriteString("\nreturn x;\n}\n")
+
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/nested-if-blocks.ts",
+				PathKey:  "/nested-if-blocks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			fnDecl := sf.Statements.Nodes[1]
+			var refs []*ast.Node
+			var blocks []*ast.Node
+			for _, id := range collectIdentifierNodes(fnDecl) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindBlock {
+							blocks = append(blocks, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(blocks) != n {
+				t.Fatalf("collected %d refs / %d blocks, want %d", len(refs), len(blocks), n)
+			}
+
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for step := range n {
+				idx := step
+				if reverse {
+					idx = n - 1 - step
+				}
+				block := blocks[idx]
+				if block.Locals().Get("undefined") == nil {
+					visits += countVarContainerSteps(block, cache.varContainerByNode)
+				}
+				got := cache.IsShadowed(refs[idx], "undefined")
+				want := IsShadowed(refs[idx], "undefined")
+				if got != want {
+					t.Fatalf("nested if %d (reverse=%v): cache.IsShadowed = %v, want %v", idx, reverse, got, want)
+				}
+				if got {
+					shadowedCount++
+				} else {
+					if container, ok := cache.varContainerByNode[block]; !ok || container != fnDecl {
+						t.Fatalf("nested if %d block not cached to enclosing function: ok=%v", idx, ok)
+					}
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed nested blocks = %d, want 1", shadowedCount)
+			}
+			return visits, len(cache.varContainerByNode)
+		}
+
+		for _, reverse := range []bool{false, true} {
+			visits128, entries128 := measure(128, reverse)
+			visits256, entries256 := measure(256, reverse)
+			if visits256 > visits128*3 {
+				t.Fatalf("nested if blocks (reverse=%v) varContainer visits grew super-linearly: 128=%d 256=%d", reverse, visits128, visits256)
+			}
+			if entries256 > entries128*2+32 {
+				t.Fatalf("nested if blocks (reverse=%v) varContainerByNode grew super-linearly: 128=%d 256=%d", reverse, entries128, entries256)
+			}
+		}
+	})
 }

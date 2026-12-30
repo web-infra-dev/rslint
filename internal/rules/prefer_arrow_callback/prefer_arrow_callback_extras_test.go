@@ -65,6 +65,12 @@ func TestPreferArrowCallbackExtras(t *testing.T) {
 
 			// Locks in upstream FunctionExpression:exit arm 4: implicit `arguments` remains unsafe even if a nested block shadows it.
 			{Code: "foo(function() { arguments; { const arguments = 1; } });"},
+			{Code: "foo(function() { { const arguments = 1; } return arguments; });"},
+			{Code: "foo(function() { if (cond) { const arguments = 1; use(arguments); } return arguments; });"},
+			{Code: "foo(function() { try {} catch (arguments) { use(arguments); } return arguments; });"},
+			{Code: "foo(function() { for (let arguments of xs) { use(arguments); } return arguments; });"},
+			{Code: "foo(function(a = arguments[0]) { const arguments = 1; });"},
+			{Code: "foo(function() { class C { @dec(arguments) m() {} } });"},
 
 			// ---- Real-user: dynamic `this` callbacks stay valid by default ----
 			{Code: "button.addEventListener('click', function(event) { this.disabled = event.defaultPrevented; });"},
@@ -101,6 +107,14 @@ func TestPreferArrowCallbackExtras(t *testing.T) {
 
 			// ---- Dimension 4: catch binding named `arguments` is local, not the callback's implicit arguments object ----
 			invalidCase("foo(function() { try { throw 1; } catch (arguments) { return arguments; } });", "foo(() => { try { throw 1; } catch (arguments) { return arguments; } });", nil, 1),
+			invalidCase("foo(function() { try {} catch (arguments) { return arguments; } });", "foo(() => { try {} catch (arguments) { return arguments; } });", nil, 1),
+
+			// ---- Dimension 4: block/loop/function-scoped `arguments` bindings shadow the callback's implicit arguments ----
+			invalidCase("foo(function() { for (let arguments of xs) { use(arguments); } });", "foo(() => { for (let arguments of xs) { use(arguments); } });", nil, 1),
+			invalidCase("foo(function() { { const arguments = 1; return arguments; } });", "foo(() => { { const arguments = 1; return arguments; } });", nil, 1),
+			invalidCase("foo(function() { { var arguments = 1; } return arguments; });", "foo(() => { { var arguments = 1; } return arguments; });", nil, 1),
+			invalidCase("foo(function() { const arguments = 1; return arguments; });", "foo(() => { const arguments = 1; return arguments; });", nil, 1),
+			invalidCase("foo(function() { class arguments {} return arguments; });", "foo(() => { class arguments {} return arguments; });", nil, 1),
 
 			// ---- Dimension 4: nested method `this` must not block the outer callback report ----
 			invalidCase("foo(function() { return { m() { return this.x; } }; });", "foo(() => { return { m() { return this.x; } }; });", nil, 1),
@@ -434,5 +448,71 @@ func TestPreferArrowCallbackGatingAndNilGuards(t *testing.T) {
 	memberWithEmptyParen := factory.NewPropertyAccessExpression(emptyParen, nil, factory.NewIdentifier("bind"), ast.NodeFlagsNone)
 	if bindMemberDirectlyWrapsNode(memberWithEmptyParen, fnExpr) {
 		t.Fatal("bindMemberDirectlyWrapsNode(emptyParen) = true, want false")
+	}
+}
+
+func TestPreferArrowCallbackArgumentsScopingUntyped(t *testing.T) {
+	t.Parallel()
+
+	runUntyped := func(code string) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/untyped.ts",
+			PathKey:  "/untyped.ts",
+		}, code, core.ScriptKindTS)
+		comments := ruleruntime.NewCommentStore(sf)
+		count := 0
+		ctx := (rule.RuleContext{
+			SourceFile:     sf,
+			Comments:       comments,
+			DisableManager: ruleruntime.NewDisableManager(sf, comments),
+		}).WithFileCache(rule.NewFileCache()).WithReporter(PreferArrowCallbackRule.Name, rule.SeverityError, func(rule.RuleDiagnostic) {
+			count++
+		})
+		listeners := PreferArrowCallbackRule.Run(ctx, nil)
+		if len(listeners) == 0 {
+			return 0
+		}
+		var walk func(*ast.Node) bool
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			return n.ForEachChild(walk)
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	tests := []struct {
+		code string
+		want int
+	}{
+		// Outer `arguments` still reads the callback's own implicit `arguments`.
+		{`foo(function() { { const arguments = 1; } return arguments; });`, 0},
+		{`foo(function() { arguments; { const arguments = 1; } });`, 0},
+		{`foo(function() { if (cond) { const arguments = 1; use(arguments); } return arguments; });`, 0},
+		{`foo(function() { try {} catch (arguments) { use(arguments); } return arguments; });`, 0},
+		{`foo(function() { for (let arguments of xs) { use(arguments); } return arguments; });`, 0},
+		{`foo(function(a = arguments[0]) { const arguments = 1; });`, 0},
+		{`foo(function() { return (() => arguments)(); });`, 0},
+		{`foo(function() { type arguments = number; return arguments; });`, 0},
+		{`foo(function() { class C { [arguments[0]]() {} } });`, 0},
+		{`foo(function() { class C { @dec(arguments) m() {} } });`, 0},
+		// Shadowed or inner-function `arguments` does not read the callback's own implicit `arguments`.
+		{`foo(function() { try {} catch (arguments) { return arguments; } });`, 1},
+		{`foo(function() { for (let arguments of xs) { use(arguments); } });`, 1},
+		{`foo(function() { { const arguments = 1; return arguments; } });`, 1},
+		{`foo(function() { { var arguments = 1; } return arguments; });`, 1},
+		{`foo(function(arguments) { return arguments; });`, 1},
+		{`foo(function() { function arguments() {} return arguments; });`, 1},
+		{`foo(function() { class arguments {} return arguments; });`, 1},
+		{`foo(function() { function inner() { return arguments; } return inner; });`, 1},
+		{`foo(function() { const o = { arguments: 1 }; return o.arguments; });`, 1},
+	}
+
+	for _, tc := range tests {
+		if got := runUntyped(tc.code); got != tc.want {
+			t.Errorf("untyped %s: got %d diagnostics, want %d", tc.code, got, tc.want)
+		}
 	}
 }

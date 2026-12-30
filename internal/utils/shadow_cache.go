@@ -4,29 +4,39 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 )
 
-// ShadowCache reuses name and declaration scans within one source file.
-// Prefer RuleContext.Refs.Resolve paired with utils.IsValueSymbolDeclaredInFile
-// (or Refs.ResolveInFile) for new or updated rules; ShadowCache is an older
-// syntactic fallback for callers without binder-backed reference resolution.
+// ShadowCache reuses name, anchor-path, and declaration scans within one
+// source file. Prefer RuleContext.Refs.Resolve paired with
+// utils.IsValueSymbolDeclaredInFile (or Refs.ResolveInFile) for new or updated
+// rules; ShadowCache is an older syntactic fallback for callers without
+// binder-backed reference resolution.
 type ShadowCache struct {
-	sourceFile *ast.SourceFile
-	names      map[string]bool
-	shadowed   map[shadowCacheKey]bool
-	scans      shadowScanCache
+	sourceFile         *ast.SourceFile
+	bound              bool
+	names              map[string]bool
+	anchorByNode       map[*ast.Node]*ast.Node
+	varContainerByNode map[*ast.Node]*ast.Node
+	shadowed           map[shadowCacheKey]bool
+	scans              shadowScanCache
 }
 
-// shadowCacheKey identifies one scope walk: the nearest enclosing node the walk
-// inspects, the name it looks for, and — only for the few scopes whose answer
-// depends on which child the walk entered through — that child.
+// shadowCacheKey identifies one scope-walk state: the scope node being
+// checked, the name it looks for, whether an inner function/class scope has
+// already been crossed (relevant for decorator escape semantics), and — only
+// for the few scopes whose answer depends on which child the walk entered
+// through — that child.
 type shadowCacheKey struct {
-	scope *ast.Node
-	entry *ast.Node
-	name  string
+	scope        *ast.Node
+	entry        *ast.Node
+	name         string
+	crossedScope bool
 }
 
 // NewShadowCache returns a cache for one source file.
 func NewShadowCache(sourceFile *ast.SourceFile) *ShadowCache {
-	return &ShadowCache{sourceFile: sourceFile}
+	return &ShadowCache{
+		sourceFile: sourceFile,
+		bound:      sourceFile != nil && sourceFile.IsBound() && len(sourceFile.Diagnostics()) == 0,
+	}
 }
 
 // IsShadowed answers utils.IsShadowed(node, name), reusing work across calls on
@@ -35,15 +45,20 @@ func (cache *ShadowCache) IsShadowed(node *ast.Node, name string) bool {
 	if node == nil {
 		return false
 	}
-	// Every binding has a declaration name, so the index is a superset of what
-	// the walk can find: a miss rules the walk out, and a hit only costs the
-	// walk. A file that never declares the name at all — the common case for
-	// `Promise`, `undefined`, `test` — therefore pays one indexing pass and
-	// nothing more.
-	if !cache.declaresName(name) {
+	// On unbound or parse-error files (and whenever DeclaresName has already
+	// indexed the file), a miss in the declaration index rules the walk out in
+	// O(1). Bound error-free files already resolve each enclosing container in
+	// O(1) via Locals/Exports without paying for a file-wide AST walk upfront.
+	if !cache.bound {
+		if !cache.declaresName(name) {
+			return false
+		}
+		return cache.walkUnbound(node, name)
+	}
+	if cache.names != nil && !cache.names[name] {
 		return false
 	}
-	return cache.walk(node, name)
+	return cache.walkBound(node, name)
 }
 
 // DeclaresName reports whether the file binds name anywhere, from a single
@@ -91,14 +106,14 @@ func bindsDeclaredName(name *ast.Node) bool {
 	return true
 }
 
-// walk answers IsShadowed once per (scope, name). A name the index cannot rule
-// out — a parameter or local called `Promise` anywhere in the file — otherwise
-// puts a full walk, including a scan of every top-level statement, on every
-// node asking about it.
-func (cache *ShadowCache) walk(node *ast.Node, name string) bool {
-	scope, entry := shadowScope(node)
+// walkUnbound answers IsShadowed once per (scope, name) on unbound or
+// parse-error files, path-compressing non-scope ancestor chains and reusing
+// per-container declaration scans.
+func (cache *ShadowCache) walkUnbound(node *ast.Node, name string) bool {
+	entry := cache.enclosingAnchor(node)
+	scope := entry.Parent
 	if scope == nil {
-		return isShadowed(node, name, &cache.scans)
+		return isShadowedInFile(cache.sourceFile, node, name, &cache.scans)
 	}
 	key := shadowCacheKey{scope: scope, name: name}
 	if shadowScopeReadsEntry(scope) {
@@ -107,14 +122,158 @@ func (cache *ShadowCache) walk(node *ast.Node, name string) bool {
 	if result, cached := cache.shadowed[key]; cached {
 		return result
 	}
-	// Every node between node and scope is a plain expression: the walk neither
-	// inspects it nor counts it as a crossed scope, so resuming from entry sees
-	// exactly what a walk from node would.
-	result := isShadowed(entry, name, &cache.scans)
+	// Every node between node and scope is a plain expression: the walk
+	// neither inspects it nor counts it as a crossed scope, so resuming
+	// from entry sees exactly what a walk from node would.
+	result := isShadowedInFile(cache.sourceFile, entry, name, &cache.scans)
 	if cache.shadowed == nil {
-		cache.shadowed = map[shadowCacheKey]bool{}
+		cache.shadowed = make(map[shadowCacheKey]bool, 4)
 	}
 	cache.shadowed[key] = result
+	return result
+}
+
+// walkBound performs path-memoized upward scope resolution on clean bound
+// files. Non-scope ancestor chains are path-compressed via enclosingAnchor and
+// every cacheable scope visited along the walk is back-filled into shadowed,
+// keeping deep expression chains, nested blocks inside chained callbacks, and
+// deeply nested scopes strictly O(N).
+func (cache *ShadowCache) walkBound(node *ast.Node, name string) bool {
+	st := shadowWalkState{
+		sf:    cache.sourceFile,
+		bound: true,
+		scans: &cache.scans,
+		cache: cache,
+	}
+	var pathBuf [8]shadowCacheKey
+	path := pathBuf[:0]
+
+	prevChild := cache.enclosingAnchor(node)
+	inParameterDecorator := false
+	crossedScope := false
+	result := false
+
+	for current := prevChild.Parent; current != nil; current = prevChild.Parent {
+		if current.Kind == ast.KindParameter {
+			inParameterDecorator = prevChild.Kind == ast.KindDecorator
+		}
+		var key shadowCacheKey
+		cacheable := false
+		if !shadowScopeReadsEntry(current) {
+			// SourceFile is the root with no enclosing scope, so crossedScope
+			// cannot affect its result and top-level/nested lookups share one entry.
+			key = shadowCacheKey{
+				scope:        current,
+				name:         name,
+				crossedScope: crossedScope && current.Kind != ast.KindSourceFile,
+			}
+			cacheable = true
+		} else if !inParameterDecorator {
+			key = shadowCacheKey{
+				scope:        current,
+				entry:        prevChild,
+				name:         name,
+				crossedScope: crossedScope,
+			}
+			cacheable = true
+		}
+		if cacheable && cache.shadowed != nil {
+			if cached, ok := cache.shadowed[key]; ok {
+				result = cached
+				break
+			}
+		}
+		shadowed, stop := st.checkScope(current, prevChild, name, inParameterDecorator, crossedScope)
+		if cacheable {
+			path = append(path, key)
+		}
+		if stop {
+			result = shadowed
+			break
+		}
+		if current.Kind != ast.KindParameter {
+			inParameterDecorator = false
+		}
+		if ast.IsFunctionLikeDeclaration(current) || ast.IsClassLike(current) {
+			crossedScope = true
+		}
+		prevChild = cache.enclosingAnchor(current)
+	}
+
+	if len(path) > 0 {
+		if cache.shadowed == nil {
+			cache.shadowed = make(map[shadowCacheKey]bool, max(4, len(path)))
+		}
+		for _, k := range path {
+			cache.shadowed[k] = result
+		}
+	}
+	return result
+}
+
+// enclosingAnchor climbs non-scope ancestors of node to the direct child of
+// the nearest enclosing scope node, path-compressing visited nodes in
+// anchorByNode so deep expression and call chains stay O(N).
+func (cache *ShadowCache) enclosingAnchor(node *ast.Node) *ast.Node {
+	var pathBuf [8]*ast.Node
+	path := pathBuf[:0]
+	cur := node
+	for cur.Parent != nil && !isShadowScope(cur.Parent) {
+		if cache.anchorByNode != nil {
+			if cached, ok := cache.anchorByNode[cur]; ok {
+				cur = cached
+				break
+			}
+		}
+		path = append(path, cur)
+		cur = cur.Parent
+	}
+	if len(path) > 0 {
+		if cache.anchorByNode == nil {
+			cache.anchorByNode = make(map[*ast.Node]*ast.Node, max(8, len(path)))
+		}
+		for _, visited := range path {
+			cache.anchorByNode[visited] = cur
+		}
+	}
+	return cur
+}
+
+// varContainerOf returns enclosingVarContainer(node), path-compressing every
+// intermediate non-container node in varContainerByNode so long `else if`
+// chains and deeply nested blocks resolve their enclosing variable container
+// in O(1) amortized time.
+func (cache *ShadowCache) varContainerOf(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
+	}
+	if cache.varContainerByNode != nil {
+		if cached, ok := cache.varContainerByNode[node]; ok {
+			return cached
+		}
+	}
+	var pathBuf [8]*ast.Node
+	path := append(pathBuf[:0], node)
+	var result *ast.Node
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if container, done := classifyVarContainer(cur); done {
+			result = container
+			break
+		}
+		if cache.varContainerByNode != nil {
+			if cached, ok := cache.varContainerByNode[cur]; ok {
+				result = cached
+				break
+			}
+		}
+		path = append(path, cur)
+	}
+	if cache.varContainerByNode == nil {
+		cache.varContainerByNode = make(map[*ast.Node]*ast.Node, max(8, len(path)))
+	}
+	for _, visited := range path {
+		cache.varContainerByNode[visited] = result
+	}
 	return result
 }
 
@@ -180,19 +339,6 @@ func scanShadowDeclarations(node *ast.Node, name string, kind shadowScanKind) bo
 	default:
 		panic("unknown shadow scan kind")
 	}
-}
-
-// shadowScope returns the nearest ancestor of node that a scope walk inspects,
-// along with the child of it that the walk arrives through.
-func shadowScope(node *ast.Node) (scope *ast.Node, entry *ast.Node) {
-	entry = node
-	for current := node.Parent; current != nil; current = current.Parent {
-		if isShadowScope(current) {
-			return current, entry
-		}
-		entry = current
-	}
-	return nil, nil
 }
 
 // isShadowScope lists every node kind IsShadowed acts on, so that two nodes
