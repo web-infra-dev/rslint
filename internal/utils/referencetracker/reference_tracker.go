@@ -232,13 +232,7 @@ func (idx *globalNameIndex) indexFilteredFromScope(manager *scope.Manager, want 
 	idx.recordModuleDeclsFromScope(manager)
 }
 
-func isAssignmentPatternAssertion(expr *ast.Node) bool {
-	outer := expr
-	for outer.Parent != nil &&
-		ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) &&
-		outer.Parent.Expression() == outer {
-		outer = outer.Parent
-	}
+func isAssignmentPatternTarget(outer *ast.Node) bool {
 	target := ast.GetAssignmentTarget(outer)
 	return target != nil && (ast.IsDestructuringAssignment(target) ||
 		ast.IsForInOrOfStatement(target) ||
@@ -329,12 +323,60 @@ func (idx *globalNameIndex) walkIndexAST(onIdent func(n *ast.Node, isJSWithJSX, 
 				}
 			}
 			return false
-		case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
-			if isAssignmentPatternAssertion(n) {
-				walk(n.Expression())
-				walkAssignmentPatternType(n.Type())
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression,
+			ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
+			// Unwrap outer-expression wrapper chains (matching OEKParentheses|OEKAssertions)
+			// iteratively so assignment-pattern context is checked at most once per chain
+			// in O(1) parent steps instead of O(depth^2), while preserving source order.
+			var chainBuf [16]*ast.Node
+			chain := chainBuf[:0]
+			cur := n
+			for cur != nil {
+				if isJS && (cur.Kind == ast.KindParenthesizedExpression ||
+					cur.Kind == ast.KindAsExpression ||
+					cur.Kind == ast.KindSatisfiesExpression) {
+					if unwrapped := utils.JSDocTypeCastExpression(cur); unwrapped != nil {
+						cur = unwrapped
+						continue
+					}
+				}
+				if utils.IsJSDocCommentSyntax(cur) {
+					cur = nil
+					break
+				}
+				switch cur.Kind {
+				case ast.KindParenthesizedExpression, ast.KindNonNullExpression:
+					cur = cur.Expression()
+					continue
+				case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
+					chain = append(chain, cur)
+					cur = cur.Expression()
+					continue
+				}
+				break
+			}
+			if len(chain) == 0 {
+				walk(cur)
 				return false
 			}
+			walkType := func(t *ast.Node) { walk(t) }
+			if isAssignmentPatternTarget(n) {
+				walkType = walkAssignmentPatternType
+			}
+			// Preserve source order: prefix <T> types outer-to-inner, innermost
+			// expression, then postfix as/satisfies types inner-to-outer.
+			for _, wrapper := range chain {
+				if wrapper.Kind == ast.KindTypeAssertionExpression {
+					walkType(wrapper.Type())
+				}
+			}
+			walk(cur)
+			for i := len(chain) - 1; i >= 0; i-- {
+				if chain[i].Kind != ast.KindTypeAssertionExpression {
+					walkType(chain[i].Type())
+				}
+			}
+			return false
 		}
 		n.ForEachChild(walk)
 		return false

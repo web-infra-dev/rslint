@@ -202,6 +202,26 @@ func TestASTScanAndCachedScopeParity(t *testing.T) {
 			names: []string{"WeakRef", "Promise"},
 			want:  []string{"Promise@29"},
 		},
+		{
+			name: "nested parens non-null and mixed assertions inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[((<({ a: WeakRef<object> })>(row! as { b: WeakRef<object> })) satisfies { c: WeakRef<object> })] = rows;",
+			want: nil,
+		},
+		{
+			name: "mixed prefix and postfix assertion chain preserves exact source order",
+			code: "const x = <WeakRef<object>>((WeakRef as WeakRef<object>) satisfies WeakRef<object>);",
+			want: []string{"WeakRef@11", "WeakRef@29", "WeakRef@40", "WeakRef@67"},
+		},
+		{
+			name: "chained assertions inside assignment pattern stay linear and match cached scope",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row" + strings.Repeat(" as { ref: WeakRef<object> }", 256) + "] = rows;",
+			want: nil,
+		},
+		{
+			name: "deeply chained non-matching assertions outside assignment pattern stay linear",
+			code: "const result = 0" + strings.Repeat(" as number", 2048) + ";",
+			want: nil,
+		},
 	}
 
 	collectReads := func(code string, names []string, withScope bool, mode string) []string {
