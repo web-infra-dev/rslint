@@ -3392,4 +3392,100 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			t.Fatal("drainGC executed while admission.mu was held")
 		}
 	})
+
+	t.Run("concurrent heavy wave handoffs never admit next unit before pending drain GC runs", func(t *testing.T) {
+		const waveCount = 2000
+		var mu sync.Mutex
+		curSample := heapSample{liveBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var drainCalls atomic.Int32
+		var missedBeforeAdmit atomic.Int32
+		var admission *programAdmission
+		drainGC := func() {
+			drainCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+
+		admission = newProgramAdmissionWithCheckerBudget(8, 4, 1000, 0)
+		admission.checkerMemBudget = 400 * mib
+		admission.enableLiveHeapFeedback(200*mib, 300*mib, sampler, drainGC)
+
+		estimates := make([]int, waveCount)
+		weights := make([]int, waveCount)
+		for i := range waveCount {
+			estimates[i] = 1
+			weights[i] = 800 // > memBudget/2 so every unit runs solo and every drain checks live heap
+		}
+
+		admission.run(estimates, weights, func(index int, _ *programReservation) {
+			admission.mu.Lock()
+			pendingDrain := admission.needsDrainGC
+			admission.mu.Unlock()
+			if pendingDrain || int(drainCalls.Load()) != index {
+				missedBeforeAdmit.Add(1)
+			}
+			mu.Lock()
+			curSample = heapSample{liveBytes: 350 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		})
+
+		if got := missedBeforeAdmit.Load(); got != 0 {
+			t.Fatalf("admitted %d wave(s) before requested drain GC ran", got)
+		}
+		if got := drainCalls.Load(); got != waveCount-1 {
+			t.Fatalf("drainGC calls = %d, want %d across %d serialized heavy handoffs", got, waveCount-1, waveCount)
+		}
+	})
+
+	t.Run("selectNextLocked skips backfill scan when global active build cap is full while allowing thin-root-only backfill", func(t *testing.T) {
+		// Global build cap full (4/4 activeBuilding) with 6 program slots and ample memory:
+		// selectNextLocked must return immediately without mutating queue or backfilling.
+		admission := newProgramAdmissionWithBuildCapAndCheckerBudget(16, 6, 4, 4666, 0)
+		var held []*programReservation
+		admission.mu.Lock()
+		for range maxAdmittedPrograms {
+			held = append(held, admission.reserveLocked(1, 200, false, false))
+		}
+		pending := make([]scheduledProgramTask, 128)
+		for i := range pending {
+			pending[i] = scheduledProgramTask{index: i, estimate: 1, weight: 100, untyped: i%2 == 1}
+		}
+		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
+			admission.mu.Unlock()
+			t.Fatal("admitted task while global activeBuilding cap was full")
+		}
+		if len(pending) != 128 || pending[0].skipped != 0 {
+			admission.mu.Unlock()
+			t.Fatalf("queue mutated while global build cap was full: len=%d skipped=%d", len(pending), pending[0].skipped)
+		}
+		admission.mu.Unlock()
+		for _, res := range held {
+			res.close()
+		}
+
+		// Thin-root cap full (2/2 building) while global build cap still has room (2/4 activeBuilding):
+		// a non-thinRoot task must still backfill ahead of a thinRoot queue head.
+		admission2 := newProgramAdmissionWithBuildCapAndCheckerBudget(16, 4, 2, 1650, 0)
+		admission2.mu.Lock()
+		thinA := admission2.reserveLocked(1, 200, true, false)
+		thinB := admission2.reserveLocked(1, 200, true, false)
+		pending2 := []scheduledProgramTask{
+			{index: 10, estimate: 1, weight: 200, thinRoot: true},
+			{index: 11, estimate: 1, weight: 200, thinRoot: false},
+		}
+		idx, chosen, ok := admission2.selectNextLocked(&pending2)
+		admission2.mu.Unlock()
+		if !ok || idx != 11 || chosen == nil {
+			t.Fatalf("expected non-thinRoot task 11 to backfill when only thinRoot cap was full, got idx=%d ok=%v", idx, ok)
+		}
+		chosen.close()
+		thinA.close()
+		thinB.close()
+	})
 }

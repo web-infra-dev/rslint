@@ -1015,9 +1015,9 @@ func (a *programAdmission) onUnitReleasedLocked(prevMemUsed int, prevCheckerUsed
 		return
 	}
 	if a.activeUnits == 0 {
-		if a.trackedLive >= a.liveHeapSoftBudget ||
+		if a.drainGC != nil && (a.trackedLive >= a.liveHeapSoftBudget ||
 			(a.memBudget > 0 && prevMemUsed >= a.memBudget*3/4) ||
-			(a.checkerMemBudget > 0 && prevCheckerUsed >= a.checkerMemBudget/4) {
+			(a.checkerMemBudget > 0 && prevCheckerUsed >= a.checkerMemBudget/4)) {
 			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
 				a.needsDrainGC = true
 			}
@@ -1253,7 +1253,8 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
 		a.programs < effMaxProgs &&
-		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits {
+		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
+		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding) {
 		j := 1
 		if a.memBudget > 0 {
 			remainingBudget := a.memBudget - a.memUsedLocked()
@@ -1276,20 +1277,16 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
 	for {
 		a.mu.Lock()
-		doDrainGC := a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil
-		if doDrainGC {
+		if a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil {
 			a.needsDrainGC = false
-		}
-		a.mu.Unlock()
-		if doDrainGC {
-			a.drainGC()
+			drainGC := a.drainGC
+			a.mu.Unlock()
+			drainGC()
 			a.mu.Lock()
 			if a.heapSampler != nil {
 				a.sampleLiveHeapLocked()
 			}
-			a.mu.Unlock()
 		}
-		a.mu.Lock()
 		index, res, ok := a.selectNextLocked(pending)
 		a.mu.Unlock()
 		if ok {
