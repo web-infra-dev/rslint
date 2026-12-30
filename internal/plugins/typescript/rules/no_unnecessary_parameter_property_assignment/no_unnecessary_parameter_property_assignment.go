@@ -135,6 +135,12 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if len(stack) == 0 {
 				return
 			}
+			// ESTree models destructuring default values (`[this.name = name] = aliases`)
+			// as AssignmentPattern rather than AssignmentExpression, so upstream's
+			// AssignmentExpression listener never visits them.
+			if utils.IsDefaultValueInDestructuringAssignment(node) {
+				return
+			}
 			info := activeClass(node.Pos())
 			if info == nil {
 				return

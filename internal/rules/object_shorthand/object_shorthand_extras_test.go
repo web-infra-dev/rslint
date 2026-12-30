@@ -91,6 +91,34 @@ const api = {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 			},
+			// Direct Program-scope `const arguments` binding referenced inside
+			// an arrow property blocks arrow→method conversion.
+			{
+				Code:            `const arguments = ["START"]; const api = { key: () => { return arguments[0]; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			// Inline `/* global arguments */` comment declares a Program-scope
+			// global variable, so referencing it in an arrow inside a computed
+			// method key must block arrow→method conversion.
+			{
+				Code: `/* global arguments */
+const api = {
+  [({ key: () => { return arguments[0]; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+			},
+			// Configured `languageOptions.globals.arguments: "readonly"` declares
+			// a Program-scope global variable and blocks arrow→method conversion.
+			{
+				Code: `const api = {
+  [({ key: () => { return arguments[0]; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Globals:         map[string]any{"arguments": "readonly"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -186,6 +214,72 @@ const api = {
 				Output: []string{`const arguments = ["start"];
 const api = {
   [({ key() { return "start"; } }).key()]() {}
+};`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 3, Column: 7},
+				},
+			},
+			// Arrow parameter named `arguments` shadows Program-scope `const arguments`,
+			// so converting the arrow to a method keeps `arguments` bound to the parameter.
+			{
+				Code:            `const arguments = ["START"]; const api = { key: (arguments) => { return arguments[0]; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`const arguments = ["START"]; const api = { key(arguments) { return arguments[0]; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 44},
+				},
+			},
+			// Destructured arrow parameter named `arguments` also shadows outer `arguments`.
+			{
+				Code:            `const arguments = ["START"]; const api = { key: ({ arguments }) => { return arguments[0]; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`const arguments = ["START"]; const api = { key({ arguments }) { return arguments[0]; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 44},
+				},
+			},
+			// Arrow parameter named `arguments` also shadows inline `/* global arguments */`.
+			{
+				Code: `/* global arguments */
+const api = { key: (arguments) => { return arguments[0]; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output: []string{`/* global arguments */
+const api = { key(arguments) { return arguments[0]; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 2, Column: 15},
+				},
+			},
+			// Configured `languageOptions.globals.arguments: "off"` leaves `arguments`
+			// undeclared in Program scope, so arrow→method conversion still applies.
+			{
+				Code: `const api = {
+  [({ key: () => { return arguments[0]; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Globals:         map[string]any{"arguments": "off"},
+				Output: []string{`const api = {
+  [({ key() { return arguments[0]; } }).key()]() {}
+};`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 2, Column: 7},
+				},
+			},
+			// Inline `/* global arguments: off */` overrides configured readonly global.
+			{
+				Code: `/* global arguments: off */
+const api = {
+  [({ key: () => { return arguments[0]; } }).key()]() {}
+};`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Globals:         map[string]any{"arguments": "readonly"},
+				Output: []string{`/* global arguments: off */
+const api = {
+  [({ key() { return arguments[0]; } }).key()]() {}
 };`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 3, Column: 7},

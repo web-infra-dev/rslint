@@ -265,8 +265,7 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 }
 
 // hasEnclosingNonArrowFunction reports whether node sits inside at least one
-// non-arrow function. ESLint only collects `arguments` references from a
-// non-arrow function's scope or an explicit Program-scope `arguments` binding.
+// non-arrow function. Used only as a fallback when ctx.Refs is nil.
 func hasEnclosingNonArrowFunction(node *ast.Node) bool {
 	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		if isNonArrowFunction(cur) {
@@ -279,51 +278,13 @@ func hasEnclosingNonArrowFunction(node *ast.Node) bool {
 	return false
 }
 
-// sourceFileHasProgramArgumentsBinding reports whether the file declares an
-// explicit Program-scope value binding named `arguments`, matching ESLint's
-// `Program: enterFunction` check on `sourceCode.getScope(program).variables`.
-// Type-only declarations (`type arguments = ...`) and unresolved global
-// `arguments` references do not count.
-func sourceFileHasProgramArgumentsBinding(sf *ast.SourceFile) bool {
-	if sf == nil {
-		return false
-	}
-	node := sf.AsNode()
-	if locals := node.Locals(); locals != nil {
-		if sym := locals.Get("arguments"); sym != nil && sym.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) != 0 {
-			return true
-		}
-	}
-	if sym := node.Symbol(); sym != nil && sym.Exports() != nil {
-		if exp := sym.Exports().Get("arguments"); exp != nil && exp.Flags()&ast.SymbolFlagsValue != 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // isArgumentsIdentifier reports whether the node is an Identifier whose
 // text is literally "arguments". The caller decides whether it is a real
-// reference (see the lexical-scope check in the rule body).
+// reference (see isLexicalArgumentsReference).
 func isArgumentsIdentifier(node *ast.Node) bool {
 	return node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "arguments"
 }
 
-// isArgumentsShadowedInBlockScope reports whether a block-scoped declaration
-// named `arguments` sits in an enclosing block between the given identifier
-// and its nearest non-arrow function. When it does, ESLint's scope manager
-// resolves the identifier to that shadow instead of the function's implicit
-// `arguments`, so the reference is NOT collected as a lexical identifier
-// that blocks arrow→method conversion.
-//
-// The shadow forms we recognize mirror ESLint's scope manager:
-//   - `let` / `const` / `using arguments` at the top of an enclosing `Block`
-//   - `for (let|const arguments …)` / `for…in` / `for…of` iteration binding
-//   - `catch (arguments)` binding
-//
-// `var arguments` is NOT considered a shadow: ESLint hoists it to the
-// function scope where it merges with the implicit `arguments` variable, so
-// references still count as lexical identifiers.
 func isNonArrowFunction(node *ast.Node) bool {
 	if node == nil {
 		return false
@@ -337,62 +298,16 @@ func isNonArrowFunction(node *ast.Node) bool {
 	return false
 }
 
-func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
-	for prev, cur := identifier, identifier.Parent; cur != nil; prev, cur = cur, cur.Parent {
-		switch cur.Kind {
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-			ast.KindMethodDeclaration, ast.KindGetAccessor,
-			ast.KindSetAccessor, ast.KindConstructor:
-			// Computed property names and decorators on a method/accessor are
-			// evaluated in the enclosing scope, not inside the member's own
-			// body, so continue past the member boundary.
-			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
-				continue
-			}
-			return false
-		case ast.KindSourceFile:
-			return false
-
-		case ast.KindBlock:
-			// A non-arrow function's body block is the function scope itself,
-			// not a nested block scope: a top-level `let`/`const arguments`
-			// there shares the function scope's `arguments` binding in ESLint,
-			// and converting an inner arrow to a method would shadow it with
-			// the method's own `arguments`.
-			if isNonArrowFunction(cur.Parent) {
-				continue
-			}
-			block := cur.AsBlock()
-			if block == nil || block.Statements == nil {
-				continue
-			}
-			for _, stmt := range block.Statements.Nodes {
-				if stmt.Kind == ast.KindVariableStatement &&
-					declarationListDeclaresBlockScopedArguments(stmt.AsVariableStatement().DeclarationList) {
-					return true
-				}
-			}
-
-		case ast.KindForStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForStatement().Initializer) {
-				return true
-			}
-		case ast.KindForInStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForInOrOfStatement().Initializer) {
-				return true
-			}
-		case ast.KindForOfStatement:
-			if declarationListDeclaresBlockScopedArguments(cur.AsForInOrOfStatement().Initializer) {
-				return true
-			}
-
-		case ast.KindCatchClause:
-			cc := cur.AsCatchClause()
-			if cc == nil || cc.VariableDeclaration == nil {
-				continue
-			}
-			name := cc.VariableDeclaration.Name()
-			if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "arguments" {
+func symbolsShareDeclaration(a, b *ast.Symbol) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	for _, decl := range b.Declarations() {
+		for _, other := range a.Declarations() {
+			if other == decl {
 				return true
 			}
 		}
@@ -400,32 +315,70 @@ func isArgumentsShadowedInBlockScope(identifier *ast.Node) bool {
 	return false
 }
 
-// declarationListDeclaresBlockScopedArguments reports whether a node that is
-// (or wraps) a VariableDeclarationList has a `let` / `const` / `using`
-// declarator named `arguments`. Accepts either a VariableDeclarationList node
-// directly (for `for` initializers) or nil (returns false).
-func declarationListDeclaresBlockScopedArguments(node *ast.Node) bool {
-	if node == nil || node.Kind != ast.KindVariableDeclarationList {
-		return false
-	}
-	if node.Flags&ast.NodeFlagsBlockScoped == 0 {
-		return false
-	}
-	list := node.AsVariableDeclarationList()
-	if list == nil || list.Declarations == nil {
-		return false
-	}
-	for _, decl := range list.Declarations.Nodes {
-		vd := decl.AsVariableDeclaration()
-		if vd == nil {
-			continue
+// argumentsBindingScope returns the nearest enclosing AST scope container that
+// owns sym (via its Locals table, module Exports table, or a named
+// FunctionExpression's self-binding). Because tsgo's binder attaches a
+// function's parameters and top-level body declarations to the function node
+// itself while nested blocks, loops, catch clauses, and arrow functions have
+// their own Locals tables, the returned node matches ESLint's owning scope.
+func argumentsBindingScope(ref *ast.Node, sym *ast.Symbol) *ast.Node {
+	for node := ref.Parent; node != nil; node = node.Parent {
+		if locals := node.Locals(); locals != nil {
+			if symbolsShareDeclaration(locals.Get("arguments"), sym) {
+				return node
+			}
 		}
-		name := vd.Name()
-		if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "arguments" {
-			return true
+		if owner := node.Symbol(); owner != nil && owner.Exports() != nil {
+			if symbolsShareDeclaration(owner.Exports().Get("arguments"), sym) {
+				return node
+			}
+		}
+		if node.Kind == ast.KindFunctionExpression && symbolsShareDeclaration(node.Symbol(), sym) {
+			return node
 		}
 	}
-	return false
+	return nil
+}
+
+// isLexicalArgumentsReference reports whether an `arguments` identifier
+// references an `arguments` variable owned by Program scope (an explicit
+// Program-scope binding or an effective declared global) or by an enclosing
+// non-arrow function scope (implicit `arguments`, parameter, or function-scope
+// declaration), matching ESLint's `enterFunction` collection on Program,
+// FunctionDeclaration, and FunctionExpression.
+//
+// References that resolve to an arrow function's own parameter/body binding or
+// to a nested block/for/catch binding do NOT match, so converting the arrow to
+// a method shorthand remains allowed.
+func isLexicalArgumentsReference(ctx rule.RuleContext, node *ast.Node) bool {
+	if !scope.IsReferenceIdentifier(node) ||
+		scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue == 0 {
+		return false
+	}
+	if ctx.Refs == nil {
+		return hasEnclosingNonArrowFunction(node) || ctx.Globals.Access("arguments").IsDeclared()
+	}
+	sym := ctx.Refs.ResolveInFile(node)
+	if sym == nil {
+		if ctx.Refs.HasImplicitWrapperBinding("arguments") {
+			return false
+		}
+		return ctx.Globals.Access("arguments").IsDeclared()
+	}
+	// Synthetic implicit `arguments` symbol supplied by an enclosing non-arrow
+	// function (RefStore already steps over computed property names and
+	// decorators of methods/accessors).
+	if len(sym.Declarations()) == 0 {
+		return true
+	}
+	bindingScope := argumentsBindingScope(node, sym)
+	if bindingScope == nil {
+		return false
+	}
+	if bindingScope.Kind == ast.KindSourceFile {
+		return !ctx.Refs.HasImplicitWrapperBinding("arguments")
+	}
+	return isNonArrowFunction(bindingScope)
 }
 
 var ObjectShorthandRule = rule.Rule{
@@ -443,11 +396,10 @@ var ObjectShorthandRule = rule.Rule{
 		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
 		isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
 		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
-		hasProgramArguments := mayHaveArguments && sourceFileHasProgramArgumentsBinding(ctx.SourceFile)
 		var lexicalMemo map[*ast.Node]bool
 
-		var checkArrowLexical func(arrow *ast.Node, hasArgumentsBinding bool) bool
-		checkArrowLexical = func(arrow *ast.Node, hasArgumentsBinding bool) bool {
+		var arrowUsesLexicalIdentifier func(arrow *ast.Node) bool
+		arrowUsesLexicalIdentifier = func(arrow *ast.Node) bool {
 			if cached, ok := lexicalMemo[arrow]; ok {
 				return cached
 			}
@@ -475,13 +427,12 @@ var ObjectShorthandRule = rule.Rule{
 						return true
 					}
 				case ast.KindIdentifier:
-					if hasArgumentsBinding && isArgumentsIdentifier(node) &&
-						scope.IsReferenceIdentifier(node) && !isArgumentsShadowedInBlockScope(node) {
+					if mayHaveArguments && isArgumentsIdentifier(node) && isLexicalArgumentsReference(ctx, node) {
 						found = true
 						return true
 					}
 				case ast.KindArrowFunction:
-					if checkArrowLexical(node, hasArgumentsBinding) {
+					if arrowUsesLexicalIdentifier(node) {
 						found = true
 						return true
 					}
@@ -509,14 +460,6 @@ var ObjectShorthandRule = rule.Rule{
 			}
 			lexicalMemo[arrow] = found
 			return found
-		}
-
-		arrowUsesLexicalIdentifier := func(arrow *ast.Node) bool {
-			if cached, ok := lexicalMemo[arrow]; ok {
-				return cached
-			}
-			hasArgumentsBinding := mayHaveArguments && (hasProgramArguments || hasEnclosingNonArrowFunction(arrow))
-			return checkArrowLexical(arrow, hasArgumentsBinding)
 		}
 
 		// Messages.

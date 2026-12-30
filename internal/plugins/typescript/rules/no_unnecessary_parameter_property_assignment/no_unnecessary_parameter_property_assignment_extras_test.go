@@ -568,6 +568,18 @@ class Registry {
 }
     `,
 			},
+			// ---- Destructuring default value `[this.name = name] = aliases`
+			// is an ESTree AssignmentPattern (not AssignmentExpression), so it
+			// must not be reported as an unnecessary assignment.
+			{
+				Code: `
+class User {
+  constructor(public name: string, aliases: string[]) {
+    const handlers = { [([this.name = name] = aliases, this.name)]() {} };
+  }
+}
+    `,
+			},
 		},
 		[]rule_tester.InvalidTestCase{
 			// ---- Dimension 4: NoSubstitutionTemplateLiteral as the computed
@@ -1216,6 +1228,21 @@ class Registry {
       `,
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "unnecessaryAssign", Line: 5, Column: 25},
+				},
+			},
+			// ---- Positive control for destructuring default guard: a regular
+			// assignment expression inside an array literal is NOT a
+			// destructuring default and must still report.
+			{
+				Code: `
+class User {
+  constructor(public name: string) {
+    const arr = [this.name = name];
+  }
+}
+      `,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "unnecessaryAssign", Line: 4, Column: 18},
 				},
 			},
 
