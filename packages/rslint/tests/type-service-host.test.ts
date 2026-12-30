@@ -13,6 +13,14 @@ import {
   recordReplyTransfers,
 } from '../src/eslint-plugin/type-service-bridge.js';
 import { WorkerTypeServices } from '../src/eslint-plugin/type-service-worker.js';
+import * as bindingMod from '../src/native/binding.js';
+import type {
+  MemoryArena,
+  NativeBinding,
+  RpcSlotClient,
+  WorkerRpcDescriptor,
+} from '../src/native/binding.js';
+import { FrameCancelled } from '../src/languages/js/frame.js';
 import {
   BRIDGE_CONTROL_BYTES,
   BRIDGE_WAKE_IDX,
@@ -1438,6 +1446,739 @@ describe('WorkerTypeServices program.sourceFileToPackageName ReadonlyMap', () =>
       parentPort.close();
       hostPort.close();
       hostBridgePort?.close();
+    }
+  });
+});
+
+describe('WorkerTypeServices native RpcSlotClient wiring', () => {
+  function makeTypeReplyBundle(id: number, intrinsicName: string): Buffer {
+    const primary = Buffer.alloc(16);
+    primary.writeUInt32LE(0x36535452, 0); // "RTS6"
+    primary.writeUInt32LE(1, 4); // kind 1 = uint32 handle
+    primary.writeUInt32LE(id, 8);
+
+    const supp = Buffer.alloc(128);
+    supp.writeUInt32LE(0x36535452, 0); // "RTS6"
+    supp.writeUInt32LE(5, 4); // kind 5 = packetType
+    supp.writeUInt32LE(64, 8); // flags list offset
+    supp.writeUInt32LE(92, 20); // intrinsicName string offset
+    supp.writeUInt32LE(1, 64); // 1 flag
+    supp.writeUInt32LE(72, 68); // flag[0] at 72
+    const writeUtf16 = (off: number, s: string) => {
+      supp.writeUInt32LE(s.length, off);
+      for (let i = 0; i < s.length; i++) {
+        supp.writeUInt16LE(s.charCodeAt(i), off + 4 + i * 2);
+      }
+    };
+    writeUtf16(72, 'String');
+    writeUtf16(92, intrinsicName);
+
+    const pStart = 12 + 16; // RTB1 header (12) + 1 supplemental entry (16)
+    const sStart = pStart + primary.length;
+    const bundle = Buffer.alloc(sStart + supp.length);
+    bundle.writeUInt32LE(0x31425452, 0); // "RTB1"
+    bundle.writeUInt32LE(primary.length, 4);
+    bundle.writeUInt32LE(1, 8); // 1 supplemental record
+    bundle.writeUInt32LE(1, 12); // tag 1 = typeRecord
+    bundle.writeUInt32LE(id, 16);
+    bundle.writeUInt32LE(sStart, 20);
+    bundle.writeUInt32LE(supp.length, 24);
+    primary.copy(bundle, pStart);
+    supp.copy(bundle, sStart);
+    return bundle;
+  }
+
+  function makeStubBinding(
+    overrides: Readonly<Partial<NativeBinding>>,
+  ): NativeBinding {
+    class StubMemoryArena implements MemoryArena {
+      fd() {
+        return null;
+      }
+      configure() {
+        return undefined;
+      }
+      descriptor() {
+        return { version: 1 };
+      }
+      register() {
+        return 0;
+      }
+      release() {
+        return false;
+      }
+      close() {
+        return undefined;
+      }
+    }
+    return {
+      MemoryArena: StubMemoryArena,
+      readBytes: () => Buffer.alloc(0),
+      ...overrides,
+    };
+  }
+
+  function setupWorkerRpcHarness(
+    rpc?: WorkerRpcDescriptor,
+    cancelFlag?: Int32Array,
+  ) {
+    const { port1: parentPort, port2: hostPort } = new MessageChannel();
+    const worker = new WorkerTypeServices(parentPort, rpc);
+    let hostBridgePort: MessagePort | undefined;
+    let bridgeControlSab: SharedArrayBuffer | undefined;
+    const workerDesc = {
+      generation: 1,
+      currentDirectory: '/repo',
+      compilerOptions: {},
+      sources: [
+        {
+          fileName: '/repo/src/index.ts',
+          path: '/repo/src/index.ts',
+          packages: [],
+          external: false,
+          defaultLibrary: false,
+          isDeclarationFile: false,
+        },
+      ],
+    };
+    const isTypeBridgeMessage = (
+      value: unknown,
+    ): value is {
+      readonly kind: 'type-bridge';
+      readonly port: MessagePort;
+      readonly control: SharedArrayBuffer;
+    } =>
+      typeof value === 'object' &&
+      value !== null &&
+      'kind' in value &&
+      value.kind === 'type-bridge' &&
+      'port' in value &&
+      value.port instanceof parentPort.constructor &&
+      'control' in value &&
+      value.control instanceof SharedArrayBuffer;
+
+    const origAtomicsWait = Atomics.wait.bind(Atomics);
+    const waitSpy = rs
+      .spyOn(Atomics, 'wait')
+      .mockImplementation((typedArray, index, value, timeout) => {
+        if (bridgeControlSab && typedArray.buffer === bridgeControlSab) {
+          throw new Error(
+            'unexpected Atomics.wait on HostTypeBridge with no queued reply',
+          );
+        }
+        return origAtomicsWait(typedArray, index, value, timeout);
+      });
+
+    const postMessageSpy = rs
+      .spyOn(parentPort, 'postMessage')
+      .mockImplementation((msg: unknown) => {
+        if (isTypeBridgeMessage(msg)) {
+          hostBridgePort = msg.port;
+          bridgeControlSab = msg.control;
+          hostBridgePort.postMessage({
+            reqId: 1,
+            result: { descriptor: workerDesc },
+          });
+        }
+      });
+
+    const emptyFrame: DecodedFrame = {
+      ast: {
+        type: 'Program',
+        range: [0, 0],
+        loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } },
+        start: 0,
+        end: 0,
+      },
+      nodes: [],
+      text: '',
+      hasBOM: false,
+      lineStarts: [0],
+      tokenTypes: new Uint8Array(0),
+      tokenStarts: new Uint32Array(0),
+      tokenEnds: new Uint32Array(0),
+      commentData: new Uint32Array(0),
+      comments: [],
+    };
+    const lease = worker.file(
+      {
+        session: 's-rpc',
+        binding: { generation: 1, sourceFileName: '/repo/src/index.ts' },
+      },
+      1,
+      cancelFlag,
+    );
+    const cleanup = () => {
+      waitSpy.mockRestore();
+      postMessageSpy.mockRestore();
+      lease.close();
+      worker.close();
+      parentPort.close();
+      hostPort.close();
+      hostBridgePort?.close();
+    };
+    try {
+      const services = lease.services(emptyFrame);
+      if (!services.program) {
+        throw new Error('expected typed program');
+      }
+      const checker = services.program.getTypeChecker();
+
+      const drainBridgeRequests = (): unknown[] => {
+        const envelopes: unknown[] = [];
+        if (!hostBridgePort) return envelopes;
+        let raw = receiveMessageOnPort(hostBridgePort);
+        while (raw !== undefined) {
+          envelopes.push(raw.message);
+          raw = receiveMessageOnPort(hostBridgePort);
+        }
+        return envelopes;
+      };
+
+      // Consume the initial `open` request (reqId 1) so subsequent drains only
+      // observe query fallbacks sent over HostTypeBridge.
+      expect(drainBridgeRequests()).toHaveLength(1);
+
+      return {
+        worker,
+        checker,
+        queueBridgeReply(reqId: number, packets: readonly Uint8Array[]) {
+          if (!hostBridgePort) {
+            throw new Error('expected initialized host bridge port');
+          }
+          hostBridgePort.postMessage({
+            reqId,
+            result: { packets: [...packets] },
+          });
+        },
+        drainBridgeRequests,
+        cleanup,
+      };
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+
+  test('constructs RpcSlotClient once per lease and reuses callSync without calling stateless rpcCallSync', () => {
+    const constructed: Array<[number, number, number]> = [];
+    const callArgs: Array<{
+      reqLen: number;
+      cancelFlag: Int32Array;
+    }> = [];
+    let closeCalls = 0;
+    let nextHandle = 100;
+    const statelessCalls: unknown[] = [];
+
+    class FakeRpcSlotClient implements RpcSlotClient {
+      constructor(
+        channelId: number,
+        private readonly slotIdx: number,
+        private readonly workerEpoch: number,
+      ) {
+        constructed.push([channelId, slotIdx, workerEpoch]);
+      }
+      slot() {
+        return this.slotIdx;
+      }
+      epoch() {
+        return this.workerEpoch;
+      }
+      callSync(
+        reqBuf: Uint8Array,
+        reqLen: number,
+        cancelFlag: Int32Array,
+        statusOut: Int32Array,
+      ): Buffer | null {
+        expect(reqBuf).toBeInstanceOf(Uint8Array);
+        expect(reqLen).toBeGreaterThan(0);
+        callArgs.push({ reqLen, cancelFlag });
+        statusOut[0] = 0; // RPC_STATUS_OK
+        return makeTypeReplyBundle(nextHandle++, 'string');
+      }
+      close() {
+        closeCalls++;
+      }
+    }
+
+    const spy = rs.spyOn(bindingMod, 'getNativeBinding').mockReturnValue(
+      makeStubBinding({
+        RpcSlotClient: FakeRpcSlotClient,
+        rpcCallSync: (...args) => {
+          statelessCalls.push(args);
+          return null;
+        },
+      }),
+    );
+
+    const cancelFlag = new Int32Array(new SharedArrayBuffer(4));
+    const harness = setupWorkerRpcHarness(
+      { channelId: 7, slot: 2, epoch: 11, slotSize: 4096 },
+      cancelFlag,
+    );
+    try {
+      // Lazy construction: opening descriptor over bridge does not construct RpcSlotClient.
+      expect(constructed).toEqual([]);
+
+      expect(harness.checker.getStringType().id).toBe(100);
+      expect(harness.checker.getNumberType().id).toBe(101);
+      expect(harness.checker.getBooleanType().id).toBe(102);
+
+      expect(constructed).toEqual([[7, 2, 11]]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(callArgs).toHaveLength(3);
+      expect(callArgs[0].cancelFlag).toBe(cancelFlag);
+      expect(callArgs[1].cancelFlag).toBe(cancelFlag);
+      expect(callArgs[2].cancelFlag).toBe(cancelFlag);
+      expect(statelessCalls).toEqual([]);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+      expect(closeCalls).toBe(0);
+
+      // WorkerTypeServices.close() detaches immediately and is idempotent.
+      harness.worker.close();
+      expect(closeCalls).toBe(1);
+      harness.worker.close();
+      expect(closeCalls).toBe(1);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('attachRpc closes previous RpcSlotClient and constructs a new client for the new lease', () => {
+    const events: string[] = [];
+    let nextHandle = 200;
+
+    class TrackingRpcSlotClient implements RpcSlotClient {
+      private closed = false;
+      constructor(
+        private readonly channelId: number,
+        private readonly slotIdx: number,
+        private readonly workerEpoch: number,
+      ) {
+        events.push(`new:${channelId}:${slotIdx}:${workerEpoch}`);
+      }
+      slot() {
+        return this.slotIdx;
+      }
+      epoch() {
+        return this.workerEpoch;
+      }
+      callSync(
+        _reqBuf: Uint8Array,
+        _reqLen: number,
+        _cancelFlag: Int32Array,
+        statusOut: Int32Array,
+      ): Buffer | null {
+        if (this.closed) {
+          throw new Error('callSync invoked on closed RpcSlotClient');
+        }
+        events.push(
+          `call:${this.channelId}:${this.slotIdx}:${this.workerEpoch}`,
+        );
+        statusOut[0] = 0; // RPC_STATUS_OK
+        return makeTypeReplyBundle(nextHandle++, 'string');
+      }
+      close() {
+        this.closed = true;
+        events.push(
+          `close:${this.channelId}:${this.slotIdx}:${this.workerEpoch}`,
+        );
+      }
+    }
+
+    const spy = rs
+      .spyOn(bindingMod, 'getNativeBinding')
+      .mockReturnValue(
+        makeStubBinding({ RpcSlotClient: TrackingRpcSlotClient }),
+      );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 1,
+      slot: 0,
+      epoch: 3,
+      slotSize: 4096,
+    });
+    try {
+      expect(harness.checker.getStringType().id).toBe(200);
+      expect(events).toEqual(['new:1:0:3', 'call:1:0:3']);
+
+      // Re-attaching immediately closes the old slot client before switching lease.
+      harness.worker.attachRpc({
+        channelId: 2,
+        slot: 1,
+        epoch: 9,
+        slotSize: 8192,
+      });
+      expect(events).toEqual(['new:1:0:3', 'call:1:0:3', 'close:1:0:3']);
+
+      expect(harness.checker.getNumberType().id).toBe(201);
+      expect(harness.checker.getBooleanType().id).toBe(202);
+      expect(events).toEqual([
+        'new:1:0:3',
+        'call:1:0:3',
+        'close:1:0:3',
+        'new:2:1:9',
+        'call:2:1:9',
+        'call:2:1:9',
+      ]);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+
+      harness.worker.close();
+      expect(events).toEqual([
+        'new:1:0:3',
+        'call:1:0:3',
+        'close:1:0:3',
+        'new:2:1:9',
+        'call:2:1:9',
+        'call:2:1:9',
+        'close:2:1:9',
+      ]);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('RPC_STATUS_UNAVAILABLE closes RpcSlotClient, disables RPC, and falls back to HostTypeBridge (while RPC_STATUS_FALLBACK keeps client alive)', () => {
+    let constructions = 0;
+    let calls = 0;
+    let closeCalls = 0;
+    let nextStatus = 4; // First call: transient RPC_STATUS_FALLBACK
+
+    class StatusRpcSlotClient implements RpcSlotClient {
+      constructor() {
+        constructions++;
+      }
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 1;
+      }
+      callSync(
+        _reqBuf: Uint8Array,
+        _reqLen: number,
+        _cancelFlag: Int32Array,
+        statusOut: Int32Array,
+      ): Buffer | null {
+        calls++;
+        statusOut[0] = nextStatus;
+        return nextStatus === 0 ? makeTypeReplyBundle(301, 'number') : null;
+      }
+      close() {
+        closeCalls++;
+      }
+    }
+
+    const spy = rs
+      .spyOn(bindingMod, 'getNativeBinding')
+      .mockReturnValue(makeStubBinding({ RpcSlotClient: StatusRpcSlotClient }));
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 5,
+      slot: 0,
+      epoch: 1,
+      slotSize: 4096,
+    });
+    try {
+      // 1. Transient RPC_STATUS_FALLBACK falls back to bridge for this query
+      // without closing or disabling the pinned RpcSlotClient.
+      harness.queueBridgeReply(2, [makeTypeReplyBundle(300, 'string')]);
+      expect(harness.checker.getStringType().id).toBe(300);
+      expect(constructions).toBe(1);
+      expect(calls).toBe(1);
+      expect(closeCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toHaveLength(1);
+
+      // 2. Subsequent query still reuses the same live RpcSlotClient.
+      nextStatus = 0; // RPC_STATUS_OK
+      expect(harness.checker.getNumberType().id).toBe(301);
+      expect(constructions).toBe(1);
+      expect(calls).toBe(2);
+      expect(closeCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+
+      // 3. Permanent RPC_STATUS_UNAVAILABLE closes RpcSlotClient, disables RPC,
+      // and falls back transparently to HostTypeBridge.
+      nextStatus = 5; // RPC_STATUS_UNAVAILABLE
+      harness.queueBridgeReply(3, [makeTypeReplyBundle(302, 'boolean')]);
+      expect(harness.checker.getBooleanType().id).toBe(302);
+      expect(calls).toBe(3);
+      expect(closeCalls).toBe(1);
+      expect(harness.drainBridgeRequests()).toHaveLength(1);
+
+      // 4. Subsequent queries bypass RPC completely and go straight to bridge.
+      harness.queueBridgeReply(4, [makeTypeReplyBundle(303, 'void')]);
+      expect(harness.checker.getVoidType().id).toBe(303);
+      expect(constructions).toBe(1);
+      expect(calls).toBe(3);
+      expect(closeCalls).toBe(1);
+      expect(harness.drainBridgeRequests()).toHaveLength(1);
+
+      // 5. WorkerTypeServices.close() does not double-close an already-closed client.
+      harness.worker.close();
+      expect(closeCalls).toBe(1);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('RPC_STATUS_UNAVAILABLE still closes RpcSlotClient when task cancellation races', () => {
+    let closeCalls = 0;
+    const cancelFlag = new Int32Array(new SharedArrayBuffer(4));
+
+    class CancellingUnavailableClient implements RpcSlotClient {
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 1;
+      }
+      callSync(
+        _reqBuf: Uint8Array,
+        _reqLen: number,
+        flag: Int32Array,
+        statusOut: Int32Array,
+      ): Buffer | null {
+        Atomics.store(flag, 0, 1);
+        statusOut[0] = 5; // RPC_STATUS_UNAVAILABLE
+        return null;
+      }
+      close() {
+        closeCalls++;
+      }
+    }
+
+    const spy = rs
+      .spyOn(bindingMod, 'getNativeBinding')
+      .mockReturnValue(
+        makeStubBinding({ RpcSlotClient: CancellingUnavailableClient }),
+      );
+
+    const harness = setupWorkerRpcHarness(
+      { channelId: 9, slot: 0, epoch: 1, slotSize: 4096 },
+      cancelFlag,
+    );
+    try {
+      expect(() => harness.checker.getStringType()).toThrow(FrameCancelled);
+      expect(closeCalls).toBe(1);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('falls back transparently to stateless rpcCallSync when RpcSlotClient is absent on NativeBinding', () => {
+    const calls: Array<{
+      channelId: number;
+      slot: number;
+      epoch: number;
+      reqLen: number;
+    }> = [];
+    let nextHandle = 400;
+
+    const spy = rs.spyOn(bindingMod, 'getNativeBinding').mockReturnValue(
+      makeStubBinding({
+        RpcSlotClient: undefined,
+        rpcCallSync: (
+          channelId,
+          slot,
+          epoch,
+          _reqBuf,
+          reqLen,
+          _cancelFlag,
+          statusOut,
+        ) => {
+          calls.push({ channelId, slot, epoch, reqLen });
+          statusOut[0] = 0; // RPC_STATUS_OK
+          return makeTypeReplyBundle(nextHandle++, 'string');
+        },
+      }),
+    );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 12,
+      slot: 3,
+      epoch: 4,
+      slotSize: 4096,
+    });
+    try {
+      expect(harness.checker.getStringType().id).toBe(400);
+      expect(harness.checker.getNumberType().id).toBe(401);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(calls).toHaveLength(2);
+      expect(calls[0]).toMatchObject({ channelId: 12, slot: 3, epoch: 4 });
+      expect(calls[1]).toMatchObject({ channelId: 12, slot: 3, epoch: 4 });
+      expect(harness.drainBridgeRequests()).toEqual([]);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('disables RPC and falls back to HostTypeBridge when RpcSlotClient constructor throws on closed/stale channel', () => {
+    let attempts = 0;
+    let statelessCalls = 0;
+
+    class ClosedChannelClient implements RpcSlotClient {
+      constructor() {
+        attempts++;
+        throw Object.assign(new Error('invalid or closed RPC channel'), {
+          code: 'GenericFailure',
+        });
+      }
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 0;
+      }
+      callSync() {
+        return null;
+      }
+      close() {
+        return undefined;
+      }
+    }
+
+    const spy = rs.spyOn(bindingMod, 'getNativeBinding').mockReturnValue(
+      makeStubBinding({
+        RpcSlotClient: ClosedChannelClient,
+        rpcCallSync: () => {
+          statelessCalls++;
+          return null;
+        },
+      }),
+    );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 99,
+      slot: 0,
+      epoch: 1,
+      slotSize: 4096,
+    });
+    try {
+      harness.queueBridgeReply(2, [makeTypeReplyBundle(500, 'string')]);
+      expect(harness.checker.getStringType().id).toBe(500);
+      expect(attempts).toBe(1);
+      expect(statelessCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toHaveLength(1);
+
+      // Subsequent queries must stay disabled without retrying construction or rpcCallSync.
+      harness.queueBridgeReply(3, [makeTypeReplyBundle(501, 'number')]);
+      expect(harness.checker.getNumberType().id).toBe(501);
+      expect(attempts).toBe(1);
+      expect(statelessCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toHaveLength(1);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('does not swallow napi-rs NumberExpected Error thrown by RpcSlotClient constructor or disable RPC', () => {
+    let attempts = 0;
+    let statelessCalls = 0;
+
+    class MissingEpochClient implements RpcSlotClient {
+      constructor() {
+        attempts++;
+        throw Object.assign(
+          new Error(
+            'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+          ),
+          { code: 'NumberExpected' },
+        );
+      }
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 0;
+      }
+      callSync() {
+        return null;
+      }
+      close() {
+        return undefined;
+      }
+    }
+
+    const spy = rs.spyOn(bindingMod, 'getNativeBinding').mockReturnValue(
+      makeStubBinding({
+        RpcSlotClient: MissingEpochClient,
+        rpcCallSync: () => {
+          statelessCalls++;
+          return null;
+        },
+      }),
+    );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 42,
+      slot: 0,
+      epoch: 1,
+      slotSize: 4096,
+    });
+    try {
+      expect(() => harness.checker.getStringType()).toThrow(
+        'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+      );
+      expect(attempts).toBe(1);
+      // RPC must remain enabled (not silently disabled) so the next query also
+      // attempts construction and surfaces the mismatch rather than falling back.
+      expect(() => harness.checker.getNumberType()).toThrow(
+        'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+      );
+      expect(attempts).toBe(2);
+      expect(statelessCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('does not swallow TypeError thrown by RpcSlotClient constructor', () => {
+    class BrokenTypeErrorClient implements RpcSlotClient {
+      constructor() {
+        throw new TypeError('invalid argument type');
+      }
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 0;
+      }
+      callSync() {
+        return null;
+      }
+      close() {
+        return undefined;
+      }
+    }
+
+    const spy = rs
+      .spyOn(bindingMod, 'getNativeBinding')
+      .mockReturnValue(
+        makeStubBinding({ RpcSlotClient: BrokenTypeErrorClient }),
+      );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 42,
+      slot: 0,
+      epoch: 1,
+      slotSize: 4096,
+    });
+    try {
+      expect(() => harness.checker.getStringType()).toThrow(TypeError);
+      expect(harness.drainBridgeRequests()).toEqual([]);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
     }
   });
 });
