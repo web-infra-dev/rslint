@@ -1,6 +1,6 @@
 name: Lint Go
 description: Select affected Go packages and run golangci-lint and go fmt
-# cspell:ignore linkobj PKGDEF
+# cspell:ignore linkobj PKGDEF GOCACHE
 
 inputs:
   go-version:
@@ -93,14 +93,9 @@ runs:
         # Clear leftover entries on persistent self-hosted runners before restoring.
         rm -rf "$cache_dir"
         mkdir -p "$cache_dir"
-        # Self-hosted Linux pods see the shared 192-core host with no CPU quota;
-        # cap concurrency to match Test Go while respecting smaller runners.
-        concurrency=$(nproc 2>/dev/null || echo 16)
-        if [[ ! "$concurrency" =~ ^[0-9]+$ || "$concurrency" -lt 1 ]]; then
-          concurrency=16
-        fi
-        if [[ "$concurrency" -gt 16 ]]; then
-          concurrency=16
+        concurrency=$(nproc)
+        if (( concurrency > GOMAXPROCS )); then
+          concurrency=$GOMAXPROCS
         fi
         echo "cache-dir=$cache_dir" >> "$GITHUB_OUTPUT"
         echo "concurrency=$concurrency" >> "$GITHUB_OUTPUT"
@@ -179,6 +174,11 @@ runs:
       with:
         path: ${{ steps.env.outputs.cache-dir }}
         key: ${{ steps.restore-cache-sh.outputs.cache-primary-key }}
+
+    - name: Report Go build cache size
+      if: always() && steps.env.outcome == 'success'
+      shell: bash
+      run: du -sk "$(go env GOCACHE)"
 
     - name: go fmt
       if: steps.selection.outputs.mode != 'skip'
