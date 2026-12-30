@@ -23,6 +23,7 @@ import { TYPESCRIPT_COMPILER_DATA } from '../languages/js/type-service-compiler-
 import {
   getNativeBinding,
   type NativeBinding,
+  type RpcSlotClient,
   type WorkerRpcDescriptor,
 } from '../native/binding.js';
 import {
@@ -97,15 +98,29 @@ export class WorkerTypeServices {
   private readonly rpcStatusOut = new Int32Array(1);
   private readonly zeroCancelFlag = new Int32Array(1);
   private rpcCallSync?: NativeBinding['rpcCallSync'];
+  private rpcSlotClient?: RpcSlotClient;
   private rpcDisabled = false;
   constructor(
     private readonly parent: MessagePort,
     private rpc?: WorkerRpcDescriptor,
   ) {}
 
+  private closeRpcSlotClient(): void {
+    const client = this.rpcSlotClient;
+    if (!client) return;
+    this.rpcSlotClient = undefined;
+    try {
+      client.close();
+    } catch {
+      // Best-effort detach so stale native handles never block cleanup.
+    }
+  }
+
   attachRpc(rpc: WorkerRpcDescriptor): void {
+    this.closeRpcSlotClient();
     this.rpc = rpc;
     this.rpcReqBuf = undefined;
+    this.rpcCallSync = undefined;
     this.rpcDisabled = false;
   }
 
@@ -257,21 +272,47 @@ export class WorkerTypeServices {
     return session;
   }
 
-  private getRpcCallSync(): NativeBinding['rpcCallSync'] | undefined {
-    if (this.rpcDisabled || !this.rpc) return undefined;
+  private getRpcCaller(
+    rpc: WorkerRpcDescriptor,
+  ): RpcSlotClient | NonNullable<NativeBinding['rpcCallSync']> | undefined {
+    if (this.rpcDisabled) return undefined;
+    if (this.rpcSlotClient) return this.rpcSlotClient;
     if (this.rpcCallSync) return this.rpcCallSync;
+    let binding: NativeBinding;
     try {
-      const fn = getNativeBinding().rpcCallSync;
-      if (typeof fn !== 'function') {
-        this.rpcDisabled = true;
-        return undefined;
-      }
-      this.rpcCallSync = fn;
-      return fn;
+      binding = getNativeBinding();
     } catch {
       this.rpcDisabled = true;
       return undefined;
     }
+    if (typeof binding.RpcSlotClient === 'function') {
+      try {
+        const client = new binding.RpcSlotClient(
+          rpc.channelId,
+          rpc.slot,
+          rpc.epoch,
+        );
+        this.rpcSlotClient = client;
+        return client;
+      } catch (error) {
+        this.closeRpcSlotClient();
+        // Rust's RpcSlotClient constructor only rejects closed/unavailable
+        // channels and invalid/stale slot leases with GenericFailure (Error),
+        // matching RPC_STATUS_UNAVAILABLE. Rethrow TypeError so ABI/argument
+        // bugs are not silently masked.
+        if (error instanceof TypeError) {
+          throw error;
+        }
+        this.rpcDisabled = true;
+        return undefined;
+      }
+    }
+    if (typeof binding.rpcCallSync === 'function') {
+      this.rpcCallSync = binding.rpcCallSync;
+      return binding.rpcCallSync;
+    }
+    this.rpcDisabled = true;
+    return undefined;
   }
 
   /**
@@ -304,11 +345,11 @@ export class WorkerTypeServices {
       !this.rpcDisabled &&
       owner.fileIndex
     ) {
-      const callSync = this.getRpcCallSync();
-      if (callSync) {
-        if (this.bridge) {
-          this.checkBridgeCancel(active, this.bridge.control);
-        }
+      if (this.bridge) {
+        this.checkBridgeCancel(active, this.bridge.control);
+      }
+      const caller = this.getRpcCaller(rpc);
+      if (caller) {
         this.rpcReqBuf ??= new Uint8Array(rpc.slotSize);
         const reqLen = encodeBinaryTypeQuery(
           this.rpcReqBuf,
@@ -317,18 +358,30 @@ export class WorkerTypeServices {
           owner.fileIndex,
         );
         if (reqLen > 0) {
-          const replyBuf = callSync(
-            rpc.channelId,
-            rpc.slot,
-            rpc.epoch,
-            this.rpcReqBuf,
-            reqLen,
-            active.cancelFlag ?? this.zeroCancelFlag,
-            this.rpcStatusOut,
-          );
+          const cancelFlag = active.cancelFlag ?? this.zeroCancelFlag;
+          const replyBuf =
+            typeof caller === 'function'
+              ? caller(
+                  rpc.channelId,
+                  rpc.slot,
+                  rpc.epoch,
+                  this.rpcReqBuf,
+                  reqLen,
+                  cancelFlag,
+                  this.rpcStatusOut,
+                )
+              : caller.callSync(
+                  this.rpcReqBuf,
+                  reqLen,
+                  cancelFlag,
+                  this.rpcStatusOut,
+                );
           const status = this.rpcStatusOut[0];
           if (status === RPC_STATUS_CLOSED) {
             this.retire([session]);
+          } else if (status === RPC_STATUS_UNAVAILABLE) {
+            this.closeRpcSlotClient();
+            this.rpcDisabled = true;
           }
           // Check task/bridge cancellation unconditionally before surfacing
           // RPC_STATUS_CLOSED or RPC_STATUS_ERROR so retired/cancelled tasks
@@ -358,9 +411,6 @@ export class WorkerTypeServices {
                 ? replyBuf.toString('utf8')
                 : 'type service query failed';
             throw new Error(message);
-          }
-          if (status === RPC_STATUS_UNAVAILABLE) {
-            this.rpcDisabled = true;
           }
           // RPC_STATUS_FALLBACK / RPC_STATUS_UNAVAILABLE: transparently fall back.
         }
@@ -562,6 +612,7 @@ export class WorkerTypeServices {
     }
   }
   close(): void {
+    this.closeRpcSlotClient();
     this.retire([...this.sessions.keys()]);
     this.closeBridge();
   }
