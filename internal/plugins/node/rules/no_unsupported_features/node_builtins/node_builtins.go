@@ -264,12 +264,24 @@ func compileBuiltinSpecs(version npmsemver.Range, allowExperimental bool, ignore
 		}
 	}
 
+	eventCount := 0
+	for i := range builtinNodes {
+		if active[i] && events[i] != 0 {
+			eventCount++
+		}
+	}
+	// Copy only active event values into a compact slice so the full temporary
+	// values table can be collected once compiledBuiltinSpecs is cached.
+	compactValues := make([]builtinSpecValue, eventCount)
+	nextValue := 0
 	specs := make([]*referencetracker.TraceSpec[*builtinSpecValue], len(builtinNodes))
 	for i := range builtinNodes {
 		if active[i] {
 			var val *builtinSpecValue
 			if events[i] != 0 {
-				val = &values[i]
+				compactValues[nextValue] = values[i]
+				val = &compactValues[nextValue]
+				nextValue++
 			}
 			specs[i] = &referencetracker.TraceSpec[*builtinSpecValue]{
 				Events: events[i],
@@ -337,6 +349,19 @@ func subtreeHasFilteredEvent(root uint16, baseEvents, events []referencetracker.
 }
 
 func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.EventKind, baseValues []builtinSpecValue) *referencetracker.TraceSpec[*builtinSpecValue] {
+	var countEvents func(uint16) int
+	countEvents = func(idx uint16) int {
+		n := 0
+		if baseEvents[idx] != 0 {
+			n = 1
+		}
+		for _, child := range builtinNodeChildren[idx] {
+			n += countEvents(child)
+		}
+		return n
+	}
+	compactValues := make([]builtinSpecValue, countEvents(alias.target))
+	nextValue := 0
 	var build func(uint16) *referencetracker.TraceSpec[*builtinSpecValue]
 	build = func(idx uint16) *referencetracker.TraceSpec[*builtinSpecValue] {
 		var props map[string]*referencetracker.TraceSpec[*builtinSpecValue]
@@ -353,7 +378,9 @@ func buildUnignoredCycleSpec(alias builtinAlias, baseEvents []referencetracker.E
 		}
 		var val *builtinSpecValue
 		if baseEvents[idx] != 0 {
-			val = &baseValues[idx]
+			compactValues[nextValue] = baseValues[idx]
+			val = &compactValues[nextValue]
+			nextValue++
 		}
 		return &referencetracker.TraceSpec[*builtinSpecValue]{
 			Events:     baseEvents[idx],

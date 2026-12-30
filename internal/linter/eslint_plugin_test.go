@@ -2843,7 +2843,7 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 
 		// Calling WithFrameAttachments on window 0 computes the digest once and
 		// shares it with window 1 (even if batchKey on a copy differs, proving
-		// window 1 reads the cached value instead of recomputing SHA-256).
+		// window 1 reads the cached value instead of recomputing the digest).
 		wire0, frames0 := reqs[0].WithFrameAttachments()
 		if wire0.RuleContextID != wantID || len(frames0) == 0 {
 			t.Fatalf("window 0 WithFrameAttachments = (%q, %d frames), want %q", wire0.RuleContextID, len(frames0), wantID)
