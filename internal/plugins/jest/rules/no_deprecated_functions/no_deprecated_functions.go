@@ -106,17 +106,19 @@ var NoDeprecatedFunctionsRule = rule.Rule{
 					return
 				}
 
-				replacementCallee := replacement
-				last := entries[len(entries)-1]
-
-				if last.Node != nil && (last.Node.Kind == ast.KindStringLiteral || last.Node.Kind == ast.KindNoSubstitutionTemplateLiteral) {
-					replacementCallee = bracketStyleCalleeReplacement(replacement)
-				}
-
-				ruleCtx.ReportNodeWithFixes(
+				ruleCtx.ReportNodeWithDeferredFixes(
 					callee,
 					buildErrorDeprecatedFunctionMessage(chain, replacement),
-					rule.RuleFixReplace(ruleCtx.SourceFile, callee, replacementCallee),
+					func() []rule.RuleFix {
+						replacementCallee := replacement
+						last := entries[len(entries)-1]
+						if last.Node != nil && (last.Node.Kind == ast.KindStringLiteral || last.Node.Kind == ast.KindNoSubstitutionTemplateLiteral) {
+							replacementCallee = bracketStyleCalleeReplacement(replacement)
+						}
+						return []rule.RuleFix{
+							rule.RuleFixReplace(ruleCtx.SourceFile, callee, replacementCallee),
+						}
+					},
 				)
 			},
 		}

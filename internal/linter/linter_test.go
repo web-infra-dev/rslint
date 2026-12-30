@@ -792,8 +792,12 @@ func TestRuleContextReporterPreservesDiagnosticSemantics(t *testing.T) {
 				Run: func(ctx rule.RuleContext) rule.RuleListeners {
 					ctx.ReportNode(blockedNode, message("disabled"))
 					ctx.ReportRange(explicitRange, message("range"))
-					ctx.ReportRangeWithFixes(explicitRange, message("range-fixes"), fix)
-					ctx.ReportRangeWithSuggestions(explicitRange, message("range-suggestions"), suggestion)
+					ctx.ReportRangeWithDeferredFixes(explicitRange, message("range-fixes"), func() []rule.RuleFix {
+						return []rule.RuleFix{fix}
+					})
+					ctx.ReportRangeWithDeferredSuggestions(explicitRange, message("range-suggestions"), func() []rule.RuleSuggestion {
+						return []rule.RuleSuggestion{suggestion}
+					})
 					ctx.ReportRangeWithDeferredFixesAndSuggestions(
 						explicitRange,
 						message("range-combined"),
@@ -807,8 +811,12 @@ func TestRuleContextReporterPreservesDiagnosticSemantics(t *testing.T) {
 						func() []rule.RuleSuggestion { return emptySuggestions },
 					)
 					ctx.ReportNode(targetNode, message("node"))
-					ctx.ReportNodeWithFixes(targetNode, message("node-empty-fixes"))
-					ctx.ReportNodeWithSuggestions(targetNode, message("node-empty-suggestions"))
+					ctx.ReportNodeWithDeferredFixes(targetNode, message("node-empty-fixes"), func() []rule.RuleFix {
+						return emptyFixes
+					})
+					ctx.ReportNodeWithDeferredSuggestions(targetNode, message("node-empty-suggestions"), func() []rule.RuleSuggestion {
+						return emptySuggestions
+					})
 					ctx.ReportNodeWithDeferredFixesAndSuggestions(
 						targetNode,
 						message("node-empty-combined"),
@@ -852,8 +860,8 @@ func TestRuleContextReporterPreservesDiagnosticSemantics(t *testing.T) {
 		{id: "range-combined", textRange: explicitRange, hasFixes: true, fixes: []rule.RuleFix{fix}, hasSuggestions: true, suggestions: []rule.RuleSuggestion{suggestion}},
 		{id: "range-empty-combined", textRange: explicitRange},
 		{id: "node", textRange: nodeRange},
-		{id: "node-empty-fixes", textRange: nodeRange, hasFixes: true},
-		{id: "node-empty-suggestions", textRange: nodeRange, hasSuggestions: true},
+		{id: "node-empty-fixes", textRange: nodeRange},
+		{id: "node-empty-suggestions", textRange: nodeRange},
 		{id: "node-empty-combined", textRange: nodeRange},
 	}
 	if len(diagnostics) != len(expected) {

@@ -123,7 +123,9 @@ var EmptyBraceSpacesRule = rule.Rule{
 				return
 			}
 
-			ctx.ReportRangeWithFixes(inner, messageEmptyBraceSpaces, rule.RuleFixRemoveRange(inner))
+			ctx.ReportRangeWithDeferredFixes(inner, messageEmptyBraceSpaces, func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixRemoveRange(inner)}
+			})
 		}
 
 		return rule.RuleListeners{

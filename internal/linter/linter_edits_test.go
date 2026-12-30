@@ -272,11 +272,11 @@ func TestRunLinterDeferredBuilderMayDeclineArtifact(t *testing.T) {
 	}
 }
 
-func TestRunLinterLegacyReportsRespectEditDemand(t *testing.T) {
-	program, paths := createTestProgramWithFiles(t, map[string]string{"legacy.ts": "const value = 1;\n"})
-	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["legacy.ts"]))
+func TestRunLinterDeferredReportsRespectEditDemand(t *testing.T) {
+	program, paths := createTestProgramWithFiles(t, map[string]string{"deferred.ts": "const value = 1;\n"})
+	sourceFile := program.GetSourceFile(tspath.RootedFilePathFromAbsolute(paths["deferred.ts"]))
 	if sourceFile == nil || sourceFile.Statements == nil || len(sourceFile.Statements.Nodes) != 1 {
-		t.Fatal("legacy fixture did not parse into one statement")
+		t.Fatal("deferred fixture did not parse into one statement")
 	}
 	node := sourceFile.Statements.Nodes[0]
 	textRange := utils.TrimNodeTextRange(sourceFile, node)
@@ -305,21 +305,21 @@ func TestRunLinterLegacyReportsRespectEditDemand(t *testing.T) {
 			lintPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
 				Programs:         programs,
 				SingleThreaded:   true,
-				TargetsByProgram: [][]string{{paths["legacy.ts"]}},
+				TargetsByProgram: [][]string{{paths["deferred.ts"]}},
 				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{
-						Name:     "legacy-report",
+						Name:     "deferred-report",
 						Severity: rule.SeverityWarning,
 						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							ctx.ReportNodeWithFixes(
+							ctx.ReportNodeWithDeferredFixes(
 								node,
-								rule.RuleMessage{Id: "legacy-fix", Description: "legacy fix"},
-								fix,
+								rule.RuleMessage{Id: "deferred-fix", Description: "deferred fix"},
+								func() []rule.RuleFix { return []rule.RuleFix{fix} },
 							)
-							ctx.ReportNodeWithSuggestions(
+							ctx.ReportNodeWithDeferredSuggestions(
 								node,
-								rule.RuleMessage{Id: "legacy-suggestion", Description: "legacy suggestion"},
-								suggestion,
+								rule.RuleMessage{Id: "deferred-suggestion", Description: "deferred suggestion"},
+								func() []rule.RuleSuggestion { return []rule.RuleSuggestion{suggestion} },
 							)
 							ctx.ReportNodeWithDeferredFixesAndSuggestions(
 								node,
@@ -347,10 +347,10 @@ func TestRunLinterLegacyReportsRespectEditDemand(t *testing.T) {
 				t.Fatalf("diagnostics = %d, want 3", len(got))
 			}
 			if (got[0].FixesPtr != nil) != testCase.wantFixes || got[0].Suggestions != nil {
-				t.Errorf("legacy fix edit presence = (%v, %v), want (%v, false)", got[0].FixesPtr != nil, got[0].Suggestions != nil, testCase.wantFixes)
+				t.Errorf("deferred fix edit presence = (%v, %v), want (%v, false)", got[0].FixesPtr != nil, got[0].Suggestions != nil, testCase.wantFixes)
 			}
 			if got[1].FixesPtr != nil || (got[1].Suggestions != nil) != testCase.wantSuggestions {
-				t.Errorf("legacy suggestion edit presence = (%v, %v), want (false, %v)", got[1].FixesPtr != nil, got[1].Suggestions != nil, testCase.wantSuggestions)
+				t.Errorf("deferred suggestion edit presence = (%v, %v), want (false, %v)", got[1].FixesPtr != nil, got[1].Suggestions != nil, testCase.wantSuggestions)
 			}
 			if (got[2].FixesPtr != nil) != testCase.wantFixes {
 				t.Errorf("combined fix presence = %v, want %v", got[2].FixesPtr != nil, testCase.wantFixes)

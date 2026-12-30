@@ -138,11 +138,15 @@ var ValidTypeofRule = rule.Rule{
 						if opts.requireStringLiterals {
 							msg = notStringMsg()
 						}
-						ctx.ReportNodeWithSuggestions(sibling, msg, rule.RuleSuggestion{
-							Message: suggestStringMsg(),
-							FixesArr: []rule.RuleFix{
-								rule.RuleFixReplace(ctx.SourceFile, sibling, `"undefined"`),
-							},
+						ctx.ReportNodeWithDeferredSuggestions(sibling, msg, func() []rule.RuleSuggestion {
+							return []rule.RuleSuggestion{
+								{
+									Message: suggestStringMsg(),
+									FixesArr: []rule.RuleFix{
+										rule.RuleFixReplace(ctx.SourceFile, sibling, `"undefined"`),
+									},
+								},
+							}
 						})
 					} else if opts.requireStringLiterals {
 						// Any other identifier (including shadowed `undefined`)

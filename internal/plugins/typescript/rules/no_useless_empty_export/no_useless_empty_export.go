@@ -308,10 +308,12 @@ var NoUselessEmptyExportRule = rule.CreateRule(rule.Rule{
 		// If there are other exports, report the empty exports as useless
 		if hasOtherExports {
 			for _, emptyExport := range emptyExports {
-				ctx.ReportNodeWithFixes(emptyExport, rule.RuleMessage{
+				ctx.ReportNodeWithDeferredFixes(emptyExport, rule.RuleMessage{
 					Id:          "uselessExport",
 					Description: "Empty export does nothing and can be removed.",
-				}, rule.RuleFixRemove(ctx.SourceFile, emptyExport))
+				}, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, emptyExport)}
+				})
 			}
 		}
 

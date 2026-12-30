@@ -128,32 +128,26 @@ func checkBinaryExpression(ctx rule.RuleContext, node *ast.Node, opts options) {
 	message := messageNoInstanceofBuiltins()
 	switch {
 	case constructorName == "Array":
-		ctx.ReportNodeWithFixes(
-			node,
-			message,
-			replaceWithFunctionCall(ctx.SourceFile, binary, "Array.isArray")...,
-		)
+		ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+			return replaceWithFunctionCall(ctx.SourceFile, binary, "Array.isArray")
+		})
 	case constructorName == "Error" && opts.useErrorIsError:
-		ctx.ReportNodeWithFixes(
-			node,
-			message,
-			replaceWithFunctionCall(ctx.SourceFile, binary, "Error.isError")...,
-		)
+		ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+			return replaceWithFunctionCall(ctx.SourceFile, binary, "Error.isError")
+		})
 	case constructorName == "Function":
-		ctx.ReportNodeWithFixes(
-			node,
-			message,
-			replaceWithTypeOfExpression(ctx.SourceFile, binary, constructorName)...,
-		)
+		ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+			return replaceWithTypeOfExpression(ctx.SourceFile, binary, constructorName)
+		})
 	case primitiveWrappers.Has(constructorName):
-		ctx.ReportNodeWithSuggestions(
-			node,
-			message,
-			rule.RuleSuggestion{
-				Message:  messageSwitchToTypeOf(constructorName),
-				FixesArr: replaceWithTypeOfExpression(ctx.SourceFile, binary, constructorName),
-			},
-		)
+		ctx.ReportNodeWithDeferredSuggestions(node, message, func() []rule.RuleSuggestion {
+			return []rule.RuleSuggestion{
+				{
+					Message:  messageSwitchToTypeOf(constructorName),
+					FixesArr: replaceWithTypeOfExpression(ctx.SourceFile, binary, constructorName),
+				},
+			}
+		})
 	case opts.forbids(constructorName):
 		ctx.ReportNode(node, message)
 	}

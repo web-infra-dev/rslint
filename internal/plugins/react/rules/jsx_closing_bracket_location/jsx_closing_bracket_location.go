@@ -248,8 +248,6 @@ var JsxClosingBracketLocationRule = rule.Rule{
 				}
 			}
 
-			fix := buildFix(text, info, expectedLocation, expectedNextLine, correctColumn, lineStarts, elemEnd, tagTrimmed.End(), selfClosing)
-
 			msg := rule.RuleMessage{
 				Id:          "bracketLocation",
 				Description: fmt.Sprintf("The closing bracket must be %s%s", locationDesc, details),
@@ -261,11 +259,13 @@ var JsxClosingBracketLocationRule = rule.Rule{
 			}
 			reportRange := core.NewTextRange(closingPos, closingEnd)
 
-			if fix != nil {
-				ruleCtx.ReportRangeWithFixes(reportRange, msg, *fix)
-			} else {
-				ruleCtx.ReportRange(reportRange, msg)
-			}
+			ruleCtx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {
+				fix := buildFix(text, info, expectedLocation, expectedNextLine, correctColumn, lineStarts, elemEnd, tagTrimmed.End(), selfClosing)
+				if fix == nil {
+					return nil
+				}
+				return []rule.RuleFix{*fix}
+			})
 		}
 
 		return rule.RuleListeners{

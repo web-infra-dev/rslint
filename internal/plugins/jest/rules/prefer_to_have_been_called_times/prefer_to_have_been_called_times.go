@@ -117,21 +117,23 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 				}
 				message := buildPreferMatcherMessage()
 
-				matcherFix, ok := jestUtils.ReplaceMemberNameFix(
-					ruleCtx,
-					jestFnCall.MatcherEntry,
-					"toHaveBeenCalledTimes",
-				)
-				if !ok {
-					ruleCtx.ReportNode(reportNode, message)
-					return
-				}
-
-				ruleCtx.ReportNodeWithFixes(
+				ruleCtx.ReportNodeWithDeferredFixes(
 					reportNode,
 					message,
-					rule.RuleFixRemoveRange(core.NewTextRange(inner.End(), unwrappedArg.End())),
-					matcherFix,
+					func() []rule.RuleFix {
+						matcherFix, ok := jestUtils.ReplaceMemberNameFix(
+							ruleCtx,
+							jestFnCall.MatcherEntry,
+							"toHaveBeenCalledTimes",
+						)
+						if !ok {
+							return nil
+						}
+						return []rule.RuleFix{
+							rule.RuleFixRemoveRange(core.NewTextRange(inner.End(), unwrappedArg.End())),
+							matcherFix,
+						}
+					},
 				)
 			},
 		}

@@ -123,10 +123,11 @@ var PreferTsExpectErrorRule = rule.CreateRule(rule.Rule{
 				continue
 			}
 
-			fixRange := core.NewTextRange(comment.Pos()+start, comment.Pos()+end)
-			fix := rule.RuleFixReplaceRange(fixRange, tsExpectErrorDirective)
 			commentRange := core.NewTextRange(comment.Pos(), comment.End())
-			ctx.ReportRangeWithFixes(commentRange, buildPreferExpectErrorMessage(), fix)
+			ctx.ReportRangeWithDeferredFixes(commentRange, buildPreferExpectErrorMessage(), func() []rule.RuleFix {
+				fixRange := core.NewTextRange(comment.Pos()+start, comment.Pos()+end)
+				return []rule.RuleFix{rule.RuleFixReplaceRange(fixRange, tsExpectErrorDirective)}
+			})
 		}
 
 		return rule.RuleListeners{}

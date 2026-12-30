@@ -759,10 +759,9 @@ func reportViolations(ctx rule.RuleContext, cs *classScope) {
 		// Build the report range: from start of member to end of name
 		memberRange := getMemberHeadRange(ctx, violatingNode, nameNode)
 
-		// Build fixes
-		fixes := buildFixes(ctx, cs, violatingNode, nameNode)
-
-		ctx.ReportRangeWithFixes(memberRange, messagePreferReadonly(nameText), fixes...)
+		ctx.ReportRangeWithDeferredFixes(memberRange, messagePreferReadonly(nameText), func() []rule.RuleFix {
+			return buildFixes(ctx, cs, violatingNode, nameNode)
+		})
 	}
 }
 

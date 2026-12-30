@@ -739,10 +739,12 @@ func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if standardName != "" && standardName != name {
 				// Close match: report with suggestion + autofix that rewrites
 				// the attribute name node directly.
-				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          "unknownPropWithStandardName",
 					Description: "Unknown property '" + actualName + "' found, use '" + standardName + "' instead",
-				}, rule.RuleFixReplace(ruleCtx.SourceFile, attr.Name(), standardName))
+				}, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, attr.Name(), standardName)}
+				})
 				return
 			}
 			ruleCtx.ReportNode(node, rule.RuleMessage{

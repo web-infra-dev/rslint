@@ -74,7 +74,9 @@ func TestAutofixTerminalCommitErrorReturnsConfirmedExternalState(t *testing.T) {
 				RulesForFile: func(source *ast.SourceFile) []rule.ConfiguredRule {
 					return []rule.ConfiguredRule{{Name: "native/fix", Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 						textRange := core.NewTextRange(0, len(source.Text()))
-						ruleCtx.ReportRangeWithFixes(textRange, rule.RuleMessage{Description: "fix"}, rule.RuleFix{Range: textRange, Text: "fixed"})
+						ruleCtx.ReportRangeWithDeferredFixes(textRange, rule.RuleMessage{Description: "fix"}, func() []rule.RuleFix {
+							return []rule.RuleFix{{Range: textRange, Text: "fixed"}}
+						})
 						return nil
 					}}}
 				},

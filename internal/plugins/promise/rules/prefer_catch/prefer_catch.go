@@ -45,22 +45,22 @@ var PreferCatchRule = rule.Rule{
 				}
 
 				sf := ruleCtx.SourceFile
-				msg := buildPreferCatchToThenMessage()
+				ruleCtx.ReportNodeWithDeferredFixes(thenName, buildPreferCatchToThenMessage(), func() []rule.RuleFix {
+					firstArg := ast.SkipOuterExpressions(args[0], skipTransparent)
+					isNullOrUndef := firstArg.Kind == ast.KindNullKeyword ||
+						(ast.IsIdentifier(firstArg) && firstArg.AsIdentifier().Text == "undefined")
 
-				firstArg := ast.SkipOuterExpressions(args[0], skipTransparent)
-				isNullOrUndef := firstArg.Kind == ast.KindNullKeyword ||
-					(ast.IsIdentifier(firstArg) && firstArg.AsIdentifier().Text == "undefined")
+					if isNullOrUndef {
+						// hey.then(null, fn2) → hey.catch(fn2)
+						// Remove from start of arg0 to start of arg1 (removes "null, " with trailing whitespace)
+						removeStart := utils.TrimNodeTextRange(sf, args[0]).Pos()
+						removeEnd := utils.TrimNodeTextRange(sf, args[1]).Pos()
+						return []rule.RuleFix{
+							rule.RuleFixRemoveRange(core.NewTextRange(removeStart, removeEnd)),
+							rule.RuleFixReplace(sf, thenName, "catch"),
+						}
+					}
 
-				if isNullOrUndef {
-					// hey.then(null, fn2) → hey.catch(fn2)
-					// Remove from start of arg0 to start of arg1 (removes "null, " with trailing whitespace)
-					removeStart := utils.TrimNodeTextRange(sf, args[0]).Pos()
-					removeEnd := utils.TrimNodeTextRange(sf, args[1]).Pos()
-					ruleCtx.ReportNodeWithFixes(thenName, msg,
-						rule.RuleFixRemoveRange(core.NewTextRange(removeStart, removeEnd)),
-						rule.RuleFixReplace(sf, thenName, "catch"),
-					)
-				} else {
 					// hey.then(fn1, fn2) → hey.catch(fn2).then(fn1)
 					// Get text of arg1 stripping outer parens to match ESLint's getText behavior
 					innerArg1 := ast.SkipOuterExpressions(args[1], skipTransparent)
@@ -69,11 +69,11 @@ var PreferCatchRule = rule.Rule{
 					// between arg0 and the comma (e.g. a trailing comment) is kept.
 					commaStart := scanner.GetRangeOfTokenAtPosition(sf, args[0].End()).Pos()
 					removeRange := core.NewTextRange(commaStart, args[1].End())
-					ruleCtx.ReportNodeWithFixes(thenName, msg,
+					return []rule.RuleFix{
 						rule.RuleFixRemoveRange(removeRange),
 						rule.RuleFixInsertBefore(sf, thenName, "catch("+catcherText+")."),
-					)
-				}
+					}
+				})
 			},
 		}
 	},

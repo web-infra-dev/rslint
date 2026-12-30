@@ -851,14 +851,18 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 			questionDotRange := utils.TrimNodeTextRange(ctx.SourceFile, questionDotToken)
 
-			ctx.ReportRangeWithSuggestions(
+			ctx.ReportRangeWithDeferredSuggestions(
 				questionDotRange,
 				buildNeverOptionalChainMessage(),
-				rule.RuleSuggestion{
-					Message: buildSuggestRemoveOptionalChainMessage(),
-					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplaceRange(questionDotRange, fix),
-					},
+				func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{
+						{
+							Message: buildSuggestRemoveOptionalChainMessage(),
+							FixesArr: []rule.RuleFix{
+								rule.RuleFixReplaceRange(questionDotRange, fix),
+							},
+						},
+					}
 				},
 			)
 		}

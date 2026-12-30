@@ -2686,7 +2686,9 @@ func TestValidExpectMultiRuleAtomicSyncAutofix(t *testing.T) {
 									return
 								}
 								r := utils.TrimNodeTextRange(ctx.SourceFile, params[0])
-								ctx.ReportNodeWithFixes(params[0], rule.RuleMessage{Id: "parens", Description: "wrap"}, rule.RuleFixReplaceRange(r, "("+ctx.SourceFile.Text()[r.Pos():r.End()]+")"))
+								ctx.ReportNodeWithDeferredFixes(params[0], rule.RuleMessage{Id: "parens", Description: "wrap"}, func() []rule.RuleFix {
+									return []rule.RuleFix{rule.RuleFixReplaceRange(r, "("+ctx.SourceFile.Text()[r.Pos():r.End()]+")")}
+								})
 							},
 						}
 					},

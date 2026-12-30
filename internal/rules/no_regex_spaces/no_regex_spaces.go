@@ -93,11 +93,14 @@ func reportAndMaybeFix(ctx rule.RuleContext, reportNode *ast.Node, pattern, rawP
 			Description: fmt.Sprintf("Spaces are hard to count. Use {%d}.", length),
 		}
 		if pattern == rawPattern {
-			fix := rule.RuleFixReplaceRange(
-				core.NewTextRange(rawPatternStart+index, rawPatternStart+index+length),
-				fmt.Sprintf(" {%d}", length),
-			)
-			ctx.ReportNodeWithFixes(reportNode, msg, fix)
+			ctx.ReportNodeWithDeferredFixes(reportNode, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{
+					rule.RuleFixReplaceRange(
+						core.NewTextRange(rawPatternStart+index, rawPatternStart+index+length),
+						fmt.Sprintf(" {%d}", length),
+					),
+				}
+			})
 		} else {
 			ctx.ReportNode(reportNode, msg)
 		}

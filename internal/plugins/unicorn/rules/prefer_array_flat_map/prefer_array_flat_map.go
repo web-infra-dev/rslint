@@ -84,10 +84,12 @@ var PreferArrayFlatMapRule = rule.Rule{
 				}
 
 				reportRange := utils.TrimNodeTextRange(ruleCtx.SourceFile, mapCall.Property).WithEnd(node.End())
-				ruleCtx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithDeferredFixes(
 					reportRange,
 					preferArrayFlatMapMessage,
-					buildFixes(ruleCtx.SourceFile, flatCall, mapCall)...,
+					func() []rule.RuleFix {
+						return buildFixes(ruleCtx.SourceFile, flatCall, mapCall)
+					},
 				)
 			},
 		}

@@ -125,15 +125,19 @@ func TestRunRuleTesterParseCacheIsolation(t *testing.T) {
 				ast.KindIdentifier: func(node *ast.Node) {
 					switch node.AsIdentifier().Text {
 					case "step1":
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 							Id:          "fixStep",
 							Description: "replace step1",
-						}, rule.RuleFixReplace(ctx.SourceFile, node, "step2"))
+						}, func() []rule.RuleFix {
+							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "step2")}
+						})
 					case "step2":
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 							Id:          "fixStep",
 							Description: "replace step2",
-						}, rule.RuleFixReplace(ctx.SourceFile, node, "done"))
+						}, func() []rule.RuleFix {
+							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "done")}
+						})
 					}
 				},
 			}

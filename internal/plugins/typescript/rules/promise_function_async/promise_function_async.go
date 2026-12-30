@@ -415,33 +415,35 @@ func buildListeners(ctx rule.RuleContext, compiled compiledOptions) rule.RuleLis
 			return
 		}
 
-		insertAt := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
-		text := "async "
-		if ast.IsFunctionDeclaration(node) {
-			// Export modifiers belong to ESTree's wrapper, not the function.
-			insertAt = utils.FindFunctionKeywordPos(ctx.SourceFile, node)
-		} else if ast.IsMethodDeclaration(node) {
-			insertAt = utils.TrimNodeTextRange(ctx.SourceFile, node.Name()).Pos()
-		}
-		if previous, ok := utils.TokenBeforePosition(ctx.SourceFile, insertAt); ok {
-			needsSpace := previous.End == insertAt && !utils.CanTokenTextsBeAdjacent(previous.Text, text)
-			if ast.IsMethodDeclaration(node) {
-				// Retain upstream's method formatting. Comments alone do not
-				// count as whitespace, but gaps around them do.
-				end := previous.End
-				comments := ctx.Comments.All()
-				i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
-				for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
-					end = comments[i].End()
+		ctx.ReportRangeWithDeferredFixes(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage(), func() []rule.RuleFix {
+			insertAt := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+			text := "async "
+			if ast.IsFunctionDeclaration(node) {
+				// Export modifiers belong to ESTree's wrapper, not the function.
+				insertAt = utils.FindFunctionKeywordPos(ctx.SourceFile, node)
+			} else if ast.IsMethodDeclaration(node) {
+				insertAt = utils.TrimNodeTextRange(ctx.SourceFile, node.Name()).Pos()
+			}
+			if previous, ok := utils.TokenBeforePosition(ctx.SourceFile, insertAt); ok {
+				needsSpace := previous.End == insertAt && !utils.CanTokenTextsBeAdjacent(previous.Text, text)
+				if ast.IsMethodDeclaration(node) {
+					// Retain upstream's method formatting. Comments alone do not
+					// count as whitespace, but gaps around them do.
+					end := previous.End
+					comments := ctx.Comments.All()
+					i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
+					for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
+						end = comments[i].End()
+					}
+					needsSpace = end == insertAt
 				}
-				needsSpace = end == insertAt
+				if needsSpace {
+					text = " " + text
+				}
 			}
-			if needsSpace {
-				text = " " + text
-			}
-		}
-		insertion := node.Loc.WithPos(insertAt).WithEnd(insertAt)
-		ctx.ReportRangeWithFixes(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage(), rule.RuleFixReplaceRange(insertion, text))
+			insertion := node.Loc.WithPos(insertAt).WithEnd(insertAt)
+			return []rule.RuleFix{rule.RuleFixReplaceRange(insertion, text)}
+		})
 	}
 
 	if opts.CheckArrowFunctions {

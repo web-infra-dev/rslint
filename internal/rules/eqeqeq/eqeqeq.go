@@ -90,18 +90,32 @@ func reportEqeqeq(ctx rule.RuleContext, operatorToken *ast.Node, left, right *as
 		Id:          "unexpected",
 		Description: "Expected '" + expectedOperator + "' and instead saw '" + actualOperator + "'.",
 	}
-	suggestionMsg := rule.RuleMessage{
-		Id:          "replaceOperator",
-		Description: "Use '" + expectedOperator + "' instead of '" + actualOperator + "'.",
-	}
-	opRange := core.NewTextRange(
-		utils.TrimNodeTextRange(ctx.SourceFile, operatorToken).Pos(),
-		operatorToken.End(),
-	)
-	fix := rule.RuleFixReplaceRange(opRange, expectedOperator)
 	canAutofix := isTypeOf(left) || isTypeOf(right) || areLiteralsAndSameType(left, right)
-
-	rule.ReportNodeWithFixesOrSuggestions(ctx, operatorToken, canAutofix, msg, suggestionMsg, fix)
+	if canAutofix {
+		ctx.ReportNodeWithDeferredFixes(operatorToken, msg, func() []rule.RuleFix {
+			opRange := core.NewTextRange(
+				utils.TrimNodeTextRange(ctx.SourceFile, operatorToken).Pos(),
+				operatorToken.End(),
+			)
+			return []rule.RuleFix{rule.RuleFixReplaceRange(opRange, expectedOperator)}
+		})
+		return
+	}
+	ctx.ReportNodeWithDeferredSuggestions(operatorToken, msg, func() []rule.RuleSuggestion {
+		opRange := core.NewTextRange(
+			utils.TrimNodeTextRange(ctx.SourceFile, operatorToken).Pos(),
+			operatorToken.End(),
+		)
+		return []rule.RuleSuggestion{
+			{
+				Message: rule.RuleMessage{
+					Id:          "replaceOperator",
+					Description: "Use '" + expectedOperator + "' instead of '" + actualOperator + "'.",
+				},
+				FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(opRange, expectedOperator)},
+			},
+		}
+	})
 }
 
 // eqeqeqOptions holds parsed options for the rule.

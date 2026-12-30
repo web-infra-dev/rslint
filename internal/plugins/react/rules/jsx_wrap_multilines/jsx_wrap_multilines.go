@@ -137,37 +137,41 @@ var JsxWrapMultilinesRule = rule.Rule{
 			}
 
 			wrapped := isWrappedInParens(jsxNode)
-			jsxTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode)
 
 			switch setting {
 			case "parens":
 				if !wrapped {
-					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(jsxNode, rule.RuleMessage{
 						Id:          "missingParens",
 						Description: "Missing parentheses around multilines JSX",
-					},
-						rule.RuleFix{Text: "(", Range: core.NewTextRange(jsxTrimmed.Pos(), jsxTrimmed.Pos())},
-						rule.RuleFix{Text: ")", Range: core.NewTextRange(jsxTrimmed.End(), jsxTrimmed.End())},
-					)
+					}, func() []rule.RuleFix {
+						jsxTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode)
+						return []rule.RuleFix{
+							{Text: "(", Range: core.NewTextRange(jsxTrimmed.Pos(), jsxTrimmed.Pos())},
+							{Text: ")", Range: core.NewTextRange(jsxTrimmed.End(), jsxTrimmed.End())},
+						}
+					})
 				}
 			case "parens-new-line":
 				if !wrapped {
-					// Get indentation of the JSX node's line
-					jsxLine := scanner.ComputeLineOfPosition(lineStarts, jsxTrimmed.Pos())
-					jsxLineStart := int(lineStarts[jsxLine])
-					indentEnd := jsxLineStart
-					for indentEnd < jsxTrimmed.Pos() && (text[indentEnd] == ' ' || text[indentEnd] == '\t') {
-						indentEnd++
-					}
-					outerIndent := text[jsxLineStart:indentEnd]
-
-					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(jsxNode, rule.RuleMessage{
 						Id:          "missingParens",
 						Description: "Missing parentheses around multilines JSX",
-					},
-						rule.RuleFix{Text: "(\n" + outerIndent, Range: core.NewTextRange(jsxTrimmed.Pos(), jsxTrimmed.Pos())},
-						rule.RuleFix{Text: "\n" + outerIndent + ")", Range: core.NewTextRange(jsxTrimmed.End(), jsxTrimmed.End())},
-					)
+					}, func() []rule.RuleFix {
+						jsxTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode)
+						// Get indentation of the JSX node's line
+						jsxLine := scanner.ComputeLineOfPosition(lineStarts, jsxTrimmed.Pos())
+						jsxLineStart := int(lineStarts[jsxLine])
+						indentEnd := jsxLineStart
+						for indentEnd < jsxTrimmed.Pos() && (text[indentEnd] == ' ' || text[indentEnd] == '\t') {
+							indentEnd++
+						}
+						outerIndent := text[jsxLineStart:indentEnd]
+						return []rule.RuleFix{
+							{Text: "(\n" + outerIndent, Range: core.NewTextRange(jsxTrimmed.Pos(), jsxTrimmed.Pos())},
+							{Text: "\n" + outerIndent + ")", Range: core.NewTextRange(jsxTrimmed.End(), jsxTrimmed.End())},
+						}
+					})
 				} else if !isParensOnSeparateLines(jsxNode) {
 					ruleCtx.ReportNode(jsxNode, rule.RuleMessage{
 						Id:          "parensOnNewLines",
@@ -176,14 +180,18 @@ var JsxWrapMultilinesRule = rule.Rule{
 				}
 			case "never":
 				if wrapped {
-					parenNode := jsxNode.Parent
-					parenTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, parenNode)
-					ruleCtx.ReportNodeWithFixes(jsxNode, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(jsxNode, rule.RuleMessage{
 						Id:          "extraParens",
 						Description: "Expected no parentheses around multilines JSX",
-					}, rule.RuleFix{
-						Text:  text[jsxTrimmed.Pos():jsxTrimmed.End()],
-						Range: core.NewTextRange(parenTrimmed.Pos(), parenTrimmed.End()),
+					}, func() []rule.RuleFix {
+						jsxTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode)
+						parenTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, jsxNode.Parent)
+						return []rule.RuleFix{
+							{
+								Text:  text[jsxTrimmed.Pos():jsxTrimmed.End()],
+								Range: core.NewTextRange(parenTrimmed.Pos(), parenTrimmed.End()),
+							},
+						}
 					})
 				}
 			}

@@ -876,19 +876,15 @@ var ObjectShorthandRule = rule.Rule{
 						if !applyNever && opts.avoidQuotes {
 							msg = msgExpectedLiteralMethodLongform
 						}
-						if fixes := fixMethodToLongform(node); fixes != nil {
-							ctx.ReportNodeWithFixes(node, msg, fixes...)
-						} else {
-							ctx.ReportNode(node, msg)
-						}
+						ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+							return fixMethodToLongform(node)
+						})
 					}
 				} else if applyNever {
 					// `{ x }` → `{ x: x }`
-					if fixes := fixPropertyToLongform(node); fixes != nil {
-						ctx.ReportNodeWithFixes(node, msgExpectedPropertyLongform, fixes...)
-					} else {
-						ctx.ReportNode(node, msgExpectedPropertyLongform)
-					}
+					ctx.ReportNodeWithDeferredFixes(node, msgExpectedPropertyLongform, func() []rule.RuleFix {
+						return fixPropertyToLongform(node)
+					})
 				}
 				return
 			}
@@ -991,11 +987,9 @@ var ObjectShorthandRule = rule.Rule{
 				if hasJSDocTypeAnnotationInside(sourceText, node, false /*strict*/) {
 					return
 				}
-				if fixes := fixShorthandProperty(node, valueIdent.Text); fixes != nil {
-					ctx.ReportNodeWithFixes(node, msgExpectedPropertyShorthand, fixes...)
-				} else {
-					ctx.ReportNode(node, msgExpectedPropertyShorthand)
-				}
+				ctx.ReportNodeWithDeferredFixes(node, msgExpectedPropertyShorthand, func() []rule.RuleFix {
+					return fixShorthandProperty(node, valueIdent.Text)
+				})
 			case ast.KindStringLiteral:
 				if nameNode.AsStringLiteral().Text != valueIdent.Text {
 					return
@@ -1008,11 +1002,9 @@ var ObjectShorthandRule = rule.Rule{
 				if hasJSDocTypeAnnotationInside(sourceText, node, true /*strict*/) {
 					return
 				}
-				if fixes := fixShorthandProperty(node, valueIdent.Text); fixes != nil {
-					ctx.ReportNodeWithFixes(node, msgExpectedPropertyShorthand, fixes...)
-				} else {
-					ctx.ReportNode(node, msgExpectedPropertyShorthand)
-				}
+				ctx.ReportNodeWithDeferredFixes(node, msgExpectedPropertyShorthand, func() []rule.RuleFix {
+					return fixShorthandProperty(node, valueIdent.Text)
+				})
 			}
 		}
 

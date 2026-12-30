@@ -467,15 +467,6 @@ func splitNonEmpty(s, sep string) []string {
 	return out
 }
 
-func reportWithOptionalFix(ctx rule.RuleContext, node *ast.Node, messageId, description string, fix *rule.RuleFix) {
-	msg := rule.RuleMessage{Id: messageId, Description: description}
-	if fix != nil {
-		ctx.ReportNodeWithFixes(node, msg, *fix)
-		return
-	}
-	ctx.ReportNode(node, msg)
-}
-
 var JsxNoTargetBlankRule = rule.Rule{
 	Name:   "react/jsx-no-target-blank",
 	Schema: rule.NewSchema(schemaJSON),
@@ -553,8 +544,17 @@ var JsxNoTargetBlankRule = rule.Rule{
 					dangerous := hasExternalLink(ruleCtx.SourceFile, attrs, componentAttrs, opts.warnOnSpreadAttributes, spreadIdx) ||
 						(opts.enforceDynamicLinks == "always" && hasDynamicLink(attrs, componentAttrs))
 					if dangerous && !hasSecureRel(ruleCtx.SourceFile, attrs, opts.allowReferrer, opts.warnOnSpreadAttributes, spreadIdx) {
-						reportWithOptionalFix(ruleCtx, node, messageId, description,
-							buildRelFix(ruleCtx.SourceFile, attrs, targetIdx, spreadIdx, relValue))
+						ruleCtx.ReportNodeWithDeferredFixes(
+							node,
+							rule.RuleMessage{Id: messageId, Description: description},
+							func() []rule.RuleFix {
+								fix := buildRelFix(ruleCtx.SourceFile, attrs, targetIdx, spreadIdx, relValue)
+								if fix == nil {
+									return nil
+								}
+								return []rule.RuleFix{*fix}
+							},
+						)
 						return
 					}
 				}
@@ -576,7 +576,7 @@ var JsxNoTargetBlankRule = rule.Rule{
 				formAttrs := formComponents[name]
 				if hasExternalLink(ruleCtx.SourceFile, attrs, formAttrs, false, -1) ||
 					(opts.enforceDynamicLinks == "always" && hasDynamicLink(attrs, formAttrs)) {
-					reportWithOptionalFix(ruleCtx, node, messageId, description, nil)
+					ruleCtx.ReportNode(node, rule.RuleMessage{Id: messageId, Description: description})
 				}
 			}
 		}

@@ -168,34 +168,45 @@ var InteractiveSupportsFocusRule = rule.Rule{
 				return
 			}
 
-			tabIndexZeroSuggestion := rule.RuleSuggestion{
-				Message: rule.RuleMessage{
-					Id:          "tabIndexZero",
-					Description: suggestionInsertTabIndexZeroDesc,
-				},
-				FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={0}")},
-			}
-
 			if slices.Contains(opts.Tabbable, role) {
-				ruleCtx.ReportNodeWithSuggestions(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{
 					Id:          "tabbable",
 					Description: fmt.Sprintf("Elements with the '%s' interactive role must be tabbable.", role),
-				}, tabIndexZeroSuggestion)
+				}, func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{
+						{
+							Message: rule.RuleMessage{
+								Id:          "tabIndexZero",
+								Description: suggestionInsertTabIndexZeroDesc,
+							},
+							FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={0}")},
+						},
+					}
+				})
 				return
 			}
 
-			tabIndexNegOneSuggestion := rule.RuleSuggestion{
-				Message: rule.RuleMessage{
-					Id:          "tabIndexNegOne",
-					Description: suggestionInsertTabIndexNegOneDesc,
-				},
-				FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={-1}")},
-			}
-
-			ruleCtx.ReportNodeWithSuggestions(node, rule.RuleMessage{
+			ruleCtx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{
 				Id:          "focusable",
 				Description: fmt.Sprintf("Elements with the '%s' interactive role must be focusable.", role),
-			}, tabIndexZeroSuggestion, tabIndexNegOneSuggestion)
+			}, func() []rule.RuleSuggestion {
+				return []rule.RuleSuggestion{
+					{
+						Message: rule.RuleMessage{
+							Id:          "tabIndexZero",
+							Description: suggestionInsertTabIndexZeroDesc,
+						},
+						FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={0}")},
+					},
+					{
+						Message: rule.RuleMessage{
+							Id:          "tabIndexNegOne",
+							Description: suggestionInsertTabIndexNegOneDesc,
+						},
+						FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(tagName, " tabIndex={-1}")},
+					},
+				}
+			})
 		}
 
 		return rule.RuleListeners{

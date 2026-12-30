@@ -139,17 +139,17 @@ var NoNonNullAssertedNullishCoalescingRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				// Build suggestion to remove the ! token (scanning from the raw operand end
-				// so `(x)!` removes `!` rather than `)`).
-				s := scanner.GetScannerForSourceFile(ctx.SourceFile, rawExpr.End())
-				fix := rule.RuleFixRemoveRange(s.TokenRange())
-
-				ctx.ReportNodeWithSuggestions(node, msg,
-					rule.RuleSuggestion{
-						Message:  suggestMsg,
-						FixesArr: []rule.RuleFix{fix},
-					},
-				)
+				ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+					// Build suggestion to remove the ! token (scanning from the raw operand end
+					// so `(x)!` removes `!` rather than `)`).
+					s := scanner.GetScannerForSourceFile(ctx.SourceFile, rawExpr.End())
+					return []rule.RuleSuggestion{
+						{
+							Message:  suggestMsg,
+							FixesArr: []rule.RuleFix{rule.RuleFixRemoveRange(s.TokenRange())},
+						},
+					}
+				})
 			},
 		}
 	},

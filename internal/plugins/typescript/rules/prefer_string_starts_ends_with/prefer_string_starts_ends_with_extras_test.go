@@ -3,7 +3,11 @@ package prefer_string_starts_ends_with
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -93,5 +97,143 @@ func TestPreferStringStartsEndsWithHotPathExtras(t *testing.T) {
 			Output: []string{`const re = /^foo/; declare const s: string; s.startsWith("foo");`},
 			Errors: []rule_tester.InvalidTestCaseError{{MessageId: "preferStartsWith"}},
 		},
+	})
+}
+
+func TestRegExpFixSafetyDeferredUnderEditDemandAndSuppression(t *testing.T) {
+	const unsuppressedCode = `const re1 = /^foo/;
+const re2 = /bar$/;
+function check(s: string) {
+  re1.test(s);
+  s.match(re2) === null;
+}
+`
+	const expectedFixed = `const re1 = /^foo/;
+const re2 = /bar$/;
+function check(s: string) {
+  s.startsWith("foo");
+  !s.endsWith("bar");
+}
+`
+	const suppressedCode = `const re1 = /^foo/;
+const re2 = /bar$/;
+function check(s: string) {
+  // eslint-disable-next-line @typescript-eslint/prefer-string-starts-ends-with
+  re1.test(s);
+  // eslint-disable-next-line @typescript-eslint/prefer-string-starts-ends-with
+  s.match(re2) === null;
+}
+`
+
+	runCase := func(t *testing.T, fileName, code string, demand rule.EditDemand) (*ruleHelper, []rule.RuleDiagnostic) {
+		t.Helper()
+		helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+		prog, sourceFile, err := helper.CreateTestProgram(code, fileName, "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var h *ruleHelper
+		var diagnostics []rule.RuleDiagnostic
+		linter.LintSingleFile(linter.LintSingleFileOptions{
+			Program:     lintprogram.NewFromCompiler(prog),
+			File:        sourceFile.FileName().AsString(),
+			HasTypeInfo: true,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name:     PreferStringStartsEndsWithRule.Name,
+					Severity: rule.SeverityError,
+					Run: func(ctx rule.RuleContext) rule.RuleListeners {
+						h = &ruleHelper{ctx: ctx}
+						return rule.RuleListeners{
+							ast.KindBinaryExpression: func(node *ast.Node) {
+								binary := node.AsBinaryExpression()
+								if binary == nil || binary.Left == nil {
+									return
+								}
+								if ci, ok := getCallInfo(binary.Left); ok && ci.methodName == "match" {
+									h.checkMatch(binary.Left, binary.Right, binary.OperatorToken.Kind, ci)
+								}
+							},
+							ast.KindCallExpression: func(node *ast.Node) {
+								h.checkRegExpTest(node)
+							},
+						}
+					},
+				}}
+			},
+			Consumer: rule.DiagnosticConsumer{
+				Demand: demand,
+				Report: func(d rule.RuleDiagnostic) {
+					diagnostics = append(diagnostics, d)
+				},
+			},
+		})
+		return h, diagnostics
+	}
+
+	for _, tc := range []struct {
+		name   string
+		demand rule.EditDemand
+	}{
+		{name: "diagnostics-only", demand: rule.EditDemandNone},
+		{name: "suggestions-only", demand: rule.EditDemandSuggestion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, diags := runCase(t, "deferred-"+tc.name+".ts", unsuppressedCode, tc.demand)
+			if len(diags) != 2 {
+				t.Fatalf("diagnostics = %d, want 2", len(diags))
+			}
+			if diags[0].Message.Id != "preferStartsWith" || diags[1].Message.Id != "preferEndsWith" {
+				t.Fatalf("message ids = [%q, %q], want [preferStartsWith, preferEndsWith]", diags[0].Message.Id, diags[1].Message.Id)
+			}
+			for i, d := range diags {
+				if d.FixesPtr != nil {
+					t.Errorf("diagnostic %d unexpectedly attached fixes under %s", i, tc.name)
+				}
+			}
+			if h.escapeRefScans != 0 {
+				t.Errorf("escapeRefScans = %d, want 0 under %s", h.escapeRefScans, tc.name)
+			}
+			if h.precedingStmtChecks != 0 {
+				t.Errorf("precedingStmtChecks = %d, want 0 under %s", h.precedingStmtChecks, tc.name)
+			}
+		})
+	}
+
+	t.Run("suppressed-under-all-edits", func(t *testing.T) {
+		h, diags := runCase(t, "deferred-suppressed.ts", suppressedCode, rule.EditDemandAll)
+		if len(diags) != 0 {
+			t.Fatalf("diagnostics = %d, want 0", len(diags))
+		}
+		if h.escapeRefScans != 0 {
+			t.Errorf("escapeRefScans = %d, want 0 for suppressed diagnostics", h.escapeRefScans)
+		}
+		if h.precedingStmtChecks != 0 {
+			t.Errorf("precedingStmtChecks = %d, want 0 for suppressed diagnostics", h.precedingStmtChecks)
+		}
+	})
+
+	t.Run("autofix-demanded", func(t *testing.T) {
+		h, diags := runCase(t, "deferred-autofix.ts", unsuppressedCode, rule.EditDemandAutofix)
+		if len(diags) != 2 {
+			t.Fatalf("diagnostics = %d, want 2", len(diags))
+		}
+		if diags[0].Message.Id != "preferStartsWith" || diags[1].Message.Id != "preferEndsWith" {
+			t.Fatalf("message ids = [%q, %q], want [preferStartsWith, preferEndsWith]", diags[0].Message.Id, diags[1].Message.Id)
+		}
+		if h.escapeRefScans == 0 {
+			t.Errorf("escapeRefScans = 0, want > 0 when autofixes are requested")
+		}
+		if h.precedingStmtChecks == 0 {
+			t.Errorf("precedingStmtChecks = 0, want > 0 when autofixes are requested")
+		}
+		fixed, _, applied := linter.ApplyRuleFixes(unsuppressedCode, diags)
+		if !applied {
+			t.Fatal("expected autofixes to be applied")
+		}
+		if fixed != expectedFixed {
+			t.Fatalf("fixed output:\n%s\nwant:\n%s", fixed, expectedFixed)
+		}
 	})
 }

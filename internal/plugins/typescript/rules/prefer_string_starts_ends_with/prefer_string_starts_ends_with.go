@@ -65,9 +65,9 @@ type callInfo struct {
 
 // regexpInfo holds parsed regex info
 type regexpInfo struct {
-	text    string
-	isStart bool
-	canFix  bool
+	text          string
+	isStart       bool
+	fixSafetyNode *ast.Node
 }
 
 type regExpBindingSafety uint8
@@ -920,8 +920,10 @@ func (h *ruleHelper) mayBeReadBeforeInitAcrossScope(decl, cur *ast.Node) bool {
 // classifyRegExpBinding separates genuinely non-static/unreadable bindings
 // (regExpBindingInvalid: suppress diagnostic) from statically resolvable
 // bindings whose autofix safety is uncertain (regExpBindingNoFix: report
-// diagnostic but withhold autofix).
-func (h *ruleHelper) classifyRegExpBinding(node *ast.Node, visited map[*ast.Symbol]bool) regExpBindingSafety {
+// diagnostic but withhold autofix). When checkFixSafety is false, only
+// invalidity checks run so diagnostics-only and suppressed runs skip reference
+// escape scans and preceding-statement checks.
+func (h *ruleHelper) classifyRegExpBinding(node *ast.Node, visited map[*ast.Symbol]bool, checkFixSafety bool) regExpBindingSafety {
 	safety := regExpBindingSafe
 	cur := utils.SkipAssertionsAndParens(node)
 	for cur != nil && cur.Kind == ast.KindIdentifier {
@@ -952,10 +954,12 @@ func (h *ruleHelper) classifyRegExpBinding(node *ast.Node, visited map[*ast.Symb
 				return regExpBindingInvalid
 			}
 		}
-		if h.isMutableExportedVarDecl(decl) ||
-			h.mayBeReadBeforeInitAcrossScope(decl, cur) ||
-			(!isPrimitiveType(h.ctx.TypeChecker, cur) && h.regExpBindingEscapes(sym)) {
-			safety = regExpBindingNoFix
+		if checkFixSafety {
+			if h.isMutableExportedVarDecl(decl) ||
+				h.mayBeReadBeforeInitAcrossScope(decl, cur) ||
+				(!isPrimitiveType(h.ctx.TypeChecker, cur) && h.regExpBindingEscapes(sym)) {
+				return regExpBindingNoFix
+			}
 		}
 		varDecl := decl.AsVariableDeclaration()
 		if varDecl == nil || varDecl.Initializer == nil {
@@ -968,14 +972,14 @@ func (h *ruleHelper) classifyRegExpBinding(node *ast.Node, visited map[*ast.Symb
 		cur = utils.SkipAssertionsAndParens(varDecl.Initializer)
 	}
 	if cur != nil {
-		if childSafety := h.classifyExprBindings(cur, visited); childSafety > safety {
+		if childSafety := h.classifyExprBindings(cur, visited, checkFixSafety); childSafety > safety {
 			safety = childSafety
 		}
 	}
 	return safety
 }
 
-func (h *ruleHelper) classifyExprBindings(node *ast.Node, visited map[*ast.Symbol]bool) regExpBindingSafety {
+func (h *ruleHelper) classifyExprBindings(node *ast.Node, visited map[*ast.Symbol]bool, checkFixSafety bool) regExpBindingSafety {
 	if node == nil || ast.IsTypeNode(node) {
 		return regExpBindingSafe
 	}
@@ -983,17 +987,24 @@ func (h *ruleHelper) classifyExprBindings(node *ast.Node, visited map[*ast.Symbo
 		if utils.IsNonReferenceIdentifier(node) {
 			return regExpBindingSafe
 		}
-		return h.classifyRegExpBinding(node, visited)
+		return h.classifyRegExpBinding(node, visited, checkFixSafety)
 	}
 	safety := regExpBindingSafe
 	node.ForEachChild(func(child *ast.Node) bool {
-		childSafety := h.classifyExprBindings(child, visited)
+		childSafety := h.classifyExprBindings(child, visited, checkFixSafety)
 		if childSafety > safety {
 			safety = childSafety
 		}
-		return safety == regExpBindingInvalid
+		return safety == regExpBindingInvalid || (checkFixSafety && safety == regExpBindingNoFix)
 	})
 	return safety
+}
+
+// isRegExpBindingFixSafe reports whether a previously validated non-literal
+// RegExp binding node is safe to autofix. Called only inside deferred autofix
+// callbacks after resolveRegExpFromNode has already rejected invalid bindings.
+func (h *ruleHelper) isRegExpBindingFixSafe(node *ast.Node) bool {
+	return h.classifyRegExpBinding(node, nil, true) == regExpBindingSafe
 }
 
 func (h *ruleHelper) resolveRegExpFromNode(node *ast.Node) *regexpInfo {
@@ -1003,7 +1014,7 @@ func (h *ruleHelper) resolveRegExpFromNode(node *ast.Node) *regexpInfo {
 		if !ok || !regexputil.IsValidRegexPattern(pattern, regexputil.ParseRegexFlags(flags)) {
 			return nil
 		}
-		return &regexpInfo{text: text, isStart: isStart, canFix: true}
+		return &regexpInfo{text: text, isStart: isStart}
 	}
 
 	pattern, flags, ok := rulectx.For(h.ctx).EvalRegExp(node)
@@ -1016,12 +1027,11 @@ func (h *ruleHelper) resolveRegExpFromNode(node *ast.Node) *regexpInfo {
 		return nil
 	}
 
-	safety := h.classifyRegExpBinding(node, nil)
-	if safety == regExpBindingInvalid {
+	if h.classifyRegExpBinding(node, nil, false) == regExpBindingInvalid {
 		return nil
 	}
 
-	return &regexpInfo{text: text, isStart: isStart, canFix: safety == regExpBindingSafe}
+	return &regexpInfo{text: text, isStart: isStart, fixSafetyNode: node}
 }
 
 func escapeStringForJs(s string) string {
@@ -1375,20 +1385,11 @@ func (h *ruleHelper) checkElementAccess(left, right *ast.Node, op ast.Kind) {
 		return
 	}
 
-	innerRight := ast.SkipParentheses(right)
-	rightText := h.getNodeText(innerRight)
-	canFix := isCharacter(innerRight)
-	objText := h.getNodeText(obj)
-	optChain := ""
-	if ea.QuestionDotToken != nil {
-		optChain = "?"
-	}
-
 	if isStart {
-		h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
+		h.reportStartsWith(left.Parent, obj, ea.QuestionDotToken != nil, right, op)
 		return
 	}
-	h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
+	h.reportEndsWith(left.Parent, obj, ea.QuestionDotToken != nil, right, op)
 }
 
 func (h *ruleHelper) checkCharAt(left, right *ast.Node, op ast.Kind, ci callInfo) {
@@ -1406,20 +1407,11 @@ func (h *ruleHelper) checkCharAt(left, right *ast.Node, op ast.Kind, ci callInfo
 		return
 	}
 
-	innerRight := ast.SkipParentheses(right)
-	rightText := h.getNodeText(innerRight)
-	canFix := isCharacter(innerRight)
-	objText := h.getNodeText(obj)
-	optChain := ""
-	if ci.isOptional {
-		optChain = "?"
-	}
-
 	if isStart {
-		h.reportStartsWith(left.Parent, objText, optChain, rightText, op, canFix)
+		h.reportStartsWith(left.Parent, obj, ci.isOptional, right, op)
 		return
 	}
-	h.reportEndsWith(left.Parent, objText, optChain, rightText, op, canFix)
+	h.reportEndsWith(left.Parent, obj, ci.isOptional, right, op)
 }
 
 func (h *ruleHelper) checkIndexOf(left, right *ast.Node, op ast.Kind, ci callInfo) {
@@ -1431,17 +1423,17 @@ func (h *ruleHelper) checkIndexOf(left, right *ast.Node, op ast.Kind, ci callInf
 		return
 	}
 
-	objText := h.getNodeText(ci.object)
-	optChain := ""
-	if ci.isOptional {
-		optChain = "?"
-	}
-	argText := h.getNodeText(ci.args[0])
-
-	fixText := h.buildFixText(objText, optChain, "startsWith", argText, op)
-	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-	h.ctx.ReportNodeWithFixes(left.Parent, buildPreferStartsWithMessage(),
-		rule.RuleFixReplaceRange(nodeRange, fixText))
+	h.ctx.ReportNodeWithDeferredFixes(left.Parent, buildPreferStartsWithMessage(), func() []rule.RuleFix {
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+		argText := h.getNodeText(ci.args[0])
+		fixText := h.buildFixText(objText, optChain, "startsWith", argText, op)
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
 func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind, ci callInfo) {
@@ -1461,17 +1453,17 @@ func (h *ruleHelper) checkLastIndexOf(left, right *ast.Node, op ast.Kind, ci cal
 		return
 	}
 
-	objText := h.getNodeText(ci.object)
-	optChain := ""
-	if ci.isOptional {
-		optChain = "?"
-	}
-	argText := h.getNodeText(ci.args[0])
-
-	fixText := h.buildFixText(objText, optChain, "endsWith", argText, op)
-	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-	h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-		rule.RuleFixReplaceRange(nodeRange, fixText))
+	h.ctx.ReportNodeWithDeferredFixes(left.Parent, buildPreferEndsWithMessage(), func() []rule.RuleFix {
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+		argText := h.getNodeText(ci.args[0])
+		fixText := h.buildFixText(objText, optChain, "endsWith", argText, op)
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
 func (h *ruleHelper) checkMatch(left, right *ast.Node, op ast.Kind, ci callInfo) {
@@ -1501,36 +1493,37 @@ func (h *ruleHelper) checkMatch(left, right *ast.Node, op ast.Kind, ci callInfo)
 	} else {
 		msg = buildPreferEndsWithMessage()
 	}
-	if !info.canFix {
-		h.ctx.ReportNode(left.Parent, msg)
-		return
-	}
 
-	objText := h.getNodeText(ci.object)
-	optChain := ""
-	if ci.isOptional {
-		optChain = "?"
-	}
-
-	var fixText string
-	// === null means NOT matching, so we negate
-	if info.isStart {
-		if isNegativeOp(op) {
-			fixText = fmt.Sprintf("%s%s.startsWith(%s)", objText, optChain, escapeStringForJs(info.text))
-		} else {
-			fixText = fmt.Sprintf("!%s%s.startsWith(%s)", objText, optChain, escapeStringForJs(info.text))
+	h.ctx.ReportNodeWithDeferredFixes(left.Parent, msg, func() []rule.RuleFix {
+		if info.fixSafetyNode != nil && !h.isRegExpBindingFixSafe(info.fixSafetyNode) {
+			return nil
 		}
-	} else {
-		if isNegativeOp(op) {
-			fixText = fmt.Sprintf("%s%s.endsWith(%s)", objText, optChain, escapeStringForJs(info.text))
-		} else {
-			fixText = fmt.Sprintf("!%s%s.endsWith(%s)", objText, optChain, escapeStringForJs(info.text))
-		}
-	}
 
-	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-	h.ctx.ReportNodeWithFixes(left.Parent, msg,
-		rule.RuleFixReplaceRange(nodeRange, fixText))
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+
+		var fixText string
+		// === null means NOT matching, so we negate
+		if info.isStart {
+			if isNegativeOp(op) {
+				fixText = fmt.Sprintf("%s%s.startsWith(%s)", objText, optChain, escapeStringForJs(info.text))
+			} else {
+				fixText = fmt.Sprintf("!%s%s.startsWith(%s)", objText, optChain, escapeStringForJs(info.text))
+			}
+		} else {
+			if isNegativeOp(op) {
+				fixText = fmt.Sprintf("%s%s.endsWith(%s)", objText, optChain, escapeStringForJs(info.text))
+			} else {
+				fixText = fmt.Sprintf("!%s%s.endsWith(%s)", objText, optChain, escapeStringForJs(info.text))
+			}
+		}
+
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
 func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind, ci callInfo) {
@@ -1553,16 +1546,17 @@ func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind, ci 
 			return
 		}
 
-		objText := h.getNodeText(ci.object)
-		optChain := ""
-		if ci.isOptional {
-			optChain = "?"
-		}
-		rightText := h.getNodeText(right)
-		fixText := h.buildFixText(objText, optChain, "startsWith", rightText, op)
-		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-		h.ctx.ReportNodeWithFixes(left.Parent, buildPreferStartsWithMessage(),
-			rule.RuleFixReplaceRange(nodeRange, fixText))
+		h.ctx.ReportNodeWithDeferredFixes(left.Parent, buildPreferStartsWithMessage(), func() []rule.RuleFix {
+			objText := h.getNodeText(ci.object)
+			optChain := ""
+			if ci.isOptional {
+				optChain = "?"
+			}
+			rightText := h.getNodeText(right)
+			fixText := h.buildFixText(objText, optChain, "startsWith", rightText, op)
+			nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+			return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+		})
 		return
 	}
 
@@ -1576,16 +1570,17 @@ func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind, ci 
 			h.ctx.ReportNode(left.Parent, buildPreferEndsWithMessage())
 			return
 		}
-		objText := h.getNodeText(ci.object)
-		optChain := ""
-		if ci.isOptional {
-			optChain = "?"
-		}
-		rightText := h.getNodeText(right)
-		fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-		h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-			rule.RuleFixReplaceRange(nodeRange, fixText))
+		h.ctx.ReportNodeWithDeferredFixes(left.Parent, buildPreferEndsWithMessage(), func() []rule.RuleFix {
+			objText := h.getNodeText(ci.object)
+			optChain := ""
+			if ci.isOptional {
+				optChain = "?"
+			}
+			rightText := h.getNodeText(right)
+			fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
+			nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+			return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+		})
 		return
 	}
 
@@ -1596,16 +1591,17 @@ func (h *ruleHelper) checkSliceSubstring(left, right *ast.Node, op ast.Kind, ci 
 		return
 	}
 
-	objText := h.getNodeText(ci.object)
-	optChain := ""
-	if ci.isOptional {
-		optChain = "?"
-	}
-	rightText := h.getNodeText(right)
-	fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
-	h.ctx.ReportNodeWithFixes(left.Parent, buildPreferEndsWithMessage(),
-		rule.RuleFixReplaceRange(nodeRange, fixText))
+	h.ctx.ReportNodeWithDeferredFixes(left.Parent, buildPreferEndsWithMessage(), func() []rule.RuleFix {
+		objText := h.getNodeText(ci.object)
+		optChain := ""
+		if ci.isOptional {
+			optChain = "?"
+		}
+		rightText := h.getNodeText(right)
+		fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, left.Parent)
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
 func (h *ruleHelper) checkRegExpTest(node *ast.Node) {
@@ -1651,32 +1647,35 @@ func (h *ruleHelper) checkRegExpTest(node *ast.Node) {
 	// String#startsWith/endsWith throws TypeError on non-strings. Withhold
 	// the autofix unless the binding is safe to rewrite and the argument is
 	// statically known to be a string.
-	if !info.canFix || !h.isStringType(testArg) {
-		h.ctx.ReportNode(node, msg)
-		return
-	}
+	h.ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+		if !h.isStringType(testArg) {
+			return nil
+		}
+		if info.fixSafetyNode != nil && !h.isRegExpBindingFixSafe(info.fixSafetyNode) {
+			return nil
+		}
 
-	isOptional := callExpr.QuestionDotToken != nil || propAccess.QuestionDotToken != nil
-	argText := h.getNodeText(testArg)
+		isOptional := callExpr.QuestionDotToken != nil || propAccess.QuestionDotToken != nil
+		argText := h.getNodeText(testArg)
 
-	if needsParentheses(testArg) || needsLeadingTokenParens(h.ctx.SourceFile, node, argText) {
-		argText = "(" + argText + ")"
-	}
+		if needsParentheses(testArg) || needsLeadingTokenParens(h.ctx.SourceFile, node, argText) {
+			argText = "(" + argText + ")"
+		}
 
-	optChain := ""
-	if isOptional {
-		optChain = "?"
-	}
+		optChain := ""
+		if isOptional {
+			optChain = "?"
+		}
 
-	fixText := fmt.Sprintf("%s%s.%s(%s)", argText, optChain, method, escapeStringForJs(info.text))
-	if utils.NeedsSemicolonBefore(h.ctx.SourceFile, node, fixText) {
-		fixText = ";" + fixText
-	}
-	fixText = utils.SafeReplacementText(h.ctx.SourceFile, node, fixText)
+		fixText := fmt.Sprintf("%s%s.%s(%s)", argText, optChain, method, escapeStringForJs(info.text))
+		if utils.NeedsSemicolonBefore(h.ctx.SourceFile, node, fixText) {
+			fixText = ";" + fixText
+		}
+		fixText = utils.SafeReplacementText(h.ctx.SourceFile, node, fixText)
 
-	nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, node)
-	h.ctx.ReportNodeWithFixes(node, msg,
-		rule.RuleFixReplaceRange(nodeRange, fixText))
+		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, node)
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
 func (h *ruleHelper) buildFixText(objText, optChain, method, argText string, op ast.Kind) string {
@@ -1686,24 +1685,34 @@ func (h *ruleHelper) buildFixText(objText, optChain, method, argText string, op 
 	return fmt.Sprintf("%s%s.%s(%s)", objText, optChain, method, argText)
 }
 
-func (h *ruleHelper) reportStartsWith(reportNode *ast.Node, objText, optChain, rightText string, op ast.Kind, canFix bool) {
-	fixText := h.buildFixText(objText, optChain, "startsWith", rightText, op)
-	if canFix {
+func (h *ruleHelper) reportStartsWith(reportNode, obj *ast.Node, isOptional bool, right *ast.Node, op ast.Kind) {
+	h.ctx.ReportNodeWithDeferredFixes(reportNode, buildPreferStartsWithMessage(), func() []rule.RuleFix {
+		innerRight := ast.SkipParentheses(right)
+		if !isCharacter(innerRight) {
+			return nil
+		}
+		optChain := ""
+		if isOptional {
+			optChain = "?"
+		}
+		fixText := h.buildFixText(h.getNodeText(obj), optChain, "startsWith", h.getNodeText(innerRight), op)
 		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, reportNode)
-		h.ctx.ReportNodeWithFixes(reportNode, buildPreferStartsWithMessage(),
-			rule.RuleFixReplaceRange(nodeRange, fixText))
-	} else {
-		h.ctx.ReportNode(reportNode, buildPreferStartsWithMessage())
-	}
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }
 
-func (h *ruleHelper) reportEndsWith(reportNode *ast.Node, objText, optChain, rightText string, op ast.Kind, canFix bool) {
-	fixText := h.buildFixText(objText, optChain, "endsWith", rightText, op)
-	if canFix {
+func (h *ruleHelper) reportEndsWith(reportNode, obj *ast.Node, isOptional bool, right *ast.Node, op ast.Kind) {
+	h.ctx.ReportNodeWithDeferredFixes(reportNode, buildPreferEndsWithMessage(), func() []rule.RuleFix {
+		innerRight := ast.SkipParentheses(right)
+		if !isCharacter(innerRight) {
+			return nil
+		}
+		optChain := ""
+		if isOptional {
+			optChain = "?"
+		}
+		fixText := h.buildFixText(h.getNodeText(obj), optChain, "endsWith", h.getNodeText(innerRight), op)
 		nodeRange := utils.TrimNodeTextRange(h.ctx.SourceFile, reportNode)
-		h.ctx.ReportNodeWithFixes(reportNode, buildPreferEndsWithMessage(),
-			rule.RuleFixReplaceRange(nodeRange, fixText))
-	} else {
-		h.ctx.ReportNode(reportNode, buildPreferEndsWithMessage())
-	}
+		return []rule.RuleFix{rule.RuleFixReplaceRange(nodeRange, fixText)}
+	})
 }

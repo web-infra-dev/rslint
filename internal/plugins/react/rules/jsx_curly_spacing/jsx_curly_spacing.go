@@ -471,85 +471,109 @@ func BuildRule(name string) rule.Rule {
 				multilineBeforeClose := ecmascript.ContainsLineTerminator(text, scan.penultimateEnd, innerHigh)
 
 				reportNoBeginningSpace := func() {
-					toLoc := scan.nextRealStart
-					if scan.secondPos < scan.nextRealStart {
-						// secondPos is the start of a leading comment;
-						// upstream trims only up to min(realToken, comment).
-						toLoc = scan.secondPos
-					}
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "noSpaceAfter",
 							Description: "There should be no space after '{'",
 						},
-						fixByTrimmingWhitespace(text, innerLow, toLoc, "start", ""),
+						func() []rule.RuleFix {
+							toLoc := scan.nextRealStart
+							if scan.secondPos < scan.nextRealStart {
+								// secondPos is the start of a leading comment;
+								// upstream trims only up to min(realToken, comment).
+								toLoc = scan.secondPos
+							}
+							return []rule.RuleFix{
+								fixByTrimmingWhitespace(text, innerLow, toLoc, "start", ""),
+							}
+						},
 					)
 				}
 
 				reportNoEndingSpace := func() {
-					fromLoc := scan.prevRealEnd
-					if scan.penultimateEnd > scan.prevRealEnd {
-						// penultimateEnd is the end of a trailing comment;
-						// upstream trims only from max(realToken, comment).
-						fromLoc = scan.penultimateEnd
-					}
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "noSpaceBefore",
 							Description: "There should be no space before '}'",
 						},
-						fixByTrimmingWhitespace(text, fromLoc, innerHigh, "end", ""),
+						func() []rule.RuleFix {
+							fromLoc := scan.prevRealEnd
+							if scan.penultimateEnd > scan.prevRealEnd {
+								// penultimateEnd is the end of a trailing comment;
+								// upstream trims only from max(realToken, comment).
+								fromLoc = scan.penultimateEnd
+							}
+							return []rule.RuleFix{
+								fixByTrimmingWhitespace(text, fromLoc, innerHigh, "end", ""),
+							}
+						},
 					)
 				}
 
 				reportNoBeginningNewline := func() {
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "noNewlineAfter",
 							Description: "There should be no newline after '{'",
 						},
-						fixByTrimmingWhitespace(text, innerLow, scan.nextRealStart, "start", spacing),
+						func() []rule.RuleFix {
+							return []rule.RuleFix{
+								fixByTrimmingWhitespace(text, innerLow, scan.nextRealStart, "start", spacing),
+							}
+						},
 					)
 				}
 
 				reportNoEndingNewline := func() {
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "noNewlineBefore",
 							Description: "There should be no newline before '}'",
 						},
-						fixByTrimmingWhitespace(text, scan.prevRealEnd, innerHigh, "end", spacing),
+						func() []rule.RuleFix {
+							return []rule.RuleFix{
+								fixByTrimmingWhitespace(text, scan.prevRealEnd, innerHigh, "end", spacing),
+							}
+						},
 					)
 				}
 
 				reportRequiredBeginningSpace := func() {
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						openRange,
 						rule.RuleMessage{
 							Id:          "spaceNeededAfter",
 							Description: "A space is required after '{'",
 						},
-						rule.RuleFix{
-							Text:  " ",
-							Range: core.NewTextRange(openPos+1, openPos+1),
+						func() []rule.RuleFix {
+							return []rule.RuleFix{
+								{
+									Text:  " ",
+									Range: core.NewTextRange(openPos+1, openPos+1),
+								},
+							}
 						},
 					)
 				}
 
 				reportRequiredEndingSpace := func() {
-					ruleCtx.ReportRangeWithFixes(
+					ruleCtx.ReportRangeWithDeferredFixes(
 						closeRange,
 						rule.RuleMessage{
 							Id:          "spaceNeededBefore",
 							Description: "A space is required before '}'",
 						},
-						rule.RuleFix{
-							Text:  " ",
-							Range: core.NewTextRange(closePos, closePos),
+						func() []rule.RuleFix {
+							return []rule.RuleFix{
+								{
+									Text:  " ",
+									Range: core.NewTextRange(closePos, closePos),
+								},
+							}
 						},
 					)
 				}

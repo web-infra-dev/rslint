@@ -48,7 +48,9 @@ func TestPipelineDetachesSourcesAfterFreezingNativeAndPluginFixes(t *testing.T) 
 					Name: "native/fix", Severity: rule.SeverityError,
 					Run: func(ctx rule.RuleContext) rule.RuleListeners {
 						span := core.NewTextRange(0, 1)
-						ctx.ReportRangeWithFixes(span, rule.RuleMessage{Description: "native"}, rule.RuleFix{Range: span, Text: "A"})
+						ctx.ReportRangeWithDeferredFixes(span, rule.RuleMessage{Description: "native"}, func() []rule.RuleFix {
+							return []rule.RuleFix{{Range: span, Text: "A"}}
+						})
 						return nil
 					},
 				},
@@ -115,10 +117,12 @@ func TestPipelineFreezesTextOnlyForFixableTargets(t *testing.T) {
 					Name: "native/fix",
 					Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 						textRange := core.NewTextRange(0, 1)
-						ruleCtx.ReportRangeWithFixes(
+						ruleCtx.ReportRangeWithDeferredFixes(
 							textRange,
 							rule.RuleMessage{Description: "fix"},
-							rule.RuleFix{Range: textRange, Text: "b"},
+							func() []rule.RuleFix {
+								return []rule.RuleFix{{Range: textRange, Text: "b"}}
+							},
 						)
 						return nil
 					},

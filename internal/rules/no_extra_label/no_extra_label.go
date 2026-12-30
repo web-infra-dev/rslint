@@ -46,24 +46,24 @@ var NoExtraLabelRule = rule.Rule{
 								Description: "This label '" + targetName + "' is unnecessary.",
 							}
 
-							// End of the `break` / `continue` keyword (scanner
-							// skips leading trivia on node.Pos()).
-							firstTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, node.Pos())
-							keywordEnd := firstTokenRange.End()
+							ruleCtx.ReportNodeWithDeferredFixes(labelNode, msg, func() []rule.RuleFix {
+								// End of the `break` / `continue` keyword (scanner
+								// skips leading trivia on node.Pos()).
+								firstTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, node.Pos())
+								keywordEnd := firstTokenRange.End()
 
-							// First non-trivia position of the label identifier.
-							sourceText := ruleCtx.SourceFile.Text()
-							labelTrimmedStart := scanner.SkipTrivia(sourceText, labelNode.Pos())
+								// First non-trivia position of the label identifier.
+								sourceText := ruleCtx.SourceFile.Text()
+								labelTrimmedStart := scanner.SkipTrivia(sourceText, labelNode.Pos())
 
-							// Suppress the autofix if there is a comment between
-							// the keyword and the label (matching ESLint's
-							// commentsExistBetween guard).
-							if utils.HasCommentsInRange(ruleCtx.SourceFile, core.NewTextRange(keywordEnd, labelTrimmedStart)) {
-								ruleCtx.ReportNode(labelNode, msg)
-							} else {
-								fix := rule.RuleFixRemoveRange(core.NewTextRange(keywordEnd, labelNode.End()))
-								ruleCtx.ReportNodeWithFixes(labelNode, msg, fix)
-							}
+								// Suppress the autofix if there is a comment between
+								// the keyword and the label (matching ESLint's
+								// commentsExistBetween guard).
+								if utils.HasCommentsInRange(ruleCtx.SourceFile, core.NewTextRange(keywordEnd, labelTrimmedStart)) {
+									return nil
+								}
+								return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(keywordEnd, labelNode.End()))}
+							})
 						}
 					}
 					return

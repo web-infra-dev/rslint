@@ -32,9 +32,13 @@ var NoEmptyStaticBlockRule = rule.Rule{
 				}
 
 				bodyRange := utils.TrimNodeTextRange(ctx.SourceFile, body)
-				ctx.ReportRangeWithSuggestions(bodyRange, unexpectedMessage(), rule.RuleSuggestion{
-					Message:  suggestCommentMessage(),
-					FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(utils.BracedNodeInnerRange(ctx.SourceFile, body), " /* empty */ ")},
+				ctx.ReportRangeWithDeferredSuggestions(bodyRange, unexpectedMessage(), func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{
+						{
+							Message:  suggestCommentMessage(),
+							FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(utils.BracedNodeInnerRange(ctx.SourceFile, body), " /* empty */ ")},
+						},
+					}
 				})
 			},
 		}

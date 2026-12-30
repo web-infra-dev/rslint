@@ -48,8 +48,7 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// In element mode on React >= 16.2, only shorthand JSX fragments can
 	// report; standard JSX elements never need inspection or import scanning.
 	if !reactVersionTooOld && mode == modeElement {
-		openFragLong := "<" + reactPragma + "." + fragmentPragma + ">"
-		closeFragLong := "</" + reactPragma + "." + fragmentPragma + ">"
+		var openFragLong, closeFragLong string
 		preferPragmaMsg := rule.RuleMessage{
 			Id:          "preferPragma",
 			Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
@@ -65,10 +64,16 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					ctx.ReportNode(node, preferPragmaMsg)
 					return
 				}
-				ctx.ReportNodeWithFixes(node, preferPragmaMsg,
-					rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
-					rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
-				)
+				ctx.ReportNodeWithDeferredFixes(node, preferPragmaMsg, func() []rule.RuleFix {
+					if openFragLong == "" {
+						openFragLong = "<" + reactPragma + "." + fragmentPragma + ">"
+						closeFragLong = "</" + reactPragma + "." + fragmentPragma + ">"
+					}
+					return []rule.RuleFix{
+						rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
+						rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
+					}
+				})
 			},
 		}
 	}
@@ -143,12 +148,9 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			reportVersionTooOld(node)
 			return
 		}
-		fixes := fixesToShort(ctx.SourceFile, node)
-		if len(fixes) == 0 {
-			ctx.ReportNode(node, preferFragmentMsg)
-			return
-		}
-		ctx.ReportNodeWithFixes(node, preferFragmentMsg, fixes...)
+		ctx.ReportNodeWithDeferredFixes(node, preferFragmentMsg, func() []rule.RuleFix {
+			return fixesToShort(ctx.SourceFile, node)
+		})
 	}
 
 	checkElement := func(node *ast.Node) {

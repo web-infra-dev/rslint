@@ -128,21 +128,25 @@ func checkArguments(ctx rule.RuleContext, node *ast.Node, call *ast.CallExpressi
 
 	case 1:
 		lastArg := args[0]
-		sourceText := ctx.SourceFile.Text()
-		// TS AST node End() excludes trailing trivia, and the last token of a
-		// CallExpression is always `)`, so End()-1 is the byte offset of `)`.
-		// Byte offsets are the rule-layer convention — the LSP layer converts
-		// them to UTF-16 code units via scanner.GetECMALineAndUTF16CharacterOfPosition.
-		insertPos := node.End() - 1
-		text := ", 10"
-		if hasTrailingComma(sourceText, lastArg.End(), node.End()) {
-			text = " 10,"
-		}
-		ctx.ReportNodeWithSuggestions(node, missingRadixMsg, rule.RuleSuggestion{
-			Message: addRadixParameter10Msg,
-			FixesArr: []rule.RuleFix{
-				rule.RuleFixReplaceRange(core.NewTextRange(insertPos, insertPos), text),
-			},
+		ctx.ReportNodeWithDeferredSuggestions(node, missingRadixMsg, func() []rule.RuleSuggestion {
+			sourceText := ctx.SourceFile.Text()
+			// TS AST node End() excludes trailing trivia, and the last token of a
+			// CallExpression is always `)`, so End()-1 is the byte offset of `)`.
+			// Byte offsets are the rule-layer convention — the LSP layer converts
+			// them to UTF-16 code units via scanner.GetECMALineAndUTF16CharacterOfPosition.
+			insertPos := node.End() - 1
+			text := ", 10"
+			if hasTrailingComma(sourceText, lastArg.End(), node.End()) {
+				text = " 10,"
+			}
+			return []rule.RuleSuggestion{
+				{
+					Message: addRadixParameter10Msg,
+					FixesArr: []rule.RuleFix{
+						rule.RuleFixReplaceRange(core.NewTextRange(insertPos, insertPos), text),
+					},
+				},
+			}
 		})
 
 	default:

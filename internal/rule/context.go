@@ -423,22 +423,16 @@ func (ctx *RuleContext) emitRangeWithFixesAndSuggestions(
 // reportRange assumes requireReporter has already run. Keeping validation in
 // the public methods makes node reports fail consistently before touching a
 // nil SourceFile while paying only one reporter check per diagnostic.
-func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage, fixes *[]RuleFix, suggestions *[]RuleSuggestion) {
+func (ctx *RuleContext) reportRange(textRange core.TextRange, msg RuleMessage) {
 	ctx.validateReportRange(textRange)
-	ctx.reportValidatedRange(textRange, msg, fixes, suggestions)
+	ctx.reportValidatedRange(textRange, msg)
 }
 
-func (ctx *RuleContext) reportValidatedRange(textRange core.TextRange, msg RuleMessage, fixes *[]RuleFix, suggestions *[]RuleSuggestion) {
+func (ctx *RuleContext) reportValidatedRange(textRange core.TextRange, msg RuleMessage) {
 	if !ctx.shouldReportRange(textRange) {
 		return
 	}
-	if ctx.reporter.consumer.Demand&EditDemandAutofix == 0 {
-		fixes = nil
-	}
-	if ctx.reporter.consumer.Demand&EditDemandSuggestion == 0 {
-		suggestions = nil
-	}
-	ctx.emitRange(textRange, msg, fixes, suggestions)
+	ctx.emitRange(textRange, msg, nil, nil)
 }
 
 func (ctx *RuleContext) reportRangeWithDeferredFixes(textRange core.TextRange, msg RuleMessage, build func() []RuleFix) {
@@ -525,17 +519,7 @@ func (ctx *RuleContext) reportValidatedRangeWithDeferredFixesAndSuggestions(
 
 func (ctx *RuleContext) ReportRange(textRange core.TextRange, msg RuleMessage) {
 	ctx.requireReporter()
-	ctx.reportRange(textRange, msg, nil, nil)
-}
-
-func (ctx *RuleContext) ReportRangeWithFixes(textRange core.TextRange, msg RuleMessage, fixes ...RuleFix) {
-	ctx.requireReporter()
-	ctx.reportRange(textRange, msg, &fixes, nil)
-}
-
-func (ctx *RuleContext) ReportRangeWithSuggestions(textRange core.TextRange, msg RuleMessage, suggestions ...RuleSuggestion) {
-	ctx.requireReporter()
-	ctx.reportRange(textRange, msg, nil, &suggestions)
+	ctx.reportRange(textRange, msg)
 }
 
 // ReportRangeWithDeferredFixes reports a diagnostic and constructs its
@@ -582,17 +566,7 @@ func (ctx *RuleContext) ReportRangeWithDeferredFixesAndSuggestions(
 
 func (ctx *RuleContext) ReportNode(node *ast.Node, msg RuleMessage) {
 	ctx.requireReporter()
-	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, nil, nil)
-}
-
-func (ctx *RuleContext) ReportNodeWithFixes(node *ast.Node, msg RuleMessage, fixes ...RuleFix) {
-	ctx.requireReporter()
-	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, &fixes, nil)
-}
-
-func (ctx *RuleContext) ReportNodeWithSuggestions(node *ast.Node, msg RuleMessage, suggestions ...RuleSuggestion) {
-	ctx.requireReporter()
-	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg, nil, &suggestions)
+	ctx.reportValidatedRange(ctx.reportNodeRange(node), msg)
 }
 
 // ReportNodeWithDeferredFixes is the node-keyed twin of
@@ -636,15 +610,4 @@ func (ctx *RuleContext) ReportNodeWithDeferredFixesAndSuggestions(
 		buildFixes,
 		buildSuggestions,
 	)
-}
-
-func ReportNodeWithFixesOrSuggestions(ctx RuleContext, node *ast.Node, fix bool, msg RuleMessage, suggestionMsg RuleMessage, fixes ...RuleFix) {
-	if fix {
-		ctx.ReportNodeWithFixes(node, msg, fixes...)
-	} else {
-		ctx.ReportNodeWithSuggestions(node, msg, RuleSuggestion{
-			Message:  suggestionMsg,
-			FixesArr: fixes,
-		})
-	}
 }

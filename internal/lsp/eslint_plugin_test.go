@@ -196,10 +196,12 @@ func fixAllGenerationWithNativeFixForTest(
 							if !ok {
 								return
 							}
-							ruleCtx.ReportRangeWithFixes(
+							ruleCtx.ReportRangeWithDeferredFixes(
 								textRange,
 								rule.RuleMessage{Description: "test fix"},
-								rule.RuleFix{Text: replacement, Range: textRange},
+								func() []rule.RuleFix {
+									return []rule.RuleFix{{Text: replacement, Range: textRange}}
+								},
 							)
 						},
 					}

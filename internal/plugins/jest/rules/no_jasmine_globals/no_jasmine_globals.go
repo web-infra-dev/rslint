@@ -138,24 +138,30 @@ func reportJasmineAssignedProperty(node *ast.Node, ctx rule.RuleContext) {
 		return
 	}
 
-	if propName == "DEFAULT_TIMEOUT_INTERVAL" {
-		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken {
-			right := ast.SkipParentheses(bin.Right)
-			if right != nil && rslintutils.IsESTreeLiteralKind(right.Kind) {
-				if value, ok := rslintutils.GetStaticExpressionValue(right); ok {
-					ctx.ReportNodeWithFixes(
-						node,
-						buildIllegalJasmineMessage(),
-						rule.RuleFixReplace(
-							ctx.SourceFile,
-							parent,
-							fmt.Sprintf("jest.setTimeout(%s)", value),
-						),
-					)
-					return
+	if propName == "DEFAULT_TIMEOUT_INTERVAL" &&
+		bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken {
+		ctx.ReportNodeWithDeferredFixes(
+			node,
+			buildIllegalJasmineMessage(),
+			func() []rule.RuleFix {
+				right := ast.SkipParentheses(bin.Right)
+				if right == nil || !rslintutils.IsESTreeLiteralKind(right.Kind) {
+					return nil
 				}
-			}
-		}
+				value, ok := rslintutils.GetStaticExpressionValue(right)
+				if !ok {
+					return nil
+				}
+				return []rule.RuleFix{
+					rule.RuleFixReplace(
+						ctx.SourceFile,
+						parent,
+						fmt.Sprintf("jest.setTimeout(%s)", value),
+					),
+				}
+			},
+		)
+		return
 	}
 
 	ctx.ReportNode(node, buildIllegalJasmineMessage())
@@ -209,10 +215,14 @@ var NoJasmineGlobalsRule = rule.Rule{
 							ruleCtx.ReportNode(node, buildIllegalJasmineMessage())
 							return
 						}
-						ruleCtx.ReportNodeWithFixes(
+						ruleCtx.ReportNodeWithDeferredFixes(
 							node,
 							buildIllegalMethodMessage(chain, "expect."+tail),
-							rule.RuleFixReplace(ruleCtx.SourceFile, jasmineObj, "expect"),
+							func() []rule.RuleFix {
+								return []rule.RuleFix{
+									rule.RuleFixReplace(ruleCtx.SourceFile, jasmineObj, "expect"),
+								}
+							},
 						)
 					case "addMatchers":
 						if entryCount != 2 {

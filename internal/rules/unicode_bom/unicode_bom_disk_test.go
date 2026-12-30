@@ -295,9 +295,8 @@ func TestUnicodeBomAllowsAutofixCacheReplay(t *testing.T) {
 				next := map[string]string{"step0": "step1", "step1": "export const done = 1;\n"}
 				if repl, ok := next[ctx.SourceFile.Text()]; ok {
 					r := core.NewTextRange(0, len(ctx.SourceFile.Text()))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "step", Description: "step"}, rule.RuleFix{
-						Range: r,
-						Text:  repl,
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "step", Description: "step"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: repl}}
 					})
 				}
 				return nil

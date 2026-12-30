@@ -164,10 +164,12 @@ func (p *pipelineAutofixProvider) AcquireGeneration(
 			Severity: rule.SeverityError,
 			Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 				rangeToFix := core.NewTextRange(0, len(before))
-				ruleCtx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithDeferredFixes(
 					rangeToFix,
 					rule.RuleMessage{Description: "fix"},
-					rule.RuleFix{Range: rangeToFix, Text: next},
+					func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: rangeToFix, Text: next}}
+					},
 				)
 				return nil
 			},

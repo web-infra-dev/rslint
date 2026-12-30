@@ -118,7 +118,9 @@ func reportDirectives(ctx rule.RuleContext, directives []*ast.Node, msgId string
 	for _, d := range directives {
 		msg := rule.RuleMessage{Id: msgId, Description: desc}
 		if fix {
-			ctx.ReportNodeWithFixes(d, msg, rule.RuleFixRemove(ctx.SourceFile, d))
+			ctx.ReportNodeWithDeferredFixes(d, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, d)}
+			})
 		} else {
 			ctx.ReportNode(d, msg)
 		}
@@ -279,15 +281,19 @@ func buildFunctionModeListeners(ctx rule.RuleContext) rule.RuleListeners {
 					Description: messageDescriptionFor("nonSimpleParameterList"),
 				})
 			case isParentStrict:
-				ctx.ReportNodeWithFixes(first, rule.RuleMessage{
+				ctx.ReportNodeWithDeferredFixes(first, rule.RuleMessage{
 					Id:          "unnecessary",
 					Description: messageDescriptionFor("unnecessary"),
-				}, rule.RuleFixRemove(ctx.SourceFile, first))
+				}, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, first)}
+				})
 			case isInClass:
-				ctx.ReportNodeWithFixes(first, rule.RuleMessage{
+				ctx.ReportNodeWithDeferredFixes(first, rule.RuleMessage{
 					Id:          "unnecessaryInClasses",
 					Description: messageDescriptionFor("unnecessaryInClasses"),
-				}, rule.RuleFixRemove(ctx.SourceFile, first))
+				}, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, first)}
+				})
 			}
 			if len(directives) > 1 {
 				reportDirectives(ctx, directives[1:], "multiple", true)

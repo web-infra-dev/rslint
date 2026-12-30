@@ -56,28 +56,27 @@ var NoFocusedTestsRule = rule.Rule{
 						return
 					}
 
-					calleeRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, callee)
-					if jestFnCall.Head.Type == jestUtils.JEST_IMPORT_MODE && jestFnCall.Name != jestFnCall.Head.Local.Value {
-						reportNode := jestFnCall.Head.Local.Node
-						if reportNode == nil {
-							reportNode = callee
-						}
+					reportNode := jestFnCall.Head.Local.Node
+					if reportNode == nil {
+						reportNode = callee
+					}
 
+					if jestFnCall.Head.Type == jestUtils.JEST_IMPORT_MODE && jestFnCall.Name != jestFnCall.Head.Local.Value {
 						ruleCtx.ReportNode(reportNode, buildErrorFocusedTestMessage())
 					} else {
-						reportNode := jestFnCall.Head.Local.Node
-						if reportNode == nil {
-							reportNode = callee
-						}
-
-						ruleCtx.ReportNodeWithSuggestions(
+						ruleCtx.ReportNodeWithDeferredSuggestions(
 							reportNode,
 							buildErrorFocusedTestMessage(),
-							rule.RuleSuggestion{
-								Message: buildErrorSuggestRemoveFocusMessage(),
-								FixesArr: []rule.RuleFix{
-									rule.RuleFixRemoveRange(core.NewTextRange(calleeRange.Pos(), calleeRange.Pos()+1)),
-								},
+							func() []rule.RuleSuggestion {
+								calleeRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, callee)
+								return []rule.RuleSuggestion{
+									{
+										Message: buildErrorSuggestRemoveFocusMessage(),
+										FixesArr: []rule.RuleFix{
+											rule.RuleFixRemoveRange(core.NewTextRange(calleeRange.Pos(), calleeRange.Pos()+1)),
+										},
+									},
+								}
 							},
 						)
 					}
@@ -87,18 +86,20 @@ var NoFocusedTestsRule = rule.Rule{
 					})
 					if idx >= 0 {
 						entry := jestFnCall.MemberEntries[idx]
-						removalFixes, ok := jestUtils.RemoveMemberAccessorFixes(ruleCtx, &entry)
-						if !ok {
-							ruleCtx.ReportNode(entry.Node, buildErrorFocusedTestMessage())
-							return
-						}
-
-						ruleCtx.ReportNodeWithSuggestions(
+						ruleCtx.ReportNodeWithDeferredSuggestions(
 							entry.Node,
 							buildErrorFocusedTestMessage(),
-							rule.RuleSuggestion{
-								Message:  buildErrorSuggestRemoveFocusMessage(),
-								FixesArr: removalFixes,
+							func() []rule.RuleSuggestion {
+								removalFixes, ok := jestUtils.RemoveMemberAccessorFixes(ruleCtx, &entry)
+								if !ok {
+									return nil
+								}
+								return []rule.RuleSuggestion{
+									{
+										Message:  buildErrorSuggestRemoveFocusMessage(),
+										FixesArr: removalFixes,
+									},
+								}
 							},
 						)
 					}

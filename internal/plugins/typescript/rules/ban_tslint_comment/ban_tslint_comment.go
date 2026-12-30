@@ -44,11 +44,12 @@ func run(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			Description: "tslint comment detected: " + commentText,
 		}
 
-		fix := buildFix(ctx.SourceFile, comment, len(text))
-		ctx.ReportRangeWithFixes(
+		ctx.ReportRangeWithDeferredFixes(
 			core.NewTextRange(comment.Pos(), comment.End()),
 			message,
-			fix,
+			func() []rule.RuleFix {
+				return []rule.RuleFix{buildFix(ctx.SourceFile, comment, len(text))}
+			},
 		)
 	}
 

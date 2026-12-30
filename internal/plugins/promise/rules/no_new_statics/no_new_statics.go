@@ -63,19 +63,21 @@ var NoNewStaticsRule = rule.Rule{
 					return
 				}
 
-				// Fix: remove "new" (3 chars) plus any trailing whitespace chars
-				// (' ', '\t', '\r', '\n'). Comments and other non-whitespace
-				// between `new` and the callee are preserved:
-				//   new Promise.resolve()    → Promise.resolve()
-				//   new  Promise.resolve()   → Promise.resolve()
-				//   new/*c*/Promise.resolve() → /*c*/Promise.resolve()
-				start := utils.TrimNodeTextRange(ruleCtx.SourceFile, node).Pos()
-				end := start + 3 // len("new") == 3
-				src := ruleCtx.SourceFile.Text()
-				for end < len(src) && (src[end] == ' ' || src[end] == '\t' || src[end] == '\r' || src[end] == '\n') {
-					end++
-				}
-				ruleCtx.ReportNodeWithFixes(node, buildMessage(methodName), rule.RuleFixRemoveRange(core.NewTextRange(start, end)))
+				ruleCtx.ReportNodeWithDeferredFixes(node, buildMessage(methodName), func() []rule.RuleFix {
+					// Fix: remove "new" (3 chars) plus any trailing whitespace chars
+					// (' ', '\t', '\r', '\n'). Comments and other non-whitespace
+					// between `new` and the callee are preserved:
+					//   new Promise.resolve()    → Promise.resolve()
+					//   new  Promise.resolve()   → Promise.resolve()
+					//   new/*c*/Promise.resolve() → /*c*/Promise.resolve()
+					start := utils.TrimNodeTextRange(ruleCtx.SourceFile, node).Pos()
+					end := start + 3 // len("new") == 3
+					src := ruleCtx.SourceFile.Text()
+					for end < len(src) && (src[end] == ' ' || src[end] == '\t' || src[end] == '\r' || src[end] == '\n') {
+						end++
+					}
+					return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))}
+				})
 			},
 		}
 	},

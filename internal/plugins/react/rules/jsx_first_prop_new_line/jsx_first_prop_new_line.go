@@ -111,13 +111,13 @@ func BuildRule(name string) rule.Rule {
 				// first prop is therefore preserved rather than deleted.
 				//
 				// Fix: replace whitespace before prop with newline
-				newLineFix := func() rule.RuleFix {
+				newLineFix := func() []rule.RuleFix {
 					propStart := firstPropTrimmed.Pos()
 					wsStart := propStart
 					for wsStart > 0 && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
 						wsStart--
 					}
-					return rule.RuleFix{Text: "\n", Range: core.NewTextRange(wsStart, propStart)}
+					return []rule.RuleFix{{Text: "\n", Range: core.NewTextRange(wsStart, propStart)}}
 				}
 				// Fix: replace whitespace/newlines before prop with a space.
 				// Returns nil (report without autofix) when non-whitespace — e.g.
@@ -140,25 +140,25 @@ func BuildRule(name string) rule.Rule {
 				switch option {
 				case "always":
 					if openingLine == firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnNewLineMsg, newLineFix)
 					}
 				case "never":
 					if openingLine != firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnSameLineMsg, sameLineFix)
 					}
 				case "multiline":
 					if isMultiline && openingLine == firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnNewLineMsg, newLineFix)
 					}
 				case "multiline-multiprop":
 					if isMultiline && len(props) > 1 && openingLine == firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnNewLineMsg, newLineFix)
 					}
 				case "multiprop":
 					if len(props) > 1 && openingLine == firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnNewLineMsg, newLineFix())
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnNewLineMsg, newLineFix)
 					} else if len(props) <= 1 && isMultiline && openingLine != firstPropLine {
-						ruleCtx.ReportNodeWithFixes(firstProp, propOnSameLineMsg, sameLineFix()...)
+						ruleCtx.ReportNodeWithDeferredFixes(firstProp, propOnSameLineMsg, sameLineFix)
 					}
 				}
 			}

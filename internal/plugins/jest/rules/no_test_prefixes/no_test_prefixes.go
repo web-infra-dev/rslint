@@ -67,9 +67,11 @@ func reportFix(node *ast.Node, preferredName string, ctx rule.RuleContext) {
 	switch node.Kind {
 	case ast.KindIdentifier, ast.KindPropertyAccessExpression,
 		ast.KindElementAccessExpression:
-		ctx.ReportNodeWithFixes(node, buildErrorUsePreferredNameMessage(preferredName),
-			rule.RuleFixReplace(ctx.SourceFile, node, preferredName),
-		)
+		ctx.ReportNodeWithDeferredFixes(node, buildErrorUsePreferredNameMessage(preferredName), func() []rule.RuleFix {
+			return []rule.RuleFix{
+				rule.RuleFixReplace(ctx.SourceFile, node, preferredName),
+			}
+		})
 	case ast.KindCallExpression:
 		reportFix(node.AsCallExpression().Expression, preferredName, ctx)
 	case ast.KindTaggedTemplateExpression:

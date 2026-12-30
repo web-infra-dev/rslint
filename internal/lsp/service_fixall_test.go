@@ -1288,10 +1288,12 @@ func TestHandleFixAllCodeActionReusesParseCacheAndReuseProgramSafely(t *testing.
 								return
 							}
 							r := core.NewTextRange(node.Pos()+offset, node.Pos()+offset+len("./old"))
-							ctx.ReportRangeWithFixes(r, rule.RuleMessage{
+							ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{
 								Id:          "rewrite",
 								Description: "Rewrite ./old to ./new",
-							}, rule.RuleFixReplaceRange(r, "./new"))
+							}, func() []rule.RuleFix {
+								return []rule.RuleFix{rule.RuleFixReplaceRange(r, "./new")}
+							})
 						}
 						return rule.RuleListeners{
 							ast.KindStringLiteral:                 check,

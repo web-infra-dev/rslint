@@ -137,10 +137,12 @@ var RequireArrayJoinSeparatorRule = rule.Rule{
 					start = opening.Pos()
 				}
 				reportRange := core.NewTextRange(start, closing.End())
-				ruleCtx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithDeferredFixes(
 					reportRange,
 					missingSeparatorMessage,
-					appendSeparatorFix(closing, penultimateKind, isPrototypeMethod),
+					func() []rule.RuleFix {
+						return []rule.RuleFix{appendSeparatorFix(closing, penultimateKind, isPrototypeMethod)}
+					},
 				)
 			},
 		}

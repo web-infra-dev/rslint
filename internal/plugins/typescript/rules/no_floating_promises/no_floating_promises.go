@@ -938,20 +938,26 @@ func (s *floatingPromisesState) checkExpressionStatement(node *ast.Node) {
 			msg = buildFloatingVoidMessage()
 		}
 
-		s.ctx.ReportNodeWithSuggestions(node, msg, rule.RuleSuggestion{
-			Message: buildFloatingFixVoidMessage(),
-			FixesArr: (func() []rule.RuleFix {
-				if isHigherPrecedenceThanUnary(exprStatement.Expression) {
-					return []rule.RuleFix{rule.RuleFixInsertBefore(s.ctx.SourceFile, node, "void ")}
-				}
-				return []rule.RuleFix{
+		s.ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+			var voidFixes []rule.RuleFix
+			if isHigherPrecedenceThanUnary(exprStatement.Expression) {
+				voidFixes = []rule.RuleFix{rule.RuleFixInsertBefore(s.ctx.SourceFile, node, "void ")}
+			} else {
+				voidFixes = []rule.RuleFix{
 					rule.RuleFixInsertBefore(s.ctx.SourceFile, node, "void ("),
 					rule.RuleFixInsertAfter(expression, ")"),
 				}
-			})(),
-		}, rule.RuleSuggestion{
-			Message:  buildFloatingFixAwaitMessage(),
-			FixesArr: s.addAwait(expression, exprStatement),
+			}
+			return []rule.RuleSuggestion{
+				{
+					Message:  buildFloatingFixVoidMessage(),
+					FixesArr: voidFixes,
+				},
+				{
+					Message:  buildFloatingFixAwaitMessage(),
+					FixesArr: s.addAwait(expression, exprStatement),
+				},
+			}
 		})
 	} else {
 		var msg rule.RuleMessage
@@ -960,9 +966,13 @@ func (s *floatingPromisesState) checkExpressionStatement(node *ast.Node) {
 		} else {
 			msg = buildFloatingMessage()
 		}
-		s.ctx.ReportNodeWithSuggestions(node, msg, rule.RuleSuggestion{
-			Message:  buildFloatingFixAwaitMessage(),
-			FixesArr: s.addAwait(expression, exprStatement),
+		s.ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+			return []rule.RuleSuggestion{
+				{
+					Message:  buildFloatingFixAwaitMessage(),
+					FixesArr: s.addAwait(expression, exprStatement),
+				},
+			}
 		})
 	}
 }

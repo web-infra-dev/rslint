@@ -78,27 +78,31 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 				return
 			}
 
-			expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, expression.Expression)
-			argumentRange := utils.TrimNodeTextRange(ctx.SourceFile, expression.ArgumentExpression)
+			ctx.ReportNodeWithDeferredSuggestions(node, buildNoArrayDeleteMessage(), func() []rule.RuleSuggestion {
+				expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, expression.Expression)
+				argumentRange := utils.TrimNodeTextRange(ctx.SourceFile, expression.ArgumentExpression)
 
-			deleteTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
-			leftBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, expressionRange.End())
-			rightBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, argumentRange.End())
+				deleteTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
+				leftBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, expressionRange.End())
+				rightBracketTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, argumentRange.End())
 
-			openReplacement := ".splice("
-			closeReplacement := ", 1)"
-			if utils.IsCommaOperator(expression.ArgumentExpression) {
-				openReplacement = ".splice(("
-				closeReplacement = "), 1)"
-			}
+				openReplacement := ".splice("
+				closeReplacement := ", 1)"
+				if utils.IsCommaOperator(expression.ArgumentExpression) {
+					openReplacement = ".splice(("
+					closeReplacement = "), 1)"
+				}
 
-			ctx.ReportNodeWithSuggestions(node, buildNoArrayDeleteMessage(), rule.RuleSuggestion{
-				Message: buildUseSpliceMessage(),
-				FixesArr: []rule.RuleFix{
-					rule.RuleFixRemoveRange(deleteTokenRange),
-					rule.RuleFixReplaceRange(leftBracketTokenRange, openReplacement),
-					rule.RuleFixReplaceRange(rightBracketTokenRange, closeReplacement),
-				},
+				return []rule.RuleSuggestion{
+					{
+						Message: buildUseSpliceMessage(),
+						FixesArr: []rule.RuleFix{
+							rule.RuleFixRemoveRange(deleteTokenRange),
+							rule.RuleFixReplaceRange(leftBracketTokenRange, openReplacement),
+							rule.RuleFixReplaceRange(rightBracketTokenRange, closeReplacement),
+						},
+					},
+				}
 			})
 		},
 	}
