@@ -12,9 +12,9 @@ import {
   typeReplyPackets,
 } from '../languages/js/type-service-codec.js';
 import type {
+  InternalTypeServiceWorkerResponse,
   TypeServiceHostRequest,
   TypeServiceWorkerRequest,
-  TypeServiceWorkerResponse,
 } from './plugin/type-service-protocol.js';
 import type {
   InternalTypeServiceHostResponse,
@@ -133,7 +133,7 @@ function extractProjection(
   result: InternalTypeServiceHostResponse | undefined,
   assumeTransportOwned: boolean,
   transfers: Uint8Array[],
-): TypeServiceWorkerResponse['projection'] {
+): InternalTypeServiceWorkerResponse['projection'] {
   const projection = result?.projection;
   if (requested !== undefined && !projection) {
     throw new Error('missing type service projection');
@@ -426,7 +426,7 @@ export class PluginTypeServices {
     queries: readonly TypeServiceQuery[],
     transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceWorkerResponse> {
+  ): Promise<InternalTypeServiceWorkerResponse> {
     const resolved = new Array<Uint8Array>(queries.length);
     const missingIndices: number[] = [];
     const missingQueries: TypeServiceQuery[] = [];
@@ -472,7 +472,7 @@ export class PluginTypeServices {
     signal: AbortSignal,
     transport: InternalTypeServiceHostTransport,
     assumeTransportOwnedTrees = false,
-  ): Promise<TypeServiceWorkerResponse> {
+  ): Promise<InternalTypeServiceWorkerResponse> {
     if (this.closed) throw closedError();
     if (signal.aborted) throw signalError(signal);
 
@@ -547,7 +547,7 @@ export class PluginTypeServices {
             : undefined;
           this.assertActive(request.session, owner, false, signal);
           const transfers: Uint8Array[] = [];
-          const reply: TypeServiceWorkerResponse = {
+          const reply: InternalTypeServiceWorkerResponse = {
             descriptor: active.descriptor,
             projection: extractProjection(
               request.projection,
@@ -583,7 +583,7 @@ export class PluginTypeServices {
         throw new Error('missing or foreign type service descriptor');
       }
       const transfers: Uint8Array[] = [];
-      const reply: TypeServiceWorkerResponse = {
+      const reply: InternalTypeServiceWorkerResponse = {
         descriptor: request.open
           ? syntaxOnly
             ? result.descriptor
@@ -616,7 +616,7 @@ export class PluginTypeServices {
       const tree = rawTree
         ? treeBytes(rawTree, assumeTransportOwnedTrees)
         : undefined;
-      const reply: TypeServiceWorkerResponse = {
+      const reply: InternalTypeServiceWorkerResponse = {
         source: {
           fileName: rawSource.fileName,
           path: rawSource.path,

@@ -175,6 +175,25 @@ describe('rstack-editor integration surface', () => {
         const aliases: readonly unknown[] | null = projection.aliases;
         return [origins, reverse, aliases];
       }
+
+      // WorkerPool.lintBatch's public typeServices callback must expose decoded
+      // origins/reverse/aliases rather than leaking internal binary unions.
+      type Transport = NonNullable<Parameters<WorkerPool['lintBatch']>[2]>;
+      export function trace(transport: Transport): Transport {
+        return async (req, signal) => {
+          const reply = await transport(req, signal);
+          if (reply.projection) {
+            const origins: readonly number[] = reply.projection.origins;
+            const reverse: Readonly<Record<string, number>> =
+              reply.projection.reverse;
+            const aliases: readonly unknown[] | null = reply.projection.aliases;
+            void origins.length;
+            void reverse;
+            void aliases;
+          }
+          return reply;
+        };
+      }
     `;
 
     const options: ts.CompilerOptions = {

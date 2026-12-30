@@ -49,6 +49,7 @@ import type { OpenTypeServiceBridge } from './plugin/type-service-protocol.js';
 import type { RpcHostChannel, WorkerRpcDescriptor } from '../native/types.js';
 import {
   HostTypeBridge,
+  type InternalWorkerTypeTransport,
   type WorkerTypeTransport,
 } from './type-service-bridge.js';
 import { getInternedEnvKey } from './plugin/attachments.js';
@@ -227,7 +228,7 @@ interface PendingTask {
   /** Switches `timer` from workerInitTimeoutMs to taskTimeoutMs once the worker reports `config-loaded`. */
   startTaskTimer?: () => void;
   cancelled: boolean;
-  typeServices?: WorkerTypeTransport;
+  typeServices?: InternalWorkerTypeTransport;
   typeSession?: string;
   checkerSession?: string;
   wave: number;
@@ -318,7 +319,7 @@ interface QueuedTask {
   taskId: number;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
-  typeServices?: WorkerTypeTransport;
+  typeServices?: InternalWorkerTypeTransport;
   /** Set by `cancelTask` when the task is cancelled while still in
    *  the queue (not yet dispatched). `kickQueue` skips cancelled
    *  entries and resolves them as cancelled without ever posting to
@@ -953,7 +954,7 @@ export let enqueueLintBatch: (
   tasks: LintTask[],
   ruleContextId: string | undefined,
   onTaskDispatched?: (taskId: number) => void,
-  typeServices?: WorkerTypeTransport,
+  typeServices?: InternalWorkerTypeTransport,
 ) => Promise<LintFileResult[]>;
 
 export class WorkerPool {

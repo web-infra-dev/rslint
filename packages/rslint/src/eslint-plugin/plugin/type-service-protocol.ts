@@ -46,7 +46,7 @@ export interface TypeServiceBridgeRequestEnvelope {
 }
 export interface TypeServiceBridgeReplyEnvelope {
   reqId: number;
-  result?: TypeServiceWorkerResponse;
+  result?: InternalTypeServiceWorkerResponse;
   error?: { name: string; message: string };
 }
 export type TypeServiceWorkerRequest = TypeServiceHostRequest & {
@@ -54,12 +54,7 @@ export type TypeServiceWorkerRequest = TypeServiceHostRequest & {
 };
 export interface TypeServiceWorkerResponse {
   descriptor?: TypeServiceDescriptor;
-  projection?:
-    | (Omit<TypeServiceProjectionData, 'origins'> & {
-        readonly origins: readonly number[] | Uint32Array;
-        tree: Uint8Array;
-      })
-    | { tree: Uint8Array; originsBinary: Uint8Array };
+  projection?: TypeServiceProjectionData & { tree: Uint8Array };
   packets?: readonly Uint8Array[];
   source?: {
     fileName: string;
@@ -67,4 +62,21 @@ export interface TypeServiceWorkerResponse {
     languageVersion?: number;
     tree?: Uint8Array;
   };
+}
+
+/**
+ * Internal worker↔host bridge response allowing compact binary "RTO1"
+ * `originsBinary` payloads and typed-array `origins` without widening the
+ * public `WorkerPool.lintBatch` callback contract.
+ */
+export interface InternalTypeServiceWorkerResponse extends Omit<
+  TypeServiceWorkerResponse,
+  'projection'
+> {
+  projection?:
+    | (Omit<TypeServiceProjectionData, 'origins'> & {
+        readonly origins: readonly number[] | Uint32Array;
+        tree: Uint8Array;
+      })
+    | { tree: Uint8Array; originsBinary: Uint8Array };
 }

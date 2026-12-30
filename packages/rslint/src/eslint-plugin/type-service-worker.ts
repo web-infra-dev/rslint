@@ -33,11 +33,11 @@ import {
   BRIDGE_STATE_IDX,
   BRIDGE_STATE_OPEN,
   BRIDGE_WAKE_IDX,
+  type InternalTypeServiceWorkerResponse,
   type OpenTypeServiceBridge,
   type TypeServiceBridgeReplyEnvelope,
   type TypeServiceBridgeRequestEnvelope,
   type TypeServiceWorkerRequest,
-  type TypeServiceWorkerResponse,
   type PluginFileTypeServices,
 } from './plugin/type-service-protocol.js';
 
@@ -160,7 +160,9 @@ export class WorkerTypeServices {
     }
   }
 
-  private call(request: TypeServiceWorkerRequest): TypeServiceWorkerResponse {
+  private call(
+    request: TypeServiceWorkerRequest,
+  ): InternalTypeServiceWorkerResponse {
     const active = this.active;
     if (
       !active ||
@@ -380,7 +382,7 @@ export class WorkerTypeServices {
     id: string,
     owner: WorkerSession,
     projection?: string,
-  ): TypeServiceWorkerResponse {
+  ): InternalTypeServiceWorkerResponse {
     if (this.sessions.get(id) !== owner)
       throw new Error('type service session is closed');
     if (owner.client && projection === undefined) return {};
