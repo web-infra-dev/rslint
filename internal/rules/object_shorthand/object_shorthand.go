@@ -266,7 +266,8 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 
 // nearestNonArrowFunction returns the nearest enclosing non-arrow function
 // whose body or parameter list contains node (skipping member names and
-// decorators, which evaluate in the enclosing scope).
+// decorators, which evaluate in the enclosing scope). Used only as a fallback
+// when ctx.Refs is nil.
 func nearestNonArrowFunction(node *ast.Node) *ast.Node {
 	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		if isNonArrowFunction(cur) {
@@ -274,6 +275,21 @@ func nearestNonArrowFunction(node *ast.Node) *ast.Node {
 				continue
 			}
 			return cur
+		}
+	}
+	return nil
+}
+
+// nearestNonArrowFunctionBody returns the nearest enclosing non-arrow function
+// whose body encloses node. Member names, decorators, type parameters,
+// parameter default initializers, and return type annotations sit outside the
+// body and are skipped automatically.
+func nearestNonArrowFunctionBody(node *ast.Node) *ast.Node {
+	for cur := node.Parent; cur != nil; cur = cur.Parent {
+		if isNonArrowFunction(cur) {
+			if body := cur.Body(); body != nil && node.Pos() >= body.Pos() && node.End() <= body.End() {
+				return cur
+			}
 		}
 	}
 	return nil
@@ -445,7 +461,9 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 	}
 	isValueRef := scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue != 0
 	if ctx.Refs == nil {
-		if nearestNonArrowFunction(node) != nil || ctx.Globals.Access("arguments").IsDeclared() {
+		if (isValueRef && nearestNonArrowFunction(node) != nil) ||
+			(!isValueRef && nearestNonArrowFunctionBody(node) != nil) ||
+			ctx.Globals.Access("arguments").IsDeclared() {
 			return true, nil, nil
 		}
 		if isValueRef {
@@ -454,12 +472,20 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		return false, nil, nil
 	}
 	sym := ctx.Refs.ResolveInFile(node)
-	if sym == nil && !isValueRef {
-		// In @typescript-eslint/scope-manager, value and type bindings share
-		// each scope's variable map, so an unresolved type reference `arguments`
-		// still binds to an enclosing function's implicit `arguments` (or a
-		// nearer value binding).
-		sym = ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue|ast.SymbolFlagsAlias)
+	var bindingScope *ast.Node
+	if sym != nil && len(sym.Declarations()) > 0 {
+		bindingScope = argumentsBindingScope(node, sym)
+	}
+	if !isValueRef {
+		// In @typescript-eslint/scope-manager (FunctionScope), a function's
+		// implicit `arguments` variable only shadows type references inside
+		// the function's body (not in its parameter list, default parameter
+		// initializers, type parameters, or return type).
+		if enclosingFn := nearestNonArrowFunctionBody(node); enclosingFn != nil {
+			if bindingScope == nil || bindingScope.Pos() < enclosingFn.Pos() || bindingScope.End() > enclosingFn.End() {
+				return true, nil, nil
+			}
+		}
 	}
 	if sym == nil {
 		if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
@@ -478,17 +504,6 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 	// decorators of methods/accessors).
 	if len(sym.Declarations()) == 0 {
 		return true, nil, nil
-	}
-	bindingScope := argumentsBindingScope(node, sym)
-	if !isValueRef {
-		// In @typescript-eslint/scope-manager, a nearer enclosing non-arrow
-		// function's implicit `arguments` variable shadows an outer type-only
-		// (or outer-scope) declaration such as module-level `type arguments = string;`.
-		if enclosingFn := nearestNonArrowFunction(node); enclosingFn != nil {
-			if bindingScope == nil || bindingScope.Pos() < enclosingFn.Pos() || bindingScope.End() > enclosingFn.End() {
-				return true, nil, nil
-			}
-		}
 	}
 	if bindingScope == nil {
 		if isValueRef {

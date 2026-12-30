@@ -137,6 +137,19 @@ const api = {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Body control for parameter-default case: inside the function body,
+			// `make`'s implicit `arguments` shadows module-level `type arguments`.
+			{
+				Code: `type arguments = string;
+function make() {
+  const options = {
+    create: () => { return { ["key" as arguments]() {} }; }
+  };
+  return options;
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -419,6 +432,27 @@ const api = {
 				Output:          []string{`type arguments = string; export const o = { id(value: arguments) { return value; } };`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 45},
+				},
+			},
+			// Default parameter initializer sits outside `make`'s body, so `make`'s
+			// implicit `arguments` does not shadow module-level `type arguments = string;`.
+			{
+				Code: `type arguments = string;
+function make(options = {
+  create: () => { return { ["key" as arguments]() {} }; }
+}) {
+  return options;
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output: []string{`type arguments = string;
+function make(options = {
+  create() { return { ["key" as arguments]() {} }; }
+}) {
+  return options;
+}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 3, Column: 3},
 				},
 			},
 			// methodsIgnorePattern cached via OptionCache still filters matching names and flags others.
