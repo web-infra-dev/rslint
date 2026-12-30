@@ -1,4 +1,5 @@
 name: CI
+# cspell:ignore GOCACHE GOCACHEPROG nocache
 
 on:
   push:
@@ -135,6 +136,10 @@ jobs:
           go-version: ${{ matrix.go-version }}
           cache-name: ci-test-node
 
+      - name: Build read-only GOCACHEPROG
+        id: nocache
+        uses: ./.github/actions/go-nocache-prog
+
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
 
@@ -144,17 +149,20 @@ jobs:
       - name: Build native addon
         run: pnpm --filter @rslint/native run build
 
-      # Generate metadata required by the package build and downstream tests.
-      - name: Dump rule schemas
-        run: go run -ldflags="-s -w" ./tools/dump_rule_schemas > packages/rslint/rule-schemas.json
-
-      # Build the stripped release binary once and place it directly in the host
-      # platform package so both `Measure rslint binary sizes` and `Test` reuse
-      # it without linking `./cmd/rslint` twice.
-      - name: Build rslint
+      # Build dump_rule_schemas and the stripped release rslint binary in one
+      # go build invocation so shared rule/tsgo archives are compiled once in
+      # $WORK and never copied into GOCACHE (read-only GOCACHEPROG skips Put).
+      # Both `Measure rslint binary sizes` and `Test` reuse the built rslint
+      # binary without linking `./cmd/rslint` twice.
+      - name: Build rslint and dump rule schemas
+        env:
+          GOCACHEPROG: ${{ steps.nocache.outputs.path }}
         run: |
-          mkdir -p npm/rslint/linux-x64-gnu
-          go build -ldflags="-s -w" -o npm/rslint/linux-x64-gnu/rslint ./cmd/rslint
+          mkdir -p "$RUNNER_TEMP/bins" npm/rslint/linux-x64-gnu
+          go build -ldflags="-s -w" -o "$RUNNER_TEMP/bins/" ./tools/dump_rule_schemas ./cmd/rslint
+          "$RUNNER_TEMP/bins/dump_rule_schemas" > packages/rslint/rule-schemas.json
+          mv "$RUNNER_TEMP/bins/rslint" npm/rslint/linux-x64-gnu/rslint
+          rm -rf "$RUNNER_TEMP/bins"
 
       # `rslint` was already built above; build only JS/TS packages here rather
       # than re-running `@rslint/core`'s `build:bin`.
@@ -289,6 +297,10 @@ jobs:
           go-version: 1.27.0
           cache-name: ci-test-node-windows
 
+      - name: Build read-only GOCACHEPROG
+        id: nocache
+        uses: ./.github/actions/go-nocache-prog
+
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
 
@@ -304,9 +316,13 @@ jobs:
       # Match the runner's CPU/memory quotas and omit DWARF and inlining across
       # Go builds in this job (including test-only helper binaries built during
       # `Test`) to cut Windows compile time while keeping SSA optimizations and
-      # sharing the warm Go build cache without oversubscribing the runner.
+      # without oversubscribing the runner. Use read-only GOCACHEPROG for the
+      # single `Build rslint.exe` invocation so compiled archives stay in $WORK
+      # instead of being duplicated into GOCACHE.
       - name: Build rslint.exe
         shell: pwsh
+        env:
+          GOCACHEPROG: ${{ steps.nocache.outputs.path }}
         run: |
           $goFlags = @("'-gcflags=all=-dwarf=false -l'")
           $cpuLimit = 0
@@ -360,6 +376,10 @@ jobs:
           go-version: 1.27.0
           cache-name: ci-test-wasm
 
+      - name: Build read-only GOCACHEPROG
+        id: nocache
+        uses: ./.github/actions/go-nocache-prog
+
       - name: Setup Node.js
         uses: ./.github/actions/setup-node
 
@@ -368,6 +388,7 @@ jobs:
         env:
           CGO_ENABLED: 0
           GOMAXPROCS: 16
+          GOCACHEPROG: ${{ steps.nocache.outputs.path }}
           # Test WASM only verifies compilation and bundling without executing or
           # publishing rslint.wasm, so skip DWARF, optimizations, and inlining.
           GOFLAGS: "'-gcflags=all=-dwarf=false -N -l'"

@@ -1,5 +1,6 @@
 name: Test Go
 description: Resolve affected Go packages and run tests on Linux, Windows, and Darwin
+# cspell:ignore GOCACHEPROG nocache
 
 inputs:
   go-version:
@@ -66,12 +67,18 @@ runs:
         echo "Go tests: mode=$mode, run-rule-contracts=$run_rule_contracts ($(wc -l < "$targets" | tr -d ' ') target entries)"
         cat "$targets"
 
+    - name: Build read-only GOCACHEPROG (Linux / Darwin)
+      id: nocache
+      if: runner.os != 'Windows' && (steps.selection.outputs.mode != 'skip' || steps.selection.outputs.run-rule-contracts == 'true')
+      uses: ./.github/actions/go-nocache-prog
+
     - name: Rule contracts (Linux)
       if: runner.os == 'Linux' && steps.selection.outputs.run-rule-contracts == 'true'
       shell: bash
       env:
         CGO_ENABLED: 0
         GOMAXPROCS: 16
+        GOCACHEPROG: ${{ steps.nocache.outputs.path }}
       run: |
         go test '-gcflags=all=-dwarf=false -N -l' '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
           -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
@@ -81,6 +88,7 @@ runs:
       shell: bash
       env:
         CGO_ENABLED: 0
+        GOCACHEPROG: ${{ steps.nocache.outputs.path }}
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then export GOMAXPROCS=16; fi
         packages=()
