@@ -1,10 +1,247 @@
 package reactutil
 
 import (
+	"slices"
+
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	scopeAnalysis "github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
+
+const (
+	jsxStrictKnown uint8 = 1 << iota
+	jsxStrictValue
+	jsxOrNullKnown
+	jsxOrNullValue
+)
+
+type jsxReturnsBucket struct {
+	initialized bool
+	pragma      string
+	tc          *checker.Checker
+	singleFn    *ast.Node
+	singleFlags uint8
+	flags       map[*ast.Node]uint8
+}
+
+func (b *jsxReturnsBucket) lookup(fn *ast.Node, acceptNull bool) (result, ok bool) {
+	var bits uint8
+	if b.flags != nil {
+		bits = b.flags[fn]
+	} else if b.singleFn == fn {
+		bits = b.singleFlags
+	}
+	if acceptNull {
+		if bits&jsxOrNullKnown != 0 {
+			return bits&jsxOrNullValue != 0, true
+		}
+		return false, false
+	}
+	if bits&jsxStrictKnown != 0 {
+		return bits&jsxStrictValue != 0, true
+	}
+	return false, false
+}
+
+func (b *jsxReturnsBucket) store(fn *ast.Node, acceptNull, value bool) {
+	var add uint8
+	if acceptNull {
+		add = jsxOrNullKnown
+		if value {
+			add |= jsxOrNullValue
+		} else {
+			// Monotonicity: returning neither JSX nor null implies strict false too.
+			add |= jsxStrictKnown
+		}
+	} else {
+		add = jsxStrictKnown
+		if value {
+			// Monotonicity: returning strict JSX implies JSX-or-null true too.
+			add |= jsxStrictValue | jsxOrNullKnown | jsxOrNullValue
+		}
+	}
+	if b.flags != nil {
+		b.flags[fn] |= add
+		return
+	}
+	if b.singleFn == nil || b.singleFn == fn {
+		b.singleFn = fn
+		b.singleFlags |= add
+		return
+	}
+	b.flags = make(map[*ast.Node]uint8, 4)
+	b.flags[b.singleFn] = b.singleFlags
+	b.flags[fn] = add
+}
+
+const (
+	statelessKnown uint8 = 1 << iota
+	statelessValue
+)
+
+type statelessComponentBucket struct {
+	initialized bool
+	pragma      string
+	tc          *checker.Checker
+	wrappersNil bool
+	wrappers    []ComponentWrapperEntry
+	singleFn    *ast.Node
+	singleFlags uint8
+	flags       map[*ast.Node]uint8
+}
+
+func (b *statelessComponentBucket) matches(pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) bool {
+	if !b.initialized || b.pragma != pragma || b.tc != tc || b.wrappersNil != (wrappers == nil) {
+		return false
+	}
+	if b.wrappersNil {
+		return true
+	}
+	if len(b.wrappers) != len(wrappers) {
+		return false
+	}
+	if len(wrappers) == 0 || &b.wrappers[0] == &wrappers[0] {
+		return true
+	}
+	return slices.Equal(b.wrappers, wrappers)
+}
+
+func (b *statelessComponentBucket) lookup(fn *ast.Node) (result, ok bool) {
+	var bits uint8
+	if b.flags != nil {
+		bits = b.flags[fn]
+	} else if b.singleFn == fn {
+		bits = b.singleFlags
+	}
+	if bits&statelessKnown != 0 {
+		return bits&statelessValue != 0, true
+	}
+	return false, false
+}
+
+func (b *statelessComponentBucket) store(fn *ast.Node, value bool) {
+	bits := statelessKnown
+	if value {
+		bits |= statelessValue
+	}
+	if b.flags != nil {
+		b.flags[fn] = bits
+		return
+	}
+	if b.singleFn == nil || b.singleFn == fn {
+		b.singleFn = fn
+		b.singleFlags = bits
+		return
+	}
+	b.flags = make(map[*ast.Node]uint8, 4)
+	b.flags[b.singleFn] = b.singleFlags
+	b.flags[fn] = bits
+}
+
+type reactComponentCache struct {
+	firstJSX         jsxReturnsBucket
+	extraJSX         []jsxReturnsBucket
+	firstStateless   statelessComponentBucket
+	extraStateless   []statelessComponentBucket
+	onlyNullSingleFn *ast.Node
+	onlyNullSingle   bool
+	onlyNull         map[*ast.Node]bool
+}
+
+type reactComponentCacheKey struct{}
+
+func componentCacheFor(scopes scopeAnalysis.Provider) *reactComponentCache {
+	ctx := scopes.Context()
+	if ctx.SourceFile == nil {
+		return nil
+	}
+	return rule.CachedByFile(ctx, reactComponentCacheKey{}, func() *reactComponentCache {
+		return &reactComponentCache{}
+	})
+}
+
+func (c *reactComponentCache) jsxBucket(pragma string, tc *checker.Checker) *jsxReturnsBucket {
+	if !c.firstJSX.initialized {
+		c.firstJSX = jsxReturnsBucket{initialized: true, pragma: pragma, tc: tc}
+		return &c.firstJSX
+	}
+	if c.firstJSX.pragma == pragma && c.firstJSX.tc == tc {
+		return &c.firstJSX
+	}
+	for i := range c.extraJSX {
+		if c.extraJSX[i].pragma == pragma && c.extraJSX[i].tc == tc {
+			return &c.extraJSX[i]
+		}
+	}
+	c.extraJSX = append(c.extraJSX, jsxReturnsBucket{initialized: true, pragma: pragma, tc: tc})
+	return &c.extraJSX[len(c.extraJSX)-1]
+}
+
+func cloneWrappersForCache(wrappers []ComponentWrapperEntry) []ComponentWrapperEntry {
+	if len(wrappers) == 0 {
+		return nil
+	}
+	if len(wrappers) == len(defaultReactComponentWrappers) && &wrappers[0] == &defaultReactComponentWrappers[0] {
+		return wrappers
+	}
+	return slices.Clone(wrappers)
+}
+
+func (c *reactComponentCache) statelessBucket(pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) *statelessComponentBucket {
+	if !c.firstStateless.initialized {
+		c.firstStateless = statelessComponentBucket{
+			initialized: true,
+			pragma:      pragma,
+			tc:          tc,
+			wrappersNil: wrappers == nil,
+			wrappers:    cloneWrappersForCache(wrappers),
+		}
+		return &c.firstStateless
+	}
+	if c.firstStateless.matches(pragma, tc, wrappers) {
+		return &c.firstStateless
+	}
+	for i := range c.extraStateless {
+		if c.extraStateless[i].matches(pragma, tc, wrappers) {
+			return &c.extraStateless[i]
+		}
+	}
+	c.extraStateless = append(c.extraStateless, statelessComponentBucket{
+		initialized: true,
+		pragma:      pragma,
+		tc:          tc,
+		wrappersNil: wrappers == nil,
+		wrappers:    cloneWrappersForCache(wrappers),
+	})
+	return &c.extraStateless[len(c.extraStateless)-1]
+}
+
+func (c *reactComponentCache) lookupOnlyNull(fn *ast.Node) (result, ok bool) {
+	if c.onlyNull != nil {
+		result, ok = c.onlyNull[fn]
+		return result, ok
+	}
+	if c.onlyNullSingleFn == fn {
+		return c.onlyNullSingle, true
+	}
+	return false, false
+}
+
+func (c *reactComponentCache) storeOnlyNull(fn *ast.Node, value bool) {
+	if c.onlyNull != nil {
+		c.onlyNull[fn] = value
+		return
+	}
+	if c.onlyNullSingleFn == nil || c.onlyNullSingleFn == fn {
+		c.onlyNullSingleFn = fn
+		c.onlyNullSingle = value
+		return
+	}
+	c.onlyNull = make(map[*ast.Node]bool, 4)
+	c.onlyNull[c.onlyNullSingleFn] = c.onlyNullSingle
+	c.onlyNull[fn] = value
+}
 
 // FunctionReturnsJSXOrNull reports whether the function's body contains a
 // `return <jsx/>` / `return null` / `return <pragma>.createElement(...)` at
@@ -68,6 +305,17 @@ func functionReturnsJSXInternal(
 	tc *checker.Checker,
 	scopes scopeAnalysis.Provider,
 ) bool {
+	return functionReturnsJSXWithCache(fn, acceptNull, pragma, tc, scopes, componentCacheFor(scopes))
+}
+
+func functionReturnsJSXWithCache(
+	fn *ast.Node,
+	acceptNull bool,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+	cache *reactComponentCache,
+) bool {
 	if fn == nil {
 		return false
 	}
@@ -84,12 +332,37 @@ func functionReturnsJSXInternal(
 	if pragma == "" {
 		pragma = DefaultReactPragma
 	}
+	var bucket *jsxReturnsBucket
+	if cache != nil {
+		bucket = cache.jsxBucket(pragma, tc)
+		if result, ok := bucket.lookup(fn, acceptNull); ok {
+			return result
+		}
+	}
+	result := computeFunctionReturnsJSX(body, acceptNull, pragma, tc, scopes)
+	if bucket != nil {
+		bucket.store(fn, acceptNull, result)
+	}
+	return result
+}
+
+func computeFunctionReturnsJSX(
+	body *ast.Node,
+	acceptNull bool,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) bool {
 	if !ast.IsBlock(body) {
 		return isJSXExpression(body, acceptNull, pragma, tc, scopes)
 	}
 	// A literal return can skip all preceding setup. Delay name lookup
 	// until the source-order walk in case an earlier return already matches.
-	statements := body.AsBlock().Statements.Nodes
+	block := body.AsBlock()
+	if block == nil || block.Statements == nil {
+		return false
+	}
+	statements := block.Statements.Nodes
 	if len(statements) == 0 {
 		return false
 	}
@@ -102,19 +375,82 @@ func functionReturnsJSXInternal(
 		}
 	}
 
-	// Keep the visitor local. Passing the captured scope provider through
-	// the tsgo shim would allocate a closure for every function.
-	var visit ast.Visitor
+	// Only walk statement-bearing subtrees: pure expressions cannot contain a
+	// ReturnStatement belonging to the current function (returns inside nested
+	// functions belong to those nested functions and are excluded).
+	var visit func(*ast.Node) bool
 	visit = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
 		switch n.Kind {
 		case ast.KindReturnStatement:
 			expr := n.Expression()
 			return expr != nil && isJSXExpression(expr, acceptNull, pragma, tc, scopes)
-		case ast.KindBlock, ast.KindCaseBlock, ast.KindCaseClause, ast.KindDefaultClause, ast.KindCatchClause:
-			return n.ForEachChild(visit)
-		default:
-			return ast.IsStatementButNotDeclaration(n) && n.ForEachChild(visit)
+		case ast.KindBlock:
+			b := n.AsBlock()
+			if b != nil && b.Statements != nil {
+				for _, stmt := range b.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindIfStatement:
+			stmt := n.AsIfStatement()
+			return visit(stmt.ThenStatement) || visit(stmt.ElseStatement)
+		case ast.KindDoStatement:
+			return visit(n.AsDoStatement().Statement)
+		case ast.KindWhileStatement:
+			return visit(n.AsWhileStatement().Statement)
+		case ast.KindForStatement:
+			return visit(n.AsForStatement().Statement)
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			return visit(n.AsForInOrOfStatement().Statement)
+		case ast.KindSwitchStatement:
+			return visit(n.AsSwitchStatement().CaseBlock)
+		case ast.KindCaseBlock:
+			cb := n.AsCaseBlock()
+			if cb != nil && cb.Clauses != nil {
+				for _, clause := range cb.Clauses.Nodes {
+					if visit(clause) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindCaseClause:
+			cc := n.AsCaseClause()
+			if cc != nil && cc.Statements != nil {
+				for _, stmt := range cc.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindDefaultClause:
+			dc := n.AsDefaultClause()
+			if dc != nil && dc.Statements != nil {
+				for _, stmt := range dc.Statements.Nodes {
+					if visit(stmt) {
+						return true
+					}
+				}
+			}
+			return false
+		case ast.KindWithStatement:
+			return visit(n.AsWithStatement().Statement)
+		case ast.KindLabeledStatement:
+			return visit(n.AsLabeledStatement().Statement)
+		case ast.KindTryStatement:
+			stmt := n.AsTryStatement()
+			return visit(stmt.TryBlock) || visit(stmt.CatchClause) || visit(stmt.FinallyBlock)
+		case ast.KindCatchClause:
+			return visit(n.AsCatchClause().Block)
 		}
+		return false
 	}
 	return visit(body)
 }

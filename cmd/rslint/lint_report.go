@@ -47,19 +47,87 @@ type lintReportInput struct {
 	Diagnostics        []rule.RuleDiagnostic
 	Summary            *output.Summary
 	MaxWarnings        int
+	HiddenWarnings     int
 	Failed             bool
 	IncludeSource      bool
 	Quiet              bool
 	ConsumeDiagnostics bool
 }
 
+// filterQuietDiagnostics strips non-error diagnostics in place before sorting
+// and report projection when --quiet is set, preserving exact warning counts,
+// domain validation, and relative order of kept diagnostics.
+func filterQuietDiagnostics(diags []rule.RuleDiagnostic) ([]rule.RuleDiagnostic, int, error) {
+	kept := 0
+	hiddenWarnings := 0
+	for index := range diags {
+		diagnostic := &diags[index]
+		if diagnostic.Severity != rule.SeverityWarning && diagnostic.Severity != rule.SeverityOff {
+			if kept != index {
+				diags[kept] = *diagnostic
+			}
+			kept++
+			continue
+		}
+		if err := validateQuietSkippedDiagnostic(diagnostic); err != nil {
+			return nil, 0, err
+		}
+		if diagnostic.Severity == rule.SeverityWarning {
+			hiddenWarnings++
+		}
+	}
+	clear(diags[kept:])
+	return diags[:kept], hiddenWarnings, nil
+}
+
+func validateQuietSkippedDiagnostic(diagnostic *rule.RuleDiagnostic) error {
+	if diagnostic.SourceFile == nil {
+		return fmt.Errorf(
+			"diagnostic %q for %q has no source file",
+			diagnostic.RuleName,
+			diagnostic.FilePath,
+		)
+	}
+	start, end := diagnostic.Range.Pos(), diagnostic.Range.End()
+	text := diagnostic.SourceFile.Text()
+	if start < 0 || end < start || end > len(text) {
+		return fmt.Errorf(
+			"diagnostic %q for %q has invalid range [%d,%d) for source length %d",
+			diagnostic.RuleName,
+			diagnostic.FilePath,
+			start,
+			end,
+			len(text),
+		)
+	}
+	if _, err := lintReportDiagnosticHasTypeScriptOrigin(diagnostic.Origin); err != nil {
+		return fmt.Errorf(
+			"diagnostic %q for %q: %w",
+			diagnostic.RuleName,
+			diagnostic.FilePath,
+			err,
+		)
+	}
+	return nil
+}
+
 // assembleLintReport is the command-owned projection from completed linter
 // diagnostics to the presentation contract. It performs no filesystem or
 // Program queries: every run-level fact must already be frozen by its owner.
 func assembleLintReport(input lintReportInput) (output.Report, error) {
+	visible := len(input.Diagnostics)
+	if input.Quiet {
+		visible = 0
+		for index := range input.Diagnostics {
+			severity := input.Diagnostics[index].Severity
+			if severity != rule.SeverityWarning && severity != rule.SeverityOff {
+				visible++
+			}
+		}
+	}
 	var diagnostics []output.Diagnostic
-	if len(input.Diagnostics) > 0 {
-		diagnostics = make([]output.Diagnostic, len(input.Diagnostics))
+	if visible > 0 {
+		diagnostics = make([]output.Diagnostic, 0, visible)
 	}
 	var (
 		sourceCursor     lintReportSourceCursor
@@ -69,14 +137,22 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 	if input.IncludeSource {
 		sourceCursorUsed = &sourceCursor
 	}
-	counts := output.Counts{}
+	counts := output.Counts{Warnings: input.HiddenWarnings}
 	for index := range input.Diagnostics {
 		diagnostic := &input.Diagnostics[index]
-		diagSourceCursor := sourceCursorUsed
-		if input.Quiet && diagnostic.Severity != rule.SeverityError {
-			diagSourceCursor = nil
+		if input.Quiet && (diagnostic.Severity == rule.SeverityWarning || diagnostic.Severity == rule.SeverityOff) {
+			if err := validateQuietSkippedDiagnostic(diagnostic); err != nil {
+				return output.Report{}, err
+			}
+			if diagnostic.Severity == rule.SeverityWarning {
+				counts.Warnings++
+			}
+			if input.ConsumeDiagnostics {
+				*diagnostic = rule.RuleDiagnostic{}
+			}
+			continue
 		}
-		projected, err := projectLintReportDiagnostic(diagnostic, diagSourceCursor, &posCursor)
+		projected, err := projectLintReportDiagnostic(diagnostic, sourceCursorUsed, &posCursor)
 		if err != nil {
 			return output.Report{}, err
 		}
@@ -92,7 +168,7 @@ func assembleLintReport(input lintReportInput) (output.Report, error) {
 		if input.ConsumeDiagnostics {
 			*diagnostic = rule.RuleDiagnostic{}
 		}
-		diagnostics[index] = projected
+		diagnostics = append(diagnostics, projected)
 		switch projected.Severity {
 		case output.SeverityError:
 			counts.Errors++

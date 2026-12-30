@@ -13,6 +13,8 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func TestDeferredReportsPreserveDiagnostics(t *testing.T) {
@@ -343,6 +345,10 @@ func TestSourcePotentialReferenceGate(t *testing.T) {
 			source: `const value = "Array"; // Promise`,
 		},
 		{
+			name:   "property access only",
+			source: `const obj = { Array: 1 }; obj.Array;`,
+		},
+		{
 			name:   "direct builtin",
 			source: "Array();",
 			want:   true,
@@ -365,23 +371,39 @@ func TestSourcePotentialReferenceGate(t *testing.T) {
 	}
 
 	for _, testCase := range tests {
-		t.Run(testCase.name, func(t *testing.T) {
-			sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
-				FileName: "/new-for-builtins-gate-test.ts",
-				PathKey:  tspath.PathKey("/new-for-builtins-gate-test.ts"),
-			}, testCase.source, core.ScriptKindTS)
-			if got := sourceMayUseBuiltin(sourceFile); got != testCase.want {
-				t.Fatalf("sourceMayUseBuiltin() = %t, want %t", got, testCase.want)
+		for _, withScope := range []bool{false, true} {
+			name := testCase.name
+			if withScope {
+				name += "/cached_scope"
 			}
-		})
+			t.Run(name, func(t *testing.T) {
+				sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+					FileName: "/new-for-builtins-gate-test.ts",
+					PathKey:  tspath.PathKey("/new-for-builtins-gate-test.ts"),
+				}, testCase.source, core.ScriptKindTS)
+				binder.BindSourceFile(sourceFile)
+				ctx := (rule.RuleContext{SourceFile: sourceFile}).WithFileCache(rule.NewFileCache())
+				if withScope {
+					_ = scopeanalysis.References(ctx, nil)
+				}
+				tracker := referencetracker.New(ctx)
+				tracker.PreloadGlobalSet(preloadBuiltinNameSet)
+				if got := tracker.HasAnyIndexedCandidates(); got != testCase.want {
+					t.Fatalf("PreloadGlobalSet HasAnyIndexedCandidates() = %t, want %t", got, testCase.want)
+				}
+			})
+		}
 	}
 
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/new-for-builtins-gate-fallback-test.ts",
 		PathKey:  tspath.PathKey("/new-for-builtins-gate-fallback-test.ts"),
 	}, `\u0041rray();`, core.ScriptKindTS) // cspell:disable-line
-	if !sourceMayUseBuiltin(sourceFile) {
-		t.Fatal("sourceMayUseBuiltin() must match escaped identifier spellings")
+	binder.BindSourceFile(sourceFile)
+	fallbackTracker := referencetracker.New((rule.RuleContext{SourceFile: sourceFile}).WithFileCache(rule.NewFileCache()))
+	fallbackTracker.PreloadGlobalSet(preloadBuiltinNameSet)
+	if !fallbackTracker.HasAnyIndexedCandidates() {
+		t.Fatal("PreloadGlobalSet must match escaped identifier spellings")
 	}
 
 	if diags := runRuleForTest(t, `const value = "Array"; // Promise`, rule.EditDemandNone); len(diags) != 0 {

@@ -226,6 +226,251 @@ func TestAssembleLintReportQuietSkipsWarningSourceProjection(t *testing.T) {
 	}
 }
 
+func TestFilterQuietDiagnosticsPreservesCountsOrderValidationAndReclaimsSources(t *testing.T) {
+	sfErr1 := &benchTextSourceFile{text: "const errOne = 1;\n"}
+	sfErr2 := &benchTextSourceFile{text: "const errTwo = 2;\n"}
+	diags, weakWarn := func() ([]rule.RuleDiagnostic, weak.Pointer[benchTextSourceFile]) {
+		sfWarn := &benchTextSourceFile{text: "const warnOnly = 1;\n"}
+		return []rule.RuleDiagnostic{
+			{
+				RuleName:   "warn-a",
+				SourceFile: sfWarn,
+				FilePath:   "/repo/w1.ts",
+				Range:      core.NewTextRange(6, 14),
+				Message:    rule.RuleMessage{Id: "w", Description: "warn a"},
+				Severity:   rule.SeverityWarning,
+				Origin:     rule.DiagnosticOriginLint,
+			},
+			{
+				RuleName:   "err-1",
+				SourceFile: sfErr1,
+				FilePath:   "/repo/e1.ts",
+				Range:      core.NewTextRange(6, 12),
+				Message:    rule.RuleMessage{Id: "e1", Description: "err one"},
+				Severity:   rule.SeverityError,
+				Origin:     rule.DiagnosticOriginLint,
+			},
+			{
+				RuleName:   "off-rule",
+				SourceFile: sfWarn,
+				FilePath:   "/repo/w2.ts",
+				Range:      core.NewTextRange(6, 14),
+				Message:    rule.RuleMessage{Id: "o", Description: "off"},
+				Severity:   rule.SeverityOff,
+				Origin:     rule.DiagnosticOriginLint,
+			},
+			{
+				RuleName:   "warn-b",
+				SourceFile: sfWarn,
+				FilePath:   "/repo/w3.ts",
+				Range:      core.NewTextRange(6, 14),
+				Message:    rule.RuleMessage{Id: "w", Description: "warn b"},
+				Severity:   rule.SeverityWarning,
+				Origin:     rule.DiagnosticOriginLint,
+			},
+			{
+				RuleName:   "err-2",
+				SourceFile: sfErr2,
+				FilePath:   "/repo/e2.ts",
+				Range:      core.NewTextRange(6, 12),
+				Message:    rule.RuleMessage{Id: "e2", Description: "err two"},
+				Severity:   rule.SeverityError,
+				Origin:     rule.DiagnosticOriginLint,
+			},
+		}, weak.Make(sfWarn)
+	}()
+
+	filtered, hiddenWarnings, err := filterQuietDiagnostics(diags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hiddenWarnings != 2 {
+		t.Fatalf("hiddenWarnings = %d, want 2", hiddenWarnings)
+	}
+	if len(filtered) != 2 || filtered[0].RuleName != "err-1" || filtered[1].RuleName != "err-2" {
+		t.Fatalf("filtered diagnostics = %+v, want [err-1 err-2]", filtered)
+	}
+	// Tail slots of diags must have been cleared so skipped warning sources can be collected.
+	runtime.GC()
+	runtime.GC()
+	if weakWarn.Value() != nil {
+		t.Fatal("filtered warning SourceFile remained reachable in backing slice tail")
+	}
+	runtime.KeepAlive(diags)
+
+	// Malformed warning is still rejected by filterQuietDiagnostics.
+	_, _, err = filterQuietDiagnostics([]rule.RuleDiagnostic{{
+		RuleName: "broken-warn",
+		FilePath: "/repo/broken.ts",
+		Severity: rule.SeverityWarning,
+		Origin:   rule.DiagnosticOriginLint,
+	}})
+	if err == nil || !strings.Contains(err.Error(), "has no source file") {
+		t.Fatalf("filterQuietDiagnostics malformed warning error = %v, want missing source file", err)
+	}
+
+	// Unknown severity is kept so assembleLintReport rejects it identically.
+	unknownDiag := rule.RuleDiagnostic{
+		RuleName:   "unknown-sev",
+		SourceFile: sfErr1,
+		FilePath:   "/repo/e1.ts",
+		Range:      core.NewTextRange(0, 5),
+		Severity:   rule.DiagnosticSeverity(255),
+		Origin:     rule.DiagnosticOriginLint,
+	}
+	keptUnknown, hidden, err := filterQuietDiagnostics([]rule.RuleDiagnostic{unknownDiag})
+	if err != nil || hidden != 0 || len(keptUnknown) != 1 {
+		t.Fatalf("unknown severity filter = (%d, %d, %v), want (1, 0, nil)", len(keptUnknown), hidden, err)
+	}
+	if _, err := assembleLintReport(lintReportInput{
+		Mode:        output.ModeLint,
+		Diagnostics: keptUnknown,
+		Quiet:       true,
+	}); err == nil || !strings.Contains(err.Error(), "invalid diagnostic severity 255") {
+		t.Fatalf("assembleLintReport unknown severity error = %v, want invalid severity", err)
+	}
+}
+
+func TestCLIQuietWithMaxWarningsAndMixedDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	warnFile := filepath.Join(dir, "warn.js")
+	errFile := filepath.Join(dir, "err.js")
+	if err := os.WriteFile(warnFile, []byte("debugger;\ndebugger;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(errFile, []byte("var x = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warnings-only with --quiet and --max-warnings=0 fails identically in default & jsonline formats.
+	warnOnlyBase := lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(dir, rslintconfig.RslintConfig{{
+			Files: []string{"*.js"},
+			Rules: rslintconfig.Rules{"no-debugger": "warn"},
+		}}),
+		Quiet:          true,
+		MaxWarnings:    0,
+		NoColor:        true,
+		SingleThreaded: true,
+		AllowFiles:     []string{warnFile},
+	}
+
+	defaultArgs := warnOnlyBase
+	defaultArgs.Format = "default"
+	code, stdout, stderr := runLintCommandForTest(t, dir, defaultArgs)
+	if code != 1 {
+		t.Fatalf("quiet default max-warnings exit = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "no-debugger") {
+		t.Fatalf("quiet default output rendered hidden warning:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "2 warnings exceeded the configured limit of 0") {
+		t.Fatalf("quiet default output missing warning-limit summary:\n%s", stdout)
+	}
+
+	machineArgs := warnOnlyBase
+	machineArgs.Format = "jsonline"
+	code, stdout, stderr = runLintCommandForTest(t, dir, machineArgs)
+	if code != 1 {
+		t.Fatalf("quiet jsonline max-warnings exit = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stdout != "" {
+		t.Fatalf("quiet jsonline stdout rendered hidden warnings: %q", stdout)
+	}
+	if !strings.Contains(stderr, "Rslint found too many warnings (maximum: 0).") {
+		t.Fatalf("quiet jsonline stderr missing legacy warning-limit line: %q", stderr)
+	}
+
+	// Warnings within budget pass with exit 0 while still reporting hidden warning count in summary.
+	withinLimit := defaultArgs
+	withinLimit.MaxWarnings = 2
+	code, stdout, stderr = runLintCommandForTest(t, dir, withinLimit)
+	if code != 0 {
+		t.Fatalf("quiet within-limit exit = %d, want 0; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if strings.Contains(stdout, "no-debugger") || !strings.Contains(stdout, "2 warnings") {
+		t.Fatalf("quiet within-limit output unexpected:\n%s", stdout)
+	}
+
+	// Mixed errors and warnings render only errors while preserving total warning count.
+	mixedArgs := lintArgs{
+		ConfigCatalog: explicitConfigCatalogForTest(dir, rslintconfig.RslintConfig{{
+			Files: []string{"*.js"},
+			Rules: rslintconfig.Rules{
+				"no-debugger": "warn",
+				"no-var":      "error",
+			},
+		}}),
+		Format:         "default",
+		Quiet:          true,
+		MaxWarnings:    -1,
+		NoColor:        true,
+		SingleThreaded: true,
+		AllowFiles:     []string{warnFile, errFile},
+	}
+	code, stdout, stderr = runLintCommandForTest(t, dir, mixedArgs)
+	if code != 1 {
+		t.Fatalf("quiet mixed exit = %d, want 1; stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "no-var") || strings.Contains(stdout, "no-debugger") {
+		t.Fatalf("quiet mixed output filtering wrong:\n%s", stdout)
+	}
+	if !strings.Contains(stdout, "1 error") || !strings.Contains(stdout, "2 warnings") {
+		t.Fatalf("quiet mixed summary counts wrong:\n%s", stdout)
+	}
+}
+
+func TestAssembleLintReportQuietPreallocatesVisibleDiagnostics(t *testing.T) {
+	baseErrors := buildBenchmarkLintReportDiagnostics(20, 10, 50)
+	for i := range baseErrors {
+		baseErrors[i].Severity = rule.SeverityError
+	}
+	scratch := make([]rule.RuleDiagnostic, len(baseErrors))
+
+	// Pre-filtered errors-only quiet report should allocate the diagnostic slice once,
+	// matching non-quiet assembly.
+	allocs := testing.AllocsPerRun(5, func() {
+		copy(scratch, baseErrors)
+		filtered, hidden, err := filterQuietDiagnostics(scratch)
+		if err != nil || hidden != 0 {
+			t.Fatalf("filterQuietDiagnostics = (%d, %v), want (0, nil)", hidden, err)
+		}
+		report, err := assembleLintReport(lintReportInput{
+			Mode:               output.ModeLint,
+			Diagnostics:        filtered,
+			MaxWarnings:        -1,
+			HiddenWarnings:     hidden,
+			Quiet:              true,
+			ConsumeDiagnostics: true,
+		})
+		if err != nil || report.Counts().Errors != len(baseErrors) {
+			t.Fatalf("assembleLintReport errors = %d, err = %v", report.Counts().Errors, err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("quiet errors-only report allocs = %v, want <= 1", allocs)
+	}
+
+	// Unfiltered warnings-only quiet report must still perform zero allocations.
+	baseWarnings := buildBenchmarkLintReportDiagnostics(20, 10, 50)
+	warnAllocs := testing.AllocsPerRun(5, func() {
+		copy(scratch, baseWarnings)
+		report, err := assembleLintReport(lintReportInput{
+			Mode:               output.ModeLint,
+			Diagnostics:        scratch,
+			MaxWarnings:        -1,
+			Quiet:              true,
+			ConsumeDiagnostics: true,
+		})
+		if err != nil || report.Counts().Warnings != len(baseWarnings) {
+			t.Fatalf("assembleLintReport warnings = %d, err = %v", report.Counts().Warnings, err)
+		}
+	})
+	if warnAllocs != 0 {
+		t.Fatalf("quiet warnings-only report allocs = %v, want 0", warnAllocs)
+	}
+}
+
 func TestAssembleLintReportRejectsIncompleteDomainDiagnostic(t *testing.T) {
 	_, err := assembleLintReport(lintReportInput{
 		Mode: output.ModeLint,
@@ -961,6 +1206,64 @@ func BenchmarkAssembleLintReport(b *testing.B) {
 				ConsumeDiagnostics: true,
 			})
 			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
+				b.Fatalf("assembleLintReport failed: %v", err)
+			}
+		}
+	})
+
+	b.Run("quiet_pre_sort_filter_and_assemble", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, baseDiagnostics)
+			b.StartTimer()
+			filtered, hiddenWarnings, err := filterQuietDiagnostics(scratch)
+			if err != nil {
+				b.Fatalf("filterQuietDiagnostics failed: %v", err)
+			}
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        filtered,
+				Summary:            summary,
+				MaxWarnings:        -1,
+				HiddenWarnings:     hiddenWarnings,
+				IncludeSource:      true,
+				Quiet:              true,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
+				b.Fatalf("assembleLintReport failed: %v", err)
+			}
+		}
+	})
+
+	errorDiagnostics := make([]rule.RuleDiagnostic, len(baseDiagnostics))
+	copy(errorDiagnostics, baseDiagnostics)
+	for i := range errorDiagnostics {
+		errorDiagnostics[i].Severity = rule.SeverityError
+	}
+
+	b.Run("quiet_pre_sort_filter_and_assemble_errors_only", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, errorDiagnostics)
+			b.StartTimer()
+			filtered, hiddenWarnings, err := filterQuietDiagnostics(scratch)
+			if err != nil {
+				b.Fatalf("filterQuietDiagnostics failed: %v", err)
+			}
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        filtered,
+				MaxWarnings:        -1,
+				HiddenWarnings:     hiddenWarnings,
+				Quiet:              true,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil || report.Counts().Errors != len(errorDiagnostics) {
 				b.Fatalf("assembleLintReport failed: %v", err)
 			}
 		}

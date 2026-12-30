@@ -201,6 +201,120 @@ function Loading({children, loading}) { if (loading) return <Loader/>; return ch
 	}
 }
 
+func TestReactComponentCacheIsolationAndMemoization(t *testing.T) {
+	t.Parallel()
+	sf := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/cache.tsx", PathKey: "/cache.tsx"},
+		`function NullComp() { if (ok) return null; }
+function PragmaComp() { if (ok) return h.createElement("div", null); }
+function StrictJSX() { if (ok) return <span />; return other; }
+function Helper() { const x = 1; return x + 2; }
+const MemoBare = memo(() => <div />);
+const CustomWrapped = myWrap(() => <div />);
+function OuterComponent() {
+  const inner = () => { return 1; };
+  return <div>{inner()}</div>;
+}`,
+		core.ScriptKindTSX,
+	)
+	var fns []*ast.Node
+	var visit func(*ast.Node) bool
+	visit = func(n *ast.Node) bool {
+		if ast.IsFunctionLike(n) {
+			fns = append(fns, n)
+		}
+		n.ForEachChild(visit)
+		return false
+	}
+	visit(sf.AsNode())
+
+	// Expected function nodes in pre-order:
+	// 0: NullComp, 1: PragmaComp, 2: StrictJSX, 3: Helper,
+	// 4: () => <div /> inside memo, 5: () => <div /> inside myWrap,
+	// 6: OuterComponent, 7: inner arrow
+	if len(fns) != 8 {
+		t.Fatalf("expected 8 functions, got %d", len(fns))
+	}
+
+	ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+	scopes := scopeAnalysis.For(ctx)
+
+	// 1. Monotonicity + repeat lookup on JSX returns.
+	if !FunctionReturnsJSX(fns[2], "React", scopes) {
+		t.Fatal("StrictJSX should return JSX")
+	}
+	if !FunctionReturnsJSXOrNull(fns[2], "React", scopes) {
+		t.Fatal("StrictJSX must also satisfy FunctionReturnsJSXOrNull via monotonicity")
+	}
+	if FunctionReturnsJSXOrNull(fns[3], "React", scopes) {
+		t.Fatal("Helper should not return JSX or null")
+	}
+	if FunctionReturnsJSX(fns[3], "React", scopes) {
+		t.Fatal("Helper must remain false for strict JSX via monotonicity")
+	}
+	if !FunctionReturnsJSXOrNull(fns[0], "React", scopes) || FunctionReturnsJSX(fns[0], "React", scopes) {
+		t.Fatal("NullComp must return JSXOrNull=true and strict JSX=false without collision")
+	}
+
+	// 2. Pragma isolation: React vs h must never collide.
+	if FunctionReturnsJSX(fns[1], "React", scopes) {
+		t.Fatal("PragmaComp with React pragma should be false")
+	}
+	if !FunctionReturnsJSX(fns[1], "h", scopes) {
+		t.Fatal("PragmaComp with h pragma should be true")
+	}
+	if FunctionReturnsJSX(fns[1], "React", scopes) {
+		t.Fatal("PragmaComp with React pragma must stay false after h lookup")
+	}
+
+	// 3. Wrapper isolation: wrappers == nil (hardcoded bare memo allowed) vs
+	// DefaultComponentWrappers("React") (requires pragma import for bare memo)
+	// vs user-configured custom wrapper must never collide in the stateless cache.
+	memoArrow := fns[4]
+	if !IsStatelessReactComponent(memoArrow, "React", scopes) {
+		t.Fatal("bare memo arrow should classify with wrappers == nil")
+	}
+	defaultWrappers := DefaultComponentWrappers("React")
+	if IsStatelessReactComponentWithWrappers(memoArrow, "React", nil, defaultWrappers, scopes) {
+		t.Fatal("bare memo arrow without react import must NOT classify with DefaultComponentWrappers")
+	}
+	if !IsStatelessReactComponent(memoArrow, "React", scopes) {
+		t.Fatal("cached wrappers == nil classification must remain true")
+	}
+
+	customArrow := fns[5]
+	if IsStatelessReactComponentWithWrappers(customArrow, "React", nil, defaultWrappers, scopes) {
+		t.Fatal("myWrap arrow must not classify under default wrappers")
+	}
+	customWrappers := append(DefaultComponentWrappers("React"), ComponentWrapperEntry{Property: "myWrap", IsUserConfigured: true})
+	if !IsStatelessReactComponentWithWrappers(customArrow, "React", nil, customWrappers, scopes) {
+		t.Fatal("myWrap arrow must classify under custom wrappers")
+	}
+	// Mutating caller's slice after caching must not corrupt the cached bucket.
+	customWrappers[len(customWrappers)-1].Property = "otherWrap"
+	if IsStatelessReactComponentWithWrappers(customArrow, "React", nil, customWrappers, scopes) {
+		t.Fatal("mutated custom wrappers should miss old bucket and return false")
+	}
+	restoredWrappers := append(DefaultComponentWrappers("React"), ComponentWrapperEntry{Property: "myWrap", IsUserConfigured: true})
+	if !IsStatelessReactComponentWithWrappers(customArrow, "React", nil, restoredWrappers, scopes) {
+		t.Fatal("cached myWrap bucket must remain intact after caller mutation")
+	}
+
+	// 4. GetParentStatelessComponent across repeated inner queries reuses cache.
+	innerArrow := fns[7]
+	outerComp := fns[6]
+	for range 3 {
+		if got := GetParentStatelessComponent(innerArrow.Body(), "React", defaultWrappers, scopes); got != outerComp {
+			t.Fatalf("GetParentStatelessComponent = %v, want OuterComponent", got)
+		}
+	}
+
+	// 5. Zero-value scopeAnalysis.Provider works safely without panicking.
+	if !IsStatelessReactComponent(outerComp, "React", scopeAnalysis.Provider{}) {
+		t.Fatal("zero-value Provider must still classify OuterComponent")
+	}
+}
+
 func BenchmarkJSXReturnsInBranches64(b *testing.B) {
 	var sb strings.Builder
 	for i := range 64 {

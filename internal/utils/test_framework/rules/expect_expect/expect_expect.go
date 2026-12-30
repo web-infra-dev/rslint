@@ -18,7 +18,6 @@ package expect_expect
 
 import (
 	_ "embed"
-	"slices"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -86,29 +85,68 @@ func buildErrorNoAssertionsMessage() rule.RuleMessage {
 	}
 }
 
-func indexUnchecked(unchecked []*ast.Node, call *ast.Node) int {
-	for i, c := range unchecked {
-		if c == call {
-			return i
+// uncheckedLedger tracks registered test calls awaiting an assertion in
+// insertion order with O(1) lookup and O(1) removal (avoiding O(T^2) slice
+// scans and shifts on large test files). Completed entries are deleted from
+// the index and trailing cleared slots are trimmed so sequential passing tests
+// stay O(1) in memory.
+type uncheckedLedger struct {
+	unchecked      []*ast.Node
+	uncheckedIndex map[*ast.Node]int
+	remaining      int
+}
+
+func (l *uncheckedLedger) add(call *ast.Node) {
+	if call == nil {
+		return
+	}
+	if l.uncheckedIndex == nil {
+		l.uncheckedIndex = make(map[*ast.Node]int)
+	}
+	if _, exists := l.uncheckedIndex[call]; exists {
+		return
+	}
+	idx := len(l.unchecked)
+	l.unchecked = append(l.unchecked, call)
+	l.uncheckedIndex[call] = idx
+	l.remaining++
+}
+
+func (l *uncheckedLedger) isUnchecked(call *ast.Node) bool {
+	if l.remaining == 0 || l.uncheckedIndex == nil {
+		return false
+	}
+	_, ok := l.uncheckedIndex[call]
+	return ok
+}
+
+func (l *uncheckedLedger) remove(call *ast.Node) bool {
+	if l.remaining == 0 || l.uncheckedIndex == nil {
+		return false
+	}
+	idx, ok := l.uncheckedIndex[call]
+	if !ok {
+		return false
+	}
+	delete(l.uncheckedIndex, call)
+	l.unchecked[idx] = nil
+	l.remaining--
+	if l.remaining == 0 {
+		l.unchecked = l.unchecked[:0]
+	} else {
+		for n := len(l.unchecked); n > 0 && l.unchecked[n-1] == nil; n-- {
+			l.unchecked = l.unchecked[:n-1]
 		}
 	}
-	return -1
+	return true
 }
 
-func removeUncheckedCall(unchecked *[]*ast.Node, call *ast.Node) bool {
-	if idx := indexUnchecked(*unchecked, call); idx >= 0 {
-		*unchecked = slices.Delete(*unchecked, idx, idx+1)
-		return true
-	}
-	return false
-}
-
-func clearUncheckedCalls(unchecked *[]*ast.Node, calls []*ast.Node) {
+func clearUncheckedCalls(ledger *uncheckedLedger, calls []*ast.Node) {
 	for _, call := range calls {
 		if call == nil || call.Kind != ast.KindCallExpression {
 			continue
 		}
-		removeUncheckedCall(unchecked, call)
+		ledger.remove(call)
 	}
 }
 
@@ -120,7 +158,7 @@ func clearUncheckedCalls(unchecked *[]*ast.Node, calls []*ast.Node) {
 func markAsserted(
 	declNode *ast.Node,
 	fnName string,
-	unchecked *[]*ast.Node,
+	ledger *uncheckedLedger,
 	uncheckedByDecl map[*ast.Node][]*ast.Node,
 	uncheckedByName map[string][]*ast.Node,
 	assertedByDecl map[*ast.Node]bool,
@@ -128,16 +166,17 @@ func markAsserted(
 ) {
 	assertedByDecl[declNode] = true
 	assertedByName[fnName] = true
-	clearUncheckedCalls(unchecked, uncheckedByDecl[declNode])
+	clearUncheckedCalls(ledger, uncheckedByDecl[declNode])
 	delete(uncheckedByDecl, declNode)
-	clearUncheckedCalls(unchecked, uncheckedByName[fnName])
+	clearUncheckedCalls(ledger, uncheckedByName[fnName])
 	delete(uncheckedByName, fnName)
 }
 
 // checkCallExpressionUsed walks up from an asserting call and clears the
-// registrations it covers: the nearest enclosing test call is dequeued, and any
-// enclosing named callback declaration is marked asserted so registrations that
-// reference it by declaration or by name are cleared too.
+// registrations it covers: the outermost enclosing unchecked test call is
+// dequeued, and any enclosing named callback declaration visited before it is
+// marked asserted so registrations that reference it by declaration or by name
+// are cleared too.
 //
 // Known limitation (deliberate, in favor of under-reporting): the walk credits
 // every declaration it crosses, without checking whether the assertion can
@@ -157,43 +196,90 @@ func markAsserted(
 // valid code, which is worse than missing these shapes.
 func checkCallExpressionUsed(
 	assertNode *ast.Node,
-	unchecked *[]*ast.Node,
+	ledger *uncheckedLedger,
+	checkNamed bool,
+	lastCleanFn **ast.Node,
 	uncheckedByDecl map[*ast.Node][]*ast.Node,
 	uncheckedByName map[string][]*ast.Node,
 	assertedByDecl map[*ast.Node]bool,
 	assertedByName map[string]bool,
 ) {
-	var ancestors []*ast.Node
-	for n := assertNode.Parent; n != nil; n = n.Parent {
-		ancestors = append(ancestors, n)
+	hasUnchecked := ledger.remaining > 0
+	if !hasUnchecked && !checkNamed {
+		return
 	}
 
-	for i := len(ancestors) - 1; i >= 0; i-- {
-		n := ancestors[i]
+	var stackBuf [16]*ast.Node
+	interesting := stackBuf[:0]
+	var nearestFn *ast.Node
+	cleanTarget := *lastCleanFn
+
+	for n := assertNode.Parent; n != nil; n = n.Parent {
+		if nearestFn == nil && ast.IsFunctionLike(n) {
+			nearestFn = n
+		}
+		if !hasUnchecked && cleanTarget != nil && n == cleanTarget {
+			break
+		}
 		switch n.Kind {
+		case ast.KindCallExpression:
+			if hasUnchecked && ledger.isUnchecked(n) {
+				interesting = append(interesting, n)
+			}
 		case ast.KindFunctionDeclaration:
-			decl := n.AsFunctionDeclaration()
-			if decl != nil && decl.Name() != nil {
-				markAsserted(decl.AsNode(), decl.Name().Text(),
-					unchecked, uncheckedByDecl, uncheckedByName, assertedByDecl, assertedByName)
+			if checkNamed {
+				if decl := n.AsFunctionDeclaration(); decl != nil && decl.Name() != nil {
+					if !hasUnchecked && assertedByDecl[n] {
+						goto apply
+					}
+					interesting = append(interesting, n)
+				}
 			}
 		case ast.KindVariableDeclaration:
-			declaration := n.AsVariableDeclaration()
-			if declaration != nil && declaration.Name() != nil &&
-				declaration.Name().Kind == ast.KindIdentifier &&
-				declaration.Initializer != nil {
-				initializer := utils.SkipAssertionsAndParens(declaration.Initializer)
-				if ast.IsFunctionExpressionOrArrowFunction(initializer) {
-					markAsserted(initializer, declaration.Name().Text(),
-						unchecked, uncheckedByDecl, uncheckedByName, assertedByDecl, assertedByName)
+			if checkNamed {
+				if declaration := n.AsVariableDeclaration(); declaration != nil &&
+					declaration.Name() != nil &&
+					declaration.Name().Kind == ast.KindIdentifier &&
+					declaration.Initializer != nil {
+					initializer := utils.SkipAssertionsAndParens(declaration.Initializer)
+					if ast.IsFunctionExpressionOrArrowFunction(initializer) {
+						if !hasUnchecked && assertedByDecl[initializer] {
+							goto apply
+						}
+						interesting = append(interesting, n)
+					}
 				}
 			}
 		}
-		if n.Kind == ast.KindCallExpression {
-			if removeUncheckedCall(unchecked, n) {
-				return
+	}
+
+apply:
+	stoppedEarly := false
+	for i := len(interesting) - 1; i >= 0; i-- {
+		n := interesting[i]
+		switch n.Kind {
+		case ast.KindFunctionDeclaration:
+			decl := n.AsFunctionDeclaration()
+			markAsserted(decl.AsNode(), decl.Name().Text(),
+				ledger, uncheckedByDecl, uncheckedByName, assertedByDecl, assertedByName)
+		case ast.KindVariableDeclaration:
+			declaration := n.AsVariableDeclaration()
+			initializer := utils.SkipAssertionsAndParens(declaration.Initializer)
+			markAsserted(initializer, declaration.Name().Text(),
+				ledger, uncheckedByDecl, uncheckedByName, assertedByDecl, assertedByName)
+		case ast.KindCallExpression:
+			if ledger.remove(n) {
+				if i > 0 {
+					stoppedEarly = true
+				}
+				goto done
 			}
 		}
+	}
+
+done:
+	if !stoppedEarly && nearestFn != nil {
+		*lastCleanFn = nearestFn
 	}
 }
 
@@ -212,7 +298,9 @@ func NewRule(config Config) rule.Rule {
 			ruleCtx := ctx
 			runtime := config.Prepare(ruleCtx)
 			firstIdentifiers := testFramework.GetFirstIdentifierCache(ruleCtx)
-			var unchecked []*ast.Node
+			var ledger uncheckedLedger
+			var lastCleanFn *ast.Node
+			checkNamed := runtime.ResolveNamedCallback != nil
 			uncheckedByDecl := map[*ast.Node][]*ast.Node{}
 			uncheckedByName := map[string][]*ast.Node{}
 			assertedByDecl := map[*ast.Node]bool{}
@@ -233,7 +321,7 @@ func NewRule(config Config) rule.Rule {
 						if classification.IsTodo {
 							return
 						}
-						if runtime.ResolveNamedCallback != nil {
+						if checkNamed {
 							named := runtime.ResolveNamedCallback(node)
 							if named.DeclarationNode != nil && assertedByDecl[named.DeclarationNode] ||
 								named.DeclarationNode == nil && named.Name != "" && assertedByName[named.Name] {
@@ -246,7 +334,7 @@ func NewRule(config Config) rule.Rule {
 								uncheckedByName[named.Name] = append(uncheckedByName[named.Name], node)
 							}
 						}
-						unchecked = append(unchecked, node)
+						ledger.add(node)
 						return
 					}
 
@@ -261,7 +349,7 @@ func NewRule(config Config) rule.Rule {
 							if strings.HasSuffix(calleeName, ".todo") {
 								return
 							}
-							unchecked = append(unchecked, node)
+							ledger.add(node)
 							return
 						}
 					}
@@ -279,7 +367,9 @@ func NewRule(config Config) rule.Rule {
 					}
 					checkCallExpressionUsed(
 						node,
-						&unchecked,
+						&ledger,
+						checkNamed,
+						&lastCleanFn,
 						uncheckedByDecl,
 						uncheckedByName,
 						assertedByDecl,
@@ -288,7 +378,13 @@ func NewRule(config Config) rule.Rule {
 				},
 				rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
 					_ = node
-					for _, call := range unchecked {
+					if ledger.remaining == 0 {
+						return
+					}
+					for _, call := range ledger.unchecked {
+						if call == nil {
+							continue
+						}
 						ce := call.AsCallExpression()
 						if ce != nil && ce.Expression != nil {
 							ruleCtx.ReportNode(ce.Expression, buildErrorNoAssertionsMessage())

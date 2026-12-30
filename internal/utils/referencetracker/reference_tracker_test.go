@@ -13,6 +13,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 func trackerContext(code string) rule.RuleContext {
@@ -47,7 +48,7 @@ func collectEvents(ctx rule.RuleContext, tracker *Tracker) []string {
 }
 
 func TestGlobalReferences(t *testing.T) {
-	for _, test := range []struct {
+	tests := []struct {
 		name string
 		code string
 		want []string
@@ -106,13 +107,194 @@ func TestGlobalReferences(t *testing.T) {
 		{"heritage names are member reads", `interface I extends api.fn {} class C implements globalThis.api.fn {}`,
 			[]string{"read: api.fn", "read: globalThis.api.fn"}},
 		{"ordinary type names are not member reads", `type T = api.fn; type U = typeof api.fn; interface I extends Other<api.fn> {}`, nil},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx := trackerContext(test.code)
-			if got := collectEvents(ctx, New(ctx)); !reflect.DeepEqual(got, test.want) {
-				t.Fatalf("events = %q, want %q", got, test.want)
+		{"type-only export specifier is not a read", `export type { api }; export { type api };`, nil},
+		{"destructuring default before initializer preserves source order", `const { [api.value]: x = api.fn() } = api;`, []string{"read: api.value", "read: api.fn", "call: api.fn()"}},
+	}
+	for _, test := range tests {
+		for _, withScope := range []bool{false, true} {
+			name := test.name
+			if withScope {
+				name += "/cached_scope"
 			}
-		})
+			t.Run(name, func(t *testing.T) {
+				ctx := trackerContext(test.code)
+				if withScope {
+					_ = scopeanalysis.References(ctx, nil)
+				}
+				if got := collectEvents(ctx, New(ctx)); !reflect.DeepEqual(got, test.want) {
+					t.Fatalf("events = %q, want %q", got, test.want)
+				}
+			})
+		}
+	}
+}
+
+func TestASTScanAndCachedScopeParity(t *testing.T) {
+	tests := []struct {
+		name  string
+		code  string
+		want  []string
+		names []string
+	}{
+		{
+			name: "destructuring assignment property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;",
+			want: nil,
+		},
+		{
+			name: "destructuring assignment property type annotation with runtime control",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;\nnew WeakRef({});",
+			want: []string{"WeakRef@91"},
+		},
+		{
+			name: "for-of destructuring assignment property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\nfor ([row as { ref: WeakRef<object> }] of rows) {}",
+			want: nil,
+		},
+		{
+			name: "for-of bare assignment assertion property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\nfor (row as { ref: WeakRef<object> } of rows) {}",
+			want: nil,
+		},
+		{
+			name: "destructuring default target assertion property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[(row as { ref: WeakRef<object> }) = fallback] = rows;",
+			want: nil,
+		},
+		{
+			name: "object destructuring assignment property type annotation skipped",
+			code: "declare const obj: any;\nlet row: unknown;\n({ a: row as { ref: WeakRef<object> } } = obj);",
+			want: nil,
+		},
+		{
+			name: "function and signature annotations inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as (x: WeakRef<object>) => WeakRef<object>] = rows;\n[row as { (): WeakRef<object>; new (): WeakRef<object>; m(x: WeakRef<object>): WeakRef<object>; [k: string]: WeakRef<object> }] = rows;\n[row as (x: unknown) => x is WeakRef<object>] = rows;",
+			want: nil,
+		},
+		{
+			name: "angle-bracket and satisfies assertions inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[<({ ref: WeakRef<object> })>row] = rows;\n[row satisfies { ref: WeakRef<object> }] = rows;",
+			want: nil,
+		},
+		{
+			name: "computed key inside assignment pattern type still indexed",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { [WeakRef]: number }] = rows;",
+			want: []string{"WeakRef@56"},
+		},
+		{
+			name: "direct type reference inside assignment pattern preserved in both paths",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as WeakRef<object>] = rows;",
+			want: []string{"WeakRef@53"},
+		},
+		{
+			name: "top-level non-destructuring assignment assertion preserved in both paths",
+			code: "let row: unknown;\n(row as { ref: WeakRef<object> }) = other;",
+			want: []string{"WeakRef@33"},
+		},
+		{
+			name: "destructuring default rhs assertion preserved in both paths",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row = other as { ref: WeakRef<object> }] = rows;",
+			want: []string{"WeakRef@68"},
+		},
+		{
+			name:  "import type skips qualifier and retains type arguments",
+			code:  `type T = import("m").WeakRef<Promise<void>>;`,
+			names: []string{"WeakRef", "Promise"},
+			want:  []string{"Promise@29"},
+		},
+		{
+			name: "nested parens non-null and mixed assertions inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[((<({ a: WeakRef<object> })>(row! as { b: WeakRef<object> })) satisfies { c: WeakRef<object> })] = rows;",
+			want: nil,
+		},
+		{
+			name: "mixed prefix and postfix assertion chain preserves exact source order",
+			code: "const x = <WeakRef<object>>((WeakRef as WeakRef<object>) satisfies WeakRef<object>);",
+			want: []string{"WeakRef@11", "WeakRef@29", "WeakRef@40", "WeakRef@67"},
+		},
+		{
+			name: "chained assertions inside assignment pattern stay linear and match cached scope",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row" + strings.Repeat(" as { ref: WeakRef<object> }", 256) + "] = rows;",
+			want: nil,
+		},
+		{
+			name: "deeply chained non-matching assertions outside assignment pattern stay linear",
+			code: "const result = 0" + strings.Repeat(" as number", 2048) + ";",
+			want: nil,
+		},
+	}
+
+	collectReads := func(code string, names []string, withScope bool, mode string) []string {
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/parity.ts", PathKey: "/parity.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(source)
+		globalsInit, refs, language := ruleruntime.ResolveLanguageDefaults(source.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		globals := make(map[string]utils.GlobalAccess, len(names)+1)
+		globals["globalThis"] = utils.GlobalAccessReadonly
+		specMap := make(map[string]*TraceSpec[string], len(names))
+		for _, n := range names {
+			globals[n] = utils.GlobalAccessReadonly
+			specMap[n] = &TraceSpec[string]{Events: EventRead, Value: n}
+		}
+		ctx := rule.RuleContext{
+			SourceFile:      source,
+			LanguageOptions: language,
+			Globals:         rule.NewGlobals(language, globalsInit, globals, nil, nil),
+			Refs:            ruleruntime.NewRefStore(source, &core.CompilerOptions{}, nil, refs),
+		}.WithFileCache(rule.NewFileCache())
+		if withScope {
+			_ = scopeanalysis.References(ctx, nil)
+		}
+		tracker := New(ctx)
+		switch mode {
+		case "single":
+			// Exercise ensureNames single-name AST/scope scan directly.
+			var got []string
+			for _, n := range names {
+				tracker.TrackGlobal(n, &Trace{Read: func(node *ast.Node) {
+					got = append(got, fmt.Sprintf("%s@%d", n, utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()))
+				}})
+			}
+			return got
+		case "filtered_set":
+			var got []string
+			NewSpecTracker(tracker, func(ev Event[string]) {
+				got = append(got, fmt.Sprintf("%s@%d", ev.Value, utils.TrimNodeTextRange(ctx.SourceFile, ev.Node).Pos()))
+			}).TrackGlobals(NewGlobalTraceSpec(specMap))
+			return got
+		case "all_remaining":
+			// Exceed maxSelectiveNameScans so indexAllRemaining runs.
+			tracker.PreloadGlobals("UnrelatedScanA")
+			tracker.PreloadGlobals("UnrelatedScanB")
+			var got []string
+			NewSpecTracker(tracker, func(ev Event[string]) {
+				got = append(got, fmt.Sprintf("%s@%d", ev.Value, utils.TrimNodeTextRange(ctx.SourceFile, ev.Node).Pos()))
+			}).TrackGlobals(NewGlobalTraceSpec(specMap))
+			return got
+		default:
+			t.Fatalf("unknown mode %q", mode)
+			return nil
+		}
+	}
+
+	for _, test := range tests {
+		names := test.names
+		if len(names) == 0 {
+			names = []string{"WeakRef"}
+		}
+		for _, mode := range []string{"single", "filtered_set", "all_remaining"} {
+			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				gotAST := collectReads(test.code, names, false, mode)
+				gotScope := collectReads(test.code, names, true, mode)
+				if !reflect.DeepEqual(gotAST, test.want) {
+					t.Fatalf("AST scan = %q, want %q", gotAST, test.want)
+				}
+				if !reflect.DeepEqual(gotScope, test.want) {
+					t.Fatalf("cached scope = %q, want %q", gotScope, test.want)
+				}
+			})
+		}
 	}
 }
 
@@ -522,13 +704,15 @@ func (f testInlineGlobalsLoader) LoadInlineGlobals() (map[string]rule.GlobalAcce
 }
 
 func TestPreloadGlobalsSinglePassAndPreservesLazyGlobals(t *testing.T) {
-	largeBatch := make([]string, 0, maxSelectiveBatchNames+16)
-	for i := range maxSelectiveBatchNames + 14 {
+	const largeBatchSize = 32
+	largeBatch := make([]string, 0, largeBatchSize)
+	for i := range largeBatchSize - 2 {
 		largeBatch = append(largeBatch, fmt.Sprintf("Builtin%d", i))
 	}
 	largeBatch = append(largeBatch, "Array", "globalThis")
+	largeSet := NewNameSet(largeBatch...)
 
-	t.Run("large batch with zero present builtins indexes in one AST pass with zero lazy global loading", func(t *testing.T) {
+	t.Run("large batch with zero present builtins indexes only target names without unrelated locals or lazy globals", func(t *testing.T) {
 		ctx := trackerContext(`const big = "` + strings.Repeat("x", 1<<16) + `"; const y = helper(big);`)
 		loads := 0
 		ctx.Globals = rule.NewLazyGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, nil, testInlineGlobalsLoader(func() (map[string]rule.GlobalAccess, []rule.InlineGlobal) {
@@ -537,8 +721,13 @@ func TestPreloadGlobalsSinglePassAndPreservesLazyGlobals(t *testing.T) {
 		}))
 		tracker := New(ctx)
 		tracker.PreloadGlobals(largeBatch...)
-		if !tracker.names.allIndexed || tracker.names.scans != 0 {
-			t.Fatalf("allIndexed = %v, scans = %d; want true, 0 (single full AST pass)", tracker.names.allIndexed, tracker.names.scans)
+		if tracker.names.allIndexed || tracker.names.scans != 1 {
+			t.Fatalf("allIndexed = %v, scans = %d; want false, 1 (single filtered AST pass)", tracker.names.allIndexed, tracker.names.scans)
+		}
+		for _, unrelated := range []string{"big", "y", "helper"} {
+			if _, leaked := tracker.names.refsByName[unrelated]; leaked {
+				t.Fatalf("filtered preload indexed unrelated local identifier %q", unrelated)
+			}
 		}
 		for _, name := range largeBatch {
 			if tracker.HasGlobalReferenceCandidates(name) {
@@ -547,6 +736,49 @@ func TestPreloadGlobalsSinglePassAndPreservesLazyGlobals(t *testing.T) {
 		}
 		if loads != 0 {
 			t.Fatalf("inline globals loader invoked %d times, want 0", loads)
+		}
+	})
+
+	t.Run("PreloadGlobalSet avoids map allocation on empty matches and skips unrelated locals", func(t *testing.T) {
+		ctx := trackerContext(`const alpha = 1; const beta = helper(alpha);`)
+		tracker := New(ctx)
+		tracker.PreloadGlobalSet(largeSet)
+		if tracker.names.allIndexed || tracker.names.scans != 1 {
+			t.Fatalf("allIndexed = %v, scans = %d; want false, 1", tracker.names.allIndexed, tracker.names.scans)
+		}
+		if tracker.HasAnyIndexedCandidates() {
+			t.Fatal("expected zero indexed candidates when no target name appears")
+		}
+		if len(tracker.names.refsByName) != 0 {
+			t.Fatalf("refsByName len = %d, want 0", len(tracker.names.refsByName))
+		}
+		// Repeated PreloadGlobalSet with the same NameSet is a no-op.
+		tracker.PreloadGlobalSet(largeSet)
+		if tracker.names.scans != 1 {
+			t.Fatalf("repeated PreloadGlobalSet scans = %d, want 1", tracker.names.scans)
+		}
+		// Does not materialize scope.Manager when none was cached.
+		if scopeanalysis.CachedCompleteReferences(ctx) != nil {
+			t.Fatal("referencetracker must not materialize scope.Manager")
+		}
+	})
+
+	t.Run("PreloadGlobalSet with cached scope.Manager indexes only target names", func(t *testing.T) {
+		ctx := trackerContext(`const localVar = 1; const out = Array(localVar);`)
+		_ = scopeanalysis.References(ctx, nil)
+		tracker := New(ctx)
+		tracker.PreloadGlobalSet(largeSet)
+		if !tracker.HasAnyIndexedCandidates() {
+			t.Fatal("expected indexed candidate for Array")
+		}
+		if !tracker.HasGlobalReferenceCandidates("Array") {
+			t.Fatal("expected Array reference candidate")
+		}
+		if _, leaked := tracker.names.refsByName["localVar"]; leaked {
+			t.Fatal("cached scope bridge indexed unrelated localVar")
+		}
+		if tracker.HasGlobalReferenceCandidates("Builtin0") {
+			t.Fatal("unexpected candidate for absent Builtin0")
 		}
 	})
 
@@ -707,11 +939,13 @@ func TestSelectiveGlobalIndexAndPreload(t *testing.T) {
 		}
 	})
 
-	t.Run("large batch switches directly to full index in one pass", func(t *testing.T) {
+	t.Run("large batch indexes only requested names in one filtered pass", func(t *testing.T) {
+		const batchCount = 24
 		var code strings.Builder
-		globals := make(map[string]utils.GlobalAccess, maxSelectiveBatchNames+2)
-		names := make([]string, 0, maxSelectiveBatchNames+2)
-		for i := range maxSelectiveBatchNames + 2 {
+		code.WriteString("const unrelatedLocal = otherFn(); ")
+		globals := make(map[string]utils.GlobalAccess, batchCount)
+		names := make([]string, 0, batchCount)
+		for i := range batchCount {
 			name := fmt.Sprintf("b%d", i)
 			globals[name] = utils.GlobalAccessReadonly
 			names = append(names, name)
@@ -721,11 +955,16 @@ func TestSelectiveGlobalIndexAndPreload(t *testing.T) {
 		ctx.Globals = rule.NewGlobals(ctx.LanguageOptions, rule.GlobalsInit{}, globals, nil, nil)
 		tracker := New(ctx)
 		tracker.PreloadGlobals(names...)
-		if !tracker.names.allIndexed {
-			t.Fatal("expected large batch PreloadGlobals to index all remaining names directly")
+		if tracker.names.allIndexed {
+			t.Fatal("expected large batch PreloadGlobals to stay filtered instead of indexing all locals")
 		}
-		if tracker.names.scans != 0 {
-			t.Fatalf("selective scans = %d, want 0 when large batch indexes all directly", tracker.names.scans)
+		if tracker.names.scans != 1 {
+			t.Fatalf("selective scans = %d, want 1", tracker.names.scans)
+		}
+		for _, unrelated := range []string{"unrelatedLocal", "otherFn"} {
+			if _, leaked := tracker.names.refsByName[unrelated]; leaked {
+				t.Fatalf("large batch preload indexed unrelated identifier %q", unrelated)
+			}
 		}
 		for _, name := range names {
 			if !tracker.HasGlobalReferenceCandidates(name) {

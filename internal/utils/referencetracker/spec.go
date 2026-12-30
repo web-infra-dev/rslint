@@ -54,9 +54,9 @@ func (spec *TraceSpec[T]) followsValue() bool {
 // GlobalTraceSpec is an immutable, pre-sorted global root table compiled once
 // from a map of global names to TraceSpec nodes and shared across files.
 type GlobalTraceSpec[T any] struct {
-	root    TraceSpec[T]
-	names   []string
-	preload []string
+	root       TraceSpec[T]
+	names      []string
+	preloadSet *NameSet
 }
 
 // NewGlobalTraceSpec compiles globals into an immutable GlobalTraceSpec with
@@ -80,9 +80,9 @@ func NewGlobalTraceSpec[T any](globals map[string]*TraceSpec[T]) *GlobalTraceSpe
 	preload = append(preload, names...)
 	preload = append(preload, GlobalObjectNames[:]...)
 	return &GlobalTraceSpec[T]{
-		root:    TraceSpec[T]{Properties: cloned, Transparent: true},
-		names:   names,
-		preload: preload,
+		root:       TraceSpec[T]{Properties: cloned, Transparent: true},
+		names:      names,
+		preloadSet: NewNameSet(preload...),
 	}
 }
 
@@ -171,7 +171,10 @@ func (st *SpecTracker[T]) TrackGlobals(globals *GlobalTraceSpec[T]) {
 	savedPath := st.beginPathFrame()
 	defer func() { st.path = savedPath }()
 
-	st.tracker.PreloadGlobals(globals.preload...)
+	st.tracker.PreloadGlobalSet(globals.preloadSet)
+	if !st.tracker.HasAnyIndexedCandidates() {
+		return
+	}
 	for _, name := range globals.names {
 		st.trackGlobal(name, globals.root.Properties[name])
 	}
