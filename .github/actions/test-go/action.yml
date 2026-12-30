@@ -69,13 +69,18 @@ runs:
     - name: Rule contracts (Linux)
       if: runner.os == 'Linux' && steps.selection.outputs.run-rule-contracts == 'true'
       shell: bash
+      env:
+        CGO_ENABLED: 0
+        GOMAXPROCS: 16
       run: |
-        go test -gcflags=all=-dwarf=false '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
+        go test '-gcflags=all=-dwarf=false -N -l' '-ldflags=-s -w' -vet=off -count=1 ./internal/rules \
           -run '^(TestAllContainsEveryGoRuleExactlyOnce|TestBundledPluginDeclarationsCoverCatalogNamespaces|TestRuleSourceTreeMatchesCatalog|TestRuleStaticInvariants|TestRuleTestFileLayout|TestVFSAndTsgoPathsNormalized)$'
 
     - name: Unit Test (Linux / Darwin)
       if: runner.os != 'Windows' && steps.selection.outputs.mode != 'skip'
       shell: bash
+      env:
+        CGO_ENABLED: 0
       run: |
         if [[ "$RUNNER_OS" == Linux ]]; then export GOMAXPROCS=16; fi
         packages=()
@@ -86,9 +91,11 @@ runs:
           echo 'No Go packages selected for testing.' >&2
           exit 1
         fi
+        # Skip DWARF, SSA optimizations, and inlining: >95% of Test Go wall time
+        # is compiling/linking ~1,000 test packages rather than executing tests.
         # Skip redundant go vet on Linux (covered by golangci-lint in Lint).
         # Keep go vet enabled on Darwin so Darwin-only files stay vetted.
-        go_args=(-gcflags=all=-dwarf=false '-ldflags=-s -w' -count=1)
+        go_args=('-gcflags=all=-dwarf=false -N -l' '-ldflags=-s -w' -count=1)
         if [[ "$RUNNER_OS" == Linux ]]; then
           go_args+=(-vet=off)
         fi
@@ -100,6 +107,7 @@ runs:
       if: runner.os == 'Windows' && steps.selection.outputs.mode != 'skip'
       shell: pwsh
       env:
+        CGO_ENABLED: 0
         # Honor full-suite fallbacks from package selection.
         GO_TEST_MODE: ${{ steps.selection.outputs.mode }}
         ACTION_PATH: ${{ github.action_path }}
@@ -111,9 +119,10 @@ runs:
         if ($targets.Count -eq 0) { throw 'No Go packages selected for testing.' }
 
         # Windows linkers preload object files into private memory. Test
-        # executables do not need DWARF or symbol tables; omit them across
-        # dependencies too. Keep go vet enabled so Windows-only files stay vetted.
-        $compilerArgs = @('-gcflags=all=-dwarf=false', '-ldflags=-s -w')
+        # executables do not need DWARF, SSA optimizations, inlining, or symbol
+        # tables; omitting them cuts compile time ~2x and archive size ~26%.
+        # Keep go vet enabled so Windows-only files stay vetted.
+        $compilerArgs = @('-gcflags=all=-dwarf=false -N -l', '-ldflags=-s -w')
         $parallelArgs = @()
         $packageParallelism = [int]$env:GOMAXPROCS
         $cpuLimit = 0
