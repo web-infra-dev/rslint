@@ -534,8 +534,8 @@ func assertRegistryFullyCleared(t *testing.T, registry *listenerRegistry) {
 
 func TestListenerRegistryResetReleasesAndReusesListeners(t *testing.T) {
 	registry := newListenerRegistry()
-	if size := unsafe.Sizeof(*registry); size > 2*1024 {
-		t.Fatalf("sizeof(listenerRegistry) = %d bytes, want <= 2 KiB", size)
+	if size := unsafe.Sizeof(*registry); size > 1024 {
+		t.Fatalf("sizeof(listenerRegistry) = %d bytes, want <= 1 KiB", size)
 	}
 	if pageSize := unsafe.Sizeof(listenerPage{}); pageSize > 512 {
 		t.Fatalf("sizeof(listenerPage) = %d bytes, want <= 512 B no-malloc-header class", pageSize)
@@ -616,10 +616,6 @@ func TestListenerRegistryMultiPhaseOrderAcrossResetsAndOverflow(t *testing.T) {
 	}{
 		{"enter", ast.KindObjectLiteralExpression},
 		{"exit", rule.ListenerOnExit(ast.KindObjectLiteralExpression)},
-		{"allow", rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)},
-		{"allowExit", rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression))},
-		{"notAllow", rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)},
-		{"notAllowExit", rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression))},
 		{"overflowNeg", ast.Kind(-7)},
 		{"overflowHigh", ast.Kind(rule.ListenerSlotCount + 42)},
 	}
@@ -663,11 +659,11 @@ func TestListenerRegistryMultiPhaseOrderAcrossResetsAndOverflow(t *testing.T) {
 	// Verify steady-state per-file reuse performs zero heap allocations.
 	noop := func(*ast.Node) {}
 	allocs := testing.AllocsPerRun(100, func() {
-		for _, phase := range allPhases[:6] {
+		for _, phase := range allPhases[:2] {
 			registry.add(phase.kind, noop)
 			registry.add(phase.kind, noop)
 		}
-		for _, phase := range allPhases[:6] {
+		for _, phase := range allPhases[:2] {
 			registry.run(phase.kind, nil)
 		}
 		registry.reset()
@@ -979,10 +975,6 @@ func BenchmarkListenerRegistry(b *testing.B) {
 		{rule.ListenerOnExit(ast.KindArrowFunction), 3},
 		{rule.ListenerOnExit(ast.KindCallExpression), 2},
 		{rule.ListenerOnExit(ast.KindSourceFile), 4},
-		{rule.ListenerOnAllowPattern(ast.KindIdentifier), 2},
-		{rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)), 1},
-		{rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression), 2},
-		{rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindArrayLiteralExpression)), 1},
 	}
 
 	probeStream := []ast.Kind{
@@ -1009,22 +1001,16 @@ func BenchmarkListenerRegistry(b *testing.B) {
 		ast.KindExpressionStatement,
 		ast.KindBinaryExpression,
 		ast.KindObjectLiteralExpression,
-		rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression),
 		ast.KindPropertyAssignment,
 		ast.KindIdentifier,
 		rule.ListenerOnExit(ast.KindIdentifier),
 		ast.KindIdentifier,
-		rule.ListenerOnAllowPattern(ast.KindIdentifier),
-		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)),
 		rule.ListenerOnExit(ast.KindIdentifier),
 		rule.ListenerOnExit(ast.KindPropertyAssignment),
-		rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindObjectLiteralExpression)),
 		rule.ListenerOnExit(ast.KindObjectLiteralExpression),
 		ast.KindEqualsToken,
 		rule.ListenerOnExit(ast.KindEqualsToken),
 		ast.KindObjectLiteralExpression,
-		rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression),
-		rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)),
 		rule.ListenerOnExit(ast.KindObjectLiteralExpression),
 		rule.ListenerOnExit(ast.KindBinaryExpression),
 		rule.ListenerOnExit(ast.KindExpressionStatement),
@@ -1144,19 +1130,14 @@ func BenchmarkRunPipelineSingleDocument(b *testing.B) {
 func TestListenerRegistryPhaseFlagsAndReset(t *testing.T) {
 	noop := func(*ast.Node) {}
 	cases := []struct {
-		name        string
-		kind        ast.Kind
-		wantPattern bool
-		wantExit    bool
+		name     string
+		kind     ast.Kind
+		wantExit bool
 	}{
-		{name: "enter", kind: ast.KindIdentifier, wantPattern: false, wantExit: false},
-		{name: "exit", kind: rule.ListenerOnExit(ast.KindIdentifier), wantPattern: false, wantExit: true},
-		{name: "exitEndOfFile", kind: rule.ListenerOnExit(ast.KindEndOfFile), wantPattern: false, wantExit: false},
-		{name: "allowPattern", kind: rule.ListenerOnAllowPattern(ast.KindIdentifier), wantPattern: true, wantExit: false},
-		{name: "allowPatternExit", kind: rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier)), wantPattern: true, wantExit: true},
-		{name: "notAllowPattern", kind: rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression), wantPattern: true, wantExit: false},
-		{name: "notAllowPatternExit", kind: rule.ListenerOnExit(rule.ListenerOnNotAllowPattern(ast.KindObjectLiteralExpression)), wantPattern: true, wantExit: true},
-		{name: "overflow", kind: ast.Kind(rule.ListenerSlotCount + 7), wantPattern: true, wantExit: true},
+		{name: "enter", kind: ast.KindIdentifier, wantExit: false},
+		{name: "exit", kind: rule.ListenerOnExit(ast.KindIdentifier), wantExit: true},
+		{name: "exitEndOfFile", kind: rule.ListenerOnExit(ast.KindEndOfFile), wantExit: false},
+		{name: "overflow", kind: ast.Kind(rule.ListenerSlotCount + 7), wantExit: true},
 	}
 
 	registry := newListenerRegistry()
@@ -1169,14 +1150,13 @@ func TestListenerRegistryPhaseFlagsAndReset(t *testing.T) {
 			if registry.isEmpty() {
 				t.Fatal("populated listenerRegistry must report isEmpty=false")
 			}
-			if registry.hasPatternListeners != tc.wantPattern || registry.hasExitListeners != tc.wantExit {
-				t.Fatalf("flags = (pattern=%v, exit=%v), want (%v, %v)",
-					registry.hasPatternListeners, registry.hasExitListeners, tc.wantPattern, tc.wantExit)
+			if registry.hasExitListeners != tc.wantExit {
+				t.Fatalf("hasExitListeners = %v, want %v", registry.hasExitListeners, tc.wantExit)
 			}
 			registry.reset()
-			if !registry.isEmpty() || registry.hasPatternListeners || registry.hasExitListeners {
-				t.Fatalf("after reset: isEmpty=%v pattern=%v exit=%v, want (true, false, false)",
-					registry.isEmpty(), registry.hasPatternListeners, registry.hasExitListeners)
+			if !registry.isEmpty() || registry.hasExitListeners {
+				t.Fatalf("after reset: isEmpty=%v exit=%v, want (true, false)",
+					registry.isEmpty(), registry.hasExitListeners)
 			}
 		})
 	}
@@ -1195,15 +1175,11 @@ const b = (baz satisfies Bar);
 `
 
 	modes := []struct {
-		name           string
-		addExit        bool
-		addPatternOnly bool
-		addPatternExit bool
+		name    string
+		addExit bool
 	}{
 		{name: "enter-only"},
 		{name: "enter-and-exit", addExit: true},
-		{name: "pattern-enter-only", addPatternOnly: true},
-		{name: "pattern-and-exit", addPatternOnly: true, addPatternExit: true, addExit: true},
 	}
 
 	for _, fileName := range []string{"input.js", "input.jsx", "input.mjs"} {
@@ -1212,7 +1188,7 @@ const b = (baz satisfies Bar);
 				program, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
 					fileName: jsSource,
 				}, `{"allowJs":true,"jsx":"preserve"}`)
-				var asCount, satCount, identEnter, identExit, patternEnter, patternExit int
+				var asCount, satCount, identEnter, identExit int
 				seenNames := make(map[string]int)
 				programs := wrapTestPrograms(program)
 				plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
@@ -1234,12 +1210,6 @@ const b = (baz satisfies Bar);
 								}
 								if mode.addExit {
 									listeners[rule.ListenerOnExit(ast.KindIdentifier)] = func(*ast.Node) { identExit++ }
-								}
-								if mode.addPatternOnly {
-									listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(*ast.Node) { patternEnter++ }
-								}
-								if mode.addPatternExit {
-									listeners[rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier))] = func(*ast.Node) { patternExit++ }
 								}
 								return listeners
 							},
@@ -1264,12 +1234,6 @@ const b = (baz satisfies Bar);
 				}
 				if mode.addExit && identExit != identEnter {
 					t.Errorf("identExit=%d != identEnter=%d", identExit, identEnter)
-				}
-				if mode.addPatternOnly && patternEnter != 1 {
-					t.Errorf("patternEnter=%d, want 1 (target)", patternEnter)
-				}
-				if mode.addPatternExit && patternExit != 1 {
-					t.Errorf("patternExit=%d, want 1 (target)", patternExit)
 				}
 			})
 		}
@@ -1297,9 +1261,6 @@ const b = (baz satisfies Bar);
 							}
 							if mode.addExit {
 								listeners[rule.ListenerOnExit(ast.KindAsExpression)] = func(*ast.Node) {}
-							}
-							if mode.addPatternOnly {
-								listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(*ast.Node) {}
 							}
 							return listeners
 						},
@@ -1465,14 +1426,10 @@ func TestRunLinter_EndOfFileExitOrderAcrossTraversalModes(t *testing.T) {
 	modes := []struct {
 		name           string
 		addIdentExit   bool
-		addPattern     bool
-		addPatternExit bool
 		wantIdentExits bool
 	}{
 		{name: "enter-only-with-eof-exit"},
 		{name: "enter-and-ident-exit", addIdentExit: true, wantIdentExits: true},
-		{name: "pattern-enter-only-with-eof-exit", addPattern: true},
-		{name: "pattern-and-exit", addPattern: true, addPatternExit: true, addIdentExit: true, wantIdentExits: true},
 	}
 
 	program, paths := createTestProgramWithFiles(t, files)
@@ -1508,16 +1465,6 @@ func TestRunLinter_EndOfFileExitOrderAcrossTraversalModes(t *testing.T) {
 									if mode.addIdentExit {
 										listeners[rule.ListenerOnExit(ast.KindIdentifier)] = func(node *ast.Node) {
 											events = append(events, "ident:exit:"+node.Text())
-										}
-									}
-									if mode.addPattern {
-										listeners[rule.ListenerOnAllowPattern(ast.KindIdentifier)] = func(node *ast.Node) {
-											events = append(events, "pattern:enter:"+node.Text())
-										}
-									}
-									if mode.addPatternExit {
-										listeners[rule.ListenerOnExit(rule.ListenerOnAllowPattern(ast.KindIdentifier))] = func(node *ast.Node) {
-											events = append(events, "pattern:exit:"+node.Text())
 										}
 									}
 									return listeners
@@ -1570,5 +1517,275 @@ func TestRunLinter_EndOfFileExitOrderAcrossTraversalModes(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func runListenerTraversalTestForFile(t *testing.T, fileName, compilerOptions, source string, listeners rule.RuleListeners) {
+	t.Helper()
+
+	program, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{fileName: source}, compilerOptions)
+	programs := wrapTestPrograms(program)
+	lintPlan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+		Programs:         programs,
+		SingleThreaded:   true,
+		TargetsByProgram: [][]string{{paths[fileName]}},
+		GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+			return []rule.ConfiguredRule{{
+				Name:     "listener-traversal",
+				Severity: rule.SeverityWarning,
+				Run: func(rule.RuleContext) rule.RuleListeners {
+					return listeners
+				},
+			}}
+		},
+	})
+	_, err := RunLinter(RunLinterOptions{
+		SingleThreaded: true,
+		LintPlan:       lintPlan,
+	})
+	if err != nil {
+		t.Fatalf("RunLinter error: %v", err)
+	}
+}
+
+func TestSimpleVisitorASTWalkerJSTSAndExitParity(t *testing.T) {
+	t.Run("TS enter-only and exit", func(t *testing.T) {
+		source := `/** @type {number} */ const v = (x as number);`
+		var enterOnly []string
+		var eofExited bool
+		runListenerTraversalTestForFile(t, "input.ts", "{}", source, rule.RuleListeners{
+			ast.KindParenthesizedExpression: func(*ast.Node) { enterOnly = append(enterOnly, "paren") },
+			ast.KindAsExpression:            func(*ast.Node) { enterOnly = append(enterOnly, "as") },
+			ast.KindIdentifier:              func(n *ast.Node) { enterOnly = append(enterOnly, "id:"+n.AsIdentifier().Text) },
+			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
+				eofExited = true
+			},
+		})
+		wantEnter := []string{"id:v", "paren", "as", "id:x"}
+		if !reflect.DeepEqual(enterOnly, wantEnter) {
+			t.Fatalf("TS enter-only events = %#v, want %#v", enterOnly, wantEnter)
+		}
+		if !eofExited {
+			t.Fatal("TS enter-only did not dispatch EndOfFile exit listener")
+		}
+
+		var withExit []string
+		runListenerTraversalTestForFile(t, "input.ts", "{}", source, rule.RuleListeners{
+			ast.KindParenthesizedExpression:                      func(*ast.Node) { withExit = append(withExit, "paren:enter") },
+			rule.ListenerOnExit(ast.KindParenthesizedExpression): func(*ast.Node) { withExit = append(withExit, "paren:exit") },
+			ast.KindAsExpression:                                 func(*ast.Node) { withExit = append(withExit, "as:enter") },
+			rule.ListenerOnExit(ast.KindAsExpression):            func(*ast.Node) { withExit = append(withExit, "as:exit") },
+			ast.KindIdentifier:                                   func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":enter") },
+			rule.ListenerOnExit(ast.KindIdentifier):              func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":exit") },
+		})
+		wantExit := []string{
+			"id:v:enter", "id:v:exit",
+			"paren:enter", "as:enter", "id:x:enter", "id:x:exit", "as:exit", "paren:exit",
+		}
+		if !reflect.DeepEqual(withExit, wantExit) {
+			t.Fatalf("TS with-exit events = %#v, want %#v", withExit, wantExit)
+		}
+	})
+
+	t.Run("JS enter-only and exit unwraps JSDoc type casts", func(t *testing.T) {
+		source := `const v = /** @type {number} */ (x);`
+		var enterOnly []string
+		runListenerTraversalTestForFile(t, "input.js", `{"allowJs":true,"checkJs":true}`, source, rule.RuleListeners{
+			ast.KindParenthesizedExpression: func(*ast.Node) { enterOnly = append(enterOnly, "paren") },
+			ast.KindIdentifier:              func(n *ast.Node) { enterOnly = append(enterOnly, "id:"+n.AsIdentifier().Text) },
+		})
+		wantEnter := []string{"id:v", "id:x"}
+		if !reflect.DeepEqual(enterOnly, wantEnter) {
+			t.Fatalf("JS enter-only events = %#v, want %#v", enterOnly, wantEnter)
+		}
+
+		var withExit []string
+		runListenerTraversalTestForFile(t, "input.js", `{"allowJs":true,"checkJs":true}`, source, rule.RuleListeners{
+			ast.KindParenthesizedExpression:                      func(*ast.Node) { withExit = append(withExit, "paren:enter") },
+			rule.ListenerOnExit(ast.KindParenthesizedExpression): func(*ast.Node) { withExit = append(withExit, "paren:exit") },
+			ast.KindIdentifier:                                   func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":enter") },
+			rule.ListenerOnExit(ast.KindIdentifier):              func(n *ast.Node) { withExit = append(withExit, "id:"+n.AsIdentifier().Text+":exit") },
+		})
+		wantExit := []string{"id:v:enter", "id:v:exit", "id:x:enter", "id:x:exit"}
+		if !reflect.DeepEqual(withExit, wantExit) {
+			t.Fatalf("JS with-exit events = %#v, want %#v", withExit, wantExit)
+		}
+	})
+}
+
+func TestMergeObservationUnitsPreallocationAndSinglePartTransfer(t *testing.T) {
+	t.Run("single non-empty part among multiple parts transfers without copying", func(t *testing.T) {
+		diags := []rule.RuleDiagnostic{
+			{RuleName: "r1", FilePath: "/repo/a.ts"},
+			{RuleName: "r2", FilePath: "/repo/b.ts"},
+		}
+		parts := []observationUnitExecution{
+			{native: nativeObservationUnit{lint: &LintResult{LintedFileCount: 1}}},
+			{native: nativeObservationUnit{diagnostics: diags, lint: &LintResult{LintedFileCount: 2}}},
+			{native: nativeObservationUnit{lint: &LintResult{LintedFileCount: 3}}},
+		}
+		merged, err := mergeObservationUnits(parts, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(merged.observation.Native.Diagnostics) != 2 {
+			t.Fatalf("diagnostics len = %d, want 2", len(merged.observation.Native.Diagnostics))
+		}
+		if &merged.observation.Native.Diagnostics[0] != &diags[0] {
+			t.Fatal("single non-empty diagnostics slice was unnecessarily copied")
+		}
+		if merged.observation.Native.Lint.LintedFileCount != 6 {
+			t.Fatalf("LintedFileCount = %d, want 6", merged.observation.Native.Lint.LintedFileCount)
+		}
+	})
+
+	t.Run("multiple non-empty parts preserve syntax-before-native order", func(t *testing.T) {
+		parts := []observationUnitExecution{
+			{
+				native: nativeObservationUnit{
+					syntacticDiagnostics: []rule.RuleDiagnostic{{RuleName: "syn-1"}},
+					diagnostics:          []rule.RuleDiagnostic{{RuleName: "nat-1"}},
+					files:                []LintedFile{{Path: "/repo/a.ts"}},
+					lint:                 &LintResult{LintedFileCount: 1, ExecutedRules: map[string]struct{}{"r1": {}}},
+				},
+			},
+			{
+				native: nativeObservationUnit{
+					syntacticDiagnostics: []rule.RuleDiagnostic{{RuleName: "syn-2"}},
+					diagnostics:          []rule.RuleDiagnostic{{RuleName: "nat-2"}, {RuleName: "nat-3"}},
+					files:                []LintedFile{{Path: "/repo/b.ts"}},
+					lint:                 &LintResult{LintedFileCount: 1, ExecutedRules: map[string]struct{}{"r2": {}}},
+				},
+			},
+		}
+		merged, err := mergeObservationUnits(parts, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotNames []string
+		for _, d := range merged.observation.Native.Diagnostics {
+			gotNames = append(gotNames, d.RuleName)
+		}
+		wantNames := []string{"syn-1", "syn-2", "nat-1", "nat-2", "nat-3"}
+		if !reflect.DeepEqual(gotNames, wantNames) {
+			t.Fatalf("merged diagnostics = %v, want %v", gotNames, wantNames)
+		}
+		if len(merged.observation.Native.Files) != 2 {
+			t.Fatalf("merged files = %d, want 2", len(merged.observation.Native.Files))
+		}
+	})
+}
+
+func TestCompleteAndTakeCompleteDiagnostics(t *testing.T) {
+	t.Run("progressive returns false without mutating", func(t *testing.T) {
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: []rule.RuleDiagnostic{{RuleName: "n1"}}},
+			pluginKind: pluginObservationProgressive,
+		}
+		if got, ok := obs.CompleteDiagnostics(); ok || got != nil {
+			t.Fatalf("CompleteDiagnostics = (%v, %v), want (nil, false)", got, ok)
+		}
+		if got, ok := obs.TakeCompleteDiagnostics(); ok || got != nil {
+			t.Fatalf("TakeCompleteDiagnostics = (%v, %v), want (nil, false)", got, ok)
+		}
+		if len(obs.Native.Diagnostics) != 1 {
+			t.Fatal("TakeCompleteDiagnostics mutated progressive observation")
+		}
+	})
+
+	t.Run("empty returns nil slice", func(t *testing.T) {
+		obs := ObservationResult{pluginKind: pluginObservationJoined}
+		if got, ok := obs.CompleteDiagnostics(); !ok || got != nil {
+			t.Fatalf("CompleteDiagnostics = (%v, %v), want (nil, true)", got, ok)
+		}
+		if got, ok := obs.TakeCompleteDiagnostics(); !ok || got != nil {
+			t.Fatalf("TakeCompleteDiagnostics = (%v, %v), want (nil, true)", got, ok)
+		}
+	})
+
+	t.Run("native-only transfers without cloning", func(t *testing.T) {
+		native := []rule.RuleDiagnostic{{RuleName: "n1"}, {RuleName: "n2"}}
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: native},
+			pluginKind: pluginObservationNone,
+		}
+		cloned, ok := obs.CompleteDiagnostics()
+		if !ok || len(cloned) != 2 || &cloned[0] == &native[0] {
+			t.Fatal("CompleteDiagnostics must return a fresh slice")
+		}
+		taken, ok := obs.TakeCompleteDiagnostics()
+		if !ok || len(taken) != 2 || &taken[0] != &native[0] {
+			t.Fatal("TakeCompleteDiagnostics did not transfer native slice ownership")
+		}
+		if obs.Native.Diagnostics != nil {
+			t.Fatal("TakeCompleteDiagnostics did not clear Native.Diagnostics")
+		}
+	})
+
+	t.Run("native and plugin combined in order", func(t *testing.T) {
+		obs := ObservationResult{
+			Native:     NativeObservation{Diagnostics: []rule.RuleDiagnostic{{RuleName: "n1"}}},
+			pluginKind: pluginObservationJoined,
+			pluginOutcome: EslintPluginDispatchOutcome{
+				Diagnostics: []rule.RuleDiagnostic{{RuleName: "p1"}, {RuleName: "p2"}},
+			},
+		}
+		cloned, ok := obs.CompleteDiagnostics()
+		if !ok || len(cloned) != 3 || cloned[0].RuleName != "n1" || cloned[1].RuleName != "p1" || cloned[2].RuleName != "p2" {
+			t.Fatalf("CompleteDiagnostics = %+v, %v", cloned, ok)
+		}
+		taken, ok := obs.TakeCompleteDiagnostics()
+		if !ok || len(taken) != 3 || taken[0].RuleName != "n1" || taken[1].RuleName != "p1" || taken[2].RuleName != "p2" {
+			t.Fatalf("TakeCompleteDiagnostics = %+v, %v", taken, ok)
+		}
+		if obs.Native.Diagnostics != nil || obs.pluginOutcome.Diagnostics != nil {
+			t.Fatal("TakeCompleteDiagnostics did not clear observation diagnostic slices")
+		}
+	})
+}
+
+func TestShardDiagnosticBufferCachesDetachedSource(t *testing.T) {
+	prog, paths := createTestProgramWithFilesAndCompilerOptions(t, map[string]string{
+		"a.ts": "const a = 1;\n",
+		"b.ts": "const b = 2;\n",
+	}, "{}")
+	wrapped := wrapTestPrograms(prog)[0]
+	sfA := wrapped.GetSourceFile(tspath.NormalizePath(paths["a.ts"]))
+	sfB := wrapped.GetSourceFile(tspath.NormalizePath(paths["b.ts"]))
+
+	collector := &diagnosticCollector{detachSource: true}
+	buf := shardDiagnosticBuffer{collector: collector}
+	consumer := buf.consumer(rule.EditDemandNone)
+
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r1", SourceFile: sfA, FilePath: paths["a.ts"]})
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r2", SourceFile: sfA, FilePath: paths["a.ts"]})
+	consumer.Report(rule.RuleDiagnostic{RuleName: "r3", SourceFile: sfB, FilePath: paths["b.ts"]})
+	if buf.detacher.lastSource != sfB {
+		t.Fatal("shardDiagnosticBuffer did not update lastSource cache on file switch")
+	}
+	buf.flush()
+	if buf.detacher.lastSource != nil || buf.detacher.lastText != nil {
+		t.Fatal("flush did not release cached AST SourceFile reference")
+	}
+
+	got := collector.take()
+	if len(got) != 3 {
+		t.Fatalf("collected diagnostics = %d, want 3", len(got))
+	}
+	tsA1, okA1 := got[0].SourceFile.(*textSourceFile)
+	tsA2, okA2 := got[1].SourceFile.(*textSourceFile)
+	tsB, okB := got[2].SourceFile.(*textSourceFile)
+	if !okA1 || !okA2 || !okB {
+		t.Fatalf("expected all buffered diagnostics to detach to *textSourceFile")
+	}
+	if tsA1 != tsA2 {
+		t.Fatal("consecutive diagnostics from same file did not reuse cached *textSourceFile")
+	}
+	if tsB == tsA1 || tsB.Text() != sfB.Text() {
+		t.Fatal("second file did not detach to its own *textSourceFile")
+	}
+	// Already-detached *textSourceFile returns itself via fast path.
+	if diagnosticTextSource(tsA1) != tsA1 {
+		t.Fatal("diagnosticTextSource did not return already-detached *textSourceFile verbatim")
 	}
 }
