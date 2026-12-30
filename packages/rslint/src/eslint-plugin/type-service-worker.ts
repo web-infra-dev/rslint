@@ -79,6 +79,15 @@ function isBridgeReplyEnvelope(
   );
 }
 
+function isRpcSlotUnavailableError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    !(error instanceof TypeError) &&
+    'code' in error &&
+    error.code === 'GenericFailure'
+  );
+}
+
 // Worker-wide aggregate byte caps shared across all live WorkerSessions so
 // multi-tsconfig monorepos cannot multiply per-session cache RSS linearly.
 const WORKER_MAX_SYNTAX_BYTES = 8 << 20;
@@ -298,9 +307,10 @@ export class WorkerTypeServices {
         this.closeRpcSlotClient();
         // Rust's RpcSlotClient constructor only rejects closed/unavailable
         // channels and invalid/stale slot leases with GenericFailure (Error),
-        // matching RPC_STATUS_UNAVAILABLE. Rethrow TypeError so ABI/argument
-        // bugs are not silently masked.
-        if (error instanceof TypeError) {
+        // matching RPC_STATUS_UNAVAILABLE. Rethrow all other errors (including
+        // napi-rs NumberExpected/InvalidArg and TypeError) so host/worker
+        // argument mismatches are not silently masked.
+        if (!isRpcSlotUnavailableError(error)) {
           throw error;
         }
         this.rpcDisabled = true;

@@ -1525,6 +1525,7 @@ describe('WorkerTypeServices native RpcSlotClient wiring', () => {
     const { port1: parentPort, port2: hostPort } = new MessageChannel();
     const worker = new WorkerTypeServices(parentPort, rpc);
     let hostBridgePort: MessagePort | undefined;
+    let bridgeControlSab: SharedArrayBuffer | undefined;
     const workerDesc = {
       generation: 1,
       currentDirectory: '/repo',
@@ -1542,23 +1543,44 @@ describe('WorkerTypeServices native RpcSlotClient wiring', () => {
     };
     const isTypeBridgeMessage = (
       value: unknown,
-    ): value is { readonly kind: 'type-bridge'; readonly port: MessagePort } =>
+    ): value is {
+      readonly kind: 'type-bridge';
+      readonly port: MessagePort;
+      readonly control: SharedArrayBuffer;
+    } =>
       typeof value === 'object' &&
       value !== null &&
       'kind' in value &&
       value.kind === 'type-bridge' &&
       'port' in value &&
-      value.port instanceof parentPort.constructor;
+      value.port instanceof parentPort.constructor &&
+      'control' in value &&
+      value.control instanceof SharedArrayBuffer;
 
-    rs.spyOn(parentPort, 'postMessage').mockImplementation((msg: unknown) => {
-      if (isTypeBridgeMessage(msg)) {
-        hostBridgePort = msg.port;
-        hostBridgePort.postMessage({
-          reqId: 1,
-          result: { descriptor: workerDesc },
-        });
-      }
-    });
+    const origAtomicsWait = Atomics.wait.bind(Atomics);
+    const waitSpy = rs
+      .spyOn(Atomics, 'wait')
+      .mockImplementation((typedArray, index, value, timeout) => {
+        if (bridgeControlSab && typedArray.buffer === bridgeControlSab) {
+          throw new Error(
+            'unexpected Atomics.wait on HostTypeBridge with no queued reply',
+          );
+        }
+        return origAtomicsWait(typedArray, index, value, timeout);
+      });
+
+    const postMessageSpy = rs
+      .spyOn(parentPort, 'postMessage')
+      .mockImplementation((msg: unknown) => {
+        if (isTypeBridgeMessage(msg)) {
+          hostBridgePort = msg.port;
+          bridgeControlSab = msg.control;
+          hostBridgePort.postMessage({
+            reqId: 1,
+            result: { descriptor: workerDesc },
+          });
+        }
+      });
 
     const emptyFrame: DecodedFrame = {
       ast: {
@@ -1586,48 +1608,56 @@ describe('WorkerTypeServices native RpcSlotClient wiring', () => {
       1,
       cancelFlag,
     );
-    const services = lease.services(emptyFrame);
-    if (!services.program) {
-      throw new Error('expected typed program');
-    }
-    const checker = services.program.getTypeChecker();
-
-    const drainBridgeRequests = (): unknown[] => {
-      const envelopes: unknown[] = [];
-      if (!hostBridgePort) return envelopes;
-      let raw = receiveMessageOnPort(hostBridgePort);
-      while (raw !== undefined) {
-        envelopes.push(raw.message);
-        raw = receiveMessageOnPort(hostBridgePort);
+    const cleanup = () => {
+      waitSpy.mockRestore();
+      postMessageSpy.mockRestore();
+      lease.close();
+      worker.close();
+      parentPort.close();
+      hostPort.close();
+      hostBridgePort?.close();
+    };
+    try {
+      const services = lease.services(emptyFrame);
+      if (!services.program) {
+        throw new Error('expected typed program');
       }
-      return envelopes;
-    };
+      const checker = services.program.getTypeChecker();
 
-    // Consume the initial `open` request (reqId 1) so subsequent drains only
-    // observe query fallbacks sent over HostTypeBridge.
-    expect(drainBridgeRequests()).toHaveLength(1);
-
-    return {
-      worker,
-      checker,
-      queueBridgeReply(reqId: number, packets: readonly Uint8Array[]) {
-        if (!hostBridgePort) {
-          throw new Error('expected initialized host bridge port');
+      const drainBridgeRequests = (): unknown[] => {
+        const envelopes: unknown[] = [];
+        if (!hostBridgePort) return envelopes;
+        let raw = receiveMessageOnPort(hostBridgePort);
+        while (raw !== undefined) {
+          envelopes.push(raw.message);
+          raw = receiveMessageOnPort(hostBridgePort);
         }
-        hostBridgePort.postMessage({
-          reqId,
-          result: { packets: [...packets] },
-        });
-      },
-      drainBridgeRequests,
-      cleanup() {
-        lease.close();
-        worker.close();
-        parentPort.close();
-        hostPort.close();
-        hostBridgePort?.close();
-      },
-    };
+        return envelopes;
+      };
+
+      // Consume the initial `open` request (reqId 1) so subsequent drains only
+      // observe query fallbacks sent over HostTypeBridge.
+      expect(drainBridgeRequests()).toHaveLength(1);
+
+      return {
+        worker,
+        checker,
+        queueBridgeReply(reqId: number, packets: readonly Uint8Array[]) {
+          if (!hostBridgePort) {
+            throw new Error('expected initialized host bridge port');
+          }
+          hostBridgePort.postMessage({
+            reqId,
+            result: { packets: [...packets] },
+          });
+        },
+        drainBridgeRequests,
+        cleanup,
+      };
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
   }
 
   test('constructs RpcSlotClient once per lease and reuses callSync without calling stateless rpcCallSync', () => {
@@ -1996,7 +2026,9 @@ describe('WorkerTypeServices native RpcSlotClient wiring', () => {
     class ClosedChannelClient implements RpcSlotClient {
       constructor() {
         attempts++;
-        throw new Error('invalid or closed RPC channel');
+        throw Object.assign(new Error('invalid or closed RPC channel'), {
+          code: 'GenericFailure',
+        });
       }
       slot() {
         return 0;
@@ -2041,6 +2073,69 @@ describe('WorkerTypeServices native RpcSlotClient wiring', () => {
       expect(attempts).toBe(1);
       expect(statelessCalls).toBe(0);
       expect(harness.drainBridgeRequests()).toHaveLength(1);
+    } finally {
+      harness.cleanup();
+      spy.mockRestore();
+    }
+  });
+
+  test('does not swallow napi-rs NumberExpected Error thrown by RpcSlotClient constructor or disable RPC', () => {
+    let attempts = 0;
+    let statelessCalls = 0;
+
+    class MissingEpochClient implements RpcSlotClient {
+      constructor() {
+        attempts++;
+        throw Object.assign(
+          new Error(
+            'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+          ),
+          { code: 'NumberExpected' },
+        );
+      }
+      slot() {
+        return 0;
+      }
+      epoch() {
+        return 0;
+      }
+      callSync() {
+        return null;
+      }
+      close() {
+        return undefined;
+      }
+    }
+
+    const spy = rs.spyOn(bindingMod, 'getNativeBinding').mockReturnValue(
+      makeStubBinding({
+        RpcSlotClient: MissingEpochClient,
+        rpcCallSync: () => {
+          statelessCalls++;
+          return null;
+        },
+      }),
+    );
+
+    const harness = setupWorkerRpcHarness({
+      channelId: 42,
+      slot: 0,
+      epoch: 1,
+      slotSize: 4096,
+    });
+    try {
+      expect(() => harness.checker.getStringType()).toThrow(
+        'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+      );
+      expect(attempts).toBe(1);
+      // RPC must remain enabled (not silently disabled) so the next query also
+      // attempts construction and surfaces the mismatch rather than falling back.
+      expect(() => harness.checker.getNumberType()).toThrow(
+        'Failed to convert JavaScript value `Undefined` into rust type `u32`',
+      );
+      expect(attempts).toBe(2);
+      expect(statelessCalls).toBe(0);
+      expect(harness.drainBridgeRequests()).toEqual([]);
     } finally {
       harness.cleanup();
       spy.mockRestore();
