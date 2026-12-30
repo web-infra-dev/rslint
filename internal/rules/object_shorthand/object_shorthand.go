@@ -264,18 +264,19 @@ func shouldIgnoreMethodName(o options, nameNode *ast.Node) bool {
 	return o.methodsIgnorePattern.TestOrTimeout(name)
 }
 
-// hasEnclosingNonArrowFunction reports whether node sits inside at least one
-// non-arrow function. Used only as a fallback when ctx.Refs is nil.
-func hasEnclosingNonArrowFunction(node *ast.Node) bool {
+// nearestNonArrowFunction returns the nearest enclosing non-arrow function
+// whose body or parameter list contains node (skipping member names and
+// decorators, which evaluate in the enclosing scope).
+func nearestNonArrowFunction(node *ast.Node) *ast.Node {
 	for prev, cur := node, node.Parent; cur != nil; prev, cur = cur, cur.Parent {
 		if isNonArrowFunction(cur) {
 			if prev == cur.Name() || prev.Kind == ast.KindDecorator {
 				continue
 			}
-			return true
+			return cur
 		}
 	}
-	return false
+	return nil
 }
 
 // isArgumentsIdentifier reports whether the node is an Identifier whose
@@ -340,6 +341,87 @@ func argumentsBindingScope(ref *ast.Node, sym *ast.Symbol) *ast.Node {
 	return nil
 }
 
+// isSafeLocalArgumentsBinding reports whether sym is a parameter or
+// block-scoped lexical binding (let/const/using/catch/class) that continues to
+// shadow a method's implicit `arguments` when its owning arrow is converted to
+// a method. Function-scoped `var arguments` and `function arguments()` do not
+// qualify because converting the arrow to a method merges them with or exposes
+// the method's implicit `arguments` object.
+func isSafeLocalArgumentsBinding(sym *ast.Symbol) bool {
+	if sym == nil || len(sym.Declarations()) == 0 {
+		return false
+	}
+	hasValueDecl := false
+	for _, decl := range sym.Declarations() {
+		if !isSafeLocalArgumentsDeclaration(decl) {
+			if isTypeOnlyDeclaration(decl) {
+				continue
+			}
+			return false
+		}
+		hasValueDecl = true
+	}
+	return hasValueDecl
+}
+
+func isTypeOnlyDeclaration(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	switch decl.Kind {
+	case ast.KindTypeAliasDeclaration, ast.KindInterfaceDeclaration,
+		ast.KindTypeParameter, ast.KindJSTypeAliasDeclaration:
+		return true
+	}
+	return false
+}
+
+func isSafeLocalArgumentsDeclaration(decl *ast.Node) bool {
+	if decl == nil {
+		return false
+	}
+	if decl.Kind == ast.KindBindingElement {
+		decl = ast.FindAncestor(decl.Parent, func(n *ast.Node) bool {
+			return n.Kind == ast.KindParameter || n.Kind == ast.KindVariableDeclaration
+		})
+		if decl == nil {
+			return false
+		}
+	}
+	switch decl.Kind {
+	case ast.KindParameter, ast.KindClassDeclaration:
+		return true
+	case ast.KindVariableDeclaration:
+		if decl.Parent == nil {
+			return false
+		}
+		if decl.Parent.Kind == ast.KindCatchClause {
+			return true
+		}
+		return decl.Parent.Kind == ast.KindVariableDeclarationList &&
+			decl.Parent.Flags&ast.NodeFlagsBlockScoped != 0
+	}
+	return false
+}
+
+// nearestEnclosingArrowOrScope returns the nearest enclosing ArrowFunction for
+// a non-arrow local block scope (such as a block-scoped `function arguments()`
+// inside an arrow body), or scopeNode itself when already an arrow or file.
+func nearestEnclosingArrowOrScope(scopeNode *ast.Node) *ast.Node {
+	if scopeNode == nil || scopeNode.Kind == ast.KindArrowFunction || scopeNode.Kind == ast.KindSourceFile {
+		return scopeNode
+	}
+	for cur := scopeNode.Parent; cur != nil; cur = cur.Parent {
+		if cur.Kind == ast.KindArrowFunction {
+			return cur
+		}
+		if isNonArrowFunction(cur) || cur.Kind == ast.KindSourceFile {
+			break
+		}
+	}
+	return scopeNode
+}
+
 // classifyArgumentsReference classifies an `arguments` identifier reference
 // inside an arrow function, returning:
 //   - blocksDiagnostic: true when the reference resolves to an `arguments`
@@ -347,19 +429,29 @@ func argumentsBindingScope(ref *ast.Node, sym *ast.Symbol) *ast.Node {
 //     effective declared global) or by an enclosing non-arrow function scope
 //     (matching ESLint's `enterFunction` on Program / FunctionDeclaration /
 //     FunctionExpression, including type references to an enclosing function's
-//     `<arguments>` type parameter).
-//   - valueArgScope: when blocksDiagnostic is false and node is a runtime value
-//     reference resolving to an authored lexical binding (or CommonJS wrapper
-//     binding), the AST scope node owning that binding. When that scope lies
-//     strictly outside a candidate arrow being converted to a method, the
-//     diagnostic is kept for ESLint parity while the unsafe autofix is withheld.
-func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDiagnostic bool, valueArgScope *ast.Node) {
+//     `<arguments>` type parameter or implicit `arguments`).
+//   - safeArgScope: when blocksDiagnostic is false and node is a runtime value
+//     reference resolving to a parameter or block-scoped lexical binding (or
+//     SourceFile for unresolved / wrapper `arguments`), the owning scope node.
+//     Autofix is safe only if safeArgScope lies inside (or equals) the candidate
+//     arrow being converted.
+//   - unsafeOwnScope: when blocksDiagnostic is false and node is a runtime value
+//     reference resolving to a non-shadowing local binding (`var arguments` or
+//     `function arguments()`), the owning arrow/scope node. Autofix is unsafe
+//     both for that arrow itself and for any nested arrow inside it.
+func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDiagnostic bool, safeArgScope, unsafeOwnScope *ast.Node) {
 	if !scope.IsReferenceIdentifier(node) {
-		return false, nil
+		return false, nil, nil
 	}
 	isValueRef := scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue != 0
 	if ctx.Refs == nil {
-		return hasEnclosingNonArrowFunction(node) || ctx.Globals.Access("arguments").IsDeclared(), nil
+		if nearestNonArrowFunction(node) != nil || ctx.Globals.Access("arguments").IsDeclared() {
+			return true, nil, nil
+		}
+		if isValueRef {
+			return false, ctx.SourceFile.AsNode(), nil
+		}
+		return false, nil, nil
 	}
 	sym := ctx.Refs.ResolveInFile(node)
 	if sym == nil && !isValueRef {
@@ -370,45 +462,65 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		sym = ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue|ast.SymbolFlagsAlias)
 	}
 	if sym == nil {
-		if ctx.Refs.HasImplicitWrapperBinding("arguments") {
-			if isValueRef {
-				return false, ctx.SourceFile.AsNode()
-			}
-			return false, nil
+		if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
+			return true, nil, nil
 		}
-		return ctx.Globals.Access("arguments").IsDeclared(), nil
+		if isValueRef {
+			// Unresolved (or CommonJS wrapper) value reference: converting any
+			// enclosing arrow to a method would introduce an implicit `arguments`
+			// binding and change runtime behavior (e.g. `typeof arguments`).
+			return false, ctx.SourceFile.AsNode(), nil
+		}
+		return false, nil, nil
 	}
 	// Synthetic implicit `arguments` symbol supplied by an enclosing non-arrow
 	// function (RefStore already steps over computed property names and
 	// decorators of methods/accessors).
 	if len(sym.Declarations()) == 0 {
-		return true, nil
+		return true, nil, nil
 	}
 	bindingScope := argumentsBindingScope(node, sym)
+	if !isValueRef {
+		// In @typescript-eslint/scope-manager, a nearer enclosing non-arrow
+		// function's implicit `arguments` variable shadows an outer type-only
+		// (or outer-scope) declaration such as module-level `type arguments = string;`.
+		if enclosingFn := nearestNonArrowFunction(node); enclosingFn != nil {
+			if bindingScope == nil || bindingScope.Pos() < enclosingFn.Pos() || bindingScope.End() > enclosingFn.End() {
+				return true, nil, nil
+			}
+		}
+	}
 	if bindingScope == nil {
-		return false, nil
+		if isValueRef {
+			return false, ctx.SourceFile.AsNode(), nil
+		}
+		return false, nil, nil
 	}
 	if bindingScope.Kind == ast.KindSourceFile {
 		if !ctx.Refs.HasNonGlobalProgramScope() {
-			return true, nil
+			return true, nil, nil
 		}
 		if isValueRef {
-			return false, bindingScope
+			return false, bindingScope, nil
 		}
-		return false, nil
+		return false, nil, nil
 	}
 	if isNonArrowFunction(bindingScope) {
-		return true, nil
+		return true, nil, nil
 	}
-	if isValueRef {
-		return false, bindingScope
+	if !isValueRef {
+		return false, nil, nil
 	}
-	return false, nil
+	if isSafeLocalArgumentsBinding(sym) {
+		return false, bindingScope, nil
+	}
+	return false, nil, nearestEnclosingArrowOrScope(bindingScope)
 }
 
 type lexicalInfo struct {
 	blocksDiagnostic  bool
 	outermostArgScope *ast.Node
+	unsafeOwnScope    *ast.Node
 }
 
 func pickOutermostScope(cur, candidate *ast.Node) *ast.Node {
@@ -468,12 +580,13 @@ var ObjectShorthandRule = rule.Rule{
 					}
 				case ast.KindIdentifier:
 					if mayHaveArguments && isArgumentsIdentifier(node) {
-						blocks, argScope := classifyArgumentsReference(ctx, node)
+						blocks, safeScope, unsafeScope := classifyArgumentsReference(ctx, node)
 						if blocks {
 							info.blocksDiagnostic = true
 							return true
 						}
-						info.outermostArgScope = pickOutermostScope(info.outermostArgScope, argScope)
+						info.outermostArgScope = pickOutermostScope(info.outermostArgScope, safeScope)
+						info.unsafeOwnScope = pickOutermostScope(info.unsafeOwnScope, unsafeScope)
 					}
 				case ast.KindArrowFunction:
 					sub := analyzeArrowLexical(node)
@@ -482,6 +595,7 @@ var ObjectShorthandRule = rule.Rule{
 						return true
 					}
 					info.outermostArgScope = pickOutermostScope(info.outermostArgScope, sub.outermostArgScope)
+					info.unsafeOwnScope = pickOutermostScope(info.unsafeOwnScope, sub.unsafeOwnScope)
 					return false
 				case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
 					ast.KindMethodDeclaration, ast.KindGetAccessor,
@@ -897,12 +1011,17 @@ var ObjectShorthandRule = rule.Rule{
 				if lex.blocksDiagnostic {
 					return
 				}
-				if lex.outermostArgScope != nil &&
-					(lex.outermostArgScope.Pos() < value.Pos() || lex.outermostArgScope.End() > value.End()) {
-					// Captures an outer arrow/block `arguments` value binding:
-					// keep the ESLint diagnostic but withhold the unsafe fix
-					// because converting to a method would shadow it with the
-					// method's implicit `arguments`.
+				withholdFix := (lex.outermostArgScope != nil &&
+					(lex.outermostArgScope.Pos() < value.Pos() || lex.outermostArgScope.End() > value.End())) ||
+					(lex.unsafeOwnScope != nil &&
+						(lex.unsafeOwnScope == value ||
+							lex.unsafeOwnScope.Pos() < value.Pos() || lex.unsafeOwnScope.End() > value.End()))
+				if withholdFix {
+					// References an unresolved, outer, or non-shadowing (`var` /
+					// `function`) `arguments` value binding: keep the ESLint
+					// diagnostic while withholding the unsafe autofix because
+					// converting to a method introduces an implicit `arguments`
+					// binding that changes runtime semantics.
 					ctx.ReportNode(node, msgExpectedMethodShorthand)
 					return
 				}

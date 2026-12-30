@@ -129,6 +129,14 @@ const api = {
 				Code:    `function make<arguments>() { return { id: (value: arguments) => { return value; } }; }`,
 				Options: avoidArrows,
 			},
+			// Module-level `type arguments = string;` is shadowed by a nearer
+			// enclosing non-arrow function's implicit `arguments` in
+			// @typescript-eslint/scope-manager, so ESLint reports nothing.
+			{
+				Code:            `type arguments = string; function make() { return { id: (value: arguments) => { return value; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -263,7 +271,8 @@ const api = { key(arguments) { return arguments[0]; } };`},
 				},
 			},
 			// Configured `languageOptions.globals.arguments: "off"` leaves `arguments`
-			// undeclared in Program scope, so arrow→method conversion still applies.
+			// undeclared in Program scope, so the diagnostic fires while unsafe autofix
+			// is withheld for the unresolved `arguments` reference.
 			{
 				Code: `const api = {
   [({ key: () => { return arguments[0]; } }).key()]() {}
@@ -271,14 +280,12 @@ const api = { key(arguments) { return arguments[0]; } };`},
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Globals:         map[string]any{"arguments": "off"},
-				Output: []string{`const api = {
-  [({ key() { return arguments[0]; } }).key()]() {}
-};`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 2, Column: 7},
 				},
 			},
-			// Inline `/* global arguments: off */` overrides configured readonly global.
+			// Inline `/* global arguments: off */` overrides configured readonly global
+			// (diagnostic fires; autofix withheld for unresolved `arguments`).
 			{
 				Code: `/* global arguments: off */
 const api = {
@@ -287,10 +294,6 @@ const api = {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Globals:         map[string]any{"arguments": "readonly"},
-				Output: []string{`/* global arguments: off */
-const api = {
-  [({ key() { return arguments[0]; } }).key()]() {}
-};`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 3, Column: 7},
 				},
@@ -355,13 +358,67 @@ const api = {
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 42},
 				},
 			},
-			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.
+			// Top-level unresolved `arguments` (no enclosing non-arrow function) keeps
+			// ESLint's diagnostic while withholding unsafe autofix.
 			{
 				Code:    `const o = { foo: () => { return arguments; } };`,
 				Options: avoidArrows,
-				Output:  []string{`const o = { foo() { return arguments; } };`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 1, Column: 13},
+				},
+			},
+			// `var arguments;` inside an arrow merges with a method's implicit
+			// `arguments` on conversion (changing `typeof arguments` from
+			// `"undefined"` to `"object"`), so keep the diagnostic without autofix.
+			{
+				Code:            `function build() { return { read: () => { var arguments; return typeof arguments; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Unresolved `typeof arguments` in module scope: keep ESLint's diagnostic
+			// without unsafe autofix (`"undefined"` would become `"object"`).
+			{
+				Code:            `const routes = { [({ key: () => { return typeof arguments; } }).key()]() {} };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 22},
+				},
+			},
+			// Positive control: parameter `(arguments)` continues to shadow the
+			// method's implicit `arguments`, so autofix is safe.
+			{
+				Code:            `function build() { return { read: (arguments) => { return typeof arguments; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`function build() { return { read(arguments) { return typeof arguments; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Positive control: block-scoped `const arguments = 1;` inside the arrow
+			// continues to shadow the method's implicit `arguments`, so autofix is safe.
+			{
+				Code:            `function build() { return { read: () => { const arguments = 1; return typeof arguments; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`function build() { return { read() { const arguments = 1; return typeof arguments; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 29},
+				},
+			},
+			// Control at module scope: `type arguments = string;` without an enclosing
+			// non-arrow function is a type-only reference and safely autofixes.
+			{
+				Code:            `type arguments = string; export const o = { id: (value: arguments) => { return value; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output:          []string{`type arguments = string; export const o = { id(value: arguments) { return value; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 45},
 				},
 			},
 			// methodsIgnorePattern cached via OptionCache still filters matching names and flags others.

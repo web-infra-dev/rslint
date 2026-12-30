@@ -312,19 +312,18 @@ func TestObjectShorthandArgumentsScope(t *testing.T) {
 		},
 		[]rule_tester.InvalidTestCase{
 			// At module / program scope: NO enclosing function → `arguments`
-			// is just a (probably undefined) identifier, so it must NOT block
-			// conversion. This aligns with ESLint's scope handling.
+			// does not block the ESLint diagnostic, while autofix is withheld
+			// because converting to a method introduces an implicit `arguments`
+			// binding where `arguments` was previously unresolved.
 			{
 				Code:    `({ x: () => { arguments; } })`,
-				Output:  []string{`({ x() { arguments; } })`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
-			// `arguments` inside a nested block at module scope still not a
-			// lexical identifier.
+			// `arguments` inside a nested block at module scope still keeps the
+			// diagnostic without unsafe autofix.
 			{
 				Code:    `({ x: () => { { arguments; } } })`,
-				Output:  []string{`({ x() { { arguments; } } })`},
 				Options: opts,
 				Errors:  []rule_tester.InvalidTestCaseError{{MessageId: "expectedMethodShorthand"}},
 			},
