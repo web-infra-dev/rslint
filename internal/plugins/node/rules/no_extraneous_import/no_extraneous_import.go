@@ -35,7 +35,7 @@ var NoExtraneousImportRule = rule.Rule{
 			opts, _ = options[0].(map[string]any)
 		}
 		allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
-		var resolutionOptions [2]*moduleresolver.Options
+		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		extraneousName := func(specifier string, typeOnly bool) string {
 			name, resource := nodeutil.ImportModuleName(specifier)
 			if name == "" || nodeutil.AllowsDependency(p, pkg, name) || slices.Contains(allowed, name) ||
@@ -48,10 +48,9 @@ var NoExtraneousImportRule = rule.Rule{
 				index = 1
 			}
 			if resolutionOptions[index] == nil {
-				resolution := nodeutil.ImportResolutionOptions(ctx, typeOnly, opts)
-				resolutionOptions[index] = &resolution
+				resolutionOptions[index] = nodeutil.PreparedImportResolutionOptions(ctx, typeOnly, opts)
 			}
-			if moduleresolver.ResolveModule(p, resource, fileName, *resolutionOptions[index]) != "" {
+			if resolutionOptions[index].Resolve(p, resource, fileName).Path != "" {
 				return name
 			}
 			return ""

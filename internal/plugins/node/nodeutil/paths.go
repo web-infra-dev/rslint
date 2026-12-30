@@ -73,8 +73,8 @@ func ConvertPath(fileName string, options, settings map[string]any) (string, boo
 
 // ConvertPathForContext applies the configured source-to-published path
 // mapping, caching compiled globs and regular expressions via rule options
-// when configured on the rule, or via program.CachedByEnvironment when
-// inherited from settings.n / settings.node (which observes Program).
+// when configured on the rule, or via rule.CachedByEnvironment when
+// inherited from settings.n / settings.node (without observing Program).
 func ConvertPathForContext(ctx rule.RuleContext, fileName string, rawOptions []any) (string, bool) {
 	var opts map[string]any
 	if len(rawOptions) > 0 {
@@ -120,7 +120,7 @@ func resolvePathConverter(ctx rule.RuleContext, rawOptions []any, opts map[strin
 	if conversion == nil {
 		return nil
 	}
-	return program.CachedByEnvironment(ctx, settingsPathConverterKey{}, func() pathConverter {
+	return rule.CachedByEnvironment(ctx, settingsPathConverterKey{}, func() pathConverter {
 		return compilePathConversion(conversion)
 	})
 }
@@ -201,10 +201,16 @@ var neverIgnored = esregexp.MustCompile(`^(?:readme\.[^.]*|(?:licen[cs]e|changes
 
 type publicationKey string
 
+type publicationIgnoreNode struct {
+	sources []gitignore.TextSource
+	matcher *gitignore.Matcher
+}
+
 type publication struct {
+	packageDir                         string
 	hasFiles                           bool
-	ignore, includes, excludes         *gitignore.Matcher
-	ignoreText                         string
+	rootIgnore                         *publicationIgnoreNode
+	includes, excludes                 *gitignore.Matcher
 	extendedIncludes, extendedExcludes []minimatch3.CompiledGlob
 }
 
@@ -222,7 +228,7 @@ func isUnpublished(p *program.Program, pkg *packagejson.Package, absolute string
 		return true
 	}
 	relative := tspath.GetRelativePathFromDirectory(pkg.Directory(), absolute, cs)
-	published := program.CachedByUniverse(p, publicationKey(pkg.Directory()), func() *publication {
+	published := program.CachedByFS(p, publicationKey(pkg.Directory()), func() *publication {
 		return compilePublication(p, pkg)
 	})
 	if main, ok := pkg.Field("main").(string); ok {
@@ -260,27 +266,52 @@ func readVFSFile(p *program.Program, path string) (string, bool) {
 	return "", false
 }
 
+// publicationIgnoreNodeFor recursively caches ignore matchers per directory
+// prefix. Callers must pass already-detached packageDirectory and directory
+// strings so recursive ancestor keys slice directory's single backing buffer
+// instead of retaining O(depth^2) copies across deep paths.
+func publicationIgnoreNodeFor(p *program.Program, packageDirectory, directory string, published *publication) *publicationIgnoreNode {
+	if directory == "" {
+		return published.rootIgnore
+	}
+	return program.CachedByFS(p, publicationIgnoreKey{packageDirectory, directory}, func() *publicationIgnoreNode {
+		parentDir := tspath.GetDirectoryPath(directory)
+		if parentDir == directory {
+			return published.rootIgnore
+		}
+		parent := publicationIgnoreNodeFor(p, packageDirectory, parentDir, published)
+		text, ok := readVFSFile(p, tspath.ResolvePath(packageDirectory, directory, ".npmignore"))
+		if !ok {
+			text, _ = readVFSFile(p, tspath.ResolvePath(packageDirectory, directory, ".gitignore"))
+		}
+		if text == "" {
+			// When this directory defines no ignore rules (including an empty
+			// .npmignore shadowing .gitignore), reuse the parent's Matcher directly.
+			return parent
+		}
+		sources := make([]gitignore.TextSource, len(parent.sources)+1)
+		copy(sources, parent.sources)
+		sources[len(parent.sources)] = gitignore.TextSource{BaseDir: directory, Text: text}
+		return &publicationIgnoreNode{
+			sources: sources,
+			matcher: gitignore.NewMatcherFromTextSources(sources, false),
+		}
+	})
+}
+
 func publicationIgnored(p *program.Program, packageDirectory, relative string, published *publication) bool {
 	directory := tspath.GetDirectoryPath(relative)
 	if directory == "" {
-		return published.ignore.Match(relative)
+		return published.rootIgnore.matcher.Match(relative)
 	}
-	matcher := program.CachedByUniverse(p, publicationIgnoreKey{packageDirectory, directory}, func() *gitignore.Matcher {
-		sources := []gitignore.TextSource{{Text: published.ignoreText}}
-		base := ""
-		for _, part := range strings.Split(directory, "/") {
-			base = tspath.CombinePaths(base, part)
-			text, ok := readVFSFile(p, tspath.ResolvePath(packageDirectory, base, ".npmignore"))
-			if !ok {
-				text, _ = readVFSFile(p, tspath.ResolvePath(packageDirectory, base, ".gitignore"))
-			}
-			if text != "" {
-				sources = append(sources, gitignore.TextSource{BaseDir: base, Text: text})
-			}
-		}
-		return gitignore.NewMatcherFromTextSources(sources, false)
-	})
-	return matcher.Match(relative)
+	pkgDir := published.packageDir
+	if pkgDir == "" {
+		pkgDir = strings.Clone(packageDirectory)
+	}
+	// Detach directory once at entry so all recursive ancestor cache keys share
+	// one detached string buffer without pinning any caller AST buffer.
+	node := publicationIgnoreNodeFor(p, pkgDir, strings.Clone(directory), published)
+	return node.matcher.Match(relative)
 }
 
 func compilePublication(p *program.Program, pkg *packagejson.Package) *publication {
@@ -289,10 +320,15 @@ func compilePublication(p *program.Program, pkg *packagejson.Package) *publicati
 	if !hasIgnore && !hasFiles {
 		ignoreText, hasIgnore = readVFSFile(p, tspath.ResolvePath(pkg.Directory(), ".gitignore"))
 	}
-	published := &publication{hasFiles: hasFiles}
-	if hasIgnore {
-		published.ignore = gitignore.NewMatcherFromText(ignoreText, false)
-		published.ignoreText = ignoreText
+	rootIgnore := &publicationIgnoreNode{}
+	if hasIgnore && ignoreText != "" {
+		rootIgnore.sources = []gitignore.TextSource{{Text: ignoreText}}
+		rootIgnore.matcher = gitignore.NewMatcherFromText(ignoreText, false)
+	}
+	published := &publication{
+		packageDir: strings.Clone(pkg.Directory()),
+		hasFiles:   hasFiles,
+		rootIgnore: rootIgnore,
 	}
 	var includes, excludes []string
 	var extendedIncludes, extendedExcludes []string
@@ -359,7 +395,7 @@ func MatchIgnorePatterns(p *program.Program, patterns []string, relative string)
 		key.WriteByte(':')
 		key.WriteString(pattern)
 	}
-	matcher := program.CachedByUniverse(p, ignorePatternsKey(key.String()), func() *gitignore.Matcher {
+	matcher := program.CachedByFS(p, ignorePatternsKey(key.String()), func() *gitignore.Matcher {
 		return gitignore.NewMatcher(patterns, false)
 	})
 	return matcher.Match(relative)

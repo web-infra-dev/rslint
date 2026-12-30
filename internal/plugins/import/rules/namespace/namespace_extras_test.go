@@ -1,6 +1,8 @@
 package namespace_test
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -10,6 +12,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/namespace"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 	"github.com/web-infra-dev/rslint/internal/testutil/embedfs"
@@ -476,5 +479,88 @@ func TestNamespaceSkipsExpressionListenersWithoutNamespaces(t *testing.T) {
 	listeners := namespace.NamespaceRule.Run(rule.RuleContext{SourceFile: sf}, nil)
 	if len(listeners) != 1 || listeners[ast.KindNamespaceExport] == nil {
 		t.Fatalf("expected only KindNamespaceExport listener when no namespaces are imported, got %d listeners", len(listeners))
+	}
+}
+
+func TestNamespaceResolvesOncePerImportDeclarationAndSkipsCachedNonNamespaces(t *testing.T) {
+	const rootDir = "/ns-single-resolve"
+	var leafCode, entryImports, entryUses strings.Builder
+	entryImports.WriteString("import { ")
+	for i := range 16 {
+		if i > 0 {
+			entryImports.WriteString(", ")
+		}
+		fmt.Fprintf(&leafCode, "export const v%d = { ok: %d };\n", i, i)
+		fmt.Fprintf(&entryImports, "v%d", i)
+		fmt.Fprintf(&entryUses, "console.log(v%d.ok);\n", i)
+	}
+	entryImports.WriteString(" } from './barrel';\n")
+
+	files := map[string]string{
+		tspath.ResolvePath(rootDir, "leaf.ts"):       leafCode.String(),
+		tspath.ResolvePath(rootDir, "ns-target.ts"):  "export const realMember = 1;\n",
+		tspath.ResolvePath(rootDir, "barrel.ts"):     "export * from './leaf';\nimport * as sub from './ns-target';\nexport { sub };\n",
+		tspath.ResolvePath(rootDir, "primer.ts"):     "import * as all from './barrel'; console.log(all.v0);\n",
+		tspath.ResolvePath(rootDir, "consumer.ts"):   entryImports.String() + entryUses.String(),
+		tspath.ResolvePath(rootDir, "ns-user.ts"):    "import { v0, sub } from './barrel'; console.log(v0.ok, sub.missing);\n",
+		tspath.ResolvePath(rootDir, "tsconfig.json"): `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"}}`,
+	}
+
+	fs := hostfs.NewOverlayVFS(osvfs.FS(), files)
+	p, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		Host:            hostfs.CreateCompilerHost(rootDir, fs),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue, Module: core.ModuleKindESNext, ModuleResolution: core.ModuleResolutionKindBundler},
+		RootFileNames: []string{
+			tspath.ResolvePath(rootDir, "leaf.ts"),
+			tspath.ResolvePath(rootDir, "ns-target.ts"),
+			tspath.ResolvePath(rootDir, "barrel.ts"),
+			tspath.ResolvePath(rootDir, "primer.ts"),
+			tspath.ResolvePath(rootDir, "consumer.ts"),
+			tspath.ResolvePath(rootDir, "ns-user.ts"),
+		},
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prime the barrel's ExportMap cache via primer.ts.
+	primerSF := p.GetSourceFile(tspath.ResolvePath(rootDir, "primer.ts"))
+	namespace.NamespaceRule.Run(lintprogram.BindContext(rule.RuleContext{SourceFile: primerSF}, p), nil)
+
+	// consumer.ts imports 16 non-namespace values from the cached barrel, all used
+	// as member receivers. It must skip attaching expression listeners because none
+	// of the imported bindings carry namespace metadata in the cached ExportMap.
+	consumerSF := p.GetSourceFile(tspath.ResolvePath(rootDir, "consumer.ts"))
+	listeners := namespace.NamespaceRule.Run(lintprogram.BindContext(rule.RuleContext{SourceFile: consumerSF}, p), nil)
+	if len(listeners) != 1 || listeners[ast.KindNamespaceExport] == nil {
+		t.Fatalf("expected only KindNamespaceExport listener for cached non-namespace barrel imports, got %d", len(listeners))
+	}
+
+	// ns-user.ts imports a real namespace re-export ('sub') from the same cached
+	// barrel and must still validate and report the missing member 'sub.missing'.
+	nsUserSF := p.GetSourceFile(tspath.ResolvePath(rootDir, "ns-user.ts"))
+	var diagnostics []rule.RuleDiagnostic
+	nsCtx := lintprogram.BindContext(rule.RuleContext{SourceFile: nsUserSF}, p).WithReporter(
+		namespace.NamespaceRule.Name, rule.SeverityError,
+		func(d rule.RuleDiagnostic) { diagnostics = append(diagnostics, d) },
+	)
+	nsListeners := namespace.NamespaceRule.Run(nsCtx, nil)
+	var walk func(*ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil {
+			return
+		}
+		if fn := nsListeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(nsUserSF.AsNode())
+	if len(diagnostics) != 1 || diagnostics[0].Message.Id != "notFound" || diagnostics[0].Message.Description != "'missing' not found in imported namespace 'sub'." {
+		t.Fatalf("ns-user.ts diagnostics = %#v, want single notFound for sub.missing", diagnostics)
 	}
 }

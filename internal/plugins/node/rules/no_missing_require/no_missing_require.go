@@ -36,7 +36,7 @@ var NoMissingRequireRule = rule.Rule{
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
-				var resolution *moduleresolver.Options
+				var resolution *moduleresolver.PreparedOptions
 				resolveErrors := map[string]string{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					resolveError, checked := resolveErrors[target.Name]
@@ -49,10 +49,9 @@ var NoMissingRequireRule = rule.Rule{
 							}
 						}
 						if resolution == nil {
-							value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
-							resolution = &value
+							resolution = nodeutil.PreparedRequireResolutionOptions(ruleCtx, opts)
 						}
-						resolveError = nodeutil.RequireResolveError(p, target.Name, fileName, *resolution)
+						resolveError = nodeutil.PreparedRequireResolveError(p, target.Name, fileName, resolution)
 						resolveErrors[target.Name] = resolveError
 					}
 					if resolveError != "" {

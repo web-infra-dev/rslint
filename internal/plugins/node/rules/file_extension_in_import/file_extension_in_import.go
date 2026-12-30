@@ -106,7 +106,7 @@ var FileExtensionInImportRule = rule.Rule{
 		if len(options) > 1 {
 			overrides, _ = options[1].(map[string]any)
 		}
-		var resolutions [2]*moduleresolver.Options
+		var resolutions [2]*moduleresolver.PreparedOptions
 		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{}, func(source *ast.Node, name string, typeOnly bool) {
 			if !tspath.PathIsRelative(name) && !strings.HasPrefix(name, "/") && !strings.HasPrefix(name, `\`) {
 				return
@@ -121,11 +121,10 @@ var FileExtensionInImportRule = rule.Rule{
 				index = 1
 			}
 			if resolutions[index] == nil {
-				resolution := nodeutil.ImportResolutionOptions(ctx, typeOnly, nil)
-				resolutions[index] = &resolution
+				resolutions[index] = nodeutil.PreparedImportResolutionOptions(ctx, typeOnly, nil)
 			}
 			resolution := resolutions[index]
-			filePath := nodeutil.ImportFilePath(p, name, ctx.SourceFile.FileName().AsString(), typeOnly, *resolution)
+			filePath := nodeutil.PreparedImportFilePath(p, name, ctx.SourceFile.FileName().AsString(), typeOnly, resolution)
 			if filePath == "" {
 				return
 			}
@@ -138,13 +137,13 @@ var FileExtensionInImportRule = rule.Rule{
 			if actualExt != "" && (!canProbe || !rootedOK || !fs.FileExists(tspath.RootedFilePath(rootedPath))) {
 				// A fallback such as utils.client may actually name utils.client.ts.
 				basename := filepath.Base(name)
-				if found := preferredExtension(existingExtensions(p, filePath, basename), resolution.Extensions); found != "" {
+				if found := preferredExtension(existingExtensions(p, filePath, basename), resolution.Extensions()); found != "" {
 					actualExt = found
 				}
 			}
 			isDirectory := false
 			if canProbe && rootedOK && fs.DirectoryExists(tspath.RootedDirectoryPath(rootedPath)) {
-				if found := preferredExtension(existingExtensions(p, filepath.Join(filePath, "index"), "index"), resolution.Extensions); found != "" {
+				if found := preferredExtension(existingExtensions(p, filepath.Join(filePath, "index"), "index"), resolution.Extensions()); found != "" {
 					isDirectory = true
 					actualExt = found
 				}

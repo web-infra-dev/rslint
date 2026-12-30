@@ -33,7 +33,7 @@ var NoMissingImportRule = rule.Rule{
 		}
 		ignoreTypeImport, _ := opts["ignoreTypeImport"].(bool)
 		allowed := nodeutil.StringListSetting("allowModules", opts, ctx.Settings)
-		var resolutionOptions [2]*moduleresolver.Options
+		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		var resolveErrors [2]map[string]string
 		return nodeutil.VisitImports(ctx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
 			index := 0
@@ -47,11 +47,10 @@ var NoMissingImportRule = rule.Rule{
 					return
 				}
 				if resolutionOptions[index] == nil {
-					resolution := nodeutil.ImportResolutionOptions(ctx, typeOnly, opts)
-					resolutionOptions[index] = &resolution
+					resolutionOptions[index] = nodeutil.PreparedImportResolutionOptions(ctx, typeOnly, opts)
 					resolveErrors[index] = map[string]string{}
 				}
-				resolveError = nodeutil.ImportResolveError(p, resource, fileName, typeOnly, *resolutionOptions[index])
+				resolveError = nodeutil.PreparedImportResolveError(p, resource, fileName, typeOnly, resolutionOptions[index])
 				resolveErrors[index][specifier] = resolveError
 			}
 			if resolveError != "" {

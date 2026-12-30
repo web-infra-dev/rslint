@@ -34,7 +34,7 @@ var NoUnpublishedRequireRule = rule.Rule{
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				var resolution *moduleresolver.Options
+				var resolution *moduleresolver.PreparedOptions
 				messages := map[string]*rule.RuleMessage{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					if modules.IsNodeBuiltin(target.Name) {
@@ -48,10 +48,9 @@ var NoUnpublishedRequireRule = rule.Rule{
 							ignored = publication.IsUnpublishedDependency(name)
 						} else {
 							if resolution == nil {
-								value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
-								resolution = &value
+								resolution = nodeutil.PreparedRequireResolutionOptions(ruleCtx, opts)
 							}
-							filePath := nodeutil.RequireFilePath(program.FromContext(&ruleCtx), resource, ruleCtx.SourceFile.FileName().AsString(), *resolution)
+							filePath := nodeutil.PreparedRequireFilePath(program.FromContext(&ruleCtx), resource, ruleCtx.SourceFile.FileName().AsString(), resolution)
 							ignored = publication.IsUnpublishedFile(filePath)
 						}
 						if ignored {

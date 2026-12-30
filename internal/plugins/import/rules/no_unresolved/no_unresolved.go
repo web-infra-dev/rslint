@@ -6,12 +6,11 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
-	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
 	esregexp "github.com/web-infra-dev/rslint/internal/utils/ecmascript/regexp"
+	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 )
 
@@ -125,10 +124,7 @@ func unresolvedSource(ref modules.Source) *ast.Node {
 	return import_utils.LiteralModuleSource(ref)
 }
 
-type exactCaseKey struct {
-	path, cwd string
-	strict    bool
-}
+type exactCaseVerifierKey struct{}
 
 // Check the resolved spelling through the Program's filesystem, including
 // overlays. Only strict mode checks the working directory and its ancestors.
@@ -136,30 +132,11 @@ func pathHasExactCase(ctx rule.RuleContext, path string, strict bool) bool {
 	if path == "" {
 		return true
 	}
+	p := program.FromContext(&ctx)
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
-		cwd = program.FromContext(&ctx).CurrentDirectory()
+		cwd = p.CurrentDirectory()
 	}
-	return program.CachedByProgram(ctx, exactCaseKey{path, cwd, strict}, func() bool {
-		for path != "" {
-			if !strict && ecmascript.EqualsWhenLowercased(path, cwd) {
-				return true
-			}
-			directory := tspath.GetDirectoryPath(path)
-			if directory == path || directory == "" {
-				return true
-			}
-			rootedDir, ok := tspath.TryRootedPathFromAbsolute(directory)
-			if !ok {
-				return false
-			}
-			entries := program.FromContext(&ctx).FS().GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
-			name := tspath.GetBaseFileName(path)
-			if !slices.Contains(entries.Files, name) && !slices.Contains(entries.Directories, name) {
-				return false
-			}
-			path = directory
-		}
-		return true
-	})
+	verifier := program.CachedByFS(p, exactCaseVerifierKey{}, hostfs.NewExactCaseVerifier)
+	return verifier.HasExactCase(p.FS(), path, cwd, strict)
 }

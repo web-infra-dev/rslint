@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/core"
@@ -496,4 +497,135 @@ func TestNoUnresolvedTypeScriptRootAliasSelfMain(t *testing.T) {
 			},
 		},
 	)
+}
+
+type countingCaseInsensitiveFS struct {
+	caseInsensitiveFS
+	mu    sync.Mutex
+	calls map[string]int
+}
+
+func (f *countingCaseInsensitiveFS) GetAccessibleEntries(path tspath.RootedDirectoryPath) vfs.Entries {
+	key := strings.ToLower(path.AsString())
+	f.mu.Lock()
+	if f.calls == nil {
+		f.calls = make(map[string]int)
+	}
+	f.calls[key]++
+	f.mu.Unlock()
+	return f.caseInsensitiveFS.GetAccessibleEntries(path)
+}
+
+func (f *countingCaseInsensitiveFS) entriesCalls(dir string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[strings.ToLower(dir)]
+}
+
+func TestNoUnresolvedExactCaseUniverseSharing(t *testing.T) {
+	t.Parallel()
+
+	const rootDir = "/exact-case-universe"
+	files := map[string]string{
+		tspath.ResolvePath(rootDir, "src/a/b/dep1.js"):   "export const a = 1;",
+		tspath.ResolvePath(rootDir, "src/a/b/dep2.js"):   "export const b = 2;",
+		tspath.ResolvePath(rootDir, "src/a/b/batch1.js"): "import './dep1.js'; import './dep2.js';",
+		tspath.ResolvePath(rootDir, "src/a/b/batch2.js"): "import './dep1.js'; import './DEP2.js';",
+	}
+	paths := map[string]string{}
+	for file := range files {
+		for file != "" && file != "/" {
+			paths[strings.ToLower(file)] = file
+			file = tspath.GetDirectoryPath(file)
+		}
+	}
+	overlay := hostfs.NewOverlayVFS(osvfs.FS(), files)
+	countingFS := &countingCaseInsensitiveFS{
+		caseInsensitiveFS: caseInsensitiveFS{FS: overlay, paths: paths},
+	}
+
+	batch1File := tspath.ResolvePath(rootDir, "src/a/b/batch1.js")
+	batch2File := tspath.ResolvePath(rootDir, "src/a/b/batch2.js")
+	compilerOpts := program.SourceOnlyCompilerOptions()
+	universe, err := program.NewRootUniverse(program.RootUniverseOptions{
+		RootFileNames:   []string{batch1File, batch2File},
+		Host:            hostfs.CreateCompilerHost(rootDir, countingFS),
+		CompilerOptions: compilerOpts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	batch1, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{batch1File},
+		CompilerOptions: compilerOpts,
+		Universe:        universe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedFS := program.NewSharedFSCache()
+	batch1 = batch1.WithSharedFSCache(sharedFS)
+	var diags1 []rule.RuleDiagnostic
+	ctx1 := program.BindContext(rule.RuleContext{SourceFile: batch1.GetSourceFile(batch1File)}, batch1).
+		WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(rootDir)).
+		WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diags1 = append(diags1, d) })
+	no_unresolved.NoUnresolvedRule.Run(ctx1, nil)
+	if len(diags1) != 0 {
+		t.Fatalf("batch 1 unexpected diagnostics: %#v", diags1)
+	}
+
+	batch2, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{batch2File},
+		CompilerOptions: compilerOpts,
+		Universe:        universe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tracker program.ExternalReadTracker
+	trackedBatch2 := batch2.WithSharedFSCache(sharedFS).WithExternalReadTracker(&tracker)
+	var diags2 []rule.RuleDiagnostic
+	ctx2 := program.BindContext(rule.RuleContext{SourceFile: trackedBatch2.GetSourceFile(batch2File)}, trackedBatch2).
+		WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(rootDir)).
+		WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diags2 = append(diags2, d) })
+	no_unresolved.NoUnresolvedRule.Run(ctx2, nil)
+	if len(diags2) != 1 || diags2[0].Message.Description != "Casing of ./DEP2.js does not match the underlying filesystem." {
+		t.Fatalf("batch 2 diagnostics = %#v, want single casing error for ./DEP2.js", diags2)
+	}
+	if !tracker.ObservedExternalFS() {
+		t.Fatal("batch 2 cached exact-case verification did not propagate ObservedExternalFS")
+	}
+
+	// A separate Program (outside the first RootUniverse) sharing the same
+	// SharedFSCache must also reuse cached ExactCaseVerifier entries without
+	// re-listing directories, while propagating ObservedExternalFS.
+	sibling, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{batch2File},
+		Host:            hostfs.CreateCompilerHost(rootDir+"/src", countingFS),
+		CompilerOptions: compilerOpts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var siblingTracker program.ExternalReadTracker
+	trackedSibling := sibling.WithSharedFSCache(sharedFS).WithExternalReadTracker(&siblingTracker)
+	var diags3 []rule.RuleDiagnostic
+	ctx3 := program.BindContext(rule.RuleContext{SourceFile: trackedSibling.GetSourceFile(batch2File)}, trackedSibling).
+		WithFileCache(rule.NewFileCacheWithProcessCurrentDirectory(rootDir)).
+		WithReporter(no_unresolved.NoUnresolvedRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diags3 = append(diags3, d) })
+	no_unresolved.NoUnresolvedRule.Run(ctx3, nil)
+	if len(diags3) != 1 || diags3[0].Message.Description != "Casing of ./DEP2.js does not match the underlying filesystem." {
+		t.Fatalf("sibling diagnostics = %#v, want single casing error for ./DEP2.js", diags3)
+	}
+	if !siblingTracker.ObservedExternalFS() {
+		t.Fatal("sibling SharedFSCache exact-case verification did not propagate ObservedExternalFS")
+	}
+
+	// Each directory up to rootDir must be listed AT MOST ONCE across both batches and sibling Program.
+	for _, dir := range []string{rootDir, rootDir + "/src", rootDir + "/src/a", rootDir + "/src/a/b"} {
+		if got := countingFS.entriesCalls(dir); got != 1 {
+			t.Fatalf("GetAccessibleEntries(%q) across batches and sibling = %d, want 1", dir, got)
+		}
+	}
 }

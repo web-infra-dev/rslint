@@ -41,7 +41,7 @@ var NoExtraneousRequireRule = rule.Rule{
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 				allowed := nodeutil.StringListSetting("allowModules", opts, ruleCtx.Settings)
-				var resolution *moduleresolver.Options
+				var resolution *moduleresolver.PreparedOptions
 				targets := map[string]string{}
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					specifier := target.Name
@@ -54,10 +54,9 @@ var NoExtraneousRequireRule = rule.Rule{
 						}
 						if name != "" {
 							if resolution == nil {
-								value := nodeutil.RequireResolutionOptions(ruleCtx, opts)
-								resolution = &value
+								resolution = nodeutil.PreparedRequireResolutionOptions(ruleCtx, opts)
 							}
-							if moduleresolver.ResolveModule(p, resource, fileName, *resolution) == "" {
+							if resolution.Resolve(p, resource, fileName).Path == "" {
 								name = ""
 							}
 						}

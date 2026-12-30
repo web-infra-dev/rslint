@@ -13,38 +13,106 @@ type exportPossibilities struct {
 	star  bool
 }
 
+// ExportQuery holds the pre-resolved target of one authored module request so
+// repeated conservative export checks (and an optional follow-up ExportMap
+// fetch) do not re-resolve the module specifier.
+type ExportQuery struct {
+	sourceProgram *program.Program
+	index         *ModuleIndex
+	link          exportLink
+	cached        *ExportMap
+	possible      exportPossibilities
+	hasPossible   bool
+}
+
+// ResolveExportQuery resolves source from ctx.SourceFile once for repeated
+// MayHaveExport / MayHaveNamespaceExport queries on the same import.
+func ResolveExportQuery(ctx rule.RuleContext, source modules.Source) ExportQuery {
+	sourceProgram := program.FromContext(&ctx)
+	index := IndexFor(ctx)
+	link := resolveExportLink(sourceProgram, ctx.SourceFile, index.settings, source)
+	var cached *ExportMap
+	if link.Resolved && link.View != moduleViewDefaultOnly && link.TargetInUniverse {
+		cached = index.cachedExportMap(link.TargetPathKey)
+	}
+	return ExportQuery{
+		sourceProgram: sourceProgram,
+		index:         index,
+		link:          link,
+		cached:        cached,
+	}
+}
+
+// MayHaveExport only rules out a definitely absent name on this pre-resolved request.
+func (q *ExportQuery) MayHaveExport(name string) bool {
+	return q.mayHave(name, false)
+}
+
+// MayHaveNamespaceExport is the same conservative query for namespace metadata.
+func (q *ExportQuery) MayHaveNamespaceExport(name string) bool {
+	return q.mayHave(name, true)
+}
+
+// ExportMap returns the full ExportMap for this pre-resolved request without
+// repeating module resolution.
+func (q *ExportQuery) ExportMap() (*ExportMap, bool) {
+	if !q.link.Resolved {
+		return nil, false
+	}
+	if q.link.View == moduleViewDefaultOnly {
+		return defaultOnlyExportMap(), true
+	}
+	exports := q.cached
+	if exports == nil {
+		exports = newExportBuilder(q.index, q.sourceProgram).exportMapOf(q.link.TargetPathKey)
+	}
+	if q.link.NodeDefault && !exports.implicitDefault {
+		view := *exports
+		view.implicitDefault = true
+		return &view, true
+	}
+	return exports, true
+}
+
 // MayHaveExport only rules out a definitely absent name. Possible exports and
 // unknown edges still require GetExportMap for ordering, metadata and validity.
 func MayHaveExport(ctx rule.RuleContext, source modules.Source, name string) bool {
-	return mayHaveExport(ctx, source, name, false)
+	query := ResolveExportQuery(ctx, source)
+	return query.mayHave(name, false)
 }
 
 // MayHaveNamespaceExport is the same conservative query for namespace metadata.
 func MayHaveNamespaceExport(ctx rule.RuleContext, source modules.Source, name string) bool {
-	return mayHaveExport(ctx, source, name, true)
+	query := ResolveExportQuery(ctx, source)
+	return query.mayHave(name, true)
 }
 
-func mayHaveExport(ctx rule.RuleContext, source modules.Source, name string, namespaceOnly bool) bool {
-	sourceProgram := program.FromContext(&ctx)
-	index := IndexFor(ctx)
-	link := resolveExportLink(sourceProgram, ctx.SourceFile, index.settings, source)
-	if !link.Resolved {
+func (q *ExportQuery) mayHave(name string, namespaceOnly bool) bool {
+	if !q.link.Resolved {
 		return true
 	}
-	if link.View == moduleViewDefaultOnly {
+	if q.link.View == moduleViewDefaultOnly {
 		return !namespaceOnly && name == defaultExportName
 	}
-	if !link.TargetInUniverse {
+	if !q.link.TargetInUniverse {
 		return true
 	}
-	if index.cachedExportMap(link.TargetPathKey) != nil {
-		return true
+	if q.cached != nil {
+		meta := q.cached.Get(name)
+		if namespaceOnly {
+			return meta != nil && meta.Namespace != nil
+		}
+		return meta != nil || (q.cached.hasUnknown && name != defaultExportName) ||
+			(name == defaultExportName && (q.cached.implicitDefault || q.link.NodeDefault))
 	}
-	possible := index.possibilities.Get(link.TargetPathKey, func() exportPossibilities {
-		return localExportPossibilities(index.localExportsOf(sourceProgram, link.TargetPathKey))
-	})
-	namespace, exists := possible.names[name]
-	return possible.star && name != defaultExportName || exists && (!namespaceOnly || namespace)
+	if !q.hasPossible {
+		q.possible = q.index.possibilities.Get(q.link.TargetPathKey, func() exportPossibilities {
+			return localExportPossibilities(q.index.localExportsOf(q.sourceProgram, q.link.TargetPathKey))
+		})
+		q.hasPossible = true
+	}
+	namespace, exists := q.possible.names[name]
+	return q.possible.star && name != defaultExportName || exists && (!namespaceOnly || namespace)
 }
 
 func localExportPossibilities(local *localExports) exportPossibilities {

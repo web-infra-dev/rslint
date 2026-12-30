@@ -48,7 +48,7 @@ func packageJSONCacheFor(p *program.Program) *packageJSONCache {
 	if !p.IsValid() {
 		return nil
 	}
-	return program.CachedByUniverse(p, packageJSONCacheKey{}, func() *packageJSONCache {
+	return program.CachedByFS(p, packageJSONCacheKey{}, func() *packageJSONCache {
 		return &packageJSONCache{}
 	})
 }

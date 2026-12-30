@@ -29,17 +29,16 @@ var NoRestrictedRequireRule = rule.Rule{
 		ruleCtx := ctx
 		return rule.RuleListeners{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
-				var resolution *moduleresolver.Options
+				var resolution *moduleresolver.PreparedOptions
 				for _, target := range nodeutil.CollectRequireTargets(ruleCtx) {
 					message := restrictions.Match(target.Name, func() string {
 						if program.FromContext(&ruleCtx) == nil {
 							return ""
 						}
 						if resolution == nil {
-							options := nodeutil.RequireResolutionOptions(ruleCtx, nil)
-							resolution = &options
+							resolution = nodeutil.PreparedRequireResolutionOptions(ruleCtx, nil)
 						}
-						return nodeutil.RequireFilePath(program.FromContext(&ruleCtx), target.Name, ruleCtx.SourceFile.FileName().AsString(), *resolution)
+						return nodeutil.PreparedRequireFilePath(program.FromContext(&ruleCtx), target.Name, ruleCtx.SourceFile.FileName().AsString(), resolution)
 					})
 					if message != nil {
 						ruleCtx.ReportNode(target.Node, *message)

@@ -1128,3 +1128,67 @@ func TestModuleIndexConcurrentExportMapLockFreeReads(t *testing.T) {
 		t.Fatal("warm GetExportMap did not match any published concurrent ExportMap")
 	}
 }
+
+func TestExportQueryUsesCachedExportMapAndSingleResolution(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"cached-query-leaf.ts": `
+export const plainValue = { a: 1 };
+export const secondValue = { b: 2 };
+`,
+		"cached-query-ns.ts": `export const member = 42;`,
+		"cached-query-barrel.ts": `
+export * from './cached-query-leaf';
+import * as ns from './cached-query-ns';
+export { ns };
+`,
+		"cached-query-entry.ts": `import { plainValue, secondValue, ns } from './cached-query-barrel';`,
+	}
+	ctx := contextsForFiles(t, files, "cached-query-entry.ts")[0]
+	source := modules.SourceFromSpecifier(firstImportSpecifier(t, ctx.SourceFile))
+
+	// Populate the cached ExportMap for cached-query-barrel.ts first.
+	exports, ok := import_utils.GetExportMap(ctx, source)
+	if !ok || exports.Get("ns") == nil || exports.Get("ns").Namespace == nil {
+		t.Fatalf("expected cached barrel ExportMap with namespace 'ns', ok=%v", ok)
+	}
+
+	// With the ExportMap cached, MayHaveNamespaceExport must return exact false
+	// for non-namespace barrel exports instead of unconditionally returning true.
+	if import_utils.MayHaveNamespaceExport(ctx, source, "plainValue") {
+		t.Fatal("MayHaveNamespaceExport(plainValue) = true on cached ExportMap, want false")
+	}
+	if import_utils.MayHaveNamespaceExport(ctx, source, "secondValue") {
+		t.Fatal("MayHaveNamespaceExport(secondValue) = true on cached ExportMap, want false")
+	}
+	if import_utils.MayHaveNamespaceExport(ctx, source, "absent") {
+		t.Fatal("MayHaveNamespaceExport(absent) = true on cached ExportMap, want false")
+	}
+	if !import_utils.MayHaveNamespaceExport(ctx, source, "ns") {
+		t.Fatal("MayHaveNamespaceExport(ns) = false on cached ExportMap, want true")
+	}
+	if !import_utils.MayHaveExport(ctx, source, "plainValue") || import_utils.MayHaveExport(ctx, source, "absent") {
+		t.Fatal("MayHaveExport returned inaccurate presence on cached ExportMap")
+	}
+
+	// ResolveExportQuery must resolve the import edge only once across repeated
+	// MayHaveNamespaceExport / MayHaveExport checks and a follow-up ExportMap call.
+	var resolutions atomic.Int64
+	import_utils.ObserveModuleResolutionsForTest(t, lintprogram.FromContext(&ctx), func(originPath tspath.PathKey, _ string) {
+		if originPath == ctx.SourceFile.PathKey() {
+			resolutions.Add(1)
+		}
+	})
+	query := import_utils.ResolveExportQuery(ctx, source)
+	if query.MayHaveNamespaceExport("plainValue") || query.MayHaveNamespaceExport("secondValue") || !query.MayHaveNamespaceExport("ns") {
+		t.Fatal("ResolveExportQuery returned unexpected namespace results")
+	}
+	gotExports, ok := query.ExportMap()
+	if !ok || gotExports != exports {
+		t.Fatal("ResolveExportQuery.ExportMap did not reuse cached ExportMap")
+	}
+	if got := resolutions.Load(); got != 1 {
+		t.Fatalf("ResolveExportQuery performed %d module resolutions, want 1", got)
+	}
+}
