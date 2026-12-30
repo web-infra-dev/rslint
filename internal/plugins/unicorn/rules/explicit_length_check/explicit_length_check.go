@@ -44,23 +44,86 @@ var ExplicitLengthCheckRule = rule.Rule{
 		}
 		return rule.RuleListeners{
 			ast.KindPropertyAccessExpression: func(length *ast.Node) {
-				if !isLengthOrSize(length) || utils.ESTreeRuntimeExpression(length.Expression()).Kind == ast.KindThisKeyword {
+				pae := length.AsPropertyAccessExpression()
+				name := pae.Name()
+				if name == nil || name.Kind != ast.KindIdentifier {
+					return
+				}
+				property := name.AsIdentifier().Text
+				if property != "length" && property != "size" {
+					return
+				}
+				if ast.IsOptionalChain(length) {
+					return
+				}
+				receiver := pae.Expression
+				if receiver.Kind == ast.KindThisKeyword {
+					return
+				}
+				if receiver.Kind == ast.KindParenthesizedExpression || receiver.Kind == ast.KindAsExpression || receiver.Kind == ast.KindSatisfiesExpression {
+					if utils.ESTreeRuntimeExpression(receiver).Kind == ast.KindThisKeyword {
+						return
+					}
+				}
+				parent := utils.ESTreeParent(length)
+				if parent == nil {
 					return
 				}
 				var node *ast.Node
 				zero, autoFix := false, true
-				if comparison, isZero := lengthComparison(length, false); comparison != nil {
-					ancestor, negative := unicornutil.BooleanAncestor(ctx, comparison)
-					node, zero = ancestor, isZero != negative
-				} else {
-					ancestor, negative := unicornutil.BooleanAncestor(ctx, length)
-					if unicornutil.IsBooleanExpression(ctx, ancestor) || unicornutil.IsControlFlowTest(ancestor) {
-						node, zero = ancestor, negative
-					} else if isAnd(utils.ESTreeParent(length)) {
-						node, zero, autoFix = length, negative, false
+				switch parent.Kind {
+				case ast.KindBinaryExpression:
+					bin := parent.AsBinaryExpression()
+					op := bin.OperatorToken.Kind
+					switch op {
+					case ast.KindEqualsEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindLessThanEqualsToken,
+						ast.KindExclamationEqualsEqualsToken, ast.KindExclamationEqualsToken,
+						ast.KindGreaterThanToken, ast.KindLessThanToken, ast.KindGreaterThanEqualsToken:
+						comparison, isZero := classifyLengthComparison(parent, bin)
+						if comparison == nil {
+							return
+						}
+						ancestor, negative := unicornutil.BooleanAncestor(ctx, comparison)
+						node, zero = ancestor, isZero != negative
+					case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken:
+						if unicornutil.IsBooleanExpression(ctx, parent) || unicornutil.IsControlFlowTest(parent) {
+							node = length
+						} else if op == ast.KindAmpersandAmpersandToken {
+							node, autoFix = length, false
+						} else {
+							return
+						}
+					default:
+						return
 					}
-				}
-				if node == nil {
+				case ast.KindPrefixUnaryExpression:
+					if parent.AsPrefixUnaryExpression().Operator != ast.KindExclamationToken {
+						return
+					}
+					ancestor, negative := unicornutil.BooleanAncestor(ctx, parent)
+					node, zero = ancestor, !negative
+				case ast.KindCallExpression:
+					if !unicornutil.IsGlobalBooleanCall(ctx, parent) || utils.ESTreeRuntimeExpression(parent.Arguments()[0]) != length {
+						return
+					}
+					ancestor, negative := unicornutil.BooleanAncestor(ctx, parent)
+					node, zero = ancestor, negative
+				case ast.KindIfStatement, ast.KindWhileStatement, ast.KindDoStatement:
+					if utils.ESTreeRuntimeExpression(parent.Expression()) != length {
+						return
+					}
+					node = length
+				case ast.KindConditionalExpression:
+					if utils.ESTreeRuntimeExpression(parent.AsConditionalExpression().Condition) != length {
+						return
+					}
+					node = length
+				case ast.KindForStatement:
+					if utils.ESTreeRuntimeExpression(parent.AsForStatement().Condition) != length {
+						return
+					}
+					node = length
+				default:
 					return
 				}
 				operator, code, id, description := nonZeroOperator, "> 0", "non-zero", "is not zero."
@@ -83,15 +146,14 @@ var ExplicitLengthCheckRule = rule.Rule{
 				if shouldSkipLengthCheck(ctx, evaluator, evalInitial, unsafeObjects, length) {
 					return
 				}
-				property := length.Name().Text()
 				message := rule.RuleMessage{
 					Id: id, Description: "Use `." + property + " " + code + "` when checking " + property + " " + description,
 					Data: map[string]string{"property": property, "code": code},
 				}
-				parent := utils.ESTreeParent(node)
+				reportParent := utils.ESTreeParent(node)
 				// Replacing the left operand of `!length > 0` would change the
 				// meaning through precedence. Upstream offers no edit here.
-				if unicornutil.IsLogicalNot(node) && isBinaryComparisonParent(parent, node) {
+				if unicornutil.IsLogicalNot(node) && isBinaryComparisonParent(reportParent, node) {
 					ctx.ReportNode(node, message)
 					return
 				}
@@ -574,22 +636,87 @@ func isCardinality(value any) bool {
 }
 
 func isLengthOrSize(node *ast.Node) bool {
-	return node != nil && node.Kind == ast.KindPropertyAccessExpression && !ast.IsOptionalChain(node) &&
-		ast.IsIdentifier(node.Name()) && (node.Name().Text() == "length" || node.Name().Text() == "size")
+	if node == nil || node.Kind != ast.KindPropertyAccessExpression {
+		return false
+	}
+	name := node.AsPropertyAccessExpression().Name()
+	if name == nil || name.Kind != ast.KindIdentifier {
+		return false
+	}
+	text := name.AsIdentifier().Text
+	return (text == "length" || text == "size") && !ast.IsOptionalChain(node)
 }
 
 func isAnd(node *ast.Node) bool {
 	return node != nil && node.Kind == ast.KindBinaryExpression && node.AsBinaryExpression().OperatorToken.Kind == ast.KindAmpersandAmpersandToken
 }
 
-func isNumber(node *ast.Node, value jsnum.Number) bool {
+func smallNumericLiteral(node *ast.Node) (int, bool) {
 	node = utils.ESTreeRuntimeExpression(node)
-	return node != nil && node.Kind == ast.KindNumericLiteral && jsnum.FromString(node.Text()) == value
+	if node == nil || node.Kind != ast.KindNumericLiteral {
+		return 0, false
+	}
+	text := node.Text()
+	switch text {
+	case "0":
+		return 0, true
+	case "1":
+		return 1, true
+	}
+	switch jsnum.FromString(text) {
+	case 0:
+		return 0, true
+	case 1:
+		return 1, true
+	}
+	return 0, false
 }
 
-func compareRight(node *ast.Node, operator ast.Kind, value jsnum.Number) bool {
-	return node != nil && node.Kind == ast.KindBinaryExpression &&
-		node.AsBinaryExpression().OperatorToken.Kind == operator && isNumber(node.AsBinaryExpression().Right, value)
+func compareRight(node *ast.Node, operator ast.Kind, value int) bool {
+	if node == nil || node.Kind != ast.KindBinaryExpression || node.AsBinaryExpression().OperatorToken.Kind != operator {
+		return false
+	}
+	literal, ok := smallNumericLiteral(node.AsBinaryExpression().Right)
+	return ok && literal == value
+}
+
+func classifyLengthComparison(parent *ast.Node, comparison *ast.BinaryExpression) (*ast.Node, bool) {
+	op := comparison.OperatorToken.Kind
+	// Normalize Yoda comparisons so only the right-hand literal is classified.
+	value, ok := smallNumericLiteral(comparison.Left)
+	if ok {
+		switch op {
+		case ast.KindGreaterThanToken:
+			op = ast.KindLessThanToken
+		case ast.KindGreaterThanEqualsToken:
+			op = ast.KindLessThanEqualsToken
+		case ast.KindLessThanToken:
+			op = ast.KindGreaterThanToken
+		case ast.KindLessThanEqualsToken:
+			op = ast.KindGreaterThanEqualsToken
+		}
+	} else {
+		value, ok = smallNumericLiteral(comparison.Right)
+		if !ok {
+			return nil, false
+		}
+	}
+	if value == 0 {
+		switch op {
+		case ast.KindEqualsEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindLessThanEqualsToken:
+			return parent, true
+		case ast.KindExclamationEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindGreaterThanToken:
+			return parent, false
+		}
+	} else {
+		switch op {
+		case ast.KindLessThanToken:
+			return parent, true
+		case ast.KindGreaterThanEqualsToken:
+			return parent, false
+		}
+	}
+	return nil, false
 }
 
 func lengthComparison(length *ast.Node, allowTypeScript bool) (*ast.Node, bool) {
@@ -605,40 +732,7 @@ func lengthComparison(length *ast.Node, allowTypeScript bool) (*ast.Node, bool) 
 	if parent == nil || parent.Kind != ast.KindBinaryExpression {
 		return nil, false
 	}
-	comparison := parent.AsBinaryExpression()
-	op := comparison.OperatorToken.Kind
-	// Normalize Yoda comparisons so only the right-hand literal is classified.
-	value := comparison.Right
-	if isNumber(comparison.Left, 0) || isNumber(comparison.Left, 1) {
-		value = comparison.Left
-		switch op {
-		case ast.KindGreaterThanToken:
-			op = ast.KindLessThanToken
-		case ast.KindGreaterThanEqualsToken:
-			op = ast.KindLessThanEqualsToken
-		case ast.KindLessThanToken:
-			op = ast.KindGreaterThanToken
-		case ast.KindLessThanEqualsToken:
-			op = ast.KindGreaterThanEqualsToken
-		}
-	}
-	if isNumber(value, 0) {
-		switch op {
-		case ast.KindEqualsEqualsEqualsToken, ast.KindEqualsEqualsToken, ast.KindLessThanEqualsToken:
-			return parent, true
-		case ast.KindExclamationEqualsEqualsToken, ast.KindExclamationEqualsToken, ast.KindGreaterThanToken:
-			return parent, false
-		}
-	}
-	if isNumber(value, 1) {
-		switch op {
-		case ast.KindLessThanToken:
-			return parent, true
-		case ast.KindGreaterThanEqualsToken:
-			return parent, false
-		}
-	}
-	return nil, false
+	return classifyLengthComparison(parent, parent.AsBinaryExpression())
 }
 
 // Only && siblings can establish these guards. Flatten without allocating an

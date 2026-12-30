@@ -358,6 +358,36 @@ func TestProductionCodeUsesScopeAnalysisFacade(t *testing.T) {
 	}
 }
 
+func TestCachedCompleteReferencesNonMaterializing(t *testing.T) {
+	ctx := cacheContext()
+	if got := CachedCompleteReferences(ctx); got != nil {
+		t.Fatalf("CachedCompleteReferences before any build = %v, want nil", got)
+	}
+	// Declarations and filtered reference requests must not satisfy CachedCompleteReferences.
+	_ = Declarations(ctx)
+	if got := CachedCompleteReferences(ctx); got != nil {
+		t.Fatalf("CachedCompleteReferences after Declarations = %v, want nil", got)
+	}
+	_ = References(ctx, map[string]struct{}{"x": {}})
+	if got := CachedCompleteReferences(ctx); got != nil {
+		t.Fatalf("CachedCompleteReferences after filtered References = %v, want nil", got)
+	}
+	// Complete reference build makes it immediately visible.
+	complete := References(ctx, nil)
+	if got := CachedCompleteReferences(ctx); got != complete {
+		t.Fatalf("CachedCompleteReferences after complete References = %p, want %p", got, complete)
+	}
+	// Provider.Context() preserves file cache sharing without materializing.
+	freshCtx := cacheContext()
+	provider := For(freshCtx)
+	if CachedCompleteReferences(provider.Context()) != nil {
+		t.Fatal("Provider.Context() must not materialize completeReferences")
+	}
+	if (Provider{}).Context().SourceFile != nil {
+		t.Fatal("zero Provider.Context() must have nil SourceFile")
+	}
+}
+
 func TestBlockFunctionsNilSourceFileReturnsEmpty(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		ctx := rule.RuleContext{

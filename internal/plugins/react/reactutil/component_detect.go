@@ -377,6 +377,22 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 	if pragma == "" {
 		pragma = DefaultReactPragma
 	}
+	cache := componentCacheFor(scopes)
+	var bucket *statelessComponentBucket
+	if cache != nil {
+		bucket = cache.statelessBucket(pragma, tc, wrappers)
+		if result, ok := bucket.lookup(fn); ok {
+			return result
+		}
+	}
+	result := computeIsStatelessReactComponentWithWrappers(fn, pragma, tc, wrappers, scopes, cache)
+	if bucket != nil {
+		bucket.store(fn, result)
+	}
+	return result
+}
+
+func computeIsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider, cache *reactComponentCache) bool {
 	switch fn.Kind {
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 		// Object-literal shorthand method / accessor. Upstream's Property
@@ -396,14 +412,14 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 				return false
 			}
 			if ast.IsAccessExpression(key) && !ast.IsOptionalChain(key) {
-				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
+				return functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache)
 			}
-			return functionReturnsJSXInternal(fn, true, pragma, tc, scopes) && !functionReturnsOnlyNull(fn)
+			return functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache) && !functionReturnsOnlyNullCached(fn, cache)
 		}
 		if name == nil || name.Kind != ast.KindIdentifier {
 			return false
 		}
-		return isFirstLetterCapitalized(name.AsIdentifier().Text) && functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
+		return isFirstLetterCapitalized(name.AsIdentifier().Text) && functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache)
 	case ast.KindFunctionDeclaration:
 		// Anonymous declarations require a default export. Check names
 		// before scanning the body of a potential component.
@@ -415,7 +431,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		} else if name.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(name.AsIdentifier().Text) {
 			return false
 		}
-		return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
+		return functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache)
 	case ast.KindFunctionExpression, ast.KindArrowFunction:
 	default:
 		return false
@@ -448,7 +464,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 
 	// Branch 1 — ExportDefault (strict isReturningJSX).
 	if isExportDefaultAssignment(parent) {
-		return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
+		return functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache)
 	}
 
 	// Branch 2 — VariableDeclarator.
@@ -457,14 +473,14 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		if binding == nil || binding.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(binding.AsIdentifier().Text) {
 			return false
 		}
-		return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
+		return functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache)
 	}
 
 	// Branch 3 — early-reject in ReturnStatement / arrow-expression-body
 	// when not strictly returning JSX.
 	if parent.Kind == ast.KindReturnStatement ||
 		(parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn) {
-		if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) {
+		if !functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache) {
 			return false
 		}
 	}
@@ -478,7 +494,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 			if left.Kind != ast.KindIdentifier || !isFirstLetterCapitalized(left.AsIdentifier().Text) {
 				return false
 			}
-			return functionReturnsJSXInternal(fn, true, pragma, tc, scopes)
+			return functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache)
 		}
 	}
 
@@ -486,7 +502,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 	// AssignmentExpression / PropertyAssignment position.
 	if parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn {
 		grand := utils.ESTreeParent(parent)
-		if grand != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
+		if grand != nil && !isMEAssign && functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache) {
 			switch grand.Kind {
 			case ast.KindBinaryExpression:
 				bin := grand.AsBinaryExpression()
@@ -520,7 +536,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		if funcExpr != nil {
 			funcExpr = funcExpr.Parent
 		}
-		if funcExpr != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
+		if funcExpr != nil && !isMEAssign && functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache) {
 			if IsObjectLiteralShorthandFunction(funcExpr) {
 				return isFirstLetterCapitalized(estreePropertyKeyIdentifier(funcExpr.Name()))
 			}
@@ -551,7 +567,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		if nameNode != nil && nameNode.Kind == ast.KindComputedPropertyName {
 			keyExpr := ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
 			if keyExpr.Kind == ast.KindPropertyAccessExpression || keyExpr.Kind == ast.KindElementAccessExpression {
-				if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) && !functionReturnsOnlyNull(fn) {
+				if !functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache) && !functionReturnsOnlyNullCached(fn, cache) {
 					return false
 				}
 			}
@@ -573,7 +589,7 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 				if !isFirstLetterCapitalized(name.AsIdentifier().Text) {
 					return false
 				}
-				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
+				return functionReturnsJSXWithCache(fn, false, pragma, tc, scopes, cache)
 			}
 			return false
 		}
@@ -601,13 +617,13 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 		} else {
 			matched = isPragmaComponentWrapperCall(effectiveParent, fn, pragma)
 		}
-		if matched && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
+		if matched && functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache) {
 			return true
 		}
 	}
 
 	// Branch 12 — require allowed position AND isReturningJSXOrNull.
-	if !isInAllowedPositionForComponent(fn) || !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
+	if !isInAllowedPositionForComponent(fn) || !functionReturnsJSXWithCache(fn, true, pragma, tc, scopes, cache) {
 		return false
 	}
 
@@ -652,10 +668,23 @@ func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *chec
 	// `{ [k]: (() => null) }` resolves the arrow's parent directly to
 	// the Property node).
 	if effective := SkipExpressionWrappersUp(fn); effective != nil &&
-		effective.Kind == ast.KindPropertyAssignment && functionReturnsOnlyNull(fn) {
+		effective.Kind == ast.KindPropertyAssignment && functionReturnsOnlyNullCached(fn, cache) {
 		return false
 	}
 	return true
+}
+
+func functionReturnsOnlyNullCached(fn *ast.Node, cache *reactComponentCache) bool {
+	if cache != nil {
+		if result, ok := cache.lookupOnlyNull(fn); ok {
+			return result
+		}
+	}
+	result := functionReturnsOnlyNull(fn)
+	if cache != nil {
+		cache.storeOnlyNull(fn, result)
+	}
+	return result
 }
 
 // estreePropertyKeyIdentifier returns the Identifier text of an object

@@ -34,10 +34,6 @@ var NewForBuiltinsRule = rule.Rule{
 	Name:   "unicorn/new-for-builtins",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayUseBuiltin(ctx.SourceFile) {
-			return nil
-		}
-
 		matches, writes := collectBuiltinCalls(ctx)
 		if len(matches) == 0 {
 			return nil
@@ -242,6 +238,8 @@ var (
 		return names
 	}()
 
+	preloadBuiltinNameSet = referencetracker.NewNameSet(preloadBuiltinNames...)
+
 	// Descriptions are immutable and depend only on the builtin name. Keep the
 	// per-diagnostic Data map independent, but avoid repeating fmt work for every
 	// matching call in large/generated files.
@@ -255,23 +253,6 @@ var (
 		return fmt.Sprintf("`%s` is not a function or constructor.", name)
 	})
 )
-
-func sourceMayUseBuiltin(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
-		return true
-	}
-	// Only an identifier can be the root of a reference followed by this rule.
-	// Walk the AST directly with early exit instead of scanning 50+ builtin
-	// names against the raw source text or building SourceFile's identifier set.
-	var visit func(*ast.Node) bool
-	visit = func(node *ast.Node) bool {
-		if node.Kind == ast.KindIdentifier && builtinRootSet[node.Text()] {
-			return true
-		}
-		return node.ForEachChild(visit)
-	}
-	return visit(sourceFile.AsNode())
-}
 
 func collectBuiltinCalls(ctx rule.RuleContext) ([]builtinCallMatch, map[string]bool) {
 	var matches []builtinCallMatch
@@ -339,7 +320,10 @@ func (spec builtinSpec) trace(current *referencetracker.Trace, writes map[string
 }
 
 func walkBuiltinReferences(tracker *referencetracker.Tracker, visit func(builtinCallMatch)) {
-	tracker.PreloadGlobals(preloadBuiltinNames...)
+	tracker.PreloadGlobalSet(preloadBuiltinNameSet)
+	if !tracker.HasAnyIndexedCandidates() {
+		return
+	}
 
 	var activeGlobalObjects [len(referencetracker.GlobalObjectNames)]bool
 	hasGlobalObject := false

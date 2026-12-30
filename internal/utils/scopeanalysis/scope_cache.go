@@ -35,9 +35,22 @@ func For(ctx rule.RuleContext) Provider {
 	return Provider{ctx: ctx, state: stateFor(ctx)}
 }
 
+// Context returns a file-scoped RuleContext backed by this provider's file
+// cache without triggering scope construction.
+func (provider Provider) Context() rule.RuleContext {
+	return provider.ctx.FileScoped()
+}
+
 // Get shares read-only scope graphs without widening filtered reference requests.
 func Get(ctx rule.RuleContext, options scope.Options) *scope.Manager {
 	return For(ctx).Get(options)
+}
+
+// CachedCompleteReferences returns the cached complete-reference scope manager
+// for ctx if an earlier consumer already built one without JSDoc, or nil
+// without building a scope graph.
+func CachedCompleteReferences(ctx rule.RuleContext) *scope.Manager {
+	return stateFor(ctx).completeReferences
 }
 
 // Get returns the graph for the exact options.
@@ -47,6 +60,9 @@ func (provider Provider) Get(options scope.Options) *scope.Manager {
 		return manager
 	}
 	manager := scope.Build(provider.ctx.SourceFile, options) //nolint:forbidigo // scopeanalysis is the sole authorized caller of scope.Build.
+	if provider.state.managers == nil {
+		provider.state.managers = make(map[managerKey]*scope.Manager)
+	}
 	provider.state.managers[key] = manager
 	if !options.IncludeJSDoc {
 		if options.CollectReferences && options.ReferenceNames == nil {
@@ -92,7 +108,7 @@ func stateFor(ctx rule.RuleContext) *fileState {
 }
 
 func newFileState() *fileState {
-	return &fileState{managers: make(map[managerKey]*scope.Manager)}
+	return &fileState{}
 }
 
 func keyFor(options scope.Options) managerKey {

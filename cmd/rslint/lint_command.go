@@ -708,6 +708,22 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			allDiags = deduplicateTypeScriptDiagnostics(allDiags, fs, preferredCallerPaths)
 		}
 
+		if err := ctx.Err(); err != nil {
+			return abortRun(err.Error(), fmt.Sprintf("error: %v", err))
+		}
+
+		hiddenWarnings := 0
+		if quiet {
+			var err error
+			allDiags, hiddenWarnings, err = filterQuietDiagnostics(allDiags)
+			if err != nil {
+				return abortRun(
+					"assembling lint report: "+err.Error(),
+					fmt.Sprintf("error assembling lint report: %v", err),
+				)
+			}
+		}
+
 		// Paths have already been remapped into the caller-visible target space.
 		// Sort the completed set before rendering; same-start diagnostics retain
 		// emission order.
@@ -722,6 +738,7 @@ func handleLintCommand(args lintArgs, ctx context.Context, dispatch linter.Eslin
 			Diagnostics:        allDiags,
 			Summary:            summary,
 			MaxWarnings:        maxWarnings,
+			HiddenWarnings:     hiddenWarnings,
 			Failed:             suppression.failed(),
 			IncludeSource:      format == output.FormatDefault,
 			Quiet:              quiet,

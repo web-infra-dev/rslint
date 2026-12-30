@@ -1,6 +1,7 @@
 package referencetracker
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/cfg"
+	"github.com/web-infra-dev/rslint/internal/utils/scope"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
@@ -31,20 +33,41 @@ func (value *Trace) followsValue() bool {
 	return value != nil && (value.Call != nil || value.Construct != nil || len(value.Properties) != 0)
 }
 
-const (
-	maxSelectiveNameScans  = 2
-	maxSelectiveBatchNames = 16
-)
+const maxSelectiveNameScans = 2
+
+// NameSet is an immutable, goroutine-safe set of identifier names used to
+// preload a fixed global table in one filtered pass without allocating a
+// per-file copy or indexing unrelated local identifiers.
+type NameSet struct {
+	names map[string]struct{}
+}
+
+// NewNameSet compiles names into an immutable NameSet.
+func NewNameSet(names ...string) *NameSet {
+	if len(names) == 0 {
+		return &NameSet{}
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	return &NameSet{names: set}
+}
 
 // globalNameIndex selectively collects reference-position identifiers for only
 // the identifier names rules ask about, instead of indexing every identifier
-// in a file. After maxSelectiveNameScans distinct passes, or when a single
-// batch requests at least maxSelectiveBatchNames missing names, it finishes
-// indexing the remaining names in one sweep so preset runs avoid repeated
-// full-AST walks.
+// in a file. When scopeanalysis already cached a complete scope.Manager for the
+// file, it reads references and module declarations directly from that graph
+// without re-walking the AST. After maxSelectiveNameScans distinct AST passes,
+// it finishes indexing the remaining names in one sweep so preset runs avoid
+// repeated full-AST walks.
 type globalNameIndex struct {
+	ctx             rule.RuleContext
 	sourceFile      *ast.SourceFile
 	refsByName      map[string][]*ast.Node
+	scannedSets     []*NameSet
 	blockNamespaces map[string][]*ast.Node
 	allIndexed      bool
 	hasModuleDecl   bool
@@ -52,8 +75,24 @@ type globalNameIndex struct {
 	scans           int
 }
 
-func newGlobalNameIndex(sourceFile *ast.SourceFile) *globalNameIndex {
-	return &globalNameIndex{sourceFile: sourceFile}
+func newGlobalNameIndex(ctx rule.RuleContext) *globalNameIndex {
+	return &globalNameIndex{
+		ctx:        ctx.FileScoped(),
+		sourceFile: ctx.SourceFile,
+	}
+}
+
+func (idx *globalNameIndex) cachedScopeReferences() *scope.Manager {
+	if idx == nil || idx.sourceFile == nil {
+		return nil
+	}
+	// In JS/JSX files, scope.Manager deliberately excludes JSX closing tag
+	// identifiers (matching Espree). Fall back to the filtered AST walk there
+	// so reference candidates remain identical to !IsNonReferenceIdentifier.
+	if ast.IsSourceFileJS(idx.sourceFile) && idx.sourceFile.LanguageVariant == core.LanguageVariantJSX {
+		return nil
+	}
+	return scopeanalysis.CachedCompleteReferences(idx.ctx)
 }
 
 func (idx *globalNameIndex) recordModuleDecl(n *ast.Node) {
@@ -78,8 +117,24 @@ func (idx *globalNameIndex) recordModuleDecl(n *ast.Node) {
 	}
 }
 
+func (idx *globalNameIndex) recordModuleDeclsFromScope(manager *scope.Manager) {
+	if idx.scannedDecls || manager == nil {
+		return
+	}
+	for _, s := range manager.Scopes {
+		if s.Kind == scope.KindModule && s.Block != nil && s.Block.Kind == ast.KindModuleDeclaration {
+			idx.recordModuleDecl(s.Block)
+		}
+	}
+	idx.scannedDecls = true
+}
+
 func (idx *globalNameIndex) ensureModuleDecls() {
 	if idx == nil || idx.scannedDecls || idx.sourceFile == nil {
+		return
+	}
+	if manager := idx.cachedScopeReferences(); manager != nil {
+		idx.recordModuleDeclsFromScope(manager)
 		return
 	}
 	var walk ast.Visitor
@@ -94,6 +149,151 @@ func (idx *globalNameIndex) ensureModuleDecls() {
 	idx.scannedDecls = true
 }
 
+func (idx *globalNameIndex) isNameInScannedSets(name string) bool {
+	for _, s := range idx.scannedSets {
+		if _, ok := s.names[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *globalNameIndex) isNameIndexed(name string) bool {
+	if idx.allIndexed {
+		return true
+	}
+	if idx.refsByName != nil {
+		if _, ok := idx.refsByName[name]; ok {
+			return true
+		}
+	}
+	return idx.isNameInScannedSets(name)
+}
+
+func (idx *globalNameIndex) indexSingleFromScope(manager *scope.Manager, target string) {
+	var found []*ast.Node
+	outOfOrder := false
+	for _, ref := range manager.References {
+		id := ref.Identifier
+		if id == nil || id.Kind != ast.KindIdentifier || id.AsIdentifier().Text != target {
+			continue
+		}
+		if utils.IsNonReferenceIdentifier(id) {
+			continue
+		}
+		if len(found) > 0 && found[len(found)-1].Pos() > id.Pos() {
+			outOfOrder = true
+		}
+		found = append(found, id)
+	}
+	if outOfOrder {
+		slices.SortFunc(found, func(a, b *ast.Node) int {
+			return cmp.Compare(a.Pos(), b.Pos())
+		})
+	}
+	if idx.refsByName == nil {
+		idx.refsByName = make(map[string][]*ast.Node, 1)
+	}
+	idx.refsByName[target] = found
+	idx.recordModuleDeclsFromScope(manager)
+}
+
+func (idx *globalNameIndex) indexFilteredFromScope(manager *scope.Manager, want map[string]struct{}) {
+	var outOfOrder map[string]struct{}
+	for _, ref := range manager.References {
+		id := ref.Identifier
+		if id == nil || id.Kind != ast.KindIdentifier {
+			continue
+		}
+		text := id.AsIdentifier().Text
+		if _, ok := want[text]; !ok {
+			continue
+		}
+		if utils.IsNonReferenceIdentifier(id) {
+			continue
+		}
+		if idx.refsByName == nil {
+			idx.refsByName = make(map[string][]*ast.Node, 4)
+		}
+		prev := idx.refsByName[text]
+		if len(prev) > 0 && prev[len(prev)-1].Pos() > id.Pos() {
+			if outOfOrder == nil {
+				outOfOrder = make(map[string]struct{}, 1)
+			}
+			outOfOrder[text] = struct{}{}
+		}
+		idx.refsByName[text] = append(prev, id)
+	}
+	for name := range outOfOrder {
+		slices.SortFunc(idx.refsByName[name], func(a, b *ast.Node) int {
+			return cmp.Compare(a.Pos(), b.Pos())
+		})
+	}
+	idx.recordModuleDeclsFromScope(manager)
+}
+
+func (idx *globalNameIndex) indexFilteredFromAST(want map[string]struct{}) {
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		switch n.Kind {
+		case ast.KindIdentifier:
+			text := n.AsIdentifier().Text
+			if _, ok := want[text]; ok && !utils.IsNonReferenceIdentifier(n) {
+				if idx.refsByName == nil {
+					idx.refsByName = make(map[string][]*ast.Node, 4)
+				}
+				idx.refsByName[text] = append(idx.refsByName[text], n)
+			}
+		case ast.KindModuleDeclaration:
+			idx.recordModuleDecl(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(idx.sourceFile.AsNode())
+	idx.scannedDecls = true
+}
+
+func (idx *globalNameIndex) ensureNameSet(set *NameSet) {
+	if idx == nil || idx.sourceFile == nil || idx.allIndexed || set == nil || len(set.names) == 0 {
+		return
+	}
+	if slices.Contains(idx.scannedSets, set) {
+		return
+	}
+	want := set.names
+	if len(idx.refsByName) > 0 || len(idx.scannedSets) > 0 {
+		var missing map[string]struct{}
+		for name := range set.names {
+			if idx.isNameIndexed(name) {
+				continue
+			}
+			if missing == nil {
+				missing = make(map[string]struct{}, len(set.names))
+			}
+			missing[name] = struct{}{}
+		}
+		if len(missing) == 0 {
+			idx.scannedSets = append(idx.scannedSets, set)
+			return
+		}
+		want = missing
+	}
+	if idx.scans >= maxSelectiveNameScans {
+		idx.indexAllRemaining()
+		return
+	}
+	if manager := idx.cachedScopeReferences(); manager != nil {
+		idx.scans++
+		idx.indexFilteredFromScope(manager, want)
+		idx.scannedSets = append(idx.scannedSets, set)
+		return
+	}
+	idx.scans++
+	idx.indexFilteredFromAST(want)
+	idx.scannedSets = append(idx.scannedSets, set)
+}
+
 func (idx *globalNameIndex) ensureNames(names []string) {
 	if idx == nil || idx.sourceFile == nil || idx.allIndexed || len(names) == 0 {
 		return
@@ -101,17 +301,8 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 	var firstMissing string
 	var missingSet map[string]struct{}
 	for _, name := range names {
-		if name == "" {
+		if name == "" || idx.isNameIndexed(name) {
 			continue
-		}
-		if idx.refsByName != nil {
-			if _, ok := idx.refsByName[name]; ok {
-				continue
-			}
-		}
-		if idx.scans >= maxSelectiveNameScans {
-			idx.indexAllRemaining()
-			return
 		}
 		if firstMissing == "" {
 			firstMissing = name
@@ -120,13 +311,28 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 				missingSet = map[string]struct{}{firstMissing: {}}
 			}
 			missingSet[name] = struct{}{}
-			if len(missingSet) >= maxSelectiveBatchNames {
-				idx.indexAllRemaining()
-				return
-			}
 		}
 	}
 	if firstMissing == "" {
+		return
+	}
+	if idx.scans >= maxSelectiveNameScans {
+		idx.indexAllRemaining()
+		return
+	}
+	if manager := idx.cachedScopeReferences(); manager != nil {
+		idx.scans++
+		if missingSet == nil {
+			idx.indexSingleFromScope(manager, firstMissing)
+			return
+		}
+		if idx.refsByName == nil {
+			idx.refsByName = make(map[string][]*ast.Node, len(missingSet))
+		}
+		for name := range missingSet {
+			idx.refsByName[name] = nil
+		}
+		idx.indexFilteredFromScope(manager, missingSet)
 		return
 	}
 	idx.scans++
@@ -161,22 +367,7 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 	for name := range missingSet {
 		idx.refsByName[name] = nil
 	}
-	var walk ast.Visitor
-	walk = func(n *ast.Node) bool {
-		switch n.Kind {
-		case ast.KindIdentifier:
-			text := n.AsIdentifier().Text
-			if _, want := missingSet[text]; want && !utils.IsNonReferenceIdentifier(n) {
-				idx.refsByName[text] = append(idx.refsByName[text], n)
-			}
-		case ast.KindModuleDeclaration:
-			idx.recordModuleDecl(n)
-		}
-		n.ForEachChild(walk)
-		return false
-	}
-	walk(idx.sourceFile.AsNode())
-	idx.scannedDecls = true
+	idx.indexFilteredFromAST(missingSet)
 }
 
 func (idx *globalNameIndex) indexAllRemaining() {
@@ -188,17 +379,54 @@ func (idx *globalNameIndex) indexAllRemaining() {
 	for k, v := range alreadyScanned {
 		all[k] = v
 	}
-	hasAlreadyScanned := len(alreadyScanned) > 0
+	hasAlreadyScanned := len(alreadyScanned) > 0 || len(idx.scannedSets) > 0
+	isAlreadyDone := func(text string) bool {
+		if !hasAlreadyScanned {
+			return false
+		}
+		if _, done := alreadyScanned[text]; done {
+			return true
+		}
+		return idx.isNameInScannedSets(text)
+	}
+	if manager := idx.cachedScopeReferences(); manager != nil {
+		var outOfOrder map[string]struct{}
+		for _, ref := range manager.References {
+			id := ref.Identifier
+			if id == nil || id.Kind != ast.KindIdentifier {
+				continue
+			}
+			text := id.AsIdentifier().Text
+			if isAlreadyDone(text) || utils.IsNonReferenceIdentifier(id) {
+				continue
+			}
+			prev := all[text]
+			if len(prev) > 0 && prev[len(prev)-1].Pos() > id.Pos() {
+				if outOfOrder == nil {
+					outOfOrder = make(map[string]struct{}, 1)
+				}
+				outOfOrder[text] = struct{}{}
+			}
+			all[text] = append(prev, id)
+		}
+		for name := range outOfOrder {
+			slices.SortFunc(all[name], func(a, b *ast.Node) int {
+				return cmp.Compare(a.Pos(), b.Pos())
+			})
+		}
+		idx.recordModuleDeclsFromScope(manager)
+		idx.refsByName = all
+		idx.allIndexed = true
+		return
+	}
 	var walk ast.Visitor
 	walk = func(n *ast.Node) bool {
 		switch n.Kind {
 		case ast.KindIdentifier:
 			if !utils.IsNonReferenceIdentifier(n) {
 				text := n.AsIdentifier().Text
-				if hasAlreadyScanned {
-					if _, done := alreadyScanned[text]; done {
-						break
-					}
+				if isAlreadyDone(text) {
+					break
 				}
 				all[text] = append(all[text], n)
 			}
@@ -223,7 +451,7 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 			return refs
 		}
 	}
-	if idx.allIndexed || !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
+	if idx.allIndexed || idx.isNameInScannedSets(name) || !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
 		return nil
 	}
 	idx.ensureNames([]string{name})
@@ -231,7 +459,7 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 }
 
 func (idx *globalNameIndex) refsForPresentName(name string) []*ast.Node {
-	if idx == nil || name == "" || idx.allIndexed {
+	if idx == nil || name == "" || idx.allIndexed || idx.isNameInScannedSets(name) {
 		return nil
 	}
 	idx.ensureNames([]string{name})
@@ -548,7 +776,7 @@ func SourceMayUseGlobal(ctx rule.RuleContext, name string) bool {
 // The linter supplies ctx.Refs; the selective name index is shared across consumers per file.
 func New(ctx rule.RuleContext) *Tracker {
 	names := rule.CachedByFile(ctx, referenceNamesKey{}, func() *globalNameIndex {
-		return newGlobalNameIndex(ctx.SourceFile)
+		return newGlobalNameIndex(ctx)
 	})
 	return &Tracker{ctx: ctx, names: names}
 }
@@ -578,13 +806,29 @@ func NewForReplacement(ctx rule.RuleContext) *Tracker {
 	return tracker
 }
 
-// PreloadGlobals indexes requested names in a single AST pass without
+// PreloadGlobals indexes requested names in a single filtered pass without
 // per-name source text scans or waking lazy globals for absent names.
 func (tracker *Tracker) PreloadGlobals(names ...string) {
 	if tracker == nil || tracker.names == nil || tracker.names.allIndexed || len(names) == 0 {
 		return
 	}
 	tracker.names.ensureNames(names)
+}
+
+// PreloadGlobalSet indexes every name in set in a single filtered pass without
+// copying set or inserting unrelated local identifiers into the index.
+func (tracker *Tracker) PreloadGlobalSet(set *NameSet) {
+	if tracker == nil || tracker.names == nil || tracker.names.allIndexed || set == nil || len(set.names) == 0 {
+		return
+	}
+	tracker.names.ensureNameSet(set)
+}
+
+// HasAnyIndexedCandidates reports whether the file's shared name index has
+// recorded at least one identifier name. Callers that preload a NameSet can
+// use this to return immediately when zero matching identifiers exist.
+func (tracker *Tracker) HasAnyIndexedCandidates() bool {
+	return tracker != nil && tracker.names != nil && len(tracker.names.refsByName) > 0
 }
 
 func (tracker *Tracker) globalReferenceCandidates(name string) []*ast.Node {
@@ -600,7 +844,7 @@ func (tracker *Tracker) globalReferenceCandidates(name string) []*ast.Node {
 				return refs
 			}
 		}
-		if idx.allIndexed {
+		if idx.allIndexed || idx.isNameInScannedSets(name) {
 			return nil
 		}
 	}
