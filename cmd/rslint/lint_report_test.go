@@ -420,6 +420,57 @@ func TestCLIQuietWithMaxWarningsAndMixedDiagnostics(t *testing.T) {
 	}
 }
 
+func TestAssembleLintReportQuietPreallocatesVisibleDiagnostics(t *testing.T) {
+	baseErrors := buildBenchmarkLintReportDiagnostics(20, 10, 50)
+	for i := range baseErrors {
+		baseErrors[i].Severity = rule.SeverityError
+	}
+	scratch := make([]rule.RuleDiagnostic, len(baseErrors))
+
+	// Pre-filtered errors-only quiet report should allocate the diagnostic slice once,
+	// matching non-quiet assembly.
+	allocs := testing.AllocsPerRun(5, func() {
+		copy(scratch, baseErrors)
+		filtered, hidden, err := filterQuietDiagnostics(scratch)
+		if err != nil || hidden != 0 {
+			t.Fatalf("filterQuietDiagnostics = (%d, %v), want (0, nil)", hidden, err)
+		}
+		report, err := assembleLintReport(lintReportInput{
+			Mode:               output.ModeLint,
+			Diagnostics:        filtered,
+			MaxWarnings:        -1,
+			HiddenWarnings:     hidden,
+			Quiet:              true,
+			ConsumeDiagnostics: true,
+		})
+		if err != nil || report.Counts().Errors != len(baseErrors) {
+			t.Fatalf("assembleLintReport errors = %d, err = %v", report.Counts().Errors, err)
+		}
+	})
+	if allocs > 1 {
+		t.Fatalf("quiet errors-only report allocs = %v, want <= 1", allocs)
+	}
+
+	// Unfiltered warnings-only quiet report must still perform zero allocations.
+	baseWarnings := buildBenchmarkLintReportDiagnostics(20, 10, 50)
+	warnAllocs := testing.AllocsPerRun(5, func() {
+		copy(scratch, baseWarnings)
+		report, err := assembleLintReport(lintReportInput{
+			Mode:               output.ModeLint,
+			Diagnostics:        scratch,
+			MaxWarnings:        -1,
+			Quiet:              true,
+			ConsumeDiagnostics: true,
+		})
+		if err != nil || report.Counts().Warnings != len(baseWarnings) {
+			t.Fatalf("assembleLintReport warnings = %d, err = %v", report.Counts().Warnings, err)
+		}
+	})
+	if warnAllocs != 0 {
+		t.Fatalf("quiet warnings-only report allocs = %v, want 0", warnAllocs)
+	}
+}
+
 func TestAssembleLintReportRejectsIncompleteDomainDiagnostic(t *testing.T) {
 	_, err := assembleLintReport(lintReportInput{
 		Mode: output.ModeLint,
@@ -1182,6 +1233,37 @@ func BenchmarkAssembleLintReport(b *testing.B) {
 				ConsumeDiagnostics: true,
 			})
 			if err != nil || report.Counts().Warnings != len(baseDiagnostics) {
+				b.Fatalf("assembleLintReport failed: %v", err)
+			}
+		}
+	})
+
+	errorDiagnostics := make([]rule.RuleDiagnostic, len(baseDiagnostics))
+	copy(errorDiagnostics, baseDiagnostics)
+	for i := range errorDiagnostics {
+		errorDiagnostics[i].Severity = rule.SeverityError
+	}
+
+	b.Run("quiet_pre_sort_filter_and_assemble_errors_only", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			b.StopTimer()
+			copy(scratch, errorDiagnostics)
+			b.StartTimer()
+			filtered, hiddenWarnings, err := filterQuietDiagnostics(scratch)
+			if err != nil {
+				b.Fatalf("filterQuietDiagnostics failed: %v", err)
+			}
+			report, err := assembleLintReport(lintReportInput{
+				Mode:               output.ModeLint,
+				Diagnostics:        filtered,
+				MaxWarnings:        -1,
+				HiddenWarnings:     hiddenWarnings,
+				Quiet:              true,
+				ConsumeDiagnostics: true,
+			})
+			if err != nil || report.Counts().Errors != len(errorDiagnostics) {
 				b.Fatalf("assembleLintReport failed: %v", err)
 			}
 		}

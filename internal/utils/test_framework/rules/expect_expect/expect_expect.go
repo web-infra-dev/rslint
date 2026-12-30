@@ -87,21 +87,27 @@ func buildErrorNoAssertionsMessage() rule.RuleMessage {
 
 // uncheckedLedger tracks registered test calls awaiting an assertion in
 // insertion order with O(1) lookup and O(1) removal (avoiding O(T^2) slice
-// scans and shifts on large test files).
+// scans and shifts on large test files). Completed entries are deleted from
+// the index and trailing cleared slots are trimmed so sequential passing tests
+// stay O(1) in memory.
 type uncheckedLedger struct {
 	unchecked      []*ast.Node
-	asserted       []bool
 	uncheckedIndex map[*ast.Node]int
 	remaining      int
 }
 
 func (l *uncheckedLedger) add(call *ast.Node) {
+	if call == nil {
+		return
+	}
 	if l.uncheckedIndex == nil {
 		l.uncheckedIndex = make(map[*ast.Node]int)
 	}
+	if _, exists := l.uncheckedIndex[call]; exists {
+		return
+	}
 	idx := len(l.unchecked)
 	l.unchecked = append(l.unchecked, call)
-	l.asserted = append(l.asserted, false)
 	l.uncheckedIndex[call] = idx
 	l.remaining++
 }
@@ -110,8 +116,8 @@ func (l *uncheckedLedger) isUnchecked(call *ast.Node) bool {
 	if l.remaining == 0 || l.uncheckedIndex == nil {
 		return false
 	}
-	idx, ok := l.uncheckedIndex[call]
-	return ok && !l.asserted[idx]
+	_, ok := l.uncheckedIndex[call]
+	return ok
 }
 
 func (l *uncheckedLedger) remove(call *ast.Node) bool {
@@ -119,11 +125,19 @@ func (l *uncheckedLedger) remove(call *ast.Node) bool {
 		return false
 	}
 	idx, ok := l.uncheckedIndex[call]
-	if !ok || l.asserted[idx] {
+	if !ok {
 		return false
 	}
-	l.asserted[idx] = true
+	delete(l.uncheckedIndex, call)
+	l.unchecked[idx] = nil
 	l.remaining--
+	if l.remaining == 0 {
+		l.unchecked = l.unchecked[:0]
+	} else {
+		for n := len(l.unchecked); n > 0 && l.unchecked[n-1] == nil; n-- {
+			l.unchecked = l.unchecked[:n-1]
+		}
+	}
 	return true
 }
 
@@ -367,8 +381,8 @@ func NewRule(config Config) rule.Rule {
 					if ledger.remaining == 0 {
 						return
 					}
-					for i, call := range ledger.unchecked {
-						if ledger.asserted[i] {
+					for _, call := range ledger.unchecked {
+						if call == nil {
 							continue
 						}
 						ce := call.AsCallExpression()

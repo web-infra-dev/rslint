@@ -16,6 +16,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	ruleschema "github.com/web-infra-dev/rslint/internal/rule/schema"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/rules/no_use_before_define"
 	"github.com/web-infra-dev/rslint/internal/testutil/txtarfs"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/npmsemver"
@@ -653,4 +654,85 @@ func TestESBuiltinsIgnoredConvergingAliasesStayLinear(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestESBuiltinsAssignmentPatternAssertionParityWithNoUseBeforeDefine(t *testing.T) {
+	cases := []struct {
+		name      string
+		code      string
+		wantCount int
+	}{
+		{
+			name:      "property type annotation inside destructuring assertion",
+			code:      "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;\n",
+			wantCount: 0,
+		},
+		{
+			name:      "property type annotation with appended runtime control",
+			code:      "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;\nnew WeakRef({});\n",
+			wantCount: 1,
+		},
+	}
+
+	opts := []any{map[string]any{"version": "14.0.0"}}
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+	}
+
+	for _, tc := range cases {
+		raw, sf, err := rule_tester.NewProgramHelper(fixtures.GetRootDir()).CreateTestProgram(tc.code, "assignment_pattern_parity.ts", "tsconfig.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := lintprogram.NewFromCompiler(raw)
+		fileName := sf.FileName().AsString()
+
+		for _, withNoUseBeforeDefine := range []bool{false, true} {
+			subName := tc.name + "/es_builtins_only"
+			if withNoUseBeforeDefine {
+				subName = tc.name + "/with_no_use_before_define"
+			}
+			t.Run(subName, func(t *testing.T) {
+				var diags []rule.RuleDiagnostic
+				linter.LintSingleFile(linter.LintSingleFileOptions{
+					Program: p,
+					File:    fileName,
+					Cwd:     p.CurrentDirectory(),
+					GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						rules := make([]rule.ConfiguredRule, 0, 2)
+						if withNoUseBeforeDefine {
+							rules = append(rules, rule.ConfiguredRule{
+								Name:        no_use_before_define.NoUseBeforeDefineRule.Name,
+								Environment: env,
+								Severity:    rule.SeverityError,
+								Run: func(ctx rule.RuleContext) rule.RuleListeners {
+									return no_use_before_define.NoUseBeforeDefineRule.Run(ctx, nil)
+								},
+							})
+						}
+						rules = append(rules, rule.ConfiguredRule{
+							Name:        ESBuiltinsRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Options:     opts,
+							Run:         func(ctx rule.RuleContext) rule.RuleListeners { return ESBuiltinsRule.Run(ctx, opts) },
+						})
+						return rules
+					},
+					Consumer: rule.DiagnosticConsumer{
+						Demand: rule.EditDemandNone,
+						Report: func(d rule.RuleDiagnostic) {
+							diags = append(diags, d)
+						},
+					},
+				})
+				if len(diags) != tc.wantCount {
+					t.Fatalf("diagnostics = %d (%+v), want %d", len(diags), diags, tc.wantCount)
+				}
+				if tc.wantCount == 1 && diags[0].RuleName != ESBuiltinsRule.Name {
+					t.Fatalf("diagnostic rule = %q, want %q", diags[0].RuleName, ESBuiltinsRule.Name)
+				}
+			})
+		}
+	}
 }

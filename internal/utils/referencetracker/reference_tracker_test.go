@@ -129,6 +129,155 @@ func TestGlobalReferences(t *testing.T) {
 	}
 }
 
+func TestASTScanAndCachedScopeParity(t *testing.T) {
+	tests := []struct {
+		name  string
+		code  string
+		want  []string
+		names []string
+	}{
+		{
+			name: "destructuring assignment property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;",
+			want: nil,
+		},
+		{
+			name: "destructuring assignment property type annotation with runtime control",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { ref: WeakRef<object> }] = rows;\nnew WeakRef({});",
+			want: []string{"WeakRef@91"},
+		},
+		{
+			name: "for-of destructuring assignment property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\nfor ([row as { ref: WeakRef<object> }] of rows) {}",
+			want: nil,
+		},
+		{
+			name: "for-of bare assignment assertion property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\nfor (row as { ref: WeakRef<object> } of rows) {}",
+			want: nil,
+		},
+		{
+			name: "destructuring default target assertion property type annotation skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[(row as { ref: WeakRef<object> }) = fallback] = rows;",
+			want: nil,
+		},
+		{
+			name: "object destructuring assignment property type annotation skipped",
+			code: "declare const obj: any;\nlet row: unknown;\n({ a: row as { ref: WeakRef<object> } } = obj);",
+			want: nil,
+		},
+		{
+			name: "function and signature annotations inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as (x: WeakRef<object>) => WeakRef<object>] = rows;\n[row as { (): WeakRef<object>; new (): WeakRef<object>; m(x: WeakRef<object>): WeakRef<object>; [k: string]: WeakRef<object> }] = rows;\n[row as (x: unknown) => x is WeakRef<object>] = rows;",
+			want: nil,
+		},
+		{
+			name: "angle-bracket and satisfies assertions inside assignment pattern skipped",
+			code: "declare const rows: any[];\nlet row: unknown;\n[<({ ref: WeakRef<object> })>row] = rows;\n[row satisfies { ref: WeakRef<object> }] = rows;",
+			want: nil,
+		},
+		{
+			name: "computed key inside assignment pattern type still indexed",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as { [WeakRef]: number }] = rows;",
+			want: []string{"WeakRef@56"},
+		},
+		{
+			name: "direct type reference inside assignment pattern preserved in both paths",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row as WeakRef<object>] = rows;",
+			want: []string{"WeakRef@53"},
+		},
+		{
+			name: "top-level non-destructuring assignment assertion preserved in both paths",
+			code: "let row: unknown;\n(row as { ref: WeakRef<object> }) = other;",
+			want: []string{"WeakRef@33"},
+		},
+		{
+			name: "destructuring default rhs assertion preserved in both paths",
+			code: "declare const rows: any[];\nlet row: unknown;\n[row = other as { ref: WeakRef<object> }] = rows;",
+			want: []string{"WeakRef@68"},
+		},
+		{
+			name:  "import type skips qualifier and retains type arguments",
+			code:  `type T = import("m").WeakRef<Promise<void>>;`,
+			names: []string{"WeakRef", "Promise"},
+			want:  []string{"Promise@29"},
+		},
+	}
+
+	collectReads := func(code string, names []string, withScope bool, mode string) []string {
+		source := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/parity.ts", PathKey: "/parity.ts",
+		}, code, core.ScriptKindTS)
+		binder.BindSourceFile(source)
+		globalsInit, refs, language := ruleruntime.ResolveLanguageDefaults(source.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+		globals := make(map[string]utils.GlobalAccess, len(names)+1)
+		globals["globalThis"] = utils.GlobalAccessReadonly
+		specMap := make(map[string]*TraceSpec[string], len(names))
+		for _, n := range names {
+			globals[n] = utils.GlobalAccessReadonly
+			specMap[n] = &TraceSpec[string]{Events: EventRead, Value: n}
+		}
+		ctx := rule.RuleContext{
+			SourceFile:      source,
+			LanguageOptions: language,
+			Globals:         rule.NewGlobals(language, globalsInit, globals, nil, nil),
+			Refs:            ruleruntime.NewRefStore(source, &core.CompilerOptions{}, nil, refs),
+		}.WithFileCache(rule.NewFileCache())
+		if withScope {
+			_ = scopeanalysis.References(ctx, nil)
+		}
+		tracker := New(ctx)
+		switch mode {
+		case "single":
+			// Exercise ensureNames single-name AST/scope scan directly.
+			var got []string
+			for _, n := range names {
+				tracker.TrackGlobal(n, &Trace{Read: func(node *ast.Node) {
+					got = append(got, fmt.Sprintf("%s@%d", n, utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()))
+				}})
+			}
+			return got
+		case "filtered_set":
+			var got []string
+			NewSpecTracker(tracker, func(ev Event[string]) {
+				got = append(got, fmt.Sprintf("%s@%d", ev.Value, utils.TrimNodeTextRange(ctx.SourceFile, ev.Node).Pos()))
+			}).TrackGlobals(NewGlobalTraceSpec(specMap))
+			return got
+		case "all_remaining":
+			// Exceed maxSelectiveNameScans so indexAllRemaining runs.
+			tracker.PreloadGlobals("UnrelatedScanA")
+			tracker.PreloadGlobals("UnrelatedScanB")
+			var got []string
+			NewSpecTracker(tracker, func(ev Event[string]) {
+				got = append(got, fmt.Sprintf("%s@%d", ev.Value, utils.TrimNodeTextRange(ctx.SourceFile, ev.Node).Pos()))
+			}).TrackGlobals(NewGlobalTraceSpec(specMap))
+			return got
+		default:
+			t.Fatalf("unknown mode %q", mode)
+			return nil
+		}
+	}
+
+	for _, test := range tests {
+		names := test.names
+		if len(names) == 0 {
+			names = []string{"WeakRef"}
+		}
+		for _, mode := range []string{"single", "filtered_set", "all_remaining"} {
+			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				gotAST := collectReads(test.code, names, false, mode)
+				gotScope := collectReads(test.code, names, true, mode)
+				if !reflect.DeepEqual(gotAST, test.want) {
+					t.Fatalf("AST scan = %q, want %q", gotAST, test.want)
+				}
+				if !reflect.DeepEqual(gotScope, test.want) {
+					t.Fatalf("cached scope = %q, want %q", gotScope, test.want)
+				}
+			})
+		}
+	}
+}
+
 type countingRefs struct {
 	*rule.RefStore
 	lookups int

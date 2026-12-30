@@ -115,9 +115,19 @@ func validateQuietSkippedDiagnostic(diagnostic *rule.RuleDiagnostic) error {
 // diagnostics to the presentation contract. It performs no filesystem or
 // Program queries: every run-level fact must already be frozen by its owner.
 func assembleLintReport(input lintReportInput) (output.Report, error) {
+	visible := len(input.Diagnostics)
+	if input.Quiet {
+		visible = 0
+		for index := range input.Diagnostics {
+			severity := input.Diagnostics[index].Severity
+			if severity != rule.SeverityWarning && severity != rule.SeverityOff {
+				visible++
+			}
+		}
+	}
 	var diagnostics []output.Diagnostic
-	if len(input.Diagnostics) > 0 && !input.Quiet {
-		diagnostics = make([]output.Diagnostic, 0, len(input.Diagnostics))
+	if visible > 0 {
+		diagnostics = make([]output.Diagnostic, 0, visible)
 	}
 	var (
 		sourceCursor     lintReportSourceCursor

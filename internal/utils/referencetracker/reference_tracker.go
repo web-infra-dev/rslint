@@ -232,26 +232,127 @@ func (idx *globalNameIndex) indexFilteredFromScope(manager *scope.Manager, want 
 	idx.recordModuleDeclsFromScope(manager)
 }
 
-func (idx *globalNameIndex) indexFilteredFromAST(want map[string]struct{}) {
+func isAssignmentPatternAssertion(expr *ast.Node) bool {
+	outer := expr
+	for outer.Parent != nil &&
+		ast.IsOuterExpression(outer.Parent, ast.OEKParentheses|ast.OEKAssertions) &&
+		outer.Parent.Expression() == outer {
+		outer = outer.Parent
+	}
+	target := ast.GetAssignmentTarget(outer)
+	return target != nil && (ast.IsDestructuringAssignment(target) ||
+		ast.IsForInOrOfStatement(target) ||
+		utils.IsDefaultValueInDestructuringAssignment(target))
+}
+
+func (idx *globalNameIndex) isIndexableASTIdentifier(n *ast.Node, isJSWithJSX, inPatternType bool) bool {
+	if utils.IsNonReferenceIdentifier(n) {
+		return false
+	}
+	if inPatternType || isJSWithJSX {
+		return true
+	}
+	return scope.IsReferenceIdentifierInFile(idx.sourceFile, n)
+}
+
+// walkIndexAST traverses idx.sourceFile in source order with the same
+// syntactic exclusions as scope.Builder (JSDoc comment syntax, JS JSDoc casts,
+// ImportType non-type-argument syntax, and signature/property type annotations
+// inside assignment-pattern assertions), keeping the direct AST scan and the
+// cached scope.Manager bridge identical.
+func (idx *globalNameIndex) walkIndexAST(onIdent func(n *ast.Node, isJSWithJSX, inPatternType bool)) {
+	isJS := ast.IsSourceFileJS(idx.sourceFile)
+	isJSWithJSX := isJS && idx.sourceFile.LanguageVariant == core.LanguageVariantJSX
 	var walk ast.Visitor
+	var walkAssignmentPatternType func(*ast.Node)
+	walkAssignmentPatternType = func(node *ast.Node) {
+		if node == nil {
+			return
+		}
+		if node.Kind <= ast.KindLastToken {
+			if node.Kind == ast.KindIdentifier {
+				onIdent(node, isJSWithJSX, true)
+			}
+			return
+		}
+		var annotation *ast.Node
+		switch node.Kind {
+		case ast.KindParameter, ast.KindPropertySignature, ast.KindMethodSignature,
+			ast.KindFunctionType, ast.KindConstructorType, ast.KindCallSignature,
+			ast.KindConstructSignature, ast.KindIndexSignature, ast.KindTypePredicate:
+			annotation = node.Type()
+		case ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+			walk(node)
+			return
+		case ast.KindCallExpression:
+			call := node.AsCallExpression()
+			walkAssignmentPatternType(call.Expression)
+			if call.Arguments != nil {
+				for _, argument := range call.Arguments.Nodes {
+					walk(argument)
+				}
+			}
+			return
+		}
+		node.ForEachChild(func(child *ast.Node) bool {
+			if child != annotation {
+				walkAssignmentPatternType(child)
+			}
+			return false
+		})
+	}
 	walk = func(n *ast.Node) bool {
+		if n == nil {
+			return false
+		}
+		if isJS && (n.Kind == ast.KindParenthesizedExpression ||
+			n.Kind == ast.KindAsExpression ||
+			n.Kind == ast.KindSatisfiesExpression) {
+			if unwrapped := utils.JSDocTypeCastExpression(n); unwrapped != nil {
+				walk(unwrapped)
+				return false
+			}
+		}
+		if utils.IsJSDocCommentSyntax(n) {
+			return false
+		}
 		switch n.Kind {
 		case ast.KindIdentifier:
-			text := n.AsIdentifier().Text
-			if _, ok := want[text]; ok && !utils.IsNonReferenceIdentifier(n) {
-				if idx.refsByName == nil {
-					idx.refsByName = make(map[string][]*ast.Node, 4)
-				}
-				idx.refsByName[text] = append(idx.refsByName[text], n)
-			}
+			onIdent(n, isJSWithJSX, false)
+			return false
 		case ast.KindModuleDeclaration:
 			idx.recordModuleDecl(n)
+		case ast.KindImportType:
+			if it := n.AsImportTypeNode(); it != nil && it.TypeArguments != nil {
+				for _, arg := range it.TypeArguments.Nodes {
+					walk(arg)
+				}
+			}
+			return false
+		case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
+			if isAssignmentPatternAssertion(n) {
+				walk(n.Expression())
+				walkAssignmentPatternType(n.Type())
+				return false
+			}
 		}
 		n.ForEachChild(walk)
 		return false
 	}
 	walk(idx.sourceFile.AsNode())
 	idx.scannedDecls = true
+}
+
+func (idx *globalNameIndex) indexFilteredFromAST(want map[string]struct{}) {
+	idx.walkIndexAST(func(n *ast.Node, isJSWithJSX, inPatternType bool) {
+		text := n.AsIdentifier().Text
+		if _, ok := want[text]; ok && idx.isIndexableASTIdentifier(n, isJSWithJSX, inPatternType) {
+			if idx.refsByName == nil {
+				idx.refsByName = make(map[string][]*ast.Node, 4)
+			}
+			idx.refsByName[text] = append(idx.refsByName[text], n)
+		}
+	})
 }
 
 func (idx *globalNameIndex) ensureNameSet(set *NameSet) {
@@ -345,21 +446,11 @@ func (idx *globalNameIndex) ensureNames(names []string) {
 	}
 	if missingSet == nil {
 		var found []*ast.Node
-		var walk ast.Visitor
-		walk = func(n *ast.Node) bool {
-			switch n.Kind {
-			case ast.KindIdentifier:
-				if n.AsIdentifier().Text == firstMissing && !utils.IsNonReferenceIdentifier(n) {
-					found = append(found, n)
-				}
-			case ast.KindModuleDeclaration:
-				idx.recordModuleDecl(n)
+		idx.walkIndexAST(func(n *ast.Node, isJSWithJSX, inPatternType bool) {
+			if n.AsIdentifier().Text == firstMissing && idx.isIndexableASTIdentifier(n, isJSWithJSX, inPatternType) {
+				found = append(found, n)
 			}
-			n.ForEachChild(walk)
-			return false
-		}
-		walk(idx.sourceFile.AsNode())
-		idx.scannedDecls = true
+		})
 		idx.refsByName[firstMissing] = found
 		return
 	}
@@ -419,25 +510,15 @@ func (idx *globalNameIndex) indexAllRemaining() {
 		idx.allIndexed = true
 		return
 	}
-	var walk ast.Visitor
-	walk = func(n *ast.Node) bool {
-		switch n.Kind {
-		case ast.KindIdentifier:
-			if !utils.IsNonReferenceIdentifier(n) {
-				text := n.AsIdentifier().Text
-				if isAlreadyDone(text) {
-					break
-				}
-				all[text] = append(all[text], n)
-			}
-		case ast.KindModuleDeclaration:
-			idx.recordModuleDecl(n)
+	idx.walkIndexAST(func(n *ast.Node, isJSWithJSX, inPatternType bool) {
+		text := n.AsIdentifier().Text
+		if isAlreadyDone(text) {
+			return
 		}
-		n.ForEachChild(walk)
-		return false
-	}
-	walk(idx.sourceFile.AsNode())
-	idx.scannedDecls = true
+		if idx.isIndexableASTIdentifier(n, isJSWithJSX, inPatternType) {
+			all[text] = append(all[text], n)
+		}
+	})
 	idx.refsByName = all
 	idx.allIndexed = true
 }

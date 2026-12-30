@@ -199,6 +199,95 @@ test("outer", () => {
 	})
 }
 
+func TestUncheckedLedgerReclaimsCompletedEntries(t *testing.T) {
+	t.Run("sequential add and remove keeps map and slice empty", func(t *testing.T) {
+		var ledger uncheckedLedger
+		for range 10000 {
+			call := &ast.Node{}
+			ledger.add(call)
+			if !ledger.isUnchecked(call) {
+				t.Fatal("added call should be marked unchecked")
+			}
+			if !ledger.remove(call) {
+				t.Fatal("remove should return true for pending call")
+			}
+			if ledger.isUnchecked(call) {
+				t.Fatal("removed call should no longer be marked unchecked")
+			}
+			if ledger.remove(call) {
+				t.Fatal("second remove must return false")
+			}
+		}
+		if ledger.remaining != 0 {
+			t.Fatalf("remaining = %d, want 0", ledger.remaining)
+		}
+		if len(ledger.uncheckedIndex) != 0 {
+			t.Fatalf("len(uncheckedIndex) = %d, want 0", len(ledger.uncheckedIndex))
+		}
+		if len(ledger.unchecked) != 0 {
+			t.Fatalf("len(unchecked) = %d, want 0", len(ledger.unchecked))
+		}
+		if cap(ledger.unchecked) > 2 {
+			t.Fatalf("cap(unchecked) = %d, want <= 2 after sequential reuse", cap(ledger.unchecked))
+		}
+	})
+
+	t.Run("earlier unchecked test preserves insertion order while later completed tests reclaim", func(t *testing.T) {
+		var ledger uncheckedLedger
+		first := &ast.Node{}
+		middlePassed := &ast.Node{}
+		second := &ast.Node{}
+		third := &ast.Node{}
+
+		ledger.add(first)
+		// Sequential passing tests after an unchecked test trim back cleanly.
+		for range 100 {
+			passed := &ast.Node{}
+			ledger.add(passed)
+			if !ledger.remove(passed) {
+				t.Fatal("expected passing test removal to succeed")
+			}
+		}
+		if len(ledger.unchecked) != 1 || len(ledger.uncheckedIndex) != 1 {
+			t.Fatalf("after trailing passes: len(unchecked)=%d len(index)=%d, want 1, 1",
+				len(ledger.unchecked), len(ledger.uncheckedIndex))
+		}
+
+		// Middle cleared test leaves a nil hole while keeping insertion order [first, second, third].
+		ledger.add(middlePassed)
+		ledger.add(second)
+		ledger.add(third)
+		if !ledger.remove(middlePassed) {
+			t.Fatal("expected middlePassed removal to succeed")
+		}
+		if ledger.remaining != 3 || len(ledger.uncheckedIndex) != 3 {
+			t.Fatalf("remaining=%d len(index)=%d, want 3, 3", ledger.remaining, len(ledger.uncheckedIndex))
+		}
+		if ledger.unchecked[1] != nil {
+			t.Fatal("cleared middle slot should drop AST node pointer")
+		}
+
+		var pending []*ast.Node
+		for _, call := range ledger.unchecked {
+			if call != nil {
+				pending = append(pending, call)
+			}
+		}
+		if len(pending) != 3 || pending[0] != first || pending[1] != second || pending[2] != third {
+			t.Fatalf("pending order mismatch: got %v", pending)
+		}
+
+		// Clearing all remaining tests resets both map and slice to empty.
+		if !ledger.remove(first) || !ledger.remove(third) || !ledger.remove(second) {
+			t.Fatal("expected all remaining removals to succeed")
+		}
+		if ledger.remaining != 0 || len(ledger.uncheckedIndex) != 0 || len(ledger.unchecked) != 0 {
+			t.Fatalf("after draining: remaining=%d len(index)=%d len(unchecked)=%d, want all 0",
+				ledger.remaining, len(ledger.uncheckedIndex), len(ledger.unchecked))
+		}
+	})
+}
+
 func BenchmarkExpectExpectLargeSuite(b *testing.B) {
 	var sb strings.Builder
 	sb.WriteString("describe('suite', () => {\n")
