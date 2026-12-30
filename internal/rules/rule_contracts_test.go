@@ -364,16 +364,9 @@ func loadRatchetList(t *testing.T, listPath string) map[string]bool {
 	return entries
 }
 
-var legacyAdhocRuleTests = map[string]bool{
-	"internal/plugins/react/rules/static_property_placement/static_property_placement_regressions_test.go": true,
-	"internal/rules/no_restricted_syntax/probe_test.go":                                                    true,
-	"internal/rules/no_restricted_syntax/review_regression_test.go":                                        true,
-	"internal/rules/no_restricted_syntax/round3_probe_test.go":                                             true,
-}
-
 // TestRuleTestFileLayout enforces Go rule test organization as a shrink-only
 // ratchet:
-//   - No new ad-hoc *_regression*_test.go, *_fix*_test.go, *_bug*_test.go,
+//   - No ad-hoc *_regression*_test.go, *_fix*_test.go, *_bug*_test.go,
 //     *_repro*_test.go, or *_probe*_test.go files in rule directories (extend
 //     <rule>_extras_test.go instead).
 //   - New rules must split Go tests into <rule>_upstream_test.go and
@@ -387,7 +380,6 @@ func TestRuleTestFileLayout(t *testing.T) {
 
 	legacySingleTests := loadRatchetList(t, filepath.Join(moduleRoot, "internal", "rules", "testdata", "legacy_single_test_rules.txt"))
 	seenLegacySingle := make(map[string]bool, len(legacySingleTests))
-	seenLegacyAdhoc := make(map[string]bool, len(legacyAdhocRuleTests))
 
 	scanRoots := []string{filepath.Join(moduleRoot, "internal", "rules")}
 	pluginsDir := filepath.Join(moduleRoot, "internal", "plugins")
@@ -448,11 +440,7 @@ func TestRuleTestFileLayout(t *testing.T) {
 				}
 
 				if isAdhocRegressionTestName(leaf, f.Name()) {
-					if legacyAdhocRuleTests[relSlash] {
-						seenLegacyAdhoc[relSlash] = true
-					} else {
-						violations = append(violations, relSlash+": extend existing "+leaf+"_extras_test.go instead of creating an ad-hoc regression/fix test file")
-					}
+					violations = append(violations, relSlash+": extend existing "+leaf+"_extras_test.go instead of creating an ad-hoc regression/fix test file")
 				}
 			}
 			return nil
@@ -465,11 +453,6 @@ func TestRuleTestFileLayout(t *testing.T) {
 	for entry := range legacySingleTests {
 		if !seenLegacySingle[entry] {
 			violations = append(violations, entry+": removed or split; delete from internal/rules/testdata/legacy_single_test_rules.txt")
-		}
-	}
-	for entry := range legacyAdhocRuleTests {
-		if !seenLegacyAdhoc[entry] {
-			violations = append(violations, entry+": removed; delete from legacyAdhocRuleTests")
 		}
 	}
 

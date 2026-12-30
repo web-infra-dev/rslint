@@ -129,15 +129,6 @@ func ConfigWithResolvedBasePaths(
 	return effective
 }
 
-func configNeedsTargetResolver(config RslintConfig) bool {
-	for _, entry := range config {
-		if entry.BasePath != nil || entry.authoredPathBase != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func (entry ConfigEntry) MarshalJSON() ([]byte, error) {
 	type configEntryAlias ConfigEntry
 	encoded, err := json.Marshal(configEntryAlias(entry))
@@ -633,29 +624,6 @@ func (rc *RuleConfig) IsEnabled() bool {
 	return rc.Level != "off" && rc.Level != ""
 }
 
-// GetLevel returns the rule level, defaulting to "error" if not specified
-func (rc *RuleConfig) GetLevel() string {
-	if rc == nil || rc.Level == "" {
-		return "error"
-	}
-	return rc.Level
-}
-
-// GetOptions returns the rule options, ensuring we return a usable value
-func (rc *RuleConfig) GetOptions() []interface{} {
-	if rc == nil {
-		return nil
-	}
-	return rc.Options
-}
-
-// SetOptions sets the rule options
-func (rc *RuleConfig) SetOptions(options []interface{}) {
-	if rc != nil {
-		rc.Options = options
-	}
-}
-
 // GetSeverity returns the diagnostic severity for this rule configuration
 func (rc *RuleConfig) GetSeverity() rule.DiagnosticSeverity {
 	if rc == nil {
@@ -795,35 +763,6 @@ func ignoreDirectoryPath(filePath string, cwd string) (string, bool) {
 	return dirPath, true
 }
 
-// directoryBlockMatcher caches path-only directory decisions for one immutable
-// ignore-pattern set and cwd. The exact lexical parent is the key: no case,
-// separator, realpath, or filesystem equivalence is introduced by the cache.
-type directoryBlockMatcher struct {
-	patterns []IgnorePattern
-	cwd      string
-	results  publishOnceCache[string, bool]
-}
-
-func newDirectoryBlockMatcher(patterns []IgnorePattern, cwd string) *directoryBlockMatcher {
-	if len(patterns) == 0 {
-		return nil
-	}
-	return &directoryBlockMatcher{patterns: patterns, cwd: cwd}
-}
-
-func (matcher *directoryBlockMatcher) blocksFileDirectory(filePath string) bool {
-	if matcher == nil {
-		return false
-	}
-	lexicalDirectory := tspath.GetDirectoryPath(filePath)
-	if blocked, ok := matcher.results.load(lexicalDirectory); ok {
-		return blocked
-	}
-	return matcher.results.getOrInit(lexicalDirectory, func() bool {
-		return isDirBlockedByIgnores(filePath, matcher.patterns, matcher.cwd)
-	})
-}
-
 // normalizePath converts file path to be relative to cwd for consistent matching
 func normalizePath(filePath, cwd string) string {
 	return normalizePathWithCaseSensitivity(filePath, cwd, true)
@@ -888,27 +827,6 @@ type MergedConfig struct {
 	project *ProjectDeclaration
 }
 
-func extractConfigIgnores(config RslintConfig) []IgnorePattern {
-	var ignores []IgnorePattern
-	for _, entry := range config {
-		if !isGlobalIgnoreEntry(entry) {
-			continue
-		}
-		entryIgnores := ParseIgnorePatterns(entry.Ignores)
-		if len(entryIgnores) == 0 {
-			continue
-		}
-		if len(ignores) == 0 {
-			// Reuse the first immutable group. Limiting capacity guarantees a
-			// later append cannot mutate its config-owned backing array.
-			ignores = entryIgnores[:len(entryIgnores):len(entryIgnores)]
-		} else {
-			ignores = append(ignores, entryIgnores...)
-		}
-	}
-	return ignores
-}
-
 // IsFileIgnored reports whether filePath is excluded by the config's global
 // `ignores` patterns. It is distinct from GetConfigForFile returning nil,
 // which also covers "no entry matched this file" — callers that need ESLint's
@@ -916,17 +834,9 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // this method. Program-wide type-check diagnostics are intentionally governed
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
-	if configNeedsTargetResolver(config) {
-		return GlobalIgnoreMatcher{
-			resolver: newOneShotGlobalIgnoreTargetResolver(config, cwd),
-		}.IgnoresFile(PathIdentity{Path: filePath})
-	}
-	patterns := extractConfigIgnores(config)
-	if len(patterns) == 0 {
-		return false
-	}
-	return isDirBlockedByIgnores(filePath, patterns, cwd) ||
-		isFileIgnored(filePath, patterns, cwd)
+	return GlobalIgnoreMatcher{
+		resolver: newOneShotGlobalIgnoreTargetResolver(config, cwd),
+	}.IgnoresFile(PathIdentity{Path: filePath})
 }
 
 // GetConfigForFile computes the merged configuration for a selected file
@@ -935,39 +845,18 @@ func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 // no entry contributes configuration.
 //
 // Global ignore evaluation happens in two phases:
-//  1. Directory-level (isDirBlockedByIgnores): patterns like dir/** block entire directories.
+//  1. Directory-level: patterns like dir/** block entire directories.
 //     Negation (!) cannot override directory-level blocking.
-//  2. File-level (isFileIgnored): sequential evaluation with ! negation support for re-inclusion.
+//  2. File-level: sequential evaluation with ! negation support for re-inclusion.
 //
 // After global ignore check, entries are merged in order if their files match and ignores don't.
 // cwd is the directory the config lives in; file paths are resolved relative to it.
 func (config RslintConfig) GetConfigForFile(filePath string, cwd string) *MergedConfig {
-	if configNeedsTargetResolver(config) {
-		decision := newOneShotConfigTargetResolver(config, cwd, nil).resolve(filePath, "")
-		if !decision.matched || !decision.selected || decision.globallyIgnored {
-			return nil
-		}
-		return config.mergeConfigEntries(decision.key, cwd)
-	}
-	// Collect all global ignore patterns and evaluate once. This allows `!`
-	// negation patterns in separate entries to work correctly, aligned with
-	// ESLint v10 which merges all global ignores before evaluating. Callers
-	// resolving many files against the same config (FileConfigResolver)
-	// should precompute this once via extractConfigIgnores and call
-	// getConfigForFileWithIgnores directly instead of re-parsing every
-	// pattern string on every call.
-	return config.getConfigForFileWithIgnores(filePath, cwd, extractConfigIgnores(config))
-}
-
-// getConfigForFileWithIgnores is GetConfigForFile with the global ignore
-// patterns supplied by the caller, so repeated calls against the same config
-// (one per lint target) don't re-parse the same ignore pattern strings.
-func (config RslintConfig) getConfigForFileWithIgnores(filePath string, cwd string, globalIgnorePatterns []IgnorePattern) *MergedConfig {
-	key, matched := config.matchConfigEntries(filePath, cwd, globalIgnorePatterns, nil, nil)
-	if !matched {
+	decision := newOneShotConfigTargetResolver(config, cwd, nil).resolve(filePath, "")
+	if !decision.matched || !decision.selected || decision.globallyIgnored {
 		return nil
 	}
-	return config.mergeConfigEntries(key, cwd)
+	return config.mergeConfigEntries(decision.key, cwd)
 }
 
 // isGlobalIgnoreEntry returns true if the entry has only ignores plus optional
@@ -985,11 +874,6 @@ func isGlobalIgnoreEntry(entry ConfigEntry) bool {
 
 func hasFileSelectors(entry ConfigEntry) bool {
 	return len(entry.Files) > 0 || len(entry.FilePatternGroups) > 0
-}
-
-func isFileMatchedByConfigEntry(filePath string, entry ConfigEntry, cwd string) bool {
-	matchPath := newFileMatchPath(filePath, cwd)
-	return matchPath.matchesConfigEntry(entry)
 }
 
 func (path *fileMatchPath) matchesConfigEntry(entry ConfigEntry) bool {
@@ -1056,12 +940,6 @@ func cloneConfigValue(value any) any {
 	default:
 		return value
 	}
-}
-
-// isFileMatched checks if a file matches any of the given glob patterns
-func isFileMatched(filePath string, patterns []string, cwd string) bool {
-	matchPath := newFileMatchPath(filePath, cwd)
-	return matchPath.matchesAny(patterns)
 }
 
 func (path *fileMatchPath) matchesAny(patterns []string) bool {

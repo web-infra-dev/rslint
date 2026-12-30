@@ -300,23 +300,6 @@ func (f *testBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	return f.FS.Stat(path)
 }
 
-type testLegacyBOMFileSystem struct {
-	vfs.FS
-	hasBOM    bool
-	bomCalls  atomic.Int64
-	statCalls atomic.Int64
-}
-
-func (f *testLegacyBOMFileSystem) SourceHasBOM(string) bool {
-	f.bomCalls.Add(1)
-	return f.hasBOM
-}
-
-func (f *testLegacyBOMFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
-	f.statCalls.Add(1)
-	return f.FS.Stat(path)
-}
-
 func TestSourceFileHasBOMPrecedenceAndFastPath(t *testing.T) {
 	t.Parallel()
 
@@ -336,20 +319,6 @@ func TestSourceFileHasBOMPrecedenceAndFastPath(t *testing.T) {
 	t.Run("BOMSource takes precedence over disk size match", func(t *testing.T) {
 		t.Parallel()
 		fs := &testBOMSourceFS{FS: osvfs.FS(), hasBOM: true}
-		var opens atomic.Int64
-		got := sourceFileHasBOM(fs, parse(cleanPath, text), func(p string) (*os.File, error) {
-			opens.Add(1)
-			return os.Open(p)
-		})
-		if !got || fs.bomCalls.Load() != 1 || fs.statCalls.Load() != 0 || opens.Load() != 0 {
-			t.Fatalf("got=%v bomCalls=%d statCalls=%d opens=%d, want true/1/0/0",
-				got, fs.bomCalls.Load(), fs.statCalls.Load(), opens.Load())
-		}
-	})
-
-	t.Run("legacy SourceHasBOM takes precedence over disk size match", func(t *testing.T) {
-		t.Parallel()
-		fs := &testLegacyBOMFileSystem{FS: osvfs.FS(), hasBOM: true}
 		var opens atomic.Int64
 		got := sourceFileHasBOM(fs, parse(cleanPath, text), func(p string) (*os.File, error) {
 			opens.Add(1)

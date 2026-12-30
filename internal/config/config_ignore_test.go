@@ -248,8 +248,7 @@ func TestIsFileIgnored_MultiLevelNegateAndReIgnore(t *testing.T) {
 	}
 }
 
-func TestIsFileIgnoredSimple_Negation(t *testing.T) {
-	// isFileIgnoredSimple is the fallback when no authored base is available.
+func TestIsFileIgnored_EmptyCwdNegation(t *testing.T) {
 	tests := []struct {
 		name         string
 		filePath     string
@@ -284,9 +283,9 @@ func TestIsFileIgnoredSimple_Negation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isFileIgnoredSimple(tt.filePath, ParseIgnorePatterns(tt.patterns))
+			result := isFileIgnored(tt.filePath, ParseIgnorePatterns(tt.patterns), "")
 			if result != tt.shouldIgnore {
-				t.Errorf("isFileIgnoredSimple(%q, %v) = %v, expected %v",
+				t.Errorf("isFileIgnored(%q, %v, \"\") = %v, expected %v",
 					tt.filePath, tt.patterns, result, tt.shouldIgnore)
 			}
 		})
@@ -294,7 +293,6 @@ func TestIsFileIgnoredSimple_Negation(t *testing.T) {
 }
 
 func TestGetConfigForFile_NegationWithEmptyCwd(t *testing.T) {
-	// An empty authored base uses isFileIgnoredSimple.
 	config := RslintConfig{
 		{
 			Ignores: []string{"vendor/**/*", "!vendor/keep/**/*"},
@@ -305,7 +303,6 @@ func TestGetConfigForFile_NegationWithEmptyCwd(t *testing.T) {
 		},
 	}
 
-	// cwd="" → uses isFileIgnoredSimple path
 	merged := config.GetConfigForFile("vendor/keep/src/b.ts", "")
 	if merged == nil {
 		t.Fatal("Expected vendor/keep/src/b.ts to be re-included with empty cwd")
@@ -488,33 +485,48 @@ func TestIsFileIgnored_DirectoryBlockingBeatsNegation(t *testing.T) {
 	}
 }
 
-func TestExtractConfigIgnores_OnlyGlobalEntries(t *testing.T) {
+func TestGlobalIgnores_OnlyGlobalEntries(t *testing.T) {
 	config := RslintConfig{
 		{Ignores: []string{"**/tests/**"}},
 		{Files: []string{"**/*.ts"}, Rules: Rules{"r": "error"}},
 		{Ignores: []string{"scripts/**"}},
-		{Files: []string{}, Ignores: []string{"not-global-empty"}},
+		{Files: []string{}, Ignores: []string{"not-global-empty/**"}},
 		{Ignores: []string{"vendor/**"}, Rules: Rules{"r": "error"}},
-		{Files: []string{"**/*.js"}, Ignores: []string{"not-global"}},
+		{Files: []string{"**/*.js"}, Ignores: []string{"not-global/**"}},
 	}
 
-	ignores := extractConfigIgnores(config)
-	if len(ignores) != 2 || ignores[0].Glob != "**/tests/**" || ignores[1].Glob != "scripts/**" {
-		t.Fatalf("extractConfigIgnores() = %#v", ignores)
+	for _, ignoredPath := range []string{"/repo/pkg/tests/a.ts", "/repo/scripts/build.ts"} {
+		if !config.IsFileIgnored(ignoredPath, "/repo") {
+			t.Fatalf("expected global ignore to exclude %q", ignoredPath)
+		}
+	}
+	for _, keptPath := range []string{
+		"/repo/not-global-empty/a.ts",
+		"/repo/vendor/a.ts",
+		"/repo/not-global/a.js",
+	} {
+		if config.IsFileIgnored(keptPath, "/repo") {
+			t.Fatalf("expected entry-local ignore not to globally exclude %q", keptPath)
+		}
 	}
 }
 
-func TestExtractConfigIgnores_MultipleEntries(t *testing.T) {
+func TestGlobalIgnores_MultipleEntries(t *testing.T) {
 	config := RslintConfig{
 		{Ignores: []string{"**/tests/**", "packages/example/compiled/**"}},
 		{Ignores: []string{"crates/**"}},
 	}
 
-	ignores := extractConfigIgnores(config)
-	if len(ignores) != 3 ||
-		ignores[0].Glob != "**/tests/**" ||
-		ignores[1].Glob != "packages/example/compiled/**" ||
-		ignores[2].Glob != "crates/**" {
-		t.Fatalf("extractConfigIgnores() = %#v", ignores)
+	for _, ignoredPath := range []string{
+		"/repo/src/tests/a.ts",
+		"/repo/packages/example/compiled/a.ts",
+		"/repo/crates/lib.ts",
+	} {
+		if !config.IsFileIgnored(ignoredPath, "/repo") {
+			t.Fatalf("expected global ignores to exclude %q", ignoredPath)
+		}
+	}
+	if config.IsFileIgnored("/repo/src/index.ts", "/repo") {
+		t.Fatal("expected /repo/src/index.ts not to be globally ignored")
 	}
 }

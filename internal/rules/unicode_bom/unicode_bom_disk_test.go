@@ -83,7 +83,7 @@ func TestUnicodeBomOnDisk(t *testing.T) {
 
 // TestUnicodeBomUnmarkedDiskFastPath proves that an unchanged, unmarked ASCII
 // disk file on a plain (non-BOM-provider) VFS uses the metadata fast path
-// cleanly, while an explicit legacy SourceHasBOM provider takes precedence over
+// cleanly, while an explicit utils.BOMSource provider takes precedence over
 // the disk size check.
 func TestUnicodeBomUnmarkedDiskFastPath(t *testing.T) {
 	t.Parallel()
@@ -98,9 +98,9 @@ func TestUnicodeBomUnmarkedDiskFastPath(t *testing.T) {
 		assert.Assert(t, fs.statCalls.Load() > 0, "plain VFS should use the metadata fast path")
 	})
 
-	t.Run("legacy-source-has-bom-overrides-disk-size-match", func(t *testing.T) {
+	t.Run("bom-source-overrides-disk-size-match", func(t *testing.T) {
 		t.Parallel()
-		fs := &legacyBOMOverrideFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS())), hasBOM: true}
+		fs := &bomOverrideFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS())), hasBOM: true}
 		diagnostics := lintFile(t, filePath, fs)
 		assert.Equal(t, 1, len(diagnostics))
 		assert.Equal(t, "unexpected", diagnostics[0].Message.Id)
@@ -425,15 +425,17 @@ func (fs *statCountingPlainFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	return fs.FS.Stat(path)
 }
 
-type legacyBOMOverrideFS struct {
+type bomOverrideFS struct {
 	vfs.FS
 	hasBOM bool
 	calls  atomic.Int64
 }
 
-func (fs *legacyBOMOverrideFS) SourceHasBOM(string) bool {
+var _ utils.BOMSource = (*bomOverrideFS)(nil)
+
+func (fs *bomOverrideFS) ReadSourceBOM(string) (bool, error) {
 	fs.calls.Add(1)
-	return fs.hasBOM
+	return fs.hasBOM, nil
 }
 
 // utf16LE encodes BMP source as little-endian UTF-16, without a mark — the

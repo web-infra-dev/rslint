@@ -32,14 +32,13 @@ func (h *Handler) HandleSyncPluginTypeServices(ctx context.Context, reqs []ipc.S
 	plugin.HandleSyncTypeServices(ctx, reqs, reply)
 }
 
-// HandleLint handles lint requests in IPC mode
+// HandleLint handles direct lint requests without a reverse-RPC transport.
 func (h *Handler) HandleLint(req api.LintRequest) (*api.LintResponse, error) {
 	return h.handleLint(context.Background(), req, nil, nil)
 }
 
-// HandleLintWithContext enables reverse pluginLint requests when Handler is
-// hosted by the bidirectional API service. HandleLint remains available for
-// direct callers that do not need community plugin execution.
+// HandleLintWithContext handles IPC lint requests with request context and
+// optional reverse-RPC transport for community ESLint plugins and config loading.
 func (h *Handler) HandleLintWithContext(ctx context.Context, req api.LintRequest, requester api.Requester) (*api.LintResponse, error) {
 	var dispatch linter.EslintPluginDispatcher
 	if requester != nil {

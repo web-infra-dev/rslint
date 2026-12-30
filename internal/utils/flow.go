@@ -296,15 +296,6 @@ func StatementListCompletion(statements []*ast.Node) Completion {
 	return a.analyzeStatementList(statements).toCompletion()
 }
 
-// StatementCompletion returns the control-flow completion of a single statement,
-// recursively analyzing compound statements (if/try/switch/loops/labels) in a
-// single linear pass. process.exit() and process.abort() are treated as
-// CompletionTerminates.
-func StatementCompletion(stmt *ast.Node) Completion {
-	a := flowAnalyzer{treatProcessExit: true}
-	return a.analyzeStatement(stmt).toCompletion()
-}
-
 func (a *flowAnalyzer) analyzeStatementList(statements []*ast.Node) completionSummary {
 	a.listVisits++
 	acc := completionSummary{fallsThrough: true, throwOutcome: blockFallsThroughCleanly}

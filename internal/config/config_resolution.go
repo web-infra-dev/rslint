@@ -25,80 +25,9 @@ func (key configMatchKey) contains(index int) bool {
 	return key.tail[tailIndex/8]&byte(1<<(tailIndex%8)) != 0
 }
 
-// matchConfigEntries applies the flat-config selection policy once and returns
-// the exact set of contributing entries. A nil entryIgnorePatterns asks the
-// direct compatibility path to parse entry ignores on demand; run-scoped
-// resolvers pass their precomputed immutable patterns.
-func (config RslintConfig) matchConfigEntries(
-	filePath string,
-	cwd string,
-	globalIgnorePatterns []IgnorePattern,
-	entryIgnorePatterns [][]IgnorePattern,
-	directoryBlocks *directoryBlockMatcher,
-) (configMatchKey, bool) {
-	if len(globalIgnorePatterns) > 0 {
-		var blocked bool
-		if directoryBlocks == nil {
-			blocked = isDirBlockedByIgnores(filePath, globalIgnorePatterns, cwd)
-		} else {
-			blocked = directoryBlocks.blocksFileDirectory(filePath)
-		}
-		if blocked {
-			return configMatchKey{}, false
-		}
-	}
-	matchPath := newFileMatchPath(filePath, cwd)
-	if len(globalIgnorePatterns) > 0 && matchPath.isIgnored(globalIgnorePatterns) {
-		return configMatchKey{}, false
-	}
-
-	selected := isDefaultLintFile(filePath)
-	matched := false
-	var key configMatchKey
-	var tail []byte
-	if tailEntryCount := len(config) - 64; tailEntryCount > 0 {
-		tail = make([]byte, (tailEntryCount+7)/8)
-	}
-
-	for index, entry := range config {
-		if isGlobalIgnoreEntry(entry) {
-			continue
-		}
-		if hasFileSelectors(entry) && !matchPath.matchesConfigEntry(entry) {
-			continue
-		}
-
-		ignores := entryIgnorePatternsAt(entryIgnorePatterns, index, entry)
-		if len(ignores) > 0 && matchPath.isIgnored(ignores) {
-			continue
-		}
-
-		matched = true
-		if hasFileSelectors(entry) {
-			selected = true
-		}
-		key.add(index, tail)
-	}
-
-	if !selected || !matched {
-		return configMatchKey{}, false
-	}
-	if tail != nil {
-		key.tail = string(tail)
-	}
-	return key, true
-}
-
-func entryIgnorePatternsAt(patterns [][]IgnorePattern, index int, entry ConfigEntry) []IgnorePattern {
-	if patterns != nil {
-		return patterns[index]
-	}
-	return ParseIgnorePatterns(entry.Ignores)
-}
-
 // mergeConfigEntries merges the matched entries and retains the authored base
 // of the effective project value. It does not expand or read project paths.
-// key must come from matchConfigEntries for this config.
+// key must come from configTargetResolver for this config.
 func (config RslintConfig) mergeConfigEntries(key configMatchKey, configDirectory string) *MergedConfig {
 	merged := &MergedConfig{
 		Rules:   make(map[string]*RuleConfig),

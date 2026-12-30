@@ -87,11 +87,6 @@ func (b *Builder) buildFlowInfoWithDepth(flow *ast.FlowNode, depth int, active m
 	return info
 }
 
-// BuildShallowFlowInfo builds minimal FlowInfo for nested flow nodes (depth=1, no antecedents)
-func (b *Builder) BuildShallowFlowInfo(flow *ast.FlowNode) *FlowInfo {
-	return b.BuildFlowInfoWithDepth(flow, 1)
-}
-
 // BuildFlowInfo builds FlowInfo from a FlowNode
 // Uses depth=4 for the top-level flow to show a reasonable chain while avoiding cycles
 // Also builds the complete flow graph for visualization

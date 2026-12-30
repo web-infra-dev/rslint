@@ -33,28 +33,6 @@ func isDefaultLintFile(filePath string) bool {
 	return ok
 }
 
-// isFileSelectedByConfig reports whether the config itself selects filePath.
-// The implicit default baseline is always present. An explicit `files` entry
-// extends it only for paths not excluded by that same entry's `ignores`.
-func isFileSelectedByConfig(config RslintConfig, filePath string, configDir string) bool {
-	if configNeedsTargetResolver(config) {
-		decision := newOneShotConfigTargetResolver(config, configDir, nil).resolve(filePath, "")
-		return decision.selected && !decision.globallyIgnored
-	}
-	if isDefaultLintFile(filePath) {
-		return true
-	}
-	for _, entry := range config {
-		if !isGlobalIgnoreEntry(entry) &&
-			hasFileSelectors(entry) &&
-			isFileMatchedByConfigEntry(filePath, entry, configDir) &&
-			!isFileIgnored(filePath, ParseIgnorePatterns(entry.Ignores), configDir) {
-			return true
-		}
-	}
-	return false
-}
-
 // IsDefaultExcludedPath reports whether filePath crosses a directory that is
 // never traversed by default below scanRoot.
 func IsDefaultExcludedPath(filePath string, scanRoot string, useCaseSensitive bool) bool {

@@ -217,8 +217,8 @@ func testParseOpts(fileName string, emi ast.ExternalModuleIndicatorOptions) ast.
 // parse diagnostics.
 func assertParseEquivalent(t *testing.T, a, b *ast.SourceFile) {
 	t.Helper()
-	encA, errA := api.EncodeAST(a, "t")
-	encB, errB := api.EncodeAST(b, "t")
+	encA, errA := api.EncodeAST(a)
+	encB, errB := api.EncodeAST(b)
 	if errA != nil || errB != nil {
 		t.Fatalf("EncodeAST failed: %v / %v", errA, errB)
 	}

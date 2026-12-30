@@ -885,21 +885,6 @@ func findFirstNodeOfKind(t *testing.T, sourceFile *ast.SourceFile, kind ast.Kind
 	return found
 }
 
-func TestDefaultIgnoreDirGlobs(t *testing.T) {
-	globs := DefaultIgnoreDirGlobs()
-
-	if len(globs) != len(DefaultExcludeDirNames) {
-		t.Fatalf("Expected %d globs, got %d", len(DefaultExcludeDirNames), len(globs))
-	}
-
-	for i, name := range DefaultExcludeDirNames {
-		expected := name + "/**"
-		if globs[i] != expected {
-			t.Errorf("Expected glob %q for dir %q, got %q", expected, name, globs[i])
-		}
-	}
-}
-
 func TestDefaultExcludeDirNames_ContainsExpected(t *testing.T) {
 	expected := map[string]bool{"node_modules": false, ".git": false}
 
@@ -1124,14 +1109,11 @@ func TestSliceEnclosingDelimiters(t *testing.T) {
 	}
 }
 
-func TestSliceEnclosingDelimitersInFile(t *testing.T) {
+func TestRangeEnclosingDelimitersInFile(t *testing.T) {
 	t.Parallel()
 
 	if _, ok := RangeEnclosingDelimitersInFile(nil, 0, 0, '(', ')'); ok {
 		t.Fatal("RangeEnclosingDelimitersInFile(nil, ...) = true, want false")
-	}
-	if _, ok := SliceEnclosingDelimitersInFile(nil, 0, 0, '(', ')'); ok {
-		t.Fatal("SliceEnclosingDelimitersInFile(nil, ...) = true, want false")
 	}
 
 	tests := []struct {
@@ -1181,9 +1163,13 @@ func TestSliceEnclosingDelimitersInFile(t *testing.T) {
 				kind = core.ScriptKindTSX
 			}
 			sf := parser.ParseSourceFile(opts, tt.text, kind)
-			got, ok := SliceEnclosingDelimitersInFile(sf, tt.start, tt.end, tt.open, tt.close)
+			r, ok := RangeEnclosingDelimitersInFile(sf, tt.start, tt.end, tt.open, tt.close)
+			got := ""
+			if ok {
+				got = sf.Text()[r.Pos():r.End()]
+			}
 			if ok != tt.wantOK || got != tt.want {
-				t.Errorf("SliceEnclosingDelimitersInFile(%q, %d, %d, %q, %q) = (%q, %v), want (%q, %v)",
+				t.Errorf("RangeEnclosingDelimitersInFile(%q, %d, %d, %q, %q) = (%q, %v), want (%q, %v)",
 					tt.text, tt.start, tt.end, tt.open, tt.close, got, ok, tt.want, tt.wantOK)
 			}
 		})

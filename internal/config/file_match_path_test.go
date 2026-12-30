@@ -537,7 +537,7 @@ func TestConfigShapeResolutionMatchesLegacyAlgorithm(t *testing.T) {
 
 		resolver := NewFileConfigResolver(config, "/repo", baseRuleCatalog())
 		for _, filePath := range paths {
-			want := legacyMergedConfigForTest(config, filePath, "/repo", extractConfigIgnores(config))
+			want := legacyMergedConfigForTest(config, filePath, "/repo")
 			if got := config.GetConfigForFile(filePath, "/repo"); !reflect.DeepEqual(got, want) {
 				t.Fatalf("sample %d path %s direct mismatch:\nnew:    %#v\nlegacy: %#v", sample, filePath, got, want)
 			}
@@ -817,8 +817,13 @@ func legacyMergedConfigForTest(
 	config RslintConfig,
 	filePath string,
 	cwd string,
-	globalIgnorePatterns []IgnorePattern,
 ) *MergedConfig {
+	var globalIgnorePatterns []IgnorePattern
+	for _, entry := range config {
+		if isGlobalIgnoreEntry(entry) {
+			globalIgnorePatterns = append(globalIgnorePatterns, ParseIgnorePatterns(entry.Ignores)...)
+		}
+	}
 	merged := &MergedConfig{
 		Rules:   make(map[string]*RuleConfig),
 		Plugins: make(map[string]struct{}),
@@ -828,7 +833,20 @@ func legacyMergedConfigForTest(
 			isFileIgnored(filePath, globalIgnorePatterns, cwd)) {
 		return nil
 	}
-	if !isFileSelectedByConfig(config, filePath, cwd) {
+	matchPath := newFileMatchPath(filePath, cwd)
+	selected := isDefaultLintFile(filePath)
+	if !selected {
+		for _, entry := range config {
+			if !isGlobalIgnoreEntry(entry) &&
+				hasFileSelectors(entry) &&
+				matchPath.matchesConfigEntry(entry) &&
+				!isFileIgnored(filePath, ParseIgnorePatterns(entry.Ignores), cwd) {
+				selected = true
+				break
+			}
+		}
+	}
+	if !selected {
 		return nil
 	}
 
@@ -837,7 +855,7 @@ func legacyMergedConfigForTest(
 		if isGlobalIgnoreEntry(entry) {
 			continue
 		}
-		if hasFileSelectors(entry) && !isFileMatchedByConfigEntry(filePath, entry, cwd) {
+		if hasFileSelectors(entry) && !matchPath.matchesConfigEntry(entry) {
 			continue
 		}
 		if isFileIgnored(filePath, ParseIgnorePatterns(entry.Ignores), cwd) {

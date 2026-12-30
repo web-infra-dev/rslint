@@ -3121,46 +3121,6 @@ func IsDeclarationIdentifier(node *ast.Node) bool {
 	return false
 }
 
-// GetDeclarationIdentifier returns the name node of a declaration.
-func GetDeclarationIdentifier(decl *ast.Node) *ast.Node {
-	if decl == nil {
-		return nil
-	}
-	switch decl.Kind {
-	case ast.KindVariableDeclaration:
-		return decl.AsVariableDeclaration().Name()
-	case ast.KindFunctionDeclaration:
-		return decl.AsFunctionDeclaration().Name()
-	case ast.KindClassDeclaration:
-		return decl.AsClassDeclaration().Name()
-	case ast.KindClassExpression:
-		return decl.AsClassExpression().Name()
-	case ast.KindInterfaceDeclaration:
-		return decl.AsInterfaceDeclaration().Name()
-	case ast.KindTypeAliasDeclaration:
-		return decl.AsTypeAliasDeclaration().Name()
-	case ast.KindEnumDeclaration:
-		return decl.AsEnumDeclaration().Name()
-	case ast.KindModuleDeclaration:
-		return decl.AsModuleDeclaration().Name()
-	case ast.KindImportSpecifier:
-		return decl.AsImportSpecifier().Name()
-	case ast.KindImportClause:
-		return decl.AsImportClause().Name()
-	case ast.KindNamespaceImport:
-		return decl.AsNamespaceImport().Name()
-	case ast.KindImportEqualsDeclaration:
-		return decl.AsImportEqualsDeclaration().Name()
-	case ast.KindParameter:
-		return decl.AsParameterDeclaration().Name()
-	case ast.KindBindingElement:
-		return decl.AsBindingElement().Name()
-	case ast.KindTypeParameter:
-		return decl.AsTypeParameterDeclaration().Name()
-	}
-	return nil
-}
-
 // GetImportBindingNodes returns the local binding identifier nodes declared by
 // an import statement. Returns nil for side-effect imports (e.g. `import 'foo'`).
 // Handles ImportDeclaration (default, named, namespace) and ImportEqualsDeclaration.

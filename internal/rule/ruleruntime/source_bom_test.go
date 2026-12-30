@@ -35,23 +35,6 @@ func (f *countingBOMSourceFS) Stat(path tspath.RootedPath) vfs.FileInfo {
 	return f.FS.Stat(path)
 }
 
-type legacySourceHasBOMFileSystem struct {
-	vfs.FS
-	hasBOM    bool
-	calls     atomic.Int64
-	statCalls atomic.Int64
-}
-
-func (f *legacySourceHasBOMFileSystem) SourceHasBOM(string) bool {
-	f.calls.Add(1)
-	return f.hasBOM
-}
-
-func (f *legacySourceHasBOMFileSystem) Stat(path tspath.RootedPath) vfs.FileInfo {
-	f.statCalls.Add(1)
-	return f.FS.Stat(path)
-}
-
 type statCountingPlainFS struct {
 	vfs.FS
 	statCalls atomic.Int64
@@ -101,34 +84,6 @@ func TestSourceBOMPrefersBOMSourceWithoutStat(t *testing.T) {
 		// Repeated calls reuse the cached sync.Once result.
 		if got := bom.Value(); got != want || fs.readBOMCalls.Load() != 1 {
 			t.Fatalf("second Value() = %v (calls=%d), want %v (calls=1)", got, fs.readBOMCalls.Load(), want)
-		}
-	}
-}
-
-func TestSourceBOMPrefersLegacySourceHasBOMWithoutStat(t *testing.T) {
-	t.Parallel()
-
-	filePath := tspath.NormalizePath(filepath.Join(t.TempDir(), "clean.ts"))
-	const text = "export const a = 1;\n"
-	if err := os.WriteFile(filePath, []byte(text), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	sf := parseDiskSourceFile(t, filePath, text)
-
-	for _, want := range []bool{false, true} {
-		fs := &legacySourceHasBOMFileSystem{FS: osvfs.FS(), hasBOM: want}
-		bom := NewSourceBOMForFile(fs, sf)
-		if got := bom.Value(); got != want {
-			t.Fatalf("Value() = %v, want %v", got, want)
-		}
-		if !bom.Observed() {
-			t.Fatal("Observed() = false after Value()")
-		}
-		if fs.calls.Load() != 1 {
-			t.Fatalf("SourceHasBOM calls = %d, want 1", fs.calls.Load())
-		}
-		if fs.statCalls.Load() != 0 {
-			t.Fatalf("Stat calls = %d, want 0 when fs implements legacy SourceHasBOM", fs.statCalls.Load())
 		}
 	}
 }

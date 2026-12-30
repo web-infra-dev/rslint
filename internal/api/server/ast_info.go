@@ -86,7 +86,7 @@ func (h *Handler) HandleGetAstInfo(req api.GetAstInfoRequest) (*api.GetAstInfoRe
 	// Build the response
 	// Use userSourceFile as the "current" file for the builder
 	// This determines which files are considered "external" (fileName will be set for nodes not in userSourceFile)
-	builder := api.NewAstInfoBuilder(typeChecker, userSourceFile)
+	builder := inspector.NewBuilder(typeChecker, userSourceFile)
 	response := &api.GetAstInfoResponse{}
 
 	// Special case: if requesting SourceFile by kind, build it directly without Node conversion
