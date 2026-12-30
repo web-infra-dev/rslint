@@ -9,15 +9,22 @@ import _ "unsafe"
 
 type DirEntry = vfs.DirEntry
 type Entries = vfs.Entries
-var ErrClosed = vfs.ErrClosed
-var ErrExist = vfs.ErrExist
-var ErrInvalid = vfs.ErrInvalid
-var ErrNotExist = vfs.ErrNotExist
-var ErrPermission = vfs.ErrPermission
+//go:linkname ErrClosed github.com/microsoft/TypeScript/tsc/internal/vfs.ErrClosed
+var ErrClosed error
+//go:linkname ErrExist github.com/microsoft/TypeScript/tsc/internal/vfs.ErrExist
+var ErrExist error
+//go:linkname ErrInvalid github.com/microsoft/TypeScript/tsc/internal/vfs.ErrInvalid
+var ErrInvalid error
+//go:linkname ErrNotExist github.com/microsoft/TypeScript/tsc/internal/vfs.ErrNotExist
+var ErrNotExist error
+//go:linkname ErrPermission github.com/microsoft/TypeScript/tsc/internal/vfs.ErrPermission
+var ErrPermission error
 type FS = vfs.FS
 type FileInfo = vfs.FileInfo
-var SkipAll = vfs.SkipAll
-var SkipDir = vfs.SkipDir
+//go:linkname SkipAll github.com/microsoft/TypeScript/tsc/internal/vfs.SkipAll
+var SkipAll error
+//go:linkname SkipDir github.com/microsoft/TypeScript/tsc/internal/vfs.SkipDir
+var SkipDir error
 //go:linkname WalkDir github.com/microsoft/TypeScript/tsc/internal/vfs.WalkDir
 func WalkDir(fileSystem vfs.FS, root tspath.RootedPath, walkFn vfs.WalkDirFunc) error
 type WalkDirFunc = vfs.WalkDirFunc

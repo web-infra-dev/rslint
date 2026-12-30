@@ -6,8 +6,10 @@ package tspath
 import "github.com/microsoft/TypeScript/tsc/internal/tspath"
 import _ "unsafe"
 
-var AllSupportedExtensions = tspath.AllSupportedExtensions
-var AllSupportedExtensionsWithJson = tspath.AllSupportedExtensionsWithJson
+//go:linkname AllSupportedExtensions github.com/microsoft/TypeScript/tsc/internal/tspath.AllSupportedExtensions
+var AllSupportedExtensions [][]string
+//go:linkname AllSupportedExtensionsWithJson github.com/microsoft/TypeScript/tsc/internal/tspath.AllSupportedExtensionsWithJson
+var AllSupportedExtensionsWithJson [][]string
 const CaseInsensitive = tspath.CaseInsensitive
 const CaseSensitive = tspath.CaseSensitive
 type CaseSensitivity = tspath.CaseSensitivity
@@ -87,7 +89,8 @@ type ExtensionRewrite = tspath.ExtensionRewrite
 const ExtensionTs = tspath.ExtensionTs
 const ExtensionTsBuildInfo = tspath.ExtensionTsBuildInfo
 const ExtensionTsx = tspath.ExtensionTsx
-var ExtensionsNotSupportingExtensionlessResolution = tspath.ExtensionsNotSupportingExtensionlessResolution
+//go:linkname ExtensionsNotSupportingExtensionlessResolution github.com/microsoft/TypeScript/tsc/internal/tspath.ExtensionsNotSupportingExtensionlessResolution
+var ExtensionsNotSupportingExtensionlessResolution []string
 //go:linkname FileExtensionIs github.com/microsoft/TypeScript/tsc/internal/tspath.FileExtensionIs
 func FileExtensionIs(path string, extension string) bool
 //go:linkname FileExtensionIsOneOf github.com/microsoft/TypeScript/tsc/internal/tspath.FileExtensionIsOneOf
@@ -219,14 +222,22 @@ type SourceMapLocation = tspath.SourceMapLocation
 func SplitVolumePath(path string) (volume string, rest string, ok bool)
 //go:linkname StartsWithDirectory github.com/microsoft/TypeScript/tsc/internal/tspath.StartsWithDirectory
 func StartsWithDirectory(fileName string, directoryName string, caseSensitivity tspath.CaseSensitivity) bool
-var SupportedDeclarationExtensions = tspath.SupportedDeclarationExtensions
-var SupportedJSExtensions = tspath.SupportedJSExtensions
-var SupportedJSExtensionsFlat = tspath.SupportedJSExtensionsFlat
-var SupportedTSExtensions = tspath.SupportedTSExtensions
-var SupportedTSExtensionsFlat = tspath.SupportedTSExtensionsFlat
-var SupportedTSExtensionsWithJson = tspath.SupportedTSExtensionsWithJson
-var SupportedTSExtensionsWithJsonFlat = tspath.SupportedTSExtensionsWithJsonFlat
-var SupportedTSImplementationExtensions = tspath.SupportedTSImplementationExtensions
+//go:linkname SupportedDeclarationExtensions github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedDeclarationExtensions
+var SupportedDeclarationExtensions []string
+//go:linkname SupportedJSExtensions github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedJSExtensions
+var SupportedJSExtensions [][]string
+//go:linkname SupportedJSExtensionsFlat github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedJSExtensionsFlat
+var SupportedJSExtensionsFlat []string
+//go:linkname SupportedTSExtensions github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedTSExtensions
+var SupportedTSExtensions [][]string
+//go:linkname SupportedTSExtensionsFlat github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedTSExtensionsFlat
+var SupportedTSExtensionsFlat []string
+//go:linkname SupportedTSExtensionsWithJson github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedTSExtensionsWithJson
+var SupportedTSExtensionsWithJson [][]string
+//go:linkname SupportedTSExtensionsWithJsonFlat github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedTSExtensionsWithJsonFlat
+var SupportedTSExtensionsWithJsonFlat []string
+//go:linkname SupportedTSImplementationExtensions github.com/microsoft/TypeScript/tsc/internal/tspath.SupportedTSImplementationExtensions
+var SupportedTSImplementationExtensions []string
 //go:linkname ToFileNameLowerCase github.com/microsoft/TypeScript/tsc/internal/tspath.ToFileNameLowerCase
 func ToFileNameLowerCase(fileName string) string
 //go:linkname ToFileSpec github.com/microsoft/TypeScript/tsc/internal/tspath.ToFileSpec

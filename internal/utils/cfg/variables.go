@@ -29,8 +29,6 @@ type variableEvent struct {
 	write    *bool
 }
 
-type variableBlock = Block[variableEvent]
-
 // DeadWrites returns the reachable assignments whose values are never read
 // before being overwritten or leaving root. Class static blocks and static
 // field initializers are evaluated inline in their enclosing root (matching
@@ -88,28 +86,29 @@ func deadWritesFromCFG(
 	for index, write := range writes {
 		indices[write.Node] = index
 	}
-	hooks := Hooks[variableEvent]{
-		Read: func(b *Builder[variableEvent], node *ast.Node) {
+	var events BlockEvents[variableEvent]
+	hooks := Hooks{
+		Read: func(b *Builder, node *ast.Node) {
 			if b.Current().Reachable {
 				if variable, ok := reads[node]; ok {
-					b.Emit(variableEvent{variable: variable})
+					events.Emit(b.Current(), variableEvent{variable: variable})
 				}
 			}
 		},
-		Write: func(b *Builder[variableEvent], node *ast.Node) {
+		Write: func(b *Builder, node *ast.Node) {
 			if b.Current().Reachable {
 				if index, ok := indices[node]; ok {
 					dead[index] = true
-					b.Emit(variableEvent{variable: writes[index].Variable, write: &dead[index]})
+					events.Emit(b.Current(), variableEvent{variable: writes[index].Variable, write: &dead[index]})
 				}
 			}
 		},
 	}
 	if hasExpressionReads {
-		hooks.Expression = func(b *Builder[variableEvent], node *ast.Node) {
+		hooks.Expression = func(b *Builder, node *ast.Node) {
 			if node.Kind != ast.KindIdentifier && b.Current().Reachable {
 				if variable, ok := reads[node]; ok {
-					b.Emit(variableEvent{variable: variable})
+					events.Emit(b.Current(), variableEvent{variable: variable})
 				}
 			}
 		}
@@ -121,18 +120,18 @@ func deadWritesFromCFG(
 		b.emit = options.Emit
 	}
 	b.inlineStatic = true
-	b.catchFinally = &catchFinallyTracker[variableEvent]{
+	b.catchFinally = &catchFinallyTracker{
 		currentFinally: -1,
-		onCall: func(b *Builder[variableEvent], callID int) {
+		onCall: func(b *Builder, callID int) {
 			encoded := ^callID
-			if events := b.cur.Events; len(events) > 0 && events[len(events)-1].variable == encoded {
+			if blkEvents := events.At(b.cur); len(blkEvents) > 0 && blkEvents[len(blkEvents)-1].variable == encoded {
 				return
 			}
-			b.Emit(variableEvent{variable: encoded})
+			events.Emit(b.cur, variableEvent{variable: encoded})
 		},
 	}
 	graph := b.build(root)
-	solveWriteLiveness(graph, variableCount, b.catchFinally)
+	solveWriteLiveness(graph, &events, variableCount, b.catchFinally)
 
 	var result []*ast.Node
 	for index, write := range writes {
@@ -149,18 +148,19 @@ func deadWritesFromCFG(
 // functions with `try...finally` run exact per-region (gen, through)
 // bottom-up summarization followed by a single top-down marking pass.
 func solveWriteLiveness(
-	graph *Graph[variableEvent],
+	graph *Graph,
+	events *BlockEvents[variableEvent],
 	variableCount int,
-	cf *catchFinallyTracker[variableEvent],
+	cf *catchFinallyTracker,
 ) {
 	words := (variableCount + 63) / 64
 	blocks := graph.Blocks
 	if cf != nil && len(cf.regions) > 0 {
-		solveFinallyLiveness(blocks, variableCount, words, cf)
+		solveFinallyLiveness(blocks, events, variableCount, words, cf)
 		return
 	}
 	if len(blocks) == 1 && len(blocks[0].Successors) == 0 {
-		markVariableBlockDead(blocks[0], make([]uint64, words), nil, words)
+		markVariableBlockDead(events.At(blocks[0]), make([]uint64, words), nil, words)
 		return
 	}
 
@@ -173,8 +173,9 @@ func solveWriteLiveness(
 		start := i * words
 		// Starting with no live-out values leaves exactly the reads that occur
 		// before the first write of their variable (the block's use set).
-		for j := len(blk.Events) - 1; j >= 0; j-- {
-			e := blk.Events[j]
+		blkEvents := events.At(blk)
+		for j := len(blkEvents) - 1; j >= 0; j-- {
+			e := blkEvents[j]
 			if e.variable < 0 {
 				continue
 			}
@@ -197,7 +198,7 @@ func solveWriteLiveness(
 
 	propagateWriteLiveness(words, def, liveIn, liveOut, offsets, predecessors, queue, queued)
 	for i, blk := range blocks {
-		markVariableBlockDead(blk, liveOut[i*words:(i+1)*words], nil, words)
+		markVariableBlockDead(events.At(blk), liveOut[i*words:(i+1)*words], nil, words)
 	}
 }
 
@@ -268,9 +269,10 @@ type localRegionGraph struct {
 }
 
 type finallySolver struct {
-	blocks     []*variableBlock
-	regions    []finallyRegion[variableEvent]
-	calls      []finallyCall[variableEvent]
+	blocks     []*Block
+	events     *BlockEvents[variableEvent]
+	regions    []finallyRegion
+	calls      []finallyCall
 	callState  []finallyCallState
 	blockOwner []int
 	callParent []int
@@ -297,9 +299,10 @@ type finallySolver struct {
 //     region once against its callers' union normal-exit liveness and already
 //     finalized ancestor exit liveness, then marking dead writes in each block.
 func solveFinallyLiveness(
-	blocks []*variableBlock,
+	blocks []*Block,
+	events *BlockEvents[variableEvent],
 	variableCount, words int,
-	cf *catchFinallyTracker[variableEvent],
+	cf *catchFinallyTracker,
 ) {
 	allOnes := make([]uint64, words)
 	for w := range words {
@@ -328,6 +331,7 @@ func solveFinallyLiveness(
 
 	s := finallySolver{
 		blocks:          blocks,
+		events:          events,
 		regions:         cf.regions,
 		calls:           cf.calls,
 		callState:       cf.callState,
@@ -512,7 +516,7 @@ func solveFinallyLiveness(
 					orBits(liveOutBuf, blockLiveIn[si*words:(si+1)*words])
 				}
 			}
-			markVariableBlockDead(blk, liveOutBuf, callLive, words)
+			markVariableBlockDead(s.events.At(blk), liveOutBuf, callLive, words)
 		}
 	}
 }
@@ -665,8 +669,9 @@ func (s *finallySolver) buildLocalGraph(r int) *localRegionGraph {
 		}
 		start := li * words
 		hasCall := false
-		for j := len(blk.Events) - 1; j >= 0; j-- {
-			e := blk.Events[j]
+		blkEvents := s.events.At(blk)
+		for j := len(blkEvents) - 1; j >= 0; j-- {
+			e := blkEvents[j]
 			if e.variable < 0 {
 				hasCall = true
 				callID := ^e.variable
@@ -690,7 +695,7 @@ func (s *finallySolver) buildLocalGraph(r int) *localRegionGraph {
 			clear(defSoFar)
 			fullDef := g.localDef[start : start+words]
 			var seenFullDefCalls map[int]struct{}
-			for _, e := range blk.Events {
+			for _, e := range blkEvents {
 				if e.variable >= 0 {
 					if e.write != nil {
 						defSoFar[e.variable/64] |= uint64(1) << (e.variable % 64)
@@ -937,9 +942,9 @@ func isAllZero(bits []uint64) bool {
 
 // markVariableBlockDead visits each event once instead of searching forward from every
 // assignment. live starts at the block's exit and is consumed as scratch.
-func markVariableBlockDead(blk *variableBlock, live []uint64, callLive [][]uint64, words int) {
-	for i := len(blk.Events) - 1; i >= 0; i-- {
-		e := blk.Events[i]
+func markVariableBlockDead(events []variableEvent, live []uint64, callLive [][]uint64, words int) {
+	for i := len(events) - 1; i >= 0; i-- {
+		e := events[i]
 		if e.variable < 0 {
 			callID := ^e.variable
 			if callID < len(callLive) && callLive[callID] != nil {
@@ -964,7 +969,7 @@ func markVariableBlockDead(blk *variableBlock, live []uint64, callLive [][]uint6
 // buildVariablePredecessors stores reachable successor edges in reverse as a compact
 // adjacency list. scratch is reused as the worklist, with at most one pending
 // entry per block.
-func buildVariablePredecessors(blocks []*variableBlock) (offsets []int, predecessors []int, scratch []int) {
+func buildVariablePredecessors(blocks []*Block) (offsets []int, predecessors []int, scratch []int) {
 	offsets = make([]int, len(blocks)+1)
 	for _, blk := range blocks {
 		for _, successor := range blk.Successors {

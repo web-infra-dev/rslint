@@ -7,7 +7,8 @@ import "context"
 import "github.com/microsoft/TypeScript/tsc/internal/locale"
 import _ "unsafe"
 
-var Default = locale.Default
+//go:linkname Default github.com/microsoft/TypeScript/tsc/internal/locale.Default
+var Default locale.Locale
 //go:linkname FromContext github.com/microsoft/TypeScript/tsc/internal/locale.FromContext
 func FromContext(ctx context.Context) locale.Locale
 //go:linkname HasLocale github.com/microsoft/TypeScript/tsc/internal/locale.HasLocale

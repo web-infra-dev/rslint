@@ -3,7 +3,6 @@ package linter
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
+	"github.com/zeebo/xxh3"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -74,8 +74,8 @@ func (l *lazyJSONMapID) get() string {
 		if err != nil {
 			return
 		}
-		sum := sha256.Sum256(raw)
-		l.id = hex.EncodeToString(sum[:16])
+		sum := xxh3.Hash128(raw).Bytes()
+		l.id = hex.EncodeToString(sum[:])
 	})
 	return l.id
 }
@@ -119,7 +119,7 @@ type EslintPluginLintRequest struct {
 }
 
 func eslintPluginRuleContextID(batchKey string) string {
-	sum := sha256.Sum256([]byte(batchKey))
+	sum := xxh3.HashString128(batchKey).Bytes()
 	return hex.EncodeToString(sum[:])
 }
 

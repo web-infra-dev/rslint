@@ -12,10 +12,14 @@ const CodeInvalidParams = jsonrpc.CodeInvalidParams
 const CodeInvalidRequest = jsonrpc.CodeInvalidRequest
 const CodeMethodNotFound = jsonrpc.CodeMethodNotFound
 const CodeParseError = jsonrpc.CodeParseError
-var ErrInvalidContentLength = jsonrpc.ErrInvalidContentLength
-var ErrInvalidHeader = jsonrpc.ErrInvalidHeader
-var ErrInvalidJSONRPCVersion = jsonrpc.ErrInvalidJSONRPCVersion
-var ErrNoContentLength = jsonrpc.ErrNoContentLength
+//go:linkname ErrInvalidContentLength github.com/microsoft/TypeScript/tsc/internal/jsonrpc.ErrInvalidContentLength
+var ErrInvalidContentLength error
+//go:linkname ErrInvalidHeader github.com/microsoft/TypeScript/tsc/internal/jsonrpc.ErrInvalidHeader
+var ErrInvalidHeader error
+//go:linkname ErrInvalidJSONRPCVersion github.com/microsoft/TypeScript/tsc/internal/jsonrpc.ErrInvalidJSONRPCVersion
+var ErrInvalidJSONRPCVersion error
+//go:linkname ErrNoContentLength github.com/microsoft/TypeScript/tsc/internal/jsonrpc.ErrNoContentLength
+var ErrNoContentLength error
 type ID = jsonrpc.ID
 type IntegerOrString = jsonrpc.IntegerOrString
 type JSONRPCVersion = jsonrpc.JSONRPCVersion

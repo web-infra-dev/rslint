@@ -3,7 +3,6 @@ package linter
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -2565,7 +2564,7 @@ func TestGroupEslintPluginFiles_PreparedRuleSetCachingAndMutationSafety(t *testi
 	}
 	for _, g := range groups {
 		wantKey := eslintPluginBatchKey(g.files[0])
-		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+		wantID := eslintPluginRuleContextID(wantKey)
 		if g.key != wantKey {
 			t.Fatalf("group key mismatch: got %q, want %q", g.key, wantKey)
 		}
@@ -2803,7 +2802,7 @@ func TestEslintPluginDetachedSignatureCacheAndLazyRuleContextID(t *testing.T) {
 			}
 		}
 		wantKey := eslintPluginBatchKey(files[0])
-		wantID := fmt.Sprintf("%x", sha256.Sum256([]byte(wantKey)))
+		wantID := eslintPluginRuleContextID(wantKey)
 
 		// First dispatch inline (no WithFrameAttachments): shared lazy cell must stay uncomputed.
 		var (

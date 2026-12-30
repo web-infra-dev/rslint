@@ -15,9 +15,12 @@ import "github.com/microsoft/TypeScript/tsc/internal/vfs"
 import _ "unsafe"
 
 type AlternateModeDiagnostics = tsoptions.AlternateModeDiagnostics
-var BuildNameMap = tsoptions.BuildNameMap
-var BuildOpts = tsoptions.BuildOpts
-var CommandLineCompilerOptionsMap = tsoptions.CommandLineCompilerOptionsMap
+//go:linkname BuildNameMap github.com/microsoft/TypeScript/tsc/internal/tsoptions.BuildNameMap
+var BuildNameMap *tsoptions.NameMap
+//go:linkname BuildOpts github.com/microsoft/TypeScript/tsc/internal/tsoptions.BuildOpts
+var BuildOpts []*tsoptions.CommandLineOption
+//go:linkname CommandLineCompilerOptionsMap github.com/microsoft/TypeScript/tsc/internal/tsoptions.CommandLineCompilerOptionsMap
+var CommandLineCompilerOptionsMap tsoptions.CommandLineOptionNameMap
 type CommandLineOption = tsoptions.CommandLineOption
 type CommandLineOptionKind = tsoptions.CommandLineOptionKind
 type CommandLineOptionNameMap = tsoptions.CommandLineOptionNameMap
@@ -38,14 +41,16 @@ const CommandLineOptionTypeListOrElement = tsoptions.CommandLineOptionTypeListOr
 const CommandLineOptionTypeNumber = tsoptions.CommandLineOptionTypeNumber
 const CommandLineOptionTypeObject = tsoptions.CommandLineOptionTypeObject
 const CommandLineOptionTypeString = tsoptions.CommandLineOptionTypeString
-var CompilerNameMap = tsoptions.CompilerNameMap
+//go:linkname CompilerNameMap github.com/microsoft/TypeScript/tsc/internal/tsoptions.CompilerNameMap
+var CompilerNameMap *tsoptions.NameMap
 //go:linkname CompilerOptionsAffectDeclarationPath github.com/microsoft/TypeScript/tsc/internal/tsoptions.CompilerOptionsAffectDeclarationPath
 func CompilerOptionsAffectDeclarationPath(oldOptions *core.CompilerOptions, newOptions *core.CompilerOptions) bool
 //go:linkname CompilerOptionsAffectEmit github.com/microsoft/TypeScript/tsc/internal/tsoptions.CompilerOptionsAffectEmit
 func CompilerOptionsAffectEmit(oldOptions *core.CompilerOptions, newOptions *core.CompilerOptions) bool
 //go:linkname CompilerOptionsAffectSemanticDiagnostics github.com/microsoft/TypeScript/tsc/internal/tsoptions.CompilerOptionsAffectSemanticDiagnostics
 func CompilerOptionsAffectSemanticDiagnostics(oldOptions *core.CompilerOptions, newOptions *core.CompilerOptions) bool
-var CompilerOptionsDidYouMeanDiagnostics = tsoptions.CompilerOptionsDidYouMeanDiagnostics
+//go:linkname CompilerOptionsDidYouMeanDiagnostics github.com/microsoft/TypeScript/tsc/internal/tsoptions.CompilerOptionsDidYouMeanDiagnostics
+var CompilerOptionsDidYouMeanDiagnostics *tsoptions.ParseCommandLineWorkerDiagnostics
 type CompilerOptionsValue = tsoptions.CompilerOptionsValue
 //go:linkname ConvertOptionToAbsolutePath github.com/microsoft/TypeScript/tsc/internal/tsoptions.ConvertOptionToAbsolutePath
 func ConvertOptionToAbsolutePath(o string, v any, optionMap tsoptions.CommandLineOptionNameMap, cwd tspath.RootedDirectoryPath) (any, bool)
@@ -86,9 +91,12 @@ func GetSupportedExtensions(compilerOptions *core.CompilerOptions, extraExtensio
 func GetSupportedExtensionsWithJsonIfResolveJsonModule(compilerOptions *core.CompilerOptions, supportedExtensions [][]string) [][]string
 //go:linkname GetTsConfigPropArrayElementValue github.com/microsoft/TypeScript/tsc/internal/tsoptions.GetTsConfigPropArrayElementValue
 func GetTsConfigPropArrayElementValue(tsConfigSourceFile *ast.SourceFile, propKey string, elementValue string) *ast.StringLiteral
-var LibFilesSet = tsoptions.LibFilesSet
-var LibMap = tsoptions.LibMap
-var Libs = tsoptions.Libs
+//go:linkname LibFilesSet github.com/microsoft/TypeScript/tsc/internal/tsoptions.LibFilesSet
+var LibFilesSet *collections.Set[string]
+//go:linkname LibMap github.com/microsoft/TypeScript/tsc/internal/tsoptions.LibMap
+var LibMap *collections.OrderedMap[string, any]
+//go:linkname Libs github.com/microsoft/TypeScript/tsc/internal/tsoptions.Libs
+var Libs []string
 type NameMap = tsoptions.NameMap
 //go:linkname NewDefaultParseConfigHost github.com/microsoft/TypeScript/tsc/internal/tsoptions.NewDefaultParseConfigHost
 func NewDefaultParseConfigHost(fs vfs.FS) tsoptions.ParseConfigHost
@@ -96,8 +104,10 @@ func NewDefaultParseConfigHost(fs vfs.FS) tsoptions.ParseConfigHost
 func NewParsedCommandLine(compilerOptions *core.CompilerOptions, rootFileNames []tspath.RootedFilePath, projectReferences []*core.ProjectReference, baseDirectory tspath.RootedDirectoryPath, caseSensitivity tspath.CaseSensitivity) *tsoptions.ParsedCommandLine
 //go:linkname NewTsconfigSourceFileFromFilePath github.com/microsoft/TypeScript/tsc/internal/tsoptions.NewTsconfigSourceFileFromFilePath
 func NewTsconfigSourceFileFromFilePath(configFileName tspath.RootedFilePath, configPath tspath.PathKey, configSourceText string) *tsoptions.TsConfigSourceFile
-var OptionsDeclarations = tsoptions.OptionsDeclarations
-var OptionsForBuild = tsoptions.OptionsForBuild
+//go:linkname OptionsDeclarations github.com/microsoft/TypeScript/tsc/internal/tsoptions.OptionsDeclarations
+var OptionsDeclarations []*tsoptions.CommandLineOption
+//go:linkname OptionsForBuild github.com/microsoft/TypeScript/tsc/internal/tsoptions.OptionsForBuild
+var OptionsForBuild []*tsoptions.CommandLineOption
 //go:linkname ParseBuildCommandLine github.com/microsoft/TypeScript/tsc/internal/tsoptions.ParseBuildCommandLine
 func ParseBuildCommandLine(commandLine []string, fs vfs.FS, currentDirectory tspath.RootedDirectoryPath) *tsoptions.ParsedBuildCommandLine
 //go:linkname ParseBuildOptions github.com/microsoft/TypeScript/tsc/internal/tsoptions.ParseBuildOptions
@@ -135,6 +145,7 @@ type TSConfig = tsoptions.TSConfig
 //go:linkname TargetToLibMap github.com/microsoft/TypeScript/tsc/internal/tsoptions.TargetToLibMap
 func TargetToLibMap() map[core.ScriptTarget]string
 type TsConfigSourceFile = tsoptions.TsConfigSourceFile
-var TscBuildOption = tsoptions.TscBuildOption
+//go:linkname TscBuildOption github.com/microsoft/TypeScript/tsc/internal/tsoptions.TscBuildOption
+var TscBuildOption tsoptions.CommandLineOption
 //go:linkname UnmarshalRawCompilerOptions github.com/microsoft/TypeScript/tsc/internal/tsoptions.UnmarshalRawCompilerOptions
 func UnmarshalRawCompilerOptions(dec *json.Decoder, values *collections.OrderedMap[string, any]) error

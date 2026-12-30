@@ -21,7 +21,7 @@ var (
 			},
 		},
 	})
-	requireOnlyLoaderSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[bool]{
+	requireOnlyLoaderSpec = referencetracker.NewGlobalTraceSpec(map[string]*referencetracker.TraceSpec[struct{}]{
 		"require": {Events: referencetracker.EventCall},
 	})
 )
@@ -93,20 +93,20 @@ func CollectRequireTargets(ctx rule.RuleContext) []RequireTarget {
 // match exactly, and destructuring/property-value aliases are not read reports.
 func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName string) map[*ast.Node]bool {
 	reads := make(map[*ast.Node]bool)
-	moduleValue := &referencetracker.TraceSpec[bool]{
-		Properties: map[string]*referencetracker.TraceSpec[bool]{
-			propertyName: {Events: referencetracker.EventRead, Value: true},
+	moduleValue := &referencetracker.TraceSpec[struct{}]{
+		Properties: map[string]*referencetracker.TraceSpec[struct{}]{
+			propertyName: {Events: referencetracker.EventRead},
 		},
 	}
-	var st *referencetracker.SpecTracker[bool]
+	var st *referencetracker.SpecTracker[struct{}]
 	inModuleExpr := 0
-	ensureSpecTracker := func() *referencetracker.SpecTracker[bool] {
+	ensureSpecTracker := func() *referencetracker.SpecTracker[struct{}] {
 		if st != nil {
 			return st
 		}
-		st = referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[bool]) {
+		st = referencetracker.NewSpecTracker(referencetracker.New(ctx), func(ev referencetracker.Event[struct{}]) {
 			if inModuleExpr > 0 {
-				if ev.Value && ast.IsAccessExpression(ev.Node) {
+				if ast.IsAccessExpression(ev.Node) {
 					reads[ev.Node] = true
 				}
 				return
@@ -127,7 +127,7 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 		ensureSpecTracker().TrackGlobals(requireOnlyLoaderSpec)
 	}
 	inModuleExpr = 1
-	var namespace *referencetracker.TraceSpec[bool]
+	var namespace *referencetracker.TraceSpec[struct{}]
 	for _, statement := range ctx.SourceFile.Statements.Nodes {
 		if statement.Kind != ast.KindImportDeclaration {
 			continue
@@ -141,8 +141,8 @@ func CollectModulePropertyReads(ctx rule.RuleContext, moduleName, propertyName s
 			switch binding.Parent.Kind {
 			case ast.KindNamespaceImport:
 				if namespace == nil {
-					namespace = &referencetracker.TraceSpec[bool]{
-						Properties: map[string]*referencetracker.TraceSpec[bool]{"default": moduleValue},
+					namespace = &referencetracker.TraceSpec[struct{}]{
+						Properties: map[string]*referencetracker.TraceSpec[struct{}]{"default": moduleValue},
 					}
 				}
 				value = namespace

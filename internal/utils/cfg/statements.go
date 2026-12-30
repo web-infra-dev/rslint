@@ -7,7 +7,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/staticeval"
 )
 
-func (b *Builder[E]) statements(list *ast.NodeList) {
+func (b *Builder) statements(list *ast.NodeList) {
 	if list == nil {
 		return
 	}
@@ -16,7 +16,7 @@ func (b *Builder[E]) statements(list *ast.NodeList) {
 	}
 }
 
-func (b *Builder[E]) statement(node *ast.Node) {
+func (b *Builder) statement(node *ast.Node) {
 	if node == nil {
 		return
 	}
@@ -122,7 +122,7 @@ func (b *Builder[E]) statement(node *ast.Node) {
 	}
 }
 
-func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
+func (b *Builder) variableDeclarationList(list *ast.Node) {
 	if list == nil {
 		return
 	}
@@ -146,7 +146,7 @@ func (b *Builder[E]) variableDeclarationList(list *ast.Node) {
 	}
 }
 
-func (b *Builder[E]) variableDeclaration(node *ast.Node) {
+func (b *Builder) variableDeclaration(node *ast.Node) {
 	if node == nil {
 		return
 	}
@@ -185,7 +185,7 @@ func (b *Builder[E]) variableDeclaration(node *ast.Node) {
 	b.patternWrites(ref)
 }
 
-func (b *Builder[E]) ifStatement(node *ast.Node) {
+func (b *Builder) ifStatement(node *ast.Node) {
 	stmt := node.AsIfStatement()
 	visitConsequent := b.branches != nil && b.branches.IfConsequent != nil && b.cur.Reachable
 	after := b.newBlock()
@@ -212,7 +212,7 @@ func (b *Builder[E]) ifStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) whileStatement(node *ast.Node) {
+func (b *Builder) whileStatement(node *ast.Node) {
 	stmt := node.AsWhileStatement()
 	test := b.newBlock()
 	b.link(b.cur, test)
@@ -235,7 +235,7 @@ func (b *Builder[E]) whileStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) doStatement(node *ast.Node) {
+func (b *Builder) doStatement(node *ast.Node) {
 	stmt := node.AsDoStatement()
 	body := b.newBlock()
 	b.link(b.cur, body)
@@ -266,7 +266,7 @@ func (b *Builder[E]) doStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) forStatement(node *ast.Node) {
+func (b *Builder) forStatement(node *ast.Node) {
 	stmt := node.AsForStatement()
 	savedUsing := len(b.usingTryDepths)
 	if stmt.Initializer != nil {
@@ -341,7 +341,7 @@ func (b *Builder[E]) forStatement(node *ast.Node) {
 	}
 }
 
-func (b *Builder[E]) forInOfStatement(node *ast.Node) {
+func (b *Builder) forInOfStatement(node *ast.Node) {
 	stmt := node.AsForInOrOfStatement()
 	b.expr(stmt.Expression)
 	element := unknownValue
@@ -432,7 +432,7 @@ func (b *Builder[E]) forInOfStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) switchStatement(node *ast.Node) {
+func (b *Builder) switchStatement(node *ast.Node) {
 	stmt := node.AsSwitchStatement()
 	b.expr(stmt.Expression)
 
@@ -449,8 +449,8 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 		return
 	}
 
-	bodies := make([]*Block[E], len(clauses))
-	dispatchFrom := make([]*Block[E], len(clauses))
+	bodies := make([]*Block, len(clauses))
+	dispatchFrom := make([]*Block, len(clauses))
 	dispatchEdge := make([]int, len(clauses))
 	for i := range dispatchEdge {
 		dispatchEdge[i] = -1
@@ -498,7 +498,7 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 	b.pushJump(node, after, nil, nil)
 	switchJump := len(b.jumps) - 1
 	hadSwitchBreak := false
-	var fallthroughFrom *Block[E]
+	var fallthroughFrom *Block
 	for i, clause := range clauses {
 		beforeFirstCase := firstCaseIndex == -1 || clause.Kind == ast.KindDefaultClause && i < firstCaseIndex
 		barrier := hadSwitchBreak || beforeFirstCase
@@ -528,7 +528,7 @@ func (b *Builder[E]) switchStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) tryStatement(node *ast.Node) {
+func (b *Builder) tryStatement(node *ast.Node) {
 	stmt := node.AsTryStatement()
 	hasCatch := stmt.CatchClause != nil
 	hasFinally := stmt.FinallyBlock != nil
@@ -536,14 +536,14 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	// A nested handler shadows the outer fork only within this try.
 	// Every path leaving it still passed through the original fork.
 	inherited := b.cur.forkedTo
-	frame := &tryFrame[E]{position: posTry, hasFinally: hasFinally, finallyID: -1}
-	var prevCatchFrame *tryFrame[E]
+	frame := &tryFrame{position: posTry, hasFinally: hasFinally, finallyID: -1}
+	var prevCatchFrame *tryFrame
 	if b.catchFinally != nil {
 		cf := b.catchFinally
 		prevCatchFrame = cf.activeFrame
 		if hasFinally {
 			frame.finallyID = len(cf.regions)
-			cf.regions = append(cf.regions, finallyRegion[E]{parentID: cf.currentFinally})
+			cf.regions = append(cf.regions, finallyRegion{parentID: cf.currentFinally})
 			cf.frameByID = append(cf.frameByID, frame)
 		}
 		// Inside TryBlock, exceptions target this try's catch (if any), or
@@ -581,7 +581,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 	// The normal completion of a `try` statement carries on from the end of its
 	// `try` block and from the end of its `catch` block, whether or not either
 	// of them is somewhere control arrives.
-	var normalEnds []*Block[E]
+	var normalEnds []*Block
 	if hasCatch {
 		// ESLint routes the end of a `try` block into the `catch` block as well
 		// as past the statement.
@@ -646,7 +646,7 @@ func (b *Builder[E]) tryStatement(node *ast.Node) {
 
 // Write liveness records the continuation at the exact event that invokes
 // a cleanup, including throws in the middle of a basic block.
-func (b *Builder[E]) buildFinallyCalls(body *ast.Node, frame *tryFrame[E], normalEnds []*Block[E], after *Block[E]) {
+func (b *Builder) buildFinallyCalls(body *ast.Node, frame *tryFrame, normalEnds []*Block, after *Block) {
 	cf := b.catchFinally
 	normalCallID := b.internCall(frame.finallyID, -1, after)
 	for _, end := range normalEnds {
@@ -687,7 +687,7 @@ func (b *Builder[E]) buildFinallyCalls(body *ast.Node, frame *tryFrame[E], norma
 
 // Ordinary graphs represent each completion by a call site. Reachability
 // analysis can use the same traversal without retaining the call sites.
-func (b *Builder[E]) buildFinally(body *ast.Node, frame *tryFrame[E], normalEnds []*Block[E], after, inherited *Block[E]) {
+func (b *Builder) buildFinally(body *ast.Node, frame *tryFrame, normalEnds []*Block, after, inherited *Block) {
 	normalEntry := b.newBlock()
 	for _, end := range normalEnds {
 		b.link(end, normalEntry)
@@ -695,7 +695,7 @@ func (b *Builder[E]) buildFinally(body *ast.Node, frame *tryFrame[E], normalEnds
 	// A throw from the catch can enter an outer handler before the
 	// remaining assignments run. Keep its input distinct even when
 	// ESLint observes the same segment for this and normal completion.
-	var f Finalizer[E]
+	var f Finalizer
 	if b.dataflow != nil {
 		f.jumps = frame.pendingJumps
 	}
@@ -727,7 +727,7 @@ func (b *Builder[E]) buildFinally(body *ast.Node, frame *tryFrame[E], normalEnds
 
 	// A single caller runs inline. Branch analysis only needs reachability
 	// during construction, so it uses the incoming block directly.
-	var entry *Block[E]
+	var entry *Block
 	shared := false
 	for caller := range f.Callers() {
 		caller.Reachable = true
@@ -789,7 +789,7 @@ func (b *Builder[E]) buildFinally(body *ast.Node, frame *tryFrame[E], normalEnds
 	}
 }
 
-func (b *Builder[E]) labeledStatement(node *ast.Node) {
+func (b *Builder) labeledStatement(node *ast.Node) {
 	stmt := node.AsLabeledStatement()
 	if isBreakableStatement(stmt.Statement) {
 		// The label belongs to the loop or switch itself; pushJump reads it
@@ -798,7 +798,7 @@ func (b *Builder[E]) labeledStatement(node *ast.Node) {
 		return
 	}
 	after := b.newBlock()
-	b.jumps = append(b.jumps, jumpTarget[E]{
+	b.jumps = append(b.jumps, jumpTarget{
 		labels:             []string{stmt.Label.Text()},
 		breakTo:            after,
 		tryDepth:           len(b.tryStack),
@@ -811,12 +811,12 @@ func (b *Builder[E]) labeledStatement(node *ast.Node) {
 	b.enter(after)
 }
 
-func (b *Builder[E]) pushJump(node *ast.Node, breakTo, continueTo *Block[E], loop *ast.Node) {
+func (b *Builder) pushJump(node *ast.Node, breakTo, continueTo *Block, loop *ast.Node) {
 	b.pushJumpWithUsing(node, breakTo, continueTo, loop, len(b.usingTryDepths), len(b.usingTryDepths))
 }
 
-func (b *Builder[E]) pushJumpWithUsing(node *ast.Node, breakTo, continueTo *Block[E], loop *ast.Node, breakUsingDepth, continueUsingDepth int) {
-	b.jumps = append(b.jumps, jumpTarget[E]{
+func (b *Builder) pushJumpWithUsing(node *ast.Node, breakTo, continueTo *Block, loop *ast.Node, breakUsingDepth, continueUsingDepth int) {
+	b.jumps = append(b.jumps, jumpTarget{
 		labels:             labelsOf(node),
 		breakTo:            breakTo,
 		continueTo:         continueTo,
@@ -828,7 +828,7 @@ func (b *Builder[E]) pushJumpWithUsing(node *ast.Node, breakTo, continueTo *Bloc
 	})
 }
 
-func (b *Builder[E]) popJump() {
+func (b *Builder) popJump() {
 	b.jumps = b.jumps[:len(b.jumps)-1]
 }
 
@@ -838,7 +838,7 @@ func (b *Builder[E]) popJump() {
 // `finallyCall` for intervening `try...finally` blocks. Returns true when at
 // least one `finally` was crossed (so callers must not add a direct bypass edge
 // to `dest`).
-func (b *Builder[E]) emitJumpUnwind(matchIndex int, isContinue bool) bool {
+func (b *Builder) emitJumpUnwind(matchIndex int, isContinue bool) bool {
 	if b.catchFinally == nil || !b.cur.Reachable {
 		return false
 	}
@@ -898,7 +898,7 @@ func (b *Builder[E]) emitJumpUnwind(matchIndex int, isContinue bool) bool {
 	return false
 }
 
-func (b *Builder[E]) makeBreak(label *ast.Node) {
+func (b *Builder) makeBreak(label *ast.Node) {
 	if !b.cur.Reachable {
 		return
 	}
@@ -934,7 +934,7 @@ func (b *Builder[E]) makeBreak(label *ast.Node) {
 	b.makeUnreachable()
 }
 
-func (b *Builder[E]) makeContinue(label *ast.Node) {
+func (b *Builder) makeContinue(label *ast.Node) {
 	if !b.cur.Reachable {
 		return
 	}
@@ -969,7 +969,7 @@ func (b *Builder[E]) makeContinue(label *ast.Node) {
 	b.makeUnreachable()
 }
 
-func (b *Builder[E]) makeReturn() {
+func (b *Builder) makeReturn() {
 	if !b.cur.Reachable {
 		return
 	}
@@ -986,7 +986,7 @@ func (b *Builder[E]) makeReturn() {
 	b.makeUnreachable()
 }
 
-func (b *Builder[E]) routeReturn() {
+func (b *Builder) routeReturn() {
 	if i := b.returnFrame(); i >= 0 {
 		frame := b.tryStack[i]
 		b.link(b.cur, frame.returnEntry)
@@ -995,12 +995,12 @@ func (b *Builder[E]) routeReturn() {
 	}
 }
 
-func (b *Builder[E]) makeTypeError() {
+func (b *Builder) makeTypeError() {
 	b.lastValue = opaqueObjectOrSymbol
 	b.makeThrow(nil)
 }
 
-func (b *Builder[E]) makeThrow(source *ast.Node) {
+func (b *Builder) makeThrow(source *ast.Node) {
 	if !b.cur.Reachable {
 		return
 	}
@@ -1020,7 +1020,7 @@ func (b *Builder[E]) makeThrow(source *ast.Node) {
 	b.makeUnreachable()
 }
 
-func (b *Builder[E]) routeThrow(value expressionValue, source *ast.Node) {
+func (b *Builder) routeThrow(value expressionValue, source *ast.Node) {
 	if i := b.throwFrame(); i >= 0 {
 		frame := b.tryStack[i]
 		// Check the binding before joining throws. Different literals
@@ -1046,7 +1046,7 @@ func (b *Builder[E]) routeThrow(value expressionValue, source *ast.Node) {
 // makeYield mirrors ESLint's handling of a suspended generator: the caller may
 // resume it with `.return()` or `.throw()`, so both leaving paths are recorded
 // before the normal continuation resumes in a fresh block.
-func (b *Builder[E]) makeYield() {
+func (b *Builder) makeYield() {
 	if !b.cur.Reachable {
 		return
 	}

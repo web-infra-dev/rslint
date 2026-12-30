@@ -11,23 +11,30 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/referencetracker"
 )
 
-var dnsModuleSpec = func() *nodeutil.ModuleTraceSpec[string] {
-	properties := make(map[string]*referencetracker.TraceSpec[string], 18)
+var dnsModuleSpec = func() *nodeutil.ModuleTraceSpec[*rule.RuleMessage] {
+	properties := make(map[string]*referencetracker.TraceSpec[*rule.RuleMessage], 18)
 	for _, name := range []string{
 		"lookup", "lookupService", "getServers", "resolve", "resolve4", "resolve6",
 		"resolveAny", "resolveCname", "resolveMx", "resolveNaptr", "resolveNs",
 		"resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse", "setServers",
 	} {
-		properties[name] = &referencetracker.TraceSpec[string]{
+		msg := &rule.RuleMessage{
+			Id:          "preferPromises",
+			Description: "Use 'dns.promises." + name + "()' instead.",
+		}
+		properties[name] = &referencetracker.TraceSpec[*rule.RuleMessage]{
 			Events: referencetracker.EventCall,
-			Value:  name,
+			Value:  msg,
 		}
 	}
-	properties["Resolver"] = &referencetracker.TraceSpec[string]{
+	properties["Resolver"] = &referencetracker.TraceSpec[*rule.RuleMessage]{
 		Events: referencetracker.EventConstruct,
-		Value:  "Resolver",
+		Value: &rule.RuleMessage{
+			Id:          "preferPromisesNew",
+			Description: "Use 'new dns.promises.Resolver()' instead.",
+		},
 	}
-	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[string]{
+	return nodeutil.NewModuleTraceSpec(map[string]*referencetracker.TraceSpec[*rule.RuleMessage]{
 		"dns": {Properties: properties},
 	})
 }()
@@ -39,11 +46,11 @@ var PreferPromisesDNSRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {
 			type diagnostic struct {
-				node *ast.Node
-				name string
+				node    *ast.Node
+				message *rule.RuleMessage
 			}
 			var diagnostics []diagnostic
-			nodeutil.TrackModuleSpecs(ctx, nil, dnsModuleSpec, func(ev referencetracker.Event[string]) {
+			nodeutil.TrackModuleSpecs(ctx, nil, dnsModuleSpec, func(ev referencetracker.Event[*rule.RuleMessage]) {
 				diagnostics = append(diagnostics, diagnostic{ev.Node, ev.Value})
 			})
 			// Module loaders and ESM imports are traced in separate passes.
@@ -51,17 +58,7 @@ var PreferPromisesDNSRule = rule.Rule{
 				return cmp.Compare(a.node.Pos(), b.node.Pos())
 			})
 			for _, diagnostic := range diagnostics {
-				message := rule.RuleMessage{
-					Id:          "preferPromisesNew",
-					Description: "Use 'new dns.promises.Resolver()' instead.",
-				}
-				if diagnostic.name != "Resolver" {
-					message = rule.RuleMessage{
-						Id:          "preferPromises",
-						Description: "Use 'dns.promises." + diagnostic.name + "()' instead.",
-					}
-				}
-				ctx.ReportNode(diagnostic.node, message)
+				ctx.ReportNode(diagnostic.node, *diagnostic.message)
 			}
 		}}
 	},

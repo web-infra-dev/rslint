@@ -61,7 +61,7 @@ func binaryValue(op ast.Kind, left, right expressionValue) (expressionValue, boo
 	return numericValue, false
 }
 
-func (b *Builder[E]) staticResult(node *ast.Node, check func(any) bool) bool {
+func (b *Builder) staticResult(node *ast.Node, check func(any) bool) bool {
 	if b.dataflow == nil || b.dataflow.Values == nil || b.withDepth != 0 || !b.needsThrowableFork() {
 		return false
 	}
@@ -69,15 +69,15 @@ func (b *Builder[E]) staticResult(node *ast.Node, check func(any) bool) bool {
 	return ok && check(value)
 }
 
-func (b *Builder[E]) primitiveResult(node *ast.Node) bool {
+func (b *Builder) primitiveResult(node *ast.Node) bool {
 	return b.lastValue.safePrimitive() || b.staticResult(node, staticeval.IsPrimitiveStaticValue)
 }
 
-func (b *Builder[E]) safeToAwait(node *ast.Node) bool {
+func (b *Builder) safeToAwait(node *ast.Node) bool {
 	return b.lastValue.safePrimitive() || b.staticResult(node, staticeval.IsNonThenableStaticValue)
 }
 
-func (b *Builder[E]) expr(node *ast.Node) {
+func (b *Builder) expr(node *ast.Node) {
 	b.lastValue = unknownValue
 	if node == nil {
 		return
@@ -324,7 +324,7 @@ func (b *Builder[E]) expr(node *ast.Node) {
 
 // JSX evaluates the factory and opening tag once. A paired element's closing
 // tag is syntax only, even when a child reassigns the component binding.
-func (b *Builder[E]) jsx(node *ast.Node) {
+func (b *Builder) jsx(node *ast.Node) {
 	opening := node
 	var children *ast.NodeList
 	switch node.Kind {
@@ -400,7 +400,7 @@ func jsxKeyArgument(props []*ast.Node) *ast.Node {
 
 // Ordinary code paths model the native iterators of arrays and strings.
 // Branch and write analyses retain possible iterator and downlevel calls.
-func (b *Builder[E]) intrinsicIterable(v expressionValue) bool {
+func (b *Builder) intrinsicIterable(v expressionValue) bool {
 	if v&^(dataArray|stringValue) != 0 {
 		return false
 	}
@@ -420,7 +420,7 @@ func (b *Builder[E]) intrinsicIterable(v expressionValue) bool {
 // all the consumer needs; a control-flow condition cannot merge them before it
 // decides which statement executes, or impossible paths can appear across the
 // join (for example, the short branch of `a || b` reaching an `else` body).
-func (b *Builder[E]) condition(node *ast.Node, whenTrue, whenFalse *Block[E]) {
+func (b *Builder) condition(node *ast.Node, whenTrue, whenFalse *Block) {
 	if node == nil {
 		b.link(b.cur, whenTrue)
 		b.link(b.cur, whenFalse)
@@ -519,7 +519,7 @@ func (b *Builder[E]) condition(node *ast.Node, whenTrue, whenFalse *Block[E]) {
 // visitUnknown routes a child of a node the builder has no dedicated handler
 // for. Statements and expressions are handled by their own walkers so control
 // flow inside them is still modelled.
-func (b *Builder[E]) visitUnknown(node *ast.Node) {
+func (b *Builder) visitUnknown(node *ast.Node) {
 	if node == nil {
 		return
 	}
@@ -533,7 +533,7 @@ func (b *Builder[E]) visitUnknown(node *ast.Node) {
 // Fold literal operations in the existing JavaScript evaluator. A BigInt
 // can be valid, mixed with a Number or used as a zero divisor. Restrict
 // folding to immediate literals and identifiers so long chains remain linear.
-func (b *Builder[E]) coercionThrow(node *ast.Node, operands ...*ast.Node) {
+func (b *Builder) coercionThrow(node *ast.Node, operands ...*ast.Node) {
 	if !b.needsCatchThrow() && ((b.safeRead == nil && b.openCatches == 0) || !b.needsThrowableFork()) {
 		return
 	}
@@ -559,7 +559,7 @@ func (b *Builder[E]) coercionThrow(node *ast.Node, operands ...*ast.Node) {
 	b.recordThrow()
 }
 
-func (b *Builder[E]) binaryExpression(node *ast.Node) {
+func (b *Builder) binaryExpression(node *ast.Node) {
 	binary := node.AsBinaryExpression()
 	operator := binary.OperatorToken.Kind
 
@@ -653,7 +653,7 @@ func (b *Builder[E]) binaryExpression(node *ast.Node) {
 	}
 }
 
-func (b *Builder[E]) conditionalExpression(node *ast.Node) {
+func (b *Builder) conditionalExpression(node *ast.Node) {
 	cond := node.AsConditionalExpression()
 	if truthy, known := b.truthiness(cond.Condition); known {
 		if truthy {
@@ -685,7 +685,7 @@ func (b *Builder[E]) conditionalExpression(node *ast.Node) {
 	b.lastValue = whenTrueValue | whenFalseValue
 }
 
-func (b *Builder[E]) updateExpression(operand *ast.Node) {
+func (b *Builder) updateExpression(operand *ast.Node) {
 	ref := b.readWriteTarget(operand)
 	b.recordThrow()
 	b.patternWrites(ref)
@@ -693,7 +693,7 @@ func (b *Builder[E]) updateExpression(operand *ast.Node) {
 
 // accessOrCall walks a member access or call and forks around each `?.` link so
 // the rest of the chain can be skipped.
-func (b *Builder[E]) accessOrCall(node *ast.Node) {
+func (b *Builder) accessOrCall(node *ast.Node) {
 	outermost := ast.IsOptionalChain(node) && ast.IsOutermostOptionalChain(node)
 	if outermost {
 		b.chainJoins = append(b.chainJoins, b.newBlock())
@@ -763,7 +763,7 @@ func (b *Builder[E]) accessOrCall(node *ast.Node) {
 	}
 }
 
-func (b *Builder[E]) forkOptionalChain(node *ast.Node) {
+func (b *Builder) forkOptionalChain(node *ast.Node) {
 	if len(b.chainJoins) == 0 || !ast.IsOptionalChainRoot(node) {
 		return
 	}
@@ -775,7 +775,7 @@ func (b *Builder[E]) forkOptionalChain(node *ast.Node) {
 
 // typeArguments walks an explicit `<T>` argument list, so a `typeof x` inside
 // it still counts as a read even though nothing in it runs.
-func (b *Builder[E]) typeArguments(node *ast.Node) {
+func (b *Builder) typeArguments(node *ast.Node) {
 	for _, typeArg := range node.TypeArguments() {
 		b.visitType(typeArg)
 	}
@@ -784,7 +784,7 @@ func (b *Builder[E]) typeArguments(node *ast.Node) {
 // typeParameters walks a `<T extends U = D>` declaration list, so a `typeof x`
 // inside a constraint or default still counts as a read even though nothing in
 // it runs.
-func (b *Builder[E]) typeParameters(node *ast.Node) {
+func (b *Builder) typeParameters(node *ast.Node) {
 	for _, typeParam := range node.TypeParameters() {
 		param := typeParam.AsTypeParameterDeclaration()
 		if param == nil {
@@ -798,12 +798,12 @@ func (b *Builder[E]) typeParameters(node *ast.Node) {
 // nestedFunction keeps evaluating the parts of a nested function that belong to
 // the enclosing code path — a computed member name and decorators — while its
 // parameters and body form their own code path root.
-func (b *Builder[E]) nestedFunction(node *ast.Node) {
+func (b *Builder) nestedFunction(node *ast.Node) {
 	b.decoratorExpressions(node)
 	b.memberHeader(node)
 }
 
-func (b *Builder[E]) classLike(node *ast.Node) {
+func (b *Builder) classLike(node *ast.Node) {
 	class := node.ClassLikeData()
 	if class == nil {
 		return
@@ -874,7 +874,7 @@ func (b *Builder[E]) classLike(node *ast.Node) {
 
 // Computed names have already run. Static code has its own this binding
 // and cannot jump to a loop or switch enclosing the class.
-func (b *Builder[E]) staticInitializers(members []*ast.Node, decorated bool, escape *Block[E]) {
+func (b *Builder) staticInitializers(members []*ast.Node, decorated bool, escape *Block) {
 	derived, jumps := b.inDerivedCtor, b.jumps
 	b.inDerivedCtor, b.jumps = false, nil
 	mayMutate := decorated
@@ -906,7 +906,7 @@ func (b *Builder[E]) staticInitializers(members []*ast.Node, decorated bool, esc
 	b.inDerivedCtor, b.jumps = derived, jumps
 }
 
-func (b *Builder[E]) staticFieldMayThrow(member *ast.Node, mayMutate bool) bool {
+func (b *Builder) staticFieldMayThrow(member *ast.Node, mayMutate bool) bool {
 	// Standard decorators can run initializers even on private storage.
 	if !b.emit.LegacyDecorators && ast.HasDecorators(member) {
 		return true
@@ -924,12 +924,12 @@ func (b *Builder[E]) staticFieldMayThrow(member *ast.Node, mayMutate bool) bool 
 
 // Observe only exceptions escaping the static roots. Their own reads,
 // writes and hooks must not be replayed in the enclosing code path.
-func (b *Builder[E]) staticInitializersMayThrow(members []*ast.Node, decorated bool) bool {
+func (b *Builder) staticInitializersMayThrow(members []*ast.Node, decorated bool) bool {
 	first := slices.IndexFunc(members, isStaticClassInitializer)
 	if first < 0 {
 		return false
 	}
-	probe := newBuilder(Hooks[struct{}]{}, nil)
+	probe := newBuilder(Hooks{}, nil)
 	probe.inlineStatic = true
 	probe.emit = b.emit
 	probe.dataflow = b.dataflow
@@ -937,14 +937,14 @@ func (b *Builder[E]) staticInitializersMayThrow(members []*ast.Node, decorated b
 	probe.safeRead, probe.safeWrite = b.safeRead, b.safeWrite
 	probe.openCatches = 1
 	handler := probe.newBlock()
-	probe.tryStack = []*tryFrame[struct{}]{{catchEntry: handler}}
+	probe.tryStack = []*tryFrame{{catchEntry: handler}}
 	probe.staticInitializers(members[first:], decorated, handler)
 	return handler.hasIncoming
 }
 
 // TypeScript emits legacy decorators after static initialization, grouped
 // by instance members, static members, and finally the class and constructor.
-func (b *Builder[E]) legacyClassDecorators(node *ast.Node) {
+func (b *Builder) legacyClassDecorators(node *ast.Node) {
 	for _, static := range []bool{false, true} {
 		for _, member := range node.Members() {
 			if member.Kind == ast.KindConstructor || ast.HasStaticModifier(member) != static {
@@ -993,7 +993,7 @@ func erasedClassMember(member *ast.Node) bool {
 // property initializer — forms its own code path, so its parameters and
 // return type are walked there instead; an index signature has no body, so
 // its parameter and return types are walked here.
-func (b *Builder[E]) memberHeader(node *ast.Node) {
+func (b *Builder) memberHeader(node *ast.Node) {
 	name := node.Name()
 	if name != nil && name.Kind == ast.KindComputedPropertyName {
 		keyExpr := name.AsComputedPropertyName().Expression
@@ -1052,7 +1052,7 @@ func staticKeyCanBePrototype(expr *ast.Node) bool {
 
 // Evaluate decorator expressions in source order. The invocation itself
 // belongs to the application phase selected by classLike.
-func (b *Builder[E]) decoratorExpressions(node *ast.Node) bool {
+func (b *Builder) decoratorExpressions(node *ast.Node) bool {
 	decorators := node.Decorators()
 	for _, decorator := range decorators {
 		b.expr(decorator.AsDecorator().Expression)

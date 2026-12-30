@@ -381,7 +381,7 @@ type esSyntaxPlan struct {
 	strictSupported   featureSet
 	prototypes        map[string][]int
 	activeKinds       []ast.Kind
-	builtinsSpec      *referencetracker.GlobalTraceSpec[builtinSpecVal]
+	builtinsSpec      *referencetracker.GlobalTraceSpec[*builtinSpecVal]
 	builtinsPreFilter []string
 	hasAnyRegexp      bool
 	hasRegexpGroup    bool
@@ -479,22 +479,28 @@ func compileSyntaxPlan(version npmsemver.Range, ignored map[string]struct{}) *es
 	return plan
 }
 
-func compileBuiltinsSpec(plan *esSyntaxPlan) (*referencetracker.GlobalTraceSpec[builtinSpecVal], []string) {
-	globals := map[string]*referencetracker.TraceSpec[builtinSpecVal]{}
-	ensurePath := func(path string) *referencetracker.TraceSpec[builtinSpecVal] {
+func compileBuiltinsSpec(plan *esSyntaxPlan) (*referencetracker.GlobalTraceSpec[*builtinSpecVal], []string) {
+	globals := map[string]*referencetracker.TraceSpec[*builtinSpecVal]{}
+	ensurePath := func(path string) *referencetracker.TraceSpec[*builtinSpecVal] {
 		properties := globals
-		var spec *referencetracker.TraceSpec[builtinSpecVal]
+		var spec *referencetracker.TraceSpec[*builtinSpecVal]
 		for _, part := range strings.Split(path, ".") {
 			spec = properties[part]
 			if spec == nil {
-				spec = &referencetracker.TraceSpec[builtinSpecVal]{
-					Properties: map[string]*referencetracker.TraceSpec[builtinSpecVal]{},
+				spec = &referencetracker.TraceSpec[*builtinSpecVal]{
+					Properties: map[string]*referencetracker.TraceSpec[*builtinSpecVal]{},
 				}
 				properties[part] = spec
 			}
 			properties = spec.Properties
 		}
 		return spec
+	}
+	ensureValue := func(spec *referencetracker.TraceSpec[*builtinSpecVal]) *builtinSpecVal {
+		if spec.Value == nil {
+			spec.Value = &builtinSpecVal{}
+		}
+		return spec.Value
 	}
 
 	for idx, f := range features {
@@ -504,21 +510,22 @@ func compileBuiltinsSpec(plan *esSyntaxPlan) (*referencetracker.GlobalTraceSpec[
 		for _, path := range f.reads {
 			spec := ensurePath(path)
 			spec.Events |= referencetracker.EventRead
-			spec.Value.readFeatures = append(spec.Value.readFeatures, idx)
+			val := ensureValue(spec)
+			val.readFeatures = append(val.readFeatures, idx)
 		}
 	}
 
 	if plan.hasAnyRegexp {
 		spec := ensurePath("RegExp")
 		spec.Events |= referencetracker.EventCall | referencetracker.EventConstruct
-		spec.Value.regexpCall = true
+		ensureValue(spec).regexpCall = true
 	}
 
 	if plan.enabled.has(featResizableAndGrowableArrayBuffers) {
 		for _, name := range []string{"ArrayBuffer", "SharedArrayBuffer"} {
 			spec := ensurePath(name)
 			spec.Events |= referencetracker.EventConstruct
-			spec.Value.resizableAB = true
+			ensureValue(spec).resizableAB = true
 		}
 	}
 
@@ -527,9 +534,9 @@ func compileBuiltinsSpec(plan *esSyntaxPlan) (*referencetracker.GlobalTraceSpec[
 			spec := ensurePath(name)
 			spec.Events |= referencetracker.EventConstruct | referencetracker.EventRead
 			if name == "AggregateError" {
-				spec.Value.errorCauseIdx = 2
+				ensureValue(spec).errorCauseIdx = 2
 			} else {
-				spec.Value.errorCauseIdx = 1
+				ensureValue(spec).errorCauseIdx = 1
 			}
 		}
 	}

@@ -2,7 +2,6 @@ package suppressions
 
 import (
 	"cmp"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -87,11 +86,11 @@ func validateParentDirectory(dir string) error {
 }
 
 func probeDirectoryWritable(dir string) error {
-	probePath := filepath.Join(dir, ".rslint-suppressions-"+rand.Text()+".tmp")
-	probe, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	probe, err := os.CreateTemp(dir, ".rslint-suppressions-*.tmp")
 	if err != nil {
 		return err
 	}
+	probePath := probe.Name()
 	_ = probe.Close()
 	_ = os.Remove(probePath)
 	return nil

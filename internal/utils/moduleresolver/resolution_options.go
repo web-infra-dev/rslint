@@ -1,7 +1,6 @@
 package moduleresolver
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"maps"
 	"slices"
@@ -9,9 +8,10 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/zeebo/xxh3"
 )
 
-type optionsDigest [32]byte
+type optionsDigest = xxh3.Uint128
 
 // PreparedOptions is an immutable snapshot of runtime resolution options. It
 // owns its lists and maps and can be shared across requests and goroutines.
@@ -93,7 +93,7 @@ func encodeOptionsDigest(options Options) optionsDigest {
 		flags |= 1 << 8
 	}
 	buf = binary.LittleEndian.AppendUint16(buf, flags)
-	return sha256.Sum256(buf)
+	return xxh3.Hash128(buf)
 }
 
 func appendLenString(buf []byte, s string) []byte {

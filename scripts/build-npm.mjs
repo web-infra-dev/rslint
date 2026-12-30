@@ -42,7 +42,7 @@ async function build_rslint() {
     fs.mkdirSync(`npm/rslint/${dir}`, { recursive: true });
     await $({
       env: buildEnvironment,
-    })`GOOS=${goos} GOARCH=${goarch} go build -o npm/rslint/${dir}/rslint${ext} ./cmd/rslint`;
+    })`GOOS=${goos} GOARCH=${goarch} go build -trimpath -gcflags=all=-dwarf=false -ldflags="-s -w" -o npm/rslint/${dir}/rslint${ext} ./cmd/rslint`;
   }
 }
 

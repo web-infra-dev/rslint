@@ -2,9 +2,9 @@ package discovery
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path"
 	"sort"
 	"sync/atomic"
@@ -194,7 +194,7 @@ var (
 	// ConfigModuleHost survives. A process nonce prevents the new process from
 	// colliding with an uncollected session left by the old one; the sequence keeps
 	// concurrent builds within this process deterministic and lock-free.
-	configDiscoveryProcessNonce = rand.Text()
+	configDiscoveryProcessNonce = fmt.Sprintf("%016x%016x", rand.Uint64(), rand.Uint64())
 	configDiscoverySequence     atomic.Uint64
 )
 

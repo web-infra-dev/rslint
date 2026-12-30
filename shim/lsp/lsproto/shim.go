@@ -60,7 +60,8 @@ type BooleanOrTypeHierarchyOptionsOrTypeHierarchyRegistrationOptions = lsproto.B
 type BooleanOrWorkspaceSymbolOptions = lsproto.BooleanOrWorkspaceSymbolOptions
 type CallHierarchyClientCapabilities = lsproto.CallHierarchyClientCapabilities
 type CallHierarchyIncomingCall = lsproto.CallHierarchyIncomingCall
-var CallHierarchyIncomingCallsInfo = lsproto.CallHierarchyIncomingCallsInfo
+//go:linkname CallHierarchyIncomingCallsInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CallHierarchyIncomingCallsInfo
+var CallHierarchyIncomingCallsInfo lsproto.RequestInfo[*lsproto.CallHierarchyIncomingCallsParams, lsproto.CallHierarchyIncomingCallsResponse]
 type CallHierarchyIncomingCallsOrNull = lsproto.CallHierarchyIncomingCallsOrNull
 type CallHierarchyIncomingCallsParams = lsproto.CallHierarchyIncomingCallsParams
 type CallHierarchyIncomingCallsResponse = lsproto.CallHierarchyIncomingCallsResponse
@@ -69,7 +70,8 @@ type CallHierarchyItemData = lsproto.CallHierarchyItemData
 type CallHierarchyItemsOrNull = lsproto.CallHierarchyItemsOrNull
 type CallHierarchyOptions = lsproto.CallHierarchyOptions
 type CallHierarchyOutgoingCall = lsproto.CallHierarchyOutgoingCall
-var CallHierarchyOutgoingCallsInfo = lsproto.CallHierarchyOutgoingCallsInfo
+//go:linkname CallHierarchyOutgoingCallsInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CallHierarchyOutgoingCallsInfo
+var CallHierarchyOutgoingCallsInfo lsproto.RequestInfo[*lsproto.CallHierarchyOutgoingCallsParams, lsproto.CallHierarchyOutgoingCallsResponse]
 type CallHierarchyOutgoingCallsOrNull = lsproto.CallHierarchyOutgoingCallsOrNull
 type CallHierarchyOutgoingCallsParams = lsproto.CallHierarchyOutgoingCallsParams
 type CallHierarchyOutgoingCallsResponse = lsproto.CallHierarchyOutgoingCallsResponse
@@ -77,7 +79,8 @@ type CallHierarchyPrepareParams = lsproto.CallHierarchyPrepareParams
 type CallHierarchyPrepareResponse = lsproto.CallHierarchyPrepareResponse
 type CallHierarchyRegistrationOptions = lsproto.CallHierarchyRegistrationOptions
 type CancelParams = lsproto.CancelParams
-var CancelRequestInfo = lsproto.CancelRequestInfo
+//go:linkname CancelRequestInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CancelRequestInfo
+var CancelRequestInfo lsproto.NotificationInfo[*lsproto.CancelParams]
 type ChangeAnnotation = lsproto.ChangeAnnotation
 type ChangeAnnotationsSupportOptions = lsproto.ChangeAnnotationsSupportOptions
 type ClassificationTypeName = lsproto.ClassificationTypeName
@@ -114,7 +117,8 @@ type ClientFoldingRangeKindOptions = lsproto.ClientFoldingRangeKindOptions
 type ClientFoldingRangeOptions = lsproto.ClientFoldingRangeOptions
 type ClientInfo = lsproto.ClientInfo
 type ClientInlayHintResolveOptions = lsproto.ClientInlayHintResolveOptions
-var ClientRegisterCapabilityInfo = lsproto.ClientRegisterCapabilityInfo
+//go:linkname ClientRegisterCapabilityInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.ClientRegisterCapabilityInfo
+var ClientRegisterCapabilityInfo lsproto.RequestInfo[*lsproto.RegistrationParams, lsproto.RegistrationResponse]
 type ClientSemanticTokensRequestFullDelta = lsproto.ClientSemanticTokensRequestFullDelta
 type ClientSemanticTokensRequestOptions = lsproto.ClientSemanticTokensRequestOptions
 type ClientShowMessageActionItemOptions = lsproto.ClientShowMessageActionItemOptions
@@ -123,7 +127,8 @@ type ClientSignatureParameterInformationOptions = lsproto.ClientSignatureParamet
 type ClientSymbolKindOptions = lsproto.ClientSymbolKindOptions
 type ClientSymbolResolveOptions = lsproto.ClientSymbolResolveOptions
 type ClientSymbolTagOptions = lsproto.ClientSymbolTagOptions
-var ClientUnregisterCapabilityInfo = lsproto.ClientUnregisterCapabilityInfo
+//go:linkname ClientUnregisterCapabilityInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.ClientUnregisterCapabilityInfo
+var ClientUnregisterCapabilityInfo lsproto.RequestInfo[*lsproto.UnregistrationParams, lsproto.UnregistrationResponse]
 type CodeAction = lsproto.CodeAction
 type CodeActionClientCapabilities = lsproto.CodeActionClientCapabilities
 type CodeActionContext = lsproto.CodeActionContext
@@ -148,7 +153,8 @@ const CodeActionKindSourceSortImportsTs = lsproto.CodeActionKindSourceSortImport
 type CodeActionOptions = lsproto.CodeActionOptions
 type CodeActionParams = lsproto.CodeActionParams
 type CodeActionRegistrationOptions = lsproto.CodeActionRegistrationOptions
-var CodeActionResolveInfo = lsproto.CodeActionResolveInfo
+//go:linkname CodeActionResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CodeActionResolveInfo
+var CodeActionResolveInfo lsproto.RequestInfo[*lsproto.CodeAction, lsproto.CodeActionResolveResponse]
 type CodeActionResolveResponse = lsproto.CodeActionResolveResponse
 type CodeActionResponse = lsproto.CodeActionResponse
 type CodeActionTag = lsproto.CodeActionTag
@@ -168,7 +174,8 @@ type CodeLensOptions = lsproto.CodeLensOptions
 type CodeLensParams = lsproto.CodeLensParams
 type CodeLensRefreshResponse = lsproto.CodeLensRefreshResponse
 type CodeLensRegistrationOptions = lsproto.CodeLensRegistrationOptions
-var CodeLensResolveInfo = lsproto.CodeLensResolveInfo
+//go:linkname CodeLensResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CodeLensResolveInfo
+var CodeLensResolveInfo lsproto.RequestInfo[*lsproto.CodeLens, lsproto.CodeLensResolveResponse]
 type CodeLensResolveResponse = lsproto.CodeLensResolveResponse
 type CodeLensResponse = lsproto.CodeLensResponse
 type CodeLensWorkspaceClientCapabilities = lsproto.CodeLensWorkspaceClientCapabilities
@@ -221,7 +228,8 @@ const CompletionItemKindUnit = lsproto.CompletionItemKindUnit
 const CompletionItemKindValue = lsproto.CompletionItemKindValue
 const CompletionItemKindVariable = lsproto.CompletionItemKindVariable
 type CompletionItemLabelDetails = lsproto.CompletionItemLabelDetails
-var CompletionItemResolveInfo = lsproto.CompletionItemResolveInfo
+//go:linkname CompletionItemResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CompletionItemResolveInfo
+var CompletionItemResolveInfo lsproto.RequestInfo[*lsproto.CompletionItem, lsproto.CompletionResolveResponse]
 type CompletionItemTag = lsproto.CompletionItemTag
 const CompletionItemTagDeprecated = lsproto.CompletionItemTagDeprecated
 type CompletionItemTagOptions = lsproto.CompletionItemTagOptions
@@ -245,21 +253,32 @@ type ContentMapperManifest = lsproto.ContentMapperManifest
 type CreateFile = lsproto.CreateFile
 type CreateFileOptions = lsproto.CreateFileOptions
 type CreateFilesParams = lsproto.CreateFilesParams
-var CustomInitializeAPISessionInfo = lsproto.CustomInitializeAPISessionInfo
+//go:linkname CustomInitializeAPISessionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomInitializeAPISessionInfo
+var CustomInitializeAPISessionInfo lsproto.RequestInfo[*lsproto.InitializeAPISessionParams, lsproto.CustomInitializeAPISessionResponse]
 type CustomInitializeAPISessionResponse = lsproto.CustomInitializeAPISessionResponse
 type CustomMultiDocumentHighlightResponse = lsproto.CustomMultiDocumentHighlightResponse
-var CustomProjectInfoInfo = lsproto.CustomProjectInfoInfo
+//go:linkname CustomProjectInfoInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomProjectInfoInfo
+var CustomProjectInfoInfo lsproto.RequestInfo[*lsproto.ProjectInfoParams, lsproto.CustomProjectInfoResponse]
 type CustomProjectInfoResponse = lsproto.CustomProjectInfoResponse
-var CustomRunGCInfo = lsproto.CustomRunGCInfo
-var CustomSaveAllocProfileInfo = lsproto.CustomSaveAllocProfileInfo
-var CustomSaveHeapProfileInfo = lsproto.CustomSaveHeapProfileInfo
-var CustomSetContentMapperContributionsInfo = lsproto.CustomSetContentMapperContributionsInfo
+//go:linkname CustomRunGCInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomRunGCInfo
+var CustomRunGCInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.RunGCResponse]
+//go:linkname CustomSaveAllocProfileInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomSaveAllocProfileInfo
+var CustomSaveAllocProfileInfo lsproto.RequestInfo[*lsproto.ProfileParams, lsproto.SaveAllocProfileResponse]
+//go:linkname CustomSaveHeapProfileInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomSaveHeapProfileInfo
+var CustomSaveHeapProfileInfo lsproto.RequestInfo[*lsproto.ProfileParams, lsproto.SaveHeapProfileResponse]
+//go:linkname CustomSetContentMapperContributionsInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomSetContentMapperContributionsInfo
+var CustomSetContentMapperContributionsInfo lsproto.RequestInfo[*lsproto.SetContentMapperContributionsParams, lsproto.CustomSetContentMapperContributionsResponse]
 type CustomSetContentMapperContributionsResponse = lsproto.CustomSetContentMapperContributionsResponse
-var CustomSetLogVerbosityInfo = lsproto.CustomSetLogVerbosityInfo
-var CustomStartCPUProfileInfo = lsproto.CustomStartCPUProfileInfo
-var CustomStopCPUProfileInfo = lsproto.CustomStopCPUProfileInfo
-var CustomTextDocumentMultiDocumentHighlightInfo = lsproto.CustomTextDocumentMultiDocumentHighlightInfo
-var CustomTextDocumentSourceDefinitionInfo = lsproto.CustomTextDocumentSourceDefinitionInfo
+//go:linkname CustomSetLogVerbosityInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomSetLogVerbosityInfo
+var CustomSetLogVerbosityInfo lsproto.NotificationInfo[*lsproto.SetLogVerbosityParams]
+//go:linkname CustomStartCPUProfileInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomStartCPUProfileInfo
+var CustomStartCPUProfileInfo lsproto.RequestInfo[*lsproto.ProfileParams, lsproto.StartCPUProfileResponse]
+//go:linkname CustomStopCPUProfileInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomStopCPUProfileInfo
+var CustomStopCPUProfileInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.StopCPUProfileResponse]
+//go:linkname CustomTextDocumentMultiDocumentHighlightInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomTextDocumentMultiDocumentHighlightInfo
+var CustomTextDocumentMultiDocumentHighlightInfo lsproto.RequestInfo[*lsproto.MultiDocumentHighlightParams, lsproto.CustomMultiDocumentHighlightResponse]
+//go:linkname CustomTextDocumentSourceDefinitionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.CustomTextDocumentSourceDefinitionInfo
+var CustomTextDocumentSourceDefinitionInfo lsproto.RequestInfo[*lsproto.TextDocumentPositionParams, lsproto.CustomTextDocumentSourceDefinitionResponse]
 type CustomTextDocumentSourceDefinitionResponse = lsproto.CustomTextDocumentSourceDefinitionResponse
 type DeclarationClientCapabilities = lsproto.DeclarationClientCapabilities
 type DeclarationOptions = lsproto.DeclarationOptions
@@ -341,7 +360,8 @@ type DocumentLinkData = lsproto.DocumentLinkData
 type DocumentLinkOptions = lsproto.DocumentLinkOptions
 type DocumentLinkParams = lsproto.DocumentLinkParams
 type DocumentLinkRegistrationOptions = lsproto.DocumentLinkRegistrationOptions
-var DocumentLinkResolveInfo = lsproto.DocumentLinkResolveInfo
+//go:linkname DocumentLinkResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.DocumentLinkResolveInfo
+var DocumentLinkResolveInfo lsproto.RequestInfo[*lsproto.DocumentLink, lsproto.DocumentLinkResolveResponse]
 type DocumentLinkResolveResponse = lsproto.DocumentLinkResolveResponse
 type DocumentLinkResponse = lsproto.DocumentLinkResponse
 type DocumentLinksOrNull = lsproto.DocumentLinksOrNull
@@ -386,7 +406,8 @@ type ExecuteCommandOptions = lsproto.ExecuteCommandOptions
 type ExecuteCommandParams = lsproto.ExecuteCommandParams
 type ExecuteCommandRegistrationOptions = lsproto.ExecuteCommandRegistrationOptions
 type ExecuteCommandResponse = lsproto.ExecuteCommandResponse
-var ExitInfo = lsproto.ExitInfo
+//go:linkname ExitInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.ExitInfo
+var ExitInfo lsproto.NotificationInfo[lsproto.NoParams]
 type ExperimentalClientCapabilities = lsproto.ExperimentalClientCapabilities
 type ExperimentalServerCapabilities = lsproto.ExperimentalServerCapabilities
 type FailureHandlingKind = lsproto.FailureHandlingKind
@@ -458,11 +479,13 @@ type InitializationOptionsOrNull = lsproto.InitializationOptionsOrNull
 type InitializeAPISessionParams = lsproto.InitializeAPISessionParams
 type InitializeAPISessionResult = lsproto.InitializeAPISessionResult
 type InitializeError = lsproto.InitializeError
-var InitializeInfo = lsproto.InitializeInfo
+//go:linkname InitializeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.InitializeInfo
+var InitializeInfo lsproto.RequestInfo[*lsproto.InitializeParams, lsproto.InitializeResponse]
 type InitializeParams = lsproto.InitializeParams
 type InitializeResponse = lsproto.InitializeResponse
 type InitializeResult = lsproto.InitializeResult
-var InitializedInfo = lsproto.InitializedInfo
+//go:linkname InitializedInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.InitializedInfo
+var InitializedInfo lsproto.NotificationInfo[*lsproto.InitializedParams]
 type InitializedParams = lsproto.InitializedParams
 type InlayHint = lsproto.InlayHint
 type InlayHintClientCapabilities = lsproto.InlayHintClientCapabilities
@@ -475,7 +498,8 @@ type InlayHintOptions = lsproto.InlayHintOptions
 type InlayHintParams = lsproto.InlayHintParams
 type InlayHintRefreshResponse = lsproto.InlayHintRefreshResponse
 type InlayHintRegistrationOptions = lsproto.InlayHintRegistrationOptions
-var InlayHintResolveInfo = lsproto.InlayHintResolveInfo
+//go:linkname InlayHintResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.InlayHintResolveInfo
+var InlayHintResolveInfo lsproto.RequestInfo[*lsproto.InlayHint, lsproto.InlayHintResolveResponse]
 type InlayHintResolveResponse = lsproto.InlayHintResolveResponse
 type InlayHintResponse = lsproto.InlayHintResponse
 type InlayHintWorkspaceClientCapabilities = lsproto.InlayHintWorkspaceClientCapabilities
@@ -593,7 +617,8 @@ type LocationOrLocationsOrDefinitionLinksOrNull = lsproto.LocationOrLocationsOrD
 type LocationUriOnly = lsproto.LocationUriOnly
 type LocationsOrNull = lsproto.LocationsOrNull
 type LogMessageParams = lsproto.LogMessageParams
-var LogTraceInfo = lsproto.LogTraceInfo
+//go:linkname LogTraceInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.LogTraceInfo
+var LogTraceInfo lsproto.NotificationInfo[*lsproto.LogTraceParams]
 type LogTraceParams = lsproto.LogTraceParams
 type LogVerbosity = lsproto.LogVerbosity
 const LogVerbosityDebug = lsproto.LogVerbosityDebug
@@ -769,7 +794,8 @@ const PrepareSupportDefaultBehaviorIdentifier = lsproto.PrepareSupportDefaultBeh
 type PreviousResultId = lsproto.PreviousResultId
 type ProfileParams = lsproto.ProfileParams
 type ProfileResult = lsproto.ProfileResult
-var ProgressInfo = lsproto.ProgressInfo
+//go:linkname ProgressInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.ProgressInfo
+var ProgressInfo lsproto.NotificationInfo[*lsproto.ProgressParams]
 type ProgressParams = lsproto.ProgressParams
 type ProjectInfoParams = lsproto.ProjectInfoParams
 type ProjectInfoResult = lsproto.ProjectInfoResult
@@ -967,7 +993,8 @@ type ServerCompletionItemOptions = lsproto.ServerCompletionItemOptions
 type ServerInfo = lsproto.ServerInfo
 type SetContentMapperContributionsParams = lsproto.SetContentMapperContributionsParams
 type SetLogVerbosityParams = lsproto.SetLogVerbosityParams
-var SetTraceInfo = lsproto.SetTraceInfo
+//go:linkname SetTraceInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.SetTraceInfo
+var SetTraceInfo lsproto.NotificationInfo[*lsproto.SetTraceParams]
 type SetTraceParams = lsproto.SetTraceParams
 type ShowDocumentClientCapabilities = lsproto.ShowDocumentClientCapabilities
 type ShowDocumentParams = lsproto.ShowDocumentParams
@@ -977,7 +1004,8 @@ type ShowMessageParams = lsproto.ShowMessageParams
 type ShowMessageRequestClientCapabilities = lsproto.ShowMessageRequestClientCapabilities
 type ShowMessageRequestParams = lsproto.ShowMessageRequestParams
 type ShowMessageResponse = lsproto.ShowMessageResponse
-var ShutdownInfo = lsproto.ShutdownInfo
+//go:linkname ShutdownInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.ShutdownInfo
+var ShutdownInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.ShutdownResponse]
 type ShutdownResponse = lsproto.ShutdownResponse
 type SignatureHelp = lsproto.SignatureHelp
 type SignatureHelpClientCapabilities = lsproto.SignatureHelpClientCapabilities
@@ -1058,13 +1086,18 @@ const SymbolKindVariable = lsproto.SymbolKindVariable
 type SymbolTag = lsproto.SymbolTag
 const SymbolTagDeprecated = lsproto.SymbolTagDeprecated
 type TelemetryEvent = lsproto.TelemetryEvent
-var TelemetryEventInfo = lsproto.TelemetryEventInfo
+//go:linkname TelemetryEventInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TelemetryEventInfo
+var TelemetryEventInfo lsproto.NotificationInfo[lsproto.TelemetryEvent]
 type TextDocumentChangeRegistrationOptions = lsproto.TextDocumentChangeRegistrationOptions
 type TextDocumentClientCapabilities = lsproto.TextDocumentClientCapabilities
-var TextDocumentCodeActionInfo = lsproto.TextDocumentCodeActionInfo
-var TextDocumentCodeLensInfo = lsproto.TextDocumentCodeLensInfo
-var TextDocumentColorPresentationInfo = lsproto.TextDocumentColorPresentationInfo
-var TextDocumentCompletionInfo = lsproto.TextDocumentCompletionInfo
+//go:linkname TextDocumentCodeActionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentCodeActionInfo
+var TextDocumentCodeActionInfo lsproto.RequestInfo[*lsproto.CodeActionParams, lsproto.CodeActionResponse]
+//go:linkname TextDocumentCodeLensInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentCodeLensInfo
+var TextDocumentCodeLensInfo lsproto.RequestInfo[*lsproto.CodeLensParams, lsproto.CodeLensResponse]
+//go:linkname TextDocumentColorPresentationInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentColorPresentationInfo
+var TextDocumentColorPresentationInfo lsproto.RequestInfo[*lsproto.ColorPresentationParams, lsproto.ColorPresentationResponse]
+//go:linkname TextDocumentCompletionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentCompletionInfo
+var TextDocumentCompletionInfo lsproto.RequestInfo[*lsproto.CompletionParams, lsproto.CompletionResponse]
 type TextDocumentContentChangePartial = lsproto.TextDocumentContentChangePartial
 type TextDocumentContentChangePartialOrWholeDocument = lsproto.TextDocumentContentChangePartialOrWholeDocument
 type TextDocumentContentChangeWholeDocument = lsproto.TextDocumentContentChangeWholeDocument
@@ -1077,17 +1110,28 @@ type TextDocumentContentRefreshResponse = lsproto.TextDocumentContentRefreshResp
 type TextDocumentContentRegistrationOptions = lsproto.TextDocumentContentRegistrationOptions
 type TextDocumentContentResponse = lsproto.TextDocumentContentResponse
 type TextDocumentContentResult = lsproto.TextDocumentContentResult
-var TextDocumentDeclarationInfo = lsproto.TextDocumentDeclarationInfo
-var TextDocumentDefinitionInfo = lsproto.TextDocumentDefinitionInfo
-var TextDocumentDiagnosticInfo = lsproto.TextDocumentDiagnosticInfo
-var TextDocumentDidChangeInfo = lsproto.TextDocumentDidChangeInfo
-var TextDocumentDidCloseInfo = lsproto.TextDocumentDidCloseInfo
-var TextDocumentDidOpenInfo = lsproto.TextDocumentDidOpenInfo
-var TextDocumentDidSaveInfo = lsproto.TextDocumentDidSaveInfo
-var TextDocumentDocumentColorInfo = lsproto.TextDocumentDocumentColorInfo
-var TextDocumentDocumentHighlightInfo = lsproto.TextDocumentDocumentHighlightInfo
-var TextDocumentDocumentLinkInfo = lsproto.TextDocumentDocumentLinkInfo
-var TextDocumentDocumentSymbolInfo = lsproto.TextDocumentDocumentSymbolInfo
+//go:linkname TextDocumentDeclarationInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDeclarationInfo
+var TextDocumentDeclarationInfo lsproto.RequestInfo[*lsproto.DeclarationParams, lsproto.DeclarationResponse]
+//go:linkname TextDocumentDefinitionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDefinitionInfo
+var TextDocumentDefinitionInfo lsproto.RequestInfo[*lsproto.DefinitionParams, lsproto.DefinitionResponse]
+//go:linkname TextDocumentDiagnosticInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDiagnosticInfo
+var TextDocumentDiagnosticInfo lsproto.RequestInfo[*lsproto.DocumentDiagnosticParams, lsproto.DocumentDiagnosticResponse]
+//go:linkname TextDocumentDidChangeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDidChangeInfo
+var TextDocumentDidChangeInfo lsproto.NotificationInfo[*lsproto.DidChangeTextDocumentParams]
+//go:linkname TextDocumentDidCloseInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDidCloseInfo
+var TextDocumentDidCloseInfo lsproto.NotificationInfo[*lsproto.DidCloseTextDocumentParams]
+//go:linkname TextDocumentDidOpenInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDidOpenInfo
+var TextDocumentDidOpenInfo lsproto.NotificationInfo[*lsproto.DidOpenTextDocumentParams]
+//go:linkname TextDocumentDidSaveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDidSaveInfo
+var TextDocumentDidSaveInfo lsproto.NotificationInfo[*lsproto.DidSaveTextDocumentParams]
+//go:linkname TextDocumentDocumentColorInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDocumentColorInfo
+var TextDocumentDocumentColorInfo lsproto.RequestInfo[*lsproto.DocumentColorParams, lsproto.DocumentColorResponse]
+//go:linkname TextDocumentDocumentHighlightInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDocumentHighlightInfo
+var TextDocumentDocumentHighlightInfo lsproto.RequestInfo[*lsproto.DocumentHighlightParams, lsproto.DocumentHighlightResponse]
+//go:linkname TextDocumentDocumentLinkInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDocumentLinkInfo
+var TextDocumentDocumentLinkInfo lsproto.RequestInfo[*lsproto.DocumentLinkParams, lsproto.DocumentLinkResponse]
+//go:linkname TextDocumentDocumentSymbolInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentDocumentSymbolInfo
+var TextDocumentDocumentSymbolInfo lsproto.RequestInfo[*lsproto.DocumentSymbolParams, lsproto.DocumentSymbolResponse]
 type TextDocumentEdit = lsproto.TextDocumentEdit
 type TextDocumentEditOrCreateFileOrRenameFileOrDeleteFile = lsproto.TextDocumentEditOrCreateFileOrRenameFileOrDeleteFile
 type TextDocumentFilterClientCapabilities = lsproto.TextDocumentFilterClientCapabilities
@@ -1095,38 +1139,61 @@ type TextDocumentFilterLanguage = lsproto.TextDocumentFilterLanguage
 type TextDocumentFilterLanguageOrSchemeOrPattern = lsproto.TextDocumentFilterLanguageOrSchemeOrPattern
 type TextDocumentFilterPattern = lsproto.TextDocumentFilterPattern
 type TextDocumentFilterScheme = lsproto.TextDocumentFilterScheme
-var TextDocumentFoldingRangeInfo = lsproto.TextDocumentFoldingRangeInfo
-var TextDocumentFormattingInfo = lsproto.TextDocumentFormattingInfo
-var TextDocumentHoverInfo = lsproto.TextDocumentHoverInfo
+//go:linkname TextDocumentFoldingRangeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentFoldingRangeInfo
+var TextDocumentFoldingRangeInfo lsproto.RequestInfo[*lsproto.FoldingRangeParams, lsproto.FoldingRangeResponse]
+//go:linkname TextDocumentFormattingInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentFormattingInfo
+var TextDocumentFormattingInfo lsproto.RequestInfo[*lsproto.DocumentFormattingParams, lsproto.DocumentFormattingResponse]
+//go:linkname TextDocumentHoverInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentHoverInfo
+var TextDocumentHoverInfo lsproto.RequestInfo[*lsproto.HoverParams, lsproto.HoverResponse]
 type TextDocumentIdentifier = lsproto.TextDocumentIdentifier
-var TextDocumentImplementationInfo = lsproto.TextDocumentImplementationInfo
-var TextDocumentInlayHintInfo = lsproto.TextDocumentInlayHintInfo
-var TextDocumentInlineCompletionInfo = lsproto.TextDocumentInlineCompletionInfo
-var TextDocumentInlineValueInfo = lsproto.TextDocumentInlineValueInfo
+//go:linkname TextDocumentImplementationInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentImplementationInfo
+var TextDocumentImplementationInfo lsproto.RequestInfo[*lsproto.ImplementationParams, lsproto.ImplementationResponse]
+//go:linkname TextDocumentInlayHintInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentInlayHintInfo
+var TextDocumentInlayHintInfo lsproto.RequestInfo[*lsproto.InlayHintParams, lsproto.InlayHintResponse]
+//go:linkname TextDocumentInlineCompletionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentInlineCompletionInfo
+var TextDocumentInlineCompletionInfo lsproto.RequestInfo[*lsproto.InlineCompletionParams, lsproto.InlineCompletionResponse]
+//go:linkname TextDocumentInlineValueInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentInlineValueInfo
+var TextDocumentInlineValueInfo lsproto.RequestInfo[*lsproto.InlineValueParams, lsproto.InlineValueResponse]
 type TextDocumentItem = lsproto.TextDocumentItem
-var TextDocumentLinkedEditingRangeInfo = lsproto.TextDocumentLinkedEditingRangeInfo
-var TextDocumentMonikerInfo = lsproto.TextDocumentMonikerInfo
-var TextDocumentOnTypeFormattingInfo = lsproto.TextDocumentOnTypeFormattingInfo
+//go:linkname TextDocumentLinkedEditingRangeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentLinkedEditingRangeInfo
+var TextDocumentLinkedEditingRangeInfo lsproto.RequestInfo[*lsproto.LinkedEditingRangeParams, lsproto.LinkedEditingRangeResponse]
+//go:linkname TextDocumentMonikerInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentMonikerInfo
+var TextDocumentMonikerInfo lsproto.RequestInfo[*lsproto.MonikerParams, lsproto.MonikerResponse]
+//go:linkname TextDocumentOnTypeFormattingInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentOnTypeFormattingInfo
+var TextDocumentOnTypeFormattingInfo lsproto.RequestInfo[*lsproto.DocumentOnTypeFormattingParams, lsproto.DocumentOnTypeFormattingResponse]
 type TextDocumentPositionParams = lsproto.TextDocumentPositionParams
-var TextDocumentPrepareCallHierarchyInfo = lsproto.TextDocumentPrepareCallHierarchyInfo
-var TextDocumentPrepareRenameInfo = lsproto.TextDocumentPrepareRenameInfo
-var TextDocumentPrepareTypeHierarchyInfo = lsproto.TextDocumentPrepareTypeHierarchyInfo
-var TextDocumentPublishDiagnosticsInfo = lsproto.TextDocumentPublishDiagnosticsInfo
-var TextDocumentRangeFormattingInfo = lsproto.TextDocumentRangeFormattingInfo
-var TextDocumentRangesFormattingInfo = lsproto.TextDocumentRangesFormattingInfo
-var TextDocumentReferencesInfo = lsproto.TextDocumentReferencesInfo
+//go:linkname TextDocumentPrepareCallHierarchyInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentPrepareCallHierarchyInfo
+var TextDocumentPrepareCallHierarchyInfo lsproto.RequestInfo[*lsproto.CallHierarchyPrepareParams, lsproto.CallHierarchyPrepareResponse]
+//go:linkname TextDocumentPrepareRenameInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentPrepareRenameInfo
+var TextDocumentPrepareRenameInfo lsproto.RequestInfo[*lsproto.PrepareRenameParams, lsproto.PrepareRenameResponse]
+//go:linkname TextDocumentPrepareTypeHierarchyInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentPrepareTypeHierarchyInfo
+var TextDocumentPrepareTypeHierarchyInfo lsproto.RequestInfo[*lsproto.TypeHierarchyPrepareParams, lsproto.TypeHierarchyPrepareResponse]
+//go:linkname TextDocumentPublishDiagnosticsInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentPublishDiagnosticsInfo
+var TextDocumentPublishDiagnosticsInfo lsproto.NotificationInfo[*lsproto.PublishDiagnosticsParams]
+//go:linkname TextDocumentRangeFormattingInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentRangeFormattingInfo
+var TextDocumentRangeFormattingInfo lsproto.RequestInfo[*lsproto.DocumentRangeFormattingParams, lsproto.DocumentRangeFormattingResponse]
+//go:linkname TextDocumentRangesFormattingInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentRangesFormattingInfo
+var TextDocumentRangesFormattingInfo lsproto.RequestInfo[*lsproto.DocumentRangesFormattingParams, lsproto.DocumentRangesFormattingResponse]
+//go:linkname TextDocumentReferencesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentReferencesInfo
+var TextDocumentReferencesInfo lsproto.RequestInfo[*lsproto.ReferenceParams, lsproto.ReferencesResponse]
 type TextDocumentRegistrationOptions = lsproto.TextDocumentRegistrationOptions
-var TextDocumentRenameInfo = lsproto.TextDocumentRenameInfo
+//go:linkname TextDocumentRenameInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentRenameInfo
+var TextDocumentRenameInfo lsproto.RequestInfo[*lsproto.RenameParams, lsproto.RenameResponse]
 type TextDocumentSaveReason = lsproto.TextDocumentSaveReason
 const TextDocumentSaveReasonAfterDelay = lsproto.TextDocumentSaveReasonAfterDelay
 const TextDocumentSaveReasonFocusOut = lsproto.TextDocumentSaveReasonFocusOut
 const TextDocumentSaveReasonManual = lsproto.TextDocumentSaveReasonManual
 type TextDocumentSaveRegistrationOptions = lsproto.TextDocumentSaveRegistrationOptions
-var TextDocumentSelectionRangeInfo = lsproto.TextDocumentSelectionRangeInfo
-var TextDocumentSemanticTokensFullDeltaInfo = lsproto.TextDocumentSemanticTokensFullDeltaInfo
-var TextDocumentSemanticTokensFullInfo = lsproto.TextDocumentSemanticTokensFullInfo
-var TextDocumentSemanticTokensRangeInfo = lsproto.TextDocumentSemanticTokensRangeInfo
-var TextDocumentSignatureHelpInfo = lsproto.TextDocumentSignatureHelpInfo
+//go:linkname TextDocumentSelectionRangeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentSelectionRangeInfo
+var TextDocumentSelectionRangeInfo lsproto.RequestInfo[*lsproto.SelectionRangeParams, lsproto.SelectionRangeResponse]
+//go:linkname TextDocumentSemanticTokensFullDeltaInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentSemanticTokensFullDeltaInfo
+var TextDocumentSemanticTokensFullDeltaInfo lsproto.RequestInfo[*lsproto.SemanticTokensDeltaParams, lsproto.SemanticTokensDeltaResponse]
+//go:linkname TextDocumentSemanticTokensFullInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentSemanticTokensFullInfo
+var TextDocumentSemanticTokensFullInfo lsproto.RequestInfo[*lsproto.SemanticTokensParams, lsproto.SemanticTokensResponse]
+//go:linkname TextDocumentSemanticTokensRangeInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentSemanticTokensRangeInfo
+var TextDocumentSemanticTokensRangeInfo lsproto.RequestInfo[*lsproto.SemanticTokensRangeParams, lsproto.SemanticTokensRangeResponse]
+//go:linkname TextDocumentSignatureHelpInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentSignatureHelpInfo
+var TextDocumentSignatureHelpInfo lsproto.RequestInfo[*lsproto.SignatureHelpParams, lsproto.SignatureHelpResponse]
 type TextDocumentSyncClientCapabilities = lsproto.TextDocumentSyncClientCapabilities
 type TextDocumentSyncKind = lsproto.TextDocumentSyncKind
 const TextDocumentSyncKindFull = lsproto.TextDocumentSyncKindFull
@@ -1134,11 +1201,16 @@ const TextDocumentSyncKindIncremental = lsproto.TextDocumentSyncKindIncremental
 const TextDocumentSyncKindNone = lsproto.TextDocumentSyncKindNone
 type TextDocumentSyncOptions = lsproto.TextDocumentSyncOptions
 type TextDocumentSyncOptionsOrKind = lsproto.TextDocumentSyncOptionsOrKind
-var TextDocumentTypeDefinitionInfo = lsproto.TextDocumentTypeDefinitionInfo
-var TextDocumentVSOnAutoInsertInfo = lsproto.TextDocumentVSOnAutoInsertInfo
-var TextDocumentVSReferencesInfo = lsproto.TextDocumentVSReferencesInfo
-var TextDocumentWillSaveInfo = lsproto.TextDocumentWillSaveInfo
-var TextDocumentWillSaveWaitUntilInfo = lsproto.TextDocumentWillSaveWaitUntilInfo
+//go:linkname TextDocumentTypeDefinitionInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentTypeDefinitionInfo
+var TextDocumentTypeDefinitionInfo lsproto.RequestInfo[*lsproto.TypeDefinitionParams, lsproto.TypeDefinitionResponse]
+//go:linkname TextDocumentVSOnAutoInsertInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentVSOnAutoInsertInfo
+var TextDocumentVSOnAutoInsertInfo lsproto.RequestInfo[*lsproto.VSOnAutoInsertParams, lsproto.VSOnAutoInsertResponse]
+//go:linkname TextDocumentVSReferencesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentVSReferencesInfo
+var TextDocumentVSReferencesInfo lsproto.RequestInfo[*lsproto.ReferenceParams, lsproto.VSReferencesResponse]
+//go:linkname TextDocumentWillSaveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentWillSaveInfo
+var TextDocumentWillSaveInfo lsproto.NotificationInfo[*lsproto.WillSaveTextDocumentParams]
+//go:linkname TextDocumentWillSaveWaitUntilInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TextDocumentWillSaveWaitUntilInfo
+var TextDocumentWillSaveWaitUntilInfo lsproto.RequestInfo[*lsproto.WillSaveTextDocumentParams, lsproto.WillSaveTextDocumentWaitUntilResponse]
 type TextEdit = lsproto.TextEdit
 type TextEditOrAnnotatedTextEditOrSnippetTextEdit = lsproto.TextEditOrAnnotatedTextEditOrSnippetTextEdit
 type TextEditOrInsertReplaceEdit = lsproto.TextEditOrInsertReplaceEdit
@@ -1164,10 +1236,12 @@ type TypeHierarchyOptions = lsproto.TypeHierarchyOptions
 type TypeHierarchyPrepareParams = lsproto.TypeHierarchyPrepareParams
 type TypeHierarchyPrepareResponse = lsproto.TypeHierarchyPrepareResponse
 type TypeHierarchyRegistrationOptions = lsproto.TypeHierarchyRegistrationOptions
-var TypeHierarchySubtypesInfo = lsproto.TypeHierarchySubtypesInfo
+//go:linkname TypeHierarchySubtypesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TypeHierarchySubtypesInfo
+var TypeHierarchySubtypesInfo lsproto.RequestInfo[*lsproto.TypeHierarchySubtypesParams, lsproto.TypeHierarchySubtypesResponse]
 type TypeHierarchySubtypesParams = lsproto.TypeHierarchySubtypesParams
 type TypeHierarchySubtypesResponse = lsproto.TypeHierarchySubtypesResponse
-var TypeHierarchySupertypesInfo = lsproto.TypeHierarchySupertypesInfo
+//go:linkname TypeHierarchySupertypesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.TypeHierarchySupertypesInfo
+var TypeHierarchySupertypesInfo lsproto.RequestInfo[*lsproto.TypeHierarchySupertypesParams, lsproto.TypeHierarchySupertypesResponse]
 type TypeHierarchySupertypesParams = lsproto.TypeHierarchySupertypesParams
 type TypeHierarchySupertypesResponse = lsproto.TypeHierarchySupertypesResponse
 type URI = lsproto.URI
@@ -1229,12 +1303,18 @@ type WillRenameFilesResponse = lsproto.WillRenameFilesResponse
 type WillSaveTextDocumentParams = lsproto.WillSaveTextDocumentParams
 type WillSaveTextDocumentWaitUntilResponse = lsproto.WillSaveTextDocumentWaitUntilResponse
 type WindowClientCapabilities = lsproto.WindowClientCapabilities
-var WindowLogMessageInfo = lsproto.WindowLogMessageInfo
-var WindowShowDocumentInfo = lsproto.WindowShowDocumentInfo
-var WindowShowMessageInfo = lsproto.WindowShowMessageInfo
-var WindowShowMessageRequestInfo = lsproto.WindowShowMessageRequestInfo
-var WindowWorkDoneProgressCancelInfo = lsproto.WindowWorkDoneProgressCancelInfo
-var WindowWorkDoneProgressCreateInfo = lsproto.WindowWorkDoneProgressCreateInfo
+//go:linkname WindowLogMessageInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowLogMessageInfo
+var WindowLogMessageInfo lsproto.NotificationInfo[*lsproto.LogMessageParams]
+//go:linkname WindowShowDocumentInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowShowDocumentInfo
+var WindowShowDocumentInfo lsproto.RequestInfo[*lsproto.ShowDocumentParams, lsproto.ShowDocumentResponse]
+//go:linkname WindowShowMessageInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowShowMessageInfo
+var WindowShowMessageInfo lsproto.NotificationInfo[*lsproto.ShowMessageParams]
+//go:linkname WindowShowMessageRequestInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowShowMessageRequestInfo
+var WindowShowMessageRequestInfo lsproto.RequestInfo[*lsproto.ShowMessageRequestParams, lsproto.ShowMessageResponse]
+//go:linkname WindowWorkDoneProgressCancelInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowWorkDoneProgressCancelInfo
+var WindowWorkDoneProgressCancelInfo lsproto.NotificationInfo[*lsproto.WorkDoneProgressCancelParams]
+//go:linkname WindowWorkDoneProgressCreateInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WindowWorkDoneProgressCreateInfo
+var WindowWorkDoneProgressCreateInfo lsproto.RequestInfo[*lsproto.WorkDoneProgressCreateParams, lsproto.WorkDoneProgressCreateResponse]
 //go:linkname WithClientCapabilities github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WithClientCapabilities
 func WithClientCapabilities(ctx context.Context, caps *lsproto.ResolvedClientCapabilities) context.Context
 type WorkDoneProgressBegin = lsproto.WorkDoneProgressBegin
@@ -1246,27 +1326,39 @@ type WorkDoneProgressEnd = lsproto.WorkDoneProgressEnd
 type WorkDoneProgressOptions = lsproto.WorkDoneProgressOptions
 type WorkDoneProgressParams = lsproto.WorkDoneProgressParams
 type WorkDoneProgressReport = lsproto.WorkDoneProgressReport
-var WorkspaceApplyEditInfo = lsproto.WorkspaceApplyEditInfo
+//go:linkname WorkspaceApplyEditInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceApplyEditInfo
+var WorkspaceApplyEditInfo lsproto.RequestInfo[*lsproto.ApplyWorkspaceEditParams, lsproto.ApplyWorkspaceEditResponse]
 type WorkspaceClientCapabilities = lsproto.WorkspaceClientCapabilities
-var WorkspaceCodeLensRefreshInfo = lsproto.WorkspaceCodeLensRefreshInfo
-var WorkspaceConfigurationInfo = lsproto.WorkspaceConfigurationInfo
-var WorkspaceDiagnosticInfo = lsproto.WorkspaceDiagnosticInfo
+//go:linkname WorkspaceCodeLensRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceCodeLensRefreshInfo
+var WorkspaceCodeLensRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.CodeLensRefreshResponse]
+//go:linkname WorkspaceConfigurationInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceConfigurationInfo
+var WorkspaceConfigurationInfo lsproto.RequestInfo[*lsproto.ConfigurationParams, lsproto.ConfigurationResponse]
+//go:linkname WorkspaceDiagnosticInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDiagnosticInfo
+var WorkspaceDiagnosticInfo lsproto.RequestInfo[*lsproto.WorkspaceDiagnosticParams, lsproto.WorkspaceDiagnosticResponse]
 type WorkspaceDiagnosticParams = lsproto.WorkspaceDiagnosticParams
-var WorkspaceDiagnosticRefreshInfo = lsproto.WorkspaceDiagnosticRefreshInfo
+//go:linkname WorkspaceDiagnosticRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDiagnosticRefreshInfo
+var WorkspaceDiagnosticRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.DiagnosticRefreshResponse]
 type WorkspaceDiagnosticReport = lsproto.WorkspaceDiagnosticReport
 type WorkspaceDiagnosticReportPartialResult = lsproto.WorkspaceDiagnosticReportPartialResult
 type WorkspaceDiagnosticResponse = lsproto.WorkspaceDiagnosticResponse
-var WorkspaceDidChangeConfigurationInfo = lsproto.WorkspaceDidChangeConfigurationInfo
-var WorkspaceDidChangeWatchedFilesInfo = lsproto.WorkspaceDidChangeWatchedFilesInfo
-var WorkspaceDidChangeWorkspaceFoldersInfo = lsproto.WorkspaceDidChangeWorkspaceFoldersInfo
-var WorkspaceDidCreateFilesInfo = lsproto.WorkspaceDidCreateFilesInfo
-var WorkspaceDidDeleteFilesInfo = lsproto.WorkspaceDidDeleteFilesInfo
-var WorkspaceDidRenameFilesInfo = lsproto.WorkspaceDidRenameFilesInfo
+//go:linkname WorkspaceDidChangeConfigurationInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidChangeConfigurationInfo
+var WorkspaceDidChangeConfigurationInfo lsproto.NotificationInfo[*lsproto.DidChangeConfigurationParams]
+//go:linkname WorkspaceDidChangeWatchedFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidChangeWatchedFilesInfo
+var WorkspaceDidChangeWatchedFilesInfo lsproto.NotificationInfo[*lsproto.DidChangeWatchedFilesParams]
+//go:linkname WorkspaceDidChangeWorkspaceFoldersInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidChangeWorkspaceFoldersInfo
+var WorkspaceDidChangeWorkspaceFoldersInfo lsproto.NotificationInfo[*lsproto.DidChangeWorkspaceFoldersParams]
+//go:linkname WorkspaceDidCreateFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidCreateFilesInfo
+var WorkspaceDidCreateFilesInfo lsproto.NotificationInfo[*lsproto.CreateFilesParams]
+//go:linkname WorkspaceDidDeleteFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidDeleteFilesInfo
+var WorkspaceDidDeleteFilesInfo lsproto.NotificationInfo[*lsproto.DeleteFilesParams]
+//go:linkname WorkspaceDidRenameFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceDidRenameFilesInfo
+var WorkspaceDidRenameFilesInfo lsproto.NotificationInfo[*lsproto.RenameFilesParams]
 type WorkspaceEdit = lsproto.WorkspaceEdit
 type WorkspaceEditClientCapabilities = lsproto.WorkspaceEditClientCapabilities
 type WorkspaceEditMetadata = lsproto.WorkspaceEditMetadata
 type WorkspaceEditOrNull = lsproto.WorkspaceEditOrNull
-var WorkspaceExecuteCommandInfo = lsproto.WorkspaceExecuteCommandInfo
+//go:linkname WorkspaceExecuteCommandInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceExecuteCommandInfo
+var WorkspaceExecuteCommandInfo lsproto.RequestInfo[*lsproto.ExecuteCommandParams, lsproto.ExecuteCommandResponse]
 type WorkspaceFolder = lsproto.WorkspaceFolder
 type WorkspaceFolderOrURI = lsproto.WorkspaceFolderOrURI
 type WorkspaceFoldersChangeEvent = lsproto.WorkspaceFoldersChangeEvent
@@ -1274,27 +1366,39 @@ type WorkspaceFoldersInitializeParams = lsproto.WorkspaceFoldersInitializeParams
 type WorkspaceFoldersOrNull = lsproto.WorkspaceFoldersOrNull
 type WorkspaceFoldersResponse = lsproto.WorkspaceFoldersResponse
 type WorkspaceFoldersServerCapabilities = lsproto.WorkspaceFoldersServerCapabilities
-var WorkspaceFoldingRangeRefreshInfo = lsproto.WorkspaceFoldingRangeRefreshInfo
+//go:linkname WorkspaceFoldingRangeRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceFoldingRangeRefreshInfo
+var WorkspaceFoldingRangeRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.FoldingRangeRefreshResponse]
 type WorkspaceFullDocumentDiagnosticReport = lsproto.WorkspaceFullDocumentDiagnosticReport
 type WorkspaceFullDocumentDiagnosticReportOrUnchangedDocumentDiagnosticReport = lsproto.WorkspaceFullDocumentDiagnosticReportOrUnchangedDocumentDiagnosticReport
-var WorkspaceInlayHintRefreshInfo = lsproto.WorkspaceInlayHintRefreshInfo
-var WorkspaceInlineValueRefreshInfo = lsproto.WorkspaceInlineValueRefreshInfo
+//go:linkname WorkspaceInlayHintRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceInlayHintRefreshInfo
+var WorkspaceInlayHintRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.InlayHintRefreshResponse]
+//go:linkname WorkspaceInlineValueRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceInlineValueRefreshInfo
+var WorkspaceInlineValueRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.InlineValueRefreshResponse]
 type WorkspaceOptions = lsproto.WorkspaceOptions
-var WorkspaceSemanticTokensRefreshInfo = lsproto.WorkspaceSemanticTokensRefreshInfo
+//go:linkname WorkspaceSemanticTokensRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceSemanticTokensRefreshInfo
+var WorkspaceSemanticTokensRefreshInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.SemanticTokensRefreshResponse]
 type WorkspaceSymbol = lsproto.WorkspaceSymbol
 type WorkspaceSymbolClientCapabilities = lsproto.WorkspaceSymbolClientCapabilities
 type WorkspaceSymbolData = lsproto.WorkspaceSymbolData
-var WorkspaceSymbolInfo = lsproto.WorkspaceSymbolInfo
+//go:linkname WorkspaceSymbolInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceSymbolInfo
+var WorkspaceSymbolInfo lsproto.RequestInfo[*lsproto.WorkspaceSymbolParams, lsproto.WorkspaceSymbolResponse]
 type WorkspaceSymbolOptions = lsproto.WorkspaceSymbolOptions
 type WorkspaceSymbolParams = lsproto.WorkspaceSymbolParams
 type WorkspaceSymbolRegistrationOptions = lsproto.WorkspaceSymbolRegistrationOptions
-var WorkspaceSymbolResolveInfo = lsproto.WorkspaceSymbolResolveInfo
+//go:linkname WorkspaceSymbolResolveInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceSymbolResolveInfo
+var WorkspaceSymbolResolveInfo lsproto.RequestInfo[*lsproto.WorkspaceSymbol, lsproto.WorkspaceSymbolResolveResponse]
 type WorkspaceSymbolResolveResponse = lsproto.WorkspaceSymbolResolveResponse
 type WorkspaceSymbolResponse = lsproto.WorkspaceSymbolResponse
-var WorkspaceTextDocumentContentInfo = lsproto.WorkspaceTextDocumentContentInfo
-var WorkspaceTextDocumentContentRefreshInfo = lsproto.WorkspaceTextDocumentContentRefreshInfo
+//go:linkname WorkspaceTextDocumentContentInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceTextDocumentContentInfo
+var WorkspaceTextDocumentContentInfo lsproto.RequestInfo[*lsproto.TextDocumentContentParams, lsproto.TextDocumentContentResponse]
+//go:linkname WorkspaceTextDocumentContentRefreshInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceTextDocumentContentRefreshInfo
+var WorkspaceTextDocumentContentRefreshInfo lsproto.RequestInfo[*lsproto.TextDocumentContentRefreshParams, lsproto.TextDocumentContentRefreshResponse]
 type WorkspaceUnchangedDocumentDiagnosticReport = lsproto.WorkspaceUnchangedDocumentDiagnosticReport
-var WorkspaceWillCreateFilesInfo = lsproto.WorkspaceWillCreateFilesInfo
-var WorkspaceWillDeleteFilesInfo = lsproto.WorkspaceWillDeleteFilesInfo
-var WorkspaceWillRenameFilesInfo = lsproto.WorkspaceWillRenameFilesInfo
-var WorkspaceWorkspaceFoldersInfo = lsproto.WorkspaceWorkspaceFoldersInfo
+//go:linkname WorkspaceWillCreateFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceWillCreateFilesInfo
+var WorkspaceWillCreateFilesInfo lsproto.RequestInfo[*lsproto.CreateFilesParams, lsproto.WillCreateFilesResponse]
+//go:linkname WorkspaceWillDeleteFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceWillDeleteFilesInfo
+var WorkspaceWillDeleteFilesInfo lsproto.RequestInfo[*lsproto.DeleteFilesParams, lsproto.WillDeleteFilesResponse]
+//go:linkname WorkspaceWillRenameFilesInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceWillRenameFilesInfo
+var WorkspaceWillRenameFilesInfo lsproto.RequestInfo[*lsproto.RenameFilesParams, lsproto.WillRenameFilesResponse]
+//go:linkname WorkspaceWorkspaceFoldersInfo github.com/microsoft/TypeScript/tsc/internal/lsp/lsproto.WorkspaceWorkspaceFoldersInfo
+var WorkspaceWorkspaceFoldersInfo lsproto.RequestInfo[lsproto.NoParams, lsproto.WorkspaceFoldersResponse]

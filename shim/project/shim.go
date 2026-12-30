@@ -32,7 +32,8 @@ type ContentMapperContributions = project.ContentMapperContributions
 func ContentMapperExtensionPattern(extension string) string
 type ContentMapperSelector = project.ContentMapperSelector
 type CreateProgramResult = project.CreateProgramResult
-var ErrNoProjectForUnknownScriptKind = project.ErrNoProjectForUnknownScriptKind
+//go:linkname ErrNoProjectForUnknownScriptKind github.com/microsoft/TypeScript/tsc/internal/project.ErrNoProjectForUnknownScriptKind
+var ErrNoProjectForUnknownScriptKind error
 type ExtendedConfigCache = project.ExtendedConfigCache
 type ExtendedConfigCacheEntry = project.ExtendedConfigCacheEntry
 type ExtendedConfigParseArgs = project.ExtendedConfigParseArgs

@@ -37,6 +37,73 @@ func emitFieldAccessor(out *strings.Builder, receiver *types.Named, selector str
 		name, selector, types.TypeString(receiver, qualifier), types.TypeString(field.Type(), qualifier), name, selector)
 }
 
+func containsUnexported(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch t := t.(type) {
+	case *types.Alias:
+		if t.Obj().Pkg() != nil && !t.Obj().Exported() {
+			return true
+		}
+		return containsUnexported(types.Unalias(t), seen)
+	case *types.Named:
+		if t.Obj().Pkg() != nil && !t.Obj().Exported() {
+			return true
+		}
+		for arg := range t.TypeArgs().Types() {
+			if containsUnexported(arg, seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Pointer:
+		return containsUnexported(t.Elem(), seen)
+	case *types.Slice:
+		return containsUnexported(t.Elem(), seen)
+	case *types.Array:
+		return containsUnexported(t.Elem(), seen)
+	case *types.Map:
+		return containsUnexported(t.Key(), seen) || containsUnexported(t.Elem(), seen)
+	case *types.Chan:
+		return containsUnexported(t.Elem(), seen)
+	case *types.Struct:
+		for field := range t.Fields() {
+			if containsUnexported(field.Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Signature:
+		for param := range t.Params().Variables() {
+			if containsUnexported(param.Type(), seen) {
+				return true
+			}
+		}
+		for res := range t.Results().Variables() {
+			if containsUnexported(res.Type(), seen) {
+				return true
+			}
+		}
+		return false
+	case *types.Interface:
+		for i := range t.NumEmbeddeds() {
+			if containsUnexported(t.EmbeddedType(i), seen) {
+				return true
+			}
+		}
+		for i := range t.NumExplicitMethods() {
+			if containsUnexported(t.ExplicitMethod(i).Type(), seen) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // check whether signature can be exported
 func canBeExported(t types.Signature) bool {
 	if params := t.Params(); params != nil {
@@ -350,74 +417,6 @@ func main() {
 					importPackage("unsafe", true)
 
 					matchedExtraFields[name] = true
-					var containsUnexported func(t types.Type, seen map[types.Type]bool) bool
-					containsUnexported = func(t types.Type, seen map[types.Type]bool) bool {
-						if seen[t] {
-							return false
-						}
-						seen[t] = true
-						switch t := t.(type) {
-						case *types.Alias:
-							if !t.Obj().Exported() {
-								return true
-							}
-							return containsUnexported(types.Unalias(t), seen)
-						case *types.Named:
-							if !t.Obj().Exported() {
-								return true
-							}
-							for arg := range t.TypeArgs().Types() {
-								if containsUnexported(arg, seen) {
-									return true
-								}
-							}
-							return false
-						case *types.Pointer:
-							return containsUnexported(t.Elem(), seen)
-						case *types.Slice:
-							return containsUnexported(t.Elem(), seen)
-						case *types.Array:
-							return containsUnexported(t.Elem(), seen)
-						case *types.Map:
-							return containsUnexported(t.Key(), seen) || containsUnexported(t.Elem(), seen)
-						case *types.Chan:
-							return containsUnexported(t.Elem(), seen)
-						case *types.Struct:
-							for field := range t.Fields() {
-								if containsUnexported(field.Type(), seen) {
-									return true
-								}
-							}
-							return false
-						case *types.Signature:
-							for param := range t.Params().Variables() {
-								if containsUnexported(param.Type(), seen) {
-									return true
-								}
-							}
-							for res := range t.Results().Variables() {
-								if containsUnexported(res.Type(), seen) {
-									return true
-								}
-							}
-							return false
-						case *types.Interface:
-							for i := range t.NumEmbeddeds() {
-								if containsUnexported(t.EmbeddedType(i), seen) {
-									return true
-								}
-							}
-							for i := range t.NumExplicitMethods() {
-								if containsUnexported(t.ExplicitMethod(i).Type(), seen) {
-									return true
-								}
-							}
-							return false
-						default:
-							return false
-						}
-					}
-
 					var renderMirrorType func(t types.Type) string
 					renderMirrorType = func(t types.Type) string {
 						if !containsUnexported(t, map[types.Type]bool{}) {
@@ -514,7 +513,23 @@ func main() {
 			case *types.Const:
 				printReexport("const")
 			case *types.Var:
-				printReexport("var")
+				if containsUnexported(object.Type(), map[types.Type]bool{}) {
+					printReexport("var")
+				} else {
+					importPackage("unsafe", false)
+					importPackage(pkg.Types.Path(), false)
+					shimBuilder.WriteString("//go:linkname ")
+					shimBuilder.WriteString(name)
+					shimBuilder.WriteByte(' ')
+					shimBuilder.WriteString(pkg.Types.Path())
+					shimBuilder.WriteByte('.')
+					shimBuilder.WriteString(name)
+					shimBuilder.WriteString("\nvar ")
+					shimBuilder.WriteString(name)
+					shimBuilder.WriteByte(' ')
+					shimBuilder.WriteString(types.TypeString(object.Type(), qualifierOnlyPackageName))
+					shimBuilder.WriteByte('\n')
+				}
 			case *types.Func:
 				if !slices.Contains(extraShim.IgnoreFunctions, name) {
 					if object.Signature().TypeParams() != nil {

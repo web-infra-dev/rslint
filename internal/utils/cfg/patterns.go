@@ -14,7 +14,7 @@ type assignmentReference struct {
 	receiver expressionValue
 }
 
-func (b *Builder[E]) readWriteTarget(node *ast.Node) assignmentReference {
+func (b *Builder) readWriteTarget(node *ast.Node) assignmentReference {
 	ref := b.patternTarget(node, true)
 	if id := ref.target; b.needsCatchThrow() && id != nil && ast.IsIdentifier(id) &&
 		(b.withDepth > 0 || b.safeRead == nil || !b.safeRead(id)) {
@@ -23,7 +23,7 @@ func (b *Builder[E]) readWriteTarget(node *ast.Node) assignmentReference {
 	return ref
 }
 
-func (b *Builder[E]) identifierTarget(node *ast.Node) {
+func (b *Builder) identifierTarget(node *ast.Node) {
 	if !isThrowableIdentifier(node) || !b.needsThrowableFork() {
 		return
 	}
@@ -42,7 +42,7 @@ func (b *Builder[E]) identifierTarget(node *ast.Node) {
 // When readsValue is false (plain `=`), member targets only evaluate their base
 // receiver and key expression before the RHS — neither null-receiver dereference,
 // `ToPropertyKey`, nor setters run until `PutValue` in patternWrites.
-func (b *Builder[E]) patternTarget(node *ast.Node, readsValue bool) assignmentReference {
+func (b *Builder) patternTarget(node *ast.Node, readsValue bool) assignmentReference {
 	ref := assignmentReference{target: node}
 	if node == nil {
 		return ref
@@ -101,7 +101,7 @@ func (b *Builder[E]) patternTarget(node *ast.Node, readsValue bool) assignmentRe
 }
 
 // patternWrites applies PutValue after the assigned expression has run.
-func (b *Builder[E]) patternWrites(ref assignmentReference) {
+func (b *Builder) patternWrites(ref assignmentReference) {
 	node := ref.target
 	if node == nil {
 		return
@@ -121,7 +121,7 @@ func (b *Builder[E]) patternWrites(ref assignmentReference) {
 	b.recordThrow()
 }
 
-func (b *Builder[E]) destructure(target, source *ast.Node) {
+func (b *Builder) destructure(target, source *ast.Node) {
 	b.expr(source)
 	b.bindDestructured(target, b.bindingFacts(target, b.lastValue, source, false))
 }
@@ -134,7 +134,7 @@ func nestedBinding(element *ast.Node) bool {
 // Check the receiver separately from keys, defaults and assignment targets,
 // which patternBind evaluates in order. Branch and liveness analyses also
 // allow downlevel helpers and patched iterators to throw.
-func (b *Builder[E]) bindingFacts(target *ast.Node, value expressionValue, source *ast.Node, forOf bool) staticeval.BindingFacts {
+func (b *Builder) bindingFacts(target *ast.Node, value expressionValue, source *ast.Node, forOf bool) staticeval.BindingFacts {
 	pattern := ast.SkipOuterExpressions(target, ast.OEKAll)
 	if emptyObjectPattern(pattern) {
 		return staticeval.BindingFacts{Safe: value&nullishValue == 0}
@@ -175,7 +175,7 @@ func emptyObjectPattern(pattern *ast.Node) bool {
 		ast.IsObjectLiteralExpression(pattern) && len(pattern.Properties()) == 0
 }
 
-func (b *Builder[E]) bindDestructured(target *ast.Node, facts staticeval.BindingFacts) {
+func (b *Builder) bindDestructured(target *ast.Node, facts staticeval.BindingFacts) {
 	if !facts.Safe && (b.branches != nil || b.safeRead != nil || b.openCatches != 0) {
 		b.firstThrowableFork()
 	}
@@ -193,7 +193,7 @@ func (b *Builder[E]) bindDestructured(target *ast.Node, facts staticeval.Binding
 // time, after the assigned expression has produced its value: each element in
 // source order evaluates its computed key, forks around its default, and
 // writes its target.
-func (b *Builder[E]) patternBind(node *ast.Node) {
+func (b *Builder) patternBind(node *ast.Node) {
 	if node == nil {
 		return
 	}
@@ -282,7 +282,7 @@ func (b *Builder[E]) patternBind(node *ast.Node) {
 // An assignment element evaluates its destination reference before the source
 // getter or iterator step. A nested pattern, in contrast, receives the value
 // (including any default) before it starts evaluating its own elements.
-func (b *Builder[E]) assignmentElement(target *ast.Node) {
+func (b *Builder) assignmentElement(target *ast.Node) {
 	var fallback *ast.Node
 	if ast.IsAssignmentExpression(target, true) {
 		assignment := target.AsBinaryExpression()
@@ -301,13 +301,13 @@ func (b *Builder[E]) assignmentElement(target *ast.Node) {
 	b.patternWrites(ref)
 }
 
-func (b *Builder[E]) bindWithDefault(target *ast.Node, fallback *ast.Node) {
+func (b *Builder) bindWithDefault(target *ast.Node, fallback *ast.Node) {
 	b.defaultValue(fallback)
 	b.patternBind(target)
 }
 
 // A default runs only when the incoming value is undefined.
-func (b *Builder[E]) defaultValue(fallback *ast.Node) {
+func (b *Builder) defaultValue(fallback *ast.Node) {
 	if fallback == nil || b.skippedDefaults[fallback] {
 		return
 	}

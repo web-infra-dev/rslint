@@ -33,7 +33,7 @@ func TestImplicitCallsCanReachCatch(t *testing.T) {
 	} {
 		source := "function render() { try { " + body + " } catch {} }"
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/render.tsx", PathKey: "/render.tsx"}, source, core.ScriptKindTSX)
-		if !Build(file.Statements.Nodes[0], Hooks[struct{}]{}).EndReachable {
+		if !Build(file.Statements.Nodes[0], Hooks{}).EndReachable {
 			t.Errorf("a throwing implicit call can fall through the catch in %s", body)
 		}
 	}
@@ -69,7 +69,7 @@ func TestSafeOperationsDoNotEnterCatch(t *testing.T) {
 func TestCaughtExceptionDoesNotEscapeFinally(t *testing.T) {
 	const source = "function run() { try { try { work(); } catch { return 1; } finally {} return 2; } catch {} }"
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/run.ts", PathKey: "/run.ts"}, source, core.ScriptKindTS)
-	if Build(file.Statements.Nodes[0], Hooks[struct{}]{}).EndReachable {
+	if Build(file.Statements.Nodes[0], Hooks{}).EndReachable {
 		t.Fatal("the inner catch consumes the only exception")
 	}
 }
@@ -86,7 +86,7 @@ func TestCatchThrowRunsEnclosingFinally(t *testing.T) {
 		}
 	}`
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/run.ts", PathKey: "/run.ts"}, source, core.ScriptKindTS)
-	if !Build(file.Statements.Nodes[0], Hooks[struct{}]{}).EndReachable {
+	if !Build(file.Statements.Nodes[0], Hooks{}).EndReachable {
 		t.Fatal("the outer break can override a throw from work")
 	}
 }
@@ -114,7 +114,7 @@ func TestImplicitExceptionsDoNotCreateFallthrough(t *testing.T) {
 	} {
 		source := "function run() { " + body + " }"
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/run.ts", PathKey: "/run.ts"}, source, core.ScriptKindTS)
-		if Build(file.Statements.Nodes[0], Hooks[struct{}]{}).EndReachable {
+		if Build(file.Statements.Nodes[0], Hooks{}).EndReachable {
 			t.Errorf("unexpected fallthrough in %s", body)
 		}
 	}
@@ -144,8 +144,8 @@ func TestHookPathsThroughFinally(t *testing.T) {
 	} {
 		source := "function Component() { " + tc.body + " return null; }"
 		file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: "/render.tsx", PathKey: "/render.tsx"}, source, core.ScriptKindTSX)
-		var hook *Block[struct{}]
-		graph := Build(file.Statements.Nodes[0], Hooks[struct{}]{Read: func(b *Builder[struct{}], id *ast.Node) {
+		var hook *Block
+		graph := Build(file.Statements.Nodes[0], Hooks{Read: func(b *Builder, id *ast.Node) {
 			if id.Text() == "useHook" {
 				hook = b.Current()
 			}
@@ -176,8 +176,8 @@ func TestFinallyBodyHasOneLayout(t *testing.T) {
 				t.Fatal("invalid fixture")
 			}
 			visits := 0
-			var site *Block[struct{}]
-			graph := Build(file.Statements.Nodes[0], Hooks[struct{}]{Read: func(b *Builder[struct{}], id *ast.Node) {
+			var site *Block
+			graph := Build(file.Statements.Nodes[0], Hooks{Read: func(b *Builder, id *ast.Node) {
 				if id.Text() == "value" {
 					site = b.Current()
 					visits++
@@ -598,7 +598,7 @@ func TestPathAnalysisRejectsProvisionallyReachableLayout(t *testing.T) {
 	}
 }
 
-func buildPathTestGraph(t *testing.T, code string) (*Graph[string], map[string][]*Block[string]) {
+func buildPathTestGraph(t *testing.T, code string) (*Graph, map[string][]*Block) {
 	t.Helper()
 	source := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/test.ts",
@@ -616,8 +616,9 @@ func buildPathTestGraph(t *testing.T, code string) (*Graph[string], map[string][
 		t.Fatal("test source has no function root")
 	}
 
-	graph := Build(root, Hooks[string]{
-		Expression: func(builder *Builder[string], node *ast.Node) {
+	locations := make(map[string][]*Block)
+	graph := Build(root, Hooks{
+		Expression: func(builder *Builder, node *ast.Node) {
 			if node.Kind != ast.KindCallExpression {
 				return
 			}
@@ -625,28 +626,22 @@ func buildPathTestGraph(t *testing.T, code string) (*Graph[string], map[string][
 			if callee != nil && callee.Kind == ast.KindIdentifier {
 				name := callee.AsIdentifier().Text
 				if len(name) >= 4 && name[:4] == "mark" {
-					builder.Emit(name)
+					locations[name] = append(locations[name], builder.Current())
 				}
 			}
 		},
 	})
-	locations := make(map[string][]*Block[string])
-	for _, block := range graph.Blocks {
-		for _, event := range block.Events {
-			locations[event] = append(locations[event], block)
-		}
-	}
 	return graph, locations
 }
 
-type baselineCycleAnalyzer[E any] struct {
-	graph  *Graph[E]
+type baselineCycleAnalyzer struct {
+	graph  *Graph
 	blocks []pathBlockState
 	state  []cycleBlockState
 	path   []int
 }
 
-func newBaselineCycleAnalyzer[E any](graph *Graph[E]) *baselineCycleAnalyzer[E] {
+func newBaselineCycleAnalyzer(graph *Graph) *baselineCycleAnalyzer {
 	blockCount := len(graph.Blocks)
 	blocks := make([]pathBlockState, blockCount)
 	for _, block := range graph.ThrownBlocks {
@@ -664,7 +659,7 @@ func newBaselineCycleAnalyzer[E any](graph *Graph[E]) *baselineCycleAnalyzer[E] 
 		}
 	}
 	cp := newCyclePaths(graph, blocks, nil)
-	b := &baselineCycleAnalyzer[E]{
+	b := &baselineCycleAnalyzer{
 		graph:  graph,
 		blocks: blocks,
 		state:  cp.state,
@@ -674,16 +669,16 @@ func newBaselineCycleAnalyzer[E any](graph *Graph[E]) *baselineCycleAnalyzer[E] 
 	return b
 }
 
-func (b *baselineCycleAnalyzer[E]) countToEnd(index int) bool {
+func (b *baselineCycleAnalyzer) countToEnd(index int) bool {
 	return b.count(index, -1)
 }
 
-func (b *baselineCycleAnalyzer[E]) isCyclic(block *Block[E]) bool {
+func (b *baselineCycleAnalyzer) isCyclic(block *Block) bool {
 	b.countToEnd(block.Index())
 	return b.blocks[block.Index()].flags&pathCyclic != 0
 }
 
-func (b *baselineCycleAnalyzer[E]) count(index int, barrierStart int) bool {
+func (b *baselineCycleAnalyzer) count(index int, barrierStart int) bool {
 	if active := b.state[index].activeAt; active >= 0 {
 		cycleStart := int(active) + 1
 		cycleEnd := len(b.path)
@@ -755,16 +750,16 @@ func TestCycleEntryHeadDeadEndIsMarkedFromInsideCycle(t *testing.T) {
 	// cycleStart = active(1)+1 marks only block 2 as cyclic. Block 1 MUST NOT
 	// cache a permanent result because a subsequent
 	// IsCyclic(block 1) after IsCyclic(block 2) marks block 1 as cyclic.
-	blocks := make([]*Block[int], 4)
+	blocks := make([]*Block, 4)
 	for i := range blocks {
-		blocks[i] = &Block[int]{Reachable: true, index: int32(i)}
+		blocks[i] = &Block{Reachable: true, index: int32(i)}
 	}
-	blocks[0].Successors = []*Block[int]{blocks[1]}
-	blocks[1].Successors = []*Block[int]{blocks[2]}
-	blocks[2].Successors = []*Block[int]{blocks[1], blocks[3]}
-	graph := &Graph[int]{
+	blocks[0].Successors = []*Block{blocks[1]}
+	blocks[1].Successors = []*Block{blocks[2]}
+	blocks[2].Successors = []*Block{blocks[1], blocks[3]}
+	graph := &Graph{
 		Blocks:       blocks,
-		ThrownBlocks: []*Block[int]{blocks[3]},
+		ThrownBlocks: []*Block{blocks[3]},
 	}
 
 	got := AnalyzePaths(graph)
@@ -783,18 +778,18 @@ func TestSwitchReentryExcludesTheInnerHeader(t *testing.T) {
 	t.Parallel()
 	// The switch enters 2 through a barrier. The cycle 2 -> 3 -> 2
 	// must exclude its own header until a query enters through 3.
-	blocks := make([]*Block[int], 5)
+	blocks := make([]*Block, 5)
 	for i := range blocks {
-		blocks[i] = &Block[int]{Reachable: true, index: int32(i)}
+		blocks[i] = &Block{Reachable: true, index: int32(i)}
 	}
-	blocks[0].Successors = []*Block[int]{blocks[1]}
-	blocks[1].Successors = []*Block[int]{blocks[2]}
+	blocks[0].Successors = []*Block{blocks[1]}
+	blocks[1].Successors = []*Block{blocks[2]}
 	blocks[1].cycleBarrier = []bool{true}
-	blocks[2].Successors = []*Block[int]{blocks[3], blocks[4]}
-	blocks[3].Successors = []*Block[int]{blocks[4], blocks[2]}
-	blocks[4].Successors = []*Block[int]{blocks[1]}
+	blocks[2].Successors = []*Block{blocks[3], blocks[4]}
+	blocks[3].Successors = []*Block{blocks[4], blocks[2]}
+	blocks[4].Successors = []*Block{blocks[1]}
 
-	analysis := AnalyzePaths(&Graph[int]{Blocks: blocks})
+	analysis := AnalyzePaths(&Graph{Blocks: blocks})
 	if analysis.IsCyclic(blocks[2]) {
 		t.Fatal("entering through the inner header must exclude it")
 	}
@@ -810,20 +805,20 @@ func TestCyclePathsDifferentialFuzz(t *testing.T) {
 	for graphIdx := range 1000 {
 		// Keep n <= 12 so the un-memoized exponential baseline reference finishes quickly.
 		n := 2 + rng.IntN(11)
-		blocks := make([]*Block[int], n)
+		blocks := make([]*Block, n)
 		for i := range n {
 			reachable := i == 0 || rng.IntN(8) != 0
-			blocks[i] = &Block[int]{
+			blocks[i] = &Block{
 				Reachable: reachable,
 				index:     int32(i),
 			}
 		}
 
-		var finals, thrownBlocks []*Block[int]
+		var finals, thrownBlocks []*Block
 		for i := range n {
 			deg := rng.IntN(4)
 			if deg > 0 {
-				successors := make([]*Block[int], 0, deg)
+				successors := make([]*Block, 0, deg)
 				var barriers []bool
 				for s := range deg {
 					target := blocks[rng.IntN(n)]
@@ -846,7 +841,7 @@ func TestCyclePathsDifferentialFuzz(t *testing.T) {
 			}
 		}
 
-		graph := &Graph[int]{
+		graph := &Graph{
 			Blocks:       blocks,
 			FinalBlocks:  finals,
 			ThrownBlocks: thrownBlocks,
@@ -909,7 +904,7 @@ func TestCyclePathsDifferentialFuzz(t *testing.T) {
 	}
 }
 
-func buildDiamondThrowGraph(b testing.TB, diamonds int, endWithThrow bool) *Graph[string] {
+func buildDiamondThrowGraph(b testing.TB, diamonds int, endWithThrow bool) *Graph {
 	b.Helper()
 	var sb strings.Builder
 	sb.WriteString("function f(x) {\n")
@@ -936,7 +931,7 @@ func buildDiamondThrowGraph(b testing.TB, diamonds int, endWithThrow bool) *Grap
 	if root == nil {
 		b.Fatal("benchmark source has no function root")
 	}
-	return Build(root, Hooks[string]{})
+	return Build(root, Hooks{})
 }
 
 func TestAnalyzePaths22DiamondThrow(t *testing.T) {
