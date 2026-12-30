@@ -1249,6 +1249,7 @@ export class WorkerPool {
   }
 
   static {
+    // rslint-disable-next-line @typescript-eslint/unbound-method -- Only compare method identity; never call this reference.
     defaultWorkerPoolLintBatch = WorkerPool.prototype.lintBatch;
     // A static block gives the shared queue access to private pool state
     // without adding a member to the exported class or its declaration.
