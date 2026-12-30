@@ -3,6 +3,7 @@ package program
 import (
 	"cmp"
 	"context"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -29,22 +30,30 @@ const (
 	checkerSyntaxWeightPerFileUnit   = 2_000
 	checkerBaseMemoryBytes           = 32 << 20 // 32 MiB baseline per checker
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
-	checkerDefaultMemoryBytes        = 8 << 30
-	checkerConstrainedMemoryBytes    = 4 << 30
+	checkerDefaultMemoryBytes     = 8 << 30
+	checkerConstrainedMemoryBytes = 4 << 30
 )
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
 // MaxConcurrentProgramsForResources returns the maximum number of resident
-// TypeScript Programs admitted concurrently for the given memory and CPU
-// limits, keeping checker-pool memory budgeting aligned with pipeline
-// Program admission.
+// typed TypeScript Programs admitted concurrently for the given memory and CPU
+// limits. Constrained containers (<= 4 GiB or unresolved cgroup limits) stay at
+// 2, standard 8 GiB / unknown hosts stay at 4, and higher-RAM hosts grow
+// smoothly as 4 * (M / 8 GiB)^(1/4) bounded by gomaxprocs with no hardcoded
+// upper tier—expanding concurrency on large multi-core servers without piling
+// redundant small Program ASTs in memory.
 func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
 	cpuCap := max(1, gomaxprocs)
 	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes) {
 		return min(cpuCap, constrainedMaxConcurrentPrograms)
 	}
-	return min(cpuCap, defaultMaxConcurrentPrograms)
+	if !limit.Known || limit.Bytes <= checkerDefaultMemoryBytes {
+		return min(cpuCap, defaultMaxConcurrentPrograms)
+	}
+	scale := math.Sqrt(math.Sqrt(float64(limit.Bytes) / float64(checkerDefaultMemoryBytes)))
+	slots := int(float64(defaultMaxConcurrentPrograms) * scale)
+	return min(cpuCap, max(defaultMaxConcurrentPrograms, slots))
 }
 
 // MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once
@@ -250,22 +259,97 @@ func plannedCheckerCountLazy(
 	return max(1, min(wanted, maxWithoutMem, memCap))
 }
 
-func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
-	var memBytes uint64
+func checkerEffectiveMemoryBytes(limit sysmem.MemoryLimit) uint64 {
 	switch {
 	case limit.UnresolvedConstraint:
-		memBytes = checkerConstrainedMemoryBytes
-		if limit.Known && limit.Bytes < memBytes {
+		memBytes := uint64(checkerConstrainedMemoryBytes)
+		if limit.Known && limit.Bytes > 0 && limit.Bytes < memBytes {
 			memBytes = limit.Bytes
 		}
+		return memBytes
+	case limit.Known && limit.Bytes > 0:
+		return limit.Bytes
 	case limit.Known:
-		memBytes = limit.Bytes
+		return checkerConstrainedMemoryBytes
 	default:
-		memBytes = checkerDefaultMemoryBytes
+		return checkerDefaultMemoryBytes
 	}
+}
+
+func estimatedPerCheckerBytes(effectiveGraphUnits int64) uint64 {
 	units := uint64(max(int64(1), effectiveGraphUnits))
-	perCheckerBytes := uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
-	checkerBudget := memBytes / 4 / uint64(max(1, concurrentPrograms))
+	return uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
+}
+
+// CheckerMemoryBudgetBytes returns the concurrent process working-set budget
+// used for checker admission and Program scheduling.
+//
+// At or below 8 GiB (including constrained containers and unknown-memory hosts),
+// the budget is strictly 25% of effective memory (memBytes/4). Above 8 GiB, it
+// grows smoothly and concavely as 2 GiB * cbrt(memBytes / 8 GiB) with no
+// hardcoded upper cliff—keeping workstation peak RSS bounded while still
+// scaling cleanly on large build servers.
+//
+// Admission controllers apply this budget to concurrently executing
+// checker-using work; callers that retain prepared Programs across phases
+// (such as phased autofix rounds) keep those retained pools outside the
+// completed phase's active reservation.
+func CheckerMemoryBudgetBytes(limit sysmem.MemoryLimit) uint64 {
+	memBytes := checkerEffectiveMemoryBytes(limit)
+	if memBytes <= checkerDefaultMemoryBytes {
+		return memBytes / 4
+	}
+	const anchorBudget = float64(checkerDefaultMemoryBytes / 4)
+	scale := math.Cbrt(float64(memBytes) / float64(checkerDefaultMemoryBytes))
+	return uint64(anchorBudget * scale)
+}
+
+// EstimatedCheckerMemoryBytes returns the estimated per-checker memory cost
+// and planned checker count for p using the same graph-unit cost model as
+// maxCheckersForMemory, without instantiating checkers. Returns (0, 0) when p
+// cannot provide type checkers.
+func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCount int) {
+	if !p.IsValid() || !p.CanProvideProgramDiagnostics() {
+		return 0, 0
+	}
+	files := p.SourceFiles()
+	effectiveFiles := max(1, len(files))
+	checkerCount = p.ConfiguredCheckerCount()
+	if checkerCount <= 0 {
+		checkerCount = defaultMaxCheckers
+	}
+	checkerCount = max(1, min(checkerCount, effectiveFiles, maxExplicitCheckers))
+	effectiveGraphUnits := int64(effectiveFiles)
+	hasGraphWeight := false
+	var graphWeight int64
+	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
+		if pool, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool != nil {
+			pool.initMu.Lock()
+			hasGraphWeight = pool.hasGraphWeight
+			graphWeight = pool.graphWeight
+			pool.initMu.Unlock()
+		}
+	}
+	if !hasGraphWeight {
+		graphWeight = sumFileSyntaxWeight(files)
+	}
+	if graphWeight > 0 {
+		effectiveGraphUnits = max(effectiveGraphUnits, graphWeight/checkerSyntaxWeightPerFileUnit)
+	}
+	return estimatedPerCheckerBytes(effectiveGraphUnits), checkerCount
+}
+
+func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
+	perCheckerBytes := estimatedPerCheckerBytes(effectiveGraphUnits)
+	// Divide the linear 25% host memory share across active concurrent Programs
+	// (capped at CheckerMemoryBudgetBytes so a single pool never exceeds the
+	// concurrent process budget). On <= 8 GiB containers this equals
+	// CheckerMemoryBudgetBytes/activePrograms; on high-RAM workstations it
+	// avoids double-penalizing large critical-path projects in mixed monorepos
+	// while programAdmission.acquireCheckerMemory still enforces the unified
+	// concurrent CheckerMemoryBudgetBytes at runtime.
+	linearShare := (checkerEffectiveMemoryBytes(limit) / 4) / uint64(max(1, concurrentPrograms))
+	checkerBudget := min(CheckerMemoryBudgetBytes(limit), linearShare)
 	return max(1, int(min(uint64(defaultMaxCheckers), checkerBudget/perCheckerBytes)))
 }
 
@@ -562,16 +646,17 @@ func (p *reclaimableCheckerPool) EnableNativeShardReclamation() {
 // ReclaimShardChecker drops the checker associated with file when native shard
 // reclamation is enabled, retiring its global diagnostics so completed shard
 // checker heaps become immediately GC-eligible while slower shards or sibling
-// Programs still run. Any later GetChecker borrow on the same slot
-// transparently materializes a fresh checker under slot.mu.
-func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
+// Programs still run. It reports whether a live checker instance was actually
+// reclaimed. Any later GetChecker borrow on the same slot transparently
+// materializes a fresh checker under slot.mu.
+func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) bool {
 	if !p.allowShrink || !p.reclaimOnShardDone.Load() {
-		return
+		return false
 	}
 	for {
 		v := p.view.Load()
 		if v == nil || len(v.slots) == 0 {
-			return
+			return false
 		}
 		idx := 0
 		if file != nil && len(v.slots) > 1 && v.fileAssociations != nil {
@@ -582,6 +667,7 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 		slot := v.slots[idx]
 		slot.mu.Lock()
 		if p.view.Load() == v {
+			reclaimed := false
 			if slot.checker != nil {
 				if globals := slot.checker.GetGlobalDiagnostics(); len(globals) > 0 {
 					slot.retiredGlobals = compiler.SortAndDeduplicateDiagnostics(
@@ -589,9 +675,10 @@ func (p *reclaimableCheckerPool) ReclaimShardChecker(file *ast.SourceFile) {
 					)
 				}
 				slot.checker = nil
+				reclaimed = true
 			}
 			slot.mu.Unlock()
-			return
+			return reclaimed
 		}
 		slot.mu.Unlock()
 	}

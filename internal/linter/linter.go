@@ -883,7 +883,9 @@ func runLintRulesInProgramWithAutofix(
 					checkerCache = nil
 					chk = nil
 					done()
-					sourceProgram.ReclaimNativeShardChecker(shardFile)
+					if sourceProgram.ReclaimNativeShardChecker(shardFile) {
+						opts.reservation.releaseReclaimedChecker()
+					}
 				}()
 			}
 			for _, fileIndex := range shard.files {

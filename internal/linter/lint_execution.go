@@ -2,8 +2,11 @@ package linter
 
 import (
 	"cmp"
+	"context"
 	"errors"
+	"math"
 	"runtime"
+	"runtime/metrics"
 	"slices"
 	"sort"
 	"sync"
@@ -19,6 +22,7 @@ import (
 // producer slices are borrowed only during preparation, never during execution.
 // Closing a task drops our references without modifying its Program or ASTs.
 type lintExecution struct {
+	ctx                     context.Context
 	programs                []*programLintPlan
 	typeCheckPrograms       []*program.Program
 	autofixRecorder         *autofixObservationRecorder
@@ -172,10 +176,19 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			}
 		}
 		if hasActiveTypeCheck {
+			if e.options.reservation != nil {
+				totalCheckerBytes, singlePerChecker := estimatedProgramsCheckerMemoryBytes(programs)
+				if err := e.options.reservation.acquireCheckerMemory(e.ctx, totalCheckerBytes, singlePerChecker); err != nil {
+					clear(programs)
+					return result, nil
+				}
+			}
 			typeResults = runTypeCheckAcrossPrograms(typeCheckRequest{
-				Programs:       programs,
-				SingleThreaded: e.options.SingleThreaded,
-				ProjectSources: e.projectTypeCheckSources,
+				Ctx:                e.ctx,
+				Programs:           programs,
+				SingleThreaded:     e.options.SingleThreaded,
+				ProjectSources:     e.projectTypeCheckSources,
+				CheckCheckerBudget: e.options.reservation == nil,
 			})
 		} else {
 			clear(programs)
@@ -221,10 +234,20 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				}
 				return
 			}
+			// Reserve process checker memory before instantiating lazy TypeScript
+			// checkers so concurrent Programs sharing external .d.ts ASTs still
+			// stay within the process checker memory budget.
+			preceding := e.typeCheckWork(task.program)
+			if reservation != nil && (preceding > 0 || planNeedsTypeChecker(task, slot)) {
+				perChecker, count := program.EstimatedCheckerMemoryBytes(task.program)
+				if err := reservation.acquireCheckerMemory(e.ctx, perChecker*uint64(count), perChecker); err != nil {
+					return
+				}
+			}
 			// Collect program diagnostics before native lint rules acquire
 			// checkers so rule-driven out-of-order type queries cannot shift or
 			// suppress TypeScript diagnostics on the shared checker.
-			if preceding := e.typeCheckWork(task.program); preceding > 0 {
+			if preceding > 0 {
 				reservation.ensureAtLeast(preceding)
 				typeResults[index] = runTypeCheckForProgram(task.program, e.projectTypeCheckSources)
 			}
@@ -242,36 +265,62 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 		} else {
 			budget := max(1, runtime.GOMAXPROCS(0))
 			var memBudget, maxPrograms int
+			var checkerBudget uint64
 			var estimates, weights []int
+			var untypedPrograms []bool
 			needsAdmission := false
 			if !e.options.SingleThreaded && len(e.programs) > 1 {
-				memBudget, maxPrograms = effectiveSchedulingLimits(budget)
+				memBudget, maxPrograms, checkerBudget = effectiveSchedulingLimitsWithCheckerBudget(budget)
 				estimates = make([]int, len(e.programs))
 				weights = make([]int, len(e.programs))
+				untypedPrograms = make([]bool, len(e.programs))
 				totalShards, totalWeight := 0, 0
+				untypedCount := 0
+				var totalCheckerBytes uint64
 				for index, task := range e.programs {
-					if index < len(programSlots) && programSlots[index] != nil && programSlots[index].reuseProject {
+					isUntyped := !task.program.CanProvideProgramDiagnostics()
+					untypedPrograms[index] = isUntyped
+					var slot *autofixProgramSlot
+					if index < len(programSlots) {
+						slot = programSlots[index]
+					}
+					if slot != nil && slot.reuseProject {
 						continue
+					}
+					if isUntyped {
+						untypedCount++
 					}
 					preceding := e.typeCheckWork(task.program)
 					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
 					weights[index] = e.estimateProgramMemoryWeight(task)
 					totalShards += estimates[index]
 					totalWeight += weights[index]
+					if checkerBudget > 0 && (preceding > 0 || planNeedsTypeChecker(task, slot)) {
+						perChecker, count := program.EstimatedCheckerMemoryBytes(task.program)
+						cost := perChecker * uint64(count)
+						if totalCheckerBytes <= math.MaxUint64-cost {
+							totalCheckerBytes += cost
+						} else {
+							totalCheckerBytes = math.MaxUint64
+						}
+					}
 				}
 				needsAdmission = len(e.programs) > maxPrograms ||
+					untypedCount > min(maxPrograms, maxAdmittedPrograms) ||
 					totalShards > budget ||
-					totalWeight > memBudget
+					totalWeight > memBudget ||
+					(checkerBudget > 0 && totalCheckerBytes > checkerBudget)
+				if totalCheckerBytes == 0 {
+					checkerBudget = 0
+				}
 			}
 			if !e.options.SingleThreaded && needsAdmission {
-				runWithWeightedProgramAdmission(
-					estimates,
-					weights,
+				newProgramAdmissionWithCheckerBudget(
 					budget,
 					maxPrograms,
 					memBudget,
-					runProgram,
-				)
+					checkerBudget,
+				).runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
@@ -305,6 +354,54 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 	// The caller publishes type diagnostics after every native report and
 	// chooses dedupe survivors in this original Program order.
 	return result, typeResults
+}
+
+func planNeedsTypeChecker(plan *programLintPlan, slot *autofixProgramSlot) bool {
+	if plan == nil || !plan.program.CanProvideProgramDiagnostics() {
+		return false
+	}
+	for fileIndex := range plan.files {
+		filePlan := &plan.files[fileIndex]
+		if !filePlan.hasTypeChecker || filePlan.rules == nil || len(filePlan.rules.native) == 0 {
+			continue
+		}
+		if slot != nil && fileIndex < len(slot.reusableFiles) && slot.reusableFiles[fileIndex] != nil {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func estimatedProgramsCheckerMemoryBytes(programs []*program.Program) (totalBytes uint64, perCheckerBytes uint64) {
+	var seen map[*program.Program]struct{}
+	if len(programs) > 1 {
+		seen = make(map[*program.Program]struct{}, len(programs))
+	}
+	uniqueCount := 0
+	for _, prog := range programs {
+		if prog == nil {
+			continue
+		}
+		if seen != nil {
+			if _, dup := seen[prog]; dup {
+				continue
+			}
+			seen[prog] = struct{}{}
+		}
+		perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+		if perChecker == 0 || count == 0 {
+			continue
+		}
+		totalBytes += perChecker * uint64(count)
+		uniqueCount++
+		if uniqueCount == 1 {
+			perCheckerBytes = perChecker
+		} else {
+			perCheckerBytes = 0
+		}
+	}
+	return totalBytes, perCheckerBytes
 }
 
 // estimateProgramLintShards reads only the frozen native file projection. It
@@ -350,9 +447,10 @@ func programCheckerHint(source *program.Program) int {
 }
 
 const (
-	// maxAdmittedPrograms caps resident Programs actively building or running
-	// native checkers at once so high-core machines saturate cores (up to 4 x 4 =
-	// 16 checkers) without multiplying concurrent AST/checker heaps or GC churn.
+	// maxAdmittedPrograms is the baseline concurrent-Program cap for standard
+	// 8 GiB / unknown-memory hosts. computeProgramSchedulingLimits delegates to
+	// program.MaxConcurrentProgramsForResources to scale down to 2 on constrained
+	// containers (<= 4 GiB) and grow smoothly on higher-RAM multi-core hosts.
 	maxAdmittedPrograms = 4
 
 	// thinRootBuildHeadroomUnit estimates the unmeasured transitive graph
@@ -381,7 +479,156 @@ const (
 	maxExtraCheckerWeight   = 80  // per additional checker in a medium/large Program
 	minExtraCheckerWeight   = 35  // per additional checker in a small Program
 	untypedProgramMinWeight = 60  // minimum floor for checker-free AST batches
+
+	// Fixed-point sub-unit pricing for ASTs in liveASTs and loaded-graph weights
+	// (8 eighths = 1.0 first-party file unit ≈ 1 MiB incl. GC headroom).
+	// First-party files (including first-party root .d.ts files returned by
+	// Program.FirstPartySourceFiles) keep full 1.0-unit pricing. External /
+	// non-root declaration files (.d.ts) have no function bodies, CFG, or lint
+	// traversal overhead unless explicitly targeted (floored via targetCount),
+	// so they carry a 1/8-unit per-file metadata floor plus 1/8 unit per 500
+	// syntax units (~500 AST nodes or ~50 KiB text, ~128 KiB incl. GC headroom).
+	sourceFileWeightUnitEighths      = 8
+	declarationSyntaxWeightPerEighth = 500
+	declarationTextWeightDivisor     = 100
 )
+
+func externalDeclarationWeightEighths(sf *ast.SourceFile) int {
+	if sf == nil {
+		return 0
+	}
+	if !sf.IsDeclarationFile {
+		return sourceFileWeightUnitEighths
+	}
+	syntaxWeight := max(0, sf.NodeCount) + len(sf.Text())/declarationTextWeightDivisor
+	return 1 + (syntaxWeight+declarationSyntaxWeightPerEighth/2)/declarationSyntaxWeightPerEighth
+}
+
+func weightUnitsFromEighths(totalEighths int) int {
+	if totalEighths <= 0 {
+		return 0
+	}
+	return (totalEighths + sourceFileWeightUnitEighths - 1) / sourceFileWeightUnitEighths
+}
+
+// packProgramWeightASTs encodes full-weight ASTs and external declaration ASTs
+// into one slice separated by a single nil sentinel when external declarations
+// are present, preserving zero-copy fast paths for first-party-only Programs.
+func packProgramWeightASTs(fullWeightASTs, externalDeclASTs []*ast.SourceFile) []*ast.SourceFile {
+	if len(externalDeclASTs) == 0 {
+		return fullWeightASTs
+	}
+	packed := make([]*ast.SourceFile, 0, len(fullWeightASTs)+1+len(externalDeclASTs))
+	packed = append(packed, fullWeightASTs...)
+	packed = append(packed, nil)
+	packed = append(packed, externalDeclASTs...)
+	return packed
+}
+
+// collectProgramWeightASTs gathers all non-default-library ASTs across programs
+// and prices first-party files at 1.0 unit (8 eighths) while pricing external /
+// non-root declaration files by externalDeclarationWeightEighths.
+func collectProgramWeightASTs(programs []*program.Program) (hasPrograms bool, weightedFiles int, packedASTs []*ast.SourceFile) {
+	var single *program.Program
+	var nonNil []*program.Program
+	for _, prog := range programs {
+		if prog == nil {
+			continue
+		}
+		if single == nil && nonNil == nil {
+			single = prog
+			continue
+		}
+		if nonNil == nil {
+			nonNil = make([]*program.Program, 0, len(programs))
+			nonNil = append(nonNil, single)
+			single = nil
+		}
+		nonNil = append(nonNil, prog)
+	}
+	if single == nil && len(nonNil) == 0 {
+		return false, 0, nil
+	}
+	if single != nil {
+		firstParty := single.FirstPartySourceFiles()
+		nonDefault := single.NonDefaultLibrarySourceFiles()
+		if len(firstParty) >= len(nonDefault) {
+			return true, len(firstParty), firstParty
+		}
+		var firstPartySet map[*ast.SourceFile]struct{}
+		if len(firstParty) > 0 {
+			firstPartySet = make(map[*ast.SourceFile]struct{}, len(firstParty))
+			for _, sf := range firstParty {
+				if sf != nil {
+					firstPartySet[sf] = struct{}{}
+				}
+			}
+		}
+		fullWeight := firstParty
+		externalDecls := make([]*ast.SourceFile, 0, len(nonDefault)-len(firstParty))
+		totalEighths := len(firstParty) * sourceFileWeightUnitEighths
+		copiedFull := false
+		for _, sf := range nonDefault {
+			if sf == nil {
+				continue
+			}
+			if _, ok := firstPartySet[sf]; ok {
+				continue
+			}
+			if !sf.IsDeclarationFile {
+				if !copiedFull {
+					fullWeight = slices.Clone(firstParty)
+					copiedFull = true
+				}
+				fullWeight = append(fullWeight, sf)
+				totalEighths += sourceFileWeightUnitEighths
+				continue
+			}
+			externalDecls = append(externalDecls, sf)
+			totalEighths += externalDeclarationWeightEighths(sf)
+		}
+		return true, weightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
+	}
+
+	fullSeen := make(map[*ast.SourceFile]struct{})
+	var fullWeight []*ast.SourceFile
+	for _, prog := range nonNil {
+		for _, sf := range prog.FirstPartySourceFiles() {
+			if sf == nil {
+				continue
+			}
+			if _, dup := fullSeen[sf]; !dup {
+				fullSeen[sf] = struct{}{}
+				fullWeight = append(fullWeight, sf)
+			}
+		}
+	}
+	extSeen := make(map[*ast.SourceFile]struct{})
+	var externalDecls []*ast.SourceFile
+	totalEighths := len(fullWeight) * sourceFileWeightUnitEighths
+	for _, prog := range nonNil {
+		for _, sf := range prog.NonDefaultLibrarySourceFiles() {
+			if sf == nil {
+				continue
+			}
+			if _, ok := fullSeen[sf]; ok {
+				continue
+			}
+			if !sf.IsDeclarationFile {
+				fullSeen[sf] = struct{}{}
+				fullWeight = append(fullWeight, sf)
+				totalEighths += sourceFileWeightUnitEighths
+				continue
+			}
+			if _, dup := extSeen[sf]; !dup {
+				extSeen[sf] = struct{}{}
+				externalDecls = append(externalDecls, sf)
+				totalEighths += externalDeclarationWeightEighths(sf)
+			}
+		}
+	}
+	return true, weightUnitsFromEighths(totalEighths), packProgramWeightASTs(fullWeight, externalDecls)
+}
 
 func extraCheckerMemoryWeight(files int) int {
 	return min(maxExtraCheckerWeight, max(minExtraCheckerWeight, files/2))
@@ -400,12 +647,38 @@ func estimateProgramMemoryWeight(typed bool, rootFileCount, targetCount, checker
 	return typedProgramBaseWeight + files + extraCheckers*extraCheckerMemoryWeight(files)
 }
 
-// loadedProgramWeightFiles counts non-default-library SourceFiles in an already
-// constructed Program so transitive imports and external @types/* packages are
-// priced accurately without double-counting bundled lib.*.d.ts on top of
-// typedProgramBaseWeight.
+// loadedProgramWeightFiles computes the weighted non-default-library source-file
+// equivalents in an already constructed Program: first-party files keep full
+// 1.0-unit pricing while external/imported .d.ts files scale with per-file
+// metadata overhead plus AST/text syntax size, without double-counting bundled
+// lib.*.d.ts on top of typedProgramBaseWeight.
 func loadedProgramWeightFiles(prog *program.Program) int {
-	return prog.NonDefaultLibrarySourceFileCount()
+	if prog == nil {
+		return 0
+	}
+	firstParty := prog.FirstPartySourceFiles()
+	nonDefault := prog.NonDefaultLibrarySourceFiles()
+	if len(firstParty) >= len(nonDefault) {
+		return len(firstParty)
+	}
+	firstPartySet := make(map[*ast.SourceFile]struct{}, len(firstParty))
+	for _, sf := range firstParty {
+		if sf != nil {
+			firstPartySet[sf] = struct{}{}
+		}
+	}
+	totalEighths := 0
+	for _, sf := range nonDefault {
+		if sf == nil {
+			continue
+		}
+		if _, ok := firstPartySet[sf]; ok || !sf.IsDeclarationFile {
+			totalEighths += sourceFileWeightUnitEighths
+		} else {
+			totalEighths += externalDeclarationWeightEighths(sf)
+		}
+	}
+	return weightUnitsFromEighths(totalEighths)
 }
 
 func (e *lintExecution) estimateProgramMemoryWeight(plan *programLintPlan) int {
@@ -422,6 +695,7 @@ type scheduledProgramTask struct {
 	estimate int
 	weight   int
 	thinRoot bool
+	untyped  bool
 	skipped  int
 }
 
@@ -430,25 +704,97 @@ type scheduledProgramTask struct {
 // units in LPT (heaviest-first) order with bounded non-blocking backfill;
 // workers only notify it, so Program goroutines stay bounded without waiter queues.
 type liveASTRefs struct {
-	program  int32
-	retained int32
+	fullProgram     int32 // live Programs holding sf at full 1.0-unit weight (8 eighths)
+	externalProgram int32 // live Programs holding sf as external .d.ts (extWeight eighths)
+	retained        int32 // post-native syntax plugin / retained response AST refs
+	extWeight       int32 // cached externalDeclarationWeightEighths(sf)
+}
+
+func (r liveASTRefs) programWeightEighths() int {
+	weight := 0
+	if r.fullProgram > 0 {
+		weight = sourceFileWeightUnitEighths
+	}
+	if r.externalProgram > 0 && int(r.extWeight) > weight {
+		weight = int(r.extWeight)
+	}
+	return weight
+}
+
+func (r liveASTRefs) retainedWeightEighths() int {
+	if r.fullProgram == 0 && r.externalProgram == 0 && r.retained > 0 {
+		return sourceFileWeightUnitEighths
+	}
+	return 0
+}
+
+type heapSample struct {
+	liveBytes uint64
+	gcCycles  uint64
+}
+
+var (
+	hostHeapSample = readHostHeapSample
+	hostDrainGC    = runtime.GC
+)
+
+func readHostHeapSample() heapSample {
+	samples := [2]metrics.Sample{
+		{Name: "/gc/heap/live:bytes"},
+		{Name: "/gc/cycles/total:gc-cycles"},
+	}
+	metrics.Read(samples[:])
+	var out heapSample
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		out.liveBytes = samples[0].Value.Uint64()
+	}
+	if samples[1].Value.Kind() == metrics.KindUint64 {
+		out.gcCycles = samples[1].Value.Uint64()
+	}
+	return out
+}
+
+func satSubUint64(a, b uint64) uint64 {
+	if a <= b {
+		return 0
+	}
+	return a - b
 }
 
 type programAdmission struct {
-	mu               sync.Mutex
-	changed          chan struct{}
-	limit            int
-	maxPrograms      int
-	maxBuilding      int
-	memBudget        int
-	shards           int
-	programs         int
-	building         int
-	activeUnits      int
-	privateMemUsed   int
-	programASTCount  int
-	retainedASTCount int
-	liveASTs         map[*ast.SourceFile]liveASTRefs
+	mu                       sync.Mutex
+	cond                     *sync.Cond
+	changed                  chan struct{}
+	limit                    int
+	maxPrograms              int
+	maxUntyped               int
+	maxBuilding              int
+	maxActiveBuilding        int
+	memBudget                int
+	checkerMemBudget         uint64
+	checkerMemUsed           uint64
+	checkerWaiters           int
+	liveHeapSoftBudget       uint64
+	liveHeapHardBudget       uint64
+	heapSampler              func() heapSample
+	drainGC                  func()
+	heapBaseline             uint64
+	trackedLive              uint64
+	lastGCCycle              uint64
+	effMaxPrograms           int
+	needsDrainGC             bool
+	shards                   int
+	programs                 int
+	untypedPrograms          int
+	untypedUnits             int
+	building                 int
+	activeBuilding           int
+	typedBuilding            int
+	activeUnits              int
+	privateMemUsed           int
+	programASTWeightEighths  int
+	retainedASTWeightEighths int
+	liveASTs                 map[*ast.SourceFile]liveASTRefs
 }
 
 type programReservation struct {
@@ -459,51 +805,81 @@ type programReservation struct {
 	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
 	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
 	syntaxParsedASTs    int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
-	programASTs         []*ast.SourceFile            // live first-party ASTs while Program is held, protected by admission.mu
+	checkerMemBytes     uint64                       // currently reserved checker memory bytes, protected by admission.mu
+	perCheckerBytes     uint64                       // per-checker byte cost for partial post-native shrink releases, protected by admission.mu
+	programASTs         []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
 	pluginASTs          map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
 	retainedASTs        []*ast.SourceFile            // post-native response ASTs retained until close, protected by admission.mu
 	pluginASTsPooled    bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
 	syntaxSessionClosed bool                         // protected by admission.mu
 	holdsProgram        bool                         // protected by admission.mu
+	untyped             bool                         // protected by admission.mu
 	building            bool                         // protected by admission.mu
+	activeBuilding      bool                         // protected by admission.mu
+	typedBuilding       bool                         // protected by admission.mu
 }
 
 func (a *programAdmission) memUsedLocked() int {
-	return a.privateMemUsed + (7*a.programASTCount)/8 + (a.retainedASTCount+1)/2
+	return a.privateMemUsed +
+		(7*a.programASTWeightEighths)/(8*sourceFileWeightUnitEighths) +
+		(a.retainedASTWeightEighths+2*sourceFileWeightUnitEighths-1)/(2*sourceFileWeightUnitEighths)
 }
 
-func (a *programAdmission) addProgramASTLocked(sf *ast.SourceFile) {
-	if a.liveASTs == nil {
-		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
-	}
-	refs := a.liveASTs[sf]
-	if refs.program == 0 {
-		if refs.retained > 0 {
-			a.retainedASTCount--
-		}
-		a.programASTCount++
-	}
-	refs.program++
-	a.liveASTs[sf] = refs
-}
-
-func (a *programAdmission) removeProgramASTLocked(sf *ast.SourceFile) {
-	refs, ok := a.liveASTs[sf]
-	if !ok || refs.program <= 0 {
-		return
-	}
-	refs.program--
-	if refs.program == 0 {
-		a.programASTCount--
-		if refs.retained > 0 {
-			a.retainedASTCount++
-			a.liveASTs[sf] = refs
-			return
-		}
+func (a *programAdmission) updateASTRefsLocked(sf *ast.SourceFile, oldRefs, newRefs liveASTRefs) {
+	a.programASTWeightEighths += newRefs.programWeightEighths() - oldRefs.programWeightEighths()
+	a.retainedASTWeightEighths += newRefs.retainedWeightEighths() - oldRefs.retainedWeightEighths()
+	if newRefs.fullProgram == 0 && newRefs.externalProgram == 0 && newRefs.retained == 0 {
 		delete(a.liveASTs, sf)
 		return
 	}
-	a.liveASTs[sf] = refs
+	a.liveASTs[sf] = newRefs
+}
+
+func (a *programAdmission) addProgramASTLocked(sf *ast.SourceFile, externalDecl bool) int {
+	if sf == nil {
+		return 0
+	}
+	if a.liveASTs == nil {
+		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
+	}
+	oldRefs := a.liveASTs[sf]
+	newRefs := oldRefs
+	var weight int
+	if externalDecl {
+		if newRefs.extWeight == 0 {
+			newRefs.extWeight = int32(externalDeclarationWeightEighths(sf))
+		}
+		weight = int(newRefs.extWeight)
+		newRefs.externalProgram++
+	} else {
+		weight = sourceFileWeightUnitEighths
+		newRefs.fullProgram++
+	}
+	a.updateASTRefsLocked(sf, oldRefs, newRefs)
+	return weight
+}
+
+func (a *programAdmission) removeProgramASTLocked(sf *ast.SourceFile, externalDecl bool) {
+	if sf == nil {
+		return
+	}
+	oldRefs, ok := a.liveASTs[sf]
+	if !ok {
+		return
+	}
+	newRefs := oldRefs
+	if externalDecl {
+		if newRefs.externalProgram <= 0 {
+			return
+		}
+		newRefs.externalProgram--
+	} else {
+		if newRefs.fullProgram <= 0 {
+			return
+		}
+		newRefs.fullProgram--
+	}
+	a.updateASTRefsLocked(sf, oldRefs, newRefs)
 }
 
 func (a *programAdmission) addRetainedASTLocked(sf *ast.SourceFile) {
@@ -513,44 +889,163 @@ func (a *programAdmission) addRetainedASTLocked(sf *ast.SourceFile) {
 	if a.liveASTs == nil {
 		a.liveASTs = make(map[*ast.SourceFile]liveASTRefs)
 	}
-	refs := a.liveASTs[sf]
-	if refs.program == 0 && refs.retained == 0 {
-		a.retainedASTCount++
-	}
-	refs.retained++
-	a.liveASTs[sf] = refs
+	oldRefs := a.liveASTs[sf]
+	newRefs := oldRefs
+	newRefs.retained++
+	a.updateASTRefsLocked(sf, oldRefs, newRefs)
 }
 
 func (a *programAdmission) removeRetainedASTLocked(sf *ast.SourceFile) {
 	if sf == nil {
 		return
 	}
-	refs, ok := a.liveASTs[sf]
-	if !ok || refs.retained <= 0 {
+	oldRefs, ok := a.liveASTs[sf]
+	if !ok || oldRefs.retained <= 0 {
 		return
 	}
-	refs.retained--
-	if refs.retained == 0 && refs.program == 0 {
-		a.retainedASTCount--
-		delete(a.liveASTs, sf)
-		return
-	}
-	a.liveASTs[sf] = refs
+	newRefs := oldRefs
+	newRefs.retained--
+	a.updateASTRefsLocked(sf, oldRefs, newRefs)
 }
 
 func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmission {
-	return &programAdmission{
-		limit:       max(1, limit),
-		maxPrograms: max(1, maxPrograms),
-		memBudget:   memBudget,
-		changed:     make(chan struct{}, 1),
+	var checkerBudget uint64
+	if memBudget > 0 {
+		checkerBudget = program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+	}
+	return newProgramAdmissionWithCheckerBudget(limit, maxPrograms, memBudget, checkerBudget)
+}
+
+func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget int, checkerMemBudget uint64) *programAdmission {
+	maxProgs := max(1, maxPrograms)
+	admission := &programAdmission{
+		limit:            max(1, limit),
+		maxPrograms:      maxProgs,
+		maxUntyped:       min(maxProgs, maxAdmittedPrograms),
+		memBudget:        memBudget,
+		checkerMemBudget: checkerMemBudget,
+		effMaxPrograms:   maxProgs,
+		changed:          make(chan struct{}, 1),
+	}
+	admission.cond = sync.NewCond(&admission.mu)
+	if checkerMemBudget > 0 && hostHeapSample != nil {
+		admission.enableLiveHeapFeedback(
+			checkerMemBudget/2,
+			checkerMemBudget*3/4,
+			hostHeapSample,
+			hostDrainGC,
+		)
+	}
+	return admission
+}
+
+// enableLiveHeapFeedback attaches a closed-loop live-heap proportional
+// controller anchored to the process baseline at admission start. When
+// incremental Go live heap grows across [softBudget, hardBudget], effective
+// Program concurrency ramps smoothly from maxPrograms down to 1 so heavy
+// generic type-inference caches cannot stack unboundedly across siblings. Once
+// a heavy wave (>= softBudget) fully drains (activeUnits == 0) with more work
+// pending, acquireNext triggers one lock-free GC before admitting the next wave
+// so Go reuses freed spans instead of doubling peak RSS.
+func (a *programAdmission) enableLiveHeapFeedback(
+	softBudget uint64,
+	hardBudget uint64,
+	sampler func() heapSample,
+	drainGC func(),
+) {
+	if hardBudget == 0 || sampler == nil {
+		return
+	}
+	if softBudget > hardBudget {
+		softBudget = hardBudget
+	}
+	initial := sampler()
+	a.liveHeapSoftBudget = softBudget
+	a.liveHeapHardBudget = hardBudget
+	a.heapSampler = sampler
+	a.drainGC = drainGC
+	a.heapBaseline = initial.liveBytes
+	a.lastGCCycle = initial.gcCycles
+	a.trackedLive = 0
+	a.effMaxPrograms = a.maxPrograms
+}
+
+func (a *programAdmission) sampleLiveHeapLocked() uint64 {
+	s := a.heapSampler()
+	if s.gcCycles != a.lastGCCycle {
+		a.lastGCCycle = s.gcCycles
+		if s.liveBytes < a.heapBaseline {
+			a.heapBaseline = s.liveBytes
+		}
+		a.trackedLive = satSubUint64(s.liveBytes, a.heapBaseline)
+	}
+	return a.trackedLive
+}
+
+func (a *programAdmission) refreshLiveHeapLocked() uint64 {
+	if a.liveHeapHardBudget == 0 || a.heapSampler == nil || a.activeUnits == 0 {
+		a.effMaxPrograms = a.maxPrograms
+		return 0
+	}
+	// Skip runtime/metrics sampling on lightweight workloads whose static
+	// memory and checker reservations are well below pressure thresholds.
+	if a.trackedLive < a.liveHeapSoftBudget &&
+		(a.memBudget <= 0 || a.memUsedLocked() < a.memBudget*3/4) &&
+		(a.checkerMemBudget == 0 || a.checkerMemUsed < a.checkerMemBudget/4) {
+		a.effMaxPrograms = a.maxPrograms
+		return a.trackedLive
+	}
+	live := a.sampleLiveHeapLocked()
+	switch {
+	case live <= a.liveHeapSoftBudget:
+		a.effMaxPrograms = a.maxPrograms
+	case live >= a.liveHeapHardBudget:
+		a.effMaxPrograms = 1
+	default:
+		span := a.liveHeapHardBudget - a.liveHeapSoftBudget
+		rem := a.liveHeapHardBudget - live
+		scaled := 1 + int(uint64(a.maxPrograms-1)*rem/span)
+		a.effMaxPrograms = max(1, min(a.maxPrograms, scaled))
+	}
+	return live
+}
+
+func (a *programAdmission) onUnitReleasedLocked(prevMemUsed int, prevCheckerUsed uint64) {
+	if a.liveHeapHardBudget == 0 || a.heapSampler == nil {
+		return
+	}
+	if a.activeUnits == 0 {
+		if a.drainGC != nil && (a.trackedLive >= a.liveHeapSoftBudget ||
+			(a.memBudget > 0 && prevMemUsed >= a.memBudget*3/4) ||
+			(a.checkerMemBudget > 0 && prevCheckerUsed >= a.checkerMemBudget/4)) {
+			if a.sampleLiveHeapLocked() >= a.liveHeapSoftBudget {
+				a.needsDrainGC = true
+			}
+		}
+		a.trackedLive = 0
+		a.effMaxPrograms = a.maxPrograms
 	}
 }
 
 func newProgramAdmissionWithBuildCap(limit int, maxPrograms int, maxBuilding int, memBudget int) *programAdmission {
-	admission := newProgramAdmission(limit, maxPrograms, memBudget)
+	var checkerBudget uint64
+	if memBudget > 0 {
+		checkerBudget = program.CheckerMemoryBudgetBytes(hostMemoryLimit())
+	}
+	return newProgramAdmissionWithBuildCapAndCheckerBudget(limit, maxPrograms, maxBuilding, memBudget, checkerBudget)
+}
+
+func newProgramAdmissionWithBuildCapAndCheckerBudget(
+	limit int,
+	maxPrograms int,
+	maxBuilding int,
+	memBudget int,
+	checkerMemBudget uint64,
+) *programAdmission {
+	admission := newProgramAdmissionWithCheckerBudget(limit, maxPrograms, memBudget, checkerMemBudget)
 	if maxBuilding > 0 {
 		admission.maxBuilding = maxBuilding
+		admission.maxActiveBuilding = min(admission.maxPrograms, maxAdmittedPrograms)
 	}
 	return admission
 }
@@ -583,6 +1078,16 @@ func (a *programAdmission) runWithThinRoots(
 	thinRoots []bool,
 	run func(int, *programReservation),
 ) {
+	a.runWithMetadata(estimates, weights, thinRoots, nil, run)
+}
+
+func (a *programAdmission) runWithMetadata(
+	estimates []int,
+	weights []int,
+	thinRoots []bool,
+	untyped []bool,
+	run func(int, *programReservation),
+) {
 	if len(estimates) == 0 {
 		return
 	}
@@ -593,11 +1098,13 @@ func (a *programAdmission) runWithThinRoots(
 			weight = max(0, weights[index])
 		}
 		thinRoot := index < len(thinRoots) && thinRoots[index]
+		isUntyped := index < len(untyped) && untyped[index]
 		pending[index] = scheduledProgramTask{
 			index:    index,
 			estimate: max(0, estimate),
 			weight:   weight,
 			thinRoot: thinRoot,
+			untyped:  isUntyped,
 		}
 	}
 	// Schedule heaviest units first (LPT) whenever memory budgeting is active
@@ -632,29 +1139,54 @@ func (a *programAdmission) runWithThinRoots(
 }
 
 func maxConcurrentThinRootBuilds(memBudget int, maxPrograms int) int {
-	if maxPrograms <= 1 {
+	// compiler.NewProgram already fans out parse/bind across GOMAXPROCS; cap
+	// concurrent thin-root builds at maxAdmittedPrograms to avoid nested
+	// WorkGroup contention and pre-measurement AST heap spikes.
+	buildCap := min(maxPrograms, maxAdmittedPrograms)
+	if buildCap <= 1 {
 		return 1
 	}
 	if memBudget <= 0 {
-		return maxPrograms
+		return buildCap
 	}
-	return max(1, min(maxPrograms, memBudget/thinRootBuildHeadroomUnit))
+	return max(1, min(buildCap, memBudget/thinRootBuildHeadroomUnit))
 }
 
-func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
+func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool) bool {
 	if a.activeUnits == 0 {
 		return true
 	}
+	effMaxProgs := a.effMaxPrograms
+	if effMaxProgs <= 0 {
+		effMaxProgs = a.maxPrograms
+	}
 	if a.shards >= a.limit ||
-		a.programs >= a.maxPrograms ||
+		a.programs >= effMaxProgs ||
 		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
+		return false
+	}
+	if untyped && a.maxUntyped > 0 {
+		if a.untypedPrograms >= a.maxUntyped ||
+			a.untypedUnits >= a.maxUntyped+maxDetachedPluginUnits {
+			return false
+		}
+	}
+	// Backpressure from the checker memory gate to Program admission: once a
+	// typed Program is already waiting for checker memory (or the checker budget
+	// is already saturated while a prefetch build is in flight), stop admitting
+	// additional typed Programs so pre-built ASTs do not pile up asleep in RAM.
+	if !untyped && a.checkerMemBudget > 0 &&
+		(a.checkerWaiters > 0 || (a.checkerMemUsed >= a.checkerMemBudget && a.typedBuilding > 0)) {
 		return false
 	}
 	memAfter := a.memUsedLocked() + weight
 	if a.memBudget > 0 && memAfter > a.memBudget {
 		return false
 	}
-	if a.maxBuilding > 0 && thinRoot {
+	if a.maxActiveBuilding > 0 && a.activeBuilding >= a.maxActiveBuilding {
+		return false
+	}
+	if !untyped && a.maxBuilding > 0 && thinRoot {
 		if a.building >= a.maxBuilding {
 			return false
 		}
@@ -665,54 +1197,85 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
 	return true
 }
 
-func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
+func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool, untyped bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
 	// larger than the shard or memory budget, guaranteeing forward progress.
-	tracksBuild := a.maxBuilding > 0 && thinRoot
+	tracksThinRootBuild := !untyped && a.maxBuilding > 0 && thinRoot
+	tracksActiveBuild := a.maxActiveBuilding > 0
+	tracksTypedBuild := !untyped && tracksActiveBuild
 	a.shards += estimate
 	a.programs++
-	if tracksBuild {
+	if untyped {
+		a.untypedPrograms++
+		a.untypedUnits++
+	}
+	if tracksThinRootBuild {
 		a.building++
+	}
+	if tracksActiveBuild {
+		a.activeBuilding++
+	}
+	if tracksTypedBuild {
+		a.typedBuilding++
 	}
 	a.activeUnits++
 	a.privateMemUsed += weight
 	return &programReservation{
-		admission:    a,
-		remaining:    estimate,
-		memWeight:    weight,
-		holdsProgram: true,
-		building:     tracksBuild,
+		admission:      a,
+		remaining:      estimate,
+		memWeight:      weight,
+		holdsProgram:   true,
+		untyped:        untyped,
+		building:       tracksThinRootBuild,
+		activeBuilding: tracksActiveBuild,
+		typedBuilding:  tracksTypedBuild,
 	}
 }
 
-func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
-	queue := *pending
-	head := queue[0]
-	if a.canFitLocked(head.weight, head.thinRoot) {
-		*pending = queue[1:]
-		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot), true
-	}
-	// Non-blocking backfill: search for a lighter unit only when shard and
-	// Program slots are open and head is waiting for memory headroom (or when no
-	// active Program remains while an earlier oversized unit finishes its
-	// detached plugin tail) within head's bounded skip limit.
+// canBackfillLocked reports whether selectNextLocked may scan queue[1:] for a
+// lighter or differently categorized backfill candidate while head waits.
+// Candidate-independent saturation (shards, effective Program cap, detached
+// unit cap, or global active-build cap) returns false in O(1) to avoid scanning
+// the pending queue under admission.mu.
+func (a *programAdmission) canBackfillLocked(head scheduledProgramTask) bool {
 	headOversized := a.memBudget > 0 && head.weight > a.memBudget
-	if (!headOversized || a.programs == 0) &&
+	effMaxProgs := a.effMaxPrograms
+	if effMaxProgs <= 0 {
+		effMaxProgs = a.maxPrograms
+	}
+	return (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
-		a.programs < a.maxPrograms &&
+		a.programs < effMaxProgs &&
 		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		a.memBudget > 0 {
-		remainingBudget := a.memBudget - a.memUsedLocked()
-		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
-			return queue[1+k].weight <= remainingBudget
-		})
+		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding)
+}
+
+func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
+	a.refreshLiveHeapLocked()
+	queue := *pending
+	head := queue[0]
+	if a.canFitLocked(head.weight, head.thinRoot, head.untyped) {
+		*pending = queue[1:]
+		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot, head.untyped), true
+	}
+	// Non-blocking backfill: search for a lighter unit only when candidate-
+	// independent slots are open and head is waiting for memory headroom,
+	// untyped cap, or thin-root cap within head's bounded skip limit.
+	if a.canBackfillLocked(head) {
+		j := 1
+		if a.memBudget > 0 {
+			remainingBudget := a.memBudget - a.memUsedLocked()
+			j = 1 + sort.Search(len(queue)-1, func(k int) bool {
+				return queue[1+k].weight <= remainingBudget
+			})
+		}
 		for ; j < len(queue); j++ {
-			if a.canFitLocked(queue[j].weight, queue[j].thinRoot) {
+			if a.canFitLocked(queue[j].weight, queue[j].thinRoot, queue[j].untyped) {
 				chosen := queue[j]
 				queue[0].skipped++
 				*pending = slices.Delete(queue, j, j+1)
-				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot), true
+				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot, chosen.untyped), true
 			}
 		}
 	}
@@ -722,6 +1285,16 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *programReservation) {
 	for {
 		a.mu.Lock()
+		if a.needsDrainGC && a.activeUnits == 0 && a.drainGC != nil {
+			a.needsDrainGC = false
+			drainGC := a.drainGC
+			a.mu.Unlock()
+			drainGC()
+			a.mu.Lock()
+			if a.heapSampler != nil {
+				a.sampleLiveHeapLocked()
+			}
+		}
 		index, res, ok := a.selectNextLocked(pending)
 		a.mu.Unlock()
 		if ok {
@@ -826,8 +1399,13 @@ func (r *programReservation) releaseProgramASTsLocked() {
 		return
 	}
 	a := r.admission
+	external := false
 	for _, sf := range r.programASTs {
-		a.removeProgramASTLocked(sf)
+		if sf == nil {
+			external = true
+			continue
+		}
+		a.removeProgramASTLocked(sf, external)
 	}
 	clear(r.programASTs)
 	r.programASTs = nil
@@ -975,11 +1553,33 @@ func (r *programReservation) finishBuild(actualWeight int) {
 	r.finishBuildWithASTs(actualWeight, nil)
 }
 
+func (r *programReservation) releaseBuildSlotsLocked() bool {
+	a := r.admission
+	released := false
+	if r.building {
+		r.building = false
+		a.building--
+		released = true
+	}
+	if r.activeBuilding {
+		r.activeBuilding = false
+		a.activeBuilding--
+		released = true
+	}
+	if r.typedBuilding {
+		r.typedBuilding = false
+		a.typedBuilding--
+		released = true
+	}
+	return released
+}
+
 // finishBuildWithASTs reconciles a typed Program's full weight while tracking
-// its live first-party *ast.SourceFile pointers in admission's reference-counted
-// shared AST pool ((7*N)/8 in the pool + (N+7)/8 private per reservation = N
-// exact units solo, discounting only ASTs currently co-owned by another live
-// Program and automatically transferring base ownership if the first closes).
+// its live non-default-library *ast.SourceFile pointers in admission's
+// reference-counted shared AST pool (7/8 of each file's weighted units in the
+// pool + 1/8 private per reservation = exact solo weight, discounting only ASTs
+// currently co-owned by another live Program and automatically transferring
+// base ownership if the first closes).
 func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*ast.SourceFile) {
 	if r == nil {
 		return
@@ -989,12 +1589,7 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	prevTotal := a.memUsedLocked()
-	woke := false
-	if r.building {
-		r.building = false
-		a.building--
-		woke = true
-	}
+	woke := r.releaseBuildSlotsLocked()
 	if r.holdsProgram {
 		r.releaseProgramASTsLocked()
 		poolShare := 0
@@ -1002,11 +1597,17 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 			if a.liveASTs == nil {
 				a.liveASTs = make(map[*ast.SourceFile]liveASTRefs, len(asts))
 			}
+			totalEighths := 0
+			external := false
 			for _, sf := range asts {
-				a.addProgramASTLocked(sf)
+				if sf == nil {
+					external = true
+					continue
+				}
+				totalEighths += a.addProgramASTLocked(sf, external)
 			}
 			r.programASTs = asts
-			poolShare = (7 * len(asts)) / 8
+			poolShare = (7 * totalEighths) / (8 * sourceFileWeightUnitEighths)
 		}
 		privateWeight := max(0, actualFullWeight-poolShare)
 		a.privateMemUsed += privateWeight - r.memWeight
@@ -1020,12 +1621,132 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 	}
 }
 
+// acquireCheckerMemory reserves up to totalBytes of the concurrent checker
+// memory budget before a unit instantiates TypeScript checkers. It governs
+// concurrently executing work within this admission cycle (bounding total live
+// checker memory when Programs are released on unit completion, whereas phased
+// modes such as ProgramPhases / --fix --type-check retain prepared Programs
+// across phases so Phase-2 native lint reuses warmed checkers). It is
+// idempotent when the reservation already holds at least totalBytes, always
+// admits immediately when no other unit holds checker memory (guaranteeing
+// forward progress for a single oversized project), and unblocks promptly on
+// context cancellation.
+func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalBytes uint64, perCheckerBytes uint64) error {
+	if r == nil || totalBytes == 0 {
+		return nil
+	}
+	a := r.admission
+	a.mu.Lock()
+	if a.checkerMemBudget == 0 || r.checkerMemBytes >= totalBytes {
+		if r.perCheckerBytes == 0 && perCheckerBytes > 0 {
+			r.perCheckerBytes = perCheckerBytes
+		}
+		a.mu.Unlock()
+		return nil
+	}
+	need := totalBytes - r.checkerMemBytes
+	exceedsBudget := func() bool {
+		return a.checkerMemUsed > r.checkerMemBytes &&
+			(need > a.checkerMemBudget || a.checkerMemUsed > a.checkerMemBudget-need)
+	}
+	if exceedsBudget() {
+		if ctx != nil && ctx.Err() != nil {
+			a.mu.Unlock()
+			return ctx.Err()
+		}
+		a.checkerWaiters++
+		var stopCancel func() bool
+		if ctx != nil && ctx.Done() != nil {
+			stopCancel = context.AfterFunc(ctx, func() {
+				a.mu.Lock()
+				a.cond.Broadcast()
+				a.mu.Unlock()
+			})
+		}
+		for exceedsBudget() {
+			if ctx != nil && ctx.Err() != nil {
+				a.checkerWaiters--
+				a.notify()
+				a.mu.Unlock()
+				if stopCancel != nil {
+					stopCancel()
+				}
+				return ctx.Err()
+			}
+			a.cond.Wait()
+		}
+		a.checkerWaiters--
+		a.checkerMemUsed += need
+		r.checkerMemBytes = totalBytes
+		if perCheckerBytes > 0 {
+			r.perCheckerBytes = perCheckerBytes
+		}
+		a.notify()
+		a.mu.Unlock()
+		if stopCancel != nil {
+			stopCancel()
+		}
+		return nil
+	}
+	a.checkerMemUsed += need
+	r.checkerMemBytes = totalBytes
+	if perCheckerBytes > 0 {
+		r.perCheckerBytes = perCheckerBytes
+	}
+	a.mu.Unlock()
+	return nil
+}
+
+func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+	if bytes == 0 || r.checkerMemBytes == 0 {
+		return
+	}
+	release := min(r.checkerMemBytes, bytes)
+	r.checkerMemBytes -= release
+	r.admission.checkerMemUsed -= release
+	if r.checkerMemBytes == 0 {
+		r.perCheckerBytes = 0
+	}
+	r.admission.cond.Broadcast()
+	r.admission.notify()
+}
+
+func (r *programReservation) releaseReclaimedChecker() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	if r.perCheckerBytes > 0 {
+		r.releaseCheckerMemoryBytesLocked(r.perCheckerBytes)
+	}
+	a.mu.Unlock()
+}
+
+func (r *programReservation) releaseAllCheckerMemory() {
+	if r == nil {
+		return
+	}
+	a := r.admission
+	a.mu.Lock()
+	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
+	a.mu.Unlock()
+}
+
 // downgradeTypedAfterNative releases the active Program compute slot and excess
 // native shards once pre-native diagnostics and native lint have joined, while
 // keeping the typed Program's shared SourceFile ASTs registered until close,
 // keeping any sibling syntax-only cache additive, and deducting only the weight
 // of checker instances actually reclaimed.
 func (r *programReservation) downgradeTypedAfterNative(retainedShards int, reclaimedCheckerWeight int) {
+	r.downgradeTypedAfterNativeWithReclaimed(retainedShards, reclaimedCheckerWeight, 0)
+}
+
+func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
+	retainedShards int,
+	reclaimedCheckerWeight int,
+	reclaimedCheckers int,
+) {
 	if r == nil {
 		return
 	}
@@ -1035,12 +1756,8 @@ func (r *programReservation) downgradeTypedAfterNative(retainedShards int, recla
 	if !r.holdsProgram {
 		return
 	}
-	if r.building {
-		r.building = false
-		a.building--
-	}
-	r.holdsProgram = false
-	a.programs--
+	r.releaseBuildSlotsLocked()
+	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
@@ -1050,7 +1767,22 @@ func (r *programReservation) downgradeTypedAfterNative(retainedShards int, recla
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
 	}
+	if reclaimedCheckers > 0 && r.perCheckerBytes > 0 {
+		r.releaseCheckerMemoryBytesLocked(uint64(reclaimedCheckers) * r.perCheckerBytes)
+	}
 	a.notify()
+}
+
+func (r *programReservation) releaseProgramSlotLocked() {
+	if !r.holdsProgram {
+		return
+	}
+	a := r.admission
+	r.holdsProgram = false
+	a.programs--
+	if r.untyped {
+		a.untypedPrograms--
+	}
 }
 
 // downgradeAfterNative releases the active Program compute slot and excess
@@ -1075,18 +1807,15 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	if !r.holdsProgram {
 		return
 	}
-	if r.building {
-		r.building = false
-		a.building--
-	}
-	r.holdsProgram = false
-	a.programs--
+	r.releaseBuildSlotsLocked()
+	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
 	r.retained = retainedShards
 	a.privateMemUsed -= r.memWeight
 	r.memWeight = 0
+	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
 	r.releaseRetainedASTsLocked()
 	r.releaseProgramASTsLocked()
 	sizeHint := max(len(r.pluginASTs), len(retainedASTs))
@@ -1121,24 +1850,26 @@ func (r *programReservation) close() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	r.syntaxSessionClosed = true
+	prevMemUsed := a.memUsedLocked()
+	prevCheckerUsed := a.checkerMemUsed
 	a.shards -= r.remaining
 	a.privateMemUsed -= r.memWeight + r.syntaxWeight
 	r.memWeight = 0
 	r.syntaxWeight = 0
 	r.pluginBaseWeight = 0
 	r.syntaxParsedASTs = 0
+	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
 	r.releaseRetainedASTsLocked()
-	if r.building {
-		r.building = false
-		a.building--
-	}
-	if r.holdsProgram {
-		r.holdsProgram = false
-		a.programs--
+	r.releaseBuildSlotsLocked()
+	r.releaseProgramSlotLocked()
+	if r.untyped {
+		r.untyped = false
+		a.untypedUnits--
 	}
 	a.activeUnits--
+	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed)
 	a.notify()
 }
 

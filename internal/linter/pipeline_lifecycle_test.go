@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -29,6 +30,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/typeservice"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
 func TestPipelineReclaimsCompletedProgramWhileOtherConsumersRun(t *testing.T) {
@@ -6162,7 +6164,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 	previous := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 
-	t.Run("external node_modules d.ts weight blocks concurrent overload", func(t *testing.T) {
+	t.Run("external node_modules d.ts uses fractional weight without falsely serializing siblings while bounding overload", func(t *testing.T) {
 		const extCount = 1400
 		extRoot := "/external-dts-overload"
 		extFiles := make(map[string]string, extCount+3)
@@ -6196,29 +6198,38 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 		if got := len(extProg.NonDefaultLibrarySourceFiles()); got != extCount+1 {
 			t.Fatalf("NonDefaultLibrarySourceFiles = %d, want %d", got, extCount+1)
 		}
+		// 1 first-party .ts (8 eighths) + 1,400 tiny .d.ts stubs (1 eighth each) = 1,408 eighths = 176 units.
+		if got := loadedProgramWeightFiles(extProg); got != 176 {
+			t.Fatalf("loadedProgramWeightFiles = %d, want 176", got)
+		}
 
 		sibCP, sibPaths := createInMemoryCompilerProgram(t, map[string]string{"sib.ts": "export const s = 1;\n"})
 
 		extEntered := make(chan struct{})
 		releaseExt := make(chan struct{})
 		unblockExt := sync.OnceFunc(func() { close(releaseExt) })
-		sibAcquired := make(chan struct{}, 1)
+		fitSibEntered := make(chan struct{}, 1)
+		blockedSibAcquired := make(chan struct{}, 1)
 		finished := make(chan struct{})
 		t.Cleanup(func() {
 			unblockExt()
 			joinProgramAdmissionTestWorker(t, finished)
 		})
 
-		// Pre-load Load 0 has only 1 direct root (ThinRoot=true -> initial weight
-		// 150+1+105=256), while Load 1 has weight 150+100=250. Post-Acquire Load 0
-		// reconciles to NonDefaultLibrarySourceFiles=1401 (weight 150+1401+240=1791
-		// > 1650), blocking Load 1 until Load 0 closes.
+		// Load 0 starts first under LPT (pre-load weight 150+1050+240=1,440) and
+		// reconciles post-Acquire to 150 + 176 + 240 = 566 units (instead of 1,791
+		// under 1:1 pricing):
+		// - Load 1 (weight 150+935=1,085; 566+1,085=1,651 > 1,650) stays blocked
+		//   until Load 0 closes, proving external .d.ts weight is still enforced.
+		// - Load 2 (weight 150+934=1,084; 566+1,084=1,650 <= 1,650) backfills
+		//   concurrently while Load 0 is still held, proving 1,400 tiny .d.ts stubs
+		//   do not monopolize the 1,650 budget.
 		loads := []GenerationLoad{
 			{
 				TargetCount:   1,
-				RootFileCount: 1,
+				RootFileCount: 1050,
 				CheckerCount:  4,
-				ThinRoot:      true,
+				ThinRoot:      false,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 					return Generation{
 						Native: NativeGeneration{
@@ -6243,17 +6254,43 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			},
 			{
 				TargetCount:   1,
-				RootFileCount: 100,
+				RootFileCount: 935,
 				CheckerCount:  1,
-				ThinRoot:      true,
+				ThinRoot:      false,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-					sibAcquired <- struct{}{}
+					blockedSibAcquired <- struct{}{}
 					return Generation{
 						Native: NativeGeneration{
 							Programs:         wrapTestPrograms(sibCP),
 							TargetsByProgram: [][]string{{sibPaths["sib.ts"]}},
 							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
-								return []rule.ConfiguredRule{{Name: "native/sib", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+								return []rule.ConfiguredRule{{Name: "native/sib-blocked", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 934,
+				CheckerCount:  1,
+				ThinRoot:      false,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(sibCP),
+							TargetsByProgram: [][]string{{sibPaths["sib.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name: "native/sib-fit",
+									Run: func(rule.RuleContext) rule.RuleListeners {
+										fitSibEntered <- struct{}{}
+										return nil
+									},
+								}}
 							},
 						},
 						Target: TargetProjection{
@@ -6263,16 +6300,6 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 				},
 			},
 		}
-
-		// Force maxBuilding=1 on constrained thin roots? No: use LPT ordering where
-		// Load 0 starts first by giving it initial RootFileCount=200 > Load 1's 100
-		// AND make Load 1 wait on extEntered? Even cleaner: set both ThinRoot=false
-		// and Load 0 RootFileCount=900 (initial 1290) + Load 1 RootFileCount=250
-		// (initial 400 -> 1290+400=1690 > 1650 so Load 0 always runs first!).
-		loads[0].RootFileCount = 900
-		loads[0].ThinRoot = false
-		loads[1].RootFileCount = 250
-		loads[1].ThinRoot = false
 
 		done := make(chan error, 1)
 		go func() {
@@ -6294,15 +6321,20 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			t.Fatal("external .d.ts project did not enter native lint")
 		}
 		select {
-		case <-sibAcquired:
-			t.Fatal("sibling bypassed 1,401-file external .d.ts project weight (reconciled weight 1,791 > 1,650)")
+		case <-fitSibEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("fitting sibling (566 + 1,084 = 1,650) was falsely serialized by 1,400 tiny external .d.ts stubs")
+		}
+		select {
+		case <-blockedSibAcquired:
+			t.Fatal("1,085-unit sibling bypassed 566-unit external .d.ts project weight (566 + 1,085 = 1,651 > 1,650)")
 		case <-time.After(35 * time.Millisecond):
 		}
 		unblockExt()
 		select {
-		case <-sibAcquired:
+		case <-blockedSibAcquired:
 		case <-time.After(5 * time.Second):
-			t.Fatal("sibling did not run after external .d.ts project closed")
+			t.Fatal("blocked sibling did not run after external .d.ts project closed")
 		}
 		if err := <-done; err != nil {
 			t.Fatalf("RunPipeline: %v", err)
@@ -6348,20 +6380,26 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 		bEntered := make(chan struct{})
 		releaseAB := make(chan struct{})
 		unblockAB := sync.OnceFunc(func() { close(releaseAB) })
-		cAcquired := make(chan struct{}, 1)
+		fitCAcquired := make(chan struct{}, 1)
+		blockDAcquired := make(chan struct{}, 1)
 		finished := make(chan struct{})
 		t.Cleanup(func() {
 			unblockAB()
 			joinProgramAdmissionTestWorker(t, finished)
 		})
 
-		// Solo weight each = 150 + 961 = 1,111; pool = (7*961)/8 = 840, private = 271.
-		// Shared liveASTs combined = 841 + 271 + 271 = 1,383 <= 1,650 (A & B run
-		// concurrently!), while C (150 + 150 = 300; 1,383 + 300 = 1,683 > 1,650) waits.
+		// Solo weight each = 150 + 121 = 271 (8 + 960 = 968 eighths);
+		// pool = (7*968)/64 = 105, private = 271 - 105 = 166.
+		// Shared liveASTs combined = (7*(8+8+960))/64 + 166 + 166 = 106 + 332 = 438
+		// (vs 542 without deduplication):
+		// - FitC (RootFileCount=1062 -> weight 1,212; 438 + 1,212 = 1,650 <= 1,650)
+		//   backfills concurrently alongside A & B (only possible with deduplication).
+		// - BlockD (RootFileCount=1063 -> weight 1,213; 438 + 1,213 = 1,651 > 1,650)
+		//   waits until A & B close.
 		loads := []GenerationLoad{
 			{
 				TargetCount:   1,
-				RootFileCount: 800,
+				RootFileCount: 1250,
 				CheckerCount:  1,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 					prog, err := buildApp(aPath)
@@ -6391,7 +6429,7 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			},
 			{
 				TargetCount:   1,
-				RootFileCount: 300,
+				RootFileCount: 1100,
 				CheckerCount:  1,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
 					<-aEntered
@@ -6422,10 +6460,30 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			},
 			{
 				TargetCount:   1,
-				RootFileCount: 150,
+				RootFileCount: 1063,
 				CheckerCount:  1,
 				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
-					cAcquired <- struct{}{}
+					blockDAcquired <- struct{}{}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         wrapTestPrograms(cCP),
+							TargetsByProgram: [][]string{{cPaths["c.ts"]}},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{Name: "native/d", Run: func(rule.RuleContext) rule.RuleListeners { return nil }}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			},
+			{
+				TargetCount:   1,
+				RootFileCount: 1062,
+				CheckerCount:  1,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					fitCAcquired <- struct{}{}
 					return Generation{
 						Native: NativeGeneration{
 							Programs:         wrapTestPrograms(cCP),
@@ -6462,15 +6520,20 @@ func TestPipelineExternalDTSWeightPricingAndSharedDeduplication(t *testing.T) {
 			t.Fatal("project B did not overlap with project A despite sharing 960 external .d.ts ASTs")
 		}
 		select {
-		case <-cAcquired:
-			t.Fatal("project C bypassed 1,383-unit shared external .d.ts weight")
+		case <-fitCAcquired:
+		case <-time.After(5 * time.Second):
+			t.Fatal("1,212-unit project C did not backfill at exact 438-unit deduplicated shared external .d.ts charge")
+		}
+		select {
+		case <-blockDAcquired:
+			t.Fatal("1,213-unit project D bypassed 438-unit shared external .d.ts weight (438 + 1,213 = 1,651 > 1,650)")
 		case <-time.After(35 * time.Millisecond):
 		}
 		unblockAB()
 		select {
-		case <-cAcquired:
+		case <-blockDAcquired:
 		case <-time.After(5 * time.Second):
-			t.Fatal("project C did not run after A and B closed")
+			t.Fatal("project D did not run after A and B closed")
 		}
 		if err := <-done; err != nil {
 			t.Fatalf("RunPipeline: %v", err)
@@ -6639,4 +6702,542 @@ func TestPipelinePureNativeOneShotReclaimsCompletedShardCheckerBeforeSlowShardFi
 			runtime.KeepAlive(prog)
 		})
 	}
+}
+
+func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoot(t *testing.T) {
+	const (
+		limitBytes  = 2 * gib
+		budgetBytes = limitBytes / 4 // 512 MiB
+	)
+
+	type projectSpec struct {
+		rootCount         int
+		targetCount       int
+		extDTSCount       int
+		constantsPerRoot  int
+		wantCheckersAt2G  int
+		wantPerCheckerMiB uint64
+	}
+
+	perCheckerBytes := func(graphFiles int) uint64 {
+		return uint64(32<<20) + uint64(graphFiles)*uint64(48<<10)
+	}
+
+	runCase := func(t *testing.T, slug string, gomaxprocs int, specs [2]projectSpec) {
+		t.Helper()
+
+		prevGOMAXPROCS := runtime.GOMAXPROCS(gomaxprocs)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+		prevMemLimit := debug.SetMemoryLimit(int64(limitBytes))
+		t.Cleanup(func() { debug.SetMemoryLimit(prevMemLimit) })
+		prevHostLimit := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit {
+			return sysmem.MemoryLimit{Bytes: limitBytes, Known: true}
+		}
+		t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+		effectiveLimit := sysmem.EffectiveMemoryLimit()
+		effectiveBudget := budgetBytes
+		if effectiveLimit.Known && !effectiveLimit.UnresolvedConstraint && effectiveLimit.Bytes/4 < effectiveBudget {
+			effectiveBudget = effectiveLimit.Bytes / 4
+		}
+
+		var sharedMemCache program.MemoryLimitCache
+		sharedMemCache.SetConcurrentPrograms(2)
+
+		releaseShards := make(chan struct{})
+		unblockShards := sync.OnceFunc(func() { close(releaseShards) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockShards()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var (
+			mu                  sync.Mutex
+			distinctByProject   [2]map[*checker.Checker]struct{}
+			configuredByProject [2]int
+			acquiredPrograms    int
+			allShardsHeld       = make(chan struct{})
+			signalAllHeld       = sync.OnceFunc(func() { close(allShardsHeld) })
+		)
+		distinctByProject[0] = make(map[*checker.Checker]struct{})
+		distinctByProject[1] = make(map[*checker.Checker]struct{})
+
+		checkAllHeldLocked := func() {
+			if acquiredPrograms == 2 &&
+				len(distinctByProject[0]) >= configuredByProject[0] &&
+				len(distinctByProject[1]) >= configuredByProject[1] {
+				signalAllHeld()
+			}
+		}
+
+		buildProjectLoad := func(idx int, spec projectSpec) GenerationLoad {
+			totalGraphFiles := spec.rootCount + spec.extDTSCount
+			if got := perCheckerBytes(totalGraphFiles) >> 20; got != spec.wantPerCheckerMiB {
+				t.Fatalf("spec[%d] perCheckerMiB = %d, want %d", idx, got, spec.wantPerCheckerMiB)
+			}
+			projectRoot := fmt.Sprintf("/checker-budget-%s-%d", slug, idx)
+			files := make(map[string]string, totalGraphFiles+1)
+			var imports strings.Builder
+			for i := range spec.extDTSCount {
+				rel := fmt.Sprintf("node_modules/ext-pkg/d_%04d.d.ts", i)
+				files[tspath.ResolvePath(projectRoot, rel)] = fmt.Sprintf("export declare const d%d: number;\n", i)
+				fmt.Fprintf(&imports, "import { d%d } from 'ext-pkg/d_%04d';\n", i, i)
+			}
+			files[tspath.ResolvePath(projectRoot, "node_modules/ext-pkg/package.json")] = `{"name":"ext-pkg","version":"1.0.0"}`
+			var rootBody string
+			if spec.constantsPerRoot > 0 {
+				var b strings.Builder
+				for j := range spec.constantsPerRoot {
+					fmt.Fprintf(&b, "export const c%d: number = %d;\n", j, j)
+				}
+				rootBody = b.String()
+			}
+			roots := make([]string, 0, spec.rootCount)
+			for i := range spec.rootCount {
+				p := tspath.ResolvePath(projectRoot, fmt.Sprintf("root_%02d.ts", i))
+				roots = append(roots, p)
+				body := rootBody
+				if body == "" {
+					body = fmt.Sprintf("export const r%d: number = %d;\n", i, i)
+				}
+				if i == 0 {
+					files[p] = imports.String() + body
+				} else {
+					files[p] = body
+				}
+			}
+			targets := roots[:spec.targetCount]
+			plannedInitialCheckers := program.PlannedCheckerCountWithMemoryCache(
+				false,
+				spec.targetCount,
+				spec.rootCount,
+				nil,
+				&sharedMemCache,
+			)
+
+			return GenerationLoad{
+				TargetCount:   spec.targetCount,
+				RootFileCount: spec.rootCount,
+				CheckerCount:  plannedInitialCheckers,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+					host := hostfs.CreateCompilerHost(projectRoot, fsys)
+					cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+						Module:           core.ModuleKindESNext,
+						ModuleResolution: core.ModuleResolutionKindBundler,
+						NoLib:            core.TSTrue,
+					}, roots, host)
+					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+						false,
+						cfg,
+						host,
+						false,
+						program.NewRightSizedCheckerPoolFactoryWithMemoryCache(len(targets), targets, true, &sharedMemCache),
+					)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+					if got := len(prog.SourceFiles()); got != totalGraphFiles {
+						return Generation{}, nil, fmt.Errorf("project %d SourceFiles = %d, want %d", idx, got, totalGraphFiles)
+					}
+					mu.Lock()
+					acquiredPrograms++
+					configuredByProject[idx] = prog.ConfiguredCheckerCount()
+					checkAllHeldLocked()
+					mu.Unlock()
+
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{targets},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name:             "native/checker-budget-probe",
+									RequiresTypeInfo: true,
+									Run: func(rc rule.RuleContext) rule.RuleListeners {
+										if rc.TypeChecker == nil {
+											return nil
+										}
+										firstForChecker := false
+										mu.Lock()
+										if _, seen := distinctByProject[idx][rc.TypeChecker]; !seen {
+											distinctByProject[idx][rc.TypeChecker] = struct{}{}
+											firstForChecker = true
+											checkAllHeldLocked()
+										}
+										mu.Unlock()
+										if firstForChecker {
+											<-releaseShards
+										}
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			}
+		}
+
+		loads := []GenerationLoad{
+			buildProjectLoad(0, specs[0]),
+			buildProjectLoad(1, specs[1]),
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer close(finished)
+			_, runErr := RunPipeline(
+				context.Background(),
+				NewLintRequest(
+					pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+					ObservationPolicy{ProgramExecution: ProgramComplete},
+					nil,
+				),
+			)
+			done <- runErr
+		}()
+
+		select {
+		case <-allShardsHeld:
+		case <-time.After(5 * time.Second):
+			unblockShards()
+			t.Fatal("both concurrent projects did not hold all configured native typed shards simultaneously")
+		}
+
+		mu.Lock()
+		live0, live1 := len(distinctByProject[0]), len(distinctByProject[1])
+		conf0, conf1 := configuredByProject[0], configuredByProject[1]
+		mu.Unlock()
+
+		estimatedBytes := uint64(live0)*perCheckerBytes(specs[0].rootCount+specs[0].extDTSCount) +
+			uint64(live1)*perCheckerBytes(specs[1].rootCount+specs[1].extDTSCount)
+		if estimatedBytes > effectiveBudget {
+			unblockShards()
+			t.Fatalf("concurrent live checkers (%d + %d -> %d MiB) exceeded checker budget %d MiB",
+				live0, live1, estimatedBytes>>20, effectiveBudget>>20)
+		}
+		if effectiveLimit.Known && !effectiveLimit.UnresolvedConstraint && effectiveLimit.Bytes == limitBytes {
+			if live0 != specs[0].wantCheckersAt2G || live1 != specs[1].wantCheckersAt2G ||
+				conf0 != specs[0].wantCheckersAt2G || conf1 != specs[1].wantCheckersAt2G {
+				unblockShards()
+				t.Fatalf("under 2 GiB / %d CPU expected (%d, %d) concurrent checkers, got live=(%d, %d) configured=(%d, %d)",
+					gomaxprocs, specs[0].wantCheckersAt2G, specs[1].wantCheckersAt2G, live0, live1, conf0, conf1)
+			}
+		}
+
+		unblockShards()
+		if err := <-done; err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+	}
+
+	t.Run("equal 1024-file projects at GOMAXPROCS=6", func(t *testing.T) {
+		runCase(t, "equal-6cpu", 6, [2]projectSpec{
+			{rootCount: 64, targetCount: 64, extDTSCount: 960, wantCheckersAt2G: 3, wantPerCheckerMiB: 80},
+			{rootCount: 64, targetCount: 64, extDTSCount: 960, wantCheckersAt2G: 3, wantPerCheckerMiB: 80},
+		})
+	})
+
+	t.Run("heterogeneous project sizes at GOMAXPROCS=3", func(t *testing.T) {
+		// 2 × 128 MiB + 2 × 101 MiB = 458 MiB <= 512 MiB.
+		runCase(t, "heterogeneous-3cpu", 3, [2]projectSpec{
+			{rootCount: 96, targetCount: 32, extDTSCount: 1952, wantCheckersAt2G: 2, wantPerCheckerMiB: 128},
+			{rootCount: 48, targetCount: 48, extDTSCount: 1424, wantCheckersAt2G: 2, wantPerCheckerMiB: 101},
+		})
+	})
+
+	t.Run("post-admission syntax-weight pool growth at GOMAXPROCS=4", func(t *testing.T) {
+		// Pre-load estimates 3 checkers for 48 targets (3 < 4 admits both);
+		// target syntax weight (510 constants/root) pushes wanted demand to 4, while
+		// the conservative per-project share (256 MiB / 71 MiB = 3) caps both
+		// pools at 3 -> 3 × 71 + 3 × 71 = 426 MiB <= 512 MiB.
+		runCase(t, "growth-4cpu", 4, [2]projectSpec{
+			{rootCount: 48, targetCount: 48, extDTSCount: 784, constantsPerRoot: 510, wantCheckersAt2G: 3, wantPerCheckerMiB: 71},
+			{rootCount: 48, targetCount: 48, extDTSCount: 784, constantsPerRoot: 510, wantCheckersAt2G: 3, wantPerCheckerMiB: 71},
+		})
+	})
+
+	t.Run("shared 5864 external d.ts projects with 1 checker each serialize within 512 MiB", func(t *testing.T) {
+		const (
+			roots        = 24
+			declarations = 5864
+			graphFiles   = roots + declarations
+		)
+		prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+		prevMemLimit := debug.SetMemoryLimit(int64(limitBytes))
+		t.Cleanup(func() { debug.SetMemoryLimit(prevMemLimit) })
+		prevHostLimit := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit {
+			return sysmem.MemoryLimit{Bytes: limitBytes, Known: true}
+		}
+		t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+		effectiveLimit := sysmem.EffectiveMemoryLimit()
+		if !effectiveLimit.Known || effectiveLimit.UnresolvedConstraint || effectiveLimit.Bytes != limitBytes {
+			t.Skipf("requires an effective 2 GiB limit, got %+v", effectiveLimit)
+		}
+
+		sharedRoot := "/checker-budget-shared-5864"
+		parseCache := hostfs.NewWeakParseCache()
+		baseFiles := make(map[string]string, declarations+2*roots+1)
+		var imports strings.Builder
+		for i := range declarations {
+			rel := fmt.Sprintf("node_modules/lib/d%d.d.ts", i)
+			baseFiles[tspath.ResolvePath(sharedRoot, rel)] = fmt.Sprintf("export declare const d%d: number;\n", i)
+			fmt.Fprintf(&imports, "import 'lib/d%d';\n", i)
+		}
+		baseFiles[tspath.ResolvePath(sharedRoot, "node_modules/lib/package.json")] = `{"name":"lib","version":"1.0.0"}`
+
+		var sharedMemCache program.MemoryLimitCache
+		sharedMemCache.SetConcurrentPrograms(2)
+		plannedCheckers := program.PlannedCheckerCountWithMemoryCache(false, roots, roots, nil, &sharedMemCache)
+
+		perCheckerCost := perCheckerBytes(graphFiles) // 32 MiB + 5,888 × 48 KiB = 308 MiB
+		if got := perCheckerCost >> 20; got != 308 {
+			t.Fatalf("perCheckerCost = %d MiB, want 308 MiB", got)
+		}
+
+		var (
+			mu            sync.Mutex
+			seenCheckers  = make(map[*checker.Checker]bool)
+			seenSources   = make(map[*ast.SourceFile]bool)
+			sharedASTs    int
+			activeBytes   uint64
+			peakBytes     uint64
+			bothSeen      = make(chan struct{})
+			closeBothSeen = sync.OnceFunc(func() { close(bothSeen) })
+		)
+
+		makeLoad := func(pkg string) GenerationLoad {
+			pkgRoots := make([]string, 0, roots)
+			for i := range roots {
+				p := tspath.ResolvePath(sharedRoot, fmt.Sprintf("%s/src/f%d.ts", pkg, i))
+				pkgRoots = append(pkgRoots, p)
+				src := "export const n = 1;\n"
+				if i == 0 {
+					src = imports.String() + src
+				}
+				baseFiles[p] = src
+			}
+			return GenerationLoad{
+				TargetCount:   roots,
+				RootFileCount: roots,
+				CheckerCount:  plannedCheckers,
+				ThinRoot:      true,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), baseFiles)
+					host := hostfs.WithParseCache(hostfs.CreateCompilerHost(sharedRoot, fsys), parseCache)
+					cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+						Module:           core.ModuleKindESNext,
+						ModuleResolution: core.ModuleResolutionKindBundler,
+						NoLib:            core.TSTrue,
+					}, pkgRoots, host)
+					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+						false,
+						cfg,
+						host,
+						false,
+						program.NewRightSizedCheckerPoolFactoryWithMemoryCache(roots, pkgRoots, true, &sharedMemCache),
+					)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+					if got := len(prog.SourceFiles()); got != graphFiles {
+						return Generation{}, nil, fmt.Errorf("%s SourceFiles = %d, want %d", pkg, got, graphFiles)
+					}
+					if got := prog.ConfiguredCheckerCount(); got != 1 {
+						return Generation{}, nil, fmt.Errorf("%s ConfiguredCheckerCount = %d, want 1", pkg, got)
+					}
+					mu.Lock()
+					for _, sf := range prog.SourceFiles() {
+						if seenSources[sf] {
+							sharedASTs++
+						}
+						seenSources[sf] = true
+					}
+					mu.Unlock()
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{pkgRoots},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name:             "native/shared-dts-checker-budget",
+									RequiresTypeInfo: true,
+									Run: func(rc rule.RuleContext) rule.RuleListeners {
+										if rc.TypeChecker == nil {
+											return nil
+										}
+										mu.Lock()
+										if seenCheckers[rc.TypeChecker] {
+											mu.Unlock()
+											return nil
+										}
+										seenCheckers[rc.TypeChecker] = true
+										activeBytes += perCheckerCost
+										if activeBytes > peakBytes {
+											peakBytes = activeBytes
+										}
+										if len(seenCheckers) == 2 {
+											closeBothSeen()
+										}
+										mu.Unlock()
+										// Hold briefly to expose any concurrent overlap if checker
+										// memory reservation fails to serialize the second 308 MiB pool.
+										select {
+										case <-bothSeen:
+										case <-time.After(60 * time.Millisecond):
+										}
+										mu.Lock()
+										activeBytes -= perCheckerCost
+										mu.Unlock()
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			}
+		}
+
+		loads := []GenerationLoad{makeLoad("a"), makeLoad("b")}
+		if _, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+
+		if sharedASTs != declarations {
+			t.Fatalf("shared external .d.ts ASTs = %d, want %d", sharedASTs, declarations)
+		}
+		if len(seenCheckers) != 2 {
+			t.Fatalf("distinct checkers observed = %d, want 2 (both projects must run)", len(seenCheckers))
+		}
+		if peakBytes > budgetBytes {
+			t.Fatalf("peak concurrent checker estimate = %d MiB, exceeds %d MiB budget", peakBytes>>20, budgetBytes>>20)
+		}
+	})
+
+	t.Run("single oversized checker project still makes forward progress", func(t *testing.T) {
+		const (
+			smallLimit  = 512 << 20      // 512 MiB host limit -> 128 MiB checker budget
+			roots       = 16
+			extCount    = 2560           // 2,576 graph units -> 32 + 120.75 = 152 MiB > 128 MiB budget
+			graphFiles  = roots + extCount
+		)
+		prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+		prevMemLimit := debug.SetMemoryLimit(int64(smallLimit))
+		t.Cleanup(func() { debug.SetMemoryLimit(prevMemLimit) })
+		prevHostLimit := hostMemoryLimit
+		hostMemoryLimit = func() sysmem.MemoryLimit {
+			return sysmem.MemoryLimit{Bytes: smallLimit, Known: true}
+		}
+		t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+		rootDir := "/oversized-checker-forward-progress"
+		files := make(map[string]string, graphFiles+1)
+		var imports strings.Builder
+		for i := range extCount {
+			rel := fmt.Sprintf("node_modules/ext/d%d.d.ts", i)
+			files[tspath.ResolvePath(rootDir, rel)] = fmt.Sprintf("export declare const d%d: number;\n", i)
+			fmt.Fprintf(&imports, "import 'ext/d%d';\n", i)
+		}
+		files[tspath.ResolvePath(rootDir, "node_modules/ext/package.json")] = `{"name":"ext","version":"1.0.0"}`
+		rootPaths := make([]string, 0, roots)
+		for i := range roots {
+			p := tspath.ResolvePath(rootDir, fmt.Sprintf("f%d.ts", i))
+			rootPaths = append(rootPaths, p)
+			if i == 0 {
+				files[p] = imports.String() + "export const x = 1;\n"
+			} else {
+				files[p] = "export const x = 1;\n"
+			}
+		}
+
+		var ran atomic.Int32
+		makeSingleLoad := func(name string) GenerationLoad {
+			return GenerationLoad{
+				TargetCount:   roots,
+				RootFileCount: roots,
+				CheckerCount:  1,
+				ThinRoot:      true,
+				Acquire: func(context.Context) (Generation, ReleaseFunc, error) {
+					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+					host := hostfs.CreateCompilerHost(rootDir, fsys)
+					cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+						Module:           core.ModuleKindESNext,
+						ModuleResolution: core.ModuleResolutionKindBundler,
+						NoLib:            core.TSTrue,
+					}, rootPaths, host)
+					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+						false,
+						cfg,
+						host,
+						false,
+						program.NewRightSizedCheckerPoolFactory(roots, rootPaths, true),
+					)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{rootPaths},
+							RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+								return []rule.ConfiguredRule{{
+									Name:             "native/oversized-" + name,
+									RequiresTypeInfo: true,
+									Run: func(rc rule.RuleContext) rule.RuleListeners {
+										if rc.SourceFile.FileName().AsString() == rootPaths[0] && rc.TypeChecker != nil {
+											ran.Add(1)
+										}
+										return nil
+									},
+								}}
+							},
+						},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, nil, nil
+				},
+			}
+		}
+
+		// Two loads ensure RunPipeline enters programAdmission; each load's single
+		// 152 MiB checker exceeds the 128 MiB budget yet both must complete cleanly.
+		loads := []GenerationLoad{makeSingleLoad("first"), makeSingleLoad("second")}
+		if _, err := RunPipeline(
+			context.Background(),
+			NewLintRequest(
+				pipelinePlanProvider{plan: GenerationPlan{Loads: loads}},
+				ObservationPolicy{ProgramExecution: ProgramComplete},
+				nil,
+			),
+		); err != nil {
+			t.Fatalf("RunPipeline: %v", err)
+		}
+		if got := ran.Load(); got != 2 {
+			t.Fatalf("oversized typed loads completed = %d, want 2", got)
+		}
+	})
 }

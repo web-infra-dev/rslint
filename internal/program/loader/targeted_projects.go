@@ -80,7 +80,7 @@ func newTargetedProjectBuildQueue(execution *targetedProjectExecution) *targeted
 		enqueued:  make([]bool, len(execution.plan.specs)),
 		errs:      make([]error, len(execution.plan.specs)),
 	}
-	workerCount := min(runtime.GOMAXPROCS(0), maxConcurrentProjectProgramBuilds, len(execution.plan.specs))
+	workerCount := maxConcurrentProjectProgramBuilds(execution.singleThreaded, len(execution.plan.specs), execution.memCache)
 	queue.parallel = !execution.singleThreaded && workerCount > 1
 	queue.workersN = workerCount
 	return queue
@@ -448,7 +448,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	useRightSizedPools := request.usesRightSizedCheckerPools()
 	execution.useRightSizedPools = useRightSizedPools
 	execution.allowPoolShrink = request.OneShot
-	if useRightSizedPools {
+	if useRightSizedPools || (!singleThreaded && len(plan.specs) > 1) {
 		execution.memCache = &lintprogram.MemoryLimitCache{}
 	}
 	hasCachedOwners := fallback != nil && fallback.hasOwners

@@ -14,14 +14,33 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
+	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
 const (
-	// maxConcurrentProjectProgramBuilds caps outer concurrent compiler.NewProgram
+	// maxOuterProjectProgramBuilds caps outer concurrent compiler.NewProgram
 	// fan-out so nested parse/bind work groups do not cause O(GOMAXPROCS^2)
 	// goroutine contention and peak AST heap spikes on high-core machines.
-	maxConcurrentProjectProgramBuilds = 4
+	maxOuterProjectProgramBuilds = 4
 )
+
+func maxConcurrentProjectProgramBuilds(singleThreaded bool, projectCount int, memCache *lintprogram.MemoryLimitCache) int {
+	if singleThreaded || projectCount <= 1 {
+		return 1
+	}
+	gomaxprocs := runtime.GOMAXPROCS(0)
+	if gomaxprocs <= 1 {
+		return 1
+	}
+	return maxConcurrentProjectProgramBuildsForResources(singleThreaded, projectCount, memCache.Get(), gomaxprocs)
+}
+
+func maxConcurrentProjectProgramBuildsForResources(singleThreaded bool, projectCount int, limit sysmem.MemoryLimit, gomaxprocs int) int {
+	if singleThreaded || projectCount <= 1 || gomaxprocs <= 1 {
+		return 1
+	}
+	return min(projectCount, maxOuterProjectProgramBuilds, lintprogram.MaxConcurrentProgramsForResources(limit, gomaxprocs))
+}
 
 type configOrders map[string]int
 
@@ -311,12 +330,12 @@ func (s *Session) executeProjectPlanWithCache(plan *projectPlan, singleThreaded 
 		parsedConfigs = make([]*tsoptions.ParsedCommandLine, len(plan.specs))
 	}
 	errs := make([]error, len(plan.specs))
-	workerCount := min(runtime.GOMAXPROCS(0), maxConcurrentProjectProgramBuilds, len(plan.specs))
+	var memCache lintprogram.MemoryLimitCache
+	workerCount := maxConcurrentProjectProgramBuilds(singleThreaded, len(plan.specs), &memCache)
 	parallel := !singleThreaded && workerCount > 1
 	if parallel {
 		s.context.enableConcurrentProgramQueries()
 	}
-	var memCache lintprogram.MemoryLimitCache
 	if !singleThreaded && len(plan.specs) > 1 {
 		memCache.SetConcurrentPrograms(len(plan.specs))
 	}

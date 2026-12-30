@@ -3,6 +3,7 @@ package linter
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 
@@ -16,9 +17,11 @@ import (
 
 // typeCheckRequest bundles the inputs for runTypeCheckAcrossPrograms.
 type typeCheckRequest struct {
-	Programs       []*program.Program
-	SingleThreaded bool
-	ProjectSources bool
+	Ctx                context.Context
+	Programs           []*program.Program
+	SingleThreaded     bool
+	ProjectSources     bool
+	CheckCheckerBudget bool
 }
 
 // runTypeCheckAcrossPrograms runs program-scoped semantic diagnostics
@@ -54,10 +57,16 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 	}
 	if !req.SingleThreaded && len(indices) > 1 {
 		budget := max(1, runtime.GOMAXPROCS(0))
-		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
+		memBudget, maxPrograms, checkerBudget := effectiveSchedulingLimitsWithCheckerBudget(budget)
+		if !req.CheckCheckerBudget {
+			checkerBudget = 0
+		}
 		estimates := make([]int, len(indices))
 		weights := make([]int, len(indices))
+		perCheckerBytes := make([]uint64, len(indices))
+		checkerBytes := make([]uint64, len(indices))
 		totalShards, totalWeight := 0, 0
+		var totalCheckerBytes uint64
 		for slot, progIndex := range indices {
 			prog := req.Programs[progIndex]
 			checkers := programCheckerHint(prog)
@@ -65,15 +74,44 @@ func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiag
 			weights[slot] = estimateProgramMemoryWeight(true, loadedProgramWeightFiles(prog), 0, checkers)
 			totalShards += estimates[slot]
 			totalWeight += weights[slot]
+			if checkerBudget > 0 {
+				perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+				perCheckerBytes[slot] = perChecker
+				cost := perChecker * uint64(count)
+				checkerBytes[slot] = cost
+				if totalCheckerBytes <= math.MaxUint64-cost {
+					totalCheckerBytes += cost
+				} else {
+					totalCheckerBytes = math.MaxUint64
+				}
+			}
 		}
-		if len(indices) > maxPrograms || totalShards > budget || totalWeight > memBudget {
-			runWithWeightedProgramAdmission(
-				estimates,
-				weights,
+		if len(indices) > maxPrograms ||
+			totalShards > budget ||
+			totalWeight > memBudget ||
+			(checkerBudget > 0 && totalCheckerBytes > checkerBudget) {
+			// Serialize concurrent type-check execution and checker-pool
+			// initialization within checkerBudget. On --type-check-only runs,
+			// clearing req.Programs[progIndex] releases each finished Program
+			// before the next project starts, bounding live checkers as well.
+			// Under ProgramPhases (such as --fix --type-check), Phase-1
+			// reservations release when each project finishes type-checking so
+			// the phase barrier cannot deadlock while LintPlan retains prepared
+			// Programs and their warmed checkers for Phase-2 native lint.
+			newProgramAdmissionWithCheckerBudget(
 				budget,
 				maxPrograms,
 				memBudget,
-				func(slot int, _ *programReservation) {
+				checkerBudget,
+			).run(
+				estimates,
+				weights,
+				func(slot int, reservation *programReservation) {
+					if checkerBudget > 0 {
+						if err := reservation.acquireCheckerMemory(req.Ctx, checkerBytes[slot], perCheckerBytes[slot]); err != nil {
+							return
+						}
+					}
 					progIndex := indices[slot]
 					prog := req.Programs[progIndex]
 					req.Programs[progIndex] = nil
