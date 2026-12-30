@@ -109,7 +109,9 @@ var PreferReturnThisTypeRule = rule.CreateRule(rule.Rule{
 				}
 			}
 
-			ctx.ReportNodeWithFixes(node, buildUseThisTypeMessage(), rule.RuleFixReplace(ctx.SourceFile, node, "this"))
+			ctx.ReportNodeWithDeferredFixes(node, buildUseThisTypeMessage(), func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "this")}
+			})
 		}
 
 		return rule.RuleListeners{

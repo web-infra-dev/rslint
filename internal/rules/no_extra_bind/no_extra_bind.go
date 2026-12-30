@@ -197,11 +197,9 @@ var NoExtraBindRule = rule.Rule{
 		}
 
 		report := func(m *bindMatch) {
-			if fixes := buildFixes(m); len(fixes) > 0 {
-				ruleCtx.ReportNodeWithFixes(m.callNode, msg, fixes...)
-			} else {
-				ruleCtx.ReportNode(m.callNode, msg)
-			}
+			ruleCtx.ReportNodeWithDeferredFixes(m.callNode, msg, func() []rule.RuleFix {
+				return buildFixes(m)
+			})
 		}
 
 		checkBoundFunction := func(node *ast.Node) {

@@ -180,20 +180,24 @@ func reportEntity(ctx rule.RuleContext, e *entity, start, end int) {
 		return
 	}
 
-	suggestions := make([]rule.RuleSuggestion, len(e.alternatives))
 	altsQuoted := make([]string, len(e.alternatives))
 	for i, alt := range e.alternatives {
 		altsQuoted[i] = "`" + alt + "`"
-		suggestions[i] = rule.RuleSuggestion{
-			Message: rule.RuleMessage{
-				Id:          "replaceWithAlt",
-				Description: "Replace with `" + alt + "`.",
-			},
-			FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(charRange, alt)},
-		}
 	}
-	ctx.ReportRangeWithSuggestions(charRange, rule.RuleMessage{
+	ctx.ReportRangeWithDeferredSuggestions(charRange, rule.RuleMessage{
 		Id:          "unescapedEntityAlts",
 		Description: "`" + e.char + "` can be escaped with " + strings.Join(altsQuoted, ", ") + ".",
-	}, suggestions...)
+	}, func() []rule.RuleSuggestion {
+		suggestions := make([]rule.RuleSuggestion, len(e.alternatives))
+		for i, alt := range e.alternatives {
+			suggestions[i] = rule.RuleSuggestion{
+				Message: rule.RuleMessage{
+					Id:          "replaceWithAlt",
+					Description: "Replace with `" + alt + "`.",
+				},
+				FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(charRange, alt)},
+			}
+		}
+		return suggestions
+	})
 }

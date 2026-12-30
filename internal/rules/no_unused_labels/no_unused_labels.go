@@ -119,17 +119,14 @@ var NoUnusedLabelsRule = rule.Rule{
 		reportUnused := func(node *ast.Node) {
 			ls := node.AsLabeledStatement()
 			msg := buildUnusedMessage(ls.Label.Text())
-			if isFixable(ctx, node) {
+			ctx.ReportNodeWithDeferredFixes(ls.Label, msg, func() []rule.RuleFix {
+				if !isFixable(ctx, node) {
+					return nil
+				}
 				start := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
 				end := scanner.SkipTrivia(ctx.SourceFile.Text(), ls.Statement.Pos())
-				ctx.ReportNodeWithFixes(
-					ls.Label,
-					msg,
-					rule.RuleFixRemoveRange(core.NewTextRange(start, end)),
-				)
-			} else {
-				ctx.ReportNode(ls.Label, msg)
-			}
+				return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(start, end))}
+			})
 		}
 
 		return rule.RuleListeners{

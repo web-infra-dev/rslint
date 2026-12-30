@@ -183,12 +183,13 @@ func handleLogicalAnd(
 		Id:          "noPotentialLeakedRender",
 		Description: noPotentialLeakedRenderMessage,
 	}
-	fix := buildFix(ctx, reportedNode, leftSide, bin.Right, fixStrategy)
-	if fix == nil {
-		ctx.ReportNode(reportedNode, msg)
-		return
-	}
-	ctx.ReportNodeWithFixes(reportedNode, msg, *fix)
+	ctx.ReportNodeWithDeferredFixes(reportedNode, msg, func() []rule.RuleFix {
+		fix := buildFix(ctx, reportedNode, leftSide, bin.Right, fixStrategy)
+		if fix == nil {
+			return nil
+		}
+		return []rule.RuleFix{*fix}
+	})
 }
 
 func handleConditional(
@@ -217,12 +218,13 @@ func handleConditional(
 		Id:          "noPotentialLeakedRender",
 		Description: noPotentialLeakedRenderMessage,
 	}
-	fix := buildFix(ctx, reportedNode, cond.Condition, cond.WhenTrue, fixStrategy)
-	if fix == nil {
-		ctx.ReportNode(reportedNode, msg)
-		return
-	}
-	ctx.ReportNodeWithFixes(reportedNode, msg, *fix)
+	ctx.ReportNodeWithDeferredFixes(reportedNode, msg, func() []rule.RuleFix {
+		fix := buildFix(ctx, reportedNode, cond.Condition, cond.WhenTrue, fixStrategy)
+		if fix == nil {
+			return nil
+		}
+		return []rule.RuleFix{*fix}
+	})
 }
 
 // isInvalidTernaryAlternate mirrors upstream's

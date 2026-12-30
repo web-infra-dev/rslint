@@ -114,11 +114,15 @@ var ForwardRefUsesRefRule = rule.Rule{
 				return
 			}
 			param := params[0]
-			ruleCtx.ReportNodeWithSuggestions(
+			ruleCtx.ReportNodeWithDeferredSuggestions(
 				node,
 				missingRefParameterMessage(),
-				addRefParameterSuggestion(ruleCtx, node, param),
-				removeForwardRefSuggestion(ruleCtx, call, node),
+				func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{
+						addRefParameterSuggestion(ruleCtx, node, param),
+						removeForwardRefSuggestion(ruleCtx, call, node),
+					}
+				},
 			)
 		}
 

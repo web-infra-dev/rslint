@@ -94,11 +94,13 @@ var RequireNumberToFixedDigitsArgumentRule = rule.Rule{
 				}
 
 				reportRange := core.NewTextRange(opening.Pos(), closing.End())
-				insertRange := core.NewTextRange(closing.Pos(), closing.Pos())
-				ruleCtx.ReportRangeWithFixes(
+				ruleCtx.ReportRangeWithDeferredFixes(
 					reportRange,
 					missingDigitsMessage,
-					rule.RuleFixReplaceRange(insertRange, "0"),
+					func() []rule.RuleFix {
+						insertRange := core.NewTextRange(closing.Pos(), closing.Pos())
+						return []rule.RuleFix{rule.RuleFixReplaceRange(insertRange, "0")}
+					},
 				)
 			},
 		}

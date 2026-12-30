@@ -45,8 +45,6 @@ func TestRuleContextReportWithoutReporterPanics(t *testing.T) {
 		report func(*RuleContext)
 	}{
 		{name: "range", report: func(ctx *RuleContext) { ctx.ReportRange(textRange, message) }},
-		{name: "range fixes", report: func(ctx *RuleContext) { ctx.ReportRangeWithFixes(textRange, message) }},
-		{name: "range suggestions", report: func(ctx *RuleContext) { ctx.ReportRangeWithSuggestions(textRange, message) }},
 		{name: "range deferred fixes", report: func(ctx *RuleContext) {
 			ctx.ReportRangeWithDeferredFixes(textRange, message, func() []RuleFix { return nil })
 		}},
@@ -62,8 +60,6 @@ func TestRuleContextReportWithoutReporterPanics(t *testing.T) {
 			)
 		}},
 		{name: "node", report: func(ctx *RuleContext) { ctx.ReportNode(nil, message) }},
-		{name: "node fixes", report: func(ctx *RuleContext) { ctx.ReportNodeWithFixes(nil, message) }},
-		{name: "node suggestions", report: func(ctx *RuleContext) { ctx.ReportNodeWithSuggestions(nil, message) }},
 		{name: "node deferred fixes", report: func(ctx *RuleContext) {
 			ctx.ReportNodeWithDeferredFixes(nil, message, func() []RuleFix { return nil })
 		}},
@@ -628,8 +624,6 @@ func TestRuleContextReportNodeValidation(t *testing.T) {
 		call func(ctx *RuleContext, node *ast.Node)
 	}{
 		{name: "ReportNode", call: func(ctx *RuleContext, n *ast.Node) { ctx.ReportNode(n, message) }},
-		{name: "ReportNodeWithFixes", call: func(ctx *RuleContext, n *ast.Node) { ctx.ReportNodeWithFixes(n, message) }},
-		{name: "ReportNodeWithSuggestions", call: func(ctx *RuleContext, n *ast.Node) { ctx.ReportNodeWithSuggestions(n, message) }},
 		{name: "ReportNodeWithDeferredFixes", call: func(ctx *RuleContext, n *ast.Node) {
 			ctx.ReportNodeWithDeferredFixes(n, message, func() []RuleFix {
 				builderCalls++
@@ -655,12 +649,6 @@ func TestRuleContextReportNodeValidation(t *testing.T) {
 					return nil
 				},
 			)
-		}},
-		{name: "ReportNodeWithFixesOrSuggestions(fix)", call: func(ctx *RuleContext, n *ast.Node) {
-			ReportNodeWithFixesOrSuggestions(*ctx, n, true, message, message)
-		}},
-		{name: "ReportNodeWithFixesOrSuggestions(suggestion)", call: func(ctx *RuleContext, n *ast.Node) {
-			ReportNodeWithFixesOrSuggestions(*ctx, n, false, message, message)
 		}},
 	}
 
@@ -1071,8 +1059,6 @@ func TestRuleContextReportRangeValidation(t *testing.T) {
 			call func(ctx *RuleContext, r core.TextRange)
 		}{
 			{name: "ReportRange", call: func(ctx *RuleContext, r core.TextRange) { ctx.ReportRange(r, message) }},
-			{name: "ReportRangeWithFixes", call: func(ctx *RuleContext, r core.TextRange) { ctx.ReportRangeWithFixes(r, message) }},
-			{name: "ReportRangeWithSuggestions", call: func(ctx *RuleContext, r core.TextRange) { ctx.ReportRangeWithSuggestions(r, message) }},
 			{name: "ReportRangeWithDeferredFixes", call: func(ctx *RuleContext, r core.TextRange) {
 				ctx.ReportRangeWithDeferredFixes(r, message, func() []RuleFix {
 					builderCalls++

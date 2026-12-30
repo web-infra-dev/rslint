@@ -161,14 +161,17 @@ var PreferTodoRule = rule.Rule{
 				}
 
 				if len(args) >= 2 && isEmptyFunction(args[1]) {
-					newText := buildTodoCallReplacementTitleOnly(ruleCtx, callExpr, jestFnCall, title)
-					callRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, node)
-					ruleCtx.ReportNodeWithFixes(node, buildEmptyTestErrorMessage(), rule.RuleFixReplaceRange(callRange, newText))
-
+					ruleCtx.ReportNodeWithDeferredFixes(node, buildEmptyTestErrorMessage(), func() []rule.RuleFix {
+						newText := buildTodoCallReplacementTitleOnly(ruleCtx, callExpr, jestFnCall, title)
+						callRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, node)
+						return []rule.RuleFix{rule.RuleFixReplaceRange(callRange, newText)}
+					})
 				} else if len(args) == 1 {
-					newText := buildTodoCallReplacementUnimplemented(ruleCtx, callExpr, jestFnCall)
-					callRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, node)
-					ruleCtx.ReportNodeWithFixes(node, buildUnimplementedTestErrorMessage(), rule.RuleFixReplaceRange(callRange, newText))
+					ruleCtx.ReportNodeWithDeferredFixes(node, buildUnimplementedTestErrorMessage(), func() []rule.RuleFix {
+						newText := buildTodoCallReplacementUnimplemented(ruleCtx, callExpr, jestFnCall)
+						callRange := rslintUtils.TrimNodeTextRange(ruleCtx.SourceFile, node)
+						return []rule.RuleFix{rule.RuleFixReplaceRange(callRange, newText)}
+					})
 				}
 			},
 		}

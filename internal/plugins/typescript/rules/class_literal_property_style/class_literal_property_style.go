@@ -446,17 +446,6 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				// Report with suggestion to convert to readonly field
-				// For the fix text, we need to get the actual text of the name and value
-				nameNode := getter.Name()
-				nameText := formatMemberNameText(ruleCtx.SourceFile, nameNode)
-				valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, returnStmt.Expression)
-
-				var fixText string
-				fixText += printNodeModifiers(node, "readonly")
-				fixText += nameText
-				fixText += fmt.Sprintf(" = %s;", valueText)
-
 				// Report on the property name (node.key in TypeScript-ESLint)
 				// For computed properties, report on the inner expression rather than the bracket
 				reportNode := getter.Name()
@@ -466,13 +455,19 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						reportNode = computed.Expression
 					}
 				}
-				ruleCtx.ReportNodeWithSuggestions(reportNode, buildPreferFieldStyleMessage(),
-					rule.RuleSuggestion{
-						Message: buildPreferFieldStyleSuggestionMessage(),
-						FixesArr: []rule.RuleFix{
-							rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
+				ruleCtx.ReportNodeWithDeferredSuggestions(reportNode, buildPreferFieldStyleMessage(), func() []rule.RuleSuggestion {
+					nameText := formatMemberNameText(ruleCtx.SourceFile, getter.Name())
+					valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, returnStmt.Expression)
+					fixText := printNodeModifiers(node, "readonly") + nameText + fmt.Sprintf(" = %s;", valueText)
+					return []rule.RuleSuggestion{
+						{
+							Message: buildPreferFieldStyleSuggestionMessage(),
+							FixesArr: []rule.RuleFix{
+								rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
+							},
 						},
-					})
+					}
+				})
 			}
 		}
 
@@ -504,17 +499,6 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						continue
 					}
 
-					// Report with suggestion to convert to getter
-					// Get the name and value text for the fix
-					nameNode := property.Name()
-					nameText := formatMemberNameText(ruleCtx.SourceFile, nameNode)
-					valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, property.Initializer)
-
-					var fixText string
-					fixText += printNodeModifiers(node, "get")
-					fixText += nameText
-					fixText += fmt.Sprintf("() { return %s; }", valueText)
-
 					// For computed property names, report on the inner expression rather than the bracket
 					// For regular property names, report on the property name
 					reportNode := property.Name()
@@ -525,13 +509,19 @@ var ClassLiteralPropertyStyleRule = rule.CreateRule(rule.Rule{
 						}
 					}
 
-					ruleCtx.ReportNodeWithSuggestions(reportNode, buildPreferGetterStyleMessage(),
-						rule.RuleSuggestion{
-							Message: buildPreferGetterStyleSuggestionMessage(),
-							FixesArr: []rule.RuleFix{
-								rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
+					ruleCtx.ReportNodeWithDeferredSuggestions(reportNode, buildPreferGetterStyleMessage(), func() []rule.RuleSuggestion {
+						nameText := formatMemberNameText(ruleCtx.SourceFile, property.Name())
+						valueText := utils.TrimmedNodeText(ruleCtx.SourceFile, property.Initializer)
+						fixText := printNodeModifiers(node, "get") + nameText + fmt.Sprintf("() { return %s; }", valueText)
+						return []rule.RuleSuggestion{
+							{
+								Message: buildPreferGetterStyleSuggestionMessage(),
+								FixesArr: []rule.RuleFix{
+									rule.RuleFixReplace(ruleCtx.SourceFile, node, fixText),
+								},
 							},
-						})
+						}
+					})
 				}
 			}
 

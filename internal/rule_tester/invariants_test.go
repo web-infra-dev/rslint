@@ -537,8 +537,9 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 					ast.KindStringLiteral: func(node *ast.Node) {
 						// Split inside the 4-byte emoji literal.
 						pos := node.Pos() + 2
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleFixReplaceRange(core.NewTextRange(pos, pos+1), "x"))
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleFix {
+							return []rule.RuleFix{rule.RuleFixReplaceRange(core.NewTextRange(pos, pos+1), "x")}
+						})
 					},
 				}
 			},
@@ -554,9 +555,12 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 				return rule.RuleListeners{
 					ast.KindIdentifier: func(node *ast.Node) {
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleFixReplaceRange(core.NewTextRange(6, 9), "x"),
-							rule.RuleFixReplaceRange(core.NewTextRange(8, 10), "y"))
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleFix {
+							return []rule.RuleFix{
+								rule.RuleFixReplaceRange(core.NewTextRange(6, 9), "x"),
+								rule.RuleFixReplaceRange(core.NewTextRange(8, 10), "y"),
+							}
+						})
 					},
 				}
 			},
@@ -572,8 +576,9 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 				return rule.RuleListeners{
 					ast.KindIdentifier: func(node *ast.Node) {
-						ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleFixReplace(ctx.SourceFile, node, "const = ="))
+						ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleFix {
+							return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "const = =")}
+						})
 					},
 				}
 			},
@@ -593,11 +598,14 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 						if node.Text() != "foo" {
 							return
 						}
-						ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleSuggestion{
-								Message:  rule.RuleMessage{Id: "badSuggest", Description: "inject TS syntax into JS"},
-								FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "foo: number")},
-							})
+						ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleSuggestion {
+							return []rule.RuleSuggestion{
+								{
+									Message:  rule.RuleMessage{Id: "badSuggest", Description: "inject TS syntax into JS"},
+									FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "foo: number")},
+								},
+							}
+						})
 					},
 				}
 			},
@@ -736,10 +744,13 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 				return rule.RuleListeners{
 					ast.KindIdentifier: func(node *ast.Node) {
-						ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleSuggestion{
-								Message: rule.RuleMessage{Id: "empty", Description: "does nothing"},
-							})
+						ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleSuggestion {
+							return []rule.RuleSuggestion{
+								{
+									Message: rule.RuleMessage{Id: "empty", Description: "does nothing"},
+								},
+							}
+						})
 					},
 				}
 			},
@@ -761,11 +772,14 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 			Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 				return rule.RuleListeners{
 					ast.KindParameter: func(node *ast.Node) {
-						ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"},
-							rule.RuleSuggestion{
-								Message:  rule.RuleMessage{Id: "addDec", Description: "add parameter decorator"},
-								FixesArr: []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, node, "@dec ")},
-							})
+						ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Id: "bad", Description: "bad"}, func() []rule.RuleSuggestion {
+							return []rule.RuleSuggestion{
+								{
+									Message:  rule.RuleMessage{Id: "addDec", Description: "add parameter decorator"},
+									FixesArr: []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, node, "@dec ")},
+								},
+							}
+						})
 					},
 				}
 			},
@@ -791,14 +805,18 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 					ast.KindIdentifier: func(node *ast.Node) {
 						switch node.Text() {
 						case "foo":
-							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "bad1", Description: "rename foo"},
-								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+							ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "bad1", Description: "rename foo"}, func() []rule.RuleFix {
+								return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "bar")}
+							})
 						case "bar":
-							ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{Id: "bad2", Description: "corrupt bar"},
-								rule.RuleSuggestion{
-									Message:  rule.RuleMessage{Id: "badPass2", Description: "delete bar identifier"},
-									FixesArr: []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, node)},
-								})
+							ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Id: "bad2", Description: "corrupt bar"}, func() []rule.RuleSuggestion {
+								return []rule.RuleSuggestion{
+									{
+										Message:  rule.RuleMessage{Id: "badPass2", Description: "delete bar identifier"},
+										FixesArr: []rule.RuleFix{rule.RuleFixRemove(ctx.SourceFile, node)},
+									},
+								}
+							})
 						}
 					},
 				}
@@ -818,8 +836,9 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 					ast.KindIdentifier: func(node *ast.Node) {
 						switch node.Text() {
 						case "foo":
-							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"},
-								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+							ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"}, func() []rule.RuleFix {
+								return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "bar")}
+							})
 						case "bar":
 							if !ctx.WantsEdits() {
 								return
@@ -844,8 +863,9 @@ func TestRunRuleTesterInvariantSubprocess(t *testing.T) {
 					ast.KindIdentifier: func(node *ast.Node) {
 						switch node.Text() {
 						case "foo":
-							ctx.ReportNodeWithFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"},
-								rule.RuleFixReplace(ctx.SourceFile, node, "bar"))
+							ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "step1", Description: "rename foo"}, func() []rule.RuleFix {
+								return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, node, "bar")}
+							})
 						case "bar":
 							ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{Id: "step2", Description: "rename bar"}, func() []rule.RuleFix {
 								if calls.Add(1)%2 == 1 {

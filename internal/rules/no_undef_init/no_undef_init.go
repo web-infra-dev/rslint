@@ -72,34 +72,34 @@ var NoUndefInitRule = rule.Rule{
 					return
 				}
 
-				// Compute fix range: remove " = undefined" while preserving type annotations
-				// and the definite assignment token (!).
-				// NOTE: Unlike ESLint, which removes from name-end to declarator-end
-				// (losing type annotations in TS), we start the removal from the end of the
-				// last node before the initializer to preserve TypeScript syntax.
-				// VariableDeclaration children in order: Name, ExclamationToken?, Type?, Initializer
-				var fixStart int
-				if varDecl.Type != nil {
-					fixStart = varDecl.Type.End()
-				} else if varDecl.ExclamationToken != nil {
-					fixStart = varDecl.ExclamationToken.End()
-				} else {
-					fixStart = nameNode.End()
-				}
-				nodeEnd := node.End()
+				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					// Compute fix range: remove " = undefined" while preserving type annotations
+					// and the definite assignment token (!).
+					// NOTE: Unlike ESLint, which removes from name-end to declarator-end
+					// (losing type annotations in TS), we start the removal from the end of the
+					// last node before the initializer to preserve TypeScript syntax.
+					// VariableDeclaration children in order: Name, ExclamationToken?, Type?, Initializer
+					var fixStart int
+					if varDecl.Type != nil {
+						fixStart = varDecl.Type.End()
+					} else if varDecl.ExclamationToken != nil {
+						fixStart = varDecl.ExclamationToken.End()
+					} else {
+						fixStart = nameNode.End()
+					}
+					nodeEnd := node.End()
 
-				// No autofix if comments exist in the removal range.
-				// Safe to use string matching since the span only contains
-				// whitespace, `=`, `undefined`, and potential comments — no string literals.
-				between := ctx.SourceFile.Text()[fixStart:nodeEnd]
-				if strings.Contains(between, "/*") || strings.Contains(between, "//") {
-					ctx.ReportNode(node, msg)
-					return
-				}
+					// No autofix if comments exist in the removal range.
+					// Safe to use string matching since the span only contains
+					// whitespace, `=`, `undefined`, and potential comments — no string literals.
+					between := ctx.SourceFile.Text()[fixStart:nodeEnd]
+					if strings.Contains(between, "/*") || strings.Contains(between, "//") {
+						return nil
+					}
 
-				// Autofix: remove " = undefined"
-				fix := rule.RuleFixRemoveRange(core.NewTextRange(fixStart, nodeEnd))
-				ctx.ReportNodeWithFixes(node, msg, fix)
+					// Autofix: remove " = undefined"
+					return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(fixStart, nodeEnd))}
+				})
 			},
 		}
 	},

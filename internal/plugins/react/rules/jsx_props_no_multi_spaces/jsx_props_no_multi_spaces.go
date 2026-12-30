@@ -131,12 +131,16 @@ func checkGap(ctx rule.RuleContext, text string, lineStarts []core.TextPos, prev
 		// Same line (both prev end and curr end on same line) - check for multiple spaces
 		between := text[prevEnd:currStart]
 		if between != " " {
-			ctx.ReportNodeWithFixes(reportNode, rule.RuleMessage{
+			ctx.ReportNodeWithDeferredFixes(reportNode, rule.RuleMessage{
 				Id:          "onlyOneSpace",
 				Description: fmt.Sprintf("Expected only one space between \"%s\" and \"%s\"", prevName, currName),
-			}, rule.RuleFix{
-				Text:  " ",
-				Range: core.NewTextRange(prevEnd, currStart),
+			}, func() []rule.RuleFix {
+				return []rule.RuleFix{
+					{
+						Text:  " ",
+						Range: core.NewTextRange(prevEnd, currStart),
+					},
+				}
 			})
 		}
 	} else {

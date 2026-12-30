@@ -97,7 +97,9 @@ var JsxTagSpacingRule = rule.Rule{
 			return false
 		}
 		report := func(id string, loc, edit core.TextRange, text string) {
-			ruleCtx.ReportRangeWithFixes(loc, rule.RuleMessage{Id: id, Description: messages[id]}, rule.RuleFix{Range: edit, Text: text})
+			ruleCtx.ReportRangeWithDeferredFixes(loc, rule.RuleMessage{Id: id, Description: messages[id]}, func() []rule.RuleFix {
+				return []rule.RuleFix{{Range: edit, Text: text}}
+			})
 		}
 		insert := func(pos int) core.TextRange { return core.NewTextRange(pos, pos) }
 		checkSlash := func(left, right core.TextRange, prefix string) {

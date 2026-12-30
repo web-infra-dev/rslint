@@ -438,7 +438,9 @@ func TestAutofixRejectsProviderThatIgnoresMemorySnapshot(t *testing.T) {
 		Name: "native/fix",
 		Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 			textRange := core.NewTextRange(0, 1)
-			ruleCtx.ReportRangeWithFixes(textRange, rule.RuleMessage{Description: "fix"}, rule.RuleFix{Range: textRange, Text: "b"})
+			ruleCtx.ReportRangeWithDeferredFixes(textRange, rule.RuleMessage{Description: "fix"}, func() []rule.RuleFix {
+				return []rule.RuleFix{{Range: textRange, Text: "b"}}
+			})
 			return nil
 		},
 	}}, nil)
@@ -488,7 +490,9 @@ func TestAutofixProviderReusesRuleBufferAfterRelease(t *testing.T) {
 				old := rule.CachedByOptions(ctx, options, func() string { return options[0].(string) })
 				if ctx.SourceFile.Text() == old {
 					r := core.NewTextRange(0, len(old))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rewrite", Description: "rewrite"}, rule.RuleFix{Range: r, Text: next})
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "rewrite", Description: "rewrite"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: next}}
+					})
 				}
 				return nil
 			},
@@ -594,9 +598,8 @@ func TestAutofixDirtyConeSkipsUntouchedProgramsAndPureSyntaxFiles(t *testing.T) 
 				keyword := rule.CachedByOptions(ctx, options, func() string { return options[0].(string) })
 				if idx := strings.Index(text, keyword+" "); idx >= 0 {
 					r := core.NewTextRange(idx, idx+len(keyword))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
-						Range: r,
-						Text:  "const",
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: "const"}}
 					})
 				}
 				return nil
@@ -782,9 +785,8 @@ func TestAutofixReevaluatesUntouchedImporterInTypedProgram(t *testing.T) {
 				text := ctx.SourceFile.Text()
 				if strings.Contains(text, "string | number") {
 					r := core.NewTextRange(0, len(text))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "narrow", Description: "narrow"}, rule.RuleFix{
-						Range: r,
-						Text:  "export const exportedValue = 42;\n",
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "narrow", Description: "narrow"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: "export const exportedValue = 42;\n"}}
 					})
 				}
 				return nil
@@ -937,9 +939,8 @@ func testAutofixImporter(t *testing.T, separate bool) {
 				text := ctx.SourceFile.Text()
 				if idx := strings.Index(text, "legacyName"); idx >= 0 {
 					r := core.NewTextRange(idx, idx+len("legacyName"))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rename", Description: "rename"}, rule.RuleFix{
-						Range: r,
-						Text:  "modernName",
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "rename", Description: "rename"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: "modernName"}}
 					})
 				}
 				return nil
@@ -1047,7 +1048,9 @@ func TestAutofixCrossFileMetadataChangesWithStableASTs(t *testing.T) {
 			case manifest:
 				if i := strings.Index(ctx.SourceFile.Text(), "commonjs"); i >= 0 {
 					r := core.NewTextRange(i, i+len("commonjs"))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "change", Description: "use module"}, rule.RuleFix{Range: r, Text: "module"})
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "change", Description: "use module"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: "module"}}
+					})
 				}
 			case app:
 				p := program.FromContext(&ctx)
@@ -1146,9 +1149,8 @@ func testAutofixBOM(t *testing.T, throughAlias bool) {
 				}
 				if ctx.HasBOM() {
 					r := core.NewTextRange(-1, 0)
-					ctx.ReportRangeWithFixes(core.NewTextRange(0, 0), rule.RuleMessage{Id: "unexpected", Description: "Unexpected Unicode BOM"}, rule.RuleFix{
-						Range: r,
-						Text:  "",
+					ctx.ReportRangeWithDeferredFixes(core.NewTextRange(0, 0), rule.RuleMessage{Id: "unexpected", Description: "Unexpected Unicode BOM"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: ""}}
 					})
 				}
 				return nil
@@ -1164,9 +1166,8 @@ func testAutofixBOM(t *testing.T, throughAlias bool) {
 				next := map[string]string{"step0": "step1", "step1": "export const done = 1;\n"}
 				if repl, ok := next[ctx.SourceFile.Text()]; ok {
 					r := core.NewTextRange(0, len(ctx.SourceFile.Text()))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "step", Description: "step"}, rule.RuleFix{
-						Range: r,
-						Text:  repl,
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "step", Description: "step"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: repl}}
 					})
 				}
 				return nil
@@ -1369,9 +1370,8 @@ func TestAutofixCacheMatchesEquivalentCompilerOptionsWithDistinctEmptyPaths(t *t
 			text := ctx.SourceFile.Text()
 			if idx := strings.Index(text, "let "); idx >= 0 {
 				r := core.NewTextRange(idx, idx+3)
-				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
-					Range: r,
-					Text:  "const",
+				ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, func() []rule.RuleFix {
+					return []rule.RuleFix{{Range: r, Text: "const"}}
 				})
 			}
 			return nil
@@ -1494,9 +1494,8 @@ func testAutofixSubpath(t *testing.T, remap bool) {
 			text := ctx.SourceFile.Text()
 			if idx := strings.Index(text, from); idx >= 0 {
 				r := core.NewTextRange(idx, idx+len(from))
-				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "remap", Description: "edit package imports"}, rule.RuleFix{
-					Range: r,
-					Text:  to,
+				ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "remap", Description: "edit package imports"}, func() []rule.RuleFix {
+					return []rule.RuleFix{{Range: r, Text: to}}
 				})
 			}
 			return nil
@@ -1634,9 +1633,8 @@ func TestAutofixSourceFilesEnumerationPreservesUntouchedProjectReuseAndRerunsTou
 				text := ctx.SourceFile.Text()
 				if idx := strings.Index(text, "let "); idx >= 0 {
 					r := core.NewTextRange(idx, idx+3)
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, rule.RuleFix{
-						Range: r,
-						Text:  "const",
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "let", Description: "use const"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: "const"}}
 					})
 				}
 				return nil
@@ -1766,9 +1764,8 @@ func testAutofixConfigDiagnostic(t *testing.T, from, to, want string) {
 				text := ctx.SourceFile.Text()
 				if idx := strings.Index(text, from); idx >= 0 {
 					r := core.NewTextRange(idx, idx+len(from))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "rename", Description: "rename option"}, rule.RuleFix{
-						Range: r,
-						Text:  to,
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "rename", Description: "rename option"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: to}}
 					})
 				}
 				return nil
@@ -1979,9 +1976,8 @@ func TestAutofixDirectCompilerProgramDetectsCompositeRootListChangeTS6307(t *tes
 				text := ctx.SourceFile.Text()
 				if text == initialTSConfig {
 					r := core.NewTextRange(0, len(text))
-					ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "drop", Description: "remove one.ts from files"}, rule.RuleFix{
-						Range: r,
-						Text:  updatedTSConfig,
+					ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "drop", Description: "remove one.ts from files"}, func() []rule.RuleFix {
+						return []rule.RuleFix{{Range: r, Text: updatedTSConfig}}
 					})
 				}
 				return nil
@@ -2089,9 +2085,8 @@ func runTwoRoundExternalFSRead1000SourceScenario(
 			text := ctx.SourceFile.Text()
 			if idx := strings.Index(text, "let fixed = 1"); idx >= 0 {
 				r := core.NewTextRange(idx, idx+len("let fixed = 1"))
-				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, rule.RuleFix{
-					Range: r,
-					Text:  "const fixed = 1",
+				ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, func() []rule.RuleFix {
+					return []rule.RuleFix{{Range: r, Text: "const fixed = 1"}}
 				})
 			}
 			return nil
@@ -2372,9 +2367,8 @@ func TestAutofixTwoRoundExternalFSReadSkipsWholeProjectSnapshot(t *testing.T) {
 			text := ctx.SourceFile.Text()
 			if idx := strings.Index(text, "let fixed = 1"); idx >= 0 {
 				r := core.NewTextRange(idx, idx+len("let fixed = 1"))
-				ctx.ReportRangeWithFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, rule.RuleFix{
-					Range: r,
-					Text:  "const fixed = 1",
+				ctx.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "fix", Description: "use const"}, func() []rule.RuleFix {
+					return []rule.RuleFix{{Range: r, Text: "const fixed = 1"}}
 				})
 			}
 			return nil

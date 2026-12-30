@@ -791,10 +791,12 @@ func TestPipelineFreezesCompletePluginInputAfterMemoryChanges(t *testing.T) {
 							Name: "native/fix",
 							Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 								textRange := core.NewTextRange(0, 1)
-								ruleCtx.ReportRangeWithFixes(
+								ruleCtx.ReportRangeWithDeferredFixes(
 									textRange,
 									rule.RuleMessage{Description: "fix"},
-									rule.RuleFix{Range: textRange, Text: "b"},
+									func() []rule.RuleFix {
+										return []rule.RuleFix{{Range: textRange, Text: "b"}}
+									},
 								)
 								return nil
 							},
@@ -904,10 +906,12 @@ func TestPipelineRejectsDuplicateProjectedTargetBeforeExecution(t *testing.T) {
 					Run: func(ruleCtx rule.RuleContext) rule.RuleListeners {
 						ruleRan = true
 						textRange := core.NewTextRange(0, len(source.Text()))
-						ruleCtx.ReportRangeWithFixes(
+						ruleCtx.ReportRangeWithDeferredFixes(
 							textRange,
 							rule.RuleMessage{Description: "fix"},
-							rule.RuleFix{Range: textRange, Text: "fixed"},
+							func() []rule.RuleFix {
+								return []rule.RuleFix{{Range: textRange, Text: "fixed"}}
+							},
 						)
 						return nil
 					},

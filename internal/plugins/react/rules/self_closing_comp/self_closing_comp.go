@@ -62,24 +62,25 @@ var SelfClosingCompRule = rule.Rule{
 					return
 				}
 
-				// Build the fix: replace from the end of opening tag's `>` to end of closing tag `</tag>` with ` />`
-				// The opening element ends at its `>`. We need to find the `>` position.
-				// The opening element node ends at the `>` character (inclusive of it).
-				// The closing element ends at `>` of `</tag>`.
-				openEnd := node.End()    // position after the `>` of opening element
-				closeEnd := parent.End() // position after the `>` of closing element
-
-				// Replace from position of `>` (openEnd - 1) to closeEnd with ` />`
-				fixRange := core.NewTextRange(openEnd-1, closeEnd)
-				fix := rule.RuleFix{
-					Text:  " />",
-					Range: fixRange,
-				}
-
-				ruleCtx.ReportNodeWithFixes(parent, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(parent, rule.RuleMessage{
 					Id:          "notSelfClosing",
 					Description: "Empty components are self-closing",
-				}, fix)
+				}, func() []rule.RuleFix {
+					// Build the fix: replace from the end of opening tag's `>` to end of closing tag `</tag>` with ` />`
+					// The opening element ends at its `>`. We need to find the `>` position.
+					// The opening element node ends at the `>` character (inclusive of it).
+					// The closing element ends at `>` of `</tag>`.
+					openEnd := node.End()    // position after the `>` of opening element
+					closeEnd := parent.End() // position after the `>` of closing element
+
+					// Replace from position of `>` (openEnd - 1) to closeEnd with ` />`
+					return []rule.RuleFix{
+						{
+							Text:  " />",
+							Range: core.NewTextRange(openEnd-1, closeEnd),
+						},
+					}
+				})
 			},
 		}
 	},

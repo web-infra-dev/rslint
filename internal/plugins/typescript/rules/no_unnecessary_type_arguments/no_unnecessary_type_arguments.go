@@ -188,13 +188,15 @@ func buildListeners(ctx rule.RuleContext) rule.RuleListeners {
 			}
 		}
 
-		var removeRange core.TextRange
-		if i == 0 {
-			removeRange = scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, arguments.End()).WithPos(arguments.Pos() - 1)
-		} else {
-			removeRange = arg.Loc.WithPos(arguments.Nodes[i-1].End())
-		}
-		ctx.ReportNodeWithFixes(arg, buildUnnecessaryTypeParameterMessage(), rule.RuleFixRemoveRange(removeRange))
+		ctx.ReportNodeWithDeferredFixes(arg, buildUnnecessaryTypeParameterMessage(), func() []rule.RuleFix {
+			var removeRange core.TextRange
+			if i == 0 {
+				removeRange = scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, arguments.End()).WithPos(arguments.Pos() - 1)
+			} else {
+				removeRange = arg.Loc.WithPos(arguments.Nodes[i-1].End())
+			}
+			return []rule.RuleFix{rule.RuleFixRemoveRange(removeRange)}
+		})
 
 	}
 

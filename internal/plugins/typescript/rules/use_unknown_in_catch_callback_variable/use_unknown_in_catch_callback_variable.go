@@ -155,51 +155,59 @@ func reportFlaggedHandler(ctx rule.RuleContext, flagged *ast.Node, method string
 	catchTypeAnnotation := catchParam.Type
 
 	if catchParam.DotDotDotToken != nil {
-		if catchTypeAnnotation == nil {
-			ctx.ReportNodeWithSuggestions(catchParamNode, buildUseUnknownMessage(method), rule.RuleSuggestion{
-				Message:  buildAddUnknownRestTypeAnnotationSuggestionMessage(),
-				FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(catchVariable, ": [unknown]")},
-			})
-			return
-		}
-
-		ctx.ReportNodeWithSuggestions(catchParamNode, buildUseUnknownMessage(method), rule.RuleSuggestion{
-			Message: buildWrongRestTypeAnnotationSuggestionMessage(),
-			FixesArr: []rule.RuleFix{
-				rule.RuleFixReplace(ctx.SourceFile, catchTypeAnnotation, "[unknown]"),
-			},
+		ctx.ReportNodeWithDeferredSuggestions(catchParamNode, buildUseUnknownMessage(method), func() []rule.RuleSuggestion {
+			if catchTypeAnnotation == nil {
+				return []rule.RuleSuggestion{
+					{
+						Message:  buildAddUnknownRestTypeAnnotationSuggestionMessage(),
+						FixesArr: []rule.RuleFix{rule.RuleFixInsertAfter(catchVariable, ": [unknown]")},
+					},
+				}
+			}
+			return []rule.RuleSuggestion{
+				{
+					Message: buildWrongRestTypeAnnotationSuggestionMessage(),
+					FixesArr: []rule.RuleFix{
+						rule.RuleFixReplace(ctx.SourceFile, catchTypeAnnotation, "[unknown]"),
+					},
+				},
+			}
 		})
 		return
 	}
 
 	switch catchVariable.Kind {
 	case ast.KindIdentifier:
-		if catchTypeAnnotation == nil {
-			var fixes []rule.RuleFix
-			if utils.IsParenlessArrowFunction(flagged) {
-				fixes = []rule.RuleFix{
-					rule.RuleFixInsertBefore(ctx.SourceFile, catchVariable, "("),
-					rule.RuleFixInsertAfter(catchVariable, ": unknown)"),
+		ctx.ReportNodeWithDeferredSuggestions(catchParamNode, buildUseUnknownMessage(method), func() []rule.RuleSuggestion {
+			if catchTypeAnnotation == nil {
+				var fixes []rule.RuleFix
+				if utils.IsParenlessArrowFunction(flagged) {
+					fixes = []rule.RuleFix{
+						rule.RuleFixInsertBefore(ctx.SourceFile, catchVariable, "("),
+						rule.RuleFixInsertAfter(catchVariable, ": unknown)"),
+					}
+				} else {
+					insertAfter := catchVariable
+					if catchParam.QuestionToken != nil {
+						insertAfter = catchParam.QuestionToken
+					}
+					fixes = []rule.RuleFix{
+						rule.RuleFixInsertAfter(insertAfter, ": unknown"),
+					}
 				}
-			} else {
-				insertAfter := catchVariable
-				if catchParam.QuestionToken != nil {
-					insertAfter = catchParam.QuestionToken
-				}
-				fixes = []rule.RuleFix{
-					rule.RuleFixInsertAfter(insertAfter, ": unknown"),
+				return []rule.RuleSuggestion{
+					{
+						Message:  buildAddUnknownTypeAnnotationSuggestionMessage(),
+						FixesArr: fixes,
+					},
 				}
 			}
-
-			ctx.ReportNodeWithSuggestions(catchParamNode, buildUseUnknownMessage(method), rule.RuleSuggestion{
-				Message:  buildAddUnknownTypeAnnotationSuggestionMessage(),
-				FixesArr: fixes,
-			})
-			return
-		}
-		ctx.ReportNodeWithSuggestions(catchParamNode, buildUseUnknownMessage(method), rule.RuleSuggestion{
-			Message:  buildWrongTypeAnnotationSuggestionMessage(),
-			FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, catchTypeAnnotation, "unknown")},
+			return []rule.RuleSuggestion{
+				{
+					Message:  buildWrongTypeAnnotationSuggestionMessage(),
+					FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, catchTypeAnnotation, "unknown")},
+				},
+			}
 		})
 	case ast.KindArrayBindingPattern:
 		ctx.ReportNode(catchParamNode, buildUseUnknownArrayDestructuringPatternMessage(method))

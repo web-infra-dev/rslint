@@ -67,7 +67,9 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 			preferred := ecmascript.StringToLowerCase(typeName)
 			msg := buildBannedClassTypeMessage(typeName, preferred)
 			if includeFix {
-				ruleCtx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ruleCtx.SourceFile, node, preferred))
+				ruleCtx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					return []rule.RuleFix{rule.RuleFixReplace(ruleCtx.SourceFile, node, preferred)}
+				})
 				return
 			}
 			ruleCtx.ReportNode(node, msg)

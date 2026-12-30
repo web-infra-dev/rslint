@@ -228,12 +228,14 @@ var PreferFindRule = rule.CreateRule(rule.Rule{
 		}
 
 		report := func(flagged *ast.Node, object *ast.Node, filters []filterExpressionData) {
-			fixes := buildSuggestion(object, flagged, filters)
-			suggestion := rule.RuleSuggestion{
-				Message:  buildPreferFindSuggestionMessage(),
-				FixesArr: fixes,
-			}
-			ctx.ReportNodeWithSuggestions(flagged, buildPreferFindMessage(), suggestion)
+			ctx.ReportNodeWithDeferredSuggestions(flagged, buildPreferFindMessage(), func() []rule.RuleSuggestion {
+				return []rule.RuleSuggestion{
+					{
+						Message:  buildPreferFindSuggestionMessage(),
+						FixesArr: buildSuggestion(object, flagged, filters),
+					},
+				}
+			})
 		}
 
 		return rule.RuleListeners{

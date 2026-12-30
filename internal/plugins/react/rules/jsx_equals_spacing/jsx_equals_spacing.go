@@ -189,40 +189,56 @@ func BuildRule(name string) rule.Rule {
 
 					if config == "never" {
 						if info.spacedBefore {
-							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceBefore",
 								Description: messages["noSpaceBefore"],
-							}, rule.RuleFix{
-								Text:  "",
-								Range: core.NewTextRange(nameEnd, info.eqPos),
+							}, func() []rule.RuleFix {
+								return []rule.RuleFix{
+									{
+										Text:  "",
+										Range: core.NewTextRange(nameEnd, info.eqPos),
+									},
+								}
 							})
 						}
 						if info.spacedAfter {
-							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceAfter",
 								Description: messages["noSpaceAfter"],
-							}, rule.RuleFix{
-								Text:  "",
-								Range: core.NewTextRange(info.eqEnd, info.valueStart),
+							}, func() []rule.RuleFix {
+								return []rule.RuleFix{
+									{
+										Text:  "",
+										Range: core.NewTextRange(info.eqEnd, info.valueStart),
+									},
+								}
 							})
 						}
 					} else { // "always"
 						if !info.spacedBefore {
-							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceBefore",
 								Description: messages["needSpaceBefore"],
-							}, rule.RuleFix{
-								Text:  " ",
-								Range: core.NewTextRange(info.eqPos, info.eqPos),
+							}, func() []rule.RuleFix {
+								return []rule.RuleFix{
+									{
+										Text:  " ",
+										Range: core.NewTextRange(info.eqPos, info.eqPos),
+									},
+								}
 							})
 						}
 						if !info.spacedAfter {
-							ruleCtx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
+							ruleCtx.ReportRangeWithDeferredFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceAfter",
 								Description: messages["needSpaceAfter"],
-							}, rule.RuleFix{
-								Text:  " ",
-								Range: core.NewTextRange(info.eqEnd, info.eqEnd),
+							}, func() []rule.RuleFix {
+								return []rule.RuleFix{
+									{
+										Text:  " ",
+										Range: core.NewTextRange(info.eqEnd, info.eqEnd),
+									},
+								}
 							})
 						}
 					}

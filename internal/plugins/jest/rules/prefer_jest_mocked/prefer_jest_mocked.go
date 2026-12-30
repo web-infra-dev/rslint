@@ -45,13 +45,16 @@ func isJestMockType(typeNode *ast.Node) bool {
 }
 
 func reportJestMockedAssertion(ctx rule.RuleContext, assertionNode *ast.Node, expression *ast.Node) {
-	innerExpression := ast.SkipOuterExpressions(expression, ast.OEKParentheses|ast.OEKTypeAssertions)
-	fnName := utils.TrimmedNodeText(ctx.SourceFile, innerExpression)
-
-	ctx.ReportNodeWithFixes(
+	ctx.ReportNodeWithDeferredFixes(
 		assertionNode,
 		buildUseJestMockedMessage(),
-		rule.RuleFixReplace(ctx.SourceFile, assertionNode, "jest.mocked("+fnName+")"),
+		func() []rule.RuleFix {
+			innerExpression := ast.SkipOuterExpressions(expression, ast.OEKParentheses|ast.OEKTypeAssertions)
+			fnName := utils.TrimmedNodeText(ctx.SourceFile, innerExpression)
+			return []rule.RuleFix{
+				rule.RuleFixReplace(ctx.SourceFile, assertionNode, "jest.mocked("+fnName+")"),
+			}
+		},
 	)
 }
 

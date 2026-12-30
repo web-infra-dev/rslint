@@ -418,8 +418,8 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			insertVoidFix := func() rule.RuleFix {
-				return rule.RuleFixInsertBefore(ctx.SourceFile, node, "void ")
+			insertVoidFixes := func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixInsertBefore(ctx.SourceFile, node, "void ")}
 			}
 
 			if ast.IsArrowFunction(invalidAncestor) {
@@ -428,19 +428,18 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 				}
 
 				if opts.IgnoreVoidOperator {
-					ctx.ReportNodeWithFixes(node, buildInvalidVoidExprArrowWrapVoidMessage(), insertVoidFix())
+					ctx.ReportNodeWithDeferredFixes(node, buildInvalidVoidExprArrowWrapVoidMessage(), insertVoidFixes)
 					return
 				}
 
-				var fixes []rule.RuleFix
-				body := invalidAncestor.Body()
-				if !ast.IsBlock(body) && (ast.SkipParentheses(body) == node || canFix(body)) {
-					bodyText, _ := statementExpression(ctx.SourceFile, body)
-					fixes = []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, body,
-						"{ "+bodyText+"; }")}
-				}
-
-				ctx.ReportNodeWithFixes(node, buildInvalidVoidExprArrowMessage(), fixes...)
+				ctx.ReportNodeWithDeferredFixes(node, buildInvalidVoidExprArrowMessage(), func() []rule.RuleFix {
+					body := invalidAncestor.Body()
+					if !ast.IsBlock(body) && (ast.SkipParentheses(body) == node || canFix(body)) {
+						bodyText, _ := statementExpression(ctx.SourceFile, body)
+						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, body, "{ "+bodyText+"; }")}
+					}
+					return nil
+				})
 				return
 			}
 
@@ -452,37 +451,42 @@ var NoConfusingVoidExpressionRule = rule.CreateRule(rule.Rule{
 				}
 
 				if opts.IgnoreVoidOperator {
-					ctx.ReportNodeWithFixes(node, buildInvalidVoidExprReturnWrapVoidMessage(), insertVoidFix())
+					ctx.ReportNodeWithDeferredFixes(node, buildInvalidVoidExprReturnWrapVoidMessage(), insertVoidFixes)
 					return
 				}
 
-				expr := invalidAncestor.AsReturnStatement().Expression
 				finalReturn := isFinalReturn(invalidAncestor)
-				var fixes []rule.RuleFix
-				// Every value-discarding rewrite needs this guard, including
-				// early returns whose other branch may return a non-void value.
-				if ast.SkipParentheses(expr) == node || canFix(expr) {
-					replacement := returnStatementText(ctx.SourceFile, invalidAncestor)
-					if !finalReturn {
-						replacement += " return;"
-						if !ast.IsBlock(invalidAncestor.Parent) {
-							replacement = "{ " + replacement + " }"
-						}
-					}
-					fixes = []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, invalidAncestor, replacement)}
-				}
+				msg := buildInvalidVoidExprReturnMessage()
 				if finalReturn {
-					ctx.ReportNodeWithFixes(node, buildInvalidVoidExprReturnLastMessage(), fixes...)
-				} else {
-					ctx.ReportNodeWithFixes(node, buildInvalidVoidExprReturnMessage(), fixes...)
+					msg = buildInvalidVoidExprReturnLastMessage()
 				}
+				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					expr := invalidAncestor.AsReturnStatement().Expression
+					// Every value-discarding rewrite needs this guard, including
+					// early returns whose other branch may return a non-void value.
+					if ast.SkipParentheses(expr) == node || canFix(expr) {
+						replacement := returnStatementText(ctx.SourceFile, invalidAncestor)
+						if !finalReturn {
+							replacement += " return;"
+							if !ast.IsBlock(invalidAncestor.Parent) {
+								replacement = "{ " + replacement + " }"
+							}
+						}
+						return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, invalidAncestor, replacement)}
+					}
+					return nil
+				})
 				return
 			}
 
 			if opts.IgnoreVoidOperator {
-				ctx.ReportNodeWithSuggestions(node, buildInvalidVoidExprWrapVoidMessage(), rule.RuleSuggestion{
-					Message:  buildVoidExprWrapVoidMessage(),
-					FixesArr: []rule.RuleFix{insertVoidFix()},
+				ctx.ReportNodeWithDeferredSuggestions(node, buildInvalidVoidExprWrapVoidMessage(), func() []rule.RuleSuggestion {
+					return []rule.RuleSuggestion{
+						{
+							Message:  buildVoidExprWrapVoidMessage(),
+							FixesArr: insertVoidFixes(),
+						},
+					}
 				})
 				return
 			}

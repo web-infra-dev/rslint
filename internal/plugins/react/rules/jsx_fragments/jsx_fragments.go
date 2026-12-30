@@ -48,27 +48,21 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	// In element mode on React >= 16.2, only shorthand JSX fragments can
 	// report; standard JSX elements never need inspection or import scanning.
 	if !reactVersionTooOld && mode == modeElement {
-		openFragLong := "<" + reactPragma + "." + fragmentPragma + ">"
-		closeFragLong := "</" + reactPragma + "." + fragmentPragma + ">"
-		preferPragmaMsg := rule.RuleMessage{
-			Id:          "preferPragma",
-			Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
-			Data: map[string]string{
-				"react":    reactPragma,
-				"fragment": fragmentPragma,
-			},
-		}
 		return rule.RuleListeners{
 			ast.KindJsxFragment: func(node *ast.Node) {
+				preferPragmaMsg := preferPragmaMessage(reactPragma, fragmentPragma)
 				fragment := node.AsJsxFragment()
 				if fragment.OpeningFragment == nil || fragment.ClosingFragment == nil {
 					ctx.ReportNode(node, preferPragmaMsg)
 					return
 				}
-				ctx.ReportNodeWithFixes(node, preferPragmaMsg,
-					rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openFragLong),
-					rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeFragLong),
-				)
+				ctx.ReportNodeWithDeferredFixes(node, preferPragmaMsg, func() []rule.RuleFix {
+					openTag, closeTag := elementFragmentTags(reactPragma, fragmentPragma)
+					return []rule.RuleFix{
+						rule.RuleFixReplace(ctx.SourceFile, fragment.OpeningFragment, openTag),
+						rule.RuleFixReplace(ctx.SourceFile, fragment.ClosingFragment, closeTag),
+					}
+				})
 			},
 		}
 	}
@@ -143,12 +137,9 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			reportVersionTooOld(node)
 			return
 		}
-		fixes := fixesToShort(ctx.SourceFile, node)
-		if len(fixes) == 0 {
-			ctx.ReportNode(node, preferFragmentMsg)
-			return
-		}
-		ctx.ReportNodeWithFixes(node, preferFragmentMsg, fixes...)
+		ctx.ReportNodeWithDeferredFixes(node, preferFragmentMsg, func() []rule.RuleFix {
+			return fixesToShort(ctx.SourceFile, node)
+		})
 	}
 
 	checkElement := func(node *ast.Node) {
@@ -218,6 +209,36 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 	return listeners
+}
+
+var defaultPreferPragmaMsg = rule.RuleMessage{
+	Id:          "preferPragma",
+	Description: "Prefer React.Fragment over fragment shorthand",
+	Data: map[string]string{
+		"react":    "React",
+		"fragment": "Fragment",
+	},
+}
+
+func preferPragmaMessage(reactPragma, fragmentPragma string) rule.RuleMessage {
+	if reactPragma == "React" && fragmentPragma == "Fragment" {
+		return defaultPreferPragmaMsg
+	}
+	return rule.RuleMessage{
+		Id:          "preferPragma",
+		Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
+		Data: map[string]string{
+			"react":    reactPragma,
+			"fragment": fragmentPragma,
+		},
+	}
+}
+
+func elementFragmentTags(reactPragma, fragmentPragma string) (string, string) {
+	if reactPragma == "React" && fragmentPragma == "Fragment" {
+		return "<React.Fragment>", "</React.Fragment>"
+	}
+	return "<" + reactPragma + "." + fragmentPragma + ">", "</" + reactPragma + "." + fragmentPragma + ">"
 }
 
 func parseMode(options []any) string {

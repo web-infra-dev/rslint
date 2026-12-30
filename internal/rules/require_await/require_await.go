@@ -152,23 +152,24 @@ func shouldReplaceAsyncWithSemicolon(sourceFile *ast.SourceFile, node *ast.Node,
 }
 
 func reportMissingAwait(ctx rule.RuleContext, node *ast.Node) {
-	asyncInfo, ok := findAsyncKeyword(ctx.SourceFile, node)
-	if !ok {
-		ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAwaitMessage(node))
-		return
-	}
-
-	replacement := ""
-	if shouldReplaceAsyncWithSemicolon(ctx.SourceFile, node, asyncInfo) {
-		replacement = ";"
-	}
-
-	ctx.ReportRangeWithSuggestions(
+	ctx.ReportRangeWithDeferredSuggestions(
 		utils.GetFunctionHeadLoc(ctx.SourceFile, node),
 		buildMissingAwaitMessage(node),
-		rule.RuleSuggestion{
-			Message:  buildRemoveAsyncMessage(),
-			FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(asyncInfo.removeRange, replacement)},
+		func() []rule.RuleSuggestion {
+			asyncInfo, ok := findAsyncKeyword(ctx.SourceFile, node)
+			if !ok {
+				return nil
+			}
+			replacement := ""
+			if shouldReplaceAsyncWithSemicolon(ctx.SourceFile, node, asyncInfo) {
+				replacement = ";"
+			}
+			return []rule.RuleSuggestion{
+				{
+					Message:  buildRemoveAsyncMessage(),
+					FixesArr: []rule.RuleFix{rule.RuleFixReplaceRange(asyncInfo.removeRange, replacement)},
+				},
+			}
 		},
 	)
 }

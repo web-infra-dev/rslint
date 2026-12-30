@@ -66,41 +66,43 @@ var NoUnsafeNegationRule = rule.Rule{
 
 				operatorText := scanner.TokenToString(op)
 
-				// Get the range of the `!` token to find where it ends
-				negTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, left.Pos())
-				negTokenEnd := negTokenRange.End()
-
-				// Suggestion 1: Negate the whole expression. !a in b → !(a in b)
-				afterNegText := ruleCtx.SourceFile.Text()[negTokenEnd:node.End()]
-				suggestion1 := rule.RuleSuggestion{
-					Message: rule.RuleMessage{
-						Id:          "suggestNegatedExpression",
-						Description: fmt.Sprintf("Negate '%s' expression instead of its left operand. This changes the current behavior.", operatorText),
-					},
-					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplaceRange(
-							core.NewTextRange(negTokenEnd, node.End()),
-							"("+afterNegText+")",
-						),
-					},
-				}
-
-				// Suggestion 2: Parenthesize the negation. !a in b → (!a) in b
-				leftText := scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, left, false)
-				suggestion2 := rule.RuleSuggestion{
-					Message: rule.RuleMessage{
-						Id:          "suggestParenthesisedNegation",
-						Description: "Wrap negation in '()' to make the intention explicit. This preserves the current behavior.",
-					},
-					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplace(ruleCtx.SourceFile, left, "("+leftText+")"),
-					},
-				}
-
-				ruleCtx.ReportNodeWithSuggestions(left, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredSuggestions(left, rule.RuleMessage{
 					Id:          "unexpected",
 					Description: fmt.Sprintf("Unexpected negating the left operand of '%s' operator.", operatorText),
-				}, suggestion1, suggestion2)
+				}, func() []rule.RuleSuggestion {
+					// Get the range of the `!` token to find where it ends
+					negTokenRange := scanner.GetRangeOfTokenAtPosition(ruleCtx.SourceFile, left.Pos())
+					negTokenEnd := negTokenRange.End()
+
+					// Suggestion 1: Negate the whole expression. !a in b → !(a in b)
+					afterNegText := ruleCtx.SourceFile.Text()[negTokenEnd:node.End()]
+					suggestion1 := rule.RuleSuggestion{
+						Message: rule.RuleMessage{
+							Id:          "suggestNegatedExpression",
+							Description: fmt.Sprintf("Negate '%s' expression instead of its left operand. This changes the current behavior.", operatorText),
+						},
+						FixesArr: []rule.RuleFix{
+							rule.RuleFixReplaceRange(
+								core.NewTextRange(negTokenEnd, node.End()),
+								"("+afterNegText+")",
+							),
+						},
+					}
+
+					// Suggestion 2: Parenthesize the negation. !a in b → (!a) in b
+					leftText := scanner.GetSourceTextOfNodeFromSourceFile(ruleCtx.SourceFile, left, false)
+					suggestion2 := rule.RuleSuggestion{
+						Message: rule.RuleMessage{
+							Id:          "suggestParenthesisedNegation",
+							Description: "Wrap negation in '()' to make the intention explicit. This preserves the current behavior.",
+						},
+						FixesArr: []rule.RuleFix{
+							rule.RuleFixReplace(ruleCtx.SourceFile, left, "("+leftText+")"),
+						},
+					}
+
+					return []rule.RuleSuggestion{suggestion1, suggestion2}
+				})
 			},
 		}
 	},

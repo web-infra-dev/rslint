@@ -883,132 +883,129 @@ func buildListenersWithHashMemo(ctx rule.RuleContext, needIntersections bool, ne
 			ctx.ReportNode(constituentNode, message)
 			return
 		}
-		kind := ast.KindUnionType
-		if unionOrIntersection == unionOrIntersection_Intersection {
-			kind = ast.KindIntersectionType
-		}
-
-		parent := unwindedParentType(constituentNode, kind)
-		if parent == nil {
-			ctx.ReportNode(constituentNode, message)
-			return
-		}
-
-		types := getConstituentTypes(parent)
-		directChild := constituentNode
-		for directChild.Parent != nil && directChild.Parent != parent {
-			directChild = directChild.Parent
-		}
-		idx := -1
-		for i, t := range types {
-			if t == directChild {
-				idx = i
-				break
+		ctx.ReportNodeWithDeferredFixes(constituentNode, message, func() []rule.RuleFix {
+			kind := ast.KindUnionType
+			if unionOrIntersection == unionOrIntersection_Intersection {
+				kind = ast.KindIntersectionType
 			}
-		}
-		if idx < 0 {
-			ctx.ReportNode(constituentNode, message)
-			return
-		}
 
-		// Start scanning from the end of the preceding constituent (when present)
-		// rather than parent.Pos() so we only inspect trivia, parentheses, and
-		// the adjacent '|'/'&' separator and never scan through arbitrary prior
-		// constituent bodies (such as template literal types).
-		scanBeforeStart := parent.Pos()
-		if idx > 0 {
-			scanBeforeStart = types[idx-1].End()
-		}
-		constituentRange := utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)
-		constituentStart := constituentRange.Pos()
-
-		s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanBeforeStart)
-		foundBefore := false
-		var prevOpRange core.TextRange
-		var bracketBeforeTokens []core.TextRange
-
-		for s.Token() != ast.KindEndOfFile && s.TokenStart() < constituentStart {
-			if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
-				foundBefore = true
-				prevOpRange = s.TokenRange()
-				bracketBeforeTokens = bracketBeforeTokens[:0]
-			} else if s.Token() == ast.KindOpenParenToken {
-				bracketBeforeTokens = append(bracketBeforeTokens, s.TokenRange())
+			parent := unwindedParentType(constituentNode, kind)
+			if parent == nil {
+				return nil
 			}
-			s.Scan()
-		}
 
-		fixes := []rule.RuleFix{
-			rule.RuleFixRemoveRange(constituentRange),
-		}
-		if foundBefore {
-			fixes = append(fixes, rule.RuleFixRemoveRange(prevOpRange))
-			for _, before := range bracketBeforeTokens {
-				fixes = append(fixes, rule.RuleFixRemoveRange(before))
+			types := getConstituentTypes(parent)
+			directChild := constituentNode
+			for directChild.Parent != nil && directChild.Parent != parent {
+				directChild = directChild.Parent
 			}
-			s.ResetPos(constituentNode.End())
-			for range bracketBeforeTokens {
-				s.Scan()
-				if s.Token() != ast.KindCloseParenToken {
-					ctx.ReportNode(constituentNode, message)
-					return
-				}
-				fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-			}
-		} else {
-			scanAfterEnd := parent.End()
-			if idx+1 < len(types) {
-				scanAfterEnd = utils.TrimNodeTextRange(ctx.SourceFile, types[idx+1]).Pos()
-			}
-			s.ResetPos(constituentNode.End())
-
-			foundAfter := false
-			closingParensCount := 0
-			for {
-				s.Scan()
-				if s.Token() == ast.KindEndOfFile || s.TokenStart() >= scanAfterEnd {
+			idx := -1
+			for i, t := range types {
+				if t == directChild {
+					idx = i
 					break
 				}
+			}
+			if idx < 0 {
+				return nil
+			}
+
+			// Start scanning from the end of the preceding constituent (when present)
+			// rather than parent.Pos() so we only inspect trivia, parentheses, and
+			// the adjacent '|'/'&' separator and never scan through arbitrary prior
+			// constituent bodies (such as template literal types).
+			scanBeforeStart := parent.Pos()
+			if idx > 0 {
+				scanBeforeStart = types[idx-1].End()
+			}
+			constituentRange := utils.TrimNodeTextRange(ctx.SourceFile, constituentNode)
+			constituentStart := constituentRange.Pos()
+
+			s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanBeforeStart)
+			foundBefore := false
+			var prevOpRange core.TextRange
+			var bracketBeforeTokens []core.TextRange
+
+			for s.Token() != ast.KindEndOfFile && s.TokenStart() < constituentStart {
 				if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
-					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-					foundAfter = true
-					break
+					foundBefore = true
+					prevOpRange = s.TokenRange()
+					bracketBeforeTokens = bracketBeforeTokens[:0]
+				} else if s.Token() == ast.KindOpenParenToken {
+					bracketBeforeTokens = append(bracketBeforeTokens, s.TokenRange())
 				}
-				if s.Token() != ast.KindCloseParenToken {
-					break
-				}
-				closingParensCount++
-				fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
-			}
-			if !foundAfter {
-				ctx.ReportNode(constituentNode, message)
-				return
+				s.Scan()
 			}
 
-			if closingParensCount > 0 {
-				var openingParens []core.TextRange
-				s.ResetPos(scanBeforeStart)
+			fixes := []rule.RuleFix{
+				rule.RuleFixRemoveRange(constituentRange),
+			}
+			if foundBefore {
+				fixes = append(fixes, rule.RuleFixRemoveRange(prevOpRange))
+				for _, before := range bracketBeforeTokens {
+					fixes = append(fixes, rule.RuleFixRemoveRange(before))
+				}
+				s.ResetPos(constituentNode.End())
+				for range bracketBeforeTokens {
+					s.Scan()
+					if s.Token() != ast.KindCloseParenToken {
+						return nil
+					}
+					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+				}
+			} else {
+				scanAfterEnd := parent.End()
+				if idx+1 < len(types) {
+					scanAfterEnd = utils.TrimNodeTextRange(ctx.SourceFile, types[idx+1]).Pos()
+				}
+				s.ResetPos(constituentNode.End())
+
+				foundAfter := false
+				closingParensCount := 0
 				for {
 					s.Scan()
-					if s.Token() == ast.KindEndOfFile || s.TokenStart() >= constituentStart {
+					if s.Token() == ast.KindEndOfFile || s.TokenStart() >= scanAfterEnd {
 						break
 					}
-					if s.Token() == ast.KindOpenParenToken {
-						openingParens = append(openingParens, s.TokenRange())
-					} else {
-						openingParens = openingParens[:0]
+					if s.Token() == ast.KindAmpersandToken || s.Token() == ast.KindBarToken {
+						fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+						foundAfter = true
+						break
+					}
+					if s.Token() != ast.KindCloseParenToken {
+						break
+					}
+					closingParensCount++
+					fixes = append(fixes, rule.RuleFixRemoveRange(s.TokenRange()))
+				}
+				if !foundAfter {
+					return nil
+				}
+
+				if closingParensCount > 0 {
+					var openingParens []core.TextRange
+					s.ResetPos(scanBeforeStart)
+					for {
+						s.Scan()
+						if s.Token() == ast.KindEndOfFile || s.TokenStart() >= constituentStart {
+							break
+						}
+						if s.Token() == ast.KindOpenParenToken {
+							openingParens = append(openingParens, s.TokenRange())
+						} else {
+							openingParens = openingParens[:0]
+						}
+					}
+					if len(openingParens) < closingParensCount {
+						return nil
+					}
+					for _, openingParenRange := range openingParens[len(openingParens)-closingParensCount:] {
+						fixes = append(fixes, rule.RuleFixRemoveRange(openingParenRange))
 					}
 				}
-				if len(openingParens) < closingParensCount {
-					ctx.ReportNode(constituentNode, message)
-					return
-				}
-				for _, openingParenRange := range openingParens[len(openingParens)-closingParensCount:] {
-					fixes = append(fixes, rule.RuleFixRemoveRange(openingParenRange))
-				}
 			}
-		}
-		ctx.ReportNodeWithFixes(constituentNode, message, fixes...)
+			return fixes
+		})
 	}
 
 	var checkDuplicateRecursively func(

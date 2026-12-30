@@ -264,19 +264,22 @@ var NoUselessConstructorRule = rule.Rule{
 					return
 				}
 
-				var fix rule.RuleFix
-				if needsLeadingSemicolon(ctx.SourceFile, classNode, node) {
-					fix = rule.RuleFixReplace(ctx.SourceFile, node, ";")
-				} else {
-					fix = rule.RuleFixRemove(ctx.SourceFile, node)
-				}
-
-				ctx.ReportRangeWithSuggestions(
+				ctx.ReportRangeWithDeferredSuggestions(
 					reportRange(ctx, node, constructor),
 					buildNoUselessConstructorMessage(),
-					rule.RuleSuggestion{
-						Message:  buildRemoveConstructorMessage(),
-						FixesArr: []rule.RuleFix{fix},
+					func() []rule.RuleSuggestion {
+						var fix rule.RuleFix
+						if needsLeadingSemicolon(ctx.SourceFile, classNode, node) {
+							fix = rule.RuleFixReplace(ctx.SourceFile, node, ";")
+						} else {
+							fix = rule.RuleFixRemove(ctx.SourceFile, node)
+						}
+						return []rule.RuleSuggestion{
+							{
+								Message:  buildRemoveConstructorMessage(),
+								FixesArr: []rule.RuleFix{fix},
+							},
+						}
 					},
 				)
 			},

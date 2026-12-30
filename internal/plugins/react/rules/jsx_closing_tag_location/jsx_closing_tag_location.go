@@ -89,35 +89,48 @@ var JsxClosingTagLocationRule = rule.Rule{
 			openingCol := openingTrimmed.Pos() - int(lineStarts[openingLine])
 			closingCol := closingTrimmed.Pos() - closingLineStart
 
-			// Compute expected indentation
-			var expectedIndent string
+			// Compute expected indentation length without allocating strings on the hot path
+			var expectedIndentLen int
+			var lineAlignedIndent string
 			switch location {
 			case "tag-aligned":
-				expectedIndent = strings.Repeat(" ", openingCol)
+				expectedIndentLen = openingCol
 			case "line-aligned":
 				lineStart := int(lineStarts[openingLine])
 				indentEnd := lineStart
 				for indentEnd < len(text) && (text[indentEnd] == ' ' || text[indentEnd] == '\t') {
 					indentEnd++
 				}
-				expectedIndent = text[lineStart:indentEnd]
+				lineAlignedIndent = text[lineStart:indentEnd]
+				expectedIndentLen = len(lineAlignedIndent)
 			}
 
-			if closingCol == len(expectedIndent) {
+			if closingCol == expectedIndentLen {
 				return
 			}
 
-			if !isFirstOnLine {
-				wsStart := closingTrimmed.Pos()
-				for wsStart > closingLineStart && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
-					wsStart--
+			expectedIndent := func() string {
+				if location == "tag-aligned" {
+					return strings.Repeat(" ", openingCol)
 				}
-				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+				return lineAlignedIndent
+			}
+
+			if !isFirstOnLine {
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          "onOwnLine",
 					Description: "Closing tag of a multiline JSX expression must be on its own line.",
-				}, rule.RuleFix{
-					Text:  "\n" + expectedIndent,
-					Range: core.NewTextRange(wsStart, closingTrimmed.Pos()),
+				}, func() []rule.RuleFix {
+					wsStart := closingTrimmed.Pos()
+					for wsStart > closingLineStart && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
+						wsStart--
+					}
+					return []rule.RuleFix{
+						{
+							Text:  "\n" + expectedIndent(),
+							Range: core.NewTextRange(wsStart, closingTrimmed.Pos()),
+						},
+					}
 				})
 			} else {
 				msgId := "matchIndent"
@@ -126,12 +139,16 @@ var JsxClosingTagLocationRule = rule.Rule{
 					msgId = "alignWithOpening"
 					msgDesc = "Expected closing tag to be aligned with the line containing the opening tag"
 				}
-				ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+				ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 					Id:          msgId,
 					Description: msgDesc,
-				}, rule.RuleFix{
-					Text:  expectedIndent,
-					Range: core.NewTextRange(closingLineStart, closingTrimmed.Pos()),
+				}, func() []rule.RuleFix {
+					return []rule.RuleFix{
+						{
+							Text:  expectedIndent(),
+							Range: core.NewTextRange(closingLineStart, closingTrimmed.Pos()),
+						},
+					}
 				})
 			}
 		}

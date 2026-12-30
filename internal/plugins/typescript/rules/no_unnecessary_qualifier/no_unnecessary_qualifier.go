@@ -135,13 +135,15 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			return
 		}
 		currentFailedNamespaceExpression = node
-		qualifierStart := scanner.GetTokenPosOfNode(qualifier, sf, false)
-		nameStart := scanner.GetTokenPosOfNode(name, sf, false)
-		ruleCtx.ReportNodeWithFixes(qualifier, rule.RuleMessage{
+		ruleCtx.ReportNodeWithDeferredFixes(qualifier, rule.RuleMessage{
 			Id:          "unnecessaryQualifier",
 			Description: "Qualifier is unnecessary since '" + name.Text() + "' is in scope.",
 			Data:        map[string]string{"name": name.Text()},
-		}, rule.RuleFixRemoveRange(core.NewTextRange(qualifierStart, nameStart)))
+		}, func() []rule.RuleFix {
+			qualifierStart := scanner.GetTokenPosOfNode(qualifier, sf, false)
+			nameStart := scanner.GetTokenPosOfNode(name, sf, false)
+			return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(qualifierStart, nameStart))}
+		})
 	}
 
 	resetIfMatchingCursor := func(node *ast.Node) {

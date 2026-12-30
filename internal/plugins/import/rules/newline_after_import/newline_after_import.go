@@ -197,8 +197,11 @@ func checkForNewLine(ctx rule.RuleContext, node, nextNode *ast.Node, lineStarts 
 		if opts.exactCount && lineDiff > expectedDiff {
 			ctx.ReportRange(reportRange, msg)
 		} else {
-			fix := rule.RuleFixInsertAfter(node, strings.Repeat("\n", expectedDiff-lineDiff))
-			ctx.ReportRangeWithFixes(reportRange, msg, fix)
+			ctx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{
+					rule.RuleFixInsertAfter(node, strings.Repeat("\n", expectedDiff-lineDiff)),
+				}
+			})
 		}
 	}
 }
@@ -255,8 +258,11 @@ func handleCommentInGap(ctx rule.RuleContext, node *ast.Node, lineStarts []core.
 		pos := getReportPos(node, text, lineStarts)
 		reportRange := core.NewTextRange(pos, pos)
 		msg := makeMessage(typ, opts.count)
-		fix := rule.RuleFixInsertAfter(node, strings.Repeat("\n", expectedDiff-lineDiff))
-		ctx.ReportRangeWithFixes(reportRange, msg, fix)
+		ctx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {
+			return []rule.RuleFix{
+				rule.RuleFixInsertAfter(node, strings.Repeat("\n", expectedDiff-lineDiff)),
+			}
+		})
 	}
 	return true
 }

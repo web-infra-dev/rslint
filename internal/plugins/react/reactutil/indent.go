@@ -132,12 +132,16 @@ func ReportIndentReplaceLeading(ctx rule.RuleContext, node *ast.Node, needed, go
 		ctx.ReportNode(node, msg)
 		return
 	}
-	indent := strings.Repeat(string(indentChar), needed)
-	trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
-	startPos := trimmed.Pos()
-	lineStart := IndentLineStart(ctx.SourceFile.ECMALineMap(), startPos)
-	ctx.ReportNodeWithFixes(node, msg, rule.RuleFix{
-		Text:  indent,
-		Range: core.NewTextRange(lineStart, startPos),
+	ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+		indent := strings.Repeat(string(indentChar), needed)
+		trimmed := utils.TrimNodeTextRange(ctx.SourceFile, node)
+		startPos := trimmed.Pos()
+		lineStart := IndentLineStart(ctx.SourceFile.ECMALineMap(), startPos)
+		return []rule.RuleFix{
+			{
+				Text:  indent,
+				Range: core.NewTextRange(lineStart, startPos),
+			},
+		}
 	})
 }

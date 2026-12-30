@@ -109,39 +109,41 @@ var NoConfusingNonNullAssertionRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
-				wrapUpLeftFix := []rule.RuleFix{
-					rule.RuleFixInsertBefore(ctx.SourceFile, left, "("),
-					rule.RuleFixInsertAfter(left, ")"),
-				}
-
-				if left.Kind == ast.KindNonNullExpression {
-					expression := left.AsNonNullExpression().Expression
-					s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
-					removeBangFix := []rule.RuleFix{rule.RuleFixRemoveRange(s.TokenRange())}
-
-					var suggestions []rule.RuleSuggestion
-					switch bin.OperatorToken.Kind {
-					case ast.KindEqualsToken:
-						suggestions = []rule.RuleSuggestion{
-							{Message: buildNotNeedInAssignMessage(), FixesArr: removeBangFix},
-						}
-					case ast.KindEqualsEqualsToken, ast.KindEqualsEqualsEqualsToken:
-						suggestions = []rule.RuleSuggestion{
-							{Message: buildNotNeedInEqualTestMessage(), FixesArr: removeBangFix},
-						}
-					case ast.KindInKeyword, ast.KindInstanceOfKeyword:
-						suggestions = []rule.RuleSuggestion{
-							{Message: buildNotNeedInOperatorMessage(operator), FixesArr: removeBangFix},
-							{Message: buildWrapUpLeftMessage(operator), FixesArr: wrapUpLeftFix},
-						}
+				ctx.ReportNodeWithDeferredSuggestions(node, primaryMsg, func() []rule.RuleSuggestion {
+					wrapUpLeftFix := []rule.RuleFix{
+						rule.RuleFixInsertBefore(ctx.SourceFile, left, "("),
+						rule.RuleFixInsertAfter(left, ")"),
 					}
-					ctx.ReportNodeWithSuggestions(node, primaryMsg, suggestions...)
-					return
-				}
 
-				ctx.ReportNodeWithSuggestions(node, primaryMsg, rule.RuleSuggestion{
-					Message:  buildWrapUpLeftMessage(operator),
-					FixesArr: wrapUpLeftFix,
+					if left.Kind == ast.KindNonNullExpression {
+						expression := left.AsNonNullExpression().Expression
+						s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
+						removeBangFix := []rule.RuleFix{rule.RuleFixRemoveRange(s.TokenRange())}
+
+						switch bin.OperatorToken.Kind {
+						case ast.KindEqualsToken:
+							return []rule.RuleSuggestion{
+								{Message: buildNotNeedInAssignMessage(), FixesArr: removeBangFix},
+							}
+						case ast.KindEqualsEqualsToken, ast.KindEqualsEqualsEqualsToken:
+							return []rule.RuleSuggestion{
+								{Message: buildNotNeedInEqualTestMessage(), FixesArr: removeBangFix},
+							}
+						case ast.KindInKeyword, ast.KindInstanceOfKeyword:
+							return []rule.RuleSuggestion{
+								{Message: buildNotNeedInOperatorMessage(operator), FixesArr: removeBangFix},
+								{Message: buildWrapUpLeftMessage(operator), FixesArr: wrapUpLeftFix},
+							}
+						}
+						return nil
+					}
+
+					return []rule.RuleSuggestion{
+						{
+							Message:  buildWrapUpLeftMessage(operator),
+							FixesArr: wrapUpLeftFix,
+						},
+					}
 				})
 			},
 		}

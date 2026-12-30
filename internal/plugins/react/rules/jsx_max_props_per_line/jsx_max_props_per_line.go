@@ -138,18 +138,22 @@ var JsxMaxPropsPerLineRule = rule.Rule{
 				if len(group.props) > limit {
 					prop := group.props[limit]
 					propName := getPropName(prop)
-					propTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, prop)
-					propStart := propTrimmed.Pos()
-					wsStart := propStart
-					for wsStart > 0 && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
-						wsStart--
-					}
-					ruleCtx.ReportNodeWithFixes(prop, rule.RuleMessage{
+					ruleCtx.ReportNodeWithDeferredFixes(prop, rule.RuleMessage{
 						Id:          "newLine",
 						Description: fmt.Sprintf("Prop `%s` must be placed on a new line", propName),
-					}, rule.RuleFix{
-						Text:  "\n",
-						Range: core.NewTextRange(wsStart, propStart),
+					}, func() []rule.RuleFix {
+						propTrimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, prop)
+						propStart := propTrimmed.Pos()
+						wsStart := propStart
+						for wsStart > 0 && (text[wsStart-1] == ' ' || text[wsStart-1] == '\t') {
+							wsStart--
+						}
+						return []rule.RuleFix{
+							{
+								Text:  "\n",
+								Range: core.NewTextRange(wsStart, propStart),
+							},
+						}
 					})
 				}
 			}

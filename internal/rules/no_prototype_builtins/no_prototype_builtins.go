@@ -116,63 +116,61 @@ var NoPrototypeBuiltinsRule = rule.Rule{
 					Description: fmt.Sprintf("Do not access Object.prototype method '%s' from target object.", propName),
 				}
 
-				// No suggestion when the chain may short-circuit, when the
-				// global `Object` is shadowed and can't be referenced as-is,
-				// or when a config `/* global Object: off */` /
-				// `languageOptions.globals` entry un-declares it — ESLint's
-				// `getVariableByName` would find no such variable and skip
-				// its suggestion the same way.
-				if isAfterOptional(node) || utils.IsShadowed(node, "Object") || isGlobalOff(ruleCtx, "Object") {
-					ruleCtx.ReportNode(reportNode, msg)
-					return
-				}
+				ruleCtx.ReportNodeWithDeferredSuggestions(reportNode, msg, func() []rule.RuleSuggestion {
+					// No suggestion when the chain may short-circuit, when the
+					// global `Object` is shadowed and can't be referenced as-is,
+					// or when a config `/* global Object: off */` /
+					// `languageOptions.globals` entry un-declares it — ESLint's
+					// `getVariableByName` would find no such variable and skip
+					// its suggestion the same way.
+					if isAfterOptional(node) || utils.IsShadowed(node, "Object") || isGlobalOff(ruleCtx, "Object") {
+						return nil
+					}
 
-				obj := utils.AccessExpressionObject(callee)
-				if obj == nil {
-					ruleCtx.ReportNode(reportNode, msg)
-					return
-				}
+					obj := utils.AccessExpressionObject(callee)
+					if obj == nil {
+						return nil
+					}
 
-				unwrappedObj := ast.SkipParentheses(obj)
-				// `super` is not a standalone expression and cannot be passed
-				// as an argument to `.call(...)`.
-				if unwrappedObj == nil || unwrappedObj.Kind == ast.KindSuperKeyword {
-					ruleCtx.ReportNode(reportNode, msg)
-					return
-				}
+					unwrappedObj := ast.SkipParentheses(obj)
+					// `super` is not a standalone expression and cannot be passed
+					// as an argument to `.call(...)`.
+					if unwrappedObj == nil || unwrappedObj.Kind == ast.KindSuperKeyword {
+						return nil
+					}
 
-				objText := utils.TrimmedNodeText(ruleCtx.SourceFile, unwrappedObj)
-				if isCommaBinaryExpression(unwrappedObj) {
-					objText = "(" + objText + ")"
-				}
+					objText := utils.TrimmedNodeText(ruleCtx.SourceFile, unwrappedObj)
+					if isCommaBinaryExpression(unwrappedObj) {
+						objText = "(" + objText + ")"
+					}
 
-				text := ruleCtx.SourceFile.Text()
-				openParenPos := scanner.SkipTrivia(text, callExpr.Expression.End())
-				if openParenPos >= len(text) || text[openParenPos] != '(' {
-					ruleCtx.ReportNode(reportNode, msg)
-					return
-				}
+					text := ruleCtx.SourceFile.Text()
+					openParenPos := scanner.SkipTrivia(text, callExpr.Expression.End())
+					if openParenPos >= len(text) || text[openParenPos] != '(' {
+						return nil
+					}
 
-				delim := ", "
-				if callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
-					delim = ""
-				}
+					delim := ", "
+					if callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) == 0 {
+						delim = ""
+					}
 
-				suggestion := rule.RuleSuggestion{
-					Message: rule.RuleMessage{
-						Id:          "callObjectPrototype",
-						Description: fmt.Sprintf("Call Object.prototype.%s explicitly.", propName),
-					},
-					FixesArr: []rule.RuleFix{
-						rule.RuleFixReplace(ruleCtx.SourceFile, callee, "Object.prototype."+propName+".call"),
-						rule.RuleFixReplaceRange(
-							core.NewTextRange(openParenPos+1, openParenPos+1),
-							objText+delim,
-						),
-					},
-				}
-
-				ruleCtx.ReportNodeWithSuggestions(reportNode, msg, suggestion)
+					return []rule.RuleSuggestion{
+						{
+							Message: rule.RuleMessage{
+								Id:          "callObjectPrototype",
+								Description: fmt.Sprintf("Call Object.prototype.%s explicitly.", propName),
+							},
+							FixesArr: []rule.RuleFix{
+								rule.RuleFixReplace(ruleCtx.SourceFile, callee, "Object.prototype."+propName+".call"),
+								rule.RuleFixReplaceRange(
+									core.NewTextRange(openParenPos+1, openParenPos+1),
+									objText+delim,
+								),
+							},
+						},
+					}
+				})
 			},
 		}
 	},

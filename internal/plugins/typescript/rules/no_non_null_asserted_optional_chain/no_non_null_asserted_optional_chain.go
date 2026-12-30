@@ -78,18 +78,23 @@ var NoNonNullAssertedOptionalChainRule = rule.CreateRule(rule.Rule{
 			ast.KindNonNullExpression: func(node *ast.Node) {
 				expression := node.AsNonNullExpression().Expression
 
+				reportRemoveNonNull := func() {
+					ctx.ReportNodeWithDeferredSuggestions(node, msg, func() []rule.RuleSuggestion {
+						s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
+						return []rule.RuleSuggestion{
+							{
+								Message:  suggestMsg,
+								FixesArr: []rule.RuleFix{rule.RuleFixRemoveRange(s.TokenRange())},
+							},
+						}
+					})
+				}
+
 				// Case 1 (`ChainExpression > TSNonNullExpression`):
 				// NonNullExpression is at the outermost end of an unparenthesized
 				// optional chain, e.g., `foo?.bar!`, `(foo?.bar!)`, `foo?.bar!!`.
 				if isUnparenthesizedOptionalChain(node) && !isContinuedByOptionalChain(node) {
-					s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
-					fix := rule.RuleFixRemoveRange(s.TokenRange())
-					ctx.ReportNodeWithSuggestions(node, msg,
-						rule.RuleSuggestion{
-							Message:  suggestMsg,
-							FixesArr: []rule.RuleFix{fix},
-						},
-					)
+					reportRemoveNonNull()
 					return
 				}
 
@@ -97,14 +102,7 @@ var NoNonNullAssertedOptionalChainRule = rule.CreateRule(rule.Rule{
 				// NonNullExpression wraps a parenthesized optional chain,
 				// e.g., `(foo?.bar)!`, `(foo?.bar)!.baz`, `((foo?.bar))!`.
 				if expression.Kind == ast.KindParenthesizedExpression && isUnparenthesizedOptionalChain(ast.SkipParentheses(expression)) {
-					s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
-					fix := rule.RuleFixRemoveRange(s.TokenRange())
-					ctx.ReportNodeWithSuggestions(node, msg,
-						rule.RuleSuggestion{
-							Message:  suggestMsg,
-							FixesArr: []rule.RuleFix{fix},
-						},
-					)
+					reportRemoveNonNull()
 					return
 				}
 			},

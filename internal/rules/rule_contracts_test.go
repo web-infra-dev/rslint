@@ -204,7 +204,7 @@ func firstMarkdownH1(mdPath string) (string, error) {
 //   - utils.ForEachComment is not called on SourceFile.AsNode() (use ctx.Comments.All())
 //   - stdlib regexp.MustCompile* requires a compile-time constant string pattern
 //   - raw bitwise operations with ast.NodeFlagsConst are forbidden (ast.NodeFlagsAwaitUsing == NodeFlagsConst|NodeFlagsUsing)
-//   - new/shared rules must use deferred edit reporting (Report*WithDeferredFixes/Suggestions)
+//   - all rules and helpers must use deferred edit reporting (Report*WithDeferredFixes/Suggestions)
 func TestRuleStaticInvariants(t *testing.T) {
 	t.Parallel()
 	_, moduleRoot := findModule()
@@ -212,8 +212,6 @@ func TestRuleStaticInvariants(t *testing.T) {
 		t.Fatal("could not locate module root")
 	}
 
-	legacyEagerEditFiles := loadRatchetList(t, filepath.Join(moduleRoot, "internal", "rules", "testdata", "legacy_eager_edit_files.txt"))
-	seenLegacyEager := make(map[string]bool, len(legacyEagerEditFiles))
 	// Pre-filter built once from QuoteMeta-escaped framework root names (not user input).
 	allowedQuoteMetaMustCompile := map[string]bool{
 		"internal/utils/test_framework/rules/no_commented_out_tests/no_commented_out_tests.go": true,
@@ -268,7 +266,6 @@ func TestRuleStaticInvariants(t *testing.T) {
 			imports, hasDotTsgoAST := collectFileImports(parsed)
 
 			inTypeScriptPlugin := strings.HasPrefix(relSlash, "internal/plugins/typescript/")
-			fileUsesEagerEdits := false
 
 			ast.Inspect(parsed, func(n ast.Node) bool {
 				if isUnsafeNodeFlagsConstOp(n, imports, hasDotTsgoAST) {
@@ -287,10 +284,7 @@ func TestRuleStaticInvariants(t *testing.T) {
 				fnName := sel.Sel.Name
 
 				if isEagerEditReportCall(fnName) {
-					fileUsesEagerEdits = true
-					if !legacyEagerEditFiles[relSlash] {
-						violations = append(violations, fmt.Sprintf("%s:%d: use Report*WithDeferredFixes/Suggestions instead of eager %s so diagnostics-only runs skip edit construction", relSlash, line, fnName))
-					}
+					violations = append(violations, fmt.Sprintf("%s:%d: use Report*WithDeferredFixes/Suggestions instead of eager %s so diagnostics-only runs skip edit construction", relSlash, line, fnName))
 				}
 
 				pkgIdent, ok := unwrapParens(sel.X).(*ast.Ident)
@@ -322,19 +316,10 @@ func TestRuleStaticInvariants(t *testing.T) {
 				}
 				return true
 			})
-			if fileUsesEagerEdits && legacyEagerEditFiles[relSlash] {
-				seenLegacyEager[relSlash] = true
-			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("walk %s: %v", relRoot, err)
-		}
-	}
-
-	for entry := range legacyEagerEditFiles {
-		if !seenLegacyEager[entry] {
-			violations = append(violations, entry+": migrated off eager edits; remove from internal/rules/testdata/legacy_eager_edit_files.txt")
 		}
 	}
 

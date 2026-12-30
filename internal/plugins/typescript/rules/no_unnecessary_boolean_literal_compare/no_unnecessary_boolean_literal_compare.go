@@ -280,53 +280,55 @@ var NoUnnecessaryBooleanLiteralCompareRule = rule.CreateRule(rule.Rule{
 					msg = buildDirectMessage()
 				}
 
-				parent := node.Parent
-				for ast.IsParenthesizedExpression(parent) {
-					parent = parent.Parent
-				}
-				isUnaryNegation := ast.IsPrefixUnaryExpression(parent) && parent.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
+				ctx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					parent := node.Parent
+					for ast.IsParenthesizedExpression(parent) {
+						parent = parent.Parent
+					}
+					isUnaryNegation := ast.IsPrefixUnaryExpression(parent) && parent.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
 
-				shouldNegate := comparison.negated != comparison.literalBooleanInComparison
+					shouldNegate := comparison.negated != comparison.literalBooleanInComparison
 
-				mutatedNode := node
-				if isUnaryNegation {
-					mutatedNode = parent
-				}
+					mutatedNode := node
+					if isUnaryNegation {
+						mutatedNode = parent
+					}
 
-				innerExpression := ast.SkipParentheses(comparison.expression)
-				expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, innerExpression)
-				replacement := ctx.SourceFile.Text()[expressionRange.Pos():expressionRange.End()]
-				mayNeedParens := !utils.IsStrongPrecedenceNode(innerExpression)
+					innerExpression := ast.SkipParentheses(comparison.expression)
+					expressionRange := utils.TrimNodeTextRange(ctx.SourceFile, innerExpression)
+					replacement := ctx.SourceFile.Text()[expressionRange.Pos():expressionRange.End()]
+					mayNeedParens := !utils.IsStrongPrecedenceNode(innerExpression)
 
-				needsNullishDefault := comparison.expressionIsNullableBoolean && !comparison.literalBooleanInComparison
-				if needsNullishDefault {
-					if mayNeedParens {
+					needsNullishDefault := comparison.expressionIsNullableBoolean && !comparison.literalBooleanInComparison
+					if needsNullishDefault {
+						if mayNeedParens {
+							replacement = "(" + replacement + ")"
+						}
+						replacement += " ?? true"
+						mayNeedParens = true
+					}
+
+					if shouldNegate == isUnaryNegation {
+						if mayNeedParens {
+							replacement = "(" + replacement + ")"
+						}
+						replacement = "!" + replacement
+						mayNeedParens = false
+					}
+
+					if mayNeedParens && needsOuterParens(mutatedNode, innerExpression, needsNullishDefault) {
+						replacement = "(" + replacement + ")"
+					} else if needsLeadingTokenParens(ctx.SourceFile, mutatedNode, replacement) {
 						replacement = "(" + replacement + ")"
 					}
-					replacement += " ?? true"
-					mayNeedParens = true
-				}
 
-				if shouldNegate == isUnaryNegation {
-					if mayNeedParens {
-						replacement = "(" + replacement + ")"
+					if utils.NeedsSemicolonBefore(ctx.SourceFile, mutatedNode, replacement) {
+						replacement = ";" + replacement
 					}
-					replacement = "!" + replacement
-					mayNeedParens = false
-				}
 
-				if mayNeedParens && needsOuterParens(mutatedNode, innerExpression, needsNullishDefault) {
-					replacement = "(" + replacement + ")"
-				} else if needsLeadingTokenParens(ctx.SourceFile, mutatedNode, replacement) {
-					replacement = "(" + replacement + ")"
-				}
-
-				if utils.NeedsSemicolonBefore(ctx.SourceFile, mutatedNode, replacement) {
-					replacement = ";" + replacement
-				}
-
-				replacement = utils.SafeReplacementText(ctx.SourceFile, mutatedNode, replacement)
-				ctx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ctx.SourceFile, mutatedNode, replacement))
+					replacement = utils.SafeReplacementText(ctx.SourceFile, mutatedNode, replacement)
+					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, mutatedNode, replacement)}
+				})
 			},
 		}
 	},

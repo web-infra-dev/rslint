@@ -62,31 +62,32 @@ var NoImportTypeSideEffectsRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				text := ctx.SourceFile.Text()
-				fixes := make([]rule.RuleFix, 0, len(elements)+1)
-				for _, specifierNode := range elements {
-					spec := specifierNode.AsImportSpecifier()
-					typeStart := scanner.SkipTrivia(text, specifierNode.Pos())
-					var imported *ast.Node
-					if spec.PropertyName != nil {
-						imported = spec.PropertyName
-					} else {
-						imported = spec.Name()
+				ctx.ReportNodeWithDeferredFixes(node, buildUseTopLevelQualifierMessage(), func() []rule.RuleFix {
+					text := ctx.SourceFile.Text()
+					fixes := make([]rule.RuleFix, 0, len(elements)+1)
+					for _, specifierNode := range elements {
+						spec := specifierNode.AsImportSpecifier()
+						typeStart := scanner.SkipTrivia(text, specifierNode.Pos())
+						var imported *ast.Node
+						if spec.PropertyName != nil {
+							imported = spec.PropertyName
+						} else {
+							imported = spec.Name()
+						}
+						importedStart := scanner.SkipTrivia(text, imported.Pos())
+						fixes = append(fixes, rule.RuleFixRemoveRange(
+							core.NewTextRange(typeStart, importedStart),
+						))
 					}
-					importedStart := scanner.SkipTrivia(text, imported.Pos())
-					fixes = append(fixes, rule.RuleFixRemoveRange(
-						core.NewTextRange(typeStart, importedStart),
+
+					importTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
+					insertPos := importTokenRange.End()
+					fixes = append(fixes, rule.RuleFixReplaceRange(
+						core.NewTextRange(insertPos, insertPos),
+						" type",
 					))
-				}
-
-				importTokenRange := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos())
-				insertPos := importTokenRange.End()
-				fixes = append(fixes, rule.RuleFixReplaceRange(
-					core.NewTextRange(insertPos, insertPos),
-					" type",
-				))
-
-				ctx.ReportNodeWithFixes(node, buildUseTopLevelQualifierMessage(), fixes...)
+					return fixes
+				})
 			},
 		}
 	},

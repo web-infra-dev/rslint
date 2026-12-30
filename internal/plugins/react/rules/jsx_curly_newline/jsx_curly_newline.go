@@ -109,38 +109,46 @@ var JsxCurlyNewlineRule = rule.Rule{
 				}
 				needsNewlines := requiresNewlines(option, spanStart, spanEnd, lineMap, hasLeftNewline)
 
-				report := func(position int, id, description string, fix *rule.RuleFix) {
-					range_ := core.NewTextRange(position, position+1)
-					message := rule.RuleMessage{Id: id, Description: description}
-					if fix == nil {
-						ruleCtx.ReportRange(range_, message)
-					} else {
-						ruleCtx.ReportRangeWithFixes(range_, message, *fix)
-					}
-				}
-
 				if hasLeftNewline && !needsNewlines {
-					var fix *rule.RuleFix
-					if ecmascript.StringTrim(text[innerLow:firstCode]) == "" {
-						candidate := rule.RuleFixRemoveRange(core.NewTextRange(innerLow, firstCode))
-						fix = &candidate
-					}
-					report(openPos, "unexpectedAfter", "Unexpected newline after '{'.", fix)
+					ruleCtx.ReportRangeWithDeferredFixes(
+						core.NewTextRange(openPos, openPos+1),
+						rule.RuleMessage{Id: "unexpectedAfter", Description: "Unexpected newline after '{'."},
+						func() []rule.RuleFix {
+							if ecmascript.StringTrim(text[innerLow:firstCode]) != "" {
+								return nil
+							}
+							return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(innerLow, firstCode))}
+						},
+					)
 				} else if !hasLeftNewline && needsNewlines {
-					fix := rule.RuleFix{Text: "\n", Range: core.NewTextRange(innerLow, innerLow)}
-					report(openPos, "expectedAfter", "Expected newline after '{'.", &fix)
+					ruleCtx.ReportRangeWithDeferredFixes(
+						core.NewTextRange(openPos, openPos+1),
+						rule.RuleMessage{Id: "expectedAfter", Description: "Expected newline after '{'."},
+						func() []rule.RuleFix {
+							return []rule.RuleFix{{Text: "\n", Range: core.NewTextRange(innerLow, innerLow)}}
+						},
+					)
 				}
 
 				if hasRightNewline && !needsNewlines {
-					var fix *rule.RuleFix
-					if ecmascript.StringTrim(text[lastCodeEnd:innerHigh]) == "" {
-						candidate := rule.RuleFixRemoveRange(core.NewTextRange(lastCodeEnd, innerHigh))
-						fix = &candidate
-					}
-					report(closePos, "unexpectedBefore", "Unexpected newline before '}'.", fix)
+					ruleCtx.ReportRangeWithDeferredFixes(
+						core.NewTextRange(closePos, closePos+1),
+						rule.RuleMessage{Id: "unexpectedBefore", Description: "Unexpected newline before '}'."},
+						func() []rule.RuleFix {
+							if ecmascript.StringTrim(text[lastCodeEnd:innerHigh]) != "" {
+								return nil
+							}
+							return []rule.RuleFix{rule.RuleFixRemoveRange(core.NewTextRange(lastCodeEnd, innerHigh))}
+						},
+					)
 				} else if !hasRightNewline && needsNewlines {
-					fix := rule.RuleFix{Text: "\n", Range: core.NewTextRange(innerHigh, innerHigh)}
-					report(closePos, "expectedBefore", "Expected newline before '}'.", &fix)
+					ruleCtx.ReportRangeWithDeferredFixes(
+						core.NewTextRange(closePos, closePos+1),
+						rule.RuleMessage{Id: "expectedBefore", Description: "Expected newline before '}'."},
+						func() []rule.RuleFix {
+							return []rule.RuleFix{{Text: "\n", Range: core.NewTextRange(innerHigh, innerHigh)}}
+						},
+					)
 				}
 			},
 		}

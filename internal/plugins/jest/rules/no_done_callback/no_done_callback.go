@@ -123,61 +123,65 @@ var NoDoneCallbackRule = rule.Rule{
 					return
 				}
 
-				// Parser-recorded ParameterList.Loc spans from immediately
-				// after `(` to before any trailing trivia preceding `)` when
-				// parenthesized; for paren-less simple arrows (`x => ...`) it
-				// equals the lone parameter's own Loc and is followed by `=>`.
-				// Skipping trivia via TokenAtOrAfter detects parentheses even
-				// when whitespace, newlines, or comments precede `)`.
-				paramListLoc := callback.FunctionLikeData().Parameters.Loc
-				nextToken, hasNextToken := rslintUtils.TokenAtOrAfter(ruleCtx.SourceFile, paramListLoc.End())
-				hasParens := hasNextToken && nextToken.Kind == ast.KindCloseParenToken
-
-				bodyStart := scanner.GetTokenPosOfNode(body, ruleCtx.SourceFile, false)
-				bodyEnd := body.End()
-				bodyIsBlock := body.Kind == ast.KindBlock
-				callbackName := nameNode.Text()
-
-				var fixes []rule.RuleFix
-				if hasParens {
-					fixes = append(fixes, rule.RuleFixRemoveRange(
-						core.NewTextRange(paramListLoc.Pos(), nextToken.Start),
-					))
-				} else {
-					firstParam := params[0]
-					firstParamStart := scanner.GetTokenPosOfNode(firstParam, ruleCtx.SourceFile, false)
-					fixes = append(fixes, rule.RuleFixReplaceRange(
-						core.NewTextRange(firstParamStart, firstParam.End()),
-						"()",
-					))
-				}
-
-				beforeReplacement := "new Promise(" + callbackName + " => "
-				afterReplacement := ")"
-				if bodyIsBlock {
-					beforeReplacement = "return " + beforeReplacement + "{"
-					afterReplacement += "}"
-					fixes = append(fixes, rule.RuleFixReplaceRange(
-						core.NewTextRange(bodyStart+1, bodyStart+1),
-						beforeReplacement,
-					))
-				} else {
-					fixes = append(fixes, rule.RuleFixReplaceRange(
-						core.NewTextRange(bodyStart, bodyStart),
-						beforeReplacement,
-					))
-				}
-				fixes = append(fixes, rule.RuleFixReplaceRange(
-					core.NewTextRange(bodyEnd, bodyEnd),
-					afterReplacement,
-				))
-
-				ruleCtx.ReportNodeWithSuggestions(
+				ruleCtx.ReportNodeWithDeferredSuggestions(
 					argument,
 					buildErrorNoDoneCallbackMessage(),
-					rule.RuleSuggestion{
-						Message:  buildErrorSuggestWrappingInPromiseMessage(callbackName),
-						FixesArr: fixes,
+					func() []rule.RuleSuggestion {
+						// Parser-recorded ParameterList.Loc spans from immediately
+						// after `(` to before any trailing trivia preceding `)` when
+						// parenthesized; for paren-less simple arrows (`x => ...`) it
+						// equals the lone parameter's own Loc and is followed by `=>`.
+						// Skipping trivia via TokenAtOrAfter detects parentheses even
+						// when whitespace, newlines, or comments precede `)`.
+						paramListLoc := callback.FunctionLikeData().Parameters.Loc
+						nextToken, hasNextToken := rslintUtils.TokenAtOrAfter(ruleCtx.SourceFile, paramListLoc.End())
+						hasParens := hasNextToken && nextToken.Kind == ast.KindCloseParenToken
+
+						bodyStart := scanner.GetTokenPosOfNode(body, ruleCtx.SourceFile, false)
+						bodyEnd := body.End()
+						bodyIsBlock := body.Kind == ast.KindBlock
+						callbackName := nameNode.Text()
+
+						fixes := make([]rule.RuleFix, 0, 3)
+						if hasParens {
+							fixes = append(fixes, rule.RuleFixRemoveRange(
+								core.NewTextRange(paramListLoc.Pos(), nextToken.Start),
+							))
+						} else {
+							firstParam := params[0]
+							firstParamStart := scanner.GetTokenPosOfNode(firstParam, ruleCtx.SourceFile, false)
+							fixes = append(fixes, rule.RuleFixReplaceRange(
+								core.NewTextRange(firstParamStart, firstParam.End()),
+								"()",
+							))
+						}
+
+						beforeReplacement := "new Promise(" + callbackName + " => "
+						afterReplacement := ")"
+						if bodyIsBlock {
+							beforeReplacement = "return " + beforeReplacement + "{"
+							afterReplacement += "}"
+							fixes = append(fixes, rule.RuleFixReplaceRange(
+								core.NewTextRange(bodyStart+1, bodyStart+1),
+								beforeReplacement,
+							))
+						} else {
+							fixes = append(fixes, rule.RuleFixReplaceRange(
+								core.NewTextRange(bodyStart, bodyStart),
+								beforeReplacement,
+							))
+						}
+						fixes = append(fixes, rule.RuleFixReplaceRange(
+							core.NewTextRange(bodyEnd, bodyEnd),
+							afterReplacement,
+						))
+
+						return []rule.RuleSuggestion{
+							{
+								Message:  buildErrorSuggestWrappingInPromiseMessage(callbackName),
+								FixesArr: fixes,
+							},
+						}
 					},
 				)
 			},

@@ -101,54 +101,58 @@ var JsxBooleanValueRule = rule.Rule{
 				if effectiveMode == "never" {
 					// In "never" mode: attribute should NOT have ={true}
 					if initializer != nil && isExpressionTrue(initializer) {
-						// Fix: remove the ={true} part
-						// The initializer starts at `=` and ends after `}`
-						nameEnd := nameNode.End()
-						initEnd := initializer.End()
-						fixRange := core.NewTextRange(nameEnd, initEnd)
-
-						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 							Id:          "omitBoolean",
 							Description: "Value must be omitted for boolean attribute `" + propName + "`",
-						}, rule.RuleFix{
-							Text:  "",
-							Range: fixRange,
+						}, func() []rule.RuleFix {
+							// Fix: remove the ={true} part
+							// The initializer starts at `=` and ends after `}`
+							return []rule.RuleFix{
+								{
+									Text:  "",
+									Range: core.NewTextRange(nameNode.End(), initializer.End()),
+								},
+							}
 						})
 					}
 
 					// In "never" mode with assumeUndefinedIsFalse: if ={false}, suggest removing the entire prop
 					if assumeUndefinedIsFalse && initializer != nil && isExpressionFalse(initializer) {
-						trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
-
-						// Also remove any leading whitespace before the attribute
-						text := ruleCtx.SourceFile.Text()
-						start := trimmed.Pos()
-						for start > 0 && (text[start-1] == ' ' || text[start-1] == '\t') {
-							start--
-						}
-						fixRange := core.NewTextRange(start, trimmed.End())
-
-						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 							Id:          "omitPropAndBoolean",
 							Description: "Value must be omitted for `false` attribute: `" + propName + "`",
-						}, rule.RuleFix{
-							Text:  "",
-							Range: fixRange,
+						}, func() []rule.RuleFix {
+							trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
+
+							// Also remove any leading whitespace before the attribute
+							text := ruleCtx.SourceFile.Text()
+							start := trimmed.Pos()
+							for start > 0 && (text[start-1] == ' ' || text[start-1] == '\t') {
+								start--
+							}
+							return []rule.RuleFix{
+								{
+									Text:  "",
+									Range: core.NewTextRange(start, trimmed.End()),
+								},
+							}
 						})
 					}
 				} else {
 					// In "always" mode: attribute should have ={true}
 					if initializer == nil {
-						// Fix: add ={true} after the attribute name
-						nameEnd := nameNode.End()
-						fixRange := core.NewTextRange(nameEnd, nameEnd)
-
-						ruleCtx.ReportNodeWithFixes(node, rule.RuleMessage{
+						ruleCtx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 							Id:          "setBoolean",
 							Description: "Value must be set for boolean attribute `" + propName + "`",
-						}, rule.RuleFix{
-							Text:  "={true}",
-							Range: fixRange,
+						}, func() []rule.RuleFix {
+							// Fix: add ={true} after the attribute name
+							nameEnd := nameNode.End()
+							return []rule.RuleFix{
+								{
+									Text:  "={true}",
+									Range: core.NewTextRange(nameEnd, nameEnd),
+								},
+							}
 						})
 					}
 				}

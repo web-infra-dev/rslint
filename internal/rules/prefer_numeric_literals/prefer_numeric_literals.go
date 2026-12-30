@@ -70,11 +70,13 @@ var PreferNumericLiteralsRule = rule.Rule{
 
 				functionName := utils.TrimmedNodeText(ruleCtx.SourceFile, ast.SkipParentheses(call.Expression))
 				msg := useLiteralMessage(radixInfo.system, functionName)
-				if fix := numericLiteralFix(ruleCtx, node, str, radixInfo); fix != nil {
-					ruleCtx.ReportNodeWithFixes(node, msg, *fix)
-					return
-				}
-				ruleCtx.ReportNode(node, msg)
+				ruleCtx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+					fix := numericLiteralFix(ruleCtx, node, str, radixInfo)
+					if fix == nil {
+						return nil
+					}
+					return []rule.RuleFix{*fix}
+				})
 			},
 		}
 	},

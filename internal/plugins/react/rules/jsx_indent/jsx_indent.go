@@ -62,16 +62,20 @@ var JsxIndentRule = rule.Rule{
 		// When `needed` is negative (reachable via a negative `indentSize`
 		// option such as `[-2]`), report the diagnostic without a fix —
 		// matching `reactutil.ReportIndentReplaceLeading`.
-		reportLiteral := func(node *ast.Node, needed, gotten int, fixed string) {
+		reportLiteral := func(node *ast.Node, needed, gotten int, buildFixed func() string) {
 			rawRange := core.NewTextRange(node.Pos(), node.End())
 			msg := reactutil.WrongIndentMessage(needed, gotten, indentType)
 			if needed < 0 {
 				ruleCtx.ReportRange(rawRange, msg)
 				return
 			}
-			ruleCtx.ReportRangeWithFixes(rawRange, msg, rule.RuleFix{
-				Text:  fixed,
-				Range: rawRange,
+			ruleCtx.ReportRangeWithDeferredFixes(rawRange, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{
+					{
+						Text:  buildFixed(),
+						Range: rawRange,
+					},
+				}
 			})
 		}
 
@@ -80,22 +84,24 @@ var JsxIndentRule = rule.Rule{
 		// the last line of the return; mirrors upstream's
 		// `replaceTextRange([lastNL, end])`.
 		reportReturn := func(node *ast.Node, needed, gotten int) {
-			indent := strings.Repeat(string(indentChar), needed)
-			trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
-			start := trimmed.Pos()
-			end := trimmed.End()
-			raw := text[start:end]
 			msg := reactutil.WrongIndentMessage(needed, gotten, indentType)
-			if !strings.Contains(raw, "\n") {
-				ruleCtx.ReportNode(node, msg)
-				return
-			}
-			lastNL := strings.LastIndex(raw, "\n")
-			lastLine := raw[lastNL:]
-			fixedLast := replaceFirstLeadingIndent(lastLine, indent)
-			ruleCtx.ReportNodeWithFixes(node, msg, rule.RuleFix{
-				Text:  fixedLast,
-				Range: core.NewTextRange(start+lastNL, end),
+			ruleCtx.ReportNodeWithDeferredFixes(node, msg, func() []rule.RuleFix {
+				trimmed := utils.TrimNodeTextRange(ruleCtx.SourceFile, node)
+				start := trimmed.Pos()
+				end := trimmed.End()
+				raw := text[start:end]
+				lastNL := strings.LastIndex(raw, "\n")
+				if lastNL < 0 {
+					return nil
+				}
+				indent := strings.Repeat(string(indentChar), needed)
+				fixedLast := replaceFirstLeadingIndent(raw[lastNL:], indent)
+				return []rule.RuleFix{
+					{
+						Text:  fixedLast,
+						Range: core.NewTextRange(start+lastNL, end),
+					},
+				}
 			})
 		}
 
@@ -104,11 +110,15 @@ var JsxIndentRule = rule.Rule{
 		// inside the attribute value). Mirrors upstream's
 		// `report(firstInLine, …)` — the diagnostic line/col reports on
 		// the anchor token, NOT on the JsxAttribute.
-		reportAttribute := func(anchorPos int, needed, gotten int, fixRange core.TextRange, fixText string) {
+		reportAttribute := func(anchorPos, lineStart, needed, gotten int) {
 			anchorRange := core.NewTextRange(anchorPos, anchorPos+1)
-			ruleCtx.ReportRangeWithFixes(anchorRange, reactutil.WrongIndentMessage(needed, gotten, indentType), rule.RuleFix{
-				Text:  fixText,
-				Range: fixRange,
+			ruleCtx.ReportRangeWithDeferredFixes(anchorRange, reactutil.WrongIndentMessage(needed, gotten, indentType), func() []rule.RuleFix {
+				return []rule.RuleFix{
+					{
+						Text:  strings.Repeat(string(indentChar), needed),
+						Range: core.NewTextRange(lineStart, anchorPos),
+					},
+				}
 			})
 		}
 
@@ -240,12 +250,17 @@ var JsxIndentRule = rule.Rule{
 				return
 			}
 			var fixedText string
-			if expected >= 0 {
-				indentStr := strings.Repeat(string(indentChar), expected)
-				fixedText = replaceLeadingIndentInText(value, indentStr)
+			fixedComputed := false
+			buildFixed := func() string {
+				if !fixedComputed {
+					indentStr := strings.Repeat(string(indentChar), expected)
+					fixedText = replaceLeadingIndentInText(value, indentStr)
+					fixedComputed = true
+				}
+				return fixedText
 			}
 			for _, actualIndent := range indents {
-				reportLiteral(node, expected, actualIndent, fixedText)
+				reportLiteral(node, expected, actualIndent, buildFixed)
 			}
 		}
 
@@ -493,9 +508,7 @@ var JsxIndentRule = rule.Rule{
 			if actualIndent == expectedIndent {
 				return
 			}
-			indentStr := strings.Repeat(string(indentChar), expectedIndent)
-			fixRange := core.NewTextRange(lineStart, anchorPos)
-			reportAttribute(anchorPos, expectedIndent, actualIndent, fixRange, indentStr)
+			reportAttribute(anchorPos, lineStart, expectedIndent, actualIndent)
 		}
 
 		handleJsxExpression := func(node *ast.Node) {
