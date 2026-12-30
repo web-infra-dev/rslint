@@ -52,7 +52,21 @@ import {
   type InternalWorkerTypeTransport,
   type WorkerTypeTransport,
 } from './type-service-bridge.js';
-import { getInternedEnvKey } from './plugin/attachments.js';
+import {
+  getInternedEnvKey,
+  hasMarkedOwnedFrameBuffers,
+  takeTransferableFrameBuffer,
+} from './plugin/attachments.js';
+
+function takeTransferableTaskFrame(task: LintTask): ArrayBuffer | undefined {
+  if (!hasMarkedOwnedFrameBuffers()) return undefined;
+  // Inspect own data descriptor without invoking any caller-defined getter on
+  // public tasks (so side-effecting getters still execute exactly once during
+  // structured clone).
+  const desc = Object.getOwnPropertyDescriptor(task, 'frame');
+  if (!desc || !('value' in desc)) return undefined;
+  return takeTransferableFrameBuffer(desc.value);
+}
 
 // ─── Configuration ─────────────────────────────────────────────────────
 
@@ -2860,12 +2874,18 @@ export class WorkerPool {
     try {
       const contextId = q.ruleContextId;
       if (contextId === undefined) {
-        slot.worker.postMessage({
-          kind: 'task',
+        const message = {
+          kind: 'task' as const,
           taskId,
           cancelSlot,
           request: task,
-        });
+        };
+        const transfer = takeTransferableTaskFrame(task);
+        if (transfer) {
+          slot.worker.postMessage(message, [transfer]);
+        } else {
+          slot.worker.postMessage(message);
+        }
       } else {
         const { configKey, cwd, rules, ...restRequest } = task;
         const langKey = getInternedEnvKey(restRequest.languageOptions);
@@ -2917,7 +2937,12 @@ export class WorkerPool {
             message.registerSettings = restRequest.settings;
           }
         }
-        slot.worker.postMessage(message);
+        const transfer = takeTransferableFrameBuffer(restRequest.frame);
+        if (transfer) {
+          slot.worker.postMessage(message, [transfer]);
+        } else {
+          slot.worker.postMessage(message);
+        }
         // A failed structured clone leaves the worker on its previous plan/tables.
         slot.ruleContextId = contextId;
         if (

@@ -57,7 +57,8 @@ export interface RpcSlotClient {
 
 export interface NativeBinding {
   MemoryArena: new () => MemoryArena;
-  readBytes(bytes: SharedBytes): Buffer;
+  readBytes(this: void, bytes: SharedBytes): Buffer;
+  readBytesInto?(this: void, bytes: SharedBytes, target: Uint8Array): number;
   RpcChannel?: new () => RpcChannel;
   RpcSlotClient?: new (
     channelId: number,

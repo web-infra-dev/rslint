@@ -200,13 +200,149 @@ export interface DecodedFrame {
   utf16ToByte?: number[];
   hasBOM: boolean;
   lineStarts: number[];
-  tokenTypes: Uint8Array;
-  tokenStarts: Uint32Array;
-  tokenEnds: Uint32Array;
+  readonly tokenTypes: Uint8Array;
+  readonly tokenStarts: Uint32Array;
+  readonly tokenEnds: Uint32Array;
   /** Owned copy of Go-projected comment triples `[kind, start, end, ...]`. */
-  commentData: Uint32Array;
+  readonly commentData: Uint32Array;
   /** Lazily materialized from `commentData` and `text` on first access. */
   readonly comments: FrameComment[];
+}
+
+export interface LazyTokenCommentSource {
+  readonly commentData: Uint32Array;
+  readonly parsedTokens: {
+    types: Uint8Array;
+    starts: Uint32Array;
+    ends: Uint32Array;
+  };
+}
+
+const EMPTY_NODES: ReadonlyArray<ESTreeNode | undefined> = Object.freeze([]);
+
+function decodePackedU32(
+  packed: Uint8Array | undefined,
+  relOffset: number,
+  count: number,
+): Uint32Array {
+  if (count === 0 || packed === undefined) return new Uint32Array(0);
+  const byteOffset = packed.byteOffset + relOffset;
+  if (IS_LITTLE_ENDIAN && (byteOffset & 3) === 0) {
+    return new Uint32Array(packed.buffer, byteOffset, count);
+  }
+  const out = new Uint32Array(count);
+  const view = new DataView(
+    packed.buffer,
+    packed.byteOffset,
+    packed.byteLength,
+  );
+  for (let i = 0; i < count; i++) {
+    out[i] = view.getUint32(relOffset + i * 4, true);
+  }
+  return out;
+}
+
+/**
+ * Compact owned backing for Go-projected token and comment columns.
+ * Holds only a single detached `Uint8Array` slice of the packed `[tokenTypes,
+ * tokenStarts, tokenEnds, commentData]` tail from the wire frame and exposes
+ * TypedArray views lazily on first access so files whose rules never query
+ * token or comment APIs avoid 4 eager TypedArray allocations and copies.
+ */
+class LazyTokenCommentStore implements LazyTokenCommentSource {
+  readonly #packed: Uint8Array | undefined;
+  readonly #tokenCount: number;
+  readonly #commentCount: number;
+  readonly #relTokenStarts: number;
+  readonly #relTokenEnds: number;
+  readonly #relComments: number;
+  #tokenTypes?: Uint8Array;
+  #tokenStarts?: Uint32Array;
+  #tokenEnds?: Uint32Array;
+  #commentData?: Uint32Array;
+  #parsedTokens?: {
+    types: Uint8Array;
+    starts: Uint32Array;
+    ends: Uint32Array;
+  };
+
+  constructor(
+    packed: Uint8Array | undefined,
+    tokenCount: number,
+    commentCount: number,
+    relTokenStarts: number,
+    relTokenEnds: number,
+    relComments: number,
+  ) {
+    this.#packed = packed;
+    this.#tokenCount = tokenCount;
+    this.#commentCount = commentCount;
+    this.#relTokenStarts = relTokenStarts;
+    this.#relTokenEnds = relTokenEnds;
+    this.#relComments = relComments;
+  }
+
+  get tokenTypes(): Uint8Array {
+    if (this.#tokenTypes === undefined) {
+      this.#tokenTypes =
+        this.#tokenCount === 0 || this.#packed === undefined
+          ? new Uint8Array(0)
+          : new Uint8Array(
+              this.#packed.buffer,
+              this.#packed.byteOffset,
+              this.#tokenCount,
+            );
+    }
+    return this.#tokenTypes;
+  }
+
+  get tokenStarts(): Uint32Array {
+    if (this.#tokenStarts === undefined) {
+      this.#tokenStarts = decodePackedU32(
+        this.#packed,
+        this.#relTokenStarts,
+        this.#tokenCount,
+      );
+    }
+    return this.#tokenStarts;
+  }
+
+  get tokenEnds(): Uint32Array {
+    if (this.#tokenEnds === undefined) {
+      this.#tokenEnds = decodePackedU32(
+        this.#packed,
+        this.#relTokenEnds,
+        this.#tokenCount,
+      );
+    }
+    return this.#tokenEnds;
+  }
+
+  get commentData(): Uint32Array {
+    if (this.#commentData === undefined) {
+      this.#commentData = decodePackedU32(
+        this.#packed,
+        this.#relComments,
+        this.#commentCount * 3,
+      );
+    }
+    return this.#commentData;
+  }
+
+  get parsedTokens(): {
+    types: Uint8Array;
+    starts: Uint32Array;
+    ends: Uint32Array;
+  } {
+    if (this.#parsedTokens === undefined) {
+      this.#parsedTokens = {
+        types: this.tokenTypes,
+        starts: this.tokenStarts,
+        ends: this.tokenEnds,
+      };
+    }
+    return this.#parsedTokens;
+  }
 }
 
 function materializeFrameComments(
@@ -236,9 +372,9 @@ function materializeFrameComments(
   return out;
 }
 
-// Implement DecodedFrame with a module-level prototype getter so production
-// bundlers cannot inline `get comments()` into `decodeFrame` and capture the
-// input ArrayBuffer or decoder scratch inside V8's closure context.
+// Implement DecodedFrame with module-level prototype getters so production
+// bundlers cannot inline getters into `decodeFrame` and capture the input
+// ArrayBuffer or decoder scratch inside V8's closure context.
 class DecodedFrameImpl implements DecodedFrame {
   ast: ESTreeNode;
   nodes: ReadonlyArray<ESTreeNode | undefined>;
@@ -246,10 +382,7 @@ class DecodedFrameImpl implements DecodedFrame {
   utf16ToByte?: number[];
   hasBOM: boolean;
   lineStarts: number[];
-  tokenTypes: Uint8Array;
-  tokenStarts: Uint32Array;
-  tokenEnds: Uint32Array;
-  commentData: Uint32Array;
+  readonly #tokenComments: LazyTokenCommentStore;
   #cachedComments?: FrameComment[];
 
   constructor(
@@ -259,10 +392,7 @@ class DecodedFrameImpl implements DecodedFrame {
     utf16ToByte: number[] | undefined,
     hasBOM: boolean,
     lineStarts: number[],
-    tokenTypes: Uint8Array,
-    tokenStarts: Uint32Array,
-    tokenEnds: Uint32Array,
-    commentData: Uint32Array,
+    tokenComments: LazyTokenCommentStore,
   ) {
     this.ast = ast;
     this.nodes = nodes;
@@ -270,10 +400,23 @@ class DecodedFrameImpl implements DecodedFrame {
     this.utf16ToByte = utf16ToByte;
     this.hasBOM = hasBOM;
     this.lineStarts = lineStarts;
-    this.tokenTypes = tokenTypes;
-    this.tokenStarts = tokenStarts;
-    this.tokenEnds = tokenEnds;
-    this.commentData = commentData;
+    this.#tokenComments = tokenComments;
+  }
+
+  get tokenTypes(): Uint8Array {
+    return this.#tokenComments.tokenTypes;
+  }
+
+  get tokenStarts(): Uint32Array {
+    return this.#tokenComments.tokenStarts;
+  }
+
+  get tokenEnds(): Uint32Array {
+    return this.#tokenComments.tokenEnds;
+  }
+
+  get commentData(): Uint32Array {
+    return this.#tokenComments.commentData;
   }
 
   get comments(): FrameComment[] {
@@ -285,6 +428,47 @@ class DecodedFrameImpl implements DecodedFrame {
     }
     return this.#cachedComments;
   }
+
+  getTokenCommentSource(): LazyTokenCommentSource {
+    return this.#tokenComments;
+  }
+}
+
+/**
+ * Extract the detached lazy token/comment backing from a decoded frame so
+ * `SourceCode` can materialize token/comment views on demand without retaining
+ * `DecodedFrame` or its dense `nodes` table.
+ */
+export function getFrameTokenCommentSource(
+  frame: DecodedFrame,
+): LazyTokenCommentSource {
+  if (frame instanceof DecodedFrameImpl) {
+    return frame.getTokenCommentSource();
+  }
+  return {
+    get commentData(): Uint32Array {
+      return frame.commentData;
+    },
+    get parsedTokens(): {
+      types: Uint8Array;
+      starts: Uint32Array;
+      ends: Uint32Array;
+    } {
+      return {
+        types: frame.tokenTypes,
+        starts: frame.tokenStarts,
+        ends: frame.tokenEnds,
+      };
+    },
+  };
+}
+
+/**
+ * Release the dense flat `nodes` array reference on a decoded frame once no
+ * live `parserServices` / origin-map handle can still query it.
+ */
+export function releaseFrameNodes(frame: DecodedFrame): void {
+  frame.nodes = EMPTY_NODES;
 }
 
 function linkChild(child: FrameNode | null, parent: FrameNode): void {
@@ -528,13 +712,6 @@ export function decodeFrame(
     : null;
   const listsU32 = aligned
     ? new Uint32Array(bytes.buffer, bytes.byteOffset + lists, listWords)
-    : null;
-  const commentsU32 = aligned
-    ? new Uint32Array(
-        bytes.buffer,
-        bytes.byteOffset + commentsOffset,
-        commentCount * 3,
-      )
     : null;
   const nodes = new Array<FrameNode>(count + 1);
   const stringData = Buffer.from(
@@ -1805,47 +1982,17 @@ export function decodeFrame(
   }
   // ESLint sets `Program.parent = null` (Traverser starts at `_traverse(ast, null)`).
   nodes[root].parent = null;
-  const tokenTypes = new Uint8Array(tokenCount),
-    tokenStarts = new Uint32Array(tokenCount),
-    tokenEnds = new Uint32Array(tokenCount);
-  tokenTypes.set(
-    bytes.subarray(tokenTypesOffset, tokenTypesOffset + tokenCount),
-  );
-  if (IS_LITTLE_ENDIAN && (bytes.byteOffset + tokenStartsOffset) % 4 === 0) {
-    tokenStarts.set(
-      new Uint32Array(
-        bytes.buffer,
-        bytes.byteOffset + tokenStartsOffset,
-        tokenCount,
-      ),
-    );
-    tokenEnds.set(
-      new Uint32Array(
-        bytes.buffer,
-        bytes.byteOffset + tokenEndsOffset,
-        tokenCount,
-      ),
-    );
-  } else {
-    for (let index = 0; index < tokenCount; index++) {
-      poll(index);
-      tokenStarts[index] = view.getUint32(tokenStartsOffset + index * 4, true);
-      tokenEnds[index] = view.getUint32(tokenEndsOffset + index * 4, true);
-    }
-  }
-  const commentData = new Uint32Array(commentCount * 3);
-  if (commentsU32) {
-    commentData.set(commentsU32);
-  } else {
-    for (let index = 0; index < commentCount; index++) {
-      poll(index);
-      const base = commentsOffset + index * 12;
-      const cIdx = index * 3;
-      commentData[cIdx] = view.getUint32(base, true);
-      commentData[cIdx + 1] = view.getUint32(base + 4, true);
-      commentData[cIdx + 2] = view.getUint32(base + 8, true);
-    }
-  }
+  // Copy only the contiguous packed token+comment tail into a single detached
+  // Uint8Array copy so overwriting a reusable SHM scratch buffer or Node Buffer
+  // (or GC'ing the input frame buffer) cannot corrupt lazy token/comment views,
+  // while files that never query tokens or comments pay zero TypedArray view
+  // allocations. Use `new Uint8Array(bytes.subarray(...))` rather than
+  // `bytes.slice(...)` because Node's `Buffer.prototype.slice` returns a shared
+  // view over the input backing store instead of copying.
+  const packedTokenComments =
+    tokenCount === 0 && commentCount === 0
+      ? undefined
+      : new Uint8Array(bytes.subarray(tokenTypesOffset, source));
   checkFrameCancellation(cancelFlag);
   return new DecodedFrameImpl(
     nodes[root],
@@ -1854,9 +2001,13 @@ export function decodeFrame(
     utf16ToByte,
     (flags & FLAG_HAS_BOM) !== 0,
     lineStarts,
-    tokenTypes,
-    tokenStarts,
-    tokenEnds,
-    commentData,
+    new LazyTokenCommentStore(
+      packedTokenComments,
+      tokenCount,
+      commentCount,
+      tokenStartsOffset - tokenTypesOffset,
+      tokenEndsOffset - tokenTypesOffset,
+      commentsOffset - tokenTypesOffset,
+    ),
   );
 }

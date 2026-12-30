@@ -38,7 +38,10 @@ import {
   createUtf16ToByteMapper,
   offsetToLineColumn,
 } from '../../../src/languages/js/positions.js';
-import { decodeFrame } from '../../../src/languages/js/frame.js';
+import {
+  decodeFrame,
+  releaseFrameNodes,
+} from '../../../src/languages/js/frame.js';
 import {
   FRAME_FALLBACK_CHILD_KEYS,
   FRAME_SCHEMAS,
@@ -1511,5 +1514,173 @@ describe('createLineCursor and decodeFrame bulk token copy', () => {
     expect(decoded.comments).toEqual([
       { type: 'Line', value: ' keep me', start: 0, end: 10 },
     ]);
+  });
+
+  test('decodeFrame lazy token/comment columns survive scratch overwrite, unaligned stringBytes, and empty/comment-only frames', () => {
+    const buildWithTokensAndComments = (
+      source: string,
+      tokens: Array<{ type: number; start: number; end: number }>,
+      comments: Array<{ kind: number; start: number; end: number }>,
+      extraUnalignedStringBytes = 0,
+    ): Uint8Array => {
+      const srcBytes = Buffer.from(source, 'utf8');
+      const count = 1;
+      const valueCount = 2;
+      const listWords = 1;
+      const align4 = (n: number) => Math.ceil(n / 4) * 4;
+      const typesOff = 40;
+      const startsOff = align4(typesOff + count * 2);
+      const endsOff = startsOff + count * 4;
+      const valueStartsOff = endsOff + count * 4;
+      const valuesOff = valueStartsOff + count * 4;
+      const listsOff = valuesOff + valueCount * 4;
+      const stringsOff = listsOff + listWords * 4;
+      const tokenTypesOff = stringsOff + extraUnalignedStringBytes;
+      const tokenStartsOff = align4(tokenTypesOff + tokens.length);
+      const tokenEndsOff = tokenStartsOff + tokens.length * 4;
+      const commentsOff = tokenEndsOff + tokens.length * 4;
+      const sourceOff = commentsOff + comments.length * 12;
+
+      const raw = new Uint8Array(sourceOff + srcBytes.length);
+      const dv = new DataView(raw.buffer);
+      dv.setUint32(0, 2, true); // FLAG_STRICT_POST_ORDER
+      dv.setUint32(4, 1, true); // root = 1
+      dv.setUint32(8, count, true);
+      dv.setUint32(12, valueCount, true);
+      dv.setUint32(16, listWords, true);
+      dv.setUint32(24, extraUnalignedStringBytes, true);
+      dv.setUint32(32, tokens.length, true);
+      dv.setUint32(36, comments.length, true);
+      dv.setUint16(typesOff, 0, true); // Program
+      dv.setUint32(startsOff, 0, true);
+      dv.setUint32(endsOff, source.length, true);
+      dv.setUint32(valueStartsOff, 0, true);
+      dv.setUint32(valuesOff, (2 << 29) | 0, true);
+      dv.setUint32(valuesOff + 4, 7 << 29, true);
+      dv.setUint32(listsOff, 0, true);
+      for (let i = 0; i < tokens.length; i++) {
+        raw[tokenTypesOff + i] = tokens[i].type;
+        dv.setUint32(tokenStartsOff + i * 4, tokens[i].start, true);
+        dv.setUint32(tokenEndsOff + i * 4, tokens[i].end, true);
+      }
+      for (let i = 0; i < comments.length; i++) {
+        dv.setUint32(commentsOff + i * 12, comments[i].kind, true);
+        dv.setUint32(commentsOff + i * 12 + 4, comments[i].start, true);
+        dv.setUint32(commentsOff + i * 12 + 8, comments[i].end, true);
+      }
+      raw.set(srcBytes, sourceOff);
+      return raw;
+    };
+
+    // Simulate a single shared scratch buffer overwritten by two sequential frames.
+    const frameA = buildWithTokensAndComments(
+      '// first\nconst a = 1;',
+      [
+        { type: 1, start: 9, end: 14 },
+        { type: 0, start: 15, end: 16 },
+        { type: 4, start: 19, end: 20 },
+      ],
+      [{ kind: 0, start: 0, end: 8 }],
+    );
+    const frameB = buildWithTokensAndComments(
+      '/* second */ let b = 2;',
+      [
+        { type: 1, start: 13, end: 16 },
+        { type: 0, start: 17, end: 18 },
+      ],
+      [{ kind: 1, start: 0, end: 12 }],
+    );
+    const scratch = new Uint8Array(Math.max(frameA.length, frameB.length));
+    scratch.set(frameA);
+    const decodedA = decodeFrame(scratch.subarray(0, frameA.length));
+    // Overwrite scratch with frame B BEFORE accessing any lazy getter on decodedA.
+    scratch.fill(0xff);
+    scratch.set(frameB);
+    const decodedB = decodeFrame(scratch.subarray(0, frameB.length));
+    scratch.fill(0);
+
+    // Lazy getters must be cached and completely detached from scratch.
+    expect(decodedA.tokenTypes).toBe(decodedA.tokenTypes);
+    expect(decodedA.tokenStarts).toBe(decodedA.tokenStarts);
+    expect(decodedA.tokenEnds).toBe(decodedA.tokenEnds);
+    expect(decodedA.commentData).toBe(decodedA.commentData);
+    expect([...decodedA.tokenTypes]).toEqual([1, 0, 4]);
+    expect([...decodedA.tokenStarts]).toEqual([9, 15, 19]);
+    expect([...decodedA.tokenEnds]).toEqual([14, 16, 20]);
+    expect([...decodedA.commentData]).toEqual([0, 0, 8]);
+    expect(decodedA.comments).toEqual([
+      { type: 'Line', value: ' first', start: 0, end: 8 },
+    ]);
+
+    expect([...decodedB.tokenTypes]).toEqual([1, 0]);
+    expect([...decodedB.tokenStarts]).toEqual([13, 17]);
+    expect([...decodedB.tokenEnds]).toEqual([16, 18]);
+    expect([...decodedB.commentData]).toEqual([1, 0, 12]);
+    expect(decodedB.comments).toEqual([
+      { type: 'Block', value: ' second ', start: 0, end: 12 },
+    ]);
+
+    // Unaligned tokenTypesOffset (extraUnalignedStringBytes = 1) falls back via DataView.
+    const unalignedStringsFrame = buildWithTokensAndComments(
+      '// u\nlet x;',
+      [
+        { type: 1, start: 5, end: 8 },
+        { type: 0, start: 9, end: 10 },
+      ],
+      [{ kind: 0, start: 0, end: 4 }],
+      1,
+    );
+    const decodedUnaligned = decodeFrame(unalignedStringsFrame);
+    unalignedStringsFrame.fill(0);
+    expect([...decodedUnaligned.tokenTypes]).toEqual([1, 0]);
+    expect([...decodedUnaligned.tokenStarts]).toEqual([5, 9]);
+    expect([...decodedUnaligned.tokenEnds]).toEqual([8, 10]);
+    expect([...decodedUnaligned.commentData]).toEqual([0, 0, 4]);
+    expect(decodedUnaligned.comments).toEqual([
+      { type: 'Line', value: ' u', start: 0, end: 4 },
+    ]);
+
+    // Empty token+comment frame and comment-only frame.
+    const emptyDecoded = decodeFrame(buildWithTokensAndComments('', [], []));
+    expect(emptyDecoded.tokenTypes.length).toBe(0);
+    expect(emptyDecoded.tokenStarts.length).toBe(0);
+    expect(emptyDecoded.tokenEnds.length).toBe(0);
+    expect(emptyDecoded.commentData.length).toBe(0);
+    expect(emptyDecoded.comments).toEqual([]);
+
+    const commentOnly = decodeFrame(
+      buildWithTokensAndComments(
+        '// solo',
+        [],
+        [{ kind: 0, start: 0, end: 7 }],
+      ),
+    );
+    expect(commentOnly.tokenTypes.length).toBe(0);
+    expect([...commentOnly.commentData]).toEqual([0, 0, 7]);
+    expect(commentOnly.comments).toEqual([
+      { type: 'Line', value: ' solo', start: 0, end: 7 },
+    ]);
+
+    // Node.js Buffer inputs must also detach their lazy packed token/comment store
+    // (Buffer.prototype.slice returns a shared view, unlike Uint8Array.prototype.slice).
+    const nodeBuf = Buffer.from(frameA);
+    const decodedFromNodeBuf = decodeFrame(nodeBuf);
+    nodeBuf.fill(0);
+    expect(decodedFromNodeBuf.tokenTypes.buffer).not.toBe(nodeBuf.buffer);
+    expect([...decodedFromNodeBuf.tokenTypes]).toEqual([1, 0, 4]);
+    expect([...decodedFromNodeBuf.tokenStarts]).toEqual([9, 15, 19]);
+    expect([...decodedFromNodeBuf.tokenEnds]).toEqual([14, 16, 20]);
+    expect([...decodedFromNodeBuf.commentData]).toEqual([0, 0, 8]);
+    expect(decodedFromNodeBuf.comments).toEqual([
+      { type: 'Line', value: ' first', start: 0, end: 8 },
+    ]);
+
+    // releaseFrameNodes drops the reference on DecodedFrame without mutating retained arrays.
+    const retainedNodes = decodedA.nodes;
+    expect(retainedNodes.length).toBe(2);
+    releaseFrameNodes(decodedA);
+    expect(decodedA.nodes.length).toBe(0);
+    expect(retainedNodes.length).toBe(2);
+    expect(retainedNodes[1]).toBe(decodedA.ast);
   });
 });

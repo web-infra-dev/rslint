@@ -1,11 +1,17 @@
 import { types } from 'node:util';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { describe, test, expect, rs } from 'rstack/test';
 import { makeMinimalProgramFrame } from '../program-frame.js';
 import {
   lintFile,
   lintFileWithContext,
   prepareLintContext,
+  resetShmScratchForTests,
 } from '../../../src/eslint-plugin/linter/ecma-language-plugin.js';
+import { getNativeBinding } from '../../../src/native/binding.js';
+import type { SharedBytes } from '../../../src/native/types.js';
+import type { SourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
 import {
   applyDeclaredGlobals,
   clonePlainGlobals,
@@ -1085,5 +1091,457 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(res.cancelled).toBe(true);
     expect(res.diagnostics).toEqual([]);
     expect(res.fixes).toEqual([]);
+  });
+});
+
+function makeProgramFrameWithTokensAndComments(
+  source: string,
+  tokens: Array<{ type: number; start: number; end: number }>,
+  comments: Array<{ kind: number; start: number; end: number }>,
+): Uint8Array {
+  const srcBytes = Buffer.from(source, 'utf8');
+  const count = 1;
+  const valueCount = 3;
+  const listWords = 1;
+  const align4 = (n: number) => Math.ceil(n / 4) * 4;
+  const typesOff = 40;
+  const startsOff = align4(typesOff + count * 2);
+  const endsOff = startsOff + count * 4;
+  const valueStartsOff = endsOff + count * 4;
+  const valuesOff = valueStartsOff + count * 4;
+  const listsOff = valuesOff + valueCount * 4;
+  const tokenTypesOff = listsOff + listWords * 4;
+  const tokenStartsOff = align4(tokenTypesOff + tokens.length);
+  const tokenEndsOff = tokenStartsOff + tokens.length * 4;
+  const commentsOff = tokenEndsOff + tokens.length * 4;
+  const sourceOff = commentsOff + comments.length * 12;
+
+  const raw = new Uint8Array(sourceOff + srcBytes.length);
+  const view = new DataView(raw.buffer);
+  view.setUint32(0, 2, true); // FLAG_STRICT_POST_ORDER
+  view.setUint32(4, 1, true); // root = 1
+  view.setUint32(8, count, true);
+  view.setUint32(12, valueCount, true);
+  view.setUint32(16, listWords, true);
+  view.setUint32(32, tokens.length, true);
+  view.setUint32(36, comments.length, true);
+  view.setUint16(typesOff, 0, true); // Program
+  view.setUint32(startsOff, 0, true);
+  view.setUint32(endsOff, source.length, true);
+  view.setUint32(valueStartsOff, 0, true);
+  view.setUint32(valuesOff, (2 << 29) | 0, true); // body = []
+  view.setUint32(valuesOff + 4, 7 << 29, true);
+  view.setUint32(valuesOff + 8, 7 << 29, true);
+  view.setUint32(listsOff, 0, true);
+  for (let i = 0; i < tokens.length; i++) {
+    raw[tokenTypesOff + i] = tokens[i].type;
+    view.setUint32(tokenStartsOff + i * 4, tokens[i].start, true);
+    view.setUint32(tokenEndsOff + i * 4, tokens[i].end, true);
+  }
+  for (let i = 0; i < comments.length; i++) {
+    view.setUint32(commentsOff + i * 12, comments[i].kind, true);
+    view.setUint32(commentsOff + i * 12 + 4, comments[i].start, true);
+    view.setUint32(commentsOff + i * 12 + 8, comments[i].end, true);
+  }
+  raw.set(srcBytes, sourceOff);
+  return raw;
+}
+
+describe('SHM scratch buffer, readBytesInto fallback, lazy token parity, and frame.nodes release', () => {
+  test('native readBytesInto validates target types and invalid/revoked leases', () => {
+    const binding = getNativeBinding();
+    expect(typeof binding.readBytesInto).toBe('function');
+    const bad: SharedBytes = { lease: 0xffff_ffff, offset: 0, length: 4 };
+    expect(() => binding.readBytesInto!(bad, new Uint8Array(8))).toThrow(
+      /invalid or expired shared bytes/,
+    );
+    expect(() => binding.readBytesInto!(bad, new Uint8Array(0))).toThrow(
+      /invalid or expired shared bytes/,
+    );
+    expect(() =>
+      binding.readBytesInto!(bad, new Int32Array(4) as unknown as Uint8Array),
+    ).toThrow(/Uint8Array/);
+    expect(() =>
+      binding.readBytesInto!(bad, new Uint8Array(new SharedArrayBuffer(8))),
+    ).toThrow(/ArrayBuffer/);
+    expect(() =>
+      binding.readBytesInto!(bad, null as unknown as Uint8Array),
+    ).toThrow(/Uint8Array/);
+
+    // Empty-lease registration (0-byte payload) succeeds through real N-API.
+    const arena = new binding.MemoryArena();
+    try {
+      arena.configure({
+        version: 1,
+        slotCount: 1,
+        slotSize: 4096,
+        headerSize: 4096,
+        publicationStride: 16,
+      });
+      const lease = arena.register([{ slot: 0, generation: 1, length: 0 }]);
+      expect(
+        binding.readBytesInto!(
+          { lease, offset: 0, length: 0 },
+          new Uint8Array(0),
+        ),
+      ).toBe(0);
+      const sentinel = new Uint8Array([9, 8, 7, 6]);
+      expect(
+        binding.readBytesInto!(
+          { lease, offset: 0, length: 0 },
+          sentinel.subarray(1, 3),
+        ),
+      ).toBe(0);
+      expect([...sentinel]).toEqual([9, 8, 7, 6]);
+      expect(arena.release(lease)).toBe(true);
+      expect(() =>
+        binding.readBytesInto!(
+          { lease, offset: 0, length: 0 },
+          new Uint8Array(0),
+        ),
+      ).toThrow(/invalid or expired shared bytes/);
+    } finally {
+      arena.close();
+    }
+  });
+
+  test('reuses scratch buffer across SharedBytes files, grows, avoids pinning giant buffers, and preserves lazy token/comment parity', async () => {
+    v8.setFlagsFromString('--expose_gc');
+    const triggerGC = vm.runInNewContext('gc') as () => void;
+
+    const binding = getNativeBinding();
+    const originalReadBytesInto = binding.readBytesInto;
+    resetShmScratchForTests();
+
+    const frame1 = makeProgramFrameWithTokensAndComments(
+      '// alpha\nconst a = 1;',
+      [
+        { type: 1, start: 9, end: 14 },
+        { type: 0, start: 15, end: 16 },
+        { type: 4, start: 19, end: 20 },
+      ],
+      [{ kind: 0, start: 0, end: 8 }],
+    );
+    const frame2 = makeProgramFrameWithTokensAndComments(
+      '/* beta */ let b = 2;',
+      [
+        { type: 1, start: 11, end: 14 },
+        { type: 0, start: 15, end: 16 },
+      ],
+      [{ kind: 1, start: 0, end: 10 }],
+    );
+    const mediumText = `// medium\n${' '.repeat(90 * 1024)}`;
+    const mediumFrame = makeProgramFrameWithTokensAndComments(
+      mediumText,
+      [],
+      [{ kind: 0, start: 0, end: 9 }],
+    );
+    const giantText = `// giant\n${' '.repeat(2 * 1024 * 1024 + 8192)}`;
+    const giantFrame = makeProgramFrameWithTokensAndComments(
+      giantText,
+      [],
+      [{ kind: 0, start: 0, end: 8 }],
+    );
+
+    const payloads = new Map<number, Uint8Array>([
+      [1, frame1],
+      [2, frame2],
+      [3, mediumFrame],
+      [4, giantFrame],
+    ]);
+
+    const seenTargets: Array<{
+      lease: number;
+      target: Uint8Array;
+      len: number;
+    }> = [];
+    let giantBufferRef: WeakRef<ArrayBuffer> | undefined;
+
+    binding.readBytesInto = (bytes, target) => {
+      const payload = payloads.get(bytes.lease);
+      if (!payload) {
+        throw new Error('invalid or expired shared bytes');
+      }
+      seenTargets.push({
+        lease: bytes.lease,
+        target,
+        len: target.byteLength,
+      });
+      if (target.byteLength < payload.byteLength) {
+        return -payload.byteLength;
+      }
+      if (bytes.lease === 4) {
+        giantBufferRef = new WeakRef(target.buffer);
+      }
+      target.set(payload);
+      return payload.byteLength;
+    };
+
+    const capturedSourceCodes: SourceCode[] = [];
+    const captureRule = {
+      create(ctx: { sourceCode: SourceCode }) {
+        capturedSourceCodes.push(ctx.sourceCode);
+        return {};
+      },
+    };
+    const loadedPlugins = {
+      plugins: [],
+      rules: new Map<string, unknown>([['test/capture', captureRule]]),
+    };
+
+    const runShared = (lease: number, lengthHint: number) =>
+      lintFile(
+        {
+          filePath: `f${lease}.js`,
+          frame: { lease, offset: 0, length: lengthHint },
+          rules: { 'test/capture': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        loadedPlugins,
+      );
+
+    try {
+      // File 1 and File 2 fit inside initial 64 KiB scratch and reuse the exact same Uint8Array.
+      expect(runShared(1, frame1.byteLength).parseError).toBeUndefined();
+      expect(runShared(2, frame2.byteLength).parseError).toBeUndefined();
+      expect(seenTargets).toHaveLength(2);
+      expect(seenTargets[0].len).toBe(64 * 1024);
+      expect(seenTargets[1].target).toBe(seenTargets[0].target);
+
+      // File 3 (~90 KiB) grows the scratch to 128 KiB and subsequent small files reuse it.
+      expect(runShared(3, mediumFrame.byteLength).parseError).toBeUndefined();
+      expect(seenTargets).toHaveLength(3);
+      expect(seenTargets[2].len).toBe(128 * 1024);
+      expect(seenTargets[2].target).not.toBe(seenTargets[0].target);
+
+      // File 4 (> 2 MiB giant file) probes with existing 128 KiB scratch (-required),
+      // allocates a temporary exact-size buffer, and does NOT pin it in shmScratch.
+      const runGiant = () => runShared(4, giantFrame.byteLength);
+      expect(runGiant().parseError).toBeUndefined();
+      expect(seenTargets).toHaveLength(5);
+      expect(seenTargets[3].target).toBe(seenTargets[2].target); // probe
+      expect(seenTargets[4].len).toBe(giantFrame.byteLength); // one-shot giant buffer
+
+      // Next small file reuses the retained 128 KiB scratch (not the > 2 MiB buffer).
+      expect(runShared(1, frame1.byteLength).parseError).toBeUndefined();
+      expect(seenTargets).toHaveLength(6);
+      expect(seenTargets[5].target).toBe(seenTargets[2].target);
+      expect(seenTargets[5].len).toBe(128 * 1024);
+
+      // Clear our test log's strong ref to the giant target so GC can collect it.
+      seenTargets.length = 0;
+      expect(giantBufferRef).toBeDefined();
+      for (let i = 0; i < 5 && giantBufferRef!.deref() !== undefined; i++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        triggerGC();
+      }
+      expect(giantBufferRef!.deref()).toBeUndefined();
+
+      // Invalid lease with huge length fails in probe without allocating 2 GiB.
+      const badHuge = runShared(999, 0x7fff_ffff);
+      expect(badHuge.parseError).toContain('invalid or expired shared bytes');
+
+      // Now lazily query tokens and comments on captured SourceCodes AFTER
+      // sequential files have overwritten the shared scratch buffer multiple times!
+      const sc1 = capturedSourceCodes[0];
+      const sc2 = capturedSourceCodes[1];
+      const sc3 = capturedSourceCodes[2];
+      const sc4 = capturedSourceCodes[3];
+      expect(
+        sc1.getTokens(sc1.ast).map((t) => [t.type, t.value, t.range]),
+      ).toEqual([
+        ['Keyword', 'const', [9, 14]],
+        ['Identifier', 'a', [15, 16]],
+        ['Numeric', '1', [19, 20]],
+      ]);
+      expect(
+        sc1.getAllComments().map((c) => [c.type, c.value, c.range]),
+      ).toEqual([['Line', ' alpha', [0, 8]]]);
+      expect(
+        sc2.getTokens(sc2.ast).map((t) => [t.type, t.value, t.range]),
+      ).toEqual([
+        ['Keyword', 'let', [11, 14]],
+        ['Identifier', 'b', [15, 16]],
+      ]);
+      expect(
+        sc2.getAllComments().map((c) => [c.type, c.value, c.range]),
+      ).toEqual([['Block', ' beta ', [0, 10]]]);
+      expect(sc3.getAllComments().map((c) => c.value)).toEqual([' medium']);
+      expect(sc4.getAllComments().map((c) => c.value)).toEqual([' giant']);
+    } finally {
+      binding.readBytesInto = originalReadBytesInto;
+      resetShmScratchForTests();
+    }
+  });
+
+  test('falls back transparently to readBytes when readBytesInto is absent on NativeBinding', () => {
+    const binding = getNativeBinding();
+    const originalReadBytesInto = binding.readBytesInto;
+    const originalReadBytes = binding.readBytes;
+    resetShmScratchForTests();
+
+    const frame = makeProgramFrameWithTokensAndComments(
+      '// fallback\nconst z = 7;',
+      [{ type: 1, start: 12, end: 17 }],
+      [{ kind: 0, start: 0, end: 11 }],
+    );
+    let readBytesCalls = 0;
+
+    try {
+      binding.readBytesInto = undefined;
+      binding.readBytes = (bytes) => {
+        readBytesCalls++;
+        expect(bytes).toEqual({
+          lease: 77,
+          offset: 0,
+          length: frame.byteLength,
+        });
+        return Buffer.from(frame);
+      };
+
+      const seen: string[] = [];
+      const rule = {
+        create(ctx: { sourceCode: SourceCode }) {
+          return {
+            Program(node: unknown) {
+              seen.push(
+                `${ctx.sourceCode.getTokens(node as never)[0]?.value}|${ctx.sourceCode.getAllComments()[0]?.value}`,
+              );
+            },
+          };
+        },
+      };
+      const res = lintFile(
+        {
+          filePath: 'fallback.js',
+          frame: { lease: 77, offset: 0, length: frame.byteLength },
+          rules: { 'test/fb': { options: [] } },
+          collectFixes: false,
+          suggestionsMode: 'off',
+        },
+        { plugins: [], rules: new Map([['test/fb', rule]]) },
+      );
+      expect(res.parseError).toBeUndefined();
+      expect(readBytesCalls).toBe(1);
+      expect(seen).toEqual(['const| fallback']);
+    } finally {
+      binding.readBytesInto = originalReadBytesInto;
+      binding.readBytes = originalReadBytes;
+      resetShmScratchForTests();
+    }
+  });
+
+  test('detaches lazy tokens and comments from Node.js Buffer inputs overwritten after lintFile', () => {
+    const raw = makeProgramFrameWithTokensAndComments(
+      '// node-buf\nconst k = 42;',
+      [
+        { type: 1, start: 12, end: 17 },
+        { type: 0, start: 18, end: 19 },
+        { type: 4, start: 22, end: 24 },
+      ],
+      [{ kind: 0, start: 0, end: 11 }],
+    );
+    const nodeBuf = Buffer.from(raw);
+    let capturedSourceCode: SourceCode | undefined;
+    const captureRule = {
+      create(ctx: { sourceCode: SourceCode }) {
+        capturedSourceCode = ctx.sourceCode;
+        return {};
+      },
+    };
+    const res = lintFile(
+      {
+        filePath: 'node-buf.js',
+        frame: nodeBuf,
+        rules: { 'test/capture': { options: [] } },
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      { plugins: [], rules: new Map([['test/capture', captureRule]]) },
+    );
+    expect(res.parseError).toBeUndefined();
+    // Overwrite the caller-supplied Node.js Buffer BEFORE any lazy token/comment query.
+    nodeBuf.fill(0);
+    expect(capturedSourceCode).toBeDefined();
+    expect(
+      capturedSourceCode!
+        .getTokens(capturedSourceCode!.ast)
+        .map((t) => [t.type, t.value, t.range]),
+    ).toEqual([
+      ['Keyword', 'const', [12, 17]],
+      ['Identifier', 'k', [18, 19]],
+      ['Numeric', '42', [22, 24]],
+    ]);
+    expect(
+      capturedSourceCode!
+        .getAllComments()
+        .map((c) => [c.type, c.value, c.range]),
+    ).toEqual([['Line', ' node-buf', [0, 11]]]);
+  });
+
+  test('does not mutate frame.nodes once frame is exposed to a public parserServices callback', () => {
+    const frame = makeProgramFrameWithTokensAndComments('const n = 1;', [], []);
+    const loaded = { plugins: [], rules: new Map() };
+
+    // A services callback that freezes `frame` must not cause TypeError during cleanup.
+    let frozenFrame: ReturnType<typeof decodeFrame> | undefined;
+    const resFrozen = lintFile(
+      {
+        filePath: 'frozen-services.ts',
+        frame,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+      (decoded) => {
+        frozenFrame = Object.freeze(decoded);
+        return {};
+      },
+    );
+    expect(resFrozen.parseError).toBeUndefined();
+    expect(frozenFrame?.nodes.length).toBe(2);
+    expect(frozenFrame?.nodes[1]).toBe(frozenFrame?.ast);
+
+    // If a services callback freezes `frame` and then throws, the original service
+    // error must surface cleanly without being masked by a TypeError.
+    const resFrozenThrow = lintFile(
+      {
+        filePath: 'frozen-throw.ts',
+        frame,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+      (decoded) => {
+        Object.freeze(decoded);
+        throw new Error('custom services failure');
+      },
+    );
+    expect(resFrozenThrow.parseError).toBe(
+      'parser services: custom services failure',
+    );
+
+    // Custom services referencing `decoded.nodes` (even without standard node map names)
+    // must remain usable after lintFile completes.
+    let customLookup: (() => unknown) | undefined;
+    const resCustom = lintFile(
+      {
+        filePath: 'custom-services.ts',
+        frame,
+        rules: {},
+        collectFixes: false,
+        suggestionsMode: 'off',
+      },
+      loaded,
+      (decoded) => {
+        customLookup = () => decoded.nodes[1];
+        return { lookupRoot: customLookup };
+      },
+    );
+    expect(resCustom.parseError).toBeUndefined();
+    expect(customLookup?.()).toMatchObject({ type: 'Program' });
   });
 });

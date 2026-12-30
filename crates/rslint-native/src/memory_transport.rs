@@ -3,9 +3,11 @@
 //! One lease pins every batch of a request. Reuse is acknowledged only after
 //! revocation proves all native readers have returned.
 
+// cspell:words typedarray arraybuffer
+
 mod mapping;
 
-use napi::{Env, Error, Result, Unknown};
+use napi::{Env, Error, JsValue, Result, Unknown};
 use napi_derive::napi;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -408,6 +410,98 @@ fn acquire(bytes: &SharedBytes) -> Result<Arc<Lease>> {
         .get(&bytes.lease)
         .cloned()
         .ok_or_else(invalid)
+}
+
+fn copy_shared_bytes_into(bytes: &SharedBytes, destination: &mut [u8]) -> Result<i64> {
+    let lease = acquire(bytes)?;
+    let range = lease.range(bytes.offset, bytes.length)?;
+    let required = range.len();
+    if destination.len() < required {
+        return Ok(-(required as i64));
+    }
+    if !range.is_empty() {
+        let output = &mut destination[..required];
+        #[cfg(feature = "test-worker-termination")]
+        crate::reader_worker_test::before_read(bytes.lease);
+        lease.copy_into(range, output);
+        #[cfg(feature = "test-worker-termination")]
+        crate::reader_worker_test::after_read(bytes.lease, output);
+    }
+    Ok(required as i64)
+}
+
+/// Extract raw writable pointer and byte length from a `Uint8Array` backed by
+/// a non-shared `ArrayBuffer`. Rejecting `SharedArrayBuffer` guarantees
+/// exclusive single-isolate access for the duration of the synchronous N-API
+/// call so `&mut [u8]` is sound.
+unsafe fn uint8_array_mut_raw(
+    env: napi::sys::napi_env,
+    value: napi::sys::napi_value,
+) -> Result<(*mut u8, usize)> {
+    let mut ty = napi::sys::TypedarrayType::uint8_array;
+    let mut len: usize = 0;
+    let mut data = std::ptr::null_mut();
+    let mut ab = std::ptr::null_mut();
+    let mut byte_offset: usize = 0;
+    napi::check_status!(
+        napi::sys::napi_get_typedarray_info(
+            env,
+            value,
+            &mut ty,
+            &mut len,
+            &mut data,
+            &mut ab,
+            &mut byte_offset,
+        ),
+        "expected Uint8Array destination buffer"
+    )?;
+    if ty != napi::sys::TypedarrayType::uint8_array {
+        return Err(Error::from_reason(
+            "destination buffer must be a Uint8Array",
+        ));
+    }
+    let mut is_ab = false;
+    napi::check_status!(
+        napi::sys::napi_is_arraybuffer(env, ab, &mut is_ab),
+        "failed to inspect destination buffer backing storage"
+    )?;
+    if !is_ab {
+        return Err(Error::from_reason(
+            "destination buffer must be backed by an ArrayBuffer",
+        ));
+    }
+    Ok((data.cast::<u8>(), len))
+}
+
+/// Copy shared bytes directly into a caller-provided `Uint8Array` scratch
+/// buffer backed by a non-shared `ArrayBuffer`.
+///
+/// Returns `>= 0` (exact bytes written, including `0` for empty payloads) when
+/// `target.byteLength >= bytes.length`, or `-requiredLength` (`< 0`) without
+/// writing any bytes when `target` is too small. Invalid/revoked leases and
+/// out-of-bounds ranges return the same error as `read_bytes` even if `target`
+/// is undersized.
+#[napi(catch_unwind, ts_return_type = "number")]
+pub fn read_bytes_into<'a>(
+    env: &'a Env,
+    bytes: SharedBytes,
+    target: Unknown<'a>,
+) -> NativeResult<i64> {
+    NativeResult((|| {
+        let (dst_ptr, dst_len) = unsafe { uint8_array_mut_raw(env.raw(), target.raw()) }?;
+        let destination = if dst_len == 0 {
+            &mut []
+        } else {
+            if dst_ptr.is_null() {
+                return Err(Error::from_reason("missing destination byte buffer"));
+            }
+            // SAFETY: `uint8_array_mut_raw` validated `target` is a `Uint8Array`
+            // backed by a non-shared `ArrayBuffer` rooted by V8 for this
+            // synchronous N-API call, with `dst_len` writable bytes at `dst_ptr`.
+            unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) }
+        };
+        copy_shared_bytes_into(&bytes, destination)
+    })())
 }
 
 /// Return independent, writable Node memory. Never expose read-only mapped
@@ -944,5 +1038,183 @@ mod tests {
             .unwrap();
         assert_eq!(arena.slots.len(), 4);
         assert!(arena.release(lease));
+    }
+
+    #[test]
+    fn read_bytes_into_exact_fit_oversized_and_cross_batch_reuse() {
+        let mut arena = configured_arena();
+        let mapping = arena.mapping.as_ref().unwrap();
+        mapping.write_for_test(2, 1, b"hello ");
+        mapping.write_for_test(0, 1, b"world!");
+        let lease1 = arena
+            .register(vec![batch(2, 1, 6), batch(0, 1, 6)])
+            .unwrap();
+
+        // Exact-fit cross-batch copy.
+        let mut exact = [0u8; 12];
+        assert_eq!(
+            copy_shared_bytes_into(
+                &SharedBytes {
+                    lease: lease1,
+                    offset: 0,
+                    length: 12,
+                },
+                &mut exact,
+            )
+            .unwrap(),
+            12
+        );
+        assert_eq!(&exact, b"hello world!");
+
+        // Oversized buffer writes only the requested prefix and leaves trailing bytes intact.
+        let mut scratch = vec![0xCCu8; 20];
+        assert_eq!(
+            copy_shared_bytes_into(
+                &SharedBytes {
+                    lease: lease1,
+                    offset: 3,
+                    length: 7,
+                },
+                &mut scratch,
+            )
+            .unwrap(),
+            7
+        );
+        assert_eq!(&scratch[..7], b"lo worl"); // cspell:ignore worl
+        assert!(scratch[7..].iter().all(|&b| b == 0xCC));
+
+        // Reuse the same scratch buffer for a second lease with a shorter payload.
+        let mapping = arena.mapping.as_ref().unwrap();
+        mapping.write_for_test(1, 1, b"xyz");
+        let lease2 = arena.register(vec![batch(1, 1, 3)]).unwrap();
+        assert_eq!(
+            copy_shared_bytes_into(
+                &SharedBytes {
+                    lease: lease2,
+                    offset: 0,
+                    length: 3,
+                },
+                &mut scratch,
+            )
+            .unwrap(),
+            3
+        );
+        assert_eq!(&scratch[..3], b"xyz");
+        assert_eq!(&scratch[3..7], b"worl");
+        assert!(scratch[7..].iter().all(|&b| b == 0xCC));
+
+        assert!(arena.release(lease1));
+        assert!(arena.release(lease2));
+    }
+
+    #[test]
+    fn read_bytes_into_undersized_signals_required_length_without_writing() {
+        let mut arena = configured_arena();
+        let mapping = arena.mapping.as_ref().unwrap();
+        mapping.write_for_test(0, 1, b"abcdef");
+        let lease = arena.register(vec![batch(0, 1, 6)]).unwrap();
+        let req = SharedBytes {
+            lease,
+            offset: 1,
+            length: 5,
+        };
+
+        // Empty destination signals -5 without failing.
+        assert_eq!(copy_shared_bytes_into(&req, &mut []).unwrap(), -5);
+
+        // One byte short signals -5 and leaves every byte untouched.
+        let mut small = [0xAAu8; 4];
+        assert_eq!(copy_shared_bytes_into(&req, &mut small).unwrap(), -5);
+        assert_eq!(small, [0xAAu8; 4]);
+
+        // Exact grown destination succeeds.
+        let mut grown = vec![0u8; 5];
+        assert_eq!(copy_shared_bytes_into(&req, &mut grown).unwrap(), 5);
+        assert_eq!(&grown, b"bcdef"); // cspell:ignore bcdef
+
+        assert!(arena.release(lease));
+    }
+
+    #[test]
+    fn read_bytes_into_empty_payload_succeeds_for_empty_and_non_empty_buffers() {
+        let mut arena = configured_arena();
+        let mapping = arena.mapping.as_ref().unwrap();
+        mapping.write_for_test(0, 1, b"abcd");
+        let lease = arena.register(vec![batch(0, 1, 4)]).unwrap();
+
+        for offset in [0u32, 2, 4] {
+            let empty_req = SharedBytes {
+                lease,
+                offset,
+                length: 0,
+            };
+            assert_eq!(copy_shared_bytes_into(&empty_req, &mut []).unwrap(), 0);
+            let mut sentinel = [0x55u8; 4];
+            assert_eq!(
+                copy_shared_bytes_into(&empty_req, &mut sentinel).unwrap(),
+                0
+            );
+            assert_eq!(sentinel, [0x55u8; 4]);
+        }
+
+        assert!(arena.release(lease));
+    }
+
+    #[test]
+    fn read_bytes_into_rejects_stale_revoked_and_oob_even_when_undersized() {
+        let mut arena = configured_arena();
+        let mapping = arena.mapping.as_ref().unwrap();
+        mapping.write_for_test(0, 1, b"12345678");
+        let lease = arena.register(vec![batch(0, 1, 8)]).unwrap();
+
+        let mut sentinel = [0x77u8; 16];
+        // Out-of-bounds offset / length / u32 overflow must error before capacity check.
+        for bad in [
+            SharedBytes {
+                lease,
+                offset: 9,
+                length: 0,
+            },
+            SharedBytes {
+                lease,
+                offset: 8,
+                length: 1,
+            },
+            SharedBytes {
+                lease,
+                offset: 4,
+                length: 5,
+            },
+            SharedBytes {
+                lease,
+                offset: u32::MAX,
+                length: 1,
+            },
+            SharedBytes {
+                lease,
+                offset: 1,
+                length: u32::MAX,
+            },
+            SharedBytes {
+                lease: u32::MAX,
+                offset: 0,
+                length: 1,
+            },
+        ] {
+            assert!(copy_shared_bytes_into(&bad, &mut []).is_err());
+            assert!(copy_shared_bytes_into(&bad, &mut sentinel).is_err());
+            assert_eq!(sentinel, [0x77u8; 16]);
+        }
+
+        // Revoked lease must error even with empty or oversized buffer.
+        assert!(arena.release(lease));
+        let revoked = SharedBytes {
+            lease,
+            offset: 0,
+            length: 4,
+        };
+        assert!(copy_shared_bytes_into(&revoked, &mut []).is_err());
+        assert!(copy_shared_bytes_into(&revoked, &mut sentinel).is_err());
+        assert_eq!(sentinel, [0x77u8; 16]);
     }
 }

@@ -4,7 +4,7 @@ mod memory_transport;
 mod reader_worker_test;
 mod rpc_transport;
 mod shm;
-pub use memory_transport::read_bytes;
+pub use memory_transport::{read_bytes, read_bytes_into};
 #[cfg(feature = "test-worker-termination")]
 pub use reader_worker_test::{
     create_worker_termination_fixture, republish_worker_fixture, resume_worker_read,

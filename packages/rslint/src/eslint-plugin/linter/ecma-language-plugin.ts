@@ -32,7 +32,11 @@ import {
   decodeFrame,
   FrameCancelled,
   checkFrameCancellation,
+  getFrameTokenCommentSource,
+  releaseFrameNodes,
+  type LazyTokenCommentSource,
 } from '../../languages/js/frame.js';
+import type { ESTreeNode } from '../../languages/js/types.js';
 import { createUtf16ToByteMapper } from '../../languages/js/positions.js';
 import {
   applyDeclaredGlobals,
@@ -50,6 +54,7 @@ import {
   createSourceCode,
   getEngineDisableDirectives,
   getEngineInlineScopeConfig,
+  type SourceCodeBuildInput,
 } from '../source-code/source-code.js';
 import {
   takeFixParts,
@@ -254,17 +259,126 @@ function* resolveRuleSlots(
 export type LintContext =
   PreparedLintContext | { seed: LintContextSeed; loadedPlugins: LoadedPlugins };
 
+// Worker-local reusable scratch buffer for reading SharedBytes frames from
+// native shared memory without allocating a fresh Node Buffer per file.
+// `decodeFrame` copies all retained state (decoded JS strings, AST nodes, and
+// the single compact token/comment slice) into owned allocations before
+// returning, so overwriting this scratch on the next file cannot corrupt
+// retained data. Files larger than `SHM_SCRATCH_MAX_RETAIN_BYTES` use a
+// one-shot buffer so a giant generated file never pins worker RSS.
+const EMPTY_SCRATCH_BYTES = new Uint8Array(0);
+const SHM_SCRATCH_INITIAL_BYTES = 64 * 1024;
+const SHM_SCRATCH_MAX_RETAIN_BYTES = 2 * 1024 * 1024;
+let shmScratch: Uint8Array | undefined;
+
+export function resetShmScratchForTests(): void {
+  shmScratch = undefined;
+}
+
+function growShmScratch(required: number): Uint8Array {
+  let cap = shmScratch ? shmScratch.byteLength : SHM_SCRATCH_INITIAL_BYTES;
+  while (cap < required && cap < SHM_SCRATCH_MAX_RETAIN_BYTES) {
+    cap *= 2;
+  }
+  const nextCap = Math.min(
+    Math.max(cap, required),
+    SHM_SCRATCH_MAX_RETAIN_BYTES,
+  );
+  shmScratch = new Uint8Array(nextCap);
+  return shmScratch;
+}
+
+function readSharedFrame(
+  frame: SharedBytes,
+  cancelFlag?: Int32Array,
+): ReturnType<typeof decodeFrame> {
+  const binding = getNativeBinding();
+  const readBytesInto = binding.readBytesInto;
+  if (typeof readBytesInto !== 'function') {
+    return decodeFrame(binding.readBytes(frame), cancelFlag);
+  }
+  const hint =
+    typeof frame.length === 'number' &&
+    Number.isInteger(frame.length) &&
+    frame.length >= 0
+      ? frame.length
+      : 0;
+  let target: Uint8Array;
+  if (hint > 0 && hint <= SHM_SCRATCH_MAX_RETAIN_BYTES) {
+    target =
+      shmScratch && shmScratch.byteLength >= hint
+        ? shmScratch
+        : growShmScratch(hint);
+  } else {
+    // Probe with the existing scratch (or empty view) first so an invalid or
+    // out-of-bounds SharedBytes with a huge length fails in Rust before any
+    // large JS allocation.
+    target = shmScratch ?? EMPTY_SCRATCH_BYTES;
+  }
+  let bytesRead = readBytesInto(frame, target);
+  if (bytesRead < 0) {
+    const required = -bytesRead;
+    checkFrameCancellation(cancelFlag);
+    target =
+      required <= SHM_SCRATCH_MAX_RETAIN_BYTES
+        ? growShmScratch(required)
+        : new Uint8Array(required);
+    bytesRead = readBytesInto(frame, target);
+    if (bytesRead < 0) {
+      throw new Error('shared memory read exceeded allocated scratch buffer');
+    }
+  }
+  return decodeFrame(target.subarray(0, bytesRead), cancelFlag);
+}
+
 // End the private native-copy stack frame before rule execution starts. A
-// block-local Buffer in lintFile can remain a stack root throughout the visit.
-// Caller-owned inline frames retain their existing ownership.
+// block-local Buffer or oversized one-shot Uint8Array in lintFile can remain a
+// stack root throughout the visit. Caller-owned inline frames retain their
+// existing ownership.
 function readFrame(req: CompactFileLintInput): ReturnType<typeof decodeFrame> {
   checkFrameCancellation(req.cancelFlag);
-  return decodeFrame(
-    req.frame instanceof Uint8Array
-      ? req.frame
-      : getNativeBinding().readBytes(req.frame),
-    req.cancelFlag,
-  );
+  return req.frame instanceof Uint8Array
+    ? decodeFrame(req.frame, req.cancelFlag)
+    : readSharedFrame(req.frame, req.cancelFlag);
+}
+
+// Module-level class so prototype getters never capture `lintFileBody`'s V8
+// FunctionContext and `SourceCode` never retains `DecodedFrame` / `frame.nodes`.
+class LazySourceCodeBuildInput implements SourceCodeBuildInput {
+  readonly text: string;
+  readonly ast: ESTreeNode;
+  readonly scopeManagerFactory: () => unknown;
+  readonly lineStarts: readonly number[];
+  readonly hasBOM: boolean;
+  readonly #tokenComments: LazyTokenCommentSource;
+
+  constructor(
+    text: string,
+    ast: ESTreeNode,
+    scopeManagerFactory: () => unknown,
+    lineStarts: readonly number[],
+    hasBOM: boolean,
+    tokenComments: LazyTokenCommentSource,
+  ) {
+    this.text = text;
+    this.ast = ast;
+    this.scopeManagerFactory = scopeManagerFactory;
+    this.lineStarts = lineStarts;
+    this.hasBOM = hasBOM;
+    this.#tokenComments = tokenComments;
+  }
+
+  get parsedCommentData(): Uint32Array {
+    return this.#tokenComments.commentData;
+  }
+
+  get parsedTokens(): {
+    types: Uint8Array;
+    starts: Uint32Array;
+    ends: Uint32Array;
+  } {
+    return this.#tokenComments.parsedTokens;
+  }
 }
 
 type ParserServices = object & { readonly program?: unknown };
@@ -310,8 +424,35 @@ export function lintFileWithContext(
     cancelled: false,
   };
 
+  let parsed: ReturnType<typeof decodeFrame> | undefined;
+  let parserServices: ParserServices | undefined;
   try {
-    return lintFileBody(fileReq, context, services, result);
+    parsed = readFrame(fileReq);
+    if (services !== undefined) {
+      parserServices = services(parsed, fileReq.languageOptions?.parserOptions);
+    } else {
+      // Drop the dense flat AST node projection array while `parsed` is
+      // strictly private to the linter. Once a public `services` callback
+      // receives `parsed`, it may freeze `parsed` or retain custom services
+      // referencing `parsed.nodes`, so leave `parsed.nodes` untouched for GC.
+      releaseFrameNodes(parsed);
+    }
+  } catch (err) {
+    if (err instanceof FrameCancelled) result.cancelled = true;
+    else
+      result.parseError = `${parsed ? 'parser services' : 'frame'}: ${(err as Error)?.message ?? String(err)}`;
+    return result;
+  }
+
+  try {
+    return lintFileBody(
+      fileReq,
+      context,
+      parsed,
+      parserServices,
+      services !== undefined,
+      result,
+    );
   } catch (err) {
     if (err instanceof FrameCancelled) {
       return {
@@ -329,32 +470,17 @@ export function lintFileWithContext(
 function lintFileBody(
   fileInput: CompactFileLintInput,
   context: LintContext,
-  services:
-    | ((
-        frame: ReturnType<typeof decodeFrame>,
-        parserOptions?: ParserOptions,
-      ) => ParserServices)
-    | undefined,
+  parsed: ReturnType<typeof decodeFrame>,
+  parserServices: ParserServices | undefined,
+  hasServicesFactory: boolean,
   result: LintFileResult,
 ): LintFileResult {
-  let parsed: ReturnType<typeof decodeFrame> | undefined;
-  let parserServices: ParserServices | undefined;
-  try {
-    parsed = readFrame(fileInput);
-    parserServices = services?.(
-      parsed,
-      fileInput.languageOptions?.parserOptions,
-    );
-  } catch (err) {
-    if (err instanceof FrameCancelled) result.cancelled = true;
-    else
-      result.parseError = `${parsed ? 'parser services' : 'frame'}: ${(err as Error)?.message ?? String(err)}`;
-    return result;
-  }
   const sourceText = parsed.text,
     hadBOM = parsed.hasBOM;
   const ast = parsed.ast,
-    lso = parsed.lineStarts;
+    lso = parsed.lineStarts,
+    parsedUtf16ToByte = parsed.utf16ToByte;
+  const tokenComments = getFrameTokenCommentSource(parsed);
 
   // ── 3. scope-manager factory (lazy) ──────────────────────────────
   // ESLint v10: sourceType / ecmaVersion / globals are top-level fields
@@ -367,7 +493,7 @@ function lintFileBody(
   // directly). Default missing `parserOptions` to `{}` when parser services
   // are attached without writing derived parser flags back into it.
   const languageOptions =
-    services && !fileInput.languageOptions?.parserOptions
+    hasServicesFactory && !fileInput.languageOptions?.parserOptions
       ? { ...fileInput.languageOptions, parserOptions: {} }
       : fileInput.languageOptions;
   // Bind the same globals object for the whole file. Rules may replace
@@ -441,24 +567,19 @@ function lintFileBody(
   // `parsedComments` is the Go-projected compact comment list — when
   // present, `getAllComments` builds an ESLint-shape Comment[] directly
   // (cheap loc adapter) instead of invoking the full text tokenizer.
-  const sharedSourceCode = createSourceCode({
-    text: sourceText,
-    ast,
-    scopeManagerFactory,
-    lineStarts: lso,
-    // Go already removed exactly one BOM; thread the original-file flag so
-    // `SourceCode.hasBOM` reflects whether the source on disk started
-    // with a BOM (matches ESLint's API).
-    hasBOM: hadBOM,
-    parsedCommentData: parsed.commentData,
-    // Go-projected token stream (columnar, UTF-16). The SourceCode lazily rebuilds
-    // Token[] from these on first token-API use.
-    parsedTokens: {
-      types: parsed.tokenTypes,
-      starts: parsed.tokenStarts,
-      ends: parsed.tokenEnds,
-    },
-  });
+  const sharedSourceCode = createSourceCode(
+    new LazySourceCodeBuildInput(
+      sourceText,
+      ast,
+      scopeManagerFactory,
+      lso,
+      // Go already removed exactly one BOM; thread the original-file flag so
+      // `SourceCode.hasBOM` reflects whether the source on disk started
+      // with a BOM (matches ESLint's API).
+      hadBOM,
+      tokenComments,
+    ),
+  );
   if (parserServices) {
     sharedSourceCode.parserServices = parserServices;
   }
@@ -754,7 +875,6 @@ function lintFileBody(
   // ~60% of files on a clean codebase), every byte of that map is
   // unused. Gate the build on having something to convert.
   if (filteredDiagnostics.length > 0) {
-    const parsedUtf16ToByte = parsed.utf16ToByte;
     const hasParsedUtf16ToByte = parsedUtf16ToByte !== undefined;
     const mapper =
       parsedUtf16ToByte !== undefined

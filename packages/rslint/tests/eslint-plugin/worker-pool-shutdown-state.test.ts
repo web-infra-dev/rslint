@@ -12,7 +12,12 @@ import {
   createPluginLintHostWithRpc,
 } from '../../src/eslint-plugin/host.js';
 import {
+  markOwnedFrameBuffer,
+  resolvePluginAttachments,
+} from '../../src/eslint-plugin/plugin/attachments.js';
+import {
   WorkerPool,
+  enqueueLintBatch,
   setWorkerEntryForTests,
   type LintTask,
   type WorkerTask,
@@ -41,6 +46,7 @@ class FakeWorker extends EventEmitter {
   readonly stdout: FakePipe;
   readonly stderr: FakePipe;
   readonly posted: unknown[] = [];
+  readonly postedTransfers: Array<readonly unknown[] | undefined> = [];
   terminateCalls = 0;
   throwOnPost = false;
   onPostMessage?: () => void;
@@ -51,10 +57,11 @@ class FakeWorker extends EventEmitter {
     this.stderr = new FakePipe('stderr', events);
   }
 
-  postMessage(message: unknown): void {
+  postMessage(message: unknown, transferList?: readonly unknown[]): void {
     this.events.push('postMessage');
     if (this.throwOnPost) throw new Error('postMessage failed');
     this.posted.push(message);
+    this.postedTransfers.push(transferList);
     this.onPostMessage?.();
   }
 
@@ -1235,6 +1242,213 @@ describe('Worker rule contexts', () => {
         .filter((m) => m.kind === 'task');
       expect(afterCrash[0].registerLanguageOptions).toBeDefined();
       expect(afterCrash[1].registerLanguageOptions).toBeUndefined();
+    } finally {
+      sent.mockRestore();
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('postMessage transfers only owned standalone ArrayBuffers and skips shared, pooled, sliced, resizable, and caller-reused frames', async () => {
+    const worker = new FakeWorker([]);
+    const { pool, slots } = makePool(worker);
+    (
+      pool as unknown as { attachOngoingHandlers(slot: TestSlot): void }
+    ).attachOngoingHandlers(slots[0]);
+    worker.onPostMessage = () => {
+      const msg = worker.posted.at(-1) as WorkerTask;
+      if (msg.kind === 'task') {
+        queueMicrotask(() => {
+          worker.emit('message', {
+            kind: 'result',
+            taskId: msg.taskId,
+            result: {
+              filePath: msg.request.filePath,
+              diagnostics: [],
+              fixes: [],
+              suggestionsCount: 0,
+              cancelled: false,
+            },
+          });
+        });
+      }
+    };
+
+    const makeTask = (
+      filePath: string,
+      frame: LintTask['frame'],
+    ): LintTask => ({
+      filePath,
+      frame,
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off',
+      configKey: '',
+    });
+
+    // 1. Owned standalone exact-slice Uint8Array -> transferred once (both paths).
+    const ownedPublic = new Uint8Array(4096);
+    markOwnedFrameBuffer(ownedPublic);
+    const ownedCompact = new Uint8Array(4096);
+    markOwnedFrameBuffer(ownedCompact);
+
+    // 2. Standalone base64 inline Buffer (>= Buffer.poolSize) from resolvePluginAttachments -> transferred.
+    const standaloneSrc = ' '.repeat(Buffer.poolSize);
+    const standaloneInlineRaw = makeMinimalProgramFrame(
+      Buffer.from(standaloneSrc, 'utf8'),
+      standaloneSrc.length,
+    );
+    const resolvedStandalone = resolvePluginAttachments({
+      collectFixes: false,
+      files: [
+        {
+          path: 'standalone-inline.ts',
+          frame: Buffer.from(standaloneInlineRaw).toString('base64'),
+        },
+      ],
+    });
+    const standaloneInlineBuf = resolvedStandalone.files[0].frame as Uint8Array;
+    expect(standaloneInlineBuf.byteOffset).toBe(0);
+    expect(standaloneInlineBuf.byteLength).toBe(
+      standaloneInlineBuf.buffer.byteLength,
+    );
+
+    // 3. Small base64 inline Buffer uses Node's pooled Buffer slab -> NOT transferred.
+    const smallInlineRaw = makeMinimalProgramFrame(
+      Buffer.from('1;', 'utf8'),
+      2,
+    );
+    const resolvedSmall = resolvePluginAttachments({
+      collectFixes: false,
+      files: [
+        {
+          path: 'small-inline.ts',
+          frame: Buffer.from(smallInlineRaw).toString('base64'),
+        },
+      ],
+    });
+
+    // 4. Caller-owned exact Uint8Array (not marked owned) -> NOT transferred.
+    const callerOwned = new Uint8Array(4096);
+
+    // 5. SharedArrayBuffer view (even if markOwnedFrameBuffer is called) -> NOT transferred.
+    const sabView = new Uint8Array(new SharedArrayBuffer(4096));
+    markOwnedFrameBuffer(sabView);
+
+    // 6. Subarray slice (non-zero byteOffset or shorter byteLength) -> NOT transferred.
+    const backing = new Uint8Array(8192);
+    const offsetSlice = backing.subarray(16, 4112);
+    const prefixSlice = backing.subarray(0, 4096);
+    markOwnedFrameBuffer(offsetSlice);
+    markOwnedFrameBuffer(prefixSlice);
+
+    // 7. Resizable ArrayBuffer -> NOT transferred.
+    const resizableView = new Uint8Array(
+      new ArrayBuffer(4096, { maxByteLength: 8192 }),
+    );
+    markOwnedFrameBuffer(resizableView);
+
+    // 8. Empty Uint8Array and SharedBytes -> NOT transferred.
+    const emptyView = new Uint8Array(0);
+    markOwnedFrameBuffer(emptyView);
+    const shmCap = { lease: 1, offset: 0, length: 4096 };
+
+    await pool.lintBatch([
+      makeTask('owned-public.ts', ownedPublic),
+      makeTask('owned-public-second-use.ts', ownedPublic),
+      makeTask('standalone-inline.ts', standaloneInlineBuf),
+      makeTask('small-inline.ts', resolvedSmall.files[0].frame),
+      makeTask('caller-owned.ts', callerOwned),
+      makeTask('sab.ts', sabView),
+      makeTask('offset-slice.ts', offsetSlice),
+      makeTask('prefix-slice.ts', prefixSlice),
+      makeTask('resizable.ts', resizableView),
+      makeTask('empty.ts', emptyView),
+      makeTask('shm.ts', shmCap),
+    ]);
+
+    await enqueueLintBatch(
+      pool,
+      [
+        makeTask('owned-compact.ts', ownedCompact),
+        makeTask('caller-compact.ts', callerOwned),
+      ],
+      'ctx-transfer',
+    );
+
+    expect(worker.postedTransfers).toEqual([
+      [ownedPublic.buffer],
+      undefined, // second use of same owned view must not transfer again
+      [standaloneInlineBuf.buffer],
+      undefined, // pooled small Buffer slab
+      undefined, // caller-owned unmarked buffer
+      undefined, // SharedArrayBuffer
+      undefined, // non-zero byteOffset slice
+      undefined, // partial byteLength slice
+      undefined, // resizable ArrayBuffer
+      undefined, // empty Uint8Array
+      undefined, // SharedBytes
+      [ownedCompact.buffer], // compact path owned buffer
+      undefined, // compact path caller-owned buffer
+    ]);
+
+    // Public task with getter on `frame` must not trigger the getter before postMessage.
+    let frameGetterCalls = 0;
+    const getterTask: LintTask = {
+      filePath: 'getter.ts',
+      get frame() {
+        frameGetterCalls++;
+        return callerOwned;
+      },
+      rules: {},
+      collectFixes: false,
+      suggestionsMode: 'off',
+      configKey: '',
+    };
+    await pool.lintBatch([getterTask]);
+    // FakeWorker does not structuredClone, so 0 calls proves WorkerPool didn't invoke getter.
+    expect(frameGetterCalls).toBe(0);
+  });
+
+  test('createPluginLintHost transfers standalone base64 inline frames zero-copy to real workers', async () => {
+    const { dir, config } = probeProject();
+    const host = await createPluginLintHost(config, undefined, true);
+    const sent = rs.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const standaloneSrc = ' '.repeat(Buffer.poolSize);
+      const standaloneFrame = makeMinimalProgramFrame(
+        Buffer.from(standaloneSrc, 'utf8'),
+        standaloneSrc.length,
+      );
+      const out = await host.lint({
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'plug/probe': { options: [{ items: ['inline', 'ok'] }] } },
+        files: [
+          {
+            path: path.join(dir, 'standalone.js'),
+            frame: Buffer.from(standaloneFrame).toString('base64'),
+            configKey: dir,
+            settings: { label: 'transfer' },
+            languageOptions: {
+              sourceType: 'script',
+              globals: { One: 'readonly' },
+            },
+          },
+        ],
+      });
+      expect(out.results[0].parseError).toBeUndefined();
+      expect(out.results[0].diagnostics[0]).toMatchObject({
+        message: 'inline,ok|transfer|true',
+      });
+      const taskCall = sent.mock.calls.find(
+        ([msg]) => (msg as { kind?: string })?.kind === 'task',
+      );
+      expect(taskCall).toBeDefined();
+      const transferList = taskCall?.[1] as unknown[] | undefined;
+      expect(Array.isArray(transferList)).toBe(true);
+      expect(transferList).toHaveLength(1);
+      expect(transferList?.[0]).toBeInstanceOf(ArrayBuffer);
     } finally {
       sent.mockRestore();
       await host.shutdown();
