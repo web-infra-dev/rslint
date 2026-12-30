@@ -460,13 +460,18 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		return false, nil, nil
 	}
 	isValueRef := scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue != 0
+	isTypeQuery := ast.IsPartOfTypeQuery(node)
+	// TypeScript erases type references and `typeof` type queries (`keyof typeof
+	// arguments`) at compile time, whereas runtime JS expressions (`arguments[0]`,
+	// unary `typeof arguments`) read runtime `arguments`.
+	isRuntimeValueRef := isValueRef && !isTypeQuery
 	if ctx.Refs == nil {
-		if (isValueRef && nearestNonArrowFunction(node) != nil) ||
-			(!isValueRef && nearestNonArrowFunctionBody(node) != nil) ||
+		if (isRuntimeValueRef && nearestNonArrowFunction(node) != nil) ||
+			(!isRuntimeValueRef && nearestNonArrowFunctionBody(node) != nil) ||
 			ctx.Globals.Access("arguments").IsDeclared() {
 			return true, nil, nil
 		}
-		if isValueRef {
+		if isRuntimeValueRef {
 			return false, ctx.SourceFile.AsNode(), nil
 		}
 		return false, nil, nil
@@ -491,10 +496,11 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
 			return true, nil, nil
 		}
-		if isValueRef {
-			// Unresolved (or CommonJS wrapper) value reference: converting any
-			// enclosing arrow to a method would introduce an implicit `arguments`
-			// binding and change runtime behavior (e.g. `typeof arguments`).
+		if isRuntimeValueRef {
+			// Unresolved (or CommonJS wrapper) runtime value reference:
+			// converting any enclosing arrow to a method would introduce an
+			// implicit `arguments` binding and change runtime behavior (e.g.
+			// unary `typeof arguments`).
 			return false, ctx.SourceFile.AsNode(), nil
 		}
 		return false, nil, nil
@@ -503,10 +509,32 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 	// function (RefStore already steps over computed property names and
 	// decorators of methods/accessors).
 	if len(sym.Declarations()) == 0 {
-		return true, nil, nil
+		if !isTypeQuery {
+			return true, nil, nil
+		}
+		// In @typescript-eslint/scope-manager, FunctionScope.isValidResolution
+		// rejects resolving a TypeQuery preceding `fn.body` (e.g. in a default
+		// parameter initializer) to `fn`'s implicit `arguments`, falling through
+		// to any outer enclosing function body, non-module Program binding, or
+		// enabled global.
+		if nearestNonArrowFunctionBody(node) != nil {
+			return true, nil, nil
+		}
+		if !ctx.Refs.HasNonGlobalProgramScope() {
+			if locals := ctx.SourceFile.AsNode().Locals(); locals != nil {
+				if progSym := locals.Get("arguments"); progSym != nil &&
+					progSym.Flags()&(ast.SymbolFlagsValue|ast.SymbolFlagsAlias) != 0 {
+					return true, nil, nil
+				}
+			}
+		}
+		if !ctx.Refs.HasImplicitWrapperBinding("arguments") && ctx.Globals.Access("arguments").IsDeclared() {
+			return true, nil, nil
+		}
+		return false, nil, nil
 	}
 	if bindingScope == nil {
-		if isValueRef {
+		if isRuntimeValueRef {
 			return false, ctx.SourceFile.AsNode(), nil
 		}
 		return false, nil, nil
@@ -515,7 +543,7 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 		if !ctx.Refs.HasNonGlobalProgramScope() {
 			return true, nil, nil
 		}
-		if isValueRef {
+		if isRuntimeValueRef {
 			return false, bindingScope, nil
 		}
 		return false, nil, nil
@@ -523,7 +551,7 @@ func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDia
 	if isNonArrowFunction(bindingScope) {
 		return true, nil, nil
 	}
-	if !isValueRef {
+	if !isRuntimeValueRef {
 		return false, nil, nil
 	}
 	if isSafeLocalArgumentsBinding(sym) {

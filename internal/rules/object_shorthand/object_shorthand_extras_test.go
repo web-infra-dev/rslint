@@ -150,6 +150,30 @@ function make() {
 				Options:         avoidArrows,
 				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
 			},
+			// Body control for TypeQuery (`keyof typeof arguments`): inside `make`'s
+			// body, FunctionScope binds `arguments` to `make`'s implicit `arguments`.
+			{
+				Code: `function make() {
+  const options = {
+    create: () => { return { ["length" as keyof typeof arguments]() {} }; }
+  };
+  return options;
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
+			// Runtime control: reading runtime `arguments[0]` inside a default
+			// parameter initializer still accesses `make`'s `arguments` at runtime
+			// and must stay protected.
+			{
+				Code: `function make(options = {
+  create: () => { return arguments[0]; }
+}) {
+  return options;
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -453,6 +477,26 @@ function make(options = {
 }`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 3, Column: 3},
+				},
+			},
+			// TypeScript TypeQuery (`keyof typeof arguments`) in a default parameter
+			// initializer is erased at runtime and skipped by FunctionScope.isValidResolution,
+			// so it reports and safely autofixes.
+			{
+				Code: `function make(options = {
+  create: () => { return { ["length" as keyof typeof arguments]() {} }; }
+}) {
+  return options;
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "module"},
+				Output: []string{`function make(options = {
+  create() { return { ["length" as keyof typeof arguments]() {} }; }
+}) {
+  return options;
+}`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 2, Column: 3},
 				},
 			},
 			// methodsIgnorePattern cached via OptionCache still filters matching names and flags others.
