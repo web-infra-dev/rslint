@@ -385,6 +385,21 @@ func TestConvertPathForContextCaching(t *testing.T) {
 		t.Fatalf("settings.node conversion = %q, %v; want node-out/a.ts", got, ok)
 	}
 
+	// Bound environment with nil Settings must not cache mutable ctx.Settings onto env.
+	nilSettingsEnv := &rule.RuleEnvironment{}
+	mutableSettings := map[string]any{
+		"n": map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "first/"}}},
+	}
+	ctxNilEnvSettings := lintprogram.BindContext(rule.RuleContext{Settings: mutableSettings}, p).
+		WithFileCache(rule.NewFileCacheWithEnvironment(base.Dir, nilSettingsEnv))
+	if got, ok := ConvertPathForContext(ctxNilEnvSettings, "src/a.ts", nil); !ok || got != "first/a.ts" {
+		t.Fatalf("first mutable conversion = %q, %v; want first/a.ts", got, ok)
+	}
+	mutableSettings["n"] = map[string]any{"convertPath": map[string]any{"src/**": []any{"^src/", "second/"}}}
+	if got, ok := ConvertPathForContext(ctxNilEnvSettings, "src/a.ts", nil); !ok || got != "second/a.ts" {
+		t.Fatalf("second mutable conversion = %q, %v; want second/a.ts", got, ok)
+	}
+
 	// Unconfigured options and settings return the original path without allocating.
 	ctxEmpty := lintprogram.BindContext(rule.RuleContext{}, p).WithFileCache(rule.NewFileCache())
 	if allocs := testing.AllocsPerRun(50, func() {

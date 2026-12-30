@@ -178,24 +178,35 @@ func (c *reactComponentCache) jsxBucket(pragma string, tc *checker.Checker) *jsx
 	return &c.extraJSX[len(c.extraJSX)-1]
 }
 
-func cloneWrappersForCache(wrappers []ComponentWrapperEntry) []ComponentWrapperEntry {
+func cloneWrappersForCache(ctx rule.RuleContext, wrappers []ComponentWrapperEntry) []ComponentWrapperEntry {
 	if len(wrappers) == 0 {
 		return nil
 	}
 	if len(wrappers) == len(defaultReactComponentWrappers) && &wrappers[0] == &defaultReactComponentWrappers[0] {
 		return wrappers
 	}
+	// ReactSettings.defaultPragmaWrappers is an immutable, 3-index-clipped slice
+	// owned by the file's RuleEnvironment; retain it directly so bucket creation
+	// avoids cloning and subsequent matches hit the O(1) pointer fast path.
+	if env := ctx.Environment(); env != nil && env.Settings != nil {
+		rs := rule.CachedByEnvironment(ctx, reactSettingsEnvKey{}, func() *ReactSettings {
+			return parseReactSettings(env.Settings)
+		})
+		if len(rs.defaultPragmaWrappers) == len(wrappers) && &rs.defaultPragmaWrappers[0] == &wrappers[0] {
+			return wrappers
+		}
+	}
 	return slices.Clone(wrappers)
 }
 
-func (c *reactComponentCache) statelessBucket(pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) *statelessComponentBucket {
+func (c *reactComponentCache) statelessBucket(ctx rule.RuleContext, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) *statelessComponentBucket {
 	if !c.firstStateless.initialized {
 		c.firstStateless = statelessComponentBucket{
 			initialized: true,
 			pragma:      pragma,
 			tc:          tc,
 			wrappersNil: wrappers == nil,
-			wrappers:    cloneWrappersForCache(wrappers),
+			wrappers:    cloneWrappersForCache(ctx, wrappers),
 		}
 		return &c.firstStateless
 	}
@@ -212,7 +223,7 @@ func (c *reactComponentCache) statelessBucket(pragma string, tc *checker.Checker
 		pragma:      pragma,
 		tc:          tc,
 		wrappersNil: wrappers == nil,
-		wrappers:    cloneWrappersForCache(wrappers),
+		wrappers:    cloneWrappersForCache(ctx, wrappers),
 	})
 	return &c.extraStateless[len(c.extraStateless)-1]
 }

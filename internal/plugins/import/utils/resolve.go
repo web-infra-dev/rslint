@@ -56,37 +56,61 @@ type importResolverConfigKey struct{ settings, cwd string }
 type importResolverEnvironmentKey struct{ cwd string }
 type importResolverPresetKey struct{ preset, cwd string }
 
+func resolverConfigCacheKey(settings map[string]any, cwd string) string {
+	if preset := resolverConfigPreset(settings); preset != "" {
+		return "preset:" + preset + "\x00" + cwd
+	}
+	identity := resolverConfigIdentity(configuredResolvers(settings))
+	core := settings["import/core-modules"]
+	encoded, err := json.Marshal([2]any{identity, core})
+	if err == nil && resolverConfigCacheable(identity) && resolverSettingCacheable(core) {
+		return "json:" + string(encoded) + "\x00" + cwd
+	}
+	return ""
+}
+
 func NewImportResolver(ctx rule.RuleContext) *ImportResolver {
 	cwd := ctx.ProcessCurrentDirectory()
 	if cwd == "" {
 		cwd = program.FromContext(&ctx).CurrentDirectory()
 	}
+	if env := ctx.Environment(); env != nil && (env.Settings != nil || len(ctx.Settings) == 0) {
+		config := rule.CachedByEnvironment(ctx, importResolverEnvironmentKey{cwd}, func() *importResolverConfig {
+			// compileImportResolverConfig depends solely on (env.Settings, cwd);
+			// cache it on RuleEnvironment so multi-project runs share one
+			// compiled resolver config across Programs without observing Program.
+			compiled := compileImportResolverConfig(env.Settings, cwd)
+			compiled.cacheKey = resolverConfigCacheKey(env.Settings, cwd)
+			return compiled
+		})
+		return &ImportResolver{ctx: ctx, importResolverConfig: config}
+	}
 	settings := ctx.Settings
-	config := program.CachedByEnvironment(ctx, importResolverEnvironmentKey{cwd}, func() *importResolverConfig {
-		build := func(cacheKey string) func() *importResolverConfig {
-			return func() *importResolverConfig {
-				compiled := compileImportResolverConfig(settings, cwd)
-				compiled.cacheKey = cacheKey
-				return compiled
-			}
+	build := func(cacheKey string) func() *importResolverConfig {
+		return func() *importResolverConfig {
+			compiled := compileImportResolverConfig(settings, cwd)
+			compiled.cacheKey = cacheKey
+			return compiled
 		}
-		// Only the first file for an immutable environment prepares this key.
-		// Unbound Go contexts retain content-based caching and observe settings
-		// mutations when constructing another resolver.
-		if preset := resolverConfigPreset(settings); preset != "" {
-			return program.CachedByProgram(ctx, importResolverPresetKey{preset, cwd}, build("preset:"+preset+"\x00"+cwd))
-		}
+	}
+	// Unbound Go contexts retain content-based caching and observe settings
+	// mutations when constructing another resolver.
+	var config *importResolverConfig
+	if preset := resolverConfigPreset(settings); preset != "" {
+		config = program.CachedByProgram(ctx, importResolverPresetKey{preset, cwd}, build("preset:"+preset+"\x00"+cwd))
+	} else {
 		identity := resolverConfigIdentity(configuredResolvers(settings))
 		core := settings["import/core-modules"]
 		encoded, err := json.Marshal([2]any{identity, core})
 		if err == nil && resolverConfigCacheable(identity) && resolverSettingCacheable(core) {
 			key := string(encoded)
-			return program.CachedByProgram(ctx, importResolverConfigKey{key, cwd}, build("json:"+key+"\x00"+cwd))
+			config = program.CachedByProgram(ctx, importResolverConfigKey{key, cwd}, build("json:"+key+"\x00"+cwd))
+		} else {
+			// Preserve non-JSON and custom Go representations without caching an
+			// incomplete identity.
+			config = build("")()
 		}
-		// Preserve non-JSON and custom Go representations without caching an
-		// incomplete identity.
-		return build("")()
-	})
+	}
 	return &ImportResolver{ctx: ctx, importResolverConfig: config}
 }
 

@@ -37,7 +37,6 @@
 package tabindex_no_positive
 
 import (
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
@@ -52,7 +51,7 @@ var TabindexNoPositiveRule = rule.Rule{
 	Name:   "jsx-a11y/tabindex-no-positive",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx

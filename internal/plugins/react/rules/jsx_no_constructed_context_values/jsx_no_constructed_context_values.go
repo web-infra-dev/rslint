@@ -172,14 +172,15 @@ var JsxNoConstructedContextValuesRule = rule.Rule{
 	Name:   "react/jsx-no-constructed-context-values",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
 		scopes := scopeanalysis.For(ruleCtx)
-		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
-		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
+		reactSettings := reactutil.GetReactSettings(ruleCtx)
+		pragma := reactSettings.EffectivePragma(ruleCtx)
+		createClass := reactSettings.CreateClass
+		wrappers := reactSettings.ComponentWrappers(pragma)
 		check := func(node *ast.Node) {
 			for _, attribute := range reactutil.GetJsxElementAttributes(node) {
 				if attribute.Kind != ast.KindJsxAttribute || reactutil.GetJsxPropName(attribute) != "value" {

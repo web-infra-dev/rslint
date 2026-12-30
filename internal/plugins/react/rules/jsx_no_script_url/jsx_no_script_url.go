@@ -129,7 +129,7 @@ var JsxNoScriptUrlRule = rule.Rule{
 	Name:   "react/jsx-no-script-url",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+		if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 			return nil
 		}
 		ruleCtx := ctx
@@ -210,5 +210,3 @@ func shouldVerifyProp(node *ast.Node, config reactutil.ComponentMap) bool {
 	}
 	return slices.Contains(props, attrName)
 }
-
-

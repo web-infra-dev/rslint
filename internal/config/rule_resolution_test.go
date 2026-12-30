@@ -105,6 +105,25 @@ func TestResolveEnabledRules_FiltersByEnabledState(t *testing.T) {
 		ruleMap["no-debugger"].Environment != ruleMap["no-console"].Environment {
 		t.Fatal("rules from one resolved file config did not share one environment")
 	}
+
+	// ConfiguredRules eagerly initializes the shared RuleEnvironment cache so
+	// concurrent value copies and CachedByEnvironment reads remain race-free.
+	env := ruleMap["no-debugger"].Environment
+	type envInitKey struct{}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			copied := *env
+			_ = copied.LanguageOptions
+		})
+		wg.Go(func() {
+			ctx := rule.RuleContext{}.WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+			if got := rule.CachedByEnvironment(ctx, envInitKey{}, func() int { return 7 }); got != 7 {
+				t.Errorf("CachedByEnvironment = %d, want 7", got)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestResolveEnabledRules_IgnoredFileReturnsNil(t *testing.T) {

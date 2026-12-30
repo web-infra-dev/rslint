@@ -34,9 +34,10 @@ var NoSetStateRule = rule.Rule{
 			return nil
 		}
 		ruleCtx := ctx
-		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
-		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
-		wrappers := reactutil.GetComponentWrapperFunctions(ruleCtx.Settings, pragma)
+		reactSettings := reactutil.GetReactSettings(ruleCtx)
+		pragma := reactSettings.EffectivePragma(ruleCtx)
+		createClass := reactSettings.CreateClass
+		wrappers := reactSettings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ruleCtx)
 
 		return rule.RuleListeners{

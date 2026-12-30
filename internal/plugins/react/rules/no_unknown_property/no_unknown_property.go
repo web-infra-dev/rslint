@@ -661,7 +661,7 @@ func getOptions(ctx rule.RuleContext, options []any) parsedOptions {
 // runRule is the rule entrypoint. Registers a single JsxAttribute listener
 // and walks the decision tree from upstream's `JSXAttribute(node)` handler.
 func runRule(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
+	if !reactutil.SourceFileMayHaveJSXInContext(ctx) {
 		return nil
 	}
 	ruleCtx := ctx

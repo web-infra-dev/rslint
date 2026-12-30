@@ -102,7 +102,8 @@ var NoUnsafeRule = rule.Rule{
 		// `UNSAFE_` lifecycle aliases didn't exist, so the rule disables
 		// itself entirely. Default version (no `settings.react.version`)
 		// resolves to "latest" → the rule is active.
-		if reactutil.ReactVersionLessThan(ctx.Settings, 16, 3, 0) {
+		reactSettings := reactutil.GetReactSettings(ctx)
+		if reactSettings.VersionLessThan(16, 3, 0) {
 			return nil
 		}
 
@@ -117,8 +118,8 @@ var NoUnsafeRule = rule.Rule{
 			return nil
 		}
 		ruleCtx := ctx
-		pragma := reactutil.GetReactPragmaFromContext(ruleCtx)
-		createClass := reactutil.GetReactCreateClass(ruleCtx.Settings)
+		pragma := reactSettings.EffectivePragma(ruleCtx)
+		createClass := reactSettings.CreateClass
 
 		// checkLifeCycleMethods iterates a component's members in source
 		// order and reports each one whose name is a known unsafe lifecycle.

@@ -24,7 +24,7 @@ var ExplicitLengthCheckRule = rule.Rule{
 	Name:   "unicorn/explicit-length-check",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "length", "size") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "length", "size") {
 			return nil
 		}
 		nonZeroOperator := ast.KindGreaterThanToken
@@ -159,11 +159,12 @@ var ExplicitLengthCheckRule = rule.Rule{
 				}
 				fix := func() []rule.RuleFix {
 					memberRange := utils.TrimNodeTextRange(ctx.SourceFile, length)
-					nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-					comments := ctx.Comments.All()
-					if utils.HasCommentInSpan(comments, nodeRange.Pos(), memberRange.Pos()) ||
-						utils.HasCommentInSpan(comments, memberRange.End(), nodeRange.End()) {
-						return nil
+					if node != length {
+						nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
+						if ctx.Comments.HasInRange(nodeRange.Pos(), memberRange.Pos()) ||
+							ctx.Comments.HasInRange(memberRange.End(), nodeRange.End()) {
+							return nil
+						}
 					}
 					fixed := ctx.SourceFile.Text()[memberRange.Pos():memberRange.End()] + " " + code
 					if comparisonNeedsParentheses(node, operator) {

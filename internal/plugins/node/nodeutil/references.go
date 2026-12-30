@@ -55,34 +55,14 @@ func MayHaveModuleLoader(file *ast.SourceFile) bool {
 }
 
 // MayHaveAnyDeclaredGlobal reports whether any declared global in names could
-// appear in ctx.SourceFile. Undeclared globals are skipped. For small root sets
-// it runs a zero-alloc text pre-filter before querying ctx.Globals so lazy
-// inline `/* global */` directives are never parsed on non-matching files; for
-// larger sets it falls back to Tracker's shared per-file globalNameIndex
-// instead of linearly scanning the file once per name.
+// appear in ctx.SourceFile. Undeclared globals are skipped. Backed by the
+// per-file [sourceindex.SourceTextIndex], it checks each candidate in O(1)
+// before querying ctx.Globals so lazy inline `/* global */` directives are
+// never parsed on non-matching files regardless of candidate count.
 func MayHaveAnyDeclaredGlobal(ctx rule.RuleContext, names []string) bool {
-	const maxPreFilterNames = 10
-	if len(names) <= maxPreFilterNames {
-		return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, names, func(name string) bool {
-			return ctx.Globals.Access(name).IsDeclared()
-		})
-	}
-	var active [maxPreFilterNames]string
-	n := 0
-	for _, name := range names {
-		if !ctx.Globals.Access(name).IsDeclared() {
-			continue
-		}
-		if n == maxPreFilterNames {
-			return true
-		}
-		active[n] = name
-		n++
-	}
-	if n == 0 {
-		return false
-	}
-	return utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, active[:n]...)
+	return utils.SourceFileMayHaveMatchingIdentifierInContext(ctx, names, func(name string) bool {
+		return ctx.Globals.Access(name).IsDeclared()
+	})
 }
 
 // NormalizeIgnoreKey returns a canonical, collision-free cache key for a rule's
@@ -151,7 +131,7 @@ func (tracker *ReferenceTracker) TrackModules(traces map[string]*ReferenceTrace)
 		}
 		return traces[name]
 	}
-	if MayHaveModuleLoader(tracker.ctx.SourceFile) {
+	if utils.SourceFileMayHaveAnyIdentifierInContext(tracker.ctx, moduleLoaderGlobalNames...) {
 		load := func(node *ast.Node) {
 			args := node.AsCallExpression().Arguments
 			if args == nil || len(args.Nodes) == 0 {

@@ -86,7 +86,6 @@ type SourceTextIndex struct {
 	hasFloatOverflowCandidate bool
 	hasJSDocSignature         bool
 	hasBackslash              bool
-	hasUnicodeEscape          bool
 	hasLineContinuation       bool
 	hasEscapedNonASCII        bool
 	hasEscapedIdentBytePair   bool
@@ -310,7 +309,6 @@ func (idx *SourceTextIndex) recordEscape(text string, runEnd int) {
 		setASCIIMask(&idx.escapedAnyASCIIMask, ch)
 	case 'u':
 		if r, nextPos, ok := decodeUnicodeEscape(text, runEnd+1); ok {
-			idx.hasUnicodeEscape = true
 			idx.recordDecodedRune(r, text, nextPos, true)
 		}
 	case 'x':
@@ -468,36 +466,6 @@ func (idx *SourceTextIndex) MayHaveJSX(sf *ast.SourceFile) bool {
 		return idx.syntaxMask&syntaxLessThan != 0
 	}
 	return idx.syntaxMask&jsxSyntaxMask == jsxSyntaxMask
-}
-
-// HasBackslash reports whether the indexed source text contains '\' (or true
-// conservatively when the index has diagnostics or is invalid).
-func (idx *SourceTextIndex) HasBackslash() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasBackslash
-}
-
-// HasUnicodeEscape reports whether the indexed source text contains a valid
-// \uXXXX or \u{...} escape sequence (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasUnicodeEscape() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasUnicodeEscape
-}
-
-// HasLineContinuation reports whether the indexed source text contains a
-// backslash line continuation (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasLineContinuation() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasLineContinuation
-}
-
-// HasNonASCII reports whether the indexed source text contains any non-ASCII
-// byte (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasNonASCII() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasNonASCII
-}
-
-// HasCR reports whether the indexed source text contains a carriage return
-// byte '\r' (or true conservatively on diagnostics).
-func (idx *SourceTextIndex) HasCR() bool {
-	return idx == nil || !idx.validFile || idx.hasDiagnostics || idx.hasCR
 }
 
 func (idx *SourceTextIndex) mayHaveNonVerbatimIdent(name string) bool {

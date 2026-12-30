@@ -574,7 +574,14 @@ func (idx *globalNameIndex) refsForName(name string) []*ast.Node {
 			return refs
 		}
 	}
-	if idx.allIndexed || idx.isNameInScannedSets(name) || !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
+	if idx.allIndexed || idx.isNameInScannedSets(name) {
+		return nil
+	}
+	if idx.ctx.SourceFile != nil {
+		if !utils.SourceFileMayHaveIdentifierInContext(idx.ctx, name) {
+			return nil
+		}
+	} else if !utils.SourceFileMayHaveIdentifier(idx.sourceFile, name) {
 		return nil
 	}
 	idx.ensureNames([]string{name})
@@ -890,7 +897,7 @@ func SourceMayUseGlobal(ctx rule.RuleContext, name string) bool {
 			n++
 		}
 	}
-	return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, candidates[:n], func(candidate string) bool {
+	return utils.SourceFileMayHaveMatchingIdentifierInContext(ctx, candidates[:n], func(candidate string) bool {
 		return ctx.Globals.Access(candidate).IsDeclared()
 	})
 }
@@ -971,7 +978,7 @@ func (tracker *Tracker) globalReferenceCandidates(name string) []*ast.Node {
 			return nil
 		}
 	}
-	if !utils.SourceFileMayHaveIdentifier(tracker.ctx.SourceFile, name) {
+	if !utils.SourceFileMayHaveIdentifierInContext(tracker.ctx, name) {
 		return nil
 	}
 	if !tracker.ctx.Globals.Access(name).IsDeclared() {

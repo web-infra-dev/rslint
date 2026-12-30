@@ -281,7 +281,7 @@ var NoInvalidHtmlAttributeRule = rule.Rule{
 		if !configured(options) {
 			return nil
 		}
-		hasJSX := reactutil.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
 		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
 		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "rel") {
 			return nil

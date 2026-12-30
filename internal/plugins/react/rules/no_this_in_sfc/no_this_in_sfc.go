@@ -43,8 +43,9 @@ var NoThisInSfcRule = rule.Rule{
 	Name:   "react/no-this-in-sfc",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		pragma := reactutil.GetReactPragmaFromContext(ctx)
-		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		reactSettings := reactutil.GetReactSettings(ctx)
+		pragma := reactSettings.EffectivePragma(ctx)
+		wrappers := reactSettings.ComponentWrappers(pragma)
 		scopes := scopeAnalysis.For(ctx)
 
 		report := func(node *ast.Node) {

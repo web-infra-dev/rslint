@@ -112,6 +112,10 @@ func TestSourceFileMayHaveJSX(t *testing.T) {
 			if got := SourceFileMayHaveJSX(sf); got != tc.want {
 				t.Fatalf("SourceFileMayHaveJSX(%s) = %v, want %v (variant=%v)", tc.fileName, got, tc.want, sf.LanguageVariant)
 			}
+			ctx := (rule.RuleContext{SourceFile: sf}).WithFileCache(rule.NewFileCache())
+			if got := SourceFileMayHaveJSXInContext(ctx); got != tc.want {
+				t.Fatalf("SourceFileMayHaveJSXInContext(%s) = %v, want %v (variant=%v)", tc.fileName, got, tc.want, sf.LanguageVariant)
+			}
 		})
 	}
 }
@@ -312,6 +316,24 @@ function OuterComponent() {
 	// 5. Zero-value scopeAnalysis.Provider works safely without panicking.
 	if !IsStatelessReactComponent(outerComp, "React", scopeAnalysis.Provider{}) {
 		t.Fatal("zero-value Provider must still classify OuterComponent")
+	}
+
+	// 6. Immutable ReactSettings-owned wrapper slices are retained directly in
+	// statelessComponentBucket without cloning.
+	envSettings := map[string]interface{}{
+		"componentWrapperFunctions": []interface{}{"myWrap"},
+	}
+	env := &rule.RuleEnvironment{Settings: envSettings}
+	envCtx := (rule.RuleContext{SourceFile: sf, Settings: envSettings}).WithFileCache(rule.NewFileCacheWithEnvironment("/", env))
+	envScopes := scopeAnalysis.For(envCtx)
+	rs := GetReactSettings(envCtx)
+	envWrappers := rs.ComponentWrappers(rs.EffectivePragma(envCtx))
+	if !IsStatelessReactComponentWithWrappers(customArrow, "React", nil, envWrappers, envScopes) {
+		t.Fatal("myWrap arrow must classify under ReactSettings-owned wrappers")
+	}
+	envCache := componentCacheFor(envScopes)
+	if envCache == nil || len(envCache.firstStateless.wrappers) != len(envWrappers) || &envCache.firstStateless.wrappers[0] != &envWrappers[0] {
+		t.Fatal("expected statelessComponentBucket to retain immutable ReactSettings wrapper slice without cloning")
 	}
 }
 

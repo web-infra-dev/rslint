@@ -65,6 +65,7 @@ func ConfiguredRules(
 				Globals:             ExtractGlobals(mergedConfig.LanguageOptions),
 				TypeServicesEnabled: PluginTypeServicesEnabled(mergedConfig),
 			}
+			environment.InitCache()
 		}
 		ruleConfigCopy := ruleConfig
 		options := rule.NormalizeOptions(ruleConfigCopy.Options)

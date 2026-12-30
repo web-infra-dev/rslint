@@ -61,14 +61,19 @@ var NewlineAfterImportRule = rule.Rule{
 		// The linter visits SourceFile's children (not the SourceFile node itself),
 		// so a KindSourceFile listener would never fire. Process top-level statements directly.
 		sourceFile := ctx.SourceFile
-		if sourceFile != nil && sourceFile.Statements != nil {
+		if sourceFile != nil && sourceFile.Statements != nil && len(sourceFile.Statements.Nodes) > 0 {
 			statements := sourceFile.Statements.Nodes
-			lineStarts := sourceFile.ECMALineMap()
 			text := sourceFile.Text()
-			cursor := utils.LineCursorFor(ctx)
+			var cursor *utils.LineColumnCursor
+			getCursor := func() *utils.LineColumnCursor {
+				if cursor == nil {
+					cursor = utils.LineCursorFor(ctx)
+				}
+				return cursor
+			}
 
-			checkImportDeclarations(ctx, cursor, statements, lineStarts, text, opts)
-			checkRequireCalls(ctx, cursor, statements, lineStarts, text, opts)
+			checkImportDeclarations(ctx, getCursor, statements, text, opts)
+			checkRequireCalls(ctx, getCursor, statements, text, opts)
 		}
 
 		return rule.RuleListeners{}
@@ -87,7 +92,7 @@ func isImportStatement(stmt *ast.Node) bool {
 	return false
 }
 
-func checkImportDeclarations(ctx rule.RuleContext, cursor *utils.LineColumnCursor, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
+func checkImportDeclarations(ctx rule.RuleContext, getCursor func() *utils.LineColumnCursor, statements []*ast.Node, text string, opts ruleOptions) {
 	for i, stmt := range statements {
 		if !isImportStatement(stmt) {
 			continue
@@ -96,7 +101,7 @@ func checkImportDeclarations(ctx rule.RuleContext, cursor *utils.LineColumnCurso
 		// ESLint's checkImport checks considerComments before checking if nextNode
 		// exists, so a trailing comment after the last import can still trigger a report.
 		if opts.considerComments {
-			if checkCommentGap(ctx, cursor, stmt, stmt.End(), lineStarts, text, opts, "import") {
+			if checkCommentGap(ctx, getCursor(), stmt, stmt.End(), text, opts, "import") {
 				continue
 			}
 		}
@@ -111,7 +116,7 @@ func checkImportDeclarations(ctx rule.RuleContext, cursor *utils.LineColumnCurso
 			continue
 		}
 
-		checkForNewLine(ctx, cursor, stmt, nextStmt, lineStarts, text, opts, "import")
+		checkForNewLine(ctx, getCursor(), stmt, nextStmt, text, opts, "import")
 	}
 }
 
@@ -139,7 +144,7 @@ func findLastTopLevelRequire(node *ast.Node) *ast.Node {
 	return result
 }
 
-func checkRequireCalls(ctx rule.RuleContext, cursor *utils.LineColumnCursor, statements []*ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions) {
+func checkRequireCalls(ctx rule.RuleContext, getCursor func() *utils.LineColumnCursor, statements []*ast.Node, text string, opts ruleOptions) {
 	for i, stmt := range statements {
 		requireCall := findLastTopLevelRequire(stmt)
 		if requireCall == nil {
@@ -154,7 +159,7 @@ func checkRequireCalls(ctx rule.RuleContext, cursor *utils.LineColumnCursor, sta
 		// For requires, ESLint uses the require CALL's end line for the comment search
 		// window, but the containing STATEMENT's end line for the gap calculation.
 		if opts.considerComments {
-			if checkCommentGap(ctx, cursor, stmt, requireCall.End(), lineStarts, text, opts, "require") {
+			if checkCommentGap(ctx, getCursor(), stmt, requireCall.End(), text, opts, "require") {
 				continue
 			}
 		}
@@ -163,14 +168,14 @@ func checkRequireCalls(ctx rule.RuleContext, cursor *utils.LineColumnCursor, sta
 			continue
 		}
 
-		checkForNewLine(ctx, cursor, stmt, nextStmt, lineStarts, text, opts, "require")
+		checkForNewLine(ctx, getCursor(), stmt, nextStmt, text, opts, "require")
 	}
 }
 
 // getReportPos returns the position used for diagnostic reporting, following ESLint's convention:
 //   - single-line node → trimmed start position (preserves original column)
 //   - multi-line node  → column 0 of the node's end line
-func getReportPos(sf *ast.SourceFile, cursor *utils.LineColumnCursor, node *ast.Node, text string, lineStarts []core.TextPos) int {
+func getReportPos(sf *ast.SourceFile, cursor *utils.LineColumnCursor, node *ast.Node, text string) int {
 	trimmedPos := scanner.SkipTrivia(text, node.Pos())
 	startLine := cursor.Line(sf, trimmedPos)
 	endLine := cursor.Line(sf, node.End())
@@ -178,11 +183,11 @@ func getReportPos(sf *ast.SourceFile, cursor *utils.LineColumnCursor, node *ast.
 	if startLine == endLine {
 		return trimmedPos
 	}
-	return int(lineStarts[endLine])
+	return int(sf.ECMALineMap()[endLine])
 }
 
 // checkForNewLine reports when the gap between node and nextNode doesn't satisfy the count/exactCount options.
-func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node, nextNode *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) {
+func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node, nextNode *ast.Node, text string, opts ruleOptions, typ string) {
 	sf := ctx.SourceFile
 	nodeEndLine := cursor.Line(sf, node.End())
 	nextNodeStart := scanner.SkipTrivia(text, nextNode.Pos())
@@ -192,7 +197,7 @@ func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node,
 	expectedDiff := opts.count + 1
 
 	if lineDiff < expectedDiff || (opts.exactCount && lineDiff != expectedDiff) {
-		pos := getReportPos(sf, cursor, node, text, lineStarts)
+		pos := getReportPos(sf, cursor, node, text)
 		reportRange := core.NewTextRange(pos, pos)
 		msg := makeMessage(typ, opts.count)
 
@@ -223,7 +228,7 @@ func checkForNewLine(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node,
 // It checks trailing comments first (same line as the node), then leading comments
 // (on subsequent lines), because GetLeadingCommentRanges skips same-line comments
 // (collecting starts false until a newline is encountered).
-func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, windowAnchorEnd int, lineStarts []core.TextPos, text string, opts ruleOptions, typ string) bool {
+func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, windowAnchorEnd int, text string, opts ruleOptions, typ string) bool {
 	sf := ctx.SourceFile
 	windowEndLine := cursor.Line(sf, windowAnchorEnd)
 	stmtEndLine := cursor.Line(sf, node.End())
@@ -234,7 +239,7 @@ func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node 
 	for commentRange := range scanner.GetTrailingCommentRanges(nodeFactory, text, node.End()) {
 		commentLine := cursor.Line(sf, commentRange.Pos())
 		if commentLine >= windowEndLine && commentLine <= windowEndLine+opts.count+1 {
-			return handleCommentInGap(ctx, cursor, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
+			return handleCommentInGap(ctx, cursor, node, text, opts, typ, commentLine, stmtEndLine)
 		}
 	}
 
@@ -245,7 +250,7 @@ func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node 
 			break // past the search window
 		}
 		if commentLine >= windowEndLine {
-			return handleCommentInGap(ctx, cursor, node, lineStarts, text, opts, typ, commentLine, stmtEndLine)
+			return handleCommentInGap(ctx, cursor, node, text, opts, typ, commentLine, stmtEndLine)
 		}
 	}
 
@@ -254,12 +259,12 @@ func checkCommentGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node 
 
 // handleCommentInGap reports when the gap between the statement end and the comment is too small.
 // Always returns true to indicate a comment was found.
-func handleCommentInGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, lineStarts []core.TextPos, text string, opts ruleOptions, typ string, commentLine, stmtEndLine int) bool {
+func handleCommentInGap(ctx rule.RuleContext, cursor *utils.LineColumnCursor, node *ast.Node, text string, opts ruleOptions, typ string, commentLine, stmtEndLine int) bool {
 	lineDiff := commentLine - stmtEndLine
 	expectedDiff := opts.count + 1
 
 	if lineDiff < expectedDiff {
-		pos := getReportPos(ctx.SourceFile, cursor, node, text, lineStarts)
+		pos := getReportPos(ctx.SourceFile, cursor, node, text)
 		reportRange := core.NewTextRange(pos, pos)
 		msg := makeMessage(typ, opts.count)
 		ctx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {

@@ -331,6 +331,20 @@ func TestMayHaveAnyDeclaredGlobalSkipsLazyInlineGlobals(t *testing.T) {
 		t.Fatalf("LoadInlineGlobals called %d times on non-matching file, want 0", loader.calls)
 	}
 
+	// Larger candidate lists (>10 names) also stay on SourceTextIndex without
+	// waking lazy inline globals on non-matching files.
+	largeNames := []string{
+		"AbortController", "AbortSignal", "Blob", "BroadcastChannel", "Buffer",
+		"DOMException", "Event", "EventTarget", "FormData", "Headers",
+		"MessageChannel", "Request", "Response", "TextDecoder", "TextEncoder",
+	}
+	if MayHaveAnyDeclaredGlobal(ctx, largeNames) {
+		t.Fatal("MayHaveAnyDeclaredGlobal unexpectedly matched plain file for large candidate list")
+	}
+	if loader.calls != 0 {
+		t.Fatalf("LoadInlineGlobals called %d times on non-matching large candidate list, want 0", loader.calls)
+	}
+
 	// File containing a candidate identifier must consult lazy globals and respect inline `:off`.
 	withRequire := parser.ParseSourceFile(ast.SourceFileParseOptions{
 		FileName: "/with-require.ts",

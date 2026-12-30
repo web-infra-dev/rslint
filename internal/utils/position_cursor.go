@@ -12,16 +12,14 @@ import (
 
 type lineColumnCursorFileKey struct{}
 
-// LineCursorFor returns the per-file LineColumnCursor bound to ctx.SourceFile.
-// Rules performing monotonic position lookups can share one cursor per file via
-// ctx's FileCache, avoiding repeated binary searches and O(N^2) UTF-16 scans
-// on long or minified lines. Contexts without a FileCache receive a fresh
-// cursor bound to ctx.SourceFile.
+// LineCursorFor returns the per-file LineColumnCursor cached in ctx's
+// FileCache. The cursor binds lazily on the first Line or LineAndUTF16Column
+// query so rules that obtain it in Run do not eagerly compute ECMALineMap on
+// files that never query line/column coordinates. Contexts without a FileCache
+// receive a fresh unbound cursor.
 func LineCursorFor(ctx rule.RuleContext) *LineColumnCursor {
 	return rule.CachedByFile(ctx, lineColumnCursorFileKey{}, func() *LineColumnCursor {
-		cursor := &LineColumnCursor{}
-		cursor.Bind(ctx.SourceFile)
-		return cursor
+		return &LineColumnCursor{}
 	})
 }
 
@@ -41,11 +39,19 @@ type LineColumnCursor struct {
 	lineUTF16Col int
 }
 
+func isNilSourceFile(sourceFile ast.SourceFileLike) bool {
+	if sourceFile == nil {
+		return true
+	}
+	sf, ok := sourceFile.(*ast.SourceFile)
+	return ok && sf == nil
+}
+
 // Bind associates the cursor with sourceFile if it differs from the currently
 // bound file (compared by backing string pointer and length). Passing nil
 // resets the cursor.
 func (c *LineColumnCursor) Bind(sourceFile ast.SourceFileLike) {
-	if sourceFile == nil {
+	if isNilSourceFile(sourceFile) {
 		c.hasFile = false
 		c.text = ""
 		c.lineMap = nil
@@ -102,7 +108,7 @@ func (c *LineColumnCursor) lineOf(pos int) (int, bool) {
 // sourceFile without computing a UTF-16 column, matching
 // scanner.ComputeLineOfPosition(sourceFile.ECMALineMap(), pos).
 func (c *LineColumnCursor) Line(sourceFile ast.SourceFileLike, pos int) int {
-	if sourceFile == nil {
+	if isNilSourceFile(sourceFile) {
 		return 0
 	}
 	c.Bind(sourceFile)
@@ -117,7 +123,7 @@ func (c *LineColumnCursor) Line(sourceFile ast.SourceFileLike, pos int) int {
 // column of byte offset pos in sourceFile, matching
 // scanner.GetECMALineAndUTF16CharacterOfPosition.
 func (c *LineColumnCursor) LineAndUTF16Column(sourceFile ast.SourceFileLike, pos int) (int, int) {
-	if sourceFile == nil {
+	if isNilSourceFile(sourceFile) {
 		return 0, 0
 	}
 	c.Bind(sourceFile)

@@ -218,7 +218,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "key") {
 			return nil
 		}
-		hasJSX := ctx.SourceFile == nil || utils.SourceFileMayHaveJSX(ctx.SourceFile)
+		hasJSX := ctx.SourceFile == nil || utils.SourceFileMayHaveJSXInContext(ctx)
 		hasCall := ctx.SourceFile == nil ||
 			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "createElement", "cloneElement", "react")
 		if !hasJSX && !hasCall {
