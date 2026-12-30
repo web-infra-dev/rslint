@@ -280,7 +280,7 @@ func hasEnclosingNonArrowFunction(node *ast.Node) bool {
 
 // isArgumentsIdentifier reports whether the node is an Identifier whose
 // text is literally "arguments". The caller decides whether it is a real
-// reference (see isLexicalArgumentsReference).
+// reference (see classifyArgumentsReference).
 func isArgumentsIdentifier(node *ast.Node) bool {
 	return node.Kind == ast.KindIdentifier && node.AsIdentifier().Text == "arguments"
 }
@@ -340,45 +340,85 @@ func argumentsBindingScope(ref *ast.Node, sym *ast.Symbol) *ast.Node {
 	return nil
 }
 
-// isLexicalArgumentsReference reports whether an `arguments` identifier
-// references an `arguments` variable owned by Program scope (an explicit
-// Program-scope binding or an effective declared global) or by an enclosing
-// non-arrow function scope (implicit `arguments`, parameter, or function-scope
-// declaration), matching ESLint's `enterFunction` collection on Program,
-// FunctionDeclaration, and FunctionExpression.
-//
-// References that resolve to an arrow function's own parameter/body binding or
-// to a nested block/for/catch binding do NOT match, so converting the arrow to
-// a method shorthand remains allowed.
-func isLexicalArgumentsReference(ctx rule.RuleContext, node *ast.Node) bool {
-	if !scope.IsReferenceIdentifier(node) ||
-		scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue == 0 {
-		return false
+// classifyArgumentsReference classifies an `arguments` identifier reference
+// inside an arrow function, returning:
+//   - blocksDiagnostic: true when the reference resolves to an `arguments`
+//     variable owned by ESLint's `Program` scope (global-scope binding or
+//     effective declared global) or by an enclosing non-arrow function scope
+//     (matching ESLint's `enterFunction` on Program / FunctionDeclaration /
+//     FunctionExpression, including type references to an enclosing function's
+//     `<arguments>` type parameter).
+//   - valueArgScope: when blocksDiagnostic is false and node is a runtime value
+//     reference resolving to an authored lexical binding (or CommonJS wrapper
+//     binding), the AST scope node owning that binding. When that scope lies
+//     strictly outside a candidate arrow being converted to a method, the
+//     diagnostic is kept for ESLint parity while the unsafe autofix is withheld.
+func classifyArgumentsReference(ctx rule.RuleContext, node *ast.Node) (blocksDiagnostic bool, valueArgScope *ast.Node) {
+	if !scope.IsReferenceIdentifier(node) {
+		return false, nil
 	}
+	isValueRef := scope.TypeScriptReferenceMeaning(node)&ast.SemanticMeaningValue != 0
 	if ctx.Refs == nil {
-		return hasEnclosingNonArrowFunction(node) || ctx.Globals.Access("arguments").IsDeclared()
+		return hasEnclosingNonArrowFunction(node) || ctx.Globals.Access("arguments").IsDeclared(), nil
 	}
 	sym := ctx.Refs.ResolveInFile(node)
+	if sym == nil && !isValueRef {
+		// In @typescript-eslint/scope-manager, value and type bindings share
+		// each scope's variable map, so an unresolved type reference `arguments`
+		// still binds to an enclosing function's implicit `arguments` (or a
+		// nearer value binding).
+		sym = ctx.Refs.ResolveInFileWithMeaning(node, ast.SymbolFlagsValue|ast.SymbolFlagsAlias)
+	}
 	if sym == nil {
 		if ctx.Refs.HasImplicitWrapperBinding("arguments") {
-			return false
+			if isValueRef {
+				return false, ctx.SourceFile.AsNode()
+			}
+			return false, nil
 		}
-		return ctx.Globals.Access("arguments").IsDeclared()
+		return ctx.Globals.Access("arguments").IsDeclared(), nil
 	}
 	// Synthetic implicit `arguments` symbol supplied by an enclosing non-arrow
 	// function (RefStore already steps over computed property names and
 	// decorators of methods/accessors).
 	if len(sym.Declarations()) == 0 {
-		return true
+		return true, nil
 	}
 	bindingScope := argumentsBindingScope(node, sym)
 	if bindingScope == nil {
-		return false
+		return false, nil
 	}
 	if bindingScope.Kind == ast.KindSourceFile {
-		return !ctx.Refs.HasImplicitWrapperBinding("arguments")
+		if !ctx.Refs.HasNonGlobalProgramScope() {
+			return true, nil
+		}
+		if isValueRef {
+			return false, bindingScope
+		}
+		return false, nil
 	}
-	return isNonArrowFunction(bindingScope)
+	if isNonArrowFunction(bindingScope) {
+		return true, nil
+	}
+	if isValueRef {
+		return false, bindingScope
+	}
+	return false, nil
+}
+
+type lexicalInfo struct {
+	blocksDiagnostic  bool
+	outermostArgScope *ast.Node
+}
+
+func pickOutermostScope(cur, candidate *ast.Node) *ast.Node {
+	if candidate == nil {
+		return cur
+	}
+	if cur == nil || candidate.Pos() < cur.Pos() || (candidate.Pos() == cur.Pos() && candidate.End() > cur.End()) {
+		return candidate
+	}
+	return cur
 }
 
 var ObjectShorthandRule = rule.Rule{
@@ -396,18 +436,18 @@ var ObjectShorthandRule = rule.Rule{
 		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
 		isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
 		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
-		var lexicalMemo map[*ast.Node]bool
+		var lexicalMemo map[*ast.Node]lexicalInfo
 
-		var arrowUsesLexicalIdentifier func(arrow *ast.Node) bool
-		arrowUsesLexicalIdentifier = func(arrow *ast.Node) bool {
+		var analyzeArrowLexical func(arrow *ast.Node) lexicalInfo
+		analyzeArrowLexical = func(arrow *ast.Node) lexicalInfo {
 			if cached, ok := lexicalMemo[arrow]; ok {
 				return cached
 			}
-			found := false
+			var info lexicalInfo
 			var visit ast.Visitor
 			visit = func(node *ast.Node) bool {
-				if found || node == nil || utils.IsJSDocSyntaxNode(node) {
-					return found
+				if info.blocksDiagnostic || node == nil || utils.IsJSDocSyntaxNode(node) {
+					return info.blocksDiagnostic
 				}
 				if isJSFile {
 					switch node.Kind {
@@ -419,23 +459,29 @@ var ObjectShorthandRule = rule.Rule{
 				}
 				switch node.Kind {
 				case ast.KindThisKeyword, ast.KindSuperKeyword:
-					found = true
+					info.blocksDiagnostic = true
 					return true
 				case ast.KindMetaProperty:
 					if mp := node.AsMetaProperty(); mp != nil && mp.KeywordToken == ast.KindNewKeyword {
-						found = true
+						info.blocksDiagnostic = true
 						return true
 					}
 				case ast.KindIdentifier:
-					if mayHaveArguments && isArgumentsIdentifier(node) && isLexicalArgumentsReference(ctx, node) {
-						found = true
-						return true
+					if mayHaveArguments && isArgumentsIdentifier(node) {
+						blocks, argScope := classifyArgumentsReference(ctx, node)
+						if blocks {
+							info.blocksDiagnostic = true
+							return true
+						}
+						info.outermostArgScope = pickOutermostScope(info.outermostArgScope, argScope)
 					}
 				case ast.KindArrowFunction:
-					if arrowUsesLexicalIdentifier(node) {
-						found = true
+					sub := analyzeArrowLexical(node)
+					if sub.blocksDiagnostic {
+						info.blocksDiagnostic = true
 						return true
 					}
+					info.outermostArgScope = pickOutermostScope(info.outermostArgScope, sub.outermostArgScope)
 					return false
 				case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
 					ast.KindMethodDeclaration, ast.KindGetAccessor,
@@ -456,10 +502,10 @@ var ObjectShorthandRule = rule.Rule{
 			}
 			arrow.ForEachChild(visit)
 			if lexicalMemo == nil {
-				lexicalMemo = make(map[*ast.Node]bool, 4)
+				lexicalMemo = make(map[*ast.Node]lexicalInfo, 4)
 			}
-			lexicalMemo[arrow] = found
-			return found
+			lexicalMemo[arrow] = info
+			return info
 		}
 
 		// Messages.
@@ -671,7 +717,8 @@ var ObjectShorthandRule = rule.Rule{
 			bodyText := strings.TrimLeft(sourceText[arrowTokenEnd:fnRange.End()], " \t")
 
 			// Wrap a single identifier parameter in parentheses: `x => …`.
-			if len(paramsText) == 0 || paramsText[0] != '(' {
+			// Generic arrows start with `<T>(...)`, which must not be wrapped.
+			if len(paramsText) == 0 || (paramsText[0] != '(' && paramsText[0] != '<') {
 				paramsText = "(" + paramsText + ")"
 			}
 
@@ -846,7 +893,17 @@ var ObjectShorthandRule = rule.Rule{
 				if !opts.avoidExplicitReturnArrows {
 					return
 				}
-				if arrowUsesLexicalIdentifier(value) {
+				lex := analyzeArrowLexical(value)
+				if lex.blocksDiagnostic {
+					return
+				}
+				if lex.outermostArgScope != nil &&
+					(lex.outermostArgScope.Pos() < value.Pos() || lex.outermostArgScope.End() > value.End()) {
+					// Captures an outer arrow/block `arguments` value binding:
+					// keep the ESLint diagnostic but withhold the unsafe fix
+					// because converting to a method would shadow it with the
+					// method's implicit `arguments`.
+					ctx.ReportNode(node, msgExpectedMethodShorthand)
 					return
 				}
 				ctx.ReportNodeWithDeferredFixes(node, msgExpectedMethodShorthand, func() []rule.RuleFix {

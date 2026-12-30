@@ -119,6 +119,16 @@ const api = {
 				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
 				Globals:         map[string]any{"arguments": "readonly"},
 			},
+			// Type references to an enclosing function's `<arguments>` type
+			// parameter match ESLint + @typescript-eslint/parser scope tracking.
+			{
+				Code:    `function make<arguments>() { return { id: <T extends arguments>(value: T) => { return value; } }; }`,
+				Options: avoidArrows,
+			},
+			{
+				Code:    `function make<arguments>() { return { id: (value: arguments) => { return value; } }; }`,
+				Options: avoidArrows,
+			},
 			// Default mode leaves explicit-return arrows alone without registering lexical listeners.
 			{
 				Code: `const o = { foo: () => { return 1; }, bar() { return 2; }, a };`,
@@ -283,6 +293,66 @@ const api = {
 };`},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "expectedMethodShorthand", Line: 3, Column: 7},
+				},
+			},
+			// Generic arrow function produces valid generic method shorthand (must not wrap `<T>` in parens).
+			{
+				Code:    `function make<T>() { return { id: <U extends T>(value: U) => { return value; } }; }`,
+				Options: avoidArrows,
+				Output:  []string{`function make<T>() { return { id<U extends T>(value: U) { return value; } }; }`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 31},
+				},
+			},
+			// Arrow capturing an outer arrow's `arguments` parameter: keep ESLint's
+			// diagnostic while withholding the unsafe autofix (converting to a method
+			// would shadow the outer arrow's `arguments` binding).
+			{
+				Code: `function build(rows) {
+  return rows.map(({ arguments }) => ({
+    first: () => { return arguments[0]; }
+  }));
+}`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 3, Column: 5},
+				},
+			},
+			// Same outer arrow capture under commonjs sourceType: diagnostic with no autofix.
+			{
+				Code: `function build(rows) {
+  return rows.map(({ arguments }) => ({
+    first: () => { return arguments[0]; }
+  }));
+}`,
+				FileName:        "script.js",
+				TSConfig:        "tsconfig.allow-js.json",
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "commonjs"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 3, Column: 5},
+				},
+			},
+			// Arrow declaring its own destructured `({ arguments })` parameter safely
+			// autofixes because the parameter continues to shadow the method's implicit `arguments`.
+			{
+				Code:            `const o = { first: ({ arguments }) => { return arguments[0]; } };`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Output:          []string{`const o = { first({ arguments }) { return arguments[0]; } };`},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 13},
+				},
+			},
+			// Arrow capturing an outer block's `const arguments`: keep ESLint's
+			// diagnostic while withholding the unsafe autofix.
+			{
+				Code:            `{ const arguments = ["Ada"]; const o = { first: () => { return arguments[0]; } }; }`,
+				Options:         avoidArrows,
+				LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "expectedMethodShorthand", Line: 1, Column: 42},
 				},
 			},
 			// Top-level `arguments` (no enclosing non-arrow function) does not block conversion.
