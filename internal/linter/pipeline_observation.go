@@ -34,18 +34,19 @@ type observationUnitExecution struct {
 // validation and execution. Only actual fix planning retains a source reader;
 // the executor retains neither the producer Generation nor its LintPlan.
 type preparedObservation struct {
-	native                *nativeObservationWork
-	plugin                pluginTask
-	lease                 *releaseLease
-	reservation           *programReservation
-	readFixText           sourceTextReader
-	targetSyntaxBlocked   bool
-	hasLoadedPrograms     bool
-	loadedWeightFiles     int
-	actualCheckerCount    int
-	perExtraCheckerWeight int
-	loadedASTs            []*ast.SourceFile
-	programRootIdentities []string
+	native                  *nativeObservationWork
+	plugin                  pluginTask
+	lease                   *releaseLease
+	reservation             *programReservation
+	readFixText             sourceTextReader
+	targetSyntaxBlocked     bool
+	hasLoadedPrograms       bool
+	loadedWeightFiles       int
+	actualCheckerCount      int
+	perExtraCheckerWeight   int
+	typedPluginCheckerBytes uint64
+	loadedASTs              []*ast.SourceFile
+	programRootIdentities   []string
 }
 
 func prepareObservation(
@@ -157,28 +158,7 @@ func prepareObservation(
 	hasLoadedPrograms := false
 	var loadedASTs []*ast.SourceFile
 	if collectWeight {
-		var seenASTs map[*ast.SourceFile]struct{}
-		if len(generation.Native.Programs) > 1 {
-			seenASTs = make(map[*ast.SourceFile]struct{})
-		}
-		for _, prog := range generation.Native.Programs {
-			if prog == nil {
-				continue
-			}
-			hasLoadedPrograms = true
-			files := prog.NonDefaultLibrarySourceFiles()
-			if seenASTs == nil {
-				loadedASTs = files
-				break
-			}
-			for _, sf := range files {
-				if _, dup := seenASTs[sf]; !dup {
-					seenASTs[sf] = struct{}{}
-					loadedASTs = append(loadedASTs, sf)
-				}
-			}
-		}
-		loadedWeightFiles = len(loadedASTs)
+		hasLoadedPrograms, loadedWeightFiles, loadedASTs = collectProgramWeightASTs(generation.Native.Programs)
 	}
 	// On pure-native one-shot observations with no typed plugins, no fix
 	// planning, and no borrowed owner lease, allow reclaimable checker pools
@@ -225,17 +205,39 @@ func prepareObservation(
 	if !allReclaimable {
 		actualCheckerCount = 0
 	}
+	var typedPluginCheckerBytes uint64
+	if pluginWork.usesTypeCheckers() {
+		var seen map[*program.Program]struct{}
+		if len(generation.Native.Programs) > 1 {
+			seen = make(map[*program.Program]struct{}, len(generation.Native.Programs))
+		}
+		for _, prog := range generation.Native.Programs {
+			if prog == nil {
+				continue
+			}
+			if seen != nil {
+				if _, dup := seen[prog]; dup {
+					continue
+				}
+				seen[prog] = struct{}{}
+			}
+			if perChecker, _ := program.EstimatedCheckerMemoryBytes(prog); perChecker > 0 {
+				typedPluginCheckerBytes += perChecker
+			}
+		}
+	}
 	prepared := preparedObservation{
-		native:                nativeWork,
-		plugin:                pluginWork,
-		lease:                 lease,
-		reservation:           reservation,
-		targetSyntaxBlocked:   targetSyntaxBlocked,
-		hasLoadedPrograms:     hasLoadedPrograms,
-		loadedWeightFiles:     loadedWeightFiles,
-		actualCheckerCount:    actualCheckerCount,
-		loadedASTs:            loadedASTs,
-		programRootIdentities: generation.ProgramRootIdentities,
+		native:                  nativeWork,
+		plugin:                  pluginWork,
+		lease:                   lease,
+		reservation:             reservation,
+		targetSyntaxBlocked:     targetSyntaxBlocked,
+		hasLoadedPrograms:       hasLoadedPrograms,
+		loadedWeightFiles:       loadedWeightFiles,
+		actualCheckerCount:      actualCheckerCount,
+		typedPluginCheckerBytes: typedPluginCheckerBytes,
+		loadedASTs:              loadedASTs,
+		programRootIdentities:   generation.ProgramRootIdentities,
 	}
 	if planChanges {
 		prepared.readFixText = generation.Target.ReadText
@@ -258,6 +260,9 @@ func executePreparedObservation(
 	defer lease.close()
 	nativeWork := prepared.native
 	defer nativeWork.close()
+	if nativeWork != nil && nativeWork.execution != nil {
+		nativeWork.execution.ctx = ctx
+	}
 	pluginWork := prepared.plugin
 	typesTransferred := false
 	defer func() {
@@ -281,6 +286,7 @@ func executePreparedObservation(
 			prepared.reservation,
 			canDowngradeAfterNative,
 			prepared.perExtraCheckerWeight,
+			prepared.typedPluginCheckerBytes,
 			policy.Demand.SourceFiles,
 			execution,
 		)
@@ -342,12 +348,20 @@ func executePreparedObservation(
 		// state, so watcher/Program resources are released before a reverse request
 		// can block.
 		lease.close()
+		if !pluginWork.usesTypeCheckers() {
+			prepared.reservation.releaseAllCheckerMemory()
+		}
 		if err := ctx.Err(); err != nil {
 			return execution, err
 		}
 		if len(pluginWork.inputs) == 0 {
 			execution.pluginKind = pluginObservationNone
 			return execution, nil
+		}
+		if pluginWork.usesTypeCheckers() && prepared.reservation != nil && prepared.typedPluginCheckerBytes > 0 {
+			if err := prepared.reservation.acquireCheckerMemory(ctx, prepared.typedPluginCheckerBytes, prepared.typedPluginCheckerBytes); err != nil {
+				return execution, joinContextError(err, ctx)
+			}
 		}
 		outcome := pluginWork.runRaw(ctx, dispatcher)
 		execution.pluginKind = pluginObservationJoined
@@ -393,6 +407,9 @@ func executePreparedObservation(
 			return execution, nil
 		}
 		lease.close()
+		if !pluginWork.usesTypeCheckers() {
+			prepared.reservation.releaseAllCheckerMemory()
+		}
 		execution.pluginKind = pluginObservationProgressive
 		typesTransferred = true
 		execution.deferredTask = &pluginWork
@@ -410,6 +427,7 @@ func executeConcurrentObservation(
 	reservation *programReservation,
 	canDowngradeAfterNative bool,
 	perExtraCheckerWeight int,
+	typedPluginCheckerBytes uint64,
 	retainResultASTs bool,
 	execution observationUnitExecution,
 ) (observationUnitExecution, error) {
@@ -508,7 +526,16 @@ func executeConcurrentObservation(
 			// shared Program ASTs and sibling syntax caches accurately accounted.
 			reclaimedCheckers := pluginTask.shrinkCheckersAfterNative()
 			if reservation != nil {
-				reservation.downgradeTypedAfterNative(1, reclaimedCheckers*perExtraCheckerWeight)
+				reservation.downgradeTypedAfterNativeWithReclaimed(
+					1,
+					reclaimedCheckers*perExtraCheckerWeight,
+					reclaimedCheckers,
+				)
+			}
+		}
+		if reservation != nil && typedPluginCheckerBytes > 0 {
+			if err := reservation.acquireCheckerMemory(ctx, typedPluginCheckerBytes, typedPluginCheckerBytes); err != nil {
+				return execution, joinContextError(err, ctx)
 			}
 		}
 		execution.pluginKind = pluginObservationJoined

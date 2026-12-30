@@ -2,10 +2,12 @@ package linter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1712,6 +1714,23 @@ func (f countingRealpathFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 	return f.FS.Realpath(path)
 }
 
+type blockingRealpathFS struct {
+	vfs.FS
+	target  string
+	armed   *atomic.Bool
+	seen    *atomic.Bool
+	onEnter func()
+	onExit  func()
+}
+
+func (f blockingRealpathFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	if f.armed.Load() && path.AsString() == f.target && f.seen.CompareAndSwap(false, true) {
+		f.onEnter()
+		defer f.onExit()
+	}
+	return f.FS.Realpath(path)
+}
+
 func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 	pinStandardTestMemoryBudget(t)
 	previousProcs := runtime.GOMAXPROCS(8)
@@ -1738,8 +1757,10 @@ func TestLoadedProgramWeightCountsTransitiveSourceFiles(t *testing.T) {
 	if len(smallProg.SourceFiles()) < 6 {
 		t.Fatalf("expected bundled libs + declarations in SourceFiles, got %d", len(smallProg.SourceFiles()))
 	}
-	if got := loadedProgramWeightFiles(smallProg); got != 3 {
-		t.Fatalf("loadedProgramWeightFiles(1 root + 2 .d.ts + libs) = %d, want 3", got)
+	// 1 first-party .ts (8 eighths) + 2 tiny .d.ts (1 eighth each) = 10 eighths -> 2 weighted units;
+	// bundled lib.*.d.ts files are excluded completely.
+	if got := loadedProgramWeightFiles(smallProg); got != 2 {
+		t.Fatalf("loadedProgramWeightFiles(1 root + 2 tiny .d.ts + libs) = %d, want 2", got)
 	}
 
 	var secondRealpathCalls atomic.Int32
@@ -1980,13 +2001,13 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 		{sysmem.MemoryLimit{Bytes: 4*gib + 1, Known: true}, 8, defaultProgramMemoryBudget, 4},
 		{sysmem.MemoryLimit{Bytes: 6 * gib, Known: true}, 3, defaultProgramMemoryBudget, 3},
 		{sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
-		{sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 4},
-		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 4},
-		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 2850, 4},
-		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3100, 4},
-		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 3600, 4},
-		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 3600, 4},
-		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 3600, 4},
+		{sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 5},
+		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 6},
+		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 3532, 8},
+		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 4464, 10},
+		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 6328, 12},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 8192, 12},
+		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 8192, 12},
 	}
 	for _, tc := range cases {
 		gotBudget, gotProg := computeProgramSchedulingLimits(tc.limit, tc.procs)
@@ -2312,8 +2333,11 @@ func TestMaxConcurrentThinRootBuildsScalesWithMemoryHeadroom(t *testing.T) {
 	}{
 		{constrainedProgramMemoryBudget, 2, 1},
 		{defaultProgramMemoryBudget, 4, 2},
-		{standardProgramMemoryBudget, 4, 3},
-		{3100, 4, 4},
+		{standardProgramMemoryBudget, 6, 3},
+		{3532, 8, 4},
+		{4464, 10, 5},
+		{6328, 12, 8},
+		{maxProgramMemoryBudget, 12, 10},
 		{maxProgramMemoryBudget, 4, 4},
 		{maxProgramMemoryBudget, 1, 1},
 	}
@@ -2322,4 +2346,590 @@ func TestMaxConcurrentThinRootBuildsScalesWithMemoryHeadroom(t *testing.T) {
 			t.Errorf("maxConcurrentThinRootBuilds(%d, %d) = %d, want %d", tc.memBudget, tc.maxPrograms, got, tc.want)
 		}
 	}
+}
+
+func TestRunLinterScalesConcurrentProgramsOnHighResourceHost(t *testing.T) {
+	prevLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevLimit })
+
+	previousProcs := runtime.GOMAXPROCS(16)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
+
+	const wantConcurrency = 12
+	const programCount = wantConcurrency + 3
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	entered := make(chan struct{}, programCount)
+	var active, peak, completed atomic.Int32
+	opts, _ := programAdmissionTestOptions(t, programCount, false, func(rule.RuleContext) rule.RuleListeners {
+		current := active.Add(1)
+		updateProgramAdmissionPeak(&peak, current)
+		entered <- struct{}{}
+		<-release
+		active.Add(-1)
+		completed.Add(1)
+		return nil
+	})
+	done := make(chan programAdmissionOutcome, 1)
+	finished := make(chan struct{})
+	t.Cleanup(func() {
+		unblock()
+		joinProgramAdmissionTestWorker(t, finished)
+	})
+	go func() {
+		defer close(finished)
+		result, err := RunLinter(opts)
+		done <- programAdmissionOutcome{result: result, err: err}
+	}()
+	for range wantConcurrency {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d independent Programs did not become active on 64 GiB / 16 CPU host", wantConcurrency)
+		}
+	}
+	select {
+	case <-entered:
+		t.Fatalf("more than %d Programs entered concurrently on 64 GiB / 16 CPU host", wantConcurrency)
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case got := <-done:
+		if got.err != nil || got.result == nil || got.result.LintedFileCount != programCount ||
+			completed.Load() != programCount || peak.Load() != wantConcurrency || active.Load() != 0 {
+			t.Fatalf("result/error/completed/peak/active = %+v/%v/%d/%d/%d",
+				got.result, got.err, completed.Load(), peak.Load(), active.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("admitted and pending Programs did not all complete")
+	}
+}
+
+func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
+	if got := externalDeclarationWeightEighths(nil); got != 0 {
+		t.Fatalf("externalDeclarationWeightEighths(nil) = %d, want 0", got)
+	}
+	if got := weightUnitsFromEighths(0); got != 0 {
+		t.Fatalf("weightUnitsFromEighths(0) = %d, want 0", got)
+	}
+
+	impl := &ast.SourceFile{IsDeclarationFile: false, NodeCount: 10}
+	if got := externalDeclarationWeightEighths(impl); got != 8 {
+		t.Fatalf("implementation file weight = %d eighths, want 8 (1.0 unit)", got)
+	}
+
+	tinyDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 10}
+	if got := externalDeclarationWeightEighths(tinyDecl); got != 1 {
+		t.Fatalf("tiny declaration file weight = %d eighths, want 1 (0.125 unit)", got)
+	}
+
+	mediumDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 1_000}
+	if got := externalDeclarationWeightEighths(mediumDecl); got != 3 {
+		t.Fatalf("1,000-node declaration file weight = %d eighths, want 3", got)
+	}
+
+	giantDecl := &ast.SourceFile{IsDeclarationFile: true, NodeCount: 300_000}
+	if got := externalDeclarationWeightEighths(giantDecl); got != 601 {
+		t.Fatalf("300,000-node declaration file weight = %d eighths, want 601", got)
+	}
+
+	// 10,000 tiny .d.ts stubs still weigh 1,250 units (+150 base = 1,400 > 1,200),
+	// keeping constrained 2-4 GiB containers strictly protected from concurrent overload.
+	stubUnits := weightUnitsFromEighths(10_000 * externalDeclarationWeightEighths(tinyDecl))
+	if stubUnits != 1250 {
+		t.Fatalf("10,000 tiny .d.ts stubs = %d units, want 1250", stubUnits)
+	}
+	if weight := estimateProgramMemoryWeight(true, stubUnits, 1, 1); weight <= constrainedProgramMemoryBudget {
+		t.Fatalf("10,000-stub typed Program weight = %d, want > constrained budget %d", weight, constrainedProgramMemoryBudget)
+	}
+
+	// Shared liveASTs accounting charges weighted external .d.ts ASTs once across
+	// concurrent Programs and transfers base pool ownership cleanly on close.
+	sharedDecls := make([]*ast.SourceFile, 960)
+	for i := range sharedDecls {
+		sharedDecls[i] = &ast.SourceFile{IsDeclarationFile: true, NodeCount: 10}
+	}
+	ownA := &ast.SourceFile{IsDeclarationFile: false, NodeCount: 10}
+	ownB := &ast.SourceFile{IsDeclarationFile: false, NodeCount: 10}
+	astsA := packProgramWeightASTs([]*ast.SourceFile{ownA}, sharedDecls)
+	astsB := packProgramWeightASTs([]*ast.SourceFile{ownB}, sharedDecls)
+
+	weightA := estimateProgramMemoryWeight(true, weightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
+	weightB := estimateProgramMemoryWeight(true, weightUnitsFromEighths(8+960), 1, 1) // 150 + 121 = 271
+	if weightA != 271 || weightB != 271 {
+		t.Fatalf("solo weights = (%d, %d), want (271, 271)", weightA, weightB)
+	}
+
+	admission := newProgramAdmission(8, 4, defaultProgramMemoryBudget)
+	admission.mu.Lock()
+	resA := admission.reserveLocked(1, 500, false)
+	resB := admission.reserveLocked(1, 500, false)
+	admission.mu.Unlock()
+
+	resA.finishBuildWithASTs(weightA, astsA)
+	resB.finishBuildWithASTs(weightB, astsB)
+	admission.mu.Lock()
+	// Solo pool = (7 * 968) / 64 = 105, private = 271 - 105 = 166 each.
+	// Combined unique eighths = 8 + 8 + 960 = 976 -> pool = (7 * 976) / 64 = 106.
+	// Combined memUsed = 166 + 166 + 106 = 438 (vs 542 without deduplication).
+	combined := admission.memUsedLocked()
+	admission.mu.Unlock()
+	if combined != 438 {
+		t.Fatalf("combined shared external .d.ts memUsed = %d, want 438", combined)
+	}
+
+	resA.close()
+	admission.mu.Lock()
+	afterAClose := admission.memUsedLocked()
+	admission.mu.Unlock()
+	if afterAClose != weightB {
+		t.Fatalf("memUsed after A closed = %d, want exact solo weight %d", afterAClose, weightB)
+	}
+	resB.close()
+
+	// Mixed ownership: Program C holds 160 declaration files as first-party roots
+	// (full 8 eighths each -> 160 units), while Program D holds the exact same
+	// *ast.SourceFile pointers as external declarations (1 eighth each -> 20 units).
+	// When C closes first, pool ownership transitions cleanly from 160 -> 20 units
+	// leaving D at its exact solo weight without drift.
+	mixedDecls := make([]*ast.SourceFile, 160)
+	for i := range mixedDecls {
+		mixedDecls[i] = &ast.SourceFile{IsDeclarationFile: true, NodeCount: 10}
+	}
+	weightC := estimateProgramMemoryWeight(true, 160, 1, 1) // 310
+	weightD := estimateProgramMemoryWeight(true, 20, 1, 1)  // 170
+	admission.mu.Lock()
+	resC := admission.reserveLocked(1, 310, false)
+	resD := admission.reserveLocked(1, 170, false)
+	admission.mu.Unlock()
+	resC.finishBuildWithASTs(weightC, mixedDecls)
+	resD.finishBuildWithASTs(weightD, packProgramWeightASTs(nil, mixedDecls))
+	resC.close()
+	admission.mu.Lock()
+	afterCClose := admission.memUsedLocked()
+	admission.mu.Unlock()
+	if afterCClose != weightD {
+		t.Fatalf("mixed ownership memUsed after first-party C closed = %d, want exact external D solo weight %d", afterCClose, weightD)
+	}
+	resD.close()
+	admission.mu.Lock()
+	afterAllClosed := admission.memUsedLocked()
+	remainingLive := len(admission.liveASTs)
+	admission.mu.Unlock()
+	if afterAllClosed != 0 || remainingLive != 0 {
+		t.Fatalf("after all closed: memUsed=%d liveASTs=%d, want 0/0", afterAllClosed, remainingLive)
+	}
+}
+
+func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
+	const (
+		mib          = uint64(1) << 20
+		budget512MiB = 512 * mib
+		cost308MiB   = 308 * mib
+		cost700MiB   = 700 * mib
+	)
+
+	t.Run("serializes two 308 MiB checkers under 512 MiB budget and stays idempotent", func(t *testing.T) {
+		admission := newProgramAdmissionWithCheckerBudget(4, 2, constrainedProgramMemoryBudget, budget512MiB)
+		admission.mu.Lock()
+		resA := admission.reserveLocked(1, 500, false)
+		resB := admission.reserveLocked(1, 500, false)
+		admission.mu.Unlock()
+		defer resB.close()
+
+		if err := resA.acquireCheckerMemory(context.Background(), cost308MiB, cost308MiB); err != nil {
+			t.Fatalf("resA acquireCheckerMemory: %v", err)
+		}
+		// Idempotent re-acquire by the same reservation must not block or double-charge.
+		if err := resA.acquireCheckerMemory(context.Background(), cost308MiB, cost308MiB); err != nil {
+			t.Fatalf("resA re-acquireCheckerMemory: %v", err)
+		}
+		admission.mu.Lock()
+		used := admission.checkerMemUsed
+		admission.mu.Unlock()
+		if used != cost308MiB {
+			t.Fatalf("checkerMemUsed after idempotent re-acquire = %d, want %d", used, cost308MiB)
+		}
+
+		bAcquired := make(chan error, 1)
+		go func() {
+			bAcquired <- resB.acquireCheckerMemory(context.Background(), cost308MiB, cost308MiB)
+		}()
+		select {
+		case err := <-bAcquired:
+			t.Fatalf("resB bypassed 512 MiB checker budget while resA held 308 MiB (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		resA.close()
+		select {
+		case err := <-bAcquired:
+			if err != nil {
+				t.Fatalf("resB acquireCheckerMemory after resA closed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("resB did not wake after resA released checker memory")
+		}
+	})
+
+	t.Run("oversized single project makes forward progress while blocking second project", func(t *testing.T) {
+		admission := newProgramAdmissionWithCheckerBudget(4, 2, constrainedProgramMemoryBudget, budget512MiB)
+		admission.mu.Lock()
+		resBig := admission.reserveLocked(1, 500, false)
+		resSmall := admission.reserveLocked(1, 100, false)
+		admission.mu.Unlock()
+		defer resSmall.close()
+
+		if err := resBig.acquireCheckerMemory(context.Background(), cost700MiB, cost700MiB); err != nil {
+			t.Fatalf("oversized single project blocked instead of making forward progress: %v", err)
+		}
+		smallAcquired := make(chan error, 1)
+		go func() {
+			smallAcquired <- resSmall.acquireCheckerMemory(context.Background(), 64*mib, 64*mib)
+		}()
+		select {
+		case err := <-smallAcquired:
+			t.Fatalf("second project entered while oversized project held 700 MiB (err=%v)", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		resBig.close()
+		select {
+		case err := <-smallAcquired:
+			if err != nil {
+				t.Fatalf("second project failed after oversized project closed: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("second project did not wake after oversized project closed")
+		}
+	})
+
+	t.Run("partial release on typed downgrade wakes waiting project and cancellation unblocks promptly", func(t *testing.T) {
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, budget512MiB)
+		admission.mu.Lock()
+		resA := admission.reserveLocked(4, 500, false)
+		resB := admission.reserveLocked(1, 200, false)
+		resC := admission.reserveLocked(1, 200, false)
+		admission.mu.Unlock()
+		defer resA.close()
+		defer resB.close()
+		defer resC.close()
+
+		// resA holds 4 checkers × 100 MiB = 400 MiB; resB wants 200 MiB (400 + 200 > 512).
+		if err := resA.acquireCheckerMemory(context.Background(), 400*mib, 100*mib); err != nil {
+			t.Fatalf("resA acquire: %v", err)
+		}
+		bAcquired := make(chan error, 1)
+		go func() {
+			bAcquired <- resB.acquireCheckerMemory(context.Background(), 200*mib, 200*mib)
+		}()
+		ctx, cancel := context.WithCancel(context.Background())
+		cAcquired := make(chan error, 1)
+		go func() {
+			cAcquired <- resC.acquireCheckerMemory(ctx, 300*mib, 300*mib)
+		}()
+		select {
+		case err := <-bAcquired:
+			t.Fatalf("resB entered early: %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		// Canceling resC's context unblocks it immediately with context.Canceled.
+		cancel()
+		select {
+		case err := <-cAcquired:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("canceled waiter did not unblock")
+		}
+
+		// Shrinking resA from 4 -> 1 checkers releases 300 MiB (leaving 100 MiB),
+		// immediately waking resB (100 + 200 = 300 MiB <= 512 MiB).
+		resA.downgradeTypedAfterNativeWithReclaimed(1, 0, 3)
+		select {
+		case err := <-bAcquired:
+			if err != nil {
+				t.Fatalf("resB after partial release: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("resB did not wake after resA shrunk from 4 checkers to 1")
+		}
+	})
+}
+
+func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
+	const (
+		limitBytes   = 1 * gib // 1 GiB -> 256 MiB checker budget
+		extDTSCount  = 3071    // 1 root + 3,071 .d.ts = 3,072 files -> 535 weight units, 176 MiB/checker
+		graphFiles   = 1 + extDTSCount
+		wantPerCheck = uint64(32<<20) + uint64(graphFiles)*uint64(48<<10) // 176 MiB
+	)
+
+	prevGOMAXPROCS := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+	prevMemLimit := debug.SetMemoryLimit(int64(limitBytes))
+	t.Cleanup(func() { debug.SetMemoryLimit(prevMemLimit) })
+	prevHostLimit := hostMemoryLimit
+	hostMemoryLimit = func() sysmem.MemoryLimit {
+		return sysmem.MemoryLimit{Bytes: limitBytes, Known: true}
+	}
+	t.Cleanup(func() { hostMemoryLimit = prevHostLimit })
+
+	sharedRoot := "/typecheck-checker-budget"
+	baseFiles := make(map[string]string, extDTSCount+3)
+	var imports strings.Builder
+	for i := range extDTSCount {
+		rel := fmt.Sprintf("node_modules/lib/d%d.d.ts", i)
+		content := fmt.Sprintf("export declare const x%d: number;\n", i)
+		if i == 0 {
+			content = "declare global { interface Array<T> {} interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {} interface NewableFunction {} interface Number {} interface Object {} interface RegExp {} interface String {} }\n" + content
+		}
+		baseFiles[tspath.ResolvePath(sharedRoot, rel)] = content
+		fmt.Fprintf(&imports, "import 'lib/d%d';\n", i)
+	}
+	baseFiles[tspath.ResolvePath(sharedRoot, "node_modules/lib/package.json")] = `{"name":"lib","version":"1.0.0"}`
+
+	type symmetricTypeCheckGate struct {
+		armed         atomic.Bool
+		active        atomic.Int32
+		peak          atomic.Int32
+		entered       atomic.Int32
+		firstEntered  chan struct{}
+		secondEntered chan struct{}
+		releaseFirst  chan struct{}
+		releaseOnce   func()
+	}
+	newGate := func() *symmetricTypeCheckGate {
+		g := &symmetricTypeCheckGate{
+			firstEntered:  make(chan struct{}),
+			secondEntered: make(chan struct{}, 1),
+			releaseFirst:  make(chan struct{}),
+		}
+		g.releaseOnce = sync.OnceFunc(func() { close(g.releaseFirst) })
+		return g
+	}
+	onEnter := func(g *symmetricTypeCheckGate) {
+		cur := g.active.Add(1)
+		for {
+			prev := g.peak.Load()
+			if cur <= prev || g.peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if g.entered.Add(1) == 1 {
+			close(g.firstEntered)
+			<-g.releaseFirst
+			return
+		}
+		select {
+		case g.secondEntered <- struct{}{}:
+		default:
+		}
+	}
+	onExit := func(g *symmetricTypeCheckGate) {
+		g.active.Add(-1)
+	}
+
+	buildProject := func(pkg string, parseCache *hostfs.ParseCache, memCache *program.MemoryLimitCache, gate *symmetricTypeCheckGate) (*program.Program, string) {
+		entryPath := tspath.ResolvePath(sharedRoot, pkg+"/index.ts")
+		files := make(map[string]string, len(baseFiles)+2)
+		for k, v := range baseFiles {
+			files[k] = v
+		}
+		files[entryPath] = imports.String() + `export const bad: number = "err";` + "\n"
+		files[tspath.ResolvePath(sharedRoot, pkg+"/tsconfig.json")] = `{"compilerOptions":{"noLib":true,"module":"esnext","moduleResolution":"bundler"},"files":["index.ts"]}`
+
+		fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), files)
+		if gate != nil {
+			var seen atomic.Bool
+			fsys = blockingRealpathFS{
+				FS:      fsys,
+				target:  entryPath,
+				armed:   &gate.armed,
+				seen:    &seen,
+				onEnter: func() { onEnter(gate) },
+				onExit:  func() { onExit(gate) },
+			}
+		}
+		host := hostfs.WithParseCache(hostfs.CreateCompilerHost(tspath.ResolvePath(sharedRoot, pkg), fsys), parseCache)
+		cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		}, []string{entryPath}, host)
+		cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+			false,
+			cfg,
+			host,
+			false,
+			program.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(1, false, memCache),
+		)
+		if err != nil {
+			t.Fatalf("CreateProgram %s: %v", pkg, err)
+		}
+		prog := program.NewFromCompiler(cp)
+		if got := len(prog.SourceFiles()); got != graphFiles {
+			t.Fatalf("%s SourceFiles = %d, want %d", pkg, got, graphFiles)
+		}
+		if got := loadedProgramWeightFiles(prog); got != 385 {
+			t.Fatalf("%s loadedProgramWeightFiles = %d, want 385 (535 total weight <= 600)", pkg, got)
+		}
+		perChecker, count := program.EstimatedCheckerMemoryBytes(prog)
+		if perChecker != wantPerCheck || count != 1 {
+			t.Fatalf("%s EstimatedCheckerMemoryBytes = (%d, %d), want (%d, 1)", pkg, perChecker, count, wantPerCheck)
+		}
+		return prog, entryPath
+	}
+
+	assertSerialized := func(t *testing.T, gate *symmetricTypeCheckGate, contextLabel string) {
+		t.Helper()
+		select {
+		case <-gate.firstEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: neither project reached type-check diagnostic path", contextLabel)
+		}
+		select {
+		case <-gate.secondEntered:
+			t.Fatalf("%s: second 176 MiB project ran type-check concurrently while first 176 MiB project held the 256 MiB checker budget", contextLabel)
+		case <-time.After(40 * time.Millisecond):
+		}
+		if gotActive, gotPeak := gate.active.Load(), gate.peak.Load(); gotActive != 1 || gotPeak != 1 {
+			t.Fatalf("%s: while first project held checker budget, active/peak = %d/%d, want 1/1", contextLabel, gotActive, gotPeak)
+		}
+		gate.releaseOnce()
+		select {
+		case <-gate.secondEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: second project did not run after first project released checker memory", contextLabel)
+		}
+	}
+
+	t.Run("type-check-only serializes concurrent type-check execution within 256 MiB budget", func(t *testing.T) {
+		parseCache := hostfs.NewWeakParseCache()
+		var memCache program.MemoryLimitCache
+		memCache.SetConcurrentPrograms(2)
+		gate := newGate()
+
+		firstProg, _ := buildProject("tc-a", parseCache, &memCache, gate)
+		secondProg, _ := buildProject("tc-b", parseCache, &memCache, gate)
+
+		finished := make(chan struct{})
+		done := make(chan error, 1)
+		t.Cleanup(func() {
+			gate.releaseOnce()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var diags atomic.Int32
+		gate.armed.Store(true)
+		go func() {
+			defer close(finished)
+			_, err := RunLinter(RunLinterOptions{
+				TypeCheckOnlyPrograms: []*program.Program{firstProg, secondProg},
+				TypeCheck:             true,
+				Consumer: rule.DiagnosticConsumer{
+					Report: func(rule.RuleDiagnostic) { diags.Add(1) },
+				},
+			})
+			done <- err
+		}()
+
+		assertSerialized(t, gate, "type-check-only")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("RunLinter: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("type-check-only RunLinter did not finish")
+		}
+		if gotEntered, gotPeak, gotActive := gate.entered.Load(), gate.peak.Load(), gate.active.Load(); gotEntered != 2 || gotPeak != 1 || gotActive != 0 {
+			t.Fatalf("entered/peak/active = %d/%d/%d, want 2/1/0", gotEntered, gotPeak, gotActive)
+		}
+		if got := diags.Load(); got != 2 {
+			t.Fatalf("reported type-check diagnostics = %d, want 2", got)
+		}
+	})
+
+	// Under ProgramPhases (--fix --type-check), Phase-2 native lint still
+	// retains prepared Programs for the round; Phase-1 admission guarantees
+	// that concurrent type-check execution and checker-pool initialization stay
+	// serialized within the 256 MiB checker budget.
+	t.Run("autofix phased type-check serializes Phase-1 checker initialization within 256 MiB budget", func(t *testing.T) {
+		parseCache := hostfs.NewWeakParseCache()
+		var memCache program.MemoryLimitCache
+		memCache.SetConcurrentPrograms(2)
+		gate := newGate()
+
+		firstProg, firstEntry := buildProject("fix-a", parseCache, &memCache, gate)
+		secondProg, secondEntry := buildProject("fix-b", parseCache, &memCache, gate)
+
+		finished := make(chan struct{})
+		type outcome struct {
+			res PipelineResult
+			err error
+		}
+		done := make(chan outcome, 1)
+		t.Cleanup(func() {
+			gate.releaseOnce()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		provider := GenerationProviderFunc(func(context.Context, SourceSnapshot) (Generation, ReleaseFunc, error) {
+			return Generation{
+				Native: NativeGeneration{
+					Programs:         []*program.Program{firstProg, secondProg},
+					TargetsByProgram: [][]string{{firstEntry}, {secondEntry}},
+					TypeCheck:        true,
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name: "native/noop",
+							Run:  func(rule.RuleContext) rule.RuleListeners { return nil },
+						}}
+					},
+				},
+				Target: TargetProjection{
+					ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+				},
+			}, nil, nil
+		})
+
+		gate.armed.Store(true)
+		go func() {
+			defer close(finished)
+			res, err := RunPipeline(
+				context.Background(),
+				NewAutofixRequest(
+					provider,
+					ObservationPolicy{
+						Demand: ArtifactDemand{Native: rule.EditDemandAutofix},
+					},
+					AutofixPolicy{StableRuleSets: true},
+					nil,
+				),
+			)
+			done <- outcome{res: res, err: err}
+		}()
+
+		assertSerialized(t, gate, "autofix phased type-check")
+		select {
+		case got := <-done:
+			if got.err != nil {
+				t.Fatalf("RunPipeline autofix: %v", got.err)
+			}
+			if len(got.res.Observation.Native.Diagnostics) != 2 {
+				t.Fatalf("autofix type-check diagnostics = %d, want 2", len(got.res.Observation.Native.Diagnostics))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("autofix RunPipeline did not finish")
+		}
+		if gotEntered, gotPeak, gotActive := gate.entered.Load(), gate.peak.Load(), gate.active.Load(); gotEntered != 2 || gotPeak != 1 || gotActive != 0 {
+			t.Fatalf("entered/peak/active = %d/%d/%d, want 2/1/0", gotEntered, gotPeak, gotActive)
+		}
+	})
 }

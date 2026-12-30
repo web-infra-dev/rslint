@@ -36,6 +36,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
+	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
 func (s *Session) buildProjectsWithOptionsForTest(
@@ -2325,8 +2326,8 @@ func TestBuildProjectsDeduplicatesSharedTsconfigAndRetainsOwners(t *testing.T) {
 func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	rootDir := t.TempDir()
 	const (
-		testGOMAXPROCS = 9 // Exceeds maxConcurrentProjectProgramBuilds so the cap is exercised.
-		configCount    = testGOMAXPROCS + 3
+		testGOMAXPROCS = 16 // Exceeds MaxConcurrentProgramsForResources max cap (12) so the cap is always exercised.
+		configCount    = testGOMAXPROCS + 4
 	)
 	previousGOMAXPROCS := runtime.GOMAXPROCS(testGOMAXPROCS)
 	t.Cleanup(func() {
@@ -2345,7 +2346,7 @@ func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 	files["shared.ts"] = "export const shared = true;\n"
 	writeProgramTestFiles(t, rootDir, files)
 
-	expectedConcurrency := min(testGOMAXPROCS, maxConcurrentProjectProgramBuilds)
+	expectedConcurrency := maxConcurrentProjectProgramBuildsForResources(false, configCount, sysmem.EffectiveMemoryLimit(), testGOMAXPROCS)
 	fsys := &blockingProgramConfigFS{
 		FS:         bundled.WrapFS(osvfs.FS()),
 		paths:      configPaths,
@@ -2389,6 +2390,36 @@ func TestBuildProjectsBoundsParallelBuildsAndPreservesOrder(t *testing.T) {
 		want := tspath.ResolvePath(rootDir, projects[index])
 		if got := tspath.NormalizePath(program.Options().ConfigFilePath.AsString()); got != want {
 			t.Fatalf("Program %d config path = %q, want %q", index, got, want)
+		}
+	}
+}
+
+func TestMaxConcurrentProjectProgramBuildsForResources(t *testing.T) {
+	const gib = uint64(1) << 30
+	cases := []struct {
+		name           string
+		singleThreaded bool
+		projects       int
+		limit          sysmem.MemoryLimit
+		gomaxprocs     int
+		want           int
+	}{
+		{"single-threaded", true, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 16, 1},
+		{"single-project", false, 1, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 16, 1},
+		{"single-cpu", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 1, 1},
+		{"constrained-2GiB", false, 20, sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 8, 2},
+		{"constrained-4GiB", false, 20, sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 2},
+		{"unresolved-constraint", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 16, 2},
+		{"standard-8GiB", false, 20, sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 16, 4},
+		{"mid-16GiB", false, 20, sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 16, 6},
+		{"high-32GiB", false, 20, sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 10},
+		{"high-64GiB", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 12},
+		{"bounded-by-project-count", false, 5, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 5},
+		{"bounded-by-cpu", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 6, 6},
+	}
+	for _, tc := range cases {
+		if got := maxConcurrentProjectProgramBuildsForResources(tc.singleThreaded, tc.projects, tc.limit, tc.gomaxprocs); got != tc.want {
+			t.Errorf("%s: maxConcurrentProjectProgramBuildsForResources = %d, want %d", tc.name, got, tc.want)
 		}
 	}
 }

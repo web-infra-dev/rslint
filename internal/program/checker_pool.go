@@ -20,6 +20,7 @@ const (
 	defaultMaxCheckers               = 4
 	defaultMaxConcurrentPrograms     = 4
 	constrainedMaxConcurrentPrograms = 2
+	maxConcurrentPrograms            = 12
 	minTargetsPerChecker             = 16
 	largeGraphTargetsPerChecker      = 64
 	checkerGrainRampStartFiles       = 4_000
@@ -31,20 +32,39 @@ const (
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
 	checkerDefaultMemoryBytes        = 8 << 30
 	checkerConstrainedMemoryBytes    = 4 << 30
+	programSlotMemoryStepBytes       = 4 << 30
 )
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
 // MaxConcurrentProgramsForResources returns the maximum number of resident
 // TypeScript Programs admitted concurrently for the given memory and CPU
-// limits, keeping checker-pool memory budgeting aligned with pipeline
-// Program admission.
+// limits, keeping checker-pool memory budgeting, outer project build fan-out,
+// and pipeline Program admission aligned.
+//
+// Constrained containers (<= 4 GiB or unresolved cgroup constraints) stay at 2,
+// standard 8 GiB or unknown hosts stay at 4, and higher-RAM multi-core hosts
+// scale linearly (+1 resident Program per 4 GiB above 8 GiB, capped at 12) so
+// right-sized 1-2 checker packages can saturate high core counts while
+// admission's CPU shard and memory budgets naturally limit large 4-checker
+// projects.
 func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
 	cpuCap := max(1, gomaxprocs)
-	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes) {
+	switch {
+	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes):
 		return min(cpuCap, constrainedMaxConcurrentPrograms)
+	case !limit.Known || limit.Bytes <= checkerDefaultMemoryBytes:
+		return min(cpuCap, defaultMaxConcurrentPrograms)
+	default:
+		extra := (limit.Bytes - checkerDefaultMemoryBytes) / programSlotMemoryStepBytes
+		memCap := defaultMaxConcurrentPrograms
+		if extra >= uint64(maxConcurrentPrograms-defaultMaxConcurrentPrograms) {
+			memCap = maxConcurrentPrograms
+		} else {
+			memCap += int(extra)
+		}
+		return min(cpuCap, memCap)
 	}
-	return min(cpuCap, defaultMaxConcurrentPrograms)
 }
 
 // MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once
@@ -250,22 +270,73 @@ func plannedCheckerCountLazy(
 	return max(1, min(wanted, maxWithoutMem, memCap))
 }
 
-func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
-	var memBytes uint64
+func checkerEffectiveMemoryBytes(limit sysmem.MemoryLimit) uint64 {
 	switch {
 	case limit.UnresolvedConstraint:
-		memBytes = checkerConstrainedMemoryBytes
+		memBytes := uint64(checkerConstrainedMemoryBytes)
 		if limit.Known && limit.Bytes < memBytes {
 			memBytes = limit.Bytes
 		}
+		return memBytes
 	case limit.Known:
-		memBytes = limit.Bytes
+		return limit.Bytes
 	default:
-		memBytes = checkerDefaultMemoryBytes
+		return checkerDefaultMemoryBytes
 	}
+}
+
+func estimatedPerCheckerBytes(effectiveGraphUnits int64) uint64 {
 	units := uint64(max(int64(1), effectiveGraphUnits))
-	perCheckerBytes := uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
-	checkerBudget := memBytes / 4 / uint64(max(1, concurrentPrograms))
+	return uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
+}
+
+// CheckerMemoryBudgetBytes returns the process-wide checker memory budget
+// (25% of effective physical/container memory) matching maxCheckersForMemory.
+func CheckerMemoryBudgetBytes(limit sysmem.MemoryLimit) uint64 {
+	return checkerEffectiveMemoryBytes(limit) / 4
+}
+
+// EstimatedCheckerMemoryBytes returns the estimated per-checker memory cost
+// and planned checker count for p using the same graph-unit cost model as
+// maxCheckersForMemory, without instantiating checkers. Returns (0, 0) when p
+// cannot provide type checkers.
+func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCount int) {
+	if !p.IsValid() || !p.CanProvideProgramDiagnostics() {
+		return 0, 0
+	}
+	files := p.SourceFiles()
+	effectiveFiles := max(1, len(files))
+	checkerCount = p.ConfiguredCheckerCount()
+	if checkerCount <= 0 {
+		checkerCount = defaultMaxCheckers
+	}
+	checkerCount = max(1, min(checkerCount, effectiveFiles, maxExplicitCheckers))
+	effectiveGraphUnits := int64(effectiveFiles)
+	hasGraphWeight := false
+	var graphWeight int64
+	if backend, ok := p.types.(*compilerBackend); ok && backend != nil {
+		if pool, ok := backend.raw.GetCheckerPool().(*reclaimableCheckerPool); ok && pool != nil {
+			pool.initMu.Lock()
+			hasGraphWeight = pool.hasGraphWeight
+			graphWeight = pool.graphWeight
+			pool.initMu.Unlock()
+		}
+	}
+	if !hasGraphWeight {
+		graphWeight = sumFileSyntaxWeight(files)
+	}
+	if graphWeight > 0 {
+		effectiveGraphUnits = max(effectiveGraphUnits, graphWeight/checkerSyntaxWeightPerFileUnit)
+	}
+	return estimatedPerCheckerBytes(effectiveGraphUnits), checkerCount
+}
+
+func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
+	perCheckerBytes := estimatedPerCheckerBytes(effectiveGraphUnits)
+	// Divide the process checker budget equally across up to concurrentPrograms
+	// coexisting Programs so heterogeneous project sizes and post-admission
+	// syntax-weight pool growth cannot combine to exceed memBytes/4.
+	checkerBudget := CheckerMemoryBudgetBytes(limit) / uint64(max(1, concurrentPrograms))
 	return max(1, int(min(uint64(defaultMaxCheckers), checkerBudget/perCheckerBytes)))
 }
 
