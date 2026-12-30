@@ -893,6 +893,18 @@ class CongestionTracker {
 
 const workerPoolRpcChannels = new WeakMap<WorkerPool, RpcHostChannel>();
 const workerPoolRpcAttachHooks = new WeakMap<WorkerPool, () => void>();
+const nativeWorkerPools = new WeakSet<WorkerPool>();
+let defaultWorkerPoolLintBatch: WorkerPool['lintBatch'] | undefined;
+
+/**
+ * Returns true when `pool` is a real `WorkerPool` instance whose `lintBatch`
+ * method has not been overridden by a mock, spy, or subclass.
+ */
+export function canUseInternalLintBatch(pool: WorkerPool): boolean {
+  return (
+    nativeWorkerPools.has(pool) && pool.lintBatch === defaultWorkerPoolLintBatch
+  );
+}
 
 /**
  * Internal helper that attaches an optional `RpcHostChannel` before or after
@@ -1075,6 +1087,7 @@ export class WorkerPool {
     // backing SharedArrayBuffer on demand up to MAX_CAPACITY, so it
     // scales to arbitrarily large batches without an explicit size hint.
     this.cancelPool = new CancelFlagPool();
+    nativeWorkerPools.add(this);
     workerPoolRpcAttachHooks.set(this, () => {
       this.attachRpcToExistingWorkers();
     });
@@ -1236,6 +1249,7 @@ export class WorkerPool {
   }
 
   static {
+    defaultWorkerPoolLintBatch = WorkerPool.prototype.lintBatch;
     // A static block gives the shared queue access to private pool state
     // without adding a member to the exported class or its declaration.
     enqueueLintBatch = async (

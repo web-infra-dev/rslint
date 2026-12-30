@@ -87,6 +87,48 @@ function resolveCommonReplyFields(
   };
 }
 
+function resolveTypeServiceReplyInternal(
+  message: IpcMessage<NativeTypeServiceResponse>,
+  decodeBinary: true,
+): TypeServiceHostResponse;
+function resolveTypeServiceReplyInternal(
+  message: IpcMessage<NativeTypeServiceResponse>,
+  decodeBinary: false,
+): InternalTypeServiceHostResponse;
+function resolveTypeServiceReplyInternal(
+  message: IpcMessage<NativeTypeServiceResponse>,
+  decodeBinary: boolean,
+): InternalTypeServiceHostResponse | TypeServiceHostResponse {
+  const data = message.data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('missing type service reply');
+  }
+  const attachments = message.attachments ?? [];
+  const { projection } = data;
+  let resolvedProjection:
+    | InternalTypeServiceHostResponse['projection']
+    | TypeServiceHostResponse['projection'];
+  if (projection) {
+    const tree = readBinaryAttachment(attachments, projection.treeAttachment);
+    if (projection.originsAttachment !== undefined) {
+      const originsBinary = readBinaryAttachment(
+        attachments,
+        projection.originsAttachment,
+      );
+      resolvedProjection = decodeBinary
+        ? { ...decodeBinaryOriginsToTables(originsBinary), tree }
+        : { tree, originsBinary };
+    } else {
+      const { treeAttachment: _treeAttachment, ...originTables } = projection;
+      resolvedProjection = { ...originTables, tree };
+    }
+  }
+  return {
+    ...resolveCommonReplyFields(data, attachments),
+    projection: resolvedProjection,
+  };
+}
+
 /**
  * Internal native IPC reply resolver that preserves compact binary "RTO1"
  * `originsAttachment` bytes zero-copy for `PluginTypeServices` /
@@ -95,34 +137,7 @@ function resolveCommonReplyFields(
 export function resolveNativeTypeServiceReply(
   message: IpcMessage<NativeTypeServiceResponse>,
 ): InternalTypeServiceHostResponse {
-  const data = message.data;
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error('missing type service reply');
-  }
-  const attachments = message.attachments ?? [];
-  const { projection } = data;
-  let resolvedProjection: InternalTypeServiceHostResponse['projection'];
-  if (projection) {
-    if (projection.originsAttachment !== undefined) {
-      resolvedProjection = {
-        tree: readBinaryAttachment(attachments, projection.treeAttachment),
-        originsBinary: readBinaryAttachment(
-          attachments,
-          projection.originsAttachment,
-        ),
-      };
-    } else {
-      const { treeAttachment, ...originTables } = projection;
-      resolvedProjection = {
-        ...originTables,
-        tree: readBinaryAttachment(attachments, treeAttachment),
-      };
-    }
-  }
-  return {
-    ...resolveCommonReplyFields(data, attachments),
-    projection: resolvedProjection,
-  };
+  return resolveTypeServiceReplyInternal(message, false);
 }
 
 /**
@@ -133,34 +148,5 @@ export function resolveNativeTypeServiceReply(
 export function resolveTypeServiceReply(
   message: IpcMessage<NativeTypeServiceResponse>,
 ): TypeServiceHostResponse {
-  const data = message.data;
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error('missing type service reply');
-  }
-  const attachments = message.attachments ?? [];
-  const { projection } = data;
-  let resolvedProjection: TypeServiceHostResponse['projection'];
-  if (projection) {
-    const tree = readBinaryAttachment(attachments, projection.treeAttachment);
-    if (projection.originsAttachment !== undefined) {
-      const originsBytes = readBinaryAttachment(
-        attachments,
-        projection.originsAttachment,
-      );
-      resolvedProjection = {
-        ...decodeBinaryOriginsToTables(originsBytes),
-        tree,
-      };
-    } else {
-      const { treeAttachment: _treeAttachment, ...originTables } = projection;
-      resolvedProjection = {
-        ...originTables,
-        tree,
-      };
-    }
-  }
-  return {
-    ...resolveCommonReplyFields(data, attachments),
-    projection: resolvedProjection,
-  };
+  return resolveTypeServiceReplyInternal(message, true);
 }

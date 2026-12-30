@@ -109,10 +109,11 @@ export interface ParserOptions {
   tsconfigRootDir?: string;
   /**
    * tsconfig.json path(s) used for typed linting. Glob patterns are supported.
-   * Omit both project and projectService to use the governing config's default
-   * `tsconfig.json`; pass an empty array, false, or null to disable that fallback.
-   * Set projectService
-   * to false if automatic discovery was enabled by an earlier matching entry.
+   * Typed linting is opt-in: omitting both `project` and `projectService`
+   * leaves linting source-only with no implicit `tsconfig.json` lookup. Pass
+   * an empty array, `false`, or `null` to clear an earlier matching entry's
+   * `project` setting, and set `projectService` to `false` if automatic
+   * discovery was enabled by an earlier matching entry.
    *
    * @example
    * project: './tsconfig.json'

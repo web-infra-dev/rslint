@@ -132,14 +132,25 @@ func deduplicatePluginFileMaps(
 		return nil, nil
 	}
 	type mapEntry struct {
-		count int
-		id    *lazyJSONMapID
-		value map[string]any
+		count    int
+		id       *lazyJSONMapID
+		value    map[string]any
+		tableIdx int
 	}
-	var counts map[uintptr]*mapEntry
 	var firstPtr uintptr
 	var firstEntry mapEntry
+	var entries map[uintptr]*mapEntry
 	hasCandidate := false
+
+	lookup := func(ptr uintptr) *mapEntry {
+		if entries != nil {
+			return entries[ptr]
+		}
+		if ptr == firstPtr {
+			return &firstEntry
+		}
+		return nil
+	}
 
 	for i := range files {
 		m, lazyID := getMap(&files[i])
@@ -150,39 +161,25 @@ func deduplicatePluginFileMaps(
 		if ptr == 0 {
 			continue
 		}
-		if counts == nil {
-			if firstPtr == 0 {
-				firstPtr = ptr
-				firstEntry = mapEntry{count: 1, id: lazyID, value: m}
-				if lazyID != nil {
-					hasCandidate = true
-				}
-			} else if ptr == firstPtr {
-				firstEntry.count++
-				if firstEntry.id == nil && lazyID != nil {
-					firstEntry.id = lazyID
-				}
-				hasCandidate = true
-			} else {
-				counts = map[uintptr]*mapEntry{
-					firstPtr: &firstEntry,
-					ptr:      {count: 1, id: lazyID, value: m},
-				}
-				if lazyID != nil {
-					hasCandidate = true
-				}
-			}
-		} else if existing := counts[ptr]; existing != nil {
+		if existing := lookup(ptr); existing != nil {
 			existing.count++
-			if existing.id == nil && lazyID != nil {
+			if existing.id == nil {
 				existing.id = lazyID
 			}
 			hasCandidate = true
+			continue
+		}
+		if firstPtr == 0 {
+			firstPtr = ptr
+			firstEntry = mapEntry{count: 1, id: lazyID, value: m, tableIdx: -1}
 		} else {
-			counts[ptr] = &mapEntry{count: 1, id: lazyID, value: m}
-			if lazyID != nil {
-				hasCandidate = true
+			if entries == nil {
+				entries = map[uintptr]*mapEntry{firstPtr: &firstEntry}
 			}
+			entries[ptr] = &mapEntry{count: 1, id: lazyID, value: m, tableIdx: -1}
+		}
+		if lazyID != nil {
+			hasCandidate = true
 		}
 	}
 	if !hasCandidate {
@@ -192,7 +189,6 @@ func deduplicatePluginFileMaps(
 	var table []map[string]any
 	var ids []string
 	hasAnyID := false
-	var ptrToIndex map[uintptr]uint32
 	for i := range files {
 		m, _ := getMap(&files[i])
 		if len(m) == 0 {
@@ -202,24 +198,12 @@ func deduplicatePluginFileMaps(
 		if ptr == 0 {
 			continue
 		}
-		var entry *mapEntry
-		if counts == nil {
-			if ptr == firstPtr {
-				entry = &firstEntry
-			}
-		} else {
-			entry = counts[ptr]
-		}
+		entry := lookup(ptr)
 		if entry == nil || (entry.count < 2 && entry.id == nil) {
 			continue
 		}
-		idx, ok := ptrToIndex[ptr]
-		if !ok {
-			if ptrToIndex == nil {
-				ptrToIndex = make(map[uintptr]uint32, 4)
-			}
-			idx = uint32(len(table))
-			ptrToIndex[ptr] = idx
+		if entry.tableIdx < 0 {
+			entry.tableIdx = len(table)
 			table = append(table, entry.value)
 			idStr := entry.id.get()
 			if idStr != "" {
@@ -227,8 +211,8 @@ func deduplicatePluginFileMaps(
 			}
 			ids = append(ids, idStr)
 		}
-		idxCopy := idx
-		setRef(&files[i], &idxCopy)
+		idx := uint32(entry.tableIdx)
+		setRef(&files[i], &idx)
 	}
 	if len(table) == 0 {
 		return nil, nil

@@ -666,30 +666,29 @@ export function clonePlainGlobals(backing: GlobalsConfig): GlobalsConfig {
 }
 
 /**
- * Associate an independently materialized plain per-file globals copy with its
- * immutable interned `backing` snapshot so `applyDeclaredGlobals` can hit
- * `mergedConfigGlobalsCache` when the copy remains unmodified.
+ * Associate an unmodified per-file globals copy with its backing metadata by
+ * verifying own enumerable keys and values in insertion order without
+ * allocating a keys array. Any mutation or reordering falls through cleanly to
+ * the uncached globals loop.
  */
-export function registerInternedGlobalsCopy(
-  copy: GlobalsConfig,
-  backing: GlobalsConfig,
-): void {
-  internedGlobalsCopies.set(copy, getOrCreateBackingMeta(backing));
-}
-
 function matchesBackingMeta(
   globals: GlobalsConfig,
   meta: PlainGlobalsBackingMeta,
 ): boolean {
   const { keys, values } = meta;
-  if (Object.keys(globals).length !== keys.length) return false;
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    if (!isOwnEnumerable(globals, key) || !Object.is(globals[key], values[i])) {
+  let count = 0;
+  for (const key in globals) {
+    if (!isOwnEnumerable(globals, key)) continue;
+    if (
+      count >= keys.length ||
+      key !== keys[count] ||
+      !Object.is(globals[key], values[count])
+    ) {
       return false;
     }
+    count++;
   }
-  return true;
+  return count === keys.length;
 }
 
 function builtinGlobals(version: number, commonjs: boolean): BuiltinGlobals {

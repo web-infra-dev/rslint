@@ -11,10 +11,8 @@ import {
   clonePlainGlobals,
   makeScopeManagerFactory,
   markInternedGlobals,
-  registerInternedGlobalsCopy,
 } from '../../../src/languages/js/scope-factory.js';
 import {
-  buildPreparedOptionsTemplate,
   clonePlainJson,
   clonePlainJsonOrStructured,
   isPlainJson,
@@ -736,23 +734,23 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(afterInline.has('InternedOne')).toBe(true);
   });
 
-  test('PreparedRuleSlot caches plain-JSON optionsTemplate for frozen rules and falls back for non-plain/deep/cyclic defaults', () => {
-    const frozenPlainRule = Object.freeze({
-      meta: Object.freeze({
-        defaultOptions: Object.freeze([Object.freeze({ checkNaN: true })]),
-        schema: Object.freeze([
-          Object.freeze({
+  test('PreparedRuleSlot isolates plain-JSON options across files and rejects non-plain/deep/cyclic values', () => {
+    const plainRule = {
+      meta: {
+        defaultOptions: [{ checkNaN: true }],
+        schema: [
+          {
             type: 'object',
-            properties: Object.freeze({
-              checkNaN: Object.freeze({ type: 'boolean', default: false }),
-              allow: Object.freeze({
+            properties: {
+              checkNaN: { type: 'boolean', default: false },
+              allow: {
                 type: 'array',
-                default: Object.freeze(['a', 'b']),
-              }),
-            }),
-          }),
-        ]),
-      }),
+                default: ['a', 'b'],
+              },
+            },
+          },
+        ],
+      },
       create(ctx: {
         options: Array<{ checkNaN: boolean; allow: string[]; extra?: boolean }>;
         report: (d: {
@@ -768,23 +766,21 @@ describe('Global bindings and prepared rule isolation', () => {
         ctx.report({ loc: { line: 1, column: 0 }, message: snapshot });
         return {};
       },
-    });
+    };
 
     const prepared = prepareLintContext(
       {
         cwd: '/workspace',
         rules: {
-          'test/frozen-plain': { options: [{ extra: true }] },
+          'test/plain': { options: [{ extra: true }] },
         },
       },
-      { plugins: [], rules: new Map([['test/frozen-plain', frozenPlainRule]]) },
+      { plugins: [], rules: new Map([['test/plain', plainRule]]) },
     );
     const slot0 = prepared.ruleSlots[0];
     expect(slot0.kind).toBe('resolved');
     if (slot0.kind === 'resolved') {
-      expect(slot0.optionsTemplate).toEqual([
-        { checkNaN: true, extra: true, allow: ['a', 'b'] },
-      ]);
+      expect(slot0.plainUserOptions).toBe(true);
     }
 
     const frame = makeMinimalProgramFrame(
@@ -823,13 +819,10 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(clonedNullProto.k).toEqual([1, 2]);
     expect(clonedNullProto.k).not.toBe(nullProto.k);
 
-    const regexpRule = Object.freeze({
-      meta: Object.freeze({
-        defaultOptions: Object.freeze([Object.freeze({ re: /foo/ })]),
-      }),
-      create: () => ({}),
-    });
-    expect(buildPreparedOptionsTemplate(regexpRule, [], true)).toBeUndefined();
+    const clonedRegex = clonePlainJsonOrStructured({ re: /foo/i });
+    expect(clonedRegex.re).toBeInstanceOf(RegExp);
+    expect(clonedRegex.re.source).toBe('foo');
+    expect(clonedRegex.re.flags).toBe('i');
   });
 
   test('clonePlainGlobals produces plain structuredClone-able per-file objects while protecting scope-factory cache', () => {
@@ -921,11 +914,7 @@ describe('Global bindings and prepared rule isolation', () => {
     expect(s2.has('Removable')).toBe(true);
 
     // Same-length value mutation (in-place override) also bypasses cache.
-    const copy3: Record<string, 'readonly' | 'writable' | 'off'> = {
-      SharedBase: 'readonly',
-      Removable: 'writable',
-    };
-    registerInternedGlobalsCopy(copy3, sharedBacking);
+    const copy3 = clonePlainGlobals(sharedBacking);
     copy3.SharedBase = 'writable';
     const s3 = getScopeNames(copy3);
     expect(s3.get('SharedBase')?.writeable).toBe(true);
@@ -1034,7 +1023,6 @@ describe('Global bindings and prepared rule isolation', () => {
     });
 
     expect(isPlainJson({ left: shared, right: shared })).toBe(false);
-    expect(buildPreparedOptionsTemplate(rule, [], true)).toBeUndefined();
 
     const prepared = prepareLintContext(
       { cwd: '/workspace', rules: { 'test/shared-default': { options: [] } } },

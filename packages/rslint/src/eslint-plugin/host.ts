@@ -12,6 +12,7 @@
 import {
   WorkerPool,
   attachWorkerPoolRpc,
+  canUseInternalLintBatch,
   enqueueLintBatch,
   type WorkerPoolOptions,
 } from './worker-pool.js';
@@ -215,11 +216,8 @@ async function createHost(
           ? async (request, taskSignal) =>
               types.query(request, taskSignal, transport, nativeOwnedTrees)
           : undefined;
-        const useEnqueue =
-          ruleContextId !== undefined ||
-          Object.getPrototypeOf(pool) === WorkerPool.prototype;
         let results;
-        if (useEnqueue) {
+        if (canUseInternalLintBatch(pool)) {
           results = await enqueueLintBatch(
             pool,
             tasks,
