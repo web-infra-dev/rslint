@@ -1232,6 +1232,25 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 	}
 }
 
+// canBackfillLocked reports whether selectNextLocked may scan queue[1:] for a
+// lighter or differently categorized backfill candidate while head waits.
+// Candidate-independent saturation (shards, effective Program cap, detached
+// unit cap, or global active-build cap) returns false in O(1) to avoid scanning
+// the pending queue under admission.mu.
+func (a *programAdmission) canBackfillLocked(head scheduledProgramTask) bool {
+	headOversized := a.memBudget > 0 && head.weight > a.memBudget
+	effMaxProgs := a.effMaxPrograms
+	if effMaxProgs <= 0 {
+		effMaxProgs = a.maxPrograms
+	}
+	return (!headOversized || a.programs == 0) &&
+		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
+		a.shards < a.limit &&
+		a.programs < effMaxProgs &&
+		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
+		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding)
+}
+
 func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
 	a.refreshLiveHeapLocked()
 	queue := *pending
@@ -1240,21 +1259,10 @@ func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (in
 		*pending = queue[1:]
 		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot, head.untyped), true
 	}
-	// Non-blocking backfill: search for a lighter unit only when shard and
-	// Program slots are open and head is waiting for memory headroom or untyped
-	// batch cap (or when no active Program remains while an earlier oversized
-	// unit finishes its detached plugin tail) within head's bounded skip limit.
-	headOversized := a.memBudget > 0 && head.weight > a.memBudget
-	effMaxProgs := a.effMaxPrograms
-	if effMaxProgs <= 0 {
-		effMaxProgs = a.maxPrograms
-	}
-	if (!headOversized || a.programs == 0) &&
-		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
-		a.shards < a.limit &&
-		a.programs < effMaxProgs &&
-		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		(a.maxActiveBuilding == 0 || a.activeBuilding < a.maxActiveBuilding) {
+	// Non-blocking backfill: search for a lighter unit only when candidate-
+	// independent slots are open and head is waiting for memory headroom,
+	// untyped cap, or thin-root cap within head's bounded skip limit.
+	if a.canBackfillLocked(head) {
 		j := 1
 		if a.memBudget > 0 {
 			remainingBudget := a.memBudget - a.memUsedLocked()

@@ -3445,7 +3445,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 
 	t.Run("selectNextLocked skips backfill scan when global active build cap is full while allowing thin-root-only backfill", func(t *testing.T) {
 		// Global build cap full (4/4 activeBuilding) with 6 program slots and ample memory:
-		// selectNextLocked must return immediately without mutating queue or backfilling.
+		// canBackfillLocked must short-circuit in O(1) so selectNextLocked never scans queue[1:].
 		admission := newProgramAdmissionWithBuildCapAndCheckerBudget(16, 6, 4, 4666, 0)
 		var held []*programReservation
 		admission.mu.Lock()
@@ -3455,6 +3455,10 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		pending := make([]scheduledProgramTask, 128)
 		for i := range pending {
 			pending[i] = scheduledProgramTask{index: i, estimate: 1, weight: 100, untyped: i%2 == 1}
+		}
+		if admission.canBackfillLocked(pending[0]) {
+			admission.mu.Unlock()
+			t.Fatal("canBackfillLocked returned true while global activeBuilding cap was full")
 		}
 		if _, res, ok := admission.selectNextLocked(&pending); ok || res != nil {
 			admission.mu.Unlock()
@@ -3470,7 +3474,7 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		}
 
 		// Thin-root cap full (2/2 building) while global build cap still has room (2/4 activeBuilding):
-		// a non-thinRoot task must still backfill ahead of a thinRoot queue head.
+		// canBackfillLocked stays enabled and a non-thinRoot task backfills ahead of a thinRoot queue head.
 		admission2 := newProgramAdmissionWithBuildCapAndCheckerBudget(16, 4, 2, 1650, 0)
 		admission2.mu.Lock()
 		thinA := admission2.reserveLocked(1, 200, true, false)
@@ -3478,6 +3482,10 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		pending2 := []scheduledProgramTask{
 			{index: 10, estimate: 1, weight: 200, thinRoot: true},
 			{index: 11, estimate: 1, weight: 200, thinRoot: false},
+		}
+		if !admission2.canBackfillLocked(pending2[0]) {
+			admission2.mu.Unlock()
+			t.Fatal("canBackfillLocked returned false when only thinRoot cap was full")
 		}
 		idx, chosen, ok := admission2.selectNextLocked(&pending2)
 		admission2.mu.Unlock()
