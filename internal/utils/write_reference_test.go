@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func TestIsWriteReferenceThroughSatisfiesExpression(t *testing.T) {
@@ -376,12 +377,12 @@ for (const x of [loopExprArr]) {}
 `, core.ScriptKindTS)
 
 	var (
-		objInPattern, objNotPattern       int
-		arrInPattern, arrNotPattern       int
-		propInPattern, propNotPattern     int
-		spreadArrInPat, spreadArrNotPat   int
-		spreadObjInPat, spreadObjNotPat   int
-		varDeclListInPat                  int
+		objInPattern, objNotPattern     int
+		arrInPattern, arrNotPattern     int
+		propInPattern, propNotPattern   int
+		spreadArrInPat, spreadArrNotPat int
+		spreadObjInPat, spreadObjNotPat int
+		varDeclListInPat                int
 	)
 	VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
 		inPat := IsInAssignmentPattern(node)
@@ -661,5 +662,99 @@ for (/** @type {any} */ ({ jsdocLoopTarget }) of rows) {}
 				}
 			}
 		})
+	}
+}
+
+func TestAddDirectWriteTargetListeners(t *testing.T) {
+	t.Parallel()
+
+	code := `
+bareAssign = 1;
+bareCompound += 2;
+++barePrefix;
+barePostfix--;
+for (bareForIn in items) {}
+for (bareForOf of items) {}
+for (let declForOf of items) {}
+obj.prop = 1;
+arr[idx] = 2;
+(parenTarget) = 1;
+(asTarget as any) = 1;
+(satTarget satisfies any) += 1;
+(nonNullTarget!)++;
+[arrElem, arrDef = 1, ...arrRest] = src;
+({ shortProp, key: renamedProp, ...objRest } = obj);
+for ([loopDestruct] of items) {}
+`
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: tspath.RootedFilePath("/direct-write-listeners.ts"),
+		PathKey:  tspath.PathKey("/direct-write-listeners.ts"),
+	}, code, core.ScriptKindTS)
+
+	want := map[*ast.Node]bool{}
+	VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if node.Kind == ast.KindIdentifier && IsWriteReference(node) {
+			want[node] = true
+		}
+		return true
+	})
+
+	listeners := make(rule.RuleListeners, 5)
+	got := map[*ast.Node]int{}
+	bareByName := map[string]bool{}
+	AddDirectWriteTargetListeners(listeners, func(node *ast.Node, isBareTarget bool) {
+		got[node]++
+		bareByName[node.Text()] = isBareTarget
+	})
+
+	VisitDescendants(sf.AsNode(), func(node *ast.Node) bool {
+		if fn := listeners[node.Kind]; fn != nil {
+			fn(node)
+		}
+		return true
+	})
+
+	for node, count := range got {
+		if count != 1 {
+			t.Errorf("identifier %q visited %d times, want 1", node.Text(), count)
+		}
+		if !want[node] {
+			t.Errorf("unexpected write target %q", node.Text())
+		}
+	}
+	for node := range want {
+		if got[node] == 0 {
+			t.Errorf("missed write target %q", node.Text())
+		}
+	}
+
+	wantBare := map[string]bool{
+		"bareAssign":    true,
+		"bareCompound":  true,
+		"barePrefix":    true,
+		"barePostfix":   true,
+		"bareForIn":     true,
+		"bareForOf":     true,
+		"arrDef":        true, // direct LHS of inner `arrDef = 1`
+		"parenTarget":   false,
+		"asTarget":      false,
+		"satTarget":     false,
+		"nonNullTarget": false,
+		"arrElem":       false,
+		"arrRest":       false,
+		"shortProp":     false,
+		"renamedProp":   false,
+		"objRest":       false,
+		"loopDestruct":  false,
+	}
+	for name, expected := range wantBare {
+		actual, ok := bareByName[name]
+		if !ok {
+			t.Errorf("expected %q to be reported by AddDirectWriteTargetListeners", name)
+			continue
+		}
+		if actual != expected {
+			t.Errorf("isBareTarget(%q) = %v, want %v", name, actual, expected)
+		}
 	}
 }

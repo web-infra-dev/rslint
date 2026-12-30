@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/lsp/lsproto"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
@@ -139,83 +138,14 @@ func isSpeculativeTargetUnaliased(
 		return false
 	}
 	targetPhysID := lintProgramLexicalPathID(targetCanonical, baseFS)
-	cs := hostfs.VFSCaseSensitivity(baseFS)
-	caseSensitive := cs.IsCaseSensitive()
-	entryKey := func(name string) string {
-		if caseSensitive {
-			return name
-		}
-		return cs.Canonicalize(name)
-	}
-	canonicalDirs := make(map[string]string)
-	dirEntriesByCanonical := make(map[string]canonicalDirEntries)
-	loadDirEntries := func(canonicalDir string) canonicalDirEntries {
-		if info, ok := dirEntriesByCanonical[canonicalDir]; ok {
-			return info
-		}
-		var info canonicalDirEntries
-		if lookupFS != nil {
-			if rootedDir, ok := tspath.TryRootedPathFromAbsolute(canonicalDir); ok {
-				entries := lookupFS.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
-				if entries.Symlinks != nil && len(entries.Files) > 0 {
-					info.valid = true
-					info.files = make(map[string]struct{}, len(entries.Files))
-					for _, name := range entries.Files {
-						info.files[entryKey(name)] = struct{}{}
-					}
-					if len(entries.Symlinks) > 0 {
-						info.symlinks = make(map[string]struct{}, len(entries.Symlinks))
-						for name := range entries.Symlinks {
-							info.symlinks[entryKey(name)] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-		dirEntriesByCanonical[canonicalDir] = info
-		return info
-	}
-
-	for _, sf := range program.GetSourceFiles() {
-		if sf == nil || sf == sourceFile {
-			continue
-		}
-		lexical := tspath.NormalizePath(sf.FileName().AsString())
-		if bundled.IsBundled(lexical) || !tspath.IsRootedDiskPath(lexical) {
-			continue
-		}
+	resolver := newCanonicalSourcePathResolver(lookupFS, baseFS)
+	return resolver.forEachDiskSource(program, sourceFile, func(_ *ast.SourceFile, lexical string) bool {
 		if lintProgramLexicalPathID(lexical, baseFS) == targetPhysID {
 			return false
 		}
-		dir := tspath.GetDirectoryPath(lexical)
-		base := tspath.GetBaseFileName(lexical)
-		canonicalDir, ok := canonicalDirs[dir]
-		if !ok {
-			canonicalDir = canonicalDirectoryForAliasScan(dir, lookupFS)
-			canonicalDirs[dir] = canonicalDir
-		}
-		candidate := tspath.CombinePaths(canonicalDir, base)
-		canonical := candidate
-		entries := loadDirEntries(canonicalDir)
-		needsFileRealpath := true
-		if entries.valid {
-			baseKey := entryKey(base)
-			_, isListed := entries.files[baseKey]
-			_, isSymlink := entries.symlinks[baseKey]
-			if isListed && !isSymlink {
-				needsFileRealpath = false
-			}
-		}
-		if needsFileRealpath {
-			if realPath := hostfs.VFSRealpath(lookupFS, candidate); realPath != "" {
-				canonical = tspath.NormalizePath(realPath)
-			}
-		}
-		if lintProgramLexicalPathID(canonical, baseFS) == targetPhysID {
-			return false
-		}
-	}
-	return true
+		canonical := resolver.resolveCanonicalPath(lexical)
+		return lintProgramLexicalPathID(canonical, baseFS) != targetPhysID
+	})
 }
 
 func acquireSpeculativeGeneration(

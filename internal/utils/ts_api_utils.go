@@ -64,9 +64,6 @@ func IsTypeReference(t *checker.Type) bool {
 func IsTypeParameter(t *checker.Type) bool {
 	return IsTypeFlagSet(t, checker.TypeFlagsTypeParameter)
 }
-func IsBooleanLiteralType(t *checker.Type) bool {
-	return IsTypeFlagSet(t, checker.TypeFlagsBooleanLiteral)
-}
 
 // IsTrueLiteralType checks if the type is the boolean literal `true`.
 // Handles both TypeFlagsBooleanLiteral (literal `true`) and TypeFlagsBoolean
@@ -257,12 +254,12 @@ func hasThenCallbackSignature(typeChecker *checker.Checker, node *ast.Node, then
 	return false
 }
 
-// In tsgo's getApparentType/getPropertyOfTypeEx, these intrinsic types are
-// their own apparent types and never resolve a `"then"` property.
-// TypeFlagsUnknown is intentionally excluded because under
-// strictNullChecks: false its apparent type is emptyObjectType, which inherits
+// NeverThenableTypeFlags covers intrinsic types whose apparent type in tsgo
+// is themselves and never resolves a `"then"` property.
+// TypeFlagsUnknown and TypeFlagsNonPrimitive are intentionally excluded
+// because their apparent type can be emptyObjectType, which inherits
 // properties from an augmented global Object interface.
-const neverThenableTypeFlags = checker.TypeFlagsVoid |
+const NeverThenableTypeFlags = checker.TypeFlagsVoid |
 	checker.TypeFlagsUndefined |
 	checker.TypeFlagsNull |
 	checker.TypeFlagsNever |
@@ -279,7 +276,7 @@ func CheckThenableType(
 		usedLocation = true
 		t = typeChecker.GetTypeAtLocation(node)
 	}
-	if t == nil || checker.Type_flags(t)&neverThenableTypeFlags != 0 {
+	if t == nil || checker.Type_flags(t)&NeverThenableTypeFlags != 0 {
 		return false, usedLocation
 	}
 	apparent := checker.Checker_getApparentType(typeChecker, t)
@@ -291,7 +288,7 @@ func CheckThenableType(
 		return hasThenCallbackSignature(typeChecker, node, typeChecker.GetTypeOfSymbolAtLocation(then, node)), true
 	}
 	for _, typePart := range apparent.AsUnionType().Types() {
-		if checker.Type_flags(typePart)&neverThenableTypeFlags != 0 {
+		if checker.Type_flags(typePart)&NeverThenableTypeFlags != 0 {
 			continue
 		}
 		then := checker.Checker_getPropertyOfType(typeChecker, typePart, "then")

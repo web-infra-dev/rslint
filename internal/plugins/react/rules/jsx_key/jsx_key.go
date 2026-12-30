@@ -2,10 +2,8 @@ package jsx_key
 
 import (
 	_ "embed"
-	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -36,7 +34,7 @@ var JsxKeyRule = rule.Rule{
 	Name:   "react/jsx-key",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if ctx.SourceFile == nil || ctx.SourceFile.LanguageVariant != core.LanguageVariantJSX || strings.IndexByte(ctx.SourceFile.Text(), '<') < 0 {
+		if !utils.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
 		ruleCtx := ctx
@@ -366,40 +364,32 @@ var JsxKeyRule = rule.Rule{
 }
 
 // isNodeInside reports whether node is a strict descendant of ancestor.
+// Non-empty ranges strictly within or disjoint from ancestor resolve in O(1)
+// without walking parent links, reserving parent-chain walks for ambiguous
+// boundary/zero-length spans.
 func isNodeInside(node, ancestor *ast.Node) bool {
-	inside, _ := isNodeInsideCounted(node, ancestor)
-	return inside
-}
-
-// isNodeInsideCounted reports whether node is a strict descendant of ancestor
-// along with the number of parent-chain hops taken. Non-empty ranges strictly
-// within or disjoint from ancestor resolve in O(1) with zero parent hops,
-// reserving parent-chain walks for ambiguous boundary/zero-length spans.
-func isNodeInsideCounted(node, ancestor *ast.Node) (bool, int) {
 	if node == nil || ancestor == nil || node == ancestor {
-		return false, 0
+		return false
 	}
 	nodePos, nodeEnd := node.Pos(), node.End()
 	ancPos, ancEnd := ancestor.Pos(), ancestor.End()
 	if nodePos < nodeEnd {
 		if nodePos >= ancEnd || nodeEnd <= ancPos {
-			return false, 0
+			return false
 		}
 		if nodePos > ancPos && nodeEnd < ancEnd {
-			return true, 0
+			return true
 		}
 	}
-	hops := 0
 	for p := node.Parent; p != nil; p = p.Parent {
-		hops++
 		if p == ancestor {
-			return true, hops
+			return true
 		}
 		if p.Pos() < ancPos || p.End() > ancEnd {
-			return false, hops
+			return false
 		}
 	}
-	return false, hops
+	return false
 }
 
 // isJsxElementLike / isJsxNode shadow reactutil.IsJsxElementLike /

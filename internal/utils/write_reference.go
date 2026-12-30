@@ -2,6 +2,7 @@ package utils
 
 import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 // IsWriteReference checks if a node is a write reference (assignment target).
@@ -210,6 +211,73 @@ func ForEachDirectWriteTarget(target *ast.Node, allowDestructuring bool, visit f
 		// callback during AST traversal.
 		return
 	}
+}
+
+// AddDirectWriteTargetListeners registers listeners for the five AST node
+// kinds that can introduce a direct identifier write target
+// (BinaryExpression, PrefixUnaryExpression, PostfixUnaryExpression,
+// ForInStatement, and ForOfStatement).
+//
+// For each written identifier, onTarget is called with (ident, isBareTarget):
+//   - isBareTarget is true when ident sits directly in the write slot (e.g.
+//     `x = 1`, `x++`, `for (x of xs)`) without wrapping parentheses,
+//     TypeScript assertions, or a destructuring container.
+//   - isBareTarget is false when ident is reached through
+//     ForEachDirectWriteTarget (parentheses, type wrappers, or destructuring
+//     patterns), where callers that require source-ordered diagnostics may
+//     defer reporting.
+func AddDirectWriteTargetListeners(listeners rule.RuleListeners, onTarget func(node *ast.Node, isBareTarget bool)) {
+	visitWrapped := func(node *ast.Node) {
+		onTarget(node, false)
+	}
+	visitTarget := func(target *ast.Node, allowDestructuring bool) {
+		if target == nil {
+			return
+		}
+		if target.Kind == ast.KindIdentifier {
+			onTarget(target, true)
+			return
+		}
+		if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
+			return
+		}
+		ForEachDirectWriteTarget(target, allowDestructuring, visitWrapped)
+	}
+	visitForInOf := func(node *ast.Node) {
+		stmt := node.AsForInOrOfStatement()
+		if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
+			return
+		}
+		visitTarget(stmt.Initializer, true)
+	}
+
+	listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
+		binary := node.AsBinaryExpression()
+		if binary == nil || binary.OperatorToken == nil {
+			return
+		}
+		op := binary.OperatorToken.Kind
+		if !ast.IsAssignmentOperator(op) {
+			return
+		}
+		visitTarget(binary.Left, op == ast.KindEqualsToken)
+	}
+	listeners[ast.KindPrefixUnaryExpression] = func(node *ast.Node) {
+		prefix := node.AsPrefixUnaryExpression()
+		if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
+			return
+		}
+		visitTarget(prefix.Operand, false)
+	}
+	listeners[ast.KindPostfixUnaryExpression] = func(node *ast.Node) {
+		postfix := node.AsPostfixUnaryExpression()
+		if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
+			return
+		}
+		visitTarget(postfix.Operand, false)
+	}
+	listeners[ast.KindForInStatement] = visitForInOf
+	listeners[ast.KindForOfStatement] = visitForInOf
 }
 
 // IsReadReference reports whether a reference-position identifier represents

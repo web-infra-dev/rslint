@@ -1565,53 +1565,115 @@ func canonicalDirectoryForAliasScan(dir string, fsys vfs.FS) string {
 	return tspath.NormalizePath(config.FreezeFileIdentity(dir, fsys).CanonicalPath)
 }
 
-func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) {
-	if s.program == nil {
-		return
-	}
+// canonicalSourcePathResolver caches canonical directory paths and directory
+// symlink listings across a program's source files so resolving each file's
+// canonical disk path avoids redundant per-file VFS realpath calls.
+type canonicalSourcePathResolver struct {
+	lookupFS              vfs.FS
+	caseSensitivity       tspath.CaseSensitivity
+	caseSensitive         bool
+	canonicalDirs         map[string]string
+	dirEntriesByCanonical map[string]canonicalDirEntries
+}
+
+func newCanonicalSourcePathResolver(lookupFS vfs.FS, baseFS vfs.FS) canonicalSourcePathResolver {
 	if lookupFS == nil {
 		lookupFS = baseFS
 	}
-	sourceFiles := s.program.GetSourceFiles()
 	cs := hostfs.VFSCaseSensitivity(baseFS)
-	caseSensitive := cs.IsCaseSensitive()
-	entryKey := func(name string) string {
-		if caseSensitive {
-			return name
-		}
-		return cs.Canonicalize(name)
+	return canonicalSourcePathResolver{
+		lookupFS:              lookupFS,
+		caseSensitivity:       cs,
+		caseSensitive:         cs.IsCaseSensitive(),
+		canonicalDirs:         make(map[string]string),
+		dirEntriesByCanonical: make(map[string]canonicalDirEntries),
 	}
+}
 
-	canonicalDirs := make(map[string]string)
-	dirEntriesByCanonical := make(map[string]canonicalDirEntries)
-	loadDirEntries := func(canonicalDir string) canonicalDirEntries {
-		if info, ok := dirEntriesByCanonical[canonicalDir]; ok {
-			return info
-		}
-		var info canonicalDirEntries
-		if lookupFS != nil {
-			if rootedDir, ok := tspath.TryRootedPathFromAbsolute(canonicalDir); ok {
-				entries := lookupFS.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
-				if entries.Symlinks != nil && len(entries.Files) > 0 {
-					info.valid = true
-					info.files = make(map[string]struct{}, len(entries.Files))
-					for _, name := range entries.Files {
-						info.files[entryKey(name)] = struct{}{}
-					}
-					if len(entries.Symlinks) > 0 {
-						info.symlinks = make(map[string]struct{}, len(entries.Symlinks))
-						for name := range entries.Symlinks {
-							info.symlinks[entryKey(name)] = struct{}{}
-						}
+func (r *canonicalSourcePathResolver) entryKey(name string) string {
+	if r.caseSensitive {
+		return name
+	}
+	return r.caseSensitivity.Canonicalize(name)
+}
+
+func (r *canonicalSourcePathResolver) loadDirEntries(canonicalDir string) canonicalDirEntries {
+	if info, ok := r.dirEntriesByCanonical[canonicalDir]; ok {
+		return info
+	}
+	var info canonicalDirEntries
+	if r.lookupFS != nil {
+		if rootedDir, ok := tspath.TryRootedPathFromAbsolute(canonicalDir); ok {
+			entries := r.lookupFS.GetAccessibleEntries(tspath.RootedDirectoryPathFromPath(rootedDir))
+			if entries.Symlinks != nil && len(entries.Files) > 0 {
+				info.valid = true
+				info.files = make(map[string]struct{}, len(entries.Files))
+				for _, name := range entries.Files {
+					info.files[r.entryKey(name)] = struct{}{}
+				}
+				if len(entries.Symlinks) > 0 {
+					info.symlinks = make(map[string]struct{}, len(entries.Symlinks))
+					for name := range entries.Symlinks {
+						info.symlinks[r.entryKey(name)] = struct{}{}
 					}
 				}
 			}
 		}
-		dirEntriesByCanonical[canonicalDir] = info
-		return info
 	}
+	r.dirEntriesByCanonical[canonicalDir] = info
+	return info
+}
 
-	seenPhysical := make(map[tspath.PathKey]struct{}, len(sourceFiles))
+func (r *canonicalSourcePathResolver) resolveCanonicalPath(lexical string) string {
+	dir := tspath.GetDirectoryPath(lexical)
+	base := tspath.GetBaseFileName(lexical)
+	canonicalDir, ok := r.canonicalDirs[dir]
+	if !ok {
+		canonicalDir = canonicalDirectoryForAliasScan(dir, r.lookupFS)
+		r.canonicalDirs[dir] = canonicalDir
+	}
+	candidate := tspath.CombinePaths(canonicalDir, base)
+	entries := r.loadDirEntries(canonicalDir)
+	if entries.valid {
+		baseKey := r.entryKey(base)
+		_, isListed := entries.files[baseKey]
+		_, isSymlink := entries.symlinks[baseKey]
+		if isListed && !isSymlink {
+			return candidate
+		}
+	}
+	if realPath := hostfs.VFSRealpath(r.lookupFS, candidate); realPath != "" {
+		return tspath.NormalizePath(realPath)
+	}
+	return candidate
+}
+
+func (r *canonicalSourcePathResolver) forEachDiskSource(
+	program *compiler.Program,
+	skip *ast.SourceFile,
+	visit func(sf *ast.SourceFile, lexical string) bool,
+) bool {
+	for _, sf := range program.GetSourceFiles() {
+		if sf == nil || sf == skip {
+			continue
+		}
+		lexical := tspath.NormalizePath(sf.FileName().AsString())
+		if bundled.IsBundled(lexical) || !tspath.IsRootedDiskPath(lexical) {
+			continue
+		}
+		if !visit(sf, lexical) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) {
+	if s.program == nil {
+		return
+	}
+	resolver := newCanonicalSourcePathResolver(lookupFS, baseFS)
+	seenPhysical := make(map[tspath.PathKey]struct{}, len(s.program.GetSourceFiles()))
 	var aliased map[tspath.PathKey]tspath.PathKey
 	var aliasedPhysical map[tspath.PathKey]struct{}
 	addAliasedPhysical := func(key tspath.PathKey) {
@@ -1620,44 +1682,16 @@ func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) 
 		}
 		aliasedPhysical[key] = struct{}{}
 	}
-	for _, sf := range sourceFiles {
-		lexical := tspath.NormalizePath(sf.FileName().AsString())
-		if bundled.IsBundled(lexical) || !tspath.IsRootedDiskPath(lexical) {
-			continue
-		}
+	resolver.forEachDiskSource(s.program, nil, func(sf *ast.SourceFile, lexical string) bool {
 		var canonical string
 		if s.overlayFS != nil {
-			pathID := lspLexicalPathID(lexical, caseSensitive)
+			pathID := lspLexicalPathID(lexical, resolver.caseSensitive)
 			if pathID == s.overlayFS.lexicalPathID || pathID == s.overlayFS.canonicalPathID {
 				canonical = s.overlayFS.canonicalPath
 			}
 		}
 		if canonical == "" {
-			dir := tspath.GetDirectoryPath(lexical)
-			base := tspath.GetBaseFileName(lexical)
-			canonicalDir, ok := canonicalDirs[dir]
-			if !ok {
-				canonicalDir = canonicalDirectoryForAliasScan(dir, lookupFS)
-				canonicalDirs[dir] = canonicalDir
-			}
-			candidate := tspath.CombinePaths(canonicalDir, base)
-			canonical = candidate
-
-			entries := loadDirEntries(canonicalDir)
-			needsFileRealpath := true
-			if entries.valid {
-				baseKey := entryKey(base)
-				_, isListed := entries.files[baseKey]
-				_, isSymlink := entries.symlinks[baseKey]
-				if isListed && !isSymlink {
-					needsFileRealpath = false
-				}
-			}
-			if needsFileRealpath {
-				if realPath := hostfs.VFSRealpath(lookupFS, candidate); realPath != "" {
-					canonical = tspath.NormalizePath(realPath)
-				}
-			}
+			canonical = resolver.resolveCanonicalPath(lexical)
 		}
 		canonicalKey := lintProgramLexicalPathID(canonical, baseFS)
 		if _, duplicate := seenPhysical[canonicalKey]; duplicate {
@@ -1673,7 +1707,8 @@ func (s *lintProgramState) recordAliasedSources(lookupFS vfs.FS, baseFS vfs.FS) 
 			aliased[lintProgramLexicalPathID(lexical, baseFS)] = canonicalKey
 			addAliasedPhysical(canonicalKey)
 		}
-	}
+		return true
+	})
 	s.aliasedSourceKeys = aliased
 	s.aliasedPhysicalKeys = aliasedPhysical
 }

@@ -332,93 +332,43 @@ func (a *analyzer) collectEscapes() {
 	if len(a.declaredInFunc) == 0 {
 		return
 	}
-	a.walkForEscape(a.funcNode.Body(), false)
-}
-
-func (a *analyzer) walkForEscape(node *ast.Node, inNested bool) {
-	if node == nil || len(a.escapedSymbols) == len(a.declaredInFunc) {
+	body := a.funcNode.Body()
+	if body == nil {
 		return
 	}
-	if !inNested && ast.IsFunctionLikeDeclaration(node) {
-		// Walk the full nested function-like subtree (body expression, block,
-		// parameter defaults, etc.) with inNested=true even when reached via a
-		// pruned parent such as PropertyAssignment.Initializer (`{ fn: () => x }`).
-		inNested = true
-	}
-
-	switch node.Kind {
-	case ast.KindIdentifier:
-		// Check this node if it's a reference identifier inside a nested
-		// function (arrow expression body, method body, static block, …).
-		if inNested && a.declaredNames[node.AsIdentifier().Text] && !utils.IsNonReferenceIdentifier(node) {
-			if sym := a.ctx.Refs.ResolveInFile(node); sym != nil && a.declaredInFunc[sym] {
-				if a.escapedSymbols == nil {
-					a.escapedSymbols = make(map[*ast.Symbol]bool)
-				}
-				a.escapedSymbols[sym] = true
-			}
-		}
-		return
-
-	case ast.KindNumericLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindStringLiteral,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindRegularExpressionLiteral,
-		ast.KindPrivateIdentifier,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword,
-		ast.KindThisKeyword,
-		ast.KindSuperKeyword,
-		ast.KindJsxText,
-		ast.KindJsxTextAllWhiteSpaces,
-		ast.KindEmptyStatement,
-		ast.KindDebuggerStatement,
-		ast.KindJSDoc:
-		return
-
-	case ast.KindPropertyAccessExpression:
-		if pa := node.AsPropertyAccessExpression(); pa != nil {
-			a.walkForEscape(pa.Expression, inNested)
-		}
-		return
-
-	case ast.KindPropertyAssignment:
-		if pa := node.AsPropertyAssignment(); pa != nil {
-			if mods := pa.Modifiers(); mods != nil {
-				for _, mod := range mods.Nodes {
-					a.walkForEscape(mod, inNested)
-				}
-			}
-			if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-				a.walkForEscape(name, inNested)
-			}
-			a.walkForEscape(pa.Type, inNested)
-			a.walkForEscape(pa.Initializer, inNested)
-		}
-		return
-
-	case ast.KindQualifiedName:
-		if qn := node.AsQualifiedName(); qn != nil {
-			a.walkForEscape(qn.Left, inNested)
-		}
-		return
-
-	case ast.KindJsxAttribute:
-		if attr := node.AsJsxAttribute(); attr != nil {
-			a.walkForEscape(attr.Initializer, inNested)
-		}
-		return
-	}
-
-	node.ForEachChild(func(child *ast.Node) bool {
+	var walkOuter, walkNested func(*ast.Node) bool
+	walkNested = func(node *ast.Node) bool {
 		if len(a.escapedSymbols) == len(a.declaredInFunc) {
 			return true
 		}
-		a.walkForEscape(child, inNested)
-		return false
-	})
+		if node.Kind == ast.KindIdentifier {
+			// Check this node if it's a reference identifier inside a nested
+			// function (arrow expression body, method body, static block, …).
+			if a.declaredNames[node.AsIdentifier().Text] && !utils.IsNonReferenceIdentifier(node) {
+				if sym := a.ctx.Refs.ResolveInFile(node); sym != nil && a.declaredInFunc[sym] {
+					if a.escapedSymbols == nil {
+						a.escapedSymbols = make(map[*ast.Symbol]bool)
+					}
+					a.escapedSymbols[sym] = true
+				}
+			}
+			return len(a.escapedSymbols) == len(a.declaredInFunc)
+		}
+		return utils.VisitReferenceChildren(node, walkNested)
+	}
+	walkOuter = func(node *ast.Node) bool {
+		if len(a.escapedSymbols) == len(a.declaredInFunc) {
+			return true
+		}
+		if ast.IsFunctionLikeDeclaration(node) {
+			// Walk the full nested function-like subtree (body expression, block,
+			// parameter defaults, etc.) with walkNested even when reached via a
+			// pruned parent such as PropertyAssignment.Initializer (`{ fn: () => x }`).
+			return utils.VisitReferenceChildren(node, walkNested)
+		}
+		return utils.VisitReferenceChildren(node, walkOuter)
+	}
+	walkOuter(body)
 }
 
 // isLocalWithoutEscape reports whether writes to `sym` can only be observed by

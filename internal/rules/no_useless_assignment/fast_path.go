@@ -761,7 +761,7 @@ func (w *fastLivenessWalker) checkDeferredClosures() {
 			}
 			w.scannedClosures[n] = true
 		}
-		return visitPrunedChildren(n, visit)
+		return utils.VisitReferenceChildren(n, visit)
 	}
 	for _, fn := range w.deferredClosures {
 		if w.scannedClosures[fn] {
@@ -797,49 +797,6 @@ func hasOwnOrParamDecorators(node *ast.Node) bool {
 
 func isRead(id *ast.Node) bool {
 	return !utils.IsWriteReference(id) || isReadWriteReference(id)
-}
-
-// visitPrunedChildren traverses only child subtrees of n that can contain
-// reference-position identifiers, skipping leaf tokens, JSDoc, imports,
-// break/continue labels, and non-computed property/attribute names.
-func visitPrunedChildren(n *ast.Node, visit func(*ast.Node) bool) bool {
-	if n.Kind <= ast.KindLastToken || ast.IsJSDocNode(n) || n.Flags&ast.NodeFlagsJSDoc != 0 {
-		return false
-	}
-	switch n.Kind {
-	case ast.KindPropertyAccessExpression:
-		if expr := n.AsPropertyAccessExpression().Expression; expr != nil {
-			return visit(expr)
-		}
-		return false
-	case ast.KindPropertyAssignment:
-		pa := n.AsPropertyAssignment()
-		if pa.Modifiers() != nil || pa.Type != nil {
-			return n.ForEachChild(visit)
-		}
-		if name := pa.Name(); name != nil && name.Kind == ast.KindComputedPropertyName {
-			if visit(name) {
-				return true
-			}
-		}
-		if pa.Initializer != nil {
-			return visit(pa.Initializer)
-		}
-		return false
-	case ast.KindQualifiedName:
-		if left := n.AsQualifiedName().Left; left != nil {
-			return visit(left)
-		}
-		return false
-	case ast.KindJsxAttribute:
-		if init := n.AsJsxAttribute().Initializer; init != nil {
-			return visit(init)
-		}
-		return false
-	case ast.KindImportDeclaration, ast.KindBreakStatement, ast.KindContinueStatement:
-		return false
-	}
-	return n.ForEachChild(visit)
 }
 
 // Scan each outermost unresolved root once. Pending names are partitioned by
@@ -922,7 +879,7 @@ func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
 			visitedRoots[n] = true
 			pushNames(subNames)
 			activeDepth++
-			stopped := visitPrunedChildren(n, visit)
+			stopped := utils.VisitReferenceChildren(n, visit)
 			activeDepth--
 			popNames(subNames)
 			if stopped || len(c.bySymbol) == 0 {
@@ -930,7 +887,7 @@ func (c *assignments) collectRemainingReads(ctx *rule.RuleContext) {
 			}
 			return inFileScan && fileRootRemaining == 0 && activeDepth == 1
 		}
-		return visitPrunedChildren(n, visit)
+		return utils.VisitReferenceChildren(n, visit)
 	}
 
 	if fileNames != nil {

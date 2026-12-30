@@ -1,10 +1,7 @@
 package no_array_index_key
 
 import (
-	"strings"
-
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/reactutil"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
@@ -182,17 +179,10 @@ type enclosingIndexLookup struct {
 }
 
 func (l *enclosingIndexLookup) lookup(anchor *ast.Node) *indexParamLink {
-	res, _ := l.lookupCounted(anchor)
-	return res
-}
-
-func (l *enclosingIndexLookup) lookupCounted(anchor *ast.Node) (*indexParamLink, int) {
 	var walkBuf [32]*ast.Node
 	walkTrail := walkBuf[:0]
 	var base *indexParamLink
-	hops := 0
 	for p := anchor.Parent; p != nil; p = p.Parent {
-		hops++
 		if l.cache != nil {
 			if cached, ok := l.cache[p]; ok {
 				base = cached
@@ -218,7 +208,7 @@ func (l *enclosingIndexLookup) lookupCounted(anchor *ast.Node) (*indexParamLink,
 			l.cache[p] = cur
 		}
 	}
-	return cur, hops
+	return cur
 }
 
 var NoArrayIndexKeyRule = rule.Rule{
@@ -228,8 +218,7 @@ var NoArrayIndexKeyRule = rule.Rule{
 		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "key") {
 			return nil
 		}
-		hasJSX := ctx.SourceFile == nil ||
-			(ctx.SourceFile.LanguageVariant == core.LanguageVariantJSX && strings.IndexByte(ctx.SourceFile.Text(), '<') >= 0)
+		hasJSX := ctx.SourceFile == nil || utils.SourceFileMayHaveJSX(ctx.SourceFile)
 		hasCall := ctx.SourceFile == nil ||
 			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "createElement", "cloneElement", "react")
 		if !hasJSX && !hasCall {

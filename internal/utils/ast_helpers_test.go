@@ -6,7 +6,42 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 )
+
+func TestSourceFileMayHaveJSX(t *testing.T) {
+	t.Parallel()
+
+	if SourceFileMayHaveJSX(nil) {
+		t.Fatal("SourceFileMayHaveJSX(nil) = true, want false")
+	}
+
+	tests := []struct {
+		name       string
+		fileName   string
+		code       string
+		scriptKind core.ScriptKind
+		want       bool
+	}{
+		{name: "ts with angle bracket", fileName: "/a.ts", code: "const x = a < b;", scriptKind: core.ScriptKindTS, want: false},
+		{name: "tsx without angle bracket", fileName: "/a.tsx", code: "const x = 1;", scriptKind: core.ScriptKindTSX, want: false},
+		{name: "tsx with jsx", fileName: "/a.tsx", code: "const x = <div />;", scriptKind: core.ScriptKindTSX, want: true},
+		{name: "jsx with comparison", fileName: "/a.jsx", code: "const x = a < b;", scriptKind: core.ScriptKindJSX, want: true},
+		{name: "js without angle bracket", fileName: "/a.js", code: "const x = 1;", scriptKind: core.ScriptKindJS, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: tspath.RootedFilePath(tc.fileName),
+				PathKey:  tspath.PathKey(tc.fileName),
+			}, tc.code, tc.scriptKind)
+			if got := SourceFileMayHaveJSX(sf); got != tc.want {
+				t.Fatalf("SourceFileMayHaveJSX(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
 
 func TestOutermostParenthesizedExpression(t *testing.T) {
 	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{

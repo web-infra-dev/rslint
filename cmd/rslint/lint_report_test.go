@@ -21,6 +21,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/config/target"
 	"github.com/web-infra-dev/rslint/internal/output"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 type gatedStartWriter struct {
@@ -848,7 +849,7 @@ func TestAssembleLintReportPositionCursorParity(t *testing.T) {
 		})
 	}
 
-	var posCursor lintReportPositionCursor
+	var posCursor utils.LineColumnCursor
 	for i := range diags {
 		d := &diags[i]
 		got, err := projectLintReportDiagnostic(d, nil, &posCursor)

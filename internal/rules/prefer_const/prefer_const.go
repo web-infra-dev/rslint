@@ -103,15 +103,13 @@ var PreferConstRule = rule.Rule{
 			sourceText:       sourceText,
 		}
 
-		return rule.RuleListeners{
-			ast.KindVariableDeclarationList:        state.visitDeclarationList,
-			ast.KindBinaryExpression:               state.visitBinaryExpression,
-			ast.KindPrefixUnaryExpression:          state.visitPrefixUnaryExpression,
-			ast.KindPostfixUnaryExpression:         state.visitPostfixUnaryExpression,
-			ast.KindForInStatement:                 state.visitForInOrOfStatement,
-			ast.KindForOfStatement:                 state.visitForInOrOfStatement,
-			rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) { state.finish() },
-		}
+		listeners := make(rule.RuleListeners, 7)
+		listeners[ast.KindVariableDeclarationList] = state.visitDeclarationList
+		utils.AddDirectWriteTargetListeners(listeners, func(node *ast.Node, _ bool) {
+			state.recordWrite(node)
+		})
+		listeners[rule.ListenerOnExit(ast.KindEndOfFile)] = func(*ast.Node) { state.finish() }
+		return listeners
 	},
 }
 
@@ -194,56 +192,6 @@ func (s *preferConstState) recordWrite(node *ast.Node) {
 		info.writeCount++
 	}
 	s.symbols[symbol] = info
-}
-
-func (s *preferConstState) visitWriteTarget(target *ast.Node, allowDestructuring bool) {
-	if target == nil {
-		return
-	}
-	if target.Kind == ast.KindIdentifier {
-		s.recordWrite(target)
-		return
-	}
-	if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {
-		return
-	}
-	utils.ForEachDirectWriteTarget(target, allowDestructuring, s.recordWrite)
-}
-
-func (s *preferConstState) visitBinaryExpression(node *ast.Node) {
-	binary := node.AsBinaryExpression()
-	if binary == nil || binary.OperatorToken == nil {
-		return
-	}
-	op := binary.OperatorToken.Kind
-	if !ast.IsAssignmentOperator(op) {
-		return
-	}
-	s.visitWriteTarget(binary.Left, op == ast.KindEqualsToken)
-}
-
-func (s *preferConstState) visitPrefixUnaryExpression(node *ast.Node) {
-	prefix := node.AsPrefixUnaryExpression()
-	if prefix == nil || (prefix.Operator != ast.KindPlusPlusToken && prefix.Operator != ast.KindMinusMinusToken) {
-		return
-	}
-	s.visitWriteTarget(prefix.Operand, false)
-}
-
-func (s *preferConstState) visitPostfixUnaryExpression(node *ast.Node) {
-	postfix := node.AsPostfixUnaryExpression()
-	if postfix == nil || (postfix.Operator != ast.KindPlusPlusToken && postfix.Operator != ast.KindMinusMinusToken) {
-		return
-	}
-	s.visitWriteTarget(postfix.Operand, false)
-}
-
-func (s *preferConstState) visitForInOrOfStatement(node *ast.Node) {
-	stmt := node.AsForInOrOfStatement()
-	if stmt == nil || stmt.Initializer == nil || stmt.Initializer.Kind == ast.KindVariableDeclarationList {
-		return
-	}
-	s.visitWriteTarget(stmt.Initializer, true)
 }
 
 func (s *preferConstState) finish() {
@@ -401,77 +349,15 @@ func (s *preferConstState) resolveUninitializedReads() {
 // [minPos, maxPos) (or [minPos, +∞) when hasMaxPos is false), pruning
 // non-reference subtrees and stopping early when visitIdent returns true.
 func walkPrunedIdentifiers(root *ast.Node, minPos int, hasMaxPos bool, maxPos int, visitIdent func(*ast.Node) bool) {
-	stopped := false
 	var walk func(*ast.Node) bool
 	walk = func(n *ast.Node) bool {
-		if stopped || n == nil {
-			return stopped
-		}
-		if n.End() < minPos || (hasMaxPos && n.Pos() >= maxPos) {
+		if n == nil || n.End() < minPos || (hasMaxPos && n.Pos() >= maxPos) {
 			return false
 		}
-		switch n.Kind {
-		case ast.KindIdentifier:
-			if visitIdent(n) {
-				stopped = true
-				return true
-			}
-			return false
-		case ast.KindNumericLiteral,
-			ast.KindBigIntLiteral,
-			ast.KindStringLiteral,
-			ast.KindNoSubstitutionTemplateLiteral,
-			ast.KindRegularExpressionLiteral,
-			ast.KindPrivateIdentifier,
-			ast.KindTrueKeyword,
-			ast.KindFalseKeyword,
-			ast.KindNullKeyword,
-			ast.KindThisKeyword,
-			ast.KindSuperKeyword,
-			ast.KindJsxText,
-			ast.KindJsxTextAllWhiteSpaces,
-			ast.KindEmptyStatement,
-			ast.KindDebuggerStatement,
-			ast.KindEndOfFile,
-			ast.KindJSDoc:
-			return false
-		case ast.KindPropertyAccessExpression:
-			if pa := n.AsPropertyAccessExpression(); pa != nil {
-				return walk(pa.Expression)
-			}
-			return false
-		case ast.KindPropertyAssignment:
-			if pa := n.AsPropertyAssignment(); pa != nil {
-				if mods := pa.Modifiers(); mods != nil {
-					for _, mod := range mods.Nodes {
-						if walk(mod) {
-							return true
-						}
-					}
-				}
-				if propName := pa.Name(); propName != nil && propName.Kind == ast.KindComputedPropertyName {
-					if walk(propName) {
-						return true
-					}
-				}
-				if walk(pa.Type) {
-					return true
-				}
-				return walk(pa.Initializer)
-			}
-			return false
-		case ast.KindQualifiedName:
-			if qn := n.AsQualifiedName(); qn != nil {
-				return walk(qn.Left)
-			}
-			return false
-		case ast.KindJsxAttribute:
-			if attr := n.AsJsxAttribute(); attr != nil {
-				return walk(attr.Initializer)
-			}
-			return false
+		if n.Kind == ast.KindIdentifier {
+			return visitIdent(n)
 		}
-		return n.ForEachChild(walk)
+		return utils.VisitReferenceChildren(n, walk)
 	}
 	walk(root)
 }

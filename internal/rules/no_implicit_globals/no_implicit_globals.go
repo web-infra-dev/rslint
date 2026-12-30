@@ -1,7 +1,9 @@
 package no_implicit_globals
 
 import (
+	"cmp"
 	_ "embed"
+	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -77,10 +79,43 @@ var NoImplicitGlobalsRule = rule.Rule{
 		// It comes from the resolved source goal rather than syntax alone:
 		// CommonJS stays sloppy even when the parser accepts import/export.
 		writeContext := writeContextCache{}
-		listeners := rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				checkImplicitGlobalWrite(ctx, node, &writeContext)
-			},
+		// Buffer reports only when a destructured or wrapped write target
+		// actually produces a violation, so nested writes (e.g. defaults or
+		// computed keys inside a destructuring pattern) still emit in exact
+		// source order with zero overhead on clean files and bare targets.
+		type pendingReport struct {
+			sortPos int
+			node    *ast.Node
+			message rule.RuleMessage
+		}
+		var pending []pendingReport
+		emit := func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool) {
+			if !deferReport && len(pending) == 0 {
+				ctx.ReportNode(node, msg)
+				return
+			}
+			pending = append(pending, pendingReport{sortPos: sortPos, node: node, message: msg})
+		}
+
+		listenerCap := 6
+		if !hasNonGlobalProgramScope {
+			listenerCap = 9
+		}
+		listeners := make(rule.RuleListeners, listenerCap)
+		utils.AddDirectWriteTargetListeners(listeners, func(node *ast.Node, isBareTarget bool) {
+			checkImplicitGlobalWrite(ctx, node, &writeContext, !isBareTarget, emit)
+		})
+		listeners[ast.KindEndOfFile] = func(*ast.Node) {
+			if len(pending) == 0 {
+				return
+			}
+			slices.SortStableFunc(pending, func(a, b pendingReport) int {
+				return cmp.Compare(a.sortPos, b.sortPos)
+			})
+			for _, item := range pending {
+				ctx.ReportNode(item.node, item.message)
+			}
+			pending = nil
 		}
 
 		if hasNonGlobalProgramScope {
@@ -90,14 +125,14 @@ var NoImplicitGlobalsRule = rule.Rule{
 		sourceFileNode := ctx.SourceFile.AsNode()
 
 		listeners[ast.KindVariableDeclarationList] = func(node *ast.Node) {
-			checkVariableDeclarationList(ctx, node, sourceFileNode, opts)
+			checkVariableDeclarationList(ctx, node, sourceFileNode, opts, emit)
 		}
 		listeners[ast.KindFunctionDeclaration] = func(node *ast.Node) {
-			checkFunctionDeclaration(ctx, node, sourceFileNode)
+			checkFunctionDeclaration(ctx, node, sourceFileNode, emit)
 		}
 		if opts.lexicalBindings {
 			listeners[ast.KindClassDeclaration] = func(node *ast.Node) {
-				checkClassDeclaration(ctx, node, sourceFileNode)
+				checkClassDeclaration(ctx, node, sourceFileNode, emit)
 			}
 		}
 
@@ -105,12 +140,14 @@ var NoImplicitGlobalsRule = rule.Rule{
 	},
 }
 
+type emitReportFunc func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool)
+
 // reportDeclaration applies the readonly-global / writable-global / plain
 // precedence shared by every declaration kind this rule inspects, then
 // reports at declNode — the shared position for every name bound by one
 // declarator, matching ESLint's own def.node quirk for destructured bindings
 // (see no_implicit_globals_extras_test.go for the locked-in shape).
-func reportDeclaration(ctx rule.RuleContext, declNode *ast.Node, name string, kind string, lexical bool) {
+func reportDeclaration(ctx rule.RuleContext, declNode *ast.Node, name string, kind string, lexical bool, emit emitReportFunc) {
 	if ctx.Exported.Has(name) {
 		return
 	}
@@ -118,17 +155,17 @@ func reportDeclaration(ctx rule.RuleContext, declNode *ast.Node, name string, ki
 	case utils.GlobalAccessWritable:
 		return
 	case utils.GlobalAccessReadonly:
-		ctx.ReportNode(declNode, redeclarationOfReadonlyGlobalMessage)
+		emit(declNode.Pos(), declNode, redeclarationOfReadonlyGlobalMessage, false)
 		return
 	}
 	if lexical {
-		ctx.ReportNode(declNode, globalLexicalBindingMessage(kind))
+		emit(declNode.Pos(), declNode, globalLexicalBindingMessage(kind), false)
 	} else {
-		ctx.ReportNode(declNode, globalNonLexicalBindingMessage(kind))
+		emit(declNode.Pos(), declNode, globalNonLexicalBindingMessage(kind), false)
 	}
 }
 
-func checkVariableDeclarationList(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node, opts options) {
+func checkVariableDeclarationList(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node, opts options, emit emitReportFunc) {
 	if node.Flags&ast.NodeFlagsAmbient != 0 {
 		// `declare var x;` (bare or inside `declare global { ... }`) produces
 		// no runtime binding at all, so it can't leak or shadow anything.
@@ -172,7 +209,7 @@ func checkVariableDeclarationList(ctx rule.RuleContext, node *ast.Node, sourceFi
 			continue
 		}
 		utils.CollectBindingNames(decl.Name(), func(_ *ast.Node, name string) {
-			reportDeclaration(ctx, declarator, name, kind, lexical)
+			reportDeclaration(ctx, declarator, name, kind, lexical, emit)
 		})
 	}
 }
@@ -190,7 +227,7 @@ func lexicalDeclarationKind(flags ast.NodeFlags) (kind string, ok bool) {
 	}
 }
 
-func checkFunctionDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node) {
+func checkFunctionDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node, emit emitReportFunc) {
 	fn := node.AsFunctionDeclaration()
 	if fn == nil || node.Body() == nil {
 		// Only a real function declaration binds a name: an overload signature
@@ -206,7 +243,7 @@ func checkFunctionDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNo
 	if functionDeclarationScope(node) != sourceFileNode {
 		return
 	}
-	reportDeclaration(ctx, node, nameNode.Text(), "function", false)
+	reportDeclaration(ctx, node, nameNode.Text(), "function", false, emit)
 }
 
 // functionDeclarationScope returns the scope supplied by the TypeScript
@@ -216,7 +253,7 @@ func functionDeclarationScope(node *ast.Node) *ast.Node {
 	return ast.GetEnclosingBlockScopeContainer(node)
 }
 
-func checkClassDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node) {
+func checkClassDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNode *ast.Node, emit emitReportFunc) {
 	if node.Flags&ast.NodeFlagsAmbient != 0 {
 		// `declare class Foo {}` produces no runtime binding; unlike a function
 		// declaration a class always has a body, so the ambient flag is the
@@ -235,14 +272,14 @@ func checkClassDeclaration(ctx rule.RuleContext, node *ast.Node, sourceFileNode 
 	if ast.GetEnclosingBlockScopeContainer(node) != sourceFileNode {
 		return
 	}
-	reportDeclaration(ctx, node, nameNode.Text(), "class", true)
+	reportDeclaration(ctx, node, nameNode.Text(), "class", true, emit)
 }
 
 // checkImplicitGlobalWrite reports pure runtime writes to undeclared names and
 // read-only globals. TypeScript type syntax is deliberately excluded: an
 // assertion around a value can be an assignment target after erasure, but the
 // identifiers inside the assertion's type never are.
-func checkImplicitGlobalWrite(ctx rule.RuleContext, node *ast.Node, writeContext *writeContextCache) {
+func checkImplicitGlobalWrite(ctx rule.RuleContext, node *ast.Node, writeContext *writeContextCache, deferReport bool, emit emitReportFunc) {
 	root, writes := findPureAssignmentRoot(node, writeContext)
 	if root == nil {
 		return
@@ -257,14 +294,14 @@ func checkImplicitGlobalWrite(ctx rule.RuleContext, node *ast.Node, writeContext
 			return
 		}
 		for range writes {
-			ctx.ReportNode(root, assignmentToReadonlyGlobalMessage)
+			emit(node.Pos(), root, assignmentToReadonlyGlobalMessage, deferReport)
 		}
 	case utils.GlobalAccessWritable:
 		// Writable globals may be freely assigned.
 	default:
 		if !utils.IsInStrictModeWithSourceType(root, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
 			for range writes {
-				ctx.ReportNode(root, globalVariableLeakMessage)
+				emit(node.Pos(), root, globalVariableLeakMessage, deferReport)
 			}
 		}
 	}
