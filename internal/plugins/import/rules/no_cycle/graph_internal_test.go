@@ -21,6 +21,7 @@ import (
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	graph_utils "github.com/web-infra-dev/rslint/internal/utils/graph"
 	"github.com/web-infra-dev/rslint/internal/utils/hostfs"
 )
 
@@ -526,12 +527,26 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 	sourceGraph := p.ModuleGraph()
 	graph := newModuleGraph(sourceGraph, settings, opts)
 
-	if len(graph.index) != 3 {
-		t.Fatalf("included node count = %d, want 3", len(graph.index))
+	if len(graph.index) != 4 {
+		t.Fatalf("indexed universe node count = %d, want 4", len(graph.index))
 	}
 	idxA := graph.index[p.GetSourceFile(fileA).PathKey()]
 	idxB := graph.index[p.GetSourceFile(fileB).PathKey()]
 	idxGlobals := graph.index[p.GetSourceFile(fileGlobals).PathKey()]
+	idxIgnored := graph.index[p.GetSourceFile(fileIgnored).PathKey()]
+
+	// Exclusion is evaluated lazily: unvisited files stay unknown upfront.
+	for _, idx := range []int32{idxA, idxB, idxGlobals, idxIgnored} {
+		if got := graph.excluded[idx].Load(); got != nodeExclusionUnknown {
+			t.Fatalf("node %d exclusion state = %d before exploration, want nodeExclusionUnknown", idx, got)
+		}
+	}
+	if _, ok := graph.lookupIncludedNode(sourceGraph, p.GetSourceFile(fileIgnored).PathKey(), ""); ok {
+		t.Fatal("ignored.ts must be excluded when looked up lazily")
+	}
+	if got := graph.excluded[idxIgnored].Load(); got != nodeExcluded {
+		t.Fatalf("ignored.ts exclusion state = %d, want nodeExcluded", got)
+	}
 
 	// Exploring component {a, b} leaves unreferenced globals.d.ts unexplored,
 	// yet moduleGraph stores only finalized component IDs (zero Tarjan buffers).
@@ -539,14 +554,17 @@ func TestEnsureExploredHandlesUnreferencedFilesWithoutRetainingScratch(t *testin
 	if !graph.explored[idxA].Load() || !graph.explored[idxB].Load() || graph.explored[idxGlobals].Load() {
 		t.Fatalf("unexpected explored flags: a=%t b=%t globals=%t", graph.explored[idxA].Load(), graph.explored[idxB].Load(), graph.explored[idxGlobals].Load())
 	}
-	if graph.group[idxA] == 0 || graph.group[idxA] != graph.group[idxB] || graph.group[idxGlobals] != 0 {
+	if graph.group[idxA] <= 0 || graph.group[idxA] != graph.group[idxB] || graph.group[idxGlobals] != 0 {
 		t.Fatalf("unexpected SCC groups after partial search: a=%d b=%d globals=%d", graph.group[idxA], graph.group[idxB], graph.group[idxGlobals])
+	}
+	if got := graph.excluded[idxGlobals].Load(); got != nodeExclusionUnknown {
+		t.Fatalf("unreferenced globals.d.ts exclusion state = %d, want nodeExclusionUnknown", got)
 	}
 
 	// Verify pooled scratch returned clean (zeroed visitIndex and empty stacks)
 	// and can also explore the remaining unreferenced node without leaking state.
 	graph.ensureExplored(sourceGraph, idxGlobals)
-	if !graph.explored[idxGlobals].Load() || graph.group[idxGlobals] == 0 || graph.group[idxGlobals] == graph.group[idxA] {
+	if !graph.explored[idxGlobals].Load() || graph.group[idxGlobals] >= 0 || graph.group[idxGlobals] == graph.group[idxA] {
 		t.Fatalf("unexpected SCC groups after full search: a=%d b=%d globals=%d", graph.group[idxA], graph.group[idxB], graph.group[idxGlobals])
 	}
 
@@ -670,7 +688,9 @@ func TestModuleGraphDetachesSourceFilesAndText(t *testing.T) {
 	}
 
 	// Verify route materialization still produces exact 1-based lines after GC.
-	route, found := retainedGraph.detectCycle(opts, idxA, make(map[int32]bool), idxB)
+	scratch := acquireBFSScratch(len(retainedGraph.nodes))
+	defer releaseBFSScratch(scratch)
+	route, found := retainedGraph.detectCycle(opts, idxA, scratch, idxB)
 	want := []routeStep{{value: "./c", line: 3}}
 	if !found || !reflect.DeepEqual(route, want) {
 		t.Fatalf("detectCycle after GC = (%+v, %v), want (%+v, true)", route, found, want)
@@ -842,11 +862,209 @@ func TestModuleGraphConcurrentPrefetchAndExploreRaceFree(t *testing.T) {
 			if target < 0 {
 				continue
 			}
-			wantRoute, wantFound := monoGraph.detectCycle(opts, i, make(map[int32]bool), target)
-			gotRoute, gotFound := streamGraph.detectCycle(opts, i, make(map[int32]bool), target)
+			wantScratch := acquireBFSScratch(len(monoGraph.nodes))
+			wantRoute, wantFound := monoGraph.detectCycle(opts, i, wantScratch, target)
+			releaseBFSScratch(wantScratch)
+
+			gotScratch := acquireBFSScratch(len(streamGraph.nodes))
+			gotRoute, gotFound := streamGraph.detectCycle(opts, i, gotScratch, target)
+			releaseBFSScratch(gotScratch)
 			if gotFound != wantFound || !reflect.DeepEqual(gotRoute, wantRoute) {
 				t.Fatalf("detectCycle(%d -> %d) mismatch: got=(%+v, %v) want=(%+v, %v)", i, target, gotRoute, gotFound, wantRoute, wantFound)
 			}
 		}
+	}
+}
+
+func TestSingletonSCCFastRejectMarker(t *testing.T) {
+	t.Parallel()
+
+	// 0 -> 1 (acyclic singleton), 1 -> 2 (acyclic singleton),
+	// 2 -> 3 & 3 -> 2 (2-node cycle), 4 -> 4 (self-loop singleton),
+	// 5 -> 4 (acyclic singleton pointing to self-loop).
+	adjacency := [][]int32{
+		{1},
+		{2},
+		{3},
+		{2},
+		{4},
+		{4},
+	}
+	graph := graphFor(adjacency)
+	for i := range graph.nodes {
+		graph.nodes[i].edges = make([]program.ModuleEdge, len(graph.nodes[i].edge))
+		graph.nodes[i].expand = graph.nodes[i].edge
+	}
+	computeGroups(graph)
+
+	// Acyclic singletons receive unique negative IDs and reject in O(1).
+	for _, node := range []int32{0, 1, 5} {
+		if graph.group[node] >= 0 {
+			t.Fatalf("acyclic singleton %d got group %d, want < 0", node, graph.group[node])
+		}
+		if graph.hasCyclicCandidate(ruleOptions{}, node) {
+			t.Fatalf("acyclic singleton %d unexpectedly reported hasCyclicCandidate=true", node)
+		}
+		if graph.isReportCandidate(ruleOptions{}, node, 0) {
+			t.Fatalf("acyclic singleton %d unexpectedly reported isReportCandidate=true", node)
+		}
+	}
+	if graph.group[0] == graph.group[1] || graph.group[1] == graph.group[5] || graph.group[0] == graph.group[5] {
+		t.Fatalf("acyclic singletons must retain distinct group IDs: %v", []int32{graph.group[0], graph.group[1], graph.group[5]})
+	}
+
+	// Self-loop singleton keeps a positive ID, but self-imports are still not
+	// reportable by import/no-cycle.
+	if graph.group[4] <= 0 {
+		t.Fatalf("self-loop singleton 4 got group %d, want > 0", graph.group[4])
+	}
+	if graph.hasCyclicCandidate(ruleOptions{}, 4) || graph.isReportCandidate(ruleOptions{}, 4, 0) {
+		t.Fatal("self-loop singleton must not be a cycle report candidate")
+	}
+
+	// Multi-node SCC keeps a shared positive ID and reports candidates.
+	if graph.group[2] <= 0 || graph.group[2] != graph.group[3] {
+		t.Fatalf("2-node cycle got groups (%d, %d), want matching > 0", graph.group[2], graph.group[3])
+	}
+	if !graph.hasCyclicCandidate(ruleOptions{}, 2) || !graph.isReportCandidate(ruleOptions{}, 2, 0) {
+		t.Fatal("2-node cycle member 2 must be a report candidate")
+	}
+}
+
+func TestBFSScratchPoolingCapAndSparseCycle(t *testing.T) {
+	t.Parallel()
+
+	// Oversized queue slices are dropped on resetForPool so giant graphs never
+	// pin memory in bfsScratchPool, while normal-sized slices keep their backing
+	// capacity for reuse. Test directly on a test-owned scratch so no field is
+	// read after returning the buffer to sync.Pool.
+	var s bfsScratch
+	s.visited.Reset(16)
+	s.queue = make([]queuedModule, 3, 16)
+	s.resetForPool()
+	if len(s.queue) != 0 || cap(s.queue) != 16 {
+		t.Fatalf("bounded BFS queue after resetForPool: len=%d cap=%d, want len=0 cap=16", len(s.queue), cap(s.queue))
+	}
+	s.queue = make([]queuedModule, 0, maxPooledBFSQueue+1)
+	s.resetForPool()
+	if s.queue != nil {
+		t.Fatalf("oversized BFS queue was not dropped by resetForPool (cap=%d)", cap(s.queue))
+	}
+
+	// Sparse-mode cycle detection (> DefaultDenseThreshold nodes) reuses
+	// EpochVisited in sparse mode and finds exact routes.
+	const totalNodes = graph_utils.DefaultDenseThreshold + 10
+	a := int32(graph_utils.DefaultDenseThreshold + 2)
+	b := int32(graph_utils.DefaultDenseThreshold + 5)
+	c := int32(graph_utils.DefaultDenseThreshold + 8)
+	adjacency := make([][]int32, totalNodes)
+	adjacency[a] = []int32{b, b}
+	adjacency[b] = []int32{c}
+	adjacency[c] = []int32{a}
+
+	graph := graphFor(adjacency)
+	graph.nodes[a].edges = []program.ModuleEdge{
+		{SpecifierText: "./b", Line: 1},
+		{SpecifierText: "./b", Line: 2},
+	}
+	graph.nodes[a].expand = graph.nodes[a].edge
+	graph.nodes[b].edges = []program.ModuleEdge{{SpecifierText: "./c", Line: 7}}
+	graph.nodes[b].expand = graph.nodes[b].edge
+	graph.nodes[c].edges = []program.ModuleEdge{{SpecifierText: "./a", Line: 11}}
+	graph.nodes[c].expand = graph.nodes[c].edge
+	graph.tarjanVisit(a, nil)
+
+	opts := ruleOptions{maxDepth: unlimitedDepth}
+	scratch := acquireBFSScratch(len(graph.nodes))
+	defer releaseBFSScratch(scratch)
+
+	route, found := graph.detectCycle(opts, a, scratch, b)
+	want := []routeStep{{value: "./c", line: 7}}
+	if !found || !reflect.DeepEqual(route, want) {
+		t.Fatalf("first sparse detectCycle = (%+v, %v), want (%+v, true)", route, found, want)
+	}
+	// Shared scratch.visited suppresses duplicate references to the same target.
+	if route2, found2 := graph.detectCycle(opts, a, scratch, b); found2 || route2 != nil {
+		t.Fatalf("duplicate target detectCycle = (%+v, %v), want (nil, false)", route2, found2)
+	}
+}
+
+func TestLazyExclusionSkipsExcludedTargetCollectionAndIsRaceFree(t *testing.T) {
+	t.Parallel()
+
+	const root = "/no-cycle-lazy-exclusion"
+	fileA := tspath.ResolvePath(root, "a.ts")
+	fileB := tspath.ResolvePath(root, "b.ts")
+	fileIgnored := tspath.ResolvePath(root, "ignored.ts")
+	fileExternal := tspath.ResolvePath(root, "vendor/ext.ts")
+	fileUnvisited := tspath.ResolvePath(root, "unvisited.ts")
+
+	fs := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fileA:         `import "./ignored"; import "./vendor/ext"; import "./b"; export const a = 1;`,
+		fileB:         `import "./ignored"; import "./vendor/ext"; import "./a"; export const b = 1;`,
+		fileIgnored:   `import "./a"; export const ig = 1;`,
+		fileExternal:  `import "../a"; export const ext = 1;`,
+		fileUnvisited: `export const u = 1;`,
+	})
+	p, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames: []string{fileA, fileB, fileIgnored, fileExternal, fileUnvisited},
+		Host:          hostfs.CreateCompilerHost(root, fs),
+		CompilerOptions: &core.CompilerOptions{
+			NoLib:            core.TSTrue,
+			Module:           core.ModuleKindESNext,
+			ModuleResolution: core.ModuleResolutionKindBundler,
+		},
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatalf("NewFromRoots: %v", err)
+	}
+
+	settings := import_utils.SettingsFor(program.BindContext(rule.RuleContext{
+		Settings: map[string]interface{}{
+			"import/ignore":                  []interface{}{`/ignored\.ts$`},
+			"import/external-module-folders": []interface{}{"vendor"},
+		},
+	}, p))
+	opts := ruleOptions{
+		maxDepth:       unlimitedDepth,
+		ignoreExternal: true,
+		referenceKinds: program.ESModuleReferences,
+	}
+	sourceGraph := p.ModuleGraph()
+	graph := newModuleGraph(sourceGraph, settings, opts)
+
+	idxA := graph.index[p.GetSourceFile(fileA).PathKey()]
+	idxB := graph.index[p.GetSourceFile(fileB).PathKey()]
+	idxIgnored := graph.index[p.GetSourceFile(fileIgnored).PathKey()]
+	idxExternal := graph.index[p.GetSourceFile(fileExternal).PathKey()]
+	idxUnvisited := graph.index[p.GetSourceFile(fileUnvisited).PathKey()]
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			graph.ensureExplored(sourceGraph, idxA)
+			graph.ensureExplored(sourceGraph, idxB)
+		}()
+	}
+	wg.Wait()
+
+	if graph.group[idxA] <= 0 || graph.group[idxA] != graph.group[idxB] {
+		t.Fatalf("expected {a, b} cycle, got groups a=%d b=%d", graph.group[idxA], graph.group[idxB])
+	}
+	// Excluded targets must never be populated or explored.
+	for _, idx := range []int32{idxIgnored, idxExternal} {
+		if graph.excluded[idx].Load() != nodeExcluded {
+			t.Fatalf("node %d exclusion state = %d, want nodeExcluded", idx, graph.excluded[idx].Load())
+		}
+		if graph.nodeState[idx].Load() != nodeUnclaimed || graph.explored[idx].Load() {
+			t.Fatalf("excluded node %d was unexpectedly populated/explored", idx)
+		}
+	}
+	// Unvisited file must never have its exclusion predicate evaluated.
+	if got := graph.excluded[idxUnvisited].Load(); got != nodeExclusionUnknown {
+		t.Fatalf("unvisited node exclusion state = %d, want nodeExclusionUnknown", got)
 	}
 }
