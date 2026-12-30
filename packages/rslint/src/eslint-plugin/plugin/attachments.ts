@@ -1,6 +1,11 @@
 /* rslint-disable @typescript-eslint/no-unsafe-type-assertion */
 /** Resolve the matching Go producer's frame attachments, inline bytes, and batch option tables. */
 import type { ByteInput, SharedBytes } from '../../native/types.js';
+import {
+  consumeOwnedIpcAttachmentBuffer,
+  hasOwnedIpcAttachmentBuffers,
+  isTransferableStandaloneBuffer,
+} from '../../native/owned-buffers.js';
 import type {
   EslintPluginLintRequest,
   NativeEslintPluginLintRequest,
@@ -12,10 +17,6 @@ const ownedFrameBuffers = new WeakSet<Uint8Array>();
 let hasMarkedOwnedFrames = false;
 let nextLocalEnvKey = 0;
 
-function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
-  return 'resizable' in buffer && buffer.resizable === true;
-}
-
 /**
  * Mark a host-allocated, single-consumer frame view as eligible for zero-copy
  * `ArrayBuffer` transfer across `Worker.postMessage`.
@@ -24,13 +25,7 @@ function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
  * (never caller-supplied, shared, cached, pooled, or reused buffers).
  */
 export function markOwnedFrameBuffer(buf: Uint8Array): void {
-  if (
-    buf.byteOffset === 0 &&
-    buf.byteLength > 0 &&
-    buf.buffer instanceof ArrayBuffer &&
-    !isResizableArrayBuffer(buf.buffer) &&
-    buf.byteLength === buf.buffer.byteLength
-  ) {
+  if (isTransferableStandaloneBuffer(buf)) {
     ownedFrameBuffers.add(buf);
     hasMarkedOwnedFrames = true;
   }
@@ -51,16 +46,10 @@ export function takeTransferableFrameBuffer(
 ): ArrayBuffer | undefined {
   if (!hasMarkedOwnedFrames || !(frame instanceof Uint8Array)) return undefined;
   if (!ownedFrameBuffers.delete(frame)) return undefined;
-  if (
-    frame.byteOffset !== 0 ||
-    frame.byteLength === 0 ||
-    !(frame.buffer instanceof ArrayBuffer) ||
-    isResizableArrayBuffer(frame.buffer) ||
-    frame.byteLength !== frame.buffer.byteLength
-  ) {
+  if (!isTransferableStandaloneBuffer(frame)) {
     return undefined;
   }
-  return frame.buffer;
+  return frame.buffer as ArrayBuffer;
 }
 
 /**
@@ -128,6 +117,35 @@ export function resolvePluginAttachments(
   registerTableKeys(languageOptionsTable, languageOptionsIds, 'l');
   registerTableKeys(settingsTable, settingsIds, 's');
 
+  // When non-SHM IPC `{ bytes }` fallback buffers are active, count both index
+  // references and backing ArrayBuffer references across this request so only
+  // uniquely referenced transport-owned Buffers are promoted to zero-copy
+  // Worker.postMessage transfer.
+  let attachmentIndexCounts: Uint32Array | undefined;
+  let attachmentBufferCounts: Map<ArrayBufferLike, number> | undefined;
+  if (attachments.length > 0 && hasOwnedIpcAttachmentBuffers()) {
+    for (let i = 0; i < native.files.length; i++) {
+      const idx = native.files[i].frameAttachment;
+      if (
+        typeof idx === 'number' &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < attachments.length
+      ) {
+        attachmentIndexCounts ??= new Uint32Array(attachments.length);
+        attachmentIndexCounts[idx]++;
+        const candidate = attachments[idx];
+        if (candidate instanceof Uint8Array) {
+          attachmentBufferCounts ??= new Map();
+          attachmentBufferCounts.set(
+            candidate.buffer,
+            (attachmentBufferCounts.get(candidate.buffer) ?? 0) + 1,
+          );
+        }
+      }
+    }
+  }
+
   return {
     ...restReq,
     files: native.files.map(
@@ -158,6 +176,15 @@ export function resolvePluginAttachments(
         } else {
           resolvedFrame = attachments[frameAttachment] as
             Uint8Array | SharedBytes;
+          if (
+            resolvedFrame instanceof Uint8Array &&
+            consumeOwnedIpcAttachmentBuffer(resolvedFrame) &&
+            attachmentIndexCounts !== undefined &&
+            attachmentIndexCounts[frameAttachment] === 1 &&
+            attachmentBufferCounts?.get(resolvedFrame.buffer) === 1
+          ) {
+            markOwnedFrameBuffer(resolvedFrame);
+          }
         }
         return {
           ...rest,

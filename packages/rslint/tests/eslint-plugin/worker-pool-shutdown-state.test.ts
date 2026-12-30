@@ -15,6 +15,7 @@ import {
   markOwnedFrameBuffer,
   resolvePluginAttachments,
 } from '../../src/eslint-plugin/plugin/attachments.js';
+import { receiveAttachments } from '../../src/ipc/memory-transport.js';
 import {
   WorkerPool,
   enqueueLintBatch,
@@ -1449,6 +1450,103 @@ describe('Worker rule contexts', () => {
       expect(Array.isArray(transferList)).toBe(true);
       expect(transferList).toHaveLength(1);
       expect(transferList?.[0]).toBeInstanceOf(ArrayBuffer);
+    } finally {
+      sent.mockRestore();
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
+
+  test('createPluginLintHostWithRpc transfers unique non-SHM IPC { bytes } attachments zero-copy and skips multi-referenced ones', async () => {
+    const { dir, config } = probeProject();
+    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const sent = rs.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const standaloneSrc = ' '.repeat(Buffer.poolSize);
+      const standaloneFrame = makeMinimalProgramFrame(
+        Buffer.from(standaloneSrc, 'utf8'),
+        standaloneSrc.length,
+      );
+      const b64 = Buffer.from(standaloneFrame).toString('base64');
+
+      // 1. Single unique IPC `{ bytes }` attachment -> transferred zero-copy.
+      const receivedUnique = receiveAttachments([{ bytes: b64 }], undefined);
+      const outUnique = await host.lint(
+        {
+          ruleContextId: 'ipc-bytes-unique',
+          cwd: dir,
+          collectFixes: false,
+          rules: { 'plug/probe': { options: [{ items: ['ipc', 'ok'] }] } },
+          files: [
+            {
+              path: path.join(dir, 'u0.js'),
+              frameAttachment: 0,
+              configKey: dir,
+              settings: { label: 'u0' },
+              languageOptions: {
+                sourceType: 'script',
+                globals: { One: 'readonly' },
+              },
+            },
+          ],
+        },
+        undefined,
+        receivedUnique.values,
+      );
+      expect(outUnique.results[0].parseError).toBeUndefined();
+      expect(outUnique.results[0].diagnostics[0]).toMatchObject({
+        message: 'ipc,ok|u0|true',
+      });
+      const uniqueCall = sent.mock.calls.find(
+        ([m]) => (m as { kind?: string })?.kind === 'task',
+      );
+      const uniqueTransfer = uniqueCall?.[1] as unknown[] | undefined;
+      expect(Array.isArray(uniqueTransfer)).toBe(true);
+      expect(uniqueTransfer).toHaveLength(1);
+      expect(uniqueTransfer?.[0]).toBeInstanceOf(ArrayBuffer);
+
+      // 2. Multi-referenced IPC `{ bytes }` attachment -> NOT transferred; both files succeed.
+      sent.mockClear();
+      const receivedShared = receiveAttachments([{ bytes: b64 }], undefined);
+      const outShared = await host.lint(
+        {
+          ruleContextId: 'ipc-bytes-shared',
+          cwd: dir,
+          collectFixes: false,
+          rules: { 'plug/probe': { options: [{ items: ['ipc', 'ok'] }] } },
+          files: [
+            {
+              path: path.join(dir, 's0.js'),
+              frameAttachment: 0,
+              configKey: dir,
+              settings: { label: 's0' },
+              languageOptions: {
+                sourceType: 'script',
+                globals: { One: 'readonly' },
+              },
+            },
+            {
+              path: path.join(dir, 's1.js'),
+              frameAttachment: 0,
+              configKey: dir,
+              settings: { label: 's1' },
+              languageOptions: {
+                sourceType: 'script',
+                globals: { One: 'readonly' },
+              },
+            },
+          ],
+        },
+        undefined,
+        receivedShared.values,
+      );
+      expect(outShared.results.map((r) => r.diagnostics[0]?.message)).toEqual([
+        'ipc,ok|s0|true',
+        'ipc,ok|s1|true',
+      ]);
+      for (const [, transferList] of sent.mock.calls) {
+        expect(transferList).toBeUndefined();
+      }
     } finally {
       sent.mockRestore();
       await host.shutdown();

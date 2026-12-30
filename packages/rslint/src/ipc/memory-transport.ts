@@ -3,6 +3,7 @@ import {
   getNativeBinding,
   type MemoryConfiguration,
 } from '../native/binding.js';
+import { markOwnedIpcAttachmentBuffer } from '../native/owned-buffers.js';
 import type {
   IpcAttachment,
   MemoryBatch,
@@ -186,8 +187,11 @@ export function receiveAttachments(
       ].filter((value) => value !== undefined).length;
       if (variants !== 1) throw new Error('invalid IPC attachment');
       if (typeof attachment.text === 'string') return attachment.text;
-      if (typeof attachment.bytes === 'string')
-        return Buffer.from(attachment.bytes, 'base64');
+      if (typeof attachment.bytes === 'string') {
+        const decoded = Buffer.from(attachment.bytes, 'base64');
+        markOwnedIpcAttachmentBuffer(decoded);
+        return decoded;
+      }
       const range = attachment.range;
       if (
         !batches ||
