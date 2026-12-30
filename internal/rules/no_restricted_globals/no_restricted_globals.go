@@ -8,6 +8,7 @@ import (
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/scope"
+	"github.com/web-infra-dev/rslint/internal/utils/scopeanalysis"
 )
 
 //go:embed no_restricted_globals.schema.json
@@ -265,10 +266,14 @@ func buildListeners(
 			shadowed := false
 			checkShadowed := func() bool {
 				if !shadowedChecked {
-					if shadowCache == nil {
-						shadowCache = utils.ShadowCacheFor(ctx)
+					if node.Parent != nil && node.Parent.Kind == ast.KindExportSpecifier {
+						shadowed = isExportSpecifierLocallyDeclared(ctx, node, name)
+					} else {
+						if shadowCache == nil {
+							shadowCache = utils.ShadowCacheFor(ctx)
+						}
+						shadowed = shadowCache.IsShadowed(node, name)
 					}
-					shadowed = shadowCache.IsShadowed(node, name)
 					shadowedChecked = true
 				}
 				return shadowed
@@ -400,6 +405,23 @@ func staticMemberProperty(node *ast.Node) (string, *ast.Node, bool) {
 		return val, arg, true
 	}
 	return "", nil, false
+}
+
+// isExportSpecifierLocallyDeclared reports whether a local export specifier
+// (`export { X }`, `export type { X }`, `export { type X }`) resolves to a
+// declaration in this file within the spaces permitted by that specifier.
+// Type-only export specifiers resolve in type/namespace space (so a local
+// `type`/`interface` satisfies them while a value-only `const` does not);
+// regular local export specifiers resolve in both value and type spaces.
+func isExportSpecifierLocallyDeclared(ctx rule.RuleContext, node *ast.Node, name string) bool {
+	if ctx.Refs != nil && ctx.SourceFile != nil && ctx.SourceFile.IsBound() && len(ctx.SourceFile.Diagnostics()) == 0 {
+		return ctx.Refs.ResolveInFile(node) != nil
+	}
+	mgr := scopeanalysis.Declarations(ctx)
+	if mgr == nil {
+		return false
+	}
+	return len(mgr.ResolveFromScope(mgr.EvaluationScope(node), node.Pos(), name, scope.ESLintReferenceSpace(node))) > 0
 }
 
 // isInTypeContext mirrors ESLint's TYPE_NODES check: a restricted-global

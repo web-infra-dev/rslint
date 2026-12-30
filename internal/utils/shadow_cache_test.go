@@ -48,8 +48,10 @@ function h() { Promise; { var Promise; } }`,
 	// scope created inside its decorators.
 	`const k = class Promise { m() { return Promise; } };`,
 	`class Promise { m(@dec(() => Promise) x: number) { } }`,
+	`class C { m(@dec(Promise) x = Promise, @dec(() => Promise) y = (() => Promise)(), Promise: any) {} }`,
 	`const k = (@dec(() => Promise) class Promise { m() { return Promise; } });`,
 	`const k = (@dec(() => (() => Promise)()) class Promise { m() { return Promise; } });`,
+	`const k = (@dec(foo(Promise, () => Promise)) class Promise { m() { return Promise; } });`,
 	`const f = () => { for (;;) function Promise() {} return Promise; };`,
 	`const f = function Promise() { return () => Promise; };`,
 
@@ -600,6 +602,111 @@ func TestShadowCachePathCompressionAndCallbackDelegation(t *testing.T) {
 		}
 		if !checked {
 			t.Fatal("missing window reference")
+		}
+	})
+
+	t.Run("nested blocks inside chained .then callbacks scale linearly without quadratic parent walks", func(t *testing.T) {
+		t.Parallel()
+
+		measure := func(n int) (anchorEntries, shadowedEntries int) {
+			var b strings.Builder
+			b.WriteString("function run(p: Promise<number | undefined>, enabled: boolean) {\n  return p")
+			for i := range n {
+				if i == n/2 {
+					b.WriteString("\n    .then(undefined => { if (enabled) { return undefined === undefined ? 0 : undefined; } return undefined; })")
+				} else {
+					b.WriteString("\n    .then(x => { if (enabled) { return x === undefined ? 0 : x; } return x; })")
+				}
+			}
+			b.WriteString(";\n}\n")
+			sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+				FileName: "/chained-nested-blocks.ts",
+				PathKey:  "/chained-nested-blocks.ts",
+			}, b.String(), core.ScriptKindTS)
+			binder.BindSourceFile(sf)
+
+			var refs []*ast.Node
+			var arrows []*ast.Node
+			for _, id := range collectIdentifierNodes(sf.AsNode()) {
+				if id.Text() == "undefined" && id.Parent != nil && id.Parent.Kind == ast.KindBinaryExpression &&
+					id.Parent.AsBinaryExpression().Right == id {
+					refs = append(refs, id)
+					for cur := id.Parent; cur != nil; cur = cur.Parent {
+						if cur.Kind == ast.KindArrowFunction {
+							arrows = append(arrows, cur)
+							break
+						}
+					}
+				}
+			}
+			if len(refs) != n || len(arrows) != n {
+				t.Fatalf("collected %d refs / %d arrows, want %d", len(refs), len(arrows), n)
+			}
+
+			// Exact parity with IsShadowed across both forward and reverse traversal orders.
+			cache := NewShadowCache(sf)
+			shadowedCount := 0
+			for i, ref := range refs {
+				got := cache.IsShadowed(ref, "undefined")
+				want := IsShadowed(ref, "undefined")
+				if got != want {
+					t.Fatalf("callback %d: cache.IsShadowed = %v, want %v", i, got, want)
+				}
+				if got {
+					shadowedCount++
+				}
+			}
+			if shadowedCount != 1 {
+				t.Fatalf("shadowed callbacks = %d, want 1", shadowedCount)
+			}
+
+			revCache := NewShadowCache(sf)
+			for i := len(refs) - 1; i >= 0; i-- {
+				if got, want := revCache.IsShadowed(refs[i], "undefined"), IsShadowed(refs[i], "undefined"); got != want {
+					t.Fatalf("reverse callback %d: cache.IsShadowed = %v, want %v", i, got, want)
+				}
+			}
+
+			// Deterministic O(1)-amortized proof: after querying only the first
+			// callback, every chained `.then(...)` CallExpression is already
+			// path-compressed to the enclosing run() body block, AND flipping
+			// the memoized outer block entry propagates to every remaining
+			// unshadowed callback (proving none re-walked outer scopes).
+			runBody := sf.Statements.Nodes[0].Body()
+			probeCache := NewShadowCache(sf)
+			if probeCache.IsShadowed(refs[0], "undefined") {
+				t.Fatal("first callback must not be shadowed")
+			}
+			for i, arrow := range arrows {
+				anchor, ok := probeCache.anchorByNode[arrow.Parent]
+				if !ok || anchor.Parent != runBody {
+					t.Fatalf("callback %d call expression not path-compressed to run() body after first query: ok=%v", i, ok)
+				}
+			}
+			outerKey := shadowCacheKey{scope: runBody, name: "undefined", crossedScope: true}
+			if got, ok := probeCache.shadowed[outerKey]; !ok || got {
+				t.Fatalf("expected negative memoized run() body entry, got (%v, %v)", got, ok)
+			}
+			probeCache.shadowed[outerKey] = true
+			for i := 1; i < len(refs); i++ {
+				if i == n/2 {
+					continue
+				}
+				if !probeCache.IsShadowed(refs[i], "undefined") {
+					t.Fatalf("callback %d did not reuse memoized run() body entry", i)
+				}
+			}
+
+			return len(cache.anchorByNode), len(cache.shadowed)
+		}
+
+		anchors128, shadowed128 := measure(128)
+		anchors256, shadowed256 := measure(256)
+		if anchors256 > anchors128*2+32 {
+			t.Fatalf("anchorByNode grew super-linearly: 128=%d 256=%d", anchors128, anchors256)
+		}
+		if shadowed256 > shadowed128*2+32 {
+			t.Fatalf("shadowed cache grew super-linearly: 128=%d 256=%d", shadowed128, shadowed256)
 		}
 	})
 }

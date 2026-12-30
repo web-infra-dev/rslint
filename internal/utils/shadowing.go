@@ -740,13 +740,6 @@ func getForLoopHoistedFuncs(sf *ast.SourceFile) forLoopHoistedFuncs {
 	return sf.GetOrComputeData(forLoopHoistedFuncsKey, computeForLoopHoistedFuncs)
 }
 
-// blockHasForLoopHoistedFunc reports whether block contains an unbraced
-// FunctionDeclaration named name inside a non-block-scoped for/for-in/for-of
-// loop, reusing the per-SourceFile cached index from IsShadowed.
-func blockHasForLoopHoistedFunc(sf *ast.SourceFile, block *ast.Node, name string) bool {
-	return getForLoopHoistedFuncs(sf).has(block, name)
-}
-
 func (idx forLoopHoistedFuncs) has(container *ast.Node, name string) bool {
 	if idx == nil {
 		return false
@@ -890,6 +883,220 @@ func isShadowed(node *ast.Node, name string, scans *shadowScanCache) bool {
 	return isShadowedInFile(ast.GetSourceFileOfNode(node), node, name, scans)
 }
 
+// shadowWalkState holds per-walk lookup state shared by isShadowedInFile and
+// ShadowCache's path-memoized bound walk so both paths execute the exact same
+// container shadowing rules.
+type shadowWalkState struct {
+	sf                  *ast.SourceFile
+	bound               bool
+	scans               *shadowScanCache
+	varContainer        *ast.Node
+	varContainerChecked bool
+	varContainerMayBind bool
+	forLoopFuncs        forLoopHoistedFuncs
+	forLoopFuncsLoaded  bool
+}
+
+// checkScope evaluates whether current shadows name when entered through
+// prevChild with the given parameter-decorator and scope-crossing state.
+// stop is true when the walk is decided (either shadowed or reached SourceFile).
+func (st *shadowWalkState) checkScope(
+	current *ast.Node,
+	prevChild *ast.Node,
+	name string,
+	inParameterDecorator bool,
+	crossedScope bool,
+) (shadowed bool, stop bool) {
+	switch current.Kind {
+	case ast.KindSourceFile:
+		if st.bound {
+			mayBind := st.varContainerMayBind
+			if !st.varContainerChecked || st.varContainer != current {
+				mayBind = BoundContainerMayHaveBinding(current, name)
+			}
+			if !mayBind {
+				if !st.forLoopFuncsLoaded {
+					st.forLoopFuncs = getForLoopHoistedFuncs(st.sf)
+				}
+				return st.forLoopFuncs.has(current, name), true
+			}
+		}
+		return st.scans.check(current, name, shadowScanFile), true
+
+	case ast.KindBlock:
+		if st.bound && current.Locals().Get(name) == nil {
+			if !st.varContainerChecked {
+				st.varContainer = enclosingVarContainer(current)
+				st.varContainerMayBind = BoundContainerMayHaveBinding(st.varContainer, name)
+				st.varContainerChecked = true
+			}
+			if !st.varContainerMayBind {
+				if !st.forLoopFuncsLoaded {
+					st.forLoopFuncs = getForLoopHoistedFuncs(st.sf)
+					st.forLoopFuncsLoaded = true
+				}
+				if st.forLoopFuncs.has(current, name) {
+					return true, true
+				}
+				break
+			}
+		}
+		if st.scans.check(current, name, shadowScanBlock) {
+			return true, true
+		}
+
+	// A `namespace X {}` / `module X {}` body is a scope of its own: its
+	// declarations — including `import X = ...` and `var`, which hoist to
+	// the module block rather than out of it — shadow the outer binding
+	// for the whole block, while the block itself still nests lexically
+	// inside its parent scope.
+	case ast.KindModuleBlock:
+		if st.bound && current.Parent != nil && current.Parent.Kind == ast.KindModuleDeclaration {
+			mayBind := st.varContainerMayBind
+			if !st.varContainerChecked || st.varContainer != current.Parent {
+				mayBind = BoundContainerMayHaveBinding(current.Parent, name)
+			}
+			if !mayBind {
+				if !st.forLoopFuncsLoaded {
+					st.forLoopFuncs = getForLoopHoistedFuncs(st.sf)
+					st.forLoopFuncsLoaded = true
+				}
+				if st.forLoopFuncs.has(current, name) {
+					return true, true
+				}
+				break
+			}
+		}
+		if st.scans.check(current, name, shadowScanModuleBlock) {
+			return true, true
+		}
+
+	// A class static block is a variable environment of its own: a `var`
+	// inside it hoists to the block rather than out of it, so it shadows
+	// the outer binding for the whole block. The static block is not a
+	// function-like declaration, so the arm below never reaches its body.
+	case ast.KindClassStaticBlockDeclaration:
+		if st.bound {
+			mayBind := st.varContainerMayBind
+			if !st.varContainerChecked || st.varContainer != current {
+				mayBind = BoundContainerMayHaveBinding(current, name)
+			}
+			if !mayBind {
+				break
+			}
+		}
+		if body := current.AsClassStaticBlockDeclaration().Body; body != nil &&
+			st.scans.check(body, name, shadowScanHoistedVar) {
+			return true, true
+		}
+
+	case ast.KindCaseBlock:
+		if st.bound && current.Locals().Get(name) == nil {
+			if !st.varContainerChecked {
+				st.varContainer = enclosingVarContainer(current)
+				st.varContainerMayBind = BoundContainerMayHaveBinding(st.varContainer, name)
+				st.varContainerChecked = true
+			}
+			if !st.varContainerMayBind {
+				if !st.forLoopFuncsLoaded {
+					st.forLoopFuncs = getForLoopHoistedFuncs(st.sf)
+					st.forLoopFuncsLoaded = true
+				}
+				if st.forLoopFuncs.has(current, name) {
+					return true, true
+				}
+				break
+			}
+		}
+		if st.scans.check(current, name, shadowScanCaseBlock) {
+			return true, true
+		}
+
+	case ast.KindCatchClause:
+		catchClause := current.AsCatchClause()
+		if catchClause != nil && catchClause.VariableDeclaration != nil {
+			varDecl := catchClause.VariableDeclaration.AsVariableDeclaration()
+			if varDecl != nil && varDecl.Name() != nil {
+				if HasNameInBindingPattern(varDecl.Name(), name) {
+					return true, true
+				}
+			}
+		}
+
+	// A class declaration's name is declared in the scope holding the
+	// class, so it shadows the call from anywhere the class does; a class
+	// expression's name is declared in the class scope alone, which a
+	// scope created inside the class's own decorator sits outside of.
+	case ast.KindClassDeclaration, ast.KindClassExpression:
+		if current.Kind == ast.KindClassExpression && escapesClassScope(prevChild, crossedScope) {
+			break
+		}
+		if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
+			return true, true
+		}
+
+	case ast.KindEnumDeclaration:
+		if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
+			return true, true
+		}
+
+	case ast.KindForStatement:
+		forStmt := current.AsForStatement()
+		if forStmt != nil && forStmt.Initializer != nil &&
+			forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			HasVarDeclListWithName(forStmt.Initializer, name) {
+			return true, true
+		}
+
+	case ast.KindForInStatement, ast.KindForOfStatement:
+		stmt := current.AsForInOrOfStatement()
+		if stmt != nil && stmt.Initializer != nil &&
+			stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
+			HasVarDeclListWithName(stmt.Initializer, name) {
+			return true, true
+		}
+
+	default:
+		if ast.IsFunctionLikeDeclaration(current) {
+			if escapesFunctionScope(current, prevChild, inParameterDecorator, crossedScope) {
+				break
+			}
+			hasLocal := !st.bound
+			if st.bound {
+				if st.varContainerChecked && st.varContainer == current {
+					hasLocal = st.varContainerMayBind
+				} else {
+					hasLocal = BoundContainerMayHaveBinding(current, name)
+				}
+			}
+			if hasLocal && !isDirectTypeParameterOf(current, prevChild) &&
+				st.scans.check(current, name, shadowScanParameters) {
+				return true, true
+			}
+			// Function declarations and expressions can shadow via their own name.
+			if current.Kind == ast.KindFunctionDeclaration || current.Kind == ast.KindFunctionExpression {
+				if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
+					return true, true
+				}
+			}
+			// Body-level `var` declarations are scoped to the function body
+			// alone — not to parameters, return type annotations, or type
+			// parameter constraints/defaults.
+			if hasLocal {
+				if body := current.Body(); body != nil && prevChild == body &&
+					st.scans.check(body, name, shadowScanHoistedVar) {
+					return true, true
+				}
+			}
+		}
+	}
+	if st.varContainerChecked && current == st.varContainer {
+		st.varContainer = nil
+		st.varContainerChecked = false
+	}
+	return false, false
+}
+
 func isShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string, scans *shadowScanCache) bool {
 	if node == nil {
 		return false
@@ -897,213 +1104,29 @@ func isShadowedInFile(sf *ast.SourceFile, node *ast.Node, name string, scans *sh
 	if sf == nil {
 		sf = ast.GetSourceFileOfNode(node)
 	}
-	bound := sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0
-	var varContainer *ast.Node
-	var varContainerChecked bool
-	var varContainerMayBind bool
-	var forLoopFuncs forLoopHoistedFuncs
-	var forLoopFuncsLoaded bool
+	st := shadowWalkState{
+		sf:    sf,
+		bound: sf != nil && sf.IsBound() && len(sf.Diagnostics()) == 0,
+		scans: scans,
+	}
 
 	prevChild := node
 	inParameterDecorator := false
 	crossedScope := false
-	current := node.Parent
-	for current != nil {
+	for current := node.Parent; current != nil; current = current.Parent {
 		if current.Kind == ast.KindParameter {
 			inParameterDecorator = prevChild.Kind == ast.KindDecorator
 		}
-		switch current.Kind {
-		case ast.KindSourceFile:
-			if bound {
-				mayBind := varContainerMayBind
-				if !varContainerChecked || varContainer != current {
-					mayBind = BoundContainerMayHaveBinding(current, name)
-				}
-				if !mayBind {
-					if !forLoopFuncsLoaded {
-						forLoopFuncs = getForLoopHoistedFuncs(sf)
-					}
-					return forLoopFuncs.has(current, name)
-				}
-			}
-			return scans.check(current, name, shadowScanFile)
-
-		case ast.KindBlock:
-			if bound && current.Locals().Get(name) == nil {
-				if !varContainerChecked {
-					varContainer = enclosingVarContainer(current)
-					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
-					varContainerChecked = true
-				}
-				if !varContainerMayBind {
-					if !forLoopFuncsLoaded {
-						forLoopFuncs = getForLoopHoistedFuncs(sf)
-						forLoopFuncsLoaded = true
-					}
-					if forLoopFuncs.has(current, name) {
-						return true
-					}
-					break
-				}
-			}
-			if scans.check(current, name, shadowScanBlock) {
-				return true
-			}
-
-		// A `namespace X {}` / `module X {}` body is a scope of its own: its
-		// declarations — including `import X = ...` and `var`, which hoist to
-		// the module block rather than out of it — shadow the outer binding
-		// for the whole block, while the block itself still nests lexically
-		// inside its parent scope.
-		case ast.KindModuleBlock:
-			if bound && current.Parent != nil && current.Parent.Kind == ast.KindModuleDeclaration {
-				mayBind := varContainerMayBind
-				if !varContainerChecked || varContainer != current.Parent {
-					mayBind = BoundContainerMayHaveBinding(current.Parent, name)
-				}
-				if !mayBind {
-					if !forLoopFuncsLoaded {
-						forLoopFuncs = getForLoopHoistedFuncs(sf)
-						forLoopFuncsLoaded = true
-					}
-					if forLoopFuncs.has(current, name) {
-						return true
-					}
-					break
-				}
-			}
-			if scans.check(current, name, shadowScanModuleBlock) {
-				return true
-			}
-
-		// A class static block is a variable environment of its own: a `var`
-		// inside it hoists to the block rather than out of it, so it shadows
-		// the outer binding for the whole block. The static block is not a
-		// function-like declaration, so the arm below never reaches its body.
-		case ast.KindClassStaticBlockDeclaration:
-			if bound {
-				mayBind := varContainerMayBind
-				if !varContainerChecked || varContainer != current {
-					mayBind = BoundContainerMayHaveBinding(current, name)
-				}
-				if !mayBind {
-					break
-				}
-			}
-			if body := current.AsClassStaticBlockDeclaration().Body; body != nil &&
-				scans.check(body, name, shadowScanHoistedVar) {
-				return true
-			}
-
-		case ast.KindCaseBlock:
-			if bound && current.Locals().Get(name) == nil {
-				if !varContainerChecked {
-					varContainer = enclosingVarContainer(current)
-					varContainerMayBind = BoundContainerMayHaveBinding(varContainer, name)
-					varContainerChecked = true
-				}
-				if !varContainerMayBind {
-					if !forLoopFuncsLoaded {
-						forLoopFuncs = getForLoopHoistedFuncs(sf)
-						forLoopFuncsLoaded = true
-					}
-					if forLoopFuncs.has(current, name) {
-						return true
-					}
-					break
-				}
-			}
-			if scans.check(current, name, shadowScanCaseBlock) {
-				return true
-			}
-
-		case ast.KindCatchClause:
-			catchClause := current.AsCatchClause()
-			if catchClause != nil && catchClause.VariableDeclaration != nil {
-				varDecl := catchClause.VariableDeclaration.AsVariableDeclaration()
-				if varDecl != nil && varDecl.Name() != nil {
-					if HasNameInBindingPattern(varDecl.Name(), name) {
-						return true
-					}
-				}
-			}
-
-		// A class declaration's name is declared in the scope holding the
-		// class, so it shadows the call from anywhere the class does; a class
-		// expression's name is declared in the class scope alone, which a
-		// scope created inside the class's own decorator sits outside of.
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			if current.Kind == ast.KindClassExpression && escapesClassScope(prevChild, crossedScope) {
-				break
-			}
-			if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-
-		case ast.KindEnumDeclaration:
-			if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-				return true
-			}
-
-		case ast.KindForStatement:
-			forStmt := current.AsForStatement()
-			if forStmt != nil && forStmt.Initializer != nil &&
-				forStmt.Initializer.Kind == ast.KindVariableDeclarationList &&
-				HasVarDeclListWithName(forStmt.Initializer, name) {
-				return true
-			}
-
-		case ast.KindForInStatement, ast.KindForOfStatement:
-			stmt := current.AsForInOrOfStatement()
-			if stmt != nil && stmt.Initializer != nil &&
-				stmt.Initializer.Kind == ast.KindVariableDeclarationList &&
-				HasVarDeclListWithName(stmt.Initializer, name) {
-				return true
-			}
-
-		default:
-			if ast.IsFunctionLikeDeclaration(current) {
-				if escapesFunctionScope(current, prevChild, inParameterDecorator, crossedScope) {
-					break
-				}
-				hasLocal := !bound
-				if bound {
-					if varContainerChecked && varContainer == current {
-						hasLocal = varContainerMayBind
-					} else {
-						hasLocal = BoundContainerMayHaveBinding(current, name)
-					}
-				}
-				if hasLocal && !isDirectTypeParameterOf(current, prevChild) &&
-					scans.check(current, name, shadowScanParameters) {
-					return true
-				}
-				// Function declarations and expressions can shadow via their own name.
-				if current.Kind == ast.KindFunctionDeclaration || current.Kind == ast.KindFunctionExpression {
-					if n := current.Name(); n != nil && n.Kind == ast.KindIdentifier && n.Text() == name {
-						return true
-					}
-				}
-				// Body-level `var` declarations are scoped to the function body
-				// alone — not to parameters, return type annotations, or type
-				// parameter constraints/defaults.
-				if hasLocal {
-					if body := current.Body(); body != nil && prevChild == body &&
-						scans.check(body, name, shadowScanHoistedVar) {
-						return true
-					}
-				}
-			}
+		if shadowed, stop := st.checkScope(current, prevChild, name, inParameterDecorator, crossedScope); stop {
+			return shadowed
 		}
-		if varContainerChecked && current == varContainer {
-			varContainer = nil
-			varContainerChecked = false
+		if current.Kind != ast.KindParameter {
+			inParameterDecorator = false
 		}
 		if ast.IsFunctionLikeDeclaration(current) || ast.IsClassLike(current) {
 			crossedScope = true
 		}
 		prevChild = current
-		current = current.Parent
 	}
 	return false
 }

@@ -150,6 +150,28 @@ func TestNoRestrictedGlobalsExtras(t *testing.T) {
 				Options: []interface{}{"foo"},
 			},
 
+			// ---- Branch lock-in: local export specifiers resolve in type/dual spaces ----
+			{
+				Code:    `type Event = { code: string }; export type { Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `interface Event { code: string } export { type Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `type Event = { code: string }; export { Event };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `interface Event { code: string } export { Event as MyEvent };`,
+				Options: []interface{}{"Event"},
+			},
+			{
+				Code:    `const Event = 1; export { Event };`,
+				Options: []interface{}{"Event"},
+			},
+
 			// ---- Options coverage: bare (unwrapped) string, matching the CLI single-option shape ----
 			{Code: `bar`, Options: "foo"},
 			// ---- Options coverage: bare (unwrapped) object, matching the CLI single-option shape ----
@@ -404,6 +426,37 @@ window.foo();`,
 				Globals: map[string]any{"window": "readonly"},
 				Errors: []rule_tester.InvalidTestCaseError{
 					{MessageId: "defaultMessage", Line: 1, Column: 30, EndLine: 1, EndColumn: 33},
+				},
+			},
+
+			// ---- Local export specifiers without a matching local declaration
+			// still report restricted globals (matching ESLint + ts-eslint) ----
+			{
+				Code:    `export type { Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 15, EndLine: 1, EndColumn: 20},
+				},
+			},
+			{
+				Code:    `export { type Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 15, EndLine: 1, EndColumn: 20},
+				},
+			},
+			{
+				Code:    `const Event = 1; export type { Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 32, EndLine: 1, EndColumn: 37},
+				},
+			},
+			{
+				Code:    `const Event = 1; export { type Event };`,
+				Options: []interface{}{"Event"},
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "defaultMessage", Message: "Unexpected use of 'Event'.", Line: 1, Column: 32, EndLine: 1, EndColumn: 37},
 				},
 			},
 		},
@@ -788,5 +841,20 @@ func TestNoRestrictedGlobalsLinearShadowCache(t *testing.T) {
 	blockBuilder.WriteString(";\n")
 	if got := runRule("/block-callbacks.ts", blockBuilder.String(), windowOpts, windowGlobals); got != chainLen {
 		t.Fatalf("block callbacks diagnostics = %d, want %d", got, chainLen)
+	}
+
+	// 5. Local export specifiers without ctx.Refs (and on parse-error files)
+	// still respect local type/interface declarations via scopeanalysis fallback.
+	if got := runRule("/export-type-valid.ts", `type Event = { code: string }; export type { Event };`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export type valid without RefStore: got %d diagnostics, want 0", got)
+	}
+	if got := runRule("/export-type-iface.ts", `interface Event { code: string } export { type Event };`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export { type Event } without RefStore: got %d diagnostics, want 0", got)
+	}
+	if got := runRule("/export-type-parse-err.ts", `type Event = { code: string }; export type { Event }; if (`, []any{"Event"}, nil); got != 0 {
+		t.Fatalf("export type parse-error file: got %d diagnostics, want 0", got)
+	}
+	if got := runRule("/export-type-undeclared.ts", `export type { Event };`, []any{"Event"}, nil); got != 1 {
+		t.Fatalf("undeclared export type without RefStore: got %d diagnostics, want 1", got)
 	}
 }
