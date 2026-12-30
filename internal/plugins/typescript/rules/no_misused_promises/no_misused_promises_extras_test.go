@@ -1896,6 +1896,64 @@ run(async () => {});
 					{MessageId: "voidReturnArgument", Line: 10},
 				},
 			},
+			// Prior outside call with omitted optional arg must not cause sigAllNonFn to
+			// bypass control-flow narrowing of signature's own parameter inside its body.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+run(input);
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 7},
+				},
+			},
+			// Prior outside call with literal arg must not cause sigAllNonFn to bypass
+			// control-flow narrowing of signature's own parameter inside its body.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+run(input, false);
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 7},
+				},
+			},
+			// Reverse order: inside call before outside call must neither miss the
+			// narrowed call nor poison sigAllNonFn for later outside calls.
+			{
+				Code: `
+declare const input: string;
+declare function isHandler(fn: unknown): fn is typeof run;
+function run(value: string, cb?: unknown): void {
+  if (isHandler(cb)) {
+    cb(value, async () => {});
+  }
+}
+run(input);
+function runVoid(value: string, cb?: (() => void) | string): void {
+  if (typeof cb === 'string') {
+    runVoid(value, cb);
+  }
+}
+runVoid(input, async () => {});
+`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{MessageId: "voidReturnArgument", Line: 6},
+					{MessageId: "voidReturnArgument", Line: 15},
+				},
+			},
 		},
 	)
 }

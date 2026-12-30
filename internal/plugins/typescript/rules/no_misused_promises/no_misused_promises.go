@@ -693,6 +693,21 @@ func (c *noMisusedPromisesChecker) isParamCleanNonFn(tc *checker.Checker, parame
 	return class == 0 && !locSens
 }
 
+// calleeMayNarrowSignatureParam reports whether a location-sensitive callee
+// could refer to one of signature's own parameters and observe control-flow
+// narrowing via GetTypeOfSymbolAtLocation(param, callee). A parameter symbol
+// is only in scope within its owning signature declaration, so calls outside
+// sigDecl cannot narrow any of signature's parameters.
+func (c *noMisusedPromisesChecker) calleeMayNarrowSignatureParam(callee *ast.Node, signature *checker.Signature) bool {
+	sigDecl := signature.Declaration()
+	if sigDecl == nil {
+		return true
+	}
+	return ast.GetSourceFileOfNode(sigDecl) == c.ctx.SourceFile &&
+		callee.Pos() >= sigDecl.Pos() &&
+		callee.End() <= sigDecl.End()
+}
+
 func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 	args := node.Arguments()
 	if len(args) == 0 {
@@ -792,11 +807,13 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 
 		// Fast path: if every signature of a single non-instantiable callee is
 		// already known to be non-generic, non-rest, and have zero void/thenable
-		// parameters, this call site cannot trigger voidReturnArgument.
+		// parameters, this call site cannot trigger voidReturnArgument (unless
+		// a location-sensitive callee inside signature's declaration could narrow
+		// one of signature's own parameter symbols).
 		if canSkipContextual && len(subTypes) == 1 && c.sigAllNonFn != nil {
 			allCachedNonFn := true
 			for _, signature := range signatures {
-				if !c.sigAllNonFn[signature] {
+				if !c.sigAllNonFn[signature] || (calleeSensitive && c.calleeMayNarrowSignatureParam(callee, signature)) {
 					allCachedNonFn = false
 					break
 				}
@@ -840,7 +857,8 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 				}
 			}
 			_, sigChecked := c.sigAllNonFn[signature]
-			canCacheSigNonFn := !hasTypeParams && !sigHasRest && !sigChecked
+			mayNarrowParam := calleeSensitive && c.calleeMayNarrowSignatureParam(callee, signature)
+			canCacheSigNonFn := !hasTypeParams && !sigHasRest && !sigChecked && !mayNarrowParam
 			var checkedParamMask uint64
 			for index, parameter := range params {
 				if index >= len(args) {
@@ -920,7 +938,7 @@ func (c *noMisusedPromisesChecker) checkArguments(node *ast.Expression) {
 					canCacheSigNonFn = false
 				}
 			}
-			if !hasTypeParams && !sigHasRest && !sigChecked {
+			if !hasTypeParams && !sigHasRest && !sigChecked && !mayNarrowParam {
 				if canCacheSigNonFn {
 					// Verify any fixed parameters not checked in the main loop
 					// (omitted optional params or positions with literal/skipped args).
