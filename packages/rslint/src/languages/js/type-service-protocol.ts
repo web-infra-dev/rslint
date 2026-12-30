@@ -88,6 +88,34 @@ export interface TypeServiceProjection {
   readonly chainAliases?: readonly ChainAlias[];
 }
 
+/**
+ * Internal table projection allowing typed-array `origins` inside worker
+ * syntax views without widening the public `TypeServiceHostResponse` contract.
+ */
+export interface InternalTypeServiceProjection extends Omit<
+  TypeServiceProjection,
+  'origins'
+> {
+  readonly origins: readonly number[] | Uint32Array;
+}
+
+/**
+ * Internal binary-attachment projection shape carrying compact little-endian
+ * "RTO1" origin tables between Go IPC, host bridge, and workers. Not exposed
+ * on public `TypeServiceHostResponse['projection']`.
+ */
+export interface BinaryTypeServiceProjection {
+  readonly sourceFileName: string;
+  readonly binding: FileBinding;
+  readonly tree: Uint8Array;
+  readonly originsBinary: Uint8Array;
+}
+
+export type AnyTypeServiceProjection =
+  | TypeServiceProjection
+  | InternalTypeServiceProjection
+  | BinaryTypeServiceProjection;
+
 export type SyntaxSource = (
   scope: Scope,
   file: string,

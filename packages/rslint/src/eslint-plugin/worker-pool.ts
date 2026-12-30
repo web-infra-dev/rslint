@@ -49,8 +49,10 @@ import type { OpenTypeServiceBridge } from './plugin/type-service-protocol.js';
 import type { RpcHostChannel, WorkerRpcDescriptor } from '../native/types.js';
 import {
   HostTypeBridge,
+  type InternalWorkerTypeTransport,
   type WorkerTypeTransport,
 } from './type-service-bridge.js';
+import { getInternedEnvKey } from './plugin/attachments.js';
 
 // ─── Configuration ─────────────────────────────────────────────────────
 
@@ -105,13 +107,57 @@ export type WorkerTask = {
       request: CompactFileLintInput;
       contextId: string;
       registerContext?: WorkerRuleSeed;
+      languageOptionsId?: number;
+      registerLanguageOptions?: LintTask['languageOptions'];
+      settingsId?: number;
+      registerSettings?: LintTask['settings'];
     }
 );
+
+const MAX_INTERNED_ENV_SLOTS = 32;
+
+interface InternedSlotPlan {
+  readonly id: number;
+  readonly register: boolean;
+  readonly evictedKey?: string;
+}
+
+function planInternedSlot(
+  cache: Map<string, number>,
+  key: string,
+): InternedSlotPlan {
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    return { id: existing, register: false };
+  }
+  if (cache.size < MAX_INTERNED_ENV_SLOTS) {
+    return { id: cache.size, register: true };
+  }
+  const oldest = cache.entries().next().value!;
+  return { id: oldest[1], register: true, evictedKey: oldest[0] };
+}
+
+function commitInternedSlot(
+  cache: Map<string, number>,
+  key: string,
+  plan: InternedSlotPlan,
+): void {
+  if (plan.evictedKey !== undefined) {
+    cache.delete(plan.evictedKey);
+  }
+  cache.delete(key);
+  cache.set(key, plan.id);
+}
 
 interface WorkerSlot {
   id: number;
   worker: Worker;
   ready: boolean;
+  /** True for multi-config expansion workers that verify fingerprints eagerly
+   *  but import each config directory lazily on first dispatched task. */
+  lazyConfigs?: boolean;
+  /** Config directory keys already imported in this worker thread. */
+  loadedConfigKeys: Set<string>;
   /**
    * Set to `true` by the `'exit'` handler once the worker thread has
    * fully torn down. `shutdown()` skips waiting on these — the 'exit'
@@ -143,6 +189,10 @@ interface WorkerSlot {
   typeSessions: Set<string>;
   /** The last native rule plan successfully sent to this worker. */
   ruleContextId?: string;
+  /** Bounded LRU of interned `languageOptions` keys -> slot IDs on this worker. */
+  internedLanguageOptions?: Map<string, number>;
+  /** Bounded LRU of interned `settings` keys -> slot IDs on this worker. */
+  internedSettings?: Map<string, number>;
   /** Persistent synchronous type-service channel owned by this worker. */
   typeBridge?: HostTypeBridge;
   /** Optional leased shared-memory RPC slot for direct Worker↔Go queries. */
@@ -171,10 +221,14 @@ interface PendingTask {
    * pool and shouldn't be reported as a fault.
    */
   reject: (err: Error, kind?: 'crash' | 'shutdown') => void;
-  /** Per-task timeout handle. */
+  /** Per-task (or lazy config-init) timeout handle. */
   timer: NodeJS.Timeout;
+  /** True while an expansion worker is lazily importing this task's config under workerInitTimeoutMs. */
+  awaitingConfigLoad?: boolean;
+  /** Switches `timer` from workerInitTimeoutMs to taskTimeoutMs once the worker reports `config-loaded`. */
+  startTaskTimer?: () => void;
   cancelled: boolean;
-  typeServices?: WorkerTypeTransport;
+  typeServices?: InternalWorkerTypeTransport;
   typeSession?: string;
   checkerSession?: string;
   wave: number;
@@ -265,7 +319,7 @@ interface QueuedTask {
   taskId: number;
   cancelSlot: number;
   resolve: (r: LintFileResult) => void;
-  typeServices?: WorkerTypeTransport;
+  typeServices?: InternalWorkerTypeTransport;
   /** Set by `cancelTask` when the task is cancelled while still in
    *  the queue (not yet dispatched). `kickQueue` skips cancelled
    *  entries and resolves them as cancelled without ever posting to
@@ -900,7 +954,7 @@ export let enqueueLintBatch: (
   tasks: LintTask[],
   ruleContextId: string | undefined,
   onTaskDispatched?: (taskId: number) => void,
-  typeServices?: WorkerTypeTransport,
+  typeServices?: InternalWorkerTypeTransport,
 ) => Promise<LintFileResult[]>;
 
 export class WorkerPool {
@@ -967,6 +1021,8 @@ export class WorkerPool {
    * the replacement is either adopted or — when `closed` raced ahead
    * — fully terminated.
    */
+  /** Distinct config directory keys declared in `opts.configs`. */
+  private readonly declaredConfigKeys: ReadonlySet<string>;
   private readonly respawns = new Set<Promise<void>>();
 
   constructor(opts: WorkerPoolOptions) {
@@ -1007,6 +1063,9 @@ export class WorkerPool {
       retryCap: opts.retryCap ?? 3,
       onLog: opts.onLog,
     };
+    this.declaredConfigKeys = new Set(
+      this.opts.configs.map((config) => config.configDirectory),
+    );
     // Cancel pool: lintBatch dispatches every task in a batch up-front
     // via Promise.all, so the concurrent-in-flight count equals the
     // batch size, NOT the worker count. The previous workerCount × 8
@@ -1638,8 +1697,8 @@ export class WorkerPool {
 
   /** Reserve capacity synchronously, before worker initialization can yield. */
   // rslint-disable-next-line @typescript-eslint/promise-function-async -- Return the promise tracked by startingWorkers.
-  private startWorker(): Promise<void> {
-    const start = this.spawnWorker(this.nextWorkerId++)
+  private startWorker(lazyConfigs = false): Promise<void> {
+    const start = this.spawnWorker(this.nextWorkerId++, lazyConfigs)
       .then(async (slot) => {
         if (this.closed) {
           await terminateWorker(slot.worker).catch(() => undefined);
@@ -1657,7 +1716,11 @@ export class WorkerPool {
     originWave = this.batchWave,
     fromPrewarm = false,
   ): void {
-    void this.startWorker().then(
+    // Keep warmup workers eager for fail-fast validation and single-config
+    // expansion eager; in multi-config monorepos, expansion workers verify
+    // fingerprints on boot and import each config directory lazily on demand.
+    const lazyConfigs = this.opts.configs.length > 1;
+    void this.startWorker(lazyConfigs).then(
       () => {
         if (this.closed) return;
         this.failedRecoveryProbes = 0;
@@ -2134,13 +2197,17 @@ export class WorkerPool {
    * Spawn one worker and wait for its 'ready' (or 'init-error') message.
    * On init error or init-timeout, throws — caller (init) reports up.
    */
-  private async spawnWorker(id: number): Promise<WorkerSlot> {
+  private async spawnWorker(
+    id: number,
+    lazyConfigs = false,
+  ): Promise<WorkerSlot> {
     return new Promise((resolveOk, reject) => {
       const rpc = getRpcChannel(this)?.acquireSlot();
       const workerOptions: WorkerOptions = {
         workerData: {
           cancelSab: this.cancelPool.sharedBuffer,
           configs: this.opts.configs,
+          ...(lazyConfigs ? { lazyConfigs: true } : {}),
           ...(rpc ? { rpc } : {}),
         },
         // Capture worker stdout/stderr instead of letting them inherit
@@ -2167,6 +2234,10 @@ export class WorkerPool {
         id,
         worker,
         ready: false,
+        lazyConfigs,
+        loadedConfigKeys: lazyConfigs
+          ? new Set()
+          : new Set(this.declaredConfigKeys),
         exited: false,
         respawning: false,
         inflight: new Map(),
@@ -2343,6 +2414,19 @@ export class WorkerPool {
         this.attachTypeBridge(slot, msg as unknown as OpenTypeServiceBridge);
         return;
       }
+      if (msg.kind === 'config-loaded') {
+        if (typeof msg.configKey === 'string') {
+          slot.loadedConfigKeys.add(msg.configKey);
+        }
+        const taskId = msg.taskId as number;
+        const p = slot.inflight.get(taskId);
+        if (p && p.awaitingConfigLoad) {
+          p.awaitingConfigLoad = false;
+          clearTimeout(p.timer);
+          p.startTaskTimer?.();
+        }
+        return;
+      }
       // Note: the previous `kind: 'log'` branch is gone — plugin /
       // runner-internal `console.*` output now flows through the
       // worker's stdout/stderr streams (wired in `spawnWorker`), not
@@ -2457,7 +2541,7 @@ export class WorkerPool {
     // past shutdown() returning, keeping the Node process alive. The resulting
     // promise is registered in `this.respawns` so shutdown() can AWAIT this
     // teardown rather than returning mid-boot.
-    const respawnP = this.spawnWorker(slot.id).then(
+    const respawnP = this.spawnWorker(slot.id, Boolean(slot.lazyConfigs)).then(
       (newSlot): void | Promise<void> => {
         slot.respawning = false;
         if (this.closed) {
@@ -2613,16 +2697,16 @@ export class WorkerPool {
   private dispatchToWorker(slot: WorkerSlot, q: QueuedTask): void {
     const { task, taskId, cancelSlot, resolve: resolveOk } = q;
 
-    const timer = setTimeout(() => {
+    const onTimeout = (timeoutMs: number, phase: 'init' | 'task'): void => {
       // Signal cooperative cancellation BEFORE closing bridge / aborting SHM
       // slot, and defer releasing cancelSlot until the worker exits so a live
       // synchronous worker call never observes a recycled slot.
       this.cancelPool.cancel(cancelSlot);
       this.closeSlotTypeBridge(slot);
-      // Per-task timeout fired: terminate the worker (its exit
-      // handler triggers respawn) and fail just this task. Under the
-      // queue model each worker has concurrency cap = 1, so there
-      // are no sibling inflight tasks on this worker to reject.
+      // Timeout fired: terminate the worker (its exit handler triggers
+      // respawn) and fail just this task. Under the queue model each worker
+      // has concurrency cap = 1, so there are no sibling inflight tasks on
+      // this worker to reject.
       slot.inflight.delete(taskId);
       this.releaseWave(pending, !pending.cancelled);
       this.resetCongestedArrivalsIfQuiescent();
@@ -2665,7 +2749,10 @@ export class WorkerPool {
       this.opts.onLog?.({
         level: 'warn',
         source: 'runner',
-        text: `worker task timed out after ${this.opts.taskTimeoutMs}ms; terminating worker`,
+        text:
+          phase === 'init'
+            ? `worker config init timed out after ${timeoutMs}ms; terminating worker`
+            : `worker task timed out after ${timeoutMs}ms; terminating worker`,
       });
       // Reject this task with a "plugin-lint-failed"-shaped result.
       resolveOk({
@@ -2678,12 +2765,34 @@ export class WorkerPool {
       });
       // Force termination — exit handler respawns.
       void terminateWorker(slot.worker);
-    }, this.opts.taskTimeoutMs);
+    };
+
+    const taskConfigKey = task.configKey ?? '';
+    const awaitingConfigLoad =
+      slot.lazyConfigs === true &&
+      this.declaredConfigKeys.has(taskConfigKey) &&
+      !slot.loadedConfigKeys.has(taskConfigKey);
+
+    const timer = awaitingConfigLoad
+      ? setTimeout(() => {
+          onTimeout(this.opts.workerInitTimeoutMs, 'init');
+        }, this.opts.workerInitTimeoutMs)
+      : setTimeout(() => {
+          onTimeout(this.opts.taskTimeoutMs, 'task');
+        }, this.opts.taskTimeoutMs);
 
     const pending: PendingTask = {
       taskId,
       cancelSlot,
       cancelled: false,
+      awaitingConfigLoad,
+      startTaskTimer: awaitingConfigLoad
+        ? () => {
+            pending.timer = setTimeout(() => {
+              onTimeout(this.opts.taskTimeoutMs, 'task');
+            }, this.opts.taskTimeoutMs);
+          }
+        : undefined,
       typeServices: q.typeServices,
       typeSession: task.typeServices?.session,
       checkerSession:
@@ -2743,7 +2852,34 @@ export class WorkerPool {
           request: task,
         });
       } else {
-        const { configKey, cwd, rules, ...request } = task;
+        const { configKey, cwd, rules, ...restRequest } = task;
+        const langKey = getInternedEnvKey(restRequest.languageOptions);
+        const settingsKey = getInternedEnvKey(restRequest.settings);
+
+        let langCache: Map<string, number> | undefined;
+        let langPlan: InternedSlotPlan | undefined;
+        if (langKey !== undefined) {
+          langCache = slot.internedLanguageOptions ?? new Map<string, number>();
+          langPlan = planInternedSlot(langCache, langKey);
+        }
+
+        let settingsCache: Map<string, number> | undefined;
+        let settingsPlan: InternedSlotPlan | undefined;
+        if (settingsKey !== undefined) {
+          settingsCache = slot.internedSettings ?? new Map<string, number>();
+          settingsPlan = planInternedSlot(settingsCache, settingsKey);
+        }
+
+        const request: CompactFileLintInput =
+          langPlan !== undefined || settingsPlan !== undefined
+            ? {
+                ...restRequest,
+                ...(langPlan !== undefined
+                  ? { languageOptions: undefined }
+                  : {}),
+                ...(settingsPlan !== undefined ? { settings: undefined } : {}),
+              }
+            : restRequest;
         const message: WorkerTask = {
           kind: 'task',
           taskId,
@@ -2754,9 +2890,37 @@ export class WorkerPool {
         if (slot.ruleContextId !== contextId) {
           message.registerContext = { configKey, cwd, rules };
         }
+        if (langPlan !== undefined) {
+          message.languageOptionsId = langPlan.id;
+          if (langPlan.register) {
+            message.registerLanguageOptions = restRequest.languageOptions;
+          }
+        }
+        if (settingsPlan !== undefined) {
+          message.settingsId = settingsPlan.id;
+          if (settingsPlan.register) {
+            message.registerSettings = restRequest.settings;
+          }
+        }
         slot.worker.postMessage(message);
-        // A failed structured clone leaves the worker on its previous plan.
+        // A failed structured clone leaves the worker on its previous plan/tables.
         slot.ruleContextId = contextId;
+        if (
+          langKey !== undefined &&
+          langCache !== undefined &&
+          langPlan !== undefined
+        ) {
+          commitInternedSlot(langCache, langKey, langPlan);
+          slot.internedLanguageOptions = langCache;
+        }
+        if (
+          settingsKey !== undefined &&
+          settingsCache !== undefined &&
+          settingsPlan !== undefined
+        ) {
+          commitInternedSlot(settingsCache, settingsKey, settingsPlan);
+          slot.internedSettings = settingsCache;
+        }
       }
       if (pending.typeSession && !task.typeServices?.syntaxOnly)
         slot.typeSessions.add(pending.typeSession);

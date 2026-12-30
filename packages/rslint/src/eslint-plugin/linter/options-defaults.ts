@@ -11,6 +11,11 @@
  * `properties`) is likewise never materialized; `meta.defaultOptions` wins.
  */
 
+import { types } from 'node:util';
+
+const MAX_PLAIN_JSON_DEPTH = 32;
+const NOT_PLAIN_JSON = Symbol('NOT_PLAIN_JSON');
+
 /**
  * The shape of `rule.meta.schema` we tolerate. ESLint's API has many
  * variations; we read defensively.
@@ -52,6 +57,7 @@ export function applyOptionDefaults(
   schema: RuleSchema,
   defaultOptions?: readonly unknown[],
   sharedJsonOptions = false,
+  plainUserOptions = false,
 ): unknown[] {
   const hasDefaultOptions =
     Array.isArray(defaultOptions) && defaultOptions.length > 0;
@@ -64,15 +70,17 @@ export function applyOptionDefaults(
   }
 
   // Copy user options directly in a flat loop; only non-null object slots
-  // invoke structuredClone (primitive-only tuples bypass cloning and schema
-  // object-default filling completely).
+  // clone (primitive-only tuples bypass cloning and schema object-default
+  // filling completely).
   const ua = new Array<unknown>(userLen);
   let hasObjectSlot = false;
   for (let i = 0; i < userLen; i++) {
     const value = userOptions![i];
     if (value !== null && typeof value === 'object') {
       hasObjectSlot = true;
-      ua[i] = cloneDefault(value, sharedJsonOptions);
+      ua[i] = plainUserOptions
+        ? clonePlainJson(value)
+        : cloneDefault(value, sharedJsonOptions);
     } else {
       ua[i] = value;
     }
@@ -152,6 +160,23 @@ function schemaForSlot(
  * No-op unless `target` is a plain object (mirrors ajv `useDefaults`,
  * which only fills missing properties of an object that is present).
  */
+function setOwnDataProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === '__proto__') {
+    Object.defineProperty(target, '__proto__', {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
 function fillSchemaPropertyDefaults(
   target: unknown,
   schemaEntry: RuleSchemaEntry,
@@ -163,7 +188,7 @@ function fillSchemaPropertyDefaults(
     const propSchema = props[key];
     if (propSchema == null || typeof propSchema !== 'object') continue;
     if (!(key in target) && 'default' in propSchema) {
-      target[key] = cloneDefault(propSchema.default);
+      setOwnDataProperty(target, key, cloneDefault(propSchema.default));
     }
     // Recurse into a nested object schema regardless of whether the key
     // was just defaulted or supplied by the user — v10's ajv fills
@@ -199,9 +224,13 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
       ...(defaultValue as Record<string, unknown>),
     };
     for (const k of Object.keys(userValue)) {
-      result[k] = mergeDefault(
-        (userValue as Record<string, unknown>)[k],
-        (defaultValue as Record<string, unknown>)[k],
+      setOwnDataProperty(
+        result,
+        k,
+        mergeDefault(
+          (userValue as Record<string, unknown>)[k],
+          (defaultValue as Record<string, unknown>)[k],
+        ),
       );
     }
     return result;
@@ -211,6 +240,8 @@ function mergeDefault(userValue: unknown, defaultValue: unknown): unknown {
 
 function cloneDefault(value: unknown, sharedJson = false): unknown {
   if (value == null || typeof value !== 'object') return value;
+  const fast = tryClonePlainJson(value, 0, new Set<object>());
+  if (fast !== NOT_PLAIN_JSON) return fast;
   try {
     return structuredClone(value);
   } catch {
@@ -222,4 +253,303 @@ function cloneDefault(value: unknown, sharedJson = false): unknown {
     // Preserve their identity when structured cloning is unsupported.
     return value;
   }
+}
+
+function isPlainJsonImpl(
+  value: unknown,
+  requireFrozen: boolean,
+  depth: number,
+  seen: Set<object>,
+): boolean {
+  if (value === null || value === undefined) return true;
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean') return true;
+  if (t !== 'object') return false;
+  if (depth > MAX_PLAIN_JSON_DEPTH) return false;
+  if (seen.has(value)) return false;
+  if (types.isProxy(value)) return false;
+  if (requireFrozen && !Object.isFrozen(value)) return false;
+  if (Object.getOwnPropertySymbols(value).length !== 0) return false;
+  // Keep every visited reference in `seen` across the whole graph (do NOT
+  // delete on subtree exit) so both cycles and DAG shared object references
+  // route through `structuredClone`, preserving reference aliasing.
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return false;
+    const len = value.length;
+    if (Object.getOwnPropertyNames(value).length !== len + 1) return false;
+    for (let i = 0; i < len; i++) {
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      if (
+        desc === undefined ||
+        !desc.enumerable ||
+        desc.get !== undefined ||
+        desc.set !== undefined
+      ) {
+        return false;
+      }
+      if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1, seen)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  const names = Object.getOwnPropertyNames(value);
+  for (let i = 0; i < names.length; i++) {
+    const desc = Object.getOwnPropertyDescriptor(value, names[i]);
+    if (
+      desc === undefined ||
+      !desc.enumerable ||
+      desc.get !== undefined ||
+      desc.set !== undefined
+    ) {
+      return false;
+    }
+    if (!isPlainJsonImpl(desc.value, requireFrozen, depth + 1, seen)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns true iff `value` is pure plain JSON tree (primitives, dense plain
+ * arrays, plain `Object.prototype` or `null`-prototype objects with only own
+ * enumerable data properties, no proxies/getters/RegExps/functions/symbols,
+ * no cycles or shared object references, and depth bounded by
+ * {@link MAX_PLAIN_JSON_DEPTH}).
+ */
+export function isPlainJson(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') {
+    return (
+      value === null ||
+      value === undefined ||
+      typeof value === 'string' ||
+      typeof value === 'number' ||
+      typeof value === 'boolean'
+    );
+  }
+  return isPlainJsonImpl(value, false, 0, new Set<object>());
+}
+
+/**
+ * Fast pure-JS deep clone for values previously verified by {@link isPlainJson}.
+ * Produces fresh writable arrays and objects preserving `null`-prototype maps
+ * and own `__proto__` data properties.
+ */
+export function clonePlainJson<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const copy = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      copy[i] = clonePlainJson(value[i]);
+    }
+    return copy as unknown as T;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  const copy: Record<string, unknown> =
+    proto === null ? (Object.create(null) as Record<string, unknown>) : {};
+  const record = value as Record<string, unknown>;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      setOwnDataProperty(copy, key, clonePlainJson(record[key]));
+    }
+  }
+  return copy as unknown as T;
+}
+
+function tryClonePlainJson(
+  value: unknown,
+  depth: number,
+  seen: Set<object>,
+): unknown {
+  if (value === null || value === undefined) return value;
+  const t = typeof value;
+  if (t === 'string' || t === 'number' || t === 'boolean') return value;
+  if (t !== 'object') return NOT_PLAIN_JSON;
+  if (depth > MAX_PLAIN_JSON_DEPTH) return NOT_PLAIN_JSON;
+  if (seen.has(value)) return NOT_PLAIN_JSON;
+  if (types.isProxy(value)) return NOT_PLAIN_JSON;
+  if (Object.getOwnPropertySymbols(value).length !== 0) return NOT_PLAIN_JSON;
+  // Never delete from `seen`: any DAG shared object reference falls back to
+  // `structuredClone` so object identity aliasing is preserved.
+  seen.add(value);
+  if (Array.isArray(value)) {
+    if (Object.getPrototypeOf(value) !== Array.prototype) return NOT_PLAIN_JSON;
+    const len = value.length;
+    if (Object.getOwnPropertyNames(value).length !== len + 1) {
+      return NOT_PLAIN_JSON;
+    }
+    const copy = new Array<unknown>(len);
+    for (let i = 0; i < len; i++) {
+      const desc = Object.getOwnPropertyDescriptor(value, i);
+      if (
+        desc === undefined ||
+        !desc.enumerable ||
+        desc.get !== undefined ||
+        desc.set !== undefined
+      ) {
+        return NOT_PLAIN_JSON;
+      }
+      const cloned = tryClonePlainJson(desc.value, depth + 1, seen);
+      if (cloned === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
+      copy[i] = cloned;
+    }
+    return copy;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return NOT_PLAIN_JSON;
+  const names = Object.getOwnPropertyNames(value);
+  const copy: Record<string, unknown> =
+    proto === null ? (Object.create(null) as Record<string, unknown>) : {};
+  for (let i = 0; i < names.length; i++) {
+    const key = names[i];
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      desc === undefined ||
+      !desc.enumerable ||
+      desc.get !== undefined ||
+      desc.set !== undefined
+    ) {
+      return NOT_PLAIN_JSON;
+    }
+    const cloned = tryClonePlainJson(desc.value, depth + 1, seen);
+    if (cloned === NOT_PLAIN_JSON) return NOT_PLAIN_JSON;
+    setOwnDataProperty(copy, key, cloned);
+  }
+  return copy;
+}
+
+/**
+ * Clone a settings/options value using the fast pure-JS plain-JSON cloner when
+ * eligible, falling back to `structuredClone` for arbitrary structured data.
+ */
+export function clonePlainJsonOrStructured<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  const fast = tryClonePlainJson(value, 0, new Set<object>());
+  if (fast !== NOT_PLAIN_JSON) return fast as T;
+  return structuredClone(value);
+}
+
+function mergePreservesDefaultObjectRef(
+  userVal: unknown,
+  defaultVal: unknown,
+): boolean {
+  if (
+    userVal !== undefined &&
+    isPlainObject(userVal) &&
+    isPlainObject(defaultVal)
+  ) {
+    for (const k of Object.keys(defaultVal)) {
+      if (!Object.hasOwn(userVal, k)) {
+        const dv = defaultVal[k];
+        if (dv !== null && typeof dv === 'object') return true;
+      } else if (mergePreservesDefaultObjectRef(userVal[k], defaultVal[k])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function readFrozenOwnDataProp(
+  obj: object,
+  key: string,
+): { ok: true; value: unknown } | { ok: false } {
+  if (!Object.hasOwn(obj, key)) {
+    if (key in obj) return { ok: false };
+    return { ok: true, value: undefined };
+  }
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (desc === undefined || desc.get !== undefined || desc.set !== undefined) {
+    return { ok: false };
+  }
+  return { ok: true, value: desc.value };
+}
+
+/**
+ * Pre-compute a reusable plain-JSON options template for a prepared rule slot
+ * when the rule's `meta`, `defaultOptions`, and `schema` are provably immutable
+ * plain JSON (frozen, standard/null prototype, no proxies/getters/symbols) and
+ * merging preserves no object identity from `defaultOptions`.
+ *
+ * Returns `undefined` for mutable, prototype-inherited, dynamic, or
+ * identity-preserving defaults so those fall back to per-file
+ * `applyOptionDefaults`.
+ */
+export function buildPreparedOptionsTemplate(
+  rule: unknown,
+  userOptions: readonly unknown[],
+  plainUserOptions: boolean,
+): readonly unknown[] | undefined {
+  if (!plainUserOptions) return undefined;
+  if (
+    rule === null ||
+    typeof rule !== 'object' ||
+    types.isProxy(rule) ||
+    !Object.isFrozen(rule)
+  ) {
+    return undefined;
+  }
+  const ruleProto: unknown = Object.getPrototypeOf(rule);
+  if (ruleProto !== Object.prototype && ruleProto !== null) return undefined;
+
+  const metaProp = readFrozenOwnDataProp(rule, 'meta');
+  if (!metaProp.ok) return undefined;
+  const meta = metaProp.value;
+  let schema: RuleSchema;
+  let defaultOptions: readonly unknown[] | undefined;
+
+  if (meta !== undefined) {
+    if (
+      meta === null ||
+      typeof meta !== 'object' ||
+      types.isProxy(meta) ||
+      !Object.isFrozen(meta)
+    ) {
+      return undefined;
+    }
+    const metaProto: unknown = Object.getPrototypeOf(meta);
+    if (metaProto !== Object.prototype && metaProto !== null) return undefined;
+
+    const schemaProp = readFrozenOwnDataProp(meta, 'schema');
+    if (!schemaProp.ok) return undefined;
+    if (schemaProp.value !== undefined && schemaProp.value !== null) {
+      if (!isPlainJsonImpl(schemaProp.value, true, 0, new Set<object>())) {
+        return undefined;
+      }
+      schema = schemaProp.value as RuleSchema;
+    }
+
+    const defaultsProp = readFrozenOwnDataProp(meta, 'defaultOptions');
+    if (!defaultsProp.ok) return undefined;
+    if (defaultsProp.value !== undefined) {
+      if (
+        !Array.isArray(defaultsProp.value) ||
+        !isPlainJsonImpl(defaultsProp.value, true, 0, new Set<object>())
+      ) {
+        return undefined;
+      }
+      const defs = defaultsProp.value as readonly unknown[];
+      for (let i = 0; i < defs.length; i++) {
+        if (mergePreservesDefaultObjectRef(userOptions[i], defs[i])) {
+          return undefined;
+        }
+      }
+      defaultOptions = defs;
+    }
+  }
+
+  const template = applyOptionDefaults(
+    userOptions,
+    schema,
+    defaultOptions,
+    true,
+    true,
+  );
+  if (!isPlainJsonImpl(template, false, 0, new Set<object>())) return undefined;
+  return template;
 }

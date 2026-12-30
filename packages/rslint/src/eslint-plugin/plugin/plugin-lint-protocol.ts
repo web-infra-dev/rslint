@@ -98,6 +98,28 @@ export interface ResolvedEslintPluginLintRequest extends Omit<
   >;
 }
 
+/**
+ * Extended native IPC request emitted by Go's `WithFrameAttachments()`.
+ * Kept internal so public editor `.d.ts` contracts (`EslintPluginLintRequest`)
+ * remain unchanged.
+ */
+export interface NativeEslintPluginLintRequest extends Omit<
+  EslintPluginLintRequest,
+  'files'
+> {
+  ruleContextId?: string;
+  languageOptionsTable?: readonly unknown[];
+  languageOptionsIds?: readonly string[];
+  settingsTable?: ReadonlyArray<Record<string, unknown>>;
+  settingsIds?: readonly string[];
+  files: ReadonlyArray<
+    EslintPluginLintRequest['files'][number] & {
+      languageOptionsIndex?: number;
+      settingsIndex?: number;
+    }
+  >;
+}
+
 // ─────────────────────────────────────────────────────────────────────
 // buildPluginLintTasks
 // ─────────────────────────────────────────────────────────────────────

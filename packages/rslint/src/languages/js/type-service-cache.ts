@@ -19,3 +19,68 @@ export class WeakObjectCache<K, V extends object> {
     this.values.clear();
   }
 }
+
+export interface ByteBudgetParticipant {
+  evictOldest(): number;
+}
+
+/**
+ * Worker-wide aggregate byte cap shared across multiple independent per-session
+ * LRU caches. Participants are ordered by recency (LRU participant first); when
+ * retaining `bytes` would exceed `maxBytes`, oldest entries are evicted from
+ * least-recently-used sibling sessions before falling back to the requesting
+ * session.
+ */
+export class SharedByteBudget {
+  private readonly participants = new Set<ByteBudgetParticipant>();
+  private usedBytes = 0;
+
+  constructor(readonly maxBytes: number) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+      throw new Error('invalid shared byte budget');
+    }
+  }
+
+  get bytes(): number {
+    return this.usedBytes;
+  }
+
+  touch(participant: ByteBudgetParticipant): void {
+    this.participants.delete(participant);
+    this.participants.add(participant);
+  }
+
+  reserve(participant: ByteBudgetParticipant, bytes: number): boolean {
+    if (bytes > this.maxBytes) return false;
+    this.touch(participant);
+    while (this.usedBytes + bytes > this.maxBytes) {
+      let evicted = 0;
+      for (const candidate of this.participants) {
+        if (candidate === participant) continue;
+        evicted = candidate.evictOldest();
+        if (evicted > 0) break;
+      }
+      if (evicted === 0) {
+        evicted = participant.evictOldest();
+      }
+      if (evicted === 0) break;
+    }
+    return this.usedBytes + bytes <= this.maxBytes;
+  }
+
+  add(participant: ByteBudgetParticipant, bytes: number): void {
+    if (bytes <= 0) return;
+    this.touch(participant);
+    this.usedBytes += bytes;
+  }
+
+  release(bytes: number): void {
+    if (bytes <= 0) return;
+    this.usedBytes = Math.max(0, this.usedBytes - bytes);
+  }
+
+  unregister(participant: ByteBudgetParticipant, remainingBytes: number): void {
+    this.participants.delete(participant);
+    this.release(remainingBytes);
+  }
+}

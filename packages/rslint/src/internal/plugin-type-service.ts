@@ -1,5 +1,7 @@
 import type { IpcAttachment, IpcMessage } from '../ipc/protocol.js';
+import { decodeBinaryOriginsToTables } from '../languages/js/type-service-origins-binary.js';
 import type {
+  InternalTypeServiceHostResponse,
   TypeServiceHostResponse,
   TypeServiceProjectionData,
 } from '../service/plugin-type-service-protocol.js';
@@ -7,7 +9,15 @@ import type {
 export interface NativeTypeServiceResponse {
   status?: 'closed' | 'cancelled';
   descriptor?: TypeServiceHostResponse['descriptor'];
-  projection?: TypeServiceProjectionData & { treeAttachment: number };
+  projection?:
+    | (TypeServiceProjectionData & {
+        treeAttachment: number;
+        originsAttachment?: undefined;
+      })
+    | {
+        treeAttachment: number;
+        originsAttachment: number;
+      };
   packets?: readonly string[];
   packetAttachments?: number[];
   source?: {
@@ -38,23 +48,10 @@ function readBinaryAttachment(
   throw new Error(`type service attachment ${index} is not binary`);
 }
 
-export function resolveTypeServiceReply(
-  message: IpcMessage<NativeTypeServiceResponse>,
-): TypeServiceHostResponse {
-  const data = message.data;
-  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
-    throw new Error('missing type service reply');
-  }
-  const attachments = message.attachments ?? [];
-  const { projection } = data;
-  let resolvedProjection: TypeServiceHostResponse['projection'];
-  if (projection) {
-    const { treeAttachment, ...originTables } = projection;
-    resolvedProjection = {
-      ...originTables,
-      tree: readBinaryAttachment(attachments, treeAttachment),
-    };
-  }
+function resolveCommonReplyFields(
+  data: NativeTypeServiceResponse,
+  attachments: readonly IpcAttachment[],
+) {
   let packets: TypeServiceHostResponse['packets'];
   if (data.packetAttachments !== undefined) {
     if (!Array.isArray(data.packetAttachments)) {
@@ -75,7 +72,6 @@ export function resolveTypeServiceReply(
   return {
     status: data.status,
     descriptor: data.descriptor,
-    projection: resolvedProjection,
     packets,
     source: data.source
       ? {
@@ -88,5 +84,83 @@ export function resolveTypeServiceReply(
               : readBinaryAttachment(attachments, data.source.treeAttachment),
         }
       : undefined,
+  };
+}
+
+/**
+ * Internal native IPC reply resolver that preserves compact binary "RTO1"
+ * `originsAttachment` bytes zero-copy for `PluginTypeServices` /
+ * `HostTypeBridge` / `WorkerTypeServices`.
+ */
+export function resolveNativeTypeServiceReply(
+  message: IpcMessage<NativeTypeServiceResponse>,
+): InternalTypeServiceHostResponse {
+  const data = message.data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('missing type service reply');
+  }
+  const attachments = message.attachments ?? [];
+  const { projection } = data;
+  let resolvedProjection: InternalTypeServiceHostResponse['projection'];
+  if (projection) {
+    if (projection.originsAttachment !== undefined) {
+      resolvedProjection = {
+        tree: readBinaryAttachment(attachments, projection.treeAttachment),
+        originsBinary: readBinaryAttachment(
+          attachments,
+          projection.originsAttachment,
+        ),
+      };
+    } else {
+      const { treeAttachment, ...originTables } = projection;
+      resolvedProjection = {
+        ...originTables,
+        tree: readBinaryAttachment(attachments, treeAttachment),
+      };
+    }
+  }
+  return {
+    ...resolveCommonReplyFields(data, attachments),
+    projection: resolvedProjection,
+  };
+}
+
+/**
+ * Public `RSLintService.queryPluginTypes()` reply resolver. Always returns a
+ * complete public `TypeServiceHostResponse` with decoded `origins`, `reverse`,
+ * and `aliases` (decoding binary `originsAttachment` if present).
+ */
+export function resolveTypeServiceReply(
+  message: IpcMessage<NativeTypeServiceResponse>,
+): TypeServiceHostResponse {
+  const data = message.data;
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('missing type service reply');
+  }
+  const attachments = message.attachments ?? [];
+  const { projection } = data;
+  let resolvedProjection: TypeServiceHostResponse['projection'];
+  if (projection) {
+    const tree = readBinaryAttachment(attachments, projection.treeAttachment);
+    if (projection.originsAttachment !== undefined) {
+      const originsBytes = readBinaryAttachment(
+        attachments,
+        projection.originsAttachment,
+      );
+      resolvedProjection = {
+        ...decodeBinaryOriginsToTables(originsBytes),
+        tree,
+      };
+    } else {
+      const { treeAttachment: _treeAttachment, ...originTables } = projection;
+      resolvedProjection = {
+        ...originTables,
+        tree,
+      };
+    }
+  }
+  return {
+    ...resolveCommonReplyFields(data, attachments),
+    projection: resolvedProjection,
   };
 }

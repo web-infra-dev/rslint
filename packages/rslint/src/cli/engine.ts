@@ -26,9 +26,9 @@ import {
   type LoadConfigsRequest,
 } from '../config/config-loader.js';
 
-import type { TypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
+import type { InternalTypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
 import {
-  resolveTypeServiceReply,
+  resolveNativeTypeServiceReply,
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
 import { PluginHostLifecycle } from '../internal/plugin-host-lifecycle.js';
@@ -38,7 +38,7 @@ interface CliPluginLintHost {
     req: unknown,
     signal?: AbortSignal,
     attachments?: readonly IpcAttachment[],
-    typeServices?: TypeServiceHostTransport,
+    typeServices?: InternalTypeServiceHostTransport,
   ): Promise<unknown>;
   prewarm?(expectedFiles: number): void;
   shutdown(): Promise<void>;
@@ -542,7 +542,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   // Every return, including init failure, releases the plugin worker pool.
   try {
     const queryTypeServices = async (query: unknown) =>
-      resolveTypeServiceReply(
+      resolveNativeTypeServiceReply(
         await ipc.sendRequest<unknown, NativeTypeServiceResponse>(
           'typeService',
           query,

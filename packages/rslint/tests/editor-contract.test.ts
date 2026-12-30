@@ -158,6 +158,42 @@ describe('rstack-editor integration surface', () => {
         TypeServiceHostTransport,
         WorkerPoolOptions,
       ];
+
+      // Public TypeServiceHostResponse['projection'] must keep origins
+      // (strictly readonly number[]), reverse, and aliases required under strict TS.
+      export function assertProjectionContract(
+        res: TypeServiceHostResponse,
+      ): [
+        readonly number[],
+        Readonly<Record<string, number>>,
+        readonly unknown[] | null,
+      ] | undefined {
+        const projection = res.projection;
+        if (!projection) return undefined;
+        const origins: readonly number[] = projection.origins;
+        const reverse: Readonly<Record<string, number>> = projection.reverse;
+        const aliases: readonly unknown[] | null = projection.aliases;
+        return [origins, reverse, aliases];
+      }
+
+      // WorkerPool.lintBatch's public typeServices callback must expose decoded
+      // origins/reverse/aliases rather than leaking internal binary unions.
+      type Transport = NonNullable<Parameters<WorkerPool['lintBatch']>[2]>;
+      export function trace(transport: Transport): Transport {
+        return async (req, signal) => {
+          const reply = await transport(req, signal);
+          if (reply.projection) {
+            const origins: readonly number[] = reply.projection.origins;
+            const reverse: Readonly<Record<string, number>> =
+              reply.projection.reverse;
+            const aliases: readonly unknown[] | null = reply.projection.aliases;
+            void origins.length;
+            void reverse;
+            void aliases;
+          }
+          return reply;
+        };
+      }
     `;
 
     const options: ts.CompilerOptions = {

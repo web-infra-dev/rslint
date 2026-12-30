@@ -19,6 +19,11 @@ import { writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
 import { RSLintService } from '../service/service.js';
+import {
+  enableCompactPluginWire,
+  queryServiceNativePluginTypes,
+} from '../service/compact-wire.js';
+import type { TypeServiceHostRequest } from '../service/plugin-type-service-protocol.js';
 import { NodeRslintService } from '../internal/node.js';
 import { openServiceRpc } from '../ipc/rpc-transport.js';
 import { ConfigModuleHost, normalizeConfig } from '../config/config-loader.js';
@@ -159,9 +164,8 @@ export class Rslint {
   readonly #fix: boolean;
   readonly #virtualFiles?: Record<string, string>;
   readonly #pluginHosts = new PluginHostLifecycle();
-  readonly #queryPluginTypes = async (
-    query: Parameters<RSLintService['queryPluginTypes']>[0],
-  ) => this.#service.queryPluginTypes(query);
+  readonly #queryPluginTypes = async (query: TypeServiceHostRequest) =>
+    queryServiceNativePluginTypes(this.#service, query);
   #normalizedOverrideConfig?: Record<string, unknown>[];
   #closeRequested = false;
   #closePromise?: Promise<void>;
@@ -174,6 +178,7 @@ export class Rslint {
     this.#virtualFiles = options.virtualFiles;
     this.#nodeService = new NodeRslintService();
     this.#service = new RSLintService(this.#nodeService);
+    enableCompactPluginWire(this.#service);
   }
 
   /**

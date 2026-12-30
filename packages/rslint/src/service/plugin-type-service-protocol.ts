@@ -33,3 +33,28 @@ export type TypeServiceHostTransport = (
   request: TypeServiceHostRequest,
   signal?: AbortSignal,
 ) => Promise<TypeServiceHostResponse>;
+
+/**
+ * Internal transport projection shape allowing compact binary "RTO1" origins
+ * between `NodeRslintService`/CLI IPC, `PluginTypeServices`, `HostTypeBridge`,
+ * and `WorkerTypeServices`. Public `TypeServiceHostResponse['projection']`
+ * always exposes decoded `origins`, `reverse`, and `aliases`.
+ */
+export type InternalTypeServiceProjectionPayload =
+  | (Omit<TypeServiceProjectionData, 'origins'> & {
+      readonly origins: readonly number[] | Uint32Array;
+      tree: string | Uint8Array;
+    })
+  | { tree: string | Uint8Array; originsBinary: Uint8Array };
+
+export interface InternalTypeServiceHostResponse extends Omit<
+  TypeServiceHostResponse,
+  'projection'
+> {
+  projection?: InternalTypeServiceProjectionPayload;
+}
+
+export type InternalTypeServiceHostTransport = (
+  request: TypeServiceHostRequest,
+  signal?: AbortSignal,
+) => Promise<InternalTypeServiceHostResponse>;

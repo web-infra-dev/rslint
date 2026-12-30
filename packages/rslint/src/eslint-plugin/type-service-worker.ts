@@ -9,6 +9,7 @@ import {
   type DecodedFrame,
 } from '../languages/js/frame.js';
 import {
+  SharedByteBudget,
   TypeServiceClient,
   createReadonlyMapView,
   syntaxOnlyParserServices,
@@ -32,11 +33,11 @@ import {
   BRIDGE_STATE_IDX,
   BRIDGE_STATE_OPEN,
   BRIDGE_WAKE_IDX,
+  type InternalTypeServiceWorkerResponse,
   type OpenTypeServiceBridge,
   type TypeServiceBridgeReplyEnvelope,
   type TypeServiceBridgeRequestEnvelope,
   type TypeServiceWorkerRequest,
-  type TypeServiceWorkerResponse,
   type PluginFileTypeServices,
 } from './plugin/type-service-protocol.js';
 
@@ -77,10 +78,19 @@ function isBridgeReplyEnvelope(
   );
 }
 
+// Worker-wide aggregate byte caps shared across all live WorkerSessions so
+// multi-tsconfig monorepos cannot multiply per-session cache RSS linearly.
+const WORKER_MAX_SYNTAX_BYTES = 8 << 20;
+const WORKER_MAX_FACTS_BYTES = 16 << 20;
+const SESSION_MAX_SYNTAX_BYTES = 4 << 20;
+const SESSION_MAX_FACTS_BYTES = 8 << 20;
+
 /** Program identities last across files. One persistent synchronous channel is
  * opened lazily per worker on first type-service use and reused across files. */
 export class WorkerTypeServices {
   private readonly sessions = new Map<string, WorkerSession>();
+  private readonly syntaxBudget = new SharedByteBudget(WORKER_MAX_SYNTAX_BYTES);
+  private readonly factsBudget = new SharedByteBudget(WORKER_MAX_FACTS_BYTES);
   private bridge?: WorkerBridge;
   private active?: ActiveFile;
   private rpcReqBuf?: Uint8Array;
@@ -150,7 +160,9 @@ export class WorkerTypeServices {
     }
   }
 
-  private call(request: TypeServiceWorkerRequest): TypeServiceWorkerResponse {
+  private call(
+    request: TypeServiceWorkerRequest,
+  ): InternalTypeServiceWorkerResponse {
     const active = this.active;
     if (
       !active ||
@@ -370,7 +382,7 @@ export class WorkerTypeServices {
     id: string,
     owner: WorkerSession,
     projection?: string,
-  ): TypeServiceWorkerResponse {
+  ): InternalTypeServiceWorkerResponse {
     if (this.sessions.get(id) !== owner)
       throw new Error('type service session is closed');
     if (owner.client && projection === undefined) return {};
@@ -401,7 +413,13 @@ export class WorkerTypeServices {
             source: file,
             metadataOnly,
           }).source,
-        { maxFactsBytes: 8 << 20, ownedReplies: true },
+        {
+          maxFactsBytes: SESSION_MAX_FACTS_BYTES,
+          maxSyntaxBytes: SESSION_MAX_SYNTAX_BYTES,
+          ownedReplies: true,
+          sharedSyntaxBudget: this.syntaxBudget,
+          sharedFactsBudget: this.factsBudget,
+        },
       );
     }
     return reply;

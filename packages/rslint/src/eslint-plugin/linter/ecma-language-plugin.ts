@@ -40,6 +40,11 @@ import {
 } from '../../languages/js/scope-factory.js';
 import { mergeListeners, visit } from './listener-merge.js';
 import {
+  buildPreparedOptionsTemplate,
+  clonePlainJson,
+  isPlainJson,
+} from './options-defaults.js';
+import {
   createRuleContext,
   type LanguageOptions,
   type ListenerFn,
@@ -189,14 +194,17 @@ type PreparedRuleSlot =
       readonly ruleName: string;
       readonly rule: RuleDefinitionLike;
       readonly config: RuleConfig;
+      readonly plainUserOptions?: boolean;
+      readonly optionsTemplate?: readonly unknown[];
     };
 
 /**
  * Pre-resolved rule context state reusable across every file task sharing an
  * interned `(configKey, cwd, rules)` context. Eliminates per-file
  * `Object.entries(rules)`, `LoadedPlugins.rules` lookups, and `process.cwd()`
- * calls while running the existing per-file `applyOptionDefaults` so plugin
- * option merging, object identity, and dynamic defaults match ESLint v10.
+ * calls, and caches plain-JSON option templates when rule metadata is
+ * provably immutable plain JSON (falling back to per-file `applyOptionDefaults`
+ * for mutable, prototype-inherited, or identity-preserving defaults).
  */
 export interface PreparedLintContext {
   readonly cwd: string;
@@ -207,9 +215,31 @@ export function prepareLintContext(
   seed: LintContextSeed,
   loadedPlugins: LoadedPlugins,
 ): PreparedLintContext {
+  const ruleSlots: PreparedRuleSlot[] = [];
+  for (const slot of resolveRuleSlots(seed, loadedPlugins)) {
+    if (slot.kind === 'missing') {
+      ruleSlots.push(slot);
+      continue;
+    }
+    const userOptions = slot.config.options ?? [];
+    const plainUserOptions = isPlainJson(userOptions);
+    const optionsTemplate = buildPreparedOptionsTemplate(
+      slot.rule,
+      userOptions,
+      plainUserOptions,
+    );
+    ruleSlots.push({
+      kind: 'resolved',
+      ruleName: slot.ruleName,
+      rule: slot.rule,
+      config: slot.config,
+      plainUserOptions,
+      optionsTemplate,
+    });
+  }
   return {
     cwd: seed.cwd || process.cwd(),
-    ruleSlots: Array.from(resolveRuleSlots(seed, loadedPlugins)),
+    ruleSlots,
   };
 }
 
@@ -522,12 +552,18 @@ function lintFileBody(
       continue;
     }
     const { rule: ruleAny, config } = slot;
+    const precomputedOptions =
+      slot.optionsTemplate !== undefined
+        ? (clonePlainJson(slot.optionsTemplate) as unknown[])
+        : undefined;
     const ctx = createRuleContext({
       ruleName,
       filePath: fileInput.filePath,
       cwd: prepared ? context.cwd : context.seed.cwd,
       userOptions: config.options ?? [],
       sharedJsonOptions: prepared,
+      plainUserOptions: slot.plainUserOptions,
+      precomputedOptions,
       schema: ruleAny.meta?.schema as never,
       defaultOptions: ruleAny.meta?.defaultOptions,
       settings: fileInput.settings ?? {},
@@ -671,6 +707,10 @@ function lintFileBody(
     },
   });
   result.cancelled = visitResult.cancelled;
+  if (result.cancelled) {
+    // Discard partial diagnostics and fixes from a cancelled traversal.
+    return result;
+  }
 
   // ── 6. drain diagnostics ─────────────────────────────────────────
   //

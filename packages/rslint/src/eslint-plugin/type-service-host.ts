@@ -12,12 +12,14 @@ import {
   typeReplyPackets,
 } from '../languages/js/type-service-codec.js';
 import type {
+  InternalTypeServiceWorkerResponse,
   TypeServiceHostRequest,
-  TypeServiceHostResponse,
-  TypeServiceHostTransport,
   TypeServiceWorkerRequest,
-  TypeServiceWorkerResponse,
 } from './plugin/type-service-protocol.js';
+import type {
+  InternalTypeServiceHostResponse,
+  InternalTypeServiceHostTransport,
+} from '../service/plugin-type-service-protocol.js';
 import { recordReplyTransfers } from './type-service-bridge.js';
 
 const MAX_SESSION_CACHE_BYTES = 8 << 20;
@@ -128,20 +130,33 @@ async function awaitWithSignal<T>(
 
 function extractProjection(
   requested: string | undefined,
-  result: TypeServiceHostResponse | undefined,
+  result: InternalTypeServiceHostResponse | undefined,
   assumeTransportOwned: boolean,
   transfers: Uint8Array[],
-): TypeServiceWorkerResponse['projection'] {
+): InternalTypeServiceWorkerResponse['projection'] {
   const projection = result?.projection;
   if (requested !== undefined && !projection) {
     throw new Error('missing type service projection');
   }
   if (!projection) return undefined;
-  const { tree: rawTree, ...rest } = projection;
-  const tree = treeBytes(rawTree, assumeTransportOwned);
+  const tree = treeBytes(projection.tree, assumeTransportOwned);
   if (tree.transferable) {
     transfers.push(tree.bytes);
   }
+  if ('originsBinary' in projection) {
+    const originsBinary = treeBytes(
+      projection.originsBinary,
+      assumeTransportOwned,
+    );
+    if (originsBinary.transferable) {
+      transfers.push(originsBinary.bytes);
+    }
+    return {
+      tree: tree.bytes,
+      originsBinary: originsBinary.bytes,
+    };
+  }
+  const { tree: _rawTree, ...rest } = projection;
   return {
     ...rest,
     tree: tree.bytes,
@@ -176,11 +191,11 @@ export class PluginTypeServices {
     owner: Session,
     syntaxOnly: boolean | undefined,
     request: TypeServiceHostRequest,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceHostResponse> {
+  ): Promise<InternalTypeServiceHostResponse> {
     this.assertActive(sessionId, owner, syntaxOnly, signal);
-    let result: TypeServiceHostResponse;
+    let result: InternalTypeServiceHostResponse;
     try {
       result = await awaitWithSignal(transport(request, signal), signal);
     } catch (error) {
@@ -206,9 +221,9 @@ export class PluginTypeServices {
     owner: Session,
     syntaxOnly: boolean | undefined,
     request: TypeServiceHostRequest,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceHostResponse> {
+  ): Promise<InternalTypeServiceHostResponse> {
     if (syntaxOnly) {
       return this.send(sessionId, owner, true, request, transport, signal);
     }
@@ -334,7 +349,7 @@ export class PluginTypeServices {
     sessionId: string,
     generation: number,
     owner: Session,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
   ): Promise<ActiveSession> {
     if (owner.active) return owner.active;
@@ -409,9 +424,9 @@ export class PluginTypeServices {
     active: ActiveSession,
     request: TypeServiceHostRequest,
     queries: readonly TypeServiceQuery[],
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     signal: AbortSignal,
-  ): Promise<TypeServiceWorkerResponse> {
+  ): Promise<InternalTypeServiceWorkerResponse> {
     const resolved = new Array<Uint8Array>(queries.length);
     const missingIndices: number[] = [];
     const missingQueries: TypeServiceQuery[] = [];
@@ -455,9 +470,9 @@ export class PluginTypeServices {
   async query(
     { syntaxOnly, ...request }: TypeServiceWorkerRequest,
     signal: AbortSignal,
-    transport: TypeServiceHostTransport,
+    transport: InternalTypeServiceHostTransport,
     assumeTransportOwnedTrees = false,
-  ): Promise<TypeServiceWorkerResponse> {
+  ): Promise<InternalTypeServiceWorkerResponse> {
     if (this.closed) throw closedError();
     if (signal.aborted) throw signalError(signal);
 
@@ -532,7 +547,7 @@ export class PluginTypeServices {
             : undefined;
           this.assertActive(request.session, owner, false, signal);
           const transfers: Uint8Array[] = [];
-          const reply: TypeServiceWorkerResponse = {
+          const reply: InternalTypeServiceWorkerResponse = {
             descriptor: active.descriptor,
             projection: extractProjection(
               request.projection,
@@ -568,7 +583,7 @@ export class PluginTypeServices {
         throw new Error('missing or foreign type service descriptor');
       }
       const transfers: Uint8Array[] = [];
-      const reply: TypeServiceWorkerResponse = {
+      const reply: InternalTypeServiceWorkerResponse = {
         descriptor: request.open
           ? syntaxOnly
             ? result.descriptor
@@ -601,7 +616,7 @@ export class PluginTypeServices {
       const tree = rawTree
         ? treeBytes(rawTree, assumeTransportOwnedTrees)
         : undefined;
-      const reply: TypeServiceWorkerResponse = {
+      const reply: InternalTypeServiceWorkerResponse = {
         source: {
           fileName: rawSource.fileName,
           path: rawSource.path,

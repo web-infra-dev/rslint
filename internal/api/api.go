@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -70,6 +71,8 @@ const Version = "6.0.0"
 
 const CapabilityReversePluginLint = "reversePluginLint"
 const CapabilityReverseConfigLoad = "reverseConfigLoadV1"
+const CapabilityCompactPluginBatch = "compactPluginBatchV1"
+const CapabilityBinaryTypeOrigins = "binaryTypeOriginsV1"
 
 // HandshakeRequest represents a handshake request
 type HandshakeRequest struct {
@@ -265,6 +268,32 @@ func (requester serviceRequester) PeerSupportsCapability(capability string) bool
 	return ok
 }
 
+type peerCapabilitiesContextKey struct{}
+
+// WithPeerCapabilities returns a context carrying a snapshot of the peer's
+// negotiated capabilities for concurrent handlers such as HandlePluginTypeServices.
+func WithPeerCapabilities(ctx context.Context, capabilities map[string]struct{}) context.Context {
+	if len(capabilities) == 0 {
+		return ctx
+	}
+	copied := make(map[string]struct{}, len(capabilities))
+	for capability := range capabilities {
+		copied[capability] = struct{}{}
+	}
+	return context.WithValue(ctx, peerCapabilitiesContextKey{}, copied)
+}
+
+// PeerSupportsCapabilityFromContext reports whether the peer capability set
+// attached to ctx includes capability.
+func PeerSupportsCapabilityFromContext(ctx context.Context, capability string) bool {
+	if ctx == nil {
+		return false
+	}
+	caps, _ := ctx.Value(peerCapabilitiesContextKey{}).(map[string]struct{})
+	_, ok := caps[capability]
+	return ok
+}
+
 // BidirectionalHandler is an optional extension to Handler. Existing handlers
 // continue to receive HandleLint; handlers that implement this interface also
 // receive the request context and reverse-RPC transport.
@@ -295,9 +324,10 @@ type Service struct {
 	// Preserve the old service's one-at-a-time inbound handling. Channel keeps
 	// reading while this lock is held, so reverse responses are still routed and
 	// a lint handler can synchronously await pluginLint without deadlocking.
-	handlerMu        sync.Mutex
-	handshakeOK      bool
-	peerCapabilities map[string]struct{}
+	handlerMu              sync.Mutex
+	handshakeOK            bool
+	peerCapabilities       map[string]struct{}
+	peerCapabilitiesAtomic atomic.Pointer[map[string]struct{}]
 
 	exitRequested bool
 	exitReply     chan *ipc.ResponseReceipt
@@ -355,6 +385,9 @@ func (s *Service) channelResult() error {
 func (s *Service) handleInbound(ctx context.Context, msg *ipc.Message) (any, error) {
 	if msg.Kind == KindTypeService {
 		if handler, ok := s.handler.(PluginTypeServiceHandler); ok {
+			if caps := s.peerCapabilitiesAtomic.Load(); caps != nil {
+				ctx = WithPeerCapabilities(ctx, *caps)
+			}
 			return handler.HandlePluginTypeServices(ctx, msg)
 		}
 		return nil, errors.New("API handler does not support plugin type services")
@@ -369,16 +402,22 @@ func (s *Service) handleInbound(ctx context.Context, msg *ipc.Message) (any, err
 			return nil, fmt.Errorf("failed to parse handshake request: %w", err)
 		}
 		s.handshakeOK = req.Version == Version
-		s.peerCapabilities = make(map[string]struct{}, len(req.Capabilities))
+		caps := make(map[string]struct{}, len(req.Capabilities))
 		for _, capability := range req.Capabilities {
-			s.peerCapabilities[capability] = struct{}{}
+			caps[capability] = struct{}{}
 		}
+		s.peerCapabilities = caps
+		s.peerCapabilitiesAtomic.Store(&caps)
 		var capabilities []string
 		if _, ok := s.handler.(BidirectionalHandler); ok {
-			capabilities = []string{
+			capabilities = append(capabilities,
 				CapabilityReversePluginLint,
 				CapabilityReverseConfigLoad,
-			}
+				CapabilityCompactPluginBatch,
+			)
+		}
+		if _, ok := s.handler.(PluginTypeServiceHandler); ok {
+			capabilities = append(capabilities, CapabilityBinaryTypeOrigins)
 		}
 		return HandshakeResponse{
 			Version:      Version,

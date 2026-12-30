@@ -20,13 +20,23 @@ import {
   buildPluginLintResult,
   type EslintPluginLintRequest,
   type EslintPluginLintResult,
+  type NativeEslintPluginLintRequest,
 } from './plugin/plugin-lint-protocol.js';
 import type { ConfigDescriptor } from './types.js';
 import type { ByteInput, RpcHostChannel } from '../native/types.js';
 import { PluginTypeServices } from './type-service-host.js';
-import type { TypeServiceHostTransport } from './plugin/type-service-protocol.js';
+import { decodeBinaryOriginsToTables } from '../languages/js/type-service-origins-binary.js';
+import type {
+  InternalTypeServiceWorkerResponse,
+  TypeServiceHostTransport,
+  TypeServiceWorkerResponse,
+} from './plugin/type-service-protocol.js';
+import type { InternalTypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
 import { resolvePluginAttachments } from './plugin/attachments.js';
-import type { WorkerTypeTransport } from './type-service-bridge.js';
+import type {
+  InternalWorkerTypeTransport,
+  WorkerTypeTransport,
+} from './type-service-bridge.js';
 
 export interface PluginLintHost {
   /**
@@ -51,6 +61,12 @@ export interface PluginLintHost {
  * editor-facing `PluginLintHost` contract remains unchanged.
  */
 export interface CliPluginLintHost extends PluginLintHost {
+  lint(
+    req: NativeEslintPluginLintRequest,
+    signal?: AbortSignal,
+    attachments?: readonly ByteInput[],
+    typeServices?: InternalTypeServiceHostTransport,
+  ): Promise<EslintPluginLintResult>;
   prewarm(expectedFiles: number): void;
 }
 
@@ -90,7 +106,30 @@ export async function createPluginLintHostWithRpc(
   return createHost('native', configs, onLog, singleThreaded, rpcChannel);
 }
 
-type NativeLintRequest = EslintPluginLintRequest & { ruleContextId?: string };
+function toPublicWorkerResponse(
+  reply: InternalTypeServiceWorkerResponse,
+): TypeServiceWorkerResponse {
+  const { projection, ...rest } = reply;
+  if (!projection) return rest;
+  if ('originsBinary' in projection) {
+    return {
+      ...rest,
+      projection: {
+        ...decodeBinaryOriginsToTables(projection.originsBinary),
+        tree: projection.tree,
+      },
+    };
+  }
+  const origins = Array.isArray(projection.origins)
+    ? projection.origins
+    : Array.from(projection.origins);
+  return {
+    ...rest,
+    projection: { ...projection, origins },
+  };
+}
+
+type NativeLintRequest = NativeEslintPluginLintRequest;
 
 async function createHost(
   source: 'public' | 'native',
@@ -172,13 +211,29 @@ async function createHost(
           if (signal?.aborted) pool.cancelTask(taskId);
         };
         const nativeOwnedTrees = source === 'native';
-        const query: WorkerTypeTransport | undefined = transport
+        const query: InternalWorkerTypeTransport | undefined = transport
           ? async (request, taskSignal) =>
               types.query(request, taskSignal, transport, nativeOwnedTrees)
           : undefined;
-        const results = await (ruleContextId
-          ? enqueueLintBatch(pool, tasks, ruleContextId, onDispatch, query)
-          : pool.lintBatch(tasks, onDispatch, query));
+        const useEnqueue =
+          ruleContextId !== undefined ||
+          Object.getPrototypeOf(pool) === WorkerPool.prototype;
+        let results;
+        if (useEnqueue) {
+          results = await enqueueLintBatch(
+            pool,
+            tasks,
+            ruleContextId,
+            onDispatch,
+            query,
+          );
+        } else {
+          const publicQuery: WorkerTypeTransport | undefined = query
+            ? async (request, taskSignal) =>
+                toPublicWorkerResponse(await query(request, taskSignal))
+            : undefined;
+          results = await pool.lintBatch(tasks, onDispatch, publicQuery);
+        }
         return buildPluginLintResult(results);
       } finally {
         signal?.removeEventListener('abort', onAbort);

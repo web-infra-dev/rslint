@@ -1334,4 +1334,128 @@ export default [
       await cleanupTempDir(dialect.dir);
     }
   });
+
+  test('context.languageOptions.globals mutations stay isolated across flat-config entries sharing identical globals', async () => {
+    const isolationPlugin = `export default {
+  rules: {
+    'mutate-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            context.languageOptions.globals.fromFirst = 'readonly';
+            const scope = context.sourceCode.getScope(node);
+            if (!scope.set.has('fromFirst')) {
+              context.report({ node, message: 'rule-A did not see own mutation in getScope' });
+            }
+          },
+        };
+      },
+    },
+    'inspect-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            const leakedInObj = 'fromFirst' in context.languageOptions.globals;
+            const scope = context.sourceCode.getScope(node);
+            const leakedInScope = scope.set.has('fromFirst');
+            if (leakedInObj || leakedInScope) {
+              context.report({
+                node,
+                message: 'leaked obj=' + leakedInObj + ' scope=' + leakedInScope,
+              });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const run = await lint(
+      {
+        'iso-plugin.mjs': isolationPlugin,
+        'rslint.config.mjs': `import isoPlugin from './iso-plugin.mjs';
+const sharedGlobals = { AppGlobal: 'readonly', ExtraOne: 'writable' };
+export default [
+  {
+    files: ['a*.js'],
+    languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: sharedGlobals },
+    plugins: { iso: isoPlugin },
+    rules: { 'iso/mutate-globals': 'error' },
+  },
+  {
+    files: ['b*.js'],
+    languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: sharedGlobals },
+    plugins: { iso: isoPlugin },
+    rules: { 'iso/inspect-globals': 'error' },
+  },
+];
+`,
+        'a1.js': 'export const a1 = 1;\n',
+        'a2.js': 'export const a2 = 2;\n',
+        'b1.js': 'export const b1 = 1;\n',
+        'b2.js': 'export const b2 = 2;\n',
+      },
+      ['--singleThreaded', 'a1.js', 'a2.js', 'b1.js', 'b2.js'],
+    );
+    try {
+      expect(run.exitCode).toBe(0);
+      expect(run.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(run.dir);
+    }
+  });
+
+  test('rules can structuredClone(context.languageOptions.globals) on single-file and multi-file runs', async () => {
+    const clonePlugin = `export default {
+  rules: {
+    'clone-globals': {
+      create(context) {
+        return {
+          Program(node) {
+            const cloned = structuredClone(context.languageOptions.globals);
+            if (cloned?.AppGlobal !== 'readonly') {
+              context.report({ node, message: 'unexpected cloned globals' });
+            }
+          },
+        };
+      },
+    },
+  },
+};
+`;
+    const files = {
+      'clone-plugin.mjs': clonePlugin,
+      'rslint.config.mjs': `import clonePlugin from './clone-plugin.mjs';
+export default [
+  {
+    files: ['**/*.js'],
+    languageOptions: {
+      ecmaVersion: 2024,
+      sourceType: 'module',
+      globals: { AppGlobal: 'readonly', ExtraOne: 'writable' },
+    },
+    plugins: { clone: clonePlugin },
+    rules: { 'clone/clone-globals': 'error' },
+  },
+];
+`,
+      'a.js': 'export const a = 1;\n',
+      'b.js': 'export const b = 2;\n',
+    };
+    const single = await lint(files, ['--singleThreaded', 'a.js']);
+    try {
+      expect(single.exitCode).toBe(0);
+      expect(single.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(single.dir);
+    }
+    const multi = await lint(files, ['--singleThreaded', 'a.js', 'b.js']);
+    try {
+      expect(multi.exitCode).toBe(0);
+      expect(multi.diags).toEqual([]);
+    } finally {
+      await cleanupTempDir(multi.dir);
+    }
+  });
 });

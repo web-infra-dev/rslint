@@ -96,13 +96,20 @@ export interface TaggedListenerMap {
  */
 interface EsqSelector {
   type: string;
-  value?: string;
+  value?: string | { type: string; value?: unknown };
   name?: string;
+  operator?: string;
   selectors?: EsqSelector[];
   left?: EsqSelector;
   right?: EsqSelector;
   subject?: boolean;
 }
+
+type NodePredicate = (node: ESTreeNode) => boolean;
+type FastMatcher = (
+  node: ESTreeNode,
+  ancestry: readonly ESTreeNode[],
+) => boolean;
 
 /**
  * Compiled `:has(...)` clause extracted out of a parsed `esquery` selector.
@@ -149,8 +156,10 @@ interface CompiledSelectorMetadata {
   readonly anchorTypes: readonly string[] | null;
   /** True when node-type bucketing already guarantees a 100% match. */
   readonly alwaysMatches: boolean;
-  /** True when `esquery.matches` reads the `ancestry` array for this selector. */
+  /** True when `esquery.matches` or `fastMatch` reads `ancestry`. */
   readonly usesAncestry: boolean;
+  /** Exact fast-path predicate for simple attributes and 1-level `Parent > Child`. */
+  readonly fastMatch: FastMatcher | null;
   /** Extracted `:has(...)` clauses owned by this compiled selector. */
   readonly hasClauses: readonly CompiledHasClause[];
 }
@@ -213,6 +222,9 @@ function compileSelector(raw: string): SelectorCompilation {
   const anchorTypes = anchors == null ? null : Object.freeze([...anchors]);
   const alwaysMatches = isAlwaysMatchingSelector(selector);
   const usesAncestry = alwaysMatches ? false : selectorUsesAncestry(selector);
+  const fastMatch = alwaysMatches
+    ? null
+    : compileFastMatcher(selector, anchorTypes);
 
   const rawHasClauses: CompiledHasClause[] = [];
   selector = rewriteHasSelectors(selector, rawHasClauses);
@@ -233,8 +245,194 @@ function compileSelector(raw: string): SelectorCompilation {
     anchorTypes,
     alwaysMatches,
     usesAncestry,
+    fastMatch,
     hasClauses,
   });
+}
+
+function getAttrPath(obj: unknown, path: readonly string[]): unknown {
+  let cur: unknown = obj;
+  for (let i = 0; i < path.length; i++) {
+    if (cur == null) return cur;
+    cur = (cur as Record<string, unknown>)[path[i]];
+  }
+  return cur;
+}
+
+function compileAttrReader(
+  path: readonly string[],
+): (node: ESTreeNode) => unknown {
+  if (path.length === 1) {
+    const k0 = path[0];
+    return (node) => (node as Record<string, unknown>)[k0];
+  }
+  if (path.length === 2) {
+    const k0 = path[0];
+    const k1 = path[1];
+    return (node) => {
+      const v0 = (node as Record<string, unknown>)[k0];
+      return v0 == null ? v0 : (v0 as Record<string, unknown>)[k1];
+    };
+  }
+  if (path.length === 3) {
+    const k0 = path[0];
+    const k1 = path[1];
+    const k2 = path[2];
+    return (node) => {
+      const v0 = (node as Record<string, unknown>)[k0];
+      if (v0 == null) return v0;
+      const v1 = (v0 as Record<string, unknown>)[k1];
+      return v1 == null ? v1 : (v1 as Record<string, unknown>)[k2];
+    };
+  }
+  return (node) => getAttrPath(node, path);
+}
+
+function compileLiteralComparator(
+  rawLiteral: unknown,
+  negate: boolean,
+): (actual: unknown) => boolean {
+  // Exact esquery semantics: `"".concat(selector.value.value) === "".concat(actual)`.
+  const expectedStr = ''.concat(rawLiteral as string);
+  const expectedBool =
+    expectedStr === 'true' ? true : expectedStr === 'false' ? false : undefined;
+  const expectedNum = typeof rawLiteral === 'number' ? rawLiteral : undefined;
+
+  let equals: (v: unknown) => boolean;
+  if (expectedBool !== undefined) {
+    equals = (v) => {
+      if (v === expectedBool) return true;
+      if (typeof v === 'boolean' || v === undefined || v === null) return false;
+      if (typeof v === 'string') return v === expectedStr;
+      return ''.concat(v as string) === expectedStr;
+    };
+  } else if (expectedNum !== undefined) {
+    equals = (v) => {
+      if (v === expectedNum) return true;
+      if (typeof v === 'number' || v === undefined || v === null) return false;
+      if (typeof v === 'string') return v === expectedStr;
+      return ''.concat(v as string) === expectedStr;
+    };
+  } else {
+    const matchUndefined = expectedStr === 'undefined';
+    const matchNull = expectedStr === 'null';
+    equals = (v) => {
+      if (v === expectedStr) return true;
+      if (typeof v === 'string') return false;
+      if (v === undefined) return matchUndefined;
+      if (v === null) return matchNull;
+      return ''.concat(v as string) === expectedStr;
+    };
+  }
+  return negate ? (v) => !equals(v) : equals;
+}
+
+function compileNodePredicate(
+  sel: EsqSelector | undefined,
+  exactBucketAnchor: string | null,
+): NodePredicate | null {
+  if (!sel || sel.subject) return null;
+  switch (sel.type) {
+    case 'wildcard':
+      return () => true;
+    case 'identifier': {
+      if (typeof sel.value !== 'string') return null;
+      if (exactBucketAnchor !== null && sel.value === exactBucketAnchor) {
+        return () => true;
+      }
+      const exact = sel.value;
+      const lower = exact.toLowerCase();
+      return (node) => node.type === exact || node.type.toLowerCase() === lower;
+    }
+    case 'attribute': {
+      if (typeof sel.name !== 'string' || sel.name.length === 0) return null;
+      const path = sel.name.split('.');
+      const read = compileAttrReader(path);
+      if (sel.operator === undefined) {
+        return (node) => read(node) != null;
+      }
+      if (
+        (sel.operator === '=' || sel.operator === '!=') &&
+        sel.value !== null &&
+        typeof sel.value === 'object' &&
+        sel.value.type === 'literal'
+      ) {
+        const cmp = compileLiteralComparator(
+          sel.value.value,
+          sel.operator === '!=',
+        );
+        return (node) => cmp(read(node));
+      }
+      return null;
+    }
+    case 'compound': {
+      const subs = sel.selectors;
+      if (!Array.isArray(subs) || subs.length === 0) return null;
+      const predicates: NodePredicate[] = [];
+      for (let i = 0; i < subs.length; i++) {
+        const sub = subs[i];
+        if (
+          exactBucketAnchor !== null &&
+          sub.type === 'identifier' &&
+          !sub.subject &&
+          sub.value === exactBucketAnchor
+        ) {
+          // Node type already matched by `esqueryByType` bucket lookup.
+          continue;
+        }
+        const predicate = compileNodePredicate(sub, null);
+        if (predicate === null) return null;
+        predicates.push(predicate);
+      }
+      if (predicates.length === 0) return () => true;
+      if (predicates.length === 1) return predicates[0];
+      if (predicates.length === 2) {
+        const p0 = predicates[0];
+        const p1 = predicates[1];
+        return (node) => p0(node) && p1(node);
+      }
+      return (node) => {
+        for (let i = 0; i < predicates.length; i++) {
+          if (!predicates[i](node)) return false;
+        }
+        return true;
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Compile exact fast-path matchers for:
+ *   1. Simple attribute/type compounds (`Type[a.b="x"]`, `Type[flag=true]`,
+ *      `Type[prop]`, `Type[a!=false]`, `[prop="x"]`, etc.)
+ *   2. 1-level child combinators (`Parent > Child`, `Parent[a] > Child[b="x"]`)
+ *      reading `ancestry[ancestry.length - 1]` directly without reversing or
+ *      slicing `ancestry`.
+ *
+ * Returns `null` for all other selectors, which delegate to `esquery.matches`.
+ */
+function compileFastMatcher(
+  sel: EsqSelector,
+  anchorTypes: readonly string[] | null,
+): FastMatcher | null {
+  if (sel.subject) return null;
+  const exactBucketAnchor =
+    anchorTypes !== null && anchorTypes.length === 1 ? anchorTypes[0] : null;
+  if (sel.type === 'child') {
+    const rightPred = compileNodePredicate(sel.right, exactBucketAnchor);
+    if (rightPred === null) return null;
+    const leftPred = compileNodePredicate(sel.left, null);
+    if (leftPred === null) return null;
+    return (node, ancestry) => {
+      const len = ancestry.length;
+      return len > 0 && rightPred(node) && leftPred(ancestry[len - 1]);
+    };
+  }
+  const nodePred = compileNodePredicate(sel, exactBucketAnchor);
+  if (nodePred === null) return null;
+  return (node) => nodePred(node);
 }
 
 /**
@@ -433,8 +631,10 @@ interface EsqEntry {
   isSimple: boolean;
   /** True when dispatch bucketing guarantees a match with no `esquery.matches` call. */
   alwaysMatches: boolean;
-  /** True when evaluating `selector` via `esquery.matches` reads `ancestry`. */
+  /** True when evaluating `selector` via `esquery.matches` or `fastMatch` reads `ancestry`. */
   usesAncestry: boolean;
+  /** Exact fast-path predicate for simple attributes and 1-level `Parent > Child`. */
+  fastMatch: FastMatcher | null;
   /** Extracted `:has(...)` clauses used by this entry (`[]` when none). */
   hasClauses: readonly CompiledHasClause[];
 }
@@ -568,6 +768,7 @@ export function mergeListeners(
           isSimple: true,
           alwaysMatches: true,
           usesAncestry: false,
+          fastMatch: null,
           hasClauses: EMPTY_HAS_CLAUSES,
         };
       } else {
@@ -590,6 +791,7 @@ export function mergeListeners(
           isSimple: false,
           alwaysMatches: compilation.alwaysMatches,
           usesAncestry: compilation.usesAncestry,
+          fastMatch: compilation.fastMatch,
           hasClauses: compilation.hasClauses,
         };
       }
@@ -1030,14 +1232,17 @@ export function visit(
     if (!entry.alwaysMatches) {
       let matched: boolean;
       try {
-        matched = esquery().matches(
-          node,
-          entry.selector!,
-          entry.usesAncestry ? reversedAncestry() : EMPTY_ANCESTRY,
-          entry.hasClauses.length > 0 && hasEsqueryOptions !== undefined
-            ? hasEsqueryOptions
-            : ESQUERY_OPTIONS,
-        );
+        matched =
+          entry.fastMatch !== null
+            ? entry.fastMatch(node, ancestry)
+            : esquery().matches(
+                node,
+                entry.selector!,
+                entry.usesAncestry ? reversedAncestry() : EMPTY_ANCESTRY,
+                entry.hasClauses.length > 0 && hasEsqueryOptions !== undefined
+                  ? hasEsqueryOptions
+                  : ESQUERY_OPTIONS,
+              );
       } catch (err) {
         if (!errH) return;
         // Different branches of one selector can fail for different reasons.
@@ -1123,9 +1328,14 @@ export function visit(
   // unknown types fall back to `getVisitorKeys` which delegates to
   // `eslint-visitor-keys`'s enumerable-key filter.
   const dfs = (node: ESTreeNode): boolean /* keep going */ => {
-    // Per-node cancel check. The Atomics.load is cheap enough to run
-    // unconditionally, so we don't bother amortizing across node count.
-    if (cancelFlag && Atomics.load(cancelFlag, 0) !== 0) {
+    // Amortize Atomics.load to every 256 visited nodes (still checking at
+    // visitedNodes === 0 so pre-cancelled tasks bail immediately before
+    // firing any listener).
+    if (
+      cancelFlag !== undefined &&
+      (result.visitedNodes & 255) === 0 &&
+      Atomics.load(cancelFlag, 0) !== 0
+    ) {
       result.cancelled = true;
       return false;
     }
@@ -1165,6 +1375,15 @@ export function visit(
   };
 
   dfs(root);
+  // Check cancelFlag once more after traversal so short files (< 256 nodes)
+  // that flip cancelFlag inside a listener still observe cancellation cleanly.
+  if (
+    !result.cancelled &&
+    cancelFlag !== undefined &&
+    Atomics.load(cancelFlag, 0) !== 0
+  ) {
+    result.cancelled = true;
+  }
   reversed.length = 0;
   return result;
 }

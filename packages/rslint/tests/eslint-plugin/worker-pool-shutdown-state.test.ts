@@ -1116,4 +1116,129 @@ describe('Worker rule contexts', () => {
       await cleanupTempDir(dir);
     }
   });
+
+  test('native IPC interns languageOptionsTable and settingsTable per worker across batches without freezing globals', async () => {
+    const dir = fs.mkdtempSync(
+      path.join(os.tmpdir(), 'rslint-worker-env-intern-'),
+    );
+    const configPath = path.join(dir, 'rslint.config.mjs');
+    fs.writeFileSync(
+      configPath,
+      `
+      const check = {
+        create(ctx) {
+          if (ctx.settings.crash) process.exit(1);
+          const frozenGlobals = Object.isFrozen(ctx.languageOptions.globals);
+          // Mutating top-level languageOptions and nested settings must stay file-local.
+          ctx.languageOptions.sourceType = 'commonjs';
+          const ver = ctx.settings.react.version;
+          ctx.settings.react.version = 'mutated';
+          return {
+            Program(node) {
+              const scope = ctx.sourceCode.getScope(node);
+              ctx.report({
+                node,
+                message: [ver, frozenGlobals, scope.set.has('SharedGlobal'), scope.set.has('ExtraGlobal')].join('|'),
+              });
+            },
+          };
+        },
+      };
+      export default [{ plugins: { env: { rules: { check } } } }];
+    `,
+    );
+    const config = [{ configDirectory: dir, configPath }];
+    const frame = makeMinimalProgramFrame(Buffer.alloc(0), 0);
+    const host = await createPluginLintHostWithRpc(config, undefined, true);
+    const sent = rs.spyOn(Worker.prototype, 'postMessage');
+    try {
+      const makeBatch = (count: number) => ({
+        ruleContextId: 'ctx-env',
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'env/check': { options: [] } },
+        languageOptionsTable: [
+          {
+            ecmaVersion: 2024,
+            sourceType: 'module',
+            globals: { SharedGlobal: 'readonly', ExtraGlobal: 'writable' },
+          },
+        ],
+        languageOptionsIds: ['lang-id-1'],
+        settingsTable: [{ react: { version: '19.0' } }],
+        settingsIds: ['settings-id-1'],
+        files: Array.from({ length: count }, (_, i) => ({
+          path: path.join(dir, `f${i}.js`),
+          frameAttachment: 0,
+          configKey: dir,
+          languageOptionsIndex: 0,
+          settingsIndex: 0,
+        })),
+      });
+
+      const first = await host.lint(makeBatch(4), undefined, [frame]);
+      const second = await host.lint(makeBatch(2), undefined, [frame]);
+      for (const res of [...first.results, ...second.results]) {
+        expect(res.parseError).toBeUndefined();
+        expect(res.diagnostics[0]).toMatchObject({
+          message: '19.0|false|true|true',
+        });
+      }
+
+      const taskMessages = sent.mock.calls
+        .map(([m]) => m as Record<string, unknown>)
+        .filter((m) => m.kind === 'task');
+      expect(taskMessages).toHaveLength(6);
+      // Only the very first task registers languageOptions and settings; all 5
+      // subsequent tasks (including across batch 2!) send integer IDs only.
+      expect(taskMessages[0].languageOptionsId).toBe(0);
+      expect(taskMessages[0].registerLanguageOptions).toBeDefined();
+      expect(taskMessages[0].settingsId).toBe(0);
+      expect(taskMessages[0].registerSettings).toBeDefined();
+      for (const msg of taskMessages.slice(1)) {
+        expect(msg.languageOptionsId).toBe(0);
+        expect(msg.registerLanguageOptions).toBeUndefined();
+        expect(msg.settingsId).toBe(0);
+        expect(msg.registerSettings).toBeUndefined();
+        const req = msg.request as Record<string, unknown>;
+        expect(req.languageOptions).toBeUndefined();
+        expect(req.settings).toBeUndefined();
+      }
+
+      // After a worker crash, the replacement worker receives fresh registrations.
+      const crashReq = {
+        ruleContextId: 'ctx-env',
+        cwd: dir,
+        collectFixes: false,
+        rules: { 'env/check': { options: [] } },
+        files: [
+          {
+            path: path.join(dir, 'crash.js'),
+            frameAttachment: 0,
+            configKey: dir,
+            settings: { crash: true },
+          },
+        ],
+      };
+      const crashed = await host.lint(crashReq, undefined, [frame]);
+      expect(crashed.results[0].parseError).toContain('worker_crashed');
+
+      sent.mockClear();
+      const recovered = await host.lint(makeBatch(2), undefined, [frame]);
+      for (const res of recovered.results) {
+        expect(res.diagnostics[0]).toMatchObject({
+          message: '19.0|false|true|true',
+        });
+      }
+      const afterCrash = sent.mock.calls
+        .map(([m]) => m as Record<string, unknown>)
+        .filter((m) => m.kind === 'task');
+      expect(afterCrash[0].registerLanguageOptions).toBeDefined();
+      expect(afterCrash[1].registerLanguageOptions).toBeUndefined();
+    } finally {
+      sent.mockRestore();
+      await host.shutdown();
+      await cleanupTempDir(dir);
+    }
+  });
 });

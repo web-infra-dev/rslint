@@ -6,6 +6,7 @@ import {
   BRIDGE_STATE_ERROR,
   BRIDGE_STATE_IDX,
   BRIDGE_WAKE_IDX,
+  type InternalTypeServiceWorkerResponse,
   type OpenTypeServiceBridge,
   type TypeServiceBridgeReplyEnvelope,
   type TypeServiceBridgeRequestEnvelope,
@@ -18,11 +19,20 @@ export type WorkerTypeTransport = (
   signal: AbortSignal,
 ) => Promise<TypeServiceWorkerResponse>;
 
+/**
+ * Internal worker transport allowing binary "RTO1" `originsBinary` replies.
+ * Kept strictly off the public `WorkerPool.lintBatch` signature.
+ */
+export type InternalWorkerTypeTransport = (
+  request: TypeServiceWorkerRequest,
+  signal: AbortSignal,
+) => Promise<InternalTypeServiceWorkerResponse>;
+
 export interface BridgeTaskContext {
   readonly taskId: number;
   readonly cancelled: boolean;
   readonly typeSession?: string;
-  readonly typeServices?: WorkerTypeTransport;
+  readonly typeServices?: InternalWorkerTypeTransport;
 }
 
 function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
@@ -30,12 +40,12 @@ function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
 }
 
 const replyTransferLists = new WeakMap<
-  TypeServiceWorkerResponse,
+  InternalTypeServiceWorkerResponse,
   ArrayBuffer[]
 >();
 
 /**
- * Record transfer metadata for a host-owned `TypeServiceWorkerResponse` at
+ * Record transfer metadata for a host-owned `InternalTypeServiceWorkerResponse` at
  * construction time so `HostTypeBridge` can transfer its exclusively owned
  * backing `ArrayBuffer`s zero-copy without inspecting arbitrary caller-owned
  * replies before `MessagePort.postMessage`.
@@ -45,10 +55,9 @@ const replyTransferLists = new WeakMap<
  * transport reply) — never on arbitrary `Uint8Array`s supplied by public
  * transports or cached packets.
  */
-export function recordReplyTransfers(
-  reply: TypeServiceWorkerResponse,
-  buffers: readonly Uint8Array[],
-): TypeServiceWorkerResponse {
+export function recordReplyTransfers<
+  T extends InternalTypeServiceWorkerResponse,
+>(reply: T, buffers: readonly Uint8Array[]): T {
   let transfer: ArrayBuffer[] | undefined;
   for (const buf of buffers) {
     // Only transfer standalone, non-resizable ArrayBuffers explicitly owned by
@@ -76,7 +85,7 @@ export function recordReplyTransfers(
 }
 
 function takeTransferList(
-  result: TypeServiceWorkerResponse | undefined,
+  result: InternalTypeServiceWorkerResponse | undefined,
 ): ArrayBuffer[] | undefined {
   if (!result || typeof result !== 'object') return undefined;
   const transfer = replyTransferLists.get(result);

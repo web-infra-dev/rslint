@@ -1,7 +1,17 @@
 import { describe, expect, test } from 'rstack/test';
 
 import { RSLintService } from '../src/service/service.js';
-import { API_REVERSE_CONFIG_LOAD_CAPABILITY } from '../src/service/protocol.js';
+import {
+  API_BINARY_TYPE_ORIGINS_CAPABILITY,
+  API_COMPACT_PLUGIN_BATCH_CAPABILITY,
+  API_REVERSE_CONFIG_LOAD_CAPABILITY,
+  API_REVERSE_PLUGIN_LINT_CAPABILITY,
+} from '../src/service/protocol.js';
+import { enableCompactPluginWire } from '../src/service/compact-wire.js';
+import {
+  resolveNativeTypeServiceReply,
+  resolveTypeServiceReply,
+} from '../src/internal/plugin-type-service.js';
 import { normalizeWindowsRootKey, projectFix } from '../src/api/rslint.js';
 import type { IpcAttachment } from '../src/ipc/protocol.js';
 import type {
@@ -516,5 +526,141 @@ describe('Rslint API fix projection and Windows root key normalization', () => {
     expect(normalizeWindowsRootKey('C:\\Repo\\Src\\a.ts', false)).toBe(
       'C:\\Repo\\Src\\a.ts',
     );
+  });
+});
+
+describe('Compact plugin wire capability negotiation & public queryPluginTypes decoding', () => {
+  test('enableCompactPluginWire advertises compact wire capabilities while tolerating legacy reversePluginLint-only peers', async () => {
+    const backend = new ReverseLintBackend();
+    const service = new RSLintService(backend);
+    enableCompactPluginWire(service);
+    try {
+      await service.lint(
+        { files: ['a.ts'] },
+        { pluginLint: () => ({ diagnostics: [] }) },
+      );
+      expect(backend.handshakes).toEqual([
+        [
+          API_REVERSE_PLUGIN_LINT_CAPABILITY,
+          API_COMPACT_PLUGIN_BATCH_CAPABILITY,
+          API_BINARY_TYPE_ORIGINS_CAPABILITY,
+        ],
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
+
+  test('public resolveTypeServiceReply and RSLintService.queryPluginTypes return decoded origins/reverse/aliases', async () => {
+    // Build a valid RTO1 little-endian binary origin payload:
+    // origins=[0, 7, 11], dense reverse=[0,..,7:1,..,11:2], firstTokens={2:9},
+    // aliases=[{10, 2, 2, 0, 5}], sequenceMembers={2:[1, 2]}, chainAliases=[{20, 7, 1, 0, 3}]
+    const words = [
+      0x314f5452, // "RTO1"
+      1, // flags: dense reverse
+      3, // originsLen
+      12, // reverseDenseLen
+      1, // firstTokensCount
+      1, // aliasesCount
+      1, // sequenceMembersGroups
+      1, // chainAliasesCount
+      // origins
+      0,
+      7,
+      11,
+      // dense reverse (indices 0..11)
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      2,
+      // firstTokens: (estreeId=2, firstTokenOf=9)
+      2,
+      9,
+      // aliases: (index=10, sequence=2, count=2, start=0, end=5)
+      10,
+      2,
+      2,
+      0,
+      5,
+      // sequenceMembers: seqId=2, count=2, [1, 2]
+      2,
+      2,
+      1,
+      2,
+      // chainAliases: (index=20, origin=7, expression=1, start=0, end=3)
+      20,
+      7,
+      1,
+      0,
+      3,
+    ];
+    const originsBuf = Buffer.alloc(words.length * 4);
+    for (let i = 0; i < words.length; i++) {
+      originsBuf.writeUInt32LE(words[i], i * 4);
+    }
+    const treeBuf = Buffer.from([1, 2, 3, 4]);
+    const ipcReply = {
+      id: 1,
+      kind: 'response',
+      data: {
+        projection: { treeAttachment: 0, originsAttachment: 1 },
+      },
+      attachments: [treeBuf, originsBuf],
+    };
+
+    // Internal native resolver keeps zero-copy originsBinary.
+    const internalResolved = resolveNativeTypeServiceReply(ipcReply);
+    expect(internalResolved.projection).toBeDefined();
+    expect(
+      internalResolved.projection &&
+        'originsBinary' in internalResolved.projection,
+    ).toBe(true);
+
+    // Public resolver + RSLintService.queryPluginTypes always decode to full
+    // required origins, reverse, and aliases (never originsBinary-only).
+    const publicResolved = resolveTypeServiceReply(ipcReply);
+    expect(publicResolved.projection).toEqual({
+      tree: treeBuf,
+      origins: [0, 7, 11],
+      reverse: { '7': 1, '11': 2 },
+      firstTokens: { 2: 9 },
+      aliases: [{ index: 10, sequence: 2, count: 2, start: 0, end: 5 }],
+      sequenceMembers: { 2: [1, 2] },
+      chainAliases: [{ index: 20, origin: 7, expression: 1, start: 0, end: 3 }],
+    });
+    expect('originsBinary' in (publicResolved.projection ?? {})).toBe(false);
+
+    // Verify through RSLintService.queryPluginTypes during an active pluginLint.
+    const backend = new ReverseLintBackend();
+    backend.queryPluginTypes = async () => resolveTypeServiceReply(ipcReply);
+    const service = new RSLintService(backend);
+    try {
+      let queriedProjection: unknown;
+      await service.lint(
+        { files: ['a.ts'] },
+        {
+          pluginLint: async () => {
+            const reply = await service.queryPluginTypes({
+              session: 's1',
+              generation: 1,
+              projection: 'a.ts',
+            });
+            queriedProjection = reply.projection;
+            return { diagnostics: [] };
+          },
+        },
+      );
+      expect(queriedProjection).toEqual(publicResolved.projection);
+    } finally {
+      await service.close();
+    }
   });
 });

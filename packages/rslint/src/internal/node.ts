@@ -7,9 +7,11 @@ import { registerServiceRpcOpener } from '../ipc/rpc-transport.js';
 export { readAttachmentBytes } from '../ipc/memory-transport.js';
 export type { ByteInput } from '../native/types.js';
 import {
+  resolveNativeTypeServiceReply,
   resolveTypeServiceReply,
   type NativeTypeServiceResponse,
 } from '../internal/plugin-type-service.js';
+import { registerBackendNativeTypeQuerier } from '../service/compact-wire.js';
 import type { TypeServiceHostRequest } from '../service/plugin-type-service-protocol.js';
 import { resolveRslintBinary } from './resolve-binary.js';
 import type {
@@ -84,6 +86,22 @@ export class NodeRslintService implements RslintServiceInterface {
       this.updateLoopActivity();
       try {
         return await this.client.ensureRpcOpen();
+      } finally {
+        this.activeRequests--;
+        this.updateLoopActivity();
+      }
+    });
+    registerBackendNativeTypeQuerier(this, async (request) => {
+      if (this.dead) throw new Error('rslint service is no longer running');
+      this.activeRequests++;
+      this.updateLoopActivity();
+      try {
+        return resolveNativeTypeServiceReply(
+          await this.client.sendRequest<unknown, NativeTypeServiceResponse>(
+            'typeService',
+            request,
+          ),
+        );
       } finally {
         this.activeRequests--;
         this.updateLoopActivity();

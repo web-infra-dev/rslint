@@ -11,14 +11,14 @@ import type {
   ManagedPluginHost,
   PluginHostLifecycle,
 } from '../internal/plugin-host-lifecycle.js';
-import type { TypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
+import type { InternalTypeServiceHostTransport } from '../service/plugin-type-service-protocol.js';
 
 export interface PluginLintHost extends ManagedPluginHost {
   lint(
     request: unknown,
     signal?: AbortSignal,
     attachments?: readonly IpcAttachment[],
-    typeServices?: TypeServiceHostTransport,
+    typeServices?: InternalTypeServiceHostTransport,
   ): Promise<unknown>;
 }
 

@@ -3,6 +3,7 @@ package linter
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
@@ -56,6 +57,148 @@ type EslintPluginTypeResult struct {
 // without importing internal/languages/js/estree.
 type EslintPluginTypeProjectionMeta struct {
 	estree.OriginTables
+}
+
+const (
+	binaryOriginsMagic        uint32 = 0x314F5452 // "RTO1" little-endian
+	binaryOriginsFlagDenseRev uint32 = 1 << 0
+	binaryOriginsHeaderWords         = 8
+	binaryOriginsMaxDenseRev         = 1 << 24
+)
+
+// EncodeBinaryOrigins encodes OriginTables into a compact little-endian
+// 4-byte-aligned binary payload ("RTO1") for native IPC attachment transfer.
+//
+// Layout (all uint32 little-endian):
+//
+//	[0] magic = 0x314F5452 ("RTO1")
+//	[1] flags: bit 0 = dense reverse array (flat[tsIdx] = estreeID, 0 absent);
+//	           otherwise packed (tsIdx, estreeID) pairs
+//	[2] len(Origins)
+//	[3] reverseCount (dense array length when bit 0 set, else pair count)
+//	[4] len(FirstTokens)
+//	[5] len(Aliases)
+//	[6] len(SequenceMembers)
+//	[7] len(ChainAliases)
+//
+// Sections follow immediately in header order:
+//   - Origins: [originsLen]uint32
+//   - Reverse: [reverseCount]uint32 (dense) or [reverseCount*2]uint32 (pairs)
+//   - FirstTokens: [firstTokensCount*2]uint32 (estreeID, firstTokenOf)
+//   - Aliases: [aliasesCount*5]uint32 (index, sequence, count, start, end)
+//   - SequenceMembers: for each group: seqID, memberCount, members[0..memberCount-1]
+//   - ChainAliases: [chainAliasesCount*5]uint32 (index, origin, expression, start, end)
+func (m EslintPluginTypeProjectionMeta) EncodeBinaryOrigins() []byte {
+	useDenseReverse := true
+	var maxReverseKey uint32
+	for k, v := range m.Reverse {
+		if v == 0 {
+			useDenseReverse = false
+			break
+		}
+		if k > maxReverseKey {
+			maxReverseKey = k
+		}
+	}
+	var reverseCount int
+	var reverseWords int
+	if len(m.Reverse) == 0 {
+		useDenseReverse = true
+		reverseCount = 0
+		reverseWords = 0
+	} else if useDenseReverse {
+		denseLen := uint64(maxReverseKey) + 1
+		if denseLen <= 2*uint64(len(m.Reverse))+256 && denseLen <= binaryOriginsMaxDenseRev {
+			reverseCount = int(denseLen)
+			reverseWords = reverseCount
+		} else {
+			useDenseReverse = false
+		}
+	}
+	if !useDenseReverse {
+		reverseCount = len(m.Reverse)
+		reverseWords = reverseCount * 2
+	}
+
+	seqMembersWords := 0
+	for _, members := range m.SequenceMembers {
+		seqMembersWords += 2 + len(members)
+	}
+
+	totalWords := binaryOriginsHeaderWords +
+		len(m.Origins) +
+		reverseWords +
+		len(m.FirstTokens)*2 +
+		len(m.Aliases)*5 +
+		seqMembersWords +
+		len(m.ChainAliases)*5
+
+	buf := make([]byte, totalWords*4)
+	put := func(wordIdx int, v uint32) {
+		binary.LittleEndian.PutUint32(buf[wordIdx*4:], v)
+	}
+
+	var flags uint32
+	if useDenseReverse {
+		flags |= binaryOriginsFlagDenseRev
+	}
+	put(0, binaryOriginsMagic)
+	put(1, flags)
+	put(2, uint32(len(m.Origins)))
+	put(3, uint32(reverseCount))
+	put(4, uint32(len(m.FirstTokens)))
+	put(5, uint32(len(m.Aliases)))
+	put(6, uint32(len(m.SequenceMembers)))
+	put(7, uint32(len(m.ChainAliases)))
+
+	pos := binaryOriginsHeaderWords
+	for _, v := range m.Origins {
+		put(pos, v)
+		pos++
+	}
+	if useDenseReverse {
+		for k, v := range m.Reverse {
+			put(pos+int(k), v)
+		}
+		pos += reverseWords
+	} else {
+		for k, v := range m.Reverse {
+			put(pos, k)
+			put(pos+1, v)
+			pos += 2
+		}
+	}
+	for k, v := range m.FirstTokens {
+		put(pos, k)
+		put(pos+1, v)
+		pos += 2
+	}
+	for _, a := range m.Aliases {
+		put(pos, a.Index)
+		put(pos+1, a.Sequence)
+		put(pos+2, a.Count)
+		put(pos+3, a.Start)
+		put(pos+4, a.End)
+		pos += 5
+	}
+	for seqID, members := range m.SequenceMembers {
+		put(pos, seqID)
+		put(pos+1, uint32(len(members)))
+		pos += 2
+		for _, member := range members {
+			put(pos, member)
+			pos++
+		}
+	}
+	for _, c := range m.ChainAliases {
+		put(pos, c.Index)
+		put(pos+1, c.Origin)
+		put(pos+2, c.Expression)
+		put(pos+3, c.Start)
+		put(pos+4, c.End)
+		pos += 5
+	}
+	return buf
 }
 
 type EslintPluginTypeProjection struct {
