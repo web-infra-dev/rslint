@@ -1,6 +1,7 @@
 package tsconfig
 
 import (
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +22,54 @@ type tsconfigEntry struct {
 	options *core.CompilerOptions
 }
 
+// extendedConfigCache shares parsed base configs across tsconfig.Read calls
+// scoped to the same immutable FS generation (tsconfigCache). Parsing runs
+// outside sync.Map so cyclic or cross-cyclic extends graphs never deadlock
+// across concurrent goroutines, and cycle-truncated parses touching the active
+// resolutionStack are never cached.
+type extendedConfigCache struct {
+	entries sync.Map // string (exact normalized fileName) -> *tsoptions.ExtendedConfigCacheEntry
+}
+
+var _ tsoptions.ExtendedConfigCache = (*extendedConfigCache)(nil)
+
+func (c *extendedConfigCache) GetExtendedConfig(
+	fileName tspath.RootedFilePath,
+	path tspath.PathKey,
+	resolutionStack []tspath.PathKey,
+	fs vfs.FS,
+) *tsoptions.ExtendedConfigCacheEntry {
+	key := fileName.AsString()
+	touchesStack := func(entry *tsoptions.ExtendedConfigCacheEntry) bool {
+		if len(resolutionStack) == 0 || entry == nil {
+			return false
+		}
+		cs := fs.CaseSensitivity()
+		for _, name := range entry.ExtendedFileNames() {
+			if slices.Contains(resolutionStack, cs.PathKey(name.AsPath())) {
+				return true
+			}
+		}
+		return false
+	}
+	if stored, ok := c.entries.Load(key); ok {
+		if cached, _ := stored.(*tsoptions.ExtendedConfigCacheEntry); cached != nil && !touchesStack(cached) {
+			return cached
+		}
+	}
+	parsed := tsoptions.ParseExtendedConfig(fileName, path, resolutionStack, fs, c)
+	if touchesStack(parsed) {
+		return parsed
+	}
+	actual, _ := c.entries.LoadOrStore(strings.Clone(key), parsed)
+	entry, _ := actual.(*tsoptions.ExtendedConfigCacheEntry)
+	return entry
+}
+
 type tsconfigCache struct {
-	byFile sync.Map // string (normalized absolute path) -> *tsconfigEntry
-	byDir  sync.Map // string (normalized absolute directory) -> *tsconfigEntry
+	byFile   sync.Map // string (normalized absolute path) -> *tsconfigEntry
+	byDir    sync.Map // string (normalized absolute directory) -> *tsconfigEntry
+	extended extendedConfigCache
 }
 
 func newTsconfigCache() *tsconfigCache {
@@ -126,10 +172,10 @@ func (noDirScanFS) GetAccessibleEntries(tspath.RootedDirectoryPath) vfs.Entries 
 	return vfs.Entries{}
 }
 
-func (e *tsconfigEntry) buildRead(p *program.Program) {
+func (e *tsconfigEntry) buildRead(p *program.Program, extended tsoptions.ExtendedConfigCache) {
 	e.once.Do(func() {
 		if rooted, ok := tspath.TryRootedFilePathFromAbsolute(e.key); ok {
-			parsed, _ := tsoptions.GetParsedCommandLineOfConfigFile(rooted, &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(noDirScanFS{p.FS()}), nil)
+			parsed, _ := tsoptions.GetParsedCommandLineOfConfigFile(rooted, &core.CompilerOptions{}, nil, tsoptions.NewDefaultParseConfigHost(noDirScanFS{p.FS()}), extended)
 			if parsed != nil {
 				e.options = parsed.CompilerOptions()
 			}
@@ -162,7 +208,7 @@ func Read(p *program.Program, fileName string) *core.CompilerOptions {
 	cache := tsconfigCacheFor(p)
 	entry := getOrCreateTsconfigEntry(&cache.byFile, fileName)
 	if !entry.done.Load() {
-		entry.buildRead(p)
+		entry.buildRead(p, &cache.extended)
 	}
 	return entry.options
 }

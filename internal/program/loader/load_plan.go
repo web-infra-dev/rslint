@@ -52,13 +52,18 @@ type ProgramLoad struct {
 // Config validation and root identity ranking are shared with BuildProjects.
 // By default, planned units reuse and populate immutable metadata and source
 // snapshots across the Session's source generation without retaining completed
-// Programs or ASTs. When request.OneShot is true on a purely source-only plan,
-// streamed batches without RequiresCrossFileAST rules read directly from the
-// compiler filesystem view so each batch releases both ASTs and raw source text
-// upon completion, while streamed batches with RequiresCrossFileAST rules
-// release parsed+bound ASTs between batches and share one RootUniverse raw-text
-// snapshot that is released once the final batch completes. AST construction
-// caches are released once the final planned unit finishes loading.
+// Programs or ASTs. When request.OneShot is true, once no configured projects
+// remain pending (immediately on purely source-only plans, or after the final
+// configured project and any overlapping snapshot-using unbound loads finish on
+// mixed plans), raw source-text snapshots in the Session's ParseCache are
+// released and subsequent streamed batches without RequiresCrossFileAST rules
+// read directly from the compiler filesystem view so each batch releases both
+// ASTs and raw source text upon completion, while streamed batches with
+// RequiresCrossFileAST rules release parsed+bound ASTs between batches and
+// share one RootUniverse raw-text snapshot that is released once the final
+// batch completes. AST construction caches and shared pure-FS cache
+// coordination references are released once the final planned unit finishes
+// loading.
 func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoots bool) ([]ProgramLoad, error) {
 	s.refreshSnapshots()
 	if s != nil {
@@ -206,12 +211,71 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 	}
 	loads := make([]ProgramLoad, 0, loadsCap)
 	var remainingLoads atomic.Int32
+	sharedFSCaches := &sharedFSCacheState{}
 	releaseWhenComplete := func() {
 		if remainingLoads.Add(-1) == 0 {
+			sharedFSCaches.release()
 			s.ReleaseBuildCache()
 		}
 	}
-	cacheBatchSnapshots := !request.OneShot || projectCount > 0
+	var (
+		snapshotMu            sync.Mutex
+		remainingConfigured   int
+		activeSnapshotUnbound int
+		snapshotsReleased     bool
+	)
+	initialGen := s.context.current.Load()
+	releaseConfiguredSourceSnapshots := func() {
+		if initialGen != nil {
+			initialGen.releaseSourceSnapshots()
+		}
+		if cur := s.context.current.Load(); cur != nil && cur != initialGen {
+			cur.releaseSourceSnapshots()
+		}
+	}
+	beginUnboundSnapshotUse := func() bool {
+		if !request.OneShot {
+			return true
+		}
+		snapshotMu.Lock()
+		useSnapshots := remainingConfigured > 0
+		if useSnapshots {
+			activeSnapshotUnbound++
+		}
+		snapshotMu.Unlock()
+		return useSnapshots
+	}
+	endUnboundSnapshotUse := func(usedSnapshots bool) {
+		if !request.OneShot || !usedSnapshots {
+			return
+		}
+		snapshotMu.Lock()
+		activeSnapshotUnbound--
+		shouldRelease := remainingConfigured == 0 && activeSnapshotUnbound == 0 && !snapshotsReleased
+		if shouldRelease {
+			snapshotsReleased = true
+		}
+		snapshotMu.Unlock()
+		if shouldRelease {
+			releaseConfiguredSourceSnapshots()
+		}
+	}
+	endConfiguredLoad := func() {
+		if !request.OneShot {
+			return
+		}
+		snapshotMu.Lock()
+		remainingConfigured--
+		shouldRelease := remainingConfigured == 0 && activeSnapshotUnbound == 0 && !snapshotsReleased
+		if shouldRelease {
+			snapshotsReleased = true
+		}
+		snapshotMu.Unlock()
+		if shouldRelease {
+			releaseConfiguredSourceSnapshots()
+		}
+	}
+	configuredLoads := 0
 	var specIndexByConfigPath map[tspath.PathKey]int
 	var memCache lintprogram.MemoryLimitCache
 	if !request.SingleThreaded && projectCount > 1 {
@@ -225,12 +289,13 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					return request.Policies[file].RequiresCrossFileAST
 				})
 				var (
-					knownUnboundPaths map[tspath.PathKey]string
-					sharedResolvers   *batchResolverCache
-					universeOnce      sync.Once
-					universePtr       atomic.Pointer[lintprogram.RootUniverse]
-					universeErr       error
-					remainingUnbound  atomic.Int32
+					knownUnboundPaths  map[tspath.PathKey]string
+					sharedResolvers    *batchResolverCache
+					universeOnce       sync.Once
+					universePtr        atomic.Pointer[lintprogram.RootUniverse]
+					universeFSCachePtr atomic.Pointer[lintprogram.SharedFSCache]
+					universeErr        error
+					remainingUnbound   atomic.Int32
 				)
 				remainingUnbound.Store(int32(len(unboundBatches)))
 				var allRootNames []string
@@ -252,11 +317,13 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 						TargetCount:   len(batch),
 						RootFileCount: len(batch),
 						Load: func() (LoadResult, error) {
+							useSnapshots := beginUnboundSnapshotUse()
 							defer func() {
 								if !released.Swap(true) {
 									if remainingUnbound.Add(-1) == 0 {
 										if hasCrossFilePolicy {
 											universePtr.Store(nil)
+											universeFSCachePtr.Store(nil)
 										} else {
 											sharedResolvers.release()
 										}
@@ -264,18 +331,32 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 									releaseWhenComplete()
 								}
 							}()
+							defer endUnboundSnapshotUse(useSnapshots)
 							binding := LoadResult{
 								LintTargetBySourcePath: make(map[string]target.File, len(batch)*2),
 							}
 							for _, file := range batch {
 								storeSourceTargetMapping(binding.LintTargetBySourcePath, file.Path, file.CanonicalPath, file)
 							}
-							var universe *lintprogram.RootUniverse
+							var (
+								universe        *lintprogram.RootUniverse
+								universeFSCache *lintprogram.SharedFSCache
+							)
 							if hasCrossFilePolicy {
 								universeOnce.Do(func() {
 									g := s.refreshSnapshots()
+									versionBefore := g.resolverVersion()
+									tracksWrites := g.tracksWrites()
 									universeHost := s.context.compilerHostForGeneration(g, cwd)
-									if cacheBatchSnapshots {
+									var uFS *lintprogram.SharedFSCache
+									if tracksWrites {
+										if versionBefore.writeInFlight() {
+											sharedFSCaches.evict(nil, versionBefore)
+										} else {
+											uFS = sharedFSCaches.get(universeHost.FS(), versionBefore)
+										}
+									}
+									if useSnapshots {
 										universeHost = hostfs.WithSourceSnapshots(universeHost, g.sources)
 									}
 									var built *lintprogram.RootUniverse
@@ -286,6 +367,15 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 										CompilerOptions:  lintprogram.SourceOnlyCompilerOptions(),
 										SingleThreaded:   request.SingleThreaded,
 									})
+									if uFS != nil {
+										afterGen := s.refreshSnapshots()
+										afterVersion := afterGen.resolverVersion()
+										if afterGen != g || afterVersion != versionBefore || !sameComparableFS(afterGen.compilerFS(), g.compilerFS()) {
+											sharedFSCaches.evict(uFS, afterVersion)
+											uFS = nil
+										}
+									}
+									universeFSCachePtr.Store(uFS)
 									universePtr.Store(built)
 								})
 								if universeErr != nil {
@@ -295,16 +385,19 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 								if universe == nil {
 									return binding, errors.New("loader: shared root universe is no longer available")
 								}
+								universeFSCache = universeFSCachePtr.Load()
 							}
 							err := s.appendSortedRootGroup(
 								&binding,
 								batch,
 								universe,
+								universeFSCache,
 								sharedResolvers,
+								sharedFSCaches,
 								knownUnboundPaths,
 								cwd,
 								request.SingleThreaded,
-								cacheBatchSnapshots,
+								useSnapshots,
 								request.LazyModuleResolution,
 							)
 							finalizeResult(&binding)
@@ -321,11 +414,13 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 				TargetCount:   len(files),
 				RootFileCount: len(files),
 				Load: func() (LoadResult, error) {
+					useSnapshots := beginUnboundSnapshotUse()
 					defer func() {
 						if !released.Swap(true) {
 							releaseWhenComplete()
 						}
 					}()
+					defer endUnboundSnapshotUse(useSnapshots)
 					var err error
 					binding := LoadResult{LintTargetBySourcePath: make(map[string]target.File)}
 					for _, file := range files {
@@ -337,11 +432,12 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 							groupUnboundTargets(files, cwd, hostfs.VFSCaseSensitivity(s.FS())),
 							cwd,
 							request.SingleThreaded,
-							cacheBatchSnapshots,
+							useSnapshots,
 							request.LazyModuleResolution,
+							sharedFSCaches,
 						)
 					} else {
-						err = s.appendCompatibilityPrograms(&binding, files, cwd, request.SingleThreaded)
+						err = s.appendCompatibilityProgramsWithOptions(&binding, files, cwd, request.SingleThreaded, useSnapshots, sharedFSCaches)
 					}
 					finalizeResult(&binding)
 					return binding, err
@@ -397,6 +493,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			)
 		}
 		var released atomic.Bool
+		configuredLoads++
 		loads = append(loads, ProgramLoad{
 			TargetCount:   len(files),
 			RootFileCount: rootFileCount,
@@ -406,9 +503,21 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			Load: func() (LoadResult, error) {
 				defer func() {
 					if !released.Swap(true) {
+						endConfiguredLoad()
 						releaseWhenComplete()
 					}
 				}()
+				genBefore := s.refreshSnapshots()
+				versionBefore := genBefore.resolverVersion()
+				tracksWrites := genBefore.tracksWrites()
+				var sharedFS *lintprogram.SharedFSCache
+				if tracksWrites {
+					if versionBefore.writeInFlight() {
+						sharedFSCaches.evict(nil, versionBefore)
+					} else {
+						sharedFS = sharedFSCaches.get(genBefore.compilerFS(), versionBefore)
+					}
+				}
 				cp, err := s.context.createProjectProgramFromParsedConfigWithPool(
 					request.SingleThreaded,
 					spec.programCwd,
@@ -416,11 +525,26 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 					spec.sourceReferences,
 					poolFactory,
 				)
+				if sharedFS != nil {
+					afterGen := s.refreshSnapshots()
+					afterVersion := afterGen.resolverVersion()
+					fsMismatch := cp != nil && (cp.Host() == nil || !sameComparableFS(cp.Host().FS(), genBefore.compilerFS()))
+					if afterGen != genBefore || afterVersion != versionBefore || fsMismatch {
+						sharedFSCaches.evict(sharedFS, afterVersion)
+						sharedFS = nil
+					}
+				}
 				if err != nil {
 					return LoadResult{}, fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, err)
 				}
 				compilerPrograms := []*compiler.Program{cp}
-				binding := LoadResult{Programs: s.wrapCompilerPrograms(compilerPrograms)}
+				programs := s.wrapCompilerPrograms(compilerPrograms)
+				if sharedFS != nil {
+					for i, prog := range programs {
+						programs[i] = prog.WithSharedFSCache(sharedFS)
+					}
+				}
+				binding := LoadResult{Programs: programs}
 				if request.SkipLintBinding {
 					for _, file := range validationFiles {
 						if err := validateProjectSource(cp, s.FS(), file); err != nil {
@@ -452,6 +576,7 @@ func (s *Session) PlanLoads(request ProjectBuildRequest, cwd string, compilerRoo
 			},
 		})
 	}
+	remainingConfigured = configuredLoads
 	remainingLoads.Store(int32(len(loads)))
 	return loads, nil
 }

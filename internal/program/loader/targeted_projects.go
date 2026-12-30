@@ -444,6 +444,9 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	if len(plan.specs) == 0 {
 		return ProjectSet{targetProjects: plan.targetProjects}, nil
 	}
+	genBefore := s.refreshSnapshots()
+	versionBefore := genBefore.resolverVersion()
+	tracksWrites := genBefore.tracksWrites()
 
 	useRightSizedPools := request.usesRightSizedCheckerPools()
 	execution.useRightSizedPools = useRightSizedPools
@@ -550,6 +553,7 @@ func (s *Session) executeTargetProjectPlanWithFallback(
 	}
 
 	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
+	s.attachProjectSetFSCache(&set, genBefore, versionBefore, tracksWrites)
 	if useRightSizedPools && len(set.programs) > 0 {
 		if !singleThreaded && len(set.programs) > 1 && execution.memCache != nil {
 			execution.memCache.SetConcurrentPrograms(len(set.programs))

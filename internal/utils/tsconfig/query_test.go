@@ -435,3 +435,179 @@ func TestReadDetachesCachedConfigFilePathFromBorrowedBuffer(t *testing.T) {
 		t.Fatalf("FindNearest ConfigFilePath aliases borrowed source buffer")
 	}
 }
+
+func TestReadSharesExtendedConfigCacheAcrossSubpackages(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/mono/node_modules/@acme/tsconfig/package.json": `{"name":"@acme/tsconfig"}`,
+		"/mono/node_modules/@acme/tsconfig/base.json":    `{"compilerOptions":{"strict":true,"moduleResolution":"bundler"}}`,
+		"/mono/tsconfig.root.json":                       `{"extends":"@acme/tsconfig/base.json","compilerOptions":{"jsx":"react-jsx"}}`,
+		"/mono/tsconfig.base.json": `{
+			"extends": "./tsconfig.root.json",
+			"compilerOptions": {
+				"outDir": "${configDir}/dist",
+				"paths": {"@local/*": ["${configDir}/src/*"]}
+			}
+		}`,
+		"/mono/packages/a/tsconfig.json": `{"extends":"../../tsconfig.base.json","compilerOptions":{"target":"es2022"}}`,
+		"/mono/packages/a/src/a.ts":      "export const a = 1;\n",
+		"/mono/packages/b/tsconfig.json": `{"extends":"../../tsconfig.base.json","compilerOptions":{"target":"es2020"}}`,
+		"/mono/packages/b/src/b.ts":      "export const b = 2;\n",
+		"/mono/packages/c/tsconfig.json": `{"extends":"../../tsconfig.base.json","compilerOptions":{"allowJs":true}}`,
+		"/mono/packages/c/src/c.ts":      "export const c = 3;\n",
+	}
+	base := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	counting := &dirScanCountingFS{FS: base}
+
+	shared := program.NewSharedFSCache()
+	progA, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{"/mono/packages/a/src/a.ts"},
+		Host:            hostfs.CreateCompilerHost("/mono/packages/a", counting),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("progA: %v", err)
+	}
+	progB, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:   []string{"/mono/packages/b/src/b.ts"},
+		Host:            hostfs.CreateCompilerHost("/mono/packages/b", counting),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatalf("progB: %v", err)
+	}
+	progA = progA.WithSharedFSCache(shared)
+	progB = progB.WithSharedFSCache(shared)
+
+	counting.reads.Store(0)
+	counting.dirScans.Store(0)
+
+	// First subpackage reads: packages/a/tsconfig.json + tsconfig.base.json + tsconfig.root.json + @acme/tsconfig/base.json (+ package.json if probed).
+	optsA := Read(progA, "/mono/packages/a/tsconfig.json")
+	if optsA == nil {
+		t.Fatal("Read(packages/a) returned nil")
+	}
+	readsAfterA := counting.reads.Load()
+	if readsAfterA < 4 {
+		t.Fatalf("readsAfterA = %d, want at least 4 (child + 3 extended bases)", readsAfterA)
+	}
+	if optsA.Strict != core.TSTrue || optsA.Jsx != core.JsxEmitReactJSX || optsA.OutDir != "/mono/packages/a/dist" {
+		t.Fatalf("optsA = %+v, want strict+react-jsx+outDir=/mono/packages/a/dist", optsA)
+	}
+	if got := optsA.Paths.GetOrZero("@local/*"); len(got) != 1 || got[0] != "/mono/packages/a/src/*" {
+		t.Fatalf("optsA Paths[@local/*] = %v, want [/mono/packages/a/src/*]", got)
+	}
+
+	// Second subpackage on sibling Program sharing SharedFSCache must read ONLY
+	// packages/b/tsconfig.json (1 file read) while still substituting ${configDir}
+	// relative to packages/b!
+	optsB := Read(progB, "/mono/packages/b/tsconfig.json")
+	if optsB == nil {
+		t.Fatal("Read(packages/b) returned nil")
+	}
+	if delta := counting.reads.Load() - readsAfterA; delta != 1 {
+		t.Fatalf("Read(packages/b) performed %d file reads, want 1 (extended bases should hit cache)", delta)
+	}
+	if optsB.Strict != core.TSTrue || optsB.Jsx != core.JsxEmitReactJSX || optsB.OutDir != "/mono/packages/b/dist" {
+		t.Fatalf("optsB = %+v, want strict+react-jsx+outDir=/mono/packages/b/dist", optsB)
+	}
+	if got := optsB.Paths.GetOrZero("@local/*"); len(got) != 1 || got[0] != "/mono/packages/b/src/*" {
+		t.Fatalf("optsB Paths[@local/*] = %v, want [/mono/packages/b/src/*]", got)
+	}
+
+	// Third subpackage also reads only 1 file.
+	readsAfterB := counting.reads.Load()
+	optsC := FindNearest(progB, "/mono/packages/c/src/c.ts")
+	if optsC == nil || optsC.AllowJs != core.TSTrue || optsC.OutDir != "/mono/packages/c/dist" {
+		t.Fatalf("optsC = %+v, want allowJs+outDir=/mono/packages/c/dist", optsC)
+	}
+	if delta := counting.reads.Load() - readsAfterB; delta != 1 {
+		t.Fatalf("FindNearest(packages/c) performed %d file reads, want 1", delta)
+	}
+	if scans := counting.dirScans.Load(); scans != 0 {
+		t.Fatalf("extended config queries performed %d directory scans, want 0", scans)
+	}
+
+	// Concurrent reads across many subpackages sharing one extendedConfigCache stay race-free.
+	concFiles := map[string]string{
+		"/conc/tsconfig.base.json": `{"compilerOptions":{"strict":true,"outDir":"${configDir}/out"}}`,
+		"/conc/root.ts":            "export const r = 0;\n",
+	}
+	const subCount = 16
+	for i := range subCount {
+		dir := "/conc/pkg_" + string(rune('a'+i))
+		concFiles[dir+"/tsconfig.json"] = `{"extends":"../tsconfig.base.json"}`
+	}
+	concProg := configProgram(t, concFiles, "/conc/root.ts")
+	var wg sync.WaitGroup
+	for i := range subCount {
+		dir := "/conc/pkg_" + string(rune('a'+i))
+		wg.Go(func() {
+			got := Read(concProg, dir+"/tsconfig.json")
+			if got == nil || got.Strict != core.TSTrue || got.OutDir.AsString() != dir+"/out" {
+				t.Errorf("concurrent Read(%s) = %#v", dir, got)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestReadExtendedConfigCacheHandlesCyclesWithoutDeadlockOrLeak(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/cycle/a.json":   `{"extends":"./b.json","compilerOptions":{"jsx":"react"}}`,
+		"/cycle/b.json":   `{"extends":"./a.json","compilerOptions":{"jsx":"preserve","strict":true}}`,
+		"/cycle/c.json":   `{"extends":"./b.json","compilerOptions":{"allowJs":true}}`,
+		"/cycle/index.ts": "export const x = 1;\n",
+	}
+
+	// Verify order independence: querying c -> b -> a -> b first must not poison
+	// a's own jsx="react" override when a -> b -> a is queried afterwards.
+	p1 := configProgram(t, files, "/cycle/index.ts")
+	optsC := Read(p1, "/cycle/c.json")
+	if optsC == nil || optsC.AllowJs != core.TSTrue || optsC.Strict != core.TSTrue || optsC.Jsx != core.JsxEmitPreserve {
+		t.Fatalf("optsC = %+v, want allowJs+strict+jsx=preserve", optsC)
+	}
+	optsA := Read(p1, "/cycle/a.json")
+	if optsA == nil || optsA.Strict != core.TSTrue || optsA.Jsx != core.JsxEmitReact {
+		t.Fatalf("optsA after c = %+v, want strict+jsx=react", optsA)
+	}
+
+	// Reverse order: querying a -> b -> a first must not cache a cycle-truncated b
+	// that hides a's options from b or c.
+	p2 := configProgram(t, files, "/cycle/index.ts")
+	optsA2 := Read(p2, "/cycle/a.json")
+	if optsA2 == nil || optsA2.Strict != core.TSTrue || optsA2.Jsx != core.JsxEmitReact {
+		t.Fatalf("optsA2 = %+v, want strict+jsx=react", optsA2)
+	}
+	optsC2 := Read(p2, "/cycle/c.json")
+	if optsC2 == nil || optsC2.AllowJs != core.TSTrue || optsC2.Strict != core.TSTrue || optsC2.Jsx != core.JsxEmitPreserve {
+		t.Fatalf("optsC2 after a = %+v, want allowJs+strict+jsx=preserve", optsC2)
+	}
+
+	// Concurrent cross-cycle queries must never deadlock under -race.
+	p3 := configProgram(t, files, "/cycle/index.ts")
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got := Read(p3, "/cycle/a.json"); got == nil || got.Jsx != core.JsxEmitReact {
+				t.Errorf("concurrent cycle Read(a) = %#v", got)
+			}
+		})
+		wg.Go(func() {
+			if got := Read(p3, "/cycle/b.json"); got == nil || got.Jsx != core.JsxEmitPreserve {
+				t.Errorf("concurrent cycle Read(b) = %#v", got)
+			}
+		})
+		wg.Go(func() {
+			if got := Read(p3, "/cycle/c.json"); got == nil || got.AllowJs != core.TSTrue {
+				t.Errorf("concurrent cycle Read(c) = %#v", got)
+			}
+		})
+	}
+	wg.Wait()
+}

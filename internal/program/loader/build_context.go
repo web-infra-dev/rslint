@@ -58,7 +58,8 @@ type sourceGeneration struct {
 	input               vfs.FS
 	baseSources         *hostfs.ParseCache
 	sources             *hostfs.ParseCache
-	read                func(string) (string, bool)
+	readMu              sync.Mutex
+	read                atomic.Pointer[func(string) (string, bool)]
 	probe               *overlayProbe
 	epoch               uint64
 	overlayManifestOnce sync.Once
@@ -257,8 +258,37 @@ func (c *buildContext) newGeneration(fs vfs.FS, cacheMetadata bool, overlay *hos
 		}
 		g.metadata = newMetadataView(g.programSourceFS, base, g.probe)
 	}
-	g.read = g.sources.SnapshotReader(g.fs())
 	return g
+}
+
+func (g *sourceGeneration) snapshotReader() func(string) (string, bool) {
+	if reader := g.read.Load(); reader != nil {
+		return *reader
+	}
+	g.readMu.Lock()
+	defer g.readMu.Unlock()
+	if reader := g.read.Load(); reader != nil {
+		return *reader
+	}
+	reader := g.sources.SnapshotReader(g.fs())
+	g.read.Store(&reader)
+	return reader
+}
+
+// releaseSourceSnapshots drops only the raw source-text snapshots pinned by
+// this generation's ParseCache and cached SnapshotReader without rotating
+// programMetadataFS, parallelFS, or the Session's generation epoch.
+func (g *sourceGeneration) releaseSourceSnapshots() {
+	if g == nil {
+		return
+	}
+	g.readMu.Lock()
+	g.read.Store(nil)
+	g.sources.InvalidateSourceSnapshots()
+	if g.root == nil && g.baseSources != nil && g.baseSources != g.sources {
+		g.baseSources.InvalidateSourceSnapshots()
+	}
+	g.readMu.Unlock()
 }
 
 func (g *sourceGeneration) fs() vfs.FS {
@@ -561,11 +591,27 @@ func (c *buildContext) createCompatibilityProgram(
 	compilerOptions *core.CompilerOptions,
 	rootFileNames []string,
 ) (*compiler.Program, error) {
+	return c.createCompatibilityProgramWithSnapshots(singleThreaded, cwd, compilerOptions, rootFileNames, true)
+}
+
+func (c *buildContext) createCompatibilityProgramWithSnapshots(
+	singleThreaded bool,
+	cwd string,
+	compilerOptions *core.CompilerOptions,
+	rootFileNames []string,
+	cacheSnapshots bool,
+) (*compiler.Program, error) {
+	host, sources := c.compilerHost(cwd)
+	if cacheSnapshots {
+		host = hostfs.WithCompilerCaches(host, c.parseCache, sources)
+	} else {
+		host = hostfs.WithASTCache(host, c.parseCache)
+	}
 	return hostfs.CreateProgramFromOptionsLenient(
 		singleThreaded,
 		compilerOptions,
 		rootFileNames,
-		c.newCompilerHostWithCache(cwd),
+		host,
 	)
 }
 
