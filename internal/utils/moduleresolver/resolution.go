@@ -63,14 +63,18 @@ type Options struct {
 	// bare package lookup (such as a package target inside `imports`) resolves
 	// from `node_modules` rather than self-referencing the host package.
 	NoSelfReference bool `json:"noSelfReference,omitempty"`
+
+	// prepared optionally binds a read-only Options value returned by
+	// (*PreparedOptions).SnapshotOptions back to its immutable snapshot.
+	prepared *PreparedOptions
 }
 
 // DefaultExtensions returns the runtime lookup defaults in search order.
 func DefaultExtensions() []string { return []string{".js", ".json", ".node", ".mjs", ".cjs"} }
 
 type resolutionKey struct {
-	name, file string
-	options    optionsDigest
+	name, file, cwd string
+	options         optionsDigest
 }
 
 // Result separates the filesystem path from resource suffixes and failures.
@@ -106,40 +110,74 @@ func Resolve(p *program.Program, name, containingFile string, options Options) R
 	if p.FS() == nil {
 		return Result{}
 	}
-	return resolveWithOptions(p, name, containingFile, options, encodeOptionsDigest(options))
+	if prepared := options.Prepared(); prepared != nil {
+		return prepared.Resolve(p, name, containingFile)
+	}
+	return resolveWithOptions(p, name, containingFile, options, encodeOptionsDigest(options), nil)
 }
 
-func isDirectoryInvariant(options Options) bool {
-	return len(options.Aliases) == 0 && len(options.Fallbacks) == 0 && len(options.AliasFields) == 0
+// isDirectoryInvariant reports whether resolution depends only on the
+// importer's directory rather than its filename. AliasFields can call resolveAt
+// with mainTarget=false and fileName="<pkg>/__import__.js", and MainFields with
+// absolute-matching Aliases can transition from mainTarget=true back to
+// mainTarget=false via aliasFile; in every other configuration recursive alias
+// keys stay disjoint from "<dir>/__import__.js" across sibling files.
+func isDirectoryInvariant(options Options, aliasesCanMatchAbsolute bool) bool {
+	return len(options.AliasFields) == 0 && (len(options.MainFields) == 0 || !aliasesCanMatchAbsolute)
 }
 
-func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey optionsDigest) Result {
-	cacheFile := containingFile
-	dirInvariant := isDirectoryInvariant(options)
-	// Recursive aliases and aliasFields can expose the original importer file
-	// in cycle diagnostics. Without them (including when MainFields is set),
-	// resolution is directory-invariant; normalizing resolver.fileName keeps
-	// cyclic MainFields diagnostics identical across sibling files.
+func pathsHaveRelativeEntry(paths []string) bool {
+	for _, p := range paths {
+		if !tspath.IsRootedDiskPath(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveWithOptions(p *program.Program, name, containingFile string, options Options, optionsKey optionsDigest, prepared *PreparedOptions) Result {
+	var dirInvariant, hasRelativePaths bool
+	if prepared != nil {
+		dirInvariant = prepared.dirInvariant
+		hasRelativePaths = prepared.hasRelativePaths
+	} else {
+		_, aliasesCanMatchAbs := aliasesCanMatch(options.Aliases)
+		dirInvariant = isDirectoryInvariant(options, aliasesCanMatchAbs)
+		hasRelativePaths = pathsHaveRelativeEntry(options.Paths)
+	}
+	cwd := p.CurrentDirectory()
+	// Recursive aliasFields and MainFields+absolute-aliases can expose the
+	// original importer file in cycle diagnostics. Without them, resolution is
+	// directory-invariant across sibling files. Normalize cacheFile against cwd
+	// so pure-FS entries can be shared across Programs with distinct working directories.
+	var cacheFile string
 	if dirInvariant {
-		cacheFile = tspath.GetDirectoryPath(containingFile)
+		cacheFile = tspath.ResolvePath(cwd, tspath.GetDirectoryPath(containingFile))
+	} else {
+		cacheFile = tspath.ResolvePath(cwd, containingFile)
+	}
+	var cacheCwd string
+	if hasRelativePaths {
+		cacheCwd = strings.Clone(cwd)
 	}
 	// Detach cache key and resolution inputs from any caller AST's
-	// SourceFile.Text() before publishing into the universe-scoped cache so
+	// SourceFile.Text() before publishing into the FS-scoped cache so
 	// neither keys nor cached Result strings can pin a completed batch's buffer.
 	name = strings.Clone(name)
 	cacheFile = strings.Clone(cacheFile)
-	result := program.CachedByUniverse(p, resolutionKey{name, cacheFile, optionsKey}, func() Result {
-		options = defaultOptions(options)
+	result := program.CachedByFS(p, resolutionKey{name, cacheFile, cacheCwd, optionsKey}, func() Result {
+		if prepared == nil {
+			options = defaultOptions(options)
+		}
 		resolverFile := cacheFile
 		if dirInvariant {
-			if len(options.MainFields) != 0 {
-				dir := tspath.ResolvePath(p.CurrentDirectory(), cacheFile)
-				resolverFile = tspath.ResolvePath(dir, "__import__.js")
-			} else {
-				resolverFile = strings.Clone(containingFile)
-			}
+			resolverFile = tspath.ResolvePath(cacheFile, "__import__.js")
 		}
 		resolver := nodeResolver{program: p, fileName: resolverFile, options: options}
+		if prepared != nil {
+			resolver.aliases = prepared.aliases
+			resolver.fallbacks = prepared.fallbacks
+		}
 		return resolver.resolve(name)
 	})
 	return result
@@ -176,13 +214,16 @@ func containsNodeModulesSegment(p string) bool {
 }
 
 // tryResolvePlainRelativeFile resolves common relative file imports directly
-// against vfs.FS when a concrete file matches without consulting package.json,
-// directory main/index lookup, aliases, or tsgo's DefaultResolver. Any miss or
-// edge case returns ok=false and falls through to resolveRequest.
+// against vfs.FS when a concrete file matches (or definitively misses with no
+// directory fallback) without consulting package.json, directory main/index
+// lookup, aliases, or tsgo's DefaultResolver. Any unhandled edge case returns
+// ok=false and falls through to resolveRequest.
 func (resolver *nodeResolver) tryResolvePlainRelativeFile(name string) (Result, bool) {
 	options := resolver.options
-	if resolver.mainTarget || len(options.Aliases) != 0 || len(options.Fallbacks) != 0 ||
-		len(options.AliasFields) != 0 || len(options.Paths) != 0 {
+	if resolver.mainTarget || len(options.AliasFields) != 0 || len(options.Paths) != 0 {
+		return Result{}, false
+	}
+	if aliasesCanRel, aliasesCanAbs := resolver.aliasesCanMatchRelativeAndAbsolute(); aliasesCanRel || aliasesCanAbs {
 		return Result{}, false
 	}
 	if (!strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../")) ||
@@ -209,7 +250,13 @@ func (resolver *nodeResolver) tryResolvePlainRelativeFile(name string) (Result, 
 	fsys := resolver.filesystem()
 	parentDir := tspath.GetDirectoryPath(candidate)
 	rootedParent, ok := tspath.TryRootedPathFromAbsolute(parentDir)
-	if !ok || !fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedParent)) {
+	if !ok {
+		return Result{}, false
+	}
+	if !fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedParent)) {
+		if !resolver.fallbacksCanMatchRelative() {
+			return Result{Error: "Can't resolve '" + name + "' in '" + base + "'"}, true
+		}
 		return Result{}, false
 	}
 	fileExists := func(p string) bool {
@@ -217,10 +264,16 @@ func (resolver *nodeResolver) tryResolvePlainRelativeFile(name string) (Result, 
 		return ok && fsys.FileExists(rooted)
 	}
 	var matched string
+	var extAliasMatchedKey bool
+	var extAliasIncludesSelf bool
 	if explicitExt != "" {
 		if aliases, ok := options.ExtensionAliases[explicitExt]; ok {
+			extAliasMatchedKey = true
 			stem := candidate[:len(candidate)-len(explicitExt)]
 			for _, ext := range aliases {
+				if ext == explicitExt {
+					extAliasIncludesSelf = true
+				}
 				if target := stem + ext; fileExists(target) {
 					matched = target
 					break
@@ -243,7 +296,29 @@ func (resolver *nodeResolver) tryResolvePlainRelativeFile(name string) (Result, 
 			}
 		}
 	}
-	if matched == "" || containsNodeModulesSegment(matched) {
+	if matched == "" {
+		if resolver.fallbacksCanMatchRelative() {
+			return Result{}, false
+		}
+		// Ensure file probes exhaust every candidate tsgo's loadModuleFromFile
+		// + nodeResolutionFS.FileExists could match for this extension.
+		exhaustive := explicitExt == "" ||
+			(options.AliasPackageTargets && (!extAliasMatchedKey || extAliasIncludesSelf)) ||
+			(!options.AliasPackageTargets && !extAliasMatchedKey &&
+				explicitExt != ".ts" && explicitExt != ".tsx" && explicitExt != ".jsx")
+		if !exhaustive {
+			return Result{}, false
+		}
+		if options.NoDirectory || options.FullySpecified {
+			return Result{Error: "Can't resolve '" + name + "' in '" + base + "'"}, true
+		}
+		if rootedCandidate, ok := tspath.TryRootedPathFromAbsolute(candidate); ok &&
+			!fsys.DirectoryExists(tspath.RootedDirectoryPathFromPath(rootedCandidate)) {
+			return Result{Error: "Can't resolve '" + name + "' in '" + base + "'"}, true
+		}
+		return Result{}, false
+	}
+	if containsNodeModulesSegment(matched) {
 		return Result{}, false
 	}
 	if !options.PreserveSymlinks {
@@ -545,7 +620,7 @@ func (f *nodeResolutionFS) probeCandidate(name string, applyAlias, allowExact bo
 }
 
 func (f *nodeResolutionFS) aliasFile(name string) (string, bool) {
-	result, matched := f.resolver.alias(name, f.options.Aliases)
+	result, matched := f.resolver.matchAliases(name, f.options.Aliases, f.resolver.aliases)
 	if !matched {
 		result, matched = f.resolver.aliasField(name, tspath.GetDirectoryPath(name), true)
 	}
@@ -605,7 +680,7 @@ func (f *nodeResolutionFS) FileExists(path tspath.RootedFilePath) bool {
 					result, _, _ := f.newResolver(directory).ResolveModuleName("./"+base, tspath.RootedFilePathFromAbsolute(tspath.ResolvePath(directory, "__import__.js")), core.ResolutionModeCommonJS, nil)
 					delete(f.activeDirectories, target)
 					if result != nil && result.IsResolved() {
-						resolved = f.resolveRealpath(result.ResolvedFileName.AsString())
+						resolved = f.resolvedPath(result.ResolvedFileName.AsString())
 					}
 				}
 			}
@@ -685,7 +760,7 @@ func (f *nodeResolutionFS) FileExists(path tspath.RootedFilePath) bool {
 		}
 	case f.options.AliasPackageTargets:
 		resolved = f.probeTSRequest(name, physical)
-	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension):
+	case f.explicitExtension != "" && strings.HasSuffix(physical, f.explicitExtension) && !f.isSyntheticJSAppend(physical):
 		resolved = f.probe(physical, true)
 	case strings.HasSuffix(physical, ".js"):
 		resolved = f.probe(strings.TrimSuffix(physical, ".js"), false)
@@ -840,11 +915,25 @@ func (f *nodeResolutionFS) DirectoryExists(path tspath.RootedDirectoryPath) bool
 	return (f.blockedDirectory == "" || strings.TrimRight(physical, "/") != strings.TrimRight(f.blockedDirectory, "/")) && f.baseDirectoryExists(physical)
 }
 
-func (f *nodeResolutionFS) resolveRealpath(name string) string {
-	resolved := f.resolved[name]
-	if resolved == "" {
-		resolved = f.physical(name)
+func (f *nodeResolutionFS) isSyntheticJSAppend(physical string) bool {
+	if f.explicitExtension != ".js" || !tspath.IsExternalModuleNameRelative(f.request) {
+		return false
 	}
+	if _, hasAlias := f.options.ExtensionAliases[".js"]; hasAlias {
+		return false
+	}
+	return physical == tspath.ResolvePath(f.base, f.request)+".js"
+}
+
+func (f *nodeResolutionFS) resolvedPath(name string) string {
+	if resolved := f.resolved[name]; resolved != "" {
+		return resolved
+	}
+	return f.physical(name)
+}
+
+func (f *nodeResolutionFS) resolveRealpath(name string) string {
+	resolved := f.resolvedPath(name)
 	if f.options.PreserveSymlinks {
 		return resolved
 	}

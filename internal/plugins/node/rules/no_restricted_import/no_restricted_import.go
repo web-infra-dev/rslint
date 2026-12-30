@@ -24,7 +24,7 @@ var NoRestrictedImportRule = rule.Rule{
 		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		var resolutionOptions [2]*moduleresolver.Options
+		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		return nodeutil.VisitImports(ruleCtx, nodeutil.ImportVisitorOptions{IncludeCore: true}, func(source *ast.Node, name string, typeOnly bool) {
 			message := restrictions.Match(name, func() string {
 				if program.FromContext(&ruleCtx) == nil {
@@ -35,10 +35,9 @@ var NoRestrictedImportRule = rule.Rule{
 					index = 1
 				}
 				if resolutionOptions[index] == nil {
-					resolution := nodeutil.ImportResolutionOptions(ruleCtx, typeOnly, nil)
-					resolutionOptions[index] = &resolution
+					resolutionOptions[index] = nodeutil.PreparedImportResolutionOptions(ruleCtx, typeOnly, nil)
 				}
-				return nodeutil.ImportFilePath(program.FromContext(&ruleCtx), name, ruleCtx.SourceFile.FileName().AsString(), typeOnly, *resolutionOptions[index])
+				return nodeutil.PreparedImportFilePath(program.FromContext(&ruleCtx), name, ruleCtx.SourceFile.FileName().AsString(), typeOnly, resolutionOptions[index])
 			})
 			if message != nil {
 				ruleCtx.ReportNode(source, *message)

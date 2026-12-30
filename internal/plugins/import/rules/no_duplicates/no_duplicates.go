@@ -230,11 +230,12 @@ type importResolver struct {
 	commentsKnown       bool
 	hasComments         bool
 	commentFactory      *ast.NodeFactory
-	pathAliases         *moduleresolver.PathAliasResolver
 	importerFile        string
 	importerDir         string
 	importerDirMismatch bool
 	importerResolved    bool
+	existsCache         map[string]bool
+	canonicalCache      map[string]string
 }
 
 func (r *importResolver) importerIdentity() (fileName, dir string, dirMismatch bool) {
@@ -255,7 +256,7 @@ func (r *importResolver) importerIdentity() (fileName, dir string, dirMismatch b
 type runtimeOptionsKey struct{ mode core.ResolutionMode }
 
 func runtimeResolutionOptions(p *program.Program, mode core.ResolutionMode) *moduleresolver.PreparedOptions {
-	return program.Cached(p, runtimeOptionsKey{mode}, func() *moduleresolver.PreparedOptions {
+	return program.CachedByUniverse(p, runtimeOptionsKey{mode}, func() *moduleresolver.PreparedOptions {
 		options := p.Options().Clone()
 		options.NoDtsResolution = core.TSTrue
 		runtimeOptions := moduleresolver.Options{
@@ -286,14 +287,17 @@ func (r *importResolver) resolve(importDecl *ast.ImportDeclaration) moduleIdenti
 	posixBackslash := strings.ContainsRune(sourcePath, '\\') && tspath.GetRootLength(program.FromContext(&r.ctx).CurrentDirectory()) == 1
 	if !posixBackslash {
 		resolvedPath, mode := r.compilerTarget(importDecl, sourcePath)
-		if resolved, ok := r.resolveExistingFile(sourcePath); ok {
+		resolvedIsSameAsType := false
+		if rawFilePath, resolved, ok := r.resolveExistingFile(sourcePath, resolvedPath); ok {
 			identity.path = resolved
-		} else if resolved, ok := r.resolveModule(importDecl, sourcePath, resolvedPath, mode); ok {
+			resolvedIsSameAsType = rawFilePath == resolvedPath
+		} else if resolved, usedResolvedPath, ok := r.resolveModule(importDecl, sourcePath, resolvedPath, mode); ok {
 			identity = resolved
+			resolvedIsSameAsType = usedResolvedPath
 		}
 		// Equal runtime targets can expose different type targets, including
 		// through local symlinks. Both must agree before imports can be merged.
-		if resolvedPath != "" {
+		if resolvedPath != "" && !resolvedIsSameAsType {
 			typePath := r.canonicalPath(resolvedPath)
 			if typePath != identity.path {
 				identity.typePath = typePath
@@ -306,29 +310,49 @@ func (r *importResolver) resolve(importDecl *ast.ImportDeclaration) moduleIdenti
 	return identity
 }
 
+func (r *importResolver) fileExists(filePath string) bool {
+	if exists, ok := r.existsCache[filePath]; ok {
+		return exists
+	}
+	exists := program.FromContext(&r.ctx).FileExists(filePath)
+	if r.existsCache == nil {
+		r.existsCache = make(map[string]bool)
+	}
+	r.existsCache[filePath] = exists
+	return exists
+}
+
 // TypeScript substitutes .ts for .js even when both files exist. An existing
 // file named by the import is a stronger identity than its type-checking target.
-func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
+func (r *importResolver) resolveExistingFile(sourcePath, resolvedPath string) (string, string, bool) {
 	if !program.FromContext(&r.ctx).IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
-		return "", false
+		return "", "", false
 	}
 	_, importerDir, _ := r.importerIdentity()
 	filePath := tspath.ResolvePath(importerDir, sourcePath)
-	if !program.FromContext(&r.ctx).FileExists(filePath) {
-		return "", false
+	if (tspath.IsDeclarationFileName(filePath) || filePath != resolvedPath) && !r.fileExists(filePath) {
+		return "", "", false
 	}
-	return r.canonicalPath(filePath), true
+	return filePath, r.canonicalPath(filePath), true
 }
 
 func (r *importResolver) canonicalPath(filePath string) string {
-	return program.FromContext(&r.ctx).FS().CaseSensitivity().Canonicalize(r.physicalPath(filePath))
+	if canonical, ok := r.canonicalCache[filePath]; ok {
+		return canonical
+	}
+	canonical := program.FromContext(&r.ctx).FS().CaseSensitivity().Canonicalize(r.physicalPath(filePath))
+	if r.canonicalCache == nil {
+		r.canonicalCache = make(map[string]string)
+	}
+	r.canonicalCache[filePath] = canonical
+	return canonical
 }
 
 func (r *importResolver) physicalPath(filePath string) string {
-	program := program.FromContext(&r.ctx)
-	if program.Options().PreserveSymlinks != core.TSTrue {
+	p := program.FromContext(&r.ctx)
+	if p.Options().PreserveSymlinks != core.TSTrue {
 		if rooted, ok := tspath.TryRootedPathFromAbsolute(filePath); ok {
-			if realPath := program.FS().Realpath(rooted); realPath != "" {
+			if realPath := p.FS().Realpath(rooted); realPath != "" {
 				filePath = realPath.AsString()
 			}
 		}
@@ -354,7 +378,7 @@ func (r *importResolver) hasRuntimeSibling(resolvedPath string) bool {
 	}
 	stem := strings.TrimSuffix(resolvedPath, extension)
 	for _, runtimeExtension := range runtimeExtensions {
-		if program.FromContext(&r.ctx).FileExists(stem + runtimeExtension) {
+		if r.fileExists(stem + runtimeExtension) {
 			return true
 		}
 	}
@@ -362,15 +386,12 @@ func (r *importResolver) hasRuntimeSibling(resolvedPath string) bool {
 }
 
 func (r *importResolver) hasPathAlias(importDecl *ast.ImportDeclaration, sourcePath string) bool {
-	if r.pathAliases == nil {
-		r.pathAliases = moduleresolver.NewPathAliasResolver(program.FromContext(&r.ctx))
-	}
-	return r.pathAliases.HasAliasAt(r.ctx.SourceFile, sourcePath, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
+	return moduleresolver.HasPathAliasAt(program.FromContext(&r.ctx), r.ctx.SourceFile, sourcePath, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
 }
 
 func (r *importResolver) compilerTarget(importDecl *ast.ImportDeclaration, sourcePath string) (string, core.ResolutionMode) {
-	program := program.FromContext(&r.ctx)
-	if !program.IsValid() {
+	p := program.FromContext(&r.ctx)
+	if !p.IsValid() {
 		return "", core.ModuleKindNone
 	}
 	moduleSpecifier := importDecl.ModuleSpecifier
@@ -382,27 +403,27 @@ func (r *importResolver) compilerTarget(importDecl *ast.ImportDeclaration, sourc
 		mode, hasOverride = importDecl.Attributes.GetResolutionModeOverride(nil)
 	}
 	if !hasOverride && !r.hasNormalMode {
-		mode = program.GetModeForUsageLocation(r.ctx.SourceFile, moduleSpecifier)
+		mode = p.GetModeForUsageLocation(r.ctx.SourceFile, moduleSpecifier)
 		r.normalMode = mode
 		r.hasNormalMode = true
 	}
 
 	source := modules.SourceFromSpecifier(moduleSpecifier)
-	resolvedPath := program.GetResolvedModulePath(r.ctx.SourceFile, source, mode)
+	resolvedPath := p.GetResolvedModulePath(r.ctx.SourceFile, source, mode)
 	if sourcePath != moduleSpecifier.Text() {
 		// Query handling belongs to the grouping key, including when another
 		// request without the query already has a cached type target.
-		if resolved, _, ok := program.ResolveModuleNameAt(r.ctx.SourceFile, sourcePath, source); ok {
+		if resolved, _, ok := p.ResolveModuleNameAt(r.ctx.SourceFile, sourcePath, source); ok {
 			resolvedPath = resolved
 		}
 	}
 	return resolvedPath, mode
 }
 
-func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, sourcePath, resolvedPath string, mode core.ResolutionMode) (moduleIdentity, bool) {
-	program := program.FromContext(&r.ctx)
-	if !program.IsValid() {
-		return moduleIdentity{}, false
+func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, sourcePath, resolvedPath string, mode core.ResolutionMode) (moduleIdentity, bool, bool) {
+	p := program.FromContext(&r.ctx)
+	if !p.IsValid() {
+		return moduleIdentity{}, false, false
 	}
 	fileName, _, dirMismatch := r.importerIdentity()
 	relative := tspath.IsExternalModuleNameRelative(sourcePath)
@@ -410,35 +431,37 @@ func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, source
 		// Package entry points can share declarations while loading distinct
 		// runtime files. Use the existing resolver without the automatic types
 		// condition, retaining the request's import/require and custom conditions.
-		resolved := runtimeResolutionOptions(program, mode).Resolve(program, sourcePath, fileName)
+		resolved := runtimeResolutionOptions(p, mode).Resolve(p, sourcePath, fileName)
 		if resolved.Path != "" {
-			identity := moduleIdentity{path: r.canonicalPath(resolved.Path)}
+			// runtimeResolutionOptions already enforces PreserveSymlinks via
+			// moduleresolver, so resolved.Path needs canonicalization only.
+			identity := moduleIdentity{path: p.FS().CaseSensitivity().Canonicalize(resolved.Path)}
 			if mode != core.ResolutionModeCommonJS {
 				// Export-target URL suffixes select ESM instances independently of
 				// considerQueryString, which controls the authored request only.
 				identity.resourceSuffix = resolved.ResourceSuffix
 			}
-			return identity, true
+			return identity, resolved.Path == resolvedPath, true
 		}
 	}
 
 	// A symlinked importer can run from a different directory than the one
 	// used by the compiler cache. That cache cannot prove runtime identity.
 	if dirMismatch {
-		return moduleIdentity{}, false
+		return moduleIdentity{}, false, false
 	}
 
 	if resolvedPath == "" {
-		return moduleIdentity{}, false
+		return moduleIdentity{}, false, false
 	}
 	// A declaration alone does not identify the file a value import loads.
 	if tspath.IsDeclarationFileName(resolvedPath) && !modules.SourceFromSpecifier(importDecl.ModuleSpecifier).TypeOnly() {
-		return moduleIdentity{}, false
+		return moduleIdentity{}, false, false
 	}
 	if r.hasRuntimeSibling(resolvedPath) {
-		return moduleIdentity{}, false
+		return moduleIdentity{}, false, false
 	}
-	return moduleIdentity{path: r.canonicalPath(resolvedPath)}, true
+	return moduleIdentity{path: r.canonicalPath(resolvedPath)}, true, true
 }
 
 func (r *importResolver) hasProblematicComments(node *ast.Node) bool {

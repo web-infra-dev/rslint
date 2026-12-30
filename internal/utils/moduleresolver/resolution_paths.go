@@ -92,13 +92,12 @@ func ResolvePathAliasCandidate(
 	return resolved
 }
 
+type parsedPathAliasPatternsKey struct{ configPath string }
+type pathAliasCandidateResolverKey struct{ configPath string }
+
 // PathAliasResolver probes compiler paths independently of package lookup.
-// Its lazy TypeScript resolver belongs to one rule invocation.
 type PathAliasResolver struct {
-	program    *program.Program
-	configPath string
-	patterns   *module.ParsedPatterns
-	resolver   *module.DefaultResolver
+	program *program.Program
 }
 
 func NewPathAliasResolver(p *program.Program) *PathAliasResolver {
@@ -109,7 +108,16 @@ func NewPathAliasResolver(p *program.Program) *PathAliasResolver {
 // name in the original reference's context, including resolution-mode attributes.
 // A missing substitution does not suppress ordinary package lookup.
 func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, source modules.Source) bool {
-	p := r.program
+	if r == nil {
+		return false
+	}
+	return HasPathAliasAt(r.program, sourceFile, name, source)
+}
+
+// HasPathAliasAt reports whether the selected paths pattern resolves a candidate
+// name in the original reference's context, reusing program-cached parsed
+// patterns and path-alias candidate resolvers across files.
+func HasPathAliasAt(p *program.Program, sourceFile *ast.SourceFile, name string, source modules.Source) bool {
 	if !p.OwnsSourceFile(sourceFile) || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return false
 	}
@@ -126,12 +134,10 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 			configPath = cfg
 		}
 	}
-	if r.patterns == nil || r.configPath != configPath {
-		r.configPath = configPath
-		r.patterns = module.TryParsePatterns(options.Paths)
-		r.resolver = nil
-	}
-	pattern := module.MatchPatternOrExact(r.patterns, name)
+	patterns := program.Cached(p, parsedPathAliasPatternsKey{configPath: configPath}, func() *module.ParsedPatterns {
+		return module.TryParsePatterns(options.Paths)
+	})
+	pattern := module.MatchPatternOrExact(patterns, name)
 	if !pattern.IsValid() {
 		return false
 	}
@@ -139,13 +145,13 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 	if activeFS == nil {
 		activeFS = p.FS()
 	}
-	if r.resolver == nil {
+	resolver := program.Cached(p, pathAliasCandidateResolverKey{configPath: configPath}, func() *module.DefaultResolver {
 		// Mapped targets must not reapply user paths or rootDirs. Using the
 		// wildcard synthetic alias keeps r.name non-relative so tsgo's
 		// shouldResolveSymlink / loadedPath matches tsc even when a target
 		// directory's package.json redirects into symlinked node_modules.
-		r.resolver = NewPathAliasCandidateResolver(activeFS, p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
-	}
+		return NewPathAliasCandidateResolver(activeFS, p.CurrentDirectory(), options, p.ContentMapperResolutionFor(redirect))
+	})
 	fileName := sourceFile.FileName()
 	if containingPath != "" {
 		if rooted, ok := tspath.TryRootedFilePathFromAbsolute(containingPath); ok {
@@ -161,7 +167,7 @@ func (r *PathAliasResolver) HasAliasAt(sourceFile *ast.SourceFile, name string, 
 	base := options.GetPathsBasePath(rootedDirOrRoot(p.CurrentDirectory()))
 	for _, target := range options.Paths.GetOrZero(pattern.Text) {
 		candidate := tspath.ResolvePath(base.AsString(), strings.Replace(target, "*", pattern.MatchedText(name), 1))
-		if resolved := ResolvePathAliasCandidate(r.resolver, candidate, fileName, mode); resolved.IsResolved() {
+		if resolved := ResolvePathAliasCandidate(resolver, candidate, fileName, mode); resolved.IsResolved() {
 			return true
 		}
 	}

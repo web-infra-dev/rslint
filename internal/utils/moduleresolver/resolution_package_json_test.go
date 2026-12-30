@@ -588,7 +588,8 @@ func TestOptionsDigestCoversAllFields(t *testing.T) {
 	t.Parallel()
 
 	// Guard against adding a field to Options, Alias, or MainField without updating encodeOptionsDigest.
-	if got := reflect.TypeFor[Options]().NumField(); got != 19 {
+	// Options has 19 exported fields plus 1 unexported cached snapshot pointer (prepared).
+	if got := reflect.TypeFor[Options]().NumField(); got != 20 {
 		t.Fatalf("Options has %d fields, update encodeOptionsDigest and this test", got)
 	}
 	if got := reflect.TypeFor[Alias]().NumField(); got != 4 {
@@ -1129,4 +1130,481 @@ func BenchmarkResolvePlainRelativeFile(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestCompiledAliasMatcherParityAndRelativeFastPath(t *testing.T) {
+	t.Parallel()
+
+	const root = "/alias-matcher"
+	initial := map[string]string{
+		root + "/package.json":            `{"name":"app"}`,
+		root + "/src/a.ts":                "export {};",
+		root + "/src/b.ts":                "export {};",
+		root + "/src/local.js":            "export {};",
+		root + "/src/only-ts.ts":          "export {};",
+		root + "/src/override.js":         "export {};",
+		root + "/src/fallback-target.js":  "export {};",
+		root + "/src/utils/helper.js":     "export {};",
+		root + "/src/ui/Button.js":        "export {};",
+		root + "/src/abs-redirected.js":   "export {};",
+		root + "/src/dir-only/index.js":   "export {};",
+		root + "/shared/pkg.js":           "export {};",
+		root + "/shared/wild-matched.js":  "export {};",
+		root + "/node_modules/bar/pkg.js": "export {};",
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(t, fsys, root, root+"/src/a.ts")
+
+	// 1. Bare aliases (like tsconfig.paths) cannot match relative or absolute paths.
+	bareOpts := Options{
+		Extensions: []string{".js", ".json", ".node"},
+		Aliases: []Alias{
+			{Name: "@", Targets: []string{root + "/src"}},
+			{Name: "@ui/*", Targets: []string{root + "/src/ui/*"}},
+			{Name: "exact-only", Targets: []string{root + "/shared/pkg.js"}, OnlyModule: true},
+			{Name: "ignored-pkg", Ignore: true},
+			// Overlapping prefix: first matches self-target and continues to second.
+			{Name: "overlap", Targets: []string{"overlap/sub"}},
+			{Name: "overlap/sub", Targets: []string{root + "/shared/pkg.js"}},
+		},
+	}
+	preparedBare := PrepareOptions(bareOpts)
+	if preparedBare.aliases.canMatchRelative || preparedBare.aliases.canMatchAbsolute {
+		t.Fatalf("bare aliases unexpectedly flagged canMatchRelative=%v canMatchAbsolute=%v",
+			preparedBare.aliases.canMatchRelative, preparedBare.aliases.canMatchAbsolute)
+	}
+	if !preparedBare.dirInvariant {
+		t.Fatal("bare aliases without AliasFields must remain directory-invariant")
+	}
+
+	// Verify compiled matcher matches unprepared linear scan across all request shapes.
+	bareRequests := []string{
+		"./local", "./local.js", "./missing", "./only-ts",
+		"@/utils/helper", "@ui/Button", "exact-only", "exact-only/sub",
+		"ignored-pkg", "overlap/sub", "overlap/other", "missing-bare",
+	}
+	for _, req := range bareRequests {
+		gotCompiled := preparedBare.ResolveWithFS(p, fsys, req, root+"/src/a.ts")
+		rawResolver := nodeResolver{program: p, fs: fsys, fileName: root + "/src/a.ts", options: defaultOptions(bareOpts)}
+		gotLinear := rawResolver.resolve(req)
+		if gotCompiled != gotLinear {
+			t.Errorf("bare request %q:\n  compiled=%+v\n  linear  =%+v", req, gotCompiled, gotLinear)
+		}
+	}
+
+	// Relative import under bare aliases must take tryResolvePlainRelativeFile
+	// (0 package.json reads) and share sibling directory-invariant cache (0 FS hits on b.ts).
+	fsys.mu.Lock()
+	clear(fsys.reads)
+	fsys.mu.Unlock()
+	var fileExistsHits atomic.Int64
+	fsys.mu.Lock()
+	fsys.onFileExists = func(string) { fileExistsHits.Add(1) }
+	fsys.mu.Unlock()
+
+	gotA := preparedBare.Resolve(p, "./local", root+"/src/a.ts")
+	if gotA.Error != "" || gotA.Path != root+"/src/local.js" {
+		t.Fatalf("preparedBare.Resolve(./local from a.ts) = %+v", gotA)
+	}
+	if reads := fsys.readCount(root + "/package.json"); reads != 0 {
+		t.Fatalf("bare-alias relative fast path read package.json %d times, want 0", reads)
+	}
+	fileExistsHits.Store(0)
+	gotB := preparedBare.Resolve(p, "./local", root+"/src/b.ts")
+	if gotB != gotA {
+		t.Fatalf("sibling b.ts got %+v, want %+v", gotB, gotA)
+	}
+	if hits := fileExistsHits.Load(); hits != 0 {
+		t.Fatalf("sibling b.ts performed %d FileExists probes instead of hitting directory cache", hits)
+	}
+
+	// 2. Relative-matching and absolute-matching aliases must still intercept relative imports.
+	for _, tc := range []struct {
+		name     string
+		aliases  []Alias
+		request  string
+		wantPath string
+		wantRel  bool
+		wantAbs  bool
+	}{
+		{
+			name:     "exact relative alias",
+			aliases:  []Alias{{Name: "./local", Targets: []string{root + "/src/override.js"}}},
+			request:  "./local",
+			wantPath: root + "/src/override.js",
+			wantRel:  true,
+		},
+		{
+			name:     "dot prefix alias",
+			aliases:  []Alias{{Name: ".", Targets: []string{root + "/src/utils"}}},
+			request:  "./helper",
+			wantPath: root + "/src/utils/helper.js",
+			wantRel:  true,
+		},
+		{
+			name:     "relative wildcard alias",
+			aliases:  []Alias{{Name: "./*", Targets: []string{root + "/shared/*"}}},
+			request:  "./pkg",
+			wantPath: root + "/shared/pkg.js",
+			wantRel:  true,
+		},
+		{
+			name:     "empty-prefix wildcard alias",
+			aliases:  []Alias{{Name: "*.raw", Targets: []string{root + "/shared/wild-matched.js"}}},
+			request:  "./anything.raw",
+			wantPath: root + "/shared/wild-matched.js",
+			wantRel:  true,
+			wantAbs:  true,
+		},
+		{
+			name:     "rooted absolute file alias",
+			aliases:  []Alias{{Name: root + "/src/local.js", Targets: []string{root + "/src/abs-redirected.js"}}},
+			request:  "./local",
+			wantPath: root + "/src/abs-redirected.js",
+			wantAbs:  true,
+		},
+		{
+			name:     "empty prefix alias matches POSIX root",
+			aliases:  []Alias{{Name: "", Targets: []string{root + "/src/abs-redirected.js"}}},
+			request:  "./local",
+			wantPath: "",
+			wantAbs:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := Options{Extensions: []string{".js"}, Aliases: tc.aliases}
+			prepared := PrepareOptions(opts)
+			if prepared.aliases.canMatchRelative != tc.wantRel || prepared.aliases.canMatchAbsolute != tc.wantAbs {
+				t.Fatalf("canMatch = (rel=%v, abs=%v), want (rel=%v, abs=%v)",
+					prepared.aliases.canMatchRelative, prepared.aliases.canMatchAbsolute, tc.wantRel, tc.wantAbs)
+			}
+			gotCompiled := prepared.ResolveWithFS(p, fsys, tc.request, root+"/src/a.ts")
+			rawResolver := nodeResolver{program: p, fs: fsys, fileName: root + "/src/a.ts", options: defaultOptions(opts)}
+			gotLinear := rawResolver.resolve(tc.request)
+			if gotCompiled != gotLinear {
+				t.Fatalf("compiled=%+v != linear=%+v", gotCompiled, gotLinear)
+			}
+			if tc.wantPath != "" && gotCompiled.Path != tc.wantPath {
+				t.Fatalf("Resolve(%q) = %+v, want %q", tc.request, gotCompiled, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestPlainRelativeFileTerminalMissFastPath(t *testing.T) {
+	t.Parallel()
+
+	const root = "/rel-terminal-miss"
+	initial := map[string]string{
+		root + "/package.json":            `{"name":"app"}`,
+		root + "/src/a.ts":                "export {};",
+		root + "/src/only-ts.ts":          "export {};",
+		root + "/src/dir-only/index.js":   "export {};",
+		root + "/src/foo.js.js":           "export {};",
+		root + "/src/fallback-target.js":  "export {};",
+		root + "/src/ext-alias-target.ts": "export {};",
+	}
+
+	fsys := newCountingOverlayFS(initial)
+	p := programForCountingFS(t, fsys, root, root+"/src/a.ts")
+
+	optionSets := []struct {
+		name string
+		opts Options
+	}{
+		{
+			name: "node-default",
+			opts: Options{
+				Extensions:       []string{".mjs", ".js", ".json", ".node"},
+				IgnoreExports:    true,
+				LiteralPaths:     true,
+				PreserveSymlinks: true,
+				MainFields:       []MainField{{Name: []string{"main"}, ForceRelative: true}},
+			},
+		},
+		{
+			name: "node-no-directory",
+			opts: Options{
+				Extensions:  []string{".mjs", ".js", ".json", ".node"},
+				NoDirectory: true,
+			},
+		},
+		{
+			name: "node-fully-specified",
+			opts: Options{
+				Extensions:     []string{".mjs", ".js", ".json", ".node"},
+				FullySpecified: true,
+			},
+		},
+		{
+			name: "node-bare-aliases-and-bare-fallbacks",
+			opts: Options{
+				Extensions: []string{".mjs", ".js", ".json", ".node"},
+				Aliases:    []Alias{{Name: "@", Targets: []string{root + "/src"}}},
+				Fallbacks:  []Alias{{Name: "bare-pkg", Targets: []string{root + "/src/fallback-target.js"}}},
+			},
+		},
+		{
+			name: "node-relative-fallback",
+			opts: Options{
+				Extensions: []string{".mjs", ".js", ".json", ".node"},
+				Fallbacks:  []Alias{{Name: "./missing", Targets: []string{"./fallback-target.js"}}},
+			},
+		},
+		{
+			name: "ts-fallback",
+			opts: Options{
+				Extensions:          []string{".ts", ".tsx", ".d.ts", ".js", ".jsx", ".json", ".node"},
+				ExtensionAliases:    map[string][]string{".js": {".ts", ".tsx", ".d.ts", ".js"}},
+				AliasPackageTargets: true,
+				PreserveSymlinks:    true,
+			},
+		},
+	}
+
+	requests := []string{
+		"./only-ts",
+		"./only-ts.js",
+		"./missing",
+		"./missing.js",
+		"./missing.css",
+		"./missing-dir/foo",
+		"./dir-only",
+		"./foo.js",
+		"./ext-alias-target.js",
+	}
+
+	for _, optSet := range optionSets {
+		prepared := PrepareOptions(optSet.opts)
+		for _, req := range requests {
+			gotFast := prepared.ResolveWithFS(p, fsys, req, root+"/src/a.ts")
+
+			// Compare against slow path without tryResolvePlainRelativeFile.
+			slow := nodeResolver{
+				program:   p,
+				fs:        fsys,
+				fileName:  root + "/src/a.ts",
+				options:   defaultOptions(optSet.opts),
+				aliases:   prepared.aliases,
+				fallbacks: prepared.fallbacks,
+			}
+			gotSlow := slow.resolveRequest(req)
+			if gotSlow.Error != "" && len(optSet.opts.Fallbacks) > 0 {
+				if fb, matched := slow.matchAliases(req, slow.options.Fallbacks, slow.fallbacks); matched {
+					gotSlow = fb
+				}
+			}
+			if gotFast != gotSlow {
+				t.Errorf("[%s] %q:\n  fast=%+v\n  slow=%+v", optSet.name, req, gotFast, gotSlow)
+			}
+		}
+	}
+
+	// Verify terminal miss for "./only-ts" and "./only-ts.js" under node-default
+	// returns directly from tryResolvePlainRelativeFile without reading package.json.
+	nodePrepared := PrepareOptions(optionSets[0].opts)
+	for _, req := range []string{"./only-ts", "./only-ts.js", "./missing-dir/foo"} {
+		fsys.mu.Lock()
+		clear(fsys.reads)
+		fsys.mu.Unlock()
+		r := nodeResolver{program: p, fs: fsys, fileName: root + "/src/a.ts", options: nodePrepared.options}
+		res, ok := r.tryResolvePlainRelativeFile(req)
+		if !ok || res.Path != "" || res.Error != "Can't resolve '"+req+"' in '"+root+"/src'" || res.terminal {
+			t.Fatalf("tryResolvePlainRelativeFile(%q) = (%+v, %v), want non-terminal miss ok=true", req, res, ok)
+		}
+		if reads := fsys.readCount(root + "/package.json"); reads != 0 {
+			t.Fatalf("terminal miss for %q read package.json %d times, want 0", req, reads)
+		}
+	}
+
+	// Existing directory "./dir-only" must NOT terminal-miss when NoDirectory=false & FullySpecified=false.
+	rDir := nodeResolver{program: p, fs: fsys, fileName: root + "/src/a.ts", options: nodePrepared.options}
+	if _, ok := rDir.tryResolvePlainRelativeFile("./dir-only"); ok {
+		t.Fatal("existing directory ./dir-only unexpectedly returned ok=true from tryResolvePlainRelativeFile")
+	}
+	// With NoDirectory=true, "./dir-only" MUST terminal-miss directly.
+	noDirPrepared := PrepareOptions(optionSets[1].opts)
+	rNoDir := nodeResolver{program: p, fs: fsys, fileName: root + "/src/a.ts", options: noDirPrepared.options}
+	if res, ok := rNoDir.tryResolvePlainRelativeFile("./dir-only"); !ok || res.Error == "" {
+		t.Fatalf("NoDirectory ./dir-only = (%+v, %v), want terminal miss ok=true", res, ok)
+	}
+}
+
+func TestPreparedOptionsSnapshotBindingAndInvalidation(t *testing.T) {
+	t.Parallel()
+
+	const root = "/snapshot-binding"
+	fsys := newCountingOverlayFS(map[string]string{
+		root + "/entry.js":      "export {};",
+		root + "/dir/index.js":  "export {};",
+		root + "/item.ts":       "export {};",
+		root + "/item.js":       "export {};",
+		root + "/alt/mapped.js": "export {};",
+	})
+	p := programForCountingFS(t, fsys, root, root+"/entry.js")
+
+	prepared := PrepareOptions(Options{
+		Extensions:       []string{".js"},
+		ExtensionAliases: map[string][]string{".js": {".js"}},
+	})
+	snap := prepared.SnapshotOptions()
+	if snap.Prepared() != prepared {
+		t.Fatal("untouched SnapshotOptions() lost its Prepared() binding")
+	}
+	if got := Resolve(p, "./dir", root+"/entry.js", snap); got.Path != root+"/dir/index.js" {
+		t.Fatalf("bound snapshot Resolve(./dir) = %+v", got)
+	}
+
+	// Mutating scalar, slice, or map fields must invalidate Prepared() so Resolve
+	// hashes the mutated Options rather than reusing the old snapshot.
+	mutatedBool := snap
+	mutatedBool.NoDirectory = true
+	if mutatedBool.Prepared() != nil {
+		t.Fatal("mutating NoDirectory did not invalidate Prepared()")
+	}
+	if got := Resolve(p, "./dir", root+"/entry.js", mutatedBool); got.Error == "" {
+		t.Fatalf("mutated NoDirectory unexpectedly resolved %+v", got)
+	}
+
+	mutatedSlice := snap
+	mutatedSlice.Extensions = []string{".ts"}
+	if mutatedSlice.Prepared() != nil {
+		t.Fatal("mutating Extensions did not invalidate Prepared()")
+	}
+	if got := Resolve(p, "./item", root+"/entry.js", mutatedSlice); got.Path != root+"/item.ts" {
+		t.Fatalf("mutated Extensions Resolve(./item) = %+v, want item.ts", got)
+	}
+
+	mutatedMap := snap
+	mutatedMap.ExtensionAliases = map[string][]string{".js": {".ts"}}
+	if mutatedMap.Prepared() != nil {
+		t.Fatal("mutating ExtensionAliases did not invalidate Prepared()")
+	}
+	if got := Resolve(p, "./item.js", root+"/entry.js", mutatedMap); got.Path != root+"/item.ts" {
+		t.Fatalf("mutated ExtensionAliases Resolve(./item.js) = %+v, want item.ts", got)
+	}
+
+	// Replacing ExtensionAliases with a distinct map carrying identical entries
+	// must still invalidate Prepared() in O(1), while an unchanged map with many
+	// entries stays O(1) with zero allocations.
+	manyAliases := make(map[string][]string, 64)
+	manyAliasesCopy := make(map[string][]string, 64)
+	for i := range 64 {
+		k := fmt.Sprintf(".ext%02d", i)
+		v := []string{".ts", ".js"}
+		manyAliases[k] = v
+		manyAliasesCopy[k] = v
+	}
+	preparedMany := PrepareOptions(Options{
+		Extensions:       []string{".js"},
+		ExtensionAliases: manyAliases,
+	})
+	snapMany := preparedMany.SnapshotOptions()
+	if snapMany.Prepared() != preparedMany {
+		t.Fatal("unchanged 64-entry ExtensionAliases snapshot lost Prepared() binding")
+	}
+	replacedSameContent := snapMany
+	replacedSameContent.ExtensionAliases = manyAliasesCopy
+	if replacedSameContent.Prepared() != nil {
+		t.Fatal("replacement ExtensionAliases map with identical entries did not invalidate Prepared()")
+	}
+}
+
+func TestPreparedOptionsPreparedZeroAllocs(t *testing.T) {
+	// Intentionally non-parallel so testing.AllocsPerRun reflects only this goroutine.
+	manyAliases := make(map[string][]string, 64)
+	for i := range 64 {
+		manyAliases[fmt.Sprintf(".ext%02d", i)] = []string{".ts", ".js"}
+	}
+	prepared := PrepareOptions(Options{
+		Extensions:       []string{".js"},
+		ExtensionAliases: manyAliases,
+	})
+	snap := prepared.SnapshotOptions()
+	if allocs := testing.AllocsPerRun(100, func() {
+		if snap.Prepared() != prepared {
+			t.Fatal("Prepared() returned unexpected snapshot")
+		}
+	}); allocs != 0 {
+		t.Fatalf("Options.Prepared() with 64 ExtensionAliases allocated %v times, want 0", allocs)
+	}
+}
+
+func TestResolveSharedFSCacheAcrossProgramsAndRelativePathsIsolation(t *testing.T) {
+	t.Parallel()
+
+	const repo = "/shared-fs-repo"
+	var fileExistsCalls, readFileCalls atomic.Int64
+	fs := newCountingOverlayFS(map[string]string{
+		repo + "/shared/node_modules/dep/package.json": `{"name":"dep","main":"./index.js"}`,
+		repo + "/shared/node_modules/dep/index.js":     "export const dep = 1;\n",
+		repo + "/shared/src/entry.js":                  "import 'dep';\n",
+		repo + "/packages/a/lib/helper.js":             "export const fromA = true;\n",
+		repo + "/packages/b/lib/helper.js":             "export const fromB = true;\n",
+	})
+	fs.onFileExists = func(string) { fileExistsCalls.Add(1) }
+	fs.onReadFile = func(string) { readFileCalls.Add(1) }
+
+	shared := program.NewSharedFSCache()
+	progA, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(repo+"/packages/a", fs),
+		CompilerOptions: &core.CompilerOptions{},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progB, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(repo+"/packages/b", fs),
+		CompilerOptions: &core.CompilerOptions{},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	progA = progA.WithSharedFSCache(shared)
+	progB = progB.WithSharedFSCache(shared)
+
+	prepared := PrepareOptions(Options{
+		Extensions: []string{".js"},
+		MainFields: []MainField{{Name: []string{"main"}, ForceRelative: true}},
+	})
+	importer := repo + "/shared/src/entry.js"
+	resA := prepared.Resolve(progA, "dep", importer)
+	if resA.Error != "" || resA.Path != repo+"/shared/node_modules/dep/index.js" {
+		t.Fatalf("progA Resolve(dep) = %+v", resA)
+	}
+	fileChecksAfterA := fileExistsCalls.Load()
+	readCallsAfterA := readFileCalls.Load()
+
+	var tracker program.ExternalReadTracker
+	trackedB := progB.WithExternalReadTracker(&tracker)
+	resB := prepared.Resolve(trackedB, "dep", importer)
+	if resB != resA {
+		t.Fatalf("progB Resolve(dep) = %+v, want %+v", resB, resA)
+	}
+	if !tracker.ObservedExternalFS() {
+		t.Fatal("SharedFSCache hit on progB did not propagate ObservedExternalFS")
+	}
+	if fileExistsCalls.Load() != fileChecksAfterA || readFileCalls.Load() != readCallsAfterA {
+		t.Fatalf("progB performed extra VFS probes on warm SharedFSCache hit (file:%d->%d read:%d->%d)",
+			fileChecksAfterA, fileExistsCalls.Load(),
+			readCallsAfterA, readFileCalls.Load())
+	}
+
+	// Options with relative Paths must remain isolated per Program.CurrentDirectory.
+	relPathOpts := PrepareOptions(Options{
+		Extensions: []string{".js"},
+		Paths:      []string{"lib"},
+	})
+	relA := relPathOpts.Resolve(progA, "./helper", importer)
+	relB := relPathOpts.Resolve(progB, "./helper", importer)
+	if relA.Error != "" || relA.Path != repo+"/packages/a/lib/helper.js" {
+		t.Fatalf("progA relative Paths Resolve = %+v, want packages/a/lib/helper.js", relA)
+	}
+	if relB.Error != "" || relB.Path != repo+"/packages/b/lib/helper.js" {
+		t.Fatalf("progB relative Paths Resolve = %+v, want packages/b/lib/helper.js", relB)
+	}
 }

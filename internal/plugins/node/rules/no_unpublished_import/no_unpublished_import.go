@@ -34,7 +34,7 @@ var NoUnpublishedImportRule = rule.Rule{
 			opts, _ = options[0].(map[string]any)
 		}
 		ignoreTypeImport, _ := opts["ignoreTypeImport"].(bool)
-		var resolutionOptions [2]*moduleresolver.Options
+		var resolutionOptions [2]*moduleresolver.PreparedOptions
 		var unpublished [2]map[string]bool
 		return nodeutil.VisitImports(ruleCtx, nodeutil.ImportVisitorOptions{IgnoreTypeImport: ignoreTypeImport}, func(source *ast.Node, specifier string, typeOnly bool) {
 			name, resource := nodeutil.ImportModuleName(specifier)
@@ -50,11 +50,10 @@ var NoUnpublishedImportRule = rule.Rule{
 				ignored, checked := unpublished[index][resource]
 				if !checked {
 					if resolutionOptions[index] == nil {
-						resolution := nodeutil.ImportResolutionOptions(ruleCtx, typeOnly, opts)
-						resolutionOptions[index] = &resolution
+						resolutionOptions[index] = nodeutil.PreparedImportResolutionOptions(ruleCtx, typeOnly, opts)
 						unpublished[index] = map[string]bool{}
 					}
-					target := nodeutil.ImportFilePath(p, resource, fileName, typeOnly, *resolutionOptions[index])
+					target := nodeutil.PreparedImportFilePath(p, resource, fileName, typeOnly, resolutionOptions[index])
 					ignored = publication.IsUnpublishedFile(target)
 					// Options and package metadata stay fixed within this file.
 					// Type imports can resolve differently; each occurrence still reports.

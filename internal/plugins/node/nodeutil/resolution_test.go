@@ -1008,3 +1008,154 @@ func BenchmarkResolverPackageJSON(b *testing.B) {
 		}
 	})
 }
+
+type realpathSpyFS struct {
+	vfs.FS
+	mu            sync.Mutex
+	realpathCalls int
+}
+
+func (f *realpathSpyFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	f.mu.Lock()
+	f.realpathCalls++
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func (f *realpathSpyFS) resetRealpathCalls() {
+	f.mu.Lock()
+	f.realpathCalls = 0
+	f.mu.Unlock()
+}
+
+func (f *realpathSpyFS) getRealpathCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.realpathCalls
+}
+
+func TestImportResolutionOptionsPreparedCachingAndSkipRealpath(t *testing.T) {
+	t.Parallel()
+
+	const root = "/nodeutil-prepared"
+	files := map[string]string{
+		root + "/pkg-a/tsconfig.json": `{"compilerOptions":{"paths":{"@a/*":["src/*"]}}}`,
+		root + "/pkg-a/src/a1.ts":     "export {};",
+		root + "/pkg-a/src/a2.ts":     "export {};",
+		root + "/pkg-a/src/util.ts":   "export const x = 1;",
+		root + "/pkg-a/src/plain.js":  "export const y = 2;",
+		root + "/pkg-b/tsconfig.json": `{"compilerOptions":{"paths":{"@b/*":["lib/*"]}}}`,
+		root + "/pkg-b/lib/b1.ts":     "export {};",
+		root + "/pkg-b/lib/target.ts": "export const z = 3;",
+	}
+	baseFS := hostfs.NewOverlayVFS(resolutionFixtureBase{FS: iovfs.From(fstest.MapFS{}, tspath.CaseSensitive)}, files)
+	spyFS := &realpathSpyFS{FS: baseFS}
+	p, err := program.NewFromRoots(program.RootOptions{
+		Host:            hostfs.CreateCompilerHost(root, spyFS),
+		CompilerOptions: &core.CompilerOptions{AllowJs: core.TSTrue},
+		RootFileNames:   []string{root + "/pkg-a/src/a1.ts", root + "/pkg-a/src/a2.ts", root + "/pkg-a/src/plain.js", root + "/pkg-b/lib/b1.ts"},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env := &rule.RuleEnvironment{}
+	ctxFor := func(file string) rule.RuleContext {
+		return program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(file)}, p).
+			WithFileCache(rule.NewFileCacheWithEnvironment(root, env))
+	}
+
+	// Sibling files sharing RuleEnvironment and tsconfig reuse the exact same *PreparedOptions.
+	optsA1 := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, nil)
+	optsA2 := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a2.ts"), false, nil)
+	if optsA1.Prepared() == nil || optsA1.Prepared() != optsA2.Prepared() {
+		t.Fatalf("sibling files did not share PreparedOptions (%p vs %p)", optsA1.Prepared(), optsA2.Prepared())
+	}
+
+	// Distinct typeOnly, tsconfig directory, or rule options do not collide.
+	optsA1Type := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), true, nil)
+	optsB1 := ImportResolutionOptions(ctxFor(root+"/pkg-b/lib/b1.ts"), false, nil)
+	optsCustom := ImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, map[string]any{"tryExtensions": []any{".ts"}})
+	if optsA1Type.Prepared() == optsA1.Prepared() {
+		t.Fatal("typeOnly=true collided with typeOnly=false PreparedOptions")
+	}
+	if optsB1.Prepared() == optsA1.Prepared() {
+		t.Fatal("distinct tsconfig collided with pkg-a PreparedOptions")
+	}
+	if optsCustom.Prepared() == optsA1.Prepared() {
+		t.Fatal("custom rule options collided with default PreparedOptions")
+	}
+
+	// ImportResolveError and RequireResolveError resolve tsconfig aliases and
+	// relative files without invoking fsys.Realpath.
+	spyFS.resetRealpathCalls()
+	if errMsg := ImportResolveError(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg != "" {
+		t.Fatalf("ImportResolveError(@a/util.js) = %q, want empty", errMsg)
+	}
+	if errMsg := ImportResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg != "" {
+		t.Fatalf("ImportResolveError(./util.js) = %q, want empty", errMsg)
+	}
+	if errMsg := ImportResolveError(p, "@b/target.js", root+"/pkg-b/lib/b1.ts", false, optsB1); errMsg != "" {
+		t.Fatalf("ImportResolveError(@b/target.js) = %q, want empty", errMsg)
+	}
+	if errMsg := ImportResolveError(p, "@a/missing.js", root+"/pkg-a/src/a1.ts", false, optsA1); errMsg == "" {
+		t.Fatal("ImportResolveError(@a/missing.js) unexpectedly succeeded")
+	}
+	reqOptsA1 := RequireResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), nil)
+	if errMsg := RequireResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", reqOptsA1); errMsg != "" {
+		t.Fatalf("RequireResolveError(./util.js) = %q, want empty", errMsg)
+	}
+	reqOptsJS := RequireResolutionOptions(ctxFor(root+"/pkg-a/src/plain.js"), nil)
+	if errMsg := RequireResolveError(p, "./plain.js", root+"/pkg-a/src/plain.js", reqOptsJS); errMsg != "" {
+		t.Fatalf("RequireResolveError(./plain.js from JS) = %q, want empty", errMsg)
+	}
+	if calls := spyFS.getRealpathCalls(); calls != 0 {
+		t.Fatalf("ImportResolveError/RequireResolveError called Realpath %d times, want 0", calls)
+	}
+
+	// ImportFilePath and RequireFilePath still compute Realpath for resolved targets.
+	if got := ImportFilePath(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, optsA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
+		t.Fatalf("ImportFilePath(@a/util.js) = %q", got)
+	}
+	if calls := spyFS.getRealpathCalls(); calls == 0 {
+		t.Fatal("ImportFilePath skipped Realpath when PreserveSymlinks was false")
+	}
+
+	// Direct *PreparedOptions APIs share the exact same snapshot without
+	// round-tripping through Options.Prepared() on every import.
+	prepA1 := PreparedImportResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), false, nil)
+	if prepA1 != optsA1.Prepared() {
+		t.Fatalf("PreparedImportResolutionOptions returned %p, want %p", prepA1, optsA1.Prepared())
+	}
+	spyFS.resetRealpathCalls()
+	if errMsg := PreparedImportResolveError(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, prepA1); errMsg != "" {
+		t.Fatalf("PreparedImportResolveError(@a/util.js) = %q, want empty", errMsg)
+	}
+	prepReqA1 := PreparedRequireResolutionOptions(ctxFor(root+"/pkg-a/src/a1.ts"), nil)
+	if errMsg := PreparedRequireResolveError(p, "./util.js", root+"/pkg-a/src/a1.ts", prepReqA1); errMsg != "" {
+		t.Fatalf("PreparedRequireResolveError(./util.js) = %q, want empty", errMsg)
+	}
+	if calls := spyFS.getRealpathCalls(); calls != 0 {
+		t.Fatalf("Prepared*ResolveError called Realpath %d times, want 0", calls)
+	}
+	if got := PreparedImportFilePath(p, "@a/util.js", root+"/pkg-a/src/a1.ts", false, prepA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
+		t.Fatalf("PreparedImportFilePath(@a/util.js) = %q", got)
+	}
+	if got := PreparedRequireFilePath(p, "./util.js", root+"/pkg-a/src/a1.ts", prepReqA1); got != filepath.FromSlash(root+"/pkg-a/src/util.ts") {
+		t.Fatalf("PreparedRequireFilePath(./util.js) = %q", got)
+	}
+
+	// ExternalReadTracker observes external FS reads on warm cached calls.
+	var tracker program.ExternalReadTracker
+	trackedP := p.WithExternalReadTracker(&tracker)
+	trackedCtx := program.BindContext(rule.RuleContext{SourceFile: p.GetSourceFile(root + "/pkg-a/src/a2.ts")}, trackedP).
+		WithFileCache(rule.NewFileCacheWithEnvironment(root, env))
+	cachedOpts := ImportResolutionOptions(trackedCtx, false, nil)
+	if errMsg := ImportResolveError(trackedP, "@a/util.js", root+"/pkg-a/src/a2.ts", false, cachedOpts); errMsg != "" {
+		t.Fatalf("tracked ImportResolveError(@a/util.js) = %q", errMsg)
+	}
+	if !tracker.ObservedExternalFS() {
+		t.Fatal("warm prepared ImportResolveError did not propagate ObservedExternalFS")
+	}
+}

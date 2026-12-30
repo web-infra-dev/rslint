@@ -89,11 +89,7 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces *map[string]*impo
 	if importDecl == nil || importDecl.ImportClause == nil {
 		return
 	}
-	if !importNeedsNamespaceMap(ctx, importDecl) {
-		return
-	}
-
-	imports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
+	imports, ok := resolveNamespaceImportMap(ctx, importDecl)
 	if !ok {
 		return
 	}
@@ -151,32 +147,41 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces *map[string]*impo
 	}
 }
 
-func importNeedsNamespaceMap(ctx rule.RuleContext, declaration *ast.ImportDeclaration) bool {
+func resolveNamespaceImportMap(ctx rule.RuleContext, declaration *ast.ImportDeclaration) (*import_utils.ExportMap, bool) {
 	clause := declaration.ImportClause.AsImportClause()
+	source := modules.SourceFromSpecifier(declaration.ModuleSpecifier)
 	// Even an unused namespace import can report noExports.
 	if clause.NamedBindings != nil && clause.NamedBindings.Kind == ast.KindNamespaceImport {
-		return true
+		return import_utils.GetExportMap(ctx, source)
 	}
 	names := import_utils.MemberReceiverNames(ctx)
-	source := modules.SourceFromSpecifier(declaration.ModuleSpecifier)
-	if clause.Name() != nil && names[clause.Name().Text()] && import_utils.MayHaveNamespaceExport(ctx, source, defaultExportName) {
-		return true
+	var query import_utils.ExportQuery
+	queryResolved := false
+	resolveQuery := func() *import_utils.ExportQuery {
+		if !queryResolved {
+			query = import_utils.ResolveExportQuery(ctx, source)
+			queryResolved = true
+		}
+		return &query
+	}
+	if clause.Name() != nil && names[clause.Name().Text()] && resolveQuery().MayHaveNamespaceExport(defaultExportName) {
+		return query.ExportMap()
 	}
 	if clause.NamedBindings != nil && clause.NamedBindings.Kind == ast.KindNamedImports {
 		named := clause.NamedBindings.AsNamedImports()
 		if named.Elements == nil {
-			return false
+			return nil, false
 		}
 		for _, node := range named.Elements.Nodes {
 			if node == nil || node.Kind != ast.KindImportSpecifier || node.Name() == nil || !names[node.Name().Text()] {
 				continue
 			}
-			if name, ok := importSpecifierImportedName(node.AsImportSpecifier()); ok && import_utils.MayHaveNamespaceExport(ctx, source, name) {
-				return true
+			if name, ok := importSpecifierImportedName(node.AsImportSpecifier()); ok && resolveQuery().MayHaveNamespaceExport(name) {
+				return query.ExportMap()
 			}
 		}
 	}
-	return false
+	return nil, false
 }
 
 func importSpecifierImportedName(specifier *ast.ImportSpecifier) (string, bool) {

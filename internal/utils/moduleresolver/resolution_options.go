@@ -3,7 +3,9 @@ package moduleresolver
 import (
 	"encoding/binary"
 	"maps"
+	"reflect"
 	"slices"
+	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -13,18 +15,27 @@ import (
 
 type optionsDigest = xxh3.Uint128
 
+// OptionsDigest is the canonical 128-bit hash identity of a PreparedOptions snapshot.
+type OptionsDigest = optionsDigest
+
 // PreparedOptions is an immutable snapshot of runtime resolution options. It
 // owns its lists and maps and can be shared across requests and goroutines.
 // It retains no Program or filesystem state.
 type PreparedOptions struct {
-	options Options
-	key     optionsDigest
+	options          Options
+	raw              Options
+	key              optionsDigest
+	aliases          *compiledAliasMatcher
+	fallbacks        *compiledAliasMatcher
+	dirInvariant     bool
+	hasRelativePaths bool
 }
 
 // PrepareOptions copies options and encodes their cache identity once. Nil
 // and empty lists retain distinct identities, including when defaults apply.
 // Later mutations to the caller's options do not change this snapshot.
 func PrepareOptions(options Options) *PreparedOptions {
+	options.prepared = nil
 	options.Extensions = slices.Clone(options.Extensions)
 	options.Modules = slices.Clone(options.Modules)
 	options.Paths = slices.Clone(options.Paths)
@@ -45,7 +56,19 @@ func PrepareOptions(options Options) *PreparedOptions {
 		options.AliasFields[i] = slices.Clone(options.AliasFields[i])
 	}
 	key := encodeOptionsDigest(options)
-	return &PreparedOptions{options: defaultOptions(options), key: key}
+	defaulted := defaultOptions(options)
+	aliases := compileAliasMatcher(defaulted.Aliases)
+	fallbacks := compileAliasMatcher(defaulted.Fallbacks)
+	aliasesCanMatchAbs := aliases != nil && aliases.canMatchAbsolute
+	return &PreparedOptions{
+		options:          defaulted,
+		raw:              options,
+		key:              key,
+		aliases:          aliases,
+		fallbacks:        fallbacks,
+		dirInvariant:     isDirectoryInvariant(defaulted, aliasesCanMatchAbs),
+		hasRelativePaths: pathsHaveRelativeEntry(defaulted.Paths),
+	}
 }
 
 // encodeOptionsDigest hashes every field of Options canonically without
@@ -223,13 +246,99 @@ func (options *PreparedOptions) PreserveSymlinks() bool {
 	return options != nil && options.options.PreserveSymlinks
 }
 
+// Extensions returns the snapshot's effective runtime lookup extensions.
+// Callers must not mutate the returned slice.
+func (options *PreparedOptions) Extensions() []string {
+	if options == nil {
+		return nil
+	}
+	return options.options.Extensions
+}
+
+// HasExplicitAliases reports whether the snapshot was constructed with a
+// non-nil Aliases list (including an explicit empty list that suppresses
+// tsconfig path alias fallback).
+func (options *PreparedOptions) HasExplicitAliases() bool {
+	return options != nil && options.raw.Aliases != nil
+}
+
+// Digest returns the canonical hash identity of this prepared snapshot.
+func (options *PreparedOptions) Digest() OptionsDigest {
+	if options == nil {
+		return OptionsDigest{}
+	}
+	return options.key
+}
+
+// SnapshotOptions returns a read-only Options value bound to this snapshot so
+// callers that pass Options by value into Resolve skip option hashing and
+// alias compilation. Callers must not mutate the elements of returned slices
+// or maps in place; replacing any field value invalidates the binding.
+func (options *PreparedOptions) SnapshotOptions() Options {
+	if options == nil {
+		return Options{}
+	}
+	snapshot := options.raw
+	snapshot.prepared = options
+	return snapshot
+}
+
+// Prepared returns the bound *PreparedOptions snapshot when options still
+// matches the snapshot's field headers, or nil otherwise.
+func (options Options) Prepared() *PreparedOptions {
+	if options.prepared == nil || !options.matchesPrepared() {
+		return nil
+	}
+	return options.prepared
+}
+
+func sameSliceHeader[T any](a, b []T) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || unsafe.SliceData(a) == unsafe.SliceData(b)
+}
+
+func sameExtensionAliasesHeader(a, b map[string][]string) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
+func (options Options) matchesPrepared() bool {
+	raw := &options.prepared.raw
+	return options.FullySpecified == raw.FullySpecified &&
+		options.IgnoreExports == raw.IgnoreExports &&
+		options.LiteralPaths == raw.LiteralPaths &&
+		options.PreserveSymlinks == raw.PreserveSymlinks &&
+		options.NoDirectory == raw.NoDirectory &&
+		options.NodeMain == raw.NodeMain &&
+		options.NodeExports == raw.NodeExports &&
+		options.AliasPackageTargets == raw.AliasPackageTargets &&
+		options.NoSelfReference == raw.NoSelfReference &&
+		sameSliceHeader(options.Extensions, raw.Extensions) &&
+		sameSliceHeader(options.Modules, raw.Modules) &&
+		sameSliceHeader(options.Paths, raw.Paths) &&
+		sameSliceHeader(options.Conditions, raw.Conditions) &&
+		sameSliceHeader(options.Aliases, raw.Aliases) &&
+		sameSliceHeader(options.Fallbacks, raw.Fallbacks) &&
+		sameSliceHeader(options.MainFields, raw.MainFields) &&
+		sameSliceHeader(options.MainFiles, raw.MainFiles) &&
+		sameSliceHeader(options.AliasFields, raw.AliasFields) &&
+		sameExtensionAliasesHeader(options.ExtensionAliases, raw.ExtensionAliases)
+}
+
 // Resolve uses the same generation cache and resolution semantics as Resolve,
 // without encoding options again. A nil snapshot returns an empty result.
 func (options *PreparedOptions) Resolve(p *program.Program, name, containingFile string) Result {
 	if options == nil || p.FS() == nil {
 		return Result{}
 	}
-	return resolveWithOptions(p, name, containingFile, options.options, options.key)
+	return resolveWithOptions(p, name, containingFile, options.options, options.key, options)
 }
 
 // ResolveWithFS runs the same resolution semantics against a custom filesystem
@@ -239,10 +348,17 @@ func (options *PreparedOptions) ResolveWithFS(p *program.Program, fsys vfs.FS, n
 		return Result{}
 	}
 	resolverFile := containingFile
-	if isDirectoryInvariant(options.options) && len(options.options.MainFields) != 0 {
+	if options.dirInvariant && len(options.options.MainFields) != 0 && len(options.options.Aliases) == 0 && len(options.options.Fallbacks) == 0 {
 		dir := tspath.ResolvePath(p.CurrentDirectory(), tspath.GetDirectoryPath(containingFile))
 		resolverFile = tspath.ResolvePath(dir, "__import__.js")
 	}
-	resolver := nodeResolver{program: p, fs: fsys, fileName: resolverFile, options: options.options}
+	resolver := nodeResolver{
+		program:   p,
+		fs:        fsys,
+		fileName:  resolverFile,
+		options:   options.options,
+		aliases:   options.aliases,
+		fallbacks: options.fallbacks,
+	}
 	return resolver.resolve(name)
 }

@@ -7,12 +7,15 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/bundled"
 	"github.com/microsoft/TypeScript/tsc/shim/compiler"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
+	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs/osvfs"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
@@ -992,4 +995,163 @@ export { value, ns, type DefaultType, type First };
 			no_duplicates.NoDuplicatesRule.Run(ctx, nil)
 		}
 	})
+}
+
+type probeCountingFS struct {
+	vfs.FS
+	mu            sync.Mutex
+	fileExists    map[string]int
+	realpathCalls map[string]int
+}
+
+func (f *probeCountingFS) FileExists(path tspath.RootedFilePath) bool {
+	p := path.AsString()
+	f.mu.Lock()
+	if f.fileExists == nil {
+		f.fileExists = make(map[string]int)
+	}
+	f.fileExists[p]++
+	f.mu.Unlock()
+	return f.FS.FileExists(path)
+}
+
+func (f *probeCountingFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
+	p := path.AsString()
+	f.mu.Lock()
+	if f.realpathCalls == nil {
+		f.realpathCalls = make(map[string]int)
+	}
+	f.realpathCalls[p]++
+	f.mu.Unlock()
+	return f.FS.Realpath(path)
+}
+
+func (f *probeCountingFS) resetCounts() {
+	f.mu.Lock()
+	clear(f.fileExists)
+	clear(f.realpathCalls)
+	f.mu.Unlock()
+}
+
+func (f *probeCountingFS) fileExistsCount(p string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fileExists[p]
+}
+
+func (f *probeCountingFS) realpathCount(p string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.realpathCalls[p]
+}
+
+func TestNoDuplicatesAvoidsDuplicateFSProbesAndSharesUniverseRuntimeOptions(t *testing.T) {
+	t.Parallel()
+
+	const rootDir = "/no-dup-probes"
+	files := map[string]string{
+		tspath.ResolvePath(rootDir, "dep.ts"):                        "export const a = 1; export const b = 2;\n",
+		tspath.ResolvePath(rootDir, "other.ts"):                      "export const c = 3;\n",
+		tspath.ResolvePath(rootDir, "node_modules/pkg/package.json"): `{"name":"pkg","exports":{".":"./index.js","./alias":"./index.js"}}`,
+		tspath.ResolvePath(rootDir, "node_modules/pkg/index.js"):     "export const p = 1;\n",
+		tspath.ResolvePath(rootDir, "batch1.ts"): `
+import { a } from './dep.js';
+import { b } from './dep.ts';
+import { p as p1 } from 'pkg';
+import { p as p2 } from 'pkg/alias';
+`,
+		tspath.ResolvePath(rootDir, "batch2.ts"): `
+import { p as p1 } from 'pkg';
+import { p as p2 } from 'pkg/alias';
+import { c } from './other.ts';
+`,
+	}
+
+	overlay := hostfs.NewOverlayVFS(osvfs.FS(), files)
+	compilerOpts := &core.CompilerOptions{
+		NoLib:            core.TSTrue,
+		Module:           core.ModuleKindESNext,
+		ModuleResolution: core.ModuleResolutionKindBundler,
+	}
+	batch1File := tspath.ResolvePath(rootDir, "batch1.ts")
+	batch2File := tspath.ResolvePath(rootDir, "batch2.ts")
+
+	// 1. Direct compiler-backed Program over uncached countingFS verifies per-file
+	// FileExists and Realpath deduplication without RootUniverse's VFS cache masking probes.
+	directCountingFS := &probeCountingFS{FS: overlay}
+	rawProg, err := hostfs.CreateProgramFromOptions(true, compilerOpts, []string{batch1File}, hostfs.CreateCompilerHost(rootDir, directCountingFS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directProg := lintprogram.NewFromCompiler(rawProg)
+	directCountingFS.resetCounts()
+	var directDiags []rule.RuleDiagnostic
+	directCtx := lintprogram.BindContext(rule.RuleContext{SourceFile: rawProg.GetSourceFile(tspath.RootedFilePathFromAbsolute(batch1File))}, directProg).
+		WithReporter(no_duplicates.NoDuplicatesRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { directDiags = append(directDiags, d) })
+	no_duplicates.NoDuplicatesRule.Run(directCtx, nil)
+	// Expect 4 diagnostics: ./dep.js + ./dep.ts (2) and pkg + pkg/alias (2).
+	if len(directDiags) != 4 {
+		t.Fatalf("direct diagnostics = %d (%#v), want 4", len(directDiags), directDiags)
+	}
+	// './dep.js' must only be probed via FileExists ONCE (not again in hasRuntimeSibling).
+	if got := directCountingFS.fileExistsCount(tspath.ResolvePath(rootDir, "dep.js")); got != 1 {
+		t.Fatalf("FileExists(dep.js) = %d, want 1", got)
+	}
+	// 'dep.ts' must only invoke Realpath ONCE across both './dep.js' and './dep.ts' imports.
+	if got := directCountingFS.realpathCount(tspath.ResolvePath(rootDir, "dep.ts")); got != 1 {
+		t.Fatalf("Realpath(dep.ts) = %d, want 1", got)
+	}
+	// Package runtime target 'node_modules/pkg/index.js' already has Realpath applied
+	// by moduleresolver; resolveModule must not call Realpath a second time per import.
+	if got := directCountingFS.realpathCount(tspath.ResolvePath(rootDir, "node_modules/pkg/index.js")); got > 2 {
+		t.Fatalf("Realpath(node_modules/pkg/index.js) = %d, want <= 2 (at most once per unique specifier)", got)
+	}
+
+	// 2. Streamed RootUniverse batches share universe-cached runtimeResolutionOptions
+	// and moduleresolver results for 'pkg' and 'pkg/alias' with 0 package Realpath calls in batch 2.
+	countingFS := &probeCountingFS{FS: overlay}
+	universe, err := lintprogram.NewRootUniverse(lintprogram.RootUniverseOptions{
+		RootFileNames:   []string{batch1File, batch2File},
+		Host:            hostfs.CreateCompilerHost(rootDir, countingFS),
+		CompilerOptions: compilerOpts,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	batch1, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{batch1File},
+		CompilerOptions: compilerOpts,
+		Universe:        universe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diags1 []rule.RuleDiagnostic
+	ctx1 := lintprogram.BindContext(rule.RuleContext{SourceFile: batch1.GetSourceFile(batch1File)}, batch1).
+		WithReporter(no_duplicates.NoDuplicatesRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diags1 = append(diags1, d) })
+	no_duplicates.NoDuplicatesRule.Run(ctx1, nil)
+	if len(diags1) != 4 {
+		t.Fatalf("batch 1 diagnostics = %d (%#v), want 4", len(diags1), diags1)
+	}
+
+	batch2, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{batch2File},
+		CompilerOptions: compilerOpts,
+		Universe:        universe,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	countingFS.resetCounts()
+	var diags2 []rule.RuleDiagnostic
+	ctx2 := lintprogram.BindContext(rule.RuleContext{SourceFile: batch2.GetSourceFile(batch2File)}, batch2).
+		WithReporter(no_duplicates.NoDuplicatesRule.Name, rule.SeverityError, func(d rule.RuleDiagnostic) { diags2 = append(diags2, d) })
+	no_duplicates.NoDuplicatesRule.Run(ctx2, nil)
+	if len(diags2) != 2 {
+		t.Fatalf("batch 2 diagnostics = %d (%#v), want 2", len(diags2), diags2)
+	}
+	if got := countingFS.realpathCount(tspath.ResolvePath(rootDir, "node_modules/pkg/index.js")); got != 0 {
+		t.Fatalf("batch 2 Realpath(node_modules/pkg/index.js) = %d, want 0 (cached in universe)", got)
+	}
 }
