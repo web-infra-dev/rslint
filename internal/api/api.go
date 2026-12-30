@@ -14,38 +14,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 
 	"github.com/microsoft/TypeScript/tsc/shim/api/encoder"
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
-	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/web-infra-dev/rslint/internal/inspector"
 	"github.com/web-infra-dev/rslint/internal/ipc"
 )
 
-// Re-export types from inspector package for backward compatibility
+// Re-export request/response types from inspector package for the IPC handler API.
 type (
 	GetAstInfoRequest  = inspector.GetAstInfoRequest
 	GetAstInfoResponse = inspector.GetAstInfoResponse
-	NodeInfo           = inspector.NodeInfo
-	NodeListMeta       = inspector.NodeListMeta
-	TypeInfo           = inspector.TypeInfo
-	IndexInfoType      = inspector.IndexInfoType
-	SymbolInfo         = inspector.SymbolInfo
-	SignatureInfo      = inspector.SignatureInfo
-	TypePredicateInfo  = inspector.TypePredicateInfo
-	FlowInfo           = inspector.FlowInfo
 )
-
-// AstInfoBuilder wraps inspector.Builder for backward compatibility
-type AstInfoBuilder = inspector.Builder
-
-// NewAstInfoBuilder creates a new AST info builder (backward compatible)
-func NewAstInfoBuilder(c *checker.Checker, sf *ast.SourceFile) *AstInfoBuilder {
-	return inspector.NewBuilder(c, sf)
-}
 
 // Application-level message kinds handled by this service. The transport-
 // level kinds (response/error/handshake/exit) live in internal/ipc.
@@ -178,9 +160,7 @@ type LintResponse struct {
 	// lintText seeds its own explicit path.
 	//
 	// MUST NOT be omitempty: an all-ignored lint produces an empty (non-nil)
-	// slice that has to serialize as `[]`, distinct from an old binary that
-	// omits the field entirely. The JS glob-fallback keys on the field's
-	// ABSENCE, so collapsing empty→absent would re-seed phantom empty results.
+	// slice that must serialize as `[]` rather than being omitted on the wire.
 	LintedFiles []string `json:"lintedFiles"`
 	// Output holds the fixed source per file, present only when Fix was
 	// requested and at least one fix applied (ESLint LintResult.output, but
@@ -235,9 +215,9 @@ type Suggestion struct {
 	Fixes []Fix `json:"fixes,omitempty"`
 }
 
-// Handler defines the interface for handling IPC messages
+// Handler defines the interface for handling IPC messages.
 type Handler interface {
-	HandleLint(req LintRequest) (*LintResponse, error)
+	HandleLintWithContext(ctx context.Context, req LintRequest, requester Requester) (*LintResponse, error)
 	HandleGetAstInfo(req GetAstInfoRequest) (*GetAstInfoResponse, error)
 }
 
@@ -292,13 +272,6 @@ func PeerSupportsCapabilityFromContext(ctx context.Context, capability string) b
 	caps, _ := ctx.Value(peerCapabilitiesContextKey{}).(map[string]struct{})
 	_, ok := caps[capability]
 	return ok
-}
-
-// BidirectionalHandler is an optional extension to Handler. Existing handlers
-// continue to receive HandleLint; handlers that implement this interface also
-// receive the request context and reverse-RPC transport.
-type BidirectionalHandler interface {
-	HandleLintWithContext(ctx context.Context, req LintRequest, requester Requester) (*LintResponse, error)
 }
 
 // PluginTypeServiceHandler is independent from the serialized top-level API
@@ -408,13 +381,10 @@ func (s *Service) handleInbound(ctx context.Context, msg *ipc.Message) (any, err
 		}
 		s.peerCapabilities = caps
 		s.peerCapabilitiesAtomic.Store(&caps)
-		var capabilities []string
-		if _, ok := s.handler.(BidirectionalHandler); ok {
-			capabilities = append(capabilities,
-				CapabilityReversePluginLint,
-				CapabilityReverseConfigLoad,
-				CapabilityCompactPluginBatch,
-			)
+		capabilities := []string{
+			CapabilityReversePluginLint,
+			CapabilityReverseConfigLoad,
+			CapabilityCompactPluginBatch,
 		}
 		if _, ok := s.handler.(PluginTypeServiceHandler); ok {
 			capabilities = append(capabilities, CapabilityBinaryTypeOrigins)
@@ -433,30 +403,20 @@ func (s *Service) handleInbound(ctx context.Context, msg *ipc.Message) (any, err
 		if err := msg.Decode(&req); err != nil {
 			return nil, fmt.Errorf("failed to parse lint request: %w", err)
 		}
-		handler, bidirectional := s.handler.(BidirectionalHandler)
 		if len(req.EslintPlugins) > 0 {
-			if !bidirectional {
-				return nil, errors.New("API handler does not support reversePluginLint requests")
-			}
 			if _, ok := s.peerCapabilities[CapabilityReversePluginLint]; !ok {
 				return nil, errors.New("API peer does not advertise reversePluginLint capability")
 			}
 		}
 		if req.ConfigDiscovery != nil {
-			if !bidirectional {
-				return nil, errors.New("API handler does not support reverseConfigLoad requests")
-			}
 			if _, ok := s.peerCapabilities[CapabilityReverseConfigLoad]; !ok {
 				return nil, errors.New("API peer does not advertise reverseConfigLoadV1 capability")
 			}
 		}
-		if bidirectional {
-			return handler.HandleLintWithContext(ctx, req, serviceRequester{
-				Requester:        s.channel,
-				peerCapabilities: s.peerCapabilities,
-			})
-		}
-		return s.handler.HandleLint(req)
+		return s.handler.HandleLintWithContext(ctx, req, serviceRequester{
+			Requester:        s.channel,
+			peerCapabilities: s.peerCapabilities,
+		})
 
 	case KindGetAstInfo:
 		if !s.handshakeOK {
@@ -547,12 +507,7 @@ func (r *observedReader) Err() error {
 	return r.err
 }
 
-// IsIPCMode returns true if the process is in IPC mode
-func IsIPCMode() bool {
-	return os.Getenv("RSLINT_IPC") == "1"
-}
-
-func EncodeAST(sourceFile *ast.SourceFile, id string) ([]byte, error) {
+func EncodeAST(sourceFile *ast.SourceFile) ([]byte, error) {
 	data, _, err := encoder.EncodeSourceFile(sourceFile)
 	return data, err
 }

@@ -351,23 +351,17 @@ func NewFullProgramReclaimableCheckerPoolFactory(minDemand int) func(*compiler.P
 	return NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(minDemand, true, nil)
 }
 
-// NewFullProgramRightSizedCheckerPoolFactory returns a CreateCheckerPool
-// callback for full-program checking (--type-check / --type-check-only).
-// Demand is floored at max(minDemand, directRoots, checkedFiles) and their
-// syntax weight so checker count scales accurately for tiny subprojects,
+// NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache returns a
+// CreateCheckerPool callback for full-program checking (--type-check /
+// --type-check-only), sharing memCache across programs in the same load or
+// build. Demand is floored at max(minDemand, directRoots, checkedFiles) and
+// their syntax weight so checker count scales accurately for tiny subprojects,
 // giant-file projects, and thin-root projects with many transitive checked
 // files. Bound lint targets configured via ConfigureBoundTargets and remaining
 // semantically checked or declaration-eligible files are partitioned via
 // deterministic Graham LPT using separate per-phase weight vectors (lint,
 // semantic, declaration) so each file only contributes load to the passes that
 // process it.
-func NewFullProgramRightSizedCheckerPoolFactory(minDemand int, allowShrink bool) func(*compiler.Program) compiler.CheckerPool {
-	return NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(minDemand, allowShrink, nil)
-}
-
-// NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache is like
-// NewFullProgramRightSizedCheckerPoolFactory, sharing memCache across programs
-// in the same load or build.
 func NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(
 	minDemand int,
 	allowShrink bool,

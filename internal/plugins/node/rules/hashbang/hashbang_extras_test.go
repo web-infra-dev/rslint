@@ -352,17 +352,19 @@ func TestHashbangEditDemand(t *testing.T) {
 	HashbangRule.Run(rule.RuleContext{}, nil)
 }
 
-type legacyEditorBOMFileSystem struct {
+type bomSourceWrapperFS struct {
 	vfs.FS
 	overlay vfs.FS
 }
 
-func (f legacyEditorBOMFileSystem) ReadFile(path tspath.RootedFilePath) (string, bool) {
+var _ utils.BOMSource = bomSourceWrapperFS{}
+
+func (f bomSourceWrapperFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
 	return f.overlay.ReadFile(path)
 }
 
-func (f legacyEditorBOMFileSystem) SourceHasBOM(path string) bool {
-	return utils.SourceHasBOM(f.overlay, path)
+func (f bomSourceWrapperFS) ReadSourceBOM(path string) (bool, error) {
+	return utils.ReadSourceBOM(f.overlay, path)
 }
 
 func TestHashbangBOMProvidersOverrideDiskFastPath(t *testing.T) {
@@ -385,7 +387,7 @@ func TestHashbangBOMProvidersOverrideDiskFastPath(t *testing.T) {
 		fs    vfs.FS
 	}{
 		{label: "BOMSource", fs: overlay},
-		{label: "legacy-SourceHasBOM", fs: legacyEditorBOMFileSystem{FS: disk, overlay: overlay}},
+		{label: "BOMSource-wrapper", fs: bomSourceWrapperFS{FS: disk, overlay: overlay}},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			t.Parallel()

@@ -146,8 +146,8 @@ func TestRootProgramsMatchCompatibilityProgram(t *testing.T) {
 			t.Fatalf("source metadata differs for %q: legacy=%+v direct=%+v", target.Path, legacyMetadata, sourceProgram.SourceFileMetadata(directFile))
 		}
 
-		programAST, programErr := api.EncodeAST(programFile, target.Path)
-		directAST, directErr := api.EncodeAST(directFile, target.Path)
+		programAST, programErr := api.EncodeAST(programFile)
+		directAST, directErr := api.EncodeAST(directFile)
 		if programErr != nil || directErr != nil {
 			t.Fatalf("EncodeAST for %q: Program=%v direct=%v", target.Path, programErr, directErr)
 		}

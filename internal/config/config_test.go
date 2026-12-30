@@ -438,9 +438,10 @@ func TestIsFileMatchedDotSlashPrefix(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isFileMatched(tt.filePath, tt.patterns, cwd)
+			matchPath := newFileMatchPath(tt.filePath, cwd)
+			result := matchPath.matchesAny(tt.patterns)
 			if result != tt.expected {
-				t.Errorf("isFileMatched(%q, %v, %q) = %v, expected %v",
+				t.Errorf("matchesAny(%q, %v, %q) = %v, expected %v",
 					tt.filePath, tt.patterns, cwd, result, tt.expected)
 			}
 		})

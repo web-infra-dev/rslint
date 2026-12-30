@@ -19,7 +19,7 @@ type serviceTestHandler struct {
 	lintCalls atomic.Int32
 }
 
-func (h *serviceTestHandler) HandleLint(LintRequest) (*LintResponse, error) {
+func (h *serviceTestHandler) HandleLintWithContext(context.Context, LintRequest, Requester) (*LintResponse, error) {
 	h.lintCalls.Add(1)
 	return &LintResponse{Diagnostics: []Diagnostic{}, LintedFiles: []string{}}, nil
 }
@@ -334,7 +334,7 @@ func TestService_BidirectionalLintKeepsReadLoopRunning(t *testing.T) {
 	}
 }
 
-func TestService_LegacyHandlerFallback(t *testing.T) {
+func TestService_BasicLintWithoutPeerCapabilities(t *testing.T) {
 	handler := &serviceTestHandler{}
 	pair := newServiceChannelPair(t, handler, nil)
 	ctx := requestContext(t)
@@ -346,15 +346,18 @@ func TestService_LegacyHandlerFallback(t *testing.T) {
 	if err := message.Decode(&response); err != nil {
 		t.Fatalf("decode handshake: %v", err)
 	}
-	if len(response.Capabilities) != 0 {
-		t.Fatalf("legacy handler advertised unsupported capabilities: %+v", response.Capabilities)
+	if len(response.Capabilities) != 3 ||
+		response.Capabilities[0] != CapabilityReversePluginLint ||
+		response.Capabilities[1] != CapabilityReverseConfigLoad ||
+		response.Capabilities[2] != CapabilityCompactPluginBatch {
+		t.Fatalf("unexpected handler capabilities: %+v", response.Capabilities)
 	}
 
 	if _, err := pair.peer.SendRequest(ctx, KindLint, LintRequest{}); err != nil {
-		t.Fatalf("legacy lint handler: %v", err)
+		t.Fatalf("lint request: %v", err)
 	}
 	if handler.lintCalls.Load() != 1 {
-		t.Fatalf("expected legacy HandleLint once, got %d", handler.lintCalls.Load())
+		t.Fatalf("expected HandleLintWithContext once, got %d", handler.lintCalls.Load())
 	}
 	if _, err := pair.peer.SendRequest(ctx, ipc.KindExit, struct{}{}); err != nil {
 		t.Fatalf("exit request: %v", err)
@@ -508,29 +511,6 @@ func TestService_ConfigDiscoveryRequiresAdvertisedCapability(t *testing.T) {
 			_, _ = pair.peer.SendRequest(ctx, ipc.KindExit, struct{}{})
 		})
 	}
-}
-
-func TestService_RejectsPluginMetadataForLegacyHandler(t *testing.T) {
-	handler := &serviceTestHandler{}
-	pair := newServiceChannelPair(t, handler, nil)
-	ctx := requestContext(t)
-
-	if _, err := pair.peer.SendRequest(ctx, ipc.KindHandshake, HandshakeRequest{
-		Version:      Version,
-		Capabilities: []string{CapabilityReversePluginLint},
-	}); err != nil {
-		t.Fatalf("handshake: %v", err)
-	}
-	_, err := pair.peer.SendRequest(ctx, KindLint, LintRequest{
-		EslintPlugins: []EslintPluginEntry{{Prefix: "community", RuleNames: []string{"rule"}}},
-	})
-	if err == nil || !strings.Contains(err.Error(), "handler does not support reversePluginLint") {
-		t.Fatalf("expected unsupported-handler error, got %v", err)
-	}
-	if handler.lintCalls.Load() != 0 {
-		t.Fatalf("legacy HandleLint must not receive plugin metadata, got %d calls", handler.lintCalls.Load())
-	}
-	_, _ = pair.peer.SendRequest(ctx, ipc.KindExit, struct{}{})
 }
 
 func TestService_TruncatedFrameIsNotCleanShutdown(t *testing.T) {

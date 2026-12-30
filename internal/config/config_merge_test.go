@@ -1192,8 +1192,8 @@ func TestConfigDecode_PreservesNonGlobalIgnoreObjectShape(t *testing.T) {
 		if len(cfg) != 1 || isGlobalIgnoreEntry(cfg[0]) {
 			t.Fatalf("entry with another authored key must not become a global ignore: %#v", cfg)
 		}
-		if ignores := extractConfigIgnores(cfg); len(ignores) != 0 {
-			t.Fatalf("entry-level ignore leaked into global ignores: %#v", ignores)
+		if cfg.IsFileIgnored("/repo/dist/app.ts", "/repo") {
+			t.Fatalf("entry-level ignore leaked into global ignores: %#v", cfg)
 		}
 
 		encoded, err := json.Marshal(cfg)

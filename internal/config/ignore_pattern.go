@@ -363,11 +363,6 @@ func ignorePatternMatches(pattern IgnorePattern, path string) bool {
 	return pattern.matcher().Match(path)
 }
 
-// isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
-func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
-	return isFileIgnoredNormalized(filePath, strings.ReplaceAll(filePath, "\\", "/"), patterns)
-}
-
 func isFileIgnoredNormalized(path string, unixPath string, patterns []IgnorePattern) bool {
 	return applyFileIgnorePatternsNormalized(path, unixPath, patterns, false)
 }

@@ -21,14 +21,3 @@ func ParseJSONC(data []byte, v interface{}) error {
 	standardJSON := ast.Pack()
 	return json.Unmarshal(standardJSON, v)
 }
-
-// StripJSONComments removes comments from JSONC and returns clean JSON string
-func StripJSONComments(jsoncString string) string {
-	ast, err := hujson.Parse([]byte(jsoncString))
-	if err != nil {
-		return jsoncString // Return original on error
-	}
-
-	ast.Standardize()
-	return string(ast.Pack())
-}

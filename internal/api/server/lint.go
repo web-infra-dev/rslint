@@ -975,7 +975,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 	if req.IncludeEncodedSourceFiles {
 		encodedSourceFiles := make(map[string]api.ByteArray)
 		for filePath, sourceFile := range sourceFiles {
-			encoded, err := api.EncodeAST(sourceFile, filePath)
+			encoded, err := api.EncodeAST(sourceFile)
 
 			if err != nil {
 				// Log error but don't fail the entire request

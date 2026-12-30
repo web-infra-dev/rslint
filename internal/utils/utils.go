@@ -141,9 +141,9 @@ func IsESTreeLiteralKind(kind ast.Kind) bool {
 // comments) and at most one trailing comma before `closeCh`.
 //
 // The backward search scans raw bytes without full lexical context; callers
-// with an *ast.SourceFile should prefer [RangeEnclosingDelimitersInFile] (or
-// [SliceEnclosingDelimitersInFile]) so opening-delimiter characters inside
-// preceding comments are skipped accurately.
+// with an *ast.SourceFile should prefer [RangeEnclosingDelimitersInFile] so
+// opening-delimiter characters inside preceding comments are skipped
+// accurately.
 //
 // ok is false when either delimiter is missing, so callers that build fixer
 // text never emit a silently truncated span.
@@ -205,17 +205,6 @@ func RangeEnclosingDelimitersInFile(sourceFile *ast.SourceFile, start, end int, 
 		return core.TextRange{}, false
 	}
 	return core.NewTextRange(openPos, closeEnd), true
-}
-
-// SliceEnclosingDelimitersInFile returns the source text of the range computed
-// by RangeEnclosingDelimitersInFile, including both delimiters. ok is false
-// when sourceFile is nil or either delimiter token is missing.
-func SliceEnclosingDelimitersInFile(sourceFile *ast.SourceFile, start, end int, open byte, closeCh byte) (string, bool) {
-	r, ok := RangeEnclosingDelimitersInFile(sourceFile, start, end, open, closeCh)
-	if !ok {
-		return "", false
-	}
-	return sourceFile.Text()[r.Pos():r.End()], true
 }
 
 func clampDelimiterRange(textLen, start, end int) (int, int, bool) {
@@ -522,23 +511,6 @@ func Filter[T any](slice []T, f func(T) bool) []T {
 }
 
 // Source: typescript-go/tsc/internal/core/core.go
-func FilterIndex[T any](slice []T, f func(T, int, []T) bool) []T {
-	for i, value := range slice {
-		if !f(value, i, slice) {
-			result := slices.Clone(slice[:i])
-			for i++; i < len(slice); i++ {
-				value = slice[i]
-				if f(value, i, slice) {
-					result = append(result, value)
-				}
-			}
-			return result
-		}
-	}
-	return slice
-}
-
-// Source: typescript-go/tsc/internal/core/core.go
 func Map[T, U any](slice []T, f func(T) U) []U {
 	if len(slice) == 0 {
 		return nil
@@ -568,15 +540,6 @@ func Every[T any](slice []T, f func(T) bool) bool {
 		}
 	}
 	return true
-}
-
-// Source: typescript-go/tsc/internal/core/core.go
-func Flatten[T any](array [][]T) []T {
-	var result []T
-	for _, subArray := range array {
-		result = append(result, subArray...)
-	}
-	return result
 }
 
 // IsConstructorName reports whether `name` follows the ESLint constructor
@@ -699,16 +662,6 @@ func LineContentEnd(text string, nextLineStart int) int {
 // exclusions used by lint-target discovery and source-only Program roots.
 // Aligned with JS-side SCAN_EXCLUDE_DIRS: new Set(['node_modules', '.git']).
 var DefaultExcludeDirNames = []string{"node_modules", ".git"}
-
-// DefaultIgnoreDirGlobs returns glob patterns derived from DefaultExcludeDirNames,
-// suitable for use with lint-target ignore matching.
-func DefaultIgnoreDirGlobs() []string {
-	globs := make([]string, len(DefaultExcludeDirNames))
-	for i, name := range DefaultExcludeDirNames {
-		globs[i] = name + "/**"
-	}
-	return globs
-}
 
 func Must[T any](v T, err error) T {
 	if err != nil {
