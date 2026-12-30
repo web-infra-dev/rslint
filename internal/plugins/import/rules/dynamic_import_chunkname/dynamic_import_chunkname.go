@@ -6,6 +6,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
+	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils"
 	"github.com/web-infra-dev/rslint/internal/utils/ecmascript"
@@ -113,6 +114,19 @@ func getCompiledOptions(ctx rule.RuleContext, rawOptions []any) *compiledOptions
 	})
 }
 
+// mayHaveImportCall reports whether sourceFile may contain an `import(...)`
+// call expression anywhere in its AST, including inside ambient declarations
+// (such as `declare class C extends lazy(() => import('./x')) {}`) where tsgo
+// clears SubtreeContainsDynamicImport on the erased wrapper while retaining
+// NodeFlagsPossiblyContainsDynamicImport on the SourceFile. Checking the parser
+// flag first avoids triggering tsgo's lazy full-AST SubtreeFacts() walk.
+func mayHaveImportCall(sourceFile *ast.SourceFile) bool {
+	if sourceFile != nil && sourceFile.AsNode().Flags&ast.NodeFlagsPossiblyContainsDynamicImport != 0 {
+		return true
+	}
+	return import_utils.MayHaveDynamicImport(sourceFile)
+}
+
 // See: https://github.com/import-js/eslint-plugin-import/blob/v2.32.0/src/rules/dynamic-import-chunkname.js
 var DynamicImportChunknameRule = rule.Rule{
 	Name:   "import/dynamic-import-chunkname",
@@ -120,8 +134,13 @@ var DynamicImportChunknameRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := getCompiledOptions(ctx, rawOptions)
 		if opts.chunkSubstrRegex == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
+		if !mayHaveImportCall(ctx.SourceFile) &&
+			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.importFunctions...) {
+			return nil
+		}
+		ruleCtx := ctx
 		chunkSubstrRegex := opts.chunkSubstrRegex
 		chunkSubstrFormat := opts.chunkSubstrFormat
 
@@ -129,31 +148,31 @@ var DynamicImportChunknameRule = rule.Rule{
 			if arg == nil {
 				return
 			}
-			comments := leadingComments(ctx, arg)
+			comments := leadingComments(ruleCtx, arg)
 
 			if len(comments) == 0 && !opts.allowEmpty {
-				ctx.ReportNode(node, rule.RuleMessage{Description: noLeadingCommentMessage})
+				ruleCtx.ReportNode(node, rule.RuleMessage{Description: noLeadingCommentMessage})
 				return
 			}
 
-			text := ctx.SourceFile.Text()
+			text := ruleCtx.SourceFile.Text()
 			isChunknamePresent := false
 			isEagerModePresent := false
 
 			for _, comment := range comments {
 				if comment.Kind != ast.KindMultiLineCommentTrivia {
-					ctx.ReportNode(node, rule.RuleMessage{Description: nonBlockCommentMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: nonBlockCommentMessage})
 					return
 				}
 				value := utils.CommentValue(text, comment)
 
 				if !paddedCommentRegex.Test(value) {
-					ctx.ReportNode(node, rule.RuleMessage{Description: noPaddingMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: noPaddingMessage})
 					return
 				}
 				// Webpack evaluates the comment as an object literal body.
 				if !isValidWebpackCommentBody(value) || !commentStyleRegex.Test(value) {
-					ctx.ReportNode(node, rule.RuleMessage{Description: invalidSyntaxMessage})
+					ruleCtx.ReportNode(node, rule.RuleMessage{Description: invalidSyntaxMessage})
 					return
 				}
 				if eagerModeRegex.Test(value) {
@@ -165,7 +184,7 @@ var DynamicImportChunknameRule = rule.Rule{
 			}
 
 			if isChunknamePresent && isEagerModePresent {
-				ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Description: eagerModeMessage}, func() []rule.RuleSuggestion {
+				ruleCtx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{Description: eagerModeMessage}, func() []rule.RuleSuggestion {
 					return []rule.RuleSuggestion{
 						{
 							Message:  rule.RuleMessage{Description: "Remove webpackChunkName"},
@@ -180,7 +199,7 @@ var DynamicImportChunknameRule = rule.Rule{
 			}
 
 			if !isChunknamePresent && !opts.allowEmpty && !isEagerModePresent {
-				ctx.ReportNode(node, rule.RuleMessage{
+				ruleCtx.ReportNode(node, rule.RuleMessage{
 					Description: "dynamic imports require a leading comment in the form /*" + chunkSubstrFormat + "*/",
 				})
 			}

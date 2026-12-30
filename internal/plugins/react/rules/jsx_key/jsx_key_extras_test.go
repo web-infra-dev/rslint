@@ -2,6 +2,7 @@ package jsx_key
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -413,6 +414,31 @@ React.Children.toArray(
 			Tsx: true,
 			Errors: []rule_tester.InvalidTestCaseError{
 				{MessageId: "missingIterKey", Line: 5, Column: 17},
+			},
+		},
+		// 3-level nested Children.toArray: inner re-enter suppresses <A/>,
+		// inner exit clears flag so sibling <B/> reports.
+		{
+			Code: `
+React.Children.toArray([
+  React.Children.toArray(a),
+  React.Children.toArray([
+    xs.map(x => <A/>),
+  ]),
+  ys.map(y => <B/>),
+]);
+`,
+			Tsx: true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingIterKey", Line: 7, Column: 15},
+			},
+		},
+		// Unicode-escaped toArray still suppresses its body and clears afterwards.
+		{
+			Code: `React.Children.\u0074\u006fArray(xs.map(x => <A/>)); [<B/>];`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "missingArrayKey", Line: 1, Column: 55},
 			},
 		},
 		// Multiple JSX children of a JSX parent, duplicate keys across
@@ -1107,27 +1133,170 @@ Preact.Children.toArray(Array.from(xs,x=><X/>));`,
 		})
 }
 
-func TestJsxKeyGatesCallExitListenerOnToArray(t *testing.T) {
-	noToArray := parser.ParseSourceFile(ast.SourceFileParseOptions{
-		FileName: "/no-to-array.tsx",
-		PathKey:  "/no-to-array.tsx",
-	}, "const el = xs.map((x) => <div key={x} />);\n", core.ScriptKindTSX)
-	noExitListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: noToArray}, nil)
-	if noExitListeners[rule.ListenerOnExit(ast.KindCallExpression)] != nil {
-		t.Fatal("unexpected CallExpression exit listener registered without toArray")
+func TestJsxKeyEnterOnlyAndListenerGating(t *testing.T) {
+	t.Parallel()
+
+	assertNoExitListeners := func(t *testing.T, listeners rule.RuleListeners) {
+		t.Helper()
+		for kind := range listeners {
+			if kind >= rule.ListenerPhaseStride {
+				t.Fatalf("unexpected non-enter listener registered: %v", kind)
+			}
+		}
 	}
 
+	// Non-JSX .ts files and JSX-capable files without '<' return nil.
+	tsFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const xs = [1, 2].map((x) => x + 1);\n", core.ScriptKindTS)
+	if got := JsxKeyRule.Run(rule.RuleContext{SourceFile: tsFile}, nil); got != nil {
+		t.Fatalf("expected nil listeners for .ts file, got %d", len(got))
+	}
+	noTagTSX := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-tag.tsx",
+		PathKey:  "/no-tag.tsx",
+	}, "export const n = 1 + 2;\n", core.ScriptKindTSX)
+	if got := JsxKeyRule.Run(rule.RuleContext{SourceFile: noTagTSX}, nil); got != nil {
+		t.Fatalf("expected nil listeners for .tsx file without '<', got %d", len(got))
+	}
+
+	// Default options omit KindJsxElement, KindJsxFragment, and KindCallExpression
+	// when neither map/from nor Children+toArray is present.
+	simpleJSX := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/simple.tsx",
+		PathKey:  "/simple.tsx",
+	}, "const el = <div>{items.toArray()}</div>;\n", core.ScriptKindTSX)
+	simpleListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: simpleJSX}, nil)
+	assertNoExitListeners(t, simpleListeners)
+	if simpleListeners[ast.KindJsxElement] != nil {
+		t.Fatal("unexpected KindJsxElement listener under default options")
+	}
+	if simpleListeners[ast.KindJsxFragment] != nil {
+		t.Fatal("unexpected KindJsxFragment listener without checkFragmentShorthand")
+	}
+	if simpleListeners[ast.KindCallExpression] != nil {
+		t.Fatal("unexpected KindCallExpression listener without map/from or Children+toArray")
+	}
+
+	// Enabling options activates the corresponding enter-only listeners.
+	optListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: simpleJSX}, []any{map[string]any{
+		"warnOnDuplicates":       true,
+		"checkFragmentShorthand": true,
+	}})
+	assertNoExitListeners(t, optListeners)
+	if optListeners[ast.KindJsxElement] == nil || optListeners[ast.KindJsxFragment] == nil {
+		t.Fatal("expected KindJsxElement and KindJsxFragment listeners when options are enabled")
+	}
+
+	// Even with Children.toArray (plain or unicode-escaped), jsx-key stays 100% enter-only.
 	for _, code := range []string{
+		"const el = xs.map((x) => <div key={x} />);\n",
 		"React.Children.toArray(xs.map((x) => <div />));\n",
-		"React.Children.\\u0074\\u006fArray(xs.map((x) => <div />));\n",
+		"React.Children.\\u0074\\u006fArray([<div />]);\n",
 	} {
 		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
-			FileName: "/with-to-array.tsx",
-			PathKey:  "/with-to-array.tsx",
+			FileName: "/with-call.tsx",
+			PathKey:  "/with-call.tsx",
 		}, code, core.ScriptKindTSX)
-		withExitListeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: sf}, nil)
-		if withExitListeners[rule.ListenerOnExit(ast.KindCallExpression)] == nil {
-			t.Fatalf("expected CallExpression exit listener for %q", code)
+		listeners := JsxKeyRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+		assertNoExitListeners(t, listeners)
+		if listeners[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+	}
+}
+
+func TestJsxKeyChainedConcatInsideChildrenToArrayLinear(t *testing.T) {
+	t.Parallel()
+
+	buildChain := func(chainLen int) string {
+		var b strings.Builder
+		b.WriteString("const a = React.Children.toArray(items.map(x => <Row />)")
+		for range chainLen {
+			b.WriteString(".concat(<Row key={id} />)")
+		}
+		b.WriteString(");\nconst b = [<Row />];\n")
+		return b.String()
+	}
+
+	// Verify full rule execution exercises withinChildrenToArray on all 2,001
+	// inner calls (hasMapOrFrom is true via items.map), suppresses <Row /> inside
+	// Children.toArray, and still reports the trailing array literal outside it.
+	sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/chained-to-array.tsx",
+		PathKey:  "/chained-to-array.tsx",
+	}, buildChain(2000), core.ScriptKindTSX)
+	var reported []string
+	ctx := (rule.RuleContext{SourceFile: sf}).WithDiagnosticConsumer(
+		JsxKeyRule.Name,
+		rule.SeverityError,
+		rule.DiagnosticConsumer{
+			Demand: rule.EditDemandNone,
+			Report: func(d rule.RuleDiagnostic) {
+				reported = append(reported, d.Message.Id)
+			},
+		},
+	)
+	listeners := JsxKeyRule.Run(ctx, nil)
+	var walk ast.Visitor
+	walk = func(n *ast.Node) bool {
+		if fn := listeners[n.Kind]; fn != nil {
+			fn(n)
+		}
+		n.ForEachChild(walk)
+		return false
+	}
+	walk(sf.AsNode())
+	if !slices.Equal(reported, []string{"missingArrayKey"}) {
+		t.Fatalf("reported = %v, want [missingArrayKey]", reported)
+	}
+
+	// Directly assert O(1) parent-hop cost on isNodeInsideCounted at N=200 and N=2000.
+	measureHops := func(chainLen int) (checkedCalls int, totalHops int) {
+		file := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained-hops.tsx",
+			PathKey:  "/chained-hops.tsx",
+		}, buildChain(chainLen), core.ScriptKindTSX)
+		var activeToArray *ast.Node
+		var visit ast.Visitor
+		visit = func(n *ast.Node) bool {
+			switch n.Kind {
+			case ast.KindCallExpression:
+				if isChildrenToArrayCall(n.AsCallExpression(), "React") {
+					activeToArray = n
+				} else if activeToArray != nil {
+					inside, hops := isNodeInsideCounted(n, activeToArray)
+					if !inside {
+						t.Fatalf("N=%d: expected inner call to be inside Children.toArray", chainLen)
+					}
+					checkedCalls++
+					totalHops += hops
+				}
+			case ast.KindArrayLiteralExpression:
+				if activeToArray != nil {
+					inside, hops := isNodeInsideCounted(n, activeToArray)
+					if inside {
+						t.Fatalf("N=%d: expected trailing array to be outside Children.toArray", chainLen)
+					}
+					totalHops += hops
+					activeToArray = nil
+				}
+			}
+			n.ForEachChild(visit)
+			return false
+		}
+		visit(file.AsNode())
+		return checkedCalls, totalHops
+	}
+
+	for _, n := range []int{200, 2000} {
+		checkedCalls, hops := measureHops(n)
+		if checkedCalls != n+1 {
+			t.Fatalf("N=%d: checkedCalls = %d, want %d", n, checkedCalls, n+1)
+		}
+		if hops != 0 {
+			t.Fatalf("N=%d: expected 0 parent-chain hops via O(1) span check, got %d", n, hops)
 		}
 	}
 }

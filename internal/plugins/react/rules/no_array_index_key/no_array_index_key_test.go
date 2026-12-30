@@ -1,9 +1,16 @@
 package no_array_index_key
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/binder"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/react/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
+	"github.com/web-infra-dev/rslint/internal/rule/ruleruntime"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -13,6 +20,9 @@ func TestNoArrayIndexKeyRule(t *testing.T) {
 		{Code: `<Foo key="foo" />;`, Tsx: true},
 		{Code: `<Foo key={i} />;`, Tsx: true},
 		{Code: `<Foo key />;`, Tsx: true},
+		{Code: `<Item key={} />;`, Tsx: true},
+		{Code: `xs.map((x, i) => <Item key={/*TODO*/} />);`, Tsx: true},
+		{Code: `xs.map((x, i) => <Item key={} />);`, Tsx: true},
 		{Code: `<Foo key={` + "`" + `foo-${i}` + "`" + `} />;`, Tsx: true},
 		{Code: `<Foo key={'foo-' + i} />;`, Tsx: true},
 
@@ -1038,5 +1048,235 @@ foo.map((bar, i) => {
 				{MessageId: "noArrayIndex", Line: 4, Column: 18},
 			},
 		},
+
+		// ---- Chained iterators preserve exact ancestor scope parity ----
+		{
+			Code: `foo.map((a, i) => <Foo key={j} />).map((b, j) => <Bar key={b.id} />)`,
+			Tsx:  true,
+			Errors: []rule_tester.InvalidTestCaseError{
+				{MessageId: "noArrayIndex", Line: 1, Column: 29},
+			},
+		},
 	})
+}
+
+func TestNoArrayIndexKeyEnterOnlyAndListenerGating(t *testing.T) {
+	t.Parallel()
+
+	// Files without "key" return nil listeners.
+	noKey := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-key.tsx",
+		PathKey:  "/no-key.tsx",
+	}, "foo.map((bar, i) => <Foo id={i} />);\n", core.ScriptKindTSX)
+	if got := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: noKey}, nil); got != nil {
+		t.Fatalf("expected nil listeners without key identifier, got %d", len(got))
+	}
+
+	// Non-JSX .ts files with "key" but no createElement/cloneElement/react return nil.
+	plainTS := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/plain.ts",
+		PathKey:  "/plain.ts",
+	}, "const obj = { key: 1 };\n", core.ScriptKindTS)
+	if got := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: plainTS}, nil); got != nil {
+		t.Fatalf("expected nil listeners for plain .ts file, got %d", len(got))
+	}
+
+	// JSX-only files without createElement/cloneElement/react register only KindJsxAttribute (no exit listeners).
+	jsxOnly := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/jsx-only.tsx",
+		PathKey:  "/jsx-only.tsx",
+	}, "foo.map((bar, i) => <Foo key={i} />);\n", core.ScriptKindTSX)
+	jsxOnlyListeners := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: jsxOnly}, nil)
+	for kind := range jsxOnlyListeners {
+		if kind >= rule.ListenerPhaseStride {
+			t.Fatalf("unexpected non-enter listener registered: %v", kind)
+		}
+	}
+	if jsxOnlyListeners[ast.KindJsxAttribute] == nil || jsxOnlyListeners[ast.KindCallExpression] != nil {
+		t.Fatalf("expected only KindJsxAttribute listener, got %v", jsxOnlyListeners)
+	}
+
+	// Files with cloneElement / react register enter-only listeners (no ListenerOnExit).
+	withClone := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/with-clone.tsx",
+		PathKey:  "/with-clone.tsx",
+	}, "import { cloneElement } from 'react';\nfoo.map((bar, i) => cloneElement(c, { key: i }));\n", core.ScriptKindTSX)
+	withCloneListeners := NoArrayIndexKeyRule.Run(rule.RuleContext{SourceFile: withClone}, nil)
+	for kind := range withCloneListeners {
+		if kind >= rule.ListenerPhaseStride {
+			t.Fatalf("unexpected non-enter listener registered: %v", kind)
+		}
+	}
+	if withCloneListeners[ast.KindCallExpression] == nil {
+		t.Fatal("expected KindCallExpression listener when react import is present")
+	}
+
+	// Without TypeChecker, ctx.Refs resolves shadowed imports accurately, and
+	// without Refs or TypeChecker, top-level ImportDeclaration scan still works.
+	shadowedCode := `import { cloneElement } from 'react';
+foo.map((item, i) => {
+  const cloneElement = (...args: any[]) => args;
+  return cloneElement(item, { key: i });
+});
+`
+	shadowedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/shadowed.tsx",
+		PathKey:  "/shadowed.tsx",
+	}, shadowedCode, core.ScriptKindTSX)
+	binder.BindSourceFile(shadowedSF)
+	var shadowedIdent *ast.Node
+	var findCallee func(*ast.Node) bool
+	findCallee = func(n *ast.Node) bool {
+		if n.Kind == ast.KindCallExpression {
+			ce := n.AsCallExpression().Expression
+			if ce != nil && ce.Kind == ast.KindIdentifier && ce.AsIdentifier().Text == "cloneElement" {
+				shadowedIdent = ce
+				return true
+			}
+		}
+		return n.ForEachChild(findCallee)
+	}
+	findCallee(shadowedSF.AsNode())
+	if shadowedIdent == nil {
+		t.Fatal("failed to locate cloneElement call identifier")
+	}
+	_, refsInit, _ := ruleruntime.ResolveLanguageDefaults(shadowedSF.FileName().AsString(), rule.LanguageOptions{SourceType: "module"})
+	refsCtx := rule.RuleContext{
+		SourceFile: shadowedSF,
+		Refs:       ruleruntime.NewRefStore(shadowedSF, &core.CompilerOptions{}, nil, refsInit),
+	}
+	if isImportSpecifierFromReact(refsCtx, shadowedIdent) {
+		t.Fatal("expected shadowed cloneElement to resolve to local binding without TypeChecker")
+	}
+
+	// Direct unshadowed import without Refs or TypeChecker uses top-level statement check.
+	unshadowedSF := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/unshadowed.tsx",
+		PathKey:  "/unshadowed.tsx",
+	}, "import { cloneElement } from 'react';\nfoo.map((item, i) => cloneElement(item, { key: i }));\n", core.ScriptKindTSX)
+	var directIdent *ast.Node
+	var findDirect func(*ast.Node) bool
+	findDirect = func(n *ast.Node) bool {
+		if n.Kind == ast.KindCallExpression {
+			ce := n.AsCallExpression().Expression
+			if ce != nil && ce.Kind == ast.KindIdentifier && ce.AsIdentifier().Text == "cloneElement" {
+				directIdent = ce
+				return true
+			}
+		}
+		return n.ForEachChild(findDirect)
+	}
+	findDirect(unshadowedSF.AsNode())
+	if directIdent == nil {
+		t.Fatal("failed to locate direct cloneElement call identifier")
+	}
+	if !isImportSpecifierFromReact(rule.RuleContext{SourceFile: unshadowedSF}, directIdent) {
+		t.Fatal("expected top-level react ImportSpecifier fallback to match")
+	}
+}
+
+func TestNoArrayIndexKeyChainedConcatLinear(t *testing.T) {
+	t.Parallel()
+
+	runRule := func(code string) int {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained.tsx",
+			PathKey:  "/chained.tsx",
+		}, code, core.ScriptKindTSX)
+		var count int
+		ctx := (rule.RuleContext{SourceFile: sf}).WithDiagnosticConsumer(
+			NoArrayIndexKeyRule.Name,
+			rule.SeverityError,
+			rule.DiagnosticConsumer{
+				Demand: rule.EditDemandNone,
+				Report: func(rule.RuleDiagnostic) {
+					count++
+				},
+			},
+		)
+		listeners := NoArrayIndexKeyRule.Run(ctx, nil)
+		var walk ast.Visitor
+		walk = func(n *ast.Node) bool {
+			if fn := listeners[n.Kind]; fn != nil {
+				fn(n)
+			}
+			n.ForEachChild(walk)
+			return false
+		}
+		walk(sf.AsNode())
+		return count
+	}
+
+	const chainLen = 2000
+	var b strings.Builder
+	b.WriteString("const el = []")
+	for range chainLen {
+		b.WriteString(".concat(<Row key={id} />)")
+	}
+	b.WriteString(";\n")
+	if got := runRule(b.String()); got != 0 {
+		t.Fatalf("chained .concat(<Row key={id} />) outside map reported %d diagnostics, want 0", got)
+	}
+
+	b.Reset()
+	b.WriteString("const el = xs.map((x, i) => []")
+	for range chainLen {
+		b.WriteString(".concat(<Row key={i} />)")
+	}
+	b.WriteString(");\n")
+	if got := runRule(b.String()); got != chainLen {
+		t.Fatalf("chained .concat(<Row key={i} />) inside map reported %d diagnostics, want %d", got, chainLen)
+	}
+
+	// Directly assert O(N) parent-hop growth on enclosingIndexLookup at N=200 vs N=2000.
+	measureHops := func(n int) int {
+		var sb strings.Builder
+		sb.WriteString("const el = xs.map((x, i) => []")
+		for range n {
+			sb.WriteString(".concat(<Row key={i} />)")
+		}
+		sb.WriteString(");\n")
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chained-hops.tsx",
+			PathKey:  "/chained-hops.tsx",
+		}, sb.String(), core.ScriptKindTSX)
+		lookup := enclosingIndexLookup{
+			getIndexParam: func(call *ast.CallExpression) string {
+				if call.Expression != nil && call.Expression.Kind == ast.KindPropertyAccessExpression {
+					name := call.Expression.AsPropertyAccessExpression().Name()
+					if name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "map" {
+						return "i"
+					}
+				}
+				return ""
+			},
+		}
+		totalHops := 0
+		attrs := 0
+		var visit ast.Visitor
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindJsxAttribute {
+				head, hops := lookup.lookupCounted(node)
+				if head == nil || head.name != "i" {
+					t.Fatalf("N=%d: expected enclosing index param 'i', got %+v", n, head)
+				}
+				totalHops += hops
+				attrs++
+			}
+			node.ForEachChild(visit)
+			return false
+		}
+		visit(sf.AsNode())
+		if attrs != n {
+			t.Fatalf("N=%d: visited %d JsxAttribute nodes, want %d", n, attrs, n)
+		}
+		return totalHops
+	}
+
+	hops200 := measureHops(200)
+	hops2000 := measureHops(2000)
+	// Quadratic traversal would grow ~100x from N=200 to N=2000; memoized O(N) grows ~10x.
+	if hops2000 > hops200*12 {
+		t.Fatalf("enclosingIndexLookup parent hops grew super-linearly: N=200 took %d hops, N=2000 took %d hops", hops200, hops2000)
+	}
 }

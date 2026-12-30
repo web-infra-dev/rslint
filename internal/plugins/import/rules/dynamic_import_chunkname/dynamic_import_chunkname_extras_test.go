@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/fixtures"
 	"github.com/web-infra-dev/rslint/internal/plugins/import/rules/dynamic_import_chunkname"
@@ -24,6 +25,8 @@ import (
 func TestDynamicImportChunknameExtras(t *testing.T) {
 	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &dynamic_import_chunkname.DynamicImportChunknameRule,
 		[]rule_tester.ValidTestCase{
+			// Type-only typeof import(...) query is not a call expression and stays silent.
+			{Code: `type T = typeof import('./home')`},
 			// rspack prefix: every magic comment key accepts the rspack prefix
 			{Code: `import(
   /* rspackChunkName: "a" */
@@ -1664,6 +1667,115 @@ func TestDynamicImportChunknameEvaluationDifference(t *testing.T) {
 					{
 						Message: `dynamic imports require a leading comment in the form /*webpackChunkName: ["']([0-9a-zA-Z-_/.]|\[(request|index)\])+["'],? */`,
 						Line:    1, Column: 1, EndLine: 4, EndColumn: 2,
+					},
+				},
+			},
+		},
+	)
+}
+
+func TestDynamicImportChunknameListenerGating(t *testing.T) {
+	t.Parallel()
+
+	parse := func(name, code string) *ast.SourceFile {
+		return parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: tspath.RootedFilePath(name),
+			PathKey:  tspath.PathKey(name),
+		}, code, core.ScriptKindTS)
+	}
+
+	// Plain files without import() return nil listeners under default options.
+	plain := parse("/no-dyn.ts", "export const value = foo('a');\n")
+	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: plain}, nil); got != nil {
+		t.Fatalf("expected nil listeners for plain file, got %d", len(got))
+	}
+
+	// Runtime import(), ambient-context import(), and parse-error files all register KindCallExpression.
+	for _, code := range []string{
+		"export const load = () => import('./a');\n",
+		"declare class Page extends lazy(() => import('./home')) {}\n",
+		"const broken = ;\n",
+	} {
+		sf := parse("/dyn.ts", code)
+		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil); got[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+	}
+
+	// Checking the parser flag before MayHaveDynamicImport must not trigger lazy
+	// SubtreeFacts() computation on unrelated calls in files containing import().
+	hasComputedSubtreeFacts := func(call *ast.CallExpression) bool {
+		v := reflect.ValueOf(call).Elem().FieldByName("facts").FieldByName("v")
+		return ast.SubtreeFacts(v.Uint())&ast.SubtreeFactsComputed != 0
+	}
+	for _, code := range []string{
+		"type T = typeof import('./home');\nfoo();\n",
+		"import('./home');\nfoo();\n",
+		"declare class Page extends lazy(() => import('./home')) {}\nfoo();\n",
+	} {
+		sf := parse("/no-subtree-facts.ts", code)
+		var unrelatedCall *ast.CallExpression
+		var findFoo func(*ast.Node) bool
+		findFoo = func(n *ast.Node) bool {
+			if n.Kind == ast.KindCallExpression {
+				ce := n.AsCallExpression()
+				if ce.Expression != nil && ce.Expression.Kind == ast.KindIdentifier && ce.Expression.Text() == "foo" {
+					unrelatedCall = ce
+					return true
+				}
+			}
+			return n.ForEachChild(findFoo)
+		}
+		findFoo(sf.AsNode())
+		if unrelatedCall == nil {
+			t.Fatalf("failed to locate foo() call in %q", code)
+		}
+		if hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("freshly parsed foo() already had SubtreeFactsComputed for %q", code)
+		}
+		listeners := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, nil)
+		if listeners[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+		if hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("DynamicImportChunknameRule.Run triggered lazy SubtreeFacts computation for %q", code)
+		}
+		// Sanity-check the probe: calling sf.SubtreeFacts() marks unrelatedCall.
+		_ = sf.SubtreeFacts()
+		if !hasComputedSubtreeFacts(unrelatedCall) {
+			t.Fatalf("expected sf.SubtreeFacts() to mark foo() computed for %q", code)
+		}
+	}
+
+	// Custom importFunctions gate on identifier presence (including unicode escapes).
+	opts := []any{map[string]any{"importFunctions": []any{"dynamicImport"}}}
+	noFn := parse("/no-fn.ts", "export const load = () => other('./a');\n")
+	if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: noFn}, opts); got != nil {
+		t.Fatalf("expected nil listeners when custom importFunction is absent, got %d", len(got))
+	}
+	for _, code := range []string{
+		"dynamicImport('./a');\n",
+		"dyn\\u0061micImport('./a');\n",
+	} {
+		sf := parse("/with-fn.ts", code)
+		if got := dynamic_import_chunkname.DynamicImportChunknameRule.Run(rule.RuleContext{SourceFile: sf}, opts); got[ast.KindCallExpression] == nil {
+			t.Fatalf("expected KindCallExpression listener for %q", code)
+		}
+	}
+}
+
+func TestDynamicImportChunknameAmbientDeclareClass(t *testing.T) {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.json", t, &dynamic_import_chunkname.DynamicImportChunknameRule,
+		[]rule_tester.ValidTestCase{
+			{Code: `type T = typeof import('./home')`},
+		},
+		[]rule_tester.InvalidTestCase{
+			{
+				Code: `declare class Page extends lazy(() => import('./home')) {}`,
+				Errors: []rule_tester.InvalidTestCaseError{
+					{
+						Message: "dynamic imports require a leading comment with the webpack chunkname",
+						Line:    1, Column: 39, EndLine: 1, EndColumn: 55,
 					},
 				},
 			},

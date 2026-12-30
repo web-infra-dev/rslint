@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
 	"github.com/tailscale/hujson"
 	"github.com/web-infra-dev/rslint/internal/program"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/utils/moduleresolver"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
 	"github.com/web-infra-dev/rslint/internal/utils/packagejson"
@@ -155,11 +156,11 @@ func parsePackageImportsJSON(text string) *parsedPackageImports {
 	return &parsedPackageImports{entries: entries, pkgType: pkgType}
 }
 
-func nearestPackageImports(p *program.Program, fsys vfs.FS, fileName string, options *core.CompilerOptions) (string, string, *parsedPackageImports) {
+func nearestPackageImports(ctx rule.RuleContext, p *program.Program, fsys vfs.FS, fileName string, options *core.CompilerOptions) (string, string, *parsedPackageImports) {
 	activeFS := resolveFS(p, fsys)
 	containing := fileName
 	if options != nil && !options.PreserveSymlinks.IsTrue() {
-		containing = tsContainingFileWithFS(p, fsys, options, fileName)
+		containing = tsContainingFileWithFS(ctx, p, fsys, options, fileName)
 	}
 	var pkgDir string
 	var parsed *parsedPackageImports
@@ -326,6 +327,7 @@ func hashImportConditions(options *core.CompilerOptions, mode core.ResolutionMod
 // and broken exports, and compiler-only conditions plus TypeScript target
 // lookups delegate directly to tsgo's module.Resolver.
 func resolvePackageImport(
+	ctx rule.RuleContext,
 	p *program.Program,
 	fsys vfs.FS,
 	sourceFile *ast.SourceFile,
@@ -334,7 +336,7 @@ func resolvePackageImport(
 	fileName, request string,
 	source modules.Source,
 ) (string, bool) {
-	pkgDir, tsPkgDir, parsed := nearestPackageImports(p, fsys, fileName, options)
+	pkgDir, tsPkgDir, parsed := nearestPackageImports(ctx, p, fsys, fileName, options)
 	if parsed == nil {
 		return "", false
 	}

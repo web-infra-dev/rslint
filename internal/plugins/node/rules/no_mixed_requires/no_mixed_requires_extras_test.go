@@ -3,6 +3,10 @@ package no_mixed_requires_test
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/plugins/node/rules/no_mixed_requires"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
@@ -93,4 +97,29 @@ var b = require('b'), y;`, Errors: []rule_tester.InvalidTestCaseError{noMixedReq
 			{Code: "const element = <Widget load={() => { const a = require('a'), b = 0; }} />;", FileName: "input.tsx", Errors: []rule_tester.InvalidTestCaseError{noMixedRequiresError("noMixRequire", 1, 39, 1, 69)}},
 		},
 	)
+}
+
+func TestNoMixedRequiresListenerGating(t *testing.T) {
+	t.Parallel()
+
+	noReq := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/no-require.ts",
+		PathKey:  "/no-require.ts",
+	}, "const a = 1, b = 2;\n", core.ScriptKindTS)
+	if got := no_mixed_requires.NoMixedRequiresRule.Run(rule.RuleContext{SourceFile: noReq}, nil); got != nil {
+		t.Fatalf("expected nil listeners without require identifier, got %d", len(got))
+	}
+
+	for _, code := range []string{
+		"const fs = require('fs'), x = 1;\n",
+		"const fs = r\\u0065quire('fs'), x = 1;\n",
+	} {
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/with-require.js",
+			PathKey:  "/with-require.js",
+		}, code, core.ScriptKindJS)
+		if got := no_mixed_requires.NoMixedRequiresRule.Run(rule.RuleContext{SourceFile: sf}, nil); got[ast.KindVariableDeclarationList] == nil {
+			t.Fatalf("expected KindVariableDeclarationList listener for %q", code)
+		}
+	}
 }
