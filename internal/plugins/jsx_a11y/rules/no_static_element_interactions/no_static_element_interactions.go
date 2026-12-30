@@ -103,13 +103,14 @@ var NoStaticElementInteractionsRule = rule.Rule{
 		if !reactutil.SourceFileMayHaveJSX(ctx.SourceFile) {
 			return nil
 		}
-		opts := getOptions(ctx, rawOptions)
+		parsed := getOptions(ctx, rawOptions)
+		if parsed.HandlersProvided && parsed.HandlerSet.Len() == 0 {
+			return nil
+		}
+		opts := parsed
 		handlerSet := &jsxa11yutil.DefaultStaticInteractionHandlerSet
 		if opts.HandlersProvided {
 			handlerSet = &opts.HandlerSet
-		}
-		if handlerSet.Len() == 0 {
-			return nil
 		}
 		ruleCtx := ctx
 		elemSettings := jsxa11yutil.GetElementTypeSettings(ruleCtx)

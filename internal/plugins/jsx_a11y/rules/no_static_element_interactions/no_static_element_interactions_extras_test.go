@@ -3,7 +3,11 @@ package no_static_element_interactions
 import (
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/jsx_a11y/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -1154,4 +1158,23 @@ func TestNoStaticElementInteractionsAnchorSchemaVariants(t *testing.T) {
 			},
 		},
 	)
+}
+
+func TestNoStaticElementInteractionsEmptyHandlersSkipZeroAllocs(t *testing.T) {
+	tsxFile := parser.ParseSourceFile(
+		ast.SourceFileParseOptions{FileName: "/component.tsx", PathKey: "/component.tsx"},
+		`export const View = () => <div onClick={() => {}} />;`,
+		core.ScriptKindTSX,
+	)
+	ctx := (rule.RuleContext{SourceFile: tsxFile}).WithFileCache(&rule.FileCache{Options: new(rule.OptionCache)})
+	rawOptions := []any{map[string]any{"handlers": []any{}}}
+	if listeners := NoStaticElementInteractionsRule.Run(ctx, rawOptions); listeners != nil {
+		t.Fatalf("expected nil listeners for empty handlers on JSX file, got %d", len(listeners))
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = NoStaticElementInteractionsRule.Run(ctx, rawOptions)
+	})
+	if allocs != 0 {
+		t.Fatalf("NoStaticElementInteractionsRule.Run with empty handlers on JSX file allocated %.1f times/run, want 0", allocs)
+	}
 }
