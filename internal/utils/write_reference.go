@@ -220,12 +220,13 @@ func ForEachDirectWriteTarget(target *ast.Node, allowDestructuring bool, visit f
 //
 // For each written identifier, onTarget is called with (ident, isBareTarget):
 //   - isBareTarget is true when ident sits directly in the write slot (e.g.
-//     `x = 1`, `x++`, `for (x of xs)`) without wrapping parentheses,
-//     TypeScript assertions, or a destructuring container.
+//     `x = 1`, `x++`, `for (x of xs)`), optionally wrapped in parentheses and at
+//     most one non-null assertion (`(x) = 1`, `x! = 1`, `(x!) = 1`) — none of
+//     which contain sibling runtime expressions or stacked type wrappers.
 //   - isBareTarget is false when ident is reached through
-//     ForEachDirectWriteTarget (parentheses, type wrappers, or destructuring
-//     patterns), where callers that require source-ordered diagnostics may
-//     defer reporting.
+//     ForEachDirectWriteTarget (destructuring patterns, type assertions, or
+//     stacked non-null assertions), where callers that require source-ordered
+//     diagnostics or stacked-wrapper checks may defer or inspect wrappers.
 func AddDirectWriteTargetListeners(listeners rule.RuleListeners, onTarget func(node *ast.Node, isBareTarget bool)) {
 	visitWrapped := func(node *ast.Node) {
 		onTarget(node, false)
@@ -234,8 +235,26 @@ func AddDirectWriteTargetListeners(listeners rule.RuleListeners, onTarget func(n
 		if target == nil {
 			return
 		}
-		if target.Kind == ast.KindIdentifier {
-			onTarget(target, true)
+		cur := target
+		sawNonNull := false
+		for cur != nil {
+			switch cur.Kind {
+			case ast.KindParenthesizedExpression:
+				cur = cur.AsParenthesizedExpression().Expression
+			case ast.KindNonNullExpression:
+				if sawNonNull {
+					cur = nil
+					break
+				}
+				sawNonNull = true
+				cur = cur.Expression()
+			default:
+				goto unwrapped
+			}
+		}
+	unwrapped:
+		if cur != nil && cur.Kind == ast.KindIdentifier {
+			onTarget(cur, true)
 			return
 		}
 		if target.Kind == ast.KindPropertyAccessExpression || target.Kind == ast.KindElementAccessExpression {

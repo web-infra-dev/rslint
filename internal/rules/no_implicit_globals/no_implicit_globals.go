@@ -1,9 +1,8 @@
 package no_implicit_globals
 
 import (
-	"cmp"
+	"container/heap"
 	_ "embed"
-	"slices"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
@@ -81,53 +80,35 @@ var NoImplicitGlobalsRule = rule.Rule{
 		writeContext := writeContextCache{}
 		// Buffer reports only for destructured or wrapped write targets so
 		// nested writes (e.g. defaults or computed keys inside a destructuring
-		// pattern) still emit in exact source order. Because pre-order AST
-		// traversal visits bare writes in strictly increasing Pos() order, each
-		// bare write flushes any pending entries that precede it and then emits
-		// immediately in normal traversal order.
-		type pendingReport struct {
-			sortPos int
-			node    *ast.Node
-			message rule.RuleMessage
+		// pattern) still emit in exact source order. A min-heap keyed by
+		// (sortPos, seq) lets each bare write flush preceding entries in
+		// O(log K) without re-sorting or shifting the remaining queue.
+		var pending pendingReportHeap
+		nextSeq := 0
+		popAndReport := func() {
+			if item, ok := heap.Pop(&pending).(pendingReport); ok {
+				ctx.ReportNode(item.node, item.message)
+			}
 		}
-		var pending []pendingReport
 		flushPendingBefore := func(limit int) {
-			if len(pending) == 0 {
-				return
-			}
-			slices.SortStableFunc(pending, func(a, b pendingReport) int {
-				return cmp.Compare(a.sortPos, b.sortPos)
-			})
-			i := 0
-			for i < len(pending) && pending[i].sortPos < limit {
-				ctx.ReportNode(pending[i].node, pending[i].message)
-				i++
-			}
-			if i == len(pending) {
-				clear(pending)
-				pending = pending[:0]
-			} else if i > 0 {
-				remaining := copy(pending, pending[i:])
-				clear(pending[remaining:])
-				pending = pending[:remaining]
+			for len(pending) > 0 && pending[0].sortPos < limit {
+				popAndReport()
 			}
 		}
 		flushAllPending := func() {
-			if len(pending) == 0 {
-				return
+			for len(pending) > 0 {
+				popAndReport()
 			}
-			slices.SortStableFunc(pending, func(a, b pendingReport) int {
-				return cmp.Compare(a.sortPos, b.sortPos)
-			})
-			for _, item := range pending {
-				ctx.ReportNode(item.node, item.message)
-			}
-			clear(pending)
-			pending = pending[:0]
 		}
 		emit := func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool) {
 			if deferReport {
-				pending = append(pending, pendingReport{sortPos: sortPos, node: node, message: msg})
+				heap.Push(&pending, pendingReport{
+					sortPos: sortPos,
+					seq:     nextSeq,
+					node:    node,
+					message: msg,
+				})
+				nextSeq++
 				return
 			}
 			flushPendingBefore(sortPos)
@@ -169,6 +150,37 @@ var NoImplicitGlobalsRule = rule.Rule{
 }
 
 type emitReportFunc func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool)
+
+type pendingReport struct {
+	sortPos int
+	seq     int
+	node    *ast.Node
+	message rule.RuleMessage
+}
+
+type pendingReportHeap []pendingReport
+
+func (h pendingReportHeap) Len() int { return len(h) }
+func (h pendingReportHeap) Less(i, j int) bool {
+	if h[i].sortPos != h[j].sortPos {
+		return h[i].sortPos < h[j].sortPos
+	}
+	return h[i].seq < h[j].seq
+}
+func (h pendingReportHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *pendingReportHeap) Push(x any) {
+	if item, ok := x.(pendingReport); ok {
+		*h = append(*h, item)
+	}
+}
+func (h *pendingReportHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = pendingReport{}
+	*h = old[:n-1]
+	return item
+}
 
 // reportDeclaration applies the readonly-global / writable-global / plain
 // precedence shared by every declaration kind this rule inspects, then

@@ -682,6 +682,7 @@ arr[idx] = 2;
 (asTarget as any) = 1;
 (satTarget satisfies any) += 1;
 (nonNullTarget!)++;
+stackedNonNullTarget!! = 1;
 [arrElem, arrDef = 1, ...arrRest] = src;
 ({ shortProp, key: renamedProp, ...objRest } = obj);
 for ([loopDestruct] of items) {}
@@ -729,23 +730,24 @@ for ([loopDestruct] of items) {}
 	}
 
 	wantBare := map[string]bool{
-		"bareAssign":    true,
-		"bareCompound":  true,
-		"barePrefix":    true,
-		"barePostfix":   true,
-		"bareForIn":     true,
-		"bareForOf":     true,
-		"arrDef":        true, // direct LHS of inner `arrDef = 1`
-		"parenTarget":   false,
-		"asTarget":      false,
-		"satTarget":     false,
-		"nonNullTarget": false,
-		"arrElem":       false,
-		"arrRest":       false,
-		"shortProp":     false,
-		"renamedProp":   false,
-		"objRest":       false,
-		"loopDestruct":  false,
+		"bareAssign":           true,
+		"bareCompound":         true,
+		"barePrefix":           true,
+		"barePostfix":          true,
+		"bareForIn":            true,
+		"bareForOf":            true,
+		"arrDef":               true, // direct LHS of inner `arrDef = 1`
+		"parenTarget":          true,
+		"nonNullTarget":        true,
+		"stackedNonNullTarget": false,
+		"asTarget":             false,
+		"satTarget":            false,
+		"arrElem":              false,
+		"arrRest":              false,
+		"shortProp":            false,
+		"renamedProp":          false,
+		"objRest":              false,
+		"loopDestruct":         false,
 	}
 	for name, expected := range wantBare {
 		actual, ok := bareByName[name]
