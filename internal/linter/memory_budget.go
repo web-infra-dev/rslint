@@ -17,10 +17,6 @@ const (
 
 var hostMemoryLimit = sysmem.EffectiveMemoryLimit
 
-func effectiveSchedulingLimits(gomaxprocs int) (memBudget int, maxPrograms int) {
-	return computeProgramSchedulingLimits(hostMemoryLimit(), gomaxprocs)
-}
-
 func effectiveSchedulingLimitsWithCheckerBudget(gomaxprocs int) (memBudget int, maxPrograms int, checkerMemBudget uint64) {
 	limit := hostMemoryLimit()
 	memBudget, maxPrograms = computeProgramSchedulingLimits(limit, gomaxprocs)
