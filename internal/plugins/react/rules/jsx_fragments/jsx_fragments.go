@@ -50,14 +50,7 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if !reactVersionTooOld && mode == modeElement {
 		return rule.RuleListeners{
 			ast.KindJsxFragment: func(node *ast.Node) {
-				preferPragmaMsg := rule.RuleMessage{
-					Id:          "preferPragma",
-					Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
-					Data: map[string]string{
-						"react":    reactPragma,
-						"fragment": fragmentPragma,
-					},
-				}
+				preferPragmaMsg := preferPragmaMessage(reactPragma, fragmentPragma)
 				fragment := node.AsJsxFragment()
 				if fragment.OpeningFragment == nil || fragment.ClosingFragment == nil {
 					ctx.ReportNode(node, preferPragmaMsg)
@@ -216,6 +209,29 @@ func runJsxFragments(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		}
 	}
 	return listeners
+}
+
+var defaultPreferPragmaMsg = rule.RuleMessage{
+	Id:          "preferPragma",
+	Description: "Prefer React.Fragment over fragment shorthand",
+	Data: map[string]string{
+		"react":    "React",
+		"fragment": "Fragment",
+	},
+}
+
+func preferPragmaMessage(reactPragma, fragmentPragma string) rule.RuleMessage {
+	if reactPragma == "React" && fragmentPragma == "Fragment" {
+		return defaultPreferPragmaMsg
+	}
+	return rule.RuleMessage{
+		Id:          "preferPragma",
+		Description: "Prefer " + reactPragma + "." + fragmentPragma + " over fragment shorthand",
+		Data: map[string]string{
+			"react":    reactPragma,
+			"fragment": fragmentPragma,
+		},
+	}
 }
 
 func elementFragmentTags(reactPragma, fragmentPragma string) (string, string) {
