@@ -8,6 +8,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
+	"github.com/web-infra-dev/rslint/internal/rule"
 )
 
 func parseFirstCall(t *testing.T, code string) (*ast.SourceFile, *ast.Node) {
@@ -529,5 +530,91 @@ func TestGetMemberEntriesDeepChainAndAllocations(t *testing.T) {
 	}
 	if got := GetMemberEntriesFromRoot(taggedAfterRoot, false, matchRootWithTag); len(got) != 0 {
 		t.Fatalf("matchRoot with pre-populated TaggedTemplate allowed tagged template: %#v", got)
+	}
+}
+
+func TestFirstIdentifierCachePathCompressionLinear(t *testing.T) {
+	t.Parallel()
+
+	buildChainCalls := func(n int) []*ast.Node {
+		code := `test("batch", () => Promise.resolve()` + strings.Repeat(`.then(() => expect(1).toBe(1))`, n) + `);`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chain.ts",
+			PathKey:  "/chain.ts",
+		}, code, core.ScriptKindTS)
+		var calls []*ast.Node
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if node.Kind == ast.KindCallExpression {
+				calls = append(calls, node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		return calls
+	}
+
+	measureSteps := func(t *testing.T, n int, mode chainRootMode, reverse bool) int {
+		t.Helper()
+		calls := buildChainCalls(n)
+		if reverse {
+			slices.Reverse(calls)
+		}
+		cache := GetFirstIdentifierCache(rule.RuleContext{}.WithFileCache(rule.NewFileCache()))
+		totalSteps := 0
+		for _, call := range calls {
+			expr := call.AsCallExpression().Expression
+			got, steps := resolveChainRootCounted(expr, mode, cache, nil, nil)
+			want := resolveFirstIdentifier(expr, mode == chainRootThroughTransparent)
+			if mode == chainRootMemberOnly {
+				want, _ = resolveChainRootCounted(expr, mode, nil, nil, nil)
+			}
+			if got != want {
+				t.Fatalf("cached root = %v, want %v", got, want)
+			}
+			totalSteps += steps
+		}
+		return totalSteps
+	}
+
+	for _, mode := range []chainRootMode{chainRootDefault, chainRootThroughTransparent, chainRootMemberOnly} {
+		for _, reverse := range []bool{false, true} {
+			steps128 := measureSteps(t, 128, mode, reverse)
+			steps256 := measureSteps(t, 256, mode, reverse)
+			// Linear path compression visits each AST chain link O(1) times:
+			// doubling n must keep steps roughly 2x (never 4x quadratic).
+			if steps256 > steps128*5/2 {
+				t.Fatalf("mode=%d reverse=%t non-linear chain steps: n=128 -> %d, n=256 -> %d", mode, reverse, steps128, steps256)
+			}
+			if steps256 > 256*10 {
+				t.Fatalf("mode=%d reverse=%t excessive chain steps at n=256: %d", mode, reverse, steps256)
+			}
+		}
+	}
+
+	// Verify semantic boundaries across the three modes.
+	_, commaCall := parseFirstCall(t, "(ignored, test)()")
+	cache := &FirstIdentifierCache{}
+	if got := cache.Resolve(commaCall.AsCallExpression().Expression); got == nil || got.AsIdentifier().Text != "test" {
+		t.Fatalf("Resolve(comma) = %v, want test", got)
+	}
+	if got := cache.ResolveMemberChainRoot(commaCall.AsCallExpression().Expression); got != nil {
+		t.Fatalf("ResolveMemberChainRoot(comma) = %v, want nil", got)
+	}
+
+	_, castCall := parseFirstCall(t, "(expect as any)(1)")
+	if got := cache.Resolve(castCall.AsCallExpression().Expression); got != nil {
+		t.Fatalf("Resolve(as) = %v, want nil", got)
+	}
+	if got := cache.ResolveThroughTransparentExpressions(castCall.AsCallExpression().Expression); got == nil || got.AsIdentifier().Text != "expect" {
+		t.Fatalf("ResolveThroughTransparentExpressions(as) = %v, want expect", got)
+	}
+
+	// GetFirstIdentifierCache shares state across callers with the same FileCache.
+	ctx := rule.RuleContext{}.WithFileCache(rule.NewFileCache())
+	firstCache := GetFirstIdentifierCache(ctx)
+	secondCache := GetFirstIdentifierCache(ctx)
+	if firstCache != secondCache {
+		t.Fatal("expected GetFirstIdentifierCache to reuse cached instance per FileCache")
 	}
 }

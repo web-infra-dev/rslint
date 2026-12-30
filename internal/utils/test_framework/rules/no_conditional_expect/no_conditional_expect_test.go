@@ -1,6 +1,7 @@
 package no_conditional_expect
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -157,5 +158,61 @@ func TestNewRuleAncestorSemantics(t *testing.T) {
 				t.Fatalf("reported %d diagnostics, want %d", len(diagnostics), tc.want)
 			}
 		})
+	}
+}
+
+func TestNewRuleChainedPromiseLinear(t *testing.T) {
+	t.Parallel()
+
+	measure := func(t *testing.T, n int, conditional bool) (diagCount, isTestCalls, isExpectCalls int) {
+		t.Helper()
+		step := `.then(() => expect(1).toBe(1))`
+		if conditional {
+			step = `.then(() => { if (ok) expect(1).toBe(1); })`
+		}
+		code := `test("batch", () => Promise.resolve()` + strings.Repeat(step, n) + `);`
+		_, diagnostics := runEnterOnly(code, func(*ast.SourceFile) Runtime {
+			return Runtime{
+				IsTestCall: func(node *ast.Node) bool {
+					isTestCalls++
+					return isNamedCall(node, "test")
+				},
+				IsExpectCall: func(node *ast.Node) bool {
+					isExpectCalls++
+					if node.Kind != ast.KindCallExpression {
+						return false
+					}
+					if node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+						return false
+					}
+					if node.AsCallExpression().Expression.Kind == ast.KindPropertyAccessExpression {
+						return isNamedCall(node.AsCallExpression().Expression.AsPropertyAccessExpression().Expression, "expect")
+					}
+					return false
+				},
+			}
+		})
+		return len(diagnostics), isTestCalls, isExpectCalls
+	}
+
+	for _, conditional := range []bool{false, true} {
+		d128, t128, e128 := measure(t, 128, conditional)
+		d256, t256, e256 := measure(t, 256, conditional)
+
+		want128, want256 := 0, 0
+		if conditional {
+			want128, want256 = 128, 256
+		}
+		if d128 != want128 || d256 != want256 {
+			t.Fatalf("conditional=%t diagnostics = (%d, %d), want (%d, %d)", conditional, d128, d256, want128, want256)
+		}
+		// Ancestor memoization discovers `test("batch", ...)` at the top of the
+		// chain once and never re-queries IsTestCall on any descendant `.then()`.
+		if t128 > 2 || t256 > 2 {
+			t.Fatalf("conditional=%t redundant IsTestCall queries: n=128 -> %d, n=256 -> %d", conditional, t128, t256)
+		}
+		if e256 > e128*5/2 {
+			t.Fatalf("conditional=%t non-linear IsExpectCall queries: n=128 -> %d, n=256 -> %d", conditional, e128, e256)
+		}
 	}
 }

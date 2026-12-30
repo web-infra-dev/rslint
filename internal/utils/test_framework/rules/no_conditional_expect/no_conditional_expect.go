@@ -99,6 +99,14 @@ func isConditionalNode(node *ast.Node) bool {
 	}
 }
 
+type ancestorFlags uint8
+
+const (
+	ancHasTest ancestorFlags = 1 << iota
+	ancHasConditionalInTest
+	ancHasPromiseCatch
+)
+
 func NewRule(config Config) rule.Rule {
 	return rule.Rule{
 		Name:   config.Name,
@@ -124,35 +132,60 @@ func NewRule(config Config) rule.Rule {
 				}
 			}
 
+			var ancestorCache map[*ast.Node]ancestorFlags
+			var ancestorPath []*ast.Node
+
+			resolveAncestors := func(start *ast.Node) ancestorFlags {
+				if start == nil {
+					return 0
+				}
+				if ancestorCache != nil {
+					if flags, ok := ancestorCache[start]; ok {
+						return flags
+					}
+				}
+				ancestorPath = ancestorPath[:0]
+				var base ancestorFlags
+				for p := start; p != nil; p = p.Parent {
+					if ancestorCache != nil {
+						if flags, ok := ancestorCache[p]; ok {
+							base = flags
+							break
+						}
+					}
+					ancestorPath = append(ancestorPath, p)
+				}
+				if ancestorCache == nil {
+					ancestorCache = make(map[*ast.Node]ancestorFlags, len(ancestorPath))
+				}
+				s := base
+				for i := len(ancestorPath) - 1; i >= 0; i-- {
+					p := ancestorPath[i]
+					if s&ancHasTest == 0 {
+						if isTestCaseNode(p) {
+							s |= ancHasTest
+						}
+					} else if s&ancHasConditionalInTest == 0 && isConditionalNode(p) {
+						s |= ancHasConditionalInTest
+					}
+					if s&ancHasPromiseCatch == 0 && isPromiseCatchCall(p) {
+						s |= ancHasPromiseCatch
+					}
+					ancestorCache[p] = s
+				}
+				return s
+			}
+
 			return rule.RuleListeners{
 				ast.KindCallExpression: func(node *ast.Node) {
 					if !runtime.IsExpectCall(node) {
 						return
 					}
-					inPromiseCatch := isPromiseCatchCall(node)
-					hasConditionalBelow := false
-					inConditionalTest := false
-					for p := node.Parent; p != nil; p = p.Parent {
-						if !inPromiseCatch && isPromiseCatchCall(p) {
-							inPromiseCatch = true
-						}
-						if !inConditionalTest {
-							if isTestCaseNode(p) {
-								if hasConditionalBelow {
-									inConditionalTest = true
-								}
-							} else if isConditionalNode(p) {
-								hasConditionalBelow = true
-							}
-						}
-						if inPromiseCatch && inConditionalTest {
-							break
-						}
-					}
-					if inConditionalTest {
+					ancestors := resolveAncestors(node.Parent)
+					if ancestors&ancHasConditionalInTest != 0 {
 						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
 					}
-					if inPromiseCatch {
+					if ancestors&ancHasPromiseCatch != 0 || isPromiseCatchCall(node) {
 						ruleCtx.ReportNode(node, buildConditionalExpectMessage())
 					}
 				},

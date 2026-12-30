@@ -51,34 +51,17 @@ func (analysis *JestCallAnalysis) applyGlobalAlias(name string) string {
 
 // peekJestFnCallRootIdentifier walks the left spine of a call/member chain
 // matching test_framework.GetMemberEntries(node) and returns the root
-// identifier name and node without allocating a MemberEntry slice.
-func peekJestFnCallRootIdentifier(node *ast.Node) (string, *ast.Node) {
-	cur := node
-	for cur != nil {
-		cur = ast.SkipParentheses(cur)
-		if cur == nil {
-			return "", nil
-		}
-		switch cur.Kind {
-		case ast.KindIdentifier:
-			text := cur.AsIdentifier().Text
-			if text == "" {
-				return "", nil
-			}
-			return text, cur
-		case ast.KindCallExpression:
-			cur = cur.AsCallExpression().Expression
-		case ast.KindPropertyAccessExpression:
-			cur = cur.AsPropertyAccessExpression().Expression
-		case ast.KindElementAccessExpression:
-			cur = cur.AsElementAccessExpression().Expression
-		case ast.KindTaggedTemplateExpression:
-			cur = cur.AsTaggedTemplateExpression().Tag
-		default:
-			return "", nil
-		}
+// identifier name and node with path-compressed memoization for chained calls,
+// allocating zero bytes on short non-chained calls.
+func (analysis *JestCallAnalysis) peekJestFnCallRootIdentifier(node *ast.Node) (string, *ast.Node) {
+	if node == nil || node.Kind != ast.KindCallExpression {
+		return "", nil
 	}
-	return "", nil
+	localNode := testFramework.ResolveMemberChainRootLazy(&analysis.firstIdentifiers, nil, node.AsCallExpression().Expression)
+	if localNode == nil || localNode.Kind != ast.KindIdentifier {
+		return "", nil
+	}
+	return localNode.AsIdentifier().Text, localNode
 }
 
 func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jestCallParseResult {
@@ -86,7 +69,7 @@ func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jest
 		return jestCallParseResult{}
 	}
 
-	localName, localNode := peekJestFnCallRootIdentifier(node)
+	localName, localNode := analysis.peekJestFnCallRootIdentifier(node)
 	if localNode == nil {
 		return jestCallParseResult{}
 	}

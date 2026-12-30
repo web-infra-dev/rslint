@@ -12,6 +12,7 @@ import (
 
 type RstestCallAnalysis struct {
 	ctx         rule.RuleContext
+	firstIdentifiers *testFramework.FirstIdentifierCache
 	candidates  map[string]rstestCandidateKind
 	fnCalls     map[*ast.Node]*ParsedRstestFnCall
 	expectCalls map[*ast.Node]*ParsedRstestExpectCall
@@ -246,6 +247,14 @@ func (analysis *RstestCallAnalysis) ParseExpectCall(
 	return parsed
 }
 
+func (analysis *RstestCallAnalysis) resolveFirstIdentifier(node *ast.Node) *ast.Node {
+	return testFramework.ResolveFirstIdentifierLazy(&analysis.firstIdentifiers, &analysis.ctx, node)
+}
+
+func (analysis *RstestCallAnalysis) resolveFirstIdentifierThroughTransparentExpressions(node *ast.Node) *ast.Node {
+	return testFramework.ResolveFirstIdentifierThroughTransparentExpressionsLazy(&analysis.firstIdentifiers, &analysis.ctx, node)
+}
+
 // ParseExpectCallThroughTransparentExpressions parses an expect chain through
 // TypeScript expression wrappers that preserve its JavaScript runtime value.
 // It is opt-in so existing parser consumers retain their established wrapper
@@ -255,7 +264,7 @@ func (analysis *RstestCallAnalysis) ParseExpectCallThroughTransparentExpressions
 	if !analysis.mayContainRstest || node == nil || node.Kind != ast.KindCallExpression {
 		return nil
 	}
-	root := testFramework.ResolveFirstIdentifierThroughTransparentExpressions(node.AsCallExpression().Expression)
+	root := analysis.resolveFirstIdentifierThroughTransparentExpressions(node.AsCallExpression().Expression)
 	if root != nil && root.Kind == ast.KindIdentifier && analysis.candidates[root.AsIdentifier().Text]&rstestCandidateExpect == 0 {
 		return nil
 	}
@@ -1930,7 +1939,7 @@ func (analysis *RstestCallAnalysis) isFnCallCandidate(node *ast.Node) bool {
 	if !analysis.mayContainRstest {
 		return false
 	}
-	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
+	root := analysis.resolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
 		analysis.candidates[root.AsIdentifier().Text]&rstestCandidateFn != 0
@@ -1946,7 +1955,7 @@ func (analysis *RstestCallAnalysis) isTestCandidate(node *ast.Node) bool {
 	if !analysis.mayContainRstest {
 		return false
 	}
-	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
+	root := analysis.resolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
 		analysis.candidates[root.AsIdentifier().Text]&rstestCandidateTest != 0
@@ -1962,7 +1971,7 @@ func (analysis *RstestCallAnalysis) isExpectCandidate(node *ast.Node) bool {
 	if !analysis.mayContainRstest {
 		return false
 	}
-	root := testFramework.ResolveFirstIdentifier(node.AsCallExpression().Expression)
+	root := analysis.resolveFirstIdentifier(node.AsCallExpression().Expression)
 	return root == nil ||
 		root.Kind != ast.KindIdentifier ||
 		analysis.candidates[root.AsIdentifier().Text]&rstestCandidateExpect != 0
@@ -2279,7 +2288,7 @@ func (analysis *RstestCallAnalysis) collectVariableCandidates(
 	if !isConst {
 		return
 	}
-	root := testFramework.ResolveFirstIdentifierThroughTransparentExpressions(initializer)
+	root := analysis.resolveFirstIdentifierThroughTransparentExpressions(initializer)
 	if root != nil && root.Kind == ast.KindIdentifier {
 		*aliases = append(*aliases, rstestAliasCandidate{
 			localName: localName,

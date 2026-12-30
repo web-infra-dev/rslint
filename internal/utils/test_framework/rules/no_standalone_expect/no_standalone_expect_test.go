@@ -1,6 +1,7 @@
 package no_standalone_expect
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
@@ -148,6 +149,18 @@ func TestNewRuleEnterOnlyScopeSemantics(t *testing.T) {
 			argsOutside: false,
 			want:        0,
 		},
+		{
+			name:        "test callback parameter default reported when ArgumentsOutsideTestScope is true",
+			code:        `test("case", (x = expect(1)) => { expect(2); });`,
+			argsOutside: true,
+			want:        1,
+		},
+		{
+			name:        "test callback parameter default allowed when ArgumentsOutsideTestScope is false",
+			code:        `test("case", (x = expect(1)) => { expect(2); });`,
+			argsOutside: false,
+			want:        0,
+		},
 	}
 
 	for _, tc := range cases {
@@ -158,5 +171,87 @@ func TestNewRuleEnterOnlyScopeSemantics(t *testing.T) {
 				t.Fatalf("reported %d diagnostics, want %d", len(diagnostics), tc.want)
 			}
 		})
+	}
+}
+
+func TestNewRuleChainedPromiseLinear(t *testing.T) {
+	t.Parallel()
+
+	measure := func(t *testing.T, n int, argsOutside bool) (diagCount, isTestCalls, isDescribeCalls, classifyCalls int) {
+		t.Helper()
+		code := `test("batch", () => Promise.resolve()` + strings.Repeat(`.then(() => expect(1).toBe(1))`, n) + `);`
+		sf := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/chain.ts",
+			PathKey:  "/chain.ts",
+		}, code, core.ScriptKindTS)
+		var diagnostics []rule.RuleDiagnostic
+		ctx := rule.RuleContext{SourceFile: sf}.WithReporter(
+			"test/no-standalone-expect",
+			rule.SeverityError,
+			func(d rule.RuleDiagnostic) {
+				diagnostics = append(diagnostics, d)
+			},
+		)
+		r := NewRule(Config{
+			Name: "test/no-standalone-expect",
+			Prepare: func(rule.RuleContext) Runtime {
+				return Runtime{
+					ArgumentsOutsideTestScope: argsOutside,
+					IsTestCall: func(node *ast.Node) bool {
+						isTestCalls++
+						return isIdentCall(node, "test")
+					},
+					IsDescribeCall: func(node *ast.Node) bool {
+						isDescribeCalls++
+						return isIdentCall(node, "describe")
+					},
+					ClassifyExpectCall: func(node *ast.Node) ExpectCallKind {
+						classifyCalls++
+						if node.Kind != ast.KindCallExpression {
+							return NotExpectCall
+						}
+						if node.Parent != nil && node.Parent.Kind == ast.KindPropertyAccessExpression {
+							return NotExpectCall
+						}
+						if node.AsCallExpression().Expression.Kind == ast.KindPropertyAccessExpression {
+							if isIdentCall(node.AsCallExpression().Expression.AsPropertyAccessExpression().Expression, "expect") {
+								return AssertingExpectCall
+							}
+						}
+						return NotExpectCall
+					},
+				}
+			},
+		})
+		listeners := r.Run(ctx, nil)
+		var visit func(*ast.Node) bool
+		visit = func(node *ast.Node) bool {
+			if fn := listeners[node.Kind]; fn != nil {
+				fn(node)
+			}
+			return node.ForEachChild(visit)
+		}
+		sf.AsNode().ForEachChild(visit)
+		return len(diagnostics), isTestCalls, isDescribeCalls, classifyCalls
+	}
+
+	for _, argsOutside := range []bool{false, true} {
+		d128, t128, desc128, c128 := measure(t, 128, argsOutside)
+		d256, t256, desc256, c256 := measure(t, 256, argsOutside)
+
+		if d128 != 0 || d256 != 0 {
+			t.Fatalf("argsOutside=%t diagnostics = (%d, %d), want (0, 0)", argsOutside, d128, d256)
+		}
+		// Ordinary `.then()` calls never trigger tagged-template describe fallback.
+		if desc128 != 0 || desc256 != 0 {
+			t.Fatalf("argsOutside=%t unexpected IsDescribeCall calls: (%d, %d)", argsOutside, desc128, desc256)
+		}
+		// Edge-keyed memoization classifies each enclosing `.then()` at most once.
+		if t256 > t128*5/2 || t256 > 256+4 {
+			t.Fatalf("argsOutside=%t non-linear IsTestCall queries: n=128 -> %d, n=256 -> %d", argsOutside, t128, t256)
+		}
+		if c256 > c128*5/2 {
+			t.Fatalf("argsOutside=%t non-linear ClassifyExpectCall queries: n=128 -> %d, n=256 -> %d", argsOutside, c128, c256)
+		}
 	}
 }
