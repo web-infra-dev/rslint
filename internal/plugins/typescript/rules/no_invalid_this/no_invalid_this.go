@@ -49,5 +49,5 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	}
 	engineOptions := no_invalid_this_core.TypeScriptEngineOptions(ctx, opts)
 	engineOptions.FieldFrameScopedToValue = false
-	return no_invalid_this_core.BuildListeners(ctx, engineOptions)
+	return no_invalid_this_core.BuildListenersChecked(ctx, engineOptions)
 }

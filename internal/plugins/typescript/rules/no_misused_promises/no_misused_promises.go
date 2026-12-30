@@ -449,7 +449,7 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 		return
 	}
 	// Fast-reject non-member calls (e.g. foo(cb), super(), import())
-	// without entering IsArrayMethodCallWithPredicate or probing globals.
+	// without entering IsArrayMethodCalleeWithPredicate or probing globals.
 	callee := utils.ESTreeCallCallee(expr.Expression)
 	if callee == nil || !ast.IsAccessExpression(callee) {
 		return
@@ -458,7 +458,7 @@ func (c *noMisusedPromisesChecker) checkArrayPredicates(node *ast.Node) {
 	if c.isGuaranteedNonCallable(callback) {
 		return
 	}
-	if !typescriptutil.IsArrayMethodCallWithPredicate(c.ctx, expr) {
+	if !typescriptutil.IsArrayMethodCalleeWithPredicate(c.ctx, callee) {
 		return
 	}
 	if c.returnsThenable(callback) {

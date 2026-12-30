@@ -1,11 +1,17 @@
 package no_implicit_globals
 
 import (
+	"slices"
 	"testing"
 
+	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
+	"github.com/web-infra-dev/rslint/internal/linter"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
+	"github.com/web-infra-dev/rslint/internal/rules/no_undef"
 )
 
 // TestNoImplicitGlobalsExtras locks in branches and edge shapes that the
@@ -795,4 +801,81 @@ func withScriptDefaults[T rule_tester.ValidTestCase | rule_tester.InvalidTestCas
 		}
 	}
 	return cases
+}
+
+// TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite verifies that
+// pending destructuring reports flush once traversal leaves the destructuring
+// target span, so subsequent bare writes emit immediately in traversal order
+// (preceding no-undef at the same position) rather than deferring to EndOfFile.
+func TestNoImplicitGlobalsPrecedesNoUndefAfterDestructuringWrite(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		code string
+	}{
+		{name: "bare then bare", code: "a = 1;\nb = 2;\n"},
+		{name: "destructuring then bare", code: "[a] = [1];\nb = 2;\n"},
+	}
+
+	env := &rule.RuleEnvironment{
+		LanguageOptions: rule.LanguageOptions{SourceType: "script"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			helper := rule_tester.NewProgramHelper(fixtures.GetRootDir())
+			program, sourceFile, err := helper.CreateTestProgram(tc.code, "file.ts", "tsconfig.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var diagnostics []rule.RuleDiagnostic
+			linter.LintSingleFile(linter.LintSingleFileOptions{
+				Program:     lintprogram.NewFromCompiler(program),
+				File:        sourceFile.FileName().AsString(),
+				HasTypeInfo: true,
+				GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+					return []rule.ConfiguredRule{
+						{
+							Name:        NoImplicitGlobalsRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								return NoImplicitGlobalsRule.Run(ctx, nil)
+							},
+						},
+						{
+							Name:        no_undef.NoUndefRule.Name,
+							Environment: env,
+							Severity:    rule.SeverityError,
+							Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								return no_undef.NoUndefRule.Run(ctx, nil)
+							},
+						},
+					}
+				},
+				Consumer: rule.DiagnosticConsumer{
+					Demand: rule.EditDemandNone,
+					Report: func(d rule.RuleDiagnostic) {
+						diagnostics = append(diagnostics, d)
+					},
+				},
+			})
+
+			linter.StableSortDiagnosticsByFileAndStart(diagnostics)
+			var line2Rules []string
+			for _, d := range diagnostics {
+				line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
+				if line == 1 { // 0-based line 1 == source line 2 (`b = 2;`)
+					line2Rules = append(line2Rules, d.RuleName)
+				}
+			}
+			want := []string{NoImplicitGlobalsRule.Name, no_undef.NoUndefRule.Name}
+			if !slices.Equal(line2Rules, want) {
+				t.Fatalf("line 2 diagnostic order = %v, want %v (all=%v)", line2Rules, want, diagnostics)
+			}
+		})
+	}
 }

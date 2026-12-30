@@ -79,18 +79,43 @@ var NoImplicitGlobalsRule = rule.Rule{
 		// It comes from the resolved source goal rather than syntax alone:
 		// CommonJS stays sloppy even when the parser accepts import/export.
 		writeContext := writeContextCache{}
-		// Buffer reports only when a destructured or wrapped write target
-		// actually produces a violation, so nested writes (e.g. defaults or
+		// Buffer reports only while inside a destructured or wrapped write
+		// target's LHS span (`pendingEnd`), so nested writes (e.g. defaults or
 		// computed keys inside a destructuring pattern) still emit in exact
-		// source order with zero overhead on clean files and bare targets.
+		// source order while subsequent independent writes flush and emit
+		// immediately in normal traversal order.
 		type pendingReport struct {
 			sortPos int
 			node    *ast.Node
 			message rule.RuleMessage
 		}
 		var pending []pendingReport
-		emit := func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool) {
-			if !deferReport && len(pending) == 0 {
+		pendingEnd := 0
+		flushPending := func() {
+			if len(pending) == 0 {
+				return
+			}
+			slices.SortStableFunc(pending, func(a, b pendingReport) int {
+				return cmp.Compare(a.sortPos, b.sortPos)
+			})
+			for _, item := range pending {
+				ctx.ReportNode(item.node, item.message)
+			}
+			pending = pending[:0]
+			pendingEnd = 0
+		}
+		emit := func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferEnd int) {
+			if len(pending) > 0 && sortPos >= pendingEnd {
+				flushPending()
+			}
+			if deferEnd > 0 {
+				if deferEnd > pendingEnd {
+					pendingEnd = deferEnd
+				}
+				pending = append(pending, pendingReport{sortPos: sortPos, node: node, message: msg})
+				return
+			}
+			if len(pending) == 0 {
 				ctx.ReportNode(node, msg)
 				return
 			}
@@ -103,19 +128,13 @@ var NoImplicitGlobalsRule = rule.Rule{
 		}
 		listeners := make(rule.RuleListeners, listenerCap)
 		utils.AddDirectWriteTargetListeners(listeners, func(node *ast.Node, isBareTarget bool) {
+			if len(pending) > 0 && node.Pos() >= pendingEnd {
+				flushPending()
+			}
 			checkImplicitGlobalWrite(ctx, node, &writeContext, !isBareTarget, emit)
 		})
 		listeners[ast.KindEndOfFile] = func(*ast.Node) {
-			if len(pending) == 0 {
-				return
-			}
-			slices.SortStableFunc(pending, func(a, b pendingReport) int {
-				return cmp.Compare(a.sortPos, b.sortPos)
-			})
-			for _, item := range pending {
-				ctx.ReportNode(item.node, item.message)
-			}
-			pending = nil
+			flushPending()
 		}
 
 		if hasNonGlobalProgramScope {
@@ -140,7 +159,21 @@ var NoImplicitGlobalsRule = rule.Rule{
 	},
 }
 
-type emitReportFunc func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferReport bool)
+type emitReportFunc func(sortPos int, node *ast.Node, msg rule.RuleMessage, deferEnd int)
+
+func assignmentTargetSpanEnd(root *ast.Node) int {
+	switch root.Kind {
+	case ast.KindBinaryExpression:
+		if bin := root.AsBinaryExpression(); bin != nil && bin.Left != nil {
+			return bin.Left.End()
+		}
+	case ast.KindForInStatement, ast.KindForOfStatement:
+		if stmt := root.AsForInOrOfStatement(); stmt != nil && stmt.Initializer != nil {
+			return stmt.Initializer.End()
+		}
+	}
+	return root.End()
+}
 
 // reportDeclaration applies the readonly-global / writable-global / plain
 // precedence shared by every declaration kind this rule inspects, then
@@ -155,13 +188,13 @@ func reportDeclaration(ctx rule.RuleContext, declNode *ast.Node, name string, ki
 	case utils.GlobalAccessWritable:
 		return
 	case utils.GlobalAccessReadonly:
-		emit(declNode.Pos(), declNode, redeclarationOfReadonlyGlobalMessage, false)
+		emit(declNode.Pos(), declNode, redeclarationOfReadonlyGlobalMessage, 0)
 		return
 	}
 	if lexical {
-		emit(declNode.Pos(), declNode, globalLexicalBindingMessage(kind), false)
+		emit(declNode.Pos(), declNode, globalLexicalBindingMessage(kind), 0)
 	} else {
-		emit(declNode.Pos(), declNode, globalNonLexicalBindingMessage(kind), false)
+		emit(declNode.Pos(), declNode, globalNonLexicalBindingMessage(kind), 0)
 	}
 }
 
@@ -288,20 +321,24 @@ func checkImplicitGlobalWrite(ctx rule.RuleContext, node *ast.Node, writeContext
 	if ctx.Refs != nil && !ctx.Refs.IsGlobalNameReference(node, name, ast.SymbolFlagsValue|ast.SymbolFlagsAlias) {
 		return
 	}
+	deferEnd := 0
+	if deferReport {
+		deferEnd = assignmentTargetSpanEnd(root)
+	}
 	switch ctx.Globals.Access(name) {
 	case utils.GlobalAccessReadonly:
 		if ctx.Exported.Has(name) {
 			return
 		}
 		for range writes {
-			emit(node.Pos(), root, assignmentToReadonlyGlobalMessage, deferReport)
+			emit(node.Pos(), root, assignmentToReadonlyGlobalMessage, deferEnd)
 		}
 	case utils.GlobalAccessWritable:
 		// Writable globals may be freely assigned.
 	default:
 		if !utils.IsInStrictModeWithSourceType(root, ctx.SourceFile, ctx.LanguageOptions.EffectiveSourceType()) {
 			for range writes {
-				emit(node.Pos(), root, globalVariableLeakMessage, deferReport)
+				emit(node.Pos(), root, globalVariableLeakMessage, deferEnd)
 			}
 		}
 	}
