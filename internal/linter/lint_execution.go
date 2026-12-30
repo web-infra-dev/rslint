@@ -266,20 +266,28 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 			var memBudget, maxPrograms int
 			var checkerBudget uint64
 			var estimates, weights []int
+			var untypedPrograms []bool
 			needsAdmission := false
 			if !e.options.SingleThreaded && len(e.programs) > 1 {
 				memBudget, maxPrograms, checkerBudget = effectiveSchedulingLimitsWithCheckerBudget(budget)
 				estimates = make([]int, len(e.programs))
 				weights = make([]int, len(e.programs))
+				untypedPrograms = make([]bool, len(e.programs))
 				totalShards, totalWeight := 0, 0
+				untypedCount := 0
 				var totalCheckerBytes uint64
 				for index, task := range e.programs {
+					isUntyped := !task.program.CanProvideProgramDiagnostics()
+					untypedPrograms[index] = isUntyped
 					var slot *autofixProgramSlot
 					if index < len(programSlots) {
 						slot = programSlots[index]
 					}
 					if slot != nil && slot.reuseProject {
 						continue
+					}
+					if isUntyped {
+						untypedCount++
 					}
 					preceding := e.typeCheckWork(task.program)
 					estimates[index] = max(estimateProgramLintShards(task, budget), preceding)
@@ -297,6 +305,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					}
 				}
 				needsAdmission = len(e.programs) > maxPrograms ||
+					untypedCount > min(maxPrograms, maxAdmittedPrograms) ||
 					totalShards > budget ||
 					totalWeight > memBudget ||
 					(checkerBudget > 0 && totalCheckerBytes > checkerBudget)
@@ -307,7 +316,7 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 					maxPrograms,
 					memBudget,
 					checkerBudget,
-				).run(estimates, weights, runProgram)
+				).runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
@@ -682,6 +691,7 @@ type scheduledProgramTask struct {
 	estimate int
 	weight   int
 	thinRoot bool
+	untyped  bool
 	skipped  int
 }
 
@@ -720,12 +730,15 @@ type programAdmission struct {
 	changed                  chan struct{}
 	limit                    int
 	maxPrograms              int
+	maxUntyped               int
 	maxBuilding              int
 	memBudget                int
 	checkerMemBudget         uint64
 	checkerMemUsed           uint64
 	shards                   int
 	programs                 int
+	untypedPrograms          int
+	untypedUnits             int
 	building                 int
 	activeUnits              int
 	privateMemUsed           int
@@ -750,6 +763,7 @@ type programReservation struct {
 	pluginASTsPooled    bool                         // whether pluginASTs are registered in liveASTs, protected by admission.mu
 	syntaxSessionClosed bool                         // protected by admission.mu
 	holdsProgram        bool                         // protected by admission.mu
+	untyped             bool                         // protected by admission.mu
 	building            bool                         // protected by admission.mu
 }
 
@@ -851,9 +865,11 @@ func newProgramAdmission(limit int, maxPrograms int, memBudget int) *programAdmi
 }
 
 func newProgramAdmissionWithCheckerBudget(limit int, maxPrograms int, memBudget int, checkerMemBudget uint64) *programAdmission {
+	maxProgs := max(1, maxPrograms)
 	admission := &programAdmission{
 		limit:            max(1, limit),
-		maxPrograms:      max(1, maxPrograms),
+		maxPrograms:      maxProgs,
+		maxUntyped:       min(maxProgs, maxAdmittedPrograms),
 		memBudget:        memBudget,
 		checkerMemBudget: checkerMemBudget,
 		changed:          make(chan struct{}, 1),
@@ -898,6 +914,16 @@ func (a *programAdmission) runWithThinRoots(
 	thinRoots []bool,
 	run func(int, *programReservation),
 ) {
+	a.runWithMetadata(estimates, weights, thinRoots, nil, run)
+}
+
+func (a *programAdmission) runWithMetadata(
+	estimates []int,
+	weights []int,
+	thinRoots []bool,
+	untyped []bool,
+	run func(int, *programReservation),
+) {
 	if len(estimates) == 0 {
 		return
 	}
@@ -908,11 +934,13 @@ func (a *programAdmission) runWithThinRoots(
 			weight = max(0, weights[index])
 		}
 		thinRoot := index < len(thinRoots) && thinRoots[index]
+		isUntyped := index < len(untyped) && untyped[index]
 		pending[index] = scheduledProgramTask{
 			index:    index,
 			estimate: max(0, estimate),
 			weight:   weight,
 			thinRoot: thinRoot,
+			untyped:  isUntyped,
 		}
 	}
 	// Schedule heaviest units first (LPT) whenever memory budgeting is active
@@ -947,16 +975,20 @@ func (a *programAdmission) runWithThinRoots(
 }
 
 func maxConcurrentThinRootBuilds(memBudget int, maxPrograms int) int {
-	if maxPrograms <= 1 {
+	// compiler.NewProgram already fans out parse/bind across GOMAXPROCS; cap
+	// concurrent thin-root builds at maxAdmittedPrograms to avoid nested
+	// WorkGroup contention and pre-measurement AST heap spikes.
+	buildCap := min(maxPrograms, maxAdmittedPrograms)
+	if buildCap <= 1 {
 		return 1
 	}
 	if memBudget <= 0 {
-		return maxPrograms
+		return buildCap
 	}
-	return max(1, min(maxPrograms, memBudget/thinRootBuildHeadroomUnit))
+	return max(1, min(buildCap, memBudget/thinRootBuildHeadroomUnit))
 }
 
-func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
+func (a *programAdmission) canFitLocked(weight int, thinRoot bool, untyped bool) bool {
 	if a.activeUnits == 0 {
 		return true
 	}
@@ -964,6 +996,12 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
 		a.programs >= a.maxPrograms ||
 		a.activeUnits >= a.maxPrograms+maxDetachedPluginUnits {
 		return false
+	}
+	if untyped && a.maxUntyped > 0 {
+		if a.untypedPrograms >= a.maxUntyped ||
+			a.untypedUnits >= a.maxUntyped+maxDetachedPluginUnits {
+			return false
+		}
 	}
 	memAfter := a.memUsedLocked() + weight
 	if a.memBudget > 0 && memAfter > a.memBudget {
@@ -980,12 +1018,16 @@ func (a *programAdmission) canFitLocked(weight int, thinRoot bool) bool {
 	return true
 }
 
-func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool) *programReservation {
+func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool, untyped bool) *programReservation {
 	// Always admit at least one unit when completely empty, including one
 	// larger than the shard or memory budget, guaranteeing forward progress.
 	tracksBuild := a.maxBuilding > 0 && thinRoot
 	a.shards += estimate
 	a.programs++
+	if untyped {
+		a.untypedPrograms++
+		a.untypedUnits++
+	}
 	if tracksBuild {
 		a.building++
 	}
@@ -996,6 +1038,7 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		remaining:    estimate,
 		memWeight:    weight,
 		holdsProgram: true,
+		untyped:      untyped,
 		building:     tracksBuild,
 	}
 }
@@ -1003,31 +1046,33 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 func (a *programAdmission) selectNextLocked(pending *[]scheduledProgramTask) (int, *programReservation, bool) {
 	queue := *pending
 	head := queue[0]
-	if a.canFitLocked(head.weight, head.thinRoot) {
+	if a.canFitLocked(head.weight, head.thinRoot, head.untyped) {
 		*pending = queue[1:]
-		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot), true
+		return head.index, a.reserveLocked(head.estimate, head.weight, head.thinRoot, head.untyped), true
 	}
 	// Non-blocking backfill: search for a lighter unit only when shard and
-	// Program slots are open and head is waiting for memory headroom (or when no
-	// active Program remains while an earlier oversized unit finishes its
-	// detached plugin tail) within head's bounded skip limit.
+	// Program slots are open and head is waiting for memory headroom or untyped
+	// batch cap (or when no active Program remains while an earlier oversized
+	// unit finishes its detached plugin tail) within head's bounded skip limit.
 	headOversized := a.memBudget > 0 && head.weight > a.memBudget
 	if (!headOversized || a.programs == 0) &&
 		head.skipped < min(a.maxPrograms, maxBackfillSkips) &&
 		a.shards < a.limit &&
 		a.programs < a.maxPrograms &&
-		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits &&
-		a.memBudget > 0 {
-		remainingBudget := a.memBudget - a.memUsedLocked()
-		j := 1 + sort.Search(len(queue)-1, func(k int) bool {
-			return queue[1+k].weight <= remainingBudget
-		})
+		a.activeUnits < a.maxPrograms+maxDetachedPluginUnits {
+		j := 1
+		if a.memBudget > 0 {
+			remainingBudget := a.memBudget - a.memUsedLocked()
+			j = 1 + sort.Search(len(queue)-1, func(k int) bool {
+				return queue[1+k].weight <= remainingBudget
+			})
+		}
 		for ; j < len(queue); j++ {
-			if a.canFitLocked(queue[j].weight, queue[j].thinRoot) {
+			if a.canFitLocked(queue[j].weight, queue[j].thinRoot, queue[j].untyped) {
 				chosen := queue[j]
 				queue[0].skipped++
 				*pending = slices.Delete(queue, j, j+1)
-				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot), true
+				return chosen.index, a.reserveLocked(chosen.estimate, chosen.weight, chosen.thinRoot, chosen.untyped), true
 			}
 		}
 	}
@@ -1468,8 +1513,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		r.building = false
 		a.building--
 	}
-	r.holdsProgram = false
-	a.programs--
+	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
@@ -1483,6 +1527,18 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		r.releaseCheckerMemoryBytesLocked(uint64(reclaimedCheckers) * r.perCheckerBytes)
 	}
 	a.notify()
+}
+
+func (r *programReservation) releaseProgramSlotLocked() {
+	if !r.holdsProgram {
+		return
+	}
+	a := r.admission
+	r.holdsProgram = false
+	a.programs--
+	if r.untyped {
+		a.untypedPrograms--
+	}
 }
 
 // downgradeAfterNative releases the active Program compute slot and excess
@@ -1511,8 +1567,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 		r.building = false
 		a.building--
 	}
-	r.holdsProgram = false
-	a.programs--
+	r.releaseProgramSlotLocked()
 	retainedShards = max(0, min(retainedShards, r.remaining))
 	a.shards -= r.remaining - retainedShards
 	r.remaining = retainedShards
@@ -1568,9 +1623,10 @@ func (r *programReservation) close() {
 		r.building = false
 		a.building--
 	}
-	if r.holdsProgram {
-		r.holdsProgram = false
-		a.programs--
+	r.releaseProgramSlotLocked()
+	if r.untyped {
+		r.untyped = false
+		a.untypedUnits--
 	}
 	a.activeUnits--
 	a.notify()

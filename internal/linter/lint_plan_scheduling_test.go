@@ -1911,7 +1911,7 @@ func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
 		admission := newProgramAdmission(16, 4, 1650)
 		var held []*programReservation
 		for range 4 {
-			held = append(held, admission.reserveLocked(1, 300, false))
+			held = append(held, admission.reserveLocked(1, 300, false, false))
 		}
 		defer func() {
 			for _, res := range held {
@@ -1932,7 +1932,7 @@ func TestWeightedProgramAdmissionSkipsBackfillScanWhenSlotsFull(t *testing.T) {
 
 	t.Run("shard-slots-full", func(t *testing.T) {
 		admission := newProgramAdmission(4, 4, 1650)
-		held := admission.reserveLocked(4, 300, false)
+		held := admission.reserveLocked(4, 300, false, false)
 		defer held.close()
 
 		pending := []scheduledProgramTask{
@@ -1952,7 +1952,7 @@ func BenchmarkWeightedProgramAdmissionSlotsFull(b *testing.B) {
 	admission := newProgramAdmission(16, 4, 1650)
 	var held []*programReservation
 	for range 4 {
-		held = append(held, admission.reserveLocked(1, 300, false))
+		held = append(held, admission.reserveLocked(1, 300, false, false))
 	}
 	defer func() {
 		for _, res := range held {
@@ -1992,22 +1992,18 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 	}{
 		{sysmem.MemoryLimit{}, 1, defaultProgramMemoryBudget, 1},
 		{sysmem.MemoryLimit{}, 8, defaultProgramMemoryBudget, 4},
-		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, 1200, 2},
-		{sysmem.MemoryLimit{UnresolvedConstraint: true}, 8, 1200, 2},
-		{sysmem.MemoryLimit{Bytes: 0, Known: true}, 8, 1200, 2},
-		{sysmem.MemoryLimit{Bytes: 1 * gib, Known: true}, 8, 1200, 2},
-		{sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 1, 1200, 1},
-		{sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 1200, 2},
-		{sysmem.MemoryLimit{Bytes: 4*gib + 1, Known: true}, 8, defaultProgramMemoryBudget, 4},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, constrainedProgramMemoryBudget, 2},
+		{sysmem.MemoryLimit{UnresolvedConstraint: true}, 8, constrainedProgramMemoryBudget, 2},
+		{sysmem.MemoryLimit{Bytes: 0, Known: true}, 8, constrainedProgramMemoryBudget, 2},
+		{sysmem.MemoryLimit{Bytes: 1 * gib, Known: true}, 8, constrainedProgramMemoryBudget, 2},
+		{sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 1, constrainedProgramMemoryBudget, 1},
+		{sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, constrainedProgramMemoryBudget, 2},
 		{sysmem.MemoryLimit{Bytes: 6 * gib, Known: true}, 3, defaultProgramMemoryBudget, 3},
 		{sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, defaultProgramMemoryBudget, 4},
-		{sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 2125, 5},
-		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2600, 6},
-		{sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 3532, 8},
-		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 4464, 10},
-		{sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 6328, 12},
-		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 8192, 12},
-		{sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18, 8192, 12},
+		{sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 12, 2333, 5},
+		{sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 3300, 6},
+		{sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 4666, 8},
+		{sysmem.MemoryLimit{Bytes: 128 * gib, Known: true}, 18, 6600, 10},
 	}
 	for _, tc := range cases {
 		gotBudget, gotProg := computeProgramSchedulingLimits(tc.limit, tc.procs)
@@ -2015,6 +2011,12 @@ func TestComputeProgramSchedulingLimits(t *testing.T) {
 			t.Errorf("computeProgramSchedulingLimits(%+v, procs=%d) = (%d, %d), want (%d, %d)",
 				tc.limit, tc.procs, gotBudget, gotProg, tc.wantBudget, tc.wantMaxProg)
 		}
+	}
+	// Very high memory continues growing smoothly without a hardcoded tier cliff
+	// while remaining bounded by GOMAXPROCS.
+	hugeBudget, hugeProgs := computeProgramSchedulingLimits(sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 18)
+	if hugeBudget <= 6600 || hugeProgs != 18 {
+		t.Errorf("computeProgramSchedulingLimits(MaxUint64, 18) = (%d, %d), want (>6600, 18)", hugeBudget, hugeProgs)
 	}
 }
 
@@ -2333,13 +2335,12 @@ func TestMaxConcurrentThinRootBuildsScalesWithMemoryHeadroom(t *testing.T) {
 	}{
 		{constrainedProgramMemoryBudget, 2, 1},
 		{defaultProgramMemoryBudget, 4, 2},
-		{standardProgramMemoryBudget, 6, 3},
-		{3532, 8, 4},
-		{4464, 10, 5},
-		{6328, 12, 8},
-		{maxProgramMemoryBudget, 12, 10},
-		{maxProgramMemoryBudget, 4, 4},
-		{maxProgramMemoryBudget, 1, 1},
+		{2580, 5, 3},
+		{3250, 6, 4},
+		{4096, 8, 4},
+		{5160, 10, 4},
+		{4096, 3, 3},
+		{4096, 1, 1},
 	}
 	for _, tc := range cases {
 		if got := maxConcurrentThinRootBuilds(tc.memBudget, tc.maxPrograms); got != tc.want {
@@ -2358,55 +2359,127 @@ func TestRunLinterScalesConcurrentProgramsOnHighResourceHost(t *testing.T) {
 	previousProcs := runtime.GOMAXPROCS(16)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousProcs) })
 
-	const wantConcurrency = 12
-	const programCount = wantConcurrency + 3
-	release := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	entered := make(chan struct{}, programCount)
-	var active, peak, completed atomic.Int32
-	opts, _ := programAdmissionTestOptions(t, programCount, false, func(rule.RuleContext) rule.RuleListeners {
-		current := active.Add(1)
-		updateProgramAdmissionPeak(&peak, current)
-		entered <- struct{}{}
-		<-release
-		active.Add(-1)
-		completed.Add(1)
-		return nil
-	})
-	done := make(chan programAdmissionOutcome, 1)
-	finished := make(chan struct{})
-	t.Cleanup(func() {
-		unblock()
-		joinProgramAdmissionTestWorker(t, finished)
-	})
-	go func() {
-		defer close(finished)
-		result, err := RunLinter(opts)
-		done <- programAdmissionOutcome{result: result, err: err}
-	}()
-	for range wantConcurrency {
+	t.Run("typed-programs-scale-to-host-concurrency", func(t *testing.T) {
+		const wantConcurrency = 8
+		const programCount = wantConcurrency + 3
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		entered := make(chan struct{}, programCount)
+		var active, peak, completed atomic.Int32
+		programs := make([]*program.Program, programCount)
+		targets := make([][]string, programCount)
+		for i := range programCount {
+			cp, paths := createTestProgramWithFilesAndCompilerOptions(
+				t,
+				map[string]string{fmt.Sprintf("p%02d.ts", i): "export const value = 1;"},
+				`{"noLib":true}`,
+			)
+			programs[i] = wrapTestPrograms(cp)[0]
+			targets[i] = []string{paths[fmt.Sprintf("p%02d.ts", i)]}
+		}
+		plan := mustPrepareLintPlan(t, PrepareLintPlanOptions{
+			Programs: programs, TargetsByProgram: targets,
+			GetRulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+				return []rule.ConfiguredRule{{
+					Name: "native/program-admission",
+					Run: func(rule.RuleContext) rule.RuleListeners {
+						current := active.Add(1)
+						updateProgramAdmissionPeak(&peak, current)
+						entered <- struct{}{}
+						<-release
+						active.Add(-1)
+						completed.Add(1)
+						return nil
+					},
+				}}
+			},
+		})
+		done := make(chan programAdmissionOutcome, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblock()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+		go func() {
+			defer close(finished)
+			result, err := RunLinter(RunLinterOptions{LintPlan: plan})
+			done <- programAdmissionOutcome{result: result, err: err}
+		}()
+		for range wantConcurrency {
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%d independent typed Programs did not become active on 64 GiB / 16 CPU host", wantConcurrency)
+			}
+		}
 		select {
 		case <-entered:
+			t.Fatalf("more than %d typed Programs entered concurrently on 64 GiB / 16 CPU host", wantConcurrency)
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblock()
+		select {
+		case got := <-done:
+			if got.err != nil || got.result == nil || got.result.LintedFileCount != programCount ||
+				completed.Load() != programCount || peak.Load() != wantConcurrency || active.Load() != 0 {
+				t.Fatalf("result/error/completed/peak/active = %+v/%v/%d/%d/%d",
+					got.result, got.err, completed.Load(), peak.Load(), active.Load())
+			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("%d independent Programs did not become active on 64 GiB / 16 CPU host", wantConcurrency)
+			t.Fatal("admitted and pending typed Programs did not all complete")
 		}
-	}
-	select {
-	case <-entered:
-		t.Fatalf("more than %d Programs entered concurrently on 64 GiB / 16 CPU host", wantConcurrency)
-	case <-time.After(30 * time.Millisecond):
-	}
-	unblock()
-	select {
-	case got := <-done:
-		if got.err != nil || got.result == nil || got.result.LintedFileCount != programCount ||
-			completed.Load() != programCount || peak.Load() != wantConcurrency || active.Load() != 0 {
-			t.Fatalf("result/error/completed/peak/active = %+v/%v/%d/%d/%d",
-				got.result, got.err, completed.Load(), peak.Load(), active.Load())
+	})
+
+	t.Run("untyped-programs-stay-capped-at-maxAdmittedPrograms", func(t *testing.T) {
+		const programCount = 8
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		entered := make(chan struct{}, programCount)
+		var active, peak, completed atomic.Int32
+		opts, _ := programAdmissionTestOptions(t, programCount, false, func(rule.RuleContext) rule.RuleListeners {
+			current := active.Add(1)
+			updateProgramAdmissionPeak(&peak, current)
+			entered <- struct{}{}
+			<-release
+			active.Add(-1)
+			completed.Add(1)
+			return nil
+		})
+		done := make(chan programAdmissionOutcome, 1)
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblock()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+		go func() {
+			defer close(finished)
+			result, err := RunLinter(opts)
+			done <- programAdmissionOutcome{result: result, err: err}
+		}()
+		for range maxAdmittedPrograms {
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%d untyped Programs did not become active", maxAdmittedPrograms)
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("admitted and pending Programs did not all complete")
-	}
+		select {
+		case <-entered:
+			t.Fatalf("more than %d untyped Programs entered concurrently on 64 GiB / 16 CPU host", maxAdmittedPrograms)
+		case <-time.After(30 * time.Millisecond):
+		}
+		unblock()
+		select {
+		case got := <-done:
+			if got.err != nil || got.result == nil || got.result.LintedFileCount != programCount ||
+				completed.Load() != programCount || peak.Load() != maxAdmittedPrograms || active.Load() != 0 {
+				t.Fatalf("result/error/completed/peak/active = %+v/%v/%d/%d/%d",
+					got.result, got.err, completed.Load(), peak.Load(), active.Load())
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("admitted and pending untyped Programs did not all complete")
+		}
+	})
 }
 
 func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
@@ -2466,8 +2539,8 @@ func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
 
 	admission := newProgramAdmission(8, 4, defaultProgramMemoryBudget)
 	admission.mu.Lock()
-	resA := admission.reserveLocked(1, 500, false)
-	resB := admission.reserveLocked(1, 500, false)
+	resA := admission.reserveLocked(1, 500, false, false)
+	resB := admission.reserveLocked(1, 500, false, false)
 	admission.mu.Unlock()
 
 	resA.finishBuildWithASTs(weightA, astsA)
@@ -2503,8 +2576,8 @@ func TestSourceFileWeightEighthsPricingAndConstrainedProtection(t *testing.T) {
 	weightC := estimateProgramMemoryWeight(true, 160, 1, 1) // 310
 	weightD := estimateProgramMemoryWeight(true, 20, 1, 1)  // 170
 	admission.mu.Lock()
-	resC := admission.reserveLocked(1, 310, false)
-	resD := admission.reserveLocked(1, 170, false)
+	resC := admission.reserveLocked(1, 310, false, false)
+	resD := admission.reserveLocked(1, 170, false, false)
 	admission.mu.Unlock()
 	resC.finishBuildWithASTs(weightC, mixedDecls)
 	resD.finishBuildWithASTs(weightD, packProgramWeightASTs(nil, mixedDecls))
@@ -2536,8 +2609,8 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 	t.Run("serializes two 308 MiB checkers under 512 MiB budget and stays idempotent", func(t *testing.T) {
 		admission := newProgramAdmissionWithCheckerBudget(4, 2, constrainedProgramMemoryBudget, budget512MiB)
 		admission.mu.Lock()
-		resA := admission.reserveLocked(1, 500, false)
-		resB := admission.reserveLocked(1, 500, false)
+		resA := admission.reserveLocked(1, 500, false, false)
+		resB := admission.reserveLocked(1, 500, false, false)
 		admission.mu.Unlock()
 		defer resB.close()
 
@@ -2579,8 +2652,8 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 	t.Run("oversized single project makes forward progress while blocking second project", func(t *testing.T) {
 		admission := newProgramAdmissionWithCheckerBudget(4, 2, constrainedProgramMemoryBudget, budget512MiB)
 		admission.mu.Lock()
-		resBig := admission.reserveLocked(1, 500, false)
-		resSmall := admission.reserveLocked(1, 100, false)
+		resBig := admission.reserveLocked(1, 500, false, false)
+		resSmall := admission.reserveLocked(1, 100, false, false)
 		admission.mu.Unlock()
 		defer resSmall.close()
 
@@ -2610,9 +2683,9 @@ func TestProgramAdmissionCheckerMemoryBudget(t *testing.T) {
 	t.Run("partial release on typed downgrade wakes waiting project and cancellation unblocks promptly", func(t *testing.T) {
 		admission := newProgramAdmissionWithCheckerBudget(8, 2, constrainedProgramMemoryBudget, budget512MiB)
 		admission.mu.Lock()
-		resA := admission.reserveLocked(4, 500, false)
-		resB := admission.reserveLocked(1, 200, false)
-		resC := admission.reserveLocked(1, 200, false)
+		resA := admission.reserveLocked(4, 500, false, false)
+		resB := admission.reserveLocked(1, 200, false, false)
+		resC := admission.reserveLocked(1, 200, false, false)
 		admission.mu.Unlock()
 		defer resA.close()
 		defer resB.close()
@@ -2932,4 +3005,61 @@ func TestRunTypeCheckAcrossProgramsEnforcesCheckerMemoryBudget(t *testing.T) {
 			t.Fatalf("entered/peak/active = %d/%d/%d, want 2/1/0", gotEntered, gotPeak, gotActive)
 		}
 	})
+}
+
+func TestProgramAdmissionCapsUntypedBatchesInMixedWorkload(t *testing.T) {
+	// With maxPrograms=8 on a high-RAM host, untyped batches stay capped at
+	// maxAdmittedPrograms (4 active compute slots, 4+3=7 total incl. detached
+	// post-native plugin tails) while typed Programs can backfill remaining slots.
+	admission := newProgramAdmissionWithCheckerBudget(16, 8, 4096, 4*gib)
+	var heldUntyped []*programReservation
+	admission.mu.Lock()
+	for range maxAdmittedPrograms {
+		heldUntyped = append(heldUntyped, admission.reserveLocked(1, 100, false, true))
+	}
+	pending := []scheduledProgramTask{
+		{index: 10, estimate: 1, weight: 100, untyped: true},
+		{index: 11, estimate: 1, weight: 100, untyped: false},
+	}
+	// Head is untyped and blocked at maxUntyped=4; typed task at index 11 backfills.
+	idx, typedRes, ok := admission.selectNextLocked(&pending)
+	admission.mu.Unlock()
+	if !ok || idx != 11 || typedRes == nil {
+		t.Fatalf("expected typed task 11 to backfill past untyped cap, got idx=%d res=%v ok=%v", idx, typedRes, ok)
+	}
+	defer typedRes.close()
+
+	// With only untyped tasks remaining, none may enter while 4 untyped compute
+	// slots are occupied.
+	admission.mu.Lock()
+	if _, res, admitted := admission.selectNextLocked(&pending); admitted || res != nil {
+		admission.mu.Unlock()
+		t.Fatal("admitted 5th concurrent untyped batch beyond maxUntyped=4")
+	}
+	admission.mu.Unlock()
+
+	// Downgrading 3 untyped batches to post-native plugin tails frees 3 untyped
+	// compute slots while keeping them counted against untypedUnits (<= 7).
+	for i := range 3 {
+		heldUntyped[i].downgradeAfterNative(1, untypedProgramMinWeight)
+	}
+	admission.mu.Lock()
+	for range 3 {
+		heldUntyped = append(heldUntyped, admission.reserveLocked(1, 100, false, true))
+	}
+	// Now 4 active untyped + 3 downgraded = 7 untypedUnits (at cap 4+3=7).
+	if admission.canFitLocked(100, false, true) {
+		admission.mu.Unlock()
+		t.Fatal("admitted 8th untyped unit beyond maxUntyped+maxDetachedPluginUnits=7")
+	}
+	admission.mu.Unlock()
+
+	for _, res := range heldUntyped {
+		res.close()
+	}
+	admission.mu.Lock()
+	if admission.untypedPrograms != 0 || admission.untypedUnits != 0 {
+		t.Fatalf("untyped counters after close = (%d, %d), want (0, 0)", admission.untypedPrograms, admission.untypedUnits)
+	}
+	admission.mu.Unlock()
 }

@@ -17,10 +17,13 @@ import (
 	"github.com/web-infra-dev/rslint/internal/utils/sysmem"
 )
 
-// maxConcurrentProjectProgramBuilds caps outer concurrent compiler.NewProgram
-// fan-out from host CPU and memory resources so nested parse/bind work groups
-// avoid O(GOMAXPROCS^2) goroutine explosion while still scaling cleanly across
-// multi-project monorepos on high-core, high-RAM machines.
+const (
+	// maxOuterProjectProgramBuilds caps outer concurrent compiler.NewProgram
+	// fan-out so nested parse/bind work groups do not cause O(GOMAXPROCS^2)
+	// goroutine contention and peak AST heap spikes on high-core machines.
+	maxOuterProjectProgramBuilds = 4
+)
+
 func maxConcurrentProjectProgramBuilds(singleThreaded bool, projectCount int, memCache *lintprogram.MemoryLimitCache) int {
 	if singleThreaded || projectCount <= 1 {
 		return 1
@@ -36,7 +39,7 @@ func maxConcurrentProjectProgramBuildsForResources(singleThreaded bool, projectC
 	if singleThreaded || projectCount <= 1 || gomaxprocs <= 1 {
 		return 1
 	}
-	return min(projectCount, lintprogram.MaxConcurrentProgramsForResources(limit, gomaxprocs))
+	return min(projectCount, maxOuterProjectProgramBuilds, lintprogram.MaxConcurrentProgramsForResources(limit, gomaxprocs))
 }
 
 type configOrders map[string]int

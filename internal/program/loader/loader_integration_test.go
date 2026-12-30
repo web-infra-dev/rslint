@@ -2411,11 +2411,11 @@ func TestMaxConcurrentProjectProgramBuildsForResources(t *testing.T) {
 		{"constrained-4GiB", false, 20, sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 8, 2},
 		{"unresolved-constraint", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 16, 2},
 		{"standard-8GiB", false, 20, sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 16, 4},
-		{"mid-16GiB", false, 20, sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 16, 6},
-		{"high-32GiB", false, 20, sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 10},
-		{"high-64GiB", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 12},
-		{"bounded-by-project-count", false, 5, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 5},
-		{"bounded-by-cpu", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 6, 6},
+		{"mid-16GiB", false, 20, sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 16, 4},
+		{"high-32GiB", false, 20, sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 4},
+		{"high-64GiB", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 4},
+		{"bounded-by-project-count", false, 3, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 3},
+		{"bounded-by-cpu", false, 20, sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 3, 3},
 	}
 	for _, tc := range cases {
 		if got := maxConcurrentProjectProgramBuildsForResources(tc.singleThreaded, tc.projects, tc.limit, tc.gomaxprocs); got != tc.want {

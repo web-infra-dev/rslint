@@ -72,18 +72,24 @@ func executeObservation(
 	if needsScheduling {
 		memBudget, maxPrograms = effectiveSchedulingLimits(budget)
 	}
+	// Checker-free batches already scale horizontally across CPU workers via
+	// checkerFreeCaps; keep their shard cap aligned with programAdmission's
+	// untyped batch ceiling (<= maxAdmittedPrograms).
+	checkerFreeMaxBatches := min(maxPrograms, maxAdmittedPrograms)
 	estimates := make([]int, len(loads))
 	weights := make([]int, len(loads))
 	thinRoots := make([]bool, len(loads))
+	untypedLoads := make([]bool, len(loads))
 	retainedCheckers := make([]int, len(loads))
 	checkerFreeCaps := make([]int, len(loads))
 	for i, load := range loads {
 		thinRoots[i] = load.ThinRoot
+		untypedLoads[i] = load.CheckerCount == 0
 		retainedCheckers[i] = load.CheckerCount
 		if load.CheckerCount > 0 {
 			estimates[i] = load.CheckerCount
 		} else if needsScheduling && load.TargetCount <= streamedSmallCheckerFreeTargetCap {
-			checkerFreeCaps[i] = streamedCheckerFreeShardCap(len(loads), maxPrograms, budget)
+			checkerFreeCaps[i] = streamedCheckerFreeShardCap(len(loads), checkerFreeMaxBatches, budget)
 			// Reserve only the single loading/parsing slot up front so up to
 			// min(budget, maxPrograms) streamed batches overlap source reads
 			// and AST construction; native lint claims spare worker shards from
@@ -241,7 +247,7 @@ func executeObservation(
 			maxPrograms,
 			maxBuilding,
 			memBudget,
-		).runWithThinRoots(estimates, weights, thinRoots, runScheduled)
+		).runWithMetadata(estimates, weights, thinRoots, untypedLoads, runScheduled)
 	}
 	result, err := mergeObservationUnits(results, index)
 	if err != nil {

@@ -3,6 +3,7 @@ package program
 import (
 	"cmp"
 	"context"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -20,7 +21,6 @@ const (
 	defaultMaxCheckers               = 4
 	defaultMaxConcurrentPrograms     = 4
 	constrainedMaxConcurrentPrograms = 2
-	maxConcurrentPrograms            = 12
 	minTargetsPerChecker             = 16
 	largeGraphTargetsPerChecker      = 64
 	checkerGrainRampStartFiles       = 4_000
@@ -32,39 +32,25 @@ const (
 	checkerMemoryBytesPerGraphUnit   = 48 << 10 // 48 KiB per graph unit (incl. GC headroom)
 	checkerDefaultMemoryBytes        = 8 << 30
 	checkerConstrainedMemoryBytes    = 4 << 30
-	programSlotMemoryStepBytes       = 4 << 30
+	concurrentProgramSlotBudgetBytes = 512 << 20 // 512 MiB concurrent-budget slice per Program slot
 )
 
 var checkerPoolMemoryLimit = sysmem.EffectiveMemoryLimit
 
 // MaxConcurrentProgramsForResources returns the maximum number of resident
-// TypeScript Programs admitted concurrently for the given memory and CPU
-// limits, keeping checker-pool memory budgeting, outer project build fan-out,
-// and pipeline Program admission aligned.
-//
-// Constrained containers (<= 4 GiB or unresolved cgroup constraints) stay at 2,
-// standard 8 GiB or unknown hosts stay at 4, and higher-RAM multi-core hosts
-// scale linearly (+1 resident Program per 4 GiB above 8 GiB, capped at 12) so
-// right-sized 1-2 checker packages can saturate high core counts while
-// admission's CPU shard and memory budgets naturally limit large 4-checker
-// projects.
+// typed TypeScript Programs admitted concurrently for the given memory and CPU
+// limits. It derives directly from CheckerMemoryBudgetBytes in 512 MiB slices
+// (floored at 2 for constrained containers and bounded by gomaxprocs), so there
+// is no hardcoded upper tier while small right-sized packages can fill unused
+// cores without blowing up memory.
 func MaxConcurrentProgramsForResources(limit sysmem.MemoryLimit, gomaxprocs int) int {
 	cpuCap := max(1, gomaxprocs)
-	switch {
-	case limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes):
+	if limit.UnresolvedConstraint || (limit.Known && limit.Bytes <= checkerConstrainedMemoryBytes) {
 		return min(cpuCap, constrainedMaxConcurrentPrograms)
-	case !limit.Known || limit.Bytes <= checkerDefaultMemoryBytes:
-		return min(cpuCap, defaultMaxConcurrentPrograms)
-	default:
-		extra := (limit.Bytes - checkerDefaultMemoryBytes) / programSlotMemoryStepBytes
-		memCap := defaultMaxConcurrentPrograms
-		if extra >= uint64(maxConcurrentPrograms-defaultMaxConcurrentPrograms) {
-			memCap = maxConcurrentPrograms
-		} else {
-			memCap += int(extra)
-		}
-		return min(cpuCap, memCap)
 	}
+	budgetBytes := CheckerMemoryBudgetBytes(limit)
+	slots := int(budgetBytes / concurrentProgramSlotBudgetBytes)
+	return min(cpuCap, max(constrainedMaxConcurrentPrograms, slots))
 }
 
 // MemoryLimitCache lazily probes sysmem.EffectiveMemoryLimit at most once
@@ -274,12 +260,14 @@ func checkerEffectiveMemoryBytes(limit sysmem.MemoryLimit) uint64 {
 	switch {
 	case limit.UnresolvedConstraint:
 		memBytes := uint64(checkerConstrainedMemoryBytes)
-		if limit.Known && limit.Bytes < memBytes {
+		if limit.Known && limit.Bytes > 0 && limit.Bytes < memBytes {
 			memBytes = limit.Bytes
 		}
 		return memBytes
-	case limit.Known:
+	case limit.Known && limit.Bytes > 0:
 		return limit.Bytes
+	case limit.Known:
+		return checkerConstrainedMemoryBytes
 	default:
 		return checkerDefaultMemoryBytes
 	}
@@ -290,14 +278,27 @@ func estimatedPerCheckerBytes(effectiveGraphUnits int64) uint64 {
 	return uint64(checkerBaseMemoryBytes) + units*uint64(checkerMemoryBytesPerGraphUnit)
 }
 
-// CheckerMemoryBudgetBytes returns the concurrent checker memory budget
-// (25% of effective physical/container memory) matching maxCheckersForMemory.
+// CheckerMemoryBudgetBytes returns the concurrent process working-set budget
+// used for checker admission and Program scheduling.
+//
+// At or below 8 GiB (including constrained containers and unknown-memory hosts),
+// the budget is strictly 25% of effective memory (memBytes/4). Above 8 GiB, it
+// grows smoothly and concavely as 2 GiB * cbrt(memBytes / 8 GiB) with no
+// hardcoded upper cliff—keeping workstation peak RSS bounded while still
+// scaling cleanly on large build servers.
+//
 // Admission controllers apply this budget to concurrently executing
 // checker-using work; callers that retain prepared Programs across phases
 // (such as phased autofix rounds) keep those retained pools outside the
 // completed phase's active reservation.
 func CheckerMemoryBudgetBytes(limit sysmem.MemoryLimit) uint64 {
-	return checkerEffectiveMemoryBytes(limit) / 4
+	memBytes := checkerEffectiveMemoryBytes(limit)
+	if memBytes <= checkerDefaultMemoryBytes {
+		return memBytes / 4
+	}
+	const anchorBudget = float64(checkerDefaultMemoryBytes / 4)
+	scale := math.Cbrt(float64(memBytes) / float64(checkerDefaultMemoryBytes))
+	return uint64(anchorBudget * scale)
 }
 
 // EstimatedCheckerMemoryBytes returns the estimated per-checker memory cost
@@ -337,10 +338,15 @@ func EstimatedCheckerMemoryBytes(p *Program) (perCheckerBytes uint64, checkerCou
 
 func maxCheckersForMemory(limit sysmem.MemoryLimit, effectiveGraphUnits int64, concurrentPrograms int) int {
 	perCheckerBytes := estimatedPerCheckerBytes(effectiveGraphUnits)
-	// Divide the process checker budget equally across up to concurrentPrograms
-	// coexisting Programs so heterogeneous project sizes and post-admission
-	// syntax-weight pool growth cannot combine to exceed memBytes/4.
-	checkerBudget := CheckerMemoryBudgetBytes(limit) / uint64(max(1, concurrentPrograms))
+	// Divide the linear 25% host memory share across active concurrent Programs
+	// (capped at CheckerMemoryBudgetBytes so a single pool never exceeds the
+	// concurrent process budget). On <= 8 GiB containers this equals
+	// CheckerMemoryBudgetBytes/activePrograms; on high-RAM workstations it
+	// avoids double-penalizing large critical-path projects in mixed monorepos
+	// while programAdmission.acquireCheckerMemory still enforces the unified
+	// concurrent CheckerMemoryBudgetBytes at runtime.
+	linearShare := (checkerEffectiveMemoryBytes(limit) / 4) / uint64(max(1, concurrentPrograms))
+	checkerBudget := min(CheckerMemoryBudgetBytes(limit), linearShare)
 	return max(1, int(min(uint64(defaultMaxCheckers), checkerBudget/perCheckerBytes)))
 }
 

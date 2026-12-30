@@ -241,9 +241,9 @@ func TestCheckerPoolMemoryProbeAvoidanceAndGraphWeightCaching(t *testing.T) {
 func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 	const gib = uint64(1) << 30
 
-	// MaxConcurrentProgramsForResources scales adaptively from 2 on constrained
-	// containers to 4 on standard 8 GiB hosts and up to 12 on high-RAM hosts,
-	// always bounded by GOMAXPROCS.
+	// MaxConcurrentProgramsForResources derives smoothly from
+	// CheckerMemoryBudgetBytes in 512 MiB slices (floored at 2 on constrained
+	// containers, bounded by GOMAXPROCS with no hardcoded upper tier).
 	maxProgCases := []struct {
 		name       string
 		limit      sysmem.MemoryLimit
@@ -254,14 +254,15 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 		{"unresolved-constraint", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 8, 2},
 		{"unknown-8CPU", sysmem.MemoryLimit{}, 8, 4},
 		{"8GiB-8CPU", sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 8, 4},
-		{"12GiB-8CPU", sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 5},
+		{"12GiB-8CPU", sysmem.MemoryLimit{Bytes: 12 * gib, Known: true}, 8, 4},
 		{"16GiB-2CPU", sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 2, 2},
-		{"16GiB-8CPU", sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 8, 6},
-		{"24GiB-12CPU", sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 8},
-		{"32GiB-16CPU", sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 10},
-		{"48GiB-18CPU", sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 12},
-		{"64GiB-18CPU", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 12},
-		{"maxUint64-32CPU", sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 32, 12},
+		{"16GiB-8CPU", sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}, 8, 5},
+		{"24GiB-12CPU", sysmem.MemoryLimit{Bytes: 24 * gib, Known: true}, 12, 5},
+		{"32GiB-16CPU", sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}, 16, 6},
+		{"48GiB-18CPU", sysmem.MemoryLimit{Bytes: 48 * gib, Known: true}, 18, 7},
+		{"64GiB-18CPU", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 18, 8},
+		{"128GiB-18CPU", sysmem.MemoryLimit{Bytes: 128 * gib, Known: true}, 18, 10},
+		{"maxUint64-32CPU", sysmem.MemoryLimit{Bytes: math.MaxUint64, Known: true}, 32, 32},
 	}
 	for _, tc := range maxProgCases {
 		if got := MaxConcurrentProgramsForResources(tc.limit, tc.gomaxprocs); got != tc.want {
@@ -314,30 +315,34 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 		t.Fatalf("2GiB/4CPU 2-concurrent 832 files = %d, want 3", got)
 	}
 
-	// Higher-RAM multi-core hosts divide memBytes/4 across MaxConcurrentProgramsForResources:
-	// - 16 GiB / 12 CPU (6 active -> 682 MiB/project): 2,500 files (152 MiB) -> 4; 5,000 files (272 MiB) -> 2.
-	// - 32 GiB / 16 CPU (10 active -> 819 MiB/project): 3,600 files (204 MiB) -> 4; 5,000 files (272 MiB) -> 3.
-	// - 64 GiB / 18 CPU (12 active -> 1,365 MiB/project): 6,400 files (332 MiB) -> 4; 8,000 files (416 MiB) -> 3.
+	// Higher-RAM multi-core hosts use min(CheckerMemoryBudgetBytes, (M/4)/activePrograms)
+	// so large critical-path projects in mixed monorepos are not double-penalized:
+	// - 16 GiB / 12 CPU (5 active -> 819 MiB/project): 2,500 files (152 MiB) -> 4; 5,000 files (272 MiB) -> 3.
+	// - 32 GiB / 16 CPU (6 active -> 1,365 MiB/project): 3,600 files (204 MiB) -> 4; 5,000 files (272 MiB) -> 4.
+	// - 64 GiB / 18 CPU (8 active -> 2,048 MiB/project): 6,400 files (332 MiB) -> 4; 8,000 files (416 MiB) -> 4; 15,000 files (735 MiB) -> 2.
 	mem16G := sysmem.MemoryLimit{Bytes: 16 * gib, Known: true}
 	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 2500, nil, 12, mem16G, 20); got != 4 {
 		t.Fatalf("16GiB/12CPU 20-project 2500 files = %d, want 4", got)
 	}
-	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 12, mem16G, 20); got != 2 {
-		t.Fatalf("16GiB/12CPU 20-project 5000 files = %d, want 2", got)
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 12, mem16G, 20); got != 3 {
+		t.Fatalf("16GiB/12CPU 20-project 5000 files = %d, want 3", got)
 	}
 	mem32G := sysmem.MemoryLimit{Bytes: 32 * gib, Known: true}
 	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 3600, nil, 16, mem32G, 20); got != 4 {
 		t.Fatalf("32GiB/16CPU 20-project 3600 files = %d, want 4", got)
 	}
-	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 16, mem32G, 20); got != 3 {
-		t.Fatalf("32GiB/16CPU 20-project 5000 files = %d, want 3", got)
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 5000, nil, 16, mem32G, 20); got != 4 {
+		t.Fatalf("32GiB/16CPU 20-project 5000 files = %d, want 4", got)
 	}
 	mem64G := sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}
 	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 6400, nil, 18, mem64G, 50); got != 4 {
 		t.Fatalf("64GiB/18CPU 50-project 6400 files = %d, want 4", got)
 	}
-	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 8000, nil, 18, mem64G, 50); got != 3 {
-		t.Fatalf("64GiB/18CPU 50-project 8000 files = %d, want 3", got)
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 8000, nil, 18, mem64G, 50); got != 4 {
+		t.Fatalf("64GiB/18CPU 50-project 8000 files = %d, want 4", got)
+	}
+	if got := PlannedCheckerCountForResourcesWithConcurrency(false, 400, 15000, nil, 18, mem64G, 50); got != 2 {
+		t.Fatalf("64GiB/18CPU 50-project 15000 files = %d, want 2", got)
 	}
 
 	// MemoryLimitCache.SetConcurrentPrograms propagates into PlannedCheckerCountWithMemoryCache.
@@ -356,7 +361,8 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 		t.Fatalf("multiCache(4) 5000 files = %d, want 1", got)
 	}
 
-	// CheckerMemoryBudgetBytes matches maxCheckersForMemory's 25% cap across tiers.
+	// CheckerMemoryBudgetBytes is strictly M/4 at <= 8 GiB and grows concavely
+	// as 2 GiB * cbrt(M / 8 GiB) above 8 GiB.
 	budgetCases := []struct {
 		name  string
 		limit sysmem.MemoryLimit
@@ -364,10 +370,12 @@ func TestPlannedCheckerCountConcurrentProgramMemoryBudget(t *testing.T) {
 	}{
 		{"2GiB", sysmem.MemoryLimit{Bytes: 2 * gib, Known: true}, 512 << 20},
 		{"4GiB", sysmem.MemoryLimit{Bytes: 4 * gib, Known: true}, 1 * gib},
+		{"zero-known", sysmem.MemoryLimit{Bytes: 0, Known: true}, 1 * gib},
 		{"unresolved-64GiB", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true, UnresolvedConstraint: true}, 1 * gib},
 		{"unresolved-2GiB", sysmem.MemoryLimit{Bytes: 2 * gib, Known: true, UnresolvedConstraint: true}, 512 << 20},
 		{"unknown", sysmem.MemoryLimit{}, 2 * gib},
-		{"64GiB", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 16 * gib},
+		{"8GiB", sysmem.MemoryLimit{Bytes: 8 * gib, Known: true}, 2 * gib},
+		{"64GiB", sysmem.MemoryLimit{Bytes: 64 * gib, Known: true}, 4 * gib},
 	}
 	for _, tc := range budgetCases {
 		if got := CheckerMemoryBudgetBytes(tc.limit); got != tc.want {
