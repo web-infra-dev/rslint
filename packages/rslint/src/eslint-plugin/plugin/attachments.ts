@@ -8,7 +8,60 @@ import type {
 } from './plugin-lint-protocol.js';
 
 const internedEnvKeys = new WeakMap<object, string>();
+const ownedFrameBuffers = new WeakSet<Uint8Array>();
+let hasMarkedOwnedFrames = false;
 let nextLocalEnvKey = 0;
+
+function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
+  return 'resizable' in buffer && buffer.resizable === true;
+}
+
+/**
+ * Mark a host-allocated, single-consumer frame view as eligible for zero-copy
+ * `ArrayBuffer` transfer across `Worker.postMessage`.
+ *
+ * Only call this for buffers freshly constructed exclusively for one task
+ * (never caller-supplied, shared, cached, pooled, or reused buffers).
+ */
+export function markOwnedFrameBuffer(buf: Uint8Array): void {
+  if (
+    buf.byteOffset === 0 &&
+    buf.byteLength > 0 &&
+    buf.buffer instanceof ArrayBuffer &&
+    !isResizableArrayBuffer(buf.buffer) &&
+    buf.byteLength === buf.buffer.byteLength
+  ) {
+    ownedFrameBuffers.add(buf);
+    hasMarkedOwnedFrames = true;
+  }
+}
+
+export function hasMarkedOwnedFrameBuffers(): boolean {
+  return hasMarkedOwnedFrames;
+}
+
+/**
+ * Claim the backing `ArrayBuffer` of an owned single-consumer frame for a
+ * single `Worker.postMessage` transfer list. Returns `undefined` for
+ * `SharedBytes`, caller-owned/reused views, `SharedArrayBuffer`s, resizable
+ * `ArrayBuffer`s, pooled `Buffer` slices, subarray views, or empty buffers.
+ */
+export function takeTransferableFrameBuffer(
+  frame: unknown,
+): ArrayBuffer | undefined {
+  if (!hasMarkedOwnedFrames || !(frame instanceof Uint8Array)) return undefined;
+  if (!ownedFrameBuffers.delete(frame)) return undefined;
+  if (
+    frame.byteOffset !== 0 ||
+    frame.byteLength === 0 ||
+    !(frame.buffer instanceof ArrayBuffer) ||
+    isResizableArrayBuffer(frame.buffer) ||
+    frame.byteLength !== frame.buffer.byteLength
+  ) {
+    return undefined;
+  }
+  return frame.buffer;
+}
 
 /**
  * Look up the stable interning key associated with a deduplicated
@@ -97,14 +150,20 @@ export function resolvePluginAttachments(
           settingsIndex !== undefined
             ? resolveTableEntry(settingsTable, settingsIndex, 'settings')
             : rest.settings;
+        let resolvedFrame: Uint8Array | SharedBytes;
+        if (frameAttachment === undefined) {
+          const decoded = Buffer.from(frame, 'base64');
+          markOwnedFrameBuffer(decoded);
+          resolvedFrame = decoded;
+        } else {
+          resolvedFrame = attachments[frameAttachment] as
+            Uint8Array | SharedBytes;
+        }
         return {
           ...rest,
           languageOptions: resolvedLanguageOptions,
           settings: resolvedSettings,
-          frame:
-            frameAttachment === undefined
-              ? Buffer.from(frame, 'base64')
-              : (attachments[frameAttachment] as Uint8Array | SharedBytes),
+          frame: resolvedFrame,
         };
       },
     ),
