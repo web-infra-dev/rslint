@@ -5517,3 +5517,296 @@ func TestGlobalDiagnosticsPreservedAcrossNativeShardReclamation(t *testing.T) {
 		t.Fatalf("after post-reclamation checkout TS2318 count = %d, want 10 (total=%d)", got, len(afterCheckout))
 	}
 }
+
+func TestCachedLockFreeConcurrentAndExternalReadTracker(t *testing.T) {
+	t.Parallel()
+
+	const root = "/lock-free-cache-concurrent"
+	fileA := tspath.ResolvePath(root, "a.ts")
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		fileA: "export const a = 1;\n",
+	})
+	baseProg, err := lintprogram.NewFromRoots(lintprogram.RootOptions{
+		RootFileNames:   []string{fileA},
+		Host:            hostfs.CreateCompilerHost(root, fsys),
+		CompilerOptions: &core.CompilerOptions{NoLib: core.TSTrue},
+		SingleThreaded:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type pureKey int
+	type extKey int
+	type untrackedKey struct{}
+	type nestedKey struct{}
+
+	// Warm one untracked key first so tracked readers must observe external FS.
+	var untrackedBuilds atomic.Int32
+	if got := lintprogram.Cached(baseProg, untrackedKey{}, func() int {
+		return int(untrackedBuilds.Add(1))
+	}); got != 1 {
+		t.Fatalf("untracked build = %d, want 1", got)
+	}
+
+	const (
+		workers  = 32
+		keyCount = 8
+	)
+	var pureBuilds [keyCount]atomic.Int32
+	var extBuilds [keyCount]atomic.Int32
+	var nestedBuilds atomic.Int32
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Go(func() {
+			<-start
+			for k := range keyCount {
+				var pureTracker lintprogram.ExternalReadTracker
+				pureView := baseProg.WithExternalReadTracker(&pureTracker)
+				var gotPure int
+				switch w % 3 {
+				case 0:
+					gotPure = lintprogram.Cached(pureView, pureKey(k), func() int {
+						_ = pureView.Options()
+						return int(pureBuilds[k].Add(1))*100 + k
+					})
+				case 1:
+					gotPure = lintprogram.CachedByUniverse(pureView, pureKey(k), func() int {
+						_ = pureView.Options()
+						return int(pureBuilds[k].Add(1))*100 + k
+					})
+				default:
+					gotPure = lintprogram.CachedByFS(pureView, pureKey(k), func() int {
+						_ = pureView.Options()
+						return int(pureBuilds[k].Add(1))*100 + k
+					})
+				}
+				if gotPure != 100+k {
+					t.Errorf("pure key %d = %d, want %d", k, gotPure, 100+k)
+				}
+				if pureTracker.ObservedExternalFS() || pureTracker.ObservedProgram() {
+					t.Errorf("pure key %d unexpectedly marked tracker: ext=%v prog=%v", k, pureTracker.ObservedExternalFS(), pureTracker.ObservedProgram())
+				}
+
+				var extTracker lintprogram.ExternalReadTracker
+				extView := baseProg.WithExternalReadTracker(&extTracker)
+				gotExt := lintprogram.CachedByFS(extView, extKey(k), func() bool {
+					extBuilds[k].Add(1)
+					return extView.FileExists(fileA)
+				})
+				if !gotExt || !extTracker.ObservedExternalFS() || extTracker.ObservedProgram() {
+					t.Errorf("external key %d: got=%v ext=%v prog=%v", k, gotExt, extTracker.ObservedExternalFS(), extTracker.ObservedProgram())
+				}
+			}
+
+			var untrackedTracker lintprogram.ExternalReadTracker
+			uView := baseProg.WithExternalReadTracker(&untrackedTracker)
+			if got := lintprogram.Cached(uView, untrackedKey{}, func() int {
+				return int(untrackedBuilds.Add(1))
+			}); got != 1 || !untrackedTracker.ObservedExternalFS() {
+				t.Errorf("untracked key hit: got=%d ext=%v", got, untrackedTracker.ObservedExternalFS())
+			}
+
+			var nestedTracker lintprogram.ExternalReadTracker
+			nView := baseProg.WithExternalReadTracker(&nestedTracker)
+			if got := lintprogram.Cached(nView, nestedKey{}, func() bool {
+				nestedBuilds.Add(1)
+				return lintprogram.CachedByFS(nView, extKey(0), func() bool {
+					return nView.FileExists(fileA)
+				})
+			}); !got || !nestedTracker.ObservedExternalFS() {
+				t.Errorf("nested key: got=%v ext=%v", got, nestedTracker.ObservedExternalFS())
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for k := range keyCount {
+		if got := pureBuilds[k].Load(); got != 1 {
+			t.Fatalf("pureBuilds[%d] = %d, want 1", k, got)
+		}
+		if got := extBuilds[k].Load(); got != 1 {
+			t.Fatalf("extBuilds[%d] = %d, want 1", k, got)
+		}
+	}
+	if got := untrackedBuilds.Load(); got != 1 {
+		t.Fatalf("untrackedBuilds = %d, want 1", got)
+	}
+	if got := nestedBuilds.Load(); got != 1 {
+		t.Fatalf("nestedBuilds = %d, want 1", got)
+	}
+}
+
+func TestCachedByFSSharingAndIsolation(t *testing.T) {
+	t.Parallel()
+
+	const root = "/shared-fs-cache"
+	sharedFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		root + "/packages/a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["a.ts"]}`,
+		root + "/packages/a/a.ts":          "export const a = 1;\n",
+		root + "/packages/b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["b.ts"]}`,
+		root + "/packages/b/b.ts":          "export const b = 2;\n",
+		root + "/shared.txt":               "shared-fs-v1",
+	})
+	otherFS := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{
+		root + "/packages/c/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["c.ts"]}`,
+		root + "/packages/c/c.ts":          "export const c = 3;\n",
+		root + "/shared.txt":               "other-fs-v2",
+	})
+
+	rawA, err := hostfs.CreateProgramLenient(true, sharedFS, root+"/packages/a", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/a", sharedFS))
+	if err != nil {
+		t.Fatalf("rawA: %v", err)
+	}
+	rawB, err := hostfs.CreateProgramLenient(true, sharedFS, root+"/packages/b", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/b", sharedFS))
+	if err != nil {
+		t.Fatalf("rawB: %v", err)
+	}
+	rawOther, err := hostfs.CreateProgramLenient(true, otherFS, root+"/packages/c", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/c", otherFS))
+	if err != nil {
+		t.Fatalf("rawOther: %v", err)
+	}
+
+	gen := new(byte)
+	programs := lintprogram.NewOwnedFromProjectPlan([]*compiler.Program{rawA, rawB, rawOther}, gen)
+	progA, progB, progOther := programs[0], programs[1], programs[2]
+
+	// 1. CachedByFS shares across sibling programs with the same immutable VFS
+	// and propagates ExternalReadTracker without leaking to a different VFS.
+	type fsKey struct{}
+	var fsBuilds atomic.Int32
+	readShared := func(p *lintprogram.Program) string {
+		return lintprogram.CachedByFS(p, fsKey{}, func() string {
+			fsBuilds.Add(1)
+			text, _ := p.FS().ReadFile(tspath.RootedFilePathFromAbsolute(root + "/shared.txt"))
+			return text
+		})
+	}
+
+	var trackerA, trackerB, trackerOther lintprogram.ExternalReadTracker
+	if got := readShared(progA.WithExternalReadTracker(&trackerA)); got != "shared-fs-v1" || !trackerA.ObservedExternalFS() {
+		t.Fatalf("progA CachedByFS = %q ext=%v", got, trackerA.ObservedExternalFS())
+	}
+	if got := readShared(progB.WithExternalReadTracker(&trackerB)); got != "shared-fs-v1" || !trackerB.ObservedExternalFS() || trackerB.ObservedProgram() {
+		t.Fatalf("progB CachedByFS = %q ext=%v prog=%v", got, trackerB.ObservedExternalFS(), trackerB.ObservedProgram())
+	}
+	if got := fsBuilds.Load(); got != 1 {
+		t.Fatalf("fsBuilds across sibling programs sharing one VFS = %d, want 1", got)
+	}
+	if got := readShared(progOther.WithExternalReadTracker(&trackerOther)); got != "other-fs-v2" || !trackerOther.ObservedExternalFS() {
+		t.Fatalf("progOther CachedByFS = %q ext=%v, want other-fs-v2", got, trackerOther.ObservedExternalFS())
+	}
+	if got := fsBuilds.Load(); got != 2 {
+		t.Fatalf("fsBuilds after distinct VFS program = %d, want 2", got)
+	}
+
+	// 2. Cached and CachedByUniverse MUST stay strictly isolated between
+	// sibling programs with different compiler options.
+	type optionsKey struct{}
+	if gotA := lintprogram.Cached(progA, optionsKey{}, func() core.Tristate { return progA.Options().Strict }); gotA != core.TSTrue {
+		t.Fatalf("progA Cached Strict = %v, want TSTrue", gotA)
+	}
+	if gotB := lintprogram.Cached(progB, optionsKey{}, func() core.Tristate { return progB.Options().Strict }); gotB != core.TSFalse {
+		t.Fatalf("progB Cached Strict = %v, want TSFalse (leaked from progA)", gotB)
+	}
+	type universeOptKey struct{}
+	if gotA := lintprogram.CachedByUniverse(progA, universeOptKey{}, func() core.Tristate { return progA.Options().Strict }); gotA != core.TSTrue {
+		t.Fatalf("progA CachedByUniverse Strict = %v, want TSTrue", gotA)
+	}
+	if gotB := lintprogram.CachedByUniverse(progB, universeOptKey{}, func() core.Tristate { return progB.Options().Strict }); gotB != core.TSFalse {
+		t.Fatalf("progB CachedByUniverse Strict = %v, want TSFalse (leaked from progA)", gotB)
+	}
+
+	// 3. Separate NewOwnedFromCompilers calls do not share CachedByFS across batches.
+	separate := lintprogram.NewOwnedFromCompilers([]*compiler.Program{rawA, rawB})
+	if got := readShared(separate[0]); got != "shared-fs-v1" {
+		t.Fatalf("separate[0] CachedByFS = %q", got)
+	}
+	if got := fsBuilds.Load(); got != 3 {
+		t.Fatalf("separate NewOwnedFromCompilers shared fsCache unexpectedly: builds=%d, want 3", got)
+	}
+	if got := readShared(separate[1]); got != "shared-fs-v1" {
+		t.Fatalf("separate[1] CachedByFS = %q", got)
+	}
+	if got := fsBuilds.Load(); got != 3 {
+		t.Fatalf("separate sibling pair did not share fsCache: builds=%d, want 3", got)
+	}
+
+	// 4. WithSharedFSCache explicitly shares CachedByFS across independently
+	// constructed facades while keeping Cached and CachedByUniverse isolated
+	// and preserving ExternalReadTracker regardless of wrapping order.
+	explicitCache := lintprogram.NewSharedFSCache()
+	var explicitBuilds atomic.Int32
+	type explicitKey struct{}
+	var t1, t2 lintprogram.ExternalReadTracker
+	indA := lintprogram.NewOwnedFromCompilers([]*compiler.Program{rawA})[0].
+		WithSharedFSCache(explicitCache).
+		WithExternalReadTracker(&t1)
+	indB := lintprogram.NewOwnedFromCompilers([]*compiler.Program{rawB})[0].
+		WithExternalReadTracker(&t2).
+		WithSharedFSCache(explicitCache)
+
+	if got := lintprogram.CachedByFS(indA, explicitKey{}, func() string {
+		explicitBuilds.Add(1)
+		text, _ := indA.FS().ReadFile(tspath.RootedFilePathFromAbsolute(root + "/shared.txt"))
+		return text
+	}); got != "shared-fs-v1" || !t1.ObservedExternalFS() {
+		t.Fatalf("indA WithSharedFSCache = %q ext=%v", got, t1.ObservedExternalFS())
+	}
+	if got := lintprogram.CachedByFS(indB, explicitKey{}, func() string {
+		explicitBuilds.Add(1)
+		return "rebuilt"
+	}); got != "shared-fs-v1" || !t2.ObservedExternalFS() {
+		t.Fatalf("indB WithSharedFSCache = %q ext=%v", got, t2.ObservedExternalFS())
+	}
+	if explicitBuilds.Load() != 1 {
+		t.Fatalf("explicitBuilds = %d, want 1", explicitBuilds.Load())
+	}
+	if gotA := lintprogram.CachedByUniverse(indA, universeOptKey{}, func() core.Tristate { return indA.Options().Strict }); gotA != core.TSTrue {
+		t.Fatalf("indA CachedByUniverse Strict = %v, want TSTrue", gotA)
+	}
+	if gotB := lintprogram.CachedByUniverse(indB, universeOptKey{}, func() core.Tristate { return indB.Options().Strict }); gotB != core.TSFalse {
+		t.Fatalf("indB CachedByUniverse Strict = %v, want TSFalse", gotB)
+	}
+	if (*lintprogram.Program)(nil).WithSharedFSCache(explicitCache) != nil {
+		t.Fatal("nil Program.WithSharedFSCache returned non-nil")
+	}
+	if indA.WithSharedFSCache(nil) != indA {
+		t.Fatal("WithSharedFSCache(nil) did not return receiver")
+	}
+
+	// 5. Non-comparable vfs.FS implementations must never panic in NewOwnedFromCompilers.
+	ncFS := nonComparableFS{FS: sharedFS, tags: []string{"a"}}
+	rawNC1, err := hostfs.CreateProgramLenient(true, ncFS, root+"/packages/a", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/a", ncFS))
+	if err != nil {
+		t.Fatalf("rawNC1: %v", err)
+	}
+	rawNC2, err := hostfs.CreateProgramLenient(true, ncFS, root+"/packages/b", "tsconfig.json", hostfs.CreateCompilerHost(root+"/packages/b", ncFS))
+	if err != nil {
+		t.Fatalf("rawNC2: %v", err)
+	}
+	ncProgs := lintprogram.NewOwnedFromCompilers([]*compiler.Program{rawNC1, rawNC2})
+	if got := lintprogram.CachedByFS(ncProgs[0], fsKey{}, func() string { return "ok" }); got != "ok" {
+		t.Fatalf("non-comparable FS CachedByFS = %q, want ok", got)
+	}
+
+	// 6. Shared fsCache releases cached payloads once all sibling facades are
+	// unreachable even while the raw *compiler.Program instances remain alive.
+	type gcPayload [128]byte
+	type gcKey struct{}
+	var cached weak.Pointer[gcPayload]
+	func() {
+		pair := lintprogram.NewOwnedFromCompilers([]*compiler.Program{rawA, rawB})
+		p := lintprogram.CachedByFS(pair[0], gcKey{}, func() *gcPayload { return &gcPayload{} })
+		if got := lintprogram.CachedByFS(pair[1], gcKey{}, func() *gcPayload { return &gcPayload{} }); got != p {
+			t.Fatal("sibling pair did not share gcPayload")
+		}
+		cached = weak.Make(p)
+	}()
+	waitForProgramCacheCollection(t, func() bool { return cached.Value() == nil })
+	runtime.KeepAlive(rawA)
+	runtime.KeepAlive(rawB)
+}

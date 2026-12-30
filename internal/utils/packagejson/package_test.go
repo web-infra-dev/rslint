@@ -6,6 +6,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/microsoft/TypeScript/tsc/shim/compiler"
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/microsoft/TypeScript/tsc/shim/vfs"
@@ -202,5 +203,99 @@ func TestReadTextSharesCacheWithRead(t *testing.T) {
 	group.Wait()
 	if reads := counting.reads.Load(); reads != 4 {
 		t.Fatalf("concurrent manifest reads = %d, want 4", reads)
+	}
+}
+
+func TestPackageCachedByFSAcrossSiblingProgramsAndRootUniverse(t *testing.T) {
+	t.Parallel()
+
+	files := map[string]string{
+		"/mono-pkg/package.json":             `{"name":"mono-root","version":"1.0.0"}`,
+		"/mono-pkg/packages/a/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":true},"files":["a.ts"]}`,
+		"/mono-pkg/packages/a/a.ts":          "export const a = 1;\n",
+		"/mono-pkg/packages/b/tsconfig.json": `{"compilerOptions":{"noLib":true,"strict":false},"files":["b.ts"]}`,
+		"/mono-pkg/packages/b/b.ts":          "export const b = 2;\n",
+	}
+	base := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)
+	counting := &readCountingFS{FS: base}
+
+	rawA, err := hostfs.CreateProgramLenient(true, counting, "/mono-pkg/packages/a", "tsconfig.json", hostfs.CreateCompilerHost("/mono-pkg/packages/a", counting))
+	if err != nil {
+		t.Fatalf("rawA: %v", err)
+	}
+	rawB, err := hostfs.CreateProgramLenient(true, counting, "/mono-pkg/packages/b", "tsconfig.json", hostfs.CreateCompilerHost("/mono-pkg/packages/b", counting))
+	if err != nil {
+		t.Fatalf("rawB: %v", err)
+	}
+	otherFS := hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), map[string]string{
+		"/mono-pkg/package.json":             `{"name":"other-root","version":"2.0.0"}`,
+		"/mono-pkg/packages/c/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["c.ts"]}`,
+		"/mono-pkg/packages/c/c.ts":          "export const c = 3;\n",
+	})
+	rawOther, err := hostfs.CreateProgramLenient(true, otherFS, "/mono-pkg/packages/c", "tsconfig.json", hostfs.CreateCompilerHost("/mono-pkg/packages/c", otherFS))
+	if err != nil {
+		t.Fatalf("rawOther: %v", err)
+	}
+
+	programs := program.NewOwnedFromProjectPlan([]*compiler.Program{rawA, rawB, rawOther}, new(byte))
+	progA, progB, progOther := programs[0], programs[1], programs[2]
+	counting.reads.Store(0)
+
+	var tA, tB program.ExternalReadTracker
+	pkgA := Read(progA.WithExternalReadTracker(&tA), "/mono-pkg")
+	if pkgA == nil || pkgA.Field("name") != "mono-root" || !tA.ObservedExternalFS() {
+		t.Fatalf("progA Read = %#v ext=%v", pkgA, tA.ObservedExternalFS())
+	}
+	pkgB := Read(progB.WithExternalReadTracker(&tB), "../..")
+	if pkgB != pkgA || !tB.ObservedExternalFS() || tB.ObservedProgram() {
+		t.Fatalf("progB Read did not share cached package or tracker: same=%v ext=%v prog=%v", pkgB == pkgA, tB.ObservedExternalFS(), tB.ObservedProgram())
+	}
+	if gotPkg, decoded, rawText, rawOK := ReadOrText(progB, "/mono-pkg"); gotPkg != pkgA || !decoded || !rawOK || rawText != pkgA.Text() {
+		t.Fatalf("progB ReadOrText = (%#v, %v, %q, %v)", gotPkg, decoded, rawText, rawOK)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("sibling programs read package.json %d times, want 1", reads)
+	}
+	if pkgOther := Read(progOther, "/mono-pkg"); pkgOther == nil || pkgOther == pkgA || pkgOther.Field("name") != "other-root" {
+		t.Fatalf("distinct VFS program observed leaked package.json: %#v", pkgOther)
+	}
+
+	// Streamed RootUniverse batches share package.json entries via CachedByFS.
+	universeFS := &readCountingFS{FS: hostfs.NewOverlayVFS(iovfs.From(fstest.MapFS{}, tspath.CaseSensitive), files)}
+	universe, err := program.NewRootUniverse(program.RootUniverseOptions{
+		RootFileNames:    []string{"/mono-pkg/packages/a/a.ts", "/mono-pkg/packages/b/b.ts"},
+		Host:             hostfs.CreateCompilerHost("/mono-pkg", universeFS),
+		CurrentDirectory: "/mono-pkg",
+		CompilerOptions:  program.SourceOnlyCompilerOptions(),
+		SingleThreaded:   true,
+	})
+	if err != nil {
+		t.Fatalf("NewRootUniverse: %v", err)
+	}
+	batch1, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:  []string{"/mono-pkg/packages/a/a.ts"},
+		Universe:       universe,
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatalf("batch1: %v", err)
+	}
+	batch2, err := program.NewFromRoots(program.RootOptions{
+		RootFileNames:  []string{"/mono-pkg/packages/b/b.ts"},
+		Universe:       universe,
+		SingleThreaded: true,
+	})
+	if err != nil {
+		t.Fatalf("batch2: %v", err)
+	}
+	universeFS.reads.Store(0)
+
+	uPkg1 := Read(batch1, "/mono-pkg")
+	uPkg2 := Read(batch2, "/mono-pkg")
+	if uPkg1 == nil || uPkg2 != uPkg1 || uPkg1.Field("name") != "mono-root" {
+		t.Fatalf("RootUniverse batches did not share package.json: %#v vs %#v", uPkg1, uPkg2)
+	}
+	if reads := universeFS.reads.Load(); reads != 1 {
+		t.Fatalf("RootUniverse batches read package.json %d times, want 1", reads)
 	}
 }

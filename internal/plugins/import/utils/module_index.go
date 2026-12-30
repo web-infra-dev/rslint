@@ -26,11 +26,10 @@ type ModuleIndex struct {
 	defaultImports LazyMap[tspath.PathKey, defaultImportInfo]
 	possibilities  LazyMap[tspath.PathKey, exportPossibilities]
 
-	mu sync.Mutex
 	// exportMaps holds the fully merged export maps that turned out not to
 	// depend on where the query that built them started. The builder decides
 	// which those are; see exportMapOf.
-	exportMaps map[tspath.PathKey]*ExportMap
+	exportMaps sync.Map // tspath.PathKey -> *ExportMap
 }
 
 // indexKey identifies one index. Only the settings appear: they are the one
@@ -50,8 +49,7 @@ func IndexFor(ctx rule.RuleContext) *ModuleIndex {
 
 func newModuleIndex(settings *ModuleSettings) *ModuleIndex {
 	return &ModuleIndex{
-		settings:   settings,
-		exportMaps: make(map[tspath.PathKey]*ExportMap),
+		settings: settings,
 	}
 }
 
@@ -74,18 +72,16 @@ func (index *ModuleIndex) cachedExportMap(pathKey tspath.PathKey) *ExportMap {
 	if index == nil || pathKey == "" {
 		return nil
 	}
-	index.mu.Lock()
-	defer index.mu.Unlock()
-	return index.exportMaps[pathKey]
+	if stored, ok := index.exportMaps.Load(pathKey); ok {
+		exports, _ := stored.(*ExportMap)
+		return exports
+	}
+	return nil
 }
 
 func (index *ModuleIndex) storeExportMap(pathKey tspath.PathKey, exports *ExportMap) {
 	if index == nil || pathKey == "" {
 		return
 	}
-	index.mu.Lock()
-	defer index.mu.Unlock()
-	if _, ok := index.exportMaps[pathKey]; !ok {
-		index.exportMaps[pathKey] = exports
-	}
+	index.exportMaps.LoadOrStore(pathKey, exports)
 }

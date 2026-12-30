@@ -1,39 +1,53 @@
 package utils
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
-// LazyMap memoizes one value per key. Its zero value is ready to use.
+// LazyMap memoizes one immutable value per key with lock-free reads on cache
+// hits and single-flight initialization on cache misses. Its zero value is
+// ready to use.
 //
-// A missing value is built outside the lock, so two goroutines racing on the
-// same key cost one redundant build at worst rather than serializing every key
-// in the map behind one mutex. Whichever build finishes first is the one every
-// caller gets, so the build must be pure and its result must be treated as
-// read-only: one value is shared with everyone who asks for that key.
+// The build callback runs at most once per key even when multiple goroutines
+// race on the same missing key, so build must not recursively call Get on the
+// same map with the same key. Returned values must be treated as read-only
+// because every caller for a key shares the same value.
 type LazyMap[K comparable, V any] struct {
-	mu     sync.Mutex
-	values map[K]V
+	values sync.Map // K -> *lazyEntry
 }
 
-// Get returns the value stored under key, calling build for the first caller
-// to ask for it.
+type lazyEntry struct {
+	once  sync.Once
+	done  atomic.Bool
+	value any
+}
+
+func getOrCreateLazyEntry[K comparable](values *sync.Map, key K) *lazyEntry {
+	if stored, ok := values.Load(key); ok {
+		entry, _ := stored.(*lazyEntry)
+		return entry
+	}
+	candidate := &lazyEntry{}
+	actual, _ := values.LoadOrStore(key, candidate)
+	entry, _ := actual.(*lazyEntry)
+	return entry
+}
+
+func buildLazyEntry(entry *lazyEntry, build func() any) {
+	entry.once.Do(func() {
+		entry.value = build()
+		entry.done.Store(true)
+	})
+}
+
+// Get returns the value stored under key, running build at most once for the
+// first caller to ask for it.
 func (m *LazyMap[K, V]) Get(key K, build func() V) V {
-	m.mu.Lock()
-	value, ok := m.values[key]
-	m.mu.Unlock()
-	if ok {
-		return value
+	entry := getOrCreateLazyEntry(&m.values, key)
+	if !entry.done.Load() {
+		buildLazyEntry(entry, func() any { return build() })
 	}
-
-	value = build()
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if existing, ok := m.values[key]; ok {
-		return existing
-	}
-	if m.values == nil {
-		m.values = make(map[K]V)
-	}
-	m.values[key] = value
+	value, _ := entry.value.(V)
 	return value
 }
