@@ -4,6 +4,7 @@ import (
 	"unsafe"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -235,6 +236,90 @@ func (a *moduleStringArena) intern(s string) string {
 	return unsafe.String(&a.buf[start], len(s))
 }
 
+// ecmaPrefixLineCursor computes 0-based ECMAScript line numbers by scanning
+// only up to the furthest queried byte offset in text while queries remain
+// monotonic, avoiding full-file line-map scans and allocations when specifiers
+// sit near the top of a file.
+//
+// On the first backward query (pos < c.pos), it switches permanently to the
+// file's cached ECMAScript line map so repeated out-of-order references (such
+// as nested AMD and CommonJS calls) stay linear rather than rescanning from
+// byte 0 quadratically. It matches scanner.GetECMALineOfPosition identically
+// for LF, CR, CRLF, U+2028 (LS), and U+2029 (PS), including mid-terminator and
+// out-of-bounds positions.
+type ecmaPrefixLineCursor struct {
+	file         ast.SourceFileLike
+	text         string
+	lineStarts   []core.TextPos
+	pos          int
+	line         int
+	scannedBytes int
+}
+
+func (c *ecmaPrefixLineCursor) lineOfPosition(pos int) int {
+	if pos < 0 {
+		return -1
+	}
+	if c.lineStarts != nil {
+		return scanner.ComputeLineOfPosition(c.lineStarts, pos)
+	}
+	text := c.text
+	textLen := len(text)
+	if pos > textLen {
+		pos = textLen
+	}
+	if pos < c.pos {
+		if c.file != nil {
+			c.lineStarts = scanner.GetECMALineStarts(c.file)
+		} else {
+			c.lineStarts = core.ComputeECMALineStarts(text)
+		}
+		return scanner.ComputeLineOfPosition(c.lineStarts, pos)
+	}
+	startPos := c.pos
+	i := startPos
+	line := c.line
+	for i < pos {
+		switch text[i] {
+		case '\n':
+			line++
+			i++
+		case '\r':
+			if i+1 < textLen && text[i+1] == '\n' {
+				if i+2 > pos {
+					c.scannedBytes += i - startPos
+					c.pos = i
+					c.line = line
+					return line
+				}
+				i += 2
+			} else {
+				i++
+			}
+			line++
+		case 0xE2:
+			if i+2 < textLen && text[i+1] == 0x80 && (text[i+2] == 0xA8 || text[i+2] == 0xA9) {
+				if i+3 > pos {
+					c.scannedBytes += i - startPos
+					c.pos = i
+					c.line = line
+					return line
+				}
+				i += 3
+				line++
+				continue
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	c.scannedBytes += i - startPos
+	c.pos = i
+	c.line = line
+	return line
+}
+
 func (graph ModuleGraph) resolveEdges(view UniverseFileView, specifiers []modules.Source) []ModuleEdge {
 	file := view.File
 	count := 0
@@ -248,6 +333,7 @@ func (graph ModuleGraph) resolveEdges(view UniverseFileView, specifiers []module
 		return nil
 	}
 	edges := make([]ModuleEdge, 0, count)
+	lineCursor := ecmaPrefixLineCursor{file: file, text: file.Text()}
 	arenaBytes := 0
 	for i := range specifiers {
 		source := &specifiers[i]
@@ -261,7 +347,7 @@ func (graph ModuleGraph) resolveEdges(view UniverseFileView, specifiers []module
 		if target.TargetFileName != "" {
 			resolvedPath = target.TargetFileName
 		}
-		line := scanner.GetECMALineOfPosition(file, specifier.Pos())
+		line := lineCursor.lineOfPosition(specifier.Pos())
 		attrs := source.Attributes()
 		arenaBytes += len(specText) + len(resolvedPath) + len(attrs.Key())*2
 		edges = append(edges, ModuleEdge{

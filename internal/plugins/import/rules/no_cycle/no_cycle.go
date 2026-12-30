@@ -158,7 +158,7 @@ func checkSourceFile(ctx rule.RuleContext, opts ruleOptions) {
 	if graph == nil {
 		return
 	}
-	self, ok := graph.index[selfPathKey]
+	self, ok := graph.lookupIncludedNode(sourceGraph, selfPathKey, myPath.AsString())
 	if !ok {
 		return
 	}
@@ -174,12 +174,13 @@ func checkSourceFile(ctx rule.RuleContext, opts ruleOptions) {
 
 	node := &graph.nodes[self]
 	var reportNodes []*ast.Node
-	traversed := make(map[int32]bool)
+	scratch := acquireBFSScratch(len(graph.nodes))
+	defer releaseBFSScratch(scratch)
 	for r := range node.edges {
 		if !graph.isReportCandidate(opts, self, r) {
 			continue
 		}
-		route, found := graph.detectCycle(opts, self, traversed, node.edge[r])
+		route, found := graph.detectCycle(opts, self, scratch, node.edge[r])
 		if !found {
 			continue
 		}

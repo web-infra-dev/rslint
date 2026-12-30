@@ -9,6 +9,8 @@ import (
 	"weak"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
+	"github.com/microsoft/TypeScript/tsc/shim/core"
+	"github.com/microsoft/TypeScript/tsc/shim/scanner"
 	"github.com/microsoft/TypeScript/tsc/shim/tspath"
 	lintprogram "github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/utils/modules"
@@ -269,23 +271,177 @@ func TestModuleGraphFileReferencesSingleAndMultiLineNumbers(t *testing.T) {
 	t.Parallel()
 
 	files := specifierCacheFiles(false)
-	// Cover multiple imports on one line (including multi-byte UTF-8 prefix)
-	// plus LF, CRLF, and ECMAScript line separator (U+2028) line breaks.
-	files[specifierCacheImporter] = "const prefix = '🚀日本語'; import './target'; import './target'; import('./target');\n" +
-		"import './target';\r\n" +
-		"export * from './target';\u2028" +
-		"export { x } from './target';"
+	// Cover multiple imports on one line (including multi-byte UTF-8 prefix),
+	// leading trivia/comments across line breaks, LF, CRLF, bare CR, LS (U+2028),
+	// PS (U+2029), non-terminator U+0085 / 0xE2 UTF-8 characters, and a large
+	// trailing body after the final import.
+	files[specifierCacheImporter] = strings.Join([]string{
+		"const prefix = '🚀日本語—€→\u0085'; import './target'; import './target'; import(('./target'));\n",
+		"import './target';\r\n",
+		"export * from './target';\r",
+		"export { x } from './target';\u2028",
+		"import\n/* comment */\n'./target';\u2029",
+		"import {\n  a\n} from\n  './target';\n",
+		"const req = require('./target');\r\n",
+		"define(['./target'], () => {});\n",
+		strings.Repeat("export const filler = 'hello world';\n", 4096),
+	}, "")
 	raw, _ := specifierCacheProgram(t, files)
 	p := lintprogram.NewFromCompiler(raw)
 	importer := specifierCacheFile(t, raw)
-	edges := p.ModuleGraph().FileReferences(importer.PathKey(), lintprogram.ESModuleReferences)
-	wantLines := []int32{1, 1, 1, 2, 3, 4}
-	if len(edges) != len(wantLines) {
-		t.Fatalf("len(edges) = %d, want %d", len(edges), len(wantLines))
+	edges := p.ModuleGraph().FileReferences(importer.PathKey(), lintprogram.AllModuleReferences)
+	collected := modules.Collect(importer, lintprogram.AllModuleReferences)
+
+	var wantLines []int32
+	for i := range collected {
+		specifier := ast.SkipParentheses(collected[i].Specifier())
+		if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+			continue
+		}
+		wantLines = append(wantLines, int32(scanner.GetECMALineOfPosition(importer, specifier.Pos())+1))
+	}
+	if len(edges) != len(wantLines) || len(edges) != 10 {
+		t.Fatalf("len(edges) = %d, len(wantLines) = %d, want 10", len(edges), len(wantLines))
 	}
 	for i, want := range wantLines {
 		if edges[i].Line != want {
 			t.Errorf("edges[%d].Line = %d, want %d", i, edges[i].Line, want)
+		}
+	}
+}
+
+func TestECMAPrefixLineCursorMatchesScanner(t *testing.T) {
+	t.Parallel()
+
+	samples := []struct {
+		name string
+		text string
+	}{
+		{name: "empty", text: ""},
+		{name: "single line ascii", text: "import './a';"},
+		{name: "lf only", text: "a\nb\n\nc\n"},
+		{name: "crlf only", text: "a\r\nb\r\n\r\nc\r\n"},
+		{name: "bare cr", text: "a\rb\r\rc\r"},
+		{name: "mixed cr crlf lf", text: "\r\n\r\r\n\n\r\r\nab\r"},
+		{name: "ls and ps", text: "a\u2028b\u2029\u2028\u2029c\u2028"},
+		{name: "all terminators and utf8", text: "\uFEFF🚀日本語—€→“\v\f\u0085\nline2\r\nline3\rline4\u2028line5\u2029line6"},
+		{name: "invalid utf8 around ls ps", text: string([]byte{0xC2, 0xE2, 0x80, 0xA8, 0xE2, 0x80, 0xE2, 0x80, 0xA9, 0xE2, 0x80, 0xAA, '\r', '\n', 0xFF})},
+	}
+
+	for _, sample := range samples {
+		t.Run(sample.name, func(t *testing.T) {
+			t.Parallel()
+
+			lineStarts := core.ComputeECMALineStarts(sample.text)
+			n := len(sample.text)
+
+			// Ascending across every offset including out-of-bounds (-1 and len+1)
+			// and mid-terminator byte positions inside CRLF, U+2028, and U+2029.
+			asc := make([]int, 0, n+3)
+			for pos := -1; pos <= n+1; pos++ {
+				asc = append(asc, pos)
+			}
+
+			// Descending (every step non-monotonic).
+			desc := make([]int, 0, len(asc))
+			for i := len(asc) - 1; i >= 0; i-- {
+				desc = append(desc, asc[i])
+			}
+
+			// Zig-zag (alternates forward, duplicate, and backward jumps across
+			// multi-byte terminators).
+			zigzag := make([]int, 0, len(asc)*2)
+			for i := range asc {
+				zigzag = append(zigzag, asc[i], asc[len(asc)-1-i])
+			}
+
+			for orderName, positions := range map[string][]int{
+				"ascending":  asc,
+				"descending": desc,
+				"zigzag":     zigzag,
+			} {
+				res := lintprogram.ECMAPrefixLineOfPositionsForTest(nil, sample.text, positions)
+				for i, pos := range positions {
+					want := scanner.ComputeLineOfPosition(lineStarts, pos)
+					if res.Lines[i] != want {
+						t.Fatalf("%s query #%d (pos=%d): got line %d, want %d (text=%q)", orderName, i, pos, res.Lines[i], want, sample.text)
+					}
+				}
+				if res.ScannedBytes > len(sample.text) {
+					t.Fatalf("%s scanned %d bytes for %d-byte input (must not re-scan)", orderName, res.ScannedBytes, len(sample.text))
+				}
+				if orderName == "ascending" && res.FellBackToLineMap {
+					t.Fatalf("ascending queries unexpectedly fell back to full-file line map")
+				}
+			}
+		})
+	}
+}
+
+func TestModuleGraphNestedAMDCommonJSOutOfOrderAvoidsQuadraticScan(t *testing.T) {
+	t.Parallel()
+
+	const repeatLines = 512
+	line := "require([require('./target').id, './target'], load);\n"
+	files := specifierCacheFiles(false)
+	files[specifierCacheImporter] = strings.Repeat(line, repeatLines)
+	raw, _ := specifierCacheProgram(t, files)
+	p := lintprogram.NewFromCompiler(raw)
+	importer := specifierCacheFile(t, raw)
+
+	kinds := lintprogram.CommonJSReferences | lintprogram.AMDReferences
+	edges := p.ModuleGraph().FileReferences(importer.PathKey(), kinds)
+	collected := modules.Collect(importer, kinds)
+	if len(edges) != repeatLines*2 {
+		t.Fatalf("len(edges) = %d, want %d", len(edges), repeatLines*2)
+	}
+
+	positions := make([]int, 0, len(collected))
+	wantKinds := make([]lintprogram.ModuleReferenceKind, 0, len(collected))
+	for i := range collected {
+		specifier := ast.SkipParentheses(collected[i].Specifier())
+		if specifier == nil || !ast.IsStringLiteralLike(specifier) {
+			continue
+		}
+		positions = append(positions, specifier.Pos())
+		wantKinds = append(wantKinds, collected[i].Kind())
+	}
+	if len(positions) != len(edges) {
+		t.Fatalf("collected %d literal specifiers, got %d edges", len(positions), len(edges))
+	}
+	// Confirm the collector actually emits outer AMD before nested CommonJS
+	// (backward Pos() on every line), which is the pattern that would cause
+	// O(N^2) prefix rescanning without line-map fallback.
+	if positions[0] <= positions[1] {
+		t.Fatalf("expected out-of-order positions for nested AMD+CJS, got %d then %d", positions[0], positions[1])
+	}
+
+	for i, edge := range edges {
+		wantLine := int32(i/2 + 1)
+		if edge.Line != wantLine {
+			t.Fatalf("edges[%d].Line = %d, want %d", i, edge.Line, wantLine)
+		}
+		if edge.Kind != wantKinds[i] {
+			t.Fatalf("edges[%d].Kind = %v, want %v (edge order must match collector)", i, edge.Kind, wantKinds[i])
+		}
+		scannerLine := int32(scanner.GetECMALineOfPosition(importer, positions[i]) + 1)
+		if edge.Line != scannerLine {
+			t.Fatalf("edges[%d].Line = %d != scanner line %d", i, edge.Line, scannerLine)
+		}
+	}
+
+	// Verify directly that the cursor switches permanently to the file's cached
+	// line map on the first backward query instead of rescanning from byte 0.
+	res := lintprogram.ECMAPrefixLineOfPositionsForTest(importer, "", positions)
+	if !res.FellBackToLineMap {
+		t.Fatal("expected out-of-order nested AMD+CJS positions to switch to cached line map")
+	}
+	if res.ScannedBytes > len(line) {
+		t.Fatalf("cursor scanned %d prefix bytes across %d out-of-order lines, want <= %d (first line only)", res.ScannedBytes, repeatLines, len(line))
+	}
+	for i, got := range res.Lines {
+		if want := i / 2; got != want {
+			t.Fatalf("cursor line[%d] = %d, want %d", i, got, want)
 		}
 	}
 }

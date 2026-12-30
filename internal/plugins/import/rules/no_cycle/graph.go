@@ -8,6 +8,7 @@ import (
 	import_utils "github.com/web-infra-dev/rslint/internal/plugins/import/utils"
 	"github.com/web-infra-dev/rslint/internal/program"
 	"github.com/web-infra-dev/rslint/internal/rule"
+	graph_utils "github.com/web-infra-dev/rslint/internal/utils/graph"
 )
 
 // This file owns the rule's dependency graph: how one is built from the
@@ -48,6 +49,12 @@ const (
 	nodePopulated
 )
 
+const (
+	nodeExclusionUnknown uint32 = iota
+	nodeIncluded
+	nodeExcluded
+)
+
 type moduleGraph struct {
 	nodes []moduleNode
 	index map[tspath.PathKey]int32
@@ -56,6 +63,13 @@ type moduleGraph struct {
 	// cycle when its target reaches the importer again, which puts the two in
 	// one group, so a file whose every target sits in another group needs no
 	// search at all.
+	//
+	// Unexplored nodes have group[i] == 0. Multi-node SCCs and singletons with
+	// a self-loop receive a unique positive ID (> 0). Acyclic singleton SCCs
+	// (len(members) == 1 with no self-loop) receive a unique negative ID (< 0),
+	// preserving exact SCC partition identity while letting hasCyclicCandidate,
+	// isReportCandidate, and detectCycle reject acyclic singletons in O(1)
+	// without scanning their outgoing edges.
 	//
 	// Computing the groups over the larger of the two edge sets is what lets
 	// detectCycle confine itself to one group under either configuration: a
@@ -80,7 +94,14 @@ type moduleGraph struct {
 	nodeState []atomic.Uint32
 	nodeOnce  []sync.Once
 
-	referenceKinds     program.ModuleReferenceKinds
+	// settings, ignoreExternal, and excluded lazily evaluate fileIsExcluded on
+	// demand for visited targets rather than scanning every file in the
+	// universe upfront in newModuleGraph.
+	settings       *import_utils.ModuleSettings
+	excluded       []atomic.Uint32
+	referenceKinds program.ModuleReferenceKinds
+	ignoreExternal bool
+
 	allowUnsafeDynamic bool
 
 	mu        sync.Mutex
@@ -311,17 +332,62 @@ func newModuleGraph(sourceGraph program.ModuleGraph, settings *import_utils.Modu
 		explored:           make([]atomic.Bool, count),
 		nodeState:          make([]atomic.Uint32, count),
 		nodeOnce:           make([]sync.Once, count),
+		settings:           settings,
+		excluded:           make([]atomic.Uint32, count),
 		referenceKinds:     opts.referenceKinds,
+		ignoreExternal:     opts.ignoreExternal,
 		allowUnsafeDynamic: opts.allowUnsafeDynamicCyclicDependency,
 		nextGroup:          1,
 	}
 	for i, file := range files {
-		if fileIsExcluded(settings, opts, file.FileName) {
+		if file.PathKey == "" {
 			continue
 		}
 		graph.index[file.PathKey] = int32(i)
 	}
 	return graph
+}
+
+func (graph *moduleGraph) isNodeExcluded(nodeIdx int32, fileName string) bool {
+	if graph.settings == nil || nodeIdx < 0 || int(nodeIdx) >= len(graph.excluded) {
+		return false
+	}
+	switch graph.excluded[nodeIdx].Load() {
+	case nodeIncluded:
+		return false
+	case nodeExcluded:
+		return true
+	}
+	if isFileExcluded(graph.settings, graph.ignoreExternal, fileName) {
+		graph.excluded[nodeIdx].Store(nodeExcluded)
+		return true
+	}
+	graph.excluded[nodeIdx].Store(nodeIncluded)
+	return false
+}
+
+// lookupIncludedNode resolves pathKey to its dense node index if the file
+// exists in the universe and is not excluded. checkedFileName is the caller's
+// normalized filename that already passed !fileIsExcluded, avoiding a second
+// regex/path check when it matches the universe entry verbatim.
+func (graph *moduleGraph) lookupIncludedNode(sourceGraph program.ModuleGraph, pathKey tspath.PathKey, checkedFileName string) (int32, bool) {
+	idx, ok := graph.index[pathKey]
+	if !ok {
+		return 0, false
+	}
+	files := sourceGraph.UniverseFiles()
+	if int(idx) < len(files) {
+		if checkedFileName != "" && files[idx].FileName == checkedFileName {
+			if int(idx) < len(graph.excluded) {
+				graph.excluded[idx].Store(nodeIncluded)
+			}
+			return idx, true
+		}
+		if graph.isNodeExcluded(idx, files[idx].FileName) {
+			return 0, false
+		}
+	}
+	return idx, true
 }
 
 // prefetchScratch mirrors tarjanScratch's dense-vs-sparse sizing strategy:
@@ -424,7 +490,7 @@ func (graph *moduleGraph) ensureNodePopulated(
 	}
 	graph.nodeState[nodeIdx].CompareAndSwap(nodeUnclaimed, nodePopulating)
 	graph.nodeOnce[nodeIdx].Do(func() {
-		graph.populateNode(sourceGraph, nodeIdx, files[nodeIdx].PathKey)
+		graph.populateNode(sourceGraph, files, nodeIdx, files[nodeIdx].PathKey)
 		graph.nodeState[nodeIdx].Store(nodePopulated)
 	})
 	return &graph.nodes[nodeIdx]
@@ -508,7 +574,7 @@ func (graph *moduleGraph) ensureExplored(sourceGraph program.ModuleGraph, self i
 	})
 }
 
-func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx int32, pathKey tspath.PathKey) {
+func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, files []program.ModuleFileIdentity, nodeIdx int32, pathKey tspath.PathKey) {
 	edges := sourceGraph.FileReferences(pathKey, graph.referenceKinds)
 	if len(edges) == 0 {
 		return
@@ -519,7 +585,7 @@ func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx 
 			continue
 		}
 		target, ok := graph.index[edges[r].TargetPathKey]
-		if !ok {
+		if !ok || (int(target) < len(files) && graph.isNodeExcluded(target, files[target].FileName)) {
 			continue
 		}
 		if edge == nil {
@@ -546,10 +612,14 @@ func (graph *moduleGraph) populateNode(sourceGraph program.ModuleGraph, nodeIdx 
 // is covered by `import/ignore`, or ignoreExternal is set and the path is
 // external.
 func fileIsExcluded(settings *import_utils.ModuleSettings, opts ruleOptions, fileName string) bool {
+	return isFileExcluded(settings, opts.ignoreExternal, fileName)
+}
+
+func isFileExcluded(settings *import_utils.ModuleSettings, ignoreExternal bool, fileName string) bool {
 	if settings.IsIgnoredPath(fileName) {
 		return true
 	}
-	return opts.ignoreExternal && settings.IsExternalPath("", fileName)
+	return ignoreExternal && settings.IsExternalPath("", fileName)
 }
 
 // withheldDynamicEdges applies allowUnsafeDynamicCyclicDependency: a file's
@@ -625,6 +695,10 @@ func (graph *moduleGraph) tarjanVisitWithScratch(root int32, prepareNode func(no
 		for int(frame.edge) < len(edges) {
 			target := edges[frame.edge]
 			frame.edge++
+			if target == node {
+				frame.selfLoop = true
+				continue
+			}
 			if target < 0 || graph.group[target] != 0 {
 				continue
 			}
@@ -650,15 +724,23 @@ func (graph *moduleGraph) tarjanVisitWithScratch(root int32, prepareNode func(no
 			members := s.component[start:]
 			groupID := graph.nextGroup
 			graph.nextGroup++
-			for _, member := range members {
-				graph.group[member] = groupID
-			}
-			// Every outgoing edge from members targets either another member of
-			// this SCC or an SCC that closed strictly earlier, so publishing
-			// explored after all group assignments makes the entire reachable
-			// subgraph visible to lock-free readers.
-			for _, member := range members {
-				graph.explored[member].Store(true)
+			if len(members) == 1 && !frame.selfLoop {
+				// Record a unique negative ID for acyclic singleton SCCs so
+				// hasCyclicCandidate and isReportCandidate can fast-reject them
+				// in O(1) while preserving distinct component IDs.
+				graph.group[node] = -groupID
+				graph.explored[node].Store(true)
+			} else {
+				for _, member := range members {
+					graph.group[member] = groupID
+				}
+				// Every outgoing edge from members targets either another member of
+				// this SCC or an SCC that closed strictly earlier, so publishing
+				// explored after all group assignments makes the entire reachable
+				// subgraph visible to lock-free readers.
+				for _, member := range members {
+					graph.explored[member].Store(true)
+				}
 			}
 			s.component = s.component[:start]
 		}
@@ -679,6 +761,7 @@ type groupFrame struct {
 	edge       int32
 	visitIndex int32
 	lowLink    int32
+	selfLoop   bool
 }
 
 // isReportCandidate reports whether reference r of file self is one a report
@@ -689,6 +772,10 @@ type groupFrame struct {
 // self's group, because a reported reference has a route from its target back
 // to self and so leaves the two mutually reachable.
 func (graph *moduleGraph) isReportCandidate(opts ruleOptions, self int32, r int) bool {
+	selfGroup := graph.group[self]
+	if selfGroup <= 0 {
+		return false
+	}
 	node := &graph.nodes[self]
 	target := node.edge[r]
 	if target < 0 || target == self {
@@ -697,13 +784,17 @@ func (graph *moduleGraph) isReportCandidate(opts ruleOptions, self int32, r int)
 	if opts.allowUnsafeDynamicCyclicDependency && node.edges[r].Dynamic() {
 		return false
 	}
-	return graph.group[target] == graph.group[self]
+	return graph.group[target] == selfGroup
 }
 
 // hasCyclicCandidate reports whether any reference of self could be reported,
-// which answers nearly every file in a healthy project from the group numbers
-// alone, without walking the graph or allocating a traversal set.
+// which answers nearly every file in a healthy project in O(1) from the
+// singleton fast-reject marker on graph.group[self] without scanning edges or
+// allocating a traversal set.
 func (graph *moduleGraph) hasCyclicCandidate(opts ruleOptions, self int32) bool {
+	if graph.group[self] <= 0 {
+		return false
+	}
 	for r := range graph.nodes[self].edges {
 		if graph.isReportCandidate(opts, self, r) {
 			return true
@@ -724,13 +815,49 @@ type queuedModule struct {
 	depth   int32
 }
 
+const maxPooledBFSQueue = 4096
+
+// bfsScratch holds reusable per-file BFS buffers (a generation-stamped visited
+// set and a flat BFS queue) pooled across files to avoid per-file map and
+// per-edge queue allocations during cycle detection.
+type bfsScratch struct {
+	visited graph_utils.EpochVisited
+	queue   []queuedModule
+}
+
+var bfsScratchPool sync.Pool
+
+func acquireBFSScratch(nodeCount int) *bfsScratch {
+	s, _ := bfsScratchPool.Get().(*bfsScratch)
+	if s == nil {
+		s = &bfsScratch{}
+	}
+	s.visited.Reset(nodeCount)
+	s.queue = s.queue[:0]
+	return s
+}
+
+func (s *bfsScratch) resetForPool() {
+	s.visited.Reset(0)
+	if cap(s.queue) > maxPooledBFSQueue {
+		s.queue = nil
+	} else {
+		s.queue = s.queue[:0]
+	}
+}
+
+func releaseBFSScratch(s *bfsScratch) {
+	s.resetForPool()
+	bfsScratchPool.Put(s)
+}
+
 type routeStep struct {
 	value string
 	line  int
 }
 
 // detectCycle walks breadth-first from start looking for a way back to self
-// and returns the route it arrived by. traversed is shared across one file's
+// and returns the route it arrived by. s.visited is shared across one file's
 // references, so a target an earlier reference already ruled out is not
 // searched again — which stays faithful because a search that leaves self's
 // group can never come back into it, so the references this file skips as
@@ -741,23 +868,27 @@ type routeStep struct {
 // holds under allowUnsafeDynamicCyclicDependency too, even though the walk
 // then follows expand rather than edge, because expand is a subset of the edge
 // set the groups were computed over — see moduleGraph.group.
-func (graph *moduleGraph) detectCycle(opts ruleOptions, self int32, traversed map[int32]bool, start int32) ([]routeStep, bool) {
+func (graph *moduleGraph) detectCycle(opts ruleOptions, self int32, s *bfsScratch, start int32) ([]routeStep, bool) {
 	group := graph.group[self]
+	if group <= 0 || s.visited.Has(start) {
+		return nil, false
+	}
 
-	queue := []queuedModule{{node: start, parent: -1, viaNode: -1, viaRef: -1}}
+	queue := append(s.queue[:0], queuedModule{node: start, parent: -1, viaNode: -1, viaRef: -1})
 	for head := 0; head < len(queue); head++ {
 		next := queue[head]
-		if traversed[next.node] {
+		if !s.visited.Mark(next.node) {
 			continue
 		}
-		traversed[next.node] = true
 
 		for r, target := range graph.nodes[next.node].expand {
-			if target < 0 || traversed[target] {
+			if target < 0 || s.visited.Has(target) {
 				continue
 			}
 			if target == self {
-				return graph.routeTo(queue, head), true
+				route := graph.routeTo(queue, head)
+				s.queue = queue[:0]
+				return route, true
 			}
 			if int(next.depth)+1 >= opts.maxDepth {
 				continue
@@ -775,6 +906,7 @@ func (graph *moduleGraph) detectCycle(opts ruleOptions, self int32, traversed ma
 		}
 	}
 
+	s.queue = queue[:0]
 	return nil, false
 }
 
