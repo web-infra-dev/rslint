@@ -146,6 +146,7 @@ func prepareObservation(
 		return preparedObservation{}, err
 	}
 	nativeWork.execution.options.reservation = reservation
+	nativeWork.execution.retainProgramsForPlugins = pluginWork.usesTypeCheckers()
 	for index := range pluginWork.inputs {
 		input := &pluginWork.inputs[index]
 		if input.SourceFile != nil {

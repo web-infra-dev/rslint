@@ -23,14 +23,15 @@ import (
 // producer slices are borrowed only during preparation, never during execution.
 // Closing a task drops our references without modifying its Program or ASTs.
 type lintExecution struct {
-	ctx                     context.Context
-	programs                []*programLintPlan
-	typeCheckPrograms       []*program.Program
-	autofixRecorder         *autofixObservationRecorder
-	options                 programRunOptions
-	completePrograms        bool
-	typeCheck               bool
-	projectTypeCheckSources bool
+	ctx                      context.Context
+	programs                 []*programLintPlan
+	typeCheckPrograms        []*program.Program
+	autofixRecorder          *autofixObservationRecorder
+	options                  programRunOptions
+	completePrograms         bool
+	typeCheck                bool
+	projectTypeCheckSources  bool
+	retainProgramsForPlugins bool
 }
 
 func prepareLintExecution(opts RunLinterOptions, mode ProgramExecution, projectTypeCheckSources bool) (*lintExecution, error) {
@@ -329,12 +330,16 @@ func (e *lintExecution) run(consumer rule.DiagnosticConsumer) (*LintResult, [][]
 				}
 			}
 			if !e.options.SingleThreaded && needsAdmission {
-				newProgramAdmissionWithCheckerBudget(
+				admission := newProgramAdmissionWithCheckerBudget(
 					budget,
 					maxPrograms,
 					memBudget,
 					checkerBudget,
-				).runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
+				)
+				if e.retainProgramsForPlugins {
+					admission.disablePipelinedGC()
+				}
+				admission.runWithMetadata(estimates, weights, nil, untypedPrograms, runProgram)
 			} else {
 				work := newLintWorkGroup(e.options.SingleThreaded)
 				for index := range e.programs {
@@ -901,12 +906,10 @@ type programReservation struct {
 	remaining           int                          // protected by admission.mu
 	retained            int                          // minimum capacity until close, protected by admission.mu
 	memWeight           int                          // private Program or base plugin weight, protected by admission.mu
-	peakMemWeight       int                          // peak Program weight held by this unit, protected by admission.mu
 	syntaxWeight        int                          // independent detached syntax-session AST weight, protected by admission.mu
 	pluginBaseWeight    int                          // active post-native syntax-plugin floor, protected by admission.mu
 	syntaxParsedASTs    int                          // detached ASTs parsed in syntaxSessionData, protected by admission.mu
 	checkerMemBytes     uint64                       // currently reserved checker memory bytes, protected by admission.mu
-	peakCheckerBytes    uint64                       // peak checker memory bytes held by this unit, protected by admission.mu
 	perCheckerBytes     uint64                       // per-checker byte cost for partial post-native shrink releases, protected by admission.mu
 	programASTs         []*ast.SourceFile            // packed full-weight [+ nil + external .d.ts] ASTs while held, protected by admission.mu
 	pluginASTs          map[*ast.SourceFile]struct{} // pending plugin input ASTs, protected by admission.mu
@@ -1111,6 +1114,11 @@ func (a *programAdmission) sampleHeapLocked() (heapSample, bool) {
 			a.heapBaseline = s.liveBytes
 		}
 		a.trackedLive = satSubUint64(s.liveBytes, a.heapBaseline)
+		// Clear release counters on every observed GC cycle advance so stale
+		// pre-cycle releases can never carry into the next cycle across any
+		// sampling path (dispatcher, drain recheck, or background GC worker).
+		a.releasedCheckerBytesSinceGC = 0
+		a.releasedWeightSinceGC = 0
 	}
 	if s.objectsBytes < a.heapObjectsBaseline {
 		a.heapObjectsBaseline = s.objectsBytes
@@ -1119,10 +1127,7 @@ func (a *programAdmission) sampleHeapLocked() (heapSample, bool) {
 }
 
 func (a *programAdmission) sampleLiveHeapLocked() uint64 {
-	if _, advanced := a.sampleHeapLocked(); advanced {
-		a.releasedCheckerBytesSinceGC = 0
-		a.releasedWeightSinceGC = 0
-	}
+	a.sampleHeapLocked()
 	return a.trackedLive
 }
 
@@ -1179,8 +1184,8 @@ func (a *programAdmission) refreshLiveHeapLocked() uint64 {
 func (a *programAdmission) onUnitReleasedLocked(
 	prevMemUsed int,
 	prevCheckerUsed uint64,
-	releasedPeakMem int,
-	releasedPeakChecker uint64,
+	justReleasedChecker uint64,
+	justReleasedWeight int,
 ) {
 	peakMem := max(a.wavePeakMemUsed, prevMemUsed)
 	peakChecker := max(a.wavePeakCheckerUsed, prevCheckerUsed)
@@ -1215,20 +1220,18 @@ func (a *programAdmission) onUnitReleasedLocked(
 		a.bgGCInFlight.Load() ||
 		(!a.lastBgGCAt.IsZero() && a.now().Sub(a.lastBgGCAt) < a.bgGCCooldown) ||
 		!a.hasReleasedResourcesLocked(
-			a.releasedCheckerBytesSinceGC+releasedPeakChecker,
-			a.releasedWeightSinceGC+releasedPeakMem,
+			a.releasedCheckerBytesSinceGC+justReleasedChecker,
+			a.releasedWeightSinceGC+justReleasedWeight,
 		) {
-		a.releasedCheckerBytesSinceGC += releasedPeakChecker
-		a.releasedWeightSinceGC += releasedPeakMem
+		a.releasedCheckerBytesSinceGC += justReleasedChecker
+		a.releasedWeightSinceGC += justReleasedWeight
 		return
 	}
-	s, advanced := a.sampleHeapLocked()
-	if advanced {
-		a.releasedCheckerBytesSinceGC = 0
-		a.releasedWeightSinceGC = 0
-	}
-	a.releasedCheckerBytesSinceGC += releasedPeakChecker
-	a.releasedWeightSinceGC += releasedPeakMem
+	// Advance cycle first (clearing only prior pre-cycle releases), then credit
+	// the resources released by the unit completing right now.
+	s, _ := a.sampleHeapLocked()
+	a.releasedCheckerBytesSinceGC += justReleasedChecker
+	a.releasedWeightSinceGC += justReleasedWeight
 	if !a.hasReleasedResourcesLocked(a.releasedCheckerBytesSinceGC, a.releasedWeightSinceGC) {
 		return
 	}
@@ -1467,7 +1470,6 @@ func (a *programAdmission) reserveLocked(estimate int, weight int, thinRoot bool
 		admission:      a,
 		remaining:      estimate,
 		memWeight:      weight,
-		peakMemWeight:  weight,
 		holdsProgram:   true,
 		untyped:        untyped,
 		building:       tracksThinRootBuild,
@@ -1545,11 +1547,7 @@ func (a *programAdmission) acquireNext(pending *[]scheduledProgramTask) (int, *p
 				needsFreshGC := false
 				if a.activeUnits == 0 {
 					if a.heapSampler != nil {
-						s, advanced := a.sampleHeapLocked()
-						if advanced {
-							a.releasedCheckerBytesSinceGC = 0
-							a.releasedWeightSinceGC = 0
-						}
+						s, _ := a.sampleHeapLocked()
 						needsFreshGC = satSubUint64(s.liveBytes, a.heapBaseline) >= a.liveHeapSoftBudget
 					} else {
 						needsFreshGC = true
@@ -1895,9 +1893,6 @@ func (r *programReservation) finishBuildWithASTs(actualFullWeight int, asts []*a
 		privateWeight := max(0, actualFullWeight-poolShare)
 		a.privateMemUsed += privateWeight - r.memWeight
 		r.memWeight = privateWeight
-		if actualFullWeight > r.peakMemWeight {
-			r.peakMemWeight = actualFullWeight
-		}
 		a.recordWavePeakMemLocked()
 		if a.memUsedLocked() < prevTotal {
 			woke = true
@@ -1966,9 +1961,6 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 		a.checkerMemUsed += need
 		a.recordWavePeakCheckerLocked()
 		r.checkerMemBytes = totalBytes
-		if totalBytes > r.peakCheckerBytes {
-			r.peakCheckerBytes = totalBytes
-		}
 		if perCheckerBytes > 0 {
 			r.perCheckerBytes = perCheckerBytes
 		}
@@ -1982,9 +1974,6 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 	a.checkerMemUsed += need
 	a.recordWavePeakCheckerLocked()
 	r.checkerMemBytes = totalBytes
-	if totalBytes > r.peakCheckerBytes {
-		r.peakCheckerBytes = totalBytes
-	}
 	if perCheckerBytes > 0 {
 		r.perCheckerBytes = perCheckerBytes
 	}
@@ -1992,9 +1981,9 @@ func (r *programReservation) acquireCheckerMemory(ctx context.Context, totalByte
 	return nil
 }
 
-func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+func (r *programReservation) releaseCheckerMemoryBytesDeltaLocked(bytes uint64) uint64 {
 	if bytes == 0 || r.checkerMemBytes == 0 {
-		return
+		return 0
 	}
 	release := min(r.checkerMemBytes, bytes)
 	r.checkerMemBytes -= release
@@ -2004,6 +1993,13 @@ func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
 	}
 	r.admission.cond.Broadcast()
 	r.admission.notify()
+	return release
+}
+
+func (r *programReservation) releaseCheckerMemoryBytesLocked(bytes uint64) {
+	if release := r.releaseCheckerMemoryBytesDeltaLocked(bytes); release > 0 {
+		r.admission.releasedCheckerBytesSinceGC += release
+	}
 }
 
 func (r *programReservation) releaseReclaimedChecker() {
@@ -2071,6 +2067,7 @@ func (r *programReservation) downgradeTypedAfterNativeWithReclaimed(
 		deduct := min(r.memWeight, reclaimedCheckerWeight)
 		a.privateMemUsed -= deduct
 		r.memWeight -= deduct
+		a.releasedWeightSinceGC += deduct
 	}
 	r.releaseReclaimedCheckersLocked(reclaimedCheckers, minRetainedCheckerBytes)
 	a.notify()
@@ -2117,6 +2114,7 @@ func (r *programReservation) downgradeAfterNativeWithRetainedASTs(
 	r.remaining = retainedShards
 	r.retained = retainedShards
 	a.privateMemUsed -= r.memWeight
+	a.releasedWeightSinceGC += r.memWeight
 	r.memWeight = 0
 	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
 	r.releaseRetainedASTsLocked()
@@ -2156,17 +2154,14 @@ func (r *programReservation) close() {
 	r.syntaxSessionClosed = true
 	prevMemUsed := a.memUsedLocked()
 	prevCheckerUsed := a.checkerMemUsed
-	releasedPeakMem := r.peakMemWeight
-	releasedPeakChecker := r.peakCheckerBytes
+	justReleasedWeight := r.memWeight + r.syntaxWeight
 	a.shards -= r.remaining
-	a.privateMemUsed -= r.memWeight + r.syntaxWeight
+	a.privateMemUsed -= justReleasedWeight
 	r.memWeight = 0
-	r.peakMemWeight = 0
-	r.peakCheckerBytes = 0
 	r.syntaxWeight = 0
 	r.pluginBaseWeight = 0
 	r.syntaxParsedASTs = 0
-	r.releaseCheckerMemoryBytesLocked(r.checkerMemBytes)
+	justReleasedChecker := r.releaseCheckerMemoryBytesDeltaLocked(r.checkerMemBytes)
 	r.releasePluginASTsLocked()
 	r.releaseProgramASTsLocked()
 	r.releaseRetainedASTsLocked()
@@ -2177,7 +2172,7 @@ func (r *programReservation) close() {
 		a.untypedUnits--
 	}
 	a.activeUnits--
-	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed, releasedPeakMem, releasedPeakChecker)
+	a.onUnitReleasedLocked(prevMemUsed, prevCheckerUsed, justReleasedChecker, justReleasedWeight)
 	a.notify()
 }
 

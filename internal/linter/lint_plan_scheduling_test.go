@@ -4412,6 +4412,217 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			t.Fatalf("gcCalls across %d single-file typed projects = %d, want 0", projectCount, got)
 		}
 	})
+
+	t.Run("closing syntax-only plugin after early shard reclamation does not double-count peak", func(t *testing.T) {
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			sampleMu.Lock()
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls atomic.Int32
+		adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 128*mib)
+		adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+		adm.mu.Lock()
+		adm.tracksPending = true
+		adm.pendingUnits = 1
+		slow := adm.reserveLocked(1, 250, false, false)
+		plugin := adm.reserveLocked(2, 250, false, false)
+		adm.mu.Unlock()
+		defer slow.close()
+		if err := plugin.acquireCheckerMemory(t.Context(), 80*mib, 40*mib); err != nil {
+			t.Fatalf("acquireCheckerMemory: %v", err)
+		}
+		plugin.releaseReclaimedChecker()
+		plugin.releaseReclaimedChecker()
+		plugin.downgradeAfterNative(1, untypedProgramMinWeight)
+
+		// An intervening GC clears the earlier released bytes while heap pressure remains high.
+		sampleMu.Lock()
+		cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
+		sampleMu.Unlock()
+		adm.mu.Lock()
+		adm.refreshLiveHeapLocked()
+		adm.mu.Unlock()
+
+		plugin.close()
+		adm.waitBackgroundGC()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("closing syntax-only plugin with 0 remaining checker bytes triggered %d GCs, want 0", got)
+		}
+	})
+
+	t.Run("background GC cycle advance resets pre-cycle release counters", func(t *testing.T) {
+		now := time.Unix(1_700_000_000, 0)
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			sampleMu.Lock()
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls atomic.Int32
+		beforeMark := make(chan struct{})
+		mark := make(chan struct{})
+		drain := func() {
+			if calls.Add(1) == 1 {
+				close(beforeMark)
+				<-mark
+			}
+			sampleMu.Lock()
+			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: cur.gcCycles + 1}
+			sampleMu.Unlock()
+		}
+
+		adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 128*mib)
+		adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, drain)
+		adm.now = func() time.Time { return now }
+		adm.mu.Lock()
+		adm.tracksPending = true
+		adm.pendingUnits = 1
+		hold := adm.reserveLocked(1, 60, false, true)
+		small := adm.reserveLocked(1, 60, false, true)
+		adm.mu.Unlock()
+		hold.downgradeAfterNative(1, 60)
+		small.downgradeAfterNative(1, 60)
+		defer hold.close()
+
+		adm.mu.Lock()
+		trigger := adm.reserveLocked(1, 250, false, false)
+		second := adm.reserveLocked(1, 250, false, false)
+		adm.mu.Unlock()
+		for _, r := range []*programReservation{trigger, second} {
+			if err := r.acquireCheckerMemory(t.Context(), 40*mib, 40*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
+		}
+
+		sampleMu.Lock()
+		cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
+		sampleMu.Unlock()
+		trigger.close()
+		select {
+		case <-beforeMark:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first bgGC did not start")
+		}
+		// Release second unit while bgGC #1 is paused before mark; bgGC #1 must clear it when cycle advances.
+		second.close()
+		close(mark)
+		adm.waitBackgroundGC()
+
+		adm.mu.Lock()
+		remaining := adm.releasedCheckerBytesSinceGC
+		adm.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("releasedCheckerBytesSinceGC after bgGC worker observed new cycle = %d, want 0", remaining)
+		}
+
+		now = now.Add(300 * time.Millisecond)
+		small.close()
+		adm.waitBackgroundGC()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("small close after bgGC cycle advance triggered %d total GCs, want 1", got)
+		}
+	})
+
+	t.Run("autofix with typed plugins suppresses pipelined GC before plugin dispatch", func(t *testing.T) {
+		prevProcs := runtime.GOMAXPROCS(4)
+		prevLimit, prevSample, prevDrain := hostMemoryLimit, hostHeapSample, hostDrainGC
+		t.Cleanup(func() {
+			runtime.GOMAXPROCS(prevProcs)
+			hostMemoryLimit, hostHeapSample, hostDrainGC = prevLimit, prevSample, prevDrain
+		})
+		hostMemoryLimit = func() sysmem.MemoryLimit { return sysmem.MemoryLimit{Bytes: 512 * mib, Known: true} }
+
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		hostHeapSample = func() heapSample {
+			sampleMu.Lock()
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls, typedInputs atomic.Int32
+		hostDrainGC = func() { calls.Add(1) }
+
+		ready := make(chan struct{})
+		third := make(chan struct{})
+		provider := GenerationProviderFunc(func(context.Context, SourceSnapshot) (Generation, ReleaseFunc, error) {
+			var programs []*program.Program
+			var targets [][]string
+			for i := range 3 {
+				root := fmt.Sprintf("/review-typed-retain/p%d", i)
+				name := tspath.ResolvePath(root, "entry.ts")
+				names := []string{name}
+				fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), map[string]string{name: "export const x = 0;"})
+				host := hostfs.CreateCompilerHost(root, fsys)
+				one := 1
+				cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &one}, names, host)
+				cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(false, cfg, host, false, program.NewRightSizedCheckerPoolFactory(1, names, true))
+				if err != nil {
+					return Generation{}, nil, err
+				}
+				programs = append(programs, program.NewFromCompiler(cp))
+				targets = append(targets, names)
+			}
+			return Generation{
+				Native: NativeGeneration{
+					Programs: programs, TargetsByProgram: targets,
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{
+							{Name: "native/observe", RequiresTypeInfo: true, Severity: rule.SeverityError, Run: func(ctx rule.RuleContext) rule.RuleListeners {
+								switch ctx.SourceFile.FileName().AsString() {
+								case "/review-typed-retain/p0/entry.ts":
+									select {
+									case <-ready:
+									case <-time.After(5 * time.Second):
+										t.Error("second project did not start")
+									}
+									sampleMu.Lock()
+									cur = heapSample{liveBytes: 164 * mib, objectsBytes: 164 * mib, gcCycles: 2}
+									sampleMu.Unlock()
+								case "/review-typed-retain/p1/entry.ts":
+									close(ready)
+									select {
+									case <-third:
+									case <-time.After(5 * time.Second):
+										t.Error("third project did not start")
+									}
+								case "/review-typed-retain/p2/entry.ts":
+									close(third)
+								}
+								return nil
+							}},
+							{Name: "plugin/example", IsEslintPluginRule: true, Severity: rule.SeverityError},
+						}
+					},
+				},
+				Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig { return EslintPluginFileConfig{TypeServices: true} }},
+				Target: TargetProjection{ReadText: func(_ string, s ast.SourceFileLike) (string, error) { return s.Text(), nil }},
+			}, nil, nil
+		})
+		dispatcher := EslintPluginDispatchFunc(func(_ context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+			result := &EslintPluginLintResult{}
+			for _, f := range req.Files {
+				if f.TypeServices != nil && !f.TypeServices.SyntaxOnly {
+					typedInputs.Add(1)
+				}
+				result.Results = append(result.Results, EslintPluginFileResult{FilePath: f.Path})
+			}
+			return result, nil
+		})
+		_, err := RunPipeline(t.Context(), NewAutofixRequest(provider, ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix, Plugin: rule.EditDemandAutofix}}, AutofixPolicy{StableRuleSets: true}, dispatcher))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typedInputs.Load() != 3 {
+			t.Fatalf("typed inputs = %d, want 3", typedInputs.Load())
+		}
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("autofix with typed plugins forced %d pipelined GCs before plugin dispatch, want 0", got)
+		}
+	})
 }
 
 func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {
