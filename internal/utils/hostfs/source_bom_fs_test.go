@@ -1769,7 +1769,7 @@ func TestCachedBOMSourceFSHierarchicalRealpathParityAndEdgeCases(t *testing.T) {
 func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 	t.Parallel()
 
-	t.Run("canonical sibling leaf files amortize after threshold and zero-call when prewarmed", func(t *testing.T) {
+	t.Run("canonical sibling leaf files reuse cached listings with zero leaf Realpath calls and never list cold dirs", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
@@ -1782,8 +1782,8 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 			files[i] = tspath.RootedPath(fmt.Sprintf("%s/f%02d.ts", canonDir, i))
 		}
 
-		// Cold canonical directory: first two lookups delegate directly (no eager ReadDir),
-		// third resolves parent dir + populates entries once, remaining 17 make 0 leaf Realpath calls.
+		// Cold unlisted directory: Realpath stays strictly passive (0 GetAccessibleEntries calls)
+		// and caches each resolved path directly.
 		coldSpy := &hierarchicalRealpathSpyFS{FS: baseline}
 		coldCached := &cachedBOMSourceFS{FS: coldSpy, unifyStat: true, hierarchicalRealpath: true}
 		coldCached.reset(false)
@@ -1793,15 +1793,23 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 				t.Fatalf("cold Realpath(%q) = %q, want %q", p, got, want)
 			}
 		}
-		wantColdCalls := []string{files[0].AsString(), files[1].AsString(), canonDir}
-		if recorded := coldSpy.recordedRealpathCalls(); !slices.Equal(recorded, wantColdCalls) {
-			t.Fatalf("cold underlying Realpath calls = %v, want %v", recorded, wantColdCalls)
+		if got := coldSpy.entriesCalls.Load(); got != 0 {
+			t.Fatalf("cold GetAccessibleEntries calls = %d, want 0", got)
 		}
-		if got := coldSpy.entriesCalls.Load(); got != 1 {
-			t.Fatalf("cold GetAccessibleEntries calls = %d, want 1", got)
+		if got := coldSpy.realpathCalls.Load(); got != fileCount {
+			t.Fatalf("cold underlying Realpath calls = %d, want %d", got, fileCount)
+		}
+		// Warm pass makes 0 additional underlying calls.
+		for _, p := range files {
+			if got, want := coldCached.Realpath(p), baseline.Realpath(p); got != want {
+				t.Fatalf("warm Realpath(%q) = %q, want %q", p, got, want)
+			}
+		}
+		if got := coldSpy.realpathCalls.Load(); got != fileCount {
+			t.Fatalf("warm underlying Realpath calls = %d, want %d", got, fileCount)
 		}
 
-		// Prewarmed canonical directory: 1 parent Realpath call, 0 leaf Realpath calls.
+		// Prewarmed canonical directory: 1 parent Realpath call, 0 leaf Realpath calls across all siblings.
 		warmSpy := &hierarchicalRealpathSpyFS{FS: baseline}
 		warmCached := &cachedBOMSourceFS{FS: warmSpy, unifyStat: true, hierarchicalRealpath: true}
 		warmCached.reset(false)
@@ -2658,24 +2666,27 @@ func TestCachedBOMSourceFSRealpathUncleanedSymlinkIntermediateENAMETOOLONG(t *te
 	}
 }
 
-func TestCachedBOMSourceFSRealpathDefersColdDirectoryEnumeration(t *testing.T) {
+func TestCachedBOMSourceFSRealpathNeverEnumeratesColdDirectories(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
 	baseline := osvfs.FS()
 	canonDir := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(dir))).AsString()
 
-	// Populate a node_modules-like directory with many directory symlinks plus regular files.
+	// Populate a node_modules-like directory with 100 directory symlinks (pkg-0000..pkg-0099)
+	// plus regular files.
 	pkgTarget := filepath.Join(dir, "pkg-target")
 	modDir := filepath.Join(dir, "node_modules")
 	if err := os.MkdirAll(pkgTarget, 0o755); err != nil {
 		t.Fatalf("mkdir pkgTarget: %v", err)
 	}
+	writeTestFile(t, pkgTarget, "package.json", []byte(`{"name":"pkg-0000","types":"index.d.ts"}`))
+	writeTestFile(t, pkgTarget, "index.d.ts", []byte("export declare const x: number;\n"))
 	if err := os.MkdirAll(modDir, 0o755); err != nil {
 		t.Fatalf("mkdir node_modules: %v", err)
 	}
 	for i := range 100 {
-		link := filepath.Join(modDir, fmt.Sprintf("pkg-%03d", i))
+		link := filepath.Join(modDir, fmt.Sprintf("pkg-%04d", i))
 		if err := os.Symlink(pkgTarget, link); err != nil {
 			t.Skipf("symlink unavailable: %v", err)
 		}
@@ -2687,45 +2698,61 @@ func TestCachedBOMSourceFSRealpathDefersColdDirectoryEnumeration(t *testing.T) {
 		writeTestFile(t, modDir, fmt.Sprintf("file-%02d.ts", i), []byte("export {};\n"))
 		siblings[i] = tspath.RootedPath(fmt.Sprintf("%s/file-%02d.ts", canonModDir, i))
 	}
-	otherFile := writeTestFile(t, dir, "other.ts", []byte("export {};\n"))
+	appFile := canonDir + "/app.ts"
 
-	// 1. Single missing-file probe through OverlayVFS must NOT enumerate node_modules.
+	// 1. Single-import speculative extension probes (.ts, .tsx, .d.ts) and missing
+	// package probes through OverlayVFS must NEVER trigger GetAccessibleEntries
+	// on an unlisted node_modules directory.
 	disk := NewCachedDiskFS()
 	overlay := NewOverlayVFS(disk, map[string]string{
-		otherFile: "export const virtual = 1;\n",
+		appFile: "import { x } from 'pkg-0000';\n",
 	})
-	missingFile := tspath.RootedFilePathFromAbsolute(canonModDir + "/missing.ts")
-	if overlay.FileExists(missingFile) {
-		t.Fatalf("OverlayVFS.FileExists(%q) = true, want false", missingFile)
+	speculativeCandidates := []string{
+		canonModDir + "/pkg-0000.ts",
+		canonModDir + "/pkg-0000.tsx",
+		canonModDir + "/pkg-0000.d.ts",
+		canonModDir + "/missing.ts",
+		canonModDir + "/missing.tsx",
+		canonModDir + "/missing.d.ts",
+	}
+	for _, candidate := range speculativeCandidates {
+		if overlay.FileExists(tspath.RootedFilePathFromAbsolute(candidate)) {
+			t.Fatalf("OverlayVFS.FileExists(%q) = true, want false", candidate)
+		}
 	}
 	if _, ok := CachedAccessibleEntriesWithCompleteness(disk, tspath.RootedDirectoryPathFromAbsolute(canonModDir)); ok {
-		t.Fatal("single missing-file probe eagerly enumerated cold directory")
+		t.Fatal("speculative extension probes through OverlayVFS unexpectedly enumerated cold node_modules")
 	}
 
-	// 2. First two distinct cold Realpath calls trigger 0 GetAccessibleEntries calls;
-	// the third populates entries once and amortizes all remaining siblings with 0 Realpath calls.
+	// 2. Cold Realpath queries never call GetAccessibleEntries even across 10 siblings;
+	// once a caller explicitly enumerates the directory, subsequent canonical siblings
+	// reuse the cached listing with 0 leaf Realpath calls.
 	spy := &hierarchicalRealpathSpyFS{FS: baseline}
 	cached := &cachedBOMSourceFS{FS: spy, unifyStat: true, hierarchicalRealpath: true}
 	cached.reset(false)
 
-	for i := range 2 {
+	for i := range 5 {
 		if got, want := cached.Realpath(siblings[i]), baseline.Realpath(siblings[i]); got != want {
-			t.Fatalf("Realpath(%q) = %q, want %q", siblings[i], got, want)
-		}
-		if got := spy.entriesCalls.Load(); got != 0 {
-			t.Fatalf("after %d cold probes GetAccessibleEntries calls = %d, want 0", i+1, got)
+			t.Fatalf("cold Realpath(%q) = %q, want %q", siblings[i], got, want)
 		}
 	}
-	for i := 2; i < siblingCount; i++ {
+	if got := spy.entriesCalls.Load(); got != 0 {
+		t.Fatalf("cold Realpath triggered %d GetAccessibleEntries calls, want 0", got)
+	}
+
+	// Populate the directory listing explicitly, then resolve remaining siblings.
+	_ = cached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(canonModDir))
+	callsBeforePrewarmed := spy.realpathCalls.Load()
+	for i := 5; i < siblingCount; i++ {
 		if got, want := cached.Realpath(siblings[i]), baseline.Realpath(siblings[i]); got != want {
-			t.Fatalf("Realpath(%q) = %q, want %q", siblings[i], got, want)
+			t.Fatalf("post-listing Realpath(%q) = %q, want %q", siblings[i], got, want)
 		}
+	}
+	// Only 1 underlying Realpath call for canonModDir itself; 0 for siblings[5..9].
+	if delta := spy.realpathCalls.Load() - callsBeforePrewarmed; delta != 1 {
+		t.Fatalf("post-listing underlying Realpath calls across 5 siblings = %d, want 1 (parent dir only)", delta)
 	}
 	if got := spy.entriesCalls.Load(); got != 1 {
-		t.Fatalf("GetAccessibleEntries calls across %d siblings = %d, want 1", siblingCount, got)
-	}
-	// Underlying Realpath: siblings[0], siblings[1], and canonModDir once; 0 for siblings[2..9].
-	if got := spy.realpathCalls.Load(); got != 3 {
-		t.Fatalf("underlying Realpath calls across %d siblings = %d, want 3", siblingCount, got)
+		t.Fatalf("total GetAccessibleEntries calls = %d, want 1", got)
 	}
 }

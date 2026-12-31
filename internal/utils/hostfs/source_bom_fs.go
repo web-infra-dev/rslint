@@ -445,16 +445,8 @@ func cloneRootedDirectoryPath(p tspath.RootedDirectoryPath) tspath.RootedDirecto
 	return tspath.RootedDirectoryPath(strings.Clone(p.AsString()))
 }
 
-// coldDirEnumerateThreshold is the number of distinct cold Realpath lookups
-// in the same uncached canonical directory before GetAccessibleEntries is
-// populated to amortize remaining sibling files. Keeping the first two cold
-// lookups on direct f.FS.Realpath avoids triggering ReadDir + symlink Stat
-// storms on single missing-file probes (such as OverlayVFS probing node_modules).
-const coldDirEnumerateThreshold = 3
-
 type cachedPathGeneration struct {
-	cache     sync.Map // tspath.RootedPath -> tspath.RootedPath or *sync.WaitGroup
-	dirProbes sync.Map // tspath.RootedPath -> *atomic.Int32
+	cache sync.Map // tspath.RootedPath -> tspath.RootedPath or *sync.WaitGroup
 }
 
 func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.RootedPath, bool) {
@@ -468,17 +460,6 @@ func (g *cachedPathGeneration) loadCompleted(path tspath.RootedPath) (tspath.Roo
 
 func (g *cachedPathGeneration) query(path tspath.RootedPath, fn func(tspath.RootedPath) tspath.RootedPath) tspath.RootedPath {
 	return singleFlightQuery(&g.cache, path, cloneRootedPath, fn)
-}
-
-func (g *cachedPathGeneration) recordColdDirProbe(dir tspath.RootedPath) int32 {
-	if existing, ok := g.dirProbes.Load(dir); ok {
-		counter := existing.(*atomic.Int32) //nolint:forcetypeassert // dirProbes holds only *atomic.Int32 counters.
-		return counter.Add(1)
-	}
-	candidate := new(atomic.Int32)
-	actual, _ := g.dirProbes.LoadOrStore(cloneRootedPath(dir), candidate)
-	counter := actual.(*atomic.Int32) //nolint:forcetypeassert // dirProbes holds only *atomic.Int32 counters.
-	return counter.Add(1)
 }
 
 type cachedMetadataGeneration struct {
@@ -578,12 +559,13 @@ func (f *cachedBOMSourceFS) Realpath(path tspath.RootedPath) tspath.RootedPath {
 }
 
 // resolveHierarchicalRealpath fast-paths exact-case non-symlink children inside
-// canonical parent directories (realDir == dir). Because the shortcut never
-// rewrites path to a different string, returning path is mathematically
-// identical to osvfs.FS().Realpath(path) on both OS success and any OS error
-// (EACCES, ACL attribute denial, 0400 parent, ENAMETOOLONG), without platform
-// heuristics. Non-canonical parents (realDir != dir) always delegate to
-// f.FS.Realpath and cache the exact OS outcome.
+// canonical parent directories (realDir == dir) using only already-cached
+// directory listings. Because the shortcut is strictly passive (never calling
+// GetAccessibleEntries on unlisted directories) and never rewrites path to a
+// different string, returning path is mathematically identical to
+// osvfs.FS().Realpath(path) on both OS success and any OS error (EACCES, ACL
+// attribute denial, 0400 parent, ENAMETOOLONG), while never triggering ReadDir
+// or symlink Stat scans on unlisted directories such as node_modules.
 func (f *cachedBOMSourceFS) resolveHierarchicalRealpath(
 	paths *cachedPathGeneration,
 	meta *cachedMetadataGeneration,
@@ -594,45 +576,24 @@ func (f *cachedBOMSourceFS) resolveHierarchicalRealpath(
 		return paths.query(path, f.FS.Realpath)
 	}
 
+	entries, hasEntries := meta.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(dir))
+	if !hasEntries || !entries.Complete || !isExactNonSymlinkEntry(base, entries) {
+		return paths.query(path, f.FS.Realpath)
+	}
+
 	// Lock-free in-memory fast path when dir's realpath is already cached.
 	if realDir, dirOK := paths.loadCompleted(dir); dirOK {
-		if realDir != dir {
-			return paths.query(path, f.FS.Realpath)
+		if realDir == dir {
+			cloned := cloneRootedPath(path)
+			paths.cache.LoadOrStore(cloned, cloned)
+			return cloned
 		}
-		if entries, entriesOK := meta.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(dir)); entriesOK {
-			if entries.Complete && isExactNonSymlinkEntry(base, entries) {
-				cloned := cloneRootedPath(path)
-				paths.cache.LoadOrStore(cloned, cloned)
-				return cloned
-			}
-			return paths.query(path, f.FS.Realpath)
-		}
+		return paths.query(path, f.FS.Realpath)
 	}
 
 	return paths.query(path, func(clonedPath tspath.RootedPath) tspath.RootedPath {
-		cDir, cBase, _ := splitHierarchicalRealpath(clonedPath.AsString())
-		entries, hasEntries := meta.loadCompletedEntries(tspath.RootedDirectoryPathFromPath(cDir))
-		if hasEntries {
-			if !entries.Complete || !isExactNonSymlinkEntry(cBase, entries) {
-				return f.FS.Realpath(clonedPath)
-			}
-			if f.resolveCanonicalDir(paths, meta, cDir) == cDir {
-				return clonedPath
-			}
-			return f.FS.Realpath(clonedPath)
-		}
-
-		// Cold directory: defer directory enumeration until repeated sibling
-		// lookups in the same directory justify a ReadDir, avoiding symlink
-		// Stat storms on single missing-file probes.
-		if paths.recordColdDirProbe(cDir) < coldDirEnumerateThreshold {
-			return f.FS.Realpath(clonedPath)
-		}
-		if f.resolveCanonicalDir(paths, meta, cDir) != cDir {
-			return f.FS.Realpath(clonedPath)
-		}
-		entries = f.getEntriesInGen(meta, tspath.RootedDirectoryPathFromPath(cDir))
-		if entries.Complete && isExactNonSymlinkEntry(cBase, entries) {
+		cDir, _, _ := splitHierarchicalRealpath(clonedPath.AsString())
+		if f.resolveCanonicalDir(paths, meta, cDir) == cDir {
 			return clonedPath
 		}
 		return f.FS.Realpath(clonedPath)
