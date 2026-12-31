@@ -700,16 +700,9 @@ interface MergedListeners {
 export function mergeListeners(
   maps: Array<TaggedListenerMap>,
 ): MergedListeners {
-  const merged: MergedListeners = {
-    esqueryList: { enter: [], exit: [] },
-    esqueryByType: {
-      enter: new Map(),
-      exit: new Map(),
-      enterWildcard: [],
-      exitWildcard: [],
-    },
-    selectorErrors: [],
-  };
+  const enterList: EsqEntry[] = [];
+  const exitList: EsqEntry[] = [];
+  const selectorErrors: MergedListeners['selectorErrors'] = [];
 
   // Dedup index: `raw → EsqEntry` per direction. ESLint v10's
   // NodeEventGenerator builds ONE EsqueryParsedSelector per (selector,
@@ -720,8 +713,8 @@ export function mergeListeners(
   // equal `raw` strings, so cross-rule observation order could flip
   // depending on bucket size. Deduplicating to one entry whose
   // `listeners[]` preserves registration order matches ESLint exactly.
-  const enterByRaw = new Map<string, EsqEntry>();
-  const exitByRaw = new Map<string, EsqEntry>();
+  let enterByRaw: Map<string, EsqEntry> | undefined;
+  let exitByRaw: Map<string, EsqEntry> | undefined;
 
   for (const m of maps) {
     if (!m || !m.listeners) continue;
@@ -742,7 +735,9 @@ export function mergeListeners(
         ruleName,
       }));
 
-      const byRaw = isExit ? exitByRaw : enterByRaw;
+      const byRaw = isExit
+        ? (exitByRaw ??= new Map<string, EsqEntry>())
+        : (enterByRaw ??= new Map<string, EsqEntry>());
       const existing = byRaw.get(cleanSelector);
       if (existing) {
         // Same raw selector already registered (possibly by a
@@ -774,7 +769,7 @@ export function mergeListeners(
       } else {
         const compilation = getSelectorCompilation(cleanSelector);
         if (compilation.kind === 'invalid') {
-          merged.selectorErrors.push({
+          selectorErrors.push({
             ruleName,
             selector: cleanSelector,
             message: compilation.message,
@@ -796,9 +791,7 @@ export function mergeListeners(
         };
       }
       byRaw.set(cleanSelector, entry);
-      const target = isExit
-        ? merged.esqueryList.exit
-        : merged.esqueryList.enter;
+      const target = isExit ? exitList : enterList;
       target.push(entry);
     }
   }
@@ -806,20 +799,36 @@ export function mergeListeners(
   // Build the per-anchor-type dispatch table from the flat lists.
   // For bare-type entries the anchor is the type name directly; for
   // esquery entries `bucketByAnchor` derives it via `extractAnchorTypes`.
-  const enterBuckets = bucketByAnchor(merged.esqueryList.enter);
-  const exitBuckets = bucketByAnchor(merged.esqueryList.exit);
-  merged.esqueryByType.enter = enterBuckets.byType;
-  merged.esqueryByType.exit = exitBuckets.byType;
-  merged.esqueryByType.enterWildcard = enterBuckets.wildcard;
-  merged.esqueryByType.exitWildcard = exitBuckets.wildcard;
+  const enterBuckets =
+    enterList.length > 0
+      ? bucketByAnchor(enterList)
+      : { byType: new Map<string, EsqEntry[]>(), wildcard: [] as EsqEntry[] };
+  const exitBuckets =
+    exitList.length > 0
+      ? bucketByAnchor(exitList)
+      : { byType: new Map<string, EsqEntry[]>(), wildcard: [] as EsqEntry[] };
+  const merged: MergedListeners = {
+    esqueryList: { enter: enterList, exit: exitList },
+    esqueryByType: {
+      enter: enterBuckets.byType,
+      exit: exitBuckets.byType,
+      enterWildcard: enterBuckets.wildcard,
+      exitWildcard: exitBuckets.wildcard,
+    },
+    selectorErrors,
+  };
 
   let hasClauseMap: Map<string, CompiledHasClause> | null = null;
-  for (const list of [merged.esqueryList.enter, merged.esqueryList.exit]) {
-    for (let i = 0; i < list.length; i++) {
-      const clauses = list[i].hasClauses;
-      for (let j = 0; j < clauses.length; j++) {
-        (hasClauseMap ??= new Map()).set(clauses[j].id, clauses[j]);
-      }
+  for (let i = 0; i < enterList.length; i++) {
+    const clauses = enterList[i].hasClauses;
+    for (let j = 0; j < clauses.length; j++) {
+      (hasClauseMap ??= new Map()).set(clauses[j].id, clauses[j]);
+    }
+  }
+  for (let i = 0; i < exitList.length; i++) {
+    const clauses = exitList[i].hasClauses;
+    for (let j = 0; j < clauses.length; j++) {
+      (hasClauseMap ??= new Map()).set(clauses[j].id, clauses[j]);
     }
   }
   if (hasClauseMap !== null) {
@@ -1185,6 +1194,24 @@ export function visit(
   merged: MergedListeners,
   opts: VisitOptions = {},
 ): VisitResult {
+  const enterMap = merged.esqueryByType.enter;
+  const exitMap = merged.esqueryByType.exit;
+  const enterWild = merged.esqueryByType.enterWildcard;
+  const exitWild = merged.esqueryByType.exitWildcard;
+  const hasEnterWild = enterWild.length > 0;
+  const hasExitWild = exitWild.length > 0;
+  const hasAnyExit = exitMap.size > 0 || hasExitWild;
+  const cancelFlag = opts.cancelFlag;
+
+  // O(1) sound early exit when every rule returned `{}` (zero enter and exit
+  // listeners): skip the entire AST DFS while still observing pre-cancellation.
+  if (enterMap.size === 0 && !hasEnterWild && !hasAnyExit) {
+    return {
+      cancelled: cancelFlag !== undefined && Atomics.load(cancelFlag, 0) !== 0,
+      visitedNodes: 0,
+    };
+  }
+
   // `ancestry` here is the stack pushed by DFS (root pushed first,
   // immediate parent last). esquery's contract, on the other hand,
   // expects `ancestry[0]` to be the IMMEDIATE PARENT (innermost first,
@@ -1213,7 +1240,6 @@ export function visit(
   const result: VisitResult = { cancelled: false, visitedNodes: 0 };
   const errH = opts.onListenerError;
   let reportedMatchErrors: Map<EsqEntry, Set<string>> | undefined;
-  const cancelFlag = opts.cancelFlag;
 
   // Elide per-node `ancestry.push` / `ancestry.pop` whenever no active
   // selector reads `ancestry` (`isSimple`, `alwaysMatches`, `[attr=...]`,
@@ -1276,14 +1302,6 @@ export function visit(
       }
     }
   };
-
-  const enterMap = merged.esqueryByType.enter;
-  const exitMap = merged.esqueryByType.exit;
-  const enterWild = merged.esqueryByType.enterWildcard;
-  const exitWild = merged.esqueryByType.exitWildcard;
-  const hasEnterWild = enterWild.length > 0;
-  const hasExitWild = exitWild.length > 0;
-  const hasAnyExit = exitMap.size > 0 || hasExitWild;
 
   const fireEnter = hasEnterWild
     ? (node: ESTreeNode): void => {

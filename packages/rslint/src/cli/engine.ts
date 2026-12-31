@@ -55,6 +55,7 @@ type CreatePluginLintHostWithRpc = (
   onLog?: (rec: { level: string; source: string; text: string }) => void,
   singleThreaded?: boolean,
   rpcChannel?: RpcHostChannel | (() => Promise<RpcHostChannel | undefined>),
+  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
 ) => Promise<CliPluginLintHost>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -386,6 +387,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
   let pluginHost: CliPluginLintHost | null = null;
   let singleThreaded: boolean | undefined = opts.runtime?.singleThreaded;
   let pendingPrewarmFiles = 0;
+  const pendingPrewarms = new Set<(expectedFiles: number) => void>();
   const configModuleHost = opts.configModuleHost ?? new ConfigModuleHost();
   const configTransactions = new Set<string>();
   let shuttingDown = false;
@@ -444,18 +446,31 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
           );
         }
         if (shuttingDown) return null;
-        host = mod.createPluginLintHostWithRpc
-          ? await mod.createPluginLintHostWithRpc(
-              pluginConfigs,
-              onLog,
-              singleThreaded,
-              async () => (shuttingDown ? undefined : ipc.ensureRpcOpen()),
-            )
-          : await mod.createPluginLintHost(
-              pluginConfigs,
-              onLog,
-              singleThreaded,
-            );
+        let registeredPrewarm: ((expectedFiles: number) => void) | undefined;
+        try {
+          host = mod.createPluginLintHostWithRpc
+            ? await mod.createPluginLintHostWithRpc(
+                pluginConfigs,
+                onLog,
+                singleThreaded,
+                async () => (shuttingDown ? undefined : ipc.ensureRpcOpen()),
+                (prewarm) => {
+                  if (shuttingDown || singleThreaded) return;
+                  registeredPrewarm = prewarm;
+                  pendingPrewarms.add(prewarm);
+                  if (pendingPrewarmFiles > 0) {
+                    prewarm(pendingPrewarmFiles);
+                  }
+                },
+              )
+            : await mod.createPluginLintHost(
+                pluginConfigs,
+                onLog,
+                singleThreaded,
+              );
+        } finally {
+          if (registeredPrewarm) pendingPrewarms.delete(registeredPrewarm);
+        }
       }
       if (shuttingDown) {
         await shutdownPluginHost(host).catch(() => undefined);
@@ -639,6 +654,9 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
         pluginHost.prewarm?.(pendingPrewarmFiles);
         return;
       }
+      for (const prewarm of pendingPrewarms) {
+        prewarm(pendingPrewarmFiles);
+      }
       for (const host of pluginHosts.stagedHosts()) {
         host.prewarm?.(pendingPrewarmFiles);
       }
@@ -709,6 +727,7 @@ export async function runEngine(opts: EngineRunOptions): Promise<number> {
     return finalExit.code;
   } finally {
     shuttingDown = true;
+    pendingPrewarms.clear();
     configAbort.abort();
     await pluginHosts.shutdownAll();
     ipc.close();

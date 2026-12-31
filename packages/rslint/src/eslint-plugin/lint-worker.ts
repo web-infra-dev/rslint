@@ -185,9 +185,29 @@ function sendInitError(message: string): void {
 }
 
 let typeServices: WorkerTypeServices | undefined;
-let workerRpc: WorkerRpcDescriptor | undefined = (workerData as WorkerInitData)
-  .rpc;
+const initData = workerData as WorkerInitData;
+const cancelSab = initData.cancelSab;
+let workerRpc: WorkerRpcDescriptor | undefined = initData.rpc;
 let closing = false;
+
+// Cache length-1 Int32Array views over the growable cancel SAB for low slot
+// indices (which CancelFlagPool recycles via a LIFO stack), avoiding per-file
+// typed-array allocations on the hot path.
+const CANCEL_VIEW_CACHE_MAX_SLOT = 1024;
+const cancelFlagViews: Array<Int32Array | undefined> = [];
+
+function getCancelFlagView(slot: number): Int32Array | undefined {
+  if (!cancelSab || slot < 0) return undefined;
+  if (slot < CANCEL_VIEW_CACHE_MAX_SLOT) {
+    let view = cancelFlagViews[slot];
+    if (view === undefined) {
+      view = viewForSlot(cancelSab, slot);
+      cancelFlagViews[slot] = view;
+    }
+    return view;
+  }
+  return viewForSlot(cancelSab, slot);
+}
 
 // Go groups files by rule configuration. Keep only the current plan and
 // select it synchronously before awaiting type services for an individual file.
@@ -257,14 +277,206 @@ function resolveContext(msg: WorkerTask): LintContext | string {
 
 // ── 2. Task dispatch ──
 parentPort.on('message', (msg: InboundMessage) => {
-  void handleInboundMessage(msg).catch((err: unknown) => {
-    process.nextTick(() => {
-      throw err;
-    });
-  });
+  handleInboundMessage(msg);
 });
 
-async function handleInboundMessage(msg: InboundMessage): Promise<void> {
+type ResolvedTaskExecution =
+  | { readonly errorResult: LintFileResult }
+  | {
+      readonly errorResult?: undefined;
+      readonly context: LintContext;
+      readonly languageOptions: LanguageOptions | undefined;
+      readonly settings: Record<string, unknown> | undefined;
+    };
+
+function resolveTaskExecution(msg: WorkerTask): ResolvedTaskExecution {
+  const context = resolveContext(msg);
+  if (typeof context === 'string') {
+    return {
+      errorResult: {
+        filePath: msg.request.filePath,
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+        parseError: context,
+      },
+    };
+  }
+  let languageOptions = msg.request.languageOptions;
+  let settings = msg.request.settings;
+  let internError: string | undefined;
+  if (msg.contextId !== undefined) {
+    if (msg.languageOptionsId !== undefined) {
+      const shared = internedLanguageOptions[msg.languageOptionsId];
+      if (shared === undefined) {
+        internError = `worker: languageOptionsId ${msg.languageOptionsId} not registered`;
+      } else {
+        // Shallow 1-level copy per file with a genuine plain per-file
+        // `globals` object (never a Proxy, so `structuredClone` works)
+        // linked to the immutable backing snapshot so unmodified files
+        // hit scope-factory's pre-merged globals cache cleanly.
+        const sharedGlobals = shared.globals;
+        const sharedParserOptions = shared.parserOptions;
+        languageOptions = {
+          ...shared,
+          ...(sharedGlobals !== undefined &&
+          sharedGlobals !== null &&
+          typeof sharedGlobals === 'object'
+            ? { globals: clonePlainGlobals(sharedGlobals) }
+            : {}),
+          ...(sharedParserOptions !== undefined &&
+          sharedParserOptions !== null &&
+          typeof sharedParserOptions === 'object'
+            ? {
+                parserOptions: clonePlainJsonOrStructured(sharedParserOptions),
+              }
+            : {}),
+        };
+      }
+    }
+    if (internError === undefined && msg.settingsId !== undefined) {
+      const shared = internedSettings[msg.settingsId];
+      if (shared === undefined) {
+        internError = `worker: settingsId ${msg.settingsId} not registered`;
+      } else {
+        settings = clonePlainJsonOrStructured(shared);
+      }
+    }
+  }
+  if (internError !== undefined) {
+    return {
+      errorResult: {
+        filePath: msg.request.filePath,
+        diagnostics: [],
+        fixes: [],
+        suggestionsCount: 0,
+        cancelled: false,
+        parseError: internError,
+      },
+    };
+  }
+  return { context, languageOptions, settings };
+}
+
+function buildWorkerExceptionResult(
+  filePath: string,
+  err: unknown,
+): LintFileResult {
+  return {
+    filePath,
+    diagnostics: [],
+    fixes: [],
+    suggestionsCount: 0,
+    cancelled: err instanceof FrameCancelled,
+    parseError:
+      err instanceof FrameCancelled
+        ? undefined
+        : `worker exception: ${(err as Error)?.message ?? err}`,
+  };
+}
+
+function runTaskSync(
+  msg: WorkerTask,
+  cancelFlag: Int32Array | undefined,
+): void {
+  let result: LintFileResult;
+  let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
+  try {
+    const resolved = resolveTaskExecution(msg);
+    if (resolved.errorResult !== undefined) {
+      result = resolved.errorResult;
+    } else {
+      if (msg.request.typeServices) {
+        checkFrameCancellation(cancelFlag);
+        if (closing) throw new FrameCancelled();
+        fileTypes = typeServices!.file(
+          msg.request.typeServices,
+          msg.taskId,
+          cancelFlag,
+        );
+      }
+      const { context, languageOptions, settings } = resolved;
+      const fileInput: CompactFileLintInput =
+        languageOptions !== msg.request.languageOptions ||
+        settings !== msg.request.settings ||
+        cancelFlag !== undefined
+          ? { ...msg.request, languageOptions, settings, cancelFlag }
+          : msg.request;
+      result = lintFileWithContext(fileInput, context, fileTypes?.services);
+    }
+  } catch (err) {
+    // The runner captures expected errors internally; this catch
+    // is purely belt-and-suspenders so a programming bug or broken
+    // plugin metadata getter doesn't kill the worker.
+    result = buildWorkerExceptionResult(msg.request.filePath, err);
+  } finally {
+    fileTypes?.close();
+  }
+  const out: ResultMessage = { kind: 'result', taskId: msg.taskId, result };
+  if (!closing) parentPort!.postMessage(out);
+}
+
+async function runTaskAsync(
+  msg: WorkerTask,
+  cancelFlag: Int32Array | undefined,
+  neededConfigKey: string | undefined,
+): Promise<void> {
+  let result: LintFileResult;
+  let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
+  try {
+    const loadedLazyConfig = await ensureConfigLoaded(
+      neededConfigKey,
+      cancelFlag,
+    );
+    if (loadedLazyConfig && neededConfigKey !== undefined && !closing) {
+      const loadedMsg: ConfigLoadedMessage = {
+        kind: 'config-loaded',
+        taskId: msg.taskId,
+        configKey: neededConfigKey,
+      };
+      parentPort!.postMessage(loadedMsg);
+    }
+    const resolved = resolveTaskExecution(msg);
+    if (resolved.errorResult !== undefined) {
+      result = resolved.errorResult;
+    } else {
+      if (msg.request.typeServices) {
+        checkFrameCancellation(cancelFlag);
+        if (!typeServices) {
+          const { WorkerTypeServices } =
+            await import('./type-service-worker.js');
+          checkFrameCancellation(cancelFlag);
+          if (closing) throw new FrameCancelled();
+          typeServices = new WorkerTypeServices(parentPort!, workerRpc);
+        }
+        checkFrameCancellation(cancelFlag);
+        if (closing) throw new FrameCancelled();
+        fileTypes = typeServices.file(
+          msg.request.typeServices,
+          msg.taskId,
+          cancelFlag,
+        );
+      }
+      const { context, languageOptions, settings } = resolved;
+      const fileInput: CompactFileLintInput =
+        languageOptions !== msg.request.languageOptions ||
+        settings !== msg.request.settings ||
+        cancelFlag !== undefined
+          ? { ...msg.request, languageOptions, settings, cancelFlag }
+          : msg.request;
+      result = lintFileWithContext(fileInput, context, fileTypes?.services);
+    }
+  } catch (err) {
+    result = buildWorkerExceptionResult(msg.request.filePath, err);
+  } finally {
+    fileTypes?.close();
+  }
+  const out: ResultMessage = { kind: 'result', taskId: msg.taskId, result };
+  if (!closing) parentPort!.postMessage(out);
+}
+
+function handleInboundMessage(msg: InboundMessage): void {
   if (msg.kind === 'attach-rpc') {
     workerRpc = msg.rpc;
     typeServices?.attachRpc(msg.rpc);
@@ -279,6 +491,7 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
     activePlan = undefined;
     internedLanguageOptions.length = 0;
     internedSettings.length = 0;
+    cancelFlagViews.length = 0;
     typeServices?.close();
     // Use `parentPort.close()` instead of `process.exit(0)`. Per Node
     // docs, `MessagePort.close()` delivers any already-queued
@@ -299,11 +512,7 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
   }
 
   if (msg.kind === 'task') {
-    const data = workerData as WorkerInitData;
-    let cancelFlag: Int32Array | undefined;
-    if (data.cancelSab && msg.cancelSlot >= 0) {
-      cancelFlag = viewForSlot(data.cancelSab, msg.cancelSlot);
-    }
+    const cancelFlag = getCancelFlagView(msg.cancelSlot);
 
     // Apply slot registrations synchronously before any cancellation/await so
     // the worker's interned tables stay strictly in lockstep with the pool.
@@ -327,136 +536,34 @@ async function handleInboundMessage(msg: InboundMessage): Promise<void> {
       }
     }
 
-    let result: LintFileResult;
-    let fileTypes: ReturnType<WorkerTypeServices['file']> | undefined;
-    try {
-      const neededConfigKey =
-        msg.contextId === undefined
-          ? (msg.request.configKey ?? '')
-          : activePlan?.id === msg.contextId
-            ? activePlan.configKey
-            : undefined;
-      const loadedLazyConfig = await ensureConfigLoaded(
-        neededConfigKey,
-        cancelFlag,
-      );
-      if (loadedLazyConfig && neededConfigKey !== undefined && !closing) {
-        const loadedMsg: ConfigLoadedMessage = {
-          kind: 'config-loaded',
-          taskId: msg.taskId,
-          configKey: neededConfigKey,
-        };
-        parentPort!.postMessage(loadedMsg);
-      }
-      const context = resolveContext(msg);
-      if (typeof context === 'string') {
-        result = {
-          filePath: msg.request.filePath,
-          diagnostics: [],
-          fixes: [],
-          suggestionsCount: 0,
-          cancelled: false,
-          parseError: context,
-        };
-      } else {
-        let languageOptions = msg.request.languageOptions;
-        let settings = msg.request.settings;
-        let internError: string | undefined;
-        if (msg.contextId !== undefined) {
-          if (msg.languageOptionsId !== undefined) {
-            const shared = internedLanguageOptions[msg.languageOptionsId];
-            if (shared === undefined) {
-              internError = `worker: languageOptionsId ${msg.languageOptionsId} not registered`;
-            } else {
-              // Shallow 1-level copy per file with a genuine plain per-file
-              // `globals` object (never a Proxy, so `structuredClone` works)
-              // linked to the immutable backing snapshot so unmodified files
-              // hit scope-factory's pre-merged globals cache cleanly.
-              const sharedGlobals = shared.globals;
-              const sharedParserOptions = shared.parserOptions;
-              languageOptions = {
-                ...shared,
-                ...(sharedGlobals !== undefined &&
-                sharedGlobals !== null &&
-                typeof sharedGlobals === 'object'
-                  ? { globals: clonePlainGlobals(sharedGlobals) }
-                  : {}),
-                ...(sharedParserOptions !== undefined &&
-                sharedParserOptions !== null &&
-                typeof sharedParserOptions === 'object'
-                  ? {
-                      parserOptions:
-                        clonePlainJsonOrStructured(sharedParserOptions),
-                    }
-                  : {}),
-              };
-            }
-          }
-          if (internError === undefined && msg.settingsId !== undefined) {
-            const shared = internedSettings[msg.settingsId];
-            if (shared === undefined) {
-              internError = `worker: settingsId ${msg.settingsId} not registered`;
-            } else {
-              settings = clonePlainJsonOrStructured(shared);
-            }
-          }
-        }
-        if (internError !== undefined) {
-          result = {
-            filePath: msg.request.filePath,
-            diagnostics: [],
-            fixes: [],
-            suggestionsCount: 0,
-            cancelled: false,
-            parseError: internError,
-          };
-        } else {
-          if (msg.request.typeServices) {
-            checkFrameCancellation(cancelFlag);
-            if (!typeServices) {
-              const { WorkerTypeServices } =
-                await import('./type-service-worker.js');
-              checkFrameCancellation(cancelFlag);
-              if (closing) throw new FrameCancelled();
-              typeServices = new WorkerTypeServices(parentPort!, workerRpc);
-            }
-            checkFrameCancellation(cancelFlag);
-            if (closing) throw new FrameCancelled();
-            fileTypes = typeServices.file(
-              msg.request.typeServices,
-              msg.taskId,
-              cancelFlag,
-            );
-          }
-          const fileInput: CompactFileLintInput =
-            languageOptions !== msg.request.languageOptions ||
-            settings !== msg.request.settings ||
-            cancelFlag !== undefined
-              ? { ...msg.request, languageOptions, settings, cancelFlag }
-              : msg.request;
-          result = lintFileWithContext(fileInput, context, fileTypes?.services);
-        }
-      }
-    } catch (err) {
-      // The runner captures expected errors internally; this catch
-      // is purely belt-and-suspenders so a programming bug or broken
-      // plugin metadata getter doesn't kill the worker.
-      result = {
-        filePath: msg.request.filePath,
-        diagnostics: [],
-        fixes: [],
-        suggestionsCount: 0,
-        cancelled: err instanceof FrameCancelled,
-        parseError:
-          err instanceof FrameCancelled
-            ? undefined
-            : `worker exception: ${(err as Error)?.message ?? err}`,
-      };
-    } finally {
-      fileTypes?.close();
+    const neededConfigKey =
+      msg.contextId === undefined
+        ? (msg.request.configKey ?? '')
+        : activePlan?.id === msg.contextId
+          ? activePlan.configKey
+          : undefined;
+    const needsLazyConfig =
+      pendingConfigsByDir !== undefined &&
+      neededConfigKey !== undefined &&
+      !loadedPluginsByDir.has(neededConfigKey) &&
+      pendingConfigsByDir.has(neededConfigKey);
+    const needsTypeServicesImport =
+      msg.request.typeServices !== undefined && typeServices === undefined;
+
+    if (!needsLazyConfig && !needsTypeServicesImport) {
+      // Hot path: avoid Promise allocations and an await microtask hop on
+      // every file once configs and type services are already initialized.
+      runTaskSync(msg, cancelFlag);
+      return;
     }
-    const out: ResultMessage = { kind: 'result', taskId: msg.taskId, result };
-    if (!closing) parentPort!.postMessage(out);
+
+    void runTaskAsync(msg, cancelFlag, neededConfigKey).catch(
+      (err: unknown) => {
+        process.nextTick(() => {
+          throw err;
+        });
+      },
+    );
   }
 }
 

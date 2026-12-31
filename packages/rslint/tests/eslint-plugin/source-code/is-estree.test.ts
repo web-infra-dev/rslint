@@ -11,7 +11,11 @@
  */
 import { describe, test, expect } from 'rstack/test';
 
-import { createSourceCode } from '../../../src/eslint-plugin/source-code/source-code.js';
+import {
+  createSourceCode,
+  getEngineDisableDirectives,
+  getEngineInlineScopeConfig,
+} from '../../../src/eslint-plugin/source-code/source-code.js';
 import { buildLineStartOffsets } from '../../../src/languages/js/positions.js';
 import { makeScopeManagerFactory } from '../../../src/languages/js/scope-factory.js';
 import type { ESTreeNode } from '../../../src/languages/js/types.js';
@@ -802,5 +806,55 @@ describe('SourceCode lazy comments, backward cursors, padded slices, and scope c
     expect(fromData.isSpaceBetween(aTok, bTok)).toBe(
       withReuse.isSpaceBetween(aTok, bTok),
     );
+  });
+
+  test('class-based SourceCode shares prototype methods across instances and isolates engine directive state privately', () => {
+    const text1 =
+      '/* global Foo:writable */\n/* eslint-disable-next-line no-console */\nFoo();';
+    const text2 = 'const bar = 2;';
+    const sc1 = createSourceCode({
+      text: text1,
+      ast: mkSpanNode('Program', 0, text1.length, { body: [] }),
+      scopeManagerFactory: () => ({}),
+      parsedComments: [
+        { type: 'Block', value: ' global Foo:writable ', start: 0, end: 25 },
+        {
+          type: 'Block',
+          value: ' eslint-disable-next-line no-console ',
+          start: 26,
+          end: 65,
+        },
+      ],
+    });
+    const sc2 = createSourceCode({
+      text: text2,
+      ast: mkSpanNode('Program', 0, text2.length, { body: [] }),
+      scopeManagerFactory: () => ({}),
+    });
+
+    // Prototype methods and getters are shared across instances (no per-file closures).
+    expect(Object.getPrototypeOf(sc1)).toBe(Object.getPrototypeOf(sc2));
+    expect(Object.getPrototypeOf(sc1)).not.toBe(Object.prototype);
+    expect(sc1.getText).toBe(sc2.getText);
+    expect(sc1.getFirstToken).toBe(sc2.getFirstToken);
+    expect(sc1.getScope).toBe(sc2.getScope);
+    expect(Object.hasOwn(sc1, 'getText')).toBe(false);
+    expect(Object.hasOwn(sc1, 'lines')).toBe(false);
+    expect(Object.getOwnPropertySymbols(sc1)).toEqual([]);
+    expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(sc1))).toEqual(
+      [],
+    );
+
+    // Mutating public getAllComments() output cannot corrupt private engine directives/scope.
+    const publicComments = sc1.getAllComments();
+    publicComments[0].value = ' tampered ';
+    publicComments[1].value = ' tampered ';
+    expect(getEngineDisableDirectives(sc1)).toHaveLength(1);
+    expect(getEngineInlineScopeConfig(sc1).inlineGlobals?.Foo?.value).toBe(
+      'writable',
+    );
+    // Foreign non-SourceCodeImpl objects safely return empty engine state.
+    expect(getEngineDisableDirectives({} as typeof sc1)).toEqual([]);
+    expect(getEngineInlineScopeConfig({} as typeof sc1)).toEqual({});
   });
 });

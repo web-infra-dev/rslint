@@ -103,8 +103,16 @@ export async function createPluginLintHostWithRpc(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
   rpcChannel?: RpcChannelProvider,
+  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
 ): Promise<CliPluginLintHost> {
-  return createHost('native', configs, onLog, singleThreaded, rpcChannel);
+  return createHost(
+    'native',
+    configs,
+    onLog,
+    singleThreaded,
+    rpcChannel,
+    onPrewarmReady,
+  );
 }
 
 function toPublicWorkerResponse(
@@ -138,6 +146,7 @@ async function createHost(
   onLog?: WorkerPoolOptions['onLog'],
   singleThreaded?: boolean,
   rpcChannel?: RpcChannelProvider,
+  onPrewarmReady?: (prewarm: (expectedFiles: number) => void) => void,
 ): Promise<CliPluginLintHost> {
   // --singleThreaded caps both warmup and execution at one worker.
   const pool = new WorkerPool({
@@ -170,7 +179,20 @@ async function createHost(
     await rpcOpenPromise;
   };
   const types = new PluginTypeServices();
-  await pool.init();
+  const prewarm = (expectedFiles: number): void => {
+    if (closed) return;
+    pool.prewarm(expectedFiles);
+  };
+  const initPromise = pool.init();
+  try {
+    onPrewarmReady?.(prewarm);
+    await initPromise;
+  } catch (err) {
+    closed = true;
+    void initPromise.catch(() => undefined);
+    await pool.shutdown().catch(() => undefined);
+    throw err;
+  }
   return {
     async lint(req: NativeLintRequest, signal, attachments, transport) {
       if (req.retiredTypeServices?.length) {
@@ -239,10 +261,7 @@ async function createHost(
         signal?.removeEventListener('abort', onAbort);
       }
     },
-    prewarm(expectedFiles) {
-      if (closed) return;
-      pool.prewarm(expectedFiles);
-    },
+    prewarm,
     async shutdown() {
       closed = true;
       try {

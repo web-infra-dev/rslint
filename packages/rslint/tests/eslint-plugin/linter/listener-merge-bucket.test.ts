@@ -1608,4 +1608,30 @@ describe('visit — amortized cancelFlag polling', () => {
     expect(res.cancelled).toBe(true);
     expect(res.visitedNodes).toBeLessThan(256);
   });
+
+  test('empty listener map skips AST DFS in O(1) while still observing pre-cancellation', () => {
+    let bodyAccessed = false;
+    const ast = {
+      type: 'Program',
+      get body() {
+        bodyAccessed = true;
+        return [];
+      },
+    } as unknown as ESTreeNode;
+    const empty = mergeListeners([
+      { ruleName: 'empty-a', listeners: {} },
+      { ruleName: 'empty-b', listeners: {} },
+    ]);
+
+    expect(visit(ast, empty)).toEqual({ cancelled: false, visitedNodes: 0 });
+    expect(bodyAccessed).toBe(false);
+
+    const flag = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(flag, 0, 1);
+    expect(visit(ast, empty, { cancelFlag: flag })).toEqual({
+      cancelled: true,
+      visitedNodes: 0,
+    });
+    expect(bodyAccessed).toBe(false);
+  });
 });

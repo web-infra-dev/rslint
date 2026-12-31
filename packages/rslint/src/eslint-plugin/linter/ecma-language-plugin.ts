@@ -748,67 +748,72 @@ function lintFileBody(
       });
     }
   }
-  const fatalTypeServiceRules = new Set<string>();
-  const visitResult = visit(ast, mergedListeners, {
-    cancelFlag: fileInput.cancelFlag,
-    onListenerError: ({ ruleName, selector, node, err }) => {
-      if (err instanceof FrameCancelled) throw err;
-      const message = (err as Error)?.message ?? String(err);
-      if (isMissingTypeInfoError(err, message) && !hasTypedProgram()) {
-        return;
-      }
-      if (ruleName && isFatalTypeServiceError(err, message)) {
-        if (fatalTypeServiceRules.has(ruleName)) {
-          return;
-        }
-        fatalTypeServiceRules.add(ruleName);
-      }
-      // Structured rule-level attribution: write one ruleErrors entry
-      // per (rule, listener-throw). This is what surfaces in the
-      // per-file result back to Go and ultimately to the user's
-      // diagnostic stream — without it the user only sees stderr,
-      // which the LSP path doesn't even render.
-      //
-      // Stderr is still emitted as a dedup'd one-liner so a flood
-      // of identical (selector, errMsg) pairs doesn't drown the
-      // terminal during interactive runs. But ruleErrors is the
-      // authoritative channel: every throw lands there.
-      if (ruleName) {
-        ruleErrors.push({
-          rule: ruleName,
-          message: `listener for '${selector}' threw on ${node.type}: ${message}`,
-        });
-      }
-      const key = `${ruleName ?? '?'}::${selector}::${message.slice(0, 100)}`;
-      if (!_listenerErrorDedup.has(key)) {
-        // Capped insertion. Without the cap, a long-lived worker in
-        // an LSP session that lints many files with rotating errors
-        // accumulates the Set monotonically; entries are useless old
-        // (selector, errMsg) pairs that no longer reflect current
-        // user code. The cap discards a single oldest entry when full
-        // — FIFO via insertion order on Set (Set iterators yield
-        // insertion order per the spec) — which is fine since
-        // dedup is purely a stderr-spam guard, not a correctness
-        // contract.
-        if (_listenerErrorDedup.size >= LISTENER_ERROR_DEDUP_MAX) {
-          // `.values().next().value` on a Set<string> is already typed
-          // as `string | undefined`; no cast needed.
-          const oldest = _listenerErrorDedup.values().next().value;
-          if (oldest !== undefined) _listenerErrorDedup.delete(oldest);
-        }
-        _listenerErrorDedup.add(key);
-        // Plugin `console.*` is intentionally NOT monkey-patched in
-        // the worker (see `lint-worker.ts`). The host spawns the
-        // worker with `{ stdout: true, stderr: true }` and forwards
-        // both streams to `onLog`, so a plain `console.error` here
-        // reaches the host's log channel under both CLI and LSP
-        // without altering plugin-visible console behavior.
-        console.error(
-          `[ecma-language-plugin] ${ruleName ?? 'anonymous'} listener for ${selector} on ${node.type} threw: ${message}`,
-        );
-      }
-    },
-  });
+  let fatalTypeServiceRules: Set<string> | undefined;
+  const hasListeners =
+    mergedListeners.esqueryList.enter.length > 0 ||
+    mergedListeners.esqueryList.exit.length > 0;
+  const visitResult = hasListeners
+    ? visit(ast, mergedListeners, {
+        cancelFlag: fileInput.cancelFlag,
+        onListenerError: ({ ruleName, selector, node, err }) => {
+          if (err instanceof FrameCancelled) throw err;
+          const message = (err as Error)?.message ?? String(err);
+          if (isMissingTypeInfoError(err, message) && !hasTypedProgram()) {
+            return;
+          }
+          if (ruleName && isFatalTypeServiceError(err, message)) {
+            if (fatalTypeServiceRules?.has(ruleName)) {
+              return;
+            }
+            (fatalTypeServiceRules ??= new Set()).add(ruleName);
+          }
+          // Structured rule-level attribution: write one ruleErrors entry
+          // per (rule, listener-throw). This is what surfaces in the
+          // per-file result back to Go and ultimately to the user's
+          // diagnostic stream — without it the user only sees stderr,
+          // which the LSP path doesn't even render.
+          //
+          // Stderr is still emitted as a dedup'd one-liner so a flood
+          // of identical (selector, errMsg) pairs doesn't drown the
+          // terminal during interactive runs. But ruleErrors is the
+          // authoritative channel: every throw lands there.
+          if (ruleName) {
+            ruleErrors.push({
+              rule: ruleName,
+              message: `listener for '${selector}' threw on ${node.type}: ${message}`,
+            });
+          }
+          const key = `${ruleName ?? '?'}::${selector}::${message.slice(0, 100)}`;
+          if (!_listenerErrorDedup.has(key)) {
+            // Capped insertion. Without the cap, a long-lived worker in
+            // an LSP session that lints many files with rotating errors
+            // accumulates the Set monotonically; entries are useless old
+            // (selector, errMsg) pairs that no longer reflect current
+            // user code. The cap discards a single oldest entry when full
+            // — FIFO via insertion order on Set (Set iterators yield
+            // insertion order per the spec) — which is fine since
+            // dedup is purely a stderr-spam guard, not a correctness
+            // contract.
+            if (_listenerErrorDedup.size >= LISTENER_ERROR_DEDUP_MAX) {
+              // `.values().next().value` on a Set<string> is already typed
+              // as `string | undefined`; no cast needed.
+              const oldest = _listenerErrorDedup.values().next().value;
+              if (oldest !== undefined) _listenerErrorDedup.delete(oldest);
+            }
+            _listenerErrorDedup.add(key);
+            // Plugin `console.*` is intentionally NOT monkey-patched in
+            // the worker (see `lint-worker.ts`). The host spawns the
+            // worker with `{ stdout: true, stderr: true }` and forwards
+            // both streams to `onLog`, so a plain `console.error` here
+            // reaches the host's log channel under both CLI and LSP
+            // without altering plugin-visible console behavior.
+            console.error(
+              `[ecma-language-plugin] ${ruleName ?? 'anonymous'} listener for ${selector} on ${node.type} threw: ${message}`,
+            );
+          }
+        },
+      })
+    : visit(ast, mergedListeners, { cancelFlag: fileInput.cancelFlag });
   result.cancelled = visitResult.cancelled;
   if (result.cancelled) {
     // Discard partial diagnostics and fixes from a cancelled traversal.
