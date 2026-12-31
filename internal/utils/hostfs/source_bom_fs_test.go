@@ -1,4 +1,4 @@
-// cspell:ignore usetesting
+// cspell:ignore usetesting readattr
 package hostfs
 
 import (
@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1767,65 +1769,86 @@ func TestCachedBOMSourceFSHierarchicalRealpathParityAndEdgeCases(t *testing.T) {
 func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 	t.Parallel()
 
-	t.Run("sibling leaf files make zero underlying Realpath calls", func(t *testing.T) {
+	t.Run("canonical sibling leaf files amortize after threshold and zero-call when prewarmed", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
+		baseline := osvfs.FS()
+		canonDir := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(dir))).AsString()
 		const fileCount = 20
 		files := make([]tspath.RootedPath, fileCount)
 		for i := range fileCount {
-			p := writeTestFile(t, dir, fmt.Sprintf("f%02d.ts", i), []byte("export {};\n"))
-			files[i] = tspath.RootedPath(p)
+			writeTestFile(t, dir, fmt.Sprintf("f%02d.ts", i), []byte("export {};\n"))
+			files[i] = tspath.RootedPath(fmt.Sprintf("%s/f%02d.ts", canonDir, i))
 		}
 
-		spy := &hierarchicalRealpathSpyFS{FS: osvfs.FS()}
-		cached := &cachedBOMSourceFS{FS: spy, unifyStat: true, hierarchicalRealpath: true}
-		cached.reset(false)
+		// Cold canonical directory: first two lookups delegate directly (no eager ReadDir),
+		// third resolves parent dir + populates entries once, remaining 17 make 0 leaf Realpath calls.
+		coldSpy := &hierarchicalRealpathSpyFS{FS: baseline}
+		coldCached := &cachedBOMSourceFS{FS: coldSpy, unifyStat: true, hierarchicalRealpath: true}
+		coldCached.reset(false)
 
-		baseline := osvfs.FS()
 		for _, p := range files {
-			if got, want := cached.Realpath(p), baseline.Realpath(p); got != want {
-				t.Fatalf("Realpath(%q) = %q, want %q", p, got, want)
+			if got, want := coldCached.Realpath(p), baseline.Realpath(p); got != want {
+				t.Fatalf("cold Realpath(%q) = %q, want %q", p, got, want)
 			}
 		}
-
-		// Only the parent directory should have called underlying Realpath; zero leaf calls.
-		recorded := spy.recordedRealpathCalls()
-		if len(recorded) != 1 || recorded[0] != tspath.NormalizePath(dir) {
-			t.Fatalf("underlying Realpath calls = %v, want single parent dir [%q]", recorded, tspath.NormalizePath(dir))
+		wantColdCalls := []string{files[0].AsString(), files[1].AsString(), canonDir}
+		if recorded := coldSpy.recordedRealpathCalls(); !slices.Equal(recorded, wantColdCalls) {
+			t.Fatalf("cold underlying Realpath calls = %v, want %v", recorded, wantColdCalls)
 		}
-		if got := spy.entriesCalls.Load(); got != 1 {
-			t.Fatalf("GetAccessibleEntries calls = %d, want 1", got)
+		if got := coldSpy.entriesCalls.Load(); got != 1 {
+			t.Fatalf("cold GetAccessibleEntries calls = %d, want 1", got)
+		}
+
+		// Prewarmed canonical directory: 1 parent Realpath call, 0 leaf Realpath calls.
+		warmSpy := &hierarchicalRealpathSpyFS{FS: baseline}
+		warmCached := &cachedBOMSourceFS{FS: warmSpy, unifyStat: true, hierarchicalRealpath: true}
+		warmCached.reset(false)
+		_ = warmCached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(canonDir))
+		for _, p := range files {
+			if got, want := warmCached.Realpath(p), baseline.Realpath(p); got != want {
+				t.Fatalf("prewarmed Realpath(%q) = %q, want %q", p, got, want)
+			}
+		}
+		if recorded := warmSpy.recordedRealpathCalls(); len(recorded) != 1 || recorded[0] != canonDir {
+			t.Fatalf("prewarmed underlying Realpath calls = %v, want single parent dir [%q]", recorded, canonDir)
+		}
+		if got := warmSpy.entriesCalls.Load(); got != 1 {
+			t.Fatalf("prewarmed GetAccessibleEntries calls = %d, want 1", got)
 		}
 	})
 
-	t.Run("pre-walked nested tree resolves subdirectories and leaves with one root Realpath", func(t *testing.T) {
+	t.Run("pre-walked nested canonical tree resolves subdirectories and leaves with one root Realpath", func(t *testing.T) {
 		t.Parallel()
 
 		root := t.TempDir()
+		baseline := osvfs.FS()
+		canonRoot := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(root))).AsString()
 		deepDir := filepath.Join(root, "a", "b", "c")
 		if err := os.MkdirAll(deepDir, 0o755); err != nil {
 			t.Fatalf("mkdir deep: %v", err)
 		}
-		leaf1 := tspath.RootedPath(writeTestFile(t, deepDir, "one.ts", []byte("export const a = 1;\n")))
-		leaf2 := tspath.RootedPath(writeTestFile(t, deepDir, "two.ts", []byte("export const b = 2;\n")))
+		writeTestFile(t, deepDir, "one.ts", []byte("export const a = 1;\n"))
+		writeTestFile(t, deepDir, "two.ts", []byte("export const b = 2;\n"))
+		leaf1 := tspath.RootedPath(canonRoot + "/a/b/c/one.ts")
+		leaf2 := tspath.RootedPath(canonRoot + "/a/b/c/two.ts")
 
-		spy := &hierarchicalRealpathSpyFS{FS: osvfs.FS()}
+		spy := &hierarchicalRealpathSpyFS{FS: baseline}
 		cached := &cachedBOMSourceFS{FS: spy, unifyStat: true, hierarchicalRealpath: true}
 		cached.reset(false)
 
 		// Pre-populate GetAccessibleEntries as discovery/globbing does.
 		for _, d := range []string{
-			root,
-			filepath.Join(root, "a"),
-			filepath.Join(root, "a", "b"),
-			deepDir,
+			canonRoot,
+			canonRoot + "/a",
+			canonRoot + "/a/b",
+			canonRoot + "/a/b/c",
 		} {
-			_ = cached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(d)))
+			_ = cached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(d))
 		}
 		beforeEntries := spy.entriesCalls.Load()
 
-		baseline := osvfs.FS()
 		for _, p := range []tspath.RootedPath{leaf1, leaf2} {
 			if got, want := cached.Realpath(p), baseline.Realpath(p); got != want {
 				t.Fatalf("Realpath(%q) = %q, want %q", p, got, want)
@@ -1833,15 +1856,15 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 		}
 
 		recorded := spy.recordedRealpathCalls()
-		if len(recorded) != 1 || recorded[0] != tspath.NormalizePath(root) {
-			t.Fatalf("underlying Realpath calls = %v, want only root [%q]", recorded, tspath.NormalizePath(root))
+		if len(recorded) != 1 || recorded[0] != canonRoot {
+			t.Fatalf("underlying Realpath calls = %v, want only root [%q]", recorded, canonRoot)
 		}
 		if got := spy.entriesCalls.Load(); got != beforeEntries {
 			t.Fatalf("unexpected extra GetAccessibleEntries calls: %d -> %d", beforeEntries, got)
 		}
 	})
 
-	t.Run("symlinked parent dir resolves once and leaf files make zero Realpath calls", func(t *testing.T) {
+	t.Run("symlinked parent dir skips entries enumeration and caches exact Realpath", func(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
@@ -1857,7 +1880,6 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 		for i := range fileCount {
 			writeTestFile(t, target, fmt.Sprintf("m%02d.ts", i), []byte("export {};\n"))
 		}
-		// Add a leaf symlink inside target to verify it still falls back.
 		leafLink := filepath.Join(target, "alias.ts")
 		if err := os.Symlink(filepath.Join(target, "m00.ts"), leafLink); err != nil {
 			t.Skipf("file symlink unavailable: %v", err)
@@ -1875,21 +1897,28 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 				t.Fatalf("Realpath(%q) = %q, want %q", p, got, want)
 			}
 		}
-		if recorded := spy.recordedRealpathCalls(); len(recorded) != 1 || recorded[0] != normLinkDir {
-			t.Fatalf("underlying Realpath calls for regular leaves under symlink dir = %v, want [%q]", recorded, normLinkDir)
-		}
-
-		// Querying the symlink leaf must fall back to underlying Realpath once.
 		aliasPath := tspath.RootedPath(normLinkDir + "/alias.ts")
 		wantAlias := baseline.Realpath(aliasPath)
 		if got := cached.Realpath(aliasPath); got != wantAlias {
 			t.Fatalf("Realpath(alias) = %q, want %q", got, wantAlias)
 		}
+		// Non-canonical parent must never be enumerated via GetAccessibleEntries.
+		if got := spy.entriesCalls.Load(); got != 0 {
+			t.Fatalf("GetAccessibleEntries calls for symlinked parent = %d, want 0", got)
+		}
+		callsAfterCold := spy.realpathCalls.Load()
+		// Warm queries hit the path cache with zero underlying calls.
+		for i := range fileCount {
+			p := tspath.RootedPath(fmt.Sprintf("%s/m%02d.ts", normLinkDir, i))
+			if got, want := cached.Realpath(p), baseline.Realpath(p); got != want {
+				t.Fatalf("warm Realpath(%q) = %q, want %q", p, got, want)
+			}
+		}
 		if got := cached.Realpath(aliasPath); got != wantAlias {
 			t.Fatalf("warm Realpath(alias) = %q, want %q", got, wantAlias)
 		}
-		if recorded := spy.recordedRealpathCalls(); len(recorded) != 2 || recorded[1] != aliasPath.AsString() {
-			t.Fatalf("underlying Realpath calls after leaf symlink = %v, want [%q %q]", recorded, normLinkDir, aliasPath)
+		if got := spy.realpathCalls.Load(); got != callsAfterCold {
+			t.Fatalf("warm Realpath calls increased: %d -> %d", callsAfterCold, got)
 		}
 	})
 
@@ -1897,11 +1926,15 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 		t.Parallel()
 
 		dir := t.TempDir()
-		p1 := tspath.RootedPath(writeTestFile(t, dir, "a.ts", []byte("export {};\n")))
-		p2 := tspath.RootedPath(writeTestFile(t, dir, "b.ts", []byte("export {};\n")))
+		baseline := osvfs.FS()
+		canonDir := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(dir))).AsString()
+		writeTestFile(t, dir, "a.ts", []byte("export {};\n"))
+		writeTestFile(t, dir, "b.ts", []byte("export {};\n"))
+		p1 := tspath.RootedPath(canonDir + "/a.ts")
+		p2 := tspath.RootedPath(canonDir + "/b.ts")
 
 		// Non-OS wrapper via CachedFS(spy) keeps hierarchicalRealpath disabled.
-		customSpy := &hierarchicalRealpathSpyFS{FS: osvfs.FS()}
+		customSpy := &hierarchicalRealpathSpyFS{FS: baseline}
 		customCached := CachedFS(customSpy)
 		_ = customCached.Realpath(p1)
 		_ = customCached.Realpath(p2)
@@ -1912,15 +1945,16 @@ func TestCachedBOMSourceFSHierarchicalRealpathCallCounts(t *testing.T) {
 			t.Fatalf("CachedFS(customSpy) GetAccessibleEntries calls = %d, want 0", got)
 		}
 
-		// Nil Symlinks map disables the entries fast path even when hierarchicalRealpath is true.
-		nilSymSpy := &hierarchicalRealpathSpyFS{FS: osvfs.FS(), nilSymlinks: true}
+		// Nil Symlinks map disables the entries fast path even when entries are prewarmed.
+		nilSymSpy := &hierarchicalRealpathSpyFS{FS: baseline, nilSymlinks: true}
 		nilSymCached := &cachedBOMSourceFS{FS: nilSymSpy, unifyStat: true, hierarchicalRealpath: true}
 		nilSymCached.reset(false)
+		_ = nilSymCached.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(canonDir))
 		_ = nilSymCached.Realpath(p1)
 		_ = nilSymCached.Realpath(p2)
-		// 1 call for parent dir + 2 fallback calls for p1 and p2 because Symlinks == nil.
-		if got := nilSymSpy.realpathCalls.Load(); got != 3 {
-			t.Fatalf("nil-Symlinks Realpath calls = %d, want 3", got)
+		// Both p1 and p2 fall back directly to underlying Realpath because Symlinks == nil.
+		if got := nilSymSpy.realpathCalls.Load(); got != 2 {
+			t.Fatalf("nil-Symlinks Realpath calls = %d, want 2", got)
 		}
 	})
 }
@@ -2272,6 +2306,17 @@ func TestCachedBOMSourceFSRealpathUnsearchable0400Dir(t *testing.T) {
 	}
 }
 
+func testPlatformPathMax() int {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "netbsd", "openbsd", "dragonfly":
+		return 1024
+	case "linux":
+		return 4096
+	default:
+		return 1024
+	}
+}
+
 func TestCachedBOMSourceFSRealpathLongExpandedPathFallsBack(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -2281,7 +2326,7 @@ func TestCachedBOMSourceFSRealpathLongExpandedPathFallsBack(t *testing.T) {
 	root := t.TempDir()
 	baseline := osvfs.FS()
 	realRoot := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(root))).AsString()
-	limit := hierarchicalRealpathMaxBytes()
+	limit := testPlatformPathMax()
 
 	// Build a deeply nested physical directory close to PATH_MAX so realDeep
 	// itself is reachable, while realDeep + "/" + longName exceeds PATH_MAX.
@@ -2363,7 +2408,7 @@ func TestCachedBOMSourceFSRealpathOverlongInputSymlinkToShortTargetFallsBack(t *
 
 	root := t.TempDir()
 	baseline := osvfs.FS()
-	limit := hierarchicalRealpathMaxBytes()
+	limit := testPlatformPathMax()
 
 	// Create a short physical target directory and file.
 	shortTargetDir := filepath.Join(root, "t")
@@ -2412,14 +2457,6 @@ func TestCachedBOMSourceFSRealpathOverlongInputSymlinkToShortTargetFallsBack(t *
 	if delta := spy.realpathCalls.Load() - beforeCalls; delta != 1 {
 		t.Fatalf("overlong input path underlying Realpath calls = %d, want 1 (must bypass hierarchical shortcut)", delta)
 	}
-	if resolved, ok := joinVerifiedChild(
-		tspath.RootedPath(tspath.NormalizePath(shortTargetDir)),
-		tspath.RootedPath(normLinkDir),
-		overlongAlias,
-		longName,
-	); ok || resolved != "" {
-		t.Fatalf("joinVerifiedChild allowed overlong origPath (%d >= %d): (%q, %v)", len(overlongAlias), limit, resolved, ok)
-	}
 
 	// Verify NewCachedDiskFS parity on cold & warm lookups and OverlayVFS parity.
 	baseOverlay := NewOverlayVFS(baseline, map[string]string{
@@ -2460,5 +2497,235 @@ func TestCachedBOMSourceFSRealpathOverlongInputSymlinkToShortTargetFallsBack(t *
 				t.Fatalf("unexpected overlay hit when Realpath preserved overlong alias")
 			}
 		})
+	}
+}
+
+func TestCachedBOMSourceFSRealpathDarwinACLDenyReadAttr(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "darwin" || os.Geteuid() == 0 {
+		t.Skip("requires non-root macOS ACL support")
+	}
+	currentUser, err := user.Current()
+	if err != nil || currentUser.Username == "" {
+		t.Skipf("unable to determine current username: %v", err)
+	}
+
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatalf("mkdir real: %v", err)
+	}
+	realFile := writeTestFile(t, realDir, "file.ts", []byte("export const disk = 1;\n"))
+	realFileHost := filepath.FromSlash(realFile)
+	aliasDir := filepath.Join(dir, "alias")
+	if err := os.Symlink(realDir, aliasDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	aclRule := currentUser.Username + " deny readattr,read"
+	if out, err := exec.Command("chmod", "+a", aclRule, realFileHost).CombinedOutput(); err != nil {
+		t.Skipf("chmod +a ACL unsupported on temp volume: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() { _ = exec.Command("chmod", "-N", realFileHost).Run() })
+
+	baseline := osvfs.FS()
+	aliasFile := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir, "file.ts")))
+	aliasFilePath := tspath.RootedFilePathFromPath(aliasFile)
+	wantRealpath := baseline.Realpath(aliasFile)
+	if wantRealpath != aliasFile {
+		t.Skipf("host filesystem allowed readattr despite ACL (%q -> %q)", aliasFile, wantRealpath)
+	}
+
+	for _, preReadDir := range []bool{false, true} {
+		label := "cold"
+		if preReadDir {
+			label = "prewarmed-entries"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			disk := NewCachedDiskFS()
+			if preReadDir {
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(realDir)))
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(aliasDir)))
+			}
+			for pass := range 2 {
+				if got := disk.Realpath(aliasFile); got != aliasFile {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want unchanged %q", pass, aliasFile, got, aliasFile)
+				}
+			}
+			overlay := NewOverlayVFS(disk, map[string]string{
+				realFile: "export const overlay = 99;\n",
+			})
+			if overlay.FileExists(aliasFilePath) {
+				t.Fatalf("OverlayVFS.FileExists(%q) = true, want false", aliasFile)
+			}
+			if text, ok := overlay.ReadFile(aliasFilePath); ok || text != "" {
+				t.Fatalf("OverlayVFS.ReadFile(%q) = (%q, %v), want (\"\", false)", aliasFile, text, ok)
+			}
+		})
+	}
+}
+
+func TestCachedBOMSourceFSRealpathUncleanedSymlinkIntermediateENAMETOOLONG(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX uncleaned symlink target intermediate PATH_MAX")
+	}
+
+	root := t.TempDir()
+	baseline := osvfs.FS()
+	realRoot := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(root))).AsString()
+	limit := testPlatformPathMax()
+
+	// Build a canonical physical directory D whose final file path D/<longName>
+	// stays strictly below PATH_MAX, while an uncleaned symlink target prefix
+	// ("/private/.." on darwin or "/tmp/.." on linux) pushes the intermediate
+	// symlink expansion past PATH_MAX.
+	prefix := "/tmp/.."
+	if runtime.GOOS == "darwin" {
+		prefix = "/private/.."
+	}
+	const longNameLen = 67
+	deepDir := filepath.FromSlash(realRoot)
+	for i := 0; len(deepDir)+1+50+1+longNameLen < limit; i++ {
+		seg := fmt.Sprintf("d%02d_%s", i, strings.Repeat("p", 46))
+		deepDir = filepath.Join(deepDir, seg)
+	}
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatalf("mkdir deepDir (len=%d): %v", len(deepDir), err)
+	}
+	longName := strings.Repeat("z", longNameLen-3) + ".ts"
+	physFile := writeTestFile(t, deepDir, longName, []byte("export const phys = 1;\n"))
+	if len(physFile) >= limit {
+		t.Fatalf("test setup error: physical file len = %d, want < %d", len(physFile), limit)
+	}
+
+	uncleanedTarget := prefix + filepath.ToSlash(deepDir)
+	if len(uncleanedTarget)+1+len(longName) < limit {
+		// Pad one final short subdir so uncleaned intermediate reaches >= limit
+		// while final physFile stays < limit.
+		padLen := limit - (len(uncleanedTarget) + 1 + len(longName))
+		if padLen >= 1 && len(physFile)+1+padLen < limit {
+			deepDir = filepath.Join(deepDir, strings.Repeat("q", padLen))
+			if err := os.MkdirAll(deepDir, 0o755); err != nil {
+				t.Fatalf("mkdir padded deepDir: %v", err)
+			}
+			physFile = writeTestFile(t, deepDir, longName, []byte("export const phys = 1;\n"))
+			uncleanedTarget = prefix + filepath.ToSlash(deepDir)
+		}
+	}
+	aliasDir := filepath.Join(root, "u")
+	if err := os.Symlink(uncleanedTarget, aliasDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	aliasChild := tspath.RootedPath(tspath.NormalizePath(filepath.Join(aliasDir, longName)))
+	aliasChildFile := tspath.RootedFilePathFromPath(aliasChild)
+	wantRealpath := baseline.Realpath(aliasChild)
+	baseOverlay := NewOverlayVFS(baseline, map[string]string{
+		physFile: "export const overlay = 99;\n",
+	})
+	wantOverlayExists := baseOverlay.FileExists(aliasChildFile)
+	wantOverlayText, wantOverlayOK := baseOverlay.ReadFile(aliasChildFile)
+
+	for _, preReadDir := range []bool{false, true} {
+		label := "cold"
+		if preReadDir {
+			label = "prewarmed-entries"
+		}
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			disk := NewCachedDiskFS()
+			if preReadDir {
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(deepDir)))
+				_ = disk.GetAccessibleEntries(tspath.RootedDirectoryPathFromAbsolute(tspath.NormalizePath(aliasDir)))
+			}
+			for pass := range 2 {
+				if got := disk.Realpath(aliasChild); got != wantRealpath {
+					t.Fatalf("pass=%d Realpath(%q) = %q, want %q", pass, aliasChild, got, wantRealpath)
+				}
+			}
+			overlay := NewOverlayVFS(disk, map[string]string{
+				physFile: "export const overlay = 99;\n",
+			})
+			if got := overlay.FileExists(aliasChildFile); got != wantOverlayExists {
+				t.Fatalf("OverlayVFS.FileExists(%q) = %v, want %v", aliasChild, got, wantOverlayExists)
+			}
+			if gotText, gotOK := overlay.ReadFile(aliasChildFile); gotOK != wantOverlayOK || gotText != wantOverlayText {
+				t.Fatalf("OverlayVFS.ReadFile(%q) = (%q, %v), want (%q, %v)", aliasChild, gotText, gotOK, wantOverlayText, wantOverlayOK)
+			}
+		})
+	}
+}
+
+func TestCachedBOMSourceFSRealpathDefersColdDirectoryEnumeration(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	baseline := osvfs.FS()
+	canonDir := baseline.Realpath(tspath.RootedPath(tspath.NormalizePath(dir))).AsString()
+
+	// Populate a node_modules-like directory with many directory symlinks plus regular files.
+	pkgTarget := filepath.Join(dir, "pkg-target")
+	modDir := filepath.Join(dir, "node_modules")
+	if err := os.MkdirAll(pkgTarget, 0o755); err != nil {
+		t.Fatalf("mkdir pkgTarget: %v", err)
+	}
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatalf("mkdir node_modules: %v", err)
+	}
+	for i := range 100 {
+		link := filepath.Join(modDir, fmt.Sprintf("pkg-%03d", i))
+		if err := os.Symlink(pkgTarget, link); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+	}
+	const siblingCount = 10
+	siblings := make([]tspath.RootedPath, siblingCount)
+	canonModDir := canonDir + "/node_modules"
+	for i := range siblingCount {
+		writeTestFile(t, modDir, fmt.Sprintf("file-%02d.ts", i), []byte("export {};\n"))
+		siblings[i] = tspath.RootedPath(fmt.Sprintf("%s/file-%02d.ts", canonModDir, i))
+	}
+	otherFile := writeTestFile(t, dir, "other.ts", []byte("export {};\n"))
+
+	// 1. Single missing-file probe through OverlayVFS must NOT enumerate node_modules.
+	disk := NewCachedDiskFS()
+	overlay := NewOverlayVFS(disk, map[string]string{
+		otherFile: "export const virtual = 1;\n",
+	})
+	missingFile := tspath.RootedFilePathFromAbsolute(canonModDir + "/missing.ts")
+	if overlay.FileExists(missingFile) {
+		t.Fatalf("OverlayVFS.FileExists(%q) = true, want false", missingFile)
+	}
+	if _, ok := CachedAccessibleEntriesWithCompleteness(disk, tspath.RootedDirectoryPathFromAbsolute(canonModDir)); ok {
+		t.Fatal("single missing-file probe eagerly enumerated cold directory")
+	}
+
+	// 2. First two distinct cold Realpath calls trigger 0 GetAccessibleEntries calls;
+	// the third populates entries once and amortizes all remaining siblings with 0 Realpath calls.
+	spy := &hierarchicalRealpathSpyFS{FS: baseline}
+	cached := &cachedBOMSourceFS{FS: spy, unifyStat: true, hierarchicalRealpath: true}
+	cached.reset(false)
+
+	for i := range 2 {
+		if got, want := cached.Realpath(siblings[i]), baseline.Realpath(siblings[i]); got != want {
+			t.Fatalf("Realpath(%q) = %q, want %q", siblings[i], got, want)
+		}
+		if got := spy.entriesCalls.Load(); got != 0 {
+			t.Fatalf("after %d cold probes GetAccessibleEntries calls = %d, want 0", i+1, got)
+		}
+	}
+	for i := 2; i < siblingCount; i++ {
+		if got, want := cached.Realpath(siblings[i]), baseline.Realpath(siblings[i]); got != want {
+			t.Fatalf("Realpath(%q) = %q, want %q", siblings[i], got, want)
+		}
+	}
+	if got := spy.entriesCalls.Load(); got != 1 {
+		t.Fatalf("GetAccessibleEntries calls across %d siblings = %d, want 1", siblingCount, got)
+	}
+	// Underlying Realpath: siblings[0], siblings[1], and canonModDir once; 0 for siblings[2..9].
+	if got := spy.realpathCalls.Load(); got != 3 {
+		t.Fatalf("underlying Realpath calls across %d siblings = %d, want 3", siblingCount, got)
 	}
 }
