@@ -587,8 +587,13 @@ func VisitDescendants(node *ast.Node, visit func(*ast.Node) bool) {
 // synthesized from a JSDoc comment. Callers performing a depth-first walk can
 // prune the whole subtree as soon as this returns true; ordinary source nodes
 // do not require an ancestor walk.
+//
+// The kind range mirrors ast.IsJSDocNode directly so the Go compiler can inline
+// this predicate across hot AST walkers instead of calling the body-less
+// //go:linkname shim out of line.
 func IsJSDocSyntaxNode(node *ast.Node) bool {
-	return node != nil && (node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0 || ast.IsJSDocNode(node))
+	return node != nil && (node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0 ||
+		(node.Kind >= ast.KindFirstJSDocNode && node.Kind <= ast.KindLastJSDocNode))
 }
 
 // IsJSDocCommentSyntax reports whether node was parsed inside or reparsed from
@@ -781,7 +786,8 @@ func ESTreeModifierFlags(node *ast.Node) ast.ModifierFlags {
 // are references for scope-sensitive rules like no-undef and no-undefined.
 func IsInJSDocSyntax(node *ast.Node) bool {
 	for current := node; current != nil; current = current.Parent {
-		if current.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(current) {
+		if current.Flags&ast.NodeFlagsJSDoc != 0 ||
+			(current.Kind >= ast.KindFirstJSDocNode && current.Kind <= ast.KindLastJSDocNode) {
 			return true
 		}
 		if current.Kind == ast.KindSourceFile {
@@ -893,7 +899,8 @@ func IsImportTypeSyntaxInFile(sf *ast.SourceFile, node *ast.Node) bool {
 	if node == nil || node.Parent == nil {
 		return false
 	}
-	if sf == nil || node.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(node) {
+	if sf == nil || node.Flags&ast.NodeFlagsJSDoc != 0 ||
+		(node.Kind >= ast.KindFirstJSDocNode && node.Kind <= ast.KindLastJSDocNode) {
 		return IsImportTypeSyntax(node)
 	}
 	spans := getImportTypeSpans(sf)

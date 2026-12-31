@@ -363,14 +363,15 @@ func TestCachedCompleteReferencesNonMaterializing(t *testing.T) {
 	if got := CachedCompleteReferences(ctx); got != nil {
 		t.Fatalf("CachedCompleteReferences before any build = %v, want nil", got)
 	}
-	// Declarations and filtered reference requests must not satisfy CachedCompleteReferences.
+	// Declarations plus one filtered reference request (2 narrow builds) must
+	// not materialize completeReferences.
 	_ = Declarations(ctx)
 	if got := CachedCompleteReferences(ctx); got != nil {
 		t.Fatalf("CachedCompleteReferences after Declarations = %v, want nil", got)
 	}
 	_ = References(ctx, map[string]struct{}{"x": {}})
 	if got := CachedCompleteReferences(ctx); got != nil {
-		t.Fatalf("CachedCompleteReferences after filtered References = %v, want nil", got)
+		t.Fatalf("CachedCompleteReferences after Declarations + filtered References = %v, want nil", got)
 	}
 	// Complete reference build makes it immediately visible.
 	complete := References(ctx, nil)
@@ -386,6 +387,305 @@ func TestCachedCompleteReferencesNonMaterializing(t *testing.T) {
 	if (Provider{}).Context().SourceFile != nil {
 		t.Fatal("zero Provider.Context() must have nil SourceFile")
 	}
+}
+
+func TestReferencesAdaptivePromotion(t *testing.T) {
+	t.Run("single-rule laziness avoids over-building", func(t *testing.T) {
+		declCtx := cacheContext()
+		d1 := Declarations(declCtx)
+		d2 := Declarations(declCtx)
+		if d1 != d2 {
+			t.Fatal("repeated Declarations did not reuse cached graph")
+		}
+		if got := len(stateFor(declCtx).managers); got != 1 {
+			t.Fatalf("Declarations built %d graphs, want 1", got)
+		}
+		if CachedCompleteReferences(declCtx) != nil {
+			t.Fatal("Declarations alone must not promote to completeReferences")
+		}
+
+		refCtx := cacheContext()
+		r1 := References(refCtx, map[string]struct{}{"x": {}})
+		r2 := References(refCtx, map[string]struct{}{"x": {}})
+		if r1 != r2 {
+			t.Fatal("repeated identical filtered References did not reuse cached graph")
+		}
+		if Declarations(refCtx) != r1 {
+			t.Fatal("Declarations did not reuse filtered References graph")
+		}
+		if got := len(stateFor(refCtx).managers); got != 1 {
+			t.Fatalf("identical filtered References built %d graphs, want 1", got)
+		}
+		if CachedCompleteReferences(refCtx) != nil {
+			t.Fatal("single filtered References must not promote to completeReferences")
+		}
+		wantFiltered := scope.Build(refCtx.SourceFile, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"x": {}},
+		})
+		if !reflect.DeepEqual(r1, wantFiltered) {
+			t.Fatal("single filtered References differs from uncached filtered build")
+		}
+	})
+
+	t.Run("two filtered rules stay narrow without building full graph", func(t *testing.T) {
+		var source strings.Builder
+		source.WriteString("function f() { return arguments; }\nconst g = window;\n")
+		for i := range 50 {
+			name := "unrelated" + strconv.Itoa(i)
+			source.WriteString("const " + name + " = 1; " + name + ";\n")
+		}
+		ctx := rule.RuleContext{SourceFile: tsParser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/two_rules.ts", PathKey: "/two_rules.ts",
+		}, source.String(), core.ScriptKindTS)}.WithFileCache(rule.NewFileCache())
+
+		argumentsSet := map[string]struct{}{"arguments": {}}
+		globalSet := map[string]struct{}{"window": {}, "self": {}, "global": {}}
+
+		first := References(ctx, argumentsSet)
+		if got := len(first.References); got != 1 || first.References[0].Identifier.Text() != "arguments" {
+			t.Fatalf("first filtered build collected %d refs, want 1 (arguments)", got)
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("CachedCompleteReferences should be nil after 1st filtered References")
+		}
+
+		// Second distinct filtered miss (e.g. a 2-rule config) must stay narrow
+		// instead of collecting all unrelated references in the file.
+		second := References(ctx, globalSet)
+		if second == first {
+			t.Fatal("distinct filtered References reused incompatible filtered graph")
+		}
+		if got := len(second.References); got != 1 || second.References[0].Identifier.Text() != "window" {
+			t.Fatalf("second filtered build collected %d refs, want 1 (window only)", got)
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("CachedCompleteReferences must stay nil after 2 distinct filtered misses")
+		}
+		if got := len(stateFor(ctx).managers); got != 2 {
+			t.Fatalf("after 2 filtered misses built %d graphs, want 2", got)
+		}
+
+		// Repeating either already-cached name set hits exact cache without promoting.
+		if got := References(ctx, argumentsSet); got != first {
+			t.Fatal("repeated first filtered References did not hit exact cache")
+		}
+		if got := References(ctx, globalSet); got != second {
+			t.Fatal("repeated second filtered References did not hit exact cache")
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("exact cache hits must not promote to completeReferences")
+		}
+
+		// Third distinct miss promotes directly to completeReferences.
+		promoted := References(ctx, map[string]struct{}{"unrelated0": {}})
+		if promoted == first || promoted == second {
+			t.Fatal("third distinct miss did not build a promoted complete graph")
+		}
+		if got := CachedCompleteReferences(ctx); got != promoted {
+			t.Fatalf("CachedCompleteReferences after 3rd miss = %p, want %p", got, promoted)
+		}
+		if got := len(stateFor(ctx).managers); got != 3 {
+			t.Fatalf("after promotion built %d graphs, want 3", got)
+		}
+		wantComplete := scope.Build(ctx.SourceFile, scope.Options{CollectReferences: true})
+		if !reflect.DeepEqual(promoted, wantComplete) {
+			t.Fatal("promoted graph differs from complete scope.Build")
+		}
+		if len(promoted.References) != 52 {
+			t.Fatalf("promoted graph collected %d refs, want 52", len(promoted.References))
+		}
+
+		// Fourth distinct query hits the promoted graph with 0 additional builds.
+		if got := References(ctx, map[string]struct{}{"unrelated1": {}}); got != promoted {
+			t.Fatal("fourth distinct References did not reuse promoted graph")
+		}
+		if got := len(stateFor(ctx).managers); got != 3 {
+			t.Fatalf("total graphs built after 4th query = %d, want 3", got)
+		}
+	})
+
+	t.Run("promotes on third distinct miss after Declarations", func(t *testing.T) {
+		ctx := cacheContext()
+		decl := Declarations(ctx)
+		if got := len(stateFor(ctx).managers); got != 1 {
+			t.Fatalf("after Declarations built %d graphs, want 1", got)
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("CachedCompleteReferences should be nil after Declarations only")
+		}
+
+		// Second distinct build (first filtered References after Declarations) stays narrow.
+		filtered := References(ctx, map[string]struct{}{"x": {}})
+		if filtered == decl {
+			t.Fatal("References after Declarations reused declaration-only graph")
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("CachedCompleteReferences should remain nil after 2 narrow builds")
+		}
+		if got := len(stateFor(ctx).managers); got != 2 {
+			t.Fatalf("after Declarations + filtered References built %d graphs, want 2", got)
+		}
+		wantFiltered := scope.Build(ctx.SourceFile, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"x": {}},
+		})
+		if !reflect.DeepEqual(filtered, wantFiltered) {
+			t.Fatal("second narrow build differs from filtered scope.Build")
+		}
+
+		// Third distinct miss promotes to completeReferences.
+		promoted := References(ctx, map[string]struct{}{"missing": {}})
+		if promoted == decl || promoted == filtered {
+			t.Fatal("third distinct miss did not build a promoted complete graph")
+		}
+		if got := CachedCompleteReferences(ctx); got != promoted {
+			t.Fatalf("CachedCompleteReferences after promotion = %p, want %p", got, promoted)
+		}
+		if got := len(stateFor(ctx).managers); got != 3 {
+			t.Fatalf("after promotion built %d graphs, want 3", got)
+		}
+
+		wantComplete := scope.Build(ctx.SourceFile, scope.Options{CollectReferences: true})
+		if !reflect.DeepEqual(promoted, wantComplete) {
+			t.Fatal("promoted graph differs from complete scope.Build")
+		}
+
+		// All subsequent queries share the promoted complete graph with 0 additional builds.
+		if got := References(ctx, map[string]struct{}{"f": {}}); got != promoted {
+			t.Fatal("subsequent filtered References did not reuse promoted graph")
+		}
+		if got := References(ctx, map[string]struct{}{"x": {}}); got != promoted {
+			t.Fatal("re-queried filtered References did not reuse promoted graph")
+		}
+		if got := References(ctx, nil); got != promoted {
+			t.Fatal("complete References did not reuse promoted graph")
+		}
+		if got := Get(ctx, scope.Options{CollectReferences: true}); got != promoted {
+			t.Fatal("complete Get did not reuse promoted graph")
+		}
+		if got := Declarations(ctx); got != promoted {
+			t.Fatal("Declarations did not reuse promoted graph")
+		}
+		if got := len(stateFor(ctx).managers); got != 3 {
+			t.Fatalf("total graphs built = %d, want 3", got)
+		}
+	})
+
+	t.Run("explicit complete Get builds completeReferences immediately", func(t *testing.T) {
+		ctx := cacheContext()
+		complete := Get(ctx, scope.Options{CollectReferences: true})
+		if got := CachedCompleteReferences(ctx); got != complete {
+			t.Fatalf("CachedCompleteReferences after explicit complete Get = %p, want %p", got, complete)
+		}
+		if got := References(ctx, map[string]struct{}{"x": {}}); got != complete {
+			t.Fatal("filtered References did not reuse explicit complete Get")
+		}
+		if got := Declarations(ctx); got != complete {
+			t.Fatal("Declarations did not reuse explicit complete Get")
+		}
+		if got := len(stateFor(ctx).managers); got != 1 {
+			t.Fatalf("total graphs built = %d, want 1", got)
+		}
+	})
+
+	t.Run("IncludeJSDoc builds remain isolated from promotion", func(t *testing.T) {
+		ctx := cacheContext()
+		withJSDoc := Get(ctx, scope.Options{CollectReferences: true, IncludeJSDoc: true})
+		jsdocFilteredInitial := Get(ctx, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"x": {}},
+			IncludeJSDoc:      true,
+		})
+		if withJSDoc == jsdocFilteredInitial {
+			t.Fatal("distinct IncludeJSDoc builds collided")
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("IncludeJSDoc builds must not populate CachedCompleteReferences")
+		}
+
+		// Two prior IncludeJSDoc builds must NOT count toward nonJSDocBuilds;
+		// the 1st and 2nd non-JSDoc filtered requests must stay narrow.
+		first := References(ctx, map[string]struct{}{"x": {}})
+		if first == withJSDoc || first == jsdocFilteredInitial {
+			t.Fatal("References reused IncludeJSDoc graph")
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("IncludeJSDoc builds must not trigger promotion on 1st non-JSDoc References")
+		}
+		wantFirst := scope.Build(ctx.SourceFile, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"x": {}},
+		})
+		if !reflect.DeepEqual(first, wantFirst) {
+			t.Fatal("first non-JSDoc References after IncludeJSDoc differs from filtered build")
+		}
+
+		second := References(ctx, map[string]struct{}{"missing": {}})
+		if second == withJSDoc || second == jsdocFilteredInitial || second == first {
+			t.Fatal("second non-JSDoc References reused incompatible graph")
+		}
+		if CachedCompleteReferences(ctx) != nil {
+			t.Fatal("IncludeJSDoc builds must not trigger promotion on 2nd non-JSDoc References")
+		}
+		wantSecond := scope.Build(ctx.SourceFile, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"missing": {}},
+		})
+		if !reflect.DeepEqual(second, wantSecond) {
+			t.Fatal("second non-JSDoc References after IncludeJSDoc differs from filtered build")
+		}
+
+		// Third distinct non-JSDoc miss promotes to non-JSDoc completeReferences.
+		promoted := References(ctx, map[string]struct{}{"f": {}})
+		if promoted == withJSDoc || promoted == first || promoted == second {
+			t.Fatal("promoted graph must be a new non-JSDoc complete graph")
+		}
+		if got := CachedCompleteReferences(ctx); got != promoted {
+			t.Fatalf("CachedCompleteReferences = %p, want %p", got, promoted)
+		}
+
+		// Subsequent IncludeJSDoc Get remains isolated and does not overwrite completeReferences.
+		jsdocFiltered := Get(ctx, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"missing": {}},
+			IncludeJSDoc:      true,
+		})
+		if jsdocFiltered == promoted || jsdocFiltered == first || jsdocFiltered == second {
+			t.Fatal("filtered IncludeJSDoc Get collided with non-JSDoc graph")
+		}
+		if got := CachedCompleteReferences(ctx); got != promoted {
+			t.Fatalf("CachedCompleteReferences changed after IncludeJSDoc Get: got %p, want %p", got, promoted)
+		}
+	})
+
+	t.Run("uncached context behavior", func(t *testing.T) {
+		sf := cacheContext().SourceFile
+		uncached := rule.RuleContext{SourceFile: sf}
+		got := References(uncached, map[string]struct{}{"x": {}})
+		want := scope.Build(sf, scope.Options{
+			CollectReferences: true,
+			ReferenceNames:    map[string]struct{}{"x": {}},
+		})
+		if !reflect.DeepEqual(got, want) {
+			t.Fatal("uncached filtered References did not stay filtered")
+		}
+
+		// An explicit Provider retains its own fileState even on an uncached RuleContext.
+		provider := For(uncached)
+		_ = provider.Declarations()
+		second := provider.References(map[string]struct{}{"x": {}})
+		if provider.state.completeReferences != nil {
+			t.Fatal("Provider promoted prematurely on 2nd narrow build")
+		}
+		promoted := provider.References(map[string]struct{}{"missing": {}})
+		if promoted == second {
+			t.Fatal("Provider did not promote on 3rd distinct miss")
+		}
+		if provider.References(map[string]struct{}{"f": {}}) != promoted {
+			t.Fatal("Provider did not reuse promoted graph on uncached RuleContext")
+		}
+	})
 }
 
 func TestBlockFunctionsNilSourceFileReturnsEmpty(t *testing.T) {
