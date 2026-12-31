@@ -55,7 +55,10 @@ func CachedCompleteReferences(ctx rule.RuleContext) *scope.Manager {
 
 // Get returns the graph for the exact options.
 func (provider Provider) Get(options scope.Options) *scope.Manager {
-	key := keyFor(options)
+	return provider.getWithKey(options, keyFor(options))
+}
+
+func (provider Provider) getWithKey(options scope.Options, key managerKey) *scope.Manager {
 	if manager := provider.state.managers[key]; manager != nil {
 		return manager
 	}
@@ -81,11 +84,28 @@ func References(ctx rule.RuleContext, names map[string]struct{}) *scope.Manager 
 }
 
 // References returns a graph containing at least the requested names.
+// The first non-JSDoc scope build for a file stays lazy so single-rule runs
+// only collect the requested filtered names. Once a file already has a
+// non-JSDoc scope graph and hits a second distinct build miss, References
+// promotes directly to the complete reference graph so later Declarations,
+// References, CachedCompleteReferences, and complete Get queries share one
+// graph with no further scope.Build walks.
 func (provider Provider) References(names map[string]struct{}) *scope.Manager {
 	if provider.state.completeReferences != nil {
 		return provider.state.completeReferences
 	}
-	return provider.Get(scope.Options{CollectReferences: true, ReferenceNames: names})
+	if names == nil {
+		return provider.Get(scope.Options{CollectReferences: true})
+	}
+	opts := scope.Options{CollectReferences: true, ReferenceNames: names}
+	key := keyFor(opts)
+	if manager := provider.state.managers[key]; manager != nil {
+		return manager
+	}
+	if provider.state.declarations != nil {
+		return provider.Get(scope.Options{CollectReferences: true})
+	}
+	return provider.getWithKey(opts, key)
 }
 
 // Declarations returns a graph whose declaration tree is complete.
@@ -120,6 +140,15 @@ func keyFor(options scope.Options) managerKey {
 		return key
 	}
 	key.filtered = true
+	switch len(options.ReferenceNames) {
+	case 0:
+		return key
+	case 1:
+		for name := range options.ReferenceNames {
+			key.names = strconv.Quote(name)
+		}
+		return key
+	}
 	names := make([]string, 0, len(options.ReferenceNames))
 	for name := range options.ReferenceNames {
 		names = append(names, name)

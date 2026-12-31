@@ -232,6 +232,58 @@ export function f() {}
 	}
 }
 
+func TestIsJSDocSyntaxNodeParity(t *testing.T) {
+	t.Parallel()
+
+	if IsJSDocSyntaxNode(nil) {
+		t.Fatal("IsJSDocSyntaxNode(nil) = true, want false")
+	}
+	if IsInJSDocSyntax(nil) {
+		t.Fatal("IsInJSDocSyntax(nil) = true, want false")
+	}
+
+	// Verify exact bit-for-bit parity with ast.IsJSDocNode across every ast.Kind.
+	for kind := ast.Kind(0); kind <= ast.KindCount; kind++ {
+		plain := &ast.Node{Kind: kind}
+		want := ast.IsJSDocNode(plain)
+		if got := IsJSDocSyntaxNode(plain); got != want {
+			t.Fatalf("IsJSDocSyntaxNode(Kind=%d) = %v, want %v (ast.IsJSDocNode)", kind, got, want)
+		}
+		if got := IsInJSDocSyntax(plain); got != want {
+			t.Fatalf("IsInJSDocSyntax(Kind=%d) = %v, want %v (ast.IsJSDocNode)", kind, got, want)
+		}
+
+		withJSDocFlag := &ast.Node{Kind: kind, Flags: ast.NodeFlagsJSDoc}
+		if !IsJSDocSyntaxNode(withJSDocFlag) {
+			t.Fatalf("IsJSDocSyntaxNode(Kind=%d, NodeFlagsJSDoc) = false, want true", kind)
+		}
+		if !IsInJSDocSyntax(withJSDocFlag) {
+			t.Fatalf("IsInJSDocSyntax(Kind=%d, NodeFlagsJSDoc) = false, want true", kind)
+		}
+
+		withReparsedFlag := &ast.Node{Kind: kind, Flags: ast.NodeFlagsReparsed}
+		if !IsJSDocSyntaxNode(withReparsedFlag) {
+			t.Fatalf("IsJSDocSyntaxNode(Kind=%d, NodeFlagsReparsed) = false, want true", kind)
+		}
+	}
+
+	// Explicitly check range boundaries around KindFirstJSDocNode and KindLastJSDocNode.
+	for _, tc := range []struct {
+		kind ast.Kind
+		want bool
+	}{
+		{ast.KindFirstJSDocNode - 1, false},
+		{ast.KindFirstJSDocNode, true},
+		{ast.KindLastJSDocNode, true},
+		{ast.KindLastJSDocNode + 1, false},
+	} {
+		node := &ast.Node{Kind: tc.kind}
+		if got := IsJSDocSyntaxNode(node); got != tc.want {
+			t.Fatalf("IsJSDocSyntaxNode(Kind=%d) = %v, want %v", tc.kind, got, tc.want)
+		}
+	}
+}
+
 func TestIsNonReferenceIdentifier(t *testing.T) {
 	t.Parallel()
 
