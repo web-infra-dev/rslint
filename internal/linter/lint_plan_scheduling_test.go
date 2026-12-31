@@ -3976,6 +3976,9 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			u0 := adm.reserveLocked(1, 500, false, false)
 			u1 := adm.reserveLocked(1, 500, false, false)
 			adm.mu.Unlock()
+			if err := u0.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
 			mu.Lock()
 			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 11}
 			mu.Unlock()
@@ -4045,6 +4048,9 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			u0 := adm.reserveLocked(1, 500, false, false)
 			u1 := adm.reserveLocked(1, 500, false, false)
 			adm.mu.Unlock()
+			if err := u0.acquireCheckerMemory(t.Context(), 80*mib, 80*mib); err != nil {
+				t.Fatalf("acquireCheckerMemory: %v", err)
+			}
 			mu.Lock()
 			curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 350 * mib, gcCycles: 21}
 			mu.Unlock()
@@ -4663,314 +4669,47 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 		}
 	})
 
-	t.Run("release weight credits pooled ASTs only when dropped and avoids double-counting plugin floor", func(t *testing.T) {
-		t.Run("last owner of unshared pooled ASTs credits full net weight drop", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			var calls atomic.Int32
-			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
-			adm.mu.Lock()
-			adm.tracksPending = true
-			adm.pendingUnits = 1
-			hold := adm.reserveLocked(1, 350, false, false)
-			owner := adm.reserveLocked(1, 650, false, false)
-			adm.mu.Unlock()
-			defer hold.close()
-
-			asts := make([]*ast.SourceFile, 500)
-			for i := range asts {
-				asts[i] = &ast.SourceFile{}
-			}
-			owner.finishBuildWithASTs(650, asts)
-			if err := owner.acquireCheckerMemory(t.Context(), 55*mib, 55*mib); err != nil {
-				t.Fatalf("acquireCheckerMemory: %v", err)
-			}
+	t.Run("weight-only releases without checker bytes never trigger pipelined GC", func(t *testing.T) {
+		var sampleMu sync.Mutex
+		cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
 			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
-			sampleMu.Unlock()
-			owner.close()
-			adm.waitBackgroundGC()
-			if got := calls.Load(); got != 1 {
-				t.Fatalf("closing last owner of 500 unshared ASTs (650 net drop >= 600) triggered %d GCs, want 1", got)
-			}
-		})
+			defer sampleMu.Unlock()
+			return cur
+		}
+		var calls atomic.Int32
+		adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
+		adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
+		adm.mu.Lock()
+		adm.tracksPending = true
+		adm.pendingUnits = 1
+		hold := adm.reserveLocked(1, 350, false, false)
+		u := adm.reserveLocked(1, 650, false, false)
+		adm.mu.Unlock()
+		defer hold.close()
 
-		t.Run("five 60-weight units downgrading 60 to 60 credit 300 total, not 600", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			var calls atomic.Int32
-			adm := newProgramAdmissionWithCheckerBudget(4, 4, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
-			adm.mu.Lock()
-			adm.tracksPending = true
-			adm.pendingUnits = 1
-			hold := adm.reserveLocked(1, 840, false, false)
+		asts := make([]*ast.SourceFile, 500)
+		for i := range asts {
+			asts[i] = &ast.SourceFile{}
+		}
+		u.finishBuildWithASTs(650, asts)
+		if err := u.acquireCheckerMemory(t.Context(), 55*mib, 55*mib); err != nil {
+			t.Fatalf("acquireCheckerMemory: %v", err)
+		}
+		sampleMu.Lock()
+		cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
+		sampleMu.Unlock()
+		u.close()
+		adm.waitBackgroundGC()
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("closing 650-weight unit with only 55 MiB checker bytes triggered %d GCs, want 0", got)
+		}
+		adm.mu.Lock()
+		if got := adm.memUsedLocked(); got != 350 {
 			adm.mu.Unlock()
-			defer hold.close()
-
-			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 1}
-			sampleMu.Unlock()
-			for range 5 {
-				adm.mu.Lock()
-				u := adm.reserveLocked(1, 60, false, false)
-				adm.mu.Unlock()
-				u.downgradeAfterNative(1, 60)
-				u.close()
-			}
-			adm.waitBackgroundGC()
-			adm.mu.Lock()
-			credited := adm.releasedWeightSinceGC
-			adm.mu.Unlock()
-			if got := calls.Load(); got != 0 {
-				t.Fatalf("five 60->60 downgrades triggered %d GCs, want 0 (net drop 300 < 600)", got)
-			}
-			if credited != 300 {
-				t.Fatalf("releasedWeightSinceGC = %d, want 300", credited)
-			}
-		})
-
-		t.Run("plugin AST projection and syntax session teardown credit net weight drops", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() {})
-			adm.mu.Lock()
-			hold := adm.reserveLocked(1, 750, false, false)
-			u := adm.reserveLocked(1, 200, false, false)
-			adm.mu.Unlock()
-			defer hold.close()
-			defer u.close()
-
-			// 250 pooled plugin ASTs + 256 syntax parses (128 weight - 60 plugin floor = 68 net drop).
-			asts := make([]*ast.SourceFile, 250)
-			inputs := make([]EslintPluginFileInput, len(asts))
-			for i := range asts {
-				asts[i] = &ast.SourceFile{}
-				inputs[i] = EslintPluginFileInput{SourceFile: asts[i]}
-			}
-			u.beginPluginInputs(inputs)
-			u.downgradeAfterNativeWithRetainedASTs(1, 60, nil)
-			for range 256 {
-				u.recordSyntaxSessionParse()
-			}
-			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
-			sampleMu.Unlock()
-
-			adm.mu.Lock()
-			beforeProj := adm.memUsedLocked()
-			adm.mu.Unlock()
-			u.releasePluginInputASTs(asts)
-			adm.mu.Lock()
-			projDrop := beforeProj - adm.memUsedLocked()
-			adm.refreshLiveHeapLocked()
-			afterProjCredit := adm.releasedWeightSinceGC
-			beforeSyntax := adm.memUsedLocked()
-			adm.mu.Unlock()
-			if projDrop <= 0 || afterProjCredit != projDrop {
-				t.Fatalf("after releasePluginInputASTs: drop=%d credit=%d, want equal positive", projDrop, afterProjCredit)
-			}
-
-			u.releaseSyntaxSession()
-			adm.mu.Lock()
-			syntaxDrop := beforeSyntax - adm.memUsedLocked()
-			adm.refreshLiveHeapLocked()
-			afterSyntaxCredit := adm.releasedWeightSinceGC
-			adm.mu.Unlock()
-			if syntaxDrop != 68 || afterSyntaxCredit != projDrop+68 {
-				t.Fatalf("after releaseSyntaxSession: drop=%d credit=%d, want 68 and %d", syntaxDrop, afterSyntaxCredit, projDrop+68)
-			}
-		})
-
-		t.Run("closing unit excludes retained response ASTs from GC credit while freeing full budget", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			var calls atomic.Int32
-			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
-			adm.mu.Lock()
-			adm.tracksPending = true
-			adm.pendingUnits = 1
-			hold := adm.reserveLocked(1, 300, false, false)
-			u := adm.reserveLocked(1, 200, false, false)
-			adm.mu.Unlock()
-			defer hold.close()
-
-			// 1200 response ASTs = 600 weight units; plugin floor = 60.
-			// Total prevMemUsed = 300 + 60 + 600 = 960 >= 900 (memBudget*3/4).
-			responseASTs := make([]*ast.SourceFile, 1200)
-			for i := range responseASTs {
-				responseASTs[i] = &ast.SourceFile{}
-			}
-			u.downgradeAfterNativeWithRetainedASTs(1, 60, responseASTs)
-
-			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
-			sampleMu.Unlock()
-
-			u.close()
-			adm.waitBackgroundGC()
-			adm.mu.Lock()
-			remaining := adm.memUsedLocked()
-			credited := adm.releasedWeightSinceGC
-			adm.mu.Unlock()
-			if got := calls.Load(); got != 0 {
-				t.Fatalf("closing unit with 1200 retained response ASTs triggered %d GCs, want 0", got)
-			}
-			if credited != 60 {
-				t.Fatalf("releasedWeightSinceGC = %d, want 60 (response ASTs excluded)", credited)
-			}
-			if remaining != 300 {
-				t.Fatalf("memUsedLocked() after close = %d, want 300 (full reservation returned)", remaining)
-			}
-			runtime.KeepAlive(responseASTs)
-		})
-
-		t.Run("retainResponseASTs excludes response ASTs on direct program close without double-counting", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			var calls atomic.Int32
-			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
-			adm.mu.Lock()
-			adm.tracksPending = true
-			adm.pendingUnits = 1
-			hold := adm.reserveLocked(1, 300, false, false)
-			u := adm.reserveLocked(1, 500, false, false)
-			adm.mu.Unlock()
-			defer hold.close()
-
-			// 500 program ASTs: program weight = floor(500*7/8) = 437; retained weight = 250.
-			// Total with 213 private weight = 650 (above 600 threshold), net drop = 400 (below 600).
-			asts := make([]*ast.SourceFile, 500)
-			for i := range asts {
-				asts[i] = &ast.SourceFile{}
-			}
-			// Clone because finishBuildWithASTs takes ownership of asts and clears it on close.
-			responseASTs := slices.Clone(asts)
-			u.finishBuildWithASTs(650, asts)
-			adm.mu.Lock()
-			beforeRetain := adm.memUsedLocked()
-			adm.mu.Unlock()
-
-			u.retainResponseASTs(responseASTs)
-			adm.mu.Lock()
-			afterRetain := adm.memUsedLocked()
-			adm.mu.Unlock()
-			if afterRetain != beforeRetain {
-				t.Fatalf("retainResponseASTs changed live weight: %d -> %d", beforeRetain, afterRetain)
-			}
-
-			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
-			sampleMu.Unlock()
-
-			u.close()
-			adm.waitBackgroundGC()
-			adm.mu.Lock()
-			remaining := adm.memUsedLocked()
-			credited := adm.releasedWeightSinceGC
-			adm.mu.Unlock()
-			if got := calls.Load(); got != 0 {
-				t.Fatalf("direct close with 500 retained response ASTs triggered %d GCs, want 0", got)
-			}
-			if credited != 400 {
-				t.Fatalf("releasedWeightSinceGC = %d, want 400 (650 - 250 response ASTs)", credited)
-			}
-			if remaining != 300 {
-				t.Fatalf("memUsedLocked() after close = %d, want 300 (full reservation returned)", remaining)
-			}
-			runtime.KeepAlive(responseASTs)
-		})
-
-		t.Run("retainResponseASTs transfers private weight for checker-free batches without double-charging", func(t *testing.T) {
-			var sampleMu sync.Mutex
-			cur := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
-			sampler := func() heapSample {
-				sampleMu.Lock()
-				defer sampleMu.Unlock()
-				return cur
-			}
-			var calls atomic.Int32
-			adm := newProgramAdmissionWithCheckerBudget(4, 2, 1200, 256*mib)
-			adm.enableLiveHeapFeedback(64*mib, 96*mib, sampler, func() { calls.Add(1) })
-			adm.mu.Lock()
-			adm.tracksPending = true
-			adm.pendingUnits = 1
-			hold := adm.reserveLocked(1, 250, false, false)
-			u := adm.reserveLocked(1, 600, false, true)
-			adm.mu.Unlock()
-			defer hold.close()
-
-			asts := make([]*ast.SourceFile, 1200)
-			for i := range asts {
-				asts[i] = &ast.SourceFile{}
-			}
-			// Checker-free load keeps its 600 units in r.memWeight with no programASTs.
-			u.finishBuild(600)
-			adm.mu.Lock()
-			beforeRetain := adm.memUsedLocked()
-			adm.mu.Unlock()
-			if beforeRetain != 850 {
-				t.Fatalf("memUsedLocked() before retain = %d, want 850", beforeRetain)
-			}
-
-			u.retainResponseASTs(asts)
-			adm.mu.Lock()
-			afterRetain := adm.memUsedLocked()
-			adm.mu.Unlock()
-			if afterRetain != 850 {
-				t.Fatalf("memUsedLocked() after retain = %d, want 850 (no double-charge)", afterRetain)
-			}
-
-			sampleMu.Lock()
-			cur = heapSample{liveBytes: 180 * mib, objectsBytes: 180 * mib, gcCycles: 2}
-			sampleMu.Unlock()
-
-			u.close()
-			adm.waitBackgroundGC()
-			adm.mu.Lock()
-			afterClose := adm.memUsedLocked()
-			credited := adm.releasedWeightSinceGC
-			adm.mu.Unlock()
-			if got := calls.Load(); got != 0 {
-				t.Fatalf("closing checker-free unit with 1200 retained response ASTs triggered %d GCs, want 0", got)
-			}
-			if credited != 0 {
-				t.Fatalf("releasedWeightSinceGC = %d, want 0 (all ASTs transferred to response)", credited)
-			}
-			if afterClose != 250 {
-				t.Fatalf("memUsedLocked() after close = %d, want 250 (full reservation returned)", afterClose)
-			}
-			runtime.KeepAlive(asts)
-		})
+			t.Fatalf("memUsedLocked() after close = %d, want 350", got)
+		}
+		adm.mu.Unlock()
 	})
 
 	t.Run("two 35 MiB close-only releases after same GC preserve cumulative checker threshold", func(t *testing.T) {
