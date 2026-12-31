@@ -459,7 +459,7 @@ var PreferArrayFlatRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getFlatOptions(ctx, options)
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.gateNames...) {
 			return nil
 		}
 		functions := opts.functions

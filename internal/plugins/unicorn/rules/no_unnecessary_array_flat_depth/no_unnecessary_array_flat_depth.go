@@ -124,7 +124,7 @@ var NoUnnecessaryArrayFlatDepthRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-array-flat-depth",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "flat") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "flat") {
 			return nil
 		}
 		ruleCtx := ctx

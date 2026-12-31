@@ -1147,7 +1147,7 @@ func availableVariableName(ctx rule.RuleContext, varDecl *ast.Node, candidate st
 	// Fast path: when candidate is neither a global/ambient/TS-type/JSX binding
 	// nor present anywhere in the file, skip building the full scope graph.
 	if !isGlobalOrAmbientCollision(ctx, varDecl, isScript, candidate) &&
-		!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, candidate) {
+		!utils.SourceFileMayHaveIdentifierInContext(ctx, candidate) {
 		return candidate
 	}
 

@@ -1230,7 +1230,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 	if effectiveCreateClass == "" {
 		effectiveCreateClass = reactutil.DefaultReactCreateClass
 	}
-	if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, effectiveCreateClass) {
+	if utils.SourceFileMayHaveIdentifierInContext(ctx, effectiveCreateClass) {
 		listeners[ast.KindCallExpression] = func(node *ast.Node) {
 			call := node.AsCallExpression()
 			if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
@@ -1249,7 +1249,7 @@ func NoUnusedPropTypesRuleRun(ctx rule.RuleContext, optionsRaw []any) rule.RuleL
 	// hasPropTypesSegment only matches PropertyAccessExpression segments named
 	// `propTypes` (never computed element access), so files without that
 	// identifier can skip registering a BinaryExpression listener.
-	if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "propTypes") {
+	if utils.SourceFileMayHaveIdentifierInContext(ctx, "propTypes") {
 		listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 			bin := node.AsBinaryExpression()
 			if bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken {

@@ -20,7 +20,7 @@ var PreferGlobalThisRule = rule.Rule{
 	Name:   "unicorn/prefer-global-this",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "window", "self", "global") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "window", "self", "global") {
 			return nil
 		}
 		return rule.RuleListeners{rule.ListenerOnExit(ast.KindEndOfFile): func(*ast.Node) {

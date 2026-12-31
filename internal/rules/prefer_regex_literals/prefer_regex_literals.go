@@ -76,7 +76,7 @@ var PreferRegexLiteralsRule = rule.Rule{
 	Name:   "prefer-regex-literals",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp") {
 			return nil
 		}
 		state := &preferRegexLiteralsState{ctx: ctx, opts: parseOptions(options)}

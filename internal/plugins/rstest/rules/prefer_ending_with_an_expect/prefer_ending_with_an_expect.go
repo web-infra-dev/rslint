@@ -55,8 +55,8 @@ func functionLiteralArgument(argument *ast.Node) *ast.Node {
 // Both names have to be checked. Gating on `expect` alone switched the hook off
 // for a file that asserts only through `assert`, which left every resolved
 // `assert` binding unrecognized however well the analysis could resolve it.
-func sourceMayContainRstestAssertion(sourceFile *ast.SourceFile) bool {
-	return internalUtils.SourceFileMayHaveAnyIdentifier(sourceFile, "expect", "assert")
+func sourceMayContainRstestAssertion(ctx rule.RuleContext) bool {
+	return internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, "expect", "assert")
 }
 
 // rstestPropertyAssertion reports whether node is a Chai assertion that asserts
@@ -143,7 +143,7 @@ var PreferEndingWithAnExpectRule = shared.NewRule(shared.Config{
 		// same resolution rstest/expect-expect consumes so both rules agree on
 		// what an assertion is.
 		var isAssertion func(node *ast.Node) bool
-		if sourceMayContainRstestAssertion(ctx.SourceFile) {
+		if sourceMayContainRstestAssertion(ctx) {
 			isAssertion = func(node *ast.Node) bool {
 				return analysis.IsExpectCall(node) || analysis.IsAssertCall(node)
 			}

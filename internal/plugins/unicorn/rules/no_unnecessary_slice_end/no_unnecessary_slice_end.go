@@ -35,7 +35,7 @@ var (
 var NoUnnecessarySliceEndRule = rule.Rule{
 	Name: "unicorn/no-unnecessary-slice-end", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "slice") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "slice") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

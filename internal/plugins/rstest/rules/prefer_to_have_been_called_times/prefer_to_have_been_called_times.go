@@ -13,9 +13,9 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toHaveLength") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "mock") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "calls") {
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "toHaveLength") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "mock") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "calls") {
 			return nil
 		}
 		ruleCtx := ctx

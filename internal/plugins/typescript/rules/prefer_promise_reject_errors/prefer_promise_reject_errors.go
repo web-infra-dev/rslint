@@ -240,7 +240,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 		// Executor tracking requires a `new` expression; `new` is a reserved
 		// keyword and cannot appear via escapes in valid syntax. Skipping
 		// NewExpression on files without `new` avoids unused listener dispatch.
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "new") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "new") {
 			return rule.RuleListeners{
 				ast.KindCallExpression: r.onCallExpression,
 			}

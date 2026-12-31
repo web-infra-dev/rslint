@@ -96,10 +96,10 @@ var PreferObjectFromEntriesRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := resolveOptions(ctx, options)
-		hasForOf := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "of")
+		hasForOf := utils.SourceFileMayHaveIdentifierInContext(ctx, "for") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "of")
 		hasCall := len(opts.callGateNames) == 0 ||
-			utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.callGateNames...)
+			utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.callGateNames...)
 		if !hasForOf && !hasCall {
 			return nil
 		}

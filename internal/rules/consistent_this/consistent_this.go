@@ -87,7 +87,7 @@ var ConsistentThisRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := getOptions(ctx, options)
-		if len(opts.gateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.gateNames...) {
+		if len(opts.gateNames) > 0 && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.gateNames...) {
 			return nil
 		}
 		ruleCtx := ctx

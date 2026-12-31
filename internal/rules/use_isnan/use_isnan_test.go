@@ -7,6 +7,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/shim/core"
 	"github.com/microsoft/TypeScript/tsc/shim/parser"
 	"github.com/web-infra-dev/rslint/internal/plugins/typescript/rules/fixtures"
+	"github.com/web-infra-dev/rslint/internal/rule"
 	"github.com/web-infra-dev/rslint/internal/rule_tester"
 )
 
@@ -700,7 +701,7 @@ func TestSourceMayUseNaN(t *testing.T) {
 				FileName: "/source.ts",
 				PathKey:  "/source.ts",
 			}, testCase.code, core.ScriptKindTS)
-			if got := sourceMayUseNaN(sourceFile); got != testCase.want {
+			if got := sourceMayUseNaN(rule.RuleContext{SourceFile: sourceFile}); got != testCase.want {
 				t.Fatalf("sourceMayUseNaN() = %v, want %v", got, testCase.want)
 			}
 		})

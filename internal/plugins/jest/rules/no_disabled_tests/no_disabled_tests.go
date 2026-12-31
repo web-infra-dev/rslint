@@ -54,7 +54,7 @@ func isPendingCall(node *ast.Node, ctx rule.RuleContext) bool {
 var NoDisabledTestsRule = shared.NewRule(shared.Config{
 	Name: "jest/no-disabled-tests",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return utils.MayContainJestBlock(ctx) || internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "pending")
+		return utils.MayContainJestBlock(ctx) || internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "pending")
 	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := utils.GetJestCallAnalysis(ctx)

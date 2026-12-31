@@ -53,9 +53,9 @@ var NoAwaitInPromiseMethodsRule = rule.Rule{
 	Name:   "unicorn/no-await-in-promise-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, promiseMethods...) {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Promise") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "await") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, promiseMethods...) {
 			return nil
 		}
 		ruleCtx := ctx

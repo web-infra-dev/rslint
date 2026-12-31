@@ -17,7 +17,7 @@ var NoPathConcatRule = rule.Rule{
 	Name:   "node/no-path-concat",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasDirOrFile := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "__dirname", "__filename")
+		hasDirOrFile := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "__dirname", "__filename")
 		hasImportMeta := ctx.SourceFile.Flags&ast.NodeFlagsPossiblyContainsImportMeta != 0
 		if !hasDirOrFile && !hasImportMeta {
 			return nil

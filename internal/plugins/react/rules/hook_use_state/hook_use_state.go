@@ -280,7 +280,7 @@ var HookUseStateRule = rule.Rule{
 	Name:   "react/hook-use-state",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "useState") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "useState") {
 			return nil
 		}
 		ruleCtx := ctx

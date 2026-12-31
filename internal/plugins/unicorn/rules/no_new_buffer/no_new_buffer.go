@@ -21,7 +21,7 @@ var NoNewBufferRule = rule.Rule{
 	Name:   "unicorn/no-new-buffer",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Buffer") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Buffer") {
 			return nil
 		}
 		return rule.RuleListeners{

@@ -191,9 +191,9 @@ var NoRestrictedPathsRule = rule.Rule{
 				}
 			}
 		}, import_utils.VisitModulesOptions{
-			Commonjs:   true,
-			ESModule:   true,
-			SourceFile: ctx.SourceFile,
+			Commonjs: true,
+			ESModule: true,
+			Context:  ctx,
 		})
 	},
 }

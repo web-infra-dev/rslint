@@ -570,7 +570,7 @@ var NoConstantConditionRule = rule.Rule{
 			}
 
 			if !yieldChecked {
-				fileMayHaveYield = utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "yield")
+				fileMayHaveYield = utils.SourceFileMayHaveIdentifierInContext(ctx, "yield")
 				yieldChecked = true
 			}
 			if fileMayHaveYield && loopContainsYield(node) {

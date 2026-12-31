@@ -26,7 +26,7 @@ var NoControlRegexRule = rule.Rule{
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// Check source text before Globals.Access so files without RegExp
 		// do not trigger lazy inline global directive parsing.
-		mayCallRegExp := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp") &&
+		mayCallRegExp := utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp") &&
 			ctx.Globals.Access("RegExp").IsDeclared()
 		mayHaveRegexLiteral := ctx.SourceFile == nil || strings.IndexByte(ctx.SourceFile.Text(), '/') >= 0
 		if !mayCallRegExp && !mayHaveRegexLiteral {

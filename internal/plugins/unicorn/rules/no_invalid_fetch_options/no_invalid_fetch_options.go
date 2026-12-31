@@ -169,11 +169,11 @@ var NoInvalidFetchOptionsRule = rule.Rule{
 	Name:   "unicorn/no-invalid-fetch-options",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "body") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "body") {
 			return nil
 		}
-		hasFetch := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "fetch")
-		hasRequest := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Request")
+		hasFetch := utils.SourceFileMayHaveIdentifierInContext(ctx, "fetch")
+		hasRequest := utils.SourceFileMayHaveIdentifierInContext(ctx, "Request")
 		if !hasFetch && !hasRequest {
 			return nil
 		}

@@ -106,7 +106,7 @@ var NoInternalModulesRule = rule.Rule{
 			if violation {
 				ctx.ReportNode(source, rule.RuleMessage{Description: fmt.Sprintf(`Reaching to "%s" is not allowed.`, name)})
 			}
-		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true, SourceFile: ctx.SourceFile})
+		}, import_utils.VisitModulesOptions{Commonjs: true, ESModule: true, Context: ctx})
 	},
 }
 

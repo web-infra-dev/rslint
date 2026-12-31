@@ -19,7 +19,7 @@ var NoConditionalTestsRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestBlock(ctx) ||
-			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "if") {
+			!internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "if") {
 			return nil
 		}
 		ruleCtx := ctx

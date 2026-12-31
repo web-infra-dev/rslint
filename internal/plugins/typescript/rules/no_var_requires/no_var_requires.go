@@ -105,7 +105,7 @@ var NoVarRequiresRule = rule.CreateRule(rule.Rule{
 	Name:   "no-var-requires",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "require") {
 			return nil
 		}
 

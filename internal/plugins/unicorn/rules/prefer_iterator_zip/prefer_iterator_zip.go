@@ -18,9 +18,9 @@ var PreferIteratorZipRule = rule.Rule{
 	Name:   "unicorn/" + ruleName,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "let") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "for") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "let") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "length") {
 			return nil
 		}
 		ruleCtx := ctx

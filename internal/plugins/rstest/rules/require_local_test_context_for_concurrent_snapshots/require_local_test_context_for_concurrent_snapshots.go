@@ -39,7 +39,7 @@ var RequireLocalTestContextForConcurrentSnapshotsRule = rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, snapshotMatcherNames...) {
+			!internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, snapshotMatcherNames...) {
 			return nil
 		}
 		ruleCtx := ctx

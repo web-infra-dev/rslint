@@ -127,7 +127,7 @@ func parseOptions(options []any) consistentTypeImportsOptions {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "import") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "import") {
 		return nil
 	}
 	ruleCtx := ctx
@@ -195,7 +195,7 @@ func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	if guardDecoratorMetadata {
 		listeners[ast.KindDecorator] = func(*ast.Node) { hasDecorator = true }
 	}
-	if utils.SourceFileMayHaveJSX(ruleCtx.SourceFile) {
+	if utils.SourceFileMayHaveJSXInContext(ruleCtx) {
 		jsx := scopeanalysis.JSXRuntimeFor(ruleCtx)
 		if !jsx.Automatic {
 			listeners[ast.KindJsxElement] = func(node *ast.Node) { jsxSites = append(jsxSites, node) }

@@ -91,10 +91,10 @@ var RequireMockTypeParametersRule = rule.Rule{
 		}
 		opts := resolveOptions(ctx, rawOptions)
 		if opts.CheckImportFunctions {
-			if !internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, mockAndLoaderNames...) {
+			if !internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, mockAndLoaderNames...) {
 				return nil
 			}
-		} else if !internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, mockFactory) {
+		} else if !internalUtils.SourceFileMayHaveIdentifierInContext(ctx, mockFactory) {
 			return nil
 		}
 		ruleCtx := ctx

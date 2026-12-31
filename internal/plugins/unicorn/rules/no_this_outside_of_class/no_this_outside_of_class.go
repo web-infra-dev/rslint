@@ -23,7 +23,7 @@ var NoThisOutsideOfClassRule = rule.Rule{
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 		return nil
 	}
 	checkThis := func(node *ast.Node) {

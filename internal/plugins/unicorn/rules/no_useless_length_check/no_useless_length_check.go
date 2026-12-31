@@ -20,7 +20,7 @@ var NoUselessLengthCheckRule = rule.Rule{
 	Name:   "unicorn/no-useless-length-check",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "length") {
 			return nil
 		}
 		listeners := rule.RuleListeners{
@@ -52,7 +52,7 @@ var NoUselessLengthCheckRule = rule.Rule{
 				})
 			},
 		}
-		if utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "some", "every") {
+		if utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "some", "every") {
 			listeners[ast.KindBinaryExpression] = func(node *ast.Node) {
 				if !unicornutil.IsLogicalExpression(node) {
 					return

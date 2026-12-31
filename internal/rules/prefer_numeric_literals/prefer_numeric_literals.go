@@ -36,7 +36,7 @@ var PreferNumericLiteralsRule = rule.Rule{
 	Name:   "prefer-numeric-literals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parseInt") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "parseInt") {
 			return nil
 		}
 		ruleCtx := ctx

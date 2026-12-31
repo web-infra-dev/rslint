@@ -27,7 +27,7 @@ var NoArrayReverseRule = rule.Rule{
 	Name:   "unicorn/no-array-reverse",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "reverse") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "reverse") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

@@ -95,7 +95,7 @@ var NoInstanceofBuiltinsRule = rule.Rule{
 	Name:   "unicorn/no-instanceof-builtins",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "instanceof") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "instanceof") {
 			return nil
 		}
 		opts := getOptions(ctx, rawOptions)

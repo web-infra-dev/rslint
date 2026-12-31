@@ -381,7 +381,7 @@ var PreferRegExpExecRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "match") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "match") {
 			return nil
 		}
 		return buildListeners(ctx)

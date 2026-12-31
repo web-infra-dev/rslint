@@ -32,7 +32,7 @@ func (analysis *JestCallAnalysis) ensureFastRejectState() {
 		return
 	}
 	analysis.fastRejectOK = true
-	analysis.hasJestGlobals = internalUtils.SourceFileMayHaveIdentifier(analysis.ctx.SourceFile, JestGlobalsModule)
+	analysis.hasJestGlobals = internalUtils.SourceFileMayHaveIdentifierInContext(analysis.ctx, JestGlobalsModule)
 }
 
 func (analysis *JestCallAnalysis) hasGlobalAlias(name string) bool {

@@ -16,7 +16,7 @@ var NoNewRequireRule = rule.Rule{
 	Name:   "node/no-new-require",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "require") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

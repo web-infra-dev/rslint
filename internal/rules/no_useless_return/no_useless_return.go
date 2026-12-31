@@ -22,7 +22,7 @@ var NoUselessReturnRule = rule.Rule{
 	Name:   "no-useless-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "return") {
 			return nil
 		}
 

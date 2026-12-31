@@ -117,7 +117,7 @@ var NoUnassignedImportRule = rule.Rule{
 			if !ast.IsOptionalChain(source.Declaration()) && parent != nil && parent.Kind == ast.KindExpressionStatement && !isAllowed(source.Specifier().Text()) {
 				ctx.ReportNode(source.Declaration(), message)
 			}
-		}, import_utils.VisitModulesOptions{Commonjs: true, SourceFile: ctx.SourceFile})
+		}, import_utils.VisitModulesOptions{Commonjs: true, Context: ctx})
 		listeners[ast.KindImportDeclaration] = func(node *ast.Node) {
 			declaration := node.AsImportDeclaration()
 			if declaration.ImportClause != nil {

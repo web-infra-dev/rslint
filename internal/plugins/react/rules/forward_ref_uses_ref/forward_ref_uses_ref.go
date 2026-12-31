@@ -100,7 +100,7 @@ var ForwardRefUsesRefRule = rule.Rule{
 	Name:   "react/forward-ref-uses-ref",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "forwardRef") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "forwardRef") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -107,7 +107,7 @@ var PreferSetHasRule = rule.Rule{
 	Name:   "unicorn/prefer-set-has",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if ctx.Refs == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "includes") {
+		if ctx.Refs == nil || !utils.SourceFileMayHaveIdentifierInContext(ctx, "includes") {
 			return nil
 		}
 		opts := resolveOptions(ctx, rawOptions)

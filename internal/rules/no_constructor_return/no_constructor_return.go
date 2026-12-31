@@ -71,8 +71,8 @@ var NoConstructorReturnRule = rule.Rule{
 	Name:   "no-constructor-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "constructor") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "constructor") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "return") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -54,8 +54,8 @@ var NoAwaitInLoopRule = rule.Rule{
 	Name:   "no-await-in-loop",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "for", "while", "do") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "await") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "for", "while", "do") {
 			return nil
 		}
 		ruleCtx := ctx

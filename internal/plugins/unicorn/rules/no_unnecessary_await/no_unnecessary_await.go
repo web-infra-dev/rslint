@@ -15,7 +15,7 @@ var NoUnnecessaryAwaitRule = rule.Rule{
 	Name:   "unicorn/no-unnecessary-await",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "await") {
 			return nil
 		}
 		ruleCtx := ctx

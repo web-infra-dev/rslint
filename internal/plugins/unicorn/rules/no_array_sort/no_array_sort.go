@@ -26,7 +26,7 @@ var NoArraySortRule = rule.Rule{
 	Name:   "unicorn/no-array-sort",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "sort") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "sort") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

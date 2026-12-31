@@ -16,7 +16,7 @@ var VarsOnTopRule = rule.Rule{
 	Name:   "vars-on-top",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "var") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "var") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -464,7 +464,7 @@ var ObjectShorthandRule = rule.Rule{
 		applyConsistentAsNeeded := opts.apply == modeConsistentAsNeeded
 		trackLexical := opts.avoidExplicitReturnArrows && applyToMethods
 		isJSFile := ast.IsSourceFileJS(ctx.SourceFile)
-		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "arguments")
+		mayHaveArguments := trackLexical && utils.SourceFileMayHaveIdentifierInContext(ctx, "arguments")
 		var argRefsLoaded bool
 		var argRefsByNode map[*ast.Node]*scope.Reference
 		loadArgRef := func(node *ast.Node) *scope.Reference {

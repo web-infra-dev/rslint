@@ -471,8 +471,8 @@ var PreferRsMockedRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.Refs == nil ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, rstestUtils.RstestCoreImportModules...) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, restrictedMockTypeNames...) {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, rstestUtils.RstestCoreImportModules...) ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, restrictedMockTypeNames...) {
 			return nil
 		}
 		ruleCtx := ctx

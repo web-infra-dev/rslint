@@ -22,7 +22,7 @@ var NoLateEventControlRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		sf := ctx.SourceFile
-		if !utils.SourceFileMayHaveAnyIdentifier(sf, "preventDefault", "stopPropagation", "stopImmediatePropagation") &&
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "preventDefault", "stopPropagation", "stopImmediatePropagation") &&
 			(sf == nil || (len(sf.Diagnostics()) == 0 && len(sf.JSDocDiagnostics()) == 0 && strings.IndexByte(sf.Text(), '[') < 0)) {
 			return nil
 		}

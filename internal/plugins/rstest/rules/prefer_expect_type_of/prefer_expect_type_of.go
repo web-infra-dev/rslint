@@ -45,8 +45,8 @@ var PreferExpectTypeOfRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "typeof") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, typeofMatchers...) {
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "typeof") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, typeofMatchers...) {
 			return nil
 		}
 		ruleCtx := ctx

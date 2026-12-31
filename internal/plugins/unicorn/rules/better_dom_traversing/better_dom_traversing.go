@@ -17,9 +17,9 @@ var BetterDomTraversingRule = rule.Rule{
 	Name:   "unicorn/better-dom-traversing",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasChild := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "childNodes", "children")
-		hasParent := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parentElement")
-		hasSelector := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "querySelector")
+		hasChild := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "childNodes", "children")
+		hasParent := utils.SourceFileMayHaveIdentifierInContext(ctx, "parentElement")
+		hasSelector := utils.SourceFileMayHaveIdentifierInContext(ctx, "querySelector")
 		if !hasChild && !hasParent && !hasSelector {
 			return nil
 		}

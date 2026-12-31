@@ -42,7 +42,7 @@ var PreferStrictBooleanMatchersRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!internalUtils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, coercingMatcherNames...) {
+			!internalUtils.SourceFileMayHaveAnyIdentifierInContext(ctx, coercingMatcherNames...) {
 			return nil
 		}
 		ruleCtx := ctx

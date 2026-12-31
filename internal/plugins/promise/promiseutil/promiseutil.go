@@ -5,7 +5,7 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/web-infra-dev/rslint/internal/rule"
-	"github.com/web-infra-dev/rslint/internal/utils/sourceindex"
+	"github.com/web-infra-dev/rslint/internal/utils"
 )
 
 const skipTransparent = ast.OEKParentheses
@@ -132,7 +132,6 @@ const (
 var promiseStaticNames = [...]string{"all", "allSettled", "any", "race", "reject", "resolve"}
 
 type fileSignals struct {
-	idx      *sourceindex.SourceTextIndex
 	computed uint8
 	present  uint8
 }
@@ -143,16 +142,9 @@ func signalsForFile(ctx rule.RuleContext) *fileSignals {
 	})
 }
 
-func (s *fileSignals) index(ctx rule.RuleContext) *sourceindex.SourceTextIndex {
-	if s.idx == nil {
-		s.idx = sourceindex.For(ctx)
-	}
-	return s.idx
-}
-
 func (s *fileSignals) hasIdent(ctx rule.RuleContext, bit uint8, name string) bool {
 	if s.computed&bit == 0 {
-		if s.index(ctx).MayHaveIdentifier(name) {
+		if utils.SourceFileMayHaveIdentifierInContext(ctx, name) {
 			s.present |= bit
 		}
 		s.computed |= bit
@@ -162,7 +154,7 @@ func (s *fileSignals) hasIdent(ctx rule.RuleContext, bit uint8, name string) boo
 
 func (s *fileSignals) hasPromiseStatic(ctx rule.RuleContext) bool {
 	if s.computed&sigPromiseStatic == 0 {
-		if s.index(ctx).MayHaveAnyIdentifier(promiseStaticNames[:]...) {
+		if utils.SourceFileMayHaveAnyIdentifierInContext(ctx, promiseStaticNames[:]...) {
 			s.present |= sigPromiseStatic
 		}
 		s.computed |= sigPromiseStatic

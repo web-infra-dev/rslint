@@ -24,7 +24,7 @@ var NoUndefinedRule = rule.Rule{
 	Name:   "no-undefined",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "undefined") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "undefined") {
 			return nil
 		}
 		ruleCtx := ctx

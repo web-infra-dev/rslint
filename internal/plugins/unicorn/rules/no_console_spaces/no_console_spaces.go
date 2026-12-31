@@ -16,8 +16,8 @@ var NoConsoleSpacesRule = rule.Rule{
 	Name:   "unicorn/no-console-spaces",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "console") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "log", "debug", "info", "warn", "error") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "console") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "log", "debug", "info", "warn", "error") {
 			return nil
 		}
 		report := func(index int, method, position string) {

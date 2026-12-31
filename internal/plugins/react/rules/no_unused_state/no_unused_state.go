@@ -906,10 +906,10 @@ var NoUnusedStateRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		hasES6 := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "Component", "PureComponent")
-		hasES5 := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, createClass)
+		hasES6 := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Component", "PureComponent")
+		hasES5 := utils.SourceFileMayHaveIdentifierInContext(ctx, createClass)
 		if (!hasES6 && !hasES5) ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "state", "setState", "getInitialState") {
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "state", "setState", "getInitialState") {
 			return nil
 		}
 		ruleCtx := ctx

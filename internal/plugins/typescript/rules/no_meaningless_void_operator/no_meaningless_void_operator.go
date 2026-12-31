@@ -47,7 +47,7 @@ var NoMeaninglessVoidOperatorRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "void") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "void") {
 			return nil
 		}
 		return buildListeners(ctx, options)

@@ -21,7 +21,7 @@ var (
 var PreferDomNodeAppendRule = rule.Rule{
 	Name: "unicorn/prefer-dom-node-append", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "appendChild") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "appendChild") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

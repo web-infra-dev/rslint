@@ -17,7 +17,7 @@ var NoProcessEnvRule = rule.Rule{
 	Name:   "node/no-process-env",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "process") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "process") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

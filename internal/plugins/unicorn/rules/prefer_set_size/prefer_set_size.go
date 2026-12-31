@@ -22,7 +22,7 @@ var PreferSetSizeRule = rule.Rule{
 	Name:   "unicorn/prefer-set-size",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "length") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "length") {
 			return nil
 		}
 		return rule.RuleListeners{

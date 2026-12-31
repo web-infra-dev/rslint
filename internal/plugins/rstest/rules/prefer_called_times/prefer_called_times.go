@@ -32,7 +32,7 @@ var PreferCalledTimesRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !rstestUtils.MayContainRstestExpect(ctx) ||
-			!internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, calledOnceMatcher) {
+			!internalUtils.SourceFileMayHaveIdentifierInContext(ctx, calledOnceMatcher) {
 			return nil
 		}
 		ruleCtx := ctx

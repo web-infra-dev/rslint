@@ -70,7 +70,7 @@ var IdDenylistRule = rule.Rule{
 		if len(opts.denyList) == 0 {
 			return nil
 		}
-		if len(opts.names) > 0 && !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.names...) {
+		if len(opts.names) > 0 && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.names...) {
 			return nil
 		}
 		return buildListeners(ctx, opts)

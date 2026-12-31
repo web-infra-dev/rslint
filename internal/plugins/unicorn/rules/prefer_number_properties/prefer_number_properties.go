@@ -59,7 +59,7 @@ var PreferNumberPropertiesRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := resolveOptions(ctx, options)
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, trackedNamesForOptions(opts)...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, trackedNamesForOptions(opts)...) {
 			return nil
 		}
 		ruleCtx := ctx
@@ -97,7 +97,7 @@ var PreferNumberPropertiesRule = rule.Rule{
 				report(referenceFromNode(node, name))
 			},
 		}
-		if utils.SourceFileMayHaveMatchingIdentifier(ruleCtx.SourceFile, globalObjectNames, func(name string) bool {
+		if utils.SourceFileMayHaveMatchingIdentifierInContext(ruleCtx, globalObjectNames, func(name string) bool {
 			return ruleCtx.Globals.Access(name).IsDeclared()
 		}) {
 			checkMember := func(node *ast.Node) {

@@ -19,7 +19,7 @@ import (
 )
 
 func TestSourceMayUseArrayConstructor(t *testing.T) {
-	if !sourceMayUseArrayConstructor(nil) || !sourceMayUseArrayConstructor(&ast.SourceFile{}) {
+	if !sourceMayUseArrayConstructor(rule.RuleContext{}) || !sourceMayUseArrayConstructor(rule.RuleContext{SourceFile: &ast.SourceFile{}}) {
 		t.Fatal("missing parser identifier metadata must conservatively keep listeners")
 	}
 
@@ -44,7 +44,7 @@ func TestSourceMayUseArrayConstructor(t *testing.T) {
 				FileName: "/source.ts",
 				PathKey:  "/source.ts",
 			}, testCase.code, core.ScriptKindTS)
-			if got := sourceMayUseArrayConstructor(sourceFile); got != testCase.want {
+			if got := sourceMayUseArrayConstructor(rule.RuleContext{SourceFile: sourceFile}); got != testCase.want {
 				t.Fatalf("sourceMayUseArrayConstructor(%q) = %v, want %v", testCase.code, got, testCase.want)
 			}
 			listeners := NoArrayConstructorRule.Run(rule.RuleContext{SourceFile: sourceFile}, nil)

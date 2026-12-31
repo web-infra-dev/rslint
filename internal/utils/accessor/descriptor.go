@@ -14,6 +14,13 @@ func MayHavePropertyDescriptorCall(sourceFile *ast.SourceFile) bool {
 		utils.SourceFileMayHaveAnyIdentifier(sourceFile, "Object", "Reflect")
 }
 
+// MayHavePropertyDescriptorCallInContext is the adaptive file-cached equivalent
+// of [MayHavePropertyDescriptorCall].
+func MayHavePropertyDescriptorCallInContext(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "defineProperty", "defineProperties", "create") &&
+		utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "Object", "Reflect")
+}
+
 // IsPropertyDescriptor reports whether node is an ObjectLiteralExpression in a
 // property descriptor position of Object.defineProperty, Reflect.defineProperty,
 // Object.defineProperties, or Object.create.

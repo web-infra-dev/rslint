@@ -30,13 +30,13 @@ var NoChildrenPropRule = rule.Rule{
 			allowFunctions, _ = optsMap["allowFunctions"].(bool)
 		}
 
-		hasChildren := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "children")
+		hasChildren := utils.SourceFileMayHaveIdentifierInContext(ctx, "children")
 		if !allowFunctions && !hasChildren {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.
 		ruleCtx := ctx
-		hasCreateElement := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "createElement")
+		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "createElement")
 
 		// Mirrors upstream `isFunction`: the value must be an arrow / non-arrow
 		// function literal AND the allowFunctions option must be on. We unwrap

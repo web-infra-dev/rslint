@@ -105,7 +105,7 @@ var NoAsyncMockFactoryRule = rule.Rule{
 	Name:   "rstest/no-async-mock-factory",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayContainMockFactory(ctx.SourceFile) {
+		if !sourceMayContainMockFactory(ctx) {
 			return nil
 		}
 		scan := &fileScan{ctx: ctx, shadowed: utils.NewShadowCache(ctx.SourceFile)}
@@ -145,15 +145,16 @@ var NoAsyncMockFactoryRule = rule.Rule{
 // identifier spelled `rs` or `rstest` because that is how the build matches it.
 // So both names appear in any file with a reportable call, and the zero-alloc
 // pre-filter settles it without an AST walk.
-func sourceMayContainMockFactory(sourceFile *ast.SourceFile) bool {
+func sourceMayContainMockFactory(ctx rule.RuleContext) bool {
+	sourceFile := ctx.SourceFile
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
 	// Check the rarer mock API names before the short utility namespace names.
-	if !utils.SourceFileMayHaveAnyIdentifier(sourceFile, mockAPINames[:]...) {
+	if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, mockAPINames[:]...) {
 		return false
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, rstestUtils.UtilityNamespaceNames[:]...)
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, rstestUtils.UtilityNamespaceNames[:]...)
 }
 
 // fileScan carries the per-file memoization the three classification layers

@@ -38,7 +38,7 @@ var NoInvalidThisRule = rule.CreateRule(rule.Rule{
 })
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 		return nil
 	}
 	opts := no_invalid_this_core.ParseOptions(options)

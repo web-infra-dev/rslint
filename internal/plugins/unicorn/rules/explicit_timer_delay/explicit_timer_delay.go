@@ -23,7 +23,7 @@ var ExplicitTimerDelayRule = rule.Rule{
 	Name:   "unicorn/explicit-timer-delay",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "setTimeout", "setInterval") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "setTimeout", "setInterval") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

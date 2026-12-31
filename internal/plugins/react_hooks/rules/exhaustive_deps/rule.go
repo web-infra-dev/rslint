@@ -114,8 +114,7 @@ var ExhaustiveDepsRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := resolveOptions(ctx, options)
-		if opts.AdditionalHooks == nil && !utils.SourceFileMayHaveAnyIdentifier(
-			ctx.SourceFile,
+		if opts.AdditionalHooks == nil && !utils.SourceFileMayHaveAnyIdentifierInContext(ctx,
 			"useEffect",
 			"useLayoutEffect",
 			"useCallback",

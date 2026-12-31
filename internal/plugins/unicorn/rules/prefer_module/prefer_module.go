@@ -27,8 +27,8 @@ var PreferModuleRule = rule.Rule{
 			return nil
 		}
 		hasUseStrict := strings.Contains(ctx.SourceFile.Text(), "use strict")
-		hasReturn := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "return")
-		hasCommonJS := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, commonJSIdentifiers...)
+		hasReturn := utils.SourceFileMayHaveIdentifierInContext(ctx, "return")
+		hasCommonJS := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, commonJSIdentifiers...)
 		if !hasUseStrict && !hasReturn && !hasCommonJS {
 			return nil
 		}

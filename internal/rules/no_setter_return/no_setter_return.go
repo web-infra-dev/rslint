@@ -67,7 +67,7 @@ func isSetterFunction(node *ast.Node, ctx rule.RuleContext, checkDescriptor bool
 }
 
 func buildNoSetterReturnListeners(ctx rule.RuleContext) rule.RuleListeners {
-	mayHaveDescriptor := accessor.MayHavePropertyDescriptorCall(ctx.SourceFile)
+	mayHaveDescriptor := accessor.MayHavePropertyDescriptorCallInContext(ctx)
 	listeners := rule.RuleListeners{
 		ast.KindReturnStatement: func(node *ast.Node) {
 			ret := node.AsReturnStatement()
@@ -107,7 +107,7 @@ var NoSetterReturnRule = rule.Rule{
 	Name:   "no-setter-return",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "set") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "set") {
 			return nil
 		}
 		return buildNoSetterReturnListeners(ctx)

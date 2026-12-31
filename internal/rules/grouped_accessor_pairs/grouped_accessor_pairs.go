@@ -156,8 +156,8 @@ var GroupedAccessorPairsRule = rule.Rule{
 	Name:   "grouped-accessor-pairs",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "set") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "get") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "set") {
 			return nil
 		}
 		return buildGroupedAccessorPairsListeners(ctx, parseOptions(options))

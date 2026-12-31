@@ -18,7 +18,7 @@ var NoRestrictedRequireRule = rule.Rule{
 	Name:   "node/no-restricted-require",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if len(options) == 0 || !nodeutil.MayHaveRequire(ctx.SourceFile) {
+		if len(options) == 0 || !nodeutil.MayHaveRequireInContext(ctx) {
 			return nil
 		}
 		restrictions := nodeutil.ParseRestrictions(ctx, options)

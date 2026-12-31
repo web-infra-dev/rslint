@@ -138,9 +138,10 @@ func parseOptions(ctx rule.RuleContext, optionsList []any) parsedConfig {
 // or many custom globalObjects) skip upfront full-file scans and rely directly
 // on the shared linter identifier pass.
 func sourceMayUseRestrictedGlobal(
-	sourceFile *ast.SourceFile,
+	ctx rule.RuleContext,
 	restrictedGlobals map[string]globalEntry,
 ) bool {
+	sourceFile := ctx.SourceFile
 	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
 		return true
 	}
@@ -153,7 +154,7 @@ func sourceMayUseRestrictedGlobal(
 		buf[n] = name
 		n++
 	}
-	return utils.SourceFileMayHaveAnyIdentifier(sourceFile, buf[:n]...)
+	return utils.SourceFileMayHaveAnyIdentifierInContext(ctx, buf[:n]...)
 }
 
 // globalObjectTracker holds per-file declaration state for configured global
@@ -324,7 +325,7 @@ var NoRestrictedGlobalsRule = rule.Rule{
 			if canScanUpfront {
 				initialStates = stateBuf[:len(cfg.globalObjectNames)]
 				for idx, name := range cfg.globalObjectNames {
-					if utils.SourceFileMayHaveIdentifier(ctx.SourceFile, name) && ctx.Globals.Access(name).IsDeclared() {
+					if utils.SourceFileMayHaveIdentifierInContext(ctx, name) && ctx.Globals.Access(name).IsDeclared() {
 						initialStates[idx] = bindingDeclChecked | bindingDeclared
 						needTracker = true
 					} else {
@@ -339,7 +340,7 @@ var NoRestrictedGlobalsRule = rule.Rule{
 			}
 		}
 
-		if canScanUpfront && !needTracker && !sourceMayUseRestrictedGlobal(ctx.SourceFile, cfg.restrictedGlobals) {
+		if canScanUpfront && !needTracker && !sourceMayUseRestrictedGlobal(ctx, cfg.restrictedGlobals) {
 			return nil
 		}
 

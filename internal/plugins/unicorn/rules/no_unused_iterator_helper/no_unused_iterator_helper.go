@@ -104,7 +104,7 @@ var NoUnusedIteratorHelperRule = rule.Rule{
 	Name:   "unicorn/" + ruleName,
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "drop", "filter", "flatMap", "map", "take") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "drop", "filter", "flatMap", "map", "take") {
 			return nil
 		}
 

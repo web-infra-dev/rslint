@@ -161,8 +161,8 @@ func (checker *globalReferenceChecker) mayShadow(name string) bool {
 // access. Every match requires an Identifier, StringLiteral, or
 // NoSubstitutionTemplateLiteral whose normalized value is "NaN", which
 // SourceFileMayHaveIdentifier covers without walking the AST.
-func sourceMayUseNaN(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveIdentifier(sourceFile, "NaN")
+func sourceMayUseNaN(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, "NaN")
 }
 
 func isComparisonOperator(kind ast.Kind) bool {
@@ -302,7 +302,7 @@ var UseIsNaNRule = rule.Rule{
 	Name:   "use-isnan",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !sourceMayUseNaN(ctx.SourceFile) {
+		if !sourceMayUseNaN(ctx) {
 			return nil
 		}
 		return buildListeners(ctx, options)

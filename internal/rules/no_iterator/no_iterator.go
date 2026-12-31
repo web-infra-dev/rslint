@@ -11,7 +11,7 @@ var NoIteratorRule = rule.Rule{
 	Name:   "no-iterator",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "__iterator__") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "__iterator__") {
 			return nil
 		}
 		ruleCtx := ctx

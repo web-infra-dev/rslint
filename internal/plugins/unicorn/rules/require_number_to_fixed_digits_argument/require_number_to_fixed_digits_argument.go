@@ -68,7 +68,7 @@ var RequireNumberToFixedDigitsArgumentRule = rule.Rule{
 	Name:   "unicorn/require-number-to-fixed-digits-argument",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "toFixed") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "toFixed") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

@@ -44,7 +44,7 @@ var PreferThenCatchRule = rule.Rule{
 	Name:   "unicorn/prefer-then-catch",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "then") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "then") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

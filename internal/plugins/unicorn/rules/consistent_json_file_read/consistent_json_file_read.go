@@ -37,8 +37,8 @@ var ConsistentJSONFileReadRule = rule.Rule{
 	Name:   "unicorn/" + name,
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "parse") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "parse") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "JSON") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

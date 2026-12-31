@@ -39,7 +39,7 @@ var NoUnsafeStringReplacementRule = rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "replace", "replaceAll") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "replace", "replaceAll") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

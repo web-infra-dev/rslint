@@ -93,7 +93,7 @@ var NoObjectConstructorRule = rule.Rule{
 	Name:   "no-object-constructor",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Object") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Object") {
 			return nil
 		}
 		ruleCtx := ctx

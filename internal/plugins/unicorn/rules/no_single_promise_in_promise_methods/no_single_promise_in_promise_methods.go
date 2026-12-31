@@ -23,8 +23,8 @@ var NoSinglePromiseInPromiseMethodsRule = rule.Rule{
 	Name:   "unicorn/no-single-promise-in-promise-methods",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") ||
-			!utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "all", "any", "race") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Promise") ||
+			!utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "all", "any", "race") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

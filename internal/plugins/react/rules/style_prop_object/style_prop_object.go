@@ -41,8 +41,8 @@ var StylePropObjectRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		hasJSX := reactutil.SourceFileMayHaveJSXInContext(ctx)
-		hasCreateElement := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "createElement")
-		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "style") {
+		hasCreateElement := utils.SourceFileMayHaveIdentifierInContext(ctx, "createElement")
+		if (!hasJSX && !hasCreateElement) || !utils.SourceFileMayHaveIdentifierInContext(ctx, "style") {
 			return nil
 		}
 		ruleCtx := ctx

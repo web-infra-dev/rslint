@@ -22,9 +22,9 @@ var PreferResponseStaticJSONRule = rule.Rule{
 	Name:   "unicorn/prefer-response-static-json",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "stringify") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Response") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "JSON") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "stringify") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "Response") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "JSON") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

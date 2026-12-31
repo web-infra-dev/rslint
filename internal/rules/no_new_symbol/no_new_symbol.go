@@ -11,7 +11,7 @@ var NoNewSymbolRule = rule.Rule{
 	Name:   "no-new-symbol",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Symbol") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Symbol") {
 			return nil
 		}
 		ruleCtx := ctx

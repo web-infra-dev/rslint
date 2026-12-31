@@ -306,8 +306,8 @@ var NoAccessStateInSetstateRule = rule.Rule{
 		// Every report path requires both a `this.setState(...)` (or
 		// `this.#setState(...)`) call and a `this.state` / `{ state } = this`
 		// reference in the same file.
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "setState") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "setState") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "state") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

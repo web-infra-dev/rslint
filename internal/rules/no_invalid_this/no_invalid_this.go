@@ -140,14 +140,14 @@ func engineOptions(ctx rule.RuleContext, opts Options, honorES3JSDirectives bool
 // `this` parameter and `accessor` class fields that typescript-eslint's
 // wrapper was originally written to add on top of an older core rule.
 func BuildListeners(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 		return nil
 	}
 	return BuildListenersChecked(ctx, eo)
 }
 
 // BuildListenersChecked builds the `this`-validity listeners assuming the
-// caller has already checked utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this").
+// caller has already checked utils.SourceFileMayHaveIdentifierInContext(ctx, "this").
 func BuildListenersChecked(ctx rule.RuleContext, eo EngineOptions) rule.RuleListeners {
 	sf := ctx.SourceFile
 
@@ -223,7 +223,7 @@ func BuildListenersChecked(ctx rule.RuleContext, eo EngineOptions) rule.RuleList
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 		return nil
 	}
 	opts := ParseOptions(options)

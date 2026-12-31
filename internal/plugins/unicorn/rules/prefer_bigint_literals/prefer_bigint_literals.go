@@ -25,7 +25,7 @@ var PreferBigIntLiteralsRule = rule.Rule{
 	Name:   "unicorn/prefer-bigint-literals",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "BigInt") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "BigInt") {
 			return nil
 		}
 		if ctx.LanguageOptions.EffectiveECMAVersion() < 2020 || !ctx.Globals.Access("BigInt").IsDeclared() {

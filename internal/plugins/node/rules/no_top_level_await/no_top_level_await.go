@@ -22,7 +22,7 @@ var NoTopLevelAwaitRule = rule.Rule{
 	Name:   "node/no-top-level-await",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "await") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "await") {
 			return nil
 		}
 		var opts map[string]any

@@ -11,13 +11,13 @@ import (
 )
 
 type RstestCallAnalysis struct {
-	ctx         rule.RuleContext
+	ctx              rule.RuleContext
 	firstIdentifiers *testFramework.FirstIdentifierCache
-	candidates  map[string]rstestCandidateKind
-	fnCalls     map[*ast.Node]*ParsedRstestFnCall
-	expectCalls map[*ast.Node]*ParsedRstestExpectCall
-	isExpect    map[*ast.Node]bool
-	expectRoots map[*ast.Symbol]rstestExpectRoot
+	candidates       map[string]rstestCandidateKind
+	fnCalls          map[*ast.Node]*ParsedRstestFnCall
+	expectCalls      map[*ast.Node]*ParsedRstestExpectCall
+	isExpect         map[*ast.Node]bool
+	expectRoots      map[*ast.Symbol]rstestExpectRoot
 	// isAssert and assertRoots mirror isExpect and expectRoots for Rstest's
 	// Chai `assert` global, which rules that treat it as an assertion must
 	// resolve through the same bindings as `expect`.
@@ -358,7 +358,7 @@ func (analysis *RstestCallAnalysis) collectExpectCustomization() {
 		// Without any Rstest identifier or specifier, the only way this file
 		// can still reach Rstest's expect is a folded dynamic import such as
 		// `import('@rstest/' + 'core')`.
-		if !internalUtils.SourceFileMayHaveIdentifier(analysis.ctx.SourceFile, "import") {
+		if !internalUtils.SourceFileMayHaveIdentifierInContext(analysis.ctx, "import") {
 			return
 		}
 	} else {

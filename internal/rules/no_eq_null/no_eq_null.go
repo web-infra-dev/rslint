@@ -12,7 +12,7 @@ var NoEqNullRule = rule.Rule{
 	Name:   "no-eq-null",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "null") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "null") {
 			return nil
 		}
 		ruleCtx := ctx

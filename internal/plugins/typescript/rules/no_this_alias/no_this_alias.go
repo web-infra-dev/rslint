@@ -153,7 +153,7 @@ var NoThisAliasRule = rule.CreateRule(rule.Rule{
 	Name:   "no-this-alias",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "this") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "this") {
 			return nil
 		}
 		return buildListeners(ctx, options)

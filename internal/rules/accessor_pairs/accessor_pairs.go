@@ -227,7 +227,7 @@ func checkTypeMembers(ctx rule.RuleContext, members []*ast.Node, opts Options) {
 }
 
 func buildAccessorPairsListeners(ctx rule.RuleContext, opts Options) rule.RuleListeners {
-	mayHaveDescriptor := accessor.MayHavePropertyDescriptorCall(ctx.SourceFile)
+	mayHaveDescriptor := accessor.MayHavePropertyDescriptorCallInContext(ctx)
 
 	listeners := rule.RuleListeners{
 		ast.KindObjectLiteralExpression: func(node *ast.Node) {
@@ -267,15 +267,15 @@ var AccessorPairsRule = rule.Rule{
 		opts := parseOptions(options)
 		switch {
 		case opts.SetWithoutGet && opts.GetWithoutSet:
-			if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "set", "get") {
+			if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "set", "get") {
 				return nil
 			}
 		case opts.SetWithoutGet:
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "set") {
+			if !utils.SourceFileMayHaveIdentifierInContext(ctx, "set") {
 				return nil
 			}
 		case opts.GetWithoutSet:
-			if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "get") {
+			if !utils.SourceFileMayHaveIdentifierInContext(ctx, "get") {
 				return nil
 			}
 		default:

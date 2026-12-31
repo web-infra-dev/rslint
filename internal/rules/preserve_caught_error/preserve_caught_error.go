@@ -460,8 +460,8 @@ var PreserveCaughtErrorRule = rule.Rule{
 	Name:   "preserve-caught-error",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "catch") ||
-			!utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "throw") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "catch") ||
+			!utils.SourceFileMayHaveIdentifierInContext(ctx, "throw") {
 			return nil
 		}
 		ruleCtx := ctx

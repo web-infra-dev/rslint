@@ -79,7 +79,7 @@ var NoRequireImportsRule = rule.CreateRule(rule.Rule{
 	Name:   "no-require-imports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "require") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "require") {
 			return nil
 		}
 

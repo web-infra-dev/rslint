@@ -111,7 +111,7 @@ var PreferArrayFindRule = rule.Rule{
 	Name:   "unicorn/prefer-array-find",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "filter") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "filter") {
 			return nil
 		}
 		ruleCtx := ctx
@@ -421,7 +421,7 @@ func checkFilterResultVariable(ctx rule.RuleContext, varDecl *ast.Node, filterCa
 	if hasWithBetween(varDecl, declContainer) {
 		return
 	}
-	if declContainer != nil && utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "eval") && hasDirectEval(declContainer) {
+	if declContainer != nil && utils.SourceFileMayHaveIdentifierInContext(ctx, "eval") && hasDirectEval(declContainer) {
 		return
 	}
 	isHoistedVar := varDecl.Parent != nil && varDecl.Parent.Flags&ast.NodeFlagsBlockScoped == 0

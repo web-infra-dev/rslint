@@ -34,8 +34,8 @@ var PreferStringRawRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		hasBackslash := strings.IndexByte(ctx.SourceFile.Text(), '\\') >= 0
-		hasStringRaw := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "raw") &&
-			utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "String")
+		hasStringRaw := utils.SourceFileMayHaveIdentifierInContext(ctx, "raw") &&
+			utils.SourceFileMayHaveIdentifierInContext(ctx, "String")
 		if !hasBackslash && !hasStringRaw {
 			return nil
 		}

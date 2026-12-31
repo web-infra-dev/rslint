@@ -45,7 +45,7 @@ var NoDangerWithChildrenRule = rule.Rule{
 	Name:   "react/no-danger-with-children",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "dangerouslySetInnerHTML") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "dangerouslySetInnerHTML") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

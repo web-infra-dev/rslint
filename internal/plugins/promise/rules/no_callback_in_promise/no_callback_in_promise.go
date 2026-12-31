@@ -170,7 +170,7 @@ var NoCallbackInPromiseRule = rule.Rule{
 			return nil
 		}
 		opts := getOptions(ctx, options)
-		if !opts.TimeoutsErr && (len(opts.ActiveCallbacks) == 0 || !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, opts.ActiveCallbacks...)) {
+		if !opts.TimeoutsErr && (len(opts.ActiveCallbacks) == 0 || !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, opts.ActiveCallbacks...)) {
 			return nil
 		}
 		ruleCtx := ctx

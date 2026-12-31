@@ -45,7 +45,7 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, wrapperObjectTypeNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, wrapperObjectTypeNames...) {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

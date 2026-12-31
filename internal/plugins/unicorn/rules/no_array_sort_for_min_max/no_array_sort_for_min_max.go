@@ -22,11 +22,11 @@ var NoArraySortForMinMaxRule = rule.Rule{
 	Name:   "unicorn/no-array-sort-for-min-max",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, sortMethods...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, sortMethods...) {
 			return nil
 		}
 		hasBracket := strings.IndexByte(ctx.SourceFile.Text(), '[') >= 0
-		hasAt := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "at")
+		hasAt := utils.SourceFileMayHaveIdentifierInContext(ctx, "at")
 		if !hasBracket && !hasAt {
 			return nil
 		}

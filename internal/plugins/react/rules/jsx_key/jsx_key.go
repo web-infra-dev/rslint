@@ -43,9 +43,9 @@ var JsxKeyRule = rule.Rule{
 		// isChildrenToArrayCall only matches `Children.toArray(...)` or
 		// `<pragma>.Children.toArray(...)`, so files missing either identifier
 		// can never enter Children.toArray.
-		hasChildrenToArray := utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "toArray") &&
-			utils.SourceFileMayHaveIdentifier(ruleCtx.SourceFile, "Children")
-		hasMapOrFrom := utils.SourceFileMayHaveAnyIdentifier(ruleCtx.SourceFile, "map", "from")
+		hasChildrenToArray := utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "toArray") &&
+			utils.SourceFileMayHaveIdentifierInContext(ruleCtx, "Children")
+		hasMapOrFrom := utils.SourceFileMayHaveAnyIdentifierInContext(ruleCtx, "map", "from")
 
 		var reactPragma string
 		var missingIterKeyUsePragDesc string

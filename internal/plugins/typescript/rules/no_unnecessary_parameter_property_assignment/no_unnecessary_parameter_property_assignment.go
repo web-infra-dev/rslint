@@ -67,7 +67,7 @@ func classBodyStart(classNode *ast.Node) int {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "constructor") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "constructor") {
 		return nil
 	}
 	// Copy after early exit so ctx does not escape on the fast path.

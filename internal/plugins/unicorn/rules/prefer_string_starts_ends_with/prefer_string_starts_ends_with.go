@@ -33,8 +33,8 @@ var PreferStringStartsEndsWithRule = rule.Rule{
 	Name:   "unicorn/prefer-string-starts-ends-with",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		hasTest := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "test")
-		hasIndexOrSlice := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "indexOf", "slice")
+		hasTest := utils.SourceFileMayHaveIdentifierInContext(ctx, "test")
+		hasIndexOrSlice := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "indexOf", "slice")
 		if !hasTest && !hasIndexOrSlice {
 			return nil
 		}

@@ -276,7 +276,7 @@ var SortImportsRule = rule.Rule{
 	Name:   "sort-imports",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "import") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "import") {
 			return nil
 		}
 		opts := getOptions(ctx, rawOptions)

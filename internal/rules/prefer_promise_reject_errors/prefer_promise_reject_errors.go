@@ -70,7 +70,7 @@ var PreferPromiseRejectErrorsRule = rule.Rule{
 	Name:   "prefer-promise-reject-errors",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "Promise") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "Promise") {
 			return nil
 		}
 		ruleCtx := ctx

@@ -62,8 +62,8 @@ func parseOptions(rawOptions []any) options {
 // The rule only fires inside a `new Promise(...)` executor, so files without
 // `Promise` can skip every listener without walking the AST. Stay conservative
 // for direct callers that do not provide parser metadata.
-func sourceMayUsePromise(sourceFile *ast.SourceFile) bool {
-	return utils.SourceFileMayHaveIdentifier(sourceFile, promiseName)
+func sourceMayUsePromise(ctx rule.RuleContext) bool {
+	return utils.SourceFileMayHaveIdentifierInContext(ctx, promiseName)
 }
 
 // isVoidExpression mirrors upstream expressionIsVoid. tsgo gives `void x` its
@@ -241,7 +241,7 @@ var NoPromiseExecutorReturnRule = rule.Rule{
 	Name:   "no-promise-executor-return",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !sourceMayUsePromise(ctx.SourceFile) {
+		if !sourceMayUsePromise(ctx) {
 			return nil
 		}
 		// `new Promise(...)` can only be the built-in executor call when the

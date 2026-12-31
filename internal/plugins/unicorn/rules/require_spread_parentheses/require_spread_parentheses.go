@@ -62,7 +62,7 @@ func runRule(ctx rule.RuleContext, parseSourceFile sourceFileParser) rule.RuleLi
 	if !sf.IsDeclarationFile && sf.ScriptKind != core.ScriptKindJSON &&
 		ctx.LanguageOptions.EffectiveSourceType() == "module" &&
 		strings.IndexByte(sf.Text(), '[') >= 0 &&
-		utils.SourceFileMayHaveIdentifier(sf, "await") &&
+		utils.SourceFileMayHaveIdentifierInContext(ctx, "await") &&
 		fileHasPendingComputedKeyAwait(sf) {
 		walkModuleStatements(ctx, sf, parseSourceFile, nil)
 		return nil
@@ -101,7 +101,7 @@ func reparseGoal(ctx rule.RuleContext) (forceModule bool, ok bool) {
 	if !wantModule && !isForcedOrJSXModuleIndicator(sf) {
 		return false, false
 	}
-	if !utils.SourceFileMayHaveIdentifier(sf, "await") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "await") {
 		return false, false
 	}
 	// Skip reparse when `await` only appeared in comments/strings/templates,

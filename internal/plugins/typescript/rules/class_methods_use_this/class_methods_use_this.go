@@ -92,7 +92,7 @@ type stackEntry struct {
 }
 
 func run(ctx rule.RuleContext, options []any) rule.RuleListeners {
-	if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "class") {
+	if !utils.SourceFileMayHaveIdentifierInContext(ctx, "class") {
 		return nil
 	}
 	var opts ruleOptions

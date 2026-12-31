@@ -329,13 +329,12 @@ var NoDeprecatedRule = rule.Rule{
 	Name:   "react/no-deprecated",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasLifecycle := utils.SourceFileMayHaveAnyIdentifier(
-			ctx.SourceFile,
+		hasLifecycle := utils.SourceFileMayHaveAnyIdentifierInContext(ctx,
 			"componentWillMount",
 			"componentWillReceiveProps",
 			"componentWillUpdate",
 		)
-		hasDeprecatedAPI := utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, deprecatedAPINames...)
+		hasDeprecatedAPI := utils.SourceFileMayHaveAnyIdentifierInContext(ctx, deprecatedAPINames...)
 		if !hasLifecycle && !hasDeprecatedAPI {
 			return nil
 		}

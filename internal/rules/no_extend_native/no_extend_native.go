@@ -100,7 +100,7 @@ var NoExtendNativeRule = rule.Rule{
 	Name:   "no-extend-native",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "prototype") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "prototype") {
 			return nil
 		}
 		ruleCtx := ctx

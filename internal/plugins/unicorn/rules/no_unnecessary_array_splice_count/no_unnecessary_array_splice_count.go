@@ -21,7 +21,7 @@ var (
 var NoUnnecessaryArraySpliceCountRule = rule.Rule{
 	Name: "unicorn/no-unnecessary-array-splice-count", Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "splice", "toSpliced") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "splice", "toSpliced") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

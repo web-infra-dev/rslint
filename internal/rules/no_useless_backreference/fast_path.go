@@ -29,7 +29,7 @@ func consumeProbeBudget(budget *int) bool {
 func (cache *regExpConstructorCache) hasRegExpName(ctx rule.RuleContext) bool {
 	if !cache.hasRegExpNameChecked {
 		cache.hasRegExpNameChecked = true
-		cache.hasRegExpNameValue = utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "RegExp")
+		cache.hasRegExpNameValue = utils.SourceFileMayHaveIdentifierInContext(ctx, "RegExp")
 	}
 	return cache.hasRegExpNameValue
 }

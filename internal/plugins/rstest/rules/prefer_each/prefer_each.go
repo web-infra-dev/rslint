@@ -12,7 +12,7 @@ import (
 var PreferEachRule = shared.NewRule(shared.Config{
 	Name: "rstest/prefer-each",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return rstestUtils.MayContainRstestFnCall(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "for")
+		return rstestUtils.MayContainRstestFnCall(ctx) && internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "for")
 	},
 	// @rstest/playwright has no `it` and globals can be disabled, so a single
 	// registered test is recommended under the API name it actually resolved to.

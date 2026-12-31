@@ -53,7 +53,7 @@ var NoDocumentCookieRule = rule.Rule{
 func sourceMayReferenceDocument(ctx rule.RuleContext) bool {
 	// Check source text before Globals.Access so files without any candidate
 	// identifier never trigger lazy inline /* global */ directive parsing.
-	return utils.SourceFileMayHaveMatchingIdentifier(ctx.SourceFile, documentCandidateNames[:], func(name string) bool {
+	return utils.SourceFileMayHaveMatchingIdentifierInContext(ctx, documentCandidateNames[:], func(name string) bool {
 		return ctx.Globals.Access(name).IsDeclared()
 	})
 }

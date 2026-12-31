@@ -63,7 +63,7 @@ var NoDoneCallbackRule = rule.Rule{
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if !utils.MayContainJestTest(ctx) && !utils.MayContainJestHook(ctx) {
-			if !rslintUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "each") ||
+			if !rslintUtils.SourceFileMayHaveIdentifierInContext(ctx, "each") ||
 				(!utils.MayContainJestDescribe(ctx) && !utils.MayContainJestUtilities(ctx)) {
 				return nil
 			}

@@ -414,7 +414,7 @@ var CatchErrorNameRule = rule.Rule{
 	Name:   "unicorn/catch-error-name",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "catch", "then") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "catch", "then") {
 			return nil
 		}
 		opts := getOptions(ctx, rawOptions)

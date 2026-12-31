@@ -29,7 +29,7 @@ var ExportsStyleRule = rule.Rule{
 	Name:   "node/exports-style",
 	Schema: rule.NewSchema(schema),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "exports", "module") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "exports", "module") {
 			return nil
 		}
 		mode := "module.exports"

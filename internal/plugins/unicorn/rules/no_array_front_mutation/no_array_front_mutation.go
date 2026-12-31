@@ -41,7 +41,7 @@ var NoArrayFrontMutationRule = rule.Rule{
 	Name:   "unicorn/no-array-front-mutation",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "shift", "unshift") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "shift", "unshift") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

@@ -86,7 +86,7 @@ var NoDirectMutationStateRule = rule.Rule{
 	Name:   "react/no-direct-mutation-state",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "state") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "state") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

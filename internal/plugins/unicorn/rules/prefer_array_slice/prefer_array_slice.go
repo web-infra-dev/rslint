@@ -51,7 +51,7 @@ var PreferArraySliceRule = rule.Rule{
 	Name:   "unicorn/prefer-array-slice",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "splice") {
+		if !utils.SourceFileMayHaveIdentifierInContext(ctx, "splice") {
 			return nil
 		}
 

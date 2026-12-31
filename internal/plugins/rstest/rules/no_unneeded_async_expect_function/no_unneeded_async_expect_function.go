@@ -43,7 +43,7 @@ func buildSuggestions(ctx rule.RuleContext, match shared.Match) []rule.RuleSugge
 var NoUnneededAsyncExpectFunctionRule = shared.NewRule(shared.Config{
 	Name: "rstest/no-unneeded-async-expect-function",
 	MayRun: func(ctx rule.RuleContext) bool {
-		return rstestUtils.MayContainRstestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifier(ctx.SourceFile, "async")
+		return rstestUtils.MayContainRstestExpect(ctx) && internalUtils.SourceFileMayHaveIdentifierInContext(ctx, "async")
 	},
 	Prepare: func(ctx rule.RuleContext) shared.Runtime {
 		analysis := rstestUtils.GetRstestCallAnalysis(ctx)

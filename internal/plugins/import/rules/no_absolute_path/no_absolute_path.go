@@ -57,7 +57,7 @@ var NoAbsolutePathRule = rule.Rule{
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		visitOpts := getVisitorOptions(ctx, options)
-		visitOpts.SourceFile = ctx.SourceFile
+		visitOpts.Context = ctx
 		var fromParts []string
 		var cwd string
 		return import_utils.VisitModules(func(source modules.Source) {

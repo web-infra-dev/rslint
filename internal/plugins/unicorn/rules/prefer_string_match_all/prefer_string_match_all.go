@@ -339,7 +339,7 @@ type directEvalScopeKey struct {
 }
 
 func hasDirectEvalInScope(ctx rule.RuleContext, loopParent *ast.Node) bool {
-	if loopParent == nil || !utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "eval") {
+	if loopParent == nil || !utils.SourceFileMayHaveIdentifierInContext(ctx, "eval") {
 		return false
 	}
 	// Any direct eval inside the loop's own block (including nested closures)

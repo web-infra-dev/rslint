@@ -22,7 +22,7 @@ var NoReturnArrayPushRule = rule.Rule{
 	Name:   "unicorn/no-return-array-push",
 	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, "push", "unshift") {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, "push", "unshift") {
 			return nil
 		}
 		// Copy after early exit so ctx does not escape on the fast path.

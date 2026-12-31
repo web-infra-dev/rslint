@@ -515,8 +515,8 @@ var PreferIncludesRule = rule.CreateRule(rule.Rule{
 	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hasIndexOf := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "indexOf")
-		hasTest := utils.SourceFileMayHaveIdentifier(ctx.SourceFile, "test")
+		hasIndexOf := utils.SourceFileMayHaveIdentifierInContext(ctx, "indexOf")
+		hasTest := utils.SourceFileMayHaveIdentifierInContext(ctx, "test")
 		if !hasIndexOf && !hasTest {
 			return nil
 		}

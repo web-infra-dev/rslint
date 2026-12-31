@@ -145,3 +145,79 @@ func TestRuleContextFileScopedPreservesFileStateAndDropsReporter(t *testing.T) {
 		t.Fatal("FileScoped retained reporter state")
 	}
 }
+
+func TestFileCacheSourceIndexAndJSXHelpers(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver safety.
+	var nilCache *FileCache
+	if nilCache.SourceIndex() != nil {
+		t.Fatal("nil FileCache.SourceIndex() must be nil")
+	}
+	nilCache.SetSourceIndex("ignored")
+	if got := nilCache.BumpSourceIndexProbes(3); got != 0 {
+		t.Fatalf("nil FileCache.BumpSourceIndexProbes(3) = %d, want 0", got)
+	}
+	if _, ok := nilCache.JSXMayHave(); ok {
+		t.Fatal("nil FileCache.JSXMayHave() must report ok=false")
+	}
+	nilCache.SetJSXMayHave(true)
+
+	cache := NewFileCache()
+	ctx := RuleContext{}.WithFileCache(cache)
+	if ctx.FileCache() != cache {
+		t.Fatal("RuleContext.FileCache() did not return attached FileCache")
+	}
+	if (RuleContext{}).FileCache() != nil {
+		t.Fatal("zero RuleContext.FileCache() must be nil")
+	}
+
+	// Direct source index storage must not allocate the generic values map.
+	if cache.SourceIndex() != nil {
+		t.Fatal("fresh FileCache.SourceIndex() must be nil")
+	}
+	sentinel := new(int)
+	cache.SetSourceIndex(sentinel)
+	if cache.SourceIndex() != sentinel {
+		t.Fatal("FileCache.SourceIndex() did not return stored value")
+	}
+	if cache.values != nil {
+		t.Fatal("SetSourceIndex unexpectedly allocated FileCache.values map")
+	}
+
+	// Probe counter accumulation, non-positive no-op, and saturation.
+	if got := cache.BumpSourceIndexProbes(0); got != 0 {
+		t.Fatalf("BumpSourceIndexProbes(0) = %d, want 0", got)
+	}
+	if got := cache.BumpSourceIndexProbes(-5); got != 0 {
+		t.Fatalf("BumpSourceIndexProbes(-5) = %d, want 0", got)
+	}
+	if got := cache.BumpSourceIndexProbes(3); got != 3 {
+		t.Fatalf("BumpSourceIndexProbes(3) = %d, want 3", got)
+	}
+	if got := cache.BumpSourceIndexProbes(6); got != 9 {
+		t.Fatalf("BumpSourceIndexProbes(6) = %d, want 9", got)
+	}
+	if got := cache.BumpSourceIndexProbes(1 << 20); got != ^uint16(0) {
+		t.Fatalf("BumpSourceIndexProbes(overflow) = %d, want %d", got, ^uint16(0))
+	}
+	if got := cache.BumpSourceIndexProbes(1); got != ^uint16(0) {
+		t.Fatalf("BumpSourceIndexProbes(post-saturation) = %d, want %d", got, ^uint16(0))
+	}
+
+	// Memoized JSX flag.
+	if _, ok := cache.JSXMayHave(); ok {
+		t.Fatal("fresh FileCache.JSXMayHave() must report ok=false")
+	}
+	cache.SetJSXMayHave(false)
+	if got, ok := cache.JSXMayHave(); !ok || got {
+		t.Fatalf("JSXMayHave() = (%v, %v), want (false, true)", got, ok)
+	}
+	cache.SetJSXMayHave(true)
+	if got, ok := cache.JSXMayHave(); !ok || !got {
+		t.Fatalf("JSXMayHave() = (%v, %v), want (true, true)", got, ok)
+	}
+	if cache.values != nil {
+		t.Fatal("JSXMayHave/BumpSourceIndexProbes unexpectedly allocated FileCache.values map")
+	}
+}

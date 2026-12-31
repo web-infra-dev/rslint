@@ -53,7 +53,7 @@ var PreferSingleCallRule = rule.Rule{
 	Name:   "unicorn/prefer-single-call",
 	Schema: rule.NewSchema(schemaJSON),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		if !utils.SourceFileMayHaveAnyIdentifier(ctx.SourceFile, singleCallGateNames...) {
+		if !utils.SourceFileMayHaveAnyIdentifierInContext(ctx, singleCallGateNames...) {
 			return nil
 		}
 		ignored := resolveOptions(ctx, options).ignored
