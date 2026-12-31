@@ -179,12 +179,16 @@ func countActiveBucketEdges(graph *importAdjacencyGraph, associations []int, buc
 // global vertex index). When includeImportFanout is true (the bucket has
 // active in-program import edges), weights combine local syntax weight (with
 // optional sourceMultiplier on non-declaration files) and normalized syntactic
-// import fanout (one import unit = totalBaseWeight / totalImports). When
-// includeImportFanout is false (zero active edges), pure local syntax weights
-// are written so a lone ambient/unresolved import cannot dominate the bucket.
+// import fanout (one import unit = totalBaseWeight / totalImports), capped per
+// file at 25% of one checker's base-weight share so a barrel/index file
+// concentrating imports cannot saturate an entire checker bin and force all of
+// its leaf modules onto sibling checkers. When includeImportFanout is false
+// (zero active edges), pure local syntax weights are written so a lone
+// ambient/unresolved import cannot dominate the bucket.
 func computeBucketVertexWeights(
 	files []*ast.SourceFile,
 	indices []int,
+	checkerCount int,
 	sourceMultiplier int64,
 	includeImportFanout bool,
 	out []int64,
@@ -210,9 +214,17 @@ func computeBucketVertexWeights(
 		return
 	}
 	importWeight := max(totalBase/totalImports, 1)
+	var maxImportExtraPerFile int64
+	if checkerCount > 0 {
+		maxImportExtraPerFile = max(totalBase/int64(4*checkerCount), 1)
+	}
 	for _, idx := range indices {
 		if ic := len(files[idx].Imports()); ic > 0 {
-			out[idx] += int64(ic) * importWeight
+			extra := int64(ic) * importWeight
+			if maxImportExtraPerFile > 0 && extra > maxImportExtraPerFile {
+				extra = maxImportExtraPerFile
+			}
+			out[idx] += extra
 		}
 	}
 }
@@ -305,7 +317,7 @@ func partitionFilesWithFENNEL(
 	primaryEdges := countActiveBucketEdges(&graph, associations, bucketID, primaryBucket, bidPrimary)
 	primaryTotalBase, primaryDeclBase := bucketBaseWeightTotals(ordered, primaryBucket)
 	primaryPolicy := selectFennelPolicy(primaryTotalBase, primaryDeclBase, checkerCount, primaryEdges)
-	computeBucketVertexWeights(ordered, primaryBucket, primaryPolicy.sourceFileWeightMultiplier, primaryEdges > 0, vertexWeights)
+	computeBucketVertexWeights(ordered, primaryBucket, checkerCount, primaryPolicy.sourceFileWeightMultiplier, primaryEdges > 0, vertexWeights)
 	primarySlotWeights := make([]int64, checkerCount)
 	assignFennelBucket(
 		ordered,
@@ -326,7 +338,7 @@ func partitionFilesWithFENNEL(
 		restEdges := countActiveBucketEdges(&graph, associations, bucketID, restBucket, bidRest)
 		restTotalBase, restDeclBase := bucketBaseWeightTotals(ordered, restBucket)
 		restPolicy := selectFennelPolicy(restTotalBase, restDeclBase, checkerCount, restEdges)
-		computeBucketVertexWeights(ordered, restBucket, restPolicy.sourceFileWeightMultiplier, restEdges > 0, vertexWeights)
+		computeBucketVertexWeights(ordered, restBucket, checkerCount, restPolicy.sourceFileWeightMultiplier, restEdges > 0, vertexWeights)
 		restSlotWeights := make([]int64, checkerCount)
 		assignFennelBucket(
 			ordered,
@@ -488,7 +500,7 @@ func partitionFullProgramFilesWithFENNEL(
 		}
 		semTotalBase, semDeclBase := bucketBaseWeightTotals(ordered, allCheckedIndices)
 		semPolicy = selectFennelPolicy(semTotalBase, semDeclBase, checkerCount, semActiveEdges)
-		computeBucketVertexWeights(ordered, allCheckedIndices, semPolicy.sourceFileWeightMultiplier, semActiveEdges > 0, semVertexWeights)
+		computeBucketVertexWeights(ordered, allCheckedIndices, checkerCount, semPolicy.sourceFileWeightMultiplier, semActiveEdges > 0, semVertexWeights)
 	}
 
 	lintWeights := make([]int64, checkerCount)
@@ -501,7 +513,7 @@ func partitionFullProgramFilesWithFENNEL(
 		targetTotalBase, targetDeclBase := bucketBaseWeightTotals(ordered, targetBucket)
 		targetPolicy := selectFennelPolicy(targetTotalBase, targetDeclBase, checkerCount, targetEdges)
 		lintVertexWeights := make([]int64, n)
-		computeBucketVertexWeights(ordered, targetBucket, targetPolicy.sourceFileWeightMultiplier, targetEdges > 0, lintVertexWeights)
+		computeBucketVertexWeights(ordered, targetBucket, checkerCount, targetPolicy.sourceFileWeightMultiplier, targetEdges > 0, lintVertexWeights)
 		assignFennelBucket(
 			ordered,
 			&graph,

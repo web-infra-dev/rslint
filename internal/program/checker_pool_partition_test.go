@@ -130,7 +130,7 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 	}
 
 	out := make([]int64, len(files))
-	computeBucketVertexWeights(files, indices, 1, true, out)
+	computeBucketVertexWeights(files, indices, 2, 1, true, out)
 	var idxA, idxB, idxC, idxD int
 	for i, sf := range files {
 		switch sf.FileName().AsString() {
@@ -154,7 +154,7 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 	// Verify includeImportFanout=false preserves pure local syntax weights even
 	// when files carry import declarations (zero active edges).
 	outSyntaxOnly := make([]int64, len(files))
-	computeBucketVertexWeights(files, indices, 1, false, outSyntaxOnly)
+	computeBucketVertexWeights(files, indices, 2, 1, false, outSyntaxOnly)
 	for i, sf := range files {
 		if want := fileSyntaxWeight(sf); outSyntaxOnly[i] != want {
 			t.Fatalf("syntax-only weight[%d] = %d, want %d", i, outSyntaxOnly[i], want)
@@ -163,7 +163,7 @@ func TestComputeBucketImportFanoutWeights(t *testing.T) {
 
 	// Verify sourceMultiplier applies to non-declaration files before import normalization.
 	outScaled := make([]int64, len(files))
-	computeBucketVertexWeights(files, indices, fennelSourceFileWeightMultiplier, true, outScaled)
+	computeBucketVertexWeights(files, indices, 2, fennelSourceFileWeightMultiplier, true, outScaled)
 	if outScaled[idxD] != fileSyntaxWeight(files[idxD]) {
 		t.Fatalf("declaration file weight should not be multiplied: got %d, want %d", outScaled[idxD], fileSyntaxWeight(files[idxD]))
 	}
@@ -483,6 +483,100 @@ func TestPartitionAmbientImportWithoutResolvedEdgesStaysBalanced(t *testing.T) {
 		nil,
 	))
 	checkBalanced("full-program-bound-targets", partitionFullProgramFilesWithFENNEL(
+		raw,
+		files,
+		2,
+		targetFiles,
+		func(sf *ast.SourceFile) bool { return sf != nil && !raw.SkipTypeChecking(sf, false) },
+		nil,
+	))
+}
+
+func TestPartitionBarrelHubLeavesRoomForImportedLeafModules(t *testing.T) {
+	t.Parallel()
+
+	const root = "/fennel-barrel-star-hub"
+	const leafCount = 31
+	entries := make(map[string]string, leafCount+1)
+	roots := make([]string, 0, leafCount+1)
+	leafPaths := make([]string, 0, leafCount)
+
+	var barrel strings.Builder
+	for i := range leafCount {
+		p := tspath.ResolvePath(root, fmt.Sprintf("leaf_%02d.ts", i))
+		var body strings.Builder
+		for c := range 40 {
+			fmt.Fprintf(&body, "export const m%02d_c%02d: number = %d;\n", i, c, c)
+		}
+		entries[p] = body.String()
+		roots = append(roots, p)
+		leafPaths = append(leafPaths, p)
+		fmt.Fprintf(&barrel, "export { m%02d_c00 } from './leaf_%02d';\n", i, i)
+	}
+	barrelPath := tspath.ResolvePath(root, "index.ts")
+	entries[barrelPath] = barrel.String()
+	roots = append(roots, barrelPath)
+
+	fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), entries)
+	host := hostfs.CreateCompilerHost(root, fsys)
+	raw, err := hostfs.CreateProgramFromOptionsLenient(
+		false,
+		&core.CompilerOptions{
+			Module:       core.ModuleKindESNext,
+			SkipLibCheck: core.TSTrue,
+			NoLib:        core.TSTrue,
+		},
+		roots,
+		host,
+	)
+	if err != nil {
+		t.Fatalf("CreateProgram: %v", err)
+	}
+	files := raw.SourceFiles()
+	barrelSF := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(barrelPath))
+	if barrelSF == nil {
+		t.Fatal("missing barrel index.ts")
+	}
+	leafSFs := make([]*ast.SourceFile, 0, leafCount)
+	targetFiles := make(map[*ast.SourceFile]struct{}, leafCount+1)
+	targetFiles[barrelSF] = struct{}{}
+	for _, p := range leafPaths {
+		sf := raw.GetSourceFile(tspath.RootedFilePathFromAbsolute(p))
+		if sf == nil {
+			t.Fatalf("missing leaf %q", p)
+		}
+		leafSFs = append(leafSFs, sf)
+		targetFiles[sf] = struct{}{}
+	}
+
+	verifyBarrelSplit := func(label string, assoc map[*ast.SourceFile]int) {
+		t.Helper()
+		barrelSlot := assoc[barrelSF]
+		localLeaves := 0
+		remoteLeaves := 0
+		for _, sf := range leafSFs {
+			if assoc[sf] == barrelSlot {
+				localLeaves++
+			} else {
+				remoteLeaves++
+			}
+		}
+		if localLeaves < 8 || remoteLeaves < 8 {
+			t.Fatalf("%s barrel split = %d local / %d remote leaves (barrel slot %d), want balanced leaves on both checkers with local barrel edges",
+				label, localLeaves, remoteLeaves, barrelSlot)
+		}
+	}
+
+	verifyBarrelSplit("targeted", partitionFilesWithFENNEL(raw, files, 2, targetFiles))
+	verifyBarrelSplit("full-program", partitionFullProgramFilesWithFENNEL(
+		raw,
+		files,
+		2,
+		nil,
+		func(sf *ast.SourceFile) bool { return sf != nil && !raw.SkipTypeChecking(sf, false) },
+		nil,
+	))
+	verifyBarrelSplit("full-program-bound-targets", partitionFullProgramFilesWithFENNEL(
 		raw,
 		files,
 		2,
