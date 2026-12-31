@@ -161,14 +161,16 @@ func prepareObservation(
 	if collectWeight {
 		hasLoadedPrograms, loadedWeightFiles, loadedASTs = collectProgramWeightASTs(generation.Native.Programs)
 	}
-	// On pure-native one-shot observations with no typed plugins, no fix
-	// planning, and no borrowed owner lease, allow reclaimable checker pools
-	// to release each completed checker shard immediately once its final file
-	// finishes linting. Any type-check pass on the same Program runs before
-	// native lint, and duplicate Program pointers in the same generation stay
-	// un-reclaimed until close so sibling tasks never contend.
-	if !planChanges && !lease.hasOwnerRelease() && !pluginWork.usesTypeCheckers() &&
-		autofixCache == nil && policy.Plugin != pluginProgressiveAfterNative {
+	// On observations without an owner lease or post-native typed plugin
+	// dependency (including --fix and --fix --type-check rounds, where each
+	// round constructs fresh Programs and completes any Phase-1 type-checking
+	// before Phase-2 native lint), allow reclaimable checker pools to release
+	// each completed checker shard immediately once its final file finishes
+	// linting. Pools constructed with allowShrink == false remain no-ops, and
+	// duplicate Program pointers in the same generation stay un-reclaimed
+	// until close so sibling tasks never contend.
+	if !lease.hasOwnerRelease() && !pluginWork.usesTypeCheckers() &&
+		policy.Plugin != pluginProgressiveAfterNative {
 		switch len(generation.Native.Programs) {
 		case 0:
 		case 1:
@@ -288,6 +290,7 @@ func executePreparedObservation(
 	switch policy.Plugin {
 	case PluginConcurrentJoined:
 		canDowngradeAfterNative := !planChanges && !lease.hasOwnerRelease()
+		canShrinkTypedCheckers := !lease.hasOwnerRelease()
 		execution, runErr := executeConcurrentObservation(
 			ctx,
 			nativeWork,
@@ -295,6 +298,7 @@ func executePreparedObservation(
 			dispatcher,
 			prepared.reservation,
 			canDowngradeAfterNative,
+			canShrinkTypedCheckers,
 			prepared.perExtraCheckerWeight,
 			prepared.typedPluginCheckerBytes,
 			prepared.typedPluginPerCheckerBytes,
@@ -437,6 +441,7 @@ func executeConcurrentObservation(
 	dispatcher EslintPluginDispatcher,
 	reservation *programReservation,
 	canDowngradeAfterNative bool,
+	canShrinkTypedCheckers bool,
 	perExtraCheckerWeight int,
 	typedPluginCheckerBytes uint64,
 	typedPluginPerCheckerBytes uint64,
@@ -530,9 +535,9 @@ func executeConcurrentObservation(
 		execution.pluginKind = pluginObservationJoined
 		execution.pluginOutcome = outcome
 	} else if pluginAfterNative && nativeErr == nil && ctx.Err() == nil {
-		if canDowngradeAfterNative {
+		if canShrinkTypedCheckers {
 			// Native checker shards and program-wide diagnostics have joined;
-			// shrink reclaimable one-shot pools to the single typeservice anchor
+			// shrink reclaimable pools to the single typeservice anchor
 			// checker so non-anchor checkers are garbage-collected before Node IPC,
 			// deducting only the weight of checkers actually released while keeping
 			// shared Program ASTs and sibling syntax caches accurately accounted.
@@ -542,12 +547,16 @@ func executeConcurrentObservation(
 				if reclaimedCheckers > 0 {
 					minRetainedCheckerBytes = typedPluginCheckerBytes
 				}
-				reservation.downgradeTypedAfterNativeWithReclaimed(
-					1,
-					reclaimedCheckers*perExtraCheckerWeight,
-					reclaimedCheckers,
-					minRetainedCheckerBytes,
-				)
+				if canDowngradeAfterNative {
+					reservation.downgradeTypedAfterNativeWithReclaimed(
+						1,
+						reclaimedCheckers*perExtraCheckerWeight,
+						reclaimedCheckers,
+						minRetainedCheckerBytes,
+					)
+				} else if reclaimedCheckers > 0 {
+					reservation.releaseReclaimedCheckersRetaining(reclaimedCheckers, minRetainedCheckerBytes)
+				}
 			}
 		}
 		if reservation != nil && typedPluginCheckerBytes > 0 {

@@ -506,6 +506,7 @@ func (h *Handler) handleLint(ctx context.Context, req api.LintRequest, dispatch 
 		Scope:                 loader.Targeted,
 		OneShot:               !req.Fix,
 		RightSizeCheckerPools: true,
+		ReclaimCheckers:       true,
 	}
 	// Keep exact request buffers above physical IO projection, including when
 	// callers supply different contents under two spellings of the same file.

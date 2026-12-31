@@ -85,10 +85,18 @@ type ProjectBuildRequest struct {
 	// InvalidateSourceSnapshots.
 	OneShot bool
 	// RightSizeCheckerPools creates right-sized checker pools scaled to target
-	// or full-program demand independently of OneShot (for example, so --fix
-	// rounds right-size checkers to active targets while keeping ShrinkToAnchor
-	// gated on OneShot / !planChanges).
+	// or full-program demand independently of OneShot (for example, so callers
+	// that reuse built Programs still right-size checkers to active targets
+	// while keeping ShrinkToAnchor gated on OneShot / ReclaimCheckers).
 	RightSizeCheckerPools bool
+	// ReclaimCheckers enables post-native ShrinkToAnchor and per-shard checker
+	// reclamation independently of OneShot when built Programs are not shared
+	// across owners or reused after their round finishes (for example on
+	// multi-round --fix runs where each round constructs fresh compiler
+	// Programs and reuses ASTs via ParseCache, never checkers). Implies
+	// RightSizeCheckerPools. Leave false (the default) when built Programs may
+	// be reused across multiple runs.
+	ReclaimCheckers bool
 	// LazyModuleResolution defers per-file direct import and string-literal
 	// module-augmentation resolution in source-only root Programs until first
 	// query. Callers must only enable this when the supplied filesystem view is
@@ -99,7 +107,11 @@ type ProjectBuildRequest struct {
 }
 
 func (r ProjectBuildRequest) usesRightSizedCheckerPools() bool {
-	return r.OneShot || r.RightSizeCheckerPools
+	return r.OneShot || r.RightSizeCheckerPools || r.ReclaimCheckers
+}
+
+func (r ProjectBuildRequest) allowCheckerPoolShrink() bool {
+	return r.OneShot || r.ReclaimCheckers
 }
 
 // ProjectSet is the stable, deduplicated set of configured project generations
@@ -522,7 +534,7 @@ func (s *Session) BuildProjects(request ProjectBuildRequest) (ProjectSet, error)
 		s.reuseState.projectPlan == nil && s.context != nil
 	var set ProjectSet
 	if request.Scope == AllDeclared {
-		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, request.usesRightSizedCheckerPools(), request.OneShot, canRecordReusable)
+		set, err = s.executeProjectPlanWithCache(&plan, request.SingleThreaded, request.usesRightSizedCheckerPools(), request.allowCheckerPoolShrink(), canRecordReusable)
 		if err == nil && fallback != nil && fallback.allDeclaredDirectOwners != nil {
 			set.targetBinding = &projectTargetBinding{
 				targets: append([]target.File(nil), request.Targets.Files...),

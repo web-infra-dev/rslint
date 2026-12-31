@@ -3766,6 +3766,228 @@ func TestProgramAdmissionLiveHeapProportionalControlAndDrainGC(t *testing.T) {
 			t.Fatalf("drainGC calls = %d, want 1", got)
 		}
 	})
+
+	t.Run("pressure-gated non-blocking dead-garbage GC runs single-flight and rate-limited while activeUnits > 0", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Unix(1_700_000_000, 0)
+		curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		gcStarted := make(chan struct{}, 4)
+		releaseGC := make(chan struct{})
+		var gcCalls atomic.Int32
+		drainGC := func() {
+			call := gcCalls.Add(1)
+			gcStarted <- struct{}{}
+			if call == 1 {
+				<-releaseGC
+			}
+			mu.Lock()
+			// Simulate GC collecting dead garbage back down to liveBytes.
+			curSample = heapSample{
+				liveBytes:    curSample.liveBytes,
+				objectsBytes: curSample.liveBytes,
+				gcCycles:     curSample.gcCycles + 1,
+			}
+			mu.Unlock()
+		}
+
+		// Checker budget = 4 GiB -> soft = 2 GiB, hard = 3 GiB, deadThreshold = max(384 MiB, 2 GiB/4) = 512 MiB.
+		admission := newProgramAdmissionWithCheckerBudget(16, 6, 4000, 4*gib)
+		admission.now = clock
+		admission.bgGCCooldown = 250 * time.Millisecond
+		admission.enableLiveHeapFeedback(2*gib, 3*gib, sampler, drainGC)
+
+		admission.mu.Lock()
+		anchor := admission.reserveLocked(2, 600, false, false)
+		heavyLowPressure := admission.reserveLocked(2, 600, false, false)
+		heavy1 := admission.reserveLocked(2, 600, false, false)
+		heavy2 := admission.reserveLocked(2, 600, false, false)
+		heavy3 := admission.reserveLocked(2, 600, false, false)
+		light := admission.reserveLocked(1, 100, false, false)
+		admission.mu.Unlock()
+		defer anchor.close()
+
+		// Light unit release below heavy classification must not trigger GC even above pressure.
+		mu.Lock()
+		curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 2900 * mib, gcCycles: 2}
+		mu.Unlock()
+		light.close()
+		if got := gcCalls.Load(); got != 0 {
+			t.Fatalf("light close triggered %d GCs, want 0", got)
+		}
+
+		// Below unified pressure gate (incLive = 1,700 MiB < 2,048 MiB = soft AND
+		// incObjects = 2,500 MiB < 3,072 MiB = hard), even with 800 MiB dead (>= 512 MiB):
+		// lightweight/medium multi-project runs must NOT pay spurious background GC.
+		mu.Lock()
+		curSample = heapSample{liveBytes: 1800 * mib, objectsBytes: 2600 * mib, gcCycles: 2}
+		mu.Unlock()
+		heavyLowPressure.close()
+		admission.waitBackgroundGC()
+		if got := gcCalls.Load(); got != 0 {
+			t.Fatalf("heavy close below pressure gate triggered %d GCs, want 0", got)
+		}
+
+		// Above soft budget (incLive = 2,100 MiB >= 2,048 MiB) with 700 MiB dead (>= 512 MiB):
+		// closing heavy1 while activeUnits > 0 triggers ONE non-blocking background GC.
+		mu.Lock()
+		curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 2900 * mib, gcCycles: 2}
+		mu.Unlock()
+		heavy1.close()
+
+		select {
+		case <-gcStarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("heavy unit release with 700 MiB dead garbage under pressure did not launch non-blocking background GC")
+		}
+
+		// Single-flight: closing heavy2 while bgGC #1 is still in flight must NOT spawn a second GC.
+		heavy2.close()
+		select {
+		case <-gcStarted:
+			t.Fatal("concurrent heavy release bypassed bgGCInFlight single-flight guard")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Let bgGC #1 complete and join it.
+		close(releaseGC)
+		admission.waitBackgroundGC()
+		if got := gcCalls.Load(); got != 1 {
+			t.Fatalf("after bgGC #1 completed: gcCalls = %d, want 1", got)
+		}
+
+		// Rate-limiting: closing heavy3 within cooldown (50ms < 250ms) must NOT trigger GC.
+		mu.Lock()
+		now = now.Add(50 * time.Millisecond)
+		curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 3000 * mib, gcCycles: curSample.gcCycles}
+		mu.Unlock()
+		heavy3.close()
+		admission.waitBackgroundGC()
+		if got := gcCalls.Load(); got != 1 {
+			t.Fatalf("within cooldown: gcCalls = %d, want 1", got)
+		}
+
+		// Advance clock past cooldown (300ms >= 250ms); trigger via incObjects >= hard (3,200 MiB >= 3,072 MiB)
+		// even when incLive (1,700 MiB) < soft -> triggers bgGC #2.
+		admission.mu.Lock()
+		heavy4 := admission.reserveLocked(2, 600, false, false)
+		admission.mu.Unlock()
+		mu.Lock()
+		now = now.Add(300 * time.Millisecond)
+		curSample = heapSample{liveBytes: 1800 * mib, objectsBytes: 3300 * mib, gcCycles: curSample.gcCycles}
+		mu.Unlock()
+		heavy4.close()
+		admission.waitBackgroundGC()
+		if got := gcCalls.Load(); got != 2 {
+			t.Fatalf("after cooldown elapsed with incObjects >= hard: gcCalls = %d, want 2", got)
+		}
+	})
+
+	t.Run("non-blocking dead-garbage GC skips tail when no pending units remain and drain joins in-flight bgGC", func(t *testing.T) {
+		var mu sync.Mutex
+		curSample := heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 1}
+		sampler := func() heapSample {
+			mu.Lock()
+			defer mu.Unlock()
+			return curSample
+		}
+		var gcCalls atomic.Int32
+		drainGC := func() {
+			gcCalls.Add(1)
+			mu.Lock()
+			curSample = heapSample{
+				liveBytes:    100 * mib,
+				objectsBytes: 100 * mib,
+				gcCycles:     curSample.gcCycles + 1,
+			}
+			mu.Unlock()
+		}
+
+		// 2 concurrent units with no remaining pending queue after both start -> closing unit 0 while unit 1
+		// finishes sees pendingUnits == 0 and skips dead-garbage GC at exit.
+		admission := newProgramAdmissionWithCheckerBudget(8, 2, 4000, 4*gib)
+		admission.enableLiveHeapFeedback(2*gib, 3*gib, sampler, drainGC)
+		bothEntered := make(chan struct{})
+		var entered atomic.Int32
+		admission.run([]int{1, 1}, []int{600, 600}, func(index int, _ *programReservation) {
+			if entered.Add(1) == 2 {
+				close(bothEntered)
+			}
+			<-bothEntered
+			mu.Lock()
+			curSample = heapSample{liveBytes: 2200 * mib, objectsBytes: 3400 * mib, gcCycles: 2}
+			mu.Unlock()
+			if index == 1 {
+				time.Sleep(15 * time.Millisecond)
+			}
+		})
+		if got := gcCalls.Load(); got != 0 {
+			t.Fatalf("tail with pendingUnits==0 triggered %d background GCs, want 0", got)
+		}
+
+		// Drain joining an already in-flight background GC must not run a duplicate GC.
+		bgEntered := make(chan struct{}, 1)
+		releaseBG := make(chan struct{})
+		var joinCalls atomic.Int32
+		joinDrain := func() {
+			joinCalls.Add(1)
+			select {
+			case bgEntered <- struct{}{}:
+			default:
+			}
+			<-releaseBG
+			mu.Lock()
+			curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: curSample.gcCycles + 1}
+			mu.Unlock()
+		}
+		mu.Lock()
+		curSample = heapSample{liveBytes: 100 * mib, objectsBytes: 100 * mib, gcCycles: 10}
+		mu.Unlock()
+		adm2 := newProgramAdmissionWithCheckerBudget(8, 2, 1000, 800*mib)
+		adm2.enableLiveHeapFeedback(200*mib, 300*mib, sampler, joinDrain)
+		adm2.mu.Lock()
+		u0 := adm2.reserveLocked(1, 500, false, false)
+		u1 := adm2.reserveLocked(1, 500, false, false)
+		adm2.mu.Unlock()
+		mu.Lock()
+		curSample = heapSample{liveBytes: 350 * mib, objectsBytes: 900 * mib, gcCycles: 11}
+		mu.Unlock()
+		u0.close()
+		<-bgEntered
+		u1.close()
+
+		nextDone := make(chan struct{})
+		pending := []scheduledProgramTask{{index: 0, estimate: 1, weight: 100}}
+		go func() {
+			_, res := adm2.acquireNext(&pending)
+			res.close()
+			close(nextDone)
+		}()
+		select {
+		case <-nextDone:
+			t.Fatal("acquireNext admitted next batch before in-flight bgGC finished")
+		case <-time.After(30 * time.Millisecond):
+		}
+		close(releaseBG)
+		select {
+		case <-nextDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("acquireNext did not resume after in-flight bgGC finished")
+		}
+		if got := joinCalls.Load(); got != 1 {
+			t.Fatalf("drain while bgGC in flight ran %d GCs, want 1", got)
+		}
+	})
 }
 
 func TestRunLinterLazyCheckerSlotGroupingAndConcurrentInit(t *testing.T) {

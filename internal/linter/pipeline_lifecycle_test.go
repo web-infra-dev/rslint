@@ -7139,10 +7139,10 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 
 	t.Run("single oversized checker project still makes forward progress", func(t *testing.T) {
 		const (
-			smallLimit  = 512 << 20      // 512 MiB host limit -> 128 MiB checker budget
-			roots       = 16
-			extCount    = 2560           // 2,576 graph units -> 32 + 120.75 = 152 MiB > 128 MiB budget
-			graphFiles  = roots + extCount
+			smallLimit = 512 << 20 // 512 MiB host limit -> 128 MiB checker budget
+			roots      = 16
+			extCount   = 2560 // 2,576 graph units -> 32 + 120.75 = 152 MiB > 128 MiB budget
+			graphFiles = roots + extCount
 		)
 		prevGOMAXPROCS := runtime.GOMAXPROCS(4)
 		t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
@@ -7240,6 +7240,489 @@ func TestPipelineConcurrentCheckerPoolsRespectMemoryBudgetUnderAdmissionOvershoo
 		}
 		if got := ran.Load(); got != 2 {
 			t.Fatalf("oversized typed loads completed = %d, want 2", got)
+		}
+	})
+}
+
+func TestPipelineAutofixReclaimsShardCheckersAndPreservesMultiRoundAndTypeCheck(t *testing.T) {
+	previous := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	t.Run("multi-round autofix reclaims completed shard checkers while slow shard runs", func(t *testing.T) {
+		const root = "/autofix-shard-reclaim"
+		const fileCount = 64
+		baseOverlay := make(map[string]string, fileCount)
+		names := make([]string, 0, fileCount)
+		for i := range fileCount {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			names = append(names, p)
+			if i == 0 {
+				baseOverlay[p] = "export const x0: number = 100;\n"
+			} else {
+				baseOverlay[p] = fmt.Sprintf("export const x%d: number = %d;\n", i, i)
+			}
+		}
+
+		slowEntered := make(chan struct{})
+		releaseSlow := make(chan struct{})
+		unblockSlow := sync.OnceFunc(func() { close(releaseSlow) })
+		finished := make(chan struct{})
+		t.Cleanup(func() {
+			unblockSlow()
+			joinProgramAdmissionTestWorker(t, finished)
+		})
+
+		var (
+			mu          sync.Mutex
+			roundSeen   = make(map[*checker.Checker]weak.Pointer[checker.Checker], 4)
+			slowChecker *checker.Checker
+			round0Done  atomic.Int32
+			builds      atomic.Int32
+			parseCache  = hostfs.NewWeakParseCache()
+		)
+		slowFile := names[0]
+
+		provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+			round := builds.Add(1)
+			overlay := make(map[string]string, len(baseOverlay))
+			for k, v := range baseOverlay {
+				overlay[k] = v
+			}
+			for _, f := range snapshot.Files() {
+				overlay[f.Path] = f.Text
+			}
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+			four := 4
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false,
+				cfg,
+				host,
+				false,
+				program.NewRightSizedCheckerPoolFactory(len(names), names, true),
+			)
+			if err != nil {
+				return Generation{}, nil, err
+			}
+			prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+			return Generation{
+				Native: NativeGeneration{
+					Programs:         []*program.Program{prog},
+					TargetsByProgram: [][]string{names},
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:             "native/autofix-shard-reclaim",
+							RequiresTypeInfo: true,
+							Severity:         rule.SeverityError,
+							Run: func(rc rule.RuleContext) rule.RuleListeners {
+								if round == 1 && rc.TypeChecker != nil {
+									mu.Lock()
+									if _, dup := roundSeen[rc.TypeChecker]; !dup {
+										roundSeen[rc.TypeChecker] = weak.Make(rc.TypeChecker)
+									}
+									if rc.SourceFile.FileName().AsString() == slowFile {
+										slowChecker = rc.TypeChecker
+									}
+									mu.Unlock()
+								}
+								if round == 1 && rc.SourceFile.FileName().AsString() == slowFile {
+									close(slowEntered)
+									<-releaseSlow
+								}
+								if round == 1 {
+									round0Done.Add(1)
+								}
+								text := rc.SourceFile.Text()
+								if idx := strings.Index(text, "= 100"); idx >= 0 {
+									r := core.NewTextRange(idx+2, idx+5)
+									rc.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "fix100", Description: "replace 100"}, func() []rule.RuleFix {
+										return []rule.RuleFix{{Range: r, Text: "200"}}
+									})
+								}
+								return nil
+							},
+						}}
+					},
+				},
+				Target: TargetProjection{
+					ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+				},
+			}, nil, nil
+		})
+
+		type resultPair struct {
+			res PipelineResult
+			err error
+		}
+		done := make(chan resultPair, 1)
+		go func() {
+			defer close(finished)
+			res, err := RunPipeline(
+				context.Background(),
+				NewAutofixRequest(
+					provider,
+					ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix}},
+					AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
+					nil,
+				),
+			)
+			done <- resultPair{res: res, err: err}
+		}()
+
+		select {
+		case <-slowEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("slow shard did not enter round-0 autofix lint")
+		}
+
+		// Wait until the 3 fast shards finish all 48 of their files.
+		deadline := time.Now().Add(5 * time.Second)
+		for round0Done.Load() < 48 {
+			if time.Now().After(deadline) {
+				t.Fatalf("expected 3 fast shards (48 files) to finish on round 0, got %d", round0Done.Load())
+			}
+			runtime.Gosched()
+		}
+
+		mu.Lock()
+		weaks := make([]weak.Pointer[checker.Checker], 0, len(roundSeen))
+		for ptr, wp := range roundSeen {
+			if ptr != slowChecker {
+				weaks = append(weaks, wp)
+			}
+		}
+		clear(roundSeen)
+		mu.Unlock()
+		if len(weaks) != 3 {
+			t.Fatalf("expected 3 non-slow shard checkers on round 0, got %d", len(weaks))
+		}
+
+		// All 3 fast shards' checkers must be reclaimed during round-0 autofix while slow shard is still blocked.
+		gcDeadline := time.Now().Add(5 * time.Second)
+		for {
+			alive := 0
+			for _, wp := range weaks {
+				if wp.Value() != nil {
+					alive++
+				}
+			}
+			if alive == 0 {
+				break
+			}
+			if time.Now().After(gcDeadline) {
+				t.Fatalf("autofix round 0 retained %d of 3 finished shards' checkers while slow shard ran", alive)
+			}
+			runtime.GC()
+			runtime.Gosched()
+		}
+
+		unblockSlow()
+		got := <-done
+		if got.err != nil {
+			t.Fatalf("RunPipeline autofix: %v", got.err)
+		}
+		applied, ok := got.res.AppliedFixes()
+		if !ok || len(applied.Rounds) != 1 || len(applied.FinalChanges) != 1 {
+			t.Fatalf("unexpected applied fixes: ok=%v rounds=%d changes=%d", ok, len(applied.Rounds), len(applied.FinalChanges))
+		}
+		if applied.FinalChanges[0].After != "export const x0: number = 200;\n" {
+			t.Fatalf("final fixed text = %q, want %q", applied.FinalChanges[0].After, "export const x0: number = 200;\n")
+		}
+		if len(got.res.Observation.Native.Diagnostics) != 0 {
+			t.Fatalf("expected 0 diagnostics after fix, got %d", len(got.res.Observation.Native.Diagnostics))
+		}
+		if builds.Load() != 2 {
+			t.Fatalf("expected 2 fresh round builds, got %d", builds.Load())
+		}
+	})
+
+	t.Run("autofix with --type-check completes Phase-1 type-checking before Phase-2 shard reclamation", func(t *testing.T) {
+		const root = "/autofix-typecheck-reclaim"
+		const fileCount = 64
+		baseOverlay := make(map[string]string, fileCount)
+		names := make([]string, 0, fileCount)
+		for i := range fileCount {
+			p := tspath.ResolvePath(root, fmt.Sprintf("f_%02d.ts", i))
+			names = append(names, p)
+			switch i {
+			case 0:
+				// Starts with a type error ("bad" assigned to number) that our autofix rule rewrites to 42.
+				baseOverlay[p] = `export const fixed: number = "bad";` + "\n"
+			case 63:
+				// Persistent type error on another shard to prove type-check ran cleanly on every round.
+				baseOverlay[p] = `export const persistentErr: number = "still-bad";` + "\n"
+			default:
+				baseOverlay[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+			}
+		}
+
+		var builds atomic.Int32
+		var round0Programs []*program.Program
+		parseCache := hostfs.NewWeakParseCache()
+		provider := GenerationProviderFunc(func(_ context.Context, snapshot SourceSnapshot) (Generation, ReleaseFunc, error) {
+			round := builds.Add(1)
+			overlay := make(map[string]string, len(baseOverlay))
+			for k, v := range baseOverlay {
+				overlay[k] = v
+			}
+			for _, f := range snapshot.Files() {
+				overlay[f.Path] = f.Text
+			}
+			fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+			host := hostfs.WithParseCache(hostfs.CreateCompilerHost(root, fsys), parseCache)
+			four := 4
+			cfg := testLinterParsedCommandLine(&core.CompilerOptions{
+				Strict:       core.TSTrue,
+				Target:       core.ScriptTargetES2022,
+				Module:       core.ModuleKindESNext,
+				SkipLibCheck: core.TSTrue,
+				Checkers:     &four,
+			}, names, host)
+			cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+				false,
+				cfg,
+				host,
+				false,
+				program.NewFullProgramRightSizedCheckerPoolFactoryWithMemoryCache(len(names), true, nil),
+			)
+			if err != nil {
+				return Generation{}, nil, err
+			}
+			prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+			if round == 1 {
+				round0Programs = append(round0Programs, prog)
+			}
+			return Generation{
+				Native: NativeGeneration{
+					Programs:         []*program.Program{prog},
+					TargetsByProgram: [][]string{names},
+					TypeCheck:        true,
+					RulesForFile: func(*ast.SourceFile) []rule.ConfiguredRule {
+						return []rule.ConfiguredRule{{
+							Name:             "native/fix-bad-string",
+							RequiresTypeInfo: true,
+							Severity:         rule.SeverityError,
+							Run: func(rc rule.RuleContext) rule.RuleListeners {
+								if rc.TypeChecker == nil {
+									t.Error("expected non-nil TypeChecker during autofix + type-check")
+									return nil
+								}
+								text := rc.SourceFile.Text()
+								if idx := strings.Index(text, `"bad"`); idx >= 0 {
+									r := core.NewTextRange(idx, idx+5)
+									rc.ReportRangeWithDeferredFixes(r, rule.RuleMessage{Id: "fix-bad", Description: "use number literal"}, func() []rule.RuleFix {
+										return []rule.RuleFix{{Range: r, Text: "42"}}
+									})
+								}
+								return nil
+							},
+						}}
+					},
+				},
+				Target: TargetProjection{
+					ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+				},
+			}, nil, nil
+		})
+
+		res, err := RunPipeline(
+			context.Background(),
+			NewAutofixRequest(
+				provider,
+				ObservationPolicy{
+					ProgramExecution: ProgramPhases,
+					Demand:           ArtifactDemand{Native: rule.EditDemandAutofix},
+				},
+				AutofixPolicy{StableRuleSets: true, VerifyAfterLastRound: true},
+				nil,
+			),
+		)
+		if err != nil {
+			t.Fatalf("RunPipeline autofix + type-check: %v", err)
+		}
+		applied, ok := res.AppliedFixes()
+		if !ok || len(applied.Rounds) != 1 || len(applied.FinalChanges) != 1 {
+			t.Fatalf("unexpected applied fixes: ok=%v rounds=%d changes=%d", ok, len(applied.Rounds), len(applied.FinalChanges))
+		}
+		if applied.FinalChanges[0].After != "export const fixed: number = 42;\n" {
+			t.Fatalf("final text = %q", applied.FinalChanges[0].After)
+		}
+		// Round 0 had 2 TS2322 type errors + 1 native fixable error; after fixing f_00.ts, only f_63.ts TS2322 remains.
+		if len(applied.Initial.Native.Diagnostics) != 3 {
+			t.Fatalf("initial round-0 diagnostics = %d, want 3 (1 native + 2 TS2322)", len(applied.Initial.Native.Diagnostics))
+		}
+		if len(res.Observation.Native.Diagnostics) != 1 || res.Observation.Native.Diagnostics[0].FilePath != names[63] {
+			t.Fatalf("unexpected final diagnostics: %+v", res.Observation.Native.Diagnostics)
+		}
+		// Round 0's Program must have reclaimed all 4 shard checkers after Phase-2 native lint completed.
+		if len(round0Programs) != 1 {
+			t.Fatalf("expected 1 round-0 program, got %d", len(round0Programs))
+		}
+		for _, name := range names {
+			sf := round0Programs[0].GetSourceFile(name)
+			if round0Programs[0].ReclaimNativeShardChecker(sf) {
+				t.Fatalf("round-0 shard checker for %q was not reclaimed after native lint", name)
+			}
+		}
+	})
+
+	t.Run("autofix with typed ESLint plugins shrinks pool to anchor before plugin IPC while owner lease preserves checkers", func(t *testing.T) {
+		for _, hasOwnerLease := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ownerLease=%t", hasOwnerLease), func(t *testing.T) {
+				root := fmt.Sprintf("/autofix-typed-plugin-shrink-%t", hasOwnerLease)
+				const fileCount = 64
+				overlay := make(map[string]string, fileCount)
+				names := make([]string, 0, fileCount)
+				for i := range fileCount {
+					p := tspath.ResolvePath(root, fmt.Sprintf("m_%02d.ts", i))
+					names = append(names, p)
+					overlay[p] = fmt.Sprintf("export const v%d: number = %d;\n", i, i)
+				}
+
+				pluginEntered := make(chan struct{})
+				releasePlugin := make(chan struct{})
+				unblockPlugin := sync.OnceFunc(func() { close(releasePlugin) })
+				finished := make(chan struct{})
+				t.Cleanup(func() {
+					unblockPlugin()
+					joinProgramAdmissionTestWorker(t, finished)
+				})
+
+				var (
+					checkerMu    sync.Mutex
+					weakCheckers []weak.Pointer[checker.Checker]
+					progRef      *program.Program
+				)
+
+				provider := GenerationProviderFunc(func(context.Context, SourceSnapshot) (Generation, ReleaseFunc, error) {
+					fsys := hostfs.NewOverlayVFS(bundled.WrapFS(osvfs.FS()), overlay)
+					host := hostfs.CreateCompilerHost(root, fsys)
+					four := 4
+					cfg := testLinterParsedCommandLine(&core.CompilerOptions{NoLib: core.TSTrue, Checkers: &four}, names, host)
+					cp, err := hostfs.CreateProgramFromParsedConfigLenientWithCheckerPool(
+						false,
+						cfg,
+						host,
+						false,
+						program.NewReclaimableCheckerPoolFactory(len(names), names),
+					)
+					if err != nil {
+						return Generation{}, nil, err
+					}
+					prog := program.NewOwnedFromCompilers([]*compiler.Program{cp})[0]
+					progRef = prog
+					seen := make(map[*checker.Checker]struct{}, 4)
+					var release ReleaseFunc
+					if hasOwnerLease {
+						release = func() {}
+					}
+					return Generation{
+						Native: NativeGeneration{
+							Programs:         []*program.Program{prog},
+							TargetsByProgram: [][]string{names},
+							RulesForFile: func(sf *ast.SourceFile) []rule.ConfiguredRule {
+								rules := []rule.ConfiguredRule{{
+									Name:             "native/typed",
+									RequiresTypeInfo: true,
+									Run: func(rc rule.RuleContext) rule.RuleListeners {
+										if rc.TypeChecker != nil {
+											checkerMu.Lock()
+											if _, dup := seen[rc.TypeChecker]; !dup {
+												seen[rc.TypeChecker] = struct{}{}
+												weakCheckers = append(weakCheckers, weak.Make(rc.TypeChecker))
+											}
+											checkerMu.Unlock()
+										}
+										return nil
+									},
+								}}
+								if sf.FileName().AsString() == names[len(names)-1] {
+									rules = append(rules, rule.ConfiguredRule{
+										Name:               "plugin/typed",
+										IsEslintPluginRule: true,
+										Severity:           rule.SeverityError,
+									})
+								}
+								return rules
+							},
+						},
+						Plugin: &PluginGeneration{ConfigForFile: func(string) EslintPluginFileConfig {
+							return EslintPluginFileConfig{TypeServices: true}
+						}},
+						Target: TargetProjection{
+							ReadText: func(_ string, source ast.SourceFileLike) (string, error) { return source.Text(), nil },
+						},
+					}, release, nil
+				})
+
+				done := make(chan error, 1)
+				go func() {
+					defer close(finished)
+					_, err := RunPipeline(
+						context.Background(),
+						NewAutofixRequest(
+							provider,
+							ObservationPolicy{Demand: ArtifactDemand{Native: rule.EditDemandAutofix, Plugin: rule.EditDemandAutofix}},
+							AutofixPolicy{StableRuleSets: true},
+							EslintPluginDispatchFunc(func(_ context.Context, request EslintPluginLintRequest) (*EslintPluginLintResult, error) {
+								if len(request.Files) == 0 {
+									return &EslintPluginLintResult{}, nil
+								}
+								close(pluginEntered)
+								<-releasePlugin
+								return &EslintPluginLintResult{Results: []EslintPluginFileResult{{FilePath: request.Files[0].Path}}}, nil
+							}),
+						),
+					)
+					done <- err
+				}()
+
+				select {
+				case <-pluginEntered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("typed plugin did not enter dispatch")
+				}
+
+				if !hasOwnerLease {
+					deadline := time.Now().Add(5 * time.Second)
+					for {
+						checkerMu.Lock()
+						total := len(weakCheckers)
+						live := 0
+						for _, wp := range weakCheckers {
+							if wp.Value() != nil {
+								live++
+							}
+						}
+						checkerMu.Unlock()
+						if total != 4 {
+							t.Fatalf("expected 4 checkers during native lint, got %d", total)
+						}
+						if live == 1 {
+							break
+						}
+						if time.Now().After(deadline) {
+							t.Fatalf("autofix typed plugin retained %d of 4 checkers during IPC, want 1", live)
+						}
+						runtime.GC()
+						runtime.Gosched()
+					}
+				} else {
+					for range 4 {
+						runtime.GC()
+					}
+					if got := progRef.ConfiguredCheckerCount(); got != 4 {
+						t.Fatalf("owner-leased autofix shrunk ConfiguredCheckerCount to %d, want 4", got)
+					}
+				}
+
+				unblockPlugin()
+				if err := <-done; err != nil {
+					t.Fatalf("RunPipeline autofix typed plugin: %v", err)
+				}
+				runtime.KeepAlive(progRef)
+			})
 		}
 	})
 }
