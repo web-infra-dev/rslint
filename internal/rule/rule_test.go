@@ -57,10 +57,9 @@ func TestListenerPhaseEncodingDisjointAndBounded(t *testing.T) {
 	}{
 		{"enter", func(k ast.Kind) ast.Kind { return k }},
 		{"exit", ListenerOnExit},
-		{"allowPattern", ListenerOnAllowPattern},
-		{"allowPatternExit", func(k ast.Kind) ast.Kind { return ListenerOnExit(ListenerOnAllowPattern(k)) }},
-		{"notAllowPattern", ListenerOnNotAllowPattern},
-		{"notAllowPatternExit", func(k ast.Kind) ast.Kind { return ListenerOnExit(ListenerOnNotAllowPattern(k)) }},
+	}
+	if len(phases) != ListenerPhaseCount {
+		t.Fatalf("len(phases) = %d, want ListenerPhaseCount = %d", len(phases), ListenerPhaseCount)
 	}
 
 	for _, phase := range phases {

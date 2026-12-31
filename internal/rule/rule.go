@@ -73,11 +73,10 @@ func NormalizeOptions(raw any) []any {
 
 const (
 	listenerPhaseStrideShift = 9
-	// ListenerPhaseStride separates the six listener dispatch phases
-	// (enter, exit, allow-pattern enter/exit, not-allow-pattern enter/exit)
-	// in synthetic ast.Kind space.
+	// ListenerPhaseStride separates the two listener dispatch phases
+	// (enter and exit) in synthetic ast.Kind space.
 	ListenerPhaseStride ast.Kind = 1 << listenerPhaseStrideShift
-	ListenerPhaseCount           = 6
+	ListenerPhaseCount           = 2
 	ListenerSlotCount            = ListenerPhaseCount << listenerPhaseStrideShift
 )
 
@@ -85,21 +84,11 @@ const (
 const _ = uint(ListenerPhaseStride - ast.KindCount - 1)
 
 const (
-	listenerOnExitOffset            ast.Kind = ListenerPhaseStride
-	listenerOnAllowPatternOffset    ast.Kind = 2 * ListenerPhaseStride
-	listenerOnNotAllowPatternOffset ast.Kind = 4 * ListenerPhaseStride
+	listenerOnExitOffset ast.Kind = ListenerPhaseStride
 )
 
 func ListenerOnExit(kind ast.Kind) ast.Kind {
 	return kind + listenerOnExitOffset
-}
-
-// TODO(port): better name
-func ListenerOnAllowPattern(kind ast.Kind) ast.Kind {
-	return kind + listenerOnAllowPatternOffset
-}
-func ListenerOnNotAllowPattern(kind ast.Kind) ast.Kind {
-	return kind + listenerOnNotAllowPatternOffset
 }
 
 type RuleListeners map[ast.Kind](func(node *ast.Node))

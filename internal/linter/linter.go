@@ -118,7 +118,7 @@ const (
 
 	// 16 slice headers per page = 384 B on 64-bit platforms, landing on an exact
 	// Go <=512 B no-malloc-header size class while keeping the top-level page
-	// directory compact enough (~2 KiB total struct) for stack allocation.
+	// directory compact (<1 KiB total struct) for L1-cache locality.
 	listenerPageShift = 4
 	listenerPageSize  = 1 << listenerPageShift
 	listenerPageMask  = listenerPageSize - 1
@@ -127,8 +127,8 @@ const (
 
 type listenerPage [listenerPageSize][]func(node *ast.Node)
 
-// astWalker holds pre-bound specialized traversal visitors for non-pattern AST
-// walks, avoiding both per-file closure allocations and per-node JS/TS or
+// astWalker holds pre-bound specialized traversal visitors for AST walks,
+// avoiding both per-file closure allocations and per-node JS/TS or
 // exit-listener branches.
 type astWalker struct {
 	tsEnter    ast.Visitor
@@ -144,7 +144,7 @@ func (w *astWalker) init(listeners *listenerRegistry) {
 	w.jsWithExit = listeners.visitJSWithExit
 }
 
-func (w *astWalker) walkSimple(file *ast.SourceFile, isJSFile bool, hasExitListeners bool) {
+func (w *astWalker) walk(file *ast.SourceFile, isJSFile bool, hasExitListeners bool) {
 	var visitor ast.Visitor
 	switch {
 	case !isJSFile && !hasExitListeners:
@@ -210,15 +210,14 @@ func (r *listenerRegistry) visitJSWithExit(node *ast.Node) bool {
 }
 
 type listenerRegistry struct {
-	mask                [listenerMaskWords]uint64
-	pages               [listenerPageCount]*listenerPage
-	overflow            map[ast.Kind][]func(node *ast.Node)
-	overflowKinds       []ast.Kind
-	walker              astWalker
-	activeWords         [listenerMaskWords]uint8
-	activeWordsLen      uint16
-	hasPatternListeners bool
-	hasExitListeners    bool
+	mask             [listenerMaskWords]uint64
+	pages            [listenerPageCount]*listenerPage
+	overflow         map[ast.Kind][]func(node *ast.Node)
+	overflowKinds    []ast.Kind
+	walker           astWalker
+	activeWords      [listenerMaskWords]uint8
+	activeWordsLen   uint16
+	hasExitListeners bool
 }
 
 func newListenerRegistry() *listenerRegistry {
@@ -234,11 +233,7 @@ func (r *listenerRegistry) isEmpty() bool {
 func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 	idx := uint(kind)
 	if idx < listenerSlotCount {
-		phase := idx / uint(rule.ListenerPhaseStride)
-		if phase >= 2 {
-			r.hasPatternListeners = true
-		}
-		if phase&1 != 0 && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
+		if idx >= uint(rule.ListenerPhaseStride) && kind != rule.ListenerOnExit(ast.KindEndOfFile) {
 			r.hasExitListeners = true
 		}
 		pageIdx := idx >> listenerPageShift
@@ -262,7 +257,6 @@ func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
 }
 
 func (r *listenerRegistry) addOverflow(kind ast.Kind, listener func(node *ast.Node)) {
-	r.hasPatternListeners = true
 	r.hasExitListeners = true
 	if r.overflow == nil {
 		r.overflow = make(map[ast.Kind][]func(node *ast.Node))
@@ -327,7 +321,6 @@ func (r *listenerRegistry) reset() {
 		}
 	}
 	r.activeWordsLen = 0
-	r.hasPatternListeners = false
 	r.hasExitListeners = false
 	if len(r.overflowKinds) != 0 {
 		for _, kind := range r.overflowKinds {
@@ -337,27 +330,6 @@ func (r *listenerRegistry) reset() {
 		}
 		r.overflowKinds = r.overflowKinds[:0]
 	}
-}
-
-// isAssignmentPatternBinary reports whether expr is a plain `=` assignment
-// whose left operand (unwrapping parentheses and TS assertion/non-null
-// wrappers) is a left-hand-side expression. Compound assignments (`+=`, etc.)
-// and non-assignment binary operators short-circuit on the first check.
-func isAssignmentPatternBinary(expr *ast.BinaryExpression) bool {
-	if expr.OperatorToken == nil || expr.OperatorToken.Kind != ast.KindEqualsToken {
-		return false
-	}
-	left := expr.Left
-	for left != nil {
-		switch left.Kind {
-		case ast.KindParenthesizedExpression, ast.KindNonNullExpression,
-			ast.KindAsExpression, ast.KindSatisfiesExpression, ast.KindTypeAssertionExpression:
-			left = left.Expression()
-		default:
-			return ast.IsLeftHandSideExpression(left)
-		}
-	}
-	return false
 }
 
 // wrapTimedListener attributes one listener's wall time to *duration. Keeping
@@ -497,196 +469,10 @@ func runLintRulesInProgramWithAutofix(
 			}
 		}
 
-		/* convert.ts -> allowPattern:
-		catch name
-		variabledeclaration name
-		forinstatement initializer (non-VariableDeclarationList)
-		forofstatement initializer (non-VariableDeclarationList)
-		(propagation) allowPattern > arrayliteralexpression elements
-		(propagation) allowPattern > objectliteralexpression properties
-		(propagation) allowPattern > spreadassignment,spreadelement expression
-		(propagation) allowPattern > propertyassignment value (key stays normal)
-		(propagation) allowPattern > ShorthandPropertyAssignment name (default initializer stays normal)
-		(propagation) allowPattern > binaryexpression(with '=' operator) left (operator & right stay normal)
-		rslint extension beyond typescript-estree convert.ts: propagate pattern
-		context through ParenthesizedExpression, NonNullExpression, AsExpression,
-		SatisfiesExpression, and TypeAssertionExpression (keeping type annotations
-		on childVisitor) for leniently-parsed wrapped destructuring targets, while
-		wrapped member/call targets still fall back to childVisitor via default.
-		arraybindingpattern elements
-		objectbindingpattern elements
-		(init) binaryexpression(with '=' operator) left
-		*/
-
 		if !registeredListeners.isEmpty() {
 			isJSFile := ast.IsSourceFileJS(file)
 			hasExitListeners := registeredListeners.hasExitListeners
-			if !registeredListeners.hasPatternListeners {
-				registeredListeners.walker.walkSimple(file, isJSFile, hasExitListeners)
-			} else {
-				var childVisitor ast.Visitor
-				var patternVisitor func(node *ast.Node)
-				patternVisitor = func(node *ast.Node) {
-					if node == nil {
-						return
-					}
-					if isJSFile {
-						switch node.Kind {
-						case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-							if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-								patternVisitor(expression)
-								return
-							}
-						}
-					}
-					if utils.IsJSDocSyntaxNode(node) {
-						return
-					}
-					registeredListeners.run(node.Kind, node)
-					kind := rule.ListenerOnAllowPattern(node.Kind)
-					registeredListeners.run(kind, node)
-
-					switch node.Kind {
-					case ast.KindArrayLiteralExpression:
-						if elements := node.AsArrayLiteralExpression().Elements; elements != nil {
-							for _, element := range elements.Nodes {
-								patternVisitor(element)
-							}
-						}
-					case ast.KindObjectLiteralExpression:
-						if properties := node.AsObjectLiteralExpression().Properties; properties != nil {
-							for _, property := range properties.Nodes {
-								patternVisitor(property)
-							}
-						}
-					case ast.KindSpreadElement, ast.KindSpreadAssignment,
-						ast.KindParenthesizedExpression, ast.KindNonNullExpression:
-						patternVisitor(node.Expression())
-					case ast.KindAsExpression:
-						asExpr := node.AsAsExpression()
-						patternVisitor(asExpr.Expression)
-						if asExpr.Type != nil {
-							childVisitor(asExpr.Type)
-						}
-					case ast.KindSatisfiesExpression:
-						satExpr := node.AsSatisfiesExpression()
-						patternVisitor(satExpr.Expression)
-						if satExpr.Type != nil {
-							childVisitor(satExpr.Type)
-						}
-					case ast.KindTypeAssertionExpression:
-						typeAssertion := node.AsTypeAssertion()
-						if typeAssertion.Type != nil {
-							childVisitor(typeAssertion.Type)
-						}
-						patternVisitor(typeAssertion.Expression)
-					case ast.KindPropertyAssignment:
-						// Only the value of a pattern property is an assignment
-						// target; its key and any syntax-recovery tokens stay on the
-						// ordinary child path in ForEachChild order.
-						initializer := node.AsPropertyAssignment().Initializer
-						node.ForEachChild(func(child *ast.Node) bool {
-							if child == initializer {
-								patternVisitor(child)
-								return false
-							}
-							return childVisitor(child)
-						})
-					case ast.KindShorthandPropertyAssignment:
-						// The identifier is the assignment target, while any default
-						// initializer (`{ a = expr } = x`) and syntax-recovery tokens
-						// stay on the ordinary child path in ForEachChild order.
-						name := node.AsShorthandPropertyAssignment().Name()
-						node.ForEachChild(func(child *ast.Node) bool {
-							if child == name {
-								patternVisitor(child)
-								return false
-							}
-							return childVisitor(child)
-						})
-					case ast.KindBinaryExpression:
-						if expr := node.AsBinaryExpression(); isAssignmentPatternBinary(expr) {
-							patternVisitor(expr.Left)
-							childVisitor(expr.OperatorToken)
-							if expr.Right != nil {
-								childVisitor(expr.Right)
-							}
-						} else {
-							node.ForEachChild(childVisitor)
-						}
-					default:
-						node.ForEachChild(childVisitor)
-					}
-
-					if hasExitListeners {
-						registeredListeners.run(rule.ListenerOnExit(kind), node)
-						registeredListeners.run(rule.ListenerOnExit(node.Kind), node)
-					}
-				}
-				childVisitor = func(node *ast.Node) bool {
-					if isJSFile {
-						switch node.Kind {
-						case ast.KindParenthesizedExpression, ast.KindAsExpression, ast.KindSatisfiesExpression:
-							if expression := utils.JSDocTypeCastExpression(node); expression != nil {
-								childVisitor(expression)
-								return false
-							}
-						}
-					}
-					if utils.IsJSDocSyntaxNode(node) {
-						return false
-					}
-					registeredListeners.run(node.Kind, node)
-
-					switch node.Kind {
-					case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
-						ast.KindSpreadElement, ast.KindSpreadAssignment:
-						kind := rule.ListenerOnNotAllowPattern(node.Kind)
-						registeredListeners.run(kind, node)
-						node.ForEachChild(childVisitor)
-						if hasExitListeners {
-							registeredListeners.run(rule.ListenerOnExit(kind), node)
-						}
-					case ast.KindBinaryExpression:
-						if expr := node.AsBinaryExpression(); isAssignmentPatternBinary(expr) {
-							patternVisitor(expr.Left)
-							childVisitor(expr.OperatorToken)
-							if expr.Right != nil {
-								childVisitor(expr.Right)
-							}
-						} else {
-							node.ForEachChild(childVisitor)
-						}
-					case ast.KindForInStatement, ast.KindForOfStatement:
-						stmt := node.AsForInOrOfStatement()
-						if stmt.AwaitModifier != nil {
-							childVisitor(stmt.AwaitModifier)
-						}
-						if stmt.Initializer != nil {
-							if stmt.Initializer.Kind == ast.KindVariableDeclarationList {
-								childVisitor(stmt.Initializer)
-							} else {
-								patternVisitor(stmt.Initializer)
-							}
-						}
-						if stmt.Expression != nil {
-							childVisitor(stmt.Expression)
-						}
-						if stmt.Statement != nil {
-							childVisitor(stmt.Statement)
-						}
-					default:
-						node.ForEachChild(childVisitor)
-					}
-
-					if hasExitListeners {
-						registeredListeners.run(rule.ListenerOnExit(node.Kind), node)
-					}
-
-					return false
-				}
-				file.Node.ForEachChild(childVisitor)
-			}
+			registeredListeners.walker.walk(file, isJSFile, hasExitListeners)
 			// Root-level EndOfFile exit listeners do not set hasExitListeners so
 			// enter-only AST traversal stays on the fast path; dispatch them once
 			// after ForEachChild (matching the exact order of full exit traversal,

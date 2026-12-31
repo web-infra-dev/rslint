@@ -67,16 +67,43 @@ func hasStringLikeIndexSignature(tc *checker.Checker, t *checker.Type) bool {
 	return false
 }
 
+type compiledOptions struct {
+	opts    Options
+	matcher coreDotNotation.ComputedPropertyMatcher
+}
+
+var defaultCompiledOptions = &compiledOptions{
+	opts: Options{
+		AllowKeywords:                     true,
+		AllowIndexSignaturePropertyAccess: false,
+	},
+	matcher: coreDotNotation.NewComputedPropertyMatcher(true, ""),
+}
+
+func getCompiledOptions(ctx rule.RuleContext, options []any) *compiledOptions {
+	if len(options) == 0 {
+		return defaultCompiledOptions
+	}
+	return rule.CachedByOptions(ctx, options, func() *compiledOptions {
+		opts := parseOptions(options)
+		return &compiledOptions{
+			opts:    opts,
+			matcher: coreDotNotation.NewComputedPropertyMatcher(opts.AllowKeywords, opts.AllowPattern),
+		}
+	})
+}
+
 // DotNotationRule extends ESLint core's dot-notation rule with TypeScript's
 // private, protected, and index-signature allowances. Delegating base
-// diagnostics and fixes keeps messages, ranges, and edit behavior aligned with
-// the exact core rule that typescript-eslint extends upstream.
+// matching, diagnostics, and fixes keeps messages, ranges, and edit behavior
+// aligned with the exact core rule that typescript-eslint extends upstream.
 var DotNotationRule = rule.CreateRule(rule.Rule{
 	Name:             "dot-notation",
 	Schema:           rule.NewSchema(schemaJSON),
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		opts := parseOptions(options)
+		compiled := getCompiledOptions(ctx, options)
+		opts := compiled.opts
 
 		allowIndexAccess := opts.AllowIndexSignaturePropertyAccess
 		if program := lintprogram.FromContext(&ctx); program != nil {
@@ -89,14 +116,24 @@ var DotNotationRule = rule.CreateRule(rule.Rule{
 			opts.AllowProtectedClassPropertyAccess ||
 			allowIndexAccess
 		if !hasTypeAwareAllowance {
-			return coreDotNotation.DotNotationRule.Run(ctx, options)
+			listeners := rule.RuleListeners{
+				ast.KindElementAccessExpression: func(node *ast.Node) {
+					elem := node.AsElementAccessExpression()
+					if eligible, ok := compiled.matcher.MatchElementAccess(elem); ok {
+						coreDotNotation.ReportEligibleComputedKey(ctx, node, elem, eligible)
+					}
+				},
+			}
+			if !opts.AllowKeywords {
+				listeners[ast.KindPropertyAccessExpression] = coreDotNotation.NewPropertyAccessListener(ctx)
+			}
+			return listeners
 		}
 
-		matcher := coreDotNotation.NewComputedPropertyMatcher(opts.AllowKeywords, opts.AllowPattern)
 		listeners := rule.RuleListeners{
 			ast.KindElementAccessExpression: func(node *ast.Node) {
 				elem := node.AsElementAccessExpression()
-				eligible, ok := matcher.MatchElementAccess(elem)
+				eligible, ok := compiled.matcher.MatchElementAccess(elem)
 				if !ok {
 					return
 				}
