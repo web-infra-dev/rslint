@@ -47,6 +47,12 @@ func collectNoEmitDiagnostics(ctx context.Context, b *compilerBackend) []*ast.Di
 		return all
 	}
 
+	if !raw.SingleThreaded() {
+		if pool, ok := raw.GetCheckerPool().(*reclaimableCheckerPool); ok {
+			pool.PrewarmNoEmitCheckers(ctx, noEmitOptions)
+		}
+	}
+
 	all = append(all, b.Diagnostics(ctx, GlobalDiagnostics, nil)...)
 	if len(all) == baseline {
 		semantic := compiler.FilterNoEmitSemanticDiagnostics(b.Diagnostics(ctx, SemanticDiagnostics, nil), noEmitOptions)

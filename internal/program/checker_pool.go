@@ -929,6 +929,83 @@ func (p *reclaimableCheckerPool) GetGlobalDiagnostics() []*ast.Diagnostic {
 	}
 }
 
+// PrewarmNoEmitCheckers materializes cold checker slots needed by
+// collectNoEmitDiagnostics in parallel before GlobalDiagnostics runs, avoiding
+// serialized slot-0 checker construction followed by slots 1..N-1 on the
+// critical path while leaving unused slots cold and keeping standalone
+// GetGlobalDiagnostics single-slot lazy.
+func (p *reclaimableCheckerPool) PrewarmNoEmitCheckers(ctx context.Context, noEmitOptions *core.CompilerOptions) {
+	if p == nil || p.program.SingleThreaded() || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	v := p.view.Load()
+	if v == nil {
+		v = p.initOrLoadView()
+	}
+	slotCount := len(v.slots)
+	if slotCount <= 1 {
+		return
+	}
+	active := make([]bool, slotCount)
+	active[0] = true // GlobalDiagnostics always needs slot 0.
+	activeCount := 1
+	emitDeclarations := noEmitOptions != nil && noEmitOptions.GetEmitDeclarations()
+	for _, sf := range p.program.SourceFiles() {
+		if sf == nil {
+			continue
+		}
+		if p.program.SkipTypeChecking(sf, false) && (!emitDeclarations || sf.IsDeclarationFile) {
+			continue
+		}
+		idx := 0
+		if v.fileAssociations != nil {
+			if mapped, ok := v.fileAssociations[sf]; ok && mapped >= 0 && mapped < slotCount {
+				idx = mapped
+			}
+		}
+		if !active[idx] {
+			active[idx] = true
+			activeCount++
+			if activeCount == slotCount {
+				break
+			}
+		}
+	}
+	if activeCount <= 1 {
+		return
+	}
+	coldSlots := make([]*checkerSlot, 0, activeCount)
+	for i, needed := range active {
+		if !needed {
+			continue
+		}
+		slot := v.slots[i]
+		slot.mu.Lock()
+		needsInit := p.view.Load() == v && slot.checker == nil
+		slot.mu.Unlock()
+		if needsInit {
+			coldSlots = append(coldSlots, slot)
+		}
+	}
+	if len(coldSlots) <= 1 {
+		return
+	}
+	wg := core.NewWorkGroup(0)
+	for _, slot := range coldSlots {
+		wg.Queue(func() {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			slot.mu.Lock()
+			if p.view.Load() == v && slot.checker == nil {
+				slot.checker, _ = checker.NewChecker(p.program, nil)
+			}
+			slot.mu.Unlock()
+		})
+	}
+	wg.RunAndWait()
+}
+
 func (p *reclaimableCheckerPool) collectGroupedFileDiagnostics(
 	ctx context.Context,
 	files []*ast.SourceFile,

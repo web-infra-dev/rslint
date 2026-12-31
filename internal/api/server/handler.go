@@ -22,6 +22,10 @@ type Handler struct {
 	// after building initial Programs and immediately before per-program target
 	// reconciliation.
 	beforeReconcileInitial func()
+	// beforeReconcileLoad is an optional test hook invoked in provider.loads
+	// after each planned unit's Load completes and immediately before
+	// per-program target reconciliation.
+	beforeReconcileLoad func()
 }
 
 func (h *Handler) HandlePluginTypeServices(ctx context.Context, msg *ipc.Message) (any, error) {

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3421,6 +3423,224 @@ func TestHandleLint_LocalReconciliationPreservesGenerationDiskSnapshot(t *testin
 	if !floatingFiles["p/main.ts"] || !floatingFiles["q/main.ts"] {
 		t.Fatalf("floating-promises files = %v (diagnostics=%+v), want both p/main.ts and q/main.ts to observe the same generation snapshot", floatingFiles, response.Diagnostics)
 	}
+}
+
+func TestHandleLint_FixFalseMultiProjectLocalReconciliationPreservesSnapshotAndReleases(t *testing.T) {
+	t.Run("preserves frozen snapshot after one-shot configured prune", func(t *testing.T) {
+		prevGOMAXPROCS := runtime.GOMAXPROCS(1)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevGOMAXPROCS) })
+
+		root := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+		pDir := filepath.Join(root, "p")
+		qDir := filepath.Join(root, "q")
+		if err := os.MkdirAll(pDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(qDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeProgramTestFiles(t, root, map[string]string{
+			"shared.ts":       "export declare function read(): Promise<void>;\n",
+			"q/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","extra1.ts","extra2.ts","extra3.ts"]}`,
+			"q/main.ts":       "import { read } from '../shared';\nread();\n",
+			"q/extra1.ts":     "export const extra1 = 1;\n",
+			"q/extra2.ts":     "export const extra2 = 2;\n",
+			"q/extra3.ts":     "export const extra3 = 3;\n",
+			"p/tsconfig.json": `{"compilerOptions":{"target":"ES2022","strict":true},"files":["main.ts","real.ts","chosen.ts"]}`,
+			"p/main.ts":       "import { read } from '../shared';\nread();\n",
+			"p/real.ts":       "export const disk = 0;\n",
+		})
+		pReal := filepath.Join(pDir, "real.ts")
+		pChosen := filepath.Join(pDir, "chosen.ts")
+		if err := os.Symlink(pReal, pChosen); err != nil {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+
+		sharedPath := filepath.Join(root, "shared.ts")
+		config := json.RawMessage(`[{
+			"files":["**/*.ts"],
+			"plugins":["@typescript-eslint"],
+			"languageOptions":{"parserOptions":{"project":["./q/tsconfig.json","./p/tsconfig.json"]}},
+			"rules":{
+				"@typescript-eslint/no-floating-promises":"error"
+			}
+		}]`)
+
+		var (
+			mu            sync.Mutex
+			programCounts []int
+			hookCalls     atomic.Int32
+		)
+		// Under GOMAXPROCS(1), q (4 roots) loads and completes first, then p
+		// (3 roots, with direct root symlink chosen.ts -> real.ts) finishes its
+		// loadFn—triggering oneShotSnapshotTracker to prune configured
+		// snapshots—immediately before p's beforeReconcileLoad runs. Mutating
+		// shared.ts here ensures p's local alias reconciliation would read
+		// post-save disk if its SnapshotReader were not pinned before loads
+		// started.
+		handler := &Handler{
+			onGenerationBinding: func(programCount int) {
+				mu.Lock()
+				programCounts = append(programCounts, programCount)
+				mu.Unlock()
+			},
+			beforeReconcileLoad: func() {
+				if hookCalls.Add(1) == 2 {
+					if err := os.WriteFile(sharedPath, []byte("export declare function read(): void;\n"), 0o644); err != nil {
+						t.Errorf("WriteFile(shared.ts): %v", err)
+					}
+				}
+			},
+		}
+
+		response, err := handler.HandleLintWithContext(t.Context(), api.LintRequest{
+			Files:            []string{pChosen, filepath.Join(pDir, "main.ts"), filepath.Join(qDir, "main.ts")},
+			WorkingDirectory: root,
+			ConfigDirectory:  root,
+			Config:           config,
+			FileContents: map[string]string{
+				pChosen: "import { read } from '../shared';\nread();\n",
+				pReal:   "export const sibling = 'B';\n",
+			},
+			Fix: false,
+		}, nil)
+		if err != nil {
+			t.Fatalf("HandleLintWithContext: %v", err)
+		}
+		if got := hookCalls.Load(); got != 2 {
+			t.Fatalf("beforeReconcileLoad calls = %d, want 2", got)
+		}
+		mu.Lock()
+		gotCounts := append([]int(nil), programCounts...)
+		mu.Unlock()
+		if len(gotCounts) != 2 || gotCounts[0] != 1 || gotCounts[1] != 1 {
+			t.Fatalf("onGenerationBinding program counts = %v, want [1 1] via provider.loads", gotCounts)
+		}
+		floatingFiles := map[string]bool{}
+		for _, diag := range response.Diagnostics {
+			if diag.RuleName == "@typescript-eslint/no-floating-promises" {
+				floatingFiles[diag.FilePath] = true
+			}
+		}
+		if !floatingFiles["p/chosen.ts"] || !floatingFiles["p/main.ts"] || !floatingFiles["q/main.ts"] {
+			t.Fatalf("floating-promises files = %v (diagnostics=%+v), want p/chosen.ts, p/main.ts, and q/main.ts to observe the frozen pre-load snapshot", floatingFiles, response.Diagnostics)
+		}
+	})
+
+	t.Run("releases pinned snapshot reader after final load completes", func(t *testing.T) {
+		rawDir := t.TempDir()
+		if resolved, err := filepath.EvalSymlinks(rawDir); err == nil {
+			rawDir = resolved
+		}
+		root := tspath.NormalizePath(rawDir)
+		writeProgramTestFiles(t, rawDir, map[string]string{
+			"shared.ts":       "export const value = 'before';\n",
+			"q/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["main.ts"]}`,
+			"q/main.ts":       "import { value } from '../shared';\nexport const q = value;\n",
+			"p/tsconfig.json": `{"compilerOptions":{"noLib":true},"files":["main.ts"]}`,
+			"p/main.ts":       "import { value } from '../shared';\nexport const p = value;\n",
+		})
+		sharedPath := tspath.ResolvePath(root, "shared.ts")
+
+		fsys := bundled.WrapFS(osvfs.FS())
+		session := loader.NewSession(fsys)
+		cfg := rslintconfig.RslintConfig{{
+			LanguageOptions: &rslintconfig.LanguageOptions{
+				ParserOptions: &rslintconfig.ParserOptions{
+					Project: rslintconfig.ProjectPaths{"q/tsconfig.json", "p/tsconfig.json"},
+				},
+			},
+		}}
+		loads, err := session.PlanLoads(loader.ProjectBuildRequest{
+			Configs: map[string]rslintconfig.RslintConfig{root: cfg},
+			Scope:   loader.AllDeclared,
+			OneShot: true,
+		}, root, true)
+		if err != nil || len(loads) != 2 {
+			t.Fatalf("PlanLoads = (%d, %v), want (2, nil)", len(loads), err)
+		}
+
+		var observed []string
+		var pinned *atomic.Pointer[func(string) (string, bool)]
+		pinned = wrapLoadsWithReconciliation(
+			loads,
+			session,
+			nil,
+			func(binding loader.LoadResult, snapshotReader func(string) (string, bool)) (loader.LoadResult, error) {
+				if pinned.Load() == nil {
+					t.Error("pinned snapshot reader was cleared before reconcile finished")
+				}
+				if snapshotReader == nil {
+					t.Fatal("expected non-nil snapshotReader during reconcile")
+				}
+				text, ok := snapshotReader(sharedPath)
+				if !ok {
+					t.Fatalf("snapshotReader(%q) failed", sharedPath)
+				}
+				observed = append(observed, text)
+				return binding, nil
+			},
+		)
+		if pinned.Load() == nil {
+			t.Fatal("expected pinned snapshot reader before loads run")
+		}
+
+		if _, err := loads[0].Load(); err != nil {
+			t.Fatalf("loads[0].Load: %v", err)
+		}
+		if pinned.Load() == nil {
+			t.Fatal("pinned snapshot reader cleared before final load ran")
+		}
+
+		// Mutate shared.ts before loads[1] runs; loads[1]'s loadFn still reads
+		// the pre-prune snapshot, then prunes session snapshots in its defer
+		// before reconcile runs.
+		if err := os.WriteFile(filepath.Join(rawDir, "shared.ts"), []byte("export const value = 'after';\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loads[1].Load(); err != nil {
+			t.Fatalf("loads[1].Load: %v", err)
+		}
+		if pinned.Load() != nil {
+			t.Fatal("pinned snapshot reader was not cleared after all loads completed")
+		}
+		if sessionText, ok := session.ReadSnapshotFile(sharedPath); !ok || sessionText != "export const value = 'after';\n" {
+			t.Fatalf("session.ReadSnapshotFile after one-shot prune = (%q, %v), want post-mutation disk content", sessionText, ok)
+		}
+		if len(observed) != 2 || observed[0] != "export const value = 'before';\n" || observed[1] != "export const value = 'before';\n" {
+			t.Fatalf("reconcile observed = %q, want both loads to read frozen pre-load snapshot", observed)
+		}
+
+		// Also verify the pinned reader is cleared when a load fails with an error.
+		boom := errors.New("load failed")
+		errLoads := []loader.ProgramLoad{
+			{Load: func() (loader.LoadResult, error) { return loader.LoadResult{}, boom }},
+			{Load: func() (loader.LoadResult, error) { return loader.LoadResult{}, nil }},
+		}
+		errPinned := wrapLoadsWithReconciliation(
+			errLoads,
+			session,
+			nil,
+			func(binding loader.LoadResult, _ func(string) (string, bool)) (loader.LoadResult, error) {
+				return binding, nil
+			},
+		)
+		if _, err := errLoads[0].Load(); !errors.Is(err, boom) {
+			t.Fatalf("errLoads[0].Load err = %v, want %v", err, boom)
+		}
+		if errPinned.Load() == nil {
+			t.Fatal("errPinned cleared before second load ran")
+		}
+		if _, err := errLoads[1].Load(); err != nil {
+			t.Fatalf("errLoads[1].Load err = %v, want nil", err)
+		}
+		if errPinned.Load() != nil {
+			t.Fatal("errPinned was not cleared after all loads finished with an error")
+		}
+	})
 }
 
 func BenchmarkScopedOverrideVFS_FourProjectsLargeOverlay(b *testing.B) {

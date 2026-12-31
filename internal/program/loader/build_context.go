@@ -609,18 +609,9 @@ const (
 	unboundSnapshotsReadOnly
 )
 
-// createCompatibilityProgram creates a source-only compiler Program using the
-// same source/metadata view as configured projects. The loader adapts it to the
-// same rslint Program facade before returning a result.
-func (c *buildContext) createCompatibilityProgram(
-	singleThreaded bool,
-	cwd string,
-	compilerOptions *core.CompilerOptions,
-	rootFileNames []string,
-) (*compiler.Program, error) {
-	return c.createCompatibilityProgramWithSnapshots(singleThreaded, cwd, compilerOptions, rootFileNames, unboundSnapshotsReadWrite)
-}
-
+// createCompatibilityProgramWithSnapshots creates a source-only compiler Program
+// using the same source/metadata view as configured projects. The loader adapts
+// it to the same rslint Program facade before returning a result.
 func (c *buildContext) createCompatibilityProgramWithSnapshots(
 	singleThreaded bool,
 	cwd string,
